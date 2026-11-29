@@ -2823,6 +2823,16 @@ def test_reactive_replanning_editor_round_trip(monkeypatch):
         script._ready()
         assert script.init_event.wait(10)
         script._finish_init()
+        robot = next(robot for robot in snapshot["robots"] if robot["name"] == "panda")
+        current = np.array([j["joint_position"] for j in robot["joints"] if j["type"] != 0])
+        np.testing.assert_allclose(script.q_endpoints[0], current, rtol=0, atol=1e-5)
+        for link in robot["links"]:
+            p, r = script.world.link_pose(current, ("panda", link["name"]))
+            rendered = link["global_transform"]["matrix"]
+            np.testing.assert_allclose(p, rendered[:3, 3], atol=2e-6)
+            np.testing.assert_allclose(r, rendered[:3, :3], atol=2e-6)
+        hand = next(link for link in robot["links"] if link["name"] == "panda_hand")
+        assert np.linalg.norm(hand["global_transform"]["matrix"][:3, 3] - script.start_xyz) < 1e-4
         observer = PlanningWorld.from_snapshot(snapshot, {"panda": "panda_link0"})
         pairs = [i for i, pair in enumerate(observer.collision_pairs) if script.obs_shape in pair]
         assert pairs

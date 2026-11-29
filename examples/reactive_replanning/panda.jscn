@@ -128,6 +128,7 @@
       "parent": -1,
       "type": "Robot3D",
       "properties": {
+        "mode": "Motion",
         "collision_exclusions": [
           ["panda_link0", "panda_link2"],
           ["panda_link4", "panda_link6"],
@@ -190,6 +191,8 @@
       "parent": 1,
       "type": "Joint3D",
       "properties": {
+        "joint_position": -0.90164361,
+        "initial_position": -0.90164361,
         "parent_link": "panda_link0",
         "child_link": "panda_link1",
         "joint_type": "Revolute",
@@ -205,7 +208,9 @@
       "name": "panda_link1",
       "parent": 6,
       "type": "Link3D",
-      "properties": {}
+      "properties": {
+        "rotation_degrees": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0.0, 0.0, -51.66037348]}}
+      }
     },
     {
       "name": "joint_housing",
@@ -240,6 +245,8 @@
       "parent": 7,
       "type": "Joint3D",
       "properties": {
+        "joint_position": 0.54009073,
+        "initial_position": 0.54009073,
         "parent_link": "panda_link1",
         "child_link": "panda_link2",
         "joint_type": "Revolute",
@@ -255,7 +262,9 @@
       "name": "panda_link2",
       "parent": 11,
       "type": "Link3D",
-      "properties": {}
+      "properties": {
+        "rotation_degrees": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0.0, 0.0, 30.94491938]}}
+      }
     },
     {
       "name": "arm_shell",
@@ -283,6 +292,8 @@
       "parent": 12,
       "type": "Joint3D",
       "properties": {
+        "joint_position": 0.29602719,
+        "initial_position": 0.29602719,
         "parent_link": "panda_link2",
         "child_link": "panda_link3",
         "joint_type": "Revolute",
@@ -299,7 +310,9 @@
       "name": "panda_link3",
       "parent": 15,
       "type": "Link3D",
-      "properties": {}
+      "properties": {
+        "rotation_degrees": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0.0, 0.0, 16.96110861]}}
+      }
     },
     {
       "name": "arm_shell",
@@ -347,6 +360,8 @@
       "parent": 16,
       "type": "Joint3D",
       "properties": {
+        "joint_position": -1.98308261,
+        "initial_position": -1.98308261,
         "parent_link": "panda_link3",
         "child_link": "panda_link4",
         "joint_type": "Revolute",
@@ -363,7 +378,9 @@
       "name": "panda_link4",
       "parent": 21,
       "type": "Link3D",
-      "properties": {}
+      "properties": {
+        "rotation_degrees": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0.0, 0.0, -113.62226398]}}
+      }
     },
     {
       "name": "arm_shell",
@@ -411,6 +428,8 @@
       "parent": 22,
       "type": "Joint3D",
       "properties": {
+        "joint_position": -0.24949761,
+        "initial_position": -0.24949761,
         "parent_link": "panda_link4",
         "child_link": "panda_link5",
         "joint_type": "Revolute",
@@ -427,13 +446,17 @@
       "name": "panda_link5",
       "parent": 27,
       "type": "Link3D",
-      "properties": {}
+      "properties": {
+        "rotation_degrees": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0.0, 0.0, -14.29516005]}}
+      }
     },
     {
       "name": "panda_joint6",
       "parent": 28,
       "type": "Joint3D",
       "properties": {
+        "joint_position": 2.48865601,
+        "initial_position": 2.48865601,
         "parent_link": "panda_link5",
         "child_link": "panda_link6",
         "joint_type": "Revolute",
@@ -449,7 +472,9 @@
       "name": "panda_link6",
       "parent": 29,
       "type": "Link3D",
-      "properties": {}
+      "properties": {
+        "rotation_degrees": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0.0, 0.0, 142.58948603]}}
+      }
     },
     {
       "name": "arm_shell",
@@ -497,6 +522,8 @@
       "parent": 30,
       "type": "Joint3D",
       "properties": {
+        "joint_position": -2.80229686,
+        "initial_position": -2.80229686,
         "parent_link": "panda_link6",
         "child_link": "panda_link7",
         "joint_type": "Revolute",
@@ -513,7 +540,9 @@
       "name": "panda_link7",
       "parent": 35,
       "type": "Link3D",
-      "properties": {}
+      "properties": {
+        "rotation_degrees": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0.0, 0.0, -160.55978302]}}
+      }
     },
     {
       "name": "arm_shell",

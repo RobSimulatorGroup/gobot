@@ -89,7 +89,7 @@ class Script(gobot.NodeScript):
                 planner = MotionPlanner(world, backend="coal")
                 ik_s = planner.solve_ik(
                     [PoseConstraint(HAND, self.start_xyz, DOWN, position_tolerance=1e-4, rotation_tolerance=1e-2)],
-                    seed=IK_SEED,
+                    seed=world.initial_positions,
                     margin=0.002,
                     world_margin=0.01,
                 )

@@ -13,6 +13,7 @@ import warnings
 
 import numpy as np
 from scipy.spatial import ConvexHull
+from scipy.spatial.transform import Rotation
 
 from .retime import check_trajectory_bounds
 from .types import (
@@ -345,12 +346,21 @@ def _extract_robot_model(
                 j_tf = np.asarray(j["global_transform"]["matrix"], dtype=np.float64)
                 c_tf = np.asarray(link_dict["global_transform"]["matrix"], dtype=np.float64)
                 parent_joint.append(np.linalg.inv(p_tf) @ j_tf)
-                joint_child.append(np.linalg.inv(j_tf) @ c_tf)
                 axis = np.asarray(j["axis"], dtype=np.float64)
                 norm = float(np.linalg.norm(axis))
                 if axis.shape != (3,) or not np.isfinite(axis).all() or norm < 1e-10:
                     raise ValueError(f"invalid joint axis on {j['name']!r}")
-                axes.append(axis / norm)
+                axis = axis / norm
+                axes.append(axis)
+                child_frame = np.linalg.solve(j_tf, c_tf)
+                # FK(q_snapshot) must reproduce the observed link, including when
+                # the robot was authored or snapshotted in a nonzero configuration.
+                q_snapshot = float(j.get("joint_position", 0.0))
+                if q_snapshot and kind in (1, 2):
+                    child_frame[:3] = Rotation.from_rotvec(-q_snapshot * axis).as_matrix() @ child_frame[:3]
+                elif q_snapshot and kind == 3:
+                    child_frame[:3, 3] -= q_snapshot * axis
+                joint_child.append(child_frame)
 
     if not joint_names:
         raise ValueError("selected robots have no movable joints")

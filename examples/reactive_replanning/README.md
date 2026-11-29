@@ -10,6 +10,8 @@ Open the project from the repository root and click **Play**:
 uv run gobot_editor --path examples/reactive_replanning/
 ```
 
+The hand starts at the green **Start** marker in both Edit and Play. The demo uses the same simplified collision hulls as [Panda TrajOpt](../panda_trajopt/README.md). For reference meshes and joint limits, see the [Franka robot description](https://github.com/frankarobotics/franka_ros/tree/develop/franka_description) and the [MuJoCo Menagerie Panda](https://github.com/google-deepmind/mujoco_menagerie/tree/main/franka_emika_panda).
+
 In **Play** mode, `scripts/play.py` smoothly sweeps **MovingObstacle** into the workspace corridor between **Start** and **Goal** while running 20 Hz `MotionPlanner.replan(...)` with strict CCD and continuous $C^1$ boundary handoff:
 
 - **Cyan curve**: live replanned end-effector trajectory
