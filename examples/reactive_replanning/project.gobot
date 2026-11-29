@@ -1,0 +1,11 @@
+{
+  "main_scene": "res://world.jscn",
+  "editor_scene_views": {
+    "res://world.jscn": {
+      "at": [0.46, 0.0, 0.34],
+      "eye": [1.58, 0.88, 1.12],
+      "up": [0, 0, 1],
+      "fov_y": 39
+    }
+  }
+}

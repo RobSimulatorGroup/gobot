@@ -1,8 +1,26 @@
 # Reactive Replanning Demo (7-DOF Franka Panda, 20 Hz)
 
-Closed-loop reactive replanning benchmark/demo using `MotionPlanner.replan(...)` against a moving obstacle in both **Coal convex/mesh** mode and **live 3D point-cloud ESDF** mode.
+Interactive editor scene and closed-loop 20 Hz reactive replanning benchmark using `MotionPlanner.replan(...)` against a moving obstacle in both **Coal convex/mesh** mode and **live 3D point-cloud ESDF** mode.
 
-## What It Verifies
+## Open in Editor
+
+Open the project from the repository root and click **Play**:
+
+```bash
+uv run gobot_editor --path examples/reactive_replanning/
+```
+
+In **Play** mode, `scripts/play.py` smoothly sweeps **MovingObstacle** into the workspace corridor between **Start** and **Goal** while running 20 Hz `MotionPlanner.replan(...)` with strict CCD and continuous $C^1$ boundary handoff:
+
+- **Cyan curve**: live replanned end-effector trajectory
+- **Yellow trail**: executed end-effector path
+- **Red segments**: active collision witnesses
+
+The editor replans every 50 ms of playback time. It checks the box at the midpoint of each straight sweep and adds half its travel distance to the clearance margin, covering the box positions drawn between updates. A solver retry can pause playback. If planning fails, the editor Console reports the cause and the script stops advancing the robot.
+
+In **Edit** mode (without clicking Play), you can also use the **Motion Planning** panel to plan a path, drag **MovingObstacle** into the corridor to observe the trajectory turn **Stale**, and click **Re-Plan**.
+
+## What the Benchmark Verifies
 
 - **3-tier replanning hierarchy** on one pinned `WorldSnapshot`:
   1. `reused_prev`: exact Hermite suffix slicing + atomic bounds/CCD/manifold validation when the obstacle is clear and state matches within numerical rounding tolerances.
@@ -12,9 +30,9 @@ Closed-loop reactive replanning benchmark/demo using `MotionPlanner.replan(...)`
 - **Snapshot `world_version` consistency**: checks `result.world_version == world.version` before committing and re-validates against the current snapshot if the world changed during planning.
 - **Time budget**. The native planner rejects results completed after its deadline. An in-flight collision query or numerical solve can return control after the budget expires. The demo measures per-path (`reused_prev`, `warm_start`, `global_fallback`) plus full-tick (`perception + replan + handoff`) P50/P95 latency reporting.
 
-## Run
+## Run Headless Benchmark
 
 ```bash
-.venv/bin/python examples/reactive_replanning/demo.py --mode both --hz 20 --spline-order 3
-.venv/bin/python examples/reactive_replanning/demo.py --mode coal --hz 20 --spline-order 5
+uv run python examples/reactive_replanning/demo.py --mode both --hz 20 --spline-order 3
+uv run python examples/reactive_replanning/demo.py --mode coal --hz 20 --spline-order 5
 ```

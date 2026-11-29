@@ -2807,6 +2807,61 @@ def test_panda_closed_loop_reactive_replanning_coal_and_esdf(panda_snapshot):
         assert ("warm_start" in summary["paths"]) or ("global_fallback" in summary["paths"])
 
 
+def test_reactive_replanning_editor_round_trip(monkeypatch):
+    from types import SimpleNamespace
+
+    project = Path(__file__).resolve().parents[2] / "examples" / "reactive_replanning"
+    playback = runpy.run_path(str(project / "scripts" / "play.py"))
+    script = playback["Script"]()
+    ctx = gobot.app.context()
+    previous_project = ctx.project_path
+    try:
+        ctx.set_project_path(str(project))
+        ctx.load_scene("res://world.jscn")
+        snapshot = ctx.compile_physics_scene_snapshot()
+        script._attach(ctx.root, ctx.root, ctx)
+        script._ready()
+        assert script.init_event.wait(10)
+        script._finish_init()
+        observer = PlanningWorld.from_snapshot(snapshot, {"panda": "panda_link0"})
+        pairs = [i for i, pair in enumerate(observer.collision_pairs) if script.obs_shape in pair]
+        assert pairs
+
+        failure = SimpleNamespace(success=False, trajectory=None, reason="blocked")
+        with monkeypatch.context() as patch:
+            patch.setattr(script.planner, "replan", lambda *args, **kwargs: failure)
+            with pytest.raises(RuntimeError, match="blocked"):
+                script._process(.025)
+        assert script.t_on_active == 0 and script.t_leg == 0
+        np.testing.assert_allclose(script.obstacle_node.position, script.obs_pos, atol=1e-6)
+
+        for frame in range(400):
+            script._process((.012, .025, .016)[frame % 3])
+            q, _, _ = script.active_traj.sample(script.t_on_active)
+            observer.update_obstacle_pose(script.obs_shape, script.obstacle_node.position)
+            distances = observer.collision_distances(q, verify_original=True)
+            assert np.min(distances[pairs]) >= script.cfg.world_margin - 1e-6
+            if script.holding:
+                np.testing.assert_allclose(q, script.q_endpoints[(script.leg_index + 1) % 2], atol=1e-6)
+                if script.leg_index == 1:
+                    break
+        else:
+            pytest.fail("Editor playback did not complete the round trip")
+        assert script.replan_counts["reused_prev"] > 0
+        assert script.replan_counts["warm_start"] + script.replan_counts["global_fallback"] > 0
+
+        monkeypatch.setattr(script.planner, "plan", lambda *args, **kwargs: failure)
+        with pytest.raises(RuntimeError, match="blocked"):
+            script._start_next_leg()
+        assert script.leg_index == 1 and script.holding
+        assert script.t_on_active == script.active_traj.duration
+    finally:
+        script._exit_tree()
+        ctx.clear_scene()
+        if previous_project:
+            ctx.set_project_path(previous_project)
+
+
 def test_reactive_retime_rejects_infeasible_boundary_and_preserves_short_knots():
     from gobot.planning import slice_trajectory_suffix
 
