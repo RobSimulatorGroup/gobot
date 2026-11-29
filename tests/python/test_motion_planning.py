@@ -2838,33 +2838,293 @@ def test_reactive_replanning_editor_round_trip(monkeypatch):
         assert pairs
 
         failure = SimpleNamespace(success=False, trajectory=None, reason="blocked")
+        # Wait for the pre-submitted first background job to settle, then verify failure stops cleanly.
+        if script._pending_replan is not None:
+            script._pending_replan["future"].result(timeout=10)
+            script._pending_replan = None
+        script.tick_remaining = 0.0
         with monkeypatch.context() as patch:
             patch.setattr(script.planner, "replan", lambda *args, **kwargs: failure)
+            script._submit_replan_job(
+                leg_index=script.leg_index,
+                traj=script.active_traj,
+                t_switch=script.t_on_active,
+                t_leg_switch=script.t_leg,
+            )
+            script._pending_replan["future"].result(timeout=10)
             with pytest.raises(RuntimeError, match="blocked"):
                 script._process(.025)
         assert script.t_on_active == 0 and script.t_leg == 0
         np.testing.assert_allclose(script.obstacle_node.position, script.obs_pos, atol=1e-6)
 
-        for frame in range(400):
+        # Verify late background replan holds safely at the end of the verified interval without blocking.
+        from concurrent.futures import Future
+        held_future: Future = Future()
+        script._pending_replan = {
+            "future": held_future,
+            "leg_index": script.leg_index,
+            "source_traj": script.active_traj,
+            "t_switch": script.t_on_active,
+            "t_leg_switch": script.t_leg,
+        }
+        script._process(.025)
+        assert script.t_on_active == 0 and script.t_leg == 0
+        assert script.late_replan_frames == 1
+        script._pending_replan = None
+        script.late_replan_frames = 0
+        script.leg_late_frames = 0
+        script.tick_remaining = script.verified_until
+        script._submit_replan_job(
+            leg_index=script.leg_index,
+            traj=script.active_traj,
+            t_switch=script.verified_until,
+            t_leg_switch=script.verified_until,
+        )
+
+        assert all(not entry[1].visible for entry in script.ghost_entries)
+        assert len(script.orig_ee_pts) >= 2
+        red_flashed_legs: set[int] = set()
+        leg_summaries: dict[int, tuple[bool, float]] = {}
+        executed_points = {0: [], 1: []}
+        commit_replan = script._try_commit_pending_replan
+
+        def check_handoff(*, wait: bool = False):
+            # In headless tight-loop tests without wall-clock sleep, wait at switch boundaries so
+            # every 50 ms background replan is deterministically verified.
+            before = script.active_traj.sample(script.t_on_active)
+            switched = commit_replan(wait=True)
+            if not switched:
+                return False
+            trajectory = script.active_traj
+            assert trajectory.spline_order == 5
+            np.testing.assert_allclose(trajectory.sample(0.), before, atol=1e-8, rtol=0)
+            interval = min(trajectory.duration, script.tick_remaining)
+            q, _, _ = trajectory.sample(np.linspace(0., interval, 25, endpoint=False))
+            points, _ = observer.link_pose(q, ("panda", "panda_hand"))
+            executed_points[script.leg_index].extend(points)
+            return True
+
+        start_next_leg = script._start_next_leg
+        monkeypatch.setattr(script, "_try_commit_pending_replan", check_handoff)
+        monkeypatch.setattr(script, "_start_next_leg", lambda *, wait=True: start_next_leg(wait=True))
+
+        # Record the initial verified prefix before the first scheduled switch.
+        init_interval = min(script.active_traj.duration, script.verified_until)
+        q0_seg, _, _ = script.active_traj.sample(np.linspace(0., init_interval, 25, endpoint=False))
+        p0_seg, _ = observer.link_pose(q0_seg, ("panda", "panda_hand"))
+        executed_points[0].extend(p0_seg)
+
+        for frame in range(650):
+            prev_leg = script.leg_index
             script._process((.012, .025, .016)[frame % 3])
+            if script.leg_index != prev_leg:
+                seg_len = min(script.active_traj.duration, script.verified_until)
+                qs, _, _ = script.active_traj.sample(np.linspace(0., seg_len, 25, endpoint=False))
+                ps, _ = observer.link_pose(qs, ("panda", "panda_hand"))
+                executed_points[script.leg_index].extend(ps)
             q, _, _ = script.active_traj.sample(script.t_on_active)
             observer.update_obstacle_pose(script.obs_shape, script.obstacle_node.position)
             distances = observer.collision_distances(q, verify_original=True)
             assert np.min(distances[pairs]) >= script.cfg.world_margin - 1e-6
+            if any(entry[1].visible and any(m.visible for m in entry[3]) for entry in script.ghost_entries):
+                red_flashed_legs.add(script.leg_index)
             if script.holding:
                 np.testing.assert_allclose(q, script.q_endpoints[(script.leg_index + 1) % 2], atol=1e-6)
+                assert all(not entry[1].visible for entry in script.ghost_entries)
+                assert len(script.orig_ee_pts) >= 2 and len(script.ee_trail) >= 2
+                assert script.last_witnesses is None
+                leg_summaries.setdefault(script.leg_index, (script.ghost_hit_triggered, script.max_ee_deviation_m))
                 if script.leg_index == 1:
                     break
         else:
             pytest.fail("Editor playback did not complete the round trip")
         assert script.replan_counts["reused_prev"] > 0
         assert script.replan_counts["warm_start"] + script.replan_counts["global_fallback"] > 0
+        assert script.max_switch_pos_jump <= 1e-8
+        assert script.max_switch_vel_jump <= 1e-8
+        assert script.max_switch_acc_jump <= 1e-8
+        for leg in (0, 1):
+            hit, max_dev = leg_summaries[leg]
+            assert hit and leg in red_flashed_legs
+            assert 0.20 <= max_dev <= 0.28
+            # Compare tangents at equal distances so slowing down alone cannot hide a kink.
+            points = np.asarray(executed_points[leg])
+            arc = np.r_[0., np.linalg.norm(np.diff(points, axis=0), axis=1)].cumsum()
+            every_cm = np.arange(0., arc[-1], .01)
+            path = np.column_stack([np.interp(every_cm, arc, axis) for axis in points.T])
+            tangents = np.diff(path, axis=0)
+            tangents /= np.linalg.norm(tangents, axis=1)[:, None]
+            assert np.min(np.sum(tangents[1:] * tangents[:-1], axis=1)) > np.cos(np.deg2rad(35))
 
         monkeypatch.setattr(script.planner, "plan", lambda *args, **kwargs: failure)
         with pytest.raises(RuntimeError, match="blocked"):
-            script._start_next_leg()
+            start_next_leg(wait=True)
         assert script.leg_index == 1 and script.holding
         assert script.t_on_active == script.active_traj.duration
+    finally:
+        script._exit_tree()
+        ctx.clear_scene()
+        if previous_project:
+            ctx.set_project_path(previous_project)
+
+
+def test_reactive_replanning_editor_stop_during_init_cancels_ik_and_plan(monkeypatch):
+    project = Path(__file__).resolve().parents[2] / "examples" / "reactive_replanning"
+    playback = runpy.run_path(str(project / "scripts" / "play.py"))
+    script = playback["Script"]()
+    ctx = gobot.app.context()
+    previous_project = ctx.project_path
+    ik_calls = 0
+    plan_calls = 0
+
+    orig_from_snapshot = PlanningWorld.from_snapshot
+
+    def stop_on_first_world(*args, **kwargs):
+        world = orig_from_snapshot(*args, **kwargs)
+        script._exit_tree()
+        return world
+
+    def count_ik(self, *args, **kwargs):
+        nonlocal ik_calls
+        ik_calls += 1
+        raise AssertionError("solve_ik should not run after Stop during init")
+
+    def count_plan(self, *args, **kwargs):
+        nonlocal plan_calls
+        plan_calls += 1
+        raise AssertionError("plan should not run after Stop during init")
+
+    try:
+        ctx.set_project_path(str(project))
+        ctx.load_scene("res://world.jscn")
+        monkeypatch.setattr(PlanningWorld, "from_snapshot", stop_on_first_world)
+        monkeypatch.setattr(MotionPlanner, "solve_ik", count_ik)
+        monkeypatch.setattr(MotionPlanner, "plan", count_plan)
+        script._attach(ctx.root, ctx.root, ctx)
+        script._ready()
+        assert script.init_event.wait(10)
+        assert ik_calls == 0
+        assert plan_calls == 0
+        assert script.init_data is None
+        assert script.init_error is None
+        script._process(0.016)
+        assert not script.ready
+    finally:
+        script._exit_tree()
+        ctx.clear_scene()
+        if previous_project:
+            ctx.set_project_path(previous_project)
+
+
+def test_reactive_replanning_editor_mid_motion_late_replan_and_tail_rounding():
+    from concurrent.futures import Future
+
+    project = Path(__file__).resolve().parents[2] / "examples" / "reactive_replanning"
+    playback = runpy.run_path(str(project / "scripts" / "play.py"))
+    script = playback["Script"]()
+    ctx = gobot.app.context()
+    previous_project = ctx.project_path
+    try:
+        ctx.set_project_path(str(project))
+        ctx.load_scene("res://world.jscn")
+        snapshot = ctx.compile_physics_scene_snapshot()
+        observer = PlanningWorld.from_snapshot(snapshot, {"panda": "panda_link0"})
+        script._attach(ctx.root, ctx.root, ctx)
+        script._ready()
+        assert script.init_event.wait(10)
+        script._finish_init()
+        pairs = [i for i, pair in enumerate(observer.collision_pairs) if script.obs_shape in pair]
+
+        # Advance cleanly into mid-motion (non-zero velocity) on the real non-blocking _process path.
+        for _ in range(120):
+            if script._pending_replan is not None:
+                script._pending_replan["future"].result(timeout=10)
+            script._process(0.016)
+            _, dq, _ = script.active_traj.sample(script.t_on_active)
+            if (
+                not script.holding
+                and np.linalg.norm(dq) > 0.25
+                and 0.010 <= script.t_on_active <= script.verified_until - 0.010
+                and script._pending_replan is not None
+            ):
+                break
+        else:
+            pytest.fail("Did not reach mid-motion state with non-zero velocity")
+
+        # Hold the upcoming background replan with a controllable Future while moving at non-zero speed.
+        pending = script._pending_replan
+        assert pending is not None
+        real_payload = pending["future"].result(timeout=10)
+        gate_future: Future = Future()
+        pending["future"] = gate_future
+
+        expected_switch_t = script.verified_until
+        expected_t_leg = script.t_leg + (script.verified_until - script.t_on_active)
+        source_traj = script.active_traj
+
+        # 1. This frame crosses verified_until: must stop exactly at the verified boundary.
+        script._process(0.030)
+        assert script.active_traj is source_traj
+        assert abs(script.t_on_active - expected_switch_t) <= 1e-9
+        assert abs(script.t_leg - expected_t_leg) <= 1e-9
+        assert script.late_replan_frames == 1
+        frozen_obs = np.asarray(script.obstacle_node.position, dtype=np.float64).copy()
+        q_at_boundary, dq_at_boundary, _ = script.active_traj.sample(script.t_on_active)
+        assert np.linalg.norm(dq_at_boundary) > 0.20
+
+        # 2. Stay frozen across 3 more late frames while maintaining safe obstacle clearance.
+        for k in range(3):
+            script._process(0.016)
+            assert script.active_traj is source_traj
+            assert abs(script.t_on_active - expected_switch_t) <= 1e-9
+            assert abs(script.t_leg - expected_t_leg) <= 1e-9
+            np.testing.assert_allclose(script.obstacle_node.position, frozen_obs, atol=1e-9)
+            assert script.late_replan_frames == 2 + k
+            observer.update_obstacle_pose(script.obs_shape, script.obstacle_node.position)
+            assert np.min(observer.collision_distances(q_at_boundary, verify_original=True)[pairs]) >= script.cfg.world_margin - 1e-6
+
+        # 3. Release the delayed Future: next non-blocking _process() must switch cleanly and resume motion.
+        gate_future.set_result(real_payload)
+        script._process(0.016)
+        assert script.active_traj is real_payload["res"].trajectory
+        assert abs(script.t_on_active - 0.016) <= 1e-9
+        assert script.t_leg > expected_t_leg + 0.015
+        assert script.max_switch_pos_jump <= 1e-8
+        assert script.max_switch_vel_jump <= 1e-8
+        assert script.max_switch_acc_jump <= 1e-8
+
+        # 4. Complete leg 1 with varied tail frame intervals and verify 1-ULP tail rounding never stalls.
+        tail_dts = (0.013, 0.019, 0.007, 0.023, 0.011)
+        for step in range(900):
+            if script._pending_replan is not None:
+                script._pending_replan["future"].result(timeout=10)
+            if script._pending_next_leg is not None:
+                script._pending_next_leg.result(timeout=10)
+            script._process(tail_dts[step % len(tail_dts)])
+            if not script.holding:
+                q, _, _ = script.active_traj.sample(script.t_on_active)
+                observer.update_obstacle_pose(script.obs_shape, script.obstacle_node.position)
+                assert np.min(observer.collision_distances(q, verify_original=True)[pairs]) >= script.cfg.world_margin - 1e-6
+            if script.holding and script.leg_index == 1:
+                break
+        else:
+            pytest.fail("Round trip stalled after mid-motion late replan recovery")
+
+        # 5. Explicitly verify 1-ULP remaining duration at the final verified window cannot stall.
+        if script._pending_next_leg is not None:
+            script._pending_next_leg.result(timeout=10)
+        script._start_next_leg(wait=True)
+        assert not script.holding
+        if script._pending_replan is not None:
+            script._pending_replan["future"].result(timeout=10)
+            script._pending_replan = None
+        dur = float(script.active_traj.duration)
+        script.verified_until = dur
+        script.t_on_active = float(np.nextafter(dur, 0.0))
+        script.tick_remaining = 0.0
+        script._process(0.013)
+        assert script.holding
+        assert script.t_on_active == dur
     finally:
         script._exit_tree()
         ctx.clear_scene()

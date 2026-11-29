@@ -10,15 +10,12 @@ Open the project from the repository root and click **Play**:
 uv run gobot_editor --path examples/reactive_replanning/
 ```
 
-The hand starts at the green **Start** marker in both Edit and Play. The demo uses the same simplified collision hulls as [Panda TrajOpt](../panda_trajopt/README.md). For reference meshes and joint limits, see the [Franka robot description](https://github.com/frankarobotics/franka_ros/tree/develop/franka_description) and the [MuJoCo Menagerie Panda](https://github.com/google-deepmind/mujoco_menagerie/tree/main/franka_emika_panda).
+In **Play** mode, `scripts/play.py` visualizes mid-motion obstacle interception with an original-plan ghost arm:
 
-In **Play** mode, `scripts/play.py` smoothly sweeps **MovingObstacle** into the workspace corridor between **Start** and **Goal** while running 20 Hz `MotionPlanner.replan(...)` with strict CCD and continuous $C^1$ boundary handoff:
-
-- **Cyan curve**: live replanned end-effector trajectory
-- **Yellow trail**: executed end-effector path
-- **Red segments**: active collision witnesses
-
-The editor replans every 50 ms of playback time. It checks the box at the midpoint of each straight sweep and adds half its travel distance to the clearance margin, covering the box positions drawn between updates. A solver retry can pause playback. If planning fails, the editor Console reports the cause and the script stops advancing the robot.
+- **Departure**: draws the full **pink** original end-effector path and hides the ghost arm while it overlaps the live Panda.
+- **Mid-motion intercept**: once the end-effector covers 28% of the original arc length, **MovingObstacle** (8 cm wide) sweeps over 0.30 s to the workspace midline offset 18 cm toward the destination.
+- **Divergence & collision feedback**: the translucent **pink ghost** continues along the departure trajectory on the original clock and briefly flashes colliding links **red** on first real contact with the obstacle, while the solid Panda replans at 20 Hz (strict CCD, jerk-limited quintic splines with continuous joint position, velocity and acceleration at each handoff) onto the **cyan** avoidance path and leaves a **yellow** executed trail.
+- **Arrival & mirror**: pauses briefly at the destination keeping the **pink** original path and **yellow** executed trail visible for side-by-side comparison, then mirrors on the return leg.
 
 In **Edit** mode (without clicking Play), you can also use the **Motion Planning** panel to plan a path, drag **MovingObstacle** into the corridor to observe the trajectory turn **Stale**, and click **Re-Plan**.
 
