@@ -82,10 +82,13 @@ class SolverConfig:
     strict_ccd: bool = False
     dt: float | None = None
     retime: bool = True
+    retimer: str = "builtin"
 
     def __post_init__(self) -> None:
         if self.spline_order not in (3, 5):
             raise ValueError("spline_order must be 3 (cubic Hermite) or 5 (quintic Hermite)")
+        if self.retimer not in ("builtin", "toppra"):
+            raise ValueError("retimer must be 'builtin' or 'toppra'")
         if not math.isfinite(self.velocity_scale) or self.velocity_scale <= 0.0:
             raise ValueError("velocity_scale must be finite and positive")
         if not math.isfinite(self.acceleration_scale) or self.acceleration_scale <= 0.0:
@@ -94,6 +97,13 @@ class SolverConfig:
             raise ValueError("jerk_scale must be finite and positive")
         if self.dt is not None and (not math.isfinite(self.dt) or self.dt <= 0.0):
             raise ValueError("dt must be finite and positive")
+        if self.retimer == "toppra":
+            if self.dt is not None or not self.retime:
+                raise ValueError("retimer='toppra' requires free timing (dt=None, retime=True)")
+            if not self.stop_at_endpoints:
+                raise ValueError(
+                    "retimer='toppra' requires stop_at_endpoints=True in Step 1 (stationary start and end)"
+                )
 
     @property
     def effective_world_margin(self) -> float:
@@ -151,6 +161,13 @@ class MotionPlanRequest:
             _validate_manifold_constraints(self.manifold_constraints)
         if self.start_acceleration is not None and self.config.spline_order != 5:
             raise ValueError("start_acceleration is only supported when config.spline_order == 5")
+        if self.config.retimer == "toppra" and (
+            self.start_velocity is not None or self.start_acceleration is not None
+        ):
+            raise ValueError(
+                "retimer='toppra' supports stationary start only in Step 1 "
+                "(start_velocity=None, start_acceleration=None)"
+            )
 
 
 @dataclass(frozen=True)

@@ -1374,6 +1374,37 @@ inline TrajectoryNative retime_candidate(const RowMatrixXd& positions,
 
 }  // namespace retime_detail
 
+enum class RetimerType { Builtin, Toppra };
+
+inline RetimerType parse_retimer_type(const std::string& name) {
+    if (name == "builtin") return RetimerType::Builtin;
+    if (name == "toppra") return RetimerType::Toppra;
+    throw std::invalid_argument("retimer must be 'builtin' or 'toppra'");
+}
+
+inline std::string retimer_type_name(RetimerType retimer) {
+    return (retimer == RetimerType::Toppra) ? "toppra" : "builtin";
+}
+
+bool gobot_planning_has_toppra() noexcept;
+
+struct ToppraRetimeOutput {
+    TrajectoryNative trajectory;
+    std::vector<int> waypoint_indices;      // size = input T: maps input waypoint k -> row in trajectory.positions
+    std::vector<int> segment_to_input_seg;  // size = trajectory.num_waypoints() - 1: maps output seg -> input seg
+};
+
+ToppraRetimeOutput retime_candidate_toppra(
+    const RowMatrixXd& positions,
+    const Eigen::VectorXd& velocity_limits,
+    const Eigen::VectorXd& acceleration_limits,
+    bool stop_at_endpoints,
+    const Eigen::VectorXd* knot_velocity_scales = nullptr,
+    const Eigen::VectorXd* jerk_limits = nullptr,
+    int spline_order = 3,
+    const Eigen::VectorXd* lower_limits = nullptr,
+    const Eigen::VectorXd* upper_limits = nullptr);
+
 inline TrajectoryNative retime_trajectory(const RowMatrixXd& positions,
                                           const Eigen::VectorXd& velocity_limits,
                                           const Eigen::VectorXd& acceleration_limits,
@@ -1386,8 +1417,33 @@ inline TrajectoryNative retime_trajectory(const RowMatrixXd& positions,
                                           const Eigen::VectorXd* start_velocity = nullptr,
                                           const Eigen::VectorXd* start_acceleration = nullptr,
                                           const Eigen::VectorXd* lower_limits = nullptr,
-                                          const Eigen::VectorXd* upper_limits = nullptr) {
-    auto traj = retime_detail::retime_candidate(
+                                          const Eigen::VectorXd* upper_limits = nullptr,
+                                          RetimerType retimer = RetimerType::Builtin) {
+    TrajectoryNative traj;
+    if (retimer == RetimerType::Toppra) {
+        if (has_dt) {
+            throw std::invalid_argument("retimer='toppra' requires free timing (dt=None)");
+        }
+        if (start_velocity != nullptr || start_acceleration != nullptr) {
+            throw std::invalid_argument(
+                "retimer='toppra' supports stationary start only in Step 1 (start_velocity=None, start_acceleration=None)");
+        }
+        if (!stop_at_endpoints) {
+            throw std::invalid_argument(
+                "retimer='toppra' requires stop_at_endpoints=True in Step 1 (stationary start and end)");
+        }
+        auto toppra_out = retime_candidate_toppra(
+            positions, velocity_limits, acceleration_limits, stop_at_endpoints,
+            knot_velocity_scales, jerk_limits, spline_order, lower_limits, upper_limits);
+        traj = std::move(toppra_out.trajectory);
+        const auto bounds = check_trajectory_bounds(
+            traj, velocity_limits, acceleration_limits,
+            true, true, 1e-5, lower_limits, upper_limits, jerk_limits, spline_order == 5);
+        if (!bounds.ok) throw std::invalid_argument(bounds.reason);
+        return traj;
+    }
+
+    traj = retime_detail::retime_candidate(
         positions, velocity_limits, acceleration_limits, stop_at_endpoints, has_dt, dt, knot_velocity_scales,
         jerk_limits, spline_order, start_velocity, start_acceleration, lower_limits, upper_limits);
     if (start_velocity || start_acceleration || lower_limits || upper_limits) {

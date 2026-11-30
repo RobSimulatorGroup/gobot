@@ -49,6 +49,7 @@ set(GOBOT_VERSION_COMMIT "" CACHE STRING "Git commit or build identifier embedde
 
 option(GOB_BUILD_TESTS "build tests" OFF)
 option(GOB_BUILD_COAL "build the Coal CPU collision backend for motion planning" ON)
+option(GOB_BUILD_TOPPRA "build the optional upstream C++ TOPP-RA time-parameterization backend" ON)
 option(GOB_BUILD_OPENUSD "build OpenUSD scene importer support" OFF)
 option(GOB_BUNDLE_OPENUSD_RUNTIME
        "install the OpenUSD runtime libraries and plugin resources with Gobot"

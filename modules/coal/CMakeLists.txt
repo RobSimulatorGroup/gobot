@@ -21,11 +21,44 @@ endif()
 
 # Standalone C++ motion planning library (no Python/pybind11 dependency) for C++ engine,
 # editor tools, C++ unit tests, and the thin Python binding module.
-add_library(gobot_planning SHARED planning_lib.cpp)
+add_library(gobot_planning SHARED planning_lib.cpp planning_retime_toppra.cpp)
 add_dependencies(gobot_planning gobot_coal_sdk)
 target_include_directories(gobot_planning PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_include_directories(gobot_planning SYSTEM PUBLIC "${coal_source}/include" "${coal_build}/include")
 target_link_libraries(gobot_planning PUBLIC Eigen3::Eigen "${coal_lib}")
+if(GOB_BUILD_TOPPRA)
+    include(GenerateExportHeader)
+    set(toppra_root "${GOBOT_ROOT_DIR}/3rdparty/toppra")
+    set(toppra_src "${toppra_root}/src")
+    set(toppra_gen "${CMAKE_CURRENT_BINARY_DIR}/toppra_gen")
+    add_library(gobot_toppra STATIC
+        "${toppra_src}/toppra/algorithm.cpp"
+        "${toppra_src}/toppra/algorithm/toppra.cpp"
+        "${toppra_src}/toppra/constraint.cpp"
+        "${toppra_src}/toppra/constraint/linear_joint_acceleration.cpp"
+        "${toppra_src}/toppra/constraint/linear_joint_velocity.cpp"
+        "${toppra_src}/toppra/geometric_path.cpp"
+        "${toppra_src}/toppra/geometric_path/piecewise_poly_path.cpp"
+        "${toppra_src}/toppra/parametrizer.cpp"
+        "${toppra_src}/toppra/parametrizer/const_accel.cpp"
+        "${toppra_src}/toppra/parametrizer/spline.cpp"
+        "${toppra_src}/toppra/solver.cpp"
+        "${toppra_src}/toppra/solver/seidel.cpp"
+    )
+    set_property(TARGET gobot_toppra PROPERTY POSITION_INDEPENDENT_CODE ON)
+    file(MAKE_DIRECTORY "${toppra_gen}/toppra")
+    generate_export_header(gobot_toppra
+        BASE_NAME toppra
+        EXPORT_FILE_NAME "${toppra_gen}/toppra/export.hpp"
+        STATIC_DEFINE TOPPRA_STATIC_DEFINE
+    )
+    target_compile_definitions(gobot_toppra PUBLIC TOPPRA_STATIC_DEFINE)
+    target_include_directories(gobot_toppra SYSTEM PUBLIC "${toppra_src}" "${toppra_gen}")
+    target_link_libraries(gobot_toppra PUBLIC Eigen3::Eigen)
+    target_link_libraries(gobot_planning PRIVATE gobot_toppra)
+    target_compile_definitions(gobot_planning PUBLIC GOBOT_PLANNING_HAS_TOPPRA=1)
+    install(FILES "${toppra_root}/LICENSE" DESTINATION gobot/licenses RENAME TOPPRA-LICENSE.txt COMPONENT python)
+endif()
 if(TARGET TBB::tbb)
     target_link_libraries(gobot_planning PUBLIC TBB::tbb)
     target_compile_definitions(gobot_planning PUBLIC GOBOT_PLANNING_HAS_TBB=1)

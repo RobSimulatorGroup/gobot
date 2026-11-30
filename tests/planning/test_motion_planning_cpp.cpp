@@ -2954,3 +2954,191 @@ TEST(MotionPlanningCpp, CancelDuringDirectManifoldResampling) {
     EXPECT_TRUE(result.waypoints.empty());
     EXPECT_TRUE(result.dense_waypoints.empty());
 }
+
+TEST(MotionPlanningCpp, ToppraRetimerBackendAndPlanIntegration) {
+    if (!gp::gobot_planning_has_toppra()) {
+        gp::RowMatrixXd q(2, 1);
+        q << 0.0, 1.0;
+        const Eigen::VectorXd ones = Eigen::VectorXd::Ones(1);
+        EXPECT_THROW(
+            gp::retime_trajectory(q, ones, ones, true, false, 0.0, nullptr, nullptr, 3, nullptr, nullptr, nullptr, nullptr,
+                                  gp::RetimerType::Toppra),
+            std::runtime_error);
+        GTEST_SKIP() << "Built with GOB_BUILD_TOPPRA=OFF";
+    }
+
+    // 1. 1-DOF analytic time optimality: distance 1 rad, vmax = 1 rad/s, amax = 1 rad/s^2 -> 2.00 s.
+    {
+        gp::RowMatrixXd q(2, 1);
+        q << 0.0, 1.0;
+        const Eigen::VectorXd vmax = Eigen::VectorXd::Constant(1, 1.0);
+        const Eigen::VectorXd amax = Eigen::VectorXd::Constant(1, 1.0);
+        const auto traj = gp::retime_trajectory(
+            q, vmax, amax, true, false, 0.0, nullptr, nullptr, 3, nullptr, nullptr, nullptr, nullptr,
+            gp::RetimerType::Toppra);
+        EXPECT_NEAR(traj.duration(), 2.0, 1e-3);
+        EXPECT_NEAR(traj.positions(0, 0), 0.0, 1e-12);
+        EXPECT_NEAR(traj.positions(traj.num_waypoints() - 1, 0), 1.0, 1e-12);
+        EXPECT_NEAR(traj.velocities(0, 0), 0.0, 1e-12);
+        EXPECT_NEAR(traj.velocities(traj.num_waypoints() - 1, 0), 0.0, 1e-12);
+        const auto chk = gp::check_trajectory_bounds(traj, vmax, amax, true, true, 1e-5);
+        EXPECT_TRUE(chk.ok) << chk.reason;
+    }
+
+    // 2. Duplicate endpoint waypoints (stop_at_endpoints SQP convention) & stationary path.
+    {
+        gp::RowMatrixXd q_dup(5, 1);
+        q_dup << 0.0, 0.0, 0.5, 1.0, 1.0;
+        const Eigen::VectorXd vmax = Eigen::VectorXd::Constant(1, 1.0);
+        const Eigen::VectorXd amax = Eigen::VectorXd::Constant(1, 1.0);
+        const auto out = gp::retime_candidate_toppra(q_dup, vmax, amax, true, nullptr, nullptr, 3);
+        EXPECT_NEAR(out.trajectory.duration(), 2.0, 1e-3);
+        ASSERT_EQ(out.waypoint_indices.size(), 5u);
+        EXPECT_EQ(out.waypoint_indices[0], 0);
+        EXPECT_EQ(out.waypoint_indices[1], 0);
+        EXPECT_EQ(out.waypoint_indices[3], out.trajectory.num_waypoints() - 1);
+        EXPECT_EQ(out.waypoint_indices[4], out.trajectory.num_waypoints() - 1);
+        EXPECT_NEAR(out.trajectory.positions(out.waypoint_indices[2], 0), 0.5, 1e-9);
+
+        gp::RowMatrixXd q_stat(3, 2);
+        q_stat << 0.2, -0.4, 0.2, -0.4, 0.2, -0.4;
+        const Eigen::VectorXd v2 = Eigen::VectorXd::Constant(2, 2.0);
+        const Eigen::VectorXd a2 = Eigen::VectorXd::Constant(2, 5.0);
+        const auto stat_out = gp::retime_candidate_toppra(q_stat, v2, a2, true, nullptr, nullptr, 5);
+        EXPECT_EQ(stat_out.trajectory.num_waypoints(), 2);
+        EXPECT_DOUBLE_EQ(stat_out.trajectory.velocities.cwiseAbs().maxCoeff(), 0.0);
+        EXPECT_DOUBLE_EQ(stat_out.trajectory.accelerations.cwiseAbs().maxCoeff(), 0.0);
+
+        // Interior duplicate waypoints must preserve an exact mid-trajectory stop (not be erased as a no-op).
+        gp::RowMatrixXd q_stop(4, 1);
+        q_stop << 0.0, 0.5, 0.5, 1.0;
+        const auto stop_c3 = gp::retime_candidate_toppra(q_stop, vmax, amax, true, nullptr, nullptr, 3);
+        EXPECT_NEAR(stop_c3.trajectory.duration(), 2.0 * std::sqrt(2.0), 2e-3);
+        EXPECT_EQ(stop_c3.waypoint_indices[1], stop_c3.waypoint_indices[2]);
+        EXPECT_NEAR(stop_c3.trajectory.positions(stop_c3.waypoint_indices[1], 0), 0.5, 1e-12);
+        EXPECT_NEAR(stop_c3.trajectory.velocities(stop_c3.waypoint_indices[1], 0), 0.0, 1e-12);
+
+        const Eigen::VectorXd j1 = Eigen::VectorXd::Constant(1, 20.0);
+        const auto stop_c5 = gp::retime_candidate_toppra(q_stop, vmax, amax, true, nullptr, &j1, 5);
+        EXPECT_EQ(stop_c5.waypoint_indices[1], stop_c5.waypoint_indices[2]);
+        EXPECT_NEAR(stop_c5.trajectory.velocities(stop_c5.waypoint_indices[1], 0), 0.0, 1e-12);
+        EXPECT_NEAR(stop_c5.trajectory.accelerations(stop_c5.waypoint_indices[1], 0), 0.0, 1e-12);
+        const auto chk_stop5 = gp::check_trajectory_bounds(stop_c5.trajectory, vmax, amax, true, true, 1e-5, nullptr, nullptr, &j1, true);
+        EXPECT_TRUE(chk_stop5.ok) << chk_stop5.reason;
+
+        // Non-finite waypoints (NaN / Inf) and non-finite knot_velocity_scales must throw (never skipped as duplicates).
+        gp::RowMatrixXd q_nan(3, 1);
+        q_nan << 0.0, std::numeric_limits<double>::quiet_NaN(), 1.0;
+        EXPECT_THROW(gp::retime_candidate_toppra(q_nan, vmax, amax, true, nullptr, nullptr, 3), std::invalid_argument);
+        gp::RowMatrixXd q_inf(3, 1);
+        q_inf << 0.0, std::numeric_limits<double>::infinity(), 1.0;
+        EXPECT_THROW(gp::retime_candidate_toppra(q_inf, vmax, amax, true, nullptr, nullptr, 3), std::invalid_argument);
+        gp::RowMatrixXd q_ok(3, 1);
+        q_ok << 0.0, 0.5, 1.0;
+        Eigen::VectorXd ks_nan(3);
+        ks_nan << 1.0, std::numeric_limits<double>::quiet_NaN(), 1.0;
+        EXPECT_THROW(gp::retime_candidate_toppra(q_ok, vmax, amax, true, &ks_nan, nullptr, 3), std::invalid_argument);
+    }
+
+    // 3. Interior knot damping (0.5 and 0.0 stop-split) for cubic and C^2 quintic.
+    {
+        gp::RowMatrixXd q(5, 2);
+        q << 0.0, 0.0,
+             0.3, 0.1,
+             0.6, 0.4,
+             0.9, 0.3,
+             1.2, 0.0;
+        const Eigen::VectorXd vmax = Eigen::VectorXd::Constant(2, 2.0);
+        const Eigen::VectorXd amax = Eigen::VectorXd::Constant(2, 6.0);
+        const Eigen::VectorXd jmax = Eigen::VectorXd::Constant(2, 60.0);
+        Eigen::VectorXd ks(5);
+        ks << 1.0, 0.5, 0.0, 1.0, 1.0;
+
+        for (int order : {3, 5}) {
+            const auto out = gp::retime_candidate_toppra(q, vmax, amax, true, &ks, &jmax, order);
+            const auto chk = gp::check_trajectory_bounds(
+                out.trajectory, vmax, amax, true, true, 1e-5, nullptr, nullptr, &jmax, order == 5);
+            EXPECT_TRUE(chk.ok) << "order=" << order << " reason=" << chk.reason;
+            const int mid_row = out.waypoint_indices[2];
+            EXPECT_NEAR(out.trajectory.velocities.row(mid_row).norm(), 0.0, 1e-9);
+            EXPECT_NEAR((out.trajectory.positions.row(mid_row) - q.row(2)).norm(), 0.0, 1e-9);
+        }
+    }
+
+    // 4. End-to-end MotionPlannerNative::plan() with RetimerType::Toppra (order 3 & 5, strict CCD, waypoint_indices).
+    {
+        const auto world = make_planar_arm_world();
+        // Add an obstacle so continuous strict CCD runs against a real collision pair.
+        auto obs_shape = std::make_shared<gp::CollisionShape>();
+        obs_shape->label = "toppra_obs";
+        obs_shape->kind = 1;
+        obs_shape->box_half_size = gp::Vec3(0.06, 0.06, 0.06);
+        obs_shape->convex = std::make_shared<coal::Box>(gp::Vec3(0.12, 0.12, 0.12));
+        obs_shape->finalize_bounds();
+        gp::WorldShape ws;
+        ws.name = "obs/box";
+        ws.link_key = "obs::box";
+        ws.body_id = -1;
+        ws.local_frame.setZero();
+        ws.local_frame.leftCols<3>() = gp::Mat3::Identity();
+        ws.local_frame.col(3) = gp::Vec3(0.8, 0.8, 0.0);
+        ws.shape = obs_shape;
+        world->add_shape(ws);
+
+        gp::MotionPlannerNative planner(world);
+        const Eigen::Vector2d q_start(0.1, 0.2);
+        const Eigen::Vector2d q_mid(0.5, 0.6);
+        const Eigen::Vector2d q_goal(0.9, 0.3);
+
+        for (int order : {3, 5}) {
+            gp::MotionPlanRequestNative req;
+            req.start_q = q_start;
+            req.goal_qs = {q_goal};
+            req.joint_targets = {{5, q_mid}};
+            req.config.waypoints = 12;
+            req.config.stop_at_endpoints = true;
+            req.config.strict_ccd = true;
+            req.config.spline_order = order;
+            req.config.retimer = gp::RetimerType::Toppra;
+
+            const auto res = planner.plan(req);
+            ASSERT_TRUE(res.success) << "order=" << order << " reason=" << res.reason;
+            EXPECT_EQ(res.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+            ASSERT_EQ(res.waypoint_indices.size(), 12u);
+            EXPECT_NEAR((res.trajectory.positions.row(res.waypoint_indices[5]).transpose() - q_mid).norm(), 0.0, 1e-5);
+            EXPECT_NEAR(res.trajectory.velocities.row(0).norm(), 0.0, 1e-12);
+            EXPECT_NEAR(res.trajectory.velocities.row(res.trajectory.num_waypoints() - 1).norm(), 0.0, 1e-12);
+            if (order == 5) {
+                EXPECT_NEAR(res.trajectory.accelerations.row(0).norm(), 0.0, 1e-12);
+                EXPECT_NEAR(res.trajectory.accelerations.row(res.trajectory.num_waypoints() - 1).norm(), 0.0, 1e-12);
+            }
+        }
+
+        // 5. Explicit rejections for unsupported Step-1 TOPP-RA modes.
+        gp::MotionPlanRequestNative bad_req;
+        bad_req.start_q = q_start;
+        bad_req.goal_qs = {q_goal};
+        bad_req.config.retimer = gp::RetimerType::Toppra;
+        bad_req.config.stop_at_endpoints = false;
+        EXPECT_THROW(planner.plan(bad_req), std::invalid_argument);
+
+        bad_req.config.stop_at_endpoints = true;
+        bad_req.config.has_dt = true;
+        bad_req.config.dt = 0.1;
+        EXPECT_THROW(planner.plan(bad_req), std::invalid_argument);
+
+        bad_req.config.has_dt = false;
+        bad_req.has_start_velocity = true;
+        bad_req.start_velocity = Eigen::Vector2d(0.1, 0.0);
+        EXPECT_THROW(planner.plan(bad_req), std::invalid_argument);
+
+        gp::ReplanRequestNative rep_req;
+        rep_req.q_now = q_start;
+        rep_req.dq_now = Eigen::Vector2d::Zero();
+        rep_req.has_goal = true;
+        rep_req.goal_qs = {q_goal};
+        rep_req.config.stop_at_endpoints = true;
+        rep_req.config.retimer = gp::RetimerType::Toppra;
+        EXPECT_THROW(planner.replan(rep_req), std::invalid_argument);
+    }
+}

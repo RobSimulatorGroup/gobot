@@ -106,6 +106,7 @@ def _config_to_native_dict(cfg: SolverConfig) -> dict:
         "strict_ccd": bool(cfg.strict_ccd),
         "dt": None if cfg.dt is None else float(cfg.dt),
         "retime": bool(cfg.retime),
+        "retimer": str(cfg.retimer),
     }
 
 
@@ -309,7 +310,7 @@ class MotionPlanner:
         snap=None,
         manifold_constraints=None,
         active_mask=None,
-    ) -> tuple[Trajectory | None, float, str | None]:
+    ) -> tuple[Trajectory | None, np.ndarray | None, float, str | None]:
         """Single unified C++ Hermite retiming, continuous CCD & continuous manifold verification path."""
         target = self.world._native if snap is None else snap
         traj_dict, retime_ms, err = target.finalize_trajectory(
@@ -318,7 +319,8 @@ class MotionPlanner:
             manifold_constraints,
             active_mask,
         )
-        return _trajectory_from_native(traj_dict), float(retime_ms), err
+        wp_indices = None if traj_dict is None else traj_dict.get("waypoint_indices")
+        return _trajectory_from_native(traj_dict), wp_indices, float(retime_ms), err
 
     def plan(self, request: MotionPlanRequest) -> PlanResult:
         """Plan a trajectory for a single declarative MotionPlanRequest."""
@@ -769,7 +771,7 @@ class MotionPlanner:
                               world_version=pinned_ver)
 
         winner = min(succeeded, key=lambda r: r.cost)
-        traj, retime_ms, retime_err = self._finalize_trajectory(winner.positions, cfg, snap=pinned)
+        traj, wp_indices, retime_ms, retime_err = self._finalize_trajectory(winner.positions, cfg, snap=pinned)
         diag = PlanDiagnostics(
             total_ms=(perf_counter() - t_start) * 1000.0, ik_ms=ik_ms, seed_ms=seed_ms,
             sqp_ms=winner.sqp_ms, validate_ms=winner.validate_ms, retime_ms=retime_ms,
@@ -779,7 +781,7 @@ class MotionPlanner:
         return PlanResult(
             traj, winner.initial_positions, winner.goal_index, retime_err, diag,
             world_version=pinned_ver,
-            waypoint_indices=None if traj is None else np.arange(traj.positions.shape[0], dtype=np.int64),
+            waypoint_indices=wp_indices,
         )
 
     def _plan_warp_batch(self, requests: Sequence[MotionPlanRequest], *, chunk_size: int) -> tuple[PlanResult, ...]:
@@ -848,7 +850,9 @@ class MotionPlanner:
                             world_version=pinned_ver,
                         )
                     else:
-                        traj, retime_ms, retime_err = self._finalize_trajectory(sqp_res.positions, cfg, snap=pinned)
+                        traj, wp_indices, retime_ms, retime_err = self._finalize_trajectory(
+                            sqp_res.positions, cfg, snap=pinned
+                        )
                         all_results[row_i] = PlanResult(
                             traj, sqp_res.initial_positions, sqp_res.goal_index, retime_err,
                             PlanDiagnostics(
@@ -858,7 +862,7 @@ class MotionPlanner:
                                 seed_strategy=sqp_res.seed_strategy, witnesses=sqp_res.witnesses,
                             ),
                             world_version=pinned_ver,
-                            waypoint_indices=None if traj is None else np.arange(traj.positions.shape[0], dtype=np.int64),
+                            waypoint_indices=wp_indices,
                         )
         return tuple(r for r in all_results if r is not None)
 

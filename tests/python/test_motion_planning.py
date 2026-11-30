@@ -3579,3 +3579,177 @@ def test_gpu_benchmark_verifier_checks_endpoints_and_waypoint_mapping(simple_sna
     assert verify(via)
     assert not verify(via, replace(result, waypoint_indices=None))
     assert not verify(replace(req, waypoint_targets={2: start}))
+
+
+def test_toppra_retimer_analytic_bounds_and_step1_guards(simple_snapshot):
+    from gobot.planning import has_toppra_retimer, retime_trajectory
+    from gobot.planning.retime import check_trajectory_bounds
+
+    if not has_toppra_retimer():
+        pytest.skip("Built with GOB_BUILD_TOPPRA=OFF")
+
+    # 1. Analytic 1-DOF optimality: 1 rad, vmax=1 rad/s, amax=1 rad/s^2 -> 2.00 s exact.
+    vmax = np.array([1.0], dtype=np.float64)
+    amax = np.array([1.0], dtype=np.float64)
+    t1 = retime_trajectory(
+        np.array([[0.0], [1.0]]), vmax, amax, stop_at_endpoints=True, spline_order=3, retimer="toppra"
+    )
+    assert t1.duration == pytest.approx(2.0, abs=1e-3)
+    ok, reason, _ = check_trajectory_bounds(t1, vmax, amax)
+    assert ok, reason
+
+    # 2. Duplicate start/end waypoints preserve identical duration and endpoint velocities.
+    t_dup = retime_trajectory(
+        np.array([[0.0], [0.0], [0.5], [1.0], [1.0]]), vmax, amax, stop_at_endpoints=True, spline_order=3, retimer="toppra"
+    )
+    assert t_dup.duration == pytest.approx(2.0, abs=1e-3)
+    np.testing.assert_allclose(t_dup.velocities[0], 0.0, atol=1e-12)
+    np.testing.assert_allclose(t_dup.velocities[-1], 0.0, atol=1e-12)
+
+    # 2b. Interior duplicate waypoints must preserve an exact mid-trajectory stop (not be erased).
+    t_stop = retime_trajectory(
+        np.array([[0.0], [0.5], [0.5], [1.0]]), vmax, amax, stop_at_endpoints=True, spline_order=3, retimer="toppra"
+    )
+    assert t_stop.duration == pytest.approx(2.0 * np.sqrt(2.0), abs=2e-3)
+    mid_rows = np.where(np.isclose(t_stop.positions[:, 0], 0.5, atol=1e-9))[0]
+    assert len(mid_rows) >= 1 and np.allclose(t_stop.velocities[mid_rows], 0.0, atol=1e-12)
+
+    # 2c. Non-finite waypoints (NaN / Inf) must raise ValueError rather than being skipped as duplicates.
+    with pytest.raises(ValueError, match="finite"):
+        retime_trajectory(np.array([[0.0], [np.nan], [1.0]]), vmax, amax, stop_at_endpoints=True, retimer="toppra")
+    with pytest.raises(ValueError, match="finite"):
+        retime_trajectory(np.array([[0.0], [np.inf], [1.0]]), vmax, amax, stop_at_endpoints=True, retimer="toppra")
+
+    # 3. C^2 quintic with explicit jerk limits respects all bounds and zero endpoint vel/acc.
+    jmax = np.array([5.0], dtype=np.float64)
+    t5 = retime_trajectory(
+        np.array([[0.0], [0.25], [0.5], [0.75], [1.0]]),
+        vmax, amax, stop_at_endpoints=True, jerk_limits=jmax, spline_order=5, retimer="toppra",
+    )
+    ok5, reason5, _ = check_trajectory_bounds(t5, vmax, amax, jerk_limits=jmax, check_jerk=True)
+    assert ok5, reason5
+    np.testing.assert_allclose(t5.velocities[0], 0.0, atol=1e-12)
+    np.testing.assert_allclose(t5.velocities[-1], 0.0, atol=1e-12)
+    np.testing.assert_allclose(t5.accelerations[0], 0.0, atol=1e-12)
+    np.testing.assert_allclose(t5.accelerations[-1], 0.0, atol=1e-12)
+
+    # 4. Step-1 guards reject invalid retimer names, fixed dt, free endpoints, moving start, and replan().
+    with pytest.raises(ValueError, match="retimer"):
+        SolverConfig(retimer="unknown")
+    with pytest.raises(ValueError, match="stop_at_endpoints"):
+        SolverConfig(retimer="toppra", stop_at_endpoints=False)
+    with pytest.raises(ValueError, match="free timing"):
+        SolverConfig(retimer="toppra", stop_at_endpoints=True, dt=0.1)
+    with pytest.raises(ValueError, match="free timing"):
+        SolverConfig(retimer="toppra", stop_at_endpoints=True, retime=False)
+
+    cfg_toppra = SolverConfig(waypoints=8, stop_at_endpoints=True, strict_ccd=True, retimer="toppra")
+    with pytest.raises(ValueError, match="stationary start"):
+        MotionPlanRequest([0.0, 0.0, 0.0], [0.1, 0.0, 0.0], start_velocity=[0.1, 0.0, 0.0], config=cfg_toppra)
+
+    world = PlanningWorld.from_snapshot(simple_snapshot, {"planning": "base"})
+    planner = MotionPlanner(world, backend="coal")
+    with pytest.raises(ValueError, match="replan"):
+        planner.replan([-0.65, 0.35, 0.0], [0.0, 0.0, 0.0], goal=[-0.4, 0.35, 0.0], config=cfg_toppra)
+
+
+def test_gpu_mujoco_warp_toppra_waypoint_indices(simple_snapshot):
+    from gobot.planning import has_toppra_retimer
+
+    if not has_toppra_retimer():
+        pytest.skip("Built with GOB_BUILD_TOPPRA=OFF")
+    pytest.importorskip("mujoco_warp")
+    world = PlanningWorld.from_snapshot(simple_snapshot, {"planning": "base"})
+    planner = MotionPlanner(world, backend="mujoco_warp")
+    cfg = SolverConfig(waypoints=8, stop_at_endpoints=True, strict_ccd=True, retimer="toppra")
+    start = np.array([-0.65, 0.35, 0.0])
+    goal = np.array([-0.40, 0.35, 0.0])
+    outbound = MotionPlanRequest(start, goal, waypoint_targets={4: [-0.52, 0.38, 0.0]}, config=cfg)
+    inbound = MotionPlanRequest(goal, start, waypoint_targets={3: [-0.49, 0.42, 0.0]}, config=cfg)
+
+    single = planner.plan(outbound)
+    batch = planner.plan_batch([outbound, inbound])
+    assert len(batch.results) == 2
+    for request, result in ((outbound, single), (outbound, batch.results[0]), (inbound, batch.results[1])):
+        assert result.success, result.reason
+        indices = result.waypoint_indices
+        assert indices is not None and len(indices) == cfg.waypoints
+        assert result.trajectory.num_waypoints > cfg.waypoints
+        knots = result.trajectory.positions[indices]
+        np.testing.assert_allclose(knots[0], request.start, atol=1e-6)
+        np.testing.assert_allclose(knots[-1], request.goal, atol=1e-6)
+        for slot, target in request.waypoint_targets.items():
+            np.testing.assert_allclose(knots[slot], target, atol=1e-5)
+
+
+def test_toppra_curved_panda_obstacle_avoidance_and_strict_ccd(panda_snapshot):
+    from gobot.planning import has_toppra_retimer, retime_trajectory
+    from gobot.planning.retime import check_trajectory_bounds
+
+    if not has_toppra_retimer():
+        pytest.skip("Built with GOB_BUILD_TOPPRA=OFF")
+
+    snapshot, (start_xyz, goal_xyz, _) = panda_snapshot
+    ignored = [
+        (("panda", a), ("panda", b))
+        for a, b in (("panda_link0", "panda_link2"), ("panda_link4", "panda_link6"), ("panda_link7", "panda_hand"))
+    ]
+    world = PlanningWorld.from_snapshot(snapshot, {"panda": "panda_link0"}, ignored_link_pairs=ignored)
+    world.set_jerk_limits(np.minimum(world.jerk_limits, 150.0))
+    planner = MotionPlanner(world, backend="coal")
+
+    down = np.diag([-1.0, 1.0, -1.0]).astype(np.float64)
+    seed = np.array([0.0, -0.5, 0.0, -2.0, 0.0, 1.5, -2.3], dtype=np.float64)
+    ik_s = planner.solve_ik(
+        [PoseConstraint(("panda", "panda_hand"), start_xyz, down, 1e-4, 1e-2)],
+        seed=world.initial_positions, num_seeds=4, margin=0.002, world_margin=0.002,
+    )
+    ik_g = planner.solve_ik(
+        [PoseConstraint(("panda", "panda_hand"), goal_xyz, down, 1e-4, 1e-2)],
+        seed=seed, num_seeds=4, margin=0.002, world_margin=0.002,
+    )
+    assert ik_s.success and ik_g.success
+
+    for order in (3, 5):
+        cfg_b = SolverConfig(
+            waypoints=14, margin=0.002, world_margin=0.002,
+            stop_at_endpoints=True, first_feasible=False, strict_ccd=True,
+            spline_order=order, retimer="builtin",
+        )
+        cfg_t = SolverConfig(
+            waypoints=14, margin=0.002, world_margin=0.002,
+            stop_at_endpoints=True, first_feasible=False, strict_ccd=True,
+            spline_order=order, retimer="toppra",
+        )
+        rb = planner.plan(MotionPlanRequest(ik_s.positions, ik_g.positions, config=cfg_b))
+        rt = planner.plan(MotionPlanRequest(ik_s.positions, ik_g.positions, config=cfg_t))
+        assert rb.success, rb.reason
+        assert rt.success, rt.reason
+        assert rt.waypoint_indices is not None and len(rt.waypoint_indices) == 14
+        np.testing.assert_allclose(rt.trajectory.positions[rt.waypoint_indices[0]], ik_s.positions, atol=1e-6)
+        np.testing.assert_allclose(rt.trajectory.positions[rt.waypoint_indices[-1]], ik_g.positions, atol=1e-6)
+
+        ok_b, err_b, _ = check_trajectory_bounds(
+            rt.trajectory, world.velocity_limits, world.acceleration_limits,
+            lower_limits=world.lower_limits, upper_limits=world.upper_limits,
+            jerk_limits=world.jerk_limits, check_jerk=(order == 5),
+        )
+        assert ok_b, err_b
+        ok_c, err_c = world.validate_trajectory(
+            rt.trajectory, margin=0.002, world_margin=0.002, strict_ccd=True, verify_original=True
+        )
+        assert ok_c, err_c
+
+        # Compare playback durations with the same input waypoints and collision margins.
+        retimed = retime_trajectory(
+            rb.trajectory.positions, world.velocity_limits, world.acceleration_limits,
+            stop_at_endpoints=True, jerk_limits=world.jerk_limits, spline_order=order,
+            lower_limits=world.lower_limits, upper_limits=world.upper_limits, retimer="toppra",
+        )
+        ok, reason = world.validate_trajectory(
+            retimed, margin=cfg_b.margin, world_margin=cfg_b.world_margin, strict_ccd=True, verify_original=True
+        )
+        assert ok, reason
+        assert retimed.duration < rb.trajectory.duration, (
+            f"order={order}: expected toppra ({retimed.duration:.3f}s) < builtin ({rb.trajectory.duration:.3f}s)"
+        )
