@@ -58,7 +58,7 @@ JOINT_JERK_LIMIT = 150.0
 # Mid-motion interception parameters (verified across 3 round-trips / 6 legs).
 TRIGGER_ARC_FRACTION = 0.28
 SWEEP_DURATION = 0.30
-INTERCEPT_OFFSET_M = 0.18
+INTERCEPT_OFFSET_M = 0.16  # Leave wrist clearance at the goal during the obstacle sweep.
 STANDBY_OUT_M = 0.28
 STANDBY_ALONG_M = 0.24
 

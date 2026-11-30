@@ -13,7 +13,7 @@ uv run gobot_editor --path examples/reactive_replanning/
 In **Play** mode, `scripts/play.py` visualizes mid-motion obstacle interception with an original-plan ghost arm:
 
 - **Departure**: draws the full **pink** original end-effector path and hides the ghost arm while it overlaps the live Panda.
-- **Mid-motion intercept**: once the end-effector covers 28% of the original arc length, **MovingObstacle** (8 cm wide) sweeps over 0.30 s to the workspace midline offset 18 cm toward the destination.
+- **Mid-motion intercept**: once the end-effector covers 28% of the original arc length, **MovingObstacle** (8 cm wide) sweeps over 0.30 s to the workspace midline offset 16 cm toward the destination.
 - **Divergence & collision feedback**: the translucent **pink ghost** continues along the departure trajectory on the original clock and briefly flashes colliding links **red** on first real contact with the obstacle, while the solid Panda replans at 20 Hz (strict CCD, jerk-limited quintic splines with continuous joint position, velocity and acceleration at each handoff) onto the **cyan** avoidance path and leaves a **yellow** executed trail.
 - **Arrival & mirror**: pauses briefly at the destination keeping the **pink** original path and **yellow** executed trail visible for side-by-side comparison, then mirrors on the return leg.
 

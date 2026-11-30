@@ -72,6 +72,16 @@
       "radius": 0.046
     },
     {
+      "__ID__": "wrist_housing_shape",
+      "__TYPE__": "SphereShape3D",
+      "radius": 0.046
+    },
+    {
+      "__ID__": "wrist_cap_shape",
+      "__TYPE__": "ConvexMeshShape3D",
+      "mesh": "SubResource(panda_link1_joint_cap)"
+    },
+    {
       "__ID__": "link0_shell_shape",
       "__TYPE__": "ConvexMeshShape3D",
       "mesh": "ExtResource(link0_shell)"
@@ -676,6 +686,38 @@
       "properties": {
         "position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0.035, 0.0, 0.041]}},
         "shape": "SubResource(hand_left_finger_shape)"
+      }
+    },
+    {
+      "name": "panda_link6_housing_collision",
+      "parent": 30,
+      "type": "CollisionShape3D",
+      "properties": {"shape": "SubResource(wrist_housing_shape)"}
+    },
+    {
+      "name": "panda_link6_cap_collision",
+      "parent": 30,
+      "type": "CollisionShape3D",
+      "properties": {
+        "shape": "SubResource(wrist_cap_shape)",
+        "position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0.0, 0.0, 0.045]}},
+        "rotation_degrees": {"matrix_data": {"rows": 3, "cols": 1, "storage": [90.0, 0.0, 0.0]}}
+      }
+    },
+    {
+      "name": "panda_link7_housing_collision",
+      "parent": 36,
+      "type": "CollisionShape3D",
+      "properties": {"shape": "SubResource(wrist_housing_shape)"}
+    },
+    {
+      "name": "panda_link7_cap_collision",
+      "parent": 36,
+      "type": "CollisionShape3D",
+      "properties": {
+        "shape": "SubResource(wrist_cap_shape)",
+        "position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0.0, 0.0, 0.045]}},
+        "rotation_degrees": {"matrix_data": {"rows": 3, "cols": 1, "storage": [90.0, 0.0, 0.0]}}
       }
     }
   ]

@@ -2807,6 +2807,33 @@ def test_panda_closed_loop_reactive_replanning_coal_and_esdf(panda_snapshot):
         assert ("warm_start" in summary["paths"]) or ("global_fallback" in summary["paths"])
 
 
+def test_reactive_replanning_wrist_collision_surfaces():
+    project = Path(__file__).resolve().parents[2] / "examples" / "reactive_replanning"
+    ctx = gobot.app.context()
+    previous_project = ctx.project_path
+    try:
+        ctx.set_project_path(str(project))
+        ctx.load_scene("res://world.jscn")
+        world = PlanningWorld.from_snapshot(ctx.compile_physics_scene_snapshot(), {"panda": "panda_link0"})
+        world.add_sphere("probe", 0.001, [3.0, 3.0, 3.0])
+        q = world.initial_positions
+        for link, back in (("panda_link6", [-1, 0, 0]), ("panda_link7", [0, 0, -1])):
+            p, r = world.link_pose(q, ("panda", link))
+            pairs = [i for i, (body, obstacle) in enumerate(world.collision_pairs)
+                     if obstacle == "probe" and body.startswith(f"panda/{link}/")]
+            assert pairs
+            # Probe the exposed hemisphere and the outer end of the cap in link coordinates.
+            for point, normal in ((0.046 * np.array(back), back), ([0.018, 0, 0.0515], [0, 0, 1])):
+                world.update_obstacle_pose("probe", p + r @ point)
+                assert np.min(world.collision_distances(q, verify_original=True)[pairs]) <= 0
+                world.update_obstacle_pose("probe", p + r @ (point + 0.004 * np.array(normal)))
+                assert np.min(world.collision_distances(q, verify_original=True)[pairs]) == pytest.approx(0.003, abs=1e-6)
+    finally:
+        ctx.clear_scene()
+        if previous_project:
+            ctx.set_project_path(previous_project)
+
+
 def test_reactive_replanning_editor_round_trip(monkeypatch):
     from types import SimpleNamespace
 
