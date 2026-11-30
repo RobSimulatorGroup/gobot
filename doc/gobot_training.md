@@ -21,7 +21,7 @@ python -m gobot.rl.train go1-velocity \
 ```
 
 官方 SuperMimic 的数据、单卡/多卡命令和恢复语义见
-[操作指南](../examples/g1_velocity/supermimic/README.md)。该任务的环境数和学习 batch 默认是**全局数量**，
+[操作指南](../examples/g1_supermimic/README.md)。该任务的环境数和学习 batch 默认是**全局数量**，
 与其他任务的每卡数量口径不同；多卡均分全局 batch，学习率不缩放。
 
 这些工作流支持 `mujoco-cpu` 和 `mujoco-warp`。CPU 仿真可通过 `--device cuda:0`
@@ -186,5 +186,5 @@ python -m gobot.rl.locomotion.package --source-root /path/to/gobot \
 ## 动作跟踪与 AMP
 
 SuperMimic 使用 `g1-supermimic`，数据、单卡/多卡训练、恢复和完整评估见
-[SuperMimic 指南](../examples/g1_velocity/supermimic/README.md)。G1 AMP 动作库与回放见
+[SuperMimic 指南](../examples/g1_supermimic/README.md)。G1 AMP 动作库与回放见
 [G1 指南](../examples/g1_velocity/README.md)。

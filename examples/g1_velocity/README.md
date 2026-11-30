@@ -23,7 +23,7 @@ runs batched CUDA training. G1 assets, sensor placement and presets live in this
 example and `python/gobot/rl/locomotion/presets.py`. The shared trainer consumes a typed
 task configuration and does not select robot models.
 
-See the [reference/data tools](supermimic/README.md) for preparing and evaluating
+See the [reference/data tools](../g1_supermimic/README.md) for preparing and evaluating
 SuperMimic motion tracking.
 
 The single-motion player is [G1 tracking](../g1_track/README.md).
@@ -131,4 +131,4 @@ uv run python tests/python/test_locomotion_training.py --backend mujoco-cpu
 The tests cover task contracts and short optimization/resume runs; policy admission
 is measured separately. Reference repositories and licensing are described in `NOTICE`.
 
-SuperMimic 世界模型动作跟踪的独立入口见 [SuperMimic 指南](supermimic/README.md)。
+SuperMimic 世界模型动作跟踪的独立入口见 [SuperMimic 指南](../g1_supermimic/README.md)。
