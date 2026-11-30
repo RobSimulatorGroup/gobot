@@ -134,6 +134,9 @@ gp::SolverConfigNative parse_solver_config(const py::dict& d) {
         cfg.dt = d["dt"].cast<double>();
     }
     cfg.retime = d["retime"].cast<bool>();
+    if (d.contains("retimer") && !d["retimer"].is_none()) {
+        cfg.retimer = gp::parse_retimer_type(d["retimer"].cast<std::string>());
+    }
     return cfg;
 }
 
@@ -1224,7 +1227,19 @@ py::tuple snap_finalize_trajectory(const gp::WorldSnapshot& snap, const Input& p
     if (!fin.success) {
         return py::make_tuple(py::none(), fin.retime_ms, py::str(fin.reason));
     }
-    return py::make_tuple(trajectory_to_dict(fin.trajectory), fin.retime_ms, py::none());
+    py::dict traj_dict = trajectory_to_dict(fin.trajectory);
+    if (!fin.waypoint_indices.empty()) {
+        const py::ssize_t W = static_cast<py::ssize_t>(fin.waypoint_indices.size());
+        py::array_t<int64_t> wi_arr(W);
+        auto* wi_ptr = wi_arr.mutable_data();
+        for (py::ssize_t i = 0; i < W; ++i) {
+            wi_ptr[i] = static_cast<int64_t>(fin.waypoint_indices[static_cast<size_t>(i)]);
+        }
+        traj_dict["waypoint_indices"] = std::move(wi_arr);
+    } else {
+        traj_dict["waypoint_indices"] = py::none();
+    }
+    return py::make_tuple(std::move(traj_dict), fin.retime_ms, py::none());
 }
 
 py::tuple snap_validate_trajectory_manifold(
@@ -1411,6 +1426,8 @@ PYBIND11_MODULE(_coal_native, module) {
     }, py::arg("times"), py::arg("positions"), py::arg("velocities"), py::arg("accelerations"),
        py::arg("query_times"), py::arg("spline_order") = 3, py::arg("return_jerk") = false);
 
+    module.def("has_toppra_retimer", &gp::gobot_planning_has_toppra);
+
     module.def("retime_trajectory", [](const Input& pos_in,
                                        const Eigen::VectorXd& vmax,
                                        const Eigen::VectorXd& amax,
@@ -1422,7 +1439,8 @@ PYBIND11_MODULE(_coal_native, module) {
                                        py::object start_vel_obj,
                                        py::object start_acc_obj,
                                        py::object lo_obj,
-                                       py::object hi_obj) {
+                                       py::object hi_obj,
+                                       const std::string& retimer_name) {
         if (pos_in.ndim() != 2 || pos_in.shape(0) < 2)
             throw std::invalid_argument("positions must have shape [T>=2, J]");
         const int T = static_cast<int>(pos_in.shape(0));
@@ -1431,6 +1449,7 @@ PYBIND11_MODULE(_coal_native, module) {
         std::copy(pos_in.data(), pos_in.data() + T * J, pos.data());
         const bool has_dt = !dt_obj.is_none();
         const double dt_val = has_dt ? dt_obj.cast<double>() : 0.0;
+        const gp::RetimerType retimer = gp::parse_retimer_type(retimer_name);
         Eigen::VectorXd ks, jmax, v0, a0, lo, hi;
         const Eigen::VectorXd* ks_ptr = nullptr;
         const Eigen::VectorXd* jmax_ptr = nullptr;
@@ -1448,7 +1467,8 @@ PYBIND11_MODULE(_coal_native, module) {
         {
             py::gil_scoped_release release;
             traj = gp::retime_trajectory(pos, vmax, amax, stop_at_endpoints, has_dt, dt_val,
-                                         ks_ptr, jmax_ptr, spline_order, v0_ptr, a0_ptr, lo_ptr, hi_ptr);
+                                         ks_ptr, jmax_ptr, spline_order, v0_ptr, a0_ptr, lo_ptr, hi_ptr,
+                                         retimer);
         }
         return trajectory_to_dict(traj);
     }, py::arg("positions"), py::arg("velocity_limits"), py::arg("acceleration_limits"),
@@ -1456,7 +1476,8 @@ PYBIND11_MODULE(_coal_native, module) {
        py::arg("knot_velocity_scales") = py::none(), py::arg("jerk_limits") = py::none(),
        py::arg("spline_order") = 3,
        py::arg("start_velocity") = py::none(), py::arg("start_acceleration") = py::none(),
-       py::arg("lower_limits") = py::none(), py::arg("upper_limits") = py::none());
+       py::arg("lower_limits") = py::none(), py::arg("upper_limits") = py::none(),
+       py::arg("retimer") = "builtin");
 
     module.def("slice_trajectory_suffix", [](const Input& times_in, const Input& pos_in,
                                              const Input& vel_in, const Input& acc_in,

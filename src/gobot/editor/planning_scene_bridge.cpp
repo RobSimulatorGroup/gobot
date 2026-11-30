@@ -790,17 +790,10 @@ bool PlanningSceneBridge::SyncFromScene(
             const Eigen::Matrix4d pj = p_tf.inverse() * j_tf;
             Eigen::Matrix4d jc = j_tf.inverse() * c_tf;
 
-            // If Joint3D is currently in Motion mode with non-zero joint_position, un-bake the
-            // active joint motion from child_link so PlanningWorld's q=0 stays at true zero angle.
-            if (j.joint_type != 0 && ji < robot_bind.joint_ids.size()) {
-                if (const auto* joint_node = Object::PointerCastTo<Joint3D>(
-                            ObjectDB::GetInstance(robot_bind.joint_ids[ji]));
-                    joint_node != nullptr && joint_node->IsMotionModeEnabled()) {
-                    const double q_cur = static_cast<double>(joint_node->GetJointPosition());
-                    if (std::abs(q_cur) > 1e-12) {
-                        jc = MakeJointMotionMatrix(j.joint_type, axis, -q_cur) * jc;
-                    }
-                }
+            // The captured child frame describes the displayed pose at the snapshot's
+            // joint coordinate. FK applies that coordinate again when evaluating Current.
+            if (j.joint_type != 0 && j.joint_position != 0) {
+                jc = MakeJointMotionMatrix(j.joint_type, axis, -j.joint_position) * jc;
             }
 
             a_rot[static_cast<std::size_t>(bid)] = pj.topLeftCorner<3, 3>();

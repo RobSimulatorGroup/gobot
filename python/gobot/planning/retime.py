@@ -49,6 +49,11 @@ def check_trajectory_bounds(
     return bool(ok), reason, list(bad_segs)
 
 
+def has_toppra_retimer() -> bool:
+    """Return True if Gobot was built with the optional upstream C++ TOPP-RA backend."""
+    return bool(_native.has_toppra_retimer())
+
+
 def retime_trajectory(
     positions: np.ndarray,
     velocity_limits: np.ndarray,
@@ -63,18 +68,21 @@ def retime_trajectory(
     start_acceleration: np.ndarray | None = None,
     lower_limits: np.ndarray | None = None,
     upper_limits: np.ndarray | None = None,
+    retimer: str = "builtin",
 ) -> Trajectory:
     """Assign timestamps, velocities, and accelerations respecting cubic (order 3) or C^2 quintic (order 5) bounds.
 
     Delegates to the shared C++ retiming engine:
-    - Order 3 (default): exact cubic Hermite TOPP with closed-form acceleration interval jumping and
-      optional fixed ``start_velocity`` at ``t = 0``.
-    - Order 5 (C^2 quintic): respects joint velocity, acceleration, and jerk limits with optional
-      fixed ``start_velocity`` and ``start_acceleration`` at ``t = 0``.
+    - ``retimer="builtin"`` (default): exact cubic Hermite TOPP / C^2 quintic retiming with optional
+      fixed ``dt`` and fixed ``start_velocity`` / ``start_acceleration`` at ``t = 0``.
+    - ``retimer="toppra"``: optional upstream C++ TOPP-RA (Eigen + Seidel) time-optimal path
+      parameterization for stationary free-timing trajectories.
     """
     q = np.ascontiguousarray(positions, dtype=np.float64)
     if q.ndim != 2 or len(q) < 2:
         raise ValueError("positions must have shape [T>=2, J]")
+    if retimer not in ("builtin", "toppra"):
+        raise ValueError("retimer must be 'builtin' or 'toppra'")
     if start_acceleration is not None and int(spline_order) != 5:
         raise ValueError("start_acceleration is only supported for spline_order == 5")
     d = _native.retime_trajectory(
@@ -90,6 +98,7 @@ def retime_trajectory(
         None if start_acceleration is None else np.ascontiguousarray(start_acceleration, dtype=np.float64),
         None if lower_limits is None else np.ascontiguousarray(lower_limits, dtype=np.float64),
         None if upper_limits is None else np.ascontiguousarray(upper_limits, dtype=np.float64),
+        str(retimer),
     )
     return Trajectory(
         times=d["times"],

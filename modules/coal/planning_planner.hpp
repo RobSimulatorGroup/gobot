@@ -43,11 +43,30 @@ struct SolverConfigNative {
     bool has_dt = false;
     double dt = 0.0;
     bool retime = true;
+    RetimerType retimer = RetimerType::Builtin;
 
     double effective_world_margin() const {
         return has_world_margin ? world_margin : margin;
     }
 };
+
+inline void validate_toppra_config(const SolverConfigNative& cfg, bool has_start_bc) {
+    if (cfg.retimer != RetimerType::Toppra) return;
+    if (!gobot_planning_has_toppra()) {
+        throw std::runtime_error("TOPP-RA retimer is unavailable (built with GOB_BUILD_TOPPRA=OFF)");
+    }
+    if (cfg.has_dt || !cfg.retime) {
+        throw std::invalid_argument("retimer='toppra' requires free timing (dt=None, retime=True)");
+    }
+    if (!cfg.stop_at_endpoints) {
+        throw std::invalid_argument(
+            "retimer='toppra' requires stop_at_endpoints=True in Step 1 (stationary start and end)");
+    }
+    if (has_start_bc) {
+        throw std::invalid_argument(
+            "retimer='toppra' supports stationary start only in Step 1 (start_velocity=None, start_acceleration=None)");
+    }
+}
 
 struct MotionPlanRequestNative {
     // Start: either joint config or pose constraint targets.
@@ -454,6 +473,8 @@ inline FinalizeResultNative finalize_trajectory(
     if (start_acceleration != nullptr && cfg.spline_order != 5) {
         throw std::invalid_argument("start_acceleration is only supported for spline_order == 5 (quintic)");
     }
+    const bool lock_knot0 = (start_velocity != nullptr) || (start_acceleration != nullptr);
+    validate_toppra_config(cfg, lock_knot0);
     const Eigen::VectorXd vmax = snap.kin.velocity_limit() * cfg.velocity_scale;
     const Eigen::VectorXd amax = snap.kin.acceleration_limit() * cfg.acceleration_scale;
     const Eigen::VectorXd jmax = snap.kin.jerk_limit() * cfg.jerk_scale;
@@ -462,7 +483,6 @@ inline FinalizeResultNative finalize_trajectory(
     const bool has_dt = cfg.has_dt || !cfg.retime;
     const double dt_val = cfg.has_dt ? cfg.dt : 0.1;
     const int spline_order = cfg.spline_order;
-    const bool lock_knot0 = (start_velocity != nullptr) || (start_acceleration != nullptr);
     std::vector<uint8_t> mask(static_cast<size_t>(J), 1);
     if (active_mask != nullptr && static_cast<int>(active_mask->size()) == J) {
         mask = *active_mask;
@@ -503,9 +523,35 @@ inline FinalizeResultNative finalize_trajectory(
                 out.reason = "replan time budget exceeded";
                 return out;
             }
-            TrajectoryNative traj = retime_detail::retime_candidate(
-                positions, vmax, amax, cfg.stop_at_endpoints, has_dt, dt_val, &knot_scales, &jmax, spline_order,
-                start_velocity, start_acceleration, &lo, &hi);
+            TrajectoryNative traj;
+            std::vector<int> toppra_wp_map;
+            std::vector<int> toppra_seg_map;
+            if (cfg.retimer == RetimerType::Toppra) {
+                try {
+                    auto toppra_out = retime_candidate_toppra(
+                        positions, vmax, amax, cfg.stop_at_endpoints, &knot_scales, &jmax, spline_order, &lo, &hi);
+                    traj = std::move(toppra_out.trajectory);
+                    toppra_wp_map = std::move(toppra_out.waypoint_indices);
+                    toppra_seg_map = std::move(toppra_out.segment_to_input_seg);
+                } catch (const std::invalid_argument&) {
+                    throw;
+                } catch (const std::runtime_error& err) {
+                    last_error = err.what();
+                    bool changed = false;
+                    for (int k = 1; k < T - 1; ++k) {
+                        if (knot_scales(k) > 0.0) {
+                            knot_scales(k) = (attempt >= 2 || knot_scales(k) <= 0.25) ? 0.0 : (knot_scales(k) * 0.5);
+                            changed = true;
+                        }
+                    }
+                    if (!changed) break;
+                    continue;
+                }
+            } else {
+                traj = retime_detail::retime_candidate(
+                    positions, vmax, amax, cfg.stop_at_endpoints, has_dt, dt_val, &knot_scales, &jmax, spline_order,
+                    start_velocity, start_acceleration, &lo, &hi);
+            }
 
             auto vres = planner_detail::validate_trajectory_atomic(
                 snap, traj, cfg, vmax, amax, jmax, lo, hi, manifold_constraints,
@@ -535,11 +581,32 @@ inline FinalizeResultNative finalize_trajectory(
             if (vres.ok) {
                 out.success = true;
                 out.trajectory = std::move(traj);
+                if (!toppra_wp_map.empty()) {
+                    for (int& idx : wp_indices) {
+                        idx = toppra_wp_map[static_cast<size_t>(idx)];
+                    }
+                }
                 out.waypoint_indices = std::move(wp_indices);
                 out.retime_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 return out;
             }
             last_error = vres.reason;
+            if (!toppra_seg_map.empty()) {
+                std::set<int> mapped_bad;
+                for (const int seg : vres.bad_segments) {
+                    if (seg >= 0 && seg < static_cast<int>(toppra_seg_map.size())) {
+                        mapped_bad.insert(toppra_seg_map[static_cast<size_t>(seg)]);
+                    }
+                }
+                std::set<int> mapped_manifold;
+                for (const int seg : vres.manifold_bad_segments) {
+                    if (seg >= 0 && seg < static_cast<int>(toppra_seg_map.size())) {
+                        mapped_manifold.insert(toppra_seg_map[static_cast<size_t>(seg)]);
+                    }
+                }
+                vres.bad_segments = std::move(mapped_bad);
+                vres.manifold_bad_segments = std::move(mapped_manifold);
+            }
             manifold_bad_segs = std::move(vres.manifold_bad_segments);
             last_bad_segs = vres.bad_segments;
             if (has_dt) {
@@ -1309,6 +1376,7 @@ private:
             throw std::invalid_argument("jerk_scale must be finite and positive");
         }
         const bool has_start_bc = req.has_start_velocity || req.has_start_acceleration;
+        validate_toppra_config(cfg, has_start_bc);
         const int fixed_start = has_start_bc ? 1 : (cfg.stop_at_endpoints ? 2 : 1);
         const int fixed_end = cfg.stop_at_endpoints ? 2 : 1;
         if (cfg.waypoints < fixed_start + fixed_end) {
@@ -1718,6 +1786,10 @@ private:
         const auto t_start = Clock::now();
         if (!std::isfinite(req.time_budget_s) || req.time_budget_s < 0.0)
             throw std::invalid_argument("time_budget_s must be finite and >= 0");
+        if (req.config.retimer == RetimerType::Toppra) {
+            throw std::invalid_argument(
+                "retimer='toppra' is not supported in replan() in Step 1; use retimer='builtin'");
+        }
         const auto max_budget = std::chrono::duration<double>(Clock::time_point::max() - t_start).count();
         const bool limited = req.time_budget_s > 0.0 && req.time_budget_s < max_budget;
         const auto deadline = limited
@@ -2066,6 +2138,7 @@ private:
         const int J = snap.kin.num_joints();
         const int B = snap.kin.num_bodies();
         const bool has_start_bc = req.has_start_velocity || req.has_start_acceleration;
+        validate_toppra_config(cfg, has_start_bc);
         const int fixed_start = has_start_bc ? 1 : (cfg.stop_at_endpoints ? 2 : 1);
         const int fixed_end = cfg.stop_at_endpoints ? 2 : 1;
         if (cfg.spline_order != 3 && cfg.spline_order != 5) {

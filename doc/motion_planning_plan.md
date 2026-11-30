@@ -151,6 +151,33 @@ Goal: enable millisecond-level obstacle avoidance against live depth/point-cloud
 
 ---
 
+## Time-Optimal & Jerk-Limited Retiming Track
+
+Goal: upgrade Gobot's trajectory time-parameterization beyond the heuristic chord-based cubic retimer and global-$\alpha$ quintic post-scaling while preserving exact continuous bounds, `strict_ccd=True`, and clean `libgobot_planning.so` C++ boundaries.
+
+1. **Step 1: Upstream C++ TOPP-RA Optional Backend for Stationary Free-Timing `plan()` (Completed)**
+   - **Dependency & License**: Vendored the pure-C++ Seidel core of MIT-licensed upstream [`hungpham2511/toppra`](https://github.com/hungpham2511/toppra/tree/8a2a9252) (pinned commit `8a2a9252`, `LICENSE` preserved and installed with the Python package) under [`3rdparty/toppra/`](../3rdparty/toppra/UPSTREAM.md), built as a private static target `gobot_toppra` inside [`modules/coal/CMakeLists.txt`](../modules/coal/CMakeLists.txt) gated by `GOB_BUILD_TOPPRA` (`ON` by default when `GOB_BUILD_COAL=ON`, defining `GOBOT_PLANNING_HAS_TOPPRA=1`; Eigen + built-in Seidel solver only, zero Pinocchio/qpOASES/GLPK/Python dependencies and zero header leakage outside `libgobot_planning.so`).
+   - **API & Scope Boundary**: Added explicit retimer selection (`retimer = "builtin" | "toppra"`, default `"builtin"`) on `SolverConfig` / `SolverConfigNative` and `retime_trajectory(...)`, plus `has_toppra_retimer()` / `gobot_planning_has_toppra()`. Step 1 supports stationary (`stop_at_endpoints=True`, `start_velocity=None`, `start_acceleration=None`), free-timing (`dt=None`, `retime=True`) `plan()` and `retime_trajectory()` calls; fixed-`dt`, free endpoints, moving start boundaries, and `replan()` explicitly reject `"toppra"` until Step 2.
+   - **Geometric Path, Grid Alignment & Conversion** ([`planning_retime_toppra.cpp`](../modules/coal/planning_retime_toppra.cpp)): Rejects non-finite waypoints/scales, deduplicates endpoint padding (`stop_at_endpoints=True`) while splitting at interior consecutive duplicates (preserving mid-trajectory stops with $v = 0$, and $a = 0$ for quintic), fits a $C^2$ natural cubic spline (`PiecewisePolyPath::CubicSpline`, falling back to chord-weighted tangent-damped `CubicHermiteSpline` and stop-split sub-paths when `finalize_trajectory` damps colliding/overshooting segments), solves TOPP-RA with `LinearJointVelocity` + `LinearJointAcceleration` on a waypoint-aligned dense grid (preserving exact `waypoint_indices` across `coal`, `gpu_batch`, and `mujoco_warp`), and extracts `TrajectoryNative` from `parametrizer::ConstAccel` (avoiding `parametrizer::Spline`'s ~26% Gibbs acceleration ringing across bang-bang switches; `spline_order=3` emits the exact `ConstAccel` grid so 1-DOF `1 rad / 1 rad/s / 1 rad/s²` hits `2.000000 s`, while `spline_order=5` emits compact waypoint-aligned knots with smooth central-difference interior accelerations and exact global bound scaling before running `validate_trajectory_atomic` with `strict_ccd=True`).
+   - **Step 1 Measured Benchmark (Stationary Start/End, Bounds + `strict_ccd=True` + Original Mesh Verified)**:
+     Both backends receive the same waypoint positions and construct their own playback splines. The 14- and 16-waypoint runs showed a geometric difference of about 0.004–0.005 rad. For the denser comparison, the input consists of 65 positions sampled from one natural cubic reference curve. Each backend had a measured maximum deviation of 0.0011 rad from that reference. The percentages compare the resulting trajectory durations for each input. Step 2 will measure editor round-trip duration with moving-start handoffs.
+
+     | Panda Path | Mode | `builtin` Duration | `toppra` Duration | Duration change | Retime / Verify (toppra) | Mid-Path EE Speed CV (`builtin` → `toppra`) |
+     | --- | --- | ---: | ---: | ---: | ---: | ---: |
+     | Straight departure, 14 discrete waypoints (`0.65×`, `j ≤ 97.5`) | `order=3` (vel+acc) | `1.213 s` | **`1.064 s`** | `-12.3%` | `0.29 ms / 3.65 ms` | `0.18 → 0.07` |
+     | Straight departure, 14 discrete waypoints (`0.65×`, `j ≤ 97.5`) | `order=5` (vel+acc+jerk) | `2.387 s` | **`1.718 s`** | `-28.0%` | `0.39 ms / 1.88 ms` | `0.19 → 0.07` |
+     | Curved intercept, 14 discrete waypoints (`0.65×`, `j ≤ 97.5`) | `order=3` (vel+acc) | `1.702 s` | **`1.257 s`** | `-26.1%` | `0.33 ms / 7.31 ms` | `0.35 → 0.18` |
+     | Curved intercept, 14 discrete waypoints (`0.65×`, `j ≤ 97.5`) | `order=5` (vel+acc+jerk) | `3.010 s` | **`1.923 s`** | `-36.1%` | `0.52 ms / 2.61 ms` | `0.36 → 0.18` |
+     | Curved intercept, 65 samples from the reference curve | `order=3` (vel+acc) | `2.828 s` | **`1.253 s`** | `-55.7%` | `0.99 ms / 15.92 ms` | `0.17 → 0.18` |
+     | Curved intercept, 65 samples from the reference curve | `order=5` (vel+acc+jerk) | `7.335 s` | **`3.216 s`** | `-56.2%` | `1.54 ms / 13.12 ms` | `0.18 → 0.18` |
+     | `panda_trajopt` pillar, 16 discrete waypoints (full speed, `2 mm`) | `order=3` (vel+acc) | `2.582 s` | **`1.873 s`** | `-27.5%` | `0.37 ms / 12.64 ms` | `0.51 → 0.52` |
+     | `panda_trajopt` pillar, 16 discrete waypoints (full speed, `2 mm`) | `order=5` (vel+acc+jerk) | `2.691 s` | **`2.201 s`** | `-18.2%` | `0.59 ms / 5.30 ms` | `0.51 → 0.52` |
+2. **Step 2: Jerk-Limited Time Parameterization & Online `replan()` Handoff (Planned)**
+   - **True Jerk-Limited Retiming**: Independent straight-line S-curve benchmarking showed `1.131 s` vs `2.387 s` for the current quintic retimer under the same `97.5 rad/s³` jerk limit (compared to `1.064 s` for 2nd-order TOPP-RA), proving >1 s is lost in the current "cubic base + finite-diff $a$ + global $\alpha$" construction rather than the jerk limit itself. Using Step 1's curved-path data, evaluate a dedicated jerk-limited time-parameterization algorithm alongside TOPP-RA.
+   - **Online $C^2$ Handoff Boundary**: Moving-start `replan()` on a 1D geometric path $q(s)$ requires not only $dq_{\text{now}} = q'(s_0)\dot{s}_0$ (fixing $\dot{s}_0$), but also a single scalar $\ddot{s}_0$ satisfying $ddq_{\text{now}} - q''(s_0)\dot{s}_0^2 = q'(s_0)\ddot{s}_0$. Keep `replan()` on the Hermite head-boundary retimer until geometric-path start compatibility or head-blend + tail-TOPP-RA handoff is explicitly validated.
+
+---
+
 ## Phase 4: Editor Interactive Motion Planning
 
 Goal: provide an RViz/MoveIt-style interactive planning workflow inside `gobot_editor` linked directly against `gobot_planning` while keeping clean `Scene / RenderBackend / Editor` boundaries.

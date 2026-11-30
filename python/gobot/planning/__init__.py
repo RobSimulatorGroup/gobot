@@ -3,7 +3,7 @@
 from .backends import CoalBackend, CollisionBackend, MuJoCoWarpBackend, make_backend
 from .gpu_batch import GpuBatchBackend, GpuBatchConfig, GpuBatchOptimizer, GpuBatchStats
 from .planner import MotionPlanner
-from .retime import retime_trajectory, slice_trajectory_suffix
+from .retime import has_toppra_retimer, retime_trajectory, slice_trajectory_suffix
 from .types import (
     BatchIKResult,
     BatchPlanResult,
@@ -54,6 +54,7 @@ __all__ = [
     "SolverConfig",
     "SyncResult",
     "Trajectory",
+    "has_toppra_retimer",
     "make_backend",
     "retime_trajectory",
     "slice_trajectory_suffix",

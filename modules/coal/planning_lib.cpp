@@ -19,4 +19,12 @@ bool gobot_planning_has_tbb() noexcept {
 #endif
 }
 
+bool gobot_planning_has_toppra() noexcept {
+#ifdef GOBOT_PLANNING_HAS_TOPPRA
+    return true;
+#else
+    return false;
+#endif
+}
+
 }  // namespace gobot::planning

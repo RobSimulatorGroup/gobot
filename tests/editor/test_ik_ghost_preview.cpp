@@ -18,6 +18,7 @@
 #include "gobot/scene/link_3d.hpp"
 #include "gobot/scene/mesh_instance_3d.hpp"
 #include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/node_path.hpp"
 #include "gobot/scene/resources/box_shape_3d.hpp"
 #include "gobot/scene/resources/material.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
@@ -65,9 +66,9 @@ void EnsureSceneInitialized() {
     (void)initialized;
 }
 
-Node* LoadPandaWorld(ProjectSettings* settings) {
+Node* LoadPandaWorld(ProjectSettings* settings, const char* example = "panda_trajopt") {
     EnsureSceneInitialized();
-    const std::filesystem::path proj_dir = std::filesystem::path(GOBOT_ROOT_DIR) / "examples" / "panda_trajopt";
+    const std::filesystem::path proj_dir = std::filesystem::path(GOBOT_ROOT_DIR) / "examples" / example;
     if (!std::filesystem::exists(proj_dir / "world.jscn")) {
         return nullptr;
     }
@@ -101,6 +102,29 @@ TEST(IKGhostPreview, ReportsAvailabilityMatchingBuildConfig) {
 }
 
 #if defined(GOBOT_HAS_PLANNING)
+
+TEST(IKGhostPreview, ReactiveExampleOpensAtStartInEitherEditorMode) {
+    ProjectSettings settings;
+    Node* root = LoadPandaWorld(&settings, "reactive_replanning");
+    ASSERT_NE(root, nullptr);
+    auto* panda = FindFirstRobot(root);
+    auto* start = Object::PointerCastTo<Node3D>(root->GetNode(NodePath("Start")));
+    ASSERT_NE(panda, nullptr);
+    ASSERT_NE(start, nullptr);
+
+    for (RobotMode mode : {RobotMode::Assembly, RobotMode::Motion}) {
+        panda->SetMode(mode);
+        InteractiveIKGhostSession ghost;
+        ghost.SetEnabled(true);
+        ghost.Update(root, panda, 1, 1, false);
+        ASSERT_TRUE(ghost.WaitForIdle());
+        ghost.Update(root, panda, 1, 1, false);
+        ASSERT_TRUE(ghost.HasActiveTarget());
+        EXPECT_LT((ghost.GetTargetPose().translation() - start->GetPosition()).norm(), 1e-4);
+        EXPECT_EQ(ghost.GetDiagnostics().status, IKGhostStatus::Ok);
+    }
+    Object::Delete(root);
+}
 
 TEST(IKGhostPreview, SceneBridgeObjectIdIdentityAndIncrementalSync) {
     ProjectSettings settings;
