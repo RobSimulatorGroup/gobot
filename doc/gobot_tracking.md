@@ -42,10 +42,19 @@ xyzw、29个关节角度，单位为米和弧度；默认30Hz。SEED CSV 使用�
 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 OMP_NUM_THREADS=4 \
 .venv/bin/torchrun --standalone --nproc-per-node=8 \
   -m gobot.rl.train g1-tracking \
-  --config examples/g1_velocity/train/tracking_dance_8gpu.json \
+  --config examples/g1_track/train/tracking_dance_8gpu.json \
   --set project_path='"logs/dance2-assets"' \
   --output logs/dance2-train
 ```
+
+训练预设位于 `examples/g1_track/train/`（`tracking.json`、`tracking_dance_8gpu.json`、`tracking_smoke.json`），数据集批验证脚本为 `examples/g1_track/tools/validate_datasets.py`。统一 CLI `python -m gobot.rl.train g1-tracking` 与原独立脚本 `train_dance.py` 的常用参数对应关系如下：
+
+| 原 `train_dance.py` 参数 | 统一 CLI（`python -m gobot.rl.train g1-tracking`） |
+|---|---|
+| `--project <dir>` | `--set project_path='"<dir>"'` |
+| `--motion <file>` | `--set motion_file='"<file>"'` |
+| `--updates <N>` | `--set updates=<N>` |
+| `--num-envs <N>` / `--seed <N>` / `--output <dir>` / `--resume <ckpt>` | 同名参数直接传入 |
 
 `num_envs` 始终表示每卡环境数：配置默认每卡1,024，共8,192，训练30,000次更新。
 各rank以 `seed + rank` 初始化，独立收集失败并更新动作采样分布；PPO梯度、学习率和
@@ -68,7 +77,7 @@ if __name__ == "__main__":
 ```bash
 .venv/bin/torchrun --standalone --nproc-per-node=8 \
   -m gobot.rl.train g1-tracking \
-  --config examples/g1_velocity/train/tracking_dance_8gpu.json \
+  --config examples/g1_track/train/tracking_dance_8gpu.json \
   --set project_path='"logs/dance2-assets"' --set updates=1000 \
   --resume logs/dance2-train/model.pt --output logs/dance2-resume
 ```

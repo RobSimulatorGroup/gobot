@@ -57,5 +57,8 @@ prepared example can be moved without embedding a workstation path. Preparation
 requires a fresh `assets/` directory; `--output` can prepare another project.
 
 The checked-in presentation layout is for the 29-joint G1. Preparation rebuilds
-it from the supplied policy's actual scene. Training commands and input formats
-are in the [tracking guide](../../doc/gobot_tracking.md).
+it from the supplied policy's actual scene. Training presets live under `train/`
+(`tracking.json`, `tracking_dance_8gpu.json`, `tracking_smoke.json`), and the
+bounded dataset validator lives at `tools/validate_datasets.py`. Full training
+commands, CLI `--set` flags, and input formats are in the
+[tracking guide](../../doc/gobot_tracking.md).

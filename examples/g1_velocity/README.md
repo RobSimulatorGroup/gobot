@@ -36,6 +36,11 @@ from mjlab `dcdf6ce5`. Training, evaluation and playback use this same asset.
 Masses, inertias, collision shapes, drives and the pelvis IMU placement are checked against the reference;
 there are no finger actuators. No separate mesh download is needed.
 
+Authored scenes in this project serve distinct training/evaluation terrains:
+- `g1_velocity_scene.jscn`: standard rough-terrain velocity PPO baseline and default Editor Play scene (`terrain/velocity_terrain.jres`, step height up to 0.10 m).
+- `g1_scene.jscn`: rough/mixed AMP terrain scene (`terrain/rough_terrain.jres`, step height up to 0.15 m).
+- `g1_flat_scene.jscn`: flat-ground scene (`terrain/flat_terrain.jres`).
+
 To deliberately regenerate the robot from that reference checkout:
 
 ```bash
