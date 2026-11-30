@@ -2654,6 +2654,12 @@ void MuJoCoPhysicsWorld::BuildJointBindings() {
             if (binding.position_actuator_id >= 0) {
                 binding.position_stiffness =
                         std::abs(model->actuator_gainprm[mjNGAIN * binding.position_actuator_id + 0]);
+                if (model->actuator_biastype[binding.position_actuator_id] == mjBIAS_AFFINE) {
+                    const mjtNum bias_vel = model->actuator_biasprm[mjNBIAS * binding.position_actuator_id + 2];
+                    if (bias_vel < -kMuJoCoActuatorEpsilon) {
+                        binding.position_damping = static_cast<RealType>(-bias_vel);
+                    }
+                }
             }
             if (binding.velocity_actuator_id >= 0) {
                 binding.velocity_damping =
@@ -2929,7 +2935,8 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
                                                 command.target_velocity,
                                                 damping * controller.GetStrengthScaleAtVelocity(
                                                               controller_state.velocity));
-                        } else if (binding.passive_damping <= 0.0 &&
+                        } else if (binding.position_damping <= 0.0 &&
+                                   binding.passive_damping <= 0.0 &&
                                    settings_.default_joint_gains.velocity_damping > 0.0) {
                             data->qfrc_applied[binding.dof_address] -=
                                     settings_.default_joint_gains.velocity_damping * controller_state.velocity;

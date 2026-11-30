@@ -222,6 +222,7 @@ private:
         int position_actuator_id{-1};
         int velocity_actuator_id{-1};
         RealType position_stiffness{0.0};
+        RealType position_damping{0.0};
         RealType velocity_damping{0.0};
         RealType passive_damping{0.0};
         int qpos_address{-1};
