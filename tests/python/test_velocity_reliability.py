@@ -204,3 +204,73 @@ def test_cpu_warp_agree_through_landing_with_current_contact_observations():
         np.testing.assert_allclose(cpu['foot_force'], gpu['foot_force'], atol=.03, rtol=5e-3)
         np.testing.assert_allclose(cpu['critic'], gpu['critic'], atol=.02, rtol=5e-3)
         np.testing.assert_allclose(cpu['reward'], gpu['reward'], atol=1e-4, rtol=5e-3)
+
+
+def test_non_amp_resume_accepts_legacy_signatures_and_rejects_behavior_changes(tmp_path):
+    from dataclasses import asdict, replace
+    import hashlib
+    import json
+    from gobot.rl.locomotion.training import agent_config, run
+
+    base_exp = Experiment(robot='go1', recipe='baseline', stage='flat',
+                          iterations=1, num_envs=2, hours=.1, save_interval=1)
+    base_task = task_config(base_exp)
+    base_agent = agent_config(base_exp, experiment_name=base_task.name)
+    base_agent['num_steps_per_env'] = 4
+
+    initial_dir = tmp_path / 'initial'
+    run(base_exp, initial_dir, task_cfg=base_task, agent_cfg=base_agent,
+        backend='mujoco-cpu', device='cpu', no_eval=True)
+    checkpoint_path = initial_dir / 'model_final.pt'
+    original = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+    current_signature = original['infos']['training_signature']
+
+    def legacy_signature_for(exp):
+        task_identity = asdict(base_task)
+        task_identity.pop('project_path', None)
+        semantic = exp.metadata()
+        for name in ('num_envs', 'iterations', 'hours', 'budget_hours', 'save_interval',
+                     'eval_interval', 'eval_envs', 'eval_steps', 'eval_seed'):
+            semantic.pop(name, None)
+        legacy_data = {
+            'experiment': semantic, 'task': task_identity,
+            'backend': 'mujoco-cpu', 'agent': base_agent, 'contact_timing': 'physics_dt',
+            'transition_observation_noise': False, 'sampling': 'numpy',
+            'state_timing': 'mjlab_pre_forward_rewards', 'reward_numerics': 'weighted_nonfinite_to_zero',
+            'timeout_bootstrap': 'rollout_value', 'reset_actuator_targets': 'zero',
+            'terrain_sha256': None,
+        }
+        return hashlib.sha256(json.dumps(legacy_data, sort_keys=True, default=str).encode()).hexdigest()
+
+    for tag, legacy_dataset in (
+        ('legacy_json_path', 'examples/g1_velocity/assets/motions/locomotion.npz'),
+        ('legacy_none', None),
+    ):
+        legacy_exp = replace(base_exp, motion_dataset=legacy_dataset)
+        legacy_sig = legacy_signature_for(legacy_exp)
+        assert legacy_sig != current_signature
+        legacy_payload = deepcopy(original)
+        legacy_payload['infos']['experiment'] = legacy_exp.metadata()
+        legacy_payload['infos']['training_signature'] = legacy_sig
+        legacy_ckpt = tmp_path / f'{tag}.pt'
+        torch.save(legacy_payload, legacy_ckpt)
+
+        resumed_dir = tmp_path / f'resumed_{tag}'
+        run(base_exp, resumed_dir, task_cfg=base_task, agent_cfg=base_agent,
+            backend='mujoco-cpu', device='cpu', resume=legacy_ckpt, no_eval=True)
+        restored = torch.load(resumed_dir / 'model_final.pt', map_location='cpu', weights_only=False)
+        assert restored['iter'] == original['iter'] + 1
+
+        # Changing real training behavior must still be rejected.
+        changed_exp = replace(base_exp, learning_rate=2.e-4)
+        changed_agent = deepcopy(base_agent)
+        changed_agent['algorithm']['learning_rate'] = 2.e-4
+        with pytest.raises(ValueError, match='resume configuration signature changed'):
+            run(changed_exp, tmp_path / f'reject_lr_{tag}', task_cfg=base_task, agent_cfg=changed_agent,
+                backend='mujoco-cpu', device='cpu', resume=legacy_ckpt, no_eval=True)
+
+        changed_task = deepcopy(base_task)
+        changed_task.rewards.foot_slip = base_task.rewards.foot_slip - 0.25
+        with pytest.raises(ValueError, match='resume configuration signature changed'):
+            run(base_exp, tmp_path / f'reject_reward_{tag}', task_cfg=changed_task, agent_cfg=base_agent,
+                backend='mujoco-cpu', device='cpu', resume=legacy_ckpt, no_eval=True)

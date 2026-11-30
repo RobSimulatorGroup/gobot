@@ -27,6 +27,32 @@ from gobot.rl.policy import POLICY_MANIFEST_KEY, policy_manifest_from_checkpoint
 from .experiment import RunConfig
 
 
+_NON_AMP_UNUSED_EXPERIMENT_FIELDS = ('motion_dataset', 'style_weight', 'reference_reset_probability')
+
+
+def _training_signature_hash(signature_data):
+    return hashlib.sha256(json.dumps(signature_data, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _matches_resume_signature(saved_info, signature, signature_data, *, use_amp, exp):
+    saved_signature = saved_info.get('training_signature')
+    if saved_signature == signature:
+        return True
+    if use_amp or exp.recipe == 'amp' or not saved_signature:
+        return False
+    saved_experiment = saved_info.get('experiment')
+    if not isinstance(saved_experiment, dict) or saved_experiment.get('reference_reset_probability'):
+        return False
+    # Legacy non-AMP checkpoints hashed unused AMP experiment fields before
+    # velocity/gait presets dropped them; recompute using current settings plus
+    # only those three unused fields from the checkpoint.
+    legacy_experiment = dict(signature_data['experiment'])
+    for name in _NON_AMP_UNUSED_EXPERIMENT_FIELDS:
+        if name in saved_experiment:
+            legacy_experiment[name] = saved_experiment[name]
+    return saved_signature == _training_signature_hash({**signature_data, 'experiment': legacy_experiment})
+
+
 def atomic_json(path,value):
     path=Path(path);temp=path.with_suffix(path.suffix+'.tmp')
     temp.write_text(json.dumps(value,indent=2,default=str)+'\n');temp.replace(path)
@@ -412,6 +438,9 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
         for name in ('num_envs', 'iterations', 'hours', 'budget_hours', 'save_interval',
                      'eval_interval', 'eval_envs', 'eval_steps', 'eval_seed'):
             semantic.pop(name, None)
+        if not use_amp and exp.recipe != 'amp':
+            for name in _NON_AMP_UNUSED_EXPERIMENT_FIELDS:
+                semantic.pop(name, None)
         signature_data = {'experiment': semantic, 'task': task_identity,
                           'backend': backend, 'agent': effective_agent_config, 'contact_timing': 'physics_dt',
                           'transition_observation_noise': False,
@@ -420,7 +449,7 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
                           'timeout_bootstrap': 'terminal_value' if use_amp else 'rollout_value',
                           'reset_actuator_targets': 'zero',
                           'terrain_sha256': terrain_info['sha256'] if terrain_info else None}
-        signature = hashlib.sha256(json.dumps(signature_data, sort_keys=True, default=str).encode()).hexdigest()
+        signature = _training_signature_hash(signature_data)
         distributed.on_main(lambda: atomic_json(directory / 'training_signature.json', {'signature': signature}))
         if use_amp and alg.reference.metadata['robot_digest'] != manifest.scene_digest:
             raise ValueError('reference dataset physics differs from authored robot')
@@ -430,7 +459,7 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
             validate_policy(policy_manifest_from_checkpoint(payload), env, cfg)
             if resume:
                 info = payload['infos']
-                if info.get('training_signature') != signature:
+                if not _matches_resume_signature(info, signature, signature_data, use_amp=use_amp, exp=exp):
                     raise ValueError('resume configuration signature changed; use initialize to start a new experiment')
                 if info.get('world_size') != distributed.world_size or info.get('num_envs_per_rank') != exp.num_envs:
                     raise ValueError('resume requires the same world size and num_envs per rank; use initialize to start a new experiment')
