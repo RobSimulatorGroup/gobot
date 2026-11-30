@@ -10,7 +10,15 @@ WM窗口8、想象长度32、Muon＋Adam、固定学习率2e-4、ReturnSampler�
 
 ## 场景
 
-在已安装参考依赖的环境中导出官方有效模型，再通过 Gobot 导入为可编辑场景：
+直接从 `RobSimulatorGroup/gobot-example-assets`（Release `g1-supermimic-assets-v1`）下载并校验已审计好的 Gobot 场景资产：
+
+```bash
+.venv/bin/python -m examples.g1_supermimic.download_assets
+```
+
+支持通过 `GOBOT_G1_SUPERMIMIC_ASSETS_URL` / `GOBOT_G1_SUPERMIMIC_ASSETS_SHA256` 指定镜像或自定义归档，或用 `--archive /path/to/g1-supermimic-assets.zip` 离线安装。
+
+如需从参考环境重新导出并导入场景：
 
 ```bash
 PYTHONPATH="$PWD/supermimic/src:$PWD/mjlab_research/src" \

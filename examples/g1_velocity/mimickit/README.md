@@ -6,7 +6,15 @@
 
 准备好的资源目录为 `examples/g1_velocity/assets/mimickit/gobot`：
 `world.jscn` 是场景来源，`motion_amp/motions.npz` 是 walk/run 动作库，
-`profile.json` 包含布局、控制参数和数据来源。部署时复制整个资源目录，保留网格和许可证。
+`profile.json` 包含布局、控制参数和数据来源，`policies/actor_eval.pt` 为精简步行推理模型。
+可直接从 `RobSimulatorGroup/gobot-example-assets`（Release `g1-motion-amp-assets-v1`）下载并校验：
+
+```bash
+.venv/bin/python -m examples.g1_velocity.mimickit.download_assets
+```
+
+支持通过 `GOBOT_G1_MOTION_AMP_ASSETS_URL` / `GOBOT_G1_MOTION_AMP_ASSETS_SHA256` 指定镜像，或用 `--archive /path/to/g1-motion-amp-assets.zip` 离线安装。
+部署时复制整个资源目录，保留网格和许可证。
 运行训练和回放使用 Gobot 主环境 `.venv`，无需原 MimicKit 环境。
 
 ## 训练
@@ -45,7 +53,7 @@ momentum=0.9、固定学习率 1e-4。判别器使用 SGD、学习率 2.5e-4、b
 ```bash
 .venv/bin/python -m gobot.rl.motion_amp.evaluate \
   --project examples/g1_velocity/assets/mimickit/gobot \
-  --checkpoint logs/g1-motion-amp/walk_s1_aligned_recover/actor_eval.pt \
+  --checkpoint examples/g1_velocity/assets/mimickit/gobot/policies/actor_eval.pt \
   --backend mujoco-warp --num-envs 64 \
   --output /tmp/g1_amp_evaluation.json --video /tmp/g1_amp_walk.mp4
 ```
