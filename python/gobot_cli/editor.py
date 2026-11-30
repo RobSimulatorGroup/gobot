@@ -571,7 +571,7 @@ def _find_editor_executable() -> Path:
 def _writable_download_projects(examples: Path) -> dict[Path, Path]:
     """Give project hooks a writable asset directory for system-wide wheels."""
     projects = {}
-    for name in ("g1_track", "gaussian_splatting"):
+    for name in ("g1_track", "g1_supermimic", "gaussian_splatting"):
         source = examples / name
         if not source.is_dir() or os.access(source, os.W_OK):
             continue

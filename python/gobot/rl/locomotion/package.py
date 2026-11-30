@@ -27,8 +27,11 @@ def source_files(root):
     for name in ('python/gobot', 'python/gobot_cli', 'src/gobot', 'include/gobot', 'cmake',
                  'tests', 'examples/g1_velocity', 'examples/g1_supermimic', 'examples/go1', 'scripts/cluster'):
         for path in (root/name).rglob('*'):
+            rel_parts = path.relative_to(root).parts
             if not path.is_file() or any(p in {'logs','__pycache__','policies','evaluation','.venv'}
-                                         for p in path.relative_to(root).parts):
+                                         for p in rel_parts):
+                continue
+            if rel_parts[:3] == ('examples', 'g1_supermimic', 'assets'):
                 continue
             if not path.resolve().is_relative_to(root.resolve()):
                 continue

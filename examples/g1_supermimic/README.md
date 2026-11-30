@@ -8,15 +8,24 @@ WM窗口8、想象长度32、Muon＋Adam、固定学习率2e-4、ReturnSampler�
 这是指定代码版本的实现，不代表论文所有实验配方或最终成绩已复现。
 源版本与数值容差在 `reference.lock.json`；独立数学对照与真实场景行为测试在 `tests/python/test_supermimic*.py`。
 
-## 场景
+## 场景与编辑器打开
 
-直接从 `RobSimulatorGroup/gobot-example-assets`（Release `g1-supermimic-assets-v1`）下载并校验已审计好的 Gobot 场景资产：
+在编辑器中打开 `examples/g1_supermimic` 时，`project.gobot` 的 `project_load_hook` 会自动从
+`RobSimulatorGroup/gobot-example-assets`（Release `g1-supermimic-assets-v1`）下载并校验网格与审计资产，
+随后直接打开 `g1_29dof_flat_scene.jscn`：
+
+```bash
+uv run gobot_editor --path examples/g1_supermimic
+```
+
+也可通过命令行预先拉取并校验资产（默认安装到 `examples/g1_supermimic/assets/supermimic/`）：
 
 ```bash
 .venv/bin/python -m examples.g1_supermimic.download_assets
 ```
 
 支持通过 `GOBOT_G1_SUPERMIMIC_ASSETS_URL` / `GOBOT_G1_SUPERMIMIC_ASSETS_SHA256` 指定镜像或自定义归档，或用 `--archive /path/to/g1-supermimic-assets.zip` 离线安装。
+下载完成后，训练命令可直接传 `--project examples/g1_supermimic`（或通过 `--output` 安装到独立目录）。
 
 如需从参考环境重新导出并导入场景：
 

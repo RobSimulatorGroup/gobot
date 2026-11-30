@@ -1,0 +1,24 @@
+{
+  "main_scene": "res://g1_29dof_flat_scene.jscn",
+  "editor_scene_views": {
+    "res://g1_29dof_flat_scene.jscn": {
+      "eye": [
+        2.4,
+        -2.4,
+        1.5
+      ],
+      "at": [
+        0.0,
+        0.0,
+        0.75
+      ],
+      "up": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "fov_y": 45.0
+    }
+  },
+  "project_load_hook": "res://download_assets.py"
+}

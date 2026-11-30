@@ -178,6 +178,38 @@ def test_concurrent_publish_preserves_existing_directory_and_rolls_back_on_error
     assert (target / "concurrent_marker.txt").read_text(encoding="utf-8") == "winner\n"
 
 
+def test_supermimic_project_load_hook_installs_in_place_without_touching_project_files(
+    tmp_path, monkeypatch, capsys
+):
+    project = tmp_path / "g1_supermimic"
+    project.mkdir()
+    (project / "project.gobot").write_text(
+        (ROOT / "examples/g1_supermimic/project.gobot").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (project / "sentinel.py").write_text("# keep me\n", encoding="utf-8")
+    files = _supermimic_fixture_files()
+    (project / "g1_29dof_flat_scene.jscn").write_bytes(files["g1_29dof_flat_scene.jscn"])
+    archive = tmp_path / "sm.zip"
+    digest = _make_zip(archive, files)
+
+    monkeypatch.setenv("GOBOT_PROJECT_HOOK", "1")
+    monkeypatch.setenv("GOBOT_PROJECT_DIR", str(project))
+    monkeypatch.setenv("GOBOT_G1_SUPERMIMIC_ASSETS_URL", archive.as_uri())
+    monkeypatch.setenv("GOBOT_G1_SUPERMIMIC_ASSETS_SHA256", digest)
+
+    assert supermimic_dl.main([]) == 0
+    out = capsys.readouterr().out
+    assert "GOBOT_PROGRESS " in out
+    assert supermimic_dl.is_installed(project, expected_sha256=digest)
+    assert (project / "project.gobot").is_file()
+    assert (project / "sentinel.py").read_text(encoding="utf-8") == "# keep me\n"
+
+    # Second hook run succeeds offline without URL.
+    monkeypatch.setenv("GOBOT_G1_SUPERMIMIC_ASSETS_URL", "")
+    assert supermimic_dl.main([]) == 0
+
+
 def test_real_release_archives_if_present(tmp_path):
     sm_zip = ROOT / "dist/example-assets/g1-supermimic-assets.zip"
     if sm_zip.is_file():

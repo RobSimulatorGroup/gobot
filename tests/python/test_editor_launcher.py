@@ -29,7 +29,7 @@ def test_read_only_wheel_examples_get_writable_projects() -> None:
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         examples = root / "site-packages/gobot/examples"
-        for name in ("g1_track", "gaussian_splatting"):
+        for name in ("g1_track", "g1_supermimic", "gaussian_splatting"):
             (examples / name).mkdir(parents=True)
             (examples / name / "project.gobot").write_text("{}")
         with (
@@ -42,7 +42,7 @@ def test_read_only_wheel_examples_get_writable_projects() -> None:
                 assert target.parent == root / "user/wheel-examples/1.0"
                 assert target.name == source.name
                 (target / "assets").mkdir()
-            assert len(copies) == 2
+            assert len(copies) == 3
             assert launcher._writable_download_projects(examples) == copies
             assert all((target / "assets").is_dir() for target in copies.values())
 

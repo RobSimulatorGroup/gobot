@@ -13,14 +13,15 @@ import tempfile
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
+HERE = Path(__file__).resolve().parent
 ASSET_URL = (
     "https://github.com/RobSimulatorGroup/gobot-example-assets/releases/download/"
     "g1-supermimic-assets-v1/g1-supermimic-assets.zip"
 )
 ASSET_SHA256 = "d22e5a4029912b0318a096bc7f1a96efe134a6760447f1db5391c4b389838eb8"
 MODEL_PROTOCOL = "gobot_supermimic_official_model_v1"
-DEFAULT_OUTPUT = Path("examples/g1_velocity/assets/supermimic")
-DIGEST_FILENAME = ".asset_archive_sha256"
+DEFAULT_OUTPUT = HERE
+DIGEST_FILENAME = "assets/supermimic/.asset_archive_sha256"
 
 
 def _report_progress(current: int, total: int, message: str) -> None:
@@ -131,15 +132,38 @@ def _extract_checked(archive: Path, destination: Path) -> None:
 
 
 @contextmanager
-def _install_lock(target: Path):
-    target.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = target.parent / f".{target.name}.lock"
+def _install_lock(lock_path: Path):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+", encoding="utf-8") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
             yield
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _swap_directory(
+    source_dir: Path,
+    dest_dir: Path,
+    backup_dir: Path,
+    *,
+    force: bool,
+) -> None:
+    if dest_dir.exists():
+        if not force:
+            raise FileExistsError(
+                f"Target already exists with different contents: {dest_dir}. "
+                "Pass --force to replace it or choose another --output directory."
+            )
+        dest_dir.rename(backup_dir)
+        try:
+            source_dir.rename(dest_dir)
+        except BaseException:
+            if not dest_dir.exists() and backup_dir.exists():
+                backup_dir.rename(dest_dir)
+            raise
+    else:
+        source_dir.rename(dest_dir)
 
 
 def _publish_directory(
@@ -149,26 +173,30 @@ def _publish_directory(
     *,
     expected_sha: str,
     force: bool,
+    in_place_project: bool,
 ) -> None:
-    with _install_lock(target):
+    if in_place_project:
+        assets_dest = target / "assets/supermimic"
+        lock_path = target / "assets/.supermimic.lock"
+        with _install_lock(lock_path):
+            if not force and is_installed(target, expected_sha256=expected_sha):
+                return
+            _swap_directory(
+                unpacked / "assets/supermimic",
+                assets_dest,
+                stage_root / "previous_assets",
+                force=force,
+            )
+            scene_dest = target / "g1_29dof_flat_scene.jscn"
+            if not scene_dest.is_file():
+                shutil.copy2(unpacked / "g1_29dof_flat_scene.jscn", scene_dest)
+        return
+
+    lock_path = target.parent / f".{target.name}.lock"
+    with _install_lock(lock_path):
         if not force and is_installed(target, expected_sha256=expected_sha):
             return
-        if target.exists():
-            if not force:
-                raise FileExistsError(
-                    f"Target already exists with different contents: {target}. "
-                    "Pass --force to replace it or choose another --output directory."
-                )
-            backup = stage_root / "previous"
-            target.rename(backup)
-            try:
-                unpacked.rename(target)
-            except BaseException:
-                if not target.exists() and backup.exists():
-                    backup.rename(target)
-                raise
-        else:
-            unpacked.rename(target)
+        _swap_directory(unpacked, target, stage_root / "previous", force=force)
 
 
 def ensure_assets(
@@ -185,17 +213,20 @@ def ensure_assets(
         "GOBOT_G1_SUPERMIMIC_ASSETS_URL", ASSET_URL
     )
     target = Path(target).expanduser().resolve()
+    in_place_project = (target / "project.gobot").is_file()
+    conflict_path = target / "assets/supermimic" if in_place_project else target
     if not force:
         if is_installed(target, expected_sha256=expected_sha):
             return target
-        if target.exists():
+        if conflict_path.exists():
             raise FileExistsError(
                 f"Target exists but does not match expected SuperMimic assets ({expected_sha[:12]}): "
-                f"{target}. Pass --force to replace it or choose another --output directory."
+                f"{conflict_path}. Pass --force to replace it or choose another --output directory."
             )
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".g1-supermimic-") as tmp:
+    stage_parent = target / "assets" if in_place_project else target.parent
+    stage_parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=stage_parent, prefix=".g1-supermimic-") as tmp:
         stage_root = Path(tmp)
         if archive is not None:
             archive_path = Path(archive).expanduser().resolve()
@@ -216,27 +247,38 @@ def ensure_assets(
         unpacked = stage_root / "project"
         unpacked.mkdir()
         _extract_checked(archive_path, unpacked)
-        (unpacked / DIGEST_FILENAME).write_text(f"{actual_sha}\n", encoding="utf-8")
+        digest_file = unpacked / DIGEST_FILENAME
+        digest_file.parent.mkdir(parents=True, exist_ok=True)
+        digest_file.write_text(f"{actual_sha}\n", encoding="utf-8")
         if not is_installed(unpacked, expected_sha256=expected_sha):
             raise ValueError("Downloaded SuperMimic archive is missing required project files")
         _publish_directory(
-            unpacked, target, stage_root, expected_sha=expected_sha, force=force
+            unpacked,
+            target,
+            stage_root,
+            expected_sha=expected_sha,
+            force=force,
+            in_place_project=in_place_project,
         )
     return target
 
 
 def main(argv: list[str] | None = None) -> int:
+    if os.environ.get("GOBOT_PROJECT_HOOK") == "1":
+        project_dir = Path(os.environ.get("GOBOT_PROJECT_DIR", str(HERE)))
+        ensure_assets(project_dir)
+        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--output",
         type=Path,
         default=DEFAULT_OUTPUT,
-        help="Destination project directory (default: examples/g1_velocity/assets/supermimic)",
+        help="Destination project directory (default: examples/g1_supermimic)",
     )
     parser.add_argument("--url", help="Override release archive URL")
     parser.add_argument("--sha256", help="Override expected SHA-256 digest")
     parser.add_argument("--archive", type=Path, help="Install from a local ZIP archive")
-    parser.add_argument("--force", action="store_true", help="Replace an existing target directory")
+    parser.add_argument("--force", action="store_true", help="Replace existing assets or target")
     args = parser.parse_args(argv)
     installed = ensure_assets(
         args.output,
