@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include "gobot/core/object.hpp"
 #include "gobot/core/io/python_script.hpp"
 #include "gobot/scene/scene_tree.hpp"
@@ -19,6 +21,7 @@ namespace gobot {
 
 class NodePath;
 class SceneTree;
+class DetachedNodeOwner;
 
 class GOBOT_EXPORT Node : public Object {
     GOBCLASS(Node, Object)
@@ -32,6 +35,12 @@ public:
     Node() = default;
 
     ~Node() override;
+
+    /** Shares ownership of a detached node. The last owner releases it if it still has no parent. */
+    [[nodiscard]] std::shared_ptr<DetachedNodeOwner> RetainWhileDetached();
+
+    /** RemoveChild returns ownership to the caller until attachment or RetainWhileDetached. */
+    [[nodiscard]] bool IsDetachedOwnedByCaller() const { return detached_owned_by_caller_; }
 
     /**
      * @brief This name is unique among the siblings (other child node from the same
@@ -281,12 +290,14 @@ protected:
 
 private:
     Node *parent_ = nullptr;
+    std::weak_ptr<DetachedNodeOwner> detached_owner_;
     std::vector<Node *> children_;
 
     std::string name_;
     std::string semantic_label_;
     SceneTree *tree_ = nullptr;
     bool inside_tree_ = false;
+    bool detached_owned_by_caller_ = false;
     mutable NodePath path_cache_;
     Ref<PackedScene> scene_instance_;
     Ref<PythonScript> script_;

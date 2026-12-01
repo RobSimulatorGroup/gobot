@@ -309,7 +309,7 @@ void Node3D::SetGlobalTransform(const Affine3 &transform) {
 }
 
 Affine3 Node3D::GetGlobalTransform() const {
-    ERR_FAIL_COND_V(!IsInsideTree(), Affine3());
+    ERR_FAIL_COND_V(!IsInsideTree(), Affine3::Identity());
 
     if (dirty_ & DIRTY_GLOBAL_TRANSFORM) {
         if (dirty_ & DIRTY_LOCAL_TRANSFORM) {
@@ -368,78 +368,93 @@ Matrix3 Node3D::GetRotationMatrix() const {
 
 Affine3 Node3D::GetRelativeTransform(const Node *parent) const {
     if (parent == this) {
-        return {};
+        return Affine3::Identity();
     }
 
-    ERR_FAIL_COND_V(!parent, Affine3());
+    ERR_FAIL_COND_V(!parent, Affine3::Identity());
+    ERR_FAIL_COND_V_MSG(!parent->IsAncestorOf(this), Affine3::Identity(),
+                        fmt::format("Node '{}' is not an ancestor of '{}'.", parent->GetName(), GetName()));
 
-    if (parent == parent_) {
-        return GetTransform();
-    } else {
-        return parent_->GetRelativeTransform(parent) * GetTransform();
+    Affine3 relative = Affine3::Identity();
+    const Node3D* current = this;
+    while (current != nullptr && current != parent) {
+        relative = current->GetTransform() * relative;
+        current = current->GetParentNode3D();
     }
+
+    const auto* ancestor_3d = Object::PointerCastTo<Node3D>(parent);
+    if (current == nullptr && ancestor_3d != nullptr) {
+        // A plain Node broke transform inheritance. Both chains now have a world-space root.
+        Affine3 ancestor_world = ancestor_3d->GetTransform();
+        for (auto* p = ancestor_3d->GetParentNode3D(); p != nullptr; p = p->GetParentNode3D()) {
+            ancestor_world = p->GetTransform() * ancestor_world;
+        }
+        return ancestor_world.inverse() * relative;
+    }
+
+    return relative;
 }
 
 void Node3D::Rotate(const Vector3 &axis, RealType angle) {
-    Affine3 t = GetGlobalTransform();
+    Affine3 t = GetTransform();
     t.linear() = AngleAxis(angle, axis.normalized()) * t.linear();
     SetTransform(t);
 }
 
 void Node3D::RotateLocal(const Vector3 &axis, RealType angle) {
-    Affine3 t = GetGlobalTransform();
+    Affine3 t = GetTransform();
     t.linear() = t.linear() * AngleAxis(angle, axis.normalized());
     SetTransform(t);
 }
 
 void Node3D::RotateX(RealType angle) {
-    Affine3 t = GetGlobalTransform();
+    Affine3 t = GetTransform();
     t.linear() = AngleAxis(angle, Vector3::UnitX()) * t.linear();
     SetTransform(t);
 }
 
 void Node3D::RotateY(RealType angle) {
-    Affine3 t = GetGlobalTransform();
+    Affine3 t = GetTransform();
     t.linear() = AngleAxis(angle, Vector3::UnitY()) * t.linear();
     SetTransform(t);
 }
 
 void Node3D::RotateZ(RealType angle) {
-    Affine3 t = GetGlobalTransform();
+    Affine3 t = GetTransform();
     t.linear() = AngleAxis(angle, Vector3::UnitZ()) * t.linear();
     SetTransform(t);
 }
 
 void Node3D::Translate(const Vector3 &offset) {
-    Affine3 t = GetGlobalTransform();
+    Affine3 t = GetTransform();
     t.translation() += t.linear() * offset;
     SetTransform(t);
 }
 
 void Node3D::TranslateLocal(const Vector3 &offset) {
-    Affine3 t = GetGlobalTransform();
+    Affine3 t = GetTransform();
     t.translation() += offset;
     SetTransform(t);
 }
 
 void Node3D::Scale(const Vector3 &ratio) {
-    Affine3 t = GetGlobalTransform();
-    t.prescale(ratio);
+    Affine3 t = GetTransform();
+    t.linear() = ratio.asDiagonal() * t.linear();
     SetTransform(t);
 }
 
 void Node3D::ScaleLocal(const Vector3 &ratio) {
-    Affine3 t = GetGlobalTransform();
+    Affine3 t = GetTransform();
     t.scale(ratio);
     SetTransform(t);
 }
 
 Vector3 Node3D::ToLocal(const Vector3 &global) const {
-    return GetGlobalTransform().inverse().linear() * global;
+    return GetGlobalTransform().inverse() * global;
 }
 
 Vector3 Node3D::ToGlobal(const Vector3 &local) const {
-    return GetGlobalTransform().linear() * local;
+    return GetGlobalTransform() * local;
 }
 
 void Node3D::SetNotifyTransform(bool enabled) {

@@ -15,6 +15,31 @@
 
 namespace gobot {
 
+class DetachedNodeOwner {
+public:
+    explicit DetachedNodeOwner(ObjectID id) : id_(id) {}
+
+    ~DetachedNodeOwner() {
+        auto* node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(id_));
+        if (node != nullptr && node->GetParent() == nullptr && !node->IsDetachedOwnedByCaller()) {
+            Object::Delete(node);
+        }
+    }
+
+private:
+    ObjectID id_;
+};
+
+std::shared_ptr<DetachedNodeOwner> Node::RetainWhileDetached() {
+    auto owner = detached_owner_.lock();
+    if (!owner) {
+        owner = std::make_shared<DetachedNodeOwner>(GetInstanceId());
+        detached_owner_ = owner;
+    }
+    detached_owned_by_caller_ = false;
+    return owner;
+}
+
 void Node::NotificationCallBack(NotificationType notification) {
     switch (notification) {
 
@@ -236,6 +261,7 @@ void Node::AddChildNoCheck(Node *child, const std::string &name) {
     child->name_ = name;
     children_.push_back(child);
     child->parent_ = this;
+    child->detached_owned_by_caller_ = false;
 
     child->Notification(NotificationType::Parented);
 
@@ -248,9 +274,13 @@ void Node::AddChildNoCheck(Node *child, const std::string &name) {
 
 void Node::AddChild(Node *child, bool force_readable_name) {
     ERR_FAIL_NULL(child);
-    ERR_FAIL_COND_MSG(child == this, fmt::format("Can't add child '%s'", child->GetName()));
-    ERR_FAIL_COND_MSG(child == parent_, fmt::format("Can't add child '%s' to '%s', already has a parent {}.",
-                                                    child->GetName(), GetName(), child->parent_->GetName()));
+    ERR_FAIL_COND_MSG(child == this, fmt::format("Can't add child '{}' to itself.", child->GetName()));
+    ERR_FAIL_COND_MSG(child->parent_ != nullptr,
+                      fmt::format("Can't add child '{}' to '{}', already has a parent '{}'.",
+                                  child->GetName(), GetName(), child->parent_->GetName()));
+    ERR_FAIL_COND_MSG(child->IsAncestorOf(this),
+                      fmt::format("Can't add ancestor '{}' as child of '{}'.",
+                                  child->GetName(), GetName()));
 
     ValidateChildName(child, force_readable_name);
     AddChildNoCheck(child, child->name_);
@@ -279,6 +309,7 @@ void Node::RemoveChild(Node *child) {
     children_.erase(std::remove(children_.begin(), children_.end(), child), children_.end());
 
     child->parent_ = nullptr;
+    child->detached_owned_by_caller_ = true;
     if (inside_tree_) {
         child->PropagateAfterExitTree();
     }
@@ -308,21 +339,37 @@ Node* Node::GetNodeOrNull(const NodePath &path) const {
     ERR_FAIL_COND_V_MSG(!inside_tree_ && path.IsAbsolute(), nullptr,
                       "Can't use GetNode() with absolute paths from outside the active scene tree");
 
-    NodePath full_path = path.Simplified();
+    const std::vector<std::string> names = path.GetNames();
+    if (names.empty()) {
+        return nullptr;
+    }
+
     Node *current = nullptr;
-    Node *root = nullptr;
-    if (!full_path.IsAbsolute()) {
+    std::size_t start_index = 0;
+    if (!path.IsAbsolute()) {
         current = const_cast<Node *>(this);
     } else {
-        root = const_cast<Node *>(this);
+        Node *root = const_cast<Node *>(this);
         while (root->parent_) {
             root = root->parent_;
         }
+        if (root->name_ != names[0]) {
+            return nullptr;
+        }
+        current = root;
+        start_index = 1;
     }
 
-    for (const auto & name : full_path.GetNames()) {
-        if (current == nullptr) {
-            current = root;
+    for (std::size_t i = start_index; i < names.size(); ++i) {
+        const std::string &name = names[i];
+        if (name == ".") {
+            continue;
+        }
+        if (name == "..") {
+            current = current->parent_;
+            if (current == nullptr) {
+                return nullptr;
+            }
             continue;
         }
 
@@ -330,9 +377,8 @@ Node* Node::GetNodeOrNull(const NodePath &path) const {
                                [&](const Node *child) { return child->name_ == name; });
         if (it == current->children_.end()) {
             return nullptr;
-        } else {
-            current = *it;
         }
+        current = *it;
     }
 
     return current;
@@ -397,6 +443,10 @@ bool Node::HasNode(const NodePath &path) const {
 void Node::Reparent(Node *parent) {
     ERR_FAIL_NULL(parent);
     ERR_FAIL_NULL_MSG(parent_, "Node needs a parent to be reparented.");
+    ERR_FAIL_COND_MSG(parent == this, fmt::format("Can't reparent node '{}' to itself.", GetName()));
+    ERR_FAIL_COND_MSG(IsAncestorOf(parent),
+                      fmt::format("Can't reparent node '{}' to its descendant '{}'.",
+                                  GetName(), parent->GetName()));
 
     if (parent == parent_) return;
 

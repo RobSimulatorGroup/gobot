@@ -117,6 +117,35 @@ TEST(TestResourceFormatURDF, recognizes_urdf_extension_for_packed_scene) {
     EXPECT_TRUE(loader->HandlesType("PackedScene"));
 }
 
+TEST(TestResourceFormatURDF, ignore_mesh_dependencies_keep_source_paths_and_bypass_the_shared_cache) {
+    using namespace gobot;
+    const auto fixture_dir = std::filesystem::current_path() / "tests/fixtures/urdf";
+    const std::string mesh_path = (fixture_dir / "meshes/base_visual.dae").string();
+    auto loader = MakeRef<ResourceFormatLoaderURDF>();
+    const auto import_private = [&]() {
+        return dynamic_pointer_cast<PackedScene>(loader->Load((fixture_dir / "simple_robot.urdf").string(), {},
+                                                              ResourceFormatLoader::CacheMode::Ignore));
+    };
+
+    auto first = import_private();
+    ASSERT_TRUE(first.IsValid());
+    EXPECT_FALSE(ResourceCache::Has(mesh_path));
+
+    auto shared_mesh = MakeRef<ArrayMesh>();
+    shared_mesh->SetPath(mesh_path);
+    auto scene = import_private();
+    ASSERT_TRUE(scene.IsValid());
+    auto* root = scene->Instantiate();
+    ASSERT_NE(root, nullptr);
+    auto* visual = Object::PointerCastTo<MeshInstance3D>(FindNodeByName(root, "base_link_visual"));
+    ASSERT_NE(visual, nullptr);
+    ASSERT_TRUE(visual->GetMesh().IsValid());
+    EXPECT_NE(visual->GetMesh().Get(), shared_mesh.Get());
+    EXPECT_EQ(visual->GetMesh()->GetPath(), mesh_path);
+    EXPECT_EQ(ResourceCache::GetRef(mesh_path).Get(), shared_mesh.Get());
+    Object::Delete(root);
+}
+
 TEST(TestResourceFormatURDF, imports_robot_links_joints_and_inertial_metadata) {
     const std::filesystem::path fixture_path =
             std::filesystem::current_path() / "tests/fixtures/urdf/simple_robot.urdf";
@@ -414,6 +443,21 @@ TEST(TestResourceFormatURDF, copies_external_package_meshes_into_project_assets)
     ASSERT_TRUE(gobot::ProjectSettings::GetInstance()->SetProjectPath(project_path.string()));
 
     gobot::Ref<gobot::ResourceFormatLoaderURDF> loader = gobot::MakeRef<gobot::ResourceFormatLoaderURDF>();
+    const std::string imported_path = "res://assets/robot_pkg/meshes/base_visual.stl";
+    {
+        const auto isolated = gobot::dynamic_pointer_cast<gobot::PackedScene>(loader->Load(
+                urdf_path.string(), {}, gobot::ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(isolated.IsValid());
+        auto* root = isolated->Instantiate();
+        ASSERT_NE(root, nullptr);
+        auto* visual = gobot::Object::PointerCastTo<gobot::MeshInstance3D>(FindNodeByName(root, "base_link_visual"));
+        ASSERT_NE(visual, nullptr);
+        ASSERT_TRUE(visual->GetMesh().IsValid());
+        EXPECT_EQ(visual->GetMesh()->GetPath(), mesh_path.string());
+        EXPECT_FALSE(std::filesystem::exists(project_path / "assets"));
+        EXPECT_FALSE(gobot::ResourceCache::Has(imported_path));
+        gobot::Object::Delete(root);
+    }
     gobot::Ref<gobot::PackedScene> packed_scene =
             gobot::dynamic_pointer_cast<gobot::PackedScene>(loader->Load(urdf_path.string()));
     ASSERT_TRUE(packed_scene.IsValid());
@@ -424,7 +468,8 @@ TEST(TestResourceFormatURDF, copies_external_package_meshes_into_project_assets)
             FindNodeByName(root_node, "base_link_visual"));
     ASSERT_NE(visual, nullptr);
     ASSERT_TRUE(visual->GetMesh().IsValid());
-    EXPECT_EQ(visual->GetMesh()->GetPath(), "res://assets/robot_pkg/meshes/base_visual.stl");
+    EXPECT_EQ(visual->GetMesh()->GetPath(), imported_path);
+    EXPECT_EQ(gobot::ResourceCache::GetRef(imported_path).Get(), visual->GetMesh().Get());
     EXPECT_TRUE(std::filesystem::exists(project_path / "assets" / "robot_pkg" / "meshes" / "base_visual.stl"));
 
     gobot::Object::Delete(root_node);

@@ -10,6 +10,7 @@
 namespace gobot {
 
 class Resource;
+class ResourceImportFiles;
 
 class GOBOT_EXPORT ResourceFormatLoader : public RefCounted {
     GOBCLASS(ResourceFormatLoader, RefCounted);
@@ -36,6 +37,12 @@ public:
 
 };
 
+// Importers that copy source assets into a project can defer those copies until
+// the enclosing document has validated. Other file loaders use their usual Ignore path.
+class GOBOT_EXPORT ResourceFormatImporter : public ResourceFormatLoader {
+public:
+    virtual Ref<Resource> LoadForImport(const std::string& path, ResourceImportFiles& files) = 0;
+};
 
 class GOBOT_EXPORT ResourceLoader {
 
@@ -43,6 +50,9 @@ public:
     static Ref<Resource> Load(const std::string &path,
                               const std::string &type_hint = "",
                               ResourceFormatLoader::CacheMode cache_mode = ResourceFormatLoader::CacheMode::Reuse);
+
+    static Ref<Resource> LoadForImport(const std::string& path, const std::string& type_hint,
+                                       ResourceImportFiles& files);
 
     static bool Exists(const std::string &path, const std::string &type_hint = "");
 
@@ -58,7 +68,8 @@ private:
 
     static Ref<Resource> LoadImpl(const std::string &path,
                                   const std::string &type_hint,
-                                  ResourceFormatLoader::CacheMode cache_mode);
+                                  ResourceFormatLoader::CacheMode cache_mode,
+                                  ResourceImportFiles* imports = nullptr);
 
     static std::deque<Ref<ResourceFormatLoader>> s_loaders;
 

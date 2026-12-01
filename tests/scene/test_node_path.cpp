@@ -149,3 +149,16 @@ TEST(TestNodePath, test_type) {
     auto node_path2 = var2.convert<gobot::NodePath>();
     ASSERT_TRUE(node_path2.operator std::string() == std::string("/home/gobot"));
 }
+
+TEST(TestNodePath, equality_ignores_lazy_cache_and_simplify_clears_cache) {
+    gobot::NodePath a("A/B/C");
+    gobot::NodePath b("A/B/C");
+    ASSERT_EQ(a.GetConcatenatedNames(), "A/B/C");
+    EXPECT_EQ(a, b);
+
+    gobot::NodePath c("A/./B/../C");
+    ASSERT_EQ(c.GetConcatenatedNames(), "A/./B/../C");
+    c.Simplify();
+    EXPECT_EQ(c.GetConcatenatedNames(), "A/C");
+    EXPECT_EQ(c, gobot::NodePath("A/C"));
+}

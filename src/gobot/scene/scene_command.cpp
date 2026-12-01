@@ -105,7 +105,10 @@ bool SceneCommandStack::Execute(std::unique_ptr<SceneCommand> command) {
         return false;
     }
 
+    // Dirty edits get a fresh identity, including edits merged into an existing command.
+    const std::size_t revision = command->AffectsSceneDirtyState() ? version_ + 1 : CurrentSceneRevision();
     if (IsInTransaction()) {
+        transaction_revision_ = revision;
         if (!transaction_commands_.empty() && transaction_commands_.back()->MergeWith(*command)) {
             ++version_;
             return true;
@@ -115,20 +118,22 @@ bool SceneCommandStack::Execute(std::unique_ptr<SceneCommand> command) {
         return true;
     }
 
-    return PushExecutedCommand(std::move(command));
+    return PushExecutedCommand(std::move(command), revision);
 }
 
-bool SceneCommandStack::PushExecutedCommand(std::unique_ptr<SceneCommand> command) {
+bool SceneCommandStack::PushExecutedCommand(std::unique_ptr<SceneCommand> command, std::size_t scene_revision) {
     if (index_ < commands_.size()) {
         commands_.erase(commands_.begin() + static_cast<std::ptrdiff_t>(index_), commands_.end());
     }
 
-    if (index_ > 0 && commands_[index_ - 1]->MergeWith(*command)) {
+    const bool crosses_clean_boundary = CurrentSceneRevision() == saved_revision_ && command->AffectsSceneDirtyState();
+    if (index_ > 0 && !crosses_clean_boundary && commands_[index_ - 1].command->MergeWith(*command)) {
+        commands_[index_ - 1].scene_revision = scene_revision;
         ++version_;
         return true;
     }
 
-    commands_.push_back(std::move(command));
+    commands_.push_back({std::move(command), scene_revision});
     index_ = commands_.size();
     ++version_;
     return true;
@@ -139,7 +144,7 @@ bool SceneCommandStack::Undo() {
         return false;
     }
 
-    SceneCommand* command = commands_[index_ - 1].get();
+    SceneCommand* command = commands_[index_ - 1].command.get();
     if (!command->Undo()) {
         return false;
     }
@@ -154,7 +159,7 @@ bool SceneCommandStack::Redo() {
         return false;
     }
 
-    SceneCommand* command = commands_[index_].get();
+    SceneCommand* command = commands_[index_].command.get();
     if (!command->Do()) {
         return false;
     }
@@ -169,12 +174,12 @@ void SceneCommandStack::Clear() {
     transaction_commands_.clear();
     transaction_name_.clear();
     index_ = 0;
-    clean_index_ = 0;
+    saved_revision_ = 0;
     ++version_;
 }
 
 void SceneCommandStack::MarkClean() {
-    clean_index_ = index_;
+    saved_revision_ = CurrentSceneRevision();
     ++version_;
 }
 
@@ -186,6 +191,7 @@ bool SceneCommandStack::BeginTransaction(std::string name) {
         return false;
     }
 
+    transaction_revision_ = CurrentSceneRevision();
     transaction_name_ = name.empty() ? "Scene Transaction" : std::move(name);
     transaction_commands_.clear();
     return true;
@@ -206,7 +212,8 @@ bool SceneCommandStack::CommitTransaction() {
         return true;
     }
 
-    return PushExecutedCommand(std::make_unique<CompoundSceneCommand>(std::move(name), std::move(commands)));
+    return PushExecutedCommand(std::make_unique<CompoundSceneCommand>(std::move(name), std::move(commands)),
+                               transaction_revision_);
 }
 
 bool SceneCommandStack::CancelTransaction() {
@@ -216,7 +223,7 @@ bool SceneCommandStack::CancelTransaction() {
 
     bool success = true;
     for (std::size_t i = transaction_commands_.size(); i > 0; --i) {
-        if (!transaction_commands_[i - 1]->Undo()) {
+        if (!transaction_commands_[i - 1]->Rollback()) {
             success = false;
         }
     }
@@ -239,24 +246,15 @@ bool SceneCommandStack::CanRedo() const {
     return !IsInTransaction() && index_ < commands_.size();
 }
 
-bool SceneCommandStack::IsDirty() const {
+std::size_t SceneCommandStack::CurrentSceneRevision() const {
     if (IsInTransaction()) {
-        for (const auto& command : transaction_commands_) {
-            if (command != nullptr && command->AffectsSceneDirtyState()) {
-                return true;
-            }
-        }
+        return transaction_revision_;
     }
+    return index_ == 0 ? 0 : commands_[index_ - 1].scene_revision;
+}
 
-    if (index_ == clean_index_) {
-        return false;
-    }
-
-    if (index_ > clean_index_) {
-        return HasDirtyingCommandBetween(clean_index_, index_);
-    }
-
-    return HasDirtyingCommandBetween(index_, clean_index_);
+bool SceneCommandStack::IsDirty() const {
+    return CurrentSceneRevision() != saved_revision_;
 }
 
 std::size_t SceneCommandStack::GetVersion() const {
@@ -264,21 +262,11 @@ std::size_t SceneCommandStack::GetVersion() const {
 }
 
 std::string SceneCommandStack::GetUndoName() const {
-    return CanUndo() ? commands_[index_ - 1]->GetName() : std::string();
+    return CanUndo() ? commands_[index_ - 1].command->GetName() : std::string();
 }
 
 std::string SceneCommandStack::GetRedoName() const {
-    return CanRedo() ? commands_[index_]->GetName() : std::string();
-}
-
-bool SceneCommandStack::HasDirtyingCommandBetween(std::size_t first, std::size_t last) const {
-    last = std::min(last, commands_.size());
-    for (std::size_t i = first; i < last; ++i) {
-        if (commands_[i] != nullptr && commands_[i]->AffectsSceneDirtyState()) {
-            return true;
-        }
-    }
-    return false;
+    return CanRedo() ? commands_[index_].command->GetName() : std::string();
 }
 
 RenameNodeCommand::RenameNodeCommand(ObjectID node_id, std::string new_name)
@@ -464,6 +452,12 @@ bool AddChildNodeCommand::Do() {
     if (parent == nullptr || child == nullptr) {
         return false;
     }
+    if (child == parent) {
+        LOG_ERROR("{} failed: cannot add node '{}' as a child of itself.",
+                  GetName(),
+                  child->GetName());
+        return false;
+    }
     if (child->GetParent() != nullptr) {
         LOG_ERROR("{} failed: child '{}' already has parent '{}'.",
                   GetName(),
@@ -471,25 +465,50 @@ bool AddChildNodeCommand::Do() {
                   child->GetParent()->GetName());
         return false;
     }
+    if (child->IsAncestorOf(parent)) {
+        LOG_ERROR("{} failed: cannot add ancestor '{}' as child of '{}'.",
+                  GetName(),
+                  child->GetName(),
+                  parent->GetName());
+        return false;
+    }
+    return_to_caller_on_rollback_ = child->IsDetachedOwnedByCaller();
     parent->AddChild(child, force_readable_name_);
+    if (child->GetParent() != parent) {
+        return false;
+    }
+    detached_owner_.reset();
     return true;
 }
 
-bool AddChildNodeCommand::Undo() {
+Node* AddChildNodeCommand::DetachChild() {
     Node* parent = ResolveNode(parent_id_, GetName(), "parent");
     Node* child = ResolveNode(child_id_, GetName(), "child");
     if (parent == nullptr || child == nullptr) {
-        return false;
+        return nullptr;
     }
     if (child->GetParent() != parent) {
         LOG_ERROR("{} undo failed: child '{}' is no longer parented to '{}'.",
                   GetName(),
                   child->GetName(),
                   parent->GetName());
-        return false;
+        return nullptr;
     }
     parent->RemoveChild(child);
+    return child;
+}
+
+bool AddChildNodeCommand::Undo() {
+    Node* child = DetachChild();
+    if (child == nullptr) {
+        return false;
+    }
+    detached_owner_ = child->RetainWhileDetached();
     return true;
+}
+
+bool AddChildNodeCommand::Rollback() {
+    return return_to_caller_on_rollback_ ? DetachChild() != nullptr : Undo();
 }
 
 std::string AddChildNodeCommand::GetName() const {
@@ -524,6 +543,10 @@ bool RemoveChildNodeCommand::Do() {
             deleted_child_snapshot_ = {};
             return false;
         }
+    } else {
+        // Keep this instance available for Undo even if a later add leaves the history.
+        // Acquire the token before RemoveChild hands ownership to the caller.
+        detached_owner_ = child->RetainWhileDetached();
     }
 
     parent->RemoveChild(child);
@@ -549,6 +572,10 @@ bool RemoveChildNodeCommand::Undo() {
             return false;
         }
         parent->AddChild(child);
+        if (child->GetParent() != parent) {
+            return false;
+        }
+        detached_owner_.reset();
         return true;
     }
 
@@ -602,12 +629,16 @@ bool AddPackedSceneChildCommand::Do() {
         }
     }
 
-    if (child == nullptr || child->GetParent() != nullptr) {
-        LOG_ERROR("{} failed: child is unavailable or already parented.", GetName());
+    if (child == nullptr || child == parent || child->GetParent() != nullptr || child->IsAncestorOf(parent)) {
+        LOG_ERROR("{} failed: child is unavailable, already parented, or forms a cycle.", GetName());
         return false;
     }
 
     parent->AddChild(child, force_readable_name_);
+    if (child->GetParent() != parent) {
+        return false;
+    }
+    detached_owner_.reset();
     return true;
 }
 
@@ -618,6 +649,7 @@ bool AddPackedSceneChildCommand::Undo() {
         return false;
     }
     parent->RemoveChild(child);
+    detached_owner_ = child->RetainWhileDetached();
     return true;
 }
 
@@ -641,6 +673,18 @@ bool ReparentNodeCommand::Do() {
         return false;
     }
 
+    if (new_parent == node) {
+        LOG_ERROR("{} failed: cannot reparent node '{}' to itself.", GetName(), node->GetName());
+        return false;
+    }
+    if (node->IsAncestorOf(new_parent)) {
+        LOG_ERROR("{} failed: cannot reparent node '{}' to its descendant '{}'.",
+                  GetName(),
+                  node->GetName(),
+                  new_parent->GetName());
+        return false;
+    }
+
     if (!captured_old_parent_) {
         Node* old_parent = node->GetParent();
         if (old_parent == nullptr) {
@@ -655,7 +699,7 @@ bool ReparentNodeCommand::Do() {
         return true;
     }
     node->Reparent(new_parent);
-    return true;
+    return node->GetParent() == new_parent;
 }
 
 bool ReparentNodeCommand::Undo() {

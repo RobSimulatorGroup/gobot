@@ -6,7 +6,16 @@
  */
 
 #include "gobot/core/io/resource_format_scene.hpp"
+#include "gobot/core/io/resource_import_files.hpp"
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <fcntl.h>
+#include <filesystem>
 #include <fstream>
+#include <limits>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "gobot/scene/resources/packed_scene.hpp"
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/log.hpp"
@@ -34,212 +43,344 @@ bool ShouldSerializeResourceProperty(std::string_view property_name, bool main_r
     return main_resource || !IsResourceIdentityProperty(property_name);
 }
 
-bool ShouldLoadSubResourceProperty(std::string_view property_name) {
-    return !IsResourceIdentityProperty(property_name);
+bool ReadParentIndex(const Json& value, std::size_t node_count, int& parent) {
+    if (value.is_null() || (value.is_number_integer() && value == -1)) {
+        parent = -1;
+        return true;
+    }
+    if (!value.is_number_integer() || value < 0 || value >= node_count ||
+        value > std::numeric_limits<int>::max()) {
+        return false;
+    }
+    parent = value.get<int>();
+    return true;
+}
+
+bool HasValidHierarchy(const SceneState& state) {
+    const auto count = state.GetNodeCount();
+    std::vector<std::size_t> visited_from(count, count);
+    std::size_t roots = 0;
+    for (std::size_t start = 0; start < count; ++start) {
+        if (state.GetNodeData(start)->parent == -1) {
+            ++roots;
+        }
+        std::size_t current = start;
+        while (visited_from[current] == count) {
+            visited_from[current] = start;
+            const int parent = state.GetNodeData(current)->parent;
+            if (parent == -1) {
+                break;
+            }
+            current = static_cast<std::size_t>(parent); // range checked by ReadParentIndex
+            if (visited_from[current] == start) {
+                return false;
+            }
+        }
+    }
+    return roots == 1;
 }
 
 } // namespace
 
-ResourceFormatLoaderSceneInstance::ResourceFormatLoaderSceneInstance() {
+struct ResourceFormatLoaderSceneInstance::Transaction {
+    using CacheMode = ResourceFormatLoader::CacheMode;
 
-}
+    struct Update {
+        std::string path;
+        std::string id;
+        Ref<Resource> staged;
+        Ref<Resource> target;
+        CacheMode mode;
+    };
+
+    std::vector<Update> updates;
+    std::unordered_map<std::string, Ref<Resource>> files;
+    std::unordered_set<std::string> reading;
+    ResourceImportFiles imports;
+
+    Ref<Resource> Stage(const Ref<Resource>& staged, const std::string& path, CacheMode mode,
+                        const std::string& id = {}) {
+        Ref<Resource> target = staged;
+        if (mode == CacheMode::Replace) {
+            auto cached = ResourceCache::GetRef(path);
+            if (cached.IsValid() && cached->GetType() == staged->GetType()) {
+                target = cached;
+            }
+        }
+        updates.push_back({path, id, staged, target, mode});
+        return target;
+    }
+
+    bool Commit(const Ref<Resource>& main_resource) {
+        if (!imports.Commit()) {
+            return false;
+        }
+        // References already point at their final targets. Publish dependencies before their users.
+        for (const auto& update : updates) {
+            if (update.target != update.staged) {
+                if (auto scene = dynamic_pointer_cast<PackedScene>(update.target); scene.IsValid()) {
+                    scene->SetState(dynamic_pointer_cast<PackedScene>(update.staged)->GetState());
+                } else {
+                    update.target->CopyFrom(update.staged);
+                }
+            }
+            if (!update.id.empty()) {
+                update.target->SetUniqueId(update.id);
+            }
+            if (update.mode == CacheMode::Ignore) {
+                if (update.target != main_resource) {
+                    update.target->SetPathWithoutCache(update.path);
+                }
+            } else {
+                update.target->SetPath(update.path, update.mode == CacheMode::Replace);
+            }
+        }
+        return true;
+    }
+};
+
+ResourceFormatLoaderSceneInstance::ResourceFormatLoaderSceneInstance() = default;
 
 bool ResourceFormatLoaderSceneInstance::LoadResource() {
-    Json json = Json::parse(file_context_);
-    if (json.contains("__VERSION__")) {
-        const int version = json["__VERSION__"];
+    Transaction transaction;
+    transaction.reading.insert(local_path_);
+    if (!ReadDocument(transaction)) {
+        return false;
+    }
+    return transaction.Commit(resource_);
+}
+
+bool ResourceFormatLoaderSceneInstance::ReadDocument(Transaction& transaction) {
+    Json json;
+    try {
+        json = Json::parse(file_context_);
+    } catch (const Json::exception& e) {
+        LOG_ERROR("Failed to parse scene/resource JSON '{}': {}", local_path_, e.what());
+        return false;
+    }
+
+    if (!json.is_object()) {
+        LOG_ERROR("Scene/resource root JSON must be an object in '{}'.", local_path_);
+        return false;
+    }
+
+    if (json.contains("__VERSION__") && json["__VERSION__"].is_number_integer()) {
+        const Json& version = json["__VERSION__"];
         if (version != FORMAT_VERSION) {
-            LOG_ERROR("Unsupported scene/resource version {}; expected {}", version, FORMAT_VERSION);
+            LOG_ERROR("Unsupported scene/resource version {}; expected {}", version.dump(), FORMAT_VERSION);
             return false;
         }
     } else {
-        LOG_ERROR("The json: {} must contains __VERSION__", json);
+        LOG_ERROR("The json in '{}' must contain integer __VERSION__", local_path_);
         return false;
     }
-    if (json.contains("__META_TYPE__")) {
-        std::string meta_type = json["__META_TYPE__"];
+
+    if (json.contains("__META_TYPE__") && json["__META_TYPE__"].is_string()) {
+        const std::string meta_type = json["__META_TYPE__"].get<std::string>();
         if (meta_type != "SCENE" && meta_type != "RESOURCE") {
             LOG_ERROR("__META_TYPE__ must SCENE or RESOURCE");
             return false;
         }
         is_scene_ = meta_type == "SCENE";
     } else {
-        LOG_ERROR("The json: {} must contains __META_TYPE__", json);
+        LOG_ERROR("The json in '{}' must contain string __META_TYPE__", local_path_);
         return false;
     }
-    if (json.contains("__TYPE__")) {
-        res_type_ = json["__TYPE__"];
+
+    if (json.contains("__TYPE__") && json["__TYPE__"].is_string()) {
+        res_type_ = json["__TYPE__"].get<std::string>();
     } else {
-        LOG_ERROR("The json: {} must contains __META_TYPE__", json);
+        LOG_ERROR("The json in '{}' must contain string __TYPE__", local_path_);
         return false;
     }
 
     if (json.contains("__EXT_RESOURCES__")) {
-        Json ext_resources = json["__EXT_RESOURCES__"];
-        if (ext_resources.is_array()) {
-            for (const auto& ext_res: ext_resources) {
-                if (!ext_res.contains("__PATH__")) {
-                    LOG_ERROR("Missing '__PATH__' in external resource");
-                    return false;
-                }
+        const Json& ext_resources = json["__EXT_RESOURCES__"];
+        if (!ext_resources.is_array()) {
+            LOG_ERROR("__EXT_RESOURCES__ must be an array in '{}'.", local_path_);
+            return false;
+        }
+        for (const auto& ext_res: ext_resources) {
+            if (!ext_res.is_object()) {
+                LOG_ERROR("External resource entry must be an object in '{}'.", local_path_);
+                return false;
+            }
+            if (!ext_res.contains("__PATH__") || !ext_res["__PATH__"].is_string()) {
+                LOG_ERROR("Missing string '__PATH__' in external resource");
+                return false;
+            }
+            if (!ext_res.contains("__TYPE__") || !ext_res["__TYPE__"].is_string()) {
+                LOG_ERROR("Missing string '__TYPE__' in external resource");
+                return false;
+            }
+            if (!ext_res.contains("__ID__") || !ext_res["__ID__"].is_string()) {
+                LOG_ERROR("Missing string '__ID__' in external resource");
+                return false;
+            }
 
-                if (!ext_res.contains("__TYPE__")) {
-                    LOG_ERROR("Missing '__TYPE__' in external resource");
-                    return false;
-                }
+            std::string path = ext_res["__PATH__"].get<std::string>();
+            const std::string type = ext_res["__TYPE__"].get<std::string>();
+            const std::string id = ext_res["__ID__"].get<std::string>();
+            if (path.empty()) {
+                LOG_ERROR("External resource '{}' of type '{}' has an empty path in '{}'.",
+                          id, type, local_path_);
+                return false;
+            }
 
-                if (!ext_res.contains("__ID__")) {
-                    LOG_ERROR("Missing '__ID__' in external resource");
-                    return false;
-                }
+            if (path.find("://") == std::string::npos && IsRelativePath(path)) {
+                // path is relative to file being loaded, so convert to a resource path
+                path = ProjectSettings::GetInstance()->LocalizePath(PathJoin(GetBaseDir(local_path_), path));
+            }
 
-                std::string path = ext_res["__PATH__"];
-                std::string type = ext_res["__TYPE__"];
-                std::string id = ext_res["__ID__"];
-                if (path.empty()) {
-                    LOG_ERROR("External resource '{}' of type '{}' has an empty path in '{}'.",
-                              id, type, local_path_);
-                    return false;
+            path = ProjectSettings::GetInstance()->LocalizePath(ValidateLocalPath(path));
+            if (ext_resources_.contains(id)) {
+                LOG_ERROR("Duplicate external resource id '{}' in '{}'.", id, local_path_);
+                return false;
+            }
+            const auto extension = ToLower(std::filesystem::path(path).extension().string());
+            const bool scene_format = extension == ".jscn" || extension == ".jres";
+            using CacheMode = ResourceFormatLoader::CacheMode;
+            // External assets normally retain their shared identity. Scene instances must read
+            // fresh authored state for Replace and must stay isolated for Ignore.
+            const CacheMode mode = type == "PackedScene" ? cache_mode_ : CacheMode::Reuse;
+            Ref<Resource> res;
+            if (const auto found = transaction.files.find(path); found != transaction.files.end()) {
+                res = found->second;
+            } else {
+                if (mode == CacheMode::Reuse &&
+                    (cache_mode_ != CacheMode::Ignore || !scene_format)) {
+                    res = ResourceCache::GetRef(path);
                 }
-
-                if (path.find("://") == std::string::npos && IsRelativePath(path)) {
-                    // path is relative to file being loaded, so convert to a resource path
-                    path = ProjectSettings::GetInstance()->LocalizePath(PathJoin(GetBaseDir(local_path_), path));
+                if (!res.IsValid()) {
+                    const CacheMode dependency_mode = cache_mode_ == CacheMode::Ignore ? CacheMode::Ignore : mode;
+                    if (scene_format) {
+                        res = LoadFile(path, dependency_mode, transaction);
+                    } else {
+                        // File loaders return an unpublished resource in Ignore mode. Its path is
+                        // published alongside the validating scene, or kept private for Ignore.
+                        res = dependency_mode == CacheMode::Ignore
+                                ? ResourceLoader::Load(path, type, CacheMode::Ignore)
+                                : ResourceLoader::LoadForImport(path, type, transaction.imports);
+                        if (res.IsValid()) {
+                            res = transaction.Stage(res, path, dependency_mode);
+                        }
+                    }
                 }
-
-                ResourceFormatLoader::CacheMode external_cache_mode = ResourceFormatLoader::CacheMode::Reuse;
-                if (type == "PackedScene" &&
-                    (cache_mode_ == ResourceFormatLoader::CacheMode::Ignore ||
-                     cache_mode_ == ResourceFormatLoader::CacheMode::Replace)) {
-                    external_cache_mode = ResourceFormatLoader::CacheMode::Replace;
-                }
-
-                LOG_TRACE("Scene '{}' loading ExtResource id '{}' type '{}' path '{}' cache_mode {}.",
-                          local_path_,
-                          id,
-                          type,
-                          path,
-                          static_cast<int>(external_cache_mode));
-                Ref<Resource> res = ResourceLoader::Load(path, type, external_cache_mode);
-                if (!res) {
+                if (!res.IsValid()) {
                     LOG_ERROR("Cannot load type:{} from path:{}", type, path);
                     return false;
-                } else {
-                    res->SetUniqueId(id);
                 }
-
-                ext_resources_[id] = res;
+                transaction.files.emplace(path, res);
             }
+            ext_resources_[id] = res;
         }
     }
 
-    if (json.contains("__SUB_RESOURCES__")) {
-        Json sub_resources = json["__SUB_RESOURCES__"];
-        if (sub_resources.is_array()) {
-            for (const auto& sub_res: sub_resources) {
-                if (!sub_res.contains("__TYPE__")) {
-                    LOG_ERROR("Missing '__TYPE__' in external resource");
-                    return false;
-                }
-
-                if (!sub_res.contains("__ID__")) {
-                    LOG_ERROR("Missing '__TYPE__' in external resource");
-                    return false;
-                }
-
-                std::string type = std::string(sub_res["__TYPE__"]);
-                std::string id = std::string(sub_res["__ID__"]);
-                if (type == "PBRMaterial3D") {
-                    auto albedo_it = sub_res.find("albedo");
-                    if (albedo_it != sub_res.end()) {
-                        LOG_TRACE("Scene '{}' loading SubResource id '{}' type '{}' albedo {}.",
-                                  local_path_,
-                                  id,
-                                  type,
-                                  albedo_it->dump());
-                    }
-                }
-
-                // local resource's id is local_path + "::" + id
-                std::string path = local_path_ + "::" + id;
-
-                Ref<Resource> res;
-                bool do_assign = false;
-                if (cache_mode_ == ResourceFormatLoader::CacheMode::Replace && ResourceCache::Has(path)) {
-                    //reuse existing
-                    Ref<Resource> cache = ResourceCache::GetRef(path);
-                    if (cache.IsValid() && cache->GetClassStringName().data() == type) {
-                        res = cache;
-                        res->ResetState();
-                        do_assign = true;
-                    }
-                }
-
-                if (!res) {
-                    Ref<Resource> cache = ResourceCache::GetRef(path);
-                    if (cache_mode_ != ResourceFormatLoader::CacheMode::Ignore && cache.IsValid()) { //only if it doesn't exist
-                        //cached, do not assign
-                        res = cache;
-                    } else {
-                        //create
-                        Variant new_obj = Type::get_by_name(type).create();
-                        bool success{false};
-                        auto* r = new_obj.convert<Resource*>(&success);
-
-                        if (!success) {
-                            LOG_ERROR("Can't create sub resource of type, because not a Resource: {}", type);
-                            return false;
-                        }
-
-                        res = Ref<Resource>(r);
-                        do_assign = true;
-
-                        for (const auto&[key, value] : sub_res.items()) {
-                            if (key.starts_with("__")) {
-                                continue;
-                            }
-                            if (!ShouldLoadSubResourceProperty(key)) {
-                                continue;
-                            }
-                            auto property_value = res->Get(key.c_str());
-                            if (!property_value.is_valid()) {
-                                continue;
-                            }
-
-                            if (!VariantSerializer::JsonToVariant(property_value, value, this)) {
-                                LOG_ERROR("Convert Json:{} to Variant({})", value.dump(4), property_value.get_type().get_name().data());
-                                continue;
-                            }
-
-                            if (!property_value.convert(res->GetPropertyType(key.c_str()))) {
-                                LOG_ERROR("Cannot convert source type: {} to target type: {}",
-                                          property_value.get_type().get_name().data(),
-                                          res->GetPropertyType(key.c_str()).get_name().data());
-                                continue;
-                            }
-
-                            if (!res->Set(key.c_str(), property_value)) {
-                                LOG_ERROR("Convert set key:{} to resource", key.c_str());
-                                continue;
-                            }
-                        }
-                    }
-                }
-
-                sub_resources_[id] = res; //always assign int resources
-                if (do_assign) {
-                    res->SetUniqueId(id);
-                    if (cache_mode_ != ResourceFormatLoader::CacheMode::Ignore) {
-                        res->SetPath(path, cache_mode_ == ResourceFormatLoader::CacheMode::Replace);
-                    } else {
-                        res->SetPathWithoutCache(path);
-                    }
-                }
-
+    auto load_resource_properties = [this](const Ref<Resource>& target,
+                                           const Json& prop_json,
+                                           bool is_sub_resource) -> bool {
+        if (!prop_json.is_object()) {
+            LOG_ERROR("Resource property block must be an object in '{}'.", local_path_);
+            return false;
+        }
+        for (const auto& [key, value] : prop_json.items()) {
+            if (IsResourceIdentityProperty(key) || (is_sub_resource && key.starts_with("__"))) {
+                continue;
             }
-        } else {
-            LOG_ERROR("__SUB_RESOURCES__ must array");
-            return {};
+            auto property_value = target->Get(key.c_str());
+            if (!property_value.is_valid()) {
+                continue;
+            }
+
+            if (!VariantSerializer::JsonToVariant(property_value, value, this)) {
+                LOG_ERROR("Convert Json:{} to Variant({})", value.dump(4), property_value.get_type().get_name().data());
+                return false;
+            }
+
+            if (!property_value.convert(target->GetPropertyType(key.c_str()))) {
+                LOG_ERROR("Cannot convert source type: {} to target type: {}",
+                          property_value.get_type().get_name().data(),
+                          target->GetPropertyType(key.c_str()).get_name().data());
+                return false;
+            }
+
+            if (!target->Set(key.c_str(), property_value)) {
+                LOG_ERROR("Convert set key:{} to resource", key.c_str());
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (json.contains("__SUB_RESOURCES__")) {
+        const Json& sub_resources = json["__SUB_RESOURCES__"];
+        if (!sub_resources.is_array()) {
+            LOG_ERROR("__SUB_RESOURCES__ must be an array in '{}'.", local_path_);
+            return false;
+        }
+        for (const auto& sub_res : sub_resources) {
+            if (!sub_res.is_object()) {
+                LOG_ERROR("Sub-resource entry must be an object in '{}'.", local_path_);
+                return false;
+            }
+            if (!sub_res.contains("__TYPE__") || !sub_res["__TYPE__"].is_string()) {
+                LOG_ERROR("Missing string '__TYPE__' in sub-resource");
+                return false;
+            }
+            if (!sub_res.contains("__ID__") || !sub_res["__ID__"].is_string()) {
+                LOG_ERROR("Missing string '__ID__' in sub-resource");
+                return false;
+            }
+
+            const std::string type = sub_res["__TYPE__"].get<std::string>();
+            const std::string id = sub_res["__ID__"].get<std::string>();
+            if (sub_resources_.contains(id)) {
+                LOG_ERROR("Duplicate sub-resource id '{}' in '{}'.", id, local_path_);
+                return false;
+            }
+            if (type == "PBRMaterial3D") {
+                auto albedo_it = sub_res.find("albedo");
+                if (albedo_it != sub_res.end()) {
+                    LOG_TRACE("Scene '{}' loading SubResource id '{}' type '{}' albedo {}.",
+                              local_path_,
+                              id,
+                              type,
+                              albedo_it->dump());
+                }
+            }
+
+            // local resource's id is local_path + "::" + id
+            const std::string path = local_path_ + "::" + id;
+
+            if (cache_mode_ == ResourceFormatLoader::CacheMode::Reuse) {
+                Ref<Resource> cache = ResourceCache::GetRef(path);
+                if (cache.IsValid()) {
+                    sub_resources_[id] = cache;
+                    continue;
+                }
+            }
+
+            // Always stage into a freshly constructed resource first so failed loads
+            // never mutate already-cached sub-resources or cache entries.
+            Type sub_type = Type::get_by_name(type);
+            if (!sub_type.is_valid()) {
+                LOG_ERROR("Unknown sub-resource type: {}", type);
+                return false;
+            }
+            Variant new_obj = sub_type.create();
+            bool success{false};
+            auto* r = new_obj.convert<Resource*>(&success);
+            if (!success || r == nullptr) {
+                LOG_ERROR("Can't create sub resource of type, because not a Resource: {}", type);
+                return false;
+            }
+
+            Ref<Resource> staged_res(r);
+            if (!load_resource_properties(staged_res, sub_res, true)) {
+                return false;
+            }
+
+            sub_resources_[id] = transaction.Stage(staged_res, path, cache_mode_, id);
         }
     }
 
@@ -249,56 +390,25 @@ bool ResourceFormatLoaderSceneInstance::LoadResource() {
             return false;
         }
 
-        Ref<Resource> cache = ResourceCache::GetRef(local_path_);
-        if (cache_mode_ == ResourceFormatLoader::CacheMode::Replace && cache.IsValid() &&
-                cache->GetClassStringName().data() == res_type_) {
-            cache->ResetState();
-            resource_ = cache;
+        Type main_type = Type::get_by_name(res_type_);
+        if (!main_type.is_valid()) {
+            LOG_ERROR("Unknown resource type: {}", res_type_);
+            return false;
+        }
+        Variant new_obj = main_type.create();
+        bool success{false};
+        auto* r = new_obj.convert<Resource*>(&success);
+        if (!success || r == nullptr) {
+            LOG_ERROR("Can't create main resource of type, because not a resource: {}", res_type_);
+            return false;
         }
 
-        if (!resource_.IsValid()) {
-
-            Variant new_obj = Type::get_by_name(res_type_).create();
-            bool success{false};
-            auto *r = new_obj.convert<Resource*>(&success);
-            if (!success) {
-                LOG_ERROR("Can't create sub resource of type, because not a resource: {}", res_type_);
-                return false;
-            }
-
-            resource_ = Ref<Resource>(r);
+        Ref<Resource> staged_main(r);
+        if (!load_resource_properties(staged_main, json["__RESOURCE__"], false)) {
+            return false;
         }
 
-        for (const auto&[key, value] : json["__RESOURCE__"].items()) {
-            auto property_value = resource_->Get(key.c_str());
-            if (!property_value.is_valid()) {
-                continue;
-            }
-
-            if (!VariantSerializer::JsonToVariant(property_value, value, this)) {
-                LOG_ERROR("Convert Json:{} to Variant({})", value.dump(4), property_value.get_type().get_name().data());
-                continue;
-            }
-
-            if (!property_value.convert(resource_->GetPropertyType(key.c_str()))) {
-                LOG_ERROR("Cannot convert source type: {} to target type: {}",
-                          property_value.get_type().get_name().data(),
-                          resource_->GetPropertyType(key.c_str()).get_name().data());
-                continue;
-            }
-
-            if (!resource_->Set(key.c_str(), property_value)) {
-                LOG_ERROR("Convert set key:{} to resource", key.c_str());
-                continue;
-            }
-        }
-
-        if (cache_mode_ != ResourceFormatLoader::CacheMode::Ignore) {
-            if (!ResourceCache::Has(local_path_)) {
-                resource_->SetPath(local_path_);
-            }
-        }
-
+        resource_ = transaction.Stage(staged_main, local_path_, cache_mode_);
         return true;
     }
 
@@ -308,35 +418,31 @@ bool ResourceFormatLoaderSceneInstance::LoadResource() {
             return false;
         }
 
-        resource_ = MakeRef<PackedScene>();
-        if (!LoadSceneNodes(json["__NODES__"])) {
-            resource_ = {};
+        Ref<PackedScene> staged_scene = MakeRef<PackedScene>();
+        if (!LoadSceneNodes(json["__NODES__"], staged_scene)) {
             return false;
         }
 
-        if (cache_mode_ != ResourceFormatLoader::CacheMode::Ignore && !ResourceCache::Has(local_path_)) {
-            resource_->SetPath(local_path_);
-        }
-
+        resource_ = transaction.Stage(staged_scene, local_path_, cache_mode_);
         return true;
     }
 
     return false;
 }
 
-bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json) {
+bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json,
+                                                       const Ref<PackedScene>& target_scene) {
     if (!nodes_json.is_array()) {
         LOG_ERROR("__NODES__ must be an array");
         return false;
     }
 
-    Ref<PackedScene> packed_scene = dynamic_pointer_cast<PackedScene>(resource_);
-    if (!packed_scene.IsValid()) {
+    if (!target_scene.IsValid()) {
         LOG_ERROR("Cannot load scene nodes without a PackedScene resource");
         return false;
     }
 
-    Ref<SceneState> state = packed_scene->GetState();
+    Ref<SceneState> state = target_scene->GetState();
     state->Clear();
 
     for (const auto& node_json : nodes_json) {
@@ -346,23 +452,30 @@ bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json) {
         }
 
         SceneState::NodeData node_data;
-        if (node_json.contains("type")) {
+        if (node_json.contains("type") && node_json["type"].is_string()) {
             node_data.type = node_json["type"].get<std::string>();
-        } else if (node_json.contains("__TYPE__")) {
+        } else if (node_json.contains("__TYPE__") && node_json["__TYPE__"].is_string()) {
             node_data.type = node_json["__TYPE__"].get<std::string>();
         } else {
-            LOG_ERROR("Scene node is missing type: {}", node_json.dump(4));
+            LOG_ERROR("Scene node is missing string type: {}", node_json.dump(4));
             return false;
         }
 
         if (node_json.contains("name")) {
+            if (!node_json["name"].is_string()) {
+                LOG_ERROR("Scene node name must be a string: {}", node_json.dump(4));
+                return false;
+            }
             node_data.name = node_json["name"].get<std::string>();
         }
 
-        if (node_json.contains("parent")) {
-            node_data.parent = node_json["parent"].is_null() ? -1 : node_json["parent"].get<int>();
-        } else if (node_json.contains("__PARENT__")) {
-            node_data.parent = node_json["__PARENT__"].is_null() ? -1 : node_json["__PARENT__"].get<int>();
+        auto parent = node_json.find("parent");
+        if (parent == node_json.end()) {
+            parent = node_json.find("__PARENT__");
+        }
+        if (parent != node_json.end() && !ReadParentIndex(*parent, nodes_json.size(), node_data.parent)) {
+            LOG_ERROR("Invalid parent index for scene node '{}': {}", node_data.name, parent->dump());
+            return false;
         }
 
         if (node_json.contains("instance")) {
@@ -411,7 +524,7 @@ bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json) {
                 }
 
                 const Type property_type = node->GetPropertyType(property_name);
-                if (property_json.is_null()) {
+                if (property_json.is_null() && !property_type.is_sequential_container()) {
                     node_data.properties.push_back({property_name, property_value});
                     continue;
                 }
@@ -436,6 +549,10 @@ bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json) {
         state->AddNode(node_data);
     }
 
+    if (!HasValidHierarchy(*state.Get())) {
+        LOG_ERROR("Scene '{}' must contain a single rooted tree without cycles.", local_path_);
+        return false;
+    }
     return true;
 }
 
@@ -457,25 +574,37 @@ ResourceFormatLoaderScene::~ResourceFormatLoaderScene() {
 Ref<Resource> ResourceFormatLoaderScene::Load(const std::string &path,
                                               const std::string &original_path,
                                               CacheMode cache_mode) {
-    // Ignore original_path because path and original_path are same for scene.
-    auto global_path = ProjectSettings::GetInstance()->GlobalizePath(path);
+    ResourceFormatLoaderSceneInstance::Transaction transaction;
+    auto resource = ResourceFormatLoaderSceneInstance::LoadFile(path, cache_mode, transaction);
+    if (resource.IsValid() && !transaction.Commit(resource)) {
+        return {};
+    }
+    return resource;
+}
 
-    ERR_FAIL_COND_V_MSG(!std::filesystem::exists(global_path), {}, fmt::format("Cannot open file: {}.", path));
-
-    std::ifstream ifstream(global_path);
-    std::string str((std::istreambuf_iterator<char>(ifstream)),
-                    std::istreambuf_iterator<char>());
-
-    ResourceFormatLoaderSceneInstance loader;
-    loader.file_context_ = str;
-    loader.cache_mode_ = cache_mode;
-    loader.local_path_ = ProjectSettings::GetInstance()->LocalizePath(path);
-
-    if (loader.LoadResource()) {
-        return loader.GetResource();
+Ref<Resource> ResourceFormatLoaderSceneInstance::LoadFile(const std::string& path,
+                                                         ResourceFormatLoader::CacheMode mode,
+                                                         Transaction& transaction) {
+    auto* settings = ProjectSettings::GetInstance();
+    const std::string local_path = settings->LocalizePath(path);
+    if (!transaction.reading.insert(local_path).second) {
+        LOG_ERROR("Cyclic scene/resource dependency at '{}'.", local_path);
+        return {};
     }
 
-    return {};
+    const std::string global_path = settings->GlobalizePath(local_path);
+    std::ifstream input(global_path);
+    if (!input) {
+        LOG_ERROR("Cannot open scene/resource '{}'.", global_path);
+        return {};
+    }
+    ResourceFormatLoaderSceneInstance loader;
+    loader.local_path_ = local_path;
+    loader.cache_mode_ = mode;
+    loader.file_context_.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    const bool loaded = loader.ReadDocument(transaction);
+    transaction.reading.erase(local_path);
+    return loaded ? loader.resource_ : Ref<Resource>();
 }
 
 ResourceFormatLoaderScene* ResourceFormatLoaderScene::GetInstance() {
@@ -521,8 +650,16 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
 
     auto global_path = ProjectSettings::GetInstance()->GlobalizePath(path);
     auto base_dir = GetBaseDir(global_path);
-    if (!std::filesystem::exists(base_dir))
-        std::filesystem::create_directories(base_dir); // You can check the success if needed
+    if (!base_dir.empty()) {
+        std::error_code dir_error;
+        if (!std::filesystem::exists(base_dir, dir_error)) {
+            if (!std::filesystem::create_directories(base_dir, dir_error) && dir_error) {
+                LOG_ERROR("Cannot create directory '{}' for scene resource '{}': {}",
+                          base_dir, global_path, dir_error.message());
+                return false;
+            }
+        }
+    }
 
 
     USING_ENUM_BITWISE_OPERATORS;
@@ -649,18 +786,85 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
         root["__NODES__"] = SaveSceneNodes();
     }
 
-    std::ofstream out_file(global_path);
-    if (!out_file.is_open()) {
-        LOG_ERROR("Cannot save scene resource to '{}'.", global_path);
+    std::string serialized_payload;
+    try {
+        serialized_payload = root.dump(4);
+    } catch (const Json::exception& e) {
+        LOG_ERROR("Failed to serialize scene resource '{}': {}", global_path, e.what());
         return false;
     }
-    out_file << root.dump(4);
-    if (!out_file.good()) {
-        LOG_ERROR("Failed to write scene resource to '{}'.", global_path);
+
+    std::filesystem::path target_path(global_path);
+    struct stat target_stat{};
+    bool target_exists = false;
+    // Follow the final link as an ordinary write would, even if its referent is new.
+    for (unsigned links = 0; ; ++links) {
+        if (::lstat(target_path.c_str(), &target_stat) != 0) {
+            if (errno == ENOENT) {
+                break;
+            }
+            LOG_ERROR("Cannot inspect scene save target '{}': {}", target_path.string(),
+                      std::generic_category().message(errno));
+            return false;
+        }
+        if (!S_ISLNK(target_stat.st_mode)) {
+            if (!S_ISREG(target_stat.st_mode) || ::faccessat(AT_FDCWD, target_path.c_str(), W_OK, AT_EACCESS) != 0) {
+                LOG_ERROR("Scene save target '{}' must be a writable regular file.", target_path.string());
+                return false;
+            }
+            target_exists = true;
+            break;
+        }
+        std::error_code ec;
+        auto link = std::filesystem::read_symlink(target_path, ec);
+        if (ec || links >= 40) {
+            LOG_ERROR("Cannot resolve symbolic link '{}' while saving '{}'.", target_path.string(), global_path);
+            return false;
+        }
+        target_path = target_path.parent_path() / link;
+    }
+
+    static std::atomic<std::uint64_t> s_temp_file_counter{0};
+    int fd;
+    std::filesystem::path temp_path;
+    for (;;) {
+        const auto sequence = s_temp_file_counter.fetch_add(1, std::memory_order_relaxed);
+        temp_path = target_path.parent_path() / fmt::format(".gobot-save-{}-{}", ::getpid(), sequence);
+        if (temp_path == target_path) {
+            continue;
+        }
+        fd = ::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, target_exists ? 0600 : 0666);
+        if (fd >= 0 || errno != EEXIST) {
+            break;
+        }
+    }
+    if (fd < 0) {
+        LOG_ERROR("Cannot create temporary file for '{}': {}", global_path, std::generic_category().message(errno));
         return false;
     }
-    out_file.close();
-    return true;
+
+    int write_error = 0;
+    std::FILE* file = ::fdopen(fd, "wb");
+    if (file == nullptr) {
+        write_error = errno != 0 ? errno : EIO;
+        ::close(fd);
+    } else {
+        if (std::fwrite(serialized_payload.data(), 1, serialized_payload.size(), file) != serialized_payload.size() ||
+            std::fflush(file) != 0 ||
+            (target_exists && ::fchmod(fd, target_stat.st_mode & 0777) != 0)) {
+            write_error = errno != 0 ? errno : EIO;
+        }
+        if (std::fclose(file) != 0 && write_error == 0) {
+            write_error = errno != 0 ? errno : EIO;
+        }
+    }
+    if (write_error == 0 && ::rename(temp_path.c_str(), target_path.c_str()) == 0) {
+        return true;
+    }
+    const int save_error = write_error != 0 ? write_error : errno;
+    ::unlink(temp_path.c_str());
+    LOG_ERROR("Failed to replace scene resource '{}': {}", global_path, std::generic_category().message(save_error));
+    return false;
 }
 
 void ResourceFormatSaverSceneInstance::FindSceneResources(const Ref<PackedScene>& packed_scene) {

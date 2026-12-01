@@ -292,6 +292,7 @@ bool Resource::CopyFrom(const Ref<Resource> &resource) {
         }
         Set(prop_name, resource->Get(prop_name));
     }
+    MarkChanged();
     return true;
 }
 

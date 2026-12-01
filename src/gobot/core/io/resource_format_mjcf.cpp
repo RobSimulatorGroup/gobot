@@ -23,11 +23,10 @@
 #include <vector>
 
 #include "gobot/core/config/project_setting.hpp"
-#include "gobot/core/io/resource_loader.hpp"
+#include "robot_import_meshes.hpp"
 #include "gobot/core/registration.hpp"
 #include "gobot/core/string_utils.hpp"
 #include "gobot/log.hpp"
-#include "gobot/rendering/render_server.hpp"
 #include "gobot/scene/collision_shape_3d.hpp"
 #include "gobot/scene/joint_3d.hpp"
 #include "gobot/scene/link_3d.hpp"
@@ -645,37 +644,6 @@ std::string MakeUniqueVisualName(const mjModel* model, int geom_id) {
            std::to_string(geom_id);
 }
 
-Ref<Mesh> MakeMeshReference(const std::string& mesh_path) {
-    if (mesh_path.empty()) {
-        return {};
-    }
-
-    if (ResourceCache::Has(mesh_path)) {
-        Ref<Mesh> cached_mesh = dynamic_pointer_cast<Mesh>(ResourceCache::GetRef(mesh_path));
-        if (cached_mesh.IsValid()) {
-            if (Ref<ArrayMesh> array_mesh = dynamic_pointer_cast<ArrayMesh>(cached_mesh); array_mesh.IsValid()) {
-                array_mesh->SetMaterial({});
-            }
-            return cached_mesh;
-        }
-    }
-
-    if (RenderServer::HasInstance() && ResourceLoader::Exists(mesh_path, "Mesh")) {
-        Ref<Resource> loaded_resource = ResourceLoader::Load(mesh_path, "Mesh", ResourceFormatLoader::CacheMode::Reuse);
-        Ref<Mesh> loaded_mesh = dynamic_pointer_cast<Mesh>(loaded_resource);
-        if (loaded_mesh.IsValid()) {
-            if (Ref<ArrayMesh> array_mesh = dynamic_pointer_cast<ArrayMesh>(loaded_mesh); array_mesh.IsValid()) {
-                array_mesh->SetMaterial({});
-            }
-            return loaded_mesh;
-        }
-    }
-
-    Ref<Mesh> mesh = MakeRef<Mesh>();
-    mesh->SetPath(mesh_path);
-    return mesh;
-}
-
 void NormalizeMJCFFileString(mjString* file,
                              const std::filesystem::path& source_file,
                              const std::string& asset_dir) {
@@ -1018,7 +986,8 @@ SceneState::NodeData MakeGeomCollisionNode(const mjModel* model, int geom_id, in
 SceneState::NodeData MakeGeomVisualNode(const mjModel* model,
                                         int geom_id,
                                         int parent,
-                                        const std::unordered_map<int, std::string>& mesh_paths) {
+                                        const std::unordered_map<int, std::string>& mesh_paths,
+                                        RobotImportMeshes& meshes) {
     SceneState::NodeData node_data;
     node_data.type = "MeshInstance3D";
     node_data.name = MakeUniqueVisualName(model, geom_id);
@@ -1034,7 +1003,11 @@ SceneState::NodeData MakeGeomVisualNode(const mjModel* model,
 
     auto mesh_path_iter = mesh_paths.find(mesh_id);
     if (mesh_path_iter != mesh_paths.end()) {
-        AddProperty(node_data, "mesh", MakeMeshReference(mesh_path_iter->second));
+        auto mesh = meshes.Get(mesh_path_iter->second);
+        if (auto array_mesh = dynamic_pointer_cast<ArrayMesh>(mesh); array_mesh.IsValid()) {
+            array_mesh->SetMaterial({});
+        }
+        AddProperty(node_data, "mesh", mesh);
     }
 
     const mjtNum* scale = model->mesh_scale + 3 * mesh_id;
@@ -1127,8 +1100,6 @@ bool ResourceFormatLoaderMJCF::IsMuJoCoAvailable() {
 Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
                                              const std::string& original_path,
                                              CacheMode cache_mode) {
-    (void)cache_mode;
-
     const std::string input_path = ResolveInputPath(path);
     const std::string xml = ReadTextFile(input_path);
     if (xml.empty() || !LooksLikeMJCF(xml)) {
@@ -1170,6 +1141,7 @@ Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
 
     const std::string model_name = ReadMJCFModelName(xml);
     const std::unordered_map<int, std::string> mesh_paths = BuildMeshAssetPaths(input_path);
+    RobotImportMeshes meshes(cache_mode);
     auto robot_node = MakeRobotNode(model_name, original_path.empty() ? path : original_path);
     std::vector<std::array<std::string, 2>> exclusions;
     for (int i = 0; i < model->nexclude; ++i) {
@@ -1262,7 +1234,7 @@ Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
         for (int geom_offset = 0; geom_offset < model->body_geomnum[body_id]; ++geom_offset) {
             const int geom_id = model->body_geomadr[body_id] + geom_offset;
             if (model->geom_type[geom_id] == mjGEOM_MESH && model->geom_dataid[geom_id] >= 0) {
-                auto visual = MakeGeomVisualNode(model.get(), geom_id, link_index, mesh_paths);
+                auto visual = MakeGeomVisualNode(model.get(), geom_id, link_index, mesh_paths, meshes);
                 if (model->geom_contype[geom_id] != 0 || model->geom_conaffinity[geom_id] != 0) {
                     visual.name += "__visual";
                     state->AddNode(MakeGeomCollisionNode(model.get(), geom_id, link_index));

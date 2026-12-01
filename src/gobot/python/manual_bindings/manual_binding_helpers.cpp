@@ -15,6 +15,31 @@ namespace gobot::python {
 
 namespace {
 
+class PythonAddChildCommand final : public AddChildNodeCommand {
+public:
+    PythonAddChildCommand(Node* parent, Node* child, bool readable_name,
+                          const std::shared_ptr<PyNodeHandleState>& state)
+            : AddChildNodeCommand(parent->GetInstanceId(), child->GetInstanceId(), readable_name),
+              previous_owner_(state->ownership == PyNodeOwnership::DetachedOwned ? state : nullptr) {}
+
+    bool Rollback() override {
+        if (!AddChildNodeCommand::Rollback()) {
+            return false;
+        }
+        if (auto state = previous_owner_.lock()) {
+            auto* child = Object::PointerCastTo<Node>(ObjectDB::GetInstance(state->id));
+            if (child) {
+                state->detached_owner = child->RetainWhileDetached();
+                state->ownership = PyNodeOwnership::DetachedOwned;
+            }
+        }
+        return true;
+    }
+
+private:
+    std::weak_ptr<PyNodeHandleState> previous_owner_;
+};
+
 constexpr std::size_t kArrayMeshExternalizationThreshold = 1024U * 1024U;
 
 std::size_t EstimateArrayMeshBytes(const Ref<ArrayMesh>& mesh) {
@@ -775,11 +800,12 @@ py::object NodeAddChild(PyNodeHandle& handle, PyNodeHandle& child_handle, bool f
     ScopedActiveAppContext scoped_context(handle.state ? handle.state->context : nullptr);
     if (IsSceneScriptRuntimeMutation()) {
         node->AddChild(child, force_readable_name);
+        if (child->GetParent() != node) {
+            throw std::runtime_error("failed to attach Gobot node");
+        }
     } else {
         ExecuteSceneMutation("add_child", [&]() {
-            return std::make_unique<AddChildNodeCommand>(node->GetInstanceId(),
-                                                        child->GetInstanceId(),
-                                                        force_readable_name);
+            return std::make_unique<PythonAddChildCommand>(node, child, force_readable_name, child_handle.state);
         });
     }
     child_handle.TransferToTree();
@@ -830,6 +856,9 @@ void NodeReparent(PyNodeHandle& handle, PyNodeHandle& parent_handle) {
     ScopedActiveAppContext scoped_context(handle.state ? handle.state->context : nullptr);
     if (IsSceneScriptRuntimeMutation()) {
         node->Reparent(parent);
+        if (node->GetParent() != parent) {
+            throw std::runtime_error("failed to reparent Gobot node");
+        }
     } else {
         ExecuteSceneMutation("reparent", [&]() {
             return std::make_unique<ReparentNodeCommand>(node->GetInstanceId(), parent->GetInstanceId());
@@ -2354,6 +2383,7 @@ void PyNodeHandle::TransferToDetachedOwned(Node* node) {
     state->context = ActiveSceneContext();
     state->scene_epoch = ActiveSceneEpoch();
     state->ownership = PyNodeOwnership::DetachedOwned;
+    state->detached_owner = node ? node->RetainWhileDetached() : nullptr;
     RefreshSnapshot(node);
 }
 

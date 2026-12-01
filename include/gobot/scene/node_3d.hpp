@@ -195,32 +195,33 @@ public:
     void RotateLocal(const Vector3 &axis, RealType angle);
 
     /**
-     * @brief Changes the node's position by the given offset Vector3.
-     *  Note that the translation offset is affected by the node's scale, so if scaled by e.g. (10, 1, 1),
-     *  a translation by an offset of (2, 0, 0) would actually add 20 (2 * 10) to the X coordinate.
+     * @brief Changes the node's local position by the given offset along this node's own local axes.
+     *  Note that the translation offset is affected by this node's rotation and scale, so if scaled by e.g. (10, 1, 1),
+     *  a translation by an offset of (2, 0, 0) adds 20 (2 * 10) along the node's local X axis.
      *
-     * @param offset[Vector3]: Offset the original translation.
+     * @param offset[Vector3]: Offset in this node's object-local space.
      */
     void Translate(const Vector3 &offset);
 
     /**
-     * @brief Changes the node's position by the given offset Vector3 in local space.
+     * @brief Changes the node's local position by the given offset in parent-local space
+     *  (unaffected by this node's own rotation or scale).
      *
-     * @param offset[Vector3]: Offset the original translation.
+     * @param offset[Vector3]: Offset in parent-local space.
      */
     void TranslateLocal(const Vector3 &offset);
 
     /**
-     * @brief Uniformly scales the local transformation by Vector3 offset.
+     * @brief Scales the local linear basis along parent-local axes without moving this node's local origin.
      *
-     * @param ratio[Vector3]: A uniform scale in x, y, z directions.
+     * @param ratio[Vector3]: Scale factors in x, y, z directions.
      */
     void Scale(const Vector3 &ratio);
 
     /**
-     * @brief Scales the global (world) transformation by the given Vector3 scale factors.
+     * @brief Scales the local linear basis along this node's object-local axes without moving its local origin.
      *
-     * @param ratio[Vector3]: A uniform scale in x, y, z directions.
+     * @param ratio[Vector3]: Scale factors in x, y, z directions.
      */
     void ScaleLocal(const Vector3 &ratio);
 

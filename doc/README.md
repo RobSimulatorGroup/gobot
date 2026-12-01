@@ -12,6 +12,7 @@ Commands in these guides run from the repository root unless stated otherwise.
 | Training, evaluation, policy playback | [Training guide](gobot_training.md) |
 | Independent mjlab comparison | [Shared terrain and training](mjlab_comparison.md) |
 | Engine ownership and API contracts | [Architecture](architecture.md) |
+| Prioritized bugfix and improvement plan | [Improvement roadmap](improvement_roadmap.md) |
 | CPU and CUDA training contracts and roadmap | [MuJoCo RL](mujoco_rl_plan.md) |
 | SuperMimic GenCoord | [Data, training and evaluation](../examples/g1_supermimic/README.md) |
 | MuJoCo SDK configuration | [MuJoCo setup](physics_mujoco_setup.md) |

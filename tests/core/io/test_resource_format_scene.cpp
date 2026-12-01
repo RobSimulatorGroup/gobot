@@ -8,7 +8,11 @@
 #include <gtest/gtest.h>
 
 #include <gobot/core/ref_counted.hpp>
+#include <gobot/core/registration.hpp>
 #include <gobot/core/io/resource_format_scene.hpp>
+#include <gobot/core/io/resource_format_mesh.hpp>
+#include <gobot/core/io/resource_format_urdf.hpp>
+#include <gobot/core/io/variant_serializer.hpp>
 #include <gobot/core/io/python_script.hpp>
 #include <gobot/core/config/project_setting.hpp>
 #include <gobot/scene/collision_shape_3d.hpp>
@@ -20,6 +24,7 @@
 #include <gobot/scene/resources/sensor_noise_model.hpp>
 #include <gobot/scene/mesh_instance_3d.hpp>
 #include <gobot/scene/node.hpp>
+#include <gobot/scene/node_path.hpp>
 #include <gobot/scene/node_3d.hpp>
 #include <gobot/scene/resources/array_mesh.hpp>
 #include <gobot/scene/resources/packed_scene.hpp>
@@ -122,6 +127,44 @@ TEST_F(TestResourceFormatScene, test_subresource) {
     auto material3d = gobot::dynamic_pointer_cast<gobot::PBRMaterial3D>(box_load->GetMaterial());
     ASSERT_TRUE(material3d.IsValid());
     ASSERT_TRUE(material3d->GetAlbedo().blue() == 0.1f);
+}
+
+TEST_F(TestResourceFormatScene, atomic_save_preserves_existing_file_permissions) {
+    namespace fs = std::filesystem;
+    const fs::path file = "/tmp/test_project/private_cylinder.jres";
+    auto cylinder = gobot::MakeRef<gobot::CylinderShape3D>();
+    ASSERT_TRUE(gobot::ResourceSaver::Save(cylinder, "res://private_cylinder.jres"));
+    const auto private_mode = fs::perms::owner_read | fs::perms::owner_write;
+    fs::permissions(file, private_mode);
+
+    cylinder->SetRadius(3);
+    ASSERT_TRUE(gobot::ResourceSaver::Save(cylinder, "res://private_cylinder.jres"));
+    EXPECT_EQ(fs::status(file).permissions(), private_mode);
+    EXPECT_EQ(LoadJsonFile(file.string())["__RESOURCE__"]["radius"], 3);
+}
+
+TEST_F(TestResourceFormatScene, atomic_save_follows_relative_and_dangling_symlinks) {
+    namespace fs = std::filesystem;
+    const fs::path directory = "/tmp/test_project/scene_save_links";
+    const fs::path target = directory / "targets" / "cylinder.jres";
+    const fs::path alias = directory / "linked.jres";
+    const fs::path alias_chain = directory / "chained.jres";
+    fs::create_directories(target.parent_path());
+    fs::remove(alias);
+    fs::remove(alias_chain);
+    fs::remove(target);
+    fs::create_symlink("targets/cylinder.jres", alias);
+    fs::create_symlink(alias.filename(), alias_chain);
+
+    auto cylinder = gobot::MakeRef<gobot::CylinderShape3D>();
+    for (int radius : {2, 3}) {
+        cylinder->SetRadius(radius);
+        ASSERT_TRUE(gobot::ResourceSaver::Save(cylinder, "res://scene_save_links/chained.jres"));
+        EXPECT_TRUE(fs::is_symlink(alias));
+        EXPECT_TRUE(fs::is_symlink(alias_chain));
+        ASSERT_TRUE(fs::is_regular_file(target));
+        EXPECT_EQ(LoadJsonFile(target.string())["__RESOURCE__"]["radius"], radius);
+    }
 }
 
 TEST_F(TestResourceFormatScene, test_extresource) {
@@ -1222,4 +1265,593 @@ TEST_F(TestResourceFormatScene, array_mesh_round_trips_multiple_surfaces_and_nes
     ASSERT_TRUE(loaded_texture->GetImage().IsValid());
     EXPECT_EQ(loaded_texture->GetImage()->GetSize(), gobot::Vector2i(2, 1));
     EXPECT_EQ(loaded_texture->GetImage()->GetDataRef(), image->GetDataRef());
+}
+
+TEST_F(TestResourceFormatScene, malformed_mesh_container_does_not_publish_or_throw) {
+    const std::string path = "res://malformed_container.jscn";
+    const gobot::Json document = {
+        {"__VERSION__", 3}, {"__META_TYPE__", "SCENE"}, {"__TYPE__", "PackedScene"},
+        {"__NODES__", {{{"type", "Node"}, {"name", "Root"}, {"parent", -1}}}},
+        {"__SUB_RESOURCES__", {{{"__TYPE__", "ArrayMesh"}, {"__ID__", "mesh"},
+                                {"surfaces", {{"invalid", 1}}}}}}
+    };
+    std::ofstream(gobot::ProjectSettings::GetInstance()->GlobalizePath(path)) << document.dump();
+    auto result = gobot::ResourceLoader::Load(path, "PackedScene", gobot::ResourceFormatLoader::CacheMode::Replace);
+    EXPECT_FALSE(result.IsValid());
+    EXPECT_FALSE(gobot::ResourceCache::Has(path));
+    EXPECT_FALSE(gobot::ResourceCache::Has(path + "::mesh"));
+
+    auto bad_node = document;
+    bad_node.erase("__SUB_RESOURCES__");
+    bad_node["__NODES__"][0]["type"] = "Terrain3D";
+    bad_node["__NODES__"][0]["properties"] = {{"boxes", nullptr}};
+    std::ofstream(gobot::ProjectSettings::GetInstance()->GlobalizePath(path)) << bad_node.dump();
+    EXPECT_FALSE(gobot::ResourceLoader::Load(path, "PackedScene",
+            gobot::ResourceFormatLoader::CacheMode::Replace).IsValid());
+    EXPECT_FALSE(gobot::ResourceCache::Has(path));
+}
+
+TEST_F(TestResourceFormatScene, failed_second_save_preserves_existing_scene_file_byte_for_byte) {
+    auto* root = gobot::Object::New<gobot::Node3D>();
+    root->SetName("ValidRoot");
+    root->SetPosition({1.0, 2.0, 3.0});
+
+    auto valid_packed = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(valid_packed->Pack(root));
+    ASSERT_TRUE(gobot::ResourceSaver::Save(valid_packed, "res://atomic_save_test.jscn"));
+
+    const std::string global_path = gobot::ProjectSettings::GetInstance()->GlobalizePath("res://atomic_save_test.jscn");
+    std::ifstream before_stream(global_path, std::ios::binary);
+    ASSERT_TRUE(before_stream.is_open());
+    const std::string before_bytes((std::istreambuf_iterator<char>(before_stream)),
+                                   std::istreambuf_iterator<char>());
+    ASSERT_FALSE(before_bytes.empty());
+
+    // Trigger a serialization failure (invalid UTF-8 in node name causes Json::dump to throw)
+    // and ensure Save returns false without truncating or modifying the previously saved file.
+    root->SetName(std::string("Broken\xFF\xFE", 8));
+    auto invalid_packed = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(invalid_packed->Pack(root));
+    EXPECT_FALSE(gobot::ResourceSaver::Save(invalid_packed, "res://atomic_save_test.jscn"));
+
+    std::ifstream after_stream(global_path, std::ios::binary);
+    ASSERT_TRUE(after_stream.is_open());
+    const std::string after_bytes((std::istreambuf_iterator<char>(after_stream)),
+                                  std::istreambuf_iterator<char>());
+    EXPECT_EQ(after_bytes, before_bytes);
+
+    auto reloaded = gobot::dynamic_pointer_cast<gobot::PackedScene>(gobot::ResourceLoader::Load(
+            "res://atomic_save_test.jscn",
+            "PackedScene",
+            gobot::ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(reloaded.IsValid());
+    gobot::Node* instantiated = reloaded->Instantiate();
+    ASSERT_NE(instantiated, nullptr);
+    EXPECT_EQ(instantiated->GetName(), "ValidRoot");
+
+    gobot::Object::Delete(instantiated);
+    gobot::Object::Delete(root);
+}
+
+TEST_F(TestResourceFormatScene, replace_hot_reload_updates_reused_subresources_and_preserves_old_state_on_failure) {
+    auto material = gobot::MakeRef<gobot::PBRMaterial3D>();
+    material->SetAlbedo({0.1f, 0.2f, 0.3f, 1.0f});
+    material->SetRoughness(0.25f);
+    material->SetMetallic(0.8f);
+
+    auto mesh = gobot::MakeRef<gobot::BoxMesh>();
+    mesh->SetMaterial(material);
+
+    auto* root = gobot::Object::New<gobot::MeshInstance3D>();
+    root->SetName("ReloadRoot");
+    root->SetPosition({1.0, 0.0, 0.0});
+    root->SetMesh(mesh);
+
+    auto packed = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(packed->Pack(root));
+    ASSERT_TRUE(gobot::ResourceSaver::Save(packed, "res://hot_reload_test.jscn"));
+
+    auto initial_scene = gobot::dynamic_pointer_cast<gobot::PackedScene>(gobot::ResourceLoader::Load(
+            "res://hot_reload_test.jscn",
+            "PackedScene",
+            gobot::ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(initial_scene.IsValid());
+
+    auto* initial_inst = gobot::Object::PointerCastTo<gobot::MeshInstance3D>(initial_scene->Instantiate());
+    ASSERT_NE(initial_inst, nullptr);
+    auto initial_mesh = gobot::dynamic_pointer_cast<gobot::PrimitiveMesh>(initial_inst->GetMesh());
+    ASSERT_TRUE(initial_mesh.IsValid());
+    auto cached_mat = gobot::dynamic_pointer_cast<gobot::PBRMaterial3D>(initial_mesh->GetMaterial());
+    ASSERT_TRUE(cached_mat.IsValid());
+    EXPECT_FLOAT_EQ(cached_mat->GetAlbedo().red(), 0.1f);
+    EXPECT_FLOAT_EQ(cached_mat->GetRoughness(), 0.25f);
+    EXPECT_FLOAT_EQ(cached_mat->GetMetallic(), 0.8f);
+
+    const std::string global_path = gobot::ProjectSettings::GetInstance()->GlobalizePath("res://hot_reload_test.jscn");
+    const gobot::Json original_json = LoadJsonFile(global_path);
+
+    // 1) Failed reload: sub-resource has mutated albedo, but a later node has an unknown type.
+    {
+        gobot::Json broken_node_json = original_json;
+        for (auto& sub_res : broken_node_json["__SUB_RESOURCES__"]) {
+            if (sub_res["__TYPE__"] == "PBRMaterial3D") {
+                sub_res["albedo"] = gobot::VariantSerializer::VariantToJson(gobot::Color(0.9f, 0.8f, 0.7f, 1.0f));
+            }
+        }
+        broken_node_json["__NODES__"].push_back({{"type", "NonExistentNodeType"}, {"name", "Bad"}, {"parent", 0}});
+        std::ofstream out(global_path, std::ios::out | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << broken_node_json.dump(4);
+    }
+
+    auto failed_reload = gobot::ResourceLoader::Load(
+            "res://hot_reload_test.jscn",
+            "PackedScene",
+            gobot::ResourceFormatLoader::CacheMode::Replace);
+    EXPECT_FALSE(failed_reload.IsValid());
+    // Cached material and old PackedScene must remain completely untouched and usable.
+    EXPECT_FLOAT_EQ(cached_mat->GetAlbedo().red(), 0.1f);
+    EXPECT_FLOAT_EQ(cached_mat->GetRoughness(), 0.25f);
+    EXPECT_FLOAT_EQ(cached_mat->GetMetallic(), 0.8f);
+    auto* still_valid_inst = gobot::Object::PointerCastTo<gobot::MeshInstance3D>(initial_scene->Instantiate());
+    ASSERT_NE(still_valid_inst, nullptr);
+    EXPECT_EQ(still_valid_inst->GetName(), "ReloadRoot");
+    gobot::Object::Delete(still_valid_inst);
+
+    // 2) Failed reload with broken JSON syntax must return empty without throwing.
+    {
+        std::ofstream out(global_path, std::ios::out | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << "{ invalid json";
+    }
+    auto syntax_failed = gobot::ResourceLoader::Load(
+            "res://hot_reload_test.jscn",
+            "PackedScene",
+            gobot::ResourceFormatLoader::CacheMode::Replace);
+    EXPECT_FALSE(syntax_failed.IsValid());
+    EXPECT_FLOAT_EQ(cached_mat->GetAlbedo().red(), 0.1f);
+
+    // 3) Successful Replace reload: updates cached material in place (including resetting omitted properties).
+    {
+        gobot::Json updated_json = original_json;
+        for (auto& sub_res : updated_json["__SUB_RESOURCES__"]) {
+            if (sub_res["__TYPE__"] == "PBRMaterial3D") {
+                sub_res["albedo"] = gobot::VariantSerializer::VariantToJson(gobot::Color(0.6f, 0.4f, 0.2f, 1.0f));
+                sub_res["roughness"] = 0.75f;
+                sub_res.erase("metallic");
+            }
+        }
+        updated_json["__NODES__"][0]["properties"]["position"] =
+                gobot::VariantSerializer::VariantToJson(gobot::Vector3(5.0, 6.0, 7.0));
+        std::ofstream out(global_path, std::ios::out | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << updated_json.dump(4);
+    }
+
+    auto reloaded_scene = gobot::dynamic_pointer_cast<gobot::PackedScene>(gobot::ResourceLoader::Load(
+            "res://hot_reload_test.jscn",
+            "PackedScene",
+            gobot::ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(reloaded_scene.IsValid());
+
+    // Previously held material reference must observe the updated disk values.
+    EXPECT_FLOAT_EQ(cached_mat->GetAlbedo().red(), 0.6f);
+    EXPECT_FLOAT_EQ(cached_mat->GetAlbedo().green(), 0.4f);
+    EXPECT_FLOAT_EQ(cached_mat->GetAlbedo().blue(), 0.2f);
+    EXPECT_FLOAT_EQ(cached_mat->GetRoughness(), 0.75f);
+    EXPECT_FLOAT_EQ(cached_mat->GetMetallic(), 0.0f);
+
+    auto* reloaded_inst = gobot::Object::PointerCastTo<gobot::MeshInstance3D>(reloaded_scene->Instantiate());
+    ASSERT_NE(reloaded_inst, nullptr);
+    EXPECT_TRUE(reloaded_inst->GetPosition().isApprox(gobot::Vector3(5.0, 6.0, 7.0), CMP_EPSILON));
+    auto reloaded_mesh = gobot::dynamic_pointer_cast<gobot::PrimitiveMesh>(reloaded_inst->GetMesh());
+    ASSERT_TRUE(reloaded_mesh.IsValid());
+    auto reloaded_mat = gobot::dynamic_pointer_cast<gobot::PBRMaterial3D>(reloaded_mesh->GetMaterial());
+    ASSERT_TRUE(reloaded_mat.IsValid());
+    EXPECT_EQ(reloaded_mat.Get(), cached_mat.Get());
+
+    gobot::Object::Delete(reloaded_inst);
+    gobot::Object::Delete(initial_inst);
+    gobot::Object::Delete(root);
+}
+
+TEST_F(TestResourceFormatScene, replace_hot_reload_replaces_subresource_when_id_changes_type) {
+    const std::string global_path = gobot::ProjectSettings::GetInstance()->GlobalizePath("res://subres_type_change.jscn");
+    const std::string box_scene_json = R"json({
+    "__VERSION__": 3,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [],
+    "__SUB_RESOURCES__": [
+        {
+            "__ID__": "shape_mesh",
+            "__TYPE__": "BoxMesh"
+        }
+    ],
+    "__NODES__": [
+        {
+            "type": "MeshInstance3D",
+            "name": "Geom",
+            "parent": -1,
+            "properties": {
+                "mesh": "SubResource(shape_mesh)"
+            }
+        }
+    ]
+})json";
+    {
+        std::ofstream out(global_path, std::ios::out | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << box_scene_json;
+    }
+
+    auto box_scene = gobot::dynamic_pointer_cast<gobot::PackedScene>(gobot::ResourceLoader::Load(
+            "res://subres_type_change.jscn",
+            "PackedScene",
+            gobot::ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(box_scene.IsValid());
+    auto* box_inst = gobot::Object::PointerCastTo<gobot::MeshInstance3D>(box_scene->Instantiate());
+    ASSERT_NE(box_inst, nullptr);
+    auto cached_box = gobot::dynamic_pointer_cast<gobot::BoxMesh>(box_inst->GetMesh());
+    ASSERT_TRUE(cached_box.IsValid());
+
+    const std::string sphere_scene_json = R"json({
+    "__VERSION__": 3,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [],
+    "__SUB_RESOURCES__": [
+        {
+            "__ID__": "shape_mesh",
+            "__TYPE__": "SphereMesh"
+        }
+    ],
+    "__NODES__": [
+        {
+            "type": "MeshInstance3D",
+            "name": "Geom",
+            "parent": -1,
+            "properties": {
+                "mesh": "SubResource(shape_mesh)"
+            }
+        }
+    ]
+})json";
+    {
+        std::ofstream out(global_path, std::ios::out | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << sphere_scene_json;
+    }
+
+    auto sphere_scene = gobot::dynamic_pointer_cast<gobot::PackedScene>(gobot::ResourceLoader::Load(
+            "res://subres_type_change.jscn",
+            "PackedScene",
+            gobot::ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(sphere_scene.IsValid());
+    auto* sphere_inst = gobot::Object::PointerCastTo<gobot::MeshInstance3D>(sphere_scene->Instantiate());
+    ASSERT_NE(sphere_inst, nullptr);
+    auto loaded_sphere = gobot::dynamic_pointer_cast<gobot::SphereMesh>(sphere_inst->GetMesh());
+    EXPECT_TRUE(loaded_sphere.IsValid());
+
+    auto cached_after = gobot::ResourceCache::GetRef("res://subres_type_change.jscn::shape_mesh");
+    EXPECT_TRUE(gobot::dynamic_pointer_cast<gobot::SphereMesh>(cached_after).IsValid());
+
+    gobot::Object::Delete(sphere_inst);
+    gobot::Object::Delete(box_inst);
+}
+
+TEST_F(TestResourceFormatScene, nested_scene_ext_resource_reload_preserves_outer_loader_context) {
+    // Child scene with its own sub-resource material.
+    auto child_mat = gobot::MakeRef<gobot::PBRMaterial3D>();
+    child_mat->SetAlbedo({0.2f, 0.9f, 0.2f, 1.0f});
+    auto child_mesh = gobot::MakeRef<gobot::BoxMesh>();
+    child_mesh->SetMaterial(child_mat);
+    auto* child_root = gobot::Object::New<gobot::MeshInstance3D>();
+    child_root->SetName("ChildBox");
+    child_root->SetMesh(child_mesh);
+    auto child_packed = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(child_packed->Pack(child_root));
+    ASSERT_TRUE(gobot::ResourceSaver::Save(child_packed, "res://nested_child.jscn"));
+    child_packed->SetPath("res://nested_child.jscn", true);
+
+    // Parent scene with both its own sub-resource material and an ExtResource instance of nested_child.jscn.
+    auto parent_mat = gobot::MakeRef<gobot::PBRMaterial3D>();
+    parent_mat->SetAlbedo({0.9f, 0.1f, 0.1f, 1.0f});
+    auto parent_mesh = gobot::MakeRef<gobot::SphereMesh>();
+    parent_mesh->SetMaterial(parent_mat);
+    auto* parent_root = gobot::Object::New<gobot::MeshInstance3D>();
+    parent_root->SetName("ParentRoot");
+    parent_root->SetMesh(parent_mesh);
+    auto* instance_node = gobot::Object::New<gobot::Node3D>();
+    instance_node->SetName("ChildInstance");
+    instance_node->SetSceneInstance(child_packed);
+    parent_root->AddChild(instance_node);
+
+    auto parent_packed = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(parent_packed->Pack(parent_root));
+    ASSERT_TRUE(gobot::ResourceSaver::Save(parent_packed, "res://nested_parent.jscn"));
+
+    auto loaded_parent = gobot::dynamic_pointer_cast<gobot::PackedScene>(gobot::ResourceLoader::Load(
+            "res://nested_parent.jscn",
+            "PackedScene",
+            gobot::ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(loaded_parent.IsValid());
+    auto* instantiated = gobot::Object::PointerCastTo<gobot::MeshInstance3D>(loaded_parent->Instantiate());
+    ASSERT_NE(instantiated, nullptr);
+    auto loaded_parent_mesh = gobot::dynamic_pointer_cast<gobot::PrimitiveMesh>(instantiated->GetMesh());
+    ASSERT_TRUE(loaded_parent_mesh.IsValid());
+    auto loaded_parent_mat = gobot::dynamic_pointer_cast<gobot::PBRMaterial3D>(loaded_parent_mesh->GetMaterial());
+    ASSERT_TRUE(loaded_parent_mat.IsValid());
+    EXPECT_FLOAT_EQ(loaded_parent_mat->GetAlbedo().red(), 0.9f);
+    EXPECT_FLOAT_EQ(loaded_parent_mat->GetAlbedo().green(), 0.1f);
+
+    gobot::Object::Delete(instantiated);
+    gobot::Object::Delete(parent_root);
+    gobot::Object::Delete(child_root);
+}
+
+class TestSceneRobotImport : public TestResourceFormatScene {
+protected:
+    using CacheMode = gobot::ResourceFormatLoader::CacheMode;
+    const std::filesystem::path workspace = std::filesystem::temp_directory_path() /
+            ("gobot-robot-import-" + gobot::Resource::GenerateResourceUniqueId());
+    const std::filesystem::path project = workspace / "project";
+    const std::filesystem::path source = workspace / "source";
+    const std::filesystem::path assets = project / "assets/robot";
+    const std::string parent_path = "res://world.jscn";
+    const std::string triangle = "solid triangle\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\n"
+                                 "vertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid triangle\n";
+    gobot::Ref<gobot::ResourceFormatLoaderURDF> robot_loader = gobot::MakeRef<gobot::ResourceFormatLoaderURDF>();
+    gobot::Ref<gobot::ResourceFormatLoaderMesh> mesh_loader = gobot::MakeRef<gobot::ResourceFormatLoaderMesh>();
+    gobot::Json parent;
+
+    void SetUp() override {
+        TestResourceFormatScene::SetUp();
+        ASSERT_TRUE(std::filesystem::create_directory(workspace));
+        ASSERT_TRUE(std::filesystem::create_directory(project));
+        ASSERT_TRUE(std::filesystem::create_directory(source));
+        ASSERT_TRUE(project_settings.SetProjectPath(project.string()));
+        gobot::ResourceLoader::AddResourceFormatLoader(robot_loader, true);
+        gobot::ResourceLoader::AddResourceFormatLoader(mesh_loader, true);
+        const auto urdf = source / "robot.urdf";
+        std::ofstream(urdf) << R"(<robot name="Robot"><link name="base">
+            <visual><geometry><mesh filename="visual.stl"/></geometry></visual>
+            <collision><geometry><mesh filename="collision.stl"/></geometry></collision>
+            </link></robot>)";
+        std::ofstream(source / "visual.stl") << triangle;
+        std::ofstream(source / "collision.stl") << triangle;
+        parent = {
+            {"__VERSION__", 3}, {"__META_TYPE__", "SCENE"}, {"__TYPE__", "PackedScene"},
+            {"__EXT_RESOURCES__", {{{"__ID__", "robot"}, {"__TYPE__", "PackedScene"}, {"__PATH__", urdf.string()}}}},
+            {"__NODES__", {{{"type", "Robot3D"}, {"parent", -1}, {"name", "Robot"}, {"instance", "ExtResource(robot)"}}}}
+        };
+    }
+
+    void TearDown() override {
+        gobot::ResourceLoader::RemoveResourceFormatLoader(mesh_loader);
+        gobot::ResourceLoader::RemoveResourceFormatLoader(robot_loader);
+        std::filesystem::remove_all(workspace);
+        TestResourceFormatScene::TearDown();
+    }
+
+    gobot::Ref<gobot::PackedScene> Load(const gobot::Json& document, CacheMode mode) {
+        std::ofstream(project / "world.jscn") << document.dump();
+        return gobot::dynamic_pointer_cast<gobot::PackedScene>(
+                gobot::ResourceLoader::Load(parent_path, "PackedScene", mode));
+    }
+
+    static std::string ReadBytes(const std::filesystem::path& file) {
+        std::ifstream stream(file, std::ios::binary);
+        return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+    }
+};
+
+TEST_F(TestSceneRobotImport, publishes_external_meshes_only_after_parent_validation) {
+    const auto imported = Load(parent, CacheMode::Reuse);
+    ASSERT_TRUE(imported.IsValid());
+    EXPECT_EQ(ReadBytes(assets / "visual.stl"), triangle);
+    EXPECT_EQ(ReadBytes(assets / "collision.stl"), triangle);
+    const auto original_child = imported->GetState()->GetNodeInstance(0);
+    ASSERT_TRUE(original_child.IsValid());
+    const auto original_child_state = original_child->GetState();
+
+    const std::string local_edit = "locally edited mesh\n";
+    std::ofstream(assets / "visual.stl") << local_edit;
+    auto invalid = parent;
+    invalid["__NODES__"] = gobot::Json::array();
+    EXPECT_FALSE(Load(invalid, CacheMode::Replace).IsValid());
+    EXPECT_EQ(ReadBytes(assets / "visual.stl"), local_edit);
+    EXPECT_EQ(original_child->GetState().Get(), original_child_state.Get());
+
+    ASSERT_TRUE(std::filesystem::remove(assets / "collision.stl"));
+    ASSERT_TRUE(std::filesystem::create_directory(assets / "collision.stl"));
+    EXPECT_FALSE(Load(parent, CacheMode::Replace).IsValid());
+    EXPECT_EQ(ReadBytes(assets / "visual.stl"), local_edit);
+    EXPECT_TRUE(std::filesystem::is_directory(assets / "collision.stl"));
+    EXPECT_EQ(original_child->GetState().Get(), original_child_state.Get());
+    EXPECT_EQ(gobot::ResourceCache::GetRef(parent_path).Get(), imported.Get());
+
+    ASSERT_TRUE(std::filesystem::remove(assets / "collision.stl"));
+    EXPECT_EQ(Load(parent, CacheMode::Replace).Get(), imported.Get());
+    EXPECT_EQ(imported->GetState()->GetNodeInstance(0).Get(), original_child.Get());
+    EXPECT_EQ(ReadBytes(assets / "visual.stl"), triangle);
+    EXPECT_EQ(ReadBytes(assets / "collision.stl"), triangle);
+}
+
+TEST_F(TestSceneRobotImport, ignore_reads_the_external_mesh_without_creating_project_assets) {
+    const auto loaded = Load(parent, CacheMode::Ignore);
+    ASSERT_TRUE(loaded.IsValid());
+    EXPECT_FALSE(std::filesystem::exists(project / "assets"));
+    EXPECT_FALSE(gobot::ResourceCache::Has(parent_path));
+    EXPECT_FALSE(gobot::ResourceCache::Has((source / "robot.urdf").string()));
+    const auto robot = loaded->GetState()->GetNodeInstance(0);
+    ASSERT_TRUE(robot.IsValid());
+    auto* root = robot->Instantiate();
+    ASSERT_NE(root, nullptr);
+    auto* visual = gobot::Object::PointerCastTo<gobot::MeshInstance3D>(
+            root->GetNodeOrNull(gobot::NodePath("base/base_visual")));
+    ASSERT_NE(visual, nullptr);
+    const auto mesh = visual->GetMesh();
+    ASSERT_TRUE(mesh.IsValid());
+    EXPECT_EQ(mesh->GetPath(), (source / "visual.stl").string());
+#ifdef GOBOT_HAS_ASSIMP
+    const auto geometry = gobot::dynamic_pointer_cast<gobot::ArrayMesh>(mesh);
+    ASSERT_TRUE(geometry.IsValid());
+    EXPECT_FALSE(geometry->GetSurfaces().empty());
+#endif
+    gobot::Object::Delete(root);
+}
+
+TEST_F(TestResourceFormatScene, nested_dependencies_commit_with_the_parent_and_ignore_keeps_a_private_snapshot) {
+    using namespace gobot;
+    using CacheMode = ResourceFormatLoader::CacheMode;
+    const std::string parent_path = "res://transaction_parent.jscn";
+    const std::string child_path = "res://transaction_child.jscn";
+    const auto write = [this](const std::string& path, const Json& document) {
+        std::ofstream output(project_settings.GlobalizePath(path));
+        output << document.dump();
+        ASSERT_TRUE(output.good());
+    };
+    const auto read = [&](CacheMode mode) {
+        return dynamic_pointer_cast<PackedScene>(ResourceLoader::Load(parent_path, "PackedScene", mode));
+    };
+    Json child = Json::parse(R"json({
+        "__VERSION__":3, "__META_TYPE__":"SCENE", "__TYPE__":"PackedScene",
+        "__SUB_RESOURCES__":[{"__TYPE__":"SphereMesh","__ID__":"ball","radius":1}],
+        "__NODES__":[{"type":"MeshInstance3D","name":"Old","parent":-1,"properties":{"mesh":"SubResource(ball)"}}]
+    })json");
+    Json parent = Json::parse(R"json({
+        "__VERSION__":3, "__META_TYPE__":"SCENE", "__TYPE__":"PackedScene",
+        "__EXT_RESOURCES__":[{"__ID__":"child","__TYPE__":"PackedScene","__PATH__":"res://transaction_child.jscn"}],
+        "__NODES__":[{"type":"Node3D","name":"World","parent":-1},
+                     {"type":"MeshInstance3D","name":"Instance","parent":0,"instance":"ExtResource(child)"}]
+    })json");
+    write(parent_path, parent);
+    write(child_path, child);
+    const auto scene = read(CacheMode::Replace);
+    ASSERT_TRUE(scene.IsValid());
+    const auto child_scene = scene->GetState()->GetNodeInstance(1);
+    ASSERT_TRUE(child_scene.IsValid());
+    const auto mesh = dynamic_pointer_cast<SphereMesh>(ResourceCache::GetRef(child_path + "::ball"));
+    ASSERT_TRUE(mesh.IsValid());
+
+    child["__NODES__"][0]["name"] = "New";
+    child["__SUB_RESOURCES__"][0]["radius"] = 5;
+    write(child_path, child);
+    Json invalid_parent = parent;
+    invalid_parent["__NODES__"][1]["parent"] = 99;
+    write(parent_path, invalid_parent);
+    EXPECT_FALSE(read(CacheMode::Replace).IsValid());
+    EXPECT_EQ(child_scene->GetPath(), child_path);
+    EXPECT_EQ(child_scene->GetState()->GetNodeData(0)->name, "Old");
+    EXPECT_FLOAT_EQ(mesh->GetRadius(), 1);
+    EXPECT_EQ(ResourceCache::GetRef(parent_path).Get(), scene.Get());
+    EXPECT_EQ(ResourceCache::GetRef(child_path).Get(), child_scene.Get());
+
+    write(parent_path, parent);
+    const auto isolated = read(CacheMode::Ignore);
+    ASSERT_TRUE(isolated.IsValid());
+    const auto isolated_child = isolated->GetState()->GetNodeInstance(1);
+    ASSERT_TRUE(isolated_child.IsValid());
+    EXPECT_NE(isolated_child.Get(), child_scene.Get());
+    EXPECT_EQ(isolated_child->GetPath(), child_path);
+    EXPECT_EQ(isolated_child->GetState()->GetNodeData(0)->name, "New");
+    auto* instance = Object::PointerCastTo<MeshInstance3D>(isolated_child->Instantiate());
+    ASSERT_NE(instance, nullptr);
+    auto isolated_mesh = dynamic_pointer_cast<SphereMesh>(instance->GetMesh());
+    ASSERT_TRUE(isolated_mesh.IsValid());
+    EXPECT_FLOAT_EQ(isolated_mesh->GetRadius(), 5);
+    Object::Delete(instance);
+    EXPECT_EQ(child_scene->GetState()->GetNodeData(0)->name, "Old");
+    EXPECT_FLOAT_EQ(mesh->GetRadius(), 1);
+    EXPECT_EQ(ResourceCache::GetRef(child_path + "::ball").Get(), mesh.Get());
+    EXPECT_TRUE(ResourceSaver::Save(isolated, "res://transaction_private_saved.jscn"));
+
+    const auto reloaded = read(CacheMode::Replace);
+    EXPECT_EQ(reloaded.Get(), scene.Get());
+    EXPECT_EQ(scene->GetState()->GetNodeInstance(1).Get(), child_scene.Get());
+    EXPECT_EQ(child_scene->GetState()->GetNodeData(0)->name, "New");
+    EXPECT_FLOAT_EQ(mesh->GetRadius(), 5);
+}
+
+TEST_F(TestResourceFormatScene, scene_loader_validates_the_whole_parent_graph_before_replacing_a_scene) {
+    using namespace gobot;
+    using CacheMode = ResourceFormatLoader::CacheMode;
+    const std::string path = "res://reload_topology.jscn";
+    const auto load = [&](const Json& parents) {
+        Json nodes = Json::array();
+        for (const auto& parent : parents) {
+            nodes.push_back({{"name", "node" + std::to_string(nodes.size())}, {"type", "Node3D"}, {"parent", parent}});
+        }
+        Json document = {{"__VERSION__", 3}, {"__META_TYPE__", "SCENE"}, {"__TYPE__", "PackedScene"}, {"__NODES__", nodes}};
+        std::ofstream(project_settings.GlobalizePath(path)) << document.dump();
+        return dynamic_pointer_cast<PackedScene>(ResourceLoader::Load(path, "PackedScene", CacheMode::Replace));
+    };
+
+    // Parent entries may follow their children in an authored file.
+    const auto original = load({2, 0, -1});
+    ASSERT_TRUE(original.IsValid());
+    auto* root = original->Instantiate();
+    ASSERT_NE(root, nullptr);
+    EXPECT_EQ(root->GetName(), "node2");
+    Object::Delete(root);
+    for (const auto& parents : Json::parse(R"([[],[-1,-1],[99],[-2],[-1,1],[-1,2,1],[1,0],[-1,4294967296]])")) {
+        SCOPED_TRACE(parents.dump());
+        EXPECT_FALSE(load(parents).IsValid());
+        EXPECT_EQ(ResourceCache::GetRef(path).Get(), original.Get());
+        EXPECT_EQ(original->GetState()->GetNodeCount(), 3);
+    }
+}
+
+namespace gobot {
+class MaterialMapTestResource : public Resource {
+    GOBCLASS(MaterialMapTestResource, Resource)
+public:
+    std::map<std::string, Ref<Material>> materials;
+};
+}
+
+GOBOT_REGISTRATION {
+    Class_<MaterialMapTestResource>("MaterialMapTestResource")
+            .constructor()(CtorAsRawPtr)
+            .property("materials", &MaterialMapTestResource::materials);
+}
+
+TEST_F(TestResourceFormatScene, material_map_round_trips_typed_references_and_rejects_wrong_resources) {
+    using namespace gobot;
+    const std::string path = "res://material_map.jres";
+    const auto disk_path = project_settings.GlobalizePath(path);
+    const auto load = [&]() {
+        return dynamic_pointer_cast<MaterialMapTestResource>(
+                ResourceLoader::Load(path, "MaterialMapTestResource", ResourceFormatLoader::CacheMode::Ignore));
+    };
+
+    auto source = MakeRef<MaterialMapTestResource>();
+    auto material = MakeRef<PBRMaterial3D>();
+    material->SetRoughness(0.25f);
+    source->materials = {{"filled", material}, {"none", {}}};
+    ASSERT_TRUE(ResourceSaver::Save(source, path));
+    Json document = LoadJsonFile(disk_path);
+    auto& entries = document.at("__RESOURCE__").at("materials");
+    ASSERT_TRUE(entries.at(0).at("value").is_string());
+    ASSERT_TRUE(entries.at(1).at("value").is_null());
+    auto loaded = load();
+    ASSERT_TRUE(loaded.IsValid());
+    ASSERT_EQ(loaded->materials.size(), 2u);
+    auto restored = dynamic_pointer_cast<PBRMaterial3D>(loaded->materials.at("filled"));
+    ASSERT_TRUE(restored.IsValid());
+    EXPECT_FLOAT_EQ(restored->GetRoughness(), 0.25f);
+    EXPECT_FALSE(loaded->materials.at("none").IsValid());
+
+    // Older writers omitted the value member for a null resource reference.
+    entries.at(1).erase("value");
+    std::ofstream(disk_path) << document;
+    loaded = load();
+    ASSERT_TRUE(loaded.IsValid());
+    EXPECT_FALSE(loaded->materials.at("none").IsValid());
+
+    auto& sub = document.at("__SUB_RESOURCES__").at(0);
+    sub = {{"__ID__", sub.at("__ID__")}, {"__TYPE__", "CylinderShape3D"}};
+    std::ofstream(disk_path) << document;
+    EXPECT_FALSE(load().IsValid());
 }

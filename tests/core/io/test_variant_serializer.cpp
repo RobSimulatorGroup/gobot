@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <limits>
+#include <set>
 
 #include <gobot/core/io/resource.hpp>
 #include <gobot/core/io/variant_serializer.hpp>
@@ -20,6 +21,7 @@ struct VectorTestStruct {
   std::vector<int> test_int;
   std::vector<float> test_float;
   std::vector<std::string> test_string;
+  std::map<std::string, int> labels;
 
   bool operator==(const VectorTestStruct& rhs) const = default;
 
@@ -47,7 +49,8 @@ GOBOT_REGISTRATION {
       .constructor()(CtorAsObject)
       .property("test_int", &VectorTestStruct::test_int)
       .property("test_float", &VectorTestStruct::test_float)
-      .property("test_string", &VectorTestStruct::test_string);
+      .property("test_string", &VectorTestStruct::test_string)
+      .property("labels", &VectorTestStruct::labels);
 }
 
 TEST(TestVariantSerializer, test_primitive_type) {
@@ -199,4 +202,63 @@ TEST(TestVariantSerializer, test_struct_of_vector) {
   gobot::Variant variant(deserialized);
   ASSERT_TRUE(gobot::VariantSerializer::JsonToVariant(variant, json));
   ASSERT_EQ(variant.get_value<VectorTestStruct>(), test);
+}
+
+TEST(TestVariantSerializer, rejects_malformed_container_values) {
+  gobot::Variant sequence(std::vector<int>{});
+  gobot::Variant dictionary(std::map<std::string, int>{});
+  for (const gobot::Json& wrong_shape :
+       {gobot::Json{{"index", 1}}, gobot::Json(42), gobot::Json("text")}) {
+    EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(sequence, wrong_shape));
+    EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(dictionary, wrong_shape));
+  }
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(sequence, gobot::Json::array({"bad"})));
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(sequence, gobot::Json::array({gobot::Json::object()})));
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(dictionary, gobot::Json::array({{{"key", "a"}}})));
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(dictionary, gobot::Json::array({"a"})));
+
+  gobot::Variant fixed(std::array<int, 2>{});
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(fixed, gobot::Json::array({1, 2, 3})));
+  EXPECT_TRUE(gobot::VariantSerializer::JsonToVariant(fixed, gobot::Json::array({1, 2})));
+}
+
+TEST(TestVariantSerializer, propagates_nested_property_type_errors) {
+  gobot::Variant object(gobot::VectorTestStruct{});
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(object, gobot::Json::array()));
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(object, {{"test_int", gobot::Json::object()}}));
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(object, {{"test_string", {1}}}));
+
+  gobot::Variant map_of_structs(std::map<std::string, gobot::PropertyInfo>{});
+  const auto bad_entry = gobot::Json{{"key", "entry"}, {"value", {{"name", 5}}}};
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(map_of_structs, gobot::Json::array({bad_entry})));
+}
+
+TEST(TestVariantSerializer, round_trips_empty_maps_and_reads_older_reflected_maps) {
+  gobot::VectorTestStruct input{};
+  const auto json = gobot::VariantSerializer::VariantToJson(input);
+  EXPECT_EQ(json.at("labels"), gobot::Json::array());
+  input.labels["existing"] = 1;
+  gobot::Variant destination(input);
+  ASSERT_TRUE(gobot::VariantSerializer::JsonToVariant(destination, json));
+  EXPECT_TRUE(destination.get_value<gobot::VectorTestStruct>().labels.empty());
+  destination = input;
+  ASSERT_TRUE(gobot::VariantSerializer::JsonToVariant(destination, {{"labels", nullptr}}));
+  EXPECT_TRUE(destination.get_value<gobot::VectorTestStruct>().labels.empty());
+}
+
+TEST(TestVariantSerializer, duplicate_keys_follow_the_destination_container_semantics) {
+  const auto entries = gobot::Json::array({{{"key", "one"}, {"value", 1}},
+                                           {{"key", "one"}, {"value", 2}}});
+  gobot::Variant unique_map(std::map<std::string, int>{});
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(unique_map, entries));
+  gobot::Variant multi_map(std::multimap<std::string, int>{});
+  ASSERT_TRUE(gobot::VariantSerializer::JsonToVariant(multi_map, entries));
+  EXPECT_EQ(multi_map.create_associative_view().get_size(), 2u);
+
+  const auto keys = gobot::Json::array({"one", "one"});
+  gobot::Variant unique_set(std::set<std::string>{});
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(unique_set, keys));
+  gobot::Variant multi_set(std::multiset<std::string>{});
+  ASSERT_TRUE(gobot::VariantSerializer::JsonToVariant(multi_set, keys));
+  EXPECT_EQ(multi_set.create_associative_view().get_size(), 2u);
 }

@@ -163,3 +163,105 @@ TEST_F(TestNode3D, child_visibility_in_tree_follows_parent_without_changing_loca
     EXPECT_FALSE(node1_1->IsVisible());
     EXPECT_FALSE(node1_1->IsVisibleInTree());
 }
+
+TEST_F(TestNode3D, to_global_to_local_and_translate_respect_parent_transform) {
+    using namespace gobot;
+
+    SceneTree::GetInstance()->GetRoot()->AddChild(node1);
+    node1->SetName("Parent");
+    node1_1->SetName("Child");
+    node1->AddChild(node1_1);
+
+    node1->SetPosition({10.0f, 0.0f, 0.0f});
+    node1_1->SetPosition({1.0f, 0.0f, 0.0f});
+
+    EXPECT_TRUE(node1_1->ToGlobal(Vector3::Zero()).isApprox(Vector3(11.0f, 0.0f, 0.0f), CMP_EPSILON));
+    EXPECT_TRUE(node1_1->ToLocal(Vector3(11.0f, 0.0f, 0.0f)).isApprox(Vector3::Zero(), CMP_EPSILON));
+    EXPECT_TRUE(node1_1->ToGlobal(Vector3(2.0f, 3.0f, 4.0f)).isApprox(Vector3(13.0f, 3.0f, 4.0f), CMP_EPSILON));
+    EXPECT_TRUE(node1_1->ToLocal(Vector3(13.0f, 3.0f, 4.0f)).isApprox(Vector3(2.0f, 3.0f, 4.0f), CMP_EPSILON));
+
+    node1_1->Translate({1.0f, 0.0f, 0.0f});
+    EXPECT_TRUE(node1_1->GetPosition().isApprox(Vector3(2.0f, 0.0f, 0.0f), CMP_EPSILON));
+    EXPECT_TRUE(node1_1->GetGlobalPosition().isApprox(Vector3(12.0f, 0.0f, 0.0f), CMP_EPSILON));
+}
+
+TEST_F(TestNode3D, incremental_translate_and_scale_on_rotated_scaled_child_keep_axes_and_origin) {
+    using namespace gobot;
+
+    SceneTree::GetInstance()->GetRoot()->AddChild(node1);
+    node1->SetName("Parent");
+    node1_1->SetName("Child");
+    node1->AddChild(node1_1);
+
+    node1->SetPosition({10.0f, 20.0f, 0.0f});
+    node1_1->SetPosition({1.0f, 0.0f, 0.0f});
+    // Rotate child +90 deg around Z so child's local +X maps to parent +Y, and apply non-uniform scale (2, 3, 1).
+    node1_1->SetEuler(EulerAngle{0.0f, 0.0f, static_cast<RealType>(Math_PI * 0.5)});
+    node1_1->SetScale({2.0f, 3.0f, 1.0f});
+
+    // Translate moves along child's own local +X (rotated to parent +Y, scaled by 2): delta = (0, 2, 0).
+    node1_1->Translate({1.0f, 0.0f, 0.0f});
+    EXPECT_TRUE(node1_1->GetPosition().isApprox(Vector3(1.0f, 2.0f, 0.0f), CMP_EPSILON));
+    EXPECT_TRUE(node1_1->GetGlobalPosition().isApprox(Vector3(11.0f, 22.0f, 0.0f), CMP_EPSILON));
+
+    // TranslateLocal moves in parent-local axes directly: delta = (1, 0, 0).
+    node1_1->TranslateLocal({1.0f, 0.0f, 0.0f});
+    EXPECT_TRUE(node1_1->GetPosition().isApprox(Vector3(2.0f, 2.0f, 0.0f), CMP_EPSILON));
+    EXPECT_TRUE(node1_1->GetGlobalPosition().isApprox(Vector3(12.0f, 22.0f, 0.0f), CMP_EPSILON));
+
+    // Scale and ScaleLocal must not shift the child's local origin.
+    const Vector3 origin_before_scale = node1_1->GetPosition();
+    node1_1->Scale({2.0f, 1.0f, 1.0f});
+    EXPECT_TRUE(node1_1->GetPosition().isApprox(origin_before_scale, CMP_EPSILON));
+    EXPECT_TRUE(node1_1->GetGlobalPosition().isApprox(Vector3(12.0f, 22.0f, 0.0f), CMP_EPSILON));
+
+    node1_1->ScaleLocal({1.0f, 2.0f, 1.0f});
+    EXPECT_TRUE(node1_1->GetPosition().isApprox(origin_before_scale, CMP_EPSILON));
+    EXPECT_TRUE(node1_1->GetGlobalPosition().isApprox(Vector3(12.0f, 22.0f, 0.0f), CMP_EPSILON));
+}
+
+TEST_F(TestNode3D, get_relative_transform_returns_identity_for_self_and_non_ancestor_from_grandchild) {
+    using namespace gobot;
+
+    auto* grandchild = Node3D::New<Node3D>();
+    auto* unrelated = Node3D::New<Node3D>();
+    SceneTree::GetInstance()->GetRoot()->AddChild(node1);
+    SceneTree::GetInstance()->GetRoot()->AddChild(unrelated);
+    node1->SetName("Parent");
+    node1_1->SetName("Child");
+    grandchild->SetName("Grandchild");
+    unrelated->SetName("Unrelated");
+    node1->AddChild(node1_1);
+    node1_1->AddChild(grandchild);
+
+    node1->SetPosition({10.0f, 0.0f, 0.0f});
+    node1_1->SetPosition({0.0f, 5.0f, 0.0f});
+    grandchild->SetPosition({0.0f, 0.0f, 2.0f});
+    unrelated->SetPosition({99.0f, 0.0f, 0.0f});
+
+    EXPECT_TRUE(grandchild->GetRelativeTransform(grandchild).isApprox(Affine3::Identity(), CMP_EPSILON));
+    EXPECT_TRUE(grandchild->GetRelativeTransform(node1_1).translation().isApprox(Vector3(0.0f, 0.0f, 2.0f), CMP_EPSILON));
+    EXPECT_TRUE(grandchild->GetRelativeTransform(node1).translation().isApprox(Vector3(0.0f, 5.0f, 2.0f), CMP_EPSILON));
+    EXPECT_TRUE(grandchild->GetRelativeTransform(SceneTree::GetInstance()->GetRoot()).translation().isApprox(
+            Vector3(10.0f, 5.0f, 2.0f), CMP_EPSILON));
+
+    LOG_OFF;
+    EXPECT_TRUE(grandchild->GetRelativeTransform(unrelated).isApprox(Affine3::Identity(), CMP_EPSILON));
+    LOG_ON;
+}
+
+TEST_F(TestNode3D, relative_transform_matches_world_frames_across_plain_node) {
+    using namespace gobot;
+    auto* group = Object::New<Node>();
+    node1->AddChild(group);
+    group->AddChild(node1_1);
+    node1->SetPosition({10, 0, 0});
+    node1_1->SetPosition({1, 0, 0});
+    // The plain parent starts a new transform chain, including before scene entry.
+    EXPECT_TRUE(node1_1->GetRelativeTransform(node1).translation().isApprox(Vector3(-9, 0, 0)));
+    tree->GetRoot()->AddChild(node1);
+    EXPECT_TRUE(node1_1->GetGlobalPosition().isApprox(Vector3(1, 0, 0)));
+    EXPECT_TRUE(node1_1->GetRelativeTransform(node1).isApprox(
+            node1->GetGlobalTransform().inverse() * node1_1->GetGlobalTransform(), CMP_EPSILON));
+    EXPECT_TRUE(node1_1->GetRelativeTransform(group).isApprox(node1_1->GetGlobalTransform(), CMP_EPSILON));
+}

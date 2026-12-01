@@ -155,7 +155,11 @@ private:
         std::string concatenated_subpath = std::string();
         bool absolute = false;
 
-        bool operator==(const Data &data) const = default;
+        bool operator==(const Data &data) const {
+            return path == data.path &&
+                   subpath == data.subpath &&
+                   absolute == data.absolute;
+        }
     };
 
     mutable Data data_;
