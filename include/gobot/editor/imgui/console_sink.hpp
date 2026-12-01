@@ -28,7 +28,9 @@ public:
     {
         spdlog::memory_buf_t formatted;
         spdlog::sinks::base_sink<Mutex>::formatter_->format(msg, formatted);
-        std::string source = fmt::format("File : {0} | Function : {1} | Line : {2}", msg.source.filename, msg.source.funcname, msg.source.line);
+        const char* filename = msg.source.filename != nullptr ? msg.source.filename : "";
+        const char* funcname = msg.source.funcname != nullptr ? msg.source.funcname : "";
+        std::string source = fmt::format("File : {0} | Function : {1} | Line : {2}", filename, funcname, msg.source.line);
         auto message = MakeRef<ConsoleMessage>(fmt::to_string(formatted),
                                                GetMessageLevel(msg.level),
                                                source,
@@ -58,8 +60,9 @@ public:
 
     void flush_() override
     {
-        ConsolePanel::Flush();
-    };
+        // sink_it_() writes directly into ConsolePanel; do not call ConsolePanel::Flush(),
+        // which clears the console buffer whenever spdlog triggers flush_on(err).
+    }
 };
 
 using ImGuiConsoleSinkMultiThreaded = ImGuiConsoleSink<std::mutex>;  // multi-thread

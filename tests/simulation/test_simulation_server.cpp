@@ -1765,3 +1765,39 @@ TEST(TestSimulationServer, external_contact_frame_is_available_without_world_and
     EXPECT_EQ(retained->state.contacts.size(), 1);
     gobot::Object::Delete(root);
 }
+
+TEST(TestSimulationServer, mujoco_affine_position_actuator_damping_does_not_inject_explicit_default_damping) {
+#ifdef GOBOT_HAS_MUJOCO
+    const auto run_with_default_damping = [](gobot::RealType default_velocity_damping) {
+        gobot::SimulationServer server(gobot::PhysicsBackendType::MuJoCoCpu);
+        server.SetFixedTimeStep(0.005);
+        server.SetPaused(false);
+        gobot::JointControllerGains gains;
+        gains.position_stiffness = 100.0;
+        gains.velocity_damping = default_velocity_damping;
+        server.SetDefaultJointGains(gains);
+
+        gobot::Robot3D* robot = CreateActuatedLimitedHingeScene();
+        auto* base = robot->GetChild(0);
+        auto* joint = gobot::Object::PointerCastTo<gobot::Joint3D>(base->GetChild(0));
+        joint->SetDamping(0.0);
+        joint->SetDriveStiffness(25.0);
+        joint->SetDriveDamping(1.5);
+        joint->SetControlLowerLimit(0.0);
+        joint->SetControlUpperLimit(0.0);
+
+        EXPECT_TRUE(server.BuildWorldFromScene(robot)) << server.GetLastError();
+        EXPECT_TRUE(server.GetRuntimeScene()->SetJointPositionTarget("limited", "calf", -1.5));
+        for (int step = 0; step < 60; ++step) {
+            EXPECT_TRUE(server.StepOnce()) << "step=" << step << " err=" << server.GetLastError();
+        }
+        const gobot::RealType final_pos = joint->GetJointPosition();
+        gobot::Object::Delete(robot);
+        return final_pos;
+    };
+
+    const gobot::RealType pos_without_default = run_with_default_damping(0.0);
+    const gobot::RealType pos_with_large_default = run_with_default_damping(10.0);
+    EXPECT_NEAR(pos_with_large_default, pos_without_default, 1.0e-6);
+#endif
+}

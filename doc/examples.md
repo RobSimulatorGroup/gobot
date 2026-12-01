@@ -14,6 +14,7 @@ uv run gobot_editor --path examples/go1
 | `go1` | Rough-terrain locomotion, CPU/CUDA training, ONNX playback | [Go1](../examples/go1/README.md) |
 | `g1_velocity` | G1 velocity PPO training and policy playback | [G1 velocity](../examples/g1_velocity/README.md) |
 | `g1_track` | BeyondMimic single-motion tracking and live reference comparison | [G1 tracking](../examples/g1_track/README.md) |
+| `g1_supermimic` | SuperMimic GenCoord G1 scene, multi-motion world-model training and evaluation | [G1 SuperMimic](../examples/g1_supermimic/README.md) |
 | `libuipc` | FEM/contact and articulated grasping demos | [libuipc](../examples/libuipc/README.md) |
 | `mujoco_libuipc` | Coupled rigid/deformable batch simulation | [MuJoCo + libuipc](../examples/mujoco_libuipc/README.md) |
 | `conveyor_packages` | Conveyor and two-hand manipulation experiments | [Conveyor](../examples/conveyor_packages/README.md) |

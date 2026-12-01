@@ -120,8 +120,8 @@ def prepare(
     layout=None,
     standing_smoke=False,
 ):
-    from examples.g1_velocity.config import g1_velocity_cfg
     from gobot.rl.locomotion.scene import prepare_velocity_scene
+    from gobot.rl.training.projects import example_module
 
     if sum((csv is not None, npz is not None, standing_smoke)) != 1:
         raise ValueError("choose CSV, NPZ, or standing smoke reference")
@@ -129,6 +129,7 @@ def prepare(
         input_fps = 120.0 if csv_format == "seed" else 30.0
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
+    g1_velocity_cfg = example_module("g1_velocity.config").g1_velocity_cfg
     cfg = g1_velocity_cfg(project_path=source_project)
     cfg.scene_path = "res://g1_flat_scene.jscn"
     context = gobot.app.create_context()

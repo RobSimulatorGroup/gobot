@@ -1261,6 +1261,7 @@ install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/examples/"
         PATTERN "logs" EXCLUDE
         PATTERN "gaussian_splatting/assets" EXCLUDE
         PATTERN "g1_track/assets" EXCLUDE
+        PATTERN "g1_supermimic/assets" EXCLUDE
         PATTERN "g1_velocity/assets" EXCLUDE
         PATTERN "g1_velocity/policies" EXCLUDE
         PATTERN "cartpole/policies" EXCLUDE

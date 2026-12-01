@@ -92,7 +92,7 @@ def test_supermimic_keeps_schedule_and_dispatch(monkeypatch, tmp_path):
         captured['cfg'] = cfg
         return {'control_steps': 45}
     monkeypatch.setattr(training, 'run', run)
-    main([SM, '--config', str(ROOT / 'examples/g1_velocity/train/supermimic_smoke.json'),
+    main([SM, '--config', str(ROOT / 'examples/g1_supermimic/train/supermimic_smoke.json'),
           '--backend', 'mujoco-cpu', '--num-envs', '2', '--steps', '45',
           '--output', str(tmp_path / 'sm'), '--no-compile', '--no-capture-graphs'])
     cfg = captured['cfg']

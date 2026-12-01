@@ -23,7 +23,7 @@ runs batched CUDA training. G1 assets, sensor placement and presets live in this
 example and `python/gobot/rl/locomotion/presets.py`. The shared trainer consumes a typed
 task configuration and does not select robot models.
 
-See the [reference/data tools](supermimic/README.md) for preparing and evaluating
+See the [reference/data tools](../g1_supermimic/README.md) for preparing and evaluating
 SuperMimic motion tracking.
 
 The single-motion player is [G1 tracking](../g1_track/README.md).
@@ -35,6 +35,11 @@ The checked-in `g1.jscn` and `g1.meshes/` contain the 29-joint G1 with rigid pal
 from mjlab `dcdf6ce5`. Training, evaluation and playback use this same asset.
 Masses, inertias, collision shapes, drives and the pelvis IMU placement are checked against the reference;
 there are no finger actuators. No separate mesh download is needed.
+
+Authored scenes in this project serve distinct training/evaluation terrains:
+- `g1_velocity_scene.jscn`: standard rough-terrain velocity PPO baseline and default Editor Play scene (`terrain/velocity_terrain.jres`, step height up to 0.10 m).
+- `g1_scene.jscn`: rough/mixed AMP terrain scene (`terrain/rough_terrain.jres`, step height up to 0.15 m).
+- `g1_flat_scene.jscn`: flat-ground scene (`terrain/flat_terrain.jres`).
 
 To deliberately regenerate the robot from that reference checkout:
 
@@ -126,4 +131,4 @@ uv run python tests/python/test_locomotion_training.py --backend mujoco-cpu
 The tests cover task contracts and short optimization/resume runs; policy admission
 is measured separately. Reference repositories and licensing are described in `NOTICE`.
 
-SuperMimic 世界模型动作跟踪的独立入口见 [SuperMimic 指南](supermimic/README.md)。
+SuperMimic 世界模型动作跟踪的独立入口见 [SuperMimic 指南](../g1_supermimic/README.md)。

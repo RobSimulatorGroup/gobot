@@ -454,7 +454,8 @@ def test_real_examples_panda_and_container_unloading():
         ctx.clear_scene()
         if prev:
             ctx.set_project_path(prev)
-    out = runpy.run_path(str(panda_dir / "scripts" / "plan.py"))["solve"](snap, *args)
+    solve = runpy.run_path(str(panda_dir / "scripts" / "plan.py"))["solve"]
+    out = solve(snap, *args)
     assert out["inspection_error"] < 1e-4
     assert out["inspection_angle"] < 1e-4
     assert out["world_clearance"] >= 0.02
@@ -463,6 +464,39 @@ def test_real_examples_panda_and_container_unloading():
     _, vp, ap = out["result"].trajectory.sample(ts_p)
     assert (np.abs(vp) <= out["world"].velocity_limits * 0.6 * (1.0 + 1e-5)).all()
     assert (np.abs(ap) <= out["world"].acceleration_limits * 0.5 * (1.0 + 1e-5)).all()
+
+    # A caller can change the seed interior while the scene still sets both endpoints.
+    original = out["result"]
+    assert original.diagnostics.seed_strategy == "straight"
+    seed = original.initial_positions.copy()
+    seed[8, 0] += 0.01
+    seed[:2] = seed[-2:] = 0.0
+    seeded_out = solve(snap, *args, seed=seed)
+    seeded = seeded_out["result"]
+    assert seeded.diagnostics.seed_strategy == "user_seed"
+    assert seeded_out["inspection_error"] < 1e-4
+    assert seeded_out["inspection_angle"] < 1e-4
+    np.testing.assert_allclose(seeded.initial_positions[2:-2], seed[2:-2])
+    boundary = [0, 1, -2, -1]
+    np.testing.assert_allclose(seeded.initial_positions[boundary], original.initial_positions[boundary])
+    np.testing.assert_allclose(seeded.positions[[0, -1]], original.positions[[0, -1]])
+
+    # Play script reports planning failure once and does not raise TypeError on later frames.
+    import io, threading
+    from contextlib import redirect_stdout
+    play_script_cls = runpy.run_path(str(panda_dir / "scripts" / "play.py"))["Script"]
+    script = play_script_cls.__new__(play_script_cls)
+    script.plan_out = None
+    script.plan_error = "pose tolerance at waypoint 8"
+    script.plan_ready = threading.Event()
+    script.plan_ready.set()
+    script.plan_finished = False
+    script.seed_frames = None
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        script._process(0.016)
+        script._process(0.016)
+    assert buf.getvalue().strip() == "Panda TrajOpt failed: pose tolerance at waypoint 8"
 
     # 2. Container unloading FANUC M-10iA task.
     cont_dir = Path(__file__).resolve().parents[2] / "examples" / "container_unloading"

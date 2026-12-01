@@ -5,8 +5,11 @@
 #include <string>
 
 #include <gobot/core/config/project_setting.hpp>
+#include <gobot/editor/imgui/console_panel.hpp>
+#include <gobot/editor/imgui/console_sink.hpp>
 #include <gobot/editor/imgui/python_panel.hpp>
 #include <gobot/python/python_script_runner.hpp>
+#include <spdlog/logger.h>
 
 class TestPythonPanel : public testing::Test {
 protected:
@@ -161,4 +164,22 @@ session.close()
     gobot::python::PythonScriptRunner::ShutdownSimulationWorkers();
     EXPECT_EQ(ReadText("worker-closed.txt"), "closed");
     gobot::python::PythonScriptRunner::Shutdown();
+}
+
+TEST_F(TestPythonPanel, console_sink_preserves_messages_when_error_triggers_flush) {
+    gobot::ConsolePanel::Flush();
+    gobot::ConsolePanel console_panel;
+
+    auto sink = std::make_shared<gobot::ImGuiConsoleSinkMultiThreaded>();
+    spdlog::logger logger("console_sink_test", sink);
+    logger.set_level(spdlog::level::trace);
+    logger.flush_on(spdlog::level::err);
+
+    logger.info("planning started");
+    logger.error("planning failed: pose tolerance at waypoint 8");
+
+    const std::string visible = console_panel.GetVisibleMessagesTextForTesting();
+    EXPECT_NE(visible.find("planning started"), std::string::npos);
+    EXPECT_NE(visible.find("planning failed: pose tolerance at waypoint 8"), std::string::npos);
+    gobot::ConsolePanel::Flush();
 }

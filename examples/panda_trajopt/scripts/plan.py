@@ -26,7 +26,9 @@ IGNORED_MOUNTS = (
 )
 DOWN = np.array([[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
 START_SEED = np.array([0.0, -0.5, 0.0, -2.0, 0.0, 1.5, -2.3], dtype=np.float64)
+WAYPOINTS = 16
 INSPECTION_INDEX = 8
+INSPECTION_ROTATION = Rotation.from_euler("z", 25.0, degrees=True).as_matrix() @ DOWN
 
 
 def build_world(snapshot: dict) -> PlanningWorld:
@@ -43,29 +45,33 @@ def solve(
     goal,
     inspection,
     *,
+    seed: np.ndarray | None = None,
     backend: str = "coal",
     first_feasible: bool = False,
 ) -> dict:
-    """Solve Panda start -> inspection -> goal declaratively with TOPP retiming."""
+    """Plan via inspection with an optional (WAYPOINTS, 7) joint-space seed.
+
+    Start and goal poses determine the fixed endpoints of the trajectory.
+    """
     world = build_world(snapshot)
     planner = MotionPlanner(world, backend=backend)
 
-    inspection_rotation = Rotation.from_euler("z", 25.0, degrees=True).as_matrix() @ DOWN
     request = MotionPlanRequest(
         start=[PoseConstraint(HAND, start, DOWN)],
         goal=[PoseConstraint(HAND, goal, DOWN)],
+        seed=seed,
         start_seed=START_SEED,
         waypoint_targets={
             INSPECTION_INDEX: PoseConstraint(
                 HAND,
                 inspection,
-                inspection_rotation,
+                INSPECTION_ROTATION,
                 position_tolerance=1e-4,
                 rotation_tolerance=1e-4,
             ),
         },
         config=SolverConfig(
-            waypoints=16,
+            waypoints=WAYPOINTS,
             dt=None,
             retime=True,
             velocity_scale=0.6,
@@ -98,7 +104,7 @@ def solve(
 
     position, rotation = world.link_pose(result.positions[INSPECTION_INDEX], HAND)
     position_error = float(np.linalg.norm(position - np.asarray(inspection, dtype=np.float64)))
-    angle_error = float(Rotation.from_matrix(inspection_rotation.T @ rotation).magnitude())
+    angle_error = float(Rotation.from_matrix(INSPECTION_ROTATION.T @ rotation).magnitude())
 
     # Evaluate densely sampled clearance on seed polyline vs. actual retimed Hermite curve.
     steps = 24

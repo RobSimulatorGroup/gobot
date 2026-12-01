@@ -68,6 +68,8 @@ public:
 
     static void AddMessage(const Ref<ConsoleMessage>& message);
 
+    std::string GetVisibleMessagesTextForTesting() const { return BuildVisibleMessagesText(); }
+
 private:
     void ImGuiRenderHeader();
 

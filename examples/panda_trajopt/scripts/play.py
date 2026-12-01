@@ -50,6 +50,7 @@ class Script(gobot.NodeScript):
         self.plan_out = None
         self.plan_error = None
         self.plan_ready = threading.Event()
+        self.plan_finished = False
         self.seed_frames = None
         self.link_ids = []
         self.links = []
@@ -80,9 +81,10 @@ class Script(gobot.NodeScript):
         print("Panda TrajOpt: planning through Inspection to Goal in background thread...")
 
     def _finish_planning(self):
-        if self.plan_error is not None:
-            print(f"Panda TrajOpt failed: {self.plan_error}")
-            self.plan_error = None
+        self.plan_finished = True
+        if self.plan_error is not None or self.plan_out is None:
+            reason = self.plan_error or "unknown planning error"
+            print(f"Panda TrajOpt failed: {reason}")
             return
         out = self.plan_out
         world = out["world"]
@@ -111,12 +113,12 @@ class Script(gobot.NodeScript):
         )
 
     def _process(self, delta):
-        if self.seed_frames is None:
+        if not self.plan_finished:
             if not self.plan_ready.is_set():
                 return
             self._finish_planning()
-            if self.seed_frames is None:
-                return
+        if self.seed_frames is None:
+            return
 
         traj = self.result.trajectory
         duration = max(traj.duration, 1e-6)

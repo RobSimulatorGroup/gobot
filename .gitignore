@@ -106,3 +106,6 @@ tests/fixtures/newton_g1/assets/*
 
 # Local tracking policy and motion project.
 /examples/g1_track/assets/
+
+# Local SuperMimic meshes and audited scene assets.
+/examples/g1_supermimic/assets/
