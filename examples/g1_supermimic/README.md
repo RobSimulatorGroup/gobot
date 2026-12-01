@@ -8,14 +8,24 @@ WM窗口8、想象长度32、Muon＋Adam、固定学习率2e-4、ReturnSampler�
 这是指定代码版本的实现，不代表论文所有实验配方或最终成绩已复现。
 源版本与数值容差在 `reference.lock.json`；独立数学对照与真实场景行为测试在 `tests/python/test_supermimic*.py`。
 
-## 场景与编辑器打开
+## 场景与编辑器演示
 
 在编辑器中打开 `examples/g1_supermimic` 时，`project.gobot` 的 `project_load_hook` 会自动从
-`RobSimulatorGroup/gobot-example-assets`（Release `g1-supermimic-assets-v1`）下载并校验网格与审计资产，
-随后直接打开 `g1_29dof_flat_scene.jscn`：
+`RobSimulatorGroup/gobot-example-assets`（Release `g1-supermimic-assets-v1`）下载并校验 G1 网格、审计资产、
+已剥离的 8-GPU 推理策略（`policy.pt`）以及 8 条精选高难度 BONES 动作（360° 英雄落地空翻、侧手翻、起倒立、
+虎跃肩滚翻、360° 空翻、跑酷撑越、拳击闪避、360° 街舞），随后打开 `world.jscn` 双机器人对照场景：
 
 ```bash
 uv run gobot_editor --path examples/g1_supermimic
+```
+
+点击编辑器 **Play** 后，左侧蓝色机器人（`Policy`）会实时运行训练好的 SuperMimic 策略，右侧绿色机器人（`Reference`）同步展示参考动作，并自动依次循环演示全部 8 条高难度动作（有 CUDA + MuJoCo Warp 时优先走 GPU，否则自动回退 MuJoCo CPU）。原始审计物理场景保持在 `g1_29dof_flat_scene.jscn` 中不受修改。
+
+如需将完整训练 checkpoint（`latest.pt`）原地剥离为仅含推理权重的 `policy.pt`：
+
+```bash
+.venv/bin/python -m examples.g1_supermimic.export_policy \
+  /path/to/latest.pt --output /path/to/policy.pt
 ```
 
 也可通过命令行预先拉取并校验资产（默认安装到 `examples/g1_supermimic/assets/supermimic/`）：

@@ -18,7 +18,7 @@ ASSET_URL = (
     "https://github.com/RobSimulatorGroup/gobot-example-assets/releases/download/"
     "g1-supermimic-assets-v1/g1-supermimic-assets.zip"
 )
-ASSET_SHA256 = "d22e5a4029912b0318a096bc7f1a96efe134a6760447f1db5391c4b389838eb8"
+ASSET_SHA256 = "c547eafe78a0b34be9c02da86ce208cf3d58f026928ca938cd73bd8416a5a28e"
 MODEL_PROTOCOL = "gobot_supermimic_official_model_v1"
 DEFAULT_OUTPUT = HERE
 DIGEST_FILENAME = "assets/supermimic/.asset_archive_sha256"
@@ -57,11 +57,15 @@ def is_installed(target: Path, *, expected_sha256: str | None = None) -> bool:
     profile_path = target / "assets/supermimic/robot_profile.json"
     audit_path = target / "assets/supermimic/world_physics_audit.json"
     license_path = target / "assets/supermimic/LICENSE-G1.txt"
+    policy_path = target / "assets/supermimic/policy.pt"
+    demo_manifest_path = target / "assets/supermimic/demo_motions/manifest.json"
     if not (
         scene_path.is_file()
         and profile_path.is_file()
         and audit_path.is_file()
         and license_path.is_file()
+        and policy_path.is_file()
+        and demo_manifest_path.is_file()
     ):
         return False
     if expected_sha256 is not None:

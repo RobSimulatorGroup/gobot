@@ -35,6 +35,8 @@ def _supermimic_fixture_files(mesh_bytes: bytes = b"solid pelvis\nendsolid pelvi
         "assets/supermimic/world_physics_audit.json": json.dumps({"passed": True}).encode(),
         "assets/supermimic/LICENSE-G1.txt": b"BSD 3-Clause License\n",
         "assets/supermimic/assets/pelvis.STL": mesh_bytes,
+        "assets/supermimic/policy.pt": b"policy-bytes",
+        "assets/supermimic/demo_motions/manifest.json": json.dumps({"complete": True}).encode(),
     }
 
 
@@ -218,6 +220,8 @@ def test_real_release_archives_if_present(tmp_path):
         assert supermimic_dl.is_installed(sm_target, expected_sha256=supermimic_dl.ASSET_SHA256)
         assert (sm_target / "assets/supermimic/LICENSE-G1.txt").is_file()
         assert (sm_target / "assets/supermimic/NOTICE.txt").is_file()
+        assert (sm_target / "assets/supermimic/policy.pt").is_file()
+        assert (sm_target / "assets/supermimic/demo_motions/manifest.json").is_file()
         import gobot
         ctx = gobot.app.create_context()
         try:

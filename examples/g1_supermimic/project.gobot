@@ -1,6 +1,24 @@
 {
-  "main_scene": "res://g1_29dof_flat_scene.jscn",
+  "main_scene": "res://world.jscn",
   "editor_scene_views": {
+    "res://world.jscn": {
+      "eye": [
+        0.0,
+        -5.8,
+        2.7
+      ],
+      "at": [
+        0.0,
+        0.0,
+        0.8
+      ],
+      "up": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "fov_y": 42.0
+    },
     "res://g1_29dof_flat_scene.jscn": {
       "eye": [
         2.4,
