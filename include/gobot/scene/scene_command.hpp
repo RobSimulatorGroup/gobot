@@ -12,6 +12,7 @@
 namespace gobot {
 
 class Node;
+class DetachedNodeOwner;
 
 class GOBOT_EXPORT SceneCommand {
 public:
@@ -22,6 +23,8 @@ public:
     virtual std::string GetName() const = 0;
     virtual bool MergeWith(const SceneCommand& next);
     virtual bool AffectsSceneDirtyState() const;
+    // Cancelling an uncommitted edit may also return ownership to its caller.
+    virtual bool Rollback() { return Undo(); }
 };
 
 class GOBOT_EXPORT SceneCommandStack {
@@ -45,12 +48,17 @@ public:
     [[nodiscard]] std::string GetRedoName() const;
 
 private:
-    bool PushExecutedCommand(std::unique_ptr<SceneCommand> command);
-    [[nodiscard]] bool HasDirtyingCommandBetween(std::size_t first, std::size_t last) const;
+    struct HistoryEntry {
+        std::unique_ptr<SceneCommand> command;
+        std::size_t scene_revision;
+    };
+    bool PushExecutedCommand(std::unique_ptr<SceneCommand> command, std::size_t scene_revision);
+    [[nodiscard]] std::size_t CurrentSceneRevision() const;
 
-    std::vector<std::unique_ptr<SceneCommand>> commands_;
+    std::vector<HistoryEntry> commands_;
     std::size_t index_{0};
-    std::size_t clean_index_{0};
+    std::size_t saved_revision_{0};
+    std::size_t transaction_revision_{0};
     std::size_t version_{0};
     std::vector<std::unique_ptr<SceneCommand>> transaction_commands_;
     std::string transaction_name_;
@@ -112,12 +120,17 @@ public:
 
     bool Do() override;
     bool Undo() override;
+    bool Rollback() override;
     std::string GetName() const override;
 
 private:
+    Node* DetachChild();
+
     ObjectID parent_id_;
     ObjectID child_id_;
     bool force_readable_name_{false};
+    bool return_to_caller_on_rollback_{false};
+    std::shared_ptr<DetachedNodeOwner> detached_owner_;
 };
 
 class GOBOT_EXPORT RemoveChildNodeCommand : public SceneCommand {
@@ -132,6 +145,7 @@ private:
     ObjectID parent_id_;
     ObjectID child_id_;
     ObjectID detached_child_id_;
+    std::shared_ptr<DetachedNodeOwner> detached_owner_;
     Ref<PackedScene> deleted_child_snapshot_;
     bool delete_child_{false};
 };
@@ -154,6 +168,7 @@ private:
     Ref<PackedScene> packed_scene_;
     bool force_readable_name_{false};
     bool mark_scene_instance_{false};
+    std::shared_ptr<DetachedNodeOwner> detached_owner_;
 };
 
 class GOBOT_EXPORT ReparentNodeCommand : public SceneCommand {

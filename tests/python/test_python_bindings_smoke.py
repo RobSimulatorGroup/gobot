@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import textwrap
 
 import gobot
@@ -181,6 +182,80 @@ def main():
     assert_close_tuple(base.scale, (1.0, 1.0, 1.0))
     assert gobot.redo() is True
     assert base.name == "renamed_base"
+
+    # Detaching a child with delete=False transfers ownership to the caller, so the
+    # detached node stays alive and re-attachable even after clearing scene history.
+    detachable = gobot.create_node("Node3D", "detachable")
+    base.add_child(detachable)
+    detached_handle = base.remove_child(detachable, delete=False)
+    assert detached_handle.name == "detachable"
+    assert base.find("detachable") is None
+    detached_handle.name = "detached_still_alive"
+    assert detached_handle.name == "detached_still_alive"
+    base.add_child(detached_handle)
+    assert base.find("detached_still_alive") is not None
+    detached_again = base.remove_child(detached_handle, delete=False)
+    # Cancelled transaction adding a node must not leave it attached.
+    try:
+        with gobot.transaction("Cancel add"):
+            temp_child = gobot.create_node("Node3D", "cancelled_child")
+            base.add_child(temp_child)
+            raise RuntimeError("abort transaction")
+    except RuntimeError:
+        pass
+    assert base.find("cancelled_child") is None
+    assert detached_again.name == "detached_still_alive"
+
+    # This handle owns its node after remove(delete=False). There is no redo
+    # entry to keep it alive when a temporary attachment is rolled back.
+    previous_id = detached_again.id
+    assert not context.can_redo
+    context.begin_transaction("Try attaching owned node")
+    root.add_child(detached_again)
+    context.cancel_transaction()
+    assert detached_again.valid and detached_again.parent is None
+    assert detached_again.id == previous_id
+    assert not context.can_redo
+
+    base.add_child(detached_again)
+    assert base.find("detached_still_alive").id == previous_id
+    assert context.undo()
+    context.begin_transaction("Try another parent")
+    root.add_child(detached_again)
+    context.cancel_transaction()
+    assert context.redo()
+    assert detached_again.parent.id == base.id
+
+    # A remove(delete=False) handle and an undone add can both own the detached node.
+    borrowed = base.find("detached_still_alive")
+    owner = base.remove_child(detached_again, delete=False)
+    assert context.undo()
+    assert context.undo()
+    del detachable, detached_handle, detached_again, owner
+    assert context.redo()
+    assert borrowed.parent.id == base.id
+
+    # Committing an add transfers ownership permanently to the tree/history.
+    committed = gobot.create_node("Node3D", "committed_child")
+    with gobot.transaction("Commit add"):
+        base.add_child(committed)
+    assert context.undo()
+    assert committed.valid
+    base.name = "new_branch"
+    assert not committed.valid
+
+    with TemporaryDirectory() as directory:
+        save_path = Path(directory) / "transaction.jscn"
+        saved = gobot.create_node("Node3D", "Original")
+        context.begin_transaction("Save during edit")
+        saved.name = "Written"
+        gobot.save_scene(saved, str(save_path))
+        context.mark_scene_clean()
+        assert not context.scene_dirty
+        context.cancel_transaction()
+        assert saved.name == "Original"
+        assert json.loads(save_path.read_text())["__NODES__"][0]["name"] == "Written"
+        assert context.scene_dirty
 
     authored = gobot.create_node("Robot3D", "authored")
     link = gobot.create_node("Link3D", "link")

@@ -17,9 +17,6 @@ namespace gobot {
 
 const char* CLASS_TAG = "__CLASS__";
 
-ResourceFormatSaverSceneInstance* VariantSerializer::s_resource_format_saver_ = nullptr;
-ResourceFormatLoaderSceneInstance* VariantSerializer::s_resource_format_loader_ = nullptr;
-
 namespace {
 
 template<typename Target, typename Source>
@@ -109,58 +106,57 @@ bool VariantSerializer::WriteAtomicTypesToJson(const Type& t, const Variant& var
 }
 
 
-void VariantSerializer::WriteArray(const VariantListView& view, Json& writer)
+void VariantSerializer::WriteArray(const VariantListView& view,
+                                   Json& writer,
+                                   ResourceFormatSaverSceneInstance* resource_format_saver)
 {
     writer = Json::array();
     for (const auto& item : view) {
         Json value;
         if (item.is_sequential_container()) {
-            WriteArray(item.create_sequential_view(), value);
+            WriteArray(item.create_sequential_view(), value, resource_format_saver);
         } else {
             Variant wrapped_var = item.extract_wrapped_value();
             Type value_type = wrapped_var.get_type();
             if (value_type.is_arithmetic() || value_type == Type::get<std::string>() || value_type.is_enumeration()) {
                 WriteAtomicTypesToJson(value_type, wrapped_var, value);
             } else { // object
-                ToJsonRecursively(wrapped_var, value);
+                ToJsonRecursively(wrapped_var, value, resource_format_saver);
             }
         }
         writer.emplace_back(value);
     }
 }
 
-void VariantSerializer::WriteAssociativeContainer(const VariantMapView& view, Json& writer)
+void VariantSerializer::WriteAssociativeContainer(const VariantMapView& view,
+                                                  Json& writer,
+                                                  ResourceFormatSaverSceneInstance* resource_format_saver)
 {
-    static const char* key_name("key");
-    static const char* value_name("value");
-
+    writer = Json::array();
     if (view.is_key_only_type()) {
         for (auto& item : view) {
             Json value;
-            WriteVariant(item.first.extract_wrapped_value(), value);
+            WriteVariant(item.first.extract_wrapped_value(), value, resource_format_saver);
             writer.emplace_back(value);
         }
     } else {
         for (auto& item : view) {
             Json node;
-            Json key;
-            WriteVariant(item.first.extract_wrapped_value(), key);
-            if (!key.is_null()) {
-                node[key_name] = key;
-            }
-            Json value;
-            WriteVariant(item.second.extract_wrapped_value(), value);
-            if (!value.is_null()) {
-                node[value_name] = value;
-            }
+            WriteVariant(item.first.extract_wrapped_value(), node["key"], resource_format_saver);
+            WriteVariant(item.second.extract_wrapped_value(), node["value"], resource_format_saver);
             writer.emplace_back(node);
         }
     }
 }
 
-bool VariantSerializer::WriteVariant(const Variant& var, Json& writer)
+bool VariantSerializer::WriteVariant(const Variant& var,
+                                     Json& writer,
+                                     ResourceFormatSaverSceneInstance* resource_format_saver)
 {
     auto value_type = var.get_type();
+    if (IsRefWrapper(value_type)) {
+        return SaveResource(var, value_type, writer, resource_format_saver);
+    }
     auto wrapped_type = value_type.is_wrapper() ? value_type.get_wrapped_type() : value_type;
     bool is_wrapper = wrapped_type != value_type;
 
@@ -168,14 +164,14 @@ bool VariantSerializer::WriteVariant(const Variant& var, Json& writer)
         return WriteAtomicTypesToJson(is_wrapper ? wrapped_type : value_type,
                                       is_wrapper ? var.extract_wrapped_value() : var, writer);
     } else if (var.is_sequential_container()) {
-        WriteArray(var.create_sequential_view(), writer);
+        WriteArray(var.create_sequential_view(), writer, resource_format_saver);
     } else if (var.is_associative_container()) {
-        WriteAssociativeContainer(var.create_associative_view(), writer);
+        WriteAssociativeContainer(var.create_associative_view(), writer, resource_format_saver);
     } else {
         auto child_props = is_wrapper ? Instance(var.extract_wrapped_value())
                                                  .get_derived_type().get_properties() : value_type.get_properties();
         if (!child_props.empty()) {
-            ToJsonRecursively(var, writer);
+            ToJsonRecursively(var, writer, resource_format_saver);
         } else {
             bool ok = false;
             auto text = var.to_string(&ok);
@@ -192,17 +188,20 @@ bool VariantSerializer::WriteVariant(const Variant& var, Json& writer)
 }
 
 
-bool VariantSerializer::SaveResource(const Variant& variant, const Type& type, Json& writer) {
-    if (s_resource_format_saver_) {
+bool VariantSerializer::SaveResource(const Variant& variant,
+                                     const Type& type,
+                                     Json& writer,
+                                     ResourceFormatSaverSceneInstance* resource_format_saver) {
+    if (resource_format_saver) {
         bool success{false};
         auto res = variant.convert<Ref<Resource>>(&success);
         if (!success) {
             LOG_ERROR("Cannot convert object to Resource {}", type.get_name().data());
             return false;
         }
-        if (s_resource_format_saver_->external_resources_.contains(res)) {
-            writer = fmt::format("ExtResource({})", s_resource_format_saver_->external_resources_[res]);
-        } else if (s_resource_format_saver_->internal_resources_.contains(res)) {
+        if (resource_format_saver->external_resources_.contains(res)) {
+            writer = fmt::format("ExtResource({})", resource_format_saver->external_resources_[res]);
+        } else if (resource_format_saver->internal_resources_.contains(res)) {
             writer = fmt::format("SubResource({})", res->GetUniqueId());
         } else if (!res.IsValid()) {
             writer = nullptr;
@@ -221,13 +220,15 @@ bool VariantSerializer::SaveResource(const Variant& variant, const Type& type, J
     return true;
 }
 
-void VariantSerializer::ToJsonRecursively(const Variant& variant, Json& writer)
+void VariantSerializer::ToJsonRecursively(const Variant& variant,
+                                          Json& writer,
+                                          ResourceFormatSaverSceneInstance* resource_format_saver)
 {
     Instance object(variant);
     auto raw_type = object.get_type().get_raw_type();
     Instance obj = raw_type.is_wrapper() ? object.get_wrapped_instance() : object;
     if (raw_type.is_wrapper() && raw_type.get_wrapper_holder_type() == WrapperHolderType::Ref) {
-        SaveResource(variant, raw_type, writer);
+        SaveResource(variant, raw_type, writer, resource_format_saver);
         return;
     }
 
@@ -251,7 +252,7 @@ void VariantSerializer::ToJsonRecursively(const Variant& variant, Json& writer)
 
             Json prop_json;
             const auto prop_name = prop.get_name();
-            if (!WriteVariant(prop_value, prop_json)) {
+            if (!WriteVariant(prop_value, prop_json, resource_format_saver)) {
                 LOG_ERROR("Cannot serialize property: {}", prop_name.data());
             } else {
                 writer[prop_name.data()] = prop_json;
@@ -267,18 +268,17 @@ Json VariantSerializer::VariantToJson(const Variant& variant,
         return {};
     }
 
-    s_resource_format_saver_ = resource_format_saver;
     Json json;
 
     auto type = variant.get_type();
     if (type.is_arithmetic() || type.is_enumeration() || type == Type::get<std::string>()) {
         WriteAtomicTypesToJson(type, variant, json);
     } else if (type.is_sequential_container()) {
-        WriteArray(variant.create_sequential_view(), json);
+        WriteArray(variant.create_sequential_view(), json, resource_format_saver);
     } else if (type.is_associative_container()) {
-        WriteAssociativeContainer(variant.create_associative_view(), json);
+        WriteAssociativeContainer(variant.create_associative_view(), json, resource_format_saver);
     } else {
-        ToJsonRecursively(variant, json);
+        ToJsonRecursively(variant, json, resource_format_saver);
     }
 
     return json;
@@ -367,111 +367,106 @@ Variant VariantSerializer::ExtractPrimitiveTypes(const Type& type, const Json& j
 }
 
 
-bool VariantSerializer::WriteArrayRecursively(VariantListView& view, const Json& json_array_value)
+bool VariantSerializer::WriteArrayRecursively(VariantListView& view,
+                                              const Json& json_array_value,
+                                              ResourceFormatLoaderSceneInstance* resource_format_loader)
 {
-    view.set_size(json_array_value.size());
-    const auto array_value_type = view.get_rank_type(1);
-    bool set_success{true};
+    if (!view.is_valid() || !json_array_value.is_array()) {
+        return false;
+    }
+    if (view.get_size() != json_array_value.size() && !view.set_size(json_array_value.size())) {
+        return false;
+    }
 
+    const Type element_type = view.get_value_type();
     for (std::size_t i = 0; i < json_array_value.size(); ++i) {
-        auto& json_index_value = json_array_value[i];
-        if (json_index_value.is_array()) {
-            auto sub_array_view = view.get_value(i).create_sequential_view();
-            set_success &= WriteArrayRecursively(sub_array_view, json_index_value);
-        } else if (json_index_value.is_object()) {
-            Variant element = view.get_value(i);
-            Variant value = element.get_type().is_wrapper()
-                                    ? element.extract_wrapped_value()
-                                    : element;
-            set_success &= FromJsonRecursively(value, json_index_value);
-            set_success &= view.set_value(i, value);
-        } else {
-            if (IsRefWrapper(array_value_type)) {
-                Variant resource = view.get_value(i);
-                if (json_index_value.is_null()) {
-                    continue;
-                }
-                set_success &= LoadResource(resource, json_index_value);
-                set_success &= resource.convert(array_value_type);
-                set_success &= view.set_value(i, resource);
-            } else {
-                auto extracted_value = ExtractPrimitiveTypes(array_value_type, json_index_value);
-                if (extracted_value.is_valid()) {
-                    set_success &= view.set_value(i, extracted_value);
-                }
+        const Json& item = json_array_value[i];
+        Variant element = view.get_value(i);
+        if (element_type.is_sequential_container()) {
+            auto nested = element.create_sequential_view();
+            if (!WriteArrayRecursively(nested, item, resource_format_loader)) {
+                return false;
             }
+            continue;
+        }
+        Variant value = element.get_type().is_wrapper() ? element.extract_wrapped_value() : element;
+        if (!JsonToVariant(value, item, resource_format_loader) ||
+            !value.convert(element_type) || !view.set_value(i, value)) {
+            return false;
         }
     }
-
-    return set_success;
+    return true;
 }
 
-Variant VariantSerializer::ExtractValue(const Type& type, const Json& json)
+Variant VariantSerializer::ExtractValue(const Type& type,
+                                        const Json& json,
+                                        ResourceFormatLoaderSceneInstance* resource_format_loader)
 {
-    if (json.is_primitive()) {
+    if (type.is_arithmetic() || type.is_enumeration() || type == Type::get<std::string>()) {
         return ExtractPrimitiveTypes(type, json);
-    } else if (json.is_object()) {
-        rttr::constructor ctor = type.get_constructor();
-        for (auto& item : type.get_constructors()) {
-            if (item.get_instantiated_type() == type)
-                ctor = item;
-        }
-        auto value = ctor.invoke();
-        FromJsonRecursively(value, json);
-        return value;
-    } else if (json.is_array()) {
-        rttr::constructor ctor = type.get_constructor();
-        for (auto& item : type.get_constructors()) {
-            if (item.get_instantiated_type() == type)
-                ctor = item;
-        }
-        auto value = ctor.invoke();
-        if (type.is_sequential_container()) {
-            auto view = value.create_sequential_view();
-            WriteArrayRecursively(view, json);
-        } else if (type.is_associative_container()) {
-            auto view = value.create_associative_view();
-            WriteAssociativeViewRecursively(view, json);
-        }
-
-        return value;
     }
 
-    return {};
+    Variant value;
+    if (IsRefWrapper(type)) {
+        // Ref<T> registers conversions but has no reflected constructor.
+        value = Ref<Resource>{};
+    } else {
+        rttr::constructor ctor = type.get_constructor();
+        for (const auto& candidate : type.get_constructors()) {
+            if (candidate.get_instantiated_type() == type) {
+                ctor = candidate;
+                break;
+            }
+        }
+        value = ctor.invoke();
+    }
+    if (!JsonToVariant(value, json, resource_format_loader) || !value.convert(type)) {
+        return {};
+    }
+    return value;
 }
 
-bool VariantSerializer::WriteAssociativeViewRecursively(VariantMapView& view, const Json& json_array_value)
+bool VariantSerializer::WriteAssociativeViewRecursively(VariantMapView& view,
+                                                        const Json& json_array_value,
+                                                        ResourceFormatLoaderSceneInstance* resource_format_loader)
 {
-    bool set_success{true};
-
-    for (const auto& json_index_value : json_array_value) {
-        if (json_index_value.is_object())  { // a key-value associative view
-            if (json_index_value.contains("key") && json_index_value.contains("value")) {
-                auto key_var = ExtractValue(view.get_key_type(), json_index_value["key"]);
-                auto value_var = ExtractValue(view.get_value_type(), json_index_value["value"]);
-                if (key_var && value_var) {
-                    view.insert(key_var, value_var);
-                } else {
-                    set_success = false;
-                }
+    if (!view.is_valid() || !json_array_value.is_array()) {
+        return false;
+    }
+    view.clear();
+    for (const Json& entry : json_array_value) {
+        if (view.is_key_only_type()) {
+            Variant key = ExtractValue(view.get_key_type(), entry, resource_format_loader);
+            if (!key.is_valid() || !view.insert(key).second) {
+                return false;
             }
-        } else  { // a key-only associative view
-            Variant extracted_value = ExtractPrimitiveTypes(view.get_key_type(), json_index_value);
-            if (extracted_value) {
-                view.insert(extracted_value);
-            } else {
-                set_success = false;
+        } else {
+            if (!entry.is_object()) {
+                return false;
+            }
+            // Older writers omitted null reference fields. Other types reject null.
+            const Json null_field = nullptr;
+            const auto key_it = entry.find("key");
+            const auto value_it = entry.find("value");
+            Variant key = ExtractValue(view.get_key_type(), key_it == entry.end() ? null_field : *key_it,
+                                       resource_format_loader);
+            Variant value = ExtractValue(view.get_value_type(), value_it == entry.end() ? null_field : *value_it,
+                                         resource_format_loader);
+            if (!key.is_valid() || !value.is_valid() || !view.insert(key, value).second) {
+                return false;
             }
         }
     }
-    return set_success;
+    return true;
 }
 
 
-bool VariantSerializer::LoadSubResource(Variant& variant, const std::string& id) {
-    if (s_resource_format_loader_) {
-        auto it = s_resource_format_loader_->sub_resources_.find(id);
-        if (it == s_resource_format_loader_->sub_resources_.end()) {
+bool VariantSerializer::LoadSubResource(Variant& variant,
+                                        const std::string& id,
+                                        ResourceFormatLoaderSceneInstance* resource_format_loader) {
+    if (resource_format_loader) {
+        auto it = resource_format_loader->sub_resources_.find(id);
+        if (it == resource_format_loader->sub_resources_.end()) {
             LOG_ERROR("Cannot find sub-resource of id: {}", id);
             return false;
         }
@@ -481,10 +476,12 @@ bool VariantSerializer::LoadSubResource(Variant& variant, const std::string& id)
     return false;
 }
 
-bool VariantSerializer::LoadExtResource(Variant& variant, const std::string& id) {
-    if (s_resource_format_loader_) {
-        auto it = s_resource_format_loader_->ext_resources_.find(id);
-        if (it == s_resource_format_loader_->ext_resources_.end()) {
+bool VariantSerializer::LoadExtResource(Variant& variant,
+                                        const std::string& id,
+                                        ResourceFormatLoaderSceneInstance* resource_format_loader) {
+    if (resource_format_loader) {
+        auto it = resource_format_loader->ext_resources_.find(id);
+        if (it == resource_format_loader->ext_resources_.end()) {
             LOG_ERROR("Cannot find ext-resource of id: {}", id);
             return false;
         }
@@ -494,7 +491,9 @@ bool VariantSerializer::LoadExtResource(Variant& variant, const std::string& id)
     return false;
 }
 
-bool VariantSerializer::LoadResource(Variant& variant, const Json& json) {
+bool VariantSerializer::LoadResource(Variant& variant,
+                                     const Json& json,
+                                     ResourceFormatLoaderSceneInstance* resource_format_loader) {
     if (json.is_string()) {
         auto str = json.get<std::string>();
         auto left_bracket = str.find('(');
@@ -509,9 +508,9 @@ bool VariantSerializer::LoadResource(Variant& variant, const Json& json) {
         auto key_word = str.substr(0, left_bracket);
         auto id = str.substr(left_bracket + 1, right_bracket - left_bracket - 1);
         if (key_word == "SubResource") {
-            return LoadSubResource(variant, id);
+            return LoadSubResource(variant, id, resource_format_loader);
         } else if (key_word == "ExtResource") {
-            return LoadExtResource(variant, id);
+            return LoadExtResource(variant, id, resource_format_loader);
         } else {
             LOG_ERROR("Cannot load Resource of type: {}, from json: {}", variant.get_type().get_name().data(), json.dump(4));
             return false;
@@ -521,17 +520,20 @@ bool VariantSerializer::LoadResource(Variant& variant, const Json& json) {
     return false;
 }
 
-bool VariantSerializer::FromJsonRecursively(Variant& variant, const Json& json) {
+bool VariantSerializer::FromJsonRecursively(Variant& variant,
+                                            const Json& json,
+                                            ResourceFormatLoaderSceneInstance* resource_format_loader) {
     Instance instance(variant);
     auto raw_type = instance.get_type().get_raw_type();
     Instance obj = instance.get_type().get_raw_type().is_wrapper() ? instance.get_wrapped_instance() : instance;
     if (raw_type.is_wrapper() && raw_type.get_wrapper_holder_type() == WrapperHolderType::Ref) {
-        return LoadResource(variant, json);
+        return LoadResource(variant, json, resource_format_loader);
     }
 
+    if (!json.is_object() || !obj.is_valid()) {
+        return false;
+    }
     const auto prop_list = obj.get_derived_type().get_properties();
-
-    bool set_success{true};
 
     for (auto prop : prop_list) {
         if (prop.is_readonly()) {
@@ -552,62 +554,31 @@ bool VariantSerializer::FromJsonRecursively(Variant& variant, const Json& json) 
             }
             const auto& child_json = json[prop_name.data()];
             const auto& prop_type = prop.get_type();
-            if (IsRefWrapper(prop_type)) {
-                if (child_json.is_null()) {
-                    continue;
-                }
-                auto resource = prop.get_value(obj);
-                set_success &= LoadResource(resource, child_json);
-                set_success &= resource.convert(prop_type);
-                set_success &= prop.set_value(obj, resource);
-                continue;
+            Variant value = prop.get_value(obj);
+            // Older writers stored an empty reflected map or set as null.
+            if (child_json.is_null() && prop_type.is_associative_container()) {
+                value.create_associative_view().clear();
+            } else if (!JsonToVariant(value, child_json, resource_format_loader)) {
+                return false;
             }
-            if (child_json.is_array()) {
-                if (prop_type.is_sequential_container()) {
-                    auto value = prop.get_value(obj);
-                    auto view = value.create_sequential_view();
-                    set_success &= WriteArrayRecursively(view, child_json);
-                    set_success &= prop.set_value(obj, value);
-                } else if (prop_type.is_associative_container()) {
-                    auto value = prop.get_value(obj);
-                    auto view = value.create_associative_view();
-                    set_success &= WriteAssociativeViewRecursively(view, child_json);
-                    set_success &= prop.set_value(obj, value);
-                }
-            } else if (child_json.is_object()) {
-                auto var = prop.get_value(obj);
-                set_success &= FromJsonRecursively(var, child_json);
-                set_success &= prop.set_value(obj, var);
-            } else {
-                auto extracted_value = ExtractPrimitiveTypes(prop.get_type(), child_json);
-                if (extracted_value) // REMARK: CONVERSION WORKS ONLY WITH "const type", check whether this is correct or not!
-                    set_success &= prop.set_value(obj, extracted_value);
+            if (!value.convert(prop_type) || !prop.set_value(obj, value)) {
+                return false;
             }
         }
     }
-
-    return set_success;
+    return true;
 }
 
 
 bool VariantSerializer::JsonToVariant(Variant& variant,
                                       const Json& json,
-                                      ResourceFormatLoaderSceneInstance* s_resource_format_loader) {
-    if (json.is_null()) {
-        auto raw_type = variant.get_type().get_raw_type();
-        if (raw_type.is_wrapper() && raw_type.get_wrapper_holder_type() == WrapperHolderType::Ref) {
-            return true;
-        }
-
-        LOG_ERROR("Input json is null");
-        return {};
-    }
+                                      ResourceFormatLoaderSceneInstance* resource_format_loader) {
     if (!variant.is_valid()) {
-        LOG_ERROR("Input type is invalid");
-        return {};
+        return false;
     }
-
-    s_resource_format_loader_ = s_resource_format_loader;
+    if (json.is_null()) {
+        return IsRefWrapper(variant.get_type());
+    }
 
     auto type = variant.get_type();
     if (type.is_enumeration() || type.is_arithmetic() || type == Type::get<std::string>()) {
@@ -617,13 +588,13 @@ bool VariantSerializer::JsonToVariant(Variant& variant,
             return true;
         }
     } else if (type.is_sequential_container()) {
-            auto view = variant.create_sequential_view();
-            return WriteArrayRecursively(view, json);
+        auto view = variant.create_sequential_view();
+        return WriteArrayRecursively(view, json, resource_format_loader);
     } else if (type.is_associative_container()) {
-            auto view = variant.create_associative_view();
-            return WriteAssociativeViewRecursively(view, json);
+        auto view = variant.create_associative_view();
+        return WriteAssociativeViewRecursively(view, json, resource_format_loader);
     } else {
-        return FromJsonRecursively(variant, json);
+        return FromJsonRecursively(variant, json, resource_format_loader);
     }
 
     return false;

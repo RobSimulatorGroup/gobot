@@ -49,7 +49,8 @@ bool ResourceLoader::s_timestamp_on_load = false;
 
 Ref<Resource> ResourceLoader::LoadImpl(const std::string &path,
                                        const std::string &type_hint,
-                                       ResourceFormatLoader::CacheMode cache_mode) {
+                                       ResourceFormatLoader::CacheMode cache_mode,
+                                       ResourceImportFiles* imports) {
     // Try all loaders and pick the first match for the type hint
     bool found = false;
     for(const auto& loader: s_loaders) {
@@ -57,7 +58,9 @@ Ref<Resource> ResourceLoader::LoadImpl(const std::string &path,
             continue;
         }
         found = true;
-        Ref<Resource> res = loader->Load(path, path, cache_mode);
+        auto* importer = dynamic_cast<ResourceFormatImporter*>(loader.Get());
+        Ref<Resource> res = imports && importer ? importer->LoadForImport(path, *imports)
+                                                : loader->Load(path, path, cache_mode);
         if (!res) {
             continue;
         }
@@ -70,6 +73,12 @@ Ref<Resource> ResourceLoader::LoadImpl(const std::string &path,
     ERR_FAIL_COND_V_MSG(!std::filesystem::exists(path), {}, fmt::format("Resource file not found: {}.", path));
     LOG_ERROR("No loader found for resource: {}.", path);
     return {};
+}
+
+Ref<Resource> ResourceLoader::LoadForImport(const std::string& path, const std::string& type_hint,
+                                           ResourceImportFiles& files) {
+    const auto global_path = ProjectSettings::GetInstance()->GlobalizePath(ValidateLocalPath(path));
+    return LoadImpl(global_path, type_hint, ResourceFormatLoader::CacheMode::Ignore, &files);
 }
 
 // TODO(wqq): Add multi-thread loader

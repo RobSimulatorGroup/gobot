@@ -17,11 +17,10 @@
 
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/color.hpp"
-#include "gobot/core/io/resource_loader.hpp"
+#include "robot_import_meshes.hpp"
 #include "gobot/core/registration.hpp"
 #include "gobot/core/string_utils.hpp"
 #include "gobot/log.hpp"
-#include "gobot/rendering/render_server.hpp"
 #include "gobot/scene/collision_shape_3d.hpp"
 #include "gobot/scene/joint_3d.hpp"
 #include "gobot/scene/link_3d.hpp"
@@ -91,7 +90,7 @@ struct JointImportData {
 
 std::string ResolveInputPath(const std::string& path) {
     if (path.starts_with("res://")) {
-        ProjectSettings* settings = ProjectSettings::s_singleton;
+        ProjectSettings* settings = ProjectSettings::HasInstance() ? ProjectSettings::GetInstance() : nullptr;
         return settings != nullptr ? settings->GlobalizePath(path) : path.substr(6);
     }
     return path;
@@ -233,12 +232,6 @@ std::filesystem::path FindPackageRoot(const std::filesystem::path& source_file_p
     return {};
 }
 
-std::string LocalizeImportedAssetPath(const std::filesystem::path& asset_path) {
-    const std::filesystem::path normalized_path = asset_path.lexically_normal();
-    ProjectSettings* settings = ProjectSettings::s_singleton;
-    return settings != nullptr ? settings->LocalizePath(normalized_path.string()) : normalized_path.string();
-}
-
 std::string SanitizeResourcePathPart(std::string value) {
     for (char& c : value) {
         const bool valid = std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.';
@@ -261,15 +254,19 @@ bool IsInsideProject(const std::filesystem::path& path, const ProjectSettings& s
 
 std::string ImportAssetIntoProject(const std::filesystem::path& asset_path,
                                    const std::filesystem::path& source_root,
-                                   const std::string& namespace_hint) {
+                                   const std::string& namespace_hint, ResourceImportFiles* files) {
     const std::filesystem::path normalized_asset_path = asset_path.lexically_normal();
-    ProjectSettings* settings = ProjectSettings::s_singleton;
+    ProjectSettings* settings = ProjectSettings::HasInstance() ? ProjectSettings::GetInstance() : nullptr;
     if (settings == nullptr || settings->GetProjectPath().empty()) {
         return normalized_asset_path.string();
     }
 
     if (IsInsideProject(normalized_asset_path, *settings)) {
         return settings->LocalizePath(normalized_asset_path.string());
+    }
+
+    if (!files) {
+        return normalized_asset_path.string();
     }
 
     if (!std::filesystem::exists(normalized_asset_path)) {
@@ -292,31 +289,12 @@ std::string ImportAssetIntoProject(const std::filesystem::path& asset_path,
     const std::filesystem::path project_asset_path =
             std::filesystem::path(settings->GetProjectPath()) / "assets" / namespace_name / relative_asset_path;
 
-    std::error_code create_error;
-    std::filesystem::create_directories(project_asset_path.parent_path(), create_error);
-    if (create_error) {
-        LOG_ERROR("Failed to create project asset directory '{}': {}.",
-                  project_asset_path.parent_path().string(), create_error.message());
-        return normalized_asset_path.string();
-    }
-
-    std::error_code copy_error;
-    std::filesystem::copy_file(normalized_asset_path,
-                               project_asset_path,
-                               std::filesystem::copy_options::overwrite_existing,
-                               copy_error);
-    if (copy_error) {
-        LOG_ERROR("Failed to copy URDF asset '{}' to '{}': {}.",
-                  normalized_asset_path.string(), project_asset_path.string(), copy_error.message());
-        return normalized_asset_path.string();
-    }
-
     const std::string localized_path = settings->LocalizePath(project_asset_path.string());
-    LOG_INFO("Imported URDF asset '{}' as '{}'.", normalized_asset_path.string(), localized_path);
+    files->Add(localized_path, normalized_asset_path, project_asset_path);
     return localized_path;
 }
 
-std::string ResolvePackageUri(const std::string& filename, const std::string& source_file_path) {
+std::string ResolvePackageUri(const std::string& filename, const std::string& source_file_path, ResourceImportFiles* files) {
     constexpr std::string_view prefix = "package://";
     if (!filename.starts_with(prefix)) {
         return {};
@@ -342,16 +320,16 @@ std::string ResolvePackageUri(const std::string& filename, const std::string& so
         return filename;
     }
 
-    return ImportAssetIntoProject(package_root / relative_asset_path, package_root, package_name);
+    return ImportAssetIntoProject(package_root / relative_asset_path, package_root, package_name, files);
 }
 
-std::string NormalizeImportedAssetPath(const std::string& filename, const std::string& source_file_path) {
+std::string NormalizeImportedAssetPath(const std::string& filename, const std::string& source_file_path, ResourceImportFiles* files) {
     if (filename.empty() || filename.starts_with("model://") || filename.starts_with("res://")) {
         return filename;
     }
 
     if (filename.starts_with("package://")) {
-        return ResolvePackageUri(filename, source_file_path);
+        return ResolvePackageUri(filename, source_file_path, files);
     }
 
     std::filesystem::path mesh_path(filename);
@@ -361,7 +339,7 @@ std::string NormalizeImportedAssetPath(const std::string& filename, const std::s
 
     return ImportAssetIntoProject(mesh_path,
                                   std::filesystem::path(source_file_path).parent_path(),
-                                  std::filesystem::path(source_file_path).stem().string());
+                                  std::filesystem::path(source_file_path).stem().string(), files);
 }
 
 JointType ParseJointType(const std::string& value) {
@@ -389,14 +367,14 @@ void ParseOrigin(const std::string& body, Vector3& origin_xyz, Vector3& origin_r
     origin_rpy = ParseVector3(GetAttribute(origin_attrs, "rpy"));
 }
 
-std::vector<VisualImportData> ParseVisuals(const std::string& link_body, const std::string& source_file_path) {
+std::vector<VisualImportData> ParseVisuals(const std::string& link_body, const std::string& source_file_path, ResourceImportFiles* files) {
     std::vector<VisualImportData> visuals;
     for (const std::string& visual_body : FindTagBodies(link_body, "visual")) {
         VisualImportData visual;
         ParseOrigin(visual_body, visual.origin_xyz, visual.origin_rpy);
 
         const std::string mesh_attrs = FindTagAttributes(visual_body, "mesh");
-        visual.mesh_path = NormalizeImportedAssetPath(GetAttribute(mesh_attrs, "filename"), source_file_path);
+        visual.mesh_path = NormalizeImportedAssetPath(GetAttribute(mesh_attrs, "filename"), source_file_path, files);
         visual.mesh_scale = ParseVector3(GetAttribute(mesh_attrs, "scale"), Vector3::Ones());
         if (!visual.mesh_path.empty()) {
             visuals.push_back(std::move(visual));
@@ -406,7 +384,7 @@ std::vector<VisualImportData> ParseVisuals(const std::string& link_body, const s
     return visuals;
 }
 
-std::vector<CollisionImportData> ParseCollisions(const std::string& link_body, const std::string& source_file_path) {
+std::vector<CollisionImportData> ParseCollisions(const std::string& link_body, const std::string& source_file_path, ResourceImportFiles* files) {
     std::vector<CollisionImportData> collisions;
     for (const std::string& collision_body : FindTagBodies(link_body, "collision")) {
         CollisionImportData collision;
@@ -419,7 +397,7 @@ std::vector<CollisionImportData> ParseCollisions(const std::string& link_body, c
 
         if (!mesh_attrs.empty()) {
             collision.geometry_type = CollisionGeometryType::Mesh;
-            collision.mesh_path = NormalizeImportedAssetPath(GetAttribute(mesh_attrs, "filename"), source_file_path);
+            collision.mesh_path = NormalizeImportedAssetPath(GetAttribute(mesh_attrs, "filename"), source_file_path, files);
             collision.mesh_scale = ParseVector3(GetAttribute(mesh_attrs, "scale"), Vector3::Ones());
         } else if (!box_attrs.empty()) {
             collision.geometry_type = CollisionGeometryType::Box;
@@ -441,7 +419,7 @@ std::vector<CollisionImportData> ParseCollisions(const std::string& link_body, c
     return collisions;
 }
 
-std::vector<LinkImportData> ParseLinks(const std::string& xml, const std::string& source_file_path) {
+std::vector<LinkImportData> ParseLinks(const std::string& xml, const std::string& source_file_path, ResourceImportFiles* files) {
     std::vector<LinkImportData> links;
     const std::regex link_regex(R"(<\s*link\b([^>]*)/\s*>|<\s*link\b([^>]*)>([\s\S]*?)<\s*/\s*link\s*>)",
                                 std::regex::icase);
@@ -476,8 +454,8 @@ std::vector<LinkImportData> ParseLinks(const std::string& xml, const std::string
                     ParseReal(GetAttribute(inertia_attrs, "iyz"))};
         }
 
-        link.visuals = ParseVisuals(body, source_file_path);
-        link.collisions = ParseCollisions(body, source_file_path);
+        link.visuals = ParseVisuals(body, source_file_path, files);
+        link.collisions = ParseCollisions(body, source_file_path, files);
 
         links.push_back(link);
     }
@@ -546,31 +524,6 @@ void AddTransformProperties(SceneState::NodeData& node_data,
     AddProperty(node_data, "scale", scale);
 }
 
-Ref<Mesh> MakeMeshReference(const std::string& mesh_path) {
-    if (mesh_path.empty()) {
-        return {};
-    }
-
-    if (ResourceCache::Has(mesh_path)) {
-        Ref<Mesh> cached_mesh = dynamic_pointer_cast<Mesh>(ResourceCache::GetRef(mesh_path));
-        if (cached_mesh.IsValid()) {
-            return cached_mesh;
-        }
-    }
-
-    if (RenderServer::HasInstance() && ResourceLoader::Exists(mesh_path, "Mesh")) {
-        Ref<Resource> loaded_resource = ResourceLoader::Load(mesh_path, "Mesh", ResourceFormatLoader::CacheMode::Reuse);
-        Ref<Mesh> loaded_mesh = dynamic_pointer_cast<Mesh>(loaded_resource);
-        if (loaded_mesh.IsValid()) {
-            return loaded_mesh;
-        }
-    }
-
-    Ref<Mesh> mesh = MakeRef<Mesh>();
-    mesh->SetPath(mesh_path);
-    return mesh;
-}
-
 SceneState::NodeData MakeRobotNode(const std::string& name, const std::string& source_path) {
     SceneState::NodeData node_data;
     node_data.type = "Robot3D";
@@ -596,7 +549,8 @@ SceneState::NodeData MakeLinkNode(const LinkImportData& link, int parent) {
 SceneState::NodeData MakeVisualNode(const LinkImportData& link,
                                     const VisualImportData& visual,
                                     int visual_index,
-                                    int parent) {
+                                    int parent,
+                                    RobotImportMeshes& meshes) {
     SceneState::NodeData node_data;
     node_data.type = "MeshInstance3D";
     node_data.name = visual_index == 0
@@ -604,7 +558,7 @@ SceneState::NodeData MakeVisualNode(const LinkImportData& link,
                      : link.name + "_visual_" + std::to_string(visual_index + 1);
     node_data.parent = parent;
     AddTransformProperties(node_data, visual.origin_xyz, visual.origin_rpy, visual.mesh_scale);
-    AddProperty(node_data, "mesh", MakeMeshReference(visual.mesh_path));
+    AddProperty(node_data, "mesh", meshes.Get(visual.mesh_path));
     AddProperty(node_data, "surface_color", StableVisualColor(link.name + ":" + std::to_string(visual_index)));
     return node_data;
 }
@@ -612,7 +566,8 @@ SceneState::NodeData MakeVisualNode(const LinkImportData& link,
 SceneState::NodeData MakeCollisionNode(const LinkImportData& link,
                                        const CollisionImportData& collision,
                                        int collision_index,
-                                       int parent) {
+                                       int parent,
+                                       RobotImportMeshes& meshes) {
     SceneState::NodeData node_data;
     node_data.type = "CollisionShape3D";
     node_data.name = collision_index == 0
@@ -628,7 +583,7 @@ SceneState::NodeData MakeCollisionNode(const LinkImportData& link,
 
     if (collision.geometry_type == CollisionGeometryType::Mesh) {
         Ref<ConvexMeshShape3D> shape = MakeRef<ConvexMeshShape3D>();
-        shape->SetMesh(MakeMeshReference(collision.mesh_path));
+        shape->SetMesh(meshes.Get(collision.mesh_path));
         AddProperty(node_data, "shape", dynamic_pointer_cast<Shape3D>(shape));
     } else if (collision.geometry_type == CollisionGeometryType::Box) {
         Ref<BoxShape3D> shape = MakeRef<BoxShape3D>();
@@ -671,12 +626,8 @@ SceneState::NodeData MakeJointNode(const JointImportData& joint, int parent) {
     return node_data;
 }
 
-} // namespace
-
-Ref<Resource> ResourceFormatLoaderURDF::Load(const std::string& path,
-                                             const std::string& original_path,
-                                             CacheMode cache_mode) {
-    (void)cache_mode;
+Ref<Resource> ReadRobot(const std::string& path, const std::string& original_path,
+                        RobotImportMeshes& meshes, ResourceImportFiles* files) {
 
     const std::string input_path = ResolveInputPath(path);
     const std::string xml = ReadTextFile(input_path);
@@ -693,7 +644,7 @@ Ref<Resource> ResourceFormatLoaderURDF::Load(const std::string& path,
         }
     }
 
-    std::vector<LinkImportData> links = ParseLinks(xml, input_path);
+    std::vector<LinkImportData> links = ParseLinks(xml, input_path, files);
     const std::vector<JointImportData> joints = ParseJoints(xml);
     if (links.empty()) {
         LOG_ERROR("URDF file {} contains no links.", path);
@@ -746,10 +697,10 @@ Ref<Resource> ResourceFormatLoaderURDF::Load(const std::string& path,
         emitted_links[link_name] = link_index;
 
         for (std::size_t i = 0; i < link.visuals.size(); ++i) {
-            state->AddNode(MakeVisualNode(link, link.visuals[i], static_cast<int>(i), link_index));
+            state->AddNode(MakeVisualNode(link, link.visuals[i], static_cast<int>(i), link_index, meshes));
         }
         for (std::size_t i = 0; i < link.collisions.size(); ++i) {
-            state->AddNode(MakeCollisionNode(link, link.collisions[i], static_cast<int>(i), link_index));
+            state->AddNode(MakeCollisionNode(link, link.collisions[i], static_cast<int>(i), link_index, meshes));
         }
 
         auto range = joints_by_parent.equal_range(link_name);
@@ -779,6 +730,27 @@ Ref<Resource> ResourceFormatLoaderURDF::Load(const std::string& path,
              path, state->GetNodeCount());
 
     return packed_scene;
+}
+
+} // namespace
+
+Ref<Resource> ResourceFormatLoaderURDF::Load(const std::string& path,
+                                            const std::string& original_path,
+                                            CacheMode cache_mode) {
+    ResourceImportFiles files;
+    auto* pending = cache_mode == CacheMode::Ignore ? nullptr : &files;
+    RobotImportMeshes meshes(cache_mode, pending);
+    auto resource = ReadRobot(path, original_path, meshes, pending);
+    if (!resource.IsValid() || !files.Commit()) {
+        return {};
+    }
+    meshes.Publish();
+    return resource;
+}
+
+Ref<Resource> ResourceFormatLoaderURDF::LoadForImport(const std::string& path, ResourceImportFiles& files) {
+    RobotImportMeshes meshes(CacheMode::Ignore, &files);
+    return ReadRobot(path, path, meshes, &files);
 }
 
 void ResourceFormatLoaderURDF::GetRecognizedExtensionsForType(const std::string& type,

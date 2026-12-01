@@ -338,6 +338,8 @@ TEST(TestResourceFormatMJCF, imports_mesh_geoms_as_visuals) {
 )";
     }
 
+    auto shared_mesh = gobot::MakeRef<gobot::ArrayMesh>();
+    shared_mesh->SetPath(mesh_path.string());
     gobot::Ref<gobot::ResourceFormatLoaderMJCF> loader = gobot::MakeRef<gobot::ResourceFormatLoaderMJCF>();
     gobot::Ref<gobot::Resource> resource = loader->Load(fixture_path.string());
     ASSERT_TRUE(resource.IsValid());
@@ -364,6 +366,23 @@ TEST(TestResourceFormatMJCF, imports_mesh_geoms_as_visuals) {
     EXPECT_FLOAT_EQ(visual->GetSurfaceColor().green(), 0.5f);
     EXPECT_FLOAT_EQ(visual->GetSurfaceColor().blue(), 0.75f);
 
+    ASSERT_EQ(visual->GetMesh().Get(), shared_mesh.Get());
+    auto shared_material = gobot::MakeRef<gobot::PBRMaterial3D>();
+    shared_mesh->SetMaterial(shared_material);
+    auto isolated = gobot::dynamic_pointer_cast<gobot::PackedScene>(
+            loader->Load(fixture_path.string(), {}, gobot::ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(isolated.IsValid());
+    auto* isolated_root = isolated->Instantiate();
+    ASSERT_NE(isolated_root, nullptr);
+    auto* isolated_visual = gobot::Object::PointerCastTo<gobot::MeshInstance3D>(
+            FindNodeByName(isolated_root, "tetrahedron_visual"));
+    ASSERT_NE(isolated_visual, nullptr);
+    ASSERT_TRUE(isolated_visual->GetMesh().IsValid());
+    EXPECT_NE(isolated_visual->GetMesh().Get(), shared_mesh.Get());
+    EXPECT_EQ(isolated_visual->GetMesh()->GetPath(), mesh_path.string());
+    EXPECT_EQ(shared_mesh->GetMaterial().Get(), shared_material.Get());
+    EXPECT_EQ(gobot::ResourceCache::GetRef(mesh_path.string()).Get(), shared_mesh.Get());
+    gobot::Object::Delete(isolated_root);
     gobot::Object::Delete(root_node);
 }
 

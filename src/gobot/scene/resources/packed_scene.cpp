@@ -170,6 +170,12 @@ Ref<SceneState> PackedScene::GetState() const {
     return state_;
 }
 
+void PackedScene::SetState(const Ref<SceneState>& state) {
+    ERR_FAIL_COND(!state.IsValid());
+    state_ = state;
+    MarkChanged();
+}
+
 bool PackedScene::Pack(Node* root) {
     if (root == nullptr) {
         return false;

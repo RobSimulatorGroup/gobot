@@ -175,3 +175,59 @@ TEST_F(TestNode, physics_process_notification_runs_separately_from_process_notif
     ASSERT_EQ(notifications.size(), 2);
     EXPECT_EQ(notifications[1], gobot::NotificationType::Process);
 }
+
+TEST_F(TestNode, get_node_resolves_dot_and_dotdot_and_rejects_missing_intermediate_and_wrong_root) {
+    auto* parent = gobot::Node::New<gobot::Node>();
+    parent->SetName("Parent");
+    auto* first = gobot::Node::New<gobot::Node>();
+    first->SetName("First");
+    auto* sibling = gobot::Node::New<gobot::Node>();
+    sibling->SetName("Sibling");
+
+    gobot::SceneTree::GetInstance()->GetRoot()->AddChild(parent);
+    parent->AddChild(first);
+    parent->AddChild(sibling);
+
+    EXPECT_EQ(first->GetNodeOrNull(gobot::NodePath(".")), first);
+    EXPECT_EQ(first->GetNodeOrNull(gobot::NodePath("..")), parent);
+    EXPECT_EQ(first->GetNodeOrNull(gobot::NodePath("../Sibling")), sibling);
+    EXPECT_EQ(first->GetNodeOrNull(first->GetPathTo(sibling)), sibling);
+    EXPECT_EQ(first->GetNodeOrNull(gobot::NodePath("Missing/../Sibling")), nullptr);
+    EXPECT_EQ(first->GetNodeOrNull(gobot::NodePath("../Missing/../Sibling")), nullptr);
+    EXPECT_EQ(first->GetNodeOrNull(gobot::NodePath("/WrongRoot/Parent/First")), nullptr);
+    EXPECT_EQ(first->GetNodeOrNull(gobot::NodePath("/root/Parent/First")), first);
+}
+
+TEST_F(TestNode, add_child_and_reparent_reject_already_parented_and_cycles) {
+    auto* parent_a = gobot::Node::New<gobot::Node>();
+    parent_a->SetName("ParentA");
+    auto* parent_b = gobot::Node::New<gobot::Node>();
+    parent_b->SetName("ParentB");
+    auto* child = gobot::Node::New<gobot::Node>();
+    child->SetName("Child");
+    auto* grandchild = gobot::Node::New<gobot::Node>();
+    grandchild->SetName("Grandchild");
+
+    gobot::SceneTree::GetInstance()->GetRoot()->AddChild(parent_a);
+    gobot::SceneTree::GetInstance()->GetRoot()->AddChild(parent_b);
+    parent_a->AddChild(child);
+    child->AddChild(grandchild);
+
+    LOG_OFF;
+    // Already-parented node must not be stolen by AddChild.
+    parent_b->AddChild(child);
+    EXPECT_EQ(child->GetParent(), parent_a);
+    EXPECT_EQ(parent_b->GetChildCount(), 0);
+
+    // Ancestor cycle via AddChild or Reparent must be rejected.
+    grandchild->AddChild(parent_a);
+    EXPECT_EQ(parent_a->GetParent(), gobot::SceneTree::GetInstance()->GetRoot());
+
+    parent_a->Reparent(parent_a);
+    EXPECT_EQ(parent_a->GetParent(), gobot::SceneTree::GetInstance()->GetRoot());
+
+    parent_a->Reparent(grandchild);
+    EXPECT_EQ(parent_a->GetParent(), gobot::SceneTree::GetInstance()->GetRoot());
+    EXPECT_EQ(grandchild->GetChildCount(), 0);
+    LOG_ON;
+}

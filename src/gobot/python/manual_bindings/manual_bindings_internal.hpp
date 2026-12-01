@@ -84,6 +84,7 @@ struct PyNodeHandleState {
     std::uint64_t scene_epoch{0};
     std::string name_snapshot;
     PyNodeOwnership ownership{PyNodeOwnership::Borrowed};
+    std::shared_ptr<DetachedNodeOwner> detached_owner;
 };
 
 struct PyNodeHandle {
@@ -100,6 +101,9 @@ struct PyNodeHandle {
         state->scene_epoch = epoch;
         state->name_snapshot = node != nullptr ? node->GetName() : std::string();
         state->ownership = node_ownership;
+        if (node && node_ownership == PyNodeOwnership::DetachedOwned) {
+            state->detached_owner = node->RetainWhileDetached();
+        }
         return state;
     }
 
@@ -118,23 +122,6 @@ struct PyNodeHandle {
                  std::string expected_type_name)
         : state(std::move(handle_state)),
           expected_type(std::move(expected_type_name)) {
-    }
-
-    ~PyNodeHandle() {
-        ReleaseDetached();
-    }
-
-    void ReleaseDetached() {
-        if (!state || state.use_count() != 1 || state->ownership != PyNodeOwnership::DetachedOwned) {
-            return;
-        }
-
-        auto* node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(state->id));
-        if (node != nullptr && node->GetParent() == nullptr) {
-            Object::Delete(node);
-        }
-        state->ownership = PyNodeOwnership::Borrowed;
-        state->id = ObjectID();
     }
 
     Node* TryResolve() const {
@@ -177,6 +164,7 @@ struct PyNodeHandle {
     void TransferToTree() {
         if (state) {
             state->ownership = PyNodeOwnership::TreeOwned;
+            state->detached_owner.reset();
         }
     }
 
@@ -186,6 +174,7 @@ struct PyNodeHandle {
         if (state) {
             state->ownership = PyNodeOwnership::Borrowed;
             state->id = ObjectID();
+            state->detached_owner.reset();
         }
     }
 };

@@ -49,8 +49,6 @@ NodePath::NodePath(const std::string &path) {
     } else {
         if (is_absolute) raw_path.erase(0, 1);
         path_list = Split(raw_path, "/", StringSplitBehavior::SkipEmptyParts);
-        if (path_list.empty())
-            path_list = std::vector<std::string>(raw_path.size(), raw_path);
     }
 
     data_.absolute = is_absolute;
@@ -180,6 +178,7 @@ void NodePath::Simplify() {
             }
         }
     }
+    data_.concatenated_path.clear();
 }
 
 NodePath NodePath::Simplified() const {

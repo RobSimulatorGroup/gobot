@@ -51,6 +51,7 @@ public:
     PackedScene();
 
     Ref<SceneState> GetState() const;
+    void SetState(const Ref<SceneState>& state);
 
     bool Pack(Node* root);
 

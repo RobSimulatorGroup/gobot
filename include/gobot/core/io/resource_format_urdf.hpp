@@ -10,13 +10,14 @@
 
 namespace gobot {
 
-class GOBOT_EXPORT ResourceFormatLoaderURDF : public ResourceFormatLoader {
+class GOBOT_EXPORT ResourceFormatLoaderURDF : public ResourceFormatImporter {
     GOBCLASS(ResourceFormatLoaderURDF, ResourceFormatLoader)
 
 public:
     Ref<Resource> Load(const std::string& path,
                        const std::string& original_path = "",
                        CacheMode cache_mode = CacheMode::Reuse) override;
+    Ref<Resource> LoadForImport(const std::string& path, ResourceImportFiles& files) override;
 
     [[nodiscard]] bool RecognizePath(const std::string& path,
                                      const std::string& type_hint = "") const override;

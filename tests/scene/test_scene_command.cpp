@@ -302,3 +302,315 @@ TEST_F(TestSceneCommand, resource_file_rename_updates_scene_external_resource_pa
     std::filesystem::remove_all(temp_root, error);
     gobot::Object::Delete(project_settings);
 }
+
+TEST_F(TestSceneCommand, dirty_state_survives_branch_truncation_after_undo) {
+    root = gobot::Object::New<gobot::Node3D>();
+    root->SetName("Initial");
+
+    gobot::SceneCommandStack stack;
+    ASSERT_TRUE(stack.Execute(std::make_unique<gobot::RenameNodeCommand>(root->GetInstanceId(), "A")));
+    stack.MarkClean();
+    ASSERT_FALSE(stack.IsDirty());
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(root->GetName(), "Initial");
+    EXPECT_TRUE(stack.IsDirty());
+
+    ASSERT_TRUE(stack.Execute(std::make_unique<gobot::RenameNodeCommand>(root->GetInstanceId(), "B")));
+    EXPECT_EQ(root->GetName(), "B");
+    EXPECT_TRUE(stack.IsDirty());
+}
+
+TEST_F(TestSceneCommand, editing_same_node_after_mark_clean_marks_dirty_and_preserves_saved_undo_state) {
+    root = gobot::Object::New<gobot::Node3D>();
+    root->SetName("Initial");
+
+    gobot::SceneCommandStack stack;
+    ASSERT_TRUE(stack.Execute(std::make_unique<gobot::RenameNodeCommand>(root->GetInstanceId(), "A")));
+    stack.MarkClean();
+    ASSERT_FALSE(stack.IsDirty());
+
+    ASSERT_TRUE(stack.Execute(std::make_unique<gobot::RenameNodeCommand>(root->GetInstanceId(), "B")));
+    EXPECT_EQ(root->GetName(), "B");
+    EXPECT_TRUE(stack.IsDirty());
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(root->GetName(), "A");
+    EXPECT_FALSE(stack.IsDirty());
+}
+
+TEST_F(TestSceneCommand, saving_during_a_transaction_tracks_the_exact_saved_scene) {
+    root = gobot::Object::New<gobot::Node3D>();
+    root->SetName("Initial");
+    gobot::SceneCommandStack stack;
+    auto rename = [&](const char* name) {
+        return stack.Execute(std::make_unique<gobot::RenameNodeCommand>(root->GetInstanceId(), name));
+    };
+
+    ASSERT_TRUE(stack.BeginTransaction("cancel saved edit"));
+    ASSERT_TRUE(rename("Saved"));
+    stack.MarkClean();
+    EXPECT_FALSE(stack.IsDirty());
+    ASSERT_TRUE(stack.CancelTransaction());
+    EXPECT_EQ(root->GetName(), "Initial");
+    EXPECT_TRUE(stack.IsDirty());
+
+    ASSERT_TRUE(stack.BeginTransaction("commit saved edit"));
+    ASSERT_TRUE(rename("Latest"));
+    stack.MarkClean();
+    ASSERT_TRUE(stack.CommitTransaction());
+    EXPECT_FALSE(stack.IsDirty());
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_TRUE(stack.IsDirty());
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_FALSE(stack.IsDirty());
+
+    ASSERT_TRUE(stack.BeginTransaction("edit again after saving"));
+    ASSERT_TRUE(rename("Intermediate"));
+    stack.MarkClean();
+    ASSERT_TRUE(rename("Final"));
+    EXPECT_TRUE(stack.IsDirty());
+    ASSERT_TRUE(stack.CommitTransaction());
+    EXPECT_TRUE(stack.IsDirty());
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(root->GetName(), "Latest");
+    EXPECT_TRUE(stack.IsDirty());
+}
+
+TEST_F(TestSceneCommand, cancelling_a_temporary_reattachment_preserves_the_original_redo) {
+    root = gobot::Object::New<gobot::Node3D>();
+    auto* other_parent = gobot::Object::New<gobot::Node3D>();
+    root->AddChild(other_parent);
+    auto* child = gobot::Object::New<gobot::Node3D>();
+    const auto id = child->GetInstanceId();
+    gobot::SceneCommandStack stack;
+    ASSERT_TRUE(stack.Execute(std::make_unique<gobot::AddChildNodeCommand>(
+            root->GetInstanceId(), id, false)));
+    ASSERT_TRUE(stack.Undo());
+    ASSERT_TRUE(stack.BeginTransaction("test a different parent"));
+    ASSERT_TRUE(stack.Execute(std::make_unique<gobot::AddChildNodeCommand>(
+            other_parent->GetInstanceId(), id, false)));
+    ASSERT_TRUE(stack.CancelTransaction());
+    ASSERT_TRUE(stack.Redo());
+    ASSERT_EQ(gobot::ObjectDB::GetInstance(id), child);
+    EXPECT_EQ(child->GetParent(), root);
+}
+
+TEST_F(TestSceneCommand, cancelling_caller_owned_reattachment_preserves_node_and_detach_history) {
+    using namespace gobot;
+    root = Object::New<Node3D>();
+    auto* other_parent = Object::New<Node>();
+    root->AddChild(other_parent);
+    auto* child = Object::New<Node>();
+    root->AddChild(child);
+    const ObjectID id = child->GetInstanceId();
+    SceneCommandStack stack;
+    ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(root->GetInstanceId(), id, false)));
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        ASSERT_TRUE(stack.BeginTransaction("Try another parent"));
+        ASSERT_TRUE(stack.Execute(std::make_unique<AddChildNodeCommand>(other_parent->GetInstanceId(), id, false)));
+        ASSERT_TRUE(stack.CancelTransaction());
+        ASSERT_EQ(ObjectDB::GetInstance(id), child);
+        EXPECT_EQ(child->GetParent(), nullptr);
+    }
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(child->GetParent(), root);
+    ASSERT_TRUE(stack.Redo());
+    stack.Clear();
+    ASSERT_EQ(ObjectDB::GetInstance(id), child);
+    root->AddChild(child);
+    EXPECT_EQ(child->GetParent(), root);
+}
+
+TEST_F(TestSceneCommand, truncating_a_committed_reattachment_preserves_earlier_detach_and_edits) {
+    using namespace gobot;
+    root = Object::New<Node3D>();
+    root->SetName("Root");
+    auto* other_parent = Object::New<Node>();
+    root->AddChild(other_parent);
+    auto* child = Object::New<Node>();
+    child->SetName("Original");
+    root->AddChild(child);
+    const ObjectID id = child->GetInstanceId();
+    SceneCommandStack stack;
+
+    ASSERT_TRUE(stack.Execute(std::make_unique<RenameNodeCommand>(id, "Edited")));
+    ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(root->GetInstanceId(), id, false)));
+    ASSERT_TRUE(stack.BeginTransaction("Reattach under another parent"));
+    ASSERT_TRUE(stack.Execute(std::make_unique<AddChildNodeCommand>(other_parent->GetInstanceId(), id, false)));
+    ASSERT_TRUE(stack.CommitTransaction());
+    ASSERT_TRUE(stack.Undo());
+
+    ASSERT_TRUE(stack.Execute(std::make_unique<RenameNodeCommand>(root->GetInstanceId(), "Branched")));
+    EXPECT_FALSE(stack.CanRedo());
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(root->GetName(), "Root");
+    ASSERT_TRUE(stack.Undo());
+    ASSERT_EQ(ObjectDB::GetInstance(id), child);
+    EXPECT_EQ(child->GetParent(), root);
+    EXPECT_EQ(child->GetName(), "Edited");
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(child->GetName(), "Original");
+    EXPECT_FALSE(stack.CanUndo());
+}
+
+TEST_F(TestSceneCommand, cancelling_new_node_add_releases_subtree_and_committed_add_is_owned_by_history) {
+    using namespace gobot;
+    root = Object::New<Node3D>();
+    SceneCommandStack stack;
+    auto* created = Object::New<Node>();
+    auto* descendant = Object::New<Node>();
+    created->AddChild(descendant);
+    const ObjectID created_id = created->GetInstanceId();
+    const ObjectID descendant_id = descendant->GetInstanceId();
+    ASSERT_TRUE(stack.BeginTransaction("Create a child"));
+    ASSERT_TRUE(stack.Execute(std::make_unique<AddChildNodeCommand>(root->GetInstanceId(), created_id, false)));
+    ASSERT_TRUE(stack.CancelTransaction());
+    EXPECT_EQ(ObjectDB::GetInstance(created_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(descendant_id), nullptr);
+
+    auto* existing = Object::New<Node>();
+    root->AddChild(existing);
+    const ObjectID existing_id = existing->GetInstanceId();
+    ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(root->GetInstanceId(), existing_id, false)));
+    ASSERT_TRUE(stack.BeginTransaction("Commit a reattachment"));
+    ASSERT_TRUE(stack.Execute(std::make_unique<AddChildNodeCommand>(root->GetInstanceId(), existing_id, false)));
+    ASSERT_TRUE(stack.CommitTransaction());
+    ASSERT_TRUE(stack.Undo());
+    ASSERT_EQ(ObjectDB::GetInstance(existing_id), existing);
+    stack.Clear();
+    EXPECT_EQ(ObjectDB::GetInstance(existing_id), nullptr);
+}
+
+TEST_F(TestSceneCommand, truncating_non_dirtying_command_preserves_clean_boundary_on_next_dirty_edit) {
+    auto* project_settings = gobot::Object::New<gobot::ProjectSettings>();
+    const std::filesystem::path temp_root =
+            std::filesystem::temp_directory_path() / "gobot_non_dirty_clean_boundary_test";
+    std::error_code error;
+    std::filesystem::remove_all(temp_root, error);
+    ASSERT_TRUE(std::filesystem::create_directories(temp_root, error));
+    ASSERT_FALSE(error);
+    ASSERT_TRUE(gobot::ProjectSettings::GetInstance()->SetProjectPath(temp_root.string()));
+
+    const std::filesystem::path old_path = temp_root / "a.py";
+    {
+        std::ofstream output(old_path, std::ios::out | std::ios::trunc);
+        ASSERT_TRUE(output.is_open());
+        output << "x = 1\n";
+    }
+
+    root = gobot::Object::New<gobot::Node3D>();
+    root->SetName("Initial");
+
+    gobot::SceneCommandStack stack;
+    ASSERT_TRUE(stack.Execute(std::make_unique<gobot::RenameNodeCommand>(root->GetInstanceId(), "A")));
+    ASSERT_TRUE(stack.Execute(std::make_unique<gobot::RenameResourceFileCommand>(
+            "res://a.py",
+            "res://b.py")));
+    stack.MarkClean();
+    ASSERT_FALSE(stack.IsDirty());
+
+    // Undo only the non-dirtying resource rename; scene is still equal to the saved state "A".
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_FALSE(stack.IsDirty());
+
+    // Now mutate the scene: truncating the non-dirtying command must not let the new edit collide with clean_index_.
+    ASSERT_TRUE(stack.Execute(std::make_unique<gobot::RenameNodeCommand>(root->GetInstanceId(), "B")));
+    EXPECT_EQ(root->GetName(), "B");
+    EXPECT_TRUE(stack.IsDirty());
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(root->GetName(), "A");
+    EXPECT_FALSE(stack.IsDirty());
+
+    std::filesystem::remove_all(temp_root, error);
+    gobot::Object::Delete(project_settings);
+}
+
+TEST_F(TestSceneCommand, invalid_reparent_and_add_child_fail_without_mutating_parent_or_history) {
+    root = gobot::Object::New<gobot::Node3D>();
+    root->SetName("Root");
+    auto* child = gobot::Object::New<gobot::Node3D>();
+    child->SetName("Child");
+    auto* grandchild = gobot::Object::New<gobot::Node3D>();
+    grandchild->SetName("Grandchild");
+    root->AddChild(child);
+    child->AddChild(grandchild);
+
+    gobot::SceneCommandStack stack;
+    LOG_OFF;
+    EXPECT_FALSE(stack.Execute(std::make_unique<gobot::ReparentNodeCommand>(
+            child->GetInstanceId(),
+            child->GetInstanceId())));
+    EXPECT_FALSE(stack.Execute(std::make_unique<gobot::ReparentNodeCommand>(
+            child->GetInstanceId(),
+            grandchild->GetInstanceId())));
+    EXPECT_FALSE(stack.Execute(std::make_unique<gobot::AddChildNodeCommand>(
+            grandchild->GetInstanceId(),
+            root->GetInstanceId(),
+            false)));
+    LOG_ON;
+
+    EXPECT_EQ(child->GetParent(), root);
+    EXPECT_EQ(grandchild->GetParent(), child);
+    EXPECT_FALSE(stack.CanUndo());
+    EXPECT_FALSE(stack.IsDirty());
+}
+
+TEST_F(TestSceneCommand, detached_add_command_nodes_cleanup_on_truncation_and_cancel_while_detach_command_preserves_caller_ownership) {
+    root = gobot::Object::New<gobot::Node3D>();
+    root->SetName("Root");
+
+    gobot::SceneCommandStack stack;
+
+    // 1) AddChildNodeCommand undone then truncated deletes the detached subtree.
+    auto* added = gobot::Object::New<gobot::Node3D>();
+    added->SetName("Added");
+    const gobot::ObjectID added_id = added->GetInstanceId();
+    ASSERT_TRUE(stack.Execute(std::make_unique<gobot::AddChildNodeCommand>(
+            root->GetInstanceId(),
+            added_id,
+            false)));
+    ASSERT_TRUE(stack.Undo());
+    ASSERT_NE(gobot::ObjectDB::GetInstance(added_id), nullptr);
+    ASSERT_TRUE(stack.Execute(std::make_unique<gobot::RenameNodeCommand>(root->GetInstanceId(), "RootRenamed")));
+    EXPECT_EQ(gobot::ObjectDB::GetInstance(added_id), nullptr);
+
+    // 2) AddPackedSceneChildCommand inside a cancelled transaction cleans up on cancel.
+    auto* template_node = gobot::Object::New<gobot::Node3D>();
+    template_node->SetName("Template");
+    auto packed = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(packed->Pack(template_node));
+    gobot::Object::Delete(template_node);
+
+    ASSERT_TRUE(stack.BeginTransaction("Add and cancel"));
+    auto add_packed_cmd = std::make_unique<gobot::AddPackedSceneChildCommand>(
+            root->GetInstanceId(),
+            packed,
+            false,
+            false);
+    gobot::AddPackedSceneChildCommand* add_packed_ptr = add_packed_cmd.get();
+    ASSERT_TRUE(stack.Execute(std::move(add_packed_cmd)));
+    const gobot::ObjectID packed_child_id = add_packed_ptr->GetChildId();
+    ASSERT_NE(gobot::ObjectDB::GetInstance(packed_child_id), nullptr);
+    ASSERT_TRUE(stack.CancelTransaction());
+    EXPECT_EQ(gobot::ObjectDB::GetInstance(packed_child_id), nullptr);
+
+    // 3) RemoveChildNodeCommand(delete_child = false) keeps node alive after Clear() so caller can reuse/reattach.
+    detached = gobot::Object::New<gobot::Node3D>();
+    detached->SetName("KeepAlive");
+    root->AddChild(detached);
+    const gobot::ObjectID detached_id = detached->GetInstanceId();
+    ASSERT_TRUE(stack.Execute(std::make_unique<gobot::RemoveChildNodeCommand>(
+            root->GetInstanceId(),
+            detached_id,
+            false)));
+    stack.Clear();
+    ASSERT_NE(gobot::ObjectDB::GetInstance(detached_id), nullptr);
+    EXPECT_EQ(detached->GetParent(), nullptr);
+    // Re-attaching the caller-owned node still works cleanly.
+    root->AddChild(detached);
+    EXPECT_EQ(detached->GetParent(), root);
+    detached = nullptr;
+}
