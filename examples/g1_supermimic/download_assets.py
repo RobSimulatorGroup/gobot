@@ -270,7 +270,14 @@ def ensure_assets(
 def main(argv: list[str] | None = None) -> int:
     if os.environ.get("GOBOT_PROJECT_HOOK") == "1":
         project_dir = Path(os.environ.get("GOBOT_PROJECT_DIR", str(HERE)))
-        ensure_assets(project_dir)
+        expected_sha = _resolve_expected_sha256(None)
+        if is_installed(project_dir, expected_sha256=expected_sha):
+            return 0
+        managed_upgrade = (
+            (project_dir / DIGEST_FILENAME).is_file()
+            or (project_dir / "assets/supermimic/world_physics_audit.json").is_file()
+        )
+        ensure_assets(project_dir, sha256=expected_sha, force=managed_upgrade)
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(

@@ -211,6 +211,18 @@ def test_supermimic_project_load_hook_installs_in_place_without_touching_project
     monkeypatch.setenv("GOBOT_G1_SUPERMIMIC_ASSETS_URL", "")
     assert supermimic_dl.main([]) == 0
 
+    # Upgrading to a newer release digest automatically replaces managed assets in-place.
+    files_v2 = _supermimic_fixture_files(b"solid v2\nendsolid v2\n")
+    archive_v2 = tmp_path / "sm_v2.zip"
+    digest_v2 = _make_zip(archive_v2, files_v2)
+    assert digest_v2 != digest
+    monkeypatch.setenv("GOBOT_G1_SUPERMIMIC_ASSETS_URL", archive_v2.as_uri())
+    monkeypatch.setenv("GOBOT_G1_SUPERMIMIC_ASSETS_SHA256", digest_v2)
+    assert supermimic_dl.main([]) == 0
+    assert supermimic_dl.is_installed(project, expected_sha256=digest_v2)
+    assert (project / "assets/supermimic/assets/pelvis.STL").read_bytes() == b"solid v2\nendsolid v2\n"
+    assert (project / "sentinel.py").read_text(encoding="utf-8") == "# keep me\n"
+
 
 def test_real_release_archives_if_present(tmp_path):
     sm_zip = ROOT / "dist/example-assets/g1-supermimic-assets.zip"
