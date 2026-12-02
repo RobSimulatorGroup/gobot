@@ -18,6 +18,7 @@
 #include <gobot/scene/resources/array_mesh.hpp>
 #include <gobot/scene/resources/box_shape_3d.hpp>
 #include <gobot/scene/resources/convex_mesh_shape_3d.hpp>
+#include <gobot/scene/resources/joint_actuator_config.hpp>
 #include <gobot/scene/resources/mesh.hpp>
 #include <gobot/scene/resources/physics_material_3d.hpp>
 #include <gobot/scene/resources/sensor_noise_model.hpp>
@@ -2306,6 +2307,648 @@ TEST(TestPhysicsServer, mujoco_heightfield_raycast_uses_visible_heights_not_pale
     ASSERT_TRUE(hit.hit);
     EXPECT_NEAR(hit.point.z(), 0.1, 1.0e-5);
     EXPECT_NE(hit.terrain_name.find("hfield"), std::string::npos);
+
+    gobot::Object::Delete(root);
+#endif
+}
+
+TEST(TestPhysicsServer, mujoco_free_fall_first_step_velocity_matches_analytic_single_and_batch) {
+#ifdef GOBOT_HAS_MUJOCO
+    auto* robot = gobot::Object::New<gobot::Robot3D>();
+    robot->SetName("freefall_bot");
+
+    auto* floating = gobot::Object::New<gobot::Joint3D>();
+    floating->SetName("floating_base_joint");
+    floating->SetJointType(gobot::JointType::Floating);
+    floating->SetChildLink("base");
+    robot->AddChild(floating);
+
+    auto* base = gobot::Object::New<gobot::Link3D>();
+    base->SetName("base");
+    base->SetPosition({0.0, 0.0, 2.0});
+    base->SetMass(1.0);
+    base->SetInertiaDiagonal({0.02, 0.02, 0.02});
+    floating->AddChild(base);
+
+    auto* arm_joint = gobot::Object::New<gobot::Joint3D>();
+    arm_joint->SetName("arm_fixed");
+    arm_joint->SetJointType(gobot::JointType::Fixed);
+    arm_joint->SetParentLink("base");
+    arm_joint->SetChildLink("arm");
+    base->AddChild(arm_joint);
+
+    auto* arm = gobot::Object::New<gobot::Link3D>();
+    arm->SetName("arm");
+    arm->SetPosition({0.5, 0.0, 0.0});
+    arm->SetMass(1.0);
+    arm->SetInertiaDiagonal({0.02, 0.02, 0.02});
+    arm_joint->AddChild(arm);
+
+    constexpr gobot::RealType dt = 0.01;
+    constexpr gobot::RealType gravity_z = -9.81;
+    const gobot::RealType expected_vz = gravity_z * dt;
+
+    gobot::PhysicsWorldSettings settings;
+    settings.gravity = {0.0, 0.0, gravity_z};
+    settings.fixed_time_step = dt;
+
+    gobot::PhysicsServer physics_server;
+    gobot::Ref<gobot::PhysicsWorld> single_world =
+            physics_server.CreateWorld(gobot::PhysicsBackendType::MuJoCoCpu, settings);
+    gobot::Ref<gobot::PhysicsWorld> batch_world =
+            physics_server.CreateWorld(gobot::PhysicsBackendType::MuJoCoCpu, settings);
+    ASSERT_TRUE(BuildWorldFromScene(single_world, robot)) << single_world->GetLastError();
+    ASSERT_TRUE(BuildWorldFromScene(batch_world, robot)) << batch_world->GetLastError();
+    ASSERT_TRUE(batch_world->ConfigureEnvironmentBatch(1)) << batch_world->GetLastError();
+
+    const gobot::PhysicsStepResult step_result = single_world->Step(dt);
+    ASSERT_TRUE(step_result.completed) << step_result.error;
+    const auto& single_links = single_world->GetSceneState().robots[0].links;
+    ASSERT_EQ(single_links.size(), 2);
+    EXPECT_NEAR(single_links[0].linear_velocity.z(), expected_vz, 1.0e-4);
+    EXPECT_NEAR(single_links[1].linear_velocity.z(), expected_vz, 1.0e-4);
+
+    // kinematic_readback = false reads pre-integration cvel (expected 0 on first step).
+    gobot::PhysicsRobotBatchStepRequest request;
+    request.robot_name = "freefall_bot";
+    request.base_link = "base";
+    request.link_names = {"base", "arm"};
+    request.ticks = 1;
+    request.worker_count = 1;
+    request.kinematic_readback = false;
+    gobot::PhysicsRobotBatchStepResult no_refresh_arrays;
+    ASSERT_TRUE(batch_world->StepRobotBatch(request, no_refresh_arrays)) << batch_world->GetLastError();
+    ASSERT_EQ(no_refresh_arrays.base_linear_velocity.size(), 3);
+    ASSERT_EQ(no_refresh_arrays.link_linear_velocity.size(), 6);
+    EXPECT_NEAR(no_refresh_arrays.base_linear_velocity[2], 0.0, 1.0e-6);
+    EXPECT_NEAR(no_refresh_arrays.link_linear_velocity[5], 0.0, 1.0e-6);
+
+    // kinematic_readback = true refreshes kinematics and matches analytic and single-env.
+    ASSERT_TRUE(batch_world->ResetEnvironment(0)) << batch_world->GetLastError();
+    request.kinematic_readback = true;
+    gobot::PhysicsRobotBatchStepResult refreshed_arrays;
+    ASSERT_TRUE(batch_world->StepRobotBatch(request, refreshed_arrays)) << batch_world->GetLastError();
+    ASSERT_EQ(refreshed_arrays.base_linear_velocity.size(), 3);
+    ASSERT_EQ(refreshed_arrays.link_linear_velocity.size(), 6);
+    EXPECT_NEAR(refreshed_arrays.base_linear_velocity[2], expected_vz, 1.0e-4);
+    EXPECT_NEAR(refreshed_arrays.link_linear_velocity[2], expected_vz, 1.0e-4);
+    EXPECT_NEAR(refreshed_arrays.link_linear_velocity[5], expected_vz, 1.0e-4);
+    EXPECT_NEAR(single_links[0].linear_velocity.z(), refreshed_arrays.link_linear_velocity[2], 1.0e-6);
+    EXPECT_NEAR(single_links[1].linear_velocity.z(), refreshed_arrays.link_linear_velocity[5], 1.0e-6);
+
+    request.joint_names = {"floating_base_joint"};
+    request.target_positions = {1.0};
+    EXPECT_FALSE(batch_world->StepRobotBatch(request, refreshed_arrays));
+    EXPECT_NE(batch_world->GetLastError().find("scalar position control"), std::string::npos);
+
+    gobot::Object::Delete(robot);
+#endif
+}
+
+TEST(TestPhysicsServer, mujoco_rotating_offset_link_velocity_matches_analytic_single_and_batch) {
+#ifdef GOBOT_HAS_MUJOCO
+    auto* robot = gobot::Object::New<gobot::Robot3D>();
+    robot->SetName("rot_bot");
+
+    auto* floating = gobot::Object::New<gobot::Joint3D>();
+    floating->SetName("floating_base_joint");
+    floating->SetJointType(gobot::JointType::Floating);
+    floating->SetChildLink("base");
+    robot->AddChild(floating);
+
+    auto* base = gobot::Object::New<gobot::Link3D>();
+    base->SetName("base");
+    base->SetPosition({0.0, 0.0, 1.0});
+    base->SetMass(1.0);
+    base->SetInertiaDiagonal({0.05, 0.05, 0.05});
+    floating->AddChild(base);
+
+    auto* arm_joint = gobot::Object::New<gobot::Joint3D>();
+    arm_joint->SetName("arm_fixed");
+    arm_joint->SetJointType(gobot::JointType::Fixed);
+    arm_joint->SetParentLink("base");
+    arm_joint->SetChildLink("arm");
+    base->AddChild(arm_joint);
+
+    auto* arm = gobot::Object::New<gobot::Link3D>();
+    arm->SetName("arm");
+    arm->SetPosition({0.5, 0.0, 0.0});
+    arm->SetMass(2.0);
+    arm->SetInertiaDiagonal({0.05, 0.05, 0.05});
+    arm_joint->AddChild(arm);
+
+    constexpr gobot::RealType dt = 0.002;
+    gobot::PhysicsWorldSettings settings;
+    settings.gravity = gobot::Vector3::Zero();
+    settings.fixed_time_step = dt;
+
+    gobot::PhysicsServer physics_server;
+    gobot::Ref<gobot::PhysicsWorld> single_world =
+            physics_server.CreateWorld(gobot::PhysicsBackendType::MuJoCoCpu, settings);
+    gobot::Ref<gobot::PhysicsWorld> batch_world =
+            physics_server.CreateWorld(gobot::PhysicsBackendType::MuJoCoCpu, settings);
+    ASSERT_TRUE(BuildWorldFromScene(single_world, robot)) << single_world->GetLastError();
+    ASSERT_TRUE(BuildWorldFromScene(batch_world, robot)) << batch_world->GetLastError();
+    ASSERT_TRUE(batch_world->ConfigureEnvironmentBatch(1)) << batch_world->GetLastError();
+
+    const gobot::Vector3 init_pos{0.0, 0.0, 1.0};
+    const gobot::Vector3 init_lin{0.2, -0.1, 0.05};
+    const gobot::Vector3 init_ang{0.0, 0.0, 2.5};
+    ASSERT_TRUE(single_world->ResetLinkState(
+            "rot_bot", "base", init_pos, gobot::Quaternion::Identity(), init_lin, init_ang));
+    ASSERT_TRUE(batch_world->ResetEnvironmentLinkState(
+            0, "rot_bot", "base", init_pos, gobot::Quaternion::Identity(), init_lin, init_ang));
+
+    ASSERT_TRUE(single_world->Step(dt).completed);
+
+    gobot::PhysicsRobotBatchStepRequest request;
+    request.robot_name = "rot_bot";
+    request.base_link = "base";
+    request.link_names = {"base", "arm"};
+    request.ticks = 1;
+    request.worker_count = 1;
+    request.kinematic_readback = true;
+    gobot::PhysicsRobotBatchStepResult arrays;
+    ASSERT_TRUE(batch_world->StepRobotBatch(request, arrays)) << batch_world->GetLastError();
+
+    const auto& links = single_world->GetSceneState().robots[0].links;
+    ASSERT_EQ(links.size(), 2);
+    const gobot::Vector3 base_pos = links[0].global_transform.translation();
+    const gobot::Vector3 arm_pos = links[1].global_transform.translation();
+    const gobot::Vector3 omega = links[0].angular_velocity;
+    const gobot::Vector3 analytic_arm_vel = links[0].linear_velocity + omega.cross(arm_pos - base_pos);
+
+    EXPECT_TRUE(links[1].linear_velocity.isApprox(analytic_arm_vel, 1.0e-4))
+            << "single arm vel=" << links[1].linear_velocity.transpose()
+            << " analytic=" << analytic_arm_vel.transpose();
+
+    const gobot::Vector3 batch_base_vel{arrays.link_linear_velocity[0],
+                                        arrays.link_linear_velocity[1],
+                                        arrays.link_linear_velocity[2]};
+    const gobot::Vector3 batch_arm_vel{arrays.link_linear_velocity[3],
+                                       arrays.link_linear_velocity[4],
+                                       arrays.link_linear_velocity[5]};
+    EXPECT_TRUE(links[0].linear_velocity.isApprox(batch_base_vel, 1.0e-5))
+            << "single base vel=" << links[0].linear_velocity.transpose()
+            << " batch base vel=" << batch_base_vel.transpose();
+    EXPECT_TRUE(links[1].linear_velocity.isApprox(batch_arm_vel, 1.0e-5))
+            << "single arm vel=" << links[1].linear_velocity.transpose()
+            << " batch arm vel=" << batch_arm_vel.transpose();
+
+    gobot::Object::Delete(robot);
+#endif
+}
+
+TEST(TestPhysicsServer, mujoco_spring_external_force_damping_uses_subtree_com_reference) {
+#ifdef GOBOT_HAS_MUJOCO
+    auto* robot = gobot::Object::New<gobot::Robot3D>();
+    robot->SetName("spring_ref_bot");
+
+    auto* floating = gobot::Object::New<gobot::Joint3D>();
+    floating->SetName("floating_base_joint");
+    floating->SetJointType(gobot::JointType::Floating);
+    floating->SetChildLink("base");
+    robot->AddChild(floating);
+
+    auto* base = gobot::Object::New<gobot::Link3D>();
+    base->SetName("base");
+    base->SetPosition({0.0, 0.0, 1.0});
+    base->SetMass(1.0);
+    base->SetInertiaDiagonal({0.05, 0.05, 0.05});
+    floating->AddChild(base);
+
+    auto* arm_joint = gobot::Object::New<gobot::Joint3D>();
+    arm_joint->SetName("arm_fixed");
+    arm_joint->SetJointType(gobot::JointType::Fixed);
+    arm_joint->SetParentLink("base");
+    arm_joint->SetChildLink("arm");
+    base->AddChild(arm_joint);
+
+    auto* arm = gobot::Object::New<gobot::Link3D>();
+    arm->SetName("arm");
+    arm->SetPosition({0.8, 0.0, 0.0});
+    arm->SetMass(3.0);
+    arm->SetInertiaDiagonal({0.05, 0.05, 0.05});
+    arm_joint->AddChild(arm);
+
+    constexpr gobot::RealType dt = 0.01;
+    gobot::PhysicsWorldSettings settings;
+    settings.gravity = gobot::Vector3::Zero();
+    settings.fixed_time_step = dt;
+
+    gobot::PhysicsServer physics_server;
+    gobot::Ref<gobot::PhysicsWorld> world =
+            physics_server.CreateWorld(gobot::PhysicsBackendType::MuJoCoCpu, settings);
+    ASSERT_TRUE(BuildWorldFromScene(world, robot)) << world->GetLastError();
+
+    // Rotate rigidly about the base origin: base origin has zero linear velocity,
+    // while subtree_com at (+0.6, 0, 1.0) moves with velocity (0, 1.2, 0).
+    ASSERT_TRUE(world->ResetLinkState(
+            "spring_ref_bot",
+            "base",
+            {0.0, 0.0, 1.0},
+            gobot::Quaternion::Identity(),
+            gobot::Vector3::Zero(),
+            {0.0, 0.0, 2.0}));
+
+    // Spring attached at base origin with target equal to base origin:
+    // true displacement is 0 and true attachment-point velocity is 0, so wrench must be 0.
+    ASSERT_TRUE(world->SetLinkSpringForce(
+            "spring_ref_bot",
+            "base",
+            gobot::Vector3::Zero(),
+            {0.0, 0.0, 1.0},
+            gobot::Vector3::Zero()));
+
+    ASSERT_TRUE(world->Step(dt).completed);
+    const auto& links = world->GetSceneState().robots[0].links;
+    ASSERT_EQ(links.size(), 2);
+    // Without spurious damping torque, omega_z stays 2.0 rad/s.
+    EXPECT_NEAR(links[0].angular_velocity.z(), 2.0, 1.0e-3);
+    // Without spurious damping force, system COM velocity stays (0, 1.2, 0).
+    const gobot::Vector3 com_velocity =
+            (1.0 * links[0].linear_velocity + 3.0 * links[1].linear_velocity) / 4.0;
+    EXPECT_NEAR(com_velocity.y(), 1.2, 1.0e-3);
+
+    gobot::Object::Delete(robot);
+#endif
+}
+
+TEST(TestPhysicsServer, mujoco_actuator_parity_velocity_envelope_motor_only_and_custom_affine) {
+#ifdef GOBOT_HAS_MUJOCO
+    constexpr gobot::RealType dt = 0.01;
+    constexpr std::uint64_t ticks = 5;
+
+    auto make_single_hinge_robot = [](const std::string& name,
+                                      gobot::JointDriveMode drive_mode,
+                                      gobot::RealType stiffness,
+                                      gobot::RealType damping,
+                                      gobot::RealType motor_vel_limit,
+                                      bool custom_affine) {
+        auto* robot = gobot::Object::New<gobot::Robot3D>();
+        robot->SetName(name);
+
+        auto* base = gobot::Object::New<gobot::Link3D>();
+        base->SetName("base");
+        base->SetMass(1.0);
+        base->SetInertiaDiagonal({0.05, 0.05, 0.05});
+        robot->AddChild(base);
+
+        auto* joint = gobot::Object::New<gobot::Joint3D>();
+        joint->SetName("hinge");
+        joint->SetJointType(gobot::JointType::Revolute);
+        joint->SetParentLink("base");
+        joint->SetChildLink("pendulum");
+        joint->SetAxis({0.0, 1.0, 0.0});
+        joint->SetEffortLimit(100.0);
+        joint->SetDriveMode(drive_mode);
+        joint->SetDriveStiffness(stiffness);
+        joint->SetDriveDamping(damping);
+        if (motor_vel_limit > 0.0) {
+            auto config = gobot::MakeRef<gobot::JointActuatorConfig>();
+            config->SetMotorVelocityLimit(motor_vel_limit);
+            joint->SetActuatorConfig(config);
+        }
+        if (custom_affine) {
+            joint->SetAffineActuatorEnabled(true);
+            joint->SetAffineActuatorControlGain(15.0);
+            joint->SetAffineActuatorForceOffset(4.0);
+            joint->SetAffineActuatorPositionGain(-10.0);
+            joint->SetAffineActuatorVelocityGain(-1.0);
+        }
+        base->AddChild(joint);
+
+        auto* pendulum = gobot::Object::New<gobot::Link3D>();
+        pendulum->SetName("pendulum");
+        pendulum->SetPosition({0.4, 0.0, 0.0});
+        pendulum->SetMass(1.0);
+        pendulum->SetInertiaDiagonal({0.05, 0.05, 0.05});
+        joint->AddChild(pendulum);
+        return robot;
+    };
+
+    gobot::PhysicsWorldSettings settings;
+    settings.gravity = gobot::Vector3::Zero();
+    settings.fixed_time_step = dt;
+    settings.default_joint_gains.position_stiffness = 30.0;
+    settings.default_joint_gains.velocity_damping = 3.0;
+    gobot::PhysicsServer physics_server;
+
+    // (a) Velocity-envelope position servo: runtime gain scaling must actually apply,
+    // match between single-env and StepRobotBatch over multiple ticks, and restore on Reset.
+    {
+        auto* env_robot = make_single_hinge_robot(
+                "vel_env_bot", gobot::JointDriveMode::Position, 20.0, 2.0, 4.0, false);
+        auto* baseline_robot = make_single_hinge_robot(
+                "vel_base_bot", gobot::JointDriveMode::Position, 20.0, 2.0, 0.0, false);
+
+        auto single_world = physics_server.CreateWorld(gobot::PhysicsBackendType::MuJoCoCpu, settings);
+        auto batch_world = physics_server.CreateWorld(gobot::PhysicsBackendType::MuJoCoCpu, settings);
+        auto baseline_world = physics_server.CreateWorld(gobot::PhysicsBackendType::MuJoCoCpu, settings);
+        ASSERT_TRUE(BuildWorldFromScene(single_world, env_robot)) << single_world->GetLastError();
+        ASSERT_TRUE(BuildWorldFromScene(batch_world, env_robot)) << batch_world->GetLastError();
+        ASSERT_TRUE(BuildWorldFromScene(baseline_world, baseline_robot)) << baseline_world->GetLastError();
+        ASSERT_TRUE(batch_world->ConfigureEnvironmentBatch(1)) << batch_world->GetLastError();
+
+        ASSERT_TRUE(single_world->ResetJointState("vel_env_bot", "hinge", 0.0, 2.0));
+        ASSERT_TRUE(batch_world->ResetEnvironmentJointState(0, "vel_env_bot", "hinge", 0.0, 2.0));
+        ASSERT_TRUE(baseline_world->ResetJointState("vel_base_bot", "hinge", 0.0, 2.0));
+
+        ASSERT_TRUE(single_world->SetJointControl(
+                "vel_env_bot", "hinge", gobot::PhysicsJointControlMode::Position, 0.8));
+        ASSERT_TRUE(baseline_world->SetJointControl(
+                "vel_base_bot", "hinge", gobot::PhysicsJointControlMode::Position, 0.8));
+
+        for (std::uint64_t t = 0; t < ticks; ++t) {
+            ASSERT_TRUE(single_world->Step(dt).completed);
+            ASSERT_TRUE(baseline_world->Step(dt).completed);
+        }
+
+        gobot::PhysicsRobotBatchStepRequest request;
+        request.robot_name = "vel_env_bot";
+        request.base_link = "base";
+        request.joint_names = {"hinge"};
+        request.target_positions = {0.8};
+        request.ticks = ticks;
+        request.worker_count = 1;
+        request.kinematic_readback = true;
+        gobot::PhysicsRobotBatchStepResult arrays;
+        ASSERT_TRUE(batch_world->StepRobotBatch(request, arrays)) << batch_world->GetLastError();
+
+        const auto& single_joint = single_world->GetSceneState().robots[0].joints[0];
+        const auto& baseline_joint = baseline_world->GetSceneState().robots[0].joints[0];
+        EXPECT_LT(std::abs(single_joint.effort), std::abs(baseline_joint.effort) - 0.5);
+        EXPECT_NEAR(single_joint.position, arrays.joint_position[0], 1.0e-4);
+        EXPECT_NEAR(single_joint.velocity, arrays.joint_velocity[0], 1.0e-4);
+        EXPECT_NEAR(single_joint.effort, arrays.joint_effort[0], 1.0e-3);
+
+        // Reset must restore baseline gains (at zero velocity, scale = 1.0 matches baseline).
+        single_world->Reset();
+        baseline_world->Reset();
+        ASSERT_TRUE(single_world->SetJointControl(
+                "vel_env_bot", "hinge", gobot::PhysicsJointControlMode::Position, 0.8));
+        ASSERT_TRUE(baseline_world->SetJointControl(
+                "vel_base_bot", "hinge", gobot::PhysicsJointControlMode::Position, 0.8));
+        ASSERT_TRUE(single_world->Step(dt).completed);
+        ASSERT_TRUE(baseline_world->Step(dt).completed);
+        EXPECT_NEAR(single_world->GetSceneState().robots[0].joints[0].effort,
+                    baseline_world->GetSceneState().robots[0].joints[0].effort,
+                    1.0e-4);
+
+        // Returning to zero speed must restore full strength without resetting the model.
+        request.ticks = 1;
+        ASSERT_TRUE(batch_world->ResetEnvironmentJointState(0, "vel_env_bot", "hinge", 0.0, 2.0));
+        ASSERT_TRUE(batch_world->StepRobotBatch(request, arrays));
+        ASSERT_TRUE(batch_world->ResetEnvironmentJointState(0, "vel_env_bot", "hinge", 0.0, 0.0));
+        ASSERT_TRUE(batch_world->StepRobotBatch(request, arrays));
+        EXPECT_NEAR(arrays.joint_effort[0], 20.0 * 0.8, 1.0e-4);
+
+        gobot::Object::Delete(env_robot);
+        gobot::Object::Delete(baseline_robot);
+    }
+
+    // (b) Motor-only joint under Position targets: batch must compute PD feedback torque
+    // each tick rather than forwarding target_positions straight into motor.ctrl.
+    {
+        auto* motor_robot = make_single_hinge_robot(
+                "motor_only_bot", gobot::JointDriveMode::Motor, 0.0, 0.0, 0.0, false);
+
+        auto single_world = physics_server.CreateWorld(gobot::PhysicsBackendType::MuJoCoCpu, settings);
+        auto batch_world = physics_server.CreateWorld(gobot::PhysicsBackendType::MuJoCoCpu, settings);
+        ASSERT_TRUE(BuildWorldFromScene(single_world, motor_robot)) << single_world->GetLastError();
+        ASSERT_TRUE(BuildWorldFromScene(batch_world, motor_robot)) << batch_world->GetLastError();
+        ASSERT_TRUE(batch_world->ConfigureEnvironmentBatch(1)) << batch_world->GetLastError();
+
+        ASSERT_TRUE(single_world->SetJointControl(
+                "motor_only_bot", "hinge", gobot::PhysicsJointControlMode::Position, 0.5));
+        for (std::uint64_t t = 0; t < ticks; ++t) {
+            ASSERT_TRUE(single_world->Step(dt).completed);
+        }
+
+        gobot::PhysicsRobotBatchStepRequest request;
+        request.robot_name = "motor_only_bot";
+        request.base_link = "base";
+        request.joint_names = {"hinge"};
+        request.target_positions = {0.5};
+        request.ticks = ticks;
+        request.worker_count = 1;
+        request.kinematic_readback = true;
+        gobot::PhysicsRobotBatchStepResult arrays;
+        ASSERT_TRUE(batch_world->StepRobotBatch(request, arrays)) << batch_world->GetLastError();
+
+        const auto& single_joint = single_world->GetSceneState().robots[0].joints[0];
+        EXPECT_GT(single_joint.effort, 5.0);
+        EXPECT_NEAR(single_joint.position, arrays.joint_position[0], 1.0e-4);
+        EXPECT_NEAR(single_joint.velocity, arrays.joint_velocity[0], 1.0e-4);
+        EXPECT_NEAR(single_joint.effort, arrays.joint_effort[0], 1.0e-3);
+
+        gobot::Object::Delete(motor_robot);
+    }
+
+    // Reading state between ticks must preserve command delay and default damping.
+    {
+        auto* robot = make_single_hinge_robot(
+                "delayed", gobot::JointDriveMode::Position, 20.0, 0.0, 0.0, false);
+        auto config = gobot::MakeRef<gobot::JointActuatorConfig>();
+        config->SetCommandDelaySteps(1);
+        auto* joint = gobot::Object::PointerCastTo<gobot::Joint3D>(robot->GetChild(0)->GetChild(0));
+        ASSERT_NE(joint, nullptr);
+        joint->SetActuatorConfig(config);
+        auto single = physics_server.CreateWorld(gobot::PhysicsBackendType::MuJoCoCpu, settings);
+        auto batch = physics_server.CreateWorld(gobot::PhysicsBackendType::MuJoCoCpu, settings);
+        ASSERT_TRUE(BuildWorldFromScene(single, robot));
+        ASSERT_TRUE(BuildWorldFromScene(batch, robot));
+        ASSERT_TRUE(batch->ConfigureEnvironmentBatch(1));
+        ASSERT_TRUE(single->ResetJointState("delayed", "hinge", 0.0, 1.0));
+        ASSERT_TRUE(batch->ResetEnvironmentJointState(0, "delayed", "hinge", 0.0, 1.0));
+        ASSERT_TRUE(single->SetJointControl("delayed", "hinge", gobot::PhysicsJointControlMode::Position, 0.5));
+
+        gobot::PhysicsRobotBatchStepRequest request;
+        request.robot_name = "delayed";
+        request.base_link = "base";
+        request.joint_names = {"hinge"};
+        request.target_positions = {0.5};
+        request.kinematic_readback = true;
+        gobot::PhysicsRobotBatchStepResult arrays;
+        for (int step = 0; step < 4; ++step) {
+            request.ticks = 0;
+            ASSERT_TRUE(batch->StepRobotBatch(request, arrays));
+            ASSERT_TRUE(batch->StepRobotBatch(request, arrays));
+            request.ticks = 1;
+            ASSERT_TRUE(batch->StepRobotBatch(request, arrays));
+            ASSERT_TRUE(single->Step(dt).completed);
+            const auto& state = single->GetSceneState().robots[0].joints[0];
+            EXPECT_NEAR(arrays.joint_velocity[0], state.velocity, 1e-5);
+            EXPECT_NEAR(arrays.joint_effort[0], state.effort, 1e-4);
+        }
+        gobot::Object::Delete(robot);
+    }
+
+    // (c) Custom FIXED + AFFINE actuator (gain[0]=15, bias={4, -10, -1}) must preserve its force law.
+    {
+        auto* affine_robot = make_single_hinge_robot(
+                "custom_affine_bot", gobot::JointDriveMode::Passive, 0.0, 0.0, 0.0, true);
+
+        auto world = physics_server.CreateWorld(gobot::PhysicsBackendType::MuJoCoCpu, settings);
+        ASSERT_TRUE(BuildWorldFromScene(world, affine_robot)) << world->GetLastError();
+        ASSERT_TRUE(world->ResetJointState("custom_affine_bot", "hinge", 0.2, 0.0));
+        ASSERT_TRUE(world->SetJointControl(
+                "custom_affine_bot", "hinge", gobot::PhysicsJointControlMode::Position, 0.5));
+        ASSERT_TRUE(world->Step(dt).completed);
+        // Expected force = gain[0]*ctrl + bias[0] + bias[1]*q + bias[2]*v
+        //                = 15 * 0.5 + 4 + (-10) * 0.2 + 0 = 9.5 Nm.
+        EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].effort, 9.5, 1.0e-3);
+
+        gobot::Object::Delete(affine_robot);
+    }
+#endif
+}
+
+TEST(TestPhysicsServer, tilted_scaled_heightfield_raycast_and_mujoco_sensor_parity) {
+#ifdef GOBOT_HAS_MUJOCO
+    auto* root = gobot::Object::New<gobot::Node3D>();
+    root->SetName("root");
+
+    auto* terrain = gobot::Object::New<gobot::Terrain3D>();
+    terrain->SetName("tilted_terrain");
+    terrain->SetPosition({1.0, -0.5, 0.3});
+    terrain->SetEulerDegree({20.0, -15.0, 25.0});
+    terrain->SetScale({1.8, 1.4, 1.2});
+
+    gobot::TerrainHeightField heightfield;
+    heightfield.size = {4.0, 4.0};
+    heightfield.rows = 3;
+    heightfield.cols = 3;
+    heightfield.heights.assign(9, 0.5);
+    heightfield.z_offset = 0.2;
+    terrain->AddHeightField(heightfield);
+    root->AddChild(terrain);
+
+    const gobot::Affine3 terrain_transform = terrain->GetTransform();
+    const gobot::Vector3 plane_point = terrain_transform * gobot::Vector3(0.0, 0.0, 0.7);
+    gobot::Vector3 analytic_normal =
+            (terrain_transform.linear().inverse().transpose() * gobot::Vector3::UnitZ()).normalized();
+    if (analytic_normal.z() < 0.0) {
+        analytic_normal = -analytic_normal;
+    }
+    const gobot::RealType query_x = 1.1;
+    const gobot::RealType query_y = -0.4;
+    const gobot::RealType analytic_z =
+            plane_point.z() -
+            (analytic_normal.x() * (query_x - plane_point.x()) +
+             analytic_normal.y() * (query_y - plane_point.y())) /
+                    analytic_normal.z();
+
+    auto* robot = gobot::Object::New<gobot::Robot3D>();
+    robot->SetName("sensor_bot");
+    auto* base = gobot::Object::New<gobot::Link3D>();
+    base->SetName("base");
+    base->SetPosition({query_x, query_y, static_cast<gobot::RealType>(analytic_z + 1.5)});
+    base->SetMass(1.0);
+    base->SetInertiaDiagonal({0.02, 0.02, 0.02});
+
+    auto* ray_sensor = gobot::Object::New<gobot::RayCastSensor3D>();
+    ray_sensor->SetName("down_ray");
+    ray_sensor->SetRayDirection({0.0, 0.0, -1.0});
+    ray_sensor->SetMaxDistance(6.0);
+    base->AddChild(ray_sensor);
+    robot->AddChild(base);
+    root->AddChild(robot);
+
+    gobot::PhysicsWorldSettings settings;
+    settings.gravity = gobot::Vector3::Zero();
+    settings.fixed_time_step = 0.01;
+    gobot::PhysicsServer physics_server;
+
+    auto null_world = physics_server.CreateWorld(gobot::PhysicsBackendType::Null, settings);
+    auto mj_world = physics_server.CreateWorld(gobot::PhysicsBackendType::MuJoCoCpu, settings);
+    ASSERT_TRUE(BuildWorldFromScene(null_world, root)) << null_world->GetLastError();
+    ASSERT_TRUE(BuildWorldFromScene(mj_world, root)) << mj_world->GetLastError();
+    ASSERT_TRUE(mj_world->ConfigureEnvironmentBatch(1)) << mj_world->GetLastError();
+
+    const gobot::PhysicsRaycastQuery low_ray{
+            {query_x, query_y, static_cast<gobot::RealType>(analytic_z + 1.5)},
+            {0.0, 0.0, -1.0},
+            6.0};
+    const gobot::PhysicsRaycastQuery high_ray{
+            {query_x, query_y, static_cast<gobot::RealType>(analytic_z + 4.0)},
+            {0.0, 0.0, -1.0},
+            8.0};
+
+    // Fallback heightfield raycast (Null world) must hit the exact same point and normal from both heights.
+    const gobot::PhysicsRaycastHit null_low = null_world->RaycastTerrain(low_ray);
+    const gobot::PhysicsRaycastHit null_high = null_world->RaycastTerrain(high_ray);
+    ASSERT_TRUE(null_low.hit);
+    ASSERT_TRUE(null_high.hit);
+    EXPECT_NEAR(null_low.point.x(), query_x, 1.0e-4);
+    EXPECT_NEAR(null_low.point.y(), query_y, 1.0e-4);
+    EXPECT_NEAR(null_low.point.z(), analytic_z, 1.0e-4);
+    EXPECT_TRUE(null_low.point.isApprox(null_high.point, 1.0e-4))
+            << "low=" << null_low.point.transpose() << " high=" << null_high.point.transpose();
+    EXPECT_TRUE(null_low.normal.isApprox(analytic_normal, 1.0e-4))
+            << "got=" << null_low.normal.transpose() << " expected=" << analytic_normal.transpose();
+    EXPECT_TRUE(null_high.normal.isApprox(analytic_normal, 1.0e-4));
+
+    // Native MuJoCo raycast must also match the exact same point and normal from both heights.
+    const gobot::PhysicsRaycastHit mj_low = mj_world->RaycastTerrain(low_ray);
+    const gobot::PhysicsRaycastHit mj_high = mj_world->RaycastTerrain(high_ray);
+    ASSERT_TRUE(mj_low.hit);
+    ASSERT_TRUE(mj_high.hit);
+    EXPECT_NEAR(mj_low.point.z(), analytic_z, 1.0e-3);
+    EXPECT_TRUE(mj_low.point.isApprox(mj_high.point, 1.0e-4));
+    EXPECT_TRUE(mj_low.normal.isApprox(analytic_normal, 1.0e-3))
+            << "mj normal=" << mj_low.normal.transpose() << " expected=" << analytic_normal.transpose();
+
+    // Single-env sensor (fallback) vs batch sensor (native MuJoCo mj_ray) must agree.
+    ASSERT_TRUE(mj_world->Step(0.01).completed);
+    const auto& single_sensor = mj_world->GetSceneState().robots[0].sensors[0];
+    ASSERT_EQ(single_sensor.hits.size(), 1);
+    ASSERT_TRUE(single_sensor.hits[0].hit);
+
+    gobot::PhysicsRobotBatchStepRequest request;
+    request.robot_name = "sensor_bot";
+    request.base_link = "base";
+    request.sensor_names = {"down_ray"};
+    request.ticks = 0;
+    request.worker_count = 1;
+    request.kinematic_readback = true;
+    gobot::PhysicsRobotBatchStepResult arrays;
+    ASSERT_TRUE(mj_world->StepRobotBatch(request, arrays)) << mj_world->GetLastError();
+    ASSERT_EQ(arrays.sensor_hit.size(), 1);
+    ASSERT_EQ(arrays.sensor_hit[0], 1);
+    const gobot::Vector3 batch_hit_point{arrays.sensor_hit_point[0],
+                                         arrays.sensor_hit_point[1],
+                                         arrays.sensor_hit_point[2]};
+    const gobot::Vector3 batch_hit_normal{arrays.sensor_hit_normal[0],
+                                          arrays.sensor_hit_normal[1],
+                                          arrays.sensor_hit_normal[2]};
+    EXPECT_TRUE(single_sensor.hits[0].point.isApprox(batch_hit_point, 1.0e-3))
+            << "single=" << single_sensor.hits[0].point.transpose()
+            << " batch=" << batch_hit_point.transpose();
+    EXPECT_TRUE(single_sensor.hits[0].normal.isApprox(batch_hit_normal, 1.0e-3))
+            << "single=" << single_sensor.hits[0].normal.transpose()
+            << " batch=" << batch_hit_normal.transpose();
+
+    // A non-coplanar cell distinguishes the two possible tessellations.
+    terrain->ClearTerrain();
+    terrain->SetTransform(gobot::Affine3::Identity());
+    heightfield.size = {2.0, 2.0};
+    heightfield.rows = heightfield.cols = 2;
+    heightfield.heights = {1.0, 0.0, 0.0, 0.0};
+    heightfield.z_offset = 0.0;
+    terrain->AddHeightField(heightfield);
+    base->SetPosition({0.1, 0.0, 2.0});
+    ASSERT_TRUE(BuildWorldFromScene(mj_world, root));
+    ASSERT_TRUE(mj_world->ConfigureEnvironmentBatch(1));
+    ASSERT_TRUE(mj_world->Step(0.01).completed);
+    const auto& hit = mj_world->GetSceneState().robots[0].sensors[0].hits.at(0);
+    ASSERT_TRUE(hit.hit);
+    ASSERT_TRUE(mj_world->StepRobotBatch(request, arrays));
+    ASSERT_EQ(arrays.sensor_hit[0], 1);
+    EXPECT_NEAR(hit.point.z(), 0.0, 1e-5);
+    EXPECT_NEAR(arrays.sensor_hit_point[2], hit.point.z(), 1e-5);
+    EXPECT_TRUE(hit.normal.isApprox(gobot::Vector3::UnitZ(), 1e-5));
+    EXPECT_NEAR(arrays.sensor_hit_normal[2], hit.normal.z(), 1e-5);
 
     gobot::Object::Delete(root);
 #endif

@@ -224,16 +224,26 @@ void SetBoxXYBounds(PhysicsTerrainBoxSnapshot* box) {
 void SetHeightFieldXYBounds(PhysicsTerrainHeightFieldSnapshot* heightfield) {
     const RealType half_x = heightfield->size.x() * 0.5;
     const RealType half_y = heightfield->size.y() * 0.5;
+    RealType z_min = heightfield->z_offset;
+    RealType z_max = heightfield->z_offset;
+    if (!heightfield->heights.empty()) {
+        const auto [min_it, max_it] =
+                std::minmax_element(heightfield->heights.begin(), heightfield->heights.end());
+        z_min = *min_it + heightfield->z_offset;
+        z_max = *max_it + heightfield->z_offset;
+    }
     bool initialized = false;
     for (int x_sign : {-1, 1}) {
         for (int y_sign : {-1, 1}) {
-            ExpandXYBounds(heightfield->global_transform *
-                                   Vector3(static_cast<RealType>(x_sign) * half_x,
-                                           static_cast<RealType>(y_sign) * half_y,
-                                           0.0),
-                           &heightfield->xy_min,
-                           &heightfield->xy_max,
-                           &initialized);
+            for (RealType z_value : {z_min, z_max}) {
+                ExpandXYBounds(heightfield->global_transform *
+                                       Vector3(static_cast<RealType>(x_sign) * half_x,
+                                               static_cast<RealType>(y_sign) * half_y,
+                                               z_value),
+                               &heightfield->xy_min,
+                               &heightfield->xy_max,
+                               &initialized);
+            }
         }
     }
     heightfield->has_xy_bounds = initialized;

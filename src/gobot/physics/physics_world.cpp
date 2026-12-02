@@ -337,8 +337,199 @@ std::optional<InternalTerrainRaycastHit> RaycastTerrainBox(const PhysicsTerrainB
     return hit;
 }
 
-std::optional<RealType> QueryTerrainHeightFieldHeight(const PhysicsTerrainHeightFieldSnapshot& heightfield,
-                                                      const Vector3& world_position) {
+struct LocalHeightFieldHit {
+    RealType t{0.0};
+    Vector3 local_point{Vector3::Zero()};
+    Vector3 local_normal{Vector3::UnitZ()};
+};
+
+std::optional<LocalHeightFieldHit> IntersectRayWithHeightFieldTriangle(
+        const Vector3& origin,
+        const Vector3& direction,
+        RealType max_t,
+        const Vector3& a,
+        const Vector3& b,
+        const Vector3& c) {
+    const Vector3 edge1 = b - a;
+    const Vector3 edge2 = c - a;
+    const Vector3 pvec = direction.cross(edge2);
+    const RealType det = edge1.dot(pvec);
+    if (std::abs(det) <= CMP_EPSILON2) {
+        return std::nullopt;
+    }
+
+    const RealType inv_det = 1.0 / det;
+    const Vector3 tvec = origin - a;
+    const RealType u = tvec.dot(pvec) * inv_det;
+    if (u < -1.0e-5 || u > 1.0 + 1.0e-5) {
+        return std::nullopt;
+    }
+
+    const Vector3 qvec = tvec.cross(edge1);
+    const RealType v = direction.dot(qvec) * inv_det;
+    if (v < -1.0e-5 || u + v > 1.0 + 1.0e-5) {
+        return std::nullopt;
+    }
+
+    const RealType t = edge2.dot(qvec) * inv_det;
+    if (t < -1.0e-5 || t > max_t + 1.0e-5) {
+        return std::nullopt;
+    }
+
+    Vector3 normal = edge1.cross(edge2);
+    if (normal.squaredNorm() <= CMP_EPSILON2) {
+        normal = Vector3::UnitZ();
+    } else {
+        normal.normalize();
+        if (normal.z() < 0.0) {
+            normal = -normal;
+        }
+    }
+
+    LocalHeightFieldHit hit;
+    hit.t = std::clamp(t, RealType{0.0}, max_t);
+    hit.local_point = origin + direction * hit.t;
+    hit.local_normal = normal;
+    return hit;
+}
+
+std::optional<InternalTerrainRaycastHit> IntersectWorldRayWithHeightField(
+        const PhysicsTerrainHeightFieldSnapshot& heightfield,
+        const std::string& terrain_name,
+        const Vector3& world_origin,
+        const Vector3& world_direction,
+        RealType max_distance) {
+    if (heightfield.rows < 2 ||
+        heightfield.cols < 2 ||
+        heightfield.size.x() <= CMP_EPSILON ||
+        heightfield.size.y() <= CMP_EPSILON ||
+        heightfield.heights.size() < static_cast<std::size_t>(heightfield.rows * heightfield.cols)) {
+        return std::nullopt;
+    }
+    if (world_direction.squaredNorm() <= CMP_EPSILON2 || max_distance <= 0.0) {
+        return std::nullopt;
+    }
+
+    const Vector3 unit_world_dir = world_direction.normalized();
+    const Matrix3 linear = heightfield.global_transform.linear();
+    if (std::abs(linear.determinant()) <= CMP_EPSILON2) {
+        return std::nullopt;
+    }
+
+    const Affine3 inverse = heightfield.global_transform.inverse();
+    const Vector3 local_origin = inverse * world_origin;
+    const Vector3 local_direction = inverse.linear() * unit_world_dir;
+
+    const RealType half_x = heightfield.size.x() * 0.5;
+    const RealType half_y = heightfield.size.y() * 0.5;
+    const auto [min_it, max_it] =
+            std::minmax_element(heightfield.heights.begin(),
+                                heightfield.heights.begin() +
+                                        static_cast<std::ptrdiff_t>(heightfield.rows * heightfield.cols));
+    const RealType z_min = *min_it + heightfield.z_offset - 1.0e-4;
+    const RealType z_max = *max_it + heightfield.z_offset + 1.0e-4;
+
+    const RealType pad = static_cast<RealType>(1.0e-4);
+    const Vector3 box_min{-half_x - pad, -half_y - pad, z_min};
+    const Vector3 box_max{half_x + pad, half_y + pad, z_max};
+    RealType t_enter = 0.0;
+    RealType t_exit = max_distance;
+    for (int axis = 0; axis < 3; ++axis) {
+        if (std::abs(local_direction[axis]) <= CMP_EPSILON) {
+            if (local_origin[axis] < box_min[axis] || local_origin[axis] > box_max[axis]) {
+                return std::nullopt;
+            }
+            continue;
+        }
+        RealType t0 = (box_min[axis] - local_origin[axis]) / local_direction[axis];
+        RealType t1 = (box_max[axis] - local_origin[axis]) / local_direction[axis];
+        if (t0 > t1) {
+            std::swap(t0, t1);
+        }
+        t_enter = std::max(t_enter, t0);
+        t_exit = std::min(t_exit, t1);
+        if (t_enter > t_exit) {
+            return std::nullopt;
+        }
+    }
+
+    const Vector3 p_enter = local_origin + local_direction * t_enter;
+    const Vector3 p_exit = local_origin + local_direction * t_exit;
+    const RealType x_lo = std::min(p_enter.x(), p_exit.x());
+    const RealType x_hi = std::max(p_enter.x(), p_exit.x());
+    const RealType y_lo = std::min(p_enter.y(), p_exit.y());
+    const RealType y_hi = std::max(p_enter.y(), p_exit.y());
+
+    const RealType cell_x = heightfield.size.x() / static_cast<RealType>(heightfield.cols - 1);
+    const RealType cell_y = heightfield.size.y() / static_cast<RealType>(heightfield.rows - 1);
+    const int c_min = std::clamp(
+            static_cast<int>(std::floor((x_lo + half_x) / cell_x)) - 1, 0, heightfield.cols - 2);
+    const int c_max = std::clamp(
+            static_cast<int>(std::ceil((x_hi + half_x) / cell_x)), 0, heightfield.cols - 2);
+    const int r_min = std::clamp(
+            static_cast<int>(std::floor((half_y - y_hi) / cell_y)) - 1, 0, heightfield.rows - 2);
+    const int r_max = std::clamp(
+            static_cast<int>(std::ceil((half_y - y_lo) / cell_y)), 0, heightfield.rows - 2);
+
+    auto vertex_at = [&](int row, int col) {
+        const std::size_t index = static_cast<std::size_t>(row * heightfield.cols + col);
+        const RealType x = -half_x + static_cast<RealType>(col) * cell_x;
+        const RealType y = half_y - static_cast<RealType>(row) * cell_y;
+        const RealType z = heightfield.z_offset + heightfield.heights[index];
+        return Vector3{x, y, z};
+    };
+
+    std::optional<LocalHeightFieldHit> best;
+    for (int row = r_min; row <= r_max; ++row) {
+        for (int col = c_min; col <= c_max; ++col) {
+            const Vector3 v00 = vertex_at(row, col);
+            const Vector3 v10 = vertex_at(row, col + 1);
+            const Vector3 v01 = vertex_at(row + 1, col);
+            const Vector3 v11 = vertex_at(row + 1, col + 1);
+
+            const RealType search_limit = best.has_value() ? best->t : max_distance;
+            if (const auto hit1 = IntersectRayWithHeightFieldTriangle(
+                        local_origin, local_direction, search_limit, v00, v01, v10)) {
+                if (!best.has_value() || hit1->t < best->t) {
+                    best = hit1;
+                }
+            }
+            const RealType search_limit2 = best.has_value() ? best->t : max_distance;
+            if (const auto hit2 = IntersectRayWithHeightFieldTriangle(
+                        local_origin, local_direction, search_limit2, v01, v11, v10)) {
+                if (!best.has_value() || hit2->t < best->t) {
+                    best = hit2;
+                }
+            }
+        }
+    }
+
+    if (!best.has_value()) {
+        return std::nullopt;
+    }
+
+    Vector3 world_normal = inverse.linear().transpose() * best->local_normal;
+    if (world_normal.squaredNorm() <= CMP_EPSILON2) {
+        world_normal = Vector3::UnitZ();
+    } else {
+        world_normal.normalize();
+        if (world_normal.z() < 0.0) {
+            world_normal = -world_normal;
+        }
+    }
+
+    InternalTerrainRaycastHit result;
+    result.hit = true;
+    result.point = heightfield.global_transform * best->local_point;
+    result.normal = world_normal;
+    result.distance = best->t;
+    result.terrain_name = &terrain_name;
+    return result;
+}
+
+std::optional<InternalTerrainRaycastHit> QueryTerrainHeightFieldVerticalSurface(
+        const PhysicsTerrainHeightFieldSnapshot& heightfield,
+        const Vector3& world_position) {
     if (heightfield.has_xy_bounds && !PointInXYBounds(world_position, heightfield.xy_min, heightfield.xy_max)) {
         return std::nullopt;
     }
@@ -350,95 +541,57 @@ std::optional<RealType> QueryTerrainHeightFieldHeight(const PhysicsTerrainHeight
         return std::nullopt;
     }
 
-    const Vector3 center = heightfield.global_transform.translation();
-    const Vector3 local = world_position - center;
     const RealType half_x = heightfield.size.x() * 0.5;
     const RealType half_y = heightfield.size.y() * 0.5;
-    if (std::abs(local.x()) > half_x + CMP_EPSILON || std::abs(local.y()) > half_y + CMP_EPSILON) {
-        return std::nullopt;
+    const auto [min_it, max_it] =
+            std::minmax_element(heightfield.heights.begin(),
+                                heightfield.heights.begin() +
+                                        static_cast<std::ptrdiff_t>(heightfield.rows * heightfield.cols));
+    const RealType local_z_min = *min_it + heightfield.z_offset;
+    const RealType local_z_max = *max_it + heightfield.z_offset;
+
+    RealType world_z_min = std::numeric_limits<RealType>::infinity();
+    RealType world_z_max = -std::numeric_limits<RealType>::infinity();
+    for (int x_sign : {-1, 1}) {
+        for (int y_sign : {-1, 1}) {
+            for (RealType z_val : {local_z_min, local_z_max}) {
+                const Vector3 corner = heightfield.global_transform *
+                                       Vector3(static_cast<RealType>(x_sign) * half_x,
+                                               static_cast<RealType>(y_sign) * half_y,
+                                               z_val);
+                world_z_min = std::min(world_z_min, corner.z());
+                world_z_max = std::max(world_z_max, corner.z());
+            }
+        }
     }
 
-    const RealType u = (local.x() / heightfield.size.x() + 0.5) * static_cast<RealType>(heightfield.cols - 1);
-    const RealType v = (-local.y() / heightfield.size.y() + 0.5) * static_cast<RealType>(heightfield.rows - 1);
-    const int c0 = std::clamp(static_cast<int>(std::floor(u)), 0, heightfield.cols - 1);
-    const int r0 = std::clamp(static_cast<int>(std::floor(v)), 0, heightfield.rows - 1);
-    const int c1 = std::min(c0 + 1, heightfield.cols - 1);
-    const int r1 = std::min(r0 + 1, heightfield.rows - 1);
-    const RealType fu = u - static_cast<RealType>(c0);
-    const RealType fv = v - static_cast<RealType>(r0);
+    static const std::string kEmptyName;
+    const RealType ray_top = world_z_max + 1.0;
+    const RealType ray_span = (world_z_max - world_z_min) + 2.0;
+    return IntersectWorldRayWithHeightField(
+            heightfield,
+            kEmptyName,
+            Vector3(world_position.x(), world_position.y(), ray_top),
+            Vector3(0.0, 0.0, -1.0),
+            ray_span);
+}
 
-    auto height_at = [&heightfield](int row, int col) {
-        const std::size_t index = static_cast<std::size_t>(row * heightfield.cols + col);
-        return heightfield.heights[index];
-    };
-
-    const RealType h00 = height_at(r0, c0);
-    const RealType h10 = height_at(r0, c1);
-    const RealType h01 = height_at(r1, c0);
-    const RealType h11 = height_at(r1, c1);
-    const RealType h0 = h00 * (1.0 - fu) + h10 * fu;
-    const RealType h1 = h01 * (1.0 - fu) + h11 * fu;
-    const RealType local_height = heightfield.z_offset + h0 * (1.0 - fv) + h1 * fv;
-    return center.z() + local_height;
+std::optional<RealType> QueryTerrainHeightFieldHeight(const PhysicsTerrainHeightFieldSnapshot& heightfield,
+                                                      const Vector3& world_position) {
+    const auto hit = QueryTerrainHeightFieldVerticalSurface(heightfield, world_position);
+    if (!hit.has_value()) {
+        return std::nullopt;
+    }
+    return hit->point.z();
 }
 
 std::optional<Vector3> QueryTerrainHeightFieldNormal(const PhysicsTerrainHeightFieldSnapshot& heightfield,
                                                      const Vector3& world_position) {
-    if (heightfield.has_xy_bounds && !PointInXYBounds(world_position, heightfield.xy_min, heightfield.xy_max)) {
+    const auto hit = QueryTerrainHeightFieldVerticalSurface(heightfield, world_position);
+    if (!hit.has_value()) {
         return std::nullopt;
     }
-    if (heightfield.rows < 2 ||
-        heightfield.cols < 2 ||
-        heightfield.size.x() <= CMP_EPSILON ||
-        heightfield.size.y() <= CMP_EPSILON ||
-        heightfield.heights.size() < static_cast<std::size_t>(heightfield.rows * heightfield.cols)) {
-        return std::nullopt;
-    }
-
-    const Vector3 center = heightfield.global_transform.translation();
-    const Vector3 local = world_position - center;
-    const RealType half_x = heightfield.size.x() * 0.5;
-    const RealType half_y = heightfield.size.y() * 0.5;
-    if (std::abs(local.x()) > half_x + CMP_EPSILON || std::abs(local.y()) > half_y + CMP_EPSILON) {
-        return std::nullopt;
-    }
-
-    const RealType cell_x = heightfield.size.x() / static_cast<RealType>(heightfield.cols - 1);
-    const RealType cell_y = heightfield.size.y() / static_cast<RealType>(heightfield.rows - 1);
-    const RealType u = (local.x() / heightfield.size.x() + 0.5) * static_cast<RealType>(heightfield.cols - 1);
-    const RealType v = (-local.y() / heightfield.size.y() + 0.5) * static_cast<RealType>(heightfield.rows - 1);
-    const int col = std::clamp(static_cast<int>(std::round(u)), 0, heightfield.cols - 1);
-    const int row = std::clamp(static_cast<int>(std::round(v)), 0, heightfield.rows - 1);
-    const int col_minus = std::max(col - 1, 0);
-    const int col_plus = std::min(col + 1, heightfield.cols - 1);
-    const int row_minus = std::max(row - 1, 0);
-    const int row_plus = std::min(row + 1, heightfield.rows - 1);
-
-    auto height_at = [&heightfield](int sample_row, int sample_col) {
-        const std::size_t index = static_cast<std::size_t>(sample_row * heightfield.cols + sample_col);
-        return heightfield.heights[index] + heightfield.z_offset;
-    };
-
-    const RealType dx = std::max<RealType>(cell_x * static_cast<RealType>(col_plus - col_minus), CMP_EPSILON);
-    const RealType dy = std::max<RealType>(cell_y * static_cast<RealType>(row_plus - row_minus), CMP_EPSILON);
-    const RealType dh_dx = (height_at(row, col_plus) - height_at(row, col_minus)) / dx;
-    const RealType dh_dy = (height_at(row_minus, col) - height_at(row_plus, col)) / dy;
-
-    Vector3 local_normal{-dh_dx, -dh_dy, 1.0};
-    if (local_normal.squaredNorm() <= CMP_EPSILON2) {
-        local_normal = Vector3::UnitZ();
-    } else {
-        local_normal.normalize();
-    }
-    Vector3 world_normal = heightfield.global_transform.linear() * local_normal;
-    if (world_normal.squaredNorm() <= CMP_EPSILON2) {
-        return Vector3::UnitZ();
-    }
-    world_normal.normalize();
-    if (world_normal.z() < 0.0) {
-        world_normal = -world_normal;
-    }
-    return world_normal;
+    return hit->normal;
 }
 
 bool IsVerticalTerrainHeightRay(const PhysicsRaycastQuery& query) {
@@ -447,93 +600,16 @@ bool IsVerticalTerrainHeightRay(const PhysicsRaycastQuery& query) {
            std::abs(query.direction.z()) > CMP_EPSILON;
 }
 
-std::optional<InternalTerrainRaycastHit> RaycastTerrainHeightFieldVertical(
-        const PhysicsTerrainHeightFieldSnapshot& heightfield,
-        const std::string& terrain_name,
-        const PhysicsRaycastQuery& query) {
-    const std::optional<RealType> height = QueryTerrainHeightFieldHeight(heightfield, query.origin);
-    if (!height.has_value()) {
-        return std::nullopt;
-    }
-
-    const RealType distance = (height.value() - query.origin.z()) / query.direction.z();
-    if (distance < 0.0 || distance > query.max_distance) {
-        return std::nullopt;
-    }
-
-    InternalTerrainRaycastHit hit;
-    hit.hit = true;
-    hit.point = Vector3(query.origin.x(), query.origin.y(), height.value());
-    hit.normal = QueryTerrainHeightFieldNormal(heightfield, hit.point).value_or(Vector3::UnitZ());
-    hit.distance = distance;
-    hit.terrain_name = &terrain_name;
-    return hit;
-}
-
 std::optional<InternalTerrainRaycastHit> RaycastTerrainHeightField(const PhysicsTerrainHeightFieldSnapshot& heightfield,
                                                                    const std::string& terrain_name,
                                                                    const PhysicsRaycastQuery& query) {
-    const RealType direction_z = query.direction.z();
-    if (std::abs(direction_z) <= CMP_EPSILON) {
+    if (IsVerticalTerrainHeightRay(query) &&
+        heightfield.has_xy_bounds &&
+        !PointInXYBounds(query.origin, heightfield.xy_min, heightfield.xy_max)) {
         return std::nullopt;
     }
-    if (IsVerticalTerrainHeightRay(query)) {
-        return RaycastTerrainHeightFieldVertical(heightfield, terrain_name, query);
-    }
-
-    std::optional<InternalTerrainRaycastHit> best;
-    constexpr int kStepCount = 64;
-    RealType previous_t = 0.0;
-    Vector3 previous_point = query.origin;
-    std::optional<RealType> previous_height = QueryTerrainHeightFieldHeight(heightfield, previous_point);
-    RealType previous_delta = previous_height.has_value()
-                                      ? previous_point.z() - previous_height.value()
-                                      : std::numeric_limits<RealType>::quiet_NaN();
-
-    for (int step = 1; step <= kStepCount; ++step) {
-        const RealType t = query.max_distance * static_cast<RealType>(step) / static_cast<RealType>(kStepCount);
-        const Vector3 point = query.origin + query.direction * t;
-        const std::optional<RealType> height = QueryTerrainHeightFieldHeight(heightfield, point);
-        if (!height.has_value()) {
-            previous_t = t;
-            previous_point = point;
-            previous_height = std::nullopt;
-            previous_delta = std::numeric_limits<RealType>::quiet_NaN();
-            continue;
-        }
-
-        const RealType delta = point.z() - height.value();
-        if (std::abs(delta) <= CMP_EPSILON ||
-            (previous_height.has_value() && std::isfinite(previous_delta) &&
-             ((previous_delta > 0.0 && delta <= 0.0) || (previous_delta < 0.0 && delta >= 0.0)))) {
-            RealType hit_t = t;
-            if (previous_height.has_value() && std::abs(previous_delta - delta) > CMP_EPSILON) {
-                const RealType alpha = std::clamp(previous_delta / (previous_delta - delta), RealType{0.0}, RealType{1.0});
-                hit_t = previous_t + (t - previous_t) * alpha;
-            }
-            const Vector3 hit_point = query.origin + query.direction * hit_t;
-            const std::optional<RealType> hit_height = QueryTerrainHeightFieldHeight(heightfield, hit_point);
-            if (!hit_height.has_value()) {
-                continue;
-            }
-
-            InternalTerrainRaycastHit hit;
-            hit.hit = true;
-            hit.point = Vector3(hit_point.x(), hit_point.y(), hit_height.value());
-            hit.normal = QueryTerrainHeightFieldNormal(heightfield, hit.point).value_or(Vector3::UnitZ());
-            hit.distance = hit_t;
-            hit.terrain_name = &terrain_name;
-            best = hit;
-            break;
-        }
-
-        previous_t = t;
-        previous_point = point;
-        previous_height = height;
-        previous_delta = delta;
-    }
-
-    return best;
+    return IntersectWorldRayWithHeightField(
+            heightfield, terrain_name, query.origin, query.direction, query.max_distance);
 }
 
 std::optional<RealType> IntersectVerticalRayWithTriangle(const Vector3& world_position,

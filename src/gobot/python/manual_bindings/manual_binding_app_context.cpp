@@ -1707,8 +1707,8 @@ void RegisterManualAppContextBindings(py::module_& module) {
                     throw std::runtime_error("failed to cancel Gobot scene transaction");
                 }
             })
-            .def("transaction", [](EngineContext&, const std::string& name) {
-                return PySceneTransaction(name);
+            .def("transaction", [](EngineContext& context, const std::string& name) {
+                return PySceneTransaction(name, &context);
             }, py::arg("name") = "Scene Transaction")
             .def("build_world", [](EngineContext& context, PhysicsBackendType backend_type) {
                 context.SetBackendType(backend_type);

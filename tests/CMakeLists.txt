@@ -637,6 +637,20 @@ if(GOB_BUILD_LIBUIPC)
                 SKIP_RETURN_CODE 77
                 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
+    add_test(
+            NAME test_python_rope_async_runtime
+            COMMAND ${Python3_EXECUTABLE} -S
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py
+                    --require-env=GOBOT_RUN_WARP_IPC_GPU_TEST -q
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_rope_async_runtime.py
+    )
+    set_tests_properties(test_python_rope_async_runtime
+            PROPERTIES
+                ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+                SKIP_RETURN_CODE 77
+                RESOURCE_LOCK gobot_cuda
+                WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    )
 endif()
 add_test(
         NAME test_python_terrain_generation_scene
@@ -791,4 +805,157 @@ if(GOB_BUILD_MUJOCO AND GOBOT_MUJOCO_TARGET)
                 ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV}"
                 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
+endif()
+
+# Coverage guard: verify all tests/python/test_*.py files and GPU gates are accounted for.
+add_test(NAME test_python_test_registry
+        COMMAND ${Python3_EXECUTABLE} -S
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_python_test_registry.py)
+set_tests_properties(test_python_test_registry PROPERTIES
+        ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+# Core runtime, provider, and tooling CPU tests (no MuJoCo build requirement).
+add_test(NAME test_python_simulation_runtime_core
+        COMMAND ${Python3_EXECUTABLE} -S
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_simulation_runtime.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_simulation_scene_snapshot.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_simulation_session.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_simulation_state_frame.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_budget_window.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_cluster_launchers.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_editor_runtime_report.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_capabilities.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_warp_kernel_cache.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_superdex_contact_benchmark.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_libuipc_async_play.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_conveyor_ipc_batch_benchmark.py)
+set_tests_properties(test_python_simulation_runtime_core PROPERTIES
+        ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+add_test(NAME test_python_locomotion_budget
+        COMMAND ${Python3_EXECUTABLE} -S
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_budget.py)
+set_tests_properties(test_python_locomotion_budget PROPERTIES
+        ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES="
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+# CPU subsets of mixed CPU/GPU provider tests (GPU cases run with required execution in gpu-ci.yml).
+add_test(NAME test_python_simulation_runtime_torch_cpu
+        COMMAND ${Python3_EXECUTABLE} -S
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_simulation_runtime_torch.py
+                -k test_torch_first_import_on_worker_cpu)
+set_tests_properties(test_python_simulation_runtime_torch_cpu PROPERTIES
+        ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+add_test(NAME test_python_mujoco_warp_epa_cpu
+        COMMAND ${Python3_EXECUTABLE} -S
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_mujoco_warp_epa.py
+                -k test_epa_overflow_is_not_a_solver_iteration_limit)
+set_tests_properties(test_python_mujoco_warp_epa_cpu PROPERTIES
+        ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+add_test(NAME test_python_newton_vbd_provider_cpu
+        COMMAND ${Python3_EXECUTABLE} -S
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_newton_vbd_provider.py
+                -k "test_engine_snapshot or test_config_and_collision or test_authored_mailer")
+set_tests_properties(test_python_newton_vbd_provider_cpu PROPERTIES
+        ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+if(GOB_BUILD_MUJOCO)
+    add_test(NAME test_python_mujoco_and_rl_cpu
+            COMMAND ${Python3_EXECUTABLE} -S
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_mujoco_spawn.py
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_contact_timing.py
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_example_asset_downloads.py
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_g1_amp.py
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_mjlab_training_statistics.py
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_natural_locomotion.py
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_supermimic.py
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_supermimic_reference_data.py
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_tracking_distributed.py
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_tracking_playback.py
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_tracking_ppo.py
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_training_log.py
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_training_terrain.py)
+    set_tests_properties(test_python_mujoco_and_rl_cpu PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+    # SuperMimic asset-optional suites: run all CPU unit tests, allowing skips only for absent external datasets.
+    add_test(NAME test_python_supermimic_optional_assets_cpu
+            COMMAND ${Python3_EXECUTABLE} -S
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py --allow-skipped -q
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_supermimic_data.py
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_supermimic_distributed.py
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_supermimic_evaluation.py
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_supermimic_play.py)
+    set_tests_properties(test_python_supermimic_optional_assets_cpu PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+    # CPU subsets of mixed CPU/GPU RL & physics suites (zero-skip enforced).
+    add_test(NAME test_python_articulation_batch_cpu
+            COMMAND ${Python3_EXECUTABLE} -S
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_articulation_batch.py
+                    -k "not gpu")
+    set_tests_properties(test_python_articulation_batch_cpu PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+    add_test(NAME test_python_tracking_cpu
+            COMMAND ${Python3_EXECUTABLE} -S
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_tracking.py
+                    -k "not gpu")
+    set_tests_properties(test_python_tracking_cpu PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+    add_test(NAME test_python_motion_amp_cpu
+            COMMAND ${Python3_EXECUTABLE} -S
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py --allow-skipped -q
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_motion_amp.py
+                    -k "not mujoco-warp")
+    set_tests_properties(test_python_motion_amp_cpu PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+    add_test(NAME test_python_locomotion_assessment_cpu
+            COMMAND ${Python3_EXECUTABLE} -S
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_assessment.py
+                    -k "not mujoco-warp")
+    set_tests_properties(test_python_locomotion_assessment_cpu PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+    add_test(NAME test_python_transition_observations_cpu
+            COMMAND ${Python3_EXECUTABLE} -S
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_transition_observations.py
+                    -k "not warp")
+    set_tests_properties(test_python_transition_observations_cpu PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+    add_test(NAME test_python_ipc_articulation_ab_cpu
+            COMMAND ${Python3_EXECUTABLE} -S
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_ipc_articulation_ab.py
+                    -k test_probe_scene_compiles_from_gobot_and_has_coupled_inertia)
+    set_tests_properties(test_python_ipc_articulation_ab_cpu PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 endif()

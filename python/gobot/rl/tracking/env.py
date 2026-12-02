@@ -47,9 +47,7 @@ class TrackingEnv:
         self.seed = cfg.seed
         if self.device.startswith("cuda"):
             torch.cuda.set_device(self.device)
-            self.generator = torch.cuda.default_generators[torch.cuda.current_device()]
-        else:
-            self.generator = torch.default_generator
+        self.generator = torch.Generator(device=self.device)
         self.generator.manual_seed(cfg.seed)
         self.autoreset = autoreset
         self.control_dt = cfg.physics_dt * cfg.decimation

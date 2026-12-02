@@ -461,3 +461,74 @@ def test_randomized_clock_does_not_inflate_logged_episode_length(tmp_path):
         assert statistics[1].item() == 2  # Each world collected only one actual step.
     finally:
         env.close()
+
+
+def test_tracking_env_isolates_cpu_rng_and_interleaved_resets(tmp_path):
+    base_cfg = tiny_config(tmp_path)
+    cfg_a = replace(
+        base_cfg,
+        seed=11,
+        reset_noise=True,
+        observation_noise=True,
+        sampling_mode="uniform",
+    )
+    cfg_b = replace(
+        base_cfg,
+        seed=29,
+        reset_noise=True,
+        observation_noise=True,
+        sampling_mode="uniform",
+    )
+    torch.manual_seed(12345)
+    global_before = torch.random.get_rng_state().clone()
+    env_a = TrackingEnv(cfg_a)
+    env_b = TrackingEnv(cfg_b)
+    try:
+        assert torch.equal(torch.random.get_rng_state(), global_before)
+        obs_a1 = env_a.reset(seed=101).obs["actor"].clone()
+        _ = env_b.reset(seed=202)
+        _ = env_b.step(torch.zeros(2, 1))
+        obs_a2 = env_a.reset(seed=101).obs["actor"].clone()
+        assert torch.equal(torch.random.get_rng_state(), global_before)
+        torch.testing.assert_close(obs_a1, obs_a2, rtol=0, atol=0)
+    finally:
+        env_b.close()
+        env_a.close()
+
+
+@pytest.mark.skipif(
+    os.environ.get("GOBOT_RUN_MUJOCO_WARP_GPU_TEST") != "1",
+    reason="opt-in real GPU test",
+)
+def test_tracking_gpu_isolates_cuda_rng(tmp_path):
+    base_cfg = tiny_config(tmp_path, "mujoco-warp")
+    cfg_a = replace(
+        base_cfg,
+        seed=17,
+        reset_noise=True,
+        observation_noise=True,
+        sampling_mode="uniform",
+    )
+    cfg_b = replace(
+        base_cfg,
+        seed=31,
+        reset_noise=True,
+        observation_noise=True,
+        sampling_mode="uniform",
+    )
+    device_index = torch.device(cfg_a.device or "cuda:0").index or 0
+    torch.cuda.manual_seed(67890)
+    cuda_before = torch.cuda.get_rng_state(device_index).clone()
+    env_a = TrackingEnv(cfg_a)
+    env_b = TrackingEnv(cfg_b)
+    try:
+        assert torch.equal(torch.cuda.get_rng_state(device_index), cuda_before)
+        obs_a1 = env_a.reset(seed=303).obs["actor"].clone()
+        _ = env_b.reset(seed=404)
+        _ = env_b.step(torch.zeros(2, 1, device=env_b.device))
+        obs_a2 = env_a.reset(seed=303).obs["actor"].clone()
+        assert torch.equal(torch.cuda.get_rng_state(device_index), cuda_before)
+        torch.testing.assert_close(obs_a1, obs_a2, rtol=0, atol=0)
+    finally:
+        env_b.close()
+        env_a.close()

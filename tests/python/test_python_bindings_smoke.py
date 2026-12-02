@@ -600,6 +600,81 @@ def main():
         assert len(hinge_nodes) == 1
         assert hinge_nodes[0]["properties"]["damping"] == 3.0
 
+    # Multi-AppContext isolation: cross-context attachment, transaction dispatch,
+    # NodeSetName scoping, and NodeIsValid liveness/epoch checking.
+    ctx_a = gobot.app.create_context()
+    ctx_b = gobot.app.create_context()
+    ctx_a.set_project_path("/tmp")
+    ctx_b.set_project_path("/tmp")
+    ctx_a.load_scene("res://gobot_python_binding_cartpole.jscn")
+    ctx_b.load_scene("res://gobot_python_binding_cartpole.jscn")
+    ctx_a.mark_scene_clean()
+    ctx_b.mark_scene_clean()
+
+    # Create detached node while default context is active, then attach into ctx_a.
+    orphan = gobot.create_node("Node3D", "orphan")
+    attached = ctx_a.root.add_child(orphan)
+    assert ctx_a.scene_dirty is True
+    assert ctx_b.scene_dirty is False
+    ctx_a.mark_scene_clean()
+    ctx_b.mark_scene_clean()
+
+    # Rename via original handle and via ctx_a.transaction using returned handle.
+    orphan.name = "renamed_via_orig"
+    assert ctx_a.scene_dirty is True
+    assert ctx_b.scene_dirty is False
+    assert ctx_b.undo() is False
+
+    with ctx_a.transaction("rename_in_ctx_a"):
+        attached.name = "renamed_via_attached"
+    assert attached.name == "renamed_via_attached"
+    assert orphan.name == "renamed_via_attached"
+    assert ctx_a.scene_dirty is True
+    assert ctx_b.scene_dirty is False
+
+    # Both undos must belong strictly to ctx_a.
+    assert ctx_a.undo() is True
+    assert attached.name == "renamed_via_orig"
+    assert ctx_a.undo() is True
+    assert attached.name == "orphan"
+    assert ctx_a.scene_dirty is False
+
+    # Independently created handles follow the live scene through reparent and undo.
+    attached.reparent(ctx_b.root)
+    ctx_a.mark_scene_clean()
+    ctx_b.mark_scene_clean()
+    orphan.name = "moved"
+    assert ctx_b.scene_dirty and not ctx_a.scene_dirty
+    assert ctx_b.undo() and attached.name == "orphan"
+    assert ctx_b.undo() and attached.parent.id == ctx_a.root.id
+    ctx_a.mark_scene_clean()
+    ctx_b.mark_scene_clean()
+    attached.name = "restored"
+    assert ctx_a.scene_dirty and not ctx_b.scene_dirty
+    assert ctx_a.undo() and orphan.name == "orphan"
+
+    # Clearing the source (default) context and unrelated ctx_b must keep both handles valid.
+    context.clear_scene()
+    ctx_b.clear_scene()
+    assert orphan.valid is True
+    assert attached.valid is True
+    assert orphan.name == "orphan"
+    assert attached.name == "orphan"
+
+    # An alias may first be used after its old context has already been cleared.
+    ctx_b.load_scene("res://gobot_python_binding_cartpole.jscn")
+    old_alias = ctx_a.root.add_child(gobot.create_node("Node3D", "survivor"))
+    moved = ctx_a.root.find("survivor")
+    moved.reparent(ctx_b.root)
+
+    # Clearing ctx_a invalidates the two nodes' handles according to their current tree.
+    ctx_a.clear_scene()
+    assert orphan.valid is False
+    assert attached.valid is False
+    assert moved.valid and old_alias.valid and old_alias.parent.id == ctx_b.root.id
+    ctx_b.clear_scene()
+    assert not old_alias.valid and not moved.valid
+
 
 if __name__ == "__main__":
     main()

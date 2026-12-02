@@ -17,7 +17,7 @@ jobs:
   go1-mujoco-warp:
     name: GPU renderer, batch planner and Go1 MuJoCo Warp
     runs-on: [self-hosted, linux, x64, gpu]
-    timeout-minutes: 60
+    timeout-minutes: 180
 
     steps:
       - name: Check out repository
@@ -39,6 +39,10 @@ jobs:
             3rdparty/rttr \
             3rdparty/stb
           git -c protocol.version=2 submodule update --init --recursive --depth=1 3rdparty/coal
+          git -c protocol.version=2 submodule update --init --force --depth=1 3rdparty/libuipc
+          git -C 3rdparty/libuipc submodule sync --recursive
+          git -C 3rdparty/libuipc -c protocol.version=2 submodule update \
+            --init --force --depth=1 --recursive
           git -C 3rdparty/luisa_compute submodule sync --recursive
           git -C 3rdparty/luisa_compute -c protocol.version=2 submodule update \
             --init --force --depth=1 --recursive
@@ -58,12 +62,19 @@ jobs:
           uv tool install 'cmake>=3.27'
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
+      - name: Install libuipc system dependencies
+        run: |
+          if ! dpkg -s libtbb-dev liburdfdom-dev >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y libtbb-dev liburdfdom-dev
+          fi
+
       - name: Build LuisaCompute CUDA runtime
         run: cmake --workflow --preset dependencies-render
 
       - name: Install Gobot for rendering, planning and RL tests
         env:
-          CMAKE_ARGS: "-DGOB_BUILD_OPENUSD=OFF -DGOB_BUILD_LIBUIPC=OFF -DGOB_BUILD_SUPERDEX=OFF -DGOB_BUILD_COAL=ON"
+          CMAKE_ARGS: "-DGOB_BUILD_OPENUSD=OFF -DGOB_BUILD_LIBUIPC=ON -DGOB_BUILD_SUPERDEX=OFF -DGOB_BUILD_COAL=ON"
           GOBOT_SKIP_DEPENDENCY_BOOTSTRAP: "1"
         run: |
           uv sync
@@ -117,7 +128,27 @@ jobs:
       - name: Test Newton provider
         env:
           GOBOT_RUN_NEWTON_GPU_TEST: "1"
-        run: uv run --no-sync python tests/python/test_newton_provider.py
+        run: |
+          uv run --no-sync python tests/python/test_newton_provider.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_newton_vbd_provider.py -k "not test_cuda_unattended_yellow_mailer_stays_quiet_after_initial_settling"
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_newton_vbd_provider.py -k test_cuda_unattended_yellow_mailer_stays_quiet_after_initial_settling
+
+      - name: Test GPU articulation, tracking, and EPA regressions
+        env:
+          GOBOT_RUN_MUJOCO_WARP_GPU_TEST: "1"
+          GOBOT_RUN_WARP_EPA_GPU_TEST: "1"
+          GOBOT_RUN_WARP_IPC_GPU_TEST: "1"
+          GOBOT_RUN_LOCOMOTION_NUMERICS_GPU_TEST: "1"
+        run: |
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_articulation_batch.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_tracking.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_mujoco_warp_epa.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_assessment.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_transition_observations.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_simulation_runtime_torch.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_rope_async_runtime.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_numerics.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_velocity_reliability.py
 
       - name: Restore pinned Newton G1 assets
         uses: actions/cache@v4

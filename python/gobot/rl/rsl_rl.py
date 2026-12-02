@@ -568,6 +568,8 @@ def rsl_rl_cfg_to_dict(cfg: Mapping[str, Any] | RslRlBaseRunnerCfg | type | obje
     """Convert Gobot's Python class-style PPO config to the dict RSL-RL expects."""
 
     if is_dataclass(cfg):
+        if isinstance(cfg, type):
+            cfg = cfg()
         data = asdict(cfg)
     elif isinstance(cfg, Mapping):
         data = dict(cfg)

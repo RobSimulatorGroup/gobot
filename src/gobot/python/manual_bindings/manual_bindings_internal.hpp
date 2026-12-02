@@ -161,10 +161,14 @@ struct PyNodeHandle {
         }
     }
 
-    void TransferToTree() {
+    void TransferToTree(EngineContext* target_context = nullptr, std::uint64_t target_epoch = 0) {
         if (state) {
             state->ownership = PyNodeOwnership::TreeOwned;
             state->detached_owner.reset();
+            if (target_context != nullptr) {
+                state->context = target_context;
+                state->scene_epoch = target_epoch;
+            }
         }
     }
 
@@ -310,14 +314,27 @@ struct PyScene {
 
 struct PySceneTransaction {
     std::string name;
+    EngineContext* context{nullptr};
     bool active{false};
 
-    explicit PySceneTransaction(std::string transaction_name)
-        : name(std::move(transaction_name)) {
+    explicit PySceneTransaction(std::string transaction_name, EngineContext* target_context = nullptr)
+        : name(std::move(transaction_name)),
+          context(target_context) {
+    }
+
+    EngineContext& ResolveContext() const {
+        if (context != nullptr) {
+            if (!IsAppContextLive(context)) {
+                throw std::runtime_error("Gobot app context for transaction '" + name +
+                                         "' is no longer alive");
+            }
+            return *context;
+        }
+        return GetActiveAppContext();
     }
 
     PySceneTransaction& Enter() {
-        if (!GetActiveAppContext().BeginSceneTransaction(name)) {
+        if (!ResolveContext().BeginSceneTransaction(name)) {
             throw std::runtime_error("failed to begin Gobot scene transaction '" + name + "'");
         }
         active = true;
@@ -330,12 +347,16 @@ struct PySceneTransaction {
         }
 
         active = false;
+        if (context != nullptr && !IsAppContextLive(context)) {
+            return false;
+        }
+        EngineContext& target = context != nullptr ? *context : GetActiveAppContext();
         if (exc_type.is_none()) {
-            if (!GetActiveAppContext().CommitSceneTransaction()) {
+            if (!target.CommitSceneTransaction()) {
                 throw std::runtime_error("failed to commit Gobot scene transaction '" + name + "'");
             }
         } else {
-            GetActiveAppContext().CancelSceneTransaction();
+            target.CancelSceneTransaction();
         }
         return false;
     }

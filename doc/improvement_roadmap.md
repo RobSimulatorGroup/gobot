@@ -69,32 +69,47 @@ tests reproducing the failure before/alongside the fix.
 
 ## Phase 2: Simulation Observation Parity, RL Determinism, and CI Guardrails (P1)
 
-Goal: keep single-environment playback and batched RL training semantically
-consistent, isolate RL RNG state, and eliminate blind spots in CTest/CI.
+Local regression coverage includes MuJoCo world and batch tests, joint controllers,
+SuperDex contact filtering, Python scene bindings, tracking, training configuration,
+and test registration. The GPU workflow also exercises the CUDA/libuipc worker
+cold start and rope reset on a real device. On a local RTX 4070, the Newton VBD
+suite passed 12 of 13 cases. The unattended yellow mailer failed its stability
+check in the suite and passed in isolation on the same build. The cause of the
+difference remains open.
 
-### 2.1 MuJoCo Single-Env vs Batch Semantic Parity
-- **Files**: [`src/gobot/physics/backends/mujoco_physics_world.cpp`](../src/gobot/physics/backends/mujoco_physics_world.cpp), [`src/gobot/physics/physics_world.cpp`](../src/gobot/physics/physics_world.cpp), [`src/gobot/physics/backends/superdex_conversions.cpp`](../src/gobot/physics/backends/superdex_conversions.cpp)
+Goal: keep single-environment playback and batched RL training semantically
+consistent, isolate RL RNG state and multi-context Python bindings, and
+eliminate blind spots in CTest/CI.
+
+### 2.1 MuJoCo Single-Env vs Batch Semantic Parity, Terrain Heightfields, and Collision Masks
+- **Files**: [`src/gobot/physics/backends/mujoco_physics_world.cpp`](../src/gobot/physics/backends/mujoco_physics_world.cpp), [`src/gobot/physics/backends/mujoco_scene_compiler.cpp`](../src/gobot/physics/backends/mujoco_scene_compiler.cpp), [`src/gobot/physics/physics_world.cpp`](../src/gobot/physics/physics_world.cpp), [`src/gobot/physics/backends/superdex_conversions.cpp`](../src/gobot/physics/backends/superdex_conversions.cpp), [`tests/physics/test_physics_server.cpp`](../tests/physics/test_physics_server.cpp), [`tests/physics/test_superdex_physics_world.cpp`](../tests/physics/test_superdex_physics_world.cpp)
 - **Changes**:
-  - Apply the `cvel_lin - omega.cross(subtree_com - xpos)` linear-velocity transform in single-env `SyncStateFromMuJoCo` so it matches `StepRobotBatch`, and audit `ApplyExternalForcesToMuJoCo` reference points.
-  - Audit and fix native `SetPositionActuator` / `SetVelocityActuator` discarding runtime stiffness/damping gains.
-  - Update `QueryTerrainHeightFieldHeight` / `QueryTerrainHeightFieldNormal` to respect rotated/scaled `heightfield.global_transform`.
-  - Align collision layer/mask semantics across backends (audit SuperDex symmetric `AND` vs MuJoCo/libuipc/Coal `OR`).
+  - Refresh post-step kinematics (`mj_kinematics`, `mj_comPos`, `mj_comVel`) in single-env `SyncStateFromMuJoCo` and share the `cvel_lin - omega.cross(subtree_com - xpos)` body-origin linear-velocity helper with `StepRobotBatch`, so single-env and `kinematic_readback = true` batch velocities match in both reference point and sampling instant; fix `ApplyExternalForcesToMuJoCo` spring-damper point velocity to use `world_point - subtree_com` while preserving `world_point - body_com` for `xfrc_applied` torque.
+  - Fix native `SetPositionActuator` / `SetVelocityActuator` to apply runtime stiffness/damping gains without clobbering custom non-standard `FIXED + AFFINE` actuator force laws, restore baseline actuator gains on reset, and align `StepRobotBatch` per-tick actuation for motor-only joints and velocity-envelope servos.
+  - Transform full rays into local heightfield space in `physics_world.cpp` (so tilted Pitch/Roll and scaled heightfields produce consistent vertical/oblique hits and inverse-transpose normals regardless of ray origin height), and update `mujoco_scene_compiler.cpp` heightfield compilation to apply node scale to `mjsHField::size` and offset `min_height` along the heightfield local Z axis rather than world Z.
+  - Unify SuperDex `ShouldEnableContact` from bilateral `AND` to unilateral `OR` (`(layer_a & mask_b) != 0 || (layer_b & mask_a) != 0`) to match MuJoCo, Coal, and libuipc. **Behavior note**: previously filtered one-sided collision pairs in SuperDex now make contact.
 - **Acceptance**:
-  - Parity test: for a rotating robot with offset link origins, single-env and `num_envs = 1` batch link linear velocities match within numerical tolerance.
+  - World-level regressions in `test_physics_server`: first-step free-fall velocity vs analytic `-g * dt` and rotating offset-link velocity vs analytic `v_com + omega x r` (explicitly asserting `kinematic_readback = true` parity and `kinematic_readback = false` behavior); multi-step torque/trajectory parity for velocity-envelope servos, motor-only joints, and preserved custom `FIXED + AFFINE` actuators; tilted + scaled heightfield plane hit by two vertical rays from different heights matching analytic point/normal and agreeing with native MuJoCo batch ray sensors.
+  - Inserting zero-tick readbacks must preserve delayed commands. Check default damping and applied effort across ticks, recovery to full servo strength at rest, rejection of multi-DOF scalar targets, and native/fallback ray hits on a non-coplanar heightfield cell.
+  - `test_superdex_physics_world`: truth-table assertions covering A-only match, B-only match, both match, and neither match.
 
 ### 2.2 Python RL Determinism and Multi-Context Isolation
-- **Files**: [`python/gobot/rl/tracking/env.py`](../python/gobot/rl/tracking/env.py), [`python/gobot/rl/rsl_rl.py`](../python/gobot/rl/rsl_rl.py), [`src/gobot/python/manual_bindings/manual_binding_app_context.cpp`](../src/gobot/python/manual_bindings/manual_binding_app_context.cpp), [`src/gobot/python/manual_bindings/manual_binding_helpers.cpp`](../src/gobot/python/manual_bindings/manual_binding_helpers.cpp)
+- **Files**: [`python/gobot/rl/tracking/env.py`](../python/gobot/rl/tracking/env.py), [`python/gobot/rl/rsl_rl.py`](../python/gobot/rl/rsl_rl.py), [`src/gobot/python/manual_bindings/manual_bindings_internal.hpp`](../src/gobot/python/manual_bindings/manual_bindings_internal.hpp), [`src/gobot/python/manual_bindings/manual_binding_app_context.cpp`](../src/gobot/python/manual_bindings/manual_binding_app_context.cpp), [`src/gobot/python/manual_bindings/manual_binding_helpers.cpp`](../src/gobot/python/manual_bindings/manual_binding_helpers.cpp)
 - **Changes**:
   - Replace PyTorch's global default generator in `TrackingEnv` with an environment-owned `torch.Generator(device=self.device)`.
-  - Guard `is_dataclass(cfg) and not isinstance(cfg, type)` in `rsl_rl_cfg_to_dict`.
-  - Fix multi-`AppContext` dispatch in `AppContext.transaction()`, `NodeSetName`, and `NodeIsValid`.
+  - In `rsl_rl_cfg_to_dict`, instantiate no-arg dataclass classes before `asdict(...)` instead of falling through into `_class_style_ppo_cfg_to_dict` (which would silently alter `default_factory` fields).
+  - Bind `PySceneTransaction` to its owning `EngineContext*`, add `ScopedActiveAppContext` in `NodeSetName`, migrate `state->context` and `state->scene_epoch` in `TransferToTree` (`NodeAddChild` / `NodeReparent`), and share `PyNodeHandle::Resolve`'s liveness/epoch validation with `NodeIsValid`.
+- **Acceptance**:
+  - `TrackingEnv` regressions checking CPU/CUDA global RNG state isolation and interleaved resets across two environment instances.
+  - `rsl_rl_cfg_to_dict(CfgClass) == rsl_rl_cfg_to_dict(CfgClass())` full-dict equality test.
+  - Independent Python handles must follow a node across AppContext reparent and undo, continue routing edits to the current scene, and survive clearing its former owner.
 
 ### 2.3 Register Unwired Python Tests in CI
 - **Files**: [`tests/CMakeLists.txt`](../tests/CMakeLists.txt), [`.github/workflows/ci.yml`](../.github/workflows/ci.yml), [`.github/workflows/gpu-ci.yml`](../.github/workflows/gpu-ci.yml)
 - **Changes**:
-  - Audit the 43 `tests/python/test_*.py` files not currently registered in `tests/CMakeLists.txt`.
-  - Register fast CPU suites into regular CTest/CI first (including `test_articulation_batch.py`, `test_simulation_runtime.py`, `test_simulation_session.py`, `test_simulation_scene_snapshot.py`, `test_simulation_state_frame.py`, and CPU-capable `tracking`, `supermimic`, and `motion_amp` unit tests).
-  - Tag GPU-only or large-dataset tests explicitly for `gpu-ci.yml` / manual acceptance so no test file stays silently unexecuted.
+  - Audit all 44 `tests/python/test_*.py` files not currently registered in `tests/CMakeLists.txt`.
+  - Run dependency-free Newton cases in the CPU job. Run the complete mixed suites in the GPU job with the required gates enabled, including the Newton-dependent CPU cases. Required pytest runs fail on collection-time skips, per-test skips, and empty selections.
+  - Add a test-registration coverage guard verifying every `tests/python/test_*.py` (and mixed GPU cases) is explicitly accounted for across CPU CTest, GPU CI, optional backend tests (SuperDex/libuipc), or the explicit manual/benchmark manifest.
 
 ---
 

@@ -144,7 +144,7 @@ bool ShouldEnableContact(std::uint32_t layer_a,
                          std::uint32_t mask_a,
                          std::uint32_t layer_b,
                          std::uint32_t mask_b) {
-    return (layer_a & mask_b) != 0U && (layer_b & mask_a) != 0U;
+    return (layer_a & mask_b) != 0U || (layer_b & mask_a) != 0U;
 }
 
 std::string MakeContactLayerName(std::uint32_t layer, std::uint32_t mask) {

@@ -1227,14 +1227,32 @@ void ModelBuilder::AddTerrainGeomsToSpec(void* spec_ptr) {
                 continue;
             }
 
+            const Matrix3 linear = heightfield.global_transform.linear();
+            RealType scale_x = linear.col(0).norm();
+            RealType scale_y = linear.col(1).norm();
+            RealType scale_z = linear.col(2).norm();
+            if (scale_x <= CMP_EPSILON) {
+                scale_x = 1.0;
+            }
+            if (scale_y <= CMP_EPSILON) {
+                scale_y = 1.0;
+            }
+            if (scale_z <= CMP_EPSILON) {
+                scale_z = 1.0;
+            }
+            Matrix3 rotation = Matrix3::Identity();
+            rotation.col(0) = linear.col(0) / scale_x;
+            rotation.col(1) = linear.col(1) / scale_y;
+            rotation.col(2) = linear.col(2) / scale_z;
+
             const std::string hfield_name = fmt::format("gobot_{}_hfield_{}", terrain_name, hfield_index);
             mjs_setName(mujoco_hfield->element, hfield_name.c_str());
             mujoco_hfield->nrow = heightfield.rows;
             mujoco_hfield->ncol = heightfield.cols;
-            mujoco_hfield->size[0] = heightfield.size.x() * 0.5;
-            mujoco_hfield->size[1] = heightfield.size.y() * 0.5;
-            mujoco_hfield->size[2] = height_range;
-            mujoco_hfield->size[3] = std::max<RealType>(heightfield.base_thickness, 0.0);
+            mujoco_hfield->size[0] = heightfield.size.x() * 0.5 * scale_x;
+            mujoco_hfield->size[1] = heightfield.size.y() * 0.5 * scale_y;
+            mujoco_hfield->size[2] = height_range * scale_z;
+            mujoco_hfield->size[3] = std::max<RealType>(heightfield.base_thickness, 0.0) * scale_z;
             mjs_setFloat(mujoco_hfield->userdata,
                          normalized_heights.data(),
                          static_cast<int>(normalized_heights.size()));
@@ -1248,8 +1266,10 @@ void ModelBuilder::AddTerrainGeomsToSpec(void* spec_ptr) {
             mjs_setName(geom->element, geom_name.c_str());
             geom->type = mjGEOM_HFIELD;
             mjs_setString(geom->hfieldname, hfield_name.c_str());
-            SetMuJoCoGeomPose(geom, heightfield.global_transform);
-            geom->pos[2] += min_height;
+            const Vector3 world_hfield_origin =
+                    heightfield.global_transform * Vector3(0.0, 0.0, min_height);
+            SetMuJoCoVector3(geom->pos, world_hfield_origin);
+            SetMuJoCoQuaternion(geom->quat, rotation);
             ConfigureGeomContact(geom, terrain);
             SetMuJoCoGeomColor(geom, terrain.surface_color);
             ++added_count;

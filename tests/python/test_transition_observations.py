@@ -1,6 +1,8 @@
 """Transition diagnostics must not change the trajectory used by PPO."""
+from functools import partial
 import os
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -73,7 +75,13 @@ class TransitionObservationTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('GOBOT_RUN_WARP_IPC_GPU_TEST') == '1',
                          'set GOBOT_RUN_WARP_IPC_GPU_TEST=1 for the CUDA diagnostics regression')
     def test_warp_diagnostics_preserve_training_data(self):
-        check_diagnostics('mujoco-warp')
+        from gobot.rl.locomotion import warp_env
+
+        # Compare the same contact solve across replays so toggling diagnostics is
+        # the only variable. Parallel atomic reductions can otherwise change qvel.
+        deterministic_provider = partial(warp_env.MuJoCoWarpProvider, deterministic=True)
+        with patch.object(warp_env, "MuJoCoWarpProvider", deterministic_provider):
+            check_diagnostics('mujoco-warp')
 
 
 if __name__ == '__main__':

@@ -808,12 +808,14 @@ py::object NodeAddChild(PyNodeHandle& handle, PyNodeHandle& child_handle, bool f
             return std::make_unique<PythonAddChildCommand>(node, child, force_readable_name, child_handle.state);
         });
     }
-    child_handle.TransferToTree();
+    EngineContext* target_context = handle.state ? handle.state->context : nullptr;
+    const std::uint64_t target_epoch = handle.state ? handle.state->scene_epoch : 0;
+    child_handle.TransferToTree(target_context, target_epoch);
     child_handle.RefreshSnapshot(child);
     return MakeTypedNodeObject(child,
                                PyNodeOwnership::Borrowed,
-                               handle.state ? handle.state->context : nullptr,
-                               handle.state ? handle.state->scene_epoch : 0);
+                               target_context,
+                               target_epoch);
 }
 
 py::object NodeRemoveChild(PyNodeHandle& handle, PyNodeHandle& child_handle, bool delete_child) {
@@ -853,7 +855,15 @@ py::object NodeRemoveChild(PyNodeHandle& handle, PyNodeHandle& child_handle, boo
 void NodeReparent(PyNodeHandle& handle, PyNodeHandle& parent_handle) {
     Node* node = handle.Resolve();
     Node* parent = parent_handle.Resolve();
-    ScopedActiveAppContext scoped_context(handle.state ? handle.state->context : nullptr);
+    EngineContext* target_context =
+            parent_handle.state && parent_handle.state->context != nullptr
+                    ? parent_handle.state->context
+                    : (handle.state ? handle.state->context : nullptr);
+    const std::uint64_t target_epoch =
+            parent_handle.state && parent_handle.state->context != nullptr
+                    ? parent_handle.state->scene_epoch
+                    : (handle.state ? handle.state->scene_epoch : 0);
+    ScopedActiveAppContext scoped_context(target_context);
     if (IsSceneScriptRuntimeMutation()) {
         node->Reparent(parent);
         if (node->GetParent() != parent) {
@@ -864,7 +874,7 @@ void NodeReparent(PyNodeHandle& handle, PyNodeHandle& parent_handle) {
             return std::make_unique<ReparentNodeCommand>(node->GetInstanceId(), parent->GetInstanceId());
         });
     }
-    handle.TransferToTree();
+    handle.TransferToTree(target_context, target_epoch);
     handle.RefreshSnapshot(node);
 }
 
@@ -894,6 +904,7 @@ std::string NodeGetName(const PyNodeHandle& handle) {
 
 void NodeSetName(PyNodeHandle& handle, const std::string& name) {
     Node* node = handle.Resolve();
+    ScopedActiveAppContext scoped_context(handle.state ? handle.state->context : nullptr);
     if (IsSceneScriptRuntimeMutation()) {
         node->SetName(name);
     } else {
@@ -918,10 +929,11 @@ std::uint64_t NodeGetId(const PyNodeHandle& handle) {
 
 bool NodeIsValid(const PyNodeHandle& handle) {
     try {
-        return handle.TryResolve() != nullptr &&
-               (!handle.state || handle.state->ownership == PyNodeOwnership::DetachedOwned ||
-                handle.state->scene_epoch == ActiveSceneEpoch());
-    } catch (...) {
+        return handle.Resolve() != nullptr;
+    } catch (const py::error_already_set& error) {
+        if (!error.matches(PyExc_ReferenceError)) {
+            throw;
+        }
         return false;
     }
 }
@@ -2352,6 +2364,13 @@ Node* PyNodeHandle::Resolve() const {
     if (!state || state->id.IsNull()) {
         ThrowReferenceError("Gobot node handle is invalid");
     }
+    Node* node = TryResolve();
+    // Independent Python handles can outlive a reparent, its undo, or its redo.
+    // Resolve the current scene before checking the cached owner's lifetime.
+    if (EngineContext* owner = FindAppContextForSceneRoot(node); owner && owner != state->context) {
+        state->context = owner;
+        state->scene_epoch = SceneEpochForContext(owner);
+    }
     if (state->context != nullptr && !IsAppContextLive(state->context)) {
         ThrowReferenceError("Gobot node handle '" + state->name_snapshot +
                             "' belongs to a destroyed app context");
@@ -2365,7 +2384,6 @@ Node* PyNodeHandle::Resolve() const {
                             "' is from an inactive scene epoch");
     }
 
-    Node* node = TryResolve();
     if (node == nullptr) {
         ThrowReferenceError("Gobot node handle '" + state->name_snapshot +
                             "' id=" + std::to_string(static_cast<std::uint64_t>(state->id)) +

@@ -241,9 +241,15 @@ TEST(TestSuperDexConversions, rotates_and_changes_basis_for_link_inertia) {
     EXPECT_TRUE(converted.isApprox(expected, 1.0e-5));
 }
 
-TEST(TestSuperDexConversions, requires_bilateral_collision_masks) {
+TEST(TestSuperDexConversions, enables_contact_with_unilateral_or_collision_masks) {
+    // Both match
     EXPECT_TRUE(gobot::superdex::ShouldEnableContact(0b0010, 0b0100, 0b0100, 0b0010));
-    EXPECT_FALSE(gobot::superdex::ShouldEnableContact(0b0010, 0b0100, 0b0100, 0b1000));
+    // Only A's layer matches B's mask
+    EXPECT_TRUE(gobot::superdex::ShouldEnableContact(0b0010, 0b1000, 0b0100, 0b0010));
+    // Only B's layer matches A's mask
+    EXPECT_TRUE(gobot::superdex::ShouldEnableContact(0b0010, 0b0100, 0b0100, 0b1000));
+    // Neither matches
+    EXPECT_FALSE(gobot::superdex::ShouldEnableContact(0b0010, 0b1000, 0b0100, 0b1000));
     EXPECT_EQ(gobot::superdex::MakeContactLayerName(0x12U, 0x34U),
               "gobot_00000012_00000034");
 }

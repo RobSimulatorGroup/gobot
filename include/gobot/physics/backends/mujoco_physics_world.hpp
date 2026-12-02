@@ -221,6 +221,8 @@ private:
         int motor_actuator_id{-1};
         int position_actuator_id{-1};
         int velocity_actuator_id{-1};
+        bool position_actuator_is_standard{false};
+        bool velocity_actuator_is_standard{false};
         RealType position_stiffness{0.0};
         RealType position_damping{0.0};
         RealType velocity_damping{0.0};

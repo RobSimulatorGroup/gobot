@@ -310,3 +310,40 @@ def test_training_package_resolves_inputs_against_source_root(tmp_path, monkeypa
         assert manifest["configs"] == ["examples/g1_velocity/train/velocity.json"]
         for name, content in files.items():
             assert archive.extractfile(name).read().decode() == content
+
+
+def test_rsl_rl_cfg_to_dict_handles_dataclass_type_without_mutating_defaults():
+    from dataclasses import dataclass, field
+    from gobot.rl.rsl_rl import (
+        RslRlOnPolicyRunnerCfg,
+        RslRlPpoAlgorithmCfg,
+        rsl_rl_cfg_to_dict,
+    )
+
+    @dataclass
+    class CustomRunnerCfg(RslRlOnPolicyRunnerCfg):
+        experiment_name: str = "cartpole"
+        algorithm: RslRlPpoAlgorithmCfg = field(
+            default_factory=lambda: RslRlPpoAlgorithmCfg(entropy_coef=0.005)
+        )
+
+    assert rsl_rl_cfg_to_dict(RslRlOnPolicyRunnerCfg) == rsl_rl_cfg_to_dict(
+        RslRlOnPolicyRunnerCfg()
+    )
+    class_dict = rsl_rl_cfg_to_dict(CustomRunnerCfg)
+    instance_dict = rsl_rl_cfg_to_dict(CustomRunnerCfg())
+    assert class_dict == instance_dict
+    assert class_dict["experiment_name"] == "cartpole"
+    assert class_dict["algorithm"]["entropy_coef"] == 0.005
+
+
+def test_rsl_rl_dataclass_constructor_errors_propagate():
+    from gobot.rl.rsl_rl import rsl_rl_cfg_to_dict
+
+    @dataclass
+    class InvalidConfig:
+        def __post_init__(self):
+            raise TypeError("invalid training configuration")
+
+    with pytest.raises(TypeError, match="invalid training configuration"):
+        rsl_rl_cfg_to_dict(InvalidConfig)

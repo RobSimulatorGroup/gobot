@@ -114,6 +114,7 @@ bool LooksLikePositionActuator(const mjModel* model, int actuator_id) {
     const mjtNum* bias = model->actuator_biasprm + mjNBIAS * actuator_id;
     return model->actuator_gaintype[actuator_id] == mjGAIN_FIXED &&
            model->actuator_biastype[actuator_id] == mjBIAS_AFFINE &&
+           std::abs(bias[0]) <= kMuJoCoActuatorEpsilon &&
            std::abs(bias[1]) > kMuJoCoActuatorEpsilon &&
            std::abs(gain[0] + bias[1]) <= std::max<mjtNum>(1.0, std::abs(gain[0])) * 1.0e-6;
 }
@@ -123,9 +124,17 @@ bool LooksLikeVelocityActuator(const mjModel* model, int actuator_id) {
     const mjtNum* bias = model->actuator_biasprm + mjNBIAS * actuator_id;
     return model->actuator_gaintype[actuator_id] == mjGAIN_FIXED &&
            model->actuator_biastype[actuator_id] == mjBIAS_AFFINE &&
+           std::abs(bias[0]) <= kMuJoCoActuatorEpsilon &&
            std::abs(bias[1]) <= kMuJoCoActuatorEpsilon &&
            std::abs(bias[2]) > kMuJoCoActuatorEpsilon &&
            std::abs(gain[0] + bias[2]) <= std::max<mjtNum>(1.0, std::abs(gain[0])) * 1.0e-6;
+}
+
+bool LooksLikeCustomAffineActuator(const mjModel* model, int actuator_id) {
+    return model->actuator_gaintype[actuator_id] == mjGAIN_FIXED &&
+           model->actuator_biastype[actuator_id] == mjBIAS_AFFINE &&
+           !LooksLikePositionActuator(model, actuator_id) &&
+           !LooksLikeVelocityActuator(model, actuator_id);
 }
 
 MuJoCoJointActuatorIds FindActuatorsForJoint(const mjModel* model, int joint_id, const std::string& joint_name) {
@@ -135,8 +144,17 @@ MuJoCoJointActuatorIds FindActuatorsForJoint(const mjModel* model, int joint_id,
     }
 
     int fallback_actuator_id = -1;
+    int custom_affine_actuator_id = -1;
     for (int actuator_id = 0; actuator_id < model->nu; ++actuator_id) {
         if (!IsActuatorForJoint(model, actuator_id, joint_id)) {
+            continue;
+        }
+
+        const std::string actuator_name = GetMuJoCoName(model, mjOBJ_ACTUATOR, actuator_id);
+        if (EndsWith(actuator_name, "_affine") || LooksLikeCustomAffineActuator(model, actuator_id)) {
+            if (custom_affine_actuator_id < 0) {
+                custom_affine_actuator_id = actuator_id;
+            }
             continue;
         }
 
@@ -144,7 +162,6 @@ MuJoCoJointActuatorIds FindActuatorsForJoint(const mjModel* model, int joint_id,
             fallback_actuator_id = actuator_id;
         }
 
-        const std::string actuator_name = GetMuJoCoName(model, mjOBJ_ACTUATOR, actuator_id);
         if (ids.motor < 0 && (EndsWith(actuator_name, "_motor") ||
                               LooksLikeMotorActuator(model, actuator_id))) {
             ids.motor = actuator_id;
@@ -177,8 +194,12 @@ MuJoCoJointActuatorIds FindActuatorsForJoint(const mjModel* model, int joint_id,
     }
 
     const int named_joint_id = mj_name2id(model, mjOBJ_ACTUATOR, joint_name.c_str());
-    if (ids.motor < 0 && named_joint_id >= 0) {
+    if (ids.motor < 0 && named_joint_id >= 0 &&
+        !LooksLikeCustomAffineActuator(model, named_joint_id)) {
         ids.motor = named_joint_id;
+    }
+    if (ids.position < 0 && custom_affine_actuator_id >= 0) {
+        ids.position = custom_affine_actuator_id;
     }
     if (ids.motor < 0 && ids.position < 0 && ids.velocity < 0) {
         ids.motor = fallback_actuator_id;
@@ -197,14 +218,82 @@ void SetMotorActuator(mjModel* model, mjData* data, int actuator_id, RealType ef
     SetActuatorControl(model, data, actuator_id, effort);
 }
 
-void SetPositionActuator(mjModel* model, mjData* data, int actuator_id, RealType target, RealType stiffness) {
-    GOB_UNUSED(stiffness);
+void SetPositionActuator(mjModel* model,
+                         mjData* data,
+                         int actuator_id,
+                         RealType target,
+                         RealType stiffness,
+                         bool allow_gain_override,
+                         RealType damping = -1.0) {
     SetActuatorControl(model, data, actuator_id, target);
+    if (!allow_gain_override || !model || actuator_id < 0 || actuator_id >= model->nu) {
+        return;
+    }
+    if (std::isfinite(stiffness) && stiffness >= 0.0) {
+        model->actuator_gainprm[mjNGAIN * actuator_id + 0] = stiffness;
+        model->actuator_biasprm[mjNBIAS * actuator_id + 1] = -stiffness;
+    }
+    if (std::isfinite(damping) && damping >= 0.0) {
+        model->actuator_biasprm[mjNBIAS * actuator_id + 2] = -damping;
+    }
 }
 
-void SetVelocityActuator(mjModel* model, mjData* data, int actuator_id, RealType target, RealType damping) {
-    GOB_UNUSED(damping);
+void SetVelocityActuator(mjModel* model,
+                         mjData* data,
+                         int actuator_id,
+                         RealType target,
+                         RealType damping,
+                         bool allow_gain_override) {
     SetActuatorControl(model, data, actuator_id, target);
+    if (!allow_gain_override || !model || actuator_id < 0 || actuator_id >= model->nu) {
+        return;
+    }
+    if (std::isfinite(damping) && damping >= 0.0) {
+        model->actuator_gainprm[mjNGAIN * actuator_id + 0] = damping;
+        model->actuator_biasprm[mjNBIAS * actuator_id + 2] = -damping;
+    }
+}
+
+void RestoreBaselineActuatorGains(const mjModel* baseline, mjModel* env_model) {
+    if (!baseline || !env_model || baseline->nu != env_model->nu || baseline->nu <= 0) {
+        return;
+    }
+    std::copy_n(baseline->actuator_gainprm,
+                static_cast<std::size_t>(baseline->nu) * mjNGAIN,
+                env_model->actuator_gainprm);
+    std::copy_n(baseline->actuator_biasprm,
+                static_cast<std::size_t>(baseline->nu) * mjNBIAS,
+                env_model->actuator_biasprm);
+}
+
+bool HasNonTrivialActuatorModel(const JointActuatorModel& actuator_model) {
+    return actuator_model.command_delay_steps > 0 ||
+           actuator_model.command_deadband > 0.0 ||
+           actuator_model.command_slew_rate > 0.0 ||
+           std::abs(actuator_model.strength_scale - 1.0) > CMP_EPSILON ||
+           actuator_model.motor_velocity_limit > 0.0 ||
+           actuator_model.motor_stall_effort > 0.0;
+}
+
+Vector3 ComputeMuJoCoSubtreeCom(const mjModel* model, const mjData* data, int body_id) {
+    const int root_body_id = model->body_rootid[body_id];
+    return Vector3(static_cast<RealType>(data->subtree_com[3 * root_body_id + 0]),
+                   static_cast<RealType>(data->subtree_com[3 * root_body_id + 1]),
+                   static_cast<RealType>(data->subtree_com[3 * root_body_id + 2]));
+}
+
+Vector3 ComputeMuJoCoWorldPointVelocity(const mjModel* model,
+                                        const mjData* data,
+                                        int body_id,
+                                        const Vector3& world_point) {
+    const Vector3 angular(static_cast<RealType>(data->cvel[6 * body_id + 0]),
+                          static_cast<RealType>(data->cvel[6 * body_id + 1]),
+                          static_cast<RealType>(data->cvel[6 * body_id + 2]));
+    const Vector3 subtree_com_velocity(static_cast<RealType>(data->cvel[6 * body_id + 3]),
+                                       static_cast<RealType>(data->cvel[6 * body_id + 4]),
+                                       static_cast<RealType>(data->cvel[6 * body_id + 5]));
+    const Vector3 subtree_com = ComputeMuJoCoSubtreeCom(model, data, body_id);
+    return subtree_com_velocity + angular.cross(world_point - subtree_com);
 }
 
 const PhysicsLinkSnapshot* FindLinkSnapshot(const PhysicsRobotSnapshot& robot, const std::string& link_name) {
@@ -242,7 +331,8 @@ Vector3 FreeJointQvelToWorldAngularVelocity(const mjtNum* qpos, const Vector3& a
 #ifdef GOBOT_HAS_MUJOCO
 struct MuJoCoPhysicsWorld::RobotBatchLayout {
     struct JointView {
-        const MuJoCoJointBinding* binding{nullptr};
+        MuJoCoJointBinding* binding{nullptr};
+        const PhysicsJointSnapshot* snapshot{nullptr};
         RealType lower{0.0};
         RealType upper{0.0};
     };
@@ -417,6 +507,12 @@ void MuJoCoPhysicsWorld::Reset() {
     auto* model = static_cast<mjModel*>(ModelForEnvironment(0));
     auto* data = static_cast<mjData*>(DataForEnvironment(0));
     if (model && data) {
+        RestoreBaselineActuatorGains(static_cast<const mjModel*>(model_), model);
+        for (MuJoCoJointBinding& binding : joint_bindings_) {
+            if (!binding.controllers.empty()) {
+                binding.controllers[0].Reset();
+            }
+        }
         if (!environment_states_.empty()) {
             environment_states_[0] = scene_state_;
         }
@@ -581,6 +677,12 @@ PhysicsStepResult MuJoCoPhysicsWorld::Step(RealType delta_time) {
     if (!result.completed) {
         SetLastError(result.error);
         return result;
+    }
+    try {
+        mujoco_detail::MuJoCoBatch::RefreshKinematics(model, data);
+    } catch (const std::exception& error) {
+        SetLastError(error.what());
+        return {.state_valid = false, .error = error.what()};
     }
     {
         GOBOT_PROFILE_ZONE("MuJoCoPhysicsWorld::SyncStateFromMuJoCo");
@@ -771,6 +873,7 @@ bool MuJoCoPhysicsWorld::ResetEnvironment(std::size_t environment_index) {
         return false;
     }
 
+    RestoreBaselineActuatorGains(static_cast<const mjModel*>(model_), model);
     EnvironmentState(environment_index) = MakeSceneStateFromSnapshot();
     for (MuJoCoJointBinding& binding : joint_bindings_) {
         if (environment_index < binding.controllers.size()) {
@@ -807,6 +910,12 @@ bool MuJoCoPhysicsWorld::StepEnvironment(std::size_t environment_index, RealType
     const auto result = StepEnvironmentTick(environment_index, delta_time);
     if (!result.completed) {
         SetLastError(result.error);
+        return false;
+    }
+    try {
+        mujoco_detail::MuJoCoBatch::RefreshKinematics(model, data);
+    } catch (const std::exception& error) {
+        SetLastError(error.what());
         return false;
     }
     {
@@ -907,7 +1016,12 @@ bool MuJoCoPhysicsWorld::StepEnvironmentBatchInternal(RealType delta_time,
                     model->opt.timestep = delta_time;
                     ApplyControlsToMuJoCo(environment_index, delta_time);
                     ApplyExternalForcesToMuJoCo(environment_index);
-                }, {}, [this](int environment_index) { SyncStateFromMuJoCo(environment_index); });
+                }, {}, {});
+        for (std::size_t i = 0; i < environment_count; ++i) {
+            auto access = batch_runtime_->Access(static_cast<int>(i));
+            mujoco_detail::MuJoCoBatch::RefreshKinematics(batch_runtime_->Model(i), batch_runtime_->Data(i));
+            SyncStateFromMuJoCo(i);
+        }
     } catch (const std::exception& error) {
         SetLastError(error.what());
         return false;
@@ -1193,6 +1307,7 @@ bool MuJoCoPhysicsWorld::ResetEnvironmentRobotStates(const std::vector<PhysicsEn
             SetLastError("MuJoCo environment data is unavailable.");
             return false;
         }
+        RestoreBaselineActuatorGains(static_cast<const mjModel*>(model_), model);
         EnvironmentState(environment_index) = MakeSceneStateFromSnapshot();
         PhysicsSceneState& state = EnvironmentState(environment_index);
         for (MuJoCoJointBinding& binding : joint_bindings_) {
@@ -1493,8 +1608,8 @@ bool MuJoCoPhysicsWorld::StepRobotBatch(const PhysicsRobotBatchStepRequest& requ
 
         layout->joint_views.reserve(request.joint_names.size());
         for (const std::string& joint_name : request.joint_names) {
-            const MuJoCoJointBinding* selected_binding = nullptr;
-            for (const MuJoCoJointBinding& binding : joint_bindings_) {
+            MuJoCoJointBinding* selected_binding = nullptr;
+            for (MuJoCoJointBinding& binding : joint_bindings_) {
                 if (binding.robot_index != layout->robot_index ||
                     binding.joint_index >= layout->robot_snapshot->joints.size() ||
                     layout->robot_snapshot->joints[binding.joint_index].name != joint_name) {
@@ -1508,10 +1623,14 @@ bool MuJoCoPhysicsWorld::StepRobotBatch(const PhysicsRobotBatchStepRequest& requ
                              "' has no joint '" + joint_name + "'");
                 return false;
             }
+            if (selected_binding->joint_type != mjJNT_SLIDE && selected_binding->joint_type != mjJNT_HINGE) {
+                SetLastError(fmt::format("Joint '{}' does not support scalar position control.", joint_name));
+                return false;
+            }
             const PhysicsJointSnapshot& joint_snapshot =
                     layout->robot_snapshot->joints[selected_binding->joint_index];
             layout->joint_views.push_back(
-                    {selected_binding, joint_snapshot.lower_limit, joint_snapshot.upper_limit});
+                    {selected_binding, &joint_snapshot, joint_snapshot.lower_limit, joint_snapshot.upper_limit});
         }
 
         layout->link_views.reserve(layout->resolved_link_names.size());
@@ -1725,6 +1844,129 @@ bool MuJoCoPhysicsWorld::StepRobotBatch(const PhysicsRobotBatchStepRequest& requ
             active_shape_group_count,
             0);
 
+    const auto uses_default_damping = [&](const MuJoCoJointBinding& binding) {
+        return request.joint_velocity_damping.empty() && binding.velocity_actuator_id < 0 &&
+               binding.position_damping <= 0.0 && binding.passive_damping <= 0.0 &&
+               settings_.default_joint_gains.velocity_damping > 0.0;
+    };
+    bool requires_per_tick_control = false;
+    for (const RobotBatchLayout::JointView& joint_view : joint_views) {
+        MuJoCoJointBinding* binding = joint_view.binding;
+        if (binding->controllers.size() < environment_count) {
+            binding->controllers.resize(environment_count, JointController(settings_.default_joint_gains));
+        }
+        if (joint_view.snapshot != nullptr) {
+            for (std::size_t env = 0; env < environment_count; ++env) {
+                binding->controllers[env].SetActuatorModel(joint_view.snapshot->actuator_model);
+            }
+            if (HasNonTrivialActuatorModel(joint_view.snapshot->actuator_model)) {
+                requires_per_tick_control = true;
+            }
+        }
+        if (binding->position_actuator_id < 0 || uses_default_damping(*binding)) {
+            requires_per_tick_control = true;
+        }
+    }
+
+    auto apply_batch_joint_controls = [&](std::size_t environment_index, mjModel* env_model, mjData* data) {
+        const std::size_t joint_row = environment_index * joint_views.size();
+        for (std::size_t joint_index = 0; joint_index < joint_views.size(); ++joint_index) {
+            MuJoCoJointBinding* binding = joint_views[joint_index].binding;
+            const PhysicsJointSnapshot* joint_snapshot = joint_views[joint_index].snapshot;
+            const RealType target_position = request.target_positions[joint_row + joint_index];
+            const bool has_override_stiffness = !request.joint_position_stiffness.empty();
+            const bool has_override_damping = !request.joint_velocity_damping.empty();
+
+            if (binding->position_actuator_id >= 0) {
+                const int actuator_id = binding->position_actuator_id;
+                if (actuator_id >= env_model->nu) {
+                    throw std::runtime_error(fmt::format(
+                            "Joint '{}' has an out-of-range position actuator.",
+                            request.joint_names[joint_index]));
+                }
+                RealType applied_target = target_position;
+                RealType strength_scale = 1.0;
+                if (joint_snapshot != nullptr && HasNonTrivialActuatorModel(joint_snapshot->actuator_model)) {
+                    JointController& controller = binding->controllers[environment_index];
+                    JointControllerState controller_state;
+                    if (binding->qpos_address >= 0 && binding->qpos_address < env_model->nq) {
+                        controller_state.position = static_cast<RealType>(data->qpos[binding->qpos_address]);
+                    }
+                    if (binding->dof_address >= 0 && binding->dof_address < env_model->nv) {
+                        controller_state.velocity = static_cast<RealType>(data->qvel[binding->dof_address]);
+                    }
+                    JointControllerCommand raw_command;
+                    raw_command.mode = PhysicsJointControlMode::Position;
+                    raw_command.target_position = target_position;
+                    const JointControllerCommand processed =
+                            controller.ProcessCommand(controller_state, raw_command, settings_.fixed_time_step);
+                    applied_target = processed.target_position;
+                    strength_scale = controller.GetStrengthScaleAtVelocity(controller_state.velocity);
+                }
+
+                const RealType base_stiffness =
+                        has_override_stiffness
+                                ? request.joint_position_stiffness[joint_row + joint_index]
+                                : (binding->position_stiffness > 0.0
+                                           ? binding->position_stiffness
+                                           : settings_.default_joint_gains.position_stiffness);
+                const RealType base_damping =
+                        has_override_damping
+                                ? request.joint_velocity_damping[joint_row + joint_index]
+                                : binding->position_damping;
+                SetPositionActuator(env_model, data, actuator_id, applied_target,
+                                    base_stiffness * strength_scale, binding->position_actuator_is_standard,
+                                    base_damping * strength_scale);
+                if (binding->velocity_actuator_id >= 0 && settings_.default_joint_gains.velocity_damping > 0.0) {
+                    const RealType damping = binding->velocity_damping > 0.0
+                                                     ? binding->velocity_damping
+                                                     : settings_.default_joint_gains.velocity_damping;
+                    SetVelocityActuator(env_model, data, binding->velocity_actuator_id, 0.0,
+                                        damping * strength_scale, binding->velocity_actuator_is_standard);
+                } else if (uses_default_damping(*binding) &&
+                           binding->dof_address >= 0 &&
+                           binding->dof_address < env_model->nv) {
+                    data->qfrc_applied[binding->dof_address] =
+                            -settings_.default_joint_gains.velocity_damping * data->qvel[binding->dof_address];
+                }
+                continue;
+            }
+
+            if (binding->dof_address < 0 || binding->dof_address >= env_model->nv) {
+                throw std::runtime_error(fmt::format(
+                        "Joint '{}' has no controllable DOF for position control.",
+                        request.joint_names[joint_index]));
+            }
+            JointController& controller = binding->controllers[environment_index];
+            JointControllerGains gains = settings_.default_joint_gains;
+            if (has_override_stiffness) {
+                gains.position_stiffness = request.joint_position_stiffness[joint_row + joint_index];
+            }
+            if (has_override_damping) {
+                gains.velocity_damping = request.joint_velocity_damping[joint_row + joint_index];
+            }
+            controller.SetGains(gains);
+            JointControllerState controller_state;
+            if (binding->qpos_address >= 0 && binding->qpos_address < env_model->nq) {
+                controller_state.position = static_cast<RealType>(data->qpos[binding->qpos_address]);
+            }
+            controller_state.velocity = static_cast<RealType>(data->qvel[binding->dof_address]);
+            JointControllerCommand command;
+            command.mode = PhysicsJointControlMode::Position;
+            command.target_position = target_position;
+            const JointControllerLimits limits =
+                    joint_snapshot != nullptr ? MakeJointControllerLimits(*joint_snapshot)
+                                              : JointControllerLimits{};
+            const RealType effort =
+                    controller.ComputeEffort(controller_state, command, limits, settings_.fixed_time_step);
+            if (binding->motor_actuator_id >= 0) {
+                SetMotorActuator(env_model, data, binding->motor_actuator_id, effort);
+            } else {
+                data->qfrc_applied[binding->dof_address] = effort;
+            }
+        }
+    };
+
     std::vector<std::uint8_t> constants_changed_by_environment(environment_count, 0);
     const bool prepared = RunEnvironmentBatchTask(
             environment_count,
@@ -1741,35 +1983,15 @@ bool MuJoCoPhysicsWorld::StepRobotBatch(const PhysicsRobotBatchStepRequest& requ
 
                 ApplyMuJoCoOptions(&env_model->opt, settings_);
                 env_model->opt.timestep = settings_.fixed_time_step;
-                if (env_model->nv > 0) {
+                if (request.ticks > 0 && env_model->nv > 0) {
                     mju_zero(data->qfrc_applied, env_model->nv);
                 }
                 if (env_model->nbody > 0) {
                     mju_zero(data->xfrc_applied, 6 * env_model->nbody);
                 }
 
-                const std::size_t joint_row = environment_index * joint_views.size();
-                for (std::size_t joint_index = 0; joint_index < joint_views.size(); ++joint_index) {
-                    const MuJoCoJointBinding* binding = joint_views[joint_index].binding;
-                    const int actuator_id = binding->position_actuator_id >= 0
-                                                    ? binding->position_actuator_id
-                                                    : binding->motor_actuator_id;
-                    if (actuator_id < 0 || actuator_id >= env_model->nu) {
-                        throw std::runtime_error(fmt::format(
-                                "Joint '{}' has no position-control actuator.",
-                                request.joint_names[joint_index]));
-                    }
-                    data->ctrl[actuator_id] = request.target_positions[joint_row + joint_index];
-
-                    if (!request.joint_position_stiffness.empty()) {
-                        const RealType stiffness = request.joint_position_stiffness[joint_row + joint_index];
-                        env_model->actuator_gainprm[mjNGAIN * actuator_id + 0] = stiffness;
-                        env_model->actuator_biasprm[mjNBIAS * actuator_id + 1] = -stiffness;
-                    }
-                    if (!request.joint_velocity_damping.empty()) {
-                        const RealType damping = request.joint_velocity_damping[joint_row + joint_index];
-                        env_model->actuator_biasprm[mjNBIAS * actuator_id + 2] = -damping;
-                    }
+                if (request.ticks > 0 && !requires_per_tick_control) {
+                    apply_batch_joint_controls(environment_index, env_model, data);
                 }
 
                 bool constants_changed = false;
@@ -1863,9 +2085,19 @@ bool MuJoCoPhysicsWorld::StepRobotBatch(const PhysicsRobotBatchStepRequest& requ
             }
         }
         std::vector<std::uint64_t> completed_ticks(environment_count, 0);
+        std::function<void(int)> before_tick_callback;
+        if (requires_per_tick_control && request.ticks > 0) {
+            before_tick_callback = [&](int environment_index) {
+                auto* env_model = static_cast<mjModel*>(ModelForEnvironment(environment_index));
+                auto* data = static_cast<mjData*>(DataForEnvironment(environment_index));
+                if (env_model != nullptr && data != nullptr) {
+                    apply_batch_joint_controls(static_cast<std::size_t>(environment_index), env_model, data);
+                }
+            };
+        }
         batch_runtime_->Advance(static_cast<int>(environment_count),
                 static_cast<int>(ResolveBatchWorkerCount(request.worker_count, environment_count)),
-                request.ticks, {}, [&](int environment_index) {
+                request.ticks, before_tick_callback, [&](int environment_index) {
                     if (!request.collect_contact_history || request.ticks == 0) return;
                     const std::uint64_t tick = completed_ticks[environment_index]++;
                     auto* env_model = static_cast<mjModel*>(ModelForEnvironment(environment_index));
@@ -2103,21 +2335,11 @@ bool MuJoCoPhysicsWorld::StepRobotBatch(const PhysicsRobotBatchStepRequest& requ
         angular_velocity[position_offset + 0] = static_cast<RealType>(data->cvel[6 * body_id + 0]);
         angular_velocity[position_offset + 1] = static_cast<RealType>(data->cvel[6 * body_id + 1]);
         angular_velocity[position_offset + 2] = static_cast<RealType>(data->cvel[6 * body_id + 2]);
-        const Vector3 angular(data->cvel[6 * body_id + 0],
-                              data->cvel[6 * body_id + 1],
-                              data->cvel[6 * body_id + 2]);
-        const Vector3 center_of_mass_velocity(data->cvel[6 * body_id + 3],
-                                              data->cvel[6 * body_id + 4],
-                                              data->cvel[6 * body_id + 5]);
-        const int root_body_id = model_for_env->body_rootid[body_id];
-        const Vector3 subtree_center_of_mass(data->subtree_com[3 * root_body_id + 0],
-                                             data->subtree_com[3 * root_body_id + 1],
-                                             data->subtree_com[3 * root_body_id + 2]);
-        const Vector3 body_position(data->xpos[3 * body_id + 0],
-                                    data->xpos[3 * body_id + 1],
-                                    data->xpos[3 * body_id + 2]);
+        const Vector3 body_position(static_cast<RealType>(data->xpos[3 * body_id + 0]),
+                                    static_cast<RealType>(data->xpos[3 * body_id + 1]),
+                                    static_cast<RealType>(data->xpos[3 * body_id + 2]));
         const Vector3 body_velocity =
-                center_of_mass_velocity - angular.cross(subtree_center_of_mass - body_position);
+                ComputeMuJoCoWorldPointVelocity(model_for_env, data, body_id, body_position);
         linear_velocity[position_offset + 0] = body_velocity.x();
         linear_velocity[position_offset + 1] = body_velocity.y();
         linear_velocity[position_offset + 2] = body_velocity.z();
@@ -2153,7 +2375,8 @@ bool MuJoCoPhysicsWorld::StepRobotBatch(const PhysicsRobotBatchStepRequest& requ
             if (binding->dof_address >= 0 && binding->dof_address < env_model->nv) {
                 arrays.joint_velocity[offset] = static_cast<RealType>(data->qvel[binding->dof_address]);
                 arrays.joint_acceleration[offset] = static_cast<RealType>(data->qacc[binding->dof_address]);
-                arrays.joint_effort[offset] = static_cast<RealType>(data->qfrc_actuator[binding->dof_address]);
+                arrays.joint_effort[offset] = static_cast<RealType>(
+                        data->qfrc_actuator[binding->dof_address] + data->qfrc_applied[binding->dof_address]);
             }
         }
 
@@ -2652,6 +2875,9 @@ void MuJoCoPhysicsWorld::BuildJointBindings() {
             binding.position_actuator_id = actuator_ids.position;
             binding.velocity_actuator_id = actuator_ids.velocity;
             if (binding.position_actuator_id >= 0) {
+                binding.position_actuator_is_standard =
+                        !EndsWith(GetMuJoCoName(model, mjOBJ_ACTUATOR, binding.position_actuator_id), "_affine") &&
+                        LooksLikePositionActuator(model, binding.position_actuator_id);
                 binding.position_stiffness =
                         std::abs(model->actuator_gainprm[mjNGAIN * binding.position_actuator_id + 0]);
                 if (model->actuator_biastype[binding.position_actuator_id] == mjBIAS_AFFINE) {
@@ -2662,6 +2888,8 @@ void MuJoCoPhysicsWorld::BuildJointBindings() {
                 }
             }
             if (binding.velocity_actuator_id >= 0) {
+                binding.velocity_actuator_is_standard =
+                        LooksLikeVelocityActuator(model, binding.velocity_actuator_id);
                 binding.velocity_damping =
                         std::abs(model->actuator_gainprm[mjNGAIN * binding.velocity_actuator_id + 0]);
             }
@@ -2916,6 +3144,8 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
                     if (binding.position_actuator_id >= 0) {
                         const JointControllerCommand command = controller.ProcessCommand(
                                 controller_state, MakeJointControllerCommand(joint_state), delta_time);
+                        const RealType strength_scale =
+                                controller.GetStrengthScaleAtVelocity(controller_state.velocity);
                         const RealType stiffness = binding.position_stiffness > 0.0
                                                            ? binding.position_stiffness
                                                            : settings_.default_joint_gains.position_stiffness;
@@ -2923,8 +3153,11 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
                                             data,
                                             binding.position_actuator_id,
                                             command.target_position,
-                                            stiffness * controller.GetStrengthScaleAtVelocity(
-                                                                controller_state.velocity));
+                                            stiffness * strength_scale,
+                                            binding.position_actuator_is_standard,
+                                            binding.position_damping > 0.0
+                                                    ? binding.position_damping * strength_scale
+                                                    : -1.0);
                         if (binding.velocity_actuator_id >= 0 && settings_.default_joint_gains.velocity_damping > 0.0) {
                             const RealType damping = binding.velocity_damping > 0.0
                                                              ? binding.velocity_damping
@@ -2933,8 +3166,8 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
                                                 data,
                                                 binding.velocity_actuator_id,
                                                 command.target_velocity,
-                                                damping * controller.GetStrengthScaleAtVelocity(
-                                                              controller_state.velocity));
+                                                damping * strength_scale,
+                                                binding.velocity_actuator_is_standard);
                         } else if (binding.position_damping <= 0.0 &&
                                    binding.passive_damping <= 0.0 &&
                                    settings_.default_joint_gains.velocity_damping > 0.0) {
@@ -2965,7 +3198,8 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
                                             binding.velocity_actuator_id,
                                             command.target_velocity,
                                             damping * controller.GetStrengthScaleAtVelocity(
-                                                              controller_state.velocity));
+                                                              controller_state.velocity),
+                                            binding.velocity_actuator_is_standard);
                     } else {
                         const RealType effort = controller.ComputeEffort(controller_state,
                                                                          MakeJointControllerCommand(joint_state),
@@ -3005,6 +3239,12 @@ void MuJoCoPhysicsWorld::ApplyExternalForcesToMuJoCo(std::size_t environment_ind
     if (external_forces_.empty()) {
         return;
     }
+
+    // Refresh body poses, COMs, and spatial velocities so spring/wrench
+    // computations between consecutive ticks observe post-integration state.
+    mj_kinematics(model, data);
+    mj_comPos(model, data);
+    mj_comVel(model, data);
 
     for (const PhysicsExternalForce& external_force : external_forces_) {
         auto binding_iter = std::find_if(link_bindings_.begin(),
@@ -3049,14 +3289,8 @@ void MuJoCoPhysicsWorld::ApplyExternalForcesToMuJoCo(std::size_t environment_ind
 
         Vector3 force = external_force.force;
         if (external_force.use_spring) {
-            const Vector3 moment_arm = world_point - body_com;
-            const Vector3 link_velocity{static_cast<RealType>(data->cvel[6 * body_id + 3]),
-                                        static_cast<RealType>(data->cvel[6 * body_id + 4]),
-                                        static_cast<RealType>(data->cvel[6 * body_id + 5])};
-            const Vector3 link_angular_velocity{static_cast<RealType>(data->cvel[6 * body_id + 0]),
-                                                static_cast<RealType>(data->cvel[6 * body_id + 1]),
-                                                static_cast<RealType>(data->cvel[6 * body_id + 2])};
-            const Vector3 point_velocity = link_velocity + link_angular_velocity.cross(moment_arm);
+            const Vector3 point_velocity =
+                    ComputeMuJoCoWorldPointVelocity(model, data, body_id, world_point);
             const RealType mass = model->body_mass[body_id] > mjMINVAL
                     ? static_cast<RealType>(model->body_mass[body_id])
                     : 1.0;
@@ -3143,9 +3377,8 @@ void MuJoCoPhysicsWorld::SyncStateFromMuJoCo(std::size_t environment_index) {
         link_state.angular_velocity = Vector3(data->cvel[6 * binding.body_id + 0],
                                               data->cvel[6 * binding.body_id + 1],
                                               data->cvel[6 * binding.body_id + 2]);
-        link_state.linear_velocity = Vector3(data->cvel[6 * binding.body_id + 3],
-                                             data->cvel[6 * binding.body_id + 4],
-                                             data->cvel[6 * binding.body_id + 5]);
+        link_state.linear_velocity = ComputeMuJoCoWorldPointVelocity(
+                model, data, binding.body_id, transform.translation());
     }
 
     for (const MuJoCoJointBinding& binding : joint_bindings_) {
