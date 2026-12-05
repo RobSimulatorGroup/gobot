@@ -72,6 +72,13 @@ public:
 private:
     friend class VariantSerializer;
 
+    struct ExternalResourceEntry {
+        std::string type;
+        std::string path;
+        std::string id;
+    };
+
+    std::string RegisterExternalResource(const Ref<Resource>& resource);
     void FindResources(const Variant &variant, bool main = false);
     void FindSceneResources(const Ref<PackedScene>& packed_scene);
     Json SaveSceneNodes();
@@ -80,6 +87,8 @@ private:
     Ref<PackedScene> packed_scene_;
     std::string local_path_;
     std::unordered_map<Ref<Resource>, std::string> external_resources_;
+    std::unordered_map<std::string, std::string> external_resource_ids_by_key_;
+    std::vector<ExternalResourceEntry> external_resource_entries_;
     std::unordered_map<Ref<Resource>, std::string> internal_resources_;
     std::vector<Ref<Resource>> saved_resources_;
     std::unordered_set<Ref<Resource>> resource_set_;

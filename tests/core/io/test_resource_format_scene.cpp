@@ -1855,3 +1855,45 @@ TEST_F(TestResourceFormatScene, material_map_round_trips_typed_references_and_re
     std::ofstream(disk_path) << document;
     EXPECT_FALSE(load().IsValid());
 }
+
+TEST_F(TestResourceFormatScene, deduplicates_external_resources_sharing_type_and_path) {
+    using namespace gobot;
+
+    auto* root = Object::New<Node3D>();
+    root->SetName("Root");
+
+    auto mesh_a = MakeRef<Mesh>();
+    mesh_a->SetPathWithoutCache("res://meshes/shared_link.stl");
+    auto mesh_b = MakeRef<Mesh>();
+    mesh_b->SetPathWithoutCache("res://meshes/shared_link.stl");
+    ASSERT_NE(mesh_a.Get(), mesh_b.Get());
+
+    auto* left = Object::New<MeshInstance3D>();
+    left->SetName("Left");
+    left->SetMesh(mesh_a);
+    root->AddChild(left);
+
+    auto* right = Object::New<MeshInstance3D>();
+    right->SetName("Right");
+    right->SetMesh(mesh_b);
+    root->AddChild(right);
+
+    auto packed = MakeRef<PackedScene>();
+    ASSERT_TRUE(packed->Pack(root));
+    Object::Delete(root);
+
+    const std::string scene_path = "res://dedup_ext_resources.jscn";
+    ASSERT_TRUE(ResourceSaver::Save(packed, scene_path));
+
+    const Json saved = LoadJsonFile(project_settings.GlobalizePath(scene_path));
+    ASSERT_TRUE(saved.contains("__EXT_RESOURCES__"));
+    ASSERT_EQ(saved["__EXT_RESOURCES__"].size(), 1u);
+    EXPECT_EQ(saved["__EXT_RESOURCES__"][0]["__TYPE__"], "Mesh");
+    EXPECT_EQ(saved["__EXT_RESOURCES__"][0]["__PATH__"], "res://meshes/shared_link.stl");
+
+    const std::string expected_ref =
+            "ExtResource(" + saved["__EXT_RESOURCES__"][0]["__ID__"].get<std::string>() + ")";
+    ASSERT_EQ(saved["__NODES__"].size(), 3u);
+    EXPECT_EQ(saved["__NODES__"][1]["properties"]["mesh"], expected_ref);
+    EXPECT_EQ(saved["__NODES__"][2]["properties"]["mesh"], expected_ref);
+}

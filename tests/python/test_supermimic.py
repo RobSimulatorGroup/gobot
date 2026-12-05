@@ -60,9 +60,14 @@ def reference():
 
 def assert_tree(actual, expected, *, parameters=False):
     if isinstance(expected, torch.Tensor):
-        torch.testing.assert_close(
-            actual, expected, atol=1e-6 if parameters else 1e-5, rtol=1e-4
-        )
+        # Cross-CPU float32 GEMM/oneDNN kernels differ by a few ULPs, which
+        # scales with tensor magnitude over 32-step BPTT and through Muon's
+        # Newton-Schulz orthogonalization in multi-step policy updates.
+        atol = 5e-5 if parameters else 1e-4
+        if expected.is_floating_point() and expected.numel() > 0:
+            scale = float(expected.abs().max().item())
+            atol = max(atol, scale * 5e-6)
+        torch.testing.assert_close(actual, expected, atol=atol, rtol=1e-4)
     elif isinstance(expected, dict):
         assert actual.keys() == expected.keys()
         for key, value in expected.items():

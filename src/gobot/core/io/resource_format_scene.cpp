@@ -686,7 +686,7 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
                               node_name);
                     return false;
                 }
-                external_resources_[instance] = Resource::GenerateResourceUniqueId();
+                RegisterExternalResource(instance);
             }
         }
     }
@@ -696,11 +696,11 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
     root["__META_TYPE__"] = packed_scene_.IsValid() ? "SCENE" : "RESOURCE";
 
     root["__EXT_RESOURCES__"] = Json::array();
-    for (const auto& [res, id]: external_resources_) {
+    for (const auto& entry : external_resource_entries_) {
         Json ext_res;
-        ext_res["__TYPE__"] = res->GetClassStringName();
-        ext_res["__PATH__"] = res->GetPath();
-        ext_res["__ID__"] = id;
+        ext_res["__TYPE__"] = entry.type;
+        ext_res["__PATH__"] = entry.path;
+        ext_res["__ID__"] = entry.id;
         root["__EXT_RESOURCES__"].push_back(ext_res);
     }
 
@@ -925,6 +925,36 @@ Json ResourceFormatSaverSceneInstance::SaveSceneNodes() {
     return nodes_json;
 }
 
+std::string ResourceFormatSaverSceneInstance::RegisterExternalResource(const Ref<Resource>& resource) {
+    if (!resource.IsValid()) {
+        return {};
+    }
+    if (const auto existing = external_resources_.find(resource); existing != external_resources_.end()) {
+        return existing->second;
+    }
+
+    const std::string type(resource->GetClassStringName());
+    const std::string path = resource->GetPath();
+    std::string key;
+    key.reserve(type.size() + 1 + path.size());
+    key.append(type);
+    key.push_back('\0');
+    key.append(path);
+
+    if (const auto existing_by_key = external_resource_ids_by_key_.find(key);
+        existing_by_key != external_resource_ids_by_key_.end()) {
+        external_resources_[resource] = existing_by_key->second;
+        return existing_by_key->second;
+    }
+
+    const std::string id = std::to_string(external_resource_entries_.size() + 1) + "_" +
+                           Resource::GenerateResourceUniqueId();
+    external_resource_ids_by_key_.emplace(std::move(key), id);
+    external_resource_entries_.push_back({type, path, id});
+    external_resources_[resource] = id;
+    return id;
+}
+
 void ResourceFormatSaverSceneInstance::FindResources(const Variant &variant, bool main) {
     auto type = variant.get_type();
     auto type_category = GetTypeCategory(type);
@@ -946,7 +976,7 @@ void ResourceFormatSaverSceneInstance::FindResources(const Variant &variant, boo
                 return;
             }
 
-            external_resources_[res] = std::to_string(external_resources_.size() + 1) + "_" + Resource::GenerateResourceUniqueId();
+            RegisterExternalResource(res);
             return;
         }
 
