@@ -19,8 +19,10 @@
 #include <gobot/core/io/resource_format_scene.hpp>
 #include <gobot/core/io/resource_loader.hpp>
 #include <gobot/core/io/resource_saver.hpp>
+#include <gobot/editor/edited_scene.hpp>
 #include <gobot/editor/editor.hpp>
 #include <gobot/editor/editor_viewport_renderer.hpp>
+#include <gobot/editor/imgui/python_panel.hpp>
 #include <gobot/editor/imgui/resource_panel.hpp>
 #include <gobot/editor/imgui/scene_editor_panel.hpp>
 #include <gobot/editor/property_inspector/editor_inspector.hpp>
@@ -32,6 +34,7 @@
 #include <gobot/scene/mesh_instance_3d.hpp>
 #include <gobot/scene/node_3d.hpp>
 #include <gobot/scene/resources/array_mesh.hpp>
+#include <gobot/scene/resources/material.hpp>
 #include <gobot/scene/resources/packed_scene.hpp>
 #include <gobot/scene/resources/primitive_mesh.hpp>
 #include <gobot/scene/scene_command.hpp>
@@ -541,4 +544,192 @@ TEST(TestEditorInteractions, MovingUncachedOpenSceneMeshAndActiveScenePathAndRel
     gobot::ResourceSaver::RemoveResourceFormatSaver(ply_saver);
     std::filesystem::remove_all(project_dir);
 #endif
+}
+
+TEST(TestEditorInteractions, move_updates_external_jres_references_for_cold_reload_and_undo) {
+    const auto project_dir =
+            std::filesystem::temp_directory_path() /
+            ("gobot-jres-move-test-" + gobot::Resource::GenerateResourceUniqueId());
+    std::filesystem::create_directories(project_dir / "assets");
+    std::filesystem::create_directories(project_dir / "shared");
+    std::filesystem::create_directories(project_dir / "archive");
+
+    gobot::ProjectSettings project_settings;
+    ASSERT_TRUE(project_settings.SetProjectPath(project_dir.string()));
+
+    auto render_server = std::make_unique<gobot::RenderServer>();
+    auto scene_loader = gobot::MakeRef<gobot::ResourceFormatLoaderScene>();
+    auto scene_saver = gobot::MakeRef<gobot::ResourceFormatSaverScene>();
+    gobot::ResourceLoader::AddResourceFormatLoader(scene_loader, true);
+    gobot::ResourceSaver::AddResourceFormatSaver(scene_saver, true);
+
+    {
+        auto material = gobot::MakeRef<gobot::PBRMaterial3D>();
+        material->SetAlbedo({1.0f, 0.0f, 0.0f, 1.0f});
+        material->SetPathWithoutCache("res://assets/red.jres");
+        ASSERT_TRUE(gobot::ResourceSaver::Save(material, "res://assets/red.jres"));
+
+        auto mesh = gobot::MakeRef<gobot::BoxMesh>();
+        mesh->SetMaterial(material);
+        mesh->SetPathWithoutCache("res://shared/part.jres");
+        ASSERT_TRUE(gobot::ResourceSaver::Save(mesh, "res://shared/part.jres"));
+
+        auto* root = gobot::Object::New<gobot::Node3D>();
+        root->SetName("World");
+        auto* part = gobot::Object::New<gobot::MeshInstance3D>();
+        part->SetName("Part");
+        part->SetMesh(mesh);
+        root->AddChild(part);
+
+        auto packed = gobot::MakeRef<gobot::PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        ASSERT_TRUE(gobot::ResourceSaver::Save(packed, "res://world.jscn"));
+        gobot::Object::Delete(root);
+    }
+
+    auto* edited = gobot::Object::New<gobot::EditedScene>();
+    ASSERT_TRUE(edited->LoadFromPath("res://world.jscn"));
+
+    gobot::RenameResourceFileCommand move(
+            "res://assets", "res://archive/assets", edited->GetRoot()->GetInstanceId());
+    ASSERT_TRUE(move.Do());
+    ASSERT_TRUE(edited->SaveToPath("res://world.jscn"));
+
+    auto* part = gobot::Object::PointerCastTo<gobot::MeshInstance3D>(edited->GetRoot()->GetChild(0));
+    ASSERT_NE(part, nullptr);
+    auto box = gobot::dynamic_pointer_cast<gobot::BoxMesh>(part->GetMesh());
+    ASSERT_TRUE(box.IsValid());
+    ASSERT_TRUE(box->GetMaterial().IsValid());
+    EXPECT_EQ(box->GetMaterial()->GetPath(), "res://archive/assets/red.jres");
+
+    {
+        gobot::Json stored_mesh;
+        std::ifstream(project_dir / "shared" / "part.jres") >> stored_mesh;
+        ASSERT_TRUE(stored_mesh.contains("__EXT_RESOURCES__"));
+        ASSERT_FALSE(stored_mesh["__EXT_RESOURCES__"].empty());
+        EXPECT_EQ(stored_mesh["__EXT_RESOURCES__"][0]["__PATH__"], "res://archive/assets/red.jres");
+    }
+
+    auto cold_moved = gobot::ResourceLoader::Load(
+            "res://world.jscn", "PackedScene", gobot::ResourceFormatLoader::CacheMode::Ignore);
+    EXPECT_TRUE(cold_moved.IsValid());
+    cold_moved.Reset();
+
+    ASSERT_TRUE(move.Undo());
+    ASSERT_TRUE(edited->SaveToPath("res://world.jscn"));
+    EXPECT_EQ(box->GetMaterial()->GetPath(), "res://assets/red.jres");
+
+    {
+        gobot::Json undone_mesh;
+        std::ifstream(project_dir / "shared" / "part.jres") >> undone_mesh;
+        ASSERT_TRUE(undone_mesh.contains("__EXT_RESOURCES__"));
+        ASSERT_FALSE(undone_mesh["__EXT_RESOURCES__"].empty());
+        EXPECT_EQ(undone_mesh["__EXT_RESOURCES__"][0]["__PATH__"], "res://assets/red.jres");
+    }
+
+    auto cold_undone = gobot::ResourceLoader::Load(
+            "res://world.jscn", "PackedScene", gobot::ResourceFormatLoader::CacheMode::Ignore);
+    EXPECT_TRUE(cold_undone.IsValid());
+    cold_undone.Reset();
+
+    box.Reset();
+    gobot::Object::Delete(edited);
+    gobot::ResourceLoader::RemoveResourceFormatLoader(scene_loader);
+    gobot::ResourceSaver::RemoveResourceFormatSaver(scene_saver);
+    std::filesystem::remove_all(project_dir);
+}
+
+TEST(TestEditorInteractions, moving_open_script_syncs_python_panel_path_across_save_undo_redo) {
+    const auto project_dir =
+            std::filesystem::temp_directory_path() /
+            ("gobot-python-panel-move-test-" + gobot::Resource::GenerateResourceUniqueId());
+    std::filesystem::create_directories(project_dir / "scripts");
+    std::filesystem::create_directories(project_dir / "archive");
+    {
+        std::ofstream(project_dir / "scripts" / "control.py") << "print('on disk')\n";
+    }
+
+    gobot::ProjectSettings project_settings;
+    ASSERT_TRUE(project_settings.SetProjectPath(project_dir.string()));
+
+    auto render_server = std::make_unique<gobot::RenderServer>();
+    gobot::SimulationServer simulation;
+    auto* tree = gobot::Object::New<gobot::SceneTree>(false);
+    tree->Initialize();
+    auto* editor = gobot::Object::New<gobot::Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+
+    gobot::PythonPanel* python_panel = nullptr;
+    for (std::size_t i = 0; i < editor->GetChildCount(); ++i) {
+        if (auto* panel = gobot::Object::PointerCastTo<gobot::PythonPanel>(editor->GetChild(i))) {
+            python_panel = panel;
+            break;
+        }
+    }
+    ASSERT_NE(python_panel, nullptr);
+
+    ASSERT_TRUE(python_panel->OpenScript("res://scripts/control.py"));
+    python_panel->SetEditorTextForTesting("print('unsaved edit')\n");
+    const std::string draft = python_panel->GetEditorTextForTesting();
+    EXPECT_TRUE(python_panel->IsScriptDirty());
+
+    auto* resources = gobot::Object::New<gobot::ResourcePanel>();
+    ASSERT_TRUE(resources->MoveFile("res://scripts/control.py", "res://archive"));
+    EXPECT_EQ(python_panel->GetScriptLocalPath(), "res://archive/control.py");
+    EXPECT_EQ(python_panel->GetEditorTextForTesting(), draft);
+    EXPECT_TRUE(python_panel->IsScriptDirty());
+    EXPECT_FALSE(python_panel->IsScriptExternallyModified());
+
+    auto& io = ImGui::GetIO();
+    io.ConfigFlags &= ~ImGuiConfigFlags_ViewportsEnable;
+    io.DisplaySize = ImVec2(800, 600);
+    io.DeltaTime = 1.0f / 60.0f;
+    unsigned char* pixels = nullptr;
+    int width = 0;
+    int height = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+    auto draw_panel = [&]() {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowSize(ImVec2(760, 520));
+        ImGui::SetNextWindowFocus();
+        ImGui::Begin("ReviewPythonPanel");
+        python_panel->OnImGuiContent();
+        ImGui::End();
+        ImGui::EndFrame();
+    };
+    draw_panel();
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddKeyEvent(ImGuiKey_S, true);
+    draw_panel();
+    io.AddKeyEvent(ImGuiKey_S, false);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+
+    EXPECT_FALSE(std::filesystem::exists(project_dir / "scripts" / "control.py"));
+    {
+        std::ifstream moved_script(project_dir / "archive" / "control.py");
+        ASSERT_TRUE(moved_script.is_open());
+        const std::string moved_text((std::istreambuf_iterator<char>(moved_script)), {});
+        EXPECT_EQ(moved_text, draft);
+    }
+
+    ASSERT_TRUE(editor->GetEngineContext()->UndoSceneCommand());
+    EXPECT_EQ(python_panel->GetScriptLocalPath(), "res://scripts/control.py");
+    EXPECT_TRUE(std::filesystem::exists(project_dir / "scripts" / "control.py"));
+    EXPECT_FALSE(std::filesystem::exists(project_dir / "archive" / "control.py"));
+
+    ASSERT_TRUE(editor->GetEngineContext()->RedoSceneCommand());
+    EXPECT_EQ(python_panel->GetScriptLocalPath(), "res://archive/control.py");
+    EXPECT_TRUE(std::filesystem::exists(project_dir / "archive" / "control.py"));
+
+    // Also verify moving the parent directory updates PythonPanel path.
+    ASSERT_TRUE(resources->MoveFile("res://archive", "res://scripts"));
+    EXPECT_EQ(python_panel->GetScriptLocalPath(), "res://scripts/archive/control.py");
+    ASSERT_TRUE(editor->GetEngineContext()->UndoSceneCommand());
+    EXPECT_EQ(python_panel->GetScriptLocalPath(), "res://archive/control.py");
+
+    gobot::Object::Delete(resources);
+    gobot::Object::Delete(editor);
+    tree->Finalize();
+    gobot::Object::Delete(tree);
+    std::filesystem::remove_all(project_dir);
 }

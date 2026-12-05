@@ -428,6 +428,10 @@ void EngineContext::SetSceneBindingCallback(SceneBindingCallback callback) {
     scene_binding_callback_ = std::move(callback);
 }
 
+void EngineContext::SetResourcePathMovedCallback(ResourcePathMovedCallback callback) {
+    resource_path_moved_callback_ = std::move(callback);
+}
+
 void EngineContext::NotifySceneChanged() {
     NotifySceneMutated();
 }
@@ -447,6 +451,9 @@ bool EngineContext::ExecuteSceneCommand(std::unique_ptr<SceneCommand> command) {
                                                                 const std::string& to_path,
                                                                 bool is_directory) {
                     SyncMovedScenePath(from_path, to_path, is_directory);
+                    if (resource_path_moved_callback_) {
+                        resource_path_moved_callback_(from_path, to_path, is_directory);
+                    }
                     if (existing) {
                         existing(from_path, to_path, is_directory);
                     }

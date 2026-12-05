@@ -1135,7 +1135,11 @@ void RenameResourceFileCommand::UpdateProjectSceneFileReferences(const std::stri
             error.clear();
             continue;
         }
-        if (!it->is_regular_file(error) || ToLower(it->path().extension().string()) != ".jscn") {
+        if (!it->is_regular_file(error)) {
+            continue;
+        }
+        const std::string extension = ToLower(it->path().extension().string());
+        if (extension != ".jscn" && extension != ".jres") {
             continue;
         }
 

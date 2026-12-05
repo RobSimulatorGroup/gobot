@@ -22,6 +22,7 @@
 #include "gobot/log.hpp"
 #include "gobot/python/python_script_runner.hpp"
 #include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/scene_command.hpp"
 #include "imgui.h"
 #include "imgui_extension/icon_fonts/icons_material_design_icons.h"
 
@@ -208,6 +209,25 @@ bool PythonPanel::LoadScript(const std::string& path) {
     editor_.SetText(source_code);
     MarkScriptCleanAfterDiskSync();
     SyncPythonScriptSource(script_local_path_, source_code);
+    return true;
+}
+
+bool PythonPanel::SyncMovedScriptPath(const std::string& from_path,
+                                      const std::string& to_path,
+                                      bool is_directory) {
+    std::string rewritten;
+    if (!RenameResourceFileCommand::RewriteMovedPath(
+                script_local_path_, from_path, to_path, is_directory, &rewritten)) {
+        return false;
+    }
+
+    script_local_path_ = std::move(rewritten);
+    if (auto* settings = ProjectSettings::GetInstance(); settings != nullptr) {
+        script_global_path_ = settings->GlobalizePath(script_local_path_);
+    }
+    if (!script_externally_modified_) {
+        RecordScriptWriteTime();
+    }
     return true;
 }
 

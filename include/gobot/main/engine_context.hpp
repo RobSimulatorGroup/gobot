@@ -27,6 +27,8 @@ public:
     using SceneChangedCallback = std::function<void()>;
     using LoadSceneCallback = std::function<bool(const std::string& path)>;
     using SceneBindingCallback = std::function<void(Node* root, std::uint64_t epoch)>;
+    using ResourcePathMovedCallback = std::function<void(
+            const std::string& from_path, const std::string& to_path, bool is_directory)>;
 
     EngineContext(ProjectSettings* project_settings,
                   SimulationServer* simulation_server);
@@ -111,6 +113,7 @@ public:
     void SetLoadSceneCallback(LoadSceneCallback callback);
     // App-layer services observe replacement/clear without becoming an engine dependency.
     void SetSceneBindingCallback(SceneBindingCallback callback);
+    void SetResourcePathMovedCallback(ResourcePathMovedCallback callback);
     void NotifySceneChanged();
     void NotifySceneMutated();
     bool ExecuteSceneCommand(std::unique_ptr<SceneCommand> command);
@@ -153,6 +156,7 @@ private:
     SceneChangedCallback scene_changed_callback_;
     LoadSceneCallback load_scene_callback_;
     SceneBindingCallback scene_binding_callback_;
+    ResourcePathMovedCallback resource_path_moved_callback_;
     SceneCommandStack scene_command_stack_;
     struct RuntimePoseTarget {
         Vector3 lower, upper;

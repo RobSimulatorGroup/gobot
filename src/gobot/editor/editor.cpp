@@ -140,6 +140,13 @@ Editor::Editor() {
     engine_context_->SetLoadSceneCallback([this](const std::string& path) {
         return OpenSceneFromPath(path);
     });
+    engine_context_->SetResourcePathMovedCallback([this](const std::string& from_path,
+                                                         const std::string& to_path,
+                                                         bool is_directory) {
+        if (python_panel_ != nullptr) {
+            python_panel_->SyncMovedScriptPath(from_path, to_path, is_directory);
+        }
+    });
     scene_play_session_ = std::make_unique<ScenePlaySession>();
     planning_scene_bridge_ = std::make_unique<PlanningSceneBridge>();
     ik_ghost_session_ = std::make_unique<InteractiveIKGhostSession>(planning_scene_bridge_.get());
