@@ -127,6 +127,11 @@ class GOBOT_EXPORT Object {
 public:
     Object();
 
+    Object(const Object&) = delete;
+    Object& operator=(const Object&) = delete;
+    Object(Object&&) = delete;
+    Object& operator=(Object&&) = delete;
+
     virtual ~Object();
 
     [[nodiscard]] FORCE_INLINE std::string_view GetClassStringName() const { return get_type().get_name().data(); }

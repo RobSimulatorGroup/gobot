@@ -2,18 +2,41 @@ from collections.abc import Callable
 from typing import Any
 
 from .._core import (
-    JointControllerGains, SimulationCompletion, SimulationEnvironmentClock,
-    SimulationEnvironmentProgress, SimulationMicrostepResult, SimulationRuntimeInfo,
-    SimulationSnapshot, SimulationStepResult,
+    JointControllerGains as JointControllerGains,
+    SimulationCompletion as SimulationCompletion,
+    SimulationEnvironmentClock as SimulationEnvironmentClock,
+    SimulationEnvironmentProgress as SimulationEnvironmentProgress,
+    SimulationMicrostepResult as SimulationMicrostepResult,
+    SimulationRuntimeInfo as SimulationRuntimeInfo,
+    SimulationSnapshot as SimulationSnapshot,
+    SimulationStepResult as SimulationStepResult,
 )
-from .session import SimulationSession, SimulationStepError
-from .runtime import AsyncSimulationSession, SimulationRuntimeSpec, RuntimeComponents
-from .scene_snapshot import SceneStateOutput, SceneSnapshotSync
+from .session import (
+    SimulationSession as SimulationSession,
+    SimulationStepError as SimulationStepError,
+)
+from .runtime import (
+    AsyncSimulationSession as AsyncSimulationSession,
+    SimulationRuntimeSpec as SimulationRuntimeSpec,
+    RuntimeComponents as RuntimeComponents,
+)
+from .scene_snapshot import (
+    SceneStateOutput as SceneStateOutput,
+    SceneSnapshotSync as SceneSnapshotSync,
+)
 from .providers import (
-    BatchPhysicsProvider, CompiledSceneArtifact, CompiledMuJoCoIpcArtifact,
-    MuJoCoWarpProvider, MuJoCoIpcProvider, MuJoCoIpcConfig,
-    RobotBatchSpec, RobotBatchState, RobotBatchView,
-    SensorBatchSpec, SensorBatchState, SensorBatchView,
+    BatchPhysicsProvider as BatchPhysicsProvider,
+    CompiledSceneArtifact as CompiledSceneArtifact,
+    CompiledMuJoCoIpcArtifact as CompiledMuJoCoIpcArtifact,
+    MuJoCoWarpProvider as MuJoCoWarpProvider,
+    MuJoCoIpcProvider as MuJoCoIpcProvider,
+    MuJoCoIpcConfig as MuJoCoIpcConfig,
+    RobotBatchSpec as RobotBatchSpec,
+    RobotBatchState as RobotBatchState,
+    RobotBatchView as RobotBatchView,
+    SensorBatchSpec as SensorBatchSpec,
+    SensorBatchState as SensorBatchState,
+    SensorBatchView as SensorBatchView,
 )
 
 class ProviderUnavailableError(RuntimeError): ...
@@ -25,6 +48,12 @@ class ProviderCapabilities:
     graph_capture: bool
     masked_reset: bool
     fixed_capacity: bool
+    runtime_checkpoint: bool
+    exact_contact_wrench: bool
+    sensor_batch: bool
+    solver_substeps: bool
+    graph_capture_reason: str
+    reset_scope: str
     def __init__(
         self,
         name: str,
@@ -33,6 +62,12 @@ class ProviderCapabilities:
         graph_capture: bool,
         masked_reset: bool,
         fixed_capacity: bool,
+        runtime_checkpoint: bool = False,
+        exact_contact_wrench: bool = False,
+        sensor_batch: bool = False,
+        solver_substeps: bool = False,
+        graph_capture_reason: str = "",
+        reset_scope: str = "full",
     ) -> None: ...
 
 class ProviderPlaySession:

@@ -1,3 +1,7 @@
+import ast
+import dataclasses
+import importlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -674,6 +678,226 @@ def main():
     assert moved.valid and old_alias.valid and old_alias.parent.id == ctx_b.root.id
     ctx_b.clear_scene()
     assert not old_alias.valid and not moved.valid
+
+    assert_stubs_match_runtime()
+
+
+def assert_stubs_match_runtime():
+    stub_root = Path(__file__).resolve().parents[2] / "python" / "gobot"
+    if not stub_root.is_dir():
+        return
+
+    for submodule in sorted(getattr(gobot, "_LAZY_SUBMODULES", ())):
+        importlib.import_module(f"gobot.{submodule}")
+
+    enum_aliases = set()
+    for name in dir(gobot._core):
+        obj = getattr(gobot._core, name)
+        if isinstance(obj, type) and hasattr(obj, "__members__"):
+            enum_aliases.update(obj.__members__.keys())
+
+    def extract_ast_params(fn_node):
+        params = []
+        positional = list(fn_node.args.posonlyargs) + list(fn_node.args.args)
+        default_start = len(positional) - len(fn_node.args.defaults)
+        for index, arg in enumerate(positional):
+            kind = "/" if index < len(fn_node.args.posonlyargs) else ""
+            params.append((arg.arg, kind, index >= default_start))
+        if fn_node.args.vararg is not None:
+            params.append(("*" + fn_node.args.vararg.arg, "*", False))
+        for arg, default in zip(fn_node.args.kwonlyargs, fn_node.args.kw_defaults):
+            params.append((arg.arg, "kw", default is not None))
+        if fn_node.args.kwarg is not None:
+            params.append(("**" + fn_node.args.kwarg.arg, "**", False))
+        return params
+
+    def extract_runtime_params(fn):
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return None
+        params = []
+        for param in sig.parameters.values():
+            has_default = param.default is not inspect.Parameter.empty
+            if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+                params.append((param.name, "/", has_default))
+            elif param.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD:
+                params.append((param.name, "", has_default))
+            elif param.kind == inspect.Parameter.VAR_POSITIONAL:
+                params.append(("*" + param.name, "*", False))
+            elif param.kind == inspect.Parameter.KEYWORD_ONLY:
+                params.append((param.name, "kw", has_default))
+            elif param.kind == inspect.Parameter.VAR_KEYWORD:
+                params.append(("**" + param.name, "**", False))
+        return params
+
+    def is_stub_dataclass(cls_node):
+        for dec in cls_node.decorator_list:
+            target = dec.func if isinstance(dec, ast.Call) else dec
+            if isinstance(target, ast.Name) and target.id == "dataclass":
+                return True
+            if isinstance(target, ast.Attribute) and target.attr == "dataclass":
+                return True
+        return False
+
+    failures = []
+    defined_runtime_types = {}
+    for stub in sorted(stub_root.rglob("*.pyi")):
+        rel = stub.relative_to(stub_root.parent).with_suffix("")
+        parts = list(rel.parts)
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        mod_name = ".".join(parts)
+        mod = importlib.import_module(mod_name)
+
+        tree = ast.parse(stub.read_text(encoding="utf-8"), filename=str(stub))
+        literal_all = set()
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                if any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets):
+                    if isinstance(node.value, (ast.List, ast.Tuple)):
+                        for elt in node.value.elts:
+                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                literal_all.add(elt.value)
+
+        top_names = set()
+        stub_classes = {}
+        stub_funcs = {}
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    bound = alias.asname or alias.name
+                    if alias.asname == alias.name or bound in literal_all:
+                        top_names.add(bound)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    bound = alias.asname or alias.name.split(".")[0]
+                    if alias.asname == alias.name or bound in literal_all:
+                        top_names.add(bound)
+            elif isinstance(node, ast.ClassDef):
+                top_names.add(node.name)
+                members = set()
+                methods = {}
+                ann_field_defaults = {}
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        members.add(item.name)
+                        methods.setdefault(item.name, []).append(extract_ast_params(item))
+                    elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                        members.add(item.target.id)
+                        ann_field_defaults[item.target.id] = item.value is not None
+                    elif isinstance(item, ast.Assign):
+                        for target in item.targets:
+                            if isinstance(target, ast.Name):
+                                members.add(target.id)
+                stub_classes[node.name] = (node, members, methods, ann_field_defaults)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                top_names.add(node.name)
+                stub_funcs.setdefault(node.name, []).append(extract_ast_params(node))
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                top_names.add(node.target.id)
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        top_names.add(target.id)
+
+        runtime_exports = {
+            name for name in (getattr(mod, "__all__", None) or dir(mod))
+            if not name.startswith("_")
+        }
+        if mod_name in {"gobot", "gobot._core"}:
+            runtime_exports -= enum_aliases
+
+        missing_exports = sorted(runtime_exports - top_names)
+        if missing_exports:
+            failures.append(f"{mod_name}: missing stub exports {missing_exports}")
+
+        for cls_name, (cls_node, stub_members, stub_methods, ann_field_defaults) in sorted(stub_classes.items()):
+            rt_cls = getattr(mod, cls_name, None)
+            if not isinstance(rt_cls, type):
+                continue
+
+            previous_def = defined_runtime_types.get(rt_cls)
+            if previous_def is not None:
+                failures.append(
+                    f"{mod_name}.{cls_name}: duplicates runtime type already defined in {previous_def} "
+                    "(re-export instead of redefining)"
+                )
+            else:
+                defined_runtime_types[rt_cls] = f"{mod_name}.{cls_name}"
+
+            if hasattr(rt_cls, "__members__"):
+                rt_members = {k for k in rt_cls.__members__ if not k.startswith("_")}
+                missing_members = sorted(rt_members - stub_members)
+                if missing_members:
+                    failures.append(f"{mod_name}.{cls_name}: missing enum members {missing_members}")
+                continue
+
+            own_members = {k for k in rt_cls.__dict__ if not k.startswith("_")}
+            if dataclasses.is_dataclass(rt_cls):
+                own_members |= {field.name for field in dataclasses.fields(rt_cls)}
+                if not is_stub_dataclass(cls_node) and "__init__" not in stub_methods:
+                    failures.append(
+                        f"{mod_name}.{cls_name}: runtime dataclass missing @dataclass or __init__ in stub"
+                    )
+                elif is_stub_dataclass(cls_node):
+                    for field in dataclasses.fields(rt_cls):
+                        rt_has_default = (
+                            field.default is not dataclasses.MISSING
+                            or field.default_factory is not dataclasses.MISSING
+                        )
+                        if (
+                            field.name in ann_field_defaults
+                            and ann_field_defaults[field.name] != rt_has_default
+                        ):
+                            failures.append(
+                                f"{mod_name}.{cls_name}.{field.name}: dataclass default presence "
+                                f"stub={ann_field_defaults[field.name]} != runtime={rt_has_default}"
+                            )
+            missing_members = sorted(own_members - stub_members)
+            if missing_members:
+                failures.append(f"{mod_name}.{cls_name}: missing class members {missing_members}")
+
+            for member_name, raw_member in sorted(rt_cls.__dict__.items()):
+                if member_name.startswith("_") and member_name != "__init__":
+                    continue
+                if member_name == "__init__" and dataclasses.is_dataclass(rt_cls):
+                    continue
+                if isinstance(raw_member, property):
+                    continue
+                fn = (
+                    raw_member.__func__
+                    if isinstance(raw_member, (staticmethod, classmethod))
+                    else raw_member
+                )
+                if not inspect.isfunction(fn):
+                    continue
+                rt_params = extract_runtime_params(fn)
+                if rt_params is None:
+                    continue
+                if member_name not in stub_methods:
+                    failures.append(
+                        f"{mod_name}.{cls_name}.{member_name}: missing method/constructor signature in stub"
+                    )
+                elif rt_params not in stub_methods[member_name]:
+                    failures.append(
+                        f"{mod_name}.{cls_name}.{member_name}: stub params {stub_methods[member_name]} "
+                        f"!= runtime params {rt_params}"
+                    )
+
+        for fn_name, stub_param_lists in sorted(stub_funcs.items()):
+            rt_fn = getattr(mod, fn_name, None)
+            if rt_fn is None or not inspect.isfunction(rt_fn):
+                continue
+            rt_params = extract_runtime_params(rt_fn)
+            if rt_params is None:
+                continue
+            if rt_params not in stub_param_lists:
+                failures.append(
+                    f"{mod_name}.{fn_name}: stub params {stub_param_lists} != runtime params {rt_params}"
+                )
+
+    assert not failures, "Python .pyi stubs drifted from runtime:\n" + "\n".join(failures)
 
 
 if __name__ == "__main__":

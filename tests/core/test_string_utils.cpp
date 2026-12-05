@@ -12,6 +12,13 @@
 TEST(TestStringUtils, test_get_file_extension) {
     ASSERT_TRUE(gobot::GetFileExtension("1111.json") == "json");
     ASSERT_TRUE(gobot::GetFileExtension("res://1111.json") == "json");
+    EXPECT_EQ(gobot::GetFileExtension(""), "");
+    EXPECT_EQ(gobot::GetFileExtension("Makefile"), "");
+    EXPECT_EQ(gobot::GetFileExtension("/tmp/dir/file"), "");
+    EXPECT_EQ(gobot::GetFileExtension("/tmp/dir.v1/file"), "");
+    EXPECT_EQ(gobot::GetFileExtension(".bashrc"), "");
+    EXPECT_EQ(gobot::GetFileExtension("file."), "");
+    EXPECT_EQ(gobot::GetFileExtension("archive.tar.gz"), "gz");
 }
 
 TEST(TestStringUtils, test_case_conversion) {

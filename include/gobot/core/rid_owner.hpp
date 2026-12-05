@@ -84,16 +84,17 @@ public:
         uint32_t idx_element = idx % elements_in_chunk_;
 
         uint32_t validator = (id >> 32);
+        const uint32_t stored_validator = validator_chunks_[idx_chunk][idx_element];
 
         if (initialize) [[unlikely]] {
-            if (!(validator_chunks_[idx_chunk][idx_element] & 0x80000000)) [[unlikely]] {
+            if (!(stored_validator & 0x80000000)) [[unlikely]] {
                 if (THREAD_SAFE) {
                     spin_lock_.unlock();
                 }
                 ERR_FAIL_V_MSG(nullptr, "Initializing already initialized RID")
             }
 
-            if ((validator_chunks_[idx_chunk][idx_element] & 0x7FFFFFFF) != validator) [[unlikely]] {
+            if ((stored_validator & 0x7FFFFFFF) != validator) [[unlikely]] {
                 if (THREAD_SAFE) {
                     spin_lock_.unlock();
                 }
@@ -102,12 +103,12 @@ public:
 
             validator_chunks_[idx_chunk][idx_element] &= 0x7FFFFFFF; // initialized
 
-        } else if (validator_chunks_[idx_chunk][idx_element] != validator) [[unlikely]] {
+        } else if (stored_validator != validator) [[unlikely]] {
             if (THREAD_SAFE) {
                 spin_lock_.unlock();
             }
-            if ((validator_chunks_[idx_chunk][idx_element] & 0x80000000) &&
-                validator_chunks_[idx_chunk][idx_element] != 0xFFFFFFFF) {
+            if ((stored_validator & 0x80000000) &&
+                stored_validator != 0xFFFFFFFF) {
                 ERR_FAIL_V_MSG(nullptr, "Attempting to use an uninitialized RID")
             }
             return nullptr;

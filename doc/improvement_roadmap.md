@@ -150,17 +150,18 @@ rewrites.
 
 ## Phase 4: Defensive Core Hardening, Build Hygiene, and Product-Driven Work (P2–P3)
 
-### 4.1 Defensive Core and Concurrency Hardening
-Verify trigger paths and land small defensive fixes where appropriate:
-- Delete copy operations on `Object` ([`include/gobot/core/object.hpp`](../include/gobot/core/object.hpp)) and fix `RefCounted` copy constructor delegating to `Object(true)` ([`src/gobot/core/ref_counted.cpp`](../src/gobot/core/ref_counted.cpp)).
-- Fix lock scope in `ObjectDB::AddInstance` ([`src/gobot/core/object.cpp`](../src/gobot/core/object.cpp)) and `RID_Alloc::GetOrNull` ([`include/gobot/core/rid_owner.hpp`](../include/gobot/core/rid_owner.hpp)).
-- Guard extensionless paths in `GetFileExtension` ([`src/gobot/core/string_utils.cpp`](../src/gobot/core/string_utils.cpp)).
-- Move `SceneScriptInstances()` lookup inside the GIL in [`src/gobot/python/python_script_runner.cpp`](../src/gobot/python/python_script_runner.cpp) and preserve captured stdout/stderr on script exceptions.
+### 4.1 Defensive Core and Concurrency Hardening (Completed)
+Verified trigger paths and landed defensive fixes with regression tests (`test_object_db` 5/5, `test_ref_counted` 7/7, `test_rid` 5/5, `test_string_utils` 7/7, `test_python_script_runner` 6/6 including isolated-process uninitialized-interpreter fast-path verification, `test_scene_play_session` 15/15, `test_python_panel` 6/6, `test_python_simulation_runtime` 2/2):
+- Deleted copy and move operations on `Object` ([`include/gobot/core/object.hpp`](../include/gobot/core/object.hpp)) and fixed `RefCounted` copy constructor to delegate to `Object(true)` ([`src/gobot/core/ref_counted.cpp`](../src/gobot/core/ref_counted.cpp)).
+- Fixed lock scopes in `ObjectDB` (`GetInstance` / `AddInstance` / `RemoveInstance`, [`src/gobot/core/object.cpp`](../src/gobot/core/object.cpp)) using RAII lock guards, and captured `validator_chunks_` entries under lock before unlocking in `RID_Alloc::GetOrNull` ([`include/gobot/core/rid_owner.hpp`](../include/gobot/core/rid_owner.hpp)).
+- Guarded extensionless paths in `GetFileExtension` ([`src/gobot/core/string_utils.cpp`](../src/gobot/core/string_utils.cpp)).
+- Hardened [`src/gobot/python/python_script_runner.cpp`](../src/gobot/python/python_script_runner.cpp): guarded `SceneScriptInstances()` access behind `Py_IsInitialized()` + GIL (preserving zero-init fast paths), captured `node_id` / `py::object` instance / script path by value and matched instance identity before disabling on exception (reentrancy safe), kept Python exception/object cleanup inside GIL scope, and preserved captured stdout/stderr (including unflushed trailing text without newlines) on exceptions across `ExecuteString`, `AttachSceneScript`, and `NotifySceneScript`.
 
-### 4.2 Build System, Packaging, and Documentation Hygiene
-- [`CMakeLists.txt`](../CMakeLists.txt): avoid compiling `GOBOT_PYTHON_BINDING_SOURCES` twice (`gobot_python` and `gobot_editor_runtime`), fix invalid `CMAKE_*_OUTPUT_DIRECTORY` target properties, and check for `xxd` explicitly.
-- [`.github/workflows/python-publish.yml`](../.github/workflows/python-publish.yml): restrict heavy multi-Python wheel matrix runs from firing on every push to `master`.
-- Sync [`CLAUDE.md`](../CLAUDE.md), [`README.md`](../README.md), [`doc/building.md`](building.md), and `.pyi` stubs with current targets and exports; remove the accidentally tracked empty `.codex` file.
+### 4.2 Build System, Packaging, and Documentation Hygiene (Completed)
+Verified with full CMake/Release build, non-editable Release wheel build & isolated install smoke (`gobot` Python import + `gobot_editor --help`), `test_build_backend.py` + `test_python_test_registry.py` (25/25), and `test_python_bindings_smoke.py` (including full `.pyi` stub parity checks):
+- [`CMakeLists.txt`](../CMakeLists.txt) & [`.github/workflows/ci.yml`](../.github/workflows/ci.yml): extracted `GOBOT_PYTHON_BINDING_SOURCES` into a shared `gobot_python_bindings` `OBJECT` library (with explicit PIC, hidden visibility, and non-LTO object settings compatible with both LTO `_core` wheels and `gobot_editor_runtime`), removed invalid `CMAKE_*_OUTPUT_DIRECTORY` target properties on `gobot` while preserving the `build/libgobot.so` layout, and added an explicit `find_program` check for `xxd` (and explicit `xxd` package installs in CI).
+- [`.github/workflows/python-publish.yml`](../.github/workflows/python-publish.yml): removed `push: branches: [master]` so heavy multi-Python wheel matrix runs only trigger on published releases and manual `workflow_dispatch` (with `publish` defaulting to `false`).
+- Synced [`CLAUDE.md`](../CLAUDE.md), [`doc/building.md`](building.md), and all `python/gobot/**/*.pyi` stubs (module exports, lazy submodules, class/dataclass fields, enum members including `JointType.Ball`, and function signatures) with runtime parity checks in [`tests/python/test_python_bindings_smoke.py`](../tests/python/test_python_bindings_smoke.py); removed the accidentally tracked empty `.codex` file.
 
 ### 4.3 Product-Driven Initiatives (Scheduled Independently)
 These are larger feature or refactor projects and should be scoped separately

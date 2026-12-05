@@ -96,3 +96,22 @@ TEST(TestRefRegister, test_init_ref_with_ref) {
     gobot::Ref<gobot::TestResource> p2(p.Get());
     ASSERT_TRUE(p.UseCount() == 2);
 }
+
+TEST(TestRefCounted, CopyConstructedRefCountedPreservesReferenceMetadata) {
+    gobot::TestResource original;
+    ASSERT_TRUE(original.IsRefCounted());
+    ASSERT_TRUE(original.GetInstanceId().IsRefCounted());
+
+    gobot::TestResource copy(original);
+    EXPECT_TRUE(copy.IsRefCounted());
+    EXPECT_TRUE(copy.GetInstanceId().IsValid());
+    EXPECT_TRUE(copy.GetInstanceId().IsRefCounted());
+    EXPECT_NE(copy.GetInstanceId(), original.GetInstanceId());
+    EXPECT_EQ(copy.GetReferenceCount(), 0u);
+    EXPECT_EQ(gobot::ObjectDB::GetInstance(original.GetInstanceId()), &original);
+    EXPECT_EQ(gobot::ObjectDB::GetInstance(copy.GetInstanceId()), &copy);
+
+    copy = original;
+    EXPECT_EQ(copy.GetReferenceCount(), 0u);
+    EXPECT_NE(copy.GetInstanceId(), original.GetInstanceId());
+}

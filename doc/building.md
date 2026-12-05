@@ -6,7 +6,7 @@ complete Git checkout. Dependency versions live in `pyproject.toml`,
 
 ## Editable Python development
 
-Requirements: Linux, Python 3.10+, uv, Git, CMake 3.27+, Ninja, `patch`, a C++20
+Requirements: Linux, Python 3.10+, uv, Git, CMake 3.27+, Ninja, `patch`, `xxd`, a C++20
 compiler, and system development libraries for Eigen, OpenGL/EGL, and X11.
 Gobot enables the Coal planner by default and supplies its collision meshes in
 memory. This build of Coal requires Eigen and builds without Assimp or Boost.

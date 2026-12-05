@@ -277,6 +277,11 @@ target_compile_definitions(test_python_simulation_runtime PRIVATE
         GOBOT_TEST_PYTHON_PATH="${GOBOT_TEST_EMBEDDED_PYTHON_PATH}"
         GOBOT_TEST_PYTHON_EXECUTABLE="${GOBOT_TEST_BASE_PYTHON_EXECUTABLE}")
 add_dependencies(test_python_simulation_runtime gobot_python)
+package_add_test(test_python_script_runner python/test_python_script_runner.cpp)
+target_compile_definitions(test_python_script_runner PRIVATE
+        GOBOT_TEST_PYTHON_PATH="${GOBOT_TEST_EMBEDDED_PYTHON_PATH}"
+        GOBOT_TEST_PYTHON_EXECUTABLE="${GOBOT_TEST_BASE_PYTHON_EXECUTABLE}")
+add_dependencies(test_python_script_runner gobot_python)
 package_add_test(test_physics_server physics/test_physics_server.cpp)
 package_add_test(test_superdex_physics_world physics/test_superdex_physics_world.cpp)
 if(GOB_BUILD_SUPERDEX)

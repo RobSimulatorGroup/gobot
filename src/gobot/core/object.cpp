@@ -7,6 +7,7 @@
 
 #include "gobot/core/object.hpp"
 
+#include <mutex>
 #include <utility>
 
 #include "gobot/core/notification_enum.hpp"
@@ -96,7 +97,7 @@ Object* ObjectDB::GetInstance(ObjectID object_id) {
     const uint64_t validator = (id >> OBJECTDB_SLOT_MAX_COUNT_BITS) & OBJECTDB_VALIDATOR_MASK;
     const bool is_ref_counted = (id & OBJECTDB_REFERENCE_BIT) != 0;
 
-    s_spin_lock.lock();
+    std::lock_guard<SpinLock> lock(s_spin_lock);
 
     Object* object = nullptr;
     if (slot < s_slot_max) {
@@ -108,12 +109,11 @@ Object* ObjectDB::GetInstance(ObjectID object_id) {
         }
     }
 
-    s_spin_lock.unlock();
     return object;
 }
 
 ObjectID ObjectDB::AddInstance(Object *object) {
-    s_spin_lock.lock();
+    std::lock_guard<SpinLock> lock(s_spin_lock);
 
     // realloc to 2 * slots
     if (s_slot_count == s_slot_max) [[unlikely]] {
@@ -135,12 +135,9 @@ ObjectID ObjectDB::AddInstance(Object *object) {
     }
 
     uint32_t slot = s_object_slots[s_slot_count].next_free;
-    if (s_object_slots[slot].object != nullptr) {
-        s_spin_lock.unlock();
-        if (s_object_slots[slot].object != nullptr) [[unlikely]] {
-            LOG_ERROR("The slot placed has a not null object");
-            return {};
-        }
+    if (s_object_slots[slot].object != nullptr) [[unlikely]] {
+        LOG_ERROR("The slot placed has a not null object");
+        return {};
     }
     s_object_slots[slot].object = object;
     s_object_slots[slot].is_ref_counted = object->IsRefCounted();
@@ -160,7 +157,6 @@ ObjectID ObjectDB::AddInstance(Object *object) {
 
     s_slot_count++;
 
-    s_spin_lock.unlock();
     return ObjectID(id);
 }
 
@@ -168,7 +164,7 @@ void ObjectDB::RemoveInstance(Object *object) {
     uint64_t t = object->GetInstanceId();
     uint32_t slot = t & OBJECTDB_SLOT_MAX_COUNT_MASK; //slot is always valid on valid object
 
-    s_spin_lock.lock();
+    std::lock_guard<SpinLock> lock(s_spin_lock);
 
     //decrease slot count
     s_slot_count--;
@@ -178,8 +174,6 @@ void ObjectDB::RemoveInstance(Object *object) {
     s_object_slots[slot].validator = 0;
     s_object_slots[slot].is_ref_counted = false;
     s_object_slots[slot].object = nullptr;
-
-    s_spin_lock.unlock();
 }
 
 
