@@ -617,12 +617,20 @@ void AddJointToBody(mjsBody* body,
 
     mjs_setName(mujoco_joint->element, prefixed_name.c_str());
     const auto type = static_cast<JointType>(joint.joint_type);
-    mujoco_joint->type = type == JointType::Prismatic ? mjJNT_SLIDE : mjJNT_HINGE;
+    if (type == JointType::Ball) {
+        mujoco_joint->type = mjJNT_BALL;
+    } else if (type == JointType::Prismatic) {
+        mujoco_joint->type = mjJNT_SLIDE;
+    } else {
+        mujoco_joint->type = mjJNT_HINGE;
+    }
     SetMuJoCoVector3(mujoco_joint->pos,
                      RelativeTransform(child_link_global_transform, joint.global_transform).translation());
-    const Vector3 world_axis = joint.global_transform.linear() * joint.axis;
-    SetMuJoCoVector3(mujoco_joint->axis, child_link_global_transform.linear().transpose() * world_axis);
-    mujoco_joint->ref = 0.0;
+    if (type != JointType::Ball) {
+        const Vector3 world_axis = joint.global_transform.linear() * joint.axis;
+        SetMuJoCoVector3(mujoco_joint->axis, child_link_global_transform.linear().transpose() * world_axis);
+        mujoco_joint->ref = 0.0;
+    }
     if (type == JointType::Revolute || type == JointType::Prismatic) {
         mujoco_joint->limited = joint.upper_limit > joint.lower_limit ? mjLIMITED_TRUE : mjLIMITED_FALSE;
         mujoco_joint->range[0] = joint.lower_limit;

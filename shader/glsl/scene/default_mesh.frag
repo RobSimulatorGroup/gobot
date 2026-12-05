@@ -153,22 +153,37 @@ float evaluate_shadow(vec3 world_position, vec3 normal, vec3 light_dir) {
 }
 
 void main() {
-    vec3 normal = normalize(v_world_normal);
+    float normal_len2 = dot(v_world_normal, v_world_normal);
+    vec3 normal = normal_len2 > 1e-8
+            ? v_world_normal * inversesqrt(normal_len2)
+            : vec3(0.0, 0.0, 1.0);
     if (!gl_FrontFacing) {
         normal = -normal;
     }
     if (u_has_normal_texture) {
-        vec3 tangent = normalize(v_world_tangent.xyz - normal * dot(normal, v_world_tangent.xyz));
-        vec3 bitangent = normalize(cross(normal, tangent)) * v_world_tangent.w;
-        vec3 tangent_normal = texture(u_normal_texture, v_uv).xyz * 2.0 - 1.0;
-        tangent_normal.xy *= u_normal_scale;
-        normal = normalize(mat3(tangent, bitangent, normal) * normalize(tangent_normal));
+        vec3 ortho_tangent = v_world_tangent.xyz - normal * dot(normal, v_world_tangent.xyz);
+        float tangent_len2 = dot(ortho_tangent, ortho_tangent);
+        if (tangent_len2 > 1e-8) {
+            vec3 tangent = ortho_tangent * inversesqrt(tangent_len2);
+            vec3 raw_bitangent = cross(normal, tangent);
+            float bitangent_len2 = dot(raw_bitangent, raw_bitangent);
+            if (bitangent_len2 > 1e-8) {
+                float handedness = v_world_tangent.w < 0.0 ? -1.0 : 1.0;
+                vec3 bitangent = raw_bitangent * inversesqrt(bitangent_len2) * handedness;
+                vec3 tangent_normal = texture(u_normal_texture, v_uv).xyz * 2.0 - 1.0;
+                tangent_normal.xy *= u_normal_scale;
+                float tn_len2 = dot(tangent_normal, tangent_normal);
+                if (tn_len2 > 1e-8) {
+                    vec3 perturbed = mat3(tangent, bitangent, normal) *
+                                     (tangent_normal * inversesqrt(tn_len2));
+                    float perturbed_len2 = dot(perturbed, perturbed);
+                    if (perturbed_len2 > 1e-8) {
+                        normal = perturbed * inversesqrt(perturbed_len2);
+                    }
+                }
+            }
+        }
     }
-    vec3 geometric_normal = normalize(cross(dFdx(v_world_position), dFdy(v_world_position)));
-    if (dot(geometric_normal, normal) < 0.0) {
-        geometric_normal = -geometric_normal;
-    }
-    normal = normalize(mix(normal, geometric_normal, 0.18));
     vec3 view_dir = normalize(u_camera_position - v_world_position);
     vec4 sampled_albedo = vec4(1.0);
     if (u_has_albedo_texture) {

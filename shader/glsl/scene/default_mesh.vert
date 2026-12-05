@@ -19,9 +19,17 @@ out vec2 v_uv;
 void main() {
     vec4 world_position = u_model * vec4(a_position, 1.0);
     v_world_position = world_position.xyz;
-    v_world_normal = normalize(u_normal_matrix * a_normal);
+    vec3 transformed_normal = u_normal_matrix * a_normal;
+    float normal_len2 = dot(transformed_normal, transformed_normal);
+    v_world_normal = normal_len2 > 1e-8
+            ? transformed_normal * inversesqrt(normal_len2)
+            : vec3(0.0, 0.0, 1.0);
     v_color = a_color;
-    v_world_tangent = vec4(normalize(mat3(u_model) * a_tangent.xyz), a_tangent.w);
+    vec3 transformed_tangent = mat3(u_model) * a_tangent.xyz;
+    float tangent_len2 = dot(transformed_tangent, transformed_tangent);
+    v_world_tangent = vec4(
+            tangent_len2 > 1e-8 ? transformed_tangent * inversesqrt(tangent_len2) : vec3(0.0),
+            a_tangent.w);
     v_uv = a_uv;
     gl_Position = u_view_projection * world_position;
 }

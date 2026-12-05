@@ -36,10 +36,19 @@ public:
 
     [[nodiscard]] std::string GetImGuiID(const char* suffix = nullptr) const;
 
+    [[nodiscard]] std::string GetPropertyName() const;
+
+    void SetFilteredVisible(bool visible) { filtered_visible_ = visible; }
+
+    [[nodiscard]] bool IsFilteredVisible() const { return filtered_visible_; }
+
+    bool Begin() override;
+
 protected:
     TypeCategory type_category_;
     std::unique_ptr<VariantDataModel> data_model_{nullptr};
     bool right_align_next_column_;
+    bool filtered_visible_{true};
 };
 
 }

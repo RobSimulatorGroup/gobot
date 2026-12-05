@@ -62,6 +62,7 @@ gobot::LuisaRendererResult LuisaRenderer::CaptureRenderProduct(
                                 rgb_modes_,
                                 static_cast<uint>(active_light_count_),
                                 environment_texture_slot_,
+                                ToLuisaMatrix3(snapshot.environment.environment_rotation),
                                 request.output_mask,
                                 gaussian_rgb_requested ? 1u : 0u,
                                 make_float3(snapshot.environment.sky_color.red(),
@@ -95,7 +96,7 @@ gobot::LuisaRendererResult LuisaRenderer::CaptureRenderProduct(
     }
 
     result->frame = frame.get();
-    result->device_id = 0;
+    result->device_id = static_cast<int>(cuda_device_index_);
     if (frame->rgb) {
         result->buffers[0] = {frame->rgb.native_handle(), frame->rgb.size_bytes(), sizeof(uint)};
     }

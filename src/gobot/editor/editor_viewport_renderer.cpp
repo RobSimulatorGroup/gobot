@@ -183,6 +183,22 @@ Ray MakeRay(const Camera3D* camera,
     return {near_world, direction, true};
 }
 
+LocalBounds ComputeSurfaceLocalBounds(const MeshSurfaceData& surface) {
+    if (surface.bounds.IsValid()) {
+        return {surface.bounds.GetMin(), surface.bounds.GetMax(), true};
+    }
+    if (surface.vertices.empty()) {
+        return {};
+    }
+    Vector3 min = surface.vertices.front();
+    Vector3 max = surface.vertices.front();
+    for (const Vector3& vertex : surface.vertices) {
+        min = min.cwiseMin(vertex);
+        max = max.cwiseMax(vertex);
+    }
+    return {min, max, true};
+}
+
 LocalBounds GetMeshLocalBounds(const Ref<Mesh>& mesh) {
     if (!mesh.IsValid()) {
         return {};
@@ -205,19 +221,29 @@ LocalBounds GetMeshLocalBounds(const Ref<Mesh>& mesh) {
         return {Vector3{-radius, -half_height, -radius}, Vector3{radius, half_height, radius}, true};
     }
 
-    if (Ref<ArrayMesh> array_mesh = dynamic_pointer_cast<ArrayMesh>(mesh); array_mesh.IsValid()) {
-        const std::vector<Vector3>& vertices = array_mesh->GetVertices();
-        if (vertices.empty()) {
-            return {};
-        }
+    if (Ref<PlaneMesh> plane_mesh = dynamic_pointer_cast<PlaneMesh>(mesh); plane_mesh.IsValid()) {
+        const Vector2 half_size = plane_mesh->GetSize() * 0.5;
+        return {Vector3{-half_size.x(), -half_size.y(), 0.0},
+                Vector3{half_size.x(), half_size.y(), 0.0},
+                true};
+    }
 
-        Vector3 min = vertices.front();
-        Vector3 max = vertices.front();
-        for (const Vector3& vertex : vertices) {
-            min = min.cwiseMin(vertex);
-            max = max.cwiseMax(vertex);
+    if (const std::shared_ptr<const MeshSurfaceList> surfaces = mesh->GetSurfaceData();
+        surfaces != nullptr && !surfaces->empty()) {
+        LocalBounds combined;
+        for (const MeshSurfaceData& surface : *surfaces) {
+            const LocalBounds surface_bounds = ComputeSurfaceLocalBounds(surface);
+            if (!surface_bounds.valid) {
+                continue;
+            }
+            if (!combined.valid) {
+                combined = surface_bounds;
+            } else {
+                combined.min = combined.min.cwiseMin(surface_bounds.min);
+                combined.max = combined.max.cwiseMax(surface_bounds.max);
+            }
         }
-        return {min, max, true};
+        return combined;
     }
 
     return {};
@@ -362,79 +388,161 @@ bool IntersectLocalCylinder(const Ray& ray,
     return true;
 }
 
-bool IntersectLocalTriangleMesh(const Ray& ray,
-                                const Affine3& transform,
-                                const ArrayMesh* mesh,
-                                HitResult& hit_result) {
-    if (!ray.valid || mesh == nullptr) {
+bool IntersectLocalPlane(const Ray& ray,
+                         const Affine3& transform,
+                         const Vector2& size,
+                         HitResult& hit_result) {
+    if (!ray.valid || size.x() <= 0.0 || size.y() <= 0.0) {
         return false;
     }
 
-    const std::vector<Vector3>& vertices = mesh->GetVertices();
-    const std::vector<uint32_t>& indices = mesh->GetIndices();
-    if (vertices.empty()) {
+    const Affine3 inverse_transform = transform.inverse();
+    const Vector3 local_origin = inverse_transform * ray.origin;
+    const Vector3 local_direction = inverse_transform.linear() * ray.direction;
+    if (std::abs(local_direction.z()) <= CMP_EPSILON) {
+        return false;
+    }
+
+    const RealType t = -local_origin.z() / local_direction.z();
+    if (t < 0.0) {
+        return false;
+    }
+
+    const Vector3 local_hit = local_origin + local_direction * t;
+    const RealType half_x = size.x() * 0.5;
+    const RealType half_y = size.y() * 0.5;
+    if (std::abs(local_hit.x()) > half_x + CMP_EPSILON ||
+        std::abs(local_hit.y()) > half_y + CMP_EPSILON) {
+        return false;
+    }
+
+    const Vector3 world_hit = transform * local_hit;
+    hit_result.distance = static_cast<float>((world_hit - ray.origin).norm());
+    hit_result.point = world_hit;
+    hit_result.hit = true;
+    return true;
+}
+
+bool IntersectLocalRayWithBounds(const Vector3& local_origin,
+                                 const Vector3& local_direction,
+                                 const LocalBounds& bounds) {
+    if (!bounds.valid) {
+        return false;
+    }
+    RealType t_min = 0.0;
+    RealType t_max = std::numeric_limits<RealType>::max();
+    for (int axis = 0; axis < 3; ++axis) {
+        if (std::abs(local_direction[axis]) <= CMP_EPSILON) {
+            if (local_origin[axis] < bounds.min[axis] - CMP_EPSILON ||
+                local_origin[axis] > bounds.max[axis] + CMP_EPSILON) {
+                return false;
+            }
+            continue;
+        }
+        RealType t1 = (bounds.min[axis] - local_origin[axis]) / local_direction[axis];
+        RealType t2 = (bounds.max[axis] - local_origin[axis]) / local_direction[axis];
+        if (t1 > t2) {
+            std::swap(t1, t2);
+        }
+        t_min = std::max(t_min, t1);
+        t_max = std::min(t_max, t2);
+        if (t_min > t_max) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IntersectLocalTriangleSurfaces(const Ray& ray,
+                                    const Affine3& transform,
+                                    const MeshSurfaceList& surfaces,
+                                    const LocalBounds& mesh_bounds,
+                                    HitResult& hit_result) {
+    if (!ray.valid || surfaces.empty()) {
         return false;
     }
 
     const Affine3 inverse_transform = transform.inverse();
     const Vector3 local_origin = inverse_transform * ray.origin;
     const Vector3 local_direction = (inverse_transform.linear() * ray.direction).normalized();
+    if (!local_direction.allFinite() || local_direction.squaredNorm() <= CMP_EPSILON2) {
+        return false;
+    }
+
+    if (mesh_bounds.valid && !IntersectLocalRayWithBounds(local_origin, local_direction, mesh_bounds)) {
+        return false;
+    }
 
     bool hit = false;
     float best_distance = std::numeric_limits<float>::max();
     Vector3 best_point = Vector3::Zero();
-    auto test_triangle = [&](uint32_t ia, uint32_t ib, uint32_t ic) {
-        if (ia >= vertices.size() || ib >= vertices.size() || ic >= vertices.size()) {
-            return;
+
+    for (const MeshSurfaceData& surface : surfaces) {
+        const std::vector<Vector3>& vertices = surface.vertices;
+        const std::vector<uint32_t>& indices = surface.indices;
+        if (vertices.empty()) {
+            continue;
         }
 
-        const Vector3& v0 = vertices[ia];
-        const Vector3& v1 = vertices[ib];
-        const Vector3& v2 = vertices[ic];
-        const Vector3 edge1 = v1 - v0;
-        const Vector3 edge2 = v2 - v0;
-        const Vector3 pvec = local_direction.cross(edge2);
-        const RealType det = edge1.dot(pvec);
-        if (std::abs(det) <= CMP_EPSILON) {
-            return;
+        const LocalBounds surface_bounds = ComputeSurfaceLocalBounds(surface);
+        if (surface_bounds.valid &&
+            !IntersectLocalRayWithBounds(local_origin, local_direction, surface_bounds)) {
+            continue;
         }
 
-        const RealType inv_det = 1.0 / det;
-        const Vector3 tvec = local_origin - v0;
-        const RealType u = tvec.dot(pvec) * inv_det;
-        if (u < 0.0 || u > 1.0) {
-            return;
-        }
+        auto test_triangle = [&](uint32_t ia, uint32_t ib, uint32_t ic) {
+            if (ia >= vertices.size() || ib >= vertices.size() || ic >= vertices.size()) {
+                return;
+            }
 
-        const Vector3 qvec = tvec.cross(edge1);
-        const RealType v = local_direction.dot(qvec) * inv_det;
-        if (v < 0.0 || u + v > 1.0) {
-            return;
-        }
+            const Vector3& v0 = vertices[ia];
+            const Vector3& v1 = vertices[ib];
+            const Vector3& v2 = vertices[ic];
+            const Vector3 edge1 = v1 - v0;
+            const Vector3 edge2 = v2 - v0;
+            const Vector3 pvec = local_direction.cross(edge2);
+            const RealType det = edge1.dot(pvec);
+            if (std::abs(det) <= CMP_EPSILON) {
+                return;
+            }
 
-        const RealType t = edge2.dot(qvec) * inv_det;
-        if (t < 0.0) {
-            return;
-        }
+            const RealType inv_det = 1.0 / det;
+            const Vector3 tvec = local_origin - v0;
+            const RealType u = tvec.dot(pvec) * inv_det;
+            if (u < 0.0 || u > 1.0) {
+                return;
+            }
 
-        const Vector3 world_hit = transform * (local_origin + local_direction * t);
-        const float distance = static_cast<float>((world_hit - ray.origin).norm());
-        if (distance < best_distance) {
-            best_distance = distance;
-            best_point = world_hit;
-            hit = true;
-        }
-    };
+            const Vector3 qvec = tvec.cross(edge1);
+            const RealType v = local_direction.dot(qvec) * inv_det;
+            if (v < 0.0 || u + v > 1.0) {
+                return;
+            }
 
-    if (!indices.empty()) {
-        for (std::size_t i = 0; i + 2 < indices.size(); i += 3) {
-            test_triangle(indices[i], indices[i + 1], indices[i + 2]);
-        }
-    } else {
-        for (std::size_t i = 0; i + 2 < vertices.size(); i += 3) {
-            test_triangle(static_cast<uint32_t>(i),
-                          static_cast<uint32_t>(i + 1),
-                          static_cast<uint32_t>(i + 2));
+            const RealType t = edge2.dot(qvec) * inv_det;
+            if (t < 0.0) {
+                return;
+            }
+
+            const Vector3 world_hit = transform * (local_origin + local_direction * t);
+            const float distance = static_cast<float>((world_hit - ray.origin).norm());
+            if (distance < best_distance) {
+                best_distance = distance;
+                best_point = world_hit;
+                hit = true;
+            }
+        };
+
+        if (!indices.empty()) {
+            for (std::size_t i = 0; i + 2 < indices.size(); i += 3) {
+                test_triangle(indices[i], indices[i + 1], indices[i + 2]);
+            }
+        } else {
+            for (std::size_t i = 0; i + 2 < vertices.size(); i += 3) {
+                test_triangle(static_cast<uint32_t>(i),
+                              static_cast<uint32_t>(i + 1),
+                              static_cast<uint32_t>(i + 2));
+            }
         }
     }
 
@@ -459,8 +567,36 @@ HitResult IntersectMesh(const Ray& ray, MeshInstance3D* mesh_instance, bool surf
         return hit_result;
     }
 
-    if (Ref<ArrayMesh> array_mesh = dynamic_pointer_cast<ArrayMesh>(mesh); array_mesh.IsValid()) {
-        if (IntersectLocalTriangleMesh(ray, mesh_instance->GetGlobalTransform(), array_mesh.Get(), hit_result)) {
+    const Affine3 transform = mesh_instance->GetGlobalTransform();
+
+    if (Ref<BoxMesh> box_mesh = dynamic_pointer_cast<BoxMesh>(mesh); box_mesh.IsValid()) {
+        IntersectLocalBounds(ray, transform, GetMeshLocalBounds(mesh), hit_result);
+        return hit_result;
+    }
+
+    if (Ref<SphereMesh> sphere_mesh = dynamic_pointer_cast<SphereMesh>(mesh); sphere_mesh.IsValid()) {
+        IntersectLocalSphere(ray, transform, sphere_mesh->GetRadius(), hit_result);
+        return hit_result;
+    }
+
+    if (Ref<CylinderMesh> cylinder_mesh = dynamic_pointer_cast<CylinderMesh>(mesh); cylinder_mesh.IsValid()) {
+        IntersectLocalCylinder(ray,
+                               transform,
+                               cylinder_mesh->GetRadius(),
+                               cylinder_mesh->GetHeight(),
+                               hit_result);
+        return hit_result;
+    }
+
+    if (Ref<PlaneMesh> plane_mesh = dynamic_pointer_cast<PlaneMesh>(mesh); plane_mesh.IsValid()) {
+        IntersectLocalPlane(ray, transform, plane_mesh->GetSize(), hit_result);
+        return hit_result;
+    }
+
+    const LocalBounds mesh_bounds = GetMeshLocalBounds(mesh);
+    if (const std::shared_ptr<const MeshSurfaceList> surfaces = mesh->GetSurfaceData();
+        surfaces != nullptr && !surfaces->empty()) {
+        if (IntersectLocalTriangleSurfaces(ray, transform, *surfaces, mesh_bounds, hit_result)) {
             return hit_result;
         }
         if (surface_only) {
@@ -468,26 +604,48 @@ HitResult IntersectMesh(const Ray& ray, MeshInstance3D* mesh_instance, bool surf
         }
     }
 
-    if (Ref<SphereMesh> sphere_mesh = dynamic_pointer_cast<SphereMesh>(mesh); sphere_mesh.IsValid()) {
-        IntersectLocalSphere(ray, mesh_instance->GetGlobalTransform(), sphere_mesh->GetRadius(), hit_result);
+    if (surface_only) {
         return hit_result;
     }
 
-    if (Ref<CylinderMesh> cylinder_mesh = dynamic_pointer_cast<CylinderMesh>(mesh); cylinder_mesh.IsValid()) {
-        IntersectLocalCylinder(ray,
-                               mesh_instance->GetGlobalTransform(),
-                               cylinder_mesh->GetRadius(),
-                               cylinder_mesh->GetHeight(),
-                               hit_result);
-        return hit_result;
-    }
-
-    if (surface_only && !dynamic_pointer_cast<BoxMesh>(mesh).IsValid()) {
-        return hit_result;
-    }
-
-    IntersectLocalBounds(ray, mesh_instance->GetGlobalTransform(), GetMeshLocalBounds(mesh), hit_result);
+    IntersectLocalBounds(ray, transform, mesh_bounds, hit_result);
     return hit_result;
+}
+
+void AccumulateNodeWorldBounds(const Node* node,
+                               bool* has_bounds,
+                               Vector3* world_min,
+                               Vector3* world_max) {
+    if (node == nullptr) {
+        return;
+    }
+    if (const auto* node_3d = Object::PointerCastTo<Node3D>(node);
+        node_3d != nullptr && !node_3d->IsVisible()) {
+        return;
+    }
+    if (const auto* mesh_instance = Object::PointerCastTo<MeshInstance3D>(node)) {
+        const LocalBounds local_bounds = GetMeshLocalBounds(mesh_instance->GetMesh());
+        if (local_bounds.valid) {
+            const Affine3 transform = mesh_instance->GetGlobalTransform();
+            for (const Vector3& corner : GetBoundsCorners(local_bounds)) {
+                const Vector3 world_corner = transform * corner;
+                if (!world_corner.allFinite()) {
+                    continue;
+                }
+                if (!*has_bounds) {
+                    *world_min = world_corner;
+                    *world_max = world_corner;
+                    *has_bounds = true;
+                } else {
+                    *world_min = world_min->cwiseMin(world_corner);
+                    *world_max = world_max->cwiseMax(world_corner);
+                }
+            }
+        }
+    }
+    for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+        AccumulateNodeWorldBounds(node->GetChild(static_cast<int>(i)), has_bounds, world_min, world_max);
+    }
 }
 
 void DrawBoundsWireframe(MeshInstance3D* mesh_instance,
@@ -746,6 +904,24 @@ std::vector<DebugArrow> EditorViewportRenderer::CollectVelocityCommandDebugArrow
     std::vector<DebugArrow> arrows;
     CollectVelocityCommandDebugArrowsRecursive(scene_root, arrows);
     return arrows;
+}
+
+bool EditorViewportRenderer::ComputeNodeWorldBounds(const Node* node,
+                                                    Vector3* out_min,
+                                                    Vector3* out_max) {
+    if (node == nullptr || out_min == nullptr || out_max == nullptr) {
+        return false;
+    }
+    bool has_bounds = false;
+    Vector3 world_min = Vector3::Zero();
+    Vector3 world_max = Vector3::Zero();
+    AccumulateNodeWorldBounds(node, &has_bounds, &world_min, &world_max);
+    if (!has_bounds) {
+        return false;
+    }
+    *out_min = world_min;
+    *out_max = world_max;
+    return true;
 }
 
 Node* EditorViewportRenderer::PickNode(Node* scene_root,

@@ -135,6 +135,7 @@ JointKind ToJointKind(JointType type) {
         case JointType::Floating:
             return JointKind::Free;
         case JointType::Planar:
+        case JointType::Ball:
             return JointKind::Unsupported;
     }
     return JointKind::Unsupported;

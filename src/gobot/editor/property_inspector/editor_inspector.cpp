@@ -21,8 +21,10 @@
 #include "imgui_internal.h"
 
 #include <algorithm>
+#include <cctype>
 #include <set>
 #include <string>
+#include <string_view>
 
 
 namespace gobot {
@@ -38,6 +40,23 @@ bool IsEditorVisibleProperty(const Property& property) {
 
     USING_ENUM_BITWISE_OPERATORS;
     return static_cast<bool>(property_info.usage & PropertyUsageFlags::Editor);
+}
+
+bool ContainsPropertyFilterCaseInsensitive(std::string_view text, std::string_view query) {
+    if (query.empty()) {
+        return true;
+    }
+    std::string lower_text;
+    lower_text.reserve(text.size());
+    for (unsigned char ch : text) {
+        lower_text.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    std::string lower_query;
+    lower_query.reserve(query.size());
+    for (unsigned char ch : query) {
+        lower_query.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    return lower_text.find(lower_query) != std::string::npos;
 }
 
 bool ShouldHidePropertyInInspector(const Type& owner_type, const Property& property) {
@@ -88,6 +107,9 @@ EditorInspectorSection::EditorInspectorSection(Type type)
 }
 
 bool EditorInspectorSection::Begin() {
+    if (!filtered_visible_) {
+        return false;
+    }
     const float header_height = ImGui::GetFrameHeight();
     const float header_width = ImGui::GetContentRegionAvail().x;
     ImGui::Dummy({header_width, header_height});
@@ -207,6 +229,62 @@ void EditorInspector::InitializeEditors() {
         }
     }
 
+    SetPropertyFilter(property_filter_);
+}
+
+void EditorInspector::SetPropertyFilter(const std::string& filter_text) {
+    property_filter_ = filter_text;
+    for (std::size_t i = 0; i < GetChildCount(); ++i) {
+        auto* section = Object::PointerCastTo<EditorInspectorSection>(GetChild(static_cast<int>(i)));
+        if (section == nullptr) {
+            continue;
+        }
+        bool any_visible = false;
+        for (std::size_t j = 0; j < section->GetChildCount(); ++j) {
+            Node* child = section->GetChild(static_cast<int>(j));
+            auto* property_editor = dynamic_cast<EditorProperty*>(child);
+            if (property_editor == nullptr) {
+                any_visible = true;
+                continue;
+            }
+            const bool matches = ContainsPropertyFilterCaseInsensitive(
+                    property_editor->GetPropertyName(), property_filter_);
+            property_editor->SetFilteredVisible(matches);
+            if (matches) {
+                any_visible = true;
+            }
+        }
+        section->SetFilteredVisible(any_visible);
+    }
+}
+
+std::vector<std::string> EditorInspector::GetVisiblePropertyNames() const {
+    std::vector<std::string> names;
+    for (std::size_t i = 0; i < GetChildCount(); ++i) {
+        auto* section = Object::PointerCastTo<EditorInspectorSection>(GetChild(static_cast<int>(i)));
+        if (section == nullptr || !section->IsFilteredVisible()) {
+            continue;
+        }
+        for (std::size_t j = 0; j < section->GetChildCount(); ++j) {
+            const auto* property_editor = dynamic_cast<const EditorProperty*>(section->GetChild(static_cast<int>(j)));
+            if (property_editor != nullptr && property_editor->IsFilteredVisible()) {
+                names.push_back(property_editor->GetPropertyName());
+            }
+        }
+    }
+    return names;
+}
+
+std::vector<std::string> EditorInspector::GetVisibleSectionNames() const {
+    std::vector<std::string> names;
+    for (std::size_t i = 0; i < GetChildCount(); ++i) {
+        auto* section = Object::PointerCastTo<EditorInspectorSection>(GetChild(static_cast<int>(i)));
+        if (section != nullptr && section->IsFilteredVisible()) {
+            const auto name_view = section->GetSectionType().get_name();
+            names.emplace_back(name_view.data(), name_view.size());
+        }
+    }
+    return names;
 }
 
 

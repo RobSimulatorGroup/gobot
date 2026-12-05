@@ -57,6 +57,7 @@ class NodeScript:
             .value("Prismatic", JointType::Prismatic)
             .value("Floating", JointType::Floating)
             .value("Planar", JointType::Planar)
+            .value("Ball", JointType::Ball)
             .export_values();
 
     py::enum_<JointDriveMode>(module, "JointDriveMode")

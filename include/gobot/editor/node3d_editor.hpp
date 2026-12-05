@@ -24,6 +24,11 @@ class SceneView3DPanel;
 class GOBOT_EXPORT Node3DEditor : public ImGuiNode {
     GOBCLASS(Node3DEditor, ImGuiNode)
 public:
+    enum class GizmoMode {
+        Local,
+        World,
+    };
+
     Node3DEditor();
 
     void ResetCamera();
@@ -47,6 +52,10 @@ public:
     FORCE_INLINE uint32_t GetImGuizmoOperation() const { return imguizmo_operation_; }
 
     FORCE_INLINE void SetImGuizmoOperation(uint32_t imGuizmo_operation) { imguizmo_operation_ = imGuizmo_operation; }
+
+    FORCE_INLINE GizmoMode GetGizmoMode() const { return gizmo_mode_; }
+
+    FORCE_INLINE void SetGizmoMode(GizmoMode mode) { gizmo_mode_ = mode; }
 
     void SetNeedUpdateCamera(bool update_camera);
 
@@ -94,6 +103,7 @@ private:
     bool block_camera_input_{false};
 
     uint32_t imguizmo_operation_ = UINT32_MAX;
+    GizmoMode gizmo_mode_{GizmoMode::Local};
 
     bool snap_guizmo_{false};
     EditorDragTransactionController gizmo_drag_tx_;

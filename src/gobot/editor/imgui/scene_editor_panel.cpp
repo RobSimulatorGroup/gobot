@@ -892,6 +892,28 @@ void SceneEditorPanel::DrawAttachScriptDialog() {
     ImGui::EndPopup();
 }
 
+bool SceneEditorPanel::NodeOrDescendantMatchesFilter(const Node* node, std::string_view filter_query) {
+    if (node == nullptr) {
+        return false;
+    }
+    if (filter_query.empty()) {
+        return true;
+    }
+    const std::string query(filter_query);
+    if (ContainsCaseInsensitive(node->GetName(), query)) {
+        return true;
+    }
+    if (node->GetSceneInstance().IsValid()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+        if (NodeOrDescendantMatchesFilter(node->GetChild(static_cast<int>(i)), filter_query)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool SceneEditorPanel::DrawNode(Node* node)
 {
     bool show = true;
@@ -904,8 +926,9 @@ bool SceneEditorPanel::DrawNode(Node* node)
     std::string name = node->GetName();
 
     if(filter_->IsActive()) {
-        if(!filter_->PassFilter(name.c_str())) {
-            show = false;
+        show = NodeOrDescendantMatchesFilter(node, filter_->InputBuf);
+        if (show && !ContainsCaseInsensitive(name, filter_->InputBuf)) {
+            ImGui::SetNextItemOpen(true);
         }
     }
 

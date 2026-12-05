@@ -5,7 +5,11 @@
 #include <filesystem>
 #include <fstream>
 
+#include <gobot/core/config/project_setting.hpp>
 #include <gobot/core/io/resource_format_mjcf.hpp>
+#include <gobot/core/io/resource_format_scene.hpp>
+#include <gobot/core/io/resource_loader.hpp>
+#include <gobot/core/io/resource_saver.hpp>
 #include <gobot/physics/physics_server.hpp>
 #include <gobot/physics/physics_scene_compiler.hpp>
 #include <gobot/core/io/resource_format_urdf.hpp>
@@ -780,4 +784,137 @@ TEST(TestResourceFormatMJCF, preserves_constraint_response_through_packed_scene)
     gobot::Object::Delete(clone);
     gobot::Object::Delete(root);
     std::filesystem::remove(path);
+}
+
+TEST(TestResourceFormatMJCF, reuse_import_does_not_mutate_cached_array_mesh_material) {
+    if (!gobot::ResourceFormatLoaderMJCF::IsMuJoCoAvailable()) {
+        GTEST_SKIP() << "MuJoCo support is not enabled.";
+    }
+
+    const std::filesystem::path fixture_path =
+            std::filesystem::temp_directory_path() / "gobot_mjcf_reuse_shared_material.xml";
+    const std::filesystem::path mesh_path =
+            std::filesystem::current_path() / "tests/fixtures/mesh/tetrahedron.obj";
+    {
+        std::ofstream file(fixture_path);
+        file << R"(<mujoco model="shared_mesh_material_bot">
+  <asset>
+    <mesh name="tetrahedron" file=")" << mesh_path.string() << R"("/>
+  </asset>
+  <worldbody>
+    <body name="base">
+      <geom name="tetrahedron_visual" type="mesh" mesh="tetrahedron" rgba="0.1 0.8 0.2 1" contype="0" conaffinity="0"/>
+    </body>
+  </worldbody>
+</mujoco>
+)";
+    }
+
+    auto shared_mesh = gobot::MakeRef<gobot::ArrayMesh>();
+    auto shared_material = gobot::MakeRef<gobot::PBRMaterial3D>();
+    shared_material->SetAlbedo(gobot::Color{0.9f, 0.2f, 0.1f, 1.0f});
+    shared_mesh->SetMaterial(shared_material);
+    shared_mesh->SetPath(mesh_path.string(), true);
+
+    auto loader = gobot::MakeRef<gobot::ResourceFormatLoaderMJCF>();
+    auto scene = gobot::dynamic_pointer_cast<gobot::PackedScene>(
+            loader->Load(fixture_path.string(), {}, gobot::ResourceFormatLoader::CacheMode::Reuse));
+    ASSERT_TRUE(scene.IsValid());
+    auto* root = scene->Instantiate();
+    ASSERT_NE(root, nullptr);
+
+    EXPECT_EQ(shared_mesh->GetMaterial().Get(), shared_material.Get());
+    auto* visual = gobot::Object::PointerCastTo<gobot::MeshInstance3D>(
+            FindNodeByName(root, "tetrahedron_visual"));
+    ASSERT_NE(visual, nullptr);
+    auto instance_mat = gobot::dynamic_pointer_cast<gobot::PBRMaterial3D>(visual->GetMaterial());
+    ASSERT_TRUE(instance_mat.IsValid());
+    EXPECT_FLOAT_EQ(instance_mat->GetAlbedo().red(), 0.1f);
+    EXPECT_FLOAT_EQ(instance_mat->GetAlbedo().green(), 0.8f);
+    EXPECT_FLOAT_EQ(instance_mat->GetAlbedo().blue(), 0.2f);
+
+    gobot::Object::Delete(root);
+    std::filesystem::remove(fixture_path);
+}
+
+TEST(TestResourceFormatMJCF, round_trips_ball_joint_through_jscn_and_mujoco_compiler) {
+    if (!gobot::ResourceFormatLoaderMJCF::IsMuJoCoAvailable()) {
+        GTEST_SKIP() << "MuJoCo support is not enabled.";
+    }
+
+    const std::filesystem::path fixture_dir =
+            std::filesystem::temp_directory_path() / "gobot_mjcf_ball_joint_roundtrip";
+    std::filesystem::remove_all(fixture_dir);
+    std::filesystem::create_directories(fixture_dir);
+
+    const std::filesystem::path mjcf_path = fixture_dir / "ball_pendulum.xml";
+    {
+        std::ofstream file(mjcf_path);
+        file << R"(<mujoco model="ball_pendulum">
+  <compiler angle="radian"/>
+  <worldbody>
+    <body name="base" pos="0 0 1">
+      <geom name="base_geom" type="sphere" size="0.05"/>
+      <body name="pendulum" pos="0 0 -0.2">
+        <joint name="hip_ball" type="ball" pos="0 0 0.2" damping="0.1"/>
+        <geom name="pendulum_geom" type="sphere" size="0.08"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>
+)";
+    }
+
+    gobot::ProjectSettings project_settings;
+    ASSERT_TRUE(project_settings.SetProjectPath(fixture_dir.string()));
+    auto scene_loader = gobot::MakeRef<gobot::ResourceFormatLoaderScene>();
+    auto scene_saver = gobot::MakeRef<gobot::ResourceFormatSaverScene>();
+    gobot::ResourceLoader::AddResourceFormatLoader(scene_loader, true);
+    gobot::ResourceSaver::AddResourceFormatSaver(scene_saver, true);
+
+    auto mjcf_loader = gobot::MakeRef<gobot::ResourceFormatLoaderMJCF>();
+    auto imported = gobot::dynamic_pointer_cast<gobot::PackedScene>(
+            mjcf_loader->Load(mjcf_path.string(), {}, gobot::ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(imported.IsValid());
+
+    gobot::Node* imported_root = imported->Instantiate();
+    ASSERT_NE(imported_root, nullptr);
+    auto* imported_joint = gobot::Object::PointerCastTo<gobot::Joint3D>(
+            FindNodeByName(imported_root, "hip_ball"));
+    ASSERT_NE(imported_joint, nullptr);
+    EXPECT_EQ(imported_joint->GetJointType(), gobot::JointType::Ball);
+
+    auto packed = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(packed->Pack(imported_root));
+    ASSERT_TRUE(gobot::ResourceSaver::Save(packed, "res://ball_pendulum.jscn"));
+
+    auto reloaded = gobot::dynamic_pointer_cast<gobot::PackedScene>(
+            gobot::ResourceLoader::Load(
+                    "res://ball_pendulum.jscn",
+                    "PackedScene",
+                    gobot::ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(reloaded.IsValid());
+    gobot::Node* reloaded_root = reloaded->Instantiate();
+    ASSERT_NE(reloaded_root, nullptr);
+    auto* reloaded_joint = gobot::Object::PointerCastTo<gobot::Joint3D>(
+            FindNodeByName(reloaded_root, "hip_ball"));
+    ASSERT_NE(reloaded_joint, nullptr);
+    EXPECT_EQ(reloaded_joint->GetJointType(), gobot::JointType::Ball);
+
+    std::string error;
+    gobot::CompiledPhysicsScene compiled;
+    ASSERT_TRUE(gobot::PhysicsSceneCompiler::Compile(reloaded_root, &compiled, &error)) << error;
+    gobot::PhysicsSceneArtifact artifact;
+    ASSERT_TRUE(gobot::PhysicsServer::CompileSceneArtifact(
+            gobot::PhysicsBackendType::MuJoCoCpu, compiled.snapshot, {}, &artifact, &error))
+            << error;
+    EXPECT_NE(artifact.content.find("type=\"ball\""), std::string::npos) << artifact.content;
+    EXPECT_EQ(artifact.nq, 4);
+    EXPECT_EQ(artifact.nv, 3);
+
+    gobot::ResourceLoader::RemoveResourceFormatLoader(scene_loader);
+    gobot::ResourceSaver::RemoveResourceFormatSaver(scene_saver);
+    gobot::Object::Delete(reloaded_root);
+    gobot::Object::Delete(imported_root);
+    std::filesystem::remove_all(fixture_dir);
 }

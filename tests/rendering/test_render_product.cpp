@@ -1,14 +1,22 @@
 #include <gtest/gtest.h>
 
+#include <gobot/rendering/headless_render_context.hpp>
 #include <gobot/rendering/render_product.hpp>
 #include <gobot/rendering/render_server.hpp>
+#include <gobot/drivers/opengl/material_storage_gl.hpp>
+#include <gobot/drivers/opengl/texture_storage.hpp>
 #include <gobot/scene/camera_3d.hpp>
 #include <gobot/scene/gaussian_splat_3d.hpp>
+#include <gobot/scene/mesh_instance_3d.hpp>
 #include <gobot/scene/node_3d.hpp>
 #include <gobot/scene/deformable_body_3d.hpp>
+#include <gobot/scene/resources/array_mesh.hpp>
 #include <gobot/scene/resources/gaussian_splat.hpp>
 #include <gobot/scene/resources/material.hpp>
+#include <gobot/scene/resources/texture.hpp>
 
+#include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -168,6 +176,127 @@ TEST(RenderProduct, gaussian_capture_never_silently_omits_cuda_background) {
 
     Object::Delete(root);
     std::filesystem::remove(path);
+}
+
+TEST(RenderProduct, opengl_default_shader_preserves_smooth_normals_and_guards_zero_tangents) {
+    if (std::getenv("GOBOT_RUN_RENDER_GPU_TEST") == nullptr) {
+        GTEST_SKIP() << "Set GOBOT_RUN_RENDER_GPU_TEST=1 on an EGL runner.";
+    }
+    HeadlessRenderContext context;
+    ASSERT_TRUE(context.Initialize()) << context.GetLastError();
+
+    auto* root = Object::New<Node3D>();
+    auto* mesh_node = Object::New<MeshInstance3D>();
+    auto mesh = MakeRef<ArrayMesh>();
+    MeshSurfaceData surface;
+    // Flat XY quad whose geometric normal is (0, 0, 1), but authored smooth normals point at
+    // (0, -0.6, 0.8) and tangents are explicitly zero with a normal map attached.
+    const Vector3 authored_normal{0.0, -0.6, 0.8};
+    surface.vertices = {{-2.0, -2.0, 0.0}, {2.0, -2.0, 0.0}, {2.0, 2.0, 0.0}, {-2.0, 2.0, 0.0}};
+    surface.indices = {0, 1, 2, 0, 2, 3};
+    surface.normals = {authored_normal, authored_normal, authored_normal, authored_normal};
+    surface.tangents = {Vector4::Zero(), Vector4::Zero(), Vector4::Zero(), Vector4::Zero()};
+    surface.uv0 = {{0.0, 0.0}, {1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}};
+    mesh->SetSurfaces({surface});
+
+    auto normal_image = MakeRef<Image>(4, 4, false, ImageFormat::RGBA8);
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            normal_image->SetPixel(x, y, Color{0.5f, 0.5f, 1.0f, 1.0f});
+        }
+    }
+    auto material = MakeRef<PBRMaterial3D>();
+    material->SetNormalTexture(MakeRef<Texture2D>(normal_image));
+    material->SetDoubleSided(true);
+    mesh_node->SetMesh(mesh);
+    mesh_node->SetMaterial(material);
+    root->AddChild(mesh_node);
+
+    Camera3D camera;
+    camera.SetPerspective(50.0, 0.1, 20.0);
+    camera.SetAspect(1.0);
+    camera.SetViewMatrix({0.0, 0.0, 3.0}, {0.0, 0.0, 0.0}, {0.0, 1.0, 0.0});
+
+    RenderProductDesc desc;
+    desc.width = 33;
+    desc.height = 33;
+    desc.device = RenderDevice::Cpu;
+    desc.outputs = {RenderOutputType::Rgb, RenderOutputType::WorldNormal};
+    RenderProduct product(desc);
+    const auto frame = product.Capture(CaptureRenderSceneSnapshot(root),
+                                       CaptureRenderViewSnapshot(camera));
+    ASSERT_NE(frame, nullptr);
+    const auto* normal_buf = frame->Get(RenderOutputType::WorldNormal).get();
+    ASSERT_NE(normal_buf, nullptr);
+    const auto* normals = static_cast<const float*>(normal_buf->GetData());
+    const std::size_t center_idx = (16u * 33u + 16u) * 3u;
+    EXPECT_TRUE(std::isfinite(normals[center_idx + 0]));
+    EXPECT_TRUE(std::isfinite(normals[center_idx + 1]));
+    EXPECT_TRUE(std::isfinite(normals[center_idx + 2]));
+    EXPECT_NEAR(normals[center_idx + 0], 0.0f, 1e-2f);
+    EXPECT_NEAR(normals[center_idx + 1], -0.6f, 1e-2f);
+    EXPECT_NEAR(normals[center_idx + 2], 0.8f, 1e-2f);
+
+    Object::Delete(root);
+}
+
+TEST(RenderProduct, opengl_material_and_texture_storage_free_and_preserve_bound_fbo) {
+    if (std::getenv("GOBOT_RUN_RENDER_GPU_TEST") == nullptr) {
+        GTEST_SKIP() << "Set GOBOT_RUN_RENDER_GPU_TEST=1 on an EGL runner.";
+    }
+    HeadlessRenderContext context;
+    ASSERT_TRUE(context.Initialize()) << context.GetLastError();
+
+    // Drain any prior GL errors
+    while (glGetError() != GL_NO_ERROR) {}
+
+    // 1. GLMaterialStorage: ShaderFree & ShaderProgramFree release RIDs and GL objects cleanly.
+    auto* material_storage = dynamic_cast<opengl::GLMaterialStorage*>(RSG::material_storage);
+    ASSERT_NE(material_storage, nullptr);
+    const RID vs = material_storage->ShaderAllocate();
+    material_storage->ShaderInitialize(vs, ShaderType::VertexShader);
+    const RID fs = material_storage->ShaderAllocate();
+    material_storage->ShaderInitialize(fs, ShaderType::FragmentShader);
+    const RID prog = material_storage->ShaderProgramAllocate();
+    material_storage->ShaderProgramInitialize(prog);
+    // Passing an invalid/uninitialized optional geometry shader RID must fail safely without crashing.
+    const RID stale_geo = material_storage->ShaderAllocate();
+    material_storage->ShaderInitialize(stale_geo, ShaderType::VertexShader);
+    material_storage->ShaderFree(stale_geo);
+    material_storage->ShaderProgramSetRasterizerShader(prog, vs, fs, stale_geo, {}, {}, "stale_geo_test");
+    material_storage->ShaderFree(vs);
+    material_storage->ShaderFree(fs);
+    material_storage->ShaderProgramFree(prog);
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+
+    // 2. TextureStorage: creating a new RenderTarget must not clear another bound FBO.
+    auto* texture_storage = opengl::TextureStorage::GetInstance();
+    ASSERT_NE(texture_storage, nullptr);
+    const RID rt_a = texture_storage->RenderTargetCreate();
+    texture_storage->RenderTargetSetSize(rt_a, 8, 8, 1);
+    auto* target_a = texture_storage->GetRenderTarget(rt_a);
+    ASSERT_NE(target_a, nullptr);
+    ASSERT_NE(target_a->fbo, 0u);
+    glBindFramebuffer(GL_FRAMEBUFFER, target_a->fbo);
+    glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    const RID rt_b = texture_storage->RenderTargetCreate();
+    texture_storage->RenderTargetSetSize(rt_b, 8, 8, 1);
+    GLint bound_fbo = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &bound_fbo);
+    EXPECT_EQ(static_cast<GLuint>(bound_fbo), target_a->fbo);
+
+    const std::vector<std::uint8_t> pixels_a = texture_storage->RenderTargetReadRgbPixels(rt_a, false);
+    ASSERT_EQ(pixels_a.size(), 8u * 8u * 3u);
+    EXPECT_EQ(pixels_a[0], 255u);
+    EXPECT_EQ(pixels_a[1], 0u);
+    EXPECT_EQ(pixels_a[2], 0u);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    texture_storage->RenderTargetFree(rt_b);
+    texture_storage->RenderTargetFree(rt_a);
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
 }
 
 } // namespace gobot

@@ -222,21 +222,31 @@ bool BuildShadowMatrix(const RenderViewSnapshot& view,
 
 } // namespace
 
-bool GLRasterizerScene::EnsureShadowPassResources(int resolution) {
+bool GLRasterizerScene::EnsureShadowProgram() {
+    if (shadow_pass_.program != 0) {
+        return true;
+    }
+    shadow_pass_.program = LinkPassProgram(
+            SHADOW_DEPTH_VERT, SHADOW_DEPTH_FRAG, "Directional shadow");
     if (shadow_pass_.program == 0) {
-        shadow_pass_.program = LinkPassProgram(
-                SHADOW_DEPTH_VERT, SHADOW_DEPTH_FRAG, "Directional shadow");
-        if (shadow_pass_.program == 0) return false;
-        shadow_pass_.model = glGetUniformLocation(shadow_pass_.program, "u_model");
-        shadow_pass_.light_view_projection =
-                glGetUniformLocation(shadow_pass_.program, "u_light_view_projection");
-        shadow_pass_.alpha = glGetUniformLocation(shadow_pass_.program, "u_alpha");
-        shadow_pass_.alpha_cutoff = glGetUniformLocation(shadow_pass_.program, "u_alpha_cutoff");
-        shadow_pass_.has_albedo_texture =
-                glGetUniformLocation(shadow_pass_.program, "u_has_albedo_texture");
-        glUseProgram(shadow_pass_.program);
-        glUniform1i(glGetUniformLocation(shadow_pass_.program, "u_albedo_texture"), 0);
-        glUseProgram(0);
+        return false;
+    }
+    shadow_pass_.model = glGetUniformLocation(shadow_pass_.program, "u_model");
+    shadow_pass_.light_view_projection =
+            glGetUniformLocation(shadow_pass_.program, "u_light_view_projection");
+    shadow_pass_.alpha = glGetUniformLocation(shadow_pass_.program, "u_alpha");
+    shadow_pass_.alpha_cutoff = glGetUniformLocation(shadow_pass_.program, "u_alpha_cutoff");
+    shadow_pass_.has_albedo_texture =
+            glGetUniformLocation(shadow_pass_.program, "u_has_albedo_texture");
+    glUseProgram(shadow_pass_.program);
+    glUniform1i(glGetUniformLocation(shadow_pass_.program, "u_albedo_texture"), 0);
+    glUseProgram(0);
+    return true;
+}
+
+bool GLRasterizerScene::EnsureShadowPassResources(int resolution) {
+    if (!EnsureShadowProgram()) {
+        return false;
     }
     if (shadow_pass_.framebuffer == 0) {
         glCreateFramebuffers(1, &shadow_pass_.framebuffer);
@@ -319,11 +329,13 @@ bool GLRasterizerScene::RenderDirectionalShadow(const RenderSceneSnapshot& scene
     return true;
 }
 
-bool GLRasterizerScene::DrawShadowItem(const VisualMeshRenderItem& item) {
+bool GLRasterizerScene::DrawShadowItem(const VisualMeshRenderItem& item, bool allow_alpha_mask) {
     MeshCacheEntry* mesh = GetOrCreateMesh(item);
     if (mesh == nullptr || mesh->index_count <= 0) return false;
 
     const RenderMaterialSnapshot& material = item.material;
+    const bool use_alpha_mask = allow_alpha_mask && item.visible_in_rgb &&
+                                material.alpha_mode == AlphaMode::Mask;
     if (material.double_sided) {
         glDisable(GL_CULL_FACE);
     } else {
@@ -333,14 +345,10 @@ bool GLRasterizerScene::DrawShadowItem(const VisualMeshRenderItem& item) {
     UploadMatrix4(shadow_pass_.model, item.model);
     glUniform1f(shadow_pass_.alpha, material.albedo.alpha());
     glUniform1f(shadow_pass_.alpha_cutoff,
-                material.alpha_mode == AlphaMode::Mask
-                        ? static_cast<float>(material.alpha_cutoff)
-                        : -1.0f);
-    const GLuint albedo_texture = material.alpha_mode == AlphaMode::Mask
-                                          ? GetOrCreateTexture(material.albedo_texture)
-                                          : 0;
+                use_alpha_mask ? static_cast<float>(material.alpha_cutoff) : -1.0f);
+    const GLuint albedo_texture = use_alpha_mask ? GetOrCreateTexture(material.albedo_texture) : 0;
     glBindTextureUnit(0, albedo_texture);
-    glUniform1i(shadow_pass_.has_albedo_texture, albedo_texture != 0);
+    glUniform1i(shadow_pass_.has_albedo_texture, use_alpha_mask && albedo_texture != 0 ? 1 : 0);
     glBindVertexArray(mesh->vao);
     glDrawElements(GL_TRIANGLES, mesh->index_count, GL_UNSIGNED_INT, nullptr);
     return true;

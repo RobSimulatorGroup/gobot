@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -205,6 +206,10 @@ private:
 
 class GOBOT_EXPORT RenameResourceFileCommand : public SceneCommand {
 public:
+    using PathMovedCallback = std::function<void(const std::string& from_path,
+                                                 const std::string& to_path,
+                                                 bool is_directory)>;
+
     RenameResourceFileCommand(std::string old_path, std::string new_path);
     RenameResourceFileCommand(std::string old_path, std::string new_path, ObjectID scene_root_id);
 
@@ -213,14 +218,28 @@ public:
     std::string GetName() const override;
     bool AffectsSceneDirtyState() const override;
 
+    void SetPathMovedCallback(PathMovedCallback callback);
+    [[nodiscard]] const PathMovedCallback& GetPathMovedCallback() const { return on_path_moved_; }
+
+    static bool RewriteMovedPath(const std::string& candidate,
+                                 const std::string& from_path,
+                                 const std::string& to_path,
+                                 bool is_directory,
+                                 std::string* rewritten);
+
 private:
     bool Rename(const std::string& from_path, const std::string& to_path, const char* phase);
-    void UpdateOpenSceneReferences(const std::string& from_path, const std::string& to_path) const;
-    void UpdateProjectSceneFileReferences(const std::string& from_path, const std::string& to_path) const;
+    void UpdateOpenSceneReferences(const std::string& from_path,
+                                   const std::string& to_path,
+                                   bool is_directory) const;
+    void UpdateProjectSceneFileReferences(const std::string& from_path,
+                                          const std::string& to_path,
+                                          bool is_directory) const;
 
     std::string old_path_;
     std::string new_path_;
     ObjectID scene_root_id_{};
+    PathMovedCallback on_path_moved_;
 };
 
 } // namespace gobot

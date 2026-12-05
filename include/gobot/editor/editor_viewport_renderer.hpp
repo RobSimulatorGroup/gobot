@@ -42,6 +42,10 @@ public:
                    bool prefer_mesh = false,
                    bool surface_only = false) const;
 
+    static bool ComputeNodeWorldBounds(const Node* node,
+                                       Vector3* out_min,
+                                       Vector3* out_max);
+
     void RenderOverlay(const Node* scene_root,
                        const Camera3D* camera,
                        const ImVec2& viewport_position,

@@ -2,14 +2,17 @@
 #include "gobot/rendering/headless_render_context.hpp"
 #include "gobot/rendering/render_product.hpp"
 #include "gobot/rendering/render_server.hpp"
+#include "gobot/drivers/opengl/texture_storage.hpp"
 #include "gobot/scene/camera_3d.hpp"
 #include "gobot/scene/environment_3d.hpp"
 #include "gobot/scene/gaussian_splat_3d.hpp"
+#include "gobot/scene/light_3d.hpp"
 #include "gobot/scene/mesh_instance_3d.hpp"
 #include "gobot/scene/resources/gaussian_splat.hpp"
 #include "gobot/scene/resources/material.hpp"
 #include "gobot/scene/resources/array_mesh.hpp"
 #include "gobot/scene/resources/primitive_mesh.hpp"
+#include "gobot/scene/resources/texture.hpp"
 #include "gobot/scene/node_3d.hpp"
 #include "gobot/scene/scene_tree.hpp"
 #include "gobot/scene/window.hpp"
@@ -500,6 +503,500 @@ TEST(LuisaRendererGpu, RendersProgressiveFramesAndResetsAccumulation) {
             << fallback_stats.status;
 
     render_server->Free(viewport);
+}
+
+TEST(LuisaRendererGpu, ZeroTangentNormalMapEnvironmentRotationAndOcclusion) {
+    const char* run_gpu_test = std::getenv("GOBOT_RUN_LUISA_GPU_TEST");
+    if (run_gpu_test == nullptr || std::string{run_gpu_test} != "1") {
+        GTEST_SKIP() << "Set GOBOT_RUN_LUISA_GPU_TEST=1 on a CUDA runner.";
+    }
+    ASSERT_EQ(setenv("GOBOT_LUISA_RENDERER_LIBRARY", GOBOT_TEST_LUISA_MODULE_PATH, 1), 0);
+
+    HeadlessRenderContext context;
+    ASSERT_TRUE(context.Initialize()) << context.GetLastError();
+
+    auto delete_node = [](Node3D* node) {
+        if (node != nullptr) {
+            Object::Delete(node);
+        }
+    };
+    std::unique_ptr<Node3D, decltype(delete_node)> root(Object::New<Node3D>(), delete_node);
+    root->SetName("World");
+
+    // Half-red / half-blue equirectangular environment texture to verify environment_rotation.
+    auto env_img = MakeRef<Image>(8, 4, false, ImageFormat::RGBA8);
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            const Color color = x < 4 ? Color{1.0f, 0.0f, 0.0f, 1.0f} : Color{0.0f, 0.0f, 1.0f, 1.0f};
+            env_img->SetPixel(x, y, color);
+        }
+    }
+    auto env_tex = MakeRef<Texture2D>(env_img);
+    env_tex->SetMinFilter(TextureFilter::Nearest);
+    env_tex->SetMagFilter(TextureFilter::Nearest);
+
+    auto* env = Object::New<Environment3D>();
+    env->SetEnvironmentTexture(env_tex);
+    env->SetEnvironmentIntensity(1.5);
+    env->SetAmbientIntensity(1.0);
+    env->SetExposure(1.0);
+    root->AddChild(env);
+
+    // Small quad in the center with zero tangents, a normal map, and an occlusion map.
+    auto quad_mesh = MakeRef<ArrayMesh>();
+    MeshSurfaceData surface;
+    surface.vertices = {{-0.4, 0.0, -0.4}, {0.4, 0.0, -0.4}, {0.4, 0.0, 0.4}, {-0.4, 0.0, 0.4}};
+    surface.indices = {0, 1, 2, 0, 2, 3};
+    surface.normals = {{0, -1, 0}, {0, -1, 0}, {0, -1, 0}, {0, -1, 0}};
+    surface.tangents = {Vector4::Zero(), Vector4::Zero(), Vector4::Zero(), Vector4::Zero()};
+    surface.uv0 = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+    quad_mesh->SetSurfaces({surface});
+
+    auto normal_img = MakeRef<Image>(2, 2, false, ImageFormat::RGBA8);
+    auto occ_img = MakeRef<Image>(2, 2, false, ImageFormat::RGBA8);
+    for (int y = 0; y < 2; ++y) {
+        for (int x = 0; x < 2; ++x) {
+            normal_img->SetPixel(x, y, Color{0.5f, 0.5f, 1.0f, 1.0f});
+            occ_img->SetPixel(x, y, Color{0.0f, 0.0f, 0.0f, 1.0f});
+        }
+    }
+    auto mat = MakeRef<PBRMaterial3D>();
+    mat->SetAlbedo(Color{0.9f, 0.9f, 0.9f, 1.0f});
+    mat->SetNormalTexture(MakeRef<Texture2D>(normal_img));
+    mat->SetOcclusionTexture(MakeRef<Texture2D>(occ_img));
+    mat->SetOcclusionStrength(0.0);
+    mat->SetDoubleSided(true);
+
+    auto* mesh_node = Object::New<MeshInstance3D>();
+    mesh_node->SetName("ZeroTangentQuad");
+    mesh_node->SetMesh(quad_mesh);
+    mesh_node->SetMaterial(mat);
+    root->AddChild(mesh_node);
+
+    constexpr int width = 33;
+    constexpr int height = 33;
+    Camera3D camera;
+    camera.SetPerspective(55.0, 0.05, 20.0);
+    camera.SetAspect(1.0);
+    camera.SetViewMatrix({0.0, -3.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
+    const RenderViewSnapshot view = CaptureRenderViewSnapshot(camera);
+
+    RenderProductDesc desc;
+    desc.width = width;
+    desc.height = height;
+    desc.device = RenderDevice::Cuda;
+    desc.mode = RenderProductMode::Minimal;
+    desc.outputs = {RenderOutputType::Rgb, RenderOutputType::WorldNormal};
+    RenderProduct product(desc);
+
+    std::vector<std::uint8_t> rgb_unoccluded(static_cast<std::size_t>(width) * height * 3u);
+    std::vector<float> normal_buf(static_cast<std::size_t>(width) * height * 3u);
+
+    // 1. Unoccluded + identity env rotation
+    RenderSceneSnapshot scene0 = CaptureRenderSceneSnapshot(root.get());
+    scene0.environment.environment_rotation = Matrix3::Identity();
+    auto frame0 = product.Capture(scene0, view);
+    ASSERT_NE(frame0, nullptr);
+    ASSERT_TRUE(frame0->Get(RenderOutputType::Rgb)->CopyToHost(rgb_unoccluded.data(), rgb_unoccluded.size()));
+    ASSERT_TRUE(frame0->Get(RenderOutputType::WorldNormal)->CopyToHost(
+            normal_buf.data(), normal_buf.size() * sizeof(float)));
+
+    const std::size_t center = static_cast<std::size_t>(height / 2) * width + (width / 2);
+    const std::size_t corner = 2u * width + 2u; // background sky pixel
+    EXPECT_TRUE(std::isfinite(normal_buf[center * 3u + 0u]));
+    EXPECT_TRUE(std::isfinite(normal_buf[center * 3u + 1u]));
+    EXPECT_TRUE(std::isfinite(normal_buf[center * 3u + 2u]));
+    EXPECT_NEAR(normal_buf[center * 3u + 1u], -1.0f, 1e-2f);
+
+    // 2. Rotated environment (180 degrees around Z swaps red/blue halves)
+    RenderSceneSnapshot scene_rot = scene0;
+    scene_rot.environment.environment_rotation =
+            AngleAxis(Math_PI, Vector3::UnitZ()).toRotationMatrix();
+    std::vector<std::uint8_t> rgb_rotated(rgb_unoccluded.size());
+    auto frame_rot = product.Capture(scene_rot, view);
+    ASSERT_NE(frame_rot, nullptr);
+    ASSERT_TRUE(frame_rot->Get(RenderOutputType::Rgb)->CopyToHost(rgb_rotated.data(), rgb_rotated.size()));
+    const int bg_diff =
+            std::abs(static_cast<int>(rgb_unoccluded[corner * 3u + 0u]) - static_cast<int>(rgb_rotated[corner * 3u + 0u])) +
+            std::abs(static_cast<int>(rgb_unoccluded[corner * 3u + 2u]) - static_cast<int>(rgb_rotated[corner * 3u + 2u]));
+    EXPECT_GT(bg_diff, 80);
+
+    // 3. Full occlusion_strength = 1.0 with black occlusion texture darkens ambient response
+    mat->SetOcclusionStrength(1.0);
+    RenderSceneSnapshot scene_occ = CaptureRenderSceneSnapshot(root.get());
+    std::vector<std::uint8_t> rgb_occluded(rgb_unoccluded.size());
+    auto frame_occ = product.Capture(scene_occ, view);
+    ASSERT_NE(frame_occ, nullptr);
+    ASSERT_TRUE(frame_occ->Get(RenderOutputType::Rgb)->CopyToHost(rgb_occluded.data(), rgb_occluded.size()));
+    const int unocc_luma = static_cast<int>(rgb_unoccluded[center * 3u + 0u]) +
+                           static_cast<int>(rgb_unoccluded[center * 3u + 1u]) +
+                           static_cast<int>(rgb_unoccluded[center * 3u + 2u]);
+    const int occ_luma = static_cast<int>(rgb_occluded[center * 3u + 0u]) +
+                         static_cast<int>(rgb_occluded[center * 3u + 1u]) +
+                         static_cast<int>(rgb_occluded[center * 3u + 2u]);
+    EXPECT_GT(unocc_luma, 100);
+    EXPECT_LT(occ_luma, 15);
+}
+
+TEST(LuisaRendererGpu, AlphaMaskCutsPrimaryRaysAndShadowsAndDoubleSidedCullsBackface) {
+    const char* run_gpu_test = std::getenv("GOBOT_RUN_LUISA_GPU_TEST");
+    if (run_gpu_test == nullptr || std::string{run_gpu_test} != "1") {
+        GTEST_SKIP() << "Set GOBOT_RUN_LUISA_GPU_TEST=1 on a CUDA runner.";
+    }
+    ASSERT_EQ(setenv("GOBOT_LUISA_RENDERER_LIBRARY", GOBOT_TEST_LUISA_MODULE_PATH, 1), 0);
+
+    HeadlessRenderContext context;
+    ASSERT_TRUE(context.Initialize()) << context.GetLastError();
+
+    auto delete_node = [](Node3D* node) {
+        if (node != nullptr) {
+            Object::Delete(node);
+        }
+    };
+    std::unique_ptr<Node3D, decltype(delete_node)> root(Object::New<Node3D>(), delete_node);
+    root->SetName("World");
+
+    auto* env = Object::New<Environment3D>();
+    env->SetAmbientIntensity(0.0);
+    env->SetExposure(1.0);
+    root->AddChild(env);
+
+    auto* light = Object::New<DirectionalLight3D>();
+    light->SetName("KeyLight");
+    light->SetColor(Color{1.0f, 1.0f, 1.0f, 1.0f});
+    light->SetIntensity(3.0);
+    light->SetShadowEnabled(true);
+    // DirectionalLight3D direction (to-light) is local +Z; +90 deg around X maps +Z to -Y (camera side).
+    light->SetQuaternion(Quaternion(AngleAxis(Math_PI * 0.5, Vector3::UnitX())));
+    root->AddChild(light);
+
+    auto make_quad = [](RealType y, bool flip_winding) {
+        auto mesh = MakeRef<ArrayMesh>();
+        MeshSurfaceData surface;
+        surface.vertices = {{-2.0, y, -2.0}, {2.0, y, -2.0}, {2.0, y, 2.0}, {-2.0, y, 2.0}};
+        surface.indices = flip_winding ? std::vector<std::uint32_t>{0, 2, 1, 0, 3, 2}
+                                       : std::vector<std::uint32_t>{0, 1, 2, 0, 2, 3};
+        const Vector3 n = flip_winding ? Vector3{0, 1, 0} : Vector3{0, -1, 0};
+        surface.normals = {n, n, n, n};
+        surface.uv0 = {{0.0, 0.0}, {1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}};
+        mesh->SetSurfaces({surface});
+        return mesh;
+    };
+
+    // Mask texture: left half opaque (u < 0.5, alpha = 1), right half cutout (u >= 0.5, alpha = 0).
+    auto mask_img = MakeRef<Image>(4, 4, false, ImageFormat::RGBA8);
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            const float a = x < 2 ? 1.0f : 0.0f;
+            mask_img->SetPixel(x, y, Color{1.0f, 0.1f, 0.1f, a});
+        }
+    }
+    auto mask_tex = MakeRef<Texture2D>(mask_img);
+    mask_tex->SetMinFilter(TextureFilter::Nearest);
+    mask_tex->SetMagFilter(TextureFilter::Nearest);
+
+    auto front_mat = MakeRef<PBRMaterial3D>();
+    front_mat->SetAlbedo(Color{1.0f, 1.0f, 1.0f, 1.0f});
+    front_mat->SetAlbedoTexture(mask_tex);
+    front_mat->SetAlphaMode(AlphaMode::Mask);
+    front_mat->SetAlphaCutoff(0.5);
+    front_mat->SetDoubleSided(true);
+
+    auto* front_node = Object::New<MeshInstance3D>();
+    front_node->SetName("FrontMask");
+    front_node->SetMesh(make_quad(0.0, false));
+    front_node->SetMaterial(front_mat);
+    root->AddChild(front_node);
+
+    auto back_mat = MakeRef<PBRMaterial3D>();
+    back_mat->SetAlbedo(Color{0.1f, 0.9f, 0.1f, 1.0f});
+    back_mat->SetDoubleSided(true);
+
+    auto* back_node = Object::New<MeshInstance3D>();
+    back_node->SetName("BackOpaque");
+    back_node->SetMesh(make_quad(2.0, false));
+    back_node->SetMaterial(back_mat);
+    root->AddChild(back_node);
+
+    constexpr int width = 32;
+    constexpr int height = 32;
+    Camera3D camera;
+    camera.SetPerspective(55.0, 0.05, 20.0);
+    camera.SetAspect(1.0);
+    camera.SetViewMatrix({0.0, -3.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
+    const RenderViewSnapshot view = CaptureRenderViewSnapshot(camera);
+
+    RenderProductDesc desc;
+    desc.width = width;
+    desc.height = height;
+    desc.device = RenderDevice::Cuda;
+    desc.outputs = {RenderOutputType::Rgb, RenderOutputType::LinearDepth, RenderOutputType::InstanceId};
+    RenderProduct product(desc);
+
+    std::vector<std::uint8_t> rgb(static_cast<std::size_t>(width) * height * 3u);
+    std::vector<float> depth(static_cast<std::size_t>(width) * height);
+    std::vector<std::uint32_t> instance_id(static_cast<std::size_t>(width) * height);
+
+    auto frame = product.Capture(CaptureRenderSceneSnapshot(root.get()), view);
+    ASSERT_NE(frame, nullptr);
+    ASSERT_TRUE(frame->Get(RenderOutputType::Rgb)->CopyToHost(rgb.data(), rgb.size()));
+    ASSERT_TRUE(frame->Get(RenderOutputType::LinearDepth)->CopyToHost(depth.data(), depth.size() * sizeof(float)));
+    ASSERT_TRUE(frame->Get(RenderOutputType::InstanceId)->CopyToHost(
+            instance_id.data(), instance_id.size() * sizeof(std::uint32_t)));
+
+    const std::size_t left_px = static_cast<std::size_t>(height / 2) * width + (width / 4);
+    const std::size_t right_px = static_cast<std::size_t>(height / 2) * width + (3 * width / 4);
+    // Left half hits FrontMask at depth ~3.0; right half passes through cutout to BackOpaque at depth ~5.0
+    EXPECT_NEAR(depth[left_px], 3.0f, 0.1f);
+    EXPECT_NEAR(depth[right_px], 5.0f, 0.1f);
+    EXPECT_NE(instance_id[left_px], 0u);
+    EXPECT_NE(instance_id[right_px], 0u);
+    EXPECT_NE(instance_id[left_px], instance_id[right_px]);
+    // Right cutout must also let directional shadow rays pass through so BackOpaque is lit green.
+    EXPECT_GT(rgb[right_px * 3u + 1u], 80u);
+
+    // Double-sided check: flip front quad to face away from camera (single-sided should be culled).
+    front_node->SetMesh(make_quad(0.0, true));
+    front_mat->SetAlphaMode(AlphaMode::Opaque);
+    front_mat->SetAlbedoTexture({});
+    front_mat->SetDoubleSided(false);
+    auto frame_culled = product.Capture(CaptureRenderSceneSnapshot(root.get()), view);
+    ASSERT_NE(frame_culled, nullptr);
+    ASSERT_TRUE(frame_culled->Get(RenderOutputType::LinearDepth)->CopyToHost(
+            depth.data(), depth.size() * sizeof(float)));
+    EXPECT_NEAR(depth[left_px], 5.0f, 0.1f);
+
+    front_mat->SetDoubleSided(true);
+    auto frame_double = product.Capture(CaptureRenderSceneSnapshot(root.get()), view);
+    ASSERT_NE(frame_double, nullptr);
+    ASSERT_TRUE(frame_double->Get(RenderOutputType::LinearDepth)->CopyToHost(
+            depth.data(), depth.size() * sizeof(float)));
+    EXPECT_NEAR(depth[left_px], 3.0f, 0.1f);
+}
+
+TEST(LuisaRendererGpu, AlphaBlendCompositesRgbAndPreservesBackgroundAovs) {
+    const char* run_gpu_test = std::getenv("GOBOT_RUN_LUISA_GPU_TEST");
+    if (run_gpu_test == nullptr || std::string{run_gpu_test} != "1") {
+        GTEST_SKIP() << "Set GOBOT_RUN_LUISA_GPU_TEST=1 on a CUDA runner.";
+    }
+    ASSERT_EQ(setenv("GOBOT_LUISA_RENDERER_LIBRARY", GOBOT_TEST_LUISA_MODULE_PATH, 1), 0);
+
+    HeadlessRenderContext context;
+    ASSERT_TRUE(context.Initialize()) << context.GetLastError();
+
+    auto delete_node = [](Node3D* node) {
+        if (node != nullptr) {
+            Object::Delete(node);
+        }
+    };
+    std::unique_ptr<Node3D, decltype(delete_node)> root(Object::New<Node3D>(), delete_node);
+    root->SetName("World");
+
+    auto* env = Object::New<Environment3D>();
+    env->SetAmbientIntensity(0.0);
+    env->SetExposure(1.0);
+    root->AddChild(env);
+
+    auto make_quad = [](RealType y) {
+        auto mesh = MakeRef<ArrayMesh>();
+        MeshSurfaceData surface;
+        surface.vertices = {{-2.0, y, -2.0}, {2.0, y, -2.0}, {2.0, y, 2.0}, {-2.0, y, 2.0}};
+        surface.indices = {0, 1, 2, 0, 2, 3};
+        surface.normals = {{0, -1, 0}, {0, -1, 0}, {0, -1, 0}, {0, -1, 0}};
+        surface.uv0 = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+        mesh->SetSurfaces({surface});
+        return mesh;
+    };
+
+    auto front_mat = MakeRef<PBRMaterial3D>();
+    front_mat->SetAlbedo(Color{1.0f, 0.0f, 0.0f, 0.5f});
+    front_mat->SetEmissive(Color{1.0f, 0.0f, 0.0f, 1.0f});
+    front_mat->SetAlphaMode(AlphaMode::Blend);
+    front_mat->SetDoubleSided(true);
+
+    auto* front_node = Object::New<MeshInstance3D>();
+    front_node->SetName("FrontBlend");
+    front_node->SetMesh(make_quad(0.0));
+    front_node->SetMaterial(front_mat);
+    root->AddChild(front_node);
+
+    auto back_mat = MakeRef<PBRMaterial3D>();
+    back_mat->SetAlbedo(Color{0.0f, 0.0f, 1.0f, 1.0f});
+    back_mat->SetEmissive(Color{0.0f, 0.0f, 1.0f, 1.0f});
+    back_mat->SetDoubleSided(true);
+
+    auto* back_node = Object::New<MeshInstance3D>();
+    back_node->SetName("BackOpaque");
+    back_node->SetMesh(make_quad(2.0));
+    back_node->SetMaterial(back_mat);
+    root->AddChild(back_node);
+
+    constexpr int width = 33;
+    constexpr int height = 33;
+    Camera3D camera;
+    camera.SetPerspective(55.0, 0.05, 20.0);
+    camera.SetAspect(1.0);
+    camera.SetViewMatrix({0.0, -3.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
+    const RenderViewSnapshot view = CaptureRenderViewSnapshot(camera);
+
+    RenderProductDesc desc;
+    desc.width = width;
+    desc.height = height;
+    desc.device = RenderDevice::Cuda;
+    desc.outputs = {RenderOutputType::Rgb, RenderOutputType::LinearDepth, RenderOutputType::InstanceId};
+    RenderProduct product(desc);
+
+    // Capture background-only instance id for exact comparison
+    front_node->SetVisible(false);
+    auto bg_frame = product.Capture(CaptureRenderSceneSnapshot(root.get()), view);
+    ASSERT_NE(bg_frame, nullptr);
+    std::vector<std::uint32_t> bg_instance_ids(static_cast<std::size_t>(width) * height);
+    ASSERT_TRUE(bg_frame->Get(RenderOutputType::InstanceId)->CopyToHost(
+            bg_instance_ids.data(), bg_instance_ids.size() * sizeof(std::uint32_t)));
+
+    front_node->SetVisible(true);
+    auto frame = product.Capture(CaptureRenderSceneSnapshot(root.get()), view);
+    ASSERT_NE(frame, nullptr);
+    std::vector<std::uint8_t> rgb(static_cast<std::size_t>(width) * height * 3u);
+    std::vector<float> depth(static_cast<std::size_t>(width) * height);
+    std::vector<std::uint32_t> instance_ids(static_cast<std::size_t>(width) * height);
+    ASSERT_TRUE(frame->Get(RenderOutputType::Rgb)->CopyToHost(rgb.data(), rgb.size()));
+    ASSERT_TRUE(frame->Get(RenderOutputType::LinearDepth)->CopyToHost(depth.data(), depth.size() * sizeof(float)));
+    ASSERT_TRUE(frame->Get(RenderOutputType::InstanceId)->CopyToHost(
+            instance_ids.data(), instance_ids.size() * sizeof(std::uint32_t)));
+
+    const std::size_t center = static_cast<std::size_t>(height / 2) * width + (width / 2);
+    // RGB blends red foreground (alpha=0.5) over blue background.
+    EXPECT_GT(rgb[center * 3u + 0u], 80u);
+    EXPECT_GT(rgb[center * 3u + 2u], 80u);
+    // AOVs (depth and instance_id) belong to the opaque geometry behind the Blend surface.
+    EXPECT_NEAR(depth[center], 5.0f, 0.1f);
+    EXPECT_EQ(instance_ids[center], bg_instance_ids[center]);
+}
+
+TEST(LuisaRendererGpu, ViewportDepthPrepassWritesAlphaMaskedDepthBuffer) {
+    const char* run_gpu_test = std::getenv("GOBOT_RUN_LUISA_GPU_TEST");
+    if (run_gpu_test == nullptr || std::string{run_gpu_test} != "1") {
+        GTEST_SKIP() << "Set GOBOT_RUN_LUISA_GPU_TEST=1 on a CUDA runner.";
+    }
+    ASSERT_EQ(setenv("GOBOT_LUISA_RENDERER_LIBRARY", GOBOT_TEST_LUISA_MODULE_PATH, 1), 0);
+
+    HeadlessRenderContext context;
+    ASSERT_TRUE(context.Initialize()) << context.GetLastError();
+    RenderServer* render_server = RenderServer::GetInstance();
+    ASSERT_NE(render_server, nullptr);
+
+    auto delete_node = [](Node3D* node) {
+        if (node != nullptr) {
+            Object::Delete(node);
+        }
+    };
+    std::unique_ptr<Node3D, decltype(delete_node)> root(Object::New<Node3D>(), delete_node);
+    root->SetName("World");
+
+    auto make_quad = [](RealType y) {
+        auto mesh = MakeRef<ArrayMesh>();
+        MeshSurfaceData surface;
+        surface.vertices = {{-2.0, y, -2.0}, {2.0, y, -2.0}, {2.0, y, 2.0}, {-2.0, y, 2.0}};
+        surface.indices = {0, 1, 2, 0, 2, 3};
+        surface.normals = {{0, -1, 0}, {0, -1, 0}, {0, -1, 0}, {0, -1, 0}};
+        surface.uv0 = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+        mesh->SetSurfaces({surface});
+        return mesh;
+    };
+
+    auto mask_img = MakeRef<Image>(4, 4, false, ImageFormat::RGBA8);
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            mask_img->SetPixel(x, y, Color{1.0f, 1.0f, 1.0f, x < 2 ? 1.0f : 0.0f});
+        }
+    }
+    auto mask_tex = MakeRef<Texture2D>(mask_img);
+    mask_tex->SetMinFilter(TextureFilter::Nearest);
+    mask_tex->SetMagFilter(TextureFilter::Nearest);
+
+    auto front_mat = MakeRef<PBRMaterial3D>();
+    front_mat->SetAlbedo(Color{1.0f, 1.0f, 1.0f, 1.0f});
+    front_mat->SetAlbedoTexture(mask_tex);
+    front_mat->SetAlphaMode(AlphaMode::Mask);
+    front_mat->SetAlphaCutoff(0.5);
+    front_mat->SetDoubleSided(true);
+
+    auto* front_node = Object::New<MeshInstance3D>();
+    front_node->SetName("FrontMask");
+    front_node->SetMesh(make_quad(0.0));
+    front_node->SetMaterial(front_mat);
+    root->AddChild(front_node);
+
+    auto back_mat = MakeRef<PBRMaterial3D>();
+    back_mat->SetAlbedo(Color{0.2f, 0.8f, 0.2f, 1.0f});
+    back_mat->SetDoubleSided(true);
+
+    auto* back_node = Object::New<MeshInstance3D>();
+    back_node->SetName("BackOpaque");
+    back_node->SetMesh(make_quad(2.0));
+    back_node->SetMaterial(back_mat);
+    root->AddChild(back_node);
+
+    constexpr int width = 64;
+    constexpr int height = 64;
+    Camera3D camera;
+    camera.SetPerspective(55.0, 0.5, 20.0);
+    camera.SetAspect(1.0);
+    camera.SetViewMatrix({0.0, -3.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
+
+    SceneRendererSettings settings;
+    settings.mode = SceneRendererMode::RealtimeRayTracing;
+    settings.denoise = false;
+    render_server->SetSceneRendererSettings(settings);
+
+    auto* texture_storage = opengl::TextureStorage::GetInstance();
+    ASSERT_NE(texture_storage, nullptr);
+    const RID rt_rid = texture_storage->RenderTargetCreate();
+    struct RenderTargetGuard {
+        opengl::TextureStorage* storage;
+        RID rid;
+        ~RenderTargetGuard() {
+            if (storage != nullptr && rid.IsValid()) {
+                storage->RenderTargetFree(rid);
+            }
+        }
+    } rt_guard{texture_storage, rt_rid};
+    texture_storage->RenderTargetSetSize(rt_rid, width, height, 1);
+
+    RenderViewSnapshot view = CaptureRenderViewSnapshot(camera);
+    view.mode = RenderViewMode::Viewport;
+    const RenderSceneSnapshot scene = CaptureRenderSceneSnapshot(root.get());
+    RSG::scene->RenderScene(rt_rid, scene, view);
+    ASSERT_EQ(render_server->GetSceneRendererStats().active_mode, SceneRendererMode::RealtimeRayTracing);
+
+    auto* rt = texture_storage->GetRenderTarget(rt_rid);
+    ASSERT_NE(rt, nullptr);
+    ASSERT_NE(rt->depth, 0u);
+    std::vector<float> depth_buffer(static_cast<std::size_t>(width) * height, 1.0f);
+    glGetTextureSubImage(rt->depth,
+                         0,
+                         0,
+                         0,
+                         0,
+                         width,
+                         height,
+                         1,
+                         GL_DEPTH_COMPONENT,
+                         GL_FLOAT,
+                         static_cast<GLsizei>(depth_buffer.size() * sizeof(float)),
+                         depth_buffer.data());
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+
+    const auto expected_gl_depth = [&](RealType linear_z) {
+        const Vector4 clip = view.camera.projection * Vector4(0.0, 0.0, -linear_z, 1.0);
+        return static_cast<float>((clip.z() / clip.w()) * 0.5 + 0.5);
+    };
+    const std::size_t left_px = static_cast<std::size_t>(height / 2) * width + (width / 4);
+    const std::size_t right_px = static_cast<std::size_t>(height / 2) * width + (3 * width / 4);
+    EXPECT_NEAR(depth_buffer[left_px], expected_gl_depth(3.0), 1e-2f);
+    EXPECT_NEAR(depth_buffer[right_px], expected_gl_depth(5.0), 1e-2f);
+    EXPECT_LT(depth_buffer[left_px], depth_buffer[right_px]);
 }
 
 } // namespace gobot

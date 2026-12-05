@@ -155,6 +155,8 @@ public:
 
     [[nodiscard]] std::string GetScenePlaySessionLastError() const;
 
+    static Node* ResolveSelectionAfterCommand(Node* edited_scene_root, ObjectID previous_selected_id);
+
 private:
     enum class SceneFileDialogMode {
         None,
@@ -248,6 +250,8 @@ private:
     bool reset_layout_requested_{false};
     std::uint64_t scene_change_version_{0};
     bool save_shortcut_down_{false};
+    bool undo_shortcut_down_{false};
+    bool redo_shortcut_down_{false};
     bool request_unsaved_scene_dialog_{false};
     bool request_play_error_dialog_{false};
     bool request_project_load_dialog_{false};

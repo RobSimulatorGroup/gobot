@@ -117,6 +117,22 @@ const std::string& EngineContext::GetScenePath() const {
     return scene_path_;
 }
 
+void EngineContext::SetScenePath(const std::string& scene_path) {
+    scene_path_ = scene_path;
+}
+
+bool EngineContext::SyncMovedScenePath(const std::string& from_path,
+                                       const std::string& to_path,
+                                       bool is_directory) {
+    std::string rewritten;
+    if (!RenameResourceFileCommand::RewriteMovedPath(
+                scene_path_, from_path, to_path, is_directory, &rewritten)) {
+        return false;
+    }
+    scene_path_ = std::move(rewritten);
+    return true;
+}
+
 std::uint64_t EngineContext::GetSceneEpoch() const {
     return scene_epoch_;
 }
@@ -424,6 +440,18 @@ void EngineContext::NotifySceneMutated() {
 
 bool EngineContext::ExecuteSceneCommand(std::unique_ptr<SceneCommand> command) {
     ProjectSettings::Scope project_scope(project_settings_);
+    if (auto* rename_command = dynamic_cast<RenameResourceFileCommand*>(command.get())) {
+        auto existing_callback = rename_command->GetPathMovedCallback();
+        rename_command->SetPathMovedCallback(
+                [this, existing = std::move(existing_callback)](const std::string& from_path,
+                                                                const std::string& to_path,
+                                                                bool is_directory) {
+                    SyncMovedScenePath(from_path, to_path, is_directory);
+                    if (existing) {
+                        existing(from_path, to_path, is_directory);
+                    }
+                });
+    }
     if (!scene_command_stack_.Execute(std::move(command))) {
         return false;
     }

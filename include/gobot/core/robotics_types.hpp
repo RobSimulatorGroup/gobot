@@ -25,7 +25,8 @@ enum class JointType {
     Continuous,
     Prismatic,
     Floating,
-    Planar
+    Planar,
+    Ball
 };
 
 enum class JointDriveMode {

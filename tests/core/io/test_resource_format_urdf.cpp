@@ -705,3 +705,88 @@ TEST(TestResourceFormatURDF, external_robot_link_global_transforms_follow_urdf_j
     tree->Finalize();
     gobot::Object::Delete(tree);
 }
+
+TEST(TestResourceFormatURDF, ignores_xml_comments_and_respects_attribute_name_boundaries) {
+    const std::filesystem::path fixture_dir =
+            std::filesystem::temp_directory_path() / "gobot_urdf_comments_and_attr_boundaries";
+    std::filesystem::remove_all(fixture_dir);
+    std::filesystem::create_directories(fixture_dir);
+
+    const std::filesystem::path comment_only_xml = fixture_dir / "comment_only.xml";
+    {
+        std::ofstream file(comment_only_xml);
+        file << "<!-- <robot name=\"commented_robot\"><link name=\"ghost\"/></robot> -->\n"
+             << "<not_a_robot/>\n";
+    }
+
+    const std::filesystem::path urdf_path = fixture_dir / "clean_bot.urdf";
+    {
+        std::ofstream file(urdf_path);
+        file << R"(<?xml version="1.0"?>
+<!--
+  <robot name="commented_robot">
+    <link name="commented_link"/>
+  </robot>
+-->
+<robot filename="wrong_robot_name.urdf" name="real_robot">
+  <!-- <link name="ghost_link"/> -->
+  <link filename="wrong_base_name" name="base_link">
+    <!--
+    <collision>
+      <geometry><box size="9 9 9"/></geometry>
+    </collision>
+    -->
+    <collision>
+      <geometry><box size="0.2 0.2 0.2"/></geometry>
+    </collision>
+  </link>
+  <link name="child_link"/>
+  <!--
+  <joint name="ghost_joint" type="revolute">
+    <parent link="base_link"/>
+    <child link="ghost_link"/>
+  </joint>
+  -->
+  <joint filename="wrong_joint_name" name="real_joint" type="revolute">
+    <parent link="base_link"/>
+    <child link="child_link"/>
+    <axis xyz="0 0 1"/>
+  </joint>
+</robot>
+)";
+    }
+
+    ScopedProjectSettings project_settings;
+    ASSERT_TRUE(gobot::ProjectSettings::GetInstance()->SetProjectPath(fixture_dir.string()));
+    gobot::Ref<gobot::ResourceFormatLoaderURDF> loader = gobot::MakeRef<gobot::ResourceFormatLoaderURDF>();
+    EXPECT_FALSE(loader->RecognizePath(comment_only_xml.string(), "PackedScene"));
+
+    gobot::Ref<gobot::Resource> resource = loader->Load(urdf_path.string());
+    gobot::Ref<gobot::PackedScene> packed_scene = gobot::dynamic_pointer_cast<gobot::PackedScene>(resource);
+    ASSERT_TRUE(packed_scene.IsValid());
+
+    gobot::Node* root_node = packed_scene->Instantiate();
+    ASSERT_NE(root_node, nullptr);
+    EXPECT_EQ(root_node->GetName(), "real_robot");
+    EXPECT_NE(FindNodeByName(root_node, "base_link"), nullptr);
+    EXPECT_NE(FindNodeByName(root_node, "child_link"), nullptr);
+    EXPECT_NE(FindNodeByName(root_node, "real_joint"), nullptr);
+    EXPECT_EQ(FindNodeByName(root_node, "ghost_link"), nullptr);
+    EXPECT_EQ(FindNodeByName(root_node, "commented_link"), nullptr);
+    EXPECT_EQ(FindNodeByName(root_node, "ghost_joint"), nullptr);
+    EXPECT_EQ(FindNodeByName(root_node, "wrong_base_name"), nullptr);
+    EXPECT_EQ(FindNodeByName(root_node, "wrong_joint_name"), nullptr);
+
+    gobot::Node* base_link = FindNodeByName(root_node, "base_link");
+    ASSERT_NE(base_link, nullptr);
+    int collision_count = 0;
+    for (std::size_t i = 0; i < base_link->GetChildCount(); ++i) {
+        if (gobot::Object::PointerCastTo<gobot::CollisionShape3D>(base_link->GetChild(static_cast<int>(i)))) {
+            ++collision_count;
+        }
+    }
+    EXPECT_EQ(collision_count, 1);
+
+    gobot::Object::Delete(root_node);
+    std::filesystem::remove_all(fixture_dir);
+}

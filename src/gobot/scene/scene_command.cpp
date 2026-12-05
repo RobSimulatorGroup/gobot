@@ -1,7 +1,9 @@
 #include "gobot/scene/scene_command.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <unordered_set>
 #include <utility>
 
 #include "gobot/core/config/project_setting.hpp"
@@ -12,6 +14,7 @@
 #include "gobot/log.hpp"
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/resources/array_mesh.hpp"
 
 namespace gobot {
 namespace {
@@ -799,6 +802,163 @@ bool RenameResourceFileCommand::AffectsSceneDirtyState() const {
     return false;
 }
 
+namespace {
+
+std::string NormalizeResourcePrefix(std::string path) {
+    std::replace(path.begin(), path.end(), '\\', '/');
+    while (path.size() > 1 && path.back() == '/' && path != "res://") {
+        path.pop_back();
+    }
+    return path;
+}
+
+bool RewriteResourcePathForMove(const std::string& candidate,
+                                const std::string& from_path,
+                                const std::string& to_path,
+                                bool is_directory,
+                                std::string* rewritten) {
+    if (candidate.empty() || rewritten == nullptr) {
+        return false;
+    }
+    const std::size_t sub_pos = candidate.find("::");
+    const std::string base_candidate =
+            sub_pos == std::string::npos ? candidate : candidate.substr(0, sub_pos);
+    const std::string sub_suffix =
+            sub_pos == std::string::npos ? std::string{} : candidate.substr(sub_pos);
+
+    const std::string normalized_candidate = NormalizeResourcePrefix(base_candidate);
+    const std::string normalized_from = NormalizeResourcePrefix(from_path);
+    const std::string normalized_to = NormalizeResourcePrefix(to_path);
+    if (normalized_candidate == normalized_from) {
+        *rewritten = normalized_to + sub_suffix;
+        return true;
+    }
+    if (is_directory &&
+        normalized_candidate.size() > normalized_from.size() &&
+        normalized_candidate.compare(0, normalized_from.size(), normalized_from) == 0 &&
+        normalized_candidate[normalized_from.size()] == '/') {
+        *rewritten = normalized_to + normalized_candidate.substr(normalized_from.size()) + sub_suffix;
+        return true;
+    }
+    return false;
+}
+
+void UpdateVariantResourceReferences(const Variant& value,
+                                     const std::string& from_path,
+                                     const std::string& to_path,
+                                     bool is_directory,
+                                     std::unordered_set<const Resource*>& visited);
+
+void UpdateResourceObjectReferences(Resource* resource,
+                                    const std::string& from_path,
+                                    const std::string& to_path,
+                                    bool is_directory,
+                                    std::unordered_set<const Resource*>& visited) {
+    if (resource == nullptr || !visited.insert(resource).second) {
+        return;
+    }
+
+    const std::string current_path = resource->GetPath();
+    std::string rewritten_path;
+    if (RewriteResourcePathForMove(current_path, from_path, to_path, is_directory, &rewritten_path)) {
+        if (ResourceCache::GetRef(current_path).Get() == resource) {
+            resource->SetPath(rewritten_path, true);
+        } else if (ResourceCache::GetRef(rewritten_path).Get() != resource) {
+            resource->SetPathWithoutCache(rewritten_path);
+        }
+    }
+
+    if (auto* array_mesh = Object::PointerCastTo<ArrayMesh>(resource)) {
+        if (const auto surfaces = array_mesh->GetSurfaceData(); surfaces != nullptr) {
+            for (const MeshSurfaceData& surface : *surfaces) {
+                if (surface.material.IsValid()) {
+                    UpdateResourceObjectReferences(
+                            surface.material.Get(), from_path, to_path, is_directory, visited);
+                }
+            }
+        }
+    }
+
+    const Type type = resource->GetType();
+    for (const auto& property : type.get_properties()) {
+        if (!property.is_valid()) {
+            continue;
+        }
+        const Variant prop_value = resource->Get(property.get_name().data());
+        UpdateVariantResourceReferences(prop_value, from_path, to_path, is_directory, visited);
+    }
+}
+
+void UpdateVariantResourceReferences(const Variant& value,
+                                     const std::string& from_path,
+                                     const std::string& to_path,
+                                     bool is_directory,
+                                     std::unordered_set<const Resource*>& visited) {
+    if (!value.is_valid()) {
+        return;
+    }
+    const Type type = value.get_type();
+    if (type.get_wrapper_holder_type() == WrapperHolderType::Ref) {
+        if (value.can_convert<Ref<Resource>>()) {
+            const Ref<Resource> resource = value.convert<Ref<Resource>>();
+            if (resource.IsValid()) {
+                UpdateResourceObjectReferences(resource.Get(), from_path, to_path, is_directory, visited);
+            }
+        }
+        return;
+    }
+    if (value.is_sequential_container()) {
+        auto view = value.create_sequential_view();
+        for (const auto& item : view) {
+            UpdateVariantResourceReferences(
+                    item.extract_wrapped_value(), from_path, to_path, is_directory, visited);
+        }
+        return;
+    }
+    if (value.is_associative_container()) {
+        auto view = value.create_associative_view();
+        for (const auto& item : view) {
+            UpdateVariantResourceReferences(
+                    item.first.extract_wrapped_value(), from_path, to_path, is_directory, visited);
+            UpdateVariantResourceReferences(
+                    item.second.extract_wrapped_value(), from_path, to_path, is_directory, visited);
+        }
+    }
+}
+
+bool IsPathSameOrDescendant(const std::filesystem::path& candidate,
+                            const std::filesystem::path& directory) {
+    std::error_code error;
+    const std::filesystem::path norm_candidate = std::filesystem::weakly_canonical(candidate, error);
+    const std::filesystem::path norm_dir = std::filesystem::weakly_canonical(directory, error);
+    if (error) {
+        return false;
+    }
+    const std::filesystem::path rel = norm_candidate.lexically_relative(norm_dir);
+    if (rel.empty()) {
+        return false;
+    }
+    if (rel == ".") {
+        return true;
+    }
+    const std::string rel_str = rel.generic_string();
+    return rel_str != ".." && !rel_str.starts_with("../");
+}
+
+} // namespace
+
+bool RenameResourceFileCommand::RewriteMovedPath(const std::string& candidate,
+                                                 const std::string& from_path,
+                                                 const std::string& to_path,
+                                                 bool is_directory,
+                                                 std::string* rewritten) {
+    return RewriteResourcePathForMove(candidate, from_path, to_path, is_directory, rewritten);
+}
+
+void RenameResourceFileCommand::SetPathMovedCallback(PathMovedCallback callback) {
+    on_path_moved_ = std::move(callback);
+}
+
 bool RenameResourceFileCommand::Rename(const std::string& from_path,
                                        const std::string& to_path,
                                        const char* phase) {
@@ -806,57 +966,88 @@ bool RenameResourceFileCommand::Rename(const std::string& from_path,
         LOG_ERROR("{} failed: empty resource path.", phase);
         return false;
     }
-    if (from_path == to_path) {
+    const std::string normalized_from = NormalizeResourcePrefix(from_path);
+    const std::string normalized_to = NormalizeResourcePrefix(to_path);
+    if (normalized_from == normalized_to) {
         return true;
     }
 
     auto* settings = ProjectSettings::GetInstance();
-    const std::filesystem::path from_global = settings->GlobalizePath(from_path);
-    const std::filesystem::path to_global = settings->GlobalizePath(to_path);
+    const std::filesystem::path from_global = settings->GlobalizePath(normalized_from);
+    const std::filesystem::path to_global = settings->GlobalizePath(normalized_to);
     if (!std::filesystem::exists(from_global)) {
-        LOG_ERROR("{} failed: source resource does not exist '{}'.", phase, from_path);
+        LOG_ERROR("{} failed: source resource does not exist '{}'.", phase, normalized_from);
         return false;
     }
     if (std::filesystem::exists(to_global)) {
-        LOG_ERROR("{} failed: target resource already exists '{}'.", phase, to_path);
+        LOG_ERROR("{} failed: target resource already exists '{}'.", phase, normalized_to);
+        return false;
+    }
+
+    const std::string project_root_str = settings->GetProjectPath();
+    if (!project_root_str.empty()) {
+        const std::filesystem::path project_root(project_root_str);
+        if (!IsPathSameOrDescendant(from_global, project_root) ||
+            !IsPathSameOrDescendant(to_global, project_root)) {
+            LOG_ERROR("{} failed: resource move must stay within project root ('{}' -> '{}').",
+                      phase, normalized_from, normalized_to);
+            return false;
+        }
+    }
+
+    const bool is_directory = std::filesystem::is_directory(from_global);
+    if (is_directory && IsPathSameOrDescendant(to_global, from_global)) {
+        LOG_ERROR("{} failed: cannot move directory '{}' into itself or its descendant '{}'.",
+                  phase, normalized_from, normalized_to);
         return false;
     }
 
     std::error_code error;
+    if (!to_global.parent_path().empty() && !std::filesystem::exists(to_global.parent_path(), error)) {
+        LOG_ERROR("{} failed: destination directory does not exist for '{}'.", phase, normalized_to);
+        return false;
+    }
+
     std::filesystem::rename(from_global, to_global, error);
     if (error) {
         LOG_ERROR("{} failed: cannot rename '{}' to '{}': {}",
                   phase,
-                  from_path,
-                  to_path,
+                  normalized_from,
+                  normalized_to,
                   error.message());
         return false;
     }
 
-    if (settings->GetMainScenePath() == from_path) {
-        if (!settings->SetMainScenePath(to_path)) {
+    std::string updated_main_scene;
+    if (RewriteResourcePathForMove(settings->GetMainScenePath(),
+                                   normalized_from,
+                                   normalized_to,
+                                   is_directory,
+                                   &updated_main_scene)) {
+        if (!settings->SetMainScenePath(updated_main_scene)) {
             LOG_ERROR("{} failed: cannot update project main scene '{}' to '{}'.",
                       phase,
-                      from_path,
-                      to_path);
+                      settings->GetMainScenePath(),
+                      updated_main_scene);
             std::filesystem::rename(to_global, from_global, error);
             return false;
         }
     }
 
-    Ref<Resource> cached_resource = ResourceCache::GetRef(from_path);
-    if (cached_resource.IsValid()) {
-        cached_resource->SetPath(to_path, true);
-    }
+    ResourceCache::RemapPathPrefix(normalized_from, normalized_to);
 
-    UpdateOpenSceneReferences(from_path, to_path);
-    UpdateProjectSceneFileReferences(from_path, to_path);
+    UpdateOpenSceneReferences(normalized_from, normalized_to, is_directory);
+    UpdateProjectSceneFileReferences(normalized_from, normalized_to, is_directory);
+    if (on_path_moved_) {
+        on_path_moved_(normalized_from, normalized_to, is_directory);
+    }
 
     return true;
 }
 
 void RenameResourceFileCommand::UpdateOpenSceneReferences(const std::string& from_path,
-                                                          const std::string& to_path) const {
+                                                          const std::string& to_path,
+                                                          bool is_directory) const {
     if (scene_root_id_ == ObjectID{}) {
         return;
     }
@@ -866,34 +1057,54 @@ void RenameResourceFileCommand::UpdateOpenSceneReferences(const std::string& fro
         return;
     }
 
-    Ref<Resource> replacement = ResourceCache::GetRef(to_path);
+    std::unordered_set<const Resource*> visited_resources;
     auto update_node = [&](Node* node, auto&& update_node_ref) -> void {
         if (node == nullptr) {
             return;
         }
 
         Ref<PythonScript> script = node->GetScript();
-        if (script.IsValid() && script->GetPath() == from_path) {
+        std::string rewritten_script_path;
+        if (script.IsValid() &&
+            RewriteResourcePathForMove(script->GetPath(), from_path, to_path, is_directory, &rewritten_script_path)) {
+            Ref<Resource> replacement = ResourceCache::GetRef(rewritten_script_path);
             Ref<PythonScript> replacement_script = dynamic_pointer_cast<PythonScript>(replacement);
             if (!replacement_script.IsValid()) {
                 replacement_script = dynamic_pointer_cast<PythonScript>(
-                        ResourceLoader::Load(to_path, "PythonScript", ResourceFormatLoader::CacheMode::Reuse));
+                        ResourceLoader::Load(rewritten_script_path, "PythonScript", ResourceFormatLoader::CacheMode::Reuse));
             }
             if (replacement_script.IsValid()) {
                 node->SetScript(replacement_script);
+            } else {
+                UpdateResourceObjectReferences(script.Get(), from_path, to_path, is_directory, visited_resources);
             }
         }
 
         Ref<PackedScene> scene_instance = node->GetSceneInstance();
-        if (scene_instance.IsValid() && scene_instance->GetPath() == from_path) {
+        std::string rewritten_scene_path;
+        if (scene_instance.IsValid() &&
+            RewriteResourcePathForMove(scene_instance->GetPath(), from_path, to_path, is_directory, &rewritten_scene_path)) {
+            Ref<Resource> replacement = ResourceCache::GetRef(rewritten_scene_path);
             Ref<PackedScene> replacement_scene = dynamic_pointer_cast<PackedScene>(replacement);
             if (!replacement_scene.IsValid()) {
                 replacement_scene = dynamic_pointer_cast<PackedScene>(
-                        ResourceLoader::Load(to_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+                        ResourceLoader::Load(rewritten_scene_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
             }
             if (replacement_scene.IsValid()) {
                 node->SetSceneInstance(replacement_scene);
+            } else {
+                UpdateResourceObjectReferences(
+                        scene_instance.Get(), from_path, to_path, is_directory, visited_resources);
             }
+        }
+
+        const Type node_type = node->GetType();
+        for (const auto& property : node_type.get_properties()) {
+            if (!property.is_valid()) {
+                continue;
+            }
+            const Variant prop_value = node->Get(property.get_name().data());
+            UpdateVariantResourceReferences(prop_value, from_path, to_path, is_directory, visited_resources);
         }
 
         for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
@@ -905,7 +1116,8 @@ void RenameResourceFileCommand::UpdateOpenSceneReferences(const std::string& fro
 }
 
 void RenameResourceFileCommand::UpdateProjectSceneFileReferences(const std::string& from_path,
-                                                                 const std::string& to_path) const {
+                                                                 const std::string& to_path,
+                                                                 bool is_directory) const {
     auto* settings = ProjectSettings::GetInstance();
     if (settings == nullptr || settings->GetProjectPath().empty()) {
         return;
@@ -948,19 +1160,48 @@ void RenameResourceFileCommand::UpdateProjectSceneFileReferences(const std::stri
 
         bool changed = false;
         const std::string scene_local_path = settings->LocalizePath(it->path().string());
+        std::string old_scene_local_path = scene_local_path;
+        RewriteResourcePathForMove(scene_local_path, to_path, from_path, is_directory, &old_scene_local_path);
+        const std::filesystem::path old_scene_dir_global =
+                std::filesystem::path(settings->GlobalizePath(old_scene_local_path)).parent_path().lexically_normal();
+        const std::filesystem::path new_scene_dir_global =
+                it->path().parent_path().lexically_normal();
+
         for (auto& ext_resource : *ext_resources) {
             if (!ext_resource.is_object() || !ext_resource.contains("__PATH__") || !ext_resource["__PATH__"].is_string()) {
                 continue;
             }
 
-            std::string resource_path = ext_resource["__PATH__"];
-            std::string resolved_path = resource_path;
-            if (resolved_path.find("://") == std::string::npos && IsRelativePath(resolved_path)) {
-                resolved_path = settings->LocalizePath(PathJoin(GetBaseDir(scene_local_path), resolved_path));
+            const std::string resource_path = ext_resource["__PATH__"];
+            if (resource_path.find("://") == std::string::npos && IsRelativePath(resource_path)) {
+                const std::filesystem::path old_target_global =
+                        (old_scene_dir_global / std::filesystem::path(resource_path)).lexically_normal();
+                const std::string old_target_local = settings->LocalizePath(old_target_global.string());
+
+                std::string final_target_local = old_target_local;
+                RewriteResourcePathForMove(old_target_local, from_path, to_path, is_directory, &final_target_local);
+
+                const std::filesystem::path current_target_global =
+                        (new_scene_dir_global / std::filesystem::path(resource_path)).lexically_normal();
+                const std::filesystem::path final_target_global =
+                        std::filesystem::path(settings->GlobalizePath(final_target_local)).lexically_normal();
+
+                if (current_target_global != final_target_global) {
+                    const std::filesystem::path updated_rel =
+                            final_target_global.lexically_relative(new_scene_dir_global);
+                    if (!updated_rel.empty()) {
+                        ext_resource["__PATH__"] = updated_rel.generic_string();
+                    } else {
+                        ext_resource["__PATH__"] = final_target_local;
+                    }
+                    changed = true;
+                }
+                continue;
             }
 
-            if (resolved_path == from_path) {
-                ext_resource["__PATH__"] = to_path;
+            std::string rewritten_path;
+            if (RewriteResourcePathForMove(resource_path, from_path, to_path, is_directory, &rewritten_path)) {
+                ext_resource["__PATH__"] = rewritten_path;
                 changed = true;
             }
         }

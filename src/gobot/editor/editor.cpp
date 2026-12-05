@@ -132,6 +132,10 @@ Editor::Editor() {
     engine_context_->SetSceneChangedCallback([this]() {
         ++scene_change_version_;
         scene_dirty_ = engine_context_ != nullptr && engine_context_->IsSceneDirty();
+        if (engine_context_ != nullptr && !engine_context_->GetScenePath().empty() &&
+            current_scene_path_ != engine_context_->GetScenePath()) {
+            current_scene_path_ = engine_context_->GetScenePath();
+        }
     });
     engine_context_->SetLoadSceneCallback([this](const std::string& path) {
         return OpenSceneFromPath(path);
@@ -1233,41 +1237,55 @@ void Editor::HandleGlobalShortcuts() {
     const bool y_down = Input::GetInstance()->GetKeyHeld(KeyCode::Y) ||
                         ImGui::IsKeyDown(ImGuiKey_Y);
 
-    static bool undo_shortcut_down = false;
-    static bool redo_shortcut_down = false;
-
+    const bool want_text_input = ImGui::GetIO().WantTextInput;
     const bool save_shortcut_down = ctrl_down && s_down;
-    if (save_shortcut_down && !save_shortcut_down_ && !ImGui::GetIO().WantTextInput) {
+    if (save_shortcut_down && !save_shortcut_down_ && !want_text_input) {
         SaveCurrentScene();
     }
     save_shortcut_down_ = save_shortcut_down;
 
     const bool undo_down = ctrl_down && z_down;
-    if (undo_down && !undo_shortcut_down) {
+    if (undo_down && !undo_shortcut_down_ && !want_text_input) {
         UndoSceneCommand();
     }
-    undo_shortcut_down = undo_down;
+    undo_shortcut_down_ = undo_down;
 
     const bool redo_down = ctrl_down && y_down;
-    if (redo_down && !redo_shortcut_down) {
+    if (redo_down && !redo_shortcut_down_ && !want_text_input) {
         RedoSceneCommand();
     }
-    redo_shortcut_down = redo_down;
+    redo_shortcut_down_ = redo_down;
+}
+
+Node* Editor::ResolveSelectionAfterCommand(Node* edited_scene_root, ObjectID previous_selected_id) {
+    if (edited_scene_root == nullptr) {
+        return nullptr;
+    }
+    if (!previous_selected_id.IsNull()) {
+        auto* previous = Object::PointerCastTo<Node>(ObjectDB::GetInstance(previous_selected_id));
+        if (previous != nullptr &&
+            (previous == edited_scene_root || edited_scene_root->IsAncestorOf(previous))) {
+            return previous;
+        }
+    }
+    return edited_scene_root;
 }
 
 void Editor::UndoSceneCommand() {
+    const ObjectID previous_selected_id = selected_ != nullptr ? selected_->GetInstanceId() : ObjectID{};
     if (engine_context_ == nullptr || !engine_context_->UndoSceneCommand()) {
         return;
     }
-    selected_ = GetEditedSceneRoot();
+    SetSelected(ResolveSelectionAfterCommand(GetEditedSceneRoot(), previous_selected_id));
     RefreshResourcePanel();
 }
 
 void Editor::RedoSceneCommand() {
+    const ObjectID previous_selected_id = selected_ != nullptr ? selected_->GetInstanceId() : ObjectID{};
     if (engine_context_ == nullptr || !engine_context_->RedoSceneCommand()) {
         return;
     }
-    selected_ = GetEditedSceneRoot();
+    SetSelected(ResolveSelectionAfterCommand(GetEditedSceneRoot(), previous_selected_id));
     RefreshResourcePanel();
 }
 
@@ -1525,6 +1543,9 @@ void Editor::HandleSceneFileDialogSelection() {
     if (scene_file_dialog_mode_ == SceneFileDialogMode::SaveAs) {
         if (SaveEditedScene(scene_path)) {
             current_scene_path_ = scene_path;
+            if (engine_context_ != nullptr) {
+                engine_context_->SetScenePath(current_scene_path_);
+            }
             SaveCurrentSceneViewState();
             ClearSceneDirty();
             LOG_INFO("Saved scene: {}", current_scene_path_);

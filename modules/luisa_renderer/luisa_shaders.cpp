@@ -60,6 +60,105 @@ void LuisaRenderer::CompileShaders() {
             return (diffuse + specular) * radiance * n_dot_l;
         };
 
+        Callable safe_normalize = [](Float3 v, Float3 fallback) noexcept {
+            Float len2 = dot(v, v);
+            return ite(len2 > 1.0e-8f, v * rsqrt(len2), fallback);
+        };
+        Callable direction_to_equirect_uv = [safe_normalize](Float3 direction,
+                                                             Float3x3 rotation) noexcept {
+            Float3 rotated = safe_normalize(rotation * direction, direction);
+            return make_float2(
+                    atan2(rotated.y, rotated.x) / (2.0f * constants::pi) + 0.5f,
+                    acos(clamp(rotated.z, -1.0f, 1.0f)) / constants::pi);
+        };
+        Callable apply_normal_map = [safe_normalize](Float3 normal,
+                                                     Float4 tangent4,
+                                                     Float4x4 model,
+                                                     Float3 sampled_map,
+                                                     Float normal_scale) noexcept {
+            Float3 result = def(normal);
+            Float3 world_tangent = (model * make_float4(tangent4.xyz(), 0.0f)).xyz();
+            Float3 ortho_tangent = world_tangent - normal * dot(normal, world_tangent);
+            Float ortho_len2 = dot(ortho_tangent, ortho_tangent);
+            $if (ortho_len2 > 1.0e-8f) {
+                Float3 t = ortho_tangent * rsqrt(ortho_len2);
+                Float3 raw_b = cross(normal, t);
+                Float b_len2 = dot(raw_b, raw_b);
+                $if (b_len2 > 1.0e-8f) {
+                    Float handedness = ite(tangent4.w < 0.0f, -1.0f, 1.0f);
+                    Float3 b = raw_b * rsqrt(b_len2) * handedness;
+                    Float3 mapped = sampled_map * 2.0f - 1.0f;
+                    mapped = make_float3(mapped.xy() * normal_scale, mapped.z);
+                    Float mapped_len2 = dot(mapped, mapped);
+                    $if (mapped_len2 > 1.0e-8f) {
+                        mapped *= rsqrt(mapped_len2);
+                        result = safe_normalize(
+                                t * mapped.x + b * mapped.y + normal * mapped.z, normal);
+                    };
+                };
+            };
+            return result;
+        };
+        Callable is_shadow_occluded = [safe_normalize](AccelVar accel,
+                                                       BindlessVar geometry,
+                                                       BindlessVar textures,
+                                                       BufferVar<GpuMaterial> materials,
+                                                       Float3 origin,
+                                                       Float3 direction,
+                                                       Float max_distance) noexcept {
+            Bool occluded = def(false);
+            Float3 ray_origin = def(origin);
+            Float remaining = def(max_distance);
+            $for (step, 16u) {
+                $if (remaining <= 1.0e-4f) { $break; };
+                Var<Ray> shadow_ray = make_ray(ray_origin, direction, 0.0f, remaining);
+                Var<TriangleHit> hit = accel.intersect(
+                        shadow_ray, {.visibility_mask = kShadowVisibility});
+                $if (hit->miss()) { $break; };
+
+                Var<Triangle> triangle = geometry.buffer<Triangle>(hit.inst * 2u + 1u).read(hit.prim);
+                Var<GpuVertex> vertex0 = geometry.buffer<GpuVertex>(hit.inst * 2u).read(triangle.i0);
+                Var<GpuVertex> vertex1 = geometry.buffer<GpuVertex>(hit.inst * 2u).read(triangle.i1);
+                Var<GpuVertex> vertex2 = geometry.buffer<GpuVertex>(hit.inst * 2u).read(triangle.i2);
+                Float4x4 model = accel.instance_transform(hit.inst);
+                Float3 wp0 = (model * make_float4(vertex0.position, 1.0f)).xyz();
+                Float3 wp1 = (model * make_float4(vertex1.position, 1.0f)).xyz();
+                Float3 wp2 = (model * make_float4(vertex2.position, 1.0f)).xyz();
+                Float3 geo_normal = cross(wp1 - wp0, wp2 - wp0);
+                Float3 local_position = triangle_interpolate(
+                        hit.bary, vertex0.position, vertex1.position, vertex2.position);
+                Float3 position = (model * make_float4(local_position, 1.0f)).xyz();
+                Var<GpuMaterial> material = materials.read(hit.inst);
+                Bool double_sided = material.options.w > 0.5f;
+                Bool back_facing = dot(geo_normal, direction) > 0.0f;
+                Int alpha_mode = cast<int>(round(material.options.z));
+                Bool skip_hit = (!double_sided & back_facing) | (alpha_mode == 2);
+                $if (!skip_hit & (alpha_mode == 1)) {
+                    Float2 uv = triangle_interpolate(hit.bary, vertex0.uv, vertex1.uv, vertex2.uv);
+                    Float4 vertex_color = triangle_interpolate(
+                            hit.bary, vertex0.color, vertex1.color, vertex2.color);
+                    Float alpha = material.albedo.w * vertex_color.w;
+                    $if (material.textures0.x != kInvalidTexture) {
+                        alpha *= textures.tex2d(material.textures0.x).sample(uv).w;
+                    };
+                    $if (alpha < material.options.y) {
+                        skip_hit = true;
+                    };
+                };
+                $if (!skip_hit) {
+                    occluded = true;
+                    $break;
+                };
+                Float3 pass_normal = ite(dot(geo_normal, direction) >= 0.0f,
+                                         safe_normalize(geo_normal, direction),
+                                         safe_normalize(-geo_normal, direction));
+                Float3 next_origin = offset_ray_origin(position, pass_normal);
+                remaining -= max(length(next_origin - ray_origin), 1.0e-4f);
+                ray_origin = next_origin;
+            };
+            return occluded;
+        };
+
         Kernel2D clear_kernel = [](ImageFloat accumulation, ImageFloat guide) noexcept {
             UInt2 pixel = dispatch_id().xy();
             accumulation.write(pixel, make_float4(0.0f));
@@ -80,6 +179,7 @@ void LuisaRenderer::CompileShaders() {
                                     BufferVar<GpuLight> lights,
                                     UInt light_count,
                                     UInt environment_texture,
+                                    Float3x3 environment_rotation,
                                     Float3 sky_color,
                                     Float3 ground_color,
                                     Float environment_intensity,
@@ -104,67 +204,108 @@ void LuisaRenderer::CompileShaders() {
 
             $for (depth, 12u) {
                 $if (depth >= max_bounces) { $break; };
-                Var<TriangleHit> hit = accel.intersect(
-                        ray, {.visibility_mask = kRgbVisibility});
-                $if (hit->miss()) {
-                    Float3 direction = ray->direction();
-                    Float sky_mix = clamp(direction.z * 0.5f + 0.5f, 0.0f, 1.0f);
-                    Float3 environment = lerp(ground_color, sky_color, sky_mix);
-                    $if (environment_texture != kInvalidTexture) {
-                        Float2 uv = make_float2(
-                                atan2(direction.y, direction.x) / (2.0f * constants::pi) + 0.5f,
-                                acos(clamp(direction.z, -1.0f, 1.0f)) / constants::pi);
-                        environment = textures.tex2d(environment_texture).sample(uv).xyz() *
-                                      environment_intensity;
+
+                Bool found_surface = def(false);
+                Float3 position = def(make_float3(0.0f));
+                Float3 normal = def(make_float3(0.0f, 0.0f, 1.0f));
+                Float4 albedo = def(make_float4(1.0f));
+                Float metallic = def(0.0f);
+                Float roughness = def(0.5f);
+                Float occlusion = def(1.0f);
+                Float3 emission = def(make_float3(0.0f));
+                Float specular_weight = def(0.5f);
+
+                $for (pass, 16u) {
+                    Var<TriangleHit> hit = accel.intersect(
+                            ray, {.visibility_mask = kRgbVisibility});
+                    $if (hit->miss()) {
+                        Float3 direction = ray->direction();
+                        Float sky_mix = clamp(direction.z * 0.5f + 0.5f, 0.0f, 1.0f);
+                        Float3 environment = lerp(ground_color, sky_color, sky_mix);
+                        $if (environment_texture != kInvalidTexture) {
+                            Float2 env_uv = direction_to_equirect_uv(direction, environment_rotation);
+                            environment = textures.tex2d(environment_texture).sample(env_uv).xyz() *
+                                          environment_intensity;
+                        };
+                        radiance += throughput * environment;
+                        $break;
                     };
-                    radiance += throughput * environment;
+
+                    Var<Triangle> triangle = geometry.buffer<Triangle>(hit.inst * 2u + 1u).read(hit.prim);
+                    Var<GpuVertex> vertex0 = geometry.buffer<GpuVertex>(hit.inst * 2u).read(triangle.i0);
+                    Var<GpuVertex> vertex1 = geometry.buffer<GpuVertex>(hit.inst * 2u).read(triangle.i1);
+                    Var<GpuVertex> vertex2 = geometry.buffer<GpuVertex>(hit.inst * 2u).read(triangle.i2);
+                    Float4x4 model = accel.instance_transform(hit.inst);
+                    Float3 wp0 = (model * make_float4(vertex0.position, 1.0f)).xyz();
+                    Float3 wp1 = (model * make_float4(vertex1.position, 1.0f)).xyz();
+                    Float3 wp2 = (model * make_float4(vertex2.position, 1.0f)).xyz();
+                    Float3 geo_normal = cross(wp1 - wp0, wp2 - wp0);
+                    Float3 local_position = triangle_interpolate(
+                            hit.bary, vertex0.position, vertex1.position, vertex2.position);
+                    position = (model * make_float4(local_position, 1.0f)).xyz();
+
+                    Var<GpuMaterial> material = materials.read(hit.inst);
+                    Bool double_sided = material.options.w > 0.5f;
+                    Bool back_facing = dot(geo_normal, ray->direction()) > 0.0f;
+                    Float2 uv = triangle_interpolate(hit.bary, vertex0.uv, vertex1.uv, vertex2.uv);
+                    Float4 vertex_color = triangle_interpolate(
+                            hit.bary, vertex0.color, vertex1.color, vertex2.color);
+                    albedo = material.albedo * vertex_color;
+                    $if (material.textures0.x != kInvalidTexture) {
+                        Float4 sampled = textures.tex2d(material.textures0.x).sample(uv);
+                        albedo *= make_float4(pow(max(sampled.xyz(), make_float3(0.0f)), 2.2f), sampled.w);
+                    };
+
+                    Int alpha_mode = cast<int>(round(material.options.z));
+                    Bool skip_hit = (!double_sided & back_facing) |
+                                    ((alpha_mode == 1) & (albedo.w < material.options.y)) |
+                                    ((alpha_mode == 2) & (random_float(state) >= clamp(albedo.w, 0.0f, 1.0f)));
+                    $if (skip_hit) {
+                        Float3 pass_normal = ite(dot(geo_normal, ray->direction()) >= 0.0f,
+                                                 safe_normalize(geo_normal, ray->direction()),
+                                                 safe_normalize(-geo_normal, ray->direction()));
+                        ray = make_ray(offset_ray_origin(position, pass_normal), ray->direction());
+                        $continue;
+                    };
+
+                    Float4x4 normal_transform = transpose(inverse(model));
+                    Float3 raw_normal = (normal_transform * make_float4(
+                            triangle_interpolate(hit.bary, vertex0.normal, vertex1.normal, vertex2.normal),
+                            0.0f)).xyz();
+                    Float3 fallback_normal = safe_normalize(geo_normal, make_float3(0.0f, 0.0f, 1.0f));
+                    normal = safe_normalize(raw_normal, fallback_normal);
+                    normal = faceforward(normal, ray->direction(), normal);
+                    $if (material.textures0.z != kInvalidTexture) {
+                        Float4 tangent4 = triangle_interpolate(
+                                hit.bary, vertex0.tangent, vertex1.tangent, vertex2.tangent);
+                        Float3 mapped_tex = textures.tex2d(material.textures0.z).sample(uv).xyz();
+                        normal = apply_normal_map(normal, tangent4, model, mapped_tex, material.pbr.w);
+                    };
+
+                    metallic = material.pbr.x;
+                    roughness = clamp(material.pbr.y, 0.04f, 1.0f);
+                    $if (material.textures0.y != kInvalidTexture) {
+                        Float4 sampled = textures.tex2d(material.textures0.y).sample(uv);
+                        roughness = clamp(roughness * sampled.y, 0.04f, 1.0f);
+                        metallic = clamp(metallic * sampled.z, 0.0f, 1.0f);
+                    };
+                    occlusion = 1.0f;
+                    $if (material.textures0.w != kInvalidTexture) {
+                        Float sampled_occ = textures.tex2d(material.textures0.w).sample(uv).x;
+                        occlusion = lerp(1.0f, sampled_occ, clamp(material.options.x, 0.0f, 1.0f));
+                    };
+                    emission = material.emissive.xyz();
+                    $if (material.textures1.x != kInvalidTexture) {
+                        Float3 sampled = textures.tex2d(material.textures1.x).sample(uv).xyz();
+                        emission *= pow(max(sampled, make_float3(0.0f)), 2.2f);
+                    };
+                    specular_weight = material.pbr.z;
+                    found_surface = true;
                     $break;
                 };
 
-                Var<Triangle> triangle = geometry.buffer<Triangle>(hit.inst * 2u + 1u).read(hit.prim);
-                Var<GpuVertex> vertex0 = geometry.buffer<GpuVertex>(hit.inst * 2u).read(triangle.i0);
-                Var<GpuVertex> vertex1 = geometry.buffer<GpuVertex>(hit.inst * 2u).read(triangle.i1);
-                Var<GpuVertex> vertex2 = geometry.buffer<GpuVertex>(hit.inst * 2u).read(triangle.i2);
-                Float4x4 model = accel.instance_transform(hit.inst);
-                Float4x4 normal_transform = transpose(inverse(model));
-                Float3 local_position = triangle_interpolate(
-                        hit.bary, vertex0.position, vertex1.position, vertex2.position);
-                Float3 position = (model * make_float4(local_position, 1.0f)).xyz();
-                Float3 normal = normalize((normal_transform * make_float4(
-                        triangle_interpolate(hit.bary, vertex0.normal, vertex1.normal, vertex2.normal),
-                        0.0f)).xyz());
-                normal = faceforward(normal, ray->direction(), normal);
-                Float4 tangent4 = triangle_interpolate(
-                        hit.bary, vertex0.tangent, vertex1.tangent, vertex2.tangent);
-                Float3 tangent = normalize((model * make_float4(tangent4.xyz(), 0.0f)).xyz());
-                tangent = normalize(tangent - normal * dot(normal, tangent));
-                Float3 bitangent = normalize(cross(normal, tangent)) * tangent4.w;
-                Float2 uv = triangle_interpolate(hit.bary, vertex0.uv, vertex1.uv, vertex2.uv);
-                Float4 vertex_color = triangle_interpolate(
-                        hit.bary, vertex0.color, vertex1.color, vertex2.color);
-                Var<GpuMaterial> material = materials.read(hit.inst);
-                Float4 albedo = material.albedo * vertex_color;
-                $if (material.textures0.x != kInvalidTexture) {
-                    Float4 sampled = textures.tex2d(material.textures0.x).sample(uv);
-                    albedo *= make_float4(pow(max(sampled.xyz(), make_float3(0.0f)), 2.2f), sampled.w);
-                };
-                Float metallic = material.pbr.x;
-                Float roughness = clamp(material.pbr.y, 0.04f, 1.0f);
-                $if (material.textures0.y != kInvalidTexture) {
-                    Float4 sampled = textures.tex2d(material.textures0.y).sample(uv);
-                    roughness = clamp(roughness * sampled.y, 0.04f, 1.0f);
-                    metallic = clamp(metallic * sampled.z, 0.0f, 1.0f);
-                };
-                $if (material.textures0.z != kInvalidTexture) {
-                    Float3 mapped = textures.tex2d(material.textures0.z).sample(uv).xyz() * 2.0f - 1.0f;
-                    mapped = make_float3(mapped.xy() * material.pbr.w, mapped.z);
-                    normal = normalize(tangent * mapped.x + bitangent * mapped.y + normal * mapped.z);
-                };
-                Float3 emission = material.emissive.xyz();
-                $if (material.textures1.x != kInvalidTexture) {
-                    Float3 sampled = textures.tex2d(material.textures1.x).sample(uv).xyz();
-                    emission *= pow(max(sampled, make_float3(0.0f)), 2.2f);
-                };
+                $if (!found_surface) { $break; };
+
                 radiance += throughput * emission;
 
                 $if (!wrote_guide) {
@@ -197,12 +338,14 @@ void LuisaRenderer::CompileShaders() {
                                                           cone);
                             };
                         };
-                        Var<Ray> shadow_ray = make_ray(offset_ray_origin(position, normal),
-                                                       light_direction,
-                                                       0.0f,
-                                                       max_distance - 1.0e-3f);
-                        Bool occluded = accel.intersect_any(
-                                shadow_ray, {.visibility_mask = kShadowVisibility});
+                        Bool occluded = is_shadow_occluded(
+                                accel,
+                                geometry,
+                                textures,
+                                materials,
+                                offset_ray_origin(position, normal),
+                                light_direction,
+                                max_distance - 1.0e-3f);
                         $if (!occluded) {
                             Float3 light_radiance = light.color_intensity.xyz() *
                                                    light.color_intensity.w * attenuation;
@@ -213,7 +356,7 @@ void LuisaRenderer::CompileShaders() {
                                                                  albedo.xyz(),
                                                                  metallic,
                                                                  roughness,
-                                                                 material.pbr.z);
+                                                                 specular_weight);
                         };
                     };
                 };
@@ -222,15 +365,18 @@ void LuisaRenderer::CompileShaders() {
                 Float3 diffuse_direction = basis->to_world(cosine_sample(
                         make_float2(random_float(state), random_float(state))));
                 Float3 reflected = reflect(ray->direction(), normal);
-                Float3 glossy_direction = normalize(lerp(
+                Float3 glossy_direction = safe_normalize(lerp(
                         reflected,
                         basis->to_world(cosine_sample(make_float2(
                                 random_float(state), random_float(state)))),
-                        roughness * roughness));
+                        roughness * roughness),
+                        diffuse_direction);
                 Bool choose_metal = random_float(state) < metallic;
                 Float3 next_direction = ite(choose_metal, glossy_direction, diffuse_direction);
-                Float3 f0 = lerp(make_float3(0.02f + 0.06f * material.pbr.z), albedo.xyz(), metallic);
-                throughput *= ite(choose_metal, fresnel(max(dot(normal, next_direction), 0.0f), f0), albedo.xyz());
+                Float3 f0 = lerp(make_float3(0.02f + 0.06f * specular_weight), albedo.xyz(), metallic);
+                throughput *= ite(choose_metal,
+                                  fresnel(max(dot(normal, next_direction), 0.0f), f0),
+                                  albedo.xyz() * occlusion);
                 ray = make_ray(offset_ray_origin(position, normal), next_direction);
 
                 $if (depth >= 2u) {
@@ -240,8 +386,12 @@ void LuisaRenderer::CompileShaders() {
                 };
             };
 
+            Float3 safe_radiance = ite(
+                    any(isnan(radiance)) | any(isinf(radiance)),
+                    make_float3(0.0f),
+                    max(radiance, make_float3(0.0f)));
             Float4 previous = accumulation.read(pixel);
-            accumulation.write(pixel, previous + make_float4(max(radiance, make_float3(0.0f)), 1.0f));
+            accumulation.write(pixel, previous + make_float4(safe_radiance, 1.0f));
             seeds.write(pixel, make_uint4(state, 0u, 0u, 0u));
         };
 
@@ -306,6 +456,7 @@ void LuisaRenderer::CompileShaders() {
                                       BufferUInt rgb_modes,
                                       UInt light_count,
                                       UInt environment_texture,
+                                      Float3x3 environment_rotation,
                                       UInt output_mask,
                                       UInt gaussian_active,
                                       Float3 sky_color,
@@ -327,58 +478,87 @@ void LuisaRenderer::CompileShaders() {
             Float3 near_point = near_h.xyz() / near_h.w;
             Float3 far_point = far_h.xyz() / far_h.w;
             Var<Ray> ray = make_ray(camera_position, normalize(far_point - near_point));
-            Var<TriangleHit> hit = accel.intersect(
-                    ray, {.visibility_mask = kAovVisibility});
 
             Float3 radiance = def(make_float3(0.0f));
+            Float transmittance = def(1.0f);
             Float depth_value = def(std::numeric_limits<float>::infinity());
             Float3 normal_value = def(make_float3(0.0f));
             UInt instance_value = def(0u);
             UInt semantic_value = def(0u);
             UInt coverage_value = def(0u);
 
-            $if (hit->miss()) {
-                Float3 direction = ray->direction();
-                Float sky_mix = clamp(direction.z * 0.5f + 0.5f, 0.0f, 1.0f);
-                radiance = lerp(ground_color, sky_color, sky_mix);
-                $if (environment_texture != kInvalidTexture) {
-                    Float2 environment_uv = make_float2(
-                            atan2(direction.y, direction.x) / (2.0f * constants::pi) + 0.5f,
-                            acos(clamp(direction.z, -1.0f, 1.0f)) / constants::pi);
-                    radiance = textures.tex2d(environment_texture).sample(environment_uv).xyz() *
-                               environment_intensity;
+            $for (pass, 16u) {
+                Var<TriangleHit> hit = accel.intersect(
+                        ray, {.visibility_mask = kAovVisibility});
+                $if (hit->miss()) {
+                    Float3 direction = ray->direction();
+                    Float sky_mix = clamp(direction.z * 0.5f + 0.5f, 0.0f, 1.0f);
+                    Float3 bg = lerp(ground_color, sky_color, sky_mix);
+                    $if (environment_texture != kInvalidTexture) {
+                        Float2 environment_uv = direction_to_equirect_uv(
+                                direction, environment_rotation);
+                        bg = textures.tex2d(environment_texture).sample(environment_uv).xyz() *
+                             environment_intensity;
+                    };
+                    radiance += transmittance * bg;
+                    transmittance = 0.0f;
+                    $break;
                 };
-            }
-            $else {
+
                 Var<Triangle> triangle = geometry.buffer<Triangle>(hit.inst * 2u + 1u).read(hit.prim);
                 Var<GpuVertex> vertex0 = geometry.buffer<GpuVertex>(hit.inst * 2u).read(triangle.i0);
                 Var<GpuVertex> vertex1 = geometry.buffer<GpuVertex>(hit.inst * 2u).read(triangle.i1);
                 Var<GpuVertex> vertex2 = geometry.buffer<GpuVertex>(hit.inst * 2u).read(triangle.i2);
                 Float4x4 model = accel.instance_transform(hit.inst);
-                Float4x4 normal_transform = transpose(inverse(model));
+                Float3 wp0 = (model * make_float4(vertex0.position, 1.0f)).xyz();
+                Float3 wp1 = (model * make_float4(vertex1.position, 1.0f)).xyz();
+                Float3 wp2 = (model * make_float4(vertex2.position, 1.0f)).xyz();
+                Float3 geo_normal = cross(wp1 - wp0, wp2 - wp0);
                 Float3 local_position = triangle_interpolate(
                         hit.bary, vertex0.position, vertex1.position, vertex2.position);
                 Float3 position = (model * make_float4(local_position, 1.0f)).xyz();
-                Float3 normal = normalize((normal_transform * make_float4(
-                        triangle_interpolate(hit.bary, vertex0.normal, vertex1.normal, vertex2.normal),
-                        0.0f)).xyz());
-                normal = faceforward(normal, ray->direction(), normal);
-                Float4 tangent4 = triangle_interpolate(
-                        hit.bary, vertex0.tangent, vertex1.tangent, vertex2.tangent);
-                Float3 tangent = normalize((model * make_float4(tangent4.xyz(), 0.0f)).xyz());
-                tangent = normalize(tangent - normal * dot(normal, tangent));
-                Float3 bitangent = normalize(cross(normal, tangent)) * tangent4.w;
                 Float2 surface_uv = triangle_interpolate(
                         hit.bary, vertex0.uv, vertex1.uv, vertex2.uv);
                 Float4 vertex_color = triangle_interpolate(
                         hit.bary, vertex0.color, vertex1.color, vertex2.color);
                 Var<GpuMaterial> material = materials.read(hit.inst);
+
+                Bool double_sided = material.options.w > 0.5f;
+                Bool back_facing = dot(geo_normal, ray->direction()) > 0.0f;
                 Float4 albedo = material.albedo * vertex_color;
                 $if (material.textures0.x != kInvalidTexture) {
                     Float4 sampled = textures.tex2d(material.textures0.x).sample(surface_uv);
                     albedo *= make_float4(
                             pow(max(sampled.xyz(), make_float3(0.0f)), 2.2f), sampled.w);
                 };
+
+                UInt rgb_mode = rgb_modes.read(hit.inst);
+                Bool visible_in_rgb = rgb_mode == 1u;
+                Int alpha_mode = ite(visible_in_rgb, cast<int>(round(material.options.z)), def(0));
+                Bool discard_hit = (!double_sided & back_facing) |
+                                   ((alpha_mode == 1) & (albedo.w < material.options.y));
+                $if (discard_hit) {
+                    Float3 pass_normal = ite(dot(geo_normal, ray->direction()) >= 0.0f,
+                                             safe_normalize(geo_normal, ray->direction()),
+                                             safe_normalize(-geo_normal, ray->direction()));
+                    ray = make_ray(offset_ray_origin(position, pass_normal), ray->direction());
+                    $continue;
+                };
+
+                Float4x4 normal_transform = transpose(inverse(model));
+                Float3 raw_normal = (normal_transform * make_float4(
+                        triangle_interpolate(hit.bary, vertex0.normal, vertex1.normal, vertex2.normal),
+                        0.0f)).xyz();
+                Float3 fallback_normal = safe_normalize(geo_normal, make_float3(0.0f, 0.0f, 1.0f));
+                Float3 normal = safe_normalize(raw_normal, fallback_normal);
+                normal = faceforward(normal, ray->direction(), normal);
+                $if (material.textures0.z != kInvalidTexture) {
+                    Float4 tangent4 = triangle_interpolate(
+                            hit.bary, vertex0.tangent, vertex1.tangent, vertex2.tangent);
+                    Float3 mapped_tex = textures.tex2d(material.textures0.z).sample(surface_uv).xyz();
+                    normal = apply_normal_map(normal, tangent4, model, mapped_tex, material.pbr.w);
+                };
+
                 Float metallic = material.pbr.x;
                 Float roughness = clamp(material.pbr.y, 0.04f, 1.0f);
                 $if (material.textures0.y != kInvalidTexture) {
@@ -386,22 +566,26 @@ void LuisaRenderer::CompileShaders() {
                     roughness = clamp(roughness * sampled.y, 0.04f, 1.0f);
                     metallic = clamp(metallic * sampled.z, 0.0f, 1.0f);
                 };
-                $if (material.textures0.z != kInvalidTexture) {
-                    Float3 mapped =
-                            textures.tex2d(material.textures0.z).sample(surface_uv).xyz() * 2.0f - 1.0f;
-                    mapped = make_float3(mapped.xy() * material.pbr.w, mapped.z);
-                    normal = normalize(tangent * mapped.x + bitangent * mapped.y + normal * mapped.z);
+                Float occlusion = def(1.0f);
+                $if (material.textures0.w != kInvalidTexture) {
+                    Float sampled_occ = textures.tex2d(material.textures0.w).sample(surface_uv).x;
+                    occlusion = lerp(1.0f, sampled_occ, clamp(material.options.x, 0.0f, 1.0f));
                 };
 
                 Float sky_mix = clamp(normal.z * 0.5f + 0.5f, 0.0f, 1.0f);
                 Float3 environment = lerp(ground_color, sky_color, sky_mix);
-                radiance = albedo.xyz() * environment * ambient_intensity;
+                $if (environment_texture != kInvalidTexture) {
+                    Float2 env_uv = direction_to_equirect_uv(normal, environment_rotation);
+                    environment = textures.tex2d(environment_texture).sample(env_uv).xyz() *
+                                  environment_intensity;
+                };
+                Float3 surface_radiance = albedo.xyz() * environment * ambient_intensity * occlusion;
                 Float3 emission = material.emissive.xyz();
                 $if (material.textures1.x != kInvalidTexture) {
                     Float3 sampled = textures.tex2d(material.textures1.x).sample(surface_uv).xyz();
                     emission *= pow(max(sampled, make_float3(0.0f)), 2.2f);
                 };
-                radiance += emission;
+                surface_radiance += emission;
 
                 Float3 view_direction = -ray->direction();
                 $for (light_index, kMaxLights) {
@@ -429,32 +613,48 @@ void LuisaRenderer::CompileShaders() {
                                                           cone);
                             };
                         };
-                        Var<Ray> shadow_ray = make_ray(offset_ray_origin(position, normal),
-                                                       light_direction,
-                                                       0.0f,
-                                                       max_distance - 1.0e-3f);
-                        Bool occluded = accel.intersect_any(
-                                shadow_ray, {.visibility_mask = kShadowVisibility});
+                        Bool occluded = is_shadow_occluded(
+                                accel,
+                                geometry,
+                                textures,
+                                materials,
+                                offset_ray_origin(position, normal),
+                                light_direction,
+                                max_distance - 1.0e-3f);
                         $if (!occluded) {
                             Float3 light_radiance = light.color_intensity.xyz() *
                                                    light.color_intensity.w * attenuation;
-                            radiance += direct_brdf(normal,
-                                                    view_direction,
-                                                    light_direction,
-                                                    light_radiance,
-                                                    albedo.xyz(),
-                                                    metallic,
-                                                    roughness,
-                                                    material.pbr.z);
+                            surface_radiance += direct_brdf(normal,
+                                                            view_direction,
+                                                            light_direction,
+                                                            light_radiance,
+                                                            albedo.xyz(),
+                                                            metallic,
+                                                            roughness,
+                                                            material.pbr.z);
                         };
                     };
                 };
 
+                $if (alpha_mode == 2) {
+                    Float alpha = clamp(albedo.w, 0.0f, 1.0f);
+                    radiance += transmittance * alpha * surface_radiance;
+                    transmittance *= (1.0f - alpha);
+                    Float3 pass_normal = ite(dot(geo_normal, ray->direction()) >= 0.0f,
+                                             safe_normalize(geo_normal, ray->direction()),
+                                             safe_normalize(-geo_normal, ray->direction()));
+                    ray = make_ray(offset_ray_origin(position, pass_normal), ray->direction());
+                    $continue;
+                };
+
+                radiance += transmittance * surface_radiance;
+                transmittance = 0.0f;
                 normal_value = normal;
                 depth_value = max(-(view_matrix * make_float4(position, 1.0f)).z, 0.0f);
                 instance_value = instance_ids.read(hit.inst);
                 semantic_value = semantic_ids.read(hit.inst);
                 coverage_value = rgb_modes.read(hit.inst);
+                $break;
             };
 
             UInt linear_index = pixel.y * resolution_u.x + pixel.x;
@@ -462,11 +662,14 @@ void LuisaRenderer::CompileShaders() {
                 geometry_coverage.write(linear_index, coverage_value);
             };
             $if ((output_mask & kRgbOutput) != 0u) {
-                Float3 color = max(radiance * exposure, make_float3(0.0f));
-                color = clamp((color * (2.51f * color + 0.03f)) /
-                              (color * (2.43f * color + 0.59f) + 0.14f),
-                              0.0f,
-                              1.0f);
+                Float3 safe_rgb = ite(
+                        any(isnan(radiance)) | any(isinf(radiance)),
+                        make_float3(0.0f),
+                        max(radiance * exposure, make_float3(0.0f)));
+                Float3 color = clamp((safe_rgb * (2.51f * safe_rgb + 0.03f)) /
+                                     (safe_rgb * (2.43f * safe_rgb + 0.59f) + 0.14f),
+                                     0.0f,
+                                     1.0f);
                 color = pow(color, 1.0f / 2.2f);
                 UInt red = cast<uint>(round(color.x * 255.0f));
                 UInt green = cast<uint>(round(color.y * 255.0f));

@@ -232,6 +232,7 @@ void TextureStorage::TextureSetData(RID p_texture, const Ref<Image> &p_image, in
 
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     if (texture->target == GL_TEXTURE_2D_ARRAY) {
+        ERR_FAIL_COND(p_layer < 0 || p_layer >= texture->layers);
         if (initialize) {
             glTextureStorage3D(texture->tex_id, mipmaps, internal_format, w, h, texture->layers);
         }
@@ -243,7 +244,7 @@ void TextureStorage::TextureSetData(RID p_texture, const Ref<Image> &p_image, in
         img->GetMipmapOffsetAndSize(i, ofs, size);
 
         if (texture->target == GL_TEXTURE_2D_ARRAY) {
-            glTextureSubImage3D(texture->tex_id, i, 0, 0, 0, w, h, p_layer, format, type, &read[ofs]);
+            glTextureSubImage3D(texture->tex_id, i, 0, 0, p_layer, w, h, 1, format, type, &read[ofs]);
         } else {
             glTextureSubImage2D(texture->tex_id, i, 0, 0, w, h, format, type, &read[ofs]);
         }
@@ -616,10 +617,28 @@ void TextureStorage::UpdateRenderTarget(RenderTarget* rt) {
         texture->active = rt->color != 0;
     }
 
-    // TODO(wqq): Do we need this.
-    glClearColor(0, 0, 0, 0);
-    glClear(GL_COLOR_BUFFER_BIT);
-    glBindFramebuffer(GL_FRAMEBUFFER, s_system_fbo);
+    const std::array<float, 4> zero_float{0.0f, 0.0f, 0.0f, 0.0f};
+    const std::array<float, 4> inf_depth{std::numeric_limits<float>::infinity(), 0.0f, 0.0f, 0.0f};
+    const std::array<std::uint32_t, 4> zero_uint{0u, 0u, 0u, 0u};
+    if (rt->color != 0) {
+        glClearNamedFramebufferfv(rt->fbo, GL_COLOR, static_cast<GLint>(RenderOutputType::Rgb), zero_float.data());
+    }
+    if (rt->linear_depth != 0) {
+        glClearNamedFramebufferfv(rt->fbo, GL_COLOR, static_cast<GLint>(RenderOutputType::LinearDepth), inf_depth.data());
+    }
+    if (rt->world_normal != 0) {
+        glClearNamedFramebufferfv(rt->fbo, GL_COLOR, static_cast<GLint>(RenderOutputType::WorldNormal), zero_float.data());
+    }
+    if (rt->instance_id != 0) {
+        glClearNamedFramebufferuiv(rt->fbo, GL_COLOR, static_cast<GLint>(RenderOutputType::InstanceId), zero_uint.data());
+    }
+    if (rt->semantic_id != 0) {
+        glClearNamedFramebufferuiv(rt->fbo, GL_COLOR, static_cast<GLint>(RenderOutputType::SemanticId), zero_uint.data());
+    }
+    if (rt->depth != 0) {
+        const float clear_depth = 1.0f;
+        glClearNamedFramebufferfv(rt->fbo, GL_DEPTH, 0, &clear_depth);
+    }
 }
 
 /// Draw a checkerboard on a pre-allocated square RGB image.

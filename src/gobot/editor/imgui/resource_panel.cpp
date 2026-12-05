@@ -82,6 +82,9 @@ bool IsPythonScriptFile(const DirectoryInformation* dir_info) {
 }
 
 const char* DragDropPayloadType(const DirectoryInformation* dir_info) {
+    if (dir_info != nullptr && dir_info->is_directory) {
+        return "GobotResourceDirectory";
+    }
     if (IsSceneFile(dir_info)) {
         return "GobotSceneResource";
     }
@@ -89,6 +92,15 @@ const char* DragDropPayloadType(const DirectoryInformation* dir_info) {
         return "GobotPythonScriptResource";
     }
     return "AssetFile";
+}
+
+bool ContainsCaseInsensitive(std::string_view text, std::string_view query) {
+    if (query.empty()) {
+        return true;
+    }
+    const std::string lower_text = ToLower(std::string(text));
+    const std::string lower_query = ToLower(std::string(query));
+    return lower_text.find(lower_query) != std::string::npos;
 }
 
 void OpenInExternalCodeEditor(const std::string& global_path) {
@@ -229,10 +241,110 @@ ResourcePanel::~ResourcePanel() {
     delete project_browser_;
 }
 
+bool ResourcePanel::DirectoryOrDescendantMatchesFilter(const DirectoryInformation* dir_info,
+                                                       std::string_view filter_query) {
+    if (dir_info == nullptr) {
+        return false;
+    }
+    if (filter_query.empty()) {
+        return true;
+    }
+    if (ContainsCaseInsensitive(dir_info->this_path, filter_query) ||
+        ContainsCaseInsensitive(dir_info->local_path, filter_query)) {
+        return true;
+    }
+    for (const DirectoryInformation* child : dir_info->children) {
+        if (DirectoryOrDescendantMatchesFilter(child, filter_query)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string ResourcePanel::GetSelectedResourceLocalPath() const {
+    return selected_resource_ != nullptr ? selected_resource_->local_path : std::string{};
+}
+
 bool ResourcePanel::MoveFile(const std::string& file_path, const std::string& move_path)
 {
-    auto moved_path = PathJoin(file_path, move_path);
-    return std::filesystem::exists(moved_path);
+    if (file_path.empty() || move_path.empty()) {
+        return false;
+    }
+
+    auto* settings = ProjectSettings::GetInstance();
+    if (settings == nullptr || settings->GetProjectPath().empty()) {
+        return false;
+    }
+
+    const std::filesystem::path project_root = std::filesystem::path(settings->GetProjectPath()).lexically_normal();
+    const std::filesystem::path source_global =
+            std::filesystem::path(settings->GlobalizePath(file_path)).lexically_normal();
+    const std::filesystem::path dest_dir_global =
+            std::filesystem::path(settings->GlobalizePath(move_path)).lexically_normal();
+
+    std::error_code error;
+    if (!std::filesystem::exists(source_global, error) ||
+        !std::filesystem::exists(dest_dir_global, error) ||
+        !std::filesystem::is_directory(dest_dir_global, error)) {
+        return false;
+    }
+
+    if (!IsPathWithinDirectory(source_global, project_root) ||
+        !IsPathWithinDirectory(dest_dir_global, project_root)) {
+        LOG_ERROR("Cannot move resource outside the current project: '{}' -> '{}'.",
+                  source_global.string(), dest_dir_global.string());
+        return false;
+    }
+
+    if (source_global == project_root) {
+        LOG_ERROR("Cannot move the project root directory.");
+        return false;
+    }
+
+    const std::filesystem::path file_name = source_global.filename();
+    if (file_name.empty()) {
+        return false;
+    }
+
+    const std::filesystem::path dest_global = (dest_dir_global / file_name).lexically_normal();
+    if (dest_global == source_global) {
+        return true;
+    }
+    if (std::filesystem::is_directory(source_global, error) &&
+        IsPathWithinDirectory(dest_global, source_global)) {
+        LOG_ERROR("Cannot move directory '{}' into itself or its descendant '{}'.",
+                  source_global.string(), dest_global.string());
+        return false;
+    }
+    if (std::filesystem::exists(dest_global, error)) {
+        LOG_ERROR("Cannot move resource: target already exists '{}'.", dest_global.string());
+        return false;
+    }
+
+    const std::string source_local = settings->LocalizePath(source_global.string());
+    const std::string dest_local = settings->LocalizePath(dest_global.string());
+
+    bool moved = false;
+    auto* editor = Editor::GetInstanceOrNull();
+    auto* context = editor != nullptr ? editor->GetEngineContext() : nullptr;
+    if (context != nullptr) {
+        Node* scene_root = context->GetSceneRoot();
+        moved = context->ExecuteSceneCommand(std::make_unique<RenameResourceFileCommand>(
+                source_local,
+                dest_local,
+                scene_root != nullptr ? scene_root->GetInstanceId() : ObjectID{}));
+    } else if (editor == nullptr) {
+        RenameResourceFileCommand command(source_local, dest_local);
+        moved = command.Do();
+    }
+
+    if (!moved) {
+        return false;
+    }
+
+    Refresh();
+    SelectResource(dest_local);
+    return true;
 }
 
 void ResourcePanel::OnImGuiContent() {
@@ -267,16 +379,14 @@ void ResourcePanel::OnImGuiContent() {
         return;
     }
 
-    if(ImGui::BeginDragDropTarget()) {
-        auto data = ImGui::AcceptDragDropPayload("selectable", ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
-        if(data) {
-            std::string file = (char*)data->Data;
-            if(MoveFile(file, move_path_)) {
-                LOG_INFO("Moved File: " + file + " to " + move_path_);
-            }
-            is_dragging_ = false;
+    if (!pending_move_source_path_.empty() && !pending_move_target_dir_.empty()) {
+        const std::string source = std::move(pending_move_source_path_);
+        const std::string target_dir = std::move(pending_move_target_dir_);
+        pending_move_source_path_.clear();
+        pending_move_target_dir_.clear();
+        if (MoveFile(source, target_dir)) {
+            LOG_INFO("Moved resource '{}' to '{}'.", source, target_dir);
         }
-        ImGui::EndDragDropTarget();
     }
 
     ImGui::BeginChild("##directory_structure", ImVec2(0, ImGui::GetWindowHeight() - ImGui::GetFrameHeightWithSpacing() * 2.6f));
@@ -336,10 +446,6 @@ void ResourcePanel::OnImGuiContent() {
             if (ImGui::BeginPopupContextWindow("##ResourceWindowContext",
                                                ImGuiPopupFlags_MouseButtonRight |
                                                ImGuiPopupFlags_NoOpenOverItems)) {
-                if(ImGui::Selectable("Import New")) {
-                    // TODO(wqq)
-                }
-
                 if(ImGui::Selectable("Refresh")) {
                     Refresh();
                 }
@@ -362,18 +468,6 @@ void ResourcePanel::OnImGuiContent() {
 
         ImGui::SeparatorEx(ImGuiSeparatorFlags_Horizontal);
         RenderBottom();
-    }
-
-    if(ImGui::BeginDragDropTarget()) {
-        auto data = ImGui::AcceptDragDropPayload("selectable", ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
-        if(data) {
-            std::string a = (char*)data->Data;
-            if(MoveFile(a, move_path_)) {
-                LOG_INFO("Moved File: " + a + " to " + move_path_);
-            }
-            is_dragging_ = false;
-        }
-        ImGui::EndDragDropTarget();
     }
 
     const bool rename_down = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
@@ -478,7 +572,8 @@ void ResourcePanel::DrawResourceTree(DirectoryInformation* dir_info, bool root)
         return;
     }
 
-    if (filter_->IsActive() && !filter_->PassFilter(dir_info->global_path.c_str())) {
+    const bool filter_active = filter_->IsActive();
+    if (filter_active && !DirectoryOrDescendantMatchesFilter(dir_info, filter_->InputBuf)) {
         return;
     }
 
@@ -494,6 +589,9 @@ void ResourcePanel::DrawResourceTree(DirectoryInformation* dir_info, bool root)
     }
     if (root) {
         node_flags |= ImGuiTreeNodeFlags_DefaultOpen;
+    }
+    if (filter_active && dir_info->is_directory) {
+        ImGui::SetNextItemOpen(true);
     }
     if (selected_resource_ != nullptr && dir_info->is_directory &&
             pending_scroll_resource_path_.starts_with(dir_info->global_path)) {
@@ -528,7 +626,7 @@ void ResourcePanel::DrawResourceTree(DirectoryInformation* dir_info, bool root)
         ImGui::SetTooltip("%s", dir_info->local_path.c_str());
     }
 
-    if (!dir_info->is_directory && ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
+    if (!root && ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
         DrawInlineResourceIcon(dir_info);
         ImGui::SameLine();
         ImGui::TextUnformatted(dir_info->local_path.c_str());
@@ -536,6 +634,25 @@ void ResourcePanel::DrawResourceTree(DirectoryInformation* dir_info, bool root)
                                   dir_info->local_path.c_str(),
                                   dir_info->local_path.size() + 1);
         ImGui::EndDragDropSource();
+    }
+
+    if (dir_info->is_directory && ImGui::BeginDragDropTarget()) {
+        static constexpr const char* kAcceptedPayloads[] = {
+                "GobotSceneResource",
+                "GobotPythonScriptResource",
+                "AssetFile",
+                "GobotResourceDirectory",
+        };
+        for (const char* payload_type : kAcceptedPayloads) {
+            if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(payload_type)) {
+                if (payload->Data != nullptr && payload->DataSize > 0) {
+                    pending_move_source_path_ = static_cast<const char*>(payload->Data);
+                    pending_move_target_dir_ = dir_info->local_path;
+                }
+                break;
+            }
+        }
+        ImGui::EndDragDropTarget();
     }
 
     if (tree_item_double_clicked || (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && row_hovered)) {
@@ -584,7 +701,7 @@ void ResourcePanel::DrawResourceTree(DirectoryInformation* dir_info, bool root)
 
     if (open && dir_info->is_directory && !dir_info->children.empty()) {
         for (DirectoryInformation* child : dir_info->children) {
-            if (filter_->IsActive() && !filter_->PassFilter(child->global_path.c_str())) {
+            if (filter_active && !DirectoryOrDescendantMatchesFilter(child, filter_->InputBuf)) {
                 continue;
             }
             DrawResourceTree(child);

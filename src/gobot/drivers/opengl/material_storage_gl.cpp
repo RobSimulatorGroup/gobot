@@ -94,6 +94,7 @@ void GLMaterialStorage::ShaderFree(RID p_rid) {
     auto* shader = shader_owner_.GetOrNull(p_rid);
     ERR_FAIL_COND(!shader);
     glDeleteShader(shader->gl_shader);
+    shader_owner_.Free(p_rid);
 }
 
 RID GLMaterialStorage::ShaderProgramAllocate() {
@@ -110,7 +111,8 @@ void GLMaterialStorage::ShaderProgramInitialize(RID p_rid) {
 void GLMaterialStorage::ShaderProgramFree(RID p_rid) {
     auto* program = program_owner_.GetOrNull(p_rid);
     ERR_FAIL_COND(!program);
-    glDeleteShader(program->gl_program);
+    glDeleteProgram(program->gl_program);
+    program_owner_.Free(p_rid);
 }
 
 void GLMaterialStorage::ShaderProgramSetRasterizerShader(RID p_shader_program,
@@ -130,19 +132,32 @@ void GLMaterialStorage::ShaderProgramSetRasterizerShader(RID p_shader_program,
     ERR_FAIL_COND(!vs_shader);
     ERR_FAIL_COND(!fs_shader);
 
+    ShaderData* geo_shader = nullptr;
+    if (p_geometry_shader.IsValid()) {
+        geo_shader = shader_owner_.GetOrNull(p_geometry_shader);
+        ERR_FAIL_COND(!geo_shader);
+    }
+    ShaderData* tess_control_shader = nullptr;
+    if (p_tess_control_shader.IsValid()) {
+        tess_control_shader = shader_owner_.GetOrNull(p_tess_control_shader);
+        ERR_FAIL_COND(!tess_control_shader);
+    }
+    ShaderData* tess_evaluation_shader = nullptr;
+    if (p_tess_evaluation_shader.IsValid()) {
+        tess_evaluation_shader = shader_owner_.GetOrNull(p_tess_evaluation_shader);
+        ERR_FAIL_COND(!tess_evaluation_shader);
+    }
+
     glAttachShader(program->gl_program, vs_shader->gl_shader);
     glAttachShader(program->gl_program, fs_shader->gl_shader);
 
-    if (p_geometry_shader.IsValid()) {
-        auto* geo_shader = shader_owner_.GetOrNull(p_geometry_shader);
+    if (geo_shader != nullptr) {
         glAttachShader(program->gl_program, geo_shader->gl_shader);
     }
-    if (p_tess_control_shader.IsValid()) {
-        auto* tess_control_shader = shader_owner_.GetOrNull(p_tess_control_shader);
+    if (tess_control_shader != nullptr) {
         glAttachShader(program->gl_program, tess_control_shader->gl_shader);
     }
-    if (p_tess_evaluation_shader.IsValid()) {
-        auto* tess_evaluation_shader = shader_owner_.GetOrNull(p_tess_evaluation_shader);
+    if (tess_evaluation_shader != nullptr) {
         glAttachShader(program->gl_program, tess_evaluation_shader->gl_shader);
     }
 

@@ -16,11 +16,17 @@
 
 namespace gobot {
 
-class EditorInspectorSection : public ImGuiNode {
+class GOBOT_EXPORT EditorInspectorSection : public ImGuiNode {
     GOBCLASS(EditorInspectorSection, ImGuiNode)
 
 public:
     explicit EditorInspectorSection(Type type);
+
+    [[nodiscard]] Type GetSectionType() const { return type_; }
+
+    void SetFilteredVisible(bool visible) { filtered_visible_ = visible; }
+
+    [[nodiscard]] bool IsFilteredVisible() const { return filtered_visible_; }
 
 protected:
     bool Begin() override;
@@ -29,6 +35,7 @@ protected:
 
 private:
     Type type_;
+    bool filtered_visible_{true};
 };
 
 class EditorInspectorPlugin : public RefCounted {
@@ -58,7 +65,7 @@ public:
 
 class PropertyDataModel;
 
-class EditorInspector : public ImGuiNode {
+class GOBOT_EXPORT EditorInspector : public ImGuiNode {
     GOBCLASS(EditorInspector, ImGuiNode)
 public:
     EditorInspector(Variant& variant);
@@ -68,6 +75,14 @@ public:
     void PrintAllProperties();
 
     void InitializeEditors();
+
+    void SetPropertyFilter(const std::string& filter_text);
+
+    [[nodiscard]] const std::string& GetPropertyFilter() const { return property_filter_; }
+
+    [[nodiscard]] std::vector<std::string> GetVisiblePropertyNames() const;
+
+    [[nodiscard]] std::vector<std::string> GetVisibleSectionNames() const;
 
     static void AddInspectorPlugin(const Ref<EditorInspectorPlugin> &plugin);
 
@@ -99,6 +114,7 @@ private:
     // base class --> derived class
     std::vector<Type> inheritance_chain_{};
     std::map<Type, std::vector<Property>> properties_map_{};
+    std::string property_filter_;
 };
 
 

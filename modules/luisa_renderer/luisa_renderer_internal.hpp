@@ -100,8 +100,9 @@ class GobotBinaryIO;
 SceneRendererCapabilities MakeCapabilities();
 void SetError(char* destination, std::size_t size, const std::string& message);
 std::string CudaError(CUresult result, const char* operation);
-Device CreateCudaDevice(Context& context, const BinaryIO* binary_io);
+Device CreateCudaDevice(Context& context, const BinaryIO* binary_io, std::size_t* out_device_index = nullptr);
 float4x4 ToLuisaMatrix(const Matrix4& matrix);
+float3x3 ToLuisaMatrix3(const Matrix3& matrix);
 std::array<float, 16> ToFloatMatrix(const Matrix4& matrix);
 float3 ToFloat3(const Vector3& value);
 float4 ToFloat4(const Color& value);
@@ -289,6 +290,7 @@ private:
                                  Buffer<GpuLight>,
                                  uint,
                                  uint,
+                                 float3x3,
                                  float3,
                                  float3,
                                  float,
@@ -321,6 +323,7 @@ private:
                                    Buffer<uint>,
                                    uint,
                                    uint,
+                                   float3x3,
                                    uint,
                                    uint,
                                    float3,
@@ -362,6 +365,7 @@ private:
     std::string runtime_directory_;
     std::unique_ptr<Context> context_;
     std::unique_ptr<GobotBinaryIO> binary_io_;
+    std::size_t cuda_device_index_ = 0;
     std::unique_ptr<Device> device_;
     std::unique_ptr<Stream> stream_;
     TraceShader trace_shader_;

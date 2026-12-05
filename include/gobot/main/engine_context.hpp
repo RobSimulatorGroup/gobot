@@ -46,6 +46,10 @@ public:
                       const std::string& scene_path = "");
     Node* GetSceneRoot() const;
     const std::string& GetScenePath() const;
+    void SetScenePath(const std::string& scene_path);
+    bool SyncMovedScenePath(const std::string& from_path,
+                            const std::string& to_path,
+                            bool is_directory);
     std::uint64_t GetSceneEpoch() const;
     bool HasScene() const;
     void ClearScene();
