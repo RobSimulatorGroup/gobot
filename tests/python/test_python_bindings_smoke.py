@@ -751,16 +751,29 @@ def assert_stubs_match_runtime():
         mod = importlib.import_module(mod_name)
 
         tree = ast.parse(stub.read_text(encoding="utf-8"), filename=str(stub))
+        literal_all = set()
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                if any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets):
+                    if isinstance(node.value, (ast.List, ast.Tuple)):
+                        for elt in node.value.elts:
+                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                literal_all.add(elt.value)
+
         top_names = set()
         stub_classes = {}
         stub_funcs = {}
         for node in tree.body:
             if isinstance(node, ast.ImportFrom):
                 for alias in node.names:
-                    top_names.add(alias.asname or alias.name)
+                    bound = alias.asname or alias.name
+                    if alias.asname == alias.name or bound in literal_all:
+                        top_names.add(bound)
             elif isinstance(node, ast.Import):
                 for alias in node.names:
-                    top_names.add(alias.asname or alias.name.split(".")[0])
+                    bound = alias.asname or alias.name.split(".")[0]
+                    if alias.asname == alias.name or bound in literal_all:
+                        top_names.add(bound)
             elif isinstance(node, ast.ClassDef):
                 top_names.add(node.name)
                 members = set()

@@ -319,6 +319,107 @@ class Script(gobot.NodeScript):
     EXPECT_FALSE(PythonScriptRunner::HasSceneScriptInstance(root));
 }
 
+TEST_F(PythonScriptRunnerFixture, ReentrantAttachDuringOldInstanceDestructionIsNotOverwritten) {
+    auto old_script = MakeInlineScript("res://reentrant_dtor_old.py", R"PY(
+import gobot
+
+class Script(gobot.NodeScript):
+    def __del__(self):
+        print("replace-during-old-dtor")
+)PY");
+
+    auto outer_script = MakeInlineScript("res://reentrant_dtor_outer.py", R"PY(
+import gobot
+
+print("outer-script-body-ran")
+
+class Script(gobot.NodeScript):
+    def _process(self, delta):
+        del delta
+        print("outer-script-ran", end="")
+)PY");
+
+    auto inner_script = MakeInlineScript("res://reentrant_dtor_inner.py", R"PY(
+import gobot
+
+class Script(gobot.NodeScript):
+    def _process(self, delta):
+        del delta
+        print("inner-script-ran", end="")
+)PY");
+
+    ASSERT_TRUE(PythonScriptRunner::AttachSceneScript(root, old_script).ok);
+
+    bool replaced = false;
+    const auto attach_outer = PythonScriptRunner::AttachSceneScript(
+            root,
+            outer_script,
+            [&](const std::string& message, bool is_error) {
+                if (!is_error && !replaced &&
+                    message.find("replace-during-old-dtor") != std::string::npos) {
+                    replaced = true;
+                    const auto attach_inner =
+                            PythonScriptRunner::AttachSceneScript(root, inner_script);
+                    EXPECT_TRUE(attach_inner.ok) << attach_inner.error;
+                }
+            });
+
+    ASSERT_TRUE(replaced);
+    EXPECT_TRUE(attach_outer.ok) << attach_outer.error;
+    EXPECT_EQ(attach_outer.output.find("outer-script-body-ran"), std::string::npos)
+            << attach_outer.output;
+    ASSERT_TRUE(PythonScriptRunner::HasSceneScriptInstance(root));
+
+    const auto process_result =
+            PythonScriptRunner::NotifySceneScript(root, NotificationType::Process, 0.016);
+    EXPECT_TRUE(process_result.ok) << process_result.error;
+    EXPECT_NE(process_result.output.find("inner-script-ran"), std::string::npos)
+            << process_result.output;
+    EXPECT_EQ(process_result.output.find("outer-script-ran"), std::string::npos)
+            << process_result.output;
+}
+
+TEST_F(PythonScriptRunnerFixture, ReentrantDetachDuringOldInstanceDestructionPreventsStaleAttach) {
+    auto old_script = MakeInlineScript("res://reentrant_dtor_detach_old.py", R"PY(
+import gobot
+
+class Script(gobot.NodeScript):
+    def __del__(self):
+        print("detach-during-old-dtor")
+)PY");
+
+    auto outer_script = MakeInlineScript("res://reentrant_dtor_detach_outer.py", R"PY(
+import gobot
+
+print("outer-detach-body-ran")
+
+class Script(gobot.NodeScript):
+    def _process(self, delta):
+        del delta
+        print("stale-outer-ran", end="")
+)PY");
+
+    ASSERT_TRUE(PythonScriptRunner::AttachSceneScript(root, old_script).ok);
+
+    bool detached = false;
+    const auto attach_outer = PythonScriptRunner::AttachSceneScript(
+            root,
+            outer_script,
+            [&](const std::string& message, bool is_error) {
+                if (!is_error && !detached &&
+                    message.find("detach-during-old-dtor") != std::string::npos) {
+                    detached = true;
+                    PythonScriptRunner::DetachSceneScript(root);
+                }
+            });
+
+    ASSERT_TRUE(detached);
+    EXPECT_TRUE(attach_outer.ok) << attach_outer.error;
+    EXPECT_EQ(attach_outer.output.find("outer-detach-body-ran"), std::string::npos)
+            << attach_outer.output;
+    EXPECT_FALSE(PythonScriptRunner::HasSceneScriptInstance(root));
+}
+
 TEST_F(PythonScriptRunnerFixture, ConcurrentHasSceneScriptInstanceWithoutOuterGil) {
     auto script = MakeInlineScript("res://concurrent_script.py", R"PY(
 import gobot

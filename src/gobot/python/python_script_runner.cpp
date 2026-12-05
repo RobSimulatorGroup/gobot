@@ -664,13 +664,25 @@ PythonExecutionResult PythonScriptRunner::AttachSceneScript(Node* node,
                 script->GetPath().empty() ? "<gobot-node-script>" : script->GetPath(),
                 output_callback);
         try {
-            DetachSceneScript(node_id);
             ScopedSceneScriptAttachToken attach_token(node_id);
             ScopedSceneScriptExecution scoped_execution;
-            py::object instance = CreateNodeScriptInstance(node, script);
+            {
+                // Extract the previous instance before releasing it so any reentrant
+                // AttachSceneScript/DetachSceneScript from __del__ observes a valid map
+                // and invalidates attach_token.
+                py::object previous_instance;
+                auto& instances = SceneScriptInstances();
+                if (auto iter = instances.find(node_id); iter != instances.end()) {
+                    previous_instance = std::move(iter->second.instance);
+                    instances.erase(iter);
+                }
+            }
             if (attach_token.IsCurrent()) {
-                SceneScriptInstances()[node_id] =
-                        SceneScriptInstance{std::move(instance), script->GetPath(), false};
+                py::object instance = CreateNodeScriptInstance(node, script);
+                if (attach_token.IsCurrent()) {
+                    SceneScriptInstances()[node_id] =
+                            SceneScriptInstance{std::move(instance), script->GetPath(), false};
+                }
             }
             output_capture.Close();
             result.output = output_capture.GetOutput();
@@ -711,7 +723,12 @@ void PythonScriptRunner::DetachSceneScript(ObjectID node_id) {
     }
     py::gil_scoped_acquire gil;
     ActiveSceneScriptAttachTokens().erase(node_id);
-    SceneScriptInstances().erase(node_id);
+    py::object previous_instance;
+    auto& instances = SceneScriptInstances();
+    if (auto iter = instances.find(node_id); iter != instances.end()) {
+        previous_instance = std::move(iter->second.instance);
+        instances.erase(iter);
+    }
 }
 
 PythonExecutionResult PythonScriptRunner::NotifySceneScript(Node* node,
@@ -834,6 +851,7 @@ void PythonScriptRunner::Shutdown() {
             // Workers must finish Python callbacks and release their SDKs while
             // the interpreter is still running, before Python starts finalizing.
             ShutdownSimulationWorkers();
+            ActiveSceneScriptAttachTokens().clear();
             SceneScriptInstances().clear();
             ScriptGlobals().clear();
             SetActiveAppContext(nullptr);
