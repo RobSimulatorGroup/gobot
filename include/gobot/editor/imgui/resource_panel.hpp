@@ -11,6 +11,8 @@
 #include "gobot/scene/imgui_window.hpp"
 #include "gobot_export.h"
 
+#include <string_view>
+
 class ImGuiTextFilter;
 namespace ImGui {
 class FileBrowser;
@@ -45,6 +47,10 @@ public:
     ~ResourcePanel() override;
 
     bool MoveFile(const std::string& file_path, const std::string& move_path);
+    static bool DirectoryOrDescendantMatchesFilter(const DirectoryInformation* dir_info,
+                                                   std::string_view filter_query);
+    [[nodiscard]] std::string GetSelectedResourceLocalPath() const;
+    [[nodiscard]] DirectoryInformation* GetBaseProjectDirectory() const { return base_project_dir_; }
     void OnImGuiContent() override;
 
     void ChangeDirectory(DirectoryInformation* directory);
@@ -141,6 +147,8 @@ private:
     DirectoryInformation* current_dir_{nullptr};
     DirectoryInformation* selected_resource_{nullptr};
     std::string pending_scroll_resource_path_;
+    std::string pending_move_source_path_;
+    std::string pending_move_target_dir_;
     DirectoryInformation* base_project_dir_{nullptr};
 
     DirectoryInformation* next_directory_{nullptr};

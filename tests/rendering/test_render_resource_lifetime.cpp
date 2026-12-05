@@ -114,6 +114,12 @@ TEST(RenderResourceLifetime, opengl_reuses_uploads_and_reclaims_inactive_resourc
     for (int frame = 0; frame < 4; ++frame) {
         ASSERT_NE(capture(), nullptr);
     }
+    const auto retained_short = renderer->GetSceneRendererStats().resources;
+    EXPECT_EQ(retained_short.mesh_entries, 1);
+    EXPECT_EQ(retained_short.texture_entries, 1);
+    for (int frame = 0; frame < 120; ++frame) {
+        ASSERT_NE(capture(), nullptr);
+    }
     const auto cleared = renderer->GetSceneRendererStats().resources;
     EXPECT_EQ(cleared.mesh_entries, 0);
     EXPECT_EQ(cleared.texture_entries, 0);

@@ -28,6 +28,10 @@ public:
 
     bool LoadScript(const std::string& path);
 
+    bool SyncMovedScriptPath(const std::string& from_path,
+                             const std::string& to_path,
+                             bool is_directory);
+
     [[nodiscard]] bool IsScriptDirty() const { return script_dirty_; }
 
     [[nodiscard]] bool IsScriptExternallyModified() const { return script_externally_modified_; }

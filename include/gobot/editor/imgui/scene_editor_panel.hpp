@@ -8,6 +8,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "gobot/scene/imgui_window.hpp"
@@ -25,6 +26,8 @@ public:
     void OnImGuiContent() override;
 
     bool DrawNode(Node* node);
+
+    static bool NodeOrDescendantMatchesFilter(const Node* node, std::string_view filter_query);
 
 private:
     Node* GetAddChildTarget(Node* scene_root) const;

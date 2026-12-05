@@ -248,11 +248,27 @@ std::size_t CurrentOpenGLCudaDeviceIndex() {
     return static_cast<std::size_t>(devices.front());
 }
 
-Device CreateCudaDevice(Context& context, const BinaryIO* binary_io) {
+Device CreateCudaDevice(Context& context, const BinaryIO* binary_io, std::size_t* out_device_index) {
     DeviceConfig config;
     config.binary_io = binary_io;
     config.device_index = CurrentOpenGLCudaDeviceIndex();
+    if (out_device_index != nullptr) {
+        *out_device_index = config.device_index;
+    }
     return context.create_device("cuda", &config);
+}
+
+float3x3 ToLuisaMatrix3(const gobot::Matrix3& matrix) {
+    return make_float3x3(
+            make_float3(static_cast<float>(matrix(0, 0)),
+                        static_cast<float>(matrix(1, 0)),
+                        static_cast<float>(matrix(2, 0))),
+            make_float3(static_cast<float>(matrix(0, 1)),
+                        static_cast<float>(matrix(1, 1)),
+                        static_cast<float>(matrix(2, 1))),
+            make_float3(static_cast<float>(matrix(0, 2)),
+                        static_cast<float>(matrix(1, 2)),
+                        static_cast<float>(matrix(2, 2))));
 }
 
 float4x4 ToLuisaMatrix(const gobot::Matrix4& matrix) {
@@ -400,7 +416,8 @@ LuisaRenderer::LuisaRenderer(const std::string& module_directory)
                   (std::filesystem::path(runtime_directory_) / "gobot_luisa_runtime").string(),
                   module_directory)),
           binary_io_(std::make_unique<GobotBinaryIO>(runtime_directory_)),
-          device_(std::make_unique<Device>(CreateCudaDevice(*context_, binary_io_.get()))),
+          device_(std::make_unique<Device>(
+                  CreateCudaDevice(*context_, binary_io_.get(), &cuda_device_index_))),
           stream_(std::make_unique<Stream>(device_->create_stream(StreamTag::COMPUTE))) {
     const CUcontext cuda_context = NativeContext();
     interop_.SetContext(cuda_context);
@@ -518,6 +535,7 @@ gobot::LuisaRendererResult LuisaRenderer::Render(
                                       lights_,
                                       static_cast<uint>(active_light_count_),
                                       environment_texture_slot_,
+                                      ToLuisaMatrix3(snapshot.environment.environment_rotation),
                                       make_float3(snapshot.environment.sky_color.red(),
                                                   snapshot.environment.sky_color.green(),
                                                   snapshot.environment.sky_color.blue()),

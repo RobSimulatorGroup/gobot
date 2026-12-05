@@ -323,6 +323,24 @@ if(GOB_BUILD_MUJOCO)
             endforeach()
         endforeach()
 
+        # If Python3_EXECUTABLE is configured (e.g. hosted CI with setup-python
+        # outside a virtualenv), also probe its installed mujoco wheel so Gobot
+        # links against the exact same libmujoco SONAME/ABI as Python's mujoco.
+        if(DEFINED Python3_EXECUTABLE AND EXISTS "${Python3_EXECUTABLE}")
+            execute_process(
+                COMMAND "${Python3_EXECUTABLE}" -c
+                    "import importlib.util, os; spec = importlib.util.find_spec('mujoco'); locs = list(spec.submodule_search_locations or ()) if spec else []; print(os.path.realpath(locs[0]) if locs else '')"
+                RESULT_VARIABLE GOBOT_MUJOCO_PY_RESULT
+                OUTPUT_VARIABLE GOBOT_MUJOCO_PY_DIR
+                ERROR_QUIET
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+            )
+            if(GOBOT_MUJOCO_PY_RESULT EQUAL 0 AND GOBOT_MUJOCO_PY_DIR
+               AND EXISTS "${GOBOT_MUJOCO_PY_DIR}/include/mujoco/mujoco.h")
+                list(APPEND GOBOT_MUJOCO_SEARCH_ROOTS "${GOBOT_MUJOCO_PY_DIR}")
+            endif()
+        endif()
+
         # PEP 517 installs build requirements into an isolated site-packages
         # directory and places that directory in CMAKE_PREFIX_PATH. Keep this
         # after virtualenv discovery so editable builds use stable include and

@@ -959,7 +959,7 @@ private:
                 static_cast<int>(joint.joint_type) <
                         static_cast<int>(JointType::Fixed) ||
                 static_cast<int>(joint.joint_type) >
-                        static_cast<int>(JointType::Planar) ||
+                        static_cast<int>(JointType::Ball) ||
                 static_cast<int>(joint.drive_mode) <
                         static_cast<int>(JointDriveMode::Passive) ||
                 static_cast<int>(joint.drive_mode) >

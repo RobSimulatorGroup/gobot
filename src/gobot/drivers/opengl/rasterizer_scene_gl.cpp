@@ -840,20 +840,26 @@ void GLRasterizerScene::RenderDepthPrepass(const RenderTarget& target,
                                            const RenderSceneSnapshot& scene,
                                            const RenderViewSnapshot& view,
                                            const RenderDrawLists& draw_lists) {
+    (void)scene;
+    if (!EnsureShadowProgram()) {
+        return;
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
     glViewport(0, 0, target.size.x(), target.size.y());
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
     glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+    glFrontFace(GL_CCW);
     glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
     glClear(GL_DEPTH_BUFFER_BIT);
-    glUseProgram(default_program_);
-    UploadFrameUniforms(scene, view);
+    glUseProgram(shadow_pass_.program);
+    UploadMatrix4(shadow_pass_.light_view_projection, view.camera.view_projection);
     for (const PreparedRenderItem& prepared : draw_lists.opaque) {
-        DrawVisualItem(*prepared.item);
+        DrawShadowItem(*prepared.item, false);
     }
     for (const PreparedRenderItem& prepared : draw_lists.alpha_masked) {
-        DrawVisualItem(*prepared.item);
+        DrawShadowItem(*prepared.item, true);
     }
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDisable(GL_BLEND);
@@ -1002,7 +1008,7 @@ void GLRasterizerScene::UploadFrameUniforms(const RenderSceneSnapshot& scene,
                   environment.environment_rotation);
     glUniform1f(default_uniforms_.environment_intensity,
                 static_cast<float>(environment.environment_intensity));
-    const GLuint environment_texture = GetOrCreateTexture(environment.environment_texture);
+    const GLuint environment_texture = GetOrCreateTexture(environment.environment_texture, false);
     glBindTextureUnit(5, environment_texture);
     glUniform1i(default_uniforms_.has_environment_texture, environment_texture != 0);
 
@@ -1143,7 +1149,8 @@ GLRasterizerScene::MeshCacheEntry* GLRasterizerScene::GetOrCreateMesh(const Visu
     return &entry;
 }
 
-GLuint GLRasterizerScene::GetOrCreateTexture(const RenderTextureSnapshot& texture) {
+GLuint GLRasterizerScene::GetOrCreateTexture(const RenderTextureSnapshot& texture,
+                                             bool generate_mipmaps) {
     if (!texture.IsValid()) {
         return 0;
     }
@@ -1151,15 +1158,20 @@ GLuint GLRasterizerScene::GetOrCreateTexture(const RenderTextureSnapshot& textur
     auto [it, inserted] = texture_cache_.try_emplace(key);
     TextureCacheEntry& entry = it->second;
     entry.last_used_frame = frame_index_;
+    const ImageStorageData& image = *texture.image.storage;
+    const int max_dim = std::max(image.width, image.height);
+    const GLsizei desired_levels = (generate_mipmaps && max_dim > 1)
+                                           ? static_cast<GLsizei>(std::floor(std::log2(max_dim))) + 1
+                                           : 1;
     const bool image_changed = inserted || entry.image_id != texture.image.image_id ||
                                entry.image_revision != texture.image.revision;
-    if (!image_changed && entry.texture_revision == texture.revision) {
+    if (!image_changed && entry.texture_revision == texture.revision &&
+        entry.mipmap_levels == desired_levels) {
         return entry.texture;
     }
 
     const auto upload_start = std::chrono::steady_clock::now();
 
-    const ImageStorageData& image = *texture.image.storage;
     GLenum internal_format = 0;
     GLenum pixel_format = 0;
     GLenum pixel_type = 0;
@@ -1173,35 +1185,41 @@ GLuint GLRasterizerScene::GetOrCreateTexture(const RenderTextureSnapshot& textur
         return 0;
     }
 
-    if (inserted || entry.width != image.width || entry.height != image.height ||
-        entry.internal_format != internal_format) {
+    const bool storage_recreated = inserted || entry.width != image.width || entry.height != image.height ||
+                                   entry.internal_format != internal_format ||
+                                   entry.mipmap_levels != desired_levels;
+    if (storage_recreated) {
         if (entry.texture != 0) {
             glDeleteTextures(1, &entry.texture);
         }
         glCreateTextures(GL_TEXTURE_2D, 1, &entry.texture);
-        glTextureStorage2D(entry.texture, 1, internal_format, image.width, image.height);
+        glTextureStorage2D(entry.texture, desired_levels, internal_format, image.width, image.height);
     }
-    if (image_changed) {
-    GLint old_unpack_alignment = 0;
-    glGetIntegerv(GL_UNPACK_ALIGNMENT, &old_unpack_alignment);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTextureSubImage2D(entry.texture,
-                        0,
-                        0,
-                        0,
-                        image.width,
-                        image.height,
-                        pixel_format,
-                        pixel_type,
-                        image.data.data());
-    glPixelStorei(GL_UNPACK_ALIGNMENT, old_unpack_alignment);
+    if (image_changed || storage_recreated) {
+        GLint old_unpack_alignment = 0;
+        glGetIntegerv(GL_UNPACK_ALIGNMENT, &old_unpack_alignment);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTextureSubImage2D(entry.texture,
+                            0,
+                            0,
+                            0,
+                            image.width,
+                            image.height,
+                            pixel_format,
+                            pixel_type,
+                            image.data.data());
+        glPixelStorei(GL_UNPACK_ALIGNMENT, old_unpack_alignment);
+        if (desired_levels > 1) {
+            glGenerateTextureMipmap(entry.texture);
+        }
         entry.resident_bytes = Image::GetImageDataSize(image.width, image.height, image.format, false);
         resource_stats_.uploaded_bytes += entry.resident_bytes;
         ++resource_stats_.image_uploads;
     }
-    glTextureParameteri(entry.texture,
-                        GL_TEXTURE_MIN_FILTER,
-                        texture.min_filter == TextureFilter::Nearest ? GL_NEAREST : GL_LINEAR);
+    const GLint min_filter = texture.min_filter == TextureFilter::Nearest
+                                     ? (desired_levels > 1 ? GL_NEAREST_MIPMAP_NEAREST : GL_NEAREST)
+                                     : (desired_levels > 1 ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+    glTextureParameteri(entry.texture, GL_TEXTURE_MIN_FILTER, min_filter);
     glTextureParameteri(entry.texture,
                         GL_TEXTURE_MAG_FILTER,
                         texture.mag_filter == TextureFilter::Nearest ? GL_NEAREST : GL_LINEAR);
@@ -1212,6 +1230,7 @@ GLuint GLRasterizerScene::GetOrCreateTexture(const RenderTextureSnapshot& textur
     entry.texture_revision = texture.revision;
     entry.width = image.width;
     entry.height = image.height;
+    entry.mipmap_levels = desired_levels;
     entry.internal_format = internal_format;
     resource_stats_.upload_ms += std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - upload_start).count();
@@ -1292,7 +1311,7 @@ bool GLRasterizerScene::DrawVisualItem(const VisualMeshRenderItem& item) {
 }
 
 void GLRasterizerScene::PruneCaches() {
-    constexpr std::uint64_t keep_frames = 2;
+    constexpr std::uint64_t keep_frames = kCacheKeepFrames;
     for (auto it = mesh_cache_.begin(); it != mesh_cache_.end();) {
         if (it->second.last_used_frame + keep_frames < frame_index_) {
             DestroyMeshEntry(it->second);

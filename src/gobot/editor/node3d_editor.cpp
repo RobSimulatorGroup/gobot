@@ -8,6 +8,7 @@
 
 #include "gobot/editor/node3d_editor.hpp"
 #include "gobot/editor/editor.hpp"
+#include "gobot/editor/editor_viewport_renderer.hpp"
 #include "gobot/editor/ik_ghost_session.hpp"
 #include "gobot/editor/imgui/scene_view_3d_panel.hpp"
 #include "gobot/error_macros.hpp"
@@ -175,7 +176,29 @@ void Node3DEditor::FocusNode(const Node3D* node) {
         return;
     }
 
-    const Vector3 at = node->GetGlobalPosition();
+    Vector3 at = node->GetGlobalPosition();
+    float target_distance = std::max(distance_, 0.5f);
+
+    Vector3 world_min = Vector3::Zero();
+    Vector3 world_max = Vector3::Zero();
+    if (EditorViewportRenderer::ComputeNodeWorldBounds(node, &world_min, &world_max)) {
+        at = (world_min + world_max) * 0.5;
+        const RealType radius = (world_max - world_min).norm() * 0.5;
+        if (std::isfinite(radius) && radius > CMP_EPSILON) {
+            constexpr RealType kDegToRad = Math_PI / 180.0;
+            constexpr RealType kPadding = 1.15;
+            const RealType fovy_deg = std::clamp(camera3d_->GetFovy(), static_cast<RealType>(1.0), static_cast<RealType>(175.0));
+            const RealType half_vfov = fovy_deg * kDegToRad * 0.5;
+            const RealType aspect = std::max(camera3d_->GetAspect(), static_cast<RealType>(0.05));
+            const RealType half_hfov = std::atan(std::tan(half_vfov) * aspect);
+            const RealType limiting_half_fov = std::min(half_vfov, half_hfov);
+            const RealType sin_half_fov = std::max(std::sin(limiting_half_fov), static_cast<RealType>(1e-3));
+            const RealType fit_distance = (radius / sin_half_fov) * kPadding;
+            const RealType near_guard = radius + camera3d_->GetNear() * 2.0;
+            target_distance = static_cast<float>(std::max({static_cast<RealType>(0.25), fit_distance, near_guard}));
+        }
+    }
+
     if (!IsFiniteVector(at)) {
         return;
     }
@@ -194,7 +217,7 @@ void Node3DEditor::FocusNode(const Node3D* node) {
         up.normalize();
     }
 
-    const Vector3 eye = at - direction * std::max(distance_, 0.5f);
+    const Vector3 eye = at - direction * target_distance;
     SetCameraOrbit(eye, at, up);
 }
 
@@ -476,9 +499,13 @@ void Node3DEditor::OnImGuizmo() {
             snap[2] = 0.1f;
         }
 
+        const ImGuizmo::MODE active_mode =
+                (imguizmo_operation_ == ImGuizmo::SCALE || gizmo_mode_ == GizmoMode::Local)
+                        ? ImGuizmo::LOCAL
+                        : ImGuizmo::WORLD;
         bool changed = ImGuizmo::Manipulate(view.data(), projection.data(),
                                             static_cast<ImGuizmo::OPERATION>(imguizmo_operation_),
-                                            ImGuizmo::LOCAL, object_matrix, nullptr,
+                                            active_mode, object_matrix, nullptr,
                                             snap_guizmo_ ? snap : nullptr);
 
         if (changed && !gizmo_drag_tx_.IsGestureCancelled()) {

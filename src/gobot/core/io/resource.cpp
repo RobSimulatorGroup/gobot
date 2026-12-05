@@ -358,6 +358,59 @@ Ref<Resource> ResourceCache::GetRef(const std::string &path) {
     return Ref<Resource>(it->second);
 }
 
+void ResourceCache::RemapPathPrefix(const std::string& from_path, const std::string& to_path) {
+    if (from_path.empty() || to_path.empty() || from_path == to_path) {
+        return;
+    }
+
+    auto trim_trailing_slash = [](std::string value) {
+        while (value.size() > 1 && value.back() == '/' && value != "res://") {
+            value.pop_back();
+        }
+        return value;
+    };
+
+    const std::string from_key = trim_trailing_slash(ResolveKey(from_path));
+    const std::string to_base = trim_trailing_slash(to_path);
+    if (from_key.empty()) {
+        return;
+    }
+
+    std::vector<std::pair<Ref<Resource>, std::string>> updates;
+    {
+        std::lock_guard lock(s_lock);
+        for (auto it = s_resources.begin(); it != s_resources.end();) {
+            Resource* resource = it->second;
+            if (resource == nullptr || resource->GetReferenceCount() == 0) {
+                if (resource != nullptr) {
+                    resource->path_cache_registered_ = false;
+                }
+                it = s_resources.erase(it);
+                continue;
+            }
+            const std::string& key = it->first;
+            if (key == from_key) {
+                updates.emplace_back(Ref<Resource>(resource), to_base);
+            } else if (key.size() > from_key.size() + 1 &&
+                       key.compare(0, from_key.size(), from_key) == 0 &&
+                       key[from_key.size()] == ':' && key[from_key.size() + 1] == ':') {
+                updates.emplace_back(Ref<Resource>(resource), to_base + key.substr(from_key.size()));
+            } else if (key.size() > from_key.size() &&
+                       key.compare(0, from_key.size(), from_key) == 0 &&
+                       key[from_key.size()] == '/') {
+                updates.emplace_back(Ref<Resource>(resource), to_base + key.substr(from_key.size()));
+            }
+            ++it;
+        }
+    }
+
+    for (auto& [resource, new_path] : updates) {
+        if (resource.IsValid()) {
+            resource->SetPath(new_path, true);
+        }
+    }
+}
+
 void ResourceCache::Clear() {
     if (!s_resources.empty()) {
         LOG_ERROR("Resources still in use at exit");

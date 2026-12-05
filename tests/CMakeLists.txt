@@ -149,6 +149,23 @@ gtest_discover_tests(test_node3d_editor_camera
         EXTRA_ARGS --gtest_color=yes
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 set_target_properties(test_node3d_editor_camera PROPERTIES FOLDER tests)
+add_executable(test_editor_interactions
+        editor/test_editor_interactions.cpp)
+target_compile_options(test_editor_interactions PUBLIC "${GOBOT_COMPILE_OPTIONS}")
+target_include_directories(test_editor_interactions PRIVATE
+        ${PROJECT_SOURCE_DIR}/3rdparty/ImGuiColorTextEdit
+        ${PROJECT_SOURCE_DIR}/3rdparty/imgui
+        ${PROJECT_SOURCE_DIR}/3rdparty/imgui_extension)
+target_link_libraries(test_editor_interactions gtest gmock gobot_editor_runtime imgui)
+if (MSVC)
+    target_link_libraries(test_editor_interactions -Wl,--whole-archive gobot_test_support)
+else ()
+    target_link_libraries(test_editor_interactions -Wl,--no-as-needed gobot_test_support)
+endif ()
+gtest_discover_tests(test_editor_interactions
+        EXTRA_ARGS --gtest_color=yes
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+set_target_properties(test_editor_interactions PROPERTIES FOLDER tests)
 add_executable(test_ik_ghost_preview
         editor/test_ik_ghost_preview.cpp)
 target_compile_options(test_ik_ghost_preview PUBLIC "${GOBOT_COMPILE_OPTIONS}")

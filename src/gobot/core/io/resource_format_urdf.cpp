@@ -108,13 +108,35 @@ std::string ReadTextFile(const std::string& path) {
     return contents.str();
 }
 
+std::string StripXmlComments(const std::string& xml) {
+    std::string stripped;
+    stripped.reserve(xml.size());
+    std::size_t pos = 0;
+    while (pos < xml.size()) {
+        const std::size_t comment_start = xml.find("<!--", pos);
+        if (comment_start == std::string::npos) {
+            stripped.append(xml, pos, xml.size() - pos);
+            break;
+        }
+        stripped.append(xml, pos, comment_start - pos);
+        const std::size_t comment_end = xml.find("-->", comment_start + 4);
+        if (comment_end == std::string::npos) {
+            break;
+        }
+        pos = comment_end + 3;
+    }
+    return stripped;
+}
+
 std::string GetAttribute(const std::string& attributes, const std::string& name) {
-    const std::regex attr_regex(name + R"(\s*=\s*["']([^"']*)["'])", std::regex::icase);
+    const std::regex attr_regex(
+            R"regex((?:^|[\s]))regex" + name + R"regex(\s*=\s*(?:"([^"]*)"|'([^']*)'))regex",
+            std::regex::icase);
     std::smatch match;
     if (!std::regex_search(attributes, match, attr_regex)) {
         return {};
     }
-    return match[1].str();
+    return match[1].matched ? match[1].str() : match[2].str();
 }
 
 RealType ParseReal(const std::string& value, RealType fallback = 0.0) {
@@ -174,7 +196,8 @@ bool HasTag(const std::string& body, const std::string& tag_name) {
 }
 
 bool LooksLikeURDF(const std::string& xml) {
-    return std::regex_search(xml, std::regex(R"(<\s*robot\b)", std::regex::icase));
+    const std::string stripped = StripXmlComments(xml);
+    return std::regex_search(stripped, std::regex(R"(<\s*robot\b)", std::regex::icase));
 }
 
 std::string FindTagBody(const std::string& body, const std::string& tag_name) {
@@ -202,7 +225,7 @@ std::vector<std::string> FindTagBodies(const std::string& body, const std::strin
 }
 
 std::string ReadPackageName(const std::filesystem::path& package_xml_path) {
-    const std::string package_xml = ReadTextFile(package_xml_path.string());
+    const std::string package_xml = StripXmlComments(ReadTextFile(package_xml_path.string()));
     std::smatch match;
     if (!std::regex_search(package_xml, match, std::regex(R"(<\s*name\s*>\s*([^<]+?)\s*<\s*/\s*name\s*>)",
                                                           std::regex::icase))) {
@@ -630,7 +653,7 @@ Ref<Resource> ReadRobot(const std::string& path, const std::string& original_pat
                         RobotImportMeshes& meshes, ResourceImportFiles* files) {
 
     const std::string input_path = ResolveInputPath(path);
-    const std::string xml = ReadTextFile(input_path);
+    const std::string xml = StripXmlComments(ReadTextFile(input_path));
     if (xml.empty()) {
         return {};
     }

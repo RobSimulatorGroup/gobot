@@ -261,3 +261,83 @@ TEST(TestResourceFormatMesh, preserves_multiple_surfaces_uv_tangents_and_materia
     EXPECT_TRUE(found_texture);
 #endif
 }
+
+TEST(TestResourceFormatMesh, preserves_authored_hard_normals_below_smoothing_angle_and_generates_missing_normals) {
+#ifndef GOBOT_HAS_ASSIMP
+    GTEST_SKIP() << "Assimp support is not enabled.";
+#else
+    const std::filesystem::path fixture_dir =
+            std::filesystem::temp_directory_path() / "gobot_mesh_hard_normal_test";
+    std::filesystem::remove_all(fixture_dir);
+    std::filesystem::create_directories(fixture_dir);
+
+    // Two triangles sharing an edge along X with a 45-degree dihedral angle
+    // (well below Assimp's 80-degree smoothing threshold) and explicit authored hard normals.
+    const double inv_sqrt2 = 0.7071067811865475;
+    const std::filesystem::path hard_obj = fixture_dir / "hard_45deg.obj";
+    {
+        std::ofstream file(hard_obj);
+        file << "v 0 0 0\n"
+             << "v 1 0 0\n"
+             << "v 0 1 0\n"
+             << "v 0 -0.70710678 0.70710678\n"
+             << "vn 0 0 1\n"
+             << "vn 0 0.70710678 0.70710678\n"
+             << "f 1//1 2//1 3//1\n"
+             << "f 1//2 4//2 2//2\n";
+    }
+
+    const std::filesystem::path no_normals_obj = fixture_dir / "missing_normals.obj";
+    {
+        std::ofstream file(no_normals_obj);
+        file << "v 0 0 0\n"
+             << "v 1 0 0\n"
+             << "v 0 1 0\n"
+             << "v 0 -0.70710678 0.70710678\n"
+             << "f 1 2 3\n"
+             << "f 1 4 2\n";
+    }
+
+    gobot::ProjectSettings project_settings;
+    auto render_server = std::make_unique<gobot::RenderServer>();
+    gobot::ResourceFormatLoaderMesh loader;
+
+    const auto hard_mesh = gobot::dynamic_pointer_cast<gobot::ArrayMesh>(loader.Load(
+            hard_obj.string(), hard_obj.string(), gobot::ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(hard_mesh.IsValid());
+    const gobot::MeshSurfaceList hard_surfaces = hard_mesh->GetSurfaces();
+    ASSERT_EQ(hard_surfaces.size(), 1);
+    const gobot::MeshSurfaceData& hard_surface = hard_surfaces.front();
+    ASSERT_EQ(hard_surface.normals.size(), hard_surface.vertices.size());
+    ASSERT_EQ(hard_surface.indices.size(), 6);
+
+    const gobot::Vector3 expected_n0{0.0, 0.0, 1.0};
+    const gobot::Vector3 expected_n1{0.0, inv_sqrt2, inv_sqrt2};
+    for (int i = 0; i < 3; ++i) {
+        const gobot::Vector3& n = hard_surface.normals[hard_surface.indices[i]];
+        EXPECT_NEAR(n.x(), expected_n0.x(), 1e-4);
+        EXPECT_NEAR(n.y(), expected_n0.y(), 1e-4);
+        EXPECT_NEAR(n.z(), expected_n0.z(), 1e-4);
+    }
+    for (int i = 3; i < 6; ++i) {
+        const gobot::Vector3& n = hard_surface.normals[hard_surface.indices[i]];
+        EXPECT_NEAR(n.x(), expected_n1.x(), 1e-4);
+        EXPECT_NEAR(n.y(), expected_n1.y(), 1e-4);
+        EXPECT_NEAR(n.z(), expected_n1.z(), 1e-4);
+    }
+
+    const auto gen_mesh = gobot::dynamic_pointer_cast<gobot::ArrayMesh>(loader.Load(
+            no_normals_obj.string(), no_normals_obj.string(), gobot::ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(gen_mesh.IsValid());
+    const gobot::MeshSurfaceList gen_surfaces = gen_mesh->GetSurfaces();
+    ASSERT_EQ(gen_surfaces.size(), 1);
+    const gobot::MeshSurfaceData& gen_surface = gen_surfaces.front();
+    ASSERT_EQ(gen_surface.normals.size(), gen_surface.vertices.size());
+    for (const gobot::Vector3& n : gen_surface.normals) {
+        EXPECT_TRUE(n.allFinite());
+        EXPECT_NEAR(n.norm(), 1.0, 1e-4);
+    }
+
+    std::filesystem::remove_all(fixture_dir);
+#endif
+}

@@ -605,6 +605,11 @@ bool IsFiniteSnapshot(const PhysicsSceneSnapshot& snapshot, std::string* error) 
                          joint.scene_path;
                 return false;
             }
+            if (static_cast<JointType>(joint.joint_type) == JointType::Ball) {
+                *error = "SuperDex does not support Ball joints in its first experimental release: " +
+                         joint.scene_path;
+                return false;
+            }
         }
     }
     if (!snapshot.couplings.empty()) {

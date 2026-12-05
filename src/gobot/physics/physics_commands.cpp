@@ -23,6 +23,7 @@ bool LinkHasMotionDofs(const PhysicsRobotSnapshot& robot, const PhysicsLinkSnaps
             case JointType::Prismatic:
             case JointType::Floating:
             case JointType::Planar:
+            case JointType::Ball:
                 return true;
             case JointType::Fixed:
                 break;

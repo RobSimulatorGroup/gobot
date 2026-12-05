@@ -430,7 +430,6 @@ Ref<Resource> ResourceFormatLoaderMesh::Load(const std::string& path,
     unsigned int postprocess_flags = aiProcess_Triangulate;
     if (!is_gobot_sidecar) {
         postprocess_flags |= aiProcess_JoinIdenticalVertices |
-                             aiProcess_DropNormals |
                              aiProcess_GenSmoothNormals |
                              aiProcess_CalcTangentSpace |
                              aiProcess_ImproveCacheLocality;

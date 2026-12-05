@@ -26,6 +26,10 @@ public:
 
 
     bool Begin() override {
+        if (!IsFilteredVisible()) {
+            disabled_open_ = false;
+            return false;
+        }
         const bool grid_open = ImGuiUtilities::BeginPropertyGrid(property_data_model_->GetPropertyNameStr().c_str(),
                                                                  property_data_model_->GetPropertyToolTipStr().c_str(),
                                                                  right_align_next_column_);

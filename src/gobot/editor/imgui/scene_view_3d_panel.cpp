@@ -1316,6 +1316,17 @@ void SceneView3DPanel::ToolBar(const ImVec2& screen_position)
         draw_toolbar_button("snap", ICON_MDI_MAGNET, "Toggle transform snapping", selected, true, [&]() {
             node3d_editor->SnapGuizmo() = !selected;
         });
+        const bool world_mode = node3d_editor->GetGizmoMode() == Node3DEditor::GizmoMode::World;
+        draw_toolbar_button("gizmo_space",
+                            world_mode ? ICON_MDI_AXIS : ICON_MDI_CUBE_OUTLINE,
+                            world_mode ? "Gizmo space: World (click for Local)"
+                                       : "Gizmo space: Local (click for World)",
+                            world_mode,
+                            true,
+                            [&]() {
+                                node3d_editor->SetGizmoMode(world_mode ? Node3DEditor::GizmoMode::Local
+                                                                       : Node3DEditor::GizmoMode::World);
+                            });
     }
 
     draw_separator();

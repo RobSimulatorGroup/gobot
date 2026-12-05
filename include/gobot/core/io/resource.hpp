@@ -100,6 +100,8 @@ public:
 
     static Ref<Resource> GetRef(const std::string &path);
 
+    static void RemapPathPrefix(const std::string& from_path, const std::string& to_path);
+
 private:
     friend class Resource;
     friend class ResourceLoader;

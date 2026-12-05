@@ -63,6 +63,9 @@ void InspectorPanel::RebuildInspector(Node* selected) {
 
     Variant variant(inspected_node_);
     editor_inspector_ = Object::New<EditorInspector>(variant);
+    if (filter_ != nullptr) {
+        editor_inspector_->SetPropertyFilter(filter_->InputBuf);
+    }
     AddChild(editor_inspector_);
 }
 
@@ -70,56 +73,8 @@ void InspectorPanel::OnImGuiContent() {
     RebuildInspector(Editor::GetInstance()->GetSelected());
 
     const float frame_height = ImGui::GetFrameHeight();
-    const float item_spacing = ImGui::GetStyle().ItemSpacing.x;
     const float content_right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
     const float icon_button_width = frame_height;
-
-    if (ImGui::Button(ICON_MDI_FILE_PLUS)) {
-        // TODO(wqq): new
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("New resource");
-    }
-
-    ImGui::SameLine();
-    if (ImGui::Button(ICON_MDI_ARROW_UP_BOX)) {
-        // TODO(wqq): load
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Load resource");
-    }
-
-    ImGui::SameLine();
-    if (ImGui::Button(ICON_MDI_CONTENT_SAVE)) {
-        // TODO(wqq): save
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Save resource");
-    }
-
-    auto button_size = ImGui::GetItemRectSize();
-
-    ImGui::SameLine(std::max(ImGui::GetCursorPosX() + item_spacing,
-                             ImGui::GetContentRegionMax().x - 3.0f * button_size.x - item_spacing * 2.0f));
-    if (ImGui::ArrowButton("##left", ImGuiDir_Left)) {
-
-    }
-    DrawHoverTooltip("Go to the previous inspected object");
-    ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
-
-    if (ImGui::ArrowButton("##right", ImGuiDir_Right)) {
-
-    }
-    DrawHoverTooltip("Go to the next inspected object");
-
-    ImGui::SameLine(std::max(ImGui::GetCursorPosX() + item_spacing,
-                             ImGui::GetContentRegionMax().x - icon_button_width));
-    if (ImGui::Button(ICON_MDI_HISTORY)) {
-        // TODO(wqq): select current_inspector_index_
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Inspector history");
-    }
 
     if (!editor_inspector_) {
         ImGui::TextUnformatted("No node selected");
@@ -144,10 +99,7 @@ void InspectorPanel::OnImGuiContent() {
     if (property_name) {
         ImGui::SameLine();
         auto str = property_name->GetValue().to_string();
-        const float settings_button_width = frame_height;
-        const float name_input_width = std::max(48.0f,
-                                                content_right - ImGui::GetCursorScreenPos().x -
-                                                settings_button_width - item_spacing);
+        const float name_input_width = std::max(48.0f, content_right - ImGui::GetCursorScreenPos().x);
         ImGui::SetNextItemWidth(name_input_width);
         if (runtime_node) {
             ImGui::BeginDisabled();
@@ -162,34 +114,6 @@ void InspectorPanel::OnImGuiContent() {
         DrawHoverTooltip(runtime_node
                          ? "Runtime node name. Rename is disabled while Play Mode is active."
                          : "Selected node name. Editing this renames the node in SceneTree.");
-
-        ImGui::SameLine();
-        if (ImGui::Button(ICON_MDI_COGS)) {
-            ImGui::OpenPopup("Inspector setting");
-        }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Inspector options");
-        }
-        if (ImGui::BeginPopup("Inspector setting"))
-        {
-            if (ImGui::Button("Expand All")) {
-                // TODO(wqq)
-            }
-            if (ImGui::Button("Collapse All")) {
-                // TODO(wqq)
-            }
-            ImGui::Spacing();
-            ImGui::Separator();
-            ImGui::Spacing();
-            if (ImGui::Button("Copy Properties")) {
-                // TODO(wqq)
-            }
-            if (ImGui::Button("Paste Properties")) {
-                // TODO(wqq)
-            }
-
-            ImGui::EndPopup();
-        }
     }
 
     if (runtime_node) {
@@ -199,6 +123,7 @@ void InspectorPanel::OnImGuiContent() {
 
     filter_->Draw("###PropertyFilter", ImGui::GetContentRegionAvail().x);
     DrawHoverTooltip("Filter visible properties by name");
+    editor_inspector_->SetPropertyFilter(filter_->InputBuf);
 
     if(!filter_->IsActive()) {
         ImGui::SameLine();

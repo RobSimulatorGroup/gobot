@@ -25,6 +25,8 @@ struct LuisaRendererLifetime;
 
 class GLRasterizerScene : public RendererSceneRender {
 public:
+    static constexpr std::uint64_t kCacheKeepFrames = 120;
+
     GLRasterizerScene();
 
     ~GLRasterizerScene() override;
@@ -145,6 +147,7 @@ private:
         std::uint64_t image_revision = 0;
         int width = 0;
         int height = 0;
+        GLsizei mipmap_levels = 1;
         GLenum internal_format = 0;
         std::uint64_t resident_bytes = 0;
     };
@@ -202,11 +205,13 @@ private:
 
     MeshCacheEntry* GetOrCreateMesh(const VisualMeshRenderItem& item);
 
-    GLuint GetOrCreateTexture(const RenderTextureSnapshot& texture);
+    GLuint GetOrCreateTexture(const RenderTextureSnapshot& texture, bool generate_mipmaps = true);
 
     bool DrawVisualItem(const VisualMeshRenderItem& item);
 
-    bool DrawShadowItem(const VisualMeshRenderItem& item);
+    bool DrawShadowItem(const VisualMeshRenderItem& item, bool allow_alpha_mask = true);
+
+    bool EnsureShadowProgram();
 
     bool TryLoadLuisaModule();
 

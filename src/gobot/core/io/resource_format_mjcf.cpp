@@ -786,7 +786,7 @@ JointType ToGobotJointType(int mujoco_joint_type) {
         case mjJNT_FREE:
             return JointType::Floating;
         case mjJNT_BALL:
-            return JointType::Planar;
+            return JointType::Ball;
         case mjJNT_SLIDE:
             return JointType::Prismatic;
         case mjJNT_HINGE:
@@ -1004,9 +1004,6 @@ SceneState::NodeData MakeGeomVisualNode(const mjModel* model,
     auto mesh_path_iter = mesh_paths.find(mesh_id);
     if (mesh_path_iter != mesh_paths.end()) {
         auto mesh = meshes.Get(mesh_path_iter->second);
-        if (auto array_mesh = dynamic_pointer_cast<ArrayMesh>(mesh); array_mesh.IsValid()) {
-            array_mesh->SetMaterial({});
-        }
         AddProperty(node_data, "mesh", mesh);
     }
 

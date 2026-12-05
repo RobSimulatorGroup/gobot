@@ -31,4 +31,18 @@ std::string EditorProperty::GetImGuiID(const char* suffix) const {
     return fmt::format("##{}{}", fmt::ptr(this), suffix_text);
 }
 
+std::string EditorProperty::GetPropertyName() const {
+    if (const auto* property_data_model = dynamic_cast<const PropertyDataModel*>(data_model_.get())) {
+        return property_data_model->GetPropertyName();
+    }
+    return {};
+}
+
+bool EditorProperty::Begin() {
+    if (!filtered_visible_) {
+        return false;
+    }
+    return ImGuiNode::Begin();
+}
+
 }
