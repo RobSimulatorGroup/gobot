@@ -158,11 +158,17 @@ public:
         if (!active_) {
             return;
         }
-        stderr_redirect_.attr("__exit__")(py::none(), py::none(), py::none());
-        stdout_redirect_.attr("__exit__")(py::none(), py::none(), py::none());
+        active_ = false;
+        try {
+            stderr_redirect_.attr("__exit__")(py::none(), py::none(), py::none());
+        } catch (...) {
+        }
+        try {
+            stdout_redirect_.attr("__exit__")(py::none(), py::none(), py::none());
+        } catch (...) {
+        }
         stdout_writer_->Flush();
         stderr_writer_->Flush();
-        active_ = false;
     }
 
     std::string GetOutput() const {
@@ -269,6 +275,38 @@ std::unordered_map<ObjectID, SceneScriptInstance>& SceneScriptInstances() {
     static auto* instances = new std::unordered_map<ObjectID, SceneScriptInstance>();
     return *instances;
 }
+
+std::unordered_map<ObjectID, std::uint64_t>& ActiveSceneScriptAttachTokens() {
+    static auto* tokens = new std::unordered_map<ObjectID, std::uint64_t>();
+    return *tokens;
+}
+
+class ScopedSceneScriptAttachToken {
+public:
+    explicit ScopedSceneScriptAttachToken(ObjectID node_id) : node_id_(node_id) {
+        static std::uint64_t next_token = 0;
+        token_ = ++next_token;
+        ActiveSceneScriptAttachTokens()[node_id_] = token_;
+    }
+
+    ~ScopedSceneScriptAttachToken() {
+        auto& tokens = ActiveSceneScriptAttachTokens();
+        auto iter = tokens.find(node_id_);
+        if (iter != tokens.end() && iter->second == token_) {
+            tokens.erase(iter);
+        }
+    }
+
+    bool IsCurrent() const {
+        const auto& tokens = ActiveSceneScriptAttachTokens();
+        const auto iter = tokens.find(node_id_);
+        return iter != tokens.end() && iter->second == token_;
+    }
+
+private:
+    ObjectID node_id_;
+    std::uint64_t token_{0};
+};
 
 py::dict& ScriptGlobals() {
     static auto* globals = new py::dict();
@@ -430,19 +468,53 @@ bool HasCallable(const py::object& object, const char* name) {
            py::hasattr(object.attr(name), "__call__");
 }
 
+class ScopedActiveAppContext {
+public:
+    explicit ScopedActiveAppContext(EngineContext* context)
+        : previous_(GetActiveAppContextOrNull()) {
+        SetActiveAppContext(context);
+    }
+
+    ~ScopedActiveAppContext() {
+        SetActiveAppContext(previous_);
+    }
+
+private:
+    EngineContext* previous_{nullptr};
+};
+
+std::string CombineErrorOutput(const std::string& captured_error,
+                               const std::string& exception_message) {
+    if (captured_error.empty()) {
+        return exception_message;
+    }
+    if (exception_message.empty()) {
+        return captured_error;
+    }
+    if (captured_error.back() == '\n') {
+        return captured_error + exception_message;
+    }
+    return captured_error + "\n" + exception_message;
+}
+
 PythonExecutionResult ExecuteCompiledCode(const std::string& source,
                                           EngineContext* context,
                                           const std::string& filename) {
     PythonExecutionResult result;
     ProjectSettings::Scope project_scope(context == nullptr ? nullptr : context->GetProjectSettings());
-    EngineContext* previous_context = nullptr;
 
     try {
         EnsureInterpreter();
+    } catch (const std::exception& error) {
+        result.ok = false;
+        result.error = error.what();
+        return result;
+    }
 
-        py::gil_scoped_acquire gil;
-        previous_context = GetActiveAppContextOrNull();
-        SetActiveAppContext(context);
+    py::gil_scoped_acquire gil;
+    ScopedActiveAppContext active_context_scope(context);
+
+    try {
         py::module_::import("gobot");
         AddProjectPathToSysPath(context);
 
@@ -451,16 +523,25 @@ PythonExecutionResult ExecuteCompiledCode(const std::string& source,
         globals["__file__"] = filename;
 
         ScopedPythonOutputCapture output_capture(filename);
-        {
+        try {
             py::module_ builtins = py::module_::import("builtins");
             py::object code = builtins.attr("compile")(source, filename, "exec");
             builtins.attr("exec")(code, globals);
+            output_capture.Close();
+            result.output = output_capture.GetOutput();
+            result.error = output_capture.GetError();
             result.ok = true;
+        } catch (const py::error_already_set& error) {
+            output_capture.Close();
+            result.ok = false;
+            result.output = output_capture.GetOutput();
+            result.error = CombineErrorOutput(output_capture.GetError(), error.what());
+        } catch (const std::exception& error) {
+            output_capture.Close();
+            result.ok = false;
+            result.output = output_capture.GetOutput();
+            result.error = CombineErrorOutput(output_capture.GetError(), error.what());
         }
-        output_capture.Close();
-
-        result.output = output_capture.GetOutput();
-        result.error = output_capture.GetError();
     } catch (const py::error_already_set& error) {
         result.ok = false;
         result.error = error.what();
@@ -469,7 +550,6 @@ PythonExecutionResult ExecuteCompiledCode(const std::string& source,
         result.error = error.what();
     }
 
-    SetActiveAppContext(previous_context);
     return result;
 }
 
@@ -540,9 +620,10 @@ void PythonScriptRunner::ExecuteInSceneScriptContext(
 }
 
 bool PythonScriptRunner::HasSceneScriptInstance(Node* node) {
-    if (node == nullptr) {
+    if (node == nullptr || !Py_IsInitialized()) {
         return false;
     }
+    py::gil_scoped_acquire gil;
     return SceneScriptInstances().find(node->GetInstanceId()) != SceneScriptInstances().end();
 }
 
@@ -555,7 +636,6 @@ PythonExecutionResult PythonScriptRunner::AttachSceneScript(Node* node,
                                                             const Ref<PythonScript>& script,
                                                             OutputCallback output_callback) {
     PythonExecutionResult result;
-    EngineContext* previous_context = nullptr;
 
     if (node == nullptr || !script.IsValid()) {
         result.ok = true;
@@ -564,25 +644,49 @@ PythonExecutionResult PythonScriptRunner::AttachSceneScript(Node* node,
 
     try {
         EnsureInterpreter();
-        py::gil_scoped_acquire gil;
-        previous_context = GetActiveAppContextOrNull();
-        SetActiveAppContext(SceneScriptContext());
+    } catch (const std::exception& error) {
+        result.ok = false;
+        result.error = error.what();
+        return result;
+    }
+
+    py::gil_scoped_acquire gil;
+    ScopedActiveAppContext active_context_scope(SceneScriptContext());
+    ProjectSettings::Scope project_scope(SceneScriptContext() == nullptr ? nullptr :
+                                         SceneScriptContext()->GetProjectSettings());
+
+    try {
         py::module_::import("gobot");
-        ProjectSettings::Scope project_scope(SceneScriptContext() == nullptr ? nullptr :
-                                             SceneScriptContext()->GetProjectSettings());
         AddProjectPathToSysPath(SceneScriptContext());
 
+        const ObjectID node_id = node->GetInstanceId();
         ScopedPythonOutputCapture output_capture(
                 script->GetPath().empty() ? "<gobot-node-script>" : script->GetPath(),
                 output_callback);
-        DetachSceneScript(node);
-        ScopedSceneScriptExecution scoped_execution;
-        SceneScriptInstances()[node->GetInstanceId()] =
-                SceneScriptInstance{CreateNodeScriptInstance(node, script), script->GetPath(), false};
-        output_capture.Close();
-        result.output = output_capture.GetOutput();
-        result.error = output_capture.GetError();
-        result.ok = true;
+        try {
+            DetachSceneScript(node_id);
+            ScopedSceneScriptAttachToken attach_token(node_id);
+            ScopedSceneScriptExecution scoped_execution;
+            py::object instance = CreateNodeScriptInstance(node, script);
+            if (attach_token.IsCurrent()) {
+                SceneScriptInstances()[node_id] =
+                        SceneScriptInstance{std::move(instance), script->GetPath(), false};
+            }
+            output_capture.Close();
+            result.output = output_capture.GetOutput();
+            result.error = output_capture.GetError();
+            result.ok = true;
+        } catch (const py::error_already_set& error) {
+            output_capture.Close();
+            result.ok = false;
+            result.output = output_capture.GetOutput();
+            result.error = CombineErrorOutput(output_capture.GetError(), error.what());
+        } catch (const std::exception& error) {
+            output_capture.Close();
+            result.ok = false;
+            result.output = output_capture.GetOutput();
+            result.error = CombineErrorOutput(output_capture.GetError(), error.what());
+        }
     } catch (const py::error_already_set& error) {
         result.ok = false;
         result.error = error.what();
@@ -591,7 +695,6 @@ PythonExecutionResult PythonScriptRunner::AttachSceneScript(Node* node,
         result.error = error.what();
     }
 
-    SetActiveAppContext(previous_context);
     return result;
 }
 
@@ -603,14 +706,11 @@ void PythonScriptRunner::DetachSceneScript(Node* node) {
 }
 
 void PythonScriptRunner::DetachSceneScript(ObjectID node_id) {
-    if (!node_id.IsValid()) {
-        return;
-    }
-    if (!Py_IsInitialized()) {
-        SceneScriptInstances().erase(node_id);
+    if (!node_id.IsValid() || !Py_IsInitialized()) {
         return;
     }
     py::gil_scoped_acquire gil;
+    ActiveSceneScriptAttachTokens().erase(node_id);
     SceneScriptInstances().erase(node_id);
 }
 
@@ -625,73 +725,96 @@ PythonExecutionResult PythonScriptRunner::NotifySceneScript(Node* node,
                                                             double delta_time,
                                                             OutputCallback output_callback) {
     PythonExecutionResult result;
-    EngineContext* previous_context = nullptr;
-    if (node == nullptr) {
+    if (node == nullptr || !Py_IsInitialized()) {
         result.ok = true;
         return result;
     }
 
-    auto instance_iter = SceneScriptInstances().find(node->GetInstanceId());
+    const ObjectID node_id = node->GetInstanceId();
+    py::gil_scoped_acquire gil;
+
+    auto instance_iter = SceneScriptInstances().find(node_id);
     if (instance_iter == SceneScriptInstances().end() ||
         (instance_iter->second.disabled && notification != NotificationType::ExitTree)) {
         result.ok = true;
         return result;
     }
 
-    try {
-        EnsureInterpreter();
-        py::gil_scoped_acquire gil;
-        previous_context = GetActiveAppContextOrNull();
-        SetActiveAppContext(SceneScriptContext());
-        AddProjectPathToSysPath(SceneScriptContext());
-        ProjectSettings::Scope project_scope(SceneScriptContext() == nullptr ? nullptr :
-                                             SceneScriptContext()->GetProjectSettings());
+    // Copy instance handle and metadata by value so reentrant output callbacks or
+    // script actions that detach/replace the node's script cannot invalidate references.
+    py::object instance = instance_iter->second.instance;
+    const std::string script_path = instance_iter->second.path.empty()
+            ? "<gobot-node-script>"
+            : instance_iter->second.path;
 
-        py::object& instance = instance_iter->second.instance;
-        ScopedPythonOutputCapture output_capture(instance_iter->second.path.empty()
-                                                 ? "<gobot-node-script>"
-                                                 : instance_iter->second.path,
-                                                 output_callback);
-        ScopedSceneScriptExecution scoped_execution;
-        switch (notification) {
-            case NotificationType::Ready:
-                if (HasCallable(instance, "_ready")) {
-                    instance.attr("_ready")();
-                }
-                break;
-            case NotificationType::Process:
-                if (HasCallable(instance, "_process")) {
-                    instance.attr("_process")(delta_time);
-                }
-                break;
-            case NotificationType::PhysicsProcess:
-                if (HasCallable(instance, "_physics_process")) {
-                    instance.attr("_physics_process")(delta_time);
-                }
-                break;
-            case NotificationType::ExitTree:
-                if (HasCallable(instance, "_exit_tree")) {
-                    instance.attr("_exit_tree")();
-                }
-                break;
-            default:
-                break;
+    ScopedActiveAppContext active_context_scope(SceneScriptContext());
+    ProjectSettings::Scope project_scope(SceneScriptContext() == nullptr ? nullptr :
+                                         SceneScriptContext()->GetProjectSettings());
+
+    auto disable_matching_instance = [&]() {
+        auto current_iter = SceneScriptInstances().find(node_id);
+        if (current_iter != SceneScriptInstances().end() &&
+            current_iter->second.instance.is(instance)) {
+            current_iter->second.disabled = true;
         }
-        output_capture.Close();
-        result.output = output_capture.GetOutput();
-        result.error = output_capture.GetError();
-        result.ok = true;
+    };
+
+    try {
+        AddProjectPathToSysPath(SceneScriptContext());
+        ScopedPythonOutputCapture output_capture(script_path, output_callback);
+        try {
+            ScopedSceneScriptExecution scoped_execution;
+            switch (notification) {
+                case NotificationType::Ready:
+                    if (HasCallable(instance, "_ready")) {
+                        instance.attr("_ready")();
+                    }
+                    break;
+                case NotificationType::Process:
+                    if (HasCallable(instance, "_process")) {
+                        instance.attr("_process")(delta_time);
+                    }
+                    break;
+                case NotificationType::PhysicsProcess:
+                    if (HasCallable(instance, "_physics_process")) {
+                        instance.attr("_physics_process")(delta_time);
+                    }
+                    break;
+                case NotificationType::ExitTree:
+                    if (HasCallable(instance, "_exit_tree")) {
+                        instance.attr("_exit_tree")();
+                    }
+                    break;
+                default:
+                    break;
+            }
+            output_capture.Close();
+            result.output = output_capture.GetOutput();
+            result.error = output_capture.GetError();
+            result.ok = true;
+        } catch (const py::error_already_set& error) {
+            output_capture.Close();
+            disable_matching_instance();
+            result.ok = false;
+            result.output = output_capture.GetOutput();
+            result.error = CombineErrorOutput(output_capture.GetError(), error.what());
+        } catch (const std::exception& error) {
+            output_capture.Close();
+            disable_matching_instance();
+            result.ok = false;
+            result.output = output_capture.GetOutput();
+            result.error = CombineErrorOutput(output_capture.GetError(), error.what());
+        }
     } catch (const py::error_already_set& error) {
-        instance_iter->second.disabled = true;
+        disable_matching_instance();
         result.ok = false;
         result.error = error.what();
     } catch (const std::exception& error) {
-        instance_iter->second.disabled = true;
+        disable_matching_instance();
         result.ok = false;
         result.error = error.what();
     }
 
-    SetActiveAppContext(previous_context);
     return result;
 }
 

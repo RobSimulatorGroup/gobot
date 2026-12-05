@@ -19,7 +19,8 @@ RefCounted::RefCounted()
 }
 
 RefCounted::RefCounted(const RefCounted &)
-        : rc_(0) {
+    : Object(true),
+      rc_(0) {
 }
 
 RefCounted::~RefCounted() {

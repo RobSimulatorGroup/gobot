@@ -76,7 +76,8 @@ jobs:
           uuid-dev \
           libxcb-util-dev \
           autoconf \
-          libgl-dev
+          libgl-dev \
+          xxd
 
     - uses: actions/setup-python@v5
       with:
@@ -128,7 +129,7 @@ jobs:
     - name: Install build dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libeigen3-dev libegl1-mesa-dev ninja-build python3-dev
+        sudo apt-get install -y libeigen3-dev libegl1-mesa-dev ninja-build python3-dev xxd
 
     - name: Restore OpenUSD SDK cache
       uses: actions/cache@v4

@@ -25,6 +25,12 @@ class ProviderCapabilities:
     graph_capture: bool
     masked_reset: bool
     fixed_capacity: bool
+    runtime_checkpoint: bool
+    exact_contact_wrench: bool
+    sensor_batch: bool
+    solver_substeps: bool
+    graph_capture_reason: str
+    reset_scope: str
     def __init__(
         self,
         name: str,
@@ -33,6 +39,12 @@ class ProviderCapabilities:
         graph_capture: bool,
         masked_reset: bool,
         fixed_capacity: bool,
+        runtime_checkpoint: bool = False,
+        exact_contact_wrench: bool = False,
+        sensor_batch: bool = False,
+        solver_substeps: bool = False,
+        graph_capture_reason: str = "",
+        reset_scope: str = "full",
     ) -> None: ...
 
 class ProviderPlaySession:

@@ -432,6 +432,36 @@ def test_publish_workflow_sets_runner_paths_at_step_runtime() -> None:
     )
 
 
+def test_publish_workflow_does_not_run_on_master_push() -> None:
+    workflow = (
+        backend.ROOT / ".github" / "workflows" / "python-publish.yml"
+    ).read_text(encoding="utf-8")
+    trigger_block = re.search(
+        r"^on:\n(?P<body>.*?)(?=^permissions:)",
+        workflow,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert trigger_block is not None
+    triggers = trigger_block.group("body")
+    assert "push:" not in triggers
+    assert "release:" in triggers
+    assert "workflow_dispatch:" in triggers
+    assert "default: false" in triggers
+
+
+def test_cmake_shares_python_bindings_checks_xxd_and_has_no_invalid_output_dir_props() -> None:
+    cmake = (backend.ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    ci = (backend.ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+    assert "add_library(gobot_python_bindings OBJECT ${GOBOT_PYTHON_BINDING_SOURCES})" in cmake
+    assert cmake.count("$<TARGET_OBJECTS:gobot_python_bindings>") == 2
+    assert "CMAKE_ARCHIVE_OUTPUT_DIRECTORY" not in cmake
+    assert "CMAKE_LIBRARY_OUTPUT_DIRECTORY" not in cmake
+    assert "CMAKE_RUNTIME_OUTPUT_DIRECTORY" not in cmake
+    assert "find_program(GOBOT_XXD_EXECUTABLE NAMES xxd)" in cmake
+    assert "xxd" in ci
+
+
 def test_removed_warp_ipc_demo_is_not_packaged() -> None:
     cmake = (backend.ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
 

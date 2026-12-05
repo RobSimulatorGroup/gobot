@@ -70,7 +70,11 @@ bool Replace(std::string& str, const std::string& from, const std::string& to) {
 }
 
 std::string GetFileExtension(std::string_view path) {
-    return std::filesystem::path(path).extension().string().substr(1);
+    const std::string extension = std::filesystem::path(path).extension().string();
+    if (extension.empty()) {
+        return {};
+    }
+    return extension.front() == '.' ? extension.substr(1) : extension;
 }
 
 bool IsNetworkSharePath(std::string_view path) {

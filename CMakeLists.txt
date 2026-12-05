@@ -672,12 +672,19 @@ if(GOB_BUILD_SUPERDEX)
     gobot_configure_superdex()
 endif()
 
+find_program(GOBOT_XXD_EXECUTABLE NAMES xxd)
+if(NOT GOBOT_XXD_EXECUTABLE)
+    message(FATAL_ERROR
+        "Required tool 'xxd' was not found on PATH (needed to generate editor_icon_svg.hpp). "
+        "Install the 'xxd' or 'vim-common' package and reconfigure.")
+endif()
+
 set(GOBOT_GENERATED_DIR "${PROJECT_BINARY_DIR}/generated/gobot/generated")
 set(GOBOT_EDITOR_ICON_HEADER "${GOBOT_GENERATED_DIR}/editor_icon_svg.hpp")
 add_custom_command(
         OUTPUT "${GOBOT_EDITOR_ICON_HEADER}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${GOBOT_GENERATED_DIR}"
-        COMMAND xxd -i
+        COMMAND "${GOBOT_XXD_EXECUTABLE}" -i
                 "icon.svg"
                 "${GOBOT_EDITOR_ICON_HEADER}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -973,6 +980,16 @@ else()
     endif()
 endif()
 
+add_library(gobot_python_bindings OBJECT ${GOBOT_PYTHON_BINDING_SOURCES})
+target_link_libraries(gobot_python_bindings PRIVATE gobot pybind11::headers dlpack::dlpack)
+set_target_properties(gobot_python_bindings
+    PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        CXX_VISIBILITY_PRESET "hidden"
+        VISIBILITY_INLINES_HIDDEN ON
+        INTERPROCEDURAL_OPTIMIZATION OFF
+)
+
 set(GOBOT_PYBIND11_MODULE_OPTIONS)
 if(SKBUILD AND SKBUILD_STATE STREQUAL "editable")
     # Editable rebuilds favor link speed; release wheels keep pybind11's LTO extras.
@@ -980,7 +997,7 @@ if(SKBUILD AND SKBUILD_STATE STREQUAL "editable")
 endif()
 pybind11_add_module(gobot_python MODULE ${GOBOT_PYBIND11_MODULE_OPTIONS}
         src/gobot/python/python_module.cpp
-        ${GOBOT_PYTHON_BINDING_SOURCES}
+        $<TARGET_OBJECTS:gobot_python_bindings>
 )
 target_link_libraries(gobot_python PRIVATE gobot dlpack::dlpack)
 set_target_properties(gobot_python
@@ -1184,13 +1201,6 @@ elseif(SKBUILD AND GOB_BUILD_MUJOCO AND GOBOT_MUJOCO_TARGET)
         "or provide a complete MuJoCo SDK.")
 endif()
 
-set_target_properties(gobot
-    PROPERTIES
-        CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
-        CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
-        CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-)
-
 set(SHADER_COMPILE_TARGET GobotShaderCompile)
 add_subdirectory(shader)
 # Why doesn't work for include
@@ -1203,7 +1213,6 @@ target_include_directories(gobot
 
 
 set(GOBOT_PYTHON_EMBED_SOURCE src/gobot/python/python_embed_module.cpp)
-set(GOBOT_PYTHON_EMBED_BINDING_SOURCES ${GOBOT_PYTHON_BINDING_SOURCES})
 
 file(GLOB_RECURSE SOURCE_PLATFORM CONFIGURE_DEPENDS "src/gobot/platform/linux/*.cpp")
 list(REMOVE_ITEM SOURCE_PLATFORM
@@ -1219,7 +1228,7 @@ add_library(gobot_editor_runtime SHARED
         ${SOURCE_EDITOR_SCENE}
         ${SOURCE_PLATFORM}
         ${GOBOT_PYTHON_EMBED_SOURCE}
-        ${GOBOT_PYTHON_EMBED_BINDING_SOURCES}
+        $<TARGET_OBJECTS:gobot_python_bindings>
         3rdparty/ImGuiColorTextEdit/TextEditor.cpp
         src/gobot/platform/editor_embedded_resources.cpp
         src/gobot/platform/linux/gobot_editor_runtime.cpp
