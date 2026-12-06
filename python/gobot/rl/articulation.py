@@ -47,6 +47,10 @@ class ArticulationBatch:
         self._physics_parameters = {"link_center_of_mass_offsets": {}, "shape_friction": {}}
         self._cpu_parameters = {}
         self._provider = None; self._closed = False
+        self._cpu_contact_snapshots = False
+        self._cpu_contact_geometries: list[tuple[str, str, str]] = []
+        self._cpu_contact_geom_index: dict[tuple[int, int], int] = {}
+        self._cpu_contact_pairs = np.empty((0, 16), dtype=np.float64)
         self.context = gobot.app.create_context()
         try:
             self.context.set_project_path(str(project_path))
@@ -248,6 +252,8 @@ class ArticulationBatch:
                 self._read_cpu(self._runtime.step_and_robot_state(self._targets.numpy(), 1, **self._cpu_parameters))
             self._sample_contacts()
             self._sample_self_contacts(substep)
+        if self._provider is None and self._cpu_contact_snapshots:
+            self._capture_cpu_contact_snapshot()
         if refresh_kinematics:
             if self._provider is not None:
                 self._provider.refresh_kinematics()
@@ -314,6 +320,11 @@ class ArticulationBatch:
         self._targets[mask] = targets[mask]
         if self._provider is None:
             self._read_cpu()
+            if self._cpu_contact_snapshots and self._cpu_contact_pairs.shape[0] > 0:
+                reset_ids = torch.nonzero(mask).flatten().cpu().numpy()
+                self._cpu_contact_pairs = self._cpu_contact_pairs[
+                    ~np.isin(self._cpu_contact_pairs[:, 0], reset_ids)
+                ]
         self._self_contact_hits[mask] = 0
         for value in self._contacts.values():
             value[mask] = 0
@@ -426,14 +437,85 @@ class ArticulationBatch:
                           torch.as_tensor(self._raw_cpu['link_quaternion'][:, ids][:, :, (1, 2, 3, 0)],
                                           dtype=torch.float32)), dim=-1)
 
+    def _resolve_cpu_contact_geometry(self, link_idx, shape_idx, shape_names):
+        if link_idx < 0:
+            return 0
+        key = (int(link_idx), int(shape_idx))
+        index = self._cpu_contact_geom_index.get(key)
+        if index is not None:
+            return index
+        link_name = self._runtime.link_names[link_idx]
+        shape_name = str(shape_names[shape_idx]) if 0 <= shape_idx < len(shape_names) else ''
+        index = len(self._cpu_contact_geometries)
+        self._cpu_contact_geometries.append((self.spec.robot_name, link_name, shape_name))
+        self._cpu_contact_geom_index[key] = index
+        return index
+
+    def _capture_cpu_contact_snapshot(self):
+        raw = self._raw_cpu
+        counts = np.asarray(raw['contact_count'], dtype=np.int64)
+        if int(counts.sum()) <= 0:
+            self._cpu_contact_pairs = np.empty((0, 16), dtype=np.float64)
+            return
+        link_ids = np.asarray(raw['contact_link_index'], dtype=np.int64)
+        shape_ids = np.asarray(raw['contact_shape_index'], dtype=np.int64)
+        shape_names = raw.get('shape_names', ())
+        positions = np.asarray(raw['contact_position'], dtype=np.float64)
+        normals = np.asarray(raw['contact_normal'], dtype=np.float64)
+        forces = np.asarray(raw['contact_force'], dtype=np.float64)
+        torques = np.asarray(raw['contact_torque'], dtype=np.float64)
+        distances = np.asarray(raw['contact_distance'], dtype=np.float64)
+        rows = []
+        for env_id, count in enumerate(counts):
+            for idx in range(int(count)):
+                la = int(link_ids[env_id, idx, 0])
+                lb = int(link_ids[env_id, idx, 1])
+                if la < 0 and lb < 0:
+                    continue
+                # Native CPU batch flips normal/force/torque when side A is outside queried links.
+                # Restore A->B normal and force-on-B required by MakeSimulationContacts.
+                sign = -1.0 if la < 0 else 1.0
+                ga = self._resolve_cpu_contact_geometry(la, int(shape_ids[env_id, idx, 0]), shape_names)
+                gb = self._resolve_cpu_contact_geometry(lb, int(shape_ids[env_id, idx, 1]), shape_names)
+                pos = positions[env_id, idx]
+                nrm = normals[env_id, idx] * sign
+                frc = forces[env_id, idx] * sign
+                trq = torques[env_id, idx] * sign
+                rows.append((
+                    float(env_id), float(ga), float(gb),
+                    pos[0], pos[1], pos[2],
+                    nrm[0], nrm[1], nrm[2],
+                    frc[0], frc[1], frc[2],
+                    trq[0], trq[1], trq[2],
+                    float(distances[env_id, idx]),
+                ))
+        self._cpu_contact_pairs = (
+            np.asarray(rows, dtype=np.float64)
+            if rows
+            else np.empty((0, 16), dtype=np.float64)
+        )
+
     def enable_contact_snapshots(self):
         self._require_open()
         if self._provider is not None:
             self._provider.enable_contact_snapshots()
+        elif not self._cpu_contact_snapshots:
+            self._cpu_contact_snapshots = True
+            self._cpu_contact_geometries = [('', 'world', '')]
+            self._cpu_contact_geom_index = {(-1, -1): 0}
+            self._cpu_contact_pairs = np.empty((0, 16), dtype=np.float64)
 
     def contact_snapshot(self, environments):
         self._require_open()
-        return self._provider.contact_snapshot(environments) if self._provider is not None else None
+        if self._provider is not None:
+            return self._provider.contact_snapshot(environments)
+        if not self._cpu_contact_snapshots:
+            return None
+        return dict(
+            geometries=list(self._cpu_contact_geometries),
+            pairs=self._cpu_contact_pairs,
+            sample_dt=self.physics_dt,
+        )
 
     @torch.no_grad()
     def sync_scene(self, env_index=0):

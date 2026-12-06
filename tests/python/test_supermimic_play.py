@@ -29,6 +29,13 @@ def test_play_subpackage_does_not_alter_supermimic_source_identity():
     )
 
 
+def test_example_play_script_is_self_contained():
+    play_script = (PROJECT / "play.py").read_text(encoding="utf-8")
+    assert "class Script(gobot.NodeScript):" in play_script
+    assert "editor_play" not in play_script
+    assert not (ROOT / "python/gobot/rl/supermimic/play/editor_play.py").exists()
+
+
 def test_resolve_device_and_backend_prefers_cpu_for_single_env_auto():
     assert resolve_device_and_backend("auto") == ("cpu", "mujoco-cpu")
     assert resolve_device_and_backend("cpu") == ("cpu", "mujoco-cpu")
@@ -123,6 +130,13 @@ def test_supermimic_showcase_playback_and_editor_scene_smoke():
         assert status[5] < 0.25  # pelvis tracking error bounded
         assert status[8] == 0.0  # not failed
         assert np.isfinite(provider.arrays["policy"]).all()
+
+        # Verify CPU playback publishes non-empty, finite contact force snapshots.
+        contact_snap = provider.contact_snapshot((0,))
+        assert contact_snap is not None
+        assert contact_snap["pairs"].ndim == 2 and contact_snap["pairs"].shape[1] == 16
+        assert contact_snap["pairs"].shape[0] > 0
+        assert np.isfinite(contact_snap["pairs"]).all()
     finally:
         provider.close()
 
@@ -164,5 +178,14 @@ def test_supermimic_showcase_playback_and_editor_scene_smoke():
         assert snapshot is not None
         assert np.asarray(snapshot.buffer("policy")).shape == (1, 30, 7)
         assert np.asarray(snapshot.buffer("reference")).shape == (1, 30, 7)
+        assert len(snapshot.contacts) > 0
+        foot_fz = sum(
+            float(c.force[2]) for c in snapshot.contacts if "ankle_roll" in c.body.link_name
+        )
+        assert foot_fz > 50.0  # G1 standing weight supported by upward ground contact force
+        assert all(
+            c.body.robot_name == "g1_29dof" and np.isfinite(c.force).all() and c.normal_impulse >= 0.0
+            for c in snapshot.contacts
+        )
     finally:
         session.shutdown()
