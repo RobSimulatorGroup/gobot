@@ -59,6 +59,7 @@ def source_identity():
     # Scene compilation, kinematics, and shared common implementations also define this training experiment.
     from gobot.rl import articulation, kinematics
     from gobot.rl.common import (
+        distributed as common_distributed,
         io as common_io,
         motion_io as common_motion_io,
         rotation_primitives as common_rotation_primitives,
@@ -68,6 +69,7 @@ def source_identity():
     for module in (
         articulation,
         kinematics,
+        common_distributed,
         common_io,
         common_motion_io,
         common_rotation_primitives,

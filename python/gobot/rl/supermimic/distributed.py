@@ -14,6 +14,12 @@ import os
 import torch
 import torch.distributed as dist
 
+from gobot.rl.common.distributed import (
+    GradientReducer,
+    broadcast_module,
+    gather_object_to_rank0,
+)
+
 
 def resolve_config(cfg, world_size, local_rank=0):
     """Return per-rank sizes without mutating the user's global recipe."""
@@ -67,6 +73,7 @@ class Distributed:
     def close(self):
         if self.owns_group:
             dist.destroy_process_group()
+            self.owns_group = False
 
     def all_ready(self, ready):
         return not self.any(not ready)
@@ -108,54 +115,12 @@ class Distributed:
 
     @torch.no_grad()
     def broadcast(self, module):
-        if self.world_size > 1:
-            for value in (*module.parameters(), *module.buffers()):
-                dist.broadcast(value, src=0)
+        broadcast_module(module, world_size=self.world_size, src=0)
 
     def gather(self, value):
-        if self.world_size == 1:
-            return [value]
-        result = [None] * self.world_size if self.primary else None
-        dist.gather_object(value, result, dst=0)
-        return result
-
-
-class GradientReducer:
-    """One fused collective per optimizer step, with a fixed active parameter set.
-
-    The first eager warmup verifies the gradient layout on all ranks. An inactive
-    encoder retains grad=None (and no optimizer state), as in the single-GPU run.
-    Rank-dependent/changed layouts fail rather than silently pairing wrong grads.
-    """
-
-    def __init__(self):
-        self.layout = None
-
-    @torch.no_grad()
-    def __call__(self, parameters):
-        if not dist.is_initialized() or dist.get_world_size() == 1:
-            return
-        layout = tuple(
-            (tuple(p.shape), p.dtype, p.grad is not None) for p in parameters
+        return gather_object_to_rank0(
+            value, world_size=self.world_size, is_rank0=self.primary
         )
-        if self.layout is None:
-            layouts = [None] * dist.get_world_size()
-            dist.all_gather_object(layouts, layout)
-            if any(item != layout for item in layouts):
-                raise RuntimeError(
-                    "gradient layout differs across official learner ranks"
-                )
-            self.layout = layout
-        elif layout != self.layout:
-            raise RuntimeError("official learner gradient layout changed after warmup")
-        grads = [p.grad for p in parameters if p.grad is not None]
-        # Current official models are FP32; bucket by dtype to keep this generic.
-        for dtype in dict.fromkeys(g.dtype for g in grads):
-            group = [g for g in grads if g.dtype == dtype]
-            flat = torch.cat([g.reshape(-1) for g in group])
-            dist.all_reduce(flat)
-            flat.div_(dist.get_world_size())
-            offset = 0
-            for grad in group:
-                grad.copy_(flat[offset : offset + grad.numel()].view_as(grad))
-                offset += grad.numel()
+
+
+__all__ = ["Distributed", "GradientReducer", "resolve_config"]

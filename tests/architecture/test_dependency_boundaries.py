@@ -98,11 +98,6 @@ RL_TRAINING_TASK_ADAPTER_MODULES = {
 
 RL_TRAINING_RSL_RL_ALLOWED = frozenset({"rsl_rl_loop.py", *RL_TRAINING_TASK_ADAPTERS})
 
-# PR 3 removes the sole remaining tracking/distributed.py -> gobot.rl.locomotion exception.
-RL_TASK_PACKAGE_EXCEPTIONS = {
-    ("tracking", "distributed.py"): ("gobot.rl.locomotion",),
-}
-
 
 def rl_training_forbidden_prefixes(rel_name: str) -> tuple[str, ...]:
     """Return forbidden import prefixes for a module inside ``gobot.rl.training``."""
@@ -116,14 +111,14 @@ def rl_training_forbidden_prefixes(rel_name: str) -> tuple[str, ...]:
     return tuple(forbidden)
 
 
-def rl_task_forbidden_prefixes(short_name: str, rel_name: str) -> tuple[str, ...]:
+def rl_task_forbidden_prefixes(short_name: str, rel_name: str = "") -> tuple[str, ...]:
     """Return forbidden import prefixes for a module inside an RL task package."""
+    del rel_name
     task_pkg = f"gobot.rl.{short_name}"
-    exempt = set(RL_TASK_PACKAGE_EXCEPTIONS.get((short_name, rel_name), ()))
-    forbidden = [pkg for pkg in RL_TASK_PACKAGES if pkg != task_pkg and pkg not in exempt]
+    forbidden = [pkg for pkg in RL_TASK_PACKAGES if pkg != task_pkg]
     for adapter_rel, adapter_mod in RL_TRAINING_TASK_ADAPTER_MODULES.items():
         adapter_task = RL_TRAINING_TASK_ADAPTERS[adapter_rel]
-        if adapter_task != task_pkg and adapter_mod not in exempt:
+        if adapter_task != task_pkg:
             forbidden.append(adapter_mod)
     return tuple(forbidden)
 
