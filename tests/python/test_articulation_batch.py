@@ -1,3 +1,4 @@
+import numpy as np
 import torch
 import pytest
 import gobot
@@ -326,5 +327,112 @@ def test_gpu_self_contact_sensor_matches_all_solved_contact_pairs(tmp_path):
             saw_contact |= bool(expected.any())
         assert saw_contact
         assert np.isfinite(pairs).all()
+    finally:
+        batch.close()
+
+
+def test_cpu_contact_snapshots_preserve_ground_and_self_contact_conventions(tmp_path):
+    source = tmp_path / 'cpu_contacts.xml'
+    source.write_text('''<mujoco model="contacts"><option timestep="0.005"/>
+      <worldbody><geom type="plane" size="5 5 .1"/>
+      <body name="base" pos="0 0 .25"><freejoint/>
+        <geom name="base_box" type="box" size=".2 .2 .25" mass="4"/>
+        <body name="arm" pos="0 0 .45"><joint name="arm_joint" axis="0 1 0" damping="0.5"/>
+          <geom name="arm_geom" type="sphere" size=".02" mass=".1"/>
+          <body name="hand" pos=".095 0 .15"><joint name="hand_joint" axis="0 1 0" damping="0.5"/>
+            <geom name="hand_geom" type="sphere" size=".1" mass=".5"/></body>
+          <body name="other" pos="-.095 0 .15"><joint name="other_joint" axis="0 1 0" damping="0.5"/>
+            <geom name="other_geom" type="sphere" size=".1" mass=".5"/></body>
+        </body>
+      </body></worldbody><actuator><position joint="arm_joint" kp="1"/>
+        <position joint="hand_joint" kp="1"/><position joint="other_joint" kp="1"/>
+      </actuator></mujoco>''')
+    gobot.set_project_path(str(tmp_path))
+    gobot.import_mjcf_scene(str(source), 'res://cpu_contacts.jscn', name='robot')
+    batch = ArticulationBatch(
+        project_path=tmp_path,
+        scene_path='res://cpu_contacts.jscn',
+        spec=RobotBatchSpec(
+            'robot',
+            'base',
+            ('arm_joint', 'hand_joint', 'other_joint'),
+            ('base', 'arm', 'hand', 'other'),
+        ),
+        num_envs=2,
+        decimation=1,
+        backend='mujoco-cpu',
+        contact_links=('base',),
+        contact_scope='static_world',
+        self_contact_threshold=10.,
+    )
+    try:
+        assert batch.contact_snapshot(range(2)) is None
+        batch.enable_contact_snapshots()
+        initial = batch.contact_snapshot(range(2))
+        assert initial is not None
+        assert initial['pairs'].shape == (0, 16)
+        assert initial['sample_dt'] == pytest.approx(batch.physics_dt)
+
+        saw_ground = False
+        saw_self = False
+        for _ in range(16):
+            batch.step_control()
+            snapshot = batch.contact_snapshot(range(2))
+            assert snapshot is not None
+            pairs = snapshot['pairs']
+            geometries = snapshot['geometries']
+            assert isinstance(geometries, list)
+            assert pairs.ndim == 2 and pairs.shape[1] == 16
+            assert np.isfinite(pairs).all()
+
+            ground_force_z = np.zeros(2, dtype=np.float64)
+            self_hit = np.zeros(2, dtype=bool)
+            for row in pairs:
+                env_id = int(row[0])
+                a = geometries[int(row[1])]
+                b = geometries[int(row[2])]
+                normal = row[6:9]
+                force_on_b = row[9:12]
+                assert np.linalg.norm(normal) == pytest.approx(1.0, abs=1e-4)
+                if a[0] == '' and b[0] == 'robot' and b[1] == 'base':
+                    # World -> robot: normal and force_on_b must both point upward (+Z).
+                    assert normal[2] > 0.9
+                    assert force_on_b[2] >= -1e-6
+                    ground_force_z[env_id] += force_on_b[2]
+                    saw_ground |= force_on_b[2] > 1.0
+                elif a[0] == 'robot' and a[1] == 'base' and b[0] == '':
+                    # Robot -> world: normal and force_on_b point downward (-Z), so -force_on_b is upward.
+                    assert normal[2] < -0.9
+                    assert (-force_on_b[2]) >= -1e-6
+                    ground_force_z[env_id] += -force_on_b[2]
+                    saw_ground |= (-force_on_b[2]) > 1.0
+                elif a[0] == 'robot' and b[0] == 'robot':
+                    self_hit[env_id] |= np.linalg.norm(force_on_b) > 10.0
+
+            np.testing.assert_allclose(
+                ground_force_z,
+                batch.read_contacts()['force'][:, 0, 2].numpy(),
+                atol=1e-4,
+                rtol=1e-4,
+            )
+            np.testing.assert_array_equal(batch.read_self_contact_substeps().numpy().astype(bool), self_hit)
+            saw_self |= bool(self_hit.any())
+
+        assert saw_ground
+        assert saw_self
+
+        # Masked reset clears only reset environments from the cached contact snapshot.
+        state = batch.read_state()
+        batch.reset(
+            torch.tensor([True, False]),
+            base_pose=state.base_pose.clone(),
+            base_velocity=state.base_velocity.clone(),
+            joint_position=state.joint_position.clone(),
+            joint_velocity=state.joint_velocity.clone(),
+            targets=state.joint_control.clone(),
+        )
+        after_reset = batch.contact_snapshot(range(2))['pairs']
+        assert not np.any(after_reset[:, 0] == 0)
+        assert np.any(after_reset[:, 0] == 1)
     finally:
         batch.close()
