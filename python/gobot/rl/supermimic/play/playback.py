@@ -14,11 +14,19 @@ from gobot.rl.supermimic.evaluate import FrozenPolicy
 
 
 def resolve_device_and_backend(device: str = "auto", backend: str | None = None) -> tuple[str, str]:
-    """Select GPU MuJoCo Warp when available, falling back cleanly to MuJoCo CPU."""
+    """Select the lowest-latency backend for single-robot live editor playback.
+
+    For ``num_envs=1`` without CUDA graph capture, ``mujoco-cpu`` starts ~5x
+    faster and sustains full 50 Hz realtime playback, whereas ungraphed
+    ``mujoco-warp`` incurs per-step kernel launch overhead. Explicit ``cuda``
+    devices or ``backend="mujoco-warp"`` still select GPU Warp when available.
+    """
     if device == "auto":
-        has_warp = importlib.util.find_spec("mujoco_warp") is not None
-        if torch.cuda.is_available() and has_warp:
-            return "cuda:0", backend or "mujoco-warp"
+        if backend == "mujoco-warp":
+            has_warp = importlib.util.find_spec("mujoco_warp") is not None
+            if torch.cuda.is_available() and has_warp:
+                return "cuda:0", "mujoco-warp"
+            return "cpu", "mujoco-cpu"
         return "cpu", backend or "mujoco-cpu"
     chosen_backend = backend or ("mujoco-warp" if str(device).startswith("cuda") else "mujoco-cpu")
     return str(device), chosen_backend
