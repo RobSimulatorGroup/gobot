@@ -1404,6 +1404,40 @@ gp::TrajectoryNative trajectory_from_arrays(const Input& times_in, const Input& 
 PYBIND11_MODULE(_coal_native, module) {
     module.def("has_tbb", &gp::gobot_planning_has_tbb);
     module.def("abi_version", &gp::gobot_planning_abi_version);
+    module.def("abi_info", []() {
+        auto to_dict = [](const gp::PlanningAbiInfo& info, std::size_t esdf_size, std::size_t esdf_align) {
+            py::dict d;
+            d["abi_version"] = info.abi_version;
+            d["eigen_max_align_bytes"] = info.eigen_max_align_bytes;
+            d["eigen_max_static_align_bytes"] = info.eigen_max_static_align_bytes;
+            d["eigen_malloc_already_aligned"] = info.eigen_malloc_already_aligned;
+            d["frame_size"] = info.frame_size;
+            d["frame_align"] = info.frame_align;
+            d["world_shape_size"] = info.world_shape_size;
+            d["world_shape_align"] = info.world_shape_align;
+            d["collision_shape_size"] = info.collision_shape_size;
+            d["collision_shape_align"] = info.collision_shape_align;
+            d["kinematics_model_size"] = info.kinematics_model_size;
+            d["kinematics_model_align"] = info.kinematics_model_align;
+            d["voxel_esdf_size"] = esdf_size;
+            d["voxel_esdf_align"] = esdf_align;
+            return d;
+        };
+        py::dict out;
+        out["library"] = to_dict(gp::gobot_planning_abi_info(),
+                                 gp::gobot_planning_voxel_esdf_size(),
+                                 gp::gobot_planning_voxel_esdf_align());
+        out["module"] = to_dict(gp::current_tu_planning_abi_info(),
+                                sizeof(gp::VoxelESDF),
+                                alignof(gp::VoxelESDF));
+        return out;
+    });
+    module.def("thread_pool_addresses", []() {
+        py::dict out;
+        out["library"] = static_cast<uint64_t>(gp::gobot_planning_thread_pool_address());
+        out["module"] = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(&gp::ThreadPool::instance()));
+        return out;
+    });
     module.def("evaluate_trajectory", [](const Input& times_in, const Input& pos_in,
                                          const Input& vel_in, const Input& acc_in,
                                          const Input& query_times, int spline_order, bool return_jerk) -> py::tuple {

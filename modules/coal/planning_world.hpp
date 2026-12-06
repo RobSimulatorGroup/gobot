@@ -3,7 +3,12 @@
 #include "planning_esdf.hpp"
 #include "planning_types.hpp"
 
+#include <Eigen/Cholesky>
+#include <Eigen/Eigenvalues>
+
+#include <atomic>
 #include <chrono>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <unordered_map>

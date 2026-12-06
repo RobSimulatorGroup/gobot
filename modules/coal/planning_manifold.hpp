@@ -3,7 +3,10 @@
 #include "planning_retime.hpp"
 #include "planning_world.hpp"
 
+#include <Eigen/Cholesky>
+
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>

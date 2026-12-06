@@ -3,6 +3,7 @@
 #include "planning_retime.hpp"
 #include "planning_world.hpp"
 
+#include <Eigen/Cholesky>
 #include <Eigen/SVD>
 
 #include <algorithm>

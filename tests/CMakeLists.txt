@@ -26,8 +26,25 @@ if(GOB_BUILD_COAL)
     find_package(Threads REQUIRED)
     add_executable(test_motion_planning_cpp planning/test_motion_planning_cpp.cpp)
     target_link_libraries(test_motion_planning_cpp PRIVATE gtest_main gobot_planning Threads::Threads)
-    target_compile_features(test_motion_planning_cpp PRIVATE cxx_std_17)
     gtest_discover_tests(test_motion_planning_cpp)
+
+    add_executable(test_planning_thread_pool_fallback
+        planning/test_planning_thread_pool_fallback.cpp
+        "${PROJECT_SOURCE_DIR}/modules/coal/planning_types.cpp")
+    add_dependencies(test_planning_thread_pool_fallback gobot_coal_sdk)
+    target_include_directories(test_planning_thread_pool_fallback PRIVATE
+        "${PROJECT_SOURCE_DIR}/modules/coal")
+    target_include_directories(test_planning_thread_pool_fallback SYSTEM PRIVATE
+        "${PROJECT_SOURCE_DIR}/3rdparty/coal/include"
+        "${CMAKE_BINARY_DIR}/modules/coal/upstream/include")
+    target_link_libraries(test_planning_thread_pool_fallback PRIVATE
+        gtest_main
+        gobot_public_abi
+        "${CMAKE_BINARY_DIR}/modules/coal/upstream/lib/libcoal.so"
+        Threads::Threads)
+    set_target_properties(test_planning_thread_pool_fallback PROPERTIES
+        BUILD_RPATH "${CMAKE_BINARY_DIR}/modules/coal/upstream/lib")
+    gtest_discover_tests(test_planning_thread_pool_fallback)
 endif()
 
 add_library(gobot_test_support

@@ -6,6 +6,9 @@
 #include "gobot/editor/ik_ghost_session.hpp"
 #include "gobot/editor/motion_planning_session.hpp"
 #include "gobot/editor/planning_scene_bridge.hpp"
+#if defined(GOBOT_HAS_PLANNING)
+#include "planning_shapes.hpp"
+#endif
 #include "gobot/scene/collision_shape_3d.hpp"
 #include "gobot/scene/link_3d.hpp"
 #include "gobot/scene/node_3d.hpp"
@@ -706,6 +709,45 @@ TEST(MotionPlanningSession, DragTransactionUndoRedoAndEscWhileMouseHeldKeepsPlan
     EXPECT_TRUE(obstacle->GetPosition().isApprox(Vector3(1.20, 0.25, 0.45), 1e-5));
 
     Object::Delete(root);
+}
+
+TEST(MotionPlanningSession, PlanningAbiSingletonAndCrossDsoLifecycle) {
+    const auto editor_runtime_abi = MotionPlanningSession::GetEditorRuntimePlanningAbiInfo();
+    const auto test_exe_abi = planning::current_tu_planning_abi_info();
+    const auto lib_abi = planning::gobot_planning_abi_info();
+    EXPECT_EQ(editor_runtime_abi, lib_abi);
+    EXPECT_EQ(test_exe_abi, lib_abi);
+
+    const auto editor_esdf_layout = MotionPlanningSession::GetEditorRuntimeVoxelEsdfLayout();
+    EXPECT_EQ(editor_esdf_layout.first, planning::gobot_planning_voxel_esdf_size());
+    EXPECT_EQ(editor_esdf_layout.second, planning::gobot_planning_voxel_esdf_align());
+    EXPECT_EQ(sizeof(planning::VoxelESDF), planning::gobot_planning_voxel_esdf_size());
+    EXPECT_EQ(alignof(planning::VoxelESDF), planning::gobot_planning_voxel_esdf_align());
+
+    // Editor runtime DSO, test executable, and libgobot_planning.so must share the exact same ThreadPool singleton.
+    const auto lib_pool_addr = planning::gobot_planning_thread_pool_address();
+    EXPECT_NE(lib_pool_addr, 0u);
+    EXPECT_EQ(MotionPlanningSession::GetEditorRuntimeThreadPoolAddress(), lib_pool_addr);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(&planning::ThreadPool::instance()), lib_pool_addr);
+
+    // Cross-DSO mesh shape, ESDF, and Eigen dynamic allocation/mutation/destruction from editor TU.
+    const std::vector<planning::Vec3> verts = {
+        {0.0, 0.0, 0.0}, {0.12, 0.0, 0.0}, {0.0, 0.12, 0.0}, {0.0, 0.0, 0.12}
+    };
+    const std::vector<uint32_t> idxs = {0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3};
+    for (int i = 0; i < 40; ++i) {
+        auto mesh = planning::make_mesh_shape("editor_abi_mesh_" + std::to_string(i), verts, idxs);
+        ASSERT_NE(mesh->original, nullptr);
+        ASSERT_NE(mesh->convex, nullptr);
+        const auto cover = planning::esdf_detail::generate_shape_sphere_cover(*mesh, 8);
+        EXPECT_FALSE(cover.empty());
+    }
+    std::vector<uint8_t> occ(6 * 6 * 6, 0);
+    occ[2 * 36 + 2 * 6 + 2] = 1;
+    auto esdf = planning::VoxelESDF::from_occupancy_grid(occ.data(), 6, 6, 6, planning::Vec3::Zero(), 0.05);
+    planning::Vec3 grad = planning::Vec3::Zero();
+    EXPECT_TRUE(std::isfinite(esdf->query(planning::Vec3(0.2, 0.2, 0.2), &grad)));
+    EXPECT_TRUE(grad.allFinite());
 }
 
 #endif

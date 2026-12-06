@@ -11,6 +11,10 @@ int gobot_planning_abi_version() noexcept {
     return 1;
 }
 
+PlanningAbiInfo gobot_planning_abi_info() noexcept {
+    return current_tu_planning_abi_info();
+}
+
 bool gobot_planning_has_tbb() noexcept {
 #ifdef GOBOT_PLANNING_HAS_TBB
     return true;

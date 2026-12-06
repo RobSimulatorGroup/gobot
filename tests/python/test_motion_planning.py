@@ -3814,3 +3814,39 @@ def test_toppra_curved_panda_obstacle_avoidance_and_strict_ccd(panda_snapshot):
         assert retimed.duration < rb.trajectory.duration, (
             f"order={order}: expected toppra ({retimed.duration:.3f}s) < builtin ({rb.trajectory.duration:.3f}s)"
         )
+
+
+def test_coal_native_abi_layout_singleton_and_mesh_lifecycle(simple_snapshot):
+    """Verify ABI layout parity, single ThreadPool across hidden-visibility _coal_native, and mesh lifecycle."""
+    from gobot import _coal_native as cn
+    from gobot.planning.world import _prepare_mesh_spec
+
+    abi = cn.abi_info()
+    assert abi["library"] == abi["module"], f"ABI mismatch between libgobot_planning and _coal_native: {abi}"
+    assert abi["library"]["frame_align"] in (16, 32)
+    assert abi["library"]["world_shape_size"] > 0
+    assert abi["library"]["voxel_esdf_size"] > 0
+
+    addrs = cn.thread_pool_addresses()
+    assert addrs["library"] != 0
+    assert addrs["library"] == addrs["module"], (
+        f"Duplicate ThreadPool singleton across hidden-visibility _coal_native: {addrs}"
+    )
+
+    world = PlanningWorld.from_snapshot(simple_snapshot, {"planning": "base"})
+    q0 = np.array([-0.6, 0.35, 0.0], dtype=np.float64)
+    verts = np.array(
+        [[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0], [0.0, 0.0, 0.1]],
+        dtype=np.float64,
+    )
+    tris = np.array([0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3], dtype=np.uint32)
+    spec = _prepare_mesh_spec({"type": 5, "vertices": verts, "indices": tris}, "abi_tetra")
+    frame = np.eye(3, 4, dtype=np.float64)
+    frame[:, 3] = [0.6, 0.6, 0.5]
+    for i in range(50):
+        name = f"abi_mesh_{i}"
+        sh = cn.Shape(name, spec)
+        world._native.add_shape(name, f"::{name}", -1, frame, 1, 1, sh)
+        dists = world.collision_distances(q0, verify_original=True)
+        assert np.isfinite(dists).all()
+        world.remove_obstacle(name)
