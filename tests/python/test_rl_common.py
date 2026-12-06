@@ -8,7 +8,10 @@ import importlib.util
 import inspect
 import json
 import math
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tarfile
 from types import SimpleNamespace
 
@@ -1193,3 +1196,25 @@ def test_gradient_reducer_bucketing_layout_and_step_order(monkeypatch):
         reduce_grads=lambda ps: order.append("reduce"),
     )
     assert order == ["zero_grad", "reduce", "clip", "step"]
+
+
+def test_rl_common_torch_free_submodules_import_without_torch():
+    source = """
+import sys
+sys.modules["torch"] = None
+import gobot.rl.common as common
+from gobot.rl.common import io, motion_io, scene_utils
+assert hasattr(io, "atomic_json")
+assert hasattr(motion_io, "sha256_file")
+assert hasattr(scene_utils, "find_node_by_name")
+assert set(common.__all__) <= set(dir(common))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", source],
+        cwd=Path(__file__).resolve().parents[2],
+        env=os.environ.copy(),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
