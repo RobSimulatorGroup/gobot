@@ -120,7 +120,7 @@ def prepare(
     layout=None,
     standing_smoke=False,
 ):
-    from gobot.rl.locomotion.scene import prepare_velocity_scene
+    from gobot.rl.common.scene_utils import find_node_by_name, prepare_robot_scene
     from gobot.rl.training.projects import example_module
 
     if sum((csv is not None, npz is not None, standing_smoke)) != 1:
@@ -132,9 +132,25 @@ def prepare(
     g1_velocity_cfg = example_module("g1_velocity.config").g1_velocity_cfg
     cfg = g1_velocity_cfg(project_path=source_project)
     cfg.scene_path = "res://g1_flat_scene.jscn"
+    if cfg.robot is None:
+        raise ValueError("tracking scene preparation requires a robot profile")
     context = gobot.app.create_context()
     try:
-        context, robot_node, _ = prepare_velocity_scene(cfg, context=context)
+        context, robot_node, _ = prepare_robot_scene(
+            project_path=cfg.project_path,
+            scene_path=cfg.scene_path,
+            robot_name=cfg.robot_name,
+            physics_dt=cfg.physics_dt,
+            joint_names=cfg.joint_names,
+            kp=cfg.kp,
+            kd=cfg.kd,
+            effort_limit=cfg.robot.effort_limit,
+            armature=cfg.robot.armature,
+            velocity_limit=cfg.robot.velocity_limit,
+            solver_settings=cfg.mujoco_solver_settings,
+            terrain_node_path=cfg.terrain_node_path,
+            context=context,
+        )
         snapshot = context.compile_physics_scene_snapshot()
         kin = SceneKinematics(
             snapshot,
@@ -173,7 +189,6 @@ def prepare(
         # mesh assets remain explicit absolute references to the source project.
         context.root.set("script", None)
         robot_document = json.loads((Path(cfg.project_path) / "g1.jscn").read_text())
-        from gobot.rl.common.scene_utils import find_node_by_name
 
         drive_fields = (
             "drive_mode",

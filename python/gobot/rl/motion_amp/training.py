@@ -14,8 +14,8 @@ from gobot.rl.policy import POLICY_MANIFEST_KEY, PolicyManifest, scene_bundle_di
 from gobot.rl.rsl_rl import RslRlVecEnvWrapper, RslRlOnPolicyRunnerCfg, RslRlModelCfg, rsl_rl_cfg_to_dict
 from gobot.rl.training.workflow import TrainingSpec, config_dict
 from gobot.rl.training.status import write_json
-from gobot.rl.locomotion.logger import _install_cpu_logger_bookkeeping
-from gobot.rl.locomotion.training import snapshot_sources
+from gobot.rl.training.artifacts import snapshot_sources
+from gobot.rl.training.logging import install_cpu_logger_bookkeeping
 from .algorithm import AMPConfig
 from .env import MotionAMPEnv
 
@@ -133,7 +133,7 @@ class Runner(OnPolicyRunner):
         self.manifest,self.signature=manifest,signature
         super().__init__(env,config,str(output),device)
         self.alg.demo_sampler=env.sample_demonstrations
-        _install_cpu_logger_bookkeeping(self.logger)
+        install_cpu_logger_bookkeeping(self.logger)
 
     def save(self,path,infos=None):
         info=dict(infos or {})
