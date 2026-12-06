@@ -134,6 +134,11 @@ public:
     MotionPlanningSession& operator=(const MotionPlanningSession&) = delete;
 
     [[nodiscard]] static bool IsAvailable() noexcept;
+#if defined(GOBOT_HAS_PLANNING)
+    [[nodiscard]] static planning::PlanningAbiInfo GetEditorRuntimePlanningAbiInfo() noexcept;
+    [[nodiscard]] static std::pair<std::size_t, std::size_t> GetEditorRuntimeVoxelEsdfLayout() noexcept;
+    [[nodiscard]] static std::uintptr_t GetEditorRuntimeThreadPoolAddress() noexcept;
+#endif
 
     // Per-frame main-thread update. Consumes the shared bridge (coalescing SyncFromScene at most once per
     // (scene_epoch, robot_id, scene_change_version)), checks snapshot identity & request revision, polls

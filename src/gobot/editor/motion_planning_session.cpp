@@ -52,6 +52,20 @@ bool MotionPlanningSession::IsAvailable() noexcept {
     return PlanningSceneBridge::IsPlanningAvailable();
 }
 
+#if defined(GOBOT_HAS_PLANNING)
+planning::PlanningAbiInfo MotionPlanningSession::GetEditorRuntimePlanningAbiInfo() noexcept {
+    return planning::current_tu_planning_abi_info();
+}
+
+std::pair<std::size_t, std::size_t> MotionPlanningSession::GetEditorRuntimeVoxelEsdfLayout() noexcept {
+    return {sizeof(planning::VoxelESDF), alignof(planning::VoxelESDF)};
+}
+
+std::uintptr_t MotionPlanningSession::GetEditorRuntimeThreadPoolAddress() noexcept {
+    return reinterpret_cast<std::uintptr_t>(&planning::ThreadPool::instance());
+}
+#endif
+
 void MotionPlanningSession::StartWorker() {
 #if defined(GOBOT_HAS_PLANNING)
     if (worker_.joinable()) {

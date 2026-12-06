@@ -365,6 +365,31 @@ def main() -> int:
             "CMakeLists.txt: core Python DLPack bindings lack an explicit DLPack target"
         )
 
+    coal_cmake = ROOT / "modules/coal/CMakeLists.txt"
+    if coal_cmake.is_file():
+        coal_cmake_text = coal_cmake.read_text(encoding="utf-8")
+        if "target_link_libraries(gobot_planning PUBLIC gobot_public_abi" not in coal_cmake_text:
+            violations.append(
+                "modules/coal/CMakeLists.txt: gobot_planning must link PUBLIC gobot_public_abi for Eigen/SIMD ABI alignment"
+            )
+        if "gobot_toppra" in coal_cmake_text and "gobot_public_abi" not in coal_cmake_text.split("add_library(gobot_toppra", 1)[-1]:
+            violations.append(
+                "modules/coal/CMakeLists.txt: gobot_toppra must link gobot_public_abi to match gobot_planning Eigen alignment"
+            )
+    coal_types_hdr = ROOT / "modules/coal/planning_types.hpp"
+    if coal_types_hdr.is_file():
+        if "static ThreadPool pool;" in coal_types_hdr.read_text(encoding="utf-8"):
+            violations.append(
+                "modules/coal/planning_types.hpp: ThreadPool::instance() must not be inline-defined in the header"
+            )
+    for path in source_files(ROOT / "modules/coal", {".hpp", ".h"}):
+        for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            match = INCLUDE_RE.match(line)
+            if match and (match.group(1).startswith("tbb/") or match.group(1) == "Eigen/Dense"):
+                violations.append(
+                    f"{path.relative_to(ROOT)}:{line_number}: planning public header must not include {match.group(1)!r}"
+                )
+
     example_specific_python_tokens = ("GO1_", "go1_rough_velocity")
     for path in source_files(ROOT / "python/gobot", {".py", ".pyi"}):
         text = path.read_text(encoding="utf-8")

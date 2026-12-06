@@ -21,11 +21,16 @@ endif()
 
 # Standalone C++ motion planning library (no Python/pybind11 dependency) for C++ engine,
 # editor tools, C++ unit tests, and the thin Python binding module.
-add_library(gobot_planning SHARED planning_lib.cpp planning_retime_toppra.cpp)
+add_library(gobot_planning SHARED
+    planning_lib.cpp
+    planning_types.cpp
+    planning_shapes.cpp
+    planning_esdf.cpp
+    planning_retime_toppra.cpp)
 add_dependencies(gobot_planning gobot_coal_sdk)
 target_include_directories(gobot_planning PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_include_directories(gobot_planning SYSTEM PUBLIC "${coal_source}/include" "${coal_build}/include")
-target_link_libraries(gobot_planning PUBLIC Eigen3::Eigen "${coal_lib}")
+target_link_libraries(gobot_planning PUBLIC gobot_public_abi "${coal_lib}")
 if(GOB_BUILD_TOPPRA)
     include(GenerateExportHeader)
     set(toppra_root "${GOBOT_ROOT_DIR}/3rdparty/toppra")
@@ -54,13 +59,13 @@ if(GOB_BUILD_TOPPRA)
     )
     target_compile_definitions(gobot_toppra PUBLIC TOPPRA_STATIC_DEFINE)
     target_include_directories(gobot_toppra SYSTEM PUBLIC "${toppra_src}" "${toppra_gen}")
-    target_link_libraries(gobot_toppra PUBLIC Eigen3::Eigen)
+    target_link_libraries(gobot_toppra PUBLIC Eigen3::Eigen PRIVATE gobot_public_abi)
     target_link_libraries(gobot_planning PRIVATE gobot_toppra)
     target_compile_definitions(gobot_planning PUBLIC GOBOT_PLANNING_HAS_TOPPRA=1)
     install(FILES "${toppra_root}/LICENSE" DESTINATION gobot/licenses RENAME TOPPRA-LICENSE.txt COMPONENT python)
 endif()
 if(TARGET TBB::tbb)
-    target_link_libraries(gobot_planning PUBLIC TBB::tbb)
+    target_link_libraries(gobot_planning PRIVATE TBB::tbb)
     target_compile_definitions(gobot_planning PUBLIC GOBOT_PLANNING_HAS_TBB=1)
 endif()
 set_target_properties(gobot_planning PROPERTIES

@@ -3142,3 +3142,152 @@ TEST(MotionPlanningCpp, ToppraRetimerBackendAndPlanIntegration) {
         EXPECT_THROW(planner.replan(rep_req), std::invalid_argument);
     }
 }
+
+TEST(MotionPlanningCpp, AbiLayoutSingletonAndCrossDsoOwnership) {
+    const auto local_abi = gp::current_tu_planning_abi_info();
+    const auto lib_abi = gp::gobot_planning_abi_info();
+    EXPECT_EQ(local_abi.abi_version, lib_abi.abi_version);
+    EXPECT_EQ(local_abi.eigen_max_align_bytes, lib_abi.eigen_max_align_bytes);
+    EXPECT_EQ(local_abi.eigen_max_static_align_bytes, lib_abi.eigen_max_static_align_bytes);
+    EXPECT_EQ(local_abi.eigen_malloc_already_aligned, lib_abi.eigen_malloc_already_aligned);
+    EXPECT_EQ(local_abi.frame_size, lib_abi.frame_size);
+    EXPECT_EQ(local_abi.frame_align, lib_abi.frame_align);
+    EXPECT_EQ(local_abi.world_shape_size, lib_abi.world_shape_size);
+    EXPECT_EQ(local_abi.world_shape_align, lib_abi.world_shape_align);
+    EXPECT_EQ(local_abi.collision_shape_size, lib_abi.collision_shape_size);
+    EXPECT_EQ(local_abi.collision_shape_align, lib_abi.collision_shape_align);
+    EXPECT_EQ(local_abi.kinematics_model_size, lib_abi.kinematics_model_size);
+    EXPECT_EQ(local_abi.kinematics_model_align, lib_abi.kinematics_model_align);
+    EXPECT_EQ(local_abi, lib_abi);
+    EXPECT_EQ(sizeof(gp::VoxelESDF), gp::gobot_planning_voxel_esdf_size());
+    EXPECT_EQ(alignof(gp::VoxelESDF), gp::gobot_planning_voxel_esdf_align());
+
+    // ThreadPool::instance() must resolve to the single libgobot_planning.so instance.
+    const auto local_pool_addr = reinterpret_cast<std::uintptr_t>(&gp::ThreadPool::instance());
+    const auto lib_pool_addr = gp::gobot_planning_thread_pool_address();
+    EXPECT_NE(lib_pool_addr, 0u);
+    EXPECT_EQ(local_pool_addr, lib_pool_addr);
+
+    // Cross-DSO Eigen dynamic allocation, mutation, and destruction across caller <-> libgobot_planning.so.
+    auto world = make_planar_arm_world();
+    auto snap = world->snapshot();
+    Eigen::Vector2d q(0.25, -0.35);
+    std::vector<gp::Vec3> bpos(static_cast<size_t>(snap->kin.num_bodies()));
+    std::vector<gp::Mat3> brot(static_cast<size_t>(snap->kin.num_bodies()));
+    std::vector<gp::Vec3> jorig(static_cast<size_t>(snap->kin.num_joints()));
+    std::vector<gp::Vec3> jaxis(static_cast<size_t>(snap->kin.num_joints()));
+    snap->kin.fk_single(q.data(), bpos.data(), brot.data(), jorig.data(), jaxis.data());
+
+    gp::PoseConstraintSpec spec;
+    spec.link_id = snap->kin.num_bodies() - 1;
+    spec.has_position = true;
+    spec.has_rotation = true;
+    spec.position = bpos[static_cast<size_t>(spec.link_id)] + gp::Vec3(0.05, -0.02, 0.0);
+    spec.rotation = brot[static_cast<size_t>(spec.link_id)];
+    Eigen::VectorXd residual;
+    Eigen::MatrixXd jacobian;
+    EXPECT_FALSE(snap->kin.eval_pose_constraint(spec, bpos.data(), brot.data(), jorig.data(), jaxis.data(), residual, &jacobian));
+    EXPECT_EQ(residual.size(), 6);
+    EXPECT_EQ(jacobian.rows(), 6);
+    EXPECT_EQ(jacobian.cols(), snap->kin.num_joints());
+    residual *= 2.0;
+    jacobian.conservativeResize(6, snap->kin.num_joints() + 1);
+    jacobian.col(snap->kin.num_joints()).setZero();
+
+    // Cross-DSO VoxelESDF + Coal BVHModel/Convex mesh creation, distance query, and destruction.
+    std::vector<uint8_t> occ(8 * 8 * 8, 0);
+    occ[3 * 64 + 3 * 8 + 3] = 1;
+    auto esdf = gp::VoxelESDF::from_occupancy_grid(occ.data(), 8, 8, 8, gp::Vec3::Zero(), 0.05);
+    gp::Vec3 grad = gp::Vec3::Zero();
+    const double d_esdf = esdf->query(gp::Vec3(0.25, 0.25, 0.25), &grad);
+    EXPECT_TRUE(std::isfinite(d_esdf));
+    EXPECT_TRUE(grad.allFinite());
+
+    const std::vector<gp::Vec3> tetra_verts = {
+        {0.0, 0.0, 0.0}, {0.1, 0.0, 0.0}, {0.0, 0.1, 0.0}, {0.0, 0.0, 0.1}
+    };
+    const std::vector<uint32_t> tetra_idx = {0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3};
+    auto probe = gp::make_sphere_shape("abi_probe_sphere", 0.03);
+    for (int i = 0; i < 60; ++i) {
+        auto mesh = gp::make_mesh_shape("abi_mesh_" + std::to_string(i), tetra_verts, tetra_idx);
+        ASSERT_NE(mesh->original, nullptr);
+        ASSERT_NE(mesh->convex, nullptr);
+        coal::DistanceRequest dreq;
+        coal::DistanceResult dres;
+        coal::Transform3s tf_a = coal::Transform3s::Identity();
+        coal::Transform3s tf_b(coal::Matrix3s::Identity(), coal::Vec3s(0.3, 0.0, 0.0));
+        const double dist = coal::distance(mesh->original.get(), tf_a, probe->convex.get(), tf_b, dreq, dres);
+        EXPECT_GT(dist, 0.1);
+    }
+}
+
+TEST(MotionPlanningCpp, ThreadPoolNestedConcurrentAndExceptionRecovery) {
+    auto& pool = gp::ThreadPool::instance();
+    EXPECT_GE(pool.max_threads(), 1u);
+
+    // Nested parallel_for must not deadlock.
+    constexpr int64_t kOuter = 16;
+    constexpr int64_t kInner = 64;
+    std::vector<int64_t> row_sums(static_cast<size_t>(kOuter), 0);
+    pool.parallel_for(kOuter, 1, [&](int64_t ob, int64_t oe) {
+        for (int64_t r = ob; r < oe; ++r) {
+            std::atomic<int64_t> sum{0};
+            pool.parallel_for(kInner, 4, [&](int64_t ib, int64_t ie) {
+                int64_t local = 0;
+                for (int64_t c = ib; c < ie; ++c) {
+                    local += r * kInner + c;
+                }
+                sum.fetch_add(local, std::memory_order_relaxed);
+            });
+            row_sums[static_cast<size_t>(r)] = sum.load(std::memory_order_relaxed);
+        }
+    });
+    int64_t total = 0;
+    for (int64_t v : row_sums) total += v;
+    const int64_t n = kOuter * kInner;
+    EXPECT_EQ(total, n * (n - 1) / 2);
+
+    // Concurrent external callers.
+    std::atomic<int> failures{0};
+    std::vector<std::thread> callers;
+    for (int t = 0; t < 4; ++t) {
+        callers.emplace_back([&, t] {
+            for (int round = 0; round < 8; ++round) {
+                std::vector<int> out(128, 0);
+                pool.parallel_for(128, 8, [&](int64_t b, int64_t e) {
+                    for (int64_t i = b; i < e; ++i) {
+                        out[static_cast<size_t>(i)] = static_cast<int>(i + t + round);
+                    }
+                });
+                for (int64_t i = 0; i < 128; ++i) {
+                    if (out[static_cast<size_t>(i)] != static_cast<int>(i + t + round)) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+    for (auto& th : callers) th.join();
+    EXPECT_EQ(failures.load(), 0);
+
+    // Exception propagation + clean subsequent execution.
+    if (pool.max_threads() > 1u) {
+        EXPECT_THROW(
+            pool.parallel_for(256, 8, [](int64_t b, int64_t e) {
+                if (b > 0 && b < e) throw std::runtime_error("pool worker error");
+            }),
+            std::runtime_error);
+    }
+    EXPECT_THROW(
+        pool.parallel_for(256, 8, [](int64_t b, int64_t e) {
+            if (b == 0 && e > 0) throw std::runtime_error("pool caller error");
+        }),
+        std::runtime_error);
+    std::atomic<int64_t> recovered{0};
+    pool.parallel_for(256, 8, [&](int64_t b, int64_t e) {
+        int64_t local = 0;
+        for (int64_t i = b; i < e; ++i) local += i;
+        recovered.fetch_add(local, std::memory_order_relaxed);
+    });
+    EXPECT_EQ(recovered.load(), 256LL * 255LL / 2LL);
+}

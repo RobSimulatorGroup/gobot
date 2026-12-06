@@ -6,6 +6,7 @@
 #include "planning_sqp.hpp"
 #include "planning_world.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <limits>
