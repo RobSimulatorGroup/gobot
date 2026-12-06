@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 import hashlib
 import importlib.util
 import inspect
@@ -15,6 +16,7 @@ import numpy as np
 import pytest
 import torch
 
+from gobot.rl.common import distributed as common_dist
 from gobot.rl.common import io as common_io
 from gobot.rl.common import motion_io
 from gobot.rl.common import rotation_primitives as rp
@@ -272,22 +274,29 @@ def test_xyzw_motion_amp_convention_and_reexports(monkeypatch):
     for module_name in expected_common_modules:
         assert module_name in eval_sources and len(eval_sources[module_name]) == 64
         assert module_name in train_sources and len(train_sources[module_name]) == 64
+    assert "gobot.rl.common.distributed" in train_sources
+    assert len(train_sources["gobot.rl.common.distributed"]) == 64
 
     # Modifying a common implementation's digest must change SuperMimic's training signature.
     baseline_sig = hashlib.sha256(json.dumps(train_sources, sort_keys=True).encode()).hexdigest()
     real_digest = sm_training.digest
     rotations_path = Path(rot.__file__).resolve()
+    distributed_path = Path(common_dist.__file__).resolve()
 
-    def perturbed_digest(path):
-        if Path(path).resolve() == rotations_path:
-            return "0" * 64
-        return real_digest(path)
+    for target_module, target_path in (
+        ("gobot.rl.common.rotations", rotations_path),
+        ("gobot.rl.common.distributed", distributed_path),
+    ):
+        def perturbed_digest(path, _target=target_path):
+            if Path(path).resolve() == _target:
+                return "0" * 64
+            return real_digest(path)
 
-    monkeypatch.setattr(sm_training, "digest", perturbed_digest)
-    perturbed_sources = sm_training.source_identity()
-    perturbed_sig = hashlib.sha256(json.dumps(perturbed_sources, sort_keys=True).encode()).hexdigest()
-    assert perturbed_sources["gobot.rl.common.rotations"] == "0" * 64
-    assert perturbed_sig != baseline_sig
+        monkeypatch.setattr(sm_training, "digest", perturbed_digest)
+        perturbed_sources = sm_training.source_identity()
+        perturbed_sig = hashlib.sha256(json.dumps(perturbed_sources, sort_keys=True).encode()).hexdigest()
+        assert perturbed_sources[target_module] == "0" * 64
+        assert perturbed_sig != baseline_sig
 
 
 def test_python_import_boundary_checker_positive_and_negative():
@@ -430,6 +439,35 @@ def test_python_import_boundary_checker_positive_and_negative():
         forbidden_prefixes=mod.rl_task_forbidden_prefixes("tracking", "training.py"),
     )
     assert any(target == "gobot.rl.training.locomotion" for _, target in hits)
+
+    # PR 3 closes the last task-package exception: tracking/distributed.py cannot import locomotion.
+    assert not hasattr(mod, "RL_TASK_PACKAGE_EXCEPTIONS")
+    hits = mod.check_python_import_boundaries(
+        "from gobot.rl.locomotion.distributed import DistributedTraining",
+        package_parts=("gobot", "rl", "tracking"),
+        forbidden_prefixes=mod.rl_task_forbidden_prefixes("tracking", "distributed.py"),
+    )
+    assert any(target == "gobot.rl.locomotion.distributed" for _, target in hits)
+
+    # gobot.rl.training.distributed is a shared training module (forbids rsl_rl, tasks, adapters).
+    dist_training_forbidden = mod.rl_training_forbidden_prefixes("distributed.py")
+    assert (
+        mod.check_python_import_boundaries(
+            "import torch.distributed as dist\nfrom gobot.rl.common.distributed import parse_torchrun_env\n",
+            package_parts=training_pkg,
+            forbidden_prefixes=dist_training_forbidden,
+        )
+        == []
+    )
+    for snippet, expected_target in (
+        ("from rsl_rl.utils import check_nan", "rsl_rl.utils"),
+        ("from gobot.rl.locomotion import training", "gobot.rl.locomotion"),
+        ("from . import locomotion", "gobot.rl.training.locomotion"),
+    ):
+        hits = mod.check_python_import_boundaries(
+            snippet, package_parts=training_pkg, forbidden_prefixes=dist_training_forbidden
+        )
+        assert any(target == expected_target for _, target in hits), (snippet, hits)
 
 
 def test_io_and_motion_io_primitives(tmp_path):
@@ -853,3 +891,305 @@ def test_training_stdlib_modules_avoid_heavy_imports():
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_common_distributed_primitives_and_env_parsing(monkeypatch):
+    from gobot.rl.locomotion import distributed as loco_dist
+    from gobot.rl.supermimic import distributed as sm_dist
+    from gobot.rl.tracking import distributed as tracking_dist
+    from gobot.rl.training import distributed as training_dist
+
+    # Compatibility re-exports point to canonical implementations.
+    assert loco_dist.DistributedTraining is training_dist.DistributedTraining
+    assert tracking_dist.DistributedTraining is training_dist.DistributedTraining
+    assert loco_dist.cpu_state is common_dist.cpu_state
+    assert tracking_dist.cpu_state is common_dist.cpu_state
+    assert tracking_dist.state_digest is common_dist.state_digest
+    assert sm_dist.GradientReducer is common_dist.GradientReducer
+
+    # Single-process semantics: WORLD_SIZE=1 (or unset) ignores stale or invalid RANK/LOCAL_RANK.
+    for world_val in (None, "1"):
+        if world_val is None:
+            monkeypatch.delenv("WORLD_SIZE", raising=False)
+        else:
+            monkeypatch.setenv("WORLD_SIZE", world_val)
+        monkeypatch.setenv("RANK", "not-an-int")
+        monkeypatch.setenv("LOCAL_RANK", "-99")
+        assert common_dist.parse_torchrun_env("cpu") == ("cpu", 0, 0, 1)
+        assert common_dist.parse_torchrun_env("cuda:0") == ("cuda:0", 0, 0, 1)
+        worker = training_dist.DistributedTraining.from_environment("cuda:0")
+        assert (worker.device, worker.rank, worker.local_rank, worker.world_size) == ("cuda:0", 0, 0, 1)
+        assert worker.algorithm_config is None
+
+    # Multi-process env mapping and validation.
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    monkeypatch.setenv("RANK", "2")
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    assert common_dist.parse_torchrun_env("cuda:0") == ("cuda:1", 2, 1, 4)
+    assert common_dist.parse_torchrun_env("cpu") == ("cpu", 2, 1, 4)
+
+    for env_override in (
+        {"WORLD_SIZE": "0", "RANK": "0", "LOCAL_RANK": "0"},
+        {"WORLD_SIZE": "2", "RANK": "2", "LOCAL_RANK": "0"},
+        {"WORLD_SIZE": "2", "RANK": "-1", "LOCAL_RANK": "0"},
+        {"WORLD_SIZE": "2", "RANK": "0", "LOCAL_RANK": "-1"},
+    ):
+        for k, v in env_override.items():
+            monkeypatch.setenv(k, v)
+        with pytest.raises(ValueError, match="invalid torchrun rank or world size"):
+            common_dist.parse_torchrun_env("cpu")
+
+    # cpu_state clones tensors independently and preserves container types.
+    src_tensor = torch.tensor([1.0, 2.0], requires_grad=True)
+    nested = {"t": src_tensor, "list": [src_tensor], "tuple": (src_tensor, 7), "raw": "ok"}
+    cloned = common_dist.cpu_state(nested)
+    assert isinstance(cloned["list"], list) and isinstance(cloned["tuple"], tuple)
+    assert cloned["raw"] == "ok" and cloned["tuple"][1] == 7
+    assert not cloned["t"].requires_grad
+    with torch.no_grad():
+        src_tensor.add_(5.0)
+    torch.testing.assert_close(cloned["t"], torch.tensor([1.0, 2.0]))
+
+    # state_digest is deterministic across dict key insertion order and sensitive to value/dtype/shape.
+    a = {"b": [torch.tensor([1.0, 2.0])], "a": (3, "x")}
+    b = {"a": (3, "x"), "b": [torch.tensor([1.0, 2.0])]}
+    c = {"a": (3, "x"), "b": [torch.tensor([1.0, 2.0], dtype=torch.float64)]}
+    d = {"a": (3, "x"), "b": [torch.tensor([[1.0, 2.0]])]}
+    assert common_dist.state_digest(a) == common_dist.state_digest(b)
+    assert common_dist.state_digest(a) != common_dist.state_digest(c)
+    assert common_dist.state_digest(a) != common_dist.state_digest(d)
+
+
+def test_distributed_process_group_lifecycles_and_error_semantics(monkeypatch):
+    import torch.distributed as dist
+
+    from gobot.rl.supermimic.distributed import Distributed as SuperMimicDistributed
+    from gobot.rl.training.distributed import DistributedTraining
+
+    # 1. Single-process DistributedTraining ignores already-initialized PG and never destroys it.
+    destroy_calls = []
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "destroy_process_group", lambda: destroy_calls.append("destroy"))
+    single = DistributedTraining("cpu", rank=0, local_rank=0, world_size=1)
+    single.initialize()
+    assert single._owns_group is False
+    single.close()
+    assert destroy_calls == []
+
+    # 2. Multi-process DistributedTraining rejects an already-initialized PG.
+    multi_existing = DistributedTraining("cpu", rank=0, local_rank=0, world_size=2)
+    with pytest.raises(RuntimeError, match="PPO training must own its process group"):
+        multi_existing.initialize()
+
+    # 3. Multi-process DistributedTraining uses 10-min timeout and double close() destroys once.
+    pg_state = {"initialized": False, "init_kwargs": None, "destroys": 0}
+
+    def fake_ppo_init(**kwargs):
+        pg_state["initialized"] = True
+        pg_state["init_kwargs"] = kwargs
+
+    def fake_destroy():
+        pg_state["initialized"] = False
+        pg_state["destroys"] += 1
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: pg_state["initialized"])
+    monkeypatch.setattr(dist, "init_process_group", fake_ppo_init)
+    monkeypatch.setattr(dist, "destroy_process_group", fake_destroy)
+
+    multi = DistributedTraining("cpu", rank=1, local_rank=1, world_size=2)
+    multi.initialize()
+    assert multi._owns_group is True
+    assert pg_state["init_kwargs"] == {
+        "backend": "gloo",
+        "rank": 1,
+        "world_size": 2,
+        "timeout": timedelta(minutes=10),
+    }
+    multi.close()
+    multi.close()
+    assert multi._owns_group is False
+    assert pg_state["destroys"] == 1
+
+    # 4. SuperMimic reuses an external PG even when WORLD_SIZE is unset and close() preserves it.
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    sm_init_calls = []
+    sm_destroy_calls = []
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 4)
+    monkeypatch.setattr(dist, "get_rank", lambda: 2)
+    monkeypatch.setattr(dist, "init_process_group", lambda *a, **kw: sm_init_calls.append((a, kw)))
+    monkeypatch.setattr(dist, "destroy_process_group", lambda: sm_destroy_calls.append("destroy"))
+
+    reused = SuperMimicDistributed.initialize("cpu")
+    assert reused.world_size == 4
+    assert reused.rank == 2
+    assert reused.primary is False
+    assert reused.owns_group is False
+    assert sm_init_calls == []
+    reused.close()
+    assert sm_destroy_calls == []
+
+    # 5. SuperMimic self-created PG uses 30-min timeout and double close() destroys once.
+    sm_pg = {"initialized": False, "init_args": None, "destroys": 0}
+
+    def fake_sm_init(*args, **kwargs):
+        sm_pg["initialized"] = True
+        sm_pg["init_args"] = (args, kwargs)
+
+    def fake_sm_destroy():
+        sm_pg["initialized"] = False
+        sm_pg["destroys"] += 1
+
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setattr(dist, "is_initialized", lambda: sm_pg["initialized"])
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dist, "init_process_group", fake_sm_init)
+    monkeypatch.setattr(dist, "destroy_process_group", fake_sm_destroy)
+
+    owned = SuperMimicDistributed.initialize("cpu")
+    assert owned.owns_group is True
+    assert owned.world_size == 2 and owned.rank == 0 and owned.primary is True
+    assert sm_pg["init_args"] == (("gloo",), {"timeout": timedelta(minutes=30)})
+    owned.close()
+    owned.close()
+    assert owned.owns_group is False
+    assert sm_pg["destroys"] == 1
+
+    # 6. Error propagation semantics: on_main preserves original exception on rank 0 vs primary_call wraps in RuntimeError.
+    def fake_broadcast_object_list(obj_list, src=0, device=None):
+        del src, device
+        return obj_list
+
+    monkeypatch.setattr(dist, "broadcast_object_list", fake_broadcast_object_list)
+    ppo_rank0 = DistributedTraining("cpu", rank=0, local_rank=0, world_size=2)
+    with pytest.raises(ValueError, match="original value error"):
+        ppo_rank0.on_main(lambda: (_ for _ in ()).throw(ValueError("original value error")))
+
+    def fake_peer_broadcast(obj_list, src=0, device=None):
+        del src, device
+        obj_list[0] = None
+        obj_list[1] = "ValueError: original value error"
+
+    monkeypatch.setattr(dist, "broadcast_object_list", fake_peer_broadcast)
+    ppo_rank1 = DistributedTraining("cpu", rank=1, local_rank=1, world_size=2)
+    with pytest.raises(RuntimeError, match="rank 0 failed: ValueError: original value error"):
+        ppo_rank1.on_main(lambda: "unused")
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    sm_single = SuperMimicDistributed("cpu")
+    with pytest.raises(RuntimeError, match="OSError: disk full"):
+        sm_single.primary_call(lambda: (_ for _ in ()).throw(OSError("disk full")))
+
+
+def test_gradient_reducer_bucketing_layout_and_step_order(monkeypatch):
+    import torch.distributed as dist
+
+    from gobot.rl.supermimic.optim import _optimize_step
+
+    # 1. Safe no-op when process group is uninitialized or world_size == 1.
+    def fail_collective(*args, **kwargs):
+        raise AssertionError("collectives must not run in single-process mode")
+
+    monkeypatch.setattr(dist, "all_gather_object", fail_collective)
+    monkeypatch.setattr(dist, "all_reduce", fail_collective)
+    p_single = torch.nn.Parameter(torch.ones(3))
+    p_single.grad = torch.tensor([2.0, 4.0, 6.0])
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    common_dist.GradientReducer()([p_single])
+    torch.testing.assert_close(p_single.grad, torch.tensor([2.0, 4.0, 6.0]))
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 1)
+    common_dist.GradientReducer()([p_single])
+    torch.testing.assert_close(p_single.grad, torch.tensor([2.0, 4.0, 6.0]))
+
+    # 2. Mixed-dtype bucketing order, in-place writeback, and grad=None preservation.
+    p_f32_a = torch.nn.Parameter(torch.zeros(2, dtype=torch.float32))
+    p_none = torch.nn.Parameter(torch.zeros(4, dtype=torch.float32))
+    p_f64_a = torch.nn.Parameter(torch.zeros(3, dtype=torch.float64))
+    p_f32_b = torch.nn.Parameter(torch.zeros((2, 2), dtype=torch.float32))
+    p_f64_b = torch.nn.Parameter(torch.zeros(1, dtype=torch.float64))
+
+    p_f32_a.grad = torch.tensor([1.0, 3.0], dtype=torch.float32)
+    p_none.grad = None
+    p_f64_a.grad = torch.tensor([2.0, 4.0, 6.0], dtype=torch.float64)
+    p_f32_b.grad = torch.tensor([[5.0, 7.0], [9.0, 11.0]], dtype=torch.float32)
+    p_f64_b.grad = torch.tensor([8.0], dtype=torch.float64)
+    params = [p_f32_a, p_none, p_f64_a, p_f32_b, p_f64_b]
+    grad_ids = {i: id(p.grad) for i, p in enumerate(params) if p.grad is not None}
+
+    bucket_calls = []
+
+    def fake_all_gather_same(out, obj):
+        for i in range(len(out)):
+            out[i] = obj
+
+    def fake_all_reduce_add_peer(flat):
+        bucket_calls.append((flat.dtype, flat.numel()))
+        # Simulate rank 0 + rank 1 where rank 1 has (rank0_grad + 2.0).
+        flat.mul_(2.0).add_(2.0)
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(dist, "all_gather_object", fake_all_gather_same)
+    monkeypatch.setattr(dist, "all_reduce", fake_all_reduce_add_peer)
+
+    reducer = common_dist.GradientReducer()
+    reducer(params)
+
+    assert bucket_calls == [(torch.float32, 6), (torch.float64, 4)]
+    assert p_none.grad is None
+    for i, p in enumerate(params):
+        if i in grad_ids:
+            assert id(p.grad) == grad_ids[i]
+    torch.testing.assert_close(p_f32_a.grad, torch.tensor([2.0, 4.0], dtype=torch.float32))
+    torch.testing.assert_close(p_f64_a.grad, torch.tensor([3.0, 5.0, 7.0], dtype=torch.float64))
+    torch.testing.assert_close(
+        p_f32_b.grad, torch.tensor([[6.0, 8.0], [10.0, 12.0]], dtype=torch.float32)
+    )
+    torch.testing.assert_close(p_f64_b.grad, torch.tensor([9.0], dtype=torch.float64))
+
+    # 3. Post-warmup layout change must raise RuntimeError.
+    p_none.grad = torch.ones(4, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="official learner gradient layout changed after warmup"):
+        reducer(params)
+
+    # 4. First-step cross-rank layout mismatch must raise RuntimeError.
+    def fake_all_gather_mismatch(out, obj):
+        out[0] = obj
+        out[1] = tuple((shape, dtype, not has_grad) for shape, dtype, has_grad in obj)
+
+    monkeypatch.setattr(dist, "all_gather_object", fake_all_gather_mismatch)
+    with pytest.raises(RuntimeError, match="gradient layout differs across official learner ranks"):
+        common_dist.GradientReducer()([p_f32_a])
+
+    # 5. SuperMimic _optimize_step enforces reduce -> clip -> optimizer.step ordering.
+    order = []
+    param = torch.nn.Parameter(torch.tensor([1.0, 2.0]))
+    loss = (param * param).sum()
+
+    class RecordingOptimizer:
+        def zero_grad(self, set_to_none=True):
+            order.append("zero_grad")
+            param.grad = None
+
+        def step(self):
+            order.append("step")
+
+    real_clip = torch.nn.utils.clip_grad_norm_
+
+    def recording_clip(parameters, max_norm):
+        order.append("clip")
+        return real_clip(parameters, max_norm=max_norm)
+
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", recording_clip)
+    _optimize_step(
+        [RecordingOptimizer()],
+        loss,
+        [param],
+        max_norm=1.0,
+        reduce_grads=lambda ps: order.append("reduce"),
+    )
+    assert order == ["zero_grad", "reduce", "clip", "step"]

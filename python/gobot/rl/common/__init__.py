@@ -8,9 +8,10 @@ standard library, NumPy, PyTorch, and core ``gobot`` APIs. They must not import
 
 from __future__ import annotations
 
-from . import io, motion_io, rotation_primitives, rotations, scene_utils
+from . import distributed, io, motion_io, rotation_primitives, rotations, scene_utils
 
 __all__ = [
+    "distributed",
     "io",
     "motion_io",
     "rotation_primitives",
