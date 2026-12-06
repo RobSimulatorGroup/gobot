@@ -18,6 +18,7 @@ import traceback
 import numpy as np
 import torch
 from gobot.rl import RslRlVecEnvWrapper
+from gobot.rl.common.io import atomic_json
 from gobot.rl.locomotion import make_velocity_env
 from gobot.rl.locomotion.budget import TrainingBudget
 from gobot.rl.locomotion.manifest import build_policy_manifest, validate_policy
@@ -51,11 +52,6 @@ def _matches_resume_signature(saved_info, signature, signature_data, *, use_amp,
         if name in saved_experiment:
             legacy_experiment[name] = saved_experiment[name]
     return saved_signature == _training_signature_hash({**signature_data, 'experiment': legacy_experiment})
-
-
-def atomic_json(path,value):
-    path=Path(path);temp=path.with_suffix(path.suffix+'.tmp')
-    temp.write_text(json.dumps(value,indent=2,default=str)+'\n');temp.replace(path)
 
 
 def snapshot_sources(directory, project_path, source_files=()):

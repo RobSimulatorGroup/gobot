@@ -56,10 +56,23 @@ class Ratio:
 def source_identity():
     root = Path(__file__).parent
     files = {p.name: digest(p) for p in sorted(root.glob("*.py"))}
-    # Scene compilation and kinematics also define this training experiment.
+    # Scene compilation, kinematics, and shared common implementations also define this training experiment.
     from gobot.rl import articulation, kinematics
+    from gobot.rl.common import (
+        io as common_io,
+        motion_io as common_motion_io,
+        rotation_primitives as common_rotation_primitives,
+        rotations as common_rotations,
+    )
 
-    for module in (articulation, kinematics):
+    for module in (
+        articulation,
+        kinematics,
+        common_io,
+        common_motion_io,
+        common_rotation_primitives,
+        common_rotations,
+    ):
         files[module.__name__] = digest(module.__file__)
     return files
 

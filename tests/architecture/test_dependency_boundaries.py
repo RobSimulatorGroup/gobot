@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import re
 from pathlib import Path
 
@@ -11,6 +12,72 @@ INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]')
 
 def source_files(root: Path, suffixes: set[str]) -> list[Path]:
     return sorted(path for path in root.rglob("*") if path.suffix in suffixes)
+
+
+def python_package_parts(path: Path, python_root: Path) -> tuple[str, ...]:
+    rel = path.relative_to(python_root).with_suffix("")
+    parts = rel.parts
+    if parts and parts[-1] == "__init__":
+        return parts[:-1]
+    return parts[:-1]
+
+
+def resolve_python_import_targets(
+    source_text: str, *, package_parts: tuple[str, ...], filename: str = "<string>"
+) -> list[tuple[int, str]]:
+    """Resolve all absolute module and imported-member targets from Python source."""
+    tree = ast.parse(source_text, filename=filename)
+    targets: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                targets.append((node.lineno, alias.name))
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0:
+                base_parts = tuple(node.module.split(".")) if node.module else ()
+            else:
+                ascend = node.level - 1
+                if ascend > len(package_parts):
+                    base_parts = ()
+                elif ascend == 0:
+                    base_parts = package_parts
+                else:
+                    base_parts = package_parts[:-ascend]
+                if node.module:
+                    base_parts = base_parts + tuple(node.module.split("."))
+            base = ".".join(base_parts)
+            if base:
+                targets.append((node.lineno, base))
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                member = f"{base}.{alias.name}" if base else alias.name
+                targets.append((node.lineno, member))
+    return targets
+
+
+def check_python_import_boundaries(
+    source_text: str,
+    *,
+    package_parts: tuple[str, ...],
+    forbidden_prefixes: tuple[str, ...],
+    filename: str = "<string>",
+) -> list[tuple[int, str]]:
+    """Return ``(lineno, target)`` pairs matching any forbidden module prefix."""
+    hits: list[tuple[int, str]] = []
+    seen: set[tuple[int, str]] = set()
+    for lineno, target in resolve_python_import_targets(
+        source_text, package_parts=package_parts, filename=filename
+    ):
+        if any(
+            target == prefix or target.startswith(f"{prefix}.")
+            for prefix in forbidden_prefixes
+        ):
+            entry = (lineno, target)
+            if entry not in seen:
+                seen.add(entry)
+                hits.append(entry)
+    return hits
 
 
 def main() -> int:
@@ -262,6 +329,43 @@ def main() -> int:
             if token in text:
                 violations.append(
                     f"{path.relative_to(ROOT)}: core Python package contains example-specific token {token!r}"
+                )
+
+    python_root = ROOT / "python"
+    rl_common_root = python_root / "gobot/rl/common"
+    forbidden_rl_common_prefixes = (
+        "rsl_rl",
+        "gobot.rl.training",
+        "gobot.rl.locomotion",
+        "gobot.rl.tracking",
+        "gobot.rl.supermimic",
+        "gobot.rl.motion_amp",
+    )
+    if rl_common_root.is_dir():
+        for path in source_files(rl_common_root, {".py", ".pyi"}):
+            package_parts = python_package_parts(path, python_root)
+            for lineno, name in check_python_import_boundaries(
+                path.read_text(encoding="utf-8"),
+                package_parts=package_parts,
+                forbidden_prefixes=forbidden_rl_common_prefixes,
+                filename=str(path),
+            ):
+                violations.append(
+                    f"{path.relative_to(ROOT)}:{lineno}: gobot.rl.common must not depend on {name!r}"
+                )
+
+    motion_amp_root = python_root / "gobot/rl/motion_amp"
+    if motion_amp_root.is_dir():
+        for path in source_files(motion_amp_root, {".py", ".pyi"}):
+            package_parts = python_package_parts(path, python_root)
+            for lineno, name in check_python_import_boundaries(
+                path.read_text(encoding="utf-8"),
+                package_parts=package_parts,
+                forbidden_prefixes=("gobot.rl.supermimic",),
+                filename=str(path),
+            ):
+                violations.append(
+                    f"{path.relative_to(ROOT)}:{lineno}: motion_amp must not depend on {name!r}"
                 )
 
     if violations:

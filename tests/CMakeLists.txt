@@ -839,6 +839,14 @@ set_tests_properties(test_python_test_registry PROPERTIES
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
 # Core runtime, provider, and tooling CPU tests (no MuJoCo build requirement).
+add_test(NAME test_python_rl_common
+        COMMAND ${Python3_EXECUTABLE} -S
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_rl_common.py)
+set_tests_properties(test_python_rl_common PROPERTIES
+        ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
 add_test(NAME test_python_simulation_runtime_core
         COMMAND ${Python3_EXECUTABLE} -S
                 ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q

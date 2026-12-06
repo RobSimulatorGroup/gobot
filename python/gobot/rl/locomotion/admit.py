@@ -5,8 +5,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from gobot.rl.common.io import atomic_json
 from gobot.rl.locomotion.budget import TrainingBudget
-from gobot.rl.locomotion.training import atomic_json
 
 
 def main():

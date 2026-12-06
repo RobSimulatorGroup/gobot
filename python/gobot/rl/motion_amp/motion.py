@@ -1,17 +1,17 @@
 """Numeric motion archives and scene-owned kinematics; no pickle or MJCF runtime."""
 from __future__ import annotations
-import hashlib
 import math
 from pathlib import Path
 import numpy as np
 import torch
+from gobot.rl.common.motion_io import sha256_file
 from . import rotations as rotation
 
 
 class MotionLibrary:
     def __init__(self, path, profile, name, features, kinematics, device):
         path = Path(path)
-        if hashlib.sha256(path.read_bytes()).hexdigest() != profile['files']['motions.npz']:
+        if sha256_file(path) != profile['files']['motions.npz']:
             raise ValueError('motion archive digest mismatch')
         matches = [m for m in profile['motions'] if m['name'] == name]
         if len(matches) != 1:

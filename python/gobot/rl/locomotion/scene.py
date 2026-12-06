@@ -3,74 +3,37 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Mapping, Sequence
-
-import numpy as np
+from typing import Any
 
 import gobot
-from gobot.rl.locomotion.math import find_node_by_name
+from gobot.rl.common.scene_utils import (
+    apply_mujoco_solver_settings,
+    configure_position_drives,
+    find_robot_node as _find_robot_node_by_name,
+    joint_gain_array,
+    terrain_generator_config,
+    terrain_spawn_origins,
+)
 
 from .config import VelocityTaskCfg
 
 
 def find_robot_node(context: gobot.AppContext, cfg: VelocityTaskCfg):
-    root = context.root
-    robot = root.find(cfg.robot_name) if root is not None else None
-    if robot is None:
-        robot = find_node_by_name(root, cfg.robot_name)
-    if robot is None:
-        raise RuntimeError(f"Gobot scene has no robot named {cfg.robot_name!r}")
-    return robot
-
-
-def terrain_generator_config(terrain) -> dict[str, Any]:
-    config = terrain.generator_config
-    properties = config.get("properties", config)
-    if not isinstance(properties, Mapping):
-        raise RuntimeError("Gobot scene terrain generator metadata is invalid")
-    return dict(properties)
-
-
-def terrain_spawn_origins(terrain) -> np.ndarray:
-    origins = np.asarray(getattr(terrain, "spawn_origins", []), dtype=np.float64)
-    if origins.ndim != 2 or origins.shape[1] != 3 or origins.shape[0] == 0:
-        return np.zeros((1, 3), dtype=np.float64)
-    return origins
-
-
-def joint_gain_array(value: float | Sequence[float], joint_count: int) -> np.ndarray:
-    array = np.asarray(value, dtype=np.float32)
-    if array.ndim == 0:
-        return np.full((joint_count,), float(array), dtype=np.float32)
-    array = array.reshape(-1)
-    if array.shape != (joint_count,):
-        raise ValueError(f"joint gain array must have shape ({joint_count},), got {array.shape}")
-    return array.astype(np.float32, copy=True)
+    return _find_robot_node_by_name(context.root, cfg.robot_name)
 
 
 def configure_robot_drives(robot, cfg: VelocityTaskCfg) -> None:
     if cfg.robot is None:
         raise ValueError("velocity task requires a robot profile")
-    joint_kp = joint_gain_array(cfg.kp, len(cfg.joint_names))
-    joint_kd = joint_gain_array(cfg.kd, len(cfg.joint_names))
-    for joint_index, joint_name in enumerate(cfg.joint_names):
-        joint = robot.find(joint_name) or find_node_by_name(robot, joint_name)
-        if joint is None:
-            raise RuntimeError(f"Gobot locomotion scene has no configured joint {joint_name!r}")
-        joint.drive_mode = gobot.JointDriveMode.Position
-        joint.drive_stiffness = float(joint_kp[joint_index])
-        joint.drive_damping = float(joint_kd[joint_index])
-        effort_limit = float(cfg.robot.effort_limit[joint_index])
-        joint.armature = float(cfg.robot.armature[joint_index])
-        joint.effort_limit = effort_limit
-        joint.velocity_limit = float(cfg.robot.velocity_limit[joint_index])
-        joint.force_lower_limit = -effort_limit
-        joint.force_upper_limit = effort_limit
-        joint.control_lower_limit = 0.0
-        joint.control_upper_limit = 0.0
-        joint.damping = 0.0
-        joint.friction_loss = 0.0
-
+    configure_position_drives(
+        robot,
+        joint_names=cfg.joint_names,
+        kp=cfg.kp,
+        kd=cfg.kd,
+        effort_limit=cfg.robot.effort_limit,
+        armature=cfg.robot.armature,
+        velocity_limit=cfg.robot.velocity_limit,
+    )
 
 
 def prepare_velocity_scene(
@@ -99,10 +62,7 @@ def prepare_velocity_scene(
             "integral_limit": 0.0,
         }
     )
-    if cfg.mujoco_solver_settings:
-        solver_settings = runtime_context.get_mujoco_solver_settings()
-        solver_settings.update(dict(cfg.mujoco_solver_settings))
-        runtime_context.set_mujoco_solver_settings(solver_settings)
+    apply_mujoco_solver_settings(runtime_context, cfg.mujoco_solver_settings)
     configure_robot_drives(robot, cfg)
     return runtime_context, robot, terrain
 
