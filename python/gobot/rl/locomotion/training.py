@@ -12,7 +12,6 @@ import signal
 import socket
 import subprocess
 import sys
-import tarfile
 import time
 import traceback
 import numpy as np
@@ -25,6 +24,8 @@ from gobot.rl.locomotion.manifest import build_policy_manifest, validate_policy
 from gobot.rl.locomotion.ppo import rsl_rl_train_cfg
 from gobot.rl.locomotion.motion import MotionPriorCfg, ReferenceStateInitializer
 from gobot.rl.policy import POLICY_MANIFEST_KEY, policy_manifest_from_checkpoint, write_policy_manifest_sidecar
+from gobot.rl.training.artifacts import snapshot_sources
+from gobot.rl.training.rsl_rl_loop import update_policy
 from .experiment import RunConfig
 
 
@@ -52,54 +53,6 @@ def _matches_resume_signature(saved_info, signature, signature_data, *, use_amp,
         if name in saved_experiment:
             legacy_experiment[name] = saved_experiment[name]
     return saved_signature == _training_signature_hash({**signature_data, 'experiment': legacy_experiment})
-
-
-def snapshot_sources(directory, project_path, source_files=()):
-    """Archive the installed task sources, including optional checkout build inputs."""
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    package_root = Path(__file__).resolve().parents[2]
-    project_root = Path(project_path).resolve()
-    source_roots = [(package_root / 'rl', Path('python/gobot/rl')),
-                    (package_root / 'sim', Path('python/gobot/sim')),
-                    (project_root, Path('project'))]
-    files = {}
-    excluded = {'.git', '.venv', '__pycache__', 'logs', 'build', '3rdparty',
-                'node_modules', '.cache', 'dist', 'out'}
-    output = directory.resolve()
-    for source_root, archive_root in source_roots:
-        for current, dirs, names in os.walk(source_root):
-            current = Path(current)
-            dirs[:] = [name for name in dirs if name not in excluded
-                       and not name.startswith(('build_', 'cmake-build-'))
-                       and (current / name).resolve() != output]
-            for name in names:
-                path = current / name
-                if path.suffix in {'.py', '.jscn', '.jres', '.json'}:
-                    files[str(archive_root / path.relative_to(source_root))] = path
-    for index, path in enumerate(source_files):
-        path = Path(path).resolve()
-        if not path.is_file():
-            raise FileNotFoundError(path)
-        files[f'task_sources/{index}/{path.name}'] = path
-    checkout_root = next((p for p in package_root.parents if (p / "pyproject.toml").is_file()), package_root)
-    for name in ('pyproject.toml', 'uv.lock',
-                 'include/gobot/simulation/locomotion_command_runtime.hpp',
-                 'src/gobot/simulation/locomotion_command_runtime.cpp',
-                 'src/gobot/simulation/locomotion_batch_runtime.cpp',
-                 'include/gobot/simulation/locomotion_batch_runtime.hpp',
-                 'src/gobot/python/manual_bindings/manual_binding_app_context.cpp'):
-        path = checkout_root / name
-        if path.is_file():
-            files[name] = path
-    digest = hashlib.sha256()
-    with tarfile.open(directory / 'sources.tar.gz', 'w:gz') as archive:
-        for name, path in sorted(files.items()):
-            digest.update(name.encode())
-            digest.update(path.read_bytes())
-            archive.add(path, arcname=name)
-    (directory / 'sources.sha256').write_text(digest.hexdigest() + '\n')
-    return digest.hexdigest()
 
 
 def agent_config(exp, *, experiment_name='velocity'):
@@ -201,41 +154,6 @@ def restore_rng(rng, device):
     torch.set_rng_state(rng['torch'].cpu())
     if rng['cuda'] is not None:
         torch.cuda.set_rng_state(rng['cuda'].cpu(), device)
-
-
-def update_policy(algorithm, environment, observation, steps, record=None, distributed=None, timings=None):
-    """Use RSL-RL's rollout, GAE and PPO update without modifying the optimizer."""
-    from rsl_rl.utils import check_nan
-
-    def clock():
-        device = getattr(environment, "device", "cpu")
-        if str(device).startswith("cuda"):
-            torch.cuda.synchronize(device)
-        return time.monotonic()
-
-    started = clock() if timings is not None else 0.
-    error = None
-    try:
-        with torch.inference_mode():
-            for _ in range(steps):
-                action = algorithm.act(observation)
-                observation, reward, done, extras = environment.step(action)
-                check_nan(observation, reward, done)
-                algorithm.process_env_step(observation, reward, done, extras)
-                if record is not None:
-                    record(action, reward, done, extras)
-            collected = clock() if timings is not None else 0.
-            algorithm.compute_returns(observation)
-    except Exception as caught:
-        error = caught
-    if distributed is not None:
-        distributed.check_error(error, phase='rollout')
-    elif error is not None:
-        raise error
-    losses = algorithm.update()
-    if timings is not None:
-        timings.update(collection_s=collected - started, learning_s=clock() - collected)
-    return observation, losses
 
 
 def build_algorithm(environment, config, device, distributed):

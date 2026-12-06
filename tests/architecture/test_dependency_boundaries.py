@@ -80,6 +80,54 @@ def check_python_import_boundaries(
     return hits
 
 
+RL_TASK_PACKAGES = (
+    "gobot.rl.locomotion",
+    "gobot.rl.tracking",
+    "gobot.rl.supermimic",
+    "gobot.rl.motion_amp",
+)
+
+RL_TRAINING_TASK_ADAPTERS = {
+    "locomotion.py": "gobot.rl.locomotion",
+}
+
+RL_TRAINING_TASK_ADAPTER_MODULES = {
+    rel_name: "gobot.rl.training." + Path(rel_name).with_suffix("").as_posix().replace("/", ".")
+    for rel_name in RL_TRAINING_TASK_ADAPTERS
+}
+
+RL_TRAINING_RSL_RL_ALLOWED = frozenset({"rsl_rl_loop.py", *RL_TRAINING_TASK_ADAPTERS})
+
+# PR 3 removes the sole remaining tracking/distributed.py -> gobot.rl.locomotion exception.
+RL_TASK_PACKAGE_EXCEPTIONS = {
+    ("tracking", "distributed.py"): ("gobot.rl.locomotion",),
+}
+
+
+def rl_training_forbidden_prefixes(rel_name: str) -> tuple[str, ...]:
+    """Return forbidden import prefixes for a module inside ``gobot.rl.training``."""
+    allowed_task = RL_TRAINING_TASK_ADAPTERS.get(rel_name)
+    forbidden = [pkg for pkg in RL_TASK_PACKAGES if pkg != allowed_task]
+    for adapter_rel, adapter_mod in RL_TRAINING_TASK_ADAPTER_MODULES.items():
+        if adapter_rel != rel_name:
+            forbidden.append(adapter_mod)
+    if rel_name not in RL_TRAINING_RSL_RL_ALLOWED:
+        forbidden.append("rsl_rl")
+    return tuple(forbidden)
+
+
+def rl_task_forbidden_prefixes(short_name: str, rel_name: str) -> tuple[str, ...]:
+    """Return forbidden import prefixes for a module inside an RL task package."""
+    task_pkg = f"gobot.rl.{short_name}"
+    exempt = set(RL_TASK_PACKAGE_EXCEPTIONS.get((short_name, rel_name), ()))
+    forbidden = [pkg for pkg in RL_TASK_PACKAGES if pkg != task_pkg and pkg not in exempt]
+    for adapter_rel, adapter_mod in RL_TRAINING_TASK_ADAPTER_MODULES.items():
+        adapter_task = RL_TRAINING_TASK_ADAPTERS[adapter_rel]
+        if adapter_task != task_pkg and adapter_mod not in exempt:
+            forbidden.append(adapter_mod)
+    return tuple(forbidden)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--build-dir", type=Path)
@@ -354,18 +402,50 @@ def main() -> int:
                     f"{path.relative_to(ROOT)}:{lineno}: gobot.rl.common must not depend on {name!r}"
                 )
 
-    motion_amp_root = python_root / "gobot/rl/motion_amp"
-    if motion_amp_root.is_dir():
-        for path in source_files(motion_amp_root, {".py", ".pyi"}):
+    # Module-level dependency guards for gobot.rl.training:
+    # - Shared infrastructure modules must never import any task package or task adapter.
+    # - Only rsl_rl_loop.py (and explicit task adapters) may depend on rsl_rl.
+    # - locomotion.py is explicitly classified as a locomotion task adapter.
+    rl_training_root = python_root / "gobot/rl/training"
+    if rl_training_root.is_dir():
+        for path in source_files(rl_training_root, {".py", ".pyi"}):
+            rel_name = path.relative_to(rl_training_root).as_posix()
+            package_parts = python_package_parts(path, python_root)
+            allowed_task = RL_TRAINING_TASK_ADAPTERS.get(rel_name)
+            forbidden = rl_training_forbidden_prefixes(rel_name)
+            for lineno, name in check_python_import_boundaries(
+                path.read_text(encoding="utf-8"),
+                package_parts=package_parts,
+                forbidden_prefixes=forbidden,
+                filename=str(path),
+            ):
+                role = (
+                    f"gobot.rl.training task adapter {rel_name}"
+                    if allowed_task is not None
+                    else f"shared gobot.rl.training module {rel_name}"
+                )
+                violations.append(
+                    f"{path.relative_to(ROOT)}:{lineno}: {role} must not depend on {name!r}"
+                )
+
+    # Task-package DAG guards (also block cross-task imports via gobot.rl.training task adapters).
+    for task_pkg in RL_TASK_PACKAGES:
+        short_name = task_pkg.rsplit(".", 1)[-1]
+        pkg_root = python_root / "gobot/rl" / short_name
+        if not pkg_root.is_dir():
+            continue
+        for path in source_files(pkg_root, {".py", ".pyi"}):
+            rel_name = path.relative_to(pkg_root).as_posix()
+            forbidden = rl_task_forbidden_prefixes(short_name, rel_name)
             package_parts = python_package_parts(path, python_root)
             for lineno, name in check_python_import_boundaries(
                 path.read_text(encoding="utf-8"),
                 package_parts=package_parts,
-                forbidden_prefixes=("gobot.rl.supermimic",),
+                forbidden_prefixes=forbidden,
                 filename=str(path),
             ):
                 violations.append(
-                    f"{path.relative_to(ROOT)}:{lineno}: motion_amp must not depend on {name!r}"
+                    f"{path.relative_to(ROOT)}:{lineno}: {short_name} must not depend on {name!r}"
                 )
 
     if violations:

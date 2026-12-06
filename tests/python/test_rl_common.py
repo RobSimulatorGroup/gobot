@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import inspect
 import json
 import math
 from pathlib import Path
+import tarfile
 from types import SimpleNamespace
 
 import numpy as np
@@ -334,16 +336,100 @@ def test_python_import_boundary_checker_positive_and_negative():
         assert any(target == expected_target for _, target in hits), (snippet, hits)
 
     amp_pkg = ("gobot", "rl", "motion_amp")
+    amp_forbidden = mod.rl_task_forbidden_prefixes("motion_amp", "training.py")
     for snippet, expected_target in (
         ("from gobot.rl import supermimic", "gobot.rl.supermimic"),
         ("from ...rl import supermimic", "gobot.rl.supermimic"),
         ("from .. import supermimic", "gobot.rl.supermimic"),
         ("import gobot.rl.supermimic.rotations", "gobot.rl.supermimic.rotations"),
+        ("from gobot.rl.locomotion.training import snapshot_sources", "gobot.rl.locomotion.training"),
+        ("from ..locomotion import logger", "gobot.rl.locomotion"),
+        ("from gobot.rl.training import locomotion", "gobot.rl.training.locomotion"),
+        ("from ..training.locomotion import LocomotionTrainConfig", "gobot.rl.training.locomotion"),
     ):
         hits = mod.check_python_import_boundaries(
-            snippet, package_parts=amp_pkg, forbidden_prefixes=("gobot.rl.supermimic",)
+            snippet,
+            package_parts=amp_pkg,
+            forbidden_prefixes=amp_forbidden,
         )
         assert any(target == expected_target for _, target in hits), (snippet, hits)
+
+    # Module-level training boundaries: shared training modules forbid all task packages,
+    # task adapters (e.g. gobot.rl.training.locomotion), and rsl_rl (except rsl_rl_loop.py),
+    # while training/locomotion.py is allowed to import gobot.rl.locomotion.
+    training_pkg = ("gobot", "rl", "training")
+    shared_training_forbidden = mod.rl_training_forbidden_prefixes("artifacts.py")
+    assert (
+        mod.check_python_import_boundaries(
+            "from gobot.rl.common.io import atomic_json\nfrom .workflow import TrainingSpec\n",
+            package_parts=training_pkg,
+            forbidden_prefixes=shared_training_forbidden,
+        )
+        == []
+    )
+    for snippet, expected_target in (
+        ("from gobot.rl import locomotion", "gobot.rl.locomotion"),
+        ("from .. import tracking", "gobot.rl.tracking"),
+        ("from ...rl.motion_amp import training", "gobot.rl.motion_amp"),
+        ("from rsl_rl.utils import check_nan", "rsl_rl.utils"),
+        ("from . import locomotion", "gobot.rl.training.locomotion"),
+        ("from .locomotion import LocomotionTrainConfig", "gobot.rl.training.locomotion"),
+        ("from gobot.rl.training import locomotion", "gobot.rl.training.locomotion"),
+        ("import gobot.rl.training.locomotion", "gobot.rl.training.locomotion"),
+    ):
+        hits = mod.check_python_import_boundaries(
+            snippet, package_parts=training_pkg, forbidden_prefixes=shared_training_forbidden
+        )
+        assert any(target == expected_target for _, target in hits), (snippet, hits)
+
+    # rsl_rl_loop.py may import rsl_rl but still forbids task adapters and task packages.
+    rsl_loop_forbidden = mod.rl_training_forbidden_prefixes("rsl_rl_loop.py")
+    assert (
+        mod.check_python_import_boundaries(
+            "from rsl_rl.utils import check_nan\n",
+            package_parts=training_pkg,
+            forbidden_prefixes=rsl_loop_forbidden,
+        )
+        == []
+    )
+    hits = mod.check_python_import_boundaries(
+        "from . import locomotion",
+        package_parts=training_pkg,
+        forbidden_prefixes=rsl_loop_forbidden,
+    )
+    assert any(target == "gobot.rl.training.locomotion" for _, target in hits)
+
+    loco_adapter_forbidden = mod.rl_training_forbidden_prefixes("locomotion.py")
+    assert (
+        mod.check_python_import_boundaries(
+            "from gobot.rl.locomotion.experiment import RunConfig\nfrom ..locomotion.training import run\n",
+            package_parts=training_pkg,
+            forbidden_prefixes=loco_adapter_forbidden,
+        )
+        == []
+    )
+    hits = mod.check_python_import_boundaries(
+        "from .. import tracking",
+        package_parts=training_pkg,
+        forbidden_prefixes=loco_adapter_forbidden,
+    )
+    assert any(target == "gobot.rl.tracking" for _, target in hits)
+
+    # Task packages cannot bypass DAG via another task's training adapter, while locomotion may use its own.
+    assert (
+        mod.check_python_import_boundaries(
+            "from gobot.rl.training.locomotion import training_spec\n",
+            package_parts=("gobot", "rl", "locomotion"),
+            forbidden_prefixes=mod.rl_task_forbidden_prefixes("locomotion", "presets.py"),
+        )
+        == []
+    )
+    hits = mod.check_python_import_boundaries(
+        "from gobot.rl.training import locomotion",
+        package_parts=("gobot", "rl", "tracking"),
+        forbidden_prefixes=mod.rl_task_forbidden_prefixes("tracking", "training.py"),
+    )
+    assert any(target == "gobot.rl.training.locomotion" for _, target in hits)
 
 
 def test_io_and_motion_io_primitives(tmp_path):
@@ -428,3 +514,342 @@ def test_scene_utils_primitives():
     )
     scene_utils.apply_mujoco_solver_settings(ctx, {"ls_iterations": 20})
     assert state == {"iterations": 10, "ls_iterations": 20}
+
+
+def test_prepare_robot_scene_and_velocity_adapter():
+    import gobot
+    from gobot.rl.locomotion.scene import prepare_velocity_scene
+
+    joints = {
+        "hip": SimpleNamespace(name="hip"),
+        "knee": SimpleNamespace(name="knee"),
+    }
+    robot = SimpleNamespace(
+        name="g1",
+        type="Robot3D",
+        children=tuple(joints.values()),
+        find=lambda name: joints.get(name),
+    )
+    terrain = SimpleNamespace(name="Terrain", generation_error="")
+    bad_terrain = SimpleNamespace(name="BadTerrain", generation_error="heightfield failed")
+    root = SimpleNamespace(
+        name="World",
+        type="Node3D",
+        children=(robot,),
+        find=lambda name: {
+            "g1": robot,
+            "Terrain": terrain,
+            "BadTerrain": bad_terrain,
+        }.get(name),
+    )
+
+    calls = []
+    solver_state = {"iterations": 4}
+    ctx = SimpleNamespace(
+        root=root,
+        fixed_time_step=0.0,
+        set_project_path=lambda path: calls.append(("project", path)),
+        load_scene=lambda path: calls.append(("load", path)),
+        set_default_joint_gains=lambda gains: calls.append(("default_gains", gains)),
+        get_mujoco_solver_settings=lambda: dict(solver_state),
+        set_mujoco_solver_settings=lambda updated: solver_state.update(updated),
+    )
+
+    out_ctx, out_robot, out_terrain = scene_utils.prepare_robot_scene(
+        project_path=".",
+        scene_path="res://world.jscn",
+        robot_name="g1",
+        physics_dt=0.005,
+        joint_names=("hip", "knee"),
+        kp=(120.0, 80.0),
+        kd=(4.0, 2.0),
+        effort_limit=(50.0, 40.0),
+        armature=(0.01, 0.02),
+        velocity_limit=(20.0, 15.0),
+        solver_settings={"iterations": 10},
+        terrain_node_path="Terrain",
+        context=ctx,
+        load_scene=True,
+    )
+    assert out_ctx is ctx
+    assert out_robot is robot
+    assert out_terrain is terrain
+    assert ctx.fixed_time_step == pytest.approx(0.005)
+    assert solver_state["iterations"] == 10
+    assert calls[0][0] == "project"
+    assert calls[1] == ("load", "res://world.jscn")
+    assert calls[2] == (
+        "default_gains",
+        {
+            "position_stiffness": 120.0,
+            "velocity_damping": 4.0,
+            "integral_gain": 0.0,
+            "integral_limit": 0.0,
+        },
+    )
+    assert joints["hip"].drive_mode == gobot.JointDriveMode.Position
+    assert joints["hip"].drive_stiffness == pytest.approx(120.0)
+    assert joints["knee"].drive_damping == pytest.approx(2.0)
+    assert joints["knee"].force_lower_limit == pytest.approx(-40.0)
+    assert joints["knee"].force_upper_limit == pytest.approx(40.0)
+
+    # load_scene=False and terrain_node_path=None skip scene reload and terrain validation.
+    calls.clear()
+    _, _, no_terrain = scene_utils.prepare_robot_scene(
+        project_path=".",
+        scene_path="res://world.jscn",
+        robot_name="g1",
+        physics_dt=0.005,
+        joint_names=("hip",),
+        kp=50.0,
+        kd=2.0,
+        effort_limit=(30.0,),
+        armature=(0.01,),
+        velocity_limit=(10.0,),
+        terrain_node_path=None,
+        context=ctx,
+        load_scene=False,
+    )
+    assert no_terrain is None
+    assert not any(tag == "load" for tag, _ in calls)
+
+    with pytest.raises(RuntimeError, match="missing or invalid terrain"):
+        scene_utils.prepare_robot_scene(
+            project_path=".",
+            scene_path="res://world.jscn",
+            robot_name="g1",
+            physics_dt=0.005,
+            joint_names=("hip",),
+            kp=50.0,
+            kd=2.0,
+            effort_limit=(30.0,),
+            armature=(0.01,),
+            velocity_limit=(10.0,),
+            terrain_node_path="BadTerrain",
+            context=ctx,
+            load_scene=False,
+        )
+
+    with pytest.raises(ValueError, match="velocity task requires a robot profile"):
+        prepare_velocity_scene(SimpleNamespace(robot=None), context=ctx)
+
+
+def test_training_artifacts_snapshot_sources(tmp_path):
+    from gobot.rl.locomotion import training as loco_training
+    from gobot.rl.training.artifacts import snapshot_sources
+
+    assert loco_training.snapshot_sources is snapshot_sources
+
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    (project_dir / "world.jscn").write_text('{"__VERSION__": 2}\n')
+    (project_dir / "notes.txt").write_text("ignored non-source file\n")
+    extra = tmp_path / "custom_task.py"
+    extra.write_text("TASK = 'demo'\n")
+
+    # Place output inside project_dir to confirm snapshot_sources excludes its own output dir.
+    out_dir = project_dir / "run_out"
+    digest_a = snapshot_sources(out_dir, project_dir, source_files=(extra,))
+    assert len(digest_a) == 64
+    assert (out_dir / "sources.sha256").read_text().strip() == digest_a
+
+    with tarfile.open(out_dir / "sources.tar.gz", "r:gz") as archive:
+        names = set(archive.getnames())
+
+    assert "python/gobot/rl/training/artifacts.py" in names
+    assert "python/gobot/rl/common/rotations.py" in names
+    assert "project/world.jscn" in names
+    assert "project/notes.txt" not in names
+    assert "task_sources/0/custom_task.py" in names
+    assert not any(name.startswith("project/run_out/") for name in names)
+
+    # Identical inputs produce identical digest; mutating a project file changes the digest.
+    out_dir_b = tmp_path / "run_out_b"
+    digest_b = snapshot_sources(out_dir_b, project_dir, source_files=(extra,))
+    assert digest_b == digest_a
+
+    (project_dir / "world.jscn").write_text('{"__VERSION__": 2, "edited": true}\n')
+    digest_c = snapshot_sources(tmp_path / "run_out_c", project_dir, source_files=(extra,))
+    assert digest_c != digest_a
+
+    with pytest.raises(FileNotFoundError):
+        snapshot_sources(tmp_path / "missing", project_dir, source_files=(tmp_path / "absent.py",))
+
+
+def test_training_cpu_logger_bookkeeping():
+    from gobot.rl.locomotion import logger as loco_logger
+    from gobot.rl.training.logging import (
+        _install_cpu_logger_bookkeeping,
+        install_cpu_logger_bookkeeping,
+    )
+
+    assert loco_logger.install_cpu_logger_bookkeeping is install_cpu_logger_bookkeeping
+    assert loco_logger._install_cpu_logger_bookkeeping is install_cpu_logger_bookkeeping
+    assert _install_cpu_logger_bookkeeping is install_cpu_logger_bookkeeping
+
+    logger = SimpleNamespace(
+        device="cuda:0",
+        writer=None,
+        ep_extras=[],
+        cur_reward_sum=torch.zeros(2),
+        cur_episode_length=torch.zeros(2),
+        cur_ereward_sum=torch.zeros(2),
+        cur_ireward_sum=torch.zeros(2),
+        rewbuffer=[],
+        lenbuffer=[],
+        erewbuffer=[],
+        irewbuffer=[],
+    )
+    install_cpu_logger_bookkeeping(logger)
+    assert logger.device == "cpu"
+
+    # No-op while writer is None.
+    logger.process_env_step(torch.tensor([1.0, 2.0]), torch.tensor([1, 0]), {"episode": {"x": torch.tensor(3.0)}})
+    assert logger.rewbuffer == []
+    assert logger.ep_extras == []
+
+    logger.writer = object()
+    logger.process_env_step(
+        torch.tensor([1.5, 2.0]),
+        torch.tensor([False, False]),
+        {"episode": {"scalar": torch.tensor(4.5), "vec": torch.tensor([1.0, 2.0])}},
+        intrinsic_rewards=torch.tensor([0.5, 0.25]),
+    )
+    assert logger.ep_extras[0]["scalar"] == pytest.approx(4.5)
+    assert isinstance(logger.ep_extras[0]["scalar"], float)
+    assert logger.ep_extras[0]["vec"].device.type == "cpu"
+    assert logger.rewbuffer == []
+
+    logger.process_env_step(
+        torch.tensor([0.5, 3.0]),
+        torch.tensor([True, False]),
+        {"log": {"loss": torch.tensor(0.1)}},
+        intrinsic_rewards=torch.tensor([0.5, 0.25]),
+    )
+    assert logger.rewbuffer == [pytest.approx(3.0)]
+    assert logger.lenbuffer == [pytest.approx(2.0)]
+    assert logger.erewbuffer == [pytest.approx(2.0)]
+    assert logger.irewbuffer == [pytest.approx(1.0)]
+    assert float(logger.cur_reward_sum[0]) == 0.0
+    assert float(logger.cur_episode_length[0]) == 0.0
+    assert float(logger.cur_reward_sum[1]) == pytest.approx(5.5)
+
+
+def test_training_rsl_rl_update_policy():
+    from gobot.rl.locomotion import training as loco_training
+    from gobot.rl.training.rsl_rl_loop import update_policy
+
+    assert loco_training.update_policy is update_policy
+    assert list(inspect.signature(update_policy).parameters) == [
+        "algorithm",
+        "environment",
+        "observation",
+        "steps",
+        "record",
+        "distributed",
+        "timings",
+    ]
+
+    events = []
+    recorded = []
+    timings = {}
+
+    class FakeAlgo:
+        def act(self, obs):
+            events.append(("act", int(obs["step"].item())))
+            return torch.ones(2, 1)
+
+        def process_env_step(self, obs, reward, done, extras):
+            events.append(("process", int(obs["step"].item())))
+
+        def compute_returns(self, obs):
+            events.append(("compute_returns", int(obs["step"].item())))
+
+        def update(self):
+            events.append(("update", None))
+            return {"value": 0.25, "surrogate": -0.1}
+
+    step_counter = {"n": 0}
+
+    class FakeEnv:
+        device = "cpu"
+
+        def step(self, action):
+            step_counter["n"] += 1
+            obs = {"step": torch.tensor([float(step_counter["n"])]), "actor": torch.zeros(2, 1)}
+            events.append(("step", step_counter["n"]))
+            return obs, torch.ones(2), torch.zeros(2, dtype=torch.bool), {"i": step_counter["n"]}
+
+    class FakeDistributed:
+        def check_error(self, error, *, phase):
+            events.append(("check_error", phase, error))
+            if error is not None:
+                raise error
+
+    final_obs, losses = update_policy(
+        algorithm=FakeAlgo(),
+        environment=FakeEnv(),
+        observation={"step": torch.tensor([0.0]), "actor": torch.zeros(2, 1)},
+        steps=2,
+        record=lambda a, r, d, e: recorded.append(e["i"]),
+        distributed=FakeDistributed(),
+        timings=timings,
+    )
+    assert int(final_obs["step"].item()) == 2
+    assert losses == {"value": 0.25, "surrogate": -0.1}
+    assert recorded == [1, 2]
+    assert events == [
+        ("act", 0),
+        ("step", 1),
+        ("process", 1),
+        ("act", 1),
+        ("step", 2),
+        ("process", 2),
+        ("compute_returns", 2),
+        ("check_error", "rollout", None),
+        ("update", None),
+    ]
+    assert timings["collection_s"] >= 0.0 and timings["learning_s"] >= 0.0
+
+    # Rollout error must be synchronized via distributed.check_error before skipping update().
+    error_events = []
+
+    class FailingEnv:
+        device = "cpu"
+
+        def step(self, action):
+            raise RuntimeError("boom")
+
+    class RecordingDistributed:
+        def check_error(self, error, *, phase):
+            error_events.append((phase, type(error).__name__))
+            raise error
+
+    class GuardAlgo(FakeAlgo):
+        def update(self):
+            pytest.fail("algorithm.update() must not run after rollout error")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        update_policy(
+            GuardAlgo(),
+            FailingEnv(),
+            {"step": torch.tensor([0.0])},
+            2,
+            distributed=RecordingDistributed(),
+        )
+    assert error_events == [("rollout", "RuntimeError")]
+
+
+def test_training_stdlib_modules_avoid_heavy_imports():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; "
+        "import gobot.rl.training.status; "
+        "import gobot.rl.training.artifacts; "
+        "assert 'torch' not in sys.modules, 'torch leaked into stdlib training module'; "
+        "assert 'rsl_rl' not in sys.modules, 'rsl_rl leaked into stdlib training module'"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr

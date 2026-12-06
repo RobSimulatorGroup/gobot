@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
 import numpy as np
@@ -128,6 +129,62 @@ def configure_position_drives(
         joint.friction_loss = 0.0
 
 
+def prepare_robot_scene(
+    *,
+    project_path: str | Path,
+    scene_path: str,
+    robot_name: str,
+    physics_dt: float,
+    joint_names: Sequence[str],
+    kp: float | Sequence[float],
+    kd: float | Sequence[float],
+    effort_limit: Sequence[float],
+    armature: Sequence[float],
+    velocity_limit: Sequence[float],
+    solver_settings: Mapping[str, Any] | None = None,
+    terrain_node_path: str | None = None,
+    context: Any | None = None,
+    load_scene: bool = True,
+) -> tuple[Any, Any, Any]:
+    """Load and configure a robot scene with explicit physics, solver, and PD drive settings."""
+    import gobot
+
+    runtime_context = context if context is not None else gobot.app.context()
+    runtime_context.set_project_path(str(Path(project_path).resolve()))
+    if load_scene:
+        runtime_context.load_scene(scene_path)
+    robot = find_robot_node(runtime_context.root, robot_name)
+    terrain = None
+    if terrain_node_path is not None:
+        terrain = runtime_context.root.find(terrain_node_path)
+        if terrain is None or terrain.generation_error:
+            raise RuntimeError(f"missing or invalid terrain at {terrain_node_path!r}")
+
+    runtime_context.fixed_time_step = float(physics_dt)
+    kp_array = joint_gain_array(kp, len(joint_names))
+    kd_array = joint_gain_array(kd, len(joint_names))
+    if len(kp_array) > 0:
+        runtime_context.set_default_joint_gains(
+            {
+                "position_stiffness": float(kp_array[0]),
+                "velocity_damping": float(kd_array[0]),
+                "integral_gain": 0.0,
+                "integral_limit": 0.0,
+            }
+        )
+    apply_mujoco_solver_settings(runtime_context, solver_settings)
+    configure_position_drives(
+        robot,
+        joint_names=joint_names,
+        kp=kp_array,
+        kd=kd_array,
+        effort_limit=effort_limit,
+        armature=armature,
+        velocity_limit=velocity_limit,
+    )
+    return runtime_context, robot, terrain
+
+
 __all__ = [
     "apply_mujoco_solver_settings",
     "configure_position_drives",
@@ -136,6 +193,7 @@ __all__ = [
     "iter_nodes",
     "joint_gain_array",
     "node_names_by_type",
+    "prepare_robot_scene",
     "terrain_generator_config",
     "terrain_spawn_origins",
 ]

@@ -19,8 +19,9 @@ from gobot.rl.rsl_rl import (
 from gobot.rl.training import TrainingSpec
 from gobot.rl.training.workflow import config_dict
 from gobot.rl.training.status import write_json
-from gobot.rl.locomotion.logger import _install_cpu_logger_bookkeeping
-from gobot.rl.locomotion.training import snapshot_sources, update_policy
+from gobot.rl.training.artifacts import snapshot_sources
+from gobot.rl.training.logging import install_cpu_logger_bookkeeping
+from gobot.rl.training.rsl_rl_loop import update_policy
 from .distributed import DistributedTraining, cpu_state, resolve_config, state_digest
 from .config import TrackingConfig, ALGORITHM
 from .env import TrackingEnv
@@ -114,7 +115,7 @@ class Runner(OnPolicyRunner):
         self.signature = signature
         self.metadata = metadata
         super().__init__(env, agent, str(output), device)
-        _install_cpu_logger_bookkeeping(self.logger)
+        install_cpu_logger_bookkeeping(self.logger)
 
     def _configure_multi_gpu(self):
         # The launcher initializes NCCL (or Gloo for CPU tests) exactly once.
