@@ -2,11 +2,12 @@
 from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
-import hashlib
 import json
 import math
 import numpy as np
 import torch
+from gobot.rl.common.motion_io import sha256_file, validate_unique_names
+from gobot.rl.common.rotations import quat_rotate_inverse
 
 
 @dataclass(frozen=True)
@@ -43,9 +44,7 @@ class MotionPriorCfg:
 
 
 def quat_inverse_apply(q, vector):
-    xyz, scalar = q[..., 1:], q[..., :1]
-    t = 2 * torch.cross(xyz.expand_as(vector), vector, dim=-1)
-    return vector - scalar * t + torch.cross(xyz.expand_as(vector), t, dim=-1)
+    return quat_rotate_inverse(q, vector)
 
 
 @dataclass(frozen=True)
@@ -58,11 +57,7 @@ class MotionFeatureSpec:
     def __post_init__(self):
         for field in ("joint_names", "link_names"):
             value = getattr(self, field)
-            if isinstance(value, (str, bytes)):
-                raise ValueError(f"motion {field} must be a sequence of names")
-            names = tuple(value)
-            if any(not isinstance(name, str) or not name for name in names) or len(set(names)) != len(names):
-                raise ValueError(f"motion {field} must contain unique nonempty names")
+            names = validate_unique_names(value, label=f"motion {field}")
             object.__setattr__(self, field, names)
         if not self.joint_names:
             raise ValueError("motion feature layout requires named joints")
@@ -206,7 +201,7 @@ class MotionDataset:
     def __init__(self,path,*,device='cpu',seed=42,split='train',tolerances=(.25,.15,.35)):
         cfg = path if isinstance(path, MotionDatasetCfg) else MotionDatasetCfg(str(path))
         path = Path(cfg.path)
-        self.digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.digest = sha256_file(path)
         pairs, labels, roots, joints = [], [], [], []
         with np.load(path, allow_pickle=False) as data:
             self.metadata = json.loads(str(data['metadata']))

@@ -1,6 +1,6 @@
 """XY​​ZW motion features and the reference clip interpolation convention."""
 import torch
-from gobot.rl.supermimic.rotation_primitives import matrix_from_quat
+from gobot.rl.common.rotations import matrix_from_quat
 
 
 def quat_to_matrix(q):

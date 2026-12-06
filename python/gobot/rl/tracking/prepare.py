@@ -173,7 +173,7 @@ def prepare(
         # mesh assets remain explicit absolute references to the source project.
         context.root.set("script", None)
         robot_document = json.loads((Path(cfg.project_path) / "g1.jscn").read_text())
-        from gobot.rl.locomotion.math import find_node_by_name
+        from gobot.rl.common.scene_utils import find_node_by_name
 
         drive_fields = (
             "drive_mode",

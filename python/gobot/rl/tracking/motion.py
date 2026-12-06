@@ -7,6 +7,14 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from gobot.rl.common.motion_io import (
+    resolve_name_indices,
+    sha256_file,
+    validate_finite_array,
+    validate_unique_names,
+    validate_unit_quaternions,
+)
+
 FIELDS = (
     "joint_pos",
     "joint_vel",
@@ -22,7 +30,7 @@ class Motion:
         self, path, joint_names, body_names, *, dt=0.02, device="cpu", layout=None
     ):
         path = Path(path)
-        self.digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.digest = sha256_file(path)
         names = json.loads(Path(layout).read_text()) if layout is not None else {}
         with np.load(path, allow_pickle=False) as archive:
             for key in ("joint_names", "body_names", "fps"):
@@ -46,12 +54,9 @@ class Motion:
                 )
             self.fps = float(fps[0])
             for key in ("joint_names", "body_names"):
-                if (
-                    not isinstance(names[key], list)
-                    or not all(isinstance(n, str) and n for n in names[key])
-                    or len(set(names[key])) != len(names[key])
-                ):
+                if not isinstance(names[key], list):
                     raise ValueError(f"{key} must be a unique name array")
+                validate_unique_names(names[key], label=key)
             ji = self._indices(names["joint_names"], joint_names)
             bi = self._indices(names["body_names"], body_names)
             self.layout_digest = hashlib.sha256(
@@ -61,7 +66,6 @@ class Motion:
             if self.frames < 2:
                 raise ValueError("motion requires at least two frames")
             for key in FIELDS:
-                a = np.asarray(archive[key], dtype=np.float32)
                 is_joint = key.startswith("joint_")
                 expected = (
                     (self.frames, len(names["joint_names"]))
@@ -72,24 +76,18 @@ class Motion:
                         4 if "quat" in key else 3,
                     )
                 )
-                if a.shape != expected or not np.isfinite(a).all():
-                    raise ValueError(f"{key} must be finite with shape {expected}")
+                a = validate_finite_array(
+                    archive[key], expected, label=key, dtype=np.float32
+                )
                 a = a[:, ji if is_joint else bi]
                 if "quat" in key:
-                    norms = np.linalg.norm(a, axis=-1, keepdims=True)
-                    if not np.allclose(norms, 1, atol=1e-3):
-                        raise ValueError(
-                            "body_quat_w must contain unit wxyz quaternions"
-                        )
+                    validate_unit_quaternions(a, label="body_quat_w", atol=1e-3)
                     # Preserve the shared reference bytes; the native loader does not renormalize.
                 setattr(self, key, torch.as_tensor(a.copy(), device=device))
 
     @staticmethod
     def _indices(source, desired):
-        missing = set(desired) - set(source)
-        if missing:
-            raise ValueError(f"missing motion names: {sorted(missing)}")
-        return [source.index(n) for n in desired]
+        return resolve_name_indices(source, desired, label="motion names")
 
     def bodies(self, frames):
         return tuple(getattr(self, key)[frames] for key in FIELDS[2:])

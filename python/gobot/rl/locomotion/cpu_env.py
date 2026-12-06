@@ -63,16 +63,10 @@ def _quat_rotate_inv_batch(vectors: np.ndarray, quaternions: np.ndarray) -> np.n
     return (vectors + q_w * t + np.cross(q_xyz, t)).astype(np.float32, copy=False)
 
 
-def _iter_nodes(node):
-    if node is None:
-        return
-    yield node
-    for child in node.children:
-        yield from _iter_nodes(child)
-
-
-def _node_names_by_type(root, type_name: str) -> list[str]:
-    return [node.name for node in _iter_nodes(root) if getattr(node, "type", "") == type_name]
+from gobot.rl.common.scene_utils import (
+    iter_nodes as _iter_nodes,
+    node_names_by_type as _node_names_by_type,
+)
 
 
 class CpuVelocityEnv(LocomotionBatchEnv):

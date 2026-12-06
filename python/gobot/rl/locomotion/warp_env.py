@@ -39,37 +39,17 @@ from .training_state import (
 )
 from .config import VELOCITY_REWARD_TERM_NAMES, VelocityTaskCfg
 from .terms import posture_std, locomotion_failure_mask
-from .math import find_node_by_name
 from .curriculum import command_displacement_step, displacement_masks
+from gobot.rl.common.rotations import (
+    quat_from_yaw as _quat_from_yaw,
+    quat_rotate as _quat_apply,
+    quat_rotate_inverse as _quat_apply_inverse,
+    wrap_to_pi as _wrap_to_pi,
+)
+from gobot.rl.common.scene_utils import find_node_by_name
 
 
 _CONTACT_HISTORY_LENGTH = 4
-
-
-def _quat_apply(quaternion: torch.Tensor, vector: torch.Tensor) -> torch.Tensor:
-    xyz = quaternion[..., 1:4]
-    scalar = quaternion[..., 0:1]
-    cross = 2.0 * torch.cross(xyz, vector, dim=-1)
-    return vector + scalar * cross + torch.cross(xyz, cross, dim=-1)
-
-
-def _quat_apply_inverse(quaternion: torch.Tensor, vector: torch.Tensor) -> torch.Tensor:
-    xyz = quaternion[..., 1:4]
-    scalar = quaternion[..., 0:1]
-    cross = 2.0 * torch.cross(xyz, vector, dim=-1)
-    return vector - scalar * cross + torch.cross(xyz, cross, dim=-1)
-
-
-def _quat_from_yaw(yaw: torch.Tensor) -> torch.Tensor:
-    half = 0.5 * yaw
-    result = torch.zeros((*yaw.shape, 4), dtype=yaw.dtype, device=yaw.device)
-    result[..., 0] = torch.cos(half)
-    result[..., 3] = torch.sin(half)
-    return result
-
-
-def _wrap_to_pi(angle: torch.Tensor) -> torch.Tensor:
-    return torch.remainder(angle + math.pi, 2.0 * math.pi) - math.pi
 
 
 def _bound_gait_score_torch(

@@ -72,6 +72,12 @@ def shared_sources():
     from . import env, motion, models, state, normalization, tasks
     from . import rewards, physics_rewards, rotations, rotation_primitives, geometry
     from gobot.rl import articulation, kinematics, runtime
+    from gobot.rl.common import (
+        io as common_io,
+        motion_io as common_motion_io,
+        rotation_primitives as common_rotation_primitives,
+        rotations as common_rotations,
+    )
     from gobot.sim.providers import base, mujoco_warp
 
     modules = (
@@ -86,6 +92,10 @@ def shared_sources():
         rotations,
         rotation_primitives,
         geometry,
+        common_io,
+        common_motion_io,
+        common_rotation_primitives,
+        common_rotations,
         articulation,
         kinematics,
         runtime,

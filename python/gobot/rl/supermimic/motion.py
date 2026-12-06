@@ -6,12 +6,13 @@ Root quaternions are wxyz; both root velocities are in the world frame.
 
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 
 import numpy as np
 import torch
+
+from gobot.rl.common.motion_io import sha256_file as digest
 
 FIELDS = {
     "root_pos_w": 3,
@@ -30,14 +31,6 @@ SLICES = {
     "joint_vel": (42, 71),
 }
 PROTOCOL = "gobot_supermimic_official_motion_v1"
-
-
-def digest(path):
-    h = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-            h.update(block)
-    return h.hexdigest()
 
 
 def inspect_library(path, *, verify_hashes=False):

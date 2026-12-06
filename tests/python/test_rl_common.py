@@ -1,0 +1,430 @@
+"""Regression tests for ``gobot.rl.common`` primitives and compatibility exports."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import math
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from gobot.rl.common import io as common_io
+from gobot.rl.common import motion_io
+from gobot.rl.common import rotation_primitives as rp
+from gobot.rl.common import rotations as rot
+from gobot.rl.common import scene_utils
+
+
+def _random_unit_quats(shape: tuple[int, ...], *, seed: int = 0) -> torch.Tensor:
+    gen = torch.Generator().manual_seed(seed)
+    q = torch.randn((*shape, 4), generator=gen, dtype=torch.float32)
+    return q / q.norm(dim=-1, keepdim=True)
+
+
+def test_rotation_primitives_non_unit_and_near_zero_and_180_degrees():
+    q = _random_unit_quats((6,), seed=1)
+    scaled = q * 2.75
+    torch.testing.assert_close(rot.matrix_from_quat(scaled), rot.matrix_from_quat(q), atol=1e-6, rtol=1e-6)
+
+    # Tracking's matrix() intentionally assumes unit quaternions; document the semantic difference.
+    from gobot.rl.tracking.math import matrix as tracking_matrix
+
+    torch.testing.assert_close(tracking_matrix(q), rot.matrix_from_quat(q), atol=1e-6, rtol=1e-6)
+    assert not torch.allclose(tracking_matrix(scaled), rot.matrix_from_quat(scaled), atol=1e-2)
+
+    # Near-zero vector normalization and near-zero angle axis-angle Taylor fallback.
+    zero_vec = torch.zeros((3, 3), dtype=torch.float32)
+    assert torch.isfinite(rot.normalize(zero_vec)).all()
+    tiny_angles = torch.tensor([0.0, 1e-8, 1e-7, 1e-5], dtype=torch.float32)
+    axes = torch.tensor([[1.0, 0.0, 0.0]] * 4, dtype=torch.float32)
+    q_tiny = rot.quat_from_angle_axis(tiny_angles, axes)
+    aa_tiny = rot.axis_angle_from_quat(q_tiny)
+    assert torch.isfinite(aa_tiny).all()
+    torch.testing.assert_close(aa_tiny[:, 0], tiny_angles, atol=1e-6, rtol=1e-4)
+
+    # Zero angular velocity in quat_integrate remains finite and preserves quaternion.
+    q_int = rot.quat_integrate(q, torch.zeros((6, 3), dtype=torch.float32), dt=0.02)
+    assert torch.isfinite(q_int).all()
+    torch.testing.assert_close(q_int, q, atol=1e-6, rtol=1e-6)
+
+    # Exact 180-degree and near-180-degree rotations around cardinal and diagonal axes.
+    diag = torch.tensor([1.0, 1.0, 1.0], dtype=torch.float32) / math.sqrt(3.0)
+    axes_180 = torch.stack(
+        [
+            torch.tensor([1.0, 0.0, 0.0]),
+            torch.tensor([0.0, 1.0, 0.0]),
+            torch.tensor([0.0, 0.0, 1.0]),
+            diag,
+            diag,
+        ]
+    )
+    angles_180 = torch.tensor([math.pi, math.pi, math.pi, math.pi, math.pi - 1e-4], dtype=torch.float32)
+    q_180 = rot.quat_from_angle_axis(angles_180, axes_180)
+    mats_180 = rot.matrix_from_quat(q_180)
+    q_rt = rot.mat_to_quat(mats_180)
+    assert torch.isfinite(q_rt).all()
+    assert (q_rt[..., 0] >= 0.0).all()
+    torch.testing.assert_close(rot.matrix_from_quat(q_rt), mats_180, atol=1e-5, rtol=1e-5)
+
+    ident = torch.eye(3, dtype=torch.float32).expand_as(mats_180)
+    err_mat = rot.rotation_error_magnitude(ident, mats_180)
+    err_quat = rot.quat_error_magnitude(
+        torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32).expand_as(q_180), q_180
+    )
+    assert torch.isfinite(err_mat).all()
+    assert torch.isfinite(err_quat).all()
+    torch.testing.assert_close(err_mat, angles_180, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(err_quat, angles_180, atol=1e-4, rtol=1e-4)
+
+
+def test_rotation_broadcasting_and_non_contiguous_tensors():
+    q_b1 = _random_unit_quats((4, 1), seed=2)
+    vec_bl = torch.randn((4, 5, 3), dtype=torch.float32)
+    rotated = rot.quat_rotate(q_b1, vec_bl)
+    restored = rot.quat_rotate_inverse(q_b1, rotated)
+    assert rotated.shape == (4, 5, 3)
+    torch.testing.assert_close(restored, vec_bl, atol=1e-5, rtol=1e-5)
+
+    mats = rot.matrix_from_quat(q_b1)  # (4, 1, 3, 3)
+    expected = torch.einsum("...ij,...j->...i", mats, vec_bl)
+    torch.testing.assert_close(rotated, expected, atol=1e-5, rtol=1e-5)
+
+    # Broadcast vector (3,) against batched quaternions (4, 5, 4).
+    q_bl = _random_unit_quats((4, 5), seed=3)
+    gravity = torch.tensor([0.0, 0.0, -1.0], dtype=torch.float32)
+    proj = rot.quat_rotate_inverse(q_bl, gravity)
+    assert proj.shape == (4, 5, 3)
+    expected_proj = torch.einsum("...ji,...j->...i", rot.matrix_from_quat(q_bl), gravity.expand(4, 5, 3))
+    torch.testing.assert_close(proj, expected_proj, atol=1e-5, rtol=1e-5)
+
+    # Non-contiguous transposed and strided inputs.
+    q_nc = _random_unit_quats((6, 4), seed=4).transpose(0, 1)[::2]
+    v_nc = torch.randn((6, 4, 3), dtype=torch.float32).transpose(0, 1)[::2]
+    assert not q_nc.is_contiguous()
+    assert not v_nc.is_contiguous()
+
+    m_nc = rot.matrix_from_quat(q_nc)
+    q_back = rot.mat_to_quat(m_nc)
+    torch.testing.assert_close(rot.matrix_from_quat(q_back), m_nc, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(
+        rot.quat_apply(q_nc, v_nc), rot.quat_rotate(q_nc, v_nc), atol=1e-5, rtol=1e-5
+    )
+    torch.testing.assert_close(
+        rot.quat_apply_inverse(q_nc, v_nc), rot.quat_rotate_inverse(q_nc, v_nc), atol=1e-5, rtol=1e-5
+    )
+    assert rot.quat_to_rot6d(q_nc).shape == (2, 6, 6)
+    torch.testing.assert_close(
+        rot.quat_mul(q_nc, rot.quat_inv(q_nc)),
+        torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32).expand_as(q_nc),
+        atol=1e-5,
+        rtol=1e-5,
+    )
+    a_nc = torch.randn((4, 3, 3), dtype=torch.float32).transpose(1, 2)
+    b_nc = torch.randn((4, 3, 3), dtype=torch.float32).transpose(1, 2)
+    assert not a_nc.is_contiguous()
+    torch.testing.assert_close(rot.small_matmul(a_nc, b_nc), a_nc @ b_nc, atol=1e-5, rtol=1e-5)
+
+
+def test_rotation_autograd_gradients_and_torch_compile():
+    # Include identity (0 deg), general, and near-180 deg rotations to stress singularities.
+    axes = torch.tensor(
+        [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, -2.0, 3.0],
+        ],
+        dtype=torch.float32,
+    )
+    angles = torch.tensor([0.0, 0.7, math.pi - 1e-3, 2.1], dtype=torch.float32, requires_grad=True)
+    vec = torch.randn((4, 3), dtype=torch.float32, requires_grad=True)
+    omega = torch.tensor(
+        [[0.0, 0.0, 0.0], [0.2, -0.3, 0.5], [-0.1, 0.4, -0.2], [1.0, 0.0, 0.0]],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+
+    q = rot.quat_from_angle_axis(angles, axes)
+    m = rot.matrix_from_quat(q)
+    q_next = rot.quat_integrate(q, omega, dt=0.02)
+    m_next = rot.matrix_from_quat(q_next)
+    rot6d = rot.quat_to_rot6d(q_next)
+    q_mat = rot.mat_to_quat(m_next)
+    v_rot = rot.quat_rotate(q_next, vec) + rot.quat_rotate_inverse(q_mat, vec)
+    err = rot.rotation_error_magnitude(m, m_next) + rot.rotation_error_magnitude(m, m)
+
+    loss = v_rot.pow(2).sum() + rot6d.pow(2).sum() + err.sum()
+    loss.backward()
+    assert angles.grad is not None and torch.isfinite(angles.grad).all()
+    assert vec.grad is not None and torch.isfinite(vec.grad).all()
+    assert omega.grad is not None and torch.isfinite(omega.grad).all()
+
+    # torch.compile forward + backward coverage:
+    # 1) Mixed graph (calling @torch.jit.script primitives + pure ops) under eager and aot_eager.
+    def composite(q_in: torch.Tensor, v_in: torch.Tensor, yaw_in: torch.Tensor) -> torch.Tensor:
+        q_yaw = rot.quat_from_yaw(rot.wrap_to_pi(yaw_in))
+        m1 = rot.matrix_from_quat(q_in)
+        m2 = rot.matrix_from_quat(q_yaw)
+        prod = rot.small_matmul(m1, m2)
+        q_out = rot.mat_to_quat(prod)
+        return rot.quat_rotate(q_out, v_in) + rot.quat_rotate_inverse(q_yaw, v_in)
+
+    q_sample = _random_unit_quats((5,), seed=7)
+    v_sample = torch.randn((5, 3), dtype=torch.float32)
+    yaw_sample = torch.tensor([-4.0, -1.0, 0.0, 2.5, 7.0], dtype=torch.float32)
+    eager_out = composite(q_sample, v_sample, yaw_sample)
+
+    compiled_eager = torch.compile(composite, backend="eager")
+    torch.testing.assert_close(compiled_eager(q_sample, v_sample, yaw_sample), eager_out, atol=1e-6, rtol=1e-6)
+
+    compiled_aot = torch.compile(composite, backend="aot_eager")
+    q_aot = q_sample.clone().detach().requires_grad_(True)
+    v_aot = v_sample.clone().detach().requires_grad_(True)
+    yaw_aot = yaw_sample.clone().detach().requires_grad_(True)
+    aot_out = compiled_aot(q_aot, v_aot, yaw_aot)
+    torch.testing.assert_close(aot_out, eager_out, atol=1e-6, rtol=1e-6)
+    aot_out.pow(2).sum().backward()
+    assert q_aot.grad is not None and torch.isfinite(q_aot.grad).all()
+    assert v_aot.grad is not None and torch.isfinite(v_aot.grad).all()
+    assert yaw_aot.grad is not None and torch.isfinite(yaw_aot.grad).all()
+
+    # 2) Pure-Python common.rotations ops under the default torch.compile backend (fullgraph=True),
+    # verifying both forward parity and compiled backward pass.
+    def pure_composite(
+        q_in: torch.Tensor, v_in: torch.Tensor, yaw_in: torch.Tensor, mat_in: torch.Tensor
+    ) -> torch.Tensor:
+        q_yaw = rot.quat_from_yaw(rot.wrap_to_pi(yaw_in))
+        prod = rot.small_matmul(mat_in, mat_in.transpose(-1, -2))
+        err = rot.rotation_error_magnitude(mat_in, prod)
+        q_mat = rot.mat_to_quat(mat_in)
+        rotated = rot.quat_rotate(q_in, v_in) + rot.quat_rotate_inverse(q_yaw, v_in)
+        return rotated + rot.quat_rotate(q_mat, v_in) + err.unsqueeze(-1)
+
+    mat_sample = rot.matrix_from_quat(q_sample).detach()
+    pure_eager = pure_composite(q_sample, v_sample, yaw_sample, mat_sample)
+    compiled_default = torch.compile(pure_composite, fullgraph=True)
+
+    q_c = q_sample.clone().detach().requires_grad_(True)
+    v_c = v_sample.clone().detach().requires_grad_(True)
+    yaw_c = yaw_sample.clone().detach().requires_grad_(True)
+    mat_c = mat_sample.clone().detach().requires_grad_(True)
+    default_out = compiled_default(q_c, v_c, yaw_c, mat_c)
+    torch.testing.assert_close(default_out, pure_eager, atol=1e-5, rtol=1e-5)
+    default_out.pow(2).sum().backward()
+    assert q_c.grad is not None and torch.isfinite(q_c.grad).all()
+    assert v_c.grad is not None and torch.isfinite(v_c.grad).all()
+    assert yaw_c.grad is not None and torch.isfinite(yaw_c.grad).all()
+    assert mat_c.grad is not None and torch.isfinite(mat_c.grad).all()
+
+
+def test_xyzw_motion_amp_convention_and_reexports(monkeypatch):
+    from gobot.rl.locomotion import math as loco_math
+    from gobot.rl.locomotion import motion as loco_motion
+    from gobot.rl.locomotion import scene as loco_scene
+    from gobot.rl.locomotion import training as loco_training
+    from gobot.rl.motion_amp import rotations as amp_rot
+    from gobot.rl.supermimic import evaluate as sm_eval
+    from gobot.rl.supermimic import geometry as sm_geom
+    from gobot.rl.supermimic import rotation_primitives as sm_rp
+    from gobot.rl.supermimic import rotations as sm_rot
+    from gobot.rl.supermimic import training as sm_training
+
+    # motion_amp uses XYZW; verify exact match with WXYZ matrix_from_quat.
+    q_wxyz = _random_unit_quats((4,), seed=11)
+    q_xyzw = q_wxyz[..., (1, 2, 3, 0)]
+    torch.testing.assert_close(amp_rot.quat_to_matrix(q_xyzw), rot.matrix_from_quat(q_wxyz), atol=1e-6, rtol=1e-6)
+
+    # Compatibility re-export identity and keyword-argument checks.
+    assert sm_rp.matrix_from_quat is rp.matrix_from_quat
+    assert sm_rot.quat_integrate is rot.quat_integrate
+    assert sm_geom.mat_to_quat is rot.mat_to_quat
+    assert loco_math.find_node_by_name is scene_utils.find_node_by_name
+    assert loco_math.quaternion_to_yaw is rot.quaternion_to_yaw
+    assert loco_math.quaternion_from_yaw is rot.quaternion_from_yaw
+    assert loco_scene.joint_gain_array is scene_utils.joint_gain_array
+    assert loco_training.atomic_json is common_io.atomic_json
+
+    vec_b = torch.randn((4, 3, 3), dtype=torch.float32)
+    expected_inv = rot.quat_rotate_inverse(q_wxyz[:, None], vec_b)
+    torch.testing.assert_close(
+        loco_motion.quat_inverse_apply(q_wxyz[:, None], vec_b), expected_inv, atol=1e-6, rtol=1e-6
+    )
+    torch.testing.assert_close(
+        loco_motion.quat_inverse_apply(q=q_wxyz[:, None], vector=vec_b), expected_inv, atol=1e-6, rtol=1e-6
+    )
+
+    # Both SuperMimic evaluation and training source provenance track relocated common modules.
+    expected_common_modules = (
+        "gobot.rl.common.io",
+        "gobot.rl.common.motion_io",
+        "gobot.rl.common.rotation_primitives",
+        "gobot.rl.common.rotations",
+    )
+    eval_sources = sm_eval.shared_sources()
+    train_sources = sm_training.source_identity()
+    for module_name in expected_common_modules:
+        assert module_name in eval_sources and len(eval_sources[module_name]) == 64
+        assert module_name in train_sources and len(train_sources[module_name]) == 64
+
+    # Modifying a common implementation's digest must change SuperMimic's training signature.
+    baseline_sig = hashlib.sha256(json.dumps(train_sources, sort_keys=True).encode()).hexdigest()
+    real_digest = sm_training.digest
+    rotations_path = Path(rot.__file__).resolve()
+
+    def perturbed_digest(path):
+        if Path(path).resolve() == rotations_path:
+            return "0" * 64
+        return real_digest(path)
+
+    monkeypatch.setattr(sm_training, "digest", perturbed_digest)
+    perturbed_sources = sm_training.source_identity()
+    perturbed_sig = hashlib.sha256(json.dumps(perturbed_sources, sort_keys=True).encode()).hexdigest()
+    assert perturbed_sources["gobot.rl.common.rotations"] == "0" * 64
+    assert perturbed_sig != baseline_sig
+
+
+def test_python_import_boundary_checker_positive_and_negative():
+    checker_path = Path(__file__).resolve().parents[1] / "architecture" / "test_dependency_boundaries.py"
+    spec = importlib.util.spec_from_file_location("_gobot_dep_boundaries", checker_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    common_pkg = ("gobot", "rl", "common")
+    common_forbidden = (
+        "rsl_rl",
+        "gobot.rl.training",
+        "gobot.rl.locomotion",
+        "gobot.rl.tracking",
+        "gobot.rl.supermimic",
+        "gobot.rl.motion_amp",
+    )
+
+    allowed = "\n".join(
+        [
+            "import torch",
+            "from . import rotations",
+            "from .. import PolicyManifest",
+            "from gobot.rl import ActionSpec",
+        ]
+    )
+    assert (
+        mod.check_python_import_boundaries(
+            allowed, package_parts=common_pkg, forbidden_prefixes=common_forbidden
+        )
+        == []
+    )
+
+    for snippet, expected_target in (
+        ("from gobot.rl import locomotion", "gobot.rl.locomotion"),
+        ("from ...rl import locomotion", "gobot.rl.locomotion"),
+        ("from .. import tracking", "gobot.rl.tracking"),
+        ("from ..supermimic.rotation_primitives import matrix_from_quat", "gobot.rl.supermimic.rotation_primitives"),
+        ("import rsl_rl.utils", "rsl_rl.utils"),
+        ("from gobot.rl.training import workflow", "gobot.rl.training"),
+    ):
+        hits = mod.check_python_import_boundaries(
+            snippet, package_parts=common_pkg, forbidden_prefixes=common_forbidden
+        )
+        assert any(target == expected_target for _, target in hits), (snippet, hits)
+
+    amp_pkg = ("gobot", "rl", "motion_amp")
+    for snippet, expected_target in (
+        ("from gobot.rl import supermimic", "gobot.rl.supermimic"),
+        ("from ...rl import supermimic", "gobot.rl.supermimic"),
+        ("from .. import supermimic", "gobot.rl.supermimic"),
+        ("import gobot.rl.supermimic.rotations", "gobot.rl.supermimic.rotations"),
+    ):
+        hits = mod.check_python_import_boundaries(
+            snippet, package_parts=amp_pkg, forbidden_prefixes=("gobot.rl.supermimic",)
+        )
+        assert any(target == expected_target for _, target in hits), (snippet, hits)
+
+
+def test_io_and_motion_io_primitives(tmp_path):
+    target = tmp_path / "report.json"
+    common_io.atomic_json(target, {"b": 2, "a": 1})
+    assert json.loads(target.read_text()) == {"a": 1, "b": 2}
+    assert not target.with_suffix(".json.tmp").exists()
+
+    blob = tmp_path / "payload.bin"
+    raw = b"gobot-motion-archive-" * 100
+    blob.write_bytes(raw)
+    expected_sha = hashlib.sha256(raw).hexdigest()
+    assert common_io.sha256_file(blob, chunk_size=17) == expected_sha
+    assert motion_io.sha256_file(blob) == expected_sha
+
+    assert common_io.sha256_json({"b": 1, "a": 2}) == common_io.sha256_json({"a": 2, "b": 1})
+    with pytest.raises(ValueError):
+        common_io.sha256_json({"x": float("nan")})
+
+    # validate_unique_names accepts iterables/ndarrays, rejects strings, duplicates, empties.
+    assert motion_io.validate_unique_names(["j0", "j1"]) == ("j0", "j1")
+    assert motion_io.validate_unique_names(np.array(["a", "b"])) == ("a", "b")
+    assert motion_io.validate_unique_names((n for n in ("x", "y"))) == ("x", "y")
+    for bad in ("abc", b"abc", ["a", "a"], ["a", ""], [1, 2]):
+        with pytest.raises(ValueError):
+            motion_io.validate_unique_names(bad, label="joint_names")
+    with pytest.raises(ValueError):
+        motion_io.validate_unique_names([], label="joint_names", require_nonempty=True)
+
+    assert motion_io.resolve_name_indices(["b", "a", "c"], ["c", "a"]) == [2, 1]
+    with pytest.raises(ValueError, match="missing motion names"):
+        motion_io.resolve_name_indices(["a"], ["a", "missing"])
+
+    arr = motion_io.validate_finite_array([[1, 2], [3, 4]], (2, 2), label="vals", dtype=np.float32)
+    assert arr.dtype == np.float32
+    with pytest.raises(ValueError, match="vals"):
+        motion_io.validate_finite_array([[1.0, float("nan")]], (1, 2), label="vals")
+
+    unit_q = np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    before = unit_q.copy()
+    motion_io.validate_unit_quaternions(unit_q, label="body_quat_w")
+    np.testing.assert_array_equal(unit_q, before)
+    with pytest.raises(ValueError, match="unit wxyz"):
+        motion_io.validate_unit_quaternions(np.array([[2.0, 0.0, 0.0, 0.0]], dtype=np.float32))
+
+
+def test_scene_utils_primitives():
+    leaf = SimpleNamespace(name="hip", type="Joint3D", children=())
+    robot = SimpleNamespace(name="g1", type="Robot3D", children=(leaf,), find=lambda n: None)
+    root = SimpleNamespace(name="World", type="Node3D", children=(robot,), find=lambda n: None)
+
+    assert [n.name for n in scene_utils.iter_nodes(root)] == ["World", "g1", "hip"]
+    assert scene_utils.node_names_by_type(root, "Joint3D") == ["hip"]
+    assert scene_utils.find_node_by_name(root, "hip") is leaf
+    assert scene_utils.find_node_by_name(root, "missing") is None
+    assert scene_utils.find_robot_node(root, "g1") is robot
+    with pytest.raises(RuntimeError, match="no robot named"):
+        scene_utils.find_robot_node(root, "absent")
+
+    terrain = SimpleNamespace(
+        generator_config={"properties": {"seed": 7}},
+        spawn_origins=[[1.0, 2.0, 0.5]],
+    )
+    assert scene_utils.terrain_generator_config(terrain) == {"seed": 7}
+    np.testing.assert_array_equal(
+        scene_utils.terrain_spawn_origins(terrain), np.array([[1.0, 2.0, 0.5]], dtype=np.float64)
+    )
+    np.testing.assert_array_equal(
+        scene_utils.terrain_spawn_origins(SimpleNamespace(spawn_origins=[])),
+        np.zeros((1, 3), dtype=np.float64),
+    )
+
+    np.testing.assert_array_equal(scene_utils.joint_gain_array(10.0, 3), np.array([10.0, 10.0, 10.0], np.float32))
+    np.testing.assert_array_equal(scene_utils.joint_gain_array([1, 2], 2), np.array([1.0, 2.0], np.float32))
+    with pytest.raises(ValueError):
+        scene_utils.joint_gain_array([1.0, 2.0], 3)
+
+    state = {"iterations": 10}
+    ctx = SimpleNamespace(
+        get_mujoco_solver_settings=lambda: dict(state),
+        set_mujoco_solver_settings=lambda updated: state.update(updated),
+    )
+    scene_utils.apply_mujoco_solver_settings(ctx, {"ls_iterations": 20})
+    assert state == {"iterations": 10, "ls_iterations": 20}
