@@ -10,7 +10,10 @@ import pytest
 import torch
 
 from examples.g1_supermimic.export_policy import FORMAT, export_policy
-from gobot.rl.supermimic.play.playback import create as create_playback
+from gobot.rl.supermimic.play.playback import (
+    create as create_playback,
+    resolve_device_and_backend,
+)
 from gobot.rl.supermimic.training import source_identity
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,6 +27,13 @@ def test_play_subpackage_does_not_alter_supermimic_source_identity():
         name.startswith("play") or "editor_play" in name or "playback" in name
         for name in ident
     )
+
+
+def test_resolve_device_and_backend_prefers_cpu_for_single_env_auto():
+    assert resolve_device_and_backend("auto") == ("cpu", "mujoco-cpu")
+    assert resolve_device_and_backend("cpu") == ("cpu", "mujoco-cpu")
+    assert resolve_device_and_backend("cuda:0") == ("cuda:0", "mujoco-warp")
+    assert resolve_device_and_backend("cuda:0", "mujoco-cpu") == ("cuda:0", "mujoco-cpu")
 
 
 def test_export_policy_strips_training_state_and_preserves_actor_weights(tmp_path):

@@ -19,7 +19,7 @@ WM窗口8、想象长度32、Muon＋Adam、固定学习率2e-4、ReturnSampler�
 uv run gobot_editor --path examples/g1_supermimic
 ```
 
-点击编辑器 **Play** 后，左侧蓝色机器人（`Policy`）会实时运行训练好的 SuperMimic 策略，右侧绿色机器人（`Reference`）同步展示参考动作，并自动依次循环演示全部 8 条高难度动作（有 CUDA + MuJoCo Warp 时优先走 GPU，否则自动回退 MuJoCo CPU）。原始审计物理场景保持在 `g1_29dof_flat_scene.jscn` 中不受修改。
+点击编辑器 **Play** 后，左侧蓝色机器人（`Policy`）会实时运行训练好的 SuperMimic 策略，右侧绿色机器人（`Reference`）同步展示参考动作，并自动依次循环演示全部 8 条高难度动作（`device="auto"` 对单机器人实时播放默认优先走低延迟 MuJoCo CPU，可在 `play.json` 中显式指定 `device="cuda:0"` 切换 GPU Warp）。原始审计物理场景保持在 `g1_29dof_flat_scene.jscn` 中不受修改。
 
 如需将完整训练 checkpoint（`latest.pt`）原地剥离为仅含推理权重的 `policy.pt`：
 
