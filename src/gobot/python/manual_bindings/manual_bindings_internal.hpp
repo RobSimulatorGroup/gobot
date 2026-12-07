@@ -389,7 +389,6 @@ using PySurfaceMeshClass = py::class_<PySurfaceMesh>;
 using PyTactileSensorConfigClass = py::class_<PyTactileSensorConfig>;
 
 EngineContext& EnsureRuntimeContext();
-std::uint64_t ActiveSceneEpoch();
 EngineContext* ActiveSceneContext();
 Node* ActiveSceneRoot();
 std::uint64_t SceneEpochForContext(EngineContext* context);
@@ -440,6 +439,7 @@ MeshInstance3D* CreateBoxVisual(const std::string& name,
                                 const Vector3& position = Vector3::Zero());
 Node* LoadSceneRoot(const std::string& scene_path);
 bool SaveSceneRoot(Node* root, const std::string& path);
+Ref<PythonScript> LoadPythonScriptResource(const std::string& script_path);
 void ImportMJCFScene(const std::string& xml_path,
                      const std::string& scene_path,
                      const std::optional<std::string>& name,

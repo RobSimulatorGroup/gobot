@@ -931,6 +931,9 @@ set(GOBOT_PYTHON_BINDING_SOURCES
         src/gobot/python/manual_bindings/manual_binding_app_context.cpp
         src/gobot/python/manual_bindings/manual_binding_common.cpp
         src/gobot/python/manual_bindings/manual_binding_helpers.cpp
+        src/gobot/python/manual_bindings/manual_binding_scene_io_helpers.cpp
+        src/gobot/python/manual_bindings/manual_binding_value_helpers.cpp
+        src/gobot/python/manual_bindings/manual_binding_physics_state_helpers.cpp
         src/gobot/python/manual_bindings/manual_binding_ipc_scene.cpp
         src/gobot/python/manual_bindings/manual_binding_ipc_solver.cpp
         src/gobot/python/manual_bindings/manual_binding_tactile.cpp
