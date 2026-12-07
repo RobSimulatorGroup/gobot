@@ -3826,6 +3826,9 @@ def test_coal_native_abi_layout_singleton_and_mesh_lifecycle(simple_snapshot):
     assert abi["library"]["frame_align"] in (16, 32)
     assert abi["library"]["world_shape_size"] > 0
     assert abi["library"]["voxel_esdf_size"] > 0
+    assert abi["library"]["l1_box_qp_result_size"] > 0
+    assert abi["library"]["trajectory_native_size"] > 0
+    assert abi["library"]["world_snapshot_size"] > 0
 
     addrs = cn.thread_pool_addresses()
     assert addrs["library"] != 0

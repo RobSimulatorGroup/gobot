@@ -2,6 +2,7 @@
 // Compiled into gobot_planning so TOPP-RA headers stay strictly private to libgobot_planning.so.
 
 #include "planning_retime.hpp"
+#include "planning_spline.hpp"
 
 #include <algorithm>
 #include <cmath>

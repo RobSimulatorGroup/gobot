@@ -137,6 +137,9 @@ public:
 #if defined(GOBOT_HAS_PLANNING)
     [[nodiscard]] static planning::PlanningAbiInfo GetEditorRuntimePlanningAbiInfo() noexcept;
     [[nodiscard]] static std::pair<std::size_t, std::size_t> GetEditorRuntimeVoxelEsdfLayout() noexcept;
+    [[nodiscard]] static std::pair<std::size_t, std::size_t> GetEditorRuntimeWorldSnapshotLayout() noexcept;
+    [[nodiscard]] static std::pair<std::size_t, std::size_t> GetEditorRuntimeTrajectoryNativeLayout() noexcept;
+    [[nodiscard]] static std::pair<std::size_t, std::size_t> GetEditorRuntimeL1BoxQpResultLayout() noexcept;
     [[nodiscard]] static std::uintptr_t GetEditorRuntimeThreadPoolAddress() noexcept;
 #endif
 

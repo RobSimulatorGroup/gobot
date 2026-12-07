@@ -724,6 +724,24 @@ TEST(MotionPlanningSession, PlanningAbiSingletonAndCrossDsoLifecycle) {
     EXPECT_EQ(sizeof(planning::VoxelESDF), planning::gobot_planning_voxel_esdf_size());
     EXPECT_EQ(alignof(planning::VoxelESDF), planning::gobot_planning_voxel_esdf_align());
 
+    const auto editor_snap_layout = MotionPlanningSession::GetEditorRuntimeWorldSnapshotLayout();
+    EXPECT_EQ(editor_snap_layout.first, planning::gobot_planning_world_snapshot_size());
+    EXPECT_EQ(editor_snap_layout.second, planning::gobot_planning_world_snapshot_align());
+    EXPECT_EQ(sizeof(planning::WorldSnapshot), planning::gobot_planning_world_snapshot_size());
+    EXPECT_EQ(alignof(planning::WorldSnapshot), planning::gobot_planning_world_snapshot_align());
+
+    const auto editor_traj_layout = MotionPlanningSession::GetEditorRuntimeTrajectoryNativeLayout();
+    EXPECT_EQ(editor_traj_layout.first, planning::gobot_planning_trajectory_native_size());
+    EXPECT_EQ(editor_traj_layout.second, planning::gobot_planning_trajectory_native_align());
+    EXPECT_EQ(sizeof(planning::TrajectoryNative), planning::gobot_planning_trajectory_native_size());
+    EXPECT_EQ(alignof(planning::TrajectoryNative), planning::gobot_planning_trajectory_native_align());
+
+    const auto editor_qp_layout = MotionPlanningSession::GetEditorRuntimeL1BoxQpResultLayout();
+    EXPECT_EQ(editor_qp_layout.first, planning::gobot_planning_l1_box_qp_result_size());
+    EXPECT_EQ(editor_qp_layout.second, planning::gobot_planning_l1_box_qp_result_align());
+    EXPECT_EQ(sizeof(planning::L1BoxQPResult), planning::gobot_planning_l1_box_qp_result_size());
+    EXPECT_EQ(alignof(planning::L1BoxQPResult), planning::gobot_planning_l1_box_qp_result_align());
+
     // Editor runtime DSO, test executable, and libgobot_planning.so must share the exact same ThreadPool singleton.
     const auto lib_pool_addr = planning::gobot_planning_thread_pool_address();
     EXPECT_NE(lib_pool_addr, 0u);
