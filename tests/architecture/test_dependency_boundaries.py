@@ -135,6 +135,8 @@ def main() -> int:
             violations.append(f"missing evaluated physics target manifest: {manifest}")
         else:
             expected_sources = {
+                "physics_world.cpp": "gobot_physics_core",
+                "physics_world_terrain_sensors.cpp": "gobot_physics_core",
                 "physics_scene_compiler.cpp": "gobot_physics_scene_compile",
                 "ipc_scene_compiler.cpp": "gobot_physics_ipc_compile",
                 "mujoco_scene_compiler.cpp": "gobot_physics_mujoco_compile",
@@ -149,6 +151,11 @@ def main() -> int:
                         seen.add(name)
                         if target != expected_sources[name]:
                             violations.append(f"{name} compiled by wrong target {target}")
+                    if target == "gobot_physics_core" and (
+                        name.startswith("mujoco_physics_world")
+                        or name.startswith("superdex_physics_world")
+                    ):
+                        violations.append(f"gobot_physics_core unexpectedly compiles backend source {name}")
                 for token in ("glad", "/stb", "/gli", "/superdex/", "SuperDex::"):
                     if token in includes or token in links:
                         violations.append(f"{target} inherits unrelated SDK dependency {token}")
@@ -160,7 +167,7 @@ def main() -> int:
                 violations.append(f"compiler target missing source {name}")
 
     physics_headers = source_files(ROOT / "include/gobot/physics", {".hpp", ".h"})
-    physics_sources = source_files(ROOT / "src/gobot/physics", {".cpp", ".cc"})
+    physics_sources = source_files(ROOT / "src/gobot/physics", {".cpp", ".cc", ".hpp", ".h"})
 
     scene_compiler_sources = {
         "physics_scene_compiler.cpp",
