@@ -464,6 +464,6 @@ TEST_P(NativeSimulationWorkerTest, BuildStepCheckpointResetAndRetireOnOwningThre
 }
 
 INSTANTIATE_TEST_SUITE_P(NativeBackends, NativeSimulationWorkerTest,
-        testing::Values(PhysicsBackendType::MuJoCoCpu, PhysicsBackendType::SuperDex));
+        testing::Values(PhysicsBackendType::MuJoCoCpu));
 } // namespace
 } // namespace gobot

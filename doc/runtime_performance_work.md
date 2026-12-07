@@ -144,10 +144,11 @@ builds successfully in `build/runtime-minimal`; 18 generic tests pass and the
 example solver settings were not reduced. All benchmark editor processes exit
 normally; no editor is intentionally left running.
 
-## SuperDex diagnostics follow-up
+## SuperDex diagnostics follow-up (historical; backend removed)
 
-See `doc/superdex_performance_diagnostics.md` for the stage API, build commands,
-timing nesting/parallelism rules and contact-capture results. The unchanged
+The experimental SuperDex backend and its stage diagnostics document have since
+been removed. The historical measurements below record the stage timing and
+contact-capture findings prior to removal. The unchanged
 interactive conveyor reached bilateral contact at tick 847 but diverged on tick
 942, before finishing its 100-tick contact warmup. Its 95 completed contact ticks
 show step p50/p95 1106.50/1659.66 ms; assembly (including collision) accounts for

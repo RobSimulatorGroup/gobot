@@ -512,7 +512,6 @@ jobs:
             -DGOB_BUILD_ASSIMP=OFF \
             -DGOB_BUILD_COAL=OFF \
             -DGOB_BUILD_MUJOCO=OFF \
-            -DGOB_BUILD_SUPERDEX=OFF \
             -DGOB_BUILD_EGL=OFF \
             -DGOB_BUILD_LUISA_RENDERER=OFF \
             -DGOB_BUILD_OPENUSD=OFF \
@@ -654,7 +653,6 @@ jobs:
             3rdparty/imgui \
             3rdparty/luisa_compute \
             3rdparty/meshoptimizer \
-            3rdparty/project_superdex \
             3rdparty/pybind11 \
             3rdparty/rttr \
             3rdparty/stb

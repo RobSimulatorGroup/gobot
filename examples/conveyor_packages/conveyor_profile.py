@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-import os
 
 
 FIXED_DT = 0.002
@@ -539,7 +538,7 @@ LEAP_SOFT_PINCH_TARGETS_BY_SIDE = (
 # load-bearing grip: gravity seats the film on the regular fingers while the
 # thumb supplies normal preload. The 20.5 mm free-space surface gap leaves
 # 0.5 mm outside the shell's two 10 mm contact radii, so the pose does not
-# author penetration; SuperDex contact and the finger drives produce closure.
+# author penetration; contact resolution and the finger drives produce closure.
 LEAP_BLUE_AIR_PINCH_TARGETS_BY_SIDE = (
     (
         0.86142098, 0.0, 0.21113690, 0.52261027,
@@ -830,49 +829,6 @@ CYCLE_TICKS = max(
 SOFT_DAMPING_DISABLED_PHASES = frozenset(
     ("yellow_flip_rotate",)
 )
-QUALITY_ENVIRONMENT_VARIABLE = "GOBOT_CONVEYOR_QUALITY"
-
-
-@dataclass(frozen=True)
-class ConveyorQualityProfile:
-    name: str
-    contact_refresh_interval: int
-    newton_max_iterations: int
-    line_search_max_iterations: int
-
-
-QUALITY_PROFILES = {
-    "interactive": ConveyorQualityProfile(
-        name="interactive",
-        contact_refresh_interval=4,
-        newton_max_iterations=16,
-        line_search_max_iterations=8,
-    ),
-    "accurate": ConveyorQualityProfile(
-        name="accurate",
-        contact_refresh_interval=1,
-        # Dense fingertip/shell contact occasionally needs more than the
-        # interactive cap; Newton still exits early on ordinary frames.
-        newton_max_iterations=48,
-        line_search_max_iterations=8,
-    ),
-}
-
-
-def quality_profile(name: str | None = None) -> ConveyorQualityProfile:
-    selected = (
-        name
-        if name is not None
-        else os.environ.get(QUALITY_ENVIRONMENT_VARIABLE, "interactive")
-    )
-    selected = str(selected).strip().lower()
-    try:
-        return QUALITY_PROFILES[selected]
-    except KeyError as error:
-        choices = ", ".join(repr(value) for value in QUALITY_PROFILES)
-        raise ValueError(
-            f"{QUALITY_ENVIRONMENT_VARIABLE} must be one of {choices}"
-        ) from error
 
 
 def smoothstep(value: float) -> float:

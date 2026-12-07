@@ -29,8 +29,6 @@ const char* BackendTypeLabel(PhysicsBackendType backend_type) {
             return "Null";
         case PhysicsBackendType::MuJoCoCpu:
             return "MuJoCo CPU";
-        case PhysicsBackendType::SuperDex:
-            return "SuperDex (Experimental)";
     }
     return "Unknown";
 }

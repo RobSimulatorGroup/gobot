@@ -1,4 +1,4 @@
-"""Build the native rigid/deformable SuperDex parcel conveyor scene."""
+"""Build the rigid/deformable parcel conveyor scene."""
 
 from __future__ import annotations
 
@@ -303,7 +303,7 @@ def _add_collision(
         "contact_compliance": 0.0,
         "contact_damping": 1.0,
     }
-    # Keep authored shape margins neutral; SuperDex owns contact buffering.
+    # Keep authored shape margins neutral; the physics backend owns contact buffering.
     collision.contact_offset = 0.0
     collision.rest_offset = 0.0
     parent.add_child(collision)
@@ -370,7 +370,7 @@ def _configure_stage_joint(joint: Any, dof_name: str) -> None:
     joint.force_lower_limit = -joint.effort_limit
     joint.force_upper_limit = joint.effort_limit
     # The six virtual coordinates carry the complete downstream LEAP model.
-    # Mochi applies authored drives as generalized forces, so the small CAD
+    # Authored drives act as generalized forces, so the small CAD
     # link inertias alone make the high-bandwidth Cartesian stage underdamped
     # at a 2 ms step. A common reflected inertia keeps both prismatic and
     # angular drives stable without weakening their loaded tracking gains.
@@ -981,11 +981,8 @@ def _stage_project(output_dir: Path) -> None:
     for name in (
         "README.md",
         "build_scene.py",
-        "conveyor_forces.py",
         "conveyor_config.py",
         "conveyor_appearance.py",
-        "conveyor_control.py",
-        "conveyor_metrics.py",
         "conveyor_meshes.py",
         "conveyor_packages_batch.py",
         "conveyor_packages_play.py",

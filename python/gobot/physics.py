@@ -8,9 +8,6 @@ from ._core import (
     PhysicsJacobianType,
     PhysicsSolverType,
     PhysicsSolverConvergenceStatus,
-    SuperDexExecutionMode,
-    SuperDexLinearSolver,
-    SuperDexSolverSettings,
 )
 
 __all__ = [
@@ -21,7 +18,4 @@ __all__ = [
     "PhysicsJacobianType",
     "PhysicsSolverType",
     "PhysicsSolverConvergenceStatus",
-    "SuperDexExecutionMode",
-    "SuperDexLinearSolver",
-    "SuperDexSolverSettings",
 ]

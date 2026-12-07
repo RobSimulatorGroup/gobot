@@ -218,17 +218,15 @@ limits target slew and the requested PD drive impedance, but the implicit
 constraint reaction can exceed that request. `exact_effort_limits` is therefore
 false; reported drive efforts are estimates, not force-sensor measurements.
 
-The native SuperDex implementation remains available with
-`GOBOT_CONVEYOR_BACKEND=superdex` in Play or `--backend superdex` in the batch
-entry point. Its settings and original motion sequence are documented below.
+The experimental native SuperDex backend and its legacy entry-point flags have
+been removed; use the Newton VBD backend (`--backend newton`) or the opt-in
+MuJoCo Warp + libuipc trial below.
 
-# SuperDex alternative
+## Scene composition and package models
 
-This example is a parcel-sorting station with a static manipulation table, a
-separate outfeed conveyor, two floating LEAP Hands, three rigid cartons, two
-closed-film mailers, and two tetrahedral fill bodies. SuperDex solves every
-rigid, articulated, thin-shell, volumetric, and contact degree of freedom in
-one native Gobot physics world.
+This legacy LEAP scene is a parcel-sorting station with a static manipulation
+table, a separate outfeed conveyor, two floating LEAP Hands, three rigid
+cartons, two closed-film mailers, and two tetrahedral fill bodies.
 
 The hands are the left and right Carnegie Mellon University LEAP Hand models
 from Google DeepMind's MuJoCo Menagerie. Their source MJCF and meshes are
@@ -238,18 +236,11 @@ Cartesian wrist stage follows the demo trajectory without adding a visible
 arm.
 
 The scene has no `PhysicsCoupling` nodes or duplicate physics assets. Gobot's
-SceneTree and `.jscn` remain the only authoring source. The Play and headless
-scripts submit ordinary joint position targets and external-force commands to
-`SimulationServer`; they never write runtime link poses or deformable vertices.
-
-`conveyor_control.py` supplies the hand commands and belt forces for both entry
-points. `conveyor_metrics.py` measures completed physics ticks and builds the
-headless report. Scene definitions live in `conveyor_config.py`, motion timing
-in `conveyor_profile.py`, and parcel mesh generation in `conveyor_meshes.py`.
-`build_scene.py` composes and saves the scene; it attaches the Play script with
+SceneTree and `.jscn` remain the only authoring source. Scene definitions live
+in `conveyor_config.py`, motion timing in `conveyor_profile.py`, and parcel
+mesh generation in `conveyor_meshes.py`. `build_scene.py` composes and saves
+the scene; it attaches the Play script with
 `root.set("script", "res://conveyor_packages_play.py")` before saving.
-
-## Package models
 
 The blue parcel is a 1,820-vertex closed thin shell with separate top and
 bottom sheets, a sealed perimeter, asymmetric fullness, and deterministic
@@ -257,147 +248,16 @@ wrinkles, with white film and a barcode label. The continuous pillow curvature,
 thin heat-sealed border and rounded contents give the parcel volume above and
 below its weld. The contents support the shoulders, keeping the seam on the
 side of the bag instead of letting a wide empty flange spread across the table.
-Its 0.03 kg film surrounds a
-0.32 kg soft tetrahedral fill. The yellow pouch uses a 2,072-vertex shell
-(0.014 kg) around 0.151 kg of contents. Both fills use 189 vertices and rounded
-edges with finite thickness to avoid sliver tetrahedra at the film seam. Both
-films use Neo-Hookean membrane behavior and authored shell bending stiffness.
-
-At the start of a cycle the packages begin at their authored contact gap and settle on the
-table. Both hands then contact and turn the blue mailer, push it toward the
-belt, turn the yellow pouch, and turn the incoming small carton. Motion comes
-from resolved contact: no package vertex is attached, teleported, or driven by
-the trajectory.
-
-The two soft-package turns use a table-supported sealed-edge pinch. Both palms
-face down and descend from above. On each hand the index fingertip and thumb
-oppose one another around the rear film edge. The middle and ring fingers bend
-with the index finger so all three regular fingertips form one aligned jaw
-opposite the thumb. The wrists keep that downward orientation and carry only
-the pinched edge along a forward/lift arc over the opposite edge; no wrist
-rotation or palm squeeze is used.
-
-The conveyor collider stays fixed. Its prescribed `+X` surface velocity is
-implemented through Gobot's backend-neutral force APIs:
-
-- rigid packages receive a world-frame link force limited by measured normal
-  contact and Coulomb friction;
-- deformable packages receive per-node world-frame forces, and only nodes with
-  measured belt contact can receive traction;
-- the acceleration cap keeps the discrete velocity servo bounded.
-
-## Build
-
-SuperDex CPU is built by default. Initialize the pinned SDK fork for standalone
-CMake builds (Python installation prepares the required submodules):
-
-```bash
-git submodule update --init --recursive 3rdparty/project_superdex
-uv run cmake -S . -B build-superdex -G Ninja \
-  -DGOB_BUILD_SUPERDEX=ON \
-  -DGOB_BUILD_MUJOCO=OFF \
-  -DGOB_BUILD_LIBUIPC=OFF
-uv run cmake --build build-superdex -j
-```
-
-The default isolated build uses `GOB_SUPERDEX_SOURCE_DIR`; an already installed
-core SDK can be selected with `GOB_SUPERDEX_ROOT`. The SDK precision is matched
-to Gobot's `RealType`. `GOB_SUPERDEX_ENABLE_CUDA=ON` currently fails during
-configuration because the pinned fork exports only the CPU solver; it never
-silently creates a CPU world for a CUDA request.
-
-## Editor Play Mode
-
-Open the example from the installed Python environment and press Play:
-
-```bash
-GOBOT_CONVEYOR_BACKEND=superdex uv run gobot_editor --path examples/conveyor_packages
-```
-
-After upgrading an older installation that omitted SuperDex, rebuild the
-installed package, not just a separate standalone CMake build:
-
-```bash
-uv sync --reinstall-package gobot --no-build-isolation-package gobot \
-  -C cmake.define.GOB_BUILD_SUPERDEX=ON
-```
-
-The script selects experimental `PhysicsBackendType.SuperDex`, CPU execution,
-a 2 ms fixed step, one solver substep, and deformable contact-force output.
-Use the Physics panel's contact-force option to show native contact arrows and
-orange deformable belt-force resultants. Disable the option to clear them.
-
-To run only the initial drop and settling phase:
-
-```bash
-GOBOT_CONVEYOR_DROP_ONLY=1 \
-  GOBOT_CONVEYOR_BACKEND=superdex uv run gobot_editor --path examples/conveyor_packages
-```
-
-The default `interactive` profile allows 16 Newton iterations.
-`GOBOT_CONVEYOR_QUALITY=accurate` raises the cap to 48 iterations for dense
-hand/film contact diagnostics; both profiles still exit early on convergence.
-
-For a faster editor-only inspection, launch Play Mode explicitly in preview mode:
-
-```bash
-GOBOT_CONVEYOR_PREVIEW=1 GOBOT_CONVEYOR_BACKEND=superdex uv run gobot_editor --path examples/conveyor_packages
-```
-
-The startup log reports `preview` or `validation`; plain `uv run gobot_editor`
-uses validation mode. Preview mode changes only the runtime clone: it
-uses 780 deformable nodes, disables thin-shell self-contact, caps Newton at
-16 iterations with six line-search trials, and begins at the first hand approach. During soft-package
-contact it pauses a command for up to three steps when measured penetration
-exceeds 1 mm. The authored scene and headless validation profile retain the
-full 4,270-node meshes and shell self-contact.
-
-## Headless Run
-
-For per-stage CPU timings over actual hand contact, run from the repository root:
-
-```bash
-uv run python benchmark/superdex_contact_benchmark.py \
-  --output build/benchmarks/conveyor-contact-cpu
-```
-
-This keeps the full meshes and existing physics settings, waits for actual
-bilateral hand contact, then records 100 warmup and 500 consecutive measured
-physics ticks. Contact loss is reported rather than discarded. It requires the
-profiling-enabled SDK fork; see [timing semantics and build instructions](../../doc/superdex_performance_diagnostics.md).
-The normal runner can also opt into final-tick diagnostics with `--solver-timings`.
-
-Regenerate the scene and run the same `SimulationServer` path without an editor:
-
-```bash
-uv run python examples/conveyor_packages/build_scene.py
-uv run python examples/conveyor_packages/conveyor_packages_batch.py --backend superdex
-```
-
-The initial 300-step settling acceptance run is:
-
-```bash
-uv run python examples/conveyor_packages/conveyor_packages_batch.py --backend superdex \
-  --steps 300 --quality interactive --phase-diagnostics
-```
-
-The JSON report includes initial/final parcel centers, final and maximum flip
-angles, simultaneous left/right hand contact, pre-contact horizontal drift,
-maximum penetration, force peaks, reset error, solver convergence, and
-median/p95 step latency. Optional phase and force traces are available with
-`--phase-diagnostics` and `--trace-force-flow`.
-
-The first backend version supports one environment. `--num-envs` therefore
-must remain `1`. `--execution cuda` is an explicit request: a CPU-only build or
-machine without the required CUDA path fails instead of silently falling back.
-CUDA remains experimental and reports `device_native=false` and
-`graph_capture=false` because only the linear solve is intended for initial
-acceleration.
+Its 0.03 kg film surrounds a 0.32 kg soft tetrahedral fill. The yellow pouch
+uses a 2,072-vertex shell (0.014 kg) around 0.151 kg of contents. Both fills
+use 189 vertices and rounded edges with finite thickness to avoid sliver
+tetrahedra at the film seam. Both films use Neo-Hookean membrane behavior and
+authored shell bending stiffness.
 
 ## MuJoCo Warp + libuipc Grasp Acceptance
 
 An opt-in headless trial reuses the existing two-way coupled provider. It is
-separate from the Newton default and the SuperDex alternative, and currently **does not pass
+separate from the Newton default and currently **does not pass
 physical grasp/flip acceptance**. Changing solvers alone does not make the
 authored trajectory a successful grasp.
 

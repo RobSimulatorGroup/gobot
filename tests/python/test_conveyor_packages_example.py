@@ -138,20 +138,6 @@ def _profile():
     )
 
 
-@lru_cache(maxsize=1)
-def _forces():
-    return _load_module(
-        "gobot_conveyor_test_forces", EXAMPLE / "conveyor_forces.py"
-    )
-
-
-@lru_cache(maxsize=1)
-def _play():
-    return _load_module(
-        "gobot_conveyor_test_play", EXAMPLE / "conveyor_packages_play.py"
-    )
-
-
 def _tetrahedral_mass(mesh: object, density: float) -> float:
     vertices = np.asarray(mesh.vertices, dtype=np.float64)
     tetrahedra = np.asarray(mesh.tetrahedra, dtype=np.int64)
@@ -175,6 +161,17 @@ def _surface_mass(mesh: object, thickness: float, density: float) -> float:
     return float(area) * float(thickness) * float(density)
 
 
+def _sxyz_matrix(degrees: object) -> np.ndarray:
+    rx, ry, rz = np.deg2rad(np.asarray(degrees, dtype=np.float64))
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    rot_x = np.array(((1.0, 0.0, 0.0), (0.0, cx, -sx), (0.0, sx, cx)))
+    rot_y = np.array(((cy, 0.0, sy), (0.0, 1.0, 0.0), (-sy, 0.0, cy)))
+    rot_z = np.array(((cz, -sz, 0.0), (sz, cz, 0.0), (0.0, 0.0, 1.0)))
+    return rot_z @ rot_y @ rot_x
+
+
 def test_scene_is_reproducible() -> None:
     builder = _builder()
     with tempfile.TemporaryDirectory(
@@ -185,9 +182,11 @@ def test_scene_is_reproducible() -> None:
         actual = json.loads(generated.read_text())
         expected = json.loads(SCENE.read_text())
         # The home pose is solved with SciPy/NumPy and stored as float32.
-        # Different BLAS/SciPy builds can move the result by a few ULPs.
-        # Only poses and joint states allow that roundoff; topology, materials,
-        # geometry, resource references and all other fields remain exact.
+        # Different BLAS/SciPy/FMA builds can move the result by a few ULPs,
+        # which near gimbal lock shifts Euler components while keeping the
+        # rotation matrix identical. Only poses and joint states allow that
+        # roundoff; topology, materials, geometry, resource references and all
+        # other fields remain exact.
         tolerance = 8 * np.finfo(np.float32).eps
         for new, old in zip(actual["__NODES__"], expected["__NODES__"], strict=True):
             for key in ("position", "rotation_degrees", "scale", "initial_position", "joint_position"):
@@ -195,9 +194,15 @@ def test_scene_is_reproducible() -> None:
                     continue  # The exact comparison below still rejects missing fields.
                 lhs, rhs = new["properties"][key], old["properties"][key]
                 if isinstance(rhs, dict):
-                    np.testing.assert_allclose(
-                        lhs["matrix_data"]["storage"], rhs["matrix_data"]["storage"],
-                        rtol=tolerance, atol=tolerance, err_msg=f"{old['name']}/{key}")
+                    if key == "rotation_degrees":
+                        np.testing.assert_allclose(
+                            _sxyz_matrix(lhs["matrix_data"]["storage"]),
+                            _sxyz_matrix(rhs["matrix_data"]["storage"]),
+                            rtol=tolerance, atol=tolerance, err_msg=f"{old['name']}/{key}")
+                    else:
+                        np.testing.assert_allclose(
+                            lhs["matrix_data"]["storage"], rhs["matrix_data"]["storage"],
+                            rtol=tolerance, atol=tolerance, err_msg=f"{old['name']}/{key}")
                     lhs["matrix_data"]["storage"] = rhs["matrix_data"]["storage"]
                 else:
                     np.testing.assert_allclose(lhs, rhs, rtol=tolerance, atol=tolerance,
@@ -209,11 +214,8 @@ def test_scene_is_reproducible() -> None:
         } == {
             "README.md",
             "build_scene.py",
-            "conveyor_forces.py",
             "conveyor_config.py",
             "conveyor_appearance.py",
-            "conveyor_control.py",
-            "conveyor_metrics.py",
             "conveyor_meshes.py",
             "conveyor_packages.jscn",
             "conveyor_packages_batch.py",
@@ -246,7 +248,7 @@ def _leap_scene():
         return json.loads(path.read_text())
 
 
-def test_leap_scene_compiles_to_native_superdex_conveyor_contract() -> None:
+def test_leap_scene_compiles_to_native_conveyor_contract() -> None:
     builder = _builder()
     scene = _leap_scene()
     nodes = scene["__NODES__"]
@@ -774,22 +776,8 @@ def test_leap_scene_has_play_script_and_hand_geometry() -> None:
         )
 
 
-def test_quality_profiles_and_flip_push_schedule() -> None:
+def test_flip_push_schedule() -> None:
     profile = _profile()
-    interactive = profile.quality_profile("interactive")
-    accurate = profile.quality_profile("accurate")
-    assert (
-        interactive.name,
-        interactive.contact_refresh_interval,
-        interactive.newton_max_iterations,
-        interactive.line_search_max_iterations,
-    ) == ("interactive", 4, 16, 8)
-    assert (
-        accurate.name,
-        accurate.contact_refresh_interval,
-        accurate.newton_max_iterations,
-        accurate.line_search_max_iterations,
-    ) == ("accurate", 1, 48, 8)
 
     speeds = [
         profile.belt_speed_at_tick(tick)
@@ -1653,363 +1641,12 @@ def test_soft_package_targets_form_opposed_leap_fingertip_pinches() -> None:
     assert blue_left[13] < 0.0 < blue_right[13]
 
 
-class _FakeNativeContext:
-    def __init__(self, state: dict[str, object]) -> None:
-        self.state = state
-        self.link_force_calls: list[
-            tuple[str, str, tuple[float, ...], tuple[float, ...]]
-        ] = []
-        self.deformable_force_calls: list[tuple[int, np.ndarray]] = []
-
-    def get_physics_state_view(self) -> dict[str, object]:
-        return self.state
-
-    def set_link_external_force(
-        self,
-        robot_name: str,
-        link_name: str,
-        point: tuple[float, ...],
-        force: tuple[float, ...],
-    ) -> None:
-        self.link_force_calls.append(
-            (
-                str(robot_name),
-                str(link_name),
-                tuple(float(value) for value in point),
-                tuple(float(value) for value in force),
-            )
-        )
-
-    def set_deformable_external_forces(
-        self, stable_id: int, forces: object
-    ) -> None:
-        array = np.asarray(forces, dtype=np.float64)
-        assert array.ndim == 2 and array.shape[1] == 3
-        self.deformable_force_calls.append((int(stable_id), array.copy()))
-
-
-def _identity_transform(position: tuple[float, float, float]) -> dict[str, object]:
-    return {
-        "position": position,
-        "matrix": (
-            (1.0, 0.0, 0.0, position[0]),
-            (0.0, 1.0, 0.0, position[1]),
-            (0.0, 0.0, 1.0, position[2]),
-            (0.0, 0.0, 0.0, 1.0),
-        ),
-    }
-
-
-def _native_rigid_state() -> dict[str, object]:
-    def robot(name: str, velocity_x: float, x: float) -> dict[str, object]:
-        return {
-            "name": name,
-            "links": [
-                {
-                    "name": name,
-                    "linear_velocity": (velocity_x, 0.0, 0.0),
-                    "global_transform": _identity_transform((x, 0.58, 0.62)),
-                }
-            ],
-        }
-
-    return {
-        "robots": [
-            robot("carton_small", 0.0, -0.2),
-            robot("carton_wide", 0.0, 0.2),
-        ],
-        "contacts": [
-            {
-                "robot_name": "carton_small",
-                "link_name": "carton_small",
-                "other_robot_name": "conveyor",
-                "other_link_name": "belt_surface",
-                "normal_force": 6.0,
-            },
-            {
-                "robot_name": "carton_small",
-                "link_name": "carton_small",
-                "other_robot_name": "conveyor",
-                "other_link_name": "belt_surface",
-                "normal_force": 4.0,
-            },
-            {
-                "robot_name": "carton_wide",
-                "link_name": "carton_wide",
-                "other_robot_name": "conveyor",
-                "other_link_name": "belt_surface",
-                "normal_force": 30.0,
-            },
-        ],
-        "deformables": [],
-    }
-
-
-def _native_deformable_state(
-    velocity: tuple[float, float, float] = (0.0, 0.0, 0.0),
-) -> dict[str, object]:
-    def body(
-        name: str,
-        stable_id: int,
-        x_offset: float,
-        normal_forces: tuple[float, float, float],
-    ) -> dict[str, object]:
-        vertices = np.asarray(
-            (
-                (x_offset, 0.58, 0.56),
-                (x_offset + 0.2, 0.58, 0.56),
-                (1.5, 0.58, 0.56),
-            ),
-            dtype=np.float64,
-        )
-        velocities = np.repeat(
-            np.asarray(velocity, dtype=np.float64)[None, :],
-            len(vertices),
-            axis=0,
-        )
-        contacts = np.zeros_like(vertices)
-        contacts[:, 2] = normal_forces
-        return {
-            "name": name,
-            "stable_id": stable_id,
-            "global_transform": _identity_transform((0.0, 0.0, 0.0)),
-            "local_vertices": vertices.copy(),
-            "world_vertices": vertices,
-            "local_velocities": velocities,
-            "contact_forces_world": contacts,
-        }
-
-    return {
-        "robots": [],
-        "contacts": [],
-        "deformables": [
-            body("soft_mailer_blue", 101, -0.2, (2.0, 4.0, 6.0)),
-            body("soft_pouch_yellow", 202, -0.1, (1.0, 2.0, 3.0)),
-        ],
-    }
-
-
-def test_native_rigid_conveyor_force_is_coulomb_limited() -> None:
-    context = _FakeNativeContext(_native_rigid_state())
-    model = _forces().ConveyorForceModel(
-        context,
-        ("carton_small", "carton_wide"),
-        (1.0, 2.0),
-        belt_robot="conveyor",
-        belt_link="belt_surface",
-        friction_coefficient=0.5,
-        fixed_dt=0.1,
-        max_acceleration=4.0,
-    )
-
-    assert np.allclose(model.apply(1.0), (4.0, 8.0))
-    assert [call[:2] for call in context.link_force_calls] == [
-        ("carton_small", "carton_small"),
-        ("carton_wide", "carton_wide"),
-    ]
-    assert np.allclose(
-        [call[3] for call in context.link_force_calls],
-        ((4.0, 0.0, 0.0), (8.0, 0.0, 0.0)),
-    )
-
-    model.clear()
-    assert np.count_nonzero(
-        np.asarray([call[3] for call in context.link_force_calls[-2:]])
-    ) == 0
-    assert np.count_nonzero(model.normal_force) == 0
-    assert np.count_nonzero(model.drive_force) == 0
-
-
-def test_native_deformable_force_is_nodal_and_belt_local() -> None:
-    context = _FakeNativeContext(_native_deformable_state())
-    model = _forces().DeformableConveyorForceModel(
-        context,
-        ("soft_mailer_blue", "soft_pouch_yellow"),
-        (0.6, 0.9),
-        friction_coefficient=0.5,
-        fixed_dt=0.1,
-        belt_half_length=1.0,
-        belt_half_width=0.4,
-        belt_top=0.56,
-        belt_center_y=0.58,
-    )
-
-    applied = model.apply(1.0)
-    assert np.allclose(
-        model.drive_force["soft_mailer_blue"], (1.0, 1.2, 0.0)
-    )
-    assert np.allclose(
-        model.drive_force["soft_pouch_yellow"], (0.5, 1.0, 0.0)
-    )
-    assert [stable_id for stable_id, _ in context.deformable_force_calls] == [
-        101,
-        202,
-    ]
-    for name, (_, force) in zip(
-        model.body_names, context.deformable_force_calls, strict=True
-    ):
-        assert force.shape == (3, 3)
-        assert force.flags.c_contiguous
-        assert np.allclose(force, applied[name])
-
-    model.clear()
-    assert [stable_id for stable_id, _ in context.deformable_force_calls[-2:]] == [
-        101,
-        202,
-    ]
-    assert all(
-        np.count_nonzero(force) == 0
-        for _, force in context.deformable_force_calls[-2:]
-    )
-
-
-def test_native_deformable_velocity_damping_is_mass_normalized() -> None:
-    velocity = np.asarray((1.0, -2.0, 0.5), dtype=np.float64)
-    context = _FakeNativeContext(
-        _native_deformable_state(tuple(float(value) for value in velocity))
-    )
-    model = _forces().DeformableConveyorForceModel(
-        context,
-        ("soft_mailer_blue", "soft_pouch_yellow"),
-        (0.6, 0.9),
-        friction_coefficient=0.5,
-        fixed_dt=0.1,
-        belt_half_length=1.0,
-        belt_half_width=0.4,
-        belt_top=0.56,
-        belt_center_y=0.58,
-        velocity_damping_rates=(2.0, 4.0),
-    )
-
-    applied = model.apply(1.0)
-    assert np.allclose(applied["soft_mailer_blue"], -0.4 * velocity)
-    assert np.allclose(applied["soft_pouch_yellow"], -1.2 * velocity)
-
-    scaled = model.apply(1.0, damping_scale=0.25)
-    assert np.allclose(scaled["soft_mailer_blue"], -0.1 * velocity)
-    assert np.allclose(scaled["soft_pouch_yellow"], -0.3 * velocity)
-    for invalid_scale in (-1.0, math.inf, math.nan):
-        with np.testing.assert_raises(ValueError):
-            model.apply(1.0, damping_scale=invalid_scale)
-
-
-def test_native_force_arrows_read_physics_scene_state() -> None:
-    play = _play()
-    arrows = play._contact_arrows(
-        {
-            "contacts": [
-                {
-                    "position": (0.1, 0.2, 0.3),
-                    "force": (0.0, 3.0, 4.0),
-                },
-                {
-                    "position": (0.0, 0.0, 0.0),
-                    "force": (0.0, 0.0, 0.0),
-                },
-            ]
-        },
-        force_scale=0.08,
-        max_force_length=0.8,
-    )
-
-    assert len(arrows) == 1
-    assert np.allclose(arrows[0].start, (0.1, 0.2, 0.3))
-    assert np.allclose(arrows[0].vector, (0.0, 0.6, 0.8))
-    assert arrows[0].color == play.CONTACT_FORCE_ARROW_COLOR
-    assert arrows[0].label == "contact 5 N"
-    assert math.isclose(
-        play._max_contact_penetration(
-            {
-                "contacts": [
-                    {"distance": -0.0004},
-                    {"distance": -0.0012},
-                    {"distance": 0.01},
-                ]
-            }
-        ),
-        0.0012,
-    )
-
-
-def test_editor_preview_uses_runtime_only_coarse_superdex_meshes() -> None:
-    play = _play()
-    builder = _builder()
-
-    class PreviewBody:
-        pass
-
-    nodes = {
-        name: PreviewBody() for name in play.PREVIEW_SOFT_PACKAGE_CELLS
-    }
-    authored_cells = {
-        str(spec["name"]): tuple(spec["cells"])
-        for spec in builder.SOFT_PACKAGE_SPECS
-    }
-
-    total_nodes = play._apply_preview_deformable_meshes(nodes)
-
-    assert total_nodes == 780
-    assert len(nodes["soft_mailer_blue"].surface_mesh.vertices) == 260
-    assert len(nodes["soft_mailer_blue_fill"].mesh.vertices) == 72
-    assert len(nodes["soft_pouch_yellow"].surface_mesh.vertices) == 308
-    assert len(nodes["soft_pouch_yellow_fill"].mesh.vertices) == 140
-    assert nodes["soft_mailer_blue"].self_collision_enabled is False
-    assert nodes["soft_pouch_yellow"].self_collision_enabled is False
-    assert {
-        str(spec["name"]): tuple(spec["cells"])
-        for spec in builder.SOFT_PACKAGE_SPECS
-    } == authored_cells == {
-        "soft_mailer_blue": (34, 25),
-        "soft_mailer_blue_fill": (8, 6, 2),
-        "soft_pouch_yellow": (36, 27),
-        "soft_pouch_yellow_fill": (8, 6, 2),
-    }
-    assert play.PREVIEW_NEWTON_ITERATIONS == 16
-    assert play.PREVIEW_LINE_SEARCH_ITERATIONS == 6
-    assert math.isclose(play.PREVIEW_PENETRATION_LIMIT_METERS, 1.0e-3)
-    assert play.PREVIEW_PENETRATION_HOLD_STEPS == 3
-
-
-def test_runtime_uses_native_superdex_state_and_external_forces() -> None:
-    play_source = (EXAMPLE / "conveyor_packages_play.py").read_text(
-        encoding="utf-8"
-    )
-    batch_source = (EXAMPLE / "conveyor_packages_batch.py").read_text(
-        encoding="utf-8"
-    )
-    force_source = (EXAMPLE / "conveyor_forces.py").read_text(
-        encoding="utf-8"
-    )
-    builder_source = (EXAMPLE / "build_scene.py").read_text(encoding="utf-8")
-
-    for source in (play_source, batch_source, force_source):
-        assert "torch" not in source.lower()
-        assert "provider" not in source.lower()
-        assert "set_runtime_vertices" not in source
-    assert "PhysicsCoupling3D" not in builder_source
-    assert "PhysicsBackendType.SuperDex" in play_source
-    assert "PhysicsBackendType.SuperDex" in batch_source
-    assert "record_deformable_contact_forces" in play_source
-    assert "record_deformable_contact_forces" in batch_source
-    assert "get_physics_state" in play_source
-    assert "get_physics_state" in batch_source
-    assert "get_physics_state" in force_source
-    assert "set_link_external_force" in force_source
-    assert "set_deformable_external_forces" in force_source
-    assert ".item()" not in force_source
-
-
 def main() -> None:
     test_scene_is_reproducible()
-    test_leap_scene_compiles_to_native_superdex_conveyor_contract()
+    test_leap_scene_compiles_to_native_conveyor_contract()
     test_leap_scene_has_play_script_and_hand_geometry()
-    test_quality_profiles_and_flip_push_schedule()
-    test_native_rigid_conveyor_force_is_coulomb_limited()
-    test_native_deformable_force_is_nodal_and_belt_local()
-    test_native_deformable_velocity_damping_is_mass_normalized()
-    test_native_force_arrows_read_physics_scene_state()
-    test_editor_preview_uses_runtime_only_coarse_superdex_meshes()
-    test_runtime_uses_native_superdex_state_and_external_forces()
+    test_flip_push_schedule()
+    test_soft_package_targets_form_opposed_leap_fingertip_pinches()
 
 
 if __name__ == "__main__":

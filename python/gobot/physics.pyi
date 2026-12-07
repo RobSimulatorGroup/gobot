@@ -6,9 +6,6 @@ from ._core import (
     PhysicsJacobianType as PhysicsJacobianType,
     PhysicsSolverType as PhysicsSolverType,
     PhysicsSolverConvergenceStatus as PhysicsSolverConvergenceStatus,
-    SuperDexExecutionMode as SuperDexExecutionMode,
-    SuperDexLinearSolver as SuperDexLinearSolver,
-    SuperDexSolverSettings as SuperDexSolverSettings,
 )
 
 __all__: list[str]
