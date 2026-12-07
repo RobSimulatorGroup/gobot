@@ -737,7 +737,9 @@ file(GLOB_RECURSE SOURCE_SCENE CONFIGURE_DEPENDS "src/gobot/scene/*.cpp")
 file(GLOB_RECURSE SOURCE_PHYSICS CONFIGURE_DEPENDS "src/gobot/physics/*.cpp")
 file(GLOB_RECURSE SOURCE_SIMULATION CONFIGURE_DEPENDS "src/gobot/simulation/*.cpp")
 set(SOURCE_PHYSICS_MUJOCO
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/physics/backends/mujoco_physics_world.cpp")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/physics/backends/mujoco_physics_world.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/physics/backends/mujoco_physics_world_state.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/physics/backends/mujoco_physics_world_robot_batch.cpp")
 set(SOURCE_PHYSICS_MUJOCO_COMPILER
         "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/physics/backends/mujoco_scene_compiler.cpp")
 set(SOURCE_PHYSICS_SCENE_COMPILER
