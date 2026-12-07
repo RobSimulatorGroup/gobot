@@ -717,6 +717,42 @@ def test_training_artifacts_snapshot_sources(tmp_path):
         snapshot_sources(tmp_path / "missing", project_dir, source_files=(tmp_path / "absent.py",))
 
 
+def test_training_artifacts_checkout_source_paths(tmp_path):
+    import importlib.util
+
+    repo_root = Path(__file__).resolve().parents[2]
+    checkout_artifacts_path = repo_root / "python/gobot/rl/training/artifacts.py"
+    spec = importlib.util.spec_from_file_location("_checkout_training_artifacts", checkout_artifacts_path)
+    assert spec is not None and spec.loader is not None
+    checkout_artifacts = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(checkout_artifacts)
+
+    expected_manual_binding_paths = (
+        "src/gobot/python/manual_bindings/manual_binding_app_context.cpp",
+        "src/gobot/python/manual_bindings/manual_binding_app_context_batch.cpp",
+        "src/gobot/python/manual_bindings/manual_binding_external_simulation.cpp",
+        "src/gobot/python/manual_bindings/manual_binding_locomotion_batch.cpp",
+    )
+    for rel_path in expected_manual_binding_paths:
+        assert rel_path in checkout_artifacts._CHECKOUT_SOURCE_PATHS
+        assert (repo_root / rel_path).is_file()
+
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    (project_dir / "world.jscn").write_text('{"__VERSION__": 2}\n')
+    out_dir = tmp_path / "checkout_out"
+    checkout_artifacts.snapshot_sources(out_dir, project_dir)
+
+    with tarfile.open(out_dir / "sources.tar.gz", "r:gz") as archive:
+        names = set(archive.getnames())
+
+    for rel_path in expected_manual_binding_paths:
+        assert rel_path in names
+    for rel_path in checkout_artifacts._CHECKOUT_SOURCE_PATHS:
+        assert (repo_root / rel_path).is_file()
+        assert rel_path in names
+
+
 def test_training_cpu_logger_bookkeeping():
     from gobot.rl.locomotion import logger as loco_logger
     from gobot.rl.training.logging import (

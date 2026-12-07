@@ -362,6 +362,7 @@ struct PySceneTransaction {
     }
 };
 
+using PyAppContextClass = py::class_<EngineContext, std::shared_ptr<EngineContext>>;
 using PyNodeClass = py::class_<PyNodeHandle>;
 using PyNode3DClass = py::class_<PyNode3DHandle, PyNodeHandle>;
 using PyPhysicsCouplingClass = py::class_<PyPhysicsCouplingHandle, PyNodeHandle>;
@@ -521,6 +522,9 @@ py::dict RobotBatchStepResultToPythonDict(PhysicsRobotBatchStepResult result);
 
 void RegisterManualCommonBindings(py::module_& module);
 void RegisterManualAppContextBindings(py::module_& module);
+void RegisterManualAppContextBatchBindings(PyAppContextClass& app_context_class);
+void RegisterManualExternalSimulationBindings(PyAppContextClass& app_context_class);
+void RegisterManualLocomotionBatchBindings(py::module_& module, PyAppContextClass& app_context_class);
 void RegisterManualNodeBindings(PyNodeClass& node_class, PyNode3DClass& node3d_class);
 void RegisterManualRobotBindings(PyRobot3DClass& robot3d_class,
                                  PyLink3DClass& link3d_class,
