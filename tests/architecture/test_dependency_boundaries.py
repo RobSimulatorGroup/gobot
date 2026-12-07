@@ -383,19 +383,19 @@ def main() -> int:
                 "modules/coal/planning_types.hpp: ThreadPool::instance() must not be inline-defined in the header"
             )
     for path in source_files(ROOT / "modules/coal", {".hpp", ".h"}):
-        rel_name = path.name
         for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             match = INCLUDE_RE.match(line)
             if not match:
                 continue
             inc = match.group(1)
-            if inc.startswith("tbb/") or inc in ("Eigen/Dense", "Eigen/Eigenvalues"):
+            if inc.startswith("tbb/") or inc in (
+                "Eigen/Dense",
+                "Eigen/Eigenvalues",
+                "Eigen/Cholesky",
+                "Eigen/SVD",
+            ):
                 violations.append(
                     f"{path.relative_to(ROOT)}:{line_number}: planning public header must not include {inc!r}"
-                )
-            if rel_name in ("planning_qp.hpp", "planning_world.hpp") and inc == "Eigen/Cholesky":
-                violations.append(
-                    f"{path.relative_to(ROOT)}:{line_number}: split planning header must not include {inc!r}"
                 )
 
     example_specific_python_tokens = ("GO1_", "go1_rough_velocity")

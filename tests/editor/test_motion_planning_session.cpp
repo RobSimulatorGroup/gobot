@@ -7,6 +7,7 @@
 #include "gobot/editor/motion_planning_session.hpp"
 #include "gobot/editor/planning_scene_bridge.hpp"
 #if defined(GOBOT_HAS_PLANNING)
+#include "planning_qp.hpp"
 #include "planning_shapes.hpp"
 #endif
 #include "gobot/scene/collision_shape_3d.hpp"
@@ -741,6 +742,24 @@ TEST(MotionPlanningSession, PlanningAbiSingletonAndCrossDsoLifecycle) {
     EXPECT_EQ(editor_qp_layout.second, planning::gobot_planning_l1_box_qp_result_align());
     EXPECT_EQ(sizeof(planning::L1BoxQPResult), planning::gobot_planning_l1_box_qp_result_size());
     EXPECT_EQ(alignof(planning::L1BoxQPResult), planning::gobot_planning_l1_box_qp_result_align());
+
+    const auto editor_sqp_layout = MotionPlanningSession::GetEditorRuntimeSqpJobSpecLayout();
+    EXPECT_EQ(editor_sqp_layout.first, planning::gobot_planning_sqp_job_spec_size());
+    EXPECT_EQ(editor_sqp_layout.second, planning::gobot_planning_sqp_job_spec_align());
+    EXPECT_EQ(sizeof(planning::SQPJobSpecNative), planning::gobot_planning_sqp_job_spec_size());
+    EXPECT_EQ(alignof(planning::SQPJobSpecNative), planning::gobot_planning_sqp_job_spec_align());
+
+    const auto editor_manifold_layout = MotionPlanningSession::GetEditorRuntimeManifoldSplineCheckResultLayout();
+    EXPECT_EQ(editor_manifold_layout.first, planning::gobot_planning_manifold_spline_check_result_size());
+    EXPECT_EQ(editor_manifold_layout.second, planning::gobot_planning_manifold_spline_check_result_align());
+    EXPECT_EQ(sizeof(planning::ManifoldSplineCheckResult), planning::gobot_planning_manifold_spline_check_result_size());
+    EXPECT_EQ(alignof(planning::ManifoldSplineCheckResult), planning::gobot_planning_manifold_spline_check_result_align());
+
+    const auto editor_plan_layout = MotionPlanningSession::GetEditorRuntimePlanResultLayout();
+    EXPECT_EQ(editor_plan_layout.first, planning::gobot_planning_plan_result_size());
+    EXPECT_EQ(editor_plan_layout.second, planning::gobot_planning_plan_result_align());
+    EXPECT_EQ(sizeof(planning::PlanResultNative), planning::gobot_planning_plan_result_size());
+    EXPECT_EQ(alignof(planning::PlanResultNative), planning::gobot_planning_plan_result_align());
 
     // Editor runtime DSO, test executable, and libgobot_planning.so must share the exact same ThreadPool singleton.
     const auto lib_pool_addr = planning::gobot_planning_thread_pool_address();

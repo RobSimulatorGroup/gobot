@@ -1409,7 +1409,12 @@ PYBIND11_MODULE(_coal_native, module) {
                           std::size_t esdf_size, std::size_t esdf_align,
                           std::size_t qp_res_size, std::size_t qp_res_align,
                           std::size_t traj_size, std::size_t traj_align,
-                          std::size_t snap_size, std::size_t snap_align) {
+                          std::size_t snap_size, std::size_t snap_align,
+                          std::size_t sqp_spec_size, std::size_t sqp_spec_align,
+                          std::size_t manifold_res_size, std::size_t manifold_res_align,
+                          std::size_t cart_req_size, std::size_t cart_req_align,
+                          std::size_t prev_ik_size, std::size_t prev_ik_align,
+                          std::size_t plan_res_size, std::size_t plan_res_align) {
             py::dict d;
             d["abi_version"] = info.abi_version;
             d["eigen_max_align_bytes"] = info.eigen_max_align_bytes;
@@ -1431,6 +1436,16 @@ PYBIND11_MODULE(_coal_native, module) {
             d["trajectory_native_align"] = traj_align;
             d["world_snapshot_size"] = snap_size;
             d["world_snapshot_align"] = snap_align;
+            d["sqp_job_spec_size"] = sqp_spec_size;
+            d["sqp_job_spec_align"] = sqp_spec_align;
+            d["manifold_spline_check_result_size"] = manifold_res_size;
+            d["manifold_spline_check_result_align"] = manifold_res_align;
+            d["cartesian_plan_request_size"] = cart_req_size;
+            d["cartesian_plan_request_align"] = cart_req_align;
+            d["preview_ik_result_size"] = prev_ik_size;
+            d["preview_ik_result_align"] = prev_ik_align;
+            d["plan_result_size"] = plan_res_size;
+            d["plan_result_align"] = plan_res_align;
             return d;
         };
         py::dict out;
@@ -1442,7 +1457,17 @@ PYBIND11_MODULE(_coal_native, module) {
                                  gp::gobot_planning_trajectory_native_size(),
                                  gp::gobot_planning_trajectory_native_align(),
                                  gp::gobot_planning_world_snapshot_size(),
-                                 gp::gobot_planning_world_snapshot_align());
+                                 gp::gobot_planning_world_snapshot_align(),
+                                 gp::gobot_planning_sqp_job_spec_size(),
+                                 gp::gobot_planning_sqp_job_spec_align(),
+                                 gp::gobot_planning_manifold_spline_check_result_size(),
+                                 gp::gobot_planning_manifold_spline_check_result_align(),
+                                 gp::gobot_planning_cartesian_plan_request_size(),
+                                 gp::gobot_planning_cartesian_plan_request_align(),
+                                 gp::gobot_planning_preview_ik_result_size(),
+                                 gp::gobot_planning_preview_ik_result_align(),
+                                 gp::gobot_planning_plan_result_size(),
+                                 gp::gobot_planning_plan_result_align());
         out["module"] = to_dict(gp::current_tu_planning_abi_info(),
                                 sizeof(gp::VoxelESDF),
                                 alignof(gp::VoxelESDF),
@@ -1451,7 +1476,17 @@ PYBIND11_MODULE(_coal_native, module) {
                                 sizeof(gp::TrajectoryNative),
                                 alignof(gp::TrajectoryNative),
                                 sizeof(gp::WorldSnapshot),
-                                alignof(gp::WorldSnapshot));
+                                alignof(gp::WorldSnapshot),
+                                sizeof(gp::SQPJobSpecNative),
+                                alignof(gp::SQPJobSpecNative),
+                                sizeof(gp::ManifoldSplineCheckResult),
+                                alignof(gp::ManifoldSplineCheckResult),
+                                sizeof(gp::CartesianPlanRequestNative),
+                                alignof(gp::CartesianPlanRequestNative),
+                                sizeof(gp::PreviewIKResultNative),
+                                alignof(gp::PreviewIKResultNative),
+                                sizeof(gp::PlanResultNative),
+                                alignof(gp::PlanResultNative));
         return out;
     });
     module.def("thread_pool_addresses", []() {

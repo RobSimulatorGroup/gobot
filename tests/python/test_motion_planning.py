@@ -3829,6 +3829,11 @@ def test_coal_native_abi_layout_singleton_and_mesh_lifecycle(simple_snapshot):
     assert abi["library"]["l1_box_qp_result_size"] > 0
     assert abi["library"]["trajectory_native_size"] > 0
     assert abi["library"]["world_snapshot_size"] > 0
+    assert abi["library"]["sqp_job_spec_size"] > 0
+    assert abi["library"]["manifold_spline_check_result_size"] > 0
+    assert abi["library"]["cartesian_plan_request_size"] > 0
+    assert abi["library"]["preview_ik_result_size"] > 0
+    assert abi["library"]["plan_result_size"] > 0
 
     addrs = cn.thread_pool_addresses()
     assert addrs["library"] != 0
