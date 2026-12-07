@@ -141,6 +141,8 @@ def main() -> int:
                 "ipc_scene_compiler.cpp": "gobot_physics_ipc_compile",
                 "mujoco_scene_compiler.cpp": "gobot_physics_mujoco_compile",
                 "mujoco_physics_world.cpp": "gobot_physics_mujoco_cpu",
+                "mujoco_physics_world_state.cpp": "gobot_physics_mujoco_cpu",
+                "mujoco_physics_world_robot_batch.cpp": "gobot_physics_mujoco_cpu",
             }
             seen = set()
             for line in manifest.read_text().splitlines():
