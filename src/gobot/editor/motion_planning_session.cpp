@@ -6,6 +6,10 @@
 
 #include "gobot/editor/motion_planning_session.hpp"
 
+#if defined(GOBOT_HAS_PLANNING)
+#include "planning_qp.hpp"
+#endif
+
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/robot_3d.hpp"
 
@@ -71,6 +75,18 @@ std::pair<std::size_t, std::size_t> MotionPlanningSession::GetEditorRuntimeTraje
 
 std::pair<std::size_t, std::size_t> MotionPlanningSession::GetEditorRuntimeL1BoxQpResultLayout() noexcept {
     return {sizeof(planning::L1BoxQPResult), alignof(planning::L1BoxQPResult)};
+}
+
+std::pair<std::size_t, std::size_t> MotionPlanningSession::GetEditorRuntimeSqpJobSpecLayout() noexcept {
+    return {sizeof(planning::SQPJobSpecNative), alignof(planning::SQPJobSpecNative)};
+}
+
+std::pair<std::size_t, std::size_t> MotionPlanningSession::GetEditorRuntimeManifoldSplineCheckResultLayout() noexcept {
+    return {sizeof(planning::ManifoldSplineCheckResult), alignof(planning::ManifoldSplineCheckResult)};
+}
+
+std::pair<std::size_t, std::size_t> MotionPlanningSession::GetEditorRuntimePlanResultLayout() noexcept {
+    return {sizeof(planning::PlanResultNative), alignof(planning::PlanResultNative)};
 }
 
 std::uintptr_t MotionPlanningSession::GetEditorRuntimeThreadPoolAddress() noexcept {

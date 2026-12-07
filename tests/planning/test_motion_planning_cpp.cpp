@@ -1,4 +1,5 @@
 #include "planning_planner.hpp"
+#include "planning_qp.hpp"
 #include "planning_shapes.hpp"
 #include "planning_spline.hpp"
 
@@ -3168,6 +3169,16 @@ TEST(MotionPlanningCpp, AbiLayoutSingletonAndCrossDsoOwnership) {
     EXPECT_EQ(alignof(gp::TrajectoryNative), gp::gobot_planning_trajectory_native_align());
     EXPECT_EQ(sizeof(gp::WorldSnapshot), gp::gobot_planning_world_snapshot_size());
     EXPECT_EQ(alignof(gp::WorldSnapshot), gp::gobot_planning_world_snapshot_align());
+    EXPECT_EQ(sizeof(gp::SQPJobSpecNative), gp::gobot_planning_sqp_job_spec_size());
+    EXPECT_EQ(alignof(gp::SQPJobSpecNative), gp::gobot_planning_sqp_job_spec_align());
+    EXPECT_EQ(sizeof(gp::ManifoldSplineCheckResult), gp::gobot_planning_manifold_spline_check_result_size());
+    EXPECT_EQ(alignof(gp::ManifoldSplineCheckResult), gp::gobot_planning_manifold_spline_check_result_align());
+    EXPECT_EQ(sizeof(gp::CartesianPlanRequestNative), gp::gobot_planning_cartesian_plan_request_size());
+    EXPECT_EQ(alignof(gp::CartesianPlanRequestNative), gp::gobot_planning_cartesian_plan_request_align());
+    EXPECT_EQ(sizeof(gp::PreviewIKResultNative), gp::gobot_planning_preview_ik_result_size());
+    EXPECT_EQ(alignof(gp::PreviewIKResultNative), gp::gobot_planning_preview_ik_result_align());
+    EXPECT_EQ(sizeof(gp::PlanResultNative), gp::gobot_planning_plan_result_size());
+    EXPECT_EQ(alignof(gp::PlanResultNative), gp::gobot_planning_plan_result_align());
 
     // ThreadPool::instance() must resolve to the single libgobot_planning.so instance.
     const auto local_pool_addr = reinterpret_cast<std::uintptr_t>(&gp::ThreadPool::instance());

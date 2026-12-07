@@ -65,6 +65,16 @@ bool InteractiveIKGhostSession::IsAvailable() noexcept {
     return PlanningSceneBridge::IsPlanningAvailable();
 }
 
+#if defined(GOBOT_HAS_PLANNING)
+std::pair<std::size_t, std::size_t> InteractiveIKGhostSession::GetEditorRuntimeCartesianPlanRequestLayout() noexcept {
+    return {sizeof(planning::CartesianPlanRequestNative), alignof(planning::CartesianPlanRequestNative)};
+}
+
+std::pair<std::size_t, std::size_t> InteractiveIKGhostSession::GetEditorRuntimePreviewIkResultLayout() noexcept {
+    return {sizeof(planning::PreviewIKResultNative), alignof(planning::PreviewIKResultNative)};
+}
+#endif
+
 void InteractiveIKGhostSession::StartWorker() {
 #if defined(GOBOT_HAS_PLANNING)
     if (worker_.joinable()) {

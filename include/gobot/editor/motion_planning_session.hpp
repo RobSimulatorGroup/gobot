@@ -140,6 +140,9 @@ public:
     [[nodiscard]] static std::pair<std::size_t, std::size_t> GetEditorRuntimeWorldSnapshotLayout() noexcept;
     [[nodiscard]] static std::pair<std::size_t, std::size_t> GetEditorRuntimeTrajectoryNativeLayout() noexcept;
     [[nodiscard]] static std::pair<std::size_t, std::size_t> GetEditorRuntimeL1BoxQpResultLayout() noexcept;
+    [[nodiscard]] static std::pair<std::size_t, std::size_t> GetEditorRuntimeSqpJobSpecLayout() noexcept;
+    [[nodiscard]] static std::pair<std::size_t, std::size_t> GetEditorRuntimeManifoldSplineCheckResultLayout() noexcept;
+    [[nodiscard]] static std::pair<std::size_t, std::size_t> GetEditorRuntimePlanResultLayout() noexcept;
     [[nodiscard]] static std::uintptr_t GetEditorRuntimeThreadPoolAddress() noexcept;
 #endif
 

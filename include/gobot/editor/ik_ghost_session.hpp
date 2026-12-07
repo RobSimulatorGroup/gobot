@@ -80,6 +80,10 @@ public:
     InteractiveIKGhostSession& operator=(const InteractiveIKGhostSession&) = delete;
 
     [[nodiscard]] static bool IsAvailable() noexcept;
+#if defined(GOBOT_HAS_PLANNING)
+    [[nodiscard]] static std::pair<std::size_t, std::size_t> GetEditorRuntimeCartesianPlanRequestLayout() noexcept;
+    [[nodiscard]] static std::pair<std::size_t, std::size_t> GetEditorRuntimePreviewIkResultLayout() noexcept;
+#endif
 
     void SetEnabled(bool enabled);
     [[nodiscard]] bool IsEnabled() const noexcept { return enabled_; }

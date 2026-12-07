@@ -91,6 +91,18 @@ TEST(IKGhostPreview, ReportsAvailabilityMatchingBuildConfig) {
 #if defined(GOBOT_HAS_PLANNING)
     EXPECT_TRUE(PlanningSceneBridge::IsPlanningAvailable());
     EXPECT_TRUE(InteractiveIKGhostSession::IsAvailable());
+
+    const auto editor_cart_layout = InteractiveIKGhostSession::GetEditorRuntimeCartesianPlanRequestLayout();
+    EXPECT_EQ(editor_cart_layout.first, planning::gobot_planning_cartesian_plan_request_size());
+    EXPECT_EQ(editor_cart_layout.second, planning::gobot_planning_cartesian_plan_request_align());
+    EXPECT_EQ(sizeof(planning::CartesianPlanRequestNative), planning::gobot_planning_cartesian_plan_request_size());
+    EXPECT_EQ(alignof(planning::CartesianPlanRequestNative), planning::gobot_planning_cartesian_plan_request_align());
+
+    const auto editor_preview_layout = InteractiveIKGhostSession::GetEditorRuntimePreviewIkResultLayout();
+    EXPECT_EQ(editor_preview_layout.first, planning::gobot_planning_preview_ik_result_size());
+    EXPECT_EQ(editor_preview_layout.second, planning::gobot_planning_preview_ik_result_align());
+    EXPECT_EQ(sizeof(planning::PreviewIKResultNative), planning::gobot_planning_preview_ik_result_size());
+    EXPECT_EQ(alignof(planning::PreviewIKResultNative), planning::gobot_planning_preview_ik_result_align());
 #else
     EXPECT_FALSE(PlanningSceneBridge::IsPlanningAvailable());
     EXPECT_FALSE(InteractiveIKGhostSession::IsAvailable());
