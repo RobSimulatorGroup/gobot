@@ -26,7 +26,11 @@ add_library(gobot_planning SHARED
     planning_types.cpp
     planning_shapes.cpp
     planning_esdf.cpp
-    planning_retime_toppra.cpp)
+    planning_qp.cpp
+    planning_retime.cpp
+    planning_retime_toppra.cpp
+    planning_world.cpp
+    planning_world_algorithms.cpp)
 add_dependencies(gobot_planning gobot_coal_sdk)
 target_include_directories(gobot_planning PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_include_directories(gobot_planning SYSTEM PUBLIC "${coal_source}/include" "${coal_build}/include")

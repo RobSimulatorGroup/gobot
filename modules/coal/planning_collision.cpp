@@ -1405,7 +1405,11 @@ PYBIND11_MODULE(_coal_native, module) {
     module.def("has_tbb", &gp::gobot_planning_has_tbb);
     module.def("abi_version", &gp::gobot_planning_abi_version);
     module.def("abi_info", []() {
-        auto to_dict = [](const gp::PlanningAbiInfo& info, std::size_t esdf_size, std::size_t esdf_align) {
+        auto to_dict = [](const gp::PlanningAbiInfo& info,
+                          std::size_t esdf_size, std::size_t esdf_align,
+                          std::size_t qp_res_size, std::size_t qp_res_align,
+                          std::size_t traj_size, std::size_t traj_align,
+                          std::size_t snap_size, std::size_t snap_align) {
             py::dict d;
             d["abi_version"] = info.abi_version;
             d["eigen_max_align_bytes"] = info.eigen_max_align_bytes;
@@ -1421,15 +1425,33 @@ PYBIND11_MODULE(_coal_native, module) {
             d["kinematics_model_align"] = info.kinematics_model_align;
             d["voxel_esdf_size"] = esdf_size;
             d["voxel_esdf_align"] = esdf_align;
+            d["l1_box_qp_result_size"] = qp_res_size;
+            d["l1_box_qp_result_align"] = qp_res_align;
+            d["trajectory_native_size"] = traj_size;
+            d["trajectory_native_align"] = traj_align;
+            d["world_snapshot_size"] = snap_size;
+            d["world_snapshot_align"] = snap_align;
             return d;
         };
         py::dict out;
         out["library"] = to_dict(gp::gobot_planning_abi_info(),
                                  gp::gobot_planning_voxel_esdf_size(),
-                                 gp::gobot_planning_voxel_esdf_align());
+                                 gp::gobot_planning_voxel_esdf_align(),
+                                 gp::gobot_planning_l1_box_qp_result_size(),
+                                 gp::gobot_planning_l1_box_qp_result_align(),
+                                 gp::gobot_planning_trajectory_native_size(),
+                                 gp::gobot_planning_trajectory_native_align(),
+                                 gp::gobot_planning_world_snapshot_size(),
+                                 gp::gobot_planning_world_snapshot_align());
         out["module"] = to_dict(gp::current_tu_planning_abi_info(),
                                 sizeof(gp::VoxelESDF),
-                                alignof(gp::VoxelESDF));
+                                alignof(gp::VoxelESDF),
+                                sizeof(gp::L1BoxQPResult),
+                                alignof(gp::L1BoxQPResult),
+                                sizeof(gp::TrajectoryNative),
+                                alignof(gp::TrajectoryNative),
+                                sizeof(gp::WorldSnapshot),
+                                alignof(gp::WorldSnapshot));
         return out;
     });
     module.def("thread_pool_addresses", []() {

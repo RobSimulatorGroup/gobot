@@ -61,6 +61,18 @@ std::pair<std::size_t, std::size_t> MotionPlanningSession::GetEditorRuntimeVoxel
     return {sizeof(planning::VoxelESDF), alignof(planning::VoxelESDF)};
 }
 
+std::pair<std::size_t, std::size_t> MotionPlanningSession::GetEditorRuntimeWorldSnapshotLayout() noexcept {
+    return {sizeof(planning::WorldSnapshot), alignof(planning::WorldSnapshot)};
+}
+
+std::pair<std::size_t, std::size_t> MotionPlanningSession::GetEditorRuntimeTrajectoryNativeLayout() noexcept {
+    return {sizeof(planning::TrajectoryNative), alignof(planning::TrajectoryNative)};
+}
+
+std::pair<std::size_t, std::size_t> MotionPlanningSession::GetEditorRuntimeL1BoxQpResultLayout() noexcept {
+    return {sizeof(planning::L1BoxQPResult), alignof(planning::L1BoxQPResult)};
+}
+
 std::uintptr_t MotionPlanningSession::GetEditorRuntimeThreadPoolAddress() noexcept {
     return reinterpret_cast<std::uintptr_t>(&planning::ThreadPool::instance());
 }

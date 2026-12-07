@@ -1,5 +1,6 @@
 #include "planning_planner.hpp"
 #include "planning_shapes.hpp"
+#include "planning_spline.hpp"
 
 #include <gtest/gtest.h>
 
@@ -3161,6 +3162,12 @@ TEST(MotionPlanningCpp, AbiLayoutSingletonAndCrossDsoOwnership) {
     EXPECT_EQ(local_abi, lib_abi);
     EXPECT_EQ(sizeof(gp::VoxelESDF), gp::gobot_planning_voxel_esdf_size());
     EXPECT_EQ(alignof(gp::VoxelESDF), gp::gobot_planning_voxel_esdf_align());
+    EXPECT_EQ(sizeof(gp::L1BoxQPResult), gp::gobot_planning_l1_box_qp_result_size());
+    EXPECT_EQ(alignof(gp::L1BoxQPResult), gp::gobot_planning_l1_box_qp_result_align());
+    EXPECT_EQ(sizeof(gp::TrajectoryNative), gp::gobot_planning_trajectory_native_size());
+    EXPECT_EQ(alignof(gp::TrajectoryNative), gp::gobot_planning_trajectory_native_align());
+    EXPECT_EQ(sizeof(gp::WorldSnapshot), gp::gobot_planning_world_snapshot_size());
+    EXPECT_EQ(alignof(gp::WorldSnapshot), gp::gobot_planning_world_snapshot_align());
 
     // ThreadPool::instance() must resolve to the single libgobot_planning.so instance.
     const auto local_pool_addr = reinterpret_cast<std::uintptr_t>(&gp::ThreadPool::instance());

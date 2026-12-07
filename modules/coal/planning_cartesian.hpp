@@ -1,6 +1,7 @@
 #pragma once
 
 #include "planning_retime.hpp"
+#include "planning_spline.hpp"
 #include "planning_world.hpp"
 
 #include <Eigen/Cholesky>
