@@ -362,6 +362,7 @@ struct PySceneTransaction {
     }
 };
 
+using PyAppContextClass = py::class_<EngineContext, std::shared_ptr<EngineContext>>;
 using PyNodeClass = py::class_<PyNodeHandle>;
 using PyNode3DClass = py::class_<PyNode3DHandle, PyNodeHandle>;
 using PyPhysicsCouplingClass = py::class_<PyPhysicsCouplingHandle, PyNodeHandle>;
@@ -389,7 +390,6 @@ using PySurfaceMeshClass = py::class_<PySurfaceMesh>;
 using PyTactileSensorConfigClass = py::class_<PyTactileSensorConfig>;
 
 EngineContext& EnsureRuntimeContext();
-std::uint64_t ActiveSceneEpoch();
 EngineContext* ActiveSceneContext();
 Node* ActiveSceneRoot();
 std::uint64_t SceneEpochForContext(EngineContext* context);
@@ -440,6 +440,7 @@ MeshInstance3D* CreateBoxVisual(const std::string& name,
                                 const Vector3& position = Vector3::Zero());
 Node* LoadSceneRoot(const std::string& scene_path);
 bool SaveSceneRoot(Node* root, const std::string& path);
+Ref<PythonScript> LoadPythonScriptResource(const std::string& script_path);
 void ImportMJCFScene(const std::string& xml_path,
                      const std::string& scene_path,
                      const std::optional<std::string>& name,
@@ -521,6 +522,9 @@ py::dict RobotBatchStepResultToPythonDict(PhysicsRobotBatchStepResult result);
 
 void RegisterManualCommonBindings(py::module_& module);
 void RegisterManualAppContextBindings(py::module_& module);
+void RegisterManualAppContextBatchBindings(PyAppContextClass& app_context_class);
+void RegisterManualExternalSimulationBindings(PyAppContextClass& app_context_class);
+void RegisterManualLocomotionBatchBindings(py::module_& module, PyAppContextClass& app_context_class);
 void RegisterManualNodeBindings(PyNodeClass& node_class, PyNode3DClass& node3d_class);
 void RegisterManualRobotBindings(PyRobot3DClass& robot3d_class,
                                  PyLink3DClass& link3d_class,

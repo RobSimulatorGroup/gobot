@@ -258,6 +258,10 @@ def main() -> int:
                 violations.append(
                     f"{path.relative_to(ROOT)}: Python binding references {description} ({token})"
                 )
+        if "GOBOT_HAS_MUJOCO" in text:
+            violations.append(
+                f"{path.relative_to(ROOT)}: Python binding branches on backend compile definition 'GOBOT_HAS_MUJOCO'"
+            )
 
     locomotion_runtime_files = (
         ROOT / "include/gobot/simulation/locomotion_command_runtime.hpp",
@@ -278,13 +282,6 @@ def main() -> int:
     if "gobot/physics/backends/" in physics_server_text:
         violations.append(
             "src/gobot/physics/physics_server.cpp: physics service directly includes a backend implementation"
-        )
-
-    app_context_binding = ROOT / "src/gobot/python/manual_bindings/manual_binding_app_context.cpp"
-    if "GOBOT_HAS_MUJOCO" in app_context_binding.read_text(encoding="utf-8"):
-        violations.append(
-            "src/gobot/python/manual_bindings/manual_binding_app_context.cpp: "
-            "batch binding branches on a backend compile definition"
         )
 
     renderer_scene_interface = ROOT / "include/gobot/rendering/renderer_scene_render.hpp"

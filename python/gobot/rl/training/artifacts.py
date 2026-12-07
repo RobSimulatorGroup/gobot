@@ -31,6 +31,9 @@ _CHECKOUT_SOURCE_PATHS = (
     "src/gobot/simulation/locomotion_batch_runtime.cpp",
     "include/gobot/simulation/locomotion_batch_runtime.hpp",
     "src/gobot/python/manual_bindings/manual_binding_app_context.cpp",
+    "src/gobot/python/manual_bindings/manual_binding_app_context_batch.cpp",
+    "src/gobot/python/manual_bindings/manual_binding_external_simulation.cpp",
+    "src/gobot/python/manual_bindings/manual_binding_locomotion_batch.cpp",
 )
 
 
