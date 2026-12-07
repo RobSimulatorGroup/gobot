@@ -715,9 +715,6 @@ PhysicsBackendType ParseBackend(const std::string& backend) {
     if (backend == "mujoco" || backend == "mujoco_cpu") {
         return PhysicsBackendType::MuJoCoCpu;
     }
-    if (backend == "superdex") {
-        return PhysicsBackendType::SuperDex;
-    }
     throw std::invalid_argument("unknown Gobot physics backend '" + backend + "'");
 }
 

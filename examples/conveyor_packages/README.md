@@ -95,13 +95,14 @@ support/quietness and repeatable reset.
 
 ## Legacy LEAP scene
 
-The previous stationary-hand drop and SuperDex sequences remain available:
+The previous stationary-hand LEAP scene remains available with the Newton VBD
+and opt-in MuJoCo Warp + libuipc runners:
 
 ```bash
 uv run python examples/conveyor_packages/build_scene.py \
   --hand-model leap --output-dir build/conveyor-leap
 uv run python examples/conveyor_packages/conveyor_packages_batch.py \
-  --scene build/conveyor-leap/conveyor_packages.jscn --backend superdex
+  --scene build/conveyor-leap/conveyor_packages.jscn --backend newton
 ```
 
 See [LEAP.md](LEAP.md) for that scene's configuration and validation notes.

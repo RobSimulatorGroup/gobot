@@ -56,8 +56,6 @@ option(GOB_BUNDLE_OPENUSD_RUNTIME
        ON)
 option(GOB_BUILD_ASSIMP "build mesh import support through Assimp" ON)
 option(GOB_BUILD_MUJOCO "build MuJoCo CPU physics backend support" ON)
-option(GOB_BUILD_SUPERDEX "build the experimental unified SuperDex physics backend" ON)
-option(GOB_SUPERDEX_ENABLE_CUDA "enable the experimental SuperDex CUDA linear solver" OFF)
 option(GOB_REAL_T_IS_DOUBLE "build Gobot and optional physics SDKs with double precision" OFF)
 option(GOB_BUILD_EGL "build EGL headless OpenGL rendering support" ON)
 option(GOB_BUILD_LUISA_RENDERER "build the optional LuisaCompute CUDA viewport renderer module" OFF)
@@ -65,13 +63,8 @@ option(GOB_BUILD_GSPLAT_INFERENCE "build Gaussian Splatting inference support in
 option(GOB_FETCH_MUJOCO "download MuJoCo from the official GitHub repository when GOB_BUILD_MUJOCO is ON and no local SDK/package is found" ON)
 option(GOB_FORCE_FETCH_MUJOCO "use the pinned fetched MuJoCo even when an SDK/package is discoverable" OFF)
 option(GOB_ENABLE_TRACY "enable Tracy profiler instrumentation" OFF)
+option(GOB_ENABLE_X86_AVX2 "enable x86-64 AVX2/FMA instructions on gobot_public_abi" ON)
 set(GOB_MUJOCO_ROOT "" CACHE PATH "MuJoCo SDK or install prefix. Supports either a CMake package install or an extracted SDK with include/ and lib/.")
-set(GOB_SUPERDEX_ROOT "" CACHE PATH
-        "Installed SuperDex SDK prefix. When empty, build the configured source tree in isolation.")
-set(GOB_SUPERDEX_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/project_superdex" CACHE PATH
-        "SuperDex SDK source tree used by the isolated ExternalProject build")
-set(GOB_SUPERDEX_CUDA_ARCHITECTURES "native" CACHE STRING
-        "CUDA architectures used by the optional SuperDex linear solver")
 set(GOB_OPENUSD_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/build/openusd/install" CACHE PATH
         "OpenUSD install prefix containing pxrConfig.cmake.")
 set(GOB_TRACY_ROOT "" CACHE PATH "Tracy install prefix or source checkout used when GOB_ENABLE_TRACY is ON")
@@ -667,11 +660,6 @@ INCLUDE(GenerateExportHeader)
 
 add_subdirectory(3rdparty)
 
-if(GOB_BUILD_SUPERDEX)
-    include(cmake/GobotSuperDex.cmake)
-    gobot_configure_superdex()
-endif()
-
 find_program(GOBOT_XXD_EXECUTABLE NAMES xxd)
 if(NOT GOBOT_XXD_EXECUTABLE)
     message(FATAL_ERROR
@@ -746,13 +734,10 @@ set(SOURCE_PHYSICS_SCENE_COMPILER
         "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/physics/physics_scene_compiler.cpp")
 set(SOURCE_PHYSICS_IPC_COMPILER
         "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/physics/ipc_scene_compiler.cpp")
-set(SOURCE_PHYSICS_SUPERDEX
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/physics/backends/superdex_physics_world.cpp")
 set(SOURCE_RESOURCE_MJCF
         "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/core/io/resource_format_mjcf.cpp")
 list(REMOVE_ITEM SOURCE_PHYSICS ${SOURCE_PHYSICS_MUJOCO})
 list(REMOVE_ITEM SOURCE_PHYSICS ${SOURCE_PHYSICS_MUJOCO_COMPILER})
-list(REMOVE_ITEM SOURCE_PHYSICS ${SOURCE_PHYSICS_SUPERDEX})
 list(REMOVE_ITEM SOURCE_PHYSICS ${SOURCE_PHYSICS_SCENE_COMPILER} ${SOURCE_PHYSICS_IPC_COMPILER})
 list(REMOVE_ITEM SOURCE_CORE ${SOURCE_RESOURCE_MJCF})
 file(GLOB_RECURSE SOURCE_DRIVERS CONFIGURE_DEPENDS "src/gobot/drivers/*.cpp")
@@ -782,10 +767,17 @@ target_link_libraries(gobot_public_abi INTERFACE Eigen3::Eigen)
 if(GOB_REAL_T_IS_DOUBLE)
     target_compile_definitions(gobot_public_abi INTERFACE REAL_T_IS_DOUBLE=1)
 endif()
-if(GOB_BUILD_SUPERDEX)
-    # Eigen alignment must agree across the engine and independently linked modules.
-    target_compile_options(gobot_public_abi INTERFACE
-        "$<TARGET_PROPERTY:SuperDex::MochiPhysics,INTERFACE_COMPILE_OPTIONS>")
+# Keep the x86-64 AVX2/FMA ABI baseline consistent across libgobot, modules, and
+# pre-audited official scene digests (e.g. G1 SuperMimic assets). Set
+# -DGOB_ENABLE_X86_AVX2=OFF for generic x86-64 CPUs without AVX2/FMA.
+if(GOB_ENABLE_X86_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(gobot_public_abi INTERFACE
+            "$<$<COMPILE_LANGUAGE:CXX>:-mbmi2;-mlzcnt;-mpclmul;-mfma;-mf16c;-mavx2>")
+    elseif(MSVC)
+        target_compile_options(gobot_public_abi INTERFACE
+            "$<$<COMPILE_LANGUAGE:CXX>:/arch:AVX2>")
+    endif()
 endif()
 
 function(gobot_configure_engine_object_target TARGET_NAME)
@@ -834,21 +826,6 @@ gobot_configure_engine_object_target(gobot_physics_mujoco_cpu)
 add_library(gobot_physics_mujoco_compile OBJECT ${SOURCE_PHYSICS_MUJOCO_COMPILER})
 gobot_configure_engine_object_target(gobot_physics_mujoco_compile)
 
-set(GOBOT_PHYSICS_SUPERDEX_OBJECTS)
-if(GOB_BUILD_SUPERDEX)
-    add_library(gobot_physics_superdex OBJECT ${SOURCE_PHYSICS_SUPERDEX})
-    gobot_configure_engine_object_target(gobot_physics_superdex)
-    target_compile_definitions(gobot_physics_superdex PRIVATE
-        GOBOT_HAS_SUPERDEX=1
-        GOBOT_SUPERDEX_HAS_CUDA=$<BOOL:${GOB_SUPERDEX_ENABLE_CUDA}>)
-    target_link_libraries(gobot_physics_superdex PRIVATE SuperDex::Physics)
-    if(GOBOT_SUPERDEX_SDK_TARGET)
-        add_dependencies(gobot_physics_superdex ${GOBOT_SUPERDEX_SDK_TARGET})
-    endif()
-    list(APPEND GOBOT_PHYSICS_SUPERDEX_OBJECTS
-        $<TARGET_OBJECTS:gobot_physics_superdex>)
-endif()
-
 add_library(gobot_resource_mjcf OBJECT ${SOURCE_RESOURCE_MJCF})
 gobot_configure_engine_object_target(gobot_resource_mjcf)
 
@@ -886,7 +863,6 @@ add_library(gobot SHARED
         $<TARGET_OBJECTS:gobot_simulation_core>
         $<TARGET_OBJECTS:gobot_physics_mujoco_cpu>
         $<TARGET_OBJECTS:gobot_physics_mujoco_compile>
-        ${GOBOT_PHYSICS_SUPERDEX_OBJECTS}
         $<TARGET_OBJECTS:gobot_resource_mjcf>)
 target_compile_options(gobot PUBLIC "-fno-gnu-unique" "-Wno-volatile" "-Wno-deprecated-enum-enum-conversion")
 
@@ -937,14 +913,6 @@ endif()
 
 if(GOB_BUILD_MUJOCO)
     target_link_libraries(gobot PRIVATE ${GOBOT_MUJOCO_TARGET} Threads::Threads)
-endif()
-
-if(GOB_BUILD_SUPERDEX)
-    target_compile_definitions(gobot PUBLIC GOBOT_HAS_SUPERDEX=1)
-    target_link_libraries(gobot PRIVATE SuperDex::Physics)
-    if(GOBOT_SUPERDEX_SDK_TARGET)
-        add_dependencies(gobot ${GOBOT_SUPERDEX_SDK_TARGET})
-    endif()
 endif()
 
 target_link_libraries(gobot PRIVATE ${CMAKE_DL_LIBS})
@@ -1085,21 +1053,6 @@ if(GOB_BUILD_OPENUSD AND GOB_BUNDLE_OPENUSD_RUNTIME)
             DESTINATION "gobot/openusd/share"
             COMPONENT python)
 endif()
-if(GOB_BUILD_SUPERDEX)
-    install(FILES "${GOBOT_SUPERDEX_MOCHI_LIBRARY}"
-            DESTINATION "gobot"
-            COMPONENT python)
-    # MARL uses an SONAME symlink chain (for example libmarl.so.1 ->
-    # libmarl.so.1.0.0-dev). Installing only the SONAME leaves a broken wheel.
-    install(DIRECTORY "${GOBOT_SUPERDEX_RUNTIME_DIR}/"
-            DESTINATION "gobot"
-            COMPONENT python
-            FILES_MATCHING
-            PATTERN "${CMAKE_SHARED_LIBRARY_PREFIX}marl*${CMAKE_SHARED_LIBRARY_SUFFIX}*"
-            PATTERN "EnTT" EXCLUDE
-            PATTERN "cmake" EXCLUDE
-            PATTERN "pkgconfig" EXCLUDE)
-endif()
 if(NOT SKBUILD)
     # scikit-build-core installs these through wheel.packages. Keeping a second
     # CMake copy makes editable imports resolve to stale wheel staging files.
@@ -1190,9 +1143,6 @@ if(dlpack_SOURCE_DIR)
 endif()
 if(mujoco_SOURCE_DIR)
     set(GOBOT_MUJOCO_LICENSE_SOURCE_DIR "${mujoco_SOURCE_DIR}")
-endif()
-if(GOB_BUILD_SUPERDEX)
-    gobot_install_license_files("${GOB_SUPERDEX_SOURCE_DIR}" "project_superdex")
 endif()
 if(GOBOT_MUJOCO_LICENSE_SOURCE_DIR)
     gobot_install_license_files("${GOBOT_MUJOCO_LICENSE_SOURCE_DIR}" "mujoco")

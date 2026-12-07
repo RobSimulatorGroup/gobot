@@ -85,18 +85,6 @@ class _IpcBatchSolverSession:
 class PhysicsBackendType(Enum):
     Null: ClassVar[PhysicsBackendType]
     MuJoCoCpu: ClassVar[PhysicsBackendType]
-    SuperDex: ClassVar[PhysicsBackendType]
-
-
-class SuperDexExecutionMode(Enum):
-    Cpu: ClassVar[SuperDexExecutionMode]
-    Cuda: ClassVar[SuperDexExecutionMode]
-
-
-class SuperDexLinearSolver(Enum):
-    Auto: ClassVar[SuperDexLinearSolver]
-    CG: ClassVar[SuperDexLinearSolver]
-    GMRES: ClassVar[SuperDexLinearSolver]
 
 
 class PhysicsSolverConvergenceStatus(Enum):
@@ -196,22 +184,6 @@ class PhysicsBackendInfo:
     def to_dict(self) -> dict[str, Any]: ...
     @staticmethod
     def from_dict(value: dict[str, Any]) -> PhysicsBackendInfo: ...
-
-
-class SuperDexSolverSettings:
-    execution_mode: SuperDexExecutionMode
-    linear_solver: SuperDexLinearSolver
-    newton_iterations: int
-    line_search_iterations: int
-    linear_iterations: int
-    substeps: int
-    record_deformable_contact_forces: bool
-    record_solver_timings: bool
-
-    def __init__(self) -> None: ...
-    def to_dict(self) -> dict[str, Any]: ...
-    @staticmethod
-    def from_dict(value: dict[str, Any]) -> SuperDexSolverSettings: ...
 
 
 class Input:
@@ -376,8 +348,6 @@ class AppContext:
     def get_default_joint_gains(self) -> dict[str, Any]: ...
     def set_mujoco_solver_settings(self, settings: dict[str, Any]) -> None: ...
     def get_mujoco_solver_settings(self) -> dict[str, Any]: ...
-    def set_superdex_solver_settings(self, settings: dict[str, Any]) -> None: ...
-    def get_superdex_solver_settings(self) -> dict[str, Any]: ...
     def get_physics_debug_settings(self) -> dict[str, bool | float]: ...
     def get_batch_runtime_state(self, env_id: int) -> dict[str, Any]: ...
     def get_batch_robot_state(

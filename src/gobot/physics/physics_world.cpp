@@ -1159,8 +1159,6 @@ GOBOT_REGISTRATION {
     QuickEnumeration_<PhysicsIntegratorType>("PhysicsIntegratorType");
     QuickEnumeration_<PhysicsFrictionConeType>("PhysicsFrictionConeType");
     QuickEnumeration_<PhysicsJacobianType>("PhysicsJacobianType");
-    QuickEnumeration_<SuperDexExecutionMode>("SuperDexExecutionMode");
-    QuickEnumeration_<SuperDexLinearSolver>("SuperDexLinearSolver");
     QuickEnumeration_<PhysicsSolverConvergenceStatus>("PhysicsSolverConvergenceStatus");
 
     Class_<PhysicsBackendInfo>("PhysicsBackendInfo")
@@ -1195,24 +1193,10 @@ GOBOT_REGISTRATION {
             .property("fixed_time_step", &PhysicsWorldSettings::fixed_time_step)
             .property("default_joint_gains", &PhysicsWorldSettings::default_joint_gains)
             .property("mujoco_solver", &PhysicsWorldSettings::mujoco_solver)
-            .property("superdex_solver", &PhysicsWorldSettings::superdex_solver)
             .property("debug_draw_contacts", &PhysicsWorldSettings::debug_draw_contacts)
             .property("debug_draw_contact_forces", &PhysicsWorldSettings::debug_draw_contact_forces)
             .property("debug_contact_force_scale", &PhysicsWorldSettings::debug_contact_force_scale)
             .property("debug_contact_force_max_length", &PhysicsWorldSettings::debug_contact_force_max_length);
-
-    Class_<SuperDexSolverSettings>("SuperDexSolverSettings")
-            .constructor()
-            .property("execution_mode", &SuperDexSolverSettings::execution_mode)
-            .property("linear_solver", &SuperDexSolverSettings::linear_solver)
-            .property("newton_iterations", &SuperDexSolverSettings::newton_iterations)
-            .property("line_search_iterations", &SuperDexSolverSettings::line_search_iterations)
-            .property("linear_iterations", &SuperDexSolverSettings::linear_iterations)
-            .property("substeps", &SuperDexSolverSettings::substeps)
-            .property("record_deformable_contact_forces",
-                      &SuperDexSolverSettings::record_deformable_contact_forces)
-            .property("record_solver_timings",
-                      &SuperDexSolverSettings::record_solver_timings);
 
     Class_<PhysicsWorld>("PhysicsWorld")
             .method("is_available", &PhysicsWorld::IsAvailable)

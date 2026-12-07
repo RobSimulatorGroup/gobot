@@ -300,10 +300,6 @@ target_compile_definitions(test_python_script_runner PRIVATE
         GOBOT_TEST_PYTHON_EXECUTABLE="${GOBOT_TEST_BASE_PYTHON_EXECUTABLE}")
 add_dependencies(test_python_script_runner gobot_python)
 package_add_test(test_physics_server physics/test_physics_server.cpp)
-package_add_test(test_superdex_physics_world physics/test_superdex_physics_world.cpp)
-if(GOB_BUILD_SUPERDEX)
-    target_compile_definitions(test_superdex_physics_world PRIVATE GOBOT_HAS_SUPERDEX=1)
-endif()
 package_add_test(test_joint_controller physics/test_joint_controller.cpp)
 package_add_test(test_ipc_scene_compiler physics/test_ipc_scene_compiler.cpp)
 
@@ -876,7 +872,6 @@ add_test(NAME test_python_simulation_runtime_core
                 ${CMAKE_CURRENT_SOURCE_DIR}/python/test_editor_runtime_report.py
                 ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_capabilities.py
                 ${CMAKE_CURRENT_SOURCE_DIR}/python/test_warp_kernel_cache.py
-                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_superdex_contact_benchmark.py
                 ${CMAKE_CURRENT_SOURCE_DIR}/python/test_libuipc_async_play.py
                 ${CMAKE_CURRENT_SOURCE_DIR}/python/test_conveyor_ipc_batch_benchmark.py)
 set_tests_properties(test_python_simulation_runtime_core PROPERTIES

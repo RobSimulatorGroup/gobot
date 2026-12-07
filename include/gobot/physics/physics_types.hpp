@@ -26,19 +26,7 @@ namespace gobot {
 
 enum class PhysicsBackendType {
     Null,
-    MuJoCoCpu,
-    SuperDex
-};
-
-enum class SuperDexExecutionMode {
-    Cpu,
-    Cuda
-};
-
-enum class SuperDexLinearSolver {
-    Auto,
-    CG,
-    GMRES
+    MuJoCoCpu
 };
 
 enum class PhysicsSolverConvergenceStatus {
@@ -135,17 +123,6 @@ struct MuJoCoSolverSettings {
     RealType impedance_ratio{1.0};
 };
 
-struct SuperDexSolverSettings {
-    SuperDexExecutionMode execution_mode{SuperDexExecutionMode::Cpu};
-    SuperDexLinearSolver linear_solver{SuperDexLinearSolver::Auto};
-    int newton_iterations{16};
-    int line_search_iterations{8};
-    int linear_iterations{-1};
-    int substeps{1};
-    bool record_deformable_contact_forces{false};
-    bool record_solver_timings{false};
-};
-
 struct PhysicsSolverStageTiming {
     std::string name;
     double time_seconds{0.0};
@@ -182,7 +159,6 @@ struct PhysicsWorldSettings {
     RealType fixed_time_step{0.002};
     JointControllerGains default_joint_gains{100.0, 10.0, 0.0, 0.0};
     MuJoCoSolverSettings mujoco_solver;
-    SuperDexSolverSettings superdex_solver;
     bool debug_draw_contacts{false};
     bool debug_draw_contact_forces{false};
     RealType debug_contact_force_scale{0.08};
@@ -787,7 +763,6 @@ public:
 private:
     friend class PhysicsWorld;
     friend class MuJoCoPhysicsWorld;
-    friend class SuperDexPhysicsWorld;
 
     std::uint32_t schema_version_{2};
     PhysicsBackendType backend_{PhysicsBackendType::Null};

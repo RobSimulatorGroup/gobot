@@ -2431,28 +2431,6 @@ void RegisterManualAppContextBindings(py::module_& module) {
                 }
                 return ReflectedToPythonDict(simulation->GetPhysicsWorldSettings().mujoco_solver);
             })
-            .def("set_superdex_solver_settings", [](EngineContext& context,
-                                                       py::dict settings) {
-                SimulationServer* simulation = context.GetSimulationServer();
-                if (simulation == nullptr) {
-                    throw std::runtime_error(
-                            "active Gobot app context has no SimulationServer");
-                }
-                PhysicsWorldSettings world_settings =
-                        simulation->GetPhysicsWorldSettings();
-                world_settings.superdex_solver =
-                        DictToReflected<SuperDexSolverSettings>(settings);
-                simulation->SetPhysicsWorldSettings(world_settings);
-            }, py::arg("settings"))
-            .def("get_superdex_solver_settings", [](EngineContext& context) {
-                SimulationServer* simulation = context.GetSimulationServer();
-                if (simulation == nullptr) {
-                    throw std::runtime_error(
-                            "active Gobot app context has no SimulationServer");
-                }
-                return ReflectedToPythonDict(
-                        simulation->GetPhysicsWorldSettings().superdex_solver);
-            })
             .def("get_physics_debug_settings", [](EngineContext& context) {
                 SimulationServer* simulation = context.GetSimulationServer();
                 if (simulation == nullptr) {

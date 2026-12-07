@@ -43,7 +43,6 @@ Build outputs land in `build/cpu/libgobot.so` (engine library), `build/cpu/pytho
 | `GOB_BUILD_TESTS` | OFF | Build C++ GoogleTest and Python CTest targets |
 | `GOB_BUILD_MUJOCO` | ON | MuJoCo CPU physics backend and native batch runtime |
 | `GOB_BUILD_COAL` | ON | Coal CPU collision detection and motion planning |
-| `GOB_BUILD_SUPERDEX` | ON | Experimental unified SuperDex physics backend |
 | `GOB_BUILD_ASSIMP` | ON | Assimp mesh importer |
 | `GOB_BUILD_EGL` | ON | Headless EGL OpenGL rendering |
 | `GOB_BUILD_LIBUIPC` | ON | CUDA IPC solver module |
@@ -78,7 +77,7 @@ The project builds four main native targets plus optional modules:
 |-----------|------|
 | `src/gobot/core/` | Reflection (RTTR), `Object`/`ObjectDB`, `RefCounted`, RID, resource loaders/savers, project settings, string utils |
 | `src/gobot/scene/` | `Node`/`Node3D` scene graph, robot/link/joint/sensor/terrain/deformable nodes, `PackedScene`, undo/redo commands |
-| `src/gobot/physics/` | Backend-neutral physics interfaces, scene compilers (MuJoCo/IPC/SuperDex), joint controllers |
+| `src/gobot/physics/` | Backend-neutral physics interfaces, scene compilers (MuJoCo/IPC), joint controllers |
 | `src/gobot/simulation/` | `SimulationServer`, deterministic stepping, async workers, batch locomotion runtime |
 | `src/gobot/rendering/` | Backend-neutral render server, render products, debug draw, headless context |
 | `src/gobot/drivers/` | OpenGL (via glad) and SDL2 window/input backends |
@@ -95,4 +94,4 @@ Public C++ headers mirror `src/gobot/` under `include/gobot/`.
 - **Scene graph & serialization** — `Node` / `Node3D` own user scene state; `PackedScene` / `SceneState` serialize `.jscn` and `.jres`.
 - **Resource system** — assets (meshes, textures, shaders, materials, scripts) are reference-counted (`Ref<T>`) resources backed by RIDs where rendered.
 - **Shaders** — GLSL sources live in `shader/glsl/`; `GobotShaderCompile` generates headers into `shader/generated/` at build time.
-- **Third-party submodules** — live in `3rdparty/` (`assimp`, `coal`, `gli`, `googletest`, `imgui`, `libuipc`, `luisa_compute`, `meshoptimizer`, `openusd`, `project_superdex`, `pybind11`, `rttr`, `stb`, etc.).
+- **Third-party submodules** — live in `3rdparty/` (`assimp`, `coal`, `gli`, `googletest`, `imgui`, `libuipc`, `luisa_compute`, `meshoptimizer`, `openusd`, `pybind11`, `rttr`, `stb`, etc.).

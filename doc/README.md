@@ -22,7 +22,6 @@ Commands in these guides run from the repository root unless stated otherwise.
 | CUDA viewport and camera outputs | [Luisa rendering](luisa_rendering_plan.md) |
 | 3D Gaussian environment assets | [Gaussian Splatting](gaussian_splatting.md) |
 | Deformables and coupled simulation | [libuipc IPC](libuipc_ipc.md) |
-| SuperDex timing and diagnostics | [SuperDex profiling](superdex_performance_diagnostics.md) |
 
 ## Development records
 
