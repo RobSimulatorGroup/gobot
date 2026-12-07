@@ -103,7 +103,7 @@ Run `deactivate` when finished with the CPU test environment.
 | `GOB_BUILD_LUISA_RENDERER` | OFF | ON | [CUDA renderer](luisa_rendering_plan.md) |
 | `GOB_BUILD_GSPLAT_INFERENCE` | ON | ON | [Gaussian rendering](gaussian_splatting.md), requires Luisa |
 | `GOB_BUILD_OPENUSD` | OFF | ON | [USD importer](newton_openusd.md) |
-| `GOB_ENABLE_X86_AVX2` | ON | ON | x86-64 AVX2/FMA baseline; set `OFF` for generic x86-64 CPUs |
+| `GOB_ENABLE_X86_AVX2` | ON | ON | x86-64 AVX2/FMA baseline; set `OFF` for generic x86-64 CPUs (may mismatch pre-audited official G1 SuperMimic scene digests) |
 
 Set CMake options with `-D<name>=OFF`. For an editable Python build, pass the
 same option through uv, for example:
