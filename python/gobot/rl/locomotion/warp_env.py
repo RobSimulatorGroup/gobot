@@ -44,6 +44,7 @@ from .training_state import (
     restore_env_training_state,
 )
 from .config import VELOCITY_REWARD_TERM_NAMES, VelocityTaskCfg
+from .domain_randomization import apply_warp_startup_domain_randomization
 from .terms import posture_std, locomotion_failure_mask
 from .curriculum import (
     apply_command_curriculum,
@@ -814,59 +815,19 @@ class WarpVelocityEnv:
         self._contact_history_cursor = 0
 
     def _apply_startup_domain_randomization(self) -> None:
-        dr = self.cfg_obj.domain_randomization
-        unsupported: list[str] = []
-        if dr.randomize_base_mass:
-            unsupported.append("randomize_base_mass")
-        if dr.randomize_kp:
-            unsupported.append("randomize_kp")
-        if dr.randomize_kd:
-            unsupported.append("randomize_kd")
-        if unsupported:
-            raise NotImplementedError(
-                "locomotion MuJoCo Warp backend does not implement disabled-by-default randomizers: "
-                + ", ".join(unsupported)
-            )
-        if not dr.enabled:
-            self._encoder_bias.zero_()
-            return
-
-        fields: list[str] = []
-        if dr.random_com:
-            fields.append("body_ipos")
-        if dr.randomize_foot_friction:
-            fields.append("geom_friction")
-        if fields:
-            self.provider.expand_model_fields(fields)
-
-        for event in dr.startup_order:
-            if event == "foot_friction":
-                if dr.randomize_foot_friction:
-                    friction = self.provider.model_array("geom_friction")
-                    defaults = self.provider.model_constant("geom_friction").to(dtype=friction.dtype)
-                    friction.copy_(defaults.unsqueeze(0).expand_as(friction))
-                    slide = self._sample_uniform((self.num_envs, 1, 1), *dr.foot_friction_slide_range).flatten()
-                    spin = self._log_uniform((self.num_envs,), *dr.foot_friction_spin_range)
-                    roll = self._log_uniform((self.num_envs,), *dr.foot_friction_roll_range)
-                    sampled = torch.stack((slide, spin, roll), dim=-1)
-                    friction[:, self._foot_geom_ids, :] = sampled[:, None, :]
-            elif event == "encoder_bias":
-                self._encoder_bias.copy_(self._sample_uniform(self._encoder_bias.shape, *dr.encoder_bias_range))
-            elif event == "body_com":
-                if dr.random_com:
-                    body_ipos = self.provider.model_array("body_ipos")
-                    defaults = self.provider.model_constant("body_ipos").to(dtype=body_ipos.dtype)
-                    body_ipos.copy_(defaults.unsqueeze(0).expand_as(body_ipos))
-                    offsets = torch.zeros(
-                        (self.num_envs, 3), dtype=body_ipos.dtype, device=self._torch_device
-                    )
-                    offsets[:, 0] = self._sample_uniform((self.num_envs, 1, 1), *dr.com_offset_x).flatten()
-                    if dr.com_offset_y is not None:
-                        offsets[:, 1] = self._sample_uniform((self.num_envs, 1, 1), *dr.com_offset_y).flatten()
-                    if dr.com_offset_z is not None:
-                        offsets[:, 2] = self._sample_uniform((self.num_envs, 1, 1), *dr.com_offset_z).flatten()
-                    body_ipos[:, self._torso_body_id] += offsets
-                    self.provider.recompute_constants("set_const")
+        apply_warp_startup_domain_randomization(
+            dr_cfg=self.cfg_obj.domain_randomization,
+            provider=self.provider,
+            num_envs=self.num_envs,
+            device=self._torch_device,
+            encoder_bias=self._encoder_bias,
+            foot_geom_ids=self._foot_geom_ids,
+            torso_body_id=self._torso_body_id,
+            actuator_ids=self._actuator_ids,
+            actuator_modes=self._layout.actuator_modes,
+            sample_uniform=self._sample_uniform,
+            sample_log_uniform=self._log_uniform,
+        )
 
     def _sample_uniform(self, shape, low, high):
         """Affine sampling used by reset events, perturbations and noise."""
