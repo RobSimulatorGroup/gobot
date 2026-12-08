@@ -65,6 +65,8 @@ VELOCITY_REWARD_TERM_NAMES: tuple[str, ...] = (
 @dataclass
 class VelocityObservationCfg:
     include_height_scan: bool = True
+    include_base_lin_vel: bool = True
+    critic_include_height_scan: bool | None = None
     history_length: int = 1
     height_scan_sensor: str = "terrain_scan"
     terrain_scan_max_distance: float = 5.0
@@ -79,6 +81,12 @@ class VelocityObservationCfg:
             "height_scan": (-0.1, 0.1),
         }
     )
+
+    @property
+    def resolved_critic_include_height_scan(self) -> bool:
+        if self.critic_include_height_scan is None:
+            return bool(self.include_height_scan)
+        return bool(self.critic_include_height_scan)
 
 
 @dataclass

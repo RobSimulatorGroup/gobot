@@ -207,10 +207,10 @@ def test_cpu_warp_agree_through_landing_with_current_contact_observations():
 
 
 def test_non_amp_resume_accepts_legacy_signatures_and_rejects_behavior_changes(tmp_path):
-    from dataclasses import asdict, replace
+    from dataclasses import replace
     import hashlib
     import json
-    from gobot.rl.locomotion.training import agent_config, run
+    from gobot.rl.locomotion.training import _canonical_task_identity, agent_config, run
 
     base_exp = Experiment(robot='go1', recipe='baseline', stage='flat',
                           iterations=1, num_envs=2, hours=.1, save_interval=1)
@@ -226,8 +226,7 @@ def test_non_amp_resume_accepts_legacy_signatures_and_rejects_behavior_changes(t
     current_signature = original['infos']['training_signature']
 
     def legacy_signature_for(exp):
-        task_identity = asdict(base_task)
-        task_identity.pop('project_path', None)
+        task_identity = _canonical_task_identity(base_task)
         semantic = exp.metadata()
         for name in ('num_envs', 'iterations', 'hours', 'budget_hours', 'save_interval',
                      'eval_interval', 'eval_envs', 'eval_steps', 'eval_seed'):
@@ -278,11 +277,11 @@ def test_non_amp_resume_accepts_legacy_signatures_and_rejects_behavior_changes(t
 
 def test_frozen_910f09b_signatures_and_checkpoint_resume(tmp_path):
     """Independent commit-910f09b signature fixture must keep old Go1/G1 recipes resumable."""
-    from dataclasses import asdict, replace
+    from dataclasses import replace
     import json
     from pathlib import Path
     from gobot.rl.locomotion.training import (
-        _NON_AMP_UNUSED_EXPERIMENT_FIELDS,
+        _build_training_signature_data,
         _matches_resume_signature,
         _training_signature_hash,
         agent_config,
@@ -305,21 +304,8 @@ def test_frozen_910f09b_signatures_and_checkpoint_resume(tmp_path):
         cfg = task_config(exp)
         agent = agent_config(exp, experiment_name=cfg.name)
         agent['num_steps_per_env'] = 4
-        task_identity = asdict(cfg)
-        task_identity.pop('project_path', None)
-        semantic = exp.metadata()
-        for name in ('num_envs', 'iterations', 'hours', 'budget_hours', 'save_interval',
-                     'eval_interval', 'eval_envs', 'eval_steps', 'eval_seed',
-                     *_NON_AMP_UNUSED_EXPERIMENT_FIELDS):
-            semantic.pop(name, None)
-        live_data = {
-            'experiment': semantic, 'task': task_identity,
-            'backend': 'mujoco-warp', 'agent': agent, 'contact_timing': 'physics_dt',
-            'transition_observation_noise': False, 'sampling': 'shared_torch_generator',
-            'state_timing': 'mjlab_pre_forward_rewards', 'reward_numerics': 'weighted_nonfinite_to_zero',
-            'timeout_bootstrap': 'rollout_value', 'reset_actuator_targets': 'zero',
-            'terrain_sha256': None,
-        }
+        live_data = _build_training_signature_data(
+            exp, cfg, agent, backend='mujoco-warp', use_amp=False, terrain_sha256=None)
         live_sig = _training_signature_hash(live_data)
         saved_info = {'training_signature': entry['signature'], 'experiment': entry['signature_data']['experiment']}
         assert _matches_resume_signature(saved_info, live_sig, live_data, use_amp=False, exp=exp), robot
@@ -362,3 +348,102 @@ def test_frozen_910f09b_signatures_and_checkpoint_resume(tmp_path):
         with pytest.raises(ValueError, match='resume configuration signature changed'):
             run(exp, tmp_path / f'{robot}_reject_reward', task_cfg=changed_task, agent_cfg=agent,
                 backend='mujoco-cpu', device='cpu', resume=frozen_ckpt, no_eval=True)
+
+
+@pytest.mark.skipif(os.environ.get('GOBOT_RUN_LOCOMOTION_NUMERICS_GPU_TEST') != '1', reason='requires CUDA')
+def test_deployable_asymmetric_history_cpu_warp_parity():
+    """Blind deployable actor + privileged critic + history must agree across CPU, Warp, and deployment assembler."""
+    from gobot.rl.locomotion import VelocityActorObservationAssembler, observation_field_slices
+
+    def _quat_rotate_inv(vectors, quaternions):
+        q = np.asarray(quaternions, dtype=np.float32)
+        v = np.asarray(vectors, dtype=np.float32)
+        q_w = q[..., 0:1]
+        q_xyz = -q[..., 1:4]
+        t = 2.0 * np.cross(q_xyz, v)
+        return v + q_w * t + np.cross(q_xyz, t)
+
+    traces = []
+    for backend in ('mujoco-cpu', 'mujoco-warp'):
+        cfg = config('flat')
+        cfg.capture_transitions = True
+        cfg.observations.include_base_lin_vel = False
+        cfg.observations.include_height_scan = False
+        cfg.observations.critic_include_height_scan = True
+        cfg.observations.history_length = 4
+        cfg.observations.actor_noise = False
+        cfg.command.source = 'external'
+        cfg.domain_randomization.enabled = False
+        cfg.push_enabled = False
+        cfg.terrain_curriculum = False
+        cfg.terrain_out_of_bounds = False
+        cfg.spawn_jitter = 0.0
+        cfg.randomize_reset_yaw = False
+        cfg.reset_z_range = (0.03, 0.03)
+        cfg.episode_length_s = 0.10  # 5 steps -> triggers timeout terminal frame
+        env = make_velocity_env(cfg, backend=backend, num_envs=2, seed=23, collect_step_extras=False)
+        try:
+            assert env.observation_spec.version == 'gobot_velocity_history_v3'
+            assert env.proprio_dim == 6 + 3 * env.num_actions
+            assert 'height_scan' not in observation_field_slices(env.observation_spec)
+            assert 'base_lin_vel_b' in observation_field_slices(env.critic_observation_spec)
+            assert 'height_scan' in observation_field_slices(env.critic_observation_spec)
+            assembler = VelocityActorObservationAssembler(
+                env.frame_observation_spec,
+                default_joint_pos=cfg.default_joint_pos,
+                history_length=4,
+                height_scan_max_distance=cfg.observations.terrain_scan_max_distance,
+                expected_spec=env.observation_spec,
+            )
+
+            def _sensors(loco_state, last_action_arr):
+                gravity = _quat_rotate_inv(
+                    np.broadcast_to(np.array([0.0, 0.0, -1.0], dtype=np.float32), (2, 3)),
+                    array(loco_state['base_quaternion']),
+                )
+                return dict(
+                    base_ang_vel_b=array(loco_state['base_angular_velocity_body']),
+                    projected_gravity=gravity,
+                    joint_pos=array(loco_state['joint_position']),
+                    joint_vel=array(loco_state['joint_velocity']),
+                    last_action=last_action_arr,
+                    command=array(loco_state['command']),
+                )
+
+            env.set_terrain_assignments([0, 0], [0, 0], fixed=True)
+            env.reset(seed=23)
+            env.set_command((0.4, 0.0, 0.15))
+            init_obs = array(env.get_observations()['actor'])
+            init_deploy = assembler.assemble(
+                **_sensors(env.locomotion_state(), np.zeros((2, env.num_actions), dtype=np.float32))
+            )
+            np.testing.assert_allclose(init_deploy, init_obs, atol=1e-5, rtol=0.0)
+
+            trace = []
+            for step in range(5):
+                action = np.zeros((2, env.num_actions), dtype=np.float32)
+                action[:, 0] = 0.05 * np.sin(step * 0.4)
+                st = env.step(action)
+                done = array(st.terminated) | array(st.truncated)
+                term_deploy = assembler.assemble_terminal(**_sensors(st.info['transition_state'], action))
+                np.testing.assert_allclose(term_deploy, array(st.info['final_observation']['actor']), atol=1e-5, rtol=0.0)
+                post_action = np.where(done[:, None], 0.0, action)
+                post_deploy = assembler.assemble(**_sensors(env.locomotion_state(), post_action), reset_mask=done)
+                np.testing.assert_allclose(post_deploy, array(st.obs['actor']), atol=1e-5, rtol=0.0)
+                trace.append({
+                    'actor': array(st.obs['actor']),
+                    'critic': array(st.obs['critic']),
+                    'final_actor': array(st.info['final_observation']['actor']),
+                    'final_critic': array(st.info['final_observation']['critic']),
+                    'truncated': array(st.truncated),
+                })
+            traces.append(trace)
+        finally:
+            env.close()
+
+    for step, (cpu, gpu) in enumerate(zip(*traces, strict=True)):
+        np.testing.assert_array_equal(cpu['truncated'], gpu['truncated'])
+        np.testing.assert_allclose(cpu['actor'], gpu['actor'], atol=5e-3, rtol=5e-3, err_msg=f'actor@{step}')
+        np.testing.assert_allclose(cpu['final_actor'], gpu['final_actor'], atol=5e-3, rtol=5e-3, err_msg=f'final_actor@{step}')
+        np.testing.assert_allclose(cpu['critic'], gpu['critic'], atol=3e-2, rtol=5e-3, err_msg=f'critic@{step}')
+        np.testing.assert_allclose(cpu['final_critic'], gpu['final_critic'], atol=3e-2, rtol=5e-3, err_msg=f'final_critic@{step}')

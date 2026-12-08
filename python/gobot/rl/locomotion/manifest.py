@@ -6,6 +6,7 @@ import numpy as np
 import json
 from gobot.rl.policy import PolicyManifest, scene_bundle_digest, validate_physics_snapshot
 from gobot.rl.rsl_rl import RslRlVecEnvWrapper
+from gobot.rl.spec import validate_spec_metadata
 from .robot_model import relative_robot_snapshot
 
 def build_policy_manifest(
@@ -49,6 +50,11 @@ def build_policy_manifest(
             "scene_digest_kind": "robot_physics_v1" if cfg.robot_resource_path else "scene_bundle",
             "training_scene_digest": scene_digest,
             "history_length": cfg.observations.history_length,
+            "include_base_lin_vel": bool(cfg.observations.include_base_lin_vel),
+            "include_height_scan": bool(cfg.observations.include_height_scan),
+            "actor_frame_observation_spec": getattr(
+                env, "frame_observation_spec", env.observation_spec
+            ).metadata(),
             "natural_gait": asdict(cfg.gait) if cfg.gait.enabled else None,
 
             "state_timing": "post_step",
@@ -106,6 +112,17 @@ def validate_policy(manifest, env, cfg, *, allow_model_change=False):
         raise ValueError("policy action clipping does not match the runtime")
     if int(manifest.extras.get("history_length", 1)) != cfg.observations.history_length:
         raise ValueError("policy observation history does not match the runtime")
+    if "include_base_lin_vel" in manifest.extras and bool(manifest.extras["include_base_lin_vel"]) != bool(cfg.observations.include_base_lin_vel):
+        raise ValueError("policy base linear velocity setting does not match the runtime")
+    if "include_height_scan" in manifest.extras and bool(manifest.extras["include_height_scan"]) != bool(cfg.observations.include_height_scan):
+        raise ValueError("policy height scan setting does not match the runtime")
+    frame_meta = manifest.extras.get("actor_frame_observation_spec")
+    if frame_meta is not None:
+        validate_spec_metadata(
+            frame_meta,
+            getattr(env, "frame_observation_spec", env.observation_spec),
+            kind="actor_frame_observation",
+        )
     if manifest.extras.get("state_timing") != "post_step":
         raise ValueError("policy sensor timing does not match the task")
     if dict(manifest.extras.get("solver_settings", {})) != dict(cfg.mujoco_solver_settings):

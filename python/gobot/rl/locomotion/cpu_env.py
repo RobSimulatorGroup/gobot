@@ -24,6 +24,7 @@ from gobot.rl.locomotion import (
     LocomotionControlCfg,
     LocomotionNoiseCfg,
     NativeLocomotionBatchBackend,
+    observation_field_slices,
     velocity_actor_observation_schema,
     velocity_critic_observation_schema,
 )
@@ -231,8 +232,11 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             sensor_names=self._batch_sensor_names,
         )
         self.actor_obs_schema, self.critic_obs_schema = self._make_observation_schemas()
+        self._actor_obs_slices = observation_field_slices(self.actor_obs_schema)
+        self._critic_obs_slices = observation_field_slices(self.critic_obs_schema)
         self.action_spec = self._make_action_spec()
         self.observation_spec = self.actor_obs_schema
+        self.frame_observation_spec = self.actor_obs_schema
         self.critic_observation_spec = self.critic_obs_schema
         self.num_obs = self.actor_obs_schema.dim
         self.num_privileged_obs = self.critic_obs_schema.dim
@@ -802,36 +806,41 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         }
 
     def _make_observation_schemas(self) -> tuple[ObservationSpec, ObservationSpec]:
+        obs_cfg = self.cfg_obj.observations
+        actor_height_dim = self._height_scan_dim if obs_cfg.include_height_scan else 0
+        critic_height_dim = (
+            self._height_scan_dim if obs_cfg.resolved_critic_include_height_scan else 0
+        )
         return (
-            velocity_actor_observation_schema(self.num_actions, self._height_scan_dim if self.cfg_obj.observations.include_height_scan else 0),
-            velocity_critic_observation_schema(self.num_actions, self._height_scan_dim if self.cfg_obj.observations.include_height_scan else 0, self._foot_count),
+            velocity_actor_observation_schema(
+                self.num_actions,
+                actor_height_dim,
+                include_base_lin_vel=obs_cfg.include_base_lin_vel,
+            ),
+            velocity_critic_observation_schema(
+                self.num_actions,
+                critic_height_dim,
+                self._foot_count,
+            ),
         )
 
     def _apply_actor_obs_noise(self, obs: np.ndarray) -> np.ndarray:
         obs = np.asarray(obs, dtype=np.float32).copy()
-        offset = 0
-        obs[:, offset : offset + 3] = self._obs_noise(obs[:, offset : offset + 3], "base_lin_vel", corrupt=True)
-        offset += 3
-        obs[:, offset : offset + 3] = self._obs_noise(obs[:, offset : offset + 3], "base_ang_vel", corrupt=True)
-        offset += 3
-        obs[:, offset : offset + 3] = self._obs_noise(obs[:, offset : offset + 3], "projected_gravity", corrupt=True)
-        offset += 3
-        obs[:, offset : offset + self.num_actions] = self._obs_noise(
-            obs[:, offset : offset + self.num_actions],
-            "joint_pos",
-            corrupt=True,
-        )
-        offset += self.num_actions
-        obs[:, offset : offset + self.num_actions] = self._obs_noise(
-            obs[:, offset : offset + self.num_actions],
-            "joint_vel",
-            corrupt=True,
-        )
-        offset += self.num_actions * 2 + 3
-        if self._height_scan_dim > 0 and self.cfg_obj.observations.include_height_scan:
+        for field_name, noise_key in (
+            ("base_lin_vel_b", "base_lin_vel"),
+            ("base_ang_vel_b", "base_ang_vel"),
+            ("projected_gravity", "projected_gravity"),
+            ("joint_pos_rel", "joint_pos"),
+            ("joint_vel", "joint_vel"),
+        ):
+            section = self._actor_obs_slices.get(field_name)
+            if section is not None:
+                obs[:, section] = self._obs_noise(obs[:, section], noise_key, corrupt=True)
+        height_section = self._actor_obs_slices.get("height_scan")
+        if height_section is not None:
             scale = max(self.cfg_obj.observations.terrain_scan_max_distance, 1.0e-6)
-            height = obs[:, offset : offset + self._height_scan_dim] * scale
-            obs[:, offset : offset + self._height_scan_dim] = self._obs_noise(
+            height = obs[:, height_section] * scale
+            obs[:, height_section] = self._obs_noise(
                 height,
                 "height_scan",
                 corrupt=True,
@@ -1144,32 +1153,42 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         last_action = np.asarray(state.last_action, dtype=np.float32)
         command = np.asarray(state.command, dtype=np.float32)
         default_joint_position = np.asarray(state.default_joint_position, dtype=np.float32).reshape(1, -1)
-        actor_parts = [
-            lin_vel,
-            ang_vel,
-            gravity,
-            joint_pos - default_joint_position,
-            joint_vel,
-            last_action,
-            command,
-        ]
+        joint_pos_rel = joint_pos - default_joint_position
         height_scan = np.asarray(state.height_scan, dtype=np.float32)
-        if height_scan.shape[1] > 0 and self.cfg_obj.observations.include_height_scan:
-            actor_parts.append(height_scan * height_scan_scale)
-        actor_obs = np.concatenate(actor_parts, axis=1).astype(np.float32, copy=False)
+        scaled_height = height_scan * height_scan_scale if height_scan.shape[1] > 0 else None
+
+        actor_obs = np.empty((self.num_envs, self.num_obs), dtype=np.float32)
+        if "base_lin_vel_b" in self._actor_obs_slices:
+            actor_obs[:, self._actor_obs_slices["base_lin_vel_b"]] = lin_vel
+        actor_obs[:, self._actor_obs_slices["base_ang_vel_b"]] = ang_vel
+        actor_obs[:, self._actor_obs_slices["projected_gravity"]] = gravity
+        actor_obs[:, self._actor_obs_slices["joint_pos_rel"]] = (
+            joint_pos_rel + np.asarray(state.encoder_bias, dtype=np.float32)
+        )
+        actor_obs[:, self._actor_obs_slices["joint_vel"]] = joint_vel
+        actor_obs[:, self._actor_obs_slices["last_action"]] = last_action
+        actor_obs[:, self._actor_obs_slices["command"]] = command
+        if "height_scan" in self._actor_obs_slices and scaled_height is not None:
+            actor_obs[:, self._actor_obs_slices["height_scan"]] = scaled_height
+
         contact, force = (state.foot_contact, state.foot_contact_force) if contacts is None else contacts
         contact_force_log = np.sign(force) * np.log1p(np.abs(force))
-        critic_obs = np.concatenate(
-            [
-                actor_obs,
-                np.asarray(state.foot_height, dtype=np.float32),
-                np.asarray(state.foot_air_time, dtype=np.float32),
-                np.asarray(contact, dtype=np.float32),
-                np.asarray(contact_force_log, dtype=np.float32).reshape(self.num_envs, -1),
-            ],
-            axis=1,
-        ).astype(np.float32, copy=False)
-        actor_obs[:, 9:9 + self.num_actions] += np.asarray(state.encoder_bias, dtype=np.float32)
+        critic_obs = np.empty((self.num_envs, self.num_privileged_obs), dtype=np.float32)
+        critic_obs[:, self._critic_obs_slices["base_lin_vel_b"]] = lin_vel
+        critic_obs[:, self._critic_obs_slices["base_ang_vel_b"]] = ang_vel
+        critic_obs[:, self._critic_obs_slices["projected_gravity"]] = gravity
+        critic_obs[:, self._critic_obs_slices["joint_pos_rel"]] = joint_pos_rel
+        critic_obs[:, self._critic_obs_slices["joint_vel"]] = joint_vel
+        critic_obs[:, self._critic_obs_slices["last_action"]] = last_action
+        critic_obs[:, self._critic_obs_slices["command"]] = command
+        if "height_scan" in self._critic_obs_slices and scaled_height is not None:
+            critic_obs[:, self._critic_obs_slices["height_scan"]] = scaled_height
+        critic_obs[:, self._critic_obs_slices["foot_height"]] = np.asarray(state.foot_height, dtype=np.float32)
+        critic_obs[:, self._critic_obs_slices["foot_air_time"]] = np.asarray(state.foot_air_time, dtype=np.float32)
+        critic_obs[:, self._critic_obs_slices["foot_contact"]] = np.asarray(contact, dtype=np.float32)
+        critic_obs[:, self._critic_obs_slices["foot_contact_forces_log"]] = (
+            np.asarray(contact_force_log, dtype=np.float32).reshape(self.num_envs, -1)
+        )
         return actor_obs, critic_obs
 
     def _run_velocity_task_numpy(self) -> None:

@@ -7,6 +7,11 @@ import torch
 from gobot.rl.batch import BatchEnvState
 from gobot.rl.spec import ObservationSpec, SpecField
 from .motion import MotionFeatureSpec, motion_features
+from .observation import (
+    VELOCITY_OBS_SCHEMA_VERSION,
+    proprioception_dim,
+    tail_observation_fields,
+)
 
 
 class HistoryVelocityEnv:
@@ -16,14 +21,23 @@ class HistoryVelocityEnv:
         self.env = env
         self._motion_spec = MotionFeatureSpec(env.cfg_obj.joint_names, env.cfg_obj.state_link_names)
         self.length = int(length)
-        self.proprio_dim = 9 + 3 * env.num_actions
+        self.frame_observation_spec = env.observation_spec
+        self.proprio_dim = proprioception_dim(self.frame_observation_spec)
+        tail_fields = tail_observation_fields(self.frame_observation_spec)
         self.device = env.device
         self._device = torch.device(self.device)
-        self.observation_spec = ObservationSpec("gobot_velocity_history_v2", (
-            SpecField("proprio_history", self.length * self.proprio_dim),
-            SpecField("command", 3, "m/s,rad/s"),
-            SpecField("height_scan", env.num_obs - self.proprio_dim - 3, "normalized"),
-        ))
+        if self.frame_observation_spec.version == VELOCITY_OBS_SCHEMA_VERSION:
+            height_dim = env.num_obs - self.proprio_dim - 3
+            self.observation_spec = ObservationSpec("gobot_velocity_history_v2", (
+                SpecField("proprio_history", self.length * self.proprio_dim),
+                SpecField("command", 3, "m/s,rad/s"),
+                SpecField("height_scan", height_dim, "normalized"),
+            ))
+        else:
+            self.observation_spec = ObservationSpec("gobot_velocity_history_v3", (
+                SpecField("proprio_history", self.length * self.proprio_dim),
+                *tail_fields,
+            ))
         self.actor_obs_schema = self.observation_spec
         self.num_obs = self.observation_spec.dim
         self.critic_observation_spec = env.critic_observation_spec
