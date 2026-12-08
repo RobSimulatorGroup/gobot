@@ -7,6 +7,17 @@ from typing import Any, Callable, Sequence
 
 MIN_BODY_MASS: float = 1.0e-15
 
+# Derived Warp model fields written per world by ``mjw.set_const_0`` when
+# body inertial geometry (e.g. ``body_ipos`` or ``body_mass``) changes.
+# ``mujoco_warp`` launches ``set_const_0`` kernels with each output array's
+# leading dimension, so leaving these at ``shape[0] == 1`` causes worlds 1..N
+# to silently share world 0's inverse inertia and unit-actuator acceleration.
+COM_DERIVED_WARP_FIELDS: tuple[str, ...] = (
+    "body_invweight0",
+    "dof_invweight0",
+    "actuator_acc0",
+)
+
 
 def validate_range(
     name: str,
@@ -55,6 +66,8 @@ def required_warp_dr_fields(dr_cfg: Any) -> tuple[str, ...]:
 
     if dr_cfg.random_com:
         _add("body_ipos")
+        for derived in COM_DERIVED_WARP_FIELDS:
+            _add(derived)
     if dr_cfg.randomize_foot_friction:
         _add("geom_friction")
     if dr_cfg.randomize_kp:
