@@ -620,6 +620,10 @@ class WarpVelocityEnv:
         self._command_counter = torch.zeros(
             self.num_envs, dtype=torch.long, device=self._torch_device
         )
+        self._step_command_events = torch.zeros(
+            3, dtype=torch.float32, device=self._torch_device
+        )
+        self._training_command_metrics = None
         self._current_command_stage = 0
 
         self.episode_length_buf = torch.zeros(
@@ -938,6 +942,8 @@ class WarpVelocityEnv:
         profile_marks: list[tuple[str, torch.cuda.Event]] = []
         self._profile_mark(profile_marks, "start")
         action = self._prepare_actions(actions)
+        if self.collect_training_stats:
+            self._step_command_events.zero_()
         self.common_step_counter += 1
         self.profile_step_counter += 1
         self._previous_previous_action.copy_(self._previous_action)
@@ -1014,6 +1020,8 @@ class WarpVelocityEnv:
         if self.collect_training_stats:
             info["training_stats"] = {"reward_terms": self._reward_terms,
                                       "metrics": self._training_step_metrics,
+                                      "command_metrics": self._training_command_metrics,
+                                      "command_events": self._step_command_events.clone(),
                                       "reset_reason": reset_reason}
         if transition_obs is not None:
             info["transition_observation"] = transition_obs
@@ -1561,14 +1569,21 @@ class WarpVelocityEnv:
             turn_ids = env_ids[turn_draw & (~self._is_standing_env[env_ids])]
             if turn_ids.numel() > 0:
                 self._sample_turn_in_place(turn_ids)
-        if (not is_reset) and cfg.stand_exit_turn_in_place_prob > 0.0:
+        if not is_reset:
             eligible_mask = prev_standing & (~self._is_standing_env[env_ids])
-            eligible_ids = env_ids[eligible_mask]
-            if eligible_ids.numel() > 0:
-                draw = self._uniform((int(eligible_ids.numel()),), 0.0, 1.0) <= float(cfg.stand_exit_turn_in_place_prob)
-                stand_exit_ids = eligible_ids[draw]
-                if stand_exit_ids.numel() > 0:
-                    self._sample_turn_in_place(stand_exit_ids)
+            if self.collect_training_stats:
+                self._step_command_events[0].add_(eligible_mask.sum().to(torch.float32))
+            if cfg.stand_exit_turn_in_place_prob > 0.0:
+                eligible_ids = env_ids[eligible_mask]
+                if eligible_ids.numel() > 0:
+                    draw = self._uniform((int(eligible_ids.numel()),), 0.0, 1.0) <= float(cfg.stand_exit_turn_in_place_prob)
+                    stand_exit_ids = eligible_ids[draw]
+                    if stand_exit_ids.numel() > 0:
+                        self._sample_turn_in_place(stand_exit_ids)
+                        if self.collect_training_stats:
+                            wz = self._command[stand_exit_ids, 2]
+                            self._step_command_events[1].add_((wz > 0.0).sum().to(torch.float32))
+                            self._step_command_events[2].add_((wz < 0.0).sum().to(torch.float32))
         standing_ids = env_ids[self._is_standing_env[env_ids]]
         if standing_ids.numel() > 0:
             self._command[standing_ids] = 0.0
@@ -1894,12 +1909,13 @@ class WarpVelocityEnv:
         ) - 1.0
         swing_height = (swing_error.square() * first_contact.float()).sum(dim=1) * active
         if getattr(self, "collect_training_stats", False):
-            from .ops.training_log import step_statistics
+            from .ops.training_log import command_step_statistics, step_statistics
             self._training_step_metrics = step_statistics(
                 torch, momentum=self._arrays["sensordata"][:, self._sensor_slices[2]],
                 foot_velocity=foot_velocity, contact=foot_found, first_contact=first_contact,
                 peak_height=self._foot_peak_height, foot_force=foot_force,
                 linear_velocity=linear_body, angular_velocity=angular_body, command=self._command)
+            self._training_command_metrics = command_step_statistics(torch, command=self._command)
         self._foot_peak_height.copy_(
             torch.where(first_contact, torch.zeros_like(self._foot_peak_height), self._foot_peak_height)
         )

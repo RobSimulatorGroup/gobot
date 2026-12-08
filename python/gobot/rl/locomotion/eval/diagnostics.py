@@ -549,6 +549,7 @@ class TurnInPlaceDiagnosticObserver:
         steady_signed: list[float | None] = []
         steady_abs: list[float | None] = []
         steady_rate: list[float | None] = []
+        yaw_ratios: list[float | None] = []
         drifts: list[float | None] = []
         net_yaw_degs: list[float | None] = []
         pre_lin_speeds: list[float | None] = []
@@ -570,6 +571,11 @@ class TurnInPlaceDiagnosticObserver:
             s_st = float(self._steady_signed_yaw_err_sum[idx] / n_steady) if n_steady > 0 else None
             a_st = float(self._steady_abs_yaw_err_sum[idx] / n_steady) if n_steady > 0 else None
             r_st = float(self._steady_yaw_rate_sum[idx] / n_steady) if n_steady > 0 else None
+            ratio = (
+                float(r_st / self.target_yaw_rate)
+                if r_st is not None and abs(self.target_yaw_rate) > 1e-6
+                else None
+            )
             drift = float(self._max_drift_m[idx]) if n_active > 0 else None
             net_deg = float(np.rad2deg(self._net_yaw_rad[idx])) if n_active > 0 else None
 
@@ -578,6 +584,7 @@ class TurnInPlaceDiagnosticObserver:
             steady_signed.append(s_st)
             steady_abs.append(a_st)
             steady_rate.append(r_st)
+            yaw_ratios.append(ratio)
             drifts.append(drift)
             net_yaw_degs.append(net_deg)
             pre_lin_speeds.append(pre_lin)
@@ -604,6 +611,7 @@ class TurnInPlaceDiagnosticObserver:
                     "steady_state_signed_yaw_error_rad_s": s_st,
                     "steady_state_abs_yaw_error_rad_s": a_st,
                     "steady_state_yaw_rate_rad_s": r_st,
+                    "yaw_tracking_ratio": ratio,
                     "net_yaw_deg": net_deg,
                     "max_translation_drift_m": drift,
                 }
@@ -621,12 +629,14 @@ class TurnInPlaceDiagnosticObserver:
                 "pre_cmd_yaw_rate_abs_rad_s": _finite_stats(pre_yaw_rates),
                 "fall_rate": float(np.mean(self._fell)),
                 "failed_rate": float(np.mean(failed_list)),
+                "episode_invalid_or_fell_rate": float(np.mean(failed_list)),
                 "active_landings": _finite_stats(active_landings),
                 "signed_yaw_error_rad_s": _finite_stats(signed_all),
                 "abs_yaw_error_rad_s": _finite_stats(abs_all),
                 "steady_state_signed_yaw_error_rad_s": _finite_stats(steady_signed),
                 "steady_state_abs_yaw_error_rad_s": _finite_stats(steady_abs),
                 "steady_state_yaw_rate_rad_s": _finite_stats(steady_rate),
+                "yaw_tracking_ratio": _finite_stats(yaw_ratios),
                 "net_yaw_deg": _finite_stats(net_yaw_degs),
                 "max_translation_drift_m": _finite_stats(drifts),
             },
@@ -920,11 +930,16 @@ class StopTransitionDiagnosticObserver:
         self.stop_cmd_time_s, pre_cmd = self._resolve_stop_onset(spec.sequence)
         pre_xy = np.asarray(pre_cmd[:2], dtype=np.float64)
         norm = float(np.linalg.norm(pre_xy))
+        self.target_pre_stop_speed_m_s = float(norm)
         self.direction = pre_xy / norm if norm > 1e-6 else np.array([1.0, 0.0], dtype=np.float64)
+        self.pre_stop_window_start_s = max(0.0, self.stop_cmd_time_s - 0.5)
         self.settle_hold_steps = max(1, int(math.ceil(spec.settle_hold_s / max(self.step_dt, 1e-9))))
 
         self._prev_pos_xy: np.ndarray | None = None
         self._prev_speed = np.zeros(self.num_envs, dtype=np.float64)
+        self._pre_win_fwd_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._pre_win_lin_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._pre_win_samples = np.zeros(self.num_envs, dtype=np.int64)
         self._stop_entered = np.zeros(self.num_envs, dtype=bool)
         self._stop_origin_xy = np.full((self.num_envs, 2), np.nan, dtype=np.float64)
         self._pre_stop_speed = np.full(self.num_envs, np.nan, dtype=np.float64)
@@ -984,6 +999,11 @@ class StopTransitionDiagnosticObserver:
         if time_s < self.stop_cmd_time_s - 1e-9:
             self._pre_stop_fell |= active & step_fell
             self._pre_stop_bad |= active & step_bad
+            if time_s >= self.pre_stop_window_start_s - 1e-9:
+                fwd_speed = vel_xy @ self.direction
+                self._pre_win_fwd_sum[active] += fwd_speed[active]
+                self._pre_win_lin_sum[active] += speed[active]
+                self._pre_win_samples[active] += 1
             self._prev_pos_xy = pos_xy.copy()
             self._prev_speed = speed.copy()
             return
@@ -1037,6 +1057,8 @@ class StopTransitionDiagnosticObserver:
         euclid_dists: list[float | None] = []
         settling_times: list[float | None] = []
         pre_speeds: list[float | None] = []
+        pre_win_fwd_speeds: list[float | None] = []
+        pre_win_lin_speeds: list[float | None] = []
         fell_any: list[bool] = []
         failed_list: list[bool] = []
         success_list: list[bool] = []
@@ -1056,11 +1078,24 @@ class StopTransitionDiagnosticObserver:
             d_euclid = float(self._max_euclid_dist[idx]) if entered and not pre_bad else None
             t_settle = float(self._settling_time_s[idx]) if settled else None
             v_pre = float(self._pre_stop_speed[idx]) if entered and not pre_bad else None
+            n_pre_win = int(self._pre_win_samples[idx])
+            v_pre_win_fwd = (
+                float(self._pre_win_fwd_sum[idx] / n_pre_win)
+                if entered and not pre_bad and n_pre_win > 0
+                else None
+            )
+            v_pre_win_lin = (
+                float(self._pre_win_lin_sum[idx] / n_pre_win)
+                if entered and not pre_bad and n_pre_win > 0
+                else None
+            )
 
             along_dists.append(d_along)
             euclid_dists.append(d_euclid)
             settling_times.append(t_settle)
             pre_speeds.append(v_pre)
+            pre_win_fwd_speeds.append(v_pre_win_fwd)
+            pre_win_lin_speeds.append(v_pre_win_lin)
             fell_any.append(fell)
             failed_list.append(failed)
             success_list.append(not failed)
@@ -1076,6 +1111,8 @@ class StopTransitionDiagnosticObserver:
                     "settled": settled,
                     "failed": failed,
                     "pre_stop_speed_m_s": v_pre,
+                    "pre_stop_window_forward_speed_m_s": v_pre_win_fwd,
+                    "pre_stop_window_lin_speed_m_s": v_pre_win_lin,
                     "stopping_distance_along_m": d_along,
                     "stopping_distance_euclidean_m": d_euclid,
                     "settling_time_s": t_settle,
@@ -1086,12 +1123,15 @@ class StopTransitionDiagnosticObserver:
             "summary": {
                 "episodes": self.num_envs,
                 "stop_cmd_time_s": float(self.stop_cmd_time_s),
+                "target_pre_stop_speed_m_s": float(self.target_pre_stop_speed_m_s),
                 "pre_stop_fall_rate": float(np.mean(self._pre_stop_fell)),
                 "post_stop_fall_rate": float(np.mean(self._post_stop_fell)),
                 "fall_rate": float(np.mean(fell_any)),
                 "settled_rate": float(np.mean(success_list)),
                 "unsettled_or_failed_rate": float(np.mean(failed_list)),
                 "pre_stop_speed_m_s": _finite_stats(pre_speeds),
+                "pre_stop_window_forward_speed_m_s": _finite_stats(pre_win_fwd_speeds),
+                "pre_stop_window_lin_speed_m_s": _finite_stats(pre_win_lin_speeds),
                 "stopping_distance_along_m": _finite_stats(along_dists),
                 "stopping_distance_euclidean_m": _finite_stats(euclid_dists),
                 "settling_time_s": _finite_stats(settling_times),
@@ -1147,6 +1187,19 @@ def _git_head_short(repo_root: Path) -> str | None:
             text=True,
         ).strip()
         return out or None
+    except Exception:
+        return None
+
+
+def _git_is_dirty(repo_root: Path) -> bool | None:
+    try:
+        out = subprocess.check_output(
+            ["git", "status", "--porcelain"],
+            cwd=repo_root,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        return bool(out.strip())
     except Exception:
         return None
 
@@ -1336,10 +1389,12 @@ def evaluate_diagnostics(
                 cfg.spawn_offset_xy = (0.0, 0.0)
                 results.append(run_diagnostic_scenario(env, policy, spec, seed=seed))
 
+            repo_root = Path(__file__).resolve().parents[5]
             report = {
-                "schema_version": 1,
-                "protocol": "locomotion_diagnostics_v1",
-                "git_commit": _git_head_short(Path(__file__).resolve().parents[5]),
+                "schema_version": 2,
+                "protocol": "locomotion_diagnostics_v2",
+                "git_commit": _git_head_short(repo_root),
+                "git_dirty": _git_is_dirty(repo_root),
                 "policy_path": str(policy_path),
                 "policy_format": policy_format,
                 "checkpoint_iteration": checkpoint_iter,

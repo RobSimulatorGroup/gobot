@@ -507,7 +507,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             }
         training_stats = None
         if self.collect_training_stats:
-            from .ops.training_log import step_statistics
+            from .ops.training_log import command_step_statistics, step_statistics
             training_stats = {
                 "reward_terms": np.asarray(batch_state.reward_terms).copy(),
                 "metrics": step_statistics(
@@ -517,6 +517,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                     foot_force=np.asarray(batch_state.foot_contact_force),
                     linear_velocity=_quat_rotate_inv_batch(np.asarray(batch_state.base_linear_velocity), np.asarray(batch_state.base_quaternion)),
                     angular_velocity=_quat_rotate_inv_batch(np.asarray(batch_state.base_angular_velocity), np.asarray(batch_state.base_quaternion)), command=self.command_b),
+                "command_metrics": command_step_statistics(np, command=self.command_b),
             }
         self._mark_profile(profile_marks, "reward")
         log_values: dict[str, float] = {}
