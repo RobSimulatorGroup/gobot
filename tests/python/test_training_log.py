@@ -8,7 +8,12 @@ import torch
 
 from gobot.rl.training.distributed import DistributedTraining
 from gobot.rl.locomotion.presets import Experiment, task_config
-from gobot.rl.locomotion.ops.training_log import TrainingStatistics, format_training_log, step_statistics
+from gobot.rl.locomotion.ops.training_log import (
+    TrainingStatistics,
+    command_step_statistics,
+    format_training_log,
+    step_statistics,
+)
 
 
 def environment(cfg, levels=(0, 4), kinds=(0, 1)):
@@ -115,3 +120,97 @@ def test_console_shows_global_steps_and_missing_samples():
     assert 'Learning iteration 67/18000' in text and '13,369,344' in text
     assert 'Mean reward: —' in text and 'Episode_Reward/upright: —' in text
     assert 'nan' not in text.lower()
+
+
+def test_command_step_statistics_and_training_log_command_coverage():
+    commands = [
+        [0.0, 0.0, 0.0],    # standing
+        [0.0, 0.0, 0.3],    # pure turn left low (< 0.45)
+        [0.0, 0.0, 0.6],    # pure turn left high (>= 0.45)
+        [0.0, 0.0, -0.3],   # pure turn right low
+        [0.0, 0.0, -0.6],   # pure turn right high
+        [0.6, 0.0, 0.4],    # moving turn
+        [0.6, 0.0, 0.0],    # straight walk
+    ]
+    expected = np.array([
+        [1, 0, 0, 0, 0, 0],
+        [0, 1, 0, 0, 0, 0],
+        [0, 0, 1, 0, 0, 0],
+        [0, 0, 0, 1, 0, 0],
+        [0, 0, 0, 0, 1, 0],
+        [0, 0, 0, 0, 0, 1],
+        [0, 0, 0, 0, 0, 0],
+    ], dtype=np.float32)
+    for xp, array in ((np, lambda v: np.asarray(v, dtype=np.float32)), (torch, lambda v: torch.as_tensor(v, dtype=torch.float32))):
+        result = command_step_statistics(xp, command=array(commands))
+        np.testing.assert_allclose(result, expected)
+
+    cfg = task_config(Experiment(robot='g1', stage='flat'))
+    log = TrainingStatistics(7, 1, ('upright',), cfg, 'cpu')
+    step_stats = stats([1.0] * 7, [0] * 7)
+    step_stats['command_metrics'] = command_step_statistics(torch, command=torch.tensor(commands, dtype=torch.float32))
+    step_stats['command_events'] = torch.tensor([5.0, 2.0, 1.0])
+    log.record(torch.zeros(7, 1), torch.zeros(7), torch.zeros(7, dtype=torch.bool), step_stats)
+    summary = log.summarize(DistributedTraining('cpu'), environment(cfg, levels=[0] * 7, kinds=[0] * 7))
+    assert summary['log']['Command/stand_exit_eligible'] == 5
+    assert summary['log']['Command/stand_exit_turn_left'] == 2
+    assert summary['log']['Command/stand_exit_turn_right'] == 1
+    for key in (
+        'Command/standing_s',
+        'Command/turn_in_place_left_low_s',
+        'Command/turn_in_place_left_high_s',
+        'Command/turn_in_place_right_low_s',
+        'Command/turn_in_place_right_high_s',
+        'Command/moving_turn_s',
+    ):
+        assert summary['log'][key] == pytest.approx(0.02)
+
+    text = format_training_log(
+        dict(iteration=1, total_steps=7, steps_per_second=100.0, collection_s=0.1, learning_s=0.1,
+             episode_reward=None, episode_steps=None, action_std=1.0, learning_rate=1e-3,
+             world_size=1, total_num_envs=7, episodes_completed=0, log=summary['log'],
+             action_clip_fraction=0.0, joint_effort_saturation_fraction=None, iteration_s=0.2, elapsed_s=1.0),
+        target_iteration=10, remaining_iterations=9, average_iteration_s=0.2,
+    )
+    assert 'Command/stand_exit_eligible' in text
+    assert '0.02 s' in text
+
+
+def test_warp_training_stats_report_stand_exit_events_and_command_durations():
+    if not torch.cuda.is_available():
+        pytest.skip('CUDA required for mujoco-warp training stats test')
+    from gobot.rl.locomotion import make_velocity_env
+
+    for prob in (0.0, 0.5):
+        cfg = task_config(Experiment(robot='g1', stage='flat'))
+        cfg.command.resampling_time_range = (0.02, 0.02)
+        cfg.command.rel_standing_envs = 0.25
+        cfg.command.stand_exit_turn_in_place_prob = prob
+        cfg.domain_randomization.enabled = False
+        cfg.push_enabled = False
+        env = make_velocity_env(cfg, backend='mujoco-warp', num_envs=32, device='cuda:0', seed=17,
+                                collect_step_extras=False, collect_training_stats=True)
+        try:
+            log = TrainingStatistics(32, env.num_actions, env._reward_term_names, cfg, 'cuda:0')
+            actions = torch.zeros(32, env.num_actions, device='cuda:0')
+            for _ in range(12):
+                state = env.step(actions)
+                done = state.terminated | state.truncated
+                log.record(actions, state.reward, done, state.info['training_stats'])
+            summary = log.summarize(DistributedTraining('cuda:0'), env)['log']
+            assert summary['Command/stand_exit_eligible'] > 0
+            assert summary['Command/standing_s'] > 0.0
+            if prob == 0.0:
+                assert summary['Command/stand_exit_turn_left'] == 0
+                assert summary['Command/stand_exit_turn_right'] == 0
+            else:
+                assert summary['Command/stand_exit_turn_left'] + summary['Command/stand_exit_turn_right'] > 0
+                turn_s = (
+                    summary['Command/turn_in_place_left_low_s']
+                    + summary['Command/turn_in_place_left_high_s']
+                    + summary['Command/turn_in_place_right_low_s']
+                    + summary['Command/turn_in_place_right_high_s']
+                )
+                assert turn_s > 0.0
+        finally:
+            env.close()

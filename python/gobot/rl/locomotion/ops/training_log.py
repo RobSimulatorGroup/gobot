@@ -25,6 +25,29 @@ def step_statistics(xp, *, momentum, foot_velocity, contact, first_contact, peak
                      xp.ones_like(angular)), 1)
 
 
+def command_step_statistics(xp, *, command, high_yaw_threshold: float = 0.45):
+    """Per-world command exposure indicators sampled before reset.
+
+    Columns: standing, pure-turn left low (0 < wz < thr), pure-turn left high
+    (wz >= thr), pure-turn right low (-thr < wz < 0), pure-turn right high
+    (wz <= -thr), moving with non-trivial yaw (||v_xy|| > 1e-6 and |wz| >= 0.1).
+    Supports NumPy and Torch; no device-to-host transfers.
+    """
+    xy_zero = (abs(command[:, 0]) <= 1.0e-6) & (abs(command[:, 1]) <= 1.0e-6)
+    wz = command[:, 2]
+    yaw_zero = abs(wz) <= 1.0e-6
+    standing = xy_zero & yaw_zero
+    pure_turn = xy_zero & (~yaw_zero)
+    left_low = pure_turn & (wz > 0.0) & (wz < high_yaw_threshold)
+    left_high = pure_turn & (wz >= high_yaw_threshold)
+    right_low = pure_turn & (wz < 0.0) & (wz > -high_yaw_threshold)
+    right_high = pure_turn & (wz <= -high_yaw_threshold)
+    moving_turn = (~xy_zero) & (abs(wz) >= 0.1)
+    if xp is torch:
+        return torch.stack((standing, left_low, left_high, right_low, right_high, moving_turn), dim=1).to(torch.float32)
+    return xp.stack((standing, left_low, left_high, right_low, right_high, moving_turn), axis=1).astype(xp.float32)
+
+
 class TrainingStatistics:
     """Accumulate episode statistics across rollouts, then reduce sums across ranks."""
 
@@ -41,12 +64,18 @@ class TrainingStatistics:
         self.completed = torch.zeros(self.episodes.shape[1], device=device)
         self.step_sums = torch.zeros(9, device=device)
         self.terminations = torch.zeros(4, device=device)
+        self.command_step_sums = torch.zeros(6, device=device)
+        self.command_event_sums = torch.zeros(3, device=device)
+        self._has_command_stats = False
         self.begin_update()
 
     def begin_update(self):
         self.completed.zero_()
         self.step_sums.zero_()
         self.terminations.zero_()
+        self.command_step_sums.zero_()
+        self.command_event_sums.zero_()
+        self._has_command_stats = False
 
     def record(self, action, reward, done, stats):
         action = action.detach()
@@ -61,6 +90,12 @@ class TrainingStatistics:
         self.episodes[:, -3].add_(acceleration)
         self.episodes[:, -2:].add_(stats['metrics'][:, 6:8])
         self.step_sums.add_(stats['metrics'].sum(0))
+        if 'command_metrics' in stats and stats['command_metrics'] is not None:
+            self._has_command_stats = True
+            self.command_step_sums.add_(torch.as_tensor(stats['command_metrics'], device=self.command_step_sums.device, dtype=torch.float32).sum(0))
+        if 'command_events' in stats and stats['command_events'] is not None:
+            self._has_command_stats = True
+            self.command_event_sums.add_(torch.as_tensor(stats['command_events'], device=self.command_event_sums.device, dtype=torch.float32))
         finished = self.episodes[done].clone()
         finished[:, -3:] /= finished[:, 1:2].clamp(min=1)
         self.completed.add_(finished.sum(0))
@@ -107,6 +142,18 @@ class TrainingStatistics:
         log['Metrics/twist/error_vel_yaw'] = mean(completed[-1], episodes)
         for code, name in ((2, 'time_out'), (1, 'fell_over'), (3, 'out_of_terrain_bounds')):
             log[f'Episode_Termination/{name}'] = int(terminations[code])
+        if self._has_command_stats:
+            cmd_values = distributed.reduce(torch.cat((self.command_step_sums, self.command_event_sums)))
+            cmd_steps, cmd_events = cmd_values[:6], cmd_values[6:9]
+            log['Command/stand_exit_eligible'] = int(round(cmd_events[0]))
+            log['Command/stand_exit_turn_left'] = int(round(cmd_events[1]))
+            log['Command/stand_exit_turn_right'] = int(round(cmd_events[2]))
+            log['Command/standing_s'] = float(cmd_steps[0] * self.dt)
+            log['Command/turn_in_place_left_low_s'] = float(cmd_steps[1] * self.dt)
+            log['Command/turn_in_place_left_high_s'] = float(cmd_steps[2] * self.dt)
+            log['Command/turn_in_place_right_low_s'] = float(cmd_steps[3] * self.dt)
+            log['Command/turn_in_place_right_high_s'] = float(cmd_steps[4] * self.dt)
+            log['Command/moving_turn_s'] = float(cmd_steps[5] * self.dt)
         return {'episode_reward': mean(completed[0], episodes),
                 'episode_steps': mean(completed[1], episodes), 'episodes_completed': episodes,
                 'terrain_level': log['Curriculum/terrain_levels/mean'], 'log': log}
@@ -133,9 +180,16 @@ def format_training_log(metrics, *, target_iteration, remaining_iterations, aver
     add('Completed episodes', metrics['episodes_completed'], 'd')
     for key, value in metrics['log'].items():
         suffix = {'Metrics/twist/error_vel_xy': ' m/s', 'Metrics/twist/error_vel_yaw': ' rad/s'}.get(key, '')
+        spec = '.4f'
         if key.startswith('Episode_Termination/'):
             suffix = ' episodes/update'
-        add(key, value, 'd' if key.startswith('Episode_Termination/') else '.4f', suffix)
+            spec = 'd'
+        elif key.startswith('Command/stand_exit_'):
+            spec = 'd'
+        elif key.startswith('Command/') and key.endswith('_s'):
+            suffix = ' s'
+            spec = '.2f'
+        add(key, value, spec, suffix)
     if 'action_abs_max' in metrics:
         add('Maximum sampled action', metrics['action_abs_max'])
     add('Action clip fraction', metrics['action_clip_fraction'])

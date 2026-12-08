@@ -365,6 +365,8 @@ def test_turn_in_place_diagnostics_signed_yaw_error_and_peak_drift(target_wz, ac
     assert eps[1]["max_translation_drift_m"] == pytest.approx(0.12, abs=1e-5)
     assert summary["fall_rate"] == pytest.approx(0.5)
     assert summary["failed_rate"] == pytest.approx(0.5)
+    assert summary["episode_invalid_or_fell_rate"] == pytest.approx(0.5)
+    assert summary["yaw_tracking_ratio"]["mean"] == pytest.approx(actual_wz / target_wz, abs=1e-5)
 
 
 def test_stop_transition_diagnostics_measures_from_raw_zero_onset():
@@ -451,6 +453,11 @@ def test_stop_transition_diagnostics_measures_from_raw_zero_onset():
     assert summary["unsettled_or_failed_rate"] == pytest.approx(0.75)
     assert summary["settling_time_s"]["count"] == 1
     assert summary["settling_time_s"]["mean"] == pytest.approx(0.4, abs=1e-5)
+    assert summary["target_pre_stop_speed_m_s"] == pytest.approx(0.8, abs=1e-5)
+    assert eps[0]["pre_stop_window_forward_speed_m_s"] == pytest.approx(0.8, abs=1e-5)
+    assert eps[0]["pre_stop_window_lin_speed_m_s"] == pytest.approx(0.8, abs=1e-5)
+    assert summary["pre_stop_window_forward_speed_m_s"]["count"] == 3
+    assert summary["pre_stop_window_forward_speed_m_s"]["mean"] == pytest.approx((0.8 + 0.3 + 0.25) / 3.0, abs=1e-5)
 
 
 def test_rollout_step_observer_matches_unobserved_rollout():
