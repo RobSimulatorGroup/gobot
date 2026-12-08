@@ -595,7 +595,15 @@ class WarpVelocityEnv:
         self._command = torch.zeros(
             (self.num_envs, 3), dtype=torch.float32, device=self._torch_device
         )
+        self._target_command = torch.zeros_like(self._command)
         self._command_world = torch.zeros_like(self._command)
+        self._stop_time = torch.zeros(
+            self.num_envs, dtype=torch.float32, device=self._torch_device
+        )
+        self._pre_stop_command = torch.zeros_like(self._command)
+        self._pre_stop_mode = torch.full(
+            (self.num_envs,), 2, dtype=torch.long, device=self._torch_device
+        )
         self._heading_target = torch.zeros(
             self.num_envs, dtype=torch.float32, device=self._torch_device
         )
@@ -607,6 +615,7 @@ class WarpVelocityEnv:
         self._is_world_env = torch.zeros_like(self._is_heading_env)
         self._is_forward_env = torch.zeros_like(self._is_heading_env)
         self._is_run_env = torch.zeros_like(self._is_heading_env)
+        self._is_turn_in_place_env = torch.zeros_like(self._is_heading_env)
         self._command_mode = torch.full((self.num_envs,),6,dtype=torch.long,device=self._torch_device)
         self._command_counter = torch.zeros(
             self.num_envs, dtype=torch.long, device=self._torch_device
@@ -1126,10 +1135,27 @@ class WarpVelocityEnv:
         value = torch.as_tensor(command, dtype=torch.float32, device=self._torch_device)
         if value.shape not in ((3,), (self.num_envs, 3)) or not bool(torch.isfinite(value).all()):
             raise ValueError("command must be finite with shape (3,) or (num_envs, 3)")
+        prev_standing = self._is_standing_env.clone()
+        prev_target = self._target_command.clone()
+        prev_mode = self._command_mode.clone()
         self._command.copy_(value)
-        if self.cfg_obj.command.source == "external":
-            self._command_world.copy_(self._command)
-            self._is_standing_env.copy_((self._command.abs() <= 1.e-6).all(dim=1))
+        self._target_command.copy_(self._command)
+        self._command_world.copy_(self._command)
+        zero_xy = (self._command[:, :2].abs() <= 1.e-6).all(dim=1)
+        zero_yaw = self._command[:, 2].abs() <= 1.e-6
+        new_standing = zero_xy & zero_yaw
+        self._is_standing_env.copy_(new_standing)
+        self._is_turn_in_place_env.copy_(zero_xy & (~zero_yaw))
+        self._is_world_env.zero_()
+        self._is_forward_env.zero_()
+        self._is_run_env.zero_()
+        self._is_heading_env.fill_(bool(self.cfg_obj.command.heading_command and self.cfg_obj.command.source != "external"))
+        entering_stop = (~prev_standing) & new_standing
+        if bool(entering_stop.any()):
+            self._pre_stop_command[entering_stop] = prev_target[entering_stop]
+            self._pre_stop_mode[entering_stop] = prev_mode[entering_stop]
+            self._stop_time[entering_stop] = 0.0
+        self._stop_time[~new_standing] = 0.0
         self._compute_observations()
 
     def locomotion_state(self):
@@ -1148,6 +1174,10 @@ class WarpVelocityEnv:
                 "joint_effort": self._arrays["qfrc_actuator"].index_select(1, self._joint_dof_ids),
                 "base_clearance": self._terrain_scan_height[:, self._height_scan_dim // 2],
                 "command": self._command,
+                "target_command": self._target_command,
+                "stop_time": self._stop_time,
+                "pre_stop_command": self._pre_stop_command,
+                "pre_stop_mode": self._pre_stop_mode,
                 "terrain_level": self._terrain_levels,
                 "terrain_type": self._terrain_types}
         if self._state_link_ids is not None:
@@ -1347,20 +1377,99 @@ class WarpVelocityEnv:
 
     def _reset_commands(self, env_ids: torch.Tensor) -> None:
         self._command_counter[env_ids] = 0
-        self._resample_commands(env_ids)
+        self._resample_commands(env_ids, is_reset=True)
 
-    def _resample_commands(self, env_ids: torch.Tensor) -> None:
+    def _sample_turn_in_place(self, turn_ids: torch.Tensor) -> None:
+        if turn_ids.numel() == 0:
+            return
+        cfg = self.cfg_obj.command
+        count = int(turn_ids.numel())
+        w_min, w_max = sorted(float(v) for v in cfg.ranges.ang_vel_z)
+        pos_max = max(0.0, w_max)
+        neg_max = max(0.0, -w_min)
+        self._command[turn_ids, :2] = 0.0
+        if pos_max <= 0.0 and neg_max <= 0.0:
+            self._command[turn_ids, 2] = 0.0
+        else:
+            deadband = max(0.0, float(cfg.turn_in_place_deadband))
+            if pos_max > 0.0 and neg_max > 0.0:
+                sign = torch.where(
+                    self._uniform((count,), 0.0, 1.0) < 0.5,
+                    torch.full((count,), -1.0, device=self._torch_device),
+                    torch.full((count,), 1.0, device=self._torch_device),
+                )
+                max_mag = torch.where(
+                    sign > 0.0,
+                    torch.full((count,), pos_max, device=self._torch_device),
+                    torch.full((count,), neg_max, device=self._torch_device),
+                )
+            elif pos_max > 0.0:
+                sign = torch.ones((count,), device=self._torch_device)
+                max_mag = torch.full((count,), pos_max, device=self._torch_device)
+            else:
+                sign = torch.full((count,), -1.0, device=self._torch_device)
+                max_mag = torch.full((count,), neg_max, device=self._torch_device)
+            min_mag = torch.clamp(max_mag, max=deadband)
+            mag = min_mag + (max_mag - min_mag) * self._uniform((count,), 0.0, 1.0)
+            self._command[turn_ids, 2] = sign * mag
+        self._command_world[turn_ids] = self._command[turn_ids]
+        self._is_heading_env[turn_ids] = False
+        self._is_world_env[turn_ids] = False
+        self._is_forward_env[turn_ids] = False
+        self._is_run_env[turn_ids] = False
+        self._is_turn_in_place_env[turn_ids] = True
+
+    def _update_command_transition_state(
+        self,
+        env_ids: torch.Tensor,
+        *,
+        is_reset: bool,
+        prev_standing: torch.Tensor,
+        prev_target: torch.Tensor,
+        prev_mode: torch.Tensor,
+    ) -> None:
+        if is_reset:
+            self._stop_time[env_ids] = 0.0
+            self._pre_stop_command[env_ids] = 0.0
+            self._pre_stop_mode[env_ids] = 2
+            return
+        now_standing = self._is_standing_env[env_ids]
+        entering_stop = (~prev_standing) & now_standing
+        if bool(entering_stop.any()):
+            stop_ids = env_ids[entering_stop]
+            self._pre_stop_command[stop_ids] = prev_target[entering_stop]
+            self._pre_stop_mode[stop_ids] = prev_mode[entering_stop]
+            self._stop_time[stop_ids] = 0.0
+        moving = ~now_standing
+        if bool(moving.any()):
+            self._stop_time[env_ids[moving]] = 0.0
+
+    def _resample_commands(self, env_ids: torch.Tensor, *, is_reset: bool = False) -> None:
         if env_ids.numel() == 0:
             return
         cfg = self.cfg_obj.command
         count = int(env_ids.numel())
+        prev_standing = self._is_standing_env[env_ids].clone()
+        prev_target = self._target_command[env_ids].clone()
+        prev_mode = self._command_mode[env_ids].clone()
         if cfg.source == "external":
             self._command_mode[env_ids] = 7
             self._is_heading_env[env_ids] = False
             self._is_world_env[env_ids] = False
             self._is_forward_env[env_ids] = False
             self._is_run_env[env_ids] = False
-            self._is_standing_env[env_ids] = (self._command[env_ids].abs() <= 1.e-6).all(dim=1)
+            zero_xy = (self._command[env_ids, :2].abs() <= 1.e-6).all(dim=1)
+            zero_yaw = self._command[env_ids, 2].abs() <= 1.e-6
+            self._is_standing_env[env_ids] = zero_xy & zero_yaw
+            self._is_turn_in_place_env[env_ids] = zero_xy & (~zero_yaw)
+            self._target_command[env_ids] = self._command[env_ids]
+            self._update_command_transition_state(
+                env_ids,
+                is_reset=is_reset,
+                prev_standing=prev_standing,
+                prev_target=prev_target,
+                prev_mode=prev_mode,
+            )
             return
         self._command_time_left[env_ids] = self._uniform(
             (count,), *cfg.resampling_time_range
@@ -1378,6 +1487,7 @@ class WarpVelocityEnv:
                 command[:,0]=torch.where(allowed,command[:,0],command[:,0].clamp(max=1.2))
                 modes=torch.where((modes==5)&~allowed,0,modes)
             self._command[env_ids]=command
+            self._target_command[env_ids]=command
             self._command_world[env_ids]=command
             self._command_mode[env_ids]=modes
             self._is_heading_env[env_ids]=False
@@ -1385,9 +1495,18 @@ class WarpVelocityEnv:
             self._is_forward_env[env_ids]=modes==0
             self._is_standing_env[env_ids]=modes==2
             self._is_run_env[env_ids]=modes==5
+            self._is_turn_in_place_env[env_ids]=modes==1
             self._command_counter[env_ids]+=1
+            self._update_command_transition_state(
+                env_ids,
+                is_reset=is_reset,
+                prev_standing=prev_standing,
+                prev_target=prev_target,
+                prev_mode=prev_mode,
+            )
             return
         self._command_mode[env_ids]=6
+        self._is_turn_in_place_env[env_ids] = False
         self._command[env_ids, 0] = self._uniform((count,), *cfg.ranges.lin_vel_x)
         self._command[env_ids, 1] = self._uniform((count,), *cfg.ranges.lin_vel_y)
         self._command[env_ids, 2] = self._uniform((count,), *cfg.ranges.ang_vel_z)
@@ -1437,16 +1556,49 @@ class WarpVelocityEnv:
             walking_ids = env_ids[~allowed]
             self._command[walking_ids, 0] = self._command[walking_ids, 0].clamp(max=1.2)
             self._is_run_env[walking_ids] = False
+        if cfg.rel_turn_in_place_envs > 0.0:
+            turn_draw = self._uniform((count,), 0.0, 1.0) <= float(cfg.rel_turn_in_place_envs)
+            turn_ids = env_ids[turn_draw & (~self._is_standing_env[env_ids])]
+            if turn_ids.numel() > 0:
+                self._sample_turn_in_place(turn_ids)
+        if (not is_reset) and cfg.stand_exit_turn_in_place_prob > 0.0:
+            eligible_mask = prev_standing & (~self._is_standing_env[env_ids])
+            eligible_ids = env_ids[eligible_mask]
+            if eligible_ids.numel() > 0:
+                draw = self._uniform((int(eligible_ids.numel()),), 0.0, 1.0) <= float(cfg.stand_exit_turn_in_place_prob)
+                stand_exit_ids = eligible_ids[draw]
+                if stand_exit_ids.numel() > 0:
+                    self._sample_turn_in_place(stand_exit_ids)
+        standing_ids = env_ids[self._is_standing_env[env_ids]]
+        if standing_ids.numel() > 0:
+            self._command[standing_ids] = 0.0
+            self._command_world[standing_ids] = 0.0
+            self._is_run_env[standing_ids] = False
+            self._is_turn_in_place_env[standing_ids] = False
+        self._target_command[env_ids] = self._command[env_ids]
         self._command_counter[env_ids] += 1
+        self._update_command_transition_state(
+            env_ids,
+            is_reset=is_reset,
+            prev_standing=prev_standing,
+            prev_target=prev_target,
+            prev_mode=prev_mode,
+        )
 
     def _compute_commands(self, *, dt: float, env_ids=None) -> None:
-        if self.cfg_obj.command.source == "external": return
         selected = torch.ones_like(self._is_standing_env) if env_ids is None else torch.zeros_like(self._is_standing_env)
         if env_ids is not None:
             selected[env_ids] = True
-        self._command_time_left.sub_(torch.as_tensor(dt, device=self._torch_device) * selected)
+        dt_selected = torch.as_tensor(dt, dtype=torch.float32, device=self._torch_device) * selected.float()
+        standing_selected = selected & self._is_standing_env
+        moving_selected = selected & (~self._is_standing_env)
+        self._stop_time.add_(dt_selected * standing_selected.float())
+        self._stop_time[moving_selected] = 0.0
+        if self.cfg_obj.command.source == "external":
+            return
+        self._command_time_left.sub_(dt_selected)
         resample_ids = torch.nonzero((self._command_time_left <= 0.0) & selected, as_tuple=False).flatten()
-        self._resample_commands(resample_ids)
+        self._resample_commands(resample_ids, is_reset=False)
         cfg = self.cfg_obj.command
         if cfg.heading_command:
             heading = self._heading()
@@ -1470,6 +1622,8 @@ class WarpVelocityEnv:
             self._command[standing_ids] = 0.0
             self._command_world[standing_ids] = 0.0
             self._is_run_env[standing_ids] = False
+            self._is_turn_in_place_env[standing_ids] = False
+        self._target_command[selected] = self._command[selected]
 
     def _heading(self) -> torch.Tensor:
         quaternion = self._arrays["xquat"][:, self._base_body_id]

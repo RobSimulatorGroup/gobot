@@ -673,15 +673,19 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         value = np.asarray(command, dtype=np.float32)
         if value.shape not in ((3,), (self.num_envs, 3)) or not np.isfinite(value).all():
             raise ValueError("command must be finite with shape (3,) or (num_envs, 3)")
+        broadcast = np.broadcast_to(value, (self.num_envs, 3)).copy()
         if self.cfg_obj.command.source == "external":
-            self.backend.set_commands(
-                range(self.num_envs),
-                commands=np.broadcast_to(value, (self.num_envs, 3)).copy(),
-                heading_targets=np.zeros(self.num_envs, dtype=np.float32),
-                time_left=np.zeros(self.num_envs, dtype=np.float32),
-            )
+            heading_targets = np.zeros(self.num_envs, dtype=np.float32)
+            time_left = np.zeros(self.num_envs, dtype=np.float32)
         else:
-            self.backend.state.command[:] = value
+            heading_targets = np.asarray(self.backend.state.command_heading_target, dtype=np.float32).copy()
+            time_left = np.asarray(self.backend.state.command_time_left, dtype=np.float32).copy()
+        self.backend.set_commands(
+            range(self.num_envs),
+            commands=broadcast,
+            heading_targets=heading_targets,
+            time_left=time_left,
+        )
         actor, critic = self._build_generic_velocity_observations(self.backend.state)
         self._obs, self._critic_obs = actor.copy(), critic.copy()
         np.copyto(self._state_obs_actor, self._obs)
@@ -695,8 +699,18 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             result[f"base_{key}_velocity_body"] = _quat_rotate_inv_batch(
                 np.asarray(getattr(state, f"base_{key}_velocity")), np.asarray(state.base_quaternion))
         result["base_clearance"] = state.height_scan[:, self._height_scan_dim // 2]
-        result.update(command_mode=np.asarray(state.command_mode), joint_effort=np.asarray(state.torques), foot_force=np.asarray(state.foot_contact_force), command=self.command_b,
-                      terrain_level=self._spawn_env_levels, terrain_type=self._spawn_type_cols)
+        result.update(
+            command_mode=np.asarray(state.command_mode),
+            joint_effort=np.asarray(state.torques),
+            foot_force=np.asarray(state.foot_contact_force),
+            command=self.command_b,
+            target_command=np.asarray(state.target_command),
+            stop_time=np.asarray(state.command_stop_time),
+            pre_stop_command=np.asarray(state.command_pre_stop),
+            pre_stop_mode=np.asarray(state.command_pre_stop_mode),
+            terrain_level=self._spawn_env_levels,
+            terrain_type=self._spawn_type_cols,
+        )
         if self.cfg_obj.state_link_names:
             result["link_position"] = state.link_position[:, [self._batch_link_index[name] for name in self.cfg_obj.state_link_names]]
         return result
@@ -1057,6 +1071,9 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             external_commands=command_cfg.source == "external",
             minimum_forward_velocity=command_cfg.minimum_forward_velocity,
             minimum_moving_velocity=command_cfg.minimum_moving_velocity,
+            rel_turn_in_place_envs=command_cfg.rel_turn_in_place_envs,
+            stand_exit_turn_in_place_prob=command_cfg.stand_exit_turn_in_place_prob,
+            turn_in_place_deadband=command_cfg.turn_in_place_deadband,
         )
         self._apply_command_curriculum()
 

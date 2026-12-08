@@ -216,6 +216,9 @@ class NativeLocomotionBatchBackend:
         external_commands: bool = False,
         minimum_forward_velocity: float = 0.3,
         minimum_moving_velocity: float = 0.1,
+        rel_turn_in_place_envs: float = 0.0,
+        stand_exit_turn_in_place_prob: float = 0.0,
+        turn_in_place_deadband: float = 0.2,
     ) -> None: ...
     def set_command_ranges(self, *, lin_vel_x: Sequence[float], lin_vel_y: Sequence[float], ang_vel_z: Sequence[float]) -> None: ...
     def set_command_run_sampling(

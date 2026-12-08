@@ -27,7 +27,15 @@ def fixed_commands(cfg):
     cfg.capture_transitions = True
     cfg.command.source = "external"
     cfg.command_curriculum = cfg.run_command_curriculum = ()
-    for key in ('rel_standing_envs','rel_heading_envs','rel_world_envs','rel_forward_envs','rel_run_envs'):
+    for key in (
+        'rel_standing_envs',
+        'rel_heading_envs',
+        'rel_world_envs',
+        'rel_forward_envs',
+        'rel_run_envs',
+        'rel_turn_in_place_envs',
+        'stand_exit_turn_in_place_prob',
+    ):
         setattr(cfg.command,key,0.)
     cfg.command.heading_command = False
     cfg.command.resampling_time_range = (1e9,1e9)

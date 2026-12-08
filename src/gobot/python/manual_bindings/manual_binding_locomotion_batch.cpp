@@ -199,8 +199,16 @@ public:
                 VectorArrayView(batch_runtime_.CommandRuntime().Commands(), {EnvDim(), 3}, owner, true);
         arrays["commands"] =
                 VectorArrayView(batch_runtime_.CommandRuntime().Commands(), {EnvDim(), 3}, owner, true);
+        arrays["target_command"] =
+                VectorArrayView(batch_runtime_.CommandRuntime().TargetCommands(), {EnvDim(), 3}, owner, false);
         arrays["command_world"] =
                 VectorArrayView(batch_runtime_.CommandRuntime().WorldCommands(), {EnvDim(), 3}, owner, false);
+        arrays["command_stop_time"] =
+                VectorArrayView(batch_runtime_.CommandRuntime().StopTime(), {EnvDim()}, owner, false);
+        arrays["command_pre_stop"] =
+                VectorArrayView(batch_runtime_.CommandRuntime().PreStopCommands(), {EnvDim(), 3}, owner, false);
+        arrays["command_pre_stop_mode"] =
+                VectorArrayView(batch_runtime_.CommandRuntime().PreStopModes(), {EnvDim()}, owner, false);
         arrays["command_heading_target"] =
                 VectorArrayView(batch_runtime_.CommandRuntime().HeadingTargets(), {EnvDim()}, owner, false);
         arrays["heading_commands"] =
@@ -222,6 +230,8 @@ public:
                 VectorArrayView(batch_runtime_.CommandRuntime().ForwardEnvironmentMask(), {EnvDim()}, owner, false);
         arrays["command_is_run_env"] =
                 VectorArrayView(batch_runtime_.CommandRuntime().RunEnvironmentMask(), {EnvDim()}, owner, false);
+        arrays["command_is_turn_in_place_env"] =
+                VectorArrayView(batch_runtime_.CommandRuntime().TurnInPlaceEnvironmentMask(), {EnvDim()}, owner, false);
         arrays["command_ranges"] =
                 VectorArrayView(batch_runtime_.CommandRuntime().Ranges(), {CommandRangeDim()}, owner, true);
         arrays["step_profile_ms"] =
@@ -409,7 +419,10 @@ public:
                           const std::array<double, 6>& mode_probabilities,
                           bool external_commands,
                           double minimum_forward_velocity,
-                          double minimum_moving_velocity) {
+                          double minimum_moving_velocity,
+                          double rel_turn_in_place_envs,
+                          double stand_exit_turn_in_place_prob,
+                          double turn_in_place_deadband) {
         LocomotionCommandConfig config;
         config.step_dt = step_dt;
         config.resampling_time = {
@@ -442,6 +455,9 @@ public:
         config.external_commands = external_commands;
         config.minimum_forward_velocity = minimum_forward_velocity;
         config.minimum_moving_velocity = minimum_moving_velocity;
+        config.turn_in_place_environment_ratio = rel_turn_in_place_envs;
+        config.stand_exit_turn_in_place_probability = stand_exit_turn_in_place_prob;
+        config.turn_in_place_deadband = turn_in_place_deadband;
         config.seed = seed;
         batch_runtime_.CommandRuntime().Configure(config);
     }
@@ -1224,7 +1240,10 @@ void RegisterManualLocomotionBatchBindings(py::module_& module, PyAppContextClas
                  py::arg("mode_probabilities") = std::array<double, 6>{},
                  py::arg("external_commands") = false,
                  py::arg("minimum_forward_velocity") = 0.3,
-                 py::arg("minimum_moving_velocity") = 0.1)
+                 py::arg("minimum_moving_velocity") = 0.1,
+                 py::arg("rel_turn_in_place_envs") = 0.0,
+                 py::arg("stand_exit_turn_in_place_prob") = 0.0,
+                 py::arg("turn_in_place_deadband") = 0.2)
             .def("set_command_ranges",
                  &PyLocomotionBatchView::SetCommandRanges,
                  py::arg("lin_vel_x_min"),
