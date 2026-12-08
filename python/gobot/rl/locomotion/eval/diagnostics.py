@@ -1,4 +1,4 @@
-"""Structured low-speed, turn-in-place, and stop-transition diagnostics."""
+"""Structured low-speed, turn-in-place, curve-turn, and stop-transition diagnostics."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ class DiagnosticScenarioSpec:
     """Single diagnostic scenario executed via the shared ``rollout`` loop."""
 
     name: str
-    kind: str  # "low_speed" | "turn_in_place" | "stop_transition"
+    kind: str  # "low_speed" | "turn_in_place" | "curve_turn" | "stop_transition"
     command: tuple[float, float, float]
     steps: int
     sequence: tuple[tuple[float, tuple[float, float, float]], ...] | None = None
@@ -33,25 +33,68 @@ class DiagnosticScenarioSpec:
     settle_yaw_tol_rad_s: float = 0.12
 
     def __post_init__(self) -> None:
-        if self.kind not in {"low_speed", "turn_in_place", "stop_transition"}:
+        if self.kind not in {"low_speed", "turn_in_place", "curve_turn", "stop_transition"}:
             raise ValueError(f"unsupported diagnostic scenario kind {self.kind!r}")
         if self.steps < 1:
             raise ValueError(f"diagnostic scenario steps must be positive, got {self.steps}")
-        if self.kind == "stop_transition" and not self.sequence:
-            raise ValueError("stop_transition scenarios require an explicit command sequence")
+        if self.kind in {"stop_transition", "curve_turn"} and not self.sequence:
+            raise ValueError(f"{self.kind} scenarios require an explicit command sequence")
+
+
+def _stand_then_command(
+    command: tuple[float, float, float],
+    stand_s: float = 1.5,
+) -> tuple[tuple[float, tuple[float, float, float]], ...]:
+    return ((0.0, (0.0, 0.0, 0.0)), (float(stand_s), command))
 
 
 DEFAULT_G1_DIAGNOSTIC_SCENARIOS: tuple[DiagnosticScenarioSpec, ...] = (
-    DiagnosticScenarioSpec("forward_0.1", "low_speed", (0.1, 0.0, 0.0), steps=500),
-    DiagnosticScenarioSpec("forward_0.2", "low_speed", (0.2, 0.0, 0.0), steps=500),
-    DiagnosticScenarioSpec("forward_0.4", "low_speed", (0.4, 0.0, 0.0), steps=500),
-    DiagnosticScenarioSpec("backward_0.1", "low_speed", (-0.1, 0.0, 0.0), steps=500),
-    DiagnosticScenarioSpec("backward_0.2", "low_speed", (-0.2, 0.0, 0.0), steps=500),
-    DiagnosticScenarioSpec("backward_0.4", "low_speed", (-0.4, 0.0, 0.0), steps=500),
-    DiagnosticScenarioSpec("yaw_pos_0.3", "turn_in_place", (0.0, 0.0, 0.3), steps=500),
-    DiagnosticScenarioSpec("yaw_neg_0.3", "turn_in_place", (0.0, 0.0, -0.3), steps=500),
-    DiagnosticScenarioSpec("yaw_pos_0.6", "turn_in_place", (0.0, 0.0, 0.6), steps=500),
-    DiagnosticScenarioSpec("yaw_neg_0.6", "turn_in_place", (0.0, 0.0, -0.6), steps=500),
+    DiagnosticScenarioSpec(
+        "forward_0.1", "low_speed", (0.1, 0.0, 0.0), steps=575, sequence=_stand_then_command((0.1, 0.0, 0.0))
+    ),
+    DiagnosticScenarioSpec(
+        "forward_0.2", "low_speed", (0.2, 0.0, 0.0), steps=575, sequence=_stand_then_command((0.2, 0.0, 0.0))
+    ),
+    DiagnosticScenarioSpec(
+        "forward_0.4", "low_speed", (0.4, 0.0, 0.0), steps=575, sequence=_stand_then_command((0.4, 0.0, 0.0))
+    ),
+    DiagnosticScenarioSpec(
+        "backward_0.1", "low_speed", (-0.1, 0.0, 0.0), steps=575, sequence=_stand_then_command((-0.1, 0.0, 0.0))
+    ),
+    DiagnosticScenarioSpec(
+        "backward_0.2", "low_speed", (-0.2, 0.0, 0.0), steps=575, sequence=_stand_then_command((-0.2, 0.0, 0.0))
+    ),
+    DiagnosticScenarioSpec(
+        "backward_0.4", "low_speed", (-0.4, 0.0, 0.0), steps=575, sequence=_stand_then_command((-0.4, 0.0, 0.0))
+    ),
+    DiagnosticScenarioSpec(
+        "yaw_pos_0.3", "turn_in_place", (0.0, 0.0, 0.3), steps=575, sequence=_stand_then_command((0.0, 0.0, 0.3))
+    ),
+    DiagnosticScenarioSpec(
+        "yaw_neg_0.3", "turn_in_place", (0.0, 0.0, -0.3), steps=575, sequence=_stand_then_command((0.0, 0.0, -0.3))
+    ),
+    DiagnosticScenarioSpec(
+        "yaw_pos_0.6", "turn_in_place", (0.0, 0.0, 0.6), steps=575, sequence=_stand_then_command((0.0, 0.0, 0.6))
+    ),
+    DiagnosticScenarioSpec(
+        "yaw_neg_0.6", "turn_in_place", (0.0, 0.0, -0.6), steps=575, sequence=_stand_then_command((0.0, 0.0, -0.6))
+    ),
+    DiagnosticScenarioSpec(
+        "curve_0.6_yaw_pos_0.4",
+        "curve_turn",
+        (0.6, 0.0, 0.4),
+        steps=575,
+        sequence=((0.0, (0.0, 0.0, 0.0)), (1.5, (0.6, 0.0, 0.0)), (4.5, (0.6, 0.0, 0.4))),
+        steady_start_s=2.0,
+    ),
+    DiagnosticScenarioSpec(
+        "curve_0.6_yaw_neg_0.4",
+        "curve_turn",
+        (0.6, 0.0, -0.4),
+        steps=575,
+        sequence=((0.0, (0.0, 0.0, 0.0)), (1.5, (0.6, 0.0, 0.0)), (4.5, (0.6, 0.0, -0.4))),
+        steady_start_s=2.0,
+    ),
     DiagnosticScenarioSpec(
         "stop_from_0.4",
         "stop_transition",
@@ -92,6 +135,111 @@ def _episode_fell_step(terminated: np.ndarray, reason: np.ndarray) -> np.ndarray
     return terminated & (reason == 1)
 
 
+def _resolve_active_onset(
+    sequence: Sequence[tuple[float, tuple[float, float, float]]] | None,
+) -> float:
+    """Return the first non-zero command timestamp when a sequence starts with a stand phase."""
+    if not sequence:
+        return 0.0
+    ordered = sorted(sequence, key=lambda item: float(item[0]))
+    if float(np.linalg.norm(np.asarray(ordered[0][1], dtype=np.float64))) >= 1e-6:
+        return 0.0
+    for begin, cmd in ordered[1:]:
+        if float(begin) > 0.0 and float(np.linalg.norm(np.asarray(cmd, dtype=np.float64))) >= 1e-6:
+            return float(begin)
+    return 0.0
+
+
+class _PreCommandSettleTracker:
+    """Audit pre-command stand velocity and yaw rate right before active command onset."""
+
+    def __init__(
+        self,
+        *,
+        onset_s: float,
+        num_envs: int,
+        lin_tol: float,
+        yaw_tol: float,
+        window_s: float = 0.3,
+    ) -> None:
+        self.onset_s = float(onset_s)
+        self.num_envs = int(num_envs)
+        self.lin_tol = float(lin_tol)
+        self.yaw_tol = float(yaw_tol)
+        self.window_start_s = max(0.0, self.onset_s - float(window_s))
+
+        self._win_lin_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._win_yaw_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._win_samples = np.zeros(self.num_envs, dtype=np.int64)
+        self._last_lin = np.full(self.num_envs, np.nan, dtype=np.float64)
+        self._last_yaw = np.full(self.num_envs, np.nan, dtype=np.float64)
+        self._has_any = np.zeros(self.num_envs, dtype=bool)
+        self._fell = np.zeros(self.num_envs, dtype=bool)
+        self._bad = np.zeros(self.num_envs, dtype=bool)
+
+    def update(
+        self,
+        *,
+        time_s: float,
+        speed: np.ndarray,
+        yaw_abs: np.ndarray,
+        active: np.ndarray,
+        step_fell: np.ndarray,
+        step_bad: np.ndarray,
+    ) -> None:
+        self._last_lin[active] = speed[active]
+        self._last_yaw[active] = yaw_abs[active]
+        self._has_any[active] = True
+        if time_s >= self.window_start_s - 1e-9:
+            self._win_lin_sum[active] += speed[active]
+            self._win_yaw_sum[active] += yaw_abs[active]
+            self._win_samples[active] += 1
+        self._fell |= active & step_fell
+        self._bad |= active & step_bad
+
+    def episode_metrics(self, idx: int) -> tuple[float | None, float | None, bool | None, bool]:
+        if self.onset_s <= 0.0:
+            return None, None, None, False
+        n = int(self._win_samples[idx])
+        if n > 0:
+            lin = float(self._win_lin_sum[idx] / n)
+            yaw = float(self._win_yaw_sum[idx] / n)
+        elif bool(self._has_any[idx]):
+            lin = float(self._last_lin[idx])
+            yaw = float(self._last_yaw[idx])
+        else:
+            lin = None
+            yaw = None
+        settled = bool(
+            (not self._bad[idx])
+            and lin is not None
+            and yaw is not None
+            and lin <= self.lin_tol
+            and yaw <= self.yaw_tol
+        )
+        return lin, yaw, settled, bool(self._fell[idx])
+
+
+class _ActiveLandingCounter:
+    """Count foot contact rising edges during the active phase of a scenario."""
+
+    def __init__(self, num_envs: int, force_threshold: float = 10.0) -> None:
+        self.num_envs = int(num_envs)
+        self.force_threshold = float(force_threshold)
+        self._prev_contact: np.ndarray | None = None
+        self.landings = np.zeros(self.num_envs, dtype=np.int64)
+
+    def update(self, physical: dict[str, np.ndarray], active: np.ndarray, *, count_now: bool) -> None:
+        foot_force = physical.get("foot_force")
+        if foot_force is None:
+            return
+        contact = np.linalg.norm(np.asarray(foot_force, dtype=np.float64), axis=-1) > self.force_threshold
+        if self._prev_contact is not None and count_now:
+            rising = contact & (~self._prev_contact)
+            self.landings[active] += rising.sum(axis=1)[active]
+        self._prev_contact = contact
+
+
 class LowSpeedDiagnosticObserver:
     """Measure startup latency and steady-state tracking error for low-speed commands."""
 
@@ -99,6 +247,9 @@ class LowSpeedDiagnosticObserver:
         self.spec = spec
         self.num_envs = int(num_envs)
         self.step_dt = float(step_dt)
+        self.cmd_onset_s = _resolve_active_onset(spec.sequence)
+        self.steady_start_abs_s = self.cmd_onset_s + float(spec.steady_start_s)
+        self.rollout_warmup_s = self.steady_start_abs_s
         cmd_xy = np.asarray(spec.command[:2], dtype=np.float64)
         self.target_speed = float(np.linalg.norm(cmd_xy))
         if self.target_speed <= 1e-6:
@@ -107,6 +258,13 @@ class LowSpeedDiagnosticObserver:
         self.perp = np.array([-self.direction[1], self.direction[0]], dtype=np.float64)
         self.startup_threshold = self.target_speed * float(spec.startup_speed_ratio)
         self.startup_hold_steps = max(1, int(math.ceil(spec.startup_hold_s / max(self.step_dt, 1e-9))))
+        self._pre_settle = _PreCommandSettleTracker(
+            onset_s=self.cmd_onset_s,
+            num_envs=self.num_envs,
+            lin_tol=spec.settle_lin_tol_m_s,
+            yaw_tol=spec.settle_yaw_tol_rad_s,
+        )
+        self._landings = _ActiveLandingCounter(self.num_envs)
 
         self._streak = np.zeros(self.num_envs, dtype=np.int64)
         self._startup_time_s = np.full(self.num_envs, np.nan, dtype=np.float64)
@@ -137,13 +295,34 @@ class LowSpeedDiagnosticObserver:
         if not active.any():
             return
         vel_xy = np.asarray(physical["base_linear_velocity_body"], dtype=np.float64)[:, :2]
+        speed = np.linalg.norm(vel_xy, axis=1)
+        yaw_abs = np.abs(np.asarray(physical["base_angular_velocity_body"], dtype=np.float64)[:, 2])
+        step_fell = _episode_fell_step(terminated, reason)
+        step_bad = _episode_failed_step(terminated, truncated, reason)
+
+        self._samples[active] += 1
+        self._fell |= active & step_fell
+        self._terminated_bad |= active & step_bad
+
+        if time_s < self.cmd_onset_s - 1e-9:
+            self._pre_settle.update(
+                time_s=time_s,
+                speed=speed,
+                yaw_abs=yaw_abs,
+                active=active,
+                step_fell=step_fell,
+                step_bad=step_bad,
+            )
+            self._landings.update(physical, active, count_now=False)
+            return
+
+        self._landings.update(physical, active, count_now=True)
         cmd_xy = np.asarray(command[:2], dtype=np.float64)
         along = vel_xy @ self.direction
         lateral = vel_xy @ self.perp
         vel_err = np.linalg.norm(vel_xy - cmd_xy[None, :], axis=1)
 
-        self._samples[active] += 1
-        # Startup detection: first time along-command speed holds >= threshold for hold_steps.
+        # Startup detection: first time along-command speed holds >= threshold for hold_steps after command onset.
         meets = active & (~self._started) & (along >= self.startup_threshold)
         breaks = active & (~self._started) & (along < self.startup_threshold)
         self._streak[meets] += 1
@@ -151,18 +330,15 @@ class LowSpeedDiagnosticObserver:
         just_started = meets & (self._streak >= self.startup_hold_steps)
         if just_started.any():
             self._started[just_started] = True
-            start_time = max(0.0, float(time_s) - (self.startup_hold_steps - 1) * self.step_dt)
+            start_time = max(0.0, float(time_s) - (self.startup_hold_steps - 1) * self.step_dt - self.cmd_onset_s)
             self._startup_time_s[just_started] = start_time
 
-        if time_s >= self.spec.steady_start_s - 1e-9:
+        if time_s >= self.steady_start_abs_s - 1e-9:
             self._steady_vel_err_sum[active] += vel_err[active]
             self._steady_along_speed_sum[active] += along[active]
             self._steady_signed_along_err_sum[active] += (along - self.target_speed)[active]
             self._steady_lat_err_sum[active] += np.abs(lateral)[active]
             self._steady_samples[active] += 1
-
-        self._fell |= active & _episode_fell_step(terminated, reason)
-        self._terminated_bad |= active & _episode_failed_step(terminated, truncated, reason)
 
     def finalize(self) -> dict[str, Any]:
         episodes: list[dict[str, Any]] = []
@@ -171,6 +347,10 @@ class LowSpeedDiagnosticObserver:
         steady_along_speeds: list[float | None] = []
         steady_signed_errors: list[float | None] = []
         steady_lat_errors: list[float | None] = []
+        pre_lin_speeds: list[float | None] = []
+        pre_yaw_rates: list[float | None] = []
+        pre_settled_flags: list[bool] = []
+        active_landings: list[float] = []
         successes: list[bool] = []
         failed_list: list[bool] = []
 
@@ -183,8 +363,10 @@ class LowSpeedDiagnosticObserver:
             steady_along = float(self._steady_along_speed_sum[idx] / n_steady) if n_steady > 0 else None
             steady_signed = float(self._steady_signed_along_err_sum[idx] / n_steady) if n_steady > 0 else None
             steady_lat = float(self._steady_lat_err_sum[idx] / n_steady) if n_steady > 0 else None
+            pre_lin, pre_yaw, pre_settled, pre_fell = self._pre_settle.episode_metrics(idx)
+            landings = int(self._landings.landings[idx])
 
-            # Failing early, never starting within observation window, or never reaching steady window counts as failed.
+            # Failing early (including during stand settle), never starting, or never reaching steady window counts as failed.
             failed = bool(self._terminated_bad[idx] or not started or n_steady == 0)
             succeeded = not failed
             startup_times.append(startup_t)
@@ -192,6 +374,11 @@ class LowSpeedDiagnosticObserver:
             steady_along_speeds.append(steady_along)
             steady_signed_errors.append(steady_signed)
             steady_lat_errors.append(steady_lat)
+            pre_lin_speeds.append(pre_lin)
+            pre_yaw_rates.append(pre_yaw)
+            if pre_settled is not None:
+                pre_settled_flags.append(pre_settled)
+            active_landings.append(float(landings))
             successes.append(succeeded)
             failed_list.append(failed)
 
@@ -199,10 +386,15 @@ class LowSpeedDiagnosticObserver:
                 {
                     "env_id": idx,
                     "duration_s": float(self._samples[idx] * self.step_dt),
+                    "pre_cmd_fell": pre_fell,
+                    "pre_cmd_settled": pre_settled,
+                    "pre_cmd_lin_speed_m_s": pre_lin,
+                    "pre_cmd_yaw_rate_abs_rad_s": pre_yaw,
                     "fell": fell,
                     "started": started,
                     "failed": failed,
                     "startup_time_s": startup_t,
+                    "active_landings": landings,
                     "steady_samples": n_steady,
                     "steady_state_vel_error_m_s": steady_vel,
                     "steady_state_along_speed_m_s": steady_along,
@@ -214,13 +406,19 @@ class LowSpeedDiagnosticObserver:
         return {
             "summary": {
                 "episodes": self.num_envs,
+                "cmd_onset_s": float(self.cmd_onset_s),
                 "target_speed_m_s": self.target_speed,
                 "startup_threshold_m_s": self.startup_threshold,
                 "steady_start_s": float(self.spec.steady_start_s),
+                "steady_start_abs_s": float(self.steady_start_abs_s),
+                "pre_cmd_settled_rate": float(np.mean(pre_settled_flags)) if pre_settled_flags else None,
+                "pre_cmd_lin_speed_m_s": _finite_stats(pre_lin_speeds),
+                "pre_cmd_yaw_rate_abs_rad_s": _finite_stats(pre_yaw_rates),
                 "started_rate": float(np.mean(self._started)),
                 "fall_rate": float(np.mean(self._fell)),
                 "failed_rate": float(np.mean(failed_list)),
                 "success_rate": float(np.mean(successes)),
+                "active_landings": _finite_stats(active_landings),
                 "startup_time_s": _finite_stats(startup_times),
                 "steady_state_vel_error_m_s": _finite_stats(steady_vel_errors),
                 "steady_state_along_speed_m_s": _finite_stats(steady_along_speeds),
@@ -238,14 +436,27 @@ class TurnInPlaceDiagnosticObserver:
         self.spec = spec
         self.num_envs = int(num_envs)
         self.step_dt = float(step_dt)
+        self.cmd_onset_s = _resolve_active_onset(spec.sequence)
+        self.steady_start_abs_s = self.cmd_onset_s + float(spec.steady_start_s)
+        self.rollout_warmup_s = self.steady_start_abs_s
         self.target_yaw_rate = float(spec.command[2])
+        self._pre_settle = _PreCommandSettleTracker(
+            onset_s=self.cmd_onset_s,
+            num_envs=self.num_envs,
+            lin_tol=spec.settle_lin_tol_m_s,
+            yaw_tol=spec.settle_yaw_tol_rad_s,
+        )
+        self._landings = _ActiveLandingCounter(self.num_envs)
 
-        self._origin_xy: np.ndarray | None = None
+        self._prev_pos_xy: np.ndarray | None = None
         self._prev_heading: np.ndarray | None = None
+        self._origin_xy = np.full((self.num_envs, 2), np.nan, dtype=np.float64)
+        self._turn_entered = np.zeros(self.num_envs, dtype=bool)
         self._net_yaw_rad = np.zeros(self.num_envs, dtype=np.float64)
         self._max_drift_m = np.zeros(self.num_envs, dtype=np.float64)
         self._signed_yaw_err_sum = np.zeros(self.num_envs, dtype=np.float64)
         self._abs_yaw_err_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._active_samples = np.zeros(self.num_envs, dtype=np.int64)
         self._samples = np.zeros(self.num_envs, dtype=np.int64)
         self._steady_signed_yaw_err_sum = np.zeros(self.num_envs, dtype=np.float64)
         self._steady_abs_yaw_err_sum = np.zeros(self.num_envs, dtype=np.float64)
@@ -255,7 +466,7 @@ class TurnInPlaceDiagnosticObserver:
         self._terminated_bad = np.zeros(self.num_envs, dtype=bool)
 
     def bind_initial_state(self, initial_state: dict[str, Any]) -> None:
-        self._origin_xy = np.asarray(array(initial_state["base_position"]), dtype=np.float64)[:, :2].copy()
+        self._prev_pos_xy = np.asarray(array(initial_state["base_position"]), dtype=np.float64)[:, :2].copy()
         self._prev_heading = heading_angle(array(initial_state["base_quaternion"])).astype(np.float64, copy=True)
 
     def __call__(
@@ -276,33 +487,60 @@ class TurnInPlaceDiagnosticObserver:
             return
         pos_xy = np.asarray(physical["base_position"], dtype=np.float64)[:, :2]
         heading = heading_angle(physical["base_quaternion"]).astype(np.float64)
-        if self._origin_xy is None:
-            self._origin_xy = pos_xy.copy()
+        vel_xy = np.asarray(physical["base_linear_velocity_body"], dtype=np.float64)[:, :2]
+        speed = np.linalg.norm(vel_xy, axis=1)
+        yaw_rate = np.asarray(physical["base_angular_velocity_body"], dtype=np.float64)[:, 2]
+        step_fell = _episode_fell_step(terminated, reason)
+        step_bad = _episode_failed_step(terminated, truncated, reason)
+
+        self._samples[active] += 1
+        self._fell |= active & step_fell
+        self._terminated_bad |= active & step_bad
+
+        if time_s < self.cmd_onset_s - 1e-9:
+            self._pre_settle.update(
+                time_s=time_s,
+                speed=speed,
+                yaw_abs=np.abs(yaw_rate),
+                active=active,
+                step_fell=step_fell,
+                step_bad=step_bad,
+            )
+            self._landings.update(physical, active, count_now=False)
+            self._prev_pos_xy = pos_xy.copy()
+            self._prev_heading = heading.copy()
+            return
+
+        self._landings.update(physical, active, count_now=True)
+        entering = active & (~self._turn_entered)
+        if entering.any():
+            origin = self._prev_pos_xy if self._prev_pos_xy is not None else pos_xy
+            self._origin_xy[entering] = origin[entering]
+            self._turn_entered[entering] = True
+
         if self._prev_heading is None:
             self._prev_heading = heading.copy()
 
         delta_heading = heading - self._prev_heading
         unwrapped = np.arctan2(np.sin(delta_heading), np.cos(delta_heading))
-        self._net_yaw_rad[active] += unwrapped[active]
-        self._prev_heading = heading
+        in_turn = active & self._turn_entered
+        self._net_yaw_rad[in_turn] += unwrapped[in_turn]
+        self._prev_heading = heading.copy()
+        self._prev_pos_xy = pos_xy.copy()
 
         drift = np.linalg.norm(pos_xy - self._origin_xy, axis=1)
-        self._max_drift_m[active] = np.maximum(self._max_drift_m[active], drift[active])
+        self._max_drift_m[in_turn] = np.maximum(self._max_drift_m[in_turn], drift[in_turn])
 
-        yaw_rate = np.asarray(physical["base_angular_velocity_body"], dtype=np.float64)[:, 2]
         yaw_diff = yaw_rate - float(command[2])
-        self._signed_yaw_err_sum[active] += yaw_diff[active]
-        self._abs_yaw_err_sum[active] += np.abs(yaw_diff)[active]
-        self._samples[active] += 1
+        self._signed_yaw_err_sum[in_turn] += yaw_diff[in_turn]
+        self._abs_yaw_err_sum[in_turn] += np.abs(yaw_diff)[in_turn]
+        self._active_samples[in_turn] += 1
 
-        if time_s >= self.spec.steady_start_s - 1e-9:
-            self._steady_signed_yaw_err_sum[active] += yaw_diff[active]
-            self._steady_abs_yaw_err_sum[active] += np.abs(yaw_diff)[active]
-            self._steady_yaw_rate_sum[active] += yaw_rate[active]
-            self._steady_samples[active] += 1
-
-        self._fell |= active & _episode_fell_step(terminated, reason)
-        self._terminated_bad |= active & _episode_failed_step(terminated, truncated, reason)
+        if time_s >= self.steady_start_abs_s - 1e-9:
+            self._steady_signed_yaw_err_sum[in_turn] += yaw_diff[in_turn]
+            self._steady_abs_yaw_err_sum[in_turn] += np.abs(yaw_diff)[in_turn]
+            self._steady_yaw_rate_sum[in_turn] += yaw_rate[in_turn]
+            self._steady_samples[in_turn] += 1
 
     def finalize(self) -> dict[str, Any]:
         episodes: list[dict[str, Any]] = []
@@ -313,21 +551,27 @@ class TurnInPlaceDiagnosticObserver:
         steady_rate: list[float | None] = []
         drifts: list[float | None] = []
         net_yaw_degs: list[float | None] = []
+        pre_lin_speeds: list[float | None] = []
+        pre_yaw_rates: list[float | None] = []
+        pre_settled_flags: list[bool] = []
+        active_landings: list[float] = []
         failed_list: list[bool] = []
 
         for idx in range(self.num_envs):
-            n = int(self._samples[idx])
+            n_active = int(self._active_samples[idx])
             n_steady = int(self._steady_samples[idx])
             fell = bool(self._fell[idx])
-            failed = bool(self._terminated_bad[idx] or n_steady == 0)
+            failed = bool(self._terminated_bad[idx] or not self._turn_entered[idx] or n_steady == 0)
+            pre_lin, pre_yaw, pre_settled, pre_fell = self._pre_settle.episode_metrics(idx)
+            landings = int(self._landings.landings[idx])
 
-            s_all = float(self._signed_yaw_err_sum[idx] / n) if n > 0 else None
-            a_all = float(self._abs_yaw_err_sum[idx] / n) if n > 0 else None
+            s_all = float(self._signed_yaw_err_sum[idx] / n_active) if n_active > 0 else None
+            a_all = float(self._abs_yaw_err_sum[idx] / n_active) if n_active > 0 else None
             s_st = float(self._steady_signed_yaw_err_sum[idx] / n_steady) if n_steady > 0 else None
             a_st = float(self._steady_abs_yaw_err_sum[idx] / n_steady) if n_steady > 0 else None
             r_st = float(self._steady_yaw_rate_sum[idx] / n_steady) if n_steady > 0 else None
-            drift = float(self._max_drift_m[idx]) if n > 0 else None
-            net_deg = float(np.rad2deg(self._net_yaw_rad[idx])) if n > 0 else None
+            drift = float(self._max_drift_m[idx]) if n_active > 0 else None
+            net_deg = float(np.rad2deg(self._net_yaw_rad[idx])) if n_active > 0 else None
 
             signed_all.append(s_all)
             abs_all.append(a_all)
@@ -336,14 +580,24 @@ class TurnInPlaceDiagnosticObserver:
             steady_rate.append(r_st)
             drifts.append(drift)
             net_yaw_degs.append(net_deg)
+            pre_lin_speeds.append(pre_lin)
+            pre_yaw_rates.append(pre_yaw)
+            if pre_settled is not None:
+                pre_settled_flags.append(pre_settled)
+            active_landings.append(float(landings))
             failed_list.append(failed)
 
             episodes.append(
                 {
                     "env_id": idx,
-                    "duration_s": float(n * self.step_dt),
+                    "duration_s": float(self._samples[idx] * self.step_dt),
+                    "pre_cmd_fell": pre_fell,
+                    "pre_cmd_settled": pre_settled,
+                    "pre_cmd_lin_speed_m_s": pre_lin,
+                    "pre_cmd_yaw_rate_abs_rad_s": pre_yaw,
                     "fell": fell,
                     "failed": failed,
+                    "active_landings": landings,
                     "signed_yaw_error_rad_s": s_all,
                     "abs_yaw_error_rad_s": a_all,
                     "steady_samples": n_steady,
@@ -358,10 +612,16 @@ class TurnInPlaceDiagnosticObserver:
         return {
             "summary": {
                 "episodes": self.num_envs,
+                "cmd_onset_s": float(self.cmd_onset_s),
                 "target_yaw_rate_rad_s": self.target_yaw_rate,
                 "steady_start_s": float(self.spec.steady_start_s),
+                "steady_start_abs_s": float(self.steady_start_abs_s),
+                "pre_cmd_settled_rate": float(np.mean(pre_settled_flags)) if pre_settled_flags else None,
+                "pre_cmd_lin_speed_m_s": _finite_stats(pre_lin_speeds),
+                "pre_cmd_yaw_rate_abs_rad_s": _finite_stats(pre_yaw_rates),
                 "fall_rate": float(np.mean(self._fell)),
                 "failed_rate": float(np.mean(failed_list)),
+                "active_landings": _finite_stats(active_landings),
                 "signed_yaw_error_rad_s": _finite_stats(signed_all),
                 "abs_yaw_error_rad_s": _finite_stats(abs_all),
                 "steady_state_signed_yaw_error_rad_s": _finite_stats(steady_signed),
@@ -369,6 +629,282 @@ class TurnInPlaceDiagnosticObserver:
                 "steady_state_yaw_rate_rad_s": _finite_stats(steady_rate),
                 "net_yaw_deg": _finite_stats(net_yaw_degs),
                 "max_translation_drift_m": _finite_stats(drifts),
+            },
+            "episodes": episodes,
+        }
+
+
+class CurveTurnDiagnosticObserver:
+    """Measure pre-turn forward speed, in-turn forward speed, and yaw tracking during walking turns."""
+
+    def __init__(self, spec: DiagnosticScenarioSpec, num_envs: int, step_dt: float) -> None:
+        self.spec = spec
+        self.num_envs = int(num_envs)
+        self.step_dt = float(step_dt)
+        (
+            self.walk_onset_s,
+            walk_cmd,
+            self.turn_onset_s,
+            turn_cmd,
+        ) = self._resolve_curve_phases(spec.sequence)
+        self.steady_start_abs_s = self.turn_onset_s + float(spec.steady_start_s)
+        self.rollout_warmup_s = self.steady_start_abs_s
+        walk_xy = np.asarray(walk_cmd[:2], dtype=np.float64)
+        self.pre_turn_target_speed = float(np.linalg.norm(walk_xy))
+        self.walk_direction = walk_xy / self.pre_turn_target_speed
+        turn_xy = np.asarray(turn_cmd[:2], dtype=np.float64)
+        self.turn_target_speed = float(np.linalg.norm(turn_xy))
+        self.turn_direction = turn_xy / self.turn_target_speed
+        self.target_yaw_rate = float(turn_cmd[2])
+        pre_turn_window_s = min(1.0, max(self.step_dt, self.turn_onset_s - self.walk_onset_s))
+        self.pre_turn_window_start_s = max(self.walk_onset_s, self.turn_onset_s - pre_turn_window_s)
+
+        self._pre_settle = _PreCommandSettleTracker(
+            onset_s=self.walk_onset_s,
+            num_envs=self.num_envs,
+            lin_tol=spec.settle_lin_tol_m_s,
+            yaw_tol=spec.settle_yaw_tol_rad_s,
+        )
+        self._landings = _ActiveLandingCounter(self.num_envs)
+
+        self._prev_heading: np.ndarray | None = None
+        self._turn_entered = np.zeros(self.num_envs, dtype=bool)
+        self._pre_turn_speed_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._pre_turn_yaw_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._pre_turn_samples = np.zeros(self.num_envs, dtype=np.int64)
+        self._in_turn_speed_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._in_turn_vel_err_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._in_turn_yaw_rate_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._in_turn_signed_yaw_err_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._in_turn_abs_yaw_err_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._in_turn_samples = np.zeros(self.num_envs, dtype=np.int64)
+        self._net_yaw_rad = np.zeros(self.num_envs, dtype=np.float64)
+        self._steady_speed_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._steady_vel_err_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._steady_yaw_rate_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._steady_signed_yaw_err_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._steady_abs_yaw_err_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._steady_samples = np.zeros(self.num_envs, dtype=np.int64)
+        self._samples = np.zeros(self.num_envs, dtype=np.int64)
+        self._pre_turn_fell = np.zeros(self.num_envs, dtype=bool)
+        self._in_turn_fell = np.zeros(self.num_envs, dtype=bool)
+        self._fell = np.zeros(self.num_envs, dtype=bool)
+        self._terminated_bad = np.zeros(self.num_envs, dtype=bool)
+
+    @staticmethod
+    def _resolve_curve_phases(
+        sequence: Sequence[tuple[float, tuple[float, float, float]]] | None,
+    ) -> tuple[float, tuple[float, float, float], float, tuple[float, float, float]]:
+        if not sequence:
+            raise ValueError("curve_turn observer requires a command sequence")
+        ordered = sorted(sequence, key=lambda item: float(item[0]))
+        walk_onset: float | None = None
+        walk_cmd: tuple[float, float, float] | None = None
+        for begin, cmd in ordered:
+            lin = float(np.linalg.norm(np.asarray(cmd[:2], dtype=np.float64)))
+            yaw = abs(float(cmd[2]))
+            if walk_onset is None:
+                if lin >= 1e-6 and yaw < 1e-6:
+                    walk_onset = float(begin)
+                    walk_cmd = cmd
+            elif float(begin) > walk_onset and lin >= 1e-6 and yaw >= 1e-6:
+                assert walk_cmd is not None
+                return walk_onset, walk_cmd, float(begin), cmd
+        raise ValueError("curve_turn sequence must include a straight-walk segment followed by a combined linear+yaw segment")
+
+    def bind_initial_state(self, initial_state: dict[str, Any]) -> None:
+        self._prev_heading = heading_angle(array(initial_state["base_quaternion"])).astype(np.float64, copy=True)
+
+    def __call__(
+        self,
+        *,
+        step: int,
+        time_s: float,
+        command: np.ndarray,
+        physical: dict[str, np.ndarray],
+        alive: np.ndarray,
+        terminated: np.ndarray,
+        truncated: np.ndarray,
+        reason: np.ndarray,
+    ) -> None:
+        del step
+        active = np.asarray(alive, dtype=bool)
+        if not active.any():
+            return
+        vel_xy = np.asarray(physical["base_linear_velocity_body"], dtype=np.float64)[:, :2]
+        speed = np.linalg.norm(vel_xy, axis=1)
+        yaw_rate = np.asarray(physical["base_angular_velocity_body"], dtype=np.float64)[:, 2]
+        heading = heading_angle(physical["base_quaternion"]).astype(np.float64)
+        step_fell = _episode_fell_step(terminated, reason)
+        step_bad = _episode_failed_step(terminated, truncated, reason)
+
+        self._samples[active] += 1
+        self._fell |= active & step_fell
+        self._terminated_bad |= active & step_bad
+
+        if time_s < self.walk_onset_s - 1e-9:
+            self._pre_settle.update(
+                time_s=time_s,
+                speed=speed,
+                yaw_abs=np.abs(yaw_rate),
+                active=active,
+                step_fell=step_fell,
+                step_bad=step_bad,
+            )
+            self._pre_turn_fell |= active & step_fell
+            self._landings.update(physical, active, count_now=False)
+            self._prev_heading = heading.copy()
+            return
+
+        if time_s < self.turn_onset_s - 1e-9:
+            self._pre_turn_fell |= active & step_fell
+            self._landings.update(physical, active, count_now=False)
+            if time_s >= self.pre_turn_window_start_s - 1e-9:
+                along_walk = vel_xy @ self.walk_direction
+                self._pre_turn_speed_sum[active] += along_walk[active]
+                self._pre_turn_yaw_sum[active] += yaw_rate[active]
+                self._pre_turn_samples[active] += 1
+            self._prev_heading = heading.copy()
+            return
+
+        self._landings.update(physical, active, count_now=True)
+        entering = active & (~self._turn_entered)
+        if entering.any():
+            self._turn_entered[entering] = True
+
+        if self._prev_heading is None:
+            self._prev_heading = heading.copy()
+
+        in_turn = active & self._turn_entered
+        self._in_turn_fell |= in_turn & step_fell
+        delta_heading = heading - self._prev_heading
+        unwrapped = np.arctan2(np.sin(delta_heading), np.cos(delta_heading))
+        self._net_yaw_rad[in_turn] += unwrapped[in_turn]
+        self._prev_heading = heading.copy()
+
+        cmd_xy = np.asarray(command[:2], dtype=np.float64)
+        along_turn = vel_xy @ self.turn_direction
+        vel_err = np.linalg.norm(vel_xy - cmd_xy[None, :], axis=1)
+        yaw_diff = yaw_rate - float(command[2])
+
+        self._in_turn_speed_sum[in_turn] += along_turn[in_turn]
+        self._in_turn_vel_err_sum[in_turn] += vel_err[in_turn]
+        self._in_turn_yaw_rate_sum[in_turn] += yaw_rate[in_turn]
+        self._in_turn_signed_yaw_err_sum[in_turn] += yaw_diff[in_turn]
+        self._in_turn_abs_yaw_err_sum[in_turn] += np.abs(yaw_diff)[in_turn]
+        self._in_turn_samples[in_turn] += 1
+
+        if time_s >= self.steady_start_abs_s - 1e-9:
+            self._steady_speed_sum[in_turn] += along_turn[in_turn]
+            self._steady_vel_err_sum[in_turn] += vel_err[in_turn]
+            self._steady_yaw_rate_sum[in_turn] += yaw_rate[in_turn]
+            self._steady_signed_yaw_err_sum[in_turn] += yaw_diff[in_turn]
+            self._steady_abs_yaw_err_sum[in_turn] += np.abs(yaw_diff)[in_turn]
+            self._steady_samples[in_turn] += 1
+
+    def finalize(self) -> dict[str, Any]:
+        episodes: list[dict[str, Any]] = []
+        pre_walk_lins: list[float | None] = []
+        pre_walk_yaws: list[float | None] = []
+        pre_walk_settled_flags: list[bool] = []
+        pre_turn_speeds: list[float | None] = []
+        pre_turn_yaws: list[float | None] = []
+        steady_speeds: list[float | None] = []
+        steady_speed_drops: list[float | None] = []
+        steady_vel_errs: list[float | None] = []
+        steady_yaw_rates: list[float | None] = []
+        steady_signed_yaws: list[float | None] = []
+        steady_abs_yaws: list[float | None] = []
+        net_yaw_degs: list[float | None] = []
+        active_landings: list[float] = []
+        failed_list: list[bool] = []
+
+        for idx in range(self.num_envs):
+            n_pre = int(self._pre_turn_samples[idx])
+            n_in = int(self._in_turn_samples[idx])
+            n_st = int(self._steady_samples[idx])
+            pre_lin, pre_yaw, pre_settled, pre_walk_fell = self._pre_settle.episode_metrics(idx)
+            pre_turn_v = float(self._pre_turn_speed_sum[idx] / n_pre) if n_pre > 0 else None
+            pre_turn_w = float(self._pre_turn_yaw_sum[idx] / n_pre) if n_pre > 0 else None
+            st_v = float(self._steady_speed_sum[idx] / n_st) if n_st > 0 else None
+            st_drop = (pre_turn_v - st_v) if (pre_turn_v is not None and st_v is not None) else None
+            st_verr = float(self._steady_vel_err_sum[idx] / n_st) if n_st > 0 else None
+            st_w = float(self._steady_yaw_rate_sum[idx] / n_st) if n_st > 0 else None
+            st_sw = float(self._steady_signed_yaw_err_sum[idx] / n_st) if n_st > 0 else None
+            st_aw = float(self._steady_abs_yaw_err_sum[idx] / n_st) if n_st > 0 else None
+            net_deg = float(np.rad2deg(self._net_yaw_rad[idx])) if n_in > 0 else None
+            landings = int(self._landings.landings[idx])
+            fell = bool(self._fell[idx])
+            failed = bool(self._terminated_bad[idx] or not self._turn_entered[idx] or n_st == 0)
+
+            pre_walk_lins.append(pre_lin)
+            pre_walk_yaws.append(pre_yaw)
+            if pre_settled is not None:
+                pre_walk_settled_flags.append(pre_settled)
+            pre_turn_speeds.append(pre_turn_v)
+            pre_turn_yaws.append(pre_turn_w)
+            steady_speeds.append(st_v)
+            steady_speed_drops.append(st_drop)
+            steady_vel_errs.append(st_verr)
+            steady_yaw_rates.append(st_w)
+            steady_signed_yaws.append(st_sw)
+            steady_abs_yaws.append(st_aw)
+            net_yaw_degs.append(net_deg)
+            active_landings.append(float(landings))
+            failed_list.append(failed)
+
+            episodes.append(
+                {
+                    "env_id": idx,
+                    "duration_s": float(self._samples[idx] * self.step_dt),
+                    "pre_walk_fell": pre_walk_fell,
+                    "pre_walk_settled": pre_settled,
+                    "pre_walk_lin_speed_m_s": pre_lin,
+                    "pre_walk_yaw_rate_abs_rad_s": pre_yaw,
+                    "pre_turn_fell": bool(self._pre_turn_fell[idx]),
+                    "in_turn_fell": bool(self._in_turn_fell[idx]),
+                    "fell": fell,
+                    "failed": failed,
+                    "pre_turn_forward_speed_m_s": pre_turn_v,
+                    "pre_turn_yaw_rate_rad_s": pre_turn_w,
+                    "active_landings": landings,
+                    "steady_samples": n_st,
+                    "steady_state_forward_speed_m_s": st_v,
+                    "steady_state_forward_speed_drop_m_s": st_drop,
+                    "steady_state_vel_error_m_s": st_verr,
+                    "steady_state_yaw_rate_rad_s": st_w,
+                    "steady_state_signed_yaw_error_rad_s": st_sw,
+                    "steady_state_abs_yaw_error_rad_s": st_aw,
+                    "net_yaw_deg": net_deg,
+                }
+            )
+
+        return {
+            "summary": {
+                "episodes": self.num_envs,
+                "walk_onset_s": float(self.walk_onset_s),
+                "turn_onset_s": float(self.turn_onset_s),
+                "target_forward_speed_m_s": float(self.turn_target_speed),
+                "target_yaw_rate_rad_s": float(self.target_yaw_rate),
+                "steady_start_s": float(self.spec.steady_start_s),
+                "steady_start_abs_s": float(self.steady_start_abs_s),
+                "pre_walk_settled_rate": float(np.mean(pre_walk_settled_flags)) if pre_walk_settled_flags else None,
+                "pre_walk_lin_speed_m_s": _finite_stats(pre_walk_lins),
+                "pre_walk_yaw_rate_abs_rad_s": _finite_stats(pre_walk_yaws),
+                "pre_turn_fall_rate": float(np.mean(self._pre_turn_fell)),
+                "in_turn_fall_rate": float(np.mean(self._in_turn_fell)),
+                "fall_rate": float(np.mean(self._fell)),
+                "failed_rate": float(np.mean(failed_list)),
+                "pre_turn_forward_speed_m_s": _finite_stats(pre_turn_speeds),
+                "pre_turn_yaw_rate_rad_s": _finite_stats(pre_turn_yaws),
+                "active_landings": _finite_stats(active_landings),
+                "steady_state_forward_speed_m_s": _finite_stats(steady_speeds),
+                "steady_state_forward_speed_drop_m_s": _finite_stats(steady_speed_drops),
+                "steady_state_vel_error_m_s": _finite_stats(steady_vel_errs),
+                "steady_state_yaw_rate_rad_s": _finite_stats(steady_yaw_rates),
+                "steady_state_signed_yaw_error_rad_s": _finite_stats(steady_signed_yaws),
+                "steady_state_abs_yaw_error_rad_s": _finite_stats(steady_abs_yaws),
+                "net_yaw_deg": _finite_stats(net_yaw_degs),
             },
             "episodes": episodes,
         }
@@ -569,6 +1105,8 @@ def make_diagnostic_observer(spec: DiagnosticScenarioSpec, num_envs: int, step_d
         return LowSpeedDiagnosticObserver(spec, num_envs, step_dt)
     if spec.kind == "turn_in_place":
         return TurnInPlaceDiagnosticObserver(spec, num_envs, step_dt)
+    if spec.kind == "curve_turn":
+        return CurveTurnDiagnosticObserver(spec, num_envs, step_dt)
     if spec.kind == "stop_transition":
         return StopTransitionDiagnosticObserver(spec, num_envs, step_dt)
     raise ValueError(f"unsupported diagnostic kind {spec.kind!r}")
@@ -685,7 +1223,7 @@ def run_diagnostic_scenario(
             route=False,
             seed=seed,
             sequence=seq,
-            warmup_s=spec.steady_start_s,
+            warmup_s=float(getattr(observer, "rollout_warmup_s", spec.steady_start_s)),
             step_observer=observer,
         )
     finally:
