@@ -332,11 +332,12 @@ def main() -> int:
                 match = INCLUDE_RE.match(line)
                 if match and (
                     match.group(1).startswith("luisa/")
+                    or match.group(1).startswith("uipc/")
                     or match.group(1) in {"cuda.h", "cudaGL.h"}
                 ):
                     violations.append(
                         f"{path.relative_to(ROOT)}:{line_number}: core engine includes optional "
-                        f"Luisa/CUDA implementation header {match.group(1)!r}"
+                        f"Luisa/libuipc/CUDA implementation header {match.group(1)!r}"
                     )
 
     cmake_text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
@@ -362,6 +363,29 @@ def main() -> int:
         violations.append("CMakeLists.txt: optional Luisa renderer subdirectory is missing")
     if "add_library(gobot_luisa_renderer MODULE" not in luisa_cmake_text:
         violations.append("CMakeLists.txt: Luisa renderer is not isolated as a loadable module")
+    libuipc_cmake = ROOT / "modules/libuipc_solver/CMakeLists.txt"
+    if libuipc_cmake.is_file():
+        libuipc_cmake_text = libuipc_cmake.read_text(encoding="utf-8")
+        if "add_library(gobot_libuipc_solver MODULE" not in libuipc_cmake_text:
+            violations.append(
+                "modules/libuipc_solver/CMakeLists.txt: libuipc solver is not isolated as a loadable module"
+            )
+        props_match = re.search(
+            r"set_target_properties\s*\(\s*gobot_libuipc_solver\b[^)]*PROPERTIES\b([^)]*)\)",
+            libuipc_cmake_text,
+            re.DOTALL,
+        )
+        props_body = props_match.group(1) if props_match else ""
+        if (
+            not re.search(r"\bCXX_VISIBILITY_PRESET\s+hidden\b", props_body)
+            or not re.search(
+                r"\bVISIBILITY_INLINES_HIDDEN\s+(?:YES|ON|TRUE)\b", props_body
+            )
+        ):
+            violations.append(
+                "modules/libuipc_solver/CMakeLists.txt: gobot_libuipc_solver must set "
+                "CXX_VISIBILITY_PRESET hidden and VISIBILITY_INLINES_HIDDEN YES"
+            )
     if "3rdparty/luisa_compute/src/py" in cmake_text:
         violations.append(
             "CMakeLists.txt: core Python bindings borrow an optional Luisa private include path"
