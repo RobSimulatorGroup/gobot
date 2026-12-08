@@ -94,11 +94,25 @@ class _ScriptedDiagnosticEnv:
 def test_default_g1_diagnostic_scenarios_cover_required_matrix():
     by_name = {spec.name: spec for spec in DEFAULT_G1_DIAGNOSTIC_SCENARIOS}
     for speed in ("0.1", "0.2", "0.4"):
-        assert f"forward_{speed}" in by_name
-        assert f"backward_{speed}" in by_name
+        for prefix in ("forward", "backward"):
+            spec = by_name[f"{prefix}_{speed}"]
+            assert spec.sequence is not None
+            assert spec.sequence[0] == (0.0, (0.0, 0.0, 0.0))
+            assert spec.sequence[1][0] == pytest.approx(1.5)
     for rate in ("0.3", "0.6"):
-        assert f"yaw_pos_{rate}" in by_name
-        assert f"yaw_neg_{rate}" in by_name
+        for prefix in ("yaw_pos", "yaw_neg"):
+            spec = by_name[f"{prefix}_{rate}"]
+            assert spec.sequence is not None
+            assert spec.sequence[0] == (0.0, (0.0, 0.0, 0.0))
+            assert spec.sequence[1][0] == pytest.approx(1.5)
+    for name, expected_wz in (("curve_0.6_yaw_pos_0.4", 0.4), ("curve_0.6_yaw_neg_0.4", -0.4)):
+        spec = by_name[name]
+        assert spec.kind == "curve_turn"
+        assert spec.sequence == (
+            (0.0, (0.0, 0.0, 0.0)),
+            (1.5, (0.6, 0.0, 0.0)),
+            (4.5, (0.6, 0.0, expected_wz)),
+        )
     assert "stop_from_0.4" in by_name
     assert "stop_from_0.8" in by_name
 
@@ -166,6 +180,148 @@ def test_low_speed_diagnostics_separates_startup_steady_and_failures():
     assert summary["failed_rate"] == pytest.approx(0.5)
     assert summary["success_rate"] == pytest.approx(0.5)
     assert summary["startup_time_s"]["mean"] == pytest.approx(0.95, abs=1e-6)
+
+
+def test_low_speed_stand_settle_ignores_drop_in_sway_and_counts_settle_falls():
+    # dt = 0.1s, stand settle 0.0..1.0s (steps 0..9), forward 0.2 m/s from t=1.0s (step 10..49).
+    # env 0: wobbles at vx=0.18 during t=0.0..0.4s (must NOT trigger startup!), settles to 0.02 at t=0.5..0.9s,
+    #        then accelerates to 0.20 starting at t=1.4s -> startup_time_s = 0.4s relative to onset.
+    # env 1: falls during stand settle at t=0.5s (step 5) -> pre_cmd_fell=True, fell=True, failed=True.
+    def step_fn(step, _cmd):
+        t = step * 0.1
+        if step <= 4:
+            vx0 = 0.18  # Drop-in wobble during stand settle.
+        elif step < 10:
+            vx0 = 0.02  # Settled before command onset.
+        elif step < 14:
+            vx0 = 0.03
+        else:
+            vx0 = 0.20
+        vel_xy = np.array([[vx0, 0.0], [0.02, 0.0]], dtype=np.float32)
+        pos_xy = vel_xy * t
+        wz = np.array([0.01 if step < 10 else 0.0, 0.01], dtype=np.float32)
+        term = np.array([False, step == 5])
+        trunc = np.zeros(2, dtype=bool)
+        reason = np.array([0, 1 if step == 5 else 0])
+        return pos_xy, np.zeros(2), vel_xy, wz, term, trunc, reason
+
+    env = _ScriptedDiagnosticEnv(num_envs=2, step_dt=0.1, init_pos_xy=np.zeros((2, 2)), step_fn=step_fn)
+    spec = DiagnosticScenarioSpec(
+        "forward_0.2_settled",
+        "low_speed",
+        (0.2, 0.0, 0.0),
+        steps=50,
+        sequence=((0.0, (0.0, 0.0, 0.0)), (1.0, (0.2, 0.0, 0.0))),
+        steady_start_s=2.0,
+        startup_hold_s=0.3,
+    )
+    result = run_diagnostic_scenario(env, lambda obs: np.zeros((2, 1)), spec, seed=1)
+    eps = result["episodes"]
+    summary = result["summary"]
+
+    assert summary["cmd_onset_s"] == pytest.approx(1.0)
+    assert eps[0]["pre_cmd_settled"] is True
+    assert eps[0]["pre_cmd_lin_speed_m_s"] == pytest.approx(0.02, abs=1e-5)
+    assert eps[0]["pre_cmd_yaw_rate_abs_rad_s"] == pytest.approx(0.01, abs=1e-5)
+    assert eps[0]["started"] is True
+    assert eps[0]["startup_time_s"] == pytest.approx(0.4, abs=1e-6)
+    assert eps[0]["failed"] is False
+
+    assert eps[1]["pre_cmd_fell"] is True
+    assert eps[1]["pre_cmd_settled"] is False
+    assert eps[1]["fell"] is True
+    assert eps[1]["failed"] is True
+    assert summary["pre_cmd_settled_rate"] == pytest.approx(0.5)
+
+
+def test_turn_in_place_stand_settle_locks_origin_and_heading_at_command_onset():
+    # dt = 0.1s, stand settle 0.0..1.0s (steps 0..9), turn +0.5 rad/s from t=1.0s (steps 10..39).
+    # During settle, env drifts to x=0.40m and yaws +0.2 rad; after onset, stays at x=0.45m (drift 0.05m)
+    # and turns at +0.5 rad/s for 3.0s (+1.5 rad ~= 85.94 deg).
+    def step_fn(step, _cmd):
+        if step < 10:
+            pos_xy = np.array([[0.40, 0.0]], dtype=np.float32)
+            yaw = np.array([0.2], dtype=np.float32)
+            vel_xy = np.array([[0.01, 0.0]], dtype=np.float32)
+            wz = np.array([0.02], dtype=np.float32)
+        else:
+            pos_xy = np.array([[0.45, 0.0]], dtype=np.float32)
+            yaw = np.array([0.2 + 0.5 * (step - 9) * 0.1], dtype=np.float32)
+            vel_xy = np.zeros((1, 2), dtype=np.float32)
+            wz = np.array([0.5], dtype=np.float32)
+        return pos_xy, yaw, vel_xy, wz, np.zeros(1, bool), np.zeros(1, bool), np.zeros(1, int)
+
+    env = _ScriptedDiagnosticEnv(num_envs=1, step_dt=0.1, init_pos_xy=np.zeros((1, 2)), step_fn=step_fn)
+    spec = DiagnosticScenarioSpec(
+        "yaw_settled",
+        "turn_in_place",
+        (0.0, 0.0, 0.5),
+        steps=40,
+        sequence=((0.0, (0.0, 0.0, 0.0)), (1.0, (0.0, 0.0, 0.5))),
+        steady_start_s=1.0,
+    )
+    result = run_diagnostic_scenario(env, lambda obs: np.zeros((1, 1)), spec, seed=1)
+    ep = result["episodes"][0]
+    assert ep["pre_cmd_settled"] is True
+    assert ep["pre_cmd_lin_speed_m_s"] == pytest.approx(0.01, abs=1e-5)
+    assert ep["pre_cmd_yaw_rate_abs_rad_s"] == pytest.approx(0.02, abs=1e-5)
+    assert ep["max_translation_drift_m"] == pytest.approx(0.05, abs=1e-5)
+    assert ep["net_yaw_deg"] == pytest.approx(np.rad2deg(1.5), abs=1e-3)
+    assert ep["steady_state_signed_yaw_error_rad_s"] == pytest.approx(0.0, abs=1e-5)
+
+
+def test_curve_turn_diagnostics_reports_pre_turn_speed_in_turn_speed_and_yaw():
+    # dt = 0.1s, 60 steps (6.0s):
+    #   0.0..1.0s stand -> 1.0..3.0s straight 0.6 m/s -> 3.0..6.0s curve (0.6, 0.0, 0.4), steady_start_s=1.0 (t>=4.0).
+    # env 0: pre-turn vx=0.58, during turn slows to vx=0.48 (drop=0.10), wz=0.32 (signed err -0.08).
+    # env 1: falls during straight walk at step 15 -> pre_turn_fell=True, failed=True.
+    def step_fn(step, _cmd):
+        if step < 10:
+            vx0, wz0 = 0.01, 0.01
+            yaw0 = 0.0
+        elif step < 30:
+            vx0, wz0 = 0.58, 0.0
+            yaw0 = 0.0
+        else:
+            vx0, wz0 = 0.48, 0.32
+            yaw0 = 0.32 * (step - 29) * 0.1
+        vel_xy = np.array([[vx0, 0.0], [0.55, 0.0]], dtype=np.float32)
+        pos_xy = np.zeros((2, 2), dtype=np.float32)
+        yaw = np.array([yaw0, 0.0], dtype=np.float32)
+        wz = np.array([wz0, 0.0], dtype=np.float32)
+        term = np.array([False, step == 15])
+        trunc = np.zeros(2, dtype=bool)
+        reason = np.array([0, 1 if step == 15 else 0])
+        return pos_xy, yaw, vel_xy, wz, term, trunc, reason
+
+    env = _ScriptedDiagnosticEnv(num_envs=2, step_dt=0.1, init_pos_xy=np.zeros((2, 2)), step_fn=step_fn)
+    spec = DiagnosticScenarioSpec(
+        "curve_0.6_yaw_pos_0.4",
+        "curve_turn",
+        (0.6, 0.0, 0.4),
+        steps=60,
+        sequence=((0.0, (0.0, 0.0, 0.0)), (1.0, (0.6, 0.0, 0.0)), (3.0, (0.6, 0.0, 0.4))),
+        steady_start_s=1.0,
+    )
+    result = run_diagnostic_scenario(env, lambda obs: np.zeros((2, 1)), spec, seed=1)
+    eps = result["episodes"]
+    summary = result["summary"]
+
+    assert eps[0]["pre_walk_settled"] is True
+    assert eps[0]["pre_turn_forward_speed_m_s"] == pytest.approx(0.58, abs=1e-5)
+    assert eps[0]["steady_state_forward_speed_m_s"] == pytest.approx(0.48, abs=1e-5)
+    assert eps[0]["steady_state_forward_speed_drop_m_s"] == pytest.approx(0.10, abs=1e-5)
+    assert eps[0]["steady_state_yaw_rate_rad_s"] == pytest.approx(0.32, abs=1e-5)
+    assert eps[0]["steady_state_signed_yaw_error_rad_s"] == pytest.approx(-0.08, abs=1e-5)
+    assert eps[0]["net_yaw_deg"] == pytest.approx(np.rad2deg(0.32 * 3.0), abs=1e-3)
+    assert eps[0]["failed"] is False
+
+    assert eps[1]["pre_turn_fell"] is True
+    assert eps[1]["in_turn_fell"] is False
+    assert eps[1]["failed"] is True
+    assert summary["pre_turn_fall_rate"] == pytest.approx(0.5)
+    assert summary["in_turn_fall_rate"] == pytest.approx(0.0)
+    assert summary["failed_rate"] == pytest.approx(0.5)
 
 
 @pytest.mark.parametrize("target_wz,actual_wz,expected_signed_err", [
