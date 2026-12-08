@@ -748,9 +748,13 @@ def test_training_artifacts_checkout_source_paths(tmp_path):
 
     for rel_path in expected_manual_binding_paths:
         assert rel_path in names
+    optional_untracked_paths = frozenset({"uv.lock"})
     for rel_path in checkout_artifacts._CHECKOUT_SOURCE_PATHS:
-        assert (repo_root / rel_path).is_file()
-        assert rel_path in names
+        if rel_path in optional_untracked_paths:
+            assert (rel_path in names) == (repo_root / rel_path).is_file()
+        else:
+            assert (repo_root / rel_path).is_file()
+            assert rel_path in names
 
 
 def test_training_cpu_logger_bookkeeping():
