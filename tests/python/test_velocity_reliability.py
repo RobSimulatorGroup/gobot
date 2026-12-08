@@ -274,3 +274,91 @@ def test_non_amp_resume_accepts_legacy_signatures_and_rejects_behavior_changes(t
         with pytest.raises(ValueError, match='resume configuration signature changed'):
             run(base_exp, tmp_path / f'reject_reward_{tag}', task_cfg=changed_task, agent_cfg=base_agent,
                 backend='mujoco-cpu', device='cpu', resume=legacy_ckpt, no_eval=True)
+
+
+def test_frozen_910f09b_signatures_and_checkpoint_resume(tmp_path):
+    """Independent commit-910f09b signature fixture must keep old Go1/G1 recipes resumable."""
+    from dataclasses import asdict, replace
+    import json
+    from pathlib import Path
+    from gobot.rl.locomotion.training import (
+        _NON_AMP_UNUSED_EXPERIMENT_FIELDS,
+        _matches_resume_signature,
+        _training_signature_hash,
+        agent_config,
+        run,
+    )
+
+    fixture_path = Path(__file__).parent / 'fixtures' / 'locomotion_signatures_910f09b.json'
+    fixture = json.loads(fixture_path.read_text(encoding='utf-8'))
+    assert fixture['commit'] == '910f09b'
+    signatures = fixture['signatures']
+
+    for key, entry in signatures.items():
+        assert _training_signature_hash(entry['signature_data']) == entry['signature'], key
+
+    # Verify Warp signature compatibility without requiring CUDA in CPU CTest.
+    for robot in ('go1', 'g1'):
+        entry = signatures[f'{robot}_flat_mujoco-warp']
+        exp = Experiment(robot=robot, recipe='baseline', stage='flat',
+                         iterations=1, num_envs=2, hours=.1, save_interval=1)
+        cfg = task_config(exp)
+        agent = agent_config(exp, experiment_name=cfg.name)
+        agent['num_steps_per_env'] = 4
+        task_identity = asdict(cfg)
+        task_identity.pop('project_path', None)
+        semantic = exp.metadata()
+        for name in ('num_envs', 'iterations', 'hours', 'budget_hours', 'save_interval',
+                     'eval_interval', 'eval_envs', 'eval_steps', 'eval_seed',
+                     *_NON_AMP_UNUSED_EXPERIMENT_FIELDS):
+            semantic.pop(name, None)
+        live_data = {
+            'experiment': semantic, 'task': task_identity,
+            'backend': 'mujoco-warp', 'agent': agent, 'contact_timing': 'physics_dt',
+            'transition_observation_noise': False, 'sampling': 'shared_torch_generator',
+            'state_timing': 'mjlab_pre_forward_rewards', 'reward_numerics': 'weighted_nonfinite_to_zero',
+            'timeout_bootstrap': 'rollout_value', 'reset_actuator_targets': 'zero',
+            'terrain_sha256': None,
+        }
+        live_sig = _training_signature_hash(live_data)
+        saved_info = {'training_signature': entry['signature'], 'experiment': entry['signature_data']['experiment']}
+        assert _matches_resume_signature(saved_info, live_sig, live_data, use_amp=False, exp=exp), robot
+
+    # Verify end-to-end resume of a checkpoint stamped with the hardcoded 910f09b signature.
+    for robot in ('go1', 'g1'):
+        entry = signatures[f'{robot}_flat_mujoco-cpu']
+        exp = Experiment(robot=robot, recipe='baseline', stage='flat',
+                         iterations=1, num_envs=2, hours=.1, save_interval=1)
+        cfg = task_config(exp)
+        agent = agent_config(exp, experiment_name=cfg.name)
+        agent['num_steps_per_env'] = 4
+
+        initial_dir = tmp_path / f'{robot}_initial'
+        run(exp, initial_dir, task_cfg=cfg, agent_cfg=agent,
+            backend='mujoco-cpu', device='cpu', no_eval=True)
+        original = torch.load(initial_dir / 'model_final.pt', map_location='cpu', weights_only=False)
+
+        frozen_payload = deepcopy(original)
+        frozen_payload['infos']['training_signature'] = entry['signature']
+        frozen_payload['infos']['experiment'] = deepcopy(entry['signature_data']['experiment'])
+        frozen_ckpt = tmp_path / f'{robot}_910f09b.pt'
+        torch.save(frozen_payload, frozen_ckpt)
+
+        resumed_dir = tmp_path / f'{robot}_resumed'
+        run(exp, resumed_dir, task_cfg=cfg, agent_cfg=agent,
+            backend='mujoco-cpu', device='cpu', resume=frozen_ckpt, no_eval=True)
+        restored = torch.load(resumed_dir / 'model_final.pt', map_location='cpu', weights_only=False)
+        assert restored['iter'] == original['iter'] + 1
+
+        changed_exp = replace(exp, learning_rate=2.e-4)
+        changed_agent = deepcopy(agent)
+        changed_agent['algorithm']['learning_rate'] = 2.e-4
+        with pytest.raises(ValueError, match='resume configuration signature changed'):
+            run(changed_exp, tmp_path / f'{robot}_reject_lr', task_cfg=cfg, agent_cfg=changed_agent,
+                backend='mujoco-cpu', device='cpu', resume=frozen_ckpt, no_eval=True)
+
+        changed_task = deepcopy(cfg)
+        changed_task.rewards.foot_slip = cfg.rewards.foot_slip - 0.25
+        with pytest.raises(ValueError, match='resume configuration signature changed'):
+            run(exp, tmp_path / f'{robot}_reject_reward', task_cfg=changed_task, agent_cfg=agent,
+                backend='mujoco-cpu', device='cpu', resume=frozen_ckpt, no_eval=True)

@@ -140,6 +140,11 @@ restore exact per-environment curriculum assignments when the batch size is
 unchanged, or a documented aggregate distribution when it changes, but it must
 not silently claim an exact resume after discarding curriculum state.
 
+Inside `gobot.rl.locomotion`, shared backend-agnostic modules (`terrain_grid.py`,
+`curriculum.py`, `training_state.py`) own terrain grid geometry, curriculum rules,
+and environment training-state validation, while `cpu_env.py` and `warp_env.py`
+own their backend-specific NumPy/Torch buffers, tensor execution, and RNG streams.
+
 ## Runtime Scenes
 
 An edited scene and a runtime scene are different owners. Play Mode packs the
