@@ -1779,7 +1779,7 @@ class WarpVelocityEnv:
         ) - 1.0
         swing_height = (swing_error.square() * first_contact.float()).sum(dim=1) * active
         if getattr(self, "collect_training_stats", False):
-            from .training_log import step_statistics
+            from .ops.training_log import step_statistics
             self._training_step_metrics = step_statistics(
                 torch, momentum=self._arrays["sensordata"][:, self._sensor_slices[2]],
                 foot_velocity=foot_velocity, contact=foot_found, first_contact=first_contact,

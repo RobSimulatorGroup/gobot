@@ -93,12 +93,12 @@ the training loop does not need a new robot branch.
 ## Evaluate, export and play
 
 ```bash
-uv run python -m gobot.rl.locomotion.assessment \
+uv run python -m gobot.rl.locomotion.eval.assessment \
   --checkpoint logs/g1_velocity/model_final.pt --output logs/g1_velocity/validation.json
-uv run python -m gobot.rl.locomotion.record \
+uv run python -m gobot.rl.locomotion.eval.record \
   --checkpoint logs/g1_velocity/model_final.pt --continuous --seconds 20 \
   --output logs/g1_velocity/walk.mp4
-uv run python -m gobot.rl.locomotion.verify_export \
+uv run python -m gobot.rl.locomotion.eval.verify_export \
   --checkpoint logs/g1_velocity/model_final.pt --output logs/g1_velocity/candidate.onnx
 GOBOT_G1_POLICY="$PWD/logs/g1_velocity/candidate.onnx" \
   uv run gobot_editor --path examples/g1_velocity

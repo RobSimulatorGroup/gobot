@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-from gobot.rl.supermimic.rotation_primitives import (
+from gobot.rl.common.rotation_primitives import (
     quat_apply,
     quat_box_minus,
     quat_inv,

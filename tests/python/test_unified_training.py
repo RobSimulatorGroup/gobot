@@ -72,7 +72,7 @@ def test_builtin_defaults_use_existing_training_and_evaluator(monkeypatch, tmp_p
     assert captured["task_cfg"].robot_name == "go1"
     assert captured["agent_cfg"]["algorithm"]["class_name"] == "rsl_rl.algorithms.PPO"
     assert not captured["no_eval"]
-    assert captured["evaluation_command"] == (sys.executable, "-B", "-m", "gobot.rl.locomotion.assessment")
+    assert captured["evaluation_command"] == (sys.executable, "-B", "-m", "gobot.rl.locomotion.eval.assessment")
 
 
 def test_experiment_recipe_and_cli_precedence(tmp_path):
@@ -239,8 +239,8 @@ def test_custom_amp_cannot_bypass_distributed_check(monkeypatch, capsys):
 
 @pytest.mark.parametrize("module", [
     "gobot.rl.export",
-    *(f"gobot.rl.locomotion.{name}" for name in (
-        "assessment", "record", "verify_export", "admit", "status", "package")),
+    *(f"gobot.rl.locomotion.eval.{name}" for name in ("assessment", "record", "verify_export")),
+    *(f"gobot.rl.locomotion.ops.{name}" for name in ("status", "package")),
 ])
 def test_locomotion_cli_works_outside_checkout(tmp_path, module):
     import os
@@ -258,7 +258,7 @@ def test_locomotion_cli_works_outside_checkout(tmp_path, module):
 
 def test_evaluation_budget_uses_caller_working_directory(tmp_path, monkeypatch):
     import argparse
-    from gobot.rl.locomotion.evaluation_budget import add_budget_arguments, evaluation_budget
+    from gobot.rl.locomotion.ops.evaluation_budget import add_budget_arguments, evaluation_budget
     monkeypatch.chdir(tmp_path)
     parser = argparse.ArgumentParser()
     add_budget_arguments(parser)
@@ -271,7 +271,7 @@ def test_evaluation_budget_uses_caller_working_directory(tmp_path, monkeypatch):
 
 
 def test_training_package_requires_an_explicit_checkout(tmp_path):
-    from gobot.rl.locomotion.package import build
+    from gobot.rl.locomotion.ops.package import build
     with pytest.raises(ValueError, match="--source-root"):
         build(tmp_path / "bundle.tar.gz", [], source_root=tmp_path)
     assert not (tmp_path / "bundle.tar.gz").exists()
@@ -279,7 +279,7 @@ def test_training_package_requires_an_explicit_checkout(tmp_path):
 
 def test_training_package_resolves_inputs_against_source_root(tmp_path, monkeypatch):
     import tarfile
-    from gobot.rl.locomotion import package
+    from gobot.rl.locomotion.ops import package
     root = tmp_path / "source"
     files = {
         ".gitignore": "logs/\n",
@@ -289,7 +289,7 @@ def test_training_package_resolves_inputs_against_source_root(tmp_path, monkeypa
         "uv.lock": "# environment fixture\n",
         "doc/gobot_training.md": "training\n",
         "doc/mjlab_comparison.md": "comparison\n",
-        "python/gobot/rl/locomotion/assessment.py": "# assessment fixture\n",
+        "python/gobot/rl/locomotion/eval/assessment.py": "# assessment fixture\n",
         "scripts/cluster/train_velocity.sbatch": "# launcher fixture\n",
         "examples/g1_velocity/train/velocity.json": json.dumps({"experiment": {"robot": "g1"}}),
     }

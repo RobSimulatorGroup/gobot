@@ -14,8 +14,8 @@ import math
 from typing import Protocol
 import torch
 from torch import nn
-from .rotation_primitives import matrix_from_quat, quat_apply, quat_apply_inverse
-from .rotations import quat_integrate, quat_to_rot6d, subtract_frame_transforms
+from gobot.rl.common.rotation_primitives import matrix_from_quat, quat_apply, quat_apply_inverse
+from gobot.rl.common.rotations import quat_integrate, quat_to_rot6d, subtract_frame_transforms
 
 
 class MotionWindow(Protocol):

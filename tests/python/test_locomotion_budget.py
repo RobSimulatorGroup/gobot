@@ -3,14 +3,14 @@ import json
 from pathlib import Path
 import tempfile
 from unittest.mock import patch
-from gobot.rl.locomotion.budget import TrainingBudget
+from gobot.rl.locomotion.ops.budget import TrainingBudget
 
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / 'budget.json'
         path.write_text(json.dumps({'seconds': 120., 'runs': [], 'active_run': {'elapsed_s': 30., 'started_unix': 1}}))
-        with patch('gobot.rl.locomotion.budget.time.monotonic', return_value=100.) as clock:
+        with patch('gobot.rl.locomotion.ops.budget.time.monotonic', return_value=100.) as clock:
             budget = TrainingBudget(path, total_hours=1, run_hours=.1, metadata={'stage': 'flat'})
             assert budget.limit_seconds == 360.
             try:

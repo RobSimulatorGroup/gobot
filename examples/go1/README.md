@@ -57,11 +57,11 @@ terrain coverage and measured gait. Training reward alone does not establish
 successful walking or running.
 
 ```bash
-uv run python -m gobot.rl.locomotion.assessment \
+uv run python -m gobot.rl.locomotion.eval.assessment \
   --checkpoint logs/go1_gait/best.pt --output logs/go1_gait/validation.json
-uv run python -m gobot.rl.locomotion.record \
+uv run python -m gobot.rl.locomotion.eval.record \
   --checkpoint logs/go1_gait/best.pt --output logs/go1_gait/walk.mp4 --continuous
-uv run python -m gobot.rl.locomotion.verify_export \
+uv run python -m gobot.rl.locomotion.eval.verify_export \
   --checkpoint logs/go1_gait/best.pt --output logs/go1_gait/candidate.onnx
 ```
 

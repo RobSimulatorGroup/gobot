@@ -79,7 +79,7 @@ def test_g1_cpu_reset_and_terms():
         assert terms[0, index] < 0
         # CUDA adapter descriptions follow authored scan geometry, not constants.
         from gobot.rl.locomotion.warp_env import _authored_raycast_specs
-        from gobot.rl.locomotion.math import find_node_by_name
+        from gobot.rl.common.scene_utils import find_node_by_name
         scanner = find_node_by_name(env.robot, "terrain_scan")
         scanner.grid_size = (.4, .4)
         specs = _authored_raycast_specs("g1_", cfg.robot, (0,), env.robot, "terrain_scan")

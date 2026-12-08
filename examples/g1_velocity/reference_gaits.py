@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
-from gobot.rl.locomotion.gait_metrics import BipedGaitMetrics
+from gobot.rl.locomotion.eval.gait_metrics import BipedGaitMetrics
 
 
 def build_reference(path, *, split="holdout"):

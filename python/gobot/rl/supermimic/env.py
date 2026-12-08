@@ -12,20 +12,19 @@ from torch import nn
 from gobot.rl.articulation import ArticulationBatch
 from gobot.rl.kinematics import SceneKinematics
 from gobot.sim.providers.base import RobotBatchSpec
-from gobot.rl.supermimic.geometry import mat_to_quat
+from gobot.rl.common.rotation_primitives import (
+    matrix_from_quat,
+    quat_apply,
+    quat_apply_inverse,
+    quat_mul,
+)
+from gobot.rl.common.rotations import euler_quat, mat_to_quat
 from .physics_rewards import (
     TrackingRewardCfg,
     reanchor_reference,
     tracking_reward_terms,
 )
 from .motion import MotionLibrary, digest
-from .rotation_primitives import (
-    matrix_from_quat,
-    quat_apply,
-    quat_apply_inverse,
-    quat_mul,
-)
-from .rotations import euler_quat
 from .sampler import ReturnSampler
 
 MODEL_PROTOCOL = "gobot_supermimic_official_model_v1"

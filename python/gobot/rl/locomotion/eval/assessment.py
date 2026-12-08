@@ -9,13 +9,13 @@ from pathlib import Path
 import numpy as np
 import torch
 from gobot.rl.locomotion import make_velocity_env
-from gobot.rl.locomotion.gait_metrics import BipedGaitMetrics, QuadrupedGaitMetrics
+from gobot.rl.locomotion.eval.gait_metrics import BipedGaitMetrics, QuadrupedGaitMetrics
 from gobot.rl.locomotion.manifest import validate_policy
 from gobot.rl.checkpoint_policy import CheckpointPolicy
 from gobot.rl.policy import policy_manifest_from_checkpoint
-from .presets import Experiment, task_config
-from .evaluation_budget import add_budget_arguments, evaluation_budget
-from gobot.rl.locomotion.capabilities import assess_capabilities
+from ..presets import Experiment, task_config
+from ..ops.evaluation_budget import add_budget_arguments, evaluation_budget
+from .capabilities import assess_capabilities
 
 
 def array(value):

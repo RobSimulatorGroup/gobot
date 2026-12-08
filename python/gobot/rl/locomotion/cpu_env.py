@@ -28,10 +28,8 @@ from gobot.rl.locomotion import (
     velocity_actor_observation_schema,
     velocity_critic_observation_schema,
 )
-from gobot.rl.locomotion.math import (
-    find_node_by_name,
-    quaternion_from_yaw,
-)
+from gobot.rl.common.rotations import quaternion_from_yaw
+from gobot.rl.common.scene_utils import find_node_by_name
 
 from .config import VELOCITY_REWARD_TERM_NAMES, VelocityTaskCfg
 from .gait import bound_gait_score_numpy
@@ -509,7 +507,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             }
         training_stats = None
         if self.collect_training_stats:
-            from .training_log import step_statistics
+            from .ops.training_log import step_statistics
             training_stats = {
                 "reward_terms": np.asarray(batch_state.reward_terms).copy(),
                 "metrics": step_statistics(
@@ -1157,36 +1155,58 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         height_scan = np.asarray(state.height_scan, dtype=np.float32)
         scaled_height = height_scan * height_scan_scale if height_scan.shape[1] > 0 else None
 
-        actor_obs = np.empty((self.num_envs, self.num_obs), dtype=np.float32)
-        if "base_lin_vel_b" in self._actor_obs_slices:
-            actor_obs[:, self._actor_obs_slices["base_lin_vel_b"]] = lin_vel
-        actor_obs[:, self._actor_obs_slices["base_ang_vel_b"]] = ang_vel
-        actor_obs[:, self._actor_obs_slices["projected_gravity"]] = gravity
-        actor_obs[:, self._actor_obs_slices["joint_pos_rel"]] = (
+        actor_slices = getattr(self, "_actor_obs_slices", None)
+        critic_slices = getattr(self, "_critic_obs_slices", None)
+        if actor_slices is None or critic_slices is None:
+            obs_cfg = self.cfg_obj.observations
+            h_dim = int(height_scan.shape[1])
+            foot_count = int(np.asarray(state.foot_height).shape[1])
+            actor_schema = velocity_actor_observation_schema(
+                self.num_actions,
+                h_dim if obs_cfg.include_height_scan else 0,
+                include_base_lin_vel=obs_cfg.include_base_lin_vel,
+            )
+            critic_schema = velocity_critic_observation_schema(
+                self.num_actions,
+                h_dim if obs_cfg.resolved_critic_include_height_scan else 0,
+                foot_count,
+            )
+            actor_slices = observation_field_slices(actor_schema)
+            critic_slices = observation_field_slices(critic_schema)
+            actor_dim, critic_dim = actor_schema.dim, critic_schema.dim
+        else:
+            actor_dim, critic_dim = self.num_obs, self.num_privileged_obs
+
+        actor_obs = np.empty((self.num_envs, actor_dim), dtype=np.float32)
+        if "base_lin_vel_b" in actor_slices:
+            actor_obs[:, actor_slices["base_lin_vel_b"]] = lin_vel
+        actor_obs[:, actor_slices["base_ang_vel_b"]] = ang_vel
+        actor_obs[:, actor_slices["projected_gravity"]] = gravity
+        actor_obs[:, actor_slices["joint_pos_rel"]] = (
             joint_pos_rel + np.asarray(state.encoder_bias, dtype=np.float32)
         )
-        actor_obs[:, self._actor_obs_slices["joint_vel"]] = joint_vel
-        actor_obs[:, self._actor_obs_slices["last_action"]] = last_action
-        actor_obs[:, self._actor_obs_slices["command"]] = command
-        if "height_scan" in self._actor_obs_slices and scaled_height is not None:
-            actor_obs[:, self._actor_obs_slices["height_scan"]] = scaled_height
+        actor_obs[:, actor_slices["joint_vel"]] = joint_vel
+        actor_obs[:, actor_slices["last_action"]] = last_action
+        actor_obs[:, actor_slices["command"]] = command
+        if "height_scan" in actor_slices and scaled_height is not None:
+            actor_obs[:, actor_slices["height_scan"]] = scaled_height
 
         contact, force = (state.foot_contact, state.foot_contact_force) if contacts is None else contacts
         contact_force_log = np.sign(force) * np.log1p(np.abs(force))
-        critic_obs = np.empty((self.num_envs, self.num_privileged_obs), dtype=np.float32)
-        critic_obs[:, self._critic_obs_slices["base_lin_vel_b"]] = lin_vel
-        critic_obs[:, self._critic_obs_slices["base_ang_vel_b"]] = ang_vel
-        critic_obs[:, self._critic_obs_slices["projected_gravity"]] = gravity
-        critic_obs[:, self._critic_obs_slices["joint_pos_rel"]] = joint_pos_rel
-        critic_obs[:, self._critic_obs_slices["joint_vel"]] = joint_vel
-        critic_obs[:, self._critic_obs_slices["last_action"]] = last_action
-        critic_obs[:, self._critic_obs_slices["command"]] = command
-        if "height_scan" in self._critic_obs_slices and scaled_height is not None:
-            critic_obs[:, self._critic_obs_slices["height_scan"]] = scaled_height
-        critic_obs[:, self._critic_obs_slices["foot_height"]] = np.asarray(state.foot_height, dtype=np.float32)
-        critic_obs[:, self._critic_obs_slices["foot_air_time"]] = np.asarray(state.foot_air_time, dtype=np.float32)
-        critic_obs[:, self._critic_obs_slices["foot_contact"]] = np.asarray(contact, dtype=np.float32)
-        critic_obs[:, self._critic_obs_slices["foot_contact_forces_log"]] = (
+        critic_obs = np.empty((self.num_envs, critic_dim), dtype=np.float32)
+        critic_obs[:, critic_slices["base_lin_vel_b"]] = lin_vel
+        critic_obs[:, critic_slices["base_ang_vel_b"]] = ang_vel
+        critic_obs[:, critic_slices["projected_gravity"]] = gravity
+        critic_obs[:, critic_slices["joint_pos_rel"]] = joint_pos_rel
+        critic_obs[:, critic_slices["joint_vel"]] = joint_vel
+        critic_obs[:, critic_slices["last_action"]] = last_action
+        critic_obs[:, critic_slices["command"]] = command
+        if "height_scan" in critic_slices and scaled_height is not None:
+            critic_obs[:, critic_slices["height_scan"]] = scaled_height
+        critic_obs[:, critic_slices["foot_height"]] = np.asarray(state.foot_height, dtype=np.float32)
+        critic_obs[:, critic_slices["foot_air_time"]] = np.asarray(state.foot_air_time, dtype=np.float32)
+        critic_obs[:, critic_slices["foot_contact"]] = np.asarray(contact, dtype=np.float32)
+        critic_obs[:, critic_slices["foot_contact_forces_log"]] = (
             np.asarray(contact_force_log, dtype=np.float32).reshape(self.num_envs, -1)
         )
         return actor_obs, critic_obs

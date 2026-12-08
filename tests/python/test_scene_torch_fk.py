@@ -5,7 +5,7 @@ import torch
 import gobot
 import mujoco
 from gobot.rl.kinematics import SceneKinematics
-from gobot.rl.locomotion.math import find_node_by_name
+from gobot.rl.common.scene_utils import find_node_by_name
 
 
 @pytest.fixture

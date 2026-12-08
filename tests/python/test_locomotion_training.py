@@ -8,7 +8,7 @@ import tempfile
 import torch
 from gobot.rl.locomotion.presets import Experiment, task_config
 from gobot.rl.locomotion.training import run
-from gobot.rl.locomotion.assessment import evaluate
+from gobot.rl.locomotion.eval.assessment import evaluate
 
 
 def main():

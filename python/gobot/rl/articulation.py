@@ -524,7 +524,7 @@ class ArticulationBatch:
         if isinstance(env_index, bool) or not isinstance(env_index, int) or not 0 <= env_index < self.num_envs:
             raise IndexError('scene presentation environment is out of range')
         if not hasattr(self, '_presentation_links'):
-            from .locomotion.math import find_node_by_name
+            from .common.scene_utils import find_node_by_name
             root = find_node_by_name(self.context.root, self.spec.robot_name)
             self._presentation_links = tuple(
                 find_node_by_name(root, name) for name in self.presentation_link_names)

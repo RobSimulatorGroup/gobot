@@ -172,7 +172,7 @@ def test_full_ppo_updates_match_reference_runner():
     from rsl_rl.algorithms import PPO
     from tensordict import TensorDict
     from gobot.rl.locomotion.training import build_algorithm, update_policy
-    from gobot.rl.locomotion.distributed import DistributedTraining
+    from gobot.rl.training.distributed import DistributedTraining
 
     class Environment:
         num_envs=4
@@ -282,7 +282,7 @@ def test_external_commands_do_not_delay_observations_or_reset(robot):
             env.set_command((.5,0.,0.))
             state=env.step(np.full((2,env.num_actions),.1,dtype=np.float32))
             physical=env.locomotion_state()
-            from gobot.rl.locomotion.math import find_node_by_name
+            from gobot.rl.common.scene_utils import find_node_by_name
             imu_offset = np.asarray(find_node_by_name(env.robot, 'imu').position)
             expected = physical['base_linear_velocity_body'] + np.cross(
                 physical['base_angular_velocity_body'], imu_offset)

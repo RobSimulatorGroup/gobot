@@ -11,7 +11,7 @@ import pytest
 import torch
 import torch.multiprocessing as mp
 
-from gobot.rl.locomotion.distributed import DistributedTraining
+from gobot.rl.training.distributed import DistributedTraining
 
 
 def _worker(rank, directory, ports, mode):
