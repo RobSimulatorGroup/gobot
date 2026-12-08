@@ -9,7 +9,7 @@ from pathlib import Path
 import platform
 import subprocess
 import tarfile
-from .presets import Experiment
+from ..presets import Experiment
 
 
 SOURCE_SUFFIXES = {'.py', '.pyi', '.cpp', '.hpp', '.c', '.h', '.cmake', '.in', '.txt',
@@ -88,14 +88,14 @@ def build(output, configs, checkpoint=None, *, reports=(), source_root=None):
 1. Check out RobSimulatorGroup/gobot at the base_commit in bundle.json.
 2. Extract this archive over that checkout (it contains the exact working source and assets).
 3. Install/build Gobot using uv sync --frozen and the repository build guide.
-4. Verify files: python -m gobot.rl.locomotion.package --verify bundle.json
+4. Verify files: python -m gobot.rl.locomotion.ops.package --verify bundle.json
 5. Start training. Velocity PPO supports torchrun; AMP uses one process. Single-GPU example:
    CUDA_VISIBLE_DEVICES=0 uv run --no-sync python -m gobot.rl.train TASK --config CONFIG --output logs/RUN --budget-file logs/RUN-budget.json
 6. Use --resume CHECKPOINT for the same recipe, --initialize CHECKPOINT to start a new experiment from an actor.
 7. A cluster budget must be explicit in the experiment config. For concurrent independent jobs use separate ledgers; sum their GPU-hours across all runs.
 
 Logs/status.json includes PID identity, heartbeat and exit reason. Inspect via:
-   uv run --no-sync python -m gobot.rl.locomotion.status logs
+   uv run --no-sync python -m gobot.rl.locomotion.ops.status logs
 
 Native Gobot must be built for the destination Python/platform; local build binaries are not copied.
 '''

@@ -133,7 +133,7 @@ def test_partial_reset_preserves_unselected_world_observations_and_state(backend
 @pytest.mark.parametrize('robot', ['go1', 'g1'])
 def test_real_timeout_uses_unmodified_rsl_ppo_bootstrap(robot):
     from gobot.rl import RslRlVecEnvWrapper
-    from gobot.rl.locomotion.distributed import DistributedTraining
+    from gobot.rl.training.distributed import DistributedTraining
     from gobot.rl.locomotion.training import agent_config, build_algorithm
 
     experiment = Experiment(robot=robot, stage='flat', num_envs=2)

@@ -168,7 +168,7 @@ def test_seated_and_nonfoot_support_fail():
 
 
 def test_biped_gait_rejects_hopping_and_standing():
-    from gobot.rl.locomotion.gait_metrics import BipedGaitMetrics
+    from gobot.rl.locomotion.eval.gait_metrics import BipedGaitMetrics
     metrics = BipedGaitMetrics(3, warmup_s=0.)
     positions = np.zeros((3, 2, 3))
     for step in range(1000):
@@ -206,7 +206,7 @@ def main():
 
 def test_standing_is_not_locomotion_admission():
     from types import SimpleNamespace
-    from gobot.rl.locomotion.assessment import rollout
+    from gobot.rl.locomotion.eval.assessment import rollout
     class StandingEnv:
         cfg_obj = SimpleNamespace(robot=SimpleNamespace(feet=("left", "right")))
         num_envs = 2

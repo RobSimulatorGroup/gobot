@@ -7,7 +7,7 @@ from gobot.rl.locomotion import (
     build_velocity_actor_observation,
     velocity_actor_observation_schema,
 )
-from gobot.rl.locomotion.math import find_node_by_name
+from gobot.rl.common.scene_utils import find_node_by_name
 from gobot.rl.policy import (
     policy_manifest_from_checkpoint,
     policy_manifest_from_onnx_metadata,

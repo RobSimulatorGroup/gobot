@@ -230,15 +230,11 @@ def test_rotation_autograd_gradients_and_torch_compile():
 
 
 def test_xyzw_motion_amp_convention_and_reexports(monkeypatch):
-    from gobot.rl.locomotion import math as loco_math
     from gobot.rl.locomotion import motion as loco_motion
     from gobot.rl.locomotion import scene as loco_scene
     from gobot.rl.locomotion import training as loco_training
     from gobot.rl.motion_amp import rotations as amp_rot
     from gobot.rl.supermimic import evaluate as sm_eval
-    from gobot.rl.supermimic import geometry as sm_geom
-    from gobot.rl.supermimic import rotation_primitives as sm_rp
-    from gobot.rl.supermimic import rotations as sm_rot
     from gobot.rl.supermimic import training as sm_training
 
     # motion_amp uses XYZW; verify exact match with WXYZ matrix_from_quat.
@@ -246,13 +242,7 @@ def test_xyzw_motion_amp_convention_and_reexports(monkeypatch):
     q_xyzw = q_wxyz[..., (1, 2, 3, 0)]
     torch.testing.assert_close(amp_rot.quat_to_matrix(q_xyzw), rot.matrix_from_quat(q_wxyz), atol=1e-6, rtol=1e-6)
 
-    # Compatibility re-export identity and keyword-argument checks.
-    assert sm_rp.matrix_from_quat is rp.matrix_from_quat
-    assert sm_rot.quat_integrate is rot.quat_integrate
-    assert sm_geom.mat_to_quat is rot.mat_to_quat
-    assert loco_math.find_node_by_name is scene_utils.find_node_by_name
-    assert loco_math.quaternion_to_yaw is rot.quaternion_to_yaw
-    assert loco_math.quaternion_from_yaw is rot.quaternion_from_yaw
+    # Shared helper identity and keyword-argument checks.
     assert loco_scene.joint_gain_array is scene_utils.joint_gain_array
     assert loco_training.atomic_json is common_io.atomic_json
 
@@ -758,14 +748,11 @@ def test_training_artifacts_checkout_source_paths(tmp_path):
 
 
 def test_training_cpu_logger_bookkeeping():
-    from gobot.rl.locomotion import logger as loco_logger
     from gobot.rl.training.logging import (
         _install_cpu_logger_bookkeeping,
         install_cpu_logger_bookkeeping,
     )
 
-    assert loco_logger.install_cpu_logger_bookkeeping is install_cpu_logger_bookkeeping
-    assert loco_logger._install_cpu_logger_bookkeeping is install_cpu_logger_bookkeeping
     assert _install_cpu_logger_bookkeeping is install_cpu_logger_bookkeeping
 
     logger = SimpleNamespace(
@@ -937,15 +924,12 @@ def test_training_stdlib_modules_avoid_heavy_imports():
 
 
 def test_common_distributed_primitives_and_env_parsing(monkeypatch):
-    from gobot.rl.locomotion import distributed as loco_dist
     from gobot.rl.supermimic import distributed as sm_dist
     from gobot.rl.tracking import distributed as tracking_dist
     from gobot.rl.training import distributed as training_dist
 
-    # Compatibility re-exports point to canonical implementations.
-    assert loco_dist.DistributedTraining is training_dist.DistributedTraining
+    # Re-exports point to canonical implementations.
     assert tracking_dist.DistributedTraining is training_dist.DistributedTraining
-    assert loco_dist.cpu_state is common_dist.cpu_state
     assert tracking_dist.cpu_state is common_dist.cpu_state
     assert tracking_dist.state_digest is common_dist.state_digest
     assert sm_dist.GradientReducer is common_dist.GradientReducer

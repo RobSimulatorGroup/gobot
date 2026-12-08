@@ -6,9 +6,9 @@ import numpy as np
 import pytest
 import torch
 
-from gobot.rl.locomotion.distributed import DistributedTraining
+from gobot.rl.training.distributed import DistributedTraining
 from gobot.rl.locomotion.presets import Experiment, task_config
-from gobot.rl.locomotion.training_log import TrainingStatistics, format_training_log, step_statistics
+from gobot.rl.locomotion.ops.training_log import TrainingStatistics, format_training_log, step_statistics
 
 
 def environment(cfg, levels=(0, 4), kinds=(0, 1)):

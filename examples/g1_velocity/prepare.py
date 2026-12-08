@@ -12,7 +12,7 @@ import mujoco
 import numpy as np
 import gobot
 from gobot.rl.locomotion.scene import configure_robot_drives
-from gobot.rl.locomotion.math import find_node_by_name
+from gobot.rl.common.scene_utils import find_node_by_name
 from .config import g1_velocity_cfg, REFERENCE_REVISION
 
 

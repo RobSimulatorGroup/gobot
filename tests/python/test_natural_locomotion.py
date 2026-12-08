@@ -10,12 +10,12 @@ from unittest.mock import patch
 import numpy as np
 import torch
 from gobot.rl.locomotion.presets import Experiment, task_config
-from gobot.rl.locomotion.assessment import rank_report, rollout
-from gobot.rl.locomotion.gait_metrics import QuadrupedGaitMetrics
+from gobot.rl.locomotion.eval.assessment import rank_report, rollout
+from gobot.rl.locomotion.eval.gait_metrics import QuadrupedGaitMetrics
 from gobot.rl.locomotion.natural_gait import desired_contact, gait_weights
 from examples.go1.train.go1_velocity_cfg import go1_gait_cfg
 from gobot.rl.locomotion.motion import MotionFeatureSpec, MotionDataset, ReferenceStateInitializer
-from gobot.rl.locomotion.budget import TrainingBudget
+from gobot.rl.locomotion.ops.budget import TrainingBudget
 
 
 def test_clock_continuity_and_gait_classification():
@@ -92,7 +92,7 @@ def test_yaw_participates_in_ranking():
 def test_gpu_hour_accounting():
     with tempfile.TemporaryDirectory() as directory:
         path=Path(directory)/'ledger.json'
-        with patch('gobot.rl.locomotion.budget.time.monotonic',return_value=100.) as clock:
+        with patch('gobot.rl.locomotion.ops.budget.time.monotonic',return_value=100.) as clock:
             budget=TrainingBudget(path,total_hours=100,run_hours=2,allocated_gpus=4)
             assert budget.limit_seconds==1800
             clock.return_value=130.;budget.close()
@@ -145,7 +145,7 @@ def integration(backend):
 
 def test_status_respects_pid_namespace():
     import os, socket, time
-    from gobot.rl.locomotion.status import inspect
+    from gobot.rl.locomotion.ops.status import inspect
     with tempfile.TemporaryDirectory() as directory:
         path=Path(directory)/'status.json'
         value={'state':'running','pid':99999999,'host':socket.gethostname(),'heartbeat_unix':time.time(),

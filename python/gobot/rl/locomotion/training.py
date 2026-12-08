@@ -19,7 +19,7 @@ import torch
 from gobot.rl import RslRlVecEnvWrapper
 from gobot.rl.common.io import atomic_json
 from gobot.rl.locomotion import make_velocity_env
-from gobot.rl.locomotion.budget import TrainingBudget
+from gobot.rl.locomotion.ops.budget import TrainingBudget
 from gobot.rl.locomotion.manifest import build_policy_manifest, validate_policy
 from gobot.rl.locomotion.ppo import rsl_rl_train_cfg
 from gobot.rl.locomotion.motion import MotionPriorCfg, ReferenceStateInitializer
@@ -261,8 +261,9 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
     and RNG state. Resuming restarts physics episodes, as on a single GPU.
     """
     from contextlib import ExitStack
-    from .distributed import DistributedTraining, cpu_state
-    from .training_log import TrainingStatistics, format_training_log
+    from gobot.rl.common.distributed import cpu_state
+    from gobot.rl.training.distributed import DistributedTraining
+    from .ops.training_log import TrainingStatistics, format_training_log
 
     if backend not in {'mujoco-cpu', 'mujoco-warp'}:
         raise ValueError(f'unsupported locomotion training backend {backend!r}')

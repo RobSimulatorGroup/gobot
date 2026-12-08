@@ -103,7 +103,7 @@ def test_substep_observer_reads_preintegration_state_without_changing_dynamics(t
 
 
 def test_link_pose_batch_handles_child_before_parent(tmp_path):
-    from gobot.rl.locomotion.math import find_node_by_name
+    from gobot.rl.common.scene_utils import find_node_by_name
     batch = make_batch(tmp_path)
     try:
         root = find_node_by_name(batch.context.root, 'batch_test')

@@ -1,4 +1,4 @@
-from gobot.rl.locomotion.capabilities import assess_capabilities
+from gobot.rl.locomotion.eval.capabilities import assess_capabilities
 
 
 def row(command, success=1., **kwargs):

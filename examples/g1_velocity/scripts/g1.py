@@ -17,7 +17,7 @@ class Script(gobot.NodeScript):
                 f"G1 velocity policy is missing: {policy}. "
                 "Restore the bundled policy from the checkout or reinstall Gobot. "
                 "Export a trained g1-velocity checkpoint with "
-                "python -m gobot.rl.locomotion.verify_export "
+                "python -m gobot.rl.locomotion.eval.verify_export "
                 "--checkpoint <checkpoint.pt> --output <policy.onnx>, "
                 "then set GOBOT_G1_POLICY to that ONNX path before starting the editor."
             )
