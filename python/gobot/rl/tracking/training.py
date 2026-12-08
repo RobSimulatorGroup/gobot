@@ -19,7 +19,6 @@ from gobot.rl.rsl_rl import (
 from gobot.rl.training import TrainingSpec
 from gobot.rl.training.workflow import config_dict
 from gobot.rl.training.status import write_json
-from gobot.rl.training.artifacts import snapshot_sources
 from gobot.rl.training.logging import install_cpu_logger_bookkeeping
 from gobot.rl.training.rsl_rl_loop import update_policy
 from .distributed import DistributedTraining, cpu_state, resolve_config, state_digest
@@ -381,7 +380,6 @@ def run(cfg):
                 )
             write_json(output / "contract.json", metadata)
             write_json(output / "training_signature.json", dict(signature=signature))
-            snapshot_sources(output, env.project_path)
 
         group.on_main(prepare_training)
         runner = Runner(

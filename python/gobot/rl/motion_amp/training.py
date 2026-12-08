@@ -14,7 +14,6 @@ from gobot.rl.policy import POLICY_MANIFEST_KEY, PolicyManifest, scene_bundle_di
 from gobot.rl.rsl_rl import RslRlVecEnvWrapper, RslRlOnPolicyRunnerCfg, RslRlModelCfg, rsl_rl_cfg_to_dict
 from gobot.rl.training.workflow import TrainingSpec, config_dict
 from gobot.rl.training.status import write_json
-from gobot.rl.training.artifacts import snapshot_sources
 from gobot.rl.training.logging import install_cpu_logger_bookkeeping
 from .algorithm import AMPConfig
 from .env import MotionAMPEnv
@@ -184,8 +183,7 @@ def run(config):
         # COM-v2's saved signature predates this explicit (now fixed) field.
         semantic.pop('velocity_reference')
         signature=hashlib.sha256(json.dumps({'config':semantic,'scene':manifest.scene_digest},sort_keys=True).encode()).hexdigest()
-        source_digest=snapshot_sources(output,env.project_path)
-        write_json(output/'run.json',{'algorithm':'rsl_rl.PPO + Gobot AMP','source_digest':source_digest,
+        write_json(output/'run.json',{'algorithm':'rsl_rl.PPO + Gobot AMP',
             'training_signature':signature,'manifest':manifest.metadata(),'agent':agent})
         runner=Runner(RslRlVecEnvWrapper(env,device=env.device),agent,output,env.device,manifest,signature)
         if config.resume is not None:runner.load(config.resume)

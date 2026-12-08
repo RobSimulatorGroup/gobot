@@ -116,18 +116,12 @@ def _configure(cfg, args):
 
 def _run(cfg):
     from gobot.rl.locomotion.training import run
-    source_files = ()
-    if cfg.task_factory:
-        import importlib
-        module = importlib.import_module(cfg.task_factory.split(":", 1)[0])
-        if getattr(module, "__file__", None):
-            source_files = (module.__file__,)
     return run(
         cfg.experiment, cfg.output, backend=cfg.backend, device=cfg.device,
         budget_file=cfg.budget_file, resume=cfg.resume, initialize=cfg.initialize,
         no_eval=cfg.no_eval, terrain_reference=cfg.terrain_reference,
         task_cfg=cfg.resolve_env(),
-        agent_cfg=cfg.resolve_agent(), evaluation_command=cfg.evaluation_command, source_files=source_files,
+        agent_cfg=cfg.resolve_agent(), evaluation_command=cfg.evaluation_command,
     )
 
 

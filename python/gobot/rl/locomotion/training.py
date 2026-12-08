@@ -24,7 +24,6 @@ from gobot.rl.locomotion.manifest import build_policy_manifest, validate_policy
 from gobot.rl.locomotion.ppo import rsl_rl_train_cfg
 from gobot.rl.locomotion.motion import MotionPriorCfg, ReferenceStateInitializer
 from gobot.rl.policy import POLICY_MANIFEST_KEY, policy_manifest_from_checkpoint, write_policy_manifest_sidecar
-from gobot.rl.training.artifacts import snapshot_sources
 from gobot.rl.training.rsl_rl_loop import update_policy
 from .experiment import RunConfig
 
@@ -253,7 +252,7 @@ def _evaluate_checkpoint(exp, candidate, output, *, distributed, backend, budget
 
 def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget_file=None,
         task_cfg, resume=None, initialize=None, no_eval=True, agent_cfg=None, terrain_reference=None,
-        evaluation_command=(), source_files=()):
+        evaluation_command=()):
     """Train velocity PPO, one environment batch per process under torchrun.
 
     RSL-RL synchronizes PPO gradients, adaptive learning rates and observation
@@ -321,17 +320,15 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
             budget_file, total_hours=exp.budget_hours, run_hours=exp.hours * distributed.world_size,
             allocated_gpus=distributed.world_size,
             metadata={'task': cfg.name, 'stage': exp.stage, 'log_dir': str(directory)})
-        source_digest = snapshot_sources(directory, cfg.project_path, source_files)
         atomic_json(directory / 'experiment.json', exp.metadata())
         atomic_json(directory / 'config.json', {
             'experiment': exp.metadata(), 'task': asdict(cfg), 'ppo': effective_agent_config,
-            'source_digest': source_digest, 'world_size': distributed.world_size,
+            'world_size': distributed.world_size,
             'num_envs_per_rank': exp.num_envs, 'total_num_envs': exp.num_envs * distributed.world_size})
-        return source_digest
 
     try:
         distributed.initialize()
-        source_digest = distributed.on_main(prepare)
+        distributed.on_main(prepare)
         random.seed(seed)
         np.random.seed(seed)
         torch.manual_seed(seed)
@@ -436,7 +433,7 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
                 payload.update(iter=iteration, infos={
                     POLICY_MANIFEST_KEY: manifest.metadata(), 'rank_states': rank_states,
                     'world_size': distributed.world_size, 'num_envs_per_rank': exp.num_envs,
-                    'experiment': exp.metadata(), 'source_digest': source_digest, 'best_score': best,
+                    'experiment': exp.metadata(), 'best_score': best,
                     'validation': last_validation, 'training_signature': signature,
                     'terrain_sha256': terrain_info['sha256'] if terrain_info else None})
                 for path in paths:
@@ -446,7 +443,7 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
                     write_policy_manifest_sidecar(path, manifest)
             distributed.on_main(write)
 
-        report('running', source_digest=source_digest)
+        report('running')
         for iteration in range(first, first + exp.iterations):
             stopped = distributed.stop_reason(stop_requested, budget)
             if stopped:
