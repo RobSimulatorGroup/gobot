@@ -614,6 +614,9 @@ class NativeLocomotionBatchBackend:
         external_commands: bool = False,
         minimum_forward_velocity: float = .3,
         minimum_moving_velocity: float = .1,
+        rel_turn_in_place_envs: float = 0.0,
+        stand_exit_turn_in_place_prob: float = 0.0,
+        turn_in_place_deadband: float = 0.2,
     ) -> None:
         self._require_view()
         if not hasattr(self._view, "configure_command"):
@@ -649,6 +652,7 @@ class NativeLocomotionBatchBackend:
             int(seed),
             tuple(mode_probabilities) if mode_probabilities is not None else (0.,)*6,
             bool(external_commands), float(minimum_forward_velocity), float(minimum_moving_velocity),
+            float(rel_turn_in_place_envs), float(stand_exit_turn_in_place_prob), float(turn_in_place_deadband),
         )
 
     def command_random_state(self) -> list[str]:

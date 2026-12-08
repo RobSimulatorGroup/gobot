@@ -224,5 +224,115 @@ TEST(TestLocomotionCommandRuntime, RandomStateRestoresNextCommands) {
     EXPECT_THROW(runtime.RestoreRandomState({"broken", "broken"}), std::invalid_argument);
 }
 
+TEST(TestLocomotionCommandRuntime, StandExitPureTurnOnlyTriggersOnNonResetStandExit) {
+    constexpr std::size_t kEnvs = 256;
+    LocomotionCommandRuntime runtime(kEnvs);
+    LocomotionCommandConfig config = DeterministicCommandConfig(101);
+    config.step_dt = 0.02;
+    config.resampling_time = {0.02, 0.02};
+    config.standing_environment_ratio = 0.2;
+    config.forward_environment_ratio = 0.2;
+    config.heading_environment_ratio = 0.0;
+    config.stand_exit_turn_in_place_probability = 1.0;
+    config.turn_in_place_deadband = 0.25;
+    config.angular_velocity_z = {-0.8, 0.8};
+    runtime.Configure(config);
+
+    std::vector<std::size_t> all_ids(kEnvs);
+    std::vector<float> quats(kEnvs * 4, 0.0f);
+    for (std::size_t i = 0; i < kEnvs; ++i) {
+        all_ids[i] = i;
+        quats[i * 4] = 1.0f;
+    }
+
+    // Episode resets must NOT trigger stand-exit pure turn-in-place.
+    runtime.Reset(all_ids);
+    for (std::size_t i = 0; i < kEnvs; ++i) {
+        EXPECT_EQ(runtime.TurnInPlaceEnvironmentMask()[i], 0);
+    }
+
+    // Force all envs into standing via SetCommands, then let timer resample mid-episode.
+    std::vector<float> zeros(kEnvs * 3, 0.0f);
+    std::vector<float> zero_heading(kEnvs, 0.0f);
+    std::vector<float> tiny_time(kEnvs, 0.01f);
+    runtime.SetCommands(all_ids, zeros, zero_heading, tiny_time);
+    runtime.Advance(quats);
+
+    int left_turns = 0;
+    int right_turns = 0;
+    for (std::size_t i = 0; i < kEnvs; ++i) {
+        if (runtime.StandingEnvironmentMask()[i] != 0) {
+            EXPECT_EQ(runtime.TurnInPlaceEnvironmentMask()[i], 0);
+            continue;
+        }
+        EXPECT_EQ(runtime.TurnInPlaceEnvironmentMask()[i], 1);
+        const auto cmd = CommandForEnvironment(runtime, i);
+        EXPECT_FLOAT_EQ(cmd[0], 0.0f);
+        EXPECT_FLOAT_EQ(cmd[1], 0.0f);
+        EXPECT_GE(std::abs(cmd[2]), 0.25f - 1.0e-5f);
+        EXPECT_LE(std::abs(cmd[2]), 0.8f + 1.0e-5f);
+        if (cmd[2] > 0.0f) {
+            ++left_turns;
+        } else {
+            ++right_turns;
+        }
+    }
+    EXPECT_GT(left_turns, 50);
+    EXPECT_GT(right_turns, 50);
+
+    // Subsequent resamples from moving envs preserve mixed curve turns.
+    int curve_turns = 0;
+    for (int step = 0; step < 5; ++step) {
+        runtime.Advance(quats);
+        for (std::size_t i = 0; i < kEnvs; ++i) {
+            const auto cmd = CommandForEnvironment(runtime, i);
+            if (std::hypot(cmd[0], cmd[1]) > 0.05f && std::abs(cmd[2]) > 0.05f) {
+                ++curve_turns;
+            }
+        }
+    }
+    EXPECT_GT(curve_turns, 100);
+}
+
+TEST(TestLocomotionCommandRuntime, RepeatedSetCommandIsIdempotentAndPartialResetIsIsolated) {
+    LocomotionCommandRuntime runtime(2);
+    LocomotionCommandConfig config = DeterministicCommandConfig(55);
+    config.external_commands = true;
+    config.step_dt = 0.02;
+    runtime.Configure(config);
+
+    const std::array<std::size_t, 2> both{0, 1};
+    const std::array<float, 8> quats{1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f};
+    runtime.Reset(both);
+
+    const std::array<float, 6> walk_cmds{0.6f, 0.0f, 0.1f, 0.4f, -0.2f, 0.0f};
+    const std::array<float, 2> zero2{0.f, 0.f};
+    runtime.SetCommands(both, walk_cmds, zero2, zero2);
+    runtime.Advance(quats);
+    EXPECT_FLOAT_EQ(runtime.StopTime()[0], 0.0f);
+    EXPECT_FLOAT_EQ(runtime.StopTime()[1], 0.0f);
+
+    // Transition both envs to zero command, then repeat SetCommands(zero) every step.
+    const std::array<float, 6> zero_cmds{0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int step = 1; step <= 4; ++step) {
+        runtime.SetCommands(both, zero_cmds, zero2, zero2);
+        runtime.Advance(quats);
+        EXPECT_NEAR(runtime.StopTime()[0], 0.02f * step, 1.0e-5f);
+        EXPECT_NEAR(runtime.StopTime()[1], 0.02f * step, 1.0e-5f);
+        EXPECT_FLOAT_EQ(runtime.PreStopCommands()[0], 0.6f);
+        EXPECT_FLOAT_EQ(runtime.PreStopCommands()[2], 0.1f);
+        EXPECT_FLOAT_EQ(runtime.PreStopCommands()[3], 0.4f);
+        EXPECT_FLOAT_EQ(runtime.PreStopCommands()[4], -0.2f);
+    }
+
+    // Partial reset of env 0 clears env 0 stop state without disturbing env 1.
+    runtime.Reset(std::array<std::size_t, 1>{0});
+    EXPECT_FLOAT_EQ(runtime.StopTime()[0], 0.0f);
+    EXPECT_FLOAT_EQ(runtime.PreStopCommands()[0], 0.0f);
+    EXPECT_NEAR(runtime.StopTime()[1], 0.08f, 1.0e-5f);
+    EXPECT_FLOAT_EQ(runtime.PreStopCommands()[3], 0.4f);
+    EXPECT_FLOAT_EQ(runtime.PreStopCommands()[4], -0.2f);
+}
+
 } // namespace
 } // namespace gobot

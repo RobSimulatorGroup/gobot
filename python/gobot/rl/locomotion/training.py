@@ -47,6 +47,16 @@ def _canonical_task_identity(cfg):
             observations.pop('include_base_lin_vel', None)
         if observations.get('critic_include_height_scan') is None:
             observations.pop('critic_include_height_scan', None)
+    command = task_identity.get('command')
+    if isinstance(command, dict):
+        # Omit opt-in Step 2B command sampling defaults so unchanged legacy
+        # recipes retain their commit-910f09b training signature.
+        if command.get('rel_turn_in_place_envs') == 0.0:
+            command.pop('rel_turn_in_place_envs', None)
+        if command.get('stand_exit_turn_in_place_prob') == 0.0:
+            command.pop('stand_exit_turn_in_place_prob', None)
+        if command.get('turn_in_place_deadband') == 0.2:
+            command.pop('turn_in_place_deadband', None)
     return task_identity
 
 
