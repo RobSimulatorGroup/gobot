@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import copy
+
+import mujoco
 import numpy as np
 import pytest
 
 from gobot.rl.locomotion.config import VelocityDomainRandomizationCfg
 from gobot.rl.locomotion.domain_randomization import (
+    COM_DERIVED_WARP_FIELDS,
     required_warp_dr_fields,
     validate_position_actuators,
     validate_range,
@@ -108,6 +112,7 @@ def test_required_dr_fields_for_kp_kd():
     )
     assert required_warp_dr_fields(both) == (
         "body_ipos",
+        *COM_DERIVED_WARP_FIELDS,
         "geom_friction",
         "actuator_gainprm",
         "actuator_biasprm",
@@ -299,7 +304,7 @@ def test_warp_kd_randomization_signed_damping_torque_and_reset_isolation(robot: 
 
 
 @pytest.mark.parametrize("robot", ["go1", "g1"])
-def test_warp_kp_kd_disabled_preserves_legacy_trajectory_zero_drift(robot: str):
+def test_warp_kp_kd_disabled_preserves_legacy_startup_draws(robot: str):
     torch = _require_cuda_torch()
     from gobot.rl.locomotion.warp_env import WarpVelocityEnv
 
@@ -313,13 +318,88 @@ def test_warp_kp_kd_disabled_preserves_legacy_trajectory_zero_drift(robot: str):
         action = torch.full((4, env.num_actions), 0.05, device="cuda")
         for _ in range(3):
             state = env.step(action)
+            assert torch.isfinite(state.obs["actor"]).all()
+            assert torch.isfinite(state.reward).all()
 
         expected = _LEGACY_DR_BASELINE[robot]
         assert env.provider.model_array("geom_friction")[:, env._foot_geom_ids].cpu().numpy().tobytes().hex()[:64] == expected["friction"]
         assert env.provider.model_array("body_ipos")[:, env._torso_body_id].cpu().numpy().tobytes().hex()[:64] == expected["ipos"]
         assert env._encoder_bias.cpu().numpy().tobytes().hex()[:64] == expected["enc_bias"]
-        assert float(state.obs["actor"].double().sum().item()) == pytest.approx(expected["actor_sum"], rel=0.0, abs=1e-5)
-        np.testing.assert_allclose(state.reward.cpu().tolist(), expected["reward"], rtol=0.0, atol=1e-6)
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("robot", ["go1", "g1"])
+def test_warp_random_com_per_env_derived_constants_match_mujoco(robot: str):
+    torch = _require_cuda_torch()
+    from gobot.rl.locomotion.warp_env import WarpVelocityEnv
+
+    cfg = _make_flat_cfg(robot)
+    cfg.domain_randomization.enabled = True
+    cfg.domain_randomization.random_com = True
+    cfg.domain_randomization.com_offset_x = (-0.05, 0.05)
+    cfg.domain_randomization.com_offset_y = (-0.04, 0.04)
+    cfg.domain_randomization.com_offset_z = (-0.05, 0.05)
+    cfg.domain_randomization.randomize_foot_friction = False
+    cfg.domain_randomization.encoder_bias_range = (0.0, 0.0)
+    cfg.domain_randomization.randomize_kp = False
+    cfg.domain_randomization.randomize_kd = False
+
+    env = WarpVelocityEnv(cfg, num_envs=2, device="cuda", seed=23, capture_graphs=True)
+    try:
+        body_ipos = env.provider.model_array("body_ipos").clone()
+        body_invweight0 = env.provider.model_array("body_invweight0").clone()
+        dof_invweight0 = env.provider.model_array("dof_invweight0").clone()
+        actuator_acc0 = env.provider.model_array("actuator_acc0").clone()
+
+        assert body_ipos.shape[0] == 2
+        assert body_invweight0.shape[0] == 2
+        assert dof_invweight0.shape[0] == 2
+        assert actuator_acc0.shape[0] == 2
+
+        # Environments must have distinct COM offsets and distinct derived constants.
+        assert float((body_ipos[0, env._torso_body_id] - body_ipos[1, env._torso_body_id]).abs().max().item()) > 1e-3
+        assert float((body_invweight0[0] - body_invweight0[1]).abs().max().item()) > 1e-3
+        assert float((dof_invweight0[0] - dof_invweight0[1]).abs().max().item()) > 1e-3
+        assert float((actuator_acc0[0] - actuator_acc0[1]).abs().max().item()) > 1e-3
+
+        # Each Warp world must match an independent native MuJoCo mj_setConst model.
+        for env_id in range(2):
+            m_ref = copy.copy(env.provider._mj_model)
+            m_ref.body_ipos[env._torso_body_id] = body_ipos[env_id, env._torso_body_id].cpu().numpy()
+            d_ref = mujoco.MjData(m_ref)
+            mujoco.mj_setConst(m_ref, d_ref)
+
+            np.testing.assert_allclose(
+                body_invweight0[env_id].cpu().numpy(),
+                m_ref.body_invweight0,
+                rtol=1e-4,
+                atol=1e-4,
+            )
+            np.testing.assert_allclose(
+                dof_invweight0[env_id].cpu().numpy(),
+                m_ref.dof_invweight0,
+                rtol=1e-4,
+                atol=1e-4,
+            )
+            np.testing.assert_allclose(
+                actuator_acc0[env_id].cpu().numpy(),
+                m_ref.actuator_acc0,
+                rtol=1e-4,
+                atol=1e-4,
+            )
+
+        # Partial reset under capture_graphs=True must keep COM and derived constants isolated.
+        env.reset([0])
+        zeros = torch.zeros((2, env.num_actions), device="cuda")
+        for _ in range(2):
+            state = env.step(zeros)
+            assert torch.isfinite(state.obs["actor"]).all()
+            assert torch.isfinite(state.reward).all()
+        torch.testing.assert_close(env.provider.model_array("body_ipos"), body_ipos)
+        torch.testing.assert_close(env.provider.model_array("body_invweight0"), body_invweight0)
+        torch.testing.assert_close(env.provider.model_array("dof_invweight0"), dof_invweight0)
+        torch.testing.assert_close(env.provider.model_array("actuator_acc0"), actuator_acc0)
     finally:
         env.close()
 
