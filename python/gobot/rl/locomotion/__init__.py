@@ -14,8 +14,12 @@ from .command import (
     VelocityCommandStage,
 )
 from .observation import (
+    VELOCITY_DEPLOYABLE_OBS_SCHEMA_VERSION,
     VELOCITY_OBS_SCHEMA_VERSION,
+    VelocityActorObservationAssembler,
     build_velocity_actor_observation,
+    observation_field_slices,
+    proprioception_dim,
     velocity_actor_observation_schema,
     velocity_critic_observation_schema,
 )
@@ -28,9 +32,13 @@ __all__ = [
     "NativeLocomotionBatchBackend",
     "UniformVelocityCommandCfg",
     "UniformVelocityCommandRanges",
+    "VELOCITY_DEPLOYABLE_OBS_SCHEMA_VERSION",
     "VELOCITY_OBS_SCHEMA_VERSION",
+    "VelocityActorObservationAssembler",
     "VelocityCommandStage",
     "build_velocity_actor_observation",
+    "observation_field_slices",
+    "proprioception_dim",
     "velocity_actor_observation_schema",
     "velocity_critic_observation_schema",
 ]

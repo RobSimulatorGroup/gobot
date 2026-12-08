@@ -24,6 +24,7 @@ from gobot.sim.providers import (
     MuJoCoWarpRaycastSensorSpec,
 )
 from gobot.rl.locomotion import (
+    observation_field_slices,
     velocity_actor_observation_schema,
     velocity_critic_observation_schema,
 )
@@ -417,11 +418,25 @@ class WarpVelocityEnv:
             )
         )
 
-        self.actor_obs_schema = velocity_actor_observation_schema(self.num_actions, self._height_scan_dim if self.cfg_obj.observations.include_height_scan else 0)
-        self.critic_obs_schema = velocity_critic_observation_schema(
-            self.num_actions, self._height_scan_dim if self.cfg_obj.observations.include_height_scan else 0, self._foot_count
+        obs_cfg = self.cfg_obj.observations
+        actor_height_dim = self._height_scan_dim if obs_cfg.include_height_scan else 0
+        critic_height_dim = (
+            self._height_scan_dim if obs_cfg.resolved_critic_include_height_scan else 0
         )
+        self.actor_obs_schema = velocity_actor_observation_schema(
+            self.num_actions,
+            actor_height_dim,
+            include_base_lin_vel=obs_cfg.include_base_lin_vel,
+        )
+        self.critic_obs_schema = velocity_critic_observation_schema(
+            self.num_actions,
+            critic_height_dim,
+            self._foot_count,
+        )
+        self._actor_obs_slices = observation_field_slices(self.actor_obs_schema)
+        self._critic_obs_slices = observation_field_slices(self.critic_obs_schema)
         self.observation_spec = self.actor_obs_schema
+        self.frame_observation_spec = self.actor_obs_schema
         self.critic_observation_spec = self.critic_obs_schema
         self.num_obs = self.actor_obs_schema.dim
         self.num_privileged_obs = self.critic_obs_schema.dim
@@ -1861,44 +1876,46 @@ class WarpVelocityEnv:
         projected_gravity = _quat_apply_inverse(quaternion, self._gravity_world)
         joint_position = self._arrays["qpos"].index_select(1, self._joint_qpos_ids)
         joint_velocity = self._arrays["qvel"].index_select(1, self._joint_dof_ids)
-        actor = self._actor_obs
-        actor[:, 0:3].copy_(base_linear_velocity)
-        actor[:, 3:6].copy_(base_angular_velocity)
-        actor[:, 6:9].copy_(projected_gravity)
-        actor[:, 9 : 9 + self.num_actions].copy_(
-            joint_position - self._default_joint_pos.unsqueeze(0)
-        )
-        joint_velocity_start = 9 + self.num_actions
-        action_start = joint_velocity_start + self.num_actions
-        command_start = action_start + self.num_actions
-        height_start = command_start + 3
-        actor[:, joint_velocity_start:action_start].copy_(joint_velocity)
-        actor[:, action_start:command_start].copy_(self._action)
-        actor[:, command_start:height_start].copy_(self._command)
-        if self.cfg_obj.observations.include_height_scan:
-            actor[:, height_start:].copy_(
+        joint_pos_rel = joint_position - self._default_joint_pos.unsqueeze(0)
+        scaled_height = None
+        if "height_scan" in self._actor_obs_slices or "height_scan" in self._critic_obs_slices:
+            scaled_height = (
                 self._terrain_scan_height
                 / max(float(self.cfg_obj.observations.terrain_scan_max_distance), 1.0e-6)
             )
 
+        actor = self._actor_obs
+        if "base_lin_vel_b" in self._actor_obs_slices:
+            actor[:, self._actor_obs_slices["base_lin_vel_b"]].copy_(base_linear_velocity)
+        actor[:, self._actor_obs_slices["base_ang_vel_b"]].copy_(base_angular_velocity)
+        actor[:, self._actor_obs_slices["projected_gravity"]].copy_(projected_gravity)
+        actor[:, self._actor_obs_slices["joint_pos_rel"]].copy_(joint_pos_rel)
+        actor[:, self._actor_obs_slices["joint_vel"]].copy_(joint_velocity)
+        actor[:, self._actor_obs_slices["last_action"]].copy_(self._action)
+        actor[:, self._actor_obs_slices["command"]].copy_(self._command)
+        if "height_scan" in self._actor_obs_slices and scaled_height is not None:
+            actor[:, self._actor_obs_slices["height_scan"]].copy_(scaled_height)
+
         critic = self._critic_obs
-        critic[:, : self.num_obs].copy_(actor)
-        critic_offset = self.num_obs
-        critic[:, critic_offset : critic_offset + self._foot_count].copy_(self._foot_height)
-        critic_offset += self._foot_count
-        critic[:, critic_offset : critic_offset + self._foot_count].copy_(
-            self._current_air_time
-        )
-        critic_offset += self._foot_count
-        critic[:, critic_offset : critic_offset + self._foot_count].copy_(
+        critic[:, self._critic_obs_slices["base_lin_vel_b"]].copy_(base_linear_velocity)
+        critic[:, self._critic_obs_slices["base_ang_vel_b"]].copy_(base_angular_velocity)
+        critic[:, self._critic_obs_slices["projected_gravity"]].copy_(projected_gravity)
+        critic[:, self._critic_obs_slices["joint_pos_rel"]].copy_(joint_pos_rel)
+        critic[:, self._critic_obs_slices["joint_vel"]].copy_(joint_velocity)
+        critic[:, self._critic_obs_slices["last_action"]].copy_(self._action)
+        critic[:, self._critic_obs_slices["command"]].copy_(self._command)
+        if "height_scan" in self._critic_obs_slices and scaled_height is not None:
+            critic[:, self._critic_obs_slices["height_scan"]].copy_(scaled_height)
+        critic[:, self._critic_obs_slices["foot_height"]].copy_(self._foot_height)
+        critic[:, self._critic_obs_slices["foot_air_time"]].copy_(self._current_air_time)
+        critic[:, self._critic_obs_slices["foot_contact"]].copy_(
             (self._feet_contact["found"] > 0).float()
         )
-        critic_offset += self._foot_count
         contact_force = self._feet_contact["force"].flatten(start_dim=1)
-        critic[:, critic_offset:].copy_(
+        critic[:, self._critic_obs_slices["foot_contact_forces_log"]].copy_(
             torch.sign(contact_force) * torch.log1p(contact_force.abs())
         )
-        actor[:, 9:9 + self.num_actions].add_(self._encoder_bias)
+        actor[:, self._actor_obs_slices["joint_pos_rel"]].add_(self._encoder_bias)
         if add_noise and self.cfg_obj.observations.actor_noise:
             self._apply_actor_noise()
         if hasattr(self, "_state"):
@@ -1907,24 +1924,26 @@ class WarpVelocityEnv:
     def _apply_actor_noise(self, env_ids=None) -> None:
         rows = slice(None) if env_ids is None else env_ids
         ranges = self.cfg_obj.observations.actor_noise_ranges
-        slices = {
-            "base_lin_vel": slice(0, 3),
-            "base_ang_vel": slice(3, 6),
-            "projected_gravity": slice(6, 9),
-            "joint_pos": slice(9, 9 + self.num_actions),
-            "joint_vel": slice(9 + self.num_actions, 9 + 2 * self.num_actions),
-        }
-        for name, section in slices.items():
-            low, high = ranges[name]
+        for field_name, noise_key in (
+            ("base_lin_vel_b", "base_lin_vel"),
+            ("base_ang_vel_b", "base_ang_vel"),
+            ("projected_gravity", "projected_gravity"),
+            ("joint_pos_rel", "joint_pos"),
+            ("joint_vel", "joint_vel"),
+        ):
+            section = self._actor_obs_slices.get(field_name)
+            if section is None:
+                continue
+            low, high = ranges[noise_key]
             values = self._actor_obs[rows, section]
             self._actor_obs[rows, section] = values + self._sample_uniform(values.shape, low, high)
-        height_start = 9 + 3 * self.num_actions + 3
-        low, high = ranges["height_scan"]
-        scale = max(float(self.cfg_obj.observations.terrain_scan_max_distance), 1.0e-6)
-        if self.cfg_obj.observations.include_height_scan:
+        height_section = self._actor_obs_slices.get("height_scan")
+        if height_section is not None:
+            low, high = ranges["height_scan"]
+            scale = max(float(self.cfg_obj.observations.terrain_scan_max_distance), 1.0e-6)
             # Noise is applied in metres before scaling, as in the sensor term.
-            noise = self._sample_uniform(self._actor_obs[rows, height_start:].shape, low, high)
-            self._actor_obs[rows, height_start:] = (self._terrain_scan_height[rows] + noise) / scale
+            noise = self._sample_uniform(self._actor_obs[rows, height_section].shape, low, high)
+            self._actor_obs[rows, height_section] = (self._terrain_scan_height[rows] + noise) / scale
 
     def _make_step_info(
         self,

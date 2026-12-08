@@ -36,6 +36,40 @@ def _training_signature_hash(signature_data):
     return hashlib.sha256(json.dumps(signature_data, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def _canonical_task_identity(cfg):
+    task_identity = asdict(cfg)
+    task_identity.pop('project_path', None)
+    observations = task_identity.get('observations')
+    if isinstance(observations, dict):
+        # Omit newly introduced backward-compatible defaults so unchanged legacy
+        # recipes keep their commit-910f09b training signature while opt-in
+        # observation layout changes produce a distinct signature.
+        if observations.get('include_base_lin_vel') is True:
+            observations.pop('include_base_lin_vel', None)
+        if observations.get('critic_include_height_scan') is None:
+            observations.pop('critic_include_height_scan', None)
+    return task_identity
+
+
+def _build_training_signature_data(exp, cfg, effective_agent_config, *, backend, use_amp, terrain_sha256=None):
+    task_identity = _canonical_task_identity(cfg)
+    semantic = exp.metadata()
+    for name in ('num_envs', 'iterations', 'hours', 'budget_hours', 'save_interval',
+                 'eval_interval', 'eval_envs', 'eval_steps', 'eval_seed'):
+        semantic.pop(name, None)
+    if not use_amp and exp.recipe != 'amp':
+        for name in _NON_AMP_UNUSED_EXPERIMENT_FIELDS:
+            semantic.pop(name, None)
+    return {'experiment': semantic, 'task': task_identity,
+            'backend': backend, 'agent': effective_agent_config, 'contact_timing': 'physics_dt',
+            'transition_observation_noise': False,
+            'sampling': 'shared_torch_generator' if backend == 'mujoco-warp' else 'numpy',
+            'state_timing': 'mjlab_pre_forward_rewards', 'reward_numerics': 'weighted_nonfinite_to_zero',
+            'timeout_bootstrap': 'terminal_value' if use_amp else 'rollout_value',
+            'reset_actuator_targets': 'zero',
+            'terrain_sha256': terrain_sha256}
+
+
 def _matches_resume_signature(saved_info, signature, signature_data, *, use_amp, exp):
     saved_signature = saved_info.get('training_signature')
     if saved_signature == signature:
@@ -346,23 +380,9 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
             env.set_reference_initializer(ReferenceStateInitializer(
                 library, device=device, probability=exp.reference_reset_probability))
             env.reset(seed=seed)
-        task_identity = asdict(cfg)
-        task_identity.pop('project_path', None)
-        semantic = exp.metadata()
-        for name in ('num_envs', 'iterations', 'hours', 'budget_hours', 'save_interval',
-                     'eval_interval', 'eval_envs', 'eval_steps', 'eval_seed'):
-            semantic.pop(name, None)
-        if not use_amp and exp.recipe != 'amp':
-            for name in _NON_AMP_UNUSED_EXPERIMENT_FIELDS:
-                semantic.pop(name, None)
-        signature_data = {'experiment': semantic, 'task': task_identity,
-                          'backend': backend, 'agent': effective_agent_config, 'contact_timing': 'physics_dt',
-                          'transition_observation_noise': False,
-                          'sampling': 'shared_torch_generator' if backend == 'mujoco-warp' else 'numpy',
-                          'state_timing': 'mjlab_pre_forward_rewards', 'reward_numerics': 'weighted_nonfinite_to_zero',
-                          'timeout_bootstrap': 'terminal_value' if use_amp else 'rollout_value',
-                          'reset_actuator_targets': 'zero',
-                          'terrain_sha256': terrain_info['sha256'] if terrain_info else None}
+        signature_data = _build_training_signature_data(
+            exp, cfg, effective_agent_config, backend=backend, use_amp=use_amp,
+            terrain_sha256=terrain_info['sha256'] if terrain_info else None)
         signature = _training_signature_hash(signature_data)
         distributed.on_main(lambda: atomic_json(directory / 'training_signature.json', {'signature': signature}))
         if use_amp and alg.reference.metadata['robot_digest'] != manifest.scene_digest:
