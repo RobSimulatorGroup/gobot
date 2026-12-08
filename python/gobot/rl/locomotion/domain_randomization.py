@@ -18,6 +18,13 @@ COM_DERIVED_WARP_FIELDS: tuple[str, ...] = (
     "actuator_acc0",
 )
 
+# Additional derived field written per world by ``mjw.set_const_fixed`` when
+# ``body_mass`` changes.
+MASS_DERIVED_WARP_FIELDS: tuple[str, ...] = (
+    "body_subtreemass",
+    *COM_DERIVED_WARP_FIELDS,
+)
+
 
 def validate_range(
     name: str,
@@ -70,6 +77,10 @@ def required_warp_dr_fields(dr_cfg: Any) -> tuple[str, ...]:
             _add(derived)
     if dr_cfg.randomize_foot_friction:
         _add("geom_friction")
+    if dr_cfg.randomize_base_mass:
+        _add("body_mass")
+        for derived in MASS_DERIVED_WARP_FIELDS:
+            _add(derived)
     if dr_cfg.randomize_kp:
         _add("actuator_gainprm")
         _add("actuator_biasprm")
@@ -96,20 +107,18 @@ def apply_warp_startup_domain_randomization(
 
     Preserves the exact RNG draw order of ``dr_cfg.startup_order`` first
     (``foot_friction``, ``encoder_bias``, ``body_com``), followed by
-    ``kp`` and ``kd`` in CPU backend order. Disabled randomizers consume no
-    random numbers and expand no model fields.
+    ``base_mass``, ``kp``, and ``kd`` in CPU backend order. Disabled
+    randomizers consume no random numbers and expand no model fields.
     """
-    if dr_cfg.randomize_base_mass:
-        raise NotImplementedError(
-            "locomotion MuJoCo Warp backend does not implement disabled-by-default randomizers: "
-            "randomize_base_mass"
-        )
     if not dr_cfg.enabled:
         encoder_bias.zero_()
         return
 
+    mass_bounds: tuple[float, float] | None = None
     kp_bounds: tuple[float, float] | None = None
     kd_bounds: tuple[float, float] | None = None
+    if dr_cfg.randomize_base_mass:
+        mass_bounds = validate_range("added_mass_range", dr_cfg.added_mass_range)
     if dr_cfg.randomize_kp:
         kp_bounds = validate_range("kp_multiplier_range", dr_cfg.kp_multiplier_range, min_value=0.0)
         validate_position_actuators(actuator_modes, context="randomize_kp")
@@ -123,6 +132,7 @@ def apply_warp_startup_domain_randomization(
 
     import torch
 
+    needs_set_const = False
     for event in dr_cfg.startup_order:
         if event == "foot_friction":
             if dr_cfg.randomize_foot_friction:
@@ -148,7 +158,18 @@ def apply_warp_startup_domain_randomization(
                 if dr_cfg.com_offset_z is not None:
                     offsets[:, 2] = sample_uniform((num_envs, 1, 1), *dr_cfg.com_offset_z).flatten()
                 body_ipos[:, torso_body_id] += offsets
-                provider.recompute_constants("set_const")
+                needs_set_const = True
+
+    if mass_bounds is not None:
+        body_mass = provider.model_array("body_mass")
+        default_mass = provider.model_constant("body_mass").to(dtype=body_mass.dtype)
+        body_mass.copy_(default_mass.unsqueeze(0).expand_as(body_mass))
+        mass_delta = sample_uniform((num_envs,), *mass_bounds).to(dtype=body_mass.dtype)
+        body_mass[:, torso_body_id] = (default_mass[torso_body_id] + mass_delta).clamp_min(MIN_BODY_MASS)
+        needs_set_const = True
+
+    if needs_set_const:
+        provider.recompute_constants("set_const")
 
     if kp_bounds is not None or kd_bounds is not None:
         biasprm = provider.model_array("actuator_biasprm")
