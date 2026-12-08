@@ -2,6 +2,7 @@ enable_language(CUDA)
 find_package(CUDAToolkit REQUIRED)
 
 add_library(gobot_libuipc_solver MODULE
+        libuipc_solver_mesh.cpp
         libuipc_solver_module.cpp
         device_coupling_workspace.cu)
 target_compile_features(gobot_libuipc_solver PRIVATE cxx_std_20)
