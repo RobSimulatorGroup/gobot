@@ -1,0 +1,862 @@
+"""Structured low-speed, turn-in-place, and stop-transition diagnostics."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass
+import json
+import math
+from pathlib import Path
+import subprocess
+import tempfile
+from typing import Any, Sequence
+
+import numpy as np
+
+from .assessment import array, evaluation_scene, fixed_commands, heading_angle, rollout
+
+
+@dataclass(frozen=True)
+class DiagnosticScenarioSpec:
+    """Single diagnostic scenario executed via the shared ``rollout`` loop."""
+
+    name: str
+    kind: str  # "low_speed" | "turn_in_place" | "stop_transition"
+    command: tuple[float, float, float]
+    steps: int
+    sequence: tuple[tuple[float, tuple[float, float, float]], ...] | None = None
+    steady_start_s: float = 3.0
+    startup_hold_s: float = 0.5
+    startup_speed_ratio: float = 0.5
+    settle_hold_s: float = 0.5
+    settle_lin_tol_m_s: float = 0.08
+    settle_yaw_tol_rad_s: float = 0.12
+
+    def __post_init__(self) -> None:
+        if self.kind not in {"low_speed", "turn_in_place", "stop_transition"}:
+            raise ValueError(f"unsupported diagnostic scenario kind {self.kind!r}")
+        if self.steps < 1:
+            raise ValueError(f"diagnostic scenario steps must be positive, got {self.steps}")
+        if self.kind == "stop_transition" and not self.sequence:
+            raise ValueError("stop_transition scenarios require an explicit command sequence")
+
+
+DEFAULT_G1_DIAGNOSTIC_SCENARIOS: tuple[DiagnosticScenarioSpec, ...] = (
+    DiagnosticScenarioSpec("forward_0.1", "low_speed", (0.1, 0.0, 0.0), steps=500),
+    DiagnosticScenarioSpec("forward_0.2", "low_speed", (0.2, 0.0, 0.0), steps=500),
+    DiagnosticScenarioSpec("forward_0.4", "low_speed", (0.4, 0.0, 0.0), steps=500),
+    DiagnosticScenarioSpec("backward_0.1", "low_speed", (-0.1, 0.0, 0.0), steps=500),
+    DiagnosticScenarioSpec("backward_0.2", "low_speed", (-0.2, 0.0, 0.0), steps=500),
+    DiagnosticScenarioSpec("backward_0.4", "low_speed", (-0.4, 0.0, 0.0), steps=500),
+    DiagnosticScenarioSpec("yaw_pos_0.3", "turn_in_place", (0.0, 0.0, 0.3), steps=500),
+    DiagnosticScenarioSpec("yaw_neg_0.3", "turn_in_place", (0.0, 0.0, -0.3), steps=500),
+    DiagnosticScenarioSpec("yaw_pos_0.6", "turn_in_place", (0.0, 0.0, 0.6), steps=500),
+    DiagnosticScenarioSpec("yaw_neg_0.6", "turn_in_place", (0.0, 0.0, -0.6), steps=500),
+    DiagnosticScenarioSpec(
+        "stop_from_0.4",
+        "stop_transition",
+        (0.4, 0.0, 0.0),
+        steps=450,
+        sequence=((0.0, (0.4, 0.0, 0.0)), (4.0, (0.0, 0.0, 0.0))),
+    ),
+    DiagnosticScenarioSpec(
+        "stop_from_0.8",
+        "stop_transition",
+        (0.8, 0.0, 0.0),
+        steps=450,
+        sequence=((0.0, (0.8, 0.0, 0.0)), (4.0, (0.0, 0.0, 0.0))),
+    ),
+)
+
+
+def _finite_stats(values: Sequence[float | None]) -> dict[str, float | int | None]:
+    valid = [float(v) for v in values if v is not None and math.isfinite(float(v))]
+    if not valid:
+        return {"count": 0, "mean": None, "median": None, "min": None, "max": None}
+    arr = np.asarray(valid, dtype=np.float64)
+    return {
+        "count": int(arr.size),
+        "mean": float(np.mean(arr)),
+        "median": float(np.median(arr)),
+        "min": float(np.min(arr)),
+        "max": float(np.max(arr)),
+    }
+
+
+def _episode_failed_step(terminated: np.ndarray, truncated: np.ndarray, reason: np.ndarray) -> np.ndarray:
+    """Match ``assessment.rollout`` failure semantics (falls or non-timeout truncation)."""
+    return terminated | (truncated & (reason != 2))
+
+
+def _episode_fell_step(terminated: np.ndarray, reason: np.ndarray) -> np.ndarray:
+    return terminated & (reason == 1)
+
+
+class LowSpeedDiagnosticObserver:
+    """Measure startup latency and steady-state tracking error for low-speed commands."""
+
+    def __init__(self, spec: DiagnosticScenarioSpec, num_envs: int, step_dt: float) -> None:
+        self.spec = spec
+        self.num_envs = int(num_envs)
+        self.step_dt = float(step_dt)
+        cmd_xy = np.asarray(spec.command[:2], dtype=np.float64)
+        self.target_speed = float(np.linalg.norm(cmd_xy))
+        if self.target_speed <= 1e-6:
+            raise ValueError("low_speed diagnostic requires non-zero planar command")
+        self.direction = cmd_xy / self.target_speed
+        self.perp = np.array([-self.direction[1], self.direction[0]], dtype=np.float64)
+        self.startup_threshold = self.target_speed * float(spec.startup_speed_ratio)
+        self.startup_hold_steps = max(1, int(math.ceil(spec.startup_hold_s / max(self.step_dt, 1e-9))))
+
+        self._streak = np.zeros(self.num_envs, dtype=np.int64)
+        self._startup_time_s = np.full(self.num_envs, np.nan, dtype=np.float64)
+        self._started = np.zeros(self.num_envs, dtype=bool)
+        self._steady_vel_err_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._steady_along_speed_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._steady_signed_along_err_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._steady_lat_err_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._steady_samples = np.zeros(self.num_envs, dtype=np.int64)
+        self._samples = np.zeros(self.num_envs, dtype=np.int64)
+        self._fell = np.zeros(self.num_envs, dtype=bool)
+        self._terminated_bad = np.zeros(self.num_envs, dtype=bool)
+
+    def __call__(
+        self,
+        *,
+        step: int,
+        time_s: float,
+        command: np.ndarray,
+        physical: dict[str, np.ndarray],
+        alive: np.ndarray,
+        terminated: np.ndarray,
+        truncated: np.ndarray,
+        reason: np.ndarray,
+    ) -> None:
+        del step
+        active = np.asarray(alive, dtype=bool)
+        if not active.any():
+            return
+        vel_xy = np.asarray(physical["base_linear_velocity_body"], dtype=np.float64)[:, :2]
+        cmd_xy = np.asarray(command[:2], dtype=np.float64)
+        along = vel_xy @ self.direction
+        lateral = vel_xy @ self.perp
+        vel_err = np.linalg.norm(vel_xy - cmd_xy[None, :], axis=1)
+
+        self._samples[active] += 1
+        # Startup detection: first time along-command speed holds >= threshold for hold_steps.
+        meets = active & (~self._started) & (along >= self.startup_threshold)
+        breaks = active & (~self._started) & (along < self.startup_threshold)
+        self._streak[meets] += 1
+        self._streak[breaks] = 0
+        just_started = meets & (self._streak >= self.startup_hold_steps)
+        if just_started.any():
+            self._started[just_started] = True
+            start_time = max(0.0, float(time_s) - (self.startup_hold_steps - 1) * self.step_dt)
+            self._startup_time_s[just_started] = start_time
+
+        if time_s >= self.spec.steady_start_s - 1e-9:
+            self._steady_vel_err_sum[active] += vel_err[active]
+            self._steady_along_speed_sum[active] += along[active]
+            self._steady_signed_along_err_sum[active] += (along - self.target_speed)[active]
+            self._steady_lat_err_sum[active] += np.abs(lateral)[active]
+            self._steady_samples[active] += 1
+
+        self._fell |= active & _episode_fell_step(terminated, reason)
+        self._terminated_bad |= active & _episode_failed_step(terminated, truncated, reason)
+
+    def finalize(self) -> dict[str, Any]:
+        episodes: list[dict[str, Any]] = []
+        startup_times: list[float | None] = []
+        steady_vel_errors: list[float | None] = []
+        steady_along_speeds: list[float | None] = []
+        steady_signed_errors: list[float | None] = []
+        steady_lat_errors: list[float | None] = []
+        successes: list[bool] = []
+        failed_list: list[bool] = []
+
+        for idx in range(self.num_envs):
+            fell = bool(self._fell[idx])
+            started = bool(self._started[idx])
+            n_steady = int(self._steady_samples[idx])
+            startup_t = float(self._startup_time_s[idx]) if started else None
+            steady_vel = float(self._steady_vel_err_sum[idx] / n_steady) if n_steady > 0 else None
+            steady_along = float(self._steady_along_speed_sum[idx] / n_steady) if n_steady > 0 else None
+            steady_signed = float(self._steady_signed_along_err_sum[idx] / n_steady) if n_steady > 0 else None
+            steady_lat = float(self._steady_lat_err_sum[idx] / n_steady) if n_steady > 0 else None
+
+            # Failing early, never starting within observation window, or never reaching steady window counts as failed.
+            failed = bool(self._terminated_bad[idx] or not started or n_steady == 0)
+            succeeded = not failed
+            startup_times.append(startup_t)
+            steady_vel_errors.append(steady_vel)
+            steady_along_speeds.append(steady_along)
+            steady_signed_errors.append(steady_signed)
+            steady_lat_errors.append(steady_lat)
+            successes.append(succeeded)
+            failed_list.append(failed)
+
+            episodes.append(
+                {
+                    "env_id": idx,
+                    "duration_s": float(self._samples[idx] * self.step_dt),
+                    "fell": fell,
+                    "started": started,
+                    "failed": failed,
+                    "startup_time_s": startup_t,
+                    "steady_samples": n_steady,
+                    "steady_state_vel_error_m_s": steady_vel,
+                    "steady_state_along_speed_m_s": steady_along,
+                    "steady_state_signed_along_error_m_s": steady_signed,
+                    "steady_state_lateral_error_m_s": steady_lat,
+                }
+            )
+
+        return {
+            "summary": {
+                "episodes": self.num_envs,
+                "target_speed_m_s": self.target_speed,
+                "startup_threshold_m_s": self.startup_threshold,
+                "steady_start_s": float(self.spec.steady_start_s),
+                "started_rate": float(np.mean(self._started)),
+                "fall_rate": float(np.mean(self._fell)),
+                "failed_rate": float(np.mean(failed_list)),
+                "success_rate": float(np.mean(successes)),
+                "startup_time_s": _finite_stats(startup_times),
+                "steady_state_vel_error_m_s": _finite_stats(steady_vel_errors),
+                "steady_state_along_speed_m_s": _finite_stats(steady_along_speeds),
+                "steady_state_signed_along_error_m_s": _finite_stats(steady_signed_errors),
+                "steady_state_lateral_error_m_s": _finite_stats(steady_lat_errors),
+            },
+            "episodes": episodes,
+        }
+
+
+class TurnInPlaceDiagnosticObserver:
+    """Measure signed yaw-rate error and peak planar drift during in-place turning."""
+
+    def __init__(self, spec: DiagnosticScenarioSpec, num_envs: int, step_dt: float) -> None:
+        self.spec = spec
+        self.num_envs = int(num_envs)
+        self.step_dt = float(step_dt)
+        self.target_yaw_rate = float(spec.command[2])
+
+        self._origin_xy: np.ndarray | None = None
+        self._prev_heading: np.ndarray | None = None
+        self._net_yaw_rad = np.zeros(self.num_envs, dtype=np.float64)
+        self._max_drift_m = np.zeros(self.num_envs, dtype=np.float64)
+        self._signed_yaw_err_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._abs_yaw_err_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._samples = np.zeros(self.num_envs, dtype=np.int64)
+        self._steady_signed_yaw_err_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._steady_abs_yaw_err_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._steady_yaw_rate_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._steady_samples = np.zeros(self.num_envs, dtype=np.int64)
+        self._fell = np.zeros(self.num_envs, dtype=bool)
+        self._terminated_bad = np.zeros(self.num_envs, dtype=bool)
+
+    def bind_initial_state(self, initial_state: dict[str, Any]) -> None:
+        self._origin_xy = np.asarray(array(initial_state["base_position"]), dtype=np.float64)[:, :2].copy()
+        self._prev_heading = heading_angle(array(initial_state["base_quaternion"])).astype(np.float64, copy=True)
+
+    def __call__(
+        self,
+        *,
+        step: int,
+        time_s: float,
+        command: np.ndarray,
+        physical: dict[str, np.ndarray],
+        alive: np.ndarray,
+        terminated: np.ndarray,
+        truncated: np.ndarray,
+        reason: np.ndarray,
+    ) -> None:
+        del step
+        active = np.asarray(alive, dtype=bool)
+        if not active.any():
+            return
+        pos_xy = np.asarray(physical["base_position"], dtype=np.float64)[:, :2]
+        heading = heading_angle(physical["base_quaternion"]).astype(np.float64)
+        if self._origin_xy is None:
+            self._origin_xy = pos_xy.copy()
+        if self._prev_heading is None:
+            self._prev_heading = heading.copy()
+
+        delta_heading = heading - self._prev_heading
+        unwrapped = np.arctan2(np.sin(delta_heading), np.cos(delta_heading))
+        self._net_yaw_rad[active] += unwrapped[active]
+        self._prev_heading = heading
+
+        drift = np.linalg.norm(pos_xy - self._origin_xy, axis=1)
+        self._max_drift_m[active] = np.maximum(self._max_drift_m[active], drift[active])
+
+        yaw_rate = np.asarray(physical["base_angular_velocity_body"], dtype=np.float64)[:, 2]
+        yaw_diff = yaw_rate - float(command[2])
+        self._signed_yaw_err_sum[active] += yaw_diff[active]
+        self._abs_yaw_err_sum[active] += np.abs(yaw_diff)[active]
+        self._samples[active] += 1
+
+        if time_s >= self.spec.steady_start_s - 1e-9:
+            self._steady_signed_yaw_err_sum[active] += yaw_diff[active]
+            self._steady_abs_yaw_err_sum[active] += np.abs(yaw_diff)[active]
+            self._steady_yaw_rate_sum[active] += yaw_rate[active]
+            self._steady_samples[active] += 1
+
+        self._fell |= active & _episode_fell_step(terminated, reason)
+        self._terminated_bad |= active & _episode_failed_step(terminated, truncated, reason)
+
+    def finalize(self) -> dict[str, Any]:
+        episodes: list[dict[str, Any]] = []
+        signed_all: list[float | None] = []
+        abs_all: list[float | None] = []
+        steady_signed: list[float | None] = []
+        steady_abs: list[float | None] = []
+        steady_rate: list[float | None] = []
+        drifts: list[float | None] = []
+        net_yaw_degs: list[float | None] = []
+        failed_list: list[bool] = []
+
+        for idx in range(self.num_envs):
+            n = int(self._samples[idx])
+            n_steady = int(self._steady_samples[idx])
+            fell = bool(self._fell[idx])
+            failed = bool(self._terminated_bad[idx] or n_steady == 0)
+
+            s_all = float(self._signed_yaw_err_sum[idx] / n) if n > 0 else None
+            a_all = float(self._abs_yaw_err_sum[idx] / n) if n > 0 else None
+            s_st = float(self._steady_signed_yaw_err_sum[idx] / n_steady) if n_steady > 0 else None
+            a_st = float(self._steady_abs_yaw_err_sum[idx] / n_steady) if n_steady > 0 else None
+            r_st = float(self._steady_yaw_rate_sum[idx] / n_steady) if n_steady > 0 else None
+            drift = float(self._max_drift_m[idx]) if n > 0 else None
+            net_deg = float(np.rad2deg(self._net_yaw_rad[idx])) if n > 0 else None
+
+            signed_all.append(s_all)
+            abs_all.append(a_all)
+            steady_signed.append(s_st)
+            steady_abs.append(a_st)
+            steady_rate.append(r_st)
+            drifts.append(drift)
+            net_yaw_degs.append(net_deg)
+            failed_list.append(failed)
+
+            episodes.append(
+                {
+                    "env_id": idx,
+                    "duration_s": float(n * self.step_dt),
+                    "fell": fell,
+                    "failed": failed,
+                    "signed_yaw_error_rad_s": s_all,
+                    "abs_yaw_error_rad_s": a_all,
+                    "steady_samples": n_steady,
+                    "steady_state_signed_yaw_error_rad_s": s_st,
+                    "steady_state_abs_yaw_error_rad_s": a_st,
+                    "steady_state_yaw_rate_rad_s": r_st,
+                    "net_yaw_deg": net_deg,
+                    "max_translation_drift_m": drift,
+                }
+            )
+
+        return {
+            "summary": {
+                "episodes": self.num_envs,
+                "target_yaw_rate_rad_s": self.target_yaw_rate,
+                "steady_start_s": float(self.spec.steady_start_s),
+                "fall_rate": float(np.mean(self._fell)),
+                "failed_rate": float(np.mean(failed_list)),
+                "signed_yaw_error_rad_s": _finite_stats(signed_all),
+                "abs_yaw_error_rad_s": _finite_stats(abs_all),
+                "steady_state_signed_yaw_error_rad_s": _finite_stats(steady_signed),
+                "steady_state_abs_yaw_error_rad_s": _finite_stats(steady_abs),
+                "steady_state_yaw_rate_rad_s": _finite_stats(steady_rate),
+                "net_yaw_deg": _finite_stats(net_yaw_degs),
+                "max_translation_drift_m": _finite_stats(drifts),
+            },
+            "episodes": episodes,
+        }
+
+
+class StopTransitionDiagnosticObserver:
+    """Measure braking distance, settling time, and fall rate from raw zero-command onset."""
+
+    def __init__(self, spec: DiagnosticScenarioSpec, num_envs: int, step_dt: float) -> None:
+        self.spec = spec
+        self.num_envs = int(num_envs)
+        self.step_dt = float(step_dt)
+        self.stop_cmd_time_s, pre_cmd = self._resolve_stop_onset(spec.sequence)
+        pre_xy = np.asarray(pre_cmd[:2], dtype=np.float64)
+        norm = float(np.linalg.norm(pre_xy))
+        self.direction = pre_xy / norm if norm > 1e-6 else np.array([1.0, 0.0], dtype=np.float64)
+        self.settle_hold_steps = max(1, int(math.ceil(spec.settle_hold_s / max(self.step_dt, 1e-9))))
+
+        self._prev_pos_xy: np.ndarray | None = None
+        self._prev_speed = np.zeros(self.num_envs, dtype=np.float64)
+        self._stop_entered = np.zeros(self.num_envs, dtype=bool)
+        self._stop_origin_xy = np.full((self.num_envs, 2), np.nan, dtype=np.float64)
+        self._pre_stop_speed = np.full(self.num_envs, np.nan, dtype=np.float64)
+        self._max_along_dist = np.full(self.num_envs, np.nan, dtype=np.float64)
+        self._max_euclid_dist = np.full(self.num_envs, np.nan, dtype=np.float64)
+        self._settle_streak = np.zeros(self.num_envs, dtype=np.int64)
+        self._settled = np.zeros(self.num_envs, dtype=bool)
+        self._settling_time_s = np.full(self.num_envs, np.nan, dtype=np.float64)
+        self._samples = np.zeros(self.num_envs, dtype=np.int64)
+        self._pre_stop_fell = np.zeros(self.num_envs, dtype=bool)
+        self._post_stop_fell = np.zeros(self.num_envs, dtype=bool)
+        self._pre_stop_bad = np.zeros(self.num_envs, dtype=bool)
+        self._post_stop_bad = np.zeros(self.num_envs, dtype=bool)
+
+    @staticmethod
+    def _resolve_stop_onset(
+        sequence: Sequence[tuple[float, tuple[float, float, float]]] | None,
+    ) -> tuple[float, tuple[float, float, float]]:
+        if not sequence:
+            raise ValueError("stop_transition observer requires a command sequence")
+        ordered = sorted(sequence, key=lambda item: float(item[0]))
+        prev_cmd = ordered[0][1]
+        for begin, cmd in ordered:
+            if float(np.linalg.norm(np.asarray(cmd, dtype=np.float64))) < 1e-6 and float(begin) > 0.0:
+                return float(begin), prev_cmd
+            prev_cmd = cmd
+        raise ValueError("stop_transition sequence must include a zero command at t > 0")
+
+    def bind_initial_state(self, initial_state: dict[str, Any]) -> None:
+        self._prev_pos_xy = np.asarray(array(initial_state["base_position"]), dtype=np.float64)[:, :2].copy()
+
+    def __call__(
+        self,
+        *,
+        step: int,
+        time_s: float,
+        command: np.ndarray,
+        physical: dict[str, np.ndarray],
+        alive: np.ndarray,
+        terminated: np.ndarray,
+        truncated: np.ndarray,
+        reason: np.ndarray,
+    ) -> None:
+        del step, command
+        active = np.asarray(alive, dtype=bool)
+        if not active.any():
+            return
+        pos_xy = np.asarray(physical["base_position"], dtype=np.float64)[:, :2]
+        vel_xy = np.asarray(physical["base_linear_velocity_body"], dtype=np.float64)[:, :2]
+        speed = np.linalg.norm(vel_xy, axis=1)
+        yaw_abs = np.abs(np.asarray(physical["base_angular_velocity_body"], dtype=np.float64)[:, 2])
+
+        self._samples[active] += 1
+        step_fell = _episode_fell_step(terminated, reason)
+        step_bad = _episode_failed_step(terminated, truncated, reason)
+
+        if time_s < self.stop_cmd_time_s - 1e-9:
+            self._pre_stop_fell |= active & step_fell
+            self._pre_stop_bad |= active & step_bad
+            self._prev_pos_xy = pos_xy.copy()
+            self._prev_speed = speed.copy()
+            return
+
+        entering = active & (~self._stop_entered)
+        if entering.any():
+            origin = self._prev_pos_xy if self._prev_pos_xy is not None else pos_xy
+            self._stop_origin_xy[entering] = origin[entering]
+            self._pre_stop_speed[entering] = self._prev_speed[entering]
+            self._max_along_dist[entering] = 0.0
+            self._max_euclid_dist[entering] = 0.0
+            self._stop_entered[entering] = True
+
+        in_stop = active & self._stop_entered
+        disp = pos_xy - self._stop_origin_xy
+        along = disp @ self.direction
+        euclid = np.linalg.norm(disp, axis=1)
+        self._max_along_dist[in_stop] = np.maximum(self._max_along_dist[in_stop], along[in_stop])
+        self._max_euclid_dist[in_stop] = np.maximum(self._max_euclid_dist[in_stop], euclid[in_stop])
+
+        self._post_stop_fell |= in_stop & step_fell
+        self._post_stop_bad |= in_stop & step_bad
+
+        # A step that ends in a fall/failure cannot count toward settling.
+        calm = (
+            in_stop
+            & (~step_bad)
+            & (~self._settled)
+            & (speed <= self.spec.settle_lin_tol_m_s)
+            & (yaw_abs <= self.spec.settle_yaw_tol_rad_s)
+        )
+        not_calm = in_stop & (~self._settled) & (~calm)
+        self._settle_streak[calm] += 1
+        self._settle_streak[not_calm] = 0
+        just_settled = calm & (self._settle_streak >= self.settle_hold_steps)
+        if just_settled.any():
+            self._settled[just_settled] = True
+            # Measure settling onset relative to raw zero-command onset time.
+            onset_time = max(
+                self.stop_cmd_time_s,
+                float(time_s) - (self.settle_hold_steps - 1) * self.step_dt,
+            )
+            self._settling_time_s[just_settled] = onset_time - self.stop_cmd_time_s
+
+        self._prev_pos_xy = pos_xy.copy()
+        self._prev_speed = speed.copy()
+
+    def finalize(self) -> dict[str, Any]:
+        episodes: list[dict[str, Any]] = []
+        along_dists: list[float | None] = []
+        euclid_dists: list[float | None] = []
+        settling_times: list[float | None] = []
+        pre_speeds: list[float | None] = []
+        fell_any: list[bool] = []
+        failed_list: list[bool] = []
+        success_list: list[bool] = []
+
+        for idx in range(self.num_envs):
+            entered = bool(self._stop_entered[idx])
+            pre_fell = bool(self._pre_stop_fell[idx])
+            post_fell = bool(self._post_stop_fell[idx])
+            fell = pre_fell or post_fell
+            pre_bad = bool(self._pre_stop_bad[idx])
+            post_bad = bool(self._post_stop_bad[idx])
+            # Falling after briefly settling still counts as a failed stop episode.
+            settled = bool(self._settled[idx] and not pre_bad and not post_bad)
+            failed = bool(pre_bad or post_bad or not entered or not settled)
+
+            d_along = float(self._max_along_dist[idx]) if entered and not pre_bad else None
+            d_euclid = float(self._max_euclid_dist[idx]) if entered and not pre_bad else None
+            t_settle = float(self._settling_time_s[idx]) if settled else None
+            v_pre = float(self._pre_stop_speed[idx]) if entered and not pre_bad else None
+
+            along_dists.append(d_along)
+            euclid_dists.append(d_euclid)
+            settling_times.append(t_settle)
+            pre_speeds.append(v_pre)
+            fell_any.append(fell)
+            failed_list.append(failed)
+            success_list.append(not failed)
+
+            episodes.append(
+                {
+                    "env_id": idx,
+                    "duration_s": float(self._samples[idx] * self.step_dt),
+                    "entered_stop": entered,
+                    "pre_stop_fell": pre_fell,
+                    "post_stop_fell": post_fell,
+                    "fell": fell,
+                    "settled": settled,
+                    "failed": failed,
+                    "pre_stop_speed_m_s": v_pre,
+                    "stopping_distance_along_m": d_along,
+                    "stopping_distance_euclidean_m": d_euclid,
+                    "settling_time_s": t_settle,
+                }
+            )
+
+        return {
+            "summary": {
+                "episodes": self.num_envs,
+                "stop_cmd_time_s": float(self.stop_cmd_time_s),
+                "pre_stop_fall_rate": float(np.mean(self._pre_stop_fell)),
+                "post_stop_fall_rate": float(np.mean(self._post_stop_fell)),
+                "fall_rate": float(np.mean(fell_any)),
+                "settled_rate": float(np.mean(success_list)),
+                "unsettled_or_failed_rate": float(np.mean(failed_list)),
+                "pre_stop_speed_m_s": _finite_stats(pre_speeds),
+                "stopping_distance_along_m": _finite_stats(along_dists),
+                "stopping_distance_euclidean_m": _finite_stats(euclid_dists),
+                "settling_time_s": _finite_stats(settling_times),
+            },
+            "episodes": episodes,
+        }
+
+
+def make_diagnostic_observer(spec: DiagnosticScenarioSpec, num_envs: int, step_dt: float):
+    if spec.kind == "low_speed":
+        return LowSpeedDiagnosticObserver(spec, num_envs, step_dt)
+    if spec.kind == "turn_in_place":
+        return TurnInPlaceDiagnosticObserver(spec, num_envs, step_dt)
+    if spec.kind == "stop_transition":
+        return StopTransitionDiagnosticObserver(spec, num_envs, step_dt)
+    raise ValueError(f"unsupported diagnostic kind {spec.kind!r}")
+
+
+class OnnxDiagnosticPolicy:
+    """Batch-compatible ONNX policy callable matching ``assessment.rollout``."""
+
+    def __init__(self, policy_path: Path) -> None:
+        import onnxruntime as ort
+        from gobot.rl.policy import PolicyManifest, policy_manifest_from_onnx_metadata
+
+        self.policy_path = Path(policy_path).resolve()
+        self.session = ort.InferenceSession(str(self.policy_path), providers=["CPUExecutionProvider"])
+        self.input_name = self.session.get_inputs()[0].name
+        manifest = policy_manifest_from_onnx_metadata(self.session.get_modelmeta().custom_metadata_map)
+        if manifest is None:
+            sidecar = self.policy_path.with_name(self.policy_path.name + ".manifest.json")
+            if sidecar.exists():
+                manifest = PolicyManifest.from_json(sidecar.read_text(encoding="utf-8"))
+        if manifest is None:
+            raise ValueError(f"ONNX policy {self.policy_path} has no Gobot manifest metadata or sidecar")
+        self.manifest = manifest
+
+    def __call__(self, observation: Any) -> np.ndarray:
+        obs = array(observation).astype(np.float32, copy=False)
+        if obs.ndim == 1:
+            obs = obs[None, :]
+        return np.asarray(self.session.run(None, {self.input_name: obs})[0], dtype=np.float32)
+
+
+def _git_head_short(repo_root: Path) -> str | None:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=repo_root,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        return out or None
+    except Exception:
+        return None
+
+
+def _build_env_cfg_for_manifest(
+    manifest: Any,
+    *,
+    robot: str | None,
+    terrain: str,
+    experiment_info: dict[str, Any] | None = None,
+):
+    from ..presets import Experiment, task_config
+
+    if experiment_info is not None:
+        exp = Experiment(**experiment_info)
+        cfg = task_config(exp, play=True)
+    else:
+        robot_name = robot or str(manifest.extras.get("robot_name") or "g1")
+        stage = "flat" if "flat" in str(manifest.task_name) else "rough"
+        exp = Experiment(robot=robot_name, stage=stage)
+        cfg = task_config(exp, play=True)
+
+    # Preserve policy-expected observation layout and task name while switching terrain geometry.
+    cfg.name = str(manifest.task_name)
+    if "include_height_scan" in manifest.extras:
+        cfg.observations.include_height_scan = bool(manifest.extras["include_height_scan"])
+    if "include_base_lin_vel" in manifest.extras:
+        cfg.observations.include_base_lin_vel = bool(manifest.extras["include_base_lin_vel"])
+    if "history_length" in manifest.extras:
+        cfg.observations.history_length = int(manifest.extras["history_length"])
+    if "height_scan_max_distance" in manifest.extras:
+        cfg.observations.terrain_scan_max_distance = float(manifest.extras["height_scan_max_distance"])
+    if isinstance(manifest.control, dict) and "action_clip" in manifest.control:
+        cfg.action_clip = manifest.control["action_clip"]
+
+    fixed_commands(cfg)
+    cfg.episode_length_s = 1e9
+    cfg.terrain_out_of_bounds = False
+    cfg.spawn_jitter = 0.0
+    if terrain == "flat":
+        cfg.scene_path = task_config(Experiment(robot=exp.robot, stage="flat"), play=True).scene_path
+    else:
+        cfg.scene_path = task_config(Experiment(robot=exp.robot, stage="rough"), play=True).scene_path
+    return exp, cfg
+
+
+def run_diagnostic_scenario(
+    env: Any,
+    policy: Any,
+    spec: DiagnosticScenarioSpec,
+    *,
+    seed: int = 71,
+) -> dict[str, Any]:
+    """Execute one diagnostic scenario through ``assessment.rollout`` and collect per-episode metrics."""
+    observer = make_diagnostic_observer(spec, env.num_envs, env.step_dt)
+
+    # Capture initial spawn state cleanly by wrapping reset once or reading on first step.
+    original_reset = env.reset
+
+    def _reset_and_bind(*args, **kwargs):
+        result = original_reset(*args, **kwargs)
+        if hasattr(observer, "bind_initial_state"):
+            observer.bind_initial_state(env.locomotion_state())
+        return result
+
+    env.reset = _reset_and_bind
+    try:
+        seq = [(float(t), tuple(float(x) for x in cmd)) for t, cmd in spec.sequence] if spec.sequence else None
+        base = rollout(
+            env,
+            policy,
+            command=spec.command,
+            steps=spec.steps,
+            route=False,
+            seed=seed,
+            sequence=seq,
+            warmup_s=spec.steady_start_s,
+            step_observer=observer,
+        )
+    finally:
+        env.reset = original_reset
+
+    diag = observer.finalize()
+    return {
+        "name": spec.name,
+        "kind": spec.kind,
+        "command": list(spec.command),
+        "sequence": [[float(t), list(cmd)] for t, cmd in spec.sequence] if spec.sequence else None,
+        "steps": int(spec.steps),
+        "duration_s": float(spec.steps * env.step_dt),
+        "summary": diag["summary"],
+        "episodes": diag["episodes"],
+        "rollout": {
+            "admission": base["admission"],
+            "survival": base["survival"],
+            "fall_rate": base["fall_rate"],
+            "velocity_error": base["velocity_error"],
+            "yaw_error": base["yaw_error"],
+            "yaw_rate_bias_rad_s": base["yaw_rate_bias_rad_s"],
+            "foot_slip_m2_s2": base["foot_slip_m2_s2"],
+            "minimum_base_clearance_m": base["minimum_base_clearance_m"],
+            "gait": base["gait"],
+            "failure_reasons": base["failure_reasons"],
+        },
+    }
+
+
+def evaluate_diagnostics(
+    policy_path: Path,
+    output: Path | None = None,
+    *,
+    scenarios: Sequence[DiagnosticScenarioSpec] = DEFAULT_G1_DIAGNOSTIC_SCENARIOS,
+    num_envs: int = 16,
+    seed: int = 71,
+    backend: str = "mujoco-warp",
+    device: str = "cuda:0",
+    terrain: str = "flat",
+    robot: str | None = None,
+    allow_model_change: bool = False,
+) -> dict[str, Any]:
+    """Run the structured diagnostic suite for an ONNX policy or PPO checkpoint."""
+    import torch
+    from gobot.rl.checkpoint_policy import CheckpointPolicy
+    from gobot.rl.locomotion import make_velocity_env
+    from gobot.rl.locomotion.manifest import validate_policy
+    from gobot.rl.locomotion.robot_model import robot_physics_digest
+    from gobot.rl.policy import policy_manifest_from_checkpoint
+
+    if num_envs < 1:
+        raise ValueError(f"num_envs must be positive, got {num_envs}")
+    if terrain not in {"flat", "rough"}:
+        raise ValueError(f"diagnostic terrain must be 'flat' or 'rough', got {terrain!r}")
+
+    policy_path = Path(policy_path).resolve()
+    if policy_path.suffix.lower() == ".onnx":
+        policy = OnnxDiagnosticPolicy(policy_path)
+        manifest = policy.manifest
+        policy_format = "onnx"
+        experiment_info = None
+        checkpoint_iter = None
+    else:
+        payload = torch.load(policy_path, map_location="cpu", weights_only=False)
+        manifest = policy_manifest_from_checkpoint(payload)
+        policy = CheckpointPolicy(payload["actor_state_dict"], manifest).eval().to(device)
+        policy_format = "checkpoint"
+        experiment_info = payload.get("infos", {}).get("experiment")
+        checkpoint_iter = payload.get("iter")
+
+    exp, cfg = _build_env_cfg_for_manifest(
+        manifest,
+        robot=robot,
+        terrain=terrain,
+        experiment_info=experiment_info,
+    )
+    max_steps = max(spec.steps for spec in scenarios)
+    seconds = max_steps * float(manifest.physics_dt) * int(manifest.decimation)
+    eval_root = Path(cfg.project_path) / "assets" / "evaluation"
+    eval_root.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(dir=eval_root, prefix="diag-") as directory:
+        cfg.scene_path = evaluation_scene(
+            cfg,
+            directory,
+            seed,
+            continuous=(terrain == "flat"),
+            speed=1.5,
+            seconds=max(seconds, 12.0),
+            slope=0.0,
+        )
+        env = make_velocity_env(
+            cfg,
+            num_envs=num_envs,
+            backend=backend,
+            device=device,
+            seed=seed,
+            collect_step_extras=False,
+        )
+        try:
+            validate_policy(manifest, env, cfg, allow_model_change=allow_model_change)
+            runtime_digest = robot_physics_digest(env.compiled_artifact, cfg.robot_name)
+            rows, cols = env.terrain_grid_shape
+            indices = np.arange(num_envs) % (rows * cols)
+            env.set_terrain_assignments(indices // cols, indices % cols, fixed=True)
+
+            results: list[dict[str, Any]] = []
+            for spec in scenarios:
+                cfg.spawn_offset_xy = (0.0, 0.0)
+                results.append(run_diagnostic_scenario(env, policy, spec, seed=seed))
+
+            report = {
+                "schema_version": 1,
+                "protocol": "locomotion_diagnostics_v1",
+                "git_commit": _git_head_short(Path(__file__).resolve().parents[5]),
+                "policy_path": str(policy_path),
+                "policy_format": policy_format,
+                "checkpoint_iteration": checkpoint_iter,
+                "robot": exp.robot,
+                "task_name": str(cfg.name),
+                "terrain": terrain,
+                "backend": backend,
+                "device": device,
+                "seed": int(seed),
+                "num_envs": int(num_envs),
+                "step_dt": float(env.step_dt),
+                "manifest_robot_digest": manifest.scene_digest,
+                "runtime_robot_digest": runtime_digest,
+                "model_changed": manifest.scene_digest != runtime_digest,
+                "scenarios": results,
+            }
+            if output is not None:
+                output_path = Path(output)
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                output_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            return report
+        finally:
+            env.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--policy", type=Path, required=True, help="Path to .onnx policy or .pt checkpoint")
+    parser.add_argument("--output", type=Path, required=True, help="Output JSON report path")
+    parser.add_argument("--robot", choices=("g1", "go1"), default=None)
+    parser.add_argument("--terrain", choices=("flat", "rough"), default="flat")
+    parser.add_argument("--backend", choices=("mujoco-warp", "mujoco-cpu"), default="mujoco-warp")
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--num-envs", type=int, default=16)
+    parser.add_argument("--seed", type=int, default=71)
+    parser.add_argument("--allow-model-change", action="store_true")
+    args = parser.parse_args()
+
+    report = evaluate_diagnostics(
+        args.policy,
+        args.output,
+        num_envs=args.num_envs,
+        seed=args.seed,
+        backend=args.backend,
+        device=args.device,
+        terrain=args.terrain,
+        robot=args.robot,
+        allow_model_change=args.allow_model_change,
+    )
+    compact = [
+        {"name": s["name"], "kind": s["kind"], "summary": s["summary"], "gait_landings": s["rollout"]["gait"].get("landings")}
+        for s in report["scenarios"]
+    ]
+    print(json.dumps(compact, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -76,7 +76,7 @@ def heading_angle(quaternion):
 
 
 def rollout(env, policy, *, command, steps, route=False, seed=71, sequence=None, reference=None,
-            route_half_length=3.25, route_half_width=3.5, warmup_s=2.):
+            route_half_length=3.25, route_half_width=3.5, warmup_s=2., step_observer=None):
     count = env.num_envs
     feet = len(env.cfg_obj.robot.feet)
     gait = (BipedGaitMetrics if feet == 2 else QuadrupedGaitMetrics)(count,env.step_dt)
@@ -138,7 +138,19 @@ def rollout(env, policy, *, command, steps, route=False, seed=71, sequence=None,
                 if step*env.step_dt-begin>=2:
                     stop_speed[alive]+=np.linalg.norm(velocity,axis=1)[alive];stop_samples[alive]+=1
             term=array(state.terminated).astype(bool); timeout=array(state.truncated).astype(bool)
-            reasons[alive & (term|timeout)] = array(state.info['reset_reason'])[alive & (term|timeout)]
+            step_reason=array(state.info['reset_reason'])
+            if step_observer is not None:
+                step_observer(
+                    step=step,
+                    time_s=step*env.step_dt,
+                    command=current,
+                    physical=physical,
+                    alive=alive,
+                    terminated=term,
+                    truncated=timeout,
+                    reason=step_reason,
+                )
+            reasons[alive & (term|timeout)] = step_reason[alive & (term|timeout)]
             falls |= alive & term & (reasons==1)
             failed |= alive & (term | (timeout & (reasons!=2)))
             alive &= ~(term|timeout)
