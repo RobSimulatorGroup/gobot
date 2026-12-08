@@ -928,6 +928,7 @@ if(GOB_BUILD_MUJOCO)
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_tracking_distributed.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_tracking_playback.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_tracking_ppo.py
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_terrain_grid.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_training_log.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_training_terrain.py)
     set_tests_properties(test_python_mujoco_and_rl_cpu PROPERTIES

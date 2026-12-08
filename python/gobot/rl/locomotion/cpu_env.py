@@ -35,11 +35,26 @@ from gobot.rl.locomotion.math import (
 from .config import VELOCITY_REWARD_TERM_NAMES, VelocityTaskCfg
 from .gait import bound_gait_score_numpy
 from .terms import posture_std, locomotion_failure_mask
-from .curriculum import command_displacement_step, displacement_masks
-from .scene import prepare_velocity_scene
+from .curriculum import (
+    apply_command_curriculum,
+    command_displacement_step,
+    displacement_masks,
+    next_terrain_level_scalar,
+    running_terrain_allowed_mask,
+)
+from .scene import (
+    prepare_velocity_scene,
+    terrain_generator_config,
+    terrain_spawn_origins,
+)
+from .terrain_grid import (
+    TerrainGridSpec,
+    validate_terrain_assignments,
+)
 from .training_state import (
-    build_terrain_curriculum_state,
-    restore_terrain_curriculum_assignments,
+    build_env_training_state,
+    env_training_restore_summary,
+    restore_env_training_state,
 )
 
 _TASK_PARAM = {
@@ -152,11 +167,15 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             self.cfg_obj,
             context=context,
         )
-        self._terrain_config = self._read_terrain_generator_config()
-        self._spawn_origins = self._load_spawn_origins()
-        self._spawn_grid_shape = self._infer_spawn_grid_shape()
+        self._terrain_config = terrain_generator_config(self._runtime_terrain_node)
+        self._spawn_origins = terrain_spawn_origins(self._runtime_terrain_node)
+        self._terrain_grid = TerrainGridSpec.from_terrain_data(
+            self._terrain_config,
+            self._spawn_origins,
+        )
+        self._spawn_grid_shape = (self._terrain_grid.rows, self._terrain_grid.cols)
         self._initialize_spawn_assignments()
-        self._spawn_difficulties = self._spawn_difficulty_scores()
+        self._spawn_difficulties = self._terrain_grid.difficulty_scores()
         max_difficulty = max(float(np.max(self._spawn_difficulties)), 1.0e-6)
         self._spawn_levels = np.clip(self._spawn_difficulties / max_difficulty, 0.0, 1.0).astype(np.float32)
 
@@ -639,8 +658,12 @@ class CpuVelocityEnv(LocomotionBatchEnv):
     def _limit_running_commands(self):
         if not self.cfg_obj.running_terrain_types:
             return
-        allowed = np.isin(self._spawn_type_cols, self.cfg_obj.running_terrain_types)
-        allowed &= (self._spawn_type_cols == 0) | (self._spawn_env_levels <= self.cfg_obj.max_running_terrain_level)
+        allowed = running_terrain_allowed_mask(
+            self._spawn_type_cols,
+            self._spawn_env_levels,
+            allowed_types=self.cfg_obj.running_terrain_types,
+            max_running_level=self.cfg_obj.max_running_terrain_level,
+        )
         self.backend.state.command[~allowed, 0] = np.minimum(self.backend.state.command[~allowed, 0], 1.2)
         self.backend.state.command_is_run_env[~allowed] = False
 
@@ -681,13 +704,17 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         return self._spawn_env_levels.copy(), self._spawn_type_cols.copy()
 
     def set_terrain_assignments(self, levels, types, *, fixed=False):
-        levels, types = np.asarray(levels, dtype=np.int64), np.asarray(types, dtype=np.int64)
         rows, cols = self._spawn_grid_shape
-        if levels.shape != (self.num_envs,) or types.shape != levels.shape or np.any((levels < 0) | (levels >= rows)) or np.any((types < 0) | (types >= cols)):
-            raise ValueError("terrain assignments must contain one valid cell per environment")
+        levels_np, types_np = validate_terrain_assignments(
+            levels,
+            types,
+            num_envs=self.num_envs,
+            rows=rows,
+            cols=cols,
+        )
         self._fixed_terrain_assignments = bool(fixed)
-        self._spawn_env_levels[:] = levels
-        self._spawn_type_cols[:] = types
+        self._spawn_env_levels[:] = levels_np
+        self._spawn_type_cols[:] = types_np
 
     def close(self) -> None:
         backend = getattr(self, "backend", None)
@@ -701,53 +728,45 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         self._apply_command_curriculum()
 
     def training_state_dict(self) -> dict[str, Any]:
-        return {
-            "version": 3,
-            "backend": "mujoco-cpu",
-            "num_envs": self.num_envs,
-            "common_step_counter": int(self.common_step_counter),
-            "training_profile": self.cfg_obj.training_profile,
-            "profile_step_counter": int(self.profile_step_counter),
-            "terrain_curriculum": build_terrain_curriculum_state(
-                self._spawn_env_levels,
-                self._spawn_type_cols,
-                rows=self._spawn_grid_shape[0],
-                cols=self._spawn_grid_shape[1],
-            ),
-            "rng_state": self._rng.bit_generator.state,
-            "command_rng_state": self.backend.command_random_state(),
-        }
+        return build_env_training_state(
+            backend="mujoco-cpu",
+            num_envs=self.num_envs,
+            common_step_counter=self.common_step_counter,
+            training_profile=self.cfg_obj.training_profile,
+            profile_step_counter=self.profile_step_counter,
+            levels=self._spawn_env_levels,
+            terrain_types=self._spawn_type_cols,
+            rows=self._spawn_grid_shape[0],
+            cols=self._spawn_grid_shape[1],
+            extra={
+                "rng_state": self._rng.bit_generator.state,
+                "command_rng_state": self.backend.command_random_state(),
+            },
+        )
 
     def load_training_state_dict(self, state: Mapping[str, Any]) -> dict[str, Any]:
-        for key, expected in (("version", 3), ("backend", "mujoco-cpu"),
-                              ("num_envs", self.num_envs), ("training_profile", self.cfg_obj.training_profile)):
-            if state.get(key) != expected:
-                raise RuntimeError(f"checkpoint {key} does not match the environment")
-        self.profile_step_counter = int(state["profile_step_counter"])
-        self.set_training_progress(int(state["common_step_counter"]))
-        terrain_state = state["terrain_curriculum"]
-        if not isinstance(terrain_state, Mapping):
-            raise ValueError("checkpoint requires terrain curriculum state")
-
         rows, cols = self._spawn_grid_shape
-        levels, terrain_types = restore_terrain_curriculum_assignments(
-            terrain_state,
-            self._spawn_env_levels,
-            self._spawn_type_cols,
+        restored = restore_env_training_state(
+            state,
+            backend="mujoco-cpu",
+            num_envs=self.num_envs,
+            training_profile=self.cfg_obj.training_profile,
+            current_levels=self._spawn_env_levels,
+            current_types=self._spawn_type_cols,
             rows=rows,
             cols=cols,
         )
-        np.copyto(self._spawn_env_levels, levels)
-        np.copyto(self._spawn_type_cols, terrain_types)
+        self.profile_step_counter = restored.profile_step_counter
+        self.set_training_progress(restored.common_step_counter)
+        np.copyto(self._spawn_env_levels, restored.levels)
+        np.copyto(self._spawn_type_cols, restored.terrain_types)
         self._rng.bit_generator.state = dict(state["rng_state"])
         self.backend.restore_command_random_state(state["command_rng_state"])
         self.reset()
-        return {
-            "common_step_counter": int(self.common_step_counter),
-            "profile_curriculum": "exact",
-            "terrain_curriculum": "exact",
-            "mean_terrain_level": float(np.mean(self._spawn_env_levels)),
-        }
+        return env_training_restore_summary(
+            restored,
+            mean_terrain_level=float(np.mean(self._spawn_env_levels)),
+        )
 
     def _step_log_info(self, batch_state: Any, reset_reason: np.ndarray, log_values: Mapping[str, float]) -> dict[str, np.ndarray]:
         command = np.asarray(batch_state.command, dtype=np.float32)
@@ -1034,52 +1053,6 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         )
         self._apply_command_curriculum()
 
-    def _read_terrain_generator_config(self) -> dict[str, Any]:
-        config = self._runtime_terrain_node.generator_config
-        properties = config.get("properties", config)
-        if not isinstance(properties, Mapping):
-            raise RuntimeError("Gobot scene terrain generator metadata is invalid")
-        return dict(properties)
-
-    def _load_spawn_origins(self) -> np.ndarray:
-        terrain = self._runtime_terrain_node
-        origins = np.asarray(getattr(terrain, "spawn_origins", []), dtype=np.float64)
-        if origins.ndim != 2 or origins.shape[1] != 3 or origins.shape[0] == 0:
-            return np.zeros((1, 3), dtype=np.float64)
-        return origins
-
-    def _infer_spawn_grid_shape(self) -> tuple[int, int]:
-        unique_x = np.unique(np.round(self._spawn_origins[:, 0], 6))
-        unique_y = np.unique(np.round(self._spawn_origins[:, 1], 6))
-        if unique_x.size * unique_y.size == self._spawn_origins.shape[0]:
-            return (int(unique_x.size), int(unique_y.size))
-        return (int(self._spawn_origins.shape[0]), 1)
-
-    @staticmethod
-    def _proportional_counts(count: int, proportions: Sequence[float]) -> np.ndarray:
-        proportions_np = np.asarray(proportions, dtype=np.float64).reshape(-1)
-        if proportions_np.size == 0:
-            return np.zeros((0,), dtype=np.int64)
-        proportions_np = np.maximum(proportions_np, 0.0)
-        if not np.any(proportions_np > 0.0):
-            proportions_np[:] = 1.0
-        proportions_np /= np.sum(proportions_np)
-        if count >= proportions_np.size:
-            counts = np.ones(proportions_np.size, dtype=np.int64)
-            remaining = int(count) - proportions_np.size
-        else:
-            counts = np.zeros(proportions_np.size, dtype=np.int64)
-            remaining = int(count)
-        if remaining > 0:
-            ideal = proportions_np * remaining
-            floor = np.floor(ideal).astype(np.int64)
-            counts += floor
-            leftover = remaining - int(np.sum(floor))
-            if leftover > 0:
-                order = np.argsort(-(ideal - floor))
-                counts[order[:leftover]] += 1
-        return counts
-
     def _initialize_spawn_assignments(self) -> None:
         rows, cols = self._spawn_grid_shape
         if rows <= 0 or cols <= 0:
@@ -1089,51 +1062,24 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             self._spawn_type_cols[:] = rng.integers(0, cols, size=self.num_envs).astype(np.int64)
             self._spawn_env_levels[:] = rng.integers(0, rows, size=self.num_envs).astype(np.int64)
             return
-        sub_terrains = self._terrain_config.get("sub_terrains", [])
-        proportions = [
-            float(sub_cfg.get("proportion", 1.0))
-            for sub_cfg in sub_terrains[:cols]
-            if isinstance(sub_cfg, Mapping)
-        ]
-        type_counts = self._proportional_counts(
+        self._spawn_type_cols[:] = self._terrain_grid.assign_curriculum_types(
             self.num_envs,
-            proportions if len(proportions) == cols else [1.0] * cols,
+            fallback="proportional",
         )
-        types = np.repeat(np.arange(cols, dtype=np.int64), type_counts)
-        if types.size < self.num_envs:
-            types = np.pad(types, (0, self.num_envs - types.size), mode="wrap")
-        self._spawn_type_cols[:] = types[: self.num_envs]
         max_init_level_cfg = self.cfg_obj.max_init_terrain_level
         max_init_level = rows - 1 if max_init_level_cfg is None else min(int(max_init_level_cfg), rows - 1)
         self._spawn_env_levels[:] = rng.integers(0, max_init_level + 1, size=self.num_envs).astype(np.int64)
 
-    def _spawn_difficulty_scores(self) -> np.ndarray:
-        rows, cols = self._spawn_grid_shape
-        if rows > 0 and cols > 0 and rows * cols == self._spawn_origins.shape[0]:
-            return np.repeat(np.arange(rows, dtype=np.float32), cols)
-        return np.zeros(self._spawn_origins.shape[0], dtype=np.float32)
-
-    def _terrain_patch_size(self) -> tuple[float, float]:
-        patch_size = np.asarray(
-            self._terrain_config.get("patch_size", (8.0, 8.0)),
-            dtype=np.float64,
-        ).reshape(-1)
-        if patch_size.size != 2 or not np.all(np.isfinite(patch_size)):
-            raise RuntimeError("Gobot scene terrain generator has an invalid patch_size")
-        return (float(patch_size[0]), float(patch_size[1]))
-
     def _terrain_out_of_bounds(self, state: Any) -> np.ndarray:
         if not self.cfg_obj.terrain_out_of_bounds:
             return np.zeros((self.num_envs,), dtype=bool)
-        buffer = float(self.cfg_obj.terrain_distance_buffer)
         base_pos = np.asarray(state.base_position, dtype=np.float32)
         if base_pos.shape[0] != self.num_envs or base_pos.shape[1] < 2:
             return np.zeros((self.num_envs,), dtype=bool)
-        rows, cols = self._spawn_grid_shape
-        patch_x, patch_y = self._terrain_patch_size()
-        border = float(self._terrain_config.get("border_width", 0.0))
-        limit_x = max(0.0, 0.5 * rows * patch_x + border - buffer)
-        limit_y = max(0.0, 0.5 * cols * patch_y + border - buffer)
+        limit_x, limit_y = self._terrain_grid.bounds_limits(
+            self.cfg_obj.terrain_distance_buffer,
+            require_finite=True,
+        )
         return (np.abs(base_pos[:, 0]) > limit_x) | (np.abs(base_pos[:, 1]) > limit_y)
 
     def _sample_spawn_index(self, env_id: int) -> int:
@@ -1145,29 +1091,15 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         return int(env_id % self._spawn_origins.shape[0])
 
     def _apply_command_curriculum(self) -> None:
-        ranges = self.cfg_obj.command.ranges
-        progress = int(self.common_step_counter)
-        current_stage = 0
-        for index, stage in enumerate(self.cfg_obj.command_curriculum):
-            if progress < stage.step:
-                continue
-            current_stage = index
-            if stage.lin_vel_x is not None:
-                ranges.lin_vel_x = stage.lin_vel_x
-            if stage.lin_vel_y is not None:
-                ranges.lin_vel_y = stage.lin_vel_y
-            if stage.ang_vel_z is not None:
-                ranges.ang_vel_z = stage.ang_vel_z
-        run_stage = 0
-        for index, stage in enumerate(self.cfg_obj.run_command_curriculum):
-            if self.profile_step_counter < int(stage.step):
-                continue
-            run_stage = index
-            if stage.run_velocity_x is not None:
-                self.cfg_obj.command.run_velocity_x = stage.run_velocity_x
-        self._current_command_stage = current_stage
-        self._current_run_command_stage = run_stage
+        self._current_command_stage, self._current_run_command_stage = apply_command_curriculum(
+            self.cfg_obj.command,
+            self.cfg_obj.command_curriculum,
+            self.cfg_obj.run_command_curriculum,
+            common_step_counter=self.common_step_counter,
+            profile_step_counter=self.profile_step_counter,
+        )
         if hasattr(self, "backend"):
+            ranges = self.cfg_obj.command.ranges
             self.backend.set_command_ranges(
                 lin_vel_x=ranges.lin_vel_x,
                 lin_vel_y=ranges.lin_vel_y,
@@ -1737,15 +1669,16 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         rows, _ = self._spawn_grid_shape
         remaining = np.asarray(self.cfg_obj.episode_length_s - self._episode_length_np[env_id] * self.step_dt)
         move_up, move_down = displacement_masks(np.asarray(distance), self._commanded_displacement[env_id],
-            self.command_b[env_id], remaining, self._terrain_patch_size()[0])
-        if self.common_step_counter == 0:
-            move_up = move_down = False
-        level = int(self._spawn_env_levels[env_id]) + (1 if move_up else 0) - (1 if move_down else 0)
-        if level >= rows:
-            level = int(self._rng.integers(0, rows))
-        if self.cfg_obj.max_terrain_level is not None:
-            level = min(level, self.cfg_obj.max_terrain_level)
-        self._spawn_env_levels[env_id] = int(np.clip(level, 0, max(rows - 1, 0)))
+            self.command_b[env_id], remaining, self._terrain_grid.patch_size(require_finite=True)[0])
+        self._spawn_env_levels[env_id] = next_terrain_level_scalar(
+            int(self._spawn_env_levels[env_id]),
+            bool(move_up),
+            bool(move_down),
+            rows=rows,
+            max_terrain_level=self.cfg_obj.max_terrain_level,
+            common_step_counter=self.common_step_counter,
+            sample_random_level=lambda: int(self._rng.integers(0, rows)),
+        )
         self._terrain_curriculum_limits[env_id] = float(self._spawn_env_levels[env_id]) / max(float(rows - 1), 1.0)
 
 __all__ = ["CpuVelocityEnv"]

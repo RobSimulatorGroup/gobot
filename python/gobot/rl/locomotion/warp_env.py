@@ -33,13 +33,24 @@ from .scene import (
     terrain_generator_config,
     terrain_spawn_origins,
 )
+from .terrain_grid import (
+    TerrainGridSpec,
+    validate_terrain_assignments,
+)
 from .training_state import (
-    build_terrain_curriculum_state,
-    restore_terrain_curriculum_assignments,
+    build_env_training_state,
+    env_training_restore_summary,
+    restore_env_training_state,
 )
 from .config import VELOCITY_REWARD_TERM_NAMES, VelocityTaskCfg
 from .terms import posture_std, locomotion_failure_mask
-from .curriculum import command_displacement_step, displacement_masks
+from .curriculum import (
+    apply_command_curriculum,
+    command_displacement_step,
+    displacement_masks,
+    next_terrain_levels_batch,
+    running_terrain_allowed_mask,
+)
 from gobot.rl.common.rotations import (
     quat_from_yaw as _quat_from_yaw,
     quat_rotate as _quat_apply,
@@ -330,10 +341,14 @@ class WarpVelocityEnv:
         self.context, self.robot, terrain = prepare_velocity_scene(self.cfg_obj, context=context, load_scene=not reuse_scene)
         self._terrain_config = terrain_generator_config(terrain)
         self._spawn_origins_np = terrain_spawn_origins(terrain)
+        self._terrain_grid = TerrainGridSpec.from_terrain_data(
+            self._terrain_config,
+            self._spawn_origins_np,
+        )
         self._spawn_origins = torch.as_tensor(
             self._spawn_origins_np, dtype=torch.float32, device=self._torch_device
         )
-        self._spawn_rows, self._spawn_cols = self._infer_spawn_grid_shape()
+        self._spawn_rows, self._spawn_cols = self._terrain_grid.rows, self._terrain_grid.cols
         artifact_mapping = self.context.compile_scene_artifact(gobot.PhysicsBackendType.MuJoCoCpu)
         artifact = CompiledSceneArtifact.from_mapping(artifact_mapping)
         prefix = artifact.robot_prefix(self.cfg_obj.robot_name)
@@ -694,36 +709,6 @@ class WarpVelocityEnv:
     def _pose_std(self, mapping):
         return torch.as_tensor(posture_std(self.joint_names, mapping), device=self._torch_device)
 
-    def _infer_spawn_grid_shape(self) -> tuple[int, int]:
-        unique_x = np.unique(np.round(self._spawn_origins_np[:, 0], 6))
-        unique_y = np.unique(np.round(self._spawn_origins_np[:, 1], 6))
-        if unique_x.size * unique_y.size == self._spawn_origins_np.shape[0]:
-            return int(unique_x.size), int(unique_y.size)
-        return int(self._spawn_origins_np.shape[0]), 1
-
-    @staticmethod
-    def _proportional_counts(count: int, proportions: Sequence[float]) -> np.ndarray:
-        values = np.asarray(proportions, dtype=np.float64).reshape(-1)
-        values = np.maximum(values, 0.0)
-        if values.size == 0:
-            return np.zeros((0,), dtype=np.int64)
-        if not np.any(values > 0.0):
-            values[:] = 1.0
-        values /= values.sum()
-        if count >= values.size:
-            counts = np.ones(values.size, dtype=np.int64)
-            remaining = count - values.size
-        else:
-            counts = np.zeros(values.size, dtype=np.int64)
-            remaining = count
-        ideal = values * remaining
-        floor = np.floor(ideal).astype(np.int64)
-        counts += floor
-        leftover = remaining - int(floor.sum())
-        if leftover > 0:
-            counts[np.argsort(-(ideal - floor))[:leftover]] += 1
-        return counts
-
     def _initialize_terrain_assignments(self) -> None:
         rows, cols = self._spawn_rows, self._spawn_cols
         if rows * cols != self._spawn_origins.shape[0]:
@@ -759,23 +744,10 @@ class WarpVelocityEnv:
             device=self._torch_device,
             generator=self._generator,
         )
-        sub_terrains = self._terrain_config.get("sub_terrains", [])
-        proportions = [
-            float(entry.get("proportion", 1.0))
-            for entry in sub_terrains[:cols]
-            if isinstance(entry, Mapping)
-        ]
-        if len(proportions) == cols:
-            counts = self._proportional_counts(self.num_envs, proportions)
-            types = np.repeat(np.arange(cols, dtype=np.int64), counts)
-        else:
-            types = np.floor(
-                np.arange(self.num_envs, dtype=np.float64) / (self.num_envs / cols)
-            ).astype(np.int64)
-        if types.size != self.num_envs:
-            raise RuntimeError(
-                f"terrain type assignment produced {types.size} entries for {self.num_envs} environments"
-            )
+        types = self._terrain_grid.assign_curriculum_types(
+            self.num_envs,
+            fallback="floor",
+        )
         self._terrain_types = torch.as_tensor(
             types, dtype=torch.long, device=self._torch_device
         )
@@ -1124,53 +1096,43 @@ class WarpVelocityEnv:
         self._apply_command_curriculum()
 
     def training_state_dict(self) -> dict[str, Any]:
-        return {
-            "version": 3,
-            "backend": "mujoco-warp",
-            "num_envs": self.num_envs,
-            "common_step_counter": int(self.common_step_counter),
-            "training_profile": self.cfg_obj.training_profile,
-            "profile_step_counter": int(self.profile_step_counter),
-            "terrain_curriculum": build_terrain_curriculum_state(
-                self._terrain_levels.detach().cpu().numpy(),
-                self._terrain_types.detach().cpu().numpy(),
-                rows=self._spawn_rows,
-                cols=self._spawn_cols,
-            ),
-            "rng_state": self._generator.get_state().cpu(),
-        }
+        return build_env_training_state(
+            backend="mujoco-warp",
+            num_envs=self.num_envs,
+            common_step_counter=self.common_step_counter,
+            training_profile=self.cfg_obj.training_profile,
+            profile_step_counter=self.profile_step_counter,
+            levels=self._terrain_levels.detach().cpu().numpy(),
+            terrain_types=self._terrain_types.detach().cpu().numpy(),
+            rows=self._spawn_rows,
+            cols=self._spawn_cols,
+            extra={"rng_state": self._generator.get_state().cpu()},
+        )
 
     def load_training_state_dict(self, state: Mapping[str, Any]) -> dict[str, Any]:
-        for key, expected in (("version", 3), ("backend", "mujoco-warp"),
-                              ("num_envs", self.num_envs), ("training_profile", self.cfg_obj.training_profile)):
-            if state.get(key) != expected:
-                raise RuntimeError(f"checkpoint {key} does not match the environment")
-        self.profile_step_counter = int(state["profile_step_counter"])
-        self.set_training_progress(int(state["common_step_counter"]))
-        terrain_state = state["terrain_curriculum"]
-        if not isinstance(terrain_state, Mapping):
-            raise ValueError("checkpoint requires terrain curriculum state")
-
-        levels, terrain_types = restore_terrain_curriculum_assignments(
-            terrain_state,
-            self._terrain_levels.detach().cpu().numpy(),
-            self._terrain_types.detach().cpu().numpy(),
+        restored = restore_env_training_state(
+            state,
+            backend="mujoco-warp",
+            num_envs=self.num_envs,
+            training_profile=self.cfg_obj.training_profile,
+            current_levels=self._terrain_levels.detach().cpu().numpy(),
+            current_types=self._terrain_types.detach().cpu().numpy(),
             rows=self._spawn_rows,
             cols=self._spawn_cols,
         )
-        self._terrain_levels.copy_(torch.as_tensor(levels, device=self._torch_device))
-        self._terrain_types.copy_(torch.as_tensor(terrain_types, device=self._torch_device))
+        self.profile_step_counter = restored.profile_step_counter
+        self.set_training_progress(restored.common_step_counter)
+        self._terrain_levels.copy_(torch.as_tensor(restored.levels, device=self._torch_device))
+        self._terrain_types.copy_(torch.as_tensor(restored.terrain_types, device=self._torch_device))
         self._generator.set_state(torch.as_tensor(state["rng_state"], dtype=torch.uint8, device="cpu"))
         self._env_origins.copy_(self._terrain_origin_for(self._all_env_ids))
         # Restoring saved assignments starts fresh episodes; it must not grade
         # whatever transient simulation state happened to precede the restore.
         self._reset_and_observe(self._all_env_ids)
-        return {
-            "common_step_counter": int(self.common_step_counter),
-            "profile_curriculum": "exact",
-            "terrain_curriculum": "exact",
-            "mean_terrain_level": float(self._terrain_levels.float().mean()),
-        }
+        return env_training_restore_summary(
+            restored,
+            mean_terrain_level=float(self._terrain_levels.float().mean()),
+        )
 
     @property
     def terrain_origins(self):
@@ -1221,13 +1183,16 @@ class WarpVelocityEnv:
         return self._terrain_levels.clone(), self._terrain_types.clone()
 
     def set_terrain_assignments(self, levels, types, *, fixed=False):
-        levels = torch.as_tensor(levels, device=self._torch_device, dtype=torch.long)
-        types = torch.as_tensor(types, device=self._torch_device, dtype=torch.long)
-        if levels.shape != (self.num_envs,) or types.shape != levels.shape or bool(((levels < 0) | (levels >= self._spawn_rows) | (types < 0) | (types >= self._spawn_cols)).any()):
-            raise ValueError("terrain assignments must contain one valid cell per environment")
+        levels_np, types_np = validate_terrain_assignments(
+            levels,
+            types,
+            num_envs=self.num_envs,
+            rows=self._spawn_rows,
+            cols=self._spawn_cols,
+        )
         self._fixed_terrain_assignments = bool(fixed)
-        self._terrain_levels.copy_(levels)
-        self._terrain_types.copy_(types)
+        self._terrain_levels.copy_(torch.as_tensor(levels_np, device=self._torch_device, dtype=torch.long))
+        self._terrain_types.copy_(torch.as_tensor(types_np, device=self._torch_device, dtype=torch.long))
         self._env_origins.copy_(self._terrain_origin_for(self._all_env_ids))
 
     def close(self) -> None:
@@ -1370,14 +1335,11 @@ class WarpVelocityEnv:
         if self._fixed_terrain_assignments or not self.cfg_obj.terrain_curriculum or env_ids.numel() == 0:
             return
         position = self._arrays["xpos"][env_ids, self._base_body_id, :2]
-        patch_size = self._terrain_patch_size()
+        patch_size = self._terrain_grid.patch_size(require_finite=False)
         distance = (position - self._episode_start_xy[env_ids]).square().sum(-1).sqrt()
         remaining = self.cfg_obj.episode_length_s - self.episode_length_buf[env_ids] * self.step_dt
         move_up, move_down = displacement_masks(distance, self._commanded_displacement[env_ids],
             self._command[env_ids], remaining, patch_size[0])
-        if self.common_step_counter == 0:
-            move_up.zero_(); move_down.zero_()
-        levels = self._terrain_levels[env_ids] + move_up.long() - move_down.long()
         random_levels = torch.randint(
             0,
             self._spawn_rows,
@@ -1386,40 +1348,26 @@ class WarpVelocityEnv:
             device=self._torch_device,
             generator=self._generator,
         )
-        levels = torch.where(levels >= self._spawn_rows, random_levels, levels.clamp(min=0))
-        if self.cfg_obj.max_terrain_level is not None:
-            levels.clamp_(max=self.cfg_obj.max_terrain_level)
+        levels = next_terrain_levels_batch(
+            self._terrain_levels[env_ids],
+            move_up,
+            move_down,
+            random_levels,
+            rows=self._spawn_rows,
+            max_terrain_level=self.cfg_obj.max_terrain_level,
+            common_step_counter=self.common_step_counter,
+        )
         self._terrain_levels[env_ids] = levels
         self._env_origins[env_ids] = self._terrain_origin_for(env_ids)
 
-    def _terrain_patch_size(self) -> tuple[float, float]:
-        value = np.asarray(self._terrain_config.get("patch_size", (8.0, 8.0))).reshape(-1)
-        if value.size != 2:
-            raise RuntimeError("Gobot terrain generator has an invalid patch_size")
-        return float(value[0]), float(value[1])
-
     def _apply_command_curriculum(self) -> None:
-        ranges = self.cfg_obj.command.ranges
-        stage_index = 0
-        for index, stage in enumerate(self.cfg_obj.command_curriculum):
-            if self.common_step_counter < int(stage.step):
-                continue
-            stage_index = index
-            if stage.lin_vel_x is not None:
-                ranges.lin_vel_x = stage.lin_vel_x
-            if stage.lin_vel_y is not None:
-                ranges.lin_vel_y = stage.lin_vel_y
-            if stage.ang_vel_z is not None:
-                ranges.ang_vel_z = stage.ang_vel_z
-        run_stage = 0
-        for index, stage in enumerate(self.cfg_obj.run_command_curriculum):
-            if self.profile_step_counter < int(stage.step):
-                continue
-            run_stage = index
-            if stage.run_velocity_x is not None:
-                self.cfg_obj.command.run_velocity_x = stage.run_velocity_x
-        self._current_command_stage = stage_index
-        self._current_run_command_stage = run_stage
+        self._current_command_stage, self._current_run_command_stage = apply_command_curriculum(
+            self.cfg_obj.command,
+            self.cfg_obj.command_curriculum,
+            self.cfg_obj.run_command_curriculum,
+            common_step_counter=self.common_step_counter,
+            profile_step_counter=self.profile_step_counter,
+        )
 
     def _reset_commands(self, env_ids: torch.Tensor) -> None:
         self._command_counter[env_ids] = 0
@@ -1445,9 +1393,12 @@ class WarpVelocityEnv:
             from .command import sample_categorical_commands
             command,modes=sample_categorical_commands(cfg,count,self._uniform,self._torch_device)
             if self.cfg_obj.running_terrain_types:
-                allowed=torch.zeros(count,dtype=torch.bool,device=self._torch_device)
-                for kind in self.cfg_obj.running_terrain_types:allowed |= self._terrain_types[env_ids]==kind
-                allowed &= (self._terrain_types[env_ids]==0)|(self._terrain_levels[env_ids]<=self.cfg_obj.max_running_terrain_level)
+                allowed = running_terrain_allowed_mask(
+                    self._terrain_types[env_ids],
+                    self._terrain_levels[env_ids],
+                    allowed_types=self.cfg_obj.running_terrain_types,
+                    max_running_level=self.cfg_obj.max_running_terrain_level,
+                )
                 command[:,0]=torch.where(allowed,command[:,0],command[:,0].clamp(max=1.2))
                 modes=torch.where((modes==5)&~allowed,0,modes)
             self._command[env_ids]=command
@@ -1501,10 +1452,12 @@ class WarpVelocityEnv:
             self._is_heading_env[run_ids] = False
             self._is_world_env[run_ids] = False
         if self.cfg_obj.running_terrain_types:
-            allowed = torch.zeros(count, dtype=torch.bool, device=self._torch_device)
-            for kind in self.cfg_obj.running_terrain_types:
-                allowed |= self._terrain_types[env_ids] == kind
-            allowed &= (self._terrain_types[env_ids] == 0) | (self._terrain_levels[env_ids] <= self.cfg_obj.max_running_terrain_level)
+            allowed = running_terrain_allowed_mask(
+                self._terrain_types[env_ids],
+                self._terrain_levels[env_ids],
+                allowed_types=self.cfg_obj.running_terrain_types,
+                max_running_level=self.cfg_obj.max_running_terrain_level,
+            )
             walking_ids = env_ids[~allowed]
             self._command[walking_ids, 0] = self._command[walking_ids, 0].clamp(max=1.2)
             self._is_run_env[walking_ids] = False
@@ -1732,11 +1685,10 @@ class WarpVelocityEnv:
 
         if self.cfg_obj.terrain_out_of_bounds:
             position = self._arrays["xpos"][:, self._base_body_id, :2]
-            patch_x, patch_y = self._terrain_patch_size()
-            border = float(self._terrain_config.get("border_width", 0.0))
-            margin = float(self.cfg_obj.terrain_distance_buffer)
-            limit_x = max(0.0, 0.5 * self._spawn_rows * patch_x + border - margin)
-            limit_y = max(0.0, 0.5 * self._spawn_cols * patch_y + border - margin)
+            limit_x, limit_y = self._terrain_grid.bounds_limits(
+                self.cfg_obj.terrain_distance_buffer,
+                require_finite=False,
+            )
             self._terrain_out.copy_(
                 (position[:, 0].abs() > limit_x) | (position[:, 1].abs() > limit_y)
             )
