@@ -340,6 +340,8 @@ public:
                 VectorArrayView(batch_runtime_.TrunkHeadCollisionCounts(), {EnvDim()}, owner, false);
         arrays["foot_air_time"] =
                 VectorArrayView(batch_runtime_.FootAirTimes(), {EnvDim(), FootDim()}, owner, false);
+        arrays["foot_contact_time"] =
+                VectorArrayView(batch_runtime_.FootContactTimes(), {EnvDim(), FootDim()}, owner, false);
         arrays["foot_peak_height"] =
                 VectorArrayView(batch_runtime_.FootPeakHeights(), {EnvDim(), FootDim()}, owner, false);
         arrays["first_contact"] =

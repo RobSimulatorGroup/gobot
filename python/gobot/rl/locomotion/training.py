@@ -73,6 +73,14 @@ def _canonical_task_identity(cfg):
             rewards.pop('low_speed_max_command', None)
         if rewards.get('low_speed_combine') == 'product':
             rewards.pop('low_speed_combine', None)
+        # Omit opt-in Step 2C Group 2 stepping-gate defaults so unchanged
+        # legacy recipes retain their commit-910f09b training signature.
+        if rewards.get('stepping_gate_time') is None:
+            rewards.pop('stepping_gate_time', None)
+        if rewards.get('stepping_gate_min_command') == 0.05:
+            rewards.pop('stepping_gate_min_command', None)
+        if rewards.get('stepping_gate_max_command') == 0.8:
+            rewards.pop('stepping_gate_max_command', None)
     return task_identity
 
 

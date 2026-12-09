@@ -15,8 +15,12 @@ from gobot.rl.locomotion.ops.training_log import (
     format_training_log,
     low_speed_kernel_statistics,
     step_statistics,
+    stepping_gate_statistics,
 )
-from gobot.rl.locomotion.terms import low_speed_velocity_tracking_kernel
+from gobot.rl.locomotion.terms import (
+    low_speed_velocity_tracking_kernel,
+    stepping_gate_factor,
+)
 
 
 def environment(cfg, levels=(0, 4), kinds=(0, 1)):
@@ -420,5 +424,237 @@ def test_warp_low_speed_narrow_kernel_reward_and_training_stats():
         assert 'Episode_Reward/track_velocity_low_speed' in summary
         assert summary['LowSpeedKernel/turn_left_low_mean'] is not None
         assert 0.0 <= summary['LowSpeedKernel/turn_left_low_mean'] <= 1.0
+    finally:
+        env.close()
+
+
+def test_stepping_gate_factor_and_training_stats_boundaries():
+    from gobot.rl.locomotion.config import VelocityRewardCfg
+
+    commands = [
+        [0.0, 0.0, 0.0],    # standing -> ungated even when double_support=1.5s
+        [0.05, 0.0, 0.0],   # mag == min_command (0.05) -> ungated
+        [0.0, 0.0, 0.3],    # stand -> turn first frame (both feet 1.5s > 0.5s) -> gated (0.0)
+        [0.0, 0.0, -0.6],   # single foot lifted (left=1.5s, right=0.0s) -> ungated (1.0)
+        [0.2, 0.0, 0.0],    # low-speed linear, double_support == 0.50s (strict >) -> ungated (1.0)
+        [0.2, 0.0, 0.0],    # low-speed linear, double_support == 0.52s > 0.50s -> gated (0.0)
+        [0.8, 0.0, 0.0],    # mag == max_command (0.8), double_support=1.0s -> gated (0.0)
+        [0.6, 0.0, 0.4],    # curve turn mag=1.0 > 0.8, double_support=1.0s -> ungated (1.0)
+    ]
+    contact_time = [
+        [1.5, 1.5],
+        [1.5, 1.5],
+        [1.5, 1.5],
+        [1.5, 0.0],
+        [0.50, 0.80],
+        [0.52, 0.80],
+        [1.0, 1.0],
+        [1.0, 1.0],
+    ]
+    expected = np.array([1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0], dtype=np.float32)
+    # Slow indices: 2 (turn, gated), 3 (turn, open), 4 (lin, open), 5 (lin, gated), 6 (lin, gated)
+    expected_stats = np.array([5.0, 3.0, 2.0, 1.0, 3.0, 2.0], dtype=np.float32)
+
+    for xp, to_arr in (
+        (np, lambda v: np.asarray(v, dtype=np.float32)),
+        (torch, lambda v: torch.as_tensor(v, dtype=torch.float32)),
+    ):
+        gate = stepping_gate_factor(
+            xp,
+            command=to_arr(commands),
+            foot_contact_time=to_arr(contact_time),
+            gate_time=0.50,
+            min_command=0.05,
+            max_command=0.8,
+        )
+        np.testing.assert_allclose(gate, expected, atol=1e-6)
+        gate_off = stepping_gate_factor(
+            xp,
+            command=to_arr(commands),
+            foot_contact_time=to_arr(contact_time),
+            gate_time=None,
+            min_command=0.05,
+            max_command=0.8,
+        )
+        np.testing.assert_allclose(gate_off, np.ones(len(commands), dtype=np.float32))
+        sg = stepping_gate_statistics(
+            xp,
+            command=to_arr(commands),
+            foot_contact_time=to_arr(contact_time),
+            gate_time=0.50,
+            min_command=0.05,
+            max_command=0.8,
+        )
+        np.testing.assert_allclose(sg, expected_stats, atol=1e-6)
+
+    cfg = task_config(Experiment(robot='g1', stage='flat'))
+    log = TrainingStatistics(len(commands), 1, ('upright',), cfg, 'cpu')
+    step_stats = stats([1.0] * len(commands), [0] * len(commands))
+    step_stats['stepping_gate_sums'] = stepping_gate_statistics(
+        torch,
+        command=torch.tensor(commands, dtype=torch.float32),
+        foot_contact_time=torch.tensor(contact_time, dtype=torch.float32),
+        gate_time=0.50,
+        min_command=0.05,
+        max_command=0.8,
+    )
+    with torch.inference_mode():
+        log.record(
+            torch.zeros(len(commands), 1),
+            torch.zeros(len(commands)),
+            torch.zeros(len(commands), dtype=torch.bool),
+            step_stats,
+        )
+    summary = log.summarize(
+        DistributedTraining('cpu'),
+        environment(cfg, levels=[0] * len(commands), kinds=[0] * len(commands)),
+    )['log']
+    log.begin_update()
+    assert summary['SteppingGate/low_speed_gated_fraction'] == pytest.approx(3.0 / 5.0)
+    assert summary['SteppingGate/pure_turn_gated_fraction'] == pytest.approx(1.0 / 2.0)
+    assert summary['SteppingGate/low_speed_linear_gated_fraction'] == pytest.approx(2.0 / 3.0)
+
+    with pytest.raises(ValueError, match='stepping_gate_time'):
+        VelocityRewardCfg(stepping_gate_time=0.0)
+    with pytest.raises(ValueError, match='stepping_gate_max_command'):
+        VelocityRewardCfg(stepping_gate_min_command=0.8, stepping_gate_max_command=0.8)
+
+
+def test_cpu_env_stepping_gate_boundaries_stand_to_turn_and_stop():
+    from gobot.rl.locomotion import make_velocity_env
+
+    cfg = task_config(Experiment(robot='g1', stage='flat'))
+    cfg.command.source = 'external'
+    cfg.domain_randomization.enabled = False
+    cfg.push_enabled = False
+    cfg.rewards.track_velocity_low_speed = 2.5
+    cfg.rewards.stepping_gate_time = 0.50
+    cfg.rewards.stepping_gate_min_command = 0.05
+    cfg.rewards.stepping_gate_max_command = 0.8
+
+    env = make_velocity_env(
+        cfg,
+        backend='mujoco-cpu',
+        num_envs=2,
+        seed=13,
+        collect_step_extras=True,
+        collect_training_stats=True,
+    )
+    try:
+        actions = np.zeros((2, env.num_actions), dtype=np.float32)
+        env.set_command([0.0, 0.0, 0.0])
+        for _ in range(40):
+            state = env.step(actions)
+        contact_time = np.asarray(env.backend.state.foot_contact_time, dtype=np.float32)
+        assert np.min(contact_time) > 0.50
+
+        idx_lin = env._reward_term_names.index('track_linear_velocity')
+        idx_ang = env._reward_term_names.index('track_angular_velocity')
+        idx_low = env._reward_term_names.index('track_velocity_low_speed')
+        idx_up = env._reward_term_names.index('upright')
+
+        # Standing (> 0.50s double support) must remain ungated.
+        stand_terms = np.asarray(state.info['training_stats']['reward_terms'])
+        assert (stand_terms[:, idx_lin] > 0.0).all()
+        assert (stand_terms[:, idx_ang] > 0.0).all()
+
+        # Stand -> pure turn: first frame immediately zeroes all three tracking rewards.
+        env.set_command([0.0, 0.0, 0.3])
+        turn_state = env.step(actions)
+        turn_terms = np.asarray(turn_state.info['training_stats']['reward_terms'])
+        np.testing.assert_allclose(turn_terms[:, idx_lin], 0.0, atol=1e-7)
+        np.testing.assert_allclose(turn_terms[:, idx_ang], 0.0, atol=1e-7)
+        np.testing.assert_allclose(turn_terms[:, idx_low], 0.0, atol=1e-7)
+        assert (turn_terms[:, idx_up] > 0.0).all()
+        sg = np.asarray(turn_state.info['training_stats']['stepping_gate_sums'])
+        assert sg[2] == pytest.approx(2.0) and sg[3] == pytest.approx(2.0)
+
+        # Curve turn (mag = 1.0 > 0.8) must remain ungated.
+        env.set_command([0.6, 0.0, 0.4])
+        curve_state = env.step(actions)
+        curve_terms = np.asarray(curve_state.info['training_stats']['reward_terms'])
+        assert (curve_terms[:, idx_lin] > 0.0).all()
+        assert (curve_terms[:, idx_ang] > 0.0).all()
+
+        # Turn -> stop ([0, 0, 0]) must immediately restore tracking rewards.
+        env.set_command([0.0, 0.0, 0.0])
+        stop_state = env.step(actions)
+        stop_terms = np.asarray(stop_state.info['training_stats']['reward_terms'])
+        assert (stop_terms[:, idx_lin] > 0.0).all()
+        assert (stop_terms[:, idx_ang] > 0.0).all()
+    finally:
+        env.close()
+
+
+def test_warp_env_stepping_gate_boundaries_stand_to_turn_single_lift_and_stop():
+    if not torch.cuda.is_available():
+        pytest.skip('CUDA required for mujoco-warp stepping gate test')
+    from gobot.rl.locomotion import make_velocity_env
+
+    cfg = task_config(Experiment(robot='g1', stage='flat'))
+    cfg.command.source = 'external'
+    cfg.domain_randomization.enabled = False
+    cfg.push_enabled = False
+    cfg.rewards.track_velocity_low_speed = 2.5
+    cfg.rewards.stepping_gate_time = 0.50
+    cfg.rewards.stepping_gate_min_command = 0.05
+    cfg.rewards.stepping_gate_max_command = 0.8
+
+    env = make_velocity_env(
+        cfg,
+        backend='mujoco-warp',
+        num_envs=4,
+        device='cuda:0',
+        seed=17,
+        collect_step_extras=False,
+        collect_training_stats=True,
+    )
+    try:
+        actions = torch.zeros(4, env.num_actions, device='cuda:0')
+        env.set_command([0.0, 0.0, 0.0])
+        for _ in range(40):
+            state = env.step(actions)
+        assert float(env._current_contact_time.amin().item()) > 0.50
+
+        idx_lin = env._reward_term_names.index('track_linear_velocity')
+        idx_ang = env._reward_term_names.index('track_angular_velocity')
+        idx_low = env._reward_term_names.index('track_velocity_low_speed')
+        idx_up = env._reward_term_names.index('upright')
+
+        # Stand -> pure turn: first frame immediately gates all three tracking rewards.
+        env.set_command([0.0, 0.0, 0.3])
+        turn_state = env.step(actions)
+        turn_terms = turn_state.info['training_stats']['reward_terms']
+        assert float(turn_terms[:, idx_lin].abs().max().item()) == 0.0
+        assert float(turn_terms[:, idx_ang].abs().max().item()) == 0.0
+        assert float(turn_terms[:, idx_low].abs().max().item()) == 0.0
+        assert float(turn_terms[:, idx_up].min().item()) > 0.0
+        sg = turn_state.info['training_stats']['stepping_gate_sums']
+        assert float(sg[2].item()) == pytest.approx(4.0)
+        assert float(sg[3].item()) == pytest.approx(4.0)
+
+        # Lifting a single foot on envs 0..1 immediately restores their tracking rewards only.
+        env._current_contact_time[:2, 0] = 0.0
+        env._compute_rewards()
+        assert float(env._reward_terms[:2, idx_lin].min().item()) > 0.0
+        assert float(env._reward_terms[:2, idx_ang].min().item()) > 0.0
+        assert float(env._reward_terms[:2, idx_low].min().item()) > 0.0
+        assert float(env._reward_terms[2:, idx_lin].abs().max().item()) == 0.0
+        assert float(env._reward_terms[2:, idx_ang].abs().max().item()) == 0.0
+        assert float(env._reward_terms[2:, idx_low].abs().max().item()) == 0.0
+
+        # Curve turn (mag = 1.0 > 0.8) must remain ungated.
+        env.set_command([0.6, 0.0, 0.4])
+        curve_state = env.step(actions)
+        curve_terms = curve_state.info['training_stats']['reward_terms']
+        assert float(curve_terms[:, idx_lin].min().item()) > 0.0
+        assert float(curve_terms[:, idx_ang].min().item()) > 0.0
+
+        # Turn -> stop must remain ungated.
+        env.set_command([0.0, 0.0, 0.0])
+        stop_state = env.step(actions)
+        stop_terms = stop_state.info['training_stats']['reward_terms']
+        assert float(stop_terms[:, idx_lin].min().item()) > 0.0
+        assert float(stop_terms[:, idx_ang].min().item()) > 0.0
     finally:
         env.close()

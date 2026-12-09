@@ -72,3 +72,37 @@ def low_speed_velocity_tracking_kernel(
     if xp is np:
         return (kernel * active.astype(np.float32)).astype(np.float32)
     return kernel * active.to(dtype=kernel.dtype)
+
+
+def stepping_gate_factor(
+    xp,
+    *,
+    command,
+    foot_contact_time,
+    gate_time: float | None,
+    min_command: float = 0.05,
+    max_command: float = 0.8,
+):
+    """Return 1.0 except 0.0 under a slow command when all feet stay planted past ``gate_time``.
+
+    Matches ``mirax_mjlab`` ``_stepping_gate``: double-support duration is the
+    minimum continuous contact time across feet, so lifting any foot resets it
+    to 0 and immediately restores tracking rewards. Only commands with
+    ``||cmd_xy|| + |cmd_wz|`` in ``(min_command, max_command]`` are gated;
+    standing (``<= min_command``) and fast walking/curve-turn (``> max_command``)
+    remain ungated. Supports NumPy and Torch with no device-to-host transfers.
+    """
+    if gate_time is None or foot_contact_time.shape[1] == 0:
+        if xp is np:
+            return np.ones((command.shape[0],), dtype=np.float32)
+        return xp.ones((command.shape[0],), dtype=command.dtype, device=command.device)
+    cmd_xy_norm = (command[:, :2] * command[:, :2]).sum(1) ** 0.5
+    command_speed = cmd_xy_norm + abs(command[:, 2])
+    slow = (command_speed > float(min_command)) & (command_speed <= float(max_command))
+    if xp is np:
+        double_support = np.min(foot_contact_time, axis=1)
+        gated = slow & (double_support > float(gate_time))
+        return (~gated).astype(np.float32)
+    double_support = foot_contact_time.amin(dim=1)
+    gated = slow & (double_support > float(gate_time))
+    return (~gated).to(dtype=command.dtype)

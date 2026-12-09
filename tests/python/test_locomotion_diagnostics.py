@@ -492,3 +492,77 @@ def test_onnx_diagnostic_policy_loads_shipped_g1_manifest():
     actions = policy(np.zeros((2, 286), dtype=np.float32))
     assert actions.shape == (2, 29)
     assert np.isfinite(actions).all()
+
+
+def test_diagnostics_per_foot_landings_swing_duration_and_double_support():
+    # dt = 0.02s, stand settle 0.0..0.10s (steps 0..4), active turn 0.10..0.60s (steps 5..29).
+    # env 0: alternates left (swing 5 steps = 0.10s, effective) and right (swing 6 steps = 0.12s, effective).
+    # env 1: single-foot micro-taps (left foot lifts for 1 step = 0.02s < 0.06s twice; right foot stays planted).
+    class _FootForceEnv(_ScriptedDiagnosticEnv):
+        def step(self, action):
+            out = super().step(action)
+            step_idx = self._step - 1
+            force = np.zeros((2, 2, 3), dtype=np.float32)
+            # Default: both feet planted (Fz = 200 N > 10 N).
+            force[:, :, 2] = 200.0
+            # env 0: left foot in air steps 8..12 (5 steps = 0.10s), lands at step 13;
+            #        right foot in air steps 17..22 (6 steps = 0.12s), lands at step 23.
+            if 8 <= step_idx <= 12:
+                force[0, 0, 2] = 0.0
+            if 17 <= step_idx <= 22:
+                force[0, 1, 2] = 0.0
+            # env 1: left foot lifts only at step 10 (1 step = 0.02s, lands at 11) and step 20 (lands at 21).
+            if step_idx in (10, 20):
+                force[1, 0, 2] = 0.0
+            out.info["transition_state"]["foot_force"] = force
+            return out
+
+    def step_fn(step, _cmd):
+        pos_xy = np.zeros((2, 2), dtype=np.float32)
+        vel_xy = np.zeros((2, 2), dtype=np.float32)
+        wz = np.array([0.3 if step >= 5 else 0.0, 0.05 if step >= 5 else 0.0], dtype=np.float32)
+        yaw = wz * max(0, step - 4) * 0.02
+        return pos_xy, yaw, vel_xy, wz, np.zeros(2, bool), np.zeros(2, bool), np.zeros(2, int)
+
+    env = _FootForceEnv(num_envs=2, step_dt=0.02, init_pos_xy=np.zeros((2, 2)), step_fn=step_fn)
+    spec = DiagnosticScenarioSpec(
+        "yaw_pos_0.3_per_foot",
+        "turn_in_place",
+        (0.0, 0.0, 0.3),
+        steps=30,
+        sequence=((0.0, (0.0, 0.0, 0.0)), (0.10, (0.0, 0.0, 0.3))),
+        steady_start_s=0.10,
+    )
+    result = run_diagnostic_scenario(env, lambda obs: np.zeros((2, 1)), spec, seed=1)
+    eps = result["episodes"]
+    summary = result["summary"]
+
+    # env 0: true alternating steps
+    assert eps[0]["active_landings"] == 2
+    assert eps[0]["left_foot_landings"] == 1
+    assert eps[0]["right_foot_landings"] == 1
+    assert eps[0]["left_foot_effective_landings"] == 1
+    assert eps[0]["right_foot_effective_landings"] == 1
+    assert eps[0]["min_foot_landings"] == 1
+    assert eps[0]["min_foot_effective_landings"] == 1
+    assert eps[0]["left_foot_mean_swing_s"] == pytest.approx(0.10, abs=1e-6)
+    assert eps[0]["right_foot_mean_swing_s"] == pytest.approx(0.12, abs=1e-6)
+    assert eps[0]["mean_swing_duration_s"] == pytest.approx(0.11, abs=1e-6)
+    # 25 active steps (5..29), 11 single-support steps -> 14/25 double support.
+    assert eps[0]["double_support_ratio"] == pytest.approx(14.0 / 25.0, abs=1e-6)
+
+    # env 1: single-foot micro-taps caught by effective landings & min_foot_landings
+    assert eps[1]["active_landings"] == 2
+    assert eps[1]["left_foot_landings"] == 2
+    assert eps[1]["right_foot_landings"] == 0
+    assert eps[1]["left_foot_effective_landings"] == 0
+    assert eps[1]["right_foot_effective_landings"] == 0
+    assert eps[1]["min_foot_landings"] == 0
+    assert eps[1]["min_foot_effective_landings"] == 0
+    assert eps[1]["left_foot_mean_swing_s"] == pytest.approx(0.02, abs=1e-6)
+    assert eps[1]["right_foot_mean_swing_s"] is None
+    assert eps[1]["double_support_ratio"] == pytest.approx(23.0 / 25.0, abs=1e-6)
+
+    assert summary["min_foot_effective_landings"]["mean"] == pytest.approx(0.5)
+    assert summary["left_foot_effective_landings"]["mean"] == pytest.approx(0.5)
+    assert summary["right_foot_effective_landings"]["mean"] == pytest.approx(0.5)

@@ -190,6 +190,9 @@ public:
     std::span<float> FootAirTimes();
     std::span<const float> FootAirTimes() const;
 
+    std::span<float> FootContactTimes();
+    std::span<const float> FootContactTimes() const;
+
     std::span<float> FootPeakHeights();
     std::span<const float> FootPeakHeights() const;
 

@@ -221,23 +221,136 @@ class _PreCommandSettleTracker:
 
 
 class _ActiveLandingCounter:
-    """Count foot contact rising edges during the active phase of a scenario."""
+    """Count total & per-foot landings, swing durations, and double-support ratio."""
 
-    def __init__(self, num_envs: int, force_threshold: float = 10.0) -> None:
+    def __init__(
+        self,
+        num_envs: int,
+        force_threshold: float = 10.0,
+        *,
+        step_dt: float = 0.02,
+        min_effective_swing_s: float = 0.06,
+    ) -> None:
         self.num_envs = int(num_envs)
         self.force_threshold = float(force_threshold)
+        self.step_dt = float(step_dt)
+        self.min_effective_swing_s = float(min_effective_swing_s)
         self._prev_contact: np.ndarray | None = None
         self.landings = np.zeros(self.num_envs, dtype=np.int64)
+        self._num_feet: int = 0
+        self.per_foot_landings: np.ndarray | None = None
+        self.per_foot_effective_landings: np.ndarray | None = None
+        self._swing_steps: np.ndarray | None = None
+        self._completed_swings: list[list[list[float]]] | None = None
+        self.active_steps = np.zeros(self.num_envs, dtype=np.int64)
+        self.double_support_steps = np.zeros(self.num_envs, dtype=np.int64)
+
+    def _ensure_feet(self, num_feet: int) -> None:
+        if self.per_foot_landings is not None:
+            return
+        self._num_feet = int(num_feet)
+        self.per_foot_landings = np.zeros((self.num_envs, self._num_feet), dtype=np.int64)
+        self.per_foot_effective_landings = np.zeros((self.num_envs, self._num_feet), dtype=np.int64)
+        self._swing_steps = np.zeros((self.num_envs, self._num_feet), dtype=np.int64)
+        self._completed_swings = [
+            [[] for _ in range(self._num_feet)] for _ in range(self.num_envs)
+        ]
 
     def update(self, physical: dict[str, np.ndarray], active: np.ndarray, *, count_now: bool) -> None:
         foot_force = physical.get("foot_force")
         if foot_force is None:
             return
         contact = np.linalg.norm(np.asarray(foot_force, dtype=np.float64), axis=-1) > self.force_threshold
+        if contact.ndim != 2 or contact.shape[1] == 0:
+            return
+        self._ensure_feet(contact.shape[1])
+        assert self.per_foot_landings is not None
+        assert self.per_foot_effective_landings is not None
+        assert self._swing_steps is not None
+        assert self._completed_swings is not None
+
+        if count_now:
+            self.active_steps[active] += 1
+            self.double_support_steps[active] += contact.all(axis=1)[active].astype(np.int64)
+
         if self._prev_contact is not None and count_now:
-            rising = contact & (~self._prev_contact)
+            rising = contact & (~self._prev_contact) & active[:, None]
             self.landings[active] += rising.sum(axis=1)[active]
+            self.per_foot_landings += rising.astype(np.int64)
+            swing_dur = self._swing_steps * self.step_dt
+            effective = rising & (swing_dur >= self.min_effective_swing_s - 1e-9)
+            self.per_foot_effective_landings += effective.astype(np.int64)
+            if rising.any():
+                env_ids, foot_ids = np.nonzero(rising)
+                for env_i, foot_i in zip(env_ids.tolist(), foot_ids.tolist()):
+                    steps = int(self._swing_steps[env_i, foot_i])
+                    if steps > 0:
+                        self._completed_swings[env_i][foot_i].append(float(steps * self.step_dt))
+
+        # Advance continuous swing step counters for active environments; reset on contact.
+        in_air = (~contact) & active[:, None]
+        self._swing_steps = np.where(contact, 0, self._swing_steps + in_air.astype(np.int64))
         self._prev_contact = contact
+
+    def episode_metrics(self, idx: int) -> dict[str, Any]:
+        landings = int(self.landings[idx])
+        active_n = int(self.active_steps[idx])
+        ds_ratio = float(self.double_support_steps[idx] / active_n) if active_n > 0 else None
+        if self.per_foot_landings is None or self._num_feet == 0:
+            return {
+                "active_landings": landings,
+                "per_foot_landings": [],
+                "per_foot_effective_landings": [],
+                "left_foot_landings": None,
+                "right_foot_landings": None,
+                "left_foot_effective_landings": None,
+                "right_foot_effective_landings": None,
+                "min_foot_landings": None,
+                "min_foot_effective_landings": None,
+                "left_foot_mean_swing_s": None,
+                "right_foot_mean_swing_s": None,
+                "mean_swing_duration_s": None,
+                "double_support_ratio": ds_ratio,
+            }
+        assert self.per_foot_effective_landings is not None
+        assert self._completed_swings is not None
+        pf = [int(v) for v in self.per_foot_landings[idx].tolist()]
+        pfe = [int(v) for v in self.per_foot_effective_landings[idx].tolist()]
+        swings = self._completed_swings[idx]
+        all_swings = [d for foot_swings in swings for d in foot_swings]
+        left_swings = swings[0] if self._num_feet >= 2 else []
+        right_swings = swings[1] if self._num_feet >= 2 else []
+        return {
+            "active_landings": landings,
+            "per_foot_landings": pf,
+            "per_foot_effective_landings": pfe,
+            "left_foot_landings": pf[0] if self._num_feet >= 2 else None,
+            "right_foot_landings": pf[1] if self._num_feet >= 2 else None,
+            "left_foot_effective_landings": pfe[0] if self._num_feet >= 2 else None,
+            "right_foot_effective_landings": pfe[1] if self._num_feet >= 2 else None,
+            "min_foot_landings": min(pf),
+            "min_foot_effective_landings": min(pfe),
+            "left_foot_mean_swing_s": float(np.mean(left_swings)) if left_swings else None,
+            "right_foot_mean_swing_s": float(np.mean(right_swings)) if right_swings else None,
+            "mean_swing_duration_s": float(np.mean(all_swings)) if all_swings else None,
+            "double_support_ratio": ds_ratio,
+        }
+
+    def summary_metrics(self) -> dict[str, Any]:
+        eps = [self.episode_metrics(idx) for idx in range(self.num_envs)]
+        return {
+            "active_landings": _finite_stats([float(e["active_landings"]) for e in eps]),
+            "left_foot_landings": _finite_stats([e["left_foot_landings"] for e in eps]),
+            "right_foot_landings": _finite_stats([e["right_foot_landings"] for e in eps]),
+            "left_foot_effective_landings": _finite_stats([e["left_foot_effective_landings"] for e in eps]),
+            "right_foot_effective_landings": _finite_stats([e["right_foot_effective_landings"] for e in eps]),
+            "min_foot_landings": _finite_stats([e["min_foot_landings"] for e in eps]),
+            "min_foot_effective_landings": _finite_stats([e["min_foot_effective_landings"] for e in eps]),
+            "left_foot_mean_swing_s": _finite_stats([e["left_foot_mean_swing_s"] for e in eps]),
+            "right_foot_mean_swing_s": _finite_stats([e["right_foot_mean_swing_s"] for e in eps]),
+            "mean_swing_duration_s": _finite_stats([e["mean_swing_duration_s"] for e in eps]),
+            "double_support_ratio": _finite_stats([e["double_support_ratio"] for e in eps]),
+        }
 
 
 class LowSpeedDiagnosticObserver:
@@ -264,7 +377,7 @@ class LowSpeedDiagnosticObserver:
             lin_tol=spec.settle_lin_tol_m_s,
             yaw_tol=spec.settle_yaw_tol_rad_s,
         )
-        self._landings = _ActiveLandingCounter(self.num_envs)
+        self._landings = _ActiveLandingCounter(self.num_envs, step_dt=self.step_dt)
 
         self._streak = np.zeros(self.num_envs, dtype=np.int64)
         self._startup_time_s = np.full(self.num_envs, np.nan, dtype=np.float64)
@@ -364,7 +477,8 @@ class LowSpeedDiagnosticObserver:
             steady_signed = float(self._steady_signed_along_err_sum[idx] / n_steady) if n_steady > 0 else None
             steady_lat = float(self._steady_lat_err_sum[idx] / n_steady) if n_steady > 0 else None
             pre_lin, pre_yaw, pre_settled, pre_fell = self._pre_settle.episode_metrics(idx)
-            landings = int(self._landings.landings[idx])
+            foot_stats = self._landings.episode_metrics(idx)
+            landings = foot_stats["active_landings"]
 
             # Failing early (including during stand settle), never starting, or never reaching steady window counts as failed.
             failed = bool(self._terminated_bad[idx] or not started or n_steady == 0)
@@ -394,7 +508,7 @@ class LowSpeedDiagnosticObserver:
                     "started": started,
                     "failed": failed,
                     "startup_time_s": startup_t,
-                    "active_landings": landings,
+                    **foot_stats,
                     "steady_samples": n_steady,
                     "steady_state_vel_error_m_s": steady_vel,
                     "steady_state_along_speed_m_s": steady_along,
@@ -418,7 +532,7 @@ class LowSpeedDiagnosticObserver:
                 "fall_rate": float(np.mean(self._fell)),
                 "failed_rate": float(np.mean(failed_list)),
                 "success_rate": float(np.mean(successes)),
-                "active_landings": _finite_stats(active_landings),
+                **self._landings.summary_metrics(),
                 "startup_time_s": _finite_stats(startup_times),
                 "steady_state_vel_error_m_s": _finite_stats(steady_vel_errors),
                 "steady_state_along_speed_m_s": _finite_stats(steady_along_speeds),
@@ -446,7 +560,7 @@ class TurnInPlaceDiagnosticObserver:
             lin_tol=spec.settle_lin_tol_m_s,
             yaw_tol=spec.settle_yaw_tol_rad_s,
         )
-        self._landings = _ActiveLandingCounter(self.num_envs)
+        self._landings = _ActiveLandingCounter(self.num_envs, step_dt=self.step_dt)
 
         self._prev_pos_xy: np.ndarray | None = None
         self._prev_heading: np.ndarray | None = None
@@ -564,7 +678,8 @@ class TurnInPlaceDiagnosticObserver:
             fell = bool(self._fell[idx])
             failed = bool(self._terminated_bad[idx] or not self._turn_entered[idx] or n_steady == 0)
             pre_lin, pre_yaw, pre_settled, pre_fell = self._pre_settle.episode_metrics(idx)
-            landings = int(self._landings.landings[idx])
+            foot_stats = self._landings.episode_metrics(idx)
+            landings = foot_stats["active_landings"]
 
             s_all = float(self._signed_yaw_err_sum[idx] / n_active) if n_active > 0 else None
             a_all = float(self._abs_yaw_err_sum[idx] / n_active) if n_active > 0 else None
@@ -604,7 +719,7 @@ class TurnInPlaceDiagnosticObserver:
                     "pre_cmd_yaw_rate_abs_rad_s": pre_yaw,
                     "fell": fell,
                     "failed": failed,
-                    "active_landings": landings,
+                    **foot_stats,
                     "signed_yaw_error_rad_s": s_all,
                     "abs_yaw_error_rad_s": a_all,
                     "steady_samples": n_steady,
@@ -630,7 +745,7 @@ class TurnInPlaceDiagnosticObserver:
                 "fall_rate": float(np.mean(self._fell)),
                 "failed_rate": float(np.mean(failed_list)),
                 "episode_invalid_or_fell_rate": float(np.mean(failed_list)),
-                "active_landings": _finite_stats(active_landings),
+                **self._landings.summary_metrics(),
                 "signed_yaw_error_rad_s": _finite_stats(signed_all),
                 "abs_yaw_error_rad_s": _finite_stats(abs_all),
                 "steady_state_signed_yaw_error_rad_s": _finite_stats(steady_signed),
@@ -675,7 +790,7 @@ class CurveTurnDiagnosticObserver:
             lin_tol=spec.settle_lin_tol_m_s,
             yaw_tol=spec.settle_yaw_tol_rad_s,
         )
-        self._landings = _ActiveLandingCounter(self.num_envs)
+        self._landings = _ActiveLandingCounter(self.num_envs, step_dt=self.step_dt)
 
         self._prev_heading: np.ndarray | None = None
         self._turn_entered = np.zeros(self.num_envs, dtype=bool)
@@ -843,7 +958,8 @@ class CurveTurnDiagnosticObserver:
             st_sw = float(self._steady_signed_yaw_err_sum[idx] / n_st) if n_st > 0 else None
             st_aw = float(self._steady_abs_yaw_err_sum[idx] / n_st) if n_st > 0 else None
             net_deg = float(np.rad2deg(self._net_yaw_rad[idx])) if n_in > 0 else None
-            landings = int(self._landings.landings[idx])
+            foot_stats = self._landings.episode_metrics(idx)
+            landings = foot_stats["active_landings"]
             fell = bool(self._fell[idx])
             failed = bool(self._terminated_bad[idx] or not self._turn_entered[idx] or n_st == 0)
 
@@ -877,7 +993,7 @@ class CurveTurnDiagnosticObserver:
                     "failed": failed,
                     "pre_turn_forward_speed_m_s": pre_turn_v,
                     "pre_turn_yaw_rate_rad_s": pre_turn_w,
-                    "active_landings": landings,
+                    **foot_stats,
                     "steady_samples": n_st,
                     "steady_state_forward_speed_m_s": st_v,
                     "steady_state_forward_speed_drop_m_s": st_drop,
@@ -907,7 +1023,7 @@ class CurveTurnDiagnosticObserver:
                 "failed_rate": float(np.mean(failed_list)),
                 "pre_turn_forward_speed_m_s": _finite_stats(pre_turn_speeds),
                 "pre_turn_yaw_rate_rad_s": _finite_stats(pre_turn_yaws),
-                "active_landings": _finite_stats(active_landings),
+                **self._landings.summary_metrics(),
                 "steady_state_forward_speed_m_s": _finite_stats(steady_speeds),
                 "steady_state_forward_speed_drop_m_s": _finite_stats(steady_speed_drops),
                 "steady_state_vel_error_m_s": _finite_stats(steady_vel_errs),

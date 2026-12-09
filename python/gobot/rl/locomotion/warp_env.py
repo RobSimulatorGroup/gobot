@@ -49,6 +49,7 @@ from .terms import (
     locomotion_failure_mask,
     low_speed_velocity_tracking_kernel,
     posture_std,
+    stepping_gate_factor,
 )
 from .curriculum import (
     apply_command_curriculum,
@@ -334,6 +335,7 @@ class WarpVelocityEnv:
         self._reward_term_names = VELOCITY_REWARD_TERM_NAMES + tuple(extra_reward_terms)
         self._training_low_speed_sums: torch.Tensor | None = None
         self._training_low_speed_max: torch.Tensor | None = None
+        self._training_stepping_gate_sums: torch.Tensor | None = None
         self._foot_count = len(self.cfg_obj.foot_names)
         self._gait_foot_indices = torch.tensor(
             self.cfg_obj.gait_foot_indices,
@@ -1033,6 +1035,8 @@ class WarpVelocityEnv:
             if self._training_low_speed_sums is not None:
                 training_stats["low_speed_kernel_sums"] = self._training_low_speed_sums
                 training_stats["low_speed_kernel_max"] = self._training_low_speed_max
+            if self._training_stepping_gate_sums is not None:
+                training_stats["stepping_gate_sums"] = self._training_stepping_gate_sums
             info["training_stats"] = training_stats
         if transition_obs is not None:
             info["transition_observation"] = transition_obs
@@ -1952,8 +1956,32 @@ class WarpVelocityEnv:
 
         terms = self._reward_terms
         terms.zero_()
+        stepping_gate = None
+        self._training_stepping_gate_sums = None
+        if reward_cfg.stepping_gate_time is not None:
+            stepping_gate = stepping_gate_factor(
+                torch,
+                command=self._command,
+                foot_contact_time=self._current_contact_time,
+                gate_time=reward_cfg.stepping_gate_time,
+                min_command=reward_cfg.stepping_gate_min_command,
+                max_command=reward_cfg.stepping_gate_max_command,
+            )
+            if getattr(self, "collect_training_stats", False):
+                from .ops.training_log import stepping_gate_statistics
+                self._training_stepping_gate_sums = stepping_gate_statistics(
+                    torch,
+                    command=self._command,
+                    foot_contact_time=self._current_contact_time,
+                    gate_time=reward_cfg.stepping_gate_time,
+                    min_command=reward_cfg.stepping_gate_min_command,
+                    max_command=reward_cfg.stepping_gate_max_command,
+                )
         linear_tracking = torch.exp(-linear_error / max(float(reward_cfg.lin_vel_std)**2,1.e-6))
         yaw_tracking = torch.exp(-angular_error / max(float(reward_cfg.ang_vel_std)**2,1.e-6))
+        if stepping_gate is not None:
+            linear_tracking = linear_tracking * stepping_gate
+            yaw_tracking = yaw_tracking * stepping_gate
         terms[:,0] = self._reward_weights[0] * linear_tracking
         terms[:,1] = self._reward_weights[1] * yaw_tracking
         terms[:, 2] = self._reward_weights[2] * torch.exp(
@@ -2013,6 +2041,8 @@ class WarpVelocityEnv:
                 max_command=reward_cfg.low_speed_max_command,
                 combine=reward_cfg.low_speed_combine,
             )
+            if stepping_gate is not None:
+                low_speed_kernel = low_speed_kernel * stepping_gate
             terms[:, low_speed_index] = (
                 self._reward_weights[low_speed_index] * low_speed_kernel
             )
