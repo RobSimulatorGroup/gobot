@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 import gobot
 from . import make_velocity_env
-from .manifest import validate_policy
+from .manifest import apply_manifest_runtime_overrides, validate_policy
 from gobot.rl.policy import policy_manifest_from_onnx_metadata
 
 class VelocityPolicyPlayback:
@@ -19,6 +19,7 @@ class VelocityPolicyPlayback:
         manifest = policy_manifest_from_onnx_metadata(self.actor.get_modelmeta().custom_metadata_map)
         if manifest is None:
             raise ValueError('policy has no Gobot manifest')
+        apply_manifest_runtime_overrides(cfg, manifest, play=True)
         cfg.command.source = "external"
         cfg.randomize_reset_yaw = False
         cfg.spawn_jitter = 0.

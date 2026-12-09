@@ -15,6 +15,7 @@ from .command import (
 )
 from .observation import (
     VELOCITY_DEPLOYABLE_OBS_SCHEMA_VERSION,
+    VELOCITY_GAIT_CLOCK_OBS_SCHEMA_VERSION,
     VELOCITY_OBS_SCHEMA_VERSION,
     VelocityActorObservationAssembler,
     build_velocity_actor_observation,
@@ -33,6 +34,7 @@ __all__ = [
     "UniformVelocityCommandCfg",
     "UniformVelocityCommandRanges",
     "VELOCITY_DEPLOYABLE_OBS_SCHEMA_VERSION",
+    "VELOCITY_GAIT_CLOCK_OBS_SCHEMA_VERSION",
     "VELOCITY_OBS_SCHEMA_VERSION",
     "VelocityActorObservationAssembler",
     "VelocityCommandStage",

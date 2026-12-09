@@ -48,6 +48,28 @@ def command_step_statistics(xp, *, command, high_yaw_threshold: float = 0.45):
     return xp.stack((standing, left_low, left_high, right_low, right_high, moving_turn), axis=1).astype(xp.float32)
 
 
+def low_speed_straight_statistics(
+    xp,
+    *,
+    command,
+    min_vx: float = 0.05,
+    max_vx: float = 0.25,
+    max_vy: float = 0.05,
+    max_wz: float = 0.05,
+):
+    """Per-step count of envs executing low-speed straight commands (0.05 <= |vx| <= 0.25)."""
+    abs_vx = abs(command[:, 0])
+    mask = (
+        (abs_vx >= float(min_vx))
+        & (abs_vx <= float(max_vx))
+        & (abs(command[:, 1]) <= float(max_vy))
+        & (abs(command[:, 2]) <= float(max_wz))
+    )
+    if xp is torch:
+        return mask.to(torch.float32).sum()
+    return xp.asarray(mask.astype(xp.float32).sum(), dtype=xp.float32)
+
+
 LOW_SPEED_KERNEL_TIERS: tuple[str, ...] = (
     "turn_left_low",
     "turn_left_high",
@@ -192,7 +214,9 @@ class TrainingStatistics:
         self.terminations = torch.zeros(4, device=device)
         self.command_step_sums = torch.zeros(6, device=device)
         self.command_event_sums = torch.zeros(3, device=device)
+        self.low_speed_straight_sum = torch.zeros(1, device=device)
         self._has_command_stats = False
+        self._has_low_speed_straight_stats = False
         self.low_speed_sums = torch.zeros(len(LOW_SPEED_KERNEL_TIERS) * 4, device=device)
         self.low_speed_max = torch.zeros(len(LOW_SPEED_KERNEL_TIERS), device=device)
         self._has_low_speed_stats = False
@@ -206,7 +230,9 @@ class TrainingStatistics:
         self.terminations.zero_()
         self.command_step_sums.zero_()
         self.command_event_sums.zero_()
+        self.low_speed_straight_sum.zero_()
         self._has_command_stats = False
+        self._has_low_speed_straight_stats = False
         self.low_speed_sums.zero_()
         self.low_speed_max.zero_()
         self._has_low_speed_stats = False
@@ -232,6 +258,11 @@ class TrainingStatistics:
         if 'command_events' in stats and stats['command_events'] is not None:
             self._has_command_stats = True
             self.command_event_sums.add_(torch.as_tensor(stats['command_events'], device=self.command_event_sums.device, dtype=torch.float32))
+        if 'command_low_speed_straight' in stats and stats['command_low_speed_straight'] is not None:
+            self._has_low_speed_straight_stats = True
+            self.low_speed_straight_sum.add_(
+                torch.as_tensor(stats['command_low_speed_straight'], device=self.low_speed_straight_sum.device, dtype=torch.float32).reshape(1)
+            )
         if 'low_speed_kernel_sums' in stats and stats['low_speed_kernel_sums'] is not None:
             self._has_low_speed_stats = True
             self.low_speed_sums.add_(torch.as_tensor(stats['low_speed_kernel_sums'], device=self.low_speed_sums.device, dtype=torch.float32))
@@ -306,6 +337,9 @@ class TrainingStatistics:
             log['Command/turn_in_place_right_low_s'] = float(cmd_steps[3] * self.dt)
             log['Command/turn_in_place_right_high_s'] = float(cmd_steps[4] * self.dt)
             log['Command/moving_turn_s'] = float(cmd_steps[5] * self.dt)
+        if self._has_low_speed_straight_stats:
+            lss = distributed.reduce(self.low_speed_straight_sum)
+            log['Command/low_speed_straight_s'] = float(lss[0] * self.dt)
         if self._has_low_speed_stats:
             ls_sums = distributed.reduce(self.low_speed_sums)
             ls_max = distributed.reduce(self.low_speed_max, maximum=True)

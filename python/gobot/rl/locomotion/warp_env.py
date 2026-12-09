@@ -45,7 +45,9 @@ from .training_state import (
 )
 from .config import VELOCITY_REWARD_TERM_NAMES, VelocityTaskCfg
 from .domain_randomization import apply_warp_startup_domain_randomization
+from .gait_clock import BipedalGaitClock
 from .terms import (
+    gait_contact_match_reward,
     locomotion_failure_mask,
     low_speed_velocity_tracking_kernel,
     posture_std,
@@ -332,10 +334,27 @@ class WarpVelocityEnv:
             extra_reward_terms.extend(("run_progress", "bound_gait"))
         if float(self.cfg_obj.rewards.track_velocity_low_speed) != 0.0:
             extra_reward_terms.append("track_velocity_low_speed")
+        if float(self.cfg_obj.rewards.gait_contact_match) != 0.0:
+            extra_reward_terms.append("gait_contact_match")
         self._reward_term_names = VELOCITY_REWARD_TERM_NAMES + tuple(extra_reward_terms)
         self._training_low_speed_sums: torch.Tensor | None = None
         self._training_low_speed_max: torch.Tensor | None = None
         self._training_stepping_gate_sums: torch.Tensor | None = None
+        self._training_low_speed_straight: torch.Tensor | None = None
+        self._gait_clock: BipedalGaitClock | None = (
+            BipedalGaitClock(
+                self.cfg_obj.gait_clock,
+                num_envs=self.num_envs,
+                step_dt=self.step_dt,
+                device=self._torch_device,
+                seed=self.seed,
+            )
+            if self.cfg_obj.gait_clock.enabled
+            else None
+        )
+        self._gait_clock_pre_step_snapshot: dict[str, Any] | None = None
+        self._gait_clock_saved_dt = torch.zeros(self.num_envs, dtype=torch.float32, device=self._torch_device)
+        self._gait_clock_saved_feet_down = torch.ones(self.num_envs, dtype=torch.bool, device=self._torch_device)
         self._foot_count = len(self.cfg_obj.foot_names)
         self._gait_foot_indices = torch.tensor(
             self.cfg_obj.gait_foot_indices,
@@ -433,15 +452,18 @@ class WarpVelocityEnv:
         critic_height_dim = (
             self._height_scan_dim if obs_cfg.resolved_critic_include_height_scan else 0
         )
+        include_gait_clock = bool(self.cfg_obj.gait_clock.enabled)
         self.actor_obs_schema = velocity_actor_observation_schema(
             self.num_actions,
             actor_height_dim,
             include_base_lin_vel=obs_cfg.include_base_lin_vel,
+            include_gait_clock=include_gait_clock,
         )
         self.critic_obs_schema = velocity_critic_observation_schema(
             self.num_actions,
             critic_height_dim,
             self._foot_count,
+            include_gait_clock=include_gait_clock,
         )
         self._actor_obs_slices = observation_field_slices(self.actor_obs_schema)
         self._critic_obs_slices = observation_field_slices(self.critic_obs_schema)
@@ -887,6 +909,8 @@ class WarpVelocityEnv:
         random.seed(self.seed)
         np.random.seed(self.seed)
         torch.manual_seed(self.seed)
+        if getattr(self, "_gait_clock", None) is not None:
+            self._gait_clock.reset_seed(self.seed)
 
     def init_state(self) -> BatchEnvState:
         return self._state
@@ -1038,6 +1062,8 @@ class WarpVelocityEnv:
                 training_stats["low_speed_kernel_max"] = self._training_low_speed_max
             if self._training_stepping_gate_sums is not None:
                 training_stats["stepping_gate_sums"] = self._training_stepping_gate_sums
+            if self._training_low_speed_straight is not None:
+                training_stats["command_low_speed_straight"] = self._training_low_speed_straight
             info["training_stats"] = training_stats
         if transition_obs is not None:
             info["transition_observation"] = transition_obs
@@ -1105,6 +1131,9 @@ class WarpVelocityEnv:
         self._apply_command_curriculum()
 
     def training_state_dict(self) -> dict[str, Any]:
+        extra: dict[str, Any] = {"rng_state": self._generator.get_state().cpu()}
+        if self._gait_clock is not None:
+            extra["gait_clock_state"] = self._gait_clock.state_dict()
         return build_env_training_state(
             backend="mujoco-warp",
             num_envs=self.num_envs,
@@ -1115,7 +1144,7 @@ class WarpVelocityEnv:
             terrain_types=self._terrain_types.detach().cpu().numpy(),
             rows=self._spawn_rows,
             cols=self._spawn_cols,
-            extra={"rng_state": self._generator.get_state().cpu()},
+            extra=extra,
         )
 
     def load_training_state_dict(self, state: Mapping[str, Any]) -> dict[str, Any]:
@@ -1134,6 +1163,8 @@ class WarpVelocityEnv:
         self._terrain_levels.copy_(torch.as_tensor(restored.levels, device=self._torch_device))
         self._terrain_types.copy_(torch.as_tensor(restored.terrain_types, device=self._torch_device))
         self._generator.set_state(torch.as_tensor(state["rng_state"], dtype=torch.uint8, device="cpu"))
+        if self._gait_clock is not None and "gait_clock_state" in state:
+            self._gait_clock.load_state_dict(state["gait_clock_state"])
         self._env_origins.copy_(self._terrain_origin_for(self._all_env_ids))
         # Restoring saved assignments starts fresh episodes; it must not grade
         # whatever transient simulation state happened to precede the restore.
@@ -1155,10 +1186,37 @@ class WarpVelocityEnv:
     def terrain_type_names(self):
         return tuple(entry["name"] for entry in self._terrain_config["sub_terrains"])
 
+    def _update_gait_clock_external_snapshot(
+        self,
+        *,
+        dt_selected: torch.Tensor,
+        feet_down: torch.Tensor,
+        env_ids=None,
+    ) -> None:
+        if self._gait_clock is None:
+            return
+        if env_ids is None or self._gait_clock_pre_step_snapshot is None:
+            self._gait_clock_pre_step_snapshot = self._gait_clock.snapshot()
+            self._gait_clock_saved_dt.copy_(dt_selected)
+            self._gait_clock_saved_feet_down.copy_(feet_down)
+            return
+        ids = torch.as_tensor(env_ids, dtype=torch.long, device=self._torch_device).reshape(-1)
+        if ids.numel() == 0:
+            return
+        current = self._gait_clock.snapshot()
+        for key, value in current.items():
+            if key == "rng_state":
+                self._gait_clock_pre_step_snapshot[key] = value
+            else:
+                self._gait_clock_pre_step_snapshot[key][ids] = value[ids]
+        self._gait_clock_saved_dt[ids] = dt_selected[ids]
+        self._gait_clock_saved_feet_down[ids] = feet_down[ids]
+
     def set_command(self, command):
         value = torch.as_tensor(command, dtype=torch.float32, device=self._torch_device)
         if value.shape not in ((3,), (self.num_envs, 3)) or not bool(torch.isfinite(value).all()):
             raise ValueError("command must be finite with shape (3,) or (num_envs, 3)")
+        prev_command = self._command.clone()
         prev_standing = self._is_standing_env.clone()
         prev_target = self._target_command.clone()
         prev_mode = self._command_mode.clone()
@@ -1180,6 +1238,23 @@ class WarpVelocityEnv:
             self._pre_stop_mode[entering_stop] = prev_mode[entering_stop]
             self._stop_time[entering_stop] = 0.0
         self._stop_time[~new_standing] = 0.0
+        if self._gait_clock is not None and not bool(torch.equal(prev_command, self._command)):
+            if self._gait_clock_pre_step_snapshot is not None:
+                self._gait_clock.restore(self._gait_clock_pre_step_snapshot)
+                self._gait_clock.advance(
+                    self._command,
+                    self._gait_clock_saved_dt,
+                    intent=self._target_command,
+                    feet_down=self._gait_clock_saved_feet_down,
+                )
+            else:
+                feet_down = (self._feet_contact["found"] > 0).all(dim=1)
+                self._gait_clock.advance(
+                    self._command,
+                    0.0,
+                    intent=self._target_command,
+                    feet_down=feet_down,
+                )
         self._compute_observations()
 
     def locomotion_state(self):
@@ -1206,6 +1281,12 @@ class WarpVelocityEnv:
                 "terrain_type": self._terrain_types}
         if self._state_link_ids is not None:
             result["link_position"] = self._arrays["xpos"].index_select(1, self._state_link_ids)
+        if self._gait_clock is not None:
+            result["gait_clock"] = self._gait_clock.observation()
+            result["gait_phase"] = self._gait_clock.phase
+            result["gait_weight"] = self._gait_clock.weight
+            result["gait_active"] = self._gait_clock.active
+            result["gait_from_run"] = self._gait_clock.from_run
         return result
 
     @property
@@ -1351,6 +1432,8 @@ class WarpVelocityEnv:
             self._previous_action[reference_ids] = self._action[reference_ids]
         self._foot_peak_height[env_ids] = 0.0
         self._reset_contact_state(env_ids)
+        if self._gait_clock is not None:
+            self._gait_clock.reset(env_ids)
         self._reset_push_timers(env_ids)
 
     def _reset_contact_state(self, env_ids: torch.Tensor) -> None:
@@ -1627,6 +1710,20 @@ class WarpVelocityEnv:
         self._stop_time.add_(dt_selected * standing_selected.float())
         self._stop_time[moving_selected] = 0.0
         if self.cfg_obj.command.source == "external":
+            if self._gait_clock is not None:
+                feet_down = (self._feet_contact["found"] > 0).all(dim=1)
+                self._update_gait_clock_external_snapshot(
+                    dt_selected=dt_selected,
+                    feet_down=feet_down,
+                    env_ids=env_ids,
+                )
+                self._gait_clock.advance(
+                    self._command,
+                    dt_selected,
+                    intent=self._target_command,
+                    feet_down=feet_down,
+                    env_ids=env_ids,
+                )
             return
         self._command_time_left.sub_(dt_selected)
         resample_ids = torch.nonzero((self._command_time_left <= 0.0) & selected, as_tuple=False).flatten()
@@ -1656,6 +1753,15 @@ class WarpVelocityEnv:
             self._is_run_env[standing_ids] = False
             self._is_turn_in_place_env[standing_ids] = False
         self._target_command[selected] = self._command[selected]
+        if self._gait_clock is not None:
+            feet_down = (self._feet_contact["found"] > 0).all(dim=1)
+            self._gait_clock.advance(
+                self._command,
+                dt_selected,
+                intent=self._target_command,
+                feet_down=feet_down,
+                env_ids=env_ids,
+            )
 
     def _heading(self) -> torch.Tensor:
         quaternion = self._arrays["xquat"][:, self._base_body_id]
@@ -2083,6 +2189,37 @@ class WarpVelocityEnv:
                         max_command=reward_cfg.low_speed_max_command,
                     )
                 )
+        if "gait_contact_match" in self._reward_term_names and self._gait_clock is not None:
+            gait_match_index = self._reward_term_names.index("gait_contact_match")
+            gait_weight, gait_swing, gait_progress = self._gait_clock.schedule()
+            use_debounced = (
+                bool(reward_cfg.gait_contact_use_debounced)
+                and reward_cfg.stepping_gate_debounce_s > 0.0
+                and (
+                    reward_cfg.stepping_gate_debounce_start_step <= 0
+                    or self.common_step_counter > reward_cfg.stepping_gate_debounce_start_step
+                )
+            )
+            match_contact_time = (
+                self._stepping_gate_contact_time if use_debounced else self._current_contact_time
+            )
+            gait_match = gait_contact_match_reward(
+                torch,
+                foot_contact_time=match_contact_time,
+                weight=gait_weight,
+                swing=gait_swing,
+                progress=gait_progress,
+                stance_lift_penalty=reward_cfg.gait_stance_lift_penalty,
+                swing_contact_penalty=reward_cfg.gait_swing_contact_penalty,
+                swing_contact_grace=reward_cfg.gait_swing_contact_grace,
+            )
+            terms[:, gait_match_index] = self._reward_weights[gait_match_index] * gait_match
+        self._training_low_speed_straight = None
+        if getattr(self, "collect_training_stats", False):
+            from .ops.training_log import low_speed_straight_statistics
+            self._training_low_speed_straight = low_speed_straight_statistics(
+                torch, command=self._command
+            )
         # Match mjlab RewardManager: sanitize each weighted, dt-scaled term.
         terms.mul_(self.step_dt)
         torch.nan_to_num(terms, nan=0.0, posinf=0.0, neginf=0.0, out=terms)
@@ -2118,6 +2255,9 @@ class WarpVelocityEnv:
         actor[:, self._actor_obs_slices["joint_vel"]].copy_(joint_velocity)
         actor[:, self._actor_obs_slices["last_action"]].copy_(self._action)
         actor[:, self._actor_obs_slices["command"]].copy_(self._command)
+        gait_clock_obs = self._gait_clock.observation() if self._gait_clock is not None else None
+        if "gait_clock" in self._actor_obs_slices and gait_clock_obs is not None:
+            actor[:, self._actor_obs_slices["gait_clock"]].copy_(gait_clock_obs)
         if "height_scan" in self._actor_obs_slices and scaled_height is not None:
             actor[:, self._actor_obs_slices["height_scan"]].copy_(scaled_height)
 
@@ -2129,6 +2269,8 @@ class WarpVelocityEnv:
         critic[:, self._critic_obs_slices["joint_vel"]].copy_(joint_velocity)
         critic[:, self._critic_obs_slices["last_action"]].copy_(self._action)
         critic[:, self._critic_obs_slices["command"]].copy_(self._command)
+        if "gait_clock" in self._critic_obs_slices and gait_clock_obs is not None:
+            critic[:, self._critic_obs_slices["gait_clock"]].copy_(gait_clock_obs)
         if "height_scan" in self._critic_obs_slices and scaled_height is not None:
             critic[:, self._critic_obs_slices["height_scan"]].copy_(scaled_height)
         critic[:, self._critic_obs_slices["foot_height"]].copy_(self._foot_height)

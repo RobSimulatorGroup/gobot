@@ -15,7 +15,7 @@ from gobot.rl.export import export_actor
 from gobot.rl.checkpoint_policy import CheckpointPolicy
 from gobot.rl.policy import policy_manifest_from_checkpoint
 from gobot.rl.locomotion import make_velocity_env
-from gobot.rl.locomotion.manifest import deployment_manifest, validate_policy
+from gobot.rl.locomotion.manifest import apply_manifest_runtime_overrides, deployment_manifest, validate_policy
 from ..presets import Experiment, task_config
 from .assessment import fixed_commands
 
@@ -37,6 +37,7 @@ def verify_export(checkpoint, output, *, project_path=None):
     cfg = task_config(Experiment(**payload['infos']['experiment']), play=True)
     if project_path is not None:
         cfg.project_path = Path(project_path).resolve()
+    apply_manifest_runtime_overrides(cfg, manifest, play=True)
     fixed_commands(cfg)
     env = make_velocity_env(cfg, num_envs=2, backend='mujoco-cpu', collect_step_extras=False)
     try:
