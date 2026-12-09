@@ -1041,6 +1041,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         state.pose_std_walking[:] = 1.0
         state.pose_std_running[:] = 1.0
         reward_cfg = self.cfg_obj.rewards
+        self.backend.set_stepping_gate_debounce(reward_cfg.stepping_gate_debounce_s)
         standing = self._pose_std_array(reward_cfg.pose_std_standing)
         walking = self._pose_std_array(reward_cfg.pose_std_walking)
         running = self._pose_std_array(reward_cfg.pose_std_running)
@@ -1328,7 +1329,17 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         stepping_gate = None
         self._last_stepping_gate_sums = None
         if reward_cfg.stepping_gate_time is not None:
-            foot_contact_time = np.asarray(state.foot_contact_time, dtype=np.float32)
+            debounce_active = (
+                reward_cfg.stepping_gate_debounce_s > 0.0
+                and (
+                    reward_cfg.stepping_gate_debounce_start_step <= 0
+                    or self.common_step_counter > reward_cfg.stepping_gate_debounce_start_step
+                )
+            )
+            foot_contact_time = np.asarray(
+                state.foot_stepping_gate_contact_time if debounce_active else state.foot_contact_time,
+                dtype=np.float32,
+            )
             stepping_gate = stepping_gate_factor(
                 np,
                 command=command,
@@ -1346,6 +1357,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                     gate_time=reward_cfg.stepping_gate_time,
                     min_command=reward_cfg.stepping_gate_min_command,
                     max_command=reward_cfg.stepping_gate_max_command,
+                    stepping_gate=stepping_gate,
                 )
         linear_tracking,yaw_tracking = np.exp(-lin_error/lin_vel_std2),np.exp(-ang_error/ang_vel_std2)
         if stepping_gate is not None:

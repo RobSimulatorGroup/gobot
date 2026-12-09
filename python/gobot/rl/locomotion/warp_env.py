@@ -820,6 +820,7 @@ class WarpVelocityEnv:
         )
         self._last_air_time = torch.zeros_like(self._current_air_time)
         self._current_contact_time = torch.zeros_like(self._current_air_time)
+        self._stepping_gate_contact_time = torch.zeros_like(self._current_air_time)
         self._last_contact_time = torch.zeros_like(self._current_air_time)
         self._contact_histories = {
             name: torch.zeros(
@@ -1356,6 +1357,7 @@ class WarpVelocityEnv:
         self._current_air_time[env_ids] = 0.0
         self._last_air_time[env_ids] = 0.0
         self._current_contact_time[env_ids] = 0.0
+        self._stepping_gate_contact_time[env_ids] = 0.0
         self._last_contact_time[env_ids] = 0.0
         for history in self._contact_histories.values():
             history[env_ids] = 0.0
@@ -1732,6 +1734,19 @@ class WarpVelocityEnv:
                 torch.zeros_like(self._current_contact_time),
             )
         )
+        debounce_s = float(self.cfg_obj.rewards.stepping_gate_debounce_s)
+        if debounce_s > 0.0:
+            keep_contact = in_contact | (
+                (self._stepping_gate_contact_time > 0.0)
+                & (self._current_air_time + 1.0e-6 < debounce_s)
+            )
+            self._stepping_gate_contact_time.copy_(
+                torch.where(
+                    keep_contact,
+                    self._stepping_gate_contact_time + elapsed,
+                    torch.zeros_like(self._stepping_gate_contact_time),
+                )
+            )
         cursor = self._contact_history_cursor
         for name, values in self._collision_contacts.items():
             self._contact_histories[name][:, :, cursor, :].copy_(values["force"])
@@ -1959,10 +1974,20 @@ class WarpVelocityEnv:
         stepping_gate = None
         self._training_stepping_gate_sums = None
         if reward_cfg.stepping_gate_time is not None:
+            debounce_active = (
+                reward_cfg.stepping_gate_debounce_s > 0.0
+                and (
+                    reward_cfg.stepping_gate_debounce_start_step <= 0
+                    or self.common_step_counter > reward_cfg.stepping_gate_debounce_start_step
+                )
+            )
+            gate_contact_time = (
+                self._stepping_gate_contact_time if debounce_active else self._current_contact_time
+            )
             stepping_gate = stepping_gate_factor(
                 torch,
                 command=self._command,
-                foot_contact_time=self._current_contact_time,
+                foot_contact_time=gate_contact_time,
                 gate_time=reward_cfg.stepping_gate_time,
                 min_command=reward_cfg.stepping_gate_min_command,
                 max_command=reward_cfg.stepping_gate_max_command,
@@ -1972,10 +1997,11 @@ class WarpVelocityEnv:
                 self._training_stepping_gate_sums = stepping_gate_statistics(
                     torch,
                     command=self._command,
-                    foot_contact_time=self._current_contact_time,
+                    foot_contact_time=gate_contact_time,
                     gate_time=reward_cfg.stepping_gate_time,
                     min_command=reward_cfg.stepping_gate_min_command,
                     max_command=reward_cfg.stepping_gate_max_command,
+                    stepping_gate=stepping_gate,
                 )
         linear_tracking = torch.exp(-linear_error / max(float(reward_cfg.lin_vel_std)**2,1.e-6))
         yaw_tracking = torch.exp(-angular_error / max(float(reward_cfg.ang_vel_std)**2,1.e-6))

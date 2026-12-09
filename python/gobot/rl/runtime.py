@@ -699,6 +699,13 @@ class NativeLocomotionBatchBackend:
             float(run_velocity_x_max),
         )
 
+    def set_stepping_gate_debounce(self, debounce_s: float) -> None:
+        self._require_view()
+        setter = getattr(self._view, "set_stepping_gate_debounce", None)
+        if setter is None:
+            raise RuntimeError("Gobot native locomotion batch view has no stepping gate debounce setter")
+        setter(float(debounce_s))
+
     def reset_commands(self, env_ids: Sequence[int]) -> None:
         self._require_view()
         if not hasattr(self._view, "reset_commands"):

@@ -342,6 +342,8 @@ public:
                 VectorArrayView(batch_runtime_.FootAirTimes(), {EnvDim(), FootDim()}, owner, false);
         arrays["foot_contact_time"] =
                 VectorArrayView(batch_runtime_.FootContactTimes(), {EnvDim(), FootDim()}, owner, false);
+        arrays["foot_stepping_gate_contact_time"] =
+                VectorArrayView(batch_runtime_.FootSteppingGateContactTimes(), {EnvDim(), FootDim()}, owner, false);
         arrays["foot_peak_height"] =
                 VectorArrayView(batch_runtime_.FootPeakHeights(), {EnvDim(), FootDim()}, owner, false);
         arrays["first_contact"] =
@@ -483,6 +485,10 @@ public:
                 static_cast<RealType>(rel_run_envs),
                 {static_cast<RealType>(run_velocity_x_min),
                  static_cast<RealType>(run_velocity_x_max)});
+    }
+
+    void SetSteppingGateDebounce(double debounce_s) {
+        batch_runtime_.SetSteppingGateDebounce(static_cast<RealType>(debounce_s));
     }
 
     void ResetCommands(const std::vector<std::size_t>& env_ids) {
@@ -1259,6 +1265,9 @@ void RegisterManualLocomotionBatchBindings(py::module_& module, PyAppContextClas
                  py::arg("rel_run_envs"),
                  py::arg("run_velocity_x_min"),
                  py::arg("run_velocity_x_max"))
+            .def("set_stepping_gate_debounce",
+                 &PyLocomotionBatchView::SetSteppingGateDebounce,
+                 py::arg("debounce_s"))
             .def("reset_commands",
                  &PyLocomotionBatchView::ResetCommands,
                  py::arg("env_ids"))
