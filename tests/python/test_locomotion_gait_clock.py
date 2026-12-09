@@ -451,10 +451,11 @@ def test_warp_and_cpu_gait_clock_frame_by_frame_parity_and_partial_reset():
             assert torch.isfinite(st_w.reward).all()
             assert "gait_contact_match" in st_w.info["reward_terms"]
 
-        # Partial reset isolation on Warp with capture_graphs=True.
+        # Partial reset isolation on Warp with capture_graphs=True (including after inference_mode rollout).
         env_warp.set_command((0.0, 0.0, 0.6))
-        for _ in range(15):
-            env_warp.step(torch.zeros((2, env_warp.num_actions), device="cuda:0"))
+        with torch.inference_mode():
+            for _ in range(15):
+                env_warp.step(torch.zeros((2, env_warp.num_actions), device="cuda:0"))
         env1_before = env_warp.get_observations()["actor"][1, slices["gait_clock"]].detach().cpu().numpy()
         env0_phase_before = float(env_warp.locomotion_state()["gait_phase"][0])
         assert env0_phase_before != pytest.approx(0.8)

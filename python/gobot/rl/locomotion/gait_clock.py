@@ -497,19 +497,22 @@ class BipedalGaitClock:
         self.resume_time[idx] = 0.0
 
     def snapshot(self) -> dict[str, Any]:
-        return {
-            "phase": self.phase.clone(),
-            "weight": self.weight.clone(),
-            "speed": self.speed.clone(),
-            "frequency": self.frequency.clone(),
-            "active": self.active.clone(),
-            "hold": self.hold.clone(),
-            "stop_swing_started": self.stop_swing_started.clone(),
-            "prev_double_support": self.prev_double_support.clone(),
-            "from_run": self.from_run.clone(),
-            "resume_time": self.resume_time.clone(),
-            "rng_state": self._generator.get_state().clone(),
-        }
+        # Always allocate normal (non-inference) tensors so subsequent reset()
+        # calls outside torch.inference_mode() can safely update slices in place.
+        with self._torch.inference_mode(False):
+            return {
+                "phase": self.phase.clone(),
+                "weight": self.weight.clone(),
+                "speed": self.speed.clone(),
+                "frequency": self.frequency.clone(),
+                "active": self.active.clone(),
+                "hold": self.hold.clone(),
+                "stop_swing_started": self.stop_swing_started.clone(),
+                "prev_double_support": self.prev_double_support.clone(),
+                "from_run": self.from_run.clone(),
+                "resume_time": self.resume_time.clone(),
+                "rng_state": self._generator.get_state().clone(),
+            }
 
     def restore(self, snap: dict[str, Any]) -> None:
         self.phase.copy_(snap["phase"])
