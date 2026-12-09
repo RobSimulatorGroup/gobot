@@ -37,6 +37,7 @@ from .terms import (
     locomotion_failure_mask,
     low_speed_velocity_tracking_kernel,
     posture_std,
+    stepping_gate_factor,
 )
 from .curriculum import (
     apply_command_curriculum,
@@ -151,6 +152,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             extra_reward_terms.append("track_velocity_low_speed")
         self._reward_term_names = VELOCITY_REWARD_TERM_NAMES + tuple(extra_reward_terms)
         self._last_low_speed_kernel: np.ndarray | None = None
+        self._last_stepping_gate_sums: np.ndarray | None = None
         self._advance_task_time = False
 
         self._foot_count = len(self.cfg_obj.foot_names)
@@ -540,6 +542,8 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 )
                 training_stats["low_speed_kernel_sums"] = ls_sums
                 training_stats["low_speed_kernel_max"] = ls_max
+            if self._last_stepping_gate_sums is not None:
+                training_stats["stepping_gate_sums"] = self._last_stepping_gate_sums
         self._mark_profile(profile_marks, "reward")
         log_values: dict[str, float] = {}
         if self.collect_step_extras:
@@ -1321,7 +1325,32 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         soft_landing = np.sum(np.asarray(state.landing_force, dtype=np.float32), axis=1)
 
         terms = self._zero_reward_terms(state)
+        stepping_gate = None
+        self._last_stepping_gate_sums = None
+        if reward_cfg.stepping_gate_time is not None:
+            foot_contact_time = np.asarray(state.foot_contact_time, dtype=np.float32)
+            stepping_gate = stepping_gate_factor(
+                np,
+                command=command,
+                foot_contact_time=foot_contact_time,
+                gate_time=reward_cfg.stepping_gate_time,
+                min_command=reward_cfg.stepping_gate_min_command,
+                max_command=reward_cfg.stepping_gate_max_command,
+            )
+            if self.collect_training_stats:
+                from .ops.training_log import stepping_gate_statistics
+                self._last_stepping_gate_sums = stepping_gate_statistics(
+                    np,
+                    command=command,
+                    foot_contact_time=foot_contact_time,
+                    gate_time=reward_cfg.stepping_gate_time,
+                    min_command=reward_cfg.stepping_gate_min_command,
+                    max_command=reward_cfg.stepping_gate_max_command,
+                )
         linear_tracking,yaw_tracking = np.exp(-lin_error/lin_vel_std2),np.exp(-ang_error/ang_vel_std2)
+        if stepping_gate is not None:
+            linear_tracking = linear_tracking * stepping_gate
+            yaw_tracking = yaw_tracking * stepping_gate
         self._set_reward_term(terms, "track_linear_velocity", weights[0] * linear_tracking)
         self._set_reward_term(terms, "track_angular_velocity", weights[1] * yaw_tracking)
         self._set_reward_term(terms, "upright", weights[2] * np.exp(-upright_error / upright_std2))
@@ -1394,6 +1423,8 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 max_command=reward_cfg.low_speed_max_command,
                 combine=reward_cfg.low_speed_combine,
             )
+            if stepping_gate is not None:
+                low_speed_kernel = low_speed_kernel * stepping_gate
             self._set_reward_term(
                 terms,
                 "track_velocity_low_speed",

@@ -118,6 +118,56 @@ def low_speed_kernel_statistics(
     return xp.asarray(sum_parts, dtype=xp.float32), xp.asarray(max_parts, dtype=xp.float32)
 
 
+def stepping_gate_statistics(
+    xp,
+    *,
+    command,
+    foot_contact_time,
+    gate_time: float,
+    min_command: float = 0.05,
+    max_command: float = 0.8,
+):
+    """Per-step counts of slow commands and stepping-gate activations.
+
+    Returns a 6-element float32 vector ``(slow_count, slow_gated,
+    pure_turn_count, pure_turn_gated, low_speed_linear_count,
+    low_speed_linear_gated)``. Supports NumPy and Torch with no device-to-host
+    transfers.
+    """
+    xy_norm = (command[:, :2] * command[:, :2]).sum(1) ** 0.5
+    wz = command[:, 2]
+    command_speed = xy_norm + abs(wz)
+    slow = (command_speed > float(min_command)) & (command_speed <= float(max_command))
+    xy_zero = (abs(command[:, 0]) <= 1.0e-6) & (abs(command[:, 1]) <= 1.0e-6)
+    pure_turn = slow & xy_zero & (abs(wz) > 1.0e-6)
+    linear = slow & (~xy_zero)
+    if xp is torch:
+        if foot_contact_time.shape[1] == 0:
+            gated = torch.zeros_like(slow)
+        else:
+            gated = slow & (foot_contact_time.amin(dim=1) > float(gate_time))
+        return torch.stack((
+            slow.to(torch.float32).sum(),
+            gated.to(torch.float32).sum(),
+            pure_turn.to(torch.float32).sum(),
+            (pure_turn & gated).to(torch.float32).sum(),
+            linear.to(torch.float32).sum(),
+            (linear & gated).to(torch.float32).sum(),
+        ))
+    if foot_contact_time.shape[1] == 0:
+        gated = xp.zeros_like(slow)
+    else:
+        gated = slow & (xp.min(foot_contact_time, axis=1) > float(gate_time))
+    return xp.asarray((
+        slow.astype(xp.float32).sum(),
+        gated.astype(xp.float32).sum(),
+        pure_turn.astype(xp.float32).sum(),
+        (pure_turn & gated).astype(xp.float32).sum(),
+        linear.astype(xp.float32).sum(),
+        (linear & gated).astype(xp.float32).sum(),
+    ), dtype=xp.float32)
+
+
 class TrainingStatistics:
     """Accumulate episode statistics across rollouts, then reduce sums across ranks."""
 
@@ -140,6 +190,8 @@ class TrainingStatistics:
         self.low_speed_sums = torch.zeros(len(LOW_SPEED_KERNEL_TIERS) * 4, device=device)
         self.low_speed_max = torch.zeros(len(LOW_SPEED_KERNEL_TIERS), device=device)
         self._has_low_speed_stats = False
+        self.stepping_gate_sums = torch.zeros(6, device=device)
+        self._has_stepping_gate_stats = False
         self.begin_update()
 
     def begin_update(self):
@@ -152,6 +204,8 @@ class TrainingStatistics:
         self.low_speed_sums.zero_()
         self.low_speed_max.zero_()
         self._has_low_speed_stats = False
+        self.stepping_gate_sums.zero_()
+        self._has_stepping_gate_stats = False
 
     def record(self, action, reward, done, stats):
         action = action.detach()
@@ -182,6 +236,11 @@ class TrainingStatistics:
                     self.low_speed_max,
                     torch.as_tensor(stats['low_speed_kernel_max'], device=self.low_speed_max.device, dtype=torch.float32),
                 )
+            )
+        if 'stepping_gate_sums' in stats and stats['stepping_gate_sums'] is not None:
+            self._has_stepping_gate_stats = True
+            self.stepping_gate_sums.add_(
+                torch.as_tensor(stats['stepping_gate_sums'], device=self.stepping_gate_sums.device, dtype=torch.float32)
             )
         finished = self.episodes[done].clone()
         finished[:, -3:] /= finished[:, 1:2].clamp(min=1)
@@ -251,6 +310,11 @@ class TrainingStatistics:
                 log[f'LowSpeedKernel/{tier}_gt005'] = mean(ls_sums[base + 2], count)
                 log[f'LowSpeedKernel/{tier}_gt025'] = mean(ls_sums[base + 3], count)
                 log[f'LowSpeedKernel/{tier}_max'] = float(ls_max[idx]) if count > 0 else None
+        if self._has_stepping_gate_stats:
+            sg = distributed.reduce(self.stepping_gate_sums)
+            log['SteppingGate/low_speed_gated_fraction'] = mean(sg[1], sg[0])
+            log['SteppingGate/pure_turn_gated_fraction'] = mean(sg[3], sg[2])
+            log['SteppingGate/low_speed_linear_gated_fraction'] = mean(sg[5], sg[4])
         return {'episode_reward': mean(completed[0], episodes),
                 'episode_steps': mean(completed[1], episodes), 'episodes_completed': episodes,
                 'terrain_level': log['Curriculum/terrain_levels/mean'], 'log': log}

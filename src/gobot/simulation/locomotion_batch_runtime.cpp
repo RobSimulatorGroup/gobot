@@ -806,6 +806,8 @@ std::span<const float> LocomotionBatchRuntime::TrunkHeadCollisionCounts() const 
 }
 std::span<float> LocomotionBatchRuntime::FootAirTimes() { return foot_air_times_; }
 std::span<const float> LocomotionBatchRuntime::FootAirTimes() const { return foot_air_times_; }
+std::span<float> LocomotionBatchRuntime::FootContactTimes() { return foot_contact_times_; }
+std::span<const float> LocomotionBatchRuntime::FootContactTimes() const { return foot_contact_times_; }
 std::span<float> LocomotionBatchRuntime::FootPeakHeights() { return foot_peak_heights_; }
 std::span<const float> LocomotionBatchRuntime::FootPeakHeights() const { return foot_peak_heights_; }
 std::span<float> LocomotionBatchRuntime::FirstContacts() { return first_contacts_; }

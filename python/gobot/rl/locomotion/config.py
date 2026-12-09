@@ -100,6 +100,9 @@ class VelocityRewardCfg:
     low_speed_min_command: float = 0.04
     low_speed_max_command: float = 0.8
     low_speed_combine: Literal["product", "mean"] = "product"
+    stepping_gate_time: float | None = None
+    stepping_gate_min_command: float = 0.05
+    stepping_gate_max_command: float = 0.8
     upright: float = 1.0
     pose: float = 1.0
     body_ang_vel: float = 0.0
@@ -152,6 +155,22 @@ class VelocityRewardCfg:
         ):
             raise ValueError(
                 "low_speed_max_command must be finite and greater than low_speed_min_command"
+            )
+        if self.stepping_gate_time is not None and (
+            not math.isfinite(self.stepping_gate_time) or self.stepping_gate_time <= 0.0
+        ):
+            raise ValueError("stepping_gate_time must be None or a finite positive value")
+        if (
+            not math.isfinite(self.stepping_gate_min_command)
+            or self.stepping_gate_min_command < 0.0
+        ):
+            raise ValueError("stepping_gate_min_command must be finite and non-negative")
+        if (
+            not math.isfinite(self.stepping_gate_max_command)
+            or self.stepping_gate_max_command <= self.stepping_gate_min_command
+        ):
+            raise ValueError(
+                "stepping_gate_max_command must be finite and greater than stepping_gate_min_command"
             )
 
 
