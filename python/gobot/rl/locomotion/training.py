@@ -81,7 +81,89 @@ def _canonical_task_identity(cfg):
             rewards.pop('stepping_gate_min_command', None)
         if rewards.get('stepping_gate_max_command') == 0.8:
             rewards.pop('stepping_gate_max_command', None)
+        if rewards.get('stepping_gate_debounce_s') == 0.0:
+            rewards.pop('stepping_gate_debounce_s', None)
+        if rewards.get('stepping_gate_debounce_start_step') == 0:
+            rewards.pop('stepping_gate_debounce_start_step', None)
     return task_identity
+
+
+def resolve_action_std_bounds(
+    exp: RunConfig,
+    iteration: int,
+    *,
+    default_range: tuple[float, float] = (1.0e-6, 1.0e6),
+) -> tuple[float, float, bool]:
+    """Return ``(min_std, max_std, active)`` for the given PPO iteration.
+
+    Before ``exp.action_std_bounds_start_iteration`` (or when neither
+    ``minimum_action_std`` nor ``maximum_action_std_schedule`` is configured),
+    returns ``(default_range[0], default_range[1], False)``.
+    """
+    has_bounds = (
+        exp.minimum_action_std is not None
+        or exp.maximum_action_std_schedule is not None
+    )
+    if not has_bounds or iteration < exp.action_std_bounds_start_iteration:
+        return (float(default_range[0]), float(default_range[1]), False)
+    lo = float(exp.minimum_action_std) if exp.minimum_action_std is not None else float(default_range[0])
+    schedule = exp.maximum_action_std_schedule
+    if schedule is None:
+        hi = float(default_range[1])
+    elif iteration <= schedule[0][0]:
+        hi = float(schedule[0][1])
+    elif iteration >= schedule[-1][0]:
+        hi = float(schedule[-1][1])
+    else:
+        hi = float(schedule[-1][1])
+        for (i0, v0), (i1, v1) in zip(schedule[:-1], schedule[1:]):
+            if i0 <= iteration <= i1:
+                alpha = (iteration - i0) / float(i1 - i0)
+                hi = float(v0 + alpha * (v1 - v0))
+                break
+    return (lo, max(lo, hi), True)
+
+
+def _effective_distribution_std(distribution) -> torch.Tensor:
+    std_range = getattr(distribution, 'std_range', (1.0e-6, 1.0e6))
+    lo, hi = float(std_range[0]), float(std_range[1])
+    std_type = getattr(distribution, 'std_type', None)
+    if std_type == 'scalar' and hasattr(distribution, 'std_param'):
+        return distribution.std_param.detach().clamp(lo, hi)
+    if std_type == 'log' and hasattr(distribution, 'log_std_param'):
+        log_range = getattr(distribution, 'log_std_range', (math.log(lo), math.log(hi)))
+        return torch.exp(distribution.log_std_param.detach().clamp(float(log_range[0]), float(log_range[1])))
+    return distribution.std.detach()
+
+
+def apply_action_std_bounds(
+    distribution,
+    bounds: tuple[float, float],
+    *,
+    clamp_param: bool = True,
+) -> torch.Tensor:
+    """Configure GaussianDistribution ``std_range`` (and optionally clamp params in place).
+
+    Updating ``std_range`` before rollout ensures rollout sampling AND every
+    PPO minibatch forward pass (``log_prob``, ``entropy``, ``kl_divergence``)
+    evaluate the exact bounded distribution. Clamping the underlying parameter
+    prevents it from drifting outside the active interval where ``clamp`` has
+    zero gradient.
+    """
+    lo, hi = max(float(bounds[0]), 1.0e-6), max(float(bounds[1]), 1.0e-6)
+    if hi < lo:
+        hi = lo
+    log_lo, log_hi = float(math.log(lo)), float(math.log(hi))
+    distribution.std_range = [lo, hi]
+    distribution.log_std_range = [log_lo, log_hi]
+    if clamp_param:
+        std_type = getattr(distribution, 'std_type', None)
+        with torch.no_grad():
+            if std_type == 'scalar' and hasattr(distribution, 'std_param'):
+                distribution.std_param.clamp_(lo, hi)
+            elif std_type == 'log' and hasattr(distribution, 'log_std_param'):
+                distribution.log_std_param.clamp_(log_lo, log_hi)
+    return _effective_distribution_std(distribution).clone()
 
 
 def _build_training_signature_data(exp, cfg, effective_agent_config, *, backend, use_amp, terrain_sha256=None):
@@ -93,6 +175,12 @@ def _build_training_signature_data(exp, cfg, effective_agent_config, *, backend,
     if not use_amp and exp.recipe != 'amp':
         for name in _NON_AMP_UNUSED_EXPERIMENT_FIELDS:
             semantic.pop(name, None)
+    if semantic.get('minimum_action_std') is None:
+        semantic.pop('minimum_action_std', None)
+    if semantic.get('maximum_action_std_schedule') is None:
+        semantic.pop('maximum_action_std_schedule', None)
+    if semantic.get('action_std_bounds_start_iteration') == 0:
+        semantic.pop('action_std_bounds_start_iteration', None)
     return {'experiment': semantic, 'task': task_identity,
             'backend': backend, 'agent': effective_agent_config, 'contact_timing': 'physics_dt',
             'transition_observation_noise': False,
@@ -452,6 +540,15 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
         if distributed.main:
             trace = (directory / 'metrics.jsonl').open('a', buffering=1)
         statistics = TrainingStatistics(exp.num_envs, env.num_actions, env._reward_term_names, cfg, device)
+        initial_std_range = tuple(float(v) for v in getattr(alg.actor.distribution, 'std_range', (1.0e-6, 1.0e6)))
+        has_action_std_bounds = (
+            exp.minimum_action_std is not None
+            or exp.maximum_action_std_schedule is not None
+        )
+        leg_joint_indices = [
+            idx for idx, name in enumerate(cfg.joint_names)
+            if any(token in str(name) for token in ('hip', 'knee', 'ankle'))
+        ]
         iteration_seconds = 0.
         observation = wrapper.get_observations()
 
@@ -498,9 +595,22 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
                 statistics.record(action, reward, done, extras['training_stats'])
 
             timings = {}
+            std_lo, std_hi, std_bounds_active = resolve_action_std_bounds(
+                exp, iteration, default_range=initial_std_range
+            )
+            if has_action_std_bounds:
+                sampling_std = apply_action_std_bounds(
+                    alg.actor.distribution, (std_lo, std_hi), clamp_param=std_bounds_active
+                )
+            else:
+                sampling_std = _effective_distribution_std(alg.actor.distribution).clone()
             observation, losses = update_policy(alg, wrapper, observation, config['num_steps_per_env'], record, distributed, timings)
+            if std_bounds_active:
+                apply_action_std_bounds(
+                    alg.actor.distribution, (std_lo, std_hi), clamp_param=True
+                )
             completed += 1
-            effective_std = alg.actor.output_std.detach()
+            effective_std = _effective_distribution_std(alg.actor.distribution)
             averaged = {'action_std': float(effective_std.mean()),
                         'action_clip_fraction': float(torch.stack(clip_rates).mean()) if clip_rates else 0.,
                         **losses}
@@ -517,9 +627,29 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
                        'steps_per_second': steps_per_update / duration, 'iteration_s': duration,
                        'collection_s': collection_s, 'learning_s': learning_s,
                        **summary,
-                       'action_std_max': std_max, 'action_abs_max': action_max, 'learning_rate': alg.learning_rate,
+                       'action_std_min': float(effective_std.min()),
+                       'action_std_max': std_max,
+                       'sampling_action_std': float(sampling_std.mean()),
+                       'sampling_action_std_min': float(sampling_std.min()),
+                       'sampling_action_std_max': float(sampling_std.max()),
+                       'action_abs_max': action_max, 'learning_rate': alg.learning_rate,
                        'world_size': distributed.world_size, 'total_num_envs': exp.num_envs * distributed.world_size,
                        **{key: value / distributed.world_size for key, value in zip(averaged, sums, strict=True)}}
+            if leg_joint_indices:
+                leg_sampling_std = sampling_std[leg_joint_indices]
+                metrics['sampling_action_std_legs_mean'] = float(leg_sampling_std.mean())
+                metrics['sampling_action_std_legs_min'] = float(leg_sampling_std.min())
+                metrics['sampling_action_std_legs_max'] = float(leg_sampling_std.max())
+            if has_action_std_bounds:
+                metrics['action_std_bounds_active'] = bool(std_bounds_active)
+                metrics['action_std_bound_min'] = float(std_lo) if std_bounds_active else None
+                metrics['action_std_bound_max'] = float(std_hi) if std_bounds_active else None
+                metrics['sampling_action_std_at_min_count'] = (
+                    int((sampling_std <= std_lo + 1.0e-6).sum().item()) if std_bounds_active else 0
+                )
+                metrics['sampling_action_std_at_max_count'] = (
+                    int((sampling_std >= std_hi - 1.0e-6).sum().item()) if std_bounds_active else 0
+                )
             metrics.setdefault('joint_effort_saturation_fraction', None)
 
             def log():

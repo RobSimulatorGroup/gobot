@@ -126,13 +126,15 @@ def stepping_gate_statistics(
     gate_time: float,
     min_command: float = 0.05,
     max_command: float = 0.8,
+    stepping_gate=None,
 ):
     """Per-step counts of slow commands and stepping-gate activations.
 
     Returns a 6-element float32 vector ``(slow_count, slow_gated,
     pure_turn_count, pure_turn_gated, low_speed_linear_count,
-    low_speed_linear_gated)``. Supports NumPy and Torch with no device-to-host
-    transfers.
+    low_speed_linear_gated)``. When ``stepping_gate`` is supplied, reuses that
+    exact reward gate mask directly so telemetry cannot diverge from reward
+    gating. Supports NumPy and Torch with no device-to-host transfers.
     """
     xy_norm = (command[:, :2] * command[:, :2]).sum(1) ** 0.5
     wz = command[:, 2]
@@ -142,7 +144,9 @@ def stepping_gate_statistics(
     pure_turn = slow & xy_zero & (abs(wz) > 1.0e-6)
     linear = slow & (~xy_zero)
     if xp is torch:
-        if foot_contact_time.shape[1] == 0:
+        if stepping_gate is not None:
+            gated = slow & (stepping_gate < 0.5)
+        elif foot_contact_time.shape[1] == 0:
             gated = torch.zeros_like(slow)
         else:
             gated = slow & (foot_contact_time.amin(dim=1) > float(gate_time))
@@ -154,7 +158,9 @@ def stepping_gate_statistics(
             linear.to(torch.float32).sum(),
             (linear & gated).to(torch.float32).sum(),
         ))
-    if foot_contact_time.shape[1] == 0:
+    if stepping_gate is not None:
+        gated = slow & (stepping_gate < 0.5)
+    elif foot_contact_time.shape[1] == 0:
         gated = xp.zeros_like(slow)
     else:
         gated = slow & (xp.min(foot_contact_time, axis=1) > float(gate_time))

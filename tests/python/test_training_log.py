@@ -658,3 +658,156 @@ def test_warp_env_stepping_gate_boundaries_stand_to_turn_single_lift_and_stop():
         assert float(stop_terms[:, idx_ang].min().item()) > 0.0
     finally:
         env.close()
+
+
+def test_stepping_gate_debounce_chatter_reset_and_start_step():
+    from gobot.rl.locomotion import make_velocity_env
+    from gobot.rl.locomotion.config import VelocityRewardCfg
+
+    with pytest.raises(ValueError, match='stepping_gate_debounce_s'):
+        VelocityRewardCfg(stepping_gate_debounce_s=-0.01)
+    with pytest.raises(ValueError, match='stepping_gate_debounce_start_step'):
+        VelocityRewardCfg(stepping_gate_debounce_start_step=-1)
+    with pytest.raises(ValueError, match='stepping_gate_debounce_start_step'):
+        VelocityRewardCfg(stepping_gate_debounce_start_step=True)
+
+    # Verify CPU env debounced vs raw timer switching across start_step and shared reward/telemetry mask.
+    cfg_cpu = task_config(Experiment(robot='g1', stage='flat'))
+    cfg_cpu.command.source = 'external'
+    cfg_cpu.domain_randomization.enabled = False
+    cfg_cpu.push_enabled = False
+    cfg_cpu.rewards.track_velocity_low_speed = 2.5
+    cfg_cpu.rewards.stepping_gate_time = 0.50
+    cfg_cpu.rewards.stepping_gate_debounce_s = 0.04
+    cfg_cpu.rewards.stepping_gate_debounce_start_step = 50
+
+    env_cpu = make_velocity_env(
+        cfg_cpu,
+        backend='mujoco-cpu',
+        num_envs=2,
+        seed=19,
+        collect_step_extras=True,
+        collect_training_stats=True,
+    )
+    try:
+        actions = np.zeros((2, env_cpu.num_actions), dtype=np.float32)
+        env_cpu.set_command([0.0, 0.0, 0.0])
+        for _ in range(40):
+            env_cpu.step(actions)
+        state = env_cpu.backend.state
+        assert np.min(state.foot_contact_time) > 0.50
+        assert np.min(state.foot_stepping_gate_contact_time) > 0.50
+
+        # Simulate brief micro-chatter: raw foot_contact_time reset on foot 0, while debounced stayed > 0.50.
+        raw_ct = np.asarray(state.foot_contact_time, dtype=np.float32).copy()
+        deb_ct = np.asarray(state.foot_stepping_gate_contact_time, dtype=np.float32).copy()
+        raw_ct[:, 0] = 0.0
+        deb_ct[:, :] = 0.80
+        env_cpu.backend._arrays['foot_contact_time'] = raw_ct
+        env_cpu.backend._arrays['foot_stepping_gate_contact_time'] = deb_ct
+        env_cpu.set_command([0.0, 0.0, 0.3])
+        idx_lin = env_cpu._reward_term_names.index('track_linear_velocity')
+        idx_ang = env_cpu._reward_term_names.index('track_angular_velocity')
+        idx_low = env_cpu._reward_term_names.index('track_velocity_low_speed')
+
+        # Before start_step (common_step_counter=40 <= 50): debounce is OFF -> raw timer=0 -> ungated.
+        env_cpu._run_task_runtime(advance_time=False)
+        terms_before = np.asarray(state.reward_terms, dtype=np.float32)
+        assert (terms_before[:, idx_lin] > 0.0).all()
+        assert (terms_before[:, idx_ang] > 0.0).all()
+        assert env_cpu._last_stepping_gate_sums[3] == pytest.approx(0.0)
+
+        # Past start_step (common_step_counter=51 > 50): debounce is ON -> debounced=0.80 -> gated in BOTH rewards & telemetry.
+        env_cpu.common_step_counter = 51
+        env_cpu._run_task_runtime(advance_time=False)
+        terms_after = np.asarray(state.reward_terms, dtype=np.float32)
+        np.testing.assert_allclose(terms_after[:, idx_lin], 0.0, atol=1e-7)
+        np.testing.assert_allclose(terms_after[:, idx_ang], 0.0, atol=1e-7)
+        np.testing.assert_allclose(terms_after[:, idx_low], 0.0, atol=1e-7)
+        assert env_cpu._last_stepping_gate_sums[2] == pytest.approx(2.0)
+        assert env_cpu._last_stepping_gate_sums[3] == pytest.approx(2.0)
+    finally:
+        env_cpu.close()
+
+    if not torch.cuda.is_available():
+        return
+
+    # Verify Warp substep-level debounce semantics (chatter < 40ms bridged, >= 40ms reset, airborne after reset stays 0,
+    # raw _current_contact_time & _current_air_time untouched, start_step gating).
+    cfg_warp = task_config(Experiment(robot='g1', stage='flat'))
+    cfg_warp.command.source = 'external'
+    cfg_warp.domain_randomization.enabled = False
+    cfg_warp.push_enabled = False
+    cfg_warp.rewards.track_velocity_low_speed = 2.5
+    cfg_warp.rewards.stepping_gate_time = 0.50
+    cfg_warp.rewards.stepping_gate_debounce_s = 0.04
+    cfg_warp.rewards.stepping_gate_debounce_start_step = 50
+
+    env = make_velocity_env(
+        cfg_warp,
+        backend='mujoco-warp',
+        num_envs=2,
+        device='cuda:0',
+        seed=21,
+        collect_step_extras=False,
+        collect_training_stats=True,
+    )
+    try:
+        # 1. Airborne immediately after reset (ct==0) must NOT accumulate debounced contact time.
+        env._reset_contact_state(env._all_env_ids)
+        env._raw_feet_contact['found'].zero_()
+        for _ in range(4):
+            env._update_contact_state_substep()
+        assert float(env._stepping_gate_contact_time.abs().max().item()) == 0.0
+        assert float(env._current_air_time.amin().item()) == pytest.approx(4 * env.physics_dt, abs=1e-6)
+
+        # 2. Plant both feet for 0.60s (120 substeps at 5ms), then inject 7-substep (35ms < 40ms) chatter on foot 0.
+        env._reset_contact_state(env._all_env_ids)
+        env._raw_feet_contact['found'].fill_(1.0)
+        for _ in range(120):
+            env._update_contact_state_substep()
+        assert float(env._current_contact_time.amin().item()) == pytest.approx(0.60, abs=1e-4)
+        assert float(env._stepping_gate_contact_time.amin().item()) == pytest.approx(0.60, abs=1e-4)
+
+        # Drop foot 0 for 7 substeps (35ms < 40ms): raw contact resets to 0, debounced stays bridged!
+        foot0_mask = (
+            slice(0, 1)
+            if env._singleton_feet
+            else (env._foot_shape_index == 0)
+        )
+        env._raw_feet_contact['found'][:, foot0_mask] = 0.0
+        for _ in range(7):
+            env._update_contact_state_substep()
+        assert float(env._current_contact_time[:, 0].abs().max().item()) == 0.0
+        assert float(env._current_air_time[:, 0].amin().item()) == pytest.approx(0.035, abs=1e-5)
+        assert float(env._stepping_gate_contact_time[:, 0].amin().item()) == pytest.approx(0.635, abs=1e-4)
+
+        # Verify start_step switch: at common_step_counter=50 debounce is OFF (ungated); at 51 debounce is ON (gated).
+        env.set_command([0.0, 0.0, 0.3])
+        idx_lin = env._reward_term_names.index('track_linear_velocity')
+        idx_ang = env._reward_term_names.index('track_angular_velocity')
+        idx_low = env._reward_term_names.index('track_velocity_low_speed')
+
+        env.common_step_counter = 50
+        env._compute_rewards()
+        assert float(env._reward_terms[:, idx_lin].min().item()) > 0.0
+        assert float(env._training_stepping_gate_sums[3].item()) == pytest.approx(0.0)
+
+        env.common_step_counter = 51
+        env._compute_rewards()
+        assert float(env._reward_terms[:, idx_lin].abs().max().item()) == 0.0
+        assert float(env._reward_terms[:, idx_ang].abs().max().item()) == 0.0
+        assert float(env._reward_terms[:, idx_low].abs().max().item()) == 0.0
+        assert float(env._training_stepping_gate_sums[2].item()) == pytest.approx(2.0)
+        assert float(env._training_stepping_gate_sums[3].item()) == pytest.approx(2.0)
+
+        # 8th consecutive off-ground substep (40ms >= 40ms) confirms lift-off -> debounced resets to 0 -> ungated!
+        env._update_contact_state_substep()
+        assert float(env._current_air_time[:, 0].amin().item()) == pytest.approx(0.040, abs=1e-5)
+        assert float(env._stepping_gate_contact_time[:, 0].abs().max().item()) == 0.0
+        env._compute_rewards()
+        assert float(env._reward_terms[:, idx_lin].min().item()) > 0.0
+        assert float(env._reward_terms[:, idx_ang].min().item()) > 0.0
+        assert float(env._training_stepping_gate_sums[3].item()) == pytest.approx(0.0)
+    finally:
+        env.close()

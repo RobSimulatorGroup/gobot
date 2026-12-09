@@ -103,6 +103,8 @@ class VelocityRewardCfg:
     stepping_gate_time: float | None = None
     stepping_gate_min_command: float = 0.05
     stepping_gate_max_command: float = 0.8
+    stepping_gate_debounce_s: float = 0.0
+    stepping_gate_debounce_start_step: int = 0
     upright: float = 1.0
     pose: float = 1.0
     body_ang_vel: float = 0.0
@@ -172,6 +174,17 @@ class VelocityRewardCfg:
             raise ValueError(
                 "stepping_gate_max_command must be finite and greater than stepping_gate_min_command"
             )
+        if (
+            not math.isfinite(self.stepping_gate_debounce_s)
+            or self.stepping_gate_debounce_s < 0.0
+        ):
+            raise ValueError("stepping_gate_debounce_s must be finite and non-negative")
+        if (
+            isinstance(self.stepping_gate_debounce_start_step, bool)
+            or not isinstance(self.stepping_gate_debounce_start_step, int)
+            or self.stepping_gate_debounce_start_step < 0
+        ):
+            raise ValueError("stepping_gate_debounce_start_step must be a non-negative integer")
 
 
 @dataclass

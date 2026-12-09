@@ -231,6 +231,12 @@ def test_non_amp_resume_accepts_legacy_signatures_and_rejects_behavior_changes(t
         for name in ('num_envs', 'iterations', 'hours', 'budget_hours', 'save_interval',
                      'eval_interval', 'eval_envs', 'eval_steps', 'eval_seed'):
             semantic.pop(name, None)
+        if semantic.get('minimum_action_std') is None:
+            semantic.pop('minimum_action_std', None)
+        if semantic.get('maximum_action_std_schedule') is None:
+            semantic.pop('maximum_action_std_schedule', None)
+        if semantic.get('action_std_bounds_start_iteration') == 0:
+            semantic.pop('action_std_bounds_start_iteration', None)
         legacy_data = {
             'experiment': semantic, 'task': task_identity,
             'backend': 'mujoco-cpu', 'agent': base_agent, 'contact_timing': 'physics_dt',
@@ -364,6 +370,25 @@ def test_frozen_910f09b_signatures_and_checkpoint_resume(tmp_path):
         gate_sig = _training_signature_hash(gate_data)
         assert not _matches_resume_signature(saved_info, gate_sig, gate_data, use_amp=False, exp=exp)
 
+        debounce_task = deepcopy(cfg)
+        debounce_task.rewards.stepping_gate_debounce_s = 0.04
+        debounce_task.rewards.stepping_gate_debounce_start_step = 120000
+        debounce_data = _build_training_signature_data(
+            exp, debounce_task, agent, backend='mujoco-cpu', use_amp=False, terrain_sha256=None)
+        debounce_sig = _training_signature_hash(debounce_data)
+        assert not _matches_resume_signature(saved_info, debounce_sig, debounce_data, use_amp=False, exp=exp)
+
+        std_exp = replace(
+            exp,
+            minimum_action_std=0.10,
+            maximum_action_std_schedule=((5000, 0.65), (6000, 0.20)),
+            action_std_bounds_start_iteration=5000,
+        )
+        std_data = _build_training_signature_data(
+            std_exp, cfg, agent, backend='mujoco-cpu', use_amp=False, terrain_sha256=None)
+        std_sig = _training_signature_hash(std_data)
+        assert not _matches_resume_signature(saved_info, std_sig, std_data, use_amp=False, exp=std_exp)
+
 
 @pytest.mark.skipif(os.environ.get('GOBOT_RUN_LOCOMOTION_NUMERICS_GPU_TEST') != '1', reason='requires CUDA')
 def test_deployable_asymmetric_history_cpu_warp_parity():
@@ -462,3 +487,94 @@ def test_deployable_asymmetric_history_cpu_warp_parity():
         np.testing.assert_allclose(cpu['final_actor'], gpu['final_actor'], atol=5e-3, rtol=5e-3, err_msg=f'final_actor@{step}')
         np.testing.assert_allclose(cpu['critic'], gpu['critic'], atol=3e-2, rtol=5e-3, err_msg=f'critic@{step}')
         np.testing.assert_allclose(cpu['final_critic'], gpu['final_critic'], atol=3e-2, rtol=5e-3, err_msg=f'final_critic@{step}')
+
+
+def test_action_std_bounds_schedule_distribution_and_training_loop(tmp_path):
+    import json
+    from rsl_rl.modules import GaussianDistribution
+    from gobot.rl.locomotion.presets import Experiment, task_config
+    from gobot.rl.locomotion.training import (
+        agent_config,
+        apply_action_std_bounds,
+        resolve_action_std_bounds,
+        run,
+    )
+
+    with pytest.raises(ValueError, match='minimum_action_std'):
+        Experiment(robot='g1', stage='flat', minimum_action_std=0.0)
+    with pytest.raises(ValueError, match='strictly increasing'):
+        Experiment(robot='g1', stage='flat', maximum_action_std_schedule=((5000, 0.65), (5000, 0.20)))
+    with pytest.raises(ValueError, match='>= minimum_action_std'):
+        Experiment(
+            robot='g1', stage='flat',
+            minimum_action_std=0.25,
+            maximum_action_std_schedule=((5000, 0.65), (6000, 0.20)),
+        )
+
+    exp_sched = Experiment(
+        robot='g1', stage='flat',
+        minimum_action_std=0.10,
+        maximum_action_std_schedule=[[5000, 0.65], [6000, 0.20]],  # list input normalized to tuple
+        action_std_bounds_start_iteration=5000,
+    )
+    assert exp_sched.maximum_action_std_schedule == ((5000, 0.65), (6000, 0.20))
+    assert resolve_action_std_bounds(exp_sched, 4999) == (1.0e-6, 1.0e6, False)
+    assert resolve_action_std_bounds(exp_sched, 5000) == (0.10, 0.65, True)
+    lo_mid, hi_mid, act_mid = resolve_action_std_bounds(exp_sched, 5500)
+    assert (lo_mid, act_mid) == (0.10, True)
+    assert hi_mid == pytest.approx(0.425, abs=1e-7)
+    assert resolve_action_std_bounds(exp_sched, 6000) == (0.10, 0.20, True)
+    assert resolve_action_std_bounds(exp_sched, 17999) == (0.10, 0.20, True)
+
+    # Verify GaussianDistribution enforces std_range across mid-update param excursions for both scalar and log types.
+    for std_type in ('scalar', 'log'):
+        dist = GaussianDistribution(4, init_std=0.8, std_type=std_type)
+        eff = apply_action_std_bounds(dist, (0.10, 0.20), clamp_param=True)
+        np.testing.assert_allclose(eff.numpy(), 0.20, atol=1e-6)
+        # Simulate an intermediate minibatch optimizer step pushing param past upper/lower bounds.
+        with torch.no_grad():
+            if std_type == 'scalar':
+                dist.std_param.copy_(torch.tensor([0.02, 0.15, 0.35, 0.90]))
+            else:
+                dist.log_std_param.copy_(torch.log(torch.tensor([0.02, 0.15, 0.35, 0.90])))
+        dist.update(torch.zeros(2, 4))
+        np.testing.assert_allclose(dist.std[0].detach().numpy(), [0.10, 0.15, 0.20, 0.20], atol=1e-6)
+
+    # End-to-end 3-iteration CPU training run checking pre-start inactive, ramp, final clamp, and metrics logging.
+    exp = Experiment(
+        robot='g1', recipe='baseline', stage='flat',
+        iterations=3, num_envs=2, hours=.1, save_interval=3,
+        initial_action_std=0.8,
+        minimum_action_std=0.10,
+        maximum_action_std_schedule=((1, 0.50), (2, 0.20)),
+        action_std_bounds_start_iteration=1,
+    )
+    cfg = task_config(exp)
+    agent = agent_config(exp, experiment_name=cfg.name)
+    agent['num_steps_per_env'] = 4
+    out_dir = tmp_path / 'std_bounds_run'
+    run(exp, out_dir, task_cfg=cfg, agent_cfg=agent, backend='mujoco-cpu', device='cpu', no_eval=True)
+
+    rows = [json.loads(line) for line in (out_dir / 'metrics.jsonl').read_text().splitlines() if line.strip()]
+    assert len(rows) == 3
+    assert rows[0]['action_std_bounds_active'] is False
+    assert rows[0]['action_std_bound_max'] is None
+    assert rows[0]['sampling_action_std'] == pytest.approx(0.8, abs=1e-5)
+    assert rows[0]['sampling_action_std_at_max_count'] == 0
+
+    assert rows[1]['action_std_bounds_active'] is True
+    assert rows[1]['action_std_bound_min'] == pytest.approx(0.10)
+    assert rows[1]['action_std_bound_max'] == pytest.approx(0.50)
+    assert rows[1]['sampling_action_std_max'] <= 0.50 + 1e-6
+    assert rows[1]['sampling_action_std_at_max_count'] == len(cfg.joint_names)
+
+    assert rows[2]['action_std_bounds_active'] is True
+    assert rows[2]['action_std_bound_max'] == pytest.approx(0.20)
+    assert rows[2]['sampling_action_std_max'] <= 0.20 + 1e-6
+    assert rows[2]['action_std_max'] <= 0.20 + 1e-6
+    assert rows[2]['sampling_action_std_legs_max'] <= 0.20 + 1e-6
+
+    ckpt = torch.load(out_dir / 'model_final.pt', map_location='cpu', weights_only=False)
+    saved_std = ckpt['actor_state_dict']['distribution.std_param'].detach().numpy()
+    assert float(saved_std.min()) >= 0.10 - 1e-6
+    assert float(saved_std.max()) <= 0.20 + 1e-6

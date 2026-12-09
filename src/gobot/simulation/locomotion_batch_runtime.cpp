@@ -60,6 +60,7 @@ LocomotionBatchRuntime::LocomotionBatchRuntime(std::size_t environment_count,
       trunk_head_collision_counts_(environment_count, 0.0f),
       foot_air_times_(environment_count * foot_count, 0.0f),
       foot_contact_times_(environment_count * foot_count, 0.0f),
+      foot_stepping_gate_contact_times_(environment_count * foot_count, 0.0f),
       foot_peak_heights_(environment_count * foot_count, 0.0f),
       first_contacts_(environment_count * foot_count, 0.0f),
       landing_forces_(environment_count * foot_count, 0.0f),
@@ -614,6 +615,10 @@ void LocomotionBatchRuntime::ClearResetContacts(
                 foot_count_,
                 0.0f);
         std::fill_n(
+                foot_stepping_gate_contact_times_.begin() + static_cast<std::ptrdiff_t>(foot_begin),
+                foot_count_,
+                0.0f);
+        std::fill_n(
                 foot_air_times_.begin() + static_cast<std::ptrdiff_t>(foot_begin),
                 foot_count_,
                 0.0f);
@@ -622,6 +627,13 @@ void LocomotionBatchRuntime::ClearResetContacts(
                 foot_count_,
                 0.0f);
     }
+}
+
+void LocomotionBatchRuntime::SetSteppingGateDebounce(RealType debounce_s) {
+    if (!std::isfinite(debounce_s) || debounce_s < 0.0) {
+        throw std::invalid_argument("stepping_gate_debounce_s must be finite and non-negative");
+    }
+    stepping_gate_debounce_s_ = static_cast<float>(debounce_s);
 }
 
 void LocomotionBatchRuntime::UpdateFootHistory(
@@ -677,18 +689,34 @@ void LocomotionBatchRuntime::UpdateFootHistory(
                     if (tick_contact) {
                         foot_contact_times_[foot] += simulation_dt;
                         foot_air_times_[foot] = 0.0f;
+                        foot_stepping_gate_contact_times_[foot] += simulation_dt;
                     } else {
                         foot_contact_times_[foot] = 0.0f;
                         foot_air_times_[foot] += simulation_dt;
+                        if (stepping_gate_debounce_s_ > 0.0f &&
+                            foot_stepping_gate_contact_times_[foot] > 0.0f &&
+                            foot_air_times_[foot] + 1.0e-6f < stepping_gate_debounce_s_) {
+                            foot_stepping_gate_contact_times_[foot] += simulation_dt;
+                        } else {
+                            foot_stepping_gate_contact_times_[foot] = 0.0f;
+                        }
                     }
                     contact = tick_contact;
                 }
             } else if (contact) {
                 foot_contact_times_[foot] += control_dt;
                 foot_air_times_[foot] = 0.0f;
+                foot_stepping_gate_contact_times_[foot] += control_dt;
             } else {
                 foot_contact_times_[foot] = 0.0f;
                 foot_air_times_[foot] += control_dt;
+                if (stepping_gate_debounce_s_ > 0.0f &&
+                    foot_stepping_gate_contact_times_[foot] > 0.0f &&
+                    foot_air_times_[foot] + 1.0e-6f < stepping_gate_debounce_s_) {
+                    foot_stepping_gate_contact_times_[foot] += control_dt;
+                } else {
+                    foot_stepping_gate_contact_times_[foot] = 0.0f;
+                }
             }
 
             first_contacts_[foot] =
@@ -808,6 +836,12 @@ std::span<float> LocomotionBatchRuntime::FootAirTimes() { return foot_air_times_
 std::span<const float> LocomotionBatchRuntime::FootAirTimes() const { return foot_air_times_; }
 std::span<float> LocomotionBatchRuntime::FootContactTimes() { return foot_contact_times_; }
 std::span<const float> LocomotionBatchRuntime::FootContactTimes() const { return foot_contact_times_; }
+std::span<float> LocomotionBatchRuntime::FootSteppingGateContactTimes() {
+    return foot_stepping_gate_contact_times_;
+}
+std::span<const float> LocomotionBatchRuntime::FootSteppingGateContactTimes() const {
+    return foot_stepping_gate_contact_times_;
+}
 std::span<float> LocomotionBatchRuntime::FootPeakHeights() { return foot_peak_heights_; }
 std::span<const float> LocomotionBatchRuntime::FootPeakHeights() const { return foot_peak_heights_; }
 std::span<float> LocomotionBatchRuntime::FirstContacts() { return first_contacts_; }
