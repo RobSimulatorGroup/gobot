@@ -343,8 +343,11 @@ def test_low_speed_kernel_statistics_and_training_log_distribution():
     )
     step_stats['low_speed_kernel_sums'] = ls_sums
     step_stats['low_speed_kernel_max'] = ls_max
-    log.record(torch.zeros(7, 1), torch.zeros(7), torch.zeros(7, dtype=torch.bool), step_stats)
+    with torch.inference_mode():
+        log.record(torch.zeros(7, 1), torch.zeros(7), torch.zeros(7, dtype=torch.bool), step_stats)
     summary = log.summarize(DistributedTraining('cpu'), environment(cfg, levels=[0] * 7, kinds=[0] * 7))['log']
+    # Must remain a normal tensor so next update's begin_update().zero_() outside inference_mode succeeds.
+    log.begin_update()
     assert summary['LowSpeedKernel/turn_left_low_mean'] == pytest.approx(0.26)
     assert summary['LowSpeedKernel/turn_left_low_gt005'] == pytest.approx(0.5)
     assert summary['LowSpeedKernel/turn_left_low_gt025'] == pytest.approx(0.5)

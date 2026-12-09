@@ -177,9 +177,11 @@ class TrainingStatistics:
             self.low_speed_sums.add_(torch.as_tensor(stats['low_speed_kernel_sums'], device=self.low_speed_sums.device, dtype=torch.float32))
         if 'low_speed_kernel_max' in stats and stats['low_speed_kernel_max'] is not None:
             self._has_low_speed_stats = True
-            self.low_speed_max = torch.maximum(
-                self.low_speed_max,
-                torch.as_tensor(stats['low_speed_kernel_max'], device=self.low_speed_max.device, dtype=torch.float32),
+            self.low_speed_max.copy_(
+                torch.maximum(
+                    self.low_speed_max,
+                    torch.as_tensor(stats['low_speed_kernel_max'], device=self.low_speed_max.device, dtype=torch.float32),
+                )
             )
         finished = self.episodes[done].clone()
         finished[:, -3:] /= finished[:, 1:2].clamp(min=1)
