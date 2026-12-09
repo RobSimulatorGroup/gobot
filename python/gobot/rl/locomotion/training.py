@@ -57,6 +57,22 @@ def _canonical_task_identity(cfg):
             command.pop('stand_exit_turn_in_place_prob', None)
         if command.get('turn_in_place_deadband') == 0.2:
             command.pop('turn_in_place_deadband', None)
+    rewards = task_identity.get('rewards')
+    if isinstance(rewards, dict):
+        # Omit opt-in Step 2C low-speed narrow-kernel defaults so unchanged
+        # legacy recipes retain their commit-910f09b training signature.
+        if rewards.get('track_velocity_low_speed') == 0.0:
+            rewards.pop('track_velocity_low_speed', None)
+        if rewards.get('low_speed_lin_vel_std') == 0.10:
+            rewards.pop('low_speed_lin_vel_std', None)
+        if rewards.get('low_speed_ang_vel_std') == 0.15:
+            rewards.pop('low_speed_ang_vel_std', None)
+        if rewards.get('low_speed_min_command') == 0.04:
+            rewards.pop('low_speed_min_command', None)
+        if rewards.get('low_speed_max_command') == 0.8:
+            rewards.pop('low_speed_max_command', None)
+        if rewards.get('low_speed_combine') == 'product':
+            rewards.pop('low_speed_combine', None)
     return task_identity
 
 

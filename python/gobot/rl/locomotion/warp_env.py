@@ -45,7 +45,11 @@ from .training_state import (
 )
 from .config import VELOCITY_REWARD_TERM_NAMES, VelocityTaskCfg
 from .domain_randomization import apply_warp_startup_domain_randomization
-from .terms import posture_std, locomotion_failure_mask
+from .terms import (
+    locomotion_failure_mask,
+    low_speed_velocity_tracking_kernel,
+    posture_std,
+)
 from .curriculum import (
     apply_command_curriculum,
     command_displacement_step,
@@ -322,11 +326,14 @@ class WarpVelocityEnv:
         self._action_scale = torch.as_tensor(
             self.action_scale, dtype=torch.float32, device=self._torch_device
         )
-        self._reward_term_names = VELOCITY_REWARD_TERM_NAMES + (
-            ("run_progress", "bound_gait")
-            if self.cfg_obj.training_profile == "run"
-            else ()
-        )
+        extra_reward_terms: list[str] = []
+        if self.cfg_obj.training_profile == "run":
+            extra_reward_terms.extend(("run_progress", "bound_gait"))
+        if float(self.cfg_obj.rewards.track_velocity_low_speed) != 0.0:
+            extra_reward_terms.append("track_velocity_low_speed")
+        self._reward_term_names = VELOCITY_REWARD_TERM_NAMES + tuple(extra_reward_terms)
+        self._training_low_speed_sums: torch.Tensor | None = None
+        self._training_low_speed_max: torch.Tensor | None = None
         self._foot_count = len(self.cfg_obj.foot_names)
         self._gait_foot_indices = torch.tensor(
             self.cfg_obj.gait_foot_indices,
@@ -1018,11 +1025,15 @@ class WarpVelocityEnv:
 
         info = self._make_step_info(reset_reason, truncated)
         if self.collect_training_stats:
-            info["training_stats"] = {"reward_terms": self._reward_terms,
-                                      "metrics": self._training_step_metrics,
-                                      "command_metrics": self._training_command_metrics,
-                                      "command_events": self._step_command_events.clone(),
-                                      "reset_reason": reset_reason}
+            training_stats = {"reward_terms": self._reward_terms,
+                              "metrics": self._training_step_metrics,
+                              "command_metrics": self._training_command_metrics,
+                              "command_events": self._step_command_events.clone(),
+                              "reset_reason": reset_reason}
+            if self._training_low_speed_sums is not None:
+                training_stats["low_speed_kernel_sums"] = self._training_low_speed_sums
+                training_stats["low_speed_kernel_max"] = self._training_low_speed_max
+            info["training_stats"] = training_stats
         if transition_obs is not None:
             info["transition_observation"] = transition_obs
             info["transition_state"] = transition_state
@@ -1989,6 +2000,33 @@ class WarpVelocityEnv:
                 trot_penalty=reward_cfg.bound_gait_trot_penalty,
             )
             terms[:, gait_index] = self._reward_weights[gait_index] * gait_score
+        if "track_velocity_low_speed" in self._reward_term_names:
+            low_speed_index = self._reward_term_names.index("track_velocity_low_speed")
+            low_speed_kernel = low_speed_velocity_tracking_kernel(
+                torch,
+                command=self._command,
+                linear_velocity_body=linear_body,
+                angular_velocity_body=angular_body,
+                lin_std=reward_cfg.low_speed_lin_vel_std,
+                yaw_std=reward_cfg.low_speed_ang_vel_std,
+                min_command=reward_cfg.low_speed_min_command,
+                max_command=reward_cfg.low_speed_max_command,
+                combine=reward_cfg.low_speed_combine,
+            )
+            terms[:, low_speed_index] = (
+                self._reward_weights[low_speed_index] * low_speed_kernel
+            )
+            if getattr(self, "collect_training_stats", False):
+                from .ops.training_log import low_speed_kernel_statistics
+                self._training_low_speed_sums, self._training_low_speed_max = (
+                    low_speed_kernel_statistics(
+                        torch,
+                        command=self._command,
+                        kernel=low_speed_kernel,
+                        min_command=reward_cfg.low_speed_min_command,
+                        max_command=reward_cfg.low_speed_max_command,
+                    )
+                )
         # Match mjlab RewardManager: sanitize each weighted, dt-scaled term.
         terms.mul_(self.step_dt)
         torch.nan_to_num(terms, nan=0.0, posinf=0.0, neginf=0.0, out=terms)

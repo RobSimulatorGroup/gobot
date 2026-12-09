@@ -9,11 +9,14 @@ import torch
 from gobot.rl.training.distributed import DistributedTraining
 from gobot.rl.locomotion.presets import Experiment, task_config
 from gobot.rl.locomotion.ops.training_log import (
+    LOW_SPEED_KERNEL_TIERS,
     TrainingStatistics,
     command_step_statistics,
     format_training_log,
+    low_speed_kernel_statistics,
     step_statistics,
 )
+from gobot.rl.locomotion.terms import low_speed_velocity_tracking_kernel
 
 
 def environment(cfg, levels=(0, 4), kinds=(0, 1)):
@@ -214,3 +217,205 @@ def test_warp_training_stats_report_stand_exit_events_and_command_durations():
                 assert turn_s > 0.0
         finally:
             env.close()
+
+
+def test_low_speed_velocity_tracking_kernel_uses_planar_and_yaw_only_and_gates_command_speed():
+    import math
+    from gobot.rl.locomotion.config import VelocityRewardCfg
+
+    commands = [
+        [0.0, 0.0, 0.0],    # standing -> gated off
+        [0.0, 0.0, 0.3],    # pure turn low, stationary -> exp(-4)
+        [0.0, 0.0, 0.6],    # pure turn high, stationary -> exp(-16)
+        [0.0, 0.0, 0.6],    # pure turn high, tracked wz=0.6 with huge vz/wx/wy -> 1.0
+        [0.2, 0.0, 0.0],    # low-speed linear, stationary -> exp(-4)
+        [0.6, 0.0, 0.4],    # mag=1.0 > 0.8 -> gated off
+        [0.04, 0.0, 0.0],   # mag=0.04 <= min_command -> gated off
+        [0.8, 0.0, 0.0],    # mag=0.8 <= max_command -> active (1.0 when matched)
+    ]
+    lin_vel = [
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.8],    # non-zero vz must not penalize narrow kernel
+        [0.0, 0.0, 0.0],
+        [0.6, 0.0, 0.0],
+        [0.04, 0.0, 0.0],
+        [0.8, 0.0, -0.5],
+    ]
+    ang_vel = [
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [1.5, -1.2, 0.6],   # non-zero wx, wy must not penalize narrow kernel
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.4],
+        [0.0, 0.0, 0.0],
+        [0.9, -0.7, 0.0],
+    ]
+    expected_product = np.array([
+        0.0,
+        math.exp(-4.0),
+        math.exp(-16.0),
+        1.0,
+        math.exp(-4.0),
+        0.0,
+        0.0,
+        1.0,
+    ], dtype=np.float32)
+
+    for xp, to_arr in (
+        (np, lambda v: np.asarray(v, dtype=np.float32)),
+        (torch, lambda v: torch.as_tensor(v, dtype=torch.float32)),
+    ):
+        result = low_speed_velocity_tracking_kernel(
+            xp,
+            command=to_arr(commands),
+            linear_velocity_body=to_arr(lin_vel),
+            angular_velocity_body=to_arr(ang_vel),
+            lin_std=0.10,
+            yaw_std=0.15,
+            min_command=0.04,
+            max_command=0.8,
+            combine="product",
+        )
+        np.testing.assert_allclose(result, expected_product, rtol=1e-5, atol=1e-7)
+
+        mean_result = low_speed_velocity_tracking_kernel(
+            xp,
+            command=to_arr([[0.0, 0.0, 0.3]]),
+            linear_velocity_body=to_arr([[0.0, 0.0, 0.0]]),
+            angular_velocity_body=to_arr([[0.0, 0.0, 0.0]]),
+            lin_std=0.10,
+            yaw_std=0.15,
+            combine="mean",
+        )
+        np.testing.assert_allclose(mean_result, [0.5 * (1.0 + math.exp(-4.0))], rtol=1e-5)
+
+    with pytest.raises(ValueError, match="low_speed_combine"):
+        VelocityRewardCfg(low_speed_combine="sum")
+    with pytest.raises(ValueError, match="low_speed_lin_vel_std"):
+        VelocityRewardCfg(low_speed_lin_vel_std=0.0)
+    with pytest.raises(ValueError, match="low_speed_max_command"):
+        VelocityRewardCfg(low_speed_min_command=0.5, low_speed_max_command=0.5)
+
+
+def test_low_speed_kernel_statistics_and_training_log_distribution():
+    commands = [
+        [0.0, 0.0, 0.0],    # standing -> ignored
+        [0.0, 0.0, 0.3],    # turn_left_low, kernel=0.02
+        [0.0, 0.0, 0.3],    # turn_left_low, kernel=0.50 (>0.05 and >0.25)
+        [0.0, 0.0, 0.6],    # turn_left_high, kernel=0.10 (>0.05, <=0.25)
+        [0.0, 0.0, -0.6],   # turn_right_high, kernel=0.00
+        [0.2, 0.0, 0.0],    # low_speed_linear, kernel=0.80 (>0.05 and >0.25)
+        [1.0, 0.0, 0.0],    # out of max_command -> ignored
+    ]
+    kernels = [0.0, 0.02, 0.50, 0.10, 0.00, 0.80, 0.0]
+
+    for xp, to_arr in (
+        (np, lambda v: np.asarray(v, dtype=np.float32)),
+        (torch, lambda v: torch.as_tensor(v, dtype=torch.float32)),
+    ):
+        sums, maxima = low_speed_kernel_statistics(
+            xp, command=to_arr(commands), kernel=to_arr(kernels)
+        )
+        # Tiers: turn_left_low, turn_left_high, turn_right_low, turn_right_high, low_speed_linear
+        expected_sums = np.array([
+            2.0, 0.52, 1.0, 1.0,
+            1.0, 0.10, 1.0, 0.0,
+            0.0, 0.00, 0.0, 0.0,
+            1.0, 0.00, 0.0, 0.0,
+            1.0, 0.80, 1.0, 1.0,
+        ], dtype=np.float32)
+        expected_max = np.array([0.50, 0.10, 0.00, 0.00, 0.80], dtype=np.float32)
+        np.testing.assert_allclose(sums, expected_sums, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(maxima, expected_max, rtol=1e-6, atol=1e-6)
+
+    cfg = task_config(Experiment(robot='g1', stage='flat'))
+    cfg.rewards.track_velocity_low_speed = 2.5
+    log = TrainingStatistics(7, 1, ('upright', 'track_velocity_low_speed'), cfg, 'cpu')
+    step_stats = stats([1.0] * 7, [0] * 7)
+    step_stats['reward_terms'] = torch.ones(7, 2)
+    ls_sums, ls_max = low_speed_kernel_statistics(
+        torch,
+        command=torch.tensor(commands, dtype=torch.float32),
+        kernel=torch.tensor(kernels, dtype=torch.float32),
+    )
+    step_stats['low_speed_kernel_sums'] = ls_sums
+    step_stats['low_speed_kernel_max'] = ls_max
+    log.record(torch.zeros(7, 1), torch.zeros(7), torch.zeros(7, dtype=torch.bool), step_stats)
+    summary = log.summarize(DistributedTraining('cpu'), environment(cfg, levels=[0] * 7, kinds=[0] * 7))['log']
+    assert summary['LowSpeedKernel/turn_left_low_mean'] == pytest.approx(0.26)
+    assert summary['LowSpeedKernel/turn_left_low_gt005'] == pytest.approx(0.5)
+    assert summary['LowSpeedKernel/turn_left_low_gt025'] == pytest.approx(0.5)
+    assert summary['LowSpeedKernel/turn_left_low_max'] == pytest.approx(0.50)
+    assert summary['LowSpeedKernel/turn_left_high_mean'] == pytest.approx(0.10)
+    assert summary['LowSpeedKernel/turn_left_high_gt005'] == pytest.approx(1.0)
+    assert summary['LowSpeedKernel/turn_left_high_gt025'] == pytest.approx(0.0)
+    assert summary['LowSpeedKernel/turn_left_high_max'] == pytest.approx(0.10)
+    assert summary['LowSpeedKernel/turn_right_low_mean'] is None
+    assert summary['LowSpeedKernel/turn_right_low_max'] is None
+    assert summary['LowSpeedKernel/turn_right_high_mean'] == pytest.approx(0.0)
+    assert summary['LowSpeedKernel/turn_right_high_max'] == pytest.approx(0.0)
+    assert summary['LowSpeedKernel/low_speed_linear_mean'] == pytest.approx(0.80)
+    assert len(LOW_SPEED_KERNEL_TIERS) == 5
+
+
+def test_cpu_env_low_speed_narrow_kernel_reward_and_training_stats():
+    from gobot.rl import RslRlVecEnvWrapper
+    from gobot.rl.locomotion import make_velocity_env
+
+    cfg_off = task_config(Experiment(robot='g1', stage='flat'))
+    cfg_on = task_config(Experiment(robot='g1', stage='flat'))
+    cfg_on.rewards.track_velocity_low_speed = 2.5
+
+    env_off = make_velocity_env(cfg_off, backend='mujoco-cpu', num_envs=2, seed=13,
+                                collect_step_extras=False, collect_training_stats=True)
+    env_on = make_velocity_env(cfg_on, backend='mujoco-cpu', num_envs=2, seed=13,
+                               collect_step_extras=True, collect_training_stats=True)
+    try:
+        assert 'track_velocity_low_speed' not in env_off._reward_term_names
+        assert 'track_velocity_low_speed' in env_on._reward_term_names
+        env_on.set_command([0.0, 0.0, 0.3])
+        wrapper = RslRlVecEnvWrapper(env_on)
+        _, reward, done, extras = wrapper.step(torch.zeros(2, env_on.num_actions))
+        training = extras['training_stats']
+        torch.testing.assert_close(training['reward_terms'].sum(1) * env_on.step_dt, reward)
+        assert 'low_speed_kernel_sums' in training and 'low_speed_kernel_max' in training
+        log = TrainingStatistics(2, env_on.num_actions, env_on._reward_term_names, cfg_on, 'cpu')
+        log.record(torch.zeros(2, env_on.num_actions), reward, done, training)
+        summary = log.summarize(DistributedTraining('cpu'), env_on)['log']
+        assert 'Episode_Reward/track_velocity_low_speed' in summary
+        assert summary['LowSpeedKernel/turn_left_low_mean'] is not None
+        assert summary['LowSpeedKernel/turn_left_low_mean'] >= 0.0
+    finally:
+        env_off.close()
+        env_on.close()
+
+
+def test_warp_low_speed_narrow_kernel_reward_and_training_stats():
+    if not torch.cuda.is_available():
+        pytest.skip('CUDA required for mujoco-warp low-speed narrow kernel test')
+    from gobot.rl.locomotion import make_velocity_env
+
+    cfg = task_config(Experiment(robot='g1', stage='flat'))
+    cfg.rewards.track_velocity_low_speed = 2.5
+    cfg.domain_randomization.enabled = False
+    cfg.push_enabled = False
+    env = make_velocity_env(cfg, backend='mujoco-warp', num_envs=4, device='cuda:0', seed=17,
+                            collect_step_extras=True, collect_training_stats=True)
+    try:
+        assert 'track_velocity_low_speed' in env._reward_term_names
+        env.set_command([0.0, 0.0, 0.3])
+        actions = torch.zeros(4, env.num_actions, device='cuda:0')
+        state = env.step(actions)
+        training = state.info['training_stats']
+        assert 'low_speed_kernel_sums' in training and 'low_speed_kernel_max' in training
+        log = TrainingStatistics(4, env.num_actions, env._reward_term_names, cfg, 'cuda:0')
+        log.record(actions, state.reward, state.terminated | state.truncated, training)
+        summary = log.summarize(DistributedTraining('cuda:0'), env)['log']
+        assert 'Episode_Reward/track_velocity_low_speed' in summary
+        assert summary['LowSpeedKernel/turn_left_low_mean'] is not None
+        assert 0.0 <= summary['LowSpeedKernel/turn_left_low_mean'] <= 1.0
+    finally:
+        env.close()

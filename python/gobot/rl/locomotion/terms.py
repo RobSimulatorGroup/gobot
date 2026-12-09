@@ -30,3 +30,45 @@ def locomotion_failure_mask(gravity_z, clearance, illegal_contacts, trunk_contac
     if terminate_on_trunk:
         failed = failed | (trunk_contacts > 0)
     return failed
+
+
+def low_speed_velocity_tracking_kernel(
+    xp,
+    *,
+    command,
+    linear_velocity_body,
+    angular_velocity_body,
+    lin_std: float,
+    yaw_std: float,
+    min_command: float = 0.04,
+    max_command: float = 0.8,
+    combine: str = "product",
+):
+    """Sharp planar XY + yaw tracking kernel for slow moving commands (unweighted, in [0, 1]).
+
+    Uses body-frame planar velocity (vx, vy) and yaw rate (wz) errors only,
+    excluding vz, wx, and wy so normal stepping body bob/roll/pitch does not
+    collapse the narrow kernel. Gated on executed command magnitude
+    ``||cmd_xy|| + |cmd_wz|`` in ``(min_command, max_command]``. Supports
+    NumPy and Torch with no device-to-host transfers.
+    """
+    lin_std2 = max(float(lin_std) ** 2, 1.0e-6)
+    yaw_std2 = max(float(yaw_std) ** 2, 1.0e-6)
+    diff_xy = command[:, :2] - linear_velocity_body[:, :2]
+    lin_err = (diff_xy * diff_xy).sum(1)
+    diff_yaw = command[:, 2] - angular_velocity_body[:, 2]
+    yaw_err = diff_yaw * diff_yaw
+    if combine == "product":
+        kernel = xp.exp(-lin_err / lin_std2 - yaw_err / yaw_std2)
+    elif combine == "mean":
+        kernel = 0.5 * (xp.exp(-lin_err / lin_std2) + xp.exp(-yaw_err / yaw_std2))
+    else:
+        raise ValueError(
+            f"Unknown low_speed_combine mode {combine!r}; expected 'product' or 'mean'"
+        )
+    cmd_xy_norm = (command[:, :2] * command[:, :2]).sum(1) ** 0.5
+    command_speed = cmd_xy_norm + abs(command[:, 2])
+    active = (command_speed > float(min_command)) & (command_speed <= float(max_command))
+    if xp is np:
+        return (kernel * active.astype(np.float32)).astype(np.float32)
+    return kernel * active.to(dtype=kernel.dtype)
