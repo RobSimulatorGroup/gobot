@@ -94,6 +94,12 @@ class VelocityRewardCfg:
     upright_reference: Literal["world", "terrain"] = "terrain"
     track_linear_velocity: float = 2.0
     track_angular_velocity: float = 2.0
+    track_velocity_low_speed: float = 0.0
+    low_speed_lin_vel_std: float = 0.10
+    low_speed_ang_vel_std: float = 0.15
+    low_speed_min_command: float = 0.04
+    low_speed_max_command: float = 0.8
+    low_speed_combine: Literal["product", "mean"] = "product"
     upright: float = 1.0
     pose: float = 1.0
     body_ang_vel: float = 0.0
@@ -126,6 +132,27 @@ class VelocityRewardCfg:
     pose_std_standing: Mapping[str, float] = field(default_factory=lambda: {".*": 0.05})
     pose_std_walking: Mapping[str, float] = field(default_factory=lambda: {".*": 0.3})
     pose_std_running: Mapping[str, float] = field(default_factory=lambda: {".*": 0.3})
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.track_velocity_low_speed):
+            raise ValueError("track_velocity_low_speed must be finite")
+        if self.low_speed_combine not in ("product", "mean"):
+            raise ValueError(
+                f"low_speed_combine must be 'product' or 'mean', got {self.low_speed_combine!r}"
+            )
+        if not math.isfinite(self.low_speed_lin_vel_std) or self.low_speed_lin_vel_std <= 0.0:
+            raise ValueError("low_speed_lin_vel_std must be finite and positive")
+        if not math.isfinite(self.low_speed_ang_vel_std) or self.low_speed_ang_vel_std <= 0.0:
+            raise ValueError("low_speed_ang_vel_std must be finite and positive")
+        if not math.isfinite(self.low_speed_min_command) or self.low_speed_min_command < 0.0:
+            raise ValueError("low_speed_min_command must be finite and non-negative")
+        if (
+            not math.isfinite(self.low_speed_max_command)
+            or self.low_speed_max_command <= self.low_speed_min_command
+        ):
+            raise ValueError(
+                "low_speed_max_command must be finite and greater than low_speed_min_command"
+            )
 
 
 @dataclass

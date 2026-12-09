@@ -33,7 +33,11 @@ from gobot.rl.common.scene_utils import find_node_by_name
 
 from .config import VELOCITY_REWARD_TERM_NAMES, VelocityTaskCfg
 from .gait import bound_gait_score_numpy
-from .terms import posture_std, locomotion_failure_mask
+from .terms import (
+    locomotion_failure_mask,
+    low_speed_velocity_tracking_kernel,
+    posture_std,
+)
 from .curriculum import (
     apply_command_curriculum,
     command_displacement_step,
@@ -140,11 +144,13 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         self._episode_returns = np.zeros(self.num_envs, dtype=np.float32)
         self.common_step_counter = 0
         self.profile_step_counter = 0
-        self._reward_term_names = VELOCITY_REWARD_TERM_NAMES + (
-            ("run_progress", "bound_gait")
-            if self.cfg_obj.training_profile == "run"
-            else ()
-        )
+        extra_reward_terms: list[str] = []
+        if self.cfg_obj.training_profile == "run":
+            extra_reward_terms.extend(("run_progress", "bound_gait"))
+        if float(self.cfg_obj.rewards.track_velocity_low_speed) != 0.0:
+            extra_reward_terms.append("track_velocity_low_speed")
+        self._reward_term_names = VELOCITY_REWARD_TERM_NAMES + tuple(extra_reward_terms)
+        self._last_low_speed_kernel: np.ndarray | None = None
         self._advance_task_time = False
 
         self._foot_count = len(self.cfg_obj.foot_names)
@@ -507,7 +513,11 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             }
         training_stats = None
         if self.collect_training_stats:
-            from .ops.training_log import command_step_statistics, step_statistics
+            from .ops.training_log import (
+                command_step_statistics,
+                low_speed_kernel_statistics,
+                step_statistics,
+            )
             training_stats = {
                 "reward_terms": np.asarray(batch_state.reward_terms).copy(),
                 "metrics": step_statistics(
@@ -519,6 +529,17 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                     angular_velocity=_quat_rotate_inv_batch(np.asarray(batch_state.base_angular_velocity), np.asarray(batch_state.base_quaternion)), command=self.command_b),
                 "command_metrics": command_step_statistics(np, command=self.command_b),
             }
+            if self._last_low_speed_kernel is not None:
+                reward_cfg = self.cfg_obj.rewards
+                ls_sums, ls_max = low_speed_kernel_statistics(
+                    np,
+                    command=self.command_b,
+                    kernel=self._last_low_speed_kernel,
+                    min_command=reward_cfg.low_speed_min_command,
+                    max_command=reward_cfg.low_speed_max_command,
+                )
+                training_stats["low_speed_kernel_sums"] = ls_sums
+                training_stats["low_speed_kernel_max"] = ls_max
         self._mark_profile(profile_marks, "reward")
         log_values: dict[str, float] = {}
         if self.collect_step_extras:
@@ -1359,6 +1380,26 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 trot_penalty=reward_cfg.bound_gait_trot_penalty,
             )
             self._set_reward_term(terms, "bound_gait", weights[gait_index] * gait_score)
+        self._last_low_speed_kernel = None
+        if "track_velocity_low_speed" in self._reward_term_names:
+            low_speed_index = self._reward_term_names.index("track_velocity_low_speed")
+            low_speed_kernel = low_speed_velocity_tracking_kernel(
+                np,
+                command=command,
+                linear_velocity_body=lin_vel,
+                angular_velocity_body=ang_vel,
+                lin_std=reward_cfg.low_speed_lin_vel_std,
+                yaw_std=reward_cfg.low_speed_ang_vel_std,
+                min_command=reward_cfg.low_speed_min_command,
+                max_command=reward_cfg.low_speed_max_command,
+                combine=reward_cfg.low_speed_combine,
+            )
+            self._set_reward_term(
+                terms,
+                "track_velocity_low_speed",
+                weights[low_speed_index] * low_speed_kernel,
+            )
+            self._last_low_speed_kernel = low_speed_kernel
         # Match mjlab's reward manager: sanitize each weighted, dt-scaled term
         # before summation, while keeping the exposed term buffer as a rate.
         terms *= step_dt

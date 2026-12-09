@@ -48,6 +48,76 @@ def command_step_statistics(xp, *, command, high_yaw_threshold: float = 0.45):
     return xp.stack((standing, left_low, left_high, right_low, right_high, moving_turn), axis=1).astype(xp.float32)
 
 
+LOW_SPEED_KERNEL_TIERS: tuple[str, ...] = (
+    "turn_left_low",
+    "turn_left_high",
+    "turn_right_low",
+    "turn_right_high",
+    "low_speed_linear",
+)
+
+
+def low_speed_kernel_statistics(
+    xp,
+    *,
+    command,
+    kernel,
+    min_command: float = 0.04,
+    max_command: float = 0.8,
+    high_yaw_threshold: float = 0.45,
+):
+    """Per-tier sufficient statistics for the unweighted low-speed narrow kernel.
+
+    Returns ``(sums, maxima)`` with shapes ``(20,)`` and ``(5,)`` over the 5
+    disjoint active tiers inside ``(min_command, max_command]``:
+    ``turn_left_low``, ``turn_left_high``, ``turn_right_low``,
+    ``turn_right_high``, and ``low_speed_linear``. Each tier stores 4 sums:
+    ``(count, kernel_sum, count_gt_005, count_gt_025)``.
+    Supports NumPy and Torch with no device-to-host transfers.
+    """
+    xy_norm = (command[:, :2] * command[:, :2]).sum(1) ** 0.5
+    wz = command[:, 2]
+    command_speed = xy_norm + abs(wz)
+    active = (command_speed > float(min_command)) & (command_speed <= float(max_command))
+    xy_zero = (abs(command[:, 0]) <= 1.0e-6) & (abs(command[:, 1]) <= 1.0e-6)
+    pure_turn = active & xy_zero & (abs(wz) > 1.0e-6)
+    masks = (
+        pure_turn & (wz > 0.0) & (wz < high_yaw_threshold),
+        pure_turn & (wz >= high_yaw_threshold),
+        pure_turn & (wz < 0.0) & (wz > -high_yaw_threshold),
+        pure_turn & (wz <= -high_yaw_threshold),
+        active & (~xy_zero),
+    )
+    gt_005 = kernel > 0.05
+    gt_025 = kernel > 0.25
+    sum_parts = []
+    max_parts = []
+    if xp is torch:
+        zero = kernel.new_zeros(())
+        for mask in masks:
+            m = mask.to(torch.float32)
+            masked_kernel = kernel * m
+            sum_parts.extend((
+                m.sum(),
+                masked_kernel.sum(),
+                (gt_005 & mask).to(torch.float32).sum(),
+                (gt_025 & mask).to(torch.float32).sum(),
+            ))
+            max_parts.append(masked_kernel.max() if masked_kernel.numel() > 0 else zero)
+        return torch.stack(sum_parts), torch.stack(max_parts)
+    for mask in masks:
+        m = mask.astype(xp.float32)
+        masked_kernel = kernel * m
+        sum_parts.extend((
+            m.sum(),
+            masked_kernel.sum(),
+            (gt_005 & mask).astype(xp.float32).sum(),
+            (gt_025 & mask).astype(xp.float32).sum(),
+        ))
+        max_parts.append(masked_kernel.max() if masked_kernel.size > 0 else xp.float32(0.0))
+    return xp.asarray(sum_parts, dtype=xp.float32), xp.asarray(max_parts, dtype=xp.float32)
+
+
 class TrainingStatistics:
     """Accumulate episode statistics across rollouts, then reduce sums across ranks."""
 
@@ -67,6 +137,9 @@ class TrainingStatistics:
         self.command_step_sums = torch.zeros(6, device=device)
         self.command_event_sums = torch.zeros(3, device=device)
         self._has_command_stats = False
+        self.low_speed_sums = torch.zeros(len(LOW_SPEED_KERNEL_TIERS) * 4, device=device)
+        self.low_speed_max = torch.zeros(len(LOW_SPEED_KERNEL_TIERS), device=device)
+        self._has_low_speed_stats = False
         self.begin_update()
 
     def begin_update(self):
@@ -76,6 +149,9 @@ class TrainingStatistics:
         self.command_step_sums.zero_()
         self.command_event_sums.zero_()
         self._has_command_stats = False
+        self.low_speed_sums.zero_()
+        self.low_speed_max.zero_()
+        self._has_low_speed_stats = False
 
     def record(self, action, reward, done, stats):
         action = action.detach()
@@ -96,6 +172,15 @@ class TrainingStatistics:
         if 'command_events' in stats and stats['command_events'] is not None:
             self._has_command_stats = True
             self.command_event_sums.add_(torch.as_tensor(stats['command_events'], device=self.command_event_sums.device, dtype=torch.float32))
+        if 'low_speed_kernel_sums' in stats and stats['low_speed_kernel_sums'] is not None:
+            self._has_low_speed_stats = True
+            self.low_speed_sums.add_(torch.as_tensor(stats['low_speed_kernel_sums'], device=self.low_speed_sums.device, dtype=torch.float32))
+        if 'low_speed_kernel_max' in stats and stats['low_speed_kernel_max'] is not None:
+            self._has_low_speed_stats = True
+            self.low_speed_max = torch.maximum(
+                self.low_speed_max,
+                torch.as_tensor(stats['low_speed_kernel_max'], device=self.low_speed_max.device, dtype=torch.float32),
+            )
         finished = self.episodes[done].clone()
         finished[:, -3:] /= finished[:, 1:2].clamp(min=1)
         self.completed.add_(finished.sum(0))
@@ -154,6 +239,16 @@ class TrainingStatistics:
             log['Command/turn_in_place_right_low_s'] = float(cmd_steps[3] * self.dt)
             log['Command/turn_in_place_right_high_s'] = float(cmd_steps[4] * self.dt)
             log['Command/moving_turn_s'] = float(cmd_steps[5] * self.dt)
+        if self._has_low_speed_stats:
+            ls_sums = distributed.reduce(self.low_speed_sums)
+            ls_max = distributed.reduce(self.low_speed_max, maximum=True)
+            for idx, tier in enumerate(LOW_SPEED_KERNEL_TIERS):
+                base = idx * 4
+                count = float(ls_sums[base])
+                log[f'LowSpeedKernel/{tier}_mean'] = mean(ls_sums[base + 1], count)
+                log[f'LowSpeedKernel/{tier}_gt005'] = mean(ls_sums[base + 2], count)
+                log[f'LowSpeedKernel/{tier}_gt025'] = mean(ls_sums[base + 3], count)
+                log[f'LowSpeedKernel/{tier}_max'] = float(ls_max[idx]) if count > 0 else None
         return {'episode_reward': mean(completed[0], episodes),
                 'episode_steps': mean(completed[1], episodes), 'episodes_completed': episodes,
                 'terrain_level': log['Curriculum/terrain_levels/mean'], 'log': log}

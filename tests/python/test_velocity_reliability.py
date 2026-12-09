@@ -349,6 +349,14 @@ def test_frozen_910f09b_signatures_and_checkpoint_resume(tmp_path):
             run(exp, tmp_path / f'{robot}_reject_reward', task_cfg=changed_task, agent_cfg=agent,
                 backend='mujoco-cpu', device='cpu', resume=frozen_ckpt, no_eval=True)
 
+        low_speed_task = deepcopy(cfg)
+        low_speed_task.rewards.track_velocity_low_speed = 2.5
+        low_speed_data = _build_training_signature_data(
+            exp, low_speed_task, agent, backend='mujoco-cpu', use_amp=False, terrain_sha256=None)
+        low_speed_sig = _training_signature_hash(low_speed_data)
+        saved_info = {'training_signature': entry['signature'], 'experiment': entry['signature_data']['experiment']}
+        assert not _matches_resume_signature(saved_info, low_speed_sig, low_speed_data, use_amp=False, exp=exp)
+
 
 @pytest.mark.skipif(os.environ.get('GOBOT_RUN_LOCOMOTION_NUMERICS_GPU_TEST') != '1', reason='requires CUDA')
 def test_deployable_asymmetric_history_cpu_warp_parity():
