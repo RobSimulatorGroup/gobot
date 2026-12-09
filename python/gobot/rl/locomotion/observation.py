@@ -7,10 +7,12 @@ from typing import Any, Iterable, Mapping, Sequence
 import numpy as np
 
 from gobot.rl.spec import ObservationSpec, SpecField, validate_spec_metadata
+from .gait_clock import BipedalGaitClockCfg, NumpyBipedalGaitClock
 
 
 VELOCITY_OBS_SCHEMA_VERSION = "gobot_velocity_v1"
 VELOCITY_DEPLOYABLE_OBS_SCHEMA_VERSION = "gobot_velocity_v2"
+VELOCITY_GAIT_CLOCK_OBS_SCHEMA_VERSION = "gobot_velocity_v3"
 
 
 def velocity_actor_observation_schema(
@@ -18,12 +20,14 @@ def velocity_actor_observation_schema(
     height_scan_dim: int,
     *,
     include_base_lin_vel: bool = True,
+    include_gait_clock: bool = False,
 ) -> ObservationSpec:
-    version = (
-        VELOCITY_OBS_SCHEMA_VERSION
-        if include_base_lin_vel
-        else VELOCITY_DEPLOYABLE_OBS_SCHEMA_VERSION
-    )
+    if include_gait_clock:
+        version = VELOCITY_GAIT_CLOCK_OBS_SCHEMA_VERSION
+    elif include_base_lin_vel:
+        version = VELOCITY_OBS_SCHEMA_VERSION
+    else:
+        version = VELOCITY_DEPLOYABLE_OBS_SCHEMA_VERSION
     return ObservationSpec(
         version=version,
         fields=(
@@ -34,6 +38,7 @@ def velocity_actor_observation_schema(
             SpecField("joint_vel", int(action_dim), "rad/s"),
             SpecField("last_action", int(action_dim)),
             SpecField("command", 3),
+            *((SpecField("gait_clock", 3),) if include_gait_clock else ()),
             *((SpecField("height_scan", int(height_scan_dim), "normalized"),) if height_scan_dim else ()),
         ),
     )
@@ -43,10 +48,17 @@ def velocity_critic_observation_schema(
     action_dim: int,
     height_scan_dim: int,
     foot_count: int,
+    *,
+    include_gait_clock: bool = False,
 ) -> ObservationSpec:
     """Privileged critic observation layout, independent of actor privilege omissions."""
+    version = (
+        VELOCITY_GAIT_CLOCK_OBS_SCHEMA_VERSION
+        if include_gait_clock
+        else VELOCITY_OBS_SCHEMA_VERSION
+    )
     return ObservationSpec(
-        version=VELOCITY_OBS_SCHEMA_VERSION,
+        version=version,
         fields=(
             SpecField("base_lin_vel_b", 3, "m/s"),
             SpecField("base_ang_vel_b", 3, "rad/s"),
@@ -55,6 +67,7 @@ def velocity_critic_observation_schema(
             SpecField("joint_vel", int(action_dim), "rad/s"),
             SpecField("last_action", int(action_dim)),
             SpecField("command", 3),
+            *((SpecField("gait_clock", 3),) if include_gait_clock else ()),
             *((SpecField("height_scan", int(height_scan_dim), "normalized"),) if height_scan_dim else ()),
             SpecField("foot_height", int(foot_count)),
             SpecField("foot_air_time", int(foot_count)),
@@ -116,8 +129,10 @@ def build_velocity_actor_observation(
     last_action: Iterable[float],
     command: Iterable[float],
     base_lin_vel_b: Iterable[float] | None = None,
+    gait_clock: Iterable[float] | None = None,
     height_scan: Iterable[float] | None = (),
     include_base_lin_vel: bool | None = None,
+    include_gait_clock: bool | None = None,
     include_height_scan: bool | None = None,
 ) -> np.ndarray:
     use_lin_vel = (base_lin_vel_b is not None) if include_base_lin_vel is None else bool(include_base_lin_vel)
@@ -136,6 +151,11 @@ def build_velocity_actor_observation(
             command,
         )
     )
+    use_gait_clock = (gait_clock is not None) if include_gait_clock is None else bool(include_gait_clock)
+    if use_gait_clock:
+        if gait_clock is None:
+            raise ValueError("gait_clock is required when include_gait_clock is enabled")
+        parts.append(gait_clock)
     height_arr = (
         np.zeros((0,), dtype=np.float32)
         if height_scan is None
@@ -160,6 +180,8 @@ class VelocityActorObservationAssembler:
         history_length: int = 1,
         height_scan_max_distance: float = 5.0,
         expected_spec: ObservationSpec | None = None,
+        gait_clock_cfg: BipedalGaitClockCfg | None = None,
+        step_dt: float = 0.02,
     ) -> None:
         if int(history_length) < 1:
             raise ValueError("history_length must be positive")
@@ -172,6 +194,7 @@ class VelocityActorObservationAssembler:
         self.history_length = int(history_length)
         self.height_scan_max_distance = max(float(height_scan_max_distance), 1.0e-6)
         self.include_base_lin_vel = "base_lin_vel_b" in self.frame_slices
+        self.include_gait_clock = "gait_clock" in self.frame_slices
         self.include_height_scan = "height_scan" in self.frame_slices
         self.height_scan_dim = (
             self.frame_slices["height_scan"].stop - self.frame_slices["height_scan"].start
@@ -180,6 +203,10 @@ class VelocityActorObservationAssembler:
         )
         self.proprio_dim = proprioception_dim(frame_spec)
         self.expected_spec = expected_spec
+        self.step_dt = float(step_dt)
+        self.gait_clock_cfg = gait_clock_cfg
+        self._gait_clock: NumpyBipedalGaitClock | None = None
+        self._clock_initialized = False
         self._history: np.ndarray | None = None
 
     @classmethod
@@ -218,12 +245,21 @@ class VelocityActorObservationAssembler:
                 f"history manifest {expected_spec.version!r} requires extras['actor_frame_observation_spec']"
             )
 
+        gait_clock_meta = extras.get("bipedal_gait_clock")
+        gait_clock_cfg: BipedalGaitClockCfg | None = None
+        if gait_clock_meta is not None:
+            gait_clock_cfg = BipedalGaitClockCfg.from_mapping(gait_clock_meta)
+            gait_clock_cfg.randomize_start_foot = False
+        step_dt = float(manifest.physics_dt) * int(manifest.decimation)
+
         assembler = cls(
             frame_spec,
             default_joint_pos=default_joint_pos,
             history_length=history_length,
             height_scan_max_distance=height_scan_max_distance,
             expected_spec=expected_spec,
+            gait_clock_cfg=gait_clock_cfg,
+            step_dt=step_dt,
         )
         if history_length == 1:
             validate_spec_metadata(obs_meta, frame_spec, kind="observation")
@@ -231,6 +267,47 @@ class VelocityActorObservationAssembler:
 
     def reset(self) -> None:
         self._history = None
+        self._gait_clock = None
+        self._clock_initialized = False
+
+    def _resolve_gait_clock_obs(
+        self,
+        cmd: np.ndarray,
+        *,
+        gait_clock: Any = None,
+        feet_down: Any = None,
+        reset_mask: Any = None,
+        advance_clock: bool = True,
+    ) -> np.ndarray:
+        batch_size = cmd.shape[0]
+        if gait_clock is not None:
+            clock_arr, _ = self._to_batch(gait_clock, 3, "gait_clock", batch_size)
+            return clock_arr
+        if self.gait_clock_cfg is None or not self.gait_clock_cfg.enabled:
+            raise ValueError(
+                "gait_clock observation is required by this schema; pass gait_clock or configure gait_clock_cfg"
+            )
+        if self._gait_clock is None or self._gait_clock.num_envs != batch_size:
+            self._gait_clock = NumpyBipedalGaitClock(
+                self.gait_clock_cfg,
+                num_envs=batch_size,
+                step_dt=self.step_dt,
+            )
+            self._clock_initialized = False
+        if not self._clock_initialized:
+            self._gait_clock.advance(cmd, 0.0, feet_down=feet_down)
+            self._clock_initialized = True
+        elif advance_clock:
+            dt_vec = np.full(batch_size, np.float32(self.step_dt), dtype=np.float32)
+            if reset_mask is not None:
+                mask = np.asarray(reset_mask, dtype=bool).reshape(-1)
+                if mask.size != batch_size:
+                    raise ValueError(f"reset_mask length {mask.size} != batch size {batch_size}")
+                if np.any(mask):
+                    self._gait_clock.reset(np.flatnonzero(mask))
+                    dt_vec[mask] = np.float32(0.0)
+            self._gait_clock.advance(cmd, dt_vec, feet_down=feet_down)
+        return self._gait_clock.observation()
 
     def _to_batch(self, value: Any, width: int, name: str, batch_size: int | None) -> tuple[np.ndarray, bool]:
         arr = np.asarray(value, dtype=np.float32)
@@ -258,8 +335,12 @@ class VelocityActorObservationAssembler:
         last_action: Any,
         command: Any,
         base_lin_vel_b: Any = None,
+        gait_clock: Any = None,
+        feet_down: Any = None,
         height_scan: Any = None,
         height_scan_normalized: bool = False,
+        reset_mask: Any = None,
+        advance_clock: bool = True,
     ) -> tuple[np.ndarray, bool]:
         ang_vel, single = self._to_batch(base_ang_vel_b, 3, "base_ang_vel_b", None)
         batch_size = ang_vel.shape[0]
@@ -281,6 +362,14 @@ class VelocityActorObservationAssembler:
         frame[:, self.frame_slices["joint_vel"]] = qvel
         frame[:, self.frame_slices["last_action"]] = prev_act
         frame[:, self.frame_slices["command"]] = cmd
+        if self.include_gait_clock:
+            frame[:, self.frame_slices["gait_clock"]] = self._resolve_gait_clock_obs(
+                cmd,
+                gait_clock=gait_clock,
+                feet_down=feet_down,
+                reset_mask=reset_mask,
+                advance_clock=advance_clock,
+            )
         if self.include_height_scan:
             if height_scan is None:
                 raise ValueError("height_scan is required by this observation schema")
@@ -314,10 +403,13 @@ class VelocityActorObservationAssembler:
         last_action: Any,
         command: Any,
         base_lin_vel_b: Any = None,
+        gait_clock: Any = None,
+        feet_down: Any = None,
         height_scan: Any = None,
         height_scan_normalized: bool = False,
         reset_mask: Any = None,
         advance_history: bool = True,
+        advance_clock: bool = True,
     ) -> np.ndarray:
         """Assemble the actor vector (updating history when ``history_length > 1``)."""
         frame, single = self.assemble_frame(
@@ -328,8 +420,12 @@ class VelocityActorObservationAssembler:
             last_action=last_action,
             command=command,
             base_lin_vel_b=base_lin_vel_b,
+            gait_clock=gait_clock,
+            feet_down=feet_down,
             height_scan=height_scan,
             height_scan_normalized=height_scan_normalized,
+            reset_mask=reset_mask,
+            advance_clock=advance_clock,
         )
         if self.history_length == 1:
             return self._format_output(frame, single)
@@ -359,10 +455,11 @@ class VelocityActorObservationAssembler:
         last_action: Any,
         command: Any,
         base_lin_vel_b: Any = None,
+        gait_clock: Any = None,
         height_scan: Any = None,
         height_scan_normalized: bool = False,
     ) -> np.ndarray:
-        """Assemble the pre-reset terminal observation without mutating history."""
+        """Assemble the pre-reset terminal observation without mutating history or clock."""
         frame, single = self.assemble_frame(
             base_ang_vel_b=base_ang_vel_b,
             projected_gravity=projected_gravity,
@@ -371,8 +468,10 @@ class VelocityActorObservationAssembler:
             last_action=last_action,
             command=command,
             base_lin_vel_b=base_lin_vel_b,
+            gait_clock=gait_clock,
             height_scan=height_scan,
             height_scan_normalized=height_scan_normalized,
+            advance_clock=False,
         )
         if self.history_length == 1:
             return self._format_output(frame, single)
@@ -387,6 +486,7 @@ class VelocityActorObservationAssembler:
 
 __all__ = [
     "VELOCITY_DEPLOYABLE_OBS_SCHEMA_VERSION",
+    "VELOCITY_GAIT_CLOCK_OBS_SCHEMA_VERSION",
     "VELOCITY_OBS_SCHEMA_VERSION",
     "VelocityActorObservationAssembler",
     "build_velocity_actor_observation",

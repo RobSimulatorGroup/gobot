@@ -33,7 +33,7 @@ class DiagnosticScenarioSpec:
     settle_yaw_tol_rad_s: float = 0.12
 
     def __post_init__(self) -> None:
-        if self.kind not in {"low_speed", "turn_in_place", "curve_turn", "stop_transition"}:
+        if self.kind not in {"low_speed", "turn_in_place", "curve_turn", "stop_transition", "run_transition"}:
             raise ValueError(f"unsupported diagnostic scenario kind {self.kind!r}")
         if self.steps < 1:
             raise ValueError(f"diagnostic scenario steps must be positive, got {self.steps}")
@@ -108,6 +108,49 @@ DEFAULT_G1_DIAGNOSTIC_SCENARIOS: tuple[DiagnosticScenarioSpec, ...] = (
         (0.8, 0.0, 0.0),
         steps=450,
         sequence=((0.0, (0.8, 0.0, 0.0)), (4.0, (0.0, 0.0, 0.0))),
+    ),
+)
+
+RUN_TRANSITION_DIAGNOSTIC_SCENARIOS: tuple[DiagnosticScenarioSpec, ...] = (
+    DiagnosticScenarioSpec(
+        "run_1.0",
+        "run_transition",
+        (1.0, 0.0, 0.0),
+        steps=425,
+        sequence=((0.0, (0.0, 0.0, 0.0)), (1.5, (1.0, 0.0, 0.0))),
+        steady_start_s=1.5,
+    ),
+    DiagnosticScenarioSpec(
+        "run_1.5",
+        "run_transition",
+        (1.5, 0.0, 0.0),
+        steps=425,
+        sequence=((0.0, (0.0, 0.0, 0.0)), (1.5, (1.5, 0.0, 0.0))),
+        steady_start_s=1.5,
+    ),
+    DiagnosticScenarioSpec(
+        "run_1.5_to_walk_0.8",
+        "run_transition",
+        (0.8, 0.0, 0.0),
+        steps=525,
+        sequence=((0.0, (0.0, 0.0, 0.0)), (1.5, (1.5, 0.0, 0.0)), (4.5, (0.8, 0.0, 0.0))),
+        steady_start_s=1.5,
+    ),
+    DiagnosticScenarioSpec(
+        "run_1.5_to_turn_0.6",
+        "run_transition",
+        (0.0, 0.0, 0.6),
+        steps=525,
+        sequence=((0.0, (0.0, 0.0, 0.0)), (1.5, (1.5, 0.0, 0.0)), (4.5, (0.0, 0.0, 0.6))),
+        steady_start_s=1.5,
+    ),
+    DiagnosticScenarioSpec(
+        "run_1.5_to_stop",
+        "run_transition",
+        (0.0, 0.0, 0.0),
+        steps=475,
+        sequence=((0.0, (0.0, 0.0, 0.0)), (1.5, (1.5, 0.0, 0.0)), (4.5, (0.0, 0.0, 0.0))),
+        steady_start_s=1.5,
     ),
 )
 
@@ -244,6 +287,7 @@ class _ActiveLandingCounter:
         self._completed_swings: list[list[list[float]]] | None = None
         self.active_steps = np.zeros(self.num_envs, dtype=np.int64)
         self.double_support_steps = np.zeros(self.num_envs, dtype=np.int64)
+        self.first_lift_time_s = np.full(self.num_envs, np.nan, dtype=np.float64)
 
     def _ensure_feet(self, num_feet: int) -> None:
         if self.per_foot_landings is not None:
@@ -272,6 +316,10 @@ class _ActiveLandingCounter:
         if count_now:
             self.active_steps[active] += 1
             self.double_support_steps[active] += contact.all(axis=1)[active].astype(np.int64)
+            any_lifted = (~contact).any(axis=1)
+            first_lift = active & any_lifted & np.isnan(self.first_lift_time_s)
+            if first_lift.any():
+                self.first_lift_time_s[first_lift] = (self.active_steps[first_lift] - 1) * self.step_dt
 
         if self._prev_contact is not None and count_now:
             rising = contact & (~self._prev_contact) & active[:, None]
@@ -311,6 +359,7 @@ class _ActiveLandingCounter:
                 "right_foot_mean_swing_s": None,
                 "mean_swing_duration_s": None,
                 "double_support_ratio": ds_ratio,
+                "first_lift_time_s": None,
             }
         assert self.per_foot_effective_landings is not None
         assert self._completed_swings is not None
@@ -334,6 +383,9 @@ class _ActiveLandingCounter:
             "right_foot_mean_swing_s": float(np.mean(right_swings)) if right_swings else None,
             "mean_swing_duration_s": float(np.mean(all_swings)) if all_swings else None,
             "double_support_ratio": ds_ratio,
+            "first_lift_time_s": (
+                float(self.first_lift_time_s[idx]) if np.isfinite(self.first_lift_time_s[idx]) else None
+            ),
         }
 
     def summary_metrics(self) -> dict[str, Any]:
@@ -350,6 +402,7 @@ class _ActiveLandingCounter:
             "right_foot_mean_swing_s": _finite_stats([e["right_foot_mean_swing_s"] for e in eps]),
             "mean_swing_duration_s": _finite_stats([e["mean_swing_duration_s"] for e in eps]),
             "double_support_ratio": _finite_stats([e["double_support_ratio"] for e in eps]),
+            "first_lift_time_s": _finite_stats([e["first_lift_time_s"] for e in eps]),
         }
 
 
@@ -1069,6 +1122,7 @@ class StopTransitionDiagnosticObserver:
         self._post_stop_fell = np.zeros(self.num_envs, dtype=bool)
         self._pre_stop_bad = np.zeros(self.num_envs, dtype=bool)
         self._post_stop_bad = np.zeros(self.num_envs, dtype=bool)
+        self._post_stop_foot_spacing_m = np.full(self.num_envs, np.nan, dtype=np.float64)
 
     @staticmethod
     def _resolve_stop_onset(
@@ -1142,6 +1196,12 @@ class StopTransitionDiagnosticObserver:
 
         self._post_stop_fell |= in_stop & step_fell
         self._post_stop_bad |= in_stop & step_bad
+        foot_pos = physical.get("foot_position")
+        if foot_pos is not None:
+            fp = np.asarray(foot_pos, dtype=np.float64)
+            if fp.ndim == 3 and fp.shape[1] >= 2:
+                spacing = np.linalg.norm(fp[:, 0, :2] - fp[:, 1, :2], axis=1)
+                self._post_stop_foot_spacing_m[in_stop & (~step_bad)] = spacing[in_stop & (~step_bad)]
 
         # A step that ends in a fall/failure cannot count toward settling.
         calm = (
@@ -1175,6 +1235,7 @@ class StopTransitionDiagnosticObserver:
         pre_speeds: list[float | None] = []
         pre_win_fwd_speeds: list[float | None] = []
         pre_win_lin_speeds: list[float | None] = []
+        foot_spacings: list[float | None] = []
         fell_any: list[bool] = []
         failed_list: list[bool] = []
         success_list: list[bool] = []
@@ -1212,6 +1273,12 @@ class StopTransitionDiagnosticObserver:
             pre_speeds.append(v_pre)
             pre_win_fwd_speeds.append(v_pre_win_fwd)
             pre_win_lin_speeds.append(v_pre_win_lin)
+            spacing_val = (
+                float(self._post_stop_foot_spacing_m[idx])
+                if entered and not pre_bad and not post_bad and np.isfinite(self._post_stop_foot_spacing_m[idx])
+                else None
+            )
+            foot_spacings.append(spacing_val)
             fell_any.append(fell)
             failed_list.append(failed)
             success_list.append(not failed)
@@ -1232,6 +1299,7 @@ class StopTransitionDiagnosticObserver:
                     "stopping_distance_along_m": d_along,
                     "stopping_distance_euclidean_m": d_euclid,
                     "settling_time_s": t_settle,
+                    "post_stop_foot_spacing_m": spacing_val,
                 }
             )
 
@@ -1251,6 +1319,170 @@ class StopTransitionDiagnosticObserver:
                 "stopping_distance_along_m": _finite_stats(along_dists),
                 "stopping_distance_euclidean_m": _finite_stats(euclid_dists),
                 "settling_time_s": _finite_stats(settling_times),
+                "post_stop_foot_spacing_m": _finite_stats(foot_spacings),
+            },
+            "episodes": episodes,
+        }
+
+
+class RunTransitionDiagnosticObserver:
+    """Measure run-boundary speed/yaw tracking, gait-clock resume latency, and post-stop foot spacing."""
+
+    def __init__(self, spec: DiagnosticScenarioSpec, num_envs: int, step_dt: float) -> None:
+        self.spec = spec
+        self.num_envs = int(num_envs)
+        self.step_dt = float(step_dt)
+        ordered = sorted(spec.sequence or (), key=lambda item: float(item[0]))
+        if not ordered:
+            raise ValueError("run_transition observer requires a command sequence")
+        self.target_onset_s = float(ordered[-1][0])
+        self.target_cmd = np.asarray(ordered[-1][1], dtype=np.float64)
+        self.steady_start_abs_s = self.target_onset_s + float(spec.steady_start_s)
+        self.rollout_warmup_s = self.steady_start_abs_s
+        self._target_moving = bool(np.linalg.norm(self.target_cmd[:2]) + abs(self.target_cmd[2]) > 0.05)
+
+        self._fell = np.zeros(self.num_envs, dtype=bool)
+        self._bad = np.zeros(self.num_envs, dtype=bool)
+        self._samples = np.zeros(self.num_envs, dtype=np.int64)
+        self._target_steps = np.zeros(self.num_envs, dtype=np.int64)
+        self._clock_on_steps = np.zeros(self.num_envs, dtype=np.int64)
+        self._has_clock = False
+        self._clock_resumed = np.zeros(self.num_envs, dtype=bool)
+        self._clock_resume_latency_s = np.full(self.num_envs, np.nan, dtype=np.float64)
+        self._steady_samples = np.zeros(self.num_envs, dtype=np.int64)
+        self._steady_vx_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._steady_wz_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._steady_vel_err_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._steady_yaw_err_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._final_foot_spacing_m = np.full(self.num_envs, np.nan, dtype=np.float64)
+        self._landings = _ActiveLandingCounter(self.num_envs, step_dt=self.step_dt)
+
+    def __call__(
+        self,
+        *,
+        step: int,
+        time_s: float,
+        command: np.ndarray,
+        physical: dict[str, np.ndarray],
+        alive: np.ndarray,
+        terminated: np.ndarray,
+        truncated: np.ndarray,
+        reason: np.ndarray,
+    ) -> None:
+        del step, command
+        active = np.asarray(alive, dtype=bool)
+        if not active.any():
+            return
+        self._samples[active] += 1
+        step_fell = _episode_fell_step(terminated, reason)
+        step_bad = _episode_failed_step(terminated, truncated, reason)
+        self._fell |= active & step_fell
+        self._bad |= active & step_bad
+        in_target = time_s >= self.target_onset_s - 1e-9
+        self._landings.update(physical, active, count_now=in_target)
+        if not in_target:
+            return
+        self._target_steps[active] += 1
+        gait_weight = physical.get("gait_weight")
+        if gait_weight is not None:
+            self._has_clock = True
+            gw = np.asarray(gait_weight, dtype=np.float64).reshape(self.num_envs)
+            on = active & (gw > 0.5)
+            self._clock_on_steps[on] += 1
+            just_resumed = on & (~self._clock_resumed)
+            if just_resumed.any():
+                self._clock_resumed[just_resumed] = True
+                self._clock_resume_latency_s[just_resumed] = max(0.0, float(time_s) - self.target_onset_s)
+
+        vel_xy = np.asarray(physical["base_linear_velocity_body"], dtype=np.float64)[:, :2]
+        wz = np.asarray(physical["base_angular_velocity_body"], dtype=np.float64)[:, 2]
+        if time_s >= self.steady_start_abs_s - 1e-9:
+            self._steady_samples[active] += 1
+            self._steady_vx_sum[active] += vel_xy[active, 0]
+            self._steady_wz_sum[active] += wz[active]
+            self._steady_vel_err_sum[active] += np.linalg.norm(vel_xy[active] - self.target_cmd[:2], axis=1)
+            self._steady_yaw_err_sum[active] += np.abs(wz[active] - self.target_cmd[2])
+
+        foot_pos = physical.get("foot_position")
+        if foot_pos is not None:
+            fp = np.asarray(foot_pos, dtype=np.float64)
+            if fp.ndim == 3 and fp.shape[1] >= 2:
+                spacing = np.linalg.norm(fp[:, 0, :2] - fp[:, 1, :2], axis=1)
+                self._final_foot_spacing_m[active & (~step_bad)] = spacing[active & (~step_bad)]
+
+    def finalize(self) -> dict[str, Any]:
+        episodes: list[dict[str, Any]] = []
+        vxs: list[float | None] = []
+        wzs: list[float | None] = []
+        vel_errs: list[float | None] = []
+        yaw_errs: list[float | None] = []
+        clock_fracs: list[float | None] = []
+        resume_lats: list[float | None] = []
+        non_resumed: list[bool] = []
+        spacings: list[float | None] = []
+        failed_list: list[bool] = []
+
+        for idx in range(self.num_envs):
+            n_steady = int(self._steady_samples[idx])
+            n_target = int(self._target_steps[idx])
+            vx = float(self._steady_vx_sum[idx] / n_steady) if n_steady > 0 else None
+            wz = float(self._steady_wz_sum[idx] / n_steady) if n_steady > 0 else None
+            verr = float(self._steady_vel_err_sum[idx] / n_steady) if n_steady > 0 else None
+            yerr = float(self._steady_yaw_err_sum[idx] / n_steady) if n_steady > 0 else None
+            c_frac = float(self._clock_on_steps[idx] / n_target) if self._has_clock and n_target > 0 else None
+            lat = (
+                float(self._clock_resume_latency_s[idx])
+                if self._has_clock and np.isfinite(self._clock_resume_latency_s[idx])
+                else None
+            )
+            not_resumed = bool(self._has_clock and not self._clock_resumed[idx])
+            spacing = (
+                float(self._final_foot_spacing_m[idx])
+                if not self._bad[idx] and np.isfinite(self._final_foot_spacing_m[idx])
+                else None
+            )
+            failed = bool(self._bad[idx] or n_steady == 0)
+            vxs.append(vx)
+            wzs.append(wz)
+            vel_errs.append(verr)
+            yaw_errs.append(yerr)
+            clock_fracs.append(c_frac)
+            resume_lats.append(lat)
+            non_resumed.append(not_resumed)
+            spacings.append(spacing)
+            failed_list.append(failed)
+            episodes.append(
+                {
+                    "env_id": idx,
+                    "duration_s": float(self._samples[idx] * self.step_dt),
+                    "fell": bool(self._fell[idx]),
+                    "failed": failed,
+                    "steady_state_vx_m_s": vx,
+                    "steady_state_wz_rad_s": wz,
+                    "steady_state_vel_error_m_s": verr,
+                    "steady_state_abs_yaw_error_rad_s": yerr,
+                    "clock_active_fraction": c_frac,
+                    "clock_resume_latency_s": lat,
+                    "clock_resumed": bool(self._clock_resumed[idx]) if self._has_clock else None,
+                    "final_foot_spacing_m": spacing,
+                    **self._landings.episode_metrics(idx),
+                }
+            )
+        return {
+            "summary": {
+                "episodes": self.num_envs,
+                "target_onset_s": float(self.target_onset_s),
+                "fall_rate": float(np.mean(self._fell)),
+                "failed_rate": float(np.mean(failed_list)),
+                "steady_state_vx_m_s": _finite_stats(vxs),
+                "steady_state_wz_rad_s": _finite_stats(wzs),
+                "steady_state_vel_error_m_s": _finite_stats(vel_errs),
+                "steady_state_abs_yaw_error_rad_s": _finite_stats(yaw_errs),
+                "clock_active_fraction": _finite_stats(clock_fracs),
+                "clock_resume_latency_s": _finite_stats(resume_lats),
+                "clock_non_resume_rate": float(np.mean(non_resumed)) if self._has_clock else None,
+                "final_foot_spacing_m": _finite_stats(spacings),
+                **self._landings.summary_metrics(),
             },
             "episodes": episodes,
         }
@@ -1265,6 +1497,8 @@ def make_diagnostic_observer(spec: DiagnosticScenarioSpec, num_envs: int, step_d
         return CurveTurnDiagnosticObserver(spec, num_envs, step_dt)
     if spec.kind == "stop_transition":
         return StopTransitionDiagnosticObserver(spec, num_envs, step_dt)
+    if spec.kind == "run_transition":
+        return RunTransitionDiagnosticObserver(spec, num_envs, step_dt)
     raise ValueError(f"unsupported diagnostic kind {spec.kind!r}")
 
 
@@ -1326,7 +1560,9 @@ def _build_env_cfg_for_manifest(
     robot: str | None,
     terrain: str,
     experiment_info: dict[str, Any] | None = None,
+    start_foot: str | None = None,
 ):
+    from ..manifest import apply_manifest_runtime_overrides
     from ..presets import Experiment, task_config
 
     if experiment_info is not None:
@@ -1338,18 +1574,14 @@ def _build_env_cfg_for_manifest(
         exp = Experiment(robot=robot_name, stage=stage)
         cfg = task_config(exp, play=True)
 
-    # Preserve policy-expected observation layout and task name while switching terrain geometry.
+    # Preserve policy-expected observation layout, gait clock, and task name while switching terrain geometry.
     cfg.name = str(manifest.task_name)
-    if "include_height_scan" in manifest.extras:
-        cfg.observations.include_height_scan = bool(manifest.extras["include_height_scan"])
-    if "include_base_lin_vel" in manifest.extras:
-        cfg.observations.include_base_lin_vel = bool(manifest.extras["include_base_lin_vel"])
-    if "history_length" in manifest.extras:
-        cfg.observations.history_length = int(manifest.extras["history_length"])
-    if "height_scan_max_distance" in manifest.extras:
-        cfg.observations.terrain_scan_max_distance = float(manifest.extras["height_scan_max_distance"])
-    if isinstance(manifest.control, dict) and "action_clip" in manifest.control:
-        cfg.action_clip = manifest.control["action_clip"]
+    apply_manifest_runtime_overrides(cfg, manifest, play=True)
+    if start_foot is not None and cfg.gait_clock.enabled:
+        if start_foot not in ("left", "right"):
+            raise ValueError(f"start_foot must be 'left' or 'right', got {start_foot!r}")
+        cfg.gait_clock.default_start_foot = start_foot
+        cfg.gait_clock.randomize_start_foot = False
 
     fixed_commands(cfg)
     cfg.episode_length_s = 1e9
@@ -1435,6 +1667,7 @@ def evaluate_diagnostics(
     terrain: str = "flat",
     robot: str | None = None,
     allow_model_change: bool = False,
+    start_foot: str | None = None,
 ) -> dict[str, Any]:
     """Run the structured diagnostic suite for an ONNX policy or PPO checkpoint."""
     import torch
@@ -1469,6 +1702,7 @@ def evaluate_diagnostics(
         robot=robot,
         terrain=terrain,
         experiment_info=experiment_info,
+        start_foot=start_foot,
     )
     max_steps = max(spec.steps for spec in scenarios)
     seconds = max_steps * float(manifest.physics_dt) * int(manifest.decimation)
@@ -1525,6 +1759,10 @@ def evaluate_diagnostics(
                 "manifest_robot_digest": manifest.scene_digest,
                 "runtime_robot_digest": runtime_digest,
                 "model_changed": manifest.scene_digest != runtime_digest,
+                "gait_clock_enabled": bool(cfg.gait_clock.enabled),
+                "gait_clock_start_foot": (
+                    str(cfg.gait_clock.default_start_foot) if cfg.gait_clock.enabled else None
+                ),
                 "scenarios": results,
             }
             if output is not None:
@@ -1547,11 +1785,26 @@ def main() -> None:
     parser.add_argument("--num-envs", type=int, default=16)
     parser.add_argument("--seed", type=int, default=71)
     parser.add_argument("--allow-model-change", action="store_true")
+    parser.add_argument("--start-foot", choices=("left", "right"), default=None)
+    parser.add_argument(
+        "--suite",
+        choices=("default", "run_transition", "all"),
+        default="default",
+        help="Scenario suite: 14-scenario default, 5-scenario run_transition, or all 19.",
+    )
     args = parser.parse_args()
+
+    if args.suite == "default":
+        suite_scenarios = DEFAULT_G1_DIAGNOSTIC_SCENARIOS
+    elif args.suite == "run_transition":
+        suite_scenarios = RUN_TRANSITION_DIAGNOSTIC_SCENARIOS
+    else:
+        suite_scenarios = DEFAULT_G1_DIAGNOSTIC_SCENARIOS + RUN_TRANSITION_DIAGNOSTIC_SCENARIOS
 
     report = evaluate_diagnostics(
         args.policy,
         args.output,
+        scenarios=suite_scenarios,
         num_envs=args.num_envs,
         seed=args.seed,
         backend=args.backend,
@@ -1559,6 +1812,7 @@ def main() -> None:
         terrain=args.terrain,
         robot=args.robot,
         allow_model_change=args.allow_model_change,
+        start_foot=args.start_foot,
     )
     compact = [
         {"name": s["name"], "kind": s["kind"], "summary": s["summary"], "gait_landings": s["rollout"]["gait"].get("landings")}

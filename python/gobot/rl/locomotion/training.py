@@ -85,6 +85,21 @@ def _canonical_task_identity(cfg):
             rewards.pop('stepping_gate_debounce_s', None)
         if rewards.get('stepping_gate_debounce_start_step') == 0:
             rewards.pop('stepping_gate_debounce_start_step', None)
+        # Omit opt-in Step 2C Group 4 gait-contact-match defaults so unchanged
+        # legacy recipes retain their commit-910f09b training signature.
+        if rewards.get('gait_contact_match') == 0.0:
+            rewards.pop('gait_contact_match', None)
+        if rewards.get('gait_stance_lift_penalty') == 1.0:
+            rewards.pop('gait_stance_lift_penalty', None)
+        if rewards.get('gait_swing_contact_penalty') == 0.5:
+            rewards.pop('gait_swing_contact_penalty', None)
+        if rewards.get('gait_swing_contact_grace') == 0.20:
+            rewards.pop('gait_swing_contact_grace', None)
+        if rewards.get('gait_contact_use_debounced') is False:
+            rewards.pop('gait_contact_use_debounced', None)
+    gait_clock = task_identity.get('gait_clock')
+    if isinstance(gait_clock, dict) and gait_clock.get('enabled') is False:
+        task_identity.pop('gait_clock', None)
     return task_identity
 
 

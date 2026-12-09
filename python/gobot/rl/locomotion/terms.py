@@ -106,3 +106,42 @@ def stepping_gate_factor(
     double_support = foot_contact_time.amin(dim=1)
     gated = slow & (double_support > float(gate_time))
     return (~gated).to(dtype=command.dtype)
+
+
+def gait_contact_match_reward(
+    xp,
+    *,
+    foot_contact_time,
+    weight,
+    swing,
+    progress,
+    stance_lift_penalty: float = 1.0,
+    swing_contact_penalty: float = 0.5,
+    swing_contact_grace: float = 0.20,
+):
+    """Phase-matched foot contact reward with wrong-lift and late-stance penalties.
+
+    Matches ``mirax_mjlab`` ``gait_contact_match``:
+    - ``contact != swing`` averages 1.0 when both feet follow the schedule;
+    - ``~swing & ~contact`` penalizes lifting a stance foot (wrong-foot hop);
+    - ``swing & contact & (progress > grace)`` penalizes staying planted past
+      the swing grace window (double-support lockup or one-foot pivoting).
+    """
+    contact = foot_contact_time > 0.0
+    if xp is np:
+        reward = (contact != swing).astype(np.float32).mean(axis=1)
+        if stance_lift_penalty > 0.0:
+            wrong_lift = (~swing) & (~contact)
+            reward = reward - np.float32(stance_lift_penalty) * wrong_lift.astype(np.float32).mean(axis=1)
+        if swing_contact_penalty > 0.0:
+            late = swing & contact & (progress > np.float32(swing_contact_grace))
+            reward = reward - np.float32(swing_contact_penalty) * late.astype(np.float32).mean(axis=1)
+        return (reward * weight).astype(np.float32)
+    reward = (contact != swing).to(dtype=weight.dtype).mean(dim=1)
+    if stance_lift_penalty > 0.0:
+        wrong_lift = (~swing) & (~contact)
+        reward = reward - float(stance_lift_penalty) * wrong_lift.to(dtype=weight.dtype).mean(dim=1)
+    if swing_contact_penalty > 0.0:
+        late = swing & contact & (progress > float(swing_contact_grace))
+        reward = reward - float(swing_contact_penalty) * late.to(dtype=weight.dtype).mean(dim=1)
+    return reward * weight

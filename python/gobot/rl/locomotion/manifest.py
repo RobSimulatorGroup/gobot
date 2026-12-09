@@ -7,6 +7,7 @@ import json
 from gobot.rl.policy import PolicyManifest, scene_bundle_digest, validate_physics_snapshot
 from gobot.rl.rsl_rl import RslRlVecEnvWrapper
 from gobot.rl.spec import validate_spec_metadata
+from .gait_clock import BipedalGaitClockCfg, MANIFEST_IGNORED_CLOCK_KEYS
 from .robot_model import relative_robot_snapshot
 
 def build_policy_manifest(
@@ -56,6 +57,9 @@ def build_policy_manifest(
                 env, "frame_observation_spec", env.observation_spec
             ).metadata(),
             "natural_gait": asdict(cfg.gait) if cfg.gait.enabled else None,
+            "bipedal_gait_clock": (
+                cfg.gait_clock.to_manifest_dict() if cfg.gait_clock.enabled else None
+            ),
 
             "state_timing": "post_step",
             "base_link": str(cfg.base_link),
@@ -78,6 +82,29 @@ def build_policy_manifest(
             "run_progress_reward": float(cfg.rewards.run_progress),
         },
     )
+
+
+def apply_manifest_runtime_overrides(cfg, manifest, *, play: bool = True) -> None:
+    """Restore manifest-bound observation and gait-clock settings before env construction."""
+    extras = manifest.extras or {}
+    if "include_height_scan" in extras:
+        cfg.observations.include_height_scan = bool(extras["include_height_scan"])
+    if "include_base_lin_vel" in extras:
+        cfg.observations.include_base_lin_vel = bool(extras["include_base_lin_vel"])
+    if "history_length" in extras:
+        cfg.observations.history_length = int(extras["history_length"])
+    if "height_scan_max_distance" in extras:
+        cfg.observations.terrain_scan_max_distance = float(extras["height_scan_max_distance"])
+    if isinstance(manifest.control, dict) and "action_clip" in manifest.control:
+        cfg.action_clip = manifest.control["action_clip"]
+    saved_clock = extras.get("bipedal_gait_clock")
+    if saved_clock is not None:
+        clock_cfg = BipedalGaitClockCfg.from_mapping(saved_clock)
+        if play:
+            clock_cfg.randomize_start_foot = False
+        cfg.gait_clock = clock_cfg
+    else:
+        cfg.gait_clock = BipedalGaitClockCfg(enabled=False)
 
 
 def validate_policy(manifest, env, cfg, *, allow_model_change=False):
@@ -108,6 +135,18 @@ def validate_policy(manifest, env, cfg, *, allow_model_change=False):
             raise ValueError("policy natural gait clock does not match the runtime")
     elif cfg.gait.enabled:
         raise ValueError("policy has no gait clock information")
+    saved_clock = manifest.extras.get("bipedal_gait_clock")
+    if saved_clock is not None:
+        expected_clock = json.loads(json.dumps(cfg.gait_clock.to_manifest_dict()))
+        saved_clock_norm = json.loads(json.dumps(saved_clock))
+        if not cfg.gait_clock.enabled or any(
+            saved_clock_norm.get(k) != v
+            for k, v in expected_clock.items()
+            if k not in MANIFEST_IGNORED_CLOCK_KEYS
+        ):
+            raise ValueError("policy bipedal gait clock does not match the runtime")
+    elif cfg.gait_clock.enabled:
+        raise ValueError("policy has no bipedal gait clock information")
     if manifest.control.get("action_clip") != cfg.action_clip:
         raise ValueError("policy action clipping does not match the runtime")
     if int(manifest.extras.get("history_length", 1)) != cfg.observations.history_length:

@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 from typing import Any, Literal, Mapping
 from .command import UniformVelocityCommandCfg, UniformVelocityCommandRanges, VelocityCommandStage
+from .gait_clock import BipedalGaitClockCfg
 
 @dataclass(frozen=True)
 class FootCfg:
@@ -105,6 +106,11 @@ class VelocityRewardCfg:
     stepping_gate_max_command: float = 0.8
     stepping_gate_debounce_s: float = 0.0
     stepping_gate_debounce_start_step: int = 0
+    gait_contact_match: float = 0.0
+    gait_stance_lift_penalty: float = 1.0
+    gait_swing_contact_penalty: float = 0.5
+    gait_swing_contact_grace: float = 0.20
+    gait_contact_use_debounced: bool = False
     upright: float = 1.0
     pose: float = 1.0
     body_ang_vel: float = 0.0
@@ -185,6 +191,14 @@ class VelocityRewardCfg:
             or self.stepping_gate_debounce_start_step < 0
         ):
             raise ValueError("stepping_gate_debounce_start_step must be a non-negative integer")
+        if not math.isfinite(self.gait_contact_match):
+            raise ValueError("gait_contact_match must be finite")
+        if not math.isfinite(self.gait_stance_lift_penalty) or self.gait_stance_lift_penalty < 0.0:
+            raise ValueError("gait_stance_lift_penalty must be finite and non-negative")
+        if not math.isfinite(self.gait_swing_contact_penalty) or self.gait_swing_contact_penalty < 0.0:
+            raise ValueError("gait_swing_contact_penalty must be finite and non-negative")
+        if not math.isfinite(self.gait_swing_contact_grace) or not (0.0 <= self.gait_swing_contact_grace <= 1.0):
+            raise ValueError("gait_swing_contact_grace must be finite and in [0, 1]")
 
 
 @dataclass
@@ -283,6 +297,7 @@ class VelocityTaskCfg:
     robot: LocomotionRobotCfg | None = None
     capture_transitions: bool = True
     gait: NaturalGaitCfg = field(default_factory=NaturalGaitCfg)
+    gait_clock: BipedalGaitClockCfg = field(default_factory=BipedalGaitClockCfg)
     state_link_names: tuple[str, ...] = ()
     robot_resource_path: str | None = None
     max_terrain_level: int | None = None
@@ -386,3 +401,13 @@ class VelocityTaskCfg:
             if (not self.capture_transitions or self.robot is None
                     or len(self.gait.phase_offsets[0]) != len(self.robot.feet)):
                 raise ValueError("natural gait requires transition capture and one configured phase per foot")
+        if self.gait_clock.enabled:
+            self.gait_clock.__post_init__()
+            if self.gait.enabled:
+                raise ValueError("gait_clock cannot be combined with NaturalGaitCfg")
+            if self.robot is not None and len(self.robot.feet) != 2:
+                raise ValueError("bipedal gait_clock requires exactly 2 feet")
+            if self.robot is None and self.foot_names and len(self.foot_names) != 2:
+                raise ValueError("bipedal gait_clock requires exactly 2 feet")
+        if float(self.rewards.gait_contact_match) != 0.0 and not self.gait_clock.enabled:
+            raise ValueError("rewards.gait_contact_match requires gait_clock.enabled")

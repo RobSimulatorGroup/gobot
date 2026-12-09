@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from gobot.rl.locomotion import make_velocity_env
 from gobot.rl.locomotion.eval.gait_metrics import BipedGaitMetrics, QuadrupedGaitMetrics
-from gobot.rl.locomotion.manifest import validate_policy
+from gobot.rl.locomotion.manifest import apply_manifest_runtime_overrides, validate_policy
 from gobot.rl.checkpoint_policy import CheckpointPolicy
 from gobot.rl.policy import policy_manifest_from_checkpoint
 from ..presets import Experiment, task_config
@@ -264,7 +264,10 @@ def evaluate(checkpoint, output, *, steps=None, count=None, seed=71, final=False
     terrain=terrain or ('flat' if exp.stage.startswith('flat') else 'rough')
     if terrain not in {'flat','rough'}:
         raise ValueError('evaluation terrain must be flat or rough')
-    cfg=task_config(exp,play=True);fixed_commands(cfg)
+    manifest=policy_manifest_from_checkpoint(payload)
+    cfg=task_config(exp,play=True)
+    apply_manifest_runtime_overrides(cfg,manifest,play=True)
+    fixed_commands(cfg)
     cfg.episode_length_s=1e9
     cfg.terrain_out_of_bounds=False
     cfg.spawn_jitter=.1
@@ -283,7 +286,6 @@ def evaluate(checkpoint, output, *, steps=None, count=None, seed=71, final=False
         count=cells*(10 if final else math.ceil(count/cells))
     env=make_velocity_env(cfg,num_envs=count,backend=backend,device=device,seed=seed,collect_step_extras=False)
     try:
-        manifest=policy_manifest_from_checkpoint(payload)
         validate_policy(manifest,env,cfg,allow_model_change=allow_model_change)
         from gobot.rl.locomotion.robot_model import robot_physics_digest
         runtime_digest=robot_physics_digest(env.compiled_artifact,cfg.robot_name)
