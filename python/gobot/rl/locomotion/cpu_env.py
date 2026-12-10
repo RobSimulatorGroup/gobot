@@ -229,6 +229,11 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             [self._batch_link_index[name] for name in self.cfg_obj.foot_link_names],
             dtype=np.int64,
         )
+        if self.cfg_obj.capture_transitions and self.cfg_obj.state_link_names:
+            from .motion import MotionFeatureSpec
+            self._motion_spec = MotionFeatureSpec(self.cfg_obj.joint_names, self.cfg_obj.state_link_names)
+        else:
+            self._motion_spec = None
         sensor_names = [foot.height_sensor for foot in self.cfg_obj.robot.feet]
         sensor_names.extend(foot.contact_sensor for foot in self.cfg_obj.robot.feet)
         if self.cfg_obj.observations.height_scan_sensor is not None:
@@ -503,6 +508,10 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         profile_marks = self._new_profile_marks()
         self.common_step_counter += 1
         self.profile_step_counter += 1
+        motion_before = None
+        if self._motion_spec is not None:
+            from .motion import motion_features
+            motion_before = motion_features(self.locomotion_state(), spec=self._motion_spec, device="cpu")
 
         t0 = self.perf_counter()
         action_np = self._prepare_actions(actions)
@@ -710,6 +719,17 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             self._state.final_observation = transition_obs
             self._state.info.update(transition_observation=transition_obs, transition_state=transition_state,
                                     final_observation=transition_obs, _final_observation=done_envs)
+            if motion_before is not None and transition_state is not None:
+                import torch
+                from .motion import motion_features
+                # For surviving envs, read the post-refresh state so joints, links, and
+                # root twist share the exact same physical timestamp (t + dt).
+                motion_after = motion_features(self.locomotion_state(), spec=self._motion_spec, device="cpu")
+                if bool(done_envs.any()):
+                    done_after = motion_features(transition_state, spec=self._motion_spec, device="cpu")
+                    done_mask = torch.as_tensor(done_envs, dtype=torch.bool).unsqueeze(-1)
+                    motion_after = torch.where(done_mask, done_after, motion_after)
+                self._state.info["motion_pair"] = torch.cat((motion_before, motion_after), dim=1)
         self.step_counter += 1
         timing = self._state.info.setdefault("timing", {})
         timing["env_step_total_ms"] = (self.perf_counter() - step_t0) * 1000.0

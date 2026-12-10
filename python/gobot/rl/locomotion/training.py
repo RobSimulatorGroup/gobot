@@ -210,12 +210,35 @@ def _build_training_signature_data(exp, cfg, effective_agent_config, *, backend,
         semantic.pop('use_symmetry_augmentation', None)
     if semantic.get('symmetry_mirror_loss_coeff') == 0.0:
         semantic.pop('symmetry_mirror_loss_coeff', None)
+    agent_identity = deepcopy(effective_agent_config)
+    mp_cfg = agent_identity.get('algorithm', {}).get('motion_prior_cfg') if isinstance(agent_identity, dict) else None
+    use_terminal_bootstrap = bool(use_amp)
+    if isinstance(mp_cfg, dict):
+        use_terminal_bootstrap = bool(use_amp and mp_cfg.get('terminal_value_bootstrap', True))
+        if mp_cfg.get('prior_mode', 'legacy_two_head') == 'legacy_two_head':
+            for key, default in (
+                ('prior_mode', 'legacy_two_head'),
+                ('hidden_dims', (512, 256)),
+                ('activation', 'elu'),
+                ('trunk_weight_decay', 0.0),
+                ('head_weight_decay', 0.0),
+                ('terminal_value_bootstrap', True),
+                ('terrain_level_scaling', True),
+                ('step_dt', None),
+                ('stand_threshold', 0.05),
+                ('run_speed', 1.2),
+                ('stop_label_hold_time', 0.6),
+                ('mirror_discriminator_batches', False),
+            ):
+                value = mp_cfg.get(key)
+                if value == default or (key == 'hidden_dims' and tuple(value or ()) == default):
+                    mp_cfg.pop(key, None)
     return {'experiment': semantic, 'task': task_identity,
-            'backend': backend, 'agent': effective_agent_config, 'contact_timing': 'physics_dt',
+            'backend': backend, 'agent': agent_identity, 'contact_timing': 'physics_dt',
             'transition_observation_noise': False,
             'sampling': 'shared_torch_generator' if backend == 'mujoco-warp' else 'numpy',
             'state_timing': 'mjlab_pre_forward_rewards', 'reward_numerics': 'weighted_nonfinite_to_zero',
-            'timeout_bootstrap': 'terminal_value' if use_amp else 'rollout_value',
+            'timeout_bootstrap': 'terminal_value' if use_terminal_bootstrap else 'rollout_value',
             'reset_actuator_targets': 'zero',
             'terrain_sha256': terrain_sha256}
 
@@ -347,8 +370,13 @@ def validate_task_config(exp, cfg, agent=None):
         raise ValueError('env.physics_dt must be finite and positive')
     if isinstance(cfg.decimation, bool) or not isinstance(cfg.decimation, int) or cfg.decimation < 1:
         raise ValueError('env.decimation must be a positive integer')
-    if exp.recipe == 'amp' and not cfg.capture_transitions:
+    uses_amp = exp.recipe == 'amp' or (
+        isinstance(agent, dict) and 'motion_prior_cfg' in agent.get('algorithm', {})
+    )
+    if uses_amp and not cfg.capture_transitions:
         raise ValueError('AMP requires env.capture_transitions=true for motion transitions')
+    if uses_amp and not cfg.state_link_names:
+        raise ValueError('AMP requires non-empty env.state_link_names for motion features')
 
 
 def restore_rng(rng, device):

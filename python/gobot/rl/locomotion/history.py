@@ -106,7 +106,12 @@ class HistoryVelocityEnv:
         self._render(self.env.state)
 
     def step(self, actions):
-        before = motion_features(self.env.locomotion_state(), spec=self._motion_spec, device=self._device) if self.cfg_obj.state_link_names else None
+        core_computes_pair = getattr(self.env, "_motion_spec", None) is not None
+        before = (
+            motion_features(self.env.locomotion_state(), spec=self._motion_spec, device=self._device)
+            if (self.cfg_obj.state_link_names and not core_computes_pair)
+            else None
+        )
         core = self.env.step(actions)
         terminal = core.info["transition_observation"]
         tail = self._tensor(terminal["actor"])
@@ -121,7 +126,9 @@ class HistoryVelocityEnv:
         self._render(core)
         self._state.final_observation = final_obs
         self._state.info.update(final_observation=final_obs, transition_observation=final_obs, _final_observation=done)
-        if before is not None:
+        if "motion_pair" in core.info:
+            self._state.info["motion_pair"] = self._tensor(core.info["motion_pair"])
+        elif before is not None:
             after = motion_features(core.info["transition_state"], spec=self._motion_spec, device=self._device)
             self._state.info["motion_pair"] = torch.cat((before, after), dim=1)
         return self._state

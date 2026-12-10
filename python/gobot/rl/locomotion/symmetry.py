@@ -144,6 +144,138 @@ def derive_foot_mirror_map(foot_names: Sequence[str]) -> tuple[int, ...]:
     return tuple(indices)
 
 
+def derive_link_mirror_map(link_names: Sequence[str]) -> tuple[int, ...]:
+    """Return left-right index permutation for named robot links across the XZ plane."""
+    names = tuple(str(n) for n in link_names)
+    name_to_idx = {name: idx for idx, name in enumerate(names)}
+    indices: list[int] = []
+    for name in names:
+        partner = _mirror_side_name(name)
+        if partner not in name_to_idx:
+            raise ValueError(f"link {name!r} has no left-right mirror partner {partner!r}")
+        indices.append(name_to_idx[partner])
+    idx_arr = np.asarray(indices, dtype=np.int64)
+    if not np.array_equal(idx_arr[idx_arr], np.arange(len(names), dtype=np.int64)):
+        raise ValueError("derived link mirror permutation is not an involution")
+    return tuple(indices)
+
+
+@dataclass(frozen=True)
+class MotionFeatureMirrorSpec:
+    """Exact sagittal-plane (XZ) reflection operator for ``MotionFeatureSpec`` vectors."""
+
+    feature_spec: Any
+    joint_mirror_index: tuple[int, ...]
+    joint_mirror_sign: tuple[float, ...]
+    link_mirror_index: tuple[int, ...]
+
+    @classmethod
+    def from_feature_spec(
+        cls,
+        feature_spec: Any,
+        *,
+        mj_model: Any = None,
+        default_joint_pos: Sequence[float] | None = None,
+    ) -> "MotionFeatureMirrorSpec":
+        joint_idx, joint_sign = derive_joint_mirror_map(
+            feature_spec.joint_names,
+            mj_model=mj_model,
+            default_joint_pos=default_joint_pos,
+        )
+        link_idx = derive_link_mirror_map(feature_spec.link_names)
+        return cls(
+            feature_spec=feature_spec,
+            joint_mirror_index=joint_idx,
+            joint_mirror_sign=joint_sign,
+            link_mirror_index=link_idx,
+        )
+
+    def _torch_cache(self, device: torch.device, dtype: torch.dtype) -> dict[str, torch.Tensor]:
+        cache: dict[tuple[torch.device, torch.dtype], dict[str, torch.Tensor]] = getattr(
+            self, "_tensor_cache", {}
+        )
+        key = (device, dtype)
+        tensors = cache.get(key)
+        if tensors is None:
+            tensors = {
+                "j_idx": torch.tensor(self.joint_mirror_index, dtype=torch.long, device=device),
+                "j_sign": torch.tensor(self.joint_mirror_sign, dtype=dtype, device=device),
+                "l_idx": torch.tensor(self.link_mirror_index, dtype=torch.long, device=device),
+                "polar": torch.tensor(_POLAR_SIGN, dtype=dtype, device=device),
+                "axial": torch.tensor(_AXIAL_SIGN, dtype=dtype, device=device),
+                "command": torch.tensor(_COMMAND_SIGN, dtype=dtype, device=device),
+            }
+            cache[key] = tensors
+            object.__setattr__(self, "_tensor_cache", cache)
+        return tensors
+
+    def mirror_features(self, features: torch.Tensor | np.ndarray):
+        """Reflect single-frame motion features ``(..., D)`` across the sagittal XZ plane."""
+        dim = int(self.feature_spec.dim)
+        if features.shape[-1] != dim:
+            raise ValueError(f"expected motion feature width {dim}, got {features.shape[-1]}")
+        jp = self.feature_spec.section("joint_position")
+        jv = self.feature_spec.section("joint_velocity")
+        lin = self.feature_spec.section("base_linear_velocity_body")
+        ang = self.feature_spec.section("base_angular_velocity_body")
+        grav = self.feature_spec.section("projected_gravity")
+        links = self.feature_spec.section("link_position_body")
+        num_links = len(self.link_mirror_index)
+
+        if isinstance(features, torch.Tensor):
+            t = self._torch_cache(features.device, features.dtype)
+            out = features.clone()
+            out[..., jp] = features[..., jp][..., t["j_idx"]] * t["j_sign"]
+            out[..., jv] = features[..., jv][..., t["j_idx"]] * t["j_sign"]
+            out[..., lin] = features[..., lin] * t["polar"]
+            out[..., ang] = features[..., ang] * t["axial"]
+            out[..., grav] = features[..., grav] * t["polar"]
+            if num_links > 0:
+                rel = features[..., links].reshape(*features.shape[:-1], num_links, 3)
+                rel = rel[..., t["l_idx"], :] * t["polar"]
+                out[..., links] = rel.reshape(*features.shape[:-1], 3 * num_links)
+            return out
+
+        arr = np.asarray(features)
+        out = arr.copy()
+        j_idx = np.asarray(self.joint_mirror_index, dtype=np.int64)
+        j_sign = np.asarray(self.joint_mirror_sign, dtype=arr.dtype)
+        l_idx = np.asarray(self.link_mirror_index, dtype=np.int64)
+        polar = np.asarray(_POLAR_SIGN, dtype=arr.dtype)
+        axial = np.asarray(_AXIAL_SIGN, dtype=arr.dtype)
+        out[..., jp] = arr[..., jp][..., j_idx] * j_sign
+        out[..., jv] = arr[..., jv][..., j_idx] * j_sign
+        out[..., lin] = arr[..., lin] * polar
+        out[..., ang] = arr[..., ang] * axial
+        out[..., grav] = arr[..., grav] * polar
+        if num_links > 0:
+            rel = arr[..., links].reshape(*arr.shape[:-1], num_links, 3)
+            rel = rel[..., l_idx, :] * polar
+            out[..., links] = rel.reshape(*arr.shape[:-1], 3 * num_links)
+        return out
+
+    def mirror_pair(self, pairs: torch.Tensor | np.ndarray):
+        """Reflect transition motion pairs ``(..., 2*D)`` across the sagittal XZ plane."""
+        dim = int(self.feature_spec.dim)
+        if pairs.shape[-1] != 2 * dim:
+            raise ValueError(f"expected motion pair width {2 * dim}, got {pairs.shape[-1]}")
+        first = self.mirror_features(pairs[..., :dim])
+        second = self.mirror_features(pairs[..., dim:])
+        if isinstance(pairs, torch.Tensor):
+            return torch.cat((first, second), dim=-1)
+        return np.concatenate((first, second), axis=-1)
+
+    def mirror_command(self, commands: torch.Tensor | np.ndarray):
+        """Reflect velocity commands ``(vx, vy, wz) -> (vx, -vy, -wz)``."""
+        if commands.shape[-1] != 3:
+            raise ValueError(f"expected command width 3, got {commands.shape[-1]}")
+        if isinstance(commands, torch.Tensor):
+            t = self._torch_cache(commands.device, commands.dtype)
+            return commands * t["command"]
+        arr = np.asarray(commands)
+        return arr * np.asarray(_COMMAND_SIGN, dtype=arr.dtype)
+
+
 def derive_height_scan_mirror_map(local_offsets: Sequence[Sequence[float]]) -> tuple[int, ...]:
     """Derive exact index permutation mirroring yaw-aligned ray offsets ``(x, y, z) -> (x, -y, z)``."""
     pts = np.asarray(local_offsets, dtype=np.float64)
@@ -383,9 +515,11 @@ def locomotion_symmetry_augmentation(
 
 __all__ = [
     "LocomotionSymmetrySpec",
+    "MotionFeatureMirrorSpec",
     "derive_foot_mirror_map",
     "derive_height_scan_mirror_map",
     "derive_joint_mirror_map",
+    "derive_link_mirror_map",
     "locomotion_symmetry_augmentation",
     "symmetry_spec_from_env",
 ]
