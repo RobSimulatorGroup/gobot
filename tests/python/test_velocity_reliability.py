@@ -382,6 +382,13 @@ def test_frozen_910f09b_signatures_and_checkpoint_resume(tmp_path):
         debounce_sig = _training_signature_hash(debounce_data)
         assert not _matches_resume_signature(saved_info, debounce_sig, debounce_data, use_amp=False, exp=exp)
 
+        yaw_std_task = deepcopy(cfg)
+        yaw_std_task.rewards.yaw_vel_std = 0.5
+        yaw_std_data = _build_training_signature_data(
+            exp, yaw_std_task, agent, backend='mujoco-cpu', use_amp=False, terrain_sha256=None)
+        yaw_std_sig = _training_signature_hash(yaw_std_data)
+        assert not _matches_resume_signature(saved_info, yaw_std_sig, yaw_std_data, use_amp=False, exp=exp)
+
         std_exp = replace(
             exp,
             minimum_action_std=0.10,

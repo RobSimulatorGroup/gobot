@@ -306,13 +306,15 @@ class _ActiveLandingCounter:
         ]
         self._effective_landing_feet = [[] for _ in range(self.num_envs)]
 
-    def update(self, physical: dict[str, np.ndarray], active: np.ndarray, *, count_now: bool) -> None:
+    def update(
+        self, physical: dict[str, np.ndarray], active: np.ndarray, *, count_now: bool
+    ) -> np.ndarray | None:
         foot_force = physical.get("foot_force")
         if foot_force is None:
-            return
+            return None
         contact = np.linalg.norm(np.asarray(foot_force, dtype=np.float64), axis=-1) > self.force_threshold
         if contact.ndim != 2 or contact.shape[1] == 0:
-            return
+            return None
         self._ensure_feet(contact.shape[1])
         assert self.per_foot_landings is not None
         assert self.per_foot_effective_landings is not None
@@ -329,12 +331,14 @@ class _ActiveLandingCounter:
             if first_lift.any():
                 self.first_lift_time_s[first_lift] = (self.active_steps[first_lift] - 1) * self.step_dt
 
+        effective_out: np.ndarray | None = None
         if self._prev_contact is not None and count_now:
             rising = contact & (~self._prev_contact) & active[:, None]
             self.landings[active] += rising.sum(axis=1)[active]
             self.per_foot_landings += rising.astype(np.int64)
             swing_dur = self._swing_steps * self.step_dt
             effective = rising & (swing_dur >= self.min_effective_swing_s - 1e-9)
+            effective_out = effective
             self.per_foot_effective_landings += effective.astype(np.int64)
             if rising.any():
                 env_ids, foot_ids = np.nonzero(rising)
@@ -374,6 +378,7 @@ class _ActiveLandingCounter:
                         )
                     self.first_sustained_swing_foot[env_i] = foot_i
         self._prev_contact = contact
+        return effective_out
 
     def episode_metrics(self, idx: int) -> dict[str, Any]:
         landings = int(self.landings[idx])
@@ -699,6 +704,10 @@ class TurnInPlaceDiagnosticObserver:
         self._steady_signed_yaw_err_sum = np.zeros(self.num_envs, dtype=np.float64)
         self._steady_abs_yaw_err_sum = np.zeros(self.num_envs, dtype=np.float64)
         self._steady_yaw_rate_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._steady_roll_pitch_sq_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._steady_effective_landings = np.zeros(self.num_envs, dtype=np.int64)
+        self._prev_steady_landing_yaw = np.full(self.num_envs, np.nan, dtype=np.float64)
+        self._steady_step_yaw_deltas: list[list[float]] = [[] for _ in range(self.num_envs)]
         self._steady_samples = np.zeros(self.num_envs, dtype=np.int64)
         self._fell = np.zeros(self.num_envs, dtype=bool)
         self._terminated_bad = np.zeros(self.num_envs, dtype=bool)
@@ -727,7 +736,9 @@ class TurnInPlaceDiagnosticObserver:
         heading = heading_angle(physical["base_quaternion"]).astype(np.float64)
         vel_xy = np.asarray(physical["base_linear_velocity_body"], dtype=np.float64)[:, :2]
         speed = np.linalg.norm(vel_xy, axis=1)
-        yaw_rate = np.asarray(physical["base_angular_velocity_body"], dtype=np.float64)[:, 2]
+        ang_vel = np.asarray(physical["base_angular_velocity_body"], dtype=np.float64)
+        yaw_rate = ang_vel[:, 2]
+        rp_sq = ang_vel[:, 0] ** 2 + ang_vel[:, 1] ** 2
         step_fell = _episode_fell_step(terminated, reason)
         step_bad = _episode_failed_step(terminated, truncated, reason)
 
@@ -749,7 +760,7 @@ class TurnInPlaceDiagnosticObserver:
             self._prev_heading = heading.copy()
             return
 
-        self._landings.update(physical, active, count_now=True)
+        effective = self._landings.update(physical, active, count_now=True)
         entering = active & (~self._turn_entered)
         if entering.any():
             origin = self._prev_pos_xy if self._prev_pos_xy is not None else pos_xy
@@ -778,7 +789,21 @@ class TurnInPlaceDiagnosticObserver:
             self._steady_signed_yaw_err_sum[in_turn] += yaw_diff[in_turn]
             self._steady_abs_yaw_err_sum[in_turn] += np.abs(yaw_diff)[in_turn]
             self._steady_yaw_rate_sum[in_turn] += yaw_rate[in_turn]
+            self._steady_roll_pitch_sq_sum[in_turn] += rp_sq[in_turn]
             self._steady_samples[in_turn] += 1
+            if effective is not None:
+                n_eff = effective.sum(axis=1)
+                landed = in_turn & (n_eff > 0)
+                if landed.any():
+                    for env_i in np.nonzero(landed)[0].tolist():
+                        k = int(n_eff[env_i])
+                        self._steady_effective_landings[env_i] += k
+                        cur_yaw = float(self._net_yaw_rad[env_i])
+                        prev_yaw = self._prev_steady_landing_yaw[env_i]
+                        if np.isfinite(prev_yaw):
+                            delta_per_step = (cur_yaw - float(prev_yaw)) / k
+                            self._steady_step_yaw_deltas[env_i].extend([delta_per_step] * k)
+                        self._prev_steady_landing_yaw[env_i] = cur_yaw
 
     def finalize(self) -> dict[str, Any]:
         episodes: list[dict[str, Any]] = []
@@ -787,6 +812,10 @@ class TurnInPlaceDiagnosticObserver:
         steady_signed: list[float | None] = []
         steady_abs: list[float | None] = []
         steady_rate: list[float | None] = []
+        steady_rp_sqs: list[float | None] = []
+        steady_eff_rates: list[float | None] = []
+        steady_yaw_per_steps_rad: list[float | None] = []
+        steady_yaw_per_steps_deg: list[float | None] = []
         yaw_ratios: list[float | None] = []
         drifts: list[float | None] = []
         net_yaw_degs: list[float | None] = []
@@ -810,6 +839,15 @@ class TurnInPlaceDiagnosticObserver:
             s_st = float(self._steady_signed_yaw_err_sum[idx] / n_steady) if n_steady > 0 else None
             a_st = float(self._steady_abs_yaw_err_sum[idx] / n_steady) if n_steady > 0 else None
             r_st = float(self._steady_yaw_rate_sum[idx] / n_steady) if n_steady > 0 else None
+            rp_sq_st = float(self._steady_roll_pitch_sq_sum[idx] / n_steady) if n_steady > 0 else None
+            eff_rate = (
+                float(self._steady_effective_landings[idx] / (n_steady * self.step_dt))
+                if n_steady > 0
+                else None
+            )
+            step_deltas = self._steady_step_yaw_deltas[idx]
+            yps_rad = float(np.mean(step_deltas)) if step_deltas else None
+            yps_deg = float(np.rad2deg(yps_rad)) if yps_rad is not None else None
             ratio = (
                 float(r_st / self.target_yaw_rate)
                 if r_st is not None and abs(self.target_yaw_rate) > 1e-6
@@ -823,6 +861,10 @@ class TurnInPlaceDiagnosticObserver:
             steady_signed.append(s_st)
             steady_abs.append(a_st)
             steady_rate.append(r_st)
+            steady_rp_sqs.append(rp_sq_st)
+            steady_eff_rates.append(eff_rate)
+            steady_yaw_per_steps_rad.append(yps_rad)
+            steady_yaw_per_steps_deg.append(yps_deg)
             yaw_ratios.append(ratio)
             drifts.append(drift)
             net_yaw_degs.append(net_deg)
@@ -850,6 +892,10 @@ class TurnInPlaceDiagnosticObserver:
                     "steady_state_signed_yaw_error_rad_s": s_st,
                     "steady_state_abs_yaw_error_rad_s": a_st,
                     "steady_state_yaw_rate_rad_s": r_st,
+                    "steady_roll_pitch_ang_vel_sq_rad2_s2": rp_sq_st,
+                    "steady_effective_landings_per_s": eff_rate,
+                    "steady_yaw_per_step_rad": yps_rad,
+                    "steady_yaw_per_step_deg": yps_deg,
                     "yaw_tracking_ratio": ratio,
                     "net_yaw_deg": net_deg,
                     "max_translation_drift_m": drift,
@@ -875,6 +921,10 @@ class TurnInPlaceDiagnosticObserver:
                 "steady_state_signed_yaw_error_rad_s": _finite_stats(steady_signed),
                 "steady_state_abs_yaw_error_rad_s": _finite_stats(steady_abs),
                 "steady_state_yaw_rate_rad_s": _finite_stats(steady_rate),
+                "steady_roll_pitch_ang_vel_sq_rad2_s2": _finite_stats(steady_rp_sqs),
+                "steady_effective_landings_per_s": _finite_stats(steady_eff_rates),
+                "steady_yaw_per_step_rad": _finite_stats(steady_yaw_per_steps_rad),
+                "steady_yaw_per_step_deg": _finite_stats(steady_yaw_per_steps_deg),
                 "yaw_tracking_ratio": _finite_stats(yaw_ratios),
                 "net_yaw_deg": _finite_stats(net_yaw_degs),
                 "max_translation_drift_m": _finite_stats(drifts),
@@ -933,6 +983,10 @@ class CurveTurnDiagnosticObserver:
         self._steady_yaw_rate_sum = np.zeros(self.num_envs, dtype=np.float64)
         self._steady_signed_yaw_err_sum = np.zeros(self.num_envs, dtype=np.float64)
         self._steady_abs_yaw_err_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._steady_roll_pitch_sq_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self._steady_effective_landings = np.zeros(self.num_envs, dtype=np.int64)
+        self._prev_steady_landing_yaw = np.full(self.num_envs, np.nan, dtype=np.float64)
+        self._steady_step_yaw_deltas: list[list[float]] = [[] for _ in range(self.num_envs)]
         self._steady_samples = np.zeros(self.num_envs, dtype=np.int64)
         self._samples = np.zeros(self.num_envs, dtype=np.int64)
         self._pre_turn_fell = np.zeros(self.num_envs, dtype=bool)
@@ -982,7 +1036,9 @@ class CurveTurnDiagnosticObserver:
             return
         vel_xy = np.asarray(physical["base_linear_velocity_body"], dtype=np.float64)[:, :2]
         speed = np.linalg.norm(vel_xy, axis=1)
-        yaw_rate = np.asarray(physical["base_angular_velocity_body"], dtype=np.float64)[:, 2]
+        ang_vel = np.asarray(physical["base_angular_velocity_body"], dtype=np.float64)
+        yaw_rate = ang_vel[:, 2]
+        rp_sq = ang_vel[:, 0] ** 2 + ang_vel[:, 1] ** 2
         heading = heading_angle(physical["base_quaternion"]).astype(np.float64)
         step_fell = _episode_fell_step(terminated, reason)
         step_bad = _episode_failed_step(terminated, truncated, reason)
@@ -1016,7 +1072,7 @@ class CurveTurnDiagnosticObserver:
             self._prev_heading = heading.copy()
             return
 
-        self._landings.update(physical, active, count_now=True)
+        effective = self._landings.update(physical, active, count_now=True)
         entering = active & (~self._turn_entered)
         if entering.any():
             self._turn_entered[entering] = True
@@ -1049,7 +1105,21 @@ class CurveTurnDiagnosticObserver:
             self._steady_yaw_rate_sum[in_turn] += yaw_rate[in_turn]
             self._steady_signed_yaw_err_sum[in_turn] += yaw_diff[in_turn]
             self._steady_abs_yaw_err_sum[in_turn] += np.abs(yaw_diff)[in_turn]
+            self._steady_roll_pitch_sq_sum[in_turn] += rp_sq[in_turn]
             self._steady_samples[in_turn] += 1
+            if effective is not None:
+                n_eff = effective.sum(axis=1)
+                landed = in_turn & (n_eff > 0)
+                if landed.any():
+                    for env_i in np.nonzero(landed)[0].tolist():
+                        k = int(n_eff[env_i])
+                        self._steady_effective_landings[env_i] += k
+                        cur_yaw = float(self._net_yaw_rad[env_i])
+                        prev_yaw = self._prev_steady_landing_yaw[env_i]
+                        if np.isfinite(prev_yaw):
+                            delta_per_step = (cur_yaw - float(prev_yaw)) / k
+                            self._steady_step_yaw_deltas[env_i].extend([delta_per_step] * k)
+                        self._prev_steady_landing_yaw[env_i] = cur_yaw
 
     def finalize(self) -> dict[str, Any]:
         episodes: list[dict[str, Any]] = []
@@ -1064,6 +1134,10 @@ class CurveTurnDiagnosticObserver:
         steady_yaw_rates: list[float | None] = []
         steady_signed_yaws: list[float | None] = []
         steady_abs_yaws: list[float | None] = []
+        steady_rp_sqs: list[float | None] = []
+        steady_eff_rates: list[float | None] = []
+        steady_yaw_per_steps_rad: list[float | None] = []
+        steady_yaw_per_steps_deg: list[float | None] = []
         net_yaw_degs: list[float | None] = []
         active_landings: list[float] = []
         failed_list: list[bool] = []
@@ -1081,6 +1155,15 @@ class CurveTurnDiagnosticObserver:
             st_w = float(self._steady_yaw_rate_sum[idx] / n_st) if n_st > 0 else None
             st_sw = float(self._steady_signed_yaw_err_sum[idx] / n_st) if n_st > 0 else None
             st_aw = float(self._steady_abs_yaw_err_sum[idx] / n_st) if n_st > 0 else None
+            rp_sq_st = float(self._steady_roll_pitch_sq_sum[idx] / n_st) if n_st > 0 else None
+            eff_rate = (
+                float(self._steady_effective_landings[idx] / (n_st * self.step_dt))
+                if n_st > 0
+                else None
+            )
+            step_deltas = self._steady_step_yaw_deltas[idx]
+            yps_rad = float(np.mean(step_deltas)) if step_deltas else None
+            yps_deg = float(np.rad2deg(yps_rad)) if yps_rad is not None else None
             net_deg = float(np.rad2deg(self._net_yaw_rad[idx])) if n_in > 0 else None
             foot_stats = self._landings.episode_metrics(idx)
             landings = foot_stats["active_landings"]
@@ -1099,6 +1182,10 @@ class CurveTurnDiagnosticObserver:
             steady_yaw_rates.append(st_w)
             steady_signed_yaws.append(st_sw)
             steady_abs_yaws.append(st_aw)
+            steady_rp_sqs.append(rp_sq_st)
+            steady_eff_rates.append(eff_rate)
+            steady_yaw_per_steps_rad.append(yps_rad)
+            steady_yaw_per_steps_deg.append(yps_deg)
             net_yaw_degs.append(net_deg)
             active_landings.append(float(landings))
             failed_list.append(failed)
@@ -1125,6 +1212,10 @@ class CurveTurnDiagnosticObserver:
                     "steady_state_yaw_rate_rad_s": st_w,
                     "steady_state_signed_yaw_error_rad_s": st_sw,
                     "steady_state_abs_yaw_error_rad_s": st_aw,
+                    "steady_roll_pitch_ang_vel_sq_rad2_s2": rp_sq_st,
+                    "steady_effective_landings_per_s": eff_rate,
+                    "steady_yaw_per_step_rad": yps_rad,
+                    "steady_yaw_per_step_deg": yps_deg,
                     "net_yaw_deg": net_deg,
                 }
             )
@@ -1154,6 +1245,10 @@ class CurveTurnDiagnosticObserver:
                 "steady_state_yaw_rate_rad_s": _finite_stats(steady_yaw_rates),
                 "steady_state_signed_yaw_error_rad_s": _finite_stats(steady_signed_yaws),
                 "steady_state_abs_yaw_error_rad_s": _finite_stats(steady_abs_yaws),
+                "steady_roll_pitch_ang_vel_sq_rad2_s2": _finite_stats(steady_rp_sqs),
+                "steady_effective_landings_per_s": _finite_stats(steady_eff_rates),
+                "steady_yaw_per_step_rad": _finite_stats(steady_yaw_per_steps_rad),
+                "steady_yaw_per_step_deg": _finite_stats(steady_yaw_per_steps_deg),
                 "net_yaw_deg": _finite_stats(net_yaw_degs),
             },
             "episodes": episodes,

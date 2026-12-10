@@ -566,3 +566,53 @@ def test_diagnostics_per_foot_landings_swing_duration_and_double_support():
     assert summary["min_foot_effective_landings"]["mean"] == pytest.approx(0.5)
     assert summary["left_foot_effective_landings"]["mean"] == pytest.approx(0.5)
     assert summary["right_foot_effective_landings"]["mean"] == pytest.approx(0.5)
+
+
+def test_turn_diagnostics_steady_cadence_yaw_per_step_and_roll_pitch():
+    """Verify steady-window effective landings/s, signed yaw/step, and wx^2+wy^2."""
+
+    class _CadenceEnv(_ScriptedDiagnosticEnv):
+        def step(self, action):
+            step_idx = self._step
+            out = super().step(action)
+            force = np.zeros((self.num_envs, 2, 3), dtype=np.float32)
+            force[:, :, 2] = 200.0
+            # Steady starts at step 10 (t=0.20s).
+            # Create effective swings (5 steps = 0.10s >= 0.06s) landing at steps 15, 25, 35, 45
+            # -> 4 landings in 40 steady steps (0.80s) -> 5.0 landings/s.
+            # Interval between consecutive landings = 10 steps = 0.20s; at wz=0.6 rad/s -> +0.12 rad/step.
+            for land_step, foot_i in ((15, 0), (25, 1), (35, 0), (45, 1)):
+                if land_step - 5 <= step_idx < land_step:
+                    force[:, foot_i, 2] = 0.0
+            out.info["transition_state"]["foot_force"] = force
+            ang = out.info["transition_state"]["base_angular_velocity_body"]
+            ang[:, 0] = 0.2
+            ang[:, 1] = -0.3
+            return out
+
+    def step_fn(step, _cmd):
+        pos_xy = np.zeros((2, 2), dtype=np.float32)
+        vel_xy = np.zeros((2, 2), dtype=np.float32)
+        wz = np.array([0.6 if step >= 5 else 0.0, -0.6 if step >= 5 else 0.0], dtype=np.float32)
+        yaw = wz * max(0, step - 4) * 0.02
+        return pos_xy, yaw, vel_xy, wz, np.zeros(2, bool), np.zeros(2, bool), np.zeros(2, int)
+
+    env = _CadenceEnv(num_envs=2, step_dt=0.02, init_pos_xy=np.zeros((2, 2)), step_fn=step_fn)
+    spec = DiagnosticScenarioSpec(
+        "yaw_cadence_test",
+        "turn_in_place",
+        (0.0, 0.0, 0.6),
+        steps=50,
+        sequence=((0.0, (0.0, 0.0, 0.0)), (0.10, (0.0, 0.0, 0.6))),
+        steady_start_s=0.10,
+    )
+    result = run_diagnostic_scenario(env, lambda obs: np.zeros((2, 1)), spec, seed=1)
+    eps = result["episodes"]
+    # Steady window: steps 10..49 -> 40 steps = 0.80s, 4 effective landings -> 5.0 landings/s.
+    assert eps[0]["steady_effective_landings_per_s"] == pytest.approx(5.0, abs=1e-6)
+    assert eps[0]["steady_yaw_per_step_rad"] == pytest.approx(0.12, abs=1e-5)
+    assert eps[0]["steady_yaw_per_step_deg"] == pytest.approx(np.rad2deg(0.12), abs=1e-4)
+    assert eps[0]["steady_roll_pitch_ang_vel_sq_rad2_s2"] == pytest.approx(0.2**2 + 0.3**2, abs=1e-6)
+    assert eps[1]["steady_yaw_per_step_rad"] == pytest.approx(-0.12, abs=1e-5)
+    assert result["summary"]["steady_effective_landings_per_s"]["mean"] == pytest.approx(5.0, abs=1e-6)
+    assert result["summary"]["steady_roll_pitch_ang_vel_sq_rad2_s2"]["mean"] == pytest.approx(0.13, abs=1e-6)

@@ -134,6 +134,7 @@ class VelocityRewardCfg:
     bound_gait_trot_penalty: float = 0.5
     lin_vel_std: float = math.sqrt(0.25)
     ang_vel_std: float = math.sqrt(0.5)
+    yaw_vel_std: float | None = None
     upright_std: float = math.sqrt(0.2)
     command_threshold: float = 0.05
     foot_clearance_target_height: float = 0.1
@@ -199,6 +200,10 @@ class VelocityRewardCfg:
             raise ValueError("gait_swing_contact_penalty must be finite and non-negative")
         if not math.isfinite(self.gait_swing_contact_grace) or not (0.0 <= self.gait_swing_contact_grace <= 1.0):
             raise ValueError("gait_swing_contact_grace must be finite and in [0, 1]")
+        if self.yaw_vel_std is not None and (
+            not math.isfinite(self.yaw_vel_std) or self.yaw_vel_std <= 0.0
+        ):
+            raise ValueError("yaw_vel_std must be None or a finite positive value")
 
 
 @dataclass

@@ -341,6 +341,7 @@ class WarpVelocityEnv:
         self._training_low_speed_max: torch.Tensor | None = None
         self._training_stepping_gate_sums: torch.Tensor | None = None
         self._training_low_speed_straight: torch.Tensor | None = None
+        self._training_pure_turn_tracking: torch.Tensor | None = None
         self._gait_clock: BipedalGaitClock | None = (
             BipedalGaitClock(
                 self.cfg_obj.gait_clock,
@@ -1064,6 +1065,8 @@ class WarpVelocityEnv:
                 training_stats["stepping_gate_sums"] = self._training_stepping_gate_sums
             if self._training_low_speed_straight is not None:
                 training_stats["command_low_speed_straight"] = self._training_low_speed_straight
+            if self._training_pure_turn_tracking is not None:
+                training_stats["pure_turn_tracking_sums"] = self._training_pure_turn_tracking
             info["training_stats"] = training_stats
         if transition_obs is not None:
             info["transition_observation"] = transition_obs
@@ -2110,12 +2113,28 @@ class WarpVelocityEnv:
                     stepping_gate=stepping_gate,
                 )
         linear_tracking = torch.exp(-linear_error / max(float(reward_cfg.lin_vel_std)**2,1.e-6))
-        yaw_tracking = torch.exp(-angular_error / max(float(reward_cfg.ang_vel_std)**2,1.e-6))
+        ang_std2 = max(float(reward_cfg.ang_vel_std) ** 2, 1.0e-6)
+        if reward_cfg.yaw_vel_std is None:
+            yaw_tracking = torch.exp(-angular_error / ang_std2)
+        else:
+            yaw_std2 = max(float(reward_cfg.yaw_vel_std) ** 2, 1.0e-6)
+            roll_pitch_error = angular_body[:, :2].square().sum(dim=1)
+            yaw_error = (self._command[:, 2] - angular_body[:, 2]).square()
+            yaw_tracking = torch.exp(-(roll_pitch_error / ang_std2 + yaw_error / yaw_std2))
         if stepping_gate is not None:
             linear_tracking = linear_tracking * stepping_gate
             yaw_tracking = yaw_tracking * stepping_gate
         terms[:,0] = self._reward_weights[0] * linear_tracking
         terms[:,1] = self._reward_weights[1] * yaw_tracking
+        self._training_pure_turn_tracking = None
+        if getattr(self, "collect_training_stats", False):
+            from .ops.training_log import pure_turn_tracking_statistics
+            self._training_pure_turn_tracking = pure_turn_tracking_statistics(
+                torch,
+                command=self._command,
+                angular_velocity_body=angular_body,
+                track_angular_reward=terms[:, 1],
+            )
         terms[:, 2] = self._reward_weights[2] * torch.exp(
             -upright_error / max(float(reward_cfg.upright_std) ** 2, 1.0e-6)
         )

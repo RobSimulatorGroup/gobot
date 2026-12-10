@@ -158,6 +158,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         self._last_low_speed_kernel: np.ndarray | None = None
         self._last_stepping_gate_sums: np.ndarray | None = None
         self._last_low_speed_straight: np.ndarray | None = None
+        self._last_pure_turn_tracking: np.ndarray | None = None
         self._advance_task_time = False
         self._gait_clock: NumpyBipedalGaitClock | None = (
             NumpyBipedalGaitClock(
@@ -582,6 +583,8 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 training_stats["stepping_gate_sums"] = self._last_stepping_gate_sums
             if self._last_low_speed_straight is not None:
                 training_stats["command_low_speed_straight"] = self._last_low_speed_straight
+            if self._last_pure_turn_tracking is not None:
+                training_stats["pure_turn_tracking_sums"] = self._last_pure_turn_tracking
         self._mark_profile(profile_marks, "reward")
         log_values: dict[str, float] = {}
         if self.collect_step_extras:
@@ -1492,12 +1495,29 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                     max_command=reward_cfg.stepping_gate_max_command,
                     stepping_gate=stepping_gate,
                 )
-        linear_tracking,yaw_tracking = np.exp(-lin_error/lin_vel_std2),np.exp(-ang_error/ang_vel_std2)
+        linear_tracking = np.exp(-lin_error / lin_vel_std2)
+        if reward_cfg.yaw_vel_std is None:
+            yaw_tracking = np.exp(-ang_error / ang_vel_std2)
+        else:
+            yaw_vel_std2 = max(float(reward_cfg.yaw_vel_std) ** 2, 1.0e-6)
+            roll_pitch_error = np.sum(np.square(ang_vel[:, :2]), axis=1)
+            yaw_error = np.square(command[:, 2] - ang_vel[:, 2])
+            yaw_tracking = np.exp(-(roll_pitch_error / ang_vel_std2 + yaw_error / yaw_vel_std2))
         if stepping_gate is not None:
             linear_tracking = linear_tracking * stepping_gate
             yaw_tracking = yaw_tracking * stepping_gate
         self._set_reward_term(terms, "track_linear_velocity", weights[0] * linear_tracking)
-        self._set_reward_term(terms, "track_angular_velocity", weights[1] * yaw_tracking)
+        track_ang_reward = weights[1] * yaw_tracking
+        self._set_reward_term(terms, "track_angular_velocity", track_ang_reward)
+        self._last_pure_turn_tracking = None
+        if getattr(self, "collect_training_stats", False):
+            from .ops.training_log import pure_turn_tracking_statistics
+            self._last_pure_turn_tracking = pure_turn_tracking_statistics(
+                np,
+                command=command,
+                angular_velocity_body=ang_vel,
+                track_angular_reward=track_ang_reward,
+            )
         self._set_reward_term(terms, "upright", weights[2] * np.exp(-upright_error / upright_std2))
         self._set_reward_term(terms, "pose", weights[3] * np.exp(-pose_error))
         self._set_reward_term(terms, "body_ang_vel", weights[4] * np.sum(np.square(body_ang_vel[:, :2]), axis=1))
