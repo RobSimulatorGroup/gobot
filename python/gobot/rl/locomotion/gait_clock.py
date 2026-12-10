@@ -32,6 +32,9 @@ class BipedalGaitClockCfg:
     enabled: bool = False
     period: float = 0.90
     fast_period: float | None = 0.80
+    turn_period: float | None = None
+    turn_fast_period: float | None = None
+    turn_yaw_range: tuple[float, float] = (0.05, 0.25)
     period_magnitude_range: tuple[float, float] = (1.0, 2.4)
     fast_weight: float = 1.0
     swing_ratio: float = 0.30
@@ -54,6 +57,10 @@ class BipedalGaitClockCfg:
             float(self.period_magnitude_range[0]),
             float(self.period_magnitude_range[1]),
         )
+        self.turn_yaw_range = (
+            float(self.turn_yaw_range[0]),
+            float(self.turn_yaw_range[1]),
+        )
         self.reference = (
             float(self.reference[0]),
             float(self.reference[1]),
@@ -65,6 +72,17 @@ class BipedalGaitClockCfg:
             not math.isfinite(self.fast_period) or self.fast_period <= 0.0
         ):
             raise ValueError("bipedal gait clock fast_period must be None or positive")
+        if self.turn_period is not None and (
+            not math.isfinite(self.turn_period) or self.turn_period <= 0.0
+        ):
+            raise ValueError("bipedal gait clock turn_period must be None or positive")
+        if self.turn_fast_period is not None and (
+            not math.isfinite(self.turn_fast_period) or self.turn_fast_period <= 0.0
+        ):
+            raise ValueError("bipedal gait clock turn_fast_period must be None or positive")
+        low_y, high_y = self.turn_yaw_range
+        if not (math.isfinite(low_y) and math.isfinite(high_y)) or high_y <= low_y or low_y < 0.0:
+            raise ValueError("turn_yaw_range must satisfy 0 <= low < high")
         low_m, high_m = self.period_magnitude_range
         if not (math.isfinite(low_m) and math.isfinite(high_m)) or high_m <= low_m or low_m < 0.0:
             raise ValueError("period_magnitude_range must satisfy 0 <= low < high")
@@ -97,12 +115,18 @@ class BipedalGaitClockCfg:
                 f"default_start_foot must be 'left' or 'right', got {self.default_start_foot!r}"
             )
 
+    @property
+    def has_turn_cadence(self) -> bool:
+        return self.turn_period is not None or self.turn_fast_period is not None
+
     @classmethod
     def from_mapping(cls, data: dict[str, Any]) -> "BipedalGaitClockCfg":
         """Reconstruct a validated config from a serialized manifest dictionary."""
         kwargs = dict(data)
         if "period_magnitude_range" in kwargs and kwargs["period_magnitude_range"] is not None:
             kwargs["period_magnitude_range"] = tuple(float(v) for v in kwargs["period_magnitude_range"])
+        if "turn_yaw_range" in kwargs and kwargs["turn_yaw_range"] is not None:
+            kwargs["turn_yaw_range"] = tuple(float(v) for v in kwargs["turn_yaw_range"])
         if "reference" in kwargs and kwargs["reference"] is not None:
             kwargs["reference"] = tuple(float(v) for v in kwargs["reference"])
         return cls(**kwargs)
@@ -112,6 +136,12 @@ class BipedalGaitClockCfg:
         payload = asdict(self)
         payload["period_magnitude_range"] = list(self.period_magnitude_range)
         payload["reference"] = list(self.reference)
+        if self.has_turn_cadence:
+            payload["turn_yaw_range"] = list(self.turn_yaw_range)
+        else:
+            payload.pop("turn_period", None)
+            payload.pop("turn_fast_period", None)
+            payload.pop("turn_yaw_range", None)
         return payload
 
 
@@ -153,6 +183,7 @@ class NumpyBipedalGaitClock:
         self.phase = np.zeros(self.num_envs, dtype=np.float32)
         self.weight = np.zeros(self.num_envs, dtype=np.float32)
         self.speed = np.zeros(self.num_envs, dtype=np.float32)
+        self.turn_blend = np.zeros(self.num_envs, dtype=np.float32)
         self.frequency = np.full(self.num_envs, np.float32(1.0 / cfg.period), dtype=np.float32)
         self.active = np.zeros(self.num_envs, dtype=bool)
         self.hold = np.zeros(self.num_envs, dtype=np.int64)
@@ -169,6 +200,7 @@ class NumpyBipedalGaitClock:
         self.phase[idx] = np.float32(0.0)
         self.weight[idx] = np.float32(0.0)
         self.speed[idx] = np.float32(0.0)
+        self.turn_blend[idx] = np.float32(0.0)
         self.frequency[idx] = np.float32(1.0 / self.cfg.period)
         self.active[idx] = False
         self.hold[idx] = 0
@@ -182,6 +214,7 @@ class NumpyBipedalGaitClock:
             "phase": self.phase.copy(),
             "weight": self.weight.copy(),
             "speed": self.speed.copy(),
+            "turn_blend": self.turn_blend.copy(),
             "frequency": self.frequency.copy(),
             "active": self.active.copy(),
             "hold": self.hold.copy(),
@@ -196,6 +229,8 @@ class NumpyBipedalGaitClock:
         self.phase[...] = snap["phase"]
         self.weight[...] = snap["weight"]
         self.speed[...] = snap["speed"]
+        if "turn_blend" in snap:
+            self.turn_blend[...] = snap["turn_blend"]
         self.frequency[...] = snap["frequency"]
         self.active[...] = snap["active"]
         self.hold[...] = snap["hold"]
@@ -225,13 +260,41 @@ class NumpyBipedalGaitClock:
             cfg.fast_swing_ratio - cfg.swing_ratio
         )
 
-    def _frequency(self, speed: np.ndarray) -> np.ndarray:
+    def _frequency(
+        self, speed: np.ndarray, turn_blend: np.ndarray | None = None
+    ) -> np.ndarray:
         cfg = self.cfg
         slow = np.float32(1.0 / cfg.period)
         if cfg.fast_period is None:
-            return np.full_like(speed, slow)
-        fast = np.float32(1.0 / cfg.fast_period)
-        return slow + speed * (fast - slow)
+            straight = np.full_like(speed, slow)
+        else:
+            fast = np.float32(1.0 / cfg.fast_period)
+            straight = slow + speed * (fast - slow)
+        if not cfg.has_turn_cadence or turn_blend is None:
+            return straight
+        turn_period = cfg.turn_period if cfg.turn_period is not None else cfg.period
+        turn_slow = np.float32(1.0 / turn_period)
+        if cfg.turn_fast_period is not None:
+            turn_fast = np.float32(1.0 / cfg.turn_fast_period)
+            turn = turn_slow + speed * (turn_fast - turn_slow)
+        elif cfg.turn_period is not None:
+            turn = np.full_like(speed, turn_slow)
+        else:
+            turn = straight
+        return straight + turn_blend * (turn - straight)
+
+    def target_turn_blend(self, command: np.ndarray) -> np.ndarray:
+        cfg = self.cfg
+        if not cfg.has_turn_cadence:
+            return np.zeros(command.shape[0], dtype=np.float32)
+        yaw_mag = np.abs(command[:, 2]).astype(np.float32)
+        low, high = cfg.turn_yaw_range
+        x = np.clip(
+            (yaw_mag - np.float32(low)) / np.float32(high - low),
+            np.float32(0.0),
+            np.float32(1.0),
+        )
+        return (x * x * (np.float32(3.0) - np.float32(2.0) * x)).astype(np.float32)
 
     def target_weight(self, command: np.ndarray) -> np.ndarray:
         cfg = self.cfg
@@ -251,7 +314,7 @@ class NumpyBipedalGaitClock:
 
     def target_speed(self, command: np.ndarray) -> np.ndarray:
         cfg = self.cfg
-        if cfg.fast_period is None:
+        if cfg.fast_period is None and cfg.turn_fast_period is None:
             return np.zeros(command.shape[0], dtype=np.float32)
         normalized = np.linalg.norm(command / self._reference[None, :], axis=1).astype(np.float32)
         low, high = cfg.period_magnitude_range
@@ -306,6 +369,7 @@ class NumpyBipedalGaitClock:
         raw_target = self.target_weight(cmd)
         target = raw_target.copy()
         target_speed = self.target_speed(cmd)
+        target_turn = self.target_turn_blend(cmd)
         moving = self._command_moving(cmd)
         was_active_with_weight = self.active & (self.weight > np.float32(0.0))
         starting = moving & (~self.active)
@@ -402,11 +466,22 @@ class NumpyBipedalGaitClock:
                 np.where(new_active, self.speed, np.float32(0.0)),
             ),
         ).astype(np.float32)
-        new_frequency = self._frequency(new_speed).astype(np.float32)
+        blended_turn = self.turn_blend + alpha * (target_turn - self.turn_blend)
+        new_turn_blend = np.where(
+            restart,
+            target_turn,
+            np.where(
+                moving,
+                blended_turn,
+                np.where(new_active, self.turn_blend, np.float32(0.0)),
+            ),
+        ).astype(np.float32)
+        new_frequency = self._frequency(new_speed, new_turn_blend).astype(np.float32)
 
         self.phase[sel] = new_phase[sel]
         self.weight[sel] = new_weight[sel]
         self.speed[sel] = new_speed[sel]
+        self.turn_blend[sel] = new_turn_blend[sel]
         self.frequency[sel] = new_frequency[sel]
         self.active[sel] = new_active[sel]
         self.hold[sel] = new_hold[sel]
@@ -464,6 +539,7 @@ class BipedalGaitClock:
         self.phase = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
         self.weight = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
         self.speed = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
+        self.turn_blend = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
         self.frequency = torch.full(
             (self.num_envs,), 1.0 / cfg.period, dtype=torch.float32, device=self.device
         )
@@ -488,6 +564,7 @@ class BipedalGaitClock:
         self.phase[idx] = 0.0
         self.weight[idx] = 0.0
         self.speed[idx] = 0.0
+        self.turn_blend[idx] = 0.0
         self.frequency[idx] = 1.0 / self.cfg.period
         self.active[idx] = False
         self.hold[idx] = 0
@@ -504,6 +581,7 @@ class BipedalGaitClock:
                 "phase": self.phase.clone(),
                 "weight": self.weight.clone(),
                 "speed": self.speed.clone(),
+                "turn_blend": self.turn_blend.clone(),
                 "frequency": self.frequency.clone(),
                 "active": self.active.clone(),
                 "hold": self.hold.clone(),
@@ -518,6 +596,8 @@ class BipedalGaitClock:
         self.phase.copy_(snap["phase"])
         self.weight.copy_(snap["weight"])
         self.speed.copy_(snap["speed"])
+        if "turn_blend" in snap:
+            self.turn_blend.copy_(snap["turn_blend"])
         self.frequency.copy_(snap["frequency"])
         self.active.copy_(snap["active"])
         self.hold.copy_(snap["hold"])
@@ -547,13 +627,35 @@ class BipedalGaitClock:
             return torch.full_like(speed, float(cfg.swing_ratio))
         return float(cfg.swing_ratio) + speed * float(cfg.fast_swing_ratio - cfg.swing_ratio)
 
-    def _frequency(self, speed: Any) -> Any:
+    def _frequency(self, speed: Any, turn_blend: Any = None) -> Any:
         torch = self._torch
         cfg = self.cfg
         slow = 1.0 / float(cfg.period)
         if cfg.fast_period is None:
-            return torch.full_like(speed, slow)
-        return slow + speed * (1.0 / float(cfg.fast_period) - slow)
+            straight = torch.full_like(speed, slow)
+        else:
+            straight = slow + speed * (1.0 / float(cfg.fast_period) - slow)
+        if not cfg.has_turn_cadence or turn_blend is None:
+            return straight
+        turn_period = cfg.turn_period if cfg.turn_period is not None else cfg.period
+        turn_slow = 1.0 / float(turn_period)
+        if cfg.turn_fast_period is not None:
+            turn = turn_slow + speed * (1.0 / float(cfg.turn_fast_period) - turn_slow)
+        elif cfg.turn_period is not None:
+            turn = torch.full_like(speed, turn_slow)
+        else:
+            turn = straight
+        return straight + turn_blend * (turn - straight)
+
+    def target_turn_blend(self, command: Any) -> Any:
+        torch = self._torch
+        cfg = self.cfg
+        if not cfg.has_turn_cadence:
+            return torch.zeros(command.shape[0], dtype=torch.float32, device=self.device)
+        yaw_mag = command[:, 2].abs()
+        low, high = cfg.turn_yaw_range
+        x = torch.clamp((yaw_mag - float(low)) / float(high - low), 0.0, 1.0)
+        return x * x * (3.0 - 2.0 * x)
 
     def target_weight(self, command: Any) -> Any:
         torch = self._torch
@@ -571,7 +673,7 @@ class BipedalGaitClock:
     def target_speed(self, command: Any) -> Any:
         torch = self._torch
         cfg = self.cfg
-        if cfg.fast_period is None:
+        if cfg.fast_period is None and cfg.turn_fast_period is None:
             return torch.zeros(command.shape[0], dtype=torch.float32, device=self.device)
         normalized = torch.linalg.vector_norm(command / self._reference.unsqueeze(0), dim=1)
         low, high = cfg.period_magnitude_range
@@ -620,6 +722,7 @@ class BipedalGaitClock:
         raw_target = self.target_weight(cmd)
         target = raw_target
         target_speed = self.target_speed(cmd)
+        target_turn = self.target_turn_blend(cmd)
         moving = self._command_moving(cmd)
         was_active_with_weight = self.active & (self.weight > 0.0)
         starting = moving & (~self.active)
@@ -721,12 +824,23 @@ class BipedalGaitClock:
                 torch.where(new_active, self.speed, torch.zeros_like(self.speed)),
             ),
         )
-        new_frequency = self._frequency(new_speed)
+        blended_turn = self.turn_blend + alpha * (target_turn - self.turn_blend)
+        new_turn_blend = torch.where(
+            restart,
+            target_turn,
+            torch.where(
+                moving,
+                blended_turn,
+                torch.where(new_active, self.turn_blend, torch.zeros_like(self.turn_blend)),
+            ),
+        )
+        new_frequency = self._frequency(new_speed, new_turn_blend)
 
         if sel is None:
             self.phase.copy_(new_phase)
             self.weight.copy_(new_weight)
             self.speed.copy_(new_speed)
+            self.turn_blend.copy_(new_turn_blend)
             self.frequency.copy_(new_frequency)
             self.active.copy_(new_active)
             self.hold.copy_(new_hold)
@@ -739,6 +853,7 @@ class BipedalGaitClock:
             self.phase.copy_(torch.where(sel, new_phase, self.phase))
             self.weight.copy_(torch.where(sel, new_weight, self.weight))
             self.speed.copy_(torch.where(sel, new_speed, self.speed))
+            self.turn_blend.copy_(torch.where(sel, new_turn_blend, self.turn_blend))
             self.frequency.copy_(torch.where(sel, new_frequency, self.frequency))
             self.active.copy_(torch.where(sel, new_active, self.active))
             self.hold.copy_(torch.where(sel, new_hold, self.hold))
