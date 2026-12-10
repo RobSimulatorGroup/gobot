@@ -104,6 +104,12 @@ def _canonical_task_identity(cfg):
     gait_clock = task_identity.get('gait_clock')
     if isinstance(gait_clock, dict) and gait_clock.get('enabled') is False:
         task_identity.pop('gait_clock', None)
+    elif isinstance(gait_clock, dict) and (
+        gait_clock.get('turn_period') is None and gait_clock.get('turn_fast_period') is None
+    ):
+        gait_clock.pop('turn_period', None)
+        gait_clock.pop('turn_fast_period', None)
+        gait_clock.pop('turn_yaw_range', None)
     return task_identity
 
 

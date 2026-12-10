@@ -412,6 +412,134 @@ def test_onnx_export_and_diagnostics_observers_with_gait_clock(tmp_path):
     assert rt_summary["clock_non_resume_rate"] == pytest.approx(0.5)
 
 
+def test_turn_cadence_blending_parity_manifest_and_signature():
+    f2_cfg = BipedalGaitClockCfg(enabled=True, period=0.90, fast_period=0.80, randomize_start_foot=False)
+    g1_cfg = BipedalGaitClockCfg(enabled=True, period=0.65, fast_period=0.58, randomize_start_foot=False)
+    g3_cfg = BipedalGaitClockCfg(
+        enabled=True,
+        period=0.90,
+        fast_period=0.80,
+        turn_period=0.65,
+        turn_fast_period=0.58,
+        turn_yaw_range=(0.05, 0.25),
+        randomize_start_foot=False,
+    )
+
+    # Default turn cadence is omitted from manifest dicts for backward compatibility with F2/G1 checkpoints.
+    f2_manifest = f2_cfg.to_manifest_dict()
+    assert "turn_period" not in f2_manifest
+    assert "turn_fast_period" not in f2_manifest
+    assert "turn_yaw_range" not in f2_manifest
+    assert BipedalGaitClockCfg.from_mapping(f2_manifest) == f2_cfg
+
+    g3_manifest = g3_cfg.to_manifest_dict()
+    assert g3_manifest["turn_period"] == 0.65
+    assert g3_manifest["turn_fast_period"] == 0.58
+    assert g3_manifest["turn_yaw_range"] == [0.05, 0.25]
+    assert BipedalGaitClockCfg.from_mapping(g3_manifest) == g3_cfg
+
+    # Verify steady periods & swing ratios across straight, pure turn, curve, and intermediate yaw.
+    cmds = np.array(
+        [
+            [0.1, 0.0, 0.0],
+            [-0.2, 0.0, 0.0],
+            [-0.4, 0.0, 0.0],
+            [0.6, 0.0, 0.0],
+            [0.0, 0.0, 0.3],
+            [0.0, 0.0, -0.3],
+            [0.0, 0.0, 0.6],
+            [0.0, 0.0, -0.6],
+            [0.6, 0.0, 0.4],
+            [0.6, 0.0, -0.4],
+            [0.0, 0.0, 0.15],
+            [0.0, 0.0, -0.15],
+        ],
+        dtype=np.float32,
+    )
+    n = cmds.shape[0]
+    c_f2 = NumpyBipedalGaitClock(f2_cfg, num_envs=n, step_dt=0.02, seed=42)
+    c_g1 = NumpyBipedalGaitClock(g1_cfg, num_envs=n, step_dt=0.02, seed=42)
+    c_g3_np = NumpyBipedalGaitClock(g3_cfg, num_envs=n, step_dt=0.02, seed=42)
+    c_g3_th = BipedalGaitClock(g3_cfg, num_envs=n, step_dt=0.02, device="cpu", seed=42)
+
+    for c in (c_f2, c_g1, c_g3_np, c_g3_th):
+        c.advance(cmds, 0.0)
+    # Slow/mid/fast pure straight (indices 0..3) reproduce exact F2 period.
+    np.testing.assert_allclose(c_g3_np.frequency[:4], c_f2.frequency[:4], atol=1e-6)
+    # Pure +-0.3, +-0.6 turns and standard +-0.4 curves (indices 4..9) reproduce exact G1 period.
+    np.testing.assert_allclose(c_g3_np.frequency[4:10], c_g1.frequency[4:10], atol=1e-6)
+    # Intermediate |wz|=0.15 is strictly between F2 and G1 and mirror-symmetric.
+    assert c_f2.frequency[10] < c_g3_np.frequency[10] < c_g1.frequency[10]
+    assert c_g3_np.frequency[10] == pytest.approx(c_g3_np.frequency[11], abs=1e-6)
+    # Swing ratio is unchanged vs F2/G1 for every command.
+    np.testing.assert_allclose(
+        c_g3_np._swing_ratio(c_g3_np.speed), c_f2._swing_ratio(c_f2.speed), atol=1e-6
+    )
+    # NumPy vs Torch parity across straight -> curve -> run -> resume -> stop + snapshot/restore.
+    for step in range(40):
+        step_cmd = cmds.copy()
+        if step >= 15:
+            step_cmd[3] = [0.6, 0.0, 0.4]  # straight 0.6 -> curve transition
+        if step == 20:
+            snap_np = c_g3_np.snapshot()
+            snap_th = c_g3_th.snapshot()
+            c_g3_np.advance(np.zeros_like(step_cmd), 0.02)
+            c_g3_th.advance(np.zeros_like(step_cmd), 0.02)
+            c_g3_np.restore(snap_np)
+            c_g3_th.restore(snap_th)
+        prev_phase = c_g3_np.phase[3]
+        c_g3_np.advance(step_cmd, 0.02)
+        c_g3_th.advance(step_cmd, 0.02)
+        if step >= 15:
+            # Phase advances smoothly without jump on straight -> curve entry.
+            delta = (c_g3_np.phase[3] - prev_phase) % 1.0
+            assert 0.0 <= delta <= 0.05
+        np.testing.assert_allclose(c_g3_np.frequency, c_g3_th.frequency.numpy(), atol=1e-6)
+        np.testing.assert_allclose(c_g3_np.turn_blend, c_g3_th.turn_blend.numpy(), atol=1e-6)
+        np.testing.assert_allclose(c_g3_np.observation(), c_g3_th.observation().numpy(), atol=1e-6)
+    # Partial reset only clears requested env.
+    before_env1 = float(c_g3_np.turn_blend[4])
+    c_g3_np.reset(np.array([0, 4]))
+    c_g3_th.reset(torch.tensor([0, 4]))
+    assert before_env1 == pytest.approx(1.0)
+    assert c_g3_np.turn_blend[4] == 0.0 and c_g3_th.turn_blend[4].item() == 0.0
+    assert c_g3_np.turn_blend[5] == pytest.approx(1.0)
+
+    # Canonical task identity: legacy unchanged, F2 unchanged, G3 distinct.
+    legacy = task_config(Experiment(robot="g1", stage="flat"))
+    assert "gait_clock" not in _canonical_task_identity(legacy)
+    f2_task = _make_g1_flat_clock_cfg(external=False)
+    f2_canon = _canonical_task_identity(f2_task)
+    assert "turn_period" not in f2_canon["gait_clock"]
+    g3_task = _make_g1_flat_clock_cfg(external=False)
+    g3_task.gait_clock.turn_period = 0.65
+    g3_task.gait_clock.turn_fast_period = 0.58
+    g3_canon = _canonical_task_identity(g3_task)
+    assert g3_canon["gait_clock"]["turn_period"] == 0.65
+    assert g3_canon != f2_canon
+
+    # Manifest validate_policy enforces turn_period/turn_fast_period/turn_yaw_range mismatch.
+    env = make_velocity_env(_make_g1_flat_clock_cfg(external=True), backend="mujoco-cpu", num_envs=1, seed=7)
+    try:
+        g3_env_cfg = _make_g1_flat_clock_cfg(external=True)
+        g3_env_cfg.gait_clock.turn_period = 0.65
+        g3_env_cfg.gait_clock.turn_fast_period = 0.58
+        manifest = build_policy_manifest(
+            env, g3_env_cfg, {"actor": {"activation": "elu", "hidden_dims": (32, 32)}}, Path(g3_env_cfg.project_path)
+        )
+        restored = task_config(Experiment(robot="g1", stage="flat"), play=True)
+        apply_manifest_runtime_overrides(restored, manifest, play=True)
+        assert restored.gait_clock.turn_period == 0.65
+        assert restored.gait_clock.turn_fast_period == 0.58
+        assert restored.gait_clock.turn_yaw_range == (0.05, 0.25)
+        validate_policy(manifest, env, restored)
+        restored.gait_clock.turn_period = 0.70
+        with pytest.raises(ValueError, match="bipedal gait clock"):
+            validate_policy(manifest, env, restored)
+    finally:
+        env.close()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Warp/CPU parity check")
 def test_warp_and_cpu_gait_clock_frame_by_frame_parity_and_partial_reset():
     cfg_cpu = _make_g1_flat_clock_cfg(external=True, start_foot="left", history_length=1)
