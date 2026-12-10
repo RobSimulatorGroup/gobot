@@ -932,6 +932,7 @@ if(GOB_BUILD_MUJOCO)
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_diagnostics.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_command_transitions.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_gait_clock.py
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_symmetry.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_terrain_grid.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_training_log.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_training_terrain.py)

@@ -288,6 +288,10 @@ class _ActiveLandingCounter:
         self.active_steps = np.zeros(self.num_envs, dtype=np.int64)
         self.double_support_steps = np.zeros(self.num_envs, dtype=np.int64)
         self.first_lift_time_s = np.full(self.num_envs, np.nan, dtype=np.float64)
+        self.first_sustained_swing_time_s = np.full(self.num_envs, np.nan, dtype=np.float64)
+        self.first_sustained_swing_foot = np.full(self.num_envs, -1, dtype=np.int64)
+        self._swing_start_time_s: np.ndarray | None = None
+        self._effective_landing_feet: list[list[int]] | None = None
 
     def _ensure_feet(self, num_feet: int) -> None:
         if self.per_foot_landings is not None:
@@ -296,9 +300,11 @@ class _ActiveLandingCounter:
         self.per_foot_landings = np.zeros((self.num_envs, self._num_feet), dtype=np.int64)
         self.per_foot_effective_landings = np.zeros((self.num_envs, self._num_feet), dtype=np.int64)
         self._swing_steps = np.zeros((self.num_envs, self._num_feet), dtype=np.int64)
+        self._swing_start_time_s = np.full((self.num_envs, self._num_feet), np.nan, dtype=np.float64)
         self._completed_swings = [
             [[] for _ in range(self._num_feet)] for _ in range(self.num_envs)
         ]
+        self._effective_landing_feet = [[] for _ in range(self.num_envs)]
 
     def update(self, physical: dict[str, np.ndarray], active: np.ndarray, *, count_now: bool) -> None:
         foot_force = physical.get("foot_force")
@@ -312,6 +318,8 @@ class _ActiveLandingCounter:
         assert self.per_foot_effective_landings is not None
         assert self._swing_steps is not None
         assert self._completed_swings is not None
+        assert self._swing_start_time_s is not None
+        assert self._effective_landing_feet is not None
 
         if count_now:
             self.active_steps[active] += 1
@@ -334,10 +342,37 @@ class _ActiveLandingCounter:
                     steps = int(self._swing_steps[env_i, foot_i])
                     if steps > 0:
                         self._completed_swings[env_i][foot_i].append(float(steps * self.step_dt))
+                    if bool(effective[env_i, foot_i]):
+                        self._effective_landing_feet[env_i].append(int(foot_i))
 
         # Advance continuous swing step counters for active environments; reset on contact.
         in_air = (~contact) & active[:, None]
+        if count_now:
+            cur_rel_t = (self.active_steps - 1).astype(np.float64) * self.step_dt
+            new_air = in_air & (self._swing_steps == 0)
+            self._swing_start_time_s = np.where(
+                contact,
+                np.nan,
+                np.where(new_air, cur_rel_t[:, None], self._swing_start_time_s),
+            )
+        else:
+            self._swing_start_time_s = np.where(contact, np.nan, self._swing_start_time_s)
         self._swing_steps = np.where(contact, 0, self._swing_steps + in_air.astype(np.int64))
+        if count_now:
+            sustained = (self._swing_steps * self.step_dt >= self.min_effective_swing_s - 1e-9) & active[:, None]
+            need_first = np.isnan(self.first_sustained_swing_time_s) & sustained.any(axis=1)
+            if need_first.any():
+                for env_i in np.nonzero(need_first)[0].tolist():
+                    foot_i = int(np.argmax(sustained[env_i]))
+                    onset = self._swing_start_time_s[env_i, foot_i]
+                    if np.isfinite(onset):
+                        self.first_sustained_swing_time_s[env_i] = float(onset)
+                    else:
+                        self.first_sustained_swing_time_s[env_i] = max(
+                            0.0,
+                            float((self.active_steps[env_i] - self._swing_steps[env_i, foot_i]) * self.step_dt),
+                        )
+                    self.first_sustained_swing_foot[env_i] = foot_i
         self._prev_contact = contact
 
     def episode_metrics(self, idx: int) -> dict[str, Any]:
@@ -360,15 +395,39 @@ class _ActiveLandingCounter:
                 "mean_swing_duration_s": None,
                 "double_support_ratio": ds_ratio,
                 "first_lift_time_s": None,
+                "first_sustained_swing_time_s": None,
+                "first_sustained_swing_foot": None,
+                "landing_alternation_rate": None,
+                "effective_landing_sequence_head": [],
             }
         assert self.per_foot_effective_landings is not None
         assert self._completed_swings is not None
+        assert self._effective_landing_feet is not None
         pf = [int(v) for v in self.per_foot_landings[idx].tolist()]
         pfe = [int(v) for v in self.per_foot_effective_landings[idx].tolist()]
         swings = self._completed_swings[idx]
         all_swings = [d for foot_swings in swings for d in foot_swings]
         left_swings = swings[0] if self._num_feet >= 2 else []
         right_swings = swings[1] if self._num_feet >= 2 else []
+        seq = self._effective_landing_feet[idx]
+        alt_rate = (
+            float(sum(1 for a, b in zip(seq[:-1], seq[1:]) if a != b) / (len(seq) - 1))
+            if len(seq) >= 2
+            else None
+        )
+        foot_code = int(self.first_sustained_swing_foot[idx])
+        if foot_code == 0 and self._num_feet == 2:
+            first_sw_foot: str | int | None = "left"
+        elif foot_code == 1 and self._num_feet == 2:
+            first_sw_foot = "right"
+        elif foot_code >= 0:
+            first_sw_foot = foot_code
+        else:
+            first_sw_foot = None
+        seq_head = [
+            ("L" if f == 0 else "R") if self._num_feet == 2 else int(f)
+            for f in seq[:12]
+        ]
         return {
             "active_landings": landings,
             "per_foot_landings": pf,
@@ -386,6 +445,14 @@ class _ActiveLandingCounter:
             "first_lift_time_s": (
                 float(self.first_lift_time_s[idx]) if np.isfinite(self.first_lift_time_s[idx]) else None
             ),
+            "first_sustained_swing_time_s": (
+                float(self.first_sustained_swing_time_s[idx])
+                if np.isfinite(self.first_sustained_swing_time_s[idx])
+                else None
+            ),
+            "first_sustained_swing_foot": first_sw_foot,
+            "landing_alternation_rate": alt_rate,
+            "effective_landing_sequence_head": seq_head,
         }
 
     def summary_metrics(self) -> dict[str, Any]:
@@ -403,6 +470,10 @@ class _ActiveLandingCounter:
             "mean_swing_duration_s": _finite_stats([e["mean_swing_duration_s"] for e in eps]),
             "double_support_ratio": _finite_stats([e["double_support_ratio"] for e in eps]),
             "first_lift_time_s": _finite_stats([e["first_lift_time_s"] for e in eps]),
+            "first_sustained_swing_time_s": _finite_stats([e["first_sustained_swing_time_s"] for e in eps]),
+            "first_sustained_swing_left_count": sum(1 for e in eps if e["first_sustained_swing_foot"] == "left"),
+            "first_sustained_swing_right_count": sum(1 for e in eps if e["first_sustained_swing_foot"] == "right"),
+            "landing_alternation_rate": _finite_stats([e["landing_alternation_rate"] for e in eps]),
         }
 
 

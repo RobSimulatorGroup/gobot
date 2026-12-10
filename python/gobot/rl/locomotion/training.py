@@ -196,6 +196,10 @@ def _build_training_signature_data(exp, cfg, effective_agent_config, *, backend,
         semantic.pop('maximum_action_std_schedule', None)
     if semantic.get('action_std_bounds_start_iteration') == 0:
         semantic.pop('action_std_bounds_start_iteration', None)
+    if semantic.get('use_symmetry_augmentation') is False:
+        semantic.pop('use_symmetry_augmentation', None)
+    if semantic.get('symmetry_mirror_loss_coeff') == 0.0:
+        semantic.pop('symmetry_mirror_loss_coeff', None)
     return {'experiment': semantic, 'task': task_identity,
             'backend': backend, 'agent': effective_agent_config, 'contact_timing': 'physics_dt',
             'transition_observation_noise': False,
@@ -234,6 +238,13 @@ def agent_config(exp, *, experiment_name='velocity'):
     config['algorithm'].update(
         learning_rate=exp.learning_rate,
         schedule='adaptive', entropy_coef=exp.entropy_coef)
+    if exp.use_symmetry_augmentation or exp.symmetry_mirror_loss_coeff > 0.0:
+        config['algorithm']['symmetry_cfg'] = {
+            'data_augmentation_func': 'gobot.rl.locomotion.symmetry:locomotion_symmetry_augmentation',
+            'use_data_augmentation': bool(exp.use_symmetry_augmentation),
+            'use_mirror_loss': bool(exp.symmetry_mirror_loss_coeff > 0.0),
+            'mirror_loss_coeff': float(exp.symmetry_mirror_loss_coeff),
+        }
     if exp.recipe == 'amp':
         dataset = Path(exp.motion_dataset)
         config['algorithm'].update(
@@ -305,6 +316,18 @@ def validate_agent_config(exp, config):
         raise ValueError('locomotion training requires RSL-RL PPO or the explicit AMP extension')
     if 'motion_prior_cfg' in algorithm:
         MotionPriorCfg(**algorithm['motion_prior_cfg'])
+    symmetry_cfg = algorithm.get('symmetry_cfg')
+    if symmetry_cfg is not None:
+        if not isinstance(symmetry_cfg, dict):
+            raise ValueError('agent.algorithm.symmetry_cfg must be an object or None')
+        if not symmetry_cfg.get('data_augmentation_func'):
+            raise ValueError('agent.algorithm.symmetry_cfg.data_augmentation_func is required')
+        for flag in ('use_data_augmentation', 'use_mirror_loss'):
+            if flag in symmetry_cfg and not isinstance(symmetry_cfg[flag], bool):
+                raise ValueError(f'agent.algorithm.symmetry_cfg.{flag} must be a boolean')
+        coeff = symmetry_cfg.get('mirror_loss_coeff', 0.0)
+        if isinstance(coeff, bool) or not isinstance(coeff, (int, float)) or not math.isfinite(coeff) or coeff < 0:
+            raise ValueError('agent.algorithm.symmetry_cfg.mirror_loss_coeff must be finite and nonnegative')
 
 
 def validate_task_config(exp, cfg, agent=None):

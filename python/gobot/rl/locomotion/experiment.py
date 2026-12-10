@@ -26,6 +26,8 @@ class RunConfig:
     minimum_action_std: float | None = None
     maximum_action_std_schedule: tuple[tuple[int, float], ...] | None = None
     action_std_bounds_start_iteration: int = 0
+    use_symmetry_augmentation: bool = False
+    symmetry_mirror_loss_coeff: float = 0.0
     motion_dataset: str | None = None
     style_weight: float = 2.
     eval_seed: int = 71
@@ -65,6 +67,16 @@ class RunConfig:
             ):
                 raise ValueError("minimum_action_std must be None or a finite number >= 1e-6")
             self.minimum_action_std = float(self.minimum_action_std)
+        if not isinstance(self.use_symmetry_augmentation, bool):
+            raise ValueError("use_symmetry_augmentation must be a boolean")
+        if (
+            isinstance(self.symmetry_mirror_loss_coeff, bool)
+            or not isinstance(self.symmetry_mirror_loss_coeff, (int, float))
+            or not math.isfinite(self.symmetry_mirror_loss_coeff)
+            or float(self.symmetry_mirror_loss_coeff) < 0.0
+        ):
+            raise ValueError("symmetry_mirror_loss_coeff must be a finite non-negative number")
+        self.symmetry_mirror_loss_coeff = float(self.symmetry_mirror_loss_coeff)
         if self.maximum_action_std_schedule is not None:
             if not isinstance(self.maximum_action_std_schedule, (tuple, list)) or not self.maximum_action_std_schedule:
                 raise ValueError("maximum_action_std_schedule must be None or a non-empty sequence of (iteration, max_std) pairs")
