@@ -404,6 +404,11 @@ class WarpVelocityEnv:
         )
         self._arrays = self.provider.arrays
         self._state_link_ids = torch.tensor(self.provider.resolve_object_ids("body", tuple(prefix + name for name in cfg.state_link_names)), dtype=torch.long, device=self._torch_device) if cfg.state_link_names else None
+        if self.cfg_obj.capture_transitions and self.cfg_obj.state_link_names:
+            from .motion import MotionFeatureSpec
+            self._motion_spec = MotionFeatureSpec(self.cfg_obj.joint_names, self.cfg_obj.state_link_names)
+        else:
+            self._motion_spec = None
         self._layout = self.provider.resolve_robot_layout(
             self.cfg_obj.robot_name,
             base_link=self.cfg_obj.base_link,
@@ -976,6 +981,12 @@ class WarpVelocityEnv:
     def step(self, actions: Any) -> BatchEnvState:
         profile_marks: list[tuple[str, torch.cuda.Event]] = []
         self._profile_mark(profile_marks, "start")
+        motion_before = None
+        if self._motion_spec is not None:
+            from .motion import motion_features
+            motion_before = motion_features(
+                self.locomotion_state(), spec=self._motion_spec, device=self._torch_device
+            )
         action = self._prepare_actions(actions)
         if self.collect_training_stats:
             self._step_command_events.zero_()
@@ -1073,6 +1084,20 @@ class WarpVelocityEnv:
             info["transition_state"] = transition_state
             info["final_observation"] = transition_obs
             info["_final_observation"] = done
+            if motion_before is not None and transition_state is not None:
+                from .motion import motion_features
+                # For surviving envs, read the post-forward/post-sense state so joints,
+                # links, and root twist share the exact same physical timestamp (t + dt)
+                # and align seamlessly with next step's motion_before and 50 Hz mocap.
+                motion_after = motion_features(
+                    self.locomotion_state(), spec=self._motion_spec, device=self._torch_device
+                )
+                if bool(done.any()):
+                    done_after = motion_features(
+                        transition_state, spec=self._motion_spec, device=self._torch_device
+                    )
+                    motion_after = torch.where(done.unsqueeze(-1), done_after, motion_after)
+                info["motion_pair"] = torch.cat((motion_before, motion_after), dim=1)
         self._state.final_observation = transition_obs
         self._state.reward = reward
         self._state.terminated = terminated
