@@ -97,6 +97,10 @@ def _canonical_task_identity(cfg):
             rewards.pop('gait_swing_contact_grace', None)
         if rewards.get('gait_contact_use_debounced') is False:
             rewards.pop('gait_contact_use_debounced', None)
+        # Omit opt-in yaw-only tracking std override so unchanged legacy
+        # recipes retain their commit-910f09b training signature.
+        if rewards.get('yaw_vel_std') is None:
+            rewards.pop('yaw_vel_std', None)
     gait_clock = task_identity.get('gait_clock')
     if isinstance(gait_clock, dict) and gait_clock.get('enabled') is False:
         task_identity.pop('gait_clock', None)

@@ -196,6 +196,56 @@ def stepping_gate_statistics(
     ), dtype=xp.float32)
 
 
+def pure_turn_tracking_statistics(
+    xp,
+    *,
+    command,
+    angular_velocity_body,
+    track_angular_reward,
+):
+    """Per-direction pure-turn telemetry: ``wz``, ``wx^2+wy^2``, and gated angular reward.
+
+    Returns an 8-element float32 vector
+    ``(pos_count, pos_wz_sum, pos_rp_sq_sum, pos_rew_sum,
+       neg_count, neg_wz_sum, neg_rp_sq_sum, neg_rew_sum)``
+    for pure in-place turn commands (``|vx|<=1e-6``, ``|vy|<=1e-6``, ``|wz|>1e-6``).
+    Supports NumPy and Torch with no device-to-host transfers.
+    """
+    xy_zero = (abs(command[:, 0]) <= 1.0e-6) & (abs(command[:, 1]) <= 1.0e-6)
+    cmd_wz = command[:, 2]
+    pos = xy_zero & (cmd_wz > 1.0e-6)
+    neg = xy_zero & (cmd_wz < -1.0e-6)
+    wz = angular_velocity_body[:, 2]
+    rp_sq = angular_velocity_body[:, 0] * angular_velocity_body[:, 0] + (
+        angular_velocity_body[:, 1] * angular_velocity_body[:, 1]
+    )
+    if xp is torch:
+        mp = pos.to(torch.float32)
+        mn = neg.to(torch.float32)
+        return torch.stack((
+            mp.sum(),
+            (wz * mp).sum(),
+            (rp_sq * mp).sum(),
+            (track_angular_reward * mp).sum(),
+            mn.sum(),
+            (wz * mn).sum(),
+            (rp_sq * mn).sum(),
+            (track_angular_reward * mn).sum(),
+        ))
+    mp = pos.astype(xp.float32)
+    mn = neg.astype(xp.float32)
+    return xp.asarray((
+        mp.sum(),
+        (wz * mp).sum(),
+        (rp_sq * mp).sum(),
+        (track_angular_reward * mp).sum(),
+        mn.sum(),
+        (wz * mn).sum(),
+        (rp_sq * mn).sum(),
+        (track_angular_reward * mn).sum(),
+    ), dtype=xp.float32)
+
+
 class TrainingStatistics:
     """Accumulate episode statistics across rollouts, then reduce sums across ranks."""
 
@@ -222,6 +272,8 @@ class TrainingStatistics:
         self._has_low_speed_stats = False
         self.stepping_gate_sums = torch.zeros(6, device=device)
         self._has_stepping_gate_stats = False
+        self.pure_turn_tracking_sums = torch.zeros(8, device=device)
+        self._has_pure_turn_tracking_stats = False
         self.begin_update()
 
     def begin_update(self):
@@ -238,6 +290,8 @@ class TrainingStatistics:
         self._has_low_speed_stats = False
         self.stepping_gate_sums.zero_()
         self._has_stepping_gate_stats = False
+        self.pure_turn_tracking_sums.zero_()
+        self._has_pure_turn_tracking_stats = False
 
     def record(self, action, reward, done, stats):
         action = action.detach()
@@ -278,6 +332,15 @@ class TrainingStatistics:
             self._has_stepping_gate_stats = True
             self.stepping_gate_sums.add_(
                 torch.as_tensor(stats['stepping_gate_sums'], device=self.stepping_gate_sums.device, dtype=torch.float32)
+            )
+        if 'pure_turn_tracking_sums' in stats and stats['pure_turn_tracking_sums'] is not None:
+            self._has_pure_turn_tracking_stats = True
+            self.pure_turn_tracking_sums.add_(
+                torch.as_tensor(
+                    stats['pure_turn_tracking_sums'],
+                    device=self.pure_turn_tracking_sums.device,
+                    dtype=torch.float32,
+                )
             )
         finished = self.episodes[done].clone()
         finished[:, -3:] /= finished[:, 1:2].clamp(min=1)
@@ -355,6 +418,14 @@ class TrainingStatistics:
             log['SteppingGate/low_speed_gated_fraction'] = mean(sg[1], sg[0])
             log['SteppingGate/pure_turn_gated_fraction'] = mean(sg[3], sg[2])
             log['SteppingGate/low_speed_linear_gated_fraction'] = mean(sg[5], sg[4])
+        if self._has_pure_turn_tracking_stats:
+            pt = distributed.reduce(self.pure_turn_tracking_sums)
+            log['PureTurn/pos_wz_mean'] = mean(pt[1], pt[0])
+            log['PureTurn/pos_roll_pitch_sq_mean'] = mean(pt[2], pt[0])
+            log['PureTurn/pos_track_ang_vel_mean'] = mean(pt[3], pt[0])
+            log['PureTurn/neg_wz_mean'] = mean(pt[5], pt[4])
+            log['PureTurn/neg_roll_pitch_sq_mean'] = mean(pt[6], pt[4])
+            log['PureTurn/neg_track_ang_vel_mean'] = mean(pt[7], pt[4])
         return {'episode_reward': mean(completed[0], episodes),
                 'episode_steps': mean(completed[1], episodes), 'episodes_completed': episodes,
                 'terrain_level': log['Curriculum/terrain_levels/mean'], 'log': log}

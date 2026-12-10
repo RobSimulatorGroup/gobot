@@ -811,3 +811,158 @@ def test_stepping_gate_debounce_chatter_reset_and_start_step():
         assert float(env._training_stepping_gate_sums[3].item()) == pytest.approx(0.0)
     finally:
         env.close()
+
+
+def test_yaw_vel_std_cpu_warp_parity_and_pure_turn_telemetry():
+    """yaw_vel_std narrows only the yaw axis while keeping roll/pitch on ang_vel_std."""
+    import math
+    from gobot.rl.locomotion.config import VelocityRewardCfg
+    from gobot.rl.locomotion.ops.training_log import (
+        TrainingStatistics,
+        pure_turn_tracking_statistics,
+    )
+    from gobot.rl.locomotion.presets import Experiment, task_config
+    from gobot.rl.locomotion import make_velocity_env
+
+    for bad in (0.0, -0.5, float('nan'), float('inf')):
+        with pytest.raises(ValueError, match='yaw_vel_std'):
+            VelocityRewardCfg(yaw_vel_std=bad)
+
+    # Pure-turn telemetry (NumPy & Torch) + TrainingStatistics aggregation.
+    cmd_np = np.array(
+        [[0.0, 0.0, 0.3], [0.0, 0.0, -0.6], [0.4, 0.0, 0.3], [0.0, 0.0, 0.0]],
+        dtype=np.float32,
+    )
+    ang_np = np.array(
+        [[0.1, -0.2, 0.15], [0.3, 0.4, -0.40], [0.5, 0.5, 0.25], [0.1, 0.1, 0.0]],
+        dtype=np.float32,
+    )
+    rew_np = np.array([1.2, 1.6, 1.9, 2.0], dtype=np.float32)
+    pt_np = pure_turn_tracking_statistics(
+        np, command=cmd_np, angular_velocity_body=ang_np, track_angular_reward=rew_np
+    )
+    pt_th = pure_turn_tracking_statistics(
+        torch,
+        command=torch.from_numpy(cmd_np),
+        angular_velocity_body=torch.from_numpy(ang_np),
+        track_angular_reward=torch.from_numpy(rew_np),
+    )
+    np.testing.assert_allclose(pt_th.numpy(), pt_np, atol=1e-6)
+    np.testing.assert_allclose(
+        pt_np,
+        [1.0, 0.15, 0.05, 1.2, 1.0, -0.40, 0.25, 1.6],
+        atol=1e-6,
+    )
+
+    cfg = task_config(Experiment(robot='g1', stage='flat'))
+    ts = TrainingStatistics(4, 1, ('track_linear_velocity', 'track_angular_velocity'), cfg, 'cpu')
+    ts.record(
+        torch.zeros(4, 1),
+        torch.zeros(4),
+        torch.zeros(4, dtype=torch.bool),
+        {
+            'reward_terms': torch.zeros(4, 2),
+            'metrics': torch.zeros(4, 9),
+            'reset_reason': torch.zeros(4, dtype=torch.int64),
+            'pure_turn_tracking_sums': pt_th,
+        },
+    )
+
+    class _Dist:
+        def reduce(self, values, maximum=False):
+            del maximum
+            return [float(v) for v in values]
+
+    class _FakeEnv:
+        terrain_assignments = (np.zeros(4, dtype=int), np.zeros(4, dtype=int))
+        terrain_type_names = ('flat',)
+        cfg_obj = cfg
+
+    summary_log = ts.summarize(_Dist(), _FakeEnv())['log']
+    assert summary_log['PureTurn/pos_wz_mean'] == pytest.approx(0.15, abs=1e-6)
+    assert summary_log['PureTurn/pos_roll_pitch_sq_mean'] == pytest.approx(0.05, abs=1e-6)
+    assert summary_log['PureTurn/pos_track_ang_vel_mean'] == pytest.approx(1.2, abs=1e-6)
+    assert summary_log['PureTurn/neg_wz_mean'] == pytest.approx(-0.40, abs=1e-6)
+    assert summary_log['PureTurn/neg_roll_pitch_sq_mean'] == pytest.approx(0.25, abs=1e-6)
+    assert summary_log['PureTurn/neg_track_ang_vel_mean'] == pytest.approx(1.6, abs=1e-6)
+
+    # Exact formula check on CPU backend: (wx^2+wy^2)/0.50 + (wz-cmd_wz)^2/0.25.
+    def _eval_cpu(yaw_vel_std):
+        c = task_config(Experiment(robot='g1', stage='flat'))
+        c.command.source = 'external'
+        c.domain_randomization.enabled = False
+        c.push_enabled = False
+        c.rewards.ang_vel_std = math.sqrt(0.5)
+        c.rewards.yaw_vel_std = yaw_vel_std
+        env = make_velocity_env(
+            c, backend='mujoco-cpu', num_envs=2, seed=7, collect_training_stats=True
+        )
+        try:
+            env.set_command([0.0, 0.0, 0.6])
+            state = env.backend.state
+            env.backend._arrays['base_quaternion'] = np.array(
+                [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=np.float32
+            )
+            env.backend._arrays['base_angular_velocity'] = np.array(
+                [[0.3, -0.4, 0.2], [0.0, 0.0, 0.2]], dtype=np.float32
+            )
+            env._run_task_runtime(advance_time=False)
+            idx_ang = env._reward_term_names.index('track_angular_velocity')
+            return np.asarray(state.reward_terms[:, idx_ang], dtype=np.float64).copy(), env._last_pure_turn_tracking.copy()
+        finally:
+            env.close()
+
+    rew_default, _ = _eval_cpu(None)
+    rew_same, _ = _eval_cpu(math.sqrt(0.5))
+    rew_narrow, pt_cpu = _eval_cpu(0.5)
+    np.testing.assert_allclose(rew_same, rew_default, atol=1e-6)
+    expected_default = np.array([
+        2.0 * math.exp(-(0.3**2 + 0.4**2 + 0.4**2) / 0.5),
+        2.0 * math.exp(-(0.4**2) / 0.5),
+    ])
+    expected_narrow = np.array([
+        2.0 * math.exp(-(0.3**2 + 0.4**2) / 0.5 - (0.4**2) / 0.25),
+        2.0 * math.exp(-(0.4**2) / 0.25),
+    ])
+    np.testing.assert_allclose(rew_default, expected_default, atol=1e-5)
+    np.testing.assert_allclose(rew_narrow, expected_narrow, atol=1e-5)
+    assert pt_cpu[0] == pytest.approx(2.0)
+    assert pt_cpu[1] == pytest.approx(0.4, abs=1e-5)
+    assert pt_cpu[2] == pytest.approx(0.25, abs=1e-5)
+    assert pt_cpu[3] == pytest.approx(float(expected_narrow.sum()), abs=1e-5)
+
+    if not torch.cuda.is_available():
+        return
+
+    # Exact formula & parity check on Warp CUDA backend.
+    def _eval_warp(yaw_vel_std):
+        c = task_config(Experiment(robot='g1', stage='flat'))
+        c.command.source = 'external'
+        c.domain_randomization.enabled = False
+        c.push_enabled = False
+        c.rewards.ang_vel_std = math.sqrt(0.5)
+        c.rewards.yaw_vel_std = yaw_vel_std
+        env = make_velocity_env(
+            c, backend='mujoco-warp', device='cuda:0', num_envs=2, seed=7, collect_training_stats=True
+        )
+        try:
+            env.set_command([0.0, 0.0, 0.6])
+            env._arrays['xquat'][:, env._base_body_id] = torch.tensor(
+                [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], device='cuda:0'
+            )
+            env._arrays['cvel'][:, env._base_body_id, :3] = torch.tensor(
+                [[0.3, -0.4, 0.2], [0.0, 0.0, 0.2]], device='cuda:0'
+            )
+            env._compute_rewards()
+            idx_ang = env._reward_term_names.index('track_angular_velocity')
+            return env._reward_terms[:, idx_ang].detach().cpu().numpy().copy(), env._training_pure_turn_tracking.detach().cpu().numpy().copy()
+        finally:
+            env.close()
+
+    w_default, _ = _eval_warp(None)
+    w_same, _ = _eval_warp(math.sqrt(0.5))
+    w_narrow, pt_warp = _eval_warp(0.5)
+    np.testing.assert_allclose(w_same, w_default, atol=1e-6)
+    np.testing.assert_allclose(w_default, expected_default, atol=1e-5)
+    np.testing.assert_allclose(w_narrow, expected_narrow, atol=1e-5)
+    np.testing.assert_allclose(pt_warp, pt_cpu, atol=1e-5)
