@@ -237,6 +237,10 @@ def test_non_amp_resume_accepts_legacy_signatures_and_rejects_behavior_changes(t
             semantic.pop('maximum_action_std_schedule', None)
         if semantic.get('action_std_bounds_start_iteration') == 0:
             semantic.pop('action_std_bounds_start_iteration', None)
+        if semantic.get('use_symmetry_augmentation') is False:
+            semantic.pop('use_symmetry_augmentation', None)
+        if semantic.get('symmetry_mirror_loss_coeff') == 0.0:
+            semantic.pop('symmetry_mirror_loss_coeff', None)
         legacy_data = {
             'experiment': semantic, 'task': task_identity,
             'backend': 'mujoco-cpu', 'agent': base_agent, 'contact_timing': 'physics_dt',
