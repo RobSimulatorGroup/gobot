@@ -41,6 +41,7 @@ from .terms import (
     low_speed_velocity_tracking_kernel,
     posture_std,
     stepping_gate_factor,
+    turn_in_place_velocity_tracking_kernel,
 )
 from .curriculum import (
     apply_command_curriculum,
@@ -157,12 +158,15 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             extra_reward_terms.append("gait_contact_match")
         if float(self.cfg_obj.rewards.turn_in_place_anchor) != 0.0:
             extra_reward_terms.append("turn_in_place_anchor")
+        if float(self.cfg_obj.rewards.track_turn_in_place) != 0.0:
+            extra_reward_terms.append("track_turn_in_place")
         self._reward_term_names = VELOCITY_REWARD_TERM_NAMES + tuple(extra_reward_terms)
         self._last_low_speed_kernel: np.ndarray | None = None
         self._last_stepping_gate_sums: np.ndarray | None = None
         self._last_low_speed_straight: np.ndarray | None = None
         self._last_pure_turn_tracking: np.ndarray | None = None
         self._last_turn_anchor_sums: np.ndarray | None = None
+        self._last_turn_in_place_sums: np.ndarray | None = None
         self._turn_in_place_anchor: TurnInPlaceAnchorTracker | None = (
             TurnInPlaceAnchorTracker(self.num_envs, backend="numpy")
             if float(self.cfg_obj.rewards.turn_in_place_anchor) != 0.0
@@ -605,6 +609,8 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 training_stats["pure_turn_tracking_sums"] = self._last_pure_turn_tracking
             if self._last_turn_anchor_sums is not None:
                 training_stats["turn_anchor_sums"] = self._last_turn_anchor_sums
+            if self._last_turn_in_place_sums is not None:
+                training_stats["turn_in_place_kernel_sums"] = self._last_turn_in_place_sums
         self._mark_profile(profile_marks, "reward")
         log_values: dict[str, float] = {}
         if self.collect_step_extras:
@@ -1683,6 +1689,37 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 weights[anchor_index] * anchor_excess,
             )
             self._last_turn_anchor_sums = anchor_stats
+        self._last_turn_in_place_sums = None
+        if "track_turn_in_place" in self._reward_term_names:
+            turn_index = self._reward_term_names.index("track_turn_in_place")
+            turn_kernel = turn_in_place_velocity_tracking_kernel(
+                np,
+                command=command,
+                linear_velocity_body=lin_vel,
+                angular_velocity_body=ang_vel,
+                lin_std=reward_cfg.turn_in_place_lin_vel_std,
+                yaw_std=reward_cfg.turn_in_place_ang_vel_std,
+                min_command=reward_cfg.turn_in_place_min_command,
+                max_command=reward_cfg.turn_in_place_max_command,
+                combine=reward_cfg.turn_in_place_combine,
+            )
+            if stepping_gate is not None:
+                turn_kernel = turn_kernel * stepping_gate
+            self._set_reward_term(
+                terms,
+                "track_turn_in_place",
+                weights[turn_index] * turn_kernel,
+            )
+            if getattr(self, "collect_training_stats", False):
+                from .ops.training_log import turn_in_place_kernel_statistics
+                self._last_turn_in_place_sums = turn_in_place_kernel_statistics(
+                    np,
+                    command=command,
+                    linear_velocity_body=lin_vel,
+                    kernel=turn_kernel,
+                    min_command=reward_cfg.turn_in_place_min_command,
+                    max_command=reward_cfg.turn_in_place_max_command,
+                )
         self._last_low_speed_straight = None
         if getattr(self, "collect_training_stats", False):
             from .ops.training_log import low_speed_straight_statistics

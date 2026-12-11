@@ -113,6 +113,20 @@ def _canonical_task_identity(cfg):
             rewards.pop('turn_in_place_anchor_braking_time', None)
         if rewards.get('turn_in_place_anchor_min_command') == 0.04:
             rewards.pop('turn_in_place_anchor_min_command', None)
+        # Omit opt-in pure-turn velocity-tracking kernel defaults so unchanged
+        # legacy recipes retain their commit-910f09b training signature.
+        if rewards.get('track_turn_in_place') == 0.0:
+            rewards.pop('track_turn_in_place', None)
+        if rewards.get('turn_in_place_lin_vel_std') == 0.10:
+            rewards.pop('turn_in_place_lin_vel_std', None)
+        if rewards.get('turn_in_place_ang_vel_std') == 0.25:
+            rewards.pop('turn_in_place_ang_vel_std', None)
+        if rewards.get('turn_in_place_min_command') == 0.04:
+            rewards.pop('turn_in_place_min_command', None)
+        if rewards.get('turn_in_place_max_command') is None:
+            rewards.pop('turn_in_place_max_command', None)
+        if rewards.get('turn_in_place_combine') == 'product':
+            rewards.pop('turn_in_place_combine', None)
     gait_clock = task_identity.get('gait_clock')
     if isinstance(gait_clock, dict) and gait_clock.get('enabled') is False:
         task_identity.pop('gait_clock', None)

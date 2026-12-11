@@ -1,5 +1,6 @@
 """Training statistics and console output, independent of PPO and physics state."""
 from datetime import timedelta
+import math
 
 import torch
 
@@ -246,6 +247,57 @@ def pure_turn_tracking_statistics(
     ), dtype=xp.float32)
 
 
+def turn_in_place_kernel_statistics(
+    xp,
+    *,
+    command,
+    linear_velocity_body,
+    kernel,
+    min_command: float = 0.04,
+    max_command: float | None = None,
+):
+    """Per-direction pure-turn kernel and planar-speed-squared telemetry.
+
+    Returns a 6-element float32 vector
+    ``(pos_count, pos_kernel_sum, pos_lin_sq_sum,
+       neg_count, neg_kernel_sum, neg_lin_sq_sum)``
+    over active pure-turn frames. Supports NumPy and Torch with no device-to-host transfers.
+    """
+    xy_zero = (abs(command[:, 0]) <= 1.0e-6) & (abs(command[:, 1]) <= 1.0e-6)
+    cmd_wz = command[:, 2]
+    abs_wz = abs(cmd_wz)
+    active = xy_zero & (abs_wz > float(min_command))
+    if max_command is not None:
+        active = active & (abs_wz <= float(max_command))
+    pos = active & (cmd_wz > 0.0)
+    neg = active & (cmd_wz < 0.0)
+    lin_sq = (
+        linear_velocity_body[:, 0] * linear_velocity_body[:, 0]
+        + linear_velocity_body[:, 1] * linear_velocity_body[:, 1]
+    )
+    if xp is torch:
+        mp = pos.to(torch.float32)
+        mn = neg.to(torch.float32)
+        return torch.stack((
+            mp.sum(),
+            (kernel * mp).sum(),
+            (lin_sq * mp).sum(),
+            mn.sum(),
+            (kernel * mn).sum(),
+            (lin_sq * mn).sum(),
+        ))
+    mp = pos.astype(xp.float32)
+    mn = neg.astype(xp.float32)
+    return xp.asarray((
+        mp.sum(),
+        (kernel * mp).sum(),
+        (lin_sq * mp).sum(),
+        mn.sum(),
+        (kernel * mn).sum(),
+        (lin_sq * mn).sum(),
+    ), dtype=xp.float32)
+
+
 class TrainingStatistics:
     """Accumulate episode statistics across rollouts, then reduce sums across ranks."""
 
@@ -276,6 +328,8 @@ class TrainingStatistics:
         self._has_pure_turn_tracking_stats = False
         self.turn_anchor_sums = torch.zeros(4, device=device)
         self._has_turn_anchor_stats = False
+        self.turn_in_place_kernel_sums = torch.zeros(6, device=device)
+        self._has_turn_in_place_kernel_stats = False
         self.begin_update()
 
     def begin_update(self):
@@ -296,6 +350,8 @@ class TrainingStatistics:
         self._has_pure_turn_tracking_stats = False
         self.turn_anchor_sums.zero_()
         self._has_turn_anchor_stats = False
+        self.turn_in_place_kernel_sums.zero_()
+        self._has_turn_in_place_kernel_stats = False
 
     def record(self, action, reward, done, stats):
         action = action.detach()
@@ -352,6 +408,15 @@ class TrainingStatistics:
                 torch.as_tensor(
                     stats['turn_anchor_sums'],
                     device=self.turn_anchor_sums.device,
+                    dtype=torch.float32,
+                )
+            )
+        if 'turn_in_place_kernel_sums' in stats and stats['turn_in_place_kernel_sums'] is not None:
+            self._has_turn_in_place_kernel_stats = True
+            self.turn_in_place_kernel_sums.add_(
+                torch.as_tensor(
+                    stats['turn_in_place_kernel_sums'],
+                    device=self.turn_in_place_kernel_sums.device,
                     dtype=torch.float32,
                 )
             )
@@ -444,6 +509,12 @@ class TrainingStatistics:
             log['TurnAnchor/anchored_fraction'] = mean(ta[1], ta[0])
             log['TurnAnchor/mean_dist_m'] = mean(ta[2], ta[1])
             log['TurnAnchor/mean_excess_m'] = mean(ta[3], ta[1])
+        if self._has_turn_in_place_kernel_stats:
+            tp = distributed.reduce(self.turn_in_place_kernel_sums)
+            log['TurnInPlaceKernel/pos_mean'] = mean(tp[1], tp[0])
+            log['TurnInPlaceKernel/pos_rms_lin_m_s'] = math.sqrt(max(tp[2] / tp[0], 0.0)) if tp[0] else None
+            log['TurnInPlaceKernel/neg_mean'] = mean(tp[4], tp[3])
+            log['TurnInPlaceKernel/neg_rms_lin_m_s'] = math.sqrt(max(tp[5] / tp[3], 0.0)) if tp[3] else None
         return {'episode_reward': mean(completed[0], episodes),
                 'episode_steps': mean(completed[1], episodes), 'episodes_completed': episodes,
                 'terrain_level': log['Curriculum/terrain_levels/mean'], 'log': log}

@@ -74,6 +74,51 @@ def low_speed_velocity_tracking_kernel(
     return kernel * active.to(dtype=kernel.dtype)
 
 
+def turn_in_place_velocity_tracking_kernel(
+    xp,
+    *,
+    command,
+    linear_velocity_body,
+    angular_velocity_body,
+    lin_std: float,
+    yaw_std: float,
+    min_command: float = 0.04,
+    max_command: float | None = None,
+    combine: str = "product",
+):
+    """Sharp planar XY + yaw tracking kernel gated strictly to pure in-place turns.
+
+    Active only when ``|cmd_vx| <= 1e-6``, ``|cmd_vy| <= 1e-6``, and
+    ``|cmd_wz| > min_command`` (plus ``|cmd_wz| <= max_command`` when
+    ``max_command`` is set). Scores body-frame planar velocity ``(vx, vy)``
+    against zero and yaw rate ``wz`` against ``cmd_wz``, excluding ``vz``,
+    ``wx``, and ``wy``. Mirror-invariant under ``(vy, wz) -> (-vy, -wz)``.
+    Supports NumPy and Torch with no device-to-host transfers.
+    """
+    lin_std2 = max(float(lin_std) ** 2, 1.0e-6)
+    yaw_std2 = max(float(yaw_std) ** 2, 1.0e-6)
+    diff_xy = command[:, :2] - linear_velocity_body[:, :2]
+    lin_err = (diff_xy * diff_xy).sum(1)
+    diff_yaw = command[:, 2] - angular_velocity_body[:, 2]
+    yaw_err = diff_yaw * diff_yaw
+    if combine == "product":
+        kernel = xp.exp(-lin_err / lin_std2 - yaw_err / yaw_std2)
+    elif combine == "mean":
+        kernel = 0.5 * (xp.exp(-lin_err / lin_std2) + xp.exp(-yaw_err / yaw_std2))
+    else:
+        raise ValueError(
+            f"Unknown turn_in_place_combine mode {combine!r}; expected 'product' or 'mean'"
+        )
+    xy_zero = (abs(command[:, 0]) <= 1.0e-6) & (abs(command[:, 1]) <= 1.0e-6)
+    abs_wz = abs(command[:, 2])
+    active = xy_zero & (abs_wz > float(min_command))
+    if max_command is not None:
+        active = active & (abs_wz <= float(max_command))
+    if xp is np:
+        return (kernel * active.astype(np.float32)).astype(np.float32)
+    return kernel * active.to(dtype=kernel.dtype)
+
+
 def stepping_gate_factor(
     xp,
     *,
