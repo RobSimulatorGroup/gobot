@@ -1016,6 +1016,15 @@ if(GOB_BUILD_MUJOCO)
             ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
+    add_test(NAME test_python_locomotion_turn_anchor_cpu
+            COMMAND ${Python3_EXECUTABLE} -S
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_turn_anchor.py
+                    -k "not warp")
+    set_tests_properties(test_python_locomotion_turn_anchor_cpu PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
     add_test(NAME test_python_ipc_articulation_ab_cpu
             COMMAND ${Python3_EXECUTABLE} -S
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q

@@ -47,6 +47,7 @@ from .config import VELOCITY_REWARD_TERM_NAMES, VelocityTaskCfg
 from .domain_randomization import apply_warp_startup_domain_randomization
 from .gait_clock import BipedalGaitClock
 from .terms import (
+    TurnInPlaceAnchorTracker,
     gait_contact_match_reward,
     locomotion_failure_mask,
     low_speed_velocity_tracking_kernel,
@@ -336,12 +337,20 @@ class WarpVelocityEnv:
             extra_reward_terms.append("track_velocity_low_speed")
         if float(self.cfg_obj.rewards.gait_contact_match) != 0.0:
             extra_reward_terms.append("gait_contact_match")
+        if float(self.cfg_obj.rewards.turn_in_place_anchor) != 0.0:
+            extra_reward_terms.append("turn_in_place_anchor")
         self._reward_term_names = VELOCITY_REWARD_TERM_NAMES + tuple(extra_reward_terms)
         self._training_low_speed_sums: torch.Tensor | None = None
         self._training_low_speed_max: torch.Tensor | None = None
         self._training_stepping_gate_sums: torch.Tensor | None = None
         self._training_low_speed_straight: torch.Tensor | None = None
         self._training_pure_turn_tracking: torch.Tensor | None = None
+        self._training_turn_anchor_sums: torch.Tensor | None = None
+        self._turn_in_place_anchor: TurnInPlaceAnchorTracker | None = (
+            TurnInPlaceAnchorTracker(self.num_envs, backend="torch", device=self._torch_device)
+            if float(self.cfg_obj.rewards.turn_in_place_anchor) != 0.0
+            else None
+        )
         self._gait_clock: BipedalGaitClock | None = (
             BipedalGaitClock(
                 self.cfg_obj.gait_clock,
@@ -1078,6 +1087,8 @@ class WarpVelocityEnv:
                 training_stats["command_low_speed_straight"] = self._training_low_speed_straight
             if self._training_pure_turn_tracking is not None:
                 training_stats["pure_turn_tracking_sums"] = self._training_pure_turn_tracking
+            if self._training_turn_anchor_sums is not None:
+                training_stats["turn_anchor_sums"] = self._training_turn_anchor_sums
             info["training_stats"] = training_stats
         if transition_obs is not None:
             info["transition_observation"] = transition_obs
@@ -1462,6 +1473,8 @@ class WarpVelocityEnv:
         self._reset_contact_state(env_ids)
         if self._gait_clock is not None:
             self._gait_clock.reset(env_ids)
+        if self._turn_in_place_anchor is not None:
+            self._turn_in_place_anchor.reset(env_ids)
         self._reset_push_timers(env_ids)
 
     def _reset_contact_state(self, env_ids: torch.Tensor) -> None:
@@ -2258,6 +2271,24 @@ class WarpVelocityEnv:
                 swing_contact_grace=reward_cfg.gait_swing_contact_grace,
             )
             terms[:, gait_match_index] = self._reward_weights[gait_match_index] * gait_match
+        self._training_turn_anchor_sums = None
+        if (
+            "turn_in_place_anchor" in self._reward_term_names
+            and self._turn_in_place_anchor is not None
+        ):
+            anchor_index = self._reward_term_names.index("turn_in_place_anchor")
+            anchor_excess, anchor_stats = self._turn_in_place_anchor.step(
+                self._command,
+                self._arrays["xpos"][:, self._base_body_id, :2],
+                step_dt=self.step_dt,
+                deadband=reward_cfg.turn_in_place_anchor_deadband,
+                saturation=reward_cfg.turn_in_place_anchor_saturation,
+                braking_time=reward_cfg.turn_in_place_anchor_braking_time,
+                min_command=reward_cfg.turn_in_place_anchor_min_command,
+                collect_stats=bool(getattr(self, "collect_training_stats", False)),
+            )
+            terms[:, anchor_index] = self._reward_weights[anchor_index] * anchor_excess
+            self._training_turn_anchor_sums = anchor_stats
         self._training_low_speed_straight = None
         if getattr(self, "collect_training_stats", False):
             from .ops.training_log import low_speed_straight_statistics

@@ -35,6 +35,7 @@ from .config import VELOCITY_REWARD_TERM_NAMES, VelocityTaskCfg
 from .gait import bound_gait_score_numpy
 from .gait_clock import NumpyBipedalGaitClock
 from .terms import (
+    TurnInPlaceAnchorTracker,
     gait_contact_match_reward,
     locomotion_failure_mask,
     low_speed_velocity_tracking_kernel,
@@ -154,11 +155,19 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             extra_reward_terms.append("track_velocity_low_speed")
         if float(self.cfg_obj.rewards.gait_contact_match) != 0.0:
             extra_reward_terms.append("gait_contact_match")
+        if float(self.cfg_obj.rewards.turn_in_place_anchor) != 0.0:
+            extra_reward_terms.append("turn_in_place_anchor")
         self._reward_term_names = VELOCITY_REWARD_TERM_NAMES + tuple(extra_reward_terms)
         self._last_low_speed_kernel: np.ndarray | None = None
         self._last_stepping_gate_sums: np.ndarray | None = None
         self._last_low_speed_straight: np.ndarray | None = None
         self._last_pure_turn_tracking: np.ndarray | None = None
+        self._last_turn_anchor_sums: np.ndarray | None = None
+        self._turn_in_place_anchor: TurnInPlaceAnchorTracker | None = (
+            TurnInPlaceAnchorTracker(self.num_envs, backend="numpy")
+            if float(self.cfg_obj.rewards.turn_in_place_anchor) != 0.0
+            else None
+        )
         self._advance_task_time = False
         self._gait_clock: NumpyBipedalGaitClock | None = (
             NumpyBipedalGaitClock(
@@ -594,6 +603,8 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 training_stats["command_low_speed_straight"] = self._last_low_speed_straight
             if self._last_pure_turn_tracking is not None:
                 training_stats["pure_turn_tracking_sums"] = self._last_pure_turn_tracking
+            if self._last_turn_anchor_sums is not None:
+                training_stats["turn_anchor_sums"] = self._last_turn_anchor_sums
         self._mark_profile(profile_marks, "reward")
         log_values: dict[str, float] = {}
         if self.collect_step_extras:
@@ -1646,6 +1657,32 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 "gait_contact_match",
                 weights[gait_match_index] * gait_match,
             )
+        self._last_turn_anchor_sums = None
+        if (
+            "turn_in_place_anchor" in self._reward_term_names
+            and self._turn_in_place_anchor is not None
+        ):
+            anchor_index = self._reward_term_names.index("turn_in_place_anchor")
+            if self._advance_task_time:
+                anchor_excess, anchor_stats = self._turn_in_place_anchor.step(
+                    command,
+                    np.asarray(state.base_position, dtype=np.float32)[:, :2],
+                    step_dt=step_dt,
+                    deadband=reward_cfg.turn_in_place_anchor_deadband,
+                    saturation=reward_cfg.turn_in_place_anchor_saturation,
+                    braking_time=reward_cfg.turn_in_place_anchor_braking_time,
+                    min_command=reward_cfg.turn_in_place_anchor_min_command,
+                    collect_stats=bool(getattr(self, "collect_training_stats", False)),
+                )
+            else:
+                anchor_excess = np.zeros((self.num_envs,), dtype=np.float32)
+                anchor_stats = None
+            self._set_reward_term(
+                terms,
+                "turn_in_place_anchor",
+                weights[anchor_index] * anchor_excess,
+            )
+            self._last_turn_anchor_sums = anchor_stats
         self._last_low_speed_straight = None
         if getattr(self, "collect_training_stats", False):
             from .ops.training_log import low_speed_straight_statistics
@@ -1865,6 +1902,8 @@ class CpuVelocityEnv(LocomotionBatchEnv):
 
         if self._gait_clock is not None:
             self._gait_clock.reset(env_ids)
+        if self._turn_in_place_anchor is not None:
+            self._turn_in_place_anchor.reset(env_ids)
         if any(self.cfg_obj.spawn_offset_xy):
             if not hasattr(self, "_spawn_placement"):
                 from gobot.sim.providers import CompiledSceneArtifact

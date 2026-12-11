@@ -101,6 +101,18 @@ def _canonical_task_identity(cfg):
         # recipes retain their commit-910f09b training signature.
         if rewards.get('yaw_vel_std') is None:
             rewards.pop('yaw_vel_std', None)
+        # Omit opt-in pure-turn position anchor defaults so unchanged legacy
+        # recipes retain their commit-910f09b training signature.
+        if rewards.get('turn_in_place_anchor') == 0.0:
+            rewards.pop('turn_in_place_anchor', None)
+        if rewards.get('turn_in_place_anchor_deadband') == 0.02:
+            rewards.pop('turn_in_place_anchor_deadband', None)
+        if rewards.get('turn_in_place_anchor_saturation') == 0.3:
+            rewards.pop('turn_in_place_anchor_saturation', None)
+        if rewards.get('turn_in_place_anchor_braking_time') == 0.8:
+            rewards.pop('turn_in_place_anchor_braking_time', None)
+        if rewards.get('turn_in_place_anchor_min_command') == 0.04:
+            rewards.pop('turn_in_place_anchor_min_command', None)
     gait_clock = task_identity.get('gait_clock')
     if isinstance(gait_clock, dict) and gait_clock.get('enabled') is False:
         task_identity.pop('gait_clock', None)

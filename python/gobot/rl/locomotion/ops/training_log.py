@@ -274,6 +274,8 @@ class TrainingStatistics:
         self._has_stepping_gate_stats = False
         self.pure_turn_tracking_sums = torch.zeros(8, device=device)
         self._has_pure_turn_tracking_stats = False
+        self.turn_anchor_sums = torch.zeros(4, device=device)
+        self._has_turn_anchor_stats = False
         self.begin_update()
 
     def begin_update(self):
@@ -292,6 +294,8 @@ class TrainingStatistics:
         self._has_stepping_gate_stats = False
         self.pure_turn_tracking_sums.zero_()
         self._has_pure_turn_tracking_stats = False
+        self.turn_anchor_sums.zero_()
+        self._has_turn_anchor_stats = False
 
     def record(self, action, reward, done, stats):
         action = action.detach()
@@ -339,6 +343,15 @@ class TrainingStatistics:
                 torch.as_tensor(
                     stats['pure_turn_tracking_sums'],
                     device=self.pure_turn_tracking_sums.device,
+                    dtype=torch.float32,
+                )
+            )
+        if 'turn_anchor_sums' in stats and stats['turn_anchor_sums'] is not None:
+            self._has_turn_anchor_stats = True
+            self.turn_anchor_sums.add_(
+                torch.as_tensor(
+                    stats['turn_anchor_sums'],
+                    device=self.turn_anchor_sums.device,
                     dtype=torch.float32,
                 )
             )
@@ -426,6 +439,11 @@ class TrainingStatistics:
             log['PureTurn/neg_wz_mean'] = mean(pt[5], pt[4])
             log['PureTurn/neg_roll_pitch_sq_mean'] = mean(pt[6], pt[4])
             log['PureTurn/neg_track_ang_vel_mean'] = mean(pt[7], pt[4])
+        if self._has_turn_anchor_stats:
+            ta = distributed.reduce(self.turn_anchor_sums)
+            log['TurnAnchor/anchored_fraction'] = mean(ta[1], ta[0])
+            log['TurnAnchor/mean_dist_m'] = mean(ta[2], ta[1])
+            log['TurnAnchor/mean_excess_m'] = mean(ta[3], ta[1])
         return {'episode_reward': mean(completed[0], episodes),
                 'episode_steps': mean(completed[1], episodes), 'episodes_completed': episodes,
                 'terrain_level': log['Curriculum/terrain_levels/mean'], 'log': log}
