@@ -111,6 +111,11 @@ class VelocityRewardCfg:
     gait_swing_contact_penalty: float = 0.5
     gait_swing_contact_grace: float = 0.20
     gait_contact_use_debounced: bool = False
+    turn_in_place_anchor: float = 0.0
+    turn_in_place_anchor_deadband: float = 0.02
+    turn_in_place_anchor_saturation: float = 0.3
+    turn_in_place_anchor_braking_time: float = 0.8
+    turn_in_place_anchor_min_command: float = 0.04
     upright: float = 1.0
     pose: float = 1.0
     body_ang_vel: float = 0.0
@@ -204,6 +209,28 @@ class VelocityRewardCfg:
             not math.isfinite(self.yaw_vel_std) or self.yaw_vel_std <= 0.0
         ):
             raise ValueError("yaw_vel_std must be None or a finite positive value")
+        if not math.isfinite(self.turn_in_place_anchor):
+            raise ValueError("turn_in_place_anchor must be finite")
+        if (
+            not math.isfinite(self.turn_in_place_anchor_deadband)
+            or self.turn_in_place_anchor_deadband < 0.0
+        ):
+            raise ValueError("turn_in_place_anchor_deadband must be finite and non-negative")
+        if (
+            not math.isfinite(self.turn_in_place_anchor_saturation)
+            or self.turn_in_place_anchor_saturation <= 0.0
+        ):
+            raise ValueError("turn_in_place_anchor_saturation must be finite and positive")
+        if (
+            not math.isfinite(self.turn_in_place_anchor_braking_time)
+            or self.turn_in_place_anchor_braking_time < 0.0
+        ):
+            raise ValueError("turn_in_place_anchor_braking_time must be finite and non-negative")
+        if (
+            not math.isfinite(self.turn_in_place_anchor_min_command)
+            or self.turn_in_place_anchor_min_command < 0.0
+        ):
+            raise ValueError("turn_in_place_anchor_min_command must be finite and non-negative")
 
 
 @dataclass
