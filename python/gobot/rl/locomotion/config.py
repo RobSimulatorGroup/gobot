@@ -116,6 +116,12 @@ class VelocityRewardCfg:
     turn_in_place_anchor_saturation: float = 0.3
     turn_in_place_anchor_braking_time: float = 0.8
     turn_in_place_anchor_min_command: float = 0.04
+    track_turn_in_place: float = 0.0
+    turn_in_place_lin_vel_std: float = 0.10
+    turn_in_place_ang_vel_std: float = 0.25
+    turn_in_place_min_command: float = 0.04
+    turn_in_place_max_command: float | None = None
+    turn_in_place_combine: Literal["product", "mean"] = "product"
     upright: float = 1.0
     pose: float = 1.0
     body_ang_vel: float = 0.0
@@ -231,6 +237,25 @@ class VelocityRewardCfg:
             or self.turn_in_place_anchor_min_command < 0.0
         ):
             raise ValueError("turn_in_place_anchor_min_command must be finite and non-negative")
+        if not math.isfinite(self.track_turn_in_place):
+            raise ValueError("track_turn_in_place must be finite")
+        if self.turn_in_place_combine not in ("product", "mean"):
+            raise ValueError(
+                f"turn_in_place_combine must be 'product' or 'mean', got {self.turn_in_place_combine!r}"
+            )
+        if not math.isfinite(self.turn_in_place_lin_vel_std) or self.turn_in_place_lin_vel_std <= 0.0:
+            raise ValueError("turn_in_place_lin_vel_std must be finite and positive")
+        if not math.isfinite(self.turn_in_place_ang_vel_std) or self.turn_in_place_ang_vel_std <= 0.0:
+            raise ValueError("turn_in_place_ang_vel_std must be finite and positive")
+        if not math.isfinite(self.turn_in_place_min_command) or self.turn_in_place_min_command < 0.0:
+            raise ValueError("turn_in_place_min_command must be finite and non-negative")
+        if self.turn_in_place_max_command is not None and (
+            not math.isfinite(self.turn_in_place_max_command)
+            or self.turn_in_place_max_command <= self.turn_in_place_min_command
+        ):
+            raise ValueError(
+                "turn_in_place_max_command must be None or finite and greater than turn_in_place_min_command"
+            )
 
 
 @dataclass
