@@ -35,6 +35,7 @@ from .config import VELOCITY_REWARD_TERM_NAMES, VelocityTaskCfg
 from .gait import bound_gait_score_numpy
 from .gait_clock import NumpyBipedalGaitClock
 from .terms import (
+    CausalCycleVelocityTracker,
     TurnInPlaceAnchorTracker,
     gait_contact_match_reward,
     locomotion_failure_mask,
@@ -160,6 +161,8 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             extra_reward_terms.append("turn_in_place_anchor")
         if float(self.cfg_obj.rewards.track_turn_in_place) != 0.0:
             extra_reward_terms.append("track_turn_in_place")
+        if float(self.cfg_obj.rewards.track_velocity_cycle_mean) != 0.0:
+            extra_reward_terms.append("track_velocity_cycle_mean")
         self._reward_term_names = VELOCITY_REWARD_TERM_NAMES + tuple(extra_reward_terms)
         self._last_low_speed_kernel: np.ndarray | None = None
         self._last_stepping_gate_sums: np.ndarray | None = None
@@ -169,9 +172,19 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         self._last_pure_turn_tracking: np.ndarray | None = None
         self._last_turn_anchor_sums: np.ndarray | None = None
         self._last_turn_in_place_sums: np.ndarray | None = None
+        self._last_cycle_mean_sums: np.ndarray | None = None
         self._turn_in_place_anchor: TurnInPlaceAnchorTracker | None = (
             TurnInPlaceAnchorTracker(self.num_envs, backend="numpy")
             if float(self.cfg_obj.rewards.turn_in_place_anchor) != 0.0
+            else None
+        )
+        self._cycle_velocity_tracker: CausalCycleVelocityTracker | None = (
+            CausalCycleVelocityTracker(
+                self.num_envs,
+                capacity=self.cfg_obj.rewards.cycle_mean_max_steps,
+                backend="numpy",
+            )
+            if float(self.cfg_obj.rewards.track_velocity_cycle_mean) != 0.0
             else None
         )
         self._advance_task_time = False
@@ -616,6 +629,8 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 training_stats["turn_anchor_sums"] = self._last_turn_anchor_sums
             if self._last_turn_in_place_sums is not None:
                 training_stats["turn_in_place_kernel_sums"] = self._last_turn_in_place_sums
+            if self._last_cycle_mean_sums is not None:
+                training_stats["cycle_mean_kernel_sums"] = self._last_cycle_mean_sums
         self._mark_profile(profile_marks, "reward")
         log_values: dict[str, float] = {}
         if self.collect_step_extras:
@@ -671,7 +686,22 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         self._commanded_displacement += command_displacement_step(
             np.asarray(batch_state.command), np.asarray(batch_state.base_quaternion),
             (~done_envs).astype(np.float32) * self.step_dt, np)
+        time_left_before = (
+            np.asarray(batch_state.command_time_left, dtype=np.float32).copy()
+            if self._cycle_velocity_tracker is not None
+            and self.cfg_obj.command.source != "external"
+            else None
+        )
         self.backend.advance_commands(done_envs)
+        if time_left_before is not None:
+            time_left_after = np.asarray(batch_state.command_time_left, dtype=np.float32)
+            resampled = (~done_envs) & (
+                ((time_left_before - np.float32(self.step_dt)) <= np.float32(0.0))
+                | (time_left_after > time_left_before + np.float32(1.0e-6))
+            )
+            resampled_ids = np.flatnonzero(resampled).astype(np.int64)
+            if resampled_ids.size > 0:
+                self._cycle_velocity_tracker.reset(resampled_ids)
         self._limit_running_commands()
         if self._gait_clock is not None:
             dt_vec = (~done_envs).astype(np.float32) * np.float32(self.step_dt)
@@ -839,6 +869,12 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             time_left=time_left,
         )
         new_command = np.asarray(self.command_b, dtype=np.float32)
+        if self._cycle_velocity_tracker is not None:
+            changed_ids = np.flatnonzero(
+                np.linalg.norm(new_command - prev_command, axis=1) > np.float32(1.0e-4)
+            ).astype(np.int64)
+            if changed_ids.size > 0:
+                self._cycle_velocity_tracker.reset(changed_ids)
         if self._gait_clock is not None and not np.array_equal(prev_command, new_command):
             if self._gait_clock_pre_step_snapshot is not None:
                 self._gait_clock.restore(self._gait_clock_pre_step_snapshot)
@@ -1756,6 +1792,46 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                     min_command=reward_cfg.turn_in_place_min_command,
                     max_command=reward_cfg.turn_in_place_max_command,
                 )
+        self._last_cycle_mean_sums = None
+        if (
+            "track_velocity_cycle_mean" in self._reward_term_names
+            and self._cycle_velocity_tracker is not None
+        ):
+            cyc_index = self._reward_term_names.index("track_velocity_cycle_mean")
+            if self._advance_task_time:
+                is_heading_env = np.asarray(
+                    getattr(state, "command_is_heading_env", np.zeros(self.num_envs, dtype=bool)),
+                    dtype=bool,
+                )
+                cyc_kernel, cyc_stats = self._cycle_velocity_tracker.step(
+                    command,
+                    lin_vel,
+                    ang_vel,
+                    step_dt=step_dt,
+                    clock_frequency=self._gait_clock.frequency if self._gait_clock is not None else None,
+                    default_period_s=reward_cfg.cycle_mean_default_period_s,
+                    min_steps=reward_cfg.cycle_mean_min_steps,
+                    max_steps=reward_cfg.cycle_mean_max_steps,
+                    lin_std=reward_cfg.cycle_mean_lin_vel_std,
+                    yaw_std=reward_cfg.cycle_mean_ang_vel_std,
+                    min_command=reward_cfg.cycle_mean_min_command,
+                    max_command=reward_cfg.cycle_mean_max_command,
+                    max_vx=reward_cfg.cycle_mean_max_vx,
+                    combine=reward_cfg.cycle_mean_combine,
+                    stepping_gate=stepping_gate,
+                    reset_on_command_change=(self.cfg_obj.command.source == "external"),
+                    is_heading_env=is_heading_env,
+                    collect_stats=bool(getattr(self, "collect_training_stats", False)),
+                )
+            else:
+                cyc_kernel = np.zeros((self.num_envs,), dtype=np.float32)
+                cyc_stats = None
+            self._set_reward_term(
+                terms,
+                "track_velocity_cycle_mean",
+                weights[cyc_index] * cyc_kernel,
+            )
+            self._last_cycle_mean_sums = cyc_stats
         self._last_low_speed_straight = None
         self._last_low_speed_straight_signed = None
         if getattr(self, "collect_training_stats", False):
@@ -1982,6 +2058,8 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             self._gait_clock.reset(env_ids)
         if self._turn_in_place_anchor is not None:
             self._turn_in_place_anchor.reset(env_ids)
+        if self._cycle_velocity_tracker is not None:
+            self._cycle_velocity_tracker.reset(env_ids)
         if any(self.cfg_obj.spawn_offset_xy):
             if not hasattr(self, "_spawn_placement"):
                 from gobot.sim.providers import CompiledSceneArtifact

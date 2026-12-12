@@ -122,6 +122,16 @@ class VelocityRewardCfg:
     turn_in_place_min_command: float = 0.04
     turn_in_place_max_command: float | None = None
     turn_in_place_combine: Literal["product", "mean"] = "product"
+    track_velocity_cycle_mean: float = 0.0
+    cycle_mean_lin_vel_std: float = 0.10
+    cycle_mean_ang_vel_std: float = 0.15
+    cycle_mean_min_command: float = 0.04
+    cycle_mean_max_command: float = 0.8
+    cycle_mean_max_vx: float | None = None
+    cycle_mean_combine: Literal["product", "mean"] = "product"
+    cycle_mean_default_period_s: float = 0.65
+    cycle_mean_min_steps: int = 20
+    cycle_mean_max_steps: int = 60
     upright: float = 1.0
     pose: float = 1.0
     body_ang_vel: float = 0.0
@@ -255,6 +265,48 @@ class VelocityRewardCfg:
         ):
             raise ValueError(
                 "turn_in_place_max_command must be None or finite and greater than turn_in_place_min_command"
+            )
+        if not math.isfinite(self.track_velocity_cycle_mean):
+            raise ValueError("track_velocity_cycle_mean must be finite")
+        if self.cycle_mean_combine not in ("product", "mean"):
+            raise ValueError(
+                f"cycle_mean_combine must be 'product' or 'mean', got {self.cycle_mean_combine!r}"
+            )
+        if not math.isfinite(self.cycle_mean_lin_vel_std) or self.cycle_mean_lin_vel_std <= 0.0:
+            raise ValueError("cycle_mean_lin_vel_std must be finite and positive")
+        if not math.isfinite(self.cycle_mean_ang_vel_std) or self.cycle_mean_ang_vel_std <= 0.0:
+            raise ValueError("cycle_mean_ang_vel_std must be finite and positive")
+        if not math.isfinite(self.cycle_mean_min_command) or self.cycle_mean_min_command < 0.0:
+            raise ValueError("cycle_mean_min_command must be finite and non-negative")
+        if (
+            not math.isfinite(self.cycle_mean_max_command)
+            or self.cycle_mean_max_command <= self.cycle_mean_min_command
+        ):
+            raise ValueError(
+                "cycle_mean_max_command must be finite and greater than cycle_mean_min_command"
+            )
+        if self.cycle_mean_max_vx is not None and (
+            not math.isfinite(self.cycle_mean_max_vx) or self.cycle_mean_max_vx <= 0.0
+        ):
+            raise ValueError("cycle_mean_max_vx must be None or finite and positive")
+        if (
+            not math.isfinite(self.cycle_mean_default_period_s)
+            or self.cycle_mean_default_period_s <= 0.0
+        ):
+            raise ValueError("cycle_mean_default_period_s must be finite and positive")
+        if (
+            isinstance(self.cycle_mean_min_steps, bool)
+            or not isinstance(self.cycle_mean_min_steps, int)
+            or self.cycle_mean_min_steps < 1
+        ):
+            raise ValueError("cycle_mean_min_steps must be a positive integer")
+        if (
+            isinstance(self.cycle_mean_max_steps, bool)
+            or not isinstance(self.cycle_mean_max_steps, int)
+            or self.cycle_mean_max_steps < self.cycle_mean_min_steps
+        ):
+            raise ValueError(
+                "cycle_mean_max_steps must be an integer >= cycle_mean_min_steps"
             )
 
 
