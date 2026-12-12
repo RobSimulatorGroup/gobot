@@ -360,6 +360,8 @@ class TrainingStatistics:
         self._has_turn_anchor_stats = False
         self.turn_in_place_kernel_sums = torch.zeros(6, device=device)
         self._has_turn_in_place_kernel_stats = False
+        self.cycle_mean_kernel_sums = torch.zeros(12, device=device)
+        self._has_cycle_mean_kernel_stats = False
         self.begin_update()
 
     def begin_update(self):
@@ -384,6 +386,8 @@ class TrainingStatistics:
         self._has_turn_anchor_stats = False
         self.turn_in_place_kernel_sums.zero_()
         self._has_turn_in_place_kernel_stats = False
+        self.cycle_mean_kernel_sums.zero_()
+        self._has_cycle_mean_kernel_stats = False
 
     def record(self, action, reward, done, stats):
         action = action.detach()
@@ -458,6 +462,15 @@ class TrainingStatistics:
                 torch.as_tensor(
                     stats['turn_in_place_kernel_sums'],
                     device=self.turn_in_place_kernel_sums.device,
+                    dtype=torch.float32,
+                )
+            )
+        if 'cycle_mean_kernel_sums' in stats and stats['cycle_mean_kernel_sums'] is not None:
+            self._has_cycle_mean_kernel_stats = True
+            self.cycle_mean_kernel_sums.add_(
+                torch.as_tensor(
+                    stats['cycle_mean_kernel_sums'],
+                    device=self.cycle_mean_kernel_sums.device,
                     dtype=torch.float32,
                 )
             )
@@ -560,6 +573,15 @@ class TrainingStatistics:
             log['TurnInPlaceKernel/pos_rms_lin_m_s'] = math.sqrt(max(tp[2] / tp[0], 0.0)) if tp[0] else None
             log['TurnInPlaceKernel/neg_mean'] = mean(tp[4], tp[3])
             log['TurnInPlaceKernel/neg_rms_lin_m_s'] = math.sqrt(max(tp[5] / tp[3], 0.0)) if tp[3] else None
+        if self._has_cycle_mean_kernel_stats:
+            cm = distributed.reduce(self.cycle_mean_kernel_sums)
+            log['CycleMeanKernel/active_ready_fraction'] = mean(cm[1], cm[0])
+            log['CycleMeanKernel/pure_turn_ready_fraction'] = mean(cm[4], cm[3])
+            log['CycleMeanKernel/straight_ready_fraction'] = mean(cm[6], cm[5])
+            log['CycleMeanKernel/heading_ready_fraction'] = mean(cm[8], cm[7])
+            log['CycleMeanKernel/mixed_ready_fraction'] = mean(cm[10], cm[9])
+            log['CycleMeanKernel/ready_mean'] = mean(cm[2], cm[1])
+            log['CycleMeanKernel/active_mean'] = mean(cm[11], cm[0])
         return {'episode_reward': mean(completed[0], episodes),
                 'episode_steps': mean(completed[1], episodes), 'episodes_completed': episodes,
                 'terrain_level': log['Curriculum/terrain_levels/mean'], 'log': log}
@@ -580,6 +602,8 @@ def format_training_log(metrics, *, target_iteration, remaining_iterations, aver
                        ('entropy', 'Mean entropy'), ('episode_reward', 'Mean reward'),
                        ('episode_steps', 'Mean episode length (steps)'), ('action_std', 'Mean action std')):
         add(label, metrics.get(key))
+    if metrics.get('explained_variance') is not None:
+        add('Mean explained variance', metrics.get('explained_variance'))
     add('Learning rate', metrics['learning_rate'], '.6g')
     add('GPUs', metrics['world_size'], 'd')
     add('Environments', metrics['total_num_envs'], ',d')

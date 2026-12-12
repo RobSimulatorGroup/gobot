@@ -136,6 +136,28 @@ def _canonical_task_identity(cfg):
             rewards.pop('turn_in_place_max_command', None)
         if rewards.get('turn_in_place_combine') == 'product':
             rewards.pop('turn_in_place_combine', None)
+        # Omit opt-in causal 1-cycle velocity-tracking defaults so unchanged
+        # legacy recipes retain their commit-910f09b training signature.
+        if rewards.get('track_velocity_cycle_mean') == 0.0:
+            rewards.pop('track_velocity_cycle_mean', None)
+        if rewards.get('cycle_mean_lin_vel_std') == 0.10:
+            rewards.pop('cycle_mean_lin_vel_std', None)
+        if rewards.get('cycle_mean_ang_vel_std') == 0.15:
+            rewards.pop('cycle_mean_ang_vel_std', None)
+        if rewards.get('cycle_mean_min_command') == 0.04:
+            rewards.pop('cycle_mean_min_command', None)
+        if rewards.get('cycle_mean_max_command') == 0.8:
+            rewards.pop('cycle_mean_max_command', None)
+        if rewards.get('cycle_mean_max_vx') is None:
+            rewards.pop('cycle_mean_max_vx', None)
+        if rewards.get('cycle_mean_combine') == 'product':
+            rewards.pop('cycle_mean_combine', None)
+        if rewards.get('cycle_mean_default_period_s') == 0.65:
+            rewards.pop('cycle_mean_default_period_s', None)
+        if rewards.get('cycle_mean_min_steps') == 20:
+            rewards.pop('cycle_mean_min_steps', None)
+        if rewards.get('cycle_mean_max_steps') == 60:
+            rewards.pop('cycle_mean_max_steps', None)
     gait_clock = task_identity.get('gait_clock')
     if isinstance(gait_clock, dict) and gait_clock.get('enabled') is False:
         task_identity.pop('gait_clock', None)

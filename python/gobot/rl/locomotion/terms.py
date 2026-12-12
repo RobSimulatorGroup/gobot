@@ -343,3 +343,344 @@ class TurnInPlaceAnchorTracker:
             dtype=np.float32,
         )
         return excess, stats
+
+
+def cycle_mean_window_steps(
+    xp,
+    *,
+    frequency,
+    step_dt: float,
+    min_steps: int = 20,
+    max_steps: int = 60,
+):
+    """Deterministic causal cycle window length in control steps (NumPy & Torch parity).
+
+    Evaluates ``floor(1.0 / max(float64(frequency) * float64(step_dt), 1e-6) + 0.5 - 1e-6)``
+    in float64 before clamping to ``[min_steps, max_steps]``. Subtracting ``1e-6``
+    before ``floor`` deterministically breaks exact half-integer boundaries downward
+    (e.g. ``0.65 s / 0.02 s = 32.5 -> 32`` and ``0.58 s / 0.02 s = 29.0 -> 29``)
+    identically across NumPy float64, Torch CPU float32, and Torch CUDA float32.
+    """
+    dt = float(step_dt)
+    lo = int(min_steps)
+    hi = int(max_steps)
+    if xp is np:
+        freq64 = np.asarray(frequency, dtype=np.float64)
+        denom = np.maximum(freq64 * dt, 1.0e-6)
+        raw = np.floor(1.0 / denom + 0.5 - 1.0e-6).astype(np.int64)
+        return np.clip(raw, lo, hi)
+    freq64 = frequency.to(dtype=xp.float64)
+    denom = xp.clamp(freq64 * dt, min=1.0e-6)
+    raw = xp.floor(1.0 / denom + 0.5 - 1.0e-6).to(dtype=xp.long)
+    return xp.clamp(raw, min=lo, max=hi)
+
+
+class CausalCycleVelocityTracker:
+    """Strictly causal past-only 1-gait-cycle velocity-tracking kernel (NumPy or Torch).
+
+    Maintains a per-environment ring buffer of body-frame velocity tracking errors
+    ``(vx - cmd_vx, vy - cmd_vy, wz - cmd_wz)``. Under a constant command over the
+    past ``W`` steps this is algebraically identical to ``mean(v) - cmd``, while
+    under continuously modulated commands (e.g. ``heading_command`` updating
+    ``cmd_wz`` every step) it tracks the mean cycle error cleanly without lag or
+    spurious history resets.
+
+    History clears on ``reset(env_ids)`` (episode reset, internal command
+    resampling, or external ``set_command`` changes) and optionally on step-to-step
+    command changes when ``reset_on_command_change=True`` (external command mode).
+    Outputs 0 during the first cycle while ``age < W`` (``warmup_zero``), then
+    scores the full past-``W``-step mean error with a mirror-invariant Gaussian
+    kernel gated by the command speed band and optional ``stepping_gate``.
+    """
+
+    def __init__(
+        self,
+        num_envs: int,
+        *,
+        capacity: int = 60,
+        backend: str = "numpy",
+        device=None,
+    ) -> None:
+        self.num_envs = int(num_envs)
+        self.capacity = int(capacity)
+        if self.capacity < 1:
+            raise ValueError("capacity must be a positive integer")
+        self.backend = str(backend)
+        if self.backend == "torch":
+            import torch
+
+            self._torch = torch
+            self._device = device
+            self.error_buffer = torch.zeros(
+                (self.num_envs, self.capacity, 3), dtype=torch.float32, device=device
+            )
+            self.write_idx = torch.zeros((self.num_envs,), dtype=torch.long, device=device)
+            self.age = torch.zeros((self.num_envs,), dtype=torch.long, device=device)
+            self.prev_command = torch.zeros((self.num_envs, 3), dtype=torch.float32, device=device)
+            self.has_prev_command = torch.zeros((self.num_envs,), dtype=torch.bool, device=device)
+            self._env_arange = torch.arange(self.num_envs, dtype=torch.long, device=device)
+            self._offsets = torch.arange(self.capacity, dtype=torch.long, device=device)
+        elif self.backend == "numpy":
+            self._torch = None
+            self._device = None
+            self.error_buffer = np.zeros((self.num_envs, self.capacity, 3), dtype=np.float32)
+            self.write_idx = np.zeros((self.num_envs,), dtype=np.int64)
+            self.age = np.zeros((self.num_envs,), dtype=np.int64)
+            self.prev_command = np.zeros((self.num_envs, 3), dtype=np.float32)
+            self.has_prev_command = np.zeros((self.num_envs,), dtype=bool)
+            self._env_arange = np.arange(self.num_envs, dtype=np.int64)
+            self._offsets = np.arange(self.capacity, dtype=np.int64)
+        else:
+            raise ValueError(f"Unknown backend {backend!r}; expected 'numpy' or 'torch'")
+
+    def reset(self, env_ids=None) -> None:
+        if env_ids is None:
+            idx = slice(None)
+        elif self.backend == "torch":
+            if env_ids.numel() == 0:
+                return
+            idx = env_ids
+        else:
+            idx = np.asarray(env_ids, dtype=np.int64).reshape(-1)
+            if idx.size == 0:
+                return
+        self.error_buffer[idx] = 0.0
+        self.write_idx[idx] = 0
+        self.age[idx] = 0
+        self.prev_command[idx] = 0.0
+        self.has_prev_command[idx] = False
+
+    def step(
+        self,
+        command,
+        linear_velocity_body,
+        angular_velocity_body,
+        *,
+        step_dt: float,
+        clock_frequency=None,
+        default_period_s: float = 0.65,
+        min_steps: int = 20,
+        max_steps: int = 60,
+        lin_std: float = 0.10,
+        yaw_std: float = 0.15,
+        min_command: float = 0.04,
+        max_command: float = 0.8,
+        max_vx: float | None = None,
+        combine: str = "product",
+        stepping_gate=None,
+        reset_on_command_change: bool = False,
+        command_change_tol: float = 1.0e-4,
+        is_heading_env=None,
+        collect_stats: bool = False,
+    ):
+        if int(max_steps) > self.capacity:
+            raise ValueError(
+                f"cycle_mean_max_steps ({max_steps}) exceeds tracker capacity ({self.capacity})"
+            )
+        lin_std2 = max(float(lin_std) ** 2, 1.0e-6)
+        yaw_std2 = max(float(yaw_std) ** 2, 1.0e-6)
+        min_cmd = float(min_command)
+        max_cmd = float(max_command)
+        default_freq = 1.0 / max(float(default_period_s), 1.0e-6)
+
+        if self.backend == "torch":
+            torch = self._torch
+            cmd = command.to(dtype=torch.float32)
+            lin = linear_velocity_body.to(dtype=torch.float32)
+            ang = angular_velocity_body.to(dtype=torch.float32)
+            if reset_on_command_change:
+                delta_cmd = torch.linalg.vector_norm(cmd - self.prev_command, dim=1)
+                changed = self.has_prev_command & (delta_cmd > float(command_change_tol))
+                self.age.copy_(torch.where(changed, torch.zeros_like(self.age), self.age))
+                self.write_idx.copy_(
+                    torch.where(changed, torch.zeros_like(self.write_idx), self.write_idx)
+                )
+            self.prev_command.copy_(cmd)
+            self.has_prev_command.fill_(True)
+
+            err = torch.stack(
+                (lin[:, 0] - cmd[:, 0], lin[:, 1] - cmd[:, 1], ang[:, 2] - cmd[:, 2]), dim=1
+            )
+            self.error_buffer[self._env_arange, self.write_idx] = err
+            self.write_idx.copy_((self.write_idx + 1) % self.capacity)
+            self.age.add_(1)
+
+            if clock_frequency is None:
+                freq = torch.full(
+                    (self.num_envs,), default_freq, dtype=torch.float32, device=self._device
+                )
+            else:
+                freq = clock_frequency.to(dtype=torch.float32)
+            win = cycle_mean_window_steps(
+                torch,
+                frequency=freq,
+                step_dt=step_dt,
+                min_steps=min_steps,
+                max_steps=max_steps,
+            )
+
+            idx = (self.write_idx.unsqueeze(1) - 1 - self._offsets.unsqueeze(0)) % self.capacity
+            mask = (self._offsets.unsqueeze(0) < win.unsqueeze(1)).to(dtype=torch.float32)
+            gathered = self.error_buffer[self._env_arange.unsqueeze(1), idx]
+            mean_err = (gathered * mask.unsqueeze(2)).sum(dim=1) / win.to(dtype=torch.float32).unsqueeze(1)
+
+            lin_err2 = mean_err[:, 0] * mean_err[:, 0] + mean_err[:, 1] * mean_err[:, 1]
+            yaw_err2 = mean_err[:, 2] * mean_err[:, 2]
+            if combine == "product":
+                kernel = torch.exp(-lin_err2 / lin_std2 - yaw_err2 / yaw_std2)
+            elif combine == "mean":
+                kernel = 0.5 * (torch.exp(-lin_err2 / lin_std2) + torch.exp(-yaw_err2 / yaw_std2))
+            else:
+                raise ValueError(
+                    f"Unknown cycle_mean_combine mode {combine!r}; expected 'product' or 'mean'"
+                )
+
+            cmd_xy_norm = (cmd[:, :2] * cmd[:, :2]).sum(dim=1).sqrt()
+            cmd_speed = cmd_xy_norm + cmd[:, 2].abs()
+            band_active = (cmd_speed > min_cmd) & (cmd_speed <= max_cmd)
+            if max_vx is not None:
+                band_active = band_active & (cmd[:, 0] <= float(max_vx))
+            ready = self.age >= win
+            active_ready = band_active & ready
+            out = kernel * active_ready.to(dtype=torch.float32)
+            if stepping_gate is not None:
+                out = out * stepping_gate.to(dtype=torch.float32)
+
+            if not collect_stats:
+                return out, None
+
+            xy_zero = (cmd[:, 0].abs() <= 1.0e-6) & (cmd[:, 1].abs() <= 1.0e-6)
+            pure_turn = band_active & xy_zero & (cmd[:, 2].abs() > 1.0e-6)
+            if is_heading_env is None:
+                heading_mask = torch.zeros_like(band_active)
+            else:
+                heading_mask = band_active & (~pure_turn) & is_heading_env.to(dtype=torch.bool)
+            straight = (
+                band_active
+                & (~pure_turn)
+                & (~heading_mask)
+                & (cmd[:, 0].abs() > 1.0e-6)
+                & (cmd[:, 1].abs() <= 1.0e-6)
+                & (cmd[:, 2].abs() <= 1.0e-6)
+            )
+            mixed = band_active & (~pure_turn) & (~heading_mask) & (~straight)
+            band_f = band_active.to(dtype=torch.float32)
+            ready_f = active_ready.to(dtype=torch.float32)
+            stats = torch.stack((
+                band_f.sum(),
+                ready_f.sum(),
+                (out * ready_f).sum(),
+                pure_turn.to(dtype=torch.float32).sum(),
+                (pure_turn & ready).to(dtype=torch.float32).sum(),
+                straight.to(dtype=torch.float32).sum(),
+                (straight & ready).to(dtype=torch.float32).sum(),
+                heading_mask.to(dtype=torch.float32).sum(),
+                (heading_mask & ready).to(dtype=torch.float32).sum(),
+                mixed.to(dtype=torch.float32).sum(),
+                (mixed & ready).to(dtype=torch.float32).sum(),
+                (out * band_f).sum(),
+            ))
+            return out, stats
+
+        cmd = np.asarray(command, dtype=np.float32)
+        lin = np.asarray(linear_velocity_body, dtype=np.float32)
+        ang = np.asarray(angular_velocity_body, dtype=np.float32)
+        if reset_on_command_change:
+            delta_cmd = np.linalg.norm(cmd - self.prev_command, axis=1)
+            changed = self.has_prev_command & (delta_cmd > np.float32(command_change_tol))
+            if np.any(changed):
+                self.age[changed] = 0
+                self.write_idx[changed] = 0
+        self.prev_command[...] = cmd
+        self.has_prev_command[...] = True
+
+        err = np.stack(
+            (lin[:, 0] - cmd[:, 0], lin[:, 1] - cmd[:, 1], ang[:, 2] - cmd[:, 2]), axis=1
+        ).astype(np.float32, copy=False)
+        self.error_buffer[self._env_arange, self.write_idx] = err
+        self.write_idx = (self.write_idx + 1) % self.capacity
+        self.age += 1
+
+        if clock_frequency is None:
+            freq = np.full((self.num_envs,), np.float32(default_freq), dtype=np.float32)
+        else:
+            freq = np.asarray(clock_frequency, dtype=np.float32)
+        win = cycle_mean_window_steps(
+            np,
+            frequency=freq,
+            step_dt=step_dt,
+            min_steps=min_steps,
+            max_steps=max_steps,
+        )
+
+        idx = (self.write_idx[:, None] - 1 - self._offsets[None, :]) % self.capacity
+        mask = (self._offsets[None, :] < win[:, None]).astype(np.float32)
+        gathered = self.error_buffer[self._env_arange[:, None], idx]
+        mean_err = np.sum(gathered * mask[:, :, None], axis=1) / win.astype(np.float32)[:, None]
+
+        lin_err2 = mean_err[:, 0] * mean_err[:, 0] + mean_err[:, 1] * mean_err[:, 1]
+        yaw_err2 = mean_err[:, 2] * mean_err[:, 2]
+        if combine == "product":
+            kernel = np.exp(-lin_err2 / np.float32(lin_std2) - yaw_err2 / np.float32(yaw_std2)).astype(np.float32)
+        elif combine == "mean":
+            kernel = (
+                np.float32(0.5)
+                * (
+                    np.exp(-lin_err2 / np.float32(lin_std2))
+                    + np.exp(-yaw_err2 / np.float32(yaw_std2))
+                )
+            ).astype(np.float32)
+        else:
+            raise ValueError(
+                f"Unknown cycle_mean_combine mode {combine!r}; expected 'product' or 'mean'"
+            )
+
+        cmd_xy_norm = np.sqrt(np.sum(cmd[:, :2] * cmd[:, :2], axis=1))
+        cmd_speed = cmd_xy_norm + np.abs(cmd[:, 2])
+        band_active = (cmd_speed > min_cmd) & (cmd_speed <= max_cmd)
+        if max_vx is not None:
+            band_active = band_active & (cmd[:, 0] <= float(max_vx))
+        ready = self.age >= win
+        active_ready = band_active & ready
+        out = (kernel * active_ready.astype(np.float32)).astype(np.float32)
+        if stepping_gate is not None:
+            out = (out * np.asarray(stepping_gate, dtype=np.float32)).astype(np.float32)
+
+        if not collect_stats:
+            return out, None
+
+        xy_zero = (np.abs(cmd[:, 0]) <= 1.0e-6) & (np.abs(cmd[:, 1]) <= 1.0e-6)
+        pure_turn = band_active & xy_zero & (np.abs(cmd[:, 2]) > 1.0e-6)
+        if is_heading_env is None:
+            heading_mask = np.zeros_like(band_active)
+        else:
+            heading_mask = band_active & (~pure_turn) & np.asarray(is_heading_env, dtype=bool)
+        straight = (
+            band_active
+            & (~pure_turn)
+            & (~heading_mask)
+            & (np.abs(cmd[:, 0]) > 1.0e-6)
+            & (np.abs(cmd[:, 1]) <= 1.0e-6)
+            & (np.abs(cmd[:, 2]) <= 1.0e-6)
+        )
+        mixed = band_active & (~pure_turn) & (~heading_mask) & (~straight)
+        band_f = band_active.astype(np.float32)
+        ready_f = active_ready.astype(np.float32)
+        stats = np.asarray(
+            (
+                float(band_f.sum()),
+                float(ready_f.sum()),
+                float((out * ready_f).sum()),
+                float(pure_turn.astype(np.float32).sum()),
+                float((pure_turn & ready).astype(np.float32).sum()),
+                float(straight.astype(np.float32).sum()),
+                float((straight & ready).astype(np.float32).sum()),
+                float(heading_mask.astype(np.float32).sum()),
+                float((heading_mask & ready).astype(np.float32).sum()),
+                float(mixed.astype(np.float32).sum()),
+                float((mixed & ready).astype(np.float32).sum()),
+                float((out * band_f).sum()),
+            ),
+            dtype=np.float32,
+        )
+        return out, stats

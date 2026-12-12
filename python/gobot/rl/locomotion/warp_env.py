@@ -47,6 +47,7 @@ from .config import VELOCITY_REWARD_TERM_NAMES, VelocityTaskCfg
 from .domain_randomization import apply_warp_startup_domain_randomization
 from .gait_clock import BipedalGaitClock
 from .terms import (
+    CausalCycleVelocityTracker,
     TurnInPlaceAnchorTracker,
     gait_contact_match_reward,
     locomotion_failure_mask,
@@ -342,6 +343,8 @@ class WarpVelocityEnv:
             extra_reward_terms.append("turn_in_place_anchor")
         if float(self.cfg_obj.rewards.track_turn_in_place) != 0.0:
             extra_reward_terms.append("track_turn_in_place")
+        if float(self.cfg_obj.rewards.track_velocity_cycle_mean) != 0.0:
+            extra_reward_terms.append("track_velocity_cycle_mean")
         self._reward_term_names = VELOCITY_REWARD_TERM_NAMES + tuple(extra_reward_terms)
         self._training_low_speed_sums: torch.Tensor | None = None
         self._training_low_speed_max: torch.Tensor | None = None
@@ -351,9 +354,20 @@ class WarpVelocityEnv:
         self._training_pure_turn_tracking: torch.Tensor | None = None
         self._training_turn_anchor_sums: torch.Tensor | None = None
         self._training_turn_in_place_sums: torch.Tensor | None = None
+        self._training_cycle_mean_sums: torch.Tensor | None = None
         self._turn_in_place_anchor: TurnInPlaceAnchorTracker | None = (
             TurnInPlaceAnchorTracker(self.num_envs, backend="torch", device=self._torch_device)
             if float(self.cfg_obj.rewards.turn_in_place_anchor) != 0.0
+            else None
+        )
+        self._cycle_velocity_tracker: CausalCycleVelocityTracker | None = (
+            CausalCycleVelocityTracker(
+                self.num_envs,
+                capacity=self.cfg_obj.rewards.cycle_mean_max_steps,
+                backend="torch",
+                device=self._torch_device,
+            )
+            if float(self.cfg_obj.rewards.track_velocity_cycle_mean) != 0.0
             else None
         )
         self._gait_clock: BipedalGaitClock | None = (
@@ -1098,6 +1112,8 @@ class WarpVelocityEnv:
                 training_stats["turn_anchor_sums"] = self._training_turn_anchor_sums
             if self._training_turn_in_place_sums is not None:
                 training_stats["turn_in_place_kernel_sums"] = self._training_turn_in_place_sums
+            if self._training_cycle_mean_sums is not None:
+                training_stats["cycle_mean_kernel_sums"] = self._training_cycle_mean_sums
             info["training_stats"] = training_stats
         if transition_obs is not None:
             info["transition_observation"] = transition_obs
@@ -1286,6 +1302,13 @@ class WarpVelocityEnv:
             self._pre_stop_mode[entering_stop] = prev_mode[entering_stop]
             self._stop_time[entering_stop] = 0.0
         self._stop_time[~new_standing] = 0.0
+        if self._cycle_velocity_tracker is not None:
+            changed_ids = torch.nonzero(
+                torch.linalg.vector_norm(self._command - prev_command, dim=1) > 1.0e-4,
+                as_tuple=False,
+            ).flatten()
+            if changed_ids.numel() > 0:
+                self._cycle_velocity_tracker.reset(changed_ids)
         if self._gait_clock is not None and not bool(torch.equal(prev_command, self._command)):
             if self._gait_clock_pre_step_snapshot is not None:
                 self._gait_clock.restore(self._gait_clock_pre_step_snapshot)
@@ -1484,6 +1507,8 @@ class WarpVelocityEnv:
             self._gait_clock.reset(env_ids)
         if self._turn_in_place_anchor is not None:
             self._turn_in_place_anchor.reset(env_ids)
+        if self._cycle_velocity_tracker is not None:
+            self._cycle_velocity_tracker.reset(env_ids)
         self._reset_push_timers(env_ids)
 
     def _reset_contact_state(self, env_ids: torch.Tensor) -> None:
@@ -1710,6 +1735,8 @@ class WarpVelocityEnv:
             self._is_run_env[env_ids]=modes==5
             self._is_turn_in_place_env[env_ids]=modes==1
             self._command_counter[env_ids]+=1
+            if self._cycle_velocity_tracker is not None:
+                self._cycle_velocity_tracker.reset(env_ids)
             self._update_command_transition_state(
                 env_ids,
                 is_reset=is_reset,
@@ -1811,6 +1838,8 @@ class WarpVelocityEnv:
             self._is_turn_in_place_env[standing_ids] = False
         self._target_command[env_ids] = self._command[env_ids]
         self._command_counter[env_ids] += 1
+        if self._cycle_velocity_tracker is not None:
+            self._cycle_velocity_tracker.reset(env_ids)
         self._update_command_transition_state(
             env_ids,
             is_reset=is_reset,
@@ -2394,6 +2423,34 @@ class WarpVelocityEnv:
                     min_command=reward_cfg.turn_in_place_min_command,
                     max_command=reward_cfg.turn_in_place_max_command,
                 )
+        self._training_cycle_mean_sums = None
+        if (
+            "track_velocity_cycle_mean" in self._reward_term_names
+            and self._cycle_velocity_tracker is not None
+        ):
+            cyc_index = self._reward_term_names.index("track_velocity_cycle_mean")
+            cyc_kernel, cyc_stats = self._cycle_velocity_tracker.step(
+                self._command,
+                linear_body,
+                angular_body,
+                step_dt=self.step_dt,
+                clock_frequency=self._gait_clock.frequency if self._gait_clock is not None else None,
+                default_period_s=reward_cfg.cycle_mean_default_period_s,
+                min_steps=reward_cfg.cycle_mean_min_steps,
+                max_steps=reward_cfg.cycle_mean_max_steps,
+                lin_std=reward_cfg.cycle_mean_lin_vel_std,
+                yaw_std=reward_cfg.cycle_mean_ang_vel_std,
+                min_command=reward_cfg.cycle_mean_min_command,
+                max_command=reward_cfg.cycle_mean_max_command,
+                max_vx=reward_cfg.cycle_mean_max_vx,
+                combine=reward_cfg.cycle_mean_combine,
+                stepping_gate=stepping_gate,
+                reset_on_command_change=(self.cfg_obj.command.source == "external"),
+                is_heading_env=self._is_heading_env,
+                collect_stats=bool(getattr(self, "collect_training_stats", False)),
+            )
+            terms[:, cyc_index] = self._reward_weights[cyc_index] * cyc_kernel
+            self._training_cycle_mean_sums = cyc_stats
         self._training_low_speed_straight = None
         self._training_low_speed_straight_signed = None
         if getattr(self, "collect_training_stats", False):
