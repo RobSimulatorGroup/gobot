@@ -164,6 +164,8 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         self._last_low_speed_kernel: np.ndarray | None = None
         self._last_stepping_gate_sums: np.ndarray | None = None
         self._last_low_speed_straight: np.ndarray | None = None
+        self._last_low_speed_straight_signed: np.ndarray | None = None
+        self._applied_low_speed_straight_prob: float | None = None
         self._last_pure_turn_tracking: np.ndarray | None = None
         self._last_turn_anchor_sums: np.ndarray | None = None
         self._last_turn_in_place_sums: np.ndarray | None = None
@@ -521,6 +523,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         profile_marks = self._new_profile_marks()
         self.common_step_counter += 1
         self.profile_step_counter += 1
+        self._sync_low_speed_straight_sampling()
         motion_before = None
         if self._motion_spec is not None:
             from .motion import motion_features
@@ -605,6 +608,8 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 training_stats["stepping_gate_sums"] = self._last_stepping_gate_sums
             if self._last_low_speed_straight is not None:
                 training_stats["command_low_speed_straight"] = self._last_low_speed_straight
+            if self._last_low_speed_straight_signed is not None:
+                training_stats["command_low_speed_straight_signed"] = self._last_low_speed_straight_signed
             if self._last_pure_turn_tracking is not None:
                 training_stats["pure_turn_tracking_sums"] = self._last_pure_turn_tracking
             if self._last_turn_anchor_sums is not None:
@@ -1254,8 +1259,38 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             rel_turn_in_place_envs=command_cfg.rel_turn_in_place_envs,
             stand_exit_turn_in_place_prob=command_cfg.stand_exit_turn_in_place_prob,
             turn_in_place_deadband=command_cfg.turn_in_place_deadband,
+            rel_low_speed_straight_envs=self._effective_low_speed_straight_prob(),
+            low_speed_straight_speed_min=command_cfg.low_speed_straight_speed_range[0],
+            low_speed_straight_speed_max=command_cfg.low_speed_straight_speed_range[1],
         )
+        self._applied_low_speed_straight_prob = self._effective_low_speed_straight_prob()
         self._apply_command_curriculum()
+
+    def _effective_low_speed_straight_prob(self) -> float:
+        command_cfg = self.cfg_obj.command
+        prob = float(command_cfg.rel_low_speed_straight_envs)
+        if prob <= 0.0:
+            return 0.0
+        if (
+            command_cfg.low_speed_straight_start_step > 0
+            and self.common_step_counter < command_cfg.low_speed_straight_start_step
+        ):
+            return 0.0
+        return prob
+
+    def _sync_low_speed_straight_sampling(self, *, force: bool = False) -> None:
+        if not hasattr(self, "backend"):
+            return
+        prob = self._effective_low_speed_straight_prob()
+        if not force and self._applied_low_speed_straight_prob == prob:
+            return
+        speed_lo, speed_hi = self.cfg_obj.command.low_speed_straight_speed_range
+        self.backend.set_command_low_speed_straight_sampling(
+            rel_low_speed_straight_envs=prob,
+            low_speed_straight_speed_min=speed_lo,
+            low_speed_straight_speed_max=speed_hi,
+        )
+        self._applied_low_speed_straight_prob = prob
 
     def _initialize_spawn_assignments(self) -> None:
         rows, cols = self._spawn_grid_shape
@@ -1314,6 +1349,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 run_velocity_x_min=self.cfg_obj.command.run_velocity_x[0],
                 run_velocity_x_max=self.cfg_obj.command.run_velocity_x[1],
             )
+            self._sync_low_speed_straight_sampling()
 
     def _reset_all(self):
         env_ids = np.arange(self.num_envs, dtype=np.int64)
@@ -1721,9 +1757,14 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                     max_command=reward_cfg.turn_in_place_max_command,
                 )
         self._last_low_speed_straight = None
+        self._last_low_speed_straight_signed = None
         if getattr(self, "collect_training_stats", False):
-            from .ops.training_log import low_speed_straight_statistics
+            from .ops.training_log import (
+                low_speed_straight_signed_statistics,
+                low_speed_straight_statistics,
+            )
             self._last_low_speed_straight = low_speed_straight_statistics(np, command=command)
+            self._last_low_speed_straight_signed = low_speed_straight_signed_statistics(np, command=command)
         # Match mjlab's reward manager: sanitize each weighted, dt-scaled term
         # before summation, while keeping the exposed term buffer as a rate.
         terms *= step_dt

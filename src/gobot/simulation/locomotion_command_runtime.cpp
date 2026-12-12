@@ -103,6 +103,19 @@ void LocomotionCommandRuntime::Configure(const LocomotionCommandConfig& config) 
     if (!std::isfinite(config.turn_in_place_deadband) || config.turn_in_place_deadband < 0.0) {
         throw std::invalid_argument("turn_in_place_deadband must be finite and nonnegative");
     }
+    if (!std::isfinite(config.low_speed_straight_environment_ratio) ||
+        config.low_speed_straight_environment_ratio < 0.0 ||
+        config.low_speed_straight_environment_ratio > 1.0) {
+        throw std::invalid_argument(
+                "low_speed_straight_environment_ratio must be finite and within [0, 1]");
+    }
+    if (!std::isfinite(config.low_speed_straight_speed_range[0]) ||
+        !std::isfinite(config.low_speed_straight_speed_range[1]) ||
+        config.low_speed_straight_speed_range[0] <= 0.0 ||
+        config.low_speed_straight_speed_range[1] < config.low_speed_straight_speed_range[0]) {
+        throw std::invalid_argument(
+                "low_speed_straight_speed_range must satisfy 0 < min <= max");
+    }
     config_ = config;
     config_.step_dt = std::max<RealType>(config.step_dt, 1.0e-9);
     const auto resampling_time = OrderedRange(config.resampling_time);
@@ -116,6 +129,8 @@ void LocomotionCommandRuntime::Configure(const LocomotionCommandConfig& config) 
     config_.turn_in_place_environment_ratio = ClampRatio(config.turn_in_place_environment_ratio);
     config_.stand_exit_turn_in_place_probability =
             ClampRatio(config.stand_exit_turn_in_place_probability);
+    SetLowSpeedStraightSampling(config.low_speed_straight_environment_ratio,
+                                config.low_speed_straight_speed_range);
     SetRunSampling(config.run_environment_ratio, config.run_velocity_x);
     config_.zero_small_xy_threshold = std::max<RealType>(0.0, config.zero_small_xy_threshold);
 
@@ -138,6 +153,25 @@ void LocomotionCommandRuntime::SetRunSampling(
     config_.run_velocity_x = {
             std::max<RealType>(0.0, ordered[0]),
             std::max<RealType>(0.0, ordered[1])};
+}
+
+void LocomotionCommandRuntime::SetLowSpeedStraightSampling(
+        RealType low_speed_straight_environment_ratio,
+        const std::array<RealType, 2>& speed_range) {
+    if (!std::isfinite(low_speed_straight_environment_ratio) ||
+        low_speed_straight_environment_ratio < 0.0 ||
+        low_speed_straight_environment_ratio > 1.0) {
+        throw std::invalid_argument(
+                "low_speed_straight_environment_ratio must be finite and within [0, 1]");
+    }
+    if (!std::isfinite(speed_range[0]) || !std::isfinite(speed_range[1]) ||
+        speed_range[0] <= 0.0 || speed_range[1] < speed_range[0]) {
+        throw std::invalid_argument(
+                "low_speed_straight_speed_range must satisfy 0 < min <= max");
+    }
+    config_.low_speed_straight_environment_ratio =
+            ClampRatio(low_speed_straight_environment_ratio);
+    config_.low_speed_straight_speed_range = {speed_range[0], speed_range[1]};
 }
 
 bool LocomotionCommandRuntime::IsConfigured() const {
@@ -356,6 +390,40 @@ void LocomotionCommandRuntime::SampleTurnInPlace(std::size_t environment_index) 
     turn_in_place_environment_mask_[environment_index] = 1;
 }
 
+void LocomotionCommandRuntime::SampleLowSpeedStraight(std::size_t environment_index) {
+    const std::size_t offset = environment_index * kCommandDimension;
+    const float pos_max = std::max(0.0f, ranges_[LinearVelocityXMax]);
+    const float neg_max = std::max(0.0f, -ranges_[LinearVelocityXMin]);
+    const float speed_low = std::max(0.0f, static_cast<float>(config_.low_speed_straight_speed_range[0]));
+    const float speed_high = std::max(speed_low, static_cast<float>(config_.low_speed_straight_speed_range[1]));
+    commands_[offset + 1] = 0.0f;
+    commands_[offset + 2] = 0.0f;
+    if (pos_max <= 0.0f && neg_max <= 0.0f) {
+        commands_[offset + 0] = 0.0f;
+    } else {
+        float sign = 1.0f;
+        float avail_max = pos_max;
+        if (pos_max > 0.0f && neg_max > 0.0f) {
+            sign = Uniform(environment_index, 0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f;
+            avail_max = sign > 0.0f ? pos_max : neg_max;
+        } else if (neg_max > 0.0f) {
+            sign = -1.0f;
+            avail_max = neg_max;
+        }
+        const float hi = std::min(avail_max, speed_high);
+        const float lo = std::min(hi, speed_low);
+        commands_[offset + 0] = sign * Uniform(environment_index, lo, hi);
+    }
+    for (std::size_t axis = 0; axis < kCommandDimension; ++axis) {
+        world_commands_[offset + axis] = commands_[offset + axis];
+    }
+    heading_environment_mask_[environment_index] = 0;
+    world_environment_mask_[environment_index] = 0;
+    forward_environment_mask_[environment_index] = 0;
+    run_environment_mask_[environment_index] = 0;
+    turn_in_place_environment_mask_[environment_index] = 0;
+}
+
 void LocomotionCommandRuntime::UpdateTransitionState(
         std::size_t environment_index,
         bool is_reset,
@@ -549,6 +617,16 @@ void LocomotionCommandRuntime::Resample(std::size_t environment_index, bool is_r
         if (Uniform(environment_index, 0.0f, 1.0f) <=
             static_cast<float>(config_.stand_exit_turn_in_place_probability)) {
             SampleTurnInPlace(environment_index);
+        }
+    }
+    if (config_.low_speed_straight_environment_ratio > 0.0 &&
+        standing_environment_mask_[environment_index] == 0 &&
+        forward_environment_mask_[environment_index] == 0 &&
+        run_environment_mask_[environment_index] == 0 &&
+        turn_in_place_environment_mask_[environment_index] == 0) {
+        if (Uniform(environment_index, 0.0f, 1.0f) <=
+            static_cast<float>(config_.low_speed_straight_environment_ratio)) {
+            SampleLowSpeedStraight(environment_index);
         }
     }
     if (standing_environment_mask_[environment_index] != 0) {

@@ -347,6 +347,7 @@ class WarpVelocityEnv:
         self._training_low_speed_max: torch.Tensor | None = None
         self._training_stepping_gate_sums: torch.Tensor | None = None
         self._training_low_speed_straight: torch.Tensor | None = None
+        self._training_low_speed_straight_signed: torch.Tensor | None = None
         self._training_pure_turn_tracking: torch.Tensor | None = None
         self._training_turn_anchor_sums: torch.Tensor | None = None
         self._training_turn_in_place_sums: torch.Tensor | None = None
@@ -1089,6 +1090,8 @@ class WarpVelocityEnv:
                 training_stats["stepping_gate_sums"] = self._training_stepping_gate_sums
             if self._training_low_speed_straight is not None:
                 training_stats["command_low_speed_straight"] = self._training_low_speed_straight
+            if self._training_low_speed_straight_signed is not None:
+                training_stats["command_low_speed_straight_signed"] = self._training_low_speed_straight_signed
             if self._training_pure_turn_tracking is not None:
                 training_stats["pure_turn_tracking_sums"] = self._training_pure_turn_tracking
             if self._training_turn_anchor_sums is not None:
@@ -1574,6 +1577,61 @@ class WarpVelocityEnv:
         self._is_run_env[turn_ids] = False
         self._is_turn_in_place_env[turn_ids] = True
 
+    def _effective_low_speed_straight_prob(self) -> float:
+        cfg = self.cfg_obj.command
+        prob = float(cfg.rel_low_speed_straight_envs)
+        if prob <= 0.0:
+            return 0.0
+        if (
+            cfg.low_speed_straight_start_step > 0
+            and self.common_step_counter < cfg.low_speed_straight_start_step
+        ):
+            return 0.0
+        return prob
+
+    def _sample_low_speed_straight(self, slow_ids: torch.Tensor) -> None:
+        if slow_ids.numel() == 0:
+            return
+        cfg = self.cfg_obj.command
+        count = int(slow_ids.numel())
+        x_min, x_max = sorted(float(v) for v in cfg.ranges.lin_vel_x)
+        pos_max = max(0.0, x_max)
+        neg_max = max(0.0, -x_min)
+        speed_low, speed_high = sorted(float(v) for v in cfg.low_speed_straight_speed_range)
+        speed_low = max(0.0, speed_low)
+        speed_high = max(speed_low, speed_high)
+        self._command[slow_ids, 1:] = 0.0
+        if pos_max <= 0.0 and neg_max <= 0.0:
+            self._command[slow_ids, 0] = 0.0
+        else:
+            if pos_max > 0.0 and neg_max > 0.0:
+                sign = torch.where(
+                    self._uniform((count,), 0.0, 1.0) < 0.5,
+                    torch.full((count,), -1.0, device=self._torch_device),
+                    torch.full((count,), 1.0, device=self._torch_device),
+                )
+                avail_max = torch.where(
+                    sign > 0.0,
+                    torch.full((count,), pos_max, device=self._torch_device),
+                    torch.full((count,), neg_max, device=self._torch_device),
+                )
+            elif pos_max > 0.0:
+                sign = torch.ones((count,), device=self._torch_device)
+                avail_max = torch.full((count,), pos_max, device=self._torch_device)
+            else:
+                sign = torch.full((count,), -1.0, device=self._torch_device)
+                avail_max = torch.full((count,), neg_max, device=self._torch_device)
+            hi = torch.clamp(avail_max, max=speed_high)
+            lo = torch.clamp(hi, max=speed_low)
+            mag = lo + (hi - lo) * self._uniform((count,), 0.0, 1.0)
+            self._command[slow_ids, 0] = sign * mag
+        self._command_world[slow_ids] = self._command[slow_ids]
+        self._is_heading_env[slow_ids] = False
+        self._is_world_env[slow_ids] = False
+        self._is_forward_env[slow_ids] = False
+        self._is_run_env[slow_ids] = False
+        self._is_turn_in_place_env[slow_ids] = False
+
     def _update_command_transition_state(
         self,
         env_ids: torch.Tensor,
@@ -1731,6 +1789,20 @@ class WarpVelocityEnv:
                             wz = self._command[stand_exit_ids, 2]
                             self._step_command_events[1].add_((wz > 0.0).sum().to(torch.float32))
                             self._step_command_events[2].add_((wz < 0.0).sum().to(torch.float32))
+        low_speed_prob = self._effective_low_speed_straight_prob()
+        if low_speed_prob > 0.0:
+            eligible_mask = (
+                (~self._is_standing_env[env_ids])
+                & (~self._is_forward_env[env_ids])
+                & (~self._is_run_env[env_ids])
+                & (~self._is_turn_in_place_env[env_ids])
+            )
+            eligible_ids = env_ids[eligible_mask]
+            if eligible_ids.numel() > 0:
+                draw = self._uniform((int(eligible_ids.numel()),), 0.0, 1.0) <= low_speed_prob
+                slow_ids = eligible_ids[draw]
+                if slow_ids.numel() > 0:
+                    self._sample_low_speed_straight(slow_ids)
         standing_ids = env_ids[self._is_standing_env[env_ids]]
         if standing_ids.numel() > 0:
             self._command[standing_ids] = 0.0
@@ -2323,9 +2395,16 @@ class WarpVelocityEnv:
                     max_command=reward_cfg.turn_in_place_max_command,
                 )
         self._training_low_speed_straight = None
+        self._training_low_speed_straight_signed = None
         if getattr(self, "collect_training_stats", False):
-            from .ops.training_log import low_speed_straight_statistics
+            from .ops.training_log import (
+                low_speed_straight_signed_statistics,
+                low_speed_straight_statistics,
+            )
             self._training_low_speed_straight = low_speed_straight_statistics(
+                torch, command=self._command
+            )
+            self._training_low_speed_straight_signed = low_speed_straight_signed_statistics(
                 torch, command=self._command
             )
         # Match mjlab RewardManager: sanitize each weighted, dt-scaled term.
