@@ -145,7 +145,8 @@ GOBOT_REGISTRATION {
                     AddMetaPropertyInfo(
                             PropertyInfo()
                                 .SetUsageFlags(PropertyUsageFlags::Storage)
-                                .SetRestorePriority(10)))
+                                .SetRestorePriority(10)
+                                .SetInstanceOverridable(false)))
             .property("surface_color", &MeshInstance3D::GetSurfaceColor, &MeshInstance3D::SetSurfaceColor)
             .property("visible_in_rgb", &MeshInstance3D::IsVisibleInRgb, &MeshInstance3D::SetVisibleInRgb)
             .property("cast_shadow", &MeshInstance3D::IsCastShadow, &MeshInstance3D::SetCastShadow);

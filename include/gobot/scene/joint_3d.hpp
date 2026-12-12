@@ -169,6 +169,11 @@ public:
             const std::string& property_name,
             Variant* out_value) const override;
 
+    bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value = nullptr) const override;
+
 private:
     RealType ClampJointPosition(RealType joint_position) const;
 

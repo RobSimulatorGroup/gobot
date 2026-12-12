@@ -9,6 +9,7 @@
 #include "gobot/core/registration.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace gobot {
 
@@ -39,6 +40,41 @@ void Environment3D::SetEnvironmentIntensity(RealType intensity) {
     environment_intensity_ = std::max<RealType>(0.0, intensity);
 }
 RealType Environment3D::GetEnvironmentIntensity() const { return environment_intensity_; }
+
+bool Environment3D::ValidatePropertyValue(
+        const std::string& property_name,
+        const Variant& value,
+        Variant* out_accepted_value) const {
+    if (!value.is_valid()) {
+        return false;
+    }
+
+    if (property_name == "ambient_intensity" || property_name == "environment_intensity") {
+        bool ok = false;
+        const RealType intensity = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(intensity)) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(std::max<RealType>(0.0, intensity));
+        }
+        return true;
+    }
+
+    if (property_name == "exposure") {
+        bool ok = false;
+        const RealType exposure = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(exposure)) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(std::max<RealType>(0.001, exposure));
+        }
+        return true;
+    }
+
+    return Node3D::ValidatePropertyValue(property_name, value, out_accepted_value);
+}
 
 } // namespace gobot
 

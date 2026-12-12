@@ -7,16 +7,30 @@
 
 #pragma once
 
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
 #include "gobot/core/io/resource.hpp"
+#include "gobot/scene/node_path.hpp"
 
 namespace gobot {
 
 class Node;
 class PackedScene;
 
+struct PropertyOverride {
+    NodePath target;       // "." for the instance root; relative path for descendants
+    std::string property;
+    Variant value;
+};
+
 class GOBOT_EXPORT SceneState : public RefCounted {
     GOBCLASS(SceneState, RefCounted)
 public:
+    using PropertyOverride = gobot::PropertyOverride;
+
     struct PropertyData {
         std::string name;
         Variant value;
@@ -28,6 +42,7 @@ public:
         int parent = -1;
         Ref<PackedScene> instance;
         std::vector<PropertyData> properties;
+        std::vector<PropertyOverride> overrides;
     };
 
     std::size_t GetNodeCount() const;
@@ -40,8 +55,11 @@ public:
 
     void Clear();
 
+    [[nodiscard]] std::uint64_t GetRevision() const noexcept;
+
 private:
     std::vector<NodeData> nodes_;
+    std::uint64_t revision_{1};
 };
 
 class GOBOT_EXPORT PackedScene : public Resource {
@@ -53,6 +71,7 @@ public:
     };
 
     PackedScene();
+    ~PackedScene() override;
 
     Ref<SceneState> GetState() const;
     void SetState(const Ref<SceneState>& state);
@@ -61,8 +80,26 @@ public:
 
     Node* Instantiate() const;
 
+    static bool NormalizeOverrideTarget(const NodePath& target, NodePath* out_normalized);
+
+    [[nodiscard]] bool HasNodePath(const NodePath& target) const;
+
+    bool TryGetInheritedProperty(
+            const NodePath& target,
+            const std::string& property,
+            Variant* out_value) const;
+
+    [[nodiscard]] Variant GetInheritedProperty(
+            const NodePath& target,
+            const std::string& property) const;
+
 private:
+    struct InheritedPropertyCache;
+
+    const InheritedPropertyCache& EnsureInheritedPropertyCache() const;
+
     Ref<SceneState> state_;
+    mutable std::unique_ptr<InheritedPropertyCache> inherited_property_cache_;
 };
 
 }

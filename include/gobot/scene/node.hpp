@@ -29,6 +29,15 @@ enum class PropertySerializationAction {
     Skip
 };
 
+struct SceneInstanceOverrideTarget {
+    Node* instance_root = nullptr;
+    NodePath target_path;
+
+    [[nodiscard]] bool IsValid() const {
+        return instance_root != nullptr && !target_path.IsEmpty();
+    }
+};
+
 class GOBOT_EXPORT Node : public Object {
     GOBCLASS(Node, Object)
 /**
@@ -281,6 +290,29 @@ public:
     void SetSceneInstance(const Ref<PackedScene>& scene);
     Ref<PackedScene> GetSceneInstance() const;
 
+    static Node* FindOutermostSceneInstance(Node* node, const Node* scene_root = nullptr);
+    static const Node* FindOutermostSceneInstance(const Node* node, const Node* scene_root = nullptr);
+    static SceneInstanceOverrideTarget ResolvePropertyOverrideTarget(
+            Node* node,
+            const Node* scene_root = nullptr);
+
+    bool SetPropertyOverride(const NodePath& target, const std::string& property, const Variant& value);
+    bool ClearPropertyOverride(const NodePath& target, const std::string& property);
+    [[nodiscard]] bool HasPropertyOverride(const NodePath& target, const std::string& property) const;
+    bool TryGetPropertyOverride(
+            const NodePath& target,
+            const std::string& property,
+            Variant* out_value) const;
+    [[nodiscard]] Variant GetInheritedProperty(
+            const NodePath& target,
+            const std::string& property) const;
+    bool TryGetInheritedProperty(
+            const NodePath& target,
+            const std::string& property,
+            Variant* out_value) const;
+    [[nodiscard]] const std::vector<PropertyOverride>& GetPropertyOverrides() const;
+    void ClearAllPropertyOverrides();
+
     void SetScript(const Ref<PythonScript>& script);
     Ref<PythonScript> GetScript() const;
 
@@ -292,6 +324,11 @@ public:
             const Node* child,
             const std::string& property_name,
             Variant* out_value) const;
+
+    virtual bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value = nullptr) const;
 
 protected:
     void NotificationCallBack(NotificationType notification);
@@ -315,7 +352,28 @@ private:
     bool detached_owned_by_caller_ = false;
     mutable NodePath path_cache_;
     Ref<PackedScene> scene_instance_;
+    std::unique_ptr<std::vector<PropertyOverride>> scene_instance_overrides_;
     Ref<PythonScript> script_;
+
+    void StorePropertyOverrideRecord(
+            const NodePath& normalized_target,
+            const std::string& property,
+            Variant value);
+
+    struct PendingPropertyRestore {
+        Node* target_node = nullptr;
+        std::string property;
+        Variant value;
+        PropertyInfo info;
+    };
+
+    void ReapplyTargetProperties(
+            const NodePath& normalized_target,
+            Node* target_node,
+            const std::vector<std::string>& explicit_properties,
+            int dependent_after_priority,
+            bool include_deferred_dependents,
+            std::vector<PendingPropertyRestore>* out_deferred_restores) const;
 
     void PrintTreePretty(const std::string &prefix, bool last);
     void PrintTree(const Node *node);
@@ -323,6 +381,7 @@ private:
     Node *GetChildByName(const std::string& name) const;
 
     friend class SceneTree;
+    friend class PackedScene;
 
     void SetTree(SceneTree *tree);
 

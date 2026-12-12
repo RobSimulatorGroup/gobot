@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <gobot/core/registration.hpp>
+#include <gobot/rendering/render_server.hpp>
 #include <gobot/scene/deformable_attachment_3d.hpp>
 #include <gobot/scene/node.hpp>
 #include <gobot/scene/node_3d.hpp>
@@ -14,12 +15,17 @@
 #include <gobot/scene/joint_3d.hpp>
 #include <gobot/scene/link_3d.hpp>
 #include <gobot/scene/light_3d.hpp>
+#include <gobot/scene/mesh_instance_3d.hpp>
 #include <gobot/scene/robot_3d.hpp>
 #include <gobot/scene/rigid_body_3d.hpp>
+#include <gobot/scene/sensor_3d.hpp>
+#include <gobot/scene/resources/material.hpp>
 #include <gobot/scene/resources/packed_scene.hpp>
+#include <gobot/scene/resources/primitive_mesh.hpp>
 #include <gobot/scene/velocity_command_debug_3d.hpp>
 
 #include <algorithm>
+#include <limits>
 
 namespace {
 
@@ -414,10 +420,14 @@ class CustomSerializationHookNode : public Node {
     GOBCLASS(CustomSerializationHookNode, Node)
 
 public:
-    CustomSerializationHookNode() { ++s_live_count_; }
+    CustomSerializationHookNode() {
+        ++s_live_count_;
+        ++s_ctor_count_;
+    }
     ~CustomSerializationHookNode() override { --s_live_count_; }
 
     static int LiveCount() { return s_live_count_; }
+    static int CtorCount() { return s_ctor_count_; }
 
     void SetFirstValue(int value) {
         first_value_ = value;
@@ -490,12 +500,36 @@ private:
     std::vector<std::string> restore_log_;
     std::size_t child_count_when_deferred_applied_ = 0;
     inline static int s_live_count_ = 0;
+    inline static int s_ctor_count_ = 0;
+};
+
+class SilentRejectSetterNode : public Node {
+    GOBCLASS(SilentRejectSetterNode, Node)
+
+public:
+    void SetPositiveValue(double value) {
+        if (value < 0.0) {
+            return;
+        }
+        positive_value_ = value;
+    }
+
+    [[nodiscard]] double GetPositiveValue() const { return positive_value_; }
+
+private:
+    double positive_value_ = 10.0;
 };
 
 } // namespace
 } // namespace gobot
 
 GOBOT_REGISTRATION {
+    Class_<SilentRejectSetterNode>("SilentRejectSetterNode")
+            .constructor()(CtorAsRawPtr)
+            .property("positive_value",
+                      &SilentRejectSetterNode::GetPositiveValue,
+                      &SilentRejectSetterNode::SetPositiveValue);
+
     Class_<CustomSerializationHookNode>("CustomSerializationHookNode")
             .constructor()(CtorAsRawPtr)
             .property("first_value",
@@ -712,4 +746,797 @@ TEST(TestPackedScene, pack_mode_expand_instances_flattens_nested_instances_witho
 
     gobot::Object::Delete(world);
     gobot::Object::Delete(runtime_world);
+}
+
+namespace {
+
+gobot::Ref<gobot::PackedScene> BuildRobotKneePrefab(double knee_stiffness, double knee_damping) {
+    auto* robot = gobot::Object::New<gobot::Robot3D>();
+    robot->SetName("G1");
+
+    auto* pelvis = gobot::Object::New<gobot::Link3D>();
+    pelvis->SetName("pelvis");
+    robot->AddChild(pelvis);
+
+    auto* knee = gobot::Object::New<gobot::Joint3D>();
+    knee->SetName("left_knee_joint");
+    knee->SetJointType(gobot::JointType::Revolute);
+    knee->SetDriveStiffness(knee_stiffness);
+    knee->SetDriveDamping(knee_damping);
+    pelvis->AddChild(knee);
+
+    auto prefab = gobot::MakeRef<gobot::PackedScene>();
+    EXPECT_TRUE(prefab->Pack(robot));
+    gobot::Object::Delete(robot);
+    return prefab;
+}
+
+void UpdateRobotKneePrefab(
+        const gobot::Ref<gobot::PackedScene>& prefab,
+        double knee_stiffness,
+        double knee_damping,
+        const std::string& knee_name = "left_knee_joint") {
+    auto* robot = gobot::Object::New<gobot::Robot3D>();
+    robot->SetName("G1");
+
+    auto* pelvis = gobot::Object::New<gobot::Link3D>();
+    pelvis->SetName("pelvis");
+    robot->AddChild(pelvis);
+
+    auto* knee = gobot::Object::New<gobot::Joint3D>();
+    knee->SetName(knee_name);
+    knee->SetJointType(gobot::JointType::Revolute);
+    knee->SetDriveStiffness(knee_stiffness);
+    knee->SetDriveDamping(knee_damping);
+    pelvis->AddChild(knee);
+
+    ASSERT_TRUE(prefab->Pack(robot));
+    gobot::Object::Delete(robot);
+}
+
+} // namespace
+
+TEST(TestPackedScene, p11_two_robot_explicit_equal_to_source_override_and_isolation) {
+    gobot::Ref<gobot::PackedScene> robot_prefab = BuildRobotKneePrefab(100.0, 4.0);
+
+    auto* world = gobot::Object::New<gobot::Node3D>();
+    world->SetName("World");
+
+    gobot::Node* robot_a = robot_prefab->Instantiate();
+    ASSERT_NE(robot_a, nullptr);
+    robot_a->SetName("Robot_A");
+    robot_a->SetSceneInstance(robot_prefab);
+    world->AddChild(robot_a);
+
+    gobot::Node* robot_b = robot_prefab->Instantiate();
+    ASSERT_NE(robot_b, nullptr);
+    robot_b->SetName("Robot_B");
+    robot_b->SetSceneInstance(robot_prefab);
+    world->AddChild(robot_b);
+
+    const gobot::NodePath knee_path("pelvis/left_knee_joint");
+    // Robot_A explicitly authors drive_stiffness = 100.0 (identical to the source asset value).
+    ASSERT_TRUE(robot_a->SetPropertyOverride(knee_path, "drive_stiffness", 100.0));
+    EXPECT_TRUE(robot_a->HasPropertyOverride(knee_path, "drive_stiffness"));
+    EXPECT_FALSE(robot_b->HasPropertyOverride(knee_path, "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(robot_a->GetInheritedProperty(knee_path, "drive_stiffness").convert<double>(), 100.0);
+
+    gobot::Ref<gobot::PackedScene> world_scene = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(world_scene->Pack(world, gobot::PackedScene::PackMode::Authoring));
+
+    // Update source robot asset: drive_stiffness 100 -> 120, drive_damping 4 -> 9.
+    UpdateRobotKneePrefab(robot_prefab, 120.0, 9.0);
+    EXPECT_DOUBLE_EQ(robot_a->GetInheritedProperty(knee_path, "drive_stiffness").convert<double>(), 120.0);
+    EXPECT_DOUBLE_EQ(robot_b->GetInheritedProperty(knee_path, "drive_stiffness").convert<double>(), 120.0);
+
+    gobot::Node* restored_world = world_scene->Instantiate();
+    ASSERT_NE(restored_world, nullptr);
+
+    gobot::Node* restored_a = restored_world->GetNodeOrNull(gobot::NodePath("Robot_A"));
+    gobot::Node* restored_b = restored_world->GetNodeOrNull(gobot::NodePath("Robot_B"));
+    ASSERT_NE(restored_a, nullptr);
+    ASSERT_NE(restored_b, nullptr);
+
+    auto* knee_a = gobot::Object::PointerCastTo<gobot::Joint3D>(restored_a->GetNodeOrNull(knee_path));
+    auto* knee_b = gobot::Object::PointerCastTo<gobot::Joint3D>(restored_b->GetNodeOrNull(knee_path));
+    ASSERT_NE(knee_a, nullptr);
+    ASSERT_NE(knee_b, nullptr);
+
+    // Robot_A preserves explicit 100 while inheriting updated damping 9; Robot_B inherits both 120 and 9.
+    EXPECT_DOUBLE_EQ(knee_a->GetDriveStiffness(), 100.0);
+    EXPECT_DOUBLE_EQ(knee_a->GetDriveDamping(), 9.0);
+    EXPECT_TRUE(restored_a->HasPropertyOverride(knee_path, "drive_stiffness"));
+    EXPECT_FALSE(restored_a->HasPropertyOverride(knee_path, "drive_damping"));
+    EXPECT_DOUBLE_EQ(restored_a->GetInheritedProperty(knee_path, "drive_stiffness").convert<double>(), 120.0);
+
+    EXPECT_DOUBLE_EQ(knee_b->GetDriveStiffness(), 120.0);
+    EXPECT_DOUBLE_EQ(knee_b->GetDriveDamping(), 9.0);
+    EXPECT_FALSE(restored_b->HasPropertyOverride(knee_path, "drive_stiffness"));
+
+    // Clearing the override on Robot_A immediately reverts it to the updated inherited value (120).
+    ASSERT_TRUE(restored_a->ClearPropertyOverride(knee_path, "drive_stiffness"));
+    EXPECT_FALSE(restored_a->HasPropertyOverride(knee_path, "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(knee_a->GetDriveStiffness(), 120.0);
+
+    gobot::Object::Delete(world);
+    gobot::Object::Delete(restored_world);
+}
+
+TEST(TestPackedScene, p11_three_instance_selective_inheritance_and_revert) {
+    gobot::Ref<gobot::PackedScene> robot_prefab = BuildRobotKneePrefab(100.0, 4.0);
+    const gobot::NodePath knee_path("pelvis/left_knee_joint");
+
+    auto* world = gobot::Object::New<gobot::Node3D>();
+    world->SetName("World");
+
+    auto add_robot = [&](const std::string& name) -> gobot::Node* {
+        gobot::Node* inst = robot_prefab->Instantiate();
+        EXPECT_NE(inst, nullptr);
+        inst->SetName(name);
+        inst->SetSceneInstance(robot_prefab);
+        world->AddChild(inst);
+        return inst;
+    };
+
+    gobot::Node* robot_a = add_robot("Robot_A");
+    gobot::Node* robot_b = add_robot("Robot_B");
+    gobot::Node* robot_c = add_robot("Robot_C");
+    ASSERT_TRUE(robot_a->SetPropertyOverride(knee_path, "drive_stiffness", 80.0));
+    ASSERT_TRUE(robot_b->SetPropertyOverride(knee_path, "drive_stiffness", 120.0));
+    ASSERT_FALSE(robot_c->HasPropertyOverride(knee_path, "drive_stiffness"));
+
+    gobot::Ref<gobot::PackedScene> world_scene = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(world_scene->Pack(world));
+
+    UpdateRobotKneePrefab(robot_prefab, 150.0, 9.0);
+
+    gobot::Node* restored = world_scene->Instantiate();
+    ASSERT_NE(restored, nullptr);
+    auto* knee_a = gobot::Object::PointerCastTo<gobot::Joint3D>(
+            restored->GetNodeOrNull(gobot::NodePath("Robot_A/pelvis/left_knee_joint")));
+    auto* knee_b = gobot::Object::PointerCastTo<gobot::Joint3D>(
+            restored->GetNodeOrNull(gobot::NodePath("Robot_B/pelvis/left_knee_joint")));
+    auto* knee_c = gobot::Object::PointerCastTo<gobot::Joint3D>(
+            restored->GetNodeOrNull(gobot::NodePath("Robot_C/pelvis/left_knee_joint")));
+    ASSERT_NE(knee_a, nullptr);
+    ASSERT_NE(knee_b, nullptr);
+    ASSERT_NE(knee_c, nullptr);
+
+    EXPECT_DOUBLE_EQ(knee_a->GetDriveStiffness(), 80.0);
+    EXPECT_DOUBLE_EQ(knee_a->GetDriveDamping(), 9.0);
+    EXPECT_DOUBLE_EQ(knee_b->GetDriveStiffness(), 120.0);
+    EXPECT_DOUBLE_EQ(knee_b->GetDriveDamping(), 9.0);
+    EXPECT_DOUBLE_EQ(knee_c->GetDriveStiffness(), 150.0);
+    EXPECT_DOUBLE_EQ(knee_c->GetDriveDamping(), 9.0);
+
+    gobot::Node* restored_b = restored->GetNodeOrNull(gobot::NodePath("Robot_B"));
+    ASSERT_NE(restored_b, nullptr);
+    restored_b->ClearAllPropertyOverrides();
+    EXPECT_TRUE(restored_b->GetPropertyOverrides().empty());
+    EXPECT_DOUBLE_EQ(knee_b->GetDriveStiffness(), 150.0);
+
+    gobot::Object::Delete(world);
+    gobot::Object::Delete(restored);
+}
+
+TEST(TestPackedScene, p11_outermost_instance_ownership_and_nested_inheritance) {
+    // Innermost prefab: Gripper -> finger_joint (stiffness 30, damping 2).
+    auto build_hand = [](double stiffness, double damping) {
+        auto* root = gobot::Object::New<gobot::Node3D>();
+        root->SetName("GripperRoot");
+        auto* finger = gobot::Object::New<gobot::Joint3D>();
+        finger->SetName("finger_joint");
+        finger->SetDriveStiffness(stiffness);
+        finger->SetDriveDamping(damping);
+        root->AddChild(finger);
+        auto packed = gobot::MakeRef<gobot::PackedScene>();
+        EXPECT_TRUE(packed->Pack(root));
+        gobot::Object::Delete(root);
+        return packed;
+    };
+    gobot::Ref<gobot::PackedScene> hand_prefab = build_hand(30.0, 2.0);
+
+    // Middle prefab: Robot -> arm -> Hand (instance of hand_prefab with nested override stiffness = 50).
+    auto* robot_edit_root = gobot::Object::New<gobot::Node3D>();
+    robot_edit_root->SetName("Robot");
+    auto* arm = gobot::Object::New<gobot::Node3D>();
+    arm->SetName("arm");
+    robot_edit_root->AddChild(arm);
+    gobot::Node* hand_in_robot = hand_prefab->Instantiate();
+    ASSERT_NE(hand_in_robot, nullptr);
+    hand_in_robot->SetName("Hand");
+    hand_in_robot->SetSceneInstance(hand_prefab);
+    arm->AddChild(hand_in_robot);
+
+    gobot::Node* edit_finger = hand_in_robot->GetNodeOrNull(gobot::NodePath("finger_joint"));
+    ASSERT_NE(edit_finger, nullptr);
+    const auto inner_target = gobot::Node::ResolvePropertyOverrideTarget(edit_finger, robot_edit_root);
+    ASSERT_TRUE(inner_target.IsValid());
+    EXPECT_EQ(inner_target.instance_root, hand_in_robot);
+    EXPECT_EQ(static_cast<std::string>(inner_target.target_path), "finger_joint");
+    ASSERT_TRUE(inner_target.instance_root->SetPropertyOverride(inner_target.target_path, "drive_stiffness", 50.0));
+
+    gobot::Ref<gobot::PackedScene> robot_prefab = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(robot_prefab->Pack(robot_edit_root));
+    gobot::Object::Delete(robot_edit_root);
+
+    // Outer world: World -> Robot_A (instance of robot_prefab) -> arm -> Hand -> finger_joint.
+    auto* world = gobot::Object::New<gobot::Node3D>();
+    world->SetName("World");
+    auto* camera = gobot::Object::New<gobot::Node3D>();
+    camera->SetName("Camera");
+    world->AddChild(camera);
+    gobot::Node* robot_a = robot_prefab->Instantiate();
+    ASSERT_NE(robot_a, nullptr);
+    robot_a->SetName("Robot_A");
+    robot_a->SetSceneInstance(robot_prefab);
+    world->AddChild(robot_a);
+
+    // Unrelated node outside World must not resolve when bounded by world.
+    auto* outside_node = gobot::Object::New<gobot::Node3D>();
+    outside_node->SetName("Outside");
+    EXPECT_EQ(gobot::Node::FindOutermostSceneInstance(outside_node, world), nullptr);
+    EXPECT_EQ(gobot::Node::FindOutermostSceneInstance(camera, world), nullptr);
+    gobot::Object::Delete(outside_node);
+
+    gobot::Node* world_finger = robot_a->GetNodeOrNull(gobot::NodePath("arm/Hand/finger_joint"));
+    ASSERT_NE(world_finger, nullptr);
+    const auto outer_target = gobot::Node::ResolvePropertyOverrideTarget(world_finger, world);
+    ASSERT_TRUE(outer_target.IsValid());
+    EXPECT_EQ(outer_target.instance_root, robot_a);
+    EXPECT_EQ(static_cast<std::string>(outer_target.target_path), "arm/Hand/finger_joint");
+
+    // Inherited value on Robot_A must include robot_prefab's nested override (50), not raw hand_prefab (30).
+    EXPECT_DOUBLE_EQ(robot_a->GetInheritedProperty(outer_target.target_path, "drive_stiffness").convert<double>(), 50.0);
+    EXPECT_DOUBLE_EQ(robot_a->GetInheritedProperty(outer_target.target_path, "drive_damping").convert<double>(), 2.0);
+
+    // Apply outer world override on Robot_A.
+    ASSERT_TRUE(outer_target.instance_root->SetPropertyOverride(outer_target.target_path, "drive_stiffness", 85.0));
+
+    gobot::Ref<gobot::PackedScene> world_scene = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(world_scene->Pack(world));
+
+    // Update innermost hand_prefab damping 2 -> 7.5; nested dependency cache must invalidate automatically.
+    {
+        auto* updated_hand = gobot::Object::New<gobot::Node3D>();
+        updated_hand->SetName("GripperRoot");
+        auto* updated_finger = gobot::Object::New<gobot::Joint3D>();
+        updated_finger->SetName("finger_joint");
+        updated_finger->SetDriveStiffness(30.0);
+        updated_finger->SetDriveDamping(7.5);
+        updated_hand->AddChild(updated_finger);
+        ASSERT_TRUE(hand_prefab->Pack(updated_hand));
+        gobot::Object::Delete(updated_hand);
+    }
+
+    EXPECT_DOUBLE_EQ(robot_a->GetInheritedProperty(outer_target.target_path, "drive_damping").convert<double>(), 7.5);
+
+    gobot::Node* restored_world = world_scene->Instantiate();
+    ASSERT_NE(restored_world, nullptr);
+    gobot::Node* restored_robot = restored_world->GetNodeOrNull(gobot::NodePath("Robot_A"));
+    ASSERT_NE(restored_robot, nullptr);
+    auto* restored_finger = gobot::Object::PointerCastTo<gobot::Joint3D>(
+            restored_robot->GetNodeOrNull(outer_target.target_path));
+    ASSERT_NE(restored_finger, nullptr);
+    EXPECT_DOUBLE_EQ(restored_finger->GetDriveStiffness(), 85.0);
+    EXPECT_DOUBLE_EQ(restored_finger->GetDriveDamping(), 7.5);
+
+    // Reverting Robot_A's override restores robot_prefab's inherited 50.0 (not 30.0 from hand_prefab).
+    ASSERT_TRUE(restored_robot->ClearPropertyOverride(outer_target.target_path, "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(restored_finger->GetDriveStiffness(), 50.0);
+
+    // Wrapper scene whose root itself is a scene instance must not leak its internal overrides outward.
+    auto* wrapper_root = hand_prefab->Instantiate();
+    ASSERT_NE(wrapper_root, nullptr);
+    wrapper_root->SetName("HandWrapper");
+    wrapper_root->SetSceneInstance(hand_prefab);
+    ASSERT_TRUE(wrapper_root->SetPropertyOverride(gobot::NodePath("finger_joint"), "drive_stiffness", 66.0));
+    auto wrapper_prefab = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(wrapper_prefab->Pack(wrapper_root));
+    gobot::Object::Delete(wrapper_root);
+
+    auto* outer_host = gobot::Object::New<gobot::Node3D>();
+    outer_host->SetName("OuterHost");
+    gobot::Node* wrapper_inst = wrapper_prefab->Instantiate();
+    ASSERT_NE(wrapper_inst, nullptr);
+    wrapper_inst->SetSceneInstance(wrapper_prefab);
+    outer_host->AddChild(wrapper_inst);
+    auto outer_scene = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(outer_scene->Pack(outer_host));
+    gobot::Object::Delete(outer_host);
+
+    gobot::Node* restored_outer = outer_scene->Instantiate();
+    ASSERT_NE(restored_outer, nullptr);
+    gobot::Node* restored_wrapper = restored_outer->GetNodeOrNull(gobot::NodePath("HandWrapper"));
+    ASSERT_NE(restored_wrapper, nullptr);
+    EXPECT_TRUE(restored_wrapper->GetPropertyOverrides().empty());
+    auto* wrapper_finger = gobot::Object::PointerCastTo<gobot::Joint3D>(
+            restored_wrapper->GetNodeOrNull(gobot::NodePath("finger_joint")));
+    ASSERT_NE(wrapper_finger, nullptr);
+    EXPECT_DOUBLE_EQ(wrapper_finger->GetDriveStiffness(), 66.0);
+    EXPECT_DOUBLE_EQ(restored_wrapper->GetInheritedProperty(gobot::NodePath("finger_joint"), "drive_stiffness").convert<double>(), 66.0);
+
+    gobot::Object::Delete(world);
+    gobot::Object::Delete(restored_world);
+    gobot::Object::Delete(restored_outer);
+}
+
+TEST(TestPackedScene, p11_cached_inherited_lookup_avoids_instantiation_and_invalidates_on_reload) {
+    auto* root = gobot::Object::New<gobot::CustomSerializationHookNode>();
+    root->SetName("HookRoot");
+    root->SetFirstValue(42);
+    root->SetSecondValue(99);
+    auto* child = gobot::Object::New<gobot::CustomSerializationHookNode>();
+    child->SetName("HookChild");
+    child->SetFirstValue(7);
+    child->SetSecondValue(13);
+    root->AddChild(child);
+
+    auto prefab = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(prefab->Pack(root));
+    gobot::Object::Delete(root);
+
+    const int ctors_before = gobot::CustomSerializationHookNode::CtorCount();
+    for (int i = 0; i < 100; ++i) {
+        gobot::Variant root_first;
+        ASSERT_TRUE(prefab->TryGetInheritedProperty(gobot::NodePath("."), "first_value", &root_first));
+        EXPECT_EQ(root_first.convert<int>(), 42);
+
+        gobot::Variant child_second;
+        ASSERT_TRUE(prefab->TryGetInheritedProperty(gobot::NodePath("./HookChild"), "second_value", &child_second));
+        EXPECT_EQ(child_second.convert<int>(), 13);
+    }
+    EXPECT_EQ(gobot::CustomSerializationHookNode::CtorCount(), ctors_before);
+
+    // Reloading via SetState invalidates cache immediately without instantiating nodes.
+    auto updated_state = gobot::MakeRef<gobot::SceneState>();
+    gobot::SceneState::NodeData updated_root;
+    updated_root.type = "CustomSerializationHookNode";
+    updated_root.name = "HookRoot";
+    updated_root.parent = -1;
+    updated_root.properties.push_back({"first_value", 555});
+    updated_state->AddNode(updated_root);
+    prefab->SetState(updated_state);
+
+    EXPECT_EQ(prefab->GetInheritedProperty(gobot::NodePath("."), "first_value").convert<int>(), 555);
+    EXPECT_EQ(gobot::CustomSerializationHookNode::CtorCount(), ctors_before);
+
+    // Sparse SceneState missing second_value falls back to class default once, then serves from cache.
+    gobot::Variant fallback_val;
+    ASSERT_TRUE(prefab->TryGetInheritedProperty(gobot::NodePath("."), "second_value", &fallback_val));
+    EXPECT_EQ(fallback_val.convert<int>(), 0);
+    const int ctors_after_first_fallback = gobot::CustomSerializationHookNode::CtorCount();
+    EXPECT_EQ(ctors_after_first_fallback, ctors_before + 1);
+
+    for (int i = 0; i < 50; ++i) {
+        EXPECT_EQ(prefab->GetInheritedProperty(gobot::NodePath("."), "second_value").convert<int>(), 0);
+    }
+    EXPECT_EQ(gobot::CustomSerializationHookNode::CtorCount(), ctors_after_first_fallback);
+}
+
+TEST(TestPackedScene, p11_override_path_normalization_validation_and_priority_restore) {
+    gobot::NodePath normalized;
+    EXPECT_TRUE(gobot::PackedScene::NormalizeOverrideTarget(gobot::NodePath("."), &normalized));
+    EXPECT_EQ(static_cast<std::string>(normalized), ".");
+    EXPECT_TRUE(gobot::PackedScene::NormalizeOverrideTarget(gobot::NodePath("./."), &normalized));
+    EXPECT_EQ(static_cast<std::string>(normalized), ".");
+    EXPECT_TRUE(gobot::PackedScene::NormalizeOverrideTarget(gobot::NodePath("./pelvis/hip/../knee"), &normalized));
+    EXPECT_EQ(static_cast<std::string>(normalized), "pelvis/knee");
+    EXPECT_TRUE(gobot::PackedScene::NormalizeOverrideTarget(gobot::NodePath("pelvis/.."), &normalized));
+    EXPECT_EQ(static_cast<std::string>(normalized), ".");
+
+    EXPECT_FALSE(gobot::PackedScene::NormalizeOverrideTarget(gobot::NodePath(), &normalized));
+    EXPECT_FALSE(gobot::PackedScene::NormalizeOverrideTarget(gobot::NodePath("/World/Robot"), &normalized));
+    EXPECT_FALSE(gobot::PackedScene::NormalizeOverrideTarget(gobot::NodePath("pelvis:position"), &normalized));
+    EXPECT_FALSE(gobot::PackedScene::NormalizeOverrideTarget(gobot::NodePath(".."), &normalized));
+    EXPECT_FALSE(gobot::PackedScene::NormalizeOverrideTarget(gobot::NodePath("../sibling"), &normalized));
+    EXPECT_FALSE(gobot::PackedScene::NormalizeOverrideTarget(gobot::NodePath("pelvis/../.."), &normalized));
+
+    // Non-instance node rejects overrides.
+    auto* regular_node = gobot::Object::New<gobot::Node3D>();
+    regular_node->SetName("Regular");
+    EXPECT_FALSE(regular_node->SetPropertyOverride(gobot::NodePath("."), "position", gobot::Vector3(1, 2, 3)));
+    EXPECT_TRUE(regular_node->GetPropertyOverrides().empty());
+    gobot::Object::Delete(regular_node);
+
+    // Instance node rejects invalid targets/properties without mutating state.
+    gobot::Ref<gobot::PackedScene> robot_prefab = BuildRobotKneePrefab(100.0, 4.0);
+    gobot::Node* inst = robot_prefab->Instantiate();
+    ASSERT_NE(inst, nullptr);
+    inst->SetSceneInstance(robot_prefab);
+    EXPECT_FALSE(inst->SetPropertyOverride(gobot::NodePath("pelvis/missing"), "drive_stiffness", 50.0));
+    EXPECT_FALSE(inst->SetPropertyOverride(gobot::NodePath("pelvis/left_knee_joint"), "nonexistent_prop", 50.0));
+    EXPECT_FALSE(inst->SetPropertyOverride(gobot::NodePath("pelvis/left_knee_joint"), "child_count", 1));
+    EXPECT_FALSE(inst->SetPropertyOverride(gobot::NodePath("."), "scene_instance", robot_prefab));
+    EXPECT_FALSE(inst->SetPropertyOverride(gobot::NodePath("."), "name", std::string("Renamed")));
+    EXPECT_FALSE(inst->SetPropertyOverride(gobot::NodePath("pelvis/left_knee_joint"), "drive_stiffness", gobot::Variant()));
+    EXPECT_FALSE(inst->SetPropertyOverride(gobot::NodePath("pelvis/left_knee_joint"), "drive_stiffness", std::vector<int>{1, 2}));
+    EXPECT_TRUE(inst->GetPropertyOverrides().empty());
+
+    // Equivalent non-canonical path writes update the same normalized override slot.
+    ASSERT_TRUE(inst->SetPropertyOverride(gobot::NodePath("./pelvis/./left_knee_joint"), "drive_stiffness", 75.0));
+    ASSERT_TRUE(inst->SetPropertyOverride(gobot::NodePath("pelvis/left_knee_joint"), "drive_stiffness", 95.0));
+    ASSERT_EQ(inst->GetPropertyOverrides().size(), 1u);
+    EXPECT_EQ(static_cast<std::string>(inst->GetPropertyOverrides()[0].target), "pelvis/left_knee_joint");
+    EXPECT_DOUBLE_EQ(inst->GetPropertyOverrides()[0].value.convert<double>(), 95.0);
+    gobot::Object::Delete(inst);
+
+    // Ordered per-target override restoration: joint_position before limits still applies limits first.
+    gobot::Ref<gobot::PackedScene> world_scene = gobot::MakeRef<gobot::PackedScene>();
+    gobot::SceneState::NodeData world_root;
+    world_root.type = "Node3D";
+    world_root.name = "World";
+    world_root.parent = -1;
+    world_scene->GetState()->AddNode(world_root);
+
+    gobot::SceneState::NodeData inst_data;
+    inst_data.type = "Robot3D";
+    inst_data.name = "RobotOrdered";
+    inst_data.parent = 0;
+    inst_data.instance = robot_prefab;
+    inst_data.overrides.push_back({gobot::NodePath("pelvis/left_knee_joint"), "joint_position", 5.0});
+    inst_data.overrides.push_back({gobot::NodePath("pelvis/left_knee_joint"), "initial_position", -5.0});
+    inst_data.overrides.push_back({gobot::NodePath("pelvis/left_knee_joint"), "upper_limit", 1.25});
+    inst_data.overrides.push_back({gobot::NodePath("pelvis/left_knee_joint"), "lower_limit", -0.75});
+    world_scene->GetState()->AddNode(inst_data);
+
+    gobot::Node* restored = world_scene->Instantiate();
+    ASSERT_NE(restored, nullptr);
+    auto* knee = gobot::Object::PointerCastTo<gobot::Joint3D>(
+            restored->GetNodeOrNull(gobot::NodePath("RobotOrdered/pelvis/left_knee_joint")));
+    ASSERT_NE(knee, nullptr);
+    EXPECT_DOUBLE_EQ(knee->GetLowerLimit(), -0.75);
+    EXPECT_DOUBLE_EQ(knee->GetUpperLimit(), 1.25);
+    EXPECT_DOUBLE_EQ(knee->GetJointPosition(), 1.25);
+    EXPECT_DOUBLE_EQ(knee->GetInitialPosition(), -0.75);
+    gobot::Object::Delete(restored);
+
+    // Deferred override on an instance runs after parent scene assembly.
+    auto* hook_src = gobot::Object::New<gobot::CustomSerializationHookNode>();
+    hook_src->SetName("HookPrefab");
+    auto* hook_child = gobot::Object::New<gobot::Node>();
+    hook_child->SetName("InnerChild");
+    hook_src->AddChild(hook_child);
+    auto hook_prefab = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(hook_prefab->Pack(hook_src));
+    gobot::Object::Delete(hook_src);
+
+    auto deferred_world = gobot::MakeRef<gobot::PackedScene>();
+    gobot::SceneState::NodeData deferred_root;
+    deferred_root.type = "CustomSerializationHookNode";
+    deferred_root.name = "HookInstance";
+    deferred_root.parent = -1;
+    deferred_root.instance = hook_prefab;
+    deferred_root.overrides.push_back({gobot::NodePath("."), "deferred_flag", true});
+    deferred_root.overrides.push_back({gobot::NodePath("."), "second_value", 22});
+    deferred_root.overrides.push_back({gobot::NodePath("."), "first_value", 11});
+    deferred_world->GetState()->AddNode(deferred_root);
+
+    gobot::Node* restored_hook_node = deferred_world->Instantiate();
+    auto* restored_hook = gobot::Object::PointerCastTo<gobot::CustomSerializationHookNode>(restored_hook_node);
+    ASSERT_NE(restored_hook, nullptr);
+    EXPECT_TRUE(restored_hook->GetDeferredFlag());
+    EXPECT_EQ(restored_hook->GetChildCountWhenDeferredApplied(), 1u);
+    const auto& log = restored_hook->GetRestoreLog();
+    ASSERT_GE(log.size(), 3u);
+    EXPECT_EQ(std::vector<std::string>(log.end() - 3, log.end()),
+              (std::vector<std::string>{"first_value", "second_value", "deferred_flag"}));
+    gobot::Object::Delete(restored_hook_node);
+}
+
+TEST(TestPackedScene, p11_dangling_overrides_are_preserved_across_pack_and_clearable) {
+    gobot::Ref<gobot::PackedScene> robot_prefab = BuildRobotKneePrefab(100.0, 4.0);
+    const gobot::NodePath old_knee_path("pelvis/left_knee_joint");
+
+    auto* world = gobot::Object::New<gobot::Node3D>();
+    world->SetName("World");
+    gobot::Node* robot = robot_prefab->Instantiate();
+    ASSERT_NE(robot, nullptr);
+    robot->SetName("Robot_A");
+    robot->SetSceneInstance(robot_prefab);
+    world->AddChild(robot);
+    ASSERT_TRUE(robot->SetPropertyOverride(old_knee_path, "drive_stiffness", 80.0));
+
+    gobot::Ref<gobot::PackedScene> world_scene = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(world_scene->Pack(world));
+    gobot::Object::Delete(world);
+
+    // Rename joint in source robot prefab so old_knee_path no longer resolves.
+    UpdateRobotKneePrefab(robot_prefab, 140.0, 6.0, "left_knee_joint_v2");
+
+    gobot::Node* restored_world = world_scene->Instantiate();
+    ASSERT_NE(restored_world, nullptr);
+    gobot::Node* restored_robot = restored_world->GetNodeOrNull(gobot::NodePath("Robot_A"));
+    ASSERT_NE(restored_robot, nullptr);
+
+    // Unresolved override is preserved on the instance root and NOT heuristically bound to v2.
+    EXPECT_TRUE(restored_robot->HasPropertyOverride(old_knee_path, "drive_stiffness"));
+    gobot::Variant stored;
+    ASSERT_TRUE(restored_robot->TryGetPropertyOverride(old_knee_path, "drive_stiffness", &stored));
+    EXPECT_DOUBLE_EQ(stored.convert<double>(), 80.0);
+
+    auto* renamed_knee = gobot::Object::PointerCastTo<gobot::Joint3D>(
+            restored_robot->GetNodeOrNull(gobot::NodePath("pelvis/left_knee_joint_v2")));
+    ASSERT_NE(renamed_knee, nullptr);
+    EXPECT_DOUBLE_EQ(renamed_knee->GetDriveStiffness(), 140.0);
+
+    // Re-packing preserves the dangling override record.
+    gobot::Ref<gobot::PackedScene> repacked = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(repacked->Pack(restored_world));
+    const auto* repacked_robot_data = repacked->GetState()->GetNodeData(1);
+    ASSERT_NE(repacked_robot_data, nullptr);
+    ASSERT_EQ(repacked_robot_data->overrides.size(), 1u);
+    EXPECT_EQ(static_cast<std::string>(repacked_robot_data->overrides[0].target), "pelvis/left_knee_joint");
+    EXPECT_EQ(repacked_robot_data->overrides[0].property, "drive_stiffness");
+    EXPECT_DOUBLE_EQ(repacked_robot_data->overrides[0].value.convert<double>(), 80.0);
+
+    // Clearing a dangling override removes it cleanly.
+    ASSERT_TRUE(restored_robot->ClearPropertyOverride(old_knee_path, "drive_stiffness"));
+    EXPECT_FALSE(restored_robot->HasPropertyOverride(old_knee_path, "drive_stiffness"));
+    EXPECT_TRUE(restored_robot->GetPropertyOverrides().empty());
+
+    gobot::Object::Delete(restored_world);
+}
+
+TEST(TestPackedScene, p11_expand_instances_preserves_overrides_without_mutating_authored_state) {
+    gobot::Ref<gobot::PackedScene> robot_prefab = BuildRobotKneePrefab(100.0, 4.0);
+    const gobot::NodePath knee_path("pelvis/left_knee_joint");
+
+    auto* world = gobot::Object::New<gobot::Node3D>();
+    world->SetName("World");
+    gobot::Node* robot = robot_prefab->Instantiate();
+    ASSERT_NE(robot, nullptr);
+    robot->SetName("Robot_A");
+    robot->SetSceneInstance(robot_prefab);
+    world->AddChild(robot);
+    ASSERT_TRUE(robot->SetPropertyOverride(knee_path, "drive_stiffness", 77.0));
+
+    gobot::Ref<gobot::PackedScene> expanded = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(expanded->Pack(world, gobot::PackedScene::PackMode::ExpandInstances));
+
+    // Authored tree still owns its scene_instance and override record.
+    EXPECT_EQ(robot->GetSceneInstance().Get(), robot_prefab.Get());
+    EXPECT_TRUE(robot->HasPropertyOverride(knee_path, "drive_stiffness"));
+
+    gobot::Node* runtime_world = expanded->Instantiate();
+    ASSERT_NE(runtime_world, nullptr);
+    gobot::Node* runtime_robot = runtime_world->GetNodeOrNull(gobot::NodePath("Robot_A"));
+    ASSERT_NE(runtime_robot, nullptr);
+    EXPECT_FALSE(runtime_robot->GetSceneInstance().IsValid());
+    EXPECT_TRUE(runtime_robot->GetPropertyOverrides().empty());
+    auto* runtime_knee = gobot::Object::PointerCastTo<gobot::Joint3D>(runtime_robot->GetNodeOrNull(knee_path));
+    ASSERT_NE(runtime_knee, nullptr);
+    EXPECT_DOUBLE_EQ(runtime_knee->GetDriveStiffness(), 77.0);
+
+    gobot::Object::Delete(world);
+    gobot::Object::Delete(runtime_world);
+}
+
+TEST(TestPackedScene, p11_shared_mesh_material_override_is_rejected_and_node_material_is_isolated) {
+    gobot::RenderServer render_server;
+
+    auto* source = gobot::Object::New<gobot::MeshInstance3D>();
+    source->SetName("VIS");
+    auto mesh = gobot::MakeRef<gobot::BoxMesh>();
+    gobot::Ref<gobot::Material> original = gobot::MakeRef<gobot::PBRMaterial3D>();
+    gobot::Ref<gobot::Material> replacement = gobot::MakeRef<gobot::PBRMaterial3D>();
+    mesh->SetMaterial(original);
+    source->SetMesh(mesh);
+
+    auto asset = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(asset->Pack(source));
+
+    auto* first = gobot::Object::PointerCastTo<gobot::MeshInstance3D>(asset->Instantiate());
+    auto* second = gobot::Object::PointerCastTo<gobot::MeshInstance3D>(asset->Instantiate());
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    first->SetSceneInstance(asset);
+    second->SetSceneInstance(asset);
+
+    // mesh_material mutates the shared Mesh resource and must be rejected as an instance override.
+    EXPECT_FALSE(first->SetPropertyOverride(gobot::NodePath("."), "mesh_material", replacement));
+    EXPECT_FALSE(first->HasPropertyOverride(gobot::NodePath("."), "mesh_material"));
+    EXPECT_TRUE(first->GetPropertyOverrides().empty());
+    EXPECT_EQ(first->GetActiveMaterial().Get(), original.Get());
+    EXPECT_EQ(second->GetActiveMaterial().Get(), original.Get());
+    EXPECT_EQ(source->GetActiveMaterial().Get(), original.Get());
+
+    // Node-local material override isolates sibling instances and the source mesh.
+    ASSERT_TRUE(first->SetPropertyOverride(gobot::NodePath("."), "material", replacement));
+    EXPECT_TRUE(first->HasPropertyOverride(gobot::NodePath("."), "material"));
+    EXPECT_EQ(first->GetActiveMaterial().Get(), replacement.Get());
+    EXPECT_EQ(second->GetActiveMaterial().Get(), original.Get());
+    EXPECT_EQ(source->GetActiveMaterial().Get(), original.Get());
+
+    // Reverting restores inherited node material (nullptr -> active falls back to mesh material).
+    ASSERT_TRUE(first->ClearPropertyOverride(gobot::NodePath("."), "material"));
+    EXPECT_FALSE(first->HasPropertyOverride(gobot::NodePath("."), "material"));
+    EXPECT_EQ(first->GetActiveMaterial().Get(), original.Get());
+    EXPECT_EQ(second->GetActiveMaterial().Get(), original.Get());
+
+    // Even a hand-crafted SceneState carrying a mesh_material override must not mutate the shared mesh.
+    auto bad_world = gobot::MakeRef<gobot::PackedScene>();
+    gobot::SceneState::NodeData bad_inst;
+    bad_inst.type = "MeshInstance3D";
+    bad_inst.name = "VIS_Bad";
+    bad_inst.parent = -1;
+    bad_inst.instance = asset;
+    bad_inst.overrides.push_back({gobot::NodePath("."), "mesh_material", gobot::Variant(replacement)});
+    bad_world->GetState()->AddNode(bad_inst);
+
+    auto* restored_bad = gobot::Object::PointerCastTo<gobot::MeshInstance3D>(bad_world->Instantiate());
+    ASSERT_NE(restored_bad, nullptr);
+    EXPECT_EQ(restored_bad->GetActiveMaterial().Get(), original.Get());
+    EXPECT_EQ(second->GetActiveMaterial().Get(), original.Get());
+    EXPECT_EQ(source->GetActiveMaterial().Get(), original.Get());
+    EXPECT_TRUE(restored_bad->HasPropertyOverride(gobot::NodePath("."), "mesh_material"));
+    ASSERT_TRUE(restored_bad->ClearPropertyOverride(gobot::NodePath("."), "mesh_material"));
+    EXPECT_EQ(source->GetActiveMaterial().Get(), original.Get());
+
+    gobot::Object::Delete(restored_bad);
+    gobot::Object::Delete(first);
+    gobot::Object::Delete(second);
+    gobot::Object::Delete(source);
+}
+
+TEST(TestPackedScene, p11_rejected_property_writes_fail_without_creating_override) {
+    // 1. Joint3D rejects negative / NaN stiffness and zero axis without creating override records.
+    auto* source = gobot::Object::New<gobot::Joint3D>();
+    source->SetName("Knee");
+    source->SetDriveStiffness(100.0);
+    source->SetAxis(gobot::Vector3(0.0, 0.0, 1.0));
+    auto asset = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(asset->Pack(source));
+    gobot::Object::Delete(source);
+
+    auto* instance = gobot::Object::PointerCastTo<gobot::Joint3D>(asset->Instantiate());
+    ASSERT_NE(instance, nullptr);
+    instance->SetSceneInstance(asset);
+
+    EXPECT_FALSE(instance->SetPropertyOverride(gobot::NodePath("."), "drive_stiffness", -1.0));
+    EXPECT_DOUBLE_EQ(instance->GetDriveStiffness(), 100.0);
+    EXPECT_FALSE(instance->HasPropertyOverride(gobot::NodePath("."), "drive_stiffness"));
+
+    EXPECT_FALSE(instance->SetPropertyOverride(
+            gobot::NodePath("."), "drive_stiffness", std::numeric_limits<double>::quiet_NaN()));
+    EXPECT_DOUBLE_EQ(instance->GetDriveStiffness(), 100.0);
+    EXPECT_FALSE(instance->HasPropertyOverride(gobot::NodePath("."), "drive_stiffness"));
+
+    EXPECT_FALSE(instance->SetPropertyOverride(gobot::NodePath("."), "axis", gobot::Vector3(0.0, 0.0, 0.0)));
+    EXPECT_TRUE(instance->GetAxis().isApprox(gobot::Vector3(0.0, 0.0, 1.0), CMP_EPSILON));
+    EXPECT_FALSE(instance->HasPropertyOverride(gobot::NodePath("."), "axis"));
+
+    // Explicit equal-to-source write AND normalizing write still succeed and record overrides.
+    ASSERT_TRUE(instance->SetPropertyOverride(gobot::NodePath("."), "drive_stiffness", 100.0));
+    EXPECT_TRUE(instance->HasPropertyOverride(gobot::NodePath("."), "drive_stiffness"));
+    ASSERT_TRUE(instance->SetPropertyOverride(gobot::NodePath("."), "axis", gobot::Vector3(0.0, 0.0, 2.0)));
+    EXPECT_TRUE(instance->HasPropertyOverride(gobot::NodePath("."), "axis"));
+    gobot::Variant recorded_axis;
+    ASSERT_TRUE(instance->TryGetPropertyOverride(gobot::NodePath("."), "axis", &recorded_axis));
+    EXPECT_TRUE(recorded_axis.convert<gobot::Vector3>().isApprox(gobot::Vector3(0.0, 0.0, 1.0), CMP_EPSILON));
+    gobot::Object::Delete(instance);
+
+    // 2. Link3D and Sensor3D reject negative domain values.
+    auto* link_src = gobot::Object::New<gobot::Link3D>();
+    link_src->SetName("Base");
+    link_src->SetMass(5.0);
+    auto* sensor_src = gobot::Object::New<gobot::Sensor3D>();
+    sensor_src->SetName("Imu");
+    sensor_src->SetSensorPeriod(0.02);
+    link_src->AddChild(sensor_src);
+    auto link_asset = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(link_asset->Pack(link_src));
+    gobot::Object::Delete(link_src);
+
+    auto* link_inst = gobot::Object::PointerCastTo<gobot::Link3D>(link_asset->Instantiate());
+    ASSERT_NE(link_inst, nullptr);
+    link_inst->SetSceneInstance(link_asset);
+    EXPECT_FALSE(link_inst->SetPropertyOverride(gobot::NodePath("."), "mass", -2.0));
+    EXPECT_DOUBLE_EQ(link_inst->GetMass(), 5.0);
+    EXPECT_FALSE(link_inst->HasPropertyOverride(gobot::NodePath("."), "mass"));
+    EXPECT_FALSE(link_inst->SetPropertyOverride(gobot::NodePath("Imu"), "sensor_period", -0.5));
+    EXPECT_FALSE(link_inst->HasPropertyOverride(gobot::NodePath("Imu"), "sensor_period"));
+    gobot::Object::Delete(link_inst);
+
+    // 3. Generic fallback catches nodes that reject values in void setters without ValidatePropertyValue.
+    auto* custom_src = gobot::Object::New<gobot::SilentRejectSetterNode>();
+    custom_src->SetName("Custom");
+    custom_src->SetPositiveValue(12.0);
+    auto custom_asset = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(custom_asset->Pack(custom_src));
+    gobot::Object::Delete(custom_src);
+
+    auto* custom_inst = gobot::Object::PointerCastTo<gobot::SilentRejectSetterNode>(custom_asset->Instantiate());
+    ASSERT_NE(custom_inst, nullptr);
+    custom_inst->SetSceneInstance(custom_asset);
+    EXPECT_FALSE(custom_inst->SetPropertyOverride(gobot::NodePath("."), "positive_value", -3.0));
+    EXPECT_DOUBLE_EQ(custom_inst->GetPositiveValue(), 12.0);
+    EXPECT_FALSE(custom_inst->HasPropertyOverride(gobot::NodePath("."), "positive_value"));
+    ASSERT_TRUE(custom_inst->SetPropertyOverride(gobot::NodePath("."), "positive_value", 12.0));
+    EXPECT_TRUE(custom_inst->HasPropertyOverride(gobot::NodePath("."), "positive_value"));
+    gobot::Object::Delete(custom_inst);
+}
+
+TEST(TestPackedScene, p11_clearing_or_relaxing_coupled_override_recomputes_dependent_state) {
+    // 1. Joint3D upper_limit clamping and revert matches freshly instantiated source state.
+    auto* source = gobot::Object::New<gobot::Joint3D>();
+    source->SetName("Knee");
+    source->SetJointType(gobot::JointType::Revolute);
+    source->SetLowerLimit(0.0);
+    source->SetUpperLimit(10.0);
+    source->SetJointPosition(4.0);
+    source->SetInitialPosition(4.0);
+    auto asset = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(asset->Pack(source));
+    gobot::Object::Delete(source);
+
+    auto* instance = gobot::Object::PointerCastTo<gobot::Joint3D>(asset->Instantiate());
+    ASSERT_NE(instance, nullptr);
+    instance->SetSceneInstance(asset);
+
+    ASSERT_TRUE(instance->SetPropertyOverride(gobot::NodePath("."), "upper_limit", 1.0));
+    ASSERT_DOUBLE_EQ(instance->GetJointPosition(), 1.0);
+    ASSERT_DOUBLE_EQ(instance->GetInitialPosition(), 1.0);
+
+    // Relaxing upper_limit via another override recomputes dependent position to match re-instantiation.
+    ASSERT_TRUE(instance->SetPropertyOverride(gobot::NodePath("."), "upper_limit", 8.0));
+    EXPECT_DOUBLE_EQ(instance->GetJointPosition(), 4.0);
+    EXPECT_DOUBLE_EQ(instance->GetInitialPosition(), 4.0);
+
+    // Re-clamping then clearing the sole override restores both upper_limit and joint_position.
+    ASSERT_TRUE(instance->SetPropertyOverride(gobot::NodePath("."), "upper_limit", 1.0));
+    ASSERT_DOUBLE_EQ(instance->GetJointPosition(), 1.0);
+    ASSERT_TRUE(instance->ClearPropertyOverride(gobot::NodePath("."), "upper_limit"));
+    EXPECT_TRUE(instance->GetPropertyOverrides().empty());
+    EXPECT_DOUBLE_EQ(instance->GetUpperLimit(), 10.0);
+    EXPECT_DOUBLE_EQ(instance->GetJointPosition(), 4.0);
+    EXPECT_DOUBLE_EQ(instance->GetInitialPosition(), 4.0);
+
+    // When joint_position itself is overridden (7.0), clamping with upper_limit (1.0) and then
+    // clearing upper_limit restores the remaining override (7.0), matching fresh instantiation.
+    ASSERT_TRUE(instance->SetPropertyOverride(gobot::NodePath("."), "joint_position", 7.0));
+    ASSERT_DOUBLE_EQ(instance->GetJointPosition(), 7.0);
+    ASSERT_TRUE(instance->SetPropertyOverride(gobot::NodePath("."), "upper_limit", 1.0));
+    ASSERT_DOUBLE_EQ(instance->GetJointPosition(), 1.0);
+    ASSERT_TRUE(instance->ClearPropertyOverride(gobot::NodePath("."), "upper_limit"));
+    EXPECT_DOUBLE_EQ(instance->GetUpperLimit(), 10.0);
+    EXPECT_DOUBLE_EQ(instance->GetJointPosition(), 7.0);
+
+    // Fresh instantiation with the remaining override produces the exact same state.
+    auto world = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(world->Pack(instance));
+    auto* fresh = gobot::Object::PointerCastTo<gobot::Joint3D>(world->Instantiate());
+    ASSERT_NE(fresh, nullptr);
+    EXPECT_DOUBLE_EQ(fresh->GetUpperLimit(), instance->GetUpperLimit());
+    EXPECT_DOUBLE_EQ(fresh->GetJointPosition(), instance->GetJointPosition());
+    gobot::Object::Delete(fresh);
+
+    // ClearAllPropertyOverrides also restores coupled dependent state completely.
+    ASSERT_TRUE(instance->SetPropertyOverride(gobot::NodePath("."), "upper_limit", 1.0));
+    ASSERT_DOUBLE_EQ(instance->GetJointPosition(), 1.0);
+    instance->ClearAllPropertyOverrides();
+    EXPECT_TRUE(instance->GetPropertyOverrides().empty());
+    EXPECT_DOUBLE_EQ(instance->GetUpperLimit(), 10.0);
+    EXPECT_DOUBLE_EQ(instance->GetJointPosition(), 4.0);
+    EXPECT_DOUBLE_EQ(instance->GetInitialPosition(), 4.0);
+    gobot::Object::Delete(instance);
+
+    // 2. SpotLight3D outer_angle clamping and revert restores inner_angle cleanly.
+    auto* spot_src = gobot::Object::New<gobot::SpotLight3D>();
+    spot_src->SetName("Spot");
+    spot_src->SetOuterAngle(45.0);
+    spot_src->SetInnerAngle(30.0);
+    auto spot_asset = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(spot_asset->Pack(spot_src));
+    gobot::Object::Delete(spot_src);
+
+    auto* spot_inst = gobot::Object::PointerCastTo<gobot::SpotLight3D>(spot_asset->Instantiate());
+    ASSERT_NE(spot_inst, nullptr);
+    spot_inst->SetSceneInstance(spot_asset);
+    ASSERT_TRUE(spot_inst->SetPropertyOverride(gobot::NodePath("."), "outer_angle", 10.0));
+    ASSERT_DOUBLE_EQ(spot_inst->GetInnerAngle(), 10.0);
+    ASSERT_TRUE(spot_inst->ClearPropertyOverride(gobot::NodePath("."), "outer_angle"));
+    EXPECT_DOUBLE_EQ(spot_inst->GetOuterAngle(), 45.0);
+    EXPECT_DOUBLE_EQ(spot_inst->GetInnerAngle(), 30.0);
+    gobot::Object::Delete(spot_inst);
 }

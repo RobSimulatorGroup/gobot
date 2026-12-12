@@ -7,6 +7,7 @@
 #include "gobot/scene/velocity_command_debug_3d.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 #include "gobot/core/registration.hpp"
 #include "gobot/log.hpp"
@@ -123,6 +124,29 @@ void VelocityCommandDebug3D::SetActionNorm(RealType action_norm) {
 
 RealType VelocityCommandDebug3D::GetActionNorm() const {
     return action_norm_;
+}
+
+bool VelocityCommandDebug3D::ValidatePropertyValue(
+        const std::string& property_name,
+        const Variant& value,
+        Variant* out_accepted_value) const {
+    if (!value.is_valid()) {
+        return false;
+    }
+
+    if (property_name == "arrow_scale") {
+        bool ok = false;
+        const RealType scale = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(scale) || scale < 0.0) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(scale);
+        }
+        return true;
+    }
+
+    return Node3D::ValidatePropertyValue(property_name, value, out_accepted_value);
 }
 
 } // namespace gobot

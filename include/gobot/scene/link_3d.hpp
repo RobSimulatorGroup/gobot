@@ -50,6 +50,11 @@ public:
 
     LinkRole GetRole() const;
 
+    bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value = nullptr) const override;
+
 private:
     bool has_inertial_{false};
     RealType mass_{0.0};

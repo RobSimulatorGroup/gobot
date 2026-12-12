@@ -2360,3 +2360,96 @@ TEST_F(TestResourceFormatScene, scene_document_migration_pipeline_runs_steps_in_
     EXPECT_FALSE(missing_step_result.ok);
     EXPECT_EQ(intact_doc, original_snapshot);
 }
+
+TEST_F(TestResourceFormatScene, p11_v3_saver_rejects_scene_with_overrides_and_preserves_existing_file) {
+    using namespace gobot;
+
+    // 1. Save a valid v3 source robot/joint asset.
+    const std::string asset_path = "res://p11_v3_reject_asset.jscn";
+    auto* source = Object::New<Joint3D>();
+    source->SetName("Root");
+    source->SetDriveStiffness(100.0);
+    auto* knee = Object::New<Joint3D>();
+    knee->SetName("Knee");
+    knee->SetDriveStiffness(80.0);
+    source->AddChild(knee);
+
+    auto asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(asset->Pack(source));
+    Object::Delete(source);
+    asset->SetPath(asset_path, true);
+    ASSERT_TRUE(ResourceSaver::Save(asset, asset_path));
+
+    // 2. Save an initial valid v3 world scene without overrides so we can verify preservation on disk.
+    const std::string world_path = "res://p11_v3_reject_world.jscn";
+    const std::string world_disk_path = project_settings.GlobalizePath(world_path);
+    {
+        auto* clean_instance = asset->Instantiate();
+        ASSERT_NE(clean_instance, nullptr);
+        clean_instance->SetSceneInstance(asset);
+        auto clean_world = MakeRef<PackedScene>();
+        ASSERT_TRUE(clean_world->Pack(clean_instance));
+        Object::Delete(clean_instance);
+        ASSERT_TRUE(ResourceSaver::Save(clean_world, world_path));
+    }
+    const auto read_raw_file = [](const std::string& disk_path) {
+        std::ifstream input(disk_path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    };
+    const std::string original_world_bytes = read_raw_file(world_disk_path);
+    ASSERT_FALSE(original_world_bytes.empty());
+
+    // 3. Author root "." and descendant overrides; v3 saver must refuse lossy save and keep existing file.
+    auto* overridden_instance = asset->Instantiate();
+    ASSERT_NE(overridden_instance, nullptr);
+    overridden_instance->SetSceneInstance(asset);
+    ASSERT_TRUE(overridden_instance->SetPropertyOverride(NodePath("."), "drive_stiffness", 60.0));
+    ASSERT_TRUE(overridden_instance->SetPropertyOverride(NodePath("Knee"), "drive_stiffness", 50.0));
+
+    auto world_with_both = MakeRef<PackedScene>();
+    ASSERT_TRUE(world_with_both->Pack(overridden_instance, PackedScene::PackMode::Authoring));
+    ASSERT_EQ(world_with_both->GetState()->GetNodeData(0)->overrides.size(), 2u);
+
+    EXPECT_FALSE(ResourceSaver::Save(world_with_both, world_path));
+    EXPECT_EQ(read_raw_file(world_disk_path), original_world_bytes);
+
+    const std::string never_created_path = "res://p11_v3_reject_never_created.jscn";
+    const std::string never_created_disk_path = project_settings.GlobalizePath(never_created_path);
+    std::filesystem::remove(never_created_disk_path);
+    EXPECT_FALSE(ResourceSaver::Save(world_with_both, never_created_path));
+    EXPECT_FALSE(std::filesystem::exists(never_created_disk_path));
+
+    // Root-only override is also rejected in v3.
+    ASSERT_TRUE(overridden_instance->ClearPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+    auto world_with_root_only = MakeRef<PackedScene>();
+    ASSERT_TRUE(world_with_root_only->Pack(overridden_instance, PackedScene::PackMode::Authoring));
+    EXPECT_FALSE(ResourceSaver::Save(world_with_root_only, world_path));
+    EXPECT_EQ(read_raw_file(world_disk_path), original_world_bytes);
+
+    // Descendant-only override is also rejected in v3.
+    ASSERT_TRUE(overridden_instance->ClearPropertyOverride(NodePath("."), "drive_stiffness"));
+    ASSERT_TRUE(overridden_instance->SetPropertyOverride(NodePath("Knee"), "drive_stiffness", 50.0));
+    auto world_with_descendant_only = MakeRef<PackedScene>();
+    ASSERT_TRUE(world_with_descendant_only->Pack(overridden_instance, PackedScene::PackMode::Authoring));
+    EXPECT_FALSE(ResourceSaver::Save(world_with_descendant_only, world_path));
+    EXPECT_EQ(read_raw_file(world_disk_path), original_world_bytes);
+
+    // 4. ExpandInstances bakes overrides into regular node properties and saves cleanly in v3.
+    ASSERT_TRUE(overridden_instance->SetPropertyOverride(NodePath("."), "drive_stiffness", 60.0));
+    auto expanded_world = MakeRef<PackedScene>();
+    ASSERT_TRUE(expanded_world->Pack(overridden_instance, PackedScene::PackMode::ExpandInstances));
+    Object::Delete(overridden_instance);
+
+    const std::string expanded_path = "res://p11_v3_expanded_world.jscn";
+    ASSERT_TRUE(ResourceSaver::Save(expanded_world, expanded_path));
+    auto loaded_expanded = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(expanded_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(loaded_expanded.IsValid());
+    Node* restored_expanded = loaded_expanded->Instantiate();
+    ASSERT_NE(restored_expanded, nullptr);
+    EXPECT_DOUBLE_EQ(restored_expanded->Get("drive_stiffness").convert<double>(), 60.0);
+    Node* restored_knee = restored_expanded->GetNodeOrNull(NodePath("Knee"));
+    ASSERT_NE(restored_knee, nullptr);
+    EXPECT_DOUBLE_EQ(restored_knee->Get("drive_stiffness").convert<double>(), 50.0);
+    Object::Delete(restored_expanded);
+}

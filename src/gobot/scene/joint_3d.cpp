@@ -477,6 +477,75 @@ PropertySerializationAction Joint3D::ResolveChildSerializedProperty(
     return PropertySerializationAction::Override;
 }
 
+bool Joint3D::ValidatePropertyValue(
+        const std::string& property_name,
+        const Variant& value,
+        Variant* out_accepted_value) const {
+    if (!value.is_valid()) {
+        return false;
+    }
+
+    if (property_name == "axis") {
+        bool ok = false;
+        const Vector3 axis = value.convert<Vector3>(&ok);
+        if (!ok || !axis.allFinite() || axis.isZero(CMP_EPSILON)) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(Vector3(axis.normalized()));
+        }
+        return true;
+    }
+
+    if (property_name == "effort_limit" ||
+        property_name == "velocity_limit" ||
+        property_name == "damping" ||
+        property_name == "armature" ||
+        property_name == "friction_loss" ||
+        property_name == "limit_stiffness" ||
+        property_name == "limit_damping" ||
+        property_name == "limit_compliance" ||
+        property_name == "limit_damping_ratio" ||
+        property_name == "drive_stiffness" ||
+        property_name == "drive_damping") {
+        bool ok = false;
+        const RealType number = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(number) || number < 0.0) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(number);
+        }
+        return true;
+    }
+
+    if (property_name == "limit_impedance") {
+        bool ok = false;
+        const auto impedance = value.convert<std::vector<RealType>>(&ok);
+        if (!ok || !IsValidConstraintImpedance(impedance)) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(impedance);
+        }
+        return true;
+    }
+
+    if (property_name == "joint_position" || property_name == "initial_position") {
+        bool ok = false;
+        const RealType position = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(position)) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(ClampJointPosition(position));
+        }
+        return true;
+    }
+
+    return Node3D::ValidatePropertyValue(property_name, value, out_accepted_value);
+}
+
 } // namespace gobot
 
 GOBOT_REGISTRATION {

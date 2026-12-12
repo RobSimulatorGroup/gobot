@@ -86,6 +86,7 @@ struct PropertyInfo {
     std::string tool_tip;
     int restore_priority = kDefaultRestorePriority;
     bool deferred_restore = false;
+    bool instance_overridable = true;
 
     PropertyInfo& SetName(const std::string& _name) {
         name = _name;
@@ -119,6 +120,11 @@ struct PropertyInfo {
 
     PropertyInfo& SetDeferredRestore(bool deferred = true) {
         deferred_restore = deferred;
+        return *this;
+    }
+
+    PropertyInfo& SetInstanceOverridable(bool overridable) {
+        instance_overridable = overridable;
         return *this;
     }
 

@@ -9,6 +9,7 @@
 #include "gobot/core/registration.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace gobot {
 
@@ -32,8 +33,56 @@ void Light3D::SetShadowNormalBias(RealType bias) {
 }
 RealType Light3D::GetShadowNormalBias() const { return shadow_normal_bias_; }
 
+bool Light3D::ValidatePropertyValue(
+        const std::string& property_name,
+        const Variant& value,
+        Variant* out_accepted_value) const {
+    if (!value.is_valid()) {
+        return false;
+    }
+
+    if (property_name == "intensity" ||
+        property_name == "shadow_bias" ||
+        property_name == "shadow_normal_bias") {
+        bool ok = false;
+        const RealType number = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(number)) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(std::max<RealType>(0.0, number));
+        }
+        return true;
+    }
+
+    return Node3D::ValidatePropertyValue(property_name, value, out_accepted_value);
+}
+
 void PointLight3D::SetRange(RealType range) { range_ = std::max<RealType>(0.001, range); }
 RealType PointLight3D::GetRange() const { return range_; }
+
+bool PointLight3D::ValidatePropertyValue(
+        const std::string& property_name,
+        const Variant& value,
+        Variant* out_accepted_value) const {
+    if (!value.is_valid()) {
+        return false;
+    }
+
+    if (property_name == "range") {
+        bool ok = false;
+        const RealType range = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(range)) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(std::max<RealType>(0.001, range));
+        }
+        return true;
+    }
+
+    return Light3D::ValidatePropertyValue(property_name, value, out_accepted_value);
+}
 
 void SpotLight3D::SetInnerAngle(RealType degrees) {
     inner_angle_ = std::clamp(degrees, static_cast<RealType>(0.0), outer_angle_);
@@ -45,6 +94,42 @@ void SpotLight3D::SetOuterAngle(RealType degrees) {
     inner_angle_ = std::min(inner_angle_, outer_angle_);
 }
 RealType SpotLight3D::GetOuterAngle() const { return outer_angle_; }
+
+bool SpotLight3D::ValidatePropertyValue(
+        const std::string& property_name,
+        const Variant& value,
+        Variant* out_accepted_value) const {
+    if (!value.is_valid()) {
+        return false;
+    }
+
+    if (property_name == "inner_angle") {
+        bool ok = false;
+        const RealType degrees = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(degrees)) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(std::clamp(degrees, static_cast<RealType>(0.0), outer_angle_));
+        }
+        return true;
+    }
+
+    if (property_name == "outer_angle") {
+        bool ok = false;
+        const RealType degrees = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(degrees)) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(
+                    std::clamp(degrees, static_cast<RealType>(0.1), static_cast<RealType>(89.9)));
+        }
+        return true;
+    }
+
+    return PointLight3D::ValidatePropertyValue(property_name, value, out_accepted_value);
+}
 
 } // namespace gobot
 
@@ -67,6 +152,8 @@ GOBOT_REGISTRATION {
 
     Class_<gobot::SpotLight3D>("SpotLight3D")
             .constructor()(CtorAsRawPtr)
-            .property("inner_angle", &gobot::SpotLight3D::GetInnerAngle, &gobot::SpotLight3D::SetInnerAngle)
-            .property("outer_angle", &gobot::SpotLight3D::GetOuterAngle, &gobot::SpotLight3D::SetOuterAngle);
+            .property("inner_angle", &gobot::SpotLight3D::GetInnerAngle, &gobot::SpotLight3D::SetInnerAngle)(
+                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(30)))
+            .property("outer_angle", &gobot::SpotLight3D::GetOuterAngle, &gobot::SpotLight3D::SetOuterAngle)(
+                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(20)));
 }

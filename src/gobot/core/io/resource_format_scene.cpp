@@ -633,6 +633,23 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
         packed_scene_ = gobot::dynamic_pointer_cast<PackedScene>(resource);
     }
 
+    if (packed_scene_.IsValid() &&
+        kSceneDocumentCurrentVersion < 4 &&
+        packed_scene_->GetState().IsValid()) {
+        const Ref<SceneState> state = packed_scene_->GetState();
+        for (std::size_t i = 0; i < state->GetNodeCount(); ++i) {
+            const SceneState::NodeData* node_data = state->GetNodeData(i);
+            if (node_data != nullptr && !node_data->overrides.empty()) {
+                LOG_ERROR("Cannot save PackedScene '{}' in .jscn v{}: node '{}' has {} property override(s) that cannot be serialized losslessly until .jscn v4.",
+                          path,
+                          kSceneDocumentCurrentVersion,
+                          node_data->name,
+                          node_data->overrides.size());
+                return false;
+            }
+        }
+    }
+
     auto global_path = ProjectSettings::GetInstance()->GlobalizePath(path);
     auto base_dir = GetBaseDir(global_path);
     if (!base_dir.empty()) {
@@ -871,6 +888,10 @@ void ResourceFormatSaverSceneInstance::FindSceneResources(const Ref<PackedScene>
 
         for (const auto& property : node_data->properties) {
             FindResources(property.value);
+        }
+
+        for (const auto& property_override : node_data->overrides) {
+            FindResources(property_override.value);
         }
     }
 }
