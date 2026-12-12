@@ -426,7 +426,10 @@ public:
                           double minimum_moving_velocity,
                           double rel_turn_in_place_envs,
                           double stand_exit_turn_in_place_prob,
-                          double turn_in_place_deadband) {
+                          double turn_in_place_deadband,
+                          double rel_low_speed_straight_envs,
+                          double low_speed_straight_speed_min,
+                          double low_speed_straight_speed_max) {
         LocomotionCommandConfig config;
         config.step_dt = step_dt;
         config.resampling_time = {
@@ -462,6 +465,10 @@ public:
         config.turn_in_place_environment_ratio = rel_turn_in_place_envs;
         config.stand_exit_turn_in_place_probability = stand_exit_turn_in_place_prob;
         config.turn_in_place_deadband = turn_in_place_deadband;
+        config.low_speed_straight_environment_ratio = rel_low_speed_straight_envs;
+        config.low_speed_straight_speed_range = {
+                static_cast<RealType>(low_speed_straight_speed_min),
+                static_cast<RealType>(low_speed_straight_speed_max)};
         config.seed = seed;
         batch_runtime_.CommandRuntime().Configure(config);
     }
@@ -485,6 +492,15 @@ public:
                 static_cast<RealType>(rel_run_envs),
                 {static_cast<RealType>(run_velocity_x_min),
                  static_cast<RealType>(run_velocity_x_max)});
+    }
+
+    void SetCommandLowSpeedStraightSampling(double rel_low_speed_straight_envs,
+                                            double low_speed_straight_speed_min,
+                                            double low_speed_straight_speed_max) {
+        batch_runtime_.CommandRuntime().SetLowSpeedStraightSampling(
+                static_cast<RealType>(rel_low_speed_straight_envs),
+                {static_cast<RealType>(low_speed_straight_speed_min),
+                 static_cast<RealType>(low_speed_straight_speed_max)});
     }
 
     void SetSteppingGateDebounce(double debounce_s) {
@@ -1251,7 +1267,10 @@ void RegisterManualLocomotionBatchBindings(py::module_& module, PyAppContextClas
                  py::arg("minimum_moving_velocity") = 0.1,
                  py::arg("rel_turn_in_place_envs") = 0.0,
                  py::arg("stand_exit_turn_in_place_prob") = 0.0,
-                 py::arg("turn_in_place_deadband") = 0.2)
+                 py::arg("turn_in_place_deadband") = 0.2,
+                 py::arg("rel_low_speed_straight_envs") = 0.0,
+                 py::arg("low_speed_straight_speed_min") = 0.08,
+                 py::arg("low_speed_straight_speed_max") = 0.25)
             .def("set_command_ranges",
                  &PyLocomotionBatchView::SetCommandRanges,
                  py::arg("lin_vel_x_min"),
@@ -1265,6 +1284,11 @@ void RegisterManualLocomotionBatchBindings(py::module_& module, PyAppContextClas
                  py::arg("rel_run_envs"),
                  py::arg("run_velocity_x_min"),
                  py::arg("run_velocity_x_max"))
+            .def("set_command_low_speed_straight_sampling",
+                 &PyLocomotionBatchView::SetCommandLowSpeedStraightSampling,
+                 py::arg("rel_low_speed_straight_envs"),
+                 py::arg("low_speed_straight_speed_min"),
+                 py::arg("low_speed_straight_speed_max"))
             .def("set_stepping_gate_debounce",
                  &PyLocomotionBatchView::SetSteppingGateDebounce,
                  py::arg("debounce_s"))

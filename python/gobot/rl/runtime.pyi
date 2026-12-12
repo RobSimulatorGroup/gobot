@@ -219,6 +219,9 @@ class NativeLocomotionBatchBackend:
         rel_turn_in_place_envs: float = 0.0,
         stand_exit_turn_in_place_prob: float = 0.0,
         turn_in_place_deadband: float = 0.2,
+        rel_low_speed_straight_envs: float = 0.0,
+        low_speed_straight_speed_min: float = 0.08,
+        low_speed_straight_speed_max: float = 0.25,
     ) -> None: ...
     def set_command_ranges(self, *, lin_vel_x: Sequence[float], lin_vel_y: Sequence[float], ang_vel_z: Sequence[float]) -> None: ...
     def set_command_run_sampling(
@@ -227,6 +230,13 @@ class NativeLocomotionBatchBackend:
         rel_run_envs: float,
         run_velocity_x_min: float,
         run_velocity_x_max: float,
+    ) -> None: ...
+    def set_command_low_speed_straight_sampling(
+        self,
+        *,
+        rel_low_speed_straight_envs: float,
+        low_speed_straight_speed_min: float,
+        low_speed_straight_speed_max: float,
     ) -> None: ...
     def reset_commands(self, env_ids: Sequence[int]) -> None: ...
     def set_commands(

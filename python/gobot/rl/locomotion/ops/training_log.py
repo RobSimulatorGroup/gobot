@@ -71,6 +71,34 @@ def low_speed_straight_statistics(
     return xp.asarray(mask.astype(xp.float32).sum(), dtype=xp.float32)
 
 
+def low_speed_straight_signed_statistics(
+    xp,
+    *,
+    command,
+    min_vx: float = 0.05,
+    max_vx: float = 0.25,
+    max_vy: float = 0.05,
+    max_wz: float = 0.05,
+):
+    """Per-step signed counts ``(pos_count, neg_count)`` of low-speed straight commands."""
+    vx = command[:, 0]
+    abs_vx = abs(vx)
+    base = (
+        (abs_vx >= float(min_vx))
+        & (abs_vx <= float(max_vx))
+        & (abs(command[:, 1]) <= float(max_vy))
+        & (abs(command[:, 2]) <= float(max_wz))
+    )
+    pos = base & (vx > 0.0)
+    neg = base & (vx < 0.0)
+    if xp is torch:
+        return torch.stack((pos.to(torch.float32).sum(), neg.to(torch.float32).sum()))
+    return xp.asarray(
+        (pos.astype(xp.float32).sum(), neg.astype(xp.float32).sum()),
+        dtype=xp.float32,
+    )
+
+
 LOW_SPEED_KERNEL_TIERS: tuple[str, ...] = (
     "turn_left_low",
     "turn_left_high",
@@ -317,8 +345,10 @@ class TrainingStatistics:
         self.command_step_sums = torch.zeros(6, device=device)
         self.command_event_sums = torch.zeros(3, device=device)
         self.low_speed_straight_sum = torch.zeros(1, device=device)
+        self.low_speed_straight_signed_sums = torch.zeros(2, device=device)
         self._has_command_stats = False
         self._has_low_speed_straight_stats = False
+        self._has_low_speed_straight_signed_stats = False
         self.low_speed_sums = torch.zeros(len(LOW_SPEED_KERNEL_TIERS) * 4, device=device)
         self.low_speed_max = torch.zeros(len(LOW_SPEED_KERNEL_TIERS), device=device)
         self._has_low_speed_stats = False
@@ -339,8 +369,10 @@ class TrainingStatistics:
         self.command_step_sums.zero_()
         self.command_event_sums.zero_()
         self.low_speed_straight_sum.zero_()
+        self.low_speed_straight_signed_sums.zero_()
         self._has_command_stats = False
         self._has_low_speed_straight_stats = False
+        self._has_low_speed_straight_signed_stats = False
         self.low_speed_sums.zero_()
         self.low_speed_max.zero_()
         self._has_low_speed_stats = False
@@ -376,6 +408,15 @@ class TrainingStatistics:
             self._has_low_speed_straight_stats = True
             self.low_speed_straight_sum.add_(
                 torch.as_tensor(stats['command_low_speed_straight'], device=self.low_speed_straight_sum.device, dtype=torch.float32).reshape(1)
+            )
+        if 'command_low_speed_straight_signed' in stats and stats['command_low_speed_straight_signed'] is not None:
+            self._has_low_speed_straight_signed_stats = True
+            self.low_speed_straight_signed_sums.add_(
+                torch.as_tensor(
+                    stats['command_low_speed_straight_signed'],
+                    device=self.low_speed_straight_signed_sums.device,
+                    dtype=torch.float32,
+                ).reshape(2)
             )
         if 'low_speed_kernel_sums' in stats and stats['low_speed_kernel_sums'] is not None:
             self._has_low_speed_stats = True
@@ -481,6 +522,10 @@ class TrainingStatistics:
         if self._has_low_speed_straight_stats:
             lss = distributed.reduce(self.low_speed_straight_sum)
             log['Command/low_speed_straight_s'] = float(lss[0] * self.dt)
+        if self._has_low_speed_straight_signed_stats:
+            lss_signed = distributed.reduce(self.low_speed_straight_signed_sums)
+            log['Command/low_speed_straight_pos_s'] = float(lss_signed[0] * self.dt)
+            log['Command/low_speed_straight_neg_s'] = float(lss_signed[1] * self.dt)
         if self._has_low_speed_stats:
             ls_sums = distributed.reduce(self.low_speed_sums)
             ls_max = distributed.reduce(self.low_speed_max, maximum=True)

@@ -30,6 +30,9 @@ class UniformVelocityCommandCfg:
     rel_turn_in_place_envs: float = 0.0
     stand_exit_turn_in_place_prob: float = 0.0
     turn_in_place_deadband: float = 0.2
+    rel_low_speed_straight_envs: float = 0.0
+    low_speed_straight_speed_range: tuple[float, float] = (0.08, 0.25)
+    low_speed_straight_start_step: int = 0
     run_velocity_x: tuple[float, float] = (1.5, 2.5)
     heading_command: bool = True
     heading_control_stiffness: float = 0.5
@@ -45,12 +48,31 @@ class UniformVelocityCommandCfg:
                 raise ValueError("six command probabilities must sum to one")
         if min(self.minimum_forward_velocity,self.minimum_moving_velocity) <= 0:
             raise ValueError("minimum command speeds must be positive")
-        for name in ("rel_turn_in_place_envs", "stand_exit_turn_in_place_prob"):
+        for name in (
+            "rel_turn_in_place_envs",
+            "stand_exit_turn_in_place_prob",
+            "rel_low_speed_straight_envs",
+        ):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0.0 or value > 1.0:
                 raise ValueError(f"{name} must be finite and within [0, 1]")
         if not math.isfinite(self.turn_in_place_deadband) or self.turn_in_place_deadband < 0.0:
             raise ValueError("turn_in_place_deadband must be finite and nonnegative")
+        if len(self.low_speed_straight_speed_range) != 2:
+            raise ValueError("low_speed_straight_speed_range must contain exactly two speeds")
+        low_s, high_s = (
+            float(self.low_speed_straight_speed_range[0]),
+            float(self.low_speed_straight_speed_range[1]),
+        )
+        if not (math.isfinite(low_s) and math.isfinite(high_s)) or low_s <= 0.0 or high_s < low_s:
+            raise ValueError("low_speed_straight_speed_range must satisfy 0 < min <= max")
+        self.low_speed_straight_speed_range = (low_s, high_s)
+        if (
+            isinstance(self.low_speed_straight_start_step, bool)
+            or not isinstance(self.low_speed_straight_start_step, int)
+            or self.low_speed_straight_start_step < 0
+        ):
+            raise ValueError("low_speed_straight_start_step must be a non-negative integer")
 
 
 def sample_categorical_commands(cfg, count, uniform, device):

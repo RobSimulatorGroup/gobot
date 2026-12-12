@@ -57,6 +57,15 @@ def _canonical_task_identity(cfg):
             command.pop('stand_exit_turn_in_place_prob', None)
         if command.get('turn_in_place_deadband') == 0.2:
             command.pop('turn_in_place_deadband', None)
+        if command.get('rel_low_speed_straight_envs') == 0.0:
+            command.pop('rel_low_speed_straight_envs', None)
+        if (
+            isinstance(command.get('low_speed_straight_speed_range'), (tuple, list))
+            and tuple(command['low_speed_straight_speed_range']) == (0.08, 0.25)
+        ):
+            command.pop('low_speed_straight_speed_range', None)
+        if command.get('low_speed_straight_start_step') == 0:
+            command.pop('low_speed_straight_start_step', None)
     rewards = task_identity.get('rewards')
     if isinstance(rewards, dict):
         # Omit opt-in Step 2C low-speed narrow-kernel defaults so unchanged
