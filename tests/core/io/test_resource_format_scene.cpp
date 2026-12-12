@@ -10,6 +10,7 @@
 #include <gobot/core/ref_counted.hpp>
 #include <gobot/core/registration.hpp>
 #include <gobot/core/io/resource_format_scene.hpp>
+#include <gobot/core/io/scene_document_migration.hpp>
 #include <gobot/core/io/resource_format_mesh.hpp>
 #include <gobot/core/io/resource_format_urdf.hpp>
 #include <gobot/core/io/variant_serializer.hpp>
@@ -1896,4 +1897,466 @@ TEST_F(TestResourceFormatScene, deduplicates_external_resources_sharing_type_and
     ASSERT_EQ(saved["__NODES__"].size(), 3u);
     EXPECT_EQ(saved["__NODES__"][1]["properties"]["mesh"], expected_ref);
     EXPECT_EQ(saved["__NODES__"][2]["properties"]["mesh"], expected_ref);
+}
+
+TEST_F(TestResourceFormatScene, v3_scene_and_resource_documents_load_without_modifying_disk_files) {
+    using namespace gobot;
+
+    auto read_file_bytes = [](const std::string& disk_path) {
+        std::ifstream input(disk_path, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(input)),
+                           std::istreambuf_iterator<char>());
+    };
+
+    const std::string material_path = "res://p02_v3_material.jres";
+    const std::string scene_path = "res://p02_v3_scene.jscn";
+    const std::string material_disk_path = project_settings.GlobalizePath(material_path);
+    const std::string scene_disk_path = project_settings.GlobalizePath(scene_path);
+
+    const std::string raw_material = R"({
+    "__VERSION__": 3,
+    "__META_TYPE__": "RESOURCE",
+    "__TYPE__": "PBRMaterial3D",
+    "__EXT_RESOURCES__": [],
+    "__RESOURCE__": {
+        "roughness": 0.35
+    }
+}
+)";
+    {
+        std::ofstream out(material_disk_path, std::ios::binary | std::ios::trunc);
+        out << raw_material;
+    }
+
+    const std::string raw_scene = R"JSON({
+    "__VERSION__": 3,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [
+        {
+            "__ID__": "1_mat",
+            "__PATH__": "res://p02_v3_material.jres",
+            "__TYPE__": "PBRMaterial3D"
+        }
+    ],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {
+            "name": "Root",
+            "parent": -1,
+            "properties": {},
+            "type": "Node3D"
+        },
+        {
+            "name": "Mesh",
+            "parent": 0,
+            "properties": {
+                "material": "ExtResource(1_mat)"
+            },
+            "type": "MeshInstance3D"
+        }
+    ]
+}
+)JSON";
+    {
+        std::ofstream out(scene_disk_path, std::ios::binary | std::ios::trunc);
+        out << raw_scene;
+    }
+
+    Ref<Resource> loaded_mat_res = ResourceLoader::Load(
+            material_path, "PBRMaterial3D", ResourceFormatLoader::CacheMode::Ignore);
+    auto loaded_mat = dynamic_pointer_cast<PBRMaterial3D>(loaded_mat_res);
+    ASSERT_TRUE(loaded_mat.IsValid());
+    EXPECT_FLOAT_EQ(loaded_mat->GetRoughness(), 0.35f);
+
+    Ref<Resource> loaded_scene_res = ResourceLoader::Load(
+            scene_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore);
+    auto loaded_scene = dynamic_pointer_cast<PackedScene>(loaded_scene_res);
+    ASSERT_TRUE(loaded_scene.IsValid());
+
+    Node* root = loaded_scene->Instantiate();
+    ASSERT_NE(root, nullptr);
+    ASSERT_EQ(root->GetChildCount(), 1u);
+    auto* mesh = Object::PointerCastTo<MeshInstance3D>(root->GetChild(0));
+    ASSERT_NE(mesh, nullptr);
+    auto scene_mat = dynamic_pointer_cast<PBRMaterial3D>(mesh->GetMaterial());
+    ASSERT_TRUE(scene_mat.IsValid());
+    EXPECT_FLOAT_EQ(scene_mat->GetRoughness(), 0.35f);
+    Object::Delete(root);
+
+    // Loading must never mutate source files on disk.
+    EXPECT_EQ(read_file_bytes(material_disk_path), raw_material);
+    EXPECT_EQ(read_file_bytes(scene_disk_path), raw_scene);
+
+    // Saving continues writing format version 3.
+    const std::string resaved_path = "res://p02_v3_scene_resaved.jscn";
+    ASSERT_TRUE(ResourceSaver::Save(loaded_scene, resaved_path));
+    const Json resaved_json = LoadJsonFile(project_settings.GlobalizePath(resaved_path));
+    ASSERT_TRUE(resaved_json.contains("__VERSION__"));
+    EXPECT_EQ(resaved_json["__VERSION__"], kSceneDocumentCurrentVersion);
+    EXPECT_EQ(kSceneDocumentCurrentVersion, 3);
+}
+
+TEST_F(TestResourceFormatScene, rejects_unsupported_legacy_future_and_malformed_document_versions) {
+    using namespace gobot;
+
+    auto read_file_bytes = [](const std::string& disk_path) {
+        std::ifstream input(disk_path, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(input)),
+                           std::istreambuf_iterator<char>());
+    };
+
+    const std::vector<std::string> invalid_version_literals = {
+            "",                     // missing __VERSION__
+            "-1",                   // unsupported negative legacy
+            "0",                    // unsupported legacy
+            "1",                    // unsupported legacy
+            "2",                    // unsupported legacy
+            "4",                    // unsupported future
+            "99",                   // unsupported future
+            "18446744073709551615", // uint64 future overflow
+            "\"3\"",                // string
+            "3.0",                  // float
+            "true",                 // bool
+            "null",                 // null
+            "[]",                   // array
+            "{}"                    // object
+    };
+
+    for (std::size_t idx = 0; idx < invalid_version_literals.size(); ++idx) {
+        const std::string& literal = invalid_version_literals[idx];
+        const std::string version_field = literal.empty() ? "" : ("\"__VERSION__\": " + literal + ",\n");
+
+        const std::string scene_path = "res://p02_invalid_ver_scene_" + std::to_string(idx) + ".jscn";
+        const std::string scene_disk_path = project_settings.GlobalizePath(scene_path);
+        const std::string scene_payload = "{\n" + version_field + R"(    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {"type": "Node3D", "name": "Root", "parent": -1, "properties": {}}
+    ]
+}
+)";
+        {
+            std::ofstream out(scene_disk_path, std::ios::binary | std::ios::trunc);
+            out << scene_payload;
+        }
+        SCOPED_TRACE("scene version literal: " + (literal.empty() ? "<missing>" : literal));
+        EXPECT_FALSE(ResourceLoader::Load(
+                scene_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse).IsValid());
+        EXPECT_FALSE(ResourceCache::GetRef(scene_path).IsValid());
+        EXPECT_EQ(read_file_bytes(scene_disk_path), scene_payload);
+
+        const std::string res_path = "res://p02_invalid_ver_res_" + std::to_string(idx) + ".jres";
+        const std::string res_disk_path = project_settings.GlobalizePath(res_path);
+        const std::string res_payload = "{\n" + version_field + R"(    "__META_TYPE__": "RESOURCE",
+    "__TYPE__": "PBRMaterial3D",
+    "__EXT_RESOURCES__": [],
+    "__RESOURCE__": {
+        "roughness": 0.5
+    }
+}
+)";
+        {
+            std::ofstream out(res_disk_path, std::ios::binary | std::ios::trunc);
+            out << res_payload;
+        }
+        SCOPED_TRACE("resource version literal: " + (literal.empty() ? "<missing>" : literal));
+        EXPECT_FALSE(ResourceLoader::Load(
+                res_path, "PBRMaterial3D", ResourceFormatLoader::CacheMode::Reuse).IsValid());
+        EXPECT_FALSE(ResourceCache::GetRef(res_path).IsValid());
+        EXPECT_EQ(read_file_bytes(res_disk_path), res_payload);
+    }
+}
+
+TEST_F(TestResourceFormatScene, version_migration_runs_before_external_resource_loading_and_caching) {
+    using namespace gobot;
+
+    class CountingMaterialLoader final : public ResourceFormatLoader {
+    public:
+        int load_calls = 0;
+
+        Ref<Resource> Load(const std::string& local_path,
+                           const std::string& /*original_path*/ = "",
+                           CacheMode cache_mode = CacheMode::Reuse) override {
+            ++load_calls;
+            auto mat = MakeRef<PBRMaterial3D>();
+            mat->SetRoughness(0.4f);
+            if (cache_mode != CacheMode::Ignore) {
+                mat->SetPath(local_path, cache_mode == CacheMode::Replace);
+            }
+            return mat;
+        }
+
+        [[nodiscard]] bool HandlesType(const std::string& type) const override {
+            return type.empty() || type == "PBRMaterial3D" || type == "Material3D" || type == "Resource";
+        }
+
+        void GetRecognizedExtensions(std::vector<std::string>* extensions) const override {
+            if (extensions != nullptr) {
+                extensions->push_back("countmat");
+            }
+        }
+    };
+
+    auto counting_loader = MakeRef<CountingMaterialLoader>();
+    ResourceLoader::AddResourceFormatLoader(counting_loader, true);
+    struct LoaderGuard {
+        Ref<ResourceFormatLoader> loader;
+        ~LoaderGuard() { ResourceLoader::RemoveResourceFormatLoader(loader); }
+    } loader_guard{counting_loader};
+
+    const std::string dep_path = "res://p02_untouched_ext_mat.countmat";
+    const std::string dep_disk_path = project_settings.GlobalizePath(dep_path);
+    {
+        std::ofstream out(dep_disk_path, std::ios::binary | std::ios::trunc);
+        out << "dummy material asset";
+    }
+    ASSERT_FALSE(ResourceCache::GetRef(dep_path).IsValid());
+
+    const std::string bad_scene_path = "res://p02_bad_version_before_ext.jscn";
+    const std::string bad_scene_disk_path = project_settings.GlobalizePath(bad_scene_path);
+    {
+        std::ofstream out(bad_scene_disk_path, std::ios::binary | std::ios::trunc);
+        out << R"JSON({
+    "__VERSION__": 4,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [
+        {"__ID__": "1_dep", "__PATH__": "res://p02_untouched_ext_mat.countmat", "__TYPE__": "PBRMaterial3D"}
+    ],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {"type": "MeshInstance3D", "name": "Root", "parent": -1, "properties": {"material": "ExtResource(1_dep)"}}
+    ]
+})JSON";
+    }
+
+    EXPECT_FALSE(ResourceLoader::Load(
+            bad_scene_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse).IsValid());
+    EXPECT_EQ(counting_loader->load_calls, 0);
+    EXPECT_FALSE(ResourceCache::GetRef(bad_scene_path).IsValid());
+    EXPECT_FALSE(ResourceCache::GetRef(dep_path).IsValid());
+
+    // Control check: a valid v3 scene referencing the same external resource invokes the loader.
+    const std::string good_scene_path = "res://p02_good_version_loads_ext.jscn";
+    const std::string good_scene_disk_path = project_settings.GlobalizePath(good_scene_path);
+    {
+        std::ofstream out(good_scene_disk_path, std::ios::binary | std::ios::trunc);
+        out << R"JSON({
+    "__VERSION__": 3,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [
+        {"__ID__": "1_dep", "__PATH__": "res://p02_untouched_ext_mat.countmat", "__TYPE__": "PBRMaterial3D"}
+    ],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {"type": "MeshInstance3D", "name": "Root", "parent": -1, "properties": {"material": "ExtResource(1_dep)"}}
+    ]
+})JSON";
+    }
+
+    Ref<Resource> good_scene = ResourceLoader::Load(
+            good_scene_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse);
+    EXPECT_TRUE(good_scene.IsValid());
+    EXPECT_EQ(counting_loader->load_calls, 1);
+    EXPECT_TRUE(ResourceCache::GetRef(dep_path).IsValid());
+}
+
+TEST_F(TestResourceFormatScene, nested_scene_or_resource_version_failure_aborts_parent_and_preserves_cache) {
+    using namespace gobot;
+
+    const std::string mat_path = "res://p02_nested_mat.jres";
+    const std::string child_path = "res://p02_nested_child.jscn";
+    const std::string world_path = "res://p02_nested_world.jscn";
+
+    {
+        auto mat = MakeRef<PBRMaterial3D>();
+        mat->SetRoughness(0.2f);
+        mat->SetPath(mat_path, true);
+        ASSERT_TRUE(ResourceSaver::Save(mat, mat_path));
+
+        auto* child_root = Object::New<MeshInstance3D>();
+        child_root->SetName("ChildMesh");
+        child_root->SetMaterial(mat);
+        auto child_scene = MakeRef<PackedScene>();
+        ASSERT_TRUE(child_scene->Pack(child_root));
+        Object::Delete(child_root);
+        child_scene->SetPath(child_path, true);
+        ASSERT_TRUE(ResourceSaver::Save(child_scene, child_path));
+
+        auto* world_root = Object::New<Node3D>();
+        world_root->SetName("World");
+        Node* inst = child_scene->Instantiate();
+        ASSERT_NE(inst, nullptr);
+        inst->SetName("RobotA");
+        inst->SetSceneInstance(child_scene);
+        world_root->AddChild(inst);
+        auto world_scene = MakeRef<PackedScene>();
+        ASSERT_TRUE(world_scene->Pack(world_root));
+        Object::Delete(world_root);
+        ASSERT_TRUE(ResourceSaver::Save(world_scene, world_path));
+    }
+
+    // Seed cache with valid v3 hierarchy.
+    Ref<Resource> initial_world_res = ResourceLoader::Load(
+            world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace);
+    auto initial_world = dynamic_pointer_cast<PackedScene>(initial_world_res);
+    ASSERT_TRUE(initial_world.IsValid());
+    Ref<Resource> cached_child_before = ResourceCache::GetRef(child_path);
+    Ref<Resource> cached_mat_before = ResourceCache::GetRef(mat_path);
+    ASSERT_TRUE(cached_child_before.IsValid());
+    ASSERT_TRUE(cached_mat_before.IsValid());
+    ASSERT_EQ(initial_world->GetState()->GetNodeCount(), 2u);
+
+    // Corrupt nested child scene to unsupported future version 4; Replace reload must fail cleanly
+    // without polluting any cached parent/child/material resources.
+    const std::string child_disk_path = project_settings.GlobalizePath(child_path);
+    Json child_json = LoadJsonFile(child_disk_path);
+    child_json["__VERSION__"] = 4;
+    const std::string bad_child_text = child_json.dump(4);
+    {
+        std::ofstream out(child_disk_path, std::ios::binary | std::ios::trunc);
+        out << bad_child_text;
+    }
+
+    EXPECT_FALSE(ResourceLoader::Load(
+            world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace).IsValid());
+    EXPECT_EQ(ResourceCache::GetRef(world_path).Get(), initial_world.Get());
+    EXPECT_EQ(ResourceCache::GetRef(child_path).Get(), cached_child_before.Get());
+    EXPECT_EQ(ResourceCache::GetRef(mat_path).Get(), cached_mat_before.Get());
+    ASSERT_EQ(initial_world->GetState()->GetNodeCount(), 2u);
+    auto cached_mat = dynamic_pointer_cast<PBRMaterial3D>(ResourceCache::GetRef(mat_path));
+    ASSERT_TRUE(cached_mat.IsValid());
+    EXPECT_FLOAT_EQ(cached_mat->GetRoughness(), 0.2f);
+
+    // Also test a fresh parent scene referencing an unsupported legacy v2 .jres dependency.
+    const std::string bad_mat_path = "res://p02_nested_legacy_v2_mat.jres";
+    const std::string parent_with_bad_mat_path = "res://p02_parent_with_legacy_v2_mat.jscn";
+    {
+        std::ofstream out(project_settings.GlobalizePath(bad_mat_path), std::ios::binary | std::ios::trunc);
+        out << R"({
+    "__VERSION__": 2,
+    "__META_TYPE__": "RESOURCE",
+    "__TYPE__": "PBRMaterial3D",
+    "__EXT_RESOURCES__": [],
+    "__RESOURCE__": {"roughness": 0.8}
+})";
+    }
+    {
+        std::ofstream out(project_settings.GlobalizePath(parent_with_bad_mat_path), std::ios::binary | std::ios::trunc);
+        out << R"JSON({
+    "__VERSION__": 3,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [
+        {"__ID__": "1_mat", "__PATH__": "res://p02_nested_legacy_v2_mat.jres", "__TYPE__": "PBRMaterial3D"}
+    ],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {"type": "MeshInstance3D", "name": "Root", "parent": -1, "properties": {"material": "ExtResource(1_mat)"}}
+    ]
+})JSON";
+    }
+    EXPECT_FALSE(ResourceLoader::Load(
+            parent_with_bad_mat_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse).IsValid());
+    EXPECT_FALSE(ResourceCache::GetRef(parent_with_bad_mat_path).IsValid());
+    EXPECT_FALSE(ResourceCache::GetRef(bad_mat_path).IsValid());
+}
+
+TEST_F(TestResourceFormatScene, scene_document_migration_pipeline_runs_steps_in_order_and_is_atomic_on_failure) {
+    using namespace gobot;
+
+    std::vector<std::string> execution_log;
+    const std::vector<SceneDocumentMigrationStep> steps = {
+            {
+                    3,
+                    4,
+                    [&execution_log](Json& doc, SceneDocumentKind kind, const std::string&, std::string*) {
+                        execution_log.push_back(kind == SceneDocumentKind::Scene ? "3->4:scene" : "3->4:resource");
+                        doc["migrated_v4"] = true;
+                        return true;
+                    }
+            },
+            {
+                    4,
+                    5,
+                    [&execution_log](Json& doc, SceneDocumentKind kind, const std::string&, std::string*) {
+                        execution_log.push_back(kind == SceneDocumentKind::Scene ? "4->5:scene" : "4->5:resource");
+                        doc["migrated_v5"] = doc.value("migrated_v4", false);
+                        return true;
+                    }
+            }
+    };
+
+    // Multi-step scene migration.
+    Json scene_doc = {
+            {"__VERSION__", 3},
+            {"__META_TYPE__", "SCENE"},
+            {"__TYPE__", "PackedScene"},
+            {"__NODES__", Json::array()}
+    };
+    const SceneDocumentMigrationResult scene_result =
+            MigrateSceneDocumentWithSteps(scene_doc, "res://mock.jscn", 3, 5, steps);
+    ASSERT_TRUE(scene_result.ok) << scene_result.error;
+    EXPECT_TRUE(scene_result.migrated);
+    EXPECT_EQ(scene_result.source_version, 3);
+    EXPECT_EQ(scene_result.target_version, 5);
+    EXPECT_EQ(scene_result.kind, SceneDocumentKind::Scene);
+    EXPECT_EQ(scene_doc["__VERSION__"], 5);
+    EXPECT_TRUE(scene_doc["migrated_v4"].get<bool>());
+    EXPECT_TRUE(scene_doc["migrated_v5"].get<bool>());
+    EXPECT_EQ(execution_log, (std::vector<std::string>{"3->4:scene", "4->5:scene"}));
+
+    // Multi-step resource (.jres) migration.
+    execution_log.clear();
+    Json resource_doc = {
+            {"__VERSION__", 3},
+            {"__META_TYPE__", "RESOURCE"},
+            {"__TYPE__", "PBRMaterial3D"},
+            {"__RESOURCE__", Json::object()}
+    };
+    const SceneDocumentMigrationResult res_result =
+            MigrateSceneDocumentWithSteps(resource_doc, "res://mock.jres", 3, 5, steps);
+    ASSERT_TRUE(res_result.ok) << res_result.error;
+    EXPECT_TRUE(res_result.migrated);
+    EXPECT_EQ(res_result.kind, SceneDocumentKind::Resource);
+    EXPECT_EQ(resource_doc["__VERSION__"], 5);
+    EXPECT_EQ(execution_log, (std::vector<std::string>{"3->4:resource", "4->5:resource"}));
+
+    // Step failure must leave caller's document completely unchanged.
+    const std::vector<SceneDocumentMigrationStep> failing_steps = {
+            steps[0],
+            {
+                    4,
+                    5,
+                    [](Json& doc, SceneDocumentKind, const std::string&, std::string* error) {
+                        doc["partial_mutation"] = true;
+                        if (error != nullptr) {
+                            *error = "simulated schema error";
+                        }
+                        return false;
+                    }
+            }
+    };
+    Json intact_doc = {
+            {"__VERSION__", 3},
+            {"__META_TYPE__", "SCENE"},
+            {"__TYPE__", "PackedScene"}
+    };
+    const Json original_snapshot = intact_doc;
+    const SceneDocumentMigrationResult failed_result =
+            MigrateSceneDocumentWithSteps(intact_doc, "res://fail.jscn", 3, 5, failing_steps);
+    EXPECT_FALSE(failed_result.ok);
+    EXPECT_NE(failed_result.error.find("simulated schema error"), std::string::npos);
+    EXPECT_EQ(intact_doc, original_snapshot);
+
+    // Missing intermediate step must fail without mutating caller's document.
+    const std::vector<SceneDocumentMigrationStep> incomplete_steps = {steps[0]};
+    const SceneDocumentMigrationResult missing_step_result =
+            MigrateSceneDocumentWithSteps(intact_doc, "res://missing.jscn", 3, 5, incomplete_steps);
+    EXPECT_FALSE(missing_step_result.ok);
+    EXPECT_EQ(intact_doc, original_snapshot);
 }

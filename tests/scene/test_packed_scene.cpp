@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <gobot/core/registration.hpp>
 #include <gobot/scene/deformable_attachment_3d.hpp>
 #include <gobot/scene/node.hpp>
 #include <gobot/scene/node_3d.hpp>
@@ -404,4 +405,311 @@ TEST(TestPackedScene, velocity_command_debug_packs_config_without_runtime_state)
 
     gobot::Object::Delete(root);
     gobot::Object::Delete(instance);
+}
+
+namespace gobot {
+namespace {
+
+class CustomSerializationHookNode : public Node {
+    GOBCLASS(CustomSerializationHookNode, Node)
+
+public:
+    CustomSerializationHookNode() { ++s_live_count_; }
+    ~CustomSerializationHookNode() override { --s_live_count_; }
+
+    static int LiveCount() { return s_live_count_; }
+
+    void SetFirstValue(int value) {
+        first_value_ = value;
+        restore_log_.push_back("first_value");
+    }
+    [[nodiscard]] int GetFirstValue() const { return first_value_; }
+
+    void SetSecondValue(int value) {
+        second_value_ = value;
+        restore_log_.push_back("second_value");
+    }
+    [[nodiscard]] int GetSecondValue() const { return second_value_; }
+
+    void SetDeferredFlag(bool value) {
+        deferred_flag_ = value;
+        child_count_when_deferred_applied_ = GetChildCount();
+        restore_log_.push_back("deferred_flag");
+    }
+    [[nodiscard]] bool GetDeferredFlag() const { return deferred_flag_; }
+
+    void SetSkippedValue(std::string value) { skipped_value_ = std::move(value); }
+    [[nodiscard]] const std::string& GetSkippedValue() const { return skipped_value_; }
+
+    void SetOverriddenValue(std::string value) { overridden_value_ = std::move(value); }
+    [[nodiscard]] const std::string& GetOverriddenValue() const { return overridden_value_; }
+
+    void SetChildLabelOverride(std::string value) { child_label_override_ = std::move(value); }
+    [[nodiscard]] const std::vector<std::string>& GetRestoreLog() const { return restore_log_; }
+    [[nodiscard]] std::size_t GetChildCountWhenDeferredApplied() const {
+        return child_count_when_deferred_applied_;
+    }
+
+    PropertySerializationAction ResolveSerializedProperty(
+            const std::string& property_name,
+            Variant* out_value) const override {
+        if (property_name == "skipped_value") {
+            return PropertySerializationAction::Skip;
+        }
+        if (property_name == "overridden_value") {
+            if (out_value != nullptr) {
+                *out_value = Variant(std::string("serialized_override"));
+            }
+            return PropertySerializationAction::Override;
+        }
+        return Node::ResolveSerializedProperty(property_name, out_value);
+    }
+
+    PropertySerializationAction ResolveChildSerializedProperty(
+            const Node* child,
+            const std::string& property_name,
+            Variant* out_value) const override {
+        if (child != nullptr &&
+            !child_label_override_.empty() &&
+            property_name == "semantic_label") {
+            if (out_value != nullptr) {
+                *out_value = Variant(child_label_override_);
+            }
+            return PropertySerializationAction::Override;
+        }
+        return Node::ResolveChildSerializedProperty(child, property_name, out_value);
+    }
+
+private:
+    int first_value_ = 0;
+    int second_value_ = 0;
+    bool deferred_flag_ = false;
+    std::string skipped_value_ = "omit_me";
+    std::string overridden_value_ = "live_value";
+    std::string child_label_override_;
+    std::vector<std::string> restore_log_;
+    std::size_t child_count_when_deferred_applied_ = 0;
+    inline static int s_live_count_ = 0;
+};
+
+} // namespace
+} // namespace gobot
+
+GOBOT_REGISTRATION {
+    Class_<CustomSerializationHookNode>("CustomSerializationHookNode")
+            .constructor()(CtorAsRawPtr)
+            .property("first_value",
+                      &CustomSerializationHookNode::GetFirstValue,
+                      &CustomSerializationHookNode::SetFirstValue)(
+                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(5)))
+            .property("second_value",
+                      &CustomSerializationHookNode::GetSecondValue,
+                      &CustomSerializationHookNode::SetSecondValue)(
+                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(35)))
+            .property("deferred_flag",
+                      &CustomSerializationHookNode::GetDeferredFlag,
+                      &CustomSerializationHookNode::SetDeferredFlag)(
+                    AddMetaPropertyInfo(PropertyInfo().SetDeferredRestore(true)))
+            .property("skipped_value",
+                      &CustomSerializationHookNode::GetSkippedValue,
+                      &CustomSerializationHookNode::SetSkippedValue)
+            .property("overridden_value",
+                      &CustomSerializationHookNode::GetOverriddenValue,
+                      &CustomSerializationHookNode::SetOverriddenValue);
+}
+
+TEST(TestPackedScene, custom_node_hooks_and_restore_metadata_drive_pack_and_instantiate) {
+    auto* parent = gobot::Object::New<gobot::CustomSerializationHookNode>();
+    parent->SetName("HookParent");
+    parent->SetFirstValue(11);
+    parent->SetSecondValue(22);
+    parent->SetDeferredFlag(true);
+    parent->SetSkippedValue("should_not_be_packed");
+    parent->SetOverriddenValue("live_runtime_value");
+    parent->SetChildLabelOverride("parent_enforced_label");
+
+    auto* child = gobot::Object::New<gobot::Node>();
+    child->SetName("HookChild");
+    child->SetSemanticLabel("live_child_label");
+    parent->AddChild(child);
+
+    gobot::Ref<gobot::PackedScene> packed = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(packed->Pack(parent));
+    ASSERT_EQ(packed->GetState()->GetNodeCount(), 2);
+
+    const auto* parent_data = packed->GetState()->GetNodeData(0);
+    ASSERT_NE(parent_data, nullptr);
+    EXPECT_EQ(FindProperty(*parent_data, "skipped_value"), nullptr);
+    const auto* overridden_prop = FindProperty(*parent_data, "overridden_value");
+    ASSERT_NE(overridden_prop, nullptr);
+    EXPECT_EQ(overridden_prop->value.convert<std::string>(), "serialized_override");
+
+    const auto* child_data = packed->GetState()->GetNodeData(1);
+    ASSERT_NE(child_data, nullptr);
+    const auto* child_label_prop = FindProperty(*child_data, "semantic_label");
+    ASSERT_NE(child_label_prop, nullptr);
+    EXPECT_EQ(child_label_prop->value.convert<std::string>(), "parent_enforced_label");
+
+    // Deliberately build a SceneState with reverse property order to verify metadata priority & deferred restore.
+    gobot::Ref<gobot::PackedScene> ordered_scene = gobot::MakeRef<gobot::PackedScene>();
+    gobot::SceneState::NodeData ordered_parent;
+    ordered_parent.type = "CustomSerializationHookNode";
+    ordered_parent.name = "OrderedParent";
+    ordered_parent.parent = -1;
+    ordered_parent.properties.push_back({"deferred_flag", true});
+    ordered_parent.properties.push_back({"second_value", 200});
+    ordered_parent.properties.push_back({"first_value", 100});
+    ordered_scene->GetState()->AddNode(ordered_parent);
+
+    gobot::SceneState::NodeData ordered_child;
+    ordered_child.type = "Node";
+    ordered_child.name = "OrderedChild";
+    ordered_child.parent = 0;
+    ordered_scene->GetState()->AddNode(ordered_child);
+
+    gobot::Node* restored_root = ordered_scene->Instantiate();
+    auto* restored_parent = gobot::Object::PointerCastTo<gobot::CustomSerializationHookNode>(restored_root);
+    ASSERT_NE(restored_parent, nullptr);
+    EXPECT_EQ(restored_parent->GetFirstValue(), 100);
+    EXPECT_EQ(restored_parent->GetSecondValue(), 200);
+    EXPECT_TRUE(restored_parent->GetDeferredFlag());
+    EXPECT_EQ(restored_parent->GetChildCountWhenDeferredApplied(), 1);
+    EXPECT_EQ(restored_parent->GetRestoreLog(),
+              (std::vector<std::string>{"first_value", "second_value", "deferred_flag"}));
+
+    gobot::Object::Delete(parent);
+    gobot::Object::Delete(restored_root);
+}
+
+TEST(TestPackedScene, deferred_restore_failure_cleans_up_tree_and_returns_null) {
+    const int live_before = gobot::CustomSerializationHookNode::LiveCount();
+
+    gobot::Ref<gobot::PackedScene> scene = gobot::MakeRef<gobot::PackedScene>();
+
+    gobot::SceneState::NodeData root_data;
+    root_data.type = "CustomSerializationHookNode";
+    root_data.name = "Root";
+    root_data.parent = -1;
+    root_data.properties.push_back({"first_value", 7});
+    // Non-convertible value forces deferred Node::Set("deferred_flag", ...) to fail after tree assembly.
+    root_data.properties.push_back({"deferred_flag", gobot::Variant(std::vector<int>{1, 2})});
+    scene->GetState()->AddNode(root_data);
+
+    gobot::SceneState::NodeData child_data;
+    child_data.type = "CustomSerializationHookNode";
+    child_data.name = "Child";
+    child_data.parent = 0;
+    child_data.properties.push_back({"first_value", 9});
+    scene->GetState()->AddNode(child_data);
+
+    gobot::SceneState::NodeData grandchild_data;
+    grandchild_data.type = "CustomSerializationHookNode";
+    grandchild_data.name = "GrandChild";
+    grandchild_data.parent = 1;
+    scene->GetState()->AddNode(grandchild_data);
+
+    gobot::Node* restored = scene->Instantiate();
+    EXPECT_EQ(restored, nullptr);
+    EXPECT_EQ(gobot::CustomSerializationHookNode::LiveCount(), live_before);
+}
+
+TEST(TestPackedScene, joint_restore_order_applies_limits_before_positions_when_reversed) {
+    gobot::Ref<gobot::PackedScene> scene = gobot::MakeRef<gobot::PackedScene>();
+    gobot::SceneState::NodeData joint_data;
+    joint_data.type = "Joint3D";
+    joint_data.name = "elbow";
+    joint_data.parent = -1;
+    joint_data.properties.push_back({"joint_position", 5.0});
+    joint_data.properties.push_back({"initial_position", -5.0});
+    joint_data.properties.push_back({"upper_limit", 1.25});
+    joint_data.properties.push_back({"lower_limit", -0.75});
+    joint_data.properties.push_back({"joint_type", gobot::JointType::Revolute});
+    scene->GetState()->AddNode(joint_data);
+
+    gobot::Node* restored_node = scene->Instantiate();
+    auto* restored = gobot::Object::PointerCastTo<gobot::Joint3D>(restored_node);
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(restored->GetJointType(), gobot::JointType::Revolute);
+    EXPECT_DOUBLE_EQ(restored->GetLowerLimit(), -0.75);
+    EXPECT_DOUBLE_EQ(restored->GetUpperLimit(), 1.25);
+    EXPECT_DOUBLE_EQ(restored->GetJointPosition(), 1.25);
+    EXPECT_DOUBLE_EQ(restored->GetInitialPosition(), -0.75);
+
+    gobot::Object::Delete(restored);
+}
+
+TEST(TestPackedScene, pack_mode_expand_instances_flattens_nested_instances_without_mutating_source_tree) {
+    auto* hand_prefab_root = gobot::Object::New<gobot::Node3D>();
+    hand_prefab_root->SetName("Hand");
+    auto* finger = gobot::Object::New<gobot::Node3D>();
+    finger->SetName("Finger");
+    finger->SetPosition({0.1, 0.2, 0.3});
+    hand_prefab_root->AddChild(finger);
+    gobot::Ref<gobot::PackedScene> hand_prefab = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(hand_prefab->Pack(hand_prefab_root));
+    gobot::Object::Delete(hand_prefab_root);
+
+    auto* robot_prefab_root = gobot::Object::New<gobot::Node3D>();
+    robot_prefab_root->SetName("Robot");
+    gobot::Node* hand_in_robot = hand_prefab->Instantiate();
+    ASSERT_NE(hand_in_robot, nullptr);
+    hand_in_robot->SetSceneInstance(hand_prefab);
+    robot_prefab_root->AddChild(hand_in_robot);
+    gobot::Ref<gobot::PackedScene> robot_prefab = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(robot_prefab->Pack(robot_prefab_root));
+    gobot::Object::Delete(robot_prefab_root);
+
+    auto* world = gobot::Object::New<gobot::Node3D>();
+    world->SetName("World");
+    gobot::Node* robot_instance = robot_prefab->Instantiate();
+    ASSERT_NE(robot_instance, nullptr);
+    robot_instance->SetName("RobotA");
+    robot_instance->SetSceneInstance(robot_prefab);
+    world->AddChild(robot_instance);
+
+    ASSERT_EQ(robot_instance->GetChildCount(), 1);
+    gobot::Node* nested_hand = robot_instance->GetChild(0);
+    ASSERT_NE(nested_hand, nullptr);
+    ASSERT_EQ(nested_hand->GetSceneInstance().Get(), hand_prefab.Get());
+    ASSERT_EQ(nested_hand->GetChildCount(), 1);
+    auto* nested_finger = gobot::Object::PointerCastTo<gobot::Node3D>(nested_hand->GetChild(0));
+    ASSERT_NE(nested_finger, nullptr);
+    nested_finger->SetPosition({1.5, 2.5, 3.5});
+
+    // Authoring mode keeps the black-box instance boundary at RobotA.
+    gobot::Ref<gobot::PackedScene> authoring_pack = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(authoring_pack->Pack(world, gobot::PackedScene::PackMode::Authoring));
+    ASSERT_EQ(authoring_pack->GetState()->GetNodeCount(), 2);
+    EXPECT_EQ(authoring_pack->GetState()->GetNodeInstance(1).Get(), robot_prefab.Get());
+
+    // ExpandInstances mode packs all live descendants without clearing scene_instance on the source tree.
+    gobot::Ref<gobot::PackedScene> expanded_pack = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(expanded_pack->Pack(world, gobot::PackedScene::PackMode::ExpandInstances));
+    ASSERT_EQ(expanded_pack->GetState()->GetNodeCount(), 4);
+    for (std::size_t i = 0; i < expanded_pack->GetState()->GetNodeCount(); ++i) {
+        EXPECT_FALSE(expanded_pack->GetState()->GetNodeInstance(i).IsValid());
+    }
+
+    // Verify source tree instance metadata remained untouched.
+    EXPECT_EQ(robot_instance->GetSceneInstance().Get(), robot_prefab.Get());
+    EXPECT_EQ(nested_hand->GetSceneInstance().Get(), hand_prefab.Get());
+
+    // Verify expanded instantiation preserves live descendant edits.
+    gobot::Node* runtime_world = expanded_pack->Instantiate();
+    ASSERT_NE(runtime_world, nullptr);
+    ASSERT_EQ(runtime_world->GetChildCount(), 1);
+    gobot::Node* runtime_robot = runtime_world->GetChild(0);
+    EXPECT_EQ(runtime_robot->GetName(), "RobotA");
+    EXPECT_FALSE(runtime_robot->GetSceneInstance().IsValid());
+    ASSERT_EQ(runtime_robot->GetChildCount(), 1);
+    gobot::Node* runtime_hand = runtime_robot->GetChild(0);
+    EXPECT_EQ(runtime_hand->GetName(), "Hand");
+    EXPECT_FALSE(runtime_hand->GetSceneInstance().IsValid());
+    ASSERT_EQ(runtime_hand->GetChildCount(), 1);
+    auto* runtime_finger = gobot::Object::PointerCastTo<gobot::Node3D>(runtime_hand->GetChild(0));
+    ASSERT_NE(runtime_finger, nullptr);
+    EXPECT_TRUE(runtime_finger->GetPosition().isApprox(gobot::Vector3(1.5, 2.5, 3.5), CMP_EPSILON));
+
+    gobot::Object::Delete(world);
+    gobot::Object::Delete(runtime_world);
 }

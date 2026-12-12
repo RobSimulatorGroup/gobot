@@ -540,9 +540,12 @@ GOBOT_REGISTRATION {
 
     Class_<Node3D>("Node3D")
             .constructor()(CtorAsRawPtr)
-            .property("position", &Node3D::GetPosition, &Node3D::SetPosition)
-            .property("rotation_degrees", &Node3D::GetEulerDegree, &Node3D::SetEulerDegree)
-            .property("scale", &Node3D::GetScale, &Node3D::SetScale)
+            .property("position", &Node3D::GetPosition, &Node3D::SetPosition)(
+                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(0)))
+            .property("rotation_degrees", &Node3D::GetEulerDegree, &Node3D::SetEulerDegree)(
+                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(0)))
+            .property("scale", &Node3D::GetScale, &Node3D::SetScale)(
+                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(0)))
             .property("visible", &Node3D::IsVisible, &Node3D::SetVisible);
 
 };

@@ -45,6 +45,10 @@ public:
 
     [[nodiscard]] bool IsCastShadow() const;
 
+    PropertySerializationAction ResolveSerializedProperty(
+            const std::string& property_name,
+            Variant* out_value) const override;
+
 private:
     Ref<Mesh> mesh_{nullptr};
     Ref<Material> material_{nullptr};

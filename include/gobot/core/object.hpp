@@ -77,11 +77,15 @@ enum class PropertyUsageFlags {
 
 
 struct PropertyInfo {
+    static constexpr int kDefaultRestorePriority = 20;
+
     std::string name;
     PropertyHint hint = PropertyHint::None;
     std::string hint_string;
     PropertyUsageFlags usage = PropertyUsageFlags::Default;
     std::string tool_tip;
+    int restore_priority = kDefaultRestorePriority;
+    bool deferred_restore = false;
 
     PropertyInfo& SetName(const std::string& _name) {
         name = _name;
@@ -105,6 +109,16 @@ struct PropertyInfo {
 
     PropertyInfo& SetToolTip(const std::string& _tool_tip) {
         tool_tip = _tool_tip;
+        return *this;
+    }
+
+    PropertyInfo& SetRestorePriority(int priority) {
+        restore_priority = priority;
+        return *this;
+    }
+
+    PropertyInfo& SetDeferredRestore(bool deferred = true) {
+        deferred_restore = deferred;
         return *this;
     }
 

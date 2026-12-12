@@ -748,6 +748,25 @@ Ref<PythonScript> Node::GetScript() const {
     return script_;
 }
 
+PropertySerializationAction Node::ResolveSerializedProperty(
+        const std::string& property_name,
+        Variant* out_value) const {
+    if (parent_ != nullptr) {
+        return parent_->ResolveChildSerializedProperty(this, property_name, out_value);
+    }
+    return PropertySerializationAction::Default;
+}
+
+PropertySerializationAction Node::ResolveChildSerializedProperty(
+        const Node* child,
+        const std::string& property_name,
+        Variant* out_value) const {
+    (void)child;
+    (void)property_name;
+    (void)out_value;
+    return PropertySerializationAction::Default;
+}
+
 } // End of namespace gobot
 
 GOBOT_REGISTRATION {

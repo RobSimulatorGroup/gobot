@@ -23,6 +23,12 @@ class NodePath;
 class SceneTree;
 class DetachedNodeOwner;
 
+enum class PropertySerializationAction {
+    Default,
+    Override,
+    Skip
+};
+
 class GOBOT_EXPORT Node : public Object {
     GOBCLASS(Node, Object)
 /**
@@ -277,6 +283,15 @@ public:
 
     void SetScript(const Ref<PythonScript>& script);
     Ref<PythonScript> GetScript() const;
+
+    virtual PropertySerializationAction ResolveSerializedProperty(
+            const std::string& property_name,
+            Variant* out_value) const;
+
+    virtual PropertySerializationAction ResolveChildSerializedProperty(
+            const Node* child,
+            const std::string& property_name,
+            Variant* out_value) const;
 
 protected:
     void NotificationCallBack(NotificationType notification);

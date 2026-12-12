@@ -7,6 +7,7 @@
 
 #include "gobot/core/io/resource_format_scene.hpp"
 #include "gobot/core/io/resource_import_files.hpp"
+#include "gobot/core/io/scene_document_migration.hpp"
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -22,12 +23,9 @@
 #include "gobot/core/types.hpp"
 #include "gobot/type_categroy.hpp"
 #include "gobot/core/io/variant_serializer.hpp"
-#include "gobot/scene/resources/packed_scene.hpp"
 #include "gobot/scene/node.hpp"
 #include "gobot/core/string_utils.hpp"
 #include "gobot/error_macros.hpp"
-
-#define FORMAT_VERSION 3
 
 namespace gobot {
 
@@ -159,33 +157,20 @@ bool ResourceFormatLoaderSceneInstance::ReadDocument(Transaction& transaction) {
         return false;
     }
 
-    if (!json.is_object()) {
-        LOG_ERROR("Scene/resource root JSON must be an object in '{}'.", local_path_);
+    const SceneDocumentMigrationResult migration =
+            MigrateSceneDocumentToCurrentVersion(json, local_path_);
+    if (!migration.ok) {
+        LOG_ERROR("{}", migration.error);
         return false;
+    }
+    if (migration.migrated) {
+        LOG_INFO("Migrated scene/resource '{}' in memory from format version {} to {}.",
+                 local_path_,
+                 migration.source_version,
+                 migration.target_version);
     }
 
-    if (json.contains("__VERSION__") && json["__VERSION__"].is_number_integer()) {
-        const Json& version = json["__VERSION__"];
-        if (version != FORMAT_VERSION) {
-            LOG_ERROR("Unsupported scene/resource version {}; expected {}", version.dump(), FORMAT_VERSION);
-            return false;
-        }
-    } else {
-        LOG_ERROR("The json in '{}' must contain integer __VERSION__", local_path_);
-        return false;
-    }
-
-    if (json.contains("__META_TYPE__") && json["__META_TYPE__"].is_string()) {
-        const std::string meta_type = json["__META_TYPE__"].get<std::string>();
-        if (meta_type != "SCENE" && meta_type != "RESOURCE") {
-            LOG_ERROR("__META_TYPE__ must SCENE or RESOURCE");
-            return false;
-        }
-        is_scene_ = meta_type == "SCENE";
-    } else {
-        LOG_ERROR("The json in '{}' must contain string __META_TYPE__", local_path_);
-        return false;
-    }
+    is_scene_ = (migration.kind == SceneDocumentKind::Scene);
 
     if (json.contains("__TYPE__") && json["__TYPE__"].is_string()) {
         res_type_ = json["__TYPE__"].get<std::string>();
@@ -692,7 +677,7 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
     }
 
     Json root;
-    root["__VERSION__"] = FORMAT_VERSION;
+    root["__VERSION__"] = kSceneDocumentCurrentVersion;
     root["__META_TYPE__"] = packed_scene_.IsValid() ? "SCENE" : "RESOURCE";
 
     root["__EXT_RESOURCES__"] = Json::array();

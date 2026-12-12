@@ -540,6 +540,62 @@ TEST_F(TestScenePlaySession, runtime_clone_expands_scene_instance_children_for_p
     EXPECT_TRUE(robot_instance->GetSceneInstance().IsValid());
 }
 
+TEST_F(TestScenePlaySession, runtime_clone_preserves_live_descendant_edits_inside_nested_instances) {
+    auto* hand_prefab_root = gobot::Object::New<gobot::Node3D>();
+    hand_prefab_root->SetName("HandPrefab");
+    auto* finger_prefab = gobot::Object::New<gobot::Node3D>();
+    finger_prefab->SetName("Finger");
+    finger_prefab->SetPosition({0.0, 0.0, 0.0});
+    hand_prefab_root->AddChild(finger_prefab);
+    gobot::Ref<gobot::PackedScene> hand_prefab = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(hand_prefab->Pack(hand_prefab_root));
+    gobot::Object::Delete(hand_prefab_root);
+
+    auto* robot_prefab_root = gobot::Object::New<gobot::Node3D>();
+    robot_prefab_root->SetName("RobotPrefab");
+    gobot::Node* hand_node = hand_prefab->Instantiate();
+    ASSERT_NE(hand_node, nullptr);
+    hand_node->SetSceneInstance(hand_prefab);
+    robot_prefab_root->AddChild(hand_node);
+    gobot::Ref<gobot::PackedScene> robot_prefab = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(robot_prefab->Pack(robot_prefab_root));
+    gobot::Object::Delete(robot_prefab_root);
+
+    gobot::Node* robot_instance = robot_prefab->Instantiate();
+    ASSERT_NE(robot_instance, nullptr);
+    robot_instance->SetName("RobotInstance");
+    robot_instance->SetSceneInstance(robot_prefab);
+    root->AddChild(robot_instance);
+
+    ASSERT_EQ(robot_instance->GetChildCount(), 1);
+    gobot::Node* edited_hand = robot_instance->GetChild(0);
+    ASSERT_NE(edited_hand, nullptr);
+    ASSERT_EQ(edited_hand->GetChildCount(), 1);
+    auto* edited_finger = gobot::Object::PointerCastTo<gobot::Node3D>(edited_hand->GetChild(0));
+    ASSERT_NE(edited_finger, nullptr);
+    edited_finger->SetPosition({2.0, -1.0, 0.5});
+
+    ASSERT_TRUE(session.Start(root, context.get()));
+    ASSERT_NE(session.GetRuntimeRoot(), nullptr);
+    ASSERT_EQ(session.GetRuntimeRoot()->GetChildCount(), 1);
+
+    gobot::Node* runtime_robot = session.GetRuntimeRoot()->GetChild(0);
+    ASSERT_NE(runtime_robot, nullptr);
+    ASSERT_EQ(runtime_robot->GetChildCount(), 1);
+    gobot::Node* runtime_hand = runtime_robot->GetChild(0);
+    ASSERT_NE(runtime_hand, nullptr);
+    ASSERT_EQ(runtime_hand->GetChildCount(), 1);
+    auto* runtime_finger = gobot::Object::PointerCastTo<gobot::Node3D>(runtime_hand->GetChild(0));
+    ASSERT_NE(runtime_finger, nullptr);
+    EXPECT_TRUE(runtime_finger->GetPosition().isApprox(gobot::Vector3(2.0, -1.0, 0.5), CMP_EPSILON));
+    EXPECT_FALSE(runtime_robot->GetSceneInstance().IsValid());
+    EXPECT_FALSE(runtime_hand->GetSceneInstance().IsValid());
+
+    session.Stop();
+    EXPECT_EQ(robot_instance->GetSceneInstance().Get(), robot_prefab.Get());
+    EXPECT_EQ(edited_hand->GetSceneInstance().Get(), hand_prefab.Get());
+}
+
 TEST_F(TestScenePlaySession, runtime_clone_preserves_motion_robot_joint_positions) {
     auto* robot = gobot::Object::New<gobot::Robot3D>();
     robot->SetName("cartpole");

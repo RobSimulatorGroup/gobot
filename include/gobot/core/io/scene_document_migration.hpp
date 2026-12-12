@@ -1,0 +1,57 @@
+/*
+ * The gobot is a robot simulation platform.
+ * Copyright(c) 2021-2026, RobSimulatorGroup, Qiqi Wu<1258552199@qq.com>.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#pragma once
+
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "gobot/core/macros.hpp"
+#include "gobot/core/types.hpp"
+
+namespace gobot {
+
+inline constexpr int kSceneDocumentMinSupportedVersion = 3;
+inline constexpr int kSceneDocumentCurrentVersion = 3;
+
+enum class SceneDocumentKind {
+    Scene,
+    Resource
+};
+
+struct SceneDocumentMigrationStep {
+    int from_version = 0;
+    int to_version = 0;
+    std::function<bool(Json& document,
+                       SceneDocumentKind kind,
+                       const std::string& source_path,
+                       std::string* error)> migrate;
+};
+
+struct SceneDocumentMigrationResult {
+    bool ok = false;
+    int source_version = 0;
+    int target_version = 0;
+    bool migrated = false;
+    SceneDocumentKind kind = SceneDocumentKind::Scene;
+    std::string error;
+};
+
+GOBOT_EXPORT const std::vector<SceneDocumentMigrationStep>& GetSceneDocumentMigrationSteps();
+
+GOBOT_EXPORT SceneDocumentMigrationResult MigrateSceneDocumentWithSteps(
+        Json& document,
+        const std::string& source_path,
+        int min_supported_version,
+        int target_version,
+        const std::vector<SceneDocumentMigrationStep>& steps);
+
+GOBOT_EXPORT SceneDocumentMigrationResult MigrateSceneDocumentToCurrentVersion(
+        Json& document,
+        const std::string& source_path);
+
+} // namespace gobot

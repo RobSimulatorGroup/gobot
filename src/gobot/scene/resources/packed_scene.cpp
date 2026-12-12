@@ -7,127 +7,72 @@
 
 #include "gobot/scene/resources/packed_scene.hpp"
 
+#include <algorithm>
+#include <utility>
+
 #include "gobot/core/object.hpp"
 #include "gobot/core/registration.hpp"
-#include "gobot/core/string_utils.hpp"
 #include "gobot/log.hpp"
-#include "gobot/scene/joint_3d.hpp"
-#include "gobot/scene/mesh_instance_3d.hpp"
 #include "gobot/scene/node.hpp"
-#include "gobot/scene/resources/array_mesh.hpp"
-#include "gobot/scene/resources/primitive_mesh.hpp"
 
 namespace gobot {
 namespace {
 
-int GetPropertyRestorePriority(const std::string& node_type, const std::string& property_name) {
-    if (node_type == "MeshInstance3D") {
-        if (property_name == "mesh") {
-            return 0;
-        }
-        if (property_name == "mesh_material") {
-            return 10;
-        }
+PropertyInfo GetPropertyInfoForType(const Type& type, const std::string& property_name) {
+    PropertyInfo property_info;
+    if (!type.is_valid()) {
+        return property_info;
     }
 
-    if (node_type == "Joint3D") {
-        if (property_name == "position" || property_name == "rotation_degrees" || property_name == "scale") {
-            return 0;
-        }
-        if (property_name == "joint_type") {
-            return 10;
-        }
-        if (property_name == "parent_link" || property_name == "child_link" || property_name == "axis") {
-            return 20;
-        }
-        if (property_name == "lower_limit" || property_name == "upper_limit" ||
-            property_name == "effort_limit" || property_name == "velocity_limit") {
-            return 30;
-        }
-        if (property_name == "joint_position") {
-            return 40;
-        }
+    const Property property = type.get_property(property_name);
+    if (!property.is_valid()) {
+        return property_info;
     }
 
-    return 20;
+    const Variant property_metadata = property.get_metadata(PROPERTY_INFO_KEY);
+    if (property_metadata.is_valid()) {
+        property_info = property_metadata.get_value<PropertyInfo>();
+    }
+    return property_info;
 }
 
-std::vector<SceneState::PropertyData> GetPropertiesInRestoreOrder(const SceneState::NodeData* node_data) {
-    std::vector<SceneState::PropertyData> properties = node_data->properties;
-    std::stable_sort(properties.begin(),
-                     properties.end(),
-                     [node_data](const SceneState::PropertyData& lhs, const SceneState::PropertyData& rhs) {
-                         return GetPropertyRestorePriority(node_data->type, lhs.name) <
-                                GetPropertyRestorePriority(node_data->type, rhs.name);
+struct ResolvedPropertyData {
+    const SceneState::PropertyData* property = nullptr;
+    PropertyInfo info;
+};
+
+bool ApplyNodeProperties(
+        Node* node,
+        const std::vector<SceneState::PropertyData>& source_properties,
+        std::vector<std::pair<Node*, SceneState::PropertyData>>* deferred_properties,
+        std::string* failed_property_name) {
+    const Type node_type = Object::GetDerivedTypeByInstance(Instance(node));
+    std::vector<ResolvedPropertyData> ordered_properties;
+    ordered_properties.reserve(source_properties.size());
+    for (const auto& property : source_properties) {
+        ordered_properties.push_back({&property, GetPropertyInfoForType(node_type, property.name)});
+    }
+    std::stable_sort(ordered_properties.begin(),
+                     ordered_properties.end(),
+                     [](const ResolvedPropertyData& lhs, const ResolvedPropertyData& rhs) {
+                         return lhs.info.restore_priority < rhs.info.restore_priority;
                      });
-    return properties;
-}
 
-bool IsImportedMeshSourcePath(const std::string& path) {
-    const std::string extension = ToLower(GetFileExtension(path));
-    return extension == "stl" ||
-           extension == "dae" ||
-           extension == "obj" ||
-           extension == "fbx" ||
-           extension == "ply" ||
-           extension == "glb" ||
-           extension == "gltf";
-}
+    for (const auto& entry : ordered_properties) {
+        const SceneState::PropertyData& property = *entry.property;
+        if (entry.info.deferred_restore && deferred_properties != nullptr) {
+            deferred_properties->emplace_back(node, property);
+            continue;
+        }
 
-Ref<Material> GetImportedMeshMaterial(Node* node) {
-    auto* mesh_instance = Object::PointerCastTo<MeshInstance3D>(node);
-    if (mesh_instance == nullptr) {
-        return {};
+        if (!node->Set(property.name, property.value)) {
+            if (failed_property_name != nullptr) {
+                *failed_property_name = property.name;
+            }
+            return false;
+        }
     }
-
-    Ref<Mesh> mesh = mesh_instance->GetMesh();
-    if (!mesh.IsValid() || mesh->IsBuiltIn() || !IsImportedMeshSourcePath(mesh->GetPath())) {
-        return {};
-    }
-
-    Ref<Material> mesh_material;
-    if (Ref<ArrayMesh> array_mesh = dynamic_pointer_cast<ArrayMesh>(mesh); array_mesh.IsValid()) {
-        mesh_material = array_mesh->GetMaterial();
-    } else if (Ref<PrimitiveMesh> primitive_mesh = dynamic_pointer_cast<PrimitiveMesh>(mesh); primitive_mesh.IsValid()) {
-        mesh_material = primitive_mesh->GetMaterial();
-    }
-
-    if (mesh_material.IsValid()) {
-        LOG_TRACE("PackedScene stores MeshInstance3D '{}' imported mesh material from '{}' as mesh_material.",
-                  mesh_instance->GetName(),
-                  mesh->GetPath());
-    }
-
-    return mesh_material;
-}
-
-bool GetAssemblyTransformOverride(Node* node, Affine3* transform) {
-    auto* node_3d = Object::PointerCastTo<Node3D>(node);
-    if (node_3d == nullptr) {
-        return false;
-    }
-
-    auto* parent_joint = Object::PointerCastTo<Joint3D>(node->GetParent());
-    return parent_joint != nullptr &&
-           parent_joint->IsMotionModeEnabled() &&
-           parent_joint->GetAssemblyChildTransform(node_3d, transform);
-}
-
-Variant GetTransformProperty(const Node3D* node, const Affine3& transform, const std::string& property_name) {
-    if (property_name == "position") {
-        return Variant(Vector3(transform.translation()));
-    }
-    if (property_name == "rotation_degrees") {
-        const Vector3 euler = transform.GetEulerAngle(node->GetEulerOrder());
-        return Variant(Vector3{
-                RAD_TO_DEG(euler.x()),
-                RAD_TO_DEG(euler.y()),
-                RAD_TO_DEG(euler.z())});
-    }
-    if (property_name == "scale") {
-        return Variant(transform.GetScale());
-    }
-    return {};
+    return true;
 }
 
 } // namespace
@@ -176,23 +121,23 @@ void PackedScene::SetState(const Ref<SceneState>& state) {
     MarkChanged();
 }
 
-bool PackedScene::Pack(Node* root) {
+bool PackedScene::Pack(Node* root, PackMode mode) {
     if (root == nullptr) {
         return false;
     }
 
     state_->Clear();
 
-    auto pack_node = [this](Node* node, int parent, auto&& pack_node_ref) -> int {
+    const bool expand_instances = (mode == PackMode::ExpandInstances);
+
+    auto pack_node = [this, expand_instances](Node* node, int parent, auto&& pack_node_ref) -> int {
         SceneState::NodeData node_data;
         node_data.type = node->GetClassStringName();
         node_data.name = node->GetName();
         node_data.parent = parent;
-        node_data.instance = node->GetSceneInstance();
-
-        Affine3 assembly_transform = Affine3::Identity();
-        const bool has_assembly_transform = GetAssemblyTransformOverride(node, &assembly_transform);
-        auto* node_3d = Object::PointerCastTo<Node3D>(node);
+        if (!expand_instances) {
+            node_data.instance = node->GetSceneInstance();
+        }
 
         auto type = Object::GetDerivedTypeByInstance(Instance(node));
         for (auto& prop : type.get_properties()) {
@@ -213,17 +158,14 @@ bool PackedScene::Pack(Node* root) {
 
             USING_ENUM_BITWISE_OPERATORS;
             if (static_cast<bool>(property_info.usage & PropertyUsageFlags::Storage)) {
-                if (has_assembly_transform &&
-                    (property_name == "position" ||
-                     property_name == "rotation_degrees" ||
-                     property_name == "scale")) {
-                    node_data.properties.push_back(
-                            {property_name, GetTransformProperty(node_3d, assembly_transform, property_name)});
-                } else if (property_name == "mesh_material") {
-                    Ref<Material> imported_mesh_material = GetImportedMeshMaterial(node);
-                    if (imported_mesh_material.IsValid()) {
-                        node_data.properties.push_back({property_name, Variant(imported_mesh_material)});
-                    }
+                Variant serialized_value;
+                const PropertySerializationAction action =
+                        node->ResolveSerializedProperty(property_name, &serialized_value);
+                if (action == PropertySerializationAction::Skip) {
+                    continue;
+                }
+                if (action == PropertySerializationAction::Override) {
+                    node_data.properties.push_back({property_name, std::move(serialized_value)});
                 } else {
                     node_data.properties.push_back({property_name, node->Get(property_name)});
                 }
@@ -231,7 +173,7 @@ bool PackedScene::Pack(Node* root) {
         }
 
         const int node_index = state_->AddNode(node_data);
-        if (node_data.instance.IsValid()) {
+        if (!expand_instances && node_data.instance.IsValid()) {
             return node_index;
         }
 
@@ -257,10 +199,15 @@ Node* PackedScene::Instantiate() const {
     std::vector<std::pair<Node*, SceneState::PropertyData>> deferred_properties;
 
     auto cleanup = [&nodes]() {
+        std::vector<Node*> roots;
+        roots.reserve(nodes.size());
         for (Node* node : nodes) {
             if (node != nullptr && node->GetParent() == nullptr) {
-                Object::Delete(node);
+                roots.push_back(node);
             }
+        }
+        for (Node* root : roots) {
+            Object::Delete(root);
         }
     };
 
@@ -307,25 +254,18 @@ Node* PackedScene::Instantiate() const {
             node->SetName(node_data->name);
         }
 
-        const std::vector<SceneState::PropertyData> properties = GetPropertiesInRestoreOrder(node_data);
-        for (const auto& property : properties) {
-            if (node_data->type == "Robot3D" && property.name == "mode") {
-                deferred_properties.emplace_back(node, property);
-                continue;
-            }
-
-            if (!node->Set(property.name, property.value)) {
-                LOG_ERROR("Failed to restore property '{}' on node '{}' of type '{}'.",
-                          property.name,
-                          node_data->name,
-                          node_data->type);
-                LOG_ERROR("PackedScene instantiate aborted at node index {} while restoring property '{}'.",
-                          i,
-                          property.name);
-                cleanup();
-                Object::Delete(node);
-                return nullptr;
-            }
+        std::string failed_property_name;
+        if (!ApplyNodeProperties(node, node_data->properties, &deferred_properties, &failed_property_name)) {
+            LOG_ERROR("Failed to restore property '{}' on node '{}' of type '{}'.",
+                      failed_property_name,
+                      node_data->name,
+                      node_data->type);
+            LOG_ERROR("PackedScene instantiate aborted at node index {} while restoring property '{}'.",
+                      i,
+                      failed_property_name);
+            cleanup();
+            Object::Delete(node);
+            return nullptr;
         }
 
         if (node_data->parent == -1) {
@@ -370,6 +310,8 @@ Node* PackedScene::Instantiate() const {
                       property.name,
                       node->GetName(),
                       node->GetClassStringName());
+            cleanup();
+            return nullptr;
         }
     }
 
@@ -380,6 +322,8 @@ Node* PackedScene::Instantiate() const {
 
 GOBOT_REGISTRATION {
 
+    QuickEnumeration_<PackedScene::PackMode>("PackedScenePackMode");
+
     Class_<SceneState>("SceneState")
             .constructor()(CtorAsRawPtr)
             .method("get_node_count", &SceneState::GetNodeCount);
@@ -387,7 +331,8 @@ GOBOT_REGISTRATION {
     Class_<PackedScene>("PackedScene")
             .constructor()(CtorAsRawPtr)
             .property_readonly("state", &PackedScene::GetState)
-            .method("pack", &PackedScene::Pack)
+            .method("pack", &PackedScene::Pack)(
+                    rttr::default_arguments(PackedScene::PackMode::Authoring))
             .method("instantiate", &PackedScene::Instantiate);
 
 };

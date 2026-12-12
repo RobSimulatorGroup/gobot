@@ -69,7 +69,8 @@ GOBOT_REGISTRATION {
     Class_<Robot3D>("Robot3D")
             .constructor()(CtorAsRawPtr)
             .property("collision_exclusions", &Robot3D::GetCollisionExclusions, &Robot3D::SetCollisionExclusions)
-            .property("mode", &Robot3D::GetMode, &Robot3D::SetMode)
+            .property("mode", &Robot3D::GetMode, &Robot3D::SetMode)(
+                    AddMetaPropertyInfo(PropertyInfo().SetDeferredRestore(true)))
             .property("source_path", &Robot3D::GetSourcePath, &Robot3D::SetSourcePath);
 
 };

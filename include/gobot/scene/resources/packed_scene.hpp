@@ -47,13 +47,17 @@ private:
 class GOBOT_EXPORT PackedScene : public Resource {
     GOBCLASS(PackedScene, Resource)
 public:
+    enum class PackMode {
+        Authoring,
+        ExpandInstances
+    };
 
     PackedScene();
 
     Ref<SceneState> GetState() const;
     void SetState(const Ref<SceneState>& state);
 
-    bool Pack(Node* root);
+    bool Pack(Node* root, PackMode mode = PackMode::Authoring);
 
     Node* Instantiate() const;
 

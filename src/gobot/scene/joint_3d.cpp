@@ -444,6 +444,39 @@ bool Joint3D::HasDrive() const {
     return drive_mode_ != JointDriveMode::Passive;
 }
 
+PropertySerializationAction Joint3D::ResolveChildSerializedProperty(
+        const Node* child,
+        const std::string& property_name,
+        Variant* out_value) const {
+    if (!motion_mode_enabled_ ||
+        (property_name != "position" &&
+         property_name != "rotation_degrees" &&
+         property_name != "scale")) {
+        return Node3D::ResolveChildSerializedProperty(child, property_name, out_value);
+    }
+
+    const auto* child_node_3d = Object::PointerCastTo<Node3D>(child);
+    Affine3 assembly_transform = Affine3::Identity();
+    if (child_node_3d == nullptr || !GetAssemblyChildTransform(child_node_3d, &assembly_transform)) {
+        return Node3D::ResolveChildSerializedProperty(child, property_name, out_value);
+    }
+
+    if (out_value != nullptr) {
+        if (property_name == "position") {
+            *out_value = Variant(Vector3(assembly_transform.translation()));
+        } else if (property_name == "rotation_degrees") {
+            const Vector3 euler = assembly_transform.GetEulerAngle(child_node_3d->GetEulerOrder());
+            *out_value = Variant(Vector3{
+                    RAD_TO_DEG(euler.x()),
+                    RAD_TO_DEG(euler.y()),
+                    RAD_TO_DEG(euler.z())});
+        } else if (property_name == "scale") {
+            *out_value = Variant(assembly_transform.GetScale());
+        }
+    }
+    return PropertySerializationAction::Override;
+}
+
 } // namespace gobot
 
 GOBOT_REGISTRATION {
@@ -453,16 +486,23 @@ GOBOT_REGISTRATION {
 
     Class_<Joint3D>("Joint3D")
             .constructor()(CtorAsRawPtr)
-            .property("joint_type", &Joint3D::GetJointType, &Joint3D::SetJointType)
+            .property("joint_type", &Joint3D::GetJointType, &Joint3D::SetJointType)(
+                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(10)))
             .property("parent_link", &Joint3D::GetParentLink, &Joint3D::SetParentLink)
             .property("child_link", &Joint3D::GetChildLink, &Joint3D::SetChildLink)
             .property("axis", &Joint3D::GetAxis, &Joint3D::SetAxis)
-            .property("joint_position", &Joint3D::GetJointPosition, &Joint3D::SetJointPosition)
-            .property("initial_position", &Joint3D::GetInitialPosition, &Joint3D::SetInitialPosition)
-            .property("lower_limit", &Joint3D::GetLowerLimit, &Joint3D::SetLowerLimit)
-            .property("upper_limit", &Joint3D::GetUpperLimit, &Joint3D::SetUpperLimit)
-            .property("effort_limit", &Joint3D::GetEffortLimit, &Joint3D::SetEffortLimit)
-            .property("velocity_limit", &Joint3D::GetVelocityLimit, &Joint3D::SetVelocityLimit)
+            .property("joint_position", &Joint3D::GetJointPosition, &Joint3D::SetJointPosition)(
+                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(40)))
+            .property("initial_position", &Joint3D::GetInitialPosition, &Joint3D::SetInitialPosition)(
+                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(40)))
+            .property("lower_limit", &Joint3D::GetLowerLimit, &Joint3D::SetLowerLimit)(
+                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(30)))
+            .property("upper_limit", &Joint3D::GetUpperLimit, &Joint3D::SetUpperLimit)(
+                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(30)))
+            .property("effort_limit", &Joint3D::GetEffortLimit, &Joint3D::SetEffortLimit)(
+                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(30)))
+            .property("velocity_limit", &Joint3D::GetVelocityLimit, &Joint3D::SetVelocityLimit)(
+                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(30)))
             .property("damping", &Joint3D::GetDamping, &Joint3D::SetDamping)
             .property("armature", &Joint3D::GetArmature, &Joint3D::SetArmature)
             .property("friction_loss", &Joint3D::GetFrictionLoss, &Joint3D::SetFrictionLoss)

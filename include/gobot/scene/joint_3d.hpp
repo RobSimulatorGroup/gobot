@@ -164,6 +164,11 @@ public:
 
     bool HasDrive() const;
 
+    PropertySerializationAction ResolveChildSerializedProperty(
+            const Node* child,
+            const std::string& property_name,
+            Variant* out_value) const override;
+
 private:
     RealType ClampJointPosition(RealType joint_position) const;
 

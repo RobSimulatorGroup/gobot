@@ -37,46 +37,6 @@ std::uint64_t NextRuntimeSceneEpoch() {
     return epoch;
 }
 
-struct SceneInstanceBackup {
-    Node* node{nullptr};
-    Ref<PackedScene> scene_instance;
-};
-
-class ScopedExpandedSceneInstances {
-public:
-    explicit ScopedExpandedSceneInstances(Node* root) {
-        ClearSceneInstances(root);
-    }
-
-    ~ScopedExpandedSceneInstances() {
-        for (auto iter = backups_.rbegin(); iter != backups_.rend(); ++iter) {
-            if (iter->node != nullptr) {
-                iter->node->SetSceneInstance(iter->scene_instance);
-            }
-        }
-    }
-
-private:
-    void ClearSceneInstances(Node* node) {
-        if (node == nullptr) {
-            return;
-        }
-
-        Ref<PackedScene> scene_instance = node->GetSceneInstance();
-        if (scene_instance.IsValid()) {
-            backups_.push_back({node, scene_instance});
-            node->SetSceneInstance(Ref<PackedScene>());
-        }
-
-        const std::size_t child_count = node->GetChildCount();
-        for (std::size_t child_index = 0; child_index < child_count; ++child_index) {
-            ClearSceneInstances(node->GetChild(static_cast<int>(child_index)));
-        }
-    }
-
-    std::vector<SceneInstanceBackup> backups_;
-};
-
 python::PythonScriptRunner::OutputCallback MakeScriptOutputCallback(
         const char* phase,
         const Node& node,
@@ -188,13 +148,10 @@ void ScenePlaySession::NotifyPhysicsProcess(double delta_time) {
 
 bool ScenePlaySession::CreateRuntimeScene(Node* edited_scene_root) {
     Ref<PackedScene> packed_scene = MakeRef<PackedScene>();
-    {
-        ScopedExpandedSceneInstances expanded_scene_instances(edited_scene_root);
-        if (!packed_scene->Pack(edited_scene_root)) {
-            last_error_ = "Cannot start scene play session: failed to pack edited scene.";
-            LOG_ERROR("{}", last_error_);
-            return false;
-        }
+    if (!packed_scene->Pack(edited_scene_root, PackedScene::PackMode::ExpandInstances)) {
+        last_error_ = "Cannot start scene play session: failed to pack edited scene.";
+        LOG_ERROR("{}", last_error_);
+        return false;
     }
 
     runtime_root_ = packed_scene->Instantiate();
