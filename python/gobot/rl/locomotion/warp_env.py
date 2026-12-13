@@ -689,6 +689,7 @@ class WarpVelocityEnv:
             3, dtype=torch.float32, device=self._torch_device
         )
         self._training_command_metrics = None
+        self._training_command_band_sums = None
         self._current_command_stage = 0
 
         self.episode_length_buf = torch.zeros(
@@ -1097,6 +1098,8 @@ class WarpVelocityEnv:
                               "command_metrics": self._training_command_metrics,
                               "command_events": self._step_command_events.clone(),
                               "reset_reason": reset_reason}
+            if self._training_command_band_sums is not None:
+                training_stats["command_band_sums"] = self._training_command_band_sums
             if self._training_low_speed_sums is not None:
                 training_stats["low_speed_kernel_sums"] = self._training_low_speed_sums
                 training_stats["low_speed_kernel_max"] = self._training_low_speed_max
@@ -2193,13 +2196,14 @@ class WarpVelocityEnv:
         ) - 1.0
         swing_height = (swing_error.square() * first_contact.float()).sum(dim=1) * active
         if getattr(self, "collect_training_stats", False):
-            from .ops.training_log import command_step_statistics, step_statistics
+            from .ops.training_log import command_band_statistics, command_step_statistics, step_statistics
             self._training_step_metrics = step_statistics(
                 torch, momentum=self._arrays["sensordata"][:, self._sensor_slices[2]],
                 foot_velocity=foot_velocity, contact=foot_found, first_contact=first_contact,
                 peak_height=self._foot_peak_height, foot_force=foot_force,
                 linear_velocity=linear_body, angular_velocity=angular_body, command=self._command)
             self._training_command_metrics = command_step_statistics(torch, command=self._command)
+            self._training_command_band_sums = command_band_statistics(torch, command=self._command)
         self._foot_peak_height.copy_(
             torch.where(first_contact, torch.zeros_like(self._foot_peak_height), self._foot_peak_height)
         )

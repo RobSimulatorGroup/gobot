@@ -49,6 +49,42 @@ def command_step_statistics(xp, *, command, high_yaw_threshold: float = 0.45):
     return xp.stack((standing, left_low, left_high, right_low, right_high, moving_turn), axis=1).astype(xp.float32)
 
 
+def command_band_statistics(xp, *, command):
+    """Per-step command speed-band frame counts sampled before reset.
+
+    Returns a 5-element float32 vector:
+    ``(total_frames, low08_frames, spd_gt_1_2_frames, vx_gt_1_2_frames, vx_gt_2_0_frames)``
+    where ``spd = ||cmd_xy|| + |cmd_wz|``, ``low08`` is ``0.04 < spd <= 0.80``,
+    ``spd_gt_1_2`` is ``spd > 1.2``, ``vx_gt_1_2`` is ``cmd_vx > 1.2``, and
+    ``vx_gt_2_0`` is ``cmd_vx > 2.0``.
+    Supports NumPy and Torch with no device-to-host transfers.
+    """
+    xy_norm = (command[:, :2] * command[:, :2]).sum(1) ** 0.5
+    spd = xy_norm + abs(command[:, 2])
+    vx = command[:, 0]
+    low08 = (spd > 0.04) & (spd <= 0.80)
+    spd_gt_1_2 = spd > 1.2
+    vx_gt_1_2 = vx > 1.2
+    vx_gt_2_0 = vx > 2.0
+    if xp is torch:
+        total = torch.ones_like(vx, dtype=torch.float32).sum()
+        return torch.stack((
+            total,
+            low08.to(torch.float32).sum(),
+            spd_gt_1_2.to(torch.float32).sum(),
+            vx_gt_1_2.to(torch.float32).sum(),
+            vx_gt_2_0.to(torch.float32).sum(),
+        ))
+    total = xp.float32(command.shape[0])
+    return xp.asarray((
+        total,
+        low08.astype(xp.float32).sum(),
+        spd_gt_1_2.astype(xp.float32).sum(),
+        vx_gt_1_2.astype(xp.float32).sum(),
+        vx_gt_2_0.astype(xp.float32).sum(),
+    ), dtype=xp.float32)
+
+
 def low_speed_straight_statistics(
     xp,
     *,
@@ -344,9 +380,11 @@ class TrainingStatistics:
         self.terminations = torch.zeros(4, device=device)
         self.command_step_sums = torch.zeros(6, device=device)
         self.command_event_sums = torch.zeros(3, device=device)
+        self.command_band_sums = torch.zeros(5, device=device)
         self.low_speed_straight_sum = torch.zeros(1, device=device)
         self.low_speed_straight_signed_sums = torch.zeros(2, device=device)
         self._has_command_stats = False
+        self._has_command_band_stats = False
         self._has_low_speed_straight_stats = False
         self._has_low_speed_straight_signed_stats = False
         self.low_speed_sums = torch.zeros(len(LOW_SPEED_KERNEL_TIERS) * 4, device=device)
@@ -370,9 +408,11 @@ class TrainingStatistics:
         self.terminations.zero_()
         self.command_step_sums.zero_()
         self.command_event_sums.zero_()
+        self.command_band_sums.zero_()
         self.low_speed_straight_sum.zero_()
         self.low_speed_straight_signed_sums.zero_()
         self._has_command_stats = False
+        self._has_command_band_stats = False
         self._has_low_speed_straight_stats = False
         self._has_low_speed_straight_signed_stats = False
         self.low_speed_sums.zero_()
@@ -408,6 +448,9 @@ class TrainingStatistics:
         if 'command_events' in stats and stats['command_events'] is not None:
             self._has_command_stats = True
             self.command_event_sums.add_(torch.as_tensor(stats['command_events'], device=self.command_event_sums.device, dtype=torch.float32))
+        if 'command_band_sums' in stats and stats['command_band_sums'] is not None:
+            self._has_command_band_stats = True
+            self.command_band_sums.add_(torch.as_tensor(stats['command_band_sums'], device=self.command_band_sums.device, dtype=torch.float32))
         if 'command_low_speed_straight' in stats and stats['command_low_speed_straight'] is not None:
             self._has_low_speed_straight_stats = True
             self.low_speed_straight_sum.add_(
@@ -532,6 +575,17 @@ class TrainingStatistics:
             log['Command/turn_in_place_right_low_s'] = float(cmd_steps[3] * self.dt)
             log['Command/turn_in_place_right_high_s'] = float(cmd_steps[4] * self.dt)
             log['Command/moving_turn_s'] = float(cmd_steps[5] * self.dt)
+        if self._has_command_band_stats:
+            cb = distributed.reduce(self.command_band_sums)
+            cb_total = float(cb[0])
+            log['Command/low08_frames'] = int(round(cb[1]))
+            log['Command/low08_fraction'] = mean(cb[1], cb_total)
+            log['Command/spd_gt_1_2_frames'] = int(round(cb[2]))
+            log['Command/spd_gt_1_2_fraction'] = mean(cb[2], cb_total)
+            log['Command/vx_gt_1_2_frames'] = int(round(cb[3]))
+            log['Command/vx_gt_1_2_fraction'] = mean(cb[3], cb_total)
+            log['Command/vx_gt_2_0_frames'] = int(round(cb[4]))
+            log['Command/vx_gt_2_0_fraction'] = mean(cb[4], cb_total)
         if self._has_low_speed_straight_stats:
             lss = distributed.reduce(self.low_speed_straight_sum)
             log['Command/low_speed_straight_s'] = float(lss[0] * self.dt)
@@ -614,7 +668,7 @@ def format_training_log(metrics, *, target_iteration, remaining_iterations, aver
         if key.startswith('Episode_Termination/'):
             suffix = ' episodes/update'
             spec = 'd'
-        elif key.startswith('Command/stand_exit_'):
+        elif key.startswith('Command/stand_exit_') or (key.startswith('Command/') and key.endswith('_frames')):
             spec = 'd'
         elif key.startswith('Command/') and key.endswith('_s'):
             suffix = ' s'
