@@ -7,6 +7,7 @@
 #include "gobot/scene/sensor_3d.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 #include "gobot/core/registration.hpp"
 #include "gobot/log.hpp"
@@ -73,6 +74,31 @@ RealType Sensor3D::GetDebugMarkerRadius() const {
     return debug_marker_radius_;
 }
 
+bool Sensor3D::ValidatePropertyValue(
+        const std::string& property_name,
+        const Variant& value,
+        Variant* out_accepted_value) const {
+    if (!value.is_valid()) {
+        return false;
+    }
+
+    if (property_name == "sensor_period" ||
+        property_name == "noise_stddev" ||
+        property_name == "debug_marker_radius") {
+        bool ok = false;
+        const RealType number = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(number) || number < 0.0) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(number);
+        }
+        return true;
+    }
+
+    return Node3D::ValidatePropertyValue(property_name, value, out_accepted_value);
+}
+
 void ContactSensor3D::SetRadius(RealType radius) {
     if (radius < 0.0) {
         LOG_ERROR("ContactSensor3D radius cannot be negative.");
@@ -99,6 +125,29 @@ void ContactSensor3D::SetMaxThreshold(RealType max_threshold) {
 
 RealType ContactSensor3D::GetMaxThreshold() const {
     return max_threshold_;
+}
+
+bool ContactSensor3D::ValidatePropertyValue(
+        const std::string& property_name,
+        const Variant& value,
+        Variant* out_accepted_value) const {
+    if (!value.is_valid()) {
+        return false;
+    }
+
+    if (property_name == "radius") {
+        bool ok = false;
+        const RealType radius = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(radius) || radius < 0.0) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(radius);
+        }
+        return true;
+    }
+
+    return Sensor3D::ValidatePropertyValue(property_name, value, out_accepted_value);
 }
 
 void RayCastSensor3D::SetSampleOffsets(const std::vector<Vector3>& sample_offsets) {
@@ -202,6 +251,53 @@ std::vector<Vector3> RayCastSensor3D::GetResolvedSampleOffsets() const {
         }
     }
     return offsets;
+}
+
+bool RayCastSensor3D::ValidatePropertyValue(
+        const std::string& property_name,
+        const Variant& value,
+        Variant* out_accepted_value) const {
+    if (!value.is_valid()) {
+        return false;
+    }
+
+    if (property_name == "ray_direction") {
+        bool ok = false;
+        const Vector3 direction = value.convert<Vector3>(&ok);
+        if (!ok || !direction.allFinite() || direction.squaredNorm() <= CMP_EPSILON2) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(Vector3(direction.normalized()));
+        }
+        return true;
+    }
+
+    if (property_name == "max_distance" || property_name == "grid_resolution") {
+        bool ok = false;
+        const RealType number = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(number) || number <= 0.0) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(number);
+        }
+        return true;
+    }
+
+    if (property_name == "grid_size") {
+        bool ok = false;
+        const Vector2 size = value.convert<Vector2>(&ok);
+        if (!ok || !size.allFinite() || size.x() <= 0.0 || size.y() <= 0.0) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(size);
+        }
+        return true;
+    }
+
+    return Sensor3D::ValidatePropertyValue(property_name, value, out_accepted_value);
 }
 
 void TerrainHeightSensor3D::SetReductionMode(RayReductionMode reduction_mode) {

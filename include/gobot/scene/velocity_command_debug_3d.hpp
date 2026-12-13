@@ -57,6 +57,11 @@ public:
     void SetActionNorm(RealType action_norm);
     RealType GetActionNorm() const;
 
+    bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value = nullptr) const override;
+
 private:
     bool enabled_{true};
     bool show_command_velocity_{true};

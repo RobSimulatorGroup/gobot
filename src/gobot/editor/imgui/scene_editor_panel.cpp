@@ -292,17 +292,19 @@ Node* SceneEditorPanel::GetAddChildTarget(Node* scene_root) const {
     }
 
     if (selected == scene_root || scene_root->IsAncestorOf(selected)) {
-        if (IsSceneInstanceNode(selected)) {
-            return scene_root;
+        if (Node::IsInsideSceneInstance(selected, scene_root) || !selected->CanEditChildren()) {
+            return scene_root->CanEditChildren() ? scene_root : nullptr;
         }
         return selected;
     }
 
-    return scene_root;
+    return scene_root->CanEditChildren() ? scene_root : nullptr;
 }
 
 void SceneEditorPanel::RequestOpenAddChildDialog(Node* parent) {
-    if (Editor::GetInstance()->IsSceneTreeReadOnly()) {
+    if (Editor::GetInstance()->IsSceneTreeReadOnly() ||
+        parent == nullptr ||
+        !parent->CanEditChildren()) {
         return;
     }
 
@@ -412,7 +414,9 @@ bool SceneEditorPanel::CanDeleteNode(Node* node) const {
     return node != nullptr &&
            !editor->IsSceneTreeReadOnly() &&
            node != editor->GetEditedSceneRoot() &&
-           node->GetParent() != nullptr;
+           node->GetParent() != nullptr &&
+           !Node::IsInheritedSceneInstanceNode(node, editor->GetEditedSceneRoot()) &&
+           node->GetParent()->CanEditChildren(node);
 }
 
 bool SceneEditorPanel::DeleteNode(Node* node) {
@@ -1184,13 +1188,14 @@ bool SceneEditorPanel::DrawNode(Node* node)
 
         if(ImGui::BeginPopup("NodeContext")) {
             editor->SetSelected(node);
-            if (is_scene_instance || read_only) {
+            const bool disable_add_child = is_scene_instance || read_only || !node->CanEditChildren();
+            if (disable_add_child) {
                 ImGui::BeginDisabled();
             }
             if (ImGui::MenuItem("Add Child")) {
                 RequestOpenAddChildDialog(node);
             }
-            if (is_scene_instance || read_only) {
+            if (disable_add_child) {
                 ImGui::EndDisabled();
             }
             if (!can_open_scene_instance) {

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
 
@@ -39,6 +40,76 @@ Node* ResolveNode(ObjectID id, const std::string& command_name, const std::strin
                   static_cast<std::uint64_t>(id));
     }
     return node;
+}
+
+bool ShouldRouteNodePropertyThroughOverride(
+        Node* node,
+        const std::string& property_name,
+        SceneInstanceOverrideTarget* out_target) {
+    if (out_target != nullptr) {
+        *out_target = {};
+    }
+    if (node == nullptr || property_name.empty() || property_name == "name") {
+        return false;
+    }
+
+    const SceneInstanceOverrideTarget resolved = Node::ResolvePropertyOverrideTarget(node);
+    if (!resolved.IsValid()) {
+        return false;
+    }
+
+    const Type node_type = Object::GetDerivedTypeByInstance(Instance(node));
+    const Property reflected = node_type.get_property(property_name);
+    if (!reflected.is_valid() || reflected.is_readonly()) {
+        return false;
+    }
+
+    PropertyInfo info;
+    if (const Variant metadata = reflected.get_metadata(PROPERTY_INFO_KEY); metadata.is_valid()) {
+        info = metadata.get_value<PropertyInfo>();
+    }
+    USING_ENUM_BITWISE_OPERATORS;
+    if (!static_cast<bool>(info.usage & PropertyUsageFlags::Storage)) {
+        return false;
+    }
+
+    if (out_target != nullptr) {
+        *out_target = resolved;
+    }
+    return true;
+}
+
+constexpr std::array<const char*, 3> kTransformOverrideProperties = {
+        "position",
+        "rotation_degrees",
+        "scale"
+};
+
+RealType TransformOverrideDeltaEpsilon(std::size_t component_index, bool exact_local_position) {
+    if (component_index == 0) {
+        if (exact_local_position) {
+            return static_cast<RealType>(0.0);
+        }
+        return std::is_same_v<RealType, double>
+                       ? static_cast<RealType>(1e-11)
+                       : static_cast<RealType>(1e-6);
+    }
+    if (component_index == 1) {
+        return std::is_same_v<RealType, double>
+                       ? static_cast<RealType>(1e-10)
+                       : static_cast<RealType>(1e-4);
+    }
+    return std::is_same_v<RealType, double>
+                   ? static_cast<RealType>(1e-11)
+                   : static_cast<RealType>(1e-6);
+}
+
+std::array<Vector3, 3> ReadNode3DLocalTransformComponents(const Node3D* node) {
+    return {
+            node->GetPosition(),
+            node->GetEulerDegree(),
+            node->GetScale()
+    };
 }
 
 } // namespace
@@ -282,6 +353,14 @@ bool RenameNodeCommand::Do() {
     if (node == nullptr) {
         return false;
     }
+    if (Node::IsInheritedSceneInstanceNode(node)) {
+        const Node* outermost = Node::FindOutermostSceneInstance(node);
+        LOG_ERROR("{} failed: cannot rename inherited node '{}' inside scene instance '{}'.",
+                  GetName(),
+                  node->GetName(),
+                  outermost != nullptr ? outermost->GetName() : std::string());
+        return false;
+    }
     if (!captured_old_name_) {
         old_name_ = node->GetName();
         captured_old_name_ = true;
@@ -320,13 +399,32 @@ SetObjectPropertyCommand::SetObjectPropertyCommand(ObjectID object_id,
       new_value_(std::move(new_value)) {
 }
 
+SetObjectPropertyCommand::~SetObjectPropertyCommand() = default;
+
 bool SetObjectPropertyCommand::Do() {
     Object* object = ResolveObject(object_id_, GetName(), "target");
     if (object == nullptr) {
         return false;
     }
 
-    if (!captured_old_value_) {
+    if (Node* node = Object::PointerCastTo<Node>(object); node != nullptr) {
+        if (property_name_ == "name" && Node::IsInheritedSceneInstanceNode(node)) {
+            const Node* outermost = Node::FindOutermostSceneInstance(node);
+            LOG_ERROR("{} failed: cannot rename inherited node '{}' inside scene instance '{}'.",
+                      GetName(),
+                      node->GetName(),
+                      outermost != nullptr ? outermost->GetName() : std::string());
+            return false;
+        }
+        std::string edit_error;
+        if (!node->CanEditProperty(property_name_, &edit_error)) {
+            LOG_ERROR("{} failed: {}", GetName(), edit_error);
+            return false;
+        }
+    }
+
+    const bool initial_capture = !captured_old_value_;
+    if (initial_capture) {
         old_value_ = object->Get(property_name_);
         if (!old_value_.is_valid()) {
             LOG_ERROR("{} failed: property '{}' does not exist on object '{}'.",
@@ -335,7 +433,63 @@ bool SetObjectPropertyCommand::Do() {
                       object->GetClassStringName());
             return false;
         }
+
+        if (Node* node = Object::PointerCastTo<Node>(object); node != nullptr) {
+            undo_state_ = node->CapturePropertyUndoState(property_name_);
+            SceneInstanceOverrideTarget resolved;
+            if (ShouldRouteNodePropertyThroughOverride(node, property_name_, &resolved)) {
+                use_override_ = true;
+                override_instance_id_ = resolved.instance_root->GetInstanceId();
+                override_target_path_ = resolved.target_path;
+                PropertyOverride existing;
+                if (resolved.instance_root->TryGetPropertyOverrideRecord(
+                        override_target_path_,
+                        property_name_,
+                        &existing)) {
+                    previous_override_ = std::move(existing);
+                } else {
+                    previous_override_.reset();
+                }
+            }
+        }
+    }
+
+    auto reset_initial_capture = [&]() {
+        if (initial_capture) {
+            old_value_ = Variant();
+            use_override_ = false;
+            override_instance_id_ = ObjectID();
+            override_target_path_ = NodePath();
+            previous_override_.reset();
+            undo_state_.reset();
+            after_undo_state_.reset();
+        }
+    };
+
+    if (use_override_) {
+        Node* instance_root = ResolveNode(override_instance_id_, GetName(), "scene instance");
+        if (instance_root == nullptr) {
+            reset_initial_capture();
+            return false;
+        }
+        if (!instance_root->SetPropertyOverride(override_target_path_, property_name_, new_value_)) {
+            LOG_ERROR("{} failed: cannot set property override '{}' on target '{}' in scene instance '{}'.",
+                      GetName(),
+                      property_name_,
+                      override_target_path_,
+                      instance_root->GetName());
+            reset_initial_capture();
+            return false;
+        }
+        if (Node* node = Object::PointerCastTo<Node>(object); node != nullptr) {
+            if (initial_capture) {
+                after_undo_state_ = node->CapturePropertyUndoState(property_name_);
+            } else if (after_undo_state_) {
+                node->RestorePropertyUndoState(property_name_, *after_undo_state_);
+            }
+        }
         captured_old_value_ = true;
+        return true;
     }
 
     if (!object->Set(property_name_, new_value_)) {
@@ -343,8 +497,17 @@ bool SetObjectPropertyCommand::Do() {
                   GetName(),
                   property_name_,
                   object->GetClassStringName());
+        reset_initial_capture();
         return false;
     }
+    if (Node* node = Object::PointerCastTo<Node>(object); node != nullptr) {
+        if (initial_capture) {
+            after_undo_state_ = node->CapturePropertyUndoState(property_name_);
+        } else if (after_undo_state_) {
+            node->RestorePropertyUndoState(property_name_, *after_undo_state_);
+        }
+    }
+    captured_old_value_ = true;
     return true;
 }
 
@@ -354,12 +517,47 @@ bool SetObjectPropertyCommand::Undo() {
         return false;
     }
 
+    if (use_override_) {
+        Node* instance_root = ResolveNode(override_instance_id_, GetName(), "scene instance");
+        if (instance_root == nullptr) {
+            return false;
+        }
+        if (previous_override_.has_value()) {
+            if (!instance_root->RestorePropertyOverrideRecord(*previous_override_)) {
+                LOG_ERROR("{} undo failed: cannot restore property override '{}' on target '{}' in scene instance '{}'.",
+                          GetName(),
+                          property_name_,
+                          override_target_path_,
+                          instance_root->GetName());
+                return false;
+            }
+        } else if (!instance_root->ClearPropertyOverride(override_target_path_, property_name_)) {
+            LOG_ERROR("{} undo failed: cannot clear property override '{}' on target '{}' in scene instance '{}'.",
+                      GetName(),
+                      property_name_,
+                      override_target_path_,
+                      instance_root->GetName());
+            return false;
+        }
+        if (undo_state_) {
+            if (Node* node = Object::PointerCastTo<Node>(object); node != nullptr) {
+                node->RestorePropertyUndoState(property_name_, *undo_state_);
+            }
+        }
+        return true;
+    }
+
     if (!object->Set(property_name_, old_value_)) {
         LOG_ERROR("{} undo failed: cannot restore property '{}' on object '{}'.",
                   GetName(),
                   property_name_,
                   object->GetClassStringName());
         return false;
+    }
+    if (undo_state_) {
+        if (Node* node = Object::PointerCastTo<Node>(object); node != nullptr) {
+            node->RestorePropertyUndoState(property_name_, *undo_state_);
+        }
     }
     return true;
 }
@@ -372,10 +570,14 @@ bool SetObjectPropertyCommand::MergeWith(const SceneCommand& next) {
     const auto* set_property = dynamic_cast<const SetObjectPropertyCommand*>(&next);
     if (set_property == nullptr ||
         set_property->object_id_ != object_id_ ||
-        set_property->property_name_ != property_name_) {
+        set_property->property_name_ != property_name_ ||
+        set_property->use_override_ != use_override_ ||
+        set_property->override_instance_id_ != override_instance_id_ ||
+        set_property->override_target_path_ != override_target_path_) {
         return false;
     }
     new_value_ = set_property->new_value_;
+    after_undo_state_ = set_property->after_undo_state_;
     return true;
 }
 
@@ -387,12 +589,28 @@ SetNodePropertyCommand::SetNodePropertyCommand(ObjectID node_id,
       new_value_(std::move(new_value)) {
 }
 
+SetNodePropertyCommand::~SetNodePropertyCommand() = default;
+
 bool SetNodePropertyCommand::Do() {
     Node* node = ResolveNode(node_id_, GetName(), "target");
     if (node == nullptr) {
         return false;
     }
-    if (!captured_old_value_) {
+    if (property_name_ == "name" && Node::IsInheritedSceneInstanceNode(node)) {
+        const Node* outermost = Node::FindOutermostSceneInstance(node);
+        LOG_ERROR("{} failed: cannot rename inherited node '{}' inside scene instance '{}'.",
+                  GetName(),
+                  node->GetName(),
+                  outermost != nullptr ? outermost->GetName() : std::string());
+        return false;
+    }
+    std::string edit_error;
+    if (!node->CanEditProperty(property_name_, &edit_error)) {
+        LOG_ERROR("{} failed: {}", GetName(), edit_error);
+        return false;
+    }
+    const bool initial_capture = !captured_old_value_;
+    if (initial_capture) {
         old_value_ = node->Get(property_name_);
         if (!old_value_.is_valid()) {
             LOG_ERROR("{} failed: property '{}' does not exist on node '{}'.",
@@ -401,15 +619,75 @@ bool SetNodePropertyCommand::Do() {
                       node->GetName());
             return false;
         }
-        captured_old_value_ = true;
+
+        undo_state_ = node->CapturePropertyUndoState(property_name_);
+        SceneInstanceOverrideTarget resolved;
+        if (ShouldRouteNodePropertyThroughOverride(node, property_name_, &resolved)) {
+            use_override_ = true;
+            override_instance_id_ = resolved.instance_root->GetInstanceId();
+            override_target_path_ = resolved.target_path;
+            PropertyOverride existing;
+            if (resolved.instance_root->TryGetPropertyOverrideRecord(
+                    override_target_path_,
+                    property_name_,
+                    &existing)) {
+                previous_override_ = std::move(existing);
+            } else {
+                previous_override_.reset();
+            }
+        }
     }
+
+    auto reset_initial_capture = [&]() {
+        if (initial_capture) {
+            old_value_ = Variant();
+            use_override_ = false;
+            override_instance_id_ = ObjectID();
+            override_target_path_ = NodePath();
+            previous_override_.reset();
+            undo_state_.reset();
+            after_undo_state_.reset();
+        }
+    };
+
+    if (use_override_) {
+        Node* instance_root = ResolveNode(override_instance_id_, GetName(), "scene instance");
+        if (instance_root == nullptr) {
+            reset_initial_capture();
+            return false;
+        }
+        if (!instance_root->SetPropertyOverride(override_target_path_, property_name_, new_value_)) {
+            LOG_ERROR("{} failed: cannot set property override '{}' on target '{}' in scene instance '{}'.",
+                      GetName(),
+                      property_name_,
+                      override_target_path_,
+                      instance_root->GetName());
+            reset_initial_capture();
+            return false;
+        }
+        if (initial_capture) {
+            after_undo_state_ = node->CapturePropertyUndoState(property_name_);
+        } else if (after_undo_state_) {
+            node->RestorePropertyUndoState(property_name_, *after_undo_state_);
+        }
+        captured_old_value_ = true;
+        return true;
+    }
+
     if (!node->Set(property_name_, new_value_)) {
         LOG_ERROR("{} failed: cannot set property '{}' on node '{}'.",
                   GetName(),
                   property_name_,
                   node->GetName());
+        reset_initial_capture();
         return false;
     }
+    if (initial_capture) {
+        after_undo_state_ = node->CapturePropertyUndoState(property_name_);
+    } else if (after_undo_state_) {
+        node->RestorePropertyUndoState(property_name_, *after_undo_state_);
+    }
+    captured_old_value_ = true;
     return true;
 }
 
@@ -418,12 +696,44 @@ bool SetNodePropertyCommand::Undo() {
     if (node == nullptr || !captured_old_value_) {
         return false;
     }
+
+    if (use_override_) {
+        Node* instance_root = ResolveNode(override_instance_id_, GetName(), "scene instance");
+        if (instance_root == nullptr) {
+            return false;
+        }
+        if (previous_override_.has_value()) {
+            if (!instance_root->RestorePropertyOverrideRecord(*previous_override_)) {
+                LOG_ERROR("{} undo failed: cannot restore property override '{}' on target '{}' in scene instance '{}'.",
+                          GetName(),
+                          property_name_,
+                          override_target_path_,
+                          instance_root->GetName());
+                return false;
+            }
+        } else if (!instance_root->ClearPropertyOverride(override_target_path_, property_name_)) {
+            LOG_ERROR("{} undo failed: cannot clear property override '{}' on target '{}' in scene instance '{}'.",
+                      GetName(),
+                      property_name_,
+                      override_target_path_,
+                      instance_root->GetName());
+            return false;
+        }
+        if (undo_state_) {
+            node->RestorePropertyUndoState(property_name_, *undo_state_);
+        }
+        return true;
+    }
+
     if (!node->Set(property_name_, old_value_)) {
         LOG_ERROR("{} undo failed: cannot restore property '{}' on node '{}'.",
                   GetName(),
                   property_name_,
                   node->GetName());
         return false;
+    }
+    if (undo_state_) {
+        node->RestorePropertyUndoState(property_name_, *undo_state_);
     }
     return true;
 }
@@ -436,11 +746,100 @@ bool SetNodePropertyCommand::MergeWith(const SceneCommand& next) {
     const auto* set_property = dynamic_cast<const SetNodePropertyCommand*>(&next);
     if (set_property == nullptr ||
         set_property->node_id_ != node_id_ ||
-        set_property->property_name_ != property_name_) {
+        set_property->property_name_ != property_name_ ||
+        set_property->use_override_ != use_override_ ||
+        set_property->override_instance_id_ != override_instance_id_ ||
+        set_property->override_target_path_ != override_target_path_) {
         return false;
     }
     new_value_ = set_property->new_value_;
+    after_undo_state_ = set_property->after_undo_state_;
     return true;
+}
+
+ClearPropertyOverrideCommand::ClearPropertyOverrideCommand(
+        ObjectID instance_id,
+        NodePath target_path,
+        std::string property_name)
+    : instance_id_(instance_id),
+      target_path_(std::move(target_path)),
+      property_name_(std::move(property_name)) {
+}
+
+ClearPropertyOverrideCommand::~ClearPropertyOverrideCommand() = default;
+
+bool ClearPropertyOverrideCommand::Do() {
+    Node* instance_root = ResolveNode(instance_id_, GetName(), "scene instance");
+    if (instance_root == nullptr || property_name_.empty()) {
+        return false;
+    }
+
+    NodePath normalized_target;
+    if (!PackedScene::NormalizeOverrideTarget(target_path_, &normalized_target)) {
+        LOG_ERROR("{} failed: invalid target path '{}'.", GetName(), target_path_);
+        return false;
+    }
+    target_path_ = std::move(normalized_target);
+
+    const bool initial_capture = !previous_override_.has_value();
+    if (initial_capture) {
+        PropertyOverride existing;
+        if (!instance_root->TryGetPropertyOverrideRecord(target_path_, property_name_, &existing)) {
+            return false;
+        }
+        previous_override_ = std::move(existing);
+        if (Node* target_node = instance_root->GetNodeOrNull(target_path_); target_node != nullptr) {
+            undo_state_ = target_node->CapturePropertyUndoState(property_name_);
+        }
+    }
+
+    if (!instance_root->ClearPropertyOverride(target_path_, property_name_)) {
+        LOG_ERROR("{} failed: cannot clear property override '{}' on target '{}' in scene instance '{}'.",
+                  GetName(),
+                  property_name_,
+                  target_path_,
+                  instance_root->GetName());
+        if (initial_capture) {
+            previous_override_.reset();
+            undo_state_.reset();
+            after_undo_state_.reset();
+        }
+        return false;
+    }
+    if (Node* target_node = instance_root->GetNodeOrNull(target_path_); target_node != nullptr) {
+        if (initial_capture) {
+            after_undo_state_ = target_node->CapturePropertyUndoState(property_name_);
+        } else if (after_undo_state_) {
+            target_node->RestorePropertyUndoState(property_name_, *after_undo_state_);
+        }
+    }
+    return true;
+}
+
+bool ClearPropertyOverrideCommand::Undo() {
+    Node* instance_root = ResolveNode(instance_id_, GetName(), "scene instance");
+    if (instance_root == nullptr || !previous_override_.has_value()) {
+        return false;
+    }
+
+    if (!instance_root->RestorePropertyOverrideRecord(*previous_override_)) {
+        LOG_ERROR("{} undo failed: cannot restore property override '{}' on target '{}' in scene instance '{}'.",
+                  GetName(),
+                  property_name_,
+                  target_path_,
+                  instance_root->GetName());
+        return false;
+    }
+    if (undo_state_) {
+        if (Node* target_node = instance_root->GetNodeOrNull(target_path_); target_node != nullptr) {
+            target_node->RestorePropertyUndoState(property_name_, *undo_state_);
+        }
+    }
+    return true;
+}
+
+std::string ClearPropertyOverrideCommand::GetName() const {
+    return "Revert Property Override";
 }
 
 AddChildNodeCommand::AddChildNodeCommand(ObjectID parent_id, ObjectID child_id, bool force_readable_name)
@@ -460,6 +859,22 @@ bool AddChildNodeCommand::Do() {
                   GetName(),
                   child->GetName());
         return false;
+    }
+    if (Node::IsInsideSceneInstance(parent)) {
+        const Node* outermost = Node::FindOutermostSceneInstance(parent);
+        LOG_ERROR("{} failed: cannot add child '{}' under node '{}' inside scene instance '{}'.",
+                  GetName(),
+                  child->GetName(),
+                  parent->GetName(),
+                  outermost != nullptr ? outermost->GetName() : std::string());
+        return false;
+    }
+    {
+        std::string edit_error;
+        if (!parent->CanEditChildren(child, &edit_error)) {
+            LOG_ERROR("{} failed: {}", GetName(), edit_error);
+            return false;
+        }
     }
     if (child->GetParent() != nullptr) {
         LOG_ERROR("{} failed: child '{}' already has parent '{}'.",
@@ -537,6 +952,21 @@ bool RemoveChildNodeCommand::Do() {
                   child->GetName(),
                   parent->GetName());
         return false;
+    }
+    if (Node::IsInheritedSceneInstanceNode(child) || Node::IsInsideSceneInstance(parent)) {
+        const Node* outermost = Node::FindOutermostSceneInstance(child);
+        LOG_ERROR("{} failed: cannot remove inherited child '{}' inside scene instance '{}'.",
+                  GetName(),
+                  child->GetName(),
+                  outermost != nullptr ? outermost->GetName() : std::string());
+        return false;
+    }
+    {
+        std::string edit_error;
+        if (!parent->CanEditChildren(child, &edit_error)) {
+            LOG_ERROR("{} failed: {}", GetName(), edit_error);
+            return false;
+        }
     }
 
     if (delete_child_) {
@@ -616,6 +1046,21 @@ bool AddPackedSceneChildCommand::Do() {
     if (parent == nullptr || !packed_scene_.IsValid()) {
         return false;
     }
+    if (Node::IsInsideSceneInstance(parent)) {
+        const Node* outermost = Node::FindOutermostSceneInstance(parent);
+        LOG_ERROR("{} failed: cannot add scene child under node '{}' inside scene instance '{}'.",
+                  GetName(),
+                  parent->GetName(),
+                  outermost != nullptr ? outermost->GetName() : std::string());
+        return false;
+    }
+    {
+        std::string edit_error;
+        if (!parent->CanEditChildren(nullptr, &edit_error)) {
+            LOG_ERROR("{} failed: {}", GetName(), edit_error);
+            return false;
+        }
+    }
 
     Node* child = nullptr;
     if (child_id_.IsValid()) {
@@ -687,6 +1132,37 @@ bool ReparentNodeCommand::Do() {
                   new_parent->GetName());
         return false;
     }
+    if (Node::IsInheritedSceneInstanceNode(node)) {
+        const Node* outermost = Node::FindOutermostSceneInstance(node);
+        LOG_ERROR("{} failed: cannot reparent inherited node '{}' inside scene instance '{}'.",
+                  GetName(),
+                  node->GetName(),
+                  outermost != nullptr ? outermost->GetName() : std::string());
+        return false;
+    }
+    if (Node::IsInsideSceneInstance(new_parent)) {
+        const Node* outermost = Node::FindOutermostSceneInstance(new_parent);
+        LOG_ERROR("{} failed: cannot reparent node '{}' under '{}' inside scene instance '{}'.",
+                  GetName(),
+                  node->GetName(),
+                  new_parent->GetName(),
+                  outermost != nullptr ? outermost->GetName() : std::string());
+        return false;
+    }
+    if (Node* current_parent = node->GetParent(); current_parent != nullptr) {
+        std::string edit_error;
+        if (!current_parent->CanEditChildren(node, &edit_error)) {
+            LOG_ERROR("{} failed: {}", GetName(), edit_error);
+            return false;
+        }
+    }
+    {
+        std::string edit_error;
+        if (!new_parent->CanEditChildren(node, &edit_error)) {
+            LOG_ERROR("{} failed: {}", GetName(), edit_error);
+            return false;
+        }
+    }
 
     if (!captured_old_parent_) {
         Node* old_parent = node->GetParent();
@@ -733,14 +1209,66 @@ bool SetNode3DTransformCommand::Do() {
     if (node == nullptr) {
         return false;
     }
+    for (const char* prop_name : kTransformOverrideProperties) {
+        std::string edit_error;
+        if (!node->CanEditProperty(prop_name, &edit_error)) {
+            LOG_ERROR("{} failed: {}", GetName(), edit_error);
+            return false;
+        }
+    }
     if (!captured_old_transform_) {
         old_transform_ = global_ ? node->GetGlobalTransform() : node->GetTransform();
+        old_local_components_ = ReadNode3DLocalTransformComponents(node);
+        const SceneInstanceOverrideTarget resolved = Node::ResolvePropertyOverrideTarget(node);
+        if (resolved.IsValid()) {
+            use_override_ = true;
+            override_instance_id_ = resolved.instance_root->GetInstanceId();
+            override_target_path_ = resolved.target_path;
+            for (std::size_t i = 0; i < kTransformOverrideProperties.size(); ++i) {
+                PropertyOverride existing;
+                if (resolved.instance_root->TryGetPropertyOverrideRecord(
+                        override_target_path_,
+                        kTransformOverrideProperties[i],
+                        &existing)) {
+                    previous_overrides_[i] = std::move(existing);
+                } else {
+                    previous_overrides_[i].reset();
+                }
+            }
+        }
         captured_old_transform_ = true;
     }
+
     if (global_) {
         node->SetGlobalTransform(new_transform_);
     } else {
         node->SetTransform(new_transform_);
+    }
+
+    if (use_override_) {
+        Node* instance_root = ResolveNode(override_instance_id_, GetName(), "scene instance");
+        if (instance_root == nullptr) {
+            return false;
+        }
+        const std::array<Vector3, 3> new_local_components = ReadNode3DLocalTransformComponents(node);
+        const bool exact_local_position = !global_ || node->GetParent() == nullptr;
+        for (std::size_t i = 0; i < kTransformOverrideProperties.size(); ++i) {
+            const RealType epsilon = TransformOverrideDeltaEpsilon(i, exact_local_position);
+            const bool changed = (new_local_components[i] - old_local_components_[i]).norm() > epsilon;
+            if (!changed && !previous_overrides_[i].has_value() && !authored_override_[i]) {
+                if (new_local_components[i] != old_local_components_[i]) {
+                    node->Set(kTransformOverrideProperties[i], Variant(Vector3(old_local_components_[i])));
+                }
+                continue;
+            }
+            if (!instance_root->SetPropertyOverride(
+                    override_target_path_,
+                    kTransformOverrideProperties[i],
+                    Variant(Vector3(new_local_components[i])))) {
+                return false;
+            }
+            authored_override_[i] = true;
+        }
     }
     return true;
 }
@@ -750,6 +1278,28 @@ bool SetNode3DTransformCommand::Undo() {
     if (node == nullptr || !captured_old_transform_) {
         return false;
     }
+
+    if (use_override_) {
+        Node* instance_root = ResolveNode(override_instance_id_, GetName(), "scene instance");
+        if (instance_root == nullptr) {
+            return false;
+        }
+        for (std::size_t i = 0; i < kTransformOverrideProperties.size(); ++i) {
+            if (previous_overrides_[i].has_value()) {
+                if (!instance_root->RestorePropertyOverrideRecord(*previous_overrides_[i])) {
+                    return false;
+                }
+            } else if (authored_override_[i]) {
+                if (!instance_root->ClearPropertyOverride(
+                        override_target_path_,
+                        kTransformOverrideProperties[i])) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     if (global_) {
         node->SetGlobalTransform(old_transform_);
     } else {
@@ -766,10 +1316,16 @@ bool SetNode3DTransformCommand::MergeWith(const SceneCommand& next) {
     const auto* set_transform = dynamic_cast<const SetNode3DTransformCommand*>(&next);
     if (set_transform == nullptr ||
         set_transform->node_id_ != node_id_ ||
-        set_transform->global_ != global_) {
+        set_transform->global_ != global_ ||
+        set_transform->use_override_ != use_override_ ||
+        set_transform->override_instance_id_ != override_instance_id_ ||
+        set_transform->override_target_path_ != override_target_path_) {
         return false;
     }
     new_transform_ = set_transform->new_transform_;
+    for (std::size_t i = 0; i < authored_override_.size(); ++i) {
+        authored_override_[i] = authored_override_[i] || set_transform->authored_override_[i];
+    }
     return true;
 }
 
@@ -1091,10 +1647,17 @@ void RenameResourceFileCommand::UpdateOpenSceneReferences(const std::string& fro
                         ResourceLoader::Load(rewritten_scene_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
             }
             if (replacement_scene.IsValid()) {
-                node->SetSceneInstance(replacement_scene);
+                node->ReplaceSceneInstancePreservingOverrides(replacement_scene);
             } else {
                 UpdateResourceObjectReferences(
                         scene_instance.Get(), from_path, to_path, is_directory, visited_resources);
+            }
+        }
+
+        for (const auto& property_override : node->GetPropertyOverrides()) {
+            if (property_override.value.is_valid()) {
+                UpdateVariantResourceReferences(
+                        property_override.value, from_path, to_path, is_directory, visited_resources);
             }
         }
 

@@ -473,6 +473,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.17000000178813934,
+                "motion_reference_position": 0.0,
                 "parent_link": "press_frame",
                 "position": {
                     "matrix_data": {
@@ -1409,5 +1410,5 @@
         }
     ],
     "__TYPE__": "PackedScene",
-    "__VERSION__": 3
+    "__VERSION__": 4
 }

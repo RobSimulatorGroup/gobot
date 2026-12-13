@@ -44,6 +44,11 @@ public:
 
     RealType GetDebugMarkerRadius() const;
 
+    bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value = nullptr) const override;
+
 private:
     bool enabled_{true};
     RealType sensor_period_{0.0};
@@ -84,6 +89,11 @@ public:
     void SetMaxThreshold(RealType max_threshold);
 
     RealType GetMaxThreshold() const;
+
+    bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value = nullptr) const override;
 
 private:
     RealType radius_{0.02};
@@ -130,6 +140,11 @@ public:
     RayAlignmentMode GetRayAlignment() const;
 
     std::vector<Vector3> GetResolvedSampleOffsets() const;
+
+    bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value = nullptr) const override;
 
 protected:
     std::vector<Vector3> sample_offsets_{Vector3::Zero()};

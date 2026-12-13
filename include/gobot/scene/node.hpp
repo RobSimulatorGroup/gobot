@@ -23,6 +23,25 @@ class NodePath;
 class SceneTree;
 class DetachedNodeOwner;
 
+enum class PropertySerializationAction {
+    Default,
+    Override,
+    Skip
+};
+
+struct SceneInstanceOverrideTarget {
+    Node* instance_root = nullptr;
+    NodePath target_path;
+
+    [[nodiscard]] bool IsValid() const {
+        return instance_root != nullptr && !target_path.IsEmpty();
+    }
+};
+
+struct GOBOT_EXPORT NodePropertyUndoState {
+    virtual ~NodePropertyUndoState() = default;
+};
+
 class GOBOT_EXPORT Node : public Object {
     GOBCLASS(Node, Object)
 /**
@@ -275,8 +294,85 @@ public:
     void SetSceneInstance(const Ref<PackedScene>& scene);
     Ref<PackedScene> GetSceneInstance() const;
 
+    static Node* FindOutermostSceneInstance(Node* node, const Node* scene_root = nullptr);
+    static const Node* FindOutermostSceneInstance(const Node* node, const Node* scene_root = nullptr);
+    static bool IsInsideSceneInstance(const Node* node, const Node* scene_root = nullptr);
+    static bool IsInheritedSceneInstanceNode(const Node* node, const Node* scene_root = nullptr);
+    static SceneInstanceOverrideTarget ResolvePropertyOverrideTarget(
+            Node* node,
+            const Node* scene_root = nullptr);
+
+    bool SetPropertyOverride(const NodePath& target, const std::string& property, const Variant& value);
+    bool ClearPropertyOverride(const NodePath& target, const std::string& property);
+    [[nodiscard]] bool HasPropertyOverride(const NodePath& target, const std::string& property) const;
+    bool TryGetPropertyOverride(
+            const NodePath& target,
+            const std::string& property,
+            Variant* out_value) const;
+    bool TryGetPropertyOverrideRecord(
+            const NodePath& target,
+            const std::string& property,
+            PropertyOverride* out_record) const;
+    [[nodiscard]] Variant GetInheritedProperty(
+            const NodePath& target,
+            const std::string& property) const;
+    bool TryGetInheritedProperty(
+            const NodePath& target,
+            const std::string& property,
+            Variant* out_value) const;
+    [[nodiscard]] const std::vector<PropertyOverride>& GetPropertyOverrides() const;
+    void ClearAllPropertyOverrides();
+
     void SetScript(const Ref<PythonScript>& script);
     Ref<PythonScript> GetScript() const;
+
+    virtual PropertySerializationAction ResolveSerializedProperty(
+            const std::string& property_name,
+            Variant* out_value) const;
+
+    virtual PropertySerializationAction ResolveChildSerializedProperty(
+            const Node* child,
+            const std::string& property_name,
+            Variant* out_value) const;
+
+    virtual bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value = nullptr) const;
+
+    virtual void CollectDependentProperties(
+            const std::string& property_name,
+            std::vector<std::string>* out_dependents) const;
+
+    virtual bool CanEditProperty(
+            const std::string& property_name,
+            std::string* out_reason = nullptr) const;
+
+    virtual bool CanEditChildProperty(
+            const Node* child,
+            const std::string& property_name,
+            std::string* out_reason = nullptr) const;
+
+    virtual bool CanEditChildren(
+            const Node* child = nullptr,
+            std::string* out_reason = nullptr) const;
+
+    [[nodiscard]] virtual std::unique_ptr<NodePropertyUndoState> CapturePropertyUndoState(
+            const std::string& property_name) const;
+
+    virtual void RestorePropertyUndoState(
+            const std::string& property_name,
+            const NodePropertyUndoState& state);
+
+    virtual void OnSceneInstantiated();
+
+    virtual void OnBeforeBulkPropertyRestore();
+
+    virtual void OnAfterBulkPropertyRestore();
+
+    static void NotifySubtreeBeforeBulkPropertyRestore(Node* root);
+
+    static void NotifySubtreeAfterBulkPropertyRestore(Node* root);
 
 protected:
     void NotificationCallBack(NotificationType notification);
@@ -300,7 +396,39 @@ private:
     bool detached_owned_by_caller_ = false;
     mutable NodePath path_cache_;
     Ref<PackedScene> scene_instance_;
+    std::unique_ptr<std::vector<PropertyOverride>> scene_instance_overrides_;
     Ref<PythonScript> script_;
+
+    static bool ApplyValidatedOverrideValue(
+            Node* target_node,
+            const std::string& property,
+            const Variant& value,
+            Variant* out_effective_value = nullptr);
+
+    void StorePropertyOverrideRecord(
+            const NodePath& normalized_target,
+            const std::string& property,
+            Variant value,
+            std::optional<Json> raw_json = std::nullopt,
+            PropertyOverrideStatus status = PropertyOverrideStatus::Applied);
+
+    bool RestorePropertyOverrideRecord(const PropertyOverride& record);
+
+    void ReplaceSceneInstancePreservingOverrides(const Ref<PackedScene>& scene);
+
+    struct PendingPropertyRestore {
+        Node* target_node = nullptr;
+        std::string property;
+        Variant value;
+        PropertyInfo info;
+    };
+
+    void ReapplyTargetProperties(
+            const NodePath& normalized_target,
+            Node* target_node,
+            const std::vector<std::string>& explicit_properties,
+            const std::vector<std::string>& trigger_properties,
+            std::vector<PendingPropertyRestore>* out_collected_restores) const;
 
     void PrintTreePretty(const std::string &prefix, bool last);
     void PrintTree(const Node *node);
@@ -308,6 +436,13 @@ private:
     Node *GetChildByName(const std::string& name) const;
 
     friend class SceneTree;
+    friend class PackedScene;
+    friend class ResourceFormatLoaderSceneInstance;
+    friend class SetObjectPropertyCommand;
+    friend class SetNodePropertyCommand;
+    friend class ClearPropertyOverrideCommand;
+    friend class SetNode3DTransformCommand;
+    friend class RenameResourceFileCommand;
 
     void SetTree(SceneTree *tree);
 

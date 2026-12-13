@@ -190,7 +190,9 @@ GOBOT_REGISTRATION {
             .property("name", &gobot::PropertyInfo::name)
             .property("hint", &gobot::PropertyInfo::hint)
             .property("hint_string", &gobot::PropertyInfo::hint_string)
-            .property("PropertyUsageFlags", &gobot::PropertyInfo::usage);
+            .property("PropertyUsageFlags", &gobot::PropertyInfo::usage)
+            .property("restore_priority", &gobot::PropertyInfo::restore_priority)
+            .property("deferred_restore", &gobot::PropertyInfo::deferred_restore);
 
     Class_<Object>("Object")
             .constructor()(CtorAsRawPtr);

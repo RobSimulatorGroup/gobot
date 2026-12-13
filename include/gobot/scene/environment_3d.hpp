@@ -39,6 +39,11 @@ public:
     void SetEnvironmentIntensity(RealType intensity);
     [[nodiscard]] RealType GetEnvironmentIntensity() const;
 
+    bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value = nullptr) const override;
+
 private:
     bool enabled_ = true;
     Color clear_color_{0.075f, 0.08f, 0.09f, 1.0f};

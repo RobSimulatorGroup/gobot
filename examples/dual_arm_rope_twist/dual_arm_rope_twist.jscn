@@ -646,6 +646,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -2.0003137588500977,
+                "motion_reference_position": 0.0,
                 "parent_link": "fr3_link0",
                 "position": {
                     "matrix_data": {
@@ -933,6 +934,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -1.4133583307266235,
+                "motion_reference_position": 0.0,
                 "parent_link": "fr3_link1",
                 "position": {
                     "matrix_data": {
@@ -1220,6 +1222,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -3.645984649658203,
+                "motion_reference_position": 0.0,
                 "parent_link": "fr3_link2",
                 "position": {
                     "matrix_data": {
@@ -1507,6 +1510,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -1.1900454759597778,
+                "motion_reference_position": 0.0,
                 "parent_link": "fr3_link3",
                 "position": {
                     "matrix_data": {
@@ -1794,6 +1798,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -4.719036102294922,
+                "motion_reference_position": 0.0,
                 "parent_link": "fr3_link4",
                 "position": {
                     "matrix_data": {
@@ -2081,6 +2086,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -2.563141345977783,
+                "motion_reference_position": 0.0,
                 "parent_link": "fr3_link5",
                 "position": {
                     "matrix_data": {
@@ -2368,6 +2374,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -628.3185424804688,
+                "motion_reference_position": 0.0,
                 "parent_link": "fr3_link6",
                 "position": {
                     "matrix_data": {
@@ -2758,6 +2765,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.024000000208616257,
+                "motion_reference_position": 0.0,
                 "parent_link": "fr3_link7",
                 "position": {
                     "matrix_data": {
@@ -3910,6 +3918,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.024000000208616257,
+                "motion_reference_position": 0.0,
                 "parent_link": "fr3_link7",
                 "position": {
                     "matrix_data": {
@@ -5394,6 +5403,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -2.0003137588500977,
+                "motion_reference_position": 0.0,
                 "parent_link": "fr3_link0",
                 "position": {
                     "matrix_data": {
@@ -5681,6 +5691,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -1.4133583307266235,
+                "motion_reference_position": 0.0,
                 "parent_link": "fr3_link1",
                 "position": {
                     "matrix_data": {
@@ -5968,6 +5979,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -3.645984649658203,
+                "motion_reference_position": 0.0,
                 "parent_link": "fr3_link2",
                 "position": {
                     "matrix_data": {
@@ -6255,6 +6267,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -1.1900454759597778,
+                "motion_reference_position": 0.0,
                 "parent_link": "fr3_link3",
                 "position": {
                     "matrix_data": {
@@ -6542,6 +6555,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -4.719036102294922,
+                "motion_reference_position": 0.0,
                 "parent_link": "fr3_link4",
                 "position": {
                     "matrix_data": {
@@ -6829,6 +6843,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -2.563141345977783,
+                "motion_reference_position": 0.0,
                 "parent_link": "fr3_link5",
                 "position": {
                     "matrix_data": {
@@ -7116,6 +7131,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -628.3185424804688,
+                "motion_reference_position": 0.0,
                 "parent_link": "fr3_link6",
                 "position": {
                     "matrix_data": {
@@ -7506,6 +7522,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.024000000208616257,
+                "motion_reference_position": 0.0,
                 "parent_link": "fr3_link7",
                 "position": {
                     "matrix_data": {
@@ -8658,6 +8675,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.024000000208616257,
+                "motion_reference_position": 0.0,
                 "parent_link": "fr3_link7",
                 "position": {
                     "matrix_data": {
@@ -46424,5 +46442,5 @@
         }
     ],
     "__TYPE__": "PackedScene",
-    "__VERSION__": 3
+    "__VERSION__": 4
 }

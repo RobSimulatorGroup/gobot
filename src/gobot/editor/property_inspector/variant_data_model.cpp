@@ -12,6 +12,7 @@
 #include "gobot/editor/editor.hpp"
 #include "gobot/main/engine_context.hpp"
 #include "gobot/log.hpp"
+#include "gobot/scene/node_3d.hpp"
 #include "gobot/scene/scene_command.hpp"
 
 namespace gobot {
@@ -55,7 +56,28 @@ const std::string& PropertyDataModel::GetPropertyNameStr() const {
 }
 
 bool PropertyDataModel::IsPropertyReadOnly() const {
-    return property_cache_.property_readonly;
+    if (property_cache_.property_readonly) {
+        return true;
+    }
+
+    const Object* object = variant_cache_.object;
+    const Node* node = object != nullptr ? Object::PointerCastTo<Node>(object) : nullptr;
+    if (node == nullptr) {
+        return false;
+    }
+
+    Editor* editor = Editor::GetInstanceOrNull();
+    if (editor != nullptr && editor->IsRuntimeNode(node)) {
+        return false;
+    }
+
+    const Node* scene_root = editor != nullptr ? editor->GetEditedSceneRoot() : nullptr;
+    if (property_cache_.property_name == "name" &&
+        Node::IsInheritedSceneInstanceNode(node, scene_root)) {
+        return true;
+    }
+
+    return !node->CanEditProperty(property_cache_.property_name);
 }
 
 const PropertyInfo& PropertyDataModel::GetPropertyInfo() const {
@@ -67,26 +89,76 @@ const std::string& PropertyDataModel::GetPropertyToolTipStr() const {
 }
 
 bool PropertyDataModel::SetValue(Variant new_value) {
-    if (auto* object = variant_cache_.object) {
-        if (auto* editor = Editor::GetInstanceOrNull(); editor != nullptr && editor->IsRuntimeNode(Object::PointerCastTo<Node>(object))) {
-            return !property_cache_.property_readonly &&
-                   object->Set(property_cache_.property_name, std::move(new_value));
+    Object* object = variant_cache_.object;
+    Node* node = object != nullptr ? Object::PointerCastTo<Node>(object) : nullptr;
+    Editor* editor = Editor::GetInstanceOrNull();
+    if (node != nullptr && editor != nullptr && editor->IsRuntimeNode(node)) {
+        return !property_cache_.property_readonly &&
+               object->Set(property_cache_.property_name, std::move(new_value));
+    }
+
+    if (property_cache_.property_readonly) {
+        return false;
+    }
+
+    const Node* scene_root = editor != nullptr ? editor->GetEditedSceneRoot() : nullptr;
+    if (node != nullptr &&
+        property_cache_.property_name == "name" &&
+        Node::IsInheritedSceneInstanceNode(node, scene_root)) {
+        return false;
+    }
+
+    if (node != nullptr && !node->CanEditProperty(property_cache_.property_name)) {
+        return false;
+    }
+
+    SceneInstanceOverrideTarget override_target;
+    bool is_instance_override_property = false;
+    if (node != nullptr &&
+        property_cache_.property_name != "name" &&
+        !property_cache_.property_readonly) {
+        USING_ENUM_BITWISE_OPERATORS;
+        if (static_cast<bool>(property_cache_.property_info.usage & PropertyUsageFlags::Storage)) {
+            override_target = Node::ResolvePropertyOverrideTarget(node, scene_root);
+            is_instance_override_property = override_target.IsValid();
         }
     }
 
+    PropertyOverride existing_override;
+    const bool has_existing_override =
+            is_instance_override_property &&
+            override_target.instance_root->TryGetPropertyOverrideRecord(
+                    override_target.target_path,
+                    property_cache_.property_name,
+                    &existing_override);
+    const bool needs_override_authoring =
+            is_instance_override_property &&
+            (!has_existing_override || existing_override.status != PropertyOverrideStatus::Applied);
+    const bool authored_value_differs =
+            has_existing_override &&
+            existing_override.status == PropertyOverrideStatus::Applied &&
+            !VariantValuesEqual(existing_override.value, new_value);
+
     Variant old_value = GetValue();
-    if (VariantValuesEqual(old_value, new_value)) {
+    if (!needs_override_authoring && !authored_value_differs && VariantValuesEqual(old_value, new_value)) {
         return true;
     }
 
-    if (auto* object = variant_cache_.object) {
-        if (auto* editor = Editor::GetInstanceOrNull()) {
+    if (object != nullptr) {
+        if (editor != nullptr) {
             auto* context = editor->GetEngineContext();
             return context != nullptr &&
                    context->ExecuteSceneCommand(std::make_unique<SetObjectPropertyCommand>(
                            object->GetInstanceId(),
                            property_cache_.property_name,
-                           new_value));
+                           std::move(new_value)));
+        }
+
+        if (is_instance_override_property) {
+            return override_target.instance_root->SetPropertyOverride(
+                    override_target.target_path,
+                    property_cache_.property_name,
+                    std::move(new_value));
         }
 
         return object->Set(property_cache_.property_name, std::move(new_value));

@@ -89,13 +89,21 @@ void RegisterManualNodeBindings(PyNodeClass& node_class, PyNode3DClass& node3d_c
                           [](PyNode3DHandle& handle,
                              const py::handle& position,
                              const py::handle& orientation) {
-                              handle.ResolveAs<Node3D>()->SetGlobalTransform(PythonToTransformWxyz(position, orientation));
+                              ExecuteSetNode3DTransform(
+                                      handle.ResolveAs<Node3D>(),
+                                      PythonToTransformWxyz(position, orientation),
+                                      true,
+                                      handle.state ? handle.state->context : nullptr);
                           })
             .def("set_transform",
                           [](PyNode3DHandle& handle,
                              const py::handle& position,
                              const py::handle& orientation) {
-                              handle.ResolveAs<Node3D>()->SetTransform(PythonToTransformWxyz(position, orientation));
+                              ExecuteSetNode3DTransform(
+                                      handle.ResolveAs<Node3D>(),
+                                      PythonToTransformWxyz(position, orientation),
+                                      false,
+                                      handle.state ? handle.state->context : nullptr);
                           });
 }
 

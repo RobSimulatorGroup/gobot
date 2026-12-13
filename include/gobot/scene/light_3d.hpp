@@ -32,6 +32,11 @@ public:
     void SetShadowNormalBias(RealType bias);
     [[nodiscard]] RealType GetShadowNormalBias() const;
 
+    bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value = nullptr) const override;
+
 private:
     bool enabled_ = true;
     Color color_{1.0f, 1.0f, 1.0f, 1.0f};
@@ -51,6 +56,11 @@ public:
     void SetRange(RealType range);
     [[nodiscard]] RealType GetRange() const;
 
+    bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value = nullptr) const override;
+
 private:
     RealType range_ = 10.0;
 };
@@ -63,6 +73,11 @@ public:
 
     void SetOuterAngle(RealType degrees);
     [[nodiscard]] RealType GetOuterAngle() const;
+
+    bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value = nullptr) const override;
 
 private:
     RealType inner_angle_ = 25.0;

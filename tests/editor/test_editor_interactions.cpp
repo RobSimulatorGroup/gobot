@@ -27,12 +27,16 @@
 #include <gobot/editor/imgui/scene_editor_panel.hpp>
 #include <gobot/editor/property_inspector/editor_inspector.hpp>
 #include <gobot/editor/property_inspector/editor_property_builtin.hpp>
+#include <gobot/editor/property_inspector/variant_data_model.hpp>
 #include <gobot/main/engine_context.hpp>
 #include <gobot/rendering/render_server.hpp>
 #include <gobot/simulation/simulation_server.hpp>
 #include <gobot/scene/camera_3d.hpp>
+#include <gobot/scene/joint_3d.hpp>
+#include <gobot/scene/link_3d.hpp>
 #include <gobot/scene/mesh_instance_3d.hpp>
 #include <gobot/scene/node_3d.hpp>
+#include <gobot/scene/robot_3d.hpp>
 #include <gobot/scene/resources/array_mesh.hpp>
 #include <gobot/scene/resources/material.hpp>
 #include <gobot/scene/resources/packed_scene.hpp>
@@ -732,4 +736,237 @@ TEST(TestEditorInteractions, moving_open_script_syncs_python_panel_path_across_s
     tree->Finalize();
     gobot::Object::Delete(tree);
     std::filesystem::remove_all(project_dir);
+}
+
+TEST(TestEditorInteractions, p12_property_data_model_equal_to_source_authors_override_and_undoes) {
+    using namespace gobot;
+
+    auto* src_robot = Object::New<Node3D>();
+    src_robot->SetName("Robot");
+    auto* src_knee = Object::New<Joint3D>();
+    src_knee->SetName("Knee");
+    src_knee->SetDriveStiffness(100.0);
+    src_robot->AddChild(src_knee);
+    auto robot_prefab = MakeRef<PackedScene>();
+    ASSERT_TRUE(robot_prefab->Pack(src_robot));
+    Object::Delete(src_robot);
+
+    // 1. Headless PropertyDataModel (no Editor singleton): equal-to-source edit still creates override.
+    auto* headless_world = Object::New<Node3D>();
+    headless_world->SetName("HeadlessWorld");
+    Node* headless_robot = robot_prefab->Instantiate();
+    ASSERT_NE(headless_robot, nullptr);
+    headless_robot->SetName("Robot_A");
+    headless_robot->SetSceneInstance(robot_prefab);
+    headless_world->AddChild(headless_robot);
+    auto* headless_knee = Object::PointerCastTo<Joint3D>(headless_robot->GetNodeOrNull(NodePath("Knee")));
+    ASSERT_NE(headless_knee, nullptr);
+    ASSERT_FALSE(headless_robot->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+
+    {
+        Variant knee_var(headless_knee);
+        VariantCache cache(knee_var);
+        const Property stiffness_prop = headless_knee->GetType().get_property("drive_stiffness");
+        ASSERT_TRUE(stiffness_prop.is_valid());
+        PropertyDataModel model(cache, stiffness_prop);
+        ASSERT_TRUE(model.SetValue(Variant(100.0)));
+        EXPECT_TRUE(headless_robot->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+        EXPECT_DOUBLE_EQ(headless_knee->GetDriveStiffness(), 100.0);
+    }
+    Object::Delete(headless_world);
+
+    // 2. Editor-backed PropertyDataModel: equal-to-source edit creates an undoable command; repeated equal edit is no-op.
+    ProjectSettings settings;
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    ASSERT_NE(editor->GetEditedSceneRoot(), nullptr);
+    ASSERT_NE(editor->GetEngineContext(), nullptr);
+
+    Node* robot = robot_prefab->Instantiate();
+    ASSERT_NE(robot, nullptr);
+    robot->SetName("Robot_A");
+    robot->SetSceneInstance(robot_prefab);
+    editor->GetEditedSceneRoot()->AddChild(robot);
+    auto* context = editor->GetEngineContext();
+
+    auto* knee = Object::PointerCastTo<Joint3D>(robot->GetNodeOrNull(NodePath("Knee")));
+    ASSERT_NE(knee, nullptr);
+    ASSERT_FALSE(robot->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+
+    {
+        Variant knee_var(knee);
+        VariantCache cache(knee_var);
+        const Property stiffness_prop = knee->GetType().get_property("drive_stiffness");
+        ASSERT_TRUE(stiffness_prop.is_valid());
+        PropertyDataModel model(cache, stiffness_prop);
+
+        ASSERT_TRUE(model.SetValue(Variant(100.0)));
+        EXPECT_TRUE(robot->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+        const std::size_t version_after_author = context->GetSceneCommandVersion();
+
+        // Already overridden with 100.0 -> setting 100.0 again does not push a duplicate command.
+        ASSERT_TRUE(model.SetValue(Variant(100.0)));
+        EXPECT_EQ(context->GetSceneCommandVersion(), version_after_author);
+
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_FALSE(robot->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+
+        ASSERT_TRUE(context->RedoSceneCommand());
+        EXPECT_TRUE(robot->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+    }
+
+    // 3. PropertyDataModel blocks renaming inherited nodes and allows replacing a Rejected override with source value.
+    {
+        Variant knee_var(knee);
+        VariantCache cache(knee_var);
+        const Property name_prop = knee->GetType().get_property("name");
+        ASSERT_TRUE(name_prop.is_valid());
+        PropertyDataModel name_model(cache, name_prop);
+        EXPECT_FALSE(name_model.SetValue(Variant(std::string("RenamedKnee"))));
+        EXPECT_EQ(knee->GetName(), "Knee");
+    }
+
+    SceneState::NodeData rejected_data;
+    rejected_data.parent = -1;
+    rejected_data.name = "Robot_Rejected";
+    rejected_data.type = "Node3D";
+    rejected_data.instance = robot_prefab;
+    rejected_data.overrides.push_back({NodePath("Knee"), "drive_stiffness", Variant(-5.0)});
+    auto rejected_world = MakeRef<PackedScene>();
+    rejected_world->GetState()->AddNode(rejected_data);
+    Node* rejected_robot = rejected_world->Instantiate();
+    ASSERT_NE(rejected_robot, nullptr);
+    editor->GetEditedSceneRoot()->AddChild(rejected_robot);
+    auto* rejected_knee = Object::PointerCastTo<Joint3D>(rejected_robot->GetNodeOrNull(NodePath("Knee")));
+    ASSERT_NE(rejected_knee, nullptr);
+    ASSERT_DOUBLE_EQ(rejected_knee->GetDriveStiffness(), 100.0);
+
+    {
+        Variant knee_var(rejected_knee);
+        VariantCache cache(knee_var);
+        const Property stiffness_prop = rejected_knee->GetType().get_property("drive_stiffness");
+        ASSERT_TRUE(stiffness_prop.is_valid());
+        PropertyDataModel stiffness_model(cache, stiffness_prop);
+
+        // Live value is already 100.0, but override is Rejected (-5.0); setting 100.0 replaces it cleanly.
+        ASSERT_TRUE(stiffness_model.SetValue(Variant(100.0)));
+        PropertyOverride record;
+        ASSERT_TRUE(rejected_robot->TryGetPropertyOverrideRecord(NodePath("Knee"), "drive_stiffness", &record));
+        EXPECT_EQ(record.status, PropertyOverrideStatus::Applied);
+        EXPECT_DOUBLE_EQ(record.value.convert<double>(), 100.0);
+
+        ASSERT_TRUE(context->UndoSceneCommand());
+        ASSERT_TRUE(rejected_robot->TryGetPropertyOverrideRecord(NodePath("Knee"), "drive_stiffness", &record));
+        EXPECT_EQ(record.status, PropertyOverrideStatus::Rejected);
+        EXPECT_DOUBLE_EQ(record.value.convert<double>(), -5.0);
+        EXPECT_DOUBLE_EQ(rejected_knee->GetDriveStiffness(), 100.0);
+    }
+
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+}
+
+TEST(TestEditorInteractions, p12g_inspector_locks_joint_and_driven_child_transforms_in_motion_mode) {
+    using namespace gobot;
+
+    ProjectSettings settings;
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    ASSERT_NE(editor->GetEditedSceneRoot(), nullptr);
+    ASSERT_NE(editor->GetEngineContext(), nullptr);
+
+    auto* src_robot = Object::New<Robot3D>();
+    src_robot->SetName("Robot");
+    auto* src_slider = Object::New<Joint3D>();
+    src_slider->SetName("Slider");
+    src_slider->SetJointType(JointType::Prismatic);
+    src_slider->SetAxis(Vector3(1.0, 0.0, 0.0));
+    src_slider->SetLowerLimit(0.0);
+    src_slider->SetUpperLimit(10.0);
+    src_robot->AddChild(src_slider);
+    auto* src_link = Object::New<Link3D>();
+    src_link->SetName("Link");
+    src_slider->AddChild(src_link);
+
+    auto asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(asset->Pack(src_robot));
+    Object::Delete(src_robot);
+
+    auto* robot = Object::PointerCastTo<Robot3D>(asset->Instantiate());
+    ASSERT_NE(robot, nullptr);
+    robot->SetSceneInstance(asset);
+    editor->GetEditedSceneRoot()->AddChild(robot);
+
+    auto* slider = Object::PointerCastTo<Joint3D>(robot->GetNodeOrNull(NodePath("Slider")));
+    auto* link = Object::PointerCastTo<Link3D>(robot->GetNodeOrNull(NodePath("Slider/Link")));
+    ASSERT_NE(slider, nullptr);
+    ASSERT_NE(link, nullptr);
+
+    Variant robot_var(robot);
+    VariantCache robot_cache(robot_var);
+    PropertyDataModel robot_pos(robot_cache, robot->GetType().get_property("position"));
+    PropertyDataModel robot_mode(robot_cache, robot->GetType().get_property("mode"));
+
+    Variant slider_var(slider);
+    VariantCache slider_cache(slider_var);
+    PropertyDataModel slider_pos(slider_cache, slider->GetType().get_property("position"));
+    PropertyDataModel slider_q(slider_cache, slider->GetType().get_property("joint_position"));
+    PropertyDataModel slider_axis(slider_cache, slider->GetType().get_property("axis"));
+
+    Variant link_var(link);
+    VariantCache link_cache(link_var);
+    PropertyDataModel link_pos(link_cache, link->GetType().get_property("position"));
+    PropertyDataModel link_rot(link_cache, link->GetType().get_property("rotation_degrees"));
+    PropertyDataModel link_scale(link_cache, link->GetType().get_property("scale"));
+    PropertyDataModel link_mass(link_cache, link->GetType().get_property("mass"));
+
+    // Assembly mode: transforms are editable.
+    EXPECT_FALSE(slider_pos.IsPropertyReadOnly());
+    EXPECT_FALSE(link_pos.IsPropertyReadOnly());
+    EXPECT_FALSE(link_rot.IsPropertyReadOnly());
+    EXPECT_FALSE(link_scale.IsPropertyReadOnly());
+    ASSERT_TRUE(link_pos.SetValue(Variant(Vector3(1.0, 0.0, 0.0))));
+    EXPECT_TRUE(link->GetPosition().isApprox(Vector3(1.0, 0.0, 0.0), 1.0e-5));
+
+    // Motion mode: Joint3D and driven child assembly transforms become read-only and reject writes.
+    ASSERT_TRUE(robot_mode.SetValue(Variant(RobotMode::Motion)));
+    ASSERT_TRUE(slider_q.SetValue(Variant(2.0)));
+    ASSERT_TRUE(link->GetPosition().isApprox(Vector3(3.0, 0.0, 0.0), 1.0e-5));
+
+    EXPECT_TRUE(slider_pos.IsPropertyReadOnly());
+    EXPECT_TRUE(link_pos.IsPropertyReadOnly());
+    EXPECT_TRUE(link_rot.IsPropertyReadOnly());
+    EXPECT_TRUE(link_scale.IsPropertyReadOnly());
+    EXPECT_FALSE(robot_pos.IsPropertyReadOnly());
+    EXPECT_FALSE(slider_q.IsPropertyReadOnly());
+    EXPECT_FALSE(slider_axis.IsPropertyReadOnly());
+    EXPECT_FALSE(link_mass.IsPropertyReadOnly());
+
+    EXPECT_FALSE(slider_pos.SetValue(Variant(Vector3(4.0, 0.0, 0.0))));
+    EXPECT_FALSE(link_pos.SetValue(Variant(Vector3(9.0, 0.0, 0.0))));
+    EXPECT_FALSE(link_rot.SetValue(Variant(Vector3(0.0, 0.0, 30.0))));
+    EXPECT_FALSE(link_scale.SetValue(Variant(Vector3(2.0, 2.0, 2.0))));
+    EXPECT_TRUE(slider->GetPosition().isApprox(Vector3(0.0, 0.0, 0.0), 1.0e-5));
+    EXPECT_TRUE(link->GetPosition().isApprox(Vector3(3.0, 0.0, 0.0), 1.0e-5));
+
+    // Robot root position, joint axis, and link mass stay editable in Motion mode.
+    ASSERT_TRUE(robot_pos.SetValue(Variant(Vector3(2.0, 0.0, 0.0))));
+    ASSERT_TRUE(slider_axis.SetValue(Variant(Vector3(0.0, 1.0, 0.0))));
+    ASSERT_TRUE(link_mass.SetValue(Variant(5.0)));
+    EXPECT_TRUE(robot->GetPosition().isApprox(Vector3(2.0, 0.0, 0.0), 1.0e-5));
+    EXPECT_TRUE(link->GetPosition().isApprox(Vector3(1.0, 2.0, 0.0), 1.0e-5));
+    EXPECT_DOUBLE_EQ(link->GetMass(), 5.0);
+
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
 }

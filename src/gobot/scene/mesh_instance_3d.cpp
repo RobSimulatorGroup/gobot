@@ -7,10 +7,26 @@
 #include "gobot/scene/mesh_instance_3d.hpp"
 
 #include "gobot/core/registration.hpp"
+#include "gobot/core/string_utils.hpp"
+#include "gobot/log.hpp"
 #include "gobot/scene/resources/array_mesh.hpp"
 #include "gobot/scene/resources/primitive_mesh.hpp"
 
 namespace gobot {
+namespace {
+
+bool IsImportedMeshSourcePath(const std::string& path) {
+    const std::string extension = ToLower(GetFileExtension(path));
+    return extension == "stl" ||
+           extension == "dae" ||
+           extension == "obj" ||
+           extension == "fbx" ||
+           extension == "ply" ||
+           extension == "glb" ||
+           extension == "gltf";
+}
+
+} // namespace
 
 void MeshInstance3D::SetMesh(const Ref<Mesh>& mesh) {
     mesh_ = mesh;
@@ -83,6 +99,31 @@ bool MeshInstance3D::IsCastShadow() const {
     return cast_shadow_;
 }
 
+PropertySerializationAction MeshInstance3D::ResolveSerializedProperty(
+        const std::string& property_name,
+        Variant* out_value) const {
+    if (property_name == "mesh_material") {
+        if (!mesh_.IsValid() || mesh_->IsBuiltIn() || !IsImportedMeshSourcePath(mesh_->GetPath())) {
+            return PropertySerializationAction::Skip;
+        }
+
+        Ref<Material> mesh_material = GetMeshMaterial();
+        if (!mesh_material.IsValid()) {
+            return PropertySerializationAction::Skip;
+        }
+
+        LOG_TRACE("MeshInstance3D '{}' serializes imported mesh material from '{}' as mesh_material.",
+                  GetName(),
+                  mesh_->GetPath());
+        if (out_value != nullptr) {
+            *out_value = Variant(mesh_material);
+        }
+        return PropertySerializationAction::Override;
+    }
+
+    return Node3D::ResolveSerializedProperty(property_name, out_value);
+}
+
 }
 
 GOBOT_REGISTRATION {
@@ -91,7 +132,10 @@ GOBOT_REGISTRATION {
 
     Class_<MeshInstance3D>("MeshInstance3D")
             .constructor()(CtorAsRawPtr)
-            .property("mesh", &MeshInstance3D::GetMesh, &MeshInstance3D::SetMesh)
+            .property("mesh", &MeshInstance3D::GetMesh, &MeshInstance3D::SetMesh)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetRestorePriority(0)))
             .property("material", &MeshInstance3D::GetMaterial, &MeshInstance3D::SetMaterial)(
                     AddMetaPropertyInfo(
                             PropertyInfo()
@@ -100,7 +144,9 @@ GOBOT_REGISTRATION {
             .property("mesh_material", &MeshInstance3D::GetMeshMaterial, &MeshInstance3D::SetMeshMaterial)(
                     AddMetaPropertyInfo(
                             PropertyInfo()
-                                .SetUsageFlags(PropertyUsageFlags::Storage)))
+                                .SetUsageFlags(PropertyUsageFlags::Storage)
+                                .SetRestorePriority(10)
+                                .SetInstanceOverridable(false)))
             .property("surface_color", &MeshInstance3D::GetSurfaceColor, &MeshInstance3D::SetSurfaceColor)
             .property("visible_in_rgb", &MeshInstance3D::IsVisibleInRgb, &MeshInstance3D::SetVisibleInRgb)
             .property("cast_shadow", &MeshInstance3D::IsCastShadow, &MeshInstance3D::SetCastShadow);

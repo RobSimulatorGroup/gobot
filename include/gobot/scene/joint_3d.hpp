@@ -88,6 +88,19 @@ public:
 
     RealType GetJointPosition() const;
 
+    void SetMotionReferencePosition(RealType reference_position);
+
+    RealType GetMotionReferencePosition() const;
+
+    bool HasAuthoredMotionReference() const;
+
+    bool HasCapturedAssemblyPose() const;
+
+    void RestoreMotionReferenceState(
+            RealType reference_position,
+            bool has_authored,
+            bool assembly_pose_valid);
+
     void SetInitialPosition(RealType initial_position);
 
     RealType GetInitialPosition() const;
@@ -105,6 +118,8 @@ public:
     void SetMotionModeEnabled(bool enabled);
 
     bool IsMotionModeEnabled() const;
+
+    bool IsMotionEditLocked() const;
 
     void SetDriveMode(JointDriveMode drive_mode);
 
@@ -164,12 +179,64 @@ public:
 
     bool HasDrive() const;
 
+    PropertySerializationAction ResolveSerializedProperty(
+            const std::string& property_name,
+            Variant* out_value) const override;
+
+    PropertySerializationAction ResolveChildSerializedProperty(
+            const Node* child,
+            const std::string& property_name,
+            Variant* out_value) const override;
+
+    bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value = nullptr) const override;
+
+    bool CanEditProperty(
+            const std::string& property_name,
+            std::string* out_reason = nullptr) const override;
+
+    bool CanEditChildProperty(
+            const Node* child,
+            const std::string& property_name,
+            std::string* out_reason = nullptr) const override;
+
+    bool CanEditChildren(
+            const Node* child = nullptr,
+            std::string* out_reason = nullptr) const override;
+
+    [[nodiscard]] std::unique_ptr<NodePropertyUndoState> CapturePropertyUndoState(
+            const std::string& property_name) const override;
+
+    void RestorePropertyUndoState(
+            const std::string& property_name,
+            const NodePropertyUndoState& state) override;
+
+    void OnSceneInstantiated() override;
+
+protected:
+    void NotificationCallBack(NotificationType notification);
+
+    void AddChildNotify(Node* child) override;
+
+    void RemoveChildNotify(Node* child) override;
+
 private:
+    struct ChildAssemblyTransform {
+        ObjectID child_id;
+        Affine3 transform{Affine3::Identity()};
+    };
+
     RealType ClampJointPosition(RealType joint_position) const;
 
     Affine3 GetJointMotionTransform(RealType joint_position) const;
 
+    Affine3 GetCurrentMotionDelta() const;
+
     void ApplyJointMotion();
+
+    void SyncMotionModeFromAncestorRobot();
 
     JointType joint_type_{JointType::Fixed};
     std::string parent_link_;
@@ -191,8 +258,10 @@ private:
     RealType joint_position_{0.0};
     RealType initial_position_{0.0};
     RealType motion_reference_position_{0.0};
-    Affine3 assembly_transform_{Affine3::Identity()};
-    std::vector<std::pair<Node3D*, Affine3>> child_assembly_transforms_;
+    bool has_authored_motion_reference_{false};
+    // A Joint3D only captures and writes its direct children's local transforms (never its own),
+    // so adjacent Joint3D chains (e.g. multi-joint MJCF bodies) never overwrite each other.
+    std::vector<ChildAssemblyTransform> child_assembly_transforms_;
     bool assembly_pose_valid_{false};
     bool motion_mode_enabled_{false};
     JointDriveMode drive_mode_{JointDriveMode::Passive};

@@ -168,27 +168,17 @@ void Node3D::SetEulerOrder(EulerOrder order) {
         return;
     }
 
-    bool transform_changed = false;
     if (dirty_ & DIRTY_EULER_AND_SCALE) {
+        euler_order_ = order;
         UpdateEulerAndScale();
-    } else if (dirty_ & DIRTY_LOCAL_TRANSFORM) {
-        // Query a new euler with order and leave local transform dirty
-        Affine3 m;
-        m.SetEulerAngle(euler_, euler_order_);
-        euler_ = m.GetEulerAngle(order);
-        transform_changed = true;
     } else {
-        dirty_ |= DIRTY_LOCAL_TRANSFORM;
-        transform_changed = true;
-    }
-
-    euler_order_ = order;
-
-    if (transform_changed) {
-        PropagateTransformChanged(this);
-        if (notify_local_transform_) {
-            Notification(NotificationType::LocalTransformChanged);
-        }
+        // Re-express the cached pure rotation in the new Euler order without changing
+        // local_transform_ or signed scale_. If DIRTY_LOCAL_TRANSFORM is set, keep it set
+        // so local_transform_ will still be rebuilt from the converted Euler angles and scale_.
+        Affine3 rotation_transform = Affine3::Identity();
+        rotation_transform.SetEulerAngle(euler_, euler_order_);
+        euler_order_ = order;
+        euler_ = rotation_transform.GetEulerAngle(euler_order_);
     }
 
     // todo: notify property list changed
@@ -261,10 +251,12 @@ void Node3D::SetQuaternion(const Quaternion &quaternion) {
         dirty_ &= ~DIRTY_EULER_AND_SCALE;
     }
 
-    local_transform_.linear() = Affine3(quaternion).scale(scale_).linear();
+    Affine3 rotation_transform = Affine3::Identity();
+    rotation_transform.SetQuaternion(quaternion);
+    local_transform_.linear() = rotation_transform.linear() * Eigen::Scaling(scale_.x(), scale_.y(), scale_.z());
     // Rotate/scale should not be marked dirty because that would cause precision loss issues with the scale.
-    // Instead, reconstruct rotation now.
-    euler_ = local_transform_.GetEulerAngle(euler_order_);
+    // Instead, extract Euler angles directly from the pure rotation so they stay paired with signed scale_.
+    euler_ = rotation_transform.GetEulerAngle(euler_order_);
 
     dirty_ = DIRTY_NONE;
 
@@ -275,11 +267,13 @@ void Node3D::SetQuaternion(const Quaternion &quaternion) {
 }
 
 Quaternion Node3D::GetQuaternion() const {
-    if (dirty_ & DIRTY_LOCAL_TRANSFORM) {
-        UpdateLocalTransform();
+    if (dirty_ & DIRTY_EULER_AND_SCALE) {
+        UpdateEulerAndScale();
     }
 
-    return local_transform_.GetQuaternion();
+    Affine3 rotation_transform = Affine3::Identity();
+    rotation_transform.SetEulerAngle(euler_, euler_order_);
+    return rotation_transform.GetQuaternion();
 }
 
 void Node3D::SetTransform(const Affine3 &transform) {
@@ -540,9 +534,12 @@ GOBOT_REGISTRATION {
 
     Class_<Node3D>("Node3D")
             .constructor()(CtorAsRawPtr)
-            .property("position", &Node3D::GetPosition, &Node3D::SetPosition)
-            .property("rotation_degrees", &Node3D::GetEulerDegree, &Node3D::SetEulerDegree)
-            .property("scale", &Node3D::GetScale, &Node3D::SetScale)
+            .property("position", &Node3D::GetPosition, &Node3D::SetPosition)(
+                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(0)))
+            .property("rotation_degrees", &Node3D::GetEulerDegree, &Node3D::SetEulerDegree)(
+                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(0)))
+            .property("scale", &Node3D::GetScale, &Node3D::SetScale)(
+                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(0)))
             .property("visible", &Node3D::IsVisible, &Node3D::SetVisible);
 
 };

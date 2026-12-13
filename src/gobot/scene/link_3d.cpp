@@ -6,6 +6,8 @@
 
 #include "gobot/scene/link_3d.hpp"
 
+#include <cmath>
+
 #include "gobot/core/registration.hpp"
 #include "gobot/log.hpp"
 
@@ -77,6 +79,54 @@ void Link3D::SetRole(LinkRole role) {
 
 LinkRole Link3D::GetRole() const {
     return role_;
+}
+
+bool Link3D::ValidatePropertyValue(
+        const std::string& property_name,
+        const Variant& value,
+        Variant* out_accepted_value) const {
+    if (!value.is_valid()) {
+        return false;
+    }
+
+    if (property_name == "mass") {
+        bool ok = false;
+        const RealType mass = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(mass) || mass < 0.0) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(mass);
+        }
+        return true;
+    }
+
+    if (property_name == "inertia_diagonal") {
+        bool ok = false;
+        const Vector3 diag = value.convert<Vector3>(&ok);
+        if (!ok || !diag.allFinite() || (diag.array() < 0.0).any()) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(diag);
+        }
+        return true;
+    }
+
+    if (property_name == "inertia_orientation") {
+        bool ok = false;
+        const Quaternion quat = value.convert<Quaternion>(&ok);
+        if (!ok || !quat.coeffs().allFinite()) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(
+                    quat.norm() <= CMP_EPSILON ? Quaternion::Identity() : quat.normalized());
+        }
+        return true;
+    }
+
+    return Node3D::ValidatePropertyValue(property_name, value, out_accepted_value);
 }
 
 } // namespace gobot

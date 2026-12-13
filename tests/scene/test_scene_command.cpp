@@ -6,11 +6,18 @@
 
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/io/python_script.hpp"
+#include "gobot/core/io/resource_format_scene.hpp"
 #include "gobot/core/io/resource_loader.hpp"
+#include "gobot/core/io/resource_saver.hpp"
 #include "gobot/core/object.hpp"
+#include "gobot/rendering/render_server.hpp"
 #include "gobot/scene/joint_3d.hpp"
+#include "gobot/scene/link_3d.hpp"
+#include "gobot/scene/mesh_instance_3d.hpp"
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/robot_3d.hpp"
+#include "gobot/scene/resources/material.hpp"
 #include "gobot/scene/scene_command.hpp"
 
 namespace {
@@ -613,4 +620,1879 @@ TEST_F(TestSceneCommand, detached_add_command_nodes_cleanup_on_truncation_and_ca
     root->AddChild(detached);
     EXPECT_EQ(detached->GetParent(), root);
     detached = nullptr;
+}
+
+TEST_F(TestSceneCommand, p12_override_commands_undo_redo_merge_and_revert_fidelity) {
+    using namespace gobot;
+
+    // Build nested prefabs: Hand -> finger_joint; Robot -> arm -> Hand (inner override 50) + knee (100, limits 0..10, pos 4).
+    auto* hand_src = Object::New<Node3D>();
+    hand_src->SetName("Gripper");
+    auto* finger_src = Object::New<Joint3D>();
+    finger_src->SetName("finger_joint");
+    finger_src->SetDriveStiffness(30.0);
+    hand_src->AddChild(finger_src);
+    auto hand_prefab = MakeRef<PackedScene>();
+    ASSERT_TRUE(hand_prefab->Pack(hand_src));
+    Object::Delete(hand_src);
+
+    auto* robot_src = Object::New<Node3D>();
+    robot_src->SetName("Robot");
+    auto* knee_src = Object::New<Joint3D>();
+    knee_src->SetName("Knee");
+    knee_src->SetJointType(JointType::Revolute);
+    knee_src->SetLowerLimit(0.0);
+    knee_src->SetUpperLimit(10.0);
+    knee_src->SetJointPosition(4.0);
+    knee_src->SetDriveStiffness(100.0);
+    robot_src->AddChild(knee_src);
+    auto* arm_src = Object::New<Node3D>();
+    arm_src->SetName("arm");
+    robot_src->AddChild(arm_src);
+    Node* hand_in_robot = hand_prefab->Instantiate();
+    ASSERT_NE(hand_in_robot, nullptr);
+    hand_in_robot->SetName("Hand");
+    hand_in_robot->SetSceneInstance(hand_prefab);
+    arm_src->AddChild(hand_in_robot);
+    ASSERT_TRUE(hand_in_robot->SetPropertyOverride(NodePath("finger_joint"), "drive_stiffness", 50.0));
+    auto robot_prefab = MakeRef<PackedScene>();
+    ASSERT_TRUE(robot_prefab->Pack(robot_src));
+    Object::Delete(robot_src);
+
+    root = Object::New<Node3D>();
+    root->SetName("World");
+    Node* robot_a = robot_prefab->Instantiate();
+    ASSERT_NE(robot_a, nullptr);
+    robot_a->SetName("Robot_A");
+    robot_a->SetSceneInstance(robot_prefab);
+    root->AddChild(robot_a);
+
+    auto* knee = Object::PointerCastTo<Joint3D>(robot_a->GetNodeOrNull(NodePath("Knee")));
+    auto* finger = Object::PointerCastTo<Joint3D>(robot_a->GetNodeOrNull(NodePath("arm/Hand/finger_joint")));
+    ASSERT_NE(knee, nullptr);
+    ASSERT_NE(finger, nullptr);
+
+    SceneCommandStack stack;
+
+    // 1. SetObjectPropertyCommand creates override, Undo clears override & restores source, Redo restores override.
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+            knee->GetInstanceId(), "drive_stiffness", Variant(80.0))));
+    EXPECT_TRUE(robot_a->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(knee->GetDriveStiffness(), 80.0);
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_FALSE(robot_a->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(knee->GetDriveStiffness(), 100.0);
+
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_TRUE(robot_a->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(knee->GetDriveStiffness(), 80.0);
+
+    // 2. Modifying an existing override (distinct command after MarkClean to avoid merge) restores previous override on Undo.
+    stack.MarkClean();
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+            knee->GetInstanceId(), "drive_stiffness", Variant(60.0))));
+    EXPECT_TRUE(robot_a->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(knee->GetDriveStiffness(), 60.0);
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_TRUE(robot_a->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(knee->GetDriveStiffness(), 80.0);
+
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_TRUE(robot_a->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(knee->GetDriveStiffness(), 60.0);
+
+    // 3. ClearPropertyOverrideCommand (Revert) restores source and Undo re-applies override.
+    ASSERT_TRUE(stack.Execute(std::make_unique<ClearPropertyOverrideCommand>(
+            robot_a->GetInstanceId(), NodePath("Knee"), "drive_stiffness")));
+    EXPECT_FALSE(robot_a->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(knee->GetDriveStiffness(), 100.0);
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_TRUE(robot_a->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(knee->GetDriveStiffness(), 60.0);
+
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_FALSE(robot_a->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(knee->GetDriveStiffness(), 100.0);
+
+    // 4. Equal-to-source edit (100.0 -> 100.0) explicitly creates override and Undo clears it.
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+            knee->GetInstanceId(), "drive_stiffness", Variant(100.0))));
+    EXPECT_TRUE(robot_a->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(knee->GetDriveStiffness(), 100.0);
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_FALSE(robot_a->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_TRUE(robot_a->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+    ASSERT_TRUE(stack.Undo());
+
+    // 5. MergeWith across repeated edits from un-overridden state clears override on single Undo.
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            knee->GetInstanceId(), "drive_damping", Variant(6.0))));
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            knee->GetInstanceId(), "drive_damping", Variant(9.0))));
+    EXPECT_TRUE(robot_a->HasPropertyOverride(NodePath("Knee"), "drive_damping"));
+    EXPECT_DOUBLE_EQ(knee->GetDriveDamping(), 9.0);
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_FALSE(robot_a->HasPropertyOverride(NodePath("Knee"), "drive_damping"));
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_TRUE(robot_a->HasPropertyOverride(NodePath("Knee"), "drive_damping"));
+    EXPECT_DOUBLE_EQ(knee->GetDriveDamping(), 9.0);
+
+    // 6. Coupled property command (upper_limit 10 -> 1 clamps joint_position 4 -> 1; Undo restores both).
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            knee->GetInstanceId(), "upper_limit", Variant(1.0))));
+    EXPECT_DOUBLE_EQ(knee->GetUpperLimit(), 1.0);
+    EXPECT_DOUBLE_EQ(knee->GetJointPosition(), 1.0);
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_FALSE(robot_a->HasPropertyOverride(NodePath("Knee"), "upper_limit"));
+    EXPECT_DOUBLE_EQ(knee->GetUpperLimit(), 10.0);
+    EXPECT_DOUBLE_EQ(knee->GetJointPosition(), 4.0);
+
+    // 7. Nested scene instance edit via SetNodePropertyCommand routes to outermost Robot_A and undoes to 50.0.
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            finger->GetInstanceId(), "drive_stiffness", Variant(85.0))));
+    EXPECT_TRUE(robot_a->HasPropertyOverride(NodePath("arm/Hand/finger_joint"), "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(finger->GetDriveStiffness(), 85.0);
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_FALSE(robot_a->HasPropertyOverride(NodePath("arm/Hand/finger_joint"), "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(finger->GetDriveStiffness(), 50.0);
+
+    // 8. Rejected value fails cleanly without mutating override state or undo stack.
+    const std::size_t version_before_reject = stack.GetVersion();
+    LOG_OFF;
+    EXPECT_FALSE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+            knee->GetInstanceId(), "drive_stiffness", Variant(-5.0))));
+    LOG_ON;
+    EXPECT_EQ(stack.GetVersion(), version_before_reject);
+    EXPECT_FALSE(robot_a->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(knee->GetDriveStiffness(), 100.0);
+
+    // 9. ClearPropertyOverrideCommand works on dangling overrides and Undo restores the dangling record.
+    auto dangling_state = MakeRef<SceneState>();
+    SceneState::NodeData inst_data;
+    inst_data.type = "Node3D";
+    inst_data.name = "DanglingRobot";
+    inst_data.parent = -1;
+    inst_data.instance = robot_prefab;
+    inst_data.overrides.push_back({NodePath("deleted/old_joint"), "drive_stiffness", Variant(), Json(77.0)});
+    dangling_state->AddNode(inst_data);
+    auto dangling_world = MakeRef<PackedScene>();
+    dangling_world->SetState(dangling_state);
+    Node* dangling_inst = dangling_world->Instantiate();
+    ASSERT_NE(dangling_inst, nullptr);
+    root->AddChild(dangling_inst);
+    ASSERT_TRUE(dangling_inst->HasPropertyOverride(NodePath("deleted/old_joint"), "drive_stiffness"));
+
+    ASSERT_TRUE(stack.Execute(std::make_unique<ClearPropertyOverrideCommand>(
+            dangling_inst->GetInstanceId(), NodePath("deleted/old_joint"), "drive_stiffness")));
+    EXPECT_FALSE(dangling_inst->HasPropertyOverride(NodePath("deleted/old_joint"), "drive_stiffness"));
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_TRUE(dangling_inst->HasPropertyOverride(NodePath("deleted/old_joint"), "drive_stiffness"));
+    ASSERT_EQ(dangling_inst->GetPropertyOverrides().size(), 1u);
+    ASSERT_TRUE(dangling_inst->GetPropertyOverrides()[0].raw_json.has_value());
+    EXPECT_DOUBLE_EQ(dangling_inst->GetPropertyOverrides()[0].raw_json->get<double>(), 77.0);
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_FALSE(dangling_inst->HasPropertyOverride(NodePath("deleted/old_joint"), "drive_stiffness"));
+}
+
+TEST_F(TestSceneCommand, p12_transform_command_authors_minimal_overrides_and_undoes_cleanly) {
+    using namespace gobot;
+
+    auto* src = Object::New<Node3D>();
+    src->SetName("Robot");
+    src->SetPosition(Vector3(1.0, 0.0, 0.0));
+    auto prefab = MakeRef<PackedScene>();
+    ASSERT_TRUE(prefab->Pack(src));
+    Object::Delete(src);
+
+    root = Object::New<Node3D>();
+    root->SetName("World");
+    auto* robot = Object::PointerCastTo<Node3D>(prefab->Instantiate());
+    ASSERT_NE(robot, nullptr);
+    robot->SetName("Robot_A");
+    robot->SetSceneInstance(prefab);
+    root->AddChild(robot);
+
+    SceneCommandStack stack;
+    Affine3 moved = Affine3::Identity();
+    moved.translation() = Vector3(5.0, 2.0, -1.0);
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNode3DTransformCommand>(
+            robot->GetInstanceId(), moved, false)));
+
+    EXPECT_TRUE(robot->GetPosition().isApprox(Vector3(5.0, 2.0, -1.0), 1e-4));
+    EXPECT_TRUE(robot->HasPropertyOverride(NodePath("."), "position"));
+    EXPECT_FALSE(robot->HasPropertyOverride(NodePath("."), "rotation_degrees"));
+    EXPECT_FALSE(robot->HasPropertyOverride(NodePath("."), "scale"));
+
+    // Packed scene preserves the gizmo move while leaving rotation/scale inherited.
+    auto world = MakeRef<PackedScene>();
+    ASSERT_TRUE(world->Pack(root));
+    Node* restored = world->Instantiate();
+    ASSERT_NE(restored, nullptr);
+    auto* restored_robot = Object::PointerCastTo<Node3D>(restored->GetNodeOrNull(NodePath("Robot_A")));
+    ASSERT_NE(restored_robot, nullptr);
+    EXPECT_TRUE(restored_robot->GetPosition().isApprox(Vector3(5.0, 2.0, -1.0), 1e-4));
+    Object::Delete(restored);
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_FALSE(robot->HasPropertyOverride(NodePath("."), "position"));
+    EXPECT_TRUE(robot->GetPosition().isApprox(Vector3(1.0, 0.0, 0.0), 1e-4));
+
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_TRUE(robot->HasPropertyOverride(NodePath("."), "position"));
+    EXPECT_TRUE(robot->GetPosition().isApprox(Vector3(5.0, 2.0, -1.0), 1e-4));
+}
+
+TEST_F(TestSceneCommand, p12_rename_resource_file_preserves_instance_overrides_and_rewrites_override_refs) {
+    using namespace gobot;
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_p12_rename_override_refs";
+    std::filesystem::remove_all(project_dir);
+    std::filesystem::create_directories(project_dir / "robots");
+    std::filesystem::create_directories(project_dir / "mats");
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    RenderServer render_server;
+    ResourceSaver saver;
+    ResourceLoader loader;
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    ResourceSaver::AddResourceFormatSaver(scene_saver);
+    ResourceLoader::AddResourceFormatLoader(scene_loader);
+    struct ResourceCleanup {
+        Ref<ResourceFormatSaverScene> saver;
+        Ref<ResourceFormatLoaderScene> loader;
+        std::filesystem::path dir;
+        ~ResourceCleanup() {
+            ResourceSaver::RemoveResourceFormatSaver(saver);
+            ResourceLoader::RemoveResourceFormatLoader(loader);
+            std::filesystem::remove_all(dir);
+        }
+    } cleanup{scene_saver, scene_loader, project_dir};
+
+    auto red_mat = MakeRef<PBRMaterial3D>();
+    red_mat->SetRoughness(0.18f);
+    red_mat->SetPath("res://red.jres", true);
+    ASSERT_TRUE(ResourceSaver::Save(red_mat, "res://red.jres"));
+
+    auto* robot_src = Object::New<Node3D>();
+    robot_src->SetName("Robot");
+    auto* knee_src = Object::New<Joint3D>();
+    knee_src->SetName("Knee");
+    knee_src->SetDriveStiffness(100.0);
+    robot_src->AddChild(knee_src);
+    auto* vis_src = Object::New<MeshInstance3D>();
+    vis_src->SetName("Visual");
+    robot_src->AddChild(vis_src);
+    auto robot_scene = MakeRef<PackedScene>();
+    ASSERT_TRUE(robot_scene->Pack(robot_src));
+    Object::Delete(robot_src);
+    robot_scene->SetPath("res://robot.jscn", true);
+    ASSERT_TRUE(ResourceSaver::Save(robot_scene, "res://robot.jscn"));
+
+    root = Object::New<Node3D>();
+    root->SetName("World");
+    Node* robot_a = robot_scene->Instantiate();
+    ASSERT_NE(robot_a, nullptr);
+    robot_a->SetName("Robot_A");
+    robot_a->SetSceneInstance(robot_scene);
+    root->AddChild(robot_a);
+    ASSERT_TRUE(robot_a->SetPropertyOverride(NodePath("Knee"), "drive_stiffness", 80.0));
+    ASSERT_TRUE(robot_a->SetPropertyOverride(NodePath("Visual"), "material", Variant(Ref<Material>(red_mat))));
+
+    auto world_scene = MakeRef<PackedScene>();
+    ASSERT_TRUE(world_scene->Pack(root));
+    ASSERT_TRUE(ResourceSaver::Save(world_scene, "res://world.jscn"));
+
+    SceneCommandStack stack;
+    // 1. Moving robot.jscn -> robots/robot.jscn must preserve open-scene overrides on Robot_A.
+    ASSERT_TRUE(stack.Execute(std::make_unique<RenameResourceFileCommand>(
+            "res://robot.jscn", "res://robots/robot.jscn", root->GetInstanceId())));
+    ASSERT_TRUE(robot_a->GetSceneInstance().IsValid());
+    EXPECT_EQ(robot_a->GetSceneInstance()->GetPath(), "res://robots/robot.jscn");
+    EXPECT_TRUE(robot_a->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+    EXPECT_TRUE(robot_a->HasPropertyOverride(NodePath("Visual"), "material"));
+
+    // 2. Moving red.jres -> mats/crimson.jres updates both open-scene override ref and world.jscn on disk.
+    ASSERT_TRUE(stack.Execute(std::make_unique<RenameResourceFileCommand>(
+            "res://red.jres", "res://mats/crimson.jres", root->GetInstanceId())));
+    Variant mat_override;
+    ASSERT_TRUE(robot_a->TryGetPropertyOverride(NodePath("Visual"), "material", &mat_override));
+    auto updated_mat = mat_override.convert<Ref<Resource>>();
+    ASSERT_TRUE(updated_mat.IsValid());
+    EXPECT_EQ(updated_mat->GetPath(), "res://mats/crimson.jres");
+
+    // Cold reload world.jscn from disk after both moves succeeds cleanly!
+    auto reloaded_world = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load("res://world.jscn", "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(reloaded_world.IsValid());
+    Node* cold_world = reloaded_world->Instantiate();
+    ASSERT_NE(cold_world, nullptr);
+    EXPECT_DOUBLE_EQ(cold_world->GetNodeOrNull(NodePath("Robot_A/Knee"))->Get("drive_stiffness").convert<double>(), 80.0);
+    auto* cold_vis = Object::PointerCastTo<MeshInstance3D>(cold_world->GetNodeOrNull(NodePath("Robot_A/Visual")));
+    ASSERT_NE(cold_vis, nullptr);
+    auto cold_mat = dynamic_pointer_cast<PBRMaterial3D>(cold_vis->GetMaterial());
+    ASSERT_TRUE(cold_mat.IsValid());
+    EXPECT_FLOAT_EQ(cold_mat->GetRoughness(), 0.18f);
+    Object::Delete(cold_world);
+
+    // Undo restores original file paths cleanly.
+    ASSERT_TRUE(stack.Undo());
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_TRUE(std::filesystem::exists(project_dir / "robot.jscn"));
+    EXPECT_TRUE(std::filesystem::exists(project_dir / "red.jres"));
+    EXPECT_TRUE(robot_a->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+}
+
+TEST_F(TestSceneCommand, p12e_inner_instance_structural_commands_are_blocked_while_root_is_allowed) {
+    using namespace gobot;
+
+    auto* hand_src = Object::New<Node3D>();
+    hand_src->SetName("Hand");
+    auto* finger_src = Object::New<Joint3D>();
+    finger_src->SetName("Finger");
+    finger_src->SetDriveStiffness(40.0);
+    hand_src->AddChild(finger_src);
+    auto hand_prefab = MakeRef<PackedScene>();
+    ASSERT_TRUE(hand_prefab->Pack(hand_src));
+    Object::Delete(hand_src);
+
+    auto* robot_src = Object::New<Node3D>();
+    robot_src->SetName("Robot");
+    auto* left_src = Object::New<Joint3D>();
+    left_src->SetName("Left");
+    left_src->SetDriveStiffness(100.0);
+    robot_src->AddChild(left_src);
+    auto* right_src = Object::New<Joint3D>();
+    right_src->SetName("Right");
+    right_src->SetDriveStiffness(200.0);
+    robot_src->AddChild(right_src);
+    Node* hand_in_robot = hand_prefab->Instantiate();
+    ASSERT_NE(hand_in_robot, nullptr);
+    hand_in_robot->SetSceneInstance(hand_prefab);
+    robot_src->AddChild(hand_in_robot);
+    auto robot_prefab = MakeRef<PackedScene>();
+    ASSERT_TRUE(robot_prefab->Pack(robot_src));
+    Object::Delete(robot_src);
+
+    root = Object::New<Node3D>();
+    root->SetName("World");
+    auto* group = Object::New<Node3D>();
+    group->SetName("Group");
+    root->AddChild(group);
+    auto* external_node = Object::New<Node3D>();
+    external_node->SetName("External");
+    root->AddChild(external_node);
+
+    Node* robot_a = robot_prefab->Instantiate();
+    ASSERT_NE(robot_a, nullptr);
+    robot_a->SetName("Robot_A");
+    robot_a->SetSceneInstance(robot_prefab);
+    root->AddChild(robot_a);
+
+    auto* left = Object::PointerCastTo<Joint3D>(robot_a->GetNodeOrNull(NodePath("Left")));
+    auto* right = Object::PointerCastTo<Joint3D>(robot_a->GetNodeOrNull(NodePath("Right")));
+    Node* hand = robot_a->GetNodeOrNull(NodePath("Hand"));
+    auto* finger = Object::PointerCastTo<Joint3D>(robot_a->GetNodeOrNull(NodePath("Hand/Finger")));
+    ASSERT_NE(left, nullptr);
+    ASSERT_NE(right, nullptr);
+    ASSERT_NE(hand, nullptr);
+    ASSERT_NE(finger, nullptr);
+
+    SceneCommandStack stack;
+
+    // 1. Renaming inherited internal nodes (direct child or nested inner instance root) is rejected.
+    EXPECT_FALSE(stack.Execute(std::make_unique<RenameNodeCommand>(left->GetInstanceId(), "Temp")));
+    EXPECT_FALSE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(left->GetInstanceId(), "name", Variant(std::string("Temp")))));
+    EXPECT_FALSE(stack.Execute(std::make_unique<SetNodePropertyCommand>(left->GetInstanceId(), "name", Variant(std::string("Temp")))));
+    EXPECT_FALSE(stack.Execute(std::make_unique<RenameNodeCommand>(hand->GetInstanceId(), "HandRenamed")));
+    EXPECT_FALSE(stack.Execute(std::make_unique<RenameNodeCommand>(finger->GetInstanceId(), "FingerRenamed")));
+    EXPECT_EQ(left->GetName(), "Left");
+    EXPECT_EQ(right->GetName(), "Right");
+    EXPECT_EQ(hand->GetName(), "Hand");
+    EXPECT_EQ(finger->GetName(), "Finger");
+
+    // 2. Removing inherited nodes inside a scene instance is rejected.
+    EXPECT_FALSE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(robot_a->GetInstanceId(), left->GetInstanceId(), false)));
+    EXPECT_FALSE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(robot_a->GetInstanceId(), left->GetInstanceId(), true)));
+    EXPECT_FALSE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(hand->GetInstanceId(), finger->GetInstanceId(), false)));
+    EXPECT_EQ(left->GetParent(), robot_a);
+    EXPECT_EQ(finger->GetParent(), hand);
+
+    // 3. Reparenting inherited nodes out of an instance OR external nodes into an instance is rejected.
+    EXPECT_FALSE(stack.Execute(std::make_unique<ReparentNodeCommand>(left->GetInstanceId(), root->GetInstanceId())));
+    EXPECT_FALSE(stack.Execute(std::make_unique<ReparentNodeCommand>(finger->GetInstanceId(), group->GetInstanceId())));
+    EXPECT_FALSE(stack.Execute(std::make_unique<ReparentNodeCommand>(external_node->GetInstanceId(), robot_a->GetInstanceId())));
+    EXPECT_FALSE(stack.Execute(std::make_unique<ReparentNodeCommand>(external_node->GetInstanceId(), left->GetInstanceId())));
+    EXPECT_EQ(left->GetParent(), robot_a);
+    EXPECT_EQ(external_node->GetParent(), root);
+
+    // 4. Adding new nodes or packed scenes under a scene instance root or descendant is rejected.
+    auto* detached = Object::New<Node3D>();
+    detached->SetName("Detached");
+    EXPECT_FALSE(stack.Execute(std::make_unique<AddChildNodeCommand>(robot_a->GetInstanceId(), detached->GetInstanceId(), false)));
+    EXPECT_FALSE(stack.Execute(std::make_unique<AddChildNodeCommand>(left->GetInstanceId(), detached->GetInstanceId(), false)));
+    EXPECT_EQ(detached->GetParent(), nullptr);
+    Object::Delete(detached);
+
+    const std::size_t children_before = robot_a->GetChildCount();
+    EXPECT_FALSE(stack.Execute(std::make_unique<AddPackedSceneChildCommand>(robot_a->GetInstanceId(), hand_prefab, true, true)));
+    EXPECT_FALSE(stack.Execute(std::make_unique<AddPackedSceneChildCommand>(left->GetInstanceId(), hand_prefab, true, true)));
+    EXPECT_EQ(robot_a->GetChildCount(), children_before);
+
+    // Property override on Left still binds cleanly to Left and never misbinds to Right.
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(left->GetInstanceId(), "drive_stiffness", Variant(55.0))));
+    auto packed_world = MakeRef<PackedScene>();
+    ASSERT_TRUE(packed_world->Pack(root));
+    Node* fresh = packed_world->Instantiate();
+    ASSERT_NE(fresh, nullptr);
+    EXPECT_DOUBLE_EQ(fresh->GetNodeOrNull(NodePath("Robot_A/Left"))->Get("drive_stiffness").convert<double>(), 55.0);
+    EXPECT_DOUBLE_EQ(fresh->GetNodeOrNull(NodePath("Robot_A/Right"))->Get("drive_stiffness").convert<double>(), 200.0);
+    Object::Delete(fresh);
+
+    // 5. Outermost scene instance root itself CAN still be renamed, reparented to an ordinary node, and removed.
+    ASSERT_TRUE(stack.Execute(std::make_unique<RenameNodeCommand>(robot_a->GetInstanceId(), "Robot_Renamed")));
+    EXPECT_EQ(robot_a->GetName(), "Robot_Renamed");
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(robot_a->GetInstanceId(), "name", Variant(std::string("Robot_PropName")))));
+    EXPECT_EQ(robot_a->GetName(), "Robot_PropName");
+    ASSERT_TRUE(stack.Execute(std::make_unique<ReparentNodeCommand>(robot_a->GetInstanceId(), group->GetInstanceId())));
+    EXPECT_EQ(robot_a->GetParent(), group);
+    ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(group->GetInstanceId(), robot_a->GetInstanceId(), false)));
+    EXPECT_EQ(robot_a->GetParent(), nullptr);
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(robot_a->GetParent(), group);
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(robot_a->GetParent(), root);
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(robot_a->GetName(), "Robot_Renamed");
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(robot_a->GetName(), "Robot_A");
+}
+
+TEST_F(TestSceneCommand, p12e_undo_preserves_unclamped_authored_override_value) {
+    using namespace gobot;
+
+    auto* src = Object::New<Joint3D>();
+    src->SetName("Knee");
+    src->SetJointType(JointType::Revolute);
+    src->SetLowerLimit(0.0);
+    src->SetUpperLimit(10.0);
+    src->SetJointPosition(4.0);
+    src->SetDriveStiffness(100.0);
+    auto asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(asset->Pack(src));
+    Object::Delete(src);
+
+    auto* joint = Object::PointerCastTo<Joint3D>(asset->Instantiate());
+    ASSERT_NE(joint, nullptr);
+    root = joint;
+    joint->SetSceneInstance(asset);
+
+    const NodePath self_path(".");
+    ASSERT_TRUE(joint->SetPropertyOverride(self_path, "joint_position", 7.0));
+    ASSERT_TRUE(joint->SetPropertyOverride(self_path, "upper_limit", 1.0));
+    ASSERT_DOUBLE_EQ(joint->GetJointPosition(), 1.0);
+
+    Variant stored;
+    ASSERT_TRUE(joint->TryGetPropertyOverride(self_path, "joint_position", &stored));
+    ASSERT_DOUBLE_EQ(stored.convert<double>(), 7.0);
+
+    // 1. Undoing ClearPropertyOverrideCommand restores unclamped authored value 7.0 while keeping live 1.0.
+    ClearPropertyOverrideCommand revert(joint->GetInstanceId(), self_path, "joint_position");
+    ASSERT_TRUE(revert.Do());
+    EXPECT_FALSE(joint->HasPropertyOverride(self_path, "joint_position"));
+    ASSERT_TRUE(revert.Undo());
+    ASSERT_TRUE(joint->TryGetPropertyOverride(self_path, "joint_position", &stored));
+    EXPECT_DOUBLE_EQ(stored.convert<double>(), 7.0);
+    EXPECT_DOUBLE_EQ(joint->GetJointPosition(), 1.0);
+
+    // 2. Undoing SetObjectPropertyCommand / SetNodePropertyCommand also restores unclamped 7.0.
+    SetObjectPropertyCommand edit_obj(joint->GetInstanceId(), "joint_position", Variant(0.5));
+    ASSERT_TRUE(edit_obj.Do());
+    EXPECT_DOUBLE_EQ(joint->GetJointPosition(), 0.5);
+    ASSERT_TRUE(edit_obj.Undo());
+    ASSERT_TRUE(joint->TryGetPropertyOverride(self_path, "joint_position", &stored));
+    EXPECT_DOUBLE_EQ(stored.convert<double>(), 7.0);
+    EXPECT_DOUBLE_EQ(joint->GetJointPosition(), 1.0);
+
+    SetNodePropertyCommand edit_node(joint->GetInstanceId(), "joint_position", Variant(0.25));
+    ASSERT_TRUE(edit_node.Do());
+    EXPECT_DOUBLE_EQ(joint->GetJointPosition(), 0.25);
+    ASSERT_TRUE(edit_node.Undo());
+    ASSERT_TRUE(joint->TryGetPropertyOverride(self_path, "joint_position", &stored));
+    EXPECT_DOUBLE_EQ(stored.convert<double>(), 7.0);
+
+    // Clearing upper_limit reveals the preserved unclamped 7.0 override.
+    ASSERT_TRUE(joint->ClearPropertyOverride(self_path, "upper_limit"));
+    EXPECT_DOUBLE_EQ(joint->GetJointPosition(), 7.0);
+}
+
+TEST_F(TestSceneCommand, p12e_small_transform_persists_and_undoes_without_unrecorded_drift) {
+    using namespace gobot;
+
+    auto* src = Object::New<Joint3D>();
+    src->SetName("Knee");
+    src->SetEulerDegree(Vector3(30.0, 45.0, 60.0));
+    auto asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(asset->Pack(src));
+    Object::Delete(src);
+
+    auto* joint = Object::PointerCastTo<Joint3D>(asset->Instantiate());
+    ASSERT_NE(joint, nullptr);
+    root = joint;
+    joint->SetSceneInstance(asset);
+
+    const Vector3 initial_rotation = joint->GetEulerDegree();
+    Affine3 moved = joint->GetTransform();
+    moved.translation() = Vector3(static_cast<RealType>(0.000005), 0.0, 0.0);
+
+    SetNode3DTransformCommand move(joint->GetInstanceId(), moved, false);
+    ASSERT_TRUE(move.Do());
+    EXPECT_TRUE(joint->HasPropertyOverride(NodePath("."), "position"));
+    EXPECT_FALSE(joint->HasPropertyOverride(NodePath("."), "rotation_degrees"));
+    EXPECT_FALSE(joint->HasPropertyOverride(NodePath("."), "scale"));
+    EXPECT_NEAR(static_cast<double>(joint->GetPosition().x()), 0.000005, 1e-9);
+    EXPECT_TRUE(joint->GetEulerDegree().isApprox(initial_rotation, static_cast<RealType>(1e-6)));
+
+    auto world = MakeRef<PackedScene>();
+    ASSERT_TRUE(world->Pack(joint));
+    auto* fresh = Object::PointerCastTo<Joint3D>(world->Instantiate());
+    ASSERT_NE(fresh, nullptr);
+    EXPECT_NEAR(static_cast<double>(fresh->GetPosition().x()),
+                static_cast<double>(joint->GetPosition().x()),
+                1e-9);
+    EXPECT_TRUE(fresh->GetEulerDegree().isApprox(joint->GetEulerDegree(), static_cast<RealType>(1e-5)));
+    Object::Delete(fresh);
+
+    ASSERT_TRUE(move.Undo());
+    EXPECT_FALSE(joint->HasPropertyOverride(NodePath("."), "position"));
+    EXPECT_NEAR(static_cast<double>(joint->GetPosition().x()), 0.0, 1e-9);
+    EXPECT_TRUE(joint->GetEulerDegree().isApprox(initial_rotation, static_cast<RealType>(1e-6)));
+}
+
+TEST_F(TestSceneCommand, p12e_editing_and_reverting_historical_rejected_override_undoes_cleanly) {
+    using namespace gobot;
+
+    auto* src = Object::New<Joint3D>();
+    src->SetName("Knee");
+    src->SetDriveStiffness(100.0);
+    auto asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(asset->Pack(src));
+    Object::Delete(src);
+
+    SceneState::NodeData data;
+    data.parent = -1;
+    data.name = "Knee";
+    data.type = "Joint3D";
+    data.instance = asset;
+    data.overrides.push_back({NodePath("."), "drive_stiffness", Variant(-5.0)});
+    auto world = MakeRef<PackedScene>();
+    world->GetState()->AddNode(data);
+
+    // Inherited query ignores the invalid historical override.
+    EXPECT_DOUBLE_EQ(world->GetInheritedProperty(NodePath("."), "drive_stiffness").convert<double>(), 100.0);
+
+    auto* joint = Object::PointerCastTo<Joint3D>(world->Instantiate());
+    ASSERT_NE(joint, nullptr);
+    root = joint;
+    ASSERT_DOUBLE_EQ(joint->GetDriveStiffness(), 100.0);
+
+    PropertyOverride record;
+    ASSERT_TRUE(joint->TryGetPropertyOverrideRecord(NodePath("."), "drive_stiffness", &record));
+    EXPECT_EQ(record.status, PropertyOverrideStatus::Rejected);
+    EXPECT_DOUBLE_EQ(record.value.convert<double>(), -5.0);
+
+    // Editing over a historical rejected override succeeds and Undo restores live 100.0 + Rejected record.
+    SetObjectPropertyCommand edit(joint->GetInstanceId(), "drive_stiffness", Variant(50.0));
+    ASSERT_TRUE(edit.Do());
+    EXPECT_DOUBLE_EQ(joint->GetDriveStiffness(), 50.0);
+    ASSERT_TRUE(joint->TryGetPropertyOverrideRecord(NodePath("."), "drive_stiffness", &record));
+    EXPECT_EQ(record.status, PropertyOverrideStatus::Applied);
+
+    ASSERT_TRUE(edit.Undo());
+    EXPECT_DOUBLE_EQ(joint->GetDriveStiffness(), 100.0);
+    ASSERT_TRUE(joint->TryGetPropertyOverrideRecord(NodePath("."), "drive_stiffness", &record));
+    EXPECT_EQ(record.status, PropertyOverrideStatus::Rejected);
+    EXPECT_DOUBLE_EQ(record.value.convert<double>(), -5.0);
+
+    // Reverting a historical rejected override also undoes cleanly.
+    ClearPropertyOverrideCommand clear_cmd(joint->GetInstanceId(), NodePath("."), "drive_stiffness");
+    ASSERT_TRUE(clear_cmd.Do());
+    EXPECT_FALSE(joint->HasPropertyOverride(NodePath("."), "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(joint->GetDriveStiffness(), 100.0);
+
+    ASSERT_TRUE(clear_cmd.Undo());
+    EXPECT_DOUBLE_EQ(joint->GetDriveStiffness(), 100.0);
+    ASSERT_TRUE(joint->TryGetPropertyOverrideRecord(NodePath("."), "drive_stiffness", &record));
+    EXPECT_EQ(record.status, PropertyOverrideStatus::Rejected);
+    EXPECT_DOUBLE_EQ(record.value.convert<double>(), -5.0);
+}
+
+TEST_F(TestSceneCommand, p12g_motion_mode_edit_guards_and_consecutive_undo_restore_kinematic_state) {
+    using namespace gobot;
+
+    auto make_slider_robot = [](double q0, bool as_instance) -> Robot3D* {
+        auto* source = Object::New<Robot3D>();
+        source->SetName("Robot");
+        auto* slider = Object::New<Joint3D>();
+        slider->SetName("Slider");
+        slider->SetJointType(JointType::Prismatic);
+        slider->SetAxis(Vector3(1.0, 0.0, 0.0));
+        slider->SetLowerLimit(0.0);
+        slider->SetUpperLimit(10.0);
+        slider->SetJointPosition(q0);
+        source->AddChild(slider);
+        auto* link = Object::New<Link3D>();
+        link->SetName("Link");
+        slider->AddChild(link);
+        if (!as_instance) {
+            return source;
+        }
+        auto asset = MakeRef<PackedScene>();
+        EXPECT_TRUE(asset->Pack(source));
+        Object::Delete(source);
+        auto* inst = asset->Instantiate();
+        EXPECT_NE(inst, nullptr);
+        inst->SetSceneInstance(asset);
+        return Object::PointerCastTo<Robot3D>(inst);
+    };
+
+    // 1. P0-2: Motion mode rejects assembly transform edits on Joint3D and driven direct children BEFORE mutation.
+    {
+        auto* world_root = Object::New<Node3D>();
+        world_root->SetName("World");
+        root = world_root;
+
+        Robot3D* robot = make_slider_robot(0.0, true);
+        world_root->AddChild(robot);
+        auto* slider = Object::PointerCastTo<Joint3D>(robot->GetNodeOrNull(NodePath("Slider")));
+        auto* link = Object::PointerCastTo<Node3D>(robot->GetNodeOrNull(NodePath("Slider/Link")));
+        ASSERT_NE(slider, nullptr);
+        ASSERT_NE(link, nullptr);
+
+        SceneCommandStack stack;
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                link->GetInstanceId(), "position", Variant(Vector3(5.0, 0.0, 0.0)))));
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                robot->GetInstanceId(), "mode", Variant(RobotMode::Motion))));
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                slider->GetInstanceId(), "joint_position", Variant(2.0))));
+        ASSERT_TRUE(link->GetPosition().isApprox(Vector3(7.0, 0.0, 0.0), 1.0e-5));
+
+        const std::size_t version_before_rejected = stack.GetVersion();
+        EXPECT_FALSE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                link->GetInstanceId(), "position", Variant(Vector3(12.0, 0.0, 0.0)))));
+        EXPECT_FALSE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+                link->GetInstanceId(), "rotation_degrees", Variant(Vector3(0.0, 0.0, 45.0)))));
+        EXPECT_FALSE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                slider->GetInstanceId(), "position", Variant(Vector3(3.0, 0.0, 0.0)))));
+        EXPECT_FALSE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+                slider->GetInstanceId(), "scale", Variant(Vector3(2.0, 2.0, 2.0)))));
+
+        Affine3 moved = Affine3::Identity();
+        moved.translation() = Vector3(9.0, 0.0, 0.0);
+        EXPECT_FALSE(stack.Execute(std::make_unique<SetNode3DTransformCommand>(
+                link->GetInstanceId(), moved, false)));
+        EXPECT_FALSE(stack.Execute(std::make_unique<SetNode3DTransformCommand>(
+                link->GetInstanceId(), moved, true)));
+        EXPECT_FALSE(stack.Execute(std::make_unique<SetNode3DTransformCommand>(
+                slider->GetInstanceId(), moved, false)));
+        EXPECT_FALSE(stack.Execute(std::make_unique<SetNode3DTransformCommand>(
+                slider->GetInstanceId(), moved, true)));
+        EXPECT_FALSE(stack.Execute(std::make_unique<ClearPropertyOverrideCommand>(
+                robot->GetInstanceId(), NodePath("Slider/Link"), "position")));
+
+        EXPECT_FALSE(robot->SetPropertyOverride(NodePath("Slider/Link"), "position", Vector3(12.0, 0.0, 0.0)));
+        EXPECT_FALSE(robot->SetPropertyOverride(NodePath("Slider"), "position", Vector3(3.0, 0.0, 0.0)));
+        EXPECT_FALSE(robot->ClearPropertyOverride(NodePath("Slider/Link"), "position"));
+
+        EXPECT_EQ(stack.GetVersion(), version_before_rejected);
+        EXPECT_TRUE(link->GetPosition().isApprox(Vector3(7.0, 0.0, 0.0), 1.0e-5));
+        EXPECT_TRUE(slider->GetPosition().isApprox(Vector3(0.0, 0.0, 0.0), 1.0e-5));
+        EXPECT_FALSE(robot->HasPropertyOverride(NodePath("Slider"), "position"));
+
+        // Moving Robot3D root itself remains allowed in Motion mode.
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                robot->GetInstanceId(), "position", Variant(Vector3(10.0, 0.0, 0.0)))));
+        EXPECT_TRUE(robot->GetPosition().isApprox(Vector3(10.0, 0.0, 0.0), 1.0e-5));
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_TRUE(robot->GetPosition().isApprox(Vector3(0.0, 0.0, 0.0), 1.0e-5));
+
+        // 2. P1-2: Axis edit and Undo in Motion mode both update live pose immediately.
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                slider->GetInstanceId(), "axis", Variant(Vector3(0.0, 1.0, 0.0)))));
+        EXPECT_TRUE(link->GetPosition().isApprox(Vector3(5.0, 2.0, 0.0), 1.0e-5));
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_TRUE(link->GetPosition().isApprox(Vector3(7.0, 0.0, 0.0), 1.0e-5));
+
+        // 3. P0-3: Consecutive Undo after Assembly switch and joint edit restores exact Motion pose and q_ref.
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                robot->GetInstanceId(), "mode", Variant(RobotMode::Assembly))));
+        ASSERT_TRUE(link->GetPosition().isApprox(Vector3(5.0, 0.0, 0.0), 1.0e-5));
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                slider->GetInstanceId(), "joint_position", Variant(3.0))));
+        EXPECT_DOUBLE_EQ(slider->GetJointPosition(), 3.0);
+        EXPECT_DOUBLE_EQ(slider->GetMotionReferencePosition(), 0.0);
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_DOUBLE_EQ(slider->GetJointPosition(), 2.0);
+        EXPECT_DOUBLE_EQ(slider->GetMotionReferencePosition(), 0.0);
+        EXPECT_EQ(robot->GetMode(), RobotMode::Assembly);
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_EQ(robot->GetMode(), RobotMode::Motion);
+        EXPECT_DOUBLE_EQ(slider->GetJointPosition(), 2.0);
+        EXPECT_DOUBLE_EQ(slider->GetMotionReferencePosition(), 0.0);
+        EXPECT_TRUE(link->GetPosition().isApprox(Vector3(7.0, 0.0, 0.0), 1.0e-5));
+
+        ASSERT_TRUE(stack.Redo());
+        ASSERT_TRUE(stack.Redo());
+        EXPECT_EQ(robot->GetMode(), RobotMode::Assembly);
+        EXPECT_DOUBLE_EQ(slider->GetJointPosition(), 3.0);
+        EXPECT_DOUBLE_EQ(slider->GetMotionReferencePosition(), 0.0);
+    }
+
+    // 4. Non-instance brand-new robot consecutive Undo restores both motion reference state and clamped joint_position.
+    {
+        Robot3D* robot = make_slider_robot(0.0, false);
+        auto* slider = Object::PointerCastTo<Joint3D>(robot->GetNodeOrNull(NodePath("Slider")));
+        auto* link = Object::PointerCastTo<Node3D>(robot->GetNodeOrNull(NodePath("Slider/Link")));
+        ASSERT_NE(slider, nullptr);
+        ASSERT_NE(link, nullptr);
+
+        SceneCommandStack stack;
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                slider->GetInstanceId(), "joint_position", Variant(1.0))));
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                robot->GetInstanceId(), "mode", Variant(RobotMode::Motion))));
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                slider->GetInstanceId(), "joint_position", Variant(3.0))));
+        EXPECT_TRUE(link->GetPosition().isApprox(Vector3(2.0, 0.0, 0.0), 1.0e-5));
+
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                robot->GetInstanceId(), "mode", Variant(RobotMode::Assembly))));
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                slider->GetInstanceId(), "joint_position", Variant(5.0))));
+        ASSERT_TRUE(stack.Undo());
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_EQ(robot->GetMode(), RobotMode::Motion);
+        EXPECT_DOUBLE_EQ(slider->GetJointPosition(), 3.0);
+        EXPECT_DOUBLE_EQ(slider->GetMotionReferencePosition(), 1.0);
+        EXPECT_TRUE(link->GetPosition().isApprox(Vector3(2.0, 0.0, 0.0), 1.0e-5));
+
+        // Undo all the way back to pristine initial state.
+        ASSERT_TRUE(stack.Undo());
+        ASSERT_TRUE(stack.Undo());
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_EQ(robot->GetMode(), RobotMode::Assembly);
+        EXPECT_DOUBLE_EQ(slider->GetJointPosition(), 0.0);
+        EXPECT_DOUBLE_EQ(slider->GetMotionReferencePosition(), 0.0);
+        EXPECT_FALSE(slider->HasAuthoredMotionReference());
+
+        // Non-instance upper_limit clamp Undo restores previous joint_position and pose.
+        slider->SetJointPosition(4.0);
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                robot->GetInstanceId(), "mode", Variant(RobotMode::Motion))));
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                slider->GetInstanceId(), "upper_limit", Variant(2.0))));
+        EXPECT_DOUBLE_EQ(slider->GetJointPosition(), 2.0);
+        EXPECT_DOUBLE_EQ(slider->GetMotionReferencePosition(), 4.0);
+        EXPECT_TRUE(link->GetPosition().isApprox(Vector3(-2.0, 0.0, 0.0), 1.0e-5));
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_DOUBLE_EQ(slider->GetUpperLimit(), 10.0);
+        EXPECT_DOUBLE_EQ(slider->GetJointPosition(), 4.0);
+        EXPECT_DOUBLE_EQ(slider->GetMotionReferencePosition(), 4.0);
+        EXPECT_TRUE(link->GetPosition().isApprox(Vector3(0.0, 0.0, 0.0), 1.0e-5));
+
+        Object::Delete(robot);
+    }
+}
+
+TEST_F(TestSceneCommand, p12h_motion_hierarchy_edit_guards_and_initial_position_limit_undo) {
+    using namespace gobot;
+
+    auto* world_root = Object::New<Node3D>();
+    world_root->SetName("World");
+    root = world_root;
+
+    auto* group = Object::New<Node3D>();
+    group->SetName("Group");
+    world_root->AddChild(group);
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("Robot");
+    auto* slider = Object::New<Joint3D>();
+    slider->SetName("Slider");
+    slider->SetJointType(JointType::Prismatic);
+    slider->SetAxis(Vector3(1.0, 0.0, 0.0));
+    slider->SetLowerLimit(0.0);
+    slider->SetUpperLimit(10.0);
+    slider->SetJointPosition(0.0);
+    slider->SetInitialPosition(4.0);
+    robot->AddChild(slider);
+    auto* link = Object::New<Link3D>();
+    link->SetName("Link");
+    slider->AddChild(link);
+    world_root->AddChild(robot);
+
+    auto* extra = Object::New<Link3D>();
+    extra->SetName("ExtraLink");
+    auto* extra_joint = Object::New<Joint3D>();
+    extra_joint->SetName("ExtraJoint");
+    auto extra_asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(extra_asset->Pack(extra));
+
+    SceneCommandStack stack;
+
+    // 1. P1-1: Non-instance upper_limit change clamps initial_position consistently across save/reload and Undo.
+    {
+        SetNodePropertyCommand edit(slider->GetInstanceId(), "upper_limit", Variant(2.0));
+        ASSERT_TRUE(edit.Do());
+        EXPECT_DOUBLE_EQ(slider->GetInitialPosition(), 2.0);
+        for (PackedScene::PackMode mode : {PackedScene::PackMode::Authoring, PackedScene::PackMode::ExpandInstances}) {
+            auto packed = MakeRef<PackedScene>();
+            ASSERT_TRUE(packed->Pack(robot, mode));
+            Node* copy = packed->Instantiate();
+            ASSERT_NE(copy, nullptr);
+            auto* copy_slider = Object::PointerCastTo<Joint3D>(copy->GetNodeOrNull(NodePath("Slider")));
+            ASSERT_NE(copy_slider, nullptr);
+            EXPECT_DOUBLE_EQ(copy_slider->GetInitialPosition(), 2.0);
+            Object::Delete(copy);
+        }
+        ASSERT_TRUE(edit.Undo());
+        EXPECT_DOUBLE_EQ(slider->GetUpperLimit(), 10.0);
+        EXPECT_DOUBLE_EQ(slider->GetInitialPosition(), 4.0);
+    }
+
+    // 2. P0-2: Motion mode rejects structural Add/Remove/Reparent inside the driven Robot/Joint hierarchy.
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            robot->GetInstanceId(), "mode", Variant(RobotMode::Motion))));
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            slider->GetInstanceId(), "joint_position", Variant(2.0))));
+
+    const std::size_t version_before_rejected = stack.GetVersion();
+    EXPECT_FALSE(stack.Execute(std::make_unique<AddChildNodeCommand>(
+            slider->GetInstanceId(), extra->GetInstanceId(), false)));
+    EXPECT_FALSE(stack.Execute(std::make_unique<AddChildNodeCommand>(
+            robot->GetInstanceId(), extra_joint->GetInstanceId(), false)));
+    EXPECT_FALSE(stack.Execute(std::make_unique<AddPackedSceneChildCommand>(
+            slider->GetInstanceId(), extra_asset, false, true)));
+    EXPECT_FALSE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+            slider->GetInstanceId(), link->GetInstanceId(), false)));
+    EXPECT_FALSE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+            robot->GetInstanceId(), slider->GetInstanceId(), false)));
+    EXPECT_FALSE(stack.Execute(std::make_unique<ReparentNodeCommand>(
+            link->GetInstanceId(), robot->GetInstanceId())));
+    EXPECT_FALSE(stack.Execute(std::make_unique<ReparentNodeCommand>(
+            link->GetInstanceId(), world_root->GetInstanceId())));
+    EXPECT_FALSE(stack.Execute(std::make_unique<ReparentNodeCommand>(
+            slider->GetInstanceId(), group->GetInstanceId())));
+    EXPECT_FALSE(stack.Execute(std::make_unique<ReparentNodeCommand>(
+            group->GetInstanceId(), slider->GetInstanceId())));
+
+    EXPECT_EQ(stack.GetVersion(), version_before_rejected);
+    EXPECT_EQ(link->GetParent(), slider);
+    EXPECT_EQ(slider->GetParent(), robot);
+    EXPECT_EQ(extra->GetParent(), nullptr);
+    EXPECT_EQ(extra_joint->GetParent(), nullptr);
+    Object::Delete(extra_joint);
+
+    // Reparenting the whole Robot3D under another World group remains allowed in Motion mode.
+    ASSERT_TRUE(stack.Execute(std::make_unique<ReparentNodeCommand>(
+            robot->GetInstanceId(), group->GetInstanceId())));
+    EXPECT_EQ(robot->GetParent(), group);
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(robot->GetParent(), world_root);
+
+    // Switching back to Assembly mode re-enables structural edits and Undo/Redo cleanly.
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            robot->GetInstanceId(), "mode", Variant(RobotMode::Assembly))));
+    ASSERT_TRUE(stack.Execute(std::make_unique<AddChildNodeCommand>(
+            slider->GetInstanceId(), extra->GetInstanceId(), false)));
+    EXPECT_EQ(extra->GetParent(), slider);
+    ASSERT_TRUE(stack.Execute(std::make_unique<ReparentNodeCommand>(
+            link->GetInstanceId(), robot->GetInstanceId())));
+    EXPECT_EQ(link->GetParent(), robot);
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(link->GetParent(), slider);
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(extra->GetParent(), nullptr);
+}
+
+TEST_F(TestSceneCommand, p12i_merged_limit_redo_and_motion_attach_sync) {
+    using namespace gobot;
+
+    auto make_robot = [](bool as_instance) -> Robot3D* {
+        auto* source = Object::New<Robot3D>();
+        source->SetName("Robot");
+        auto* slider = Object::New<Joint3D>();
+        slider->SetName("Slider");
+        slider->SetJointType(JointType::Prismatic);
+        slider->SetAxis(Vector3(1.0, 0.0, 0.0));
+        slider->SetLowerLimit(0.0);
+        slider->SetUpperLimit(10.0);
+        slider->SetJointPosition(0.0);
+        source->AddChild(slider);
+        auto* link = Object::New<Link3D>();
+        link->SetName("Link");
+        slider->AddChild(link);
+        if (!as_instance) {
+            return source;
+        }
+        auto asset = MakeRef<PackedScene>();
+        EXPECT_TRUE(asset->Pack(source));
+        Object::Delete(source);
+        Node* inst = asset->Instantiate();
+        EXPECT_NE(inst, nullptr);
+        inst->SetSceneInstance(asset);
+        return Object::PointerCastTo<Robot3D>(inst);
+    };
+
+    auto check_merged_limits = [&](auto make_cmd, bool as_instance, RealType expected_after_6) {
+        Robot3D* robot = make_robot(as_instance);
+        auto* slider = Object::PointerCastTo<Joint3D>(robot->GetNodeOrNull(NodePath("Slider")));
+        auto* link = Object::PointerCastTo<Node3D>(robot->GetNodeOrNull(NodePath("Slider/Link")));
+        ASSERT_NE(slider, nullptr);
+        ASSERT_NE(link, nullptr);
+
+        SceneCommandStack stack;
+        ASSERT_TRUE(stack.Execute(make_cmd(slider->GetInstanceId(), "initial_position", Variant(4.0))));
+        ASSERT_TRUE(stack.Execute(make_cmd(robot->GetInstanceId(), "mode", Variant(RobotMode::Motion))));
+        ASSERT_TRUE(stack.Execute(make_cmd(slider->GetInstanceId(), "joint_position", Variant(4.0))));
+        ASSERT_TRUE(stack.Execute(make_cmd(slider->GetInstanceId(), "upper_limit", Variant(2.0))));
+        ASSERT_TRUE(stack.Execute(make_cmd(slider->GetInstanceId(), "upper_limit", Variant(6.0))));
+        EXPECT_DOUBLE_EQ(slider->GetUpperLimit(), 6.0);
+        EXPECT_DOUBLE_EQ(slider->GetJointPosition(), expected_after_6);
+        EXPECT_DOUBLE_EQ(slider->GetInitialPosition(), expected_after_6);
+        EXPECT_TRUE(link->GetPosition().isApprox(Vector3(expected_after_6, 0.0, 0.0), 1.0e-5));
+
+        auto saved_scene = MakeRef<PackedScene>();
+        ASSERT_TRUE(saved_scene->Pack(robot));
+        stack.MarkClean();
+        ASSERT_FALSE(stack.IsDirty());
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_TRUE(stack.IsDirty());
+        EXPECT_DOUBLE_EQ(slider->GetUpperLimit(), 10.0);
+        EXPECT_DOUBLE_EQ(slider->GetJointPosition(), 4.0);
+        EXPECT_DOUBLE_EQ(slider->GetInitialPosition(), 4.0);
+        EXPECT_TRUE(link->GetPosition().isApprox(Vector3(4.0, 0.0, 0.0), 1.0e-5));
+
+        ASSERT_TRUE(stack.Redo());
+        EXPECT_FALSE(stack.IsDirty());
+        EXPECT_DOUBLE_EQ(slider->GetUpperLimit(), 6.0);
+        EXPECT_DOUBLE_EQ(slider->GetJointPosition(), expected_after_6);
+        EXPECT_DOUBLE_EQ(slider->GetInitialPosition(), expected_after_6);
+        EXPECT_TRUE(link->GetPosition().isApprox(Vector3(expected_after_6, 0.0, 0.0), 1.0e-5));
+
+        Node* reloaded = saved_scene->Instantiate();
+        ASSERT_NE(reloaded, nullptr);
+        auto* reloaded_slider = Object::PointerCastTo<Joint3D>(reloaded->GetNodeOrNull(NodePath("Slider")));
+        auto* reloaded_link = Object::PointerCastTo<Node3D>(reloaded->GetNodeOrNull(NodePath("Slider/Link")));
+        ASSERT_NE(reloaded_slider, nullptr);
+        ASSERT_NE(reloaded_link, nullptr);
+        EXPECT_DOUBLE_EQ(reloaded_slider->GetUpperLimit(), slider->GetUpperLimit());
+        EXPECT_DOUBLE_EQ(reloaded_slider->GetJointPosition(), slider->GetJointPosition());
+        EXPECT_DOUBLE_EQ(reloaded_slider->GetInitialPosition(), slider->GetInitialPosition());
+        EXPECT_TRUE(reloaded_link->GetPosition().isApprox(link->GetPosition(), 1.0e-5));
+        Object::Delete(reloaded);
+
+        // Multi-step merge chain (10 -> 2 -> 6 -> 1 -> 8) on plain node preserves final clamped state across Undo/Redo.
+        if (!as_instance) {
+            ASSERT_TRUE(stack.Execute(make_cmd(slider->GetInstanceId(), "upper_limit", Variant(1.0))));
+            ASSERT_TRUE(stack.Execute(make_cmd(slider->GetInstanceId(), "upper_limit", Variant(8.0))));
+            EXPECT_DOUBLE_EQ(slider->GetJointPosition(), 1.0);
+            EXPECT_DOUBLE_EQ(slider->GetInitialPosition(), 1.0);
+            ASSERT_TRUE(stack.Undo());
+            EXPECT_DOUBLE_EQ(slider->GetUpperLimit(), 6.0);
+            EXPECT_DOUBLE_EQ(slider->GetJointPosition(), 2.0);
+            EXPECT_DOUBLE_EQ(slider->GetInitialPosition(), 2.0);
+            ASSERT_TRUE(stack.Redo());
+            EXPECT_DOUBLE_EQ(slider->GetUpperLimit(), 8.0);
+            EXPECT_DOUBLE_EQ(slider->GetJointPosition(), 1.0);
+            EXPECT_DOUBLE_EQ(slider->GetInitialPosition(), 1.0);
+            EXPECT_TRUE(link->GetPosition().isApprox(Vector3(1.0, 0.0, 0.0), 1.0e-5));
+        }
+
+        Object::Delete(robot);
+    };
+
+    check_merged_limits(
+            [](ObjectID id, std::string prop, Variant val) {
+                return std::make_unique<SetNodePropertyCommand>(id, std::move(prop), std::move(val));
+            },
+            false,
+            2.0);
+    check_merged_limits(
+            [](ObjectID id, std::string prop, Variant val) {
+                return std::make_unique<SetObjectPropertyCommand>(id, std::move(prop), std::move(val));
+            },
+            false,
+            2.0);
+    check_merged_limits(
+            [](ObjectID id, std::string prop, Variant val) {
+                return std::make_unique<SetObjectPropertyCommand>(id, std::move(prop), std::move(val));
+            },
+            true,
+            4.0);
+
+    auto check_motion_roundtrip = [](Robot3D* robot, const NodePath& slider_path, const NodePath& link_path, RealType expected_x) {
+        auto* live_slider = Object::PointerCastTo<Joint3D>(robot->GetNodeOrNull(slider_path));
+        auto* live_link = Object::PointerCastTo<Node3D>(robot->GetNodeOrNull(link_path));
+        ASSERT_NE(live_slider, nullptr);
+        ASSERT_NE(live_link, nullptr);
+        EXPECT_TRUE(live_slider->IsMotionModeEnabled());
+        EXPECT_TRUE(live_link->GetPosition().isApprox(Vector3(expected_x, 0.0, 0.0), 1.0e-5));
+        for (PackedScene::PackMode mode : {PackedScene::PackMode::Authoring, PackedScene::PackMode::ExpandInstances}) {
+            auto packed = MakeRef<PackedScene>();
+            ASSERT_TRUE(packed->Pack(robot, mode));
+            Node* copy = packed->Instantiate();
+            ASSERT_NE(copy, nullptr);
+            auto* copy_slider = Object::PointerCastTo<Joint3D>(copy->GetNodeOrNull(slider_path));
+            auto* copy_link = Object::PointerCastTo<Node3D>(copy->GetNodeOrNull(link_path));
+            ASSERT_NE(copy_slider, nullptr);
+            ASSERT_NE(copy_link, nullptr);
+            EXPECT_TRUE(copy_slider->IsMotionModeEnabled());
+            EXPECT_DOUBLE_EQ(copy_slider->GetJointPosition(), live_slider->GetJointPosition());
+            EXPECT_DOUBLE_EQ(copy_slider->GetMotionReferencePosition(), live_slider->GetMotionReferencePosition());
+            EXPECT_TRUE(copy_link->GetPosition().isApprox(live_link->GetPosition(), 1.0e-5));
+            Object::Delete(copy);
+        }
+    };
+
+    // P0-2a: Empty Robot3D in Motion mode -> reparent Joint3D directly, edit q, verify round-trip and Undo.
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("Empty");
+        world->AddChild(robot);
+        robot->SetMode(RobotMode::Motion);
+
+        Robot3D* src = make_robot(false);
+        auto joint_asset = MakeRef<PackedScene>();
+        ASSERT_TRUE(joint_asset->Pack(src->GetNodeOrNull(NodePath("Slider"))));
+        Object::Delete(src);
+
+        auto* slider = Object::PointerCastTo<Joint3D>(joint_asset->Instantiate());
+        ASSERT_NE(slider, nullptr);
+        world->AddChild(slider);
+        EXPECT_FALSE(slider->IsMotionModeEnabled());
+
+        SceneCommandStack stack;
+        ASSERT_TRUE(stack.Execute(std::make_unique<ReparentNodeCommand>(
+                slider->GetInstanceId(), robot->GetInstanceId())));
+        EXPECT_TRUE(slider->IsMotionModeEnabled());
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                slider->GetInstanceId(), "joint_position", Variant(2.0))));
+        check_motion_roundtrip(robot, NodePath("Slider"), NodePath("Slider/Link"), 2.0);
+
+        // Undo joint move and reparent cleanly restores detached non-motion state.
+        ASSERT_TRUE(stack.Undo());
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_EQ(slider->GetParent(), world);
+        EXPECT_FALSE(slider->IsMotionModeEnabled());
+        auto* link = Object::PointerCastTo<Node3D>(slider->GetNodeOrNull(NodePath("Link")));
+        ASSERT_NE(link, nullptr);
+        EXPECT_TRUE(link->GetPosition().isApprox(Vector3::Zero(), 1.0e-5));
+
+        Object::Delete(world);
+    }
+
+    // P0-2b: Indirect attach through plain Link3D & top-down script construction in Motion mode.
+    {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("TopDown");
+        robot->SetMode(RobotMode::Motion);
+
+        auto* frame = Object::New<Link3D>();
+        frame->SetName("Frame");
+        auto* slider = Object::New<Joint3D>();
+        slider->SetName("Slider");
+        slider->SetJointType(JointType::Prismatic);
+        slider->SetAxis(Vector3(1.0, 0.0, 0.0));
+        slider->SetLowerLimit(0.0);
+        slider->SetUpperLimit(10.0);
+        auto* link = Object::New<Link3D>();
+        link->SetName("Link");
+
+        SceneCommandStack stack;
+        ASSERT_TRUE(stack.Execute(std::make_unique<AddChildNodeCommand>(
+                robot->GetInstanceId(), frame->GetInstanceId(), false)));
+        ASSERT_TRUE(stack.Execute(std::make_unique<AddChildNodeCommand>(
+                frame->GetInstanceId(), slider->GetInstanceId(), false)));
+        EXPECT_TRUE(slider->IsMotionModeEnabled());
+        ASSERT_TRUE(stack.Execute(std::make_unique<AddChildNodeCommand>(
+                slider->GetInstanceId(), link->GetInstanceId(), false)));
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                link->GetInstanceId(), "position", Variant(Vector3(5.0, 0.0, 0.0)))));
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                slider->GetInstanceId(), "joint_position", Variant(2.0))));
+        check_motion_roundtrip(robot, NodePath("Frame/Slider"), NodePath("Frame/Slider/Link"), 7.0);
+
+        // Once posed in Motion mode, assembly edits and structural mutations are locked.
+        EXPECT_FALSE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                link->GetInstanceId(), "position", Variant(Vector3(1.0, 0.0, 0.0)))));
+        EXPECT_FALSE(stack.Execute(std::make_unique<ReparentNodeCommand>(
+                link->GetInstanceId(), robot->GetInstanceId())));
+
+        // Indirect subtree attach (arm -> nested_slider -> nested_link) into an empty Motion robot.
+        auto* robot2 = Object::New<Robot3D>();
+        robot2->SetName("SubtreeHost");
+        robot2->SetMode(RobotMode::Motion);
+        auto* arm = Object::New<Link3D>();
+        arm->SetName("Arm");
+        auto* sub_slider = Object::New<Joint3D>();
+        sub_slider->SetName("SubSlider");
+        sub_slider->SetJointType(JointType::Prismatic);
+        sub_slider->SetAxis(Vector3(1.0, 0.0, 0.0));
+        sub_slider->SetLowerLimit(0.0);
+        sub_slider->SetUpperLimit(10.0);
+        sub_slider->SetMotionReferencePosition(0.0);
+        sub_slider->SetJointPosition(3.0);
+        auto* sub_link = Object::New<Link3D>();
+        sub_link->SetName("SubLink");
+        sub_slider->AddChild(sub_link);
+        arm->AddChild(sub_slider);
+        EXPECT_FALSE(sub_slider->IsMotionModeEnabled());
+        EXPECT_TRUE(sub_link->GetPosition().isApprox(Vector3::Zero(), 1.0e-5));
+
+        // Attaching pre-displaced subtree immediately applies motion pose.
+        robot2->AddChild(arm);
+        check_motion_roundtrip(robot2, NodePath("Arm/SubSlider"), NodePath("Arm/SubSlider/SubLink"), 3.0);
+
+        // Detaching restores assembly pose and disables motion mode.
+        robot2->RemoveChild(arm);
+        EXPECT_FALSE(sub_slider->IsMotionModeEnabled());
+        EXPECT_TRUE(sub_link->GetPosition().isApprox(Vector3::Zero(), 1.0e-5));
+
+        // Moving a whole Motion Robot3D under an Assembly parent preserves its own joints' motion mode.
+        auto* outer_assembly = Object::New<Robot3D>();
+        outer_assembly->SetName("OuterAssembly");
+        outer_assembly->SetMode(RobotMode::Assembly);
+        outer_assembly->AddChild(robot);
+        EXPECT_TRUE(slider->IsMotionModeEnabled());
+        EXPECT_TRUE(link->GetPosition().isApprox(Vector3(7.0, 0.0, 0.0), 1.0e-5));
+        outer_assembly->RemoveChild(robot);
+        EXPECT_TRUE(slider->IsMotionModeEnabled());
+
+        Object::Delete(outer_assembly);
+        Object::Delete(arm);
+        Object::Delete(robot2);
+        Object::Delete(robot);
+    }
+}
+
+TEST_F(TestSceneCommand, p12i_undo_first_drive_releases_assembly_pose_cache_and_nested_robot_guard) {
+    using namespace gobot;
+
+    auto verify_roundtrip_x = [](Robot3D* robot, const NodePath& link_path, RealType expected_x) {
+        auto* live_link = Object::PointerCastTo<Node3D>(robot->GetNodeOrNull(link_path));
+        ASSERT_NE(live_link, nullptr);
+        EXPECT_TRUE(live_link->GetPosition().isApprox(Vector3(expected_x, 0.0, 0.0), 1.0e-5));
+        for (PackedScene::PackMode mode : {PackedScene::PackMode::Authoring, PackedScene::PackMode::ExpandInstances}) {
+            SCOPED_TRACE(mode == PackedScene::PackMode::Authoring ? "Authoring" : "ExpandInstances");
+            auto packed = MakeRef<PackedScene>();
+            ASSERT_TRUE(packed->Pack(robot, mode));
+            Node* copy = packed->Instantiate();
+            ASSERT_NE(copy, nullptr);
+            auto* copy_link = Object::PointerCastTo<Node3D>(copy->GetNodeOrNull(link_path));
+            ASSERT_NE(copy_link, nullptr);
+            EXPECT_TRUE(copy_link->GetPosition().isApprox(Vector3(expected_x, 0.0, 0.0), 1.0e-5));
+            Object::Delete(copy);
+        }
+    };
+
+    auto make_empty_motion_bot = [](bool joint_as_instance) -> Robot3D* {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("Bot");
+        robot->SetMode(RobotMode::Motion);
+        auto* joint = Object::New<Joint3D>();
+        joint->SetName("Slider");
+        joint->SetJointType(JointType::Prismatic);
+        joint->SetAxis(Vector3(1.0, 0.0, 0.0));
+        joint->SetLowerLimit(-10.0);
+        joint->SetUpperLimit(10.0);
+        auto* link = Object::New<Link3D>();
+        link->SetName("Link");
+        joint->AddChild(link);
+        if (!joint_as_instance) {
+            robot->AddChild(joint);
+            return robot;
+        }
+        auto joint_asset = MakeRef<PackedScene>();
+        EXPECT_TRUE(joint_asset->Pack(joint));
+        Object::Delete(joint);
+        Node* joint_inst = joint_asset->Instantiate();
+        EXPECT_NE(joint_inst, nullptr);
+        joint_inst->SetSceneInstance(joint_asset);
+        robot->AddChild(joint_inst);
+        return robot;
+    };
+
+    // 1. Exact 4-step Undo/Redo sequence across SetObjectPropertyCommand, SetNodePropertyCommand,
+    //    and scene-instance Joint3D: Undo drive -> Undo assembly offset -> Authoring & Play == 0
+    //    -> Redo -> 5 -> Redo -> 7.
+    auto check_four_step_undo_redo = [&](auto make_cmd, bool joint_as_instance) {
+        Robot3D* robot = make_empty_motion_bot(joint_as_instance);
+        auto* joint = Object::PointerCastTo<Joint3D>(robot->GetNodeOrNull(NodePath("Slider")));
+        auto* link = Object::PointerCastTo<Link3D>(robot->GetNodeOrNull(NodePath("Slider/Link")));
+        ASSERT_NE(joint, nullptr);
+        ASSERT_NE(link, nullptr);
+
+        SceneCommandStack stack;
+        EXPECT_TRUE(joint->IsMotionModeEnabled());
+        EXPECT_FALSE(joint->IsMotionEditLocked());
+
+        ASSERT_TRUE(stack.Execute(make_cmd(link->GetInstanceId(), "position", Variant(Vector3(5.0, 0.0, 0.0)))));
+        EXPECT_FALSE(joint->IsMotionEditLocked());
+        ASSERT_TRUE(stack.Execute(make_cmd(joint->GetInstanceId(), "joint_position", Variant(2.0))));
+        EXPECT_TRUE(joint->IsMotionEditLocked());
+        verify_roundtrip_x(robot, NodePath("Slider/Link"), 7.0);
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_DOUBLE_EQ(joint->GetJointPosition(), 0.0);
+        EXPECT_FALSE(joint->IsMotionEditLocked());
+        verify_roundtrip_x(robot, NodePath("Slider/Link"), 5.0);
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_FALSE(joint->IsMotionEditLocked());
+        verify_roundtrip_x(robot, NodePath("Slider/Link"), 0.0);
+
+        ASSERT_TRUE(stack.Redo());
+        EXPECT_FALSE(joint->IsMotionEditLocked());
+        verify_roundtrip_x(robot, NodePath("Slider/Link"), 5.0);
+
+        ASSERT_TRUE(stack.Redo());
+        EXPECT_TRUE(joint->IsMotionEditLocked());
+        verify_roundtrip_x(robot, NodePath("Slider/Link"), 7.0);
+
+        // Undo first drive and author a brand-new assembly offset + re-drive.
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_FALSE(joint->IsMotionEditLocked());
+        ASSERT_TRUE(stack.Execute(make_cmd(link->GetInstanceId(), "position", Variant(Vector3(9.0, 0.0, 0.0)))));
+        verify_roundtrip_x(robot, NodePath("Slider/Link"), 9.0);
+        ASSERT_TRUE(stack.Execute(make_cmd(joint->GetInstanceId(), "joint_position", Variant(2.0))));
+        EXPECT_TRUE(joint->IsMotionEditLocked());
+        verify_roundtrip_x(robot, NodePath("Slider/Link"), 11.0);
+
+        Object::Delete(robot);
+    };
+
+    check_four_step_undo_redo(
+            [](ObjectID id, std::string prop, Variant val) {
+                return std::make_unique<SetObjectPropertyCommand>(id, std::move(prop), std::move(val));
+            },
+            false);
+    check_four_step_undo_redo(
+            [](ObjectID id, std::string prop, Variant val) {
+                return std::make_unique<SetNodePropertyCommand>(id, std::move(prop), std::move(val));
+            },
+            false);
+    check_four_step_undo_redo(
+            [](ObjectID id, std::string prop, Variant val) {
+                return std::make_unique<SetObjectPropertyCommand>(id, std::move(prop), std::move(val));
+            },
+            true);
+
+    // 2. Merged first drive back to zero (0 -> 2 -> 0) and limit-triggered first drive (lower_limit: -10 -> 2).
+    {
+        Robot3D* robot = make_empty_motion_bot(false);
+        auto* joint = Object::PointerCastTo<Joint3D>(robot->GetNodeOrNull(NodePath("Slider")));
+        auto* link = Object::PointerCastTo<Link3D>(robot->GetNodeOrNull(NodePath("Slider/Link")));
+        ASSERT_NE(joint, nullptr);
+        ASSERT_NE(link, nullptr);
+
+        SceneCommandStack stack;
+        Affine3 offset_transform = Affine3::Identity();
+        offset_transform.translation() = Vector3(5.0, 0.0, 0.0);
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNode3DTransformCommand>(
+                link->GetInstanceId(),
+                offset_transform,
+                false)));
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                joint->GetInstanceId(), "joint_position", Variant(2.0))));
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                joint->GetInstanceId(), "joint_position", Variant(0.0))));
+        EXPECT_TRUE(joint->IsMotionEditLocked());
+        EXPECT_TRUE(joint->HasAuthoredMotionReference());
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_FALSE(joint->IsMotionEditLocked());
+        EXPECT_FALSE(joint->HasAuthoredMotionReference());
+        ASSERT_TRUE(stack.Undo());
+        verify_roundtrip_x(robot, NodePath("Slider/Link"), 0.0);
+
+        ASSERT_TRUE(stack.Redo());
+        EXPECT_FALSE(joint->IsMotionEditLocked());
+        verify_roundtrip_x(robot, NodePath("Slider/Link"), 5.0);
+        ASSERT_TRUE(stack.Redo());
+        EXPECT_TRUE(joint->IsMotionEditLocked());
+        EXPECT_TRUE(joint->HasAuthoredMotionReference());
+        verify_roundtrip_x(robot, NodePath("Slider/Link"), 5.0);
+
+        // Limit-clamp triggered first drive.
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_FALSE(joint->IsMotionEditLocked());
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                joint->GetInstanceId(), "lower_limit", Variant(2.0))));
+        EXPECT_TRUE(joint->IsMotionEditLocked());
+        verify_roundtrip_x(robot, NodePath("Slider/Link"), 7.0);
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_FALSE(joint->IsMotionEditLocked());
+        verify_roundtrip_x(robot, NodePath("Slider/Link"), 5.0);
+        ASSERT_TRUE(stack.Undo());
+        verify_roundtrip_x(robot, NodePath("Slider/Link"), 0.0);
+        ASSERT_TRUE(stack.Redo());
+        verify_roundtrip_x(robot, NodePath("Slider/Link"), 5.0);
+        ASSERT_TRUE(stack.Redo());
+        EXPECT_TRUE(joint->IsMotionEditLocked());
+        verify_roundtrip_x(robot, NodePath("Slider/Link"), 7.0);
+
+        Object::Delete(robot);
+    }
+
+    // 3. Undoing Robot3D::mode change from unlocked Motion preserves unlocked assembly state.
+    {
+        Robot3D* robot = make_empty_motion_bot(false);
+        auto* joint = Object::PointerCastTo<Joint3D>(robot->GetNodeOrNull(NodePath("Slider")));
+        auto* link = Object::PointerCastTo<Link3D>(robot->GetNodeOrNull(NodePath("Slider/Link")));
+        ASSERT_NE(joint, nullptr);
+        ASSERT_NE(link, nullptr);
+
+        SceneCommandStack stack;
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+                link->GetInstanceId(), "position", Variant(Vector3(5.0, 0.0, 0.0)))));
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+                robot->GetInstanceId(), "mode", Variant(RobotMode::Assembly))));
+        EXPECT_FALSE(joint->IsMotionModeEnabled());
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_TRUE(joint->IsMotionModeEnabled());
+        EXPECT_FALSE(joint->IsMotionEditLocked());
+        ASSERT_TRUE(stack.Undo());
+        verify_roundtrip_x(robot, NodePath("Slider/Link"), 0.0);
+        ASSERT_TRUE(stack.Redo());
+        verify_roundtrip_x(robot, NodePath("Slider/Link"), 5.0);
+        ASSERT_TRUE(stack.Redo());
+        EXPECT_EQ(robot->GetMode(), RobotMode::Assembly);
+        verify_roundtrip_x(robot, NodePath("Slider/Link"), 5.0);
+
+        Object::Delete(robot);
+    }
+
+    // 4. Outer locked Motion Robot3D does not block structural edits inside a nested Assembly Robot3D.
+    {
+        auto* outer = Object::New<Robot3D>();
+        outer->SetName("Outer");
+        auto* outer_joint = Object::New<Joint3D>();
+        outer_joint->SetName("OuterJoint");
+        outer_joint->SetJointType(JointType::Prismatic);
+        outer_joint->SetAxis(Vector3(1.0, 0.0, 0.0));
+        auto* outer_link = Object::New<Link3D>();
+        outer_link->SetName("OuterLink");
+        outer_joint->AddChild(outer_link);
+        outer->AddChild(outer_joint);
+
+        auto* inner = Object::New<Robot3D>();
+        inner->SetName("Inner");
+        inner->SetMode(RobotMode::Assembly);
+        auto* inner_link = Object::New<Link3D>();
+        inner_link->SetName("InnerLink");
+        inner->AddChild(inner_link);
+        outer->AddChild(inner);
+
+        outer->SetMode(RobotMode::Motion);
+        ASSERT_TRUE(outer_joint->IsMotionEditLocked());
+        EXPECT_EQ(inner->GetMode(), RobotMode::Assembly);
+
+        auto* direct_inner_joint = Object::New<Joint3D>();
+        direct_inner_joint->SetName("DirectInnerJoint");
+        auto* indirect_inner_joint = Object::New<Joint3D>();
+        indirect_inner_joint->SetName("IndirectInnerJoint");
+        auto* blocked_outer_joint = Object::New<Joint3D>();
+        blocked_outer_joint->SetName("BlockedOuterJoint");
+        auto* blocked_under_outer_joint = Object::New<Link3D>();
+        blocked_under_outer_joint->SetName("BlockedUnderOuterJoint");
+
+        SceneCommandStack stack;
+        ASSERT_TRUE(stack.Execute(std::make_unique<AddChildNodeCommand>(
+                inner->GetInstanceId(), direct_inner_joint->GetInstanceId(), false)));
+        EXPECT_EQ(direct_inner_joint->GetParent(), inner);
+        EXPECT_FALSE(direct_inner_joint->IsMotionModeEnabled());
+
+        ASSERT_TRUE(stack.Execute(std::make_unique<AddChildNodeCommand>(
+                inner_link->GetInstanceId(), indirect_inner_joint->GetInstanceId(), false)));
+        EXPECT_EQ(indirect_inner_joint->GetParent(), inner_link);
+        EXPECT_FALSE(indirect_inner_joint->IsMotionModeEnabled());
+
+        // Outer robot and its locked joint still reject articulated mutations belonging to Outer.
+        EXPECT_FALSE(stack.Execute(std::make_unique<AddChildNodeCommand>(
+                outer->GetInstanceId(), blocked_outer_joint->GetInstanceId(), false)));
+        EXPECT_FALSE(stack.Execute(std::make_unique<AddChildNodeCommand>(
+                outer_joint->GetInstanceId(), blocked_under_outer_joint->GetInstanceId(), false)));
+        EXPECT_FALSE(stack.Execute(std::make_unique<ReparentNodeCommand>(
+                direct_inner_joint->GetInstanceId(), outer->GetInstanceId())));
+
+        Object::Delete(blocked_outer_joint);
+        Object::Delete(blocked_under_outer_joint);
+        Object::Delete(outer);
+    }
+}
+
+TEST_F(TestSceneCommand, p12i_adjacent_joint_chain_preserves_pose_across_order_pack_and_undo) {
+    using namespace gobot;
+
+    auto compose_pose = [](Node* root, const std::initializer_list<const char*>& paths) -> Vector3 {
+        Affine3 composed = Affine3::Identity();
+        for (const char* path : paths) {
+            auto* node = Object::PointerCastTo<Node3D>(root->GetNodeOrNull(NodePath(path)));
+            EXPECT_NE(node, nullptr) << "missing node at " << path;
+            if (node != nullptr) {
+                composed = composed * node->GetTransform();
+            }
+        }
+        return composed.translation();
+    };
+
+    // 1. Scene-instance adjacent Prismatic X -> Y -> Tip in both edit orders (X then Y, Y then X),
+    //    with both zero and non-zero assembly offsets, across Authoring, ExpandInstances, and Undo/Redo.
+    for (bool x_first : {true, false}) {
+        for (bool with_offsets : {false, true}) {
+            SCOPED_TRACE(std::string(x_first ? "X_first_" : "Y_first_") +
+                         (with_offsets ? "with_offsets" : "zero_offsets"));
+            const Vector3 x_offset = with_offsets ? Vector3(0.5, 0.0, 0.0) : Vector3::Zero();
+            const Vector3 y_offset = with_offsets ? Vector3(0.0, 0.25, 0.0) : Vector3::Zero();
+            const Vector3 tip_offset = with_offsets ? Vector3(0.0, 0.0, 0.75) : Vector3::Zero();
+
+            auto* source = Object::New<Robot3D>();
+            source->SetName("Bot");
+            auto* source_x = Object::New<Joint3D>();
+            source_x->SetName("X");
+            source_x->SetJointType(JointType::Prismatic);
+            source_x->SetAxis(Vector3(1.0, 0.0, 0.0));
+            source_x->SetPosition(x_offset);
+            auto* source_y = Object::New<Joint3D>();
+            source_y->SetName("Y");
+            source_y->SetJointType(JointType::Prismatic);
+            source_y->SetAxis(Vector3(0.0, 1.0, 0.0));
+            source_y->SetPosition(y_offset);
+            auto* source_tip = Object::New<Link3D>();
+            source_tip->SetName("Tip");
+            source_tip->SetPosition(tip_offset);
+            source->AddChild(source_x);
+            source_x->AddChild(source_y);
+            source_y->AddChild(source_tip);
+
+            auto asset = MakeRef<PackedScene>();
+            ASSERT_TRUE(asset->Pack(source));
+            Object::Delete(source);
+
+            auto* world = Object::New<Node3D>();
+            world->SetName("World");
+            Node* bot = asset->Instantiate();
+            ASSERT_NE(bot, nullptr);
+            bot->SetSceneInstance(asset);
+            world->AddChild(bot);
+
+            SceneCommandStack stack;
+            auto set_prop = [&](const char* path, const char* name, Variant value) {
+                return stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+                        bot->GetNodeOrNull(NodePath(path))->GetInstanceId(), name, std::move(value)));
+            };
+
+            ASSERT_TRUE(set_prop(".", "mode", Variant(RobotMode::Motion)));
+            if (x_first) {
+                ASSERT_TRUE(set_prop("X", "joint_position", Variant(2.0)));
+                ASSERT_TRUE(set_prop("X/Y", "joint_position", Variant(3.0)));
+            } else {
+                ASSERT_TRUE(set_prop("X/Y", "joint_position", Variant(3.0)));
+                ASSERT_TRUE(set_prop("X", "joint_position", Variant(2.0)));
+            }
+
+            const Vector3 expected_motion_tip = x_offset + y_offset + tip_offset + Vector3(2.0, 3.0, 0.0);
+            const Vector3 expected_assembly_tip = x_offset + y_offset + tip_offset;
+            const auto paths = {"Bot", "Bot/X", "Bot/X/Y", "Bot/X/Y/Tip"};
+            ASSERT_TRUE(compose_pose(world, paths).isApprox(expected_motion_tip, 1.0e-5));
+
+            for (auto mode : {PackedScene::PackMode::Authoring, PackedScene::PackMode::ExpandInstances}) {
+                auto packed = MakeRef<PackedScene>();
+                ASSERT_TRUE(packed->Pack(world, mode));
+                Node* restored = packed->Instantiate();
+                ASSERT_NE(restored, nullptr);
+                EXPECT_TRUE(compose_pose(restored, paths).isApprox(expected_motion_tip, 1.0e-5));
+                Object::Delete(restored);
+            }
+
+            // Axis edit on child joint preserves parent joint displacement on child joint.
+            ASSERT_TRUE(set_prop("X/Y", "axis", Variant(Vector3(0.0, 0.0, 1.0))));
+            EXPECT_TRUE(compose_pose(world, paths).isApprox(
+                    x_offset + y_offset + tip_offset + Vector3(2.0, 0.0, 3.0), 1.0e-5));
+            ASSERT_TRUE(stack.Undo());
+            EXPECT_TRUE(compose_pose(world, paths).isApprox(expected_motion_tip, 1.0e-5));
+
+            // Switching to Assembly restores exact assembly pose and Undoes cleanly back to Motion.
+            ASSERT_TRUE(set_prop(".", "mode", Variant(RobotMode::Assembly)));
+            EXPECT_TRUE(compose_pose(world, paths).isApprox(expected_assembly_tip, 1.0e-5));
+            ASSERT_TRUE(stack.Undo());
+            EXPECT_TRUE(compose_pose(world, paths).isApprox(expected_motion_tip, 1.0e-5));
+
+            Object::Delete(world);
+        }
+    }
+
+    // 2. Plain Robot3D with adjacent X -> Y -> Tip (both dynamic attach in Motion and Assembly->Motion).
+    for (bool dynamic_attach : {true, false}) {
+        SCOPED_TRACE(dynamic_attach ? "dynamic_attach" : "assembly_first");
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("Stage");
+        if (dynamic_attach) {
+            robot->SetMode(RobotMode::Motion);
+        }
+        auto* outer = Object::New<Joint3D>();
+        outer->SetName("X");
+        outer->SetJointType(JointType::Prismatic);
+        outer->SetAxis(Vector3(1.0, 0.0, 0.0));
+        auto* inner = Object::New<Joint3D>();
+        inner->SetName("Y");
+        inner->SetJointType(JointType::Prismatic);
+        inner->SetAxis(Vector3(0.0, 1.0, 0.0));
+        auto* tip = Object::New<Link3D>();
+        tip->SetName("Tip");
+        inner->AddChild(tip);
+        outer->AddChild(inner);
+        robot->AddChild(outer);
+
+        SceneCommandStack stack;
+        if (!dynamic_attach) {
+            ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                    robot->GetInstanceId(), "mode", Variant(RobotMode::Motion))));
+        }
+
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                outer->GetInstanceId(), "joint_position", Variant(2.0))));
+        EXPECT_TRUE(inner->GetPosition().isApprox(Vector3(2.0, 0.0, 0.0), 1.0e-5));
+        EXPECT_TRUE(tip->GetPosition().isApprox(Vector3::Zero(), 1.0e-5));
+
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                inner->GetInstanceId(), "joint_position", Variant(3.0))));
+        EXPECT_TRUE(inner->GetPosition().isApprox(Vector3(2.0, 0.0, 0.0), 1.0e-5));
+        EXPECT_TRUE(tip->GetPosition().isApprox(Vector3(0.0, 3.0, 0.0), 1.0e-5));
+
+        for (auto mode : {PackedScene::PackMode::Authoring, PackedScene::PackMode::ExpandInstances}) {
+            auto packed = MakeRef<PackedScene>();
+            ASSERT_TRUE(packed->Pack(robot, mode));
+            Node* restored = packed->Instantiate();
+            ASSERT_NE(restored, nullptr);
+            EXPECT_TRUE(compose_pose(restored, {"X", "X/Y", "X/Y/Tip"}).isApprox(
+                    Vector3(2.0, 3.0, 0.0), 1.0e-5));
+            Object::Delete(restored);
+        }
+
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                robot->GetInstanceId(), "mode", Variant(RobotMode::Assembly))));
+        EXPECT_TRUE(inner->GetPosition().isApprox(Vector3::Zero(), 1.0e-5));
+        EXPECT_TRUE(tip->GetPosition().isApprox(Vector3::Zero(), 1.0e-5));
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_TRUE(inner->GetPosition().isApprox(Vector3(2.0, 0.0, 0.0), 1.0e-5));
+        EXPECT_TRUE(tip->GetPosition().isApprox(Vector3(0.0, 3.0, 0.0), 1.0e-5));
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_TRUE(inner->GetPosition().isApprox(Vector3(2.0, 0.0, 0.0), 1.0e-5));
+        EXPECT_TRUE(tip->GetPosition().isApprox(Vector3::Zero(), 1.0e-5));
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_TRUE(inner->GetPosition().isApprox(Vector3::Zero(), 1.0e-5));
+        EXPECT_TRUE(tip->GetPosition().isApprox(Vector3::Zero(), 1.0e-5));
+
+        ASSERT_TRUE(stack.Redo());
+        EXPECT_TRUE(inner->GetPosition().isApprox(Vector3(2.0, 0.0, 0.0), 1.0e-5));
+        EXPECT_TRUE(tip->GetPosition().isApprox(Vector3::Zero(), 1.0e-5));
+
+        ASSERT_TRUE(stack.Redo());
+        EXPECT_TRUE(inner->GetPosition().isApprox(Vector3(2.0, 0.0, 0.0), 1.0e-5));
+        EXPECT_TRUE(tip->GetPosition().isApprox(Vector3(0.0, 3.0, 0.0), 1.0e-5));
+
+        Object::Delete(robot);
+    }
+
+    // 3. Mixed 3-joint chain (Revolute Z -> Prismatic X -> Prismatic Y -> Tip) matches exact FK.
+    {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("PlanarBot");
+        auto* j1 = Object::New<Joint3D>();
+        j1->SetName("Yaw");
+        j1->SetJointType(JointType::Revolute);
+        j1->SetAxis(Vector3(0.0, 0.0, 1.0));
+        auto* j2 = Object::New<Joint3D>();
+        j2->SetName("SlideX");
+        j2->SetJointType(JointType::Prismatic);
+        j2->SetAxis(Vector3(1.0, 0.0, 0.0));
+        j2->SetPosition(Vector3(1.0, 0.0, 0.0));
+        auto* j3 = Object::New<Joint3D>();
+        j3->SetName("SlideY");
+        j3->SetJointType(JointType::Prismatic);
+        j3->SetAxis(Vector3(0.0, 1.0, 0.0));
+        auto* tip = Object::New<Link3D>();
+        tip->SetName("Tip");
+        tip->SetPosition(Vector3(0.0, 0.5, 0.0));
+        robot->AddChild(j1);
+        j1->AddChild(j2);
+        j2->AddChild(j3);
+        j3->AddChild(tip);
+
+        const RealType half_pi = static_cast<RealType>(1.5707963267948966);
+        robot->SetMode(RobotMode::Motion);
+        j1->SetJointPosition(half_pi);
+        j2->SetJointPosition(3.0);
+        j3->SetJointPosition(2.0);
+        // RotZ(pi/2) * (Trans(1,0,0) * Trans(3,0,0) * Trans(0,2,0) * Trans(0,0.5,0)) = RotZ(pi/2)*(4, 2.5, 0) = (-2.5, 4, 0)
+        const Vector3 expected(-2.5, 4.0, 0.0);
+        const auto paths = {"Yaw", "Yaw/SlideX", "Yaw/SlideX/SlideY", "Yaw/SlideX/SlideY/Tip"};
+        EXPECT_TRUE(compose_pose(robot, paths).isApprox(expected, 1.0e-5));
+
+        for (auto mode : {PackedScene::PackMode::Authoring, PackedScene::PackMode::ExpandInstances}) {
+            auto packed = MakeRef<PackedScene>();
+            ASSERT_TRUE(packed->Pack(robot, mode));
+            Node* restored = packed->Instantiate();
+            ASSERT_NE(restored, nullptr);
+            EXPECT_TRUE(compose_pose(restored, paths).isApprox(expected, 1.0e-5));
+            Object::Delete(restored);
+        }
+
+        Object::Delete(robot);
+    }
+}
+
+TEST_F(TestSceneCommand, p12i_rotated_scaled_joint_child_preserves_full_matrix_across_pack_and_undo) {
+    using namespace gobot;
+
+    auto compose_matrix = [](Node* root, std::initializer_list<const char*> paths) -> Affine3 {
+        Affine3 composed = Affine3::Identity();
+        for (const char* path : paths) {
+            auto* n = Object::PointerCastTo<Node3D>(root->GetNodeOrNull(NodePath(path)));
+            EXPECT_NE(n, nullptr) << "Missing node at " << path;
+            if (n != nullptr) {
+                composed = composed * n->GetTransform();
+            }
+        }
+        return composed;
+    };
+
+    // 1. Scene-instance Prismatic joint child with rotation and uniform / non-uniform / signed scale.
+    for (const Vector3& scale : {
+                 Vector3(1.0, 1.0, 1.0),
+                 Vector3(1.0, 2.0, 3.0),
+                 Vector3(-1.0, 2.0, 3.0),
+                 Vector3(-1.0, -2.0, 3.0)}) {
+        auto* source = Object::New<Robot3D>();
+        source->SetName("Bot");
+        auto* joint = Object::New<Joint3D>();
+        joint->SetName("X");
+        joint->SetJointType(JointType::Prismatic);
+        joint->SetAxis(Vector3(1.0, 0.0, 0.0));
+        auto* link = Object::New<Link3D>();
+        link->SetName("Tip");
+        source->AddChild(joint);
+        joint->AddChild(link);
+
+        auto asset = MakeRef<PackedScene>();
+        ASSERT_TRUE(asset->Pack(source));
+        Object::Delete(source);
+
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+        Node* bot = asset->Instantiate();
+        ASSERT_NE(bot, nullptr);
+        bot->SetSceneInstance(asset);
+        world->AddChild(bot);
+
+        SceneCommandStack commands;
+        auto set = [&](const char* path, const char* key, Variant value) {
+            return commands.Execute(std::make_unique<SetObjectPropertyCommand>(
+                    bot->GetNodeOrNull(NodePath(path))->GetInstanceId(), key, std::move(value)));
+        };
+
+        ASSERT_TRUE(set("X/Tip", "rotation_degrees", Variant(Vector3(30.0, 20.0, 10.0))));
+        ASSERT_TRUE(set("X/Tip", "scale", Variant(scale)));
+        auto tip_matrix = [](Node* root) -> Affine3 {
+            return Object::PointerCastTo<Node3D>(root->GetNodeOrNull(NodePath("Bot/X/Tip")))->GetTransform();
+        };
+
+        const Affine3 assembly = tip_matrix(world);
+        ASSERT_TRUE(set(".", "mode", Variant(RobotMode::Motion)));
+        ASSERT_TRUE(set("X", "joint_position", Variant(2.0)));
+        const Affine3 live = tip_matrix(world);
+        EXPECT_TRUE(live.linear().isApprox(assembly.linear(), 1.0e-5));
+
+        for (auto mode : {PackedScene::PackMode::Authoring, PackedScene::PackMode::ExpandInstances}) {
+            SCOPED_TRACE(mode == PackedScene::PackMode::Authoring ? "Prismatic/Authoring" : "Prismatic/ExpandInstances");
+            auto packed = MakeRef<PackedScene>();
+            ASSERT_TRUE(packed->Pack(world, mode));
+            Node* restored = packed->Instantiate();
+            ASSERT_NE(restored, nullptr);
+            EXPECT_TRUE(live.matrix().isApprox(tip_matrix(restored).matrix(), 1.0e-5));
+            Object::Delete(restored);
+        }
+
+        // Toggle back to Assembly, verify full assembly matrix survives Node3D dirty decomposition and Pack/Expand.
+        ASSERT_TRUE(set(".", "mode", Variant(RobotMode::Assembly)));
+        EXPECT_TRUE(assembly.matrix().isApprox(tip_matrix(world).matrix(), 1.0e-5));
+        for (auto mode : {PackedScene::PackMode::Authoring, PackedScene::PackMode::ExpandInstances}) {
+            auto packed = MakeRef<PackedScene>();
+            ASSERT_TRUE(packed->Pack(world, mode));
+            Node* restored = packed->Instantiate();
+            ASSERT_NE(restored, nullptr);
+            EXPECT_TRUE(assembly.matrix().isApprox(tip_matrix(restored).matrix(), 1.0e-5));
+            Object::Delete(restored);
+        }
+
+        // Undo back to Motion keeps exact live matrix.
+        ASSERT_TRUE(commands.Undo());
+        EXPECT_TRUE(live.matrix().isApprox(tip_matrix(world).matrix(), 1.0e-5));
+        Object::Delete(world);
+    }
+
+    // 2. Plain and scene-instance Revolute joint with offset, rotation, and non-uniform scale.
+    for (bool as_instance : {false, true}) {
+        SCOPED_TRACE(as_instance ? "Revolute/Instance" : "Revolute/Plain");
+        auto* source = Object::New<Robot3D>();
+        source->SetName("Arm");
+        auto* hinge = Object::New<Joint3D>();
+        hinge->SetName("Hinge");
+        hinge->SetJointType(JointType::Revolute);
+        hinge->SetAxis(Vector3(1.0, 1.0, 1.0).normalized());
+        auto* tip = Object::New<Link3D>();
+        tip->SetName("Tip");
+        source->AddChild(hinge);
+        hinge->AddChild(tip);
+
+        Node* root = nullptr;
+        Node* arm = nullptr;
+        if (as_instance) {
+            auto asset = MakeRef<PackedScene>();
+            ASSERT_TRUE(asset->Pack(source));
+            Object::Delete(source);
+            root = Object::New<Node3D>();
+            root->SetName("World");
+            arm = asset->Instantiate();
+            ASSERT_NE(arm, nullptr);
+            arm->SetSceneInstance(asset);
+            root->AddChild(arm);
+        } else {
+            root = source;
+            arm = source;
+        }
+
+        SceneCommandStack commands;
+        auto set = [&](const char* path, const char* key, Variant value) {
+            return commands.Execute(std::make_unique<SetObjectPropertyCommand>(
+                    arm->GetNodeOrNull(NodePath(path))->GetInstanceId(), key, std::move(value)));
+        };
+
+        ASSERT_TRUE(set("Hinge/Tip", "position", Variant(Vector3(0.5, -1.0, 0.25))));
+        ASSERT_TRUE(set("Hinge/Tip", "rotation_degrees", Variant(Vector3(30.0, 20.0, 10.0))));
+        ASSERT_TRUE(set("Hinge/Tip", "scale", Variant(Vector3(1.0, 2.0, 3.0))));
+        const auto get_tip_matrix = [as_instance](Node* r) -> Affine3 {
+            const char* p = as_instance ? "Arm/Hinge/Tip" : "Hinge/Tip";
+            return Object::PointerCastTo<Node3D>(r->GetNodeOrNull(NodePath(p)))->GetTransform();
+        };
+
+        const Affine3 assembly = get_tip_matrix(root);
+        ASSERT_TRUE(set(".", "mode", Variant(RobotMode::Motion)));
+        ASSERT_TRUE(set("Hinge", "joint_position", Variant(0.75)));
+        const Affine3 live = get_tip_matrix(root);
+
+        for (auto mode : {PackedScene::PackMode::Authoring, PackedScene::PackMode::ExpandInstances}) {
+            auto packed = MakeRef<PackedScene>();
+            ASSERT_TRUE(packed->Pack(root, mode));
+            Node* restored = packed->Instantiate();
+            ASSERT_NE(restored, nullptr);
+            EXPECT_TRUE(live.matrix().isApprox(get_tip_matrix(restored).matrix(), 1.0e-5));
+            Object::Delete(restored);
+        }
+
+        ASSERT_TRUE(commands.Undo());
+        EXPECT_TRUE(assembly.matrix().isApprox(get_tip_matrix(root).matrix(), 1.0e-5));
+        ASSERT_TRUE(commands.Redo());
+        EXPECT_TRUE(live.matrix().isApprox(get_tip_matrix(root).matrix(), 1.0e-5));
+        Object::Delete(root);
+    }
+
+    // 3. Adjacent Joint3D chain where both child joint and tip carry rotation + non-uniform scale,
+    // plus SetNode3DTransformCommand on a rotated non-uniformly scaled scene-instance node.
+    {
+        auto* source = Object::New<Robot3D>();
+        source->SetName("Bot");
+        auto* jx = Object::New<Joint3D>();
+        jx->SetName("X");
+        jx->SetJointType(JointType::Prismatic);
+        jx->SetAxis(Vector3(1.0, 0.0, 0.0));
+        auto* jy = Object::New<Joint3D>();
+        jy->SetName("Y");
+        jy->SetJointType(JointType::Prismatic);
+        jy->SetAxis(Vector3(0.0, 1.0, 0.0));
+        auto* tip = Object::New<Link3D>();
+        tip->SetName("Tip");
+        source->AddChild(jx);
+        jx->AddChild(jy);
+        jy->AddChild(tip);
+
+        auto asset = MakeRef<PackedScene>();
+        ASSERT_TRUE(asset->Pack(source));
+        Object::Delete(source);
+
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+        Node* bot = asset->Instantiate();
+        ASSERT_NE(bot, nullptr);
+        bot->SetSceneInstance(asset);
+        world->AddChild(bot);
+
+        SceneCommandStack commands;
+        Affine3 y_target = Affine3::Identity();
+        y_target.translation() = Vector3(0.25, -0.5, 0.75);
+        y_target.SetEulerAngleScaled(
+                Vector3(DEG_TO_RAD(25.0), DEG_TO_RAD(-15.0), DEG_TO_RAD(40.0)),
+                Vector3(1.0, 1.5, 2.0),
+                EulerOrder::SXYZ);
+        ASSERT_TRUE(commands.Execute(std::make_unique<SetNode3DTransformCommand>(
+                bot->GetNodeOrNull(NodePath("X/Y"))->GetInstanceId(), y_target, false)));
+
+        Affine3 tip_target = Affine3::Identity();
+        tip_target.translation() = Vector3(0.0, 1.0, 0.0);
+        tip_target.SetEulerAngleScaled(
+                Vector3(DEG_TO_RAD(30.0), DEG_TO_RAD(20.0), DEG_TO_RAD(10.0)),
+                Vector3(1.0, 2.0, 3.0),
+                EulerOrder::SXYZ);
+        ASSERT_TRUE(commands.Execute(std::make_unique<SetNode3DTransformCommand>(
+                bot->GetNodeOrNull(NodePath("X/Y/Tip"))->GetInstanceId(), tip_target, false)));
+
+        ASSERT_TRUE(commands.Execute(std::make_unique<SetObjectPropertyCommand>(
+                bot->GetInstanceId(), "mode", Variant(RobotMode::Motion))));
+        ASSERT_TRUE(commands.Execute(std::make_unique<SetObjectPropertyCommand>(
+                bot->GetNodeOrNull(NodePath("X"))->GetInstanceId(), "joint_position", Variant(2.0))));
+        ASSERT_TRUE(commands.Execute(std::make_unique<SetObjectPropertyCommand>(
+                bot->GetNodeOrNull(NodePath("X/Y"))->GetInstanceId(), "joint_position", Variant(3.0))));
+
+        const auto paths = {"Bot", "Bot/X", "Bot/X/Y", "Bot/X/Y/Tip"};
+        const Affine3 live_composed = compose_matrix(world, paths);
+
+        for (auto mode : {PackedScene::PackMode::Authoring, PackedScene::PackMode::ExpandInstances}) {
+            auto packed = MakeRef<PackedScene>();
+            ASSERT_TRUE(packed->Pack(world, mode));
+            Node* restored = packed->Instantiate();
+            ASSERT_NE(restored, nullptr);
+            EXPECT_TRUE(live_composed.matrix().isApprox(compose_matrix(restored, paths).matrix(), 1.0e-5));
+            Object::Delete(restored);
+        }
+
+        Object::Delete(world);
+    }
 }

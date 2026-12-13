@@ -1,0 +1,190 @@
+# Scene Composition, Property Override, and Inspector Roadmap
+
+This document records the architecture decisions and phased implementation plan for evolving Gobot's `.jscn` serialization, scene-instance composition, RTTR property reflection/Inspector workflow, and `SceneTree` lifecycle.
+
+All work preserves the repository ownership and dependency boundaries in [architecture.md](architecture.md) and [`AGENTS.md`](../AGENTS.md).
+
+## Architectural Direction
+
+Gobot will continue evolving along a **Godot-style scene and resource architecture** while selectively adopting **OpenUSD-style non-destructive property override semantics** and keeping high-throughput simulation on **independent compiled runtime paths**.
+
+| Domain | Design Inspiration | Gobot Boundary |
+| --- | --- | --- |
+| `SceneTree`, `Node`, `Resource` | Godot | Lightweight, readable C++ authoring graph; avoid converting `SceneTree` into an ECS |
+| Non-destructive asset composition | OpenUSD | Instance-owned property overrides and explicit authored intent; keep OpenUSD at the import/export boundary rather than as the internal runtime model |
+| Inspector & editing workflow | Godot + Unity | RTTR reflection + metadata grouping + command-backed Undo/Redo + `Make Unique` |
+| Robotics semantics & physics | MuJoCo + Isaac Sim | Authoring nodes (`Robot3D`, `Link3D`, `Joint3D`) compiled into backend models |
+| High-throughput RL & batch simulation | Isaac Lab + MuJoCo Warp | Independent `PhysicsSceneCompiler` → MuJoCo CPU Batch / Warp execution paths |
+| Top-level user scripting | Python | Stable engine APIs above C++ services |
+
+## Current Baseline and Gaps
+
+### What Is Already Solid
+- **Scene I/O reliability**: [`resource_format_scene.cpp`](../src/gobot/core/io/resource_format_scene.cpp) implements transactional staged loading (`Transaction::Stage`/`Commit`), cycle and single-root hierarchy validation (`HasValidHierarchy`), and atomic temp-file + `rename` saves.
+- **Node ownership and commands**: [`node.hpp`](../include/gobot/scene/node.hpp) provides `DetachedNodeOwner` for safe undo-held detached nodes, and [`scene_command.cpp`](../src/gobot/scene/scene_command.cpp) implements `ObjectID`-addressed transactional `CompoundSceneCommand`.
+- **Headless and high-throughput runtime separation**: [`runtime_scene_owner.cpp`](../src/gobot/main/runtime_scene_owner.cpp) already runs headless `SceneTree(false)` without creating SDL windows, and parallel RL execution already bypasses per-frame `SceneTree` traversal through [`physics_scene_compiler.cpp`](../src/gobot/physics/physics_scene_compiler.cpp), [`mujoco_physics_world_robot_batch.cpp`](../src/gobot/physics/backends/mujoco_physics_world_robot_batch.cpp), and [`warp_env.py`](../python/gobot/rl/locomotion/warp_env.py).
+- **Resource-based sub-configurations**: Nodes already compose specialized `Resource` objects where appropriate (for example `Joint3D::actuator_config` in [`joint_3d.cpp`](../src/gobot/scene/joint_3d.cpp)).
+
+### Key Gaps to Close
+1. **Asset composition and non-destructive overrides**: [`packed_scene.cpp`](../src/gobot/scene/resources/packed_scene.cpp) intentionally stops packing at scene-instance roots (covered by [`test_resource_format_scene.cpp`](../tests/core/io/test_resource_format_scene.cpp)), so descendant properties inside an instanced robot cannot be overridden per world scene. At the same time, all `Storage` properties on the instance root itself are written wholesale even when untouched, silently shadowing later updates to the source asset.
+2. **Concrete node coupling in `PackedScene`**: [`packed_scene.cpp`](../src/gobot/scene/resources/packed_scene.cpp) hardcodes restore priorities and special handling for `MeshInstance3D`, `Joint3D`, and `Robot3D`.
+3. **Format evolution**: [`resource_format_scene.cpp`](../src/gobot/core/io/resource_format_scene.cpp) strictly rejects any document where `__VERSION__ != FORMAT_VERSION`, with no version migration layer.
+4. **Inspector workflow gaps**: [`editor_inspector.cpp`](../src/gobot/editor/property_inspector/editor_inspector.cpp) and [`variant_data_model.cpp`](../src/gobot/editor/property_inspector/variant_data_model.cpp) lack property provenance indicators (Default / Inherited / Authored Override), `Revert` / `Reset`, `Make Unique`, command-backed container editing (`SequenceContainerDataModel`), multi-object editing, and metadata-driven grouping.
+
+---
+
+## Core Design Decisions
+
+### 1. Semantic `NodePath` Addressing (No Persistent Random UUIDs)
+
+Gobot already has the required addressing primitives:
+- Relative path generation and resolution: `Node::GetPathTo` and `Node::GetNodeOrNull` in [`node.cpp`](../src/gobot/scene/node.cpp).
+- Semantic robot naming: [`resource_format_urdf.cpp`](../src/gobot/core/io/resource_format_urdf.cpp) preserves original joint names, and [`physics_scene_compiler.cpp`](../src/gobot/physics/physics_scene_compiler.cpp) already requires unique joint names within a robot.
+
+Random persistent UUIDs are **explicitly not introduced** as override keys because re-importing updated URDF/MJCF assets would regenerate UUIDs and invalidate existing overrides even when joint names are unchanged, while also degrading `.jscn` human readability and Git diffs.
+
+| Mechanism | Responsibility |
+| --- | --- |
+| `ObjectID` | Runtime object identity and `SceneCommand` targets |
+| Relative `NodePath` | Scene persistence and instance override addressing |
+| Robot semantic name (joint/link) | Re-import matching and guided reference repair |
+| Persistent random UUID | Not introduced |
+
+**Dangling override policy**: When a source asset restructures its hierarchy (e.g., inserting a fixed joint above a knee) and a stored relative `NodePath` no longer resolves, Gobot **must preserve the unresolved override record and emit a clear warning** (plus Inspector visibility for manual delete/rebind). It must never silently drop the override or heuristically bind it to a different joint.
+
+### 2. Three-State Property Provenance (Not Naive Value Diff)
+
+Simple comparison against class defaults or source values cannot capture author intent or guarantee experiment reproducibility. For example, if a source robot sets `drive_stiffness = 100` and a world scene explicitly authors `100`, updating the source robot later to `120` should not silently alter the authored `100` instance.
+
+Properties distinguish three explicit states:
+
+| Provenance | Meaning |
+| --- | --- |
+| `Class Default` | C++ class default value |
+| `Inherited Value` | Value coming from the referenced source `PackedScene` (including nested source overrides) |
+| `Authored Override` | Value explicitly authored on the scene instance in the current scene |
+
+### 3. Instance-Owned Override Storage and Engine API
+
+Overrides are owned by the **scene instance root** rather than storing an authored-property set on every regular `Node`. Regular nodes carry zero extra inheritance state.
+
+```cpp
+struct PropertyOverride {
+    NodePath target;       // "." for the instance root; relative path for descendants
+    std::string property;
+    Variant value;
+};
+
+struct SceneState::NodeData {
+    std::string type;
+    std::string name;
+    int parent;
+
+    Ref<PackedScene> instance;
+    std::vector<PropertyData> properties;       // used by regular nodes
+    std::vector<PropertyOverride> overrides;    // used by scene-instance nodes
+};
+```
+
+Because properties can be modified by Inspector edits, `SceneCommand`, C++ code, Python scripts, scene loading, and Play Mode physics sync—and because [`variant_data_model.cpp`](../src/gobot/editor/property_inspector/variant_data_model.cpp) currently short-circuits equal-value writes—override management must live in an explicit engine-level API shared by Inspector, `SceneCommand`, C++, and Python:
+
+```cpp
+SetPropertyOverride(target, property, value);
+ClearPropertyOverride(target, property);
+HasPropertyOverride(target, property);
+GetInheritedProperty(target, property);
+```
+
+Undo/Redo commands must record and restore **both** the property value and whether the override entry existed before the command.
+
+**Critical implementation invariants**:
+1. **Outermost instance ownership (nested instances)**: If `World.jscn` instances `Robot_A (G1.jscn)` which internally instances `Hand (Gripper.jscn)`, editing `Robot_A/arm/Hand/finger_joint` inside `World.jscn` must attach the override to the **outermost** scene instance root under the currently edited scene root (`Robot_A`, with target `arm/Hand/finger_joint`)—never to the inner `Hand` node, because `PackedScene::Pack` stops recursion at `Robot_A`.
+2. **Cached inherited-value lookup**: `GetInheritedProperty(target, property)` is queried during 60 FPS Inspector rendering and must **not** call `PackedScene::Instantiate()` per frame. Resolve inherited values from `PackedScene::GetState()` (or a read-only prototype lookup table invalidated when the source `PackedScene` reloads).
+3. **Resource dependency scanning**: `ResourceFormatSaverSceneInstance::FindSceneResources` in [`resource_format_scene.cpp`](../src/gobot/core/io/resource_format_scene.cpp) must traverse every `PropertyOverride::value` in addition to `node_data->instance` and `node_data->properties`, so overridden `Ref<Material>` or `Ref<Resource>` values are registered in `__EXT_RESOURCES__` / `__SUB_RESOURCES__`.
+4. **Ordered restoration for overrides**: Applying multiple overrides on the same target node (e.g., `Joint3D` limits and `joint_position`) must run through the same per-node property restoration priority and deferred-apply hooks introduced in P0.1, never arbitrary JSON key order.
+
+### 4. Top-Level Node Overrides First; Resource Replacement + `Make Unique`
+
+In the current model ([`physics_scene_compiler.cpp`](../src/gobot/physics/physics_scene_compiler.cpp)):
+- Primary joint tuning parameters (`drive_stiffness`, `drive_damping`, `effort_limit`, `gear`, `velocity_limit`) are direct properties on `Joint3D`.
+- Actuator dynamics parameters (`command_delay_steps`, `command_deadband`, `command_slew_rate`, `strength_scale`, `motor_velocity_limit`) live in `JointActuatorConfig`.
+
+Therefore, **P1 supports top-level node property overrides plus whole-resource replacement and `Make Unique`**, without implementing arbitrary nested resource sub-property override paths (such as `actuator_config.strength_scale`) in the first pass.
+
+Similarly, we will **not** prematurely split all `Joint3D` fields into separate `Resource` classes just to shrink the Inspector UI; Inspector density will be addressed first via reflection metadata (property groups, collapsible categories, units, ranges, and conditional visibility).
+
+### 5. `.jscn` Format v4 and Conservative v3 Migration
+
+Regular nodes continue using `properties`. Scene-instance nodes record authored overrides under `overrides`, using `"."` for the instance root and relative `NodePath` strings for descendant nodes (resource references keep existing `ExtResource` / `SubResource` encoding):
+
+```json
+{
+  "type": "Robot3D",
+  "name": "Robot_A",
+  "parent": 0,
+  "instance": {
+    "__TYPE__": "ExtResource",
+    "__ID__": "1_g1"
+  },
+  "overrides": {
+    ".": {
+      "position": [2.0, 0.0, 0.0]
+    },
+    "pelvis/left_hip/left_knee_joint": {
+      "drive_stiffness": 80.0,
+      "drive_damping": 4.0
+    }
+  }
+}
+```
+
+**v3 → v4 migration policy**: Legacy v3 files cannot distinguish which instance-root properties were intentionally authored versus merely captured on save. Migration must therefore be **conservative**: convert v3 instance-root `properties` into `"."` overrides so existing scenes preserve exact behavior without surprise drift. A separate editor/CLI cleanup action can later strip redundant overrides on demand.
+
+### 6. Runtime Play Mode Expansion Without Mutating Authoring State
+
+[`scene_play_session.cpp`](../src/gobot/editor/scene_play_session.cpp) currently expands instanced scenes for Play Mode via `ScopedExpandedSceneInstances`, which temporarily clears `scene_instance_` on authored nodes, calls `Pack` + `Instantiate`, and restores `scene_instance_`.
+
+Once overrides are owned by scene-instance nodes, mutating `scene_instance_` during cloning becomes fragile. `PackedScene::Pack` should instead take an explicit mode (e.g., `PackMode::Authoring` vs `PackMode::ExpandInstances`), removing `ScopedExpandedSceneInstances` and guaranteeing that Play Mode cloning preserves every applied override without touching authored instance state.
+
+---
+
+## Phased Implementation Plan
+
+| Phase | Scope | Primary Files |
+| --- | --- | --- |
+| **P0.1** | Decouple `PackedScene` from concrete node types: replace hardcoded `MeshInstance3D` / `Joint3D` / `Robot3D` branches with node serialization hooks / property restore priority metadata; add explicit `PackMode` (`Authoring` / `ExpandInstances`) and retire `ScopedExpandedSceneInstances` | [`packed_scene.cpp`](../src/gobot/scene/resources/packed_scene.cpp), [`node.hpp`](../include/gobot/scene/node.hpp), [`scene_play_session.cpp`](../src/gobot/editor/scene_play_session.cpp) |
+| **P0.2** | Introduce a `.jscn` version migration pipeline in the scene loader and build v3 compatibility regression tests | [`resource_format_scene.cpp`](../src/gobot/core/io/resource_format_scene.cpp), [`test_resource_format_scene.cpp`](../tests/core/io/test_resource_format_scene.cpp) |
+| **P1.1** | Implement instance-owned `PropertyOverride` storage, outermost-instance resolution, `SetPropertyOverride` / `ClearPropertyOverride` / `HasPropertyOverride` / cached `GetInheritedProperty`, and `FindSceneResources` override traversal | [`packed_scene.cpp`](../src/gobot/scene/resources/packed_scene.cpp), [`node.cpp`](../src/gobot/scene/node.cpp), [`resource_format_scene.cpp`](../src/gobot/core/io/resource_format_scene.cpp) |
+| **P1.2** | Implement `.jscn` v4 save/load, conservative v3 → v4 migration, ordered per-target override restoration, dangling-override preservation + warnings, and Undo/Redo commands restoring both value and override state | [`resource_format_scene.cpp`](../src/gobot/core/io/resource_format_scene.cpp), [`scene_command.cpp`](../src/gobot/scene/scene_command.cpp), [`variant_data_model.cpp`](../src/gobot/editor/property_inspector/variant_data_model.cpp) |
+| **P1.3** | Expand scene instances in `SceneTree` (selectable inherited nodes with Instance/Inherited/Override badges and read-only structure); update Inspector UI for property provenance highlighting (Default / Inherited / Authored Override), `Revert to Source`, `Reset to Default`, resource `Make Unique`, and unresolved/rejected override warning/delete/rebind panel | [`scene_editor_panel.cpp`](../src/gobot/editor/imgui/scene_editor_panel.cpp), [`editor_inspector.cpp`](../src/gobot/editor/property_inspector/editor_inspector.cpp), [`variant_data_model.cpp`](../src/gobot/editor/property_inspector/variant_data_model.cpp) |
+| **P1.4** | Add reflection metadata for Inspector groups, units, ranges, and conditional visibility; wire command-backed container editing (`SequenceContainerDataModel` / `AssociativeContainerDataModel`) and multi-object editing | [`editor_inspector.cpp`](../src/gobot/editor/property_inspector/editor_inspector.cpp), [`variant_data_model.cpp`](../src/gobot/editor/property_inspector/variant_data_model.cpp) |
+| **P2** | Support local child node additions inside scene instances (e.g., attaching cameras, grippers, sensors), semantic-name-assisted re-import override repair, and explicit `Flatten` / experiment snapshot export | [`packed_scene.cpp`](../src/gobot/scene/resources/packed_scene.cpp), [`edited_scene.cpp`](../src/gobot/editor/edited_scene.cpp) |
+| **P3** | Evaluate nested resource field overrides if required by real workflows; remove `SceneTree::s_singleton` dependency for independent multi-scene lifecycles; add `SceneTree` node groups/query indices | [`scene_tree.cpp`](../src/gobot/scene/scene_tree.cpp), [`packed_scene.cpp`](../src/gobot/scene/resources/packed_scene.cpp) |
+
+---
+
+## Core Acceptance Criteria (P1 Gate)
+
+Before P1 is considered complete, automated C++ tests must verify all of the following:
+
+1. **Multi-instance selective inheritance**:
+   - Instantiate the same robot `.jscn` three times in a world scene (`Robot_A`, `Robot_B`, `Robot_C`).
+   - Override `left_knee_joint.drive_stiffness` to `80` on `Robot_A` and `120` on `Robot_B`; leave `Robot_C` untouched.
+   - Save the world scene as `.jscn` v4 and reload it.
+   - Modify the source robot `.jscn` (`left_knee_joint.drive_stiffness = 150` and `left_knee_joint.drive_damping = 9`), reload the world scene, and assert:
+     - `Robot_A` retains `drive_stiffness = 80` and inherits `drive_damping = 9`;
+     - `Robot_B` retains `drive_stiffness = 120` and inherits `drive_damping = 9`;
+     - `Robot_C` inherits both `drive_stiffness = 150` and `drive_damping = 9`.
+2. **Equal-to-source authored intent**:
+   - Explicitly author `drive_stiffness = 100` when the source asset is also `100`, save, update source to `120`, reload, and assert the authored instance stays `100`.
+3. **Undo/Redo provenance fidelity**:
+   - Setting, modifying, and reverting an override restores both the runtime property value and `HasPropertyOverride(...)` across Undo/Redo.
+4. **Resource override serialization**:
+   - Overriding a descendant `MeshInstance3D` material or `Joint3D` `actuator_config` round-trips cleanly via `__EXT_RESOURCES__` / `__SUB_RESOURCES__` without mutating sibling instances.
+5. **Nested instance ownership**:
+   - Overriding a node inside a nested scene instance (`World` → `Robot` → `Gripper`) stores the override on the outermost instance (`Robot`) and round-trips through save/load.
+6. **Play Mode fidelity**:
+   - Starting and stopping `ScenePlaySession` applies all authored overrides to the runtime clone while leaving the edited scene's instance references and overrides intact.
+7. **Dangling override safety and v3 compatibility**:
+   - Renaming or reparenting a descendant in the source asset produces a logged warning while preserving the unresolved override data across save/load.
+   - Loading existing `.jscn` v3 fixtures migrates conservatively with zero behavioral regression.

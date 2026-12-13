@@ -540,6 +540,62 @@ TEST_F(TestScenePlaySession, runtime_clone_expands_scene_instance_children_for_p
     EXPECT_TRUE(robot_instance->GetSceneInstance().IsValid());
 }
 
+TEST_F(TestScenePlaySession, runtime_clone_preserves_live_descendant_edits_inside_nested_instances) {
+    auto* hand_prefab_root = gobot::Object::New<gobot::Node3D>();
+    hand_prefab_root->SetName("HandPrefab");
+    auto* finger_prefab = gobot::Object::New<gobot::Node3D>();
+    finger_prefab->SetName("Finger");
+    finger_prefab->SetPosition({0.0, 0.0, 0.0});
+    hand_prefab_root->AddChild(finger_prefab);
+    gobot::Ref<gobot::PackedScene> hand_prefab = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(hand_prefab->Pack(hand_prefab_root));
+    gobot::Object::Delete(hand_prefab_root);
+
+    auto* robot_prefab_root = gobot::Object::New<gobot::Node3D>();
+    robot_prefab_root->SetName("RobotPrefab");
+    gobot::Node* hand_node = hand_prefab->Instantiate();
+    ASSERT_NE(hand_node, nullptr);
+    hand_node->SetSceneInstance(hand_prefab);
+    robot_prefab_root->AddChild(hand_node);
+    gobot::Ref<gobot::PackedScene> robot_prefab = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(robot_prefab->Pack(robot_prefab_root));
+    gobot::Object::Delete(robot_prefab_root);
+
+    gobot::Node* robot_instance = robot_prefab->Instantiate();
+    ASSERT_NE(robot_instance, nullptr);
+    robot_instance->SetName("RobotInstance");
+    robot_instance->SetSceneInstance(robot_prefab);
+    root->AddChild(robot_instance);
+
+    ASSERT_EQ(robot_instance->GetChildCount(), 1);
+    gobot::Node* edited_hand = robot_instance->GetChild(0);
+    ASSERT_NE(edited_hand, nullptr);
+    ASSERT_EQ(edited_hand->GetChildCount(), 1);
+    auto* edited_finger = gobot::Object::PointerCastTo<gobot::Node3D>(edited_hand->GetChild(0));
+    ASSERT_NE(edited_finger, nullptr);
+    edited_finger->SetPosition({2.0, -1.0, 0.5});
+
+    ASSERT_TRUE(session.Start(root, context.get()));
+    ASSERT_NE(session.GetRuntimeRoot(), nullptr);
+    ASSERT_EQ(session.GetRuntimeRoot()->GetChildCount(), 1);
+
+    gobot::Node* runtime_robot = session.GetRuntimeRoot()->GetChild(0);
+    ASSERT_NE(runtime_robot, nullptr);
+    ASSERT_EQ(runtime_robot->GetChildCount(), 1);
+    gobot::Node* runtime_hand = runtime_robot->GetChild(0);
+    ASSERT_NE(runtime_hand, nullptr);
+    ASSERT_EQ(runtime_hand->GetChildCount(), 1);
+    auto* runtime_finger = gobot::Object::PointerCastTo<gobot::Node3D>(runtime_hand->GetChild(0));
+    ASSERT_NE(runtime_finger, nullptr);
+    EXPECT_TRUE(runtime_finger->GetPosition().isApprox(gobot::Vector3(2.0, -1.0, 0.5), CMP_EPSILON));
+    EXPECT_FALSE(runtime_robot->GetSceneInstance().IsValid());
+    EXPECT_FALSE(runtime_hand->GetSceneInstance().IsValid());
+
+    session.Stop();
+    EXPECT_EQ(robot_instance->GetSceneInstance().Get(), robot_prefab.Get());
+    EXPECT_EQ(edited_hand->GetSceneInstance().Get(), hand_prefab.Get());
+}
+
 TEST_F(TestScenePlaySession, runtime_clone_preserves_motion_robot_joint_positions) {
     auto* robot = gobot::Object::New<gobot::Robot3D>();
     robot->SetName("cartpole");
@@ -679,4 +735,146 @@ class Script(gobot.NodeScript):
     EXPECT_FALSE(messages[0].second);
     EXPECT_NE(messages[1].first.find("diagnostic warning"), std::string::npos);
     EXPECT_TRUE(messages[1].second);
+}
+
+TEST_F(TestScenePlaySession, p12_play_session_applies_authored_overrides_without_mutating_edited_instance) {
+    using namespace gobot;
+
+    auto* robot_src = Object::New<Robot3D>();
+    robot_src->SetName("G1");
+    auto* pelvis = Object::New<Node3D>();
+    pelvis->SetName("pelvis");
+    robot_src->AddChild(pelvis);
+    auto* knee_src = Object::New<Joint3D>();
+    knee_src->SetName("left_knee_joint");
+    knee_src->SetJointType(JointType::Revolute);
+    knee_src->SetLowerLimit(-2.0);
+    knee_src->SetUpperLimit(2.0);
+    knee_src->SetJointPosition(0.0);
+    knee_src->SetDriveStiffness(100.0);
+    pelvis->AddChild(knee_src);
+
+    auto robot_asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(robot_asset->Pack(robot_src));
+    Object::Delete(robot_src);
+
+    Node* edited_robot = robot_asset->Instantiate();
+    ASSERT_NE(edited_robot, nullptr);
+    edited_robot->SetName("Robot_A");
+    edited_robot->SetSceneInstance(robot_asset);
+    root->AddChild(edited_robot);
+
+    const NodePath knee_path("pelvis/left_knee_joint");
+    ASSERT_TRUE(edited_robot->SetPropertyOverride(NodePath("."), "position", Vector3(2.0, 0.0, 0.0)));
+    ASSERT_TRUE(edited_robot->SetPropertyOverride(knee_path, "drive_stiffness", 80.0));
+    ASSERT_TRUE(edited_robot->SetPropertyOverride(knee_path, "joint_position", 0.5));
+    context->MarkSceneClean();
+    ASSERT_FALSE(context->IsSceneDirty());
+
+    ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+    Node* runtime_root = session.GetRuntimeRoot();
+    ASSERT_NE(runtime_root, nullptr);
+    ASSERT_NE(runtime_root, root);
+
+    auto* runtime_robot = Object::PointerCastTo<Node3D>(runtime_root->GetNodeOrNull(NodePath("Robot_A")));
+    ASSERT_NE(runtime_robot, nullptr);
+    EXPECT_FALSE(runtime_robot->GetSceneInstance().IsValid());
+    EXPECT_TRUE(runtime_robot->GetPosition().isApprox(Vector3(2.0, 0.0, 0.0), CMP_EPSILON));
+
+    auto* runtime_knee = Object::PointerCastTo<Joint3D>(runtime_robot->GetNodeOrNull(knee_path));
+    ASSERT_NE(runtime_knee, nullptr);
+    EXPECT_DOUBLE_EQ(runtime_knee->GetDriveStiffness(), 80.0);
+    EXPECT_DOUBLE_EQ(runtime_knee->GetJointPosition(), 0.5);
+
+    // Mutate runtime clone during Play Mode.
+    runtime_knee->SetDriveStiffness(12.0);
+    runtime_knee->SetJointPosition(-0.25);
+
+    session.Stop();
+
+    // Edited scene preserves its scene_instance, authored overrides, values, and clean dirty state.
+    EXPECT_EQ(edited_robot->GetSceneInstance().Get(), robot_asset.Get());
+    EXPECT_EQ(edited_robot->GetPropertyOverrides().size(), 3u);
+    EXPECT_TRUE(edited_robot->HasPropertyOverride(NodePath("."), "position"));
+    EXPECT_TRUE(edited_robot->HasPropertyOverride(knee_path, "drive_stiffness"));
+    EXPECT_TRUE(edited_robot->HasPropertyOverride(knee_path, "joint_position"));
+    auto* edited_knee = Object::PointerCastTo<Joint3D>(edited_robot->GetNodeOrNull(knee_path));
+    ASSERT_NE(edited_knee, nullptr);
+    EXPECT_DOUBLE_EQ(edited_knee->GetDriveStiffness(), 80.0);
+    EXPECT_DOUBLE_EQ(edited_knee->GetJointPosition(), 0.5);
+    EXPECT_FALSE(context->IsSceneDirty());
+}
+
+TEST_F(TestScenePlaySession, p12f_play_mode_script_transforms_and_motion_mode_clone_fidelity) {
+    using namespace gobot;
+
+    auto script = MakeScript("scripts/move_runtime_transform.py", R"PY(
+import gobot
+
+class Script(gobot.NodeScript):
+    def _ready(self):
+        self.node.set_transform([4.0, 5.0, 6.0], [1.0, 0.0, 0.0, 0.0])
+        child = self.node.find("MoverChild")
+        if child is not None:
+            child.set_global_transform([10.0, 5.0, 6.0], [1.0, 0.0, 0.0, 0.0])
+)PY");
+
+    auto* mover = Object::New<Node3D>();
+    mover->SetName("Mover");
+    mover->SetScript(script);
+    auto* mover_child = Object::New<Node3D>();
+    mover_child->SetName("MoverChild");
+    mover->AddChild(mover_child);
+    root->AddChild(mover);
+
+    // Motion-mode robot instance with overridden joint_position.
+    auto* bot_src = Object::New<Robot3D>();
+    bot_src->SetName("SliderBot");
+    auto* slider_src = Object::New<Joint3D>();
+    slider_src->SetName("Slider");
+    slider_src->SetJointType(JointType::Prismatic);
+    slider_src->SetAxis(Vector3(1.0, 0.0, 0.0));
+    slider_src->SetLowerLimit(0.0);
+    slider_src->SetUpperLimit(10.0);
+    bot_src->AddChild(slider_src);
+    auto* link_src = Object::New<Node3D>();
+    link_src->SetName("Link");
+    slider_src->AddChild(link_src);
+    auto bot_asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(bot_asset->Pack(bot_src));
+    Object::Delete(bot_src);
+
+    Node* edited_bot = bot_asset->Instantiate();
+    ASSERT_NE(edited_bot, nullptr);
+    edited_bot->SetSceneInstance(bot_asset);
+    root->AddChild(edited_bot);
+    ASSERT_TRUE(edited_bot->SetPropertyOverride(NodePath("."), "mode", RobotMode::Motion));
+    ASSERT_TRUE(edited_bot->SetPropertyOverride(NodePath("Slider"), "joint_position", 2.0));
+
+    context->MarkSceneClean();
+    ASSERT_FALSE(context->IsSceneDirty());
+    ASSERT_FALSE(context->CanUndoSceneCommand());
+
+    ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+    Node* runtime_root = session.GetRuntimeRoot();
+    ASSERT_NE(runtime_root, nullptr);
+
+    auto* runtime_mover = Object::PointerCastTo<Node3D>(runtime_root->GetNodeOrNull(NodePath("Mover")));
+    auto* runtime_child = Object::PointerCastTo<Node3D>(runtime_root->GetNodeOrNull(NodePath("Mover/MoverChild")));
+    ASSERT_NE(runtime_mover, nullptr);
+    ASSERT_NE(runtime_child, nullptr);
+    EXPECT_TRUE(runtime_mover->GetPosition().isApprox(Vector3(4.0, 5.0, 6.0), 1.0e-5));
+    EXPECT_TRUE(runtime_child->GetPosition().isApprox(Vector3(6.0, 0.0, 0.0), 1.0e-5));
+
+    auto* runtime_link = Object::PointerCastTo<Node3D>(runtime_root->GetNodeOrNull(NodePath("SliderBot/Slider/Link")));
+    ASSERT_NE(runtime_link, nullptr);
+    EXPECT_NEAR(runtime_link->GetPosition().x(), 2.0, 1.0e-5);
+
+    session.Stop();
+
+    // Edited scene transforms and undo stack must be untouched by Play Mode script calls.
+    EXPECT_TRUE(mover->GetPosition().isApprox(Vector3::Zero(), 1.0e-6));
+    EXPECT_TRUE(mover_child->GetPosition().isApprox(Vector3::Zero(), 1.0e-6));
+    EXPECT_FALSE(context->IsSceneDirty());
+    EXPECT_FALSE(context->CanUndoSceneCommand());
 }
