@@ -66,6 +66,28 @@ def _canonical_task_identity(cfg):
             command.pop('low_speed_straight_speed_range', None)
         if command.get('low_speed_straight_start_step') == 0:
             command.pop('low_speed_straight_start_step', None)
+        if command.get('rel_low_speed_envs') == 0.0:
+            command.pop('rel_low_speed_envs', None)
+        if command.get('low_speed_start_step') == 0:
+            command.pop('low_speed_start_step', None)
+        for key, default_tuple in (
+            ('low_speed_mode_probabilities', (0.40, 0.40, 0.10, 0.10)),
+            ('low_speed_straight_range', (0.08, 0.30)),
+            ('low_speed_turn_range', (0.18, 0.65)),
+            ('low_speed_lateral_range', (0.15, 0.28)),
+            ('low_speed_mixed_lin_vel_x', (-0.30, 0.40)),
+            ('low_speed_mixed_lin_vel_y', (-0.20, 0.20)),
+            ('low_speed_mixed_ang_vel_z', (-0.40, 0.40)),
+        ):
+            if (
+                isinstance(command.get(key), (tuple, list))
+                and tuple(command[key]) == default_tuple
+            ):
+                command.pop(key, None)
+        if command.get('low_speed_straight_backward_prob') == 0.5:
+            command.pop('low_speed_straight_backward_prob', None)
+        if command.get('low_speed_min_magnitude') == 0.10:
+            command.pop('low_speed_min_magnitude', None)
     rewards = task_identity.get('rewards')
     if isinstance(rewards, dict):
         # Omit opt-in Step 2C low-speed narrow-kernel defaults so unchanged

@@ -503,6 +503,38 @@ public:
                  static_cast<RealType>(low_speed_straight_speed_max)});
     }
 
+    void SetCommandLowSpeedSampling(double rel_low_speed_envs,
+                                    const std::array<double, 4>& mode_probabilities,
+                                    const std::array<double, 2>& straight_range,
+                                    double straight_backward_prob,
+                                    const std::array<double, 2>& turn_range,
+                                    const std::array<double, 2>& lateral_range,
+                                    const std::array<double, 2>& mixed_lin_vel_x,
+                                    const std::array<double, 2>& mixed_lin_vel_y,
+                                    const std::array<double, 2>& mixed_ang_vel_z,
+                                    double min_magnitude) {
+        batch_runtime_.CommandRuntime().SetLowSpeedSampling(
+                static_cast<RealType>(rel_low_speed_envs),
+                {static_cast<RealType>(mode_probabilities[0]),
+                 static_cast<RealType>(mode_probabilities[1]),
+                 static_cast<RealType>(mode_probabilities[2]),
+                 static_cast<RealType>(mode_probabilities[3])},
+                {static_cast<RealType>(straight_range[0]),
+                 static_cast<RealType>(straight_range[1])},
+                static_cast<RealType>(straight_backward_prob),
+                {static_cast<RealType>(turn_range[0]),
+                 static_cast<RealType>(turn_range[1])},
+                {static_cast<RealType>(lateral_range[0]),
+                 static_cast<RealType>(lateral_range[1])},
+                {static_cast<RealType>(mixed_lin_vel_x[0]),
+                 static_cast<RealType>(mixed_lin_vel_x[1])},
+                {static_cast<RealType>(mixed_lin_vel_y[0]),
+                 static_cast<RealType>(mixed_lin_vel_y[1])},
+                {static_cast<RealType>(mixed_ang_vel_z[0]),
+                 static_cast<RealType>(mixed_ang_vel_z[1])},
+                static_cast<RealType>(min_magnitude));
+    }
+
     void SetSteppingGateDebounce(double debounce_s) {
         batch_runtime_.SetSteppingGateDebounce(static_cast<RealType>(debounce_s));
     }
@@ -1289,6 +1321,18 @@ void RegisterManualLocomotionBatchBindings(py::module_& module, PyAppContextClas
                  py::arg("rel_low_speed_straight_envs"),
                  py::arg("low_speed_straight_speed_min"),
                  py::arg("low_speed_straight_speed_max"))
+            .def("set_command_low_speed_sampling",
+                 &PyLocomotionBatchView::SetCommandLowSpeedSampling,
+                 py::arg("rel_low_speed_envs"),
+                 py::arg("mode_probabilities"),
+                 py::arg("straight_range"),
+                 py::arg("straight_backward_prob"),
+                 py::arg("turn_range"),
+                 py::arg("lateral_range"),
+                 py::arg("mixed_lin_vel_x"),
+                 py::arg("mixed_lin_vel_y"),
+                 py::arg("mixed_ang_vel_z"),
+                 py::arg("min_magnitude"))
             .def("set_stepping_gate_debounce",
                  &PyLocomotionBatchView::SetSteppingGateDebounce,
                  py::arg("debounce_s"))

@@ -131,6 +131,16 @@ void LocomotionCommandRuntime::Configure(const LocomotionCommandConfig& config) 
             ClampRatio(config.stand_exit_turn_in_place_probability);
     SetLowSpeedStraightSampling(config.low_speed_straight_environment_ratio,
                                 config.low_speed_straight_speed_range);
+    SetLowSpeedSampling(config.low_speed_environment_ratio,
+                        config.low_speed_mode_probabilities,
+                        config.low_speed_straight_range,
+                        config.low_speed_straight_backward_probability,
+                        config.low_speed_turn_range,
+                        config.low_speed_lateral_range,
+                        config.low_speed_mixed_linear_velocity_x,
+                        config.low_speed_mixed_linear_velocity_y,
+                        config.low_speed_mixed_angular_velocity_z,
+                        config.low_speed_min_magnitude);
     SetRunSampling(config.run_environment_ratio, config.run_velocity_x);
     config_.zero_small_xy_threshold = std::max<RealType>(0.0, config.zero_small_xy_threshold);
 
@@ -172,6 +182,71 @@ void LocomotionCommandRuntime::SetLowSpeedStraightSampling(
     config_.low_speed_straight_environment_ratio =
             ClampRatio(low_speed_straight_environment_ratio);
     config_.low_speed_straight_speed_range = {speed_range[0], speed_range[1]};
+}
+
+void LocomotionCommandRuntime::SetLowSpeedSampling(
+        RealType low_speed_environment_ratio,
+        const std::array<RealType, 4>& mode_probabilities,
+        const std::array<RealType, 2>& straight_range,
+        RealType straight_backward_probability,
+        const std::array<RealType, 2>& turn_range,
+        const std::array<RealType, 2>& lateral_range,
+        const std::array<RealType, 2>& mixed_linear_velocity_x,
+        const std::array<RealType, 2>& mixed_linear_velocity_y,
+        const std::array<RealType, 2>& mixed_angular_velocity_z,
+        RealType min_magnitude) {
+    if (!std::isfinite(low_speed_environment_ratio) ||
+        low_speed_environment_ratio < 0.0 ||
+        low_speed_environment_ratio > 1.0) {
+        throw std::invalid_argument(
+                "low_speed_environment_ratio must be finite and within [0, 1]");
+    }
+    RealType prob_sum = 0.0;
+    for (const auto p : mode_probabilities) {
+        if (!std::isfinite(p) || p < 0.0) {
+            throw std::invalid_argument(
+                    "low_speed_mode_probabilities must be finite and nonnegative");
+        }
+        prob_sum += p;
+    }
+    if (std::abs(prob_sum - 1.0) > 1.0e-6) {
+        throw std::invalid_argument("low_speed_mode_probabilities must sum to one");
+    }
+    auto check_pos_range = [](const std::array<RealType, 2>& r, const char* name) {
+        if (!std::isfinite(r[0]) || !std::isfinite(r[1]) || r[0] <= 0.0 || r[1] < r[0]) {
+            throw std::invalid_argument(std::string(name) + " must satisfy 0 < min <= max");
+        }
+    };
+    auto check_ordered_range = [](const std::array<RealType, 2>& r, const char* name) {
+        if (!std::isfinite(r[0]) || !std::isfinite(r[1]) || r[1] < r[0]) {
+            throw std::invalid_argument(std::string(name) + " must satisfy min <= max");
+        }
+    };
+    check_pos_range(straight_range, "low_speed_straight_range");
+    check_pos_range(turn_range, "low_speed_turn_range");
+    check_pos_range(lateral_range, "low_speed_lateral_range");
+    check_ordered_range(mixed_linear_velocity_x, "low_speed_mixed_linear_velocity_x");
+    check_ordered_range(mixed_linear_velocity_y, "low_speed_mixed_linear_velocity_y");
+    check_ordered_range(mixed_angular_velocity_z, "low_speed_mixed_angular_velocity_z");
+    if (!std::isfinite(straight_backward_probability) ||
+        straight_backward_probability < 0.0 ||
+        straight_backward_probability > 1.0) {
+        throw std::invalid_argument(
+                "low_speed_straight_backward_probability must be finite and within [0, 1]");
+    }
+    if (!std::isfinite(min_magnitude) || min_magnitude < 0.0) {
+        throw std::invalid_argument("low_speed_min_magnitude must be finite and nonnegative");
+    }
+    config_.low_speed_environment_ratio = ClampRatio(low_speed_environment_ratio);
+    config_.low_speed_mode_probabilities = mode_probabilities;
+    config_.low_speed_straight_range = straight_range;
+    config_.low_speed_straight_backward_probability = ClampRatio(straight_backward_probability);
+    config_.low_speed_turn_range = turn_range;
+    config_.low_speed_lateral_range = lateral_range;
+    config_.low_speed_mixed_linear_velocity_x = mixed_linear_velocity_x;
+    config_.low_speed_mixed_linear_velocity_y = mixed_linear_velocity_y;
+    config_.low_speed_mixed_angular_velocity_z = mixed_angular_velocity_z;
+    config_.low_speed_min_magnitude = min_magnitude;
 }
 
 bool LocomotionCommandRuntime::IsConfigured() const {
@@ -424,6 +499,126 @@ void LocomotionCommandRuntime::SampleLowSpeedStraight(std::size_t environment_in
     turn_in_place_environment_mask_[environment_index] = 0;
 }
 
+void LocomotionCommandRuntime::SampleLowSpeedModes(std::size_t environment_index) {
+    const std::size_t offset = environment_index * kCommandDimension;
+    const float draw = Uniform(environment_index, 0.0f, 1.0f);
+    std::size_t mode = 3;
+    RealType cumulative = 0.0;
+    for (std::size_t idx = 0; idx < 4; ++idx) {
+        cumulative += config_.low_speed_mode_probabilities[idx];
+        if (draw < cumulative) {
+            mode = idx;
+            break;
+        }
+    }
+    commands_[offset + 0] = 0.0f;
+    commands_[offset + 1] = 0.0f;
+    commands_[offset + 2] = 0.0f;
+
+    auto sample_signed_axis = [&](std::size_t axis,
+                                  float axis_min,
+                                  float axis_max,
+                                  const std::array<RealType, 2>& mag_range,
+                                  float negative_prob) {
+        const float pos_max = std::max(0.0f, axis_max);
+        const float neg_max = std::max(0.0f, -axis_min);
+        const float speed_low = std::max(0.0f, static_cast<float>(mag_range[0]));
+        const float speed_high = std::max(speed_low, static_cast<float>(mag_range[1]));
+        if (pos_max <= 0.0f && neg_max <= 0.0f) {
+            commands_[offset + axis] = 0.0f;
+            return;
+        }
+        float sign = 1.0f;
+        float avail_max = pos_max;
+        if (pos_max > 0.0f && neg_max > 0.0f) {
+            sign = Uniform(environment_index, 0.0f, 1.0f) < negative_prob ? -1.0f : 1.0f;
+            avail_max = sign > 0.0f ? pos_max : neg_max;
+        } else if (neg_max > 0.0f) {
+            sign = -1.0f;
+            avail_max = neg_max;
+        }
+        const float hi = std::min(avail_max, speed_high);
+        const float lo = std::min(hi, speed_low);
+        commands_[offset + axis] = sign * Uniform(environment_index, lo, hi);
+    };
+
+    if (mode == 0) {
+        sample_signed_axis(
+                0,
+                ranges_[LinearVelocityXMin],
+                ranges_[LinearVelocityXMax],
+                config_.low_speed_straight_range,
+                static_cast<float>(config_.low_speed_straight_backward_probability));
+    } else if (mode == 1) {
+        sample_signed_axis(
+                2,
+                ranges_[AngularVelocityZMin],
+                ranges_[AngularVelocityZMax],
+                config_.low_speed_turn_range,
+                0.5f);
+    } else if (mode == 2) {
+        sample_signed_axis(
+                1,
+                ranges_[LinearVelocityYMin],
+                ranges_[LinearVelocityYMax],
+                config_.low_speed_lateral_range,
+                0.5f);
+    } else {
+        auto clamp_range = [](const std::array<RealType, 2>& box, float rmin, float rmax) {
+            float lo = std::max(rmin, static_cast<float>(box[0]));
+            float hi = std::min(rmax, static_cast<float>(box[1]));
+            if (lo > hi) {
+                lo = std::clamp(0.0f, rmin, rmax);
+                hi = lo;
+            }
+            return std::array<float, 2>{lo, hi};
+        };
+        const auto bx = clamp_range(
+                config_.low_speed_mixed_linear_velocity_x,
+                ranges_[LinearVelocityXMin],
+                ranges_[LinearVelocityXMax]);
+        const auto by = clamp_range(
+                config_.low_speed_mixed_linear_velocity_y,
+                ranges_[LinearVelocityYMin],
+                ranges_[LinearVelocityYMax]);
+        const auto bw = clamp_range(
+                config_.low_speed_mixed_angular_velocity_z,
+                ranges_[AngularVelocityZMin],
+                ranges_[AngularVelocityZMax]);
+        float vx = Uniform(environment_index, bx[0], bx[1]);
+        float vy = Uniform(environment_index, by[0], by[1]);
+        float wz = Uniform(environment_index, bw[0], bw[1]);
+        const float floor = static_cast<float>(config_.low_speed_min_magnitude);
+        if (floor > 0.0f) {
+            float mag = std::hypot(vx, vy) + std::abs(wz);
+            if (mag < 1.0e-6f) {
+                if (bx[1] > 0.0f) {
+                    vx = std::min(floor, bx[1]);
+                } else if (bx[0] < 0.0f) {
+                    vx = -std::min(floor, -bx[0]);
+                }
+            } else if (mag < floor) {
+                const float scale = floor / mag;
+                vx = std::clamp(vx * scale, ranges_[LinearVelocityXMin], ranges_[LinearVelocityXMax]);
+                vy = std::clamp(vy * scale, ranges_[LinearVelocityYMin], ranges_[LinearVelocityYMax]);
+                wz = std::clamp(wz * scale, ranges_[AngularVelocityZMin], ranges_[AngularVelocityZMax]);
+            }
+        }
+        commands_[offset + 0] = vx;
+        commands_[offset + 1] = vy;
+        commands_[offset + 2] = wz;
+    }
+
+    for (std::size_t axis = 0; axis < kCommandDimension; ++axis) {
+        world_commands_[offset + axis] = commands_[offset + axis];
+    }
+    heading_environment_mask_[environment_index] = 0;
+    world_environment_mask_[environment_index] = 0;
+    forward_environment_mask_[environment_index] = 0;
+    run_environment_mask_[environment_index] = 0;
+    turn_in_place_environment_mask_[environment_index] = (mode == 1) ? 1 : 0;
+}
+
 void LocomotionCommandRuntime::UpdateTransitionState(
         std::size_t environment_index,
         bool is_reset,
@@ -627,6 +822,16 @@ void LocomotionCommandRuntime::Resample(std::size_t environment_index, bool is_r
         if (Uniform(environment_index, 0.0f, 1.0f) <=
             static_cast<float>(config_.low_speed_straight_environment_ratio)) {
             SampleLowSpeedStraight(environment_index);
+        }
+    }
+    if (config_.low_speed_environment_ratio > 0.0 &&
+        standing_environment_mask_[environment_index] == 0 &&
+        forward_environment_mask_[environment_index] == 0 &&
+        run_environment_mask_[environment_index] == 0 &&
+        turn_in_place_environment_mask_[environment_index] == 0) {
+        if (Uniform(environment_index, 0.0f, 1.0f) <=
+            static_cast<float>(config_.low_speed_environment_ratio)) {
+            SampleLowSpeedModes(environment_index);
         }
     }
     if (standing_environment_mask_[environment_index] != 0) {

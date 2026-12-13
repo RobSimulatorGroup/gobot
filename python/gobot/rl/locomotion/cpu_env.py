@@ -537,6 +537,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         self.common_step_counter += 1
         self.profile_step_counter += 1
         self._sync_low_speed_straight_sampling()
+        self._sync_low_speed_sampling()
         motion_before = None
         if self._motion_spec is not None:
             from .motion import motion_features
@@ -593,6 +594,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             from .ops.training_log import (
                 command_band_statistics,
                 command_step_statistics,
+                exact_low_speed_mode_statistics,
                 low_speed_kernel_statistics,
                 step_statistics,
             )
@@ -607,6 +609,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                     angular_velocity=_quat_rotate_inv_batch(np.asarray(batch_state.base_angular_velocity), np.asarray(batch_state.base_quaternion)), command=self.command_b),
                 "command_metrics": command_step_statistics(np, command=self.command_b),
                 "command_band_sums": command_band_statistics(np, command=self.command_b),
+                "exact_low_speed_frames": exact_low_speed_mode_statistics(np, command=self.command_b),
             }
             if self._last_low_speed_kernel is not None:
                 reward_cfg = self.cfg_obj.rewards
@@ -1302,6 +1305,8 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             low_speed_straight_speed_max=command_cfg.low_speed_straight_speed_range[1],
         )
         self._applied_low_speed_straight_prob = self._effective_low_speed_straight_prob()
+        self._applied_low_speed_prob = None
+        self._sync_low_speed_sampling(force=True)
         self._apply_command_curriculum()
 
     def _effective_low_speed_straight_prob(self) -> float:
@@ -1329,6 +1334,42 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             low_speed_straight_speed_max=speed_hi,
         )
         self._applied_low_speed_straight_prob = prob
+
+    def _effective_low_speed_prob(self) -> float:
+        command_cfg = self.cfg_obj.command
+        prob = float(command_cfg.rel_low_speed_envs)
+        if prob <= 0.0:
+            return 0.0
+        if (
+            command_cfg.low_speed_start_step > 0
+            and self.common_step_counter < command_cfg.low_speed_start_step
+        ):
+            return 0.0
+        return prob
+
+    def _sync_low_speed_sampling(self, *, force: bool = False) -> None:
+        if not hasattr(self, "backend"):
+            return
+        prob = self._effective_low_speed_prob()
+        if not force and getattr(self, "_applied_low_speed_prob", None) == prob:
+            return
+        command_cfg = self.cfg_obj.command
+        if prob <= 0.0 and not hasattr(getattr(self.backend, "_view", None), "set_command_low_speed_sampling"):
+            self._applied_low_speed_prob = 0.0
+            return
+        self.backend.set_command_low_speed_sampling(
+            rel_low_speed_envs=prob,
+            mode_probabilities=command_cfg.low_speed_mode_probabilities,
+            straight_range=command_cfg.low_speed_straight_range,
+            straight_backward_prob=command_cfg.low_speed_straight_backward_prob,
+            turn_range=command_cfg.low_speed_turn_range,
+            lateral_range=command_cfg.low_speed_lateral_range,
+            mixed_lin_vel_x=command_cfg.low_speed_mixed_lin_vel_x,
+            mixed_lin_vel_y=command_cfg.low_speed_mixed_lin_vel_y,
+            mixed_ang_vel_z=command_cfg.low_speed_mixed_ang_vel_z,
+            min_magnitude=command_cfg.low_speed_min_magnitude,
+        )
+        self._applied_low_speed_prob = prob
 
     def _initialize_spawn_assignments(self) -> None:
         rows, cols = self._spawn_grid_shape
@@ -1388,6 +1429,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 run_velocity_x_max=self.cfg_obj.command.run_velocity_x[1],
             )
             self._sync_low_speed_straight_sampling()
+            self._sync_low_speed_sampling()
 
     def _reset_all(self):
         env_ids = np.arange(self.num_envs, dtype=np.int64)
