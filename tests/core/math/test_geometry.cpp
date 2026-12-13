@@ -120,6 +120,47 @@ TEST(TestGeometry, test_affine) {
     ASSERT_FLOAT_EQ(affine.GetEulerAngle(EulerOrder::SZYX).z(), euler_angle.z());
 }
 
+TEST(TestGeometry, affine_euler_and_quaternion_preserve_nonuniform_and_signed_scale) {
+    using namespace gobot;
+    const Vector3 euler_rad{DEG_TO_RAD(30.0), DEG_TO_RAD(20.0), DEG_TO_RAD(10.0)};
+    const std::vector<Vector3> scales{
+            {1.0, 1.0, 1.0},
+            {1.0, 2.0, 3.0},
+            {0.01, 5.0, 0.25},
+            {-1.0, 2.0, 3.0},
+            {-1.0, -2.0, 3.0},
+            {-1.0, -2.0, -3.0},
+            {1.0, 0.0, 3.0},
+            {1.0, 0.0, 0.0},
+            {0.0, 0.0, 0.0}};
+
+    for (const EulerOrder order : {EulerOrder::SXYZ, EulerOrder::RXYZ, EulerOrder::RZYX, EulerOrder::SZYX}) {
+        for (const Vector3& scale : scales) {
+            Affine3 original = Affine3::Identity();
+            original.translation() = Vector3{1.5, -2.5, 0.75};
+            original.SetEulerAngleScaled(euler_rad, scale, order);
+
+            const Vector3 extracted_scale = original.GetScale();
+            const Vector3 extracted_euler = original.GetEulerAngle(order);
+            const Quaternion extracted_quat = original.GetQuaternion();
+            ASSERT_TRUE(extracted_euler.allFinite());
+            ASSERT_TRUE(extracted_scale.allFinite());
+            ASSERT_TRUE(std::isfinite(extracted_quat.w()) && extracted_quat.vec().allFinite());
+            EXPECT_NEAR(extracted_quat.norm(), 1.0, 1.0e-5);
+
+            Affine3 from_euler = Affine3::Identity();
+            from_euler.translation() = original.translation();
+            from_euler.SetEulerAngleScaled(extracted_euler, extracted_scale, order);
+            EXPECT_TRUE(from_euler.matrix().isApprox(original.matrix(), 1.0e-5));
+
+            Affine3 from_quat = Affine3::Identity();
+            from_quat.translation() = original.translation();
+            from_quat.SetQuaternionScaled(extracted_quat, extracted_scale);
+            EXPECT_TRUE(from_quat.matrix().isApprox(original.matrix(), 1.0e-5));
+        }
+    }
+}
+
 TEST(TestGeometry, triangle_mesh_accepts_slender_nonzero_area_faces) {
     const std::vector<std::uint32_t> indices{0, 1, 2};
     std::string error;

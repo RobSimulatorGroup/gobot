@@ -692,8 +692,9 @@ TEST_F(TestResourceFormatScene, packed_scene_saves_child_scene_as_external_insta
     auto* child_instance_root = gobot::Object::PointerCastTo<gobot::Node3D>(child_instance_node);
     ASSERT_NE(child_instance_root, nullptr);
     child_instance_root->SetName("robot");
-    child_instance_root->SetPosition({4.0f, 5.0f, 6.0f});
     child_instance_root->SetSceneInstance(child_scene);
+    ASSERT_TRUE(child_instance_root->SetPropertyOverride(
+            gobot::NodePath("."), "position", gobot::Vector3(4.0, 5.0, 6.0)));
     parent_root->AddChild(child_instance_root);
 
     gobot::Ref<gobot::PackedScene> parent_scene = gobot::MakeRef<gobot::PackedScene>();
@@ -709,10 +710,13 @@ TEST_F(TestResourceFormatScene, packed_scene_saves_child_scene_as_external_insta
     ASSERT_TRUE(input.is_open());
     gobot::Json saved_json;
     input >> saved_json;
+    ASSERT_EQ(saved_json["__VERSION__"], gobot::kSceneDocumentCurrentVersion);
     ASSERT_EQ(saved_json["__EXT_RESOURCES__"].size(), 1);
     EXPECT_EQ(saved_json["__EXT_RESOURCES__"][0]["__PATH__"], "res://robot_asset.jscn");
     ASSERT_EQ(saved_json["__NODES__"].size(), 2);
     EXPECT_TRUE(saved_json["__NODES__"][1].contains("instance"));
+    EXPECT_TRUE(saved_json["__NODES__"][1].contains("overrides"));
+    EXPECT_FALSE(saved_json["__NODES__"][1].contains("properties"));
     EXPECT_EQ(saved_json["__NODES__"][1]["name"], "robot");
 
     gobot::Ref<gobot::Resource> loaded_resource = gobot::ResourceLoader::Load(
@@ -804,8 +808,9 @@ TEST_F(TestResourceFormatScene, packed_scene_instance_node_is_serialized_as_blac
     auto* instance_root = gobot::Object::PointerCastTo<gobot::Node3D>(instance_node);
     ASSERT_NE(instance_root, nullptr);
     instance_root->SetName("RobotInWorld");
-    instance_root->SetPosition({7.0f, 8.0f, 9.0f});
     instance_root->SetSceneInstance(child_scene);
+    ASSERT_TRUE(instance_root->SetPropertyOverride(
+            gobot::NodePath("."), "position", gobot::Vector3(7.0, 8.0, 9.0)));
     world_root->AddChild(instance_root);
 
     gobot::Ref<gobot::PackedScene> world_scene = gobot::MakeRef<gobot::PackedScene>();
@@ -823,10 +828,12 @@ TEST_F(TestResourceFormatScene, packed_scene_instance_node_is_serialized_as_blac
         EXPECT_NE(node_data->name, "InternalAssetMesh");
     }
 
+    EXPECT_TRUE(instance_data->properties.empty());
     bool stored_position = false;
-    for (const auto& property : instance_data->properties) {
-        if (property.name == "position") {
-            gobot::Vector3 position = property.value.convert<gobot::Vector3>();
+    for (const auto& property_override : instance_data->overrides) {
+        if (static_cast<std::string>(property_override.target) == "." &&
+            property_override.property == "position") {
+            gobot::Vector3 position = property_override.value.convert<gobot::Vector3>();
             EXPECT_TRUE(position.isApprox(gobot::Vector3(7.0f, 8.0f, 9.0f), CMP_EPSILON));
             stored_position = true;
         }
@@ -1988,13 +1995,13 @@ TEST_F(TestResourceFormatScene, v3_scene_and_resource_documents_load_without_mod
     EXPECT_EQ(read_file_bytes(material_disk_path), raw_material);
     EXPECT_EQ(read_file_bytes(scene_disk_path), raw_scene);
 
-    // Saving continues writing format version 3.
+    // Saving writes the current format version (v4).
     const std::string resaved_path = "res://p02_v3_scene_resaved.jscn";
     ASSERT_TRUE(ResourceSaver::Save(loaded_scene, resaved_path));
     const Json resaved_json = LoadJsonFile(project_settings.GlobalizePath(resaved_path));
     ASSERT_TRUE(resaved_json.contains("__VERSION__"));
     EXPECT_EQ(resaved_json["__VERSION__"], kSceneDocumentCurrentVersion);
-    EXPECT_EQ(kSceneDocumentCurrentVersion, 3);
+    EXPECT_EQ(kSceneDocumentCurrentVersion, 4);
 }
 
 TEST_F(TestResourceFormatScene, rejects_unsupported_legacy_future_and_malformed_document_versions) {
@@ -2012,7 +2019,7 @@ TEST_F(TestResourceFormatScene, rejects_unsupported_legacy_future_and_malformed_
             "0",                    // unsupported legacy
             "1",                    // unsupported legacy
             "2",                    // unsupported legacy
-            "4",                    // unsupported future
+            "5",                    // unsupported future
             "99",                   // unsupported future
             "18446744073709551615", // uint64 future overflow
             "\"3\"",                // string
@@ -2120,7 +2127,7 @@ TEST_F(TestResourceFormatScene, version_migration_runs_before_external_resource_
     {
         std::ofstream out(bad_scene_disk_path, std::ios::binary | std::ios::trunc);
         out << R"JSON({
-    "__VERSION__": 4,
+    "__VERSION__": 5,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [
@@ -2211,11 +2218,11 @@ TEST_F(TestResourceFormatScene, nested_scene_or_resource_version_failure_aborts_
     ASSERT_TRUE(cached_mat_before.IsValid());
     ASSERT_EQ(initial_world->GetState()->GetNodeCount(), 2u);
 
-    // Corrupt nested child scene to unsupported future version 4; Replace reload must fail cleanly
+    // Corrupt nested child scene to unsupported future version 5; Replace reload must fail cleanly
     // without polluting any cached parent/child/material resources.
     const std::string child_disk_path = project_settings.GlobalizePath(child_path);
     Json child_json = LoadJsonFile(child_disk_path);
-    child_json["__VERSION__"] = 4;
+    child_json["__VERSION__"] = 5;
     const std::string bad_child_text = child_json.dump(4);
     {
         std::ofstream out(child_disk_path, std::ios::binary | std::ios::trunc);
@@ -2361,11 +2368,10 @@ TEST_F(TestResourceFormatScene, scene_document_migration_pipeline_runs_steps_in_
     EXPECT_EQ(intact_doc, original_snapshot);
 }
 
-TEST_F(TestResourceFormatScene, p11_v3_saver_rejects_scene_with_overrides_and_preserves_existing_file) {
+TEST_F(TestResourceFormatScene, p12_v4_saver_round_trips_root_and_descendant_overrides_and_expanded_mode) {
     using namespace gobot;
 
-    // 1. Save a valid v3 source robot/joint asset.
-    const std::string asset_path = "res://p11_v3_reject_asset.jscn";
+    const std::string asset_path = "res://p12_v4_roundtrip_asset.jscn";
     auto* source = Object::New<Joint3D>();
     source->SetName("Root");
     source->SetDriveStiffness(100.0);
@@ -2380,76 +2386,1133 @@ TEST_F(TestResourceFormatScene, p11_v3_saver_rejects_scene_with_overrides_and_pr
     asset->SetPath(asset_path, true);
     ASSERT_TRUE(ResourceSaver::Save(asset, asset_path));
 
-    // 2. Save an initial valid v3 world scene without overrides so we can verify preservation on disk.
-    const std::string world_path = "res://p11_v3_reject_world.jscn";
-    const std::string world_disk_path = project_settings.GlobalizePath(world_path);
-    {
-        auto* clean_instance = asset->Instantiate();
-        ASSERT_NE(clean_instance, nullptr);
-        clean_instance->SetSceneInstance(asset);
-        auto clean_world = MakeRef<PackedScene>();
-        ASSERT_TRUE(clean_world->Pack(clean_instance));
-        Object::Delete(clean_instance);
-        ASSERT_TRUE(ResourceSaver::Save(clean_world, world_path));
-    }
-    const auto read_raw_file = [](const std::string& disk_path) {
-        std::ifstream input(disk_path, std::ios::binary);
-        return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
-    };
-    const std::string original_world_bytes = read_raw_file(world_disk_path);
-    ASSERT_FALSE(original_world_bytes.empty());
-
-    // 3. Author root "." and descendant overrides; v3 saver must refuse lossy save and keep existing file.
     auto* overridden_instance = asset->Instantiate();
     ASSERT_NE(overridden_instance, nullptr);
     overridden_instance->SetSceneInstance(asset);
     ASSERT_TRUE(overridden_instance->SetPropertyOverride(NodePath("."), "drive_stiffness", 60.0));
     ASSERT_TRUE(overridden_instance->SetPropertyOverride(NodePath("Knee"), "drive_stiffness", 50.0));
 
-    auto world_with_both = MakeRef<PackedScene>();
-    ASSERT_TRUE(world_with_both->Pack(overridden_instance, PackedScene::PackMode::Authoring));
-    ASSERT_EQ(world_with_both->GetState()->GetNodeData(0)->overrides.size(), 2u);
+    auto world = MakeRef<PackedScene>();
+    ASSERT_TRUE(world->Pack(overridden_instance, PackedScene::PackMode::Authoring));
+    ASSERT_EQ(world->GetState()->GetNodeData(0)->overrides.size(), 2u);
+    EXPECT_TRUE(world->GetState()->GetNodeData(0)->properties.empty());
 
-    EXPECT_FALSE(ResourceSaver::Save(world_with_both, world_path));
-    EXPECT_EQ(read_raw_file(world_disk_path), original_world_bytes);
+    const std::string world_path = "res://p12_v4_roundtrip_world.jscn";
+    ASSERT_TRUE(ResourceSaver::Save(world, world_path));
 
-    const std::string never_created_path = "res://p11_v3_reject_never_created.jscn";
-    const std::string never_created_disk_path = project_settings.GlobalizePath(never_created_path);
-    std::filesystem::remove(never_created_disk_path);
-    EXPECT_FALSE(ResourceSaver::Save(world_with_both, never_created_path));
-    EXPECT_FALSE(std::filesystem::exists(never_created_disk_path));
+    const Json saved_json = LoadJsonFile(project_settings.GlobalizePath(world_path));
+    EXPECT_EQ(saved_json["__VERSION__"], 4);
+    ASSERT_EQ(saved_json["__NODES__"].size(), 1u);
+    EXPECT_FALSE(saved_json["__NODES__"][0].contains("properties"));
+    ASSERT_TRUE(saved_json["__NODES__"][0].contains("overrides"));
+    EXPECT_DOUBLE_EQ(saved_json["__NODES__"][0]["overrides"]["."]["drive_stiffness"].get<double>(), 60.0);
+    EXPECT_DOUBLE_EQ(saved_json["__NODES__"][0]["overrides"]["Knee"]["drive_stiffness"].get<double>(), 50.0);
 
-    // Root-only override is also rejected in v3.
-    ASSERT_TRUE(overridden_instance->ClearPropertyOverride(NodePath("Knee"), "drive_stiffness"));
-    auto world_with_root_only = MakeRef<PackedScene>();
-    ASSERT_TRUE(world_with_root_only->Pack(overridden_instance, PackedScene::PackMode::Authoring));
-    EXPECT_FALSE(ResourceSaver::Save(world_with_root_only, world_path));
-    EXPECT_EQ(read_raw_file(world_disk_path), original_world_bytes);
+    auto loaded_world = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(loaded_world.IsValid());
+    Node* restored = loaded_world->Instantiate();
+    ASSERT_NE(restored, nullptr);
+    EXPECT_TRUE(restored->HasPropertyOverride(NodePath("."), "drive_stiffness"));
+    EXPECT_TRUE(restored->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(restored->Get("drive_stiffness").convert<double>(), 60.0);
+    EXPECT_DOUBLE_EQ(restored->GetNodeOrNull(NodePath("Knee"))->Get("drive_stiffness").convert<double>(), 50.0);
+    Object::Delete(restored);
 
-    // Descendant-only override is also rejected in v3.
-    ASSERT_TRUE(overridden_instance->ClearPropertyOverride(NodePath("."), "drive_stiffness"));
-    ASSERT_TRUE(overridden_instance->SetPropertyOverride(NodePath("Knee"), "drive_stiffness", 50.0));
-    auto world_with_descendant_only = MakeRef<PackedScene>();
-    ASSERT_TRUE(world_with_descendant_only->Pack(overridden_instance, PackedScene::PackMode::Authoring));
-    EXPECT_FALSE(ResourceSaver::Save(world_with_descendant_only, world_path));
-    EXPECT_EQ(read_raw_file(world_disk_path), original_world_bytes);
-
-    // 4. ExpandInstances bakes overrides into regular node properties and saves cleanly in v3.
-    ASSERT_TRUE(overridden_instance->SetPropertyOverride(NodePath("."), "drive_stiffness", 60.0));
+    // ExpandInstances bakes overrides into regular node properties and saves cleanly in v4.
     auto expanded_world = MakeRef<PackedScene>();
     ASSERT_TRUE(expanded_world->Pack(overridden_instance, PackedScene::PackMode::ExpandInstances));
     Object::Delete(overridden_instance);
 
-    const std::string expanded_path = "res://p11_v3_expanded_world.jscn";
+    const std::string expanded_path = "res://p12_v4_expanded_world.jscn";
     ASSERT_TRUE(ResourceSaver::Save(expanded_world, expanded_path));
     auto loaded_expanded = dynamic_pointer_cast<PackedScene>(
             ResourceLoader::Load(expanded_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
     ASSERT_TRUE(loaded_expanded.IsValid());
     Node* restored_expanded = loaded_expanded->Instantiate();
     ASSERT_NE(restored_expanded, nullptr);
+    EXPECT_FALSE(restored_expanded->GetSceneInstance().IsValid());
     EXPECT_DOUBLE_EQ(restored_expanded->Get("drive_stiffness").convert<double>(), 60.0);
-    Node* restored_knee = restored_expanded->GetNodeOrNull(NodePath("Knee"));
-    ASSERT_NE(restored_knee, nullptr);
-    EXPECT_DOUBLE_EQ(restored_knee->Get("drive_stiffness").convert<double>(), 50.0);
+    EXPECT_DOUBLE_EQ(restored_expanded->GetNodeOrNull(NodePath("Knee"))->Get("drive_stiffness").convert<double>(), 50.0);
     Object::Delete(restored_expanded);
+}
+
+TEST_F(TestResourceFormatScene, p12_v4_three_instance_selective_inheritance_and_source_update_round_trip) {
+    using namespace gobot;
+
+    const std::string robot_path = "res://p12_gate1_robot.jscn";
+    const std::string world_path = "res://p12_gate1_world.jscn";
+
+    auto save_robot_asset = [&](double stiffness, double damping, const Vector3& root_pos) {
+        auto* root = Object::New<Robot3D>();
+        root->SetName("G1");
+        root->SetPosition(root_pos);
+        auto* pelvis = Object::New<Node3D>();
+        pelvis->SetName("pelvis");
+        root->AddChild(pelvis);
+        auto* knee = Object::New<Joint3D>();
+        knee->SetName("left_knee_joint");
+        knee->SetDriveStiffness(stiffness);
+        knee->SetDriveDamping(damping);
+        pelvis->AddChild(knee);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        Object::Delete(root);
+        packed->SetPath(robot_path, true);
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+    };
+
+    save_robot_asset(100.0, 4.0, Vector3(0.0, 0.0, 0.0));
+    auto robot_asset = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(robot_asset.IsValid());
+
+    auto* world_root = Object::New<Node3D>();
+    world_root->SetName("World");
+    auto add_robot = [&](const char* name) -> Node* {
+        Node* inst = robot_asset->Instantiate();
+        EXPECT_NE(inst, nullptr);
+        inst->SetName(name);
+        inst->SetSceneInstance(robot_asset);
+        world_root->AddChild(inst);
+        return inst;
+    };
+
+    Node* robot_a = add_robot("Robot_A");
+    Node* robot_b = add_robot("Robot_B");
+    Node* robot_c = add_robot("Robot_C");
+    const NodePath knee_path("pelvis/left_knee_joint");
+
+    ASSERT_TRUE(robot_a->SetPropertyOverride(NodePath("."), "position", Vector3(2.0, 0.0, 0.0)));
+    ASSERT_TRUE(robot_a->SetPropertyOverride(knee_path, "drive_stiffness", 80.0));
+    ASSERT_TRUE(robot_b->SetPropertyOverride(NodePath("."), "position", Vector3(4.0, 0.0, 0.0)));
+    ASSERT_TRUE(robot_b->SetPropertyOverride(knee_path, "drive_stiffness", 120.0));
+    ASSERT_TRUE(robot_c->GetPropertyOverrides().empty());
+
+    auto world_scene = MakeRef<PackedScene>();
+    ASSERT_TRUE(world_scene->Pack(world_root));
+    Object::Delete(world_root);
+    ASSERT_TRUE(ResourceSaver::Save(world_scene, world_path));
+
+    // Verify clean v4 JSON on disk (no legacy properties on instances).
+    const Json world_json = LoadJsonFile(project_settings.GlobalizePath(world_path));
+    EXPECT_EQ(world_json["__VERSION__"], 4);
+    ASSERT_EQ(world_json["__NODES__"].size(), 4u);
+    EXPECT_FALSE(world_json["__NODES__"][1].contains("properties"));
+    EXPECT_TRUE(world_json["__NODES__"][1].contains("overrides"));
+    EXPECT_FALSE(world_json["__NODES__"][3].contains("properties"));
+    EXPECT_FALSE(world_json["__NODES__"][3].contains("overrides"));
+
+    // Update source robot asset on disk and reload world scene with CacheMode::Replace.
+    save_robot_asset(150.0, 9.0, Vector3(0.0, 1.0, 0.0));
+    auto reloaded_world = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(reloaded_world.IsValid());
+
+    Node* restored = reloaded_world->Instantiate();
+    ASSERT_NE(restored, nullptr);
+    auto* a = Object::PointerCastTo<Node3D>(restored->GetNodeOrNull(NodePath("Robot_A")));
+    auto* b = Object::PointerCastTo<Node3D>(restored->GetNodeOrNull(NodePath("Robot_B")));
+    auto* c = Object::PointerCastTo<Node3D>(restored->GetNodeOrNull(NodePath("Robot_C")));
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    ASSERT_NE(c, nullptr);
+
+    auto* a_knee = Object::PointerCastTo<Joint3D>(a->GetNodeOrNull(knee_path));
+    auto* b_knee = Object::PointerCastTo<Joint3D>(b->GetNodeOrNull(knee_path));
+    auto* c_knee = Object::PointerCastTo<Joint3D>(c->GetNodeOrNull(knee_path));
+    ASSERT_NE(a_knee, nullptr);
+    ASSERT_NE(b_knee, nullptr);
+    ASSERT_NE(c_knee, nullptr);
+
+    EXPECT_DOUBLE_EQ(a_knee->GetDriveStiffness(), 80.0);
+    EXPECT_DOUBLE_EQ(a_knee->GetDriveDamping(), 9.0);
+    EXPECT_TRUE(a->GetPosition().isApprox(Vector3(2.0, 0.0, 0.0), CMP_EPSILON));
+
+    EXPECT_DOUBLE_EQ(b_knee->GetDriveStiffness(), 120.0);
+    EXPECT_DOUBLE_EQ(b_knee->GetDriveDamping(), 9.0);
+    EXPECT_TRUE(b->GetPosition().isApprox(Vector3(4.0, 0.0, 0.0), CMP_EPSILON));
+
+    EXPECT_DOUBLE_EQ(c_knee->GetDriveStiffness(), 150.0);
+    EXPECT_DOUBLE_EQ(c_knee->GetDriveDamping(), 9.0);
+    EXPECT_TRUE(c->GetPosition().isApprox(Vector3(0.0, 1.0, 0.0), CMP_EPSILON));
+
+    Object::Delete(restored);
+}
+
+TEST_F(TestResourceFormatScene, p12_v4_equal_to_source_override_survives_disk_reload_and_source_update) {
+    using namespace gobot;
+
+    const std::string robot_path = "res://p12_gate2_robot.jscn";
+    const std::string world_path = "res://p12_gate2_world.jscn";
+
+    auto save_robot = [&](double stiffness) {
+        auto* root = Object::New<Node3D>();
+        root->SetName("Robot");
+        auto* knee = Object::New<Joint3D>();
+        knee->SetName("Knee");
+        knee->SetDriveStiffness(stiffness);
+        root->AddChild(knee);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        Object::Delete(root);
+        packed->SetPath(robot_path, true);
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+    };
+
+    save_robot(100.0);
+    auto robot_asset = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(robot_asset.IsValid());
+
+    auto* world_root = Object::New<Node3D>();
+    world_root->SetName("World");
+    Node* robot_a = robot_asset->Instantiate();
+    Node* robot_b = robot_asset->Instantiate();
+    ASSERT_NE(robot_a, nullptr);
+    ASSERT_NE(robot_b, nullptr);
+    robot_a->SetName("Robot_A");
+    robot_b->SetName("Robot_B");
+    robot_a->SetSceneInstance(robot_asset);
+    robot_b->SetSceneInstance(robot_asset);
+    world_root->AddChild(robot_a);
+    world_root->AddChild(robot_b);
+
+    // Explicitly author 100.0 on Robot_A when source is already 100.0.
+    ASSERT_TRUE(robot_a->SetPropertyOverride(NodePath("Knee"), "drive_stiffness", 100.0));
+    EXPECT_TRUE(robot_a->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+    EXPECT_FALSE(robot_b->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+
+    auto world_scene = MakeRef<PackedScene>();
+    ASSERT_TRUE(world_scene->Pack(world_root));
+    Object::Delete(world_root);
+    ASSERT_TRUE(ResourceSaver::Save(world_scene, world_path));
+
+    // Update source robot to 120.0 and reload world from disk.
+    save_robot(120.0);
+    auto reloaded_world = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(reloaded_world.IsValid());
+
+    Node* restored = reloaded_world->Instantiate();
+    ASSERT_NE(restored, nullptr);
+    Node* a = restored->GetNodeOrNull(NodePath("Robot_A"));
+    Node* b = restored->GetNodeOrNull(NodePath("Robot_B"));
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    EXPECT_TRUE(a->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+    EXPECT_FALSE(b->HasPropertyOverride(NodePath("Knee"), "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(a->GetNodeOrNull(NodePath("Knee"))->Get("drive_stiffness").convert<double>(), 100.0);
+    EXPECT_DOUBLE_EQ(b->GetNodeOrNull(NodePath("Knee"))->Get("drive_stiffness").convert<double>(), 120.0);
+    Object::Delete(restored);
+}
+
+TEST_F(TestResourceFormatScene, p12_v4_resource_overrides_round_trip_external_and_sub_resources_with_isolation) {
+    using namespace gobot;
+
+    const std::string ext_mat_path = "res://p12_gate4_override_mat.jres";
+    const std::string default_mat_path = "res://p12_gate4_default_mat.jres";
+    const std::string robot_path = "res://p12_gate4_robot.jscn";
+    const std::string world_path = "res://p12_gate4_world.jscn";
+
+    auto default_mat = MakeRef<PBRMaterial3D>();
+    default_mat->SetRoughness(0.8f);
+    default_mat->SetPath(default_mat_path, true);
+    ASSERT_TRUE(ResourceSaver::Save(default_mat, default_mat_path));
+
+    auto override_mat = MakeRef<PBRMaterial3D>();
+    override_mat->SetRoughness(0.15f);
+    override_mat->SetPath(ext_mat_path, true);
+    ASSERT_TRUE(ResourceSaver::Save(override_mat, ext_mat_path));
+
+    auto* robot_src = Object::New<Node3D>();
+    robot_src->SetName("Robot");
+    auto* visual = Object::New<MeshInstance3D>();
+    visual->SetName("Visual");
+    visual->SetMaterial(default_mat);
+    robot_src->AddChild(visual);
+    auto* knee = Object::New<Joint3D>();
+    knee->SetName("Knee");
+    robot_src->AddChild(knee);
+
+    auto robot_asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(robot_asset->Pack(robot_src));
+    Object::Delete(robot_src);
+    robot_asset->SetPath(robot_path, true);
+    ASSERT_TRUE(ResourceSaver::Save(robot_asset, robot_path));
+
+    auto* world_root = Object::New<Node3D>();
+    world_root->SetName("World");
+    Node* robot_a = robot_asset->Instantiate();
+    Node* robot_b = robot_asset->Instantiate();
+    Node* robot_c = robot_asset->Instantiate();
+    ASSERT_NE(robot_a, nullptr);
+    ASSERT_NE(robot_b, nullptr);
+    ASSERT_NE(robot_c, nullptr);
+    robot_a->SetName("Robot_A");
+    robot_b->SetName("Robot_B");
+    robot_c->SetName("Robot_C");
+    robot_a->SetSceneInstance(robot_asset);
+    robot_b->SetSceneInstance(robot_asset);
+    robot_c->SetSceneInstance(robot_asset);
+    world_root->AddChild(robot_a);
+    world_root->AddChild(robot_b);
+    world_root->AddChild(robot_c);
+
+    // Override external .jres material and built-in JointActuatorConfig on Robot_A, and null material on Robot_C.
+    auto custom_actuator = MakeRef<JointActuatorConfig>();
+    custom_actuator->SetStrengthScale(2.5);
+    custom_actuator->SetCommandDelaySteps(3);
+    ASSERT_TRUE(robot_a->SetPropertyOverride(NodePath("Visual"), "material", Variant(Ref<Material>(override_mat))));
+    ASSERT_TRUE(robot_a->SetPropertyOverride(NodePath("Knee"), "actuator_config", Variant(custom_actuator)));
+    ASSERT_TRUE(robot_c->SetPropertyOverride(NodePath("Visual"), "material", Variant(Ref<Material>())));
+
+    auto world_scene = MakeRef<PackedScene>();
+    ASSERT_TRUE(world_scene->Pack(world_root));
+    Object::Delete(world_root);
+    ASSERT_TRUE(ResourceSaver::Save(world_scene, world_path));
+
+    const Json saved_json = LoadJsonFile(project_settings.GlobalizePath(world_path));
+    bool found_ext_mat = false;
+    for (const auto& ext : saved_json["__EXT_RESOURCES__"]) {
+        if (ext["__PATH__"] == ext_mat_path) {
+            found_ext_mat = true;
+        }
+    }
+    EXPECT_TRUE(found_ext_mat);
+    ASSERT_TRUE(saved_json.contains("__SUB_RESOURCES__"));
+    bool found_sub_actuator = false;
+    for (const auto& sub : saved_json["__SUB_RESOURCES__"]) {
+        if (sub["__TYPE__"] == "JointActuatorConfig") {
+            found_sub_actuator = true;
+        }
+    }
+    EXPECT_TRUE(found_sub_actuator);
+
+    // Cold reload and verify isolation across Robot_A, Robot_B, Robot_C.
+    auto loaded_world = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(loaded_world.IsValid());
+    Node* restored = loaded_world->Instantiate();
+    ASSERT_NE(restored, nullptr);
+
+    auto* a_vis = Object::PointerCastTo<MeshInstance3D>(restored->GetNodeOrNull(NodePath("Robot_A/Visual")));
+    auto* a_knee = Object::PointerCastTo<Joint3D>(restored->GetNodeOrNull(NodePath("Robot_A/Knee")));
+    auto* b_vis = Object::PointerCastTo<MeshInstance3D>(restored->GetNodeOrNull(NodePath("Robot_B/Visual")));
+    auto* b_knee = Object::PointerCastTo<Joint3D>(restored->GetNodeOrNull(NodePath("Robot_B/Knee")));
+    auto* c_vis = Object::PointerCastTo<MeshInstance3D>(restored->GetNodeOrNull(NodePath("Robot_C/Visual")));
+    ASSERT_NE(a_vis, nullptr);
+    ASSERT_NE(a_knee, nullptr);
+    ASSERT_NE(b_vis, nullptr);
+    ASSERT_NE(b_knee, nullptr);
+    ASSERT_NE(c_vis, nullptr);
+
+    auto a_mat = dynamic_pointer_cast<PBRMaterial3D>(a_vis->GetMaterial());
+    auto b_mat = dynamic_pointer_cast<PBRMaterial3D>(b_vis->GetMaterial());
+    ASSERT_TRUE(a_mat.IsValid());
+    ASSERT_TRUE(b_mat.IsValid());
+    EXPECT_FLOAT_EQ(a_mat->GetRoughness(), 0.15f);
+    EXPECT_FLOAT_EQ(b_mat->GetRoughness(), 0.8f);
+    EXPECT_FALSE(c_vis->GetMaterial().IsValid());
+
+    ASSERT_TRUE(a_knee->GetActuatorConfig().IsValid());
+    EXPECT_DOUBLE_EQ(a_knee->GetActuatorConfig()->GetStrengthScale(), 2.5);
+    EXPECT_EQ(a_knee->GetActuatorConfig()->GetCommandDelaySteps(), 3);
+    EXPECT_FALSE(b_knee->GetActuatorConfig().IsValid());
+
+    Object::Delete(restored);
+}
+
+TEST_F(TestResourceFormatScene, p12_v4_nested_prefab_overrides_owned_by_outermost_round_trip_on_disk) {
+    using namespace gobot;
+
+    const std::string gripper_path = "res://p12_gate5_gripper.jscn";
+    const std::string robot_path = "res://p12_gate5_robot.jscn";
+    const std::string world_path = "res://p12_gate5_world.jscn";
+
+    auto save_gripper = [&](double stiffness, double damping) {
+        auto* root = Object::New<Node3D>();
+        root->SetName("Gripper");
+        auto* finger = Object::New<Joint3D>();
+        finger->SetName("finger_joint");
+        finger->SetDriveStiffness(stiffness);
+        finger->SetDriveDamping(damping);
+        root->AddChild(finger);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        Object::Delete(root);
+        packed->SetPath(gripper_path, true);
+        ASSERT_TRUE(ResourceSaver::Save(packed, gripper_path));
+    };
+
+    save_gripper(30.0, 2.0);
+    auto gripper_asset = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(gripper_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(gripper_asset.IsValid());
+
+    // Middle prefab: Robot -> arm -> Hand (instance of gripper.jscn with stiffness override 50).
+    auto* robot_root = Object::New<Node3D>();
+    robot_root->SetName("Robot");
+    auto* arm = Object::New<Node3D>();
+    arm->SetName("arm");
+    robot_root->AddChild(arm);
+    Node* hand = gripper_asset->Instantiate();
+    ASSERT_NE(hand, nullptr);
+    hand->SetName("Hand");
+    hand->SetSceneInstance(gripper_asset);
+    arm->AddChild(hand);
+    ASSERT_TRUE(hand->SetPropertyOverride(NodePath("finger_joint"), "drive_stiffness", 50.0));
+
+    auto robot_asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(robot_asset->Pack(robot_root));
+    Object::Delete(robot_root);
+    robot_asset->SetPath(robot_path, true);
+    ASSERT_TRUE(ResourceSaver::Save(robot_asset, robot_path));
+
+    // Outer world: World -> Robot_A (instance of robot.jscn) overrides arm/Hand/finger_joint stiffness -> 85.
+    auto* world_root = Object::New<Node3D>();
+    world_root->SetName("World");
+    Node* robot_a = robot_asset->Instantiate();
+    ASSERT_NE(robot_a, nullptr);
+    robot_a->SetName("Robot_A");
+    robot_a->SetSceneInstance(robot_asset);
+    world_root->AddChild(robot_a);
+
+    Node* finger_in_world = robot_a->GetNodeOrNull(NodePath("arm/Hand/finger_joint"));
+    ASSERT_NE(finger_in_world, nullptr);
+    const auto resolved = Node::ResolvePropertyOverrideTarget(finger_in_world, world_root);
+    ASSERT_TRUE(resolved.IsValid());
+    EXPECT_EQ(resolved.instance_root, robot_a);
+    EXPECT_EQ(static_cast<std::string>(resolved.target_path), "arm/Hand/finger_joint");
+    ASSERT_TRUE(resolved.instance_root->SetPropertyOverride(resolved.target_path, "drive_stiffness", 85.0));
+
+    auto world_scene = MakeRef<PackedScene>();
+    ASSERT_TRUE(world_scene->Pack(world_root));
+    Object::Delete(world_root);
+    ASSERT_TRUE(ResourceSaver::Save(world_scene, world_path));
+
+    // Update innermost gripper damping 2.0 -> 7.5 and reload world from disk.
+    save_gripper(30.0, 7.5);
+    auto reloaded_world = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(reloaded_world.IsValid());
+    Node* restored = reloaded_world->Instantiate();
+    ASSERT_NE(restored, nullptr);
+    Node* restored_robot = restored->GetNodeOrNull(NodePath("Robot_A"));
+    ASSERT_NE(restored_robot, nullptr);
+    auto* restored_finger = Object::PointerCastTo<Joint3D>(
+            restored_robot->GetNodeOrNull(NodePath("arm/Hand/finger_joint")));
+    ASSERT_NE(restored_finger, nullptr);
+
+    EXPECT_TRUE(restored_robot->HasPropertyOverride(NodePath("arm/Hand/finger_joint"), "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(restored_finger->GetDriveStiffness(), 85.0);
+    EXPECT_DOUBLE_EQ(restored_finger->GetDriveDamping(), 7.5);
+
+    // Reverting World's override restores Robot prefab's inherited 50.0 (not Gripper's 30.0).
+    ASSERT_TRUE(restored_robot->ClearPropertyOverride(NodePath("arm/Hand/finger_joint"), "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(restored_finger->GetDriveStiffness(), 50.0);
+    Object::Delete(restored);
+}
+
+TEST_F(TestResourceFormatScene, p12_v4_dangling_overrides_preserve_data_across_disk_save_load_and_auto_heal) {
+    using namespace gobot;
+
+    const std::string mat_path = "res://p12_gate7_mat.jres";
+    const std::string robot_path = "res://p12_gate7_robot.jscn";
+    const std::string world_path = "res://p12_gate7_world.jscn";
+    const std::string resaved_world_path = "res://p12_gate7_world_resaved.jscn";
+
+    auto mat = MakeRef<PBRMaterial3D>();
+    mat->SetRoughness(0.22f);
+    mat->SetPath(mat_path, true);
+    ASSERT_TRUE(ResourceSaver::Save(mat, mat_path));
+
+    auto save_original_robot = [&]() {
+        auto* root = Object::New<Node3D>();
+        root->SetName("Robot");
+        auto* pelvis = Object::New<Node3D>();
+        pelvis->SetName("pelvis");
+        root->AddChild(pelvis);
+        auto* knee = Object::New<Joint3D>();
+        knee->SetName("left_knee_joint");
+        knee->SetDriveStiffness(100.0);
+        pelvis->AddChild(knee);
+        auto* visual = Object::New<MeshInstance3D>();
+        visual->SetName("visual");
+        pelvis->AddChild(visual);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        Object::Delete(root);
+        packed->SetPath(robot_path, true);
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+    };
+
+    save_original_robot();
+    auto robot_asset = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(robot_asset.IsValid());
+
+    auto* world_root = Object::New<Node3D>();
+    world_root->SetName("World");
+    Node* robot_a = robot_asset->Instantiate();
+    ASSERT_NE(robot_a, nullptr);
+    robot_a->SetName("Robot_A");
+    robot_a->SetSceneInstance(robot_asset);
+    world_root->AddChild(robot_a);
+    ASSERT_TRUE(robot_a->SetPropertyOverride(NodePath("pelvis/left_knee_joint"), "drive_stiffness", 80.0));
+    ASSERT_TRUE(robot_a->SetPropertyOverride(NodePath("pelvis/visual"), "material", Variant(Ref<Material>(mat))));
+
+    auto world_scene = MakeRef<PackedScene>();
+    ASSERT_TRUE(world_scene->Pack(world_root));
+    Object::Delete(world_root);
+    ASSERT_TRUE(ResourceSaver::Save(world_scene, world_path));
+
+    // Restructure source robot on disk: reparent & rename left_knee_joint -> upper_leg/knee_v2 and drop visual.
+    {
+        auto* root = Object::New<Node3D>();
+        root->SetName("Robot");
+        auto* pelvis = Object::New<Node3D>();
+        pelvis->SetName("pelvis");
+        root->AddChild(pelvis);
+        auto* upper_leg = Object::New<Node3D>();
+        upper_leg->SetName("upper_leg");
+        pelvis->AddChild(upper_leg);
+        auto* knee_v2 = Object::New<Joint3D>();
+        knee_v2->SetName("knee_v2");
+        knee_v2->SetDriveStiffness(100.0);
+        upper_leg->AddChild(knee_v2);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        Object::Delete(root);
+        packed->SetPath(robot_path, true);
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+    }
+
+    // Reloading world must succeed, never heuristically rebind knee_v2, and preserve both unresolved overrides.
+    auto reloaded_dangling = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(reloaded_dangling.IsValid());
+    Node* dangling_world = reloaded_dangling->Instantiate();
+    ASSERT_NE(dangling_world, nullptr);
+    Node* dangling_robot = dangling_world->GetNodeOrNull(NodePath("Robot_A"));
+    ASSERT_NE(dangling_robot, nullptr);
+    auto* knee_v2_node = Object::PointerCastTo<Joint3D>(
+            dangling_robot->GetNodeOrNull(NodePath("pelvis/upper_leg/knee_v2")));
+    ASSERT_NE(knee_v2_node, nullptr);
+    EXPECT_DOUBLE_EQ(knee_v2_node->GetDriveStiffness(), 100.0);
+    EXPECT_TRUE(dangling_robot->HasPropertyOverride(NodePath("pelvis/left_knee_joint"), "drive_stiffness"));
+    EXPECT_TRUE(dangling_robot->HasPropertyOverride(NodePath("pelvis/visual"), "material"));
+
+    // Re-saving while dangling must preserve both raw JSON and resource override losslessly on disk.
+    auto resaved_scene = MakeRef<PackedScene>();
+    ASSERT_TRUE(resaved_scene->Pack(dangling_world));
+    ASSERT_TRUE(ResourceSaver::Save(resaved_scene, resaved_world_path));
+
+    const Json resaved_json = LoadJsonFile(project_settings.GlobalizePath(resaved_world_path));
+    EXPECT_DOUBLE_EQ(
+            resaved_json["__NODES__"][1]["overrides"]["pelvis/left_knee_joint"]["drive_stiffness"].get<double>(),
+            80.0);
+    EXPECT_TRUE(resaved_json["__NODES__"][1]["overrides"]["pelvis/visual"]["material"].is_string());
+
+    // Explicit clearing removes a dangling override cleanly.
+    EXPECT_TRUE(dangling_robot->ClearPropertyOverride(NodePath("pelvis/left_knee_joint"), "drive_stiffness"));
+    EXPECT_FALSE(dangling_robot->HasPropertyOverride(NodePath("pelvis/left_knee_joint"), "drive_stiffness"));
+    Object::Delete(dangling_world);
+
+    // Restoring original robot hierarchy lets resaved_world_path auto-heal cleanly on reload!
+    save_original_robot();
+    auto healed_world_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(resaved_world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(healed_world_scene.IsValid());
+    Node* healed_world = healed_world_scene->Instantiate();
+    ASSERT_NE(healed_world, nullptr);
+    auto* healed_knee = Object::PointerCastTo<Joint3D>(
+            healed_world->GetNodeOrNull(NodePath("Robot_A/pelvis/left_knee_joint")));
+    auto* healed_visual = Object::PointerCastTo<MeshInstance3D>(
+            healed_world->GetNodeOrNull(NodePath("Robot_A/pelvis/visual")));
+    ASSERT_NE(healed_knee, nullptr);
+    ASSERT_NE(healed_visual, nullptr);
+    EXPECT_DOUBLE_EQ(healed_knee->GetDriveStiffness(), 80.0);
+    auto healed_mat = dynamic_pointer_cast<PBRMaterial3D>(healed_visual->GetMaterial());
+    ASSERT_TRUE(healed_mat.IsValid());
+    EXPECT_FLOAT_EQ(healed_mat->GetRoughness(), 0.22f);
+    Object::Delete(healed_world);
+}
+
+TEST_F(TestResourceFormatScene, p12_v3_conservative_migration_preserves_instance_root_properties_and_skips_mesh_material) {
+    using namespace gobot;
+
+    const std::string asset_path = "res://p12_v3_mig_asset.jscn";
+    const std::string world_v3_path = "res://p12_v3_mig_world.jscn";
+    const std::string world_v3_disk = project_settings.GlobalizePath(world_v3_path);
+
+    auto original_mesh = MakeRef<ArrayMesh>();
+    original_mesh->SetPath("res://p12_v3_mig_mesh.stl", true);
+    auto red_mat = MakeRef<PBRMaterial3D>();
+    red_mat->SetRoughness(0.9f);
+    original_mesh->SetMaterial(red_mat);
+
+    auto save_asset = [&](const Vector3& pos) {
+        auto* src = Object::New<MeshInstance3D>();
+        src->SetName("Asset");
+        src->SetPosition(pos);
+        src->SetVisible(true);
+        src->SetMesh(original_mesh);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(src));
+        Object::Delete(src);
+        packed->SetPath(asset_path, true);
+        ASSERT_TRUE(ResourceSaver::Save(packed, asset_path));
+    };
+    save_asset(Vector3(0.0, 0.0, 0.0));
+
+    const std::string raw_v3_world = R"JSON({
+    "__VERSION__": 3,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [
+        {
+            "__ID__": "1_asset",
+            "__PATH__": "res://p12_v3_mig_asset.jscn",
+            "__TYPE__": "PackedScene"
+        }
+    ],
+    "__SUB_RESOURCES__": [
+        {
+            "__ID__": "PBRMaterial3D_legacy",
+            "__TYPE__": "PBRMaterial3D",
+            "roughness": 0.1
+        }
+    ],
+    "__NODES__": [
+        {
+            "name": "World",
+            "parent": -1,
+            "properties": {},
+            "type": "Node3D"
+        },
+        {
+            "instance": "ExtResource(1_asset)",
+            "name": "VisualInst",
+            "parent": 0,
+            "properties": {
+                "position": {
+                    "matrix_data": {
+                        "cols": 1,
+                        "rows": 3,
+                        "storage": [3.0, 4.0, 5.0]
+                    }
+                },
+                "visible": false,
+                "mesh_material": "SubResource(PBRMaterial3D_legacy)"
+            },
+            "type": "MeshInstance3D"
+        }
+    ]
+}
+)JSON";
+    {
+        std::ofstream out(world_v3_disk, std::ios::binary | std::ios::trunc);
+        out << raw_v3_world;
+    }
+
+    auto migrated_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_v3_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(migrated_scene.IsValid());
+
+    // Source v3 file on disk must never be overwritten during load.
+    {
+        std::ifstream in(world_v3_disk, std::ios::binary);
+        const std::string disk_bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        EXPECT_EQ(disk_bytes, raw_v3_world);
+    }
+
+    // Update source asset root position after migration; conservative v3 -> v4 migration keeps (3, 4, 5) pinned.
+    save_asset(Vector3(99.0, 0.0, 0.0));
+    auto migrated_again = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_v3_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(migrated_again.IsValid());
+    Node* world = migrated_again->Instantiate();
+    ASSERT_NE(world, nullptr);
+    auto* inst = Object::PointerCastTo<MeshInstance3D>(world->GetNodeOrNull(NodePath("VisualInst")));
+    ASSERT_NE(inst, nullptr);
+    EXPECT_TRUE(inst->GetPosition().isApprox(Vector3(3.0, 4.0, 5.0), CMP_EPSILON));
+    EXPECT_FALSE(inst->IsVisible());
+    EXPECT_TRUE(inst->HasPropertyOverride(NodePath("."), "position"));
+    EXPECT_TRUE(inst->HasPropertyOverride(NodePath("."), "visible"));
+    // Non-overridable mesh_material is skipped by migration and does not corrupt original_mesh.
+    EXPECT_FALSE(inst->HasPropertyOverride(NodePath("."), "mesh_material"));
+    auto shared_mat = dynamic_pointer_cast<PBRMaterial3D>(original_mesh->GetMaterial());
+    ASSERT_TRUE(shared_mat.IsValid());
+    EXPECT_FLOAT_EQ(shared_mat->GetRoughness(), 0.9f);
+    Object::Delete(world);
+}
+
+TEST_F(TestResourceFormatScene, p12e_dangling_string_resource_syntax_and_rejected_override_disk_round_trip) {
+    using namespace gobot;
+
+    const std::string asset_path = "res://p12e_dangling_str_robot.jscn";
+    const std::string mat_path = "res://p12e_dangling_str_mat.jres";
+    const std::string world_path = "res://p12e_dangling_str_world.jscn";
+    const std::string resaved_path = "res://p12e_dangling_str_world_resaved.jscn";
+    const std::string rejected_world_path = "res://p12e_rejected_override_world.jscn";
+
+    auto ext_mat = MakeRef<PBRMaterial3D>();
+    ext_mat->SetRoughness(0.22f);
+    ext_mat->SetPath(mat_path, true);
+    ASSERT_TRUE(ResourceSaver::Save(ext_mat, mat_path));
+
+    auto save_robot_asset = [&](const std::string& left_name,
+                                const std::string& right_name,
+                                const std::string& visual_name) {
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        auto* left = Object::New<Joint3D>();
+        left->SetName(left_name);
+        left->SetDriveStiffness(100.0);
+        robot->AddChild(left);
+        auto* right = Object::New<Joint3D>();
+        right->SetName(right_name);
+        right->SetDriveStiffness(200.0);
+        robot->AddChild(right);
+        auto* visual = Object::New<MeshInstance3D>();
+        visual->SetName(visual_name);
+        robot->AddChild(visual);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        Object::Delete(robot);
+        packed->SetPath(asset_path, true);
+        ASSERT_TRUE(ResourceSaver::Save(packed, asset_path));
+    };
+
+    save_robot_asset("Left", "Right", "Visual");
+
+    auto loaded_robot = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(asset_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(loaded_robot.IsValid());
+
+    auto* world = Object::New<Node3D>();
+    world->SetName("World");
+    Node* robot_inst = loaded_robot->Instantiate();
+    ASSERT_NE(robot_inst, nullptr);
+    robot_inst->SetName("Robot");
+    robot_inst->SetSceneInstance(loaded_robot);
+    world->AddChild(robot_inst);
+
+    // Author plain string properties that look like ExtResource(...)/SubResource(...) alongside a real resource override.
+    ASSERT_TRUE(robot_inst->SetPropertyOverride(
+            NodePath("Left"), "semantic_label", Variant(std::string("ExtResource(calibration)"))));
+    ASSERT_TRUE(robot_inst->SetPropertyOverride(
+            NodePath("Right"), "semantic_label", Variant(std::string("SubResource(calibration_sub)"))));
+    ASSERT_TRUE(robot_inst->SetPropertyOverride(
+            NodePath("Visual"), "material", Variant(Ref<Material>(ext_mat))));
+
+    auto packed_world = MakeRef<PackedScene>();
+    ASSERT_TRUE(packed_world->Pack(world));
+    Object::Delete(world);
+    ASSERT_TRUE(ResourceSaver::Save(packed_world, world_path));
+
+    // Rename all three source nodes so all three overrides become dangling on disk.
+    save_robot_asset("LeftRenamed", "RightRenamed", "VisualRenamed");
+
+    // Loading the world scene MUST succeed instead of failing on fake ExtResource(calibration)!
+    auto dangling_world_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(dangling_world_scene.IsValid());
+
+    Node* dangling_world = dangling_world_scene->Instantiate();
+    ASSERT_NE(dangling_world, nullptr);
+    Node* dangling_robot = dangling_world->GetNodeOrNull(NodePath("Robot"));
+    ASSERT_NE(dangling_robot, nullptr);
+
+    PropertyOverride record;
+    ASSERT_TRUE(dangling_robot->TryGetPropertyOverrideRecord(NodePath("Left"), "semantic_label", &record));
+    EXPECT_EQ(record.status, PropertyOverrideStatus::Unresolved);
+    ASSERT_TRUE(record.raw_json.has_value());
+    EXPECT_EQ(record.raw_json->get<std::string>(), "ExtResource(calibration)");
+
+    ASSERT_TRUE(dangling_robot->TryGetPropertyOverrideRecord(NodePath("Right"), "semantic_label", &record));
+    EXPECT_EQ(record.status, PropertyOverrideStatus::Unresolved);
+    ASSERT_TRUE(record.raw_json.has_value());
+    EXPECT_EQ(record.raw_json->get<std::string>(), "SubResource(calibration_sub)");
+
+    ASSERT_TRUE(dangling_robot->TryGetPropertyOverrideRecord(NodePath("Visual"), "material", &record));
+    EXPECT_EQ(record.status, PropertyOverrideStatus::Unresolved);
+    EXPECT_TRUE(record.value.is_valid());
+
+    // Re-saving preserves both literal string raw_json records AND the real external material reference.
+    auto resaved_scene = MakeRef<PackedScene>();
+    ASSERT_TRUE(resaved_scene->Pack(dangling_world));
+    Object::Delete(dangling_world);
+    ASSERT_TRUE(ResourceSaver::Save(resaved_scene, resaved_path));
+
+    // Restore original node names in source asset and reload -> all three auto-heal to Applied!
+    save_robot_asset("Left", "Right", "Visual");
+    auto healed_world_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(resaved_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(healed_world_scene.IsValid());
+    Node* healed_world = healed_world_scene->Instantiate();
+    ASSERT_NE(healed_world, nullptr);
+    Node* healed_robot = healed_world->GetNodeOrNull(NodePath("Robot"));
+    ASSERT_NE(healed_robot, nullptr);
+    EXPECT_EQ(healed_robot->GetNodeOrNull(NodePath("Left"))->GetSemanticLabel(), "ExtResource(calibration)");
+    EXPECT_EQ(healed_robot->GetNodeOrNull(NodePath("Right"))->GetSemanticLabel(), "SubResource(calibration_sub)");
+    auto* healed_vis = Object::PointerCastTo<MeshInstance3D>(healed_robot->GetNodeOrNull(NodePath("Visual")));
+    ASSERT_NE(healed_vis, nullptr);
+    auto healed_mat = dynamic_pointer_cast<PBRMaterial3D>(healed_vis->GetMaterial());
+    ASSERT_TRUE(healed_mat.IsValid());
+    EXPECT_FLOAT_EQ(healed_mat->GetRoughness(), 0.22f);
+    ASSERT_TRUE(healed_robot->TryGetPropertyOverrideRecord(NodePath("Left"), "semantic_label", &record));
+    EXPECT_EQ(record.status, PropertyOverrideStatus::Applied);
+    Object::Delete(healed_world);
+
+    // Historical v4 scene on disk containing a rejected numeric override (-5.0) loads cleanly as Rejected.
+    const std::string raw_rejected_v4 = R"JSON({
+    "__VERSION__": 4,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [
+        {
+            "__ID__": "1_robot",
+            "__PATH__": "res://p12e_dangling_str_robot.jscn",
+            "__TYPE__": "PackedScene"
+        }
+    ],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {
+            "name": "World",
+            "parent": -1,
+            "properties": {},
+            "type": "Node3D"
+        },
+        {
+            "instance": "ExtResource(1_robot)",
+            "name": "Robot",
+            "overrides": {
+                "Left": {
+                    "drive_stiffness": -5.0
+                }
+            },
+            "parent": 0,
+            "type": "Node3D"
+        }
+    ]
+}
+)JSON";
+    {
+        std::ofstream out(project_settings.GlobalizePath(rejected_world_path),
+                          std::ios::binary | std::ios::trunc);
+        out << raw_rejected_v4;
+    }
+
+    auto rejected_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(rejected_world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(rejected_scene.IsValid());
+    EXPECT_DOUBLE_EQ(
+            rejected_scene->GetInheritedProperty(NodePath("Robot/Left"), "drive_stiffness").convert<double>(),
+            100.0);
+
+    Node* rejected_world = rejected_scene->Instantiate();
+    ASSERT_NE(rejected_world, nullptr);
+    Node* rejected_robot = rejected_world->GetNodeOrNull(NodePath("Robot"));
+    ASSERT_NE(rejected_robot, nullptr);
+    auto* rejected_left = Object::PointerCastTo<Joint3D>(rejected_robot->GetNodeOrNull(NodePath("Left")));
+    ASSERT_NE(rejected_left, nullptr);
+    EXPECT_DOUBLE_EQ(rejected_left->GetDriveStiffness(), 100.0);
+    ASSERT_TRUE(rejected_robot->TryGetPropertyOverrideRecord(NodePath("Left"), "drive_stiffness", &record));
+    EXPECT_EQ(record.status, PropertyOverrideStatus::Rejected);
+    EXPECT_DOUBLE_EQ(record.value.convert<double>(), -5.0);
+    Object::Delete(rejected_world);
+}
+
+TEST_F(TestResourceFormatScene, p12f_dangling_string_colliding_with_real_resource_id_and_v3_motion_migration) {
+    using namespace gobot;
+
+    const std::string asset_path = "res://p12f_collision_robot.jscn";
+    const std::string mat_path = "res://p12f_collision_mat.jres";
+    const std::string hand_world_path = "res://p12f_collision_hand_world.jscn";
+    const std::string hand_resaved_path = "res://p12f_collision_hand_resaved.jscn";
+    const std::string saved_world_path = "res://p12f_collision_saved_world.jscn";
+    const std::string saved_resaved_path = "res://p12f_collision_saved_resaved.jscn";
+    const std::string v3_motion_path = "res://p12f_v3_legacy_motion.jscn";
+
+    auto ext_mat = MakeRef<PBRMaterial3D>();
+    ext_mat->SetRoughness(0.31f);
+    ext_mat->SetPath(mat_path, true);
+    ASSERT_TRUE(ResourceSaver::Save(ext_mat, mat_path));
+
+    auto save_robot = [&](const std::string& left_name, const std::string& visual_name) {
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        auto* left = Object::New<Joint3D>();
+        left->SetName(left_name);
+        left->SetDriveStiffness(100.0);
+        robot->AddChild(left);
+        auto* visual = Object::New<MeshInstance3D>();
+        visual->SetName(visual_name);
+        robot->AddChild(visual);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        Object::Delete(robot);
+        packed->SetPath(asset_path, true);
+        ASSERT_TRUE(ResourceSaver::Save(packed, asset_path));
+    };
+
+    // 1. Hand-crafted v4 JSON (no override_types) where a dangling plain string collides with real ExtResource(1_asset).
+    save_robot("Left_v2", "Visual");
+    {
+        const std::string hand_json = R"JSON({
+    "__VERSION__": 4,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [
+        {
+            "__ID__": "1_asset",
+            "__PATH__": "res://p12f_collision_robot.jscn",
+            "__TYPE__": "PackedScene"
+        }
+    ],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {
+            "name": "World",
+            "parent": -1,
+            "properties": {},
+            "type": "Node3D"
+        },
+        {
+            "instance": "ExtResource(1_asset)",
+            "name": "Robot",
+            "overrides": {
+                "Left": {
+                    "semantic_label": "ExtResource(1_asset)"
+                }
+            },
+            "parent": 0,
+            "type": "Node3D"
+        }
+    ]
+}
+)JSON";
+        std::ofstream out(project_settings.GlobalizePath(hand_world_path),
+                          std::ios::binary | std::ios::trunc);
+        out << hand_json;
+    }
+
+    auto hand_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(hand_world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(hand_scene.IsValid());
+    Node* hand_world = hand_scene->Instantiate();
+    ASSERT_NE(hand_world, nullptr);
+    Node* hand_robot = hand_world->GetNodeOrNull(NodePath("Robot"));
+    ASSERT_NE(hand_robot, nullptr);
+
+    PropertyOverride record;
+    ASSERT_TRUE(hand_robot->TryGetPropertyOverrideRecord(NodePath("Left"), "semantic_label", &record));
+    EXPECT_EQ(record.status, PropertyOverrideStatus::Unresolved);
+    EXPECT_FALSE(record.value.is_valid());
+    ASSERT_TRUE(record.raw_json.has_value());
+    EXPECT_EQ(record.raw_json->get<std::string>(), "ExtResource(1_asset)");
+
+    auto hand_resaved = MakeRef<PackedScene>();
+    ASSERT_TRUE(hand_resaved->Pack(hand_world));
+    Object::Delete(hand_world);
+    ASSERT_TRUE(ResourceSaver::Save(hand_resaved, hand_resaved_path));
+
+    const Json hand_resaved_json = LoadJsonFile(project_settings.GlobalizePath(hand_resaved_path));
+    EXPECT_EQ(hand_resaved_json["__NODES__"][1]["overrides"]["Left"]["semantic_label"].get<std::string>(),
+              "ExtResource(1_asset)");
+    EXPECT_EQ(hand_resaved_json["__NODES__"][1]["override_types"]["Left"]["semantic_label"].get<std::string>(),
+              "String");
+
+    // Restoring Left auto-heals to the exact literal string "ExtResource(1_asset)".
+    save_robot("Left", "Visual");
+    auto hand_healed_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(hand_resaved_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(hand_healed_scene.IsValid());
+    Node* hand_healed = hand_healed_scene->Instantiate();
+    ASSERT_NE(hand_healed, nullptr);
+    EXPECT_EQ(hand_healed->GetNodeOrNull(NodePath("Robot/Left"))->GetSemanticLabel(), "ExtResource(1_asset)");
+    Object::Delete(hand_healed);
+
+    // 2. Gobot-saved v4 file emits explicit override_types ("String" vs "Resource") for disambiguation.
+    auto robot_asset = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(asset_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(robot_asset.IsValid());
+    auto* world = Object::New<Node3D>();
+    world->SetName("World");
+    Node* robot_inst = robot_asset->Instantiate();
+    ASSERT_NE(robot_inst, nullptr);
+    robot_inst->SetName("Robot");
+    robot_inst->SetSceneInstance(robot_asset);
+    world->AddChild(robot_inst);
+    ASSERT_TRUE(robot_inst->SetPropertyOverride(
+            NodePath("Left"), "semantic_label", Variant(std::string("ExtResource(1_exact_id)"))));
+    ASSERT_TRUE(robot_inst->SetPropertyOverride(
+            NodePath("Visual"), "material", Variant(Ref<Material>(ext_mat))));
+
+    auto saved_world = MakeRef<PackedScene>();
+    ASSERT_TRUE(saved_world->Pack(world));
+    Object::Delete(world);
+    ASSERT_TRUE(ResourceSaver::Save(saved_world, saved_world_path));
+
+    // Rewrite the literal string on disk to collide with the actual ext-resource ID of the material!
+    Json saved_json = LoadJsonFile(project_settings.GlobalizePath(saved_world_path));
+    ASSERT_TRUE(saved_json["__NODES__"][1].contains("override_types"));
+    EXPECT_EQ(saved_json["__NODES__"][1]["override_types"]["Left"]["semantic_label"].get<std::string>(), "String");
+    EXPECT_EQ(saved_json["__NODES__"][1]["override_types"]["Visual"]["material"].get<std::string>(), "Resource");
+    const std::string real_mat_ref = saved_json["__NODES__"][1]["overrides"]["Visual"]["material"].get<std::string>();
+    saved_json["__NODES__"][1]["overrides"]["Left"]["semantic_label"] = real_mat_ref;
+    {
+        std::ofstream out(project_settings.GlobalizePath(saved_world_path),
+                          std::ios::binary | std::ios::trunc);
+        out << saved_json.dump(4);
+    }
+
+    // Rename both targets so both become dangling, reload, and re-save.
+    save_robot("Left_v2", "Visual_v2");
+    auto dangling_saved = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(saved_world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(dangling_saved.IsValid());
+    Node* dangling_root = dangling_saved->Instantiate();
+    ASSERT_NE(dangling_root, nullptr);
+    Node* dangling_bot = dangling_root->GetNodeOrNull(NodePath("Robot"));
+    ASSERT_NE(dangling_bot, nullptr);
+    ASSERT_TRUE(dangling_bot->TryGetPropertyOverrideRecord(NodePath("Left"), "semantic_label", &record));
+    EXPECT_EQ(record.status, PropertyOverrideStatus::Unresolved);
+    EXPECT_FALSE(record.value.is_valid());
+    ASSERT_TRUE(record.raw_json.has_value());
+    EXPECT_EQ(record.raw_json->get<std::string>(), real_mat_ref);
+
+    ASSERT_TRUE(dangling_bot->TryGetPropertyOverrideRecord(NodePath("Visual"), "material", &record));
+    EXPECT_EQ(record.status, PropertyOverrideStatus::Unresolved);
+    EXPECT_TRUE(record.value.is_valid());
+
+    auto resaved_world = MakeRef<PackedScene>();
+    ASSERT_TRUE(resaved_world->Pack(dangling_root));
+    Object::Delete(dangling_root);
+    ASSERT_TRUE(ResourceSaver::Save(resaved_world, saved_resaved_path));
+    const Json resaved_json = LoadJsonFile(project_settings.GlobalizePath(saved_resaved_path));
+    EXPECT_EQ(resaved_json["__NODES__"][1]["overrides"]["Left"]["semantic_label"].get<std::string>(), real_mat_ref);
+    EXPECT_EQ(resaved_json["__NODES__"][1]["override_types"]["Left"]["semantic_label"].get<std::string>(), "String");
+    EXPECT_EQ(resaved_json["__NODES__"][1]["override_types"]["Visual"]["material"].get<std::string>(), "Resource");
+
+    // 3. Legacy v3 non-instance Motion-mode robot without motion_reference_position does not double-rotate.
+    {
+        const std::string legacy_v3 = R"JSON({
+    "__VERSION__": 3,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {
+            "name": "LegacyBot",
+            "parent": -1,
+            "type": "Robot3D",
+            "properties": {
+                "mode": "Motion"
+            }
+        },
+        {
+            "name": "Hinge",
+            "parent": 0,
+            "type": "Joint3D",
+            "properties": {
+                "joint_type": "Revolute",
+                "axis": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0.0, 0.0, 1.0]}},
+                "lower_limit": -3.0,
+                "upper_limit": 3.0,
+                "joint_position": 1.0
+            }
+        },
+        {
+            "name": "Arm",
+            "parent": 1,
+            "type": "Link3D",
+            "properties": {
+                "position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [1.0, 0.0, 0.0]}}
+            }
+        }
+    ]
+}
+)JSON";
+        std::ofstream out(project_settings.GlobalizePath(v3_motion_path),
+                          std::ios::binary | std::ios::trunc);
+        out << legacy_v3;
+    }
+
+    auto v3_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(v3_motion_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(v3_scene.IsValid());
+    Node* v3_root = v3_scene->Instantiate();
+    ASSERT_NE(v3_root, nullptr);
+    auto* v3_joint = Object::PointerCastTo<Joint3D>(v3_root->GetNodeOrNull(NodePath("Hinge")));
+    auto* v3_arm = Object::PointerCastTo<Link3D>(v3_root->GetNodeOrNull(NodePath("Hinge/Arm")));
+    ASSERT_NE(v3_joint, nullptr);
+    ASSERT_NE(v3_arm, nullptr);
+    EXPECT_TRUE(v3_joint->IsMotionModeEnabled());
+    EXPECT_NEAR(v3_joint->GetJointPosition(), 1.0, 1.0e-5);
+    EXPECT_NEAR(v3_joint->GetMotionReferencePosition(), 1.0, 1.0e-5);
+    EXPECT_TRUE(v3_arm->GetPosition().isApprox(Vector3(1.0, 0.0, 0.0), 1.0e-5));
+    Object::Delete(v3_root);
+
+    // Nested Assembly Robot3D inside a Motion Robot3D in v3 must only backfill joints owned by the
+    // nearest Motion Robot3D (OuterHinge), not joints owned by an inner Assembly Robot3D (InnerHinge).
+    {
+        Json nested_v3 = Json::parse(R"JSON({
+    "__VERSION__": 3,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {
+            "name": "OuterMotion",
+            "parent": -1,
+            "type": "Robot3D",
+            "properties": {
+                "mode": "Motion"
+            }
+        },
+        {
+            "name": "OuterHinge",
+            "parent": 0,
+            "type": "Joint3D",
+            "properties": {
+                "joint_position": 1.5
+            }
+        },
+        {
+            "name": "InnerAssembly",
+            "parent": 0,
+            "type": "Robot3D",
+            "properties": {
+                "mode": "Assembly"
+            }
+        },
+        {
+            "name": "InnerHinge",
+            "parent": 2,
+            "type": "Joint3D",
+            "properties": {
+                "joint_position": 1.0
+            }
+        }
+    ]
+}
+)JSON");
+        const SceneDocumentMigrationResult migration =
+                MigrateSceneDocumentToCurrentVersion(nested_v3, "res://p12f_v3_nested_motion_assembly.jscn");
+        ASSERT_TRUE(migration.ok) << migration.error;
+        ASSERT_TRUE(migration.migrated);
+        EXPECT_EQ(nested_v3["__VERSION__"], 4);
+        ASSERT_TRUE(nested_v3["__NODES__"][1]["properties"].contains("motion_reference_position"));
+        EXPECT_DOUBLE_EQ(nested_v3["__NODES__"][1]["properties"]["motion_reference_position"].get<double>(), 1.5);
+        EXPECT_FALSE(nested_v3["__NODES__"][3]["properties"].contains("motion_reference_position"));
+    }
 }

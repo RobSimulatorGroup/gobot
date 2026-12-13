@@ -13,11 +13,39 @@
 #include "gobot/core/registration.hpp"
 #include "gobot/log.hpp"
 #include "gobot/core/constraint_impedance.hpp"
+#include "gobot/scene/robot_3d.hpp"
 
 namespace gobot {
+namespace {
+
+bool IsJointAssemblyTransformProperty(const std::string& property_name) {
+    return property_name == "position" ||
+           property_name == "rotation_degrees" ||
+           property_name == "scale";
+}
+
+struct Joint3DPropertyUndoState final : NodePropertyUndoState {
+    RealType joint_position{0.0};
+    RealType initial_position{0.0};
+    RealType motion_reference_position{0.0};
+    bool has_authored_motion_reference{false};
+    bool assembly_pose_valid{false};
+};
+
+} // namespace
 
 void Joint3D::SetJointType(JointType joint_type) {
     joint_type_ = joint_type;
+    const RealType clamped_position = ClampJointPosition(joint_position_);
+    if (motion_mode_enabled_ && clamped_position != joint_position_) {
+        has_authored_motion_reference_ = true;
+    }
+    joint_position_ = clamped_position;
+    initial_position_ = ClampJointPosition(initial_position_);
+    if (!motion_mode_enabled_ && !has_authored_motion_reference_) {
+        motion_reference_position_ = joint_position_;
+    }
+    ApplyJointMotion();
 }
 
 JointType Joint3D::GetJointType() const {
@@ -41,11 +69,12 @@ const std::string& Joint3D::GetChildLink() const {
 }
 
 void Joint3D::SetAxis(const Vector3& axis) {
-    if (axis.isZero(CMP_EPSILON)) {
-        LOG_ERROR("Joint3D axis cannot be zero.");
+    if (!axis.allFinite() || axis.isZero(CMP_EPSILON)) {
+        LOG_ERROR("Joint3D axis must be finite and non-zero.");
         return;
     }
     axis_ = axis.normalized();
+    ApplyJointMotion();
 }
 
 const Vector3& Joint3D::GetAxis() const {
@@ -53,8 +82,21 @@ const Vector3& Joint3D::GetAxis() const {
 }
 
 void Joint3D::SetLowerLimit(RealType lower_limit) {
+    if (!std::isfinite(lower_limit)) {
+        LOG_ERROR("Joint3D lower_limit must be finite.");
+        return;
+    }
     lower_limit_ = lower_limit;
-    SetJointPosition(joint_position_);
+    const RealType clamped_position = ClampJointPosition(joint_position_);
+    if (motion_mode_enabled_ && clamped_position != joint_position_) {
+        has_authored_motion_reference_ = true;
+    }
+    joint_position_ = clamped_position;
+    initial_position_ = ClampJointPosition(initial_position_);
+    if (!motion_mode_enabled_ && !has_authored_motion_reference_) {
+        motion_reference_position_ = joint_position_;
+    }
+    ApplyJointMotion();
 }
 
 RealType Joint3D::GetLowerLimit() const {
@@ -62,8 +104,21 @@ RealType Joint3D::GetLowerLimit() const {
 }
 
 void Joint3D::SetUpperLimit(RealType upper_limit) {
+    if (!std::isfinite(upper_limit)) {
+        LOG_ERROR("Joint3D upper_limit must be finite.");
+        return;
+    }
     upper_limit_ = upper_limit;
-    SetJointPosition(joint_position_);
+    const RealType clamped_position = ClampJointPosition(joint_position_);
+    if (motion_mode_enabled_ && clamped_position != joint_position_) {
+        has_authored_motion_reference_ = true;
+    }
+    joint_position_ = clamped_position;
+    initial_position_ = ClampJointPosition(initial_position_);
+    if (!motion_mode_enabled_ && !has_authored_motion_reference_) {
+        motion_reference_position_ = joint_position_;
+    }
+    ApplyJointMotion();
 }
 
 RealType Joint3D::GetUpperLimit() const {
@@ -207,30 +262,52 @@ Affine3 Joint3D::GetJointMotionTransform(RealType joint_position) const {
     return motion;
 }
 
+Affine3 Joint3D::GetCurrentMotionDelta() const {
+    const Affine3 reference_motion = GetJointMotionTransform(motion_reference_position_);
+    const Affine3 current_motion = GetJointMotionTransform(joint_position_);
+    return current_motion * reference_motion.inverse();
+}
+
 void Joint3D::ApplyJointMotion() {
     if (!motion_mode_enabled_) {
         return;
     }
 
     if (!assembly_pose_valid_) {
+        if (GetCurrentMotionDelta().isApprox(Affine3::Identity(), CMP_EPSILON)) {
+            return;
+        }
         CaptureAssemblyPose();
     }
 
-    SetTransform(assembly_transform_);
-
-    const Affine3 reference_motion = GetJointMotionTransform(motion_reference_position_);
-    const Affine3 current_motion = GetJointMotionTransform(joint_position_);
-    const Affine3 motion_delta = current_motion * reference_motion.inverse();
-    for (const auto& [child, child_assembly_transform] : child_assembly_transforms_) {
-        if (child) {
-            child->SetTransform(motion_delta * child_assembly_transform);
-        }
-    }
+    const Affine3 motion_delta = GetCurrentMotionDelta();
+    child_assembly_transforms_.erase(
+            std::remove_if(
+                    child_assembly_transforms_.begin(),
+                    child_assembly_transforms_.end(),
+                    [this, &motion_delta](const ChildAssemblyTransform& entry) {
+                        auto* child = Object::PointerCastTo<Node3D>(ObjectDB::GetInstance(entry.child_id));
+                        if (child == nullptr || child->GetParent() != this) {
+                            return true;
+                        }
+                        child->SetTransform(motion_delta * entry.transform);
+                        return false;
+                    }),
+            child_assembly_transforms_.end());
 }
 
 void Joint3D::SetJointPosition(RealType joint_position) {
+    if (!std::isfinite(joint_position)) {
+        LOG_ERROR("Joint3D joint_position must be finite.");
+        return;
+    }
     const RealType clamped_position = ClampJointPosition(joint_position);
     joint_position_ = clamped_position;
+    if (motion_mode_enabled_) {
+        has_authored_motion_reference_ = true;
+    } else if (!has_authored_motion_reference_) {
+        motion_reference_position_ = clamped_position;
+    }
     ApplyJointMotion();
 }
 
@@ -238,7 +315,54 @@ RealType Joint3D::GetJointPosition() const {
     return joint_position_;
 }
 
+void Joint3D::SetMotionReferencePosition(RealType reference_position) {
+    if (!std::isfinite(reference_position)) {
+        LOG_ERROR("Joint3D motion_reference_position must be finite.");
+        return;
+    }
+    motion_reference_position_ = reference_position;
+    has_authored_motion_reference_ = true;
+    ApplyJointMotion();
+}
+
+RealType Joint3D::GetMotionReferencePosition() const {
+    return motion_reference_position_;
+}
+
+bool Joint3D::HasAuthoredMotionReference() const {
+    return has_authored_motion_reference_;
+}
+
+bool Joint3D::HasCapturedAssemblyPose() const {
+    return assembly_pose_valid_;
+}
+
+void Joint3D::RestoreMotionReferenceState(
+        RealType reference_position,
+        bool has_authored,
+        bool assembly_pose_valid) {
+    if (!std::isfinite(reference_position)) {
+        return;
+    }
+    if (!assembly_pose_valid) {
+        if (assembly_pose_valid_) {
+            RestoreAssemblyPose();
+            assembly_pose_valid_ = false;
+            child_assembly_transforms_.clear();
+        }
+    } else if (motion_mode_enabled_ && !assembly_pose_valid_) {
+        CaptureAssemblyPose();
+    }
+    motion_reference_position_ = reference_position;
+    has_authored_motion_reference_ = has_authored;
+    ApplyJointMotion();
+}
+
 void Joint3D::SetInitialPosition(RealType initial_position) {
+    if (!std::isfinite(initial_position)) {
+        LOG_ERROR("Joint3D initial_position must be finite.");
+        return;
+    }
     initial_position_ = ClampJointPosition(initial_position);
 }
 
@@ -247,7 +371,7 @@ RealType Joint3D::GetInitialPosition() const {
 }
 
 void Joint3D::ResetJointPosition() {
-    joint_position_ = 0.0;
+    SetJointPosition(0.0);
 }
 
 bool Joint3D::HasJointPositionLimits() const {
@@ -256,15 +380,17 @@ bool Joint3D::HasJointPositionLimits() const {
 }
 
 void Joint3D::CaptureAssemblyPose() {
-    assembly_transform_ = GetTransform();
-    motion_reference_position_ = joint_position_;
+    if (!has_authored_motion_reference_) {
+        motion_reference_position_ = joint_position_;
+    }
     child_assembly_transforms_.clear();
     child_assembly_transforms_.reserve(GetChildCount());
 
     for (std::size_t i = 0; i < GetChildCount(); ++i) {
         auto* child_node_3d = Object::PointerCastTo<Node3D>(GetChild(static_cast<int>(i)));
         if (child_node_3d) {
-            child_assembly_transforms_.emplace_back(child_node_3d, child_node_3d->GetTransform());
+            child_assembly_transforms_.push_back(
+                    {child_node_3d->GetInstanceId(), child_node_3d->GetTransform()});
         }
     }
 
@@ -276,48 +402,90 @@ void Joint3D::RestoreAssemblyPose() {
         return;
     }
 
-    SetTransform(assembly_transform_);
-    for (const auto& [child, child_assembly_transform] : child_assembly_transforms_) {
-        if (child) {
-            child->SetTransform(child_assembly_transform);
-        }
-    }
+    child_assembly_transforms_.erase(
+            std::remove_if(
+                    child_assembly_transforms_.begin(),
+                    child_assembly_transforms_.end(),
+                    [this](const ChildAssemblyTransform& entry) {
+                        auto* child = Object::PointerCastTo<Node3D>(ObjectDB::GetInstance(entry.child_id));
+                        if (child == nullptr || child->GetParent() != this) {
+                            return true;
+                        }
+                        child->SetTransform(entry.transform);
+                        return false;
+                    }),
+            child_assembly_transforms_.end());
 }
 
 bool Joint3D::GetAssemblyChildTransform(const Node3D* child, Affine3* transform) const {
-    if (!assembly_pose_valid_ || child == nullptr || transform == nullptr) {
+    if (!assembly_pose_valid_ || child == nullptr || transform == nullptr || child->GetParent() != this) {
         return false;
     }
 
+    const ObjectID child_id = child->GetInstanceId();
     const auto child_transform = std::find_if(
             child_assembly_transforms_.begin(),
             child_assembly_transforms_.end(),
-            [child](const auto& entry) { return entry.first == child; });
+            [child_id](const ChildAssemblyTransform& entry) { return entry.child_id == child_id; });
     if (child_transform == child_assembly_transforms_.end()) {
         return false;
     }
 
-    *transform = child_transform->second;
+    *transform = child_transform->transform;
     return true;
 }
 
 void Joint3D::SetMotionModeEnabled(bool enabled) {
-    if (motion_mode_enabled_ == enabled) {
-        return;
-    }
-
     if (enabled) {
+        if (motion_mode_enabled_ && assembly_pose_valid_) {
+            return;
+        }
         CaptureAssemblyPose();
         motion_mode_enabled_ = true;
         ApplyJointMotion();
-    } else {
-        RestoreAssemblyPose();
-        motion_mode_enabled_ = false;
+        return;
     }
+
+    if (!motion_mode_enabled_ && !assembly_pose_valid_) {
+        return;
+    }
+    RestoreAssemblyPose();
+    motion_mode_enabled_ = false;
+    assembly_pose_valid_ = false;
+    child_assembly_transforms_.clear();
 }
 
 bool Joint3D::IsMotionModeEnabled() const {
     return motion_mode_enabled_;
+}
+
+bool Joint3D::IsMotionEditLocked() const {
+    return motion_mode_enabled_ && assembly_pose_valid_;
+}
+
+void Joint3D::SyncMotionModeFromAncestorRobot() {
+    const Robot3D* owning_robot = nullptr;
+    for (const Node* ancestor = GetParent(); ancestor != nullptr; ancestor = ancestor->GetParent()) {
+        if (const auto* robot = Object::PointerCastTo<Robot3D>(ancestor)) {
+            owning_robot = robot;
+            break;
+        }
+    }
+
+    const bool should_enable = owning_robot != nullptr && owning_robot->GetMode() == RobotMode::Motion;
+    if (!should_enable) {
+        SetMotionModeEnabled(false);
+        return;
+    }
+    if (motion_mode_enabled_) {
+        return;
+    }
+
+    motion_mode_enabled_ = true;
+    if (!GetCurrentMotionDelta().isApprox(Affine3::Identity(), CMP_EPSILON)) {
+        CaptureAssemblyPose();
+        ApplyJointMotion();
+    }
 }
 
 void Joint3D::SetDriveMode(JointDriveMode drive_mode) {
@@ -444,6 +612,18 @@ bool Joint3D::HasDrive() const {
     return drive_mode_ != JointDriveMode::Passive;
 }
 
+PropertySerializationAction Joint3D::ResolveSerializedProperty(
+        const std::string& property_name,
+        Variant* out_value) const {
+    if (property_name == "motion_reference_position") {
+        if (out_value != nullptr) {
+            *out_value = Variant(motion_reference_position_);
+        }
+        return PropertySerializationAction::Override;
+    }
+    return Node3D::ResolveSerializedProperty(property_name, out_value);
+}
+
 PropertySerializationAction Joint3D::ResolveChildSerializedProperty(
         const Node* child,
         const std::string& property_name,
@@ -531,7 +711,22 @@ bool Joint3D::ValidatePropertyValue(
         return true;
     }
 
-    if (property_name == "joint_position" || property_name == "initial_position") {
+    if (property_name == "lower_limit" ||
+        property_name == "upper_limit" ||
+        property_name == "motion_reference_position") {
+        bool ok = false;
+        const RealType number = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(number)) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(number);
+        }
+        return true;
+    }
+
+    if (property_name == "joint_position" ||
+        property_name == "initial_position") {
         bool ok = false;
         const RealType position = value.convert<RealType>(&ok);
         if (!ok || !std::isfinite(position)) {
@@ -546,9 +741,155 @@ bool Joint3D::ValidatePropertyValue(
     return Node3D::ValidatePropertyValue(property_name, value, out_accepted_value);
 }
 
+bool Joint3D::CanEditProperty(
+        const std::string& property_name,
+        std::string* out_reason) const {
+    if (IsMotionEditLocked() && IsJointAssemblyTransformProperty(property_name)) {
+        if (out_reason != nullptr) {
+            *out_reason = "Cannot edit assembly transform property '" + property_name +
+                          "' on Joint3D '" + GetName() +
+                          "' while Motion mode is active; switch Robot3D to Assembly mode first.";
+        }
+        return false;
+    }
+    return Node3D::CanEditProperty(property_name, out_reason);
+}
+
+bool Joint3D::CanEditChildProperty(
+        const Node* child,
+        const std::string& property_name,
+        std::string* out_reason) const {
+    if (IsMotionEditLocked() &&
+        child != nullptr &&
+        Object::PointerCastTo<Node3D>(child) != nullptr &&
+        IsJointAssemblyTransformProperty(property_name)) {
+        if (out_reason != nullptr) {
+            *out_reason = "Cannot edit assembly transform property '" + property_name +
+                          "' on child '" + child->GetName() +
+                          "' driven by Joint3D '" + GetName() +
+                          "' while Motion mode is active; switch Robot3D to Assembly mode first.";
+        }
+        return false;
+    }
+    return Node3D::CanEditChildProperty(child, property_name, out_reason);
+}
+
+bool Joint3D::CanEditChildren(const Node* child, std::string* out_reason) const {
+    if (IsMotionEditLocked()) {
+        if (out_reason != nullptr) {
+            *out_reason = "Cannot modify children of Joint3D '" + GetName() +
+                          "' while Motion mode is active; switch Robot3D to Assembly mode first.";
+        }
+        return false;
+    }
+    return Node3D::CanEditChildren(child, out_reason);
+}
+
+void Joint3D::NotificationCallBack(NotificationType notification) {
+    switch (notification) {
+        case NotificationType::Parented:
+        case NotificationType::Unparented:
+            SyncMotionModeFromAncestorRobot();
+            break;
+        default:
+            break;
+    }
+}
+
+void Joint3D::AddChildNotify(Node* child) {
+    Node3D::AddChildNotify(child);
+    if (!assembly_pose_valid_) {
+        return;
+    }
+    auto* child_3d = Object::PointerCastTo<Node3D>(child);
+    if (child_3d == nullptr) {
+        return;
+    }
+    const ObjectID child_id = child_3d->GetInstanceId();
+    const Affine3 assembly_transform =
+            motion_mode_enabled_
+                    ? (GetCurrentMotionDelta().inverse() * child_3d->GetTransform())
+                    : child_3d->GetTransform();
+    const auto it = std::find_if(
+            child_assembly_transforms_.begin(),
+            child_assembly_transforms_.end(),
+            [child_id](const ChildAssemblyTransform& entry) { return entry.child_id == child_id; });
+    if (it != child_assembly_transforms_.end()) {
+        it->transform = assembly_transform;
+    } else {
+        child_assembly_transforms_.push_back({child_id, assembly_transform});
+    }
+}
+
+void Joint3D::RemoveChildNotify(Node* child) {
+    Node3D::RemoveChildNotify(child);
+    if (child == nullptr || child_assembly_transforms_.empty()) {
+        return;
+    }
+    const ObjectID child_id = child->GetInstanceId();
+    child_assembly_transforms_.erase(
+            std::remove_if(
+                    child_assembly_transforms_.begin(),
+                    child_assembly_transforms_.end(),
+                    [child_id](const ChildAssemblyTransform& entry) { return entry.child_id == child_id; }),
+            child_assembly_transforms_.end());
+}
+
+std::unique_ptr<NodePropertyUndoState> Joint3D::CapturePropertyUndoState(
+        const std::string& property_name) const {
+    if (property_name == "joint_position" ||
+        property_name == "motion_reference_position" ||
+        property_name == "lower_limit" ||
+        property_name == "upper_limit" ||
+        property_name == "joint_type" ||
+        property_name == "axis") {
+        auto state = std::make_unique<Joint3DPropertyUndoState>();
+        state->joint_position = joint_position_;
+        state->initial_position = initial_position_;
+        state->motion_reference_position = motion_reference_position_;
+        state->has_authored_motion_reference = has_authored_motion_reference_;
+        state->assembly_pose_valid = assembly_pose_valid_;
+        return state;
+    }
+    return Node3D::CapturePropertyUndoState(property_name);
+}
+
+void Joint3D::RestorePropertyUndoState(
+        const std::string& property_name,
+        const NodePropertyUndoState& state) {
+    const auto* joint_state = dynamic_cast<const Joint3DPropertyUndoState*>(&state);
+    if (joint_state == nullptr) {
+        Node3D::RestorePropertyUndoState(property_name, state);
+        return;
+    }
+    if (!joint_state->assembly_pose_valid) {
+        if (assembly_pose_valid_) {
+            RestoreAssemblyPose();
+            assembly_pose_valid_ = false;
+            child_assembly_transforms_.clear();
+        }
+    } else if (motion_mode_enabled_ && !assembly_pose_valid_) {
+        CaptureAssemblyPose();
+    }
+    if (!Node::IsInsideSceneInstance(this)) {
+        joint_position_ = ClampJointPosition(joint_state->joint_position);
+        initial_position_ = ClampJointPosition(joint_state->initial_position);
+    }
+    motion_reference_position_ = joint_state->motion_reference_position;
+    has_authored_motion_reference_ = joint_state->has_authored_motion_reference;
+    ApplyJointMotion();
+}
+
+void Joint3D::OnSceneInstantiated() {
+    has_authored_motion_reference_ = true;
+    Node3D::OnSceneInstantiated();
+}
+
 } // namespace gobot
 
 GOBOT_REGISTRATION {
+
+    USING_ENUM_BITWISE_OPERATORS;
 
     QuickEnumeration_<JointType>("JointType");
     QuickEnumeration_<JointDriveMode>("JointDriveMode");
@@ -561,9 +902,24 @@ GOBOT_REGISTRATION {
             .property("child_link", &Joint3D::GetChildLink, &Joint3D::SetChildLink)
             .property("axis", &Joint3D::GetAxis, &Joint3D::SetAxis)
             .property("joint_position", &Joint3D::GetJointPosition, &Joint3D::SetJointPosition)(
-                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(40)))
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetRestorePriority(40)
+                                .SetDeferredRestore(true)
+                                .SetDependsOn({"joint_type", "lower_limit", "upper_limit"})))
+            .property("motion_reference_position",
+                      &Joint3D::GetMotionReferencePosition,
+                      &Joint3D::SetMotionReferencePosition)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetUsageFlags(PropertyUsageFlags::Storage)
+                                .SetRestorePriority(45)
+                                .SetInstanceOverridable(false)))
             .property("initial_position", &Joint3D::GetInitialPosition, &Joint3D::SetInitialPosition)(
-                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(40)))
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetRestorePriority(40)
+                                .SetDependsOn({"joint_type", "lower_limit", "upper_limit"})))
             .property("lower_limit", &Joint3D::GetLowerLimit, &Joint3D::SetLowerLimit)(
                     AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(30)))
             .property("upper_limit", &Joint3D::GetUpperLimit, &Joint3D::SetUpperLimit)(

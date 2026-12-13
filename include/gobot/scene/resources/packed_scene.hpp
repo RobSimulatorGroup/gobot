@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -20,10 +21,18 @@ namespace gobot {
 class Node;
 class PackedScene;
 
+enum class PropertyOverrideStatus {
+    Applied,
+    Unresolved,
+    Rejected
+};
+
 struct PropertyOverride {
     NodePath target;       // "." for the instance root; relative path for descendants
     std::string property;
     Variant value;
+    std::optional<Json> raw_json;  // Preserved raw JSON payload for unresolved overrides loaded from disk
+    PropertyOverrideStatus status = PropertyOverrideStatus::Applied;
 };
 
 class GOBOT_EXPORT SceneState : public RefCounted {
@@ -83,6 +92,13 @@ public:
     static bool NormalizeOverrideTarget(const NodePath& target, NodePath* out_normalized);
 
     [[nodiscard]] bool HasNodePath(const NodePath& target) const;
+
+    bool TryGetNodeType(const NodePath& target, std::string* out_type) const;
+
+    bool TryGetAuthoredInheritedProperty(
+            const NodePath& target,
+            const std::string& property,
+            Variant* out_value) const;
 
     bool TryGetInheritedProperty(
             const NodePath& target,

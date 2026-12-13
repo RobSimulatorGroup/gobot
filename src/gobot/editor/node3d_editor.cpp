@@ -48,6 +48,12 @@ Robot3D* FindRobotAncestor(Node* node) {
 }
 
 bool IsLockedByRobotMotionMode(Node* selected) {
+    if (selected != nullptr &&
+        (!selected->CanEditProperty("position") ||
+         !selected->CanEditProperty("rotation_degrees") ||
+         !selected->CanEditProperty("scale"))) {
+        return true;
+    }
     auto* robot = FindRobotAncestor(selected);
     return robot && robot != selected && robot->GetMode() == RobotMode::Motion;
 }

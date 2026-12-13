@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <queue>
 #include <ranges>
 #include <unordered_map>
 #include <unordered_set>
@@ -541,13 +542,12 @@ void Node::AddChildNoCheck(Node *child, const std::string &name) {
     child->parent_ = this;
     child->detached_owned_by_caller_ = false;
 
-    child->Notification(NotificationType::Parented);
-
     if (tree_) {
         child->SetTree(tree_);
     }
 
     AddChildNotify(child);
+    child->PropagateNotification(NotificationType::Parented);
 }
 
 void Node::AddChild(Node *child, bool force_readable_name) {
@@ -582,12 +582,12 @@ void Node::RemoveChild(Node *child) {
 
     child->SetTree(nullptr);
     RemoveChildNotify(child);
-    child->Notification(NotificationType::Unparented);
 
     children_.erase(std::remove(children_.begin(), children_.end(), child), children_.end());
 
     child->parent_ = nullptr;
     child->detached_owned_by_caller_ = true;
+    child->PropagateNotification(NotificationType::Unparented);
     if (inside_tree_) {
         child->PropagateAfterExitTree();
     }
@@ -1018,6 +1018,13 @@ void Node::SetSceneInstance(const Ref<PackedScene>& scene) {
     scene_instance_overrides_.reset();
 }
 
+void Node::ReplaceSceneInstancePreservingOverrides(const Ref<PackedScene>& scene) {
+    scene_instance_ = scene;
+    if (!scene_instance_.IsValid()) {
+        scene_instance_overrides_.reset();
+    }
+}
+
 Ref<PackedScene> Node::GetSceneInstance() const {
     return scene_instance_;
 }
@@ -1051,6 +1058,15 @@ Node* Node::FindOutermostSceneInstance(Node* node, const Node* scene_root) {
             FindOutermostSceneInstance(static_cast<const Node*>(node), scene_root));
 }
 
+bool Node::IsInsideSceneInstance(const Node* node, const Node* scene_root) {
+    return FindOutermostSceneInstance(node, scene_root) != nullptr;
+}
+
+bool Node::IsInheritedSceneInstanceNode(const Node* node, const Node* scene_root) {
+    const Node* outermost = FindOutermostSceneInstance(node, scene_root);
+    return outermost != nullptr && outermost != node;
+}
+
 SceneInstanceOverrideTarget Node::ResolvePropertyOverrideTarget(
         Node* node,
         const Node* scene_root) {
@@ -1079,6 +1095,14 @@ bool Node::SetPropertyOverride(
         LOG_ERROR("Cannot set property override '{}' on non-instance node '{}'.",
                   property,
                   GetName());
+        return false;
+    }
+    if (const Node* outermost = FindOutermostSceneInstance(this);
+        outermost != nullptr && outermost != this) {
+        LOG_ERROR("Cannot set property override '{}' on nested scene instance '{}': overrides must be authored on outermost scene instance '{}' (use Node::ResolvePropertyOverrideTarget).",
+                  property,
+                  GetName(),
+                  outermost->GetName());
         return false;
     }
     if (property.empty() || property == "name") {
@@ -1132,6 +1156,17 @@ bool Node::SetPropertyOverride(
         return false;
     }
 
+    std::string edit_error;
+    if (!target_node->CanEditProperty(property, &edit_error)) {
+        LOG_ERROR("Cannot set property override '{}' on target '{}' (type '{}') in scene instance '{}': {}",
+                  property,
+                  normalized_target,
+                  target_node->GetClassStringName(),
+                  GetName(),
+                  edit_error);
+        return false;
+    }
+
     if (!value.is_valid()) {
         LOG_ERROR("Cannot set property override '{}' on '{}' in scene instance '{}': override value is invalid.",
                   property,
@@ -1140,17 +1175,8 @@ bool Node::SetPropertyOverride(
         return false;
     }
 
-    Variant stored_value = value;
-    const Type property_type = reflected_property.get_type();
-    if (property_type.is_valid() && stored_value.get_type() != property_type) {
-        Variant converted = stored_value;
-        if (converted.convert(property_type)) {
-            stored_value = std::move(converted);
-        }
-    }
-
-    Variant accepted_value = stored_value;
-    if (!target_node->ValidatePropertyValue(property, stored_value, &accepted_value)) {
+    Variant record_value;
+    if (!ApplyValidatedOverrideValue(target_node, property, value, &record_value)) {
         LOG_ERROR("Rejected property override '{}' on target '{}' (type '{}') in scene instance '{}': value is not valid for target node.",
                   property,
                   normalized_target,
@@ -1158,53 +1184,32 @@ bool Node::SetPropertyOverride(
                   GetName());
         return false;
     }
-    if (!accepted_value.is_valid()) {
-        accepted_value = stored_value;
-    } else if (property_type.is_valid() && accepted_value.get_type() != property_type) {
-        Variant converted = accepted_value;
-        if (converted.convert(property_type)) {
-            accepted_value = std::move(converted);
-        }
-    }
 
-    const Variant before_value = target_node->Get(property);
-    if (!target_node->Set(property, accepted_value)) {
-        LOG_ERROR("Failed to apply property override '{}' on target '{}' (type '{}') in scene instance '{}'.",
-                  property,
-                  normalized_target,
-                  target_node->GetClassStringName(),
-                  GetName());
-        return false;
-    }
-
-    const Variant after_value = target_node->Get(property);
-    bool matches_expected = true;
-    if (after_value.is_valid()) {
-        matches_expected = VariantValuesEquivalent(after_value, accepted_value);
-        if (!matches_expected && VariantValuesEquivalent(after_value, before_value)) {
-            LOG_ERROR("Rejected property override '{}' on target '{}' (type '{}') in scene instance '{}': setter rejected value without updating property.",
-                      property,
-                      normalized_target,
-                      target_node->GetClassStringName(),
-                      GetName());
-            return false;
-        }
-    }
-
-    Variant record_value = matches_expected ? std::move(accepted_value) : after_value;
-    StorePropertyOverrideRecord(normalized_target, property, std::move(record_value));
+    StorePropertyOverrideRecord(
+            normalized_target,
+            property,
+            std::move(record_value),
+            std::nullopt,
+            PropertyOverrideStatus::Applied);
     ReapplyTargetProperties(
             normalized_target,
             target_node,
             {},
-            property_info.restore_priority,
-            !property_info.deferred_restore,
+            {property},
             nullptr);
     return true;
 }
 
 bool Node::ClearPropertyOverride(const NodePath& target, const std::string& property) {
     if (!scene_instance_.IsValid() || !scene_instance_overrides_ || property.empty()) {
+        return false;
+    }
+    if (const Node* outermost = FindOutermostSceneInstance(this);
+        outermost != nullptr && outermost != this) {
+        LOG_ERROR("Cannot clear property override '{}' on nested scene instance '{}': overrides are owned by outermost scene instance '{}'.",
+                  property,
+                  GetName(),
+                  outermost->GetName());
         return false;
     }
 
@@ -1221,6 +1226,20 @@ bool Node::ClearPropertyOverride(const NodePath& target, const std::string& prop
             });
     if (it == scene_instance_overrides_->end()) {
         return false;
+    }
+
+    if (it->status == PropertyOverrideStatus::Applied) {
+        if (Node* target_node = GetNodeOrNull(normalized_target); target_node != nullptr) {
+            std::string edit_error;
+            if (!target_node->CanEditProperty(property, &edit_error)) {
+                LOG_ERROR("Cannot clear property override '{}' on target '{}' in scene instance '{}': {}",
+                          property,
+                          normalized_target,
+                          GetName(),
+                          edit_error);
+                return false;
+            }
+        }
     }
 
     scene_instance_overrides_->erase(it);
@@ -1241,8 +1260,7 @@ bool Node::ClearPropertyOverride(const NodePath& target, const std::string& prop
                     normalized_target,
                     target_node,
                     {property},
-                    info.restore_priority,
-                    !info.deferred_restore,
+                    {property},
                     nullptr);
         }
     }
@@ -1260,6 +1278,23 @@ bool Node::TryGetPropertyOverride(
         Variant* out_value) const {
     if (out_value != nullptr) {
         *out_value = Variant();
+    }
+    PropertyOverride record;
+    if (!TryGetPropertyOverrideRecord(target, property, &record)) {
+        return false;
+    }
+    if (out_value != nullptr) {
+        *out_value = std::move(record.value);
+    }
+    return true;
+}
+
+bool Node::TryGetPropertyOverrideRecord(
+        const NodePath& target,
+        const std::string& property,
+        PropertyOverride* out_record) const {
+    if (out_record != nullptr) {
+        *out_record = {};
     }
     if (!scene_instance_.IsValid() || !scene_instance_overrides_ || property.empty()) {
         return false;
@@ -1280,8 +1315,8 @@ bool Node::TryGetPropertyOverride(
         return false;
     }
 
-    if (out_value != nullptr) {
-        *out_value = it->value;
+    if (out_record != nullptr) {
+        *out_record = *it;
     }
     return true;
 }
@@ -1314,6 +1349,13 @@ const std::vector<PropertyOverride>& Node::GetPropertyOverrides() const {
 }
 
 void Node::ClearAllPropertyOverrides() {
+    if (const Node* outermost = FindOutermostSceneInstance(this);
+        outermost != nullptr && outermost != this) {
+        LOG_ERROR("Cannot clear property overrides on nested scene instance '{}': overrides are owned by outermost scene instance '{}'.",
+                  GetName(),
+                  outermost->GetName());
+        return;
+    }
     if (!scene_instance_overrides_) {
         return;
     }
@@ -1340,7 +1382,7 @@ void Node::ClearAllPropertyOverrides() {
         groups[it->second].properties.push_back(entry.property);
     }
 
-    std::vector<PendingPropertyRestore> deferred_restores;
+    std::vector<PendingPropertyRestore> collected_restores;
     USING_ENUM_BITWISE_OPERATORS;
     for (const auto& group : groups) {
         Node* target_node = GetNodeOrNull(group.target);
@@ -1350,8 +1392,6 @@ void Node::ClearAllPropertyOverrides() {
         const Type target_type = Object::GetDerivedTypeByInstance(Instance(target_node));
         std::vector<std::string> applicable_properties;
         applicable_properties.reserve(group.properties.size());
-        int min_priority = std::numeric_limits<int>::max();
-        bool any_non_deferred = false;
         for (const auto& property_name : group.properties) {
             const Property reflected = target_type.get_property(property_name);
             const PropertyInfo info = GetNodePropertyInfo(reflected);
@@ -1362,10 +1402,6 @@ void Node::ClearAllPropertyOverrides() {
                 continue;
             }
             applicable_properties.push_back(property_name);
-            if (!info.deferred_restore) {
-                any_non_deferred = true;
-                min_priority = std::min(min_priority, info.restore_priority);
-            }
         }
         if (applicable_properties.empty()) {
             continue;
@@ -1375,38 +1411,79 @@ void Node::ClearAllPropertyOverrides() {
                 group.target,
                 target_node,
                 applicable_properties,
-                min_priority,
-                any_non_deferred,
-                &deferred_restores);
+                applicable_properties,
+                &collected_restores);
     }
 
-    for (auto& restore : deferred_restores) {
+    std::stable_sort(collected_restores.begin(),
+                     collected_restores.end(),
+                     [](const PendingPropertyRestore& lhs, const PendingPropertyRestore& rhs) {
+                         if (lhs.info.deferred_restore != rhs.info.deferred_restore) {
+                             return !lhs.info.deferred_restore && rhs.info.deferred_restore;
+                         }
+                         return lhs.info.restore_priority < rhs.info.restore_priority;
+                     });
+    NotifySubtreeBeforeBulkPropertyRestore(this);
+    for (auto& restore : collected_restores) {
         restore.target_node->Set(restore.property, std::move(restore.value));
     }
+    NotifySubtreeAfterBulkPropertyRestore(this);
 }
 
 void Node::ReapplyTargetProperties(
         const NodePath& normalized_target,
         Node* target_node,
         const std::vector<std::string>& explicit_properties,
-        int dependent_after_priority,
-        bool include_deferred_dependents,
-        std::vector<PendingPropertyRestore>* out_deferred_restores) const {
+        const std::vector<std::string>& trigger_properties,
+        std::vector<PendingPropertyRestore>* out_collected_restores) const {
     if (!scene_instance_.IsValid() || target_node == nullptr) {
         return;
     }
 
-    std::unordered_set<std::string> explicit_set(explicit_properties.begin(), explicit_properties.end());
+    std::unordered_set<std::string> properties_to_apply(
+            explicit_properties.begin(),
+            explicit_properties.end());
+
+    std::queue<std::string> pending_triggers;
+    std::unordered_set<std::string> visited_triggers;
+    for (const auto& trigger : trigger_properties) {
+        if (!trigger.empty() && visited_triggers.insert(trigger).second) {
+            pending_triggers.push(trigger);
+        }
+    }
+
+    while (!pending_triggers.empty()) {
+        const std::string current = std::move(pending_triggers.front());
+        pending_triggers.pop();
+
+        std::vector<std::string> dependents;
+        target_node->CollectDependentProperties(current, &dependents);
+        for (const auto& dependent : dependents) {
+            if (dependent.empty() || dependent == "name") {
+                continue;
+            }
+            properties_to_apply.insert(dependent);
+            if (visited_triggers.insert(dependent).second) {
+                pending_triggers.push(dependent);
+            }
+        }
+    }
+
+    if (properties_to_apply.empty()) {
+        return;
+    }
+
     const Type target_type = Object::GetDerivedTypeByInstance(Instance(target_node));
     std::vector<PendingPropertyRestore> ordered_restores;
+    ordered_restores.reserve(properties_to_apply.size());
 
     USING_ENUM_BITWISE_OPERATORS;
-    for (const auto& prop : target_type.get_properties()) {
-        if (prop.is_readonly()) {
+    for (const auto& property_name : properties_to_apply) {
+        if (property_name.empty() || property_name == "name") {
             continue;
         }
-        const std::string property_name = prop.get_name().data();
-        if (property_name == "name") {
+        const Property prop = target_type.get_property(property_name);
+        if (!prop.is_valid() || prop.is_readonly()) {
             continue;
         }
         const PropertyInfo info = GetNodePropertyInfo(prop);
@@ -1415,26 +1492,27 @@ void Node::ReapplyTargetProperties(
             continue;
         }
 
-        const bool is_explicit = explicit_set.contains(property_name);
-        const bool is_dependent =
-                (!info.deferred_restore && info.restore_priority > dependent_after_priority) ||
-                (info.deferred_restore && include_deferred_dependents);
-        if (!is_explicit && !is_dependent) {
-            continue;
-        }
-
         Variant effective_value;
-        if (!TryGetPropertyOverride(normalized_target, property_name, &effective_value) ||
-            !effective_value.is_valid()) {
-            if (!TryGetInheritedProperty(normalized_target, property_name, &effective_value) ||
-                !effective_value.is_valid()) {
-                continue;
-            }
+        PropertyOverride override_record;
+        if (TryGetPropertyOverrideRecord(normalized_target, property_name, &override_record) &&
+            override_record.status == PropertyOverrideStatus::Applied &&
+            override_record.value.is_valid()) {
+            effective_value = std::move(override_record.value);
+        } else if (!TryGetInheritedProperty(normalized_target, property_name, &effective_value) ||
+                   !effective_value.is_valid()) {
+            continue;
         }
         ordered_restores.push_back({target_node, property_name, std::move(effective_value), info});
     }
 
     if (ordered_restores.empty()) {
+        return;
+    }
+
+    if (out_collected_restores != nullptr) {
+        for (auto& restore : ordered_restores) {
+            out_collected_restores->push_back(std::move(restore));
+        }
         return;
     }
 
@@ -1447,28 +1525,74 @@ void Node::ReapplyTargetProperties(
                          return lhs.info.restore_priority < rhs.info.restore_priority;
                      });
 
-    std::vector<PendingPropertyRestore> local_deferred;
     for (auto& restore : ordered_restores) {
-        if (restore.info.deferred_restore) {
-            if (out_deferred_restores != nullptr) {
-                out_deferred_restores->push_back(std::move(restore));
-            } else {
-                local_deferred.push_back(std::move(restore));
-            }
-        } else {
-            restore.target_node->Set(restore.property, std::move(restore.value));
+        restore.target_node->Set(restore.property, std::move(restore.value));
+    }
+}
+
+bool Node::ApplyValidatedOverrideValue(
+        Node* target_node,
+        const std::string& property,
+        const Variant& value,
+        Variant* out_effective_value) {
+    if (target_node == nullptr || property.empty() || !value.is_valid()) {
+        return false;
+    }
+
+    const Type target_type = Object::GetDerivedTypeByInstance(Instance(target_node));
+    const Property reflected_property = target_type.get_property(property);
+    if (!reflected_property.is_valid() || reflected_property.is_readonly()) {
+        return false;
+    }
+
+    Variant stored_value = value;
+    const Type property_type = reflected_property.get_type();
+    if (property_type.is_valid() && stored_value.get_type() != property_type) {
+        Variant converted = stored_value;
+        if (converted.convert(property_type)) {
+            stored_value = std::move(converted);
         }
     }
 
-    for (auto& restore : local_deferred) {
-        restore.target_node->Set(restore.property, std::move(restore.value));
+    Variant accepted_value = stored_value;
+    if (!target_node->ValidatePropertyValue(property, stored_value, &accepted_value)) {
+        return false;
     }
+    if (!accepted_value.is_valid()) {
+        accepted_value = stored_value;
+    } else if (property_type.is_valid() && accepted_value.get_type() != property_type) {
+        Variant converted = accepted_value;
+        if (converted.convert(property_type)) {
+            accepted_value = std::move(converted);
+        }
+    }
+
+    const Variant before_value = target_node->Get(property);
+    if (!target_node->Set(property, accepted_value)) {
+        return false;
+    }
+
+    const Variant after_value = target_node->Get(property);
+    bool matches_expected = true;
+    if (after_value.is_valid()) {
+        matches_expected = VariantValuesEquivalent(after_value, accepted_value);
+        if (!matches_expected && VariantValuesEquivalent(after_value, before_value)) {
+            return false;
+        }
+    }
+
+    if (out_effective_value != nullptr) {
+        *out_effective_value = matches_expected ? std::move(accepted_value) : after_value;
+    }
+    return true;
 }
 
 void Node::StorePropertyOverrideRecord(
         const NodePath& normalized_target,
         const std::string& property,
-        Variant value) {
+        Variant value,
+        std::optional<Json> raw_json,
+        PropertyOverrideStatus status) {
     if (!scene_instance_overrides_) {
         scene_instance_overrides_ = std::make_unique<std::vector<PropertyOverride>>();
     }
@@ -1481,9 +1605,124 @@ void Node::StorePropertyOverrideRecord(
             });
     if (it != scene_instance_overrides_->end()) {
         it->value = std::move(value);
+        it->raw_json = std::move(raw_json);
+        it->status = status;
     } else {
-        scene_instance_overrides_->push_back({normalized_target, property, std::move(value)});
+        scene_instance_overrides_->push_back({
+                normalized_target,
+                property,
+                std::move(value),
+                std::move(raw_json),
+                status});
     }
+}
+
+bool Node::RestorePropertyOverrideRecord(const PropertyOverride& record) {
+    if (!scene_instance_.IsValid()) {
+        LOG_ERROR("Cannot restore property override '{}' on non-instance node '{}'.",
+                  record.property,
+                  GetName());
+        return false;
+    }
+    if (const Node* outermost = FindOutermostSceneInstance(this);
+        outermost != nullptr && outermost != this) {
+        LOG_ERROR("Cannot restore property override '{}' on nested scene instance '{}': overrides are owned by outermost scene instance '{}'.",
+                  record.property,
+                  GetName(),
+                  outermost->GetName());
+        return false;
+    }
+    if (record.property.empty() || record.property == "name") {
+        return false;
+    }
+
+    NodePath normalized_target;
+    if (!PackedScene::NormalizeOverrideTarget(record.target, &normalized_target)) {
+        return false;
+    }
+
+    Node* target_node = GetNodeOrNull(normalized_target);
+    if (target_node == nullptr) {
+        StorePropertyOverrideRecord(
+                normalized_target,
+                record.property,
+                record.value,
+                record.raw_json,
+                PropertyOverrideStatus::Unresolved);
+        return true;
+    }
+
+    const Type target_type = Object::GetDerivedTypeByInstance(Instance(target_node));
+    const Property reflected_property = target_type.get_property(record.property);
+    const PropertyInfo property_info = GetNodePropertyInfo(reflected_property);
+    USING_ENUM_BITWISE_OPERATORS;
+    if (!reflected_property.is_valid() ||
+        reflected_property.is_readonly() ||
+        !static_cast<bool>(property_info.usage & PropertyUsageFlags::Storage) ||
+        !property_info.instance_overridable) {
+        StorePropertyOverrideRecord(
+                normalized_target,
+                record.property,
+                record.value,
+                record.raw_json,
+                PropertyOverrideStatus::Unresolved);
+        return true;
+    }
+
+    if (!record.value.is_valid()) {
+        StorePropertyOverrideRecord(
+                normalized_target,
+                record.property,
+                record.value,
+                record.raw_json,
+                PropertyOverrideStatus::Unresolved);
+        ReapplyTargetProperties(
+                normalized_target,
+                target_node,
+                {record.property},
+                {record.property},
+                nullptr);
+        return true;
+    }
+
+    Variant stored_value = record.value;
+    const Type property_type = reflected_property.get_type();
+    if (property_type.is_valid() && stored_value.get_type() != property_type) {
+        Variant converted = stored_value;
+        if (converted.convert(property_type)) {
+            stored_value = std::move(converted);
+        }
+    }
+
+    if (!ApplyValidatedOverrideValue(target_node, record.property, stored_value, nullptr)) {
+        StorePropertyOverrideRecord(
+                normalized_target,
+                record.property,
+                record.value,
+                record.raw_json,
+                PropertyOverrideStatus::Rejected);
+        ReapplyTargetProperties(
+                normalized_target,
+                target_node,
+                {record.property},
+                {record.property},
+                nullptr);
+        return true;
+    }
+
+    StorePropertyOverrideRecord(
+            normalized_target,
+            record.property,
+            std::move(stored_value),
+            std::nullopt,
+            PropertyOverrideStatus::Applied);
+    ReapplyTargetProperties(
+            normalized_target,
+            target_node,
+            {},
+            {record.property},
+            nullptr);
+    return true;
 }
 
 void Node::SetScript(const Ref<PythonScript>& script) {
@@ -1525,6 +1764,103 @@ bool Node::ValidatePropertyValue(
         *out_accepted_value = value;
     }
     return true;
+}
+
+void Node::CollectDependentProperties(
+        const std::string& property_name,
+        std::vector<std::string>* out_dependents) const {
+    if (out_dependents == nullptr || property_name.empty()) {
+        return;
+    }
+
+    const Type target_type = Object::GetDerivedTypeByInstance(Instance(const_cast<Node*>(this)));
+    if (!target_type.is_valid()) {
+        return;
+    }
+
+    USING_ENUM_BITWISE_OPERATORS;
+    for (const auto& prop : target_type.get_properties()) {
+        if (prop.is_readonly()) {
+            continue;
+        }
+        const PropertyInfo info = GetNodePropertyInfo(prop);
+        if (!static_cast<bool>(info.usage & PropertyUsageFlags::Storage) ||
+            !info.instance_overridable ||
+            info.depends_on.empty()) {
+            continue;
+        }
+        if (std::find(info.depends_on.begin(), info.depends_on.end(), property_name) != info.depends_on.end()) {
+            out_dependents->push_back(prop.get_name().data());
+        }
+    }
+}
+
+bool Node::CanEditProperty(
+        const std::string& property_name,
+        std::string* out_reason) const {
+    if (parent_ != nullptr) {
+        return parent_->CanEditChildProperty(this, property_name, out_reason);
+    }
+    return true;
+}
+
+bool Node::CanEditChildProperty(
+        const Node* child,
+        const std::string& property_name,
+        std::string* out_reason) const {
+    (void)child;
+    (void)property_name;
+    (void)out_reason;
+    return true;
+}
+
+bool Node::CanEditChildren(const Node* child, std::string* out_reason) const {
+    if (parent_ != nullptr) {
+        return parent_->CanEditChildren(child, out_reason);
+    }
+    return true;
+}
+
+std::unique_ptr<NodePropertyUndoState> Node::CapturePropertyUndoState(
+        const std::string& property_name) const {
+    (void)property_name;
+    return nullptr;
+}
+
+void Node::RestorePropertyUndoState(
+        const std::string& property_name,
+        const NodePropertyUndoState& state) {
+    (void)property_name;
+    (void)state;
+}
+
+void Node::OnSceneInstantiated() {
+}
+
+void Node::OnBeforeBulkPropertyRestore() {
+}
+
+void Node::OnAfterBulkPropertyRestore() {
+}
+
+void Node::NotifySubtreeBeforeBulkPropertyRestore(Node* root) {
+    if (root == nullptr) {
+        return;
+    }
+    root->OnBeforeBulkPropertyRestore();
+    for (std::size_t i = 0; i < root->GetChildCount(); ++i) {
+        NotifySubtreeBeforeBulkPropertyRestore(root->GetChild(static_cast<int>(i)));
+    }
+}
+
+void Node::NotifySubtreeAfterBulkPropertyRestore(Node* root) {
+    if (root == nullptr) {
+        return;
+    }
+    for (std::size_t i = 0; i < root->GetChildCount(); ++i) {
+        NotifySubtreeAfterBulkPropertyRestore(root->GetChild(static_cast<int>(i)));
+    }
+    root->OnAfterBulkPropertyRestore();
 }
 
 } // End of namespace gobot

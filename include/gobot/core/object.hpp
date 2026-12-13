@@ -7,6 +7,9 @@
 
 #pragma once
 
+#include <utility>
+#include <vector>
+
 #include <rttr/rttr_enable.h>
 
 #include "gobot/core/types.hpp"
@@ -87,6 +90,7 @@ struct PropertyInfo {
     int restore_priority = kDefaultRestorePriority;
     bool deferred_restore = false;
     bool instance_overridable = true;
+    std::vector<std::string> depends_on;
 
     PropertyInfo& SetName(const std::string& _name) {
         name = _name;
@@ -125,6 +129,11 @@ struct PropertyInfo {
 
     PropertyInfo& SetInstanceOverridable(bool overridable) {
         instance_overridable = overridable;
+        return *this;
+    }
+
+    PropertyInfo& SetDependsOn(std::vector<std::string> dependencies) {
+        depends_on = std::move(dependencies);
         return *this;
     }
 

@@ -153,7 +153,10 @@ GOBOT_REGISTRATION {
     Class_<gobot::SpotLight3D>("SpotLight3D")
             .constructor()(CtorAsRawPtr)
             .property("inner_angle", &gobot::SpotLight3D::GetInnerAngle, &gobot::SpotLight3D::SetInnerAngle)(
-                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(30)))
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetRestorePriority(30)
+                                .SetDependsOn({"outer_angle"})))
             .property("outer_angle", &gobot::SpotLight3D::GetOuterAngle, &gobot::SpotLight3D::SetOuterAngle)(
                     AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(20)));
 }

@@ -6,6 +6,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <magic_enum.hpp>
 
 #include <gobot/scene/node_3d.hpp>
 #include <gobot/scene/window.hpp>
@@ -264,4 +265,316 @@ TEST_F(TestNode3D, relative_transform_matches_world_frames_across_plain_node) {
     EXPECT_TRUE(node1_1->GetRelativeTransform(node1).isApprox(
             node1->GetGlobalTransform().inverse() * node1_1->GetGlobalTransform(), CMP_EPSILON));
     EXPECT_TRUE(node1_1->GetRelativeTransform(group).isApprox(node1_1->GetGlobalTransform(), CMP_EPSILON));
+}
+
+TEST_F(TestNode3D, set_quaternion_keeps_euler_paired_with_signed_and_nonuniform_scale) {
+    using namespace gobot;
+
+    Affine3 rotated = Affine3::Identity();
+    rotated.SetEulerAngle(
+            EulerAngle{DEG_TO_RAD(30.0), DEG_TO_RAD(20.0), DEG_TO_RAD(10.0)},
+            EulerOrder::SXYZ);
+    const std::vector<Quaternion> rotations{
+            Quaternion::Identity(),
+            rotated.GetQuaternion()};
+    const std::vector<Vector3> scales{
+            {1.0f, 2.0f, -3.0f},
+            {-2.0f, 3.0f, -4.0f},
+            {-1.0f, -2.0f, -3.0f},
+            {0.0f, 2.0f, 3.0f}};
+
+    for (const Quaternion& quat : rotations) {
+        for (const Vector3& scale : scales) {
+            node1->SetPosition({1.5f, -2.5f, 0.75f});
+            node1->SetScale(scale);
+            node1->SetQuaternion(quat);
+
+            const Affine3 live = node1->GetTransform();
+            Affine3 expected = Affine3::Identity();
+            expected.translation() = Vector3{1.5f, -2.5f, 0.75f};
+            expected.SetQuaternionScaled(quat, scale);
+            EXPECT_TRUE(live.matrix().isApprox(expected.matrix(), 1.0e-5));
+            EXPECT_TRUE(node1->GetScale().isApprox(scale, 1.0e-5));
+
+            Affine3 rebuilt = Affine3::Identity();
+            rebuilt.translation() = node1->GetPosition();
+            rebuilt.SetEulerAngleScaled(node1->GetEuler(), node1->GetScale(), node1->GetEulerOrder());
+            EXPECT_TRUE(rebuilt.matrix().isApprox(live.matrix(), 1.0e-5));
+
+            // Re-applying cached scale forces UpdateLocalTransform() and must not flip any axis.
+            node1->SetScale(node1->GetScale());
+            EXPECT_TRUE(node1->GetTransform().matrix().isApprox(live.matrix(), 1.0e-5));
+
+            // Reading back the quaternion and writing it back must preserve the full local matrix and signed scale.
+            const Quaternion read_quat = node1->GetQuaternion();
+            EXPECT_TRUE(read_quat.toRotationMatrix().isApprox(quat.normalized().toRotationMatrix(), 1.0e-5));
+            node1->SetQuaternion(read_quat);
+            EXPECT_TRUE(node1->GetTransform().matrix().isApprox(live.matrix(), 1.0e-5));
+            EXPECT_TRUE(node1->GetScale().isApprox(scale, 1.0e-5));
+        }
+    }
+
+    // Dirty euler/scale from a mirrored SetTransform followed by SetQuaternion must stay self-consistent too.
+    Affine3 mirrored = Affine3::Identity();
+    mirrored.linear() = Vector3{1.0f, 2.0f, -3.0f}.asDiagonal();
+    node1->SetTransform(mirrored);
+    node1->SetQuaternion(Quaternion::Identity());
+    const Affine3 after_dirty_quat = node1->GetTransform();
+    Affine3 rebuilt_after_dirty = Affine3::Identity();
+    rebuilt_after_dirty.SetEulerAngleScaled(node1->GetEuler(), node1->GetScale(), node1->GetEulerOrder());
+    EXPECT_TRUE(rebuilt_after_dirty.matrix().isApprox(after_dirty_quat.matrix(), 1.0e-5));
+}
+
+TEST_F(TestNode3D, get_quaternion_read_then_write_preserves_full_matrix_for_mirrored_and_scaled_nodes) {
+    using namespace gobot;
+
+    const std::vector<Vector3> scales{
+            {1.0f, 1.0f, -1.0f},
+            {1.0f, 2.0f, -3.0f},
+            {-2.0f, 3.0f, -4.0f},
+            {-1.0f, -2.0f, -3.0f},
+            {0.0f, 2.0f, 3.0f},
+            {0.0f, 0.0f, 0.0f}};
+    const std::vector<EulerAngle> euler_degrees_cases{
+            {0.0f, 0.0f, 0.0f},
+            {30.0f, 20.0f, 10.0f},
+            {15.0f, 90.0f, -25.0f},
+            {-135.0f, 45.0f, 160.0f}};
+    const std::vector<EulerOrder> euler_orders{
+            EulerOrder::SXYZ,
+            EulerOrder::RXYZ,
+            EulerOrder::SZYX};
+
+    for (const EulerOrder order : euler_orders) {
+        node1->SetEulerOrder(order);
+        for (const EulerAngle& euler_deg : euler_degrees_cases) {
+            Affine3 pure_rotation = Affine3::Identity();
+            pure_rotation.SetEulerAngle(
+                    EulerAngle{DEG_TO_RAD(euler_deg.x()), DEG_TO_RAD(euler_deg.y()), DEG_TO_RAD(euler_deg.z())},
+                    order);
+            const Quaternion expected_quat = pure_rotation.GetQuaternion();
+
+            for (const Vector3& scale : scales) {
+                // Path 1: SetScale + SetQuaternion -> GetQuaternion -> SetQuaternion
+                node1->SetPosition({-0.5f, 1.25f, 3.0f});
+                node1->SetScale(scale);
+                node1->SetQuaternion(expected_quat);
+                const Affine3 before_quat_path = node1->GetTransform();
+                const Quaternion read_quat = node1->GetQuaternion();
+                EXPECT_TRUE(read_quat.toRotationMatrix().isApprox(pure_rotation.linear(), 1.0e-5));
+                node1->SetQuaternion(read_quat);
+                EXPECT_TRUE(node1->GetTransform().matrix().isApprox(before_quat_path.matrix(), 1.0e-5));
+                EXPECT_TRUE(node1->GetScale().isApprox(scale, 1.0e-5));
+
+                // Path 2: SetScale + SetEulerDegree (dirty local transform) -> GetQuaternion -> SetQuaternion
+                node1->SetScale(scale);
+                node1->SetEulerDegree(euler_deg);
+                const Quaternion read_from_euler = node1->GetQuaternion();
+                const Affine3 before_euler_path = node1->GetTransform();
+                EXPECT_TRUE(read_from_euler.toRotationMatrix().isApprox(pure_rotation.linear(), 1.0e-5));
+                node1->SetQuaternion(read_from_euler);
+                EXPECT_TRUE(node1->GetTransform().matrix().isApprox(before_euler_path.matrix(), 1.0e-5));
+                EXPECT_TRUE(node1->GetScale().isApprox(scale, 1.0e-5));
+            }
+        }
+    }
+
+    // Path 3: Dirty euler/scale from SetTransform(mirrored) -> GetQuaternion -> SetQuaternion
+    node1->SetEulerOrder(EulerOrder::SXYZ);
+    Affine3 mirrored = Affine3::Identity();
+    mirrored.translation() = Vector3{2.0f, -1.0f, 0.5f};
+    mirrored.SetEulerAngleScaled(
+            EulerAngle{DEG_TO_RAD(30.0), DEG_TO_RAD(20.0), DEG_TO_RAD(10.0)},
+            Vector3{1.0f, 2.0f, -3.0f},
+            EulerOrder::SXYZ);
+    node1->SetTransform(mirrored);
+    const Quaternion mirrored_read = node1->GetQuaternion();
+    node1->SetQuaternion(mirrored_read);
+    EXPECT_TRUE(node1->GetTransform().matrix().isApprox(mirrored.matrix(), 1.0e-5));
+}
+
+TEST_F(TestNode3D, set_transform_then_set_euler_order_keeps_euler_and_quaternion_consistent) {
+    using namespace gobot;
+
+    const EulerAngle authored_angles{DEG_TO_RAD(30.0), DEG_TO_RAD(20.0), DEG_TO_RAD(10.0)};
+    const std::vector<Vector3> scales{
+            {1.0f, 1.0f, 1.0f},
+            {1.0f, 2.0f, 3.0f},
+            {1.0f, 2.0f, -3.0f}};
+    for (const Vector3& scale : scales) {
+        for (const EulerOrder target_order : magic_enum::enum_values<EulerOrder>()) {
+            SCOPED_TRACE(magic_enum::enum_name(target_order));
+            node1->SetEulerOrder(EulerOrder::SXYZ);
+            Affine3 authored = Affine3::Identity();
+            authored.translation() = Vector3{0.25f, -0.5f, 1.5f};
+            authored.SetEulerAngleScaled(authored_angles, scale, EulerOrder::SXYZ);
+
+            node1->SetTransform(authored);
+            node1->SetEulerOrder(target_order);
+
+            const Affine3 before = node1->GetTransform();
+            EXPECT_TRUE(before.matrix().isApprox(authored.matrix(), 1.0e-5));
+            EXPECT_EQ(node1->GetEulerOrder(), target_order);
+
+            Affine3 rebuilt = Affine3::Identity();
+            rebuilt.translation() = node1->GetPosition();
+            rebuilt.SetEulerAngleScaled(node1->GetEuler(), node1->GetScale(), node1->GetEulerOrder());
+            EXPECT_TRUE(rebuilt.matrix().isApprox(before.matrix(), 1.0e-5));
+
+            const Quaternion read_quat = node1->GetQuaternion();
+            if (scale.isApprox(Vector3::Ones(), 1.0e-5)) {
+                EXPECT_TRUE(read_quat.toRotationMatrix().isApprox(before.linear(), 1.0e-5));
+            }
+            node1->SetQuaternion(read_quat);
+            EXPECT_TRUE(node1->GetTransform().matrix().isApprox(before.matrix(), 1.0e-5));
+        }
+    }
+
+    // Dirty local transform path: SetScale + SetEulerDegree -> SetEulerOrder -> GetQuaternion -> SetQuaternion
+    node1->SetEulerOrder(EulerOrder::SXYZ);
+    node1->SetPosition({1.0f, 2.0f, 3.0f});
+    node1->SetScale({1.0f, 2.0f, -3.0f});
+    node1->SetEulerDegree({30.0f, 20.0f, 10.0f});
+    node1->SetEulerOrder(EulerOrder::RXYZ);
+    const Affine3 before_dirty_local = node1->GetTransform();
+    const Quaternion read_dirty_local = node1->GetQuaternion();
+    node1->SetQuaternion(read_dirty_local);
+    EXPECT_TRUE(node1->GetTransform().matrix().isApprox(before_dirty_local.matrix(), 1.0e-5));
+    EXPECT_TRUE(node1->GetScale().isApprox(Vector3{1.0f, 2.0f, -3.0f}, 1.0e-5));
+}
+
+TEST_F(TestNode3D, set_euler_order_is_unaffected_by_prior_reads_and_preserves_signed_scale) {
+    using namespace gobot;
+
+    const std::vector<EulerAngle> authored_angles_cases{
+            {DEG_TO_RAD(30.0), DEG_TO_RAD(20.0), DEG_TO_RAD(10.0)},
+            {DEG_TO_RAD(15.0), DEG_TO_RAD(90.0), DEG_TO_RAD(-25.0)}};
+    const std::vector<Vector3> scales{
+            {1.0f, 1.0f, 1.0f},
+            {1.0f, 2.0f, 3.0f},
+            {1.0f, 2.0f, -3.0f}};
+    const std::vector<EulerOrder> target_orders{
+            EulerOrder::RXYZ,
+            EulerOrder::SZYX,
+            EulerOrder::RZYX};
+
+    enum class PriorRead {
+        Quaternion,
+        Euler,
+        Scale,
+    };
+    const std::vector<PriorRead> prior_reads{
+            PriorRead::Quaternion,
+            PriorRead::Euler,
+            PriorRead::Scale};
+
+    for (const EulerAngle& authored_angles : authored_angles_cases) {
+        for (const Vector3& scale : scales) {
+            Affine3 authored = Affine3::Identity();
+            authored.translation() = Vector3{0.25f, -0.5f, 1.5f};
+            authored.SetEulerAngleScaled(authored_angles, scale, EulerOrder::SXYZ);
+
+            for (const EulerOrder target_order : target_orders) {
+                for (const PriorRead prior_read : prior_reads) {
+                    node1->SetEulerOrder(EulerOrder::SXYZ);
+                    node1_1->SetEulerOrder(EulerOrder::SXYZ);
+                    node1->SetTransform(authored);
+                    node1_1->SetTransform(authored);
+
+                    switch (prior_read) {
+                        case PriorRead::Quaternion: {
+                            const Quaternion q = node1_1->GetQuaternion();
+                            if (scale.isApprox(Vector3::Ones(), 1.0e-5)) {
+                                EXPECT_TRUE(q.toRotationMatrix().isApprox(authored.linear(), 1.0e-5));
+                            }
+                            break;
+                        }
+                        case PriorRead::Euler:
+                            (void)node1_1->GetEuler();
+                            break;
+                        case PriorRead::Scale:
+                            (void)node1_1->GetScale();
+                            break;
+                    }
+
+                    node1->SetEulerOrder(target_order);
+                    node1_1->SetEulerOrder(target_order);
+
+                    const Affine3 control_tf = node1->GetTransform();
+                    const Affine3 observed_tf = node1_1->GetTransform();
+                    EXPECT_TRUE(control_tf.matrix().isApprox(authored.matrix(), 1.0e-5));
+                    EXPECT_TRUE(observed_tf.matrix().isApprox(control_tf.matrix(), 1.0e-5));
+                    EXPECT_TRUE(node1_1->GetScale().isApprox(node1->GetScale(), 1.0e-5));
+                    EXPECT_TRUE(node1_1->GetQuaternion().toRotationMatrix().isApprox(
+                            node1->GetQuaternion().toRotationMatrix(), 1.0e-5));
+
+                    Affine3 rebuilt_observed = Affine3::Identity();
+                    rebuilt_observed.translation() = node1_1->GetPosition();
+                    rebuilt_observed.SetEulerAngleScaled(
+                            node1_1->GetEuler(), node1_1->GetScale(), node1_1->GetEulerOrder());
+                    EXPECT_TRUE(rebuilt_observed.matrix().isApprox(authored.matrix(), 1.0e-5));
+
+                    node1_1->SetQuaternion(node1_1->GetQuaternion());
+                    EXPECT_TRUE(node1_1->GetTransform().matrix().isApprox(authored.matrix(), 1.0e-5));
+                }
+            }
+        }
+    }
+
+    // Reading GetTransform() before SetEulerOrder() must match leaving DIRTY_LOCAL_TRANSFORM set,
+    // including signed and degenerate zero scales.
+    const std::vector<Vector3> authored_scales{
+            {1.0f, 1.0f, 1.0f},
+            {1.0f, 2.0f, -3.0f},
+            {0.0f, 2.0f, 3.0f}};
+    for (const Vector3& scale : authored_scales) {
+        node1->SetEulerOrder(EulerOrder::SXYZ);
+        node1_1->SetEulerOrder(EulerOrder::SXYZ);
+        node1->SetPosition({1.0f, -2.0f, 3.0f});
+        node1_1->SetPosition({1.0f, -2.0f, 3.0f});
+        node1->SetScale(scale);
+        node1_1->SetScale(scale);
+        node1->SetEulerDegree({30.0f, 20.0f, 10.0f});
+        node1_1->SetEulerDegree({30.0f, 20.0f, 10.0f});
+
+        // Clear DIRTY_LOCAL_TRANSFORM on observed node only.
+        const Affine3 synced_before = node1_1->GetTransform();
+
+        node1->SetEulerOrder(EulerOrder::RXYZ);
+        node1_1->SetEulerOrder(EulerOrder::RXYZ);
+
+        EXPECT_TRUE(node1->GetTransform().matrix().isApprox(synced_before.matrix(), 1.0e-5));
+        EXPECT_TRUE(node1_1->GetTransform().matrix().isApprox(synced_before.matrix(), 1.0e-5));
+        EXPECT_TRUE(node1->GetScale().isApprox(scale, 1.0e-5));
+        EXPECT_TRUE(node1_1->GetScale().isApprox(scale, 1.0e-5));
+        EXPECT_TRUE(node1_1->GetQuaternion().toRotationMatrix().isApprox(
+                node1->GetQuaternion().toRotationMatrix(), 1.0e-5));
+
+        node1_1->SetQuaternion(node1_1->GetQuaternion());
+        EXPECT_TRUE(node1_1->GetTransform().matrix().isApprox(synced_before.matrix(), 1.0e-5));
+        EXPECT_TRUE(node1_1->GetScale().isApprox(scale, 1.0e-5));
+    }
+
+    // Clean state produced by SetScale + SetQuaternion must keep local_transform_ and signed scale_
+    // when switching Euler order.
+    Affine3 pure_rot = Affine3::Identity();
+    pure_rot.SetEulerAngle(
+            EulerAngle{DEG_TO_RAD(30.0), DEG_TO_RAD(20.0), DEG_TO_RAD(10.0)}, EulerOrder::SXYZ);
+    const Quaternion authored_quat = pure_rot.GetQuaternion();
+    const Vector3 mirrored_scale{1.0f, 2.0f, -3.0f};
+    node1->SetEulerOrder(EulerOrder::SXYZ);
+    node1->SetPosition({-1.0f, 0.5f, 2.0f});
+    node1->SetScale(mirrored_scale);
+    node1->SetQuaternion(authored_quat);
+    const Affine3 before_order_change = node1->GetTransform();
+
+    node1->SetEulerOrder(EulerOrder::RXYZ);
+    EXPECT_TRUE(node1->GetTransform().matrix().isApprox(before_order_change.matrix(), 1.0e-5));
+    EXPECT_TRUE(node1->GetScale().isApprox(mirrored_scale, 1.0e-5));
+    EXPECT_TRUE(node1->GetQuaternion().toRotationMatrix().isApprox(pure_rot.linear(), 1.0e-5));
+
+    // Re-applying scale forces UpdateLocalTransform() and must still reproduce before_order_change.
+    node1->SetScale(node1->GetScale());
+    EXPECT_TRUE(node1->GetTransform().matrix().isApprox(before_order_change.matrix(), 1.0e-5));
+    EXPECT_TRUE(node1->GetScale().isApprox(mirrored_scale, 1.0e-5));
 }

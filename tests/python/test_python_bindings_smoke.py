@@ -592,8 +592,9 @@ def main():
         assert any(node["name"] == "ground" and node["type"] == "Node3D" for node in world_scene["__NODES__"])
         robot_instance_nodes = [node for node in world_scene["__NODES__"] if node["name"] == "test_bot"]
         assert len(robot_instance_nodes) == 1
+        assert world_scene["__VERSION__"] == 4
         assert str(robot_instance_nodes[0]["instance"]).startswith("ExtResource(")
-        assert robot_instance_nodes[0]["properties"]["source_path"] == "res://robot.xml"
+        assert "properties" not in robot_instance_nodes[0]
 
         with open(os.path.join(split_project, "robot.jscn"), encoding="utf-8") as robot_scene_file:
             robot_scene = json.load(robot_scene_file)
@@ -603,6 +604,624 @@ def main():
         hinge_nodes = [node for node in robot_scene["__NODES__"] if node["name"] == "hinge"]
         assert len(hinge_nodes) == 1
         assert hinge_nodes[0]["properties"]["damping"] == 3.0
+
+        context.load_scene("res://world.jscn")
+        instantiated_robot = context.root.find("test_bot")
+        assert instantiated_robot is not None
+        assert instantiated_robot.source_path == "res://robot.xml"
+        context.clear_scene()
+
+    # P1.2f: Python set_transform / set_global_transform must author instance overrides,
+    # support undo/redo, and survive disk save/reload; dangling literal strings colliding
+    # with real ExtResource IDs must not be renumbered on re-save.
+    with TemporaryDirectory() as override_project:
+        context.set_project_path(override_project)
+
+        def _v4_scene(nodes, ext_resources=None):
+            return {
+                "__VERSION__": 4,
+                "__META_TYPE__": "SCENE",
+                "__TYPE__": "PackedScene",
+                "__EXT_RESOURCES__": ext_resources or [],
+                "__SUB_RESOURCES__": [],
+                "__NODES__": nodes,
+            }
+
+        robot_asset_doc = _v4_scene(
+            [
+                {"name": "Robot", "type": "Node3D", "parent": -1, "properties": {}},
+                {"name": "Left", "type": "Joint3D", "parent": 0, "properties": {"drive_stiffness": 100.0}},
+                {"name": "Right", "type": "Joint3D", "parent": 0, "properties": {"drive_stiffness": 200.0}},
+            ]
+        )
+        world_doc = _v4_scene(
+            [
+                {"name": "World", "type": "Node3D", "parent": -1, "properties": {}},
+                {"name": "Robot", "type": "Node3D", "parent": 0, "instance": "ExtResource(1_asset)"},
+            ],
+            [{"__ID__": "1_asset", "__PATH__": "res://robot.jscn", "__TYPE__": "PackedScene"}],
+        )
+        with open(os.path.join(override_project, "robot.jscn"), "w", encoding="utf-8") as handle:
+            json.dump(robot_asset_doc, handle)
+        with open(os.path.join(override_project, "world.jscn"), "w", encoding="utf-8") as handle:
+            json.dump(world_doc, handle)
+
+        context.load_scene("res://world.jscn")
+        inst_robot = context.root.child(0)
+        inst_left = inst_robot.child(0)
+        inst_right = inst_robot.child(1)
+        inst_robot.set_transform([1.0, 2.0, 3.0], [1.0, 0.0, 0.0, 0.0])
+        inst_left.set_global_transform([6.0, 2.0, 3.0], [1.0, 0.0, 0.0, 0.0])
+        inst_right.position = [7.0, 0.0, 0.0]
+
+        assert_close_tuple(inst_robot.position, (1.0, 2.0, 3.0), tolerance=1e-5)
+        assert_close_tuple(inst_left.position, (5.0, 0.0, 0.0), tolerance=1e-5)
+        assert_close_tuple(inst_right.position, (7.0, 0.0, 0.0), tolerance=1e-5)
+
+        gobot.save_scene(context.root, "res://poses.jscn")
+        with open(os.path.join(override_project, "poses.jscn"), encoding="utf-8") as handle:
+            saved_poses = json.load(handle)
+        saved_overrides = saved_poses["__NODES__"][1]["overrides"]
+        assert "." in saved_overrides and "position" in saved_overrides["."]
+        assert "Left" in saved_overrides and "position" in saved_overrides["Left"]
+        assert "Right" in saved_overrides and "position" in saved_overrides["Right"]
+
+        # Undo/redo works for set_global_transform and set_transform too.
+        assert context.undo() is True  # undo right.position
+        assert_close_tuple(inst_right.position, (0.0, 0.0, 0.0), tolerance=1e-5)
+        assert context.undo() is True  # undo left.set_global_transform
+        assert_close_tuple(inst_left.position, (0.0, 0.0, 0.0), tolerance=1e-5)
+        assert context.undo() is True  # undo robot.set_transform
+        assert_close_tuple(inst_robot.position, (0.0, 0.0, 0.0), tolerance=1e-5)
+        assert context.redo() is True
+        assert_close_tuple(inst_robot.position, (1.0, 2.0, 3.0), tolerance=1e-5)
+        assert context.redo() is True
+        assert_close_tuple(inst_left.position, (5.0, 0.0, 0.0), tolerance=1e-5)
+
+        context.clear_scene()
+        context.load_scene("res://poses.jscn")
+        reloaded_robot = context.root.child(0)
+        assert_close_tuple(reloaded_robot.position, (1.0, 2.0, 3.0), tolerance=1e-5)
+        assert_close_tuple(reloaded_robot.child(0).position, (5.0, 0.0, 0.0), tolerance=1e-5)
+        assert_close_tuple(reloaded_robot.child(1).position, (7.0, 0.0, 0.0), tolerance=1e-5)
+        context.clear_scene()
+
+        # Dangling string colliding with real ExtResource(1_asset) ID survives load -> save unchanged.
+        robot_asset_doc["__NODES__"][1]["name"] = "Left_v2"
+        world_doc["__NODES__"][1]["overrides"] = {"Left": {"semantic_label": "ExtResource(1_asset)"}}
+        with open(os.path.join(override_project, "robot.jscn"), "w", encoding="utf-8") as handle:
+            json.dump(robot_asset_doc, handle)
+        with open(os.path.join(override_project, "world.jscn"), "w", encoding="utf-8") as handle:
+            json.dump(world_doc, handle)
+
+        context.load_scene("res://world.jscn")
+        gobot.save_scene(context.root, "res://collided.jscn")
+        with open(os.path.join(override_project, "collided.jscn"), encoding="utf-8") as handle:
+            collided_doc = json.load(handle)
+        assert collided_doc["__NODES__"][1]["overrides"]["Left"]["semantic_label"] == "ExtResource(1_asset)"
+        assert collided_doc["__NODES__"][1]["override_types"]["Left"]["semantic_label"] == "String"
+        context.clear_scene()
+
+        # P1.2g: Joint3D kinematic state consistency (edit order, limit decoupling, Motion edit guards, consecutive Undo, axis refresh).
+        def make_motion_world(prefix, initial_q):
+            source_doc = {
+                "__VERSION__": 4,
+                "__META_TYPE__": "SCENE",
+                "__TYPE__": "PackedScene",
+                "__EXT_RESOURCES__": [],
+                "__SUB_RESOURCES__": [],
+                "__NODES__": [
+                    {"name": "Robot", "type": "Robot3D", "parent": -1, "properties": {"mode": "Assembly"}},
+                    {
+                        "name": "Slider",
+                        "type": "Joint3D",
+                        "parent": 0,
+                        "properties": {
+                            "joint_type": "Prismatic",
+                            "lower_limit": 0.0,
+                            "upper_limit": 10.0,
+                            "joint_position": initial_q,
+                            "axis": {"matrix_data": {"rows": 3, "cols": 1, "storage": [1.0, 0.0, 0.0]}},
+                        },
+                    },
+                    {"name": "Link", "type": "Link3D", "parent": 1, "properties": {}},
+                ],
+            }
+            scene_doc = {
+                "__VERSION__": 4,
+                "__META_TYPE__": "SCENE",
+                "__TYPE__": "PackedScene",
+                "__EXT_RESOURCES__": [
+                    {"__ID__": "1_asset", "__PATH__": f"res://{prefix}_source.jscn", "__TYPE__": "PackedScene"}
+                ],
+                "__SUB_RESOURCES__": [],
+                "__NODES__": [
+                    {"name": "World", "type": "Node3D", "parent": -1, "properties": {}},
+                    {"name": "Robot", "type": "Robot3D", "parent": 0, "instance": "ExtResource(1_asset)"},
+                ],
+            }
+            with open(os.path.join(override_project, f"{prefix}_source.jscn"), "w", encoding="utf-8") as handle:
+                json.dump(source_doc, handle)
+            with open(os.path.join(override_project, f"{prefix}.jscn"), "w", encoding="utf-8") as handle:
+                json.dump(scene_doc, handle)
+
+        # 1. q_first vs mode_first both produce identical pose (Link.x = 2.0) live and reloaded.
+        for kind in ("p12g_mode_first", "p12g_q_first"):
+            make_motion_world(kind, 0.0)
+            context.load_scene(f"res://{kind}.jscn")
+            r = context.root.child(0)
+            j = r.child(0)
+            l = j.child(0)
+            if kind == "p12g_q_first":
+                j.joint_position = 2.0
+                r.mode = gobot.RobotMode.Motion
+            else:
+                r.mode = gobot.RobotMode.Motion
+                j.joint_position = 2.0
+            assert_close_tuple(l.position, (2.0, 0.0, 0.0), tolerance=1e-5)
+            assert abs(j.get("motion_reference_position") - 0.0) < 1e-6
+            gobot.save_scene(context.root, f"res://{kind}_saved.jscn")
+            context.clear_scene()
+            context.load_scene(f"res://{kind}_saved.jscn")
+            r2 = context.root.child(0)
+            j2 = r2.child(0)
+            l2 = j2.child(0)
+            assert abs(j2.joint_position - 2.0) < 1e-6
+            assert abs(j2.get("motion_reference_position") - 0.0) < 1e-6
+            assert_close_tuple(l2.position, (2.0, 0.0, 0.0), tolerance=1e-5)
+            context.clear_scene()
+
+        # 2. Limit change keeps historical q_ref = 4.0 across live edit and disk reload.
+        make_motion_world("p12g_limit", 4.0)
+        context.load_scene("res://p12g_limit.jscn")
+        r = context.root.child(0)
+        j = r.child(0)
+        l = j.child(0)
+        r.mode = gobot.RobotMode.Motion
+        j.joint_position = 1.0
+        j.upper_limit = 2.0
+        assert abs(j.get("motion_reference_position") - 4.0) < 1e-6
+        assert_close_tuple(l.position, (-3.0, 0.0, 0.0), tolerance=1e-5)
+        gobot.save_scene(context.root, "res://p12g_limit_saved.jscn")
+        context.clear_scene()
+        context.load_scene("res://p12g_limit_saved.jscn")
+        j2 = context.root.child(0).child(0)
+        l2 = j2.child(0)
+        assert abs(j2.joint_position - 1.0) < 1e-6
+        assert abs(j2.get("motion_reference_position") - 4.0) < 1e-6
+        assert_close_tuple(l2.position, (-3.0, 0.0, 0.0), tolerance=1e-5)
+        context.clear_scene()
+
+        # 3. Motion mode blocks Joint3D and driven child assembly transforms, while Assembly edit + consecutive Undo + axis refresh work.
+        make_motion_world("p12g_edit", 0.0)
+        context.load_scene("res://p12g_edit.jscn")
+        r = context.root.child(0)
+        j = r.child(0)
+        l = j.child(0)
+        l.position = [5.0, 0.0, 0.0]
+        r.mode = gobot.RobotMode.Motion
+        j.joint_position = 2.0
+        assert_close_tuple(l.position, (7.0, 0.0, 0.0), tolerance=1e-5)
+
+        for blocked_fn in (
+            lambda: setattr(l, "position", [9.0, 0.0, 0.0]),
+            lambda: l.set_transform([9.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]),
+            lambda: setattr(j, "position", [3.0, 0.0, 0.0]),
+            lambda: j.set_transform([3.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]),
+        ):
+            blocked = False
+            try:
+                blocked_fn()
+            except RuntimeError:
+                blocked = True
+            assert blocked, "expected Motion-mode assembly transform edit to raise RuntimeError"
+        assert_close_tuple(l.position, (7.0, 0.0, 0.0), tolerance=1e-5)
+        assert_close_tuple(j.position, (0.0, 0.0, 0.0), tolerance=1e-5)
+
+        # Axis update in Motion refreshes live pose immediately and undoes cleanly.
+        j.axis = [0.0, 1.0, 0.0]
+        assert_close_tuple(l.position, (5.0, 2.0, 0.0), tolerance=1e-5)
+        assert context.undo() is True
+        assert_close_tuple(l.position, (7.0, 0.0, 0.0), tolerance=1e-5)
+
+        # Consecutive Undo after Assembly switch + joint_position edit restores Motion pose.
+        r.mode = gobot.RobotMode.Assembly
+        j.joint_position = 3.0
+        assert context.undo() is True
+        assert context.undo() is True
+        assert r.mode == gobot.RobotMode.Motion
+        assert abs(j.joint_position - 2.0) < 1e-6
+        assert abs(j.get("motion_reference_position") - 0.0) < 1e-6
+        assert_close_tuple(l.position, (7.0, 0.0, 0.0), tolerance=1e-5)
+
+        gobot.save_scene(context.root, "res://p12g_edit_saved.jscn")
+        context.clear_scene()
+        context.load_scene("res://p12g_edit_saved.jscn")
+        l2 = context.root.child(0).child(0).child(0)
+        assert_close_tuple(l2.position, (7.0, 0.0, 0.0), tolerance=1e-5)
+        context.clear_scene()
+
+        # P1.2h: Subscene Link/Joint instances inside plain Robot3D, Motion hierarchy guards, and initial_position limits.
+        plain_robot_nodes = [
+            {"name": "Robot", "type": "Robot3D", "parent": -1, "properties": {"mode": "Assembly"}},
+            {
+                "name": "Slider",
+                "type": "Joint3D",
+                "parent": 0,
+                "properties": {
+                    "joint_type": "Prismatic",
+                    "lower_limit": 0.0,
+                    "upper_limit": 10.0,
+                    "joint_position": 0.0,
+                    "axis": {"matrix_data": {"rows": 3, "cols": 1, "storage": [1.0, 0.0, 0.0]}},
+                },
+            },
+            {"name": "Link", "type": "Link3D", "parent": 1, "properties": {}},
+        ]
+        for split_index in (2, 1):
+            sub_nodes = [dict(node) for node in plain_robot_nodes[split_index:]]
+            sub_type = sub_nodes[0]["type"]
+            for node in sub_nodes:
+                node["parent"] -= split_index
+            sub_name = f"p12h_sub_{sub_type}"
+            with open(os.path.join(override_project, f"{sub_name}.jscn"), "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "__VERSION__": 4,
+                        "__META_TYPE__": "SCENE",
+                        "__TYPE__": "PackedScene",
+                        "__EXT_RESOURCES__": [],
+                        "__SUB_RESOURCES__": [],
+                        "__NODES__": sub_nodes,
+                    },
+                    handle,
+                )
+            outer_nodes = [dict(node) for node in plain_robot_nodes[:split_index]] + [
+                {
+                    "name": sub_nodes[0]["name"],
+                    "type": sub_type,
+                    "parent": split_index - 1,
+                    "instance": "ExtResource(1_asset)",
+                }
+            ]
+            outer_name = f"p12h_robot_{sub_type}"
+            with open(os.path.join(override_project, f"{outer_name}.jscn"), "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "__VERSION__": 4,
+                        "__META_TYPE__": "SCENE",
+                        "__TYPE__": "PackedScene",
+                        "__EXT_RESOURCES__": [
+                            {"__ID__": "1_asset", "__PATH__": f"res://{sub_name}.jscn", "__TYPE__": "PackedScene"}
+                        ],
+                        "__SUB_RESOURCES__": [],
+                        "__NODES__": outer_nodes,
+                    },
+                    handle,
+                )
+
+            context.load_scene(f"res://{outer_name}.jscn")
+            r = context.root
+            j = r.child(0)
+            l = j.child(0)
+            l.position = [5.0, 0.0, 0.0]
+            r.mode = gobot.RobotMode.Motion
+            j.joint_position = 2.0
+            assert_close_tuple(l.position, (7.0, 0.0, 0.0), tolerance=1e-5)
+
+            gobot.save_scene(context.root, f"res://{outer_name}_saved.jscn")
+            context.clear_scene()
+            context.load_scene(f"res://{outer_name}_saved.jscn")
+            r2 = context.root
+            j2 = r2.child(0)
+            l2 = j2.child(0)
+            assert abs(j2.joint_position - 2.0) < 1e-6
+            assert_close_tuple(l2.position, (7.0, 0.0, 0.0), tolerance=1e-5)
+            j2.joint_position = 3.0
+            assert_close_tuple(l2.position, (8.0, 0.0, 0.0), tolerance=1e-5)
+            r2.mode = gobot.RobotMode.Assembly
+            assert_close_tuple(l2.position, (5.0, 0.0, 0.0), tolerance=1e-5)
+            context.clear_scene()
+
+        # Plain Robot3D: Motion mode blocks structural reparent/remove/add, and initial_position clamps & undoes.
+        with open(os.path.join(override_project, "p12h_plain.jscn"), "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "__VERSION__": 4,
+                    "__META_TYPE__": "SCENE",
+                    "__TYPE__": "PackedScene",
+                    "__EXT_RESOURCES__": [],
+                    "__SUB_RESOURCES__": [],
+                    "__NODES__": plain_robot_nodes,
+                },
+                handle,
+            )
+        context.load_scene("res://p12h_plain.jscn")
+        r = context.root
+        j = r.child(0)
+        l = j.child(0)
+        j.initial_position = 4.0
+        j.upper_limit = 2.0
+        assert abs(j.initial_position - 2.0) < 1e-6
+        gobot.save_scene(context.root, "res://p12h_plain_saved.jscn")
+        assert context.undo() is True
+        assert abs(j.upper_limit - 10.0) < 1e-6
+        assert abs(j.initial_position - 4.0) < 1e-6
+
+        r.mode = gobot.RobotMode.Motion
+        j.joint_position = 2.0
+        extra_child = gobot.create_node("Node3D", "Extra")
+        for blocked_struct_fn in (
+            lambda: l.reparent(r),
+            lambda: j.remove_child(l, False),
+            lambda: j.add_child(extra_child),
+        ):
+            blocked = False
+            try:
+                blocked_struct_fn()
+            except RuntimeError:
+                blocked = True
+            assert blocked, "expected Motion-mode hierarchy mutation to raise RuntimeError"
+        assert l.parent.name == "Slider"
+        context.clear_scene()
+
+        context.load_scene("res://p12h_plain_saved.jscn")
+        assert abs(context.root.child(0).initial_position - 2.0) < 1e-6
+        context.clear_scene()
+
+        # P1.2i: Merged consecutive limit edits must Redo to exact clamped state matching disk and scene_dirty.
+        context.load_scene("res://p12h_plain.jscn")
+        r = context.root
+        j = r.child(0)
+        l = j.child(0)
+        j.initial_position = 4.0
+        r.mode = gobot.RobotMode.Motion
+        j.joint_position = 4.0
+        j.upper_limit = 2.0
+        j.upper_limit = 6.0
+        assert abs(j.upper_limit - 6.0) < 1e-6
+        assert abs(j.joint_position - 2.0) < 1e-6
+        assert abs(j.initial_position - 2.0) < 1e-6
+        assert_close_tuple(l.position, (2.0, 0.0, 0.0), tolerance=1e-5)
+
+        gobot.save_scene(context.root, "res://p12i_merged_saved.jscn")
+        context.mark_scene_clean()
+        assert context.scene_dirty is False
+        assert context.undo() is True
+        assert context.scene_dirty is True
+        assert abs(j.upper_limit - 10.0) < 1e-6
+        assert abs(j.joint_position - 4.0) < 1e-6
+        assert abs(j.initial_position - 4.0) < 1e-6
+        assert_close_tuple(l.position, (4.0, 0.0, 0.0), tolerance=1e-5)
+
+        assert context.redo() is True
+        assert context.scene_dirty is False
+        assert abs(j.upper_limit - 6.0) < 1e-6
+        assert abs(j.joint_position - 2.0) < 1e-6
+        assert abs(j.initial_position - 2.0) < 1e-6
+        assert_close_tuple(l.position, (2.0, 0.0, 0.0), tolerance=1e-5)
+        context.clear_scene()
+
+        context.load_scene("res://p12i_merged_saved.jscn")
+        assert abs(context.root.child(0).upper_limit - 6.0) < 1e-6
+        assert abs(context.root.child(0).joint_position - 2.0) < 1e-6
+        assert abs(context.root.child(0).initial_position - 2.0) < 1e-6
+        assert_close_tuple(context.root.child(0).child(0).position, (2.0, 0.0, 0.0), tolerance=1e-5)
+        context.clear_scene()
+
+        # P1.2i: Empty Robot3D in Motion mode syncs joints attached directly or via Link3D.
+        cartpole_live = gobot.scene.create_cartpole_scene()
+        cp_slider = cartpole_live.find("rail/slider")
+        cp_cart = cartpole_live.find("rail/slider/cart")
+        cp_slider.joint_position = 1.0
+        assert_close_tuple(cp_cart.position, (1.0, 0.0, 0.0), tolerance=1e-5)
+        gobot.save_scene(cartpole_live, "res://p12i_cartpole_live.jscn")
+        context.load_scene("res://p12i_cartpole_live.jscn")
+        assert_close_tuple(context.root.find("rail/slider/cart").position, (1.0, 0.0, 0.0), tolerance=1e-5)
+        context.clear_scene()
+
+        motion_empty_root = gobot.create_node("Node3D", "MotionAttachWorld")
+        motion_empty_robot = gobot.create_node("Robot3D", "EmptyMotionBot")
+        motion_empty_robot.mode = gobot.RobotMode.Motion
+        motion_empty_root.add_child(motion_empty_robot)
+        detached_frame = gobot.create_node("Link3D", "Frame")
+        detached_joint = gobot.create_node("Joint3D", "Slider")
+        detached_joint.joint_type = gobot.JointType.Prismatic
+        detached_joint.axis = (1.0, 0.0, 0.0)
+        detached_joint.lower_limit = 0.0
+        detached_joint.upper_limit = 10.0
+        detached_link = gobot.create_node("Link3D", "Link")
+        detached_joint.add_child(detached_link)
+        detached_frame.add_child(detached_joint)
+        motion_empty_root.add_child(detached_frame)
+        detached_frame.reparent(motion_empty_robot)
+        detached_joint.joint_position = 2.0
+        assert_close_tuple(detached_link.position, (2.0, 0.0, 0.0), tolerance=1e-5)
+        gobot.save_scene(motion_empty_robot, "res://p12i_attach_saved.jscn")
+        context.load_scene("res://p12i_attach_saved.jscn")
+        assert_close_tuple(context.root.find("Frame/Slider/Link").position, (2.0, 0.0, 0.0), tolerance=1e-5)
+        context.clear_scene()
+
+        # P1.2i: Undoing first joint drive in Motion mode clears assembly pose cache & edit lock.
+        empty_seed = gobot.create_node("Robot3D", "UndoDriveActive")
+        gobot.save_scene(empty_seed, "res://p12i_empty_active.jscn")
+        context.load_scene("res://p12i_empty_active.jscn")
+        active_bot = context.root
+        active_bot.mode = gobot.RobotMode.Motion
+        active_joint = gobot.create_node("Joint3D", "Slider")
+        active_joint.joint_type = gobot.JointType.Prismatic
+        active_joint.axis = (1.0, 0.0, 0.0)
+        active_joint.lower_limit = -10.0
+        active_joint.upper_limit = 10.0
+        active_link = gobot.create_node("Link3D", "Link")
+        active_joint.add_child(active_link)
+        active_bot.add_child(active_joint)
+
+        active_link.position = (5.0, 0.0, 0.0)
+        assert_close_tuple(active_link.position, (5.0, 0.0, 0.0), tolerance=1e-5)
+        active_joint.joint_position = 2.0
+        assert_close_tuple(active_link.position, (7.0, 0.0, 0.0), tolerance=1e-5)
+
+        assert context.undo() is True
+        assert abs(active_joint.joint_position - 0.0) < 1e-6
+        assert_close_tuple(active_link.position, (5.0, 0.0, 0.0), tolerance=1e-5)
+        assert context.undo() is True
+        assert_close_tuple(active_link.position, (0.0, 0.0, 0.0), tolerance=1e-5)
+
+        gobot.save_scene(context.root, "res://p12i_after_double_undo.jscn")
+        recheck_ctx = gobot.app.create_context()
+        recheck_ctx.set_project_path(override_project)
+        recheck_ctx.load_scene("res://p12i_after_double_undo.jscn")
+        assert_close_tuple(recheck_ctx.root.find("Slider/Link").position, (0.0, 0.0, 0.0), tolerance=1e-5)
+        recheck_ctx.clear_scene()
+
+        assert context.redo() is True
+        assert_close_tuple(active_link.position, (5.0, 0.0, 0.0), tolerance=1e-5)
+        assert context.redo() is True
+        assert_close_tuple(active_link.position, (7.0, 0.0, 0.0), tolerance=1e-5)
+
+        # Undo first drive and immediately author a new assembly offset.
+        assert context.undo() is True
+        active_link.position = (9.0, 0.0, 0.0)
+        assert_close_tuple(active_link.position, (9.0, 0.0, 0.0), tolerance=1e-5)
+        active_joint.joint_position = 2.0
+        assert_close_tuple(active_link.position, (11.0, 0.0, 0.0), tolerance=1e-5)
+
+        # Nested Assembly Robot3D inside locked Motion Robot3D remains editable.
+        inner_bot = gobot.create_node("Robot3D", "InnerAssembly")
+        inner_bot.mode = gobot.RobotMode.Assembly
+        inner_link = gobot.create_node("Link3D", "InnerLink")
+        inner_bot.add_child(inner_link)
+        active_bot.add_child(inner_bot)
+        inner_joint_direct = gobot.create_node("Joint3D", "InnerDirectJoint")
+        inner_bot.add_child(inner_joint_direct)
+        inner_joint_indirect = gobot.create_node("Joint3D", "InnerIndirectJoint")
+        inner_link.add_child(inner_joint_indirect)
+        assert inner_bot.find("InnerDirectJoint") is not None
+        assert inner_bot.find("InnerLink/InnerIndirectJoint") is not None
+        context.clear_scene()
+
+        # P1.2i: Adjacent Joint3D chain (MJCF multi-joint body) preserves pose across both edit orders,
+        # disk save/reload, Assembly/Motion toggle, and Undo/Redo.
+        two_mjcf_path = os.path.join(override_project, "p12i_two_joints.mjcf")
+        with open(two_mjcf_path, "w", encoding="utf-8") as handle:
+            handle.write(
+                '<mujoco model="Stage">\n'
+                "  <worldbody>\n"
+                '    <body name="Tip">\n'
+                '      <joint name="X" type="slide" axis="1 0 0"/>\n'
+                '      <joint name="Y" type="slide" axis="0 1 0"/>\n'
+                '      <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>\n'
+                "    </body>\n"
+                "  </worldbody>\n"
+                "</mujoco>\n"
+            )
+        mjcf_world_src = os.path.join(override_project, "p12i_mjcf_world_src.jscn")
+        with open(mjcf_world_src, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "__VERSION__": 4,
+                    "__META_TYPE__": "SCENE",
+                    "__TYPE__": "PackedScene",
+                    "__EXT_RESOURCES__": [
+                        {
+                            "__ID__": "1_stage",
+                            "__TYPE__": "PackedScene",
+                            "__PATH__": "res://p12i_two_joints.mjcf",
+                        }
+                    ],
+                    "__SUB_RESOURCES__": [],
+                    "__NODES__": [
+                        {"name": "World", "type": "Node3D", "parent": -1, "properties": {}},
+                        {
+                            "name": "Bot",
+                            "type": "Robot3D",
+                            "parent": 0,
+                            "instance": "ExtResource(1_stage)",
+                            "overrides": {},
+                        },
+                    ],
+                },
+                handle,
+            )
+
+        for order_tag, x_first in (("x_first", True), ("y_first", False)):
+            context.load_scene("res://p12i_mjcf_world_src.jscn")
+            bot = context.root.find("Bot")
+            bot.mode = gobot.RobotMode.Motion
+            if x_first:
+                bot.find("X").joint_position = 2.0
+                bot.find("X/Y").joint_position = 3.0
+            else:
+                bot.find("X/Y").joint_position = 3.0
+                bot.find("X").joint_position = 2.0
+
+            def tip_sum(b):
+                return tuple((b.find("X").position + b.find("X/Y").position + b.find("X/Y/Tip").position).tolist())
+
+            assert_close_tuple(tip_sum(bot), (2.0, 3.0, 0.0), tolerance=1e-5)
+            saved_name = f"res://p12i_mjcf_saved_{order_tag}.jscn"
+            gobot.save_scene(context.root, saved_name)
+            context.clear_scene()
+            context.load_scene(saved_name)
+            reopened = context.root.find("Bot")
+            assert abs(reopened.find("X").joint_position - 2.0) < 1e-6
+            assert abs(reopened.find("X/Y").joint_position - 3.0) < 1e-6
+            assert_close_tuple(tip_sum(reopened), (2.0, 3.0, 0.0), tolerance=1e-5)
+            context.clear_scene()
+
+        for dynamic_attach in (True, False):
+            seed_name = f"res://p12i_chain_seed_{dynamic_attach}.jscn"
+            gobot.save_scene(gobot.create_node("Robot3D", "Stage"), seed_name)
+            context.load_scene(seed_name)
+            stage_bot = context.root
+            if dynamic_attach:
+                stage_bot.mode = gobot.RobotMode.Motion
+            jx = gobot.create_node("Joint3D", "X")
+            jx.joint_type = gobot.JointType.Prismatic
+            jx.axis = (1.0, 0.0, 0.0)
+            jy = gobot.create_node("Joint3D", "Y")
+            jy.joint_type = gobot.JointType.Prismatic
+            jy.axis = (0.0, 1.0, 0.0)
+            jtip = gobot.create_node("Link3D", "Tip")
+            jy.add_child(jtip)
+            jx.add_child(jy)
+            stage_bot.add_child(jx)
+            stage_bot.mode = gobot.RobotMode.Motion
+            jx.joint_position = 2.0
+            assert_close_tuple(jy.position, (2.0, 0.0, 0.0), tolerance=1e-5)
+            jy.joint_position = 3.0
+            assert_close_tuple(jy.position, (2.0, 0.0, 0.0), tolerance=1e-5)
+            assert_close_tuple(jtip.position, (0.0, 3.0, 0.0), tolerance=1e-5)
+
+            chain_saved = f"res://p12i_chain_saved_{dynamic_attach}.jscn"
+            gobot.save_scene(stage_bot, chain_saved)
+            cold_ctx = gobot.app.create_context()
+            cold_ctx.set_project_path(override_project)
+            cold_ctx.load_scene(chain_saved)
+            assert_close_tuple(cold_ctx.root.find("X/Y").position, (2.0, 0.0, 0.0), tolerance=1e-5)
+            assert_close_tuple(cold_ctx.root.find("X/Y/Tip").position, (0.0, 3.0, 0.0), tolerance=1e-5)
+            cold_ctx.clear_scene()
+
+            stage_bot.mode = gobot.RobotMode.Assembly
+            assert_close_tuple(jy.position, (0.0, 0.0, 0.0), tolerance=1e-5)
+            assert_close_tuple(jtip.position, (0.0, 0.0, 0.0), tolerance=1e-5)
+            assert context.undo() is True
+            assert_close_tuple(jy.position, (2.0, 0.0, 0.0), tolerance=1e-5)
+            assert_close_tuple(jtip.position, (0.0, 3.0, 0.0), tolerance=1e-5)
+            assert context.undo() is True
+            assert_close_tuple(jy.position, (2.0, 0.0, 0.0), tolerance=1e-5)
+            assert_close_tuple(jtip.position, (0.0, 0.0, 0.0), tolerance=1e-5)
+            assert context.undo() is True
+            assert_close_tuple(jy.position, (0.0, 0.0, 0.0), tolerance=1e-5)
+            assert_close_tuple(jtip.position, (0.0, 0.0, 0.0), tolerance=1e-5)
+            assert context.redo() is True
+            assert_close_tuple(jy.position, (2.0, 0.0, 0.0), tolerance=1e-5)
+            assert_close_tuple(jtip.position, (0.0, 0.0, 0.0), tolerance=1e-5)
+            assert context.redo() is True
+            assert_close_tuple(jy.position, (2.0, 0.0, 0.0), tolerance=1e-5)
+            assert_close_tuple(jtip.position, (0.0, 3.0, 0.0), tolerance=1e-5)
+            context.clear_scene()
 
     # Multi-AppContext isolation: cross-context attachment, transaction dispatch,
     # NodeSetName scoping, and NodeIsValid liveness/epoch checking.

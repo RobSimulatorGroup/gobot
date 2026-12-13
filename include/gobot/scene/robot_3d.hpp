@@ -38,12 +38,28 @@ public:
 
     RobotMode GetMode() const;
 
+    bool CanEditChildren(
+            const Node* child = nullptr,
+            std::string* out_reason = nullptr) const override;
+
+    [[nodiscard]] std::unique_ptr<NodePropertyUndoState> CapturePropertyUndoState(
+            const std::string& property_name) const override;
+
+    void RestorePropertyUndoState(
+            const std::string& property_name,
+            const NodePropertyUndoState& state) override;
+
+    void OnBeforeBulkPropertyRestore() override;
+
+    void OnAfterBulkPropertyRestore() override;
+
 private:
     void SetJointMotionModeRecursive(Node* node, bool enabled);
 
     std::string source_path_;
     std::vector<std::array<std::string, 2>> collision_exclusions_;
     RobotMode mode_{RobotMode::Assembly};
+    bool reenter_motion_after_bulk_restore_{false};
 };
 
 }

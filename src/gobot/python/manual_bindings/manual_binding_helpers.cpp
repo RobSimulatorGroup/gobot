@@ -769,6 +769,34 @@ void ExecuteSetNodeProperty(Node* node, const std::string& property_name, Varian
     });
 }
 
+void ExecuteSetNode3DTransform(Node3D* node,
+                               Affine3 transform,
+                               bool global,
+                               EngineContext* preferred_context) {
+    if (node == nullptr) {
+        throw std::invalid_argument("cannot set transform on a null Gobot Node3D");
+    }
+    EngineContext* target_context = FindAppContextForSceneRoot(node);
+    if (target_context == nullptr) {
+        target_context = preferred_context != nullptr ? preferred_context : GetActiveAppContextOrNull();
+    }
+    ScopedActiveAppContext scoped_context(target_context);
+    if (IsSceneScriptRuntimeMutation()) {
+        if (global) {
+            node->SetGlobalTransform(transform);
+        } else {
+            node->SetTransform(transform);
+        }
+        return;
+    }
+    ExecuteSceneMutation(global ? "set_global_transform" : "set_transform", [&]() {
+        return std::make_unique<SetNode3DTransformCommand>(
+                node->GetInstanceId(),
+                std::move(transform),
+                global);
+    });
+}
+
 EngineContext* ContextForNode(const Node* node) {
     if (EngineContext* context = FindAppContextForSceneRoot(node)) {
         return context;

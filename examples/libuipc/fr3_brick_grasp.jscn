@@ -839,6 +839,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -2.7437000274658203,
+                "motion_reference_position": -0.003680211491882801,
                 "parent_link": "fr3_link0",
                 "position": {
                     "matrix_data": {
@@ -1126,6 +1127,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -1.7836999893188477,
+                "motion_reference_position": 0.023901723325252533,
                 "parent_link": "fr3_link1",
                 "position": {
                     "matrix_data": {
@@ -1413,6 +1415,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -2.900700092315674,
+                "motion_reference_position": 0.0036804110277444124,
                 "parent_link": "fr3_link2",
                 "position": {
                     "matrix_data": {
@@ -1700,6 +1703,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -3.042099952697754,
+                "motion_reference_position": -2.368323564529419,
                 "parent_link": "fr3_link3",
                 "position": {
                     "matrix_data": {
@@ -1987,6 +1991,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -2.80649995803833,
+                "motion_reference_position": -0.00012918961874675006,
                 "parent_link": "fr3_link4",
                 "position": {
                     "matrix_data": {
@@ -2274,6 +2279,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.5444999933242798,
+                "motion_reference_position": 2.3922247886657715,
                 "parent_link": "fr3_link5",
                 "position": {
                     "matrix_data": {
@@ -2561,6 +2567,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -3.015899896621704,
+                "motion_reference_position": 0.7854920029640198,
                 "parent_link": "fr3_link6",
                 "position": {
                     "matrix_data": {
@@ -2951,6 +2958,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.017000000923871994,
                 "parent_link": "fr3_link7",
                 "position": {
                     "matrix_data": {
@@ -3388,6 +3396,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.017000000923871994,
                 "parent_link": "fr3_link7",
                 "position": {
                     "matrix_data": {
@@ -6506,5 +6515,5 @@
         }
     ],
     "__TYPE__": "PackedScene",
-    "__VERSION__": 3
+    "__VERSION__": 4
 }

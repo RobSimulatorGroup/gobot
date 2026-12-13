@@ -9,6 +9,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
+#include <type_traits>
 #include <vector>
 
 #include <rttr/type.h>
@@ -72,11 +75,108 @@ public:
         std::copy(data.cbegin(), data.cend(), matrix.data());
     }
 
+    [[nodiscard]] Matrix<Scalar, 3, 3> ExtractRotationMatrix() const {
+        static_assert(Dim == 3 && (Mode == Eigen::Isometry || Mode == Eigen::Affine),
+                "ExtractRotationMatrix can only called when Dim is 3");
+
+        if constexpr (Mode == Eigen::Isometry) {
+            return this->linear();
+        }
+
+        constexpr Scalar kNormEpsilon = std::is_same_v<Scalar, double>
+                ? static_cast<Scalar>(1e-12)
+                : static_cast<Scalar>(1e-6);
+
+        const Matrix<Scalar, 3, 3> linear = this->linear();
+        constexpr Scalar kOrthoEpsilon = std::is_same_v<Scalar, double>
+                ? static_cast<Scalar>(1e-9)
+                : static_cast<Scalar>(1e-5);
+        if ((linear.transpose() * linear - Matrix<Scalar, 3, 3>::Identity()).cwiseAbs().maxCoeff() <= kOrthoEpsilon &&
+            linear.determinant() > static_cast<Scalar>(0)) {
+            return linear;
+        }
+
+        const Matrix<Scalar, 3, 1> scale = GetScale();
+
+        Matrix<Scalar, 3, 3> rotation = Matrix<Scalar, 3, 3>::Identity();
+        int valid_indices[3] = {0, 0, 0};
+        int valid_count = 0;
+        for (int col = 0; col < 3; ++col) {
+            if (std::abs(scale[col]) > kNormEpsilon) {
+                rotation.col(col) = linear.col(col) / scale[col];
+                valid_indices[valid_count++] = col;
+            }
+        }
+
+        if (valid_count == 0) {
+            return Matrix<Scalar, 3, 3>::Identity();
+        }
+
+        auto complete_from_single_column = [&](int primary) {
+            const int second = (primary + 1) % 3;
+            const int third = (primary + 2) % 3;
+            const Matrix<Scalar, 3, 1> u = rotation.col(primary).normalized();
+            const Matrix<Scalar, 3, 1> reference =
+                    std::abs(u.x()) < static_cast<Scalar>(0.9)
+                            ? Matrix<Scalar, 3, 1>::UnitX()
+                            : Matrix<Scalar, 3, 1>::UnitY();
+            const Matrix<Scalar, 3, 1> v = (reference - u * u.dot(reference)).normalized();
+            const Matrix<Scalar, 3, 1> w = u.cross(v);
+            rotation.col(primary) = u;
+            rotation.col(second) = v;
+            rotation.col(third) = w;
+        };
+
+        auto complete_from_pair = [&](int first, int second, int third) -> bool {
+            const Matrix<Scalar, 3, 1> u = rotation.col(first).normalized();
+            Matrix<Scalar, 3, 1> v = rotation.col(second) - u * u.dot(rotation.col(second));
+            const Scalar v_norm = v.norm();
+            if (v_norm <= kNormEpsilon) {
+                return false;
+            }
+            v /= v_norm;
+            const Matrix<Scalar, 3, 1> w = u.cross(v);
+            const Scalar w_norm = w.norm();
+            if (w_norm <= kNormEpsilon) {
+                return false;
+            }
+            rotation.col(first) = u;
+            rotation.col(second) = v;
+            rotation.col(third) = w / w_norm;
+            return true;
+        };
+
+        if (valid_count == 3) {
+            if (complete_from_pair(0, 1, 2)) {
+                return rotation;
+            }
+            if (complete_from_pair(2, 0, 1)) {
+                return rotation;
+            }
+            complete_from_single_column(0);
+            return rotation;
+        }
+
+        if (valid_count == 2) {
+            const int missing = 3 - valid_indices[0] - valid_indices[1];
+            const int first = (missing + 1) % 3;
+            const int second = (missing + 2) % 3;
+            if (complete_from_pair(first, second, missing)) {
+                return rotation;
+            }
+            complete_from_single_column(first);
+            return rotation;
+        }
+
+        complete_from_single_column(valid_indices[0]);
+        return rotation;
+    }
+
     Quaternion<Scalar> GetQuaternion() const {
-        static_assert(Dim == 3 && (Mode == Eigen::Isometry | Mode == Eigen::Affine),
+        static_assert(Dim == 3 && (Mode == Eigen::Isometry || Mode == Eigen::Affine),
                 "GetQuaternion can only called when Dim is 3");
 
-        return Quaternion<Scalar>(this->linear());
+        return Quaternion<Scalar>(ExtractRotationMatrix());
     }
 
     void SetQuaternion(const Quaternion<Scalar>& quaternion) {
@@ -107,46 +207,47 @@ public:
         static_assert(Dim == 3 && (Mode == Eigen::Isometry || Mode == Eigen::Affine),
                 "GetEulerAngle can only called when Dim is 3");
 
+        const Matrix<Scalar, 3, 3> rotation = ExtractRotationMatrix();
         switch (euler_order) {
             case EulerOrder::RXYZ:
-                return this->linear().eulerAngles(0, 1, 2);
+                return rotation.eulerAngles(0, 1, 2);
             case EulerOrder::RYZX:
-                return this->linear().eulerAngles(1, 2, 0);
+                return rotation.eulerAngles(1, 2, 0);
             case EulerOrder::RZYX:
-                return this->linear().eulerAngles(2, 1, 0);
+                return rotation.eulerAngles(2, 1, 0);
             case EulerOrder::RXZY:
-                return this->linear().eulerAngles(0, 2, 1);
+                return rotation.eulerAngles(0, 2, 1);
             case EulerOrder::RXZX:
-                return this->linear().eulerAngles(0, 2, 0);
+                return rotation.eulerAngles(0, 2, 0);
             case EulerOrder::RYXZ:
-                return this->linear().eulerAngles(1, 0, 2);
+                return rotation.eulerAngles(1, 0, 2);
             case EulerOrder::SXYZ: {
-                auto euler_angle = this->linear().eulerAngles(2, 1, 0);
+                auto euler_angle = rotation.eulerAngles(2, 1, 0);
                 std::swap(euler_angle[0], euler_angle[2]);
                 return euler_angle;
             }
             case EulerOrder::SYZX: {
-                auto euler_angle = this->linear().eulerAngles(0, 2, 1);
+                auto euler_angle = rotation.eulerAngles(0, 2, 1);
                 std::swap(euler_angle[0], euler_angle[2]);
                 return euler_angle;
             }
             case EulerOrder::SZYX: {
-                auto euler_angle = this->linear().eulerAngles(0, 1, 2);
+                auto euler_angle = rotation.eulerAngles(0, 1, 2);
                 std::swap(euler_angle[0], euler_angle[2]);
                 return euler_angle;
             }
             case EulerOrder::SXZY: {
-                auto euler_angle = this->linear().eulerAngles(1, 2, 0);
+                auto euler_angle = rotation.eulerAngles(1, 2, 0);
                 std::swap(euler_angle[0], euler_angle[2]);
                 return euler_angle;
             }
             case EulerOrder::SXZX: {
-                auto euler_angle = this->linear().eulerAngles(0, 2, 0);
+                auto euler_angle = rotation.eulerAngles(0, 2, 0);
                 std::swap(euler_angle[0], euler_angle[2]);
                 return euler_angle;
             }
             case EulerOrder::SYXZ: {
-                auto euler_angle = this->linear().eulerAngles(2, 0, 1);
+                auto euler_angle = rotation.eulerAngles(2, 0, 1);
                 std::swap(euler_angle[0], euler_angle[2]);
                 return euler_angle;
             }
@@ -186,7 +287,7 @@ public:
             case EulerOrder::RXZX:
                 this->linear() = Eigen::AngleAxis<Scalar>(angles.x(), unit_x) *
                         Eigen::AngleAxis<Scalar>(angles.y(), unit_z) *
-                        Eigen::AngleAxis<Scalar>(angles.z(), unit_z).toRotationMatrix();
+                        Eigen::AngleAxis<Scalar>(angles.z(), unit_x).toRotationMatrix();
                 break;
             case EulerOrder::RYXZ:
                 this->linear() = Eigen::AngleAxis<Scalar>(angles.x(), unit_y) *
@@ -217,6 +318,7 @@ public:
                 this->linear() = Eigen::AngleAxis<Scalar>(angles.z(), unit_x) *
                         Eigen::AngleAxis<Scalar>(angles.y(), unit_z) *
                         Eigen::AngleAxis<Scalar>(angles.x(), unit_x).toRotationMatrix();
+                break;
             case EulerOrder::SYXZ:
                 this->linear() = Eigen::AngleAxis<Scalar>(angles.z(), unit_z) *
                         Eigen::AngleAxis<Scalar>(angles.y(), unit_x) *
@@ -256,7 +358,7 @@ public:
         static_assert(Mode == Eigen::Isometry || Mode == Eigen::Affine,
                 "GetScaleAbs works for Isometry and Affine");
 
-        int sign = Sign(this->linear().determinant());
+        const int sign = this->linear().determinant() < static_cast<Scalar>(0) ? -1 : 1;
         if (Mode == Eigen::Isometry) {
             return sign * Matrix<Scalar, Dim, 1>::Ones();
         }

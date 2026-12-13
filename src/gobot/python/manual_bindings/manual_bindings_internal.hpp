@@ -398,6 +398,10 @@ bool IsSceneScriptRuntimeMutation();
 EngineContext* ResolveHandleContext(EngineContext* context);
 EngineContext* ContextForNode(const Node* node);
 void ExecuteSetNodeProperty(Node* node, const std::string& property_name, Variant value);
+void ExecuteSetNode3DTransform(Node3D* node,
+                               Affine3 transform,
+                               bool global,
+                               EngineContext* preferred_context = nullptr);
 
 std::string ExpectedTypeForNode(Node* node);
 PyNodeHandle MakeTypedNodeHandle(Node* node,

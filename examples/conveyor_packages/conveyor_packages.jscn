@@ -3311,6 +3311,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "base_link",
                 "position": {
                     "matrix_data": {
@@ -3545,6 +3546,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "openarm_mount",
                 "position": {
                     "matrix_data": {
@@ -3885,6 +3887,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -3.4907000064849854,
+                "motion_reference_position": -1.0471999645233154,
                 "parent_link": "openarm_left_base_link",
                 "position": {
                     "matrix_data": {
@@ -4278,6 +4281,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -3.3160998821258545,
+                "motion_reference_position": -1.5707849264144897,
                 "parent_link": "openarm_left_link1",
                 "position": {
                     "matrix_data": {
@@ -4671,6 +4675,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -1.5707999467849731,
+                "motion_reference_position": 0.0,
                 "parent_link": "openarm_left_link2",
                 "position": {
                     "matrix_data": {
@@ -5064,6 +5069,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 1.221750020980835,
                 "parent_link": "openarm_left_link3",
                 "position": {
                     "matrix_data": {
@@ -5457,6 +5463,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -1.5707999467849731,
+                "motion_reference_position": 0.0,
                 "parent_link": "openarm_left_link4",
                 "position": {
                     "matrix_data": {
@@ -5950,6 +5957,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.7853999733924866,
+                "motion_reference_position": 0.0,
                 "parent_link": "openarm_left_link5",
                 "position": {
                     "matrix_data": {
@@ -6343,6 +6351,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -1.5707999467849731,
+                "motion_reference_position": 0.0,
                 "parent_link": "openarm_left_link6",
                 "position": {
                     "matrix_data": {
@@ -6736,6 +6745,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "openarm_left_ee_base_link",
                 "position": {
                     "matrix_data": {
@@ -6753,7 +6763,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            -179.99998474121094,
+                            180.0,
                             0.0,
                             150.0
                         ]
@@ -6764,8 +6774,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -7023,6 +7033,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "left_sharpa_mount",
                 "position": {
                     "matrix_data": {
@@ -7040,9 +7051,9 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            180.0,
-                            -180.0,
-                            89.99979400634766
+                            0.0,
+                            0.0,
+                            -90.00020599365234
                         ]
                     }
                 },
@@ -7310,6 +7321,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.13089999556541443,
                 "parent_link": "left_hand_C_MC",
                 "position": {
                     "matrix_data": {
@@ -7327,9 +7339,9 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            -0.0004148203006479889,
-                            -180.0,
-                            0.00042347173439338803
+                            -180.0004119873047,
+                            0.0,
+                            180.0004119873047
                         ]
                     }
                 },
@@ -7597,6 +7609,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.1745329350233078,
+                "motion_reference_position": 0.6981335282325745,
                 "parent_link": "left_pinky_MC",
                 "position": {
                     "matrix_data": {
@@ -7614,9 +7627,9 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            89.99979400634766,
-                            89.99979400634766,
-                            180.0
+                            -90.00020599365234,
+                            90.00020599365234,
+                            0.0
                         ]
                     }
                 },
@@ -7625,7 +7638,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -7884,6 +7897,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.03491000086069107,
+                "motion_reference_position": 0.0,
                 "parent_link": "left_pinky_MCP_VL",
                 "position": {
                     "matrix_data": {
@@ -7912,7 +7926,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -8171,6 +8185,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.8726500272750854,
                 "parent_link": "left_pinky_PP",
                 "position": {
                     "matrix_data": {
@@ -8199,7 +8214,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -8458,6 +8473,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.6981499791145325,
                 "parent_link": "left_pinky_MP",
                 "position": {
                     "matrix_data": {
@@ -8745,6 +8761,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "left_pinky_DP",
                 "position": {
                     "matrix_data": {
@@ -8763,7 +8780,7 @@
                         "rows": 3,
                         "storage": [
                             90.0,
-                            -89.99999237060547,
+                            -90.0,
                             0.0
                         ]
                     }
@@ -8773,8 +8790,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -9032,6 +9049,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "left_pinky_elastomer",
                 "position": {
                     "matrix_data": {
@@ -9050,7 +9068,7 @@
                         "rows": 3,
                         "storage": [
                             90.0,
-                            89.99999237060547,
+                            90.0,
                             0.0
                         ]
                     }
@@ -9060,8 +9078,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -9216,6 +9234,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.1745329350233078,
+                "motion_reference_position": 0.6981335282325745,
                 "parent_link": "left_hand_C_MC",
                 "position": {
                     "matrix_data": {
@@ -9233,9 +9252,9 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            179.99978637695312,
-                            -89.99979400634766,
-                            90.0
+                            0.0,
+                            -90.00020599365234,
+                            -90.00020599365234
                         ]
                     }
                 },
@@ -9503,6 +9522,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.03491000086069107,
+                "motion_reference_position": 0.0,
                 "parent_link": "left_ring_MCP_VL",
                 "position": {
                     "matrix_data": {
@@ -9531,7 +9551,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -9790,6 +9810,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.8726500272750854,
                 "parent_link": "left_ring_PP",
                 "position": {
                     "matrix_data": {
@@ -9818,7 +9839,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -10077,6 +10098,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.6981499791145325,
                 "parent_link": "left_ring_MP",
                 "position": {
                     "matrix_data": {
@@ -10364,6 +10386,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "left_ring_DP",
                 "position": {
                     "matrix_data": {
@@ -10381,9 +10404,9 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            -89.99979400634766,
-                            -89.99979400634766,
-                            180.0
+                            90.00020599365234,
+                            -90.00020599365234,
+                            0.0
                         ]
                     }
                 },
@@ -10392,7 +10415,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -10651,6 +10674,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "left_ring_elastomer",
                 "position": {
                     "matrix_data": {
@@ -10669,7 +10693,7 @@
                         "rows": 3,
                         "storage": [
                             90.0,
-                            89.99999237060547,
+                            90.0,
                             0.0
                         ]
                     }
@@ -10679,8 +10703,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -10835,6 +10859,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.1745329350233078,
+                "motion_reference_position": 0.6981335282325745,
                 "parent_link": "left_hand_C_MC",
                 "position": {
                     "matrix_data": {
@@ -10852,9 +10877,9 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            179.99978637695312,
-                            -89.99979400634766,
-                            90.0
+                            0.0,
+                            -90.00020599365234,
+                            -90.00020599365234
                         ]
                     }
                 },
@@ -11122,6 +11147,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.03491000086069107,
+                "motion_reference_position": 0.0,
                 "parent_link": "left_middle_MCP_VL",
                 "position": {
                     "matrix_data": {
@@ -11150,7 +11176,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -11409,6 +11435,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.8726500272750854,
                 "parent_link": "left_middle_PP",
                 "position": {
                     "matrix_data": {
@@ -11437,7 +11464,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -11696,6 +11723,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.6981499791145325,
                 "parent_link": "left_middle_MP",
                 "position": {
                     "matrix_data": {
@@ -11983,6 +12011,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "left_middle_DP",
                 "position": {
                     "matrix_data": {
@@ -12001,7 +12030,7 @@
                         "rows": 3,
                         "storage": [
                             90.0,
-                            -89.99999237060547,
+                            -90.0,
                             0.0
                         ]
                     }
@@ -12011,8 +12040,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -12270,6 +12299,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "left_middle_elastomer",
                 "position": {
                     "matrix_data": {
@@ -12288,7 +12318,7 @@
                         "rows": 3,
                         "storage": [
                             90.0,
-                            89.99999237060547,
+                            90.0,
                             0.0
                         ]
                     }
@@ -12298,8 +12328,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -12454,6 +12484,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.1745329350233078,
+                "motion_reference_position": 0.6981335282325745,
                 "parent_link": "left_hand_C_MC",
                 "position": {
                     "matrix_data": {
@@ -12471,9 +12502,9 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            179.99978637695312,
-                            -89.99979400634766,
-                            90.0
+                            0.0,
+                            -90.00020599365234,
+                            -90.00020599365234
                         ]
                     }
                 },
@@ -12741,6 +12772,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.03491000086069107,
+                "motion_reference_position": 0.0,
                 "parent_link": "left_index_MCP_VL",
                 "position": {
                     "matrix_data": {
@@ -12769,7 +12801,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -13028,6 +13060,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.8726500272750854,
                 "parent_link": "left_index_PP",
                 "position": {
                     "matrix_data": {
@@ -13056,7 +13089,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -13315,6 +13348,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.6981499791145325,
                 "parent_link": "left_index_MP",
                 "position": {
                     "matrix_data": {
@@ -13602,6 +13636,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "left_index_DP",
                 "position": {
                     "matrix_data": {
@@ -13620,7 +13655,7 @@
                         "rows": 3,
                         "storage": [
                             90.0,
-                            -89.99999237060547,
+                            -90.0,
                             0.0
                         ]
                     }
@@ -13630,8 +13665,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -13889,6 +13924,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "left_index_elastomer",
                 "position": {
                     "matrix_data": {
@@ -13907,7 +13943,7 @@
                         "rows": 3,
                         "storage": [
                             90.0,
-                            89.99999237060547,
+                            90.0,
                             0.0
                         ]
                     }
@@ -13917,8 +13953,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -14073,6 +14109,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.1745000034570694,
+                "motion_reference_position": 0.8726999759674072,
                 "parent_link": "left_hand_C_MC",
                 "position": {
                     "matrix_data": {
@@ -14090,9 +14127,9 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            180.0,
-                            -180.0,
-                            89.99979400634766
+                            0.0,
+                            0.0,
+                            -90.00020599365234
                         ]
                     }
                 },
@@ -14310,6 +14347,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.3490999937057495,
+                "motion_reference_position": -0.10909999907016754,
                 "parent_link": "left_thumb_CMC_VL",
                 "position": {
                     "matrix_data": {
@@ -14338,7 +14376,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -14597,6 +14635,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.5235999822616577,
+                "motion_reference_position": 0.4363499879837036,
                 "parent_link": "left_thumb_MC",
                 "position": {
                     "matrix_data": {
@@ -14614,7 +14653,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            -30.000072479248047,
+                            -30.00006866455078,
                             0.0,
                             0.0
                         ]
@@ -14834,6 +14873,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.3490999937057495,
+                "motion_reference_position": 0.0,
                 "parent_link": "left_thumb_MCP_VL",
                 "position": {
                     "matrix_data": {
@@ -14862,7 +14902,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -15121,6 +15161,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.8726500272750854,
                 "parent_link": "left_thumb_PP",
                 "position": {
                     "matrix_data": {
@@ -15149,7 +15190,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -15408,6 +15449,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "left_thumb_DP",
                 "position": {
                     "matrix_data": {
@@ -15426,7 +15468,7 @@
                         "rows": 3,
                         "storage": [
                             90.0,
-                            -89.99999237060547,
+                            -90.0,
                             0.0
                         ]
                     }
@@ -15436,8 +15478,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -15695,6 +15737,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "left_thumb_elastomer",
                 "position": {
                     "matrix_data": {
@@ -15713,7 +15756,7 @@
                         "rows": 3,
                         "storage": [
                             90.0,
-                            89.99999237060547,
+                            90.0,
                             0.0
                         ]
                     }
@@ -15723,8 +15766,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -15879,6 +15922,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "openarm_mount",
                 "position": {
                     "matrix_data": {
@@ -16219,6 +16263,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -1.396299958229065,
+                "motion_reference_position": 1.0471999645233154,
                 "parent_link": "openarm_right_base_link",
                 "position": {
                     "matrix_data": {
@@ -16612,6 +16657,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.1745299994945526,
+                "motion_reference_position": 1.5707849264144897,
                 "parent_link": "openarm_right_link1",
                 "position": {
                     "matrix_data": {
@@ -17005,6 +17051,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -1.5707999467849731,
+                "motion_reference_position": 0.0,
                 "parent_link": "openarm_right_link2",
                 "position": {
                     "matrix_data": {
@@ -17398,6 +17445,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 1.221750020980835,
                 "parent_link": "openarm_right_link3",
                 "position": {
                     "matrix_data": {
@@ -17791,6 +17839,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -1.5707999467849731,
+                "motion_reference_position": 0.0,
                 "parent_link": "openarm_right_link4",
                 "position": {
                     "matrix_data": {
@@ -18284,6 +18333,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.7853999733924866,
+                "motion_reference_position": 0.0,
                 "parent_link": "openarm_right_link5",
                 "position": {
                     "matrix_data": {
@@ -18677,6 +18727,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -1.5707999467849731,
+                "motion_reference_position": 0.0,
                 "parent_link": "openarm_right_link6",
                 "position": {
                     "matrix_data": {
@@ -19070,6 +19121,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "openarm_right_ee_base_link",
                 "position": {
                     "matrix_data": {
@@ -19087,9 +19139,9 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            -5.008956122765085e-06,
-                            180.0,
-                            30.00000762939453
+                            -180.0,
+                            0.0,
+                            -150.0
                         ]
                     }
                 },
@@ -19098,8 +19150,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -19357,6 +19409,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "right_sharpa_mount",
                 "position": {
                     "matrix_data": {
@@ -19644,6 +19697,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.13089999556541443,
                 "parent_link": "right_hand_C_MC",
                 "position": {
                     "matrix_data": {
@@ -19931,6 +19985,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.1745329350233078,
+                "motion_reference_position": 0.6981335282325745,
                 "parent_link": "right_pinky_MC",
                 "position": {
                     "matrix_data": {
@@ -19949,8 +20004,8 @@
                         "rows": 3,
                         "storage": [
                             -89.99979400634766,
-                            89.99978637695312,
-                            179.99998474121094
+                            89.99979400634766,
+                            -180.0
                         ]
                     }
                 },
@@ -19959,8 +20014,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -20218,6 +20273,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.03491000086069107,
+                "motion_reference_position": 0.0,
                 "parent_link": "right_pinky_MCP_VL",
                 "position": {
                     "matrix_data": {
@@ -20246,7 +20302,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -20505,6 +20561,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.8726500272750854,
                 "parent_link": "right_pinky_PP",
                 "position": {
                     "matrix_data": {
@@ -20533,7 +20590,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -20792,6 +20849,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.6981499791145325,
                 "parent_link": "right_pinky_MP",
                 "position": {
                     "matrix_data": {
@@ -21079,6 +21137,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "right_pinky_DP",
                 "position": {
                     "matrix_data": {
@@ -21097,7 +21156,7 @@
                         "rows": 3,
                         "storage": [
                             -90.0,
-                            -89.99999237060547,
+                            -90.0,
                             0.0
                         ]
                     }
@@ -21107,8 +21166,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -21366,6 +21425,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "right_pinky_elastomer",
                 "position": {
                     "matrix_data": {
@@ -21384,7 +21444,7 @@
                         "rows": 3,
                         "storage": [
                             -90.0,
-                            89.99999237060547,
+                            90.0,
                             0.0
                         ]
                     }
@@ -21394,8 +21454,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -21550,6 +21610,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.1745329350233078,
+                "motion_reference_position": 0.6981335282325745,
                 "parent_link": "right_hand_C_MC",
                 "position": {
                     "matrix_data": {
@@ -21567,9 +21628,9 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            -1.8326243162155151,
-                            -90.00021362304688,
-                            91.83283996582031
+                            180.0,
+                            -89.99979400634766,
+                            -89.99979400634766
                         ]
                     }
                 },
@@ -21578,9 +21639,9 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999998807907104,
-                            0.9999998807907104
+                            1.0,
+                            1.0,
+                            1.0
                         ]
                     }
                 },
@@ -21837,6 +21898,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.03491000086069107,
+                "motion_reference_position": 0.0,
                 "parent_link": "right_ring_MCP_VL",
                 "position": {
                     "matrix_data": {
@@ -21865,7 +21927,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -22124,6 +22186,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.8726500272750854,
                 "parent_link": "right_ring_PP",
                 "position": {
                     "matrix_data": {
@@ -22152,7 +22215,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -22411,6 +22474,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.6981499791145325,
                 "parent_link": "right_ring_MP",
                 "position": {
                     "matrix_data": {
@@ -22698,6 +22762,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "right_ring_DP",
                 "position": {
                     "matrix_data": {
@@ -22716,8 +22781,8 @@
                         "rows": 3,
                         "storage": [
                             89.99979400634766,
-                            -89.99978637695312,
-                            179.99998474121094
+                            -89.99979400634766,
+                            -180.0
                         ]
                     }
                 },
@@ -22726,8 +22791,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -22985,6 +23050,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "right_ring_elastomer",
                 "position": {
                     "matrix_data": {
@@ -23003,7 +23069,7 @@
                         "rows": 3,
                         "storage": [
                             -90.0,
-                            89.99999237060547,
+                            90.0,
                             0.0
                         ]
                     }
@@ -23013,8 +23079,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -23169,6 +23235,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.1745329350233078,
+                "motion_reference_position": 0.6981335282325745,
                 "parent_link": "right_hand_C_MC",
                 "position": {
                     "matrix_data": {
@@ -23186,9 +23253,9 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            -1.8326243162155151,
-                            -90.00021362304688,
-                            91.83283996582031
+                            180.0,
+                            -89.99979400634766,
+                            -89.99979400634766
                         ]
                     }
                 },
@@ -23197,9 +23264,9 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999998807907104,
-                            0.9999998807907104
+                            1.0,
+                            1.0,
+                            1.0
                         ]
                     }
                 },
@@ -23456,6 +23523,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.03491000086069107,
+                "motion_reference_position": 0.0,
                 "parent_link": "right_middle_MCP_VL",
                 "position": {
                     "matrix_data": {
@@ -23484,7 +23552,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -23743,6 +23811,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.8726500272750854,
                 "parent_link": "right_middle_PP",
                 "position": {
                     "matrix_data": {
@@ -23771,7 +23840,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -24030,6 +24099,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.6981499791145325,
                 "parent_link": "right_middle_MP",
                 "position": {
                     "matrix_data": {
@@ -24317,6 +24387,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "right_middle_DP",
                 "position": {
                     "matrix_data": {
@@ -24335,7 +24406,7 @@
                         "rows": 3,
                         "storage": [
                             -90.0,
-                            -89.99999237060547,
+                            -90.0,
                             0.0
                         ]
                     }
@@ -24345,8 +24416,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -24604,6 +24675,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "right_middle_elastomer",
                 "position": {
                     "matrix_data": {
@@ -24622,7 +24694,7 @@
                         "rows": 3,
                         "storage": [
                             -90.0,
-                            89.99999237060547,
+                            90.0,
                             0.0
                         ]
                     }
@@ -24632,8 +24704,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -24788,6 +24860,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.1745329350233078,
+                "motion_reference_position": 0.6981335282325745,
                 "parent_link": "right_hand_C_MC",
                 "position": {
                     "matrix_data": {
@@ -24805,9 +24878,9 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            -1.8326243162155151,
-                            -90.00021362304688,
-                            91.83283996582031
+                            180.0,
+                            -89.99979400634766,
+                            -89.99979400634766
                         ]
                     }
                 },
@@ -24816,9 +24889,9 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999998807907104,
-                            0.9999998807907104
+                            1.0,
+                            1.0,
+                            1.0
                         ]
                     }
                 },
@@ -25075,6 +25148,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.03491000086069107,
+                "motion_reference_position": 0.0,
                 "parent_link": "right_index_MCP_VL",
                 "position": {
                     "matrix_data": {
@@ -25103,7 +25177,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -25362,6 +25436,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.8726500272750854,
                 "parent_link": "right_index_PP",
                 "position": {
                     "matrix_data": {
@@ -25390,7 +25465,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -25649,6 +25724,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.6981499791145325,
                 "parent_link": "right_index_MP",
                 "position": {
                     "matrix_data": {
@@ -25936,6 +26012,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "right_index_DP",
                 "position": {
                     "matrix_data": {
@@ -25954,7 +26031,7 @@
                         "rows": 3,
                         "storage": [
                             -90.0,
-                            -89.99999237060547,
+                            -90.0,
                             0.0
                         ]
                     }
@@ -25964,8 +26041,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -26223,6 +26300,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "right_index_elastomer",
                 "position": {
                     "matrix_data": {
@@ -26241,7 +26319,7 @@
                         "rows": 3,
                         "storage": [
                             -90.0,
-                            89.99999237060547,
+                            90.0,
                             0.0
                         ]
                     }
@@ -26251,8 +26329,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -26407,6 +26485,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.1745000034570694,
+                "motion_reference_position": 0.8726999759674072,
                 "parent_link": "right_hand_C_MC",
                 "position": {
                     "matrix_data": {
@@ -26644,6 +26723,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.3490999937057495,
+                "motion_reference_position": -0.10909999907016754,
                 "parent_link": "right_thumb_CMC_VL",
                 "position": {
                     "matrix_data": {
@@ -26672,7 +26752,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -26931,6 +27011,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.5235999822616577,
+                "motion_reference_position": 0.4363499879837036,
                 "parent_link": "right_thumb_MC",
                 "position": {
                     "matrix_data": {
@@ -26948,7 +27029,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            30.000072479248047,
+                            30.00006866455078,
                             0.0,
                             0.0
                         ]
@@ -27168,6 +27249,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": -0.3490999937057495,
+                "motion_reference_position": 0.0,
                 "parent_link": "right_thumb_MCP_VL",
                 "position": {
                     "matrix_data": {
@@ -27196,7 +27278,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -27455,6 +27537,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.8726500272750854,
                 "parent_link": "right_thumb_PP",
                 "position": {
                     "matrix_data": {
@@ -27483,7 +27566,7 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999999403953552,
+                            1.0,
                             1.0,
                             1.0
                         ]
@@ -27742,6 +27825,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "right_thumb_DP",
                 "position": {
                     "matrix_data": {
@@ -27760,7 +27844,7 @@
                         "rows": 3,
                         "storage": [
                             -90.0,
-                            -89.99999237060547,
+                            -90.0,
                             0.0
                         ]
                     }
@@ -27770,8 +27854,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -28029,6 +28113,7 @@
                 ],
                 "limit_stiffness": 0.0,
                 "lower_limit": 0.0,
+                "motion_reference_position": 0.0,
                 "parent_link": "right_thumb_elastomer",
                 "position": {
                     "matrix_data": {
@@ -28047,7 +28132,7 @@
                         "rows": 3,
                         "storage": [
                             -90.0,
-                            89.99999237060547,
+                            90.0,
                             0.0
                         ]
                     }
@@ -28057,8 +28142,8 @@
                         "cols": 1,
                         "rows": 3,
                         "storage": [
-                            0.9999998807907104,
-                            0.9999999403953552,
+                            1.0,
+                            1.0,
                             1.0
                         ]
                     }
@@ -146696,5 +146781,5 @@
         }
     ],
     "__TYPE__": "PackedScene",
-    "__VERSION__": 3
+    "__VERSION__": 4
 }

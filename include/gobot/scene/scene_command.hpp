@@ -1,8 +1,10 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -14,6 +16,7 @@ namespace gobot {
 
 class Node;
 class DetachedNodeOwner;
+struct NodePropertyUndoState;
 
 class GOBOT_EXPORT SceneCommand {
 public:
@@ -84,6 +87,7 @@ private:
 class GOBOT_EXPORT SetObjectPropertyCommand : public SceneCommand {
 public:
     SetObjectPropertyCommand(ObjectID object_id, std::string property_name, Variant new_value);
+    ~SetObjectPropertyCommand() override;
 
     bool Do() override;
     bool Undo() override;
@@ -96,11 +100,18 @@ private:
     Variant old_value_;
     Variant new_value_;
     bool captured_old_value_{false};
+    bool use_override_{false};
+    ObjectID override_instance_id_{};
+    NodePath override_target_path_;
+    std::optional<PropertyOverride> previous_override_;
+    std::shared_ptr<const NodePropertyUndoState> undo_state_;
+    std::shared_ptr<const NodePropertyUndoState> after_undo_state_;
 };
 
 class GOBOT_EXPORT SetNodePropertyCommand : public SceneCommand {
 public:
     SetNodePropertyCommand(ObjectID node_id, std::string property_name, Variant new_value);
+    ~SetNodePropertyCommand() override;
 
     bool Do() override;
     bool Undo() override;
@@ -113,6 +124,30 @@ private:
     Variant old_value_;
     Variant new_value_;
     bool captured_old_value_{false};
+    bool use_override_{false};
+    ObjectID override_instance_id_{};
+    NodePath override_target_path_;
+    std::optional<PropertyOverride> previous_override_;
+    std::shared_ptr<const NodePropertyUndoState> undo_state_;
+    std::shared_ptr<const NodePropertyUndoState> after_undo_state_;
+};
+
+class GOBOT_EXPORT ClearPropertyOverrideCommand : public SceneCommand {
+public:
+    ClearPropertyOverrideCommand(ObjectID instance_id, NodePath target_path, std::string property_name);
+    ~ClearPropertyOverrideCommand() override;
+
+    bool Do() override;
+    bool Undo() override;
+    std::string GetName() const override;
+
+private:
+    ObjectID instance_id_;
+    NodePath target_path_;
+    std::string property_name_;
+    std::optional<PropertyOverride> previous_override_;
+    std::shared_ptr<const NodePropertyUndoState> undo_state_;
+    std::shared_ptr<const NodePropertyUndoState> after_undo_state_;
 };
 
 class GOBOT_EXPORT AddChildNodeCommand : public SceneCommand {
@@ -202,6 +237,15 @@ private:
     Affine3 new_transform_{Affine3::Identity()};
     bool global_{false};
     bool captured_old_transform_{false};
+    bool use_override_{false};
+    ObjectID override_instance_id_{};
+    NodePath override_target_path_;
+    std::array<Vector3, 3> old_local_components_{
+            Vector3::Zero(),
+            Vector3::Zero(),
+            Vector3::Ones()};
+    std::array<std::optional<PropertyOverride>, 3> previous_overrides_;
+    std::array<bool, 3> authored_override_{false, false, false};
 };
 
 class GOBOT_EXPORT RenameResourceFileCommand : public SceneCommand {

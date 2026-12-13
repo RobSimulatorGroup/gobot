@@ -871,8 +871,52 @@ def test_authored_task_is_visible_and_runtime_driven() -> None:
     assert "self.context" not in runtime_source
 
 
+def test_legacy_v3_scene_migrates_in_memory_with_identical_artifact() -> None:
+    builder = _builder()
+    v4_document = json.loads(SCENE.read_text(encoding="utf-8"))
+    assert v4_document["__VERSION__"] == 4
+
+    v3_document = json.loads(json.dumps(v4_document))
+    v3_document["__VERSION__"] = 3
+    stripped_joints = 0
+    for node in v3_document["__NODES__"]:
+        if node.get("type") == "Joint3D" and "motion_reference_position" in node.get("properties", {}):
+            del node["properties"]["motion_reference_position"]
+            stripped_joints += 1
+    assert stripped_joints == 18
+
+    with tempfile.TemporaryDirectory(prefix="gobot-rope-twist-v3-") as temporary:
+        output = Path(temporary)
+        builder._stage_project(output)
+        legacy_path = output / SCENE.name
+        legacy_text = json.dumps(v3_document, indent=4, ensure_ascii=True) + "\n"
+        legacy_path.write_text(legacy_text, encoding="utf-8")
+
+        context = gobot.app.create_context()
+        try:
+            context.set_project_path(str(output))
+            context.load_scene("res://" + SCENE.name)
+            v3_artifact = CompiledMuJoCoIpcArtifact.from_context(context)
+        finally:
+            context.clear_scene()
+
+        # In-memory v3 -> v4 migration must never overwrite the v3 file on disk.
+        assert legacy_path.read_text(encoding="utf-8") == legacy_text
+
+    v4_artifact = _artifact()
+    assert v3_artifact.mujoco.dimensions == v4_artifact.mujoco.dimensions
+    v3_model = mujoco.MjModel.from_xml_string(v3_artifact.mujoco.content)
+    v4_model = mujoco.MjModel.from_xml_string(v4_artifact.mujoco.content)
+    np.testing.assert_allclose(v3_model.qpos0, v4_model.qpos0, rtol=0.0, atol=1e-7)
+    np.testing.assert_allclose(v3_model.body_pos, v4_model.body_pos, rtol=0.0, atol=1e-7)
+    np.testing.assert_allclose(v3_model.body_quat, v4_model.body_quat, rtol=0.0, atol=1e-7)
+    np.testing.assert_allclose(v3_model.jnt_pos, v4_model.jnt_pos, rtol=0.0, atol=1e-7)
+    np.testing.assert_allclose(v3_model.jnt_axis, v4_model.jnt_axis, rtol=0.0, atol=1e-7)
+
+
 def main() -> int:
     test_scene_is_reproducible()
+    test_legacy_v3_scene_migrates_in_memory_with_identical_artifact()
     test_scene_compiles_to_friction_grasps_and_attached_soft_strands()
     test_both_facing_robots_stretch_outward_and_counterrotate()
     test_gravity_compensation_does_not_hide_rope_reaction()
