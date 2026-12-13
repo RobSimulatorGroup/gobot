@@ -591,6 +591,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         training_stats = None
         if self.collect_training_stats:
             from .ops.training_log import (
+                command_band_statistics,
                 command_step_statistics,
                 low_speed_kernel_statistics,
                 step_statistics,
@@ -605,6 +606,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                     linear_velocity=_quat_rotate_inv_batch(np.asarray(batch_state.base_linear_velocity), np.asarray(batch_state.base_quaternion)),
                     angular_velocity=_quat_rotate_inv_batch(np.asarray(batch_state.base_angular_velocity), np.asarray(batch_state.base_quaternion)), command=self.command_b),
                 "command_metrics": command_step_statistics(np, command=self.command_b),
+                "command_band_sums": command_band_statistics(np, command=self.command_b),
             }
             if self._last_low_speed_kernel is not None:
                 reward_cfg = self.cfg_obj.rewards
