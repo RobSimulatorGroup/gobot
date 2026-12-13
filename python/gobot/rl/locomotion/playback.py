@@ -25,7 +25,7 @@ class VelocityPolicyPlayback:
         cfg.spawn_jitter = 0.
         cfg.command.rel_standing_envs = cfg.command.rel_heading_envs = cfg.command.rel_forward_envs = 0.
         cfg.command.rel_turn_in_place_envs = cfg.command.stand_exit_turn_in_place_prob = 0.
-        cfg.command.rel_low_speed_straight_envs = 0.
+        cfg.command.rel_low_speed_straight_envs = cfg.command.rel_low_speed_envs = 0.
         cfg.command.heading_command = False
         cfg.command.resampling_time_range = (1.e9, 1.e9)
         cfg.command.ranges.lin_vel_x = cfg.command.ranges.lin_vel_y = cfg.command.ranges.ang_vel_z = (0., 0.)

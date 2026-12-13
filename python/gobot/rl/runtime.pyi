@@ -238,6 +238,20 @@ class NativeLocomotionBatchBackend:
         low_speed_straight_speed_min: float,
         low_speed_straight_speed_max: float,
     ) -> None: ...
+    def set_command_low_speed_sampling(
+        self,
+        *,
+        rel_low_speed_envs: float,
+        mode_probabilities: Sequence[float],
+        straight_range: Sequence[float],
+        straight_backward_prob: float,
+        turn_range: Sequence[float],
+        lateral_range: Sequence[float],
+        mixed_lin_vel_x: Sequence[float],
+        mixed_lin_vel_y: Sequence[float],
+        mixed_ang_vel_z: Sequence[float],
+        min_magnitude: float,
+    ) -> None: ...
     def reset_commands(self, env_ids: Sequence[int]) -> None: ...
     def set_commands(
         self,

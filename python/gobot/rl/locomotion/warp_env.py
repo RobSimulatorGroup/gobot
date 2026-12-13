@@ -688,8 +688,12 @@ class WarpVelocityEnv:
         self._step_command_events = torch.zeros(
             3, dtype=torch.float32, device=self._torch_device
         )
+        self._step_stand_exit_detail_events = torch.zeros(
+            6, dtype=torch.float32, device=self._torch_device
+        )
         self._training_command_metrics = None
         self._training_command_band_sums = None
+        self._training_exact_low_speed = None
         self._current_command_stage = 0
 
         self.episode_length_buf = torch.zeros(
@@ -1019,6 +1023,7 @@ class WarpVelocityEnv:
         action = self._prepare_actions(actions)
         if self.collect_training_stats:
             self._step_command_events.zero_()
+            self._step_stand_exit_detail_events.zero_()
         self.common_step_counter += 1
         self.profile_step_counter += 1
         self._previous_previous_action.copy_(self._previous_action)
@@ -1100,6 +1105,9 @@ class WarpVelocityEnv:
                               "reset_reason": reset_reason}
             if self._training_command_band_sums is not None:
                 training_stats["command_band_sums"] = self._training_command_band_sums
+            if self._training_exact_low_speed is not None:
+                training_stats["exact_low_speed_frames"] = self._training_exact_low_speed
+            training_stats["stand_exit_detail_events"] = self._step_stand_exit_detail_events.clone()
             if self._training_low_speed_sums is not None:
                 training_stats["low_speed_kernel_sums"] = self._training_low_speed_sums
                 training_stats["low_speed_kernel_max"] = self._training_low_speed_max
@@ -1660,6 +1668,149 @@ class WarpVelocityEnv:
         self._is_run_env[slow_ids] = False
         self._is_turn_in_place_env[slow_ids] = False
 
+    def _effective_low_speed_prob(self) -> float:
+        cfg = self.cfg_obj.command
+        prob = float(cfg.rel_low_speed_envs)
+        if prob <= 0.0:
+            return 0.0
+        if (
+            cfg.low_speed_start_step > 0
+            and self.common_step_counter < cfg.low_speed_start_step
+        ):
+            return 0.0
+        return prob
+
+    def _sample_low_speed_modes(self, low_ids: torch.Tensor) -> None:
+        if low_ids.numel() == 0:
+            return
+        cfg = self.cfg_obj.command
+        count = int(low_ids.numel())
+        probs = torch.tensor(
+            cfg.low_speed_mode_probabilities,
+            dtype=torch.float32,
+            device=self._torch_device,
+        )
+        draws = self._uniform((count,), 0.0, 1.0)
+        modes = torch.searchsorted(probs.cumsum(0), draws, right=True).clamp_max(3)
+
+        cmd = torch.zeros((count, 3), dtype=torch.float32, device=self._torch_device)
+
+        def sample_signed_axis(
+            mask: torch.Tensor,
+            axis: int,
+            axis_bounds: tuple[float, float],
+            mag_bounds: tuple[float, float],
+            negative_prob: float,
+        ) -> None:
+            idx = torch.nonzero(mask, as_tuple=False).flatten()
+            if idx.numel() == 0:
+                return
+            n = int(idx.numel())
+            r_min, r_max = sorted(float(v) for v in axis_bounds)
+            pos_max = max(0.0, r_max)
+            neg_max = max(0.0, -r_min)
+            if pos_max <= 0.0 and neg_max <= 0.0:
+                return
+            s_lo, s_hi = sorted(float(v) for v in mag_bounds)
+            s_lo = max(0.0, s_lo)
+            s_hi = max(s_lo, s_hi)
+            if pos_max > 0.0 and neg_max > 0.0:
+                sign = torch.where(
+                    self._uniform((n,), 0.0, 1.0) < float(negative_prob),
+                    torch.full((n,), -1.0, device=self._torch_device),
+                    torch.full((n,), 1.0, device=self._torch_device),
+                )
+                avail_max = torch.where(
+                    sign > 0.0,
+                    torch.full((n,), pos_max, device=self._torch_device),
+                    torch.full((n,), neg_max, device=self._torch_device),
+                )
+            elif pos_max > 0.0:
+                sign = torch.ones((n,), device=self._torch_device)
+                avail_max = torch.full((n,), pos_max, device=self._torch_device)
+            else:
+                sign = torch.full((n,), -1.0, device=self._torch_device)
+                avail_max = torch.full((n,), neg_max, device=self._torch_device)
+            hi = torch.clamp(avail_max, max=s_hi)
+            lo = torch.clamp(hi, max=s_lo)
+            mag = lo + (hi - lo) * self._uniform((n,), 0.0, 1.0)
+            cmd[idx, axis] = sign * mag
+
+        sample_signed_axis(
+            modes == 0,
+            0,
+            cfg.ranges.lin_vel_x,
+            cfg.low_speed_straight_range,
+            float(cfg.low_speed_straight_backward_prob),
+        )
+        sample_signed_axis(
+            modes == 1,
+            2,
+            cfg.ranges.ang_vel_z,
+            cfg.low_speed_turn_range,
+            0.5,
+        )
+        sample_signed_axis(
+            modes == 2,
+            1,
+            cfg.ranges.lin_vel_y,
+            cfg.low_speed_lateral_range,
+            0.5,
+        )
+
+        mixed_idx = torch.nonzero(modes == 3, as_tuple=False).flatten()
+        if mixed_idx.numel() > 0:
+            n = int(mixed_idx.numel())
+            def clamp_box(box: tuple[float, float], active: tuple[float, float]) -> tuple[float, float]:
+                r_min, r_max = sorted(float(v) for v in active)
+                b_min, b_max = sorted(float(v) for v in box)
+                lo = max(r_min, b_min)
+                hi = min(r_max, b_max)
+                if lo > hi:
+                    val = min(max(0.0, r_min), r_max)
+                    return val, val
+                return lo, hi
+
+            x_lo, x_hi = clamp_box(cfg.low_speed_mixed_lin_vel_x, cfg.ranges.lin_vel_x)
+            y_lo, y_hi = clamp_box(cfg.low_speed_mixed_lin_vel_y, cfg.ranges.lin_vel_y)
+            w_lo, w_hi = clamp_box(cfg.low_speed_mixed_ang_vel_z, cfg.ranges.ang_vel_z)
+            vx = self._uniform((n,), x_lo, x_hi)
+            vy = self._uniform((n,), y_lo, y_hi)
+            wz = self._uniform((n,), w_lo, w_hi)
+            floor = float(cfg.low_speed_min_magnitude)
+            if floor > 0.0:
+                mag = torch.hypot(vx, vy) + wz.abs()
+                tiny = mag < 1.0e-6
+                if bool(tiny.any()):
+                    if x_hi > 0.0:
+                        fallback_x = min(floor, x_hi)
+                    elif x_lo < 0.0:
+                        fallback_x = -min(floor, -x_lo)
+                    else:
+                        fallback_x = 0.0
+                    vx = torch.where(tiny, torch.full_like(vx, fallback_x), vx)
+                    mag = torch.where(tiny, torch.full_like(mag, abs(fallback_x) if fallback_x != 0.0 else 1.0), mag)
+                need_scale = (~tiny) & (mag < floor)
+                if bool(need_scale.any()):
+                    scale = torch.where(need_scale, floor / mag.clamp(min=1.0e-6), torch.ones_like(mag))
+                    rx_min, rx_max = sorted(float(v) for v in cfg.ranges.lin_vel_x)
+                    ry_min, ry_max = sorted(float(v) for v in cfg.ranges.lin_vel_y)
+                    rw_min, rw_max = sorted(float(v) for v in cfg.ranges.ang_vel_z)
+                    vx = (vx * scale).clamp(rx_min, rx_max)
+                    vy = (vy * scale).clamp(ry_min, ry_max)
+                    wz = (wz * scale).clamp(rw_min, rw_max)
+            cmd[mixed_idx, 0] = vx
+            cmd[mixed_idx, 1] = vy
+            cmd[mixed_idx, 2] = wz
+
+        self._command[low_ids] = cmd
+        self._command_world[low_ids] = cmd
+        self._is_heading_env[low_ids] = False
+        self._is_world_env[low_ids] = False
+        self._is_forward_env[low_ids] = False
+        self._is_run_env[low_ids] = False
+        self._is_turn_in_place_env[low_ids] = modes == 1
+
     def _update_command_transition_state(
         self,
         env_ids: torch.Tensor,
@@ -1833,12 +1984,55 @@ class WarpVelocityEnv:
                 slow_ids = eligible_ids[draw]
                 if slow_ids.numel() > 0:
                     self._sample_low_speed_straight(slow_ids)
+        low_speed_mode_prob = self._effective_low_speed_prob()
+        if low_speed_mode_prob > 0.0:
+            eligible_mask = (
+                (~self._is_standing_env[env_ids])
+                & (~self._is_forward_env[env_ids])
+                & (~self._is_run_env[env_ids])
+                & (~self._is_turn_in_place_env[env_ids])
+            )
+            eligible_ids = env_ids[eligible_mask]
+            if eligible_ids.numel() > 0:
+                draw = self._uniform((int(eligible_ids.numel()),), 0.0, 1.0) <= low_speed_mode_prob
+                low_ids = eligible_ids[draw]
+                if low_ids.numel() > 0:
+                    self._sample_low_speed_modes(low_ids)
         standing_ids = env_ids[self._is_standing_env[env_ids]]
         if standing_ids.numel() > 0:
             self._command[standing_ids] = 0.0
             self._command_world[standing_ids] = 0.0
             self._is_run_env[standing_ids] = False
             self._is_turn_in_place_env[standing_ids] = False
+        if (not is_reset) and self.collect_training_stats:
+            se_ids = env_ids[prev_standing & (~self._is_standing_env[env_ids])]
+            if se_ids.numel() > 0:
+                se_cmd = self._command[se_ids]
+                vx_se = se_cmd[:, 0]
+                vy_se = se_cmd[:, 1]
+                wz_se = se_cmd[:, 2]
+                vx0 = vx_se.abs() <= 1.0e-6
+                vy0 = vy_se.abs() <= 1.0e-6
+                wz0 = wz_se.abs() <= 1.0e-6
+                pure_turn_se = vx0 & vy0 & (~wz0)
+                self._step_stand_exit_detail_events[0].add_(
+                    (pure_turn_se & (wz_se.abs() < 0.45)).sum().to(torch.float32)
+                )
+                self._step_stand_exit_detail_events[1].add_(
+                    (pure_turn_se & (wz_se.abs() >= 0.45)).sum().to(torch.float32)
+                )
+                self._step_stand_exit_detail_events[2].add_(
+                    ((vx_se >= 0.05) & (vx_se <= 0.30) & vy0 & wz0).sum().to(torch.float32)
+                )
+                self._step_stand_exit_detail_events[3].add_(
+                    ((vx_se <= -0.05) & (vx_se >= -0.30) & vy0 & wz0).sum().to(torch.float32)
+                )
+                self._step_stand_exit_detail_events[4].add_(
+                    (vx0 & (vy_se.abs() >= 0.05) & (vy_se.abs() <= 0.30) & wz0).sum().to(torch.float32)
+                )
+                self._step_stand_exit_detail_events[5].add_(
+                    (vx_se > 1.2).sum().to(torch.float32)
+                )
         self._target_command[env_ids] = self._command[env_ids]
         self._command_counter[env_ids] += 1
         if self._cycle_velocity_tracker is not None:
@@ -2196,7 +2390,12 @@ class WarpVelocityEnv:
         ) - 1.0
         swing_height = (swing_error.square() * first_contact.float()).sum(dim=1) * active
         if getattr(self, "collect_training_stats", False):
-            from .ops.training_log import command_band_statistics, command_step_statistics, step_statistics
+            from .ops.training_log import (
+                command_band_statistics,
+                command_step_statistics,
+                exact_low_speed_mode_statistics,
+                step_statistics,
+            )
             self._training_step_metrics = step_statistics(
                 torch, momentum=self._arrays["sensordata"][:, self._sensor_slices[2]],
                 foot_velocity=foot_velocity, contact=foot_found, first_contact=first_contact,
@@ -2204,6 +2403,7 @@ class WarpVelocityEnv:
                 linear_velocity=linear_body, angular_velocity=angular_body, command=self._command)
             self._training_command_metrics = command_step_statistics(torch, command=self._command)
             self._training_command_band_sums = command_band_statistics(torch, command=self._command)
+            self._training_exact_low_speed = exact_low_speed_mode_statistics(torch, command=self._command)
         self._foot_peak_height.copy_(
             torch.where(first_contact, torch.zeros_like(self._foot_peak_height), self._foot_peak_height)
         )

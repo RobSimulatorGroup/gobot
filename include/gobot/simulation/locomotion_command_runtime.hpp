@@ -36,6 +36,16 @@ struct LocomotionCommandConfig {
     RealType turn_in_place_deadband{0.2};
     RealType low_speed_straight_environment_ratio{0.0};
     std::array<RealType, 2> low_speed_straight_speed_range{0.08, 0.25};
+    RealType low_speed_environment_ratio{0.0};
+    std::array<RealType, 4> low_speed_mode_probabilities{0.40, 0.40, 0.10, 0.10};
+    std::array<RealType, 2> low_speed_straight_range{0.08, 0.30};
+    RealType low_speed_straight_backward_probability{0.5};
+    std::array<RealType, 2> low_speed_turn_range{0.18, 0.65};
+    std::array<RealType, 2> low_speed_lateral_range{0.15, 0.28};
+    std::array<RealType, 2> low_speed_mixed_linear_velocity_x{-0.30, 0.40};
+    std::array<RealType, 2> low_speed_mixed_linear_velocity_y{-0.20, 0.20};
+    std::array<RealType, 2> low_speed_mixed_angular_velocity_z{-0.40, 0.40};
+    RealType low_speed_min_magnitude{0.10};
     std::array<RealType, 2> run_velocity_x{1.5, 2.5};
     bool heading_command{true};
     RealType heading_control_stiffness{0.5};
@@ -76,6 +86,17 @@ public:
 
     void SetLowSpeedStraightSampling(RealType low_speed_straight_environment_ratio,
                                      const std::array<RealType, 2>& speed_range);
+
+    void SetLowSpeedSampling(RealType low_speed_environment_ratio,
+                             const std::array<RealType, 4>& mode_probabilities,
+                             const std::array<RealType, 2>& straight_range,
+                             RealType straight_backward_probability,
+                             const std::array<RealType, 2>& turn_range,
+                             const std::array<RealType, 2>& lateral_range,
+                             const std::array<RealType, 2>& mixed_linear_velocity_x,
+                             const std::array<RealType, 2>& mixed_linear_velocity_y,
+                             const std::array<RealType, 2>& mixed_angular_velocity_z,
+                             RealType min_magnitude);
 
     void Reset(std::span<const std::size_t> environment_indices);
 
@@ -174,6 +195,8 @@ private:
     void SampleTurnInPlace(std::size_t environment_index);
 
     void SampleLowSpeedStraight(std::size_t environment_index);
+
+    void SampleLowSpeedModes(std::size_t environment_index);
 
     void UpdateTransitionState(std::size_t environment_index,
                                bool is_reset,

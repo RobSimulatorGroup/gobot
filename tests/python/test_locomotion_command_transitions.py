@@ -46,6 +46,17 @@ def _make_g1_flat_env(
     rel_low_speed_straight_envs: float = 0.0,
     low_speed_straight_speed_range: tuple[float, float] = (0.08, 0.25),
     low_speed_straight_start_step: int = 0,
+    rel_low_speed_envs: float = 0.0,
+    low_speed_start_step: int = 0,
+    low_speed_mode_probabilities: tuple[float, float, float, float] = (0.40, 0.40, 0.10, 0.10),
+    low_speed_straight_range: tuple[float, float] = (0.08, 0.30),
+    low_speed_straight_backward_prob: float = 0.5,
+    low_speed_turn_range: tuple[float, float] = (0.18, 0.65),
+    low_speed_lateral_range: tuple[float, float] = (0.15, 0.28),
+    low_speed_mixed_lin_vel_x: tuple[float, float] = (-0.30, 0.40),
+    low_speed_mixed_lin_vel_y: tuple[float, float] = (-0.20, 0.20),
+    low_speed_mixed_ang_vel_z: tuple[float, float] = (-0.40, 0.40),
+    low_speed_min_magnitude: float = 0.10,
 ):
     if backend == "mujoco-warp" and not torch.cuda.is_available():
         pytest.skip("CUDA required for mujoco-warp command transition tests")
@@ -67,6 +78,17 @@ def _make_g1_flat_env(
     cfg.command.rel_low_speed_straight_envs = rel_low_speed_straight_envs
     cfg.command.low_speed_straight_speed_range = low_speed_straight_speed_range
     cfg.command.low_speed_straight_start_step = low_speed_straight_start_step
+    cfg.command.rel_low_speed_envs = rel_low_speed_envs
+    cfg.command.low_speed_start_step = low_speed_start_step
+    cfg.command.low_speed_mode_probabilities = low_speed_mode_probabilities
+    cfg.command.low_speed_straight_range = low_speed_straight_range
+    cfg.command.low_speed_straight_backward_prob = low_speed_straight_backward_prob
+    cfg.command.low_speed_turn_range = low_speed_turn_range
+    cfg.command.low_speed_lateral_range = low_speed_lateral_range
+    cfg.command.low_speed_mixed_lin_vel_x = low_speed_mixed_lin_vel_x
+    cfg.command.low_speed_mixed_lin_vel_y = low_speed_mixed_lin_vel_y
+    cfg.command.low_speed_mixed_ang_vel_z = low_speed_mixed_ang_vel_z
+    cfg.command.low_speed_min_magnitude = low_speed_min_magnitude
     cfg.command.heading_command = rel_heading_envs > 0.0
     cfg.command.ranges.lin_vel_x = (-0.6, 1.0)
     cfg.command.ranges.lin_vel_y = (-0.4, 0.4)
@@ -111,6 +133,28 @@ def test_command_cfg_validation_rejects_invalid_turn_in_place_parameters():
         UniformVelocityCommandCfg(low_speed_straight_start_step=-1)
     with pytest.raises(ValueError, match="low_speed_straight_start_step"):
         UniformVelocityCommandCfg(low_speed_straight_start_step=True)
+    with pytest.raises(ValueError, match="rel_low_speed_envs"):
+        UniformVelocityCommandCfg(rel_low_speed_envs=-0.01)
+    with pytest.raises(ValueError, match="rel_low_speed_envs"):
+        UniformVelocityCommandCfg(rel_low_speed_envs=1.05)
+    with pytest.raises(ValueError, match="low_speed_start_step"):
+        UniformVelocityCommandCfg(low_speed_start_step=-1)
+    with pytest.raises(ValueError, match="low_speed_start_step"):
+        UniformVelocityCommandCfg(low_speed_start_step=False)
+    with pytest.raises(ValueError, match="low_speed_mode_probabilities"):
+        UniformVelocityCommandCfg(low_speed_mode_probabilities=(0.5, 0.5, 0.1))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="low_speed_mode_probabilities"):
+        UniformVelocityCommandCfg(low_speed_mode_probabilities=(0.5, 0.5, 0.1, 0.0))
+    with pytest.raises(ValueError, match="low_speed_turn_range"):
+        UniformVelocityCommandCfg(low_speed_turn_range=(0.0, 0.5))
+    with pytest.raises(ValueError, match="low_speed_lateral_range"):
+        UniformVelocityCommandCfg(low_speed_lateral_range=(0.3, 0.2))
+    with pytest.raises(ValueError, match="low_speed_mixed_lin_vel_x"):
+        UniformVelocityCommandCfg(low_speed_mixed_lin_vel_x=(0.4, -0.1))
+    with pytest.raises(ValueError, match="low_speed_straight_backward_prob"):
+        UniformVelocityCommandCfg(low_speed_straight_backward_prob=1.2)
+    with pytest.raises(ValueError, match="low_speed_min_magnitude"):
+        UniformVelocityCommandCfg(low_speed_min_magnitude=-0.05)
 
 
 def test_step2b_defaults_preserve_910f09b_signature_and_opt_in_diverges():
@@ -154,6 +198,9 @@ def test_step2b_defaults_preserve_910f09b_signature_and_opt_in_diverges():
     opt_low_speed_cfg = task_config(g1_exp)
     opt_low_speed_cfg.command.rel_low_speed_straight_envs = 0.07
     opt_low_speed_cfg.command.low_speed_straight_start_step = 240_000
+    opt_mode_split_cfg = task_config(g1_exp)
+    opt_mode_split_cfg.command.rel_low_speed_envs = 0.35
+    opt_mode_split_cfg.command.low_speed_start_step = 240_000
     agent = agent_config(g1_exp, experiment_name=base_cfg.name)
 
     base_sig = _training_signature_hash(
@@ -168,11 +215,16 @@ def test_step2b_defaults_preserve_910f09b_signature_and_opt_in_diverges():
     low_speed_sig = _training_signature_hash(
         _build_training_signature_data(g1_exp, opt_low_speed_cfg, agent, backend="mujoco-warp", use_amp=False)
     )
+    mode_split_sig = _training_signature_hash(
+        _build_training_signature_data(g1_exp, opt_mode_split_cfg, agent, backend="mujoco-warp", use_amp=False)
+    )
     assert stand_sig != base_sig
     assert general_sig != base_sig
     assert stand_sig != general_sig
     assert low_speed_sig != base_sig
     assert low_speed_sig != stand_sig
+    assert mode_split_sig != base_sig
+    assert mode_split_sig != low_speed_sig
 
 
 def test_default_cpu_command_rng_sequence_matches_legacy_draw_count():
@@ -639,5 +691,235 @@ def test_low_speed_straight_signed_training_stats():
         assert summary["Command/low_speed_straight_pos_s"] + summary["Command/low_speed_straight_neg_s"] == pytest.approx(
             summary["Command/low_speed_straight_s"], abs=1e-5
         )
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("backend", ["mujoco-cpu", "mujoco-warp"])
+def test_low_speed_mode_split_sampling_all_modes_heading_off_and_start_step_gate(backend):
+    # 1) All 4 low-speed modes covered with exact zero cross-axes, heading disabled, and
+    #    standing + dedicated forward branches preserved.
+    env = _make_g1_flat_env(
+        backend=backend,
+        num_envs=128,
+        seed=131,
+        resampling_time_range=(5.0, 5.0),
+        rel_standing_envs=0.1,
+        rel_heading_envs=1.0,
+        rel_forward_envs=0.2,
+        rel_turn_in_place_envs=0.0,
+        stand_exit_turn_in_place_prob=1.0,
+        rel_low_speed_envs=1.0,
+        low_speed_start_step=0,
+        low_speed_mode_probabilities=(0.35, 0.35, 0.15, 0.15),
+        low_speed_straight_range=(0.08, 0.30),
+        low_speed_straight_backward_prob=0.5,
+        low_speed_turn_range=(0.18, 0.65),
+        low_speed_lateral_range=(0.15, 0.28),
+        low_speed_mixed_lin_vel_x=(-0.30, 0.40),
+        low_speed_mixed_lin_vel_y=(-0.20, 0.20),
+        low_speed_mixed_ang_vel_z=(-0.40, 0.40),
+        low_speed_min_magnitude=0.10,
+    )
+    try:
+        env.reset(seed=131)
+        cmd0 = _to_numpy(env.locomotion_state()["command"]).copy()
+        standing = np.linalg.norm(cmd0, axis=1) <= 1e-6
+        vx0 = np.abs(cmd0[:, 0]) <= 1e-6
+        vy0 = np.abs(cmd0[:, 1]) <= 1e-6
+        wz0 = np.abs(cmd0[:, 2]) <= 1e-6
+        forward_fast = (cmd0[:, 0] >= 0.3 - 1e-5) & vy0 & wz0
+        slow_straight = (np.abs(cmd0[:, 0]) >= 0.08 - 1e-5) & (np.abs(cmd0[:, 0]) <= 0.30 + 1e-5) & vy0 & wz0
+        slow_turn = vx0 & vy0 & (np.abs(cmd0[:, 2]) >= 0.18 - 1e-5) & (np.abs(cmd0[:, 2]) <= 0.65 + 1e-5)
+        slow_lat = vx0 & wz0 & (np.abs(cmd0[:, 1]) >= 0.15 - 1e-5) & (np.abs(cmd0[:, 1]) <= 0.28 + 1e-5)
+        mag = np.hypot(cmd0[:, 0], cmd0[:, 1]) + np.abs(cmd0[:, 2])
+        slow_mixed = (
+            (~standing)
+            & (~forward_fast)
+            & (~slow_straight)
+            & (~slow_turn)
+            & (~slow_lat)
+            & (mag >= 0.10 - 1e-5)
+            & (cmd0[:, 0] >= -0.6 - 1e-5)
+            & (cmd0[:, 0] <= 1.0 + 1e-5)
+            & (np.abs(cmd0[:, 1]) <= 0.4 + 1e-5)
+            & (np.abs(cmd0[:, 2]) <= 0.8 + 1e-5)
+        )
+        assert np.all(standing | forward_fast | slow_straight | slow_turn | slow_lat | slow_mixed)
+        assert int(slow_straight.sum()) >= 12
+        assert np.any(cmd0[slow_straight, 0] > 0.0)
+        assert np.any(cmd0[slow_straight, 0] < 0.0)
+        assert int(slow_turn.sum()) >= 12
+        assert np.any(cmd0[slow_turn, 2] > 0.0)
+        assert np.any(cmd0[slow_turn, 2] < 0.0)
+        assert int(slow_lat.sum()) >= 4
+        assert np.any(cmd0[slow_lat, 1] > 0.0)
+        assert np.any(cmd0[slow_lat, 1] < 0.0)
+        assert int(slow_mixed.sum()) >= 4
+
+        # Heading control must stay disabled for all low-speed modes across subsequent steps.
+        action = _zero_action(env, backend)
+        low_any = slow_straight | slow_turn | slow_lat | slow_mixed
+        for _ in range(3):
+            env.step(action)
+            cmd_now = _to_numpy(env.locomotion_state()["command"])
+            np.testing.assert_allclose(cmd_now[low_any], cmd0[low_any], atol=1e-6)
+    finally:
+        env.close()
+
+    # 2) Stand-exit pure turn (prob=1.0) must NEVER be overwritten by rel_low_speed_envs=1.0.
+    env_se = _make_g1_flat_env(
+        backend=backend,
+        num_envs=32,
+        seed=137,
+        resampling_time_range=(0.02, 0.02),
+        rel_standing_envs=0.1,
+        rel_heading_envs=1.0,
+        rel_forward_envs=0.2,
+        stand_exit_turn_in_place_prob=1.0,
+        turn_in_place_deadband=0.25,
+        rel_low_speed_envs=1.0,
+        low_speed_start_step=0,
+        low_speed_mode_probabilities=(1.0, 0.0, 0.0, 0.0),
+    )
+    try:
+        env_se.reset(seed=137)
+        env_se.set_command(np.zeros(3, dtype=np.float32))
+        env_se.step(_zero_action(env_se, backend))
+        after = _to_numpy(env_se.locomotion_state()["target_command"])
+        moving = np.linalg.norm(after, axis=1) > 1e-6
+        assert int(moving.sum()) >= 15
+        np.testing.assert_allclose(after[moving, :2], 0.0, atol=1e-6)
+        assert np.all(np.abs(after[moving, 2]) >= 0.25 - 1e-5)
+    finally:
+        env_se.close()
+
+    # 3) start_step gating: zero extra RNG draws before start_step=4, immediate activation at step 4.
+    ref_trace: list[np.ndarray] = []
+    env_ref = _make_g1_flat_env(
+        backend=backend,
+        num_envs=32,
+        seed=149,
+        resampling_time_range=(0.02, 0.02),
+        rel_standing_envs=0.0,
+        rel_heading_envs=0.3,
+        rel_forward_envs=0.0,
+        rel_low_speed_envs=0.0,
+    )
+    try:
+        env_ref.reset(seed=149)
+        ref_trace.append(_to_numpy(env_ref.locomotion_state()["command"]).copy())
+        act_ref = _zero_action(env_ref, backend)
+        for _ in range(3):
+            env_ref.step(act_ref)
+            ref_trace.append(_to_numpy(env_ref.locomotion_state()["command"]).copy())
+    finally:
+        env_ref.close()
+
+    env_gated = _make_g1_flat_env(
+        backend=backend,
+        num_envs=32,
+        seed=149,
+        resampling_time_range=(0.02, 0.02),
+        rel_standing_envs=0.0,
+        rel_heading_envs=0.3,
+        rel_forward_envs=0.0,
+        rel_low_speed_envs=1.0,
+        low_speed_start_step=4,
+        low_speed_mode_probabilities=(0.0, 1.0, 0.0, 0.0),
+        low_speed_turn_range=(0.20, 0.40),
+    )
+    try:
+        env_gated.reset(seed=149)
+        np.testing.assert_allclose(
+            _to_numpy(env_gated.locomotion_state()["command"]),
+            ref_trace[0],
+            atol=1e-6,
+        )
+        act_gated = _zero_action(env_gated, backend)
+        for step_idx in range(3):
+            env_gated.step(act_gated)
+            np.testing.assert_allclose(
+                _to_numpy(env_gated.locomotion_state()["command"]),
+                ref_trace[step_idx + 1],
+                atol=1e-6,
+            )
+        env_gated.step(act_gated)
+        cmd_active = _to_numpy(env_gated.locomotion_state()["command"])
+        np.testing.assert_allclose(cmd_active[:, :2], 0.0, atol=1e-6)
+        assert np.all(np.abs(cmd_active[:, 2]) >= 0.20 - 1e-5)
+        assert np.all(np.abs(cmd_active[:, 2]) <= 0.40 + 1e-5)
+    finally:
+        env_gated.close()
+
+
+def test_exact_low_speed_mode_and_stand_exit_detail_telemetry():
+    from gobot.rl.locomotion.ops.training_log import (
+        TrainingStatistics,
+        exact_low_speed_mode_statistics,
+    )
+    from gobot.rl.training.distributed import DistributedTraining
+
+    cmds = np.array(
+        [
+            [0.10, 0.0, 0.0],    # exact slow fwd
+            [-0.20, 0.0, 0.0],   # exact slow bwd
+            [0.0, -0.20, 0.0],   # exact slow lat
+            [0.15, 0.02, 0.0],   # non-exact cross axis -> excluded
+            [0.0, 0.0, 0.30],    # pure turn -> excluded from straight/lat
+            [0.40, 0.0, 0.0],    # > 0.30 -> excluded
+        ],
+        dtype=np.float32,
+    )
+    np.testing.assert_allclose(
+        exact_low_speed_mode_statistics(np, command=cmds),
+        np.array([1.0, 1.0, 1.0], dtype=np.float32),
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        exact_low_speed_mode_statistics(torch, command=torch.as_tensor(cmds)).numpy(),
+        np.array([1.0, 1.0, 1.0], dtype=np.float32),
+        atol=1e-6,
+    )
+    if not torch.cuda.is_available():
+        return
+    cfg = task_config(Experiment(robot="g1", stage="flat"))
+    cfg.command.resampling_time_range = (0.02, 0.02)
+    cfg.command.rel_standing_envs = 0.25
+    cfg.command.rel_forward_envs = 0.0
+    cfg.command.stand_exit_turn_in_place_prob = 0.3
+    cfg.command.rel_low_speed_envs = 0.8
+    cfg.command.low_speed_start_step = 0
+    cfg.command.low_speed_mode_probabilities = (0.4, 0.3, 0.2, 0.1)
+    cfg.domain_randomization.enabled = False
+    cfg.push_enabled = False
+    env = make_velocity_env(
+        cfg,
+        backend="mujoco-warp",
+        num_envs=64,
+        device="cuda:0",
+        seed=29,
+        collect_step_extras=False,
+        collect_training_stats=True,
+    )
+    try:
+        log = TrainingStatistics(64, env.num_actions, env._reward_term_names, cfg, "cuda:0")
+        actions = torch.zeros(64, env.num_actions, device="cuda:0")
+        for _ in range(15):
+            state = env.step(actions)
+            done = state.terminated | state.truncated
+            log.record(actions, state.reward, done, state.info["training_stats"])
+        summary = log.summarize(DistributedTraining("cuda:0"), env)["log"]
+        assert summary["Command/exact_slow_fwd_s"] > 0.0
+        assert summary["Command/exact_slow_bwd_s"] > 0.0
+        assert summary["Command/exact_slow_lat_s"] > 0.0
+        assert summary["Command/stand_exit_eligible"] > 0
+        assert (
+            summary["Command/stand_exit_turn_low"]
+            + summary["Command/stand_exit_turn_high"]
+            + summary["Command/stand_exit_slow_fwd"]
+            + summary["Command/stand_exit_slow_bwd"]
+            + summary["Command/stand_exit_slow_lat"]
+        ) > 0
     finally:
         env.close()
