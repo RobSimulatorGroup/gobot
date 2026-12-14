@@ -1785,6 +1785,10 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             and self._turn_in_place_anchor is not None
         ):
             anchor_index = self._reward_term_names.index("turn_in_place_anchor")
+            anchor_active = (
+                reward_cfg.turn_in_place_anchor_start_step <= 0
+                or self.common_step_counter > reward_cfg.turn_in_place_anchor_start_step
+            )
             if self._advance_task_time:
                 anchor_excess, anchor_stats = self._turn_in_place_anchor.step(
                     command,
@@ -1794,17 +1798,25 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                     saturation=reward_cfg.turn_in_place_anchor_saturation,
                     braking_time=reward_cfg.turn_in_place_anchor_braking_time,
                     min_command=reward_cfg.turn_in_place_anchor_min_command,
-                    collect_stats=bool(getattr(self, "collect_training_stats", False)),
+                    collect_stats=bool(getattr(self, "collect_training_stats", False)) and anchor_active,
                 )
             else:
                 anchor_excess = np.zeros((self.num_envs,), dtype=np.float32)
                 anchor_stats = None
-            self._set_reward_term(
-                terms,
-                "turn_in_place_anchor",
-                weights[anchor_index] * anchor_excess,
-            )
-            self._last_turn_anchor_sums = anchor_stats
+            if anchor_active:
+                self._set_reward_term(
+                    terms,
+                    "turn_in_place_anchor",
+                    weights[anchor_index] * anchor_excess,
+                )
+                self._last_turn_anchor_sums = anchor_stats
+            else:
+                self._set_reward_term(
+                    terms,
+                    "turn_in_place_anchor",
+                    np.zeros((self.num_envs,), dtype=np.float32),
+                )
+                self._last_turn_anchor_sums = None
         self._last_turn_in_place_sums = None
         if "track_turn_in_place" in self._reward_term_names:
             turn_index = self._reward_term_names.index("track_turn_in_place")

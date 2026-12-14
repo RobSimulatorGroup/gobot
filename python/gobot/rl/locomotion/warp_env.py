@@ -2588,6 +2588,10 @@ class WarpVelocityEnv:
             and self._turn_in_place_anchor is not None
         ):
             anchor_index = self._reward_term_names.index("turn_in_place_anchor")
+            anchor_active = (
+                reward_cfg.turn_in_place_anchor_start_step <= 0
+                or self.common_step_counter > reward_cfg.turn_in_place_anchor_start_step
+            )
             anchor_excess, anchor_stats = self._turn_in_place_anchor.step(
                 self._command,
                 self._arrays["xpos"][:, self._base_body_id, :2],
@@ -2596,10 +2600,14 @@ class WarpVelocityEnv:
                 saturation=reward_cfg.turn_in_place_anchor_saturation,
                 braking_time=reward_cfg.turn_in_place_anchor_braking_time,
                 min_command=reward_cfg.turn_in_place_anchor_min_command,
-                collect_stats=bool(getattr(self, "collect_training_stats", False)),
+                collect_stats=bool(getattr(self, "collect_training_stats", False)) and anchor_active,
             )
-            terms[:, anchor_index] = self._reward_weights[anchor_index] * anchor_excess
-            self._training_turn_anchor_sums = anchor_stats
+            if anchor_active:
+                terms[:, anchor_index] = self._reward_weights[anchor_index] * anchor_excess
+                self._training_turn_anchor_sums = anchor_stats
+            else:
+                terms[:, anchor_index] = 0.0
+                self._training_turn_anchor_sums = None
         self._training_turn_in_place_sums = None
         if "track_turn_in_place" in self._reward_term_names:
             turn_index = self._reward_term_names.index("track_turn_in_place")
