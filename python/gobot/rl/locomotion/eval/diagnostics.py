@@ -9,7 +9,7 @@ import math
 from pathlib import Path
 import subprocess
 import tempfile
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
@@ -1720,6 +1720,408 @@ def _git_is_dirty(repo_root: Path) -> bool | None:
         return None
 
 
+RESTORABLE_REWARD_KEYS: tuple[str, ...] = (
+    "track_linear_velocity",
+    "track_angular_velocity",
+    "lin_vel_std",
+    "ang_vel_std",
+    "yaw_vel_std",
+    "track_velocity_low_speed",
+    "low_speed_lin_vel_std",
+    "low_speed_ang_vel_std",
+    "low_speed_min_command",
+    "low_speed_max_command",
+    "low_speed_combine",
+    "stepping_gate_time",
+    "stepping_gate_min_command",
+    "stepping_gate_max_command",
+    "stepping_gate_debounce_s",
+    "stepping_gate_debounce_start_step",
+    "gait_contact_match",
+    "gait_stance_lift_penalty",
+    "gait_swing_contact_penalty",
+    "gait_swing_contact_grace",
+    "gait_contact_use_debounced",
+    "turn_in_place_anchor",
+    "turn_in_place_anchor_deadband",
+    "turn_in_place_anchor_saturation",
+    "turn_in_place_anchor_braking_time",
+    "turn_in_place_anchor_min_command",
+    "turn_in_place_anchor_start_step",
+    "track_turn_in_place",
+    "turn_in_place_lin_vel_std",
+    "turn_in_place_ang_vel_std",
+    "turn_in_place_min_command",
+    "turn_in_place_max_command",
+    "turn_in_place_combine",
+    "track_velocity_cycle_mean",
+    "cycle_mean_lin_vel_std",
+    "cycle_mean_ang_vel_std",
+    "cycle_mean_min_command",
+    "cycle_mean_max_command",
+    "cycle_mean_max_vx",
+    "cycle_mean_combine",
+    "cycle_mean_default_period_s",
+    "cycle_mean_min_steps",
+    "cycle_mean_max_steps",
+)
+
+TURN_ANCHOR_REWARD_KEYS: tuple[str, ...] = (
+    "turn_in_place_anchor",
+    "turn_in_place_anchor_deadband",
+    "turn_in_place_anchor_saturation",
+    "turn_in_place_anchor_braking_time",
+    "turn_in_place_anchor_min_command",
+    "turn_in_place_anchor_start_step",
+)
+
+
+def load_saved_checkpoint_reward_config(checkpoint_path: Path) -> tuple[dict[str, Any], int]:
+    """Load saved task reward fields and runner ``num_steps_per_env`` beside a checkpoint."""
+    cfg_json_path = Path(checkpoint_path).resolve().parent / "config.json"
+    if not cfg_json_path.exists():
+        return {}, 24
+    raw = json.loads(cfg_json_path.read_text(encoding="utf-8"))
+    saved_rewards = raw.get("task", {}).get("rewards", {})
+    if not isinstance(saved_rewards, dict):
+        saved_rewards = {}
+    runner_cfg = raw.get("ppo", {}).get("runner", {})
+    num_steps_per_env = int(runner_cfg.get("num_steps_per_env", 24)) if isinstance(runner_cfg, dict) else 24
+    return dict(saved_rewards), num_steps_per_env
+
+
+def checkpoint_training_step_counter(
+    payload: Mapping[str, Any],
+    *,
+    num_steps_per_env: int = 24,
+) -> int | None:
+    """Return the exact ``common_step_counter`` recorded when a checkpoint was saved."""
+    infos = payload.get("infos")
+    if isinstance(infos, Mapping):
+        rank_states = infos.get("rank_states")
+        if isinstance(rank_states, (list, tuple)) and rank_states:
+            rank0 = rank_states[0]
+            if isinstance(rank0, Mapping):
+                env_state = rank0.get("env_state")
+                if isinstance(env_state, Mapping) and "common_step_counter" in env_state:
+                    return int(env_state["common_step_counter"])
+    ckpt_iter = payload.get("iter")
+    if ckpt_iter is not None:
+        return (int(ckpt_iter) + 1) * int(num_steps_per_env)
+    return None
+
+
+def restore_reward_config(cfg: Any, saved_rewards: Mapping[str, Any]) -> dict[str, Any]:
+    """Restore saved reward fields onto ``cfg.rewards``, validate, and return anchor snapshot."""
+    for key in RESTORABLE_REWARD_KEYS:
+        if key in saved_rewards:
+            setattr(cfg.rewards, key, saved_rewards[key])
+    cfg.rewards.__post_init__()
+    snapshot = {
+        "turn_in_place_anchor": float(cfg.rewards.turn_in_place_anchor),
+        "turn_in_place_anchor_deadband": float(cfg.rewards.turn_in_place_anchor_deadband),
+        "turn_in_place_anchor_saturation": float(cfg.rewards.turn_in_place_anchor_saturation),
+        "turn_in_place_anchor_braking_time": float(cfg.rewards.turn_in_place_anchor_braking_time),
+        "turn_in_place_anchor_min_command": float(cfg.rewards.turn_in_place_anchor_min_command),
+        "turn_in_place_anchor_start_step": int(cfg.rewards.turn_in_place_anchor_start_step),
+    }
+    for key in TURN_ANCHOR_REWARD_KEYS:
+        if key in saved_rewards:
+            expected = int(saved_rewards[key]) if key.endswith("_start_step") else float(saved_rewards[key])
+            actual = snapshot[key]
+            if isinstance(expected, int):
+                if actual != expected:
+                    raise RuntimeError(f"Restored reward field {key} mismatch: {actual} != {expected}")
+            elif not math.isclose(actual, expected, rel_tol=0.0, abs_tol=1e-9):
+                raise RuntimeError(f"Restored reward field {key} mismatch: {actual} != {expected}")
+    return snapshot
+
+
+class TurnAnchorFrameVerifier:
+    """Frame-by-frame verifier for ``turn_in_place_anchor`` reward activation and parity."""
+
+    def __init__(
+        self,
+        reward_cfg: Any,
+        *,
+        checkpoint_iteration: int | None = None,
+        checkpoint_natural_steps: int | None = None,
+        eval_step_counter_start: int | None = None,
+    ) -> None:
+        self.weight = float(reward_cfg.turn_in_place_anchor)
+        self.deadband = float(reward_cfg.turn_in_place_anchor_deadband)
+        self.saturation = float(reward_cfg.turn_in_place_anchor_saturation)
+        self.braking_time = float(reward_cfg.turn_in_place_anchor_braking_time)
+        self.min_command = float(reward_cfg.turn_in_place_anchor_min_command)
+        self.start_step = int(reward_cfg.turn_in_place_anchor_start_step)
+        self.checkpoint_iteration = checkpoint_iteration
+        self.checkpoint_natural_steps = checkpoint_natural_steps
+        self.eval_step_counter_start = eval_step_counter_start
+        self.anchor_enabled = self.weight != 0.0
+        self.checkpoint_trained_with_anchor = bool(
+            self.anchor_enabled
+            and (
+                self.start_step <= 0
+                or (
+                    checkpoint_natural_steps is not None
+                    and int(checkpoint_natural_steps) > self.start_step
+                )
+            )
+        )
+        self.eval_step_counter_forced = bool(
+            eval_step_counter_start is not None
+            and checkpoint_natural_steps is not None
+            and int(eval_step_counter_start) != int(checkpoint_natural_steps)
+        )
+        self.anchor_active_at_eval = bool(
+            self.anchor_enabled
+            and (
+                self.start_step <= 0
+                or (
+                    eval_step_counter_start is not None
+                    and int(eval_step_counter_start) + 1 > self.start_step
+                )
+            )
+        )
+        self.anchor_forced_before_start_step = bool(
+            self.anchor_active_at_eval and not self.checkpoint_trained_with_anchor
+        )
+        self._shadow = None
+        self._anchor_idx: int | None = None
+        self._expected_step_counter: int | None = None
+        self._scenario_name: str | None = None
+        self._cur: dict[str, Any] | None = None
+        self.by_scenario: dict[str, dict[str, Any]] = {}
+
+    def begin_scenario(self, env: Any, scenario_name: str) -> None:
+        from ..terms import TurnInPlaceAnchorTracker
+
+        inner_env = getattr(env, "env", env)
+        if self.eval_step_counter_start is not None:
+            env.set_training_progress(int(self.eval_step_counter_start))
+            actual_counter = int(inner_env.common_step_counter)
+            if actual_counter != int(self.eval_step_counter_start):
+                raise RuntimeError(
+                    f"set_training_progress failed to update inner common_step_counter: "
+                    f"{actual_counter} != {int(self.eval_step_counter_start)}"
+                )
+        self._expected_step_counter = int(inner_env.common_step_counter)
+
+        if self.anchor_enabled:
+            if "turn_in_place_anchor" not in inner_env._reward_term_names:
+                raise RuntimeError("turn_in_place_anchor enabled in config but missing from env._reward_term_names")
+            if getattr(inner_env, "_turn_in_place_anchor", None) is None:
+                raise RuntimeError("turn_in_place_anchor enabled in config but env._turn_in_place_anchor is None")
+            self._anchor_idx = inner_env._reward_term_names.index("turn_in_place_anchor")
+        else:
+            self._anchor_idx = None
+
+        self._shadow = TurnInPlaceAnchorTracker(int(env.num_envs), backend="numpy")
+        self._scenario_name = str(scenario_name)
+        self._cur = {
+            "step_counter_start": int(self._expected_step_counter),
+            "step_counter_end": int(self._expected_step_counter),
+            "total_frames": 0,
+            "active_step_frames": 0,
+            "inactive_step_frames": 0,
+            "anchored_exceed_deadband_frames": 0,
+            "anchored_exceed_deadband_negative_frames": 0,
+            "non_turn_frames": 0,
+            "non_turn_zero_frames": 0,
+            "inside_deadband_frames": 0,
+            "inside_deadband_zero_frames": 0,
+            "max_abs_parity_err": 0.0,
+            "anchor_reward_sum": 0.0,
+            "anchored_dist_sum": 0.0,
+            "anchored_excess_sum": 0.0,
+            "anchored_sat_frames": 0,
+            "anchored_frames": 0,
+        }
+
+    def verify_step(self, env: Any, state: Any) -> dict[str, np.ndarray]:
+        if self._shadow is None or self._cur is None or self._expected_step_counter is None:
+            raise RuntimeError("TurnAnchorFrameVerifier.verify_step called before begin_scenario")
+        inner_env = getattr(env, "env", env)
+        self._expected_step_counter += 1
+        actual_counter = int(inner_env.common_step_counter)
+        if actual_counter != self._expected_step_counter:
+            raise RuntimeError(
+                f"Unexpected inner common_step_counter during {self._scenario_name}: "
+                f"{actual_counter} != {self._expected_step_counter}"
+            )
+        self._cur["step_counter_end"] = actual_counter
+
+        trans = state.info["transition_state"]
+        pos_xy = array(trans["base_position"]).astype(np.float32)[:, :2]
+        cmd = array(trans["command"]).astype(np.float32)
+
+        was_fresh = self._shadow.fresh.copy()
+        shadow_excess, _ = self._shadow.step(
+            cmd,
+            pos_xy,
+            step_dt=float(env.step_dt),
+            deadband=self.deadband,
+            saturation=self.saturation,
+            braking_time=self.braking_time,
+            min_command=self.min_command,
+            collect_stats=False,
+        )
+        brake_limit = self.braking_time - 1.0e-6
+        braking = (~self._shadow.from_stand) & (self._shadow.turn_time < brake_limit)
+        follow = (~self._shadow.was_turning) | was_fresh | braking
+        anchored = self._shadow.was_turning & (~follow)
+        distance = np.linalg.norm(pos_xy - self._shadow.anchor_xy, axis=1).astype(np.float32)
+
+        if self._anchor_idx is not None:
+            rterms = array(state.info["training_stats"]["reward_terms"]).astype(np.float32)
+            actual_rew = rterms[:, self._anchor_idx]
+        else:
+            actual_rew = np.zeros((int(env.num_envs),), dtype=np.float32)
+
+        step_active = bool(
+            self.anchor_enabled and (self.start_step <= 0 or actual_counter > self.start_step)
+        )
+        expected_rew = (
+            (np.float32(self.weight) * shadow_excess)
+            if step_active
+            else np.zeros_like(shadow_excess)
+        )
+        parity_err = float(np.max(np.abs(actual_rew - expected_rew))) if actual_rew.size else 0.0
+        if parity_err > self._cur["max_abs_parity_err"]:
+            self._cur["max_abs_parity_err"] = parity_err
+        if parity_err > 1.0e-5:
+            raise AssertionError(
+                f"turn_in_place_anchor frame parity mismatch in {self._scenario_name} "
+                f"at step {actual_counter}: max_abs_err={parity_err:.3e}"
+            )
+
+        n_envs = int(actual_rew.shape[0])
+        self._cur["total_frames"] += n_envs
+        if step_active:
+            self._cur["active_step_frames"] += n_envs
+            exceed_mask = anchored & (distance > self.deadband + 1.0e-6)
+            non_turn_mask = ~anchored
+            deadband_mask = anchored & (distance <= self.deadband)
+
+            if self.weight < 0.0:
+                if np.any(exceed_mask) and not bool(np.all(actual_rew[exceed_mask] < 0.0)):
+                    raise AssertionError(
+                        f"Expected strictly negative turn_in_place_anchor reward on anchored pure-turn "
+                        f"frames exceeding deadband in {self._scenario_name} at step {actual_counter}"
+                    )
+                self._cur["anchored_exceed_deadband_frames"] += int(exceed_mask.sum())
+                self._cur["anchored_exceed_deadband_negative_frames"] += int(
+                    (actual_rew[exceed_mask] < 0.0).sum()
+                )
+            if np.any(non_turn_mask) and not bool(np.all(np.abs(actual_rew[non_turn_mask]) <= 1.0e-6)):
+                raise AssertionError(
+                    f"Expected zero turn_in_place_anchor reward on non-pure-turn/unanchored frames "
+                    f"in {self._scenario_name} at step {actual_counter}"
+                )
+            if np.any(deadband_mask) and not bool(np.all(np.abs(actual_rew[deadband_mask]) <= 1.0e-6)):
+                raise AssertionError(
+                    f"Expected zero turn_in_place_anchor reward inside deadband "
+                    f"in {self._scenario_name} at step {actual_counter}"
+                )
+            self._cur["non_turn_frames"] += int(non_turn_mask.sum())
+            self._cur["non_turn_zero_frames"] += int((np.abs(actual_rew[non_turn_mask]) <= 1.0e-6).sum())
+            self._cur["inside_deadband_frames"] += int(deadband_mask.sum())
+            self._cur["inside_deadband_zero_frames"] += int(
+                (np.abs(actual_rew[deadband_mask]) <= 1.0e-6).sum()
+            )
+        else:
+            self._cur["inactive_step_frames"] += n_envs
+            if not bool(np.all(np.abs(actual_rew) <= 1.0e-6)):
+                raise AssertionError(
+                    f"Expected zero turn_in_place_anchor reward when inactive "
+                    f"in {self._scenario_name} at step {actual_counter}"
+                )
+            self._cur["non_turn_frames"] += int((~anchored).sum())
+            self._cur["non_turn_zero_frames"] += int((np.abs(actual_rew[~anchored]) <= 1.0e-6).sum())
+            inside_db = anchored & (distance <= self.deadband)
+            self._cur["inside_deadband_frames"] += int(inside_db.sum())
+            self._cur["inside_deadband_zero_frames"] += int((np.abs(actual_rew[inside_db]) <= 1.0e-6).sum())
+
+        self._cur["anchor_reward_sum"] += float(actual_rew.sum())
+        if np.any(anchored):
+            self._cur["anchored_frames"] += int(anchored.sum())
+            self._cur["anchored_dist_sum"] += float(distance[anchored].sum())
+            self._cur["anchored_excess_sum"] += float(shadow_excess[anchored].sum())
+            self._cur["anchored_sat_frames"] += int(
+                (distance[anchored] >= self.deadband + self.saturation - 1.0e-6).sum()
+            )
+
+        done = array(state.terminated).astype(bool) | array(state.truncated).astype(bool)
+        done_ids = np.flatnonzero(done)
+        if done_ids.size > 0:
+            self._shadow.reset(done_ids)
+
+        return {
+            "actual_reward": actual_rew,
+            "expected_reward": expected_rew,
+            "anchored": anchored,
+            "distance": distance,
+            "excess": shadow_excess,
+        }
+
+    def end_scenario(self) -> dict[str, Any]:
+        if self._scenario_name is None or self._cur is None:
+            raise RuntimeError("TurnAnchorFrameVerifier.end_scenario called without begin_scenario")
+        out = dict(self._cur)
+        anch = out["anchored_frames"]
+        out["anchored_dist_mean_m"] = out["anchored_dist_sum"] / anch if anch else None
+        out["anchored_excess_mean_m"] = out["anchored_excess_sum"] / anch if anch else None
+        out["anchored_sat_fraction"] = out["anchored_sat_frames"] / anch if anch else None
+        out["mean_anchor_reward_all_frames"] = (
+            out["anchor_reward_sum"] / out["total_frames"] if out["total_frames"] else None
+        )
+        self.by_scenario[self._scenario_name] = out
+        self._scenario_name = None
+        self._cur = None
+        return out
+
+    def summary(self) -> dict[str, Any]:
+        total_frames = sum(s["total_frames"] for s in self.by_scenario.values())
+        active_frames = sum(s["active_step_frames"] for s in self.by_scenario.values())
+        inactive_frames = sum(s["inactive_step_frames"] for s in self.by_scenario.values())
+        exceed_frames = sum(s["anchored_exceed_deadband_frames"] for s in self.by_scenario.values())
+        exceed_neg = sum(s["anchored_exceed_deadband_negative_frames"] for s in self.by_scenario.values())
+        non_turn = sum(s["non_turn_frames"] for s in self.by_scenario.values())
+        non_turn_zero = sum(s["non_turn_zero_frames"] for s in self.by_scenario.values())
+        inside_db = sum(s["inside_deadband_frames"] for s in self.by_scenario.values())
+        inside_db_zero = sum(s["inside_deadband_zero_frames"] for s in self.by_scenario.values())
+        max_err = max((s["max_abs_parity_err"] for s in self.by_scenario.values()), default=0.0)
+        return {
+            "restored_anchor_cfg": {
+                "turn_in_place_anchor": self.weight,
+                "turn_in_place_anchor_deadband": self.deadband,
+                "turn_in_place_anchor_saturation": self.saturation,
+                "turn_in_place_anchor_braking_time": self.braking_time,
+                "turn_in_place_anchor_min_command": self.min_command,
+                "turn_in_place_anchor_start_step": self.start_step,
+            },
+            "checkpoint_iteration": self.checkpoint_iteration,
+            "checkpoint_natural_steps": self.checkpoint_natural_steps,
+            "eval_step_counter_start": self.eval_step_counter_start,
+            "eval_step_counter_forced": self.eval_step_counter_forced,
+            "anchor_enabled_in_config": self.anchor_enabled,
+            "checkpoint_trained_with_anchor": self.checkpoint_trained_with_anchor,
+            "anchor_active_at_eval": self.anchor_active_at_eval,
+            "anchor_forced_before_start_step": self.anchor_forced_before_start_step,
+            "total_frames": total_frames,
+            "active_step_frames": active_frames,
+            "inactive_step_frames": inactive_frames,
+            "anchored_exceed_deadband_frames": exceed_frames,
+            "anchored_exceed_deadband_negative_frames": exceed_neg,
+            "non_turn_frames": non_turn,
+            "non_turn_zero_frames": non_turn_zero,
+            "inside_deadband_frames": inside_db,
+            "inside_deadband_zero_frames": inside_db_zero,
+            "max_abs_parity_err": max_err,
+            "by_scenario": dict(self.by_scenario),
+        }
+
+
 def _build_env_cfg_for_manifest(
     manifest: Any,
     *,
@@ -1766,20 +2168,41 @@ def run_diagnostic_scenario(
     spec: DiagnosticScenarioSpec,
     *,
     seed: int = 71,
+    training_step_counter: int | None = None,
+    anchor_verifier: TurnAnchorFrameVerifier | None = None,
 ) -> dict[str, Any]:
     """Execute one diagnostic scenario through ``assessment.rollout`` and collect per-episode metrics."""
     observer = make_diagnostic_observer(spec, env.num_envs, env.step_dt)
 
     # Capture initial spawn state cleanly by wrapping reset once or reading on first step.
     original_reset = env.reset
+    original_step = env.step
 
     def _reset_and_bind(*args, **kwargs):
         result = original_reset(*args, **kwargs)
+        if anchor_verifier is not None:
+            anchor_verifier.begin_scenario(env, spec.name)
+        elif training_step_counter is not None:
+            env.set_training_progress(int(training_step_counter))
+            inner_env = getattr(env, "env", env)
+            if int(inner_env.common_step_counter) != int(training_step_counter):
+                raise RuntimeError(
+                    f"set_training_progress failed to update inner common_step_counter: "
+                    f"{inner_env.common_step_counter} != {int(training_step_counter)}"
+                )
         if hasattr(observer, "bind_initial_state"):
             observer.bind_initial_state(env.locomotion_state())
         return result
 
+    def _step_and_verify(*args, **kwargs):
+        state = original_step(*args, **kwargs)
+        if anchor_verifier is not None:
+            anchor_verifier.verify_step(env, state)
+        return state
+
     env.reset = _reset_and_bind
+    if anchor_verifier is not None:
+        env.step = _step_and_verify
     try:
         seq = [(float(t), tuple(float(x) for x in cmd)) for t, cmd in spec.sequence] if spec.sequence else None
         base = rollout(
@@ -1795,6 +2218,9 @@ def run_diagnostic_scenario(
         )
     finally:
         env.reset = original_reset
+        env.step = original_step
+    if anchor_verifier is not None:
+        anchor_verifier.end_scenario()
 
     diag = observer.finalize()
     return {
@@ -1834,6 +2260,9 @@ def evaluate_diagnostics(
     robot: str | None = None,
     allow_model_change: bool = False,
     start_foot: str | None = None,
+    restore_saved_rewards: bool = False,
+    training_step_counter: int | None = None,
+    verify_turn_anchor: bool = False,
 ) -> dict[str, Any]:
     """Run the structured diagnostic suite for an ONNX policy or PPO checkpoint."""
     import torch
@@ -1870,6 +2299,32 @@ def evaluate_diagnostics(
         experiment_info=experiment_info,
         start_foot=start_foot,
     )
+    checkpoint_natural_steps: int | None = None
+    eval_step_counter: int | None = (
+        int(training_step_counter) if training_step_counter is not None else None
+    )
+    anchor_verifier: TurnAnchorFrameVerifier | None = None
+    if restore_saved_rewards or verify_turn_anchor:
+        saved_rewards, num_steps_per_env = (
+            load_saved_checkpoint_reward_config(policy_path)
+            if policy_format == "checkpoint"
+            else ({}, 24)
+        )
+        restore_reward_config(cfg, saved_rewards)
+        if policy_format == "checkpoint":
+            checkpoint_natural_steps = checkpoint_training_step_counter(
+                payload, num_steps_per_env=num_steps_per_env
+            )
+        if eval_step_counter is None and checkpoint_natural_steps is not None:
+            eval_step_counter = checkpoint_natural_steps
+    if verify_turn_anchor:
+        cfg.capture_transitions = True
+        anchor_verifier = TurnAnchorFrameVerifier(
+            cfg.rewards,
+            checkpoint_iteration=checkpoint_iter,
+            checkpoint_natural_steps=checkpoint_natural_steps,
+            eval_step_counter_start=eval_step_counter,
+        )
     max_steps = max(spec.steps for spec in scenarios)
     seconds = max_steps * float(manifest.physics_dt) * int(manifest.decimation)
     eval_root = Path(cfg.project_path) / "assets" / "evaluation"
@@ -1892,6 +2347,7 @@ def evaluate_diagnostics(
             device=device,
             seed=seed,
             collect_step_extras=False,
+            collect_training_stats=bool(verify_turn_anchor),
         )
         try:
             validate_policy(manifest, env, cfg, allow_model_change=allow_model_change)
@@ -1903,7 +2359,16 @@ def evaluate_diagnostics(
             results: list[dict[str, Any]] = []
             for spec in scenarios:
                 cfg.spawn_offset_xy = (0.0, 0.0)
-                results.append(run_diagnostic_scenario(env, policy, spec, seed=seed))
+                results.append(
+                    run_diagnostic_scenario(
+                        env,
+                        policy,
+                        spec,
+                        seed=seed,
+                        training_step_counter=eval_step_counter,
+                        anchor_verifier=anchor_verifier,
+                    )
+                )
 
             repo_root = Path(__file__).resolve().parents[5]
             report = {
@@ -1931,6 +2396,8 @@ def evaluate_diagnostics(
                 ),
                 "scenarios": results,
             }
+            if anchor_verifier is not None:
+                report["turn_anchor_audit"] = anchor_verifier.summary()
             if output is not None:
                 output_path = Path(output)
                 output_path.parent.mkdir(parents=True, exist_ok=True)

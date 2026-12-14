@@ -156,6 +156,12 @@ def test_turn_anchor_config_validation_and_signature_compatibility():
         VelocityRewardCfg(turn_in_place_anchor_braking_time=-0.1)
     with pytest.raises(ValueError, match="min_command"):
         VelocityRewardCfg(turn_in_place_anchor_min_command=-0.01)
+    with pytest.raises(ValueError, match="turn_in_place_anchor_start_step"):
+        VelocityRewardCfg(turn_in_place_anchor_start_step=-1)
+    with pytest.raises(ValueError, match="turn_in_place_anchor_start_step"):
+        VelocityRewardCfg(turn_in_place_anchor_start_step=True)
+    with pytest.raises(ValueError, match="turn_in_place_anchor_start_step"):
+        VelocityRewardCfg(turn_in_place_anchor_start_step=1.5)
 
     exp = Experiment(robot="g1", recipe="baseline", stage="flat", seed=42, num_envs=4, iterations=10)
     cfg_default = task_config(exp)
@@ -166,18 +172,31 @@ def test_turn_anchor_config_validation_and_signature_compatibility():
         "turn_in_place_anchor_saturation",
         "turn_in_place_anchor_braking_time",
         "turn_in_place_anchor_min_command",
+        "turn_in_place_anchor_start_step",
     ):
         assert key not in ident_default["rewards"]
 
     cfg_enabled = task_config(exp)
     cfg_enabled.rewards = replace(cfg_enabled.rewards, turn_in_place_anchor=-20.0)
+    cfg_start_step = task_config(exp)
+    cfg_start_step.rewards = replace(
+        cfg_start_step.rewards,
+        turn_in_place_anchor=-1.0,
+        turn_in_place_anchor_saturation=0.80,
+        turn_in_place_anchor_start_step=240000,
+    )
     sig_default = _training_signature_hash(
         _build_training_signature_data(exp, cfg_default, {"algorithm": {}}, backend="warp", use_amp=False)
     )
     sig_enabled = _training_signature_hash(
         _build_training_signature_data(exp, cfg_enabled, {"algorithm": {}}, backend="warp", use_amp=False)
     )
+    sig_start_step = _training_signature_hash(
+        _build_training_signature_data(exp, cfg_start_step, {"algorithm": {}}, backend="warp", use_amp=False)
+    )
     assert sig_default != sig_enabled
+    assert sig_default != sig_start_step
+    assert sig_enabled != sig_start_step
 
 
 def _make_g1_flat_cfg(*, anchor_weight: float):
@@ -329,3 +348,379 @@ def test_turn_anchor_warp_env_parity_and_partial_reset():
         assert summary["log"]["TurnAnchor/mean_excess_m"] is not None
     finally:
         env.close()
+
+
+def _make_g1_boundary_cfg(*, num_envs: int = 3, start_step: int = 240000):
+    exp = Experiment(robot="g1", recipe="baseline", stage="flat", seed=7, num_envs=num_envs, iterations=10)
+    cfg = task_config(exp)
+    cfg.domain_randomization.enabled = False
+    cfg.push_enabled = False
+    cfg.observations.actor_noise = False
+    cfg.capture_transitions = True
+    cfg.command.source = "external"
+    cfg.command.heading_command = False
+    cfg.rewards.turn_in_place_anchor = -1.0
+    cfg.rewards.turn_in_place_anchor_deadband = 0.02
+    cfg.rewards.turn_in_place_anchor_saturation = 0.80
+    cfg.rewards.turn_in_place_anchor_braking_time = 0.80
+    cfg.rewards.turn_in_place_anchor_min_command = 0.04
+    cfg.rewards.turn_in_place_anchor_start_step = int(start_step)
+    return cfg
+
+
+def _run_live_start_step_boundary_check(env, *, backend: str):
+    """Verify live penalty is 0 at step 240000 and strictly negative at 240001 with continuous anchor_xy."""
+    is_torch = backend == "warp"
+    dev = "cuda:0" if is_torch else None
+    start_step = int(env.cfg_obj.rewards.turn_in_place_anchor_start_step)
+    deadband = float(env.cfg_obj.rewards.turn_in_place_anchor_deadband)
+    saturation = float(env.cfg_obj.rewards.turn_in_place_anchor_saturation)
+    weight = float(env.cfg_obj.rewards.turn_in_place_anchor)
+    anchor_idx = env._reward_term_names.index("turn_in_place_anchor")
+
+    def _to_np(x):
+        if isinstance(x, torch.Tensor):
+            return x.detach().cpu().numpy()
+        return np.asarray(x)
+
+    def _cmd(rows):
+        arr = np.asarray(rows, dtype=np.float32)
+        return torch.as_tensor(arr, device=dev) if is_torch else arr
+
+    def _act(rows):
+        arr = np.asarray(rows, dtype=np.float32)
+        return torch.as_tensor(arr, device=dev) if is_torch else arr
+
+    env.reset(seed=7)
+    env.set_training_progress(start_step - 40)
+
+    # Find ankle pitch joints to gently lean env 0 forward without falling so it drifts > deadband.
+    joint_names = list(env.cfg_obj.joint_names)
+    lean_action = np.zeros((3, env.num_actions), dtype=np.float32)
+    for jname in ("left_ankle_pitch_joint", "right_ankle_pitch_joint"):
+        if jname in joint_names:
+            lean_action[0, joint_names.index(jname)] = 0.35
+    for jname in ("left_hip_pitch_joint", "right_hip_pitch_joint"):
+        if jname in joint_names:
+            lean_action[0, joint_names.index(jname)] = -0.25
+
+    # Step 1: env 0 & env 2 stand, env 1 walks forward
+    env.set_command(_cmd([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.0, 0.0]]))
+    state = env.step(_act(np.zeros((3, env.num_actions), dtype=np.float32)))
+    anchor_locked_0 = _to_np(env._turn_in_place_anchor.anchor_xy[0]).copy()
+
+    # Enter stand-exit pure turn on env 0 while env 1 walks and env 2 keeps standing.
+    # Step until env 0 drifts strictly beyond deadband (0.02 m) before reaching start_step.
+    dist0 = 0.0
+    for _ in range(30):
+        env.set_command(_cmd([[0.0, 0.0, 0.3], [0.5, 0.0, 0.0], [0.0, 0.0, 0.0]]))
+        state = env.step(_act(lean_action))
+        done = _to_np(state.terminated).astype(bool) | _to_np(state.truncated).astype(bool)
+        assert not bool(done[0]), "env 0 terminated before reaching deadband threshold"
+        rterms = _to_np(state.info["training_stats"]["reward_terms"])
+        assert float(rterms[0, anchor_idx]) == pytest.approx(0.0, abs=1.0e-6)
+        assert "turn_anchor_sums" not in state.info["training_stats"]
+        np.testing.assert_allclose(
+            _to_np(env._turn_in_place_anchor.anchor_xy[0]), anchor_locked_0, atol=1.0e-6
+        )
+        pos0 = _to_np(state.info["transition_state"]["base_position"])[0, :2]
+        dist0 = float(np.linalg.norm(pos0 - anchor_locked_0))
+        if dist0 > deadband + 0.015:
+            break
+    assert dist0 > deadband + 0.015, f"env 0 failed to exceed deadband before boundary: dist0={dist0}"
+    assert int(env.common_step_counter) < start_step
+
+    # Anchor env 2 right at start_step - 1 so at step start_step + 1 its displacement stays inside deadband.
+    env.set_training_progress(start_step - 1)
+    zero_act = np.zeros((3, env.num_actions), dtype=np.float32)
+
+    # Boundary step A: common_step_counter becomes EXACTLY start_step (240000) -> penalty MUST be 0.0.
+    env.set_command(_cmd([[0.0, 0.0, 0.3], [0.5, 0.0, 0.0], [0.0, 0.0, 0.0]]))
+    state_240000 = env.step(_act(zero_act))
+    assert int(env.common_step_counter) == start_step
+    done_240000 = _to_np(state_240000.terminated).astype(bool) | _to_np(state_240000.truncated).astype(bool)
+    assert not bool(done_240000[0])
+    pos_240000 = _to_np(state_240000.info["transition_state"]["base_position"])[:, :2]
+    dist0_240000 = float(np.linalg.norm(pos_240000[0] - anchor_locked_0))
+    assert dist0_240000 > deadband + 0.01
+    np.testing.assert_allclose(
+        _to_np(env._turn_in_place_anchor.anchor_xy[0]), anchor_locked_0, atol=1.0e-6
+    )
+    rterms_240000 = _to_np(state_240000.info["training_stats"]["reward_terms"])
+    np.testing.assert_allclose(rterms_240000[:, anchor_idx], [0.0, 0.0, 0.0], atol=1.0e-6)
+    assert "turn_anchor_sums" not in state_240000.info["training_stats"]
+
+    # Boundary step B: common_step_counter becomes start_step + 1 (240001) ->
+    # env 0 (already anchored, dist > deadband) MUST have strictly negative penalty & continuous anchor_xy;
+    # env 1 (non-pure-turn) MUST be 0.0; env 2 (just entered stand-exit turn, dist <= deadband) MUST be 0.0.
+    anchor_locked_2 = _to_np(env._turn_in_place_anchor.anchor_xy[2]).copy()
+    env.set_command(_cmd([[0.0, 0.0, 0.3], [0.5, 0.0, 0.0], [0.0, 0.0, 0.3]]))
+    state_240001 = env.step(_act(zero_act))
+    assert int(env.common_step_counter) == start_step + 1
+    done_240001 = _to_np(state_240001.terminated).astype(bool) | _to_np(state_240001.truncated).astype(bool)
+    assert not bool(done_240001[0]) and not bool(done_240001[2])
+
+    # anchor_xy continuity across 240000 -> 240001 (must NOT re-lock!)
+    np.testing.assert_allclose(
+        _to_np(env._turn_in_place_anchor.anchor_xy[0]), anchor_locked_0, atol=1.0e-6
+    )
+    np.testing.assert_allclose(
+        _to_np(env._turn_in_place_anchor.anchor_xy[2]), anchor_locked_2, atol=1.0e-6
+    )
+
+    pos_240001 = _to_np(state_240001.info["transition_state"]["base_position"])[:, :2]
+    dist0_240001 = float(np.linalg.norm(pos_240001[0] - anchor_locked_0))
+    dist2_240001 = float(np.linalg.norm(pos_240001[2] - anchor_locked_2))
+    assert dist0_240001 > deadband + 0.01
+    assert dist2_240001 <= deadband
+
+    expected_excess_0 = min(max(dist0_240001 - deadband, 0.0), saturation)
+    expected_pen_0 = weight * expected_excess_0
+    assert expected_pen_0 < 0.0
+
+    rterms_240001 = _to_np(state_240001.info["training_stats"]["reward_terms"])
+    assert float(rterms_240001[0, anchor_idx]) < 0.0
+    assert float(rterms_240001[0, anchor_idx]) == pytest.approx(expected_pen_0, abs=1.0e-5)
+    assert float(rterms_240001[1, anchor_idx]) == pytest.approx(0.0, abs=1.0e-6)
+    assert float(rterms_240001[2, anchor_idx]) == pytest.approx(0.0, abs=1.0e-6)
+    assert "turn_anchor_sums" in state_240001.info["training_stats"]
+    ta = _to_np(state_240001.info["training_stats"]["turn_anchor_sums"])
+    assert float(ta[0]) == pytest.approx(2.0)  # env 0 and env 2 turning
+    assert float(ta[1]) == pytest.approx(2.0)  # both anchored from stand
+    assert float(ta[3]) == pytest.approx(expected_excess_0, abs=1.0e-5)
+
+
+def test_turn_anchor_start_step_boundary_cpu():
+    from gobot.rl.locomotion.cpu_env import CpuVelocityEnv
+
+    cfg = _make_g1_boundary_cfg(num_envs=3, start_step=240000)
+    env = CpuVelocityEnv(
+        cfg,
+        num_envs=3,
+        seed=7,
+        collect_step_extras=True,
+        collect_training_stats=True,
+    )
+    try:
+        _run_live_start_step_boundary_check(env, backend="cpu")
+    finally:
+        env.close()
+
+
+def test_turn_anchor_start_step_boundary_warp():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for Warp turn anchor boundary test")
+    from gobot.rl.locomotion.warp_env import WarpVelocityEnv
+
+    cfg = _make_g1_boundary_cfg(num_envs=3, start_step=240000)
+    env = WarpVelocityEnv(
+        cfg,
+        num_envs=3,
+        seed=7,
+        device="cuda:0",
+        collect_training_stats=True,
+    )
+    try:
+        _run_live_start_step_boundary_check(env, backend="warp")
+    finally:
+        env.close()
+
+
+def test_turn_anchor_eval_restore_and_frame_verifier_cpu():
+    from gobot.rl.locomotion.cpu_env import CpuVelocityEnv
+    from gobot.rl.locomotion.eval.diagnostics import (
+        TurnAnchorFrameVerifier,
+        restore_reward_config,
+    )
+
+    cfg = _make_g1_boundary_cfg(num_envs=2, start_step=240000)
+    # Start from zeroed anchor rewards and verify restore_reward_config restores all 6 fields.
+    cfg_restore = _make_g1_boundary_cfg(num_envs=2, start_step=0)
+    cfg_restore.rewards.turn_in_place_anchor = 0.0
+    cfg_restore.rewards.turn_in_place_anchor_saturation = 0.30
+    saved = {
+        "turn_in_place_anchor": -1.0,
+        "turn_in_place_anchor_deadband": 0.02,
+        "turn_in_place_anchor_saturation": 0.80,
+        "turn_in_place_anchor_braking_time": 0.80,
+        "turn_in_place_anchor_min_command": 0.04,
+        "turn_in_place_anchor_start_step": 240000,
+    }
+    snap = restore_reward_config(cfg_restore, saved)
+    assert snap == saved
+
+    # Verify early-checkpoint forced flag when checkpoint_natural_steps <= start_step and eval forces active.
+    verifier_forced = TurnAnchorFrameVerifier(
+        cfg_restore.rewards,
+        checkpoint_iteration=5000,
+        checkpoint_natural_steps=120000,
+        eval_step_counter_start=250000,
+    )
+    assert verifier_forced.eval_step_counter_forced is True
+    assert verifier_forced.checkpoint_trained_with_anchor is False
+    assert verifier_forced.anchor_active_at_eval is True
+    assert verifier_forced.anchor_forced_before_start_step is True
+
+    # Verify natural post-10k checkpoint is NOT flagged as forced.
+    verifier_post10k = TurnAnchorFrameVerifier(
+        cfg_restore.rewards,
+        checkpoint_iteration=16000,
+        checkpoint_natural_steps=384000,
+        eval_step_counter_start=384000,
+    )
+    assert verifier_post10k.eval_step_counter_forced is False
+    assert verifier_post10k.checkpoint_trained_with_anchor is True
+    assert verifier_post10k.anchor_active_at_eval is True
+    assert verifier_post10k.anchor_forced_before_start_step is False
+
+    # Run verifier frame-by-frame across standing, pure-turn (exceeding deadband), and walking frames.
+    env = CpuVelocityEnv(
+        cfg_restore,
+        num_envs=2,
+        seed=7,
+        collect_training_stats=True,
+    )
+    try:
+        env.reset(seed=7)
+        verifier_post10k.begin_scenario(env, "test_mix")
+        assert int(env.common_step_counter) == 384000
+        joint_names = list(env.cfg_obj.joint_names)
+        lean = np.zeros((2, env.num_actions), dtype=np.float32)
+        for jname in ("left_ankle_pitch_joint", "right_ankle_pitch_joint"):
+            if jname in joint_names:
+                lean[0, joint_names.index(jname)] = 0.35
+        for jname in ("left_hip_pitch_joint", "right_hip_pitch_joint"):
+            if jname in joint_names:
+                lean[0, joint_names.index(jname)] = -0.25
+
+        env.set_command(np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=np.float32))
+        st = env.step(np.zeros((2, env.num_actions), dtype=np.float32))
+        verifier_post10k.verify_step(env, st)
+        for _ in range(20):
+            env.set_command(np.array([[0.0, 0.0, 0.3], [0.5, 0.0, 0.0]], dtype=np.float32))
+            st = env.step(lean)
+            verifier_post10k.verify_step(env, st)
+        scen = verifier_post10k.end_scenario()
+        assert scen["max_abs_parity_err"] <= 1.0e-5
+        assert scen["anchored_exceed_deadband_frames"] > 0
+        assert scen["anchored_exceed_deadband_negative_frames"] == scen["anchored_exceed_deadband_frames"]
+        assert scen["non_turn_frames"] > 0
+        assert scen["non_turn_zero_frames"] == scen["non_turn_frames"]
+        assert scen["inside_deadband_frames"] > 0
+        assert scen["inside_deadband_zero_frames"] == scen["inside_deadband_frames"]
+    finally:
+        env.close()
+
+
+def test_evaluate_diagnostics_restores_turn_anchor_and_verifies_frames_cuda(tmp_path):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for evaluate_diagnostics turn anchor integration test")
+
+    from gobot.rl.locomotion.eval.diagnostics import DiagnosticScenarioSpec, evaluate_diagnostics
+    from gobot.rl.locomotion.training import agent_config, run
+
+    exp = Experiment(
+        robot="g1",
+        recipe="baseline",
+        stage="flat",
+        seed=7,
+        num_envs=4,
+        iterations=1,
+        save_interval=1,
+        eval_interval=100,
+    )
+    cfg = task_config(exp)
+    cfg.rewards.turn_in_place_anchor = -1.0
+    cfg.rewards.turn_in_place_anchor_deadband = 0.02
+    cfg.rewards.turn_in_place_anchor_saturation = 0.80
+    cfg.rewards.turn_in_place_anchor_braking_time = 0.80
+    cfg.rewards.turn_in_place_anchor_min_command = 0.04
+    cfg.rewards.turn_in_place_anchor_start_step = 240000
+    agent = agent_config(exp, experiment_name=cfg.name)
+
+    run_dir = tmp_path / "anchor_diag_run"
+    run(
+        exp,
+        run_dir,
+        backend="mujoco-warp",
+        device="cuda:0",
+        task_cfg=cfg,
+        agent_cfg=agent,
+        no_eval=True,
+    )
+    ckpt = run_dir / "model_000000.pt"
+    assert ckpt.exists() and (run_dir / "config.json").exists()
+
+    specs = (
+        DiagnosticScenarioSpec(
+            name="yaw_pos_0.3_smoke",
+            kind="turn_in_place",
+            command=(0.0, 0.0, 0.3),
+            steps=35,
+            steady_start_s=0.1,
+            sequence=((0.0, (0.0, 0.0, 0.0)), (0.04, (0.0, 0.0, 0.3))),
+        ),
+        DiagnosticScenarioSpec(
+            name="forward_0.2_smoke",
+            kind="low_speed",
+            command=(0.2, 0.0, 0.0),
+            steps=20,
+            steady_start_s=0.1,
+            sequence=((0.0, (0.0, 0.0, 0.0)), (0.04, (0.2, 0.0, 0.0))),
+        ),
+    )
+
+    # 1) Natural iter=1 counter (24 steps <= 240000): anchor inactive, not forced.
+    rep_nat = evaluate_diagnostics(
+        ckpt,
+        scenarios=specs,
+        num_envs=4,
+        seed=71,
+        backend="mujoco-warp",
+        device="cuda:0",
+        terrain="flat",
+        restore_saved_rewards=True,
+        verify_turn_anchor=True,
+    )
+    audit_nat = rep_nat["turn_anchor_audit"]
+    assert audit_nat["restored_anchor_cfg"]["turn_in_place_anchor"] == pytest.approx(-1.0)
+    assert audit_nat["restored_anchor_cfg"]["turn_in_place_anchor_saturation"] == pytest.approx(0.80)
+    assert audit_nat["restored_anchor_cfg"]["turn_in_place_anchor_start_step"] == 240000
+    assert audit_nat["checkpoint_natural_steps"] == 24
+    assert audit_nat["eval_step_counter_start"] == 24
+    assert audit_nat["eval_step_counter_forced"] is False
+    assert audit_nat["anchor_active_at_eval"] is False
+    assert audit_nat["anchor_forced_before_start_step"] is False
+    assert audit_nat["inactive_step_frames"] == audit_nat["total_frames"]
+    assert audit_nat["max_abs_parity_err"] <= 1.0e-5
+
+    # 2) Forced counter past start_step (250000 > 240000): flagged as forced, pure turn > deadband < 0, non-turn == 0.
+    rep_forced = evaluate_diagnostics(
+        ckpt,
+        scenarios=specs,
+        num_envs=4,
+        seed=71,
+        backend="mujoco-warp",
+        device="cuda:0",
+        terrain="flat",
+        restore_saved_rewards=True,
+        training_step_counter=250000,
+        verify_turn_anchor=True,
+    )
+    audit_f = rep_forced["turn_anchor_audit"]
+    assert audit_f["eval_step_counter_start"] == 250000
+    assert audit_f["eval_step_counter_forced"] is True
+    assert audit_f["checkpoint_trained_with_anchor"] is False
+    assert audit_f["anchor_active_at_eval"] is True
+    assert audit_f["anchor_forced_before_start_step"] is True
+    assert audit_f["active_step_frames"] == audit_f["total_frames"]
+    assert audit_f["max_abs_parity_err"] <= 1.0e-5
+    assert audit_f["anchored_exceed_deadband_frames"] > 0
+    assert audit_f["anchored_exceed_deadband_negative_frames"] == audit_f["anchored_exceed_deadband_frames"]
+    assert audit_f["non_turn_frames"] > 0
+    assert audit_f["non_turn_zero_frames"] == audit_f["non_turn_frames"]
+    # Non-pure-turn scenario must have strictly zero anchored frames and zero anchor reward.
+    fwd_audit = audit_f["by_scenario"]["forward_0.2_smoke"]
+    assert fwd_audit["anchored_frames"] == 0
+    assert fwd_audit["non_turn_zero_frames"] == fwd_audit["total_frames"]
+    assert fwd_audit["mean_anchor_reward_all_frames"] == pytest.approx(0.0, abs=1.0e-6)
