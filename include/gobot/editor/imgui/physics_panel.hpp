@@ -21,8 +21,12 @@ public:
 
     void OnImGuiContent() override;
 
+    [[nodiscard]] PhysicsBackendType GetSelectedBackend() const noexcept { return selected_backend_; }
+    [[nodiscard]] PhysicsBackendType GetDisplayedBackend() const noexcept { return displayed_backend_; }
+
 private:
     PhysicsBackendType selected_backend_{PhysicsBackendType::MuJoCoCpu};
+    PhysicsBackendType displayed_backend_{PhysicsBackendType::MuJoCoCpu};
 };
 
 } // namespace gobot

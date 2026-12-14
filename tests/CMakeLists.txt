@@ -179,6 +179,7 @@ if (MSVC)
 else ()
     target_link_libraries(test_editor_interactions -Wl,--no-as-needed gobot_test_support)
 endif ()
+add_dependencies(test_editor_interactions gobot_python)
 gtest_discover_tests(test_editor_interactions
         EXTRA_ARGS --gtest_color=yes
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
@@ -248,6 +249,10 @@ foreach(GOBOT_TEST_DEPENDENCY_PATH IN ITEMS "${Python3_SITEARCH}" "${Python3_SIT
 endforeach()
 list(REMOVE_DUPLICATES GOBOT_TEST_EMBEDDED_PYTHON_PATHS)
 list(JOIN GOBOT_TEST_EMBEDDED_PYTHON_PATHS ":" GOBOT_TEST_EMBEDDED_PYTHON_PATH)
+target_compile_definitions(test_editor_interactions
+        PRIVATE
+            GOBOT_TEST_PYTHON_PATH="${GOBOT_TEST_EMBEDDED_PYTHON_PATH}"
+            GOBOT_TEST_PYTHON_EXECUTABLE="${GOBOT_TEST_BASE_PYTHON_EXECUTABLE}")
 target_compile_options(test_python_panel PUBLIC "${GOBOT_COMPILE_OPTIONS}")
 target_compile_definitions(test_python_panel
         PRIVATE
@@ -275,9 +280,13 @@ add_executable(test_scene_play_session
 target_compile_options(test_scene_play_session PUBLIC "${GOBOT_COMPILE_OPTIONS}")
 target_compile_definitions(test_scene_play_session
         PRIVATE
+            GOBOT_ROOT_DIR="${PROJECT_SOURCE_DIR}"
             GOBOT_TEST_BUILD_PYTHON_DIR="${CMAKE_BINARY_DIR}/python"
             GOBOT_TEST_PYTHON_PATH="${GOBOT_TEST_EMBEDDED_PYTHON_PATH}"
             GOBOT_TEST_PYTHON_EXECUTABLE="${GOBOT_TEST_BASE_PYTHON_EXECUTABLE}")
+if(GOB_BUILD_COAL)
+    target_compile_definitions(test_scene_play_session PRIVATE GOBOT_HAS_COAL=1)
+endif()
 target_link_libraries(test_scene_play_session gtest gmock)
 if (MSVC)
     target_link_libraries(test_scene_play_session -Wl,--whole-archive gobot_test_support)

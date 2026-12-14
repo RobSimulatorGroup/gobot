@@ -222,7 +222,7 @@ std::uint32_t TactileSensor3D::GetCollisionMask() const {
 } // namespace gobot
 
 GOBOT_REGISTRATION {
-    Class_<gobot::TactileSensorConfig>("TactileSensorConfig")
+    Class_<gobot::TactileSensorConfig>("TactileSensorConfig")(RuntimeOwnedPropertySetters())
             .constructor()(CtorAsRawPtr)
             .property("camera_intrinsics", &gobot::TactileSensorConfig::GetCameraIntrinsics, &gobot::TactileSensorConfig::SetCameraIntrinsics)
             .property("camera_transform", &gobot::TactileSensorConfig::GetCameraTransform, &gobot::TactileSensorConfig::SetCameraTransform)

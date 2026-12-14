@@ -57,9 +57,13 @@ public:
 
     void OnImGuiContent() override;
 
-    FORCE_INLINE Node* GetSelected() const { return selected_; }
+    Node* GetSelected() const;
 
     void SetSelected(Node* selected);
+
+    static Node* ResolveViewportPickSelection(Node* picked,
+                                              Node* current_selected,
+                                              const Node* scene_root);
 
     FORCE_INLINE EditedScene* GetEditedScene() const { return edited_scene_; }
 
@@ -70,6 +74,10 @@ public:
     Node* GetSceneTreeRoot() const;
 
     [[nodiscard]] bool IsRuntimeNode(const Node* node) const;
+
+    [[nodiscard]] bool IsRuntimeObject(const Object* object) const;
+
+    void RegisterRuntimeResource(const Resource* resource);
 
     [[nodiscard]] bool IsSceneTreeReadOnly() const;
 
@@ -170,7 +178,7 @@ private:
 
     void DrawPlayToolbar();
 
-    void SelectRuntimePoseControl();
+    bool SelectRuntimePoseControl();
 
     void DrawViewMenu();
 
@@ -269,7 +277,7 @@ private:
     std::string active_project_hook_working_directory_;
     std::string project_load_error_;
 
-    Node* selected_{nullptr};
+    ObjectID selected_id_{};
 
 };
 

@@ -59,7 +59,7 @@ bool TetrahedralMesh::Validate(std::string* error) const {
 } // namespace gobot
 
 GOBOT_REGISTRATION {
-    Class_<gobot::TetrahedralMesh>("TetrahedralMesh")
+    Class_<gobot::TetrahedralMesh>("TetrahedralMesh")(RuntimeOwnedPropertySetters())
             .constructor()(CtorAsRawPtr)
             .property("vertices", &gobot::TetrahedralMesh::GetVertices,
                       &gobot::TetrahedralMesh::SetVertices)

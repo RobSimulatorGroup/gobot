@@ -862,7 +862,7 @@ GOBOT_REGISTRATION {
             .property("format", &ImageStorageData::format)
             .property("data", &ImageStorageData::data);
 
-    Class_<Image>("Image")
+    Class_<Image>("Image")(RuntimeOwnedPropertySetters())
             .constructor()(CtorAsRawPtr)
             .property("storage", &Image::GetStorageData, &Image::SetStorageData);
 

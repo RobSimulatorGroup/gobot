@@ -48,6 +48,8 @@ public:
     void SetContactFrictionMode(const std::string& value);
     const std::string& GetContactFrictionMode() const;
 
+    [[nodiscard]] bool ShouldCloneForRuntimeScene() const override { return true; }
+
 private:
     RealType sliding_friction_{1.0};
     RealType torsional_friction_{0.005};

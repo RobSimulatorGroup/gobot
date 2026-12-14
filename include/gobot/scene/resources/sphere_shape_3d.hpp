@@ -19,6 +19,8 @@ public:
 
     float GetRadius() const;
 
+    [[nodiscard]] bool ShouldCloneForRuntimeScene() const override { return true; }
+
 private:
     float radius_{0.5f};
 };

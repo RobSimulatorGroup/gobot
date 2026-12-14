@@ -25,7 +25,7 @@ const Ref<Mesh> &TriangleMeshShape3D::GetMesh() const { return mesh_; }
 } // namespace gobot
 
 GOBOT_REGISTRATION {
-    Class_<gobot::TriangleMeshShape3D>("TriangleMeshShape3D")
+    Class_<gobot::TriangleMeshShape3D>("TriangleMeshShape3D")(RuntimeOwnedPropertySetters())
         .constructor()(CtorAsRawPtr)
         .property("mesh", &gobot::TriangleMeshShape3D::GetMesh, &gobot::TriangleMeshShape3D::SetMesh);
 

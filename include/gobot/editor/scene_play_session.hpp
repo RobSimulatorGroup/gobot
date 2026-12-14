@@ -1,12 +1,15 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "gobot/core/object_id.hpp"
 #include "gobot/core/ref_counted.hpp"
+#include "gobot/physics/physics_types.hpp"
 #include "gobot/python/python_script_runner.hpp"
 
 namespace gobot {
@@ -14,6 +17,7 @@ namespace gobot {
 class EngineContext;
 class Node;
 class PythonScript;
+class Resource;
 
 class GOBOT_EXPORT ScenePlaySession {
 public:
@@ -32,6 +36,10 @@ public:
     [[nodiscard]] const std::string& GetLastError() const { return last_error_; }
 
     [[nodiscard]] Node* GetRuntimeRoot() const;
+
+    [[nodiscard]] bool OwnsRuntimeResource(const Resource* resource) const;
+
+    void RegisterRuntimeResource(const Resource* resource);
 
     [[nodiscard]] std::uint64_t GetRuntimeSceneEpoch() const { return runtime_scene_epoch_; }
 
@@ -64,8 +72,18 @@ private:
 
     void ClearAttachedScripts(bool call_exit_tree);
 
+    void AcquireContextPlayLock();
+
+    void ReleaseContextPlayLock();
+
+    bool ApplyDeclaredPlayBackend();
+
+    void RestoreDeclaredPlayBackend();
+
 private:
     bool running_{false};
+    bool context_play_locked_{false};
+    std::optional<PhysicsBackendType> restored_backend_type_;
     Node* edited_scene_root_{nullptr};
     Node* runtime_root_{nullptr};
     Node* runtime_holder_{nullptr};
@@ -73,6 +91,7 @@ private:
     ObjectID runtime_holder_id_{};
     EngineContext* context_{nullptr};
     std::uint64_t runtime_scene_epoch_{0};
+    std::unordered_set<ObjectID> runtime_resource_ids_;
     std::vector<ObjectID> script_nodes_;
     std::string last_error_;
     ScriptOutputCallback script_output_callback_;

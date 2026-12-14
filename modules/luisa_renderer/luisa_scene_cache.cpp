@@ -8,7 +8,7 @@ namespace gobot::luisa_renderer {
 
 GeometryResource* LuisaRenderer::EnsureGeometry(const gobot::VisualMeshRenderItem& item,
                                                 std::string* error) {
-        const gobot::MeshSurfaceData* surface = item.GetSurface();
+        const gobot::MeshSurfaceGeometry* surface = item.GetSurface();
         if (surface == nullptr) {
             *error = "Render snapshot contains an invalid mesh surface.";
             return nullptr;

@@ -35,6 +35,8 @@ public:
     void SetSeedOffset(std::uint32_t value);
     std::uint32_t GetSeedOffset() const;
 
+    [[nodiscard]] bool ShouldCloneForRuntimeScene() const override { return true; }
+
 private:
     RealType white_noise_stddev_{0.0};
     RealType bias_mean_{0.0};

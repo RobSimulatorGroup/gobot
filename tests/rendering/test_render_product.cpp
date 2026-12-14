@@ -45,7 +45,7 @@ TEST(RenderProduct, deformable_surface_tracks_runtime_vertices_and_preserves_sna
     EXPECT_FLOAT_EQ(after.visual_meshes[0].GetSurface()->vertices[0].z(), 1);
     EXPECT_EQ(after.visual_meshes[0].GetSurface()->uv0, mesh->GetUV0());
     mesh->SetUV0({{0.2, 0.3}, {0.8, 0.3}, {0.2, 0.9}});
-    EXPECT_EQ(body.GetRenderMesh()->GetSurfaceData()->front().uv0, mesh->GetUV0());
+    EXPECT_EQ(body.GetRenderMesh()->GetGeometry()->surfaces.front().uv0, mesh->GetUV0());
     EXPECT_FLOAT_EQ(before.visual_meshes[0].GetSurface()->uv0[0].x(), 0);
     body.ClearRuntimeVertices();
     EXPECT_FLOAT_EQ(body.GetRenderMesh()->GetVertices()[0].z(), 0);

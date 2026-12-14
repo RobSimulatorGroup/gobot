@@ -25,28 +25,9 @@ public:
     }
 
 
-    bool Begin() override {
-        if (!IsFilteredVisible()) {
-            disabled_open_ = false;
-            return false;
-        }
-        const bool grid_open = ImGuiUtilities::BeginPropertyGrid(property_data_model_->GetPropertyNameStr().c_str(),
-                                                                 property_data_model_->GetPropertyToolTipStr().c_str(),
-                                                                 right_align_next_column_);
-        disabled_open_ = grid_open && property_data_model_->IsPropertyReadOnly();
-        if (disabled_open_) {
-            ImGui::BeginDisabled();
-        }
-        return grid_open;
-    }
+    bool Begin() override;
 
-    void End() override {
-        if (disabled_open_) {
-            ImGui::EndDisabled();
-            disabled_open_ = false;
-        }
-        ImGuiUtilities::EndPropertyGrid();
-    }
+    void End() override;
 
 
 protected:

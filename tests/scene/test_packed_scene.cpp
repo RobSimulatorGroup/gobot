@@ -9,6 +9,7 @@
 #include <gobot/core/config/project_setting.hpp>
 #include <gobot/core/registration.hpp>
 #include <gobot/rendering/render_server.hpp>
+#include <gobot/scene/camera_3d.hpp>
 #include <gobot/scene/deformable_attachment_3d.hpp>
 #include <gobot/scene/node.hpp>
 #include <gobot/scene/node_3d.hpp>
@@ -19,6 +20,7 @@
 #include <gobot/scene/mesh_instance_3d.hpp>
 #include <gobot/scene/robot_3d.hpp>
 #include <gobot/scene/rigid_body_3d.hpp>
+#include <gobot/scene/scene_command.hpp>
 #include <gobot/scene/sensor_3d.hpp>
 #include <gobot/scene/resources/array_mesh.hpp>
 #include <gobot/scene/resources/material.hpp>
@@ -2474,4 +2476,182 @@ TEST(TestPackedScene, MirroredNodeSetQuaternionPreservesMatrixAcrossPackModes) {
             Object::Delete(node);
         }
     }
+}
+
+TEST(TestPackedScene, p13d_programmatic_instance_properties_and_cache_unify_dependent_replay) {
+    using namespace gobot;
+
+    auto* source = Object::New<Joint3D>();
+    source->SetName("Joint");
+    source->SetJointType(JointType::Continuous);
+    source->SetLowerLimit(-1.0);
+    source->SetUpperLimit(1.0);
+    source->SetJointPosition(5.0);
+    source->SetInitialPosition(4.0);
+    auto base_asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(base_asset->Pack(source));
+    Object::Delete(source);
+
+    // 1. Programmatic SceneState carrying instance + properties is normalized into overrides["."]
+    //    so InheritedPropertyCache, Instantiate, Pack(Authoring), and Revert all agree.
+    auto legacy_state = MakeRef<SceneState>();
+    SceneState::NodeData node_data;
+    node_data.type = "Joint3D";
+    node_data.name = "JointInst";
+    node_data.parent = -1;
+    node_data.instance = base_asset;
+    node_data.properties.push_back({"joint_type", JointType::Revolute});
+    node_data.properties.push_back({"lower_limit", 0.0});
+    node_data.properties.push_back({"upper_limit", 10.0});
+    legacy_state->AddNode(node_data);
+
+    ASSERT_EQ(legacy_state->GetNodeCount(), 1u);
+    EXPECT_TRUE(legacy_state->GetNodeData(0)->properties.empty());
+    EXPECT_EQ(legacy_state->GetNodeData(0)->overrides.size(), 3u);
+
+    auto legacy_scene = MakeRef<PackedScene>();
+    legacy_scene->SetState(legacy_state);
+    EXPECT_NEAR(legacy_scene->GetInheritedProperty(NodePath("."), "joint_position").convert<double>(), 5.0, 1.0e-6);
+    EXPECT_NEAR(legacy_scene->GetInheritedProperty(NodePath("."), "initial_position").convert<double>(), 4.0, 1.0e-6);
+
+    auto* inst = Object::PointerCastTo<Joint3D>(legacy_scene->Instantiate());
+    ASSERT_NE(inst, nullptr);
+    EXPECT_EQ(inst->GetJointType(), JointType::Revolute);
+    EXPECT_NEAR(inst->GetLowerLimit(), 0.0, 1.0e-6);
+    EXPECT_NEAR(inst->GetUpperLimit(), 10.0, 1.0e-6);
+    EXPECT_NEAR(inst->GetJointPosition(), 5.0, 1.0e-6);
+    EXPECT_NEAR(inst->GetInitialPosition(), 4.0, 1.0e-6);
+    EXPECT_TRUE(inst->HasPropertyOverride(NodePath("."), "joint_type"));
+    EXPECT_TRUE(inst->HasPropertyOverride(NodePath("."), "lower_limit"));
+    EXPECT_TRUE(inst->HasPropertyOverride(NodePath("."), "upper_limit"));
+
+    // Repacking the instantiated node in Authoring mode must preserve the normalized overrides.
+    auto repacked = MakeRef<PackedScene>();
+    ASSERT_TRUE(repacked->Pack(inst, PackedScene::PackMode::Authoring));
+    auto* reloaded = Object::PointerCastTo<Joint3D>(repacked->Instantiate());
+    ASSERT_NE(reloaded, nullptr);
+    EXPECT_EQ(reloaded->GetJointType(), JointType::Revolute);
+    EXPECT_NEAR(reloaded->GetLowerLimit(), 0.0, 1.0e-6);
+    EXPECT_NEAR(reloaded->GetUpperLimit(), 10.0, 1.0e-6);
+    EXPECT_NEAR(reloaded->GetJointPosition(), 5.0, 1.0e-6);
+    EXPECT_NEAR(reloaded->GetInitialPosition(), 4.0, 1.0e-6);
+    Object::Delete(reloaded);
+
+    inst->SetSceneInstance(legacy_scene);
+    ASSERT_TRUE(inst->SetPropertyOverride(NodePath("."), "joint_position", 6.0));
+    EXPECT_NEAR(inst->GetJointPosition(), 6.0, 1.0e-6);
+    ASSERT_TRUE(inst->ClearPropertyOverride(NodePath("."), "joint_position"));
+    EXPECT_NEAR(inst->GetJointPosition(), 5.0, 1.0e-6);
+    Object::Delete(inst);
+
+    // 2. Combined instance + properties + overrides on "." lets explicit overrides shadow properties
+    //    and survives Instantiate -> Pack(Authoring) -> Instantiate.
+    auto mixed_state = MakeRef<SceneState>();
+    SceneState::NodeData mixed_data;
+    mixed_data.type = "Joint3D";
+    mixed_data.name = "MixedJoint";
+    mixed_data.parent = -1;
+    mixed_data.instance = base_asset;
+    mixed_data.properties.push_back({"joint_type", JointType::Revolute});
+    mixed_data.properties.push_back({"upper_limit", 2.0});
+    mixed_data.overrides.push_back({NodePath("."), "lower_limit", Variant(0.0)});
+    mixed_data.overrides.push_back({NodePath("."), "upper_limit", Variant(10.0)});
+    mixed_state->AddNode(mixed_data);
+
+    auto mixed_scene = MakeRef<PackedScene>();
+    mixed_scene->SetState(mixed_state);
+    EXPECT_NEAR(mixed_scene->GetInheritedProperty(NodePath("."), "joint_position").convert<double>(), 5.0, 1.0e-6);
+    auto* mixed_inst = Object::PointerCastTo<Joint3D>(mixed_scene->Instantiate());
+    ASSERT_NE(mixed_inst, nullptr);
+    EXPECT_EQ(mixed_inst->GetJointType(), JointType::Revolute);
+    EXPECT_NEAR(mixed_inst->GetUpperLimit(), 10.0, 1.0e-6);
+    EXPECT_NEAR(mixed_inst->GetJointPosition(), 5.0, 1.0e-6);
+
+    auto mixed_repacked = MakeRef<PackedScene>();
+    ASSERT_TRUE(mixed_repacked->Pack(mixed_inst, PackedScene::PackMode::Authoring));
+    auto* mixed_reloaded = Object::PointerCastTo<Joint3D>(mixed_repacked->Instantiate());
+    ASSERT_NE(mixed_reloaded, nullptr);
+    EXPECT_EQ(mixed_reloaded->GetJointType(), JointType::Revolute);
+    EXPECT_NEAR(mixed_reloaded->GetLowerLimit(), 0.0, 1.0e-6);
+    EXPECT_NEAR(mixed_reloaded->GetUpperLimit(), 10.0, 1.0e-6);
+    EXPECT_NEAR(mixed_reloaded->GetJointPosition(), 5.0, 1.0e-6);
+    Object::Delete(mixed_reloaded);
+    Object::Delete(mixed_inst);
+}
+
+TEST(TestPackedScene, p13d_override_rejects_non_finite_and_overflow_numeric_values) {
+    using namespace gobot;
+
+    auto* src_root = Object::New<Node3D>();
+    src_root->SetName("AssetRoot");
+    auto* src_cam = Object::New<Camera3D>();
+    src_cam->SetName("Cam");
+    src_cam->SetFovy(75.0);
+    src_root->AddChild(src_cam);
+    auto* src_light = Object::New<DirectionalLight3D>();
+    src_light->SetName("Sun");
+    src_light->SetIntensity(2.0f);
+    src_root->AddChild(src_light);
+    auto* src_mesh = Object::New<MeshInstance3D>();
+    src_mesh->SetName("Mesh");
+    src_mesh->SetSurfaceColor(Color(0.2f, 0.4f, 0.6f, 1.0f));
+    src_root->AddChild(src_mesh);
+
+    auto asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(asset->Pack(src_root));
+    Object::Delete(src_root);
+
+    auto* inst = Object::PointerCastTo<Node3D>(asset->Instantiate());
+    ASSERT_NE(inst, nullptr);
+    inst->SetSceneInstance(asset);
+
+    auto* cam = Object::PointerCastTo<Camera3D>(inst->GetNodeOrNull(NodePath("Cam")));
+    auto* light = Object::PointerCastTo<DirectionalLight3D>(inst->GetNodeOrNull(NodePath("Sun")));
+    auto* mesh = Object::PointerCastTo<MeshInstance3D>(inst->GetNodeOrNull(NodePath("Mesh")));
+    ASSERT_NE(cam, nullptr);
+    ASSERT_NE(light, nullptr);
+    ASSERT_NE(mesh, nullptr);
+
+    const RealType nan_val = std::numeric_limits<RealType>::quiet_NaN();
+    const RealType inf_val = std::numeric_limits<RealType>::infinity();
+
+    // 1. Non-finite scalar overrides (NaN / +inf / -inf) are rejected before mutating node or recording override.
+    EXPECT_FALSE(inst->SetPropertyOverride(NodePath("Cam"), "fov_y", Variant(nan_val)));
+    EXPECT_FALSE(inst->SetPropertyOverride(NodePath("Cam"), "fov_y", Variant(inf_val)));
+    EXPECT_FALSE(inst->SetPropertyOverride(NodePath("Cam"), "fov_y", Variant(-inf_val)));
+    EXPECT_NEAR(cam->GetFovy(), 75.0, 1.0e-6);
+    EXPECT_FALSE(inst->HasPropertyOverride(NodePath("Cam"), "fov_y"));
+
+    // 2. SceneCommand path also rejects NaN cleanly without dirtying the command stack.
+    SceneCommandStack stack;
+    EXPECT_FALSE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            cam->GetInstanceId(), "fov_y", Variant(nan_val))));
+    EXPECT_FALSE(stack.CanUndo());
+    EXPECT_NEAR(cam->GetFovy(), 75.0, 1.0e-6);
+    EXPECT_FALSE(inst->HasPropertyOverride(NodePath("Cam"), "fov_y"));
+
+    // 3. Non-finite compound types (Vector3, Color) and float overflow (1e60 -> float) are rejected.
+    EXPECT_FALSE(inst->SetPropertyOverride(NodePath("Cam"), "position", Variant(Vector3(nan_val, 0.0, 0.0))));
+    EXPECT_FALSE(inst->SetPropertyOverride(NodePath("Cam"), "position", Variant(Vector3(0.0, inf_val, 0.0))));
+    EXPECT_TRUE(cam->GetPosition().isApprox(Vector3(0.0, 0.0, 0.0)));
+    EXPECT_FALSE(inst->HasPropertyOverride(NodePath("Cam"), "position"));
+
+    EXPECT_FALSE(inst->SetPropertyOverride(
+            NodePath("Mesh"), "surface_color", Variant(Color(std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, 1.0f))));
+    EXPECT_FLOAT_EQ(mesh->GetSurfaceColor().red(), 0.2f);
+    EXPECT_FALSE(inst->HasPropertyOverride(NodePath("Mesh"), "surface_color"));
+
+    EXPECT_FALSE(inst->SetPropertyOverride(NodePath("Sun"), "intensity", Variant(1.0e60)));
+    EXPECT_FLOAT_EQ(light->GetIntensity(), 2.0f);
+    EXPECT_FALSE(inst->HasPropertyOverride(NodePath("Sun"), "intensity"));
+
+    // 4. SetNode3DTransformCommand also rejects non-finite transforms before touching node state.
+    Affine3 bad_transform = Affine3::Identity();
+    bad_transform.translation() = Vector3(nan_val, 1.0, 2.0);
+    EXPECT_FALSE(stack.Execute(std::make_unique<SetNode3DTransformCommand>(
+            cam->GetInstanceId(), bad_transform, false)));
+    EXPECT_TRUE(cam->GetPosition().isApprox(Vector3(0.0, 0.0, 0.0)));
+    EXPECT_FALSE(inst->HasPropertyOverride(NodePath("Cam"), "position"));
+
+    Object::Delete(inst);
 }

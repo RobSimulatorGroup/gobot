@@ -12,6 +12,8 @@
 
 #include <gobot/core/io/resource.hpp>
 #include <gobot/core/io/variant_serializer.hpp>
+#include <gobot/core/math/geometry.hpp>
+#include <gobot/core/math/matrix.hpp>
 #include <gobot/core/registration.hpp>
 #include <gobot/core/types.hpp>
 #include <gobot/log.hpp>
@@ -135,6 +137,23 @@ TEST(TestVariantSerializer, rejects_out_of_range_integer_conversion) {
   EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(
       int64_variant,
       static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1));
+
+  gobot::Variant float_variant(0.0f);
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(float_variant, 1e60));
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(float_variant, -1e60));
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(float_variant, 3.4028236e38));
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(float_variant, -3.4028236e38));
+  EXPECT_FLOAT_EQ(float_variant.get_value<float>(), 0.0f);
+  EXPECT_TRUE(gobot::VariantSerializer::JsonToVariant(float_variant, 3.4028235e38));
+  EXPECT_FLOAT_EQ(float_variant.get_value<float>(), std::numeric_limits<float>::max());
+  EXPECT_TRUE(gobot::VariantSerializer::JsonToVariant(float_variant, -3.4028235e38));
+  EXPECT_FLOAT_EQ(float_variant.get_value<float>(), -std::numeric_limits<float>::max());
+  EXPECT_TRUE(gobot::VariantSerializer::JsonToVariant(float_variant, 45.5));
+  EXPECT_FLOAT_EQ(float_variant.get_value<float>(), 45.5f);
+
+  gobot::Variant double_variant(0.0);
+  EXPECT_TRUE(gobot::VariantSerializer::JsonToVariant(double_variant, 1e60));
+  EXPECT_DOUBLE_EQ(double_variant.get_value<double>(), 1e60);
 }
 
 TEST(TestVariantSerializer, test_vector_int) {
@@ -261,4 +280,33 @@ TEST(TestVariantSerializer, duplicate_keys_follow_the_destination_container_sema
   gobot::Variant multi_set(std::multiset<std::string>{});
   ASSERT_TRUE(gobot::VariantSerializer::JsonToVariant(multi_set, keys));
   EXPECT_EQ(multi_set.create_associative_view().get_size(), 2u);
+}
+
+TEST(TestVariantSerializer, rejects_malformed_matrix_and_transform_payloads) {
+  gobot::Variant vec(gobot::Vector3(2.0, 3.0, 4.0));
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(
+      vec, {{"matrix_data", {{"rows", 3}, {"cols", 1}, {"storage", {1.0, 2.0}}}}}));
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(
+      vec, {{"matrix_data", {{"rows", 2}, {"cols", 1}, {"storage", {1.0, 2.0}}}}}));
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(
+      vec, {{"matrix_data", {{"rows", 1}, {"cols", 3}, {"storage", {1.0, 2.0, 3.0}}}}}));
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(
+      vec, {{"matrix_data", {{"rows", -3}, {"cols", -1}, {"storage", {1.0, 2.0, 3.0}}}}}));
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(
+      vec, {{"matrix_data", {{"rows", 3}, {"cols", 1}}}}));
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(vec, gobot::Json::object()));
+  EXPECT_TRUE(vec.get_value<gobot::Vector3>().isApprox(gobot::Vector3(2.0, 3.0, 4.0), 1.0e-5));
+
+  ASSERT_TRUE(gobot::VariantSerializer::JsonToVariant(
+      vec, {{"matrix_data", {{"rows", 3}, {"cols", 1}, {"storage", {7.0, 8.0, 9.0}}}}}));
+  EXPECT_TRUE(vec.get_value<gobot::Vector3>().isApprox(gobot::Vector3(7.0, 8.0, 9.0), 1.0e-5));
+
+  gobot::Affine3 xf = gobot::Affine3::Identity();
+  gobot::Variant xf_var(xf);
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(
+      xf_var, {{"matrix_data", {1.0, 2.0, 3.0}}}));
+  EXPECT_FALSE(gobot::VariantSerializer::JsonToVariant(xf_var, gobot::Json::object()));
+
+  const gobot::Json valid_xf_json = gobot::VariantSerializer::VariantToJson(xf_var);
+  ASSERT_TRUE(gobot::VariantSerializer::JsonToVariant(xf_var, valid_xf_json));
 }

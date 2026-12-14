@@ -60,6 +60,13 @@ void ImGuiUtilities::Image(ImTextureID texture, const Vector2f& size, const Vect
 }
 
 bool ImGuiUtilities::BeginPropertyGrid(const char* label, const char* tooltip, bool rightAlignNextColumn) {
+    return BeginPropertyGrid(label, tooltip, rightAlignNextColumn, PropertyGridRowOptions{});
+}
+
+bool ImGuiUtilities::BeginPropertyGrid(const char* label,
+                                       const char* tooltip,
+                                       bool rightAlignNextColumn,
+                                       const PropertyGridRowOptions& options) {
     bool success = ImGui::BeginTable(label, 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp |
                                          ImGuiTableFlags_BordersInner | ImGuiTableFlags_BordersOuterH |
                                          ImGuiTableFlags_PadOuterX);
@@ -71,13 +78,70 @@ bool ImGuiUtilities::BeginPropertyGrid(const char* label, const char* tooltip, b
         ImGui::TableNextColumn();
 
         ImGui::PushID(label);
+        const ImVec2 cell_cursor = ImGui::GetCursorScreenPos();
+        const float frame_height = ImGui::GetFrameHeight();
+        if (options.show_accent_bar) {
+            ImGui::GetWindowDrawList()->AddRectFilled(
+                    {cell_cursor.x - 4.0f, cell_cursor.y + 1.0f},
+                    {cell_cursor.x - 1.0f, cell_cursor.y + frame_height - 1.0f},
+                    ImGui::ColorConvertFloat4ToU32(options.accent_color),
+                    1.0f);
+        }
+
+        const bool has_inline_action = options.inline_action_icon != nullptr && options.inline_action_icon[0] != '\0';
+        const float action_width = has_inline_action ? frame_height : 0.0f;
+
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + ImGui::GetStyle().FramePadding.y * 0.5f);
+        const bool custom_label_color = options.label_color.w > 0.0f;
+        if (custom_label_color) {
+            ImGui::PushStyleColor(ImGuiCol_Text, options.label_color);
+        }
         ImGui::TextUnformatted(label);
-        if (tooltip && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay))
-        {
+        if (custom_label_color) {
+            ImGui::PopStyleColor();
+        }
+        if (tooltip && tooltip[0] != '\0' &&
+            ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
             ImGui::BeginTooltip();
             ImGui::TextUnformatted(tooltip);
             ImGui::EndTooltip();
+        }
+        if (options.out_label_right_clicked != nullptr &&
+            ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+            *options.out_label_right_clicked = true;
+        }
+
+        if (has_inline_action) {
+            const float target_x = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - action_width;
+            if (target_x > ImGui::GetCursorPosX()) {
+                ImGui::SameLine(0.0f, 0.0f);
+                ImGui::SetCursorPosX(target_x);
+            } else {
+                ImGui::SameLine();
+            }
+            if (!options.inline_action_enabled) {
+                ImGui::BeginDisabled();
+            }
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
+            const bool clicked = ImGui::SmallButton((std::string(options.inline_action_icon) + "##InlinePropAction").c_str());
+            ImGui::PopStyleColor(3);
+            if (options.inline_action_tooltip != nullptr &&
+                options.inline_action_tooltip[0] != '\0' &&
+                ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled |
+                                     ImGuiHoveredFlags_DelayNormal |
+                                     ImGuiHoveredFlags_NoSharedDelay)) {
+                ImGui::BeginTooltip();
+                ImGui::TextUnformatted(options.inline_action_tooltip);
+                ImGui::EndTooltip();
+            }
+            if (!options.inline_action_enabled) {
+                ImGui::EndDisabled();
+            }
+            if (clicked && options.inline_action_enabled && options.out_inline_action_clicked != nullptr) {
+                *options.out_inline_action_clicked = true;
+            }
         }
 
         ImGui::TableNextColumn();

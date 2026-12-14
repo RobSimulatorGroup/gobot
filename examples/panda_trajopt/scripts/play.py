@@ -46,6 +46,8 @@ def fk_poses_xyzw(world, q_batch: np.ndarray, link_ids: list[int]) -> np.ndarray
 
 
 class Script(gobot.NodeScript):
+    play_backend = gobot.PhysicsBackendType.Null
+
     def _ready(self):
         self.plan_out = None
         self.plan_error = None
@@ -61,8 +63,6 @@ class Script(gobot.NodeScript):
             link["name"]: self.get_node(link["path"].removeprefix(self.node.path + "/"))
             for link in robot["links"]
         }
-        self.previous_backend = self.context.backend_type
-        self.context.backend_type = gobot.PhysicsBackendType.Null
 
         start = np.asarray(self.get_node("Start").position, dtype=np.float64)
         goal = np.asarray(self.get_node("Goal").position, dtype=np.float64)
@@ -143,5 +143,3 @@ class Script(gobot.NodeScript):
 
     def _exit_tree(self):
         render.clear_debug_arrows()
-        if hasattr(self, "previous_backend"):
-            self.context.backend_type = self.previous_backend

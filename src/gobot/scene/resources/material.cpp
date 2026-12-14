@@ -228,7 +228,7 @@ GOBOT_REGISTRATION {
 
     gobot::Type::register_wrapper_converter_for_base_classes<Ref<Material>, Ref<Resource>>();
 
-    Class_<PBRMaterial3D>("PBRMaterial3D")
+    Class_<PBRMaterial3D>("PBRMaterial3D")(RuntimeOwnedPropertySetters())
         .constructor()(CtorAsRawPtr)
         .property("albedo", &PBRMaterial3D::GetAlbedo, &PBRMaterial3D::SetAlbedo)
         .property("metallic", &PBRMaterial3D::GetMetallic, &PBRMaterial3D::SetMetallic)

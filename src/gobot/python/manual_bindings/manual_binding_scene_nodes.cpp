@@ -29,13 +29,24 @@ void RegisterManualNodeBindings(PyNodeClass& node_class, PyNode3DClass& node3d_c
             .def("remove", [](PyNodeHandle& handle, bool delete_node) -> py::object {
                 Node* node = handle.Resolve();
                 Node* parent = node->GetParent();
+                if (IsSceneScriptRuntimeMutation()) {
+                    Node* script_root = PythonScriptRunner::GetExecutingSceneScriptRoot();
+                    if (script_root != nullptr &&
+                        (node == script_root || !IsNodeAccessibleInActivePlayScript(parent))) {
+                        parent = nullptr;
+                    }
+                }
                 if (parent == nullptr) {
                     if (delete_node) {
                         throw std::invalid_argument("cannot remove the root node through a node handle");
                     }
                     return py::none();
                 }
-                PyNodeHandle parent_handle = MakeTypedNodeHandle(parent);
+                PyNodeHandle parent_handle = MakeTypedNodeHandle(
+                        parent,
+                        PyNodeOwnership::Borrowed,
+                        handle.state ? handle.state->context : nullptr,
+                        handle.state ? handle.state->scene_epoch : 0);
                 return NodeRemoveChild(parent_handle, handle, delete_node);
             }, py::arg("delete") = true)
             .def("reparent", &NodeReparent, py::arg("parent"))

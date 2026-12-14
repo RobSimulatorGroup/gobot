@@ -226,7 +226,7 @@ GOBOT_REGISTRATION {
             .property("num_waves", &gobot::TerrainSubTerrainConfig::num_waves)
             .property("border_width", &gobot::TerrainSubTerrainConfig::border_width);
 
-    Class_<gobot::TerrainGeneratorConfig>("TerrainGeneratorConfig")
+    Class_<gobot::TerrainGeneratorConfig>("TerrainGeneratorConfig")(RuntimeOwnedPropertySetters())
             .constructor()(CtorAsRawPtr)
             .property("schema_version",
                       &gobot::TerrainGeneratorConfig::GetSchemaVersion,

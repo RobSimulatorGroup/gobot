@@ -20,6 +20,8 @@ public:
 
     const Vector3& GetSize() const;
 
+    [[nodiscard]] bool ShouldCloneForRuntimeScene() const override { return true; }
+
 private:
     Vector3 size_{Vector3::Ones()};
 };

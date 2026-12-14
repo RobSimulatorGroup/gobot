@@ -29,6 +29,7 @@
 #include "gobot/main/engine_context.hpp"
 #include "gobot/scene/node_3d.hpp"
 #include "gobot/scene/node_creation_registry.hpp"
+#include "gobot/scene/resources/packed_scene.hpp"
 #include "gobot/scene/scene_command.hpp"
 #include "imgui_extension/icon_fonts/icons_material_design_icons.h"
 #include "imgui_stdlib.h"
@@ -265,7 +266,120 @@ bool CreateScriptFileIfNeeded(const std::string& local_path, bool write_template
     return true;
 }
 
+void DrawInlineBadge(const char* text, const ImVec4& text_color, const ImVec4& bg_color) {
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const ImVec2 text_size = ImGui::CalcTextSize(text);
+    const ImVec2 pad{4.0f, 1.0f};
+    const float height = text_size.y + pad.y * 2.0f;
+    const float y_offset = std::max(0.0f, (ImGui::GetFrameHeight() - height) * 0.5f);
+    ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
+    const ImVec2 cursor = ImGui::GetCursorScreenPos();
+    const ImVec2 min{cursor.x, cursor.y + y_offset};
+    const ImVec2 max{min.x + text_size.x + pad.x * 2.0f, min.y + height};
+    ImGui::GetWindowDrawList()->AddRectFilled(min, max, ImGui::ColorConvertFloat4ToU32(bg_color), 3.0f);
+    ImGui::GetWindowDrawList()->AddText({min.x + pad.x, min.y + pad.y},
+                                        ImGui::ColorConvertFloat4ToU32(text_color),
+                                        text);
+    ImGui::Dummy({max.x - min.x, ImGui::GetFrameHeight()});
+}
+
+bool NodeAllowsAuxiliaryChild(const Node* node) {
+    if (node == nullptr) {
+        return false;
+    }
+    if (node->CanEditChildren(nullptr)) {
+        return true;
+    }
+    const Node auxiliary_probe;
+    return node->CanEditChildren(&auxiliary_probe);
+}
+
 } // namespace
+
+SceneTreeNodeDisplayInfo SceneEditorPanel::DescribeNode(const Node* node, const Node* scene_root) {
+    SceneTreeNodeDisplayInfo info;
+    if (node == nullptr) {
+        return info;
+    }
+
+    const Ref<PackedScene> own_instance = node->GetSceneInstance();
+    info.is_instance_root = own_instance.IsValid();
+    info.is_inherited = Node::IsInheritedSceneInstanceNode(node, scene_root);
+    info.is_inside_instance = Node::IsInsideSceneInstance(node, scene_root);
+    info.is_outermost_instance_root = info.is_instance_root && !info.is_inherited;
+
+    if (info.is_instance_root) {
+        info.source_scene_path = own_instance->GetPath();
+    }
+
+    const Node* outermost = Node::FindOutermostSceneInstance(node, scene_root);
+    if (outermost == nullptr) {
+        return info;
+    }
+
+    if (info.source_scene_path.empty() && outermost->GetSceneInstance().IsValid()) {
+        info.source_scene_path = outermost->GetSceneInstance()->GetPath();
+    }
+
+    NodePath relative_path(".");
+    if (node != outermost) {
+        NodePath normalized;
+        if (PackedScene::NormalizeOverrideTarget(outermost->GetPathTo(node), &normalized)) {
+            relative_path = std::move(normalized);
+        }
+    }
+    info.relative_override_path = static_cast<std::string>(relative_path);
+
+    const auto& overrides = outermost->GetPropertyOverrides();
+    for (const auto& entry : overrides) {
+        if (info.is_outermost_instance_root) {
+            if (entry.status == PropertyOverrideStatus::Applied) {
+                ++info.subtree_override_count;
+            } else if (entry.status == PropertyOverrideStatus::Unresolved) {
+                ++info.unresolved_override_count;
+            } else if (entry.status == PropertyOverrideStatus::Rejected) {
+                ++info.rejected_override_count;
+            }
+        }
+        if (entry.target == relative_path) {
+            if (entry.status == PropertyOverrideStatus::Applied) {
+                ++info.direct_override_count;
+            } else if (entry.status == PropertyOverrideStatus::Rejected) {
+                ++info.direct_rejected_override_count;
+            }
+        }
+    }
+
+    return info;
+}
+
+bool SceneEditorPanel::CanRenameNode(const Node* node,
+                                     const Node* scene_root,
+                                     bool scene_tree_read_only) {
+    return node != nullptr &&
+           !scene_tree_read_only &&
+           !Node::IsInheritedSceneInstanceNode(node, scene_root);
+}
+
+bool SceneEditorPanel::CanAddChildToNode(const Node* node,
+                                         const Node* scene_root,
+                                         bool scene_tree_read_only) {
+    return node != nullptr &&
+           !scene_tree_read_only &&
+           !Node::IsInsideSceneInstance(node, scene_root) &&
+           NodeAllowsAuxiliaryChild(node);
+}
+
+bool SceneEditorPanel::CanDeleteNode(const Node* node,
+                                     const Node* scene_root,
+                                     bool scene_tree_read_only) {
+    return node != nullptr &&
+           !scene_tree_read_only &&
+           node != scene_root &&
+           node->GetParent() != nullptr &&
+           !Node::IsInheritedSceneInstanceNode(node, scene_root) &&
+           node->GetParent()->CanEditChildren(node);
+}
 
 SceneEditorPanel::SceneEditorPanel()
 {
@@ -288,23 +402,22 @@ Node* SceneEditorPanel::GetAddChildTarget(Node* scene_root) const {
 
     auto* selected = Editor::GetInstance()->GetSelected();
     if (selected == nullptr || scene_root == nullptr) {
-        return scene_root;
+        return CanAddChildToNode(scene_root, scene_root, false) ? scene_root : nullptr;
     }
 
     if (selected == scene_root || scene_root->IsAncestorOf(selected)) {
-        if (Node::IsInsideSceneInstance(selected, scene_root) || !selected->CanEditChildren()) {
-            return scene_root->CanEditChildren() ? scene_root : nullptr;
+        if (!CanAddChildToNode(selected, scene_root, false)) {
+            return CanAddChildToNode(scene_root, scene_root, false) ? scene_root : nullptr;
         }
         return selected;
     }
 
-    return scene_root->CanEditChildren() ? scene_root : nullptr;
+    return CanAddChildToNode(scene_root, scene_root, false) ? scene_root : nullptr;
 }
 
 void SceneEditorPanel::RequestOpenAddChildDialog(Node* parent) {
-    if (Editor::GetInstance()->IsSceneTreeReadOnly() ||
-        parent == nullptr ||
-        !parent->CanEditChildren()) {
+    auto* editor = Editor::GetInstance();
+    if (!CanAddChildToNode(parent, editor->GetEditedSceneRoot(), editor->IsSceneTreeReadOnly())) {
         return;
     }
 
@@ -411,12 +524,7 @@ bool SceneEditorPanel::IsSceneInstanceNode(Node* node) const {
 
 bool SceneEditorPanel::CanDeleteNode(Node* node) const {
     auto* editor = Editor::GetInstance();
-    return node != nullptr &&
-           !editor->IsSceneTreeReadOnly() &&
-           node != editor->GetEditedSceneRoot() &&
-           node->GetParent() != nullptr &&
-           !Node::IsInheritedSceneInstanceNode(node, editor->GetEditedSceneRoot()) &&
-           node->GetParent()->CanEditChildren(node);
+    return CanDeleteNode(node, editor->GetEditedSceneRoot(), editor->IsSceneTreeReadOnly());
 }
 
 bool SceneEditorPanel::DeleteNode(Node* node) {
@@ -907,9 +1015,6 @@ bool SceneEditorPanel::NodeOrDescendantMatchesFilter(const Node* node, std::stri
     if (ContainsCaseInsensitive(node->GetName(), query)) {
         return true;
     }
-    if (node->GetSceneInstance().IsValid()) {
-        return false;
-    }
     for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
         if (NodeOrDescendantMatchesFilter(node->GetChild(static_cast<int>(i)), filter_query)) {
             return true;
@@ -938,11 +1043,15 @@ bool SceneEditorPanel::DrawNode(Node* node)
 
     if (show) {
         const bool read_only = editor->IsSceneTreeReadOnly();
-        const bool can_delete = CanDeleteNode(node);
+        const Node* edited_scene_root = read_only ? nullptr : editor->GetEditedSceneRoot();
+        const SceneTreeNodeDisplayInfo display_info = DescribeNode(node, edited_scene_root);
+        const bool can_delete = CanDeleteNode(node, edited_scene_root, read_only);
+        const bool can_rename = CanRenameNode(node, edited_scene_root, read_only);
+        const bool can_add_child = CanAddChildToNode(node, edited_scene_root, read_only);
         const Ref<PackedScene> scene_instance = node->GetSceneInstance();
         const Ref<PythonScript> python_script = node->GetScript();
         const bool has_script = python_script.IsValid();
-        const bool is_scene_instance = IsSceneInstanceNode(node);
+        const bool is_scene_instance = display_info.is_instance_root;
         const bool can_open_scene_instance = is_scene_instance && !scene_instance->GetPath().empty();
         const bool can_open_script = has_script && !python_script->GetPath().empty();
         auto* node_3d = Object::PointerCastTo<Node3D>(node);
@@ -953,20 +1062,33 @@ bool SceneEditorPanel::DrawNode(Node* node)
         bool script_icon_clicked = false;
         bool visibility_icon_clicked = false;
 
+        if (pending_reveal_node_ != nullptr &&
+            pending_reveal_node_ != node &&
+            node->IsAncestorOf(pending_reveal_node_)) {
+            ImGui::SetNextItemOpen(true);
+        }
+
         ImGui::PushID(node);
 
         ImGuiTreeNodeFlags node_flags = ((editor->GetSelected() == node) ? ImGuiTreeNodeFlags_Selected : 0);
-        node_flags |=  ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_OpenOnArrow |
-                       ImGuiTreeNodeFlags_FramePadding | ImGuiTreeNodeFlags_AllowOverlap | ImGuiTreeNodeFlags_SpanAvailWidth;
+        node_flags |= ImGuiTreeNodeFlags_OpenOnArrow |
+                      ImGuiTreeNodeFlags_FramePadding | ImGuiTreeNodeFlags_AllowOverlap | ImGuiTreeNodeFlags_SpanAvailWidth;
+        if (!is_scene_instance) {
+            node_flags |= ImGuiTreeNodeFlags_DefaultOpen;
+        }
 
-        const bool suppress_tree_push = node->GetChildCount() == 0 || is_scene_instance;
+        const bool suppress_tree_push = node->GetChildCount() == 0;
         if(suppress_tree_push) {
             node_flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
         }
 
         bool double_clicked = false;
         if(node == double_clicked_) {
-            double_clicked = true;
+            if (can_rename) {
+                double_clicked = true;
+            } else {
+                double_clicked_ = nullptr;
+            }
         }
 
         if(double_clicked)
@@ -1008,8 +1130,11 @@ bool SceneEditorPanel::DrawNode(Node* node)
         node_row_rect.Add(ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
         ImGui::SameLine();
         if(!double_clicked) {
+            const bool tinted_inherited = node_visible_in_tree && display_info.is_inherited;
             if (!node_visible_in_tree) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            } else if (tinted_inherited) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.68f, 0.84f, 0.96f, 1.0f));
             }
             ImGui::TextUnformatted(name.c_str());
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
@@ -1020,20 +1145,94 @@ bool SceneEditorPanel::DrawNode(Node* node)
                 if (node->GetParent() != nullptr) {
                     ImGui::Text("Parent: %s", node->GetParent()->GetName().c_str());
                 }
-                if (is_scene_instance && scene_instance.IsValid() && !scene_instance->GetPath().empty()) {
-                    ImGui::Text("Scene: %s", scene_instance->GetPath().c_str());
+                if (!display_info.source_scene_path.empty()) {
+                    ImGui::Text("Scene: %s", display_info.source_scene_path.c_str());
+                }
+                if (display_info.is_inside_instance && !display_info.relative_override_path.empty()) {
+                    ImGui::Text("Override Path: %s", display_info.relative_override_path.c_str());
+                }
+                if (display_info.is_inherited) {
+                    ImGui::TextUnformatted("Structure: Read-only (inherited from source scene)");
+                }
+                if (display_info.is_outermost_instance_root && display_info.subtree_override_count > 0) {
+                    ImGui::Text("Overrides: %zu", display_info.subtree_override_count);
+                } else if (display_info.direct_override_count > 0) {
+                    ImGui::Text("Node Overrides: %zu", display_info.direct_override_count);
+                }
+                const std::size_t problem_count =
+                        display_info.unresolved_override_count + display_info.rejected_override_count;
+                if (display_info.is_outermost_instance_root && problem_count > 0) {
+                    ImGui::Text("Override Warnings: %zu (%zu unresolved, %zu rejected)",
+                                problem_count,
+                                display_info.unresolved_override_count,
+                                display_info.rejected_override_count);
                 }
                 if (has_script && python_script.IsValid() && !python_script->GetPath().empty()) {
                     ImGui::Text("Script: %s", python_script->GetPath().c_str());
                 }
                 ImGui::Spacing();
-                ImGui::TextUnformatted(read_only
-                                               ? "Click to select. Double-click to focus the 3D view."
-                                               : "Click to select. Double-click to rename and focus the 3D view.");
+                ImGui::TextUnformatted(can_rename
+                                               ? "Click to select. Double-click to rename and focus the 3D view."
+                                               : "Click to select. Double-click to focus the 3D view.");
                 ImGui::EndTooltip();
             }
-            if (!node_visible_in_tree) {
+            if (!node_visible_in_tree || tinted_inherited) {
                 ImGui::PopStyleColor();
+            }
+
+            if (!read_only) {
+                if (display_info.is_outermost_instance_root) {
+                    DrawInlineBadge("Instance",
+                                    ImVec4(0.82f, 0.92f, 1.0f, 1.0f),
+                                    ImVec4(0.18f, 0.34f, 0.52f, 0.72f));
+                    if (display_info.subtree_override_count > 0) {
+                        const std::string label =
+                                display_info.subtree_override_count == 1
+                                        ? "1 Override"
+                                        : std::to_string(display_info.subtree_override_count) + " Overrides";
+                        DrawInlineBadge(label.c_str(),
+                                        ImVec4(0.90f, 0.96f, 1.0f, 1.0f),
+                                        ImVec4(0.16f, 0.45f, 0.78f, 0.85f));
+                    }
+                    const std::size_t problem_count =
+                            display_info.unresolved_override_count + display_info.rejected_override_count;
+                    if (problem_count > 0) {
+                        const std::string warn_label = "!" + std::to_string(problem_count);
+                        DrawInlineBadge(warn_label.c_str(),
+                                        ImVec4(1.0f, 0.94f, 0.78f, 1.0f),
+                                        ImVec4(0.76f, 0.44f, 0.10f, 0.90f));
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
+                            ImGui::SetTooltip("Instance has %zu unresolved and %zu rejected override(s). Select to inspect.",
+                                              display_info.unresolved_override_count,
+                                              display_info.rejected_override_count);
+                        }
+                    }
+                } else if (display_info.is_inherited) {
+                    if (display_info.is_instance_root) {
+                        DrawInlineBadge("Nested Instance",
+                                        ImVec4(0.78f, 0.89f, 0.96f, 1.0f),
+                                        ImVec4(0.18f, 0.30f, 0.42f, 0.65f));
+                    } else {
+                        DrawInlineBadge("Inherited",
+                                        ImVec4(0.72f, 0.83f, 0.92f, 0.95f),
+                                        ImVec4(0.20f, 0.28f, 0.36f, 0.50f));
+                    }
+                    if (display_info.direct_override_count > 0) {
+                        const std::string label =
+                                display_info.direct_override_count == 1
+                                        ? "1 Override"
+                                        : std::to_string(display_info.direct_override_count) + " Overrides";
+                        DrawInlineBadge(label.c_str(),
+                                        ImVec4(0.90f, 0.96f, 1.0f, 1.0f),
+                                        ImVec4(0.16f, 0.45f, 0.78f, 0.85f));
+                    }
+                    if (display_info.direct_rejected_override_count > 0) {
+                        const std::string warn_label = "!" + std::to_string(display_info.direct_rejected_override_count);
+                        DrawInlineBadge(warn_label.c_str(),
+                                        ImVec4(1.0f, 0.94f, 0.78f, 1.0f),
+                                        ImVec4(0.76f, 0.44f, 0.10f, 0.90f));
+                    }
+                }
             }
         }
         node_row_rect.Add(ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
@@ -1176,7 +1375,7 @@ bool SceneEditorPanel::DrawNode(Node* node)
         if(double_clicked) {
             auto value = name;
             ImGui::PushItemWidth(-1);
-            if(read_only) {
+            if(!can_rename) {
                 ImGui::TextUnformatted(name.c_str());
             } else if(ImGui::InputText("##Name", &value)) {
                 if (auto* context = editor->GetEngineContext()) {
@@ -1188,7 +1387,7 @@ bool SceneEditorPanel::DrawNode(Node* node)
 
         if(ImGui::BeginPopup("NodeContext")) {
             editor->SetSelected(node);
-            const bool disable_add_child = is_scene_instance || read_only || !node->CanEditChildren();
+            const bool disable_add_child = !can_add_child;
             if (disable_add_child) {
                 ImGui::BeginDisabled();
             }
@@ -1255,7 +1454,7 @@ bool SceneEditorPanel::DrawNode(Node* node)
             double_clicked_ = nullptr;
 
         if(!script_icon_clicked && !visibility_icon_clicked && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && node_row_hovered) {
-            double_clicked_ = read_only ? nullptr : node;
+            double_clicked_ = can_rename ? node : nullptr;
             editor->FocusSceneViewerPanel();
             if (auto* node_3d = Object::PointerCastTo<Node3D>(node)) {
                 Node3DEditor::GetInstance()->FocusNode(node_3d);
@@ -1420,8 +1619,17 @@ void SceneEditorPanel::OnImGuiContent()
     ImGui::BeginChild("Nodes");
 
     {
+        Node* current_selected = editor->GetSelected();
+        const ObjectID current_selected_id = current_selected != nullptr ? current_selected->GetInstanceId() : ObjectID{};
+        if (current_selected_id != last_revealed_selected_id_) {
+            pending_reveal_node_ = current_selected;
+            last_revealed_selected_id_ = current_selected_id;
+        } else {
+            pending_reveal_node_ = nullptr;
+        }
         ImGui::Indent();
         DrawNode(scene_root);
+        pending_reveal_node_ = nullptr;
     }
 
     AcceptSceneResourceDrop();

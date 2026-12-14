@@ -22,6 +22,8 @@ public:
 
     float GetHeight() const;
 
+    [[nodiscard]] bool ShouldCloneForRuntimeScene() const override { return true; }
+
 private:
     float radius_{0.5};
     float height_{1.0};

@@ -8,16 +8,26 @@
 
 #include <gobot/core/config/project_setting.hpp>
 #include <gobot/core/io/python_script.hpp>
+#include <gobot/core/io/resource_saver.hpp>
 #include <gobot/editor/python_script_sync.hpp>
 #include <gobot/editor/scene_play_session.hpp>
 #include <gobot/main/engine_context.hpp>
 #include <gobot/python/python_app_context.hpp>
+#include <gobot/scene/collision_shape_3d.hpp>
 #include <gobot/scene/joint_3d.hpp>
 #include <gobot/scene/link_3d.hpp>
+#include <gobot/scene/mesh_instance_3d.hpp>
 #include <gobot/scene/node_3d.hpp>
 #include <gobot/scene/node.hpp>
 #include <gobot/scene/robot_3d.hpp>
+#include <gobot/scene/resources/array_mesh.hpp>
+#include <gobot/scene/resources/convex_mesh_shape_3d.hpp>
+#include <gobot/scene/resources/joint_actuator_config.hpp>
+#include <gobot/scene/resources/material.hpp>
 #include <gobot/scene/resources/packed_scene.hpp>
+#include <gobot/scene/resources/primitive_mesh.hpp>
+#include <gobot/scene/resources/texture.hpp>
+#include <gobot/scene/resources/triangle_mesh_shape_3d.hpp>
 #include <gobot/scene/scene_initializer.hpp>
 #include <gobot/scene/scene_tree.hpp>
 #include <gobot/scene/window.hpp>
@@ -877,4 +887,878 @@ class Script(gobot.NodeScript):
     EXPECT_TRUE(mover_child->GetPosition().isApprox(Vector3::Zero(), 1.0e-6));
     EXPECT_FALSE(context->IsSceneDirty());
     EXPECT_FALSE(context->CanUndoSceneCommand());
+}
+
+TEST_F(TestScenePlaySession, p13c_play_mode_isolates_mutable_resources_and_preserves_shared_multisurface_mesh) {
+    using namespace gobot;
+
+    // Shared multi-surface ArrayMesh with two distinct per-surface materials.
+    auto shared_tex = MakeRef<Texture2D>();
+    auto mat_red = MakeRef<PBRMaterial3D>();
+    mat_red->SetAlbedo(Color(1.0f, 0.0f, 0.0f, 1.0f));
+    mat_red->SetAlbedoTexture(shared_tex);
+    auto mat_blue = MakeRef<PBRMaterial3D>();
+    mat_blue->SetAlbedo(Color(0.0f, 0.0f, 1.0f, 1.0f));
+
+    auto shared_multi_mesh = MakeRef<ArrayMesh>();
+    MeshSurfaceData surface0;
+    surface0.vertices = {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}};
+    surface0.indices = {0, 1, 2};
+    surface0.material = mat_red;
+    MeshSurfaceData surface1;
+    surface1.vertices = {{0.0, 0.0, 1.0}, {1.0, 0.0, 1.0}, {0.0, 1.0, 1.0}};
+    surface1.indices = {0, 1, 2};
+    surface1.material = mat_blue;
+    shared_multi_mesh->SetSurfaces({surface0, surface1});
+
+    // Geometry-only mesh (no initial materials) must still isolate runtime mesh wrapper while sharing CPU/GPU storage.
+    auto shared_geom_only = MakeRef<ArrayMesh>();
+    MeshSurfaceData geom_surface;
+    geom_surface.vertices = {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}};
+    geom_surface.indices = {0, 1, 2};
+    shared_geom_only->SetSurfaces({geom_surface});
+
+    // Material-less PrimitiveMesh must also isolate runtime wrapper while sharing CPU/GPU storage.
+    auto shared_plain_box = MakeRef<BoxMesh>();
+
+    // Shared PrimitiveMesh with a mutable mesh material.
+    auto shared_box = MakeRef<BoxMesh>();
+    auto box_mat = MakeRef<PBRMaterial3D>();
+    box_mat->SetAlbedo(Color(0.8f, 0.2f, 0.1f, 1.0f));
+    shared_box->SetMaterial(box_mat);
+
+    // Shared ConvexMeshShape3D and TriangleMeshShape3D wrapping a shared collision ArrayMesh.
+    auto shared_collider_mesh = MakeRef<ArrayMesh>();
+    MeshSurfaceData collider_surface;
+    collider_surface.vertices = {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
+    collider_surface.indices = {0, 1, 2, 0, 1, 3, 1, 2, 3, 2, 0, 3};
+    shared_collider_mesh->SetSurfaces({collider_surface});
+    auto shared_convex_shape = MakeRef<ConvexMeshShape3D>();
+    shared_convex_shape->SetMesh(shared_collider_mesh);
+    auto shared_tri_shape = MakeRef<TriangleMeshShape3D>();
+    shared_tri_shape->SetMesh(shared_collider_mesh);
+
+    // Shared node-level material and shared JointActuatorConfig.
+    auto shared_override_mat = MakeRef<PBRMaterial3D>();
+    shared_override_mat->SetAlbedo(Color(0.5f, 0.5f, 0.5f, 1.0f));
+    auto shared_actuator = MakeRef<JointActuatorConfig>();
+    shared_actuator->SetStrengthScale(1.0);
+    shared_actuator->SetCommandDelaySteps(2);
+
+    auto* src_robot = Object::New<Robot3D>();
+    src_robot->SetName("Bot");
+    auto* src_knee = Object::New<Joint3D>();
+    src_knee->SetName("Knee");
+    src_knee->SetActuatorConfig(shared_actuator);
+    src_robot->AddChild(src_knee);
+
+    auto* src_multi_visual = Object::New<MeshInstance3D>();
+    src_multi_visual->SetName("MultiSurfaceVisual");
+    src_multi_visual->SetMesh(shared_multi_mesh);
+    // Deliberately leave node-level material null so per-surface red/blue materials are active.
+    src_robot->AddChild(src_multi_visual);
+
+    auto* src_geom_visual = Object::New<MeshInstance3D>();
+    src_geom_visual->SetName("GeomOnlyVisual");
+    src_geom_visual->SetMesh(shared_geom_only);
+    src_robot->AddChild(src_geom_visual);
+
+    auto* src_plain_box_visual = Object::New<MeshInstance3D>();
+    src_plain_box_visual->SetName("PlainBoxVisual");
+    src_plain_box_visual->SetMesh(shared_plain_box);
+    src_robot->AddChild(src_plain_box_visual);
+
+    auto* src_box_visual = Object::New<MeshInstance3D>();
+    src_box_visual->SetName("BoxVisual");
+    src_box_visual->SetMesh(shared_box);
+    src_robot->AddChild(src_box_visual);
+
+    auto* src_shared_mat_visual = Object::New<MeshInstance3D>();
+    src_shared_mat_visual->SetName("SharedMatVisual");
+    src_shared_mat_visual->SetMesh(shared_multi_mesh);
+    src_shared_mat_visual->SetMaterial(shared_override_mat);
+    src_robot->AddChild(src_shared_mat_visual);
+
+    auto* src_convex_col = Object::New<CollisionShape3D>();
+    src_convex_col->SetName("ConvexCollider");
+    src_convex_col->SetShape(shared_convex_shape);
+    src_robot->AddChild(src_convex_col);
+
+    auto* src_tri_col = Object::New<CollisionShape3D>();
+    src_tri_col->SetName("TriCollider");
+    src_tri_col->SetShape(shared_tri_shape);
+    src_robot->AddChild(src_tri_col);
+
+    auto robot_asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(robot_asset->Pack(src_robot));
+    Object::Delete(src_robot);
+
+    // Instantiate two robots sharing the exact same multi-surface mesh, node material, and actuator config.
+    Node* edited_a = robot_asset->Instantiate();
+    Node* edited_b = robot_asset->Instantiate();
+    ASSERT_NE(edited_a, nullptr);
+    ASSERT_NE(edited_b, nullptr);
+    edited_a->SetName("Robot_A");
+    edited_b->SetName("Robot_B");
+    edited_a->SetSceneInstance(robot_asset);
+    edited_b->SetSceneInstance(robot_asset);
+    root->AddChild(edited_a);
+    root->AddChild(edited_b);
+
+    context->MarkSceneClean();
+    ASSERT_FALSE(context->IsSceneDirty());
+
+    ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+    Node* runtime_root = session.GetRuntimeRoot();
+    ASSERT_NE(runtime_root, nullptr);
+
+    auto* rt_a_multi = Object::PointerCastTo<MeshInstance3D>(
+            runtime_root->GetNodeOrNull(NodePath("Robot_A/MultiSurfaceVisual")));
+    auto* rt_b_multi = Object::PointerCastTo<MeshInstance3D>(
+            runtime_root->GetNodeOrNull(NodePath("Robot_B/MultiSurfaceVisual")));
+    auto* rt_a_geom = Object::PointerCastTo<MeshInstance3D>(
+            runtime_root->GetNodeOrNull(NodePath("Robot_A/GeomOnlyVisual")));
+    auto* rt_b_geom = Object::PointerCastTo<MeshInstance3D>(
+            runtime_root->GetNodeOrNull(NodePath("Robot_B/GeomOnlyVisual")));
+    auto* rt_a_plain_box = Object::PointerCastTo<MeshInstance3D>(
+            runtime_root->GetNodeOrNull(NodePath("Robot_A/PlainBoxVisual")));
+    auto* rt_b_plain_box = Object::PointerCastTo<MeshInstance3D>(
+            runtime_root->GetNodeOrNull(NodePath("Robot_B/PlainBoxVisual")));
+    auto* rt_a_box = Object::PointerCastTo<MeshInstance3D>(
+            runtime_root->GetNodeOrNull(NodePath("Robot_A/BoxVisual")));
+    auto* rt_b_box = Object::PointerCastTo<MeshInstance3D>(
+            runtime_root->GetNodeOrNull(NodePath("Robot_B/BoxVisual")));
+    auto* rt_a_shared = Object::PointerCastTo<MeshInstance3D>(
+            runtime_root->GetNodeOrNull(NodePath("Robot_A/SharedMatVisual")));
+    auto* rt_b_shared = Object::PointerCastTo<MeshInstance3D>(
+            runtime_root->GetNodeOrNull(NodePath("Robot_B/SharedMatVisual")));
+    auto* rt_a_knee = Object::PointerCastTo<Joint3D>(
+            runtime_root->GetNodeOrNull(NodePath("Robot_A/Knee")));
+    auto* rt_b_knee = Object::PointerCastTo<Joint3D>(
+            runtime_root->GetNodeOrNull(NodePath("Robot_B/Knee")));
+    auto* rt_a_convex_col = Object::PointerCastTo<CollisionShape3D>(
+            runtime_root->GetNodeOrNull(NodePath("Robot_A/ConvexCollider")));
+    auto* rt_b_convex_col = Object::PointerCastTo<CollisionShape3D>(
+            runtime_root->GetNodeOrNull(NodePath("Robot_B/ConvexCollider")));
+    auto* rt_a_tri_col = Object::PointerCastTo<CollisionShape3D>(
+            runtime_root->GetNodeOrNull(NodePath("Robot_A/TriCollider")));
+    auto* rt_b_tri_col = Object::PointerCastTo<CollisionShape3D>(
+            runtime_root->GetNodeOrNull(NodePath("Robot_B/TriCollider")));
+    ASSERT_NE(rt_a_multi, nullptr);
+    ASSERT_NE(rt_b_multi, nullptr);
+    ASSERT_NE(rt_a_geom, nullptr);
+    ASSERT_NE(rt_b_geom, nullptr);
+    ASSERT_NE(rt_a_plain_box, nullptr);
+    ASSERT_NE(rt_b_plain_box, nullptr);
+    ASSERT_NE(rt_a_box, nullptr);
+    ASSERT_NE(rt_b_box, nullptr);
+    ASSERT_NE(rt_a_shared, nullptr);
+    ASSERT_NE(rt_b_shared, nullptr);
+    ASSERT_NE(rt_a_knee, nullptr);
+    ASSERT_NE(rt_b_knee, nullptr);
+    ASSERT_NE(rt_a_convex_col, nullptr);
+    ASSERT_NE(rt_b_convex_col, nullptr);
+    ASSERT_NE(rt_a_tri_col, nullptr);
+    ASSERT_NE(rt_b_tri_col, nullptr);
+
+    // Initially material-less ArrayMesh and PrimitiveMesh get lightweight isolated wrappers
+    // sharing immutable MeshGeometry (single shared_ptr) and GPU cache IDs.
+    EXPECT_NE(rt_a_geom->GetMesh().Get(), shared_geom_only.Get());
+    EXPECT_NE(rt_b_geom->GetMesh().Get(), shared_geom_only.Get());
+    EXPECT_NE(rt_a_geom->GetMesh().Get(), rt_b_geom->GetMesh().Get());
+    EXPECT_EQ(rt_a_geom->GetMesh()->GetGeometryCacheId(), shared_geom_only->GetGeometryCacheId());
+    EXPECT_EQ(rt_b_geom->GetMesh()->GetGeometryCacheId(), shared_geom_only->GetGeometryCacheId());
+    EXPECT_EQ(rt_a_geom->GetMesh()->GetGeometry(), shared_geom_only->GetGeometry());
+    EXPECT_EQ(rt_b_geom->GetMesh()->GetGeometry(), shared_geom_only->GetGeometry());
+
+    // Assigning mesh_material on runtime Robot_A must not leak to Robot_B or the edited asset,
+    // and must keep immutable MeshGeometry and GPU cache ID shared.
+    auto rt_assigned_mat = MakeRef<PBRMaterial3D>();
+    rt_assigned_mat->SetAlbedo(Color(0.2f, 0.9f, 0.3f, 1.0f));
+    rt_a_geom->SetMeshMaterial(rt_assigned_mat);
+    EXPECT_EQ(rt_a_geom->GetMeshMaterial().Get(), rt_assigned_mat.Get());
+    EXPECT_FALSE(rt_b_geom->GetMeshMaterial().IsValid());
+    EXPECT_FALSE(shared_geom_only->GetMaterial().IsValid());
+    EXPECT_EQ(rt_a_geom->GetMesh()->GetGeometryCacheId(), shared_geom_only->GetGeometryCacheId());
+    EXPECT_EQ(rt_a_geom->GetMesh()->GetGeometry(), shared_geom_only->GetGeometry());
+
+    EXPECT_NE(rt_a_plain_box->GetMesh().Get(), shared_plain_box.Get());
+    EXPECT_NE(rt_a_plain_box->GetMesh().Get(), rt_b_plain_box->GetMesh().Get());
+    EXPECT_EQ(rt_a_plain_box->GetMesh()->GetGeometryCacheId(), shared_plain_box->GetGeometryCacheId());
+    EXPECT_EQ(rt_a_plain_box->GetMesh()->GetGeometry(), shared_plain_box->GetGeometry());
+    rt_a_plain_box->SetMeshMaterial(rt_assigned_mat);
+    EXPECT_EQ(rt_a_plain_box->GetMeshMaterial().Get(), rt_assigned_mat.Get());
+    EXPECT_FALSE(rt_b_plain_box->GetMeshMaterial().IsValid());
+    EXPECT_FALSE(shared_plain_box->GetMaterial().IsValid());
+    EXPECT_EQ(rt_a_plain_box->GetMesh()->GetGeometry(), shared_plain_box->GetGeometry());
+
+    // Multi-surface mesh shares both GPU cache ID and immutable MeshGeometry while isolating
+    // mutable per-surface materials and keeping heavy textures shared.
+    EXPECT_EQ(rt_a_multi->GetMesh()->GetGeometryCacheId(), shared_multi_mesh->GetGeometryCacheId());
+    EXPECT_EQ(rt_b_multi->GetMesh()->GetGeometryCacheId(), shared_multi_mesh->GetGeometryCacheId());
+    const auto rt_a_geom_snap = rt_a_multi->GetMesh()->GetGeometry();
+    const auto rt_b_geom_snap = rt_b_multi->GetMesh()->GetGeometry();
+    const auto shared_multi_geom_snap = shared_multi_mesh->GetGeometry();
+    ASSERT_NE(rt_a_geom_snap, nullptr);
+    ASSERT_NE(rt_b_geom_snap, nullptr);
+    ASSERT_NE(shared_multi_geom_snap, nullptr);
+    EXPECT_EQ(rt_a_geom_snap, shared_multi_geom_snap);
+    EXPECT_EQ(rt_b_geom_snap, shared_multi_geom_snap);
+    ASSERT_EQ(rt_a_geom_snap->surfaces.size(), 2u);
+    ASSERT_EQ(rt_b_geom_snap->surfaces.size(), 2u);
+    auto rt_a_surf0 = dynamic_pointer_cast<PBRMaterial3D>(rt_a_multi->GetMesh()->GetSurfaceMaterial(0));
+    auto rt_a_surf1 = dynamic_pointer_cast<PBRMaterial3D>(rt_a_multi->GetMesh()->GetSurfaceMaterial(1));
+    auto rt_b_surf0 = dynamic_pointer_cast<PBRMaterial3D>(rt_b_multi->GetMesh()->GetSurfaceMaterial(0));
+    auto rt_b_surf1 = dynamic_pointer_cast<PBRMaterial3D>(rt_b_multi->GetMesh()->GetSurfaceMaterial(1));
+    ASSERT_TRUE(rt_a_surf0.IsValid() && rt_a_surf1.IsValid());
+    ASSERT_TRUE(rt_b_surf0.IsValid() && rt_b_surf1.IsValid());
+    EXPECT_NE(rt_a_surf0.Get(), mat_red.Get());
+    EXPECT_NE(rt_a_surf0.Get(), rt_b_surf0.Get());
+    EXPECT_NE(rt_a_surf0.Get(), rt_a_surf1.Get());
+    EXPECT_EQ(rt_a_surf0->GetAlbedoTexture().Get(), shared_tex.Get());
+    EXPECT_FLOAT_EQ(rt_a_surf0->GetAlbedo().red(), 1.0f);
+    EXPECT_FLOAT_EQ(rt_a_surf1->GetAlbedo().blue(), 1.0f);
+
+    // Mutate Robot_A's surface[0] PBRMaterial3D IN PLACE during Play Mode.
+    rt_a_surf0->SetAlbedo(Color(0.0f, 1.0f, 0.0f, 1.0f));
+    EXPECT_FLOAT_EQ(rt_a_surf1->GetAlbedo().blue(), 1.0f);
+    EXPECT_FLOAT_EQ(rt_b_surf0->GetAlbedo().red(), 1.0f);
+    EXPECT_FLOAT_EQ(rt_b_surf1->GetAlbedo().blue(), 1.0f);
+    EXPECT_FLOAT_EQ(mat_red->GetAlbedo().red(), 1.0f);
+
+    // PrimitiveMesh (BoxMesh) shares GPU geometry cache ID while isolating in-place material mutation.
+    EXPECT_EQ(rt_a_box->GetMesh()->GetGeometryCacheId(), shared_box->GetGeometryCacheId());
+    EXPECT_EQ(rt_b_box->GetMesh()->GetGeometryCacheId(), shared_box->GetGeometryCacheId());
+    EXPECT_EQ(rt_a_box->GetMesh()->GetGeometry(), shared_box->GetGeometry());
+    auto rt_a_box_mat = dynamic_pointer_cast<PBRMaterial3D>(rt_a_box->GetMesh()->GetSurfaceMaterial(0));
+    auto rt_b_box_mat = dynamic_pointer_cast<PBRMaterial3D>(rt_b_box->GetMesh()->GetSurfaceMaterial(0));
+    ASSERT_TRUE(rt_a_box_mat.IsValid() && rt_b_box_mat.IsValid());
+    EXPECT_NE(rt_a_box_mat.Get(), box_mat.Get());
+    EXPECT_NE(rt_a_box_mat.Get(), rt_b_box_mat.Get());
+    rt_a_box_mat->SetAlbedo(Color(0.0f, 0.0f, 1.0f, 1.0f));
+    EXPECT_FLOAT_EQ(rt_b_box_mat->GetAlbedo().red(), 0.8f);
+    EXPECT_FLOAT_EQ(box_mat->GetAlbedo().red(), 0.8f);
+
+    // Mutable node-level resources are cloned per runtime node (isolated from sibling and edited scene).
+    ASSERT_TRUE(rt_a_shared->GetMaterial().IsValid());
+    ASSERT_TRUE(rt_b_shared->GetMaterial().IsValid());
+    EXPECT_NE(rt_a_shared->GetMaterial().Get(), shared_override_mat.Get());
+    EXPECT_NE(rt_b_shared->GetMaterial().Get(), shared_override_mat.Get());
+    EXPECT_NE(rt_a_shared->GetMaterial().Get(), rt_b_shared->GetMaterial().Get());
+
+    ASSERT_TRUE(rt_a_knee->GetActuatorConfig().IsValid());
+    ASSERT_TRUE(rt_b_knee->GetActuatorConfig().IsValid());
+    EXPECT_NE(rt_a_knee->GetActuatorConfig().Get(), shared_actuator.Get());
+    EXPECT_NE(rt_b_knee->GetActuatorConfig().Get(), shared_actuator.Get());
+    EXPECT_NE(rt_a_knee->GetActuatorConfig().Get(), rt_b_knee->GetActuatorConfig().Get());
+
+    // Also verify replacing node-level material and mutating shared override material & actuator config.
+    auto rt_green = MakeRef<PBRMaterial3D>();
+    rt_green->SetAlbedo(Color(0.0f, 1.0f, 0.0f, 1.0f));
+    rt_a_multi->SetMaterial(rt_green);
+
+    auto rt_a_shared_pbr = dynamic_pointer_cast<PBRMaterial3D>(rt_a_shared->GetMaterial());
+    ASSERT_TRUE(rt_a_shared_pbr.IsValid());
+    rt_a_shared_pbr->SetAlbedo(Color(1.0f, 1.0f, 0.0f, 1.0f));
+    rt_a_knee->GetActuatorConfig()->SetStrengthScale(0.25);
+
+    // Collision mesh shapes (ConvexMeshShape3D & TriangleMeshShape3D) isolate both shape and nested Mesh
+    // while sharing COW CPU vertices/indices until geometry mutates.
+    auto rt_a_convex_shape = dynamic_pointer_cast<ConvexMeshShape3D>(rt_a_convex_col->GetShape());
+    auto rt_b_convex_shape = dynamic_pointer_cast<ConvexMeshShape3D>(rt_b_convex_col->GetShape());
+    auto rt_a_tri_shape = dynamic_pointer_cast<TriangleMeshShape3D>(rt_a_tri_col->GetShape());
+    auto rt_b_tri_shape = dynamic_pointer_cast<TriangleMeshShape3D>(rt_b_tri_col->GetShape());
+    ASSERT_TRUE(rt_a_convex_shape.IsValid() && rt_b_convex_shape.IsValid());
+    ASSERT_TRUE(rt_a_tri_shape.IsValid() && rt_b_tri_shape.IsValid());
+    EXPECT_NE(rt_a_convex_shape.Get(), shared_convex_shape.Get());
+    EXPECT_NE(rt_a_convex_shape.Get(), rt_b_convex_shape.Get());
+    EXPECT_NE(rt_a_tri_shape.Get(), shared_tri_shape.Get());
+    auto rt_a_convex_mesh = dynamic_pointer_cast<ArrayMesh>(rt_a_convex_shape->GetMesh());
+    auto rt_b_convex_mesh = dynamic_pointer_cast<ArrayMesh>(rt_b_convex_shape->GetMesh());
+    auto rt_a_tri_mesh = dynamic_pointer_cast<ArrayMesh>(rt_a_tri_shape->GetMesh());
+    auto rt_b_tri_mesh = dynamic_pointer_cast<ArrayMesh>(rt_b_tri_shape->GetMesh());
+    ASSERT_TRUE(rt_a_convex_mesh.IsValid() && rt_b_convex_mesh.IsValid());
+    ASSERT_TRUE(rt_a_tri_mesh.IsValid() && rt_b_tri_mesh.IsValid());
+    EXPECT_NE(rt_a_convex_mesh.Get(), shared_collider_mesh.Get());
+    EXPECT_NE(rt_a_convex_mesh.Get(), rt_b_convex_mesh.Get());
+    EXPECT_NE(rt_a_tri_mesh.Get(), shared_collider_mesh.Get());
+    EXPECT_EQ(rt_a_convex_mesh->GetGeometry(), shared_collider_mesh->GetGeometry());
+    EXPECT_EQ(rt_a_tri_mesh->GetGeometry(), shared_collider_mesh->GetGeometry());
+    EXPECT_TRUE(session.OwnsRuntimeResource(rt_a_convex_shape.Get()));
+    EXPECT_TRUE(session.OwnsRuntimeResource(rt_a_convex_mesh.Get()));
+    EXPECT_TRUE(session.OwnsRuntimeResource(rt_a_tri_shape.Get()));
+    EXPECT_TRUE(session.OwnsRuntimeResource(rt_a_tri_mesh.Get()));
+
+    // Mutating Robot_A's runtime collision meshes via SetSurfaces() must not leak to Robot_B or edited assets.
+    MeshSurfaceData mutated_col_surface;
+    mutated_col_surface.vertices = {{9.0, 9.0, 9.0}, {10.0, 9.0, 9.0}, {9.0, 10.0, 9.0}};
+    mutated_col_surface.indices = {0, 1, 2};
+    rt_a_convex_mesh->SetSurfaces({mutated_col_surface});
+    rt_a_tri_mesh->SetSurfaces({mutated_col_surface});
+    EXPECT_TRUE(rt_a_convex_mesh->GetGeometry()->surfaces.front().vertices[0].isApprox(
+            Vector3{9.0, 9.0, 9.0}, 1.0e-5));
+    EXPECT_TRUE(rt_b_convex_mesh->GetGeometry()->surfaces.front().vertices[0].isApprox(Vector3::Zero(), 1.0e-5));
+    EXPECT_TRUE(rt_b_tri_mesh->GetGeometry()->surfaces.front().vertices[0].isApprox(Vector3::Zero(), 1.0e-5));
+    EXPECT_TRUE(shared_collider_mesh->GetGeometry()->surfaces.front().vertices[0].isApprox(
+            Vector3::Zero(), 1.0e-5));
+    EXPECT_EQ(shared_collider_mesh->GetGeometry()->surfaces.front().vertices.size(), 4u);
+
+    // Runtime Robot_B must retain its original materials, distinct multi-surface materials, and actuator config.
+    EXPECT_FALSE(rt_b_multi->GetMaterial().IsValid());
+    ASSERT_EQ(rt_b_multi->GetMesh()->GetSurfaceCount(), 2u);
+    EXPECT_FLOAT_EQ(
+            dynamic_pointer_cast<PBRMaterial3D>(rt_b_multi->GetMesh()->GetSurfaceMaterial(0))->GetAlbedo().red(),
+            1.0f);
+    EXPECT_FLOAT_EQ(
+            dynamic_pointer_cast<PBRMaterial3D>(rt_b_multi->GetMesh()->GetSurfaceMaterial(1))->GetAlbedo().blue(),
+            1.0f);
+
+    auto rt_b_shared_pbr = dynamic_pointer_cast<PBRMaterial3D>(rt_b_shared->GetMaterial());
+    ASSERT_TRUE(rt_b_shared_pbr.IsValid());
+    EXPECT_FLOAT_EQ(rt_b_shared_pbr->GetAlbedo().red(), 0.5f);
+    EXPECT_FLOAT_EQ(rt_b_shared_pbr->GetAlbedo().green(), 0.5f);
+    EXPECT_DOUBLE_EQ(rt_b_knee->GetActuatorConfig()->GetStrengthScale(), 1.0);
+
+    session.Stop();
+
+    // After Stop, edited scene and shared multi-surface mesh must retain exact original materials and per-surface differences.
+    auto* ed_a_multi = Object::PointerCastTo<MeshInstance3D>(edited_a->GetNodeOrNull(NodePath("MultiSurfaceVisual")));
+    auto* ed_b_multi = Object::PointerCastTo<MeshInstance3D>(edited_b->GetNodeOrNull(NodePath("MultiSurfaceVisual")));
+    auto* ed_a_shared = Object::PointerCastTo<MeshInstance3D>(edited_a->GetNodeOrNull(NodePath("SharedMatVisual")));
+    auto* ed_a_knee = Object::PointerCastTo<Joint3D>(edited_a->GetNodeOrNull(NodePath("Knee")));
+    ASSERT_NE(ed_a_multi, nullptr);
+    ASSERT_NE(ed_b_multi, nullptr);
+    ASSERT_NE(ed_a_shared, nullptr);
+    ASSERT_NE(ed_a_knee, nullptr);
+
+    EXPECT_FALSE(ed_a_multi->GetMaterial().IsValid());
+    EXPECT_FALSE(ed_b_multi->GetMaterial().IsValid());
+    const auto edited_surfaces = shared_multi_mesh->GetSurfaces();
+    ASSERT_EQ(edited_surfaces.size(), 2u);
+    EXPECT_EQ(edited_surfaces[0].material.Get(), mat_red.Get());
+    EXPECT_EQ(edited_surfaces[1].material.Get(), mat_blue.Get());
+    EXPECT_FLOAT_EQ(mat_red->GetAlbedo().red(), 1.0f);
+    EXPECT_FLOAT_EQ(mat_blue->GetAlbedo().blue(), 1.0f);
+    EXPECT_FLOAT_EQ(box_mat->GetAlbedo().red(), 0.8f);
+    EXPECT_FALSE(shared_geom_only->GetMaterial().IsValid());
+    EXPECT_FALSE(shared_geom_only->GetSurfaceMaterial(0).IsValid());
+    EXPECT_EQ(shared_convex_shape->GetMesh().Get(), shared_collider_mesh.Get());
+    EXPECT_EQ(shared_tri_shape->GetMesh().Get(), shared_collider_mesh.Get());
+    EXPECT_EQ(shared_collider_mesh->GetGeometry()->surfaces.front().vertices.size(), 4u);
+    EXPECT_TRUE(shared_collider_mesh->GetGeometry()->surfaces.front().vertices[0].isApprox(
+            Vector3::Zero(), 1.0e-5));
+    EXPECT_FALSE(shared_plain_box->GetMaterial().IsValid());
+    EXPECT_FALSE(shared_plain_box->GetSurfaceMaterial(0).IsValid());
+
+    EXPECT_EQ(ed_a_shared->GetMaterial().Get(), shared_override_mat.Get());
+    EXPECT_FLOAT_EQ(shared_override_mat->GetAlbedo().red(), 0.5f);
+    EXPECT_FLOAT_EQ(shared_override_mat->GetAlbedo().green(), 0.5f);
+
+    EXPECT_EQ(ed_a_knee->GetActuatorConfig().Get(), shared_actuator.Get());
+    EXPECT_DOUBLE_EQ(shared_actuator->GetStrengthScale(), 1.0);
+    EXPECT_FALSE(context->IsSceneDirty());
+}
+
+TEST_F(TestScenePlaySession, p13c_play_script_cannot_undo_redo_or_mutate_edited_scene_context) {
+    using namespace gobot;
+
+    auto* target = Object::New<Node3D>();
+    target->SetName("Target");
+    root->AddChild(target);
+
+    ASSERT_TRUE(context->ExecuteSceneCommand(
+            std::make_unique<SetNodePropertyCommand>(
+                    target->GetInstanceId(), "position", Vector3(5.0, 0.0, 0.0))));
+    context->MarkSceneClean();
+    ASSERT_FALSE(context->IsSceneDirty());
+    ASSERT_TRUE(context->CanUndoSceneCommand());
+    ASSERT_NEAR(target->GetPosition().x(), 5.0, 1.0e-6);
+    const std::size_t command_version_before = context->GetSceneCommandVersion();
+
+    auto script = MakeScript("scripts/try_undo_in_play.py", R"PY(
+import gobot
+
+class Script(gobot.NodeScript):
+    def _check_blocked(self):
+        assert gobot.undo() is False
+        assert gobot.redo() is False
+        assert self.context.can_undo is False
+        assert self.context.can_redo is False
+        assert self.context.undo() is False
+        assert self.context.redo() is False
+        for fn in (
+            lambda: self.context.begin_transaction("blocked"),
+            lambda: self.context.clear_scene(),
+            lambda: self.context.load_scene("res://scene.jscn"),
+            lambda: self.context.mark_scene_clean(),
+        ):
+            threw = False
+            try:
+                fn()
+            except RuntimeError:
+                threw = True
+            assert threw, "expected RuntimeError during Play Mode"
+        threw_tx = False
+        try:
+            with gobot.transaction("blocked"):
+                pass
+        except RuntimeError:
+            threw_tx = True
+        assert threw_tx, "expected RuntimeError from gobot.transaction during Play Mode"
+
+    def _ready(self):
+        self._check_blocked()
+
+    def _process(self, dt):
+        self._check_blocked()
+
+    def _exit_tree(self):
+        self._check_blocked()
+)PY");
+    target->SetScript(script);
+
+    ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+    EXPECT_TRUE(context->IsScenePlayActive());
+    EXPECT_FALSE(context->CanUndoSceneCommand());
+    EXPECT_FALSE(context->UndoSceneCommand());
+    EXPECT_FALSE(context->RedoSceneCommand());
+    EXPECT_FALSE(context->BeginSceneTransaction("cpp_blocked"));
+    EXPECT_FALSE(context->IsSceneDirty());
+    EXPECT_NEAR(target->GetPosition().x(), 5.0, 1.0e-6);
+    EXPECT_EQ(context->GetSceneCommandVersion(), command_version_before);
+
+    session.NotifyProcess(0.016);
+    EXPECT_TRUE(session.GetLastError().empty()) << session.GetLastError();
+    EXPECT_FALSE(context->IsSceneDirty());
+    EXPECT_NEAR(target->GetPosition().x(), 5.0, 1.0e-6);
+    EXPECT_EQ(context->GetSceneCommandVersion(), command_version_before);
+
+    session.Stop();
+    EXPECT_TRUE(session.GetLastError().empty()) << session.GetLastError();
+    EXPECT_FALSE(context->IsScenePlayActive());
+    EXPECT_FALSE(context->IsSceneDirty());
+    EXPECT_NEAR(target->GetPosition().x(), 5.0, 1.0e-6);
+    EXPECT_EQ(context->GetSceneCommandVersion(), command_version_before);
+
+    // Once Play stops, normal Undo works again and restores the edited node position.
+    EXPECT_TRUE(context->CanUndoSceneCommand());
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_NEAR(target->GetPosition().x(), 0.0, 1.0e-6);
+}
+
+TEST_F(TestScenePlaySession, p13c_play_script_cannot_escape_runtime_tree_or_build_edited_world) {
+    using namespace gobot;
+
+    auto* target = Object::New<Node3D>();
+    target->SetName("Target");
+    target->SetPosition({5.0, 0.0, 0.0});
+    root->AddChild(target);
+
+    auto* sibling = Object::New<Node3D>();
+    sibling->SetName("Sibling");
+    sibling->SetPosition({2.0, 0.0, 0.0});
+    root->AddChild(sibling);
+
+    const std::uint64_t edited_target_id = static_cast<std::uint64_t>(target->GetInstanceId());
+    const std::string script_source =
+            "import gobot\n"
+            "\n"
+            "EDITED_TARGET_ID = " + std::to_string(edited_target_id) + "\n"
+            "\n"
+            "class Script(gobot.NodeScript):\n"
+            "    def _assert_sealed(self):\n"
+            "        assert self.get_root().parent is None\n"
+            "        for bad_path in (\n"
+            "            '../..',\n"
+            "            '../../..',\n"
+            "            '../../../EditedRoot/Target',\n"
+            "            '/root/EditedRoot/Target',\n"
+            "            '/root',\n"
+            "        ):\n"
+            "            assert self.node.find(bad_path) is None, bad_path\n"
+            "        for bad_root_path in (\n"
+            "            '..',\n"
+            "            '../..',\n"
+            "            '../../EditedRoot/Target',\n"
+            "            '/root/EditedRoot/Target',\n"
+            "        ):\n"
+            "            assert self.get_root().find(bad_root_path) is None, bad_root_path\n"
+            "        assert self.get_node('/../../EditedRoot/Target') is None\n"
+            "        assert gobot._node_from_id(EDITED_TARGET_ID) is None\n"
+            "        removed_root = False\n"
+            "        try:\n"
+            "            self.get_root().remove(delete=True)\n"
+            "        except ValueError:\n"
+            "            removed_root = True\n"
+            "        assert removed_root, 'must not remove play runtime root'\n"
+            "        prev_backend = self.context.backend_type\n"
+            "        for fn in (\n"
+            "            lambda: self.context.build_world(gobot.PhysicsBackendType.MuJoCoCpu),\n"
+            "            lambda: self.context.rebuild_world(),\n"
+            "            lambda: self.context.clear_world(),\n"
+            "            lambda: self.context.set_project_path('/tmp'),\n"
+            "            lambda: self.context.configure_batch_world(2),\n"
+            "        ):\n"
+            "            threw = False\n"
+            "            try:\n"
+            "                fn()\n"
+            "            except RuntimeError:\n"
+            "                threw = True\n"
+            "            assert threw, 'expected RuntimeError for world/context mutation during Play'\n"
+            "        assert self.context.backend_type == prev_backend\n"
+            "\n"
+            "    def _ready(self):\n"
+            "        self._assert_sealed()\n"
+            "        runtime_sibling = self.node.find('../Sibling')\n"
+            "        assert runtime_sibling is not None\n"
+            "        runtime_sibling.position = (99.0, 0.0, 0.0)\n"
+            "\n"
+            "    def _process(self, dt):\n"
+            "        del dt\n"
+            "        self._assert_sealed()\n"
+            "\n"
+            "    def _exit_tree(self):\n"
+            "        self._assert_sealed()\n";
+
+    auto script = MakeScript("scripts/escape_probe.py", script_source);
+    target->SetScript(script);
+
+    ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+    EXPECT_TRUE(session.GetLastError().empty()) << session.GetLastError();
+    EXPECT_FALSE(context->BuildWorld());
+    EXPECT_FALSE(context->RebuildWorld());
+    EXPECT_FALSE(simulation_server->HasWorld());
+    EXPECT_EQ(simulation_server->GetSceneRoot(), nullptr);
+
+    // Runtime clone sibling was updated, edited scene remains completely untouched.
+    auto* runtime_sibling = Object::PointerCastTo<Node3D>(
+            session.GetRuntimeRoot()->GetNodeOrNull(NodePath("Sibling")));
+    ASSERT_NE(runtime_sibling, nullptr);
+    EXPECT_NEAR(runtime_sibling->GetPosition().x(), 99.0, 1.0e-6);
+    EXPECT_NEAR(sibling->GetPosition().x(), 2.0, 1.0e-6);
+    EXPECT_NEAR(target->GetPosition().x(), 5.0, 1.0e-6);
+
+    session.NotifyProcess(0.016);
+    EXPECT_TRUE(session.GetLastError().empty()) << session.GetLastError();
+
+    session.Stop();
+    EXPECT_TRUE(session.GetLastError().empty()) << session.GetLastError();
+    EXPECT_FALSE(context->IsScenePlayActive());
+    EXPECT_FALSE(context->IsSceneDirty());
+    EXPECT_FALSE(simulation_server->HasWorld());
+    EXPECT_EQ(simulation_server->GetSceneRoot(), nullptr);
+    EXPECT_NEAR(target->GetPosition().x(), 5.0, 1.0e-6);
+    EXPECT_NEAR(sibling->GetPosition().x(), 2.0, 1.0e-6);
+}
+
+TEST_F(TestScenePlaySession, p13c_play_lock_blocks_backend_type_switch_and_preserves_existing_world) {
+    using namespace gobot;
+
+    auto* target = Object::New<Node3D>();
+    target->SetName("Target");
+    root->AddChild(target);
+
+    // Build an existing physics world on the edited context before starting Play.
+    ASSERT_TRUE(context->SetBackendType(PhysicsBackendType::Null));
+    ASSERT_TRUE(context->BuildWorld());
+    ASSERT_TRUE(context->HasWorld());
+    ASSERT_EQ(context->GetBackendType(), PhysicsBackendType::Null);
+
+    const std::string script_source =
+            "import gobot\n"
+            "\n"
+            "class Script(gobot.NodeScript):\n"
+            "    def _assert_backend_locked(self):\n"
+            "        assert self.context.backend_type == gobot.PhysicsBackendType.Null\n"
+            "        assert self.context.has_world is True\n"
+            "        threw = False\n"
+            "        try:\n"
+            "            self.context.backend_type = gobot.PhysicsBackendType.MuJoCoCpu\n"
+            "        except RuntimeError:\n"
+            "            threw = True\n"
+            "        assert threw, 'expected RuntimeError when switching backend_type during Play'\n"
+            "        assert self.context.backend_type == gobot.PhysicsBackendType.Null\n"
+            "        assert self.context.has_world is True\n"
+            "\n"
+            "    def _ready(self):\n"
+            "        self._assert_backend_locked()\n"
+            "\n"
+            "    def _process(self, dt):\n"
+            "        del dt\n"
+            "        self._assert_backend_locked()\n"
+            "\n"
+            "    def _exit_tree(self):\n"
+            "        self._assert_backend_locked()\n";
+
+    target->SetScript(MakeScript("scripts/backend_lock_probe.py", script_source));
+
+    ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+    EXPECT_TRUE(session.GetLastError().empty()) << session.GetLastError();
+    EXPECT_TRUE(context->IsScenePlayActive());
+    EXPECT_EQ(context->GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_TRUE(context->HasWorld());
+
+    // C++ EngineContext::SetBackendType must also refuse switching while Play lock is active
+    // and must NOT clear the existing physics world.
+    EXPECT_FALSE(context->SetBackendType(PhysicsBackendType::MuJoCoCpu));
+    EXPECT_EQ(context->GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_TRUE(context->HasWorld());
+
+    session.NotifyProcess(0.016);
+    EXPECT_TRUE(session.GetLastError().empty()) << session.GetLastError();
+    EXPECT_EQ(context->GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_TRUE(context->HasWorld());
+
+    session.Stop();
+    EXPECT_TRUE(session.GetLastError().empty()) << session.GetLastError();
+    EXPECT_FALSE(context->IsScenePlayActive());
+    EXPECT_EQ(context->GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_TRUE(context->HasWorld());
+
+    // Once Play stops, backend switching works again normally.
+    EXPECT_TRUE(context->SetBackendType(PhysicsBackendType::MuJoCoCpu));
+    EXPECT_EQ(context->GetBackendType(), PhysicsBackendType::MuJoCoCpu);
+    EXPECT_FALSE(context->HasWorld());
+}
+
+TEST_F(TestScenePlaySession, p13c_declared_play_backend_applies_before_ready_restores_on_stop_and_keeps_lock) {
+    using namespace gobot;
+
+    // 1. A script declaring play_backend = Null runs with Null backend during Play while keeping
+    //    runtime backend_type switching locked, and restores the prior backend on Stop.
+    auto* target = Object::New<Node3D>();
+    target->SetName("DeclarativeTarget");
+    root->AddChild(target);
+
+    const std::string ok_script = R"PY(
+import gobot
+
+class Script(gobot.NodeScript):
+    play_backend = gobot.PhysicsBackendType.Null
+
+    def _assert_declared_and_locked(self):
+        assert self.context.backend_type == gobot.PhysicsBackendType.Null
+        threw = False
+        try:
+            self.context.backend_type = gobot.PhysicsBackendType.MuJoCoCpu
+        except RuntimeError:
+            threw = True
+        assert threw, "expected RuntimeError when switching backend_type during Play"
+        assert self.context.backend_type == gobot.PhysicsBackendType.Null
+
+    def _ready(self):
+        self._assert_declared_and_locked()
+
+    def _process(self, dt):
+        del dt
+        self._assert_declared_and_locked()
+
+    def _exit_tree(self):
+        self._assert_declared_and_locked()
+)PY";
+    target->SetScript(MakeScript("scripts/declared_null_backend.py", ok_script));
+
+    ASSERT_TRUE(context->SetBackendType(PhysicsBackendType::MuJoCoCpu));
+    ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+    EXPECT_TRUE(session.GetLastError().empty()) << session.GetLastError();
+    EXPECT_TRUE(context->IsScenePlayActive());
+    EXPECT_EQ(context->GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_FALSE(context->SetBackendType(PhysicsBackendType::MuJoCoCpu));
+    EXPECT_EQ(context->GetBackendType(), PhysicsBackendType::Null);
+
+    session.NotifyProcess(0.016);
+    EXPECT_TRUE(session.GetLastError().empty()) << session.GetLastError();
+
+    session.Stop();
+    EXPECT_FALSE(context->IsScenePlayActive());
+    EXPECT_EQ(context->GetBackendType(), PhysicsBackendType::MuJoCoCpu);
+
+    // 2. If _ready() fails after applying a declared backend, Stop/cleanup restores the previous backend.
+    const std::string fail_ready_script = R"PY(
+import gobot
+
+class Script(gobot.NodeScript):
+    play_backend = gobot.PhysicsBackendType.Null
+
+    def _ready(self):
+        assert self.context.backend_type == gobot.PhysicsBackendType.Null
+        raise RuntimeError("ready failed after declared backend")
+)PY";
+    target->SetScript(MakeScript("scripts/declared_fail_ready.py", fail_ready_script));
+    EXPECT_FALSE(session.Start(root, context.get()));
+    EXPECT_FALSE(context->IsScenePlayActive());
+    EXPECT_EQ(context->GetBackendType(), PhysicsBackendType::MuJoCoCpu);
+
+    // 3. Invalid play_backend attribute fails Start cleanly without changing backend or leaking lock.
+    const std::string bad_attr_script = R"PY(
+import gobot
+
+class Script(gobot.NodeScript):
+    play_backend = "Null"
+)PY";
+    target->SetScript(MakeScript("scripts/declared_bad_attr.py", bad_attr_script));
+    EXPECT_FALSE(session.Start(root, context.get()));
+    EXPECT_NE(session.GetLastError().find("play_backend"), std::string::npos);
+    EXPECT_FALSE(context->IsScenePlayActive());
+    EXPECT_EQ(context->GetBackendType(), PhysicsBackendType::MuJoCoCpu);
+
+    // 4. Conflicting play_backend declarations across sibling scripts fail Start cleanly.
+    auto* conflict = Object::New<Node3D>();
+    conflict->SetName("ConflictTarget");
+    root->AddChild(conflict);
+    target->SetScript(MakeScript("scripts/declared_conflict_a.py", R"PY(
+import gobot
+
+class Script(gobot.NodeScript):
+    play_backend = gobot.PhysicsBackendType.Null
+)PY"));
+    conflict->SetScript(MakeScript("scripts/declared_conflict_b.py", R"PY(
+import gobot
+
+class Script(gobot.NodeScript):
+    play_backend = gobot.PhysicsBackendType.MuJoCoCpu
+)PY"));
+    EXPECT_FALSE(session.Start(root, context.get()));
+    EXPECT_NE(session.GetLastError().find("Conflicting"), std::string::npos);
+    EXPECT_FALSE(context->IsScenePlayActive());
+    EXPECT_EQ(context->GetBackendType(), PhysicsBackendType::MuJoCoCpu);
+
+    // 5. Coal-free on-disk .jscn + external .py fixture always verifies declared play_backend
+    //    across LoadScene -> Start -> NotifyProcess -> Stop regardless of GOB_BUILD_COAL.
+    conflict->SetScript(Ref<PythonScript>{});
+    target->SetScript(MakeScript("scripts/declared_disk_fixture.py", R"PY(
+import gobot
+
+class Script(gobot.NodeScript):
+    play_backend = gobot.PhysicsBackendType.Null
+
+    def _ready(self):
+        assert self.context.backend_type == gobot.PhysicsBackendType.Null
+        self.steps = 0
+
+    def _process(self, dt):
+        del dt
+        assert self.context.backend_type == gobot.PhysicsBackendType.Null
+        self.steps += 1
+)PY"));
+    auto packed_world = MakeRef<PackedScene>();
+    ASSERT_TRUE(packed_world->Pack(root));
+    ASSERT_TRUE(ResourceSaver::Save(packed_world, "res://declared_world.jscn"));
+    ASSERT_TRUE(context->LoadScene("res://declared_world.jscn")) << context->GetLastError();
+    root = Object::PointerCastTo<Node3D>(context->GetSceneRoot());
+    ASSERT_NE(root, nullptr);
+    ASSERT_TRUE(context->SetBackendType(PhysicsBackendType::MuJoCoCpu)) << context->GetLastError();
+
+    ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+    EXPECT_TRUE(context->IsScenePlayActive());
+    EXPECT_EQ(context->GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_FALSE(context->SetBackendType(PhysicsBackendType::MuJoCoCpu));
+    session.NotifyProcess(0.016);
+    EXPECT_TRUE(session.GetLastError().empty()) << session.GetLastError();
+    session.Stop();
+    EXPECT_FALSE(context->IsScenePlayActive());
+    EXPECT_EQ(context->GetBackendType(), PhysicsBackendType::MuJoCoCpu);
+}
+
+TEST_F(TestScenePlaySession, p13c_tracked_planning_examples_start_step_and_stop_in_play_session) {
+#ifndef GOBOT_HAS_COAL
+    GTEST_SKIP() << "Skipping planning examples Play integration test: Coal support is not enabled (GOB_BUILD_COAL=OFF).";
+#else
+    using namespace gobot;
+
+    const std::filesystem::path examples_root = std::filesystem::path(GOBOT_ROOT_DIR) / "examples";
+    const std::vector<std::string> example_names = {
+            "panda_trajopt",
+            "container_unloading",
+            "reactive_replanning",
+    };
+
+    for (const std::string& example_name : example_names) {
+        SCOPED_TRACE(example_name);
+        const std::filesystem::path example_dir = examples_root / example_name;
+        ASSERT_TRUE(std::filesystem::exists(example_dir / "world.jscn"))
+                << "Missing tracked example scene: " << (example_dir / "world.jscn").string();
+
+        ASSERT_TRUE(context->SetProjectPath(example_dir.string())) << context->GetLastError();
+        ASSERT_TRUE(context->LoadScene("res://world.jscn")) << context->GetLastError();
+        ASSERT_NE(context->GetSceneRoot(), nullptr);
+        ASSERT_TRUE(context->SetBackendType(PhysicsBackendType::MuJoCoCpu)) << context->GetLastError();
+
+        ASSERT_TRUE(session.Start(context->GetSceneRoot(), context.get()))
+                << "Example '" << example_name << "' failed to start Play: " << session.GetLastError();
+        EXPECT_TRUE(session.GetLastError().empty()) << session.GetLastError();
+        EXPECT_TRUE(context->IsScenePlayActive());
+        EXPECT_EQ(context->GetBackendType(), PhysicsBackendType::Null);
+        EXPECT_FALSE(context->SetBackendType(PhysicsBackendType::MuJoCoCpu));
+
+        session.NotifyProcess(0.016);
+        EXPECT_TRUE(session.GetLastError().empty())
+                << "Example '" << example_name << "' failed during _process: " << session.GetLastError();
+
+        session.Stop();
+        EXPECT_FALSE(context->IsScenePlayActive());
+        EXPECT_EQ(context->GetBackendType(), PhysicsBackendType::MuJoCoCpu);
+        context->ClearScene();
+    }
+
+    // Drain background planning threads spawned by the example scripts before process exit
+    // runs C++ static destructors.
+    const python::PythonExecutionResult drain = python::PythonScriptRunner::ExecuteString(
+            "import threading\n"
+            "for thread in list(threading.enumerate()):\n"
+            "    if thread is not threading.main_thread():\n"
+            "        thread.join(timeout=15.0)\n",
+            context.get());
+    EXPECT_TRUE(drain.ok) << drain.error;
+
+    // Restore fixture state for TearDown.
+    ASSERT_TRUE(project_settings->SetProjectPath(project_path.string()));
+    root = Object::New<Node3D>();
+    root->SetName("EditedRoot");
+    tree->GetRoot()->AddChild(root);
+    context->SetSceneRoot(root, false, "res://scene.jscn");
+#endif
+}
+
+TEST_F(TestScenePlaySession, p13c_pr2_planning_example_start_step_and_stop_in_play_session) {
+    using namespace gobot;
+
+    const std::filesystem::path example_dir =
+            std::filesystem::path(GOBOT_ROOT_DIR) / "examples" / "tesseract_pr2_table";
+    const std::filesystem::path pr2_urdf = example_dir / "generated" / "pr2.urdf";
+    const std::filesystem::path replay_npz = example_dir / "generated" / "replay.npz";
+    if (!std::filesystem::exists(pr2_urdf) || !std::filesystem::exists(replay_npz)) {
+        GTEST_SKIP() << "Skipping optional tesseract_pr2_table integration test: missing generated assets ("
+                     << pr2_urdf.string() << " / " << replay_npz.string() << ").";
+    }
+
+    ASSERT_TRUE(std::filesystem::exists(example_dir / "world.jscn"))
+            << "Missing PR2 example scene: " << (example_dir / "world.jscn").string();
+    ASSERT_TRUE(context->SetProjectPath(example_dir.string())) << context->GetLastError();
+    ASSERT_TRUE(context->LoadScene("res://world.jscn")) << context->GetLastError();
+    ASSERT_NE(context->GetSceneRoot(), nullptr);
+    ASSERT_TRUE(context->SetBackendType(PhysicsBackendType::MuJoCoCpu)) << context->GetLastError();
+
+    ASSERT_TRUE(session.Start(context->GetSceneRoot(), context.get()))
+            << "PR2 example failed to start Play: " << session.GetLastError();
+    EXPECT_TRUE(session.GetLastError().empty()) << session.GetLastError();
+    EXPECT_TRUE(context->IsScenePlayActive());
+    EXPECT_EQ(context->GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_FALSE(context->SetBackendType(PhysicsBackendType::MuJoCoCpu));
+
+    session.NotifyProcess(0.016);
+    EXPECT_TRUE(session.GetLastError().empty())
+            << "PR2 example failed during _process: " << session.GetLastError();
+
+    session.Stop();
+    EXPECT_FALSE(context->IsScenePlayActive());
+    EXPECT_EQ(context->GetBackendType(), PhysicsBackendType::MuJoCoCpu);
+    context->ClearScene();
+
+    // Restore fixture state for TearDown.
+    ASSERT_TRUE(project_settings->SetProjectPath(project_path.string()));
+    root = Object::New<Node3D>();
+    root->SetName("EditedRoot");
+    tree->GetRoot()->AddChild(root);
+    context->SetSceneRoot(root, false, "res://scene.jscn");
 }

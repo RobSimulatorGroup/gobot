@@ -326,6 +326,10 @@ bool ResourcePanel::MoveFile(const std::string& file_path, const std::string& mo
 
     bool moved = false;
     auto* editor = Editor::GetInstanceOrNull();
+    if (editor != nullptr && editor->IsScenePlaySessionRunning()) {
+        LOG_WARN("Cannot move resource file '{}' while Scene Play is active.", source_local);
+        return false;
+    }
     auto* context = editor != nullptr ? editor->GetEngineContext() : nullptr;
     if (context != nullptr) {
         Node* scene_root = context->GetSceneRoot();
@@ -1184,6 +1188,11 @@ bool ResourcePanel::RenameResourceFile(const std::string& new_file_name)
 
     const std::string new_local_path = ProjectSettings::GetInstance()->LocalizePath(new_global_path.string());
     auto* editor = Editor::GetInstance();
+    if (editor->IsScenePlaySessionRunning()) {
+        LOG_WARN("Cannot rename resource file '{}' while Scene Play is active.",
+                 pending_rename_resource_file_local_path_);
+        return false;
+    }
     auto* context = editor->GetEngineContext();
     Node* scene_root = context != nullptr ? context->GetSceneRoot() : nullptr;
     if (context == nullptr ||

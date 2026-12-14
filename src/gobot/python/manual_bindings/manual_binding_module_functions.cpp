@@ -384,6 +384,9 @@ void RegisterManualModuleFunctions(py::module_& module) {
 
     module.def("set_project_path", [](const std::string& project_path) {
         EngineContext& context = GetActiveAppContext();
+        if (IsSceneScriptRuntimeMutation() || context.IsScenePlayActive()) {
+            throw std::runtime_error("cannot change project path while a scene play session is active");
+        }
         if (!context.SetProjectPath(project_path)) {
             throw std::runtime_error("failed to set Gobot project path '" + project_path + "'");
         }
@@ -414,11 +417,17 @@ void RegisterManualModuleFunctions(py::module_& module) {
 
     module.def("undo", []() {
         EnsureRuntimeContext();
+        if (IsSceneScriptRuntimeMutation()) {
+            return false;
+        }
         return GetActiveAppContext().UndoSceneCommand();
     });
 
     module.def("redo", []() {
         EnsureRuntimeContext();
+        if (IsSceneScriptRuntimeMutation()) {
+            return false;
+        }
         return GetActiveAppContext().RedoSceneCommand();
     });
 
@@ -465,6 +474,9 @@ void RegisterManualModuleFunctions(py::module_& module) {
         EnsureRuntimeContext();
         auto* node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(ObjectID(id)));
         if (node == nullptr) {
+            return py::none();
+        }
+        if (IsSceneScriptRuntimeMutation() && !IsNodeAccessibleInActivePlayScript(node)) {
             return py::none();
         }
         EngineContext* context = context_object.is_none() ? nullptr : py::cast<EngineContext*>(context_object);

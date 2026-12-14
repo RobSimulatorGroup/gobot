@@ -146,9 +146,9 @@ struct PropertyInfo {
 
 };
 
-static constexpr const char *PROPERTY_INFO_KEY  = "PROPERTY_INFO_KEY";
+GOBOT_EXPORT extern const char* const PROPERTY_INFO_KEY;
 
-MetaData AddMetaPropertyInfo(const PropertyInfo& property_info);
+GOBOT_EXPORT MetaData AddMetaPropertyInfo(const PropertyInfo& property_info);
 
 
 class GOBOT_EXPORT Object {

@@ -1547,11 +1547,45 @@ bool Node::ApplyValidatedOverrideValue(
 
     Variant stored_value = value;
     const Type property_type = reflected_property.get_type();
-    if (property_type.is_valid() && stored_value.get_type() != property_type) {
-        Variant converted = stored_value;
-        if (converted.convert(property_type)) {
-            stored_value = std::move(converted);
+    if (property_type.is_valid()) {
+        const Type src_type = stored_value.get_type();
+        const bool src_numeric = src_type.is_arithmetic() && src_type != Type::get<bool>();
+        const bool dst_numeric = property_type.is_arithmetic() && property_type != Type::get<bool>();
+        if (src_numeric && dst_numeric) {
+            Variant strict_numeric;
+            if (!PackedScene::ConvertNumericVariantStrict(stored_value, property_type, &strict_numeric)) {
+                return false;
+            }
+            stored_value = std::move(strict_numeric);
+        } else if (src_type != property_type) {
+            const bool src_is_ref = src_type.is_wrapper() &&
+                                    src_type.get_wrapper_holder_type() == WrapperHolderType::Ref;
+            const bool dst_is_ref = property_type.is_wrapper() &&
+                                    property_type.get_wrapper_holder_type() == WrapperHolderType::Ref;
+            bool was_non_null_ref = false;
+            if (src_is_ref && dst_is_ref) {
+                bool src_ok = false;
+                const Ref<Resource> src_res = stored_value.convert<Ref<Resource>>(&src_ok);
+                was_non_null_ref = src_ok && src_res.IsValid();
+            }
+            Variant converted = stored_value;
+            if (converted.convert(property_type)) {
+                if (was_non_null_ref) {
+                    bool dst_ok = false;
+                    const Ref<Resource> dst_res = converted.convert<Ref<Resource>>(&dst_ok);
+                    if (!dst_ok || !dst_res.IsValid()) {
+                        return false;
+                    }
+                }
+                stored_value = std::move(converted);
+            } else if (src_is_ref && dst_is_ref) {
+                return false;
+            }
         }
+    }
+
+    if (!PackedScene::VariantHasOnlyFiniteNumbers(stored_value)) {
+        return false;
     }
 
     Variant accepted_value = stored_value;
@@ -1561,10 +1595,25 @@ bool Node::ApplyValidatedOverrideValue(
     if (!accepted_value.is_valid()) {
         accepted_value = stored_value;
     } else if (property_type.is_valid() && accepted_value.get_type() != property_type) {
-        Variant converted = accepted_value;
-        if (converted.convert(property_type)) {
-            accepted_value = std::move(converted);
+        const Type acc_type = accepted_value.get_type();
+        const bool acc_numeric = acc_type.is_arithmetic() && acc_type != Type::get<bool>();
+        const bool dst_numeric = property_type.is_arithmetic() && property_type != Type::get<bool>();
+        if (acc_numeric && dst_numeric) {
+            Variant strict_numeric;
+            if (!PackedScene::ConvertNumericVariantStrict(accepted_value, property_type, &strict_numeric)) {
+                return false;
+            }
+            accepted_value = std::move(strict_numeric);
+        } else {
+            Variant converted = accepted_value;
+            if (converted.convert(property_type)) {
+                accepted_value = std::move(converted);
+            }
         }
+    }
+
+    if (!PackedScene::VariantHasOnlyFiniteNumbers(accepted_value)) {
+        return false;
     }
 
     const Variant before_value = target_node->Get(property);
@@ -1575,6 +1624,12 @@ bool Node::ApplyValidatedOverrideValue(
     const Variant after_value = target_node->Get(property);
     bool matches_expected = true;
     if (after_value.is_valid()) {
+        if (!PackedScene::VariantHasOnlyFiniteNumbers(after_value)) {
+            if (before_value.is_valid()) {
+                target_node->Set(property, before_value);
+            }
+            return false;
+        }
         matches_expected = VariantValuesEquivalent(after_value, accepted_value);
         if (!matches_expected && VariantValuesEquivalent(after_value, before_value)) {
             return false;
@@ -1669,32 +1724,10 @@ bool Node::RestorePropertyOverrideRecord(const PropertyOverride& record) {
         return true;
     }
 
-    if (!record.value.is_valid()) {
-        StorePropertyOverrideRecord(
-                normalized_target,
-                record.property,
-                record.value,
-                record.raw_json,
-                PropertyOverrideStatus::Unresolved);
-        ReapplyTargetProperties(
-                normalized_target,
-                target_node,
-                {record.property},
-                {record.property},
-                nullptr);
-        return true;
-    }
-
-    Variant stored_value = record.value;
-    const Type property_type = reflected_property.get_type();
-    if (property_type.is_valid() && stored_value.get_type() != property_type) {
-        Variant converted = stored_value;
-        if (converted.convert(property_type)) {
-            stored_value = std::move(converted);
-        }
-    }
-
-    if (!ApplyValidatedOverrideValue(target_node, record.property, stored_value, nullptr)) {
+    Variant stored_value;
+    if (!PackedScene::ResolvePropertyOverrideValueForTarget(
+            target_node, record.property, record, &stored_value, nullptr) ||
+        !ApplyValidatedOverrideValue(target_node, record.property, stored_value, nullptr)) {
         StorePropertyOverrideRecord(
                 normalized_target,
                 record.property,

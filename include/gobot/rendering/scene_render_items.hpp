@@ -85,16 +85,16 @@ struct VisualMeshRenderItem {
     std::uint64_t mesh_revision = 0;
     std::uint64_t mesh_topology_revision = 0;
     std::size_t surface_index = 0;
-    std::shared_ptr<const MeshSurfaceList> surfaces;
+    std::shared_ptr<const MeshGeometry> geometry;
     Matrix4 model = Matrix4::Identity();
     AABB world_bounds;
     RenderMaterialSnapshot material;
     bool visible_in_rgb = true;
     bool cast_shadow = true;
 
-    [[nodiscard]] const MeshSurfaceData* GetSurface() const {
-        return surfaces != nullptr && surface_index < surfaces->size()
-                       ? &(*surfaces)[surface_index]
+    [[nodiscard]] const MeshSurfaceGeometry* GetSurface() const {
+        return geometry != nullptr && surface_index < geometry->surfaces.size()
+                       ? &geometry->surfaces[surface_index]
                        : nullptr;
     }
 };

@@ -28,7 +28,7 @@ float SphereShape3D::GetRadius() const {
 } // namespace gobot
 
 GOBOT_REGISTRATION {
-    Class_<SphereShape3D>("SphereShape3D")
+    Class_<SphereShape3D>("SphereShape3D")(RuntimeOwnedPropertySetters())
             .constructor()(CtorAsRawPtr)
             .property("radius", &SphereShape3D::GetRadius, &SphereShape3D::SetRadius);
 

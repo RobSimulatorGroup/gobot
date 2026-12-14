@@ -57,7 +57,7 @@ public:
     void ClearScene();
 
     PhysicsBackendType GetBackendType() const;
-    void SetBackendType(PhysicsBackendType backend_type);
+    bool SetBackendType(PhysicsBackendType backend_type);
 
     bool BuildWorld();
     bool RebuildWorld(bool preserve_state = true);
@@ -130,6 +130,9 @@ public:
     std::string GetRedoSceneCommandName() const;
     void MarkSceneClean();
     void MarkSceneDirtyBaseline();
+    void AcquireScenePlayLock();
+    void ReleaseScenePlayLock();
+    bool IsScenePlayActive() const;
 
 private:
     bool CompileSnapshotArtifacts(const Node* scene_root,
@@ -158,6 +161,7 @@ private:
     SceneBindingCallback scene_binding_callback_;
     ResourcePathMovedCallback resource_path_moved_callback_;
     SceneCommandStack scene_command_stack_;
+    std::size_t scene_play_lock_count_{0};
     struct RuntimePoseTarget {
         Vector3 lower, upper;
         std::optional<Affine3> transform;

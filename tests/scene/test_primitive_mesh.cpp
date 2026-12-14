@@ -18,10 +18,10 @@
 namespace {
 
 void ExpectCompleteTexturedSurface(const gobot::Ref<gobot::Mesh>& mesh) {
-    const auto surfaces = mesh->GetSurfaceData();
-    ASSERT_NE(surfaces, nullptr);
-    ASSERT_EQ(surfaces->size(), 1);
-    const gobot::MeshSurfaceData& surface = surfaces->front();
+    const auto geometry = mesh->GetGeometry();
+    ASSERT_NE(geometry, nullptr);
+    ASSERT_EQ(geometry->surfaces.size(), 1);
+    const gobot::MeshSurfaceGeometry& surface = geometry->surfaces.front();
     ASSERT_FALSE(surface.vertices.empty());
     EXPECT_EQ(surface.normals.size(), surface.vertices.size());
     EXPECT_EQ(surface.uv0.size(), surface.vertices.size());
@@ -45,7 +45,7 @@ TEST(TestBoxMesh, test_create) {
     ASSERT_TRUE(material.is_valid());
     ExpectCompleteTexturedSurface(box_mesh);
 
-    const gobot::MeshSurfaceData& surface = box_mesh->GetSurfaceData()->front();
+    const gobot::MeshSurfaceGeometry& surface = box_mesh->GetGeometry()->surfaces.front();
     for (std::size_t index = 0; index < surface.indices.size(); index += 3) {
         const std::uint32_t i0 = surface.indices[index];
         const std::uint32_t i1 = surface.indices[index + 1];

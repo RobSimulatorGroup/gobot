@@ -204,40 +204,43 @@ void PhysicsPanel::OnImGuiContent() {
 
     const bool has_active_session = simulation->HasActiveSession();
     const bool external_session = simulation->HasExternalSession();
-    if (has_active_session && !external_session) {
-        // Node scripts may select a backend while Play is starting. Reflect the
-        // world that was actually built instead of retaining the pre-Play UI choice.
-        selected_backend_ = simulation->GetBackendType();
-    } else if (!has_active_session && simulation->GetBackendType() != selected_backend_) {
-        simulation->SetBackendType(selected_backend_);
-    }
-
-    const std::vector<PhysicsBackendInfo> backend_infos = GetBackendInfos();
-    const PhysicsBackendInfo selected_info = GetBackendInfo(selected_backend_);
     Editor* editor = Editor::GetInstanceOrNull();
     const bool script_session_running = editor != nullptr && editor->IsScenePlaySessionRunning();
+    const PhysicsBackendType active_backend = simulation->GetBackendType();
+    if (!has_active_session && !script_session_running) {
+        // Keep the idle UI selection aligned read-only with SimulationServer; passive redraws
+        // never mutate SimulationServer::SetBackendType().
+        selected_backend_ = active_backend;
+    }
+    displayed_backend_ =
+            (has_active_session || script_session_running) ? active_backend : selected_backend_;
+
+    const std::vector<PhysicsBackendInfo> backend_infos = GetBackendInfos();
+    const PhysicsBackendInfo displayed_info = GetBackendInfo(displayed_backend_);
+    const PhysicsBackendInfo selected_info = GetBackendInfo(selected_backend_);
     const ExternalSessionDiagnostics& external = simulation->GetExternalSessionDiagnostics();
     const char* backend_label =
             external_session && !external.provider_name.empty()
                     ? external.provider_name.c_str()
-                    : BackendTypeLabel(selected_backend_);
+                    : BackendTypeLabel(displayed_backend_);
 
     if (script_session_running) {
         ImGui::BeginDisabled();
     }
     if (ImGui::BeginCombo("Backend", backend_label)) {
         for (const PhysicsBackendInfo& info : backend_infos) {
-            const bool selected = info.type == selected_backend_;
+            const bool selected = info.type == displayed_backend_;
             std::string label = info.name;
             if (!info.available) {
                 label += " (Unavailable)";
             }
 
             if (ImGui::Selectable(label.c_str(), selected)) {
-                if (Editor* editor = Editor::GetInstanceOrNull(); editor != nullptr) {
+                if (editor != nullptr) {
                     editor->StopScenePlaySession();
                 }
                 selected_backend_ = info.type;
+                displayed_backend_ = info.type;
                 simulation->SetBackendType(selected_backend_);
                 simulation->ClearWorld();
             }
@@ -256,12 +259,12 @@ void PhysicsPanel::OnImGuiContent() {
     }
 
     ImGui::SameLine();
-    DrawStatusText(external_session || selected_info.available, "Available", "Unavailable");
+    DrawStatusText(external_session || displayed_info.available, "Available", "Unavailable");
 
     if (external_session) {
         ImGui::TextWrapped("%s", external.status.empty() ? "External provider active" : external.status.c_str());
     } else {
-        ImGui::TextWrapped("%s", selected_info.status.c_str());
+        ImGui::TextWrapped("%s", displayed_info.status.c_str());
     }
     ImGui::Separator();
 
@@ -352,7 +355,8 @@ void PhysicsPanel::OnImGuiContent() {
     }
     if (simulation->IsPaused()) {
         if (ImGui::Button(ICON_MDI_PLAY " Play")) {
-            if (!simulation->HasActiveSession()) {
+            if (!simulation->HasActiveSession() &&
+                (editor == nullptr || !editor->IsScenePlaySessionRunning())) {
                 simulation->SetBackendType(selected_backend_);
             }
             if (editor != nullptr) {

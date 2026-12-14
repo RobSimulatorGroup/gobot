@@ -627,6 +627,59 @@ bool PythonScriptRunner::HasSceneScriptInstance(Node* node) {
     return SceneScriptInstances().find(node->GetInstanceId()) != SceneScriptInstances().end();
 }
 
+PythonExecutionResult PythonScriptRunner::GetSceneScriptPlayBackend(
+        Node* node,
+        std::optional<PhysicsBackendType>* out_backend) {
+    PythonExecutionResult result;
+    if (out_backend != nullptr) {
+        out_backend->reset();
+    }
+    if (node == nullptr || !Py_IsInitialized()) {
+        result.ok = true;
+        return result;
+    }
+
+    py::gil_scoped_acquire gil;
+    const auto instance_iter = SceneScriptInstances().find(node->GetInstanceId());
+    if (instance_iter == SceneScriptInstances().end()) {
+        result.ok = true;
+        return result;
+    }
+
+    ScopedActiveAppContext active_context_scope(SceneScriptContext());
+    ProjectSettings::Scope project_scope(SceneScriptContext() == nullptr ? nullptr :
+                                         SceneScriptContext()->GetProjectSettings());
+    try {
+        ScopedSceneScriptExecution scoped_execution;
+        py::object instance = instance_iter->second.instance;
+        if (!py::hasattr(instance, "play_backend")) {
+            result.ok = true;
+            return result;
+        }
+        py::object declared = instance.attr("play_backend");
+        if (declared.is_none()) {
+            result.ok = true;
+            return result;
+        }
+        if (!py::isinstance<PhysicsBackendType>(declared)) {
+            result.ok = false;
+            result.error = "Script attribute 'play_backend' must be None or gobot.PhysicsBackendType.";
+            return result;
+        }
+        if (out_backend != nullptr) {
+            *out_backend = declared.cast<PhysicsBackendType>();
+        }
+        result.ok = true;
+    } catch (const py::error_already_set& error) {
+        result.ok = false;
+        result.error = error.what();
+    } catch (const std::exception& error) {
+        result.ok = false;
+        result.error = error.what();
+    }
+    return result;
+}
+
 PythonExecutionResult PythonScriptRunner::AttachSceneScript(Node* node,
                                                             const Ref<PythonScript>& script) {
     return AttachSceneScript(node, script, {});

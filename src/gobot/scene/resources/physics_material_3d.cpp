@@ -75,7 +75,7 @@ const std::string& PhysicsMaterial3D::GetContactFrictionMode() const {
 } // namespace gobot
 
 GOBOT_REGISTRATION {
-    Class_<gobot::PhysicsMaterial3D>("PhysicsMaterial3D")
+    Class_<gobot::PhysicsMaterial3D>("PhysicsMaterial3D")(RuntimeOwnedPropertySetters())
             .constructor()(CtorAsRawPtr)
             .property("sliding_friction",
                       &gobot::PhysicsMaterial3D::GetSlidingFriction,

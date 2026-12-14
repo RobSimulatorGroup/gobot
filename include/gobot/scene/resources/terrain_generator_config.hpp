@@ -81,6 +81,8 @@ public:
 
     std::size_t GetContentHash() const;
 
+    [[nodiscard]] bool ShouldCloneForRuntimeScene() const override { return true; }
+
 private:
     int schema_version_{kCurrentSchemaVersion};
     std::uint64_t seed_{42};

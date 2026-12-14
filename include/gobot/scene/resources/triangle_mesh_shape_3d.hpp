@@ -21,6 +21,8 @@ class GOBOT_EXPORT TriangleMeshShape3D : public Shape3D {
 
     const Ref<Mesh> &GetMesh() const;
 
+    [[nodiscard]] bool ShouldCloneForRuntimeScene() const override { return true; }
+
   private:
     Ref<Mesh> mesh_{nullptr};
 };

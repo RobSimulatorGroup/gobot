@@ -44,6 +44,9 @@ auto BatchJointTargets(PhysicsJointControlMode mode) {
 void RegisterManualAppContextBatchBindings(PyAppContextClass& app_context_class) {
     app_context_class
             .def("configure_batch_world", [](EngineContext& context, std::size_t num_envs) {
+                if (IsSceneScriptRuntimeMutation() || context.IsScenePlayActive()) {
+                    throw std::runtime_error("cannot configure batch physics world while a scene play session is active");
+                }
                 SimulationServer* simulation = context.GetSimulationServer();
                 if (simulation == nullptr) {
                     throw std::runtime_error("active Gobot app context has no SimulationServer");

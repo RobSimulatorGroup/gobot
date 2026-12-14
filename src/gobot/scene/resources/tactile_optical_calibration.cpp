@@ -43,7 +43,7 @@ void TactileOpticalCalibration::SetBackground(const std::vector<RealType> &v) {
 const std::vector<RealType> &TactileOpticalCalibration::GetBackground() const { return data_.background; }
 } // namespace gobot
 GOBOT_REGISTRATION {
-    Class_<gobot::TactileOpticalCalibration>("TactileOpticalCalibration")
+    Class_<gobot::TactileOpticalCalibration>("TactileOpticalCalibration")(RuntimeOwnedPropertySetters())
         .constructor()(CtorAsRawPtr)
         .property("pixel_size", &gobot::TactileOpticalCalibration::GetPixelSize,
                   &gobot::TactileOpticalCalibration::SetPixelSize)
