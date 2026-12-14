@@ -118,8 +118,8 @@ def test_turn_anchor_tracker_semantics_and_numpy_torch_parity():
     # - env2 entered pure turn from stand at [6.0, 5.0] -> at [6.07, 5.0] -> d=0.07 -> excess=0.05
     np.testing.assert_allclose(np_excess[6], [0.13, 0.0, 0.05], atol=1.0e-6)
 
-    # Verify stats at step 5: 2 turning (env0, env1), 2 anchored, dist_sum=0.10+0.12=0.22, excess_sum=0.18
-    np.testing.assert_allclose(np_stats[5], [2.0, 2.0, 0.22, 0.18], atol=1.0e-5)
+    # Verify stats at step 5: 2 turning (env0, env1), 2 anchored, dist_sum=0.10+0.12=0.22, excess_sum=0.18, total=3, nonzero=2
+    np.testing.assert_allclose(np_stats[5], [2.0, 2.0, 0.22, 0.18, 3.0, 2.0], atol=1.0e-5)
 
 
 def test_turn_anchor_tracker_mirror_symmetry():
@@ -254,8 +254,11 @@ def test_turn_anchor_cpu_env_repeat_set_command_and_stats():
         assert float(state.info["reward_terms"]["turn_in_place_anchor"][1]) == 0.0
         assert "turn_anchor_sums" in state.info["training_stats"]
         ta = state.info["training_stats"]["turn_anchor_sums"]
+        assert len(ta) == 6
         assert float(ta[0]) == pytest.approx(2.0)  # 2 envs turning
         assert float(ta[1]) == pytest.approx(1.0)  # only env 0 anchored
+        assert float(ta[4]) == pytest.approx(2.0)  # 2 total envs in step
+        assert 0.0 <= float(ta[5]) <= float(ta[1])
 
         # Step 3: repeat set_command again -> env 0 anchor STILL locked at anchor_before_turn
         env.set_command(turn_cmd)
@@ -313,8 +316,11 @@ def test_turn_anchor_warp_env_parity_and_partial_reset():
         )
         assert float(state.info["training_stats"]["reward_terms"][1, anchor_idx].item()) == 0.0
         ta = state.info["training_stats"]["turn_anchor_sums"].detach().cpu().numpy()
+        assert len(ta) == 6
         assert float(ta[0]) == pytest.approx(2.0)
         assert float(ta[1]) == pytest.approx(1.0)
+        assert float(ta[4]) == pytest.approx(2.0)
+        assert 0.0 <= float(ta[5]) <= float(ta[1])
 
         # Partial reset of env 1 must preserve env 0's anchor and reset env 1 to fresh=True.
         env._reset_idx(
@@ -346,6 +352,14 @@ def test_turn_anchor_warp_env_parity_and_partial_reset():
         assert summary["log"]["TurnAnchor/anchored_fraction"] == pytest.approx(0.5)
         assert summary["log"]["TurnAnchor/mean_dist_m"] is not None
         assert summary["log"]["TurnAnchor/mean_excess_m"] is not None
+        assert summary["log"]["TurnAnchor/pure_turn_frames"] == 2
+        assert summary["log"]["TurnAnchor/anchored_frames"] == 1
+        assert summary["log"]["TurnAnchor/pure_turn_frame_fraction"] == pytest.approx(1.0)
+        assert summary["log"]["TurnAnchor/anchored_frame_fraction"] == pytest.approx(0.5)
+        assert 0 <= summary["log"]["TurnAnchor/nonzero_penalty_frames"] <= 1
+        assert summary["log"]["TurnAnchor/nonzero_penalty_frame_fraction"] == pytest.approx(
+            summary["log"]["TurnAnchor/nonzero_penalty_frames"] / 2.0
+        )
     finally:
         env.close()
 
@@ -724,3 +738,246 @@ def test_evaluate_diagnostics_restores_turn_anchor_and_verifies_frames_cuda(tmp_
     assert fwd_audit["anchored_frames"] == 0
     assert fwd_audit["non_turn_zero_frames"] == fwd_audit["total_frames"]
     assert fwd_audit["mean_anchor_reward_all_frames"] == pytest.approx(0.0, abs=1.0e-6)
+
+
+def test_turn_anchor_frame_telemetry_counts_nonzero_penalty_separately():
+    from gobot.rl.locomotion.ops.training_log import TrainingStatistics, format_training_log
+
+    tracker = TurnInPlaceAnchorTracker(4, backend="numpy")
+    # Env 0: stand -> pure turn, stays inside deadband (0.01 m <= 0.02 m) -> anchored, 0 penalty
+    # Env 1: stand -> pure turn, moves 0.10 m > 0.02 m -> anchored, nonzero penalty
+    # Env 2: moving -> pure turn (braking 0.8 s) -> pure turn, NOT anchored, 0 penalty
+    # Env 3: straight walk -> NOT pure turn, NOT anchored, 0 penalty
+    cmd0 = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=np.float32)
+    pos0 = np.zeros((4, 2), dtype=np.float32)
+    tracker.step(cmd0, pos0, step_dt=0.02, deadband=0.02, saturation=0.80, braking_time=0.80, collect_stats=True)
+
+    cmd1 = np.array([[0.0, 0.0, 0.3], [0.0, 0.0, -0.3], [0.0, 0.0, 0.3], [0.5, 0.0, 0.0]], dtype=np.float32)
+    pos1 = np.array([[0.01, 0.0], [0.10, 0.0], [0.20, 0.0], [0.20, 0.0]], dtype=np.float32)
+    excess, stats = tracker.step(
+        cmd1, pos1, step_dt=0.02, deadband=0.02, saturation=0.80, braking_time=0.80, collect_stats=True
+    )
+    np.testing.assert_allclose(excess, [0.0, 0.08, 0.0, 0.0], atol=1.0e-6)
+    # (turning=3, anchored=2, dist_sum=0.11, excess_sum=0.08, total=4, nonzero_penalty=1)
+    np.testing.assert_allclose(stats, [3.0, 2.0, 0.11, 0.08, 4.0, 1.0], atol=1.0e-6)
+
+    cfg = _make_g1_flat_cfg(anchor_weight=-1.5)
+    ts = TrainingStatistics(4, 1, ("turn_in_place_anchor",), cfg, device="cpu")
+
+    class _DummyDist:
+        @staticmethod
+        def reduce(values, maximum=False):
+            if isinstance(values, torch.Tensor):
+                return values.detach().cpu().tolist()
+            return list(values)
+
+    class _DummyEnv:
+        cfg_obj = cfg
+        terrain_assignments = ([0, 0, 0, 0], [0, 0, 0, 0])
+        terrain_type_names = ("flat",)
+
+    metrics_arr = torch.zeros((4, 9), dtype=torch.float32)
+    metrics_arr[:, 8] = 1.0
+    ts.record(
+        torch.zeros((4, 1)),
+        torch.zeros(4),
+        torch.tensor([True, True, True, True]),
+        {
+            "reward_terms": torch.tensor([[0.0], [-0.12], [0.0], [0.0]]),
+            "metrics": metrics_arr,
+            "reset_reason": torch.tensor([2, 2, 2, 2]),
+            "turn_anchor_sums": stats,
+        },
+    )
+    summary = ts.summarize(_DummyDist(), _DummyEnv())
+    log = summary["log"]
+    assert log["TurnAnchor/pure_turn_frames"] == 3
+    assert log["TurnAnchor/anchored_frames"] == 2
+    assert log["TurnAnchor/nonzero_penalty_frames"] == 1
+    assert log["TurnAnchor/pure_turn_frame_fraction"] == pytest.approx(0.75)
+    assert log["TurnAnchor/anchored_frame_fraction"] == pytest.approx(0.50)
+    assert log["TurnAnchor/nonzero_penalty_frame_fraction"] == pytest.approx(0.25)
+    assert log["TurnAnchor/anchored_fraction"] == pytest.approx(2.0 / 3.0)
+    assert log["TurnAnchor/nonzero_penalty_of_anchored"] == pytest.approx(0.50)
+    assert log["TurnAnchor/mean_dist_m"] == pytest.approx(0.055)
+    assert log["TurnAnchor/mean_excess_m"] == pytest.approx(0.04)
+
+    rendered = format_training_log(
+        {
+            "iteration": 10000,
+            "total_steps": 100,
+            "steps_per_second": 1000.0,
+            "collection_s": 0.1,
+            "learning_s": 0.1,
+            "episode_reward": 0.0,
+            "episode_steps": 1.0,
+            "action_std": 0.2,
+            "learning_rate": 1.0e-5,
+            "world_size": 1,
+            "total_num_envs": 4,
+            "episodes_completed": 4,
+            "log": log,
+            "action_clip_fraction": 0.0,
+            "joint_effort_saturation_fraction": 0.0,
+            "iteration_s": 0.2,
+            "elapsed_s": 1.0,
+        },
+        target_iteration=18000,
+        remaining_iterations=7999,
+        average_iteration_s=0.2,
+    )
+    assert "TurnAnchor/pure_turn_frames: 3" in rendered
+    assert "TurnAnchor/anchored_frames: 2" in rendered
+    assert "TurnAnchor/nonzero_penalty_frames: 1" in rendered
+
+
+def test_training_run_fork_from_restores_full_state_with_modified_config(tmp_path):
+    import json
+    from dataclasses import replace
+    from gobot.rl.locomotion.training import agent_config, run
+
+    exp_parent = Experiment(
+        robot="g1",
+        recipe="baseline",
+        stage="flat",
+        seed=42,
+        num_envs=2,
+        iterations=2,
+        save_interval=2,
+    )
+    cfg_parent = task_config(exp_parent)
+    agent = agent_config(exp_parent, experiment_name=cfg_parent.name)
+    agent["num_steps_per_env"] = 4
+
+    parent_dir = tmp_path / "parent"
+    run(
+        exp_parent,
+        parent_dir,
+        backend="mujoco-cpu",
+        device="cpu",
+        task_cfg=cfg_parent,
+        agent_cfg=agent,
+        no_eval=True,
+    )
+    parent_ckpt = parent_dir / "model_000001.pt"
+    assert parent_ckpt.exists()
+    parent_payload = torch.load(parent_ckpt, map_location="cpu", weights_only=False)
+    assert parent_payload["iter"] == 1
+    assert parent_payload["infos"]["rank_states"][0]["env_state"]["common_step_counter"] == 8
+
+    # Mutate command sampling and enable turn_in_place_anchor after step 8 (changes signature!)
+    cfg_fork = task_config(exp_parent)
+    cfg_fork.command.rel_low_speed_envs = 0.35
+    cfg_fork.command.low_speed_start_step = 8
+    cfg_fork.rewards.turn_in_place_anchor = -1.5
+    cfg_fork.rewards.turn_in_place_anchor_saturation = 0.80
+    cfg_fork.rewards.turn_in_place_anchor_start_step = 8
+
+    # Mutual exclusion guard
+    with pytest.raises(ValueError, match="at most one of resume, initialize, or fork_from"):
+        run(
+            replace(exp_parent, iterations=1),
+            tmp_path / "bad_mutual",
+            backend="mujoco-cpu",
+            device="cpu",
+            task_cfg=cfg_fork,
+            agent_cfg=agent,
+            resume=parent_ckpt,
+            fork_from=parent_ckpt,
+            no_eval=True,
+        )
+
+    # Non-empty output dir guard (fork_from must not overwrite an existing dir)
+    with pytest.raises(ValueError, match="output directory is not empty"):
+        run(
+            replace(exp_parent, iterations=1),
+            parent_dir,
+            backend="mujoco-cpu",
+            device="cpu",
+            task_cfg=cfg_fork,
+            agent_cfg=agent,
+            fork_from=parent_ckpt,
+            no_eval=True,
+        )
+
+    # num_envs mismatch guard
+    with pytest.raises(ValueError, match="fork_from requires the same world size and num_envs"):
+        run(
+            replace(exp_parent, num_envs=4, iterations=1),
+            tmp_path / "bad_nenvs",
+            backend="mujoco-cpu",
+            device="cpu",
+            task_cfg=cfg_fork,
+            agent_cfg=agent,
+            fork_from=parent_ckpt,
+            no_eval=True,
+        )
+
+    # Resume with modified config must STILL fail signature check!
+    with pytest.raises(ValueError, match="resume configuration signature changed"):
+        run(
+            replace(exp_parent, iterations=1),
+            tmp_path / "bad_resume",
+            backend="mujoco-cpu",
+            device="cpu",
+            task_cfg=cfg_fork,
+            agent_cfg=agent,
+            resume=parent_ckpt,
+            no_eval=True,
+        )
+
+    # Explicit fork_from succeeds, starts at iter=2 (steps 9..16), writes provenance, and can later resume!
+    fork_dir = tmp_path / "forked"
+    summary = run(
+        replace(exp_parent, iterations=2, save_interval=2),
+        fork_dir,
+        backend="mujoco-cpu",
+        device="cpu",
+        task_cfg=cfg_fork,
+        agent_cfg=agent,
+        fork_from=parent_ckpt,
+        no_eval=True,
+    )
+    assert summary["completed_updates"] == 2
+    assert summary["last_iteration"] == 3
+    fork_ckpt = fork_dir / "model_000003.pt"
+    assert fork_ckpt.exists()
+
+    fork_cfg_json = json.loads((fork_dir / "config.json").read_text())
+    assert fork_cfg_json["fork_from"] == str(parent_ckpt.resolve())
+    fork_payload = torch.load(fork_ckpt, map_location="cpu", weights_only=False)
+    assert fork_payload["iter"] == 3
+    assert fork_payload["infos"]["fork_from"] == str(parent_ckpt.resolve())
+    assert fork_payload["infos"]["fork_from_iter"] == 1
+    assert fork_payload["infos"]["rank_states"][0]["env_state"]["common_step_counter"] == 16
+    assert fork_payload["infos"]["training_signature"] != parent_payload["infos"]["training_signature"]
+    # Optimizer state must continue from parent (not reset to 0 like initialize)
+    parent_opt_steps = [int(v["step"]) for v in parent_payload["optimizer_state_dict"]["state"].values() if "step" in v]
+    fork_opt_steps = [int(v["step"]) for v in fork_payload["optimizer_state_dict"]["state"].values() if "step" in v]
+    assert parent_opt_steps and fork_opt_steps and min(fork_opt_steps) > max(parent_opt_steps)
+
+    # Check metrics.jsonl recorded iterations 2 & 3 with TurnAnchor/* frame fields
+    metric_rows = [json.loads(line) for line in (fork_dir / "metrics.jsonl").read_text().splitlines() if line.strip()]
+    assert [row["iteration"] for row in metric_rows] == [2, 3]
+    for row in metric_rows:
+        assert "TurnAnchor/pure_turn_frames" in row["log"]
+        assert "TurnAnchor/anchored_frames" in row["log"]
+        assert "TurnAnchor/nonzero_penalty_frames" in row["log"]
+        assert "TurnAnchor/pure_turn_frame_fraction" in row["log"]
+        assert "TurnAnchor/anchored_frame_fraction" in row["log"]
+        assert "TurnAnchor/nonzero_penalty_frame_fraction" in row["log"]
+
+    # Forked run can subsequently be resumed cleanly under its own new signature!
+    resumed = run(
+        replace(exp_parent, iterations=1, save_interval=1),
+        fork_dir,
+        backend="mujoco-cpu",
+        device="cpu",
+        task_cfg=cfg_fork,
+        agent_cfg=agent,
+        resume=fork_ckpt,
+        no_eval=True,
+    )
+    assert resumed["last_iteration"] == 4
+    resumed_payload = torch.load(fork_dir / "model_000004.pt", map_location="cpu", weights_only=False)
+    assert resumed_payload["infos"]["rank_states"][0]["env_state"]["common_step_counter"] == 20

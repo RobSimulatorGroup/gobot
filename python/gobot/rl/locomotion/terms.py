@@ -299,11 +299,17 @@ class TurnInPlaceAnchorTracker:
                 return excess, None
             anchored = turning & (~follow)
             anch_f = anchored.to(dtype=torch.float32)
+            nonzero_penalty = anchored & (excess > 0.0)
+            total_frames = torch.as_tensor(
+                float(command.shape[0]), dtype=torch.float32, device=pos.device
+            )
             stats = torch.stack((
                 turning.to(dtype=torch.float32).sum(),
                 anch_f.sum(),
                 (distance * anch_f).sum(),
                 (excess * anch_f).sum(),
+                total_frames,
+                nonzero_penalty.to(dtype=torch.float32).sum(),
             ))
             return excess, stats
 
@@ -333,12 +339,15 @@ class TurnInPlaceAnchorTracker:
             return excess, None
         anchored = turning & (~follow)
         anch_f = anchored.astype(np.float32)
+        nonzero_penalty = anchored & (excess > 0.0)
         stats = np.asarray(
             (
                 float(turning.astype(np.float32).sum()),
                 float(anch_f.sum()),
                 float((distance * anch_f).sum()),
                 float((excess * anch_f).sum()),
+                float(cmd.shape[0]),
+                float(nonzero_penalty.astype(np.float32).sum()),
             ),
             dtype=np.float32,
         )

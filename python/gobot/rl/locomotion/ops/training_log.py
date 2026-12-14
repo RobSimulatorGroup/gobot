@@ -431,7 +431,7 @@ class TrainingStatistics:
         self._has_stepping_gate_stats = False
         self.pure_turn_tracking_sums = torch.zeros(8, device=device)
         self._has_pure_turn_tracking_stats = False
-        self.turn_anchor_sums = torch.zeros(4, device=device)
+        self.turn_anchor_sums = torch.zeros(6, device=device)
         self._has_turn_anchor_stats = False
         self.turn_in_place_kernel_sums = torch.zeros(6, device=device)
         self._has_turn_in_place_kernel_stats = False
@@ -551,13 +551,15 @@ class TrainingStatistics:
             )
         if 'turn_anchor_sums' in stats and stats['turn_anchor_sums'] is not None:
             self._has_turn_anchor_stats = True
-            self.turn_anchor_sums.add_(
-                torch.as_tensor(
-                    stats['turn_anchor_sums'],
-                    device=self.turn_anchor_sums.device,
-                    dtype=torch.float32,
-                )
-            )
+            raw_ta = torch.as_tensor(
+                stats['turn_anchor_sums'],
+                device=self.turn_anchor_sums.device,
+                dtype=torch.float32,
+            ).reshape(-1)
+            if raw_ta.numel() == 4:
+                self.turn_anchor_sums[:4].add_(raw_ta)
+            else:
+                self.turn_anchor_sums.add_(raw_ta.reshape(6))
         if 'turn_in_place_kernel_sums' in stats and stats['turn_in_place_kernel_sums'] is not None:
             self._has_turn_in_place_kernel_stats = True
             self.turn_in_place_kernel_sums.add_(
@@ -693,6 +695,14 @@ class TrainingStatistics:
             log['TurnAnchor/anchored_fraction'] = mean(ta[1], ta[0])
             log['TurnAnchor/mean_dist_m'] = mean(ta[2], ta[1])
             log['TurnAnchor/mean_excess_m'] = mean(ta[3], ta[1])
+            log['TurnAnchor/pure_turn_frames'] = int(round(ta[0]))
+            log['TurnAnchor/anchored_frames'] = int(round(ta[1]))
+            log['TurnAnchor/nonzero_penalty_frames'] = int(round(ta[5]))
+            if ta[4] > 0:
+                log['TurnAnchor/pure_turn_frame_fraction'] = mean(ta[0], ta[4])
+                log['TurnAnchor/anchored_frame_fraction'] = mean(ta[1], ta[4])
+                log['TurnAnchor/nonzero_penalty_frame_fraction'] = mean(ta[5], ta[4])
+            log['TurnAnchor/nonzero_penalty_of_anchored'] = mean(ta[5], ta[1])
         if self._has_turn_in_place_kernel_stats:
             tp = distributed.reduce(self.turn_in_place_kernel_sums)
             log['TurnInPlaceKernel/pos_mean'] = mean(tp[1], tp[0])
@@ -740,7 +750,9 @@ def format_training_log(metrics, *, target_iteration, remaining_iterations, aver
         if key.startswith('Episode_Termination/'):
             suffix = ' episodes/update'
             spec = 'd'
-        elif key.startswith('Command/stand_exit_') or (key.startswith('Command/') and key.endswith('_frames')):
+        elif key.startswith('Command/stand_exit_') or (
+            (key.startswith('Command/') or key.startswith('TurnAnchor/')) and key.endswith('_frames')
+        ):
             spec = 'd'
         elif key.startswith('Command/') and key.endswith('_s'):
             suffix = ' s'

@@ -530,8 +530,8 @@ def _evaluate_checkpoint(exp, candidate, output, *, distributed, backend, budget
 
 
 def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget_file=None,
-        task_cfg, resume=None, initialize=None, no_eval=True, agent_cfg=None, terrain_reference=None,
-        evaluation_command=()):
+        task_cfg, resume=None, initialize=None, fork_from=None, no_eval=True, agent_cfg=None,
+        terrain_reference=None, evaluation_command=()):
     """Train velocity PPO, one environment batch per process under torchrun.
 
     RSL-RL synchronizes PPO gradients, adaptive learning rates and observation
@@ -549,8 +549,8 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
         raise ValueError('evaluation requires an explicit evaluation_command')
     if terrain_reference is not None and (exp.stage != 'rough' or exp.recipe != 'baseline'):
         raise ValueError('--terrain-reference requires rough baseline training')
-    if resume and initialize:
-        raise ValueError('choose resume or initialize, not both')
+    if sum(bool(source) for source in (resume, initialize, fork_from)) > 1:
+        raise ValueError('choose at most one of resume, initialize, or fork_from')
     cfg = deepcopy(task_cfg)
     config = deepcopy(agent_cfg) if agent_cfg is not None else agent_config(exp, experiment_name=cfg.name)
     validate_agent_config(exp, config)
@@ -600,10 +600,13 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
             allocated_gpus=distributed.world_size,
             metadata={'task': cfg.name, 'stage': exp.stage, 'log_dir': str(directory)})
         atomic_json(directory / 'experiment.json', exp.metadata())
-        atomic_json(directory / 'config.json', {
+        config_payload = {
             'experiment': exp.metadata(), 'task': asdict(cfg), 'ppo': effective_agent_config,
             'world_size': distributed.world_size,
-            'num_envs_per_rank': exp.num_envs, 'total_num_envs': exp.num_envs * distributed.world_size})
+            'num_envs_per_rank': exp.num_envs, 'total_num_envs': exp.num_envs * distributed.world_size}
+        if fork_from is not None:
+            config_payload['fork_from'] = str(Path(fork_from).resolve())
+        atomic_json(directory / 'config.json', config_payload)
 
     try:
         distributed.initialize()
@@ -665,15 +668,17 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
         if use_amp and alg.reference.metadata['robot_digest'] != manifest.scene_digest:
             raise ValueError('reference dataset physics differs from authored robot')
         first = 0
-        if resume or initialize:
-            payload = torch.load(resume or initialize, map_location='cpu', weights_only=False)
+        if resume or initialize or fork_from:
+            source_path = resume or fork_from or initialize
+            payload = torch.load(source_path, map_location='cpu', weights_only=False)
             validate_policy(policy_manifest_from_checkpoint(payload), env, cfg)
-            if resume:
+            if resume or fork_from:
                 info = payload['infos']
-                if not _matches_resume_signature(info, signature, signature_data, use_amp=use_amp, exp=exp):
-                    raise ValueError('resume configuration signature changed; use initialize to start a new experiment')
+                if resume and not _matches_resume_signature(info, signature, signature_data, use_amp=use_amp, exp=exp):
+                    raise ValueError('resume configuration signature changed; use initialize or fork_from to start a new experiment')
                 if info.get('world_size') != distributed.world_size or info.get('num_envs_per_rank') != exp.num_envs:
-                    raise ValueError('resume requires the same world size and num_envs per rank; use initialize to start a new experiment')
+                    mode = 'resume' if resume else 'fork_from'
+                    raise ValueError(f'{mode} requires the same world size and num_envs per rank; use initialize to start a new experiment')
                 if len(info['rank_states']) != distributed.world_size:
                     raise ValueError('checkpoint is missing worker states')
                 alg.load(payload, None, True)
@@ -681,8 +686,9 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
                 wrapper.load_training_state_dict(local_state['env_state'])
                 restore_rng(local_state['rng'], device)
                 first = int(payload['iter']) + 1
-                best = info.get('best_score')
-                last_validation = info.get('validation')
+                if resume:
+                    best = info.get('best_score')
+                    last_validation = info.get('validation')
             else:
                 distribution_state = deepcopy(alg.actor.distribution.state_dict())
                 alg.actor.load_state_dict(payload['actor_state_dict'])
@@ -718,12 +724,16 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
 
             def write():
                 payload = alg.save()
-                payload.update(iter=iteration, infos={
+                save_infos = {
                     POLICY_MANIFEST_KEY: manifest.metadata(), 'rank_states': rank_states,
                     'world_size': distributed.world_size, 'num_envs_per_rank': exp.num_envs,
                     'experiment': exp.metadata(), 'best_score': best,
                     'validation': last_validation, 'training_signature': signature,
-                    'terrain_sha256': terrain_info['sha256'] if terrain_info else None})
+                    'terrain_sha256': terrain_info['sha256'] if terrain_info else None}
+                if fork_from is not None:
+                    save_infos['fork_from'] = str(Path(fork_from).resolve())
+                    save_infos['fork_from_iter'] = first - 1
+                payload.update(iter=iteration, infos=save_infos)
                 for path in paths:
                     temporary = path.with_suffix('.tmp')
                     torch.save(payload, temporary)
