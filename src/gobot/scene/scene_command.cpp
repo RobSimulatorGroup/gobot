@@ -1,8 +1,10 @@
 #include "gobot/scene/scene_command.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
@@ -40,6 +42,77 @@ Node* ResolveNode(ObjectID id, const std::string& command_name, const std::strin
                   static_cast<std::uint64_t>(id));
     }
     return node;
+}
+
+bool ComputeValidatedLocalTransformFromGlobal(
+        const Affine3& parent_global,
+        const Affine3& target_global,
+        Affine3* out_local) {
+    if (out_local == nullptr ||
+        !parent_global.matrix().allFinite() ||
+        !target_global.matrix().allFinite()) {
+        return false;
+    }
+
+    const Eigen::Matrix3d linear_d = parent_global.linear().template cast<double>();
+    const Eigen::Vector3d parent_trans_d = parent_global.translation().template cast<double>();
+    const Eigen::Matrix3d target_linear_d = target_global.linear().template cast<double>();
+    const Eigen::Vector3d target_trans_d = target_global.translation().template cast<double>();
+    if (!linear_d.allFinite() || !parent_trans_d.allFinite() ||
+        !target_linear_d.allFinite() || !target_trans_d.allFinite()) {
+        return false;
+    }
+
+    const Eigen::JacobiSVD<Eigen::Matrix3d> svd(linear_d);
+    const Eigen::Vector3d singular_values = svd.singularValues();
+    if (!singular_values.allFinite()) {
+        return false;
+    }
+
+    const double max_sv = singular_values[0];
+    const double min_sv = singular_values[2];
+    const double min_normal = static_cast<double>(std::numeric_limits<RealType>::min());
+    const double rel_tol = static_cast<double>(std::numeric_limits<RealType>::epsilon()) * 256.0;
+    if (max_sv <= min_normal || min_sv <= max_sv * rel_tol) {
+        return false;
+    }
+
+    const Eigen::Matrix3d linear_inv_d = linear_d.inverse();
+    if (!linear_inv_d.allFinite()) {
+        return false;
+    }
+
+    const double max_residual = std::min(1e-2, rel_tol * 1024.0);
+    const Eigen::Matrix3d residual_d = linear_d * linear_inv_d - Eigen::Matrix3d::Identity();
+    if (!residual_d.allFinite() || residual_d.lpNorm<Eigen::Infinity>() > max_residual) {
+        return false;
+    }
+    const Eigen::Matrix3d narrowed_inv_d =
+            linear_inv_d.template cast<RealType>().template cast<double>();
+    const Eigen::Matrix3d residual_narrowed = linear_d * narrowed_inv_d - Eigen::Matrix3d::Identity();
+    if (!narrowed_inv_d.allFinite() ||
+        !residual_narrowed.allFinite() ||
+        residual_narrowed.lpNorm<Eigen::Infinity>() > max_residual) {
+        return false;
+    }
+
+    // Compute local linear part and relative translation in double precision before narrowing
+    // so large parent world offsets do not suffer float32 catastrophic cancellation.
+    const Eigen::Matrix3d local_linear_d = linear_inv_d * target_linear_d;
+    const Eigen::Vector3d local_trans_d = linear_inv_d * (target_trans_d - parent_trans_d);
+    if (!local_linear_d.allFinite() || !local_trans_d.allFinite()) {
+        return false;
+    }
+
+    Affine3 candidate = Affine3::Identity();
+    candidate.linear() = local_linear_d.template cast<RealType>();
+    candidate.translation() = local_trans_d.template cast<RealType>();
+    if (!candidate.matrix().allFinite()) {
+        return false;
+    }
+
+    *out_local = candidate;
+    return true;
 }
 
 bool ShouldRouteNodePropertyThroughOverride(
@@ -110,6 +183,83 @@ std::array<Vector3, 3> ReadNode3DLocalTransformComponents(const Node3D* node) {
             node->GetEulerDegree(),
             node->GetScale()
     };
+}
+
+void ResolveTransformRotationAndScale(
+        const Affine3& target,
+        const Node3D& node,
+        std::array<Vector3, 3>& components) {
+    const Vector3 previous_scale = components[2];
+    Affine3 previous_rotation = Affine3::Identity();
+    previous_rotation.SetEulerAngle(node.GetEuler(), node.GetEulerOrder());
+
+    constexpr RealType roundoff = std::numeric_limits<RealType>::epsilon() * 4;
+    Vector3 projected_scale;
+    bool axes_aligned = true;
+    int sign_reversals = 0;
+    for (int axis = 0; axis < 3; ++axis) {
+        const Eigen::Vector3d basis = previous_rotation.linear().col(axis).cast<double>();
+        const Eigen::Vector3d column = target.linear().col(axis).cast<double>();
+        projected_scale[axis] = static_cast<RealType>(column.dot(basis) / basis.squaredNorm());
+        axes_aligned &= (column - basis * projected_scale[axis]).norm() <= roundoff * column.norm();
+        if (projected_scale[axis] != 0 && previous_scale[axis] != 0 &&
+            std::signbit(projected_scale[axis]) != std::signbit(previous_scale[axis])) {
+            ++sign_reversals;
+        }
+    }
+
+    if (axes_aligned && sign_reversals <= 1) {
+        components[2] = projected_scale;
+    } else {
+        const auto rotation = target.ExtractRotationMatrix();
+        const auto scale = target.GetScale();
+        const std::array<Vector3, 4> proper_axis_flips = {
+                Vector3(1, 1, 1), Vector3(1, -1, -1), Vector3(-1, 1, -1), Vector3(-1, -1, 1)};
+        Vector3 best_flip = Vector3::Ones();
+        int fewest_reversals = 4;
+        RealType best_alignment = -std::numeric_limits<RealType>::infinity();
+        for (const Vector3& flip : proper_axis_flips) {
+            int reversals = 0;
+            RealType alignment = 0;
+            for (int axis = 0; axis < 3; ++axis) {
+                const RealType signed_scale = scale[axis] * flip[axis];
+                if (signed_scale != 0 && previous_scale[axis] != 0 &&
+                    std::signbit(signed_scale) != std::signbit(previous_scale[axis])) {
+                    ++reversals;
+                }
+                alignment += flip[axis] * rotation.col(axis).dot(previous_rotation.linear().col(axis));
+            }
+            if (reversals < fewest_reversals || (reversals == fewest_reversals && alignment > best_alignment)) {
+                fewest_reversals = reversals;
+                best_alignment = alignment;
+                best_flip = flip;
+            }
+        }
+
+        Affine3 resolved_rotation = Affine3::Identity();
+        resolved_rotation.linear() = rotation * best_flip.asDiagonal();
+        const Vector3 euler = resolved_rotation.GetEulerAngle(node.GetEulerOrder());
+        components[1] = Vector3(RAD_TO_DEG(euler[0]), RAD_TO_DEG(euler[1]), RAD_TO_DEG(euler[2]));
+        components[2] = scale.cwiseProduct(best_flip);
+    }
+
+    for (int axis = 0; axis < 3; ++axis) {
+        const RealType current = components[2][axis];
+        const RealType previous = previous_scale[axis];
+        if (std::abs(current - previous) <= roundoff * std::max(std::abs(current), std::abs(previous))) {
+            components[2][axis] = previous;
+        }
+    }
+}
+
+void RestoreNode3DLocalTransform(
+        Node3D& node, const Affine3& transform, const std::array<Vector3, 3>& components) {
+    node.SetPosition(components[0]);
+    node.SetEulerDegree(components[1]);
+    node.SetScale(components[2]);
+    if (!node.GetTransform().linear().isApprox(transform.linear(), static_cast<RealType>(1e-5))) {
+        node.SetTransform(transform);
+    }
 }
 
 } // namespace
@@ -393,10 +543,12 @@ bool RenameNodeCommand::MergeWith(const SceneCommand& next) {
 
 SetObjectPropertyCommand::SetObjectPropertyCommand(ObjectID object_id,
                                                    std::string property_name,
-                                                   Variant new_value)
+                                                   Variant new_value,
+                                                   bool allow_merge)
     : object_id_(object_id),
       property_name_(std::move(property_name)),
-      new_value_(std::move(new_value)) {
+      new_value_(std::move(new_value)),
+      allow_merge_(allow_merge) {
 }
 
 SetObjectPropertyCommand::~SetObjectPropertyCommand() = default;
@@ -567,8 +719,12 @@ std::string SetObjectPropertyCommand::GetName() const {
 }
 
 bool SetObjectPropertyCommand::MergeWith(const SceneCommand& next) {
+    if (!allow_merge_) {
+        return false;
+    }
     const auto* set_property = dynamic_cast<const SetObjectPropertyCommand*>(&next);
     if (set_property == nullptr ||
+        !set_property->allow_merge_ ||
         set_property->object_id_ != object_id_ ||
         set_property->property_name_ != property_name_ ||
         set_property->use_override_ != use_override_ ||
@@ -842,6 +998,199 @@ std::string ClearPropertyOverrideCommand::GetName() const {
     return "Revert Property Override";
 }
 
+RebindPropertyOverrideCommand::RebindPropertyOverrideCommand(
+        ObjectID instance_id,
+        NodePath old_target_path,
+        std::string old_property_name,
+        NodePath new_target_path,
+        std::string new_property_name)
+    : instance_id_(instance_id),
+      old_target_path_(std::move(old_target_path)),
+      old_property_name_(std::move(old_property_name)),
+      new_target_path_(std::move(new_target_path)),
+      new_property_name_(std::move(new_property_name)) {
+}
+
+RebindPropertyOverrideCommand::~RebindPropertyOverrideCommand() = default;
+
+bool RebindPropertyOverrideCommand::Do() {
+    Node* instance_root = ResolveNode(instance_id_, GetName(), "scene instance");
+    if (instance_root == nullptr ||
+        !instance_root->GetSceneInstance().IsValid() ||
+        old_property_name_.empty() ||
+        new_property_name_.empty()) {
+        return false;
+    }
+
+    if (const Node* outermost = Node::FindOutermostSceneInstance(instance_root);
+        outermost != nullptr && outermost != instance_root) {
+        LOG_ERROR("{} failed: nested instance '{}' does not own overrides.", GetName(), instance_root->GetName());
+        return false;
+    }
+
+    NodePath normalized_old;
+    NodePath normalized_new;
+    if (!PackedScene::NormalizeOverrideTarget(old_target_path_, &normalized_old) ||
+        !PackedScene::NormalizeOverrideTarget(new_target_path_, &normalized_new)) {
+        LOG_ERROR("{} failed: invalid target path.", GetName());
+        return false;
+    }
+    old_target_path_ = std::move(normalized_old);
+    new_target_path_ = std::move(normalized_new);
+
+    Node* new_target_node = instance_root->GetNodeOrNull(new_target_path_);
+    if (new_target_node == nullptr) {
+        LOG_ERROR("{} failed: destination target '{}' does not exist in '{}'.",
+                  GetName(),
+                  new_target_path_,
+                  instance_root->GetName());
+        return false;
+    }
+
+    {
+        std::string edit_error;
+        if (!new_target_node->CanEditProperty(new_property_name_, &edit_error)) {
+            LOG_ERROR("{} failed: {}", GetName(), edit_error);
+            return false;
+        }
+    }
+
+    const bool same_slot = (old_target_path_ == new_target_path_ && old_property_name_ == new_property_name_);
+    const bool initial_capture = !previous_old_override_.has_value();
+
+    PropertyOverride source_record;
+    if (initial_capture) {
+        if (!instance_root->TryGetPropertyOverrideRecord(old_target_path_, old_property_name_, &source_record)) {
+            LOG_ERROR("{} failed: source override '{}.{}' not found.",
+                      GetName(),
+                      old_target_path_,
+                      old_property_name_);
+            return false;
+        }
+        if (same_slot && source_record.status == PropertyOverrideStatus::Applied) {
+            return false;
+        }
+    } else {
+        source_record = *previous_old_override_;
+    }
+
+    Variant resolved_value;
+    std::string resolve_error;
+    if (!PackedScene::ResolvePropertyOverrideValueForTarget(
+                new_target_node,
+                new_property_name_,
+                source_record,
+                &resolved_value,
+                &resolve_error)) {
+        LOG_ERROR("{} failed: {}", GetName(), resolve_error);
+        return false;
+    }
+
+    Node* old_target_node = instance_root->GetNodeOrNull(old_target_path_);
+    if (initial_capture) {
+        previous_old_override_ = source_record;
+        if (!same_slot) {
+            PropertyOverride existing_new;
+            if (instance_root->TryGetPropertyOverrideRecord(new_target_path_, new_property_name_, &existing_new)) {
+                previous_new_override_ = std::move(existing_new);
+            }
+        }
+        if (old_target_node != nullptr && old_target_node != new_target_node) {
+            old_target_undo_state_ = old_target_node->CapturePropertyUndoState(old_property_name_);
+        }
+        new_target_undo_state_ = new_target_node->CapturePropertyUndoState(new_property_name_);
+    }
+
+    if (!instance_root->ClearPropertyOverride(old_target_path_, old_property_name_)) {
+        LOG_ERROR("{} failed: cannot clear source override '{}.{}'.",
+                  GetName(),
+                  old_target_path_,
+                  old_property_name_);
+        if (initial_capture) {
+            previous_old_override_.reset();
+            previous_new_override_.reset();
+            old_target_undo_state_.reset();
+            new_target_undo_state_.reset();
+        }
+        return false;
+    }
+
+    if (!instance_root->SetPropertyOverride(new_target_path_, new_property_name_, resolved_value)) {
+        LOG_ERROR("{} failed: destination '{}.{}' rejected override value.",
+                  GetName(),
+                  new_target_path_,
+                  new_property_name_);
+        // Atomic rollback to the exact pre-command state.
+        if (!same_slot) {
+            if (previous_new_override_.has_value()) {
+                instance_root->RestorePropertyOverrideRecord(*previous_new_override_);
+            } else {
+                instance_root->ClearPropertyOverride(new_target_path_, new_property_name_);
+            }
+        }
+        if (new_target_undo_state_) {
+            new_target_node->RestorePropertyUndoState(new_property_name_, *new_target_undo_state_);
+        }
+        instance_root->RestorePropertyOverrideRecord(*previous_old_override_);
+        if (old_target_undo_state_ && old_target_node != nullptr) {
+            old_target_node->RestorePropertyUndoState(old_property_name_, *old_target_undo_state_);
+        }
+        if (initial_capture) {
+            previous_old_override_.reset();
+            previous_new_override_.reset();
+            old_target_undo_state_.reset();
+            new_target_undo_state_.reset();
+            after_new_target_undo_state_.reset();
+        }
+        return false;
+    }
+
+    if (initial_capture) {
+        after_new_target_undo_state_ = new_target_node->CapturePropertyUndoState(new_property_name_);
+    } else if (after_new_target_undo_state_) {
+        new_target_node->RestorePropertyUndoState(new_property_name_, *after_new_target_undo_state_);
+    }
+    return true;
+}
+
+bool RebindPropertyOverrideCommand::Undo() {
+    Node* instance_root = ResolveNode(instance_id_, GetName(), "scene instance");
+    if (instance_root == nullptr || !previous_old_override_.has_value()) {
+        return false;
+    }
+
+    const bool same_slot = (old_target_path_ == new_target_path_ && old_property_name_ == new_property_name_);
+    if (!same_slot) {
+        if (previous_new_override_.has_value()) {
+            if (!instance_root->RestorePropertyOverrideRecord(*previous_new_override_)) {
+                return false;
+            }
+        } else if (!instance_root->ClearPropertyOverride(new_target_path_, new_property_name_)) {
+            return false;
+        }
+    }
+
+    if (new_target_undo_state_) {
+        if (Node* new_target_node = instance_root->GetNodeOrNull(new_target_path_); new_target_node != nullptr) {
+            new_target_node->RestorePropertyUndoState(new_property_name_, *new_target_undo_state_);
+        }
+    }
+
+    if (!instance_root->RestorePropertyOverrideRecord(*previous_old_override_)) {
+        return false;
+    }
+    if (old_target_undo_state_) {
+        if (Node* old_target_node = instance_root->GetNodeOrNull(old_target_path_); old_target_node != nullptr) {
+            old_target_node->RestorePropertyUndoState(old_property_name_, *old_target_undo_state_);
+        }
+    }
+    return true;
+}
+
+std::string RebindPropertyOverrideCommand::GetName() const {
+    return "Rebind Property Override";
+}
+
 AddChildNodeCommand::AddChildNodeCommand(ObjectID parent_id, ObjectID child_id, bool force_readable_name)
     : parent_id_(parent_id),
       child_id_(child_id),
@@ -1054,15 +1403,8 @@ bool AddPackedSceneChildCommand::Do() {
                   outermost != nullptr ? outermost->GetName() : std::string());
         return false;
     }
-    {
-        std::string edit_error;
-        if (!parent->CanEditChildren(nullptr, &edit_error)) {
-            LOG_ERROR("{} failed: {}", GetName(), edit_error);
-            return false;
-        }
-    }
-
     Node* child = nullptr;
+    bool instantiated_now = false;
     if (child_id_.IsValid()) {
         child = ResolveNode(child_id_, GetName(), "child");
     } else {
@@ -1071,19 +1413,44 @@ bool AddPackedSceneChildCommand::Do() {
             LOG_ERROR("{} failed: cannot instantiate packed scene child.", GetName());
             return false;
         }
-        child_id_ = child->GetInstanceId();
+        instantiated_now = true;
         if (mark_scene_instance_) {
             child->SetSceneInstance(packed_scene_);
         }
     }
 
+    auto cleanup_new_child = [&]() {
+        if (instantiated_now && child != nullptr) {
+            Object::Delete(child);
+            child = nullptr;
+        }
+    };
+
     if (child == nullptr || child == parent || child->GetParent() != nullptr || child->IsAncestorOf(parent)) {
         LOG_ERROR("{} failed: child is unavailable, already parented, or forms a cycle.", GetName());
+        cleanup_new_child();
         return false;
+    }
+
+    {
+        std::string edit_error;
+        if (!parent->CanEditChildren(child, &edit_error)) {
+            LOG_ERROR("{} failed: {}", GetName(), edit_error);
+            cleanup_new_child();
+            return false;
+        }
+    }
+
+    if (instantiated_now) {
+        child_id_ = child->GetInstanceId();
     }
 
     parent->AddChild(child, force_readable_name_);
     if (child->GetParent() != parent) {
+        if (instantiated_now) {
+            child_id_ = ObjectID();
+            Object::Delete(child);
+        }
         return false;
     }
     detached_owner_.reset();
@@ -1200,7 +1567,7 @@ std::string ReparentNodeCommand::GetName() const {
 
 SetNode3DTransformCommand::SetNode3DTransformCommand(ObjectID node_id, Affine3 new_transform, bool global)
     : node_id_(node_id),
-      new_transform_(std::move(new_transform)),
+      target_transform_(std::move(new_transform)),
       global_(global) {
 }
 
@@ -1216,59 +1583,131 @@ bool SetNode3DTransformCommand::Do() {
             return false;
         }
     }
-    if (!captured_old_transform_) {
-        old_transform_ = global_ ? node->GetGlobalTransform() : node->GetTransform();
-        old_local_components_ = ReadNode3DLocalTransformComponents(node);
-        const SceneInstanceOverrideTarget resolved = Node::ResolvePropertyOverrideTarget(node);
-        if (resolved.IsValid()) {
-            use_override_ = true;
-            override_instance_id_ = resolved.instance_root->GetInstanceId();
-            override_target_path_ = resolved.target_path;
-            for (std::size_t i = 0; i < kTransformOverrideProperties.size(); ++i) {
-                PropertyOverride existing;
-                if (resolved.instance_root->TryGetPropertyOverrideRecord(
-                        override_target_path_,
-                        kTransformOverrideProperties[i],
-                        &existing)) {
-                    previous_overrides_[i] = std::move(existing);
-                } else {
-                    previous_overrides_[i].reset();
+
+    const bool first_execution = !captured_old_transform_;
+    const Affine3 before_local_transform = node->GetTransform();
+    const std::array<Vector3, 3> before_local_components = ReadNode3DLocalTransformComponents(node);
+
+    Affine3 target_local = target_transform_;
+    bool linear_changed = local_linear_changed_;
+    auto target_local_components = new_local_components_;
+    auto authored = authored_override_;
+    ObjectID override_instance_id = override_instance_id_;
+    NodePath override_target_path = override_target_path_;
+
+    if (first_execution) {
+        if (!target_transform_.matrix().allFinite()) {
+            LOG_ERROR("{} failed: transform contains non-finite values.", GetName());
+            return false;
+        }
+
+        const Affine3 before_input_transform =
+                (global_ && node->IsInsideTree()) ? node->GetGlobalTransform() : before_local_transform;
+        if (global_) {
+            if (Node3D* parent_3d = node->GetParentNode3D(); parent_3d != nullptr) {
+                const Affine3 parent_global = parent_3d->IsInsideTree()
+                        ? parent_3d->GetGlobalTransform()
+                        : Affine3::Identity();
+                if (!ComputeValidatedLocalTransformFromGlobal(parent_global, target_transform_, &target_local)) {
+                    LOG_ERROR("{} failed: parent global transform is non-finite, singular or ill-conditioned.",
+                              GetName());
+                    return false;
                 }
             }
         }
-        captured_old_transform_ = true;
+
+        if (target_transform_.translation() == before_input_transform.translation()) {
+            target_local.translation() = before_local_components[0];
+        }
+        linear_changed = target_transform_.linear() != before_input_transform.linear() &&
+                         target_local.linear() != before_local_transform.linear();
+        if (!linear_changed) {
+            target_local.linear() = before_local_transform.linear();
+        }
+        if (!target_local.matrix().allFinite()) {
+            LOG_ERROR("{} failed: computed local transform contains non-finite values.", GetName());
+            return false;
+        }
+
+        const SceneInstanceOverrideTarget resolved = Node::ResolvePropertyOverrideTarget(node);
+        if (resolved.IsValid()) {
+            override_instance_id = resolved.instance_root->GetInstanceId();
+            override_target_path = resolved.target_path;
+            target_local_components = before_local_components;
+            target_local_components[0] = target_local.translation();
+            if (linear_changed) {
+                ResolveTransformRotationAndScale(target_local, *node, target_local_components);
+            }
+            const bool exact_local_position = !global_ || node->GetParent() == nullptr;
+            for (std::size_t index = 0; index < target_local_components.size(); ++index) {
+                if (!target_local_components[index].allFinite()) {
+                    LOG_ERROR("{} failed: decomposed local transform contains non-finite values.", GetName());
+                    return false;
+                }
+                authored[index] =
+                        (target_local_components[index] - before_local_components[index]).norm() >
+                        TransformOverrideDeltaEpsilon(index, exact_local_position);
+            }
+        }
     }
 
-    if (global_) {
-        node->SetGlobalTransform(new_transform_);
-    } else {
-        node->SetTransform(new_transform_);
-    }
-
-    if (use_override_) {
-        Node* instance_root = ResolveNode(override_instance_id_, GetName(), "scene instance");
+    std::array<std::optional<PropertyOverride>, 3> before_overrides;
+    if (override_instance_id.IsValid()) {
+        Node* instance_root = ResolveNode(override_instance_id, GetName(), "scene instance");
         if (instance_root == nullptr) {
             return false;
         }
-        const std::array<Vector3, 3> new_local_components = ReadNode3DLocalTransformComponents(node);
-        const bool exact_local_position = !global_ || node->GetParent() == nullptr;
-        for (std::size_t i = 0; i < kTransformOverrideProperties.size(); ++i) {
-            const RealType epsilon = TransformOverrideDeltaEpsilon(i, exact_local_position);
-            const bool changed = (new_local_components[i] - old_local_components_[i]).norm() > epsilon;
-            if (!changed && !previous_overrides_[i].has_value() && !authored_override_[i]) {
-                if (new_local_components[i] != old_local_components_[i]) {
-                    node->Set(kTransformOverrideProperties[i], Variant(Vector3(old_local_components_[i])));
-                }
+        for (std::size_t index = 0; index < authored.size(); ++index) {
+            if (!authored[index]) {
                 continue;
             }
-            if (!instance_root->SetPropertyOverride(
-                    override_target_path_,
-                    kTransformOverrideProperties[i],
-                    Variant(Vector3(new_local_components[i])))) {
-                return false;
+            PropertyOverride existing;
+            if (instance_root->TryGetPropertyOverrideRecord(
+                    override_target_path, kTransformOverrideProperties[index], &existing)) {
+                before_overrides[index] = std::move(existing);
             }
-            authored_override_[i] = true;
         }
+
+        for (std::size_t index = 0; index < authored.size(); ++index) {
+            if (!authored[index]) {
+                continue;
+            }
+            if (instance_root->SetPropertyOverride(
+                    override_target_path, kTransformOverrideProperties[index], Variant(target_local_components[index]))) {
+                continue;
+            }
+
+            for (std::size_t written = 0; written < index; ++written) {
+                if (!authored[written]) {
+                    continue;
+                }
+                if (before_overrides[written]) {
+                    instance_root->RestorePropertyOverrideRecord(*before_overrides[written]);
+                } else {
+                    instance_root->ClearPropertyOverride(
+                            override_target_path, kTransformOverrideProperties[written]);
+                }
+            }
+            RestoreNode3DLocalTransform(*node, before_local_transform, before_local_components);
+            return false;
+        }
+    } else if (linear_changed) {
+        node->SetTransform(target_local);
+    } else if (target_local.translation() != before_local_components[0]) {
+        node->SetPosition(target_local.translation());
+    }
+
+    if (first_execution) {
+        old_local_transform_ = before_local_transform;
+        target_transform_ = target_local;
+        old_local_components_ = before_local_components;
+        new_local_components_ = target_local_components;
+        local_linear_changed_ = linear_changed;
+        override_instance_id_ = override_instance_id;
+        override_target_path_ = override_target_path;
+        previous_overrides_ = std::move(before_overrides);
+        authored_override_ = authored;
+        captured_old_transform_ = true;
     }
     return true;
 }
@@ -1279,17 +1718,20 @@ bool SetNode3DTransformCommand::Undo() {
         return false;
     }
 
-    if (use_override_) {
+    if (override_instance_id_.IsValid()) {
         Node* instance_root = ResolveNode(override_instance_id_, GetName(), "scene instance");
         if (instance_root == nullptr) {
             return false;
         }
         for (std::size_t i = 0; i < kTransformOverrideProperties.size(); ++i) {
+            if (!authored_override_[i]) {
+                continue;
+            }
             if (previous_overrides_[i].has_value()) {
                 if (!instance_root->RestorePropertyOverrideRecord(*previous_overrides_[i])) {
                     return false;
                 }
-            } else if (authored_override_[i]) {
+            } else {
                 if (!instance_root->ClearPropertyOverride(
                         override_target_path_,
                         kTransformOverrideProperties[i])) {
@@ -1300,10 +1742,10 @@ bool SetNode3DTransformCommand::Undo() {
         return true;
     }
 
-    if (global_) {
-        node->SetGlobalTransform(old_transform_);
-    } else {
-        node->SetTransform(old_transform_);
+    if (local_linear_changed_) {
+        RestoreNode3DLocalTransform(*node, old_local_transform_, old_local_components_);
+    } else if (node->GetPosition() != old_local_components_[0]) {
+        node->SetPosition(old_local_components_[0]);
     }
     return true;
 }
@@ -1317,14 +1759,20 @@ bool SetNode3DTransformCommand::MergeWith(const SceneCommand& next) {
     if (set_transform == nullptr ||
         set_transform->node_id_ != node_id_ ||
         set_transform->global_ != global_ ||
-        set_transform->use_override_ != use_override_ ||
         set_transform->override_instance_id_ != override_instance_id_ ||
         set_transform->override_target_path_ != override_target_path_) {
         return false;
     }
-    new_transform_ = set_transform->new_transform_;
-    for (std::size_t i = 0; i < authored_override_.size(); ++i) {
-        authored_override_[i] = authored_override_[i] || set_transform->authored_override_[i];
+    target_transform_ = set_transform->target_transform_;
+    local_linear_changed_ = local_linear_changed_ || set_transform->local_linear_changed_;
+    for (std::size_t index = 0; index < authored_override_.size(); ++index) {
+        if (set_transform->authored_override_[index]) {
+            if (!authored_override_[index]) {
+                previous_overrides_[index] = set_transform->previous_overrides_[index];
+            }
+            authored_override_[index] = true;
+            new_local_components_[index] = set_transform->new_local_components_[index];
+        }
     }
     return true;
 }
@@ -1425,12 +1873,10 @@ void UpdateResourceObjectReferences(Resource* resource,
     }
 
     if (auto* array_mesh = Object::PointerCastTo<ArrayMesh>(resource)) {
-        if (const auto surfaces = array_mesh->GetSurfaceData(); surfaces != nullptr) {
-            for (const MeshSurfaceData& surface : *surfaces) {
-                if (surface.material.IsValid()) {
-                    UpdateResourceObjectReferences(
-                            surface.material.Get(), from_path, to_path, is_directory, visited);
-                }
+        for (const Ref<Material>& surface_material : array_mesh->GetSurfaceMaterials()) {
+            if (surface_material.IsValid()) {
+                UpdateResourceObjectReferences(
+                        surface_material.Get(), from_path, to_path, is_directory, visited);
             }
         }
     }

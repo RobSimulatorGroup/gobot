@@ -532,7 +532,7 @@ GOBOT_REGISTRATION {
     Type::register_wrapper_converter_for_base_classes<
             Ref<GaussianSplatResource>, Ref<Resource>>();
 
-    Class_<GaussianSplatResource>("GaussianSplatResource")
+    Class_<GaussianSplatResource>("GaussianSplatResource")(RuntimeOwnedPropertySetters())
             .constructor()(CtorAsRawPtr)
             .property("source_path",
                       &GaussianSplatResource::GetSourcePath,

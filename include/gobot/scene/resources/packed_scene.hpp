@@ -20,6 +20,7 @@ namespace gobot {
 
 class Node;
 class PackedScene;
+class ResourceFormatLoaderSceneInstance;
 
 enum class PropertyOverrideStatus {
     Applied,
@@ -90,6 +91,28 @@ public:
     Node* Instantiate() const;
 
     static bool NormalizeOverrideTarget(const NodePath& target, NodePath* out_normalized);
+
+    static bool ResolvePropertyOverrideValueForTarget(
+            const Node* target_node,
+            const std::string& property_name,
+            const PropertyOverride& source_record,
+            Variant* out_value,
+            std::string* out_error = nullptr);
+
+    static bool DeserializeStrictOverrideJson(
+            const Type& target_type,
+            const Json& raw,
+            Variant* out_value,
+            const Variant* fallback_prototype = nullptr,
+            ResourceFormatLoaderSceneInstance* resource_format_loader = nullptr,
+            Ref<Resource>* out_incompatible_resource = nullptr);
+
+    static bool ConvertNumericVariantStrict(
+            const Variant& src,
+            const Type& dst_type,
+            Variant* out_value);
+
+    [[nodiscard]] static bool VariantHasOnlyFiniteNumbers(const Variant& value);
 
     [[nodiscard]] bool HasNodePath(const NodePath& target) const;
 

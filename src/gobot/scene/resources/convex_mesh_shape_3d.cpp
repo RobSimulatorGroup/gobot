@@ -27,7 +27,7 @@ const Ref<Mesh>& ConvexMeshShape3D::GetMesh() const {
 } // namespace gobot
 
 GOBOT_REGISTRATION {
-    Class_<gobot::ConvexMeshShape3D>("ConvexMeshShape3D")
+    Class_<gobot::ConvexMeshShape3D>("ConvexMeshShape3D")(RuntimeOwnedPropertySetters())
             .constructor()(CtorAsRawPtr)
             .property("mesh", &gobot::ConvexMeshShape3D::GetMesh, &gobot::ConvexMeshShape3D::SetMesh);
 

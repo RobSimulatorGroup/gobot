@@ -7,15 +7,31 @@
 
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "gobot/core/object_id.hpp"
 #include "gobot/scene/imgui_window.hpp"
 
 class ImGuiTextFilter;
 
 namespace gobot {
+
+struct SceneTreeNodeDisplayInfo {
+    bool is_instance_root{false};
+    bool is_outermost_instance_root{false};
+    bool is_inherited{false};
+    bool is_inside_instance{false};
+    std::size_t direct_override_count{0};
+    std::size_t subtree_override_count{0};
+    std::size_t unresolved_override_count{0};
+    std::size_t rejected_override_count{0};
+    std::size_t direct_rejected_override_count{0};
+    std::string source_scene_path;
+    std::string relative_override_path;
+};
 
 class GOBOT_EXPORT SceneEditorPanel : public ImGuiWindow {
 public:
@@ -28,6 +44,14 @@ public:
     bool DrawNode(Node* node);
 
     static bool NodeOrDescendantMatchesFilter(const Node* node, std::string_view filter_query);
+
+    static SceneTreeNodeDisplayInfo DescribeNode(const Node* node, const Node* scene_root);
+
+    static bool CanRenameNode(const Node* node, const Node* scene_root, bool scene_tree_read_only);
+
+    static bool CanAddChildToNode(const Node* node, const Node* scene_root, bool scene_tree_read_only);
+
+    static bool CanDeleteNode(const Node* node, const Node* scene_root, bool scene_tree_read_only);
 
 private:
     Node* GetAddChildTarget(Node* scene_root) const;
@@ -85,6 +109,8 @@ private:
     std::vector<std::string> attach_script_candidates_;
     bool select_up_;
     bool select_down_;
+    ObjectID last_revealed_selected_id_{};
+    Node* pending_reveal_node_{nullptr};
 
 };
 

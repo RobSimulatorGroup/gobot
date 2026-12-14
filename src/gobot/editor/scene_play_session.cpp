@@ -7,11 +7,14 @@
 #include "gobot/editor/scene_play_session.hpp"
 
 #include "gobot/core/io/python_script.hpp"
+#include "gobot/core/io/resource.hpp"
 #include "gobot/core/object.hpp"
 #include "gobot/log.hpp"
 #include "gobot/main/engine_context.hpp"
+#include "gobot/physics/physics_server.hpp"
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
+#include "gobot/simulation/simulation_server.hpp"
 
 namespace gobot {
 
@@ -24,6 +27,16 @@ Node* ScenePlaySession::GetRuntimeRoot() const {
         return nullptr;
     }
     return Object::PointerCastTo<Node>(ObjectDB::GetInstance(runtime_root_id_));
+}
+
+bool ScenePlaySession::OwnsRuntimeResource(const Resource* resource) const {
+    return running_ && resource != nullptr && runtime_resource_ids_.contains(resource->GetInstanceId());
+}
+
+void ScenePlaySession::RegisterRuntimeResource(const Resource* resource) {
+    if (running_ && resource != nullptr) {
+        runtime_resource_ids_.insert(resource->GetInstanceId());
+    }
 }
 
 namespace {
@@ -56,6 +69,63 @@ python::PythonScriptRunner::OutputCallback MakeScriptOutputCallback(
     };
 }
 
+void IsolateRuntimeMutableResources(Node* node, std::unordered_set<ObjectID>& runtime_resource_ids) {
+    if (node == nullptr) {
+        return;
+    }
+
+    const Type node_type = Object::GetDerivedTypeByInstance(Instance(node));
+    for (const auto& prop : node_type.get_properties()) {
+        if (prop.is_readonly()) {
+            continue;
+        }
+        PropertyInfo property_info;
+        if (const Variant meta = prop.get_metadata(PROPERTY_INFO_KEY); meta.is_valid()) {
+            property_info = meta.get_value<PropertyInfo>();
+        }
+        USING_ENUM_BITWISE_OPERATORS;
+        // Never write back non-overridable alias properties (such as MeshInstance3D::mesh_material),
+        // which mutate underlying shared meshes and would overwrite per-surface materials.
+        if (!static_cast<bool>(property_info.usage & PropertyUsageFlags::Storage) ||
+            !property_info.instance_overridable) {
+            continue;
+        }
+
+        const Type prop_type = prop.get_type();
+        if (!prop_type.is_valid() || prop_type.get_wrapper_holder_type() != WrapperHolderType::Ref) {
+            continue;
+        }
+
+        const std::string prop_name = prop.get_name().to_string();
+        if (prop_name == "script" || prop_name == "scene_instance") {
+            continue;
+        }
+
+        const Variant current = node->Get(prop_name);
+        if (!current.is_valid() || !current.can_convert<Ref<Resource>>()) {
+            continue;
+        }
+        const Ref<Resource> resource = current.convert<Ref<Resource>>();
+        if (!resource.IsValid()) {
+            continue;
+        }
+
+        Ref<Resource> cloned = resource->IsolateForRuntimeScene(&runtime_resource_ids);
+        if (!cloned.IsValid()) {
+            continue;
+        }
+        Variant cloned_var(cloned);
+        if (cloned_var.get_type() != prop_type && !cloned_var.convert(prop_type)) {
+            continue;
+        }
+        node->Set(prop_name, std::move(cloned_var));
+    }
+
+    for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+        IsolateRuntimeMutableResources(node->GetChild(static_cast<int>(i)), runtime_resource_ids);
+    }
+}
+
 } // namespace
 
 bool ScenePlaySession::Start(Node* edited_scene_root, EngineContext* context) {
@@ -79,11 +149,35 @@ bool ScenePlaySession::Start(Node* edited_scene_root, EngineContext* context) {
         return false;
     }
 
+    AcquireContextPlayLock();
     python::PythonScriptRunner::SetSceneScriptContext(context_);
     python::PythonScriptRunner::SetSceneScriptRoot(runtime_root_, runtime_scene_epoch_);
 
     if (!AttachNodeScriptsRecursive(runtime_root_)) {
-        ClearAttachedScripts(true);
+        ClearAttachedScripts(false);
+        if (context_ != nullptr && context_->GetSimulationServer() != nullptr &&
+            runtime_root_ != nullptr &&
+            context_->GetSimulationServer()->GetSceneRoot() == runtime_root_) {
+            context_->GetSimulationServer()->ClearWorld();
+        }
+        ReleaseContextPlayLock();
+        RestoreDeclaredPlayBackend();
+        DestroyRuntimeScene();
+        runtime_scene_epoch_ = 0;
+        edited_scene_root_ = nullptr;
+        context_ = nullptr;
+        return false;
+    }
+
+    if (!ApplyDeclaredPlayBackend()) {
+        ClearAttachedScripts(false);
+        if (context_ != nullptr && context_->GetSimulationServer() != nullptr &&
+            runtime_root_ != nullptr &&
+            context_->GetSimulationServer()->GetSceneRoot() == runtime_root_) {
+            context_->GetSimulationServer()->ClearWorld();
+        }
+        ReleaseContextPlayLock();
+        RestoreDeclaredPlayBackend();
         DestroyRuntimeScene();
         runtime_scene_epoch_ = 0;
         edited_scene_root_ = nullptr;
@@ -93,6 +187,13 @@ bool ScenePlaySession::Start(Node* edited_scene_root, EngineContext* context) {
 
     if (!NotifyScripts(NotificationType::Ready, 0.0)) {
         ClearAttachedScripts(true);
+        if (context_ != nullptr && context_->GetSimulationServer() != nullptr &&
+            runtime_root_ != nullptr &&
+            context_->GetSimulationServer()->GetSceneRoot() == runtime_root_) {
+            context_->GetSimulationServer()->ClearWorld();
+        }
+        ReleaseContextPlayLock();
+        RestoreDeclaredPlayBackend();
         DestroyRuntimeScene();
         runtime_scene_epoch_ = 0;
         edited_scene_root_ = nullptr;
@@ -111,6 +212,13 @@ void ScenePlaySession::Stop() {
                               : Object::PointerCastTo<Node>(ObjectDB::GetInstance(runtime_holder_id_));
 
     if (!running_ && script_nodes_.empty()) {
+        if (context_ != nullptr && context_->GetSimulationServer() != nullptr &&
+            runtime_root_ != nullptr &&
+            context_->GetSimulationServer()->GetSceneRoot() == runtime_root_) {
+            context_->GetSimulationServer()->ClearWorld();
+        }
+        ReleaseContextPlayLock();
+        RestoreDeclaredPlayBackend();
         DestroyRuntimeScene();
         edited_scene_root_ = nullptr;
         context_ = nullptr;
@@ -119,7 +227,14 @@ void ScenePlaySession::Stop() {
     }
 
     ClearAttachedScripts(true);
+    if (context_ != nullptr && context_->GetSimulationServer() != nullptr &&
+        runtime_root_ != nullptr &&
+        context_->GetSimulationServer()->GetSceneRoot() == runtime_root_) {
+        context_->GetSimulationServer()->ClearWorld();
+    }
     running_ = false;
+    ReleaseContextPlayLock();
+    RestoreDeclaredPlayBackend();
     DestroyRuntimeScene();
     edited_scene_root_ = nullptr;
     context_ = nullptr;
@@ -160,6 +275,8 @@ bool ScenePlaySession::CreateRuntimeScene(Node* edited_scene_root) {
         LOG_ERROR("{}", last_error_);
         return false;
     }
+    runtime_resource_ids_.clear();
+    IsolateRuntimeMutableResources(runtime_root_, runtime_resource_ids_);
     runtime_root_id_ = runtime_root_->GetInstanceId();
 
     if (!AttachRuntimeSceneToTree(edited_scene_root)) {
@@ -191,6 +308,7 @@ bool ScenePlaySession::AttachRuntimeSceneToTree(Node* edited_scene_root) {
 }
 
 void ScenePlaySession::DestroyRuntimeScene() {
+    runtime_resource_ids_.clear();
     if (context_) context_->ClearRuntimePoseTargets();
     runtime_holder_ = runtime_holder_id_ == ObjectID{}
                               ? nullptr
@@ -339,6 +457,93 @@ void ScenePlaySession::ClearAttachedScripts(bool call_exit_tree) {
         python::PythonScriptRunner::DetachSceneScript(node);
     }
     script_nodes_.clear();
+}
+
+void ScenePlaySession::AcquireContextPlayLock() {
+    if (context_ != nullptr && !context_play_locked_) {
+        context_->AcquireScenePlayLock();
+        context_play_locked_ = true;
+    }
+}
+
+void ScenePlaySession::ReleaseContextPlayLock() {
+    if (context_ != nullptr && context_play_locked_) {
+        context_->ReleaseScenePlayLock();
+        context_play_locked_ = false;
+    }
+}
+
+bool ScenePlaySession::ApplyDeclaredPlayBackend() {
+    restored_backend_type_.reset();
+    std::optional<PhysicsBackendType> declared_backend;
+    std::string declared_node_name;
+
+    for (ObjectID node_id : script_nodes_) {
+        Node* node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(node_id));
+        if (node == nullptr) {
+            continue;
+        }
+        std::optional<PhysicsBackendType> node_backend;
+        python::PythonExecutionResult result =
+                python::PythonScriptRunner::GetSceneScriptPlayBackend(node, &node_backend);
+        if (!result.ok) {
+            last_error_ = "Python node script play_backend query failed on '" + node->GetName() +
+                          "': " + result.error;
+            LOG_ERROR("{}", last_error_);
+            return false;
+        }
+        if (!node_backend.has_value()) {
+            continue;
+        }
+        if (declared_backend.has_value() && *declared_backend != *node_backend) {
+            last_error_ = "Conflicting script play_backend declarations between '" +
+                          declared_node_name + "' and '" + node->GetName() + "'.";
+            LOG_ERROR("{}", last_error_);
+            return false;
+        }
+        if (!declared_backend.has_value()) {
+            declared_backend = node_backend;
+            declared_node_name = node->GetName();
+        }
+    }
+
+    if (!declared_backend.has_value() || context_ == nullptr ||
+        context_->GetSimulationServer() == nullptr) {
+        return true;
+    }
+
+    if (!PhysicsServer::IsBackendAvailable(*declared_backend)) {
+        last_error_ = "Declared script play_backend on '" + declared_node_name +
+                      "' is not available.";
+        LOG_ERROR("{}", last_error_);
+        return false;
+    }
+
+    SimulationServer* simulation = context_->GetSimulationServer();
+    if (simulation->GetBackendType() == *declared_backend) {
+        return true;
+    }
+    if (simulation->IsWorkerRetiring()) {
+        last_error_ = "Cannot switch to declared script play_backend while previous physics worker is still stopping.";
+        LOG_ERROR("{}", last_error_);
+        return false;
+    }
+
+    restored_backend_type_ = simulation->GetBackendType();
+    simulation->SetBackendType(*declared_backend);
+    return true;
+}
+
+void ScenePlaySession::RestoreDeclaredPlayBackend() {
+    if (!restored_backend_type_.has_value()) {
+        return;
+    }
+    const PhysicsBackendType previous_backend = *restored_backend_type_;
+    restored_backend_type_.reset();
+    if (context_ != nullptr && context_->GetSimulationServer() != nullptr &&
+        !context_->IsScenePlayActive()) {
+        context_->GetSimulationServer()->SetBackendType(previous_backend);
+    }
 }
 
 } // namespace gobot

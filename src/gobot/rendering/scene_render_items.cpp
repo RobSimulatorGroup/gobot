@@ -205,29 +205,30 @@ void AppendMeshItems(SceneRenderItems& items,
                      const Color& fallback_color,
                      bool visible_in_rgb = true,
                      bool cast_shadow = true) {
-    const std::shared_ptr<const MeshSurfaceList> surfaces = mesh->GetSurfaceData();
-    if (surfaces == nullptr) {
+    const std::shared_ptr<const MeshGeometry> geometry = mesh->GetGeometry();
+    if (geometry == nullptr) {
         return;
     }
-    for (std::size_t surface_index = 0; surface_index < surfaces->size(); ++surface_index) {
-        const MeshSurfaceData& surface = (*surfaces)[surface_index];
+    for (std::size_t surface_index = 0; surface_index < geometry->surfaces.size(); ++surface_index) {
+        const MeshSurfaceGeometry& surface = geometry->surfaces[surface_index];
         if (surface.vertices.empty() || surface.indices.empty()) {
             continue;
         }
+        const Ref<Material> surface_material = mesh->GetSurfaceMaterial(surface_index);
         const Ref<Material> active_material = instance_material.IsValid()
                                                       ? instance_material
-                                                      : (surface.material.IsValid() ? surface.material : mesh_material);
+                                                      : (surface_material.IsValid() ? surface_material : mesh_material);
         VisualMeshRenderItem item;
         item.object_id = object_id;
         item.instance_id = instance_id;
         item.semantic_id = semantic_id;
         item.instance_path = instance_path;
         item.semantic_label = semantic_label;
-        item.mesh_id = mesh->GetInstanceId();
-        item.mesh_revision = mesh->GetGeometryRevision();
-        item.mesh_topology_revision = mesh->GetTopologyRevision();
+        item.mesh_id = geometry->cache_id;
+        item.mesh_revision = geometry->geometry_revision;
+        item.mesh_topology_revision = geometry->topology_revision;
         item.surface_index = surface_index;
-        item.surfaces = surfaces;
+        item.geometry = geometry;
         item.model = model;
         item.world_bounds = surface.bounds.Transformed(model);
         item.material = CaptureMaterial(active_material, fallback_color);

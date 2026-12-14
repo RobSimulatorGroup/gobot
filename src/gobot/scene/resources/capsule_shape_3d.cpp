@@ -40,7 +40,7 @@ float CapsuleShape3D::GetHeight() const {
 } // namespace gobot
 
 GOBOT_REGISTRATION {
-    Class_<gobot::CapsuleShape3D>("CapsuleShape3D")
+    Class_<gobot::CapsuleShape3D>("CapsuleShape3D")(RuntimeOwnedPropertySetters())
             .constructor()(CtorAsRawPtr)
             .property("height", &gobot::CapsuleShape3D::GetHeight, &gobot::CapsuleShape3D::SetHeight)
             .property("radius", &gobot::CapsuleShape3D::GetRadius, &gobot::CapsuleShape3D::SetRadius);

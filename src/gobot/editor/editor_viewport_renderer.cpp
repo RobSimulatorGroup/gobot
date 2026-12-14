@@ -183,7 +183,7 @@ Ray MakeRay(const Camera3D* camera,
     return {near_world, direction, true};
 }
 
-LocalBounds ComputeSurfaceLocalBounds(const MeshSurfaceData& surface) {
+LocalBounds ComputeSurfaceLocalBounds(const MeshSurfaceGeometry& surface) {
     if (surface.bounds.IsValid()) {
         return {surface.bounds.GetMin(), surface.bounds.GetMax(), true};
     }
@@ -228,10 +228,10 @@ LocalBounds GetMeshLocalBounds(const Ref<Mesh>& mesh) {
                 true};
     }
 
-    if (const std::shared_ptr<const MeshSurfaceList> surfaces = mesh->GetSurfaceData();
-        surfaces != nullptr && !surfaces->empty()) {
+    if (const std::shared_ptr<const MeshGeometry> geometry = mesh->GetGeometry();
+        geometry != nullptr && !geometry->surfaces.empty()) {
         LocalBounds combined;
-        for (const MeshSurfaceData& surface : *surfaces) {
+        for (const MeshSurfaceGeometry& surface : geometry->surfaces) {
             const LocalBounds surface_bounds = ComputeSurfaceLocalBounds(surface);
             if (!surface_bounds.valid) {
                 continue;
@@ -455,7 +455,7 @@ bool IntersectLocalRayWithBounds(const Vector3& local_origin,
 
 bool IntersectLocalTriangleSurfaces(const Ray& ray,
                                     const Affine3& transform,
-                                    const MeshSurfaceList& surfaces,
+                                    const std::vector<MeshSurfaceGeometry>& surfaces,
                                     const LocalBounds& mesh_bounds,
                                     HitResult& hit_result) {
     if (!ray.valid || surfaces.empty()) {
@@ -477,7 +477,7 @@ bool IntersectLocalTriangleSurfaces(const Ray& ray,
     float best_distance = std::numeric_limits<float>::max();
     Vector3 best_point = Vector3::Zero();
 
-    for (const MeshSurfaceData& surface : surfaces) {
+    for (const MeshSurfaceGeometry& surface : surfaces) {
         const std::vector<Vector3>& vertices = surface.vertices;
         const std::vector<uint32_t>& indices = surface.indices;
         if (vertices.empty()) {
@@ -594,9 +594,9 @@ HitResult IntersectMesh(const Ray& ray, MeshInstance3D* mesh_instance, bool surf
     }
 
     const LocalBounds mesh_bounds = GetMeshLocalBounds(mesh);
-    if (const std::shared_ptr<const MeshSurfaceList> surfaces = mesh->GetSurfaceData();
-        surfaces != nullptr && !surfaces->empty()) {
-        if (IntersectLocalTriangleSurfaces(ray, transform, *surfaces, mesh_bounds, hit_result)) {
+    if (const std::shared_ptr<const MeshGeometry> geometry = mesh->GetGeometry();
+        geometry != nullptr && !geometry->surfaces.empty()) {
+        if (IntersectLocalTriangleSurfaces(ray, transform, geometry->surfaces, mesh_bounds, hit_result)) {
             return hit_result;
         }
         if (surface_only) {

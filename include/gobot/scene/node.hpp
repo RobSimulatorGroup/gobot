@@ -441,6 +441,7 @@ private:
     friend class SetObjectPropertyCommand;
     friend class SetNodePropertyCommand;
     friend class ClearPropertyOverrideCommand;
+    friend class RebindPropertyOverrideCommand;
     friend class SetNode3DTransformCommand;
     friend class RenameResourceFileCommand;
 

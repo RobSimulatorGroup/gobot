@@ -60,7 +60,7 @@ bool SurfaceMesh::Validate(std::string* error) const {
 } // namespace gobot
 
 GOBOT_REGISTRATION {
-    Class_<gobot::SurfaceMesh>("SurfaceMesh")
+    Class_<gobot::SurfaceMesh>("SurfaceMesh")(RuntimeOwnedPropertySetters())
             .constructor()(CtorAsRawPtr)
             .property("vertices", &gobot::SurfaceMesh::GetVertices,
                       &gobot::SurfaceMesh::SetVertices)

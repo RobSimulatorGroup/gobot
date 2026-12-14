@@ -2,12 +2,14 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 
 #include "gobot_export.h"
 #include "gobot/core/notification_enum.hpp"
 #include "gobot/core/object_id.hpp"
 #include "gobot/core/ref_counted.hpp"
+#include "gobot/physics/physics_types.hpp"
 
 namespace gobot {
 
@@ -54,6 +56,10 @@ public:
                                             const std::function<void()>& callback);
 
     static bool HasSceneScriptInstance(Node* node);
+
+    static PythonExecutionResult GetSceneScriptPlayBackend(
+            Node* node,
+            std::optional<PhysicsBackendType>* out_backend);
 
     static PythonExecutionResult AttachSceneScript(Node* node,
                                                    const Ref<PythonScript>& script);

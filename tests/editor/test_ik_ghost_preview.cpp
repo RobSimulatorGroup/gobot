@@ -591,11 +591,11 @@ TEST(OverlayMeshPass, DepthOcclusionWorksInRasterFxaaAndLuisa) {
     // Build a green translucent overlay box item (no node added to SceneTree!).
     auto make_ghost_item = [&](RealType y_pos) {
         VisualMeshRenderItem item;
-        item.mesh_id = box_mesh->GetInstanceId();
+        item.mesh_id = box_mesh->GetGeometryCacheId();
         item.mesh_revision = box_mesh->GetGeometryRevision();
         item.mesh_topology_revision = box_mesh->GetTopologyRevision();
         item.surface_index = 0;
-        item.surfaces = box_mesh->GetSurfaceData();
+        item.geometry = box_mesh->GetGeometry();
         Affine3 tf = Affine3::Identity();
         tf.translation() = Vector3{0.0, y_pos, 1.5};
         tf.scale(Vector3{0.7, 0.7, 0.7});

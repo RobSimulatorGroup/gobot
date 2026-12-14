@@ -20,9 +20,13 @@
 #include "gobot/editor/imgui/type_icons.hpp"
 #include "gobot/editor/property_inspector/editor_inspector.hpp"
 #include "gobot/log.hpp"
+#include "gobot/scene/node.hpp"
+#include "gobot/scene/node_3d.hpp"
 #include "gobot/scene/resources/array_mesh.hpp"
 #include "gobot/scene/resources/material.hpp"
 #include "gobot/scene/resources/mesh.hpp"
+#include "gobot/scene/resources/packed_scene.hpp"
+#include "gobot/scene/resources/primitive_mesh.hpp"
 #include "gobot/scene/resources/resource_creation_registry.hpp"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -34,8 +38,449 @@ namespace {
 
 struct ResourceInspectorContext {
     int depth = 0;
+    bool inherited_shared_lock = false;
+    std::string inherited_shared_reason;
+    const Node* scene_root = nullptr;
+    bool runtime_mode = false;
     std::unordered_set<const Resource*> visited;
 };
+
+bool TypeMayContainResourceReference(const Type& type, int depth = 0) {
+    if (!type.is_valid() || depth > 8) {
+        return false;
+    }
+    if (type == Type::get<Variant>()) {
+        return true;
+    }
+    if (type.get_wrapper_holder_type() == WrapperHolderType::Ref) {
+        return true;
+    }
+    if (type.is_arithmetic() || type.is_enumeration() || type == Type::get<std::string>()) {
+        return false;
+    }
+    if (type.is_sequential_container() || type.is_associative_container()) {
+        const auto template_args = type.get_template_arguments();
+        if (template_args.empty()) {
+            return true;
+        }
+        for (const auto& arg : template_args) {
+            if (TypeMayContainResourceReference(arg, depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+bool ResourceTreeContainsTarget(const Resource* root,
+                                const Resource* target,
+                                std::unordered_set<const Resource*>& visited);
+
+void CountResourceOccurrencesInTree(const Resource* root,
+                                    const Resource* target,
+                                    std::unordered_set<const Resource*>& active_stack,
+                                    std::size_t& count,
+                                    std::size_t limit);
+
+void CountResourceOccurrencesInVariant(const Variant& value,
+                                       const Resource* target,
+                                       std::unordered_set<const Resource*>& active_stack,
+                                       std::size_t& count,
+                                       std::size_t limit) {
+    if (!value.is_valid() || target == nullptr || count >= limit) {
+        return;
+    }
+    const Type type = value.get_type();
+    if (!type.is_valid()) {
+        return;
+    }
+    if (type.get_wrapper_holder_type() == WrapperHolderType::Ref &&
+        value.can_convert<Ref<Resource>>()) {
+        const Ref<Resource> res = value.convert<Ref<Resource>>();
+        CountResourceOccurrencesInTree(res.Get(), target, active_stack, count, limit);
+        return;
+    }
+    if (value.is_sequential_container()) {
+        const auto view = value.create_sequential_view();
+        if (!view.is_valid()) {
+            return;
+        }
+        for (const auto& item : view) {
+            const Variant unwrapped = item.get_type().is_wrapper() &&
+                                              item.get_type().get_wrapper_holder_type() != WrapperHolderType::Ref
+                                              ? item.extract_wrapped_value()
+                                              : item;
+            CountResourceOccurrencesInVariant(unwrapped, target, active_stack, count, limit);
+            if (count >= limit) {
+                return;
+            }
+        }
+        return;
+    }
+    if (value.is_associative_container()) {
+        const auto view = value.create_associative_view();
+        if (!view.is_valid()) {
+            return;
+        }
+        for (const auto& item : view) {
+            const Variant key = item.first.get_type().is_wrapper() &&
+                                        item.first.get_type().get_wrapper_holder_type() != WrapperHolderType::Ref
+                                        ? item.first.extract_wrapped_value()
+                                        : item.first;
+            CountResourceOccurrencesInVariant(key, target, active_stack, count, limit);
+            if (count >= limit) {
+                return;
+            }
+            if (!view.is_key_only_type()) {
+                const Variant val = item.second.get_type().is_wrapper() &&
+                                            item.second.get_type().get_wrapper_holder_type() != WrapperHolderType::Ref
+                                            ? item.second.extract_wrapped_value()
+                                            : item.second;
+                CountResourceOccurrencesInVariant(val, target, active_stack, count, limit);
+                if (count >= limit) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+void CountResourceOccurrencesInTree(const Resource* root,
+                                    const Resource* target,
+                                    std::unordered_set<const Resource*>& active_stack,
+                                    std::size_t& count,
+                                    std::size_t limit) {
+    if (root == nullptr || target == nullptr || count >= limit) {
+        return;
+    }
+    if (root == target) {
+        ++count;
+        return;
+    }
+    if (!active_stack.insert(root).second) {
+        return;
+    }
+    struct ActiveStackGuard {
+        std::unordered_set<const Resource*>& stack;
+        const Resource* key;
+        ~ActiveStackGuard() { stack.erase(key); }
+    } guard{active_stack, root};
+
+    bool is_mesh = false;
+    if (const auto* mesh = Object::PointerCastTo<Mesh>(const_cast<Resource*>(root))) {
+        is_mesh = true;
+        const auto& surface_materials = mesh->GetSurfaceMaterials();
+        for (const Ref<Material>& surface_material : surface_materials) {
+            CountResourceOccurrencesInTree(surface_material.Get(), target, active_stack, count, limit);
+            if (count >= limit) {
+                return;
+            }
+        }
+        const Material* fallback_material = nullptr;
+        if (const auto* array_mesh = Object::PointerCastTo<ArrayMesh>(const_cast<Resource*>(root))) {
+            fallback_material = array_mesh->GetMaterial().Get();
+        } else if (const auto* prim_mesh = Object::PointerCastTo<PrimitiveMesh>(const_cast<Resource*>(root))) {
+            fallback_material = prim_mesh->GetMaterial().Get();
+        }
+        if (fallback_material != nullptr) {
+            const bool already_in_surfaces = std::any_of(
+                    surface_materials.begin(),
+                    surface_materials.end(),
+                    [fallback_material](const Ref<Material>& m) {
+                        return m.Get() == fallback_material;
+                    });
+            if (!already_in_surfaces) {
+                CountResourceOccurrencesInTree(fallback_material, target, active_stack, count, limit);
+                if (count >= limit) {
+                    return;
+                }
+            }
+        }
+    }
+
+    const Type res_type = Object::GetDerivedTypeByInstance(Instance(const_cast<Resource*>(root)));
+    for (const auto& prop : res_type.get_properties()) {
+        if (prop.is_readonly()) {
+            continue;
+        }
+        PropertyInfo info;
+        if (const Variant meta = prop.get_metadata(PROPERTY_INFO_KEY); meta.is_valid()) {
+            info = meta.get_value<PropertyInfo>();
+        }
+        USING_ENUM_BITWISE_OPERATORS;
+        if (!static_cast<bool>(info.usage & PropertyUsageFlags::Storage)) {
+            continue;
+        }
+        const std::string prop_name = prop.get_name().to_string();
+        if (is_mesh && (prop_name == "material" || prop_name == "surfaces")) {
+            continue;
+        }
+        const Type prop_type = prop.get_type();
+        if (!TypeMayContainResourceReference(prop_type)) {
+            continue;
+        }
+        const Variant val = root->Get(prop_name);
+        CountResourceOccurrencesInVariant(val, target, active_stack, count, limit);
+        if (count >= limit) {
+            return;
+        }
+    }
+}
+
+bool VariantContainsResource(const Variant& value,
+                             const Resource* target,
+                             std::unordered_set<const Resource*>& visited) {
+    if (!value.is_valid() || target == nullptr) {
+        return false;
+    }
+    if (value.get_type().get_wrapper_holder_type() == WrapperHolderType::Ref &&
+        value.can_convert<Ref<Resource>>()) {
+        const Ref<Resource> res = value.convert<Ref<Resource>>();
+        return ResourceTreeContainsTarget(res.Get(), target, visited);
+    }
+    return false;
+}
+
+bool ResourceTreeContainsTarget(const Resource* root,
+                                const Resource* target,
+                                std::unordered_set<const Resource*>& visited) {
+    if (root == nullptr || target == nullptr) {
+        return false;
+    }
+    if (root == target) {
+        return true;
+    }
+    if (!visited.insert(root).second) {
+        return false;
+    }
+
+    if (const auto* mesh = Object::PointerCastTo<Mesh>(const_cast<Resource*>(root))) {
+        for (const Ref<Material>& surface_material : mesh->GetSurfaceMaterials()) {
+            if (ResourceTreeContainsTarget(surface_material.Get(), target, visited)) {
+                return true;
+            }
+        }
+        if (const auto* array_mesh = Object::PointerCastTo<ArrayMesh>(const_cast<Resource*>(root))) {
+            if (ResourceTreeContainsTarget(array_mesh->GetMaterial().Get(), target, visited)) {
+                return true;
+            }
+        } else if (const auto* prim_mesh = Object::PointerCastTo<PrimitiveMesh>(const_cast<Resource*>(root))) {
+            if (ResourceTreeContainsTarget(prim_mesh->GetMaterial().Get(), target, visited)) {
+                return true;
+            }
+        }
+    }
+
+    const Type res_type = Object::GetDerivedTypeByInstance(Instance(const_cast<Resource*>(root)));
+    for (const auto& prop : res_type.get_properties()) {
+        if (prop.is_readonly()) {
+            continue;
+        }
+        PropertyInfo info;
+        if (const Variant meta = prop.get_metadata(PROPERTY_INFO_KEY); meta.is_valid()) {
+            info = meta.get_value<PropertyInfo>();
+        }
+        USING_ENUM_BITWISE_OPERATORS;
+        if (!static_cast<bool>(info.usage & PropertyUsageFlags::Storage)) {
+            continue;
+        }
+        const Type prop_type = prop.get_type();
+        if (!prop_type.is_valid() || prop_type.get_wrapper_holder_type() != WrapperHolderType::Ref) {
+            continue;
+        }
+        const Variant val = root->Get(prop.get_name().to_string());
+        if (VariantContainsResource(val, target, visited)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool PackedSceneReferencesResource(const Ref<PackedScene>& packed_scene,
+                                   const Resource* target,
+                                   std::unordered_set<const PackedScene*>& visited_scenes,
+                                   std::unordered_set<const Resource*>& visited_resources) {
+    if (!packed_scene.IsValid() || target == nullptr) {
+        return false;
+    }
+    if (!visited_scenes.insert(packed_scene.Get()).second) {
+        return false;
+    }
+
+    const Ref<SceneState> state = packed_scene->GetState();
+    if (!state.IsValid()) {
+        return false;
+    }
+
+    for (std::size_t i = 0; i < state->GetNodeCount(); ++i) {
+        const SceneState::NodeData* node_data = state->GetNodeData(i);
+        if (node_data == nullptr) {
+            continue;
+        }
+        if (node_data->instance.IsValid()) {
+            if (node_data->instance.Get() == target ||
+                PackedSceneReferencesResource(node_data->instance, target, visited_scenes, visited_resources)) {
+                return true;
+            }
+        }
+        for (const auto& prop : node_data->properties) {
+            if (VariantContainsResource(prop.value, target, visited_resources)) {
+                return true;
+            }
+        }
+        for (const auto& ov : node_data->overrides) {
+            if (VariantContainsResource(ov.value, target, visited_resources)) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+struct LogicalResourceSlot {
+    const Node* node = nullptr;
+    std::string override_target;
+    std::string property;
+
+    bool operator==(const LogicalResourceSlot&) const = default;
+};
+
+struct LogicalResourceSlotHash {
+    std::size_t operator()(const LogicalResourceSlot& slot) const noexcept {
+        std::size_t h = std::hash<const Node*>{}(slot.node);
+        h ^= std::hash<std::string>{}(slot.override_target) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<std::string>{}(slot.property) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+const Resource* ExtractResourcePtr(const Variant& value) {
+    if (!value.is_valid() ||
+        value.get_type().get_wrapper_holder_type() != WrapperHolderType::Ref ||
+        !value.can_convert<Ref<Resource>>()) {
+        return nullptr;
+    }
+    return value.convert<Ref<Resource>>().Get();
+}
+
+bool SubtreePackedScenesReferenceResource(const Node* node,
+                                          const Resource* target,
+                                          std::unordered_set<const PackedScene*>& visited_scenes,
+                                          std::unordered_set<const Resource*>& visited_resources) {
+    if (node == nullptr || target == nullptr) {
+        return false;
+    }
+    if (node->GetSceneInstance().IsValid() &&
+        PackedSceneReferencesResource(node->GetSceneInstance(), target, visited_scenes, visited_resources)) {
+        return true;
+    }
+    for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+        if (SubtreePackedScenesReferenceResource(
+                    node->GetChild(static_cast<int>(i)),
+                    target,
+                    visited_scenes,
+                    visited_resources)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ScanSubtreeForOtherResourceReferences(
+        const Node* node,
+        const Resource* target,
+        bool has_skip_slot,
+        const LogicalResourceSlot& skip_slot,
+        std::unordered_set<LogicalResourceSlot, LogicalResourceSlotHash>& scanned_root_slots,
+        std::size_t& occurrence_count,
+        std::size_t threshold) {
+    if (node == nullptr || target == nullptr || occurrence_count >= threshold) {
+        return occurrence_count >= threshold;
+    }
+
+    const Type node_type = Object::GetDerivedTypeByInstance(Instance(const_cast<Node*>(node)));
+    for (const auto& prop : node_type.get_properties()) {
+        if (prop.is_readonly()) {
+            continue;
+        }
+        PropertyInfo info;
+        if (const Variant meta = prop.get_metadata(PROPERTY_INFO_KEY); meta.is_valid()) {
+            info = meta.get_value<PropertyInfo>();
+        }
+        USING_ENUM_BITWISE_OPERATORS;
+        if (!static_cast<bool>(info.usage & PropertyUsageFlags::Storage) ||
+            !info.instance_overridable) {
+            continue;
+        }
+        const Type prop_type = prop.get_type();
+        if (!TypeMayContainResourceReference(prop_type)) {
+            continue;
+        }
+        const std::string prop_name = prop.get_name().to_string();
+        if (prop_name == "scene_instance" || prop_name == "script") {
+            continue;
+        }
+        const LogicalResourceSlot slot{node, {}, prop_name};
+        if ((has_skip_slot && slot == skip_slot) || !scanned_root_slots.insert(slot).second) {
+            continue;
+        }
+
+        std::unordered_set<const Resource*> active_stack;
+        CountResourceOccurrencesInVariant(
+                node->Get(prop_name), target, active_stack, occurrence_count, threshold);
+        if (occurrence_count >= threshold) {
+            return true;
+        }
+    }
+
+    if (node->GetSceneInstance().IsValid()) {
+        for (const auto& ov : node->GetPropertyOverrides()) {
+            if (!ov.value.is_valid() || !TypeMayContainResourceReference(ov.value.get_type())) {
+                continue;
+            }
+            LogicalResourceSlot slot{node, static_cast<std::string>(ov.target), ov.property};
+            if (ov.status == PropertyOverrideStatus::Applied) {
+                const Resource* ov_res = ExtractResourcePtr(ov.value);
+                if (ov_res != nullptr) {
+                    const Node* resolved = (ov.target == NodePath("."))
+                                                   ? node
+                                                   : node->GetNodeOrNull(ov.target);
+                    if (resolved != nullptr) {
+                        const Resource* live_res = ExtractResourcePtr(resolved->Get(ov.property));
+                        if (live_res != nullptr && live_res == ov_res) {
+                            slot = LogicalResourceSlot{resolved, {}, ov.property};
+                        }
+                    }
+                }
+            }
+            if ((has_skip_slot && slot == skip_slot) || !scanned_root_slots.insert(slot).second) {
+                continue;
+            }
+            std::unordered_set<const Resource*> active_stack;
+            CountResourceOccurrencesInVariant(ov.value, target, active_stack, occurrence_count, threshold);
+            if (occurrence_count >= threshold) {
+                return true;
+            }
+        }
+    }
+
+    for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+        if (ScanSubtreeForOtherResourceReferences(
+                    node->GetChild(static_cast<int>(i)),
+                    target,
+                    has_skip_slot,
+                    skip_slot,
+                    scanned_root_slots,
+                    occurrence_count,
+                    threshold)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 ResourceInspectorContext& GetResourceInspectorContext() {
     thread_local ResourceInspectorContext context;
@@ -48,7 +493,9 @@ Ref<Resource> GetResourceRef(const Variant& variant) {
     return success ? resource : Ref<Resource>();
 }
 
-bool AssignResourceVariant(PropertyDataModel* property_data_model, Variant resource_variant) {
+bool AssignResourceVariant(PropertyDataModel* property_data_model,
+                           Variant resource_variant,
+                           bool allow_merge = true) {
     if (!resource_variant.is_valid()) {
         return false;
     }
@@ -57,7 +504,7 @@ bool AssignResourceVariant(PropertyDataModel* property_data_model, Variant resou
         return false;
     }
 
-    return property_data_model->SetValue(resource_variant);
+    return property_data_model->SetValue(resource_variant, allow_merge);
 }
 
 bool IsNodeScriptProperty(PropertyDataModel* property_data_model) {
@@ -202,6 +649,32 @@ void DrawResourceMenu(PropertyDataModel* property_data_model) {
         return;
     }
 
+    const Ref<Resource> current = GetResourceRef(property_data_model->GetValue());
+    if (current.IsValid()) {
+        const bool can_make_unique = EditorPropertyResource::CanMakeUnique(property_data_model);
+        if (!can_make_unique) {
+            ImGui::BeginDisabled();
+        }
+        if (ImGui::MenuItem(ICON_MDI_CONTENT_DUPLICATE " Make Unique")) {
+            EditorPropertyResource::MakeUnique(property_data_model);
+        }
+        if (!can_make_unique) {
+            ImGui::EndDisabled();
+        }
+
+        const bool can_clear = !property_data_model->IsPropertyReadOnly();
+        if (!can_clear) {
+            ImGui::BeginDisabled();
+        }
+        if (ImGui::MenuItem(ICON_MDI_CLOSE " Clear")) {
+            EditorPropertyResource::ClearResource(property_data_model);
+        }
+        if (!can_clear) {
+            ImGui::EndDisabled();
+        }
+        ImGui::Separator();
+    }
+
     const auto creatable_types = ResourceCreationRegistry::GetCreatableTypesForProperty(
             property_data_model->GetValueType());
     if (creatable_types.empty()) {
@@ -211,13 +684,28 @@ void DrawResourceMenu(PropertyDataModel* property_data_model) {
         ImGui::Separator();
     }
 
+    const bool can_create = !property_data_model->IsPropertyReadOnly();
+    if (!can_create) {
+        ImGui::BeginDisabled();
+    }
     for (const auto* entry : creatable_types) {
         if (ImGui::MenuItem(entry->display_name.c_str())) {
-            AssignResourceVariant(property_data_model,
-                                  ResourceCreationRegistry::CreateResourceVariant(
-                                          entry->id,
-                                          property_data_model->GetValueType()));
+            Variant created = ResourceCreationRegistry::CreateResourceVariant(
+                    entry->id,
+                    property_data_model->GetValueType());
+            const Ref<Resource> created_res = GetResourceRef(created);
+            const bool runtime_target = property_data_model->IsRuntimeTarget();
+            if (AssignResourceVariant(property_data_model, std::move(created)) &&
+                runtime_target &&
+                created_res.IsValid()) {
+                if (Editor* editor = Editor::GetInstanceOrNull(); editor != nullptr) {
+                    editor->RegisterRuntimeResource(created_res.Get());
+                }
+            }
         }
+    }
+    if (!can_create) {
+        ImGui::EndDisabled();
     }
 
     ImGui::EndPopup();
@@ -254,6 +742,9 @@ float GetAvailableResourceSlotWidth() {
 }
 
 void DrawResourceInspector(Resource* resource,
+                           PropertyDataModel* parent_property_model,
+                           const std::unordered_map<std::string, Variant>* default_values,
+                           const ResourceSharingInfo& sharing,
                            ResourceInspectorContext& context) {
     if (resource == nullptr) {
         return;
@@ -269,6 +760,13 @@ void DrawResourceInspector(Resource* resource,
         return;
     }
 
+    const bool prev_locked = context.inherited_shared_lock;
+    const std::string prev_reason = context.inherited_shared_reason;
+    const bool lock_subfields = prev_locked || sharing.is_shared;
+    const std::string lock_reason = prev_locked ? prev_reason : sharing.reason;
+
+    context.inherited_shared_lock = lock_subfields;
+    context.inherited_shared_reason = lock_reason;
     context.visited.insert(resource);
     context.depth++;
 
@@ -282,13 +780,33 @@ void DrawResourceInspector(Resource* resource,
                                ImGuiTreeNodeFlags_SpanAvailWidth |
                                ImGuiTreeNodeFlags_FramePadding;
     PushResourceHeaderStyle(cache.type);
+    const char* header_tag = "";
+    if (sharing.is_external) {
+        header_tag = "  [External]";
+    } else if (lock_subfields) {
+        header_tag = "  [Shared]";
+    }
     const bool open = ImGui::TreeNodeEx(cache.type.get_name().data(),
                                         flags,
-                                        "%s %s",
+                                        "%s %s%s",
                                         GetTypeIcon(cache.type),
-                                        cache.type.get_name().data());
+                                        cache.type.get_name().data(),
+                                        header_tag);
     PopResourceHeaderStyle();
     if (open) {
+        if (lock_subfields) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.80f, 0.44f, 1.0f));
+            ImGui::TextWrapped("%s",
+                               lock_reason.empty()
+                                       ? "Shared resource — click Make Unique to edit sub-properties."
+                                       : lock_reason.c_str());
+            ImGui::PopStyleColor();
+            if (parent_property_model != nullptr && EditorPropertyResource::CanMakeUnique(parent_property_model)) {
+                if (ImGui::SmallButton(ICON_MDI_CONTENT_DUPLICATE " Make Unique")) {
+                    EditorPropertyResource::MakeUnique(parent_property_model);
+                }
+            }
+        }
         if (properties.empty()) {
             ImGui::TextDisabled("No editable properties.");
         } else {
@@ -300,7 +818,13 @@ void DrawResourceInspector(Resource* resource,
                 }
 
                 auto editor = EditorInspectorDefaultPlugin::GetEditorForProperty(
-                        std::make_unique<PropertyDataModel>(cache, property));
+                        std::make_unique<PropertyDataModel>(
+                                cache,
+                                property,
+                                default_values,
+                                lock_subfields,
+                                lock_reason,
+                                context.runtime_mode));
                 if (editor == nullptr) {
                     continue;
                 }
@@ -321,9 +845,218 @@ void DrawResourceInspector(Resource* resource,
 
     context.depth--;
     context.visited.erase(resource);
+    context.inherited_shared_lock = prev_locked;
+    context.inherited_shared_reason = prev_reason;
 }
 
 } // namespace
+
+ResourceSharingInfo EditorPropertyResource::InspectResourceSharing(
+        const Resource* resource,
+        const Node* owner_node,
+        const std::string& owner_property,
+        const Node* scene_root) {
+    ResourceSharingInfo info;
+    if (resource == nullptr) {
+        return info;
+    }
+
+    if (!resource->IsBuiltIn()) {
+        info.is_shared = true;
+        info.is_external = true;
+        info.reason = "External resource (" + resource->GetPath() +
+                      ") — click Make Unique to create an independent local copy before editing sub-properties.";
+        return info;
+    }
+
+    const Node* scan_root = scene_root;
+    if (scan_root == nullptr && owner_node != nullptr) {
+        scan_root = owner_node;
+        while (scan_root->GetParent() != nullptr) {
+            scan_root = scan_root->GetParent();
+        }
+    }
+
+    SceneInstanceOverrideTarget override_target;
+    if (owner_node != nullptr && !owner_property.empty()) {
+        override_target = Node::ResolvePropertyOverrideTarget(const_cast<Node*>(owner_node), scan_root);
+        if (override_target.IsValid()) {
+            PropertyOverride record;
+            const bool has_applied_override =
+                    override_target.instance_root->TryGetPropertyOverrideRecord(
+                            override_target.target_path,
+                            owner_property,
+                            &record) &&
+                    record.status == PropertyOverrideStatus::Applied;
+            if (!has_applied_override) {
+                info.is_shared = true;
+                info.is_inherited_without_override = true;
+                info.reason = "Inherited resource from scene instance — click Make Unique to create an independent override before editing sub-properties.";
+                return info;
+            }
+
+            std::unordered_set<const PackedScene*> visited_scenes;
+            std::unordered_set<const Resource*> visited_resources;
+            if (PackedSceneReferencesResource(
+                        override_target.instance_root->GetSceneInstance(),
+                        resource,
+                        visited_scenes,
+                        visited_resources)) {
+                info.is_shared = true;
+                info.is_referenced_by_source_scene = true;
+                info.reason = "Resource is still shared with the source scene asset — click Make Unique before editing sub-properties.";
+                return info;
+            }
+        }
+    }
+
+    if (scan_root != nullptr) {
+        std::unordered_set<const PackedScene*> visited_scenes;
+        std::unordered_set<const Resource*> visited_resources;
+        if (SubtreePackedScenesReferenceResource(scan_root, resource, visited_scenes, visited_resources)) {
+            info.is_shared = true;
+            info.is_referenced_by_source_scene = true;
+            info.reason = "Resource is still shared with the source scene asset — click Make Unique before editing sub-properties.";
+            return info;
+        }
+
+        const bool has_skip_slot = (owner_node != nullptr && !owner_property.empty());
+        const LogicalResourceSlot skip_slot = has_skip_slot
+                                                      ? LogicalResourceSlot{owner_node, {}, owner_property}
+                                                      : LogicalResourceSlot{};
+        const std::size_t threshold = has_skip_slot ? 1u : 2u;
+        std::unordered_set<LogicalResourceSlot, LogicalResourceSlotHash> scanned_root_slots;
+        std::size_t occurrence_count = 0;
+        if (ScanSubtreeForOtherResourceReferences(
+                    scan_root,
+                    resource,
+                    has_skip_slot,
+                    skip_slot,
+                    scanned_root_slots,
+                    occurrence_count,
+                    threshold)) {
+            info.is_shared = true;
+            info.is_referenced_elsewhere_in_scene = true;
+            info.reason = "Shared built-in resource (referenced by multiple nodes or properties in this scene) — click Make Unique before editing sub-properties.";
+            return info;
+        }
+    }
+
+    return info;
+}
+
+ResourceSharingInfo EditorPropertyResource::InspectRuntimeResourceSharing(
+        const Resource* resource,
+        const Editor* editor) {
+    ResourceSharingInfo info;
+    if (resource == nullptr) {
+        return info;
+    }
+
+    if (!resource->IsBuiltIn()) {
+        info.is_shared = true;
+        info.is_external = true;
+        info.reason = "External resource (" + resource->GetPath() + ") is read-only during Play Mode.";
+        return info;
+    }
+
+    const bool isolated_runtime_resource =
+            editor != nullptr ? editor->IsRuntimeObject(resource) : resource->ShouldCloneForRuntimeScene();
+    if (!isolated_runtime_resource) {
+        info.is_shared = true;
+        info.reason = "Shared runtime asset is read-only during Play Mode to avoid mutating the edited scene.";
+        return info;
+    }
+
+    if (editor != nullptr && editor->IsScenePlaySessionRunning()) {
+        if (const Node* runtime_root = editor->GetActiveSceneRoot(); runtime_root != nullptr) {
+            std::unordered_set<LogicalResourceSlot, LogicalResourceSlotHash> scanned_root_slots;
+            std::size_t occurrence_count = 0;
+            if (ScanSubtreeForOtherResourceReferences(
+                        runtime_root,
+                        resource,
+                        false,
+                        {},
+                        scanned_root_slots,
+                        occurrence_count,
+                        2u)) {
+                info.is_shared = true;
+                info.is_referenced_elsewhere_in_scene = true;
+                info.reason = "Shared runtime resource (referenced by multiple slots in the runtime scene) — click Make Unique before editing sub-properties.";
+            }
+        }
+    }
+    return info;
+}
+
+bool EditorPropertyResource::CanMakeUnique(const PropertyDataModel* property_data_model) {
+    if (property_data_model == nullptr ||
+        property_data_model->IsPropertyReadOnly() ||
+        IsNodeScriptProperty(const_cast<PropertyDataModel*>(property_data_model))) {
+        return false;
+    }
+
+    const Ref<Resource> current = GetResourceRef(property_data_model->GetValue());
+    if (!current.IsValid()) {
+        return false;
+    }
+    if (dynamic_pointer_cast<PackedScene>(current).IsValid() ||
+        dynamic_pointer_cast<PythonScript>(current).IsValid()) {
+        return false;
+    }
+    return true;
+}
+
+bool EditorPropertyResource::MakeUnique(PropertyDataModel* property_data_model) {
+    if (!CanMakeUnique(property_data_model)) {
+        return false;
+    }
+
+    const Ref<Resource> current = GetResourceRef(property_data_model->GetValue());
+    if (!current.IsValid()) {
+        return false;
+    }
+
+    const bool runtime_target = property_data_model->IsRuntimeTarget();
+    std::unordered_set<ObjectID> created_ids;
+    Ref<Resource> unique_copy = runtime_target
+                                        ? current->CloneCollectingCreatedIds(true, &created_ids)
+                                        : current->Clone(true);
+    if (!unique_copy.IsValid()) {
+        LOG_ERROR("Make Unique failed: could not clone resource '{}'.", current->GetType().get_name().data());
+        return false;
+    }
+
+    if (!AssignResourceVariant(property_data_model, Variant(unique_copy), false)) {
+        return false;
+    }
+
+    if (runtime_target) {
+        if (Editor* editor = Editor::GetInstanceOrNull(); editor != nullptr) {
+            for (const ObjectID created_id : created_ids) {
+                if (const auto* res = Object::PointerCastTo<Resource>(ObjectDB::GetInstance(created_id))) {
+                    editor->RegisterRuntimeResource(res);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool EditorPropertyResource::ClearResource(PropertyDataModel* property_data_model) {
+    if (property_data_model == nullptr ||
+        property_data_model->IsPropertyReadOnly() ||
+        IsNodeScriptProperty(property_data_model)) {
+        return false;
+    }
+
+    const Ref<Resource> current = GetResourceRef(property_data_model->GetValue());
+    if (!current.IsValid()) {
+        return false;
+    }
+
+    return AssignResourceVariant(property_data_model, Variant(Ref<Resource>()), false);
+}
 
 void EditorPropertyResource::OnImGuiContent() {
     Ref<Resource> resource = GetResourceRef(property_data_model_->GetValue());
@@ -370,12 +1103,65 @@ void EditorPropertyResource::End() {
         return;
     }
 
-    ImGui::PushID(this);
     auto& context = GetResourceInspectorContext();
+    const bool root_call = (context.depth == 0);
+    const Node* prev_scene_root = context.scene_root;
+    const bool prev_runtime_mode = context.runtime_mode;
 
-    DrawResourceInspector(resource.Get(), context);
+    Object* owner_object = property_data_model_->GetVariantCache().object;
+    const Node* owner_node = owner_object != nullptr ? Object::PointerCastTo<Node>(owner_object) : nullptr;
+    Editor* editor = Editor::GetInstanceOrNull();
+    if (root_call) {
+        context.runtime_mode =
+                property_data_model_->IsRuntimeTarget() ||
+                (owner_object != nullptr && editor != nullptr && editor->IsRuntimeObject(owner_object));
+        context.scene_root = (editor != nullptr && !context.runtime_mode) ? editor->GetEditedSceneRoot() : nullptr;
+    }
 
+    ResourceSharingInfo sharing;
+    if (!context.runtime_mode) {
+        sharing = InspectResourceSharing(
+                resource.Get(),
+                owner_node,
+                property_data_model_->GetPropertyName(),
+                context.scene_root);
+        if (!sharing.is_shared && context.scene_root == nullptr && owner_node == nullptr) {
+            if (const auto* owner_resource = Object::PointerCastTo<Resource>(owner_object);
+                owner_resource != nullptr) {
+                std::unordered_set<const Resource*> active_stack;
+                std::size_t occurrence_count = 0;
+                CountResourceOccurrencesInTree(
+                        owner_resource, resource.Get(), active_stack, occurrence_count, 2u);
+                if (occurrence_count >= 2u) {
+                    sharing.is_shared = true;
+                    sharing.is_referenced_elsewhere_in_scene = true;
+                    sharing.reason =
+                            "Shared built-in resource (referenced by multiple properties) — click Make Unique before editing sub-properties.";
+                }
+            }
+        }
+    } else {
+        sharing = InspectRuntimeResourceSharing(resource.Get(), editor);
+    }
+
+    const Type resource_type = resource->GetType();
+    if (nested_defaults_type_ != resource_type) {
+        nested_defaults_type_ = resource_type;
+        nested_default_values_ = PropertyDataModel::CollectDefaultPropertyValues(resource_type);
+    }
+
+    ImGui::PushID(this);
+    DrawResourceInspector(resource.Get(),
+                          property_data_model_,
+                          &nested_default_values_,
+                          sharing,
+                          context);
     ImGui::PopID();
+
+    if (root_call) {
+        context.scene_root = prev_scene_root;
+        context.runtime_mode = prev_runtime_mode;
+    }
 }
 
 } // namespace gobot

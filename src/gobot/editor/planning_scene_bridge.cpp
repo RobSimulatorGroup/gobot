@@ -199,21 +199,21 @@ void CollectLinkVisualsRecursive(const Node* node,
                                          : mesh_instance->IsVisible();
             const Ref<Mesh>& mesh = mesh_instance->GetMesh();
             if (visible && mesh.IsValid()) {
-                const std::shared_ptr<const MeshSurfaceList> surfaces = mesh->GetSurfaceData();
-                if (surfaces != nullptr) {
+                const std::shared_ptr<const MeshGeometry> geometry = mesh->GetGeometry();
+                if (geometry != nullptr) {
                     const Affine3 link_to_mesh = link_global_inv * global;
-                    for (std::size_t si = 0; si < surfaces->size(); ++si) {
-                        const MeshSurfaceData& surf = (*surfaces)[si];
+                    for (std::size_t si = 0; si < geometry->surfaces.size(); ++si) {
+                        const MeshSurfaceGeometry& surf = geometry->surfaces[si];
                         if (surf.vertices.empty() || surf.indices.empty()) {
                             continue;
                         }
                         VisualMeshRenderItem item;
                         item.object_id = mesh_instance->GetInstanceId();
-                        item.mesh_id = mesh->GetInstanceId();
-                        item.mesh_revision = mesh->GetGeometryRevision();
-                        item.mesh_topology_revision = mesh->GetTopologyRevision();
+                        item.mesh_id = geometry->cache_id;
+                        item.mesh_revision = geometry->geometry_revision;
+                        item.mesh_topology_revision = geometry->topology_revision;
                         item.surface_index = si;
-                        item.surfaces = surfaces;
+                        item.geometry = geometry;
                         item.model = global.matrix();
                         item.world_bounds = surf.bounds.Transformed(item.model);
                         item.visible_in_rgb = true;
@@ -1292,7 +1292,7 @@ std::vector<VisualMeshRenderItem> PlanningSceneBridge::BuildGhostOverlayMeshes(
         VisualMeshRenderItem item = tpl.item_template;
         const Affine3 mesh_world = link_world * tpl.link_to_mesh;
         item.model = mesh_world.matrix();
-        if (const MeshSurfaceData* surf = item.GetSurface(); surf != nullptr) {
+        if (const MeshSurfaceGeometry* surf = item.GetSurface(); surf != nullptr) {
             item.world_bounds = surf->bounds.Transformed(item.model);
         } else {
             item.world_bounds = {};

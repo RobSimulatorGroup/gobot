@@ -55,7 +55,7 @@ RealType JointActuatorConfig::GetMotorStallEffort() const { return motor_stall_e
 } // namespace gobot
 
 GOBOT_REGISTRATION {
-    Class_<gobot::JointActuatorConfig>("JointActuatorConfig")
+    Class_<gobot::JointActuatorConfig>("JointActuatorConfig")(RuntimeOwnedPropertySetters())
             .constructor()(CtorAsRawPtr)
             .property("command_delay_steps", &gobot::JointActuatorConfig::GetCommandDelaySteps,
                       &gobot::JointActuatorConfig::SetCommandDelaySteps)

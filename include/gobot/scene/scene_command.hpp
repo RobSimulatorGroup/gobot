@@ -86,7 +86,10 @@ private:
 
 class GOBOT_EXPORT SetObjectPropertyCommand : public SceneCommand {
 public:
-    SetObjectPropertyCommand(ObjectID object_id, std::string property_name, Variant new_value);
+    SetObjectPropertyCommand(ObjectID object_id,
+                             std::string property_name,
+                             Variant new_value,
+                             bool allow_merge = true);
     ~SetObjectPropertyCommand() override;
 
     bool Do() override;
@@ -99,6 +102,7 @@ private:
     std::string property_name_;
     Variant old_value_;
     Variant new_value_;
+    bool allow_merge_{true};
     bool captured_old_value_{false};
     bool use_override_{false};
     ObjectID override_instance_id_{};
@@ -148,6 +152,32 @@ private:
     std::optional<PropertyOverride> previous_override_;
     std::shared_ptr<const NodePropertyUndoState> undo_state_;
     std::shared_ptr<const NodePropertyUndoState> after_undo_state_;
+};
+
+class GOBOT_EXPORT RebindPropertyOverrideCommand : public SceneCommand {
+public:
+    RebindPropertyOverrideCommand(ObjectID instance_id,
+                                  NodePath old_target_path,
+                                  std::string old_property_name,
+                                  NodePath new_target_path,
+                                  std::string new_property_name);
+    ~RebindPropertyOverrideCommand() override;
+
+    bool Do() override;
+    bool Undo() override;
+    std::string GetName() const override;
+
+private:
+    ObjectID instance_id_;
+    NodePath old_target_path_;
+    std::string old_property_name_;
+    NodePath new_target_path_;
+    std::string new_property_name_;
+    std::optional<PropertyOverride> previous_old_override_;
+    std::optional<PropertyOverride> previous_new_override_;
+    std::shared_ptr<const NodePropertyUndoState> old_target_undo_state_;
+    std::shared_ptr<const NodePropertyUndoState> new_target_undo_state_;
+    std::shared_ptr<const NodePropertyUndoState> after_new_target_undo_state_;
 };
 
 class GOBOT_EXPORT AddChildNodeCommand : public SceneCommand {
@@ -233,14 +263,18 @@ public:
 
 private:
     ObjectID node_id_;
-    Affine3 old_transform_{Affine3::Identity()};
-    Affine3 new_transform_{Affine3::Identity()};
+    Affine3 target_transform_{Affine3::Identity()};
+    Affine3 old_local_transform_{Affine3::Identity()};
     bool global_{false};
     bool captured_old_transform_{false};
-    bool use_override_{false};
+    bool local_linear_changed_{false};
     ObjectID override_instance_id_{};
     NodePath override_target_path_;
     std::array<Vector3, 3> old_local_components_{
+            Vector3::Zero(),
+            Vector3::Zero(),
+            Vector3::Ones()};
+    std::array<Vector3, 3> new_local_components_{
             Vector3::Zero(),
             Vector3::Zero(),
             Vector3::Ones()};

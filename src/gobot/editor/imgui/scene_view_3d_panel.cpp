@@ -861,7 +861,13 @@ void SceneView3DPanel::ProcessViewportInput(Node* scene_root,
     if (mouse_inside_rect && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
         !camera_modifier_down && !gizmo_captures_mouse) {
         if (hovered) {
-            Editor::GetInstance()->SetSelected(hovered);
+            Node* target = runtime_playing
+                    ? hovered
+                    : Editor::ResolveViewportPickSelection(
+                              hovered,
+                              Editor::GetInstance()->GetSelected(),
+                              scene_root);
+            Editor::GetInstance()->SetSelected(target);
         } else {
             Editor::GetInstance()->SetSelected(nullptr);
         }

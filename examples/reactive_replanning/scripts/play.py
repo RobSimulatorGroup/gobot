@@ -150,6 +150,8 @@ def _create_ghost_visuals(parent, links):
 
 
 class Script(gobot.NodeScript):
+    play_backend = gobot.PhysicsBackendType.Null
+
     def _ready(self):
         self.ready = False
         self.init_error: str | None = None
@@ -184,8 +186,6 @@ class Script(gobot.NodeScript):
         self.out_dir_xy = out
 
         self.obs_pos = self._leg_standby_center(0)
-        self.previous_backend = self.context.backend_type
-        self.context.backend_type = gobot.PhysicsBackendType.Null
 
         def _worker():
             try:
@@ -840,5 +840,3 @@ class Script(gobot.NodeScript):
             self.executor.shutdown(wait=False, cancel_futures=True)
             self.executor = None
         render.clear_debug_arrows()
-        if hasattr(self, "previous_backend"):
-            self.context.backend_type = self.previous_backend

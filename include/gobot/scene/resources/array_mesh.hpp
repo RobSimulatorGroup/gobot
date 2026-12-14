@@ -22,14 +22,14 @@ public:
 
     ~ArrayMesh() override = default;
 
-    void SetSurface(std::vector<Vector3> vertices,
-                    std::vector<uint32_t> indices,
-                    std::vector<Vector3> normals = {},
-                    std::vector<Color> colors = {},
-                    std::vector<Vector4> tangents = {},
-                    std::vector<Vector2> uv0 = {});
+    void SetSurface(const std::vector<Vector3>& vertices,
+                    const std::vector<uint32_t>& indices,
+                    const std::vector<Vector3>& normals = {},
+                    const std::vector<Color>& colors = {},
+                    const std::vector<Vector4>& tangents = {},
+                    const std::vector<Vector2>& uv0 = {});
 
-    void SetSurfaces(MeshSurfaceList surfaces);
+    void SetSurfaces(const MeshSurfaceList& surfaces);
 
     MeshSurfaceList GetSurfaces() const;
 
@@ -44,6 +44,13 @@ public:
     void SetMaterial(const Ref<Material>& material);
 
     const Ref<Material>& GetMaterial() const;
+
+protected:
+    [[nodiscard]] Ref<Resource> IsolateForRuntimeSceneWithVisited(
+            ResourceCloneMap& visited,
+            std::unordered_set<ObjectID>* out_created_ids) const override;
+
+    Ref<Resource> CloneWithVisited(bool copy_subresource, ResourceCloneContext& context) const override;
 
 private:
     Ref<Material> material_{nullptr};

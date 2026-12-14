@@ -8,10 +8,13 @@
 
 #pragma once
 
+#include <unordered_map>
+
 #include "gobot/editor/property_inspector/editor_inspector.hpp"
 #include "gobot/editor/property_inspector/variant_cache.hpp"
 #include "gobot/editor/property_inspector/editor_property.hpp"
 #include "gobot/scene/imgui_node.hpp"
+#include "gobot/scene/resources/packed_scene.hpp"
 #include "gobot/core/ref_counted.hpp"
 
 namespace gobot {
@@ -63,7 +66,24 @@ public:
 };
 
 
+class EngineContext;
 class PropertyDataModel;
+
+struct OverrideWarningEntry {
+    NodePath target;
+    std::string property;
+    PropertyOverrideStatus status{PropertyOverrideStatus::Unresolved};
+    std::string value_preview;
+    std::string full_value_text;
+};
+
+struct OverrideRebindCandidate {
+    NodePath target;
+    std::string node_name;
+    std::string node_type;
+    std::string property;
+    bool exact_property_match{false};
+};
 
 class GOBOT_EXPORT EditorInspector : public ImGuiNode {
     GOBCLASS(EditorInspector, ImGuiNode)
@@ -100,7 +120,30 @@ public:
 
     PropertyDataModel* GetNameProperty();
 
+    static std::vector<OverrideWarningEntry> CollectOverrideWarnings(
+            const Node* node,
+            const Node* scene_root);
+
+    static std::vector<OverrideRebindCandidate> CollectRebindCandidates(
+            const Node* instance_root,
+            const PropertyOverride& source_record,
+            bool include_different_property_names = false);
+
+    static bool DeleteOverrideWarning(Node* instance_root,
+                                      const NodePath& target,
+                                      const std::string& property,
+                                      EngineContext* context);
+
+    static bool RebindOverrideWarning(Node* instance_root,
+                                      const NodePath& old_target,
+                                      const std::string& old_property,
+                                      const NodePath& new_target,
+                                      const std::string& new_property,
+                                      EngineContext* context);
+
 private:
+    void DrawOverrideWarningsSection();
+
     enum {
         MAX_PLUGINS = 1024
     };
@@ -114,7 +157,13 @@ private:
     // base class --> derived class
     std::vector<Type> inheritance_chain_{};
     std::map<Type, std::vector<Property>> properties_map_{};
+    std::unordered_map<std::string, Variant> default_property_values_{};
     std::string property_filter_;
+    bool open_rebind_popup_{false};
+    NodePath rebind_old_target_;
+    std::string rebind_old_property_;
+    std::string rebind_filter_;
+    bool rebind_show_other_properties_{false};
 };
 
 

@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/io/python_script.hpp"
@@ -10,7 +12,9 @@
 #include "gobot/core/io/resource_loader.hpp"
 #include "gobot/core/io/resource_saver.hpp"
 #include "gobot/core/object.hpp"
+#include "gobot/core/registration.hpp"
 #include "gobot/rendering/render_server.hpp"
+#include "gobot/scene/camera_3d.hpp"
 #include "gobot/scene/joint_3d.hpp"
 #include "gobot/scene/link_3d.hpp"
 #include "gobot/scene/mesh_instance_3d.hpp"
@@ -19,6 +23,35 @@
 #include "gobot/scene/robot_3d.hpp"
 #include "gobot/scene/resources/material.hpp"
 #include "gobot/scene/scene_command.hpp"
+#include "gobot/scene/scene_tree.hpp"
+#include "gobot/scene/window.hpp"
+
+namespace gobot {
+
+class RejectLargeScaleNode3D : public Node3D {
+    GOBCLASS(RejectLargeScaleNode3D, Node3D)
+public:
+    bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value) const override {
+        if (property_name == "scale") {
+            bool ok = false;
+            const Vector3 scale = value.convert<Vector3>(&ok);
+            if (!ok || scale.x() > static_cast<RealType>(5.0)) {
+                return false;
+            }
+        }
+        return Node3D::ValidatePropertyValue(property_name, value, out_accepted_value);
+    }
+};
+
+} // namespace gobot
+
+GOBOT_REGISTRATION {
+    gobot::Class_<gobot::RejectLargeScaleNode3D>("RejectLargeScaleNode3D")
+            .constructor()(CtorAsRawPtr);
+}
 
 namespace {
 
@@ -2495,4 +2528,975 @@ TEST_F(TestSceneCommand, p12i_rotated_scaled_joint_child_preserves_full_matrix_a
 
         Object::Delete(world);
     }
+}
+
+TEST_F(TestSceneCommand, p13a_motion_mode_auxiliary_packed_scene_matches_add_child_rules) {
+    using namespace gobot;
+
+    auto* world = Object::New<Node3D>();
+    world->SetName("World");
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("Robot");
+    auto* base_link = Object::New<Link3D>();
+    base_link->SetName("BaseLink");
+    robot->AddChild(base_link);
+    auto* slider = Object::New<Joint3D>();
+    slider->SetName("Slider");
+    slider->SetJointType(JointType::Prismatic);
+    slider->SetAxis(Vector3(1.0, 0.0, 0.0));
+    slider->SetLowerLimit(0.0);
+    slider->SetUpperLimit(10.0);
+    auto* link = Object::New<Link3D>();
+    link->SetName("Link");
+    slider->AddChild(link);
+    robot->AddChild(slider);
+    world->AddChild(robot);
+
+    // Build an auxiliary PackedScene (Camera3D under Node3D, no Joint3D).
+    auto* aux_src = Object::New<Node3D>();
+    aux_src->SetName("CameraMount");
+    auto* cam_src = Object::New<Camera3D>();
+    cam_src->SetName("SensorCam");
+    aux_src->AddChild(cam_src);
+    auto aux_asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(aux_asset->Pack(aux_src));
+    Object::Delete(aux_src);
+
+    // Build an articulated PackedScene (contains a Joint3D).
+    auto* joint_src = Object::New<Node3D>();
+    joint_src->SetName("ArmModule");
+    auto* extra_joint = Object::New<Joint3D>();
+    extra_joint->SetName("ExtraJoint");
+    joint_src->AddChild(extra_joint);
+    auto joint_asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(joint_asset->Pack(joint_src));
+    Object::Delete(joint_src);
+
+    SceneCommandStack stack;
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            robot->GetInstanceId(), "mode", Variant(RobotMode::Motion))));
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            slider->GetInstanceId(), "joint_position", Variant(2.0))));
+
+    // Adding an auxiliary PackedScene under Robot3D or its non-driven BaseLink succeeds, matching AddChildNodeCommand.
+    auto add_aux_robot = std::make_unique<AddPackedSceneChildCommand>(
+            robot->GetInstanceId(), aux_asset, true, true);
+    AddPackedSceneChildCommand* add_aux_robot_ptr = add_aux_robot.get();
+    ASSERT_TRUE(stack.Execute(std::move(add_aux_robot)));
+    EXPECT_TRUE(add_aux_robot_ptr->GetChildId().IsValid());
+    ASSERT_NE(robot->GetNodeOrNull(NodePath("CameraMount")), nullptr);
+
+    auto add_aux_base = std::make_unique<AddPackedSceneChildCommand>(
+            base_link->GetInstanceId(), aux_asset, true, true);
+    ASSERT_TRUE(stack.Execute(std::move(add_aux_base)));
+    ASSERT_NE(base_link->GetNodeOrNull(NodePath("CameraMount")), nullptr);
+
+    // Undo / Redo of auxiliary packed scene insertion works cleanly.
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(base_link->GetNodeOrNull(NodePath("CameraMount")), nullptr);
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_NE(base_link->GetNodeOrNull(NodePath("CameraMount")), nullptr);
+
+    // Adding any PackedScene under a locked Joint3D (or its driven child subtree) is rejected without leaking child_id.
+    const std::size_t stack_version_before_reject = stack.GetVersion();
+    const std::size_t slider_children_before = slider->GetChildCount();
+    EXPECT_FALSE(stack.Execute(std::make_unique<AddPackedSceneChildCommand>(
+            slider->GetInstanceId(), aux_asset, true, true)));
+    EXPECT_EQ(slider->GetChildCount(), slider_children_before);
+    EXPECT_EQ(stack.GetVersion(), stack_version_before_reject);
+    {
+        AddPackedSceneChildCommand direct_slider_cmd(slider->GetInstanceId(), aux_asset, true, true);
+        EXPECT_FALSE(direct_slider_cmd.Do());
+        EXPECT_FALSE(direct_slider_cmd.GetChildId().IsValid());
+    }
+
+    auto add_aux_driven_link = std::make_unique<AddPackedSceneChildCommand>(
+            link->GetInstanceId(), aux_asset, true, true);
+    EXPECT_FALSE(stack.Execute(std::move(add_aux_driven_link)));
+
+    // Adding a PackedScene containing a Joint3D under Robot3D or BaseLink is rejected and cleaned up.
+    EXPECT_FALSE(stack.Execute(std::make_unique<AddPackedSceneChildCommand>(
+            robot->GetInstanceId(), joint_asset, true, true)));
+    EXPECT_EQ(robot->GetNodeOrNull(NodePath("ArmModule")), nullptr);
+    EXPECT_EQ(stack.GetVersion(), stack_version_before_reject);
+    {
+        AddPackedSceneChildCommand direct_joint_cmd(robot->GetInstanceId(), joint_asset, true, true);
+        EXPECT_FALSE(direct_joint_cmd.Do());
+        EXPECT_FALSE(direct_joint_cmd.GetChildId().IsValid());
+    }
+
+    auto add_joint_base = std::make_unique<AddPackedSceneChildCommand>(
+            base_link->GetInstanceId(), joint_asset, true, true);
+    EXPECT_FALSE(stack.Execute(std::move(add_joint_base)));
+    EXPECT_EQ(base_link->GetNodeOrNull(NodePath("ArmModule")), nullptr);
+
+    Object::Delete(world);
+}
+
+TEST_F(TestSceneCommand, p13d_rebind_property_override_command_scalar_resource_rollback_and_undo) {
+    using namespace gobot;
+    RenderServer render_server;
+
+    auto* src_robot = Object::New<Robot3D>();
+    src_robot->SetName("Robot");
+    auto* j_a = Object::New<Joint3D>();
+    j_a->SetName("JointA");
+    j_a->SetDriveStiffness(100.0);
+    auto* j_b = Object::New<Joint3D>();
+    j_b->SetName("JointB");
+    j_b->SetDriveStiffness(120.0);
+    auto* mesh_a = Object::New<MeshInstance3D>();
+    mesh_a->SetName("MeshA");
+    mesh_a->SetPosition(Vector3(2.0, 3.0, 4.0));
+    auto* mesh_b = Object::New<MeshInstance3D>();
+    mesh_b->SetName("MeshB");
+    auto* cam = Object::New<Camera3D>();
+    cam->SetName("Cam");
+    src_robot->AddChild(j_a);
+    src_robot->AddChild(j_b);
+    src_robot->AddChild(mesh_a);
+    src_robot->AddChild(mesh_b);
+    src_robot->AddChild(cam);
+
+    auto asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(asset->Pack(src_robot));
+    Object::Delete(src_robot);
+
+    auto custom_mat = MakeRef<PBRMaterial3D>();
+    custom_mat->SetAlbedo(Color(0.2f, 0.8f, 0.4f, 1.0f));
+
+    // Construct a world scene containing unresolved (raw_json + resource) and rejected overrides.
+    SceneState::NodeData world_root_data;
+    world_root_data.type = "Node3D";
+    world_root_data.name = "World";
+    world_root_data.parent = -1;
+
+    SceneState::NodeData robot_data;
+    robot_data.type = "Robot3D";
+    robot_data.name = "Robot_A";
+    robot_data.parent = 0;
+    robot_data.instance = asset;
+    robot_data.overrides.push_back({
+            NodePath("OldJoint"),
+            "drive_stiffness",
+            Variant(),
+            Json(85.0),
+            PropertyOverrideStatus::Unresolved});
+    robot_data.overrides.push_back({
+            NodePath("OldMesh"),
+            "material",
+            Variant(Ref<Resource>(custom_mat)),
+            std::nullopt,
+            PropertyOverrideStatus::Unresolved});
+    robot_data.overrides.push_back({
+            NodePath("JointA"),
+            "drive_stiffness",
+            Variant(-5.0),
+            std::nullopt,
+            PropertyOverrideStatus::Rejected});
+    robot_data.overrides.push_back({
+            NodePath("JointB"),
+            "drive_stiffness",
+            Variant(60.0),
+            std::nullopt,
+            PropertyOverrideStatus::Applied});
+    robot_data.overrides.push_back({
+            NodePath("OldColorNode"),
+            "surface_color",
+            Variant(),
+            Json{{"red", 1.0}, {"green", 0.2}, {"blue", 0.1}, {"alpha", 1.0}},
+            PropertyOverrideStatus::Unresolved});
+    robot_data.overrides.push_back({
+            NodePath("OldVec2Node"),
+            "size",
+            Variant(),
+            Json{{"matrix_data", {{"rows", 2}, {"cols", 1}, {"storage", {1.0, 2.0}}}}},
+            PropertyOverrideStatus::Unresolved});
+    robot_data.overrides.push_back({
+            NodePath("OldVec3Node"),
+            "position",
+            Variant(),
+            Json{{"matrix_data", {{"rows", 3}, {"cols", 1}, {"storage", {5.0, 6.0, 7.0}}}}},
+            PropertyOverrideStatus::Unresolved});
+    robot_data.overrides.push_back({
+            NodePath("RemovedCam"),
+            "fov_y",
+            Variant(),
+            Json(1e60),
+            PropertyOverrideStatus::Unresolved});
+    robot_data.overrides.push_back({
+            NodePath("RemovedNegCam"),
+            "fov_y",
+            Variant(),
+            Json(-1e60),
+            PropertyOverrideStatus::Unresolved});
+    robot_data.overrides.push_back({
+            NodePath("OverflowVec3Node"),
+            "position",
+            Variant(),
+            Json{{"matrix_data", {{"rows", 3}, {"cols", 1}, {"storage", {1e60, 0.0, 0.0}}}}},
+            PropertyOverrideStatus::Unresolved});
+    robot_data.overrides.push_back({
+            NodePath("TypedInfVec3Node"),
+            "position",
+            Variant(Vector3(std::numeric_limits<RealType>::infinity(), 1.0, 2.0)),
+            std::nullopt,
+            PropertyOverrideStatus::Unresolved});
+
+    auto world_packed = MakeRef<PackedScene>();
+    world_packed->GetState()->AddNode(world_root_data);
+    world_packed->GetState()->AddNode(robot_data);
+
+    Node* world = world_packed->Instantiate();
+    ASSERT_NE(world, nullptr);
+    Node* robot = world->GetNodeOrNull(NodePath("Robot_A"));
+    ASSERT_NE(robot, nullptr);
+    auto* live_jb = Object::PointerCastTo<Joint3D>(robot->GetNodeOrNull(NodePath("JointB")));
+    auto* live_mesh_a = Object::PointerCastTo<MeshInstance3D>(robot->GetNodeOrNull(NodePath("MeshA")));
+    auto* live_mesh_b = Object::PointerCastTo<MeshInstance3D>(robot->GetNodeOrNull(NodePath("MeshB")));
+    auto* live_cam = Object::PointerCastTo<Camera3D>(robot->GetNodeOrNull(NodePath("Cam")));
+    ASSERT_NE(live_jb, nullptr);
+    ASSERT_NE(live_mesh_a, nullptr);
+    ASSERT_NE(live_mesh_b, nullptr);
+    ASSERT_NE(live_cam, nullptr);
+    const RealType initial_fovy = live_cam->GetFovy();
+    ASSERT_DOUBLE_EQ(live_jb->GetDriveStiffness(), 60.0);
+
+    SceneCommandStack stack;
+
+    // 1. Incompatible destination types or rejected values must fail atomically with zero data loss.
+    EXPECT_FALSE(stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
+            robot->GetInstanceId(), NodePath("OldJoint"), "drive_stiffness", NodePath("MeshA"), "material")));
+    EXPECT_FALSE(stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
+            robot->GetInstanceId(), NodePath("OldMesh"), "material", NodePath("MeshA"), "mesh")));
+    EXPECT_FALSE(stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
+            robot->GetInstanceId(), NodePath("JointA"), "drive_stiffness", NodePath("JointB"), "drive_stiffness")));
+
+    PropertyOverride check;
+    ASSERT_TRUE(robot->TryGetPropertyOverrideRecord(NodePath("OldJoint"), "drive_stiffness", &check));
+    EXPECT_EQ(check.status, PropertyOverrideStatus::Unresolved);
+    ASSERT_TRUE(check.raw_json.has_value());
+    EXPECT_DOUBLE_EQ(check.raw_json->get<double>(), 85.0);
+    EXPECT_DOUBLE_EQ(live_jb->GetDriveStiffness(), 60.0);
+
+    // 2. Rebind raw_json scalar override onto JointB (replacing its existing 60.0 override), then Undo & Redo.
+    ASSERT_TRUE(stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
+            robot->GetInstanceId(), NodePath("OldJoint"), "drive_stiffness", NodePath("JointB"), "drive_stiffness")));
+    EXPECT_FALSE(robot->HasPropertyOverride(NodePath("OldJoint"), "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(live_jb->GetDriveStiffness(), 85.0);
+    ASSERT_TRUE(robot->TryGetPropertyOverrideRecord(NodePath("JointB"), "drive_stiffness", &check));
+    EXPECT_EQ(check.status, PropertyOverrideStatus::Applied);
+    EXPECT_DOUBLE_EQ(check.value.convert<double>(), 85.0);
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_DOUBLE_EQ(live_jb->GetDriveStiffness(), 60.0);
+    ASSERT_TRUE(robot->TryGetPropertyOverrideRecord(NodePath("JointB"), "drive_stiffness", &check));
+    EXPECT_EQ(check.status, PropertyOverrideStatus::Applied);
+    EXPECT_DOUBLE_EQ(check.value.convert<double>(), 60.0);
+    ASSERT_TRUE(robot->TryGetPropertyOverrideRecord(NodePath("OldJoint"), "drive_stiffness", &check));
+    EXPECT_EQ(check.status, PropertyOverrideStatus::Unresolved);
+    ASSERT_TRUE(check.raw_json.has_value());
+    EXPECT_DOUBLE_EQ(check.raw_json->get<double>(), 85.0);
+
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_FALSE(robot->HasPropertyOverride(NodePath("OldJoint"), "drive_stiffness"));
+    EXPECT_DOUBLE_EQ(live_jb->GetDriveStiffness(), 85.0);
+
+    // 3. Rebind unresolved resource override onto MeshB, then Undo & Redo.
+    ASSERT_TRUE(stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
+            robot->GetInstanceId(), NodePath("OldMesh"), "material", NodePath("MeshB"), "material")));
+    EXPECT_FALSE(robot->HasPropertyOverride(NodePath("OldMesh"), "material"));
+    EXPECT_EQ(live_mesh_b->GetMaterial().Get(), custom_mat.Get());
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_FALSE(live_mesh_b->GetMaterial().IsValid());
+    ASSERT_TRUE(robot->TryGetPropertyOverrideRecord(NodePath("OldMesh"), "material", &check));
+    EXPECT_EQ(check.status, PropertyOverrideStatus::Unresolved);
+    EXPECT_EQ(check.value.convert<Ref<Resource>>().Get(), custom_mat.Get());
+
+    // 4. Structurally incompatible raw_json payloads (Color -> Vector3, Vector2 -> Vector3, partial/extra keys)
+    //    must be rejected without clearing the original warning or altering target properties.
+    EXPECT_FALSE(stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
+            robot->GetInstanceId(), NodePath("OldColorNode"), "surface_color", NodePath("MeshA"), "position")));
+    EXPECT_FALSE(stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
+            robot->GetInstanceId(), NodePath("OldVec2Node"), "size", NodePath("MeshA"), "position")));
+    EXPECT_TRUE(live_mesh_a->GetPosition().isApprox(Vector3(2.0, 3.0, 4.0), 1.0e-5));
+    ASSERT_TRUE(robot->TryGetPropertyOverrideRecord(NodePath("OldColorNode"), "surface_color", &check));
+    EXPECT_EQ(check.status, PropertyOverrideStatus::Unresolved);
+    ASSERT_TRUE(robot->TryGetPropertyOverrideRecord(NodePath("OldVec2Node"), "size", &check));
+    EXPECT_EQ(check.status, PropertyOverrideStatus::Unresolved);
+
+    {
+        PropertyOverride partial_color;
+        partial_color.property = "surface_color";
+        partial_color.raw_json = Json{{"red", 1.0}};
+        Variant parsed;
+        EXPECT_FALSE(PackedScene::ResolvePropertyOverrideValueForTarget(
+                live_mesh_a, "surface_color", partial_color, &parsed));
+
+        PropertyOverride extra_key_color;
+        extra_key_color.property = "surface_color";
+        extra_key_color.raw_json = Json{{"red", 1.0}, {"green", 0.2}, {"blue", 0.1}, {"alpha", 1.0}, {"extra", 0.0}};
+        EXPECT_FALSE(PackedScene::ResolvePropertyOverrideValueForTarget(
+                live_mesh_a, "surface_color", extra_key_color, &parsed));
+    }
+
+    // Compatible compound raw_json payloads (Color -> Color, Vector3 -> Vector3) rebind and undo cleanly.
+    ASSERT_TRUE(stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
+            robot->GetInstanceId(), NodePath("OldColorNode"), "surface_color", NodePath("MeshA"), "surface_color")));
+    EXPECT_FALSE(robot->HasPropertyOverride(NodePath("OldColorNode"), "surface_color"));
+    EXPECT_NEAR(live_mesh_a->GetSurfaceColor().red(), 1.0f, 1.0e-5f);
+    EXPECT_NEAR(live_mesh_a->GetSurfaceColor().green(), 0.2f, 1.0e-5f);
+    EXPECT_NEAR(live_mesh_a->GetSurfaceColor().blue(), 0.1f, 1.0e-5f);
+    ASSERT_TRUE(stack.Undo());
+    ASSERT_TRUE(robot->TryGetPropertyOverrideRecord(NodePath("OldColorNode"), "surface_color", &check));
+    EXPECT_EQ(check.status, PropertyOverrideStatus::Unresolved);
+
+    ASSERT_TRUE(stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
+            robot->GetInstanceId(), NodePath("OldVec3Node"), "position", NodePath("MeshA"), "position")));
+    EXPECT_FALSE(robot->HasPropertyOverride(NodePath("OldVec3Node"), "position"));
+    EXPECT_TRUE(live_mesh_a->GetPosition().isApprox(Vector3(5.0, 6.0, 7.0), 1.0e-5));
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_TRUE(live_mesh_a->GetPosition().isApprox(Vector3(2.0, 3.0, 4.0), 1.0e-5));
+
+    // 5. Out-of-range float overflow (e.g. 1e60 -> float fov_y or Vector3) and non-finite numeric values
+    //    must be rejected before mutating any override record, target value, or undo stack.
+    {
+        SceneCommandStack overflow_stack;
+        EXPECT_FALSE(overflow_stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
+                robot->GetInstanceId(), NodePath("RemovedCam"), "fov_y", NodePath("Cam"), "fov_y")));
+        EXPECT_FALSE(overflow_stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
+                robot->GetInstanceId(), NodePath("RemovedNegCam"), "fov_y", NodePath("Cam"), "fov_y")));
+        EXPECT_FALSE(overflow_stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
+                robot->GetInstanceId(), NodePath("OverflowVec3Node"), "position", NodePath("MeshA"), "position")));
+        EXPECT_FALSE(overflow_stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
+                robot->GetInstanceId(), NodePath("TypedInfVec3Node"), "position", NodePath("MeshA"), "position")));
+        EXPECT_FALSE(overflow_stack.CanUndo());
+        EXPECT_TRUE(std::isfinite(live_cam->GetFovy()));
+        EXPECT_FLOAT_EQ(live_cam->GetFovy(), initial_fovy);
+        EXPECT_TRUE(live_mesh_a->GetPosition().isApprox(Vector3(2.0, 3.0, 4.0), 1.0e-5));
+        EXPECT_FALSE(robot->HasPropertyOverride(NodePath("Cam"), "fov_y"));
+        EXPECT_FALSE(robot->HasPropertyOverride(NodePath("MeshA"), "position"));
+        ASSERT_TRUE(robot->TryGetPropertyOverrideRecord(NodePath("RemovedCam"), "fov_y", &check));
+        EXPECT_EQ(check.status, PropertyOverrideStatus::Unresolved);
+        ASSERT_TRUE(check.raw_json.has_value());
+        EXPECT_DOUBLE_EQ(check.raw_json->get<double>(), 1e60);
+        ASSERT_TRUE(robot->TryGetPropertyOverrideRecord(NodePath("RemovedNegCam"), "fov_y", &check));
+        EXPECT_EQ(check.status, PropertyOverrideStatus::Unresolved);
+        ASSERT_TRUE(robot->TryGetPropertyOverrideRecord(NodePath("OverflowVec3Node"), "position", &check));
+        EXPECT_EQ(check.status, PropertyOverrideStatus::Unresolved);
+        ASSERT_TRUE(robot->TryGetPropertyOverrideRecord(NodePath("TypedInfVec3Node"), "position", &check));
+        EXPECT_EQ(check.status, PropertyOverrideStatus::Unresolved);
+
+        // Typed-variant float overflow and non-finite scalar/compound values are also rejected.
+        PropertyOverride typed_overflow;
+        typed_overflow.property = "fov_y";
+        typed_overflow.value = Variant(1e60);
+        Variant parsed;
+        EXPECT_FALSE(PackedScene::ResolvePropertyOverrideValueForTarget(
+                live_cam, "fov_y", typed_overflow, &parsed));
+
+        PropertyOverride typed_inf;
+        typed_inf.property = "fov_y";
+        typed_inf.value = Variant(std::numeric_limits<float>::infinity());
+        EXPECT_FALSE(PackedScene::ResolvePropertyOverrideValueForTarget(
+                live_cam, "fov_y", typed_inf, &parsed));
+
+        PropertyOverride typed_nan;
+        typed_nan.property = "fov_y";
+        typed_nan.value = Variant(std::numeric_limits<double>::quiet_NaN());
+        EXPECT_FALSE(PackedScene::ResolvePropertyOverrideValueForTarget(
+                live_cam, "fov_y", typed_nan, &parsed));
+
+        PropertyOverride typed_nan_vec3;
+        typed_nan_vec3.property = "position";
+        typed_nan_vec3.value = Variant(Vector3(std::numeric_limits<RealType>::quiet_NaN(), 0.0, 0.0));
+        EXPECT_FALSE(PackedScene::ResolvePropertyOverrideValueForTarget(
+                live_mesh_a, "position", typed_nan_vec3, &parsed));
+
+        PropertyOverride typed_inf_color;
+        typed_inf_color.property = "surface_color";
+        typed_inf_color.value = Variant(Color(std::numeric_limits<float>::infinity(), 0.0f, 0.0f, 1.0f));
+        EXPECT_FALSE(PackedScene::ResolvePropertyOverrideValueForTarget(
+                live_mesh_a, "surface_color", typed_inf_color, &parsed));
+
+        // Legacy v3 decimal FLT_MAX (3.4028235e38) narrows to finite FLT_MAX; beyond half-ULP is rejected.
+        PropertyOverride legacy_flt_max;
+        legacy_flt_max.property = "z_far";
+        legacy_flt_max.raw_json = Json(3.4028235e38);
+        ASSERT_TRUE(PackedScene::ResolvePropertyOverrideValueForTarget(
+                live_cam, "z_far", legacy_flt_max, &parsed));
+        EXPECT_TRUE(std::isfinite(parsed.get_value<float>()));
+        EXPECT_FLOAT_EQ(parsed.get_value<float>(), std::numeric_limits<float>::max());
+
+        PropertyOverride beyond_flt_max;
+        beyond_flt_max.property = "z_far";
+        beyond_flt_max.raw_json = Json(3.4028236e38);
+        EXPECT_FALSE(PackedScene::ResolvePropertyOverrideValueForTarget(
+                live_cam, "z_far", beyond_flt_max, &parsed));
+    }
+
+    Object::Delete(world);
+}
+
+TEST_F(TestSceneCommand, p13d_transform_command_validates_target_local_and_rolls_back_on_failure) {
+    using namespace gobot;
+
+    SceneTree* tree = SceneTree::New<SceneTree>(false);
+    tree->Initialize();
+
+    // 1. Singular parent scale (0, 1, 1) makes parent global transform non-invertible.
+    //    Global transform command must reject BEFORE mutating the node or its overrides.
+    auto* base_src = Object::New<Node3D>();
+    base_src->SetName("Base");
+    auto asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(asset->Pack(base_src));
+    Object::Delete(base_src);
+
+    auto* world = Object::New<Node3D>();
+    world->SetName("World");
+    tree->GetRoot()->AddChild(world);
+    world->SetScale(Vector3(0.0, 1.0, 1.0));
+
+    auto* instance = Object::PointerCastTo<Node3D>(asset->Instantiate());
+    ASSERT_NE(instance, nullptr);
+    instance->SetName("Instance");
+    instance->SetSceneInstance(asset);
+    world->AddChild(instance);
+
+    auto* plain_child = Object::New<Node3D>();
+    plain_child->SetName("PlainChild");
+    plain_child->SetPosition(Vector3(2.0, 3.0, 4.0));
+    plain_child->SetScale(Vector3(1.0, 2.0, 3.0));
+    world->AddChild(plain_child);
+
+    ASSERT_TRUE(instance->SetPropertyOverride(NodePath("."), "position", Variant(Vector3(1.0, 2.0, 3.0))));
+    ASSERT_TRUE(instance->GetPosition().isApprox(Vector3(1.0, 2.0, 3.0), CMP_EPSILON));
+
+    SceneCommandStack stack;
+    Affine3 finite_global = Affine3::Identity();
+    finite_global.translation() = Vector3(4.0, 5.0, 6.0);
+
+    EXPECT_FALSE(stack.Execute(std::make_unique<SetNode3DTransformCommand>(
+            instance->GetInstanceId(), finite_global, true)));
+    EXPECT_FALSE(stack.CanUndo());
+    EXPECT_TRUE(instance->GetTransform().matrix().allFinite());
+    EXPECT_TRUE(instance->GetPosition().allFinite());
+    EXPECT_TRUE(instance->GetScale().allFinite());
+    EXPECT_TRUE(instance->GetPosition().isApprox(Vector3(1.0, 2.0, 3.0), CMP_EPSILON));
+    EXPECT_TRUE(instance->GetScale().isApprox(Vector3(1.0, 1.0, 1.0), CMP_EPSILON));
+    PropertyOverride pos_record;
+    ASSERT_TRUE(instance->TryGetPropertyOverrideRecord(NodePath("."), "position", &pos_record));
+    EXPECT_TRUE(pos_record.value.get_value<Vector3>().isApprox(Vector3(1.0, 2.0, 3.0), CMP_EPSILON));
+    EXPECT_FALSE(instance->HasPropertyOverride(NodePath("."), "scale"));
+
+    // Non-instance Node3D under the same singular parent must also reject without NaN corruption.
+    EXPECT_FALSE(stack.Execute(std::make_unique<SetNode3DTransformCommand>(
+            plain_child->GetInstanceId(), finite_global, true)));
+    EXPECT_FALSE(stack.CanUndo());
+    EXPECT_TRUE(plain_child->GetTransform().matrix().allFinite());
+    EXPECT_TRUE(plain_child->GetPosition().isApprox(Vector3(2.0, 3.0, 4.0), CMP_EPSILON));
+    EXPECT_TRUE(plain_child->GetScale().isApprox(Vector3(1.0, 2.0, 3.0), CMP_EPSILON));
+
+    // 2. Partial component override write failure (position succeeds, scale fails) must roll back
+    //    both the node's live pose and any overrides written earlier in the same command.
+    auto* reject_src = Object::New<RejectLargeScaleNode3D>();
+    reject_src->SetName("RejectScale");
+    auto reject_asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(reject_asset->Pack(reject_src));
+    Object::Delete(reject_src);
+
+    world->SetScale(Vector3(1.0, 1.0, 1.0));
+    auto* reject_inst = Object::PointerCastTo<RejectLargeScaleNode3D>(reject_asset->Instantiate());
+    ASSERT_NE(reject_inst, nullptr);
+    reject_inst->SetName("RejectInstance");
+    reject_inst->SetSceneInstance(reject_asset);
+    world->AddChild(reject_inst);
+    ASSERT_TRUE(reject_inst->SetPropertyOverride(NodePath("."), "position", Variant(Vector3(1.0, 2.0, 3.0))));
+
+    Affine3 bad_scale_tf = Affine3::Identity();
+    bad_scale_tf.translation() = Vector3(8.0, 9.0, 10.0);
+    bad_scale_tf.SetEulerAngleScaled(Vector3::Zero(), Vector3(10.0, 1.0, 1.0), EulerOrder::SXYZ);
+
+    EXPECT_FALSE(stack.Execute(std::make_unique<SetNode3DTransformCommand>(
+            reject_inst->GetInstanceId(), bad_scale_tf, false)));
+    EXPECT_FALSE(stack.CanUndo());
+    EXPECT_TRUE(reject_inst->GetPosition().isApprox(Vector3(1.0, 2.0, 3.0), CMP_EPSILON));
+    EXPECT_TRUE(reject_inst->GetScale().isApprox(Vector3(1.0, 1.0, 1.0), CMP_EPSILON));
+    PropertyOverride rolled_back_pos;
+    ASSERT_TRUE(reject_inst->TryGetPropertyOverrideRecord(NodePath("."), "position", &rolled_back_pos));
+    EXPECT_TRUE(rolled_back_pos.value.get_value<Vector3>().isApprox(Vector3(1.0, 2.0, 3.0), CMP_EPSILON));
+    EXPECT_FALSE(reject_inst->HasPropertyOverride(NodePath("."), "scale"));
+
+    tree->Finalize();
+    SceneTree::Delete(tree);
+}
+
+TEST_F(TestSceneCommand, p13d_rotated_singular_ancestor_rejects_global_transform_without_corrupting_scene) {
+    using namespace gobot;
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_p13d_rotated_singular_transform";
+    std::filesystem::remove_all(project_dir);
+    std::filesystem::create_directories(project_dir);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    ResourceSaver saver;
+    ResourceLoader loader;
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    ResourceSaver::AddResourceFormatSaver(scene_saver);
+    ResourceLoader::AddResourceFormatLoader(scene_loader);
+    struct SceneFormatCleanup {
+        Ref<ResourceFormatSaverScene> saver;
+        Ref<ResourceFormatLoaderScene> loader;
+        std::filesystem::path dir;
+        ~SceneFormatCleanup() {
+            ResourceSaver::RemoveResourceFormatSaver(saver);
+            ResourceLoader::RemoveResourceFormatLoader(loader);
+            std::filesystem::remove_all(dir);
+        }
+    } cleanup{scene_saver, scene_loader, project_dir};
+
+    SceneTree* tree = SceneTree::New<SceneTree>(false);
+    tree->Initialize();
+
+    auto* base_src = Object::New<Node3D>();
+    base_src->SetName("Base");
+    auto asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(asset->Pack(base_src));
+    Object::Delete(base_src);
+    ASSERT_TRUE(ResourceSaver::Save(asset, "res://asset.jscn"));
+    asset = dynamic_pointer_cast<PackedScene>(ResourceLoader::Load("res://asset.jscn"));
+    ASSERT_TRUE(asset.IsValid());
+
+    auto* world = Object::New<Node3D>();
+    world->SetName("World");
+    tree->GetRoot()->AddChild(world);
+    world->SetEulerDegree(Vector3(30.0, 20.0, 10.0));
+    world->SetScale(Vector3(0.0, 1.0, 1.0));
+
+    auto* tilt = Object::New<Node3D>();
+    tilt->SetName("Tilt");
+    tilt->SetEulerDegree(Vector3(18.0, 33.0, 60.0));
+    world->AddChild(tilt);
+
+    auto* instance = Object::PointerCastTo<Node3D>(asset->Instantiate());
+    ASSERT_NE(instance, nullptr);
+    instance->SetName("Instance");
+    instance->SetSceneInstance(asset);
+    tilt->AddChild(instance);
+
+    SceneCommandStack stack;
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            instance->GetInstanceId(), "position", Variant(Vector3(1.0, 2.0, 3.0)))));
+    ASSERT_TRUE(instance->GetPosition().isApprox(Vector3(1.0, 2.0, 3.0), CMP_EPSILON));
+    const std::uint64_t version_before = stack.GetVersion();
+
+    // Rotated singular ancestor produces tiny non-zero floating-point determinant (~1e-8 in float32);
+    // relative-scale rank/invertibility validation must still reject before mutating pose, stack, or disk.
+    Affine3 finite_global = Affine3::Identity();
+    finite_global.translation() = Vector3(4.0, 5.0, 6.0);
+    EXPECT_FALSE(stack.Execute(std::make_unique<SetNode3DTransformCommand>(
+            instance->GetInstanceId(), finite_global, true)));
+    EXPECT_EQ(stack.GetVersion(), version_before);
+    EXPECT_TRUE(instance->GetPosition().isApprox(Vector3(1.0, 2.0, 3.0), CMP_EPSILON));
+    EXPECT_TRUE(instance->GetEulerDegree().isApprox(Vector3::Zero(), CMP_EPSILON));
+    EXPECT_TRUE(instance->GetScale().isApprox(Vector3(1.0, 1.0, 1.0), CMP_EPSILON));
+
+    PropertyOverride pos_record;
+    ASSERT_TRUE(instance->TryGetPropertyOverrideRecord(NodePath("."), "position", &pos_record));
+    EXPECT_TRUE(pos_record.value.get_value<Vector3>().isApprox(Vector3(1.0, 2.0, 3.0), CMP_EPSILON));
+    EXPECT_FALSE(instance->HasPropertyOverride(NodePath("."), "rotation_degrees"));
+    EXPECT_FALSE(instance->HasPropertyOverride(NodePath("."), "scale"));
+
+    // Persisted .jscn must keep only the clean (1, 2, 3) position override.
+    auto saved_world = MakeRef<PackedScene>();
+    ASSERT_TRUE(saved_world->Pack(world));
+    ASSERT_TRUE(ResourceSaver::Save(saved_world, "res://result.jscn"));
+    auto reloaded_packed = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load("res://result.jscn", "", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(reloaded_packed.IsValid());
+    Node* reloaded_world = reloaded_packed->Instantiate();
+    ASSERT_NE(reloaded_world, nullptr);
+    auto* reloaded_instance = Object::PointerCastTo<Node3D>(reloaded_world->GetNodeOrNull(NodePath("Tilt/Instance")));
+    ASSERT_NE(reloaded_instance, nullptr);
+    EXPECT_TRUE(reloaded_instance->GetPosition().isApprox(Vector3(1.0, 2.0, 3.0), CMP_EPSILON));
+    EXPECT_FALSE(reloaded_instance->HasPropertyOverride(NodePath("."), "rotation_degrees"));
+    EXPECT_FALSE(reloaded_instance->HasPropertyOverride(NodePath("."), "scale"));
+    Object::Delete(reloaded_world);
+
+    // Undo stack must remain intact: undoing reverts the earlier valid position=(1,2,3) override cleanly.
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_TRUE(instance->GetPosition().isApprox(Vector3::Zero(), CMP_EPSILON));
+    EXPECT_FALSE(instance->HasPropertyOverride(NodePath("."), "position"));
+    EXPECT_FALSE(stack.CanUndo());
+
+    // Valid uniformly small rotated ancestor (1e-3, 1e-3, 1e-3) has condition number 1 and must succeed.
+    world->SetScale(Vector3(1.0e-3, 1.0e-3, 1.0e-3));
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNode3DTransformCommand>(
+            instance->GetInstanceId(), finite_global, true)));
+    EXPECT_TRUE(instance->GetGlobalPosition().isApprox(Vector3(4.0, 5.0, 6.0), static_cast<RealType>(1.0e-2)));
+
+    tree->Finalize();
+    SceneTree::Delete(tree);
+}
+
+TEST_F(TestSceneCommand, p13d_global_transform_matches_rotated_large_offset_parent_without_spurious_override) {
+    using namespace gobot;
+
+    SceneTree* tree = SceneTree::New<SceneTree>(false);
+    tree->Initialize();
+
+    auto* parent = Object::New<Node3D>();
+    parent->SetName("LargeOffsetParent");
+    tree->GetRoot()->AddChild(parent);
+    parent->SetEulerDegree(Vector3(30.0, 20.0, 10.0));
+
+    auto* base = Object::New<Node3D>();
+    base->SetName("AssetRoot");
+    auto asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(asset->Pack(base));
+    Object::Delete(base);
+
+    auto* child = Object::PointerCastTo<Node3D>(asset->Instantiate());
+    ASSERT_NE(child, nullptr);
+    child->SetName("ChildInstance");
+    child->SetSceneInstance(asset);
+    parent->AddChild(child);
+
+    for (const RealType size : {static_cast<RealType>(1000.0),
+                                static_cast<RealType>(10000.0),
+                                static_cast<RealType>(1000000.0)}) {
+        SCOPED_TRACE(size);
+        parent->SetPosition(Vector3(size, size * static_cast<RealType>(2.0), -size * static_cast<RealType>(3.0)));
+        const Affine3 target = parent->GetGlobalTransform();
+
+        SetNode3DTransformCommand command(child->GetInstanceId(), target, true);
+        ASSERT_TRUE(command.Do());
+        EXPECT_TRUE(child->GetPosition().isZero(static_cast<RealType>(1.0e-6)))
+                << child->GetPosition().transpose();
+        EXPECT_TRUE(child->GetEulerDegree().isZero(static_cast<RealType>(1.0e-4)))
+                << child->GetEulerDegree().transpose();
+        EXPECT_TRUE(child->GetScale().isApprox(Vector3::Ones(), static_cast<RealType>(1.0e-6)))
+                << child->GetScale().transpose();
+        EXPECT_FALSE(child->HasPropertyOverride(NodePath("."), "position"));
+        EXPECT_FALSE(child->HasPropertyOverride(NodePath("."), "rotation_degrees"));
+        EXPECT_FALSE(child->HasPropertyOverride(NodePath("."), "scale"));
+        ASSERT_TRUE(command.Undo());
+    }
+
+    tree->Finalize();
+    SceneTree::Delete(tree);
+}
+
+TEST_F(TestSceneCommand, p13d_global_rotate_around_existing_pivot_preserves_local_position_override) {
+    using namespace gobot;
+
+    SceneTree* tree = SceneTree::New<SceneTree>(false);
+    tree->Initialize();
+
+    auto* parent = Object::New<Node3D>();
+    parent->SetName("OffsetParent");
+    tree->GetRoot()->AddChild(parent);
+    parent->SetEulerDegree(Vector3(30.0, 20.0, 10.0));
+
+    auto* base = Object::New<Node3D>();
+    base->SetName("AssetRoot");
+    base->SetPosition(Vector3(1.0, 2.0, 3.0));
+    auto asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(asset->Pack(base));
+    Object::Delete(base);
+
+    auto* child = Object::PointerCastTo<Node3D>(asset->Instantiate());
+    ASSERT_NE(child, nullptr);
+    child->SetName("ChildInstance");
+    child->SetSceneInstance(asset);
+    parent->AddChild(child);
+
+    // 1. Rotating around the existing world pivot must preserve inherited local position without
+    //    authoring a spurious position override, even at large parent offsets (1e3, 1e6).
+    for (const RealType offset : {static_cast<RealType>(1000.0), static_cast<RealType>(1000000.0)}) {
+        SCOPED_TRACE(offset);
+        parent->SetPosition(Vector3(offset, offset * static_cast<RealType>(2.0), -offset * static_cast<RealType>(3.0)));
+        Affine3 target = child->GetGlobalTransform();
+        target.linear() = target.linear() *
+                          Eigen::AngleAxis<RealType>(static_cast<RealType>(0.4), Vector3::UnitZ()).toRotationMatrix();
+
+        SetNode3DTransformCommand cmd(child->GetInstanceId(), target, true);
+        ASSERT_TRUE(cmd.Do());
+        EXPECT_FALSE(child->HasPropertyOverride(NodePath("."), "position"))
+                << "offset " << offset << " -> " << child->GetPosition().transpose();
+        EXPECT_TRUE(child->GetPosition().isApprox(Vector3(1.0, 2.0, 3.0), static_cast<RealType>(1.0e-6)));
+        EXPECT_TRUE(child->HasPropertyOverride(NodePath("."), "rotation_degrees"));
+        EXPECT_FALSE(child->HasPropertyOverride(NodePath("."), "scale"));
+
+        // Undo -> Redo -> Undo must keep exact inherited position and never create a position override.
+        ASSERT_TRUE(cmd.Undo());
+        EXPECT_FALSE(child->HasPropertyOverride(NodePath("."), "position"));
+        EXPECT_FALSE(child->HasPropertyOverride(NodePath("."), "rotation_degrees"));
+        EXPECT_TRUE(child->GetPosition().isApprox(Vector3(1.0, 2.0, 3.0), static_cast<RealType>(1.0e-6)));
+
+        ASSERT_TRUE(cmd.Do());
+        EXPECT_FALSE(child->HasPropertyOverride(NodePath("."), "position"));
+        EXPECT_TRUE(child->HasPropertyOverride(NodePath("."), "rotation_degrees"));
+        EXPECT_TRUE(child->GetPosition().isApprox(Vector3(1.0, 2.0, 3.0), static_cast<RealType>(1.0e-6)));
+
+        ASSERT_TRUE(cmd.Undo());
+    }
+
+    // 2. Existing position override must also stay exact (no drift) when rotating around pivot at offset 1e6.
+    parent->SetPosition(Vector3(static_cast<RealType>(1000000.0),
+                                static_cast<RealType>(2000000.0),
+                                static_cast<RealType>(-3000000.0)));
+    ASSERT_TRUE(child->SetPropertyOverride(NodePath("."), "position", Variant(Vector3(1.0, 2.0, 3.0))));
+    {
+        Affine3 target = child->GetGlobalTransform();
+        target.linear() = target.linear() *
+                          Eigen::AngleAxis<RealType>(static_cast<RealType>(0.4), Vector3::UnitZ()).toRotationMatrix();
+        SetNode3DTransformCommand cmd(child->GetInstanceId(), target, true);
+        ASSERT_TRUE(cmd.Do());
+        EXPECT_TRUE(child->GetPosition().isApprox(Vector3(1.0, 2.0, 3.0), static_cast<RealType>(1.0e-6)));
+        PropertyOverride pos_record;
+        ASSERT_TRUE(child->TryGetPropertyOverrideRecord(NodePath("."), "position", &pos_record));
+        EXPECT_TRUE(pos_record.value.get_value<Vector3>().isApprox(
+                Vector3(1.0, 2.0, 3.0), static_cast<RealType>(1.0e-6)));
+        ASSERT_TRUE(cmd.Undo());
+    }
+    ASSERT_TRUE(child->ClearPropertyOverride(NodePath("."), "position"));
+
+    // 3. Real small translation at normal scale must still author a position override (no loosened threshold).
+    parent->SetPosition(Vector3::Zero());
+    {
+        Affine3 target = child->GetGlobalTransform();
+        target.translation().x() += static_cast<RealType>(1.0e-4);
+        SetNode3DTransformCommand cmd(child->GetInstanceId(), target, true);
+        ASSERT_TRUE(cmd.Do());
+        EXPECT_TRUE(child->HasPropertyOverride(NodePath("."), "position"));
+        EXPECT_FALSE(child->HasPropertyOverride(NodePath("."), "rotation_degrees"));
+        EXPECT_FALSE(child->HasPropertyOverride(NodePath("."), "scale"));
+        ASSERT_TRUE(cmd.Undo());
+    }
+
+    tree->Finalize();
+    SceneTree::Delete(tree);
+}
+
+TEST_F(TestSceneCommand, p13d_translating_mirrored_node_preserves_rotation_and_scale_inheritance) {
+    using namespace gobot;
+
+    SceneTree* tree = SceneTree::New<SceneTree>(false);
+    tree->Initialize();
+
+    auto* parent = Object::New<Node3D>();
+    parent->SetName("Parent");
+    tree->GetRoot()->AddChild(parent);
+
+    // 1. Identity parent + mirrored scene instance translated in global mode.
+    {
+        auto* base = Object::New<Node3D>();
+        base->SetName("MirroredAsset");
+        base->SetScale(Vector3(1.0, 2.0, -3.0));
+        auto asset = MakeRef<PackedScene>();
+        ASSERT_TRUE(asset->Pack(base));
+        Object::Delete(base);
+
+        auto* child = Object::PointerCastTo<Node3D>(asset->Instantiate());
+        ASSERT_NE(child, nullptr);
+        child->SetSceneInstance(asset);
+        parent->AddChild(child);
+
+        Affine3 target = child->GetGlobalTransform();
+        target.translation().x() += static_cast<RealType>(2.0);
+        SetNode3DTransformCommand cmd(child->GetInstanceId(), target, true);
+        ASSERT_TRUE(cmd.Do());
+        EXPECT_TRUE(child->HasPropertyOverride(NodePath("."), "position"));
+        EXPECT_TRUE(child->GetPosition().isApprox(Vector3(2.0, 0.0, 0.0), static_cast<RealType>(1.0e-5)));
+        EXPECT_FALSE(child->HasPropertyOverride(NodePath("."), "rotation_degrees"))
+                << child->GetEulerDegree().transpose();
+        EXPECT_FALSE(child->HasPropertyOverride(NodePath("."), "scale"))
+                << child->GetScale().transpose();
+        EXPECT_TRUE(child->GetEulerDegree().isZero(static_cast<RealType>(1.0e-5)));
+        EXPECT_TRUE(child->GetScale().isApprox(Vector3(1.0, 2.0, -3.0), static_cast<RealType>(1.0e-6)));
+
+        ASSERT_TRUE(cmd.Undo());
+        EXPECT_FALSE(child->HasPropertyOverride(NodePath("."), "position"));
+        EXPECT_FALSE(child->HasPropertyOverride(NodePath("."), "rotation_degrees"));
+        EXPECT_FALSE(child->HasPropertyOverride(NodePath("."), "scale"));
+        EXPECT_TRUE(child->GetScale().isApprox(Vector3(1.0, 2.0, -3.0), static_cast<RealType>(1.0e-6)));
+
+        ASSERT_TRUE(cmd.Do());
+        EXPECT_TRUE(child->HasPropertyOverride(NodePath("."), "position"));
+        EXPECT_FALSE(child->HasPropertyOverride(NodePath("."), "rotation_degrees"));
+        EXPECT_FALSE(child->HasPropertyOverride(NodePath("."), "scale"));
+        EXPECT_TRUE(child->GetScale().isApprox(Vector3(1.0, 2.0, -3.0), static_cast<RealType>(1.0e-6)));
+
+        parent->RemoveChild(child);
+        Object::Delete(child);
+    }
+
+    // 2. Rotated parent + rotated mirrored scene instance translated in both global and local modes.
+    parent->SetEulerDegree(Vector3(30.0, 20.0, 10.0));
+    parent->SetPosition(Vector3(10.0, -20.0, 30.0));
+    {
+        auto* base = Object::New<Node3D>();
+        base->SetName("RotatedMirroredAsset");
+        base->SetEulerDegree(Vector3(15.0, -25.0, 40.0));
+        base->SetScale(Vector3(1.0, 2.0, -3.0));
+        auto asset = MakeRef<PackedScene>();
+        ASSERT_TRUE(asset->Pack(base));
+        Object::Delete(base);
+
+        auto* child = Object::PointerCastTo<Node3D>(asset->Instantiate());
+        ASSERT_NE(child, nullptr);
+        child->SetSceneInstance(asset);
+        parent->AddChild(child);
+
+        for (const bool global_mode : {true, false}) {
+            SCOPED_TRACE(global_mode);
+            Affine3 target = global_mode ? child->GetGlobalTransform() : child->GetTransform();
+            target.translation() += Vector3(2.0, -1.0, 3.0);
+            SetNode3DTransformCommand cmd(child->GetInstanceId(), target, global_mode);
+            ASSERT_TRUE(cmd.Do());
+            EXPECT_TRUE(child->HasPropertyOverride(NodePath("."), "position"));
+            EXPECT_FALSE(child->HasPropertyOverride(NodePath("."), "rotation_degrees"))
+                    << child->GetEulerDegree().transpose();
+            EXPECT_FALSE(child->HasPropertyOverride(NodePath("."), "scale"))
+                    << child->GetScale().transpose();
+            EXPECT_TRUE(child->GetEulerDegree().isApprox(Vector3(15.0, -25.0, 40.0), static_cast<RealType>(1.0e-4)));
+            EXPECT_TRUE(child->GetScale().isApprox(Vector3(1.0, 2.0, -3.0), static_cast<RealType>(1.0e-6)));
+            ASSERT_TRUE(cmd.Undo());
+            EXPECT_FALSE(child->HasPropertyOverride(NodePath("."), "position"));
+            EXPECT_TRUE(child->GetScale().isApprox(Vector3(1.0, 2.0, -3.0), static_cast<RealType>(1.0e-6)));
+        }
+
+        parent->RemoveChild(child);
+        Object::Delete(child);
+    }
+
+    // 3. Non-instance mirrored Node3D also keeps exact signed scale and Euler angles across Do and Undo.
+    {
+        auto* plain = Object::New<Node3D>();
+        plain->SetName("PlainMirrored");
+        plain->SetEulerDegree(Vector3(15.0, -25.0, 40.0));
+        plain->SetScale(Vector3(1.0, 2.0, -3.0));
+        parent->AddChild(plain);
+
+        Affine3 target = plain->GetGlobalTransform();
+        target.translation().x() += static_cast<RealType>(2.0);
+        SetNode3DTransformCommand cmd(plain->GetInstanceId(), target, true);
+        ASSERT_TRUE(cmd.Do());
+        EXPECT_TRUE(plain->GetEulerDegree().isApprox(Vector3(15.0, -25.0, 40.0), static_cast<RealType>(1.0e-4)));
+        EXPECT_TRUE(plain->GetScale().isApprox(Vector3(1.0, 2.0, -3.0), static_cast<RealType>(1.0e-6)));
+        ASSERT_TRUE(cmd.Undo());
+        EXPECT_TRUE(plain->GetPosition().isZero(static_cast<RealType>(1.0e-6)));
+        EXPECT_TRUE(plain->GetEulerDegree().isApprox(Vector3(15.0, -25.0, 40.0), static_cast<RealType>(1.0e-4)));
+        EXPECT_TRUE(plain->GetScale().isApprox(Vector3(1.0, 2.0, -3.0), static_cast<RealType>(1.0e-6)));
+
+        parent->RemoveChild(plain);
+        Object::Delete(plain);
+    }
+
+    tree->Finalize();
+    SceneTree::Delete(tree);
+}
+
+TEST_F(TestSceneCommand, p13d_rotating_or_scaling_mirrored_instance_preserves_other_inherited_properties) {
+    using namespace gobot;
+
+    auto* tree = SceneTree::New<SceneTree>(false);
+    tree->Initialize();
+    auto* parent = Object::New<Node3D>();
+    parent->SetPosition(Vector3(10.0, -20.0, 30.0));
+    parent->SetEulerDegree(Vector3(30.0, 20.0, 10.0));
+    tree->GetRoot()->AddChild(parent);
+
+    const Vector3 inherited_scale(1.0, 2.0, -3.0);
+    auto* base = Object::New<Node3D>();
+    base->SetPosition(Vector3(1.0, 2.0, 3.0));
+    base->SetEulerDegree(Vector3(15.0, -25.0, 40.0));
+    base->SetScale(inherited_scale);
+    auto asset = MakeRef<PackedScene>();
+    ASSERT_TRUE(asset->Pack(base));
+    Object::Delete(base);
+
+    auto* child = Object::PointerCastTo<Node3D>(asset->Instantiate());
+    ASSERT_NE(child, nullptr);
+    child->SetSceneInstance(asset);
+    parent->AddChild(child);
+
+    const NodePath instance_root(".");
+    const Vector3 inherited_rotation = child->GetEulerDegree();
+    const Affine3 initial_local = child->GetTransform();
+    const Affine3 initial_global = child->GetGlobalTransform();
+    for (const bool rotation_only : {true, false}) {
+        SCOPED_TRACE(rotation_only ? "rotation only" : "scale only");
+        auto expect_authored_transform = [&](const Affine3& target) {
+            EXPECT_TRUE(child->GetGlobalTransform().matrix().isApprox(target.matrix(), CMP_EPSILON));
+            EXPECT_FALSE(child->HasPropertyOverride(instance_root, "position"));
+            EXPECT_EQ(child->HasPropertyOverride(instance_root, "rotation_degrees"), rotation_only);
+            EXPECT_EQ(child->HasPropertyOverride(instance_root, "scale"), !rotation_only);
+            if (rotation_only) {
+                EXPECT_EQ(child->GetScale(), inherited_scale);
+            } else {
+                EXPECT_EQ(child->GetEulerDegree(), inherited_rotation);
+            }
+        };
+
+        SceneCommandStack stack;
+        Affine3 final_target = initial_global;
+        for (const RealType step : {RealType{1}, RealType{2}}) {
+            Affine3 target_local = initial_local;
+            if (rotation_only) {
+                const Eigen::AngleAxis<RealType> rotation(step * static_cast<RealType>(0.2), Vector3::UnitZ());
+                target_local.linear() = rotation.toRotationMatrix() * initial_local.linear();
+            } else {
+                target_local.linear().col(0) *= RealType{1} + step;
+            }
+            final_target = parent->GetGlobalTransform() * target_local;
+            ASSERT_TRUE(stack.Execute(std::make_unique<SetNode3DTransformCommand>(
+                    child->GetInstanceId(), final_target, true)));
+            expect_authored_transform(final_target);
+        }
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_FALSE(stack.CanUndo());
+        EXPECT_TRUE(child->GetGlobalTransform().matrix().isApprox(initial_global.matrix(), CMP_EPSILON));
+        EXPECT_FALSE(child->HasPropertyOverride(instance_root, "position"));
+        EXPECT_FALSE(child->HasPropertyOverride(instance_root, "rotation_degrees"));
+        EXPECT_FALSE(child->HasPropertyOverride(instance_root, "scale"));
+
+        ASSERT_TRUE(stack.Redo());
+        expect_authored_transform(final_target);
+        ASSERT_TRUE(stack.Undo());
+    }
+
+    tree->Finalize();
+    SceneTree::Delete(tree);
+}
+
+TEST_F(TestSceneCommand, p13d_merged_translation_preserves_sheared_local_transform_through_undo_and_redo) {
+    using namespace gobot;
+
+    root = Object::New<Node3D>();
+    Affine3 initial = Affine3::Identity();
+    initial.translation().x() = static_cast<RealType>(1.0e6);
+    initial.linear()(0, 1) = static_cast<RealType>(0.5);
+    root->SetTransform(initial);
+
+    SceneCommandStack stack;
+    Affine3 target = initial;
+    for (const RealType delta : {RealType{1}, RealType{2}}) {
+        target.translation() += Vector3(delta, RealType{0}, RealType{3});
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNode3DTransformCommand>(
+                root->GetInstanceId(), target, false)));
+        EXPECT_EQ(root->GetTransform().matrix(), target.matrix());
+    }
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_FALSE(stack.CanUndo());
+    EXPECT_EQ(root->GetTransform().matrix(), initial.matrix());
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_EQ(root->GetTransform().matrix(), target.matrix());
 }

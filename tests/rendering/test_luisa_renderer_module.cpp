@@ -202,7 +202,7 @@ TEST(LuisaRendererGpu, ReusesDeformingGeometryAndRetiresOldSceneVersions) {
     auto* node = Object::New<MeshInstance3D>();
     auto mesh = MakeRef<ArrayMesh>();
     auto box = MakeRef<BoxMesh>();
-    mesh->SetSurfaces(*box->GetSurfaceData());
+    mesh->SetSurfaces(box->BuildSurfaceData());
     node->SetMesh(mesh);
     root.AddChild(node);
     Camera3D camera;

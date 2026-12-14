@@ -13,7 +13,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <optional>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 #include "gobot/core/config/project_setting.hpp"
@@ -51,7 +53,9 @@
 #include "gobot/scene/imgui_window.hpp"
 #include "gobot/scene/mesh_instance_3d.hpp"
 #include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/resources/array_mesh.hpp"
 #include "gobot/scene/resources/box_shape_3d.hpp"
+#include "gobot/scene/resources/mesh.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
 #include "gobot/scene/resources/primitive_mesh.hpp"
 #include "gobot/scene/scene_tree.hpp"
@@ -98,6 +102,37 @@ std::string FileStemOrFilename(const std::string& path) {
     return name.empty() ? "[unsaved]" : name;
 }
 
+std::optional<NodePath> CaptureRelativeNodePath(const Node* root, const Node* node) {
+    if (root == nullptr || node == nullptr) {
+        return std::nullopt;
+    }
+    if (node == root) {
+        return NodePath(".");
+    }
+    if (!root->IsAncestorOf(node)) {
+        return std::nullopt;
+    }
+    const NodePath relative = root->GetPathTo(node);
+    if (relative.IsEmpty()) {
+        return std::nullopt;
+    }
+    return relative;
+}
+
+Node* ResolveRelativeNode(Node* root, const std::optional<NodePath>& relative_path) {
+    if (root == nullptr || !relative_path.has_value() || relative_path->IsEmpty()) {
+        return nullptr;
+    }
+    if (*relative_path == NodePath(".")) {
+        return root;
+    }
+    return root->GetNodeOrNull(*relative_path);
+}
+
+Node* MapNodeBetweenTrees(const Node* source_root, const Node* node, Node* target_root) {
+    return ResolveRelativeNode(target_root, CaptureRelativeNodePath(source_root, node));
+}
+
 void SelectEditorPlayBackend(SimulationServer* simulation) {
     if (simulation == nullptr || simulation->GetBackendType() != PhysicsBackendType::Null) {
         return;
@@ -125,7 +160,7 @@ Editor::Editor() {
 
     edited_scene_ = Object::New<EditedScene>();
     AddChild(edited_scene_, true);
-    selected_ = edited_scene_->GetRoot();
+    SetSelected(edited_scene_->GetRoot());
     engine_context_ = new EngineContext(ProjectSettings::GetInstance(),
                                         SimulationServer::GetInstance());
     python::RegisterExternalAppContext(engine_context_);
@@ -236,6 +271,28 @@ bool Editor::IsRuntimeNode(const Node* node) const {
     return runtime_root != nullptr && (node == runtime_root || runtime_root->IsAncestorOf(node));
 }
 
+bool Editor::IsRuntimeObject(const Object* object) const {
+    if (object == nullptr || scene_play_session_ == nullptr || !scene_play_session_->IsRunning()) {
+        return false;
+    }
+
+    if (const auto* node = Object::PointerCastTo<Node>(const_cast<Object*>(object))) {
+        return IsRuntimeNode(node);
+    }
+
+    if (const auto* resource = Object::PointerCastTo<Resource>(const_cast<Object*>(object))) {
+        return scene_play_session_->OwnsRuntimeResource(resource);
+    }
+
+    return false;
+}
+
+void Editor::RegisterRuntimeResource(const Resource* resource) {
+    if (scene_play_session_ != nullptr) {
+        scene_play_session_->RegisterRuntimeResource(resource);
+    }
+}
+
 bool Editor::IsSceneTreeReadOnly() const {
     return IsScenePlaySessionRunning();
 }
@@ -250,23 +307,48 @@ void Editor::BindEngineContextToEditedScene() {
                                   current_scene_path_);
 }
 
-void Editor::SetSelected(Node* selected) {
-    const bool runtime_node = IsRuntimeNode(selected);
-    Node* scene_root = runtime_node ? GetSceneTreeRoot() : GetEditedSceneRoot();
-    if (!runtime_node && selected != nullptr && scene_root != nullptr) {
-        Node* instance_root = nullptr;
-        for (Node* node = selected; node != nullptr && node != scene_root; node = node->GetParent()) {
-            if (node->GetSceneInstance().IsValid()) {
-                instance_root = node;
-            }
-        }
+Node* Editor::GetSelected() const {
+    if (selected_id_.IsNull()) {
+        return nullptr;
+    }
+    auto* selected = Object::PointerCastTo<Node>(ObjectDB::GetInstance(selected_id_));
+    if (selected == nullptr) {
+        return nullptr;
+    }
+    if (IsScenePlaySessionRunning() && !IsRuntimeNode(selected)) {
+        return nullptr;
+    }
+    return selected;
+}
 
-        if (instance_root != nullptr) {
-            selected = instance_root;
-        }
+void Editor::SetSelected(Node* selected) {
+    if (selected != nullptr && IsScenePlaySessionRunning() && !IsRuntimeNode(selected)) {
+        selected = MapNodeBetweenTrees(
+                GetEditedSceneRoot(),
+                selected,
+                scene_play_session_->GetRuntimeRoot());
+    }
+    selected_id_ = selected != nullptr ? selected->GetInstanceId() : ObjectID{};
+}
+
+Node* Editor::ResolveViewportPickSelection(Node* picked,
+                                           Node* current_selected,
+                                           const Node* scene_root) {
+    if (picked == nullptr || scene_root == nullptr) {
+        return picked;
     }
 
-    selected_ = selected;
+    Node* outermost = Node::FindOutermostSceneInstance(picked, scene_root);
+    if (outermost == nullptr) {
+        return picked;
+    }
+
+    if (current_selected != nullptr &&
+        (current_selected == outermost || outermost->IsAncestorOf(current_selected))) {
+        return picked;
+    }
+
+    return outermost;
 }
 
 bool Editor::SyncRuntimeSceneFromSimulation() {
@@ -329,7 +411,7 @@ bool Editor::LoadEditedScene(const std::string& path) {
         return false;
     }
 
-    selected_ = edited_scene_->GetRoot();
+    SetSelected(edited_scene_->GetRoot());
     BindEngineContextToEditedScene();
     return true;
 }
@@ -362,7 +444,7 @@ bool Editor::NewEditedScene() {
         return false;
     }
 
-    selected_ = edited_scene_->GetRoot();
+    SetSelected(edited_scene_->GetRoot());
     SaveCurrentSceneViewState();
     current_scene_path_.clear();
     BindEngineContextToEditedScene();
@@ -395,6 +477,11 @@ void Editor::RequestImportSceneFromPath(const std::string& path) {
 }
 
 bool Editor::AddSceneToEditedScene(const std::string& path) {
+    if (IsScenePlaySessionRunning()) {
+        LOG_WARN("Cannot add scene '{}' while Scene Play is active.", path);
+        return false;
+    }
+
     Node3D* root = GetEditedSceneRoot();
     if (root == nullptr || engine_context_ == nullptr) {
         LOG_ERROR("Cannot add scene '{}': no edited scene.", path);
@@ -422,11 +509,16 @@ bool Editor::AddSceneToEditedScene(const std::string& path) {
     }
 
     auto* added = Object::PointerCastTo<Node3D>(ObjectDB::GetInstance(command_ptr->GetChildId()));
-    selected_ = added;
+    SetSelected(added);
     return true;
 }
 
 bool Editor::AddGroundToEditedScene() {
+    if (IsScenePlaySessionRunning()) {
+        LOG_WARN("Cannot add ground while Scene Play is active.");
+        return false;
+    }
+
     Node3D* root = GetEditedSceneRoot();
     if (root == nullptr) {
         LOG_ERROR("Cannot add ground: edited scene root is null.");
@@ -486,7 +578,7 @@ bool Editor::AddGroundToEditedScene() {
         return false;
     }
 
-    selected_ = visual;
+    SetSelected(visual);
     LOG_INFO("Added ground to scene root '{}'.", root->GetName());
     return true;
 }
@@ -793,7 +885,7 @@ std::string Editor::GetSceneViewTitle() const {
     return title;
 }
 
-void Editor::SelectRuntimePoseControl() {
+bool Editor::SelectRuntimePoseControl() {
     std::vector<Node*> controls;
     const auto visit = [&](auto&& self, Node* node) -> void {
         if (!node) return;
@@ -804,7 +896,9 @@ void Editor::SelectRuntimePoseControl() {
     if (controls.size()==1) {
         SetSelected(controls.front());
         node3d_editor_->SetImGuizmoOperation(ImGuizmo::TRANSLATE);
+        return true;
     }
+    return false;
 }
 
 bool Editor::StartScenePlaySession() {
@@ -812,11 +906,18 @@ bool Editor::StartScenePlaySession() {
         RequestPlayError("Scene Play Session is unavailable.");
         return false;
     }
-    if (!scene_play_session_->Start(GetEditedSceneRoot(), engine_context_)) {
+    Node* edited_root = GetEditedSceneRoot();
+    Node* previous_selected = GetSelected();
+    if (!scene_play_session_->Start(edited_root, engine_context_)) {
         RequestPlayError(scene_play_session_->GetLastError());
         return false;
     }
-    SelectRuntimePoseControl();
+    if (!SelectRuntimePoseControl()) {
+        SetSelected(MapNodeBetweenTrees(
+                edited_root,
+                previous_selected,
+                scene_play_session_->GetRuntimeRoot()));
+    }
     if (auto* input = Input::GetInstanceOrNull()) {
         input->SetControlFocus(true);
     }
@@ -836,11 +937,12 @@ bool Editor::PlayScene() {
         return false;
     }
 
-    SelectEditorPlayBackend(simulation);
-
-    if (!IsScenePlaySessionRunning() && !StartScenePlaySession()) {
-        simulation->SetPaused(true);
-        return false;
+    if (!IsScenePlaySessionRunning()) {
+        SelectEditorPlayBackend(simulation);
+        if (!StartScenePlaySession()) {
+            simulation->SetPaused(true);
+            return false;
+        }
     }
 
     Node* play_root = GetActiveSceneRoot();
@@ -925,10 +1027,13 @@ void Editor::StopScenePlaySession() {
     }
     if (scene_play_session_ != nullptr) {
         Node* runtime_root = scene_play_session_->GetRuntimeRoot();
-        if (selected_ == nullptr ||
+        Node* current_selected = GetSelected();
+        if (current_selected == nullptr ||
             (runtime_root != nullptr &&
-             (selected_ == runtime_root || runtime_root->IsAncestorOf(selected_)))) {
-            selected_ = GetEditedSceneRoot();
+             (current_selected == runtime_root || runtime_root->IsAncestorOf(current_selected)))) {
+            Node* mapped = MapNodeBetweenTrees(runtime_root, current_selected, GetEditedSceneRoot());
+            Node* next_selected = mapped != nullptr ? mapped : GetEditedSceneRoot();
+            selected_id_ = next_selected != nullptr ? next_selected->GetInstanceId() : ObjectID{};
         }
         scene_play_session_->Stop();
     }
@@ -938,11 +1043,31 @@ bool Editor::ResetScenePlaySession() {
     if (scene_play_session_ == nullptr) {
         return false;
     }
-    // Reset replaces the runtime clone; never retain a selected pointer into it.
-    if (IsRuntimeNode(selected_)) SetSelected(GetEditedSceneRoot());
-    const bool running = scene_play_session_->Reset(GetEditedSceneRoot(), engine_context_);
-    if (running) SelectRuntimePoseControl();
-    if (running && SimulationServer::HasInstance()) {
+    Node* edited_root = GetEditedSceneRoot();
+    Node* old_runtime_root = scene_play_session_->GetRuntimeRoot();
+    Node* current_selected = GetSelected();
+    std::optional<NodePath> previous_relative_path =
+            CaptureRelativeNodePath(old_runtime_root, current_selected);
+    if (!previous_relative_path.has_value()) {
+        previous_relative_path = CaptureRelativeNodePath(edited_root, current_selected);
+    }
+
+    // Reset replaces the runtime clone; never retain a selected ID into it.
+    selected_id_ = ObjectID{};
+    const bool running = scene_play_session_->Reset(edited_root, engine_context_);
+    if (!running) {
+        Node* fallback = ResolveRelativeNode(edited_root, previous_relative_path);
+        Node* next_selected = fallback != nullptr ? fallback : edited_root;
+        selected_id_ = next_selected != nullptr ? next_selected->GetInstanceId() : ObjectID{};
+        return false;
+    }
+
+    if (!SelectRuntimePoseControl()) {
+        SetSelected(ResolveRelativeNode(
+                scene_play_session_->GetRuntimeRoot(),
+                previous_relative_path));
+    }
+    if (SimulationServer::HasInstance()) {
         SimulationServer* simulation = SimulationServer::GetInstance();
         if (simulation->HasExternalSession()) {
             simulation->SetSyncSceneOnFixedStep(false);
@@ -950,7 +1075,7 @@ bool Editor::ResetScenePlaySession() {
             simulation->ClearWorld();
             simulation->SetSyncSceneOnFixedStep(false);
             if (!simulation->BuildWorldFromScene(scene_play_session_->GetRuntimeRoot())) {
-                scene_play_session_->Stop();
+                StopScenePlaySession();
                 return false;
             }
         }
@@ -958,7 +1083,7 @@ bool Editor::ResetScenePlaySession() {
             return false;
         }
     }
-    return running;
+    return true;
 }
 
 bool Editor::IsScenePlaySessionRunning() const {
@@ -1054,7 +1179,7 @@ Robot3D* Editor::ResolvePlanningRobot(Node* scene_root) const {
             }
         }
     }
-    for (Node* cur = selected_; cur != nullptr; cur = cur->GetParent()) {
+    for (Node* cur = GetSelected(); cur != nullptr; cur = cur->GetParent()) {
         if (auto* robot = Object::PointerCastTo<Robot3D>(cur)) {
             if (robot == scene_root || scene_root->IsAncestorOf(robot)) {
                 return robot;
@@ -1103,6 +1228,7 @@ void Editor::OnImGuiContent() {
 
 void Editor::DrawMenuBar() {
     if (ImGui::BeginMainMenuBar()) {
+        const bool play_running = IsScenePlaySessionRunning();
         if (ImGui::BeginMenu("File")) {
             if (ImGui::MenuItem("New Scene")) {
                 RequestNewEditedScene();
@@ -1118,7 +1244,7 @@ void Editor::DrawMenuBar() {
             if (ImGui::MenuItem("Load Scene...")) {
                 OpenSceneFileDialog(SceneFileDialogMode::Load);
             }
-            if (ImGui::MenuItem("Add Scene...")) {
+            if (ImGui::MenuItem("Add Scene...", nullptr, false, !play_running)) {
                 OpenSceneFileDialog(SceneFileDialogMode::AddScene);
             }
             if (ImGui::MenuItem("Import Robot...")) {
@@ -1127,8 +1253,8 @@ void Editor::DrawMenuBar() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Edit")) {
-            const bool can_undo = engine_context_ != nullptr && engine_context_->CanUndoSceneCommand();
-            const bool can_redo = engine_context_ != nullptr && engine_context_->CanRedoSceneCommand();
+            const bool can_undo = !play_running && engine_context_ != nullptr && engine_context_->CanUndoSceneCommand();
+            const bool can_redo = !play_running && engine_context_ != nullptr && engine_context_->CanRedoSceneCommand();
             if (ImGui::MenuItem("Undo", "CTRL+Z", false, can_undo)) {
                 UndoSceneCommand();
             }
@@ -1140,7 +1266,7 @@ void Editor::DrawMenuBar() {
             if (ImGui::MenuItem("Copy", "CTRL+C")) {}
             if (ImGui::MenuItem("Paste", "CTRL+V")) {}
             ImGui::Separator();
-            if (ImGui::MenuItem("Add Ground")) {
+            if (ImGui::MenuItem("Add Ground", nullptr, false, !play_running)) {
                 AddGroundToEditedScene();
             }
             ImGui::EndMenu();
@@ -1279,7 +1405,10 @@ Node* Editor::ResolveSelectionAfterCommand(Node* edited_scene_root, ObjectID pre
 }
 
 void Editor::UndoSceneCommand() {
-    const ObjectID previous_selected_id = selected_ != nullptr ? selected_->GetInstanceId() : ObjectID{};
+    if (IsScenePlaySessionRunning()) {
+        return;
+    }
+    const ObjectID previous_selected_id = selected_id_;
     if (engine_context_ == nullptr || !engine_context_->UndoSceneCommand()) {
         return;
     }
@@ -1288,7 +1417,10 @@ void Editor::UndoSceneCommand() {
 }
 
 void Editor::RedoSceneCommand() {
-    const ObjectID previous_selected_id = selected_ != nullptr ? selected_->GetInstanceId() : ObjectID{};
+    if (IsScenePlaySessionRunning()) {
+        return;
+    }
+    const ObjectID previous_selected_id = selected_id_;
     if (engine_context_ == nullptr || !engine_context_->RedoSceneCommand()) {
         return;
     }
@@ -1490,6 +1622,10 @@ void Editor::ContinuePendingSceneSwitch() {
 
 void Editor::OpenSceneFileDialog(SceneFileDialogMode mode) {
     if (file_browser_ == nullptr) {
+        return;
+    }
+    if (mode == SceneFileDialogMode::AddScene && IsScenePlaySessionRunning()) {
+        LOG_WARN("Cannot open Add Scene dialog while Scene Play is active.");
         return;
     }
 

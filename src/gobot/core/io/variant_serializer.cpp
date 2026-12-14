@@ -5,9 +5,11 @@
 
 #include "gobot/core/io/variant_serializer.hpp"
 
+#include <cmath>
 #include <limits>
 #include <type_traits>
 
+#include "gobot/core/math/math_defs.hpp"
 #include "gobot/core/object.hpp"
 #include "gobot/log.hpp"
 #include "gobot/core/io/resource_format_scene.hpp"
@@ -52,12 +54,118 @@ Variant ExtractCheckedInteger(Source value, const Type& type, const Json& json_v
     return static_cast<Target>(value);
 }
 
+Variant ExtractCheckedFloat(double value, const Type& type, const Json& json_value) {
+    if (!std::isfinite(value)) {
+        LOG_ERROR("json_value:{} is non-finite for type: {}", json_value, type.get_name().data());
+        return {};
+    }
+    if (type == Type::get<float>()) {
+        // IEEE-754 binary32 max is 2^128 - 2^104 (~3.4028234663852886e+38);
+        // round-to-nearest-even overflows to +/-inf at 2^128 - 2^103 (~3.4028235677973366e+38).
+        // Accepting values strictly below that threshold preserves legacy JSON values such as
+        // 3.4028235e38 that round to finite FLT_MAX while rejecting overflows such as 1e60.
+        const double overflow_threshold = std::ldexp(1.0, 128) - std::ldexp(1.0, 103);
+        if (value <= -overflow_threshold || value >= overflow_threshold) {
+            LOG_ERROR("json_value:{} is out of range for type: {}", json_value, type.get_name().data());
+            return {};
+        }
+        const double max_float = static_cast<double>(std::numeric_limits<float>::max());
+        float narrowed = 0.0f;
+        if (value > max_float) {
+            narrowed = std::numeric_limits<float>::max();
+        } else if (value < -max_float) {
+            narrowed = -std::numeric_limits<float>::max();
+        } else {
+            narrowed = static_cast<float>(value);
+        }
+        if (!std::isfinite(narrowed)) {
+            LOG_ERROR("json_value:{} is out of range for type: {}", json_value, type.get_name().data());
+            return {};
+        }
+        return narrowed;
+    }
+    if (type == Type::get<double>()) {
+        return value;
+    }
+    LOG_ERROR("json_value:{} and type: {} is unmatched.", json_value, type.get_name().data());
+    return {};
+}
+
 bool IsRefWrapper(const Type& type) {
     if (type.is_wrapper() && type.get_wrapper_holder_type() == WrapperHolderType::Ref) {
         return true;
     }
     const Type raw_type = type.get_raw_type();
     return raw_type.is_wrapper() && raw_type.get_wrapper_holder_type() == WrapperHolderType::Ref;
+}
+
+template <typename Scalar>
+bool IsValidMatrixDataDimensions(const MatrixData<Scalar>& data) {
+    if (data.rows < 0 || data.cols < 0) {
+        return false;
+    }
+    const std::size_t rows = static_cast<std::size_t>(data.rows);
+    const std::size_t cols = static_cast<std::size_t>(data.cols);
+    if (rows == 0 || cols == 0) {
+        return data.storage.empty();
+    }
+    return data.storage.size() % cols == 0 && data.storage.size() / cols == rows;
+}
+
+template <typename Scalar>
+bool MatrixDataEquals(const MatrixData<Scalar>& lhs, const MatrixData<Scalar>& rhs) {
+    return lhs.rows == rhs.rows && lhs.cols == rhs.cols && lhs.storage == rhs.storage;
+}
+
+bool IsMatrixDataType(const Type& type) {
+    return type == Type::get<MatrixData<int>>() ||
+           type == Type::get<MatrixData<float>>() ||
+           type == Type::get<MatrixData<double>>();
+}
+
+bool ValidateMatrixDataInstance(const Type& derived_type, const Instance& obj) {
+    if (derived_type == Type::get<MatrixData<int>>()) {
+        const auto* data = obj.try_convert<MatrixData<int>>();
+        return data != nullptr && IsValidMatrixDataDimensions(*data);
+    }
+    if (derived_type == Type::get<MatrixData<float>>()) {
+        const auto* data = obj.try_convert<MatrixData<float>>();
+        return data != nullptr && IsValidMatrixDataDimensions(*data);
+    }
+    if (derived_type == Type::get<MatrixData<double>>()) {
+        const auto* data = obj.try_convert<MatrixData<double>>();
+        return data != nullptr && IsValidMatrixDataDimensions(*data);
+    }
+    return true;
+}
+
+bool VerifyMatrixDataPropertyReadback(const Type& prop_type,
+                                      const Variant& written,
+                                      const Variant& readback) {
+    if (!readback.is_valid() || written.get_type() != prop_type || readback.get_type() != prop_type) {
+        return false;
+    }
+    if (prop_type == Type::get<MatrixData<int>>()) {
+        return MatrixDataEquals(written.get_value<MatrixData<int>>(),
+                                readback.get_value<MatrixData<int>>());
+    }
+    if (prop_type == Type::get<MatrixData<float>>()) {
+        return MatrixDataEquals(written.get_value<MatrixData<float>>(),
+                                readback.get_value<MatrixData<float>>());
+    }
+    if (prop_type == Type::get<MatrixData<double>>()) {
+        return MatrixDataEquals(written.get_value<MatrixData<double>>(),
+                                readback.get_value<MatrixData<double>>());
+    }
+    if (prop_type == Type::get<std::vector<float>>()) {
+        return written.get_value<std::vector<float>>() ==
+               readback.get_value<std::vector<float>>();
+    }
+    if (prop_type == Type::get<std::vector<double>>()) {
+        return written.get_value<std::vector<double>>() ==
+               readback.get_value<std::vector<double>>();
+    }
+    return true;
 }
 
 } // namespace
@@ -344,13 +452,7 @@ Variant VariantSerializer::ExtractPrimitiveTypes(const Type& type, const Json& j
             LOG_ERROR("json_value:{} and type: {} is unmatched.", json_value, type.get_name().data());
         }
     } else if (json_value.is_number_float()) {
-        if (type == Type::get<float>()) {
-            return json_value.get<float>();
-        } else if (type == Type::get<double>()) {
-            return json_value.get<double>();
-        } else {
-            LOG_ERROR("json_value:{} and type: {} is unmatched.", json_value, type.get_name().data());
-        }
+        return ExtractCheckedFloat(json_value.get<double>(), type, json_value);
     } else if (json_value.is_string()) {
         if (type == Type::get<std::string>()) {
             return json_value.get<std::string>();
@@ -533,7 +635,15 @@ bool VariantSerializer::FromJsonRecursively(Variant& variant,
     if (!json.is_object() || !obj.is_valid()) {
         return false;
     }
-    const auto prop_list = obj.get_derived_type().get_properties();
+    const Type derived_type = obj.get_derived_type();
+    if (IsMatrixDataType(derived_type)) {
+        if (json.size() != 3 || !json.contains("rows") || !json.contains("cols") || !json.contains("storage")) {
+            LOG_ERROR("Invalid MatrixData JSON payload for type '{}': must contain exactly rows, cols, and storage.",
+                      derived_type.get_name().data());
+            return false;
+        }
+    }
+    const auto prop_list = derived_type.get_properties();
 
     for (auto prop : prop_list) {
         if (prop.is_readonly()) {
@@ -549,6 +659,11 @@ bool VariantSerializer::FromJsonRecursively(Variant& variant,
         if (static_cast<bool>(property_info.usage & PropertyUsageFlags::Storage)) {
             const auto prop_name = prop.get_name();
             if (!json.contains(prop_name.data())) {
+                if (prop_name == "matrix_data") {
+                    LOG_ERROR("Missing required 'matrix_data' field for type '{}'.",
+                              derived_type.get_name().data());
+                    return false;
+                }
                 // Added storage properties must retain their defaults when loading older resources.
                 continue;
             }
@@ -564,7 +679,18 @@ bool VariantSerializer::FromJsonRecursively(Variant& variant,
             if (!value.convert(prop_type) || !prop.set_value(obj, value)) {
                 return false;
             }
+            if (prop_name == "matrix_data" &&
+                !VerifyMatrixDataPropertyReadback(prop_type, value, prop.get_value(obj))) {
+                LOG_ERROR("Rejected invalid 'matrix_data' payload for type '{}'.",
+                          derived_type.get_name().data());
+                return false;
+            }
         }
+    }
+    if (IsMatrixDataType(derived_type) && !ValidateMatrixDataInstance(derived_type, obj)) {
+        LOG_ERROR("Invalid MatrixData dimensions or storage size for type '{}'.",
+                  derived_type.get_name().data());
+        return false;
     }
     return true;
 }

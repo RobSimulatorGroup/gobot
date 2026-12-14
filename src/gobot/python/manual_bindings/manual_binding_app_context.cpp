@@ -96,8 +96,12 @@ void RegisterManualAppContextBindings(py::module_& module) {
             .def_property_readonly("scene_path", &EngineContext::GetScenePath)
             .def_property_readonly("scene_epoch", &EngineContext::GetSceneEpoch)
             .def_property_readonly("scene_dirty", &EngineContext::IsSceneDirty)
-            .def_property_readonly("can_undo", &EngineContext::CanUndoSceneCommand)
-            .def_property_readonly("can_redo", &EngineContext::CanRedoSceneCommand)
+            .def_property_readonly("can_undo", [](const EngineContext& context) {
+                return !IsSceneScriptRuntimeMutation() && context.CanUndoSceneCommand();
+            })
+            .def_property_readonly("can_redo", [](const EngineContext& context) {
+                return !IsSceneScriptRuntimeMutation() && context.CanRedoSceneCommand();
+            })
             .def_property_readonly("undo_name", &EngineContext::GetUndoSceneCommandName)
             .def_property_readonly("redo_name", &EngineContext::GetRedoSceneCommandName)
             .def_property_readonly("root", [](EngineContext& context) -> py::object {
@@ -115,7 +119,15 @@ void RegisterManualAppContextBindings(py::module_& module) {
             }, py::return_value_policy::reference)
             .def_property("backend_type",
                           &EngineContext::GetBackendType,
-                          &EngineContext::SetBackendType)
+                          [](EngineContext& context, PhysicsBackendType backend_type) {
+                              if (IsSceneScriptRuntimeMutation() || context.IsScenePlayActive()) {
+                                  throw std::runtime_error(
+                                          "cannot change physics backend while a scene play session is active");
+                              }
+                              if (!context.SetBackendType(backend_type)) {
+                                  throw std::runtime_error(context.GetLastError());
+                              }
+                          })
             .def_property_readonly("has_scene", &EngineContext::HasScene)
             .def_property_readonly("has_world", &EngineContext::HasWorld)
             .def_property_readonly("simulation_time", &EngineContext::GetSimulationTime)
@@ -138,11 +150,17 @@ void RegisterManualAppContextBindings(py::module_& module) {
                 return Vector3ToPython(context.GetGravity());
             })
             .def("set_project_path", [](EngineContext& context, const std::string& project_path) {
+                if (IsSceneScriptRuntimeMutation() || context.IsScenePlayActive()) {
+                    throw std::runtime_error("cannot change project path while a scene play session is active");
+                }
                 if (!context.SetProjectPath(project_path)) {
                     throw std::runtime_error(context.GetLastError());
                 }
             }, py::arg("project_path"))
             .def("load_scene", [](EngineContext& context, const std::string& scene_path) {
+                if (IsSceneScriptRuntimeMutation() || context.IsScenePlayActive()) {
+                    throw std::runtime_error("cannot load scene while a scene play session is active");
+                }
                 if (!context.LoadScene(scene_path)) {
                     throw std::runtime_error(context.GetLastError());
                 }
@@ -151,27 +169,43 @@ void RegisterManualAppContextBindings(py::module_& module) {
                                            &context,
                                            context.GetSceneEpoch());
             }, py::arg("scene_path"))
-            .def("clear_scene", &EngineContext::ClearScene)
+            .def("clear_scene", [](EngineContext& context) {
+                if (IsSceneScriptRuntimeMutation() || context.IsScenePlayActive()) {
+                    throw std::runtime_error("cannot clear scene while a scene play session is active");
+                }
+                context.ClearScene();
+            })
             .def("notify_scene_changed", &EngineContext::NotifySceneChanged)
-            .def("mark_scene_clean", &EngineContext::MarkSceneClean)
+            .def("mark_scene_clean", [](EngineContext& context) {
+                if (IsSceneScriptRuntimeMutation() || context.IsScenePlayActive()) {
+                    throw std::runtime_error("cannot mark scene clean while a scene play session is active");
+                }
+                context.MarkSceneClean();
+            })
             .def("undo", [](EngineContext& context) {
+                if (IsSceneScriptRuntimeMutation()) {
+                    return false;
+                }
                 return context.UndoSceneCommand();
             })
             .def("redo", [](EngineContext& context) {
+                if (IsSceneScriptRuntimeMutation()) {
+                    return false;
+                }
                 return context.RedoSceneCommand();
             })
             .def("begin_transaction", [](EngineContext& context, const std::string& name) {
-                if (!context.BeginSceneTransaction(name)) {
+                if (IsSceneScriptRuntimeMutation() || !context.BeginSceneTransaction(name)) {
                     throw std::runtime_error("failed to begin Gobot scene transaction '" + name + "'");
                 }
             }, py::arg("name") = "Scene Transaction")
             .def("commit_transaction", [](EngineContext& context) {
-                if (!context.CommitSceneTransaction()) {
+                if (IsSceneScriptRuntimeMutation() || !context.CommitSceneTransaction()) {
                     throw std::runtime_error("failed to commit Gobot scene transaction");
                 }
             })
             .def("cancel_transaction", [](EngineContext& context) {
-                if (!context.CancelSceneTransaction()) {
+                if (IsSceneScriptRuntimeMutation() || !context.CancelSceneTransaction()) {
                     throw std::runtime_error("failed to cancel Gobot scene transaction");
                 }
             })
@@ -179,7 +213,12 @@ void RegisterManualAppContextBindings(py::module_& module) {
                 return PySceneTransaction(name, &context);
             }, py::arg("name") = "Scene Transaction")
             .def("build_world", [](EngineContext& context, PhysicsBackendType backend_type) {
-                context.SetBackendType(backend_type);
+                if (IsSceneScriptRuntimeMutation() || context.IsScenePlayActive()) {
+                    throw std::runtime_error("cannot build physics world while a scene play session is active");
+                }
+                if (!context.SetBackendType(backend_type)) {
+                    throw std::runtime_error(context.GetLastError());
+                }
                 if (!context.BuildWorld()) {
                     throw std::runtime_error(context.GetLastError());
                 }
@@ -238,11 +277,19 @@ void RegisterManualAppContextBindings(py::module_& module) {
                 return SceneArtifactToPython(*artifact);
             })
             .def("rebuild_world", [](EngineContext& context, bool preserve_state) {
+                if (IsSceneScriptRuntimeMutation() || context.IsScenePlayActive()) {
+                    throw std::runtime_error("cannot rebuild physics world while a scene play session is active");
+                }
                 if (!context.RebuildWorld(preserve_state)) {
                     throw std::runtime_error(context.GetLastError());
                 }
             }, py::arg("preserve_state") = true)
-            .def("clear_world", &EngineContext::ClearWorld)
+            .def("clear_world", [](EngineContext& context) {
+                if (IsSceneScriptRuntimeMutation() || context.IsScenePlayActive()) {
+                    throw std::runtime_error("cannot clear physics world while a scene play session is active");
+                }
+                context.ClearWorld();
+            })
             .def("reset_simulation", [](EngineContext& context) {
                 if (!context.ResetSimulation()) {
                     throw std::runtime_error(context.GetLastError());

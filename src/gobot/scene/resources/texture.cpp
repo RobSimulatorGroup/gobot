@@ -108,7 +108,7 @@ GOBOT_REGISTRATION {
             .constructor()(CtorAsRawPtr);
     Type::register_wrapper_converter_for_base_classes<Ref<Texture>, Ref<Resource>>();
 
-    Class_<Texture2D>("Texture2D")
+    Class_<Texture2D>("Texture2D")(RuntimeOwnedPropertySetters())
             .constructor()(CtorAsRawPtr)
             .property("image", &Texture2D::GetImage, &Texture2D::SetImage)
             .property("min_filter", &Texture2D::GetMinFilter, &Texture2D::SetMinFilter)

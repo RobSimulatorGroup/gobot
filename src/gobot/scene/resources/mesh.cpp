@@ -10,6 +10,7 @@
 #include "gobot/core/registration.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 namespace gobot {
@@ -29,9 +30,8 @@ Vector3 DefaultTangentForNormal(const Vector3& normal) {
     return SafeNormal(helper.cross(normal), Vector3::UnitX());
 }
 
-} // namespace
-
-void CompleteMeshSurface(MeshSurfaceData& surface) {
+template <typename SurfaceType>
+void CompleteMeshSurfaceImpl(SurfaceType& surface) {
     const std::size_t vertex_count = surface.vertices.size();
     if (vertex_count == 0) {
         surface.indices.clear();
@@ -123,28 +123,106 @@ void CompleteMeshSurface(MeshSurfaceData& surface) {
     }
 }
 
-Mesh::Mesh()
-    : surface_data_(std::make_shared<const MeshSurfaceList>()) {
-
+std::shared_ptr<const MeshGeometry> MakeEmptyGeometry(ObjectID cache_id) {
+    auto geometry = std::make_shared<MeshGeometry>();
+    geometry->cache_id = cache_id;
+    geometry->geometry_revision = 1;
+    geometry->topology_revision = 1;
+    return geometry;
 }
 
-std::shared_ptr<const MeshSurfaceList> Mesh::GetSurfaceData() const {
-    return surface_data_;
+} // namespace
+
+void CompleteMeshSurface(MeshSurfaceGeometry& surface) {
+    CompleteMeshSurfaceImpl(surface);
+}
+
+void CompleteMeshSurface(MeshSurfaceData& surface) {
+    CompleteMeshSurfaceImpl(surface);
+}
+
+std::shared_ptr<const Mesh::GeometryCacheToken> Mesh::AllocateGeometryCacheToken() {
+    static std::atomic<std::uint64_t> next_id{1};
+    // High bit (OBJECTDB_REFERENCE_BIT) stays clear so geometry cache tokens never
+    // collide with RefCounted ObjectDB instance IDs.
+    return std::make_shared<GeometryCacheToken>(
+            GeometryCacheToken{ObjectID(next_id.fetch_add(1, std::memory_order_relaxed))});
+}
+
+Mesh::Mesh()
+    : geometry_cache_token_(AllocateGeometryCacheToken()) {
+    geometry_ = MakeEmptyGeometry(geometry_cache_token_->id);
+}
+
+std::shared_ptr<const MeshGeometry> Mesh::GetGeometry() const {
+    return geometry_;
+}
+
+Ref<Material> Mesh::GetSurfaceMaterial(std::size_t surface_index) const {
+    return surface_index < surface_materials_.size() ? surface_materials_[surface_index] : Ref<Material>{};
+}
+
+MeshSurfaceList Mesh::BuildSurfaceData() const {
+    MeshSurfaceList result;
+    if (!geometry_) {
+        return result;
+    }
+    const auto& surfaces = geometry_->surfaces;
+    result.reserve(surfaces.size());
+    for (std::size_t i = 0; i < surfaces.size(); ++i) {
+        MeshSurfaceData surface;
+        surface.vertices = surfaces[i].vertices;
+        surface.indices = surfaces[i].indices;
+        surface.normals = surfaces[i].normals;
+        surface.tangents = surfaces[i].tangents;
+        surface.uv0 = surfaces[i].uv0;
+        surface.colors = surfaces[i].colors;
+        surface.bounds = surfaces[i].bounds;
+        if (i < surface_materials_.size()) {
+            surface.material = surface_materials_[i];
+        }
+        result.push_back(std::move(surface));
+    }
+    return result;
 }
 
 std::size_t Mesh::GetSurfaceCount() const {
-    return surface_data_ ? surface_data_->size() : 0;
+    return geometry_ ? geometry_->surfaces.size() : 0;
 }
 
-void Mesh::ReplaceSurfaceData(MeshSurfaceList surfaces) {
-    for (MeshSurfaceData& surface : surfaces) {
+void Mesh::PublishExternalSurfaces(const MeshSurfaceList& surfaces) {
+    // Defensive copy at the public publish boundary so no external raw pointer
+    // (vertices.data(), MeshSurfaceData*, etc.) can ever alias published geometry.
+    std::vector<MeshSurfaceGeometry> geometries;
+    std::vector<Ref<Material>> materials;
+    geometries.reserve(surfaces.size());
+    materials.reserve(surfaces.size());
+    for (const MeshSurfaceData& input : surfaces) {
+        MeshSurfaceGeometry surface;
+        surface.vertices = input.vertices;
+        surface.indices = input.indices;
+        surface.normals = input.normals;
+        surface.tangents = input.tangents;
+        surface.uv0 = input.uv0;
+        surface.colors = input.colors;
+        geometries.push_back(std::move(surface));
+        materials.push_back(input.material);
+    }
+    PublishOwnedGeometry(std::move(geometries), std::move(materials));
+}
+
+void Mesh::PublishOwnedGeometry(std::vector<MeshSurfaceGeometry> surfaces,
+                                std::vector<Ref<Material>> surface_materials) {
+    for (MeshSurfaceGeometry& surface : surfaces) {
         CompleteMeshSurface(surface);
     }
-    bool topology_changed = !surface_data_ || surface_data_->size() != surfaces.size();
+    surface_materials.resize(surfaces.size());
+
+    bool topology_changed = !geometry_ || geometry_->surfaces.size() != surfaces.size();
     bool geometry_changed = topology_changed;
     if (!topology_changed) {
         for (std::size_t i = 0; i < surfaces.size(); ++i) {
-            const auto& before = (*surface_data_)[i];
+            const auto& before = geometry_->surfaces[i];
             const auto& after = surfaces[i];
             topology_changed |= before.indices != after.indices || before.vertices.size() != after.vertices.size();
             geometry_changed |= topology_changed || before.vertices != after.vertices ||
@@ -152,15 +230,49 @@ void Mesh::ReplaceSurfaceData(MeshSurfaceList surfaces) {
                                 before.uv0 != after.uv0 || before.colors != after.colors;
         }
     }
-    if (topology_changed) {
-        ++topology_revision_;
-    }
-    if (geometry_changed) {
-        ++geometry_revision_;
-    }
-    surface_data_ = std::make_shared<const MeshSurfaceList>(std::move(surfaces));
-    MarkChanged();
 
+    if (geometry_changed) {
+        const std::uint64_t next_topology_revision =
+                (geometry_ ? geometry_->topology_revision : 1) + (topology_changed ? 1 : 0);
+        const std::uint64_t next_geometry_revision =
+                (geometry_ ? geometry_->geometry_revision : 1) + 1;
+        if (!geometry_cache_token_ || geometry_cache_token_.use_count() > 1) {
+            geometry_cache_token_ = AllocateGeometryCacheToken();
+        }
+        auto published = std::make_shared<MeshGeometry>();
+        published->cache_id = geometry_cache_token_->id;
+        published->geometry_revision = next_geometry_revision;
+        published->topology_revision = next_topology_revision;
+        published->surfaces = std::move(surfaces);
+        geometry_ = std::move(published);
+    }
+
+    surface_materials_ = std::move(surface_materials);
+    MarkChanged();
+}
+
+void Mesh::ReplaceSurfaceMaterials(const Ref<Material>& material) {
+    surface_materials_.assign(GetSurfaceCount(), material);
+    MarkChanged();
+}
+
+void Mesh::ReplaceSurfaceMaterials(std::vector<Ref<Material>> surface_materials) {
+    surface_materials.resize(GetSurfaceCount());
+    surface_materials_ = std::move(surface_materials);
+    MarkChanged();
+}
+
+void Mesh::InheritGeometryFrom(const Mesh& source, std::vector<Ref<Material>> surface_materials) {
+    if (source.geometry_ && source.geometry_cache_token_) {
+        geometry_ = source.geometry_;
+        geometry_cache_token_ = source.geometry_cache_token_;
+    } else {
+        geometry_cache_token_ = AllocateGeometryCacheToken();
+        geometry_ = MakeEmptyGeometry(geometry_cache_token_->id);
+    }
+    surface_materials.resize(geometry_->surfaces.size());
+    surface_materials_ = std::move(surface_materials);
+    MarkChanged();
 }
 
 }

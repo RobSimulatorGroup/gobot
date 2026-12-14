@@ -213,12 +213,12 @@ void AppendTriangleMeshLines(std::vector<float>& vertices,
     if (!mesh.IsValid()) {
         return;
     }
-    const std::shared_ptr<const MeshSurfaceList> surfaces = mesh->GetSurfaceData();
-    if (!surfaces) {
+    const std::shared_ptr<const MeshGeometry> geometry = mesh->GetGeometry();
+    if (!geometry) {
         return;
     }
 
-    for (const MeshSurfaceData& surface : *surfaces) {
+    for (const MeshSurfaceGeometry& surface : geometry->surfaces) {
         const auto append_triangle = [&](std::size_t ia, std::size_t ib, std::size_t ic) {
             if (ia >= surface.vertices.size() ||
                 ib >= surface.vertices.size() ||

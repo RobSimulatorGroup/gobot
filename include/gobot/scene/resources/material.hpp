@@ -126,6 +126,8 @@ public:
 
     bool IsDoubleSided() const;
 
+    [[nodiscard]] bool ShouldCloneForRuntimeScene() const override { return true; }
+
 private:
     Color albedo_{0.8f, 0.8f, 0.8f, 1.0f};
     RealType metallic_ = 0.0f;

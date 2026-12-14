@@ -25,7 +25,11 @@ public:
     const Ref<Material>& GetMaterial() const;
 
 protected:
-    void SetGeneratedSurface(MeshSurfaceData surface) const;
+    [[nodiscard]] Ref<Resource> IsolateForRuntimeSceneWithVisited(
+            ResourceCloneMap& visited,
+            std::unordered_set<ObjectID>* out_created_ids) const override;
+
+    void SetGeneratedSurface(MeshSurfaceGeometry surface) const;
 
 private:
     Ref<Material> material_{nullptr};

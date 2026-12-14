@@ -372,6 +372,7 @@ class SceneTransaction:
 
 
 class NodeScript:
+    play_backend: PhysicsBackendType | None
     node: Node | None
     root: Node | None
     context: AppContext | None

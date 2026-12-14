@@ -299,14 +299,14 @@ PhysicsShapeSnapshot CaptureShapeSnapshot(const CollisionShape3D* collision_shap
         snapshot.convex = convex.IsValid();
         const Ref<Mesh>& mesh = snapshot.convex ? convex->GetMesh() :
                 dynamic_pointer_cast<TriangleMeshShape3D>(shape)->GetMesh();
-        const std::shared_ptr<const MeshSurfaceList> surfaces =
-                mesh.IsValid() ? mesh->GetSurfaceData() : nullptr;
-        if (!surfaces) {
+        const std::shared_ptr<const MeshGeometry> geometry =
+                mesh.IsValid() ? mesh->GetGeometry() : nullptr;
+        if (!geometry) {
             return snapshot;
         }
 
         snapshot.type = PhysicsShapeType::Mesh;
-        for (const MeshSurfaceData& surface : *surfaces) {
+        for (const MeshSurfaceGeometry& surface : geometry->surfaces) {
             if (surface.vertices.empty()) continue;
             if (snapshot.vertices.size() + surface.vertices.size() >
                 std::numeric_limits<std::uint32_t>::max()) {

@@ -7,9 +7,9 @@ import numpy as np
 
 
 class Script(gobot.NodeScript):
+    play_backend = gobot.PhysicsBackendType.Null
+
     def _ready(self):
-        self.previous_backend = self.context.backend_type
-        self.context.backend_type = gobot.PhysicsBackendType.Null
         project = Path(self.context.project_path)
         with np.load(project / "generated/replay.npz") as replay:
             names = replay["links"].tolist()
@@ -48,6 +48,3 @@ class Script(gobot.NodeScript):
                 pose = self.seed[frame, i]
                 ghost.set_global_transform(pose[:3], (pose[6], *pose[3:6]))
         self.elapsed += delta
-
-    def _exit_tree(self):
-        self.context.backend_type = self.previous_backend

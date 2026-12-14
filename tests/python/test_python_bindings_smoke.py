@@ -1223,6 +1223,159 @@ def main():
             assert_close_tuple(jtip.position, (0.0, 3.0, 0.0), tolerance=1e-5)
             context.clear_scene()
 
+        # P1.3: Non-finite override writes (NaN / inf) on scene instances must be rejected before save/reload.
+        cam_asset = gobot.create_node("Camera3D", "CamAsset")
+        cam_asset.set("fov_y", 75.0)
+        gobot.save_scene(cam_asset, "res://p13_cam_asset.jscn")
+        cam_world_path = os.path.join(override_project, "p13_cam_world.jscn")
+        with open(cam_world_path, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "__VERSION__": 4,
+                    "__META_TYPE__": "SCENE",
+                    "__TYPE__": "PackedScene",
+                    "__EXT_RESOURCES__": [
+                        {
+                            "__ID__": "1_cam",
+                            "__TYPE__": "PackedScene",
+                            "__PATH__": "res://p13_cam_asset.jscn",
+                        }
+                    ],
+                    "__SUB_RESOURCES__": [],
+                    "__NODES__": [
+                        {"name": "World", "type": "Node3D", "parent": -1, "properties": {}},
+                        {
+                            "name": "CamInst",
+                            "type": "Camera3D",
+                            "parent": 0,
+                            "instance": "ExtResource(1_cam)",
+                            "overrides": {},
+                        },
+                    ],
+                },
+                handle,
+            )
+        context.load_scene("res://p13_cam_world.jscn")
+        context.mark_scene_clean()
+        cam_inst = context.root.find("CamInst")
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            threw_nan = False
+            try:
+                cam_inst.set("fov_y", bad_val)
+            except RuntimeError:
+                threw_nan = True
+            assert threw_nan, f"expected RuntimeError for non-finite fov_y={bad_val}"
+            assert abs(cam_inst.get("fov_y") - 75.0) < 1e-6
+        assert context.scene_dirty is False
+        gobot.save_scene(context.root, "res://p13_cam_world_saved.jscn")
+        saved_cam_doc = json.loads(Path(override_project, "p13_cam_world_saved.jscn").read_text(encoding="utf-8"))
+        assert "overrides" not in saved_cam_doc["__NODES__"][1]
+        context.clear_scene()
+
+        # P1.3: Singular parent scale must reject set_global_transform without leaving NaN on child pose.
+        base_asset_path = os.path.join(override_project, "p13_singular_base.jscn")
+        singular_world_path = os.path.join(override_project, "p13_singular_world.jscn")
+        with open(base_asset_path, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "__VERSION__": 4,
+                    "__META_TYPE__": "SCENE",
+                    "__TYPE__": "PackedScene",
+                    "__EXT_RESOURCES__": [],
+                    "__SUB_RESOURCES__": [],
+                    "__NODES__": [{"name": "Base", "type": "Node3D", "parent": -1, "properties": {}}],
+                },
+                handle,
+            )
+        with open(singular_world_path, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "__VERSION__": 4,
+                    "__META_TYPE__": "SCENE",
+                    "__TYPE__": "PackedScene",
+                    "__EXT_RESOURCES__": [
+                        {"__ID__": "base", "__PATH__": "res://p13_singular_base.jscn", "__TYPE__": "PackedScene"}
+                    ],
+                    "__SUB_RESOURCES__": [],
+                    "__NODES__": [
+                        {"name": "World", "type": "Node3D", "parent": -1, "properties": {}},
+                        {"name": "Instance", "type": "Node3D", "parent": 0, "instance": "ExtResource(base)"},
+                    ],
+                },
+                handle,
+            )
+        context.load_scene("res://p13_singular_world.jscn")
+        context.root.scale = (0.0, 1.0, 1.0)
+        singular_child = context.root.child(0)
+        singular_child.position = (1.0, 2.0, 3.0)
+        threw_singular = False
+        try:
+            singular_child.set_global_transform((4.0, 5.0, 6.0), (1.0, 0.0, 0.0, 0.0))
+        except RuntimeError:
+            threw_singular = True
+        assert threw_singular, "expected RuntimeError for set_global_transform under singular parent"
+        assert_close_tuple(singular_child.position, (1.0, 2.0, 3.0), tolerance=1e-6)
+        assert_close_tuple(singular_child.scale, (1.0, 1.0, 1.0), tolerance=1e-6)
+        gobot.save_scene(context.root, "res://p13_singular_saved.jscn")
+        saved_singular = json.loads(Path(override_project, "p13_singular_saved.jscn").read_text(encoding="utf-8"))
+        assert_close_tuple(
+            saved_singular["__NODES__"][1]["overrides"]["."]["position"]["matrix_data"]["storage"],
+            (1.0, 2.0, 3.0),
+            tolerance=1e-6,
+        )
+        context.clear_scene()
+
+        # P1.3: Rotated singular ancestor hierarchy (det != 0 due to fp rounding) must also reject
+        # set_global_transform without mutating pose, undo stack, or persisted .jscn overrides.
+        rotated_singular_world_path = os.path.join(override_project, "p13_rotated_singular_world.jscn")
+        with open(rotated_singular_world_path, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "__VERSION__": 4,
+                    "__META_TYPE__": "SCENE",
+                    "__TYPE__": "PackedScene",
+                    "__EXT_RESOURCES__": [
+                        {"__ID__": "base", "__PATH__": "res://p13_singular_base.jscn", "__TYPE__": "PackedScene"}
+                    ],
+                    "__SUB_RESOURCES__": [],
+                    "__NODES__": [
+                        {"name": "World", "type": "Node3D", "parent": -1, "properties": {}},
+                        {"name": "Tilt", "type": "Node3D", "parent": 0, "properties": {}},
+                        {"name": "Instance", "type": "Node3D", "parent": 1, "instance": "ExtResource(base)"},
+                    ],
+                },
+                handle,
+            )
+        context.load_scene("res://p13_rotated_singular_world.jscn")
+        context.root.rotation_degrees = (30.0, 20.0, 10.0)
+        context.root.scale = (0.0, 1.0, 1.0)
+        tilt_parent = context.root.child(0)
+        tilt_parent.rotation_degrees = (18.0, 33.0, 60.0)
+        rotated_instance = tilt_parent.child(0)
+        rotated_instance.position = (1.0, 2.0, 3.0)
+        threw_rotated_singular = False
+        try:
+            rotated_instance.set_global_transform((4.0, 5.0, 6.0), (1.0, 0.0, 0.0, 0.0))
+        except RuntimeError:
+            threw_rotated_singular = True
+        assert threw_rotated_singular, "expected RuntimeError under rotated singular ancestor"
+        assert_close_tuple(rotated_instance.position, (1.0, 2.0, 3.0), tolerance=1e-6)
+        assert_close_tuple(rotated_instance.rotation_degrees, (0.0, 0.0, 0.0), tolerance=1e-6)
+        assert_close_tuple(rotated_instance.scale, (1.0, 1.0, 1.0), tolerance=1e-6)
+        gobot.save_scene(context.root, "res://p13_rotated_singular_saved.jscn")
+        saved_rotated_singular = json.loads(
+            Path(override_project, "p13_rotated_singular_saved.jscn").read_text(encoding="utf-8")
+        )
+        assert saved_rotated_singular["__NODES__"][2]["overrides"]["."].keys() == {"position"}
+        assert_close_tuple(
+            saved_rotated_singular["__NODES__"][2]["overrides"]["."]["position"]["matrix_data"]["storage"],
+            (1.0, 2.0, 3.0),
+            tolerance=1e-6,
+        )
+        assert context.undo() is True
+        assert_close_tuple(rotated_instance.position, (0.0, 0.0, 0.0), tolerance=1e-6)
+        context.clear_scene()
+
     # Multi-AppContext isolation: cross-context attachment, transaction dispatch,
     # NodeSetName scoping, and NodeIsValid liveness/epoch checking.
     ctx_a = gobot.app.create_context()

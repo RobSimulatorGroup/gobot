@@ -20,6 +20,8 @@ public:
 
     const Ref<Mesh>& GetMesh() const;
 
+    [[nodiscard]] bool ShouldCloneForRuntimeScene() const override { return true; }
+
 private:
     Ref<Mesh> mesh_{nullptr};
 };

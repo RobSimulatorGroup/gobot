@@ -6,6 +6,7 @@
 
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/io/resource_loader.hpp"
+#include "gobot/log.hpp"
 #include "gobot/main/runtime_scene_owner.hpp"
 #include "gobot/physics/physics_scene_compiler.hpp"
 #include "gobot/physics/ipc_scene_compiler.hpp"
@@ -22,6 +23,7 @@ EngineContext::EngineContext(ProjectSettings* project_settings,
 }
 
 EngineContext::~EngineContext() {
+    scene_play_lock_count_ = 0;
     if (scene_binding_callback_) scene_binding_callback_(nullptr, scene_epoch_);
     ClearDebugArrows();
     ClearWorld();
@@ -29,6 +31,11 @@ EngineContext::~EngineContext() {
 }
 
 bool EngineContext::SetProjectPath(const std::string& project_path) {
+    if (IsScenePlayActive()) {
+        SetLastError("Cannot change project path while a scene play session is active.");
+        LOG_WARN("{}", last_error_);
+        return false;
+    }
     if (project_settings_ == nullptr) {
         SetLastError("ProjectSettings service is not available.");
         return false;
@@ -49,6 +56,10 @@ const std::string& EngineContext::GetProjectPath() const {
 }
 
 bool EngineContext::LoadScene(const std::string& scene_path) {
+    if (IsScenePlayActive()) {
+        SetLastError("Cannot load scene while a scene play session is active.");
+        return false;
+    }
     ProjectSettings::Scope project_scope(project_settings_);
     if (load_scene_callback_) {
         if (!load_scene_callback_(scene_path)) {
@@ -79,6 +90,11 @@ bool EngineContext::LoadScene(const std::string& scene_path) {
 }
 
 void EngineContext::SetSceneRoot(Node* scene_root, bool take_ownership, const std::string& scene_path) {
+    if (IsScenePlayActive()) {
+        SetLastError("Cannot replace scene root while a scene play session is active.");
+        LOG_WARN("{}", last_error_);
+        return;
+    }
     if (scene_root_ == scene_root) {
         owns_scene_root_ = take_ownership;
         if (owns_scene_root_) {
@@ -142,6 +158,11 @@ bool EngineContext::HasScene() const {
 }
 
 void EngineContext::ClearScene() {
+    if (IsScenePlayActive()) {
+        SetLastError("Cannot clear scene while a scene play session is active.");
+        LOG_WARN("{}", last_error_);
+        return;
+    }
     ClearWorld();
     ClearDebugArrows();
     ClearOwnedScene();
@@ -158,13 +179,27 @@ PhysicsBackendType EngineContext::GetBackendType() const {
     return simulation_server_ == nullptr ? PhysicsBackendType::Null : simulation_server_->GetBackendType();
 }
 
-void EngineContext::SetBackendType(PhysicsBackendType backend_type) {
-    if (simulation_server_ != nullptr) {
-        simulation_server_->SetBackendType(backend_type);
+bool EngineContext::SetBackendType(PhysicsBackendType backend_type) {
+    if (IsScenePlayActive()) {
+        SetLastError("Cannot change physics backend while a scene play session is active.");
+        LOG_WARN("{}", last_error_);
+        return false;
     }
+    if (simulation_server_ == nullptr) {
+        SetLastError("SimulationServer service is not available.");
+        return false;
+    }
+    simulation_server_->SetBackendType(backend_type);
+    last_error_.clear();
+    return true;
 }
 
 bool EngineContext::BuildWorld() {
+    if (IsScenePlayActive()) {
+        SetLastError("Cannot build physics world while a scene play session is active.");
+        LOG_WARN("{}", last_error_);
+        return false;
+    }
     if (simulation_server_ == nullptr) {
         SetLastError("SimulationServer service is not available.");
         return false;
@@ -184,6 +219,11 @@ bool EngineContext::BuildWorld() {
 }
 
 bool EngineContext::RebuildWorld(bool preserve_state) {
+    if (IsScenePlayActive()) {
+        SetLastError("Cannot rebuild physics world while a scene play session is active.");
+        LOG_WARN("{}", last_error_);
+        return false;
+    }
     if (simulation_server_ == nullptr) {
         SetLastError("SimulationServer service is not available.");
         return false;
@@ -298,6 +338,11 @@ bool EngineContext::CompileSnapshotArtifacts(const Node* scene_root,
 }
 
 void EngineContext::ClearWorld() {
+    if (IsScenePlayActive()) {
+        SetLastError("Cannot clear physics world while a scene play session is active.");
+        LOG_WARN("{}", last_error_);
+        return;
+    }
     ClearDebugArrows();
     if (simulation_server_ != nullptr) {
         simulation_server_->ClearWorld();
@@ -313,6 +358,13 @@ bool EngineContext::ResetSimulation() {
         SetLastError("SimulationServer service is not available.");
         return false;
     }
+    if (IsScenePlayActive() &&
+        scene_root_ != nullptr &&
+        simulation_server_->GetSceneRoot() == scene_root_) {
+        SetLastError("Cannot reset a physics world bound to the edited scene while a scene play session is active.");
+        LOG_WARN("{}", last_error_);
+        return false;
+    }
 
     if (!simulation_server_->Reset()) {
         SetLastError(simulation_server_->GetLastError());
@@ -326,6 +378,13 @@ bool EngineContext::ResetSimulation() {
 bool EngineContext::StepOnce() {
     if (simulation_server_ == nullptr) {
         SetLastError("SimulationServer service is not available.");
+        return false;
+    }
+    if (IsScenePlayActive() &&
+        scene_root_ != nullptr &&
+        simulation_server_->GetSceneRoot() == scene_root_) {
+        SetLastError("Cannot step a physics world bound to the edited scene while a scene play session is active.");
+        LOG_WARN("{}", last_error_);
         return false;
     }
 
@@ -443,6 +502,10 @@ void EngineContext::NotifySceneMutated() {
 }
 
 bool EngineContext::ExecuteSceneCommand(std::unique_ptr<SceneCommand> command) {
+    if (IsScenePlayActive()) {
+        LOG_WARN("Cannot execute scene command while a scene play session is active.");
+        return false;
+    }
     ProjectSettings::Scope project_scope(project_settings_);
     if (auto* rename_command = dynamic_cast<RenameResourceFileCommand*>(command.get())) {
         auto existing_callback = rename_command->GetPathMovedCallback();
@@ -467,6 +530,10 @@ bool EngineContext::ExecuteSceneCommand(std::unique_ptr<SceneCommand> command) {
 }
 
 bool EngineContext::UndoSceneCommand() {
+    if (IsScenePlayActive()) {
+        LOG_WARN("Cannot undo scene command while a scene play session is active.");
+        return false;
+    }
     ProjectSettings::Scope project_scope(project_settings_);
     if (!scene_command_stack_.Undo()) {
         return false;
@@ -476,6 +543,10 @@ bool EngineContext::UndoSceneCommand() {
 }
 
 bool EngineContext::RedoSceneCommand() {
+    if (IsScenePlayActive()) {
+        LOG_WARN("Cannot redo scene command while a scene play session is active.");
+        return false;
+    }
     ProjectSettings::Scope project_scope(project_settings_);
     if (!scene_command_stack_.Redo()) {
         return false;
@@ -485,10 +556,18 @@ bool EngineContext::RedoSceneCommand() {
 }
 
 bool EngineContext::BeginSceneTransaction(const std::string& name) {
+    if (IsScenePlayActive()) {
+        LOG_WARN("Cannot begin scene transaction '{}' while a scene play session is active.", name);
+        return false;
+    }
     return scene_command_stack_.BeginTransaction(name);
 }
 
 bool EngineContext::CommitSceneTransaction() {
+    if (IsScenePlayActive()) {
+        LOG_WARN("Cannot commit scene transaction while a scene play session is active.");
+        return false;
+    }
     if (!scene_command_stack_.CommitTransaction()) {
         return false;
     }
@@ -497,6 +576,10 @@ bool EngineContext::CommitSceneTransaction() {
 }
 
 bool EngineContext::CancelSceneTransaction() {
+    if (IsScenePlayActive()) {
+        LOG_WARN("Cannot cancel scene transaction while a scene play session is active.");
+        return false;
+    }
     ProjectSettings::Scope project_scope(project_settings_);
     if (!scene_command_stack_.CancelTransaction()) {
         return false;
@@ -506,11 +589,11 @@ bool EngineContext::CancelSceneTransaction() {
 }
 
 bool EngineContext::CanUndoSceneCommand() const {
-    return scene_command_stack_.CanUndo();
+    return !IsScenePlayActive() && scene_command_stack_.CanUndo();
 }
 
 bool EngineContext::CanRedoSceneCommand() const {
-    return scene_command_stack_.CanRedo();
+    return !IsScenePlayActive() && scene_command_stack_.CanRedo();
 }
 
 bool EngineContext::IsSceneDirty() const {
@@ -537,6 +620,20 @@ void EngineContext::MarkSceneClean() {
 void EngineContext::MarkSceneDirtyBaseline() {
     scene_command_stack_.Clear();
     NotifySceneMutated();
+}
+
+void EngineContext::AcquireScenePlayLock() {
+    ++scene_play_lock_count_;
+}
+
+void EngineContext::ReleaseScenePlayLock() {
+    if (scene_play_lock_count_ > 0) {
+        --scene_play_lock_count_;
+    }
+}
+
+bool EngineContext::IsScenePlayActive() const {
+    return scene_play_lock_count_ > 0;
 }
 
 void EngineContext::ClearOwnedScene() {

@@ -85,7 +85,23 @@ public:
                       const Vector2f& uv1 = {1.0f, 1.0f}, const Color& tintCol = {1.0f, 1.0f, 1.0f, 1.0f},
                       const Color& borderCol = {0.0f, 0.0f, 0.0f, 0.0f});
 
+    struct PropertyGridRowOptions {
+        ImVec4 label_color{0.0f, 0.0f, 0.0f, 0.0f};
+        bool show_accent_bar{false};
+        ImVec4 accent_color{0.0f, 0.0f, 0.0f, 0.0f};
+        const char* inline_action_icon{nullptr};
+        const char* inline_action_tooltip{nullptr};
+        bool inline_action_enabled{true};
+        bool* out_inline_action_clicked{nullptr};
+        bool* out_label_right_clicked{nullptr};
+    };
+
     static bool BeginPropertyGrid(const char* label, const char* tooltip = nullptr, bool rightAlignNextColumn = true);
+
+    static bool BeginPropertyGrid(const char* label,
+                                  const char* tooltip,
+                                  bool rightAlignNextColumn,
+                                  const PropertyGridRowOptions& options);
 
     static void EndPropertyGrid();
 

@@ -28,7 +28,7 @@ const Vector3& BoxShape3D::GetSize() const {
 } // namespace gobot
 
 GOBOT_REGISTRATION {
-    Class_<BoxShape3D>("BoxShape3D")
+    Class_<BoxShape3D>("BoxShape3D")(RuntimeOwnedPropertySetters())
             .constructor()(CtorAsRawPtr)
             .property("size", &BoxShape3D::GetSize, &BoxShape3D::SetSize);
 

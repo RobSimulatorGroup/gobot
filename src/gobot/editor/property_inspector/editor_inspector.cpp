@@ -12,8 +12,12 @@
 #include "gobot/editor/property_inspector/editor_property_math.hpp"
 #include "gobot/editor/property_inspector/editor_property_resource.hpp"
 #include "gobot/editor/imgui/type_icons.hpp"
+#include "gobot/editor/editor.hpp"
 #include "gobot/core/io/python_script.hpp"
+#include "gobot/main/engine_context.hpp"
 #include "gobot/scene/node.hpp"
+#include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/scene_command.hpp"
 #include "gobot/type_categroy.hpp"
 #include "imgui_stdlib.h"
 #include "imgui_extension/icon_fonts/icons_material_design_icons.h"
@@ -134,10 +138,12 @@ int EditorInspector::s_inspector_plugin_count = 0;
 EditorInspector::EditorInspector(Variant& variant)
     : cache_(variant)
 {
+    default_property_values_ = PropertyDataModel::CollectDefaultPropertyValues(cache_.type);
+
     // check variant has name
     auto name_property = cache_.type.get_property("name");
     if (name_property.is_valid()) {
-        property_name_ = new PropertyDataModel(cache_, name_property);
+        property_name_ = new PropertyDataModel(cache_, name_property, &default_property_values_);
     }
 
 
@@ -217,7 +223,8 @@ void EditorInspector::InitializeEditors() {
 
         for (const auto& prop : properties_map_.at(type)) {
             for (Ref<EditorInspectorPlugin> &valid_plugin : valid_plugins) {
-                bool exclusive = valid_plugin->ParseProperty(std::make_unique<PropertyDataModel>(cache_, prop));
+                bool exclusive = valid_plugin->ParseProperty(
+                        std::make_unique<PropertyDataModel>(cache_, prop, &default_property_values_));
                 for (const auto& editor : valid_plugin->GetAddEditors()) {
                     section->AddChild(editor);
                 }
@@ -344,8 +351,336 @@ PropertyDataModel* EditorInspector::GetNameProperty() {
 }
 
 void EditorInspector::OnImGuiContent() {
+    DrawOverrideWarningsSection();
+}
 
+std::vector<OverrideWarningEntry> EditorInspector::CollectOverrideWarnings(
+        const Node* node,
+        const Node* scene_root) {
+    std::vector<OverrideWarningEntry> warnings;
+    if (node == nullptr ||
+        !node->GetSceneInstance().IsValid() ||
+        Node::IsInheritedSceneInstanceNode(node, scene_root)) {
+        return warnings;
+    }
 
+    for (const auto& entry : node->GetPropertyOverrides()) {
+        if (entry.status == PropertyOverrideStatus::Applied) {
+            continue;
+        }
+        OverrideWarningEntry item;
+        item.target = entry.target;
+        item.property = entry.property;
+        item.status = entry.status;
+        if (entry.value.is_valid()) {
+            item.value_preview = PropertyDataModel::FormatVariantPreview(entry.value, 48);
+            item.full_value_text = PropertyDataModel::FormatVariantPreview(entry.value, 256);
+        } else if (entry.raw_json.has_value()) {
+            item.full_value_text = entry.raw_json->dump();
+            item.value_preview = item.full_value_text.size() > 48
+                    ? item.full_value_text.substr(0, 45) + "..."
+                    : item.full_value_text;
+        } else {
+            item.value_preview = "<empty>";
+            item.full_value_text = "<empty>";
+        }
+        warnings.push_back(std::move(item));
+    }
+    return warnings;
+}
+
+std::vector<OverrideRebindCandidate> EditorInspector::CollectRebindCandidates(
+        const Node* instance_root,
+        const PropertyOverride& source_record,
+        bool include_different_property_names) {
+    std::vector<OverrideRebindCandidate> candidates;
+    if (instance_root == nullptr || !instance_root->GetSceneInstance().IsValid()) {
+        return candidates;
+    }
+
+    NodePath normalized_old_target;
+    const bool has_old_target = PackedScene::NormalizeOverrideTarget(source_record.target, &normalized_old_target);
+
+    auto collect_from_node = [&](const Node* candidate_node, const auto& self_ref) -> void {
+        if (candidate_node == nullptr) {
+            return;
+        }
+
+        NodePath rel_path(".");
+        if (candidate_node != instance_root) {
+            if (!PackedScene::NormalizeOverrideTarget(instance_root->GetPathTo(candidate_node), &rel_path)) {
+                return;
+            }
+        }
+
+        const Type node_type = Object::GetDerivedTypeByInstance(Instance(const_cast<Node*>(candidate_node)));
+        const std::string node_type_name = node_type.get_name().to_string();
+
+        auto try_add_property = [&](const Property& prop) {
+            if (!prop.is_valid() || prop.is_readonly()) {
+                return;
+            }
+            const std::string prop_name = prop.get_name().to_string();
+            if (prop_name == "name") {
+                return;
+            }
+            if (has_old_target &&
+                source_record.status == PropertyOverrideStatus::Rejected &&
+                rel_path == normalized_old_target &&
+                prop_name == source_record.property) {
+                return;
+            }
+            PropertyInfo prop_info;
+            if (const Variant meta = prop.get_metadata(PROPERTY_INFO_KEY); meta.is_valid()) {
+                prop_info = meta.get_value<PropertyInfo>();
+            }
+            USING_ENUM_BITWISE_OPERATORS;
+            if (!static_cast<bool>(prop_info.usage & PropertyUsageFlags::Storage) ||
+                !prop_info.instance_overridable) {
+                return;
+            }
+            if (!candidate_node->CanEditProperty(prop_name)) {
+                return;
+            }
+            if (!PackedScene::ResolvePropertyOverrideValueForTarget(
+                        candidate_node,
+                        prop_name,
+                        source_record,
+                        nullptr,
+                        nullptr)) {
+                return;
+            }
+
+            OverrideRebindCandidate candidate;
+            candidate.target = rel_path;
+            candidate.node_name = candidate_node->GetName();
+            candidate.node_type = node_type_name;
+            candidate.property = prop_name;
+            candidate.exact_property_match = (prop_name == source_record.property);
+            candidates.push_back(std::move(candidate));
+        };
+
+        if (!include_different_property_names) {
+            try_add_property(node_type.get_property(source_record.property));
+        } else {
+            std::set<std::string> seen;
+            for (const auto& prop : node_type.get_properties()) {
+                const std::string prop_name = prop.get_name().to_string();
+                if (!seen.insert(prop_name).second) {
+                    continue;
+                }
+                try_add_property(prop);
+            }
+        }
+
+        for (std::size_t i = 0; i < candidate_node->GetChildCount(); ++i) {
+            self_ref(candidate_node->GetChild(static_cast<int>(i)), self_ref);
+        }
+    };
+
+    collect_from_node(instance_root, collect_from_node);
+
+    std::stable_sort(candidates.begin(), candidates.end(),
+                     [](const OverrideRebindCandidate& a, const OverrideRebindCandidate& b) {
+                         if (a.exact_property_match != b.exact_property_match) {
+                             return a.exact_property_match;
+                         }
+                         const std::string path_a = static_cast<std::string>(a.target);
+                         const std::string path_b = static_cast<std::string>(b.target);
+                         if (path_a != path_b) {
+                             return path_a < path_b;
+                         }
+                         return a.property < b.property;
+                     });
+    return candidates;
+}
+
+bool EditorInspector::DeleteOverrideWarning(Node* instance_root,
+                                            const NodePath& target,
+                                            const std::string& property,
+                                            EngineContext* context) {
+    if (instance_root == nullptr || !instance_root->GetSceneInstance().IsValid() || property.empty()) {
+        return false;
+    }
+    if (context != nullptr) {
+        return context->ExecuteSceneCommand(std::make_unique<ClearPropertyOverrideCommand>(
+                instance_root->GetInstanceId(), target, property));
+    }
+    return instance_root->ClearPropertyOverride(target, property);
+}
+
+bool EditorInspector::RebindOverrideWarning(Node* instance_root,
+                                            const NodePath& old_target,
+                                            const std::string& old_property,
+                                            const NodePath& new_target,
+                                            const std::string& new_property,
+                                            EngineContext* context) {
+    if (instance_root == nullptr || !instance_root->GetSceneInstance().IsValid() ||
+        old_property.empty() || new_property.empty()) {
+        return false;
+    }
+    if (context != nullptr) {
+        return context->ExecuteSceneCommand(std::make_unique<RebindPropertyOverrideCommand>(
+                instance_root->GetInstanceId(),
+                old_target,
+                old_property,
+                new_target,
+                new_property));
+    }
+    RebindPropertyOverrideCommand command(
+            instance_root->GetInstanceId(),
+            old_target,
+            old_property,
+            new_target,
+            new_property);
+    return command.Do();
+}
+
+void EditorInspector::DrawOverrideWarningsSection() {
+    auto* node = cache_.object != nullptr ? Object::PointerCastTo<Node>(cache_.object) : nullptr;
+    if (node == nullptr) {
+        return;
+    }
+
+    Editor* editor = Editor::GetInstanceOrNull();
+    if (editor != nullptr && editor->IsRuntimeNode(node)) {
+        return;
+    }
+
+    const Node* scene_root = editor != nullptr ? editor->GetEditedSceneRoot() : nullptr;
+    const auto warnings = CollectOverrideWarnings(node, scene_root);
+    if (warnings.empty()) {
+        return;
+    }
+
+    EngineContext* context = editor != nullptr ? editor->GetEngineContext() : nullptr;
+
+    ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.62f, 0.36f, 0.08f, 0.85f));
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.72f, 0.44f, 0.12f, 0.92f));
+    ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.80f, 0.48f, 0.14f, 0.98f));
+    const std::string header_label = fmt::format(
+            ICON_MDI_ALERT " Override Warnings ({})###OverrideWarningsSection",
+            warnings.size());
+    const bool section_open = ImGui::CollapsingHeader(header_label.c_str(), ImGuiTreeNodeFlags_DefaultOpen);
+    ImGui::PopStyleColor(3);
+
+    if (section_open) {
+        ImGui::Indent(ImGui::GetStyle().IndentSpacing * 0.5f);
+        ImGui::TextWrapped(
+                "Some saved overrides could not be applied to this scene instance. "
+                "They are preserved on save; delete or explicitly rebind each entry below.");
+        ImGui::Spacing();
+
+        for (std::size_t i = 0; i < warnings.size(); ++i) {
+            const auto& warning = warnings[i];
+            const std::string target_str = static_cast<std::string>(warning.target);
+            ImGui::PushID(static_cast<int>(i));
+
+            const char* status_text = warning.status == PropertyOverrideStatus::Unresolved
+                    ? "[Unresolved]"
+                    : "[Rejected]";
+            const ImVec4 status_color = warning.status == PropertyOverrideStatus::Unresolved
+                    ? ImVec4(1.0f, 0.72f, 0.32f, 1.0f)
+                    : ImVec4(1.0f, 0.46f, 0.40f, 1.0f);
+
+            ImGui::PushStyleColor(ImGuiCol_Text, status_color);
+            ImGui::TextUnformatted(status_text);
+            ImGui::PopStyleColor();
+            ImGui::SameLine();
+            ImGui::Text("%s.%s", target_str.c_str(), warning.property.c_str());
+
+            ImGui::TextDisabled("Value: %s", warning.value_preview.c_str());
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
+                ImGui::BeginTooltip();
+                ImGui::Text("Target: %s", target_str.c_str());
+                ImGui::Text("Property: %s", warning.property.c_str());
+                ImGui::TextWrapped("Saved payload: %s", warning.full_value_text.c_str());
+                ImGui::EndTooltip();
+            }
+
+            if (ImGui::SmallButton(ICON_MDI_LINK_VARIANT " Rebind...")) {
+                rebind_old_target_ = warning.target;
+                rebind_old_property_ = warning.property;
+                rebind_filter_.clear();
+                rebind_show_other_properties_ = false;
+                open_rebind_popup_ = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton(ICON_MDI_DELETE " Delete")) {
+                DeleteOverrideWarning(node, warning.target, warning.property, context);
+            }
+
+            if (i + 1 < warnings.size()) {
+                ImGui::Separator();
+            }
+            ImGui::PopID();
+        }
+        ImGui::Unindent(ImGui::GetStyle().IndentSpacing * 0.5f);
+        ImGui::Spacing();
+    }
+
+    if (open_rebind_popup_) {
+        ImGui::OpenPopup("RebindOverridePopup");
+        open_rebind_popup_ = false;
+    }
+
+    if (ImGui::BeginPopupModal("RebindOverridePopup", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        PropertyOverride source_record;
+        const bool record_exists = node->TryGetPropertyOverrideRecord(
+                rebind_old_target_, rebind_old_property_, &source_record);
+        if (!record_exists) {
+            ImGui::TextDisabled("Override entry no longer exists.");
+            if (ImGui::Button("Close")) {
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+            return;
+        }
+
+        const std::string old_target_str = static_cast<std::string>(rebind_old_target_);
+        ImGui::Text("Rebind: %s.%s", old_target_str.c_str(), rebind_old_property_.c_str());
+        ImGui::Checkbox("Show other compatible properties", &rebind_show_other_properties_);
+        ImGui::SetNextItemWidth(340.0f);
+        ImGui::InputTextWithHint("##RebindFilter", "Filter target path or property...", &rebind_filter_);
+        ImGui::Separator();
+
+        const auto candidates = CollectRebindCandidates(node, source_record, rebind_show_other_properties_);
+        ImGui::BeginChild("RebindCandidates", ImVec2(420.0f, 220.0f), true);
+        std::size_t shown = 0;
+        for (std::size_t idx = 0; idx < candidates.size(); ++idx) {
+            const auto& cand = candidates[idx];
+            const std::string cand_path = static_cast<std::string>(cand.target);
+            const std::string display = fmt::format(
+                    "{}.{}  ({})", cand_path, cand.property, cand.node_type);
+            if (!rebind_filter_.empty() &&
+                !ContainsPropertyFilterCaseInsensitive(display, rebind_filter_)) {
+                continue;
+            }
+            ++shown;
+            ImGui::PushID(static_cast<int>(idx));
+            if (ImGui::Selectable(display.c_str())) {
+                if (RebindOverrideWarning(
+                            node,
+                            rebind_old_target_,
+                            rebind_old_property_,
+                            cand.target,
+                            cand.property,
+                            context)) {
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            ImGui::PopID();
+        }
+        if (shown == 0) {
+            ImGui::TextDisabled("No compatible editable target properties found.");
+        }
+        ImGui::EndChild();
+
+        if (ImGui::Button("Cancel")) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
 }
 
 

@@ -21,20 +21,89 @@ void PrimitiveMesh::SetMaterial(const Ref<Material>& material) {
         return;
     }
     material_ = material;
-    MeshSurfaceList surfaces = GetSurfaceData() ? *GetSurfaceData() : MeshSurfaceList{};
-    for (MeshSurfaceData& surface : surfaces) {
-        surface.material = material_;
-    }
-    ReplaceSurfaceData(std::move(surfaces));
+    ReplaceSurfaceMaterials(material_);
 }
 
 const Ref<Material>& PrimitiveMesh::GetMaterial() const {
     return material_;
 }
 
-void PrimitiveMesh::SetGeneratedSurface(MeshSurfaceData surface) const {
-    surface.material = material_;
-    const_cast<PrimitiveMesh*>(this)->ReplaceSurfaceData({std::move(surface)});
+Ref<Resource> PrimitiveMesh::IsolateForRuntimeSceneWithVisited(
+        ResourceCloneMap& visited,
+        std::unordered_set<ObjectID>* out_created_ids) const {
+    if (IsRuntimeIsolationAborted()) {
+        return {};
+    }
+    if (const auto existing = visited.find(this); existing != visited.end()) {
+        return existing->second;
+    }
+
+    Ref<PrimitiveMesh> clone;
+    const Type type = GetType();
+    if (type.is_valid()) {
+        if (Variant created = type.create(); created.is_valid() && created.can_convert<Resource*>()) {
+            Ref<PrimitiveMesh> typed =
+                    dynamic_pointer_cast<PrimitiveMesh>(Ref<Resource>(created.convert<Resource*>()));
+            if (typed.IsValid() && typed->GetType() == type) {
+                clone = std::move(typed);
+            }
+        }
+    }
+    if (!clone.IsValid() && dynamic_cast<const CapsuleMesh*>(this) != nullptr) {
+        clone = MakeRef<CapsuleMesh>();
+    }
+    if (!clone.IsValid()) {
+        return {};
+    }
+
+    clone->SetName(GetName());
+    clone->SetUniqueId(GenerateResourceUniqueId());
+
+    static const std::unordered_set<std::string> kSkipProperties = {"material"};
+    CopyStoragePropertiesForRuntimeIsolation(clone.Get(), visited, out_created_ids, kSkipProperties);
+    if (IsRuntimeIsolationAborted()) {
+        return {};
+    }
+
+    // Immutable MeshGeometry is shared via a single shared_ptr; only per-surface materials are isolated.
+    std::vector<Ref<Material>> cloned_surface_materials = GetSurfaceMaterials();
+    for (Ref<Material>& surface_material : cloned_surface_materials) {
+        if (surface_material.IsValid()) {
+            Ref<Resource> mat_copy =
+                    IsolateSubResourceForRuntimeScene(surface_material, visited, out_created_ids);
+            if (IsRuntimeIsolationAborted()) {
+                return {};
+            }
+            if (Ref<Material> cloned_mat = dynamic_pointer_cast<Material>(mat_copy); cloned_mat.IsValid()) {
+                surface_material = std::move(cloned_mat);
+            }
+        }
+    }
+
+    Ref<Material> cloned_material = material_;
+    if (cloned_material.IsValid()) {
+        Ref<Resource> mat_copy = IsolateSubResourceForRuntimeScene(cloned_material, visited, out_created_ids);
+        if (IsRuntimeIsolationAborted()) {
+            return {};
+        }
+        if (Ref<Material> cloned_mat = dynamic_pointer_cast<Material>(mat_copy); cloned_mat.IsValid()) {
+            cloned_material = std::move(cloned_mat);
+        }
+    }
+
+    clone->material_ = std::move(cloned_material);
+    clone->InheritGeometryFrom(*this, std::move(cloned_surface_materials));
+    visited.emplace(this, clone);
+    if (out_created_ids != nullptr) {
+        out_created_ids->insert(clone->GetInstanceId());
+    }
+    return clone;
+}
+
+void PrimitiveMesh::SetGeneratedSurface(MeshSurfaceGeometry surface) const {
+    std::vector<MeshSurfaceGeometry> surfaces;
+    surfaces.push_back(std::move(surface));
+    const_cast<PrimitiveMesh*>(this)->PublishOwnedGeometry(std::move(surfaces), {material_});
 }
 
 BoxMesh::BoxMesh() {
@@ -90,7 +159,7 @@ void BoxMesh::UpdateMesh() const {
     const std::array<Vector2, 4> uv = {
             Vector2{0.0, 0.0}, Vector2{1.0, 0.0}, Vector2{1.0, 1.0}, Vector2{0.0, 1.0}};
 
-    MeshSurfaceData surface;
+    MeshSurfaceGeometry surface;
     surface.vertices.reserve(24);
     surface.normals.reserve(24);
     surface.uv0.reserve(24);
@@ -149,7 +218,7 @@ void CylinderMesh::SetRadialSegments(int radial_segments) {
 int CylinderMesh::GetRadialSegments() const { return radial_segments_; }
 
 void CylinderMesh::UpdateMesh() const {
-    MeshSurfaceData surface;
+    MeshSurfaceGeometry surface;
     const RealType half_height = height_ * 0.5;
 
     for (int segment = 0; segment <= radial_segments_; ++segment) {
@@ -230,7 +299,7 @@ const Vector2& PlaneMesh::GetSize() const { return size_; }
 void PlaneMesh::UpdateMesh() const {
     const RealType half_x = size_.x() * 0.5;
     const RealType half_y = size_.y() * 0.5;
-    MeshSurfaceData surface;
+    MeshSurfaceGeometry surface;
     surface.vertices = {
             {-half_x, -half_y, 0.0}, {half_x, -half_y, 0.0},
             {half_x, half_y, 0.0}, {-half_x, half_y, 0.0}};
@@ -278,7 +347,7 @@ void SphereMesh::SetRings(int rings) {
 int SphereMesh::GetRings() const { return rings_; }
 
 void SphereMesh::UpdateMesh() const {
-    MeshSurfaceData surface;
+    MeshSurfaceGeometry surface;
     surface.vertices.reserve(static_cast<std::size_t>(rings_ + 1) * (radial_segments_ + 1));
     surface.normals.reserve(surface.vertices.capacity());
     surface.uv0.reserve(surface.vertices.capacity());
@@ -318,7 +387,7 @@ CapsuleMesh::CapsuleMesh() = default;
 GOBOT_REGISTRATION {
     USING_ENUM_BITWISE_OPERATORS;
 
-    Class_<PrimitiveMesh>("PrimitiveMesh")
+    Class_<PrimitiveMesh>("PrimitiveMesh")(RuntimeOwnedPropertySetters())
             .constructor()(CtorAsRawPtr)
             .property("material", &PrimitiveMesh::GetMaterial, &PrimitiveMesh::SetMaterial)(
                     AddMetaPropertyInfo(
@@ -327,24 +396,24 @@ GOBOT_REGISTRATION {
                                     .SetUsageFlags(PropertyUsageFlags::Storage | PropertyUsageFlags::Editor)));
     Type::register_wrapper_converter_for_base_classes<Ref<PrimitiveMesh>, Ref<Mesh>>();
 
-    Class_<BoxMesh>("BoxMesh")
+    Class_<BoxMesh>("BoxMesh")(RuntimeOwnedPropertySetters())
             .constructor()(CtorAsRawPtr)
             .property("size", &BoxMesh::GetSize, &BoxMesh::SetSize);
     Type::register_wrapper_converter_for_base_classes<Ref<BoxMesh>, Ref<PrimitiveMesh>>();
 
-    Class_<CylinderMesh>("CylinderMesh")
+    Class_<CylinderMesh>("CylinderMesh")(RuntimeOwnedPropertySetters())
             .constructor()(CtorAsRawPtr)
             .property("radius", &CylinderMesh::GetRadius, &CylinderMesh::SetRadius)
             .property("height", &CylinderMesh::GetHeight, &CylinderMesh::SetHeight)
             .property("radial_segments", &CylinderMesh::GetRadialSegments, &CylinderMesh::SetRadialSegments);
     Type::register_wrapper_converter_for_base_classes<Ref<CylinderMesh>, Ref<PrimitiveMesh>>();
 
-    Class_<PlaneMesh>("PlaneMesh")
+    Class_<PlaneMesh>("PlaneMesh")(RuntimeOwnedPropertySetters())
             .constructor()(CtorAsRawPtr)
             .property("size", &PlaneMesh::GetSize, &PlaneMesh::SetSize);
     Type::register_wrapper_converter_for_base_classes<Ref<PlaneMesh>, Ref<PrimitiveMesh>>();
 
-    Class_<SphereMesh>("SphereMesh")
+    Class_<SphereMesh>("SphereMesh")(RuntimeOwnedPropertySetters())
             .constructor()(CtorAsRawPtr)
             .property("radius", &SphereMesh::GetRadius, &SphereMesh::SetRadius)
             .property("radial_segments", &SphereMesh::GetRadialSegments, &SphereMesh::SetRadialSegments)

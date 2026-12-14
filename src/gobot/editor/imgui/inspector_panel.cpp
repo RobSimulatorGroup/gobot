@@ -7,8 +7,10 @@
 
 #include "gobot/editor/imgui/inspector_panel.hpp"
 #include "gobot/editor/editor.hpp"
+#include "gobot/editor/imgui/scene_editor_panel.hpp"
 #include "gobot/editor/property_inspector/editor_inspector.hpp"
 #include "gobot/editor/imgui/type_icons.hpp"
+#include "gobot/scene/node_3d.hpp"
 #include "imgui_extension/icon_fonts/icons_material_design_icons.h"
 
 #include "imgui.h"
@@ -101,24 +103,48 @@ void InspectorPanel::OnImGuiContent() {
         auto str = property_name->GetValue().to_string();
         const float name_input_width = std::max(48.0f, content_right - ImGui::GetCursorScreenPos().x);
         ImGui::SetNextItemWidth(name_input_width);
-        if (runtime_node) {
+        const bool name_read_only = runtime_node || property_name->IsPropertyReadOnly();
+        if (name_read_only) {
             ImGui::BeginDisabled();
         }
         const bool name_changed = ImGui::InputText(fmt::format("##{}", property_name->GetPropertyName()).c_str(), &str);
-        if (runtime_node) {
+        if (name_read_only) {
             ImGui::EndDisabled();
         }
-        if (!runtime_node && name_changed) {
+        if (!name_read_only && name_changed) {
             property_name->SetValue(str);
         }
-        DrawHoverTooltip(runtime_node
-                         ? "Runtime node name. Rename is disabled while Play Mode is active."
-                         : "Selected node name. Editing this renames the node in SceneTree.");
+        if (runtime_node) {
+            DrawHoverTooltip("Runtime node name. Rename is disabled while Play Mode is active.");
+        } else if (property_name->IsPropertyReadOnly()) {
+            DrawHoverTooltip("Inherited node name is read-only inside a scene instance. Edit the source scene to rename it.");
+        } else {
+            DrawHoverTooltip("Selected node name. Editing this renames the node in SceneTree.");
+        }
     }
 
     if (runtime_node) {
         ImGui::TextDisabled("Runtime state");
         DrawHoverTooltip("Showing the active Play Mode clone. Inspector edits are temporary and are not saved to the edited scene.");
+    } else if (inspected_node != nullptr) {
+        const SceneTreeNodeDisplayInfo display_info = SceneEditorPanel::DescribeNode(
+                inspected_node, Editor::GetInstance()->GetEditedSceneRoot());
+        if (display_info.is_outermost_instance_root) {
+            if (!display_info.source_scene_path.empty()) {
+                ImGui::TextDisabled("Scene Instance: %s", display_info.source_scene_path.c_str());
+            } else {
+                ImGui::TextDisabled("Scene Instance");
+            }
+        } else if (display_info.is_inherited) {
+            if (!display_info.source_scene_path.empty()) {
+                ImGui::TextDisabled("Inherited (%s)  [%s]",
+                                    display_info.relative_override_path.c_str(),
+                                    display_info.source_scene_path.c_str());
+            } else {
+                ImGui::TextDisabled("Inherited (%s)", display_info.relative_override_path.c_str());
+            }
+            DrawHoverTooltip("Structure is read-only. Property edits are stored as overrides on the outermost scene instance.");
+        }
     }
 
     filter_->Draw("###PropertyFilter", ImGui::GetContentRegionAvail().x);

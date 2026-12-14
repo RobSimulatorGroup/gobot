@@ -7,6 +7,11 @@
 
 #pragma once
 
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <unordered_map>
+
 #include "gobot/core/types.hpp"
 #include "gobot/core/object.hpp"
 #include "gobot/log.hpp"
@@ -45,9 +50,37 @@ protected:
     VariantCache& variant_cache_;
 };
 
-class PropertyDataModel : public VariantDataModel {
+enum class PropertyProvenance {
+    ClassDefault,
+    ModifiedFromDefault,
+    InheritedValue,
+    AuthoredOverride,
+    RejectedOverride
+};
+
+struct PropertyProvenanceInfo {
+    PropertyProvenance provenance{PropertyProvenance::ClassDefault};
+    bool is_scene_instance_property{false};
+    bool is_runtime_node{false};
+    bool has_default_value{false};
+    bool has_inherited_value{false};
+    bool can_revert_to_source{false};
+    bool can_reset_to_default{false};
+    Variant default_value;
+    Variant inherited_value;
+    Variant rejected_value;
+    std::string rejected_value_preview;
+    std::string disabled_reason;
+};
+
+class GOBOT_EXPORT PropertyDataModel : public VariantDataModel {
 public:
-    PropertyDataModel(VariantCache& variant, const Property& property);
+    PropertyDataModel(VariantCache& variant,
+                      const Property& property,
+                      const std::unordered_map<std::string, Variant>* default_values = nullptr,
+                      bool force_read_only = false,
+                      std::string force_read_only_reason = {},
+                      bool is_runtime_object = false);
 
     [[nodiscard]] DataModelType GetDataModelType() const override { return DataModelType::Property; };
 
@@ -59,15 +92,35 @@ public:
 
     [[nodiscard]] bool IsPropertyReadOnly() const;
 
+    [[nodiscard]] bool IsForceReadOnly() const { return force_read_only_; }
+
+    [[nodiscard]] bool IsRuntimeTarget() const;
+
+    [[nodiscard]] const std::string& GetForceReadOnlyReason() const { return force_read_only_reason_; }
+
     [[nodiscard]] const PropertyInfo& GetPropertyInfo() const;
 
     [[nodiscard]] const std::string& GetPropertyToolTipStr() const;
 
-    bool SetValue(Variant value);
+    [[nodiscard]] PropertyProvenanceInfo GetProvenanceInfo() const;
+
+    bool SetValue(Variant value, bool allow_merge = true);
 
     Variant GetValue() const;
 
+    bool RevertToSource();
+
+    bool ResetToDefault();
+
+    static std::unordered_map<std::string, Variant> CollectDefaultPropertyValues(const Type& type);
+
+    static std::string FormatVariantPreview(const Variant& value, std::size_t max_chars = 64);
+
 private:
+    bool TryGetDefaultValue(Variant* out_value) const;
+
+    [[nodiscard]] bool IsRuntimePropertyBlocked(std::string* out_reason = nullptr) const;
+
     struct PropertyCache {
         Type property_type;
         std::string property_name;
@@ -88,6 +141,12 @@ private:
 
     Property property_;
     PropertyCache property_cache_;
+    const std::unordered_map<std::string, Variant>* default_values_{nullptr};
+    bool force_read_only_{false};
+    std::string force_read_only_reason_;
+    bool is_runtime_object_{false};
+    mutable bool computed_fallback_default_{false};
+    mutable Variant fallback_default_value_;
 };
 
 

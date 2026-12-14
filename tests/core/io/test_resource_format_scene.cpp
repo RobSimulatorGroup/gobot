@@ -16,9 +16,12 @@
 #include <gobot/core/io/variant_serializer.hpp>
 #include <gobot/core/io/python_script.hpp>
 #include <gobot/core/config/project_setting.hpp>
+#include <gobot/scene/camera_3d.hpp>
 #include <gobot/scene/collision_shape_3d.hpp>
 #include <gobot/scene/deformable_body_3d.hpp>
 #include <gobot/scene/joint_3d.hpp>
+#include <gobot/scene/light_3d.hpp>
+#include <gobot/scene/scene_command.hpp>
 #include <gobot/scene/resources/cylinder_shape_3d.hpp>
 #include <gobot/scene/resources/joint_actuator_config.hpp>
 #include <gobot/scene/resources/physics_material_3d.hpp>
@@ -3515,4 +3518,1002 @@ TEST_F(TestResourceFormatScene, p12f_dangling_string_colliding_with_real_resourc
         EXPECT_DOUBLE_EQ(nested_v3["__NODES__"][1]["properties"]["motion_reference_position"].get<double>(), 1.5);
         EXPECT_FALSE(nested_v3["__NODES__"][3]["properties"].contains("motion_reference_position"));
     }
+}
+
+TEST_F(TestResourceFormatScene, p13d_v4_overflow_or_incompatible_override_preserves_rejected_payload_when_source_restores_property) {
+    using namespace gobot;
+
+    const std::string rig_path = "res://p13d_overflow_rig.jscn";
+    const std::string world_path = "res://p13d_overflow_world.jscn";
+    const std::string resaved_world_path = "res://p13d_overflow_world_resaved.jscn";
+
+    // Step 1: Source asset initially has Cam as a plain Node3D (no fov_y / z_far).
+    {
+        auto* rig = Object::New<Node3D>();
+        rig->SetName("Rig");
+        auto* cam_placeholder = Object::New<Node3D>();
+        cam_placeholder->SetName("Cam");
+        cam_placeholder->SetPosition(Vector3(2.0, 3.0, 4.0));
+        auto* aux_cam = Object::New<Camera3D>();
+        aux_cam->SetName("AuxCam");
+        aux_cam->SetFovy(55.0f);
+        rig->AddChild(cam_placeholder);
+        rig->AddChild(aux_cam);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(rig));
+        Object::Delete(rig);
+        ASSERT_TRUE(ResourceSaver::Save(packed, rig_path));
+    }
+
+    // Write a v4 world with an overflowing float override (fov_y = 1e60), mismatched compound
+    // override (Color JSON on Vector3 position), and null scalar override (z_far = null).
+    {
+        const std::string world_json_text = R"JSON({
+    "__VERSION__": 4,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [
+        {
+            "__ID__": "1_rig",
+            "__PATH__": "res://p13d_overflow_rig.jscn",
+            "__TYPE__": "PackedScene"
+        }
+    ],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {
+            "name": "World",
+            "parent": -1,
+            "properties": {},
+            "type": "Node3D"
+        },
+        {
+            "instance": "ExtResource(1_rig)",
+            "name": "RigInst",
+            "overrides": {
+                "Cam": {
+                    "fov_y": 1e60,
+                    "position": {"red": 1.0, "green": 0.2, "blue": 0.1, "alpha": 1.0},
+                    "z_far": null
+                }
+            },
+            "parent": 0,
+            "type": "Node3D"
+        }
+    ]
+}
+)JSON";
+        std::ofstream out(project_settings.GlobalizePath(world_path),
+                          std::ios::binary | std::ios::trunc);
+        out << world_json_text;
+    }
+
+    // Loads cleanly while Cam is a Node3D: fov_y & z_far are Unresolved; mismatched position is Rejected.
+    {
+        auto world_scene = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+        ASSERT_TRUE(world_scene.IsValid());
+        Node* world = world_scene->Instantiate();
+        ASSERT_NE(world, nullptr);
+        Node* rig_inst = world->GetNodeOrNull(NodePath("RigInst"));
+        ASSERT_NE(rig_inst, nullptr);
+        PropertyOverride rec;
+        ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "fov_y", &rec));
+        EXPECT_EQ(rec.status, PropertyOverrideStatus::Unresolved);
+        ASSERT_TRUE(rec.raw_json.has_value());
+        EXPECT_DOUBLE_EQ(rec.raw_json->get<double>(), 1e60);
+        Object::Delete(world);
+    }
+
+    // Step 2: Restore Cam in the source asset to a Camera3D with fov_y = 75.0f and z_far = 1000.0f.
+    {
+        auto* rig = Object::New<Node3D>();
+        rig->SetName("Rig");
+        auto* cam = Object::New<Camera3D>();
+        cam->SetName("Cam");
+        cam->SetPosition(Vector3(2.0, 3.0, 4.0));
+        cam->SetFovy(75.0f);
+        cam->SetFar(1000.0f);
+        auto* aux_cam = Object::New<Camera3D>();
+        aux_cam->SetName("AuxCam");
+        aux_cam->SetFovy(55.0f);
+        rig->AddChild(cam);
+        rig->AddChild(aux_cam);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(rig));
+        Object::Delete(rig);
+        ASSERT_TRUE(ResourceSaver::Save(packed, rig_path));
+    }
+
+    // Step 3: Reloading the v4 world must succeed, preserving all three incompatible payloads as Rejected.
+    auto reloaded_world_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(reloaded_world_scene.IsValid());
+    EXPECT_FLOAT_EQ(
+            reloaded_world_scene->GetInheritedProperty(NodePath("RigInst/Cam"), "fov_y").convert<float>(),
+            75.0f);
+    EXPECT_FLOAT_EQ(
+            reloaded_world_scene->GetInheritedProperty(NodePath("RigInst/Cam"), "z_far").convert<float>(),
+            1000.0f);
+    EXPECT_TRUE(
+            reloaded_world_scene->GetInheritedProperty(NodePath("RigInst/Cam"), "position")
+                    .convert<Vector3>()
+                    .isApprox(Vector3(2.0, 3.0, 4.0), 1.0e-5));
+
+    Node* world = reloaded_world_scene->Instantiate();
+    ASSERT_NE(world, nullptr);
+    Node* rig_inst = world->GetNodeOrNull(NodePath("RigInst"));
+    auto* cam = Object::PointerCastTo<Camera3D>(rig_inst->GetNodeOrNull(NodePath("Cam")));
+    auto* aux_cam = Object::PointerCastTo<Camera3D>(rig_inst->GetNodeOrNull(NodePath("AuxCam")));
+    ASSERT_NE(rig_inst, nullptr);
+    ASSERT_NE(cam, nullptr);
+    ASSERT_NE(aux_cam, nullptr);
+
+    EXPECT_FLOAT_EQ(cam->GetFovy(), 75.0f);
+    EXPECT_FLOAT_EQ(cam->GetFar(), 1000.0f);
+    EXPECT_TRUE(cam->GetPosition().isApprox(Vector3(2.0, 3.0, 4.0), 1.0e-5));
+
+    PropertyOverride rec;
+    ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "fov_y", &rec));
+    EXPECT_EQ(rec.status, PropertyOverrideStatus::Rejected);
+    EXPECT_FALSE(rec.value.is_valid());
+    ASSERT_TRUE(rec.raw_json.has_value());
+    EXPECT_DOUBLE_EQ(rec.raw_json->get<double>(), 1e60);
+
+    ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "position", &rec));
+    EXPECT_EQ(rec.status, PropertyOverrideStatus::Rejected);
+    EXPECT_FALSE(rec.value.is_valid());
+    ASSERT_TRUE(rec.raw_json.has_value());
+    ASSERT_TRUE(rec.raw_json->is_object());
+    EXPECT_TRUE(rec.raw_json->contains("red"));
+
+    ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "z_far", &rec));
+    EXPECT_EQ(rec.status, PropertyOverrideStatus::Rejected);
+    EXPECT_FALSE(rec.value.is_valid());
+    ASSERT_TRUE(rec.raw_json.has_value());
+    EXPECT_TRUE(rec.raw_json->is_null());
+
+    // Re-packing and saving preserves raw rejected JSON payloads verbatim on disk.
+    auto repacked = MakeRef<PackedScene>();
+    ASSERT_TRUE(repacked->Pack(world));
+    ASSERT_TRUE(ResourceSaver::Save(repacked, resaved_world_path));
+    const Json resaved = LoadJsonFile(project_settings.GlobalizePath(resaved_world_path));
+    ASSERT_TRUE(resaved["__NODES__"][1].contains("overrides"));
+    EXPECT_DOUBLE_EQ(resaved["__NODES__"][1]["overrides"]["Cam"]["fov_y"].get<double>(), 1e60);
+    EXPECT_TRUE(resaved["__NODES__"][1]["overrides"]["Cam"]["position"].contains("red"));
+    EXPECT_TRUE(resaved["__NODES__"][1]["overrides"]["Cam"]["z_far"].is_null());
+
+    // Clear + Undo, Overwrite + Undo, and failed Rebind must all preserve Rejected status and raw_json.
+    SceneCommandStack stack;
+    EXPECT_FALSE(stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
+            rig_inst->GetInstanceId(), NodePath("Cam"), "fov_y", NodePath("AuxCam"), "fov_y")));
+    EXPECT_FLOAT_EQ(aux_cam->GetFovy(), 55.0f);
+    ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "fov_y", &rec));
+    EXPECT_EQ(rec.status, PropertyOverrideStatus::Rejected);
+    ASSERT_TRUE(rec.raw_json.has_value());
+    EXPECT_DOUBLE_EQ(rec.raw_json->get<double>(), 1e60);
+
+    ASSERT_TRUE(stack.Execute(std::make_unique<ClearPropertyOverrideCommand>(
+            rig_inst->GetInstanceId(), NodePath("Cam"), "fov_y")));
+    EXPECT_FALSE(rig_inst->HasPropertyOverride(NodePath("Cam"), "fov_y"));
+    ASSERT_TRUE(stack.Undo());
+    ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "fov_y", &rec));
+    EXPECT_EQ(rec.status, PropertyOverrideStatus::Rejected);
+    ASSERT_TRUE(rec.raw_json.has_value());
+    EXPECT_DOUBLE_EQ(rec.raw_json->get<double>(), 1e60);
+
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+            cam->GetInstanceId(), "fov_y", Variant(60.0f), false)));
+    EXPECT_FLOAT_EQ(cam->GetFovy(), 60.0f);
+    ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "fov_y", &rec));
+    EXPECT_EQ(rec.status, PropertyOverrideStatus::Applied);
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_FLOAT_EQ(cam->GetFovy(), 75.0f);
+    ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "fov_y", &rec));
+    EXPECT_EQ(rec.status, PropertyOverrideStatus::Rejected);
+    ASSERT_TRUE(rec.raw_json.has_value());
+    EXPECT_DOUBLE_EQ(rec.raw_json->get<double>(), 1e60);
+
+    Object::Delete(world);
+}
+
+TEST_F(TestResourceFormatScene, p13d_restored_nested_raw_json_override_matches_inherited_query_and_revert) {
+    using namespace gobot;
+
+    // 1. Leaf asset starts with Cam as a plain Node3D (missing fov_y).
+    auto leaf = MakeRef<PackedScene>();
+    {
+        auto* leaf_root = Object::New<Node3D>();
+        leaf_root->SetName("Leaf");
+        auto* cam_placeholder = Object::New<Node3D>();
+        cam_placeholder->SetName("Cam");
+        leaf_root->AddChild(cam_placeholder);
+        ASSERT_TRUE(leaf->Pack(leaf_root));
+        Object::Delete(leaf_root);
+    }
+
+    // 2. Mid asset instantiates leaf and carries an unresolved raw_json override fov_y = 65.
+    auto mid = MakeRef<PackedScene>();
+    {
+        SceneState::NodeData mid_root;
+        mid_root.type = "Node3D";
+        mid_root.name = "Mid";
+        mid_root.parent = -1;
+        mid_root.instance = leaf;
+        mid_root.overrides.push_back({
+                NodePath("Cam"),
+                "fov_y",
+                Variant(),
+                Json(65.0),
+                PropertyOverrideStatus::Unresolved});
+        mid->GetState()->AddNode(mid_root);
+    }
+
+    // 3. Outer world instantiates mid with an outer override fov_y = 50.
+    auto world_scene = MakeRef<PackedScene>();
+    {
+        SceneState::NodeData world_root;
+        world_root.type = "Node3D";
+        world_root.name = "World";
+        world_root.parent = -1;
+        world_scene->GetState()->AddNode(world_root);
+
+        SceneState::NodeData mid_inst;
+        mid_inst.type = "Node3D";
+        mid_inst.name = "MidInst";
+        mid_inst.parent = 0;
+        mid_inst.instance = mid;
+        mid_inst.overrides.push_back({
+                NodePath("Cam"),
+                "fov_y",
+                Variant(50.0f),
+                std::nullopt,
+                PropertyOverrideStatus::Applied});
+        world_scene->GetState()->AddNode(mid_inst);
+    }
+
+    // Prime caches while Cam is still a plain Node3D.
+    EXPECT_FALSE(mid->TryGetInheritedProperty(NodePath("Cam"), "fov_y", nullptr));
+
+    // 4. Restore Cam in memory on leaf to Camera3D with default fov_y = 75.
+    {
+        auto* restored_leaf = Object::New<Node3D>();
+        restored_leaf->SetName("Leaf");
+        auto* restored_cam = Object::New<Camera3D>();
+        restored_cam->SetName("Cam");
+        restored_cam->SetFovy(75.0f);
+        restored_leaf->AddChild(restored_cam);
+        ASSERT_TRUE(leaf->Pack(restored_leaf));
+        Object::Delete(restored_leaf);
+    }
+
+    // 5. Direct instantiation of mid AND inherited query on mid MUST agree on fov_y = 65.
+    {
+        Node* mid_node = mid->Instantiate();
+        ASSERT_NE(mid_node, nullptr);
+        auto* mid_cam = Object::PointerCastTo<Camera3D>(mid_node->GetNodeOrNull(NodePath("Cam")));
+        ASSERT_NE(mid_cam, nullptr);
+        EXPECT_FLOAT_EQ(mid_cam->GetFovy(), 65.0f);
+        Object::Delete(mid_node);
+    }
+
+    Variant mid_inherited;
+    ASSERT_TRUE(mid->TryGetInheritedProperty(NodePath("Cam"), "fov_y", &mid_inherited));
+    EXPECT_FLOAT_EQ(mid_inherited.convert<float>(), 65.0f);
+
+    // 6. Outer world instantiation, inherited query, and Revert to Source MUST also yield 65 (not 75).
+    Node* world = world_scene->Instantiate();
+    ASSERT_NE(world, nullptr);
+    Node* mid_inst_node = world->GetNodeOrNull(NodePath("MidInst"));
+    auto* world_cam = Object::PointerCastTo<Camera3D>(world->GetNodeOrNull(NodePath("MidInst/Cam")));
+    ASSERT_NE(mid_inst_node, nullptr);
+    ASSERT_NE(world_cam, nullptr);
+    EXPECT_FLOAT_EQ(world_cam->GetFovy(), 50.0f);
+
+    Variant outer_inherited;
+    ASSERT_TRUE(mid_inst_node->TryGetInheritedProperty(NodePath("Cam"), "fov_y", &outer_inherited));
+    EXPECT_FLOAT_EQ(outer_inherited.convert<float>(), 65.0f);
+
+    ASSERT_TRUE(mid_inst_node->ClearPropertyOverride(NodePath("Cam"), "fov_y"));
+    EXPECT_FLOAT_EQ(world_cam->GetFovy(), 65.0f);
+
+    Object::Delete(world);
+}
+
+TEST_F(TestResourceFormatScene, p13d_invalid_matrix_override_payload_preserved_as_rejected) {
+    using namespace gobot;
+
+    const std::string rig_path = "res://p13d_bad_matrix_rig.jscn";
+    const std::string world_path = "res://p13d_bad_matrix_world.jscn";
+    const std::string resaved_path = "res://p13d_bad_matrix_world_resaved.jscn";
+
+    {
+        auto* rig = Object::New<Node3D>();
+        rig->SetName("Rig");
+        auto* cam = Object::New<Node3D>();
+        cam->SetName("Cam");
+        cam->SetPosition(Vector3(2.0, 3.0, 4.0));
+        auto* aux = Object::New<Node3D>();
+        aux->SetName("Aux");
+        aux->SetPosition(Vector3(5.0, 6.0, 7.0));
+        aux->SetScale(Vector3(1.5, 2.5, 3.5));
+        rig->AddChild(cam);
+        rig->AddChild(aux);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(rig));
+        Object::Delete(rig);
+        ASSERT_TRUE(ResourceSaver::Save(packed, rig_path));
+    }
+
+    {
+        const std::string world_json_text = R"JSON({
+    "__VERSION__": 4,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [
+        {
+            "__ID__": "1_rig",
+            "__PATH__": "res://p13d_bad_matrix_rig.jscn",
+            "__TYPE__": "PackedScene"
+        }
+    ],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {
+            "name": "World",
+            "parent": -1,
+            "properties": {},
+            "type": "Node3D"
+        },
+        {
+            "instance": "ExtResource(1_rig)",
+            "name": "RigInst",
+            "overrides": {
+                "Cam": {
+                    "position": {
+                        "matrix_data": {
+                            "rows": 3,
+                            "cols": 1,
+                            "storage": [1.0, 2.0]
+                        }
+                    }
+                },
+                "Aux": {
+                    "position": {
+                        "matrix_data": {
+                            "rows": 2,
+                            "cols": 1,
+                            "storage": [1.0, 2.0]
+                        }
+                    },
+                    "scale": {}
+                }
+            },
+            "parent": 0,
+            "type": "Node3D"
+        }
+    ]
+}
+)JSON";
+        std::ofstream out(project_settings.GlobalizePath(world_path),
+                          std::ios::binary | std::ios::trunc);
+        out << world_json_text;
+    }
+
+    auto world_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(world_scene.IsValid());
+
+    // Inherited queries must retain the untouched source positions and scale.
+    EXPECT_TRUE(world_scene->GetInheritedProperty(NodePath("RigInst/Cam"), "position")
+                        .convert<Vector3>()
+                        .isApprox(Vector3(2.0, 3.0, 4.0), 1.0e-5));
+    EXPECT_TRUE(world_scene->GetInheritedProperty(NodePath("RigInst/Aux"), "position")
+                        .convert<Vector3>()
+                        .isApprox(Vector3(5.0, 6.0, 7.0), 1.0e-5));
+    EXPECT_TRUE(world_scene->GetInheritedProperty(NodePath("RigInst/Aux"), "scale")
+                        .convert<Vector3>()
+                        .isApprox(Vector3(1.5, 2.5, 3.5), 1.0e-5));
+
+    Node* world = world_scene->Instantiate();
+    ASSERT_NE(world, nullptr);
+    Node* rig_inst = world->GetNodeOrNull(NodePath("RigInst"));
+    auto* cam = Object::PointerCastTo<Node3D>(rig_inst->GetNodeOrNull(NodePath("Cam")));
+    auto* aux = Object::PointerCastTo<Node3D>(rig_inst->GetNodeOrNull(NodePath("Aux")));
+    ASSERT_NE(rig_inst, nullptr);
+    ASSERT_NE(cam, nullptr);
+    ASSERT_NE(aux, nullptr);
+
+    EXPECT_TRUE(cam->GetPosition().isApprox(Vector3(2.0, 3.0, 4.0), 1.0e-5));
+    EXPECT_TRUE(aux->GetPosition().isApprox(Vector3(5.0, 6.0, 7.0), 1.0e-5));
+    EXPECT_TRUE(aux->GetScale().isApprox(Vector3(1.5, 2.5, 3.5), 1.0e-5));
+
+    PropertyOverride rec;
+    ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "position", &rec));
+    EXPECT_EQ(rec.status, PropertyOverrideStatus::Rejected);
+    EXPECT_FALSE(rec.value.is_valid());
+    ASSERT_TRUE(rec.raw_json.has_value());
+    EXPECT_EQ((*rec.raw_json)["matrix_data"]["rows"].get<int>(), 3);
+    EXPECT_EQ((*rec.raw_json)["matrix_data"]["storage"].size(), 2u);
+
+    ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Aux"), "position", &rec));
+    EXPECT_EQ(rec.status, PropertyOverrideStatus::Rejected);
+    EXPECT_FALSE(rec.value.is_valid());
+    ASSERT_TRUE(rec.raw_json.has_value());
+    EXPECT_EQ((*rec.raw_json)["matrix_data"]["rows"].get<int>(), 2);
+
+    ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Aux"), "scale", &rec));
+    EXPECT_EQ(rec.status, PropertyOverrideStatus::Rejected);
+    EXPECT_FALSE(rec.value.is_valid());
+    ASSERT_TRUE(rec.raw_json.has_value());
+    EXPECT_TRUE(rec.raw_json->is_object() && rec.raw_json->empty());
+
+    // Re-pack and resave must preserve all three rejected JSON payloads verbatim.
+    auto repacked = MakeRef<PackedScene>();
+    ASSERT_TRUE(repacked->Pack(world));
+    ASSERT_TRUE(ResourceSaver::Save(repacked, resaved_path));
+    const Json resaved = LoadJsonFile(project_settings.GlobalizePath(resaved_path));
+    EXPECT_EQ(resaved["__NODES__"][1]["overrides"]["Cam"]["position"]["matrix_data"]["storage"].size(), 2u);
+    EXPECT_EQ(resaved["__NODES__"][1]["overrides"]["Aux"]["position"]["matrix_data"]["rows"].get<int>(), 2);
+    EXPECT_TRUE(resaved["__NODES__"][1]["overrides"]["Aux"]["scale"].empty());
+
+    Object::Delete(world);
+}
+
+TEST_F(TestResourceFormatScene, p13d_partial_compound_override_rejected_consistently_and_clamped_inherited_light_range) {
+    using namespace gobot;
+
+    const std::string light_base_path = "res://p13d_light_base.jscn";
+    const std::string world_direct_path = "res://p13d_world_partial_color_direct.jscn";
+    const std::string world_raw_path = "res://p13d_world_partial_color_raw.jscn";
+    const std::string mid_clamped_path = "res://p13d_mid_clamped_range.jscn";
+    const std::string spot_base_path = "res://p13d_spot_base.jscn";
+    const std::string spot_mid_path = "res://p13d_spot_mid.jscn";
+    const std::string plain_clamped_path = "res://p13d_plain_clamped_light.jscn";
+
+    // 1. Base PointLight3D asset with distinct non-default color and range.
+    {
+        auto* root = Object::New<PointLight3D>();
+        root->SetName("Lamp");
+        root->SetColor(Color(0.2f, 0.4f, 0.6f, 0.8f));
+        root->SetRange(10.0);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        ASSERT_TRUE(ResourceSaver::Save(packed, light_base_path));
+        Object::Delete(root);
+    }
+
+    // 2. Direct v4 load of partial Color override {"red": 0.25} must reject instead of default-filling G/B/A.
+    {
+        const char* json_text = R"JSON(
+{
+    "__VERSION__": 4,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [
+        { "__ID__": "1_lamp", "__PATH__": "res://p13d_light_base.jscn", "__TYPE__": "PackedScene" }
+    ],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        { "name": "World", "parent": -1, "properties": {}, "type": "Node3D" },
+        {
+            "instance": "ExtResource(1_lamp)",
+            "name": "LampInst",
+            "overrides": {
+                ".": {
+                    "color": { "red": 0.25 }
+                }
+            },
+            "parent": 0,
+            "type": "PointLight3D"
+        }
+    ]
+}
+)JSON";
+        std::ofstream out(project_settings.GlobalizePath(world_direct_path),
+                          std::ios::binary | std::ios::trunc);
+        out << json_text;
+    }
+
+    auto world_direct = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_direct_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(world_direct.IsValid());
+    Node* direct_root = world_direct->Instantiate();
+    ASSERT_NE(direct_root, nullptr);
+    auto* direct_lamp = Object::PointerCastTo<PointLight3D>(direct_root->GetNodeOrNull(NodePath("LampInst")));
+    ASSERT_NE(direct_lamp, nullptr);
+    EXPECT_NEAR(direct_lamp->GetColor().red(), 0.2f, 1.0e-5f);
+    EXPECT_NEAR(direct_lamp->GetColor().green(), 0.4f, 1.0e-5f);
+    EXPECT_NEAR(direct_lamp->GetColor().blue(), 0.6f, 1.0e-5f);
+    EXPECT_NEAR(direct_lamp->GetColor().alpha(), 0.8f, 1.0e-5f);
+
+    PropertyOverride direct_rec;
+    ASSERT_TRUE(direct_lamp->TryGetPropertyOverrideRecord(NodePath("."), "color", &direct_rec));
+    EXPECT_EQ(direct_rec.status, PropertyOverrideStatus::Rejected);
+    EXPECT_FALSE(direct_rec.value.is_valid());
+    ASSERT_TRUE(direct_rec.raw_json.has_value());
+    EXPECT_EQ(direct_rec.raw_json->size(), 1u);
+    EXPECT_NEAR((*direct_rec.raw_json)["red"].get<double>(), 0.25, 1.0e-6);
+    Object::Delete(direct_root);
+
+    // 3. Raw JSON restore of the exact same partial Color payload must reject identically.
+    {
+        const char* json_text = R"JSON(
+{
+    "__VERSION__": 4,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [
+        { "__ID__": "1_lamp", "__PATH__": "res://p13d_light_base.jscn", "__TYPE__": "PackedScene" }
+    ],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        { "name": "World", "parent": -1, "properties": {}, "type": "Node3D" },
+        {
+            "instance": "ExtResource(1_lamp)",
+            "name": "LampInst",
+            "overrides": {
+                "MissingLamp": {
+                    "color": { "red": 0.25 }
+                }
+            },
+            "parent": 0,
+            "type": "PointLight3D"
+        }
+    ]
+}
+)JSON";
+        std::ofstream out(project_settings.GlobalizePath(world_raw_path),
+                          std::ios::binary | std::ios::trunc);
+        out << json_text;
+    }
+
+    auto world_raw = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_raw_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(world_raw.IsValid());
+    Node* raw_root = world_raw->Instantiate();
+    ASSERT_NE(raw_root, nullptr);
+    auto* raw_lamp = Object::PointerCastTo<PointLight3D>(raw_root->GetNodeOrNull(NodePath("LampInst")));
+    ASSERT_NE(raw_lamp, nullptr);
+    RebindPropertyOverrideCommand rebind_partial(
+            raw_lamp->GetInstanceId(), NodePath("MissingLamp"), "color", NodePath("."), "color");
+    EXPECT_FALSE(rebind_partial.Do());
+    EXPECT_NEAR(raw_lamp->GetColor().red(), 0.2f, 1.0e-5f);
+    EXPECT_NEAR(raw_lamp->GetColor().green(), 0.4f, 1.0e-5f);
+    PropertyOverride raw_rec;
+    ASSERT_TRUE(raw_lamp->TryGetPropertyOverrideRecord(NodePath("MissingLamp"), "color", &raw_rec));
+    EXPECT_EQ(raw_rec.status, PropertyOverrideStatus::Unresolved);
+    Object::Delete(raw_root);
+
+    // 4. Clamped PointLight3D.range (-3.0 -> 0.001) must match between live node and inherited query.
+    {
+        const char* json_text = R"JSON(
+{
+    "__VERSION__": 4,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [
+        { "__ID__": "1_lamp", "__PATH__": "res://p13d_light_base.jscn", "__TYPE__": "PackedScene" }
+    ],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {
+            "instance": "ExtResource(1_lamp)",
+            "name": "LampVariant",
+            "overrides": {
+                ".": {
+                    "range": -3.0
+                }
+            },
+            "parent": -1,
+            "type": "PointLight3D"
+        }
+    ]
+}
+)JSON";
+        std::ofstream out(project_settings.GlobalizePath(mid_clamped_path),
+                          std::ios::binary | std::ios::trunc);
+        out << json_text;
+    }
+
+    auto mid_clamped = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(mid_clamped_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(mid_clamped.IsValid());
+    Node* mid_inst = mid_clamped->Instantiate();
+    ASSERT_NE(mid_inst, nullptr);
+    auto* mid_lamp = Object::PointerCastTo<PointLight3D>(mid_inst);
+    ASSERT_NE(mid_lamp, nullptr);
+    EXPECT_NEAR(mid_lamp->GetRange(), 0.001, 1.0e-6);
+    EXPECT_NEAR(mid_clamped->GetInheritedProperty(NodePath("."), "range").convert<double>(), 0.001, 1.0e-6);
+    Variant authored_range;
+    ASSERT_TRUE(mid_clamped->TryGetAuthoredInheritedProperty(NodePath("."), "range", &authored_range));
+    EXPECT_NEAR(authored_range.convert<double>(), -3.0, 1.0e-6);
+    Object::Delete(mid_inst);
+
+    // Outer instance inheriting mid_clamped must also see effective range 0.001 via Node::GetInheritedProperty,
+    // AND wrapping mid_clamped in an additional nested PackedScene layer must preserve raw authored -3.0 separately.
+    Node* outer_lamp = mid_clamped->Instantiate();
+    ASSERT_NE(outer_lamp, nullptr);
+    outer_lamp->SetSceneInstance(mid_clamped);
+    EXPECT_NEAR(Object::PointerCastTo<PointLight3D>(outer_lamp)->GetRange(), 0.001, 1.0e-6);
+    EXPECT_NEAR(outer_lamp->GetInheritedProperty(NodePath("."), "range").convert<double>(), 0.001, 1.0e-6);
+
+    auto* nested_world_root = Object::New<Node3D>();
+    nested_world_root->SetName("NestedWorld");
+    nested_world_root->AddChild(outer_lamp);
+    auto nested_wrapper = MakeRef<PackedScene>();
+    ASSERT_TRUE(nested_wrapper->Pack(nested_world_root));
+    Object::Delete(nested_world_root);
+
+    Variant nested_authored_range;
+    ASSERT_TRUE(nested_wrapper->TryGetAuthoredInheritedProperty(
+            NodePath("LampVariant"), "range", &nested_authored_range));
+    EXPECT_NEAR(nested_authored_range.convert<double>(), -3.0, 1.0e-6);
+    EXPECT_NEAR(nested_wrapper->GetInheritedProperty(NodePath("LampVariant"), "range").convert<double>(),
+                0.001,
+                1.0e-6);
+    Node* nested_inst = nested_wrapper->Instantiate();
+    ASSERT_NE(nested_inst, nullptr);
+    auto* nested_lamp = Object::PointerCastTo<PointLight3D>(nested_inst->GetNodeOrNull(NodePath("LampVariant")));
+    ASSERT_NE(nested_lamp, nullptr);
+    EXPECT_NEAR(nested_lamp->GetRange(), 0.001, 1.0e-6);
+    Object::Delete(nested_inst);
+
+    // 5. SpotLight3D combining clamped non-coupled range (-3 -> 0.001) and coupled inner_angle (clamped by outer_angle):
+    //    evaluating coupled inner_angle must NOT wipe out effective range = 0.001.
+    {
+        auto* spot = Object::New<SpotLight3D>();
+        spot->SetName("Spot");
+        spot->SetOuterAngle(40.0);
+        spot->SetInnerAngle(25.0);
+        spot->SetRange(10.0);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(spot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, spot_base_path));
+        Object::Delete(spot);
+
+        const char* json_text = R"JSON(
+{
+    "__VERSION__": 4,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [
+        { "__ID__": "1_spot", "__PATH__": "res://p13d_spot_base.jscn", "__TYPE__": "PackedScene" }
+    ],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {
+            "instance": "ExtResource(1_spot)",
+            "name": "SpotVariant",
+            "overrides": {
+                ".": {
+                    "range": -3.0,
+                    "outer_angle": 10.0
+                }
+            },
+            "parent": -1,
+            "type": "SpotLight3D"
+        }
+    ]
+}
+)JSON";
+        std::ofstream out(project_settings.GlobalizePath(spot_mid_path),
+                          std::ios::binary | std::ios::trunc);
+        out << json_text;
+    }
+
+    auto spot_mid = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(spot_mid_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(spot_mid.IsValid());
+    EXPECT_NEAR(spot_mid->GetInheritedProperty(NodePath("."), "inner_angle").convert<double>(), 10.0, 1.0e-6);
+    EXPECT_NEAR(spot_mid->GetInheritedProperty(NodePath("."), "range").convert<double>(), 0.001, 1.0e-6);
+
+    // Wrapping spot_mid in an outer instance that relaxes outer_angle preserves authored range (-3.0) and
+    // authored inner_angle (25.0) while matching Instantiate() effective values (range=0.001, inner_angle=10.0).
+    {
+        Node* spot_inst = spot_mid->Instantiate();
+        ASSERT_NE(spot_inst, nullptr);
+        spot_inst->SetSceneInstance(spot_mid);
+        ASSERT_TRUE(spot_inst->SetPropertyOverride(NodePath("."), "outer_angle", 35.0));
+        auto spot_outer = MakeRef<PackedScene>();
+        ASSERT_TRUE(spot_outer->Pack(spot_inst));
+        Object::Delete(spot_inst);
+
+        Variant outer_authored_range;
+        ASSERT_TRUE(spot_outer->TryGetAuthoredInheritedProperty(NodePath("."), "range", &outer_authored_range));
+        EXPECT_NEAR(outer_authored_range.convert<double>(), -3.0, 1.0e-6);
+        EXPECT_NEAR(spot_outer->GetInheritedProperty(NodePath("."), "range").convert<double>(), 0.001, 1.0e-6);
+
+        Variant outer_authored_inner;
+        ASSERT_TRUE(spot_outer->TryGetAuthoredInheritedProperty(NodePath("."), "inner_angle", &outer_authored_inner));
+        EXPECT_NEAR(outer_authored_inner.convert<double>(), 25.0, 1.0e-6);
+        EXPECT_NEAR(spot_outer->GetInheritedProperty(NodePath("."), "inner_angle").convert<double>(), 10.0, 1.0e-6);
+
+        Node* spot_outer_inst = spot_outer->Instantiate();
+        ASSERT_NE(spot_outer_inst, nullptr);
+        auto* spot_node = Object::PointerCastTo<SpotLight3D>(spot_outer_inst);
+        ASSERT_NE(spot_node, nullptr);
+        EXPECT_NEAR(spot_node->GetRange(), 0.001, 1.0e-6);
+        EXPECT_NEAR(spot_node->GetInnerAngle(), 10.0, 1.0e-6);
+        EXPECT_NEAR(spot_node->GetOuterAngle(), 35.0, 1.0e-6);
+        Object::Delete(spot_outer_inst);
+    }
+
+    // 6. Plain non-instance PointLight3D with out-of-range authored range in JSON also reports clamped 0.001.
+    {
+        const char* json_text = R"JSON(
+{
+    "__VERSION__": 4,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {
+            "name": "PlainLamp",
+            "parent": -1,
+            "properties": { "range": -3.0 },
+            "type": "PointLight3D"
+        }
+    ]
+}
+)JSON";
+        std::ofstream out(project_settings.GlobalizePath(plain_clamped_path),
+                          std::ios::binary | std::ios::trunc);
+        out << json_text;
+    }
+    auto plain_clamped = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(plain_clamped_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(plain_clamped.IsValid());
+    EXPECT_NEAR(plain_clamped->GetInheritedProperty(NodePath("."), "range").convert<double>(), 0.001, 1.0e-6);
+}
+
+TEST_F(TestResourceFormatScene, p13d_inherited_cache_replays_dependent_joint_position_after_limit_overrides) {
+    using namespace gobot;
+
+    const std::string base_path = "res://p13d_cont_joint_base.jscn";
+    const std::string mid_wide_path = "res://p13d_cont_joint_mid_wide.jscn";
+    const std::string mid_tight_path = "res://p13d_cont_joint_mid_tight.jscn";
+    const std::string mid_default_path = "res://p13d_cont_joint_mid_default.jscn";
+
+    // Base asset: Continuous joint at position 5.0 / initial 4.0 with default [-1, 1] limits.
+    {
+        auto* joint = Object::New<Joint3D>();
+        joint->SetName("Joint");
+        joint->SetJointType(JointType::Continuous);
+        joint->SetLowerLimit(-1.0);
+        joint->SetUpperLimit(1.0);
+        joint->SetJointPosition(5.0);
+        joint->SetInitialPosition(4.0);
+        ASSERT_NEAR(joint->GetJointPosition(), 5.0, 1.0e-6);
+        ASSERT_NEAR(joint->GetInitialPosition(), 4.0, 1.0e-6);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(joint));
+        ASSERT_TRUE(ResourceSaver::Save(packed, base_path));
+        Object::Delete(joint);
+    }
+
+    auto base_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(base_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(base_scene.IsValid());
+
+    // 1. Mid variant changes Continuous -> Revolute and widens limits to [0, 10] without overriding positions.
+    //    Instantiate() preserves joint_position=5.0 and initial_position=4.0; InheritedPropertyCache and outer Revert
+    //    must agree (5.0 / 4.0, never the transiently clamped 1.0).
+    {
+        Node* mid_node = base_scene->Instantiate();
+        ASSERT_NE(mid_node, nullptr);
+        mid_node->SetSceneInstance(base_scene);
+        ASSERT_TRUE(mid_node->SetPropertyOverride(NodePath("."), "joint_type", JointType::Revolute));
+        ASSERT_TRUE(mid_node->SetPropertyOverride(NodePath("."), "lower_limit", 0.0));
+        ASSERT_TRUE(mid_node->SetPropertyOverride(NodePath("."), "upper_limit", 10.0));
+        auto* mid_joint = Object::PointerCastTo<Joint3D>(mid_node);
+        ASSERT_NE(mid_joint, nullptr);
+        EXPECT_NEAR(mid_joint->GetJointPosition(), 5.0, 1.0e-6);
+        EXPECT_NEAR(mid_joint->GetInitialPosition(), 4.0, 1.0e-6);
+
+        auto packed_mid = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_mid->Pack(mid_node));
+        ASSERT_TRUE(ResourceSaver::Save(packed_mid, mid_wide_path));
+        Object::Delete(mid_node);
+    }
+
+    auto mid_wide = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(mid_wide_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(mid_wide.IsValid());
+    EXPECT_NEAR(mid_wide->GetInheritedProperty(NodePath("."), "joint_position").convert<double>(), 5.0, 1.0e-6);
+    EXPECT_NEAR(mid_wide->GetInheritedProperty(NodePath("."), "initial_position").convert<double>(), 4.0, 1.0e-6);
+
+    Node* mid_wide_inst = mid_wide->Instantiate();
+    ASSERT_NE(mid_wide_inst, nullptr);
+    auto* mid_wide_joint = Object::PointerCastTo<Joint3D>(mid_wide_inst);
+    ASSERT_NE(mid_wide_joint, nullptr);
+    EXPECT_NEAR(mid_wide_joint->GetJointPosition(), 5.0, 1.0e-6);
+    EXPECT_NEAR(mid_wide_joint->GetInitialPosition(), 4.0, 1.0e-6);
+
+    // Outer instance overrides joint_position to 6.0 and initial_position to 7.0, then Reverts to Source.
+    mid_wide_inst->SetSceneInstance(mid_wide);
+    ASSERT_TRUE(mid_wide_inst->SetPropertyOverride(NodePath("."), "joint_position", 6.0));
+    ASSERT_TRUE(mid_wide_inst->SetPropertyOverride(NodePath("."), "initial_position", 7.0));
+    EXPECT_NEAR(mid_wide_joint->GetJointPosition(), 6.0, 1.0e-6);
+    EXPECT_NEAR(mid_wide_joint->GetInitialPosition(), 7.0, 1.0e-6);
+    ASSERT_TRUE(mid_wide_inst->ClearPropertyOverride(NodePath("."), "joint_position"));
+    ASSERT_TRUE(mid_wide_inst->ClearPropertyOverride(NodePath("."), "initial_position"));
+    EXPECT_NEAR(mid_wide_joint->GetJointPosition(), 5.0, 1.0e-6);
+    EXPECT_NEAR(mid_wide_joint->GetInitialPosition(), 4.0, 1.0e-6);
+
+    // Wrapping mid_wide in another outer PackedScene that overrides only upper_limit=8.0 also retains 5.0.
+    ASSERT_TRUE(mid_wide_inst->SetPropertyOverride(NodePath("."), "upper_limit", 8.0));
+    auto outer_packed = MakeRef<PackedScene>();
+    ASSERT_TRUE(outer_packed->Pack(mid_wide_inst));
+    Object::Delete(mid_wide_inst);
+    EXPECT_NEAR(outer_packed->GetInheritedProperty(NodePath("."), "joint_position").convert<double>(), 5.0, 1.0e-6);
+    Node* outer_reinst = outer_packed->Instantiate();
+    ASSERT_NE(outer_reinst, nullptr);
+    EXPECT_NEAR(Object::PointerCastTo<Joint3D>(outer_reinst)->GetJointPosition(), 5.0, 1.0e-6);
+    Object::Delete(outer_reinst);
+
+    // 2. Mid variant tightening limits to [0, 3]: Instantiate(), cache, and Revert all agree on 3.0.
+    {
+        Node* tight_node = base_scene->Instantiate();
+        ASSERT_NE(tight_node, nullptr);
+        tight_node->SetSceneInstance(base_scene);
+        ASSERT_TRUE(tight_node->SetPropertyOverride(NodePath("."), "joint_type", JointType::Revolute));
+        ASSERT_TRUE(tight_node->SetPropertyOverride(NodePath("."), "lower_limit", 0.0));
+        ASSERT_TRUE(tight_node->SetPropertyOverride(NodePath("."), "upper_limit", 3.0));
+        auto packed_tight = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_tight->Pack(tight_node));
+        ASSERT_TRUE(ResourceSaver::Save(packed_tight, mid_tight_path));
+        Object::Delete(tight_node);
+    }
+    auto mid_tight = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(mid_tight_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(mid_tight.IsValid());
+    EXPECT_NEAR(mid_tight->GetInheritedProperty(NodePath("."), "joint_position").convert<double>(), 3.0, 1.0e-6);
+    Node* tight_inst = mid_tight->Instantiate();
+    ASSERT_NE(tight_inst, nullptr);
+    EXPECT_NEAR(Object::PointerCastTo<Joint3D>(tight_inst)->GetJointPosition(), 3.0, 1.0e-6);
+    tight_inst->SetSceneInstance(mid_tight);
+    ASSERT_TRUE(tight_inst->SetPropertyOverride(NodePath("."), "joint_position", 2.0));
+    ASSERT_TRUE(tight_inst->ClearPropertyOverride(NodePath("."), "joint_position"));
+    EXPECT_NEAR(Object::PointerCastTo<Joint3D>(tight_inst)->GetJointPosition(), 3.0, 1.0e-6);
+    Object::Delete(tight_inst);
+
+    // 3. Mid variant changing only Continuous -> Revolute (keeping default [-1, 1] limits): all agree on 1.0.
+    {
+        Node* def_node = base_scene->Instantiate();
+        ASSERT_NE(def_node, nullptr);
+        def_node->SetSceneInstance(base_scene);
+        ASSERT_TRUE(def_node->SetPropertyOverride(NodePath("."), "joint_type", JointType::Revolute));
+        auto packed_def = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_def->Pack(def_node));
+        ASSERT_TRUE(ResourceSaver::Save(packed_def, mid_default_path));
+        Object::Delete(def_node);
+    }
+    auto mid_default = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(mid_default_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(mid_default.IsValid());
+    EXPECT_NEAR(mid_default->GetInheritedProperty(NodePath("."), "joint_position").convert<double>(), 1.0, 1.0e-6);
+    Node* def_inst = mid_default->Instantiate();
+    ASSERT_NE(def_inst, nullptr);
+    EXPECT_NEAR(Object::PointerCastTo<Joint3D>(def_inst)->GetJointPosition(), 1.0, 1.0e-6);
+    Object::Delete(def_inst);
+}
+
+TEST_F(TestResourceFormatScene, p13d_v4_loader_rejects_instance_with_properties_while_v3_migrates_cleanly) {
+    using namespace gobot;
+
+    const std::string base_path = "res://p13d_v4_inst_props_base.jscn";
+    const std::string bad_v4_path = "res://p13d_v4_inst_props_rejected.jscn";
+    const std::string legacy_v3_path = "res://p13d_v3_inst_props_migrated.jscn";
+
+    {
+        auto* joint = Object::New<Joint3D>();
+        joint->SetName("Joint");
+        joint->SetJointType(JointType::Continuous);
+        joint->SetLowerLimit(-1.0);
+        joint->SetUpperLimit(1.0);
+        joint->SetJointPosition(5.0);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(joint));
+        ASSERT_TRUE(ResourceSaver::Save(packed, base_path));
+        Object::Delete(joint);
+    }
+
+    // 1. Hand-authored v4 scene with both "instance" and "properties" must be rejected cleanly.
+    {
+        const std::string bad_v4_json = R"JSON(
+{
+    "__VERSION__": 4,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [
+        {
+            "__ID__": "1_base",
+            "__TYPE__": "PackedScene",
+            "__PATH__": "res://p13d_v4_inst_props_base.jscn"
+        }
+    ],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {
+            "name": "JointInst",
+            "parent": -1,
+            "type": "Joint3D",
+            "instance": "ExtResource(1_base)",
+            "properties": {
+                "joint_type": "Revolute",
+                "lower_limit": 0.0,
+                "upper_limit": 10.0
+            }
+        }
+    ]
+}
+)JSON";
+        std::ofstream out(project_settings.GlobalizePath(bad_v4_path),
+                          std::ios::binary | std::ios::trunc);
+        out << bad_v4_json;
+    }
+
+    auto bad_v4 = ResourceLoader::Load(bad_v4_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace);
+    EXPECT_FALSE(bad_v4.IsValid());
+    EXPECT_FALSE(ResourceCache::Has(bad_v4_path));
+
+    // 2. Legacy v3 scene with "instance" and "properties" migrates cleanly to overrides["."],
+    //    and Instantiate(), InheritedPropertyCache, and outer Revert all agree on joint_position=5.0.
+    {
+        const std::string legacy_v3_json = R"JSON(
+{
+    "__VERSION__": 3,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [
+        {
+            "__ID__": "1_base",
+            "__TYPE__": "PackedScene",
+            "__PATH__": "res://p13d_v4_inst_props_base.jscn"
+        }
+    ],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {
+            "name": "JointInst",
+            "parent": -1,
+            "type": "Joint3D",
+            "instance": "ExtResource(1_base)",
+            "properties": {
+                "joint_type": "Revolute",
+                "lower_limit": 0.0,
+                "upper_limit": 10.0
+            }
+        }
+    ]
+}
+)JSON";
+        std::ofstream out(project_settings.GlobalizePath(legacy_v3_path),
+                          std::ios::binary | std::ios::trunc);
+        out << legacy_v3_json;
+    }
+
+    auto migrated = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(legacy_v3_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(migrated.IsValid());
+    EXPECT_NEAR(migrated->GetInheritedProperty(NodePath("."), "joint_position").convert<double>(), 5.0, 1.0e-6);
+
+    Node* inst = migrated->Instantiate();
+    ASSERT_NE(inst, nullptr);
+    auto* joint_inst = Object::PointerCastTo<Joint3D>(inst);
+    ASSERT_NE(joint_inst, nullptr);
+    EXPECT_NEAR(joint_inst->GetJointPosition(), 5.0, 1.0e-6);
+
+    inst->SetSceneInstance(migrated);
+    ASSERT_TRUE(inst->SetPropertyOverride(NodePath("."), "joint_position", 6.0));
+    EXPECT_NEAR(joint_inst->GetJointPosition(), 6.0, 1.0e-6);
+    ASSERT_TRUE(inst->ClearPropertyOverride(NodePath("."), "joint_position"));
+    EXPECT_NEAR(joint_inst->GetJointPosition(), 5.0, 1.0e-6);
+    Object::Delete(inst);
 }

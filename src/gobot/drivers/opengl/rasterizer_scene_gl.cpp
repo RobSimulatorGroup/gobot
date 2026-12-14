@@ -1040,7 +1040,7 @@ void GLRasterizerScene::UploadFrameUniforms(const RenderSceneSnapshot& scene,
 }
 
 GLRasterizerScene::MeshCacheEntry* GLRasterizerScene::GetOrCreateMesh(const VisualMeshRenderItem& item) {
-    const MeshSurfaceData* surface = item.GetSurface();
+    const MeshSurfaceGeometry* surface = item.GetSurface();
     if (surface == nullptr || surface->vertices.empty() || surface->indices.empty()) {
         return nullptr;
     }

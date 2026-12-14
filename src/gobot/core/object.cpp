@@ -16,6 +16,8 @@
 
 namespace gobot {
 
+const char* const PROPERTY_INFO_KEY = "PROPERTY_INFO_KEY";
+
 MetaData AddMetaPropertyInfo(const PropertyInfo& property_info) {
     return rttr::metadata(PROPERTY_INFO_KEY, property_info);
 }

@@ -34,7 +34,7 @@ std::uint32_t SensorNoiseModel::GetSeedOffset() const { return seed_offset_; }
 } // namespace gobot
 
 GOBOT_REGISTRATION {
-    Class_<gobot::SensorNoiseModel>("SensorNoiseModel")
+    Class_<gobot::SensorNoiseModel>("SensorNoiseModel")(RuntimeOwnedPropertySetters())
             .constructor()(CtorAsRawPtr)
             .property("white_noise_stddev", &gobot::SensorNoiseModel::GetWhiteNoiseStddev,
                       &gobot::SensorNoiseModel::SetWhiteNoiseStddev)

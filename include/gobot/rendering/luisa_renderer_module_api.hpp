@@ -13,14 +13,14 @@
 
 namespace gobot {
 
-inline constexpr std::uint32_t GOBOT_LUISA_RENDERER_ABI_VERSION = 5;
+inline constexpr std::uint32_t GOBOT_LUISA_RENDERER_ABI_VERSION = 6;
 
 constexpr std::uint64_t LuisaRendererDataLayout() {
     std::uint64_t hash = 1469598103934665603ULL;
     for (const std::size_t value : {
             sizeof(RealType), alignof(Matrix4), sizeof(RenderSceneSnapshot),
             sizeof(RenderViewSnapshot), sizeof(VisualMeshRenderItem),
-            sizeof(RenderMaterialSnapshot), sizeof(MeshSurfaceData),
+            sizeof(RenderMaterialSnapshot), sizeof(MeshSurfaceGeometry), sizeof(MeshGeometry),
             sizeof(RenderLightSnapshot), sizeof(SceneRendererSettings), sizeof(SceneRendererStats)}) {
         hash = (hash ^ value) * 1099511628211ULL;
     }

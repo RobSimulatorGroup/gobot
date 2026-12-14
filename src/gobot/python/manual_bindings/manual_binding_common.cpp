@@ -21,6 +21,8 @@ void RegisterManualCommonBindings(py::module_& module) {
 class NodeScript:
     """Base class for Python scripts attached to Gobot scene nodes."""
 
+    play_backend = None
+
     def __init__(self):
         self.node = None
         self.root = None

@@ -312,6 +312,8 @@ struct PyScene {
     PyScene& operator=(const PyScene&) = delete;
 };
 
+bool IsSceneScriptRuntimeMutation();
+
 struct PySceneTransaction {
     std::string name;
     EngineContext* context{nullptr};
@@ -334,7 +336,7 @@ struct PySceneTransaction {
     }
 
     PySceneTransaction& Enter() {
-        if (!ResolveContext().BeginSceneTransaction(name)) {
+        if (IsSceneScriptRuntimeMutation() || !ResolveContext().BeginSceneTransaction(name)) {
             throw std::runtime_error("failed to begin Gobot scene transaction '" + name + "'");
         }
         active = true;
@@ -395,6 +397,8 @@ Node* ActiveSceneRoot();
 std::uint64_t SceneEpochForContext(EngineContext* context);
 Node* SceneRootForContext(EngineContext& context);
 bool IsSceneScriptRuntimeMutation();
+bool IsNodeInSubtree(const Node* root, const Node* node);
+bool IsNodeAccessibleInActivePlayScript(const Node* node);
 EngineContext* ResolveHandleContext(EngineContext* context);
 EngineContext* ContextForNode(const Node* node);
 void ExecuteSetNodeProperty(Node* node, const std::string& property_name, Variant value);

@@ -35,6 +35,8 @@ public:
     void SetMotorStallEffort(RealType value);
     RealType GetMotorStallEffort() const;
 
+    [[nodiscard]] bool ShouldCloneForRuntimeScene() const override { return true; }
+
 private:
     std::uint32_t command_delay_steps_{0};
     RealType command_deadband_{0.0};

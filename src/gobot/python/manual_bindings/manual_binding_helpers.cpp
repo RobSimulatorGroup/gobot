@@ -111,6 +111,29 @@ bool IsSceneScriptRuntimeMutation() {
     return PythonScriptRunner::IsExecutingSceneScript();
 }
 
+bool IsNodeInSubtree(const Node* root, const Node* node) {
+    return root != nullptr && node != nullptr && (node == root || root->IsAncestorOf(node));
+}
+
+bool IsNodeAccessibleInActivePlayScript(const Node* node) {
+    if (!IsSceneScriptRuntimeMutation()) {
+        return true;
+    }
+    if (node == nullptr) {
+        return false;
+    }
+    Node* script_root = PythonScriptRunner::GetExecutingSceneScriptRoot();
+    if (script_root == nullptr) {
+        return true;
+    }
+    if (IsNodeInSubtree(script_root, node)) {
+        return true;
+    }
+    // Allow temporary detached nodes created by the script before attaching to the runtime tree,
+    // while blocking all nodes in the live SceneTree outside script_root and any edited scene tree.
+    return !node->IsInsideTree() && FindAppContextForSceneRoot(node) == nullptr;
+}
+
 std::string NodeTypeName(const PyNodeHandle& handle) {
     return std::string(handle.Resolve()->GetClassStringName());
 }
@@ -139,9 +162,22 @@ py::object GetNodeChild(PyNodeHandle& handle, int index) {
 }
 
 py::object FindNode(PyNodeHandle& handle, const std::string& path) {
-    Node* node = handle.Resolve()->GetNodeOrNull(NodePath(path));
+    Node* base = handle.Resolve();
+    Node* node = base->GetNodeOrNull(NodePath(path));
     if (node == nullptr) {
         return py::none();
+    }
+    if (IsSceneScriptRuntimeMutation()) {
+        Node* script_root = PythonScriptRunner::GetExecutingSceneScriptRoot();
+        if (script_root != nullptr) {
+            if (IsNodeInSubtree(script_root, base)) {
+                if (!IsNodeInSubtree(script_root, node)) {
+                    return py::none();
+                }
+            } else if (!IsNodeAccessibleInActivePlayScript(node)) {
+                return py::none();
+            }
+        }
     }
     return MakeTypedNodeObject(node,
                                PyNodeOwnership::Borrowed,
@@ -175,6 +211,9 @@ void NodeSetProperty(PyNodeHandle& handle, const std::string& name, const py::ha
         variant_value = PythonToVariantForType(value, property.get_type());
     }
     if (IsSceneScriptRuntimeMutation()) {
+        if (!IsNodeAccessibleInActivePlayScript(node)) {
+            throw std::runtime_error("cannot mutate a node outside the active play session runtime scene");
+        }
         if (!node->Set(name, variant_value)) {
             throw std::runtime_error("failed to set Gobot runtime node property '" + name + "'");
         }
@@ -189,6 +228,13 @@ py::object NodeAddChild(PyNodeHandle& handle, PyNodeHandle& child_handle, bool f
     Node* child = child_handle.Resolve();
     ScopedActiveAppContext scoped_context(handle.state ? handle.state->context : nullptr);
     if (IsSceneScriptRuntimeMutation()) {
+        if (!IsNodeAccessibleInActivePlayScript(node) || !IsNodeAccessibleInActivePlayScript(child)) {
+            throw std::runtime_error("cannot attach nodes outside the active play session runtime scene");
+        }
+        if (Node* script_root = PythonScriptRunner::GetExecutingSceneScriptRoot();
+            script_root != nullptr && child == script_root) {
+            throw std::invalid_argument("cannot reparent the active play session scene root");
+        }
         node->AddChild(child, force_readable_name);
         if (child->GetParent() != node) {
             throw std::runtime_error("failed to attach Gobot node");
@@ -212,6 +258,15 @@ py::object NodeRemoveChild(PyNodeHandle& handle, PyNodeHandle& child_handle, boo
     Node* node = handle.Resolve();
     Node* child = child_handle.Resolve();
     ScopedActiveAppContext scoped_context(handle.state ? handle.state->context : nullptr);
+    if (IsSceneScriptRuntimeMutation()) {
+        if (!IsNodeAccessibleInActivePlayScript(node) || !IsNodeAccessibleInActivePlayScript(child)) {
+            throw std::runtime_error("cannot remove nodes outside the active play session runtime scene");
+        }
+        if (Node* script_root = PythonScriptRunner::GetExecutingSceneScriptRoot();
+            script_root != nullptr && child == script_root) {
+            throw std::invalid_argument("cannot remove the active play session scene root");
+        }
+    }
     if (child->GetParent() != node) {
         throw std::invalid_argument("Gobot node '" + child->GetName() + "' is not a child of '" +
                                     node->GetName() + "'");
@@ -255,6 +310,13 @@ void NodeReparent(PyNodeHandle& handle, PyNodeHandle& parent_handle) {
                     : (handle.state ? handle.state->scene_epoch : 0);
     ScopedActiveAppContext scoped_context(target_context);
     if (IsSceneScriptRuntimeMutation()) {
+        if (!IsNodeAccessibleInActivePlayScript(node) || !IsNodeAccessibleInActivePlayScript(parent)) {
+            throw std::runtime_error("cannot reparent nodes outside the active play session runtime scene");
+        }
+        if (Node* script_root = PythonScriptRunner::GetExecutingSceneScriptRoot();
+            script_root != nullptr && node == script_root) {
+            throw std::invalid_argument("cannot reparent the active play session scene root");
+        }
         node->Reparent(parent);
         if (node->GetParent() != parent) {
             throw std::runtime_error("failed to reparent Gobot node");
@@ -269,8 +331,18 @@ void NodeReparent(PyNodeHandle& handle, PyNodeHandle& parent_handle) {
 }
 
 py::object NodeGetParent(PyNodeHandle& handle) {
-    Node* parent = handle.Resolve()->GetParent();
+    Node* node = handle.Resolve();
+    if (IsSceneScriptRuntimeMutation()) {
+        Node* script_root = PythonScriptRunner::GetExecutingSceneScriptRoot();
+        if (script_root != nullptr && node == script_root) {
+            return py::none();
+        }
+    }
+    Node* parent = node->GetParent();
     if (parent == nullptr) {
+        return py::none();
+    }
+    if (IsSceneScriptRuntimeMutation() && !IsNodeAccessibleInActivePlayScript(parent)) {
         return py::none();
     }
     return MakeTypedNodeObject(parent,
@@ -296,6 +368,9 @@ void NodeSetName(PyNodeHandle& handle, const std::string& name) {
     Node* node = handle.Resolve();
     ScopedActiveAppContext scoped_context(handle.state ? handle.state->context : nullptr);
     if (IsSceneScriptRuntimeMutation()) {
+        if (!IsNodeAccessibleInActivePlayScript(node)) {
+            throw std::runtime_error("cannot rename a node outside the active play session runtime scene");
+        }
         node->SetName(name);
     } else {
         ExecuteSceneMutation("rename_node", [&]() {
@@ -366,6 +441,10 @@ Node* PyNodeHandle::Resolve() const {
         ThrowReferenceError("Gobot node handle is invalid");
     }
     Node* node = TryResolve();
+    if (IsSceneScriptRuntimeMutation() && node != nullptr && !IsNodeAccessibleInActivePlayScript(node)) {
+        ThrowReferenceError("Gobot node handle '" + state->name_snapshot +
+                            "' is outside the active play session runtime scene");
+    }
     // Independent Python handles can outlive a reparent, its undo, or its redo.
     // Resolve the current scene before checking the cached owner's lifetime.
     if (EngineContext* owner = FindAppContextForSceneRoot(node); owner && owner != state->context) {
@@ -759,6 +838,9 @@ void ExecuteSetNodeProperty(Node* node, const std::string& property_name, Varian
     }
     ScopedActiveAppContext scoped_context(ContextForNode(node));
     if (IsSceneScriptRuntimeMutation()) {
+        if (!IsNodeAccessibleInActivePlayScript(node)) {
+            throw std::runtime_error("cannot mutate a node outside the active play session runtime scene");
+        }
         if (!node->Set(property_name, std::move(value))) {
             throw std::runtime_error("failed to set Gobot runtime node property '" + property_name + "'");
         }
@@ -782,6 +864,9 @@ void ExecuteSetNode3DTransform(Node3D* node,
     }
     ScopedActiveAppContext scoped_context(target_context);
     if (IsSceneScriptRuntimeMutation()) {
+        if (!IsNodeAccessibleInActivePlayScript(node)) {
+            throw std::runtime_error("cannot transform a node outside the active play session runtime scene");
+        }
         if (global) {
             node->SetGlobalTransform(transform);
         } else {
