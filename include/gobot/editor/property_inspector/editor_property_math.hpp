@@ -7,6 +7,10 @@
 
 #pragma once
 
+#include <array>
+#include <cstdint>
+#include <string>
+
 #include "gobot/editor/property_inspector/editor_property_builtin.hpp"
 
 namespace gobot {
@@ -19,8 +23,9 @@ public:
     void OnImGuiContent() override;
 
 private:
-
     std::variant<Vector2i, Vector2f, Vector2d> data_;
+    std::array<std::uint64_t, 2> active_gesture_ids_{0, 0};
+    std::array<std::string, 2> mixed_input_bufs_;
 };
 
 
@@ -35,6 +40,8 @@ public:
 
 private:
     std::variant<Vector3i, Vector3f, Vector3d> data_;
+    std::array<std::uint64_t, 3> active_gesture_ids_{0, 0, 0};
+    std::array<std::string, 3> mixed_input_bufs_;
 };
 
 
@@ -50,6 +57,8 @@ public:
 
 private:
     std::variant<Vector4i, Vector4f, Vector4d> data_;
+    std::array<std::uint64_t, 4> active_gesture_ids_{0, 0, 0, 0};
+    std::array<std::string, 4> mixed_input_bufs_;
 };
 
 //////////////////////////////////////////////////////////////////////

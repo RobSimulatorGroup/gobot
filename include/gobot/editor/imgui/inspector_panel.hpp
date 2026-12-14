@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <vector>
+
 #include "gobot/core/object_id.hpp"
 #include "gobot/scene/imgui_window.hpp"
 
@@ -27,10 +29,10 @@ public:
     void OnImGuiContent() override;
 
 private:
-    void RebuildInspector(Node* selected);
+    void RebuildInspector(const std::vector<Node*>& selected_nodes);
 
-    Node* inspected_node_{nullptr};
-    ObjectID inspected_node_id_{};
+    std::vector<ObjectID> inspected_node_ids_;
+    std::vector<Type> inspected_node_types_;
 
     ImGuiTextFilter* filter_;
 

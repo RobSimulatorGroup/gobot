@@ -131,6 +131,28 @@ const Vector3& BoxMesh::GetSize() const {
     return size_;
 }
 
+bool BoxMesh::ValidatePropertyValue(
+        const std::string& property_name,
+        const Variant& value,
+        Variant* out_accepted_value) const {
+    if (!value.is_valid()) {
+        return false;
+    }
+    if (property_name == "size") {
+        bool ok = false;
+        Vector3 size = value.convert<Vector3>(&ok);
+        if (!ok || !size.allFinite()) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            const Vector3 clamped = size.cwiseMax(Vector3::Zero());
+            *out_accepted_value = Variant(clamped);
+        }
+        return true;
+    }
+    return PrimitiveMesh::ValidatePropertyValue(property_name, value, out_accepted_value);
+}
+
 void BoxMesh::UpdateMesh() const {
     const Vector3 half = size_ * 0.5;
     const std::array<Vector3, 8> points = {
@@ -217,6 +239,38 @@ void CylinderMesh::SetRadialSegments(int radial_segments) {
 
 int CylinderMesh::GetRadialSegments() const { return radial_segments_; }
 
+bool CylinderMesh::ValidatePropertyValue(
+        const std::string& property_name,
+        const Variant& value,
+        Variant* out_accepted_value) const {
+    if (!value.is_valid()) {
+        return false;
+    }
+    if (property_name == "radius" || property_name == "height") {
+        bool ok = false;
+        const RealType number = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(number) || number < static_cast<RealType>(0.0)) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(number);
+        }
+        return true;
+    }
+    if (property_name == "radial_segments") {
+        bool ok = false;
+        const int segments = value.convert<int>(&ok);
+        if (!ok) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(std::max(segments, 3));
+        }
+        return true;
+    }
+    return PrimitiveMesh::ValidatePropertyValue(property_name, value, out_accepted_value);
+}
+
 void CylinderMesh::UpdateMesh() const {
     MeshSurfaceGeometry surface;
     const RealType half_height = height_ * 0.5;
@@ -296,6 +350,28 @@ void PlaneMesh::SetSize(Vector2 size) {
 
 const Vector2& PlaneMesh::GetSize() const { return size_; }
 
+bool PlaneMesh::ValidatePropertyValue(
+        const std::string& property_name,
+        const Variant& value,
+        Variant* out_accepted_value) const {
+    if (!value.is_valid()) {
+        return false;
+    }
+    if (property_name == "size") {
+        bool ok = false;
+        Vector2 size = value.convert<Vector2>(&ok);
+        if (!ok || !size.allFinite()) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            const Vector2 clamped = size.cwiseMax(Vector2::Zero());
+            *out_accepted_value = Variant(clamped);
+        }
+        return true;
+    }
+    return PrimitiveMesh::ValidatePropertyValue(property_name, value, out_accepted_value);
+}
+
 void PlaneMesh::UpdateMesh() const {
     const RealType half_x = size_.x() * 0.5;
     const RealType half_y = size_.y() * 0.5;
@@ -345,6 +421,49 @@ void SphereMesh::SetRings(int rings) {
 }
 
 int SphereMesh::GetRings() const { return rings_; }
+
+bool SphereMesh::ValidatePropertyValue(
+        const std::string& property_name,
+        const Variant& value,
+        Variant* out_accepted_value) const {
+    if (!value.is_valid()) {
+        return false;
+    }
+    if (property_name == "radius") {
+        bool ok = false;
+        const RealType radius = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(radius) || radius < static_cast<RealType>(0.0)) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(radius);
+        }
+        return true;
+    }
+    if (property_name == "radial_segments") {
+        bool ok = false;
+        const int segments = value.convert<int>(&ok);
+        if (!ok) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(std::max(segments, 3));
+        }
+        return true;
+    }
+    if (property_name == "rings") {
+        bool ok = false;
+        const int rings = value.convert<int>(&ok);
+        if (!ok) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(std::max(rings, 2));
+        }
+        return true;
+    }
+    return PrimitiveMesh::ValidatePropertyValue(property_name, value, out_accepted_value);
+}
 
 void SphereMesh::UpdateMesh() const {
     MeshSurfaceGeometry surface;

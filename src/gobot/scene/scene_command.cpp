@@ -18,6 +18,7 @@
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/node_3d.hpp"
 #include "gobot/scene/resources/array_mesh.hpp"
+#include "gobot/scene/resources/packed_scene.hpp"
 
 namespace gobot {
 namespace {
@@ -264,53 +265,106 @@ void RestoreNode3DLocalTransform(
 
 } // namespace
 
-class CompoundSceneCommand : public SceneCommand {
-public:
-    CompoundSceneCommand(std::string name, std::vector<std::unique_ptr<SceneCommand>> commands)
-        : name_(std::move(name)),
-          commands_(std::move(commands)) {
-    }
+CompoundSceneCommand::CompoundSceneCommand(std::string name,
+                                           std::vector<std::unique_ptr<SceneCommand>> commands,
+                                           bool allow_merge,
+                                           std::uint64_t merge_group_id)
+    : name_(std::move(name)),
+      commands_(std::move(commands)),
+      allow_merge_(allow_merge),
+      merge_group_id_(merge_group_id) {
+}
 
-    bool Do() override {
-        std::size_t executed = 0;
-        for (; executed < commands_.size(); ++executed) {
-            if (!commands_[executed]->Do()) {
-                while (executed > 0) {
-                    --executed;
-                    commands_[executed]->Undo();
+bool CompoundSceneCommand::Do() {
+    std::size_t executed = 0;
+    for (; executed < commands_.size(); ++executed) {
+        if (commands_[executed] == nullptr || !commands_[executed]->Do()) {
+            while (executed > 0) {
+                --executed;
+                if (commands_[executed] != nullptr) {
+                    commands_[executed]->Rollback();
                 }
-                return false;
             }
+            return false;
         }
-        return true;
     }
+    return true;
+}
 
-    bool Undo() override {
-        for (std::size_t i = commands_.size(); i > 0; --i) {
-            if (!commands_[i - 1]->Undo()) {
-                return false;
-            }
+bool CompoundSceneCommand::Undo() {
+    for (std::size_t i = commands_.size(); i > 0; --i) {
+        if (commands_[i - 1] != nullptr && !commands_[i - 1]->Undo()) {
+            return false;
         }
-        return true;
     }
+    return true;
+}
 
-    std::string GetName() const override {
-        return name_;
-    }
-
-    bool AffectsSceneDirtyState() const override {
-        for (const auto& command : commands_) {
-            if (command != nullptr && command->AffectsSceneDirtyState()) {
-                return true;
-            }
+bool CompoundSceneCommand::Rollback() {
+    bool success = true;
+    for (std::size_t i = commands_.size(); i > 0; --i) {
+        if (commands_[i - 1] != nullptr && !commands_[i - 1]->Rollback()) {
+            success = false;
         }
+    }
+    return success;
+}
+
+std::string CompoundSceneCommand::GetName() const {
+    return name_;
+}
+
+bool CompoundSceneCommand::CanMergeWith(const SceneCommand& next) const {
+    if (!allow_merge_) {
         return false;
     }
+    const auto* other = dynamic_cast<const CompoundSceneCommand*>(&next);
+    if (other == nullptr ||
+        !other->allow_merge_ ||
+        other->commands_.size() != commands_.size() ||
+        commands_.empty()) {
+        return false;
+    }
+    if (merge_group_id_ != 0 || other->merge_group_id_ != 0) {
+        if (merge_group_id_ != other->merge_group_id_) {
+            return false;
+        }
+    }
+    for (std::size_t i = 0; i < commands_.size(); ++i) {
+        if (commands_[i] == nullptr ||
+            other->commands_[i] == nullptr ||
+            !commands_[i]->CanMergeWith(*other->commands_[i])) {
+            return false;
+        }
+    }
+    return true;
+}
 
-private:
-    std::string name_;
-    std::vector<std::unique_ptr<SceneCommand>> commands_;
-};
+bool CompoundSceneCommand::MergeWith(const SceneCommand& next) {
+    if (!CanMergeWith(next)) {
+        return false;
+    }
+    const auto* other = dynamic_cast<const CompoundSceneCommand*>(&next);
+    for (std::size_t i = 0; i < commands_.size(); ++i) {
+        if (!commands_[i]->MergeWith(*other->commands_[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CompoundSceneCommand::AffectsSceneDirtyState() const {
+    for (const auto& command : commands_) {
+        if (command != nullptr && command->AffectsSceneDirtyState()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SceneCommand::CanMergeWith(const SceneCommand&) const {
+    return false;
+}
 
 bool SceneCommand::MergeWith(const SceneCommand&) {
     return false;
@@ -421,7 +475,7 @@ bool SceneCommandStack::BeginTransaction(std::string name) {
     return true;
 }
 
-bool SceneCommandStack::CommitTransaction() {
+bool SceneCommandStack::CommitTransaction(bool allow_merge, std::uint64_t merge_group_id) {
     if (!IsInTransaction()) {
         return false;
     }
@@ -436,8 +490,13 @@ bool SceneCommandStack::CommitTransaction() {
         return true;
     }
 
-    return PushExecutedCommand(std::make_unique<CompoundSceneCommand>(std::move(name), std::move(commands)),
-                               transaction_revision_);
+    return PushExecutedCommand(
+            std::make_unique<CompoundSceneCommand>(
+                    std::move(name),
+                    std::move(commands),
+                    allow_merge,
+                    merge_group_id),
+            transaction_revision_);
 }
 
 bool SceneCommandStack::CancelTransaction() {
@@ -544,11 +603,13 @@ bool RenameNodeCommand::MergeWith(const SceneCommand& next) {
 SetObjectPropertyCommand::SetObjectPropertyCommand(ObjectID object_id,
                                                    std::string property_name,
                                                    Variant new_value,
-                                                   bool allow_merge)
+                                                   bool allow_merge,
+                                                   std::uint64_t merge_group_id)
     : object_id_(object_id),
       property_name_(std::move(property_name)),
       new_value_(std::move(new_value)),
-      allow_merge_(allow_merge) {
+      allow_merge_(allow_merge),
+      merge_group_id_(merge_group_id) {
 }
 
 SetObjectPropertyCommand::~SetObjectPropertyCommand() = default;
@@ -644,7 +705,10 @@ bool SetObjectPropertyCommand::Do() {
         return true;
     }
 
-    if (!object->Set(property_name_, new_value_)) {
+    if (!Node::ApplyValidatedPropertyValue(object, property_name_, new_value_)) {
+        if (Node* node = Object::PointerCastTo<Node>(object); node != nullptr && undo_state_) {
+            node->RestorePropertyUndoState(property_name_, *undo_state_);
+        }
         LOG_ERROR("{} failed: cannot set property '{}' on object '{}'.",
                   GetName(),
                   property_name_,
@@ -718,7 +782,7 @@ std::string SetObjectPropertyCommand::GetName() const {
     return "Set Object Property";
 }
 
-bool SetObjectPropertyCommand::MergeWith(const SceneCommand& next) {
+bool SetObjectPropertyCommand::CanMergeWith(const SceneCommand& next) const {
     if (!allow_merge_) {
         return false;
     }
@@ -732,6 +796,19 @@ bool SetObjectPropertyCommand::MergeWith(const SceneCommand& next) {
         set_property->override_target_path_ != override_target_path_) {
         return false;
     }
+    if (merge_group_id_ != 0 || set_property->merge_group_id_ != 0) {
+        if (merge_group_id_ != set_property->merge_group_id_) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool SetObjectPropertyCommand::MergeWith(const SceneCommand& next) {
+    if (!CanMergeWith(next)) {
+        return false;
+    }
+    const auto* set_property = dynamic_cast<const SetObjectPropertyCommand*>(&next);
     new_value_ = set_property->new_value_;
     after_undo_state_ = set_property->after_undo_state_;
     return true;
@@ -830,7 +907,10 @@ bool SetNodePropertyCommand::Do() {
         return true;
     }
 
-    if (!node->Set(property_name_, new_value_)) {
+    if (!Node::ApplyValidatedPropertyValue(node, property_name_, new_value_)) {
+        if (undo_state_) {
+            node->RestorePropertyUndoState(property_name_, *undo_state_);
+        }
         LOG_ERROR("{} failed: cannot set property '{}' on node '{}'.",
                   GetName(),
                   property_name_,
@@ -1909,11 +1989,18 @@ void UpdateVariantResourceReferences(const Variant& value,
         }
         return;
     }
+    auto unwrap_element = [](const Variant& item) -> Variant {
+        const Type item_type = item.get_type();
+        if (item_type.is_wrapper() && item_type.get_wrapper_holder_type() != WrapperHolderType::Ref) {
+            return item.extract_wrapped_value();
+        }
+        return item;
+    };
     if (value.is_sequential_container()) {
         auto view = value.create_sequential_view();
         for (const auto& item : view) {
             UpdateVariantResourceReferences(
-                    item.extract_wrapped_value(), from_path, to_path, is_directory, visited);
+                    unwrap_element(item), from_path, to_path, is_directory, visited);
         }
         return;
     }
@@ -1921,9 +2008,9 @@ void UpdateVariantResourceReferences(const Variant& value,
         auto view = value.create_associative_view();
         for (const auto& item : view) {
             UpdateVariantResourceReferences(
-                    item.first.extract_wrapped_value(), from_path, to_path, is_directory, visited);
+                    unwrap_element(item.first), from_path, to_path, is_directory, visited);
             UpdateVariantResourceReferences(
-                    item.second.extract_wrapped_value(), from_path, to_path, is_directory, visited);
+                    unwrap_element(item.second), from_path, to_path, is_directory, visited);
         }
     }
 }

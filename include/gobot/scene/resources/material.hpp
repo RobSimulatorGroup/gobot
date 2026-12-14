@@ -128,6 +128,11 @@ public:
 
     [[nodiscard]] bool ShouldCloneForRuntimeScene() const override { return true; }
 
+    [[nodiscard]] bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value = nullptr) const override;
+
 private:
     Color albedo_{0.8f, 0.8f, 0.8f, 1.0f};
     RealType metallic_ = 0.0f;

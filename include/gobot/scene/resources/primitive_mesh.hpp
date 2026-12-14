@@ -49,6 +49,11 @@ public:
 
     const Vector3& GetSize() const;
 
+    [[nodiscard]] bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value = nullptr) const override;
+
 private:
     void UpdateMesh() const;
 
@@ -72,6 +77,11 @@ public:
 
     int GetRadialSegments() const;
 
+    [[nodiscard]] bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value = nullptr) const override;
+
 private:
     void UpdateMesh() const;
 
@@ -88,6 +98,11 @@ public:
     void SetSize(Vector2 size);
 
     const Vector2& GetSize() const;
+
+    [[nodiscard]] bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value = nullptr) const override;
 
 private:
     void UpdateMesh() const;
@@ -111,6 +126,11 @@ public:
     void SetRings(int rings);
 
     int GetRings() const;
+
+    [[nodiscard]] bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value = nullptr) const override;
 
 private:
     void UpdateMesh() const;

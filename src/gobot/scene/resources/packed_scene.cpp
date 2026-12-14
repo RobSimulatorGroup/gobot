@@ -1201,7 +1201,9 @@ bool DeserializeStrictJsonValue(
         const Type element_type = view.get_value_type();
         for (std::size_t i = 0; i < raw.size(); ++i) {
             Variant elem_proto = view.get_value(i);
-            Variant unwrapped = elem_proto.get_type().is_wrapper()
+            Variant unwrapped = (elem_proto.get_type() != element_type &&
+                                 elem_proto.get_type().is_wrapper() &&
+                                 !IsRefWrapperType(elem_proto.get_type()))
                                         ? elem_proto.extract_wrapped_value()
                                         : elem_proto;
             Variant parsed;

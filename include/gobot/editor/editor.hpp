@@ -59,11 +59,32 @@ public:
 
     Node* GetSelected() const;
 
+    std::vector<Node*> GetSelectedNodes() const;
+
+    [[nodiscard]] std::size_t GetSelectionCount() const;
+
+    [[nodiscard]] bool IsSelected(const Node* node) const;
+
     void SetSelected(Node* selected);
+
+    void SetSelectedNodes(const std::vector<Node*>& nodes, Node* primary = nullptr);
+
+    void AddToSelection(Node* node);
+
+    void RemoveFromSelection(Node* node);
+
+    void ToggleSelection(Node* node);
+
+    void ClearSelection();
 
     static Node* ResolveViewportPickSelection(Node* picked,
                                               Node* current_selected,
                                               const Node* scene_root);
+
+    static Node* ResolveViewportToggleSelection(Node* picked,
+                                                const std::vector<Node*>& selected_nodes,
+                                                Node* current_selected,
+                                                const Node* scene_root);
 
     FORCE_INLINE EditedScene* GetEditedScene() const { return edited_scene_; }
 
@@ -277,7 +298,7 @@ private:
     std::string active_project_hook_working_directory_;
     std::string project_load_error_;
 
-    ObjectID selected_id_{};
+    std::vector<ObjectID> selected_ids_;
 
 };
 

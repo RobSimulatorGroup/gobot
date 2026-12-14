@@ -137,12 +137,37 @@ GOBOT_REGISTRATION {
 
     Class_<Link3D>("Link3D")
             .constructor()(CtorAsRawPtr)
-            .property("has_inertial", &Link3D::HasInertial, &Link3D::SetHasInertial)
-            .property("mass", &Link3D::GetMass, &Link3D::SetMass)
-            .property("center_of_mass", &Link3D::GetCenterOfMass, &Link3D::SetCenterOfMass)
-            .property("inertia_orientation", &Link3D::GetInertiaOrientation, &Link3D::SetInertiaOrientation)
-            .property("inertia_diagonal", &Link3D::GetInertiaDiagonal, &Link3D::SetInertiaDiagonal)
-            .property("inertia_off_diagonal", &Link3D::GetInertiaOffDiagonal, &Link3D::SetInertiaOffDiagonal)
-            .property("role", &Link3D::GetRole, &Link3D::SetRole);
+            .property("has_inertial", &Link3D::HasInertial, &Link3D::SetHasInertial)(
+                    AddMetaPropertyInfo(PropertyInfo().SetGroup("Inertial")))
+            .property("mass", &Link3D::GetMass, &Link3D::SetMass)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Inertial")
+                                .SetUnit("kg")
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)
+                                .AddVisibleWhen(PropertyCondition::Equals("has_inertial", true))))
+            .property("center_of_mass", &Link3D::GetCenterOfMass, &Link3D::SetCenterOfMass)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Inertial")
+                                .SetUnit("m")
+                                .AddVisibleWhen(PropertyCondition::Equals("has_inertial", true))))
+            .property("inertia_orientation", &Link3D::GetInertiaOrientation, &Link3D::SetInertiaOrientation)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Inertial")
+                                .AddVisibleWhen(PropertyCondition::Equals("has_inertial", true))))
+            .property("inertia_diagonal", &Link3D::GetInertiaDiagonal, &Link3D::SetInertiaDiagonal)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Inertial")
+                                .AddVisibleWhen(PropertyCondition::Equals("has_inertial", true))))
+            .property("inertia_off_diagonal", &Link3D::GetInertiaOffDiagonal, &Link3D::SetInertiaOffDiagonal)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Inertial")
+                                .AddVisibleWhen(PropertyCondition::Equals("has_inertial", true))))
+            .property("role", &Link3D::GetRole, &Link3D::SetRole)(
+                    AddMetaPropertyInfo(PropertyInfo().SetGroup("Semantics")));
 
 };

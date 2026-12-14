@@ -40,6 +40,12 @@ public:
 
     void Resize(uint32_t width, uint32_t height);
 
+    void ProcessViewportInput(Node* scene_root,
+                              const ImVec2& viewport_position,
+                              const ImVec2& viewport_size,
+                              bool mouse_inside_rect,
+                              bool viewport_input_blocked);
+
     SceneTree* current_scene_ = nullptr;
     std::uint32_t width_{0};
     std::uint32_t height_{0};
@@ -47,12 +53,6 @@ public:
     RID view_port_{};
 
 private:
-    void ProcessViewportInput(Node* scene_root,
-                              const ImVec2& viewport_position,
-                              const ImVec2& viewport_size,
-                              bool mouse_inside_rect,
-                              bool viewport_input_blocked);
-
     std::unique_ptr<EditorViewportRenderer> viewport_renderer_;
     ObjectID hovered_node_id_;
     Joint3D* motion_target_joint_{nullptr};
@@ -77,6 +77,11 @@ private:
     bool drag_joint_screen_center_valid_{false};
     bool drag_joint_screen_axis_valid_{false};
     bool drag_last_angle_valid_{false};
+    bool pending_ctrl_click_active_{false};
+    bool pending_ctrl_click_runtime_{false};
+    ObjectID pending_ctrl_click_hovered_id_{};
+    ImVec2 pending_ctrl_click_pos_{0.0f, 0.0f};
+    std::uint64_t pending_ctrl_click_orbit_seq_{0};
     EditorDragTransactionController joint_drag_tx_;
 };
 

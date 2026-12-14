@@ -1069,8 +1069,9 @@ bool SceneEditorPanel::DrawNode(Node* node)
         }
 
         ImGui::PushID(node);
+        visible_row_ids_.push_back(node->GetInstanceId());
 
-        ImGuiTreeNodeFlags node_flags = ((editor->GetSelected() == node) ? ImGuiTreeNodeFlags_Selected : 0);
+        ImGuiTreeNodeFlags node_flags = (editor->IsSelected(node) ? ImGuiTreeNodeFlags_Selected : 0);
         node_flags |= ImGuiTreeNodeFlags_OpenOnArrow |
                       ImGuiTreeNodeFlags_FramePadding | ImGuiTreeNodeFlags_AllowOverlap | ImGuiTreeNodeFlags_SpanAvailWidth;
         if (!is_scene_instance) {
@@ -1104,15 +1105,13 @@ bool SceneEditorPanel::DrawNode(Node* node)
                                            node_flags,
                                            "%s",
                                            "");
+        const ImGuiID row_tree_id = ImGui::GetItemID();
+        const bool toggled_open = ImGui::IsItemToggledOpen();
         ImRect node_row_rect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
         node_row_rect.Max.x = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
-        {
-            // Allow clicking of icon and text. Need twice as they are separated
-            if(ImGui::IsItemClicked())
-                editor->SetSelected(node);
-            else if(double_clicked_ == node && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
-                         !ImGui::IsItemHovered(ImGuiHoveredFlags_None))
-                double_clicked_ = nullptr;
+        if (double_clicked_ == node && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+            !ImGui::IsItemHovered(ImGuiHoveredFlags_None)) {
+            double_clicked_ = nullptr;
         }
         ImGui::PopStyleColor();
         const bool dropped_resource_on_row = AcceptResourceDropOnNode(node);
@@ -1364,11 +1363,25 @@ bool SceneEditorPanel::DrawNode(Node* node)
             }
         }
 
+        last_row_rects_[node->GetInstanceId()] = {
+                node_row_rect.Min.x,
+                node_row_rect.Min.y,
+                node_row_rect.Max.x,
+                node_row_rect.Max.y};
+
         const bool node_row_hovered =
                 ImGui::IsMouseHoveringRect(node_row_rect.Min, node_row_rect.Max, false) &&
-                ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByPopup);
+                ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+                (ImGui::GetActiveID() == 0 || ImGui::GetActiveID() == row_tree_id);
         if (node_row_hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) {
-            editor->SetSelected(node);
+            if (editor->IsSelected(node)) {
+                auto current_nodes = editor->GetSelectedNodes();
+                editor->SetSelectedNodes(current_nodes, node);
+            } else {
+                editor->SetSelected(node);
+                selection_anchor_id_ = node->GetInstanceId();
+            }
+            pending_plain_release_id_ = ObjectID{};
             ImGui::OpenPopup("NodeContext");
         }
 
@@ -1386,7 +1399,7 @@ bool SceneEditorPanel::DrawNode(Node* node)
         }
 
         if(ImGui::BeginPopup("NodeContext")) {
-            editor->SetSelected(node);
+            node_context_popup_open_ = true;
             const bool disable_add_child = !can_add_child;
             if (disable_add_child) {
                 ImGui::BeginDisabled();
@@ -1448,10 +1461,70 @@ bool SceneEditorPanel::DrawNode(Node* node)
             ImGui::EndPopup();
         }
 
-        if(!script_icon_clicked && !visibility_icon_clicked && node_row_hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left) && !delete_node)
-            editor->SetSelected(node);
-        else if(double_clicked_ == node && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !node_row_hovered)
-            double_clicked_ = nullptr;
+        if (!script_icon_clicked && !visibility_icon_clicked && !toggled_open && !delete_node) {
+            const ImGuiIO& io = ImGui::GetIO();
+            const bool toggle_mod = io.KeyCtrl || io.KeySuper;
+            const bool range_mod = io.KeyShift;
+            if (node_row_hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                if (toggle_mod) {
+                    editor->ToggleSelection(node);
+                    selection_anchor_id_ = node->GetInstanceId();
+                    pending_plain_release_id_ = ObjectID{};
+                } else if (range_mod) {
+                    const auto& row_order = prev_visible_row_ids_.empty() ? visible_row_ids_ : prev_visible_row_ids_;
+                    ObjectID anchor_id = selection_anchor_id_;
+                    if (anchor_id.IsNull()) {
+                        if (Node* cur = editor->GetSelected()) {
+                            anchor_id = cur->GetInstanceId();
+                        }
+                    }
+                    const auto it_anchor = std::find(row_order.begin(), row_order.end(), anchor_id);
+                    const auto it_target = std::find(row_order.begin(), row_order.end(), node->GetInstanceId());
+                    if (it_anchor != row_order.end() && it_target != row_order.end()) {
+                        const auto first = std::min(it_anchor, it_target);
+                        const auto last = std::max(it_anchor, it_target);
+                        std::vector<Node*> range_nodes;
+                        for (auto it = first; it <= last; ++it) {
+                            if (auto* n = Object::PointerCastTo<Node>(ObjectDB::GetInstance(*it))) {
+                                range_nodes.push_back(n);
+                            }
+                        }
+                        editor->SetSelectedNodes(range_nodes, node);
+                    } else {
+                        editor->SetSelected(node);
+                        selection_anchor_id_ = node->GetInstanceId();
+                    }
+                    pending_plain_release_id_ = ObjectID{};
+                } else if (!editor->IsSelected(node) || editor->GetSelectionCount() <= 1) {
+                    editor->SetSelected(node);
+                    selection_anchor_id_ = node->GetInstanceId();
+                    pending_plain_release_id_ = ObjectID{};
+                } else {
+                    pending_plain_release_id_ = node->GetInstanceId();
+                }
+            } else if (node_row_hovered &&
+                       ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
+                       pending_plain_release_id_ == node->GetInstanceId()) {
+                const ImVec2 click_delta{
+                        io.MousePos.x - io.MouseClickedPos[ImGuiMouseButton_Left].x,
+                        io.MousePos.y - io.MouseClickedPos[ImGuiMouseButton_Left].y};
+                const float release_dist_sqr =
+                        click_delta.x * click_delta.x + click_delta.y * click_delta.y;
+                const float drag_threshold_sqr =
+                        io.MouseDragThreshold * io.MouseDragThreshold;
+                const bool was_drag =
+                        io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Left] >= drag_threshold_sqr ||
+                        release_dist_sqr >= drag_threshold_sqr ||
+                        ImGui::IsDragDropActive();
+                if (!was_drag && !toggle_mod && !range_mod) {
+                    editor->SetSelected(node);
+                    selection_anchor_id_ = node->GetInstanceId();
+                }
+                pending_plain_release_id_ = ObjectID{};
+            } else if (double_clicked_ == node && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !node_row_hovered) {
+                double_clicked_ = nullptr;
+            }
+        }
 
         if(!script_icon_clicked && !visibility_icon_clicked && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && node_row_hovered) {
             double_clicked_ = can_rename ? node : nullptr;
@@ -1549,8 +1622,9 @@ void SceneEditorPanel::OnImGuiContent()
     auto flags        = ImGuiWindowFlags_NoCollapse;
     current_ = nullptr;
 
-    select_up_ = Input::GetInstance()->GetKeyPressed(KeyCode::Up);
-    select_down_ = Input::GetInstance()->GetKeyPressed(KeyCode::Down);
+    auto* input = Input::GetInstanceOrNull();
+    select_up_ = input != nullptr && input->GetKeyPressed(KeyCode::Up);
+    select_down_ = input != nullptr && input->GetKeyPressed(KeyCode::Down);
 
     auto* editor = Editor::GetInstance();
     auto* scene_root = editor->GetSceneTreeRoot();
@@ -1627,6 +1701,13 @@ void SceneEditorPanel::OnImGuiContent()
         } else {
             pending_reveal_node_ = nullptr;
         }
+        prev_visible_row_ids_ = std::move(visible_row_ids_);
+        visible_row_ids_.clear();
+        last_row_rects_.clear();
+        node_context_popup_open_ = false;
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) && !ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+            pending_plain_release_id_ = ObjectID{};
+        }
         ImGui::Indent();
         DrawNode(scene_root);
         pending_reveal_node_ = nullptr;
@@ -1642,5 +1723,28 @@ void SceneEditorPanel::OnImGuiContent()
     FlushPendingSceneInstanceOpen();
 }
 
+bool SceneEditorPanel::TryGetLastRenderedNodeRowRect(ObjectID node_id,
+                                                     float* out_min_x,
+                                                     float* out_min_y,
+                                                     float* out_max_x,
+                                                     float* out_max_y) const {
+    const auto it = last_row_rects_.find(node_id);
+    if (it == last_row_rects_.end()) {
+        return false;
+    }
+    if (out_min_x != nullptr) {
+        *out_min_x = it->second.min_x;
+    }
+    if (out_min_y != nullptr) {
+        *out_min_y = it->second.min_y;
+    }
+    if (out_max_x != nullptr) {
+        *out_max_x = it->second.max_x;
+    }
+    if (out_max_y != nullptr) {
+        *out_max_y = it->second.max_y;
+    }
+    return true;
+}
 
 }

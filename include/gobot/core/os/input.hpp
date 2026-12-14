@@ -57,6 +57,18 @@ public:
 
     FORCE_INLINE const Eigen::Vector2i& GetMousePosition() const { return mouse_position_; }
 
+    FORCE_INLINE const Vector2i& GetMousePressedPosition(MouseButton mouse_button) const {
+        return mouse_pressed_position_[MouseButtonUInt(mouse_button)];
+    }
+
+    FORCE_INLINE float GetMouseDragMaxDistanceSqr(MouseButton mouse_button) const {
+        return mouse_drag_max_distance_sqr_[MouseButtonUInt(mouse_button)];
+    }
+
+    FORCE_INLINE std::uint64_t GetMousePressSeq(MouseButton mouse_button) const {
+        return mouse_press_seq_[MouseButtonUInt(mouse_button)];
+    }
+
     FORCE_INLINE MouseClickedState GetMouseClickedState(MouseButton mouse_button) const {
         return mouse_clicked_[MouseButtonUInt(mouse_button)];
     }
@@ -125,6 +137,9 @@ private:
     bool control_focus_{false};
 
     Vector2i mouse_position_{0.0, 0.0};
+    Vector2i mouse_pressed_position_[static_cast<MouseButtonUInt>(MouseButton::ButtonMaxNum)]{};
+    float mouse_drag_max_distance_sqr_[static_cast<MouseButtonUInt>(MouseButton::ButtonMaxNum)]{};
+    std::uint64_t mouse_press_seq_[static_cast<MouseButtonUInt>(MouseButton::ButtonMaxNum)]{};
     std::vector<Event::Connection> event_connections_;
 };
 

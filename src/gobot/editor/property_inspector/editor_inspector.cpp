@@ -11,6 +11,7 @@
 #include "gobot/editor/property_inspector/editor_property_primitives.hpp"
 #include "gobot/editor/property_inspector/editor_property_math.hpp"
 #include "gobot/editor/property_inspector/editor_property_resource.hpp"
+#include "gobot/editor/property_inspector/editor_property_container.hpp"
 #include "gobot/editor/imgui/type_icons.hpp"
 #include "gobot/editor/editor.hpp"
 #include "gobot/core/io/python_script.hpp"
@@ -106,12 +107,95 @@ void DrawInspectorTypeHeader(const Type& type, const ImVec2& min, const ImVec2& 
 
 } // namespace
 
+EditorInspectorGroup::EditorInspectorGroup(std::string group_name, bool default_open)
+    : group_name_(std::move(group_name)),
+      default_open_(default_open) {
+}
+
+bool EditorInspectorGroup::IsEffectivelyVisible() const {
+    if (!filtered_visible_) {
+        return false;
+    }
+    for (std::size_t i = 0; i < GetChildCount(); ++i) {
+        const Node* child = GetChild(static_cast<int>(i));
+        const auto* property_editor = dynamic_cast<const EditorProperty*>(child);
+        if (property_editor == nullptr || property_editor->IsEffectivelyVisible()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool EditorInspectorGroup::Begin() {
+    tree_open_ = false;
+    if (!IsEffectivelyVisible()) {
+        return false;
+    }
+
+    ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_Framed |
+                               ImGuiTreeNodeFlags_SpanAvailWidth |
+                               ImGuiTreeNodeFlags_FramePadding;
+    if (default_open_) {
+        flags |= ImGuiTreeNodeFlags_DefaultOpen;
+    }
+    if (force_open_for_filter_) {
+        ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+    }
+
+    const std::string header_id = fmt::format("{}##InspectorGroup_{}", group_name_, fmt::ptr(this));
+    tree_open_ = ImGui::TreeNodeEx(header_id.c_str(), flags);
+    if (!tree_open_) {
+        return false;
+    }
+
+    ImGuiNode::Begin();
+    ImGui::Indent(ImGui::GetStyle().IndentSpacing * 0.5f);
+    return true;
+}
+
+void EditorInspectorGroup::End() {
+    if (!tree_open_) {
+        return;
+    }
+    ImGui::Unindent(ImGui::GetStyle().IndentSpacing * 0.5f);
+    ImGui::TreePop();
+    tree_open_ = false;
+    ImGuiNode::End();
+}
+
 EditorInspectorSection::EditorInspectorSection(Type type)
     : type_(type) {
 }
 
-bool EditorInspectorSection::Begin() {
+bool EditorInspectorSection::IsFilteredVisible() const {
+    return IsEffectivelyVisible();
+}
+
+bool EditorInspectorSection::IsEffectivelyVisible() const {
     if (!filtered_visible_) {
+        return false;
+    }
+    for (std::size_t i = 0; i < GetChildCount(); ++i) {
+        const Node* child = GetChild(static_cast<int>(i));
+        if (const auto* group = Object::PointerCastTo<EditorInspectorGroup>(const_cast<Node*>(child))) {
+            if (group->IsEffectivelyVisible()) {
+                return true;
+            }
+            continue;
+        }
+        if (const auto* property_editor = dynamic_cast<const EditorProperty*>(child)) {
+            if (property_editor->IsEffectivelyVisible()) {
+                return true;
+            }
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool EditorInspectorSection::Begin() {
+    if (!IsEffectivelyVisible()) {
         return false;
     }
     const float header_height = ImGui::GetFrameHeight();
@@ -139,6 +223,7 @@ EditorInspector::EditorInspector(Variant& variant)
     : cache_(variant)
 {
     default_property_values_ = PropertyDataModel::CollectDefaultPropertyValues(cache_.type);
+    default_values_by_type_.emplace(cache_.type, default_property_values_);
 
     // check variant has name
     auto name_property = cache_.type.get_property("name");
@@ -146,15 +231,65 @@ EditorInspector::EditorInspector(Variant& variant)
         property_name_ = new PropertyDataModel(cache_, name_property, &default_property_values_);
     }
 
+    BuildCommonPropertiesAndEditors();
+}
 
-    // collect all properties
-    for (const auto& base: cache_.type.get_base_classes()) {
-        inheritance_chain_.emplace_back(base);
+EditorInspector::EditorInspector(std::vector<Variant> variants)
+    : owned_variants_(std::move(variants)),
+      cache_(owned_variants_.front())
+{
+    target_caches_.reserve(owned_variants_.size());
+    for (Variant& v : owned_variants_) {
+        auto target_cache = std::make_unique<VariantCache>(v);
+        if (!default_values_by_type_.contains(target_cache->type)) {
+            default_values_by_type_.emplace(
+                    target_cache->type,
+                    PropertyDataModel::CollectDefaultPropertyValues(target_cache->type));
+        }
+        target_caches_.push_back(std::move(target_cache));
     }
-    inheritance_chain_.emplace_back(cache_.type);
-    std::reverse(inheritance_chain_.begin(), inheritance_chain_.end());
 
-    for (const auto& type :  inheritance_chain_) {
+    if (const auto it = default_values_by_type_.find(cache_.type); it != default_values_by_type_.end()) {
+        default_property_values_ = it->second;
+    }
+
+    if (!IsMultiTarget()) {
+        auto name_property = cache_.type.get_property("name");
+        if (name_property.is_valid()) {
+            property_name_ = new PropertyDataModel(cache_, name_property, &default_property_values_);
+        }
+    }
+
+    BuildCommonPropertiesAndEditors();
+}
+
+void EditorInspector::BuildCommonPropertiesAndEditors() {
+    auto build_chain = [](const Type& type) {
+        std::vector<Type> chain;
+        for (const auto& base : type.get_base_classes()) {
+            chain.emplace_back(base);
+        }
+        chain.emplace_back(type);
+        std::reverse(chain.begin(), chain.end());
+        return chain;
+    };
+
+    inheritance_chain_ = build_chain(cache_.type);
+    if (IsMultiTarget()) {
+        for (std::size_t i = 1; i < target_caches_.size(); ++i) {
+            const auto other_chain = build_chain(target_caches_[i]->type);
+            std::vector<Type> intersection;
+            for (const auto& candidate : inheritance_chain_) {
+                if (std::find(other_chain.begin(), other_chain.end(), candidate) != other_chain.end()) {
+                    intersection.push_back(candidate);
+                }
+            }
+            inheritance_chain_ = std::move(intersection);
+        }
+    }
+
+    auto name_property = cache_.type.get_property("name");
+    for (const auto& type : inheritance_chain_) {
         properties_map_.insert({type, {}});
         std::set<std::string> property_names;
         for (const auto& property : type.get_properties(rttr::filter_item::public_access |
@@ -166,7 +301,7 @@ EditorInspector::EditorInspector(Variant& variant)
                 continue;
             }
             property_names.insert(property_name);
-            if (property == name_property) {
+            if (property_name == "name" || property == name_property) {
                 continue;
             }
             if (!IsEditorVisibleProperty(property)) {
@@ -221,12 +356,40 @@ void EditorInspector::InitializeEditors() {
         auto* section = Object::New<EditorInspectorSection>(type);
         AddChild(section);
 
+        std::unordered_map<std::string, EditorInspectorGroup*> groups_by_name;
         for (const auto& prop : properties_map_.at(type)) {
+            PropertyInfo prop_info;
+            if (const Variant meta = prop.get_metadata(PROPERTY_INFO_KEY); meta.is_valid()) {
+                prop_info = meta.get_value<PropertyInfo>();
+            }
+
+            Node* target_container = section;
+            if (!prop_info.group.empty()) {
+                auto group_it = groups_by_name.find(prop_info.group);
+                if (group_it == groups_by_name.end()) {
+                    auto* group_node = Object::New<EditorInspectorGroup>(
+                            prop_info.group, prop_info.group_default_open);
+                    section->AddChild(group_node);
+                    group_it = groups_by_name.emplace(prop_info.group, group_node).first;
+                }
+                target_container = group_it->second;
+            }
+
+            std::vector<VariantCache*> multi_targets;
+            if (IsMultiTarget()) {
+                multi_targets.reserve(target_caches_.size());
+                for (const auto& tc : target_caches_) {
+                    multi_targets.push_back(tc.get());
+                }
+            }
+
             for (Ref<EditorInspectorPlugin> &valid_plugin : valid_plugins) {
-                bool exclusive = valid_plugin->ParseProperty(
-                        std::make_unique<PropertyDataModel>(cache_, prop, &default_property_values_));
+                std::unique_ptr<PropertyDataModel> model = IsMultiTarget()
+                        ? std::make_unique<PropertyDataModel>(multi_targets, prop, &default_values_by_type_)
+                        : std::make_unique<PropertyDataModel>(cache_, prop, &default_property_values_);
+                bool exclusive = valid_plugin->ParseProperty(std::move(model));
                 for (const auto& editor : valid_plugin->GetAddEditors()) {
-                    section->AddChild(editor);
+                    target_container->AddChild(editor);
                 }
                 valid_plugin->GetAddEditors().clear();
                 if (exclusive) {
@@ -241,27 +404,50 @@ void EditorInspector::InitializeEditors() {
 
 void EditorInspector::SetPropertyFilter(const std::string& filter_text) {
     property_filter_ = filter_text;
+    const bool has_filter = !property_filter_.empty();
     for (std::size_t i = 0; i < GetChildCount(); ++i) {
         auto* section = Object::PointerCastTo<EditorInspectorSection>(GetChild(static_cast<int>(i)));
         if (section == nullptr) {
             continue;
         }
-        bool any_visible = false;
         for (std::size_t j = 0; j < section->GetChildCount(); ++j) {
             Node* child = section->GetChild(static_cast<int>(j));
-            auto* property_editor = dynamic_cast<EditorProperty*>(child);
-            if (property_editor == nullptr) {
-                any_visible = true;
+            if (auto* group = Object::PointerCastTo<EditorInspectorGroup>(child)) {
+                const bool group_name_matches =
+                        has_filter &&
+                        ContainsPropertyFilterCaseInsensitive(group->GetGroupName(), property_filter_);
+                for (std::size_t k = 0; k < group->GetChildCount(); ++k) {
+                    Node* group_child = group->GetChild(static_cast<int>(k));
+                    auto* property_editor = dynamic_cast<EditorProperty*>(group_child);
+                    if (property_editor == nullptr) {
+                        continue;
+                    }
+                    const bool matches =
+                            !has_filter ||
+                            group_name_matches ||
+                            ContainsPropertyFilterCaseInsensitive(
+                                    property_editor->GetPropertyName(), property_filter_) ||
+                            ContainsPropertyFilterCaseInsensitive(
+                                    property_editor->GetPropertyDisplayName(), property_filter_);
+                    property_editor->SetFilteredVisible(matches);
+                }
+                group->SetFilteredVisible(true);
+                group->SetForceOpenForFilter(has_filter);
                 continue;
             }
-            const bool matches = ContainsPropertyFilterCaseInsensitive(
-                    property_editor->GetPropertyName(), property_filter_);
-            property_editor->SetFilteredVisible(matches);
-            if (matches) {
-                any_visible = true;
+            auto* property_editor = dynamic_cast<EditorProperty*>(child);
+            if (property_editor == nullptr) {
+                continue;
             }
+            const bool matches =
+                    !has_filter ||
+                    ContainsPropertyFilterCaseInsensitive(
+                            property_editor->GetPropertyName(), property_filter_) ||
+                    ContainsPropertyFilterCaseInsensitive(
+                            property_editor->GetPropertyDisplayName(), property_filter_);
+            property_editor->SetFilteredVisible(matches);
         }
-        section->SetFilteredVisible(any_visible);
+        section->SetFilteredVisible(true);
     }
 }
 
@@ -269,12 +455,26 @@ std::vector<std::string> EditorInspector::GetVisiblePropertyNames() const {
     std::vector<std::string> names;
     for (std::size_t i = 0; i < GetChildCount(); ++i) {
         auto* section = Object::PointerCastTo<EditorInspectorSection>(GetChild(static_cast<int>(i)));
-        if (section == nullptr || !section->IsFilteredVisible()) {
+        if (section == nullptr || !section->IsEffectivelyVisible()) {
             continue;
         }
         for (std::size_t j = 0; j < section->GetChildCount(); ++j) {
-            const auto* property_editor = dynamic_cast<const EditorProperty*>(section->GetChild(static_cast<int>(j)));
-            if (property_editor != nullptr && property_editor->IsFilteredVisible()) {
+            const Node* child = section->GetChild(static_cast<int>(j));
+            if (const auto* group = Object::PointerCastTo<EditorInspectorGroup>(const_cast<Node*>(child))) {
+                if (!group->IsEffectivelyVisible()) {
+                    continue;
+                }
+                for (std::size_t k = 0; k < group->GetChildCount(); ++k) {
+                    const auto* property_editor = dynamic_cast<const EditorProperty*>(
+                            group->GetChild(static_cast<int>(k)));
+                    if (property_editor != nullptr && property_editor->IsEffectivelyVisible()) {
+                        names.push_back(property_editor->GetPropertyName());
+                    }
+                }
+                continue;
+            }
+            const auto* property_editor = dynamic_cast<const EditorProperty*>(child);
+            if (property_editor != nullptr && property_editor->IsEffectivelyVisible()) {
                 names.push_back(property_editor->GetPropertyName());
             }
         }
@@ -286,9 +486,27 @@ std::vector<std::string> EditorInspector::GetVisibleSectionNames() const {
     std::vector<std::string> names;
     for (std::size_t i = 0; i < GetChildCount(); ++i) {
         auto* section = Object::PointerCastTo<EditorInspectorSection>(GetChild(static_cast<int>(i)));
-        if (section != nullptr && section->IsFilteredVisible()) {
+        if (section != nullptr && section->IsEffectivelyVisible()) {
             const auto name_view = section->GetSectionType().get_name();
             names.emplace_back(name_view.data(), name_view.size());
+        }
+    }
+    return names;
+}
+
+std::vector<std::string> EditorInspector::GetVisibleGroupNames() const {
+    std::vector<std::string> names;
+    for (std::size_t i = 0; i < GetChildCount(); ++i) {
+        auto* section = Object::PointerCastTo<EditorInspectorSection>(GetChild(static_cast<int>(i)));
+        if (section == nullptr || !section->IsEffectivelyVisible()) {
+            continue;
+        }
+        for (std::size_t j = 0; j < section->GetChildCount(); ++j) {
+            const auto* group = Object::PointerCastTo<EditorInspectorGroup>(
+                    section->GetChild(static_cast<int>(j)));
+            if (group != nullptr && group->IsEffectivelyVisible()) {
+                names.push_back(group->GetGroupName());
+            }
         }
     }
     return names;
@@ -537,6 +755,9 @@ bool EditorInspector::RebindOverrideWarning(Node* instance_root,
 }
 
 void EditorInspector::DrawOverrideWarningsSection() {
+    if (IsMultiTarget()) {
+        return;
+    }
     auto* node = cache_.object != nullptr ? Object::PointerCastTo<Node>(cache_.object) : nullptr;
     if (node == nullptr) {
         return;
@@ -829,9 +1050,9 @@ ImGuiNode* EditorInspectorDefaultPlugin::GetEditorForProperty(std::unique_ptr<Va
         case TypeCategory::Ref:
             return Object::New<EditorPropertyResource>(type_category, std::move(variant_data));
         case TypeCategory::Array:
-            break;
+            return Object::New<EditorPropertySequenceContainer>(type_category, std::move(variant_data));
         case TypeCategory::Dictionary:
-            break;
+            return Object::New<EditorPropertyAssociativeContainer>(type_category, std::move(variant_data));
         case TypeCategory::Compound:
             break;
         case TypeCategory::Unsupported:

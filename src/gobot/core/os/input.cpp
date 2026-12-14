@@ -78,6 +78,11 @@ void Input::Reset()
     memset(key_held_, 0, static_cast<KeyCodeUInt>(KeyCode::KeyCodeMaxNum));
 
     memset(mouse_clicked_, 0, static_cast<MouseButtonUInt>(MouseButton::ButtonMaxNum));
+    for (std::size_t i = 0; i < static_cast<std::size_t>(MouseButton::ButtonMaxNum); ++i) {
+        mouse_pressed_position_[i] = Vector2i::Zero();
+        mouse_drag_max_distance_sqr_[i] = 0.0f;
+        mouse_press_seq_[i] = 0;
+    }
 
     mouse_on_screen_ = true;
     control_focus_ = false;
@@ -110,6 +115,12 @@ bool Input::OnKeyReleased(const KeyReleasedEvent& e)
 
 bool Input::OnMousePressed(const MouseButtonPressedEvent& e)
 {
+    const auto button_idx = static_cast<MouseButtonUInt>(e.GetMouseButton());
+    if (button_idx < static_cast<MouseButtonUInt>(MouseButton::ButtonMaxNum)) {
+        mouse_pressed_position_[button_idx] = mouse_position_;
+        mouse_drag_max_distance_sqr_[button_idx] = 0.0f;
+        ++mouse_press_seq_[button_idx];
+    }
     SetMouseClicked(e.GetMouseButton(),
                     e.GetMouseButtonClickMode() == MouseButtonClickMode::Single ? MouseClickedState::SingleClicked :
                                                                                   MouseClickedState::DoubleClicked);
@@ -132,6 +143,12 @@ bool Input::OnMouseMoved(const MouseMovedEvent& e)
 {
     mouse_position_.x() = e.GetX();
     mouse_position_.y() = e.GetY();
+    for (std::size_t i = 0; i < static_cast<std::size_t>(MouseButton::ButtonMaxNum); ++i) {
+        if (mouse_clicked_[i] != MouseClickedState::None) {
+            const float dist_sqr = static_cast<float>((mouse_position_ - mouse_pressed_position_[i]).squaredNorm());
+            mouse_drag_max_distance_sqr_[i] = std::max(mouse_drag_max_distance_sqr_[i], dist_sqr);
+        }
+    }
     return false;
 }
 

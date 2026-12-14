@@ -16,6 +16,7 @@
 #include "gobot/rendering/render_server.hpp"
 #include "gobot/scene/camera_3d.hpp"
 #include "gobot/scene/joint_3d.hpp"
+#include "gobot/scene/light_3d.hpp"
 #include "gobot/scene/link_3d.hpp"
 #include "gobot/scene/mesh_instance_3d.hpp"
 #include "gobot/scene/node.hpp"
@@ -46,11 +47,49 @@ public:
     }
 };
 
+class SilentRejectCoupledNode3D : public Node3D {
+    GOBCLASS(SilentRejectCoupledNode3D, Node3D)
+public:
+    void SetOuterValue(RealType value) {
+        if (reject_below_twenty && value < static_cast<RealType>(20.0)) {
+            return;
+        }
+        outer_value_ = value;
+        inner_value_ = std::min(inner_value_, outer_value_);
+    }
+    RealType GetOuterValue() const { return outer_value_; }
+
+    void SetInnerValue(RealType value) {
+        inner_value_ = std::min(value, outer_value_);
+    }
+    RealType GetInnerValue() const { return inner_value_; }
+
+    bool reject_below_twenty{false};
+
+private:
+    RealType outer_value_{static_cast<RealType>(40.0)};
+    RealType inner_value_{static_cast<RealType>(25.0)};
+};
+
 } // namespace gobot
 
 GOBOT_REGISTRATION {
     gobot::Class_<gobot::RejectLargeScaleNode3D>("RejectLargeScaleNode3D")
             .constructor()(CtorAsRawPtr);
+
+    gobot::Class_<gobot::SilentRejectCoupledNode3D>("SilentRejectCoupledNode3D")
+            .constructor()(CtorAsRawPtr)
+            .property("outer_value",
+                      &gobot::SilentRejectCoupledNode3D::GetOuterValue,
+                      &gobot::SilentRejectCoupledNode3D::SetOuterValue)(
+                    gobot::AddMetaPropertyInfo(gobot::PropertyInfo().SetRestorePriority(20)))
+            .property("inner_value",
+                      &gobot::SilentRejectCoupledNode3D::GetInnerValue,
+                      &gobot::SilentRejectCoupledNode3D::SetInnerValue)(
+                    gobot::AddMetaPropertyInfo(
+                            gobot::PropertyInfo()
+                                .SetRestorePriority(30)
+                                .SetDependsOn({"outer_value"})));
 }
 
 namespace {
@@ -3499,4 +3538,198 @@ TEST_F(TestSceneCommand, p13d_merged_translation_preserves_sheared_local_transfo
     EXPECT_EQ(root->GetTransform().matrix(), initial.matrix());
     ASSERT_TRUE(stack.Redo());
     EXPECT_EQ(root->GetTransform().matrix(), target.matrix());
+}
+
+TEST_F(TestSceneCommand, p14c_spotlight_dependent_property_undo_merged_drag_and_batch_rollback) {
+    using namespace gobot;
+
+    root = Object::New<Node3D>();
+    auto* spot = Object::New<SpotLight3D>();
+    spot->SetName("Spot");
+    spot->SetOuterAngle(static_cast<RealType>(40.0));
+    spot->SetInnerAngle(static_cast<RealType>(25.0));
+    root->AddChild(spot);
+
+    auto* joint = Object::New<Joint3D>();
+    joint->SetName("Joint");
+    root->AddChild(joint);
+
+    auto* silent = Object::New<SilentRejectCoupledNode3D>();
+    silent->SetName("Silent");
+    silent->reject_below_twenty = true;
+    root->AddChild(silent);
+
+    SceneCommandStack stack;
+
+    // 1. SetObjectPropertyCommand: outer 40 -> 10 clamps inner 25 -> 10; Undo must restore (25, 40).
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+            spot->GetInstanceId(), "outer_angle", Variant(static_cast<RealType>(10.0)), false, 0)));
+    EXPECT_NEAR(spot->GetOuterAngle(), 10.0, 1.0e-5);
+    EXPECT_NEAR(spot->GetInnerAngle(), 10.0, 1.0e-5);
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_NEAR(spot->GetOuterAngle(), 40.0, 1.0e-5);
+    EXPECT_NEAR(spot->GetInnerAngle(), 25.0, 1.0e-5);
+
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_NEAR(spot->GetOuterAngle(), 10.0, 1.0e-5);
+    EXPECT_NEAR(spot->GetInnerAngle(), 10.0, 1.0e-5);
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_NEAR(spot->GetOuterAngle(), 40.0, 1.0e-5);
+    EXPECT_NEAR(spot->GetInnerAngle(), 25.0, 1.0e-5);
+    stack.Clear();
+
+    // 2. SetNodePropertyCommand: same dependent-property Undo/Redo semantics.
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            spot->GetInstanceId(), "outer_angle", Variant(static_cast<RealType>(10.0)))));
+    EXPECT_NEAR(spot->GetOuterAngle(), 10.0, 1.0e-5);
+    EXPECT_NEAR(spot->GetInnerAngle(), 10.0, 1.0e-5);
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_NEAR(spot->GetOuterAngle(), 40.0, 1.0e-5);
+    EXPECT_NEAR(spot->GetInnerAngle(), 25.0, 1.0e-5);
+
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_NEAR(spot->GetOuterAngle(), 10.0, 1.0e-5);
+    EXPECT_NEAR(spot->GetInnerAngle(), 10.0, 1.0e-5);
+
+    ASSERT_TRUE(stack.Undo());
+    stack.Clear();
+
+    // 3. Merged drag (40 -> 10 -> 30): Undo restores (25, 40), Redo restores (10, 30).
+    constexpr std::uint64_t kGestureId = 7001;
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+            spot->GetInstanceId(), "outer_angle", Variant(static_cast<RealType>(10.0)), true, kGestureId)));
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+            spot->GetInstanceId(), "outer_angle", Variant(static_cast<RealType>(30.0)), true, kGestureId)));
+    EXPECT_NEAR(spot->GetOuterAngle(), 30.0, 1.0e-5);
+    EXPECT_NEAR(spot->GetInnerAngle(), 10.0, 1.0e-5);
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_FALSE(stack.CanUndo());
+    EXPECT_NEAR(spot->GetOuterAngle(), 40.0, 1.0e-5);
+    EXPECT_NEAR(spot->GetInnerAngle(), 25.0, 1.0e-5);
+
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_NEAR(spot->GetOuterAngle(), 30.0, 1.0e-5);
+    EXPECT_NEAR(spot->GetInnerAngle(), 10.0, 1.0e-5);
+
+    ASSERT_TRUE(stack.Undo());
+    stack.Clear();
+
+    // 4. Mid-batch transaction failure (invalid limit_impedance) rolls back SpotLight3D to (25, 40).
+    ASSERT_TRUE(stack.BeginTransaction("BatchWithInvalidImpedance"));
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+            spot->GetInstanceId(), "outer_angle", Variant(static_cast<RealType>(10.0)), false, 0)));
+    EXPECT_NEAR(spot->GetInnerAngle(), 10.0, 1.0e-5);
+    const std::vector<RealType> invalid_imp = {
+            static_cast<RealType>(0.98), static_cast<RealType>(0.95),
+            static_cast<RealType>(0.001), static_cast<RealType>(0.5), static_cast<RealType>(2.0)};
+    EXPECT_FALSE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+            joint->GetInstanceId(), "limit_impedance", Variant(invalid_imp), false, 0)));
+    ASSERT_TRUE(stack.CancelTransaction());
+    EXPECT_NEAR(spot->GetOuterAngle(), 40.0, 1.0e-5);
+    EXPECT_NEAR(spot->GetInnerAngle(), 25.0, 1.0e-5);
+    EXPECT_FALSE(stack.CanUndo());
+    EXPECT_FALSE(stack.IsDirty());
+
+    // 5. Mid-batch transaction failure caused by silent-reject void setter also rolls back SpotLight3D.
+    ASSERT_TRUE(stack.BeginTransaction("BatchWithSilentReject"));
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+            spot->GetInstanceId(), "outer_angle", Variant(static_cast<RealType>(10.0)), false, 0)));
+    EXPECT_FALSE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+            silent->GetInstanceId(), "outer_value", Variant(static_cast<RealType>(10.0)), false, 0)));
+    ASSERT_TRUE(stack.CancelTransaction());
+    EXPECT_NEAR(spot->GetOuterAngle(), 40.0, 1.0e-5);
+    EXPECT_NEAR(spot->GetInnerAngle(), 25.0, 1.0e-5);
+    EXPECT_NEAR(silent->GetOuterValue(), 40.0, 1.0e-5);
+    EXPECT_NEAR(silent->GetInnerValue(), 25.0, 1.0e-5);
+    EXPECT_FALSE(stack.CanUndo());
+    EXPECT_FALSE(stack.IsDirty());
+}
+
+TEST_F(TestSceneCommand, p14c_gesture_scoped_compound_merge_produces_one_undo_per_drag) {
+    using namespace gobot;
+
+    root = Object::New<Node3D>();
+    auto* light_a = Object::New<SpotLight3D>();
+    light_a->SetName("LightA");
+    light_a->SetOuterAngle(static_cast<RealType>(40.0));
+    light_a->SetInnerAngle(static_cast<RealType>(25.0));
+    root->AddChild(light_a);
+
+    auto* light_b = Object::New<SpotLight3D>();
+    light_b->SetName("LightB");
+    light_b->SetOuterAngle(static_cast<RealType>(35.0));
+    light_b->SetInnerAngle(static_cast<RealType>(20.0));
+    root->AddChild(light_b);
+
+    SceneCommandStack stack;
+    auto apply_batch = [&](RealType value, std::uint64_t gesture_id, bool include_b = true) {
+        ASSERT_TRUE(stack.BeginTransaction("DragOuter"));
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+                light_a->GetInstanceId(), "outer_angle", Variant(value), true, gesture_id)));
+        if (include_b) {
+            ASSERT_TRUE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+                    light_b->GetInstanceId(), "outer_angle", Variant(value), true, gesture_id)));
+        }
+        ASSERT_TRUE(stack.CommitTransaction(true, gesture_id));
+    };
+
+    // Drag gesture 1 (3 frames -> 1 Undo step).
+    apply_batch(static_cast<RealType>(18.0), 101);
+    apply_batch(static_cast<RealType>(15.0), 101);
+    apply_batch(static_cast<RealType>(12.0), 101);
+    EXPECT_NEAR(light_a->GetOuterAngle(), 12.0, 1.0e-5);
+    EXPECT_NEAR(light_a->GetInnerAngle(), 12.0, 1.0e-5);
+    EXPECT_NEAR(light_b->GetOuterAngle(), 12.0, 1.0e-5);
+    EXPECT_NEAR(light_b->GetInnerAngle(), 12.0, 1.0e-5);
+
+    // Drag gesture 2 on the same targets & property (3 frames -> distinct 2nd Undo step).
+    apply_batch(static_cast<RealType>(22.0), 102);
+    apply_batch(static_cast<RealType>(26.0), 102);
+    apply_batch(static_cast<RealType>(30.0), 102);
+    EXPECT_NEAR(light_a->GetOuterAngle(), 30.0, 1.0e-5);
+    EXPECT_NEAR(light_a->GetInnerAngle(), 12.0, 1.0e-5);
+    EXPECT_NEAR(light_b->GetOuterAngle(), 30.0, 1.0e-5);
+    EXPECT_NEAR(light_b->GetInnerAngle(), 12.0, 1.0e-5);
+
+    // Different target subset with same gesture id must not merge.
+    apply_batch(static_cast<RealType>(50.0), 102, false);
+    EXPECT_NEAR(light_a->GetOuterAngle(), 50.0, 1.0e-5);
+    EXPECT_NEAR(light_b->GetOuterAngle(), 30.0, 1.0e-5);
+
+    // Undo #1: reverts single-target batch.
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_NEAR(light_a->GetOuterAngle(), 30.0, 1.0e-5);
+    EXPECT_NEAR(light_b->GetOuterAngle(), 30.0, 1.0e-5);
+
+    // Undo #2: reverts entire gesture 2 -> back to end of gesture 1.
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_NEAR(light_a->GetOuterAngle(), 12.0, 1.0e-5);
+    EXPECT_NEAR(light_a->GetInnerAngle(), 12.0, 1.0e-5);
+    EXPECT_NEAR(light_b->GetOuterAngle(), 12.0, 1.0e-5);
+    EXPECT_NEAR(light_b->GetInnerAngle(), 12.0, 1.0e-5);
+
+    // Undo #3: reverts entire gesture 1 -> back to original (25,40) and (20,35).
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_FALSE(stack.CanUndo());
+    EXPECT_NEAR(light_a->GetOuterAngle(), 40.0, 1.0e-5);
+    EXPECT_NEAR(light_a->GetInnerAngle(), 25.0, 1.0e-5);
+    EXPECT_NEAR(light_b->GetOuterAngle(), 35.0, 1.0e-5);
+    EXPECT_NEAR(light_b->GetInnerAngle(), 20.0, 1.0e-5);
+
+    // Redo steps back through gesture 1 -> gesture 2 cleanly.
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_NEAR(light_a->GetOuterAngle(), 12.0, 1.0e-5);
+    EXPECT_NEAR(light_a->GetInnerAngle(), 12.0, 1.0e-5);
+    EXPECT_NEAR(light_b->GetOuterAngle(), 12.0, 1.0e-5);
+    EXPECT_NEAR(light_b->GetInnerAngle(), 12.0, 1.0e-5);
+
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_NEAR(light_a->GetOuterAngle(), 30.0, 1.0e-5);
+    EXPECT_NEAR(light_a->GetInnerAngle(), 12.0, 1.0e-5);
+    EXPECT_NEAR(light_b->GetOuterAngle(), 30.0, 1.0e-5);
+    EXPECT_NEAR(light_b->GetInnerAngle(), 12.0, 1.0e-5);
 }

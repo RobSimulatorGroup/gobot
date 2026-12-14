@@ -7,14 +7,24 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <gobot/core/config/project_setting.hpp>
+#include <gobot/core/events/event.hpp>
+#include <gobot/core/events/key_event.hpp>
+#include <gobot/core/events/mouse_event.hpp>
+#include <gobot/core/os/input.hpp>
 #include <gobot/core/registration.hpp>
 #include <gobot/core/io/python_script.hpp>
 #include <gobot/core/io/resource.hpp>
@@ -25,12 +35,17 @@
 #include <gobot/editor/edited_scene.hpp>
 #include <gobot/editor/editor.hpp>
 #include <gobot/editor/editor_viewport_renderer.hpp>
+#include <gobot/editor/node3d_editor.hpp>
+#include <gobot/editor/imgui/inspector_panel.hpp>
 #include <gobot/editor/imgui/physics_panel.hpp>
 #include <gobot/editor/imgui/python_panel.hpp>
 #include <gobot/editor/imgui/resource_panel.hpp>
 #include <gobot/editor/imgui/scene_editor_panel.hpp>
+#include <gobot/editor/imgui/scene_view_3d_panel.hpp>
 #include <gobot/editor/property_inspector/editor_inspector.hpp>
 #include <gobot/editor/property_inspector/editor_property_builtin.hpp>
+#include <gobot/editor/property_inspector/editor_property_container.hpp>
+#include <gobot/editor/property_inspector/editor_property_math.hpp>
 #include <gobot/editor/property_inspector/editor_property_resource.hpp>
 #include <gobot/editor/property_inspector/variant_data_model.hpp>
 #include <gobot/main/engine_context.hpp>
@@ -38,21 +53,27 @@
 #include <gobot/simulation/simulation_server.hpp>
 #include <gobot/scene/camera_3d.hpp>
 #include <gobot/scene/joint_3d.hpp>
+#include <gobot/scene/light_3d.hpp>
 #include <gobot/scene/link_3d.hpp>
 #include <gobot/scene/mesh_instance_3d.hpp>
 #include <gobot/scene/node_3d.hpp>
 #include <gobot/scene/robot_3d.hpp>
+#include <gobot/scene/sensor_3d.hpp>
 #include <gobot/scene/terrain_3d.hpp>
 #include <gobot/scene/resources/array_mesh.hpp>
+#include <gobot/scene/resources/box_shape_3d.hpp>
 #include <gobot/scene/resources/joint_actuator_config.hpp>
 #include <gobot/scene/resources/material.hpp>
 #include <gobot/scene/resources/packed_scene.hpp>
+#include <gobot/scene/resources/physics_material_3d.hpp>
 #include <gobot/scene/resources/primitive_mesh.hpp>
+#include <gobot/scene/resources/sphere_shape_3d.hpp>
 #include <gobot/scene/resources/texture.hpp>
 #include <gobot/scene/scene_command.hpp>
 #include <gobot/scene/scene_tree.hpp>
 #include <gobot/scene/window.hpp>
 #include "imgui.h"
+#include "imgui_extension/icon_fonts/icons_material_design_icons.h"
 
 namespace {
 
@@ -2303,6 +2324,185 @@ private:
     std::vector<Ref<Material>> material_list_;
 };
 
+class P14BContainerTestNode : public Node3D {
+    GOBCLASS(P14BContainerTestNode, Node3D)
+public:
+    P14BContainerTestNode() = default;
+
+    void SetFixedWeights(const std::array<double, 3>& weights) { fixed_weights_ = weights; }
+    const std::array<double, 3>& GetFixedWeights() const { return fixed_weights_; }
+
+    void SetMaterialSlots(const std::vector<Ref<Material>>& slots) { material_slots_ = slots; }
+    const std::vector<Ref<Material>>& GetMaterialSlots() const { return material_slots_; }
+
+    void SetNamedGains(const std::map<std::string, double>& gains) { named_gains_ = gains; }
+    const std::map<std::string, double>& GetNamedGains() const {
+        ++named_gains_getter_calls_;
+        return named_gains_;
+    }
+    void ResetNamedGainsGetterCalls() const { named_gains_getter_calls_ = 0; }
+    [[nodiscard]] int GetNamedGainsGetterCalls() const { return named_gains_getter_calls_; }
+
+    void SetUnorderedCounts(const std::unordered_map<std::string, int>& counts) { unordered_counts_ = counts; }
+    const std::unordered_map<std::string, int>& GetUnorderedCounts() const { return unordered_counts_; }
+
+    void SetTagSet(const std::set<std::string>& tags) { tag_set_ = tags; }
+    const std::set<std::string>& GetTagSet() const { return tag_set_; }
+
+    void SetBulkIndices(const std::vector<std::uint32_t>& indices) { bulk_indices_ = indices; }
+    const std::vector<std::uint32_t>& GetBulkIndices() const {
+        ++bulk_indices_getter_calls_;
+        return bulk_indices_;
+    }
+    void ResetBulkIndicesGetterCalls() const { bulk_indices_getter_calls_ = 0; }
+    [[nodiscard]] int GetBulkIndicesGetterCalls() const { return bulk_indices_getter_calls_; }
+
+    void SetNamedOffsets(const std::map<std::string, Vector3>& offsets) { named_offsets_ = offsets; }
+    const std::map<std::string, Vector3>& GetNamedOffsets() const { return named_offsets_; }
+
+    void SetVecItems(const std::vector<Vector3>& items) { vec_items_ = items; }
+    const std::vector<Vector3>& GetVecItems() const { return vec_items_; }
+
+    void SetLockEdits(bool locked) { lock_edits_ = locked; }
+    [[nodiscard]] bool GetLockEdits() const { return lock_edits_; }
+
+    bool CanEditProperty(const std::string& property_name,
+                         std::string* out_reason = nullptr) const override {
+        if (lock_edits_) {
+            if (out_reason != nullptr) {
+                *out_reason = "Locked by test read-only guard.";
+            }
+            return false;
+        }
+        return Node3D::CanEditProperty(property_name, out_reason);
+    }
+
+private:
+    std::array<double, 3> fixed_weights_{1.0, 2.0, 3.0};
+    std::vector<Ref<Material>> material_slots_;
+    std::map<std::string, double> named_gains_{{"alpha", 1.5}, {"beta", 2.5}};
+    mutable int named_gains_getter_calls_{0};
+    std::unordered_map<std::string, int> unordered_counts_{{"zeta", 3}, {"alpha", 1}, {"mid", 2}};
+    std::set<std::string> tag_set_{"arm", "left"};
+    std::vector<std::uint32_t> bulk_indices_;
+    mutable int bulk_indices_getter_calls_{0};
+    std::map<std::string, Vector3> named_offsets_{{"p0", Vector3(1.0, 2.0, 3.0)}};
+    std::vector<Vector3> vec_items_{Vector3(1.0, 2.0, 3.0)};
+    bool lock_edits_{false};
+};
+
+class P14CSilentRejectCoupledNode : public Node3D {
+    GOBCLASS(P14CSilentRejectCoupledNode, Node3D)
+public:
+    P14CSilentRejectCoupledNode() = default;
+
+    void SetOuterValue(RealType value) {
+        if (reject_below_twenty_ && value < static_cast<RealType>(20.0)) {
+            return;
+        }
+        outer_value_ = value;
+        inner_value_ = std::min(inner_value_, outer_value_);
+    }
+    RealType GetOuterValue() const { return outer_value_; }
+
+    void SetInnerValue(RealType value) {
+        inner_value_ = std::min(value, outer_value_);
+    }
+    RealType GetInnerValue() const { return inner_value_; }
+
+    void SetRejectBelowTwenty(bool reject) { reject_below_twenty_ = reject; }
+    bool GetRejectBelowTwenty() const { return reject_below_twenty_; }
+
+private:
+    RealType outer_value_{static_cast<RealType>(40.0)};
+    RealType inner_value_{static_cast<RealType>(25.0)};
+    bool reject_below_twenty_{false};
+};
+
+class P14SilentRejectSpotLight3D : public SpotLight3D {
+    GOBCLASS(P14SilentRejectSpotLight3D, SpotLight3D)
+public:
+    P14SilentRejectSpotLight3D() = default;
+
+    RealType GetOuterAngleChecked() const {
+        return SpotLight3D::GetOuterAngle();
+    }
+
+    void SetOuterAngleChecked(RealType angle) {
+        if (reject_all_writes_ || (reject_below_twenty_ && angle < static_cast<RealType>(20.0))) {
+            return;
+        }
+        SpotLight3D::SetOuterAngle(angle);
+    }
+
+    void SetRejectBelowTwenty(bool reject) { reject_below_twenty_ = reject; }
+    [[nodiscard]] bool GetRejectBelowTwenty() const { return reject_below_twenty_; }
+
+    void SetRejectAllWrites(bool reject) { reject_all_writes_ = reject; }
+    [[nodiscard]] bool GetRejectAllWrites() const { return reject_all_writes_; }
+
+    void SetAllowCanEditChecks(int count) { remaining_can_edit_allows_ = count; }
+
+    bool CanEditProperty(const std::string& property_name,
+                         std::string* out_reason = nullptr) const override {
+        if (remaining_can_edit_allows_ >= 0) {
+            if (remaining_can_edit_allows_ == 0) {
+                if (out_reason != nullptr) {
+                    *out_reason = "Blocked by test edit lock.";
+                }
+                return false;
+            }
+            --remaining_can_edit_allows_;
+        }
+        return SpotLight3D::CanEditProperty(property_name, out_reason);
+    }
+
+private:
+    bool reject_below_twenty_{false};
+    bool reject_all_writes_{false};
+    mutable int remaining_can_edit_allows_{-1};
+};
+
+class P14R5AssocEdgeTestNode : public Node3D {
+    GOBCLASS(P14R5AssocEdgeTestNode, Node3D)
+public:
+    P14R5AssocEdgeTestNode() = default;
+
+    void SetMultiValues(const std::multimap<int, int>& values) { multi_values_ = values; }
+    const std::multimap<int, int>& GetMultiValues() const { return multi_values_; }
+
+    void SetUnorderedMultiValues(const std::unordered_multimap<int, int>& values) {
+        unordered_multi_values_ = values;
+    }
+    const std::unordered_multimap<int, int>& GetUnorderedMultiValues() const {
+        return unordered_multi_values_;
+    }
+
+    void SetMultiTags(const std::multiset<int>& tags) { multi_tags_ = tags; }
+    const std::multiset<int>& GetMultiTags() const { return multi_tags_; }
+
+    void SetU64Keys(const std::map<std::uint64_t, int>& keys) { u64_keys_ = keys; }
+    const std::map<std::uint64_t, int>& GetU64Keys() const { return u64_keys_; }
+
+    void SetI64Keys(const std::map<std::int64_t, int>& keys) { i64_keys_ = keys; }
+    const std::map<std::int64_t, int>& GetI64Keys() const { return i64_keys_; }
+
+    void SetU8Keys(const std::map<std::uint8_t, int>& keys) { u8_keys_ = keys; }
+    const std::map<std::uint8_t, int>& GetU8Keys() const { return u8_keys_; }
+
+    void SetI8Keys(const std::map<std::int8_t, int>& keys) { i8_keys_ = keys; }
+    const std::map<std::int8_t, int>& GetI8Keys() const { return i8_keys_; }
+
+private:
+    std::multimap<int, int> multi_values_;
+    std::unordered_multimap<int, int> unordered_multi_values_;
+    std::multiset<int> multi_tags_;
+    std::map<std::uint64_t, int> u64_keys_;
+    std::map<std::int64_t, int> i64_keys_;
+    std::map<std::uint8_t, int> u8_keys_;
+    std::map<std::int8_t, int> i8_keys_;
+};
+
 } // namespace gobot
 
 GOBOT_REGISTRATION {
@@ -2314,6 +2514,80 @@ GOBOT_REGISTRATION {
             .property("material_list",
                       &gobot::SharingScanContainerProbeNode::GetMaterialList,
                       &gobot::SharingScanContainerProbeNode::SetMaterialList);
+
+    gobot::Class_<gobot::P14BContainerTestNode>("P14BContainerTestNode")
+            .constructor()(CtorAsRawPtr)
+            .property("fixed_weights",
+                      &gobot::P14BContainerTestNode::GetFixedWeights,
+                      &gobot::P14BContainerTestNode::SetFixedWeights)
+            .property("material_slots",
+                      &gobot::P14BContainerTestNode::GetMaterialSlots,
+                      &gobot::P14BContainerTestNode::SetMaterialSlots)
+            .property("named_gains",
+                      &gobot::P14BContainerTestNode::GetNamedGains,
+                      &gobot::P14BContainerTestNode::SetNamedGains)
+            .property("unordered_counts",
+                      &gobot::P14BContainerTestNode::GetUnorderedCounts,
+                      &gobot::P14BContainerTestNode::SetUnorderedCounts)
+            .property("tag_set",
+                      &gobot::P14BContainerTestNode::GetTagSet,
+                      &gobot::P14BContainerTestNode::SetTagSet)
+            .property("bulk_indices",
+                      &gobot::P14BContainerTestNode::GetBulkIndices,
+                      &gobot::P14BContainerTestNode::SetBulkIndices)
+            .property("named_offsets",
+                      &gobot::P14BContainerTestNode::GetNamedOffsets,
+                      &gobot::P14BContainerTestNode::SetNamedOffsets)
+            .property("vec_items",
+                      &gobot::P14BContainerTestNode::GetVecItems,
+                      &gobot::P14BContainerTestNode::SetVecItems);
+
+    gobot::Class_<gobot::P14CSilentRejectCoupledNode>("P14CSilentRejectCoupledNode")
+            .constructor()(CtorAsRawPtr)
+            .property("outer_value",
+                      &gobot::P14CSilentRejectCoupledNode::GetOuterValue,
+                      &gobot::P14CSilentRejectCoupledNode::SetOuterValue)(
+                    gobot::AddMetaPropertyInfo(gobot::PropertyInfo().SetRestorePriority(20)))
+            .property("inner_value",
+                      &gobot::P14CSilentRejectCoupledNode::GetInnerValue,
+                      &gobot::P14CSilentRejectCoupledNode::SetInnerValue)(
+                    gobot::AddMetaPropertyInfo(
+                            gobot::PropertyInfo()
+                                .SetRestorePriority(30)
+                                .SetDependsOn({"outer_value"})))
+            .property("reject_below_twenty",
+                      &gobot::P14CSilentRejectCoupledNode::GetRejectBelowTwenty,
+                      &gobot::P14CSilentRejectCoupledNode::SetRejectBelowTwenty);
+
+    gobot::Class_<gobot::P14SilentRejectSpotLight3D>("P14SilentRejectSpotLight3D")
+            .constructor()(CtorAsRawPtr)
+            .property("outer_angle",
+                      &gobot::P14SilentRejectSpotLight3D::GetOuterAngleChecked,
+                      &gobot::P14SilentRejectSpotLight3D::SetOuterAngleChecked);
+
+    gobot::Class_<gobot::P14R5AssocEdgeTestNode>("P14R5AssocEdgeTestNode")
+            .constructor()(CtorAsRawPtr)
+            .property("multi_values",
+                      &gobot::P14R5AssocEdgeTestNode::GetMultiValues,
+                      &gobot::P14R5AssocEdgeTestNode::SetMultiValues)
+            .property("unordered_multi_values",
+                      &gobot::P14R5AssocEdgeTestNode::GetUnorderedMultiValues,
+                      &gobot::P14R5AssocEdgeTestNode::SetUnorderedMultiValues)
+            .property("multi_tags",
+                      &gobot::P14R5AssocEdgeTestNode::GetMultiTags,
+                      &gobot::P14R5AssocEdgeTestNode::SetMultiTags)
+            .property("u64_keys",
+                      &gobot::P14R5AssocEdgeTestNode::GetU64Keys,
+                      &gobot::P14R5AssocEdgeTestNode::SetU64Keys)
+            .property("i64_keys",
+                      &gobot::P14R5AssocEdgeTestNode::GetI64Keys,
+                      &gobot::P14R5AssocEdgeTestNode::SetI64Keys)
+            .property("u8_keys",
+                      &gobot::P14R5AssocEdgeTestNode::GetU8Keys,
+                      &gobot::P14R5AssocEdgeTestNode::SetU8Keys)
+            .property("i8_keys",
+                      &gobot::P14R5AssocEdgeTestNode::GetI8Keys,
+                      &gobot::P14R5AssocEdgeTestNode::SetI8Keys);
 }
 
 TEST(TestEditorInteractions, p13c_play_selection_tracks_object_id_and_clears_when_runtime_node_deleted) {
@@ -3051,4 +3325,3502 @@ TEST(TestEditorInteractions, p13c_runtime_inspector_blocks_shared_proxy_slot_wri
     tree->Finalize();
     Object::Delete(tree);
     std::filesystem::remove_all(project_dir);
+}
+
+TEST(TestEditorInteractions, P14aInspectorMetadataGroupingConditionalVisibilityAndFilterSync) {
+    using namespace gobot;
+
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    // 1. Joint3D grouping, default_open, Continuous hiding limits while preserving values,
+    //    Fixed hiding motion/limits/drive, drive_mode & affine_actuator_enabled conditions.
+    auto* joint = Object::New<Joint3D>();
+    joint->SetName("KneeJoint");
+    joint->SetJointType(JointType::Revolute);
+    joint->SetLowerLimit(-1.25);
+    joint->SetUpperLimit(2.5);
+    joint->SetDriveMode(JointDriveMode::Position);
+    joint->SetAffineActuatorEnabled(false);
+
+    Variant joint_var(joint);
+    auto* inspector = Object::New<EditorInspector>(joint_var);
+
+    const auto revolute_props = inspector->GetVisiblePropertyNames();
+    const auto revolute_groups = inspector->GetVisibleGroupNames();
+    EXPECT_TRUE(ContainsName(revolute_groups, "Kinematics"));
+    EXPECT_TRUE(ContainsName(revolute_groups, "Limits"));
+    EXPECT_TRUE(ContainsName(revolute_groups, "Dynamics"));
+    EXPECT_TRUE(ContainsName(revolute_groups, "Drive"));
+    EXPECT_TRUE(ContainsName(revolute_groups, "Affine Actuator"));
+
+    EXPECT_TRUE(ContainsName(revolute_props, "joint_position"));
+    EXPECT_TRUE(ContainsName(revolute_props, "initial_position"));
+    EXPECT_TRUE(ContainsName(revolute_props, "lower_limit"));
+    EXPECT_TRUE(ContainsName(revolute_props, "upper_limit"));
+    EXPECT_TRUE(ContainsName(revolute_props, "drive_stiffness"));
+    EXPECT_TRUE(ContainsName(revolute_props, "affine_actuator_enabled"));
+    EXPECT_FALSE(ContainsName(revolute_props, "affine_actuator_control_gain"));
+
+    // Verify Affine Actuator group is collapsed by default while Kinematics is open.
+    bool checked_kinematics_open = false;
+    bool checked_affine_collapsed = false;
+    for (std::size_t i = 0; i < inspector->GetChildCount(); ++i) {
+        auto* section = Object::PointerCastTo<EditorInspectorSection>(inspector->GetChild(static_cast<int>(i)));
+        if (section == nullptr || section->GetSectionType() != Type::get<Joint3D>()) {
+            continue;
+        }
+        for (std::size_t j = 0; j < section->GetChildCount(); ++j) {
+            auto* group = Object::PointerCastTo<EditorInspectorGroup>(section->GetChild(static_cast<int>(j)));
+            if (group == nullptr) {
+                continue;
+            }
+            if (group->GetGroupName() == "Kinematics") {
+                checked_kinematics_open = group->IsDefaultOpen();
+            } else if (group->GetGroupName() == "Affine Actuator") {
+                checked_affine_collapsed = !group->IsDefaultOpen();
+            }
+        }
+    }
+    EXPECT_TRUE(checked_kinematics_open);
+    EXPECT_TRUE(checked_affine_collapsed);
+
+    // Continuous hides lower_limit/upper_limit without discarding stored values; Revolute restores display.
+    joint->SetJointType(JointType::Continuous);
+    const auto continuous_props = inspector->GetVisiblePropertyNames();
+    EXPECT_FALSE(ContainsName(continuous_props, "lower_limit"));
+    EXPECT_FALSE(ContainsName(continuous_props, "upper_limit"));
+    EXPECT_TRUE(ContainsName(continuous_props, "joint_position"));
+    EXPECT_DOUBLE_EQ(joint->GetLowerLimit(), -1.25);
+    EXPECT_DOUBLE_EQ(joint->GetUpperLimit(), 2.5);
+
+    // Active filter stays synced when condition flips from hidden -> visible without re-invoking SetPropertyFilter.
+    inspector->SetPropertyFilter("lower");
+    EXPECT_FALSE(ContainsName(inspector->GetVisiblePropertyNames(), "lower_limit"));
+    EXPECT_FALSE(ContainsName(inspector->GetVisibleGroupNames(), "Limits"));
+    joint->SetJointType(JointType::Revolute);
+    EXPECT_TRUE(ContainsName(inspector->GetVisiblePropertyNames(), "lower_limit"));
+    EXPECT_TRUE(ContainsName(inspector->GetVisibleGroupNames(), "Limits"));
+    EXPECT_DOUBLE_EQ(joint->GetLowerLimit(), -1.25);
+    EXPECT_DOUBLE_EQ(joint->GetUpperLimit(), 2.5);
+
+    // Group-name filtering matches conditional properties inside that group.
+    joint->SetAffineActuatorEnabled(true);
+    inspector->SetPropertyFilter("Affine");
+    EXPECT_TRUE(ContainsName(inspector->GetVisiblePropertyNames(), "affine_actuator_control_gain"));
+    inspector->SetPropertyFilter("");
+
+    // Passive drive hides drive_stiffness/drive_damping; Fixed hides non-fixed groups.
+    joint->SetDriveMode(JointDriveMode::Passive);
+    EXPECT_FALSE(ContainsName(inspector->GetVisiblePropertyNames(), "drive_stiffness"));
+    EXPECT_FALSE(ContainsName(inspector->GetVisiblePropertyNames(), "drive_damping"));
+
+    joint->SetJointType(JointType::Fixed);
+    const auto fixed_props = inspector->GetVisiblePropertyNames();
+    const auto fixed_groups = inspector->GetVisibleGroupNames();
+    EXPECT_TRUE(ContainsName(fixed_props, "joint_type"));
+    EXPECT_TRUE(ContainsName(fixed_props, "parent_link"));
+    EXPECT_FALSE(ContainsName(fixed_props, "axis"));
+    EXPECT_FALSE(ContainsName(fixed_props, "joint_position"));
+    EXPECT_FALSE(ContainsName(fixed_props, "drive_mode"));
+    EXPECT_FALSE(ContainsName(fixed_groups, "Limits"));
+    EXPECT_FALSE(ContainsName(fixed_groups, "Dynamics"));
+    EXPECT_FALSE(ContainsName(fixed_groups, "Drive"));
+    EXPECT_FALSE(ContainsName(fixed_groups, "Affine Actuator"));
+
+    // 2. Link3D, RayCastSensor3D, SpotLight3D conditional visibility.
+    auto* link = Object::New<Link3D>();
+    link->SetHasInertial(false);
+    Variant link_var(link);
+    auto* link_inspector = Object::New<EditorInspector>(link_var);
+    EXPECT_FALSE(ContainsName(link_inspector->GetVisiblePropertyNames(), "mass"));
+    link->SetHasInertial(true);
+    EXPECT_TRUE(ContainsName(link_inspector->GetVisiblePropertyNames(), "mass"));
+
+    auto* ray_sensor = Object::New<RayCastSensor3D>();
+    ray_sensor->SetPatternMode(RayPatternMode::Grid);
+    Variant ray_var(ray_sensor);
+    auto* ray_inspector = Object::New<EditorInspector>(ray_var);
+    EXPECT_TRUE(ContainsName(ray_inspector->GetVisiblePropertyNames(), "grid_size"));
+    EXPECT_TRUE(ContainsName(ray_inspector->GetVisiblePropertyNames(), "grid_resolution"));
+    ray_sensor->SetPatternMode(RayPatternMode::Custom);
+    EXPECT_FALSE(ContainsName(ray_inspector->GetVisiblePropertyNames(), "grid_size"));
+    EXPECT_FALSE(ContainsName(ray_inspector->GetVisiblePropertyNames(), "grid_resolution"));
+
+    auto* spot = Object::New<SpotLight3D>();
+    spot->SetShadowEnabled(false);
+    Variant spot_var(spot);
+    auto* spot_inspector = Object::New<EditorInspector>(spot_var);
+    EXPECT_FALSE(ContainsName(spot_inspector->GetVisiblePropertyNames(), "shadow_bias"));
+    spot->SetShadowEnabled(true);
+    EXPECT_TRUE(ContainsName(spot_inspector->GetVisiblePropertyNames(), "shadow_bias"));
+
+    // 3. Headless ImGui frame render inside SceneTree exercises every Section/Group/Property Begin/End.
+    joint->SetJointType(JointType::Revolute);
+    joint->SetDriveMode(JointDriveMode::Position);
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    tree->GetRoot()->AddChild(inspector);
+    tree->GetRoot()->AddChild(link_inspector);
+    tree->GetRoot()->AddChild(spot_inspector);
+
+    ImGuiContext* imgui_ctx = ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(900.0f, 700.0f);
+    unsigned char* font_pixels = nullptr;
+    int font_w = 0;
+    int font_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_w, &font_h);
+    ImGui::NewFrame();
+    ImGui::Begin("P14aMetadataRenderTest");
+    inspector->OnImGui();
+    link_inspector->OnImGui();
+    spot_inspector->OnImGui();
+    ImGui::End();
+    ImGui::EndFrame();
+    ImGui::DestroyContext(imgui_ctx);
+
+    tree->GetRoot()->RemoveChild(inspector);
+    tree->GetRoot()->RemoveChild(link_inspector);
+    tree->GetRoot()->RemoveChild(spot_inspector);
+    Object::Delete(inspector);
+    Object::Delete(link_inspector);
+    Object::Delete(ray_inspector);
+    Object::Delete(spot_inspector);
+    Object::Delete(joint);
+    Object::Delete(link);
+    Object::Delete(ray_sensor);
+    Object::Delete(spot);
+    tree->Finalize();
+    Object::Delete(tree);
+    EditorInspector::RemoveInspectorPlugin(default_plugin);
+}
+
+TEST(TestEditorInteractions, P14aInspectorMetadataUnitRulesAndRadiansDegreesConversion) {
+    using namespace gobot;
+
+    auto* joint = Object::New<Joint3D>();
+    joint->SetJointType(JointType::Revolute);
+    Variant joint_var(joint);
+    VariantCache cache(joint_var);
+
+    PropertyDataModel pos_model(cache, joint->GetType().get_property("joint_position"));
+    PropertyDataModel init_pos_model(cache, joint->GetType().get_property("initial_position"));
+    PropertyDataModel vel_model(cache, joint->GetType().get_property("velocity_limit"));
+    PropertyDataModel effort_model(cache, joint->GetType().get_property("effort_limit"));
+
+    // Revolute: deg / deg/s / Nm with radian <-> degree conversion on position and velocity.
+    EXPECT_EQ(pos_model.GetDisplayUnit().unit, "deg");
+    EXPECT_TRUE(pos_model.GetDisplayUnit().radians_as_degrees);
+    EXPECT_EQ(init_pos_model.GetDisplayUnit().unit, "deg");
+    EXPECT_TRUE(init_pos_model.GetDisplayUnit().radians_as_degrees);
+    EXPECT_EQ(vel_model.GetDisplayUnit().unit, "deg/s");
+    EXPECT_TRUE(vel_model.GetDisplayUnit().radians_as_degrees);
+    EXPECT_EQ(effort_model.GetDisplayUnit().unit, "Nm");
+    EXPECT_FALSE(effort_model.GetDisplayUnit().radians_as_degrees);
+
+    constexpr double kHalfPi = 1.5707963267948966;
+    EXPECT_NEAR(pos_model.ToDisplayScalar(kHalfPi), 90.0, 1.0e-6);
+    double stored = 0.0;
+    ASSERT_TRUE(pos_model.FromDisplayScalar(90.0, &stored));
+    EXPECT_NEAR(stored, kHalfPi, 1.0e-6);
+    EXPECT_FALSE(pos_model.FromDisplayScalar(std::numeric_limits<double>::quiet_NaN(), &stored));
+    EXPECT_FALSE(pos_model.FromDisplayScalar(std::numeric_limits<double>::infinity(), &stored));
+
+    // Prismatic: m / m/s / N with identity scaling.
+    joint->SetJointType(JointType::Prismatic);
+    EXPECT_EQ(pos_model.GetDisplayUnit().unit, "m");
+    EXPECT_FALSE(pos_model.GetDisplayUnit().radians_as_degrees);
+    EXPECT_EQ(init_pos_model.GetDisplayUnit().unit, "m");
+    EXPECT_FALSE(init_pos_model.GetDisplayUnit().radians_as_degrees);
+    EXPECT_EQ(vel_model.GetDisplayUnit().unit, "m/s");
+    EXPECT_FALSE(vel_model.GetDisplayUnit().radians_as_degrees);
+    EXPECT_EQ(effort_model.GetDisplayUnit().unit, "N");
+    EXPECT_NEAR(pos_model.ToDisplayScalar(2.5), 2.5, 1.0e-9);
+    ASSERT_TRUE(pos_model.FromDisplayScalar(2.5, &stored));
+    EXPECT_NEAR(stored, 2.5, 1.0e-9);
+
+    // Camera3D and SpotLight3D range metadata checks.
+    auto* cam = Object::New<Camera3D>();
+    Variant cam_var(cam);
+    VariantCache cam_cache(cam_var);
+    PropertyDataModel fov_model(cam_cache, cam->GetType().get_property("fov_y"));
+    EXPECT_EQ(fov_model.GetDisplayUnit().unit, "deg");
+    EXPECT_FALSE(fov_model.GetDisplayUnit().radians_as_degrees);
+    ASSERT_TRUE(fov_model.GetPropertyInfo().range.has_value());
+    EXPECT_TRUE(fov_model.GetPropertyInfo().range->use_slider);
+    EXPECT_DOUBLE_EQ(*fov_model.GetPropertyInfo().range->min, 1.0);
+    EXPECT_DOUBLE_EQ(*fov_model.GetPropertyInfo().range->max, 179.0);
+
+    Object::Delete(cam);
+    Object::Delete(joint);
+}
+
+TEST(TestEditorInteractions, P14aNestedResourceInspectorMetadataGroupingAndConditionalVisibility) {
+    using namespace gobot;
+
+    auto render_server = std::make_unique<RenderServer>();
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    auto mat = MakeRef<PBRMaterial3D>();
+    mat->SetAlphaMode(AlphaMode::Opaque);
+    mat->SetNormalTexture(Ref<Texture2D>());
+    mat->SetOcclusionTexture(Ref<Texture2D>());
+
+    auto visible = EditorPropertyResource::GetVisibleNestedPropertyNames(mat.Get());
+    EXPECT_TRUE(ContainsName(visible, "albedo"));
+    EXPECT_TRUE(ContainsName(visible, "metallic"));
+    EXPECT_TRUE(ContainsName(visible, "roughness"));
+    EXPECT_FALSE(ContainsName(visible, "alpha_cutoff"));
+    EXPECT_FALSE(ContainsName(visible, "normal_scale"));
+    EXPECT_FALSE(ContainsName(visible, "occlusion_strength"));
+
+    mat->SetAlphaMode(AlphaMode::Mask);
+    auto normal_tex = MakeRef<Texture2D>();
+    auto occ_tex = MakeRef<Texture2D>();
+    mat->SetNormalTexture(normal_tex);
+    mat->SetOcclusionTexture(occ_tex);
+
+    visible = EditorPropertyResource::GetVisibleNestedPropertyNames(mat.Get());
+    EXPECT_TRUE(ContainsName(visible, "alpha_cutoff"));
+    EXPECT_TRUE(ContainsName(visible, "normal_scale"));
+    EXPECT_TRUE(ContainsName(visible, "occlusion_strength"));
+
+    auto* mesh_node = Object::New<MeshInstance3D>();
+    mesh_node->SetName("MatHolder");
+    mesh_node->SetMaterial(mat);
+
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    Variant mesh_var(mesh_node);
+    auto* inspector = Object::New<EditorInspector>(mesh_var);
+    tree->GetRoot()->AddChild(inspector);
+
+    ImGuiContext* imgui_ctx = ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(900.0f, 700.0f);
+    unsigned char* font_pixels = nullptr;
+    int font_w = 0;
+    int font_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_w, &font_h);
+    ImGui::NewFrame();
+    ImGui::Begin("P14aNestedResourceRenderTest");
+    inspector->OnImGui();
+    ImGui::End();
+    ImGui::EndFrame();
+    ImGui::DestroyContext(imgui_ctx);
+
+    tree->GetRoot()->RemoveChild(inspector);
+    Object::Delete(inspector);
+    Object::Delete(mesh_node);
+    tree->Finalize();
+    Object::Delete(tree);
+    EditorInspector::RemoveInspectorPlugin(default_plugin);
+}
+
+TEST(TestEditorInteractions, P14bSequenceContainerLimitImpedanceFixedConstraintsAndSampleOffsets) {
+    using namespace gobot;
+
+    const auto project_dir = std::filesystem::temp_directory_path() / "gobot_p14b_seq_containers_test";
+    std::filesystem::remove_all(project_dir);
+    std::filesystem::create_directories(project_dir);
+    ProjectSettings project_settings;
+    ASSERT_TRUE(project_settings.SetProjectPath(project_dir.string()));
+
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    ResourceLoader::AddResourceFormatLoader(scene_loader, true);
+    ResourceSaver::AddResourceFormatSaver(scene_saver, true);
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    // Save source scene with Joint3D and RayCastSensor3D.
+    {
+        auto* src_root = Object::New<Node3D>();
+        src_root->SetName("AssetRoot");
+        auto* src_joint = Object::New<Joint3D>();
+        src_joint->SetName("Knee");
+        src_joint->SetJointType(JointType::Revolute);
+        src_joint->SetDriveMode(JointDriveMode::Position);
+        src_root->AddChild(src_joint);
+
+        auto* src_ray = Object::New<RayCastSensor3D>();
+        src_ray->SetName("Scanner");
+        src_ray->SetPatternMode(RayPatternMode::Custom);
+        src_ray->SetSampleOffsets({Vector3(0.0, 0.0, 0.0), Vector3(1.0, 0.0, 0.0)});
+        src_root->AddChild(src_ray);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(src_root));
+        ASSERT_TRUE(ResourceSaver::Save(packed, "res://asset.jscn"));
+        Object::Delete(src_root);
+    }
+
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    tree->GetRoot()->AddChild(editor);
+    EngineContext* context = editor->GetEngineContext();
+    ASSERT_NE(context, nullptr);
+
+    // 1. Plain Joint3D: limit_impedance is fixed-size (5) with semantic labels and coupled validation.
+    auto* plain_joint = Object::New<Joint3D>();
+    plain_joint->SetName("PlainKnee");
+    plain_joint->SetJointType(JointType::Revolute);
+    plain_joint->SetDriveMode(JointDriveMode::Position);
+    editor->GetEditedSceneRoot()->AddChild(plain_joint);
+
+    Variant plain_joint_var(plain_joint);
+    VariantCache plain_joint_cache(plain_joint_var);
+    PropertyDataModel impedance_prop(plain_joint_cache, plain_joint->GetType().get_property("limit_impedance"));
+    SequenceContainerDataModel impedance_seq(&impedance_prop);
+
+    EXPECT_EQ(impedance_seq.GetSize(), 5u);
+    EXPECT_FALSE(impedance_seq.CanResize());
+    EXPECT_FALSE(impedance_seq.CanAddElement());
+    EXPECT_FALSE(impedance_seq.CanRemoveElement());
+    EXPECT_FALSE(impedance_seq.CanReorderElements());
+    EXPECT_FALSE(impedance_seq.CanClear());
+    EXPECT_EQ(impedance_seq.GetElementLabel(0), "min");
+    EXPECT_EQ(impedance_seq.GetElementLabel(1), "max");
+    EXPECT_EQ(impedance_seq.GetElementLabel(2), "width");
+    EXPECT_EQ(impedance_seq.GetElementLabel(3), "midpoint");
+    EXPECT_EQ(impedance_seq.GetElementLabel(4), "power");
+
+    // Structural mutations are rejected without touching state or Undo stack.
+    EXPECT_FALSE(impedance_seq.AppendDefaultElement());
+    EXPECT_FALSE(impedance_seq.InsertElement(0, Variant(0.5)));
+    EXPECT_FALSE(impedance_seq.RemoveElement(0));
+    EXPECT_FALSE(impedance_seq.MoveElement(0, 1));
+    EXPECT_FALSE(impedance_seq.Resize(6));
+    EXPECT_FALSE(impedance_seq.Clear());
+    EXPECT_FALSE(context->CanUndoSceneCommand());
+
+    // Coupled-constraint rejection (min > max, power < 1, NaN) on plain node fails cleanly.
+    const auto original_impedance = plain_joint->GetLimitImpedance();
+    EXPECT_FALSE(impedance_seq.SetElementValue(0, Variant(0.99))); // min=0.99 > max=0.95
+    EXPECT_FALSE(impedance_seq.SetElementValue(4, Variant(0.5)));  // power < 1
+    EXPECT_FALSE(impedance_seq.SetElementValue(2, Variant(std::numeric_limits<double>::quiet_NaN())));
+    EXPECT_EQ(plain_joint->GetLimitImpedance(), original_impedance);
+    EXPECT_FALSE(context->CanUndoSceneCommand());
+
+    // Valid element update succeeds and supports Undo/Redo.
+    ASSERT_TRUE(impedance_seq.SetElementValue(0, Variant(0.85)));
+    EXPECT_NEAR(plain_joint->GetLimitImpedance()[0], 0.85, 1.0e-5);
+    EXPECT_EQ(impedance_prop.GetProvenanceInfo().provenance, PropertyProvenance::ModifiedFromDefault);
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_NEAR(plain_joint->GetLimitImpedance()[0], original_impedance[0], 1.0e-5);
+    EXPECT_EQ(impedance_prop.GetProvenanceInfo().provenance, PropertyProvenance::ClassDefault);
+    ASSERT_TRUE(context->RedoSceneCommand());
+    EXPECT_NEAR(plain_joint->GetLimitImpedance()[0], 0.85, 1.0e-5);
+
+    // 2. Scene instance: edit limit_impedance & RayCastSensor3D::sample_offsets, verify Override + v4 round-trip + Revert.
+    ASSERT_TRUE(editor->AddSceneToEditedScene("res://asset.jscn"));
+    Node* inst_root = editor->GetEditedSceneRoot()->GetNodeOrNull(NodePath("AssetRoot"));
+    ASSERT_NE(inst_root, nullptr);
+    auto* inst_joint = Object::PointerCastTo<Joint3D>(inst_root->GetNodeOrNull(NodePath("Knee")));
+    auto* inst_ray = Object::PointerCastTo<RayCastSensor3D>(inst_root->GetNodeOrNull(NodePath("Scanner")));
+    ASSERT_NE(inst_joint, nullptr);
+    ASSERT_NE(inst_ray, nullptr);
+
+    Variant inst_joint_var(inst_joint);
+    VariantCache inst_joint_cache(inst_joint_var);
+    PropertyDataModel inst_imp_prop(inst_joint_cache, inst_joint->GetType().get_property("limit_impedance"));
+    SequenceContainerDataModel inst_imp_seq(&inst_imp_prop);
+    EXPECT_FALSE(inst_imp_seq.SetElementValue(0, Variant(0.98))); // rejected
+    EXPECT_FALSE(inst_root->HasPropertyOverride(NodePath("Knee"), "limit_impedance"));
+    ASSERT_TRUE(inst_imp_seq.SetElementValue(0, Variant(0.8)));
+    EXPECT_TRUE(inst_root->HasPropertyOverride(NodePath("Knee"), "limit_impedance"));
+    EXPECT_EQ(inst_imp_prop.GetProvenanceInfo().provenance, PropertyProvenance::AuthoredOverride);
+
+    // Free-length sequence container: RayCastSensor3D::sample_offsets.
+    Variant inst_ray_var(inst_ray);
+    VariantCache inst_ray_cache(inst_ray_var);
+    PropertyDataModel ray_offsets_prop(inst_ray_cache, inst_ray->GetType().get_property("sample_offsets"));
+    SequenceContainerDataModel ray_offsets_seq(&ray_offsets_prop);
+    EXPECT_TRUE(ray_offsets_seq.CanResize());
+    EXPECT_TRUE(ray_offsets_seq.CanAddElement());
+    EXPECT_TRUE(ray_offsets_seq.CanRemoveElement());
+    EXPECT_TRUE(ray_offsets_seq.CanReorderElements());
+    EXPECT_TRUE(ray_offsets_seq.CanClear());
+    EXPECT_EQ(ray_offsets_seq.GetSize(), 2u);
+
+    // Reject non-finite Vector3.
+    EXPECT_FALSE(ray_offsets_seq.SetElementValue(
+            0, Variant(Vector3(std::numeric_limits<RealType>::quiet_NaN(), 0.0, 0.0))));
+    EXPECT_EQ(inst_ray->GetSampleOffsets().size(), 2u);
+
+    ASSERT_TRUE(ray_offsets_seq.AppendDefaultElement());
+    ASSERT_EQ(ray_offsets_seq.GetSize(), 3u);
+    ASSERT_TRUE(ray_offsets_seq.SetElementValue(2, Variant(Vector3(2.0, 3.0, 4.0))));
+    ASSERT_TRUE(ray_offsets_seq.MoveElement(2, 0));
+    EXPECT_TRUE(inst_ray->GetSampleOffsets()[0].isApprox(Vector3(2.0, 3.0, 4.0)));
+    ASSERT_TRUE(ray_offsets_seq.RemoveElement(1));
+    ASSERT_EQ(inst_ray->GetSampleOffsets().size(), 2u);
+    EXPECT_TRUE(inst_ray->GetSampleOffsets()[0].isApprox(Vector3(2.0, 3.0, 4.0)));
+    EXPECT_TRUE(inst_ray->GetSampleOffsets()[1].isApprox(Vector3(1.0, 0.0, 0.0)));
+
+    // Undo / Redo across Remove -> Move -> Set -> Append.
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_EQ(inst_ray->GetSampleOffsets().size(), 3u);
+    ASSERT_TRUE(context->RedoSceneCommand());
+    EXPECT_EQ(inst_ray->GetSampleOffsets().size(), 2u);
+
+    // Verify EditorInspector exposes limit_impedance, gear, and sample_offsets with container widgets.
+    auto* joint_inspector = Object::New<EditorInspector>(inst_joint_var);
+    EXPECT_TRUE(ContainsName(joint_inspector->GetVisiblePropertyNames(), "limit_impedance"));
+    EXPECT_TRUE(ContainsName(joint_inspector->GetVisiblePropertyNames(), "gear"));
+    auto* ray_inspector = Object::New<EditorInspector>(inst_ray_var);
+    EXPECT_TRUE(ContainsName(ray_inspector->GetVisiblePropertyNames(), "sample_offsets"));
+
+    // Save world as .jscn v4 and reload; verify container overrides round-trip faithfully.
+    ASSERT_TRUE(editor->SaveEditedScene("res://world.jscn"));
+    Ref<PackedScene> reloaded_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load("res://world.jscn", "", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(reloaded_scene.IsValid());
+    Node* reloaded_world = reloaded_scene->Instantiate();
+    ASSERT_NE(reloaded_world, nullptr);
+    auto* reloaded_joint = Object::PointerCastTo<Joint3D>(reloaded_world->GetNodeOrNull(NodePath("AssetRoot/Knee")));
+    auto* reloaded_ray = Object::PointerCastTo<RayCastSensor3D>(reloaded_world->GetNodeOrNull(NodePath("AssetRoot/Scanner")));
+    ASSERT_NE(reloaded_joint, nullptr);
+    ASSERT_NE(reloaded_ray, nullptr);
+    EXPECT_NEAR(reloaded_joint->GetLimitImpedance()[0], 0.8, 1.0e-5);
+    ASSERT_EQ(reloaded_ray->GetSampleOffsets().size(), 2u);
+    EXPECT_TRUE(reloaded_ray->GetSampleOffsets()[0].isApprox(Vector3(2.0, 3.0, 4.0)));
+    EXPECT_TRUE(reloaded_ray->GetSampleOffsets()[1].isApprox(Vector3(1.0, 0.0, 0.0)));
+    Object::Delete(reloaded_world);
+
+    // Revert to Source restores inherited container values.
+    ASSERT_TRUE(inst_imp_prop.RevertToSource());
+    EXPECT_NEAR(inst_joint->GetLimitImpedance()[0], 0.9, 1.0e-5);
+    ASSERT_TRUE(ray_offsets_prop.RevertToSource());
+    ASSERT_EQ(inst_ray->GetSampleOffsets().size(), 2u);
+    EXPECT_TRUE(inst_ray->GetSampleOffsets()[0].isApprox(Vector3(0.0, 0.0, 0.0)));
+
+    // Play Mode direct write path also enforces limit_impedance validation without mutating edited scene.
+    ASSERT_TRUE(editor->StartScenePlaySession());
+    auto* live_joint = Object::PointerCastTo<Joint3D>(
+            editor->GetActiveSceneRoot()->GetNodeOrNull(NodePath("PlainKnee")));
+    ASSERT_NE(live_joint, nullptr);
+    Variant live_joint_var(live_joint);
+    VariantCache live_joint_cache(live_joint_var);
+    PropertyDataModel live_imp_prop(live_joint_cache, live_joint->GetType().get_property("limit_impedance"));
+    SequenceContainerDataModel live_imp_seq(&live_imp_prop);
+    EXPECT_FALSE(live_imp_seq.SetElementValue(0, Variant(0.99))); // rejected in Play direct path
+    EXPECT_NEAR(live_joint->GetLimitImpedance()[0], 0.85, 1.0e-5);
+    ASSERT_TRUE(live_imp_seq.SetElementValue(0, Variant(0.75)));
+    EXPECT_NEAR(live_joint->GetLimitImpedance()[0], 0.75, 1.0e-5);
+    ASSERT_TRUE(editor->StopScene());
+    EXPECT_NEAR(plain_joint->GetLimitImpedance()[0], 0.85, 1.0e-5);
+
+    Object::Delete(joint_inspector);
+    Object::Delete(ray_inspector);
+    tree->GetRoot()->RemoveChild(editor);
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+    EditorInspector::RemoveInspectorPlugin(default_plugin);
+    ResourceLoader::RemoveResourceFormatLoader(scene_loader);
+    ResourceSaver::RemoveResourceFormatSaver(scene_saver);
+    std::filesystem::remove_all(project_dir);
+}
+
+TEST(TestEditorInteractions, P14bAssociativeFixedArrayResourceVectorAndLargePaginationContainers) {
+    using namespace gobot;
+
+    const auto project_dir = std::filesystem::temp_directory_path() / "gobot_p14b_assoc_containers_test";
+    std::filesystem::remove_all(project_dir);
+    std::filesystem::create_directories(project_dir);
+    ProjectSettings project_settings;
+    ASSERT_TRUE(project_settings.SetProjectPath(project_dir.string()));
+
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    ResourceLoader::AddResourceFormatLoader(scene_loader, true);
+    ResourceSaver::AddResourceFormatSaver(scene_saver, true);
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    tree->GetRoot()->AddChild(editor);
+    EngineContext* context = editor->GetEngineContext();
+    ASSERT_NE(context, nullptr);
+
+    auto* node = Object::New<P14BContainerTestNode>();
+    node->SetName("ContainerHost");
+    std::vector<std::uint32_t> bulk(100);
+    for (std::uint32_t i = 0; i < 100; ++i) {
+        bulk[i] = i * 2u;
+    }
+    node->SetBulkIndices(bulk);
+    editor->GetEditedSceneRoot()->AddChild(node);
+
+    Variant node_var(node);
+    VariantCache node_cache(node_var);
+
+    // 1. Fixed std::array<double, 3>: non-dynamic, editable elements, Undo/Redo works.
+    PropertyDataModel fixed_prop(node_cache, node->GetType().get_property("fixed_weights"));
+    SequenceContainerDataModel fixed_seq(&fixed_prop);
+    EXPECT_FALSE(fixed_seq.IsDynamic());
+    EXPECT_FALSE(fixed_seq.CanResize());
+    EXPECT_EQ(fixed_seq.GetSize(), 3u);
+    ASSERT_TRUE(fixed_seq.SetElementValue(1, Variant(9.5)));
+    EXPECT_DOUBLE_EQ(node->GetFixedWeights()[1], 9.5);
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_DOUBLE_EQ(node->GetFixedWeights()[1], 2.0);
+    ASSERT_TRUE(context->RedoSceneCommand());
+    EXPECT_DOUBLE_EQ(node->GetFixedWeights()[1], 9.5);
+
+    // 2. std::vector<Ref<Material>>: resource references persist via .jscn SubResources.
+    PropertyDataModel mats_prop(node_cache, node->GetType().get_property("material_slots"));
+    SequenceContainerDataModel mats_seq(&mats_prop);
+    auto mat = MakeRef<PBRMaterial3D>();
+    mat->SetRoughness(0.35);
+    ASSERT_TRUE(mats_seq.InsertElement(0, Variant(Ref<Material>(mat))));
+    ASSERT_EQ(node->GetMaterialSlots().size(), 1u);
+    EXPECT_EQ(node->GetMaterialSlots()[0].Get(), mat.Get());
+
+    // 3. std::map<std::string, double>: insert, duplicate rejection, set value, rename key, remove, Undo/Redo.
+    PropertyDataModel map_prop(node_cache, node->GetType().get_property("named_gains"));
+    AssociativeContainerDataModel map_model(&map_prop);
+    EXPECT_FALSE(map_model.IsKeyOnlyType());
+    EXPECT_EQ(map_model.GetSize(), 2u);
+    EXPECT_FALSE(map_model.InsertEntry(Variant(std::string("alpha")), Variant(99.0))); // duplicate rejected
+    EXPECT_DOUBLE_EQ(node->GetNamedGains().at("alpha"), 1.5);
+
+    ASSERT_TRUE(map_model.InsertEntry(Variant(std::string("gamma")), Variant(4.5)));
+    EXPECT_EQ(node->GetNamedGains().size(), 3u);
+    EXPECT_DOUBLE_EQ(node->GetNamedGains().at("gamma"), 4.5);
+
+    ASSERT_TRUE(map_model.SetEntryValue(Variant(std::string("gamma")), Variant(7.25)));
+    EXPECT_DOUBLE_EQ(node->GetNamedGains().at("gamma"), 7.25);
+
+    // Non-finite map value rejected.
+    EXPECT_FALSE(map_model.SetEntryValue(
+            Variant(std::string("gamma")), Variant(std::numeric_limits<double>::infinity())));
+    EXPECT_DOUBLE_EQ(node->GetNamedGains().at("gamma"), 7.25);
+
+    // Rename key: duplicate target rejected, unique target succeeds atomically.
+    EXPECT_FALSE(map_model.RenameKey(Variant(std::string("gamma")), Variant(std::string("alpha"))));
+    ASSERT_TRUE(map_model.RenameKey(Variant(std::string("gamma")), Variant(std::string("delta"))));
+    EXPECT_FALSE(node->GetNamedGains().contains("gamma"));
+    EXPECT_DOUBLE_EQ(node->GetNamedGains().at("delta"), 7.25);
+
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_TRUE(node->GetNamedGains().contains("gamma"));
+    EXPECT_FALSE(node->GetNamedGains().contains("delta"));
+    ASSERT_TRUE(context->RedoSceneCommand());
+    EXPECT_DOUBLE_EQ(node->GetNamedGains().at("delta"), 7.25);
+
+    // 4. std::unordered_map deterministic sorted display order.
+    PropertyDataModel umap_prop(node_cache, node->GetType().get_property("unordered_counts"));
+    AssociativeContainerDataModel umap_model(&umap_prop);
+    const auto sorted_entries = umap_model.GetSortedEntries();
+    ASSERT_EQ(sorted_entries.size(), 3u);
+    EXPECT_EQ(sorted_entries[0].key.to_string(), "alpha");
+    EXPECT_EQ(sorted_entries[1].key.to_string(), "mid");
+    EXPECT_EQ(sorted_entries[2].key.to_string(), "zeta");
+
+    // 5. std::set<std::string> key-only operations + duplicate rejection.
+    PropertyDataModel set_prop(node_cache, node->GetType().get_property("tag_set"));
+    AssociativeContainerDataModel set_model(&set_prop);
+    EXPECT_TRUE(set_model.IsKeyOnlyType());
+    EXPECT_FALSE(set_model.InsertKey(Variant(std::string("arm"))));
+    ASSERT_TRUE(set_model.InsertKey(Variant(std::string("right"))));
+    EXPECT_TRUE(node->GetTagSet().contains("right"));
+    ASSERT_TRUE(set_model.RenameKey(Variant(std::string("right")), Variant(std::string("wrist"))));
+    EXPECT_TRUE(node->GetTagSet().contains("wrist"));
+    EXPECT_FALSE(node->GetTagSet().contains("right"));
+    ASSERT_TRUE(set_model.RemoveKey(Variant(std::string("left"))));
+    EXPECT_FALSE(node->GetTagSet().contains("left"));
+
+    // 6. Save & reload .jscn v4 with sequence, associative, and resource-vector properties.
+    ASSERT_TRUE(editor->SaveEditedScene("res://containers.jscn"));
+    Ref<PackedScene> loaded = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load("res://containers.jscn", "", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(loaded.IsValid());
+    Node* loaded_root = loaded->Instantiate();
+    ASSERT_NE(loaded_root, nullptr);
+    auto* loaded_node = Object::PointerCastTo<P14BContainerTestNode>(
+            loaded_root->GetNodeOrNull(NodePath("ContainerHost")));
+    ASSERT_NE(loaded_node, nullptr);
+    EXPECT_DOUBLE_EQ(loaded_node->GetFixedWeights()[1], 9.5);
+    ASSERT_EQ(loaded_node->GetMaterialSlots().size(), 1u);
+    ASSERT_TRUE(loaded_node->GetMaterialSlots()[0].IsValid());
+    EXPECT_DOUBLE_EQ(loaded_node->GetNamedGains().at("delta"), 7.25);
+    EXPECT_TRUE(loaded_node->GetTagSet().contains("wrist"));
+    EXPECT_FALSE(loaded_node->GetTagSet().contains("left"));
+    EXPECT_EQ(loaded_node->GetBulkIndices().size(), 100u);
+    Object::Delete(loaded_root);
+
+    // 7. Headless ImGui render of all container widgets (including 100-item paginated vector).
+    auto* inspector = Object::New<EditorInspector>(node_var);
+    tree->GetRoot()->AddChild(inspector);
+    ImGuiContext* imgui_ctx = ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(900.0f, 700.0f);
+    unsigned char* font_pixels = nullptr;
+    int font_w = 0;
+    int font_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_w, &font_h);
+    ImGui::NewFrame();
+    ImGui::Begin("P14bContainerRenderTest");
+    inspector->OnImGui();
+    ImGui::End();
+    ImGui::EndFrame();
+    ImGui::DestroyContext(imgui_ctx);
+
+    tree->GetRoot()->RemoveChild(inspector);
+    Object::Delete(inspector);
+    tree->GetRoot()->RemoveChild(editor);
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+    EditorInspector::RemoveInspectorPlugin(default_plugin);
+    ResourceLoader::RemoveResourceFormatLoader(scene_loader);
+    ResourceSaver::RemoveResourceFormatSaver(scene_saver);
+    std::filesystem::remove_all(project_dir);
+}
+
+namespace {
+
+gobot::EditorBuiltInProperty* FindInspectorPropertyEditor(gobot::Node* node, const std::string& property_name) {
+    if (node == nullptr) {
+        return nullptr;
+    }
+    if (auto* prop = dynamic_cast<gobot::EditorBuiltInProperty*>(node);
+        prop != nullptr && prop->GetPropertyName() == property_name) {
+        return prop;
+    }
+    for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+        if (auto* found = FindInspectorPropertyEditor(node->GetChild(static_cast<int>(i)), property_name)) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+TEST(TestEditorInteractions, p14c_multi_object_inspector_partial_readonly_undo_revert_reset_and_play_rollback) {
+    using namespace gobot;
+
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    ResourceLoader::AddResourceFormatLoader(scene_loader, true);
+    ResourceSaver::AddResourceFormatSaver(scene_saver, true);
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_p14c_multi_object_inspector_test";
+    std::filesystem::remove_all(project_dir);
+    std::filesystem::create_directories(project_dir);
+
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    auto* context = editor->GetEngineContext();
+    Node* world = editor->GetEditedSceneRoot();
+    ASSERT_NE(context, nullptr);
+    ASSERT_NE(world, nullptr);
+
+    // Save a reusable robot source scene with a joint at default stiffness=0, position=(2,0,0).
+    Ref<PackedScene> robot_asset;
+    {
+        auto* src_robot = Object::New<Robot3D>();
+        src_robot->SetName("RobotAsset");
+        auto* src_joint = Object::New<Joint3D>();
+        src_joint->SetName("Hip");
+        src_joint->SetPosition(Vector3(2.0, 0.0, 0.0));
+        src_joint->SetDriveStiffness(static_cast<RealType>(50.0));
+        src_robot->AddChild(src_joint);
+
+        robot_asset = MakeRef<PackedScene>();
+        ASSERT_TRUE(robot_asset->Pack(src_robot));
+        ASSERT_TRUE(ResourceSaver::Save(robot_asset, "res://robot_p14c.jscn"));
+        robot_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load("res://robot_p14c.jscn", "", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(robot_asset.IsValid());
+        Object::Delete(src_robot);
+    }
+
+    // Build 3 joints: plain, scene-instance, and Motion-locked (position read-only).
+    auto* plain_joint = Object::New<Joint3D>();
+    plain_joint->SetName("PlainJoint");
+    plain_joint->SetPosition(Vector3(1.0, 0.0, 0.0));
+    plain_joint->SetDriveStiffness(static_cast<RealType>(10.0));
+    world->AddChild(plain_joint);
+
+    Node* inst_robot = robot_asset->Instantiate();
+    ASSERT_NE(inst_robot, nullptr);
+    inst_robot->SetName("InstRobotA");
+    inst_robot->SetSceneInstance(robot_asset);
+    world->AddChild(inst_robot);
+    auto* inst_joint = Object::PointerCastTo<Joint3D>(inst_robot->GetNodeOrNull(NodePath("Hip")));
+    ASSERT_NE(inst_joint, nullptr);
+
+    auto* locked_robot = Object::New<Robot3D>();
+    locked_robot->SetName("LockedRobot");
+    auto* locked_joint = Object::New<Joint3D>();
+    locked_joint->SetName("LockedJoint");
+    locked_joint->SetPosition(Vector3(3.0, 0.0, 0.0));
+    locked_joint->SetDriveStiffness(static_cast<RealType>(20.0));
+    locked_robot->AddChild(locked_joint);
+    world->AddChild(locked_robot);
+    locked_robot->SetMode(RobotMode::Motion);
+    locked_joint->SetJointPosition(static_cast<RealType>(0.5));
+    ASSERT_FALSE(locked_joint->CanEditProperty("position"));
+
+    // 1. Homogeneous multi-target inspector: partial read-only summary + atomic batch write + 1-step Undo.
+    auto* inspector = Object::New<EditorInspector>(std::vector<Variant>{
+            Variant(plain_joint), Variant(inst_joint), Variant(locked_joint)});
+    tree->GetRoot()->AddChild(inspector);
+    ASSERT_TRUE(inspector->IsMultiTarget());
+    EXPECT_EQ(inspector->GetTargetCount(), 3u);
+
+    auto* pos_editor = FindInspectorPropertyEditor(inspector, "position");
+    ASSERT_NE(pos_editor, nullptr);
+    PropertyDataModel* pos_model = pos_editor->GetPropertyDataModel();
+    ASSERT_NE(pos_model, nullptr);
+    EXPECT_TRUE(pos_model->HasMixedValues());
+    const PropertyProvenanceInfo pos_prov = pos_model->GetProvenanceInfo();
+    EXPECT_EQ(pos_prov.writable_target_count, 2u);
+    EXPECT_EQ(pos_prov.readonly_target_count, 1u);
+    EXPECT_EQ(pos_prov.multi_edit_summary, "Will modify 2/3 nodes (1 read-only)");
+
+    ASSERT_TRUE(pos_model->SetValue(Variant(Vector3(5.0, 6.0, 7.0)), false, 0));
+    EXPECT_TRUE(plain_joint->GetPosition().isApprox(Vector3(5.0, 6.0, 7.0), 1.0e-5));
+    EXPECT_TRUE(inst_joint->GetPosition().isApprox(Vector3(5.0, 6.0, 7.0), 1.0e-5));
+    EXPECT_TRUE(inst_robot->HasPropertyOverride(NodePath("Hip"), "position"));
+    EXPECT_TRUE(locked_joint->GetPosition().isApprox(Vector3(3.0, 0.0, 0.0), 1.0e-5));
+
+    // Single Undo restores both writable targets and clears the instance override.
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_FALSE(context->CanUndoSceneCommand());
+    EXPECT_TRUE(plain_joint->GetPosition().isApprox(Vector3(1.0, 0.0, 0.0), 1.0e-5));
+    EXPECT_TRUE(inst_joint->GetPosition().isApprox(Vector3(2.0, 0.0, 0.0), 1.0e-5));
+    EXPECT_FALSE(inst_robot->HasPropertyOverride(NodePath("Hip"), "position"));
+
+    ASSERT_TRUE(context->RedoSceneCommand());
+    EXPECT_TRUE(plain_joint->GetPosition().isApprox(Vector3(5.0, 6.0, 7.0), 1.0e-5));
+    EXPECT_TRUE(inst_joint->GetPosition().isApprox(Vector3(5.0, 6.0, 7.0), 1.0e-5));
+
+    // 2. RevertToSource and ResetToDefault skip already-default scene-instance targets (no spurious override).
+    auto* inst_robot_default = robot_asset->Instantiate();
+    ASSERT_NE(inst_robot_default, nullptr);
+    inst_robot_default->SetName("InstRobotDefault");
+    inst_robot_default->SetSceneInstance(robot_asset);
+    world->AddChild(inst_robot_default);
+    auto* inst_joint_default = Object::PointerCastTo<Joint3D>(inst_robot_default->GetNodeOrNull(NodePath("Hip")));
+    ASSERT_NE(inst_joint_default, nullptr);
+    plain_joint->SetDriveDamping(static_cast<RealType>(12.0));
+    ASSERT_TRUE(inst_robot->SetPropertyOverride(NodePath("Hip"), "drive_stiffness", Variant(static_cast<RealType>(88.0))));
+
+    auto* insp_reset = Object::New<EditorInspector>(std::vector<Variant>{
+            Variant(plain_joint), Variant(inst_joint), Variant(inst_joint_default)});
+    tree->GetRoot()->AddChild(insp_reset);
+
+    auto* stiff_editor = FindInspectorPropertyEditor(insp_reset, "drive_stiffness");
+    ASSERT_NE(stiff_editor, nullptr);
+    ASSERT_TRUE(stiff_editor->GetPropertyDataModel()->RevertToSource());
+    EXPECT_FALSE(inst_robot->HasPropertyOverride(NodePath("Hip"), "drive_stiffness"));
+    EXPECT_NEAR(inst_joint->GetDriveStiffness(), 50.0, 1.0e-5);
+    EXPECT_NEAR(plain_joint->GetDriveStiffness(), 10.0, 1.0e-5);
+
+    auto* damp_editor = FindInspectorPropertyEditor(insp_reset, "drive_damping");
+    ASSERT_NE(damp_editor, nullptr);
+    ASSERT_TRUE(damp_editor->GetPropertyDataModel()->ResetToDefault());
+    EXPECT_NEAR(plain_joint->GetDriveDamping(), 0.0, 1.0e-5);
+    EXPECT_FALSE(inst_robot_default->HasPropertyOverride(NodePath("Hip"), "drive_damping"));
+
+    tree->GetRoot()->RemoveChild(insp_reset);
+    Object::Delete(insp_reset);
+    tree->GetRoot()->RemoveChild(inspector);
+    Object::Delete(inspector);
+
+    // 3. Play Mode direct-write atomic rollback (including dependent properties AND silent-reject void setter).
+    auto* coupled_a = Object::New<P14CSilentRejectCoupledNode>();
+    coupled_a->SetName("CoupledA");
+    coupled_a->SetOuterValue(static_cast<RealType>(40.0));
+    coupled_a->SetInnerValue(static_cast<RealType>(25.0));
+    coupled_a->SetRejectBelowTwenty(false);
+    world->AddChild(coupled_a);
+
+    auto* coupled_b = Object::New<P14CSilentRejectCoupledNode>();
+    coupled_b->SetName("CoupledB");
+    coupled_b->SetOuterValue(static_cast<RealType>(45.0));
+    coupled_b->SetInnerValue(static_cast<RealType>(30.0));
+    coupled_b->SetRejectBelowTwenty(true);
+    world->AddChild(coupled_b);
+
+    auto* spot_a = Object::New<SpotLight3D>();
+    spot_a->SetName("PlaySpotA");
+    spot_a->SetOuterAngle(static_cast<RealType>(40.0));
+    spot_a->SetInnerAngle(static_cast<RealType>(25.0));
+    world->AddChild(spot_a);
+
+    auto* spot_b = Object::New<SpotLight3D>();
+    spot_b->SetName("PlaySpotB");
+    spot_b->SetOuterAngle(static_cast<RealType>(35.0));
+    spot_b->SetInnerAngle(static_cast<RealType>(20.0));
+    world->AddChild(spot_b);
+
+    auto* edited_parent = world->GetParent();
+    ASSERT_NE(edited_parent, nullptr);
+    editor->RemoveChild(edited_parent);
+    tree->GetRoot()->AddChild(edited_parent);
+    context->MarkSceneClean();
+
+    ASSERT_TRUE(editor->StartScenePlaySession());
+    Node* runtime_root = editor->GetActiveSceneRoot();
+    ASSERT_NE(runtime_root, nullptr);
+    auto* rt_a = Object::PointerCastTo<P14CSilentRejectCoupledNode>(runtime_root->GetNodeOrNull(NodePath("CoupledA")));
+    auto* rt_b = Object::PointerCastTo<P14CSilentRejectCoupledNode>(runtime_root->GetNodeOrNull(NodePath("CoupledB")));
+    auto* rt_spot_a = Object::PointerCastTo<SpotLight3D>(runtime_root->GetNodeOrNull(NodePath("PlaySpotA")));
+    auto* rt_spot_b = Object::PointerCastTo<SpotLight3D>(runtime_root->GetNodeOrNull(NodePath("PlaySpotB")));
+    ASSERT_NE(rt_a, nullptr);
+    ASSERT_NE(rt_b, nullptr);
+    ASSERT_NE(rt_spot_a, nullptr);
+    ASSERT_NE(rt_spot_b, nullptr);
+    ASSERT_TRUE(editor->IsRuntimeNode(rt_a));
+    ASSERT_TRUE(editor->IsRuntimeNode(rt_b));
+
+    // Silent-reject setter on rt_b fails mid-batch -> rt_a must roll back BOTH outer_value and dependent inner_value!
+    Variant rt_va(rt_a);
+    Variant rt_vb(rt_b);
+    VariantCache rt_ca(rt_va);
+    VariantCache rt_cb(rt_vb);
+    PropertyDataModel rt_coupled_model(
+            {&rt_ca, &rt_cb},
+            rt_a->GetType().get_property("outer_value"));
+    EXPECT_FALSE(rt_coupled_model.SetValue(Variant(static_cast<RealType>(10.0)), false, 0));
+    EXPECT_NEAR(rt_a->GetOuterValue(), 40.0, 1.0e-5);
+    EXPECT_NEAR(rt_a->GetInnerValue(), 25.0, 1.0e-5);
+    EXPECT_NEAR(rt_b->GetOuterValue(), 45.0, 1.0e-5);
+    EXPECT_NEAR(rt_b->GetInnerValue(), 30.0, 1.0e-5);
+    EXPECT_FALSE(editor->IsSceneDirty());
+
+    // Valid write on Play runtime targets succeeds without dirtying edited scene.
+    ASSERT_TRUE(rt_coupled_model.SetValue(Variant(static_cast<RealType>(22.0)), false, 0));
+    EXPECT_NEAR(rt_a->GetOuterValue(), 22.0, 1.0e-5);
+    EXPECT_NEAR(rt_a->GetInnerValue(), 22.0, 1.0e-5);
+    EXPECT_NEAR(rt_b->GetOuterValue(), 22.0, 1.0e-5);
+    EXPECT_NEAR(rt_b->GetInnerValue(), 22.0, 1.0e-5);
+    EXPECT_FALSE(editor->IsSceneDirty());
+
+    // Runtime SpotLight3D batch where second target gets NaN rejects atomically without modifying first light.
+    Variant rt_sa_v(rt_spot_a);
+    Variant rt_sb_v(rt_spot_b);
+    VariantCache rt_sa_c(rt_sa_v);
+    VariantCache rt_sb_c(rt_sb_v);
+    PropertyDataModel rt_spot_model(
+            {&rt_sa_c, &rt_sb_c},
+            rt_spot_a->GetType().get_property("outer_angle"));
+    EXPECT_FALSE(rt_spot_model.ApplyPerTargetValues(
+            [](std::size_t idx, Variant* out_val) -> PropertyTargetApplyDecision {
+                *out_val = idx == 0
+                        ? Variant(static_cast<RealType>(10.0))
+                        : Variant(std::numeric_limits<RealType>::quiet_NaN());
+                return PropertyTargetApplyDecision::Write;
+            },
+            "PlaySpotInvalidBatch",
+            false,
+            0));
+    EXPECT_NEAR(rt_spot_a->GetOuterAngle(), 40.0, 1.0e-5);
+    EXPECT_NEAR(rt_spot_a->GetInnerAngle(), 25.0, 1.0e-5);
+
+    editor->StopScenePlaySession();
+    EXPECT_NEAR(coupled_a->GetOuterValue(), 40.0, 1.0e-5);
+    EXPECT_NEAR(coupled_a->GetInnerValue(), 25.0, 1.0e-5);
+
+    tree->GetRoot()->RemoveChild(edited_parent);
+    editor->AddChild(edited_parent);
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+    EditorInspector::RemoveInspectorPlugin(default_plugin);
+    ResourceLoader::RemoveResourceFormatLoader(scene_loader);
+    ResourceSaver::RemoveResourceFormatSaver(scene_saver);
+    std::filesystem::remove_all(project_dir);
+}
+
+TEST(TestEditorInteractions, p14c_heterogeneous_selection_vector_axis_unit_conflict_and_make_unique) {
+    using namespace gobot;
+
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    ResourceLoader::AddResourceFormatLoader(scene_loader, true);
+    ResourceSaver::AddResourceFormatSaver(scene_saver, true);
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_p14c_heterogeneous_selection_test";
+    std::filesystem::remove_all(project_dir);
+    std::filesystem::create_directories(project_dir);
+
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    auto* context = editor->GetEngineContext();
+    Node* world = editor->GetEditedSceneRoot();
+
+    // 1. Heterogeneous selection: Joint3D + MeshInstance3D -> common Node3D + Node sections only.
+    auto* joint_rev = Object::New<Joint3D>();
+    joint_rev->SetName("JointRev");
+    joint_rev->SetJointType(JointType::Revolute);
+    joint_rev->SetPosition(Vector3(1.0, 2.0, 3.0));
+    world->AddChild(joint_rev);
+
+    auto shared_mat = MakeRef<PBRMaterial3D>();
+    shared_mat->SetRoughness(static_cast<RealType>(0.4));
+
+    auto* mesh_a = Object::New<MeshInstance3D>();
+    mesh_a->SetName("MeshA");
+    mesh_a->SetMesh(MakeRef<BoxMesh>());
+    mesh_a->SetMaterial(shared_mat);
+    mesh_a->SetPosition(Vector3(10.0, 20.0, 30.0));
+    world->AddChild(mesh_a);
+
+    {
+        auto* hetero_insp = Object::New<EditorInspector>(std::vector<Variant>{
+                Variant(joint_rev), Variant(mesh_a)});
+        tree->GetRoot()->AddChild(hetero_insp);
+
+        const auto sections = hetero_insp->GetVisibleSectionNames();
+        const auto props = hetero_insp->GetVisiblePropertyNames();
+        EXPECT_TRUE(ContainsName(sections, "Node3D"));
+        EXPECT_TRUE(ContainsName(sections, "Node"));
+        EXPECT_FALSE(ContainsName(sections, "Joint3D"));
+        EXPECT_FALSE(ContainsName(sections, "MeshInstance3D"));
+        EXPECT_TRUE(ContainsName(props, "position"));
+        EXPECT_FALSE(ContainsName(props, "joint_position"));
+        EXPECT_FALSE(ContainsName(props, "material"));
+
+        // Single-axis Vector3 edit preserves each node's distinct X and Y coordinates!
+        auto* pos_ed = FindInspectorPropertyEditor(hetero_insp, "position");
+        ASSERT_NE(pos_ed, nullptr);
+        PropertyDataModel* pos_model = pos_ed->GetPropertyDataModel();
+        EXPECT_TRUE(pos_model->HasMixedVectorComponent(0));
+        EXPECT_TRUE(pos_model->HasMixedVectorComponent(1));
+        EXPECT_TRUE(pos_model->HasMixedVectorComponent(2));
+
+        ASSERT_TRUE(pos_model->SetVectorComponent(2, 99.0, false, 0));
+        EXPECT_TRUE(joint_rev->GetPosition().isApprox(Vector3(1.0, 2.0, 99.0), 1.0e-5));
+        EXPECT_TRUE(mesh_a->GetPosition().isApprox(Vector3(10.0, 20.0, 99.0), 1.0e-5));
+        EXPECT_TRUE(pos_model->HasMixedVectorComponent(0));
+        EXPECT_FALSE(pos_model->HasMixedVectorComponent(2));
+
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_TRUE(joint_rev->GetPosition().isApprox(Vector3(1.0, 2.0, 3.0), 1.0e-5));
+        EXPECT_TRUE(mesh_a->GetPosition().isApprox(Vector3(10.0, 20.0, 30.0), 1.0e-5));
+
+        tree->GetRoot()->RemoveChild(hetero_insp);
+        Object::Delete(hetero_insp);
+    }
+
+    // 2. Unit conflict (Revolute deg vs Prismatic m) disables joint_position; Continuous hides limits across selection.
+    auto* joint_pris = Object::New<Joint3D>();
+    joint_pris->SetName("JointPris");
+    joint_pris->SetJointType(JointType::Prismatic);
+    joint_pris->SetJointPosition(static_cast<RealType>(0.25));
+    world->AddChild(joint_pris);
+
+    {
+        auto* unit_insp = Object::New<EditorInspector>(std::vector<Variant>{
+                Variant(joint_rev), Variant(joint_pris)});
+        tree->GetRoot()->AddChild(unit_insp);
+
+        auto* q_ed = FindInspectorPropertyEditor(unit_insp, "joint_position");
+        ASSERT_NE(q_ed, nullptr);
+        PropertyDataModel* q_model = q_ed->GetPropertyDataModel();
+        EXPECT_TRUE(q_model->GetDisplayUnit().has_conflict);
+        EXPECT_TRUE(q_model->IsPropertyReadOnly());
+        EXPECT_FALSE(q_model->SetValue(Variant(static_cast<RealType>(0.5)), false, 0));
+        EXPECT_NEAR(joint_rev->GetJointPosition(), 0.0, 1.0e-5);
+        EXPECT_NEAR(joint_pris->GetJointPosition(), 0.25, 1.0e-5);
+
+        // Continuous + Revolute: lower_limit / upper_limit hidden via AND intersection.
+        joint_pris->SetJointType(JointType::Continuous);
+        auto* lower_ed = FindInspectorPropertyEditor(unit_insp, "lower_limit");
+        ASSERT_NE(lower_ed, nullptr);
+        EXPECT_FALSE(lower_ed->IsConditionallyVisible());
+        joint_pris->SetJointType(JointType::Revolute);
+        EXPECT_TRUE(lower_ed->IsConditionallyVisible());
+
+        tree->GetRoot()->RemoveChild(unit_insp);
+        Object::Delete(unit_insp);
+    }
+
+    // 3. Multi-target MakeUnique & ClearResource skip null scene-instance targets (no spurious override).
+    auto* mesh_b = Object::New<MeshInstance3D>();
+    mesh_b->SetName("MeshB");
+    mesh_b->SetMesh(MakeRef<BoxMesh>());
+    mesh_b->SetMaterial(shared_mat);
+    world->AddChild(mesh_b);
+
+    Ref<PackedScene> empty_mesh_asset;
+    {
+        auto* src_mesh = Object::New<MeshInstance3D>();
+        src_mesh->SetName("EmptyMatMesh");
+        src_mesh->SetMesh(MakeRef<BoxMesh>());
+        empty_mesh_asset = MakeRef<PackedScene>();
+        ASSERT_TRUE(empty_mesh_asset->Pack(src_mesh));
+        ASSERT_TRUE(ResourceSaver::Save(empty_mesh_asset, "res://empty_mesh_p14c.jscn"));
+        empty_mesh_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load("res://empty_mesh_p14c.jscn", "", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(empty_mesh_asset.IsValid());
+        Object::Delete(src_mesh);
+    }
+    auto* mesh_c = Object::PointerCastTo<MeshInstance3D>(empty_mesh_asset->Instantiate());
+    ASSERT_NE(mesh_c, nullptr);
+    mesh_c->SetName("MeshCInst");
+    mesh_c->SetSceneInstance(empty_mesh_asset);
+    world->AddChild(mesh_c);
+    ASSERT_FALSE(mesh_c->GetMaterial().IsValid());
+
+    {
+        auto* mat_insp = Object::New<EditorInspector>(std::vector<Variant>{
+                Variant(mesh_a), Variant(mesh_b), Variant(mesh_c)});
+        tree->GetRoot()->AddChild(mat_insp);
+
+        auto* mat_ed = FindInspectorPropertyEditor(mat_insp, "material");
+        ASSERT_NE(mat_ed, nullptr);
+        PropertyDataModel* mat_model = mat_ed->GetPropertyDataModel();
+        ASSERT_TRUE(EditorPropertyResource::CanMakeUnique(mat_model));
+        ASSERT_TRUE(EditorPropertyResource::MakeUnique(mat_model));
+
+        ASSERT_TRUE(mesh_a->GetMaterial().IsValid());
+        ASSERT_TRUE(mesh_b->GetMaterial().IsValid());
+        EXPECT_NE(mesh_a->GetMaterial().Get(), shared_mat.Get());
+        EXPECT_NE(mesh_b->GetMaterial().Get(), shared_mat.Get());
+        EXPECT_NE(mesh_a->GetMaterial().Get(), mesh_b->GetMaterial().Get());
+        EXPECT_FALSE(mesh_c->GetMaterial().IsValid());
+        EXPECT_FALSE(mesh_c->HasPropertyOverride(NodePath("."), "material"));
+
+        // Single Undo restores original shared material on both mesh_a and mesh_b.
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_EQ(mesh_a->GetMaterial().Get(), shared_mat.Get());
+        EXPECT_EQ(mesh_b->GetMaterial().Get(), shared_mat.Get());
+
+        // ClearResource clears mesh_a and mesh_b without authoring a spurious override on mesh_c.
+        ASSERT_TRUE(EditorPropertyResource::ClearResource(mat_model));
+        EXPECT_FALSE(mesh_a->GetMaterial().IsValid());
+        EXPECT_FALSE(mesh_b->GetMaterial().IsValid());
+        EXPECT_FALSE(mesh_c->HasPropertyOverride(NodePath("."), "material"));
+
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_EQ(mesh_a->GetMaterial().Get(), shared_mat.Get());
+        EXPECT_EQ(mesh_b->GetMaterial().Get(), shared_mat.Get());
+
+        tree->GetRoot()->RemoveChild(mat_insp);
+        Object::Delete(mat_insp);
+    }
+
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+    EditorInspector::RemoveInspectorPlugin(default_plugin);
+    ResourceLoader::RemoveResourceFormatLoader(scene_loader);
+    ResourceSaver::RemoveResourceFormatSaver(scene_saver);
+    std::filesystem::remove_all(project_dir);
+}
+
+TEST(TestEditorInteractions, p14c_multi_target_containers_per_target_edit_and_length_mismatch) {
+    using namespace gobot;
+
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    ProjectSettings settings;
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    auto* context = editor->GetEngineContext();
+    Node* world = editor->GetEditedSceneRoot();
+
+    // 1. Fixed-length coupled sequence container: Joint3D::limit_impedance (5 elements).
+    auto* joint_a = Object::New<Joint3D>();
+    joint_a->SetName("JointA");
+    joint_a->SetLimitImpedance({static_cast<RealType>(0.90), static_cast<RealType>(0.95),
+                                static_cast<RealType>(0.001), static_cast<RealType>(0.5),
+                                static_cast<RealType>(2.0)});
+    world->AddChild(joint_a);
+
+    auto* joint_b = Object::New<Joint3D>();
+    joint_b->SetName("JointB");
+    joint_b->SetLimitImpedance({static_cast<RealType>(0.88), static_cast<RealType>(0.99),
+                                static_cast<RealType>(0.002), static_cast<RealType>(0.4),
+                                static_cast<RealType>(3.0)});
+    world->AddChild(joint_b);
+
+    {
+        Variant va(joint_a);
+        Variant vb(joint_b);
+        VariantCache ca(va);
+        VariantCache cb(vb);
+        PropertyDataModel imp_prop({&ca, &cb}, joint_a->GetType().get_property("limit_impedance"));
+        SequenceContainerDataModel imp_seq(&imp_prop);
+
+        EXPECT_FALSE(imp_seq.CanAddElement());
+        EXPECT_FALSE(imp_seq.CanRemoveElement());
+        EXPECT_FALSE(imp_seq.CanReorderElements());
+        EXPECT_FALSE(imp_seq.CanClear());
+        EXPECT_TRUE(imp_seq.CanSetElement(0));
+        EXPECT_TRUE(imp_seq.HasMixedElement(0));
+
+        // Edit index 0: each joint keeps its own [1..4] elements!
+        ASSERT_TRUE(imp_seq.SetElementValue(0, Variant(static_cast<RealType>(0.85))));
+        EXPECT_NEAR(joint_a->GetLimitImpedance()[0], 0.85, 1.0e-5);
+        EXPECT_NEAR(joint_a->GetLimitImpedance()[1], 0.95, 1.0e-5);
+        EXPECT_NEAR(joint_a->GetLimitImpedance()[4], 2.0, 1.0e-5);
+        EXPECT_NEAR(joint_b->GetLimitImpedance()[0], 0.85, 1.0e-5);
+        EXPECT_NEAR(joint_b->GetLimitImpedance()[1], 0.99, 1.0e-5);
+        EXPECT_NEAR(joint_b->GetLimitImpedance()[4], 3.0, 1.0e-5);
+
+        // Index 0 = 0.97 is valid for joint_b (max=0.99) but invalid for joint_a (max=0.95) -> atomic reject!
+        EXPECT_FALSE(imp_seq.SetElementValue(0, Variant(static_cast<RealType>(0.97))));
+        EXPECT_NEAR(joint_a->GetLimitImpedance()[0], 0.85, 1.0e-5);
+        EXPECT_NEAR(joint_b->GetLimitImpedance()[0], 0.85, 1.0e-5);
+
+        // Single Undo restores both joints' original index 0 values.
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_NEAR(joint_a->GetLimitImpedance()[0], 0.90, 1.0e-5);
+        EXPECT_NEAR(joint_b->GetLimitImpedance()[0], 0.88, 1.0e-5);
+    }
+
+    // 2. Variable-length sequence container with mismatched lengths: RayCastSensor3D::sample_offsets.
+    auto* sensor_a = Object::New<RayCastSensor3D>();
+    sensor_a->SetName("SensorA");
+    sensor_a->SetSampleOffsets({Vector3(1.0, 0.0, 0.0), Vector3(0.0, 2.0, 0.0), Vector3(0.0, 0.0, 3.0)});
+    world->AddChild(sensor_a);
+
+    auto* sensor_b = Object::New<RayCastSensor3D>();
+    sensor_b->SetName("SensorB");
+    sensor_b->SetSampleOffsets({Vector3(4.0, 5.0, 6.0)});
+    world->AddChild(sensor_b);
+
+    {
+        Variant va(sensor_a);
+        Variant vb(sensor_b);
+        VariantCache ca(va);
+        VariantCache cb(vb);
+        PropertyDataModel offsets_prop({&ca, &cb}, sensor_a->GetType().get_property("sample_offsets"));
+        SequenceContainerDataModel offsets_seq(&offsets_prop);
+
+        EXPECT_TRUE(offsets_seq.HasMixedSizes());
+        EXPECT_TRUE(offsets_seq.CanSetElement(0));
+        EXPECT_FALSE(offsets_seq.CanSetElement(1));
+        EXPECT_FALSE(offsets_seq.CanSetElement(2));
+        EXPECT_TRUE(offsets_seq.CanRemoveElementAt(0));
+        EXPECT_FALSE(offsets_seq.CanRemoveElementAt(2));
+        EXPECT_FALSE(offsets_seq.CanMoveElement(0, 1));
+
+        // Edit index 0 modifies each sensor's own vector without overwriting sensor_a's [1] and [2].
+        ASSERT_TRUE(offsets_seq.SetElementValue(0, Variant(Vector3(7.0, 8.0, 9.0))));
+        ASSERT_EQ(sensor_a->GetSampleOffsets().size(), 3u);
+        ASSERT_EQ(sensor_b->GetSampleOffsets().size(), 1u);
+        EXPECT_TRUE(sensor_a->GetSampleOffsets()[0].isApprox(Vector3(7.0, 8.0, 9.0), 1.0e-5));
+        EXPECT_TRUE(sensor_a->GetSampleOffsets()[1].isApprox(Vector3(0.0, 2.0, 0.0), 1.0e-5));
+        EXPECT_TRUE(sensor_a->GetSampleOffsets()[2].isApprox(Vector3(0.0, 0.0, 3.0), 1.0e-5));
+        EXPECT_TRUE(sensor_b->GetSampleOffsets()[0].isApprox(Vector3(7.0, 8.0, 9.0), 1.0e-5));
+
+        // Out-of-bounds index on sensor_b is rejected without mutating either sensor.
+        EXPECT_FALSE(offsets_seq.SetElementValue(2, Variant(Vector3(1.0, 1.0, 1.0))));
+        EXPECT_TRUE(sensor_a->GetSampleOffsets()[2].isApprox(Vector3(0.0, 0.0, 3.0), 1.0e-5));
+
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_TRUE(sensor_a->GetSampleOffsets()[0].isApprox(Vector3(1.0, 0.0, 0.0), 1.0e-5));
+        EXPECT_TRUE(sensor_b->GetSampleOffsets()[0].isApprox(Vector3(4.0, 5.0, 6.0), 1.0e-5));
+    }
+
+    // 3. Multi-target associative container: shared key editable per-target, missing key rejected cleanly.
+    auto* map_a = Object::New<P14BContainerTestNode>();
+    map_a->SetName("MapA");
+    map_a->SetNamedGains({{"alpha", 1.5}, {"only_a", 10.0}});
+    world->AddChild(map_a);
+
+    auto* map_b = Object::New<P14BContainerTestNode>();
+    map_b->SetName("MapB");
+    map_b->SetNamedGains({{"alpha", 2.5}, {"only_b", 20.0}});
+    world->AddChild(map_b);
+
+    {
+        Variant va(map_a);
+        Variant vb(map_b);
+        VariantCache ca(va);
+        VariantCache cb(vb);
+        PropertyDataModel map_prop({&ca, &cb}, map_a->GetType().get_property("named_gains"));
+        AssociativeContainerDataModel map_model(&map_prop);
+
+        EXPECT_TRUE(map_model.CanSetEntryValue(Variant(std::string("alpha"))));
+        EXPECT_FALSE(map_model.CanSetEntryValue(Variant(std::string("only_a"))));
+        EXPECT_FALSE(map_model.CanRemoveKey(Variant(std::string("only_a"))));
+
+        ASSERT_TRUE(map_model.SetEntryValue(Variant(std::string("alpha")), Variant(9.0)));
+        EXPECT_DOUBLE_EQ(map_a->GetNamedGains().at("alpha"), 9.0);
+        EXPECT_DOUBLE_EQ(map_a->GetNamedGains().at("only_a"), 10.0);
+        EXPECT_DOUBLE_EQ(map_b->GetNamedGains().at("alpha"), 9.0);
+        EXPECT_DOUBLE_EQ(map_b->GetNamedGains().at("only_b"), 20.0);
+
+        EXPECT_FALSE(map_model.SetEntryValue(Variant(std::string("only_a")), Variant(50.0)));
+        EXPECT_DOUBLE_EQ(map_a->GetNamedGains().at("only_a"), 10.0);
+
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_DOUBLE_EQ(map_a->GetNamedGains().at("alpha"), 1.5);
+        EXPECT_DOUBLE_EQ(map_b->GetNamedGains().at("alpha"), 2.5);
+    }
+
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+    EditorInspector::RemoveInspectorPlugin(default_plugin);
+}
+
+TEST(TestEditorInteractions, p14c_scene_tree_imgui_multi_select_input_and_play_selection_sync) {
+    using namespace gobot;
+
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    ProjectSettings settings;
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    Node* edited_root = editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+
+    auto* node_a = Object::New<Node3D>();
+    node_a->SetName("NodeA");
+    edited_root->AddChild(node_a);
+
+    auto* node_b = Object::New<Node3D>();
+    node_b->SetName("NodeB");
+    edited_root->AddChild(node_b);
+
+    auto* node_c = Object::New<Node3D>();
+    node_c->SetName("NodeC");
+    edited_root->AddChild(node_c);
+
+    auto* scene_panel = Object::New<SceneEditorPanel>();
+    auto* inspector_panel = Object::New<InspectorPanel>();
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(900.0f, 700.0f);
+    while (io.Fonts->Fonts.Size < 2) {
+        io.Fonts->AddFontDefault();
+    }
+    unsigned char* font_pixels = nullptr;
+    int font_w = 0;
+    int font_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_w, &font_h);
+
+    auto render_frame = [&]() {
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(420.0f, 600.0f), ImGuiCond_Always);
+        ImGui::Begin("P14cSceneTreeInput");
+        scene_panel->OnImGuiContent();
+        ImGui::End();
+
+        ImGui::SetNextWindowPos(ImVec2(440.0f, 0.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(420.0f, 600.0f), ImGuiCond_Always);
+        ImGui::Begin("P14cInspectorPanel");
+        inspector_panel->OnImGuiContent();
+        ImGui::End();
+        ImGui::EndFrame();
+    };
+
+    // Warmup frames so tree rows render and settle layout.
+    render_frame();
+    render_frame();
+
+    auto get_row_click_pos = [&](const Node* node) -> ImVec2 {
+        float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+        EXPECT_TRUE(scene_panel->TryGetLastRenderedNodeRowRect(
+                node->GetInstanceId(), &x0, &y0, &x1, &y1));
+        return ImVec2(x0 + (x1 - x0) * 0.35f, 0.5f * (y0 + y1));
+    };
+
+    const ImVec2 pos_a = get_row_click_pos(node_a);
+    const ImVec2 pos_b = get_row_click_pos(node_b);
+    const ImVec2 pos_c = get_row_click_pos(node_c);
+
+    // 1. Plain click NodeA -> single selection {NodeA}, Primary = NodeA.
+    io.AddMousePosEvent(pos_a.x, pos_a.y);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_frame();
+    EXPECT_EQ(editor->GetSelectionCount(), 1u);
+    EXPECT_EQ(editor->GetSelected(), node_a);
+
+    // 2. Ctrl + Left Press on NodeB -> {NodeA, NodeB}, Primary = NodeB.
+    io.AddMousePosEvent(pos_b.x, pos_b.y);
+    render_frame();
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_frame();
+    EXPECT_EQ(editor->GetSelectionCount(), 2u);
+    EXPECT_TRUE(editor->IsSelected(node_a));
+    EXPECT_TRUE(editor->IsSelected(node_b));
+    EXPECT_EQ(editor->GetSelected(), node_b);
+
+    // 3. Release Ctrl and Left mouse button on NodeB -> MUST preserve {NodeA, NodeB} (no collapse!).
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_frame();
+    EXPECT_EQ(editor->GetSelectionCount(), 2u);
+    EXPECT_TRUE(editor->IsSelected(node_a));
+    EXPECT_TRUE(editor->IsSelected(node_b));
+    EXPECT_EQ(editor->GetSelected(), node_b);
+
+    // 4. Right-click already-selected NodeA -> preserves {NodeA, NodeB}, promotes Primary to NodeA, opens NodeContext.
+    io.AddMousePosEvent(pos_a.x, pos_a.y);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Right, true);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Right, false);
+    render_frame();
+    EXPECT_EQ(editor->GetSelectionCount(), 2u);
+    EXPECT_TRUE(editor->IsSelected(node_a));
+    EXPECT_TRUE(editor->IsSelected(node_b));
+    EXPECT_EQ(editor->GetSelected(), node_a);
+
+    // Next frame: NodeContext popup is open and STILL does not collapse selection!
+    render_frame();
+    EXPECT_TRUE(scene_panel->IsNodeContextPopupOpen());
+    EXPECT_EQ(editor->GetSelectionCount(), 2u);
+    EXPECT_TRUE(editor->IsSelected(node_a));
+    EXPECT_TRUE(editor->IsSelected(node_b));
+    EXPECT_EQ(editor->GetSelected(), node_a);
+
+    // Close popup with Escape.
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    render_frame();
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    render_frame();
+    EXPECT_FALSE(scene_panel->IsNodeContextPopupOpen());
+
+    // 4b. Dragging an already-selected row away and releasing back on the same row must NOT collapse multi-selection.
+    io.AddMousePosEvent(pos_a.x, pos_a.y);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_frame();
+    EXPECT_EQ(editor->GetSelectionCount(), 2u);
+    io.AddMousePosEvent(pos_a.x + 48.0f, pos_a.y + 32.0f);
+    render_frame();
+    io.AddMousePosEvent(pos_a.x, pos_a.y);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_frame();
+    EXPECT_EQ(editor->GetSelectionCount(), 2u);
+    EXPECT_TRUE(editor->IsSelected(node_a));
+    EXPECT_TRUE(editor->IsSelected(node_b));
+
+    // Wait past double-click window before performing a separate plain click on NodeA.
+    io.DeltaTime = 0.5f;
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(420.0f, 600.0f), ImGuiCond_Always);
+    ImGui::Begin("P14cSceneTreeInput");
+    scene_panel->OnImGuiContent();
+    ImGui::End();
+    ImGui::EndFrame();
+
+    // 5. Plain click NodeA (press preserves multi-selection for drag, release collapses to single), then Shift+Click NodeC.
+    io.AddMousePosEvent(pos_a.x, pos_a.y);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_frame();
+    EXPECT_EQ(editor->GetSelectionCount(), 2u);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_frame();
+    EXPECT_EQ(editor->GetSelectionCount(), 1u);
+    EXPECT_EQ(editor->GetSelected(), node_a);
+
+    io.AddMousePosEvent(pos_c.x, pos_c.y);
+    render_frame();
+    io.AddKeyEvent(ImGuiMod_Shift, true);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    io.AddKeyEvent(ImGuiMod_Shift, false);
+    render_frame();
+    EXPECT_EQ(editor->GetSelectionCount(), 3u);
+    EXPECT_TRUE(editor->IsSelected(node_a));
+    EXPECT_TRUE(editor->IsSelected(node_b));
+    EXPECT_TRUE(editor->IsSelected(node_c));
+    EXPECT_EQ(editor->GetSelected(), node_c);
+
+    // 6. Play Mode multi-selection sync & runtime node deletion safety.
+    auto* edited_parent = edited_root->GetParent();
+    ASSERT_NE(edited_parent, nullptr);
+    editor->RemoveChild(edited_parent);
+    tree->GetRoot()->AddChild(edited_parent);
+
+    editor->SetSelectedNodes({node_a, node_b}, node_b);
+    ASSERT_TRUE(editor->StartScenePlaySession());
+    Node* runtime_root = editor->GetActiveSceneRoot();
+    ASSERT_NE(runtime_root, nullptr);
+    Node* rt_a = runtime_root->GetNodeOrNull(NodePath("NodeA"));
+    Node* rt_b = runtime_root->GetNodeOrNull(NodePath("NodeB"));
+    ASSERT_NE(rt_a, nullptr);
+    ASSERT_NE(rt_b, nullptr);
+    EXPECT_EQ(editor->GetSelectionCount(), 2u);
+    EXPECT_TRUE(editor->IsSelected(rt_a));
+    EXPECT_TRUE(editor->IsSelected(rt_b));
+    EXPECT_EQ(editor->GetSelected(), rt_b);
+
+    // Deleting runtime primary node removes it safely without dangling pointers.
+    runtime_root->RemoveChild(rt_b);
+    Object::Delete(rt_b);
+    EXPECT_EQ(editor->GetSelectionCount(), 1u);
+    EXPECT_EQ(editor->GetSelected(), rt_a);
+
+    editor->StopScenePlaySession();
+    EXPECT_EQ(editor->GetSelectionCount(), 1u);
+    EXPECT_EQ(editor->GetSelected(), node_a);
+
+    Object::Delete(inspector_panel);
+    Object::Delete(scene_panel);
+    tree->GetRoot()->RemoveChild(edited_parent);
+    editor->AddChild(edited_parent);
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+    EditorInspector::RemoveInspectorPlugin(default_plugin);
+}
+
+TEST(TestEditorInteractions, p14_batch_write_in_outer_tx_is_atomic_and_physics_material_fixed_impedance_rejects) {
+    using namespace gobot;
+
+    ProjectSettings settings;
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    Node* edited_root = editor->GetEditedSceneRoot();
+    auto* context = editor->GetEngineContext();
+    ASSERT_NE(context, nullptr);
+
+    auto* marker = Object::New<Node3D>();
+    marker->SetName("Marker");
+    edited_root->AddChild(marker);
+
+    auto* spot_a = Object::New<SpotLight3D>();
+    spot_a->SetName("SpotA");
+    spot_a->SetOuterAngle(static_cast<RealType>(40.0));
+    spot_a->SetInnerAngle(static_cast<RealType>(25.0));
+    edited_root->AddChild(spot_a);
+
+    auto* spot_b = Object::New<P14SilentRejectSpotLight3D>();
+    spot_b->SetName("SpotB");
+    spot_b->SetOuterAngle(static_cast<RealType>(40.0));
+    spot_b->SetInnerAngle(static_cast<RealType>(25.0));
+    spot_b->SetRejectBelowTwenty(true);
+    edited_root->AddChild(spot_b);
+
+    // 1. Failed multi-target batch inside an already-open outer transaction must roll back spot_a
+    //    completely (including dependent inner_angle) and must NOT leak into the outer transaction.
+    ASSERT_TRUE(context->BeginSceneTransaction("OuterTx"));
+    ASSERT_TRUE(context->ExecuteSceneCommand(std::make_unique<SetNodePropertyCommand>(
+            marker->GetInstanceId(), "position", Variant(Vector3(1.0, 2.0, 3.0)))));
+
+    {
+        Variant va(spot_a);
+        Variant vb(spot_b);
+        VariantCache ca(va);
+        VariantCache cb(vb);
+        PropertyDataModel outer_model(
+                {&ca, &cb},
+                Type::get<SpotLight3D>().get_property("outer_angle"));
+        EXPECT_FALSE(outer_model.SetValue(Variant(static_cast<RealType>(10.0)), false, 0));
+    }
+
+    EXPECT_NEAR(spot_a->GetOuterAngle(), 40.0, 1.0e-5);
+    EXPECT_NEAR(spot_a->GetInnerAngle(), 25.0, 1.0e-5);
+    EXPECT_NEAR(spot_b->GetOuterAngle(), 40.0, 1.0e-5);
+    EXPECT_NEAR(spot_b->GetInnerAngle(), 25.0, 1.0e-5);
+
+    // Committing outer transaction commits Marker only, never the failed batch.
+    ASSERT_TRUE(context->CommitSceneTransaction());
+    EXPECT_TRUE(marker->GetPosition().isApprox(Vector3(1.0, 2.0, 3.0), 1.0e-5));
+    EXPECT_NEAR(spot_a->GetOuterAngle(), 40.0, 1.0e-5);
+    EXPECT_NEAR(spot_a->GetInnerAngle(), 25.0, 1.0e-5);
+
+    // 2. PhysicsMaterial3D::contact_impedance has fixed-size=5 metadata and silent-reject resource setters fail cleanly.
+    auto phys_mat = MakeRef<PhysicsMaterial3D>();
+    const std::vector<RealType> original_imp = phys_mat->GetContactImpedance();
+    ASSERT_EQ(original_imp.size(), 5u);
+
+    Variant mat_var(phys_mat.Get());
+    VariantCache mat_cache(mat_var);
+    const Property imp_prop = phys_mat->GetType().get_property("contact_impedance");
+    ASSERT_TRUE(imp_prop.is_valid());
+    PropertyDataModel imp_model(mat_cache, imp_prop);
+    EXPECT_EQ(imp_model.GetPropertyInfo().container_info.fixed_size, std::optional<std::size_t>(5u));
+    EXPECT_FALSE(imp_model.GetPropertyInfo().container_info.resizable);
+
+    SequenceContainerDataModel imp_seq(&imp_model);
+    EXPECT_FALSE(imp_seq.CanAddElement());
+    EXPECT_FALSE(imp_seq.CanRemoveElement());
+    EXPECT_FALSE(imp_seq.CanClear());
+    EXPECT_FALSE(imp_seq.CanReorderElements());
+    EXPECT_FALSE(imp_seq.AppendDefaultElement());
+    EXPECT_FALSE(imp_seq.RemoveElement(0));
+    EXPECT_EQ(imp_seq.GetElementLabel(0), "min");
+    EXPECT_EQ(imp_seq.GetElementLabel(4), "power");
+
+    // Direct invalid length (6 elements) and invalid coupled impedance curve must return false.
+    std::vector<RealType> six_elems = original_imp;
+    six_elems.push_back(static_cast<RealType>(1.0));
+    EXPECT_FALSE(imp_model.SetValue(Variant(six_elems), false, 0));
+    EXPECT_EQ(phys_mat->GetContactImpedance(), original_imp);
+
+    const std::vector<RealType> bad_curve = {
+            static_cast<RealType>(0.98), static_cast<RealType>(0.95),
+            static_cast<RealType>(0.001), static_cast<RealType>(0.5), static_cast<RealType>(2.0)};
+    EXPECT_FALSE(imp_model.SetValue(Variant(bad_curve), false, 0));
+    EXPECT_EQ(phys_mat->GetContactImpedance(), original_imp);
+
+    // Runtime/headless direct path on resource silent-reject setter also returns false.
+    PropertyDataModel runtime_imp_model(mat_cache, imp_prop, nullptr, false, {}, true);
+    EXPECT_FALSE(runtime_imp_model.SetValue(Variant(six_elems), false, 0));
+    EXPECT_FALSE(runtime_imp_model.SetValue(Variant(bad_curve), false, 0));
+    EXPECT_EQ(phys_mat->GetContactImpedance(), original_imp);
+
+    // Invalid contact_friction_mode on resource also returns false instead of falsely succeeding.
+    PropertyDataModel mode_model(mat_cache, phys_mat->GetType().get_property("contact_friction_mode"));
+    EXPECT_FALSE(mode_model.SetValue(Variant(std::string("not_a_mode")), false, 0));
+    EXPECT_EQ(phys_mat->GetContactFrictionMode(), "auto");
+
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+}
+
+TEST(TestEditorInteractions, p14_container_imgui_add_button_stable_open_state_and_pagination_clamp) {
+    using namespace gobot;
+
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    ProjectSettings settings;
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    Node* edited_root = editor->GetEditedSceneRoot();
+
+    auto* sensor = Object::New<RayCastSensor3D>();
+    sensor->SetName("RaySensor");
+    sensor->SetSampleOffsets({Vector3(1.0, 0.0, 0.0)});
+    edited_root->AddChild(sensor);
+
+    auto* map_node = Object::New<P14BContainerTestNode>();
+    map_node->SetName("MapNode");
+    edited_root->AddChild(map_node);
+
+    Variant sensor_var(sensor);
+    VariantCache sensor_cache(sensor_var);
+    auto* seq_editor = Object::New<EditorPropertySequenceContainer>(
+            TypeCategory::Array,
+            std::make_unique<PropertyDataModel>(
+                    sensor_cache,
+                    sensor->GetType().get_property("sample_offsets")));
+
+    Variant map_var(map_node);
+    VariantCache map_cache(map_var);
+    auto* map_editor = Object::New<EditorPropertyAssociativeContainer>(
+            TypeCategory::Dictionary,
+            std::make_unique<PropertyDataModel>(
+                    map_cache,
+                    map_node->GetType().get_property("named_gains")));
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(900.0f, 900.0f);
+    while (io.Fonts->Fonts.Size < 2) {
+        io.Fonts->AddFontDefault();
+    }
+    unsigned char* font_pixels = nullptr;
+    int font_w = 0;
+    int font_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_w, &font_h);
+
+    ImVec2 seq_origin{0.0f, 0.0f};
+    float seq_height = 0.0f;
+    float frame_h = 0.0f;
+    float header_click_x = 0.0f;
+    float add_click_x = 0.0f;
+    float next_page_x = 0.0f;
+    float page_row_y = 0.0f;
+
+    auto render_seq_frame = [&]() {
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(480.0f, 820.0f), ImGuiCond_Always);
+        ImGui::Begin("P14ContainerUI");
+        seq_origin = ImGui::GetCursorScreenPos();
+        frame_h = ImGui::GetFrameHeight();
+        const std::string label = fmt::format("Array [{}]", sensor->GetSampleOffsets().size());
+        const ImGuiStyle& st = ImGui::GetStyle();
+        const float text_w = ImGui::GetFontSize() + ImGui::CalcTextSize(label.c_str()).x + st.FramePadding.x * 2.0f;
+        header_click_x = seq_origin.x + 12.0f;
+        add_click_x = seq_origin.x + text_w + st.FramePadding.x + st.ItemSpacing.x +
+                      ImGui::CalcTextSize(ICON_MDI_PLUS).x * 0.5f + st.FramePadding.x;
+
+        // Pagination row coordinates when count > 32.
+        const float indent_x = seq_origin.x + st.IndentSpacing;
+        page_row_y = seq_origin.y + frame_h + st.ItemSpacing.y + ImGui::GetFontSize() * 0.5f;
+        const std::string page_text = fmt::format("0-31 / {} (p.1/2)", sensor->GetSampleOffsets().size());
+        const float prev_w = ImGui::CalcTextSize("<").x + st.FramePadding.x * 2.0f;
+        const float page_text_w = ImGui::CalcTextSize(page_text.c_str()).x;
+        next_page_x = indent_x + prev_w + st.ItemSpacing.x + page_text_w + st.ItemSpacing.x +
+                      ImGui::CalcTextSize(">").x * 0.5f + st.FramePadding.x;
+
+        seq_editor->OnImGuiContent();
+        seq_height = ImGui::GetCursorScreenPos().y - seq_origin.y;
+        ImGui::End();
+        ImGui::EndFrame();
+    };
+
+    auto click_at = [&](float x, float y) {
+        io.AddMousePosEvent(x, y);
+        render_seq_frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        render_seq_frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        render_seq_frame();
+    };
+
+    render_seq_frame();
+    render_seq_frame();
+    const float closed_height = seq_height;
+
+    // 1. Clicking '+' while collapsed must append an element and MUST NOT be stolen by header to expand.
+    click_at(add_click_x, seq_origin.y + frame_h * 0.5f);
+    EXPECT_EQ(sensor->GetSampleOffsets().size(), 2u);
+    EXPECT_NEAR(seq_height, closed_height, 2.0f);
+
+    // 2. Clicking header opens the container; clicking '+' again appends AND keeps container open (no collapse on count change).
+    click_at(header_click_x, seq_origin.y + frame_h * 0.5f);
+    EXPECT_GT(seq_height, closed_height + frame_h);
+
+    click_at(add_click_x, seq_origin.y + frame_h * 0.5f);
+    EXPECT_EQ(sensor->GetSampleOffsets().size(), 3u);
+    EXPECT_GT(seq_height, closed_height + frame_h * 2.0f);
+
+    // 3. Populate 33 items, navigate to page 2 (index 1), delete item 32 -> drops to 32 items and clamps back to page 0!
+    std::vector<Vector3> offsets33;
+    offsets33.reserve(33);
+    for (int i = 0; i < 33; ++i) {
+        offsets33.emplace_back(static_cast<RealType>(i), 0.0, 0.0);
+    }
+    sensor->SetSampleOffsets(offsets33);
+    render_seq_frame();
+    EXPECT_EQ(seq_editor->GetCurrentPageIndex(), 0u);
+
+    click_at(next_page_x, page_row_y);
+    EXPECT_EQ(seq_editor->GetCurrentPageIndex(), 1u);
+
+    // On page 1 (only item 32), removing item 32 must clamp page_index back to 0 so page isn't empty.
+    const float page2_height_before = seq_height;
+    ASSERT_TRUE(seq_editor->GetContainerModel().RemoveElement(32));
+    render_seq_frame();
+    EXPECT_EQ(sensor->GetSampleOffsets().size(), 32u);
+    EXPECT_EQ(seq_editor->GetCurrentPageIndex(), 0u);
+    EXPECT_GT(seq_height, page2_height_before + frame_h * 10.0f);
+
+    // 4. Associative container also clamps page_index when dropping from 33 entries to 32 entries.
+    std::map<std::string, double> gains33;
+    for (int i = 0; i < 33; ++i) {
+        gains33[fmt::format("k{:02d}", i)] = static_cast<double>(i);
+    }
+    map_node->SetNamedGains(gains33);
+    auto render_map_frame = [&]() {
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(480.0f, 820.0f), ImGuiCond_Always);
+        ImGui::Begin("P14MapContainerUI");
+        map_editor->OnImGuiContent();
+        ImGui::End();
+        ImGui::EndFrame();
+    };
+    render_map_frame();
+    ASSERT_TRUE(map_editor->GetContainerModel().RemoveKey(Variant(std::string("k32"))));
+    render_map_frame();
+    EXPECT_EQ(map_node->GetNamedGains().size(), 32u);
+    EXPECT_EQ(map_editor->GetCurrentPageIndex(), 0u);
+
+    Object::Delete(seq_editor);
+    Object::Delete(map_editor);
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+    EditorInspector::RemoveInspectorPlugin(default_plugin);
+}
+
+TEST(TestEditorInteractions, p14_viewport_ctrl_click_toggles_selection_and_nested_material_drag_is_one_undo) {
+    using namespace gobot;
+
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    ProjectSettings settings;
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    Node* edited_root = editor->GetEditedSceneRoot();
+    auto* context = editor->GetEngineContext();
+    ASSERT_NE(context, nullptr);
+
+    auto* box_a = Object::New<MeshInstance3D>();
+    box_a->SetName("BoxA");
+    box_a->SetMesh(MakeRef<BoxMesh>());
+    box_a->SetPosition(Vector3(-2.0, 0.0, 0.0));
+    auto mat_a = MakeRef<PBRMaterial3D>();
+    mat_a->SetMetallic(static_cast<RealType>(0.0));
+    box_a->SetMaterial(mat_a);
+    edited_root->AddChild(box_a);
+
+    auto* box_b = Object::New<MeshInstance3D>();
+    box_b->SetName("BoxB");
+    box_b->SetMesh(MakeRef<BoxMesh>());
+    box_b->SetPosition(Vector3(2.0, 0.0, 0.0));
+    edited_root->AddChild(box_b);
+
+    auto* edited_parent = edited_root->GetParent();
+    ASSERT_NE(edited_parent, nullptr);
+    editor->RemoveChild(edited_parent);
+    tree->GetRoot()->AddChild(edited_parent);
+
+    auto* node3d_editor = Node3DEditor::GetInstance();
+    ASSERT_NE(node3d_editor, nullptr);
+    node3d_editor->ApplySceneViewState({
+            .eye = Vector3(0.0, -8.0, 0.0),
+            .at = Vector3(0.0, 0.0, 0.0),
+            .up = Vector3::UnitZ(),
+            .fov_y = 50.0,
+    });
+    auto* camera = node3d_editor->GetCamera3D();
+    ASSERT_NE(camera, nullptr);
+    const ImVec2 vp_pos{0.0f, 0.0f};
+    const ImVec2 vp_size{800.0f, 600.0f};
+    camera->SetAspect(static_cast<RealType>(vp_size.x / vp_size.y));
+
+    auto project_world = [&](const Vector3& world_pt) -> ImVec2 {
+        const Matrix4 vp = camera->GetProjectionMatrix() * camera->GetViewMatrix();
+        const Vector4 clip = vp * Vector4(world_pt.x(), world_pt.y(), world_pt.z(), 1.0);
+        const double ndc_x = clip.x() / clip.w();
+        const double ndc_y = clip.y() / clip.w();
+        return ImVec2(
+                vp_pos.x + static_cast<float>((ndc_x * 0.5 + 0.5) * vp_size.x),
+                vp_pos.y + static_cast<float>((0.5 - ndc_y * 0.5) * vp_size.y));
+    };
+
+    auto* viewport_panel = Object::New<SceneView3DPanel>();
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(900.0f, 700.0f);
+    while (io.Fonts->Fonts.Size < 2) {
+        io.Fonts->AddFontDefault();
+    }
+    unsigned char* font_pixels = nullptr;
+    int font_w = 0;
+    int font_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_w, &font_h);
+
+    auto tick_viewport = [&]() {
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        viewport_panel->ProcessViewportInput(edited_root, vp_pos, vp_size, true, false);
+        ImGui::EndFrame();
+    };
+
+    const ImVec2 screen_a = project_world(box_a->GetGlobalTransform().translation());
+    const ImVec2 screen_b = project_world(box_b->GetGlobalTransform().translation());
+
+    // 1. Plain left-click BoxA -> selects BoxA.
+    io.AddMousePosEvent(screen_a.x, screen_a.y);
+    tick_viewport();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    tick_viewport();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    tick_viewport();
+    EXPECT_EQ(editor->GetSelectionCount(), 1u);
+    EXPECT_EQ(editor->GetSelected(), box_a);
+
+    // 2. Ctrl+LeftClick BoxB -> toggles BoxB into multi-selection {BoxA, BoxB} on release (not press).
+    io.AddMousePosEvent(screen_b.x, screen_b.y);
+    tick_viewport();
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    tick_viewport();
+    EXPECT_EQ(editor->GetSelectionCount(), 1u);
+    EXPECT_EQ(editor->GetSelected(), box_a);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    tick_viewport();
+    EXPECT_EQ(editor->GetSelectionCount(), 2u);
+    EXPECT_TRUE(editor->IsSelected(box_a));
+    EXPECT_TRUE(editor->IsSelected(box_b));
+    EXPECT_EQ(editor->GetSelected(), box_b);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    tick_viewport();
+
+    // 3. Ctrl+LeftClick BoxB again -> toggles BoxB off on release -> {BoxA}.
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    tick_viewport();
+    EXPECT_EQ(editor->GetSelectionCount(), 2u);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    tick_viewport();
+    EXPECT_EQ(editor->GetSelectionCount(), 1u);
+    EXPECT_EQ(editor->GetSelected(), box_a);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    tick_viewport();
+
+    // 3a. Ctrl+LeftClick with small jitter (3 px < 6 px threshold) toggles selection WITHOUT rotating camera.
+    {
+        static Input* test_input = Input::GetInstance() != nullptr ? Input::GetInstance() : Object::New<Input>();
+        test_input->Reset();
+        const Vector3 eye_before = camera->GetViewMatrixEye();
+        const Vector3 at_before = camera->GetViewMatrixAt();
+
+        const int start_x = static_cast<int>(screen_b.x);
+        const int start_y = static_cast<int>(screen_b.y);
+        const int jitter_x = start_x + 3;
+        const int jitter_y = start_y;
+
+        Event::Fire(MouseMovedEvent(start_x, start_y, 0, 0, MouseButtonMask{}));
+        io.AddMousePosEvent(static_cast<float>(start_x), static_cast<float>(start_y));
+        tick_viewport();
+        node3d_editor->UpdateCamera(1.0 / 60.0);
+
+        Event::Fire(KeyPressedEvent(KeyCode::LeftCtrl, KeyModifiers::None, 0));
+        Event::Fire(MouseButtonPressedEvent(MouseButton::Left, 0, 0, MouseButtonClickMode::Single));
+        io.AddKeyEvent(ImGuiMod_Ctrl, true);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        tick_viewport();
+        node3d_editor->UpdateCamera(1.0 / 60.0);
+
+        Event::Fire(MouseMovedEvent(jitter_x, jitter_y, 0, 0, MouseButtonMask{}));
+        io.AddMousePosEvent(static_cast<float>(jitter_x), static_cast<float>(jitter_y));
+        tick_viewport();
+        node3d_editor->UpdateCamera(1.0 / 60.0);
+
+        Event::Fire(MouseButtonReleasedEvent(MouseButton::Left, 0, 0, MouseButtonClickMode::Single));
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        tick_viewport();
+        node3d_editor->UpdateCamera(1.0 / 60.0);
+
+        Event::Fire(KeyReleasedEvent(KeyCode::LeftCtrl, KeyModifiers::None));
+        io.AddKeyEvent(ImGuiMod_Ctrl, false);
+        tick_viewport();
+
+        EXPECT_TRUE(camera->GetViewMatrixEye().isApprox(eye_before, 1.0e-6))
+                << "Ctrl+LeftClick with 3 px jitter (< 6 px threshold) must not rotate camera.";
+        EXPECT_TRUE(camera->GetViewMatrixAt().isApprox(at_before, 1.0e-6));
+        EXPECT_EQ(editor->GetSelectionCount(), 2u);
+        EXPECT_TRUE(editor->IsSelected(box_a));
+        EXPECT_TRUE(editor->IsSelected(box_b));
+
+        // Reset selection back to {BoxA} for Step 3b.
+        editor->SetSelected(box_a);
+        io.AddMousePosEvent(screen_b.x, screen_b.y);
+        tick_viewport();
+    }
+
+    // 3b. Ctrl+LeftDrag starting on a model (BoxB) must orbit camera and MUST NOT change selection.
+    {
+        static Input* test_input = Input::GetInstance() != nullptr ? Input::GetInstance() : Object::New<Input>();
+        test_input->Reset();
+        const Vector3 eye_before = camera->GetViewMatrixEye();
+
+        const int start_x = static_cast<int>(screen_b.x);
+        const int start_y = static_cast<int>(screen_b.y);
+        const int drag_x = start_x + 48;
+        const int drag_y = start_y;
+
+        Event::Fire(MouseMovedEvent(start_x, start_y, 0, 0, MouseButtonMask{}));
+        io.AddMousePosEvent(screen_b.x, screen_b.y);
+        tick_viewport();
+
+        Event::Fire(KeyPressedEvent(KeyCode::LeftCtrl, KeyModifiers::None, 0));
+        Event::Fire(MouseButtonPressedEvent(MouseButton::Left, 0, 0, MouseButtonClickMode::Single));
+        io.AddKeyEvent(ImGuiMod_Ctrl, true);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        tick_viewport();
+        node3d_editor->UpdateCamera(1.0 / 60.0);
+
+        Event::Fire(MouseMovedEvent(drag_x, drag_y, 0, 0, MouseButtonMask{}));
+        io.AddMousePosEvent(static_cast<float>(drag_x), static_cast<float>(drag_y));
+        tick_viewport();
+        node3d_editor->UpdateCamera(1.0 / 60.0);
+
+        Event::Fire(MouseButtonReleasedEvent(MouseButton::Left, 0, 0, MouseButtonClickMode::Single));
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        tick_viewport();
+        node3d_editor->UpdateCamera(1.0 / 60.0);
+
+        Event::Fire(KeyReleasedEvent(KeyCode::LeftCtrl, KeyModifiers::None));
+        io.AddKeyEvent(ImGuiMod_Ctrl, false);
+        tick_viewport();
+
+        EXPECT_GT((camera->GetViewMatrixEye() - eye_before).norm(), 1.0e-3)
+                << "Ctrl+LeftDrag starting on a model must orbit the camera.";
+        EXPECT_EQ(editor->GetSelectionCount(), 1u)
+                << "Ctrl+LeftDrag starting on a model must not toggle selection.";
+        EXPECT_EQ(editor->GetSelected(), box_a);
+        EXPECT_FALSE(editor->IsSelected(box_b));
+
+        // Restore camera for subsequent projection checks.
+        node3d_editor->ApplySceneViewState({
+                .eye = Vector3(0.0, -8.0, 0.0),
+                .at = Vector3(0.0, 0.0, 0.0),
+                .up = Vector3::UnitZ(),
+                .fov_y = 50.0,
+        });
+    }
+
+    // 3c. Ctrl+LeftClick on an already-selected NON-PRIMARY inherited mesh must deselect that mesh
+    //     rather than adding the scene instance root.
+    {
+        auto* proto_root = Object::New<Node3D>();
+        proto_root->SetName("ProtoRobot");
+        auto* proto_mesh = Object::New<MeshInstance3D>();
+        proto_mesh->SetName("InheritedBox");
+        proto_mesh->SetMesh(MakeRef<BoxMesh>());
+        proto_root->AddChild(proto_mesh);
+
+        Ref<PackedScene> proto_scene = MakeRef<PackedScene>();
+        ASSERT_TRUE(proto_scene->Pack(proto_root));
+        Object::Delete(proto_root);
+
+        auto* inst = Object::PointerCastTo<Node3D>(proto_scene->Instantiate());
+        ASSERT_NE(inst, nullptr);
+        inst->SetName("RobotInst");
+        inst->SetSceneInstance(proto_scene);
+        inst->SetPosition(Vector3(0.0, 0.0, 2.0));
+        edited_root->AddChild(inst);
+        auto* inherited_mesh = Object::PointerCastTo<MeshInstance3D>(inst->GetNodeOrNull(NodePath("InheritedBox")));
+        ASSERT_NE(inherited_mesh, nullptr);
+        ASSERT_EQ(Node::FindOutermostSceneInstance(inherited_mesh, edited_root), inst);
+
+        editor->SetSelectedNodes({inherited_mesh, box_a}, box_a);
+        ASSERT_EQ(editor->GetSelectionCount(), 2u);
+        ASSERT_EQ(editor->GetSelected(), box_a);
+        ASSERT_TRUE(editor->IsSelected(inherited_mesh));
+        ASSERT_FALSE(editor->IsSelected(inst));
+
+        const ImVec2 screen_inst = project_world(inherited_mesh->GetGlobalTransform().translation());
+        io.AddMousePosEvent(screen_inst.x, screen_inst.y);
+        tick_viewport();
+        io.AddKeyEvent(ImGuiMod_Ctrl, true);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        tick_viewport();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        tick_viewport();
+        io.AddKeyEvent(ImGuiMod_Ctrl, false);
+        tick_viewport();
+
+        EXPECT_EQ(editor->GetSelectionCount(), 1u);
+        EXPECT_EQ(editor->GetSelected(), box_a);
+        EXPECT_FALSE(editor->IsSelected(inherited_mesh));
+        EXPECT_FALSE(editor->IsSelected(inst));
+
+        // Restore pointer to BoxB for Alt+Click test below.
+        io.AddMousePosEvent(screen_b.x, screen_b.y);
+        tick_viewport();
+    }
+
+    // 4. Alt+LeftClick BoxB stays camera modifier -> does NOT alter selection.
+    io.AddKeyEvent(ImGuiMod_Alt, true);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    tick_viewport();
+    EXPECT_EQ(editor->GetSelectionCount(), 1u);
+    EXPECT_EQ(editor->GetSelected(), box_a);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    tick_viewport();
+    io.AddKeyEvent(ImGuiMod_Alt, false);
+    tick_viewport();
+
+    // 5. Nested PBRMaterial3D slider drag ('metallic') must merge into ONE Undo step across frames.
+    editor->SetSelected(box_a);
+    Variant box_a_var(box_a);
+    VariantCache box_a_cache(box_a_var);
+    auto* res_editor = Object::New<EditorPropertyResource>(
+            TypeCategory::Ref,
+            std::make_unique<PropertyDataModel>(
+                    box_a_cache,
+                    box_a->GetType().get_property("material")));
+
+    float res_content_height = 0.0f;
+    auto render_res_frame = [&]() {
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(420.0f, 600.0f), ImGuiCond_Always);
+        ImGui::Begin("P14NestedResDrag");
+        const float y0 = ImGui::GetCursorScreenPos().y;
+        res_editor->OnImGui();
+        res_content_height = ImGui::GetCursorScreenPos().y - y0;
+        ImGui::End();
+        ImGui::EndFrame();
+    };
+
+    // Warmup frames so nested resource editor builds and lays out Surface -> Metallic slider.
+    render_res_frame();
+    render_res_frame();
+    const float open_res_height = res_content_height;
+
+    // Probe Y coordinate of the 'metallic' slider in the value column; re-open any header clicked during scan.
+    float metallic_slider_y = -1.0f;
+    const float probe_x_left = 250.0f;
+    const float probe_x_mid = 305.0f;
+    const float probe_x_right = 365.0f;
+    for (float y = 50.0f; y < 300.0f; y += 6.0f) {
+        const RealType before = mat_a->GetMetallic();
+        io.AddMousePosEvent(probe_x_mid, y);
+        render_res_frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        render_res_frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        render_res_frame();
+        if (std::abs(mat_a->GetMetallic() - before) > 1.0e-3) {
+            metallic_slider_y = y;
+            while (context->CanUndoSceneCommand()) {
+                ASSERT_TRUE(context->UndoSceneCommand());
+            }
+            break;
+        }
+        if (context->CanUndoSceneCommand()) {
+            ASSERT_TRUE(context->UndoSceneCommand());
+        }
+        if (res_content_height < open_res_height - 10.0f) {
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+            render_res_frame();
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+            render_res_frame();
+        }
+    }
+    ASSERT_GT(metallic_slider_y, 0.0f) << "Could not locate nested PBRMaterial3D::metallic slider.";
+    ASSERT_NEAR(mat_a->GetMetallic(), 0.0, 1.0e-5);
+    ASSERT_FALSE(context->CanUndoSceneCommand());
+
+    // Continuous drag across 3 distinct X positions while keeping mouse button held down.
+    io.AddMousePosEvent(probe_x_left, metallic_slider_y);
+    render_res_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_res_frame();
+    const RealType v1 = mat_a->GetMetallic();
+    EXPECT_GT(v1, 0.0);
+
+    io.AddMousePosEvent(probe_x_mid, metallic_slider_y);
+    render_res_frame();
+    const RealType v2 = mat_a->GetMetallic();
+    EXPECT_GT(v2, v1);
+
+    io.AddMousePosEvent(probe_x_right, metallic_slider_y);
+    render_res_frame();
+    const RealType v3 = mat_a->GetMetallic();
+    EXPECT_GT(v3, v2);
+
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_res_frame();
+
+    // A SINGLE Undo must revert the entire drag straight back to 0.0 (not intermediate v2 or v1!).
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_NEAR(mat_a->GetMetallic(), 0.0, 1.0e-5);
+    EXPECT_FALSE(context->CanUndoSceneCommand());
+
+    // Two distinct drags must produce two distinct Undo steps.
+    io.AddMousePosEvent(probe_x_left, metallic_slider_y);
+    render_res_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_res_frame();
+    io.AddMousePosEvent(probe_x_mid, metallic_slider_y);
+    render_res_frame();
+    const RealType after_drag1 = mat_a->GetMetallic();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_res_frame();
+
+    io.AddMousePosEvent(probe_x_mid, metallic_slider_y);
+    render_res_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_res_frame();
+    io.AddMousePosEvent(probe_x_right, metallic_slider_y);
+    render_res_frame();
+    const RealType after_drag2 = mat_a->GetMetallic();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_res_frame();
+    EXPECT_GT(after_drag2, after_drag1);
+
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_NEAR(mat_a->GetMetallic(), after_drag1, 1.0e-5);
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_NEAR(mat_a->GetMetallic(), 0.0, 1.0e-5);
+    EXPECT_FALSE(context->CanUndoSceneCommand());
+
+    Object::Delete(res_editor);
+    Object::Delete(viewport_panel);
+    tree->GetRoot()->RemoveChild(edited_parent);
+    editor->AddChild(edited_parent);
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+    EditorInspector::RemoveInspectorPlugin(default_plugin);
+}
+
+TEST(TestEditorInteractions,
+     p14_review_r2_multi_container_axis_atomic_revert_resource_clamp_and_large_array_paging) {
+    using namespace gobot;
+
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    ProjectSettings settings;
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    Node* edited_root = editor->GetEditedSceneRoot();
+    auto* context = editor->GetEngineContext();
+    ASSERT_NE(context, nullptr);
+
+    // 1. Multi-selection container Vector3 editing must only apply the dragged axis to each target,
+    //    preserving untouched axes (Y, Z) per target and merging the drag into one Undo step.
+    auto* sensor_a = Object::New<RayCastSensor3D>();
+    sensor_a->SetName("RayA");
+    sensor_a->SetSampleOffsets({Vector3(1.0, 2.0, 3.0)});
+    edited_root->AddChild(sensor_a);
+
+    auto* sensor_b = Object::New<RayCastSensor3D>();
+    sensor_b->SetName("RayB");
+    sensor_b->SetSampleOffsets({Vector3(4.0, 5.0, 6.0)});
+    edited_root->AddChild(sensor_b);
+
+    Variant var_a(sensor_a);
+    Variant var_b(sensor_b);
+    VariantCache cache_a(var_a);
+    VariantCache cache_b(var_b);
+    auto multi_offsets_model = std::make_unique<PropertyDataModel>(
+            std::vector<VariantCache*>{&cache_a, &cache_b},
+            sensor_a->GetType().get_property("sample_offsets"),
+            nullptr);
+    auto* seq_editor = Object::New<EditorPropertySequenceContainer>(
+            TypeCategory::Array, std::move(multi_offsets_model));
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(900.0f, 900.0f);
+    while (io.Fonts->Fonts.Size < 2) {
+        io.Fonts->AddFontDefault();
+    }
+    unsigned char* font_pixels = nullptr;
+    int font_w = 0;
+    int font_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_w, &font_h);
+
+    ImVec2 seq_origin{0.0f, 0.0f};
+    float frame_h = 0.0f;
+    auto render_multi_seq = [&]() {
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(480.0f, 400.0f), ImGuiCond_Always);
+        ImGui::Begin("P14MultiSeqDrag");
+        seq_origin = ImGui::GetCursorScreenPos();
+        frame_h = ImGui::GetFrameHeight();
+        seq_editor->OnImGuiContent();
+        ImGui::End();
+        ImGui::EndFrame();
+    };
+
+    render_multi_seq();
+    render_multi_seq();
+    // Click header to open array.
+    io.AddMousePosEvent(seq_origin.x + 12.0f, seq_origin.y + frame_h * 0.5f);
+    render_multi_seq();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_multi_seq();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_multi_seq();
+
+    // Drag ONLY the X component of row 0 horizontally across 2 frames.
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float row0_y = seq_origin.y + frame_h + st.ItemSpacing.y + frame_h * 0.5f;
+    const float label_w = ImGui::CalcTextSize("[0] *").x;
+    const float x_drag_start = seq_origin.x + st.IndentSpacing + label_w + st.ItemSpacing.x + 16.0f;
+
+    io.AddMousePosEvent(x_drag_start, row0_y);
+    render_multi_seq();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_multi_seq();
+    io.AddMousePosEvent(x_drag_start + 25.0f, row0_y);
+    render_multi_seq();
+    io.AddMousePosEvent(x_drag_start + 50.0f, row0_y);
+    render_multi_seq();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_multi_seq();
+
+    const Vector3 a_after = sensor_a->GetSampleOffsets()[0];
+    const Vector3 b_after = sensor_b->GetSampleOffsets()[0];
+    EXPECT_GT(a_after.x(), 1.5);
+    EXPECT_NEAR(a_after.x(), b_after.x(), 1.0e-5);
+    EXPECT_NEAR(a_after.y(), 2.0, 1.0e-5);
+    EXPECT_NEAR(a_after.z(), 3.0, 1.0e-5);
+    EXPECT_NEAR(b_after.y(), 5.0, 1.0e-5) << "Multi-select container X drag must not clobber target B's Y.";
+    EXPECT_NEAR(b_after.z(), 6.0, 1.0e-5) << "Multi-select container X drag must not clobber target B's Z.";
+
+    // Single Undo must revert the entire multi-frame drag on both sensors back to original vectors.
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_TRUE(sensor_a->GetSampleOffsets()[0].isApprox(Vector3(1.0, 2.0, 3.0), 1.0e-5));
+    EXPECT_TRUE(sensor_b->GetSampleOffsets()[0].isApprox(Vector3(4.0, 5.0, 6.0), 1.0e-5));
+    EXPECT_FALSE(context->CanUndoSceneCommand());
+
+    // Also verify associative container per-component multi-target edit preserves untouched axes.
+    auto* map_a = Object::New<P14BContainerTestNode>();
+    map_a->SetName("MapA");
+    map_a->SetNamedOffsets({{"p0", Vector3(1.0, 2.0, 3.0)}});
+    edited_root->AddChild(map_a);
+
+    auto* map_b = Object::New<P14BContainerTestNode>();
+    map_b->SetName("MapB");
+    map_b->SetNamedOffsets({{"p0", Vector3(4.0, 5.0, 6.0)}});
+    edited_root->AddChild(map_b);
+
+    Variant map_var_a(map_a);
+    Variant map_var_b(map_b);
+    VariantCache map_cache_a(map_var_a);
+    VariantCache map_cache_b(map_var_b);
+    PropertyDataModel multi_map_prop(
+            std::vector<VariantCache*>{&map_cache_a, &map_cache_b},
+            map_a->GetType().get_property("named_offsets"),
+            nullptr);
+    AssociativeContainerDataModel multi_map_model(&multi_map_prop);
+    ASSERT_TRUE(multi_map_model.SetEntryValueComponents(
+            Variant(std::string("p0")), Variant(Vector3(9.5, 2.0, 3.0)), 1u << 0u, false, 0));
+    EXPECT_TRUE(map_a->GetNamedOffsets().at("p0").isApprox(Vector3(9.5, 2.0, 3.0), 1.0e-5));
+    EXPECT_TRUE(map_b->GetNamedOffsets().at("p0").isApprox(Vector3(9.5, 5.0, 6.0), 1.0e-5));
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_TRUE(map_a->GetNamedOffsets().at("p0").isApprox(Vector3(1.0, 2.0, 3.0), 1.0e-5));
+    EXPECT_TRUE(map_b->GetNamedOffsets().at("p0").isApprox(Vector3(4.0, 5.0, 6.0), 1.0e-5));
+
+    // 2. Batch RevertToSource inside an already-open outer transaction must roll back completely
+    //    when a later target rejects clearing, while preserving unrelated outer transaction edits.
+    auto* proto_light = Object::New<P14SilentRejectSpotLight3D>();
+    proto_light->SetName("SpotProto");
+    proto_light->SetOuterAngle(static_cast<RealType>(40.0));
+    proto_light->SetInnerAngle(static_cast<RealType>(25.0));
+    Ref<PackedScene> light_scene = MakeRef<PackedScene>();
+    ASSERT_TRUE(light_scene->Pack(proto_light));
+    Object::Delete(proto_light);
+
+    auto* inst_a = Object::PointerCastTo<P14SilentRejectSpotLight3D>(light_scene->Instantiate());
+    auto* inst_b = Object::PointerCastTo<P14SilentRejectSpotLight3D>(light_scene->Instantiate());
+    ASSERT_NE(inst_a, nullptr);
+    ASSERT_NE(inst_b, nullptr);
+    inst_a->SetName("SpotInstA");
+    inst_a->SetSceneInstance(light_scene);
+    inst_b->SetName("SpotInstB");
+    inst_b->SetSceneInstance(light_scene);
+    edited_root->AddChild(inst_a);
+    edited_root->AddChild(inst_b);
+
+    ASSERT_TRUE(inst_a->SetPropertyOverride(NodePath("."), "outer_angle", Variant(static_cast<RealType>(20.0))));
+    ASSERT_TRUE(inst_b->SetPropertyOverride(NodePath("."), "outer_angle", Variant(static_cast<RealType>(20.0))));
+    // Allow provenance inspection to include inst_b in the batch, then reject inside ClearPropertyOverride().
+    inst_b->SetAllowCanEditChecks(1);
+
+    auto* unrelated = Object::New<Node3D>();
+    unrelated->SetName("UnrelatedNode");
+    edited_root->AddChild(unrelated);
+
+    Variant ia_var(inst_a);
+    Variant ib_var(inst_b);
+    VariantCache ia_cache(ia_var);
+    VariantCache ib_cache(ib_var);
+    PropertyDataModel multi_revert_model(
+            std::vector<VariantCache*>{&ia_cache, &ib_cache},
+            inst_a->GetType().get_property("outer_angle"),
+            nullptr);
+
+    ASSERT_TRUE(context->BeginSceneTransaction("OuterEditTx"));
+    ASSERT_TRUE(context->ExecuteSceneCommand(std::make_unique<SetNodePropertyCommand>(
+            unrelated->GetInstanceId(), "position", Variant(Vector3(7.0, 0.0, 0.0)))));
+    EXPECT_FALSE(multi_revert_model.RevertToSource());
+    EXPECT_TRUE(inst_a->HasPropertyOverride(NodePath("."), "outer_angle"))
+            << "Failed batch RevertToSource inside outer transaction must roll back first instance override.";
+    EXPECT_NEAR(inst_a->GetOuterAngle(), 20.0, 1.0e-5);
+    EXPECT_TRUE(inst_b->HasPropertyOverride(NodePath("."), "outer_angle"));
+    EXPECT_NEAR(inst_b->GetOuterAngle(), 20.0, 1.0e-5);
+    ASSERT_TRUE(context->IsInSceneTransaction());
+    ASSERT_TRUE(context->CommitSceneTransaction());
+    EXPECT_TRUE(unrelated->GetPosition().isApprox(Vector3(7.0, 0.0, 0.0), 1.0e-5));
+    EXPECT_TRUE(inst_a->HasPropertyOverride(NodePath("."), "outer_angle"));
+    EXPECT_NEAR(inst_a->GetOuterAngle(), 20.0, 1.0e-5);
+
+    // 3. Valid resource clamping onto the current value must succeed (not be misclassified as silent reject),
+    //    while genuinely invalid values must still be rejected.
+    auto pbr = MakeRef<PBRMaterial3D>();
+    pbr->SetMetallic(static_cast<RealType>(1.0));
+    Variant effective;
+    EXPECT_TRUE(Node::ApplyValidatedPropertyValue(
+            pbr.Get(), "metallic", Variant(static_cast<RealType>(1.5)), &effective));
+    EXPECT_NEAR(effective.convert<RealType>(), 1.0, 1.0e-5);
+    EXPECT_NEAR(pbr->GetMetallic(), 1.0, 1.0e-5);
+
+    pbr->SetMetallic(static_cast<RealType>(0.0));
+    Variant pbr_var(pbr.Get());
+    VariantCache pbr_cache(pbr_var);
+    PropertyDataModel pbr_metallic_model(pbr_cache, pbr->GetType().get_property("metallic"));
+    EXPECT_TRUE(pbr_metallic_model.SetValue(Variant(static_cast<RealType>(-0.5)), false));
+    EXPECT_NEAR(pbr->GetMetallic(), 0.0, 1.0e-5);
+
+    auto box_mesh = MakeRef<BoxMesh>();
+    box_mesh->SetSize(Vector3(0.0, 1.0, 1.0));
+    EXPECT_TRUE(Node::ApplyValidatedPropertyValue(
+            box_mesh.Get(), "size", Variant(Vector3(-2.0, 1.0, 1.0)), &effective));
+    EXPECT_TRUE(box_mesh->GetSize().isApprox(Vector3(0.0, 1.0, 1.0), 1.0e-5));
+
+    auto cyl_mesh = MakeRef<CylinderMesh>();
+    cyl_mesh->SetRadialSegments(3);
+    EXPECT_TRUE(Node::ApplyValidatedPropertyValue(cyl_mesh.Get(), "radial_segments", Variant(1), &effective));
+    EXPECT_EQ(cyl_mesh->GetRadialSegments(), 3);
+    EXPECT_FALSE(Node::ApplyValidatedPropertyValue(
+            cyl_mesh.Get(), "radius", Variant(static_cast<RealType>(-1.0)), &effective));
+
+    auto phys_mat = MakeRef<PhysicsMaterial3D>();
+    EXPECT_FALSE(Node::ApplyValidatedPropertyValue(
+            phys_mat.Get(), "contact_impedance",
+            Variant(std::vector<RealType>{0.9, 0.95, 0.001}), &effective));
+    EXPECT_TRUE(Node::ApplyValidatedPropertyValue(
+            phys_mat.Get(), "contact_impedance",
+            Variant(std::vector<RealType>{0.85, 0.95, 0.001, 0.5, 2.0}), &effective));
+
+    auto box_shape = MakeRef<BoxShape3D>();
+    EXPECT_FALSE(Node::ApplyValidatedPropertyValue(
+            box_shape.Get(), "size", Variant(Vector3(-1.0, 1.0, 1.0)), &effective));
+    auto sphere_shape = MakeRef<SphereShape3D>();
+    EXPECT_FALSE(Node::ApplyValidatedPropertyValue(
+            sphere_shape.Get(), "radius", Variant(-0.25f), &effective));
+
+    // 4. Large 1,000,000-element sequence container paged rendering must snapshot once per frame
+    //    instead of copying the entire array on every visible row.
+    auto* bulk_node = Object::New<P14BContainerTestNode>();
+    bulk_node->SetName("BulkNode");
+    std::vector<std::uint32_t> million_indices(1'000'000u);
+    for (std::uint32_t k = 0; k < 1'000'000u; ++k) {
+        million_indices[k] = k;
+    }
+    bulk_node->SetBulkIndices(million_indices);
+    edited_root->AddChild(bulk_node);
+
+    Variant bulk_var(bulk_node);
+    VariantCache bulk_cache(bulk_var);
+    auto* bulk_editor = Object::New<EditorPropertySequenceContainer>(
+            TypeCategory::Array,
+            std::make_unique<PropertyDataModel>(
+                    bulk_cache,
+                    bulk_node->GetType().get_property("bulk_indices")));
+
+    ImVec2 bulk_origin{0.0f, 0.0f};
+    auto render_bulk_frame = [&]() {
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(480.0f, 820.0f), ImGuiCond_Always);
+        ImGui::Begin("P14LargeArrayPaging");
+        bulk_origin = ImGui::GetCursorScreenPos();
+        frame_h = ImGui::GetFrameHeight();
+        bulk_editor->OnImGuiContent();
+        ImGui::End();
+        ImGui::EndFrame();
+    };
+
+    render_bulk_frame();
+    // Open header so all 32 paginated rows render.
+    io.AddMousePosEvent(bulk_origin.x + 12.0f, bulk_origin.y + frame_h * 0.5f);
+    render_bulk_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_bulk_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_bulk_frame();
+
+    bulk_node->ResetBulkIndicesGetterCalls();
+    render_bulk_frame();
+    EXPECT_EQ(bulk_node->GetBulkIndicesGetterCalls(), 1)
+            << "Rendering a 32-row page of a 1,000,000-element array must snapshot the container once per frame.";
+
+    Object::Delete(bulk_editor);
+    Object::Delete(seq_editor);
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+    EditorInspector::RemoveInspectorPlugin(default_plugin);
+}
+
+TEST(TestEditorInteractions,
+     p14_review_r3_readonly_primary_drag_accumulation_and_large_map_paging) {
+    using namespace gobot;
+
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    ProjectSettings settings;
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    Node* edited_root = editor->GetEditedSceneRoot();
+    auto* context = editor->GetEngineContext();
+    ASSERT_NE(context, nullptr);
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(900.0f, 900.0f);
+    while (io.Fonts->Fonts.Size < 2) {
+        io.Fonts->AddFontDefault();
+    }
+    unsigned char* font_pixels = nullptr;
+    int font_w = 0;
+    int font_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_w, &font_h);
+
+    // 1. Sequence container multi-select with READ-ONLY primary (X=1) and WRITABLE secondary (X=4):
+    //    dragging +20 px on two consecutive frames must accumulate on the writable target without stalling.
+    auto* seq_primary = Object::New<P14BContainerTestNode>();
+    seq_primary->SetName("SeqLockedPrimary");
+    seq_primary->SetVecItems({Vector3(1.0, 2.0, 3.0)});
+    seq_primary->SetLockEdits(true);
+    edited_root->AddChild(seq_primary);
+
+    auto* seq_secondary = Object::New<P14BContainerTestNode>();
+    seq_secondary->SetName("SeqWritableSecondary");
+    seq_secondary->SetVecItems({Vector3(4.0, 5.0, 6.0)});
+    edited_root->AddChild(seq_secondary);
+
+    Variant seq_var_a(seq_primary);
+    Variant seq_var_b(seq_secondary);
+    VariantCache seq_cache_a(seq_var_a);
+    VariantCache seq_cache_b(seq_var_b);
+    auto seq_prop = std::make_unique<PropertyDataModel>(
+            std::vector<VariantCache*>{&seq_cache_a, &seq_cache_b},
+            seq_primary->GetType().get_property("vec_items"),
+            nullptr);
+    auto* seq_editor = Object::New<EditorPropertySequenceContainer>(
+            TypeCategory::Array, std::move(seq_prop));
+
+    ImVec2 seq_origin{0.0f, 0.0f};
+    float frame_h = 0.0f;
+    auto render_seq = [&]() {
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(480.0f, 400.0f), ImGuiCond_Always);
+        ImGui::Begin("P14R3ReadOnlyPrimarySeq");
+        seq_origin = ImGui::GetCursorScreenPos();
+        frame_h = ImGui::GetFrameHeight();
+        seq_editor->OnImGuiContent();
+        ImGui::End();
+        ImGui::EndFrame();
+    };
+
+    render_seq();
+    render_seq();
+    io.AddMousePosEvent(seq_origin.x + 12.0f, seq_origin.y + frame_h * 0.5f);
+    render_seq();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_seq();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_seq();
+
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float seq_row0_y = seq_origin.y + frame_h + st.ItemSpacing.y + frame_h * 0.5f;
+    const float seq_label_w = ImGui::CalcTextSize("[0] *").x;
+    const float seq_x_start = seq_origin.x + st.IndentSpacing + seq_label_w + st.ItemSpacing.x + 16.0f;
+
+    io.AddMousePosEvent(seq_x_start, seq_row0_y);
+    render_seq();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_seq();
+    io.AddMousePosEvent(seq_x_start + 20.0f, seq_row0_y);
+    render_seq();
+    const double seq_x_frame1 = seq_secondary->GetVecItems()[0].x();
+
+    io.AddMousePosEvent(seq_x_start + 40.0f, seq_row0_y);
+    render_seq();
+    const double seq_x_frame2 = seq_secondary->GetVecItems()[0].x();
+
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_seq();
+
+    EXPECT_TRUE(seq_primary->GetVecItems()[0].isApprox(Vector3(1.0, 2.0, 3.0), 1.0e-5))
+            << "Locked primary container target must not be mutated.";
+    EXPECT_GT(seq_x_frame1, 4.5);
+    EXPECT_GT(seq_x_frame2, seq_x_frame1 + 0.5)
+            << "Second drag frame must accumulate instead of resetting to locked primary value.";
+    EXPECT_NEAR(seq_secondary->GetVecItems()[0].y(), 5.0, 1.0e-5);
+    EXPECT_NEAR(seq_secondary->GetVecItems()[0].z(), 6.0, 1.0e-5);
+
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_TRUE(seq_secondary->GetVecItems()[0].isApprox(Vector3(4.0, 5.0, 6.0), 1.0e-5));
+    EXPECT_FALSE(context->CanUndoSceneCommand());
+
+    // 2. Associative container multi-select with READ-ONLY primary and WRITABLE secondary:
+    //    dragging map entry X across two frames must also accumulate cleanly.
+    auto* map_primary = Object::New<P14BContainerTestNode>();
+    map_primary->SetName("MapLockedPrimary");
+    map_primary->SetNamedOffsets({{"p0", Vector3(1.0, 2.0, 3.0)}});
+    map_primary->SetLockEdits(true);
+    edited_root->AddChild(map_primary);
+
+    auto* map_secondary = Object::New<P14BContainerTestNode>();
+    map_secondary->SetName("MapWritableSecondary");
+    map_secondary->SetNamedOffsets({{"p0", Vector3(4.0, 5.0, 6.0)}});
+    edited_root->AddChild(map_secondary);
+
+    Variant map_var_a(map_primary);
+    Variant map_var_b(map_secondary);
+    VariantCache map_cache_a(map_var_a);
+    VariantCache map_cache_b(map_var_b);
+    auto map_prop = std::make_unique<PropertyDataModel>(
+            std::vector<VariantCache*>{&map_cache_a, &map_cache_b},
+            map_primary->GetType().get_property("named_offsets"),
+            nullptr);
+    auto* map_editor = Object::New<EditorPropertyAssociativeContainer>(
+            TypeCategory::Dictionary, std::move(map_prop));
+
+    ImVec2 map_origin{0.0f, 0.0f};
+    float map_avail_w = 0.0f;
+    auto render_map = [&]() {
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(480.0f, 400.0f), ImGuiCond_Always);
+        ImGui::Begin("P14R3ReadOnlyPrimaryMap");
+        map_origin = ImGui::GetCursorScreenPos();
+        map_avail_w = ImGui::GetContentRegionAvail().x;
+        frame_h = ImGui::GetFrameHeight();
+        map_editor->OnImGuiContent();
+        ImGui::End();
+        ImGui::EndFrame();
+    };
+
+    render_map();
+    render_map();
+    io.AddMousePosEvent(map_origin.x + 12.0f, map_origin.y + frame_h * 0.5f);
+    render_map();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_map();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_map();
+
+    // Row 0 sits below header + "New key..." Add row.
+    const float map_row0_y = map_origin.y + (frame_h + st.ItemSpacing.y) * 2.0f + frame_h * 0.5f;
+    const float inner_avail = std::max(
+            40.0f,
+            (map_avail_w - st.IndentSpacing) - (frame_h + st.ItemInnerSpacing.x));
+    const float key_w = std::max(40.0f, inner_avail * 0.38f);
+    const float map_x_start = map_origin.x + st.IndentSpacing + key_w + st.ItemInnerSpacing.x + 16.0f;
+
+    io.AddMousePosEvent(map_x_start, map_row0_y);
+    render_map();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_map();
+    io.AddMousePosEvent(map_x_start + 20.0f, map_row0_y);
+    render_map();
+    const double map_x_frame1 = map_secondary->GetNamedOffsets().at("p0").x();
+
+    io.AddMousePosEvent(map_x_start + 40.0f, map_row0_y);
+    render_map();
+    const double map_x_frame2 = map_secondary->GetNamedOffsets().at("p0").x();
+
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_map();
+
+    EXPECT_TRUE(map_primary->GetNamedOffsets().at("p0").isApprox(Vector3(1.0, 2.0, 3.0), 1.0e-5));
+    EXPECT_GT(map_x_frame1, 4.5);
+    EXPECT_GT(map_x_frame2, map_x_frame1 + 0.5);
+    EXPECT_NEAR(map_secondary->GetNamedOffsets().at("p0").y(), 5.0, 1.0e-5);
+    EXPECT_NEAR(map_secondary->GetNamedOffsets().at("p0").z(), 6.0, 1.0e-5);
+
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_TRUE(map_secondary->GetNamedOffsets().at("p0").isApprox(Vector3(4.0, 5.0, 6.0), 1.0e-5));
+    EXPECT_FALSE(context->CanUndoSceneCommand());
+
+    // 3. Regular Vector3 multi-select with READ-ONLY primary and WRITABLE secondary starting at equal value:
+    //    dragging X across two frames must stay active (not flip to mixed input mid-drag) and accumulate.
+    auto* vec_primary = Object::New<P14BContainerTestNode>();
+    vec_primary->SetName("VecLockedPrimary");
+    vec_primary->SetPosition(Vector3(1.0, 2.0, 3.0));
+    vec_primary->SetLockEdits(true);
+    edited_root->AddChild(vec_primary);
+
+    auto* vec_secondary = Object::New<P14BContainerTestNode>();
+    vec_secondary->SetName("VecWritableSecondary");
+    vec_secondary->SetPosition(Vector3(1.0, 2.0, 3.0));
+    edited_root->AddChild(vec_secondary);
+
+    Variant vec_var_a(vec_primary);
+    Variant vec_var_b(vec_secondary);
+    VariantCache vec_cache_a(vec_var_a);
+    VariantCache vec_cache_b(vec_var_b);
+    auto vec_prop = std::make_unique<PropertyDataModel>(
+            std::vector<VariantCache*>{&vec_cache_a, &vec_cache_b},
+            vec_primary->GetType().get_property("position"),
+            nullptr);
+    const TypeCategory pos_category = GetTypeCategory(vec_primary->GetType().get_property("position").get_type());
+    auto* vec_editor = Object::New<EditorPropertyVector3>(
+            pos_category, std::move(vec_prop));
+
+    ImVec2 vec_origin{0.0f, 0.0f};
+    auto render_vec = [&]() {
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(480.0f, 200.0f), ImGuiCond_Always);
+        ImGui::Begin("P14R3ReadOnlyPrimaryVec3");
+        vec_origin = ImGui::GetCursorScreenPos();
+        frame_h = ImGui::GetFrameHeight();
+        vec_editor->OnImGuiContent();
+        ImGui::End();
+        ImGui::EndFrame();
+    };
+
+    render_vec();
+    render_vec();
+    const float vec_y = vec_origin.y + frame_h * 0.5f;
+    const float vec_x_start = vec_origin.x + (frame_h + 3.0f) + 16.0f;
+
+    io.AddMousePosEvent(vec_x_start, vec_y);
+    render_vec();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_vec();
+    io.AddMousePosEvent(vec_x_start + 20.0f, vec_y);
+    render_vec();
+    const double vec_x_frame1 = vec_secondary->GetPosition().x();
+
+    io.AddMousePosEvent(vec_x_start + 40.0f, vec_y);
+    render_vec();
+    const double vec_x_frame2 = vec_secondary->GetPosition().x();
+
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_vec();
+
+    EXPECT_TRUE(vec_primary->GetPosition().isApprox(Vector3(1.0, 2.0, 3.0), 1.0e-5));
+    EXPECT_GT(vec_x_frame1, 1.5);
+    EXPECT_GT(vec_x_frame2, vec_x_frame1 + 0.5);
+    EXPECT_NEAR(vec_secondary->GetPosition().y(), 2.0, 1.0e-5);
+    EXPECT_NEAR(vec_secondary->GetPosition().z(), 3.0, 1.0e-5);
+
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_TRUE(vec_secondary->GetPosition().isApprox(Vector3(1.0, 2.0, 3.0), 1.0e-5));
+    EXPECT_FALSE(context->CanUndoSceneCommand());
+
+    // 4. Large associative container paging (100,000 entries):
+    //    verify exact sorted page slices for both std::map and std::unordered_map,
+    //    single getter snapshot per frame, and fast page queries.
+    auto* large_map_node = Object::New<P14BContainerTestNode>();
+    large_map_node->SetName("LargeMapNode");
+    constexpr std::size_t kLargeMapSize = 100'000u;
+    std::map<std::string, double> large_ordered;
+    std::unordered_map<std::string, int> large_unordered;
+    large_unordered.reserve(kLargeMapSize);
+    for (std::size_t i = 0; i < kLargeMapSize; ++i) {
+        const std::string key = fmt::format("k{:06d}", i);
+        large_ordered.emplace(key, static_cast<double>(i));
+        large_unordered.emplace(key, static_cast<int>(i));
+    }
+    large_map_node->SetNamedGains(large_ordered);
+    large_map_node->SetUnorderedCounts(large_unordered);
+    edited_root->AddChild(large_map_node);
+
+    Variant large_var(large_map_node);
+    VariantCache large_cache(large_var);
+    PropertyDataModel ordered_prop(large_cache, large_map_node->GetType().get_property("named_gains"));
+    AssociativeContainerDataModel ordered_model(&ordered_prop);
+    {
+        AssociativeContainerDataModel::ScopedReadSnapshot snap(&ordered_model);
+        std::size_t total = 0;
+        const auto p0 = ordered_model.GetSortedEntriesPage(0, 32, &total);
+        EXPECT_EQ(total, kLargeMapSize);
+        ASSERT_EQ(p0.size(), 32u);
+        EXPECT_EQ(p0.front().key.to_string(), "k000000");
+        EXPECT_DOUBLE_EQ(p0.front().value.to_double(), 0.0);
+        EXPECT_EQ(p0.back().key.to_string(), "k000031");
+        EXPECT_DOUBLE_EQ(p0.back().value.to_double(), 31.0);
+
+        const auto p_last = ordered_model.GetSortedEntriesPage(kLargeMapSize - 32u, 32, &total);
+        ASSERT_EQ(p_last.size(), 32u);
+        EXPECT_EQ(p_last.front().key.to_string(), "k099968");
+        EXPECT_EQ(p_last.back().key.to_string(), "k099999");
+    }
+
+    PropertyDataModel unordered_prop(large_cache, large_map_node->GetType().get_property("unordered_counts"));
+    AssociativeContainerDataModel unordered_model(&unordered_prop);
+    {
+        AssociativeContainerDataModel::ScopedReadSnapshot snap(&unordered_model);
+        std::size_t total = 0;
+        const auto p0 = unordered_model.GetSortedEntriesPage(0, 32, &total);
+        EXPECT_EQ(total, kLargeMapSize);
+        ASSERT_EQ(p0.size(), 32u);
+        EXPECT_EQ(p0.front().key.to_string(), "k000000");
+        EXPECT_EQ(p0.front().value.to_int32(), 0);
+        EXPECT_EQ(p0.back().key.to_string(), "k000031");
+        EXPECT_EQ(p0.back().value.to_int32(), 31);
+
+        const auto p_mid = unordered_model.GetSortedEntriesPage(50'000u, 32, &total);
+        ASSERT_EQ(p_mid.size(), 32u);
+        EXPECT_EQ(p_mid.front().key.to_string(), "k050000");
+        EXPECT_EQ(p_mid.front().value.to_int32(), 50000);
+        EXPECT_EQ(p_mid.back().key.to_string(), "k050031");
+        EXPECT_EQ(p_mid.back().value.to_int32(), 50031);
+    }
+
+    // Verify rendering an open page of the 100k map snapshots once per frame.
+    auto* large_map_editor = Object::New<EditorPropertyAssociativeContainer>(
+            TypeCategory::Dictionary,
+            std::make_unique<PropertyDataModel>(
+                    large_cache,
+                    large_map_node->GetType().get_property("named_gains")));
+    ImVec2 large_origin{0.0f, 0.0f};
+    auto render_large_map = [&]() {
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(480.0f, 820.0f), ImGuiCond_Always);
+        ImGui::Begin("P14R3LargeMapPaging");
+        large_origin = ImGui::GetCursorScreenPos();
+        frame_h = ImGui::GetFrameHeight();
+        large_map_editor->OnImGuiContent();
+        ImGui::End();
+        ImGui::EndFrame();
+    };
+    render_large_map();
+    io.AddMousePosEvent(large_origin.x + 12.0f, large_origin.y + frame_h * 0.5f);
+    render_large_map();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_large_map();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_large_map();
+
+    large_map_node->ResetNamedGainsGetterCalls();
+    render_large_map();
+    EXPECT_EQ(large_map_node->GetNamedGainsGetterCalls(), 1);
+
+    // FormatVariantPreview on a 100k map must return exact first 3 entries.
+    const std::string ordered_preview = PropertyDataModel::FormatVariantPreview(Variant(large_ordered), 128);
+    EXPECT_NE(ordered_preview.find("\"k000000\""), std::string::npos);
+    EXPECT_NE(ordered_preview.find("\"k000002\""), std::string::npos);
+    EXPECT_NE(ordered_preview.find("100000 entries"), std::string::npos);
+
+    Object::Delete(large_map_editor);
+    Object::Delete(vec_editor);
+    Object::Delete(map_editor);
+    Object::Delete(seq_editor);
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+    EditorInspector::RemoveInspectorPlugin(default_plugin);
+}
+
+TEST(TestEditorInteractions, p14_review_r4_assoc_exact_key_order_nan_heap_and_long_key_drag_undo) {
+    using namespace gobot;
+    // 1. Exact 64-bit unsigned integer key ordering across bounded-heap and nth_element pages.
+    {
+        constexpr std::uint64_t kBase = std::uint64_t{1} << 63;
+        std::unordered_map<std::uint64_t, int> values;
+        for (int index = 0; index < 128; ++index) {
+            values.emplace(kBase + static_cast<std::uint64_t>(index), index);
+        }
+        Variant input(values);
+        VariantCache cache(input);
+        AssociativeContainerDataModel model(cache);
+
+        std::set<std::uint64_t> seen;
+        for (std::size_t offset = 0; offset < values.size(); offset += 32) {
+            std::size_t total = 0;
+            const auto entries = model.GetSortedEntriesPage(offset, 32, &total);
+            EXPECT_EQ(total, values.size());
+            ASSERT_EQ(entries.size(), 32u);
+            for (std::size_t row = 0; row < entries.size(); ++row) {
+                const std::uint64_t key = entries[row].key.to_uint64();
+                EXPECT_EQ(key, kBase + offset + row);
+                EXPECT_EQ(entries[row].value.to_int32(), static_cast<int>(offset + row));
+                seen.insert(key);
+            }
+        }
+        EXPECT_EQ(seen.size(), values.size());
+
+        const std::string preview = PropertyDataModel::FormatVariantPreview(input, 128);
+        EXPECT_NE(preview.find("9223372036854...: 0"), std::string::npos) << preview;
+        EXPECT_NE(preview.find(": 1"), std::string::npos) << preview;
+        EXPECT_NE(preview.find(": 2"), std::string::npos) << preview;
+    }
+
+    // 2. Exact 64-bit signed integer key ordering (high positive and low negative values).
+    {
+        constexpr std::int64_t kHighBase = std::int64_t{1} << 62;
+        constexpr std::int64_t kLowBase = std::numeric_limits<std::int64_t>::min() + 1000;
+        std::unordered_map<std::int64_t, int> values;
+        std::vector<std::int64_t> expected_keys;
+        for (int i = 0; i < 64; ++i) {
+            const std::int64_t lo = kLowBase + i;
+            const std::int64_t hi = kHighBase + i;
+            values.emplace(lo, i);
+            values.emplace(hi, 64 + i);
+            expected_keys.push_back(lo);
+            expected_keys.push_back(hi);
+        }
+        std::sort(expected_keys.begin(), expected_keys.end());
+        Variant input(values);
+        VariantCache cache(input);
+        AssociativeContainerDataModel model(cache);
+
+        std::size_t idx = 0;
+        for (std::size_t offset = 0; offset < values.size(); offset += 32) {
+            const auto entries = model.GetSortedEntriesPage(offset, 32);
+            ASSERT_EQ(entries.size(), 32u);
+            for (const auto& entry : entries) {
+                EXPECT_EQ(entry.key.to_int64(), expected_keys[idx++]);
+            }
+        }
+        EXPECT_EQ(idx, expected_keys.size());
+    }
+
+    // 3. NaN keys must sort after all finite keys in both bounded-heap and nth_element paths,
+    //    and every entry (including duplicate NaN keys) must partition cleanly across pages.
+    {
+        std::unordered_map<double, int> values;
+        values.reserve(200);
+        const double nan_key = std::numeric_limits<double>::quiet_NaN();
+        const auto nan_bucket = values.bucket(nan_key);
+        double min_finite = -1.0;
+        for (int index = 0; values.size() < 160u; ++index) {
+            if (values.bucket(static_cast<double>(index)) == nan_bucket) {
+                continue;
+            }
+            if (values.empty()) {
+                min_finite = static_cast<double>(index);
+            }
+            values.emplace(static_cast<double>(index), index);
+        }
+        for (int index = 0; index < 40; ++index) {
+            values.emplace(nan_key, 10000 + index);
+        }
+        ASSERT_EQ(values.size(), 200u);
+        ASSERT_TRUE(std::isnan(values.begin()->first));
+
+        Variant input(values);
+        VariantCache cache(input);
+        AssociativeContainerDataModel model(cache);
+
+        std::set<int> seen_payloads;
+        std::size_t finite_seen = 0;
+        std::size_t nan_seen = 0;
+        double prev_finite = -std::numeric_limits<double>::infinity();
+        for (std::size_t offset = 0; offset < values.size(); offset += 32) {
+            const auto entries = model.GetSortedEntriesPage(offset, 32);
+            ASSERT_EQ(entries.size(), std::min<std::size_t>(32u, values.size() - offset));
+            if (offset == 0) {
+                EXPECT_DOUBLE_EQ(entries.front().key.to_double(), min_finite);
+            }
+            for (const auto& entry : entries) {
+                const double k = entry.key.to_double();
+                if (std::isnan(k)) {
+                    EXPECT_EQ(finite_seen, 160u) << "All finite keys must precede NaN keys";
+                    ++nan_seen;
+                } else {
+                    EXPECT_EQ(nan_seen, 0u);
+                    EXPECT_GT(k, prev_finite);
+                    prev_finite = k;
+                    ++finite_seen;
+                }
+                seen_payloads.insert(entry.value.to_int32());
+            }
+        }
+        EXPECT_EQ(finite_seen, 160u);
+        EXPECT_EQ(nan_seen, 40u);
+        EXPECT_EQ(seen_payloads.size(), values.size());
+
+        const std::string preview = PropertyDataModel::FormatVariantPreview(input, 128);
+        EXPECT_EQ(preview.find("nan"), std::string::npos);
+        EXPECT_EQ(preview.find("NaN"), std::string::npos);
+    }
+
+    // 4. Map drag gesture identity uses exact entry keys, not truncated sort_key previews:
+    //    two long keys sharing the same 128-char preview must keep a multi-frame drag as 1 Undo step.
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    ProjectSettings settings;
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    EngineContext* context = editor->GetEngineContext();
+    ASSERT_NE(context, nullptr);
+    Node* edited_root = editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(900.0f, 900.0f);
+    while (io.Fonts->Fonts.Size < 2) {
+        io.Fonts->AddFontDefault();
+    }
+    unsigned char* font_pixels = nullptr;
+    int font_w = 0;
+    int font_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_w, &font_h);
+
+    const std::string prefix(150, 'a');
+    const std::string key_a = prefix + 'a';
+    const std::string key_b = prefix + 'b';
+    auto* node = Object::New<P14BContainerTestNode>();
+    node->SetName("LongKeyMapNode");
+    edited_root->AddChild(node);
+    node->SetNamedOffsets({{key_a, Vector3(1.0, 2.0, 3.0)}, {key_b, Vector3(4.0, 5.0, 6.0)}});
+
+    Variant node_var(node);
+    VariantCache node_cache(node_var);
+    auto prop = std::make_unique<PropertyDataModel>(node_cache, node->GetType().get_property("named_offsets"));
+    AssociativeContainerDataModel model(prop.get());
+    const auto initial_entries = model.GetSortedEntriesPage(0, 2);
+    ASSERT_EQ(initial_entries.size(), 2u);
+    ASSERT_EQ(initial_entries[0].sort_key, initial_entries[1].sort_key);
+
+    auto* widget = Object::New<EditorPropertyAssociativeContainer>(TypeCategory::Dictionary, std::move(prop));
+    ImVec2 first_component{0.0f, 0.0f};
+    auto draw = [&]() {
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(520.0f, 400.0f), ImGuiCond_Always);
+        ImGui::Begin("P14R4LongKeyMapDrag");
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const float row_h = ImGui::GetFrameHeight();
+        const float button_w = model.CanRemoveEntry() ? (row_h + style.ItemInnerSpacing.x) : 0.0f;
+        const float avail_w = ImGui::GetContentRegionAvail().x - style.IndentSpacing - button_w;
+        const float key_w = std::max(40.0f, avail_w * 0.38f);
+        const float row_index = model.CanAddEntry() ? 2.0f : 1.0f;
+        first_component = ImVec2(origin.x + style.IndentSpacing + key_w + style.ItemInnerSpacing.x + 16.0f,
+                                 origin.y + row_index * (row_h + style.ItemSpacing.y) + row_h * 0.5f);
+        ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+        widget->OnImGuiContent();
+        ImGui::End();
+        ImGui::EndFrame();
+    };
+
+    draw();
+    io.AddMousePosEvent(first_component.x, first_component.y);
+    draw();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    draw();
+    io.AddMousePosEvent(first_component.x + 20.0f, first_component.y);
+    draw();
+    const double first_x = node->GetNamedOffsets().at(key_a).x();
+    io.AddMousePosEvent(first_component.x + 40.0f, first_component.y);
+    draw();
+    const double second_x = node->GetNamedOffsets().at(key_a).x();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    draw();
+
+    EXPECT_GT(first_x, 1.0);
+    EXPECT_GT(second_x, first_x);
+    EXPECT_DOUBLE_EQ(node->GetNamedOffsets().at(key_b).x(), 4.0);
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_DOUBLE_EQ(node->GetNamedOffsets().at(key_a).x(), 1.0);
+    EXPECT_FALSE(context->CanUndoSceneCommand());
+
+    Object::Delete(widget);
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+    EditorInspector::RemoveInspectorPlugin(default_plugin);
+}
+
+TEST(TestEditorInteractions, p14_review_r5_multimap_duplicate_key_mutations_blocked_and_unique_keys_work) {
+    using namespace gobot;
+
+    ProjectSettings settings;
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    auto* editor = Object::New<Editor>();
+    tree->GetRoot()->AddChild(editor);
+    EngineContext* context = editor->GetEngineContext();
+    ASSERT_NE(context, nullptr);
+
+    Node* edited_root = editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+
+    auto* node_a = Object::New<P14R5AssocEdgeTestNode>();
+    node_a->SetName("MultiA");
+    edited_root->AddChild(node_a);
+
+    const std::multimap<int, int> initial_multi{{1, 10}, {1, 20}, {2, 30}};
+    node_a->SetMultiValues(initial_multi);
+
+    {
+        Variant node_var(node_a);
+        VariantCache node_cache(node_var);
+        PropertyDataModel prop(node_cache, node_a->GetType().get_property("multi_values"));
+        AssociativeContainerDataModel model(&prop);
+
+        ASSERT_EQ(model.GetSortedEntries().size(), 3u);
+        EXPECT_TRUE(model.HasDuplicateKey(Variant(1)));
+        EXPECT_FALSE(model.CanSetEntryValue(Variant(1)));
+        EXPECT_FALSE(model.CanRenameKey(Variant(1)));
+        EXPECT_FALSE(model.CanRemoveKey(Variant(1)));
+        Variant ambig_val;
+        EXPECT_FALSE(model.TryGetValue(Variant(1), &ambig_val));
+
+        EXPECT_FALSE(model.SetEntryValue(Variant(1), Variant(42)));
+        EXPECT_EQ(node_a->GetMultiValues(), initial_multi);
+        EXPECT_FALSE(model.RenameKey(Variant(1), Variant(3)));
+        EXPECT_EQ(node_a->GetMultiValues(), initial_multi);
+        EXPECT_FALSE(model.RemoveKey(Variant(1)));
+        EXPECT_EQ(node_a->GetMultiValues(), initial_multi);
+        EXPECT_FALSE(context->CanUndoSceneCommand());
+
+        // Unique key 2 in the same multimap remains safely editable, preserving sibling duplicates.
+        EXPECT_FALSE(model.HasDuplicateKey(Variant(2)));
+        EXPECT_TRUE(model.CanSetEntryValue(Variant(2)));
+        EXPECT_TRUE(model.CanRenameKey(Variant(2)));
+        EXPECT_TRUE(model.CanRemoveKey(Variant(2)));
+        Variant unique_val;
+        ASSERT_TRUE(model.TryGetValue(Variant(2), &unique_val));
+        EXPECT_EQ(unique_val.to_int32(), 30);
+
+        ASSERT_TRUE(model.SetEntryValue(Variant(2), Variant(99)));
+        EXPECT_EQ(node_a->GetMultiValues(), (std::multimap<int, int>{{1, 10}, {1, 20}, {2, 99}}));
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_EQ(node_a->GetMultiValues(), initial_multi);
+        ASSERT_TRUE(context->RedoSceneCommand());
+        EXPECT_EQ(node_a->GetMultiValues(), (std::multimap<int, int>{{1, 10}, {1, 20}, {2, 99}}));
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_EQ(node_a->GetMultiValues(), initial_multi);
+
+        EXPECT_FALSE(model.RenameKey(Variant(2), Variant(1)));
+        EXPECT_EQ(node_a->GetMultiValues(), initial_multi);
+        ASSERT_TRUE(model.RenameKey(Variant(2), Variant(3)));
+        EXPECT_EQ(node_a->GetMultiValues(), (std::multimap<int, int>{{1, 10}, {1, 20}, {3, 30}}));
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_EQ(node_a->GetMultiValues(), initial_multi);
+
+        ASSERT_TRUE(model.RemoveKey(Variant(2)));
+        EXPECT_EQ(node_a->GetMultiValues(), (std::multimap<int, int>{{1, 10}, {1, 20}}));
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_EQ(node_a->GetMultiValues(), initial_multi);
+
+        ASSERT_TRUE(model.InsertEntry(Variant(4), Variant(40)));
+        EXPECT_EQ(node_a->GetMultiValues(), (std::multimap<int, int>{{1, 10}, {1, 20}, {2, 30}, {4, 40}}));
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_EQ(node_a->GetMultiValues(), initial_multi);
+    }
+
+    // Also verify unordered_multimap and multiset duplicate-key protection.
+    {
+        const std::unordered_multimap<int, int> initial_umulti{{1, 10}, {1, 20}, {2, 30}};
+        node_a->SetUnorderedMultiValues(initial_umulti);
+        Variant node_var(node_a);
+        VariantCache node_cache(node_var);
+        PropertyDataModel prop(node_cache, node_a->GetType().get_property("unordered_multi_values"));
+        AssociativeContainerDataModel model(&prop);
+
+        EXPECT_TRUE(model.HasDuplicateKey(Variant(1)));
+        EXPECT_FALSE(model.SetEntryValue(Variant(1), Variant(42)));
+        EXPECT_FALSE(model.RenameKey(Variant(1), Variant(3)));
+        EXPECT_FALSE(model.RemoveKey(Variant(1)));
+        EXPECT_EQ(node_a->GetUnorderedMultiValues().size(), 3u);
+        ASSERT_TRUE(model.SetEntryValue(Variant(2), Variant(77)));
+        EXPECT_EQ(node_a->GetUnorderedMultiValues().count(1), 2u);
+        EXPECT_EQ(node_a->GetUnorderedMultiValues().find(2)->second, 77);
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_EQ(node_a->GetUnorderedMultiValues().find(2)->second, 30);
+    }
+    {
+        const std::multiset<int> initial_tags{1, 1, 2};
+        node_a->SetMultiTags(initial_tags);
+        Variant node_var(node_a);
+        VariantCache node_cache(node_var);
+        PropertyDataModel prop(node_cache, node_a->GetType().get_property("multi_tags"));
+        AssociativeContainerDataModel model(&prop);
+
+        EXPECT_TRUE(model.HasDuplicateKey(Variant(1)));
+        EXPECT_FALSE(model.CanRenameKey(Variant(1)));
+        EXPECT_FALSE(model.CanRemoveKey(Variant(1)));
+        EXPECT_FALSE(model.RenameKey(Variant(1), Variant(3)));
+        EXPECT_FALSE(model.RemoveKey(Variant(1)));
+        EXPECT_EQ(node_a->GetMultiTags(), initial_tags);
+        ASSERT_TRUE(model.RenameKey(Variant(2), Variant(3)));
+        EXPECT_EQ(node_a->GetMultiTags(), (std::multiset<int>{1, 1, 3}));
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_EQ(node_a->GetMultiTags(), initial_tags);
+    }
+
+    // Multi-target: if any writable target has duplicate key 1, key 1 is blocked for the batch.
+    {
+        auto* node_b = Object::New<P14R5AssocEdgeTestNode>();
+        node_b->SetName("MultiB");
+        edited_root->AddChild(node_b);
+        const std::multimap<int, int> a_only_unique{{1, 10}, {2, 30}};
+        const std::multimap<int, int> b_has_dup{{1, 10}, {1, 20}, {2, 40}};
+        node_a->SetMultiValues(a_only_unique);
+        node_b->SetMultiValues(b_has_dup);
+
+        Variant primary_var(node_a);
+        VariantCache primary_cache(primary_var);
+        Variant secondary_var(node_b);
+        VariantCache secondary_cache(secondary_var);
+        PropertyDataModel prop(std::vector<VariantCache*>{&primary_cache, &secondary_cache},
+                               node_a->GetType().get_property("multi_values"));
+        AssociativeContainerDataModel model(&prop);
+
+        EXPECT_TRUE(model.HasDuplicateKey(Variant(1)));
+        EXPECT_FALSE(model.CanSetEntryValue(Variant(1)));
+        EXPECT_FALSE(model.CanRenameKey(Variant(1)));
+        EXPECT_FALSE(model.CanRemoveKey(Variant(1)));
+        EXPECT_FALSE(model.SetEntryValue(Variant(1), Variant(55)));
+        EXPECT_FALSE(model.RenameKey(Variant(1), Variant(9)));
+        EXPECT_FALSE(model.RemoveKey(Variant(1)));
+        EXPECT_EQ(node_a->GetMultiValues(), a_only_unique);
+        EXPECT_EQ(node_b->GetMultiValues(), b_has_dup);
+
+        ASSERT_TRUE(model.SetEntryValue(Variant(2), Variant(88)));
+        EXPECT_EQ(node_a->GetMultiValues(), (std::multimap<int, int>{{1, 10}, {2, 88}}));
+        EXPECT_EQ(node_b->GetMultiValues(), (std::multimap<int, int>{{1, 10}, {1, 20}, {2, 88}}));
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_EQ(node_a->GetMultiValues(), a_only_unique);
+        EXPECT_EQ(node_b->GetMultiValues(), b_has_dup);
+    }
+
+    // Inspector UI: clicking the disabled remove button on a duplicate-key row does not delete siblings.
+    {
+        ImGuiIO& io = ImGui::GetIO();
+        io.DisplaySize = ImVec2(900.0f, 900.0f);
+        while (io.Fonts->Fonts.Size < 2) {
+            io.Fonts->AddFontDefault();
+        }
+        unsigned char* font_pixels = nullptr;
+        int font_w = 0;
+        int font_h = 0;
+        io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_w, &font_h);
+
+        node_a->SetMultiValues(initial_multi);
+        Variant node_var(node_a);
+        VariantCache node_cache(node_var);
+        auto prop = std::make_unique<PropertyDataModel>(
+                node_cache, node_a->GetType().get_property("multi_values"));
+        auto* widget = Object::New<EditorPropertyAssociativeContainer>(
+                TypeCategory::Dictionary, std::move(prop));
+
+        ImVec2 first_remove_btn{0.0f, 0.0f};
+        auto draw = [&]() {
+            io.DeltaTime = 1.0f / 60.0f;
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(520.0f, 400.0f), ImGuiCond_Always);
+            ImGui::Begin("P14R5MultiMapUI");
+            const ImVec2 origin = ImGui::GetCursorScreenPos();
+            const ImGuiStyle& style = ImGui::GetStyle();
+            const float row_h = ImGui::GetFrameHeight();
+            const float avail_x = ImGui::GetContentRegionAvail().x;
+            first_remove_btn = ImVec2(
+                    origin.x + avail_x - row_h * 0.5f,
+                    origin.y + 2.0f * (row_h + style.ItemSpacing.y) + row_h * 0.5f);
+            ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+            widget->OnImGuiContent();
+            ImGui::End();
+            ImGui::EndFrame();
+        };
+
+        draw();
+        io.AddMousePosEvent(first_remove_btn.x, first_remove_btn.y);
+        draw();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        draw();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        draw();
+        EXPECT_EQ(node_a->GetMultiValues(), initial_multi);
+
+        Object::Delete(widget);
+    }
+
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+    EditorInspector::RemoveInspectorPlugin(default_plugin);
+}
+
+TEST(TestEditorInteractions, p14_review_r5_inspector_signed_unsigned_integer_keys_and_bounds) {
+    using namespace gobot;
+
+    ProjectSettings settings;
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    auto* editor = Object::New<Editor>();
+    tree->GetRoot()->AddChild(editor);
+    EngineContext* context = editor->GetEngineContext();
+    ASSERT_NE(context, nullptr);
+
+    Node* edited_root = editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+
+    auto* node = Object::New<P14R5AssocEdgeTestNode>();
+    node->SetName("IntKeyNode");
+    edited_root->AddChild(node);
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(900.0f, 900.0f);
+    while (io.Fonts->Fonts.Size < 2) {
+        io.Fonts->AddFontDefault();
+    }
+    unsigned char* font_pixels = nullptr;
+    int font_w = 0;
+    int font_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_w, &font_h);
+
+    auto type_and_enter_at = [&](const std::function<void()>& draw_fn,
+                                 const ImVec2& target_pos,
+                                 const std::string& text) {
+        io.AddMousePosEvent(target_pos.x, target_pos.y);
+        draw_fn();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        draw_fn();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        draw_fn();
+        ASSERT_TRUE(io.WantTextInput);
+        io.AddInputCharactersUTF8(text.c_str());
+        draw_fn();
+        io.AddKeyEvent(ImGuiKey_Enter, true);
+        draw_fn();
+        io.AddKeyEvent(ImGuiKey_Enter, false);
+        draw_fn();
+    };
+
+    // 1. uint64_t map: accept full unsigned 64-bit range, reject overflow/negative/garbage, and inline rename.
+    {
+        Variant node_var(node);
+        VariantCache node_cache(node_var);
+        auto prop = std::make_unique<PropertyDataModel>(
+                node_cache, node->GetType().get_property("u64_keys"));
+        auto* widget = Object::New<EditorPropertyAssociativeContainer>(
+                TypeCategory::Dictionary, std::move(prop));
+
+        ImVec2 add_box{0.0f, 0.0f};
+        ImVec2 first_row_key_box{0.0f, 0.0f};
+        auto draw = [&]() {
+            io.DeltaTime = 1.0f / 60.0f;
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(520.0f, 400.0f), ImGuiCond_Always);
+            ImGui::Begin("P14R5U64Keys");
+            const ImVec2 origin = ImGui::GetCursorScreenPos();
+            const ImGuiStyle& style = ImGui::GetStyle();
+            const float row_h = ImGui::GetFrameHeight();
+            add_box = ImVec2(origin.x + style.IndentSpacing + 16.0f,
+                             origin.y + (row_h + style.ItemSpacing.y) + row_h * 0.5f);
+            first_row_key_box = ImVec2(origin.x + style.IndentSpacing + 16.0f,
+                                       origin.y + 2.0f * (row_h + style.ItemSpacing.y) + row_h * 0.5f);
+            ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+            widget->OnImGuiContent();
+            ImGui::End();
+            ImGui::EndFrame();
+        };
+
+        draw();
+        constexpr std::uint64_t kHighBit = std::uint64_t{1} << 63;
+        type_and_enter_at(draw, add_box, "9223372036854775808");
+        EXPECT_TRUE(node->GetU64Keys().contains(kHighBit));
+        EXPECT_FALSE(node->GetU64Keys().contains(std::uint64_t{9223372036854775807ULL}));
+
+        type_and_enter_at(draw, add_box, "18446744073709551615");
+        EXPECT_TRUE(node->GetU64Keys().contains(std::numeric_limits<std::uint64_t>::max()));
+        EXPECT_EQ(node->GetU64Keys().size(), 2u);
+
+        // Overflow, negative, and trailing garbage must all be rejected cleanly.
+        type_and_enter_at(draw, add_box, "18446744073709551616");
+        type_and_enter_at(draw, add_box, "-1");
+        type_and_enter_at(draw, add_box, "42abc");
+        EXPECT_EQ(node->GetU64Keys().size(), 2u);
+
+        // Inline rename of an existing uint64_t key: reject overflow/negative, accept valid high-bit key.
+        node->SetU64Keys({{5ULL, 77}});
+        draw();
+        type_and_enter_at(draw, first_row_key_box, "18446744073709551616");
+        EXPECT_EQ(node->GetU64Keys(), (std::map<std::uint64_t, int>{{5ULL, 77}}));
+        type_and_enter_at(draw, first_row_key_box, "-1");
+        EXPECT_EQ(node->GetU64Keys(), (std::map<std::uint64_t, int>{{5ULL, 77}}));
+        type_and_enter_at(draw, first_row_key_box, "9223372036854775809");
+        EXPECT_EQ(node->GetU64Keys(), (std::map<std::uint64_t, int>{{kHighBit + 1ULL, 77}}));
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_EQ(node->GetU64Keys(), (std::map<std::uint64_t, int>{{5ULL, 77}}));
+
+        Object::Delete(widget);
+    }
+
+    // 2. int64_t map: accept INT64_MIN, reject INT64_MAX + 1 and INT64_MIN - 1 without clamping.
+    {
+        Variant node_var(node);
+        VariantCache node_cache(node_var);
+        auto prop = std::make_unique<PropertyDataModel>(
+                node_cache, node->GetType().get_property("i64_keys"));
+        auto* widget = Object::New<EditorPropertyAssociativeContainer>(
+                TypeCategory::Dictionary, std::move(prop));
+
+        ImVec2 add_box{0.0f, 0.0f};
+        auto draw = [&]() {
+            io.DeltaTime = 1.0f / 60.0f;
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(520.0f, 400.0f), ImGuiCond_Always);
+            ImGui::Begin("P14R5I64Keys");
+            const ImVec2 origin = ImGui::GetCursorScreenPos();
+            const ImGuiStyle& style = ImGui::GetStyle();
+            const float row_h = ImGui::GetFrameHeight();
+            add_box = ImVec2(origin.x + style.IndentSpacing + 16.0f,
+                             origin.y + (row_h + style.ItemSpacing.y) + row_h * 0.5f);
+            ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+            widget->OnImGuiContent();
+            ImGui::End();
+            ImGui::EndFrame();
+        };
+
+        draw();
+        type_and_enter_at(draw, add_box, "9223372036854775808");
+        type_and_enter_at(draw, add_box, "-9223372036854775809");
+        EXPECT_TRUE(node->GetI64Keys().empty());
+        type_and_enter_at(draw, add_box, "-9223372036854775808");
+        EXPECT_EQ(node->GetI64Keys().size(), 1u);
+        EXPECT_TRUE(node->GetI64Keys().contains(std::numeric_limits<std::int64_t>::min()));
+
+        Object::Delete(widget);
+    }
+
+    // 3. Narrow uint8_t and int8_t maps: reject out-of-range values rather than clamping.
+    {
+        Variant node_var(node);
+        VariantCache node_cache(node_var);
+        auto u8_prop = std::make_unique<PropertyDataModel>(
+                node_cache, node->GetType().get_property("u8_keys"));
+        auto* u8_widget = Object::New<EditorPropertyAssociativeContainer>(
+                TypeCategory::Dictionary, std::move(u8_prop));
+
+        ImVec2 add_box{0.0f, 0.0f};
+        auto draw_u8 = [&]() {
+            io.DeltaTime = 1.0f / 60.0f;
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(520.0f, 400.0f), ImGuiCond_Always);
+            ImGui::Begin("P14R5U8Keys");
+            const ImVec2 origin = ImGui::GetCursorScreenPos();
+            const ImGuiStyle& style = ImGui::GetStyle();
+            const float row_h = ImGui::GetFrameHeight();
+            add_box = ImVec2(origin.x + style.IndentSpacing + 16.0f,
+                             origin.y + (row_h + style.ItemSpacing.y) + row_h * 0.5f);
+            ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+            u8_widget->OnImGuiContent();
+            ImGui::End();
+            ImGui::EndFrame();
+        };
+
+        draw_u8();
+        type_and_enter_at(draw_u8, add_box, "256");
+        type_and_enter_at(draw_u8, add_box, "-1");
+        EXPECT_TRUE(node->GetU8Keys().empty());
+        type_and_enter_at(draw_u8, add_box, "255");
+        EXPECT_EQ(node->GetU8Keys(), (std::map<std::uint8_t, int>{{255u, 0}}));
+        Object::Delete(u8_widget);
+
+        auto i8_prop = std::make_unique<PropertyDataModel>(
+                node_cache, node->GetType().get_property("i8_keys"));
+        auto* i8_widget = Object::New<EditorPropertyAssociativeContainer>(
+                TypeCategory::Dictionary, std::move(i8_prop));
+
+        auto draw_i8 = [&]() {
+            io.DeltaTime = 1.0f / 60.0f;
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(520.0f, 400.0f), ImGuiCond_Always);
+            ImGui::Begin("P14R5I8Keys");
+            const ImVec2 origin = ImGui::GetCursorScreenPos();
+            const ImGuiStyle& style = ImGui::GetStyle();
+            const float row_h = ImGui::GetFrameHeight();
+            add_box = ImVec2(origin.x + style.IndentSpacing + 16.0f,
+                             origin.y + (row_h + style.ItemSpacing.y) + row_h * 0.5f);
+            ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+            i8_widget->OnImGuiContent();
+            ImGui::End();
+            ImGui::EndFrame();
+        };
+
+        draw_i8();
+        type_and_enter_at(draw_i8, add_box, "128");
+        type_and_enter_at(draw_i8, add_box, "-129");
+        EXPECT_TRUE(node->GetI8Keys().empty());
+        type_and_enter_at(draw_i8, add_box, "-128");
+        EXPECT_EQ(node->GetI8Keys(), (std::map<std::int8_t, int>{{static_cast<std::int8_t>(-128), 0}}));
+        Object::Delete(i8_widget);
+    }
+
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+    EditorInspector::RemoveInspectorPlugin(default_plugin);
 }

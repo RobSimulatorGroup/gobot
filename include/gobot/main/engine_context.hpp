@@ -120,8 +120,9 @@ public:
     bool UndoSceneCommand();
     bool RedoSceneCommand();
     bool BeginSceneTransaction(const std::string& name);
-    bool CommitSceneTransaction();
+    bool CommitSceneTransaction(bool allow_merge = false, std::uint64_t merge_group_id = 0);
     bool CancelSceneTransaction();
+    bool IsInSceneTransaction() const;
     bool CanUndoSceneCommand() const;
     bool CanRedoSceneCommand() const;
     bool IsSceneDirty() const;

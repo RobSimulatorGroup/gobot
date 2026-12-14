@@ -29,6 +29,8 @@ public:
 
     void End() override;
 
+    [[nodiscard]] PropertyDataModel* GetPropertyDataModel() const { return property_data_model_; }
+
 
 protected:
     PropertyDataModel* property_data_model_{nullptr};

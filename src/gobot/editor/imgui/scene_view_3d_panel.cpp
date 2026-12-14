@@ -794,12 +794,12 @@ void SceneView3DPanel::ProcessViewportInput(Node* scene_root,
     auto* node3d_editor = Node3DEditor::GetInstance();
     const bool gizmo_captures_mouse = ImGuizmo::IsUsing() || ImGuizmo::IsOver();
     const bool runtime_playing = IsSceneRuntimePlaying();
+    const ImGuiIO& io = ImGui::GetIO();
     const bool left_down = ImGui::IsMouseDown(ImGuiMouseButton_Left);
-    const bool camera_modifier_down = ImGui::GetIO().KeyCtrl ||
-                                      ImGui::GetIO().KeyShift ||
-                                      ImGui::GetIO().KeyAlt;
+    const bool toggle_mod = (io.KeyCtrl || io.KeySuper) && !io.KeyAlt && !io.KeyShift;
+    const bool camera_modifier_down = io.KeyShift || io.KeyAlt;
     const bool runtime_zooming =
-            runtime_playing && std::abs(ImGui::GetIO().MouseWheel) > CMP_EPSILON;
+            runtime_playing && std::abs(io.MouseWheel) > CMP_EPSILON;
     const bool should_pick =
             scene_root != nullptr &&
             mouse_inside_rect &&
@@ -830,7 +830,48 @@ void SceneView3DPanel::ProcessViewportInput(Node* scene_root,
     auto* motion_joint = runtime_playing ? nullptr : FindMotionJointForViewportTarget(hovered);
     motion_target_joint_ = motion_joint;
 
+    auto ctrl_click_exceeded_drag = [&]() -> bool {
+        if (node3d_editor != nullptr &&
+            (node3d_editor->IsCtrlOrbitEngaged() ||
+             node3d_editor->GetCtrlOrbitEngagementSeq() != pending_ctrl_click_orbit_seq_)) {
+            return true;
+        }
+        const float drag_threshold = std::max(io.MouseDragThreshold, 1.0f);
+        const float threshold_sqr = drag_threshold * drag_threshold;
+        const ImVec2 mouse_pos = ImGui::GetMousePos();
+        const float dx = mouse_pos.x - pending_ctrl_click_pos_.x;
+        const float dy = mouse_pos.y - pending_ctrl_click_pos_.y;
+        const float dist_sqr = dx * dx + dy * dy;
+        const float max_drag_sqr = io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Left];
+        return dist_sqr >= threshold_sqr || max_drag_sqr >= threshold_sqr;
+    };
+
     if (!left_down || viewport_input_blocked) {
+        if (pending_ctrl_click_active_) {
+            const bool should_commit_ctrl_click =
+                    !left_down &&
+                    !viewport_input_blocked &&
+                    !gizmo_captures_mouse &&
+                    runtime_playing == pending_ctrl_click_runtime_ &&
+                    !ctrl_click_exceeded_drag();
+            const ObjectID clicked_id = pending_ctrl_click_hovered_id_;
+            pending_ctrl_click_active_ = false;
+            pending_ctrl_click_runtime_ = false;
+            pending_ctrl_click_hovered_id_ = ObjectID{};
+            if (should_commit_ctrl_click && clicked_id.IsValid()) {
+                if (Node* picked = ResolveHoveredNode(scene_root, clicked_id); picked != nullptr) {
+                    Editor* editor = Editor::GetInstance();
+                    Node* target = runtime_playing
+                            ? picked
+                            : Editor::ResolveViewportToggleSelection(
+                                      picked,
+                                      editor->GetSelectedNodes(),
+                                      editor->GetSelected(),
+                                      scene_root);
+                    editor->ToggleSelection(target);
+                }
+            }
+        }
         if (joint_drag_tx_.IsTransactionActive() || joint_drag_tx_.IsGestureCancelled()) {
             joint_drag_tx_.CommitAndReset(Editor::GetInstance()->GetEngineContext());
         }
@@ -860,19 +901,34 @@ void SceneView3DPanel::ProcessViewportInput(Node* scene_root,
 
     if (mouse_inside_rect && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
         !camera_modifier_down && !gizmo_captures_mouse) {
-        if (hovered) {
-            Node* target = runtime_playing
-                    ? hovered
-                    : Editor::ResolveViewportPickSelection(
-                              hovered,
-                              Editor::GetInstance()->GetSelected(),
-                              scene_root);
-            Editor::GetInstance()->SetSelected(target);
+        if (toggle_mod) {
+            const bool orbit_already_engaged =
+                    node3d_editor != nullptr && node3d_editor->IsCtrlOrbitEngaged();
+            pending_ctrl_click_active_ = (hovered != nullptr) && !orbit_already_engaged;
+            pending_ctrl_click_runtime_ = runtime_playing;
+            pending_ctrl_click_hovered_id_ = hovered ? hovered->GetInstanceId() : ObjectID{};
+            pending_ctrl_click_pos_ = ImGui::GetMousePos();
+            pending_ctrl_click_orbit_seq_ = node3d_editor != nullptr
+                    ? node3d_editor->GetCtrlOrbitEngagementSeq()
+                    : 0;
         } else {
-            Editor::GetInstance()->SetSelected(nullptr);
+            pending_ctrl_click_active_ = false;
+            pending_ctrl_click_runtime_ = false;
+            pending_ctrl_click_hovered_id_ = ObjectID{};
+            if (hovered) {
+                Node* target = runtime_playing
+                        ? hovered
+                        : Editor::ResolveViewportPickSelection(
+                                  hovered,
+                                  Editor::GetInstance()->GetSelected(),
+                                  scene_root);
+                Editor::GetInstance()->SetSelected(target);
+            } else {
+                Editor::GetInstance()->SetSelected(nullptr);
+            }
         }
 
-        if (motion_joint) {
+        if (!toggle_mod && motion_joint) {
             pressed_joint_ = motion_joint;
             dragged_joint_ = motion_joint;
             drag_last_mouse_ = ImGui::GetIO().MouseClickedPos[ImGuiMouseButton_Left];
@@ -889,7 +945,7 @@ void SceneView3DPanel::ProcessViewportInput(Node* scene_root,
             if (drag_last_angle_valid_) {
                 drag_last_angle_ = AngleAroundScreenPoint(drag_joint_screen_center_, drag_last_mouse_);
             }
-        } else if (runtime_playing) {
+        } else if (!toggle_mod && runtime_playing) {
             if (auto* link = FindNearestAncestorLink(hovered);
                 link && !Editor::GetInstance()->GetEngineContext()->HasRuntimePoseTarget(link->GetInstanceId())) {
                 dragged_force_link_ = link;
@@ -919,7 +975,8 @@ void SceneView3DPanel::ProcessViewportInput(Node* scene_root,
         }
     }
 
-    const bool can_capture_joint = mouse_inside_rect && IsJointMotionEditable(pressed_joint_) && !camera_modifier_down &&
+    const bool can_capture_joint = mouse_inside_rect && IsJointMotionEditable(pressed_joint_) &&
+                                   !camera_modifier_down && !toggle_mod &&
                                    !gizmo_captures_mouse && !runtime_playing;
 
     if (!dragged_joint_ && can_capture_joint && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 1.0f)) {
@@ -1012,7 +1069,17 @@ void SceneView3DPanel::ProcessViewportInput(Node* scene_root,
         drag_last_mouse_ = mouse_position;
     }
 
-    node3d_editor->SetBlockCameraInput(can_capture_joint || dragged_joint_ || drag_force_active_);
+    if (pending_ctrl_click_active_ &&
+        (camera_modifier_down || gizmo_captures_mouse ||
+         runtime_playing != pending_ctrl_click_runtime_ ||
+         ctrl_click_exceeded_drag())) {
+        pending_ctrl_click_active_ = false;
+        pending_ctrl_click_runtime_ = false;
+        pending_ctrl_click_hovered_id_ = ObjectID{};
+    }
+
+    node3d_editor->SetBlockCameraInput(
+            can_capture_joint || dragged_joint_ || drag_force_active_);
 }
 
 void DrawJointMotionHint(Joint3D* joint,

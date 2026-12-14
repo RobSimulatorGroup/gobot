@@ -40,15 +40,19 @@ InspectorPanel::~InspectorPanel() {
     delete filter_;
 }
 
-void InspectorPanel::RebuildInspector(Node* selected) {
-    ObjectID selected_id{};
-    if (selected != nullptr) {
-        selected_id = selected->GetInstanceId();
+void InspectorPanel::RebuildInspector(const std::vector<Node*>& selected_nodes) {
+    std::vector<ObjectID> next_ids;
+    std::vector<Type> next_types;
+    next_ids.reserve(selected_nodes.size());
+    next_types.reserve(selected_nodes.size());
+    for (Node* node : selected_nodes) {
+        if (node != nullptr) {
+            next_ids.push_back(node->GetInstanceId());
+            next_types.push_back(node->GetType());
+        }
     }
 
-    if (selected == inspected_node_ &&
-        selected_id == inspected_node_id_ &&
-        (selected == nullptr || editor_inspector_->GetVariantCache().type == selected->GetType())) {
+    if (next_ids == inspected_node_ids_ && next_types == inspected_node_types_) {
         return;
     }
 
@@ -57,14 +61,26 @@ void InspectorPanel::RebuildInspector(Node* selected) {
         editor_inspector_ = nullptr;
     }
 
-    inspected_node_ = selected;
-    inspected_node_id_ = selected_id;
-    if (!inspected_node_) {
+    inspected_node_ids_ = std::move(next_ids);
+    inspected_node_types_ = std::move(next_types);
+    if (inspected_node_ids_.empty()) {
         return;
     }
 
-    Variant variant(inspected_node_);
-    editor_inspector_ = Object::New<EditorInspector>(variant);
+    if (selected_nodes.size() == 1) {
+        Variant variant(selected_nodes.front());
+        editor_inspector_ = Object::New<EditorInspector>(variant);
+    } else {
+        std::vector<Variant> variants;
+        variants.reserve(selected_nodes.size());
+        for (Node* node : selected_nodes) {
+            if (node != nullptr) {
+                variants.emplace_back(node);
+            }
+        }
+        editor_inspector_ = Object::New<EditorInspector>(std::move(variants));
+    }
+
     if (filter_ != nullptr) {
         editor_inspector_->SetPropertyFilter(filter_->InputBuf);
     }
@@ -72,7 +88,8 @@ void InspectorPanel::RebuildInspector(Node* selected) {
 }
 
 void InspectorPanel::OnImGuiContent() {
-    RebuildInspector(Editor::GetInstance()->GetSelected());
+    const std::vector<Node*> selected_nodes = Editor::GetInstance()->GetSelectedNodes();
+    RebuildInspector(selected_nodes);
 
     const float frame_height = ImGui::GetFrameHeight();
     const float content_right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
@@ -83,67 +100,97 @@ void InspectorPanel::OnImGuiContent() {
         return;
     }
 
-    auto& cache = editor_inspector_->GetVariantCache();
-    auto* property_name = editor_inspector_->GetNameProperty();
-    auto* inspected_node = Object::PointerCastTo<Node>(cache.object);
-    const bool runtime_node = Editor::GetInstance()->IsRuntimeNode(inspected_node);
-
-    const float icon_size = ImGui::GetTextLineHeight();
-    DrawEditorIcon(GetTypeEditorIcon(cache.type), {icon_size, icon_size});
-    if (ImGui::IsItemHovered()) {
-        ImGui::BeginTooltip();
-        ImGui::Text("Selected type: %s", cache.type.get_name().data());
-        ImGui::TextUnformatted("Properties are grouped by inheritance below.");
-        ImGui::EndTooltip();
-    }
-
-
-    if (property_name) {
-        ImGui::SameLine();
-        auto str = property_name->GetValue().to_string();
-        const float name_input_width = std::max(48.0f, content_right - ImGui::GetCursorScreenPos().x);
-        ImGui::SetNextItemWidth(name_input_width);
-        const bool name_read_only = runtime_node || property_name->IsPropertyReadOnly();
-        if (name_read_only) {
-            ImGui::BeginDisabled();
+    if (editor_inspector_->IsMultiTarget()) {
+        const std::size_t count = selected_nodes.size();
+        bool same_type = !inspected_node_types_.empty();
+        for (std::size_t i = 1; i < inspected_node_types_.size(); ++i) {
+            if (inspected_node_types_[i] != inspected_node_types_.front()) {
+                same_type = false;
+                break;
+            }
         }
-        const bool name_changed = ImGui::InputText(fmt::format("##{}", property_name->GetPropertyName()).c_str(), &str);
-        if (name_read_only) {
-            ImGui::EndDisabled();
-        }
-        if (!name_read_only && name_changed) {
-            property_name->SetValue(str);
-        }
-        if (runtime_node) {
-            DrawHoverTooltip("Runtime node name. Rename is disabled while Play Mode is active.");
-        } else if (property_name->IsPropertyReadOnly()) {
-            DrawHoverTooltip("Inherited node name is read-only inside a scene instance. Edit the source scene to rename it.");
+        if (same_type) {
+            const float icon_size = ImGui::GetTextLineHeight();
+            DrawEditorIcon(GetTypeEditorIcon(inspected_node_types_.front()), {icon_size, icon_size});
+            ImGui::SameLine();
+            ImGui::Text("%zu %s selected", count, inspected_node_types_.front().get_name().data());
         } else {
-            DrawHoverTooltip("Selected node name. Editing this renames the node in SceneTree.");
+            ImGui::Text("%zu nodes selected (mixed types)", count);
         }
-    }
+        bool any_runtime = false;
+        for (Node* node : selected_nodes) {
+            if (Editor::GetInstance()->IsRuntimeNode(node)) {
+                any_runtime = true;
+                break;
+            }
+        }
+        if (any_runtime) {
+            ImGui::TextDisabled("Runtime state (multi-selection)");
+        } else {
+            ImGui::TextDisabled("Editing common properties across selected nodes");
+        }
+    } else {
+        auto& cache = editor_inspector_->GetVariantCache();
+        auto* property_name = editor_inspector_->GetNameProperty();
+        auto* inspected_node = Object::PointerCastTo<Node>(cache.object);
+        const bool runtime_node = Editor::GetInstance()->IsRuntimeNode(inspected_node);
 
-    if (runtime_node) {
-        ImGui::TextDisabled("Runtime state");
-        DrawHoverTooltip("Showing the active Play Mode clone. Inspector edits are temporary and are not saved to the edited scene.");
-    } else if (inspected_node != nullptr) {
-        const SceneTreeNodeDisplayInfo display_info = SceneEditorPanel::DescribeNode(
-                inspected_node, Editor::GetInstance()->GetEditedSceneRoot());
-        if (display_info.is_outermost_instance_root) {
-            if (!display_info.source_scene_path.empty()) {
-                ImGui::TextDisabled("Scene Instance: %s", display_info.source_scene_path.c_str());
-            } else {
-                ImGui::TextDisabled("Scene Instance");
+        const float icon_size = ImGui::GetTextLineHeight();
+        DrawEditorIcon(GetTypeEditorIcon(cache.type), {icon_size, icon_size});
+        if (ImGui::IsItemHovered()) {
+            ImGui::BeginTooltip();
+            ImGui::Text("Selected type: %s", cache.type.get_name().data());
+            ImGui::TextUnformatted("Properties are grouped by inheritance below.");
+            ImGui::EndTooltip();
+        }
+
+        if (property_name) {
+            ImGui::SameLine();
+            auto str = property_name->GetValue().to_string();
+            const float name_input_width = std::max(48.0f, content_right - ImGui::GetCursorScreenPos().x);
+            ImGui::SetNextItemWidth(name_input_width);
+            const bool name_read_only = runtime_node || property_name->IsPropertyReadOnly();
+            if (name_read_only) {
+                ImGui::BeginDisabled();
             }
-        } else if (display_info.is_inherited) {
-            if (!display_info.source_scene_path.empty()) {
-                ImGui::TextDisabled("Inherited (%s)  [%s]",
-                                    display_info.relative_override_path.c_str(),
-                                    display_info.source_scene_path.c_str());
-            } else {
-                ImGui::TextDisabled("Inherited (%s)", display_info.relative_override_path.c_str());
+            const bool name_changed = ImGui::InputText(fmt::format("##{}", property_name->GetPropertyName()).c_str(), &str);
+            if (name_read_only) {
+                ImGui::EndDisabled();
             }
-            DrawHoverTooltip("Structure is read-only. Property edits are stored as overrides on the outermost scene instance.");
+            if (!name_read_only && name_changed) {
+                property_name->SetValue(str);
+            }
+            if (runtime_node) {
+                DrawHoverTooltip("Runtime node name. Rename is disabled while Play Mode is active.");
+            } else if (property_name->IsPropertyReadOnly()) {
+                DrawHoverTooltip("Inherited node name is read-only inside a scene instance. Edit the source scene to rename it.");
+            } else {
+                DrawHoverTooltip("Selected node name. Editing this renames the node in SceneTree.");
+            }
+        }
+
+        if (runtime_node) {
+            ImGui::TextDisabled("Runtime state");
+            DrawHoverTooltip("Showing the active Play Mode clone. Inspector edits are temporary and are not saved to the edited scene.");
+        } else if (inspected_node != nullptr) {
+            const SceneTreeNodeDisplayInfo display_info = SceneEditorPanel::DescribeNode(
+                    inspected_node, Editor::GetInstance()->GetEditedSceneRoot());
+            if (display_info.is_outermost_instance_root) {
+                if (!display_info.source_scene_path.empty()) {
+                    ImGui::TextDisabled("Scene Instance: %s", display_info.source_scene_path.c_str());
+                } else {
+                    ImGui::TextDisabled("Scene Instance");
+                }
+            } else if (display_info.is_inherited) {
+                if (!display_info.source_scene_path.empty()) {
+                    ImGui::TextDisabled("Inherited (%s)  [%s]",
+                                        display_info.relative_override_path.c_str(),
+                                        display_info.source_scene_path.c_str());
+                } else {
+                    ImGui::TextDisabled("Inherited (%s)", display_info.relative_override_path.c_str());
+                }
+                DrawHoverTooltip("Structure is read-only. Property edits are stored as overrides on the outermost scene instance.");
+            }
         }
     }
 

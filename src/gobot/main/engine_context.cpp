@@ -563,12 +563,12 @@ bool EngineContext::BeginSceneTransaction(const std::string& name) {
     return scene_command_stack_.BeginTransaction(name);
 }
 
-bool EngineContext::CommitSceneTransaction() {
+bool EngineContext::CommitSceneTransaction(bool allow_merge, std::uint64_t merge_group_id) {
     if (IsScenePlayActive()) {
         LOG_WARN("Cannot commit scene transaction while a scene play session is active.");
         return false;
     }
-    if (!scene_command_stack_.CommitTransaction()) {
+    if (!scene_command_stack_.CommitTransaction(allow_merge, merge_group_id)) {
         return false;
     }
     NotifySceneMutated();
@@ -586,6 +586,10 @@ bool EngineContext::CancelSceneTransaction() {
     }
     NotifySceneMutated();
     return true;
+}
+
+bool EngineContext::IsInSceneTransaction() const {
+    return scene_command_stack_.IsInTransaction();
 }
 
 bool EngineContext::CanUndoSceneCommand() const {

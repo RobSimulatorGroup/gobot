@@ -82,6 +82,20 @@ Type Object::GetPropertyType(const std::string& name) const {
     return property.get_type();
 }
 
+bool Object::ValidatePropertyValue(
+        const std::string& property_name,
+        const Variant& value,
+        Variant* out_accepted_value) const {
+    (void)property_name;
+    if (!value.is_valid()) {
+        return false;
+    }
+    if (out_accepted_value != nullptr) {
+        *out_accepted_value = value;
+    }
+    return true;
+}
+
 
 SpinLock ObjectDB::s_spin_lock;
 uint32_t ObjectDB::s_slot_count;
