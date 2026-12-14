@@ -73,10 +73,28 @@ Matrix4 Camera3D::GetProjectionMatrix() const {
 GOBOT_REGISTRATION {
     Class_<gobot::Camera3D>("Camera3D")
             .constructor()(gobot::CtorAsRawPtr)
-            .property("fov_y", &gobot::Camera3D::GetFovy, &gobot::Camera3D::SetFovy)
-            .property("z_near", &gobot::Camera3D::GetNear, &gobot::Camera3D::SetNear)
-            .property("z_far", &gobot::Camera3D::GetFar, &gobot::Camera3D::SetFar)
-            .property("eye", &gobot::Camera3D::GetViewMatrixEye, &gobot::Camera3D::SetViewMatrixEye)
-            .property("target", &gobot::Camera3D::GetViewMatrixAt, &gobot::Camera3D::SetViewMatrixAt)
-            .property("up", &gobot::Camera3D::GetViewMatrixUp, &gobot::Camera3D::SetViewMatrixUp);
+            .property("fov_y", &gobot::Camera3D::GetFovy, &gobot::Camera3D::SetFovy)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Lens")
+                                .SetUnit("deg")
+                                .SetRange(1.0, 179.0, 0.5, true, true)))
+            .property("z_near", &gobot::Camera3D::GetNear, &gobot::Camera3D::SetNear)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Lens")
+                                .SetUnit("m")
+                                .SetRange(1.0e-4, std::nullopt, 0.0, false, true)))
+            .property("z_far", &gobot::Camera3D::GetFar, &gobot::Camera3D::SetFar)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Lens")
+                                .SetUnit("m")
+                                .SetRange(1.0e-3, std::nullopt, 0.0, false, true)))
+            .property("eye", &gobot::Camera3D::GetViewMatrixEye, &gobot::Camera3D::SetViewMatrixEye)(
+                    AddMetaPropertyInfo(PropertyInfo().SetGroup("View").SetUnit("m")))
+            .property("target", &gobot::Camera3D::GetViewMatrixAt, &gobot::Camera3D::SetViewMatrixAt)(
+                    AddMetaPropertyInfo(PropertyInfo().SetGroup("View").SetUnit("m")))
+            .property("up", &gobot::Camera3D::GetViewMatrixUp, &gobot::Camera3D::SetViewMatrixUp)(
+                    AddMetaPropertyInfo(PropertyInfo().SetGroup("View")));
 };

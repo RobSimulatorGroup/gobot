@@ -16,6 +16,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <unordered_set>
 #include <utility>
 
 namespace gobot {
@@ -689,16 +690,21 @@ void DrawEditorOverlay(Node* node,
                        ImDrawList* draw_list,
                        const Node* hovered_node,
                        const Node* motion_target_node,
-                       const Node* selected_node,
+                       const Node* primary_selected_node,
+                       const std::unordered_set<const Node*>& selected_nodes,
                        bool show_joint_handles) {
     auto* mesh_instance = Object::PointerCastTo<MeshInstance3D>(node);
     if (mesh_instance && mesh_instance->IsInsideTree() && mesh_instance->IsVisibleInTree()) {
-        const bool selected = selected_node == mesh_instance;
+        const bool is_primary = primary_selected_node == mesh_instance;
+        const bool selected = is_primary || selected_nodes.contains(mesh_instance);
         const bool hovered = hovered_node == mesh_instance;
         if (selected || hovered) {
-            const ImU32 color = selected ? IM_COL32(255, 196, 64, 255) : IM_COL32(96, 184, 255, 230);
+            const ImU32 color = is_primary
+                    ? IM_COL32(255, 196, 64, 255)
+                    : (selected ? IM_COL32(255, 224, 128, 220) : IM_COL32(96, 184, 255, 230));
             DrawBoundsWireframe(mesh_instance, GetMeshLocalBounds(mesh_instance->GetMesh()), camera,
-                                viewport_position, viewport_size, draw_list, color, selected ? 2.5f : 2.0f);
+                                viewport_position, viewport_size, draw_list, color,
+                                is_primary ? 2.5f : (selected ? 2.0f : 2.0f));
         }
     }
 
@@ -707,12 +713,15 @@ void DrawEditorOverlay(Node* node,
         ImVec2 joint_screen;
         const Vector3 interaction_position = GetJointInteractionPosition(joint);
         if (ProjectPoint(camera, interaction_position, viewport_position, viewport_size, joint_screen)) {
-            const bool selected = selected_node == joint;
+            const bool is_primary = primary_selected_node == joint;
+            const bool selected = is_primary || selected_nodes.contains(joint);
             const bool hovered = hovered_node == joint;
             const bool motion_target = motion_target_node == joint;
-            const ImU32 color = selected ? IM_COL32(255, 196, 64, 255)
-                                         : (hovered || motion_target) ? IM_COL32(96, 184, 255, 255)
-                                                                     : IM_COL32(220, 220, 220, 190);
+            const ImU32 color = is_primary
+                    ? IM_COL32(255, 196, 64, 255)
+                    : (selected ? IM_COL32(255, 224, 128, 230)
+                                : ((hovered || motion_target) ? IM_COL32(96, 184, 255, 255)
+                                                              : IM_COL32(220, 220, 220, 190)));
             draw_list->AddCircleFilled(joint_screen, kJointHandleRadiusPixels, color, 16);
             draw_list->AddCircle(joint_screen, kJointPickRadiusPixels, color, 24,
                                  selected || hovered || motion_target ? 2.0f : 1.0f);
@@ -731,7 +740,8 @@ void DrawEditorOverlay(Node* node,
 
     for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
         DrawEditorOverlay(node->GetChild(static_cast<int>(i)), camera, viewport_position, viewport_size,
-                          draw_list, hovered_node, motion_target_node, selected_node, show_joint_handles);
+                          draw_list, hovered_node, motion_target_node, primary_selected_node,
+                          selected_nodes, show_joint_handles);
     }
 }
 
@@ -988,9 +998,17 @@ void EditorViewportRenderer::RenderOverlay(const Node* scene_root,
         return;
     }
 
+    std::unordered_set<const Node*> selected_nodes;
+    const Node* primary_selected = nullptr;
+    if (Editor* editor = Editor::GetInstanceOrNull(); editor != nullptr) {
+        primary_selected = editor->GetSelected();
+        for (Node* n : editor->GetSelectedNodes()) {
+            selected_nodes.insert(n);
+        }
+    }
     DrawEditorOverlay(const_cast<Node*>(scene_root), camera, viewport_position, viewport_size, draw_list,
                       hovered_node, show_joint_handles ? motion_target_node : nullptr,
-                      Editor::GetInstance()->GetSelected(), show_joint_handles);
+                      primary_selected, selected_nodes, show_joint_handles);
 }
 
 }

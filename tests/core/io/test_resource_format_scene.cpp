@@ -1820,12 +1820,51 @@ class MaterialMapTestResource : public Resource {
 public:
     std::map<std::string, Ref<Material>> materials;
 };
+
+class P14SerializerContainerProbeNode : public Node3D {
+    GOBCLASS(P14SerializerContainerProbeNode, Node3D)
+public:
+    P14SerializerContainerProbeNode() {
+        auto m0 = MakeRef<PBRMaterial3D>();
+        m0->SetMetallic(static_cast<RealType>(0.25));
+        auto m1 = MakeRef<PBRMaterial3D>();
+        m1->SetMetallic(static_cast<RealType>(0.75));
+        material_slots_ = {m0, m1};
+        default_material_ = m0;
+    }
+
+    void SetFlags(const std::vector<bool>& flags) { flags_ = flags; }
+    [[nodiscard]] const std::vector<bool>& GetFlags() const { return flags_; }
+
+    void SetMaterialSlots(const std::vector<Ref<Material>>& slots) { material_slots_ = slots; }
+    [[nodiscard]] const std::vector<Ref<Material>>& GetMaterialSlots() const { return material_slots_; }
+
+    void SetDefaultMaterial(const Ref<Material>& mat) { default_material_ = mat; }
+    [[nodiscard]] const Ref<Material>& GetDefaultMaterial() const { return default_material_; }
+
+private:
+    std::vector<bool> flags_{true, false, true};
+    std::vector<Ref<Material>> material_slots_;
+    Ref<Material> default_material_;
+};
 }
 
 GOBOT_REGISTRATION {
     Class_<MaterialMapTestResource>("MaterialMapTestResource")
             .constructor()(CtorAsRawPtr)
             .property("materials", &MaterialMapTestResource::materials);
+
+    Class_<P14SerializerContainerProbeNode>("P14SerializerContainerProbeNode")
+            .constructor()(CtorAsRawPtr)
+            .property("flags",
+                      &P14SerializerContainerProbeNode::GetFlags,
+                      &P14SerializerContainerProbeNode::SetFlags)
+            .property("material_slots",
+                      &P14SerializerContainerProbeNode::GetMaterialSlots,
+                      &P14SerializerContainerProbeNode::SetMaterialSlots)
+            .property("default_material",
+                      &P14SerializerContainerProbeNode::GetDefaultMaterial,
+                      &P14SerializerContainerProbeNode::SetDefaultMaterial);
 }
 
 TEST_F(TestResourceFormatScene, material_map_round_trips_typed_references_and_rejects_wrong_resources) {
@@ -4516,4 +4555,96 @@ TEST_F(TestResourceFormatScene, p13d_v4_loader_rejects_instance_with_properties_
     ASSERT_TRUE(inst->ClearPropertyOverride(NodePath("."), "joint_position"));
     EXPECT_NEAR(joint_inst->GetJointPosition(), 5.0, 1.0e-6);
     Object::Delete(inst);
+}
+
+TEST_F(TestResourceFormatScene, p14_jscn_round_trips_bool_vector_and_cleared_default_resource_slots) {
+    using namespace gobot;
+
+    const std::string base_path = "res://p14_bool_and_null_res_base.jscn";
+    const std::string world_path = "res://p14_bool_and_null_res_world.jscn";
+
+    // 1. Plain node: edit std::vector<bool> and clear non-null default Ref<Material> slots to null.
+    {
+        auto* probe = Object::New<P14SerializerContainerProbeNode>();
+        probe->SetName("Probe");
+        ASSERT_EQ(probe->GetMaterialSlots().size(), 2u);
+        ASSERT_TRUE(probe->GetMaterialSlots()[0].IsValid());
+        ASSERT_TRUE(probe->GetMaterialSlots()[1].IsValid());
+        ASSERT_TRUE(probe->GetDefaultMaterial().IsValid());
+
+        probe->SetFlags({false, true, false, true});
+        auto slots = probe->GetMaterialSlots();
+        slots[0] = Ref<Material>{};
+        probe->SetMaterialSlots(slots);
+        probe->SetDefaultMaterial(Ref<Material>{});
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(probe));
+        ASSERT_TRUE(ResourceSaver::Save(packed, base_path));
+        Object::Delete(probe);
+    }
+
+    // Verify JSON writes real booleans (not nulls) and explicit null for cleared resource slots.
+    const Json saved_json = LoadJsonFile(project_settings.GlobalizePath(base_path));
+    ASSERT_TRUE(saved_json.contains("__NODES__"));
+    ASSERT_EQ(saved_json["__NODES__"].size(), 1u);
+    const Json& props = saved_json["__NODES__"][0]["properties"];
+    ASSERT_TRUE(props.contains("flags"));
+    ASSERT_TRUE(props["flags"].is_array());
+    ASSERT_EQ(props["flags"].size(), 4u);
+    EXPECT_TRUE(props["flags"][0].is_boolean());
+    EXPECT_FALSE(props["flags"][0].get<bool>());
+    EXPECT_TRUE(props["flags"][1].is_boolean());
+    EXPECT_TRUE(props["flags"][1].get<bool>());
+    EXPECT_TRUE(props["flags"][2].is_boolean());
+    EXPECT_FALSE(props["flags"][2].get<bool>());
+    EXPECT_TRUE(props["flags"][3].is_boolean());
+    EXPECT_TRUE(props["flags"][3].get<bool>());
+    ASSERT_TRUE(props["material_slots"].is_array());
+    ASSERT_EQ(props["material_slots"].size(), 2u);
+    EXPECT_TRUE(props["material_slots"][0].is_null());
+    EXPECT_FALSE(props["material_slots"][1].is_null());
+    EXPECT_TRUE(props["default_material"].is_null());
+
+    // Reload from disk: bool vector must match and cleared default material slots must stay null.
+    auto reloaded_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(base_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(reloaded_scene.IsValid());
+    Node* inst = reloaded_scene->Instantiate();
+    ASSERT_NE(inst, nullptr);
+    auto* reloaded_probe = Object::PointerCastTo<P14SerializerContainerProbeNode>(inst);
+    ASSERT_NE(reloaded_probe, nullptr);
+    EXPECT_EQ(reloaded_probe->GetFlags(), (std::vector<bool>{false, true, false, true}));
+    ASSERT_EQ(reloaded_probe->GetMaterialSlots().size(), 2u);
+    EXPECT_FALSE(reloaded_probe->GetMaterialSlots()[0].IsValid());
+    EXPECT_TRUE(reloaded_probe->GetMaterialSlots()[1].IsValid());
+    EXPECT_FALSE(reloaded_probe->GetDefaultMaterial().IsValid());
+
+    // 2. Scene instance v4 override round-trip of std::vector<bool> and cleared resource array slot.
+    reloaded_scene->SetPath(base_path, false);
+    inst->SetSceneInstance(reloaded_scene);
+    ASSERT_TRUE(inst->SetPropertyOverride(
+            NodePath("."), "flags", Variant(std::vector<bool>{true, true, false})));
+    ASSERT_TRUE(inst->SetPropertyOverride(
+            NodePath("."),
+            "material_slots",
+            Variant(std::vector<Ref<Material>>{Ref<Material>{}, Ref<Material>{}})));
+
+    auto world_packed = MakeRef<PackedScene>();
+    ASSERT_TRUE(world_packed->Pack(inst, PackedScene::PackMode::Authoring));
+    ASSERT_TRUE(ResourceSaver::Save(world_packed, world_path));
+    Object::Delete(inst);
+
+    auto world_reloaded = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(world_reloaded.IsValid());
+    Node* world_inst = world_reloaded->Instantiate();
+    ASSERT_NE(world_inst, nullptr);
+    auto* world_probe = Object::PointerCastTo<P14SerializerContainerProbeNode>(world_inst);
+    ASSERT_NE(world_probe, nullptr);
+    EXPECT_EQ(world_probe->GetFlags(), (std::vector<bool>{true, true, false}));
+    ASSERT_EQ(world_probe->GetMaterialSlots().size(), 2u);
+    EXPECT_FALSE(world_probe->GetMaterialSlots()[0].IsValid());
+    EXPECT_FALSE(world_probe->GetMaterialSlots()[1].IsValid());
+    Object::Delete(world_inst);
 }

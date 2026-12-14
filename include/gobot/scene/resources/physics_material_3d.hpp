@@ -50,6 +50,11 @@ public:
 
     [[nodiscard]] bool ShouldCloneForRuntimeScene() const override { return true; }
 
+    [[nodiscard]] bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value = nullptr) const override;
+
 private:
     RealType sliding_friction_{1.0};
     RealType torsional_friction_{0.005};

@@ -25,10 +25,33 @@ public:
     virtual bool Do() = 0;
     virtual bool Undo() = 0;
     virtual std::string GetName() const = 0;
+    [[nodiscard]] virtual bool CanMergeWith(const SceneCommand& next) const;
     virtual bool MergeWith(const SceneCommand& next);
     virtual bool AffectsSceneDirtyState() const;
     // Cancelling an uncommitted edit may also return ownership to its caller.
     virtual bool Rollback() { return Undo(); }
+};
+
+class GOBOT_EXPORT CompoundSceneCommand : public SceneCommand {
+public:
+    CompoundSceneCommand(std::string name,
+                         std::vector<std::unique_ptr<SceneCommand>> commands,
+                         bool allow_merge = false,
+                         std::uint64_t merge_group_id = 0);
+
+    bool Do() override;
+    bool Undo() override;
+    bool Rollback() override;
+    std::string GetName() const override;
+    [[nodiscard]] bool CanMergeWith(const SceneCommand& next) const override;
+    bool MergeWith(const SceneCommand& next) override;
+    bool AffectsSceneDirtyState() const override;
+
+private:
+    std::string name_;
+    std::vector<std::unique_ptr<SceneCommand>> commands_;
+    bool allow_merge_{false};
+    std::uint64_t merge_group_id_{0};
 };
 
 class GOBOT_EXPORT SceneCommandStack {
@@ -40,7 +63,7 @@ public:
     void Clear();
     void MarkClean();
     bool BeginTransaction(std::string name);
-    bool CommitTransaction();
+    bool CommitTransaction(bool allow_merge = false, std::uint64_t merge_group_id = 0);
     bool CancelTransaction();
     [[nodiscard]] bool IsInTransaction() const;
 
@@ -89,12 +112,14 @@ public:
     SetObjectPropertyCommand(ObjectID object_id,
                              std::string property_name,
                              Variant new_value,
-                             bool allow_merge = true);
+                             bool allow_merge = true,
+                             std::uint64_t merge_group_id = 0);
     ~SetObjectPropertyCommand() override;
 
     bool Do() override;
     bool Undo() override;
     std::string GetName() const override;
+    [[nodiscard]] bool CanMergeWith(const SceneCommand& next) const override;
     bool MergeWith(const SceneCommand& next) override;
 
 private:
@@ -103,6 +128,7 @@ private:
     Variant old_value_;
     Variant new_value_;
     bool allow_merge_{true};
+    std::uint64_t merge_group_id_{0};
     bool captured_old_value_{false};
     bool use_override_{false};
     ObjectID override_instance_id_{};

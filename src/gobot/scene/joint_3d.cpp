@@ -894,19 +894,52 @@ GOBOT_REGISTRATION {
     QuickEnumeration_<JointType>("JointType");
     QuickEnumeration_<JointDriveMode>("JointDriveMode");
 
+    const auto non_fixed_joint = PropertyCondition::NotEquals("joint_type", JointType::Fixed);
+    const auto single_dof_joint = PropertyCondition::In(
+            "joint_type", {JointType::Revolute, JointType::Continuous, JointType::Prismatic});
+    const auto limited_joint = PropertyCondition::In(
+            "joint_type", {JointType::Revolute, JointType::Prismatic});
+    const auto axis_joint = PropertyCondition::In(
+            "joint_type", {JointType::Revolute, JointType::Continuous, JointType::Prismatic, JointType::Planar});
+    const auto angular_joint = PropertyCondition::In(
+            "joint_type", {JointType::Revolute, JointType::Continuous});
+    const auto prismatic_joint = PropertyCondition::Equals("joint_type", JointType::Prismatic);
+    const auto active_drive = PropertyCondition::NotEquals("drive_mode", JointDriveMode::Passive);
+    const auto affine_enabled = PropertyCondition::Equals("affine_actuator_enabled", true);
+
+    const PropertyUnitRule angular_pos_unit{{angular_joint}, "deg", true};
+    const PropertyUnitRule prismatic_pos_unit{{prismatic_joint}, "m", false};
+    const PropertyUnitRule angular_vel_unit{{angular_joint}, "deg/s", true};
+    const PropertyUnitRule prismatic_vel_unit{{prismatic_joint}, "m/s", false};
+    const PropertyUnitRule angular_effort_unit{{angular_joint}, "Nm", false};
+    const PropertyUnitRule prismatic_effort_unit{{prismatic_joint}, "N", false};
+
     Class_<Joint3D>("Joint3D")
             .constructor()(CtorAsRawPtr)
             .property("joint_type", &Joint3D::GetJointType, &Joint3D::SetJointType)(
-                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(10)))
-            .property("parent_link", &Joint3D::GetParentLink, &Joint3D::SetParentLink)
-            .property("child_link", &Joint3D::GetChildLink, &Joint3D::SetChildLink)
-            .property("axis", &Joint3D::GetAxis, &Joint3D::SetAxis)
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Kinematics")
+                                .SetRestorePriority(10)))
+            .property("parent_link", &Joint3D::GetParentLink, &Joint3D::SetParentLink)(
+                    AddMetaPropertyInfo(PropertyInfo().SetGroup("Kinematics")))
+            .property("child_link", &Joint3D::GetChildLink, &Joint3D::SetChildLink)(
+                    AddMetaPropertyInfo(PropertyInfo().SetGroup("Kinematics")))
+            .property("axis", &Joint3D::GetAxis, &Joint3D::SetAxis)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Kinematics")
+                                .AddVisibleWhen(axis_joint)))
             .property("joint_position", &Joint3D::GetJointPosition, &Joint3D::SetJointPosition)(
                     AddMetaPropertyInfo(
                             PropertyInfo()
+                                .SetGroup("Kinematics")
                                 .SetRestorePriority(40)
                                 .SetDeferredRestore(true)
-                                .SetDependsOn({"joint_type", "lower_limit", "upper_limit"})))
+                                .SetDependsOn({"joint_type", "lower_limit", "upper_limit"})
+                                .AddVisibleWhen(single_dof_joint)
+                                .AddUnitRule(angular_pos_unit)
+                                .AddUnitRule(prismatic_pos_unit)))
             .property("motion_reference_position",
                       &Joint3D::GetMotionReferencePosition,
                       &Joint3D::SetMotionReferencePosition)(
@@ -918,44 +951,176 @@ GOBOT_REGISTRATION {
             .property("initial_position", &Joint3D::GetInitialPosition, &Joint3D::SetInitialPosition)(
                     AddMetaPropertyInfo(
                             PropertyInfo()
+                                .SetGroup("Kinematics")
                                 .SetRestorePriority(40)
-                                .SetDependsOn({"joint_type", "lower_limit", "upper_limit"})))
+                                .SetDependsOn({"joint_type", "lower_limit", "upper_limit"})
+                                .AddVisibleWhen(single_dof_joint)
+                                .AddUnitRule(angular_pos_unit)
+                                .AddUnitRule(prismatic_pos_unit)))
             .property("lower_limit", &Joint3D::GetLowerLimit, &Joint3D::SetLowerLimit)(
-                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(30)))
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Limits")
+                                .SetRestorePriority(30)
+                                .AddVisibleWhen(limited_joint)
+                                .AddUnitRule(angular_pos_unit)
+                                .AddUnitRule(prismatic_pos_unit)))
             .property("upper_limit", &Joint3D::GetUpperLimit, &Joint3D::SetUpperLimit)(
-                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(30)))
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Limits")
+                                .SetRestorePriority(30)
+                                .AddVisibleWhen(limited_joint)
+                                .AddUnitRule(angular_pos_unit)
+                                .AddUnitRule(prismatic_pos_unit)))
             .property("effort_limit", &Joint3D::GetEffortLimit, &Joint3D::SetEffortLimit)(
-                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(30)))
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Limits")
+                                .SetRestorePriority(30)
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)
+                                .AddVisibleWhen(non_fixed_joint)
+                                .AddUnitRule(angular_effort_unit)
+                                .AddUnitRule(prismatic_effort_unit)))
             .property("velocity_limit", &Joint3D::GetVelocityLimit, &Joint3D::SetVelocityLimit)(
-                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(30)))
-            .property("damping", &Joint3D::GetDamping, &Joint3D::SetDamping)
-            .property("armature", &Joint3D::GetArmature, &Joint3D::SetArmature)
-            .property("friction_loss", &Joint3D::GetFrictionLoss, &Joint3D::SetFrictionLoss)
-            .property("limit_stiffness", &Joint3D::GetLimitStiffness, &Joint3D::SetLimitStiffness)
-            .property("limit_damping", &Joint3D::GetLimitDamping, &Joint3D::SetLimitDamping)
-            .property("limit_compliance", &Joint3D::GetLimitCompliance, &Joint3D::SetLimitCompliance)
-            .property("limit_damping_ratio", &Joint3D::GetLimitDampingRatio, &Joint3D::SetLimitDampingRatio)
-            .property("limit_impedance", &Joint3D::GetLimitImpedance, &Joint3D::SetLimitImpedance)
-            .property("actuator_config", &Joint3D::GetActuatorConfig, &Joint3D::SetActuatorConfig)
-            .property("drive_mode", &Joint3D::GetDriveMode, &Joint3D::SetDriveMode)
-            .property("drive_stiffness", &Joint3D::GetDriveStiffness, &Joint3D::SetDriveStiffness)
-            .property("drive_damping", &Joint3D::GetDriveDamping, &Joint3D::SetDriveDamping)
-            .property("control_lower_limit", &Joint3D::GetControlLowerLimit, &Joint3D::SetControlLowerLimit)
-            .property("control_upper_limit", &Joint3D::GetControlUpperLimit, &Joint3D::SetControlUpperLimit)
-            .property("force_lower_limit", &Joint3D::GetForceLowerLimit, &Joint3D::SetForceLowerLimit)
-            .property("force_upper_limit", &Joint3D::GetForceUpperLimit, &Joint3D::SetForceUpperLimit)
-            .property("gear", &Joint3D::GetGear, &Joint3D::SetGear)
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Limits")
+                                .SetRestorePriority(30)
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)
+                                .AddVisibleWhen(non_fixed_joint)
+                                .AddUnitRule(angular_vel_unit)
+                                .AddUnitRule(prismatic_vel_unit)))
+            .property("damping", &Joint3D::GetDamping, &Joint3D::SetDamping)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Dynamics")
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)
+                                .AddVisibleWhen(non_fixed_joint)))
+            .property("armature", &Joint3D::GetArmature, &Joint3D::SetArmature)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Dynamics")
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)
+                                .AddVisibleWhen(non_fixed_joint)))
+            .property("friction_loss", &Joint3D::GetFrictionLoss, &Joint3D::SetFrictionLoss)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Dynamics")
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)
+                                .AddVisibleWhen(non_fixed_joint)))
+            .property("limit_stiffness", &Joint3D::GetLimitStiffness, &Joint3D::SetLimitStiffness)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Limits")
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)
+                                .AddVisibleWhen(limited_joint)))
+            .property("limit_damping", &Joint3D::GetLimitDamping, &Joint3D::SetLimitDamping)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Limits")
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)
+                                .AddVisibleWhen(limited_joint)))
+            .property("limit_compliance", &Joint3D::GetLimitCompliance, &Joint3D::SetLimitCompliance)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Limits")
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)
+                                .AddVisibleWhen(limited_joint)))
+            .property("limit_damping_ratio", &Joint3D::GetLimitDampingRatio, &Joint3D::SetLimitDampingRatio)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Limits")
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)
+                                .AddVisibleWhen(limited_joint)))
+            .property("limit_impedance", &Joint3D::GetLimitImpedance, &Joint3D::SetLimitImpedance)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Limits")
+                                .AddVisibleWhen(limited_joint)
+                                .SetFixedContainerSize(5, {"min", "max", "width", "midpoint", "power"})))
+            .property("actuator_config", &Joint3D::GetActuatorConfig, &Joint3D::SetActuatorConfig)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Drive")
+                                .AddVisibleWhen(non_fixed_joint)))
+            .property("drive_mode", &Joint3D::GetDriveMode, &Joint3D::SetDriveMode)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Drive")
+                                .AddVisibleWhen(non_fixed_joint)))
+            .property("drive_stiffness", &Joint3D::GetDriveStiffness, &Joint3D::SetDriveStiffness)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Drive")
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)
+                                .SetVisibleWhen({non_fixed_joint, active_drive})))
+            .property("drive_damping", &Joint3D::GetDriveDamping, &Joint3D::SetDriveDamping)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Drive")
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)
+                                .SetVisibleWhen({non_fixed_joint, active_drive})))
+            .property("control_lower_limit", &Joint3D::GetControlLowerLimit, &Joint3D::SetControlLowerLimit)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Drive")
+                                .SetVisibleWhen({non_fixed_joint, active_drive})))
+            .property("control_upper_limit", &Joint3D::GetControlUpperLimit, &Joint3D::SetControlUpperLimit)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Drive")
+                                .SetVisibleWhen({non_fixed_joint, active_drive})))
+            .property("force_lower_limit", &Joint3D::GetForceLowerLimit, &Joint3D::SetForceLowerLimit)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Drive")
+                                .SetVisibleWhen({non_fixed_joint, active_drive})))
+            .property("force_upper_limit", &Joint3D::GetForceUpperLimit, &Joint3D::SetForceUpperLimit)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Drive")
+                                .SetVisibleWhen({non_fixed_joint, active_drive})))
+            .property("gear", &Joint3D::GetGear, &Joint3D::SetGear)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Drive")
+                                .SetVisibleWhen({non_fixed_joint, active_drive})))
             .property("affine_actuator_enabled", &Joint3D::IsAffineActuatorEnabled,
-                      &Joint3D::SetAffineActuatorEnabled)
+                      &Joint3D::SetAffineActuatorEnabled)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Affine Actuator", false)
+                                .AddVisibleWhen(non_fixed_joint)))
             .property("affine_actuator_control_gain", &Joint3D::GetAffineActuatorControlGain,
-                      &Joint3D::SetAffineActuatorControlGain)
+                      &Joint3D::SetAffineActuatorControlGain)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Affine Actuator", false)
+                                .SetVisibleWhen({non_fixed_joint, affine_enabled})))
             .property("affine_actuator_force_offset", &Joint3D::GetAffineActuatorForceOffset,
-                      &Joint3D::SetAffineActuatorForceOffset)
+                      &Joint3D::SetAffineActuatorForceOffset)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Affine Actuator", false)
+                                .SetVisibleWhen({non_fixed_joint, affine_enabled})))
             .property("affine_actuator_position_gain", &Joint3D::GetAffineActuatorPositionGain,
-                      &Joint3D::SetAffineActuatorPositionGain)
+                      &Joint3D::SetAffineActuatorPositionGain)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Affine Actuator", false)
+                                .SetVisibleWhen({non_fixed_joint, affine_enabled})))
             .property("affine_actuator_velocity_gain", &Joint3D::GetAffineActuatorVelocityGain,
-                      &Joint3D::SetAffineActuatorVelocityGain)
+                      &Joint3D::SetAffineActuatorVelocityGain)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Affine Actuator", false)
+                                .SetVisibleWhen({non_fixed_joint, affine_enabled})))
             .property("affine_actuator_inherit_range", &Joint3D::GetAffineActuatorInheritRange,
-                      &Joint3D::SetAffineActuatorInheritRange);
+                      &Joint3D::SetAffineActuatorInheritRange)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Affine Actuator", false)
+                                .SetVisibleWhen({non_fixed_joint, affine_enabled})));
 
 };

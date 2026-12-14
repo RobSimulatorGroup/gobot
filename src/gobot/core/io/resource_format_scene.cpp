@@ -1603,15 +1603,24 @@ void ResourceFormatSaverSceneInstance::FindResources(const Variant &variant, boo
     } else if (type_category == TypeCategory::Array) {
         auto view = variant.create_sequential_view();
         for (auto& item : view) {
-            const Variant &v = item.extract_wrapped_value();
+            const Type item_type = item.get_type();
+            const Variant v = (item_type.is_wrapper() && !IsRefWrapperType(item_type))
+                    ? item.extract_wrapped_value()
+                    : item;
             FindResources(v);
         }
     } else if (type_category == TypeCategory::Dictionary) {
         auto view = variant.create_associative_view();
         for (auto& [key, value] : view) {
-            const Variant &k = key.extract_wrapped_value();
+            const Type key_type = key.get_type();
+            const Variant k = (key_type.is_wrapper() && !IsRefWrapperType(key_type))
+                    ? key.extract_wrapped_value()
+                    : key;
             FindResources(k);
-            const Variant &v = value.extract_wrapped_value();
+            const Type val_type = value.get_type();
+            const Variant v = (val_type.is_wrapper() && !IsRefWrapperType(val_type))
+                    ? value.extract_wrapped_value()
+                    : value;
             FindResources(v);
         }
     }  else if (type_category == TypeCategory::Compound) {

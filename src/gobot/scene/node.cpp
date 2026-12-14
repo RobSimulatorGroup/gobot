@@ -1530,16 +1530,16 @@ void Node::ReapplyTargetProperties(
     }
 }
 
-bool Node::ApplyValidatedOverrideValue(
-        Node* target_node,
+bool Node::ApplyValidatedPropertyValue(
+        Object* target_object,
         const std::string& property,
         const Variant& value,
         Variant* out_effective_value) {
-    if (target_node == nullptr || property.empty() || !value.is_valid()) {
+    if (target_object == nullptr || property.empty() || !value.is_valid()) {
         return false;
     }
 
-    const Type target_type = Object::GetDerivedTypeByInstance(Instance(target_node));
+    const Type target_type = Object::GetDerivedTypeByInstance(Instance(target_object));
     const Property reflected_property = target_type.get_property(property);
     if (!reflected_property.is_valid() || reflected_property.is_readonly()) {
         return false;
@@ -1589,7 +1589,7 @@ bool Node::ApplyValidatedOverrideValue(
     }
 
     Variant accepted_value = stored_value;
-    if (!target_node->ValidatePropertyValue(property, stored_value, &accepted_value)) {
+    if (!target_object->ValidatePropertyValue(property, stored_value, &accepted_value)) {
         return false;
     }
     if (!accepted_value.is_valid()) {
@@ -1616,22 +1616,23 @@ bool Node::ApplyValidatedOverrideValue(
         return false;
     }
 
-    const Variant before_value = target_node->Get(property);
-    if (!target_node->Set(property, accepted_value)) {
+    const Variant before_value = target_object->Get(property);
+    if (!target_object->Set(property, accepted_value)) {
         return false;
     }
 
-    const Variant after_value = target_node->Get(property);
+    const Variant after_value = target_object->Get(property);
     bool matches_expected = true;
     if (after_value.is_valid()) {
         if (!PackedScene::VariantHasOnlyFiniteNumbers(after_value)) {
             if (before_value.is_valid()) {
-                target_node->Set(property, before_value);
+                target_object->Set(property, before_value);
             }
             return false;
         }
         matches_expected = VariantValuesEquivalent(after_value, accepted_value);
-        if (!matches_expected && VariantValuesEquivalent(after_value, before_value)) {
+        if (!matches_expected &&
+            VariantValuesEquivalent(after_value, before_value)) {
             return false;
         }
     }
@@ -1640,6 +1641,14 @@ bool Node::ApplyValidatedOverrideValue(
         *out_effective_value = matches_expected ? std::move(accepted_value) : after_value;
     }
     return true;
+}
+
+bool Node::ApplyValidatedOverrideValue(
+        Node* target_node,
+        const std::string& property,
+        const Variant& value,
+        Variant* out_effective_value) {
+    return ApplyValidatedPropertyValue(target_node, property, value, out_effective_value);
 }
 
 void Node::StorePropertyOverrideRecord(
@@ -1789,14 +1798,7 @@ bool Node::ValidatePropertyValue(
         const std::string& property_name,
         const Variant& value,
         Variant* out_accepted_value) const {
-    (void)property_name;
-    if (!value.is_valid()) {
-        return false;
-    }
-    if (out_accepted_value != nullptr) {
-        *out_accepted_value = value;
-    }
-    return true;
+    return Object::ValidatePropertyValue(property_name, value, out_accepted_value);
 }
 
 void Node::CollectDependentProperties(
@@ -1854,17 +1856,95 @@ bool Node::CanEditChildren(const Node* child, std::string* out_reason) const {
     return true;
 }
 
+namespace {
+
+struct DependentPropertiesUndoState : public NodePropertyUndoState {
+    struct Entry {
+        std::string property_name;
+        Variant value;
+        int restore_priority{PropertyInfo::kDefaultRestorePriority};
+    };
+
+    std::vector<Entry> entries;
+};
+
+} // namespace
+
 std::unique_ptr<NodePropertyUndoState> Node::CapturePropertyUndoState(
         const std::string& property_name) const {
-    (void)property_name;
-    return nullptr;
+    if (property_name.empty()) {
+        return nullptr;
+    }
+
+    std::vector<std::string> queue = {property_name};
+    std::unordered_set<std::string> visited = {property_name};
+    std::vector<std::string> collected;
+
+    for (std::size_t head = 0; head < queue.size(); ++head) {
+        std::vector<std::string> direct_dependents;
+        CollectDependentProperties(queue[head], &direct_dependents);
+        for (const auto& dep : direct_dependents) {
+            if (visited.insert(dep).second) {
+                collected.push_back(dep);
+                queue.push_back(dep);
+            }
+        }
+    }
+
+    if (collected.empty()) {
+        return nullptr;
+    }
+
+    const Type target_type = Object::GetDerivedTypeByInstance(Instance(const_cast<Node*>(this)));
+    if (!target_type.is_valid()) {
+        return nullptr;
+    }
+
+    auto state = std::make_unique<DependentPropertiesUndoState>();
+    state->entries.reserve(collected.size());
+    for (const auto& dep_name : collected) {
+        const Property prop = target_type.get_property(dep_name);
+        if (!prop.is_valid() || prop.is_readonly()) {
+            continue;
+        }
+        Variant value = Get(dep_name);
+        if (!value.is_valid()) {
+            continue;
+        }
+        const PropertyInfo info = GetNodePropertyInfo(prop);
+        state->entries.push_back({dep_name, std::move(value), info.restore_priority});
+    }
+
+    if (state->entries.empty()) {
+        return nullptr;
+    }
+
+    std::stable_sort(state->entries.begin(),
+                     state->entries.end(),
+                     [](const DependentPropertiesUndoState::Entry& a,
+                        const DependentPropertiesUndoState::Entry& b) {
+                         if (a.restore_priority != b.restore_priority) {
+                             return a.restore_priority < b.restore_priority;
+                         }
+                         return a.property_name < b.property_name;
+                     });
+    return state;
 }
 
 void Node::RestorePropertyUndoState(
         const std::string& property_name,
         const NodePropertyUndoState& state) {
     (void)property_name;
-    (void)state;
+    if (Node::IsInsideSceneInstance(this)) {
+        return;
+    }
+    const auto* dep_state = dynamic_cast<const DependentPropertiesUndoState*>(&state);
+    if (dep_state == nullptr) {
+        return;
+    }
+    for (const auto& entry : dep_state->entries) {
+        Set(entry.property_name, entry.value);
+    }
 }
 
 void Node::OnSceneInstantiated() {

@@ -99,6 +99,17 @@ bool IsRefWrapper(const Type& type) {
     return raw_type.is_wrapper() && raw_type.get_wrapper_holder_type() == WrapperHolderType::Ref;
 }
 
+Variant UnwrapContainerElement(const Variant& item) {
+    if (!item.is_valid()) {
+        return item;
+    }
+    const Type item_type = item.get_type();
+    if (item_type.is_wrapper() && !IsRefWrapper(item_type)) {
+        return item.extract_wrapped_value();
+    }
+    return item;
+}
+
 template <typename Scalar>
 bool IsValidMatrixDataDimensions(const MatrixData<Scalar>& data) {
     if (data.rows < 0 || data.cols < 0) {
@@ -224,13 +235,8 @@ void VariantSerializer::WriteArray(const VariantListView& view,
         if (item.is_sequential_container()) {
             WriteArray(item.create_sequential_view(), value, resource_format_saver);
         } else {
-            Variant wrapped_var = item.extract_wrapped_value();
-            Type value_type = wrapped_var.get_type();
-            if (value_type.is_arithmetic() || value_type == Type::get<std::string>() || value_type.is_enumeration()) {
-                WriteAtomicTypesToJson(value_type, wrapped_var, value);
-            } else { // object
-                ToJsonRecursively(wrapped_var, value, resource_format_saver);
-            }
+            const Variant elem_var = UnwrapContainerElement(item);
+            WriteVariant(elem_var, value, resource_format_saver);
         }
         writer.emplace_back(value);
     }
@@ -244,14 +250,14 @@ void VariantSerializer::WriteAssociativeContainer(const VariantMapView& view,
     if (view.is_key_only_type()) {
         for (auto& item : view) {
             Json value;
-            WriteVariant(item.first.extract_wrapped_value(), value, resource_format_saver);
+            WriteVariant(UnwrapContainerElement(item.first), value, resource_format_saver);
             writer.emplace_back(value);
         }
     } else {
         for (auto& item : view) {
             Json node;
-            WriteVariant(item.first.extract_wrapped_value(), node["key"], resource_format_saver);
-            WriteVariant(item.second.extract_wrapped_value(), node["value"], resource_format_saver);
+            WriteVariant(UnwrapContainerElement(item.first), node["key"], resource_format_saver);
+            WriteVariant(UnwrapContainerElement(item.second), node["value"], resource_format_saver);
             writer.emplace_back(node);
         }
     }
@@ -485,13 +491,19 @@ bool VariantSerializer::WriteArrayRecursively(VariantListView& view,
         const Json& item = json_array_value[i];
         Variant element = view.get_value(i);
         if (element_type.is_sequential_container()) {
-            auto nested = element.create_sequential_view();
-            if (!WriteArrayRecursively(nested, item, resource_format_loader)) {
+            Variant nested_value = element.get_type() != element_type && element.get_type().is_wrapper()
+                    ? element.extract_wrapped_value()
+                    : element;
+            auto nested = nested_value.create_sequential_view();
+            if (!WriteArrayRecursively(nested, item, resource_format_loader) ||
+                !view.set_value(i, nested_value)) {
                 return false;
             }
             continue;
         }
-        Variant value = element.get_type().is_wrapper() ? element.extract_wrapped_value() : element;
+        Variant value = element.get_type() != element_type && element.get_type().is_wrapper()
+                ? element.extract_wrapped_value()
+                : element;
         if (!JsonToVariant(value, item, resource_format_loader) ||
             !value.convert(element_type) || !view.set_value(i, value)) {
             return false;
@@ -703,7 +715,16 @@ bool VariantSerializer::JsonToVariant(Variant& variant,
         return false;
     }
     if (json.is_null()) {
-        return IsRefWrapper(variant.get_type());
+        const Type var_type = variant.get_type();
+        if (!IsRefWrapper(var_type)) {
+            return false;
+        }
+        Variant null_ref{Ref<Resource>()};
+        if (null_ref.get_type() != var_type && !null_ref.convert(var_type)) {
+            return false;
+        }
+        variant = std::move(null_ref);
+        return true;
     }
 
     auto type = variant.get_type();

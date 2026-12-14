@@ -335,10 +335,16 @@ public:
             const std::string& property_name,
             Variant* out_value) const;
 
-    virtual bool ValidatePropertyValue(
+    bool ValidatePropertyValue(
             const std::string& property_name,
             const Variant& value,
-            Variant* out_accepted_value = nullptr) const;
+            Variant* out_accepted_value = nullptr) const override;
+
+    static bool ApplyValidatedPropertyValue(
+            Object* target_object,
+            const std::string& property,
+            const Variant& value,
+            Variant* out_effective_value = nullptr);
 
     virtual void CollectDependentProperties(
             const std::string& property_name,

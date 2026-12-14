@@ -649,8 +649,14 @@ void DrawResourceMenu(PropertyDataModel* property_data_model) {
         return;
     }
 
-    const Ref<Resource> current = GetResourceRef(property_data_model->GetValue());
-    if (current.IsValid()) {
+    bool has_any_resource = false;
+    for (std::size_t i = 0; i < property_data_model->GetTargetCount(); ++i) {
+        if (GetResourceRef(property_data_model->GetValueForTarget(i)).IsValid()) {
+            has_any_resource = true;
+            break;
+        }
+    }
+    if (has_any_resource) {
         const bool can_make_unique = EditorPropertyResource::CanMakeUnique(property_data_model);
         if (!can_make_unique) {
             ImGui::BeginDisabled();
@@ -741,23 +747,57 @@ float GetAvailableResourceSlotWidth() {
     return std::max(1.0f, available_width);
 }
 
-void DrawResourceInspector(Resource* resource,
-                           PropertyDataModel* parent_property_model,
-                           const std::unordered_map<std::string, Variant>* default_values,
-                           const ResourceSharingInfo& sharing,
-                           ResourceInspectorContext& context) {
+} // namespace
+
+EditorPropertyResource::~EditorPropertyResource() {
+    ClearNestedEditorCache();
+}
+
+void EditorPropertyResource::ClearNestedEditorCache() {
+    for (auto& [_, entry] : nested_editors_) {
+        if (entry.editor != nullptr) {
+            Object::Delete(entry.editor);
+        }
+    }
+    nested_editors_.clear();
+    nested_variant_cache_.reset();
+    nested_resource_variant_ = Variant();
+    nested_resource_id_ = ObjectID{};
+}
+
+void EditorPropertyResource::RenderNestedResourceInspector(Resource* resource,
+                                                           const ResourceSharingInfo& sharing) {
     if (resource == nullptr) {
+        ClearNestedEditorCache();
         return;
     }
 
+    auto& context = GetResourceInspectorContext();
     if (context.depth > 4) {
+        ClearNestedEditorCache();
         ImGui::TextDisabled("Max nested resource depth reached.");
         return;
     }
 
     if (context.visited.contains(resource)) {
+        ClearNestedEditorCache();
         ImGui::TextDisabled("Recursive resource reference.");
         return;
+    }
+
+    const Type resource_type = resource->GetType();
+    if (nested_defaults_type_ != resource_type) {
+        ClearNestedEditorCache();
+        nested_defaults_type_ = resource_type;
+        nested_default_values_ = PropertyDataModel::CollectDefaultPropertyValues(resource_type);
+    }
+
+    const ObjectID resource_id = resource->GetInstanceId();
+    if (nested_resource_id_ != resource_id || nested_variant_cache_ == nullptr) {
+        ClearNestedEditorCache();
+        nested_resource_id_ = resource_id;
+        nested_resource_variant_ = Variant(resource);
+        nested_variant_cache_ = std::make_unique<VariantCache>(nested_resource_variant_);
     }
 
     const bool prev_locked = context.inherited_shared_lock;
@@ -770,8 +810,7 @@ void DrawResourceInspector(Resource* resource,
     context.visited.insert(resource);
     context.depth++;
 
-    Variant resource_variant(resource);
-    VariantCache cache(resource_variant);
+    VariantCache& cache = *nested_variant_cache_;
     const auto properties = GetEditableResourceProperties(cache.type);
 
     ImGui::PushID(resource);
@@ -801,37 +840,125 @@ void DrawResourceInspector(Resource* resource,
                                        ? "Shared resource — click Make Unique to edit sub-properties."
                                        : lock_reason.c_str());
             ImGui::PopStyleColor();
-            if (parent_property_model != nullptr && EditorPropertyResource::CanMakeUnique(parent_property_model)) {
+            if (property_data_model_ != nullptr && EditorPropertyResource::CanMakeUnique(property_data_model_)) {
                 if (ImGui::SmallButton(ICON_MDI_CONTENT_DUPLICATE " Make Unique")) {
-                    EditorPropertyResource::MakeUnique(parent_property_model);
+                    EditorPropertyResource::MakeUnique(property_data_model_);
                 }
             }
         }
         if (properties.empty()) {
             ImGui::TextDisabled("No editable properties.");
+            for (auto& [_, entry] : nested_editors_) {
+                if (entry.editor != nullptr) {
+                    Object::Delete(entry.editor);
+                }
+            }
+            nested_editors_.clear();
         } else {
             const ImVec2 body_min = ImGui::GetCursorScreenPos();
             ImGui::Indent(ImGui::GetStyle().IndentSpacing * 0.75f);
+
+            struct NestedGroupBucket {
+                std::string name;
+                bool default_open{true};
+                std::vector<Property> props;
+            };
+            std::vector<Property> ungrouped_props;
+            std::vector<NestedGroupBucket> grouped_props;
+            std::unordered_map<std::string, std::size_t> group_indices;
+
             for (const auto& property : properties) {
                 if (!ShouldShowNestedResourceProperty(resource, property)) {
                     continue;
                 }
-
-                auto editor = EditorInspectorDefaultPlugin::GetEditorForProperty(
-                        std::make_unique<PropertyDataModel>(
-                                cache,
-                                property,
-                                default_values,
-                                lock_subfields,
-                                lock_reason,
-                                context.runtime_mode));
-                if (editor == nullptr) {
+                PropertyInfo prop_info;
+                if (const Variant meta = property.get_metadata(PROPERTY_INFO_KEY); meta.is_valid()) {
+                    prop_info = meta.get_value<PropertyInfo>();
+                }
+                if (!PropertyDataModel::EvaluateVisibleWhen(cache.instance, prop_info)) {
                     continue;
                 }
-
-                editor->OnImGui();
-                Object::Delete(editor);
+                if (prop_info.group.empty()) {
+                    ungrouped_props.push_back(property);
+                } else {
+                    auto it = group_indices.find(prop_info.group);
+                    if (it == group_indices.end()) {
+                        group_indices.emplace(prop_info.group, grouped_props.size());
+                        grouped_props.push_back({prop_info.group, prop_info.group_default_open, {property}});
+                    } else {
+                        grouped_props[it->second].props.push_back(property);
+                    }
+                }
             }
+
+            std::unordered_set<std::string> active_prop_names;
+            auto render_property = [&](const Property& property) {
+                const std::string prop_name(property.get_name().data());
+                active_prop_names.insert(prop_name);
+                auto it = nested_editors_.find(prop_name);
+                const bool needs_rebuild =
+                        it == nested_editors_.end() ||
+                        it->second.editor == nullptr ||
+                        it->second.lock_subfields != lock_subfields ||
+                        it->second.lock_reason != lock_reason ||
+                        it->second.runtime_mode != context.runtime_mode;
+                if (needs_rebuild) {
+                    if (it != nested_editors_.end() && it->second.editor != nullptr) {
+                        Object::Delete(it->second.editor);
+                        it->second.editor = nullptr;
+                    }
+                    ImGuiNode* editor = EditorInspectorDefaultPlugin::GetEditorForProperty(
+                            std::make_unique<PropertyDataModel>(
+                                    cache,
+                                    property,
+                                    &nested_default_values_,
+                                    lock_subfields,
+                                    lock_reason,
+                                    context.runtime_mode));
+                    nested_editors_[prop_name] = NestedEditorEntry{
+                            editor,
+                            lock_subfields,
+                            lock_reason,
+                            context.runtime_mode};
+                    it = nested_editors_.find(prop_name);
+                }
+                if (it != nested_editors_.end() && it->second.editor != nullptr) {
+                    it->second.editor->OnImGui();
+                }
+            };
+
+            for (const auto& property : ungrouped_props) {
+                render_property(property);
+            }
+            for (const auto& bucket : grouped_props) {
+                ImGuiTreeNodeFlags group_flags = ImGuiTreeNodeFlags_Framed |
+                                                 ImGuiTreeNodeFlags_SpanAvailWidth |
+                                                 ImGuiTreeNodeFlags_FramePadding;
+                if (bucket.default_open) {
+                    group_flags |= ImGuiTreeNodeFlags_DefaultOpen;
+                }
+                const std::string group_id = fmt::format("{}##NestedResGroup_{}", bucket.name, fmt::ptr(resource));
+                if (ImGui::TreeNodeEx(group_id.c_str(), group_flags)) {
+                    ImGui::Indent(ImGui::GetStyle().IndentSpacing * 0.5f);
+                    for (const auto& property : bucket.props) {
+                        render_property(property);
+                    }
+                    ImGui::Unindent(ImGui::GetStyle().IndentSpacing * 0.5f);
+                    ImGui::TreePop();
+                }
+            }
+
+            for (auto it = nested_editors_.begin(); it != nested_editors_.end();) {
+                if (!active_prop_names.contains(it->first)) {
+                    if (it->second.editor != nullptr) {
+                        Object::Delete(it->second.editor);
+                    }
+                    it = nested_editors_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+
             ImGui::Unindent(ImGui::GetStyle().IndentSpacing * 0.75f);
             const ImVec2 body_max = {
                     ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x,
@@ -849,7 +976,29 @@ void DrawResourceInspector(Resource* resource,
     context.inherited_shared_reason = prev_reason;
 }
 
-} // namespace
+std::vector<std::string> EditorPropertyResource::GetVisibleNestedPropertyNames(const Resource* resource) {
+    std::vector<std::string> names;
+    if (resource == nullptr) {
+        return names;
+    }
+    Variant resource_variant(const_cast<Resource*>(resource));
+    VariantCache cache(resource_variant);
+    const auto properties = GetEditableResourceProperties(cache.type);
+    for (const auto& property : properties) {
+        if (!ShouldShowNestedResourceProperty(resource, property)) {
+            continue;
+        }
+        PropertyInfo prop_info;
+        if (const Variant meta = property.get_metadata(PROPERTY_INFO_KEY); meta.is_valid()) {
+            prop_info = meta.get_value<PropertyInfo>();
+        }
+        if (!PropertyDataModel::EvaluateVisibleWhen(cache.instance, prop_info)) {
+            continue;
+        }
+        names.emplace_back(property.get_name().data());
+    }
+    return names;
+}
 
 ResourceSharingInfo EditorPropertyResource::InspectResourceSharing(
         const Resource* resource,
@@ -996,20 +1145,73 @@ bool EditorPropertyResource::CanMakeUnique(const PropertyDataModel* property_dat
         return false;
     }
 
-    const Ref<Resource> current = GetResourceRef(property_data_model->GetValue());
-    if (!current.IsValid()) {
-        return false;
+    for (std::size_t i = 0; i < property_data_model->GetTargetCount(); ++i) {
+        if (property_data_model->IsTargetReadOnly(i)) {
+            continue;
+        }
+        const Ref<Resource> current = GetResourceRef(property_data_model->GetValueForTarget(i));
+        if (!current.IsValid()) {
+            continue;
+        }
+        if (dynamic_pointer_cast<PackedScene>(current).IsValid() ||
+            dynamic_pointer_cast<PythonScript>(current).IsValid()) {
+            continue;
+        }
+        return true;
     }
-    if (dynamic_pointer_cast<PackedScene>(current).IsValid() ||
-        dynamic_pointer_cast<PythonScript>(current).IsValid()) {
-        return false;
-    }
-    return true;
+    return false;
 }
 
 bool EditorPropertyResource::MakeUnique(PropertyDataModel* property_data_model) {
     if (!CanMakeUnique(property_data_model)) {
         return false;
+    }
+
+    if (property_data_model->IsMultiTarget()) {
+        const Type prop_type = property_data_model->GetValueType();
+        std::unordered_set<ObjectID> all_created_ids;
+        const bool ok = property_data_model->ApplyPerTargetValues(
+                [&](std::size_t target_index, Variant* out_value) -> PropertyTargetApplyDecision {
+                    const Ref<Resource> current = GetResourceRef(
+                            property_data_model->GetValueForTarget(target_index));
+                    if (!current.IsValid() ||
+                        dynamic_pointer_cast<PackedScene>(current).IsValid() ||
+                        dynamic_pointer_cast<PythonScript>(current).IsValid()) {
+                        return PropertyTargetApplyDecision::Skip;
+                    }
+                    const bool runtime_target = property_data_model->IsTargetRuntime(target_index);
+                    std::unordered_set<ObjectID> created_ids;
+                    Ref<Resource> unique_copy = runtime_target
+                            ? current->CloneCollectingCreatedIds(true, &created_ids)
+                            : current->Clone(true);
+                    if (!unique_copy.IsValid()) {
+                        return PropertyTargetApplyDecision::Abort;
+                    }
+                    Variant v(unique_copy);
+                    if (v.get_type() != prop_type && !v.convert(prop_type)) {
+                        return PropertyTargetApplyDecision::Abort;
+                    }
+                    if (runtime_target) {
+                        all_created_ids.insert(created_ids.begin(), created_ids.end());
+                    }
+                    *out_value = std::move(v);
+                    return PropertyTargetApplyDecision::Write;
+                },
+                fmt::format("Make Unique {} ({} nodes)",
+                            property_data_model->GetPropertyName(),
+                            property_data_model->GetTargetCount()),
+                false,
+                0);
+        if (ok && !all_created_ids.empty()) {
+            if (Editor* editor = Editor::GetInstanceOrNull(); editor != nullptr) {
+                for (const ObjectID created_id : all_created_ids) {
+                    if (const auto* res = Object::PointerCastTo<Resource>(ObjectDB::GetInstance(created_id))) {
+                        editor->RegisterRuntimeResource(res);
+                    }
+                }
+            }
+        }
+        return ok;
     }
 
     const Ref<Resource> current = GetResourceRef(property_data_model->GetValue());
@@ -1050,15 +1252,44 @@ bool EditorPropertyResource::ClearResource(PropertyDataModel* property_data_mode
         return false;
     }
 
-    const Ref<Resource> current = GetResourceRef(property_data_model->GetValue());
-    if (!current.IsValid()) {
+    bool any_non_null = false;
+    for (std::size_t i = 0; i < property_data_model->GetTargetCount(); ++i) {
+        if (!property_data_model->IsTargetReadOnly(i) &&
+            GetResourceRef(property_data_model->GetValueForTarget(i)).IsValid()) {
+            any_non_null = true;
+            break;
+        }
+    }
+    if (!any_non_null) {
         return false;
+    }
+
+    if (property_data_model->IsMultiTarget()) {
+        Variant empty_ref(Ref<Resource>{});
+        const Type prop_type = property_data_model->GetValueType();
+        if (empty_ref.get_type() != prop_type && !empty_ref.convert(prop_type)) {
+            return false;
+        }
+        return property_data_model->ApplyPerTargetValues(
+                [&](std::size_t target_index, Variant* out_value) -> PropertyTargetApplyDecision {
+                    if (!GetResourceRef(property_data_model->GetValueForTarget(target_index)).IsValid()) {
+                        return PropertyTargetApplyDecision::Skip;
+                    }
+                    *out_value = empty_ref;
+                    return PropertyTargetApplyDecision::Write;
+                },
+                fmt::format("Clear {} ({} nodes)",
+                            property_data_model->GetPropertyName(),
+                            property_data_model->GetTargetCount()),
+                false,
+                0);
     }
 
     return AssignResourceVariant(property_data_model, Variant(Ref<Resource>()), false);
 }
 
 void EditorPropertyResource::OnImGuiContent() {
+    const bool mixed = property_data_model_->HasMixedValues();
     Ref<Resource> resource = GetResourceRef(property_data_model_->GetValue());
     const float dropdown_width = ImGui::GetFrameHeight();
     const float available_width = GetAvailableResourceSlotWidth();
@@ -1068,7 +1299,9 @@ void EditorPropertyResource::OnImGuiContent() {
                                       ImGui::GetStyle().ItemSpacing.x);
 
     std::string slot_label;
-    if (!resource.IsValid()) {
+    if (mixed) {
+        slot_label = "— (mixed)";
+    } else if (!resource.IsValid()) {
         slot_label = "<empty>";
     } else {
         slot_label = std::string(GetTypeIcon(resource->GetType())) + "  " +
@@ -1082,7 +1315,8 @@ void EditorPropertyResource::OnImGuiContent() {
     }
 
     DrawClippedResourceSlot(slot_label.c_str(), {slot_width, ImGui::GetFrameHeight()});
-    if (resource.IsValid() && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
+    if ((mixed || resource.IsValid()) &&
+        ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
         ImGui::BeginTooltip();
         ImGui::TextUnformatted(slot_label.c_str());
         ImGui::EndTooltip();
@@ -1099,7 +1333,13 @@ void EditorPropertyResource::End() {
 
     EditorBuiltInProperty::End();
 
+    if (property_data_model_->IsMultiTarget()) {
+        ClearNestedEditorCache();
+        return;
+    }
+
     if (!resource.IsValid()) {
+        ClearNestedEditorCache();
         return;
     }
 
@@ -1144,18 +1384,8 @@ void EditorPropertyResource::End() {
         sharing = InspectRuntimeResourceSharing(resource.Get(), editor);
     }
 
-    const Type resource_type = resource->GetType();
-    if (nested_defaults_type_ != resource_type) {
-        nested_defaults_type_ = resource_type;
-        nested_default_values_ = PropertyDataModel::CollectDefaultPropertyValues(resource_type);
-    }
-
     ImGui::PushID(this);
-    DrawResourceInspector(resource.Get(),
-                          property_data_model_,
-                          &nested_default_values_,
-                          sharing,
-                          context);
+    RenderNestedResourceInspector(resource.Get(), sharing);
     ImGui::PopID();
 
     if (root_call) {

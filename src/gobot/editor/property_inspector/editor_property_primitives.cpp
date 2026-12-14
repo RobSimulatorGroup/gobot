@@ -7,14 +7,18 @@
 
 #include "gobot/editor/property_inspector/editor_property_primitives.hpp"
 #include "gobot/editor/editor.hpp"
-#include "gobot/scene/joint_3d.hpp"
 #include "imgui_stdlib.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "gobot/log.hpp"
 #include "imgui_extension/file_browser/ImFileBrowser.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <type_traits>
 
 namespace gobot {
 namespace {
@@ -28,158 +32,292 @@ bool InputScalarCommit(const char* id,
     return enter_pressed || ImGui::IsItemDeactivatedAfterEdit();
 }
 
-Joint3D* GetJoint3DPropertyHolder(PropertyDataModel* model) {
-    if (!model) {
-        return nullptr;
+void DrawUnitSuffix(const std::string& unit) {
+    if (unit.empty()) {
+        return;
     }
-
-    auto* object = model->GetVariantCache().object;
-    return Object::PointerCastTo<Joint3D>(object);
-}
-
-bool IsAngularJoint(JointType joint_type) {
-    return joint_type == JointType::Revolute || joint_type == JointType::Continuous;
-}
-
-bool IsJointPositionProperty(const std::string& property_name) {
-    return property_name == "joint_position" ||
-           property_name == "lower_limit" ||
-           property_name == "upper_limit";
-}
-
-double JointValueToDisplay(JointType joint_type,
-                           const std::string& property_name,
-                           double value) {
-    if ((IsJointPositionProperty(property_name) || property_name == "velocity_limit") &&
-        IsAngularJoint(joint_type)) {
-        return RAD_TO_DEG(static_cast<RealType>(value));
-    }
-
-    return value;
-}
-
-double JointValueFromDisplay(JointType joint_type,
-                             const std::string& property_name,
-                             double value) {
-    if ((IsJointPositionProperty(property_name) || property_name == "velocity_limit") &&
-        IsAngularJoint(joint_type)) {
-        return DEG_TO_RAD(static_cast<RealType>(value));
-    }
-
-    return value;
-}
-
-const char* JointPropertyUnit(JointType joint_type, const std::string& property_name) {
-    if (IsJointPositionProperty(property_name)) {
-        if (IsAngularJoint(joint_type)) {
-            return "deg";
-        }
-        if (joint_type == JointType::Prismatic) {
-            return "m";
-        }
-    }
-
-    if (property_name == "velocity_limit") {
-        if (IsAngularJoint(joint_type)) {
-            return "deg/s";
-        }
-        if (joint_type == JointType::Prismatic) {
-            return "m/s";
-        }
-    }
-
-    if (property_name == "effort_limit") {
-        if (IsAngularJoint(joint_type)) {
-            return "Nm";
-        }
-        if (joint_type == JointType::Prismatic) {
-            return "N";
-        }
-    }
-
-    return "";
-}
-
-bool JointPropertyHasUnlimitedDisplay(JointType joint_type, const std::string& property_name) {
-    return joint_type == JointType::Continuous &&
-           (property_name == "lower_limit" || property_name == "upper_limit");
-}
-
-bool DrawUnitInput(const char* id,
-                   ImGuiDataType data_type,
-                   void* value,
-                   const char* unit,
-                   const char* format = nullptr) {
     const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
-    const float unit_width = (unit && unit[0] != '\0') ? ImGui::CalcTextSize(unit).x + spacing : 0.0f;
-    const float input_width = std::max(1.0f, ImGui::GetContentRegionAvail().x - unit_width);
-
-    ImGui::SetNextItemWidth(input_width);
-    const bool commit = InputScalarCommit(id, data_type, value, format);
-    if (unit && unit[0] != '\0') {
-        ImGui::SameLine(0.0f, spacing);
-        ImGui::TextDisabled("%s", unit);
-    }
-    return commit;
+    ImGui::SameLine(0.0f, spacing);
+    ImGui::TextDisabled("%s", unit.c_str());
 }
 
-bool DrawReadonlyUnitText(const char* id, const char* text, const char* unit) {
+float ComputeScalarInputWidth(const std::string& unit) {
     const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
-    const float unit_width = (unit && unit[0] != '\0') ? ImGui::CalcTextSize(unit).x + spacing : 0.0f;
-    const float input_width = std::max(1.0f, ImGui::GetContentRegionAvail().x - unit_width);
-
-    ImGui::SetNextItemWidth(input_width);
-    ImGui::BeginDisabled();
-    ImGui::InputText(id, const_cast<char*>(text), std::strlen(text), ImGuiInputTextFlags_ReadOnly);
-    ImGui::EndDisabled();
-    if (unit && unit[0] != '\0') {
-        ImGui::SameLine(0.0f, spacing);
-        ImGui::TextDisabled("%s", unit);
-    }
-    return false;
+    const float unit_width = unit.empty() ? 0.0f : (ImGui::CalcTextSize(unit.c_str()).x + spacing);
+    return std::max(1.0f, ImGui::GetContentRegionAvail().x - unit_width);
 }
 
-bool DrawJointFloatProperty(PropertyDataModel* model, TypeCategory type_category) {
-    auto* joint = GetJoint3DPropertyHolder(model);
-    if (!joint) {
+template <typename T>
+T ClampDoubleToType(double v) {
+    const double lo = static_cast<double>(std::numeric_limits<T>::lowest());
+    const double hi = static_cast<double>(std::numeric_limits<T>::max());
+    return static_cast<T>(std::clamp(v, lo, hi));
+}
+
+bool ParseStrictDouble(const std::string& text, double* out_value) {
+    const char* begin = text.c_str();
+    while (*begin == ' ' || *begin == '\t') {
+        ++begin;
+    }
+    if (*begin == '\0') {
         return false;
     }
-
-    const std::string& property_name = model->GetPropertyName();
-    if (!IsJointPositionProperty(property_name) &&
-        property_name != "velocity_limit" &&
-        property_name != "effort_limit") {
+    char* end = nullptr;
+    const double parsed = std::strtod(begin, &end);
+    if (end == begin || !std::isfinite(parsed)) {
         return false;
     }
-
-    const JointType joint_type = joint->GetJointType();
-    const char* unit = JointPropertyUnit(joint_type, property_name);
-    if (JointPropertyHasUnlimitedDisplay(joint_type, property_name)) {
-        DrawReadonlyUnitText("##joint_unlimited", "unlimited", unit);
-        return true;
+    while (*end == ' ' || *end == '\t') {
+        ++end;
     }
-
-    if (type_category == TypeCategory::Float) {
-        float value = static_cast<float>(JointValueToDisplay(joint_type, property_name, model->GetValue().to_float()));
-        if (DrawUnitInput("##joint_float", ImGuiDataType_Float, &value, unit, "%.6g")) {
-            model->SetValue(static_cast<float>(JointValueFromDisplay(joint_type, property_name, value)));
-        }
-    } else if (type_category == TypeCategory::Double) {
-        double value = JointValueToDisplay(joint_type, property_name, model->GetValue().to_double());
-        if (DrawUnitInput("##joint_double", ImGuiDataType_Double, &value, unit, "%.6g")) {
-            model->SetValue(JointValueFromDisplay(joint_type, property_name, value));
-        }
+    if (*end != '\0') {
+        return false;
     }
-
+    if (out_value != nullptr) {
+        *out_value = parsed;
+    }
     return true;
+}
+
+template <typename T>
+void DrawIntegerScalarEditor(PropertyDataModel* model,
+                             const std::string& widget_id,
+                             ImGuiDataType data_type,
+                             T value,
+                             std::uint64_t* active_gesture_id,
+                             std::string* mixed_input_buf) {
+    const PropertyInfo& info = model->GetPropertyInfo();
+    const PropertyDisplayUnit display_unit = model->GetDisplayUnit();
+    if (display_unit.has_conflict) {
+        ImGui::BeginDisabled();
+        char buf[] = "<mixed units>";
+        ImGui::InputText(widget_id.c_str(), buf, sizeof(buf), ImGuiInputTextFlags_ReadOnly);
+        ImGui::EndDisabled();
+        return;
+    }
+
+    ImGui::SetNextItemWidth(ComputeScalarInputWidth(display_unit.unit));
+    const bool gesture_active = active_gesture_id != nullptr && *active_gesture_id != 0;
+    if (model->HasMixedValues() && mixed_input_buf != nullptr && !gesture_active) {
+        const bool enter = ImGui::InputTextWithHint(
+                (widget_id + "_mixed").c_str(),
+                "— (mixed)",
+                mixed_input_buf,
+                ImGuiInputTextFlags_EnterReturnsTrue);
+        const bool deactivated = ImGui::IsItemDeactivatedAfterEdit();
+        DrawUnitSuffix(display_unit.unit);
+        if ((enter || deactivated) && !mixed_input_buf->empty()) {
+            double parsed = 0.0;
+            if (ParseStrictDouble(*mixed_input_buf, &parsed)) {
+                T next_val = ClampDoubleToType<T>(std::llround(parsed));
+                if (info.range.has_value() && info.range->clamp_input) {
+                    if (info.range->min.has_value() && std::isfinite(*info.range->min)) {
+                        next_val = std::max(next_val, ClampDoubleToType<T>(*info.range->min));
+                    }
+                    if (info.range->max.has_value() && std::isfinite(*info.range->max)) {
+                        next_val = std::min(next_val, ClampDoubleToType<T>(*info.range->max));
+                    }
+                }
+                model->SetValue(next_val, false, 0);
+            }
+            mixed_input_buf->clear();
+        }
+        if (!ImGui::IsItemActive()) {
+            mixed_input_buf->clear();
+        }
+        return;
+    }
+
+    bool committed = false;
+    bool continuous_edit = false;
+    if (info.range.has_value()) {
+        const PropertyRange& range = *info.range;
+        const bool has_min = range.min.has_value() && std::isfinite(*range.min);
+        const bool has_max = range.max.has_value() && std::isfinite(*range.max);
+        T min_v = has_min ? ClampDoubleToType<T>(*range.min) : std::numeric_limits<T>::lowest();
+        T max_v = has_max ? ClampDoubleToType<T>(*range.max) : std::numeric_limits<T>::max();
+        const ImGuiSliderFlags slider_flags = range.clamp_input ? ImGuiSliderFlags_AlwaysClamp : ImGuiSliderFlags_None;
+
+        if (range.use_slider && has_min && has_max) {
+            committed = ImGui::SliderScalar(widget_id.c_str(), data_type, &value, &min_v, &max_v, nullptr, slider_flags);
+            continuous_edit = true;
+        } else if (range.step > 0.0) {
+            const float speed = static_cast<float>(std::max(0.01, range.step));
+            const void* p_min = has_min ? static_cast<const void*>(&min_v) : nullptr;
+            const void* p_max = has_max ? static_cast<const void*>(&max_v) : nullptr;
+            committed = ImGui::DragScalar(widget_id.c_str(), data_type, &value, speed, p_min, p_max, nullptr, slider_flags);
+            continuous_edit = true;
+        } else {
+            committed = InputScalarCommit(widget_id.c_str(), data_type, &value);
+            if (committed && range.clamp_input) {
+                if (has_min && value < min_v) {
+                    value = min_v;
+                }
+                if (has_max && value > max_v) {
+                    value = max_v;
+                }
+            }
+        }
+    } else {
+        committed = InputScalarCommit(widget_id.c_str(), data_type, &value);
+    }
+
+    std::uint64_t gesture_id = 0;
+    if (continuous_edit && active_gesture_id != nullptr) {
+        if (ImGui::IsItemActivated() || (committed && *active_gesture_id == 0)) {
+            *active_gesture_id = PropertyDataModel::AllocateEditGestureId();
+        }
+        gesture_id = *active_gesture_id;
+        if (!ImGui::IsItemActive()) {
+            *active_gesture_id = 0;
+        }
+    }
+
+    DrawUnitSuffix(display_unit.unit);
+    if (committed) {
+        model->SetValue(value, continuous_edit, gesture_id);
+    }
+}
+
+template <typename T>
+void DrawFloatingScalarEditor(PropertyDataModel* model,
+                              const std::string& widget_id,
+                              ImGuiDataType data_type,
+                              T stored_value,
+                              std::uint64_t* active_gesture_id,
+                              std::string* mixed_input_buf) {
+    const PropertyInfo& info = model->GetPropertyInfo();
+    const PropertyDisplayUnit display_unit = model->GetDisplayUnit();
+    if (display_unit.has_conflict) {
+        ImGui::BeginDisabled();
+        char buf[] = "<mixed units>";
+        ImGui::InputText(widget_id.c_str(), buf, sizeof(buf), ImGuiInputTextFlags_ReadOnly);
+        ImGui::EndDisabled();
+        return;
+    }
+
+    ImGui::SetNextItemWidth(ComputeScalarInputWidth(display_unit.unit));
+    const bool gesture_active = active_gesture_id != nullptr && *active_gesture_id != 0;
+    if (model->HasMixedValues() && mixed_input_buf != nullptr && !gesture_active) {
+        const bool enter = ImGui::InputTextWithHint(
+                (widget_id + "_mixed").c_str(),
+                "— (mixed)",
+                mixed_input_buf,
+                ImGuiInputTextFlags_EnterReturnsTrue);
+        const bool deactivated = ImGui::IsItemDeactivatedAfterEdit();
+        DrawUnitSuffix(display_unit.unit);
+        if ((enter || deactivated) && !mixed_input_buf->empty()) {
+            double parsed_display = 0.0;
+            double next_stored = 0.0;
+            if (ParseStrictDouble(*mixed_input_buf, &parsed_display) &&
+                model->FromDisplayScalar(parsed_display, &next_stored)) {
+                if (info.range.has_value() && info.range->clamp_input) {
+                    if (info.range->min.has_value() && std::isfinite(*info.range->min)) {
+                        next_stored = std::max(next_stored, *info.range->min);
+                    }
+                    if (info.range->max.has_value() && std::isfinite(*info.range->max)) {
+                        next_stored = std::min(next_stored, *info.range->max);
+                    }
+                }
+                const T typed_stored = static_cast<T>(next_stored);
+                if (std::isfinite(typed_stored)) {
+                    model->SetValue(typed_stored, false, 0);
+                }
+            }
+            mixed_input_buf->clear();
+        }
+        if (!ImGui::IsItemActive()) {
+            mixed_input_buf->clear();
+        }
+        return;
+    }
+
+    T display_value = static_cast<T>(model->ToDisplayScalar(static_cast<double>(stored_value)));
+
+    bool committed = false;
+    bool continuous_edit = false;
+    if (info.range.has_value()) {
+        const PropertyRange& range = *info.range;
+        const bool has_min = range.min.has_value() && std::isfinite(*range.min);
+        const bool has_max = range.max.has_value() && std::isfinite(*range.max);
+        T min_v = has_min ? static_cast<T>(model->ToDisplayScalar(*range.min)) : std::numeric_limits<T>::lowest();
+        T max_v = has_max ? static_cast<T>(model->ToDisplayScalar(*range.max)) : std::numeric_limits<T>::max();
+        const ImGuiSliderFlags slider_flags = range.clamp_input ? ImGuiSliderFlags_AlwaysClamp : ImGuiSliderFlags_None;
+
+        if (range.use_slider && has_min && has_max) {
+            committed = ImGui::SliderScalar(
+                    widget_id.c_str(), data_type, &display_value, &min_v, &max_v, "%.6g", slider_flags);
+            continuous_edit = true;
+        } else if (range.step > 0.0) {
+            const double display_step = display_unit.radians_as_degrees
+                    ? range.step * (180.0 / 3.14159265358979323846)
+                    : range.step;
+            const float speed = static_cast<float>(std::max(1.0e-5, display_step));
+            const void* p_min = has_min ? static_cast<const void*>(&min_v) : nullptr;
+            const void* p_max = has_max ? static_cast<const void*>(&max_v) : nullptr;
+            committed = ImGui::DragScalar(
+                    widget_id.c_str(), data_type, &display_value, speed, p_min, p_max, "%.6g", slider_flags);
+            continuous_edit = true;
+        } else {
+            committed = InputScalarCommit(widget_id.c_str(), data_type, &display_value, "%.6g");
+            if (committed && range.clamp_input) {
+                if (has_min && display_value < min_v) {
+                    display_value = min_v;
+                }
+                if (has_max && display_value > max_v) {
+                    display_value = max_v;
+                }
+            }
+        }
+    } else {
+        committed = InputScalarCommit(widget_id.c_str(), data_type, &display_value, "%.6g");
+    }
+
+    std::uint64_t gesture_id = 0;
+    if (continuous_edit && active_gesture_id != nullptr) {
+        if (ImGui::IsItemActivated() || (committed && *active_gesture_id == 0)) {
+            *active_gesture_id = PropertyDataModel::AllocateEditGestureId();
+        }
+        gesture_id = *active_gesture_id;
+        if (!ImGui::IsItemActive()) {
+            *active_gesture_id = 0;
+        }
+    }
+
+    DrawUnitSuffix(display_unit.unit);
+    if (committed) {
+        double next_stored = 0.0;
+        if (model->FromDisplayScalar(static_cast<double>(display_value), &next_stored)) {
+            if (info.range.has_value() && info.range->clamp_input) {
+                if (info.range->min.has_value() && std::isfinite(*info.range->min)) {
+                    next_stored = std::max(next_stored, *info.range->min);
+                }
+                if (info.range->max.has_value() && std::isfinite(*info.range->max)) {
+                    next_stored = std::min(next_stored, *info.range->max);
+                }
+            }
+            const T typed_stored = static_cast<T>(next_stored);
+            if (std::isfinite(typed_stored)) {
+                model->SetValue(typed_stored, continuous_edit, gesture_id);
+            }
+        }
+    }
 }
 
 } // namespace
 
 void EditorPropertyBool::OnImGuiContent() {
-    auto value = property_data_model_->GetValue().to_bool();
-    if (ImGui::Checkbox(GetImGuiID().c_str(), &value)) {
-        property_data_model_->SetValue(value);
+    const bool mixed = property_data_model_->HasMixedValues();
+    bool value = mixed ? false : property_data_model_->GetValue().to_bool();
+    if (mixed) {
+        ImGui::PushItemFlag(ImGuiItemFlags_MixedValue, true);
+    }
+    const bool clicked = ImGui::Checkbox(GetImGuiID().c_str(), &value);
+    if (mixed) {
+        ImGui::PopItemFlag();
+    }
+    if (clicked) {
+        property_data_model_->SetValue(mixed ? true : value, false, 0);
     }
 }
 
@@ -187,71 +325,56 @@ void EditorPropertyBool::OnImGuiContent() {
 
 
 void EditorPropertyInteger::OnImGuiContent() {
+    const std::string widget_id = GetImGuiID();
+    const Variant baseline = property_data_model_->GetEditableBaselineValue();
     if (type_category_ == TypeCategory::UInt8) {
-        auto value = property_data_model_->GetValue().to_uint8();
-        if (InputScalarCommit(GetImGuiID().c_str(), ImGuiDataType_U8, &value)) {
-            property_data_model_->SetValue(value);
-        }
+        DrawIntegerScalarEditor<std::uint8_t>(
+                property_data_model_, widget_id, ImGuiDataType_U8, baseline.to_uint8(),
+                &active_gesture_id_, &mixed_input_buf_);
     } else if (type_category_ == TypeCategory::UInt16) {
-        auto value = property_data_model_->GetValue().to_uint16();
-        if (InputScalarCommit(GetImGuiID().c_str(), ImGuiDataType_U16, &value)) {
-            property_data_model_->SetValue(value);
-        }
+        DrawIntegerScalarEditor<std::uint16_t>(
+                property_data_model_, widget_id, ImGuiDataType_U16, baseline.to_uint16(),
+                &active_gesture_id_, &mixed_input_buf_);
     } else if (type_category_ == TypeCategory::UInt32) {
-        auto value = property_data_model_->GetValue().to_uint32();
-        if (InputScalarCommit(GetImGuiID().c_str(), ImGuiDataType_U32, &value)) {
-            property_data_model_->SetValue(value);
-        }
+        DrawIntegerScalarEditor<std::uint32_t>(
+                property_data_model_, widget_id, ImGuiDataType_U32, baseline.to_uint32(),
+                &active_gesture_id_, &mixed_input_buf_);
     } else if (type_category_ == TypeCategory::UInt64) {
-        auto value = property_data_model_->GetValue().to_uint64();
-        if (InputScalarCommit(GetImGuiID().c_str(), ImGuiDataType_U64, &value)) {
-            property_data_model_->SetValue(value);
-        }
+        DrawIntegerScalarEditor<std::uint64_t>(
+                property_data_model_, widget_id, ImGuiDataType_U64, baseline.to_uint64(),
+                &active_gesture_id_, &mixed_input_buf_);
     } else if (type_category_ == TypeCategory::Int8) {
-        auto value = property_data_model_->GetValue().to_int8();
-        if (InputScalarCommit(GetImGuiID().c_str(), ImGuiDataType_S8, &value)) {
-            property_data_model_->SetValue(value);
-        }
-    } else if (type_category_ == TypeCategory::Int8) {
-        auto value = property_data_model_->GetValue().to_int8();
-        if (InputScalarCommit(GetImGuiID().c_str(), ImGuiDataType_S8, &value)) {
-            property_data_model_->SetValue(value);
-        }
+        DrawIntegerScalarEditor<std::int8_t>(
+                property_data_model_, widget_id, ImGuiDataType_S8, baseline.to_int8(),
+                &active_gesture_id_, &mixed_input_buf_);
     } else if (type_category_ == TypeCategory::Int16) {
-        auto value = property_data_model_->GetValue().to_int16();
-        if (InputScalarCommit(GetImGuiID().c_str(), ImGuiDataType_S16, &value)) {
-            property_data_model_->SetValue(value);
-        }
+        DrawIntegerScalarEditor<std::int16_t>(
+                property_data_model_, widget_id, ImGuiDataType_S16, baseline.to_int16(),
+                &active_gesture_id_, &mixed_input_buf_);
     } else if (type_category_ == TypeCategory::Int32) {
-        auto value = property_data_model_->GetValue().to_int32();
-        if (InputScalarCommit(GetImGuiID().c_str(), ImGuiDataType_S32, &value)) {
-            property_data_model_->SetValue(value);
-        }
+        DrawIntegerScalarEditor<std::int32_t>(
+                property_data_model_, widget_id, ImGuiDataType_S32, baseline.to_int32(),
+                &active_gesture_id_, &mixed_input_buf_);
     } else if (type_category_ == TypeCategory::Int64) {
-        auto value = property_data_model_->GetValue().to_int64();
-        if (InputScalarCommit(GetImGuiID().c_str(), ImGuiDataType_S64, &value)) {
-            property_data_model_->SetValue(value);
-        }
+        DrawIntegerScalarEditor<std::int64_t>(
+                property_data_model_, widget_id, ImGuiDataType_S64, baseline.to_int64(),
+                &active_gesture_id_, &mixed_input_buf_);
     }
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////////
 
 void EditorPropertyFloat::OnImGuiContent() {
-    if (DrawJointFloatProperty(property_data_model_, type_category_)) {
-        return;
-    }
-
+    const std::string widget_id = GetImGuiID();
+    const Variant baseline = property_data_model_->GetEditableBaselineValue();
     if (type_category_ == TypeCategory::Float) {
-        auto value = property_data_model_->GetValue().to_float();
-        if (InputScalarCommit(GetImGuiID().c_str(), ImGuiDataType_Float, &value, "%.6g")) {
-            property_data_model_->SetValue(value);
-        }
+        DrawFloatingScalarEditor<float>(
+                property_data_model_, widget_id, ImGuiDataType_Float, baseline.to_float(),
+                &active_gesture_id_, &mixed_input_buf_);
     } else if (type_category_ == TypeCategory::Double) {
-        auto value = property_data_model_->GetValue().to_double();
-        if (InputScalarCommit(GetImGuiID().c_str(), ImGuiDataType_Double, &value, "%.6g")) {
-            property_data_model_->SetValue(value);
-        }
+        DrawFloatingScalarEditor<double>(
+                property_data_model_, widget_id, ImGuiDataType_Double, baseline.to_double(),
+                &active_gesture_id_, &mixed_input_buf_);
     }
 }
 
@@ -326,9 +449,9 @@ void EditorPropertyFlags::OnImGuiContent() {
             uint_data_ = property_data_model_->GetValue().to_uint8();
             for (const auto& [name, value] : names_) {
                 if (ImGui::CheckboxFlags(name.data(), &uint_data_, value.to_uint8())) {
-                    auto new_flags = enumeration_.value_to_enum(static_cast<uint8_t>(int_data_));
+                    auto new_flags = enumeration_.value_to_enum(static_cast<uint8_t>(uint_data_));
                     if (!(property_data_model_->SetValue(new_flags))) {
-                        LOG_ERROR("Set flags: {:b} to {} failed", int_data_, property_data_model_->GetPropertyName());
+                        LOG_ERROR("Set flags: {:b} to {} failed", uint_data_, property_data_model_->GetPropertyName());
                     }
                 }
             }
@@ -337,9 +460,9 @@ void EditorPropertyFlags::OnImGuiContent() {
             uint_data_ = property_data_model_->GetValue().to_uint16();
             for (const auto &[name, value]: names_) {
                 if (ImGui::CheckboxFlags(name.data(), &uint_data_, value.to_uint16())) {
-                    auto new_flags = enumeration_.value_to_enum(static_cast<uint16_t>(int_data_));
+                    auto new_flags = enumeration_.value_to_enum(static_cast<uint16_t>(uint_data_));
                     if (!(property_data_model_->SetValue(new_flags))) {
-                        LOG_ERROR("Set flags: {:b} to {} failed", int_data_, property_data_model_->GetPropertyName());
+                        LOG_ERROR("Set flags: {:b} to {} failed", uint_data_, property_data_model_->GetPropertyName());
                     }
                 }
             }
@@ -349,9 +472,9 @@ void EditorPropertyFlags::OnImGuiContent() {
             uint_data_ = property_data_model_->GetValue().to_uint32();
             for (const auto& [name, value] : names_) {
                 if (ImGui::CheckboxFlags(name.data(), &uint_data_, value.to_uint32())) {
-                    auto new_flags = enumeration_.value_to_enum(static_cast<uint32_t>(int_data_));
+                    auto new_flags = enumeration_.value_to_enum(static_cast<uint32_t>(uint_data_));
                     if (!(property_data_model_->SetValue(new_flags))) {
-                        LOG_ERROR("Set flags: {:b} to {} failed", int_data_, property_data_model_->GetPropertyName());
+                        LOG_ERROR("Set flags: {:b} to {} failed", uint_data_, property_data_model_->GetPropertyName());
                     }
                 }
             }
@@ -407,11 +530,28 @@ EditorPropertyEnum::EditorPropertyEnum(TypeCategory type_category,
 }
 
 void EditorPropertyEnum::OnImGuiContent() {
+    if (property_data_model_->HasMixedValues()) {
+        if (ImGui::BeginCombo(GetImGuiID().c_str(), "— (mixed)")) {
+            for (const char* name : names_) {
+                if (ImGui::Selectable(name, false)) {
+                    Variant data{std::string(name)};
+                    if (!(data.convert(data_model_->GetValueType()) &&
+                          property_data_model_->SetValue(data, false, 0))) {
+                        LOG_ERROR("Set enum {} to {} failed", name, property_data_model_->GetPropertyName());
+                    }
+                }
+            }
+            ImGui::EndCombo();
+        }
+        return;
+    }
+
     auto index = names_map_.at(property_data_model_->GetValue().to_string());
-    if (ImGui::Combo(GetImGuiID().c_str(), &index, &names_[0], names_.size())) {
-        std::string changed_name = names_.at(index);
+    if (ImGui::Combo(GetImGuiID().c_str(), &index, &names_[0], static_cast<int>(names_.size()))) {
+        std::string changed_name = names_.at(static_cast<std::size_t>(index));
         Variant data(changed_name);
-        if (!(data.convert(data_model_->GetValueType()) && property_data_model_->SetValue(data))) {
+        if (!(data.convert(data_model_->GetValueType()) &&
+              property_data_model_->SetValue(data, false, 0))) {
             LOG_ERROR("Set enum {} to {} failed", changed_name, property_data_model_->GetPropertyName());
         }
     }
@@ -420,6 +560,21 @@ void EditorPropertyEnum::OnImGuiContent() {
 /////////////////////////////////////////////
 
 void EditorPropertyText::OnImGuiContent() {
+    if (property_data_model_->HasMixedValues()) {
+        const bool enter = ImGui::InputTextWithHint(
+                (GetImGuiID() + "_mixed").c_str(),
+                "— (mixed)",
+                &mixed_input_buf_,
+                ImGuiInputTextFlags_EnterReturnsTrue);
+        if ((enter || ImGui::IsItemDeactivatedAfterEdit()) && !mixed_input_buf_.empty()) {
+            property_data_model_->SetValue(mixed_input_buf_, false, 0);
+            mixed_input_buf_.clear();
+        }
+        if (!ImGui::IsItemActive()) {
+            mixed_input_buf_.clear();
+        }
+        return;
+    }
     auto value = property_data_model_->GetValue().to_string();
     if (ImGui::InputText(GetImGuiID().c_str(), &value)) {
         property_data_model_->SetValue(value);
@@ -429,6 +584,21 @@ void EditorPropertyText::OnImGuiContent() {
 //////////////////////////////////////////////////
 
 void EditorPropertyMultilineText::OnImGuiContent() {
+    if (property_data_model_->HasMixedValues()) {
+        ImGui::InputTextMultiline(
+                (GetImGuiID() + "_mixed").c_str(),
+                &mixed_input_buf_,
+                ImVec2(-FLT_MIN, ImGui::GetTextLineHeight() * 6),
+                ImGuiInputTextFlags_AllowTabInput | ImGuiInputTextFlags_CtrlEnterForNewLine);
+        if (ImGui::IsItemDeactivatedAfterEdit() && !mixed_input_buf_.empty()) {
+            property_data_model_->SetValue(mixed_input_buf_, false, 0);
+            mixed_input_buf_.clear();
+        }
+        if (!ImGui::IsItemActive()) {
+            mixed_input_buf_.clear();
+        }
+        return;
+    }
     auto value = property_data_model_->GetValue().to_string();
     if (ImGui::InputTextMultiline(GetImGuiID().c_str(), &value, ImVec2(-FLT_MIN, ImGui::GetTextLineHeight() * 6),
                                   ImGuiInputTextFlags_AllowTabInput | ImGuiInputTextFlags_CtrlEnterForNewLine)) {
@@ -461,17 +631,30 @@ void EditorPropertyNodePath::OnImGuiContent() {
 ////////////////////////////////////////////////////////
 
 void EditorPropertyColor::OnImGuiContent() {
-    auto color = property_data_model_->GetValue().convert<Color>();
+    const bool mixed = property_data_model_->HasMixedValues();
+    auto color = property_data_model_->GetEditableBaselineValue().convert<Color>();
     color_[0] = color.red();
     color_[1] = color.green();
     color_[2] = color.blue();
     color_[3] = color.alpha();
-    if (ImGui::ColorEdit4(GetImGuiID().c_str(), (float*)&color_, ImGuiColorEditFlags_Float)) {
+    if (mixed) {
+        ImGui::TextDisabled("[mixed]");
+        ImGui::SameLine();
+    }
+    const bool changed = ImGui::ColorEdit4(GetImGuiID().c_str(), (float*)&color_, ImGuiColorEditFlags_Float);
+    if (ImGui::IsItemActivated() || (changed && active_gesture_id_ == 0)) {
+        active_gesture_id_ = PropertyDataModel::AllocateEditGestureId();
+    }
+    const std::uint64_t gesture_id = active_gesture_id_;
+    if (!ImGui::IsItemActive()) {
+        active_gesture_id_ = 0;
+    }
+    if (changed) {
         color.red() = color_[0];
         color.green() = color_[1];
         color.blue() = color_[2];
         color.alpha() = color_[3];
-        if (!property_data_model_->SetValue(color)) {
+        if (!property_data_model_->SetValue(color, true, gesture_id)) {
             LOG_ERROR("Set color to {} failed", property_data_model_->GetPropertyName());
         } else {
             LOG_TRACE("Inspector set Color property '{}' on '{}' to ({}, {}, {}, {}).",

@@ -38,6 +38,14 @@ public:
 
     [[nodiscard]] std::string GetPropertyName() const;
 
+    [[nodiscard]] std::string GetPropertyDisplayName() const;
+
+    [[nodiscard]] std::string GetPropertyGroupName() const;
+
+    [[nodiscard]] bool IsConditionallyVisible() const;
+
+    [[nodiscard]] bool IsEffectivelyVisible() const;
+
     void SetFilteredVisible(bool visible) { filtered_visible_ = visible; }
 
     [[nodiscard]] bool IsFilteredVisible() const { return filtered_visible_; }

@@ -141,6 +141,61 @@ TEST_F(TestNode3DEditorCamera, AltLeftMouseOrbitsAroundFocus) {
     FireKeyReleased(gobot::KeyCode::LeftAlt);
 }
 
+TEST_F(TestNode3DEditorCamera, CtrlLeftClickBelowDragThresholdDoesNotOrbitCamera) {
+    FireMouseMoved(100, 100);
+    editor_->UpdateCamera(1.0 / 60.0);
+    const gobot::EditorSceneViewState before = editor_->GetSceneViewState();
+
+    FireKeyPressed(gobot::KeyCode::LeftCtrl);
+    FireMousePressed(gobot::MouseButton::Left);
+    editor_->UpdateCamera(1.0 / 60.0);
+
+    // 3 px jitter stays below the 6 px drag threshold -> camera must not rotate.
+    FireMouseMoved(103, 100);
+    editor_->UpdateCamera(1.0 / 60.0);
+    const gobot::EditorSceneViewState mid = editor_->GetSceneViewState();
+    EXPECT_TRUE(mid.eye.isApprox(before.eye, 1.0e-6));
+    EXPECT_TRUE(mid.at.isApprox(before.at, 1.0e-6));
+    EXPECT_FALSE(editor_->IsCtrlOrbitEngaged());
+
+    FireMouseReleased(gobot::MouseButton::Left);
+    editor_->UpdateCamera(1.0 / 60.0);
+    FireKeyReleased(gobot::KeyCode::LeftCtrl);
+
+    const gobot::EditorSceneViewState after = editor_->GetSceneViewState();
+    EXPECT_TRUE(after.eye.isApprox(before.eye, 1.0e-6));
+    EXPECT_TRUE(after.at.isApprox(before.at, 1.0e-6));
+}
+
+TEST_F(TestNode3DEditorCamera, CtrlLeftDragOrbitsOnlyAfterCrossingDragThreshold) {
+    FireMouseMoved(100, 100);
+    editor_->UpdateCamera(1.0 / 60.0);
+    const gobot::EditorSceneViewState before = editor_->GetSceneViewState();
+
+    FireKeyPressed(gobot::KeyCode::LeftCtrl);
+    FireMousePressed(gobot::MouseButton::Left);
+    editor_->UpdateCamera(1.0 / 60.0);
+
+    FireMouseMoved(103, 100);
+    editor_->UpdateCamera(1.0 / 60.0);
+    EXPECT_TRUE(editor_->GetSceneViewState().eye.isApprox(before.eye, 1.0e-6));
+    EXPECT_FALSE(editor_->IsCtrlOrbitEngaged());
+
+    // Crossing the 6 px threshold engages Ctrl-orbit cleanly on the same gesture.
+    FireMouseMoved(112, 100);
+    editor_->UpdateCamera(1.0 / 60.0);
+    EXPECT_TRUE(editor_->IsCtrlOrbitEngaged());
+    const gobot::EditorSceneViewState after_drag = editor_->GetSceneViewState();
+    EXPECT_TRUE(after_drag.at.isApprox(before.at, CMP_EPSILON));
+    EXPECT_FALSE(after_drag.eye.isApprox(before.eye, 1.0e-4));
+    EXPECT_NEAR((after_drag.at - after_drag.eye).norm(), 1.0, CMP_EPSILON);
+
+    FireMouseReleased(gobot::MouseButton::Left);
+    FireKeyReleased(gobot::KeyCode::LeftCtrl);
+    editor_->UpdateCamera(1.0 / 60.0);
+    EXPECT_FALSE(editor_->IsCtrlOrbitEngaged());
+}
+
 TEST_F(TestNode3DEditorCamera, SceneViewStateRestoresFieldOfView) {
     EXPECT_DOUBLE_EQ(editor_->GetCamera3D()->GetFovy(), 50.0);
     EXPECT_DOUBLE_EQ(editor_->GetSceneViewState().fov_y, 50.0);

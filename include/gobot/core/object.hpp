@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <cstddef>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -79,6 +81,75 @@ enum class PropertyUsageFlags {
 
 
 
+struct PropertyRange {
+    std::optional<double> min;
+    std::optional<double> max;
+    double step = 0.0;
+    bool clamp_input = false;
+    bool use_slider = false;
+
+    bool operator==(const PropertyRange&) const = default;
+};
+
+struct PropertyCondition {
+    enum class Op {
+        Equals,
+        NotEquals,
+        In,
+        NotIn,
+        IsValidRef,
+        IsNullRef,
+    };
+
+    std::string property;
+    Op op = Op::Equals;
+    std::vector<Variant> values;
+
+    static PropertyCondition Equals(std::string prop, Variant value) {
+        return PropertyCondition{std::move(prop), Op::Equals, {std::move(value)}};
+    }
+
+    static PropertyCondition NotEquals(std::string prop, Variant value) {
+        return PropertyCondition{std::move(prop), Op::NotEquals, {std::move(value)}};
+    }
+
+    static PropertyCondition In(std::string prop, std::vector<Variant> allowed) {
+        return PropertyCondition{std::move(prop), Op::In, std::move(allowed)};
+    }
+
+    static PropertyCondition NotIn(std::string prop, std::vector<Variant> disallowed) {
+        return PropertyCondition{std::move(prop), Op::NotIn, std::move(disallowed)};
+    }
+
+    static PropertyCondition IsValidRef(std::string prop) {
+        return PropertyCondition{std::move(prop), Op::IsValidRef, {}};
+    }
+
+    static PropertyCondition IsNullRef(std::string prop) {
+        return PropertyCondition{std::move(prop), Op::IsNullRef, {}};
+    }
+
+    bool operator==(const PropertyCondition&) const = default;
+};
+
+struct PropertyUnitRule {
+    std::vector<PropertyCondition> when;
+    std::string unit;
+    bool radians_as_degrees = false;
+
+    bool operator==(const PropertyUnitRule&) const = default;
+};
+
+struct PropertyContainerInfo {
+    bool resizable = true;
+    std::optional<std::size_t> fixed_size;
+    std::optional<std::size_t> min_size;
+    std::optional<std::size_t> max_size;
+    std::vector<std::string> element_labels;
+
+    bool operator==(const PropertyContainerInfo&) const = default;
+};
+
 struct PropertyInfo {
     static constexpr int kDefaultRestorePriority = 20;
 
@@ -91,6 +162,14 @@ struct PropertyInfo {
     bool deferred_restore = false;
     bool instance_overridable = true;
     std::vector<std::string> depends_on;
+    std::string group;
+    bool group_default_open = true;
+    std::optional<PropertyRange> range;
+    std::string unit;
+    bool radians_as_degrees = false;
+    std::vector<PropertyUnitRule> unit_rules;
+    std::vector<PropertyCondition> visible_when;
+    PropertyContainerInfo container_info;
 
     PropertyInfo& SetName(const std::string& _name) {
         name = _name;
@@ -134,6 +213,68 @@ struct PropertyInfo {
 
     PropertyInfo& SetDependsOn(std::vector<std::string> dependencies) {
         depends_on = std::move(dependencies);
+        return *this;
+    }
+
+    PropertyInfo& SetGroup(std::string group_name, bool default_open = true) {
+        group = std::move(group_name);
+        group_default_open = default_open;
+        return *this;
+    }
+
+    PropertyInfo& SetRange(PropertyRange property_range) {
+        range = std::move(property_range);
+        return *this;
+    }
+
+    PropertyInfo& SetRange(std::optional<double> min_value,
+                           std::optional<double> max_value,
+                           double step = 0.0,
+                           bool use_slider = false,
+                           bool clamp_input = false) {
+        PropertyRange property_range;
+        property_range.min = min_value;
+        property_range.max = max_value;
+        property_range.step = step;
+        property_range.use_slider = use_slider;
+        property_range.clamp_input = clamp_input;
+        range = std::move(property_range);
+        return *this;
+    }
+
+    PropertyInfo& SetUnit(std::string unit_str, bool display_radians_as_degrees = false) {
+        unit = std::move(unit_str);
+        radians_as_degrees = display_radians_as_degrees;
+        return *this;
+    }
+
+    PropertyInfo& AddUnitRule(PropertyUnitRule rule) {
+        unit_rules.push_back(std::move(rule));
+        return *this;
+    }
+
+    PropertyInfo& SetVisibleWhen(std::vector<PropertyCondition> conditions) {
+        visible_when = std::move(conditions);
+        return *this;
+    }
+
+    PropertyInfo& AddVisibleWhen(PropertyCondition condition) {
+        visible_when.push_back(std::move(condition));
+        return *this;
+    }
+
+    PropertyInfo& SetContainerInfo(PropertyContainerInfo info) {
+        container_info = std::move(info);
+        return *this;
+    }
+
+    PropertyInfo& SetFixedContainerSize(std::size_t size,
+                                        std::vector<std::string> element_labels = {}) {
+        container_info.resizable = false;
+        container_info.fixed_size = size;
+        container_info.min_size = size;
+        container_info.max_size = size;
+        container_info.element_labels = std::move(element_labels);
         return *this;
     }
 
@@ -208,6 +349,11 @@ public:
     [[nodiscard]] Variant Get(const std::string& name) const;
 
     Type GetPropertyType(const std::string& name) const;
+
+    [[nodiscard]] virtual bool ValidatePropertyValue(
+            const std::string& property_name,
+            const Variant& value,
+            Variant* out_accepted_value = nullptr) const;
 
     [[nodiscard]] ALWAYS_INLINE bool IsRefCounted() const { return type_is_reference_; }
 

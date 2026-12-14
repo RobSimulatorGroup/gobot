@@ -9,6 +9,8 @@
 #include "gobot/core/registration.hpp"
 #include "gobot/log.hpp"
 
+#include <cmath>
+
 namespace gobot {
 
 CapsuleShape3D::CapsuleShape3D() = default;
@@ -35,6 +37,27 @@ void CapsuleShape3D::SetHeight(float height) {
 
 float CapsuleShape3D::GetHeight() const {
     return height_;
+}
+
+bool CapsuleShape3D::ValidatePropertyValue(
+        const std::string& property_name,
+        const Variant& value,
+        Variant* out_accepted_value) const {
+    if (!value.is_valid()) {
+        return false;
+    }
+    if (property_name == "radius" || property_name == "height") {
+        bool ok = false;
+        const float number = value.convert<float>(&ok);
+        if (!ok || !std::isfinite(number) || number < 0.0f) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(number);
+        }
+        return true;
+    }
+    return Shape3D::ValidatePropertyValue(property_name, value, out_accepted_value);
 }
 
 } // namespace gobot

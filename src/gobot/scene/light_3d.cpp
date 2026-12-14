@@ -136,27 +136,55 @@ bool SpotLight3D::ValidatePropertyValue(
 GOBOT_REGISTRATION {
     Class_<gobot::Light3D>("Light3D")
             .constructor()(CtorAsRawPtr)
-            .property("enabled", &gobot::Light3D::IsEnabled, &gobot::Light3D::SetEnabled)
-            .property("color", &gobot::Light3D::GetColor, &gobot::Light3D::SetColor)
-            .property("intensity", &gobot::Light3D::GetIntensity, &gobot::Light3D::SetIntensity)
-            .property("shadow_enabled", &gobot::Light3D::IsShadowEnabled, &gobot::Light3D::SetShadowEnabled)
-            .property("shadow_bias", &gobot::Light3D::GetShadowBias, &gobot::Light3D::SetShadowBias)
-            .property("shadow_normal_bias", &gobot::Light3D::GetShadowNormalBias, &gobot::Light3D::SetShadowNormalBias);
+            .property("enabled", &gobot::Light3D::IsEnabled, &gobot::Light3D::SetEnabled)(
+                    AddMetaPropertyInfo(PropertyInfo().SetGroup("Light")))
+            .property("color", &gobot::Light3D::GetColor, &gobot::Light3D::SetColor)(
+                    AddMetaPropertyInfo(PropertyInfo().SetGroup("Light")))
+            .property("intensity", &gobot::Light3D::GetIntensity, &gobot::Light3D::SetIntensity)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Light")
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)))
+            .property("shadow_enabled", &gobot::Light3D::IsShadowEnabled, &gobot::Light3D::SetShadowEnabled)(
+                    AddMetaPropertyInfo(PropertyInfo().SetGroup("Shadow")))
+            .property("shadow_bias", &gobot::Light3D::GetShadowBias, &gobot::Light3D::SetShadowBias)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Shadow")
+                                .AddVisibleWhen(PropertyCondition::Equals("shadow_enabled", true))))
+            .property("shadow_normal_bias", &gobot::Light3D::GetShadowNormalBias, &gobot::Light3D::SetShadowNormalBias)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Shadow")
+                                .AddVisibleWhen(PropertyCondition::Equals("shadow_enabled", true))));
 
     Class_<gobot::DirectionalLight3D>("DirectionalLight3D")
             .constructor()(CtorAsRawPtr);
 
     Class_<gobot::PointLight3D>("PointLight3D")
             .constructor()(CtorAsRawPtr)
-            .property("range", &gobot::PointLight3D::GetRange, &gobot::PointLight3D::SetRange);
+            .property("range", &gobot::PointLight3D::GetRange, &gobot::PointLight3D::SetRange)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Attenuation")
+                                .SetUnit("m")
+                                .SetRange(0.001, std::nullopt, 0.0, false, true)));
 
     Class_<gobot::SpotLight3D>("SpotLight3D")
             .constructor()(CtorAsRawPtr)
             .property("inner_angle", &gobot::SpotLight3D::GetInnerAngle, &gobot::SpotLight3D::SetInnerAngle)(
                     AddMetaPropertyInfo(
                             PropertyInfo()
+                                .SetGroup("Cone")
+                                .SetUnit("deg")
+                                .SetRange(0.0, 89.9, 0.5, true, true)
                                 .SetRestorePriority(30)
                                 .SetDependsOn({"outer_angle"})))
             .property("outer_angle", &gobot::SpotLight3D::GetOuterAngle, &gobot::SpotLight3D::SetOuterAngle)(
-                    AddMetaPropertyInfo(PropertyInfo().SetRestorePriority(20)));
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Cone")
+                                .SetUnit("deg")
+                                .SetRange(0.1, 89.9, 0.5, true, true)
+                                .SetRestorePriority(20)));
 }

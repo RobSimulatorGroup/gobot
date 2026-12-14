@@ -19,6 +19,37 @@
 
 namespace gobot {
 
+class GOBOT_EXPORT EditorInspectorGroup : public ImGuiNode {
+    GOBCLASS(EditorInspectorGroup, ImGuiNode)
+
+public:
+    EditorInspectorGroup(std::string group_name, bool default_open = true);
+
+    [[nodiscard]] const std::string& GetGroupName() const { return group_name_; }
+
+    [[nodiscard]] bool IsDefaultOpen() const { return default_open_; }
+
+    void SetFilteredVisible(bool visible) { filtered_visible_ = visible; }
+
+    [[nodiscard]] bool IsFilteredVisible() const { return filtered_visible_; }
+
+    void SetForceOpenForFilter(bool force_open) { force_open_for_filter_ = force_open; }
+
+    [[nodiscard]] bool IsEffectivelyVisible() const;
+
+protected:
+    bool Begin() override;
+
+    void End() override;
+
+private:
+    std::string group_name_;
+    bool default_open_{true};
+    bool filtered_visible_{true};
+    bool force_open_for_filter_{false};
+    bool tree_open_{false};
+};
+
 class GOBOT_EXPORT EditorInspectorSection : public ImGuiNode {
     GOBCLASS(EditorInspectorSection, ImGuiNode)
 
@@ -29,7 +60,9 @@ public:
 
     void SetFilteredVisible(bool visible) { filtered_visible_ = visible; }
 
-    [[nodiscard]] bool IsFilteredVisible() const { return filtered_visible_; }
+    [[nodiscard]] bool IsFilteredVisible() const;
+
+    [[nodiscard]] bool IsEffectivelyVisible() const;
 
 protected:
     bool Begin() override;
@@ -90,7 +123,15 @@ class GOBOT_EXPORT EditorInspector : public ImGuiNode {
 public:
     EditorInspector(Variant& variant);
 
+    explicit EditorInspector(std::vector<Variant> variants);
+
     ~EditorInspector() override;
+
+    [[nodiscard]] bool IsMultiTarget() const { return target_caches_.size() > 1; }
+
+    [[nodiscard]] std::size_t GetTargetCount() const {
+        return target_caches_.empty() ? 1u : target_caches_.size();
+    }
 
     void PrintAllProperties();
 
@@ -103,6 +144,8 @@ public:
     [[nodiscard]] std::vector<std::string> GetVisiblePropertyNames() const;
 
     [[nodiscard]] std::vector<std::string> GetVisibleSectionNames() const;
+
+    [[nodiscard]] std::vector<std::string> GetVisibleGroupNames() const;
 
     static void AddInspectorPlugin(const Ref<EditorInspectorPlugin> &plugin);
 
@@ -142,6 +185,8 @@ public:
                                       EngineContext* context);
 
 private:
+    void BuildCommonPropertiesAndEditors();
+
     void DrawOverrideWarningsSection();
 
     enum {
@@ -151,13 +196,17 @@ private:
     static Ref<EditorInspectorPlugin> s_inspector_plugins[MAX_PLUGINS];
     static int s_inspector_plugin_count;
 
+    // Must precede cache_ so multi-target Variant references remain valid for cache_'s lifetime.
+    std::vector<Variant> owned_variants_;
     VariantCache cache_;
+    std::vector<std::unique_ptr<VariantCache>> target_caches_;
     PropertyDataModel* property_name_{nullptr};
 
     // base class --> derived class
     std::vector<Type> inheritance_chain_{};
     std::map<Type, std::vector<Property>> properties_map_{};
     std::unordered_map<std::string, Variant> default_property_values_{};
+    std::unordered_map<Type, std::unordered_map<std::string, Variant>> default_values_by_type_{};
     std::string property_filter_;
     bool open_rebind_popup_{false};
     NodePath rebind_old_target_;

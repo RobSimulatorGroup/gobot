@@ -297,6 +297,23 @@ bool RayCastSensor3D::ValidatePropertyValue(
         return true;
     }
 
+    if (property_name == "sample_offsets") {
+        bool ok = false;
+        const auto offsets = value.convert<std::vector<Vector3>>(&ok);
+        if (!ok) {
+            return false;
+        }
+        for (const auto& offset : offsets) {
+            if (!offset.allFinite()) {
+                return false;
+            }
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(offsets);
+        }
+        return true;
+    }
+
     return Sensor3D::ValidatePropertyValue(property_name, value, out_accepted_value);
 }
 
@@ -322,12 +339,30 @@ GOBOT_REGISTRATION {
 
     Class_<Sensor3D>("Sensor3D")
             .constructor()(CtorAsRawPtr)
-            .property("enabled", &Sensor3D::IsEnabled, &Sensor3D::SetEnabled)
-            .property("sensor_period", &Sensor3D::GetSensorPeriod, &Sensor3D::SetSensorPeriod)
-            .property("noise_stddev", &Sensor3D::GetNoiseStddev, &Sensor3D::SetNoiseStddev)
-            .property("noise_model", &Sensor3D::GetNoiseModel, &Sensor3D::SetNoiseModel)
-            .property("visualize_debug", &Sensor3D::ShouldVisualizeDebug, &Sensor3D::SetVisualizeDebug)
-            .property("debug_marker_radius", &Sensor3D::GetDebugMarkerRadius, &Sensor3D::SetDebugMarkerRadius);
+            .property("enabled", &Sensor3D::IsEnabled, &Sensor3D::SetEnabled)(
+                    AddMetaPropertyInfo(PropertyInfo().SetGroup("Sampling")))
+            .property("sensor_period", &Sensor3D::GetSensorPeriod, &Sensor3D::SetSensorPeriod)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Sampling")
+                                .SetUnit("s")
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)))
+            .property("noise_stddev", &Sensor3D::GetNoiseStddev, &Sensor3D::SetNoiseStddev)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Noise")
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)))
+            .property("noise_model", &Sensor3D::GetNoiseModel, &Sensor3D::SetNoiseModel)(
+                    AddMetaPropertyInfo(PropertyInfo().SetGroup("Noise")))
+            .property("visualize_debug", &Sensor3D::ShouldVisualizeDebug, &Sensor3D::SetVisualizeDebug)(
+                    AddMetaPropertyInfo(PropertyInfo().SetGroup("Debug", false)))
+            .property("debug_marker_radius", &Sensor3D::GetDebugMarkerRadius, &Sensor3D::SetDebugMarkerRadius)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Debug", false)
+                                .SetUnit("m")
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)
+                                .AddVisibleWhen(PropertyCondition::Equals("visualize_debug", true))));
 
     Class_<IMUSensor3D>("IMUSensor3D")
             .constructor()(CtorAsRawPtr);
@@ -337,28 +372,61 @@ GOBOT_REGISTRATION {
 
     Class_<ContactSensor3D>("ContactSensor3D")
             .constructor()(CtorAsRawPtr)
-            .property("radius", &ContactSensor3D::GetRadius, &ContactSensor3D::SetRadius)
-            .property("min_threshold", &ContactSensor3D::GetMinThreshold, &ContactSensor3D::SetMinThreshold)
-            .property("max_threshold", &ContactSensor3D::GetMaxThreshold, &ContactSensor3D::SetMaxThreshold);
+            .property("radius", &ContactSensor3D::GetRadius, &ContactSensor3D::SetRadius)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Contact")
+                                .SetUnit("m")
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)))
+            .property("min_threshold", &ContactSensor3D::GetMinThreshold, &ContactSensor3D::SetMinThreshold)(
+                    AddMetaPropertyInfo(PropertyInfo().SetGroup("Contact").SetUnit("N")))
+            .property("max_threshold", &ContactSensor3D::GetMaxThreshold, &ContactSensor3D::SetMaxThreshold)(
+                    AddMetaPropertyInfo(PropertyInfo().SetGroup("Contact").SetUnit("N")));
 
     Class_<RayCastSensor3D>("RayCastSensor3D")
             .constructor()(CtorAsRawPtr)
-            .property("sample_offsets", &RayCastSensor3D::GetSampleOffsets,
-                      &RayCastSensor3D::SetSampleOffsets)
-            .property("ray_direction", &RayCastSensor3D::GetRayDirection,
-                      &RayCastSensor3D::SetRayDirection)
-            .property("ray_direction_world_space", &RayCastSensor3D::IsRayDirectionWorldSpace,
-                      &RayCastSensor3D::SetRayDirectionWorldSpace)
-            .property("max_distance", &RayCastSensor3D::GetMaxDistance,
-                      &RayCastSensor3D::SetMaxDistance)
             .property("pattern_mode", &RayCastSensor3D::GetPatternMode,
-                      &RayCastSensor3D::SetPatternMode)
+                      &RayCastSensor3D::SetPatternMode)(
+                    AddMetaPropertyInfo(PropertyInfo().SetGroup("Pattern")))
+            .property("sample_offsets", &RayCastSensor3D::GetSampleOffsets,
+                      &RayCastSensor3D::SetSampleOffsets)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Pattern")
+                                .SetUnit("m")
+                                .AddVisibleWhen(PropertyCondition::Equals("pattern_mode", RayPatternMode::Custom))))
             .property("grid_size", &RayCastSensor3D::GetGridSize,
-                      &RayCastSensor3D::SetGridSize)
+                      &RayCastSensor3D::SetGridSize)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Pattern")
+                                .SetUnit("m")
+                                .SetRange(1.0e-4, std::nullopt, 0.05, false, true)
+                                .AddVisibleWhen(PropertyCondition::Equals("pattern_mode", RayPatternMode::Grid))))
             .property("grid_resolution", &RayCastSensor3D::GetGridResolution,
-                      &RayCastSensor3D::SetGridResolution)
+                      &RayCastSensor3D::SetGridResolution)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Pattern")
+                                .SetUnit("m")
+                                .SetRange(1.0e-4, std::nullopt, 0.0, false, true)
+                                .AddVisibleWhen(PropertyCondition::Equals("pattern_mode", RayPatternMode::Grid))))
+            .property("ray_direction", &RayCastSensor3D::GetRayDirection,
+                      &RayCastSensor3D::SetRayDirection)(
+                    AddMetaPropertyInfo(PropertyInfo().SetGroup("Ray")))
+            .property("ray_direction_world_space", &RayCastSensor3D::IsRayDirectionWorldSpace,
+                      &RayCastSensor3D::SetRayDirectionWorldSpace)(
+                    AddMetaPropertyInfo(PropertyInfo().SetGroup("Ray")))
+            .property("max_distance", &RayCastSensor3D::GetMaxDistance,
+                      &RayCastSensor3D::SetMaxDistance)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Ray")
+                                .SetUnit("m")
+                                .SetRange(1.0e-4, std::nullopt, 0.0, false, true)))
             .property("ray_alignment", &RayCastSensor3D::GetRayAlignment,
-                      &RayCastSensor3D::SetRayAlignment);
+                      &RayCastSensor3D::SetRayAlignment)(
+                    AddMetaPropertyInfo(PropertyInfo().SetGroup("Ray")));
 
     Class_<TerrainHeightSensor3D>("TerrainHeightSensor3D")
             .constructor()(CtorAsRawPtr)

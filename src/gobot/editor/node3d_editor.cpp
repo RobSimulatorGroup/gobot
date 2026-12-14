@@ -92,6 +92,12 @@ void Node3DEditor::ResetCamera() {
     mouse_position_now_.y() = 0;
 
     mouse_down_ = false;
+    prev_left_mouse_down_ = false;
+    ctrl_orbit_gesture_active_ = false;
+    ctrl_orbit_started_with_press_ = false;
+    ctrl_orbit_engaged_ = false;
+    ctrl_orbit_press_seq_ = 0;
+    ctrl_orbit_anchor_pos_ = Vector2i::Zero();
     fly_speed_ = 3.0f;
     zoom_pivot_ = Vector3::Zero();
     zoom_pivot_valid_ = false;
@@ -231,14 +237,14 @@ void Node3DEditor::UpdateCamera(double delta_time) {
     auto* input = Input::GetInstance();
     if (block_camera_input_ || ImGuiBlocksViewportInput()) {
         mouse_down_ = false;
+        prev_left_mouse_down_ = false;
+        ctrl_orbit_gesture_active_ = false;
+        ctrl_orbit_started_with_press_ = false;
+        ctrl_orbit_engaged_ = false;
         editing_ = false;
         mouse_position_last_ = input->GetMousePosition();
         input->SetScrollOffset(0.0);
         return;
-    }
-
-    if (!mouse_down_) {
-        mouse_position_last_ = input->GetMousePosition();
     }
 
     const float scroll_offset = input->GetScrollOffset();
@@ -255,7 +261,57 @@ void Node3DEditor::UpdateCamera(double delta_time) {
                           input->GetKeyHeld(KeyCode::RightAlt);
     const bool gizmo_captures_mouse = ImGui::GetCurrentContext() != nullptr &&
                                       (ImGuizmo::IsUsing() || ImGuizmo::IsOver());
-    const bool orbit_mouse_down = left_mouse_down && (alt_down || ctrl_down) && !gizmo_captures_mouse;
+
+    const Vector2i mouse_pos_now = input->GetMousePosition();
+    const bool raw_ctrl_orbit_down =
+            left_mouse_down && ctrl_down && !alt_down && !gizmo_captures_mouse;
+    const bool raw_alt_orbit_down =
+            left_mouse_down && alt_down && !gizmo_captures_mouse;
+    const float ctrl_drag_threshold = ImGui::GetCurrentContext() != nullptr
+            ? std::max(ImGui::GetIO().MouseDragThreshold, 1.0f)
+            : 6.0f;
+    const float ctrl_drag_threshold_sqr = ctrl_drag_threshold * ctrl_drag_threshold;
+
+    const std::uint64_t left_press_seq = input->GetMousePressSeq(MouseButton::Left);
+    bool ctrl_orbit_just_engaged = false;
+    if (!raw_ctrl_orbit_down) {
+        ctrl_orbit_gesture_active_ = false;
+        ctrl_orbit_started_with_press_ = false;
+        ctrl_orbit_engaged_ = false;
+    } else {
+        const bool is_new_left_press = !prev_left_mouse_down_ || (left_press_seq != ctrl_orbit_press_seq_);
+        if (!ctrl_orbit_gesture_active_ || is_new_left_press) {
+            ctrl_orbit_gesture_active_ = true;
+            ctrl_orbit_started_with_press_ = is_new_left_press;
+            ctrl_orbit_press_seq_ = left_press_seq;
+            ctrl_orbit_anchor_pos_ = ctrl_orbit_started_with_press_
+                    ? input->GetMousePressedPosition(MouseButton::Left)
+                    : mouse_pos_now;
+            ctrl_orbit_engaged_ = false;
+        }
+        if (!ctrl_orbit_engaged_) {
+            const float dist_from_anchor_sqr =
+                    static_cast<float>((mouse_pos_now - ctrl_orbit_anchor_pos_).squaredNorm());
+            const float max_drag_sqr = ctrl_orbit_started_with_press_
+                    ? std::max(dist_from_anchor_sqr, input->GetMouseDragMaxDistanceSqr(MouseButton::Left))
+                    : dist_from_anchor_sqr;
+            if (max_drag_sqr >= ctrl_drag_threshold_sqr) {
+                ctrl_orbit_engaged_ = true;
+                ++ctrl_orbit_engagement_seq_;
+                ctrl_orbit_just_engaged = true;
+            }
+        }
+    }
+    prev_left_mouse_down_ = left_mouse_down;
+
+    if (ctrl_orbit_just_engaged) {
+        mouse_position_last_ = ctrl_orbit_anchor_pos_;
+    } else if (!mouse_down_) {
+        mouse_position_last_ = mouse_pos_now;
+    }
+
+    const bool orbit_mouse_down =
+            raw_alt_orbit_down || (raw_ctrl_orbit_down && ctrl_orbit_engaged_);
     const bool pan_mouse_down = (middle_mouse_down ||
                                  (left_mouse_down && shift_down && !ctrl_down && !alt_down)) &&
                                 !gizmo_captures_mouse;
@@ -266,7 +322,7 @@ void Node3DEditor::UpdateCamera(double delta_time) {
 
     Vector2i delta = Vector2i::Zero();
     if (mouse_down_) {
-        mouse_position_now_ = input->GetMousePosition();
+        mouse_position_now_ = mouse_pos_now;
         delta = mouse_position_now_ - mouse_position_last_;
 
         delta[0] *= -1.0f;
@@ -470,7 +526,8 @@ void Node3DEditor::OnImGuizmo() {
     auto* context = editor_inst ? editor_inst->GetEngineContext() : nullptr;
 
     if (imguizmo_operation_ != InvalidGuizmoOperation()) {
-        auto* selected = editor_inst->GetSelected();
+        const bool multi_selected = editor_inst->GetSelectionCount() > 1;
+        auto* selected = multi_selected ? nullptr : editor_inst->GetSelected();
         auto* selected_node_3d = Object::PointerCastTo<Node3D>(selected);
         if (!selected_node_3d || !selected_node_3d->IsInsideTree() || IsLockedByRobotMotionMode(selected_node_3d)) {
             if (gizmo_drag_tx_.IsTransactionActive() || gizmo_drag_tx_.IsGestureCancelled()) {

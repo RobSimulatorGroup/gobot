@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "gobot/core/object_id.hpp"
@@ -42,6 +43,14 @@ public:
     void OnImGuiContent() override;
 
     bool DrawNode(Node* node);
+
+    bool TryGetLastRenderedNodeRowRect(ObjectID node_id,
+                                       float* out_min_x,
+                                       float* out_min_y,
+                                       float* out_max_x,
+                                       float* out_max_y) const;
+
+    [[nodiscard]] bool IsNodeContextPopupOpen() const { return node_context_popup_open_; }
 
     static bool NodeOrDescendantMatchesFilter(const Node* node, std::string_view filter_query);
 
@@ -111,6 +120,19 @@ private:
     bool select_down_;
     ObjectID last_revealed_selected_id_{};
     Node* pending_reveal_node_{nullptr};
+    ObjectID selection_anchor_id_{};
+    ObjectID pending_plain_release_id_{};
+    struct RowRect {
+        float min_x{0.0f};
+        float min_y{0.0f};
+        float max_x{0.0f};
+        float max_y{0.0f};
+    };
+
+    std::vector<ObjectID> prev_visible_row_ids_;
+    std::vector<ObjectID> visible_row_ids_;
+    std::unordered_map<ObjectID, RowRect> last_row_rects_;
+    bool node_context_popup_open_{false};
 
 };
 

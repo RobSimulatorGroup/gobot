@@ -32,6 +32,8 @@ public:
 private:
     const float drag_speed_{0.2f};
     bool drag_clamp_{false};
+    std::uint64_t active_gesture_id_{0};
+    std::string mixed_input_buf_;
 };
 
 
@@ -45,6 +47,8 @@ public:
 private:
     const float drag_speed_{0.005f};
     bool drag_clamp_{false};
+    std::uint64_t active_gesture_id_{0};
+    std::string mixed_input_buf_;
 };
 
 class EditorPropertyFlags : public EditorBuiltInProperty {
@@ -93,6 +97,8 @@ public:
 
     void OnImGuiContent() override;
 
+private:
+    std::string mixed_input_buf_;
 };
 
 
@@ -103,6 +109,8 @@ public:
 
     void OnImGuiContent() override;
 
+private:
+    std::string mixed_input_buf_;
 };
 
 class EditorPropertyPath : public EditorBuiltInProperty {
@@ -132,6 +140,7 @@ public:
 
 private:
     float color_[4];
+    std::uint64_t active_gesture_id_{0};
 };
 
 class EditorPropertyObjectID : public EditorBuiltInProperty {

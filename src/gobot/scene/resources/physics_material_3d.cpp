@@ -72,6 +72,40 @@ const std::string& PhysicsMaterial3D::GetContactFrictionMode() const {
     return contact_friction_mode_;
 }
 
+bool PhysicsMaterial3D::ValidatePropertyValue(
+        const std::string& property_name,
+        const Variant& value,
+        Variant* out_accepted_value) const {
+    if (!value.is_valid()) {
+        return false;
+    }
+    if (property_name == "contact_impedance") {
+        bool ok = false;
+        const auto impedance = value.convert<std::vector<RealType>>(&ok);
+        if (!ok || !IsValidConstraintImpedance(impedance)) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(impedance);
+        }
+        return true;
+    }
+    if (property_name == "contact_friction_mode") {
+        bool ok = false;
+        const std::string mode = value.convert<std::string>(&ok);
+        if (!ok ||
+            (mode != "auto" && mode != "frictionless" && mode != "sliding" &&
+             mode != "sliding_torsional" && mode != "sliding_torsional_rolling")) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(mode);
+        }
+        return true;
+    }
+    return Resource::ValidatePropertyValue(property_name, value, out_accepted_value);
+}
+
 } // namespace gobot
 
 GOBOT_REGISTRATION {
@@ -97,7 +131,10 @@ GOBOT_REGISTRATION {
                       &gobot::PhysicsMaterial3D::SetContactDamping)
             .property("contact_impedance",
                       &gobot::PhysicsMaterial3D::GetContactImpedance,
-                      &gobot::PhysicsMaterial3D::SetContactImpedance)
+                      &gobot::PhysicsMaterial3D::SetContactImpedance)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetFixedContainerSize(5, {"min", "max", "width", "midpoint", "power"})))
             .property("contact_priority",
                       &gobot::PhysicsMaterial3D::GetContactPriority,
                       &gobot::PhysicsMaterial3D::SetContactPriority)

@@ -6,10 +6,13 @@
 
 #pragma once
 
+#include <memory>
 #include <string>
 #include <unordered_map>
 
+#include "gobot/core/object_id.hpp"
 #include "gobot/editor/property_inspector/editor_property_builtin.hpp"
+#include "gobot/editor/property_inspector/variant_cache.hpp"
 
 namespace gobot {
 
@@ -30,6 +33,7 @@ class GOBOT_EXPORT EditorPropertyResource : public EditorBuiltInProperty {
     GOBCLASS(EditorPropertyResource, EditorBuiltInProperty)
 public:
     using EditorBuiltInProperty::EditorBuiltInProperty;
+    ~EditorPropertyResource() override;
 
     void OnImGuiContent() override;
 
@@ -49,7 +53,24 @@ public:
 
     static bool ClearResource(PropertyDataModel* property_data_model);
 
+    static std::vector<std::string> GetVisibleNestedPropertyNames(const Resource* resource);
+
 private:
+    struct NestedEditorEntry {
+        ImGuiNode* editor{nullptr};
+        bool lock_subfields{false};
+        std::string lock_reason;
+        bool runtime_mode{false};
+    };
+
+    void ClearNestedEditorCache();
+
+    void RenderNestedResourceInspector(Resource* resource, const ResourceSharingInfo& sharing);
+
+    ObjectID nested_resource_id_{};
+    Variant nested_resource_variant_;
+    std::unique_ptr<VariantCache> nested_variant_cache_;
+    std::unordered_map<std::string, NestedEditorEntry> nested_editors_;
     Type nested_defaults_type_{Type::get<void>()};
     std::unordered_map<std::string, Variant> nested_default_values_;
 };

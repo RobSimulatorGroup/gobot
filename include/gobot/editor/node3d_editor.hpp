@@ -61,6 +61,10 @@ public:
 
     void SetBlockCameraInput(bool block_camera_input);
 
+    [[nodiscard]] bool IsCtrlOrbitEngaged() const { return ctrl_orbit_engaged_; }
+
+    [[nodiscard]] std::uint64_t GetCtrlOrbitEngagementSeq() const { return ctrl_orbit_engagement_seq_; }
+
     void SetViewportZoomPivot(const Vector3& pivot, bool valid);
 
     void FocusNode(const Node3D* node);
@@ -97,6 +101,13 @@ private:
     bool zoom_pivot_valid_{false};
 
     bool mouse_down_{false};
+    bool prev_left_mouse_down_{false};
+    bool ctrl_orbit_gesture_active_{false};
+    bool ctrl_orbit_started_with_press_{false};
+    bool ctrl_orbit_engaged_{false};
+    std::uint64_t ctrl_orbit_press_seq_{0};
+    std::uint64_t ctrl_orbit_engagement_seq_{0};
+    Vector2i ctrl_orbit_anchor_pos_{0, 0};
 
     bool update_camera_{false};
     bool editing_{false};

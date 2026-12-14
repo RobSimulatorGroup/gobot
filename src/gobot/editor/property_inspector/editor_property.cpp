@@ -64,6 +64,18 @@ std::string BuildPropertyTooltip(const PropertyDataModel& model, const PropertyP
             append_line("Default: " + PropertyDataModel::FormatVariantPreview(info.default_value));
         }
     }
+    const PropertyDisplayUnit display_unit = model.GetDisplayUnit();
+    if (info.is_mixed_value) {
+        append_line("Value: <mixed across selected nodes>");
+    }
+    if (!info.multi_edit_summary.empty()) {
+        append_line(info.multi_edit_summary);
+    }
+    if (display_unit.has_conflict && !display_unit.conflict_reason.empty()) {
+        append_line("Unit conflict: " + display_unit.conflict_reason);
+    } else if (!display_unit.unit.empty()) {
+        append_line("Unit: " + display_unit.unit);
+    }
     if (!info.disabled_reason.empty()) {
         append_line("Locked: " + info.disabled_reason);
     }
@@ -99,15 +111,40 @@ std::string EditorProperty::GetPropertyName() const {
     return {};
 }
 
+std::string EditorProperty::GetPropertyDisplayName() const {
+    if (const auto* property_data_model = dynamic_cast<const PropertyDataModel*>(data_model_.get())) {
+        return property_data_model->GetPropertyNameStr();
+    }
+    return {};
+}
+
+std::string EditorProperty::GetPropertyGroupName() const {
+    if (const auto* property_data_model = dynamic_cast<const PropertyDataModel*>(data_model_.get())) {
+        return property_data_model->GetPropertyGroup();
+    }
+    return {};
+}
+
+bool EditorProperty::IsConditionallyVisible() const {
+    if (const auto* property_data_model = dynamic_cast<const PropertyDataModel*>(data_model_.get())) {
+        return property_data_model->IsConditionallyVisible();
+    }
+    return true;
+}
+
+bool EditorProperty::IsEffectivelyVisible() const {
+    return filtered_visible_ && IsConditionallyVisible();
+}
+
 bool EditorProperty::Begin() {
-    if (!filtered_visible_) {
+    if (!IsEffectivelyVisible()) {
         return false;
     }
     return ImGuiNode::Begin();
 }
 
 bool EditorBuiltInProperty::Begin() {
-    if (!IsFilteredVisible()) {
+    if (!IsEffectivelyVisible()) {
         disabled_open_ = false;
         return false;
     }

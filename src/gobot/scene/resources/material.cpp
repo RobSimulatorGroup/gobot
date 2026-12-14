@@ -11,6 +11,7 @@
 #include "gobot/rendering/render_server.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace gobot {
 
@@ -218,6 +219,46 @@ void PBRMaterial3D::SetDoubleSided(bool double_sided) {
 
 bool PBRMaterial3D::IsDoubleSided() const { return double_sided_; }
 
+bool PBRMaterial3D::ValidatePropertyValue(
+        const std::string& property_name,
+        const Variant& value,
+        Variant* out_accepted_value) const {
+    if (!value.is_valid()) {
+        return false;
+    }
+
+    if (property_name == "metallic" ||
+        property_name == "roughness" ||
+        property_name == "specular" ||
+        property_name == "occlusion_strength" ||
+        property_name == "alpha_cutoff") {
+        bool ok = false;
+        const RealType number = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(number)) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(
+                    std::clamp(number, static_cast<RealType>(0.0), static_cast<RealType>(1.0)));
+        }
+        return true;
+    }
+
+    if (property_name == "normal_scale") {
+        bool ok = false;
+        const RealType scale = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(scale)) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(std::max<RealType>(0.0, scale));
+        }
+        return true;
+    }
+
+    return Material::ValidatePropertyValue(property_name, value, out_accepted_value);
+}
+
 }
 
 GOBOT_REGISTRATION {
@@ -230,21 +271,57 @@ GOBOT_REGISTRATION {
 
     Class_<PBRMaterial3D>("PBRMaterial3D")(RuntimeOwnedPropertySetters())
         .constructor()(CtorAsRawPtr)
-        .property("albedo", &PBRMaterial3D::GetAlbedo, &PBRMaterial3D::SetAlbedo)
-        .property("metallic", &PBRMaterial3D::GetMetallic, &PBRMaterial3D::SetMetallic)
-        .property("roughness", &PBRMaterial3D::GetRoughness, &PBRMaterial3D::SetRoughness)
-        .property("specular", &PBRMaterial3D::GetSpecular, &PBRMaterial3D::SetSpecular)
-        .property("albedo_texture", &PBRMaterial3D::GetAlbedoTexture, &PBRMaterial3D::SetAlbedoTexture)
-        .property("metallic_roughness_texture", &PBRMaterial3D::GetMetallicRoughnessTexture, &PBRMaterial3D::SetMetallicRoughnessTexture)
-        .property("normal_texture", &PBRMaterial3D::GetNormalTexture, &PBRMaterial3D::SetNormalTexture)
-        .property("normal_scale", &PBRMaterial3D::GetNormalScale, &PBRMaterial3D::SetNormalScale)
-        .property("occlusion_texture", &PBRMaterial3D::GetOcclusionTexture, &PBRMaterial3D::SetOcclusionTexture)
-        .property("occlusion_strength", &PBRMaterial3D::GetOcclusionStrength, &PBRMaterial3D::SetOcclusionStrength)
-        .property("emissive", &PBRMaterial3D::GetEmissive, &PBRMaterial3D::SetEmissive)
-        .property("emissive_texture", &PBRMaterial3D::GetEmissiveTexture, &PBRMaterial3D::SetEmissiveTexture)
-        .property("alpha_mode", &PBRMaterial3D::GetAlphaMode, &PBRMaterial3D::SetAlphaMode)
-        .property("alpha_cutoff", &PBRMaterial3D::GetAlphaCutoff, &PBRMaterial3D::SetAlphaCutoff)
-        .property("double_sided", &PBRMaterial3D::IsDoubleSided, &PBRMaterial3D::SetDoubleSided);
+        .property("albedo", &PBRMaterial3D::GetAlbedo, &PBRMaterial3D::SetAlbedo)(
+                AddMetaPropertyInfo(PropertyInfo().SetGroup("Surface")))
+        .property("metallic", &PBRMaterial3D::GetMetallic, &PBRMaterial3D::SetMetallic)(
+                AddMetaPropertyInfo(
+                        PropertyInfo()
+                            .SetGroup("Surface")
+                            .SetRange(0.0, 1.0, 0.01, true, true)))
+        .property("roughness", &PBRMaterial3D::GetRoughness, &PBRMaterial3D::SetRoughness)(
+                AddMetaPropertyInfo(
+                        PropertyInfo()
+                            .SetGroup("Surface")
+                            .SetRange(0.0, 1.0, 0.01, true, true)))
+        .property("specular", &PBRMaterial3D::GetSpecular, &PBRMaterial3D::SetSpecular)(
+                AddMetaPropertyInfo(
+                        PropertyInfo()
+                            .SetGroup("Surface")
+                            .SetRange(0.0, 1.0, 0.01, true, true)))
+        .property("double_sided", &PBRMaterial3D::IsDoubleSided, &PBRMaterial3D::SetDoubleSided)(
+                AddMetaPropertyInfo(PropertyInfo().SetGroup("Surface")))
+        .property("albedo_texture", &PBRMaterial3D::GetAlbedoTexture, &PBRMaterial3D::SetAlbedoTexture)(
+                AddMetaPropertyInfo(PropertyInfo().SetGroup("Textures")))
+        .property("metallic_roughness_texture", &PBRMaterial3D::GetMetallicRoughnessTexture, &PBRMaterial3D::SetMetallicRoughnessTexture)(
+                AddMetaPropertyInfo(PropertyInfo().SetGroup("Textures")))
+        .property("normal_texture", &PBRMaterial3D::GetNormalTexture, &PBRMaterial3D::SetNormalTexture)(
+                AddMetaPropertyInfo(PropertyInfo().SetGroup("Textures")))
+        .property("normal_scale", &PBRMaterial3D::GetNormalScale, &PBRMaterial3D::SetNormalScale)(
+                AddMetaPropertyInfo(
+                        PropertyInfo()
+                            .SetGroup("Textures")
+                            .SetRange(0.0, std::nullopt, 0.05, false, true)
+                            .AddVisibleWhen(PropertyCondition::IsValidRef("normal_texture"))))
+        .property("occlusion_texture", &PBRMaterial3D::GetOcclusionTexture, &PBRMaterial3D::SetOcclusionTexture)(
+                AddMetaPropertyInfo(PropertyInfo().SetGroup("Textures")))
+        .property("occlusion_strength", &PBRMaterial3D::GetOcclusionStrength, &PBRMaterial3D::SetOcclusionStrength)(
+                AddMetaPropertyInfo(
+                        PropertyInfo()
+                            .SetGroup("Textures")
+                            .SetRange(0.0, 1.0, 0.01, true, true)
+                            .AddVisibleWhen(PropertyCondition::IsValidRef("occlusion_texture"))))
+        .property("emissive", &PBRMaterial3D::GetEmissive, &PBRMaterial3D::SetEmissive)(
+                AddMetaPropertyInfo(PropertyInfo().SetGroup("Emission", false)))
+        .property("emissive_texture", &PBRMaterial3D::GetEmissiveTexture, &PBRMaterial3D::SetEmissiveTexture)(
+                AddMetaPropertyInfo(PropertyInfo().SetGroup("Emission", false)))
+        .property("alpha_mode", &PBRMaterial3D::GetAlphaMode, &PBRMaterial3D::SetAlphaMode)(
+                AddMetaPropertyInfo(PropertyInfo().SetGroup("Transparency")))
+        .property("alpha_cutoff", &PBRMaterial3D::GetAlphaCutoff, &PBRMaterial3D::SetAlphaCutoff)(
+                AddMetaPropertyInfo(
+                        PropertyInfo()
+                            .SetGroup("Transparency")
+                            .SetRange(0.0, 1.0, 0.01, true, true)
+                            .AddVisibleWhen(PropertyCondition::Equals("alpha_mode", AlphaMode::Mask))));
 
     gobot::Type::register_wrapper_converter_for_base_classes<Ref<PBRMaterial3D>, Ref<Material>>();
 
