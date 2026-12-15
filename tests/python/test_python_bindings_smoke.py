@@ -1706,6 +1706,95 @@ def main():
 
         p21b_ctx.clear_scene()
 
+        # P2.1b-4 review regressions:
+        # 1) Two contexts opening A & B and mutually mounting each other: saving B succeeds,
+        #    saving A MUST reject via on-disk cycle scan and preserve A's bytes intact.
+        import json as _json
+
+        a_path = "res://p21b4_a.jscn"
+        b_path = "res://p21b4_b.jscn"
+        c_path = "res://p21b4_c.jscn"
+        for root_name, path in (("SceneA", a_path), ("SceneB", b_path), ("SceneC", c_path)):
+            n = gobot.create_node("Node3D", root_name)
+            if path == b_path:
+                n.add_child(gobot.create_node("Node3D", "Wrist"))
+            gobot.save_scene(n, path)
+
+        left_ctx = gobot.app.create_context()
+        right_ctx = gobot.app.create_context()
+        left_ctx.set_project_path(p21b_project)
+        right_ctx.set_project_path(p21b_project)
+        left_a = left_ctx.load_scene(a_path)
+        right_b = right_ctx.load_scene(b_path)
+        left_a.add_scene_instance(b_path)
+        right_b.add_scene_instance(a_path)
+        gobot.save_scene(right_b, b_path)
+
+        a_disk = Path(p21b_project) / "p21b4_a.jscn"
+        original_a_bytes = a_disk.read_bytes()
+        try:
+            gobot.save_scene(left_a, a_path)
+            raise AssertionError("expected two-context mutual cycle save to fail")
+        except RuntimeError:
+            pass
+        assert a_disk.read_bytes() == original_a_bytes
+        left_ctx.load_scene(a_path)
+        right_ctx.load_scene(b_path)
+        left_ctx.clear_scene()
+        right_ctx.clear_scene()
+
+        # 2) Standalone gobot.load_scene(A) rejects self-mount AND reports accurate ownership
+        #    even when the active app context has a different scene C loaded.
+        active_ctx = gobot.app.context()
+        active_ctx.set_project_path(p21b_project)
+        # Re-seed clean B (without A) and A mounting B + local Cam.
+        clean_b = gobot.create_node("Node3D", "SceneB")
+        clean_b.add_child(gobot.create_node("Node3D", "Wrist"))
+        gobot.save_scene(clean_b, b_path)
+        seeded_a = left_ctx.load_scene(a_path)
+        mounted_b = seeded_a.add_scene_instance(b_path)
+        mounted_b.find("Wrist").add_child(gobot.create_node("Camera3D", "Cam"))
+        gobot.save_scene(seeded_a, a_path)
+        left_ctx.clear_scene()
+
+        active_ctx.load_scene(c_path)
+        standalone_a = gobot.load_scene(a_path)
+        standalone_wrist = standalone_a.root.find("SceneB/Wrist")
+        assert standalone_wrist is not None
+        assert standalone_wrist.is_inherited is True
+        standalone_cam = standalone_wrist.find("Cam")
+        assert standalone_cam is not None
+        assert standalone_cam.is_local_child is True
+
+        before_children = standalone_a.root.child_count
+        try:
+            standalone_a.root.add_scene_instance(a_path)
+            raise AssertionError("expected standalone gobot.load_scene self-mount to fail")
+        except RuntimeError:
+            pass
+        assert standalone_a.root.child_count == before_children
+        try:
+            standalone_wrist.add_scene_instance(a_path)
+            raise AssertionError("expected standalone descendant self-mount to fail")
+        except RuntimeError:
+            pass
+        active_ctx.clear_scene()
+
+        # 3) Legacy v4 scene with non-string 'name' on an instance direct child must fail load.
+        bad_v4_disk = Path(p21b_project) / "p21b4_bad_v4.jscn"
+        bad_doc = _json.loads(a_disk.read_text(encoding="utf-8"))
+        bad_doc["__VERSION__"] = 4
+        local_node = bad_doc["__NODES__"][-1]
+        local_node.pop("parent_subpath", None)
+        local_node["name"] = {"invalid": 1}
+        bad_v4_disk.write_text(_json.dumps(bad_doc), encoding="utf-8")
+        try:
+            left_ctx.load_scene("res://p21b4_bad_v4.jscn")
+            raise AssertionError("expected malformed v4 non-string name to fail load")
+        except RuntimeError:
+            pass
+        left_ctx.clear_scene()
+
     assert_stubs_match_runtime()
 
 

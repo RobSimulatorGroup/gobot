@@ -1273,6 +1273,16 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
         }
     }
 
+    for (const auto& entry : external_resource_entries_) {
+        std::string cycle_chain;
+        if (PackedScene::WouldDependencyPathCreateSceneCycle(global_path, entry.path, &cycle_chain)) {
+            LOG_ERROR("Cannot save scene/resource '{}': cyclic external dependency detected ({}).",
+                      local_path_,
+                      cycle_chain);
+            return false;
+        }
+    }
+
     Json root;
     root["__VERSION__"] = kSceneDocumentCurrentVersion;
     root["__META_TYPE__"] = packed_scene_.IsValid() ? "SCENE" : "RESOURCE";

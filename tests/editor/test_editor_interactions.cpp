@@ -2530,6 +2530,14 @@ TEST(TestEditorInteractions, p21b2_six_category_describe_node_reparent_drop_moun
     }
     EXPECT_FALSE(editor->AddSceneToEditedScene(wrapper_path));
 
+    // Also verify AddSceneToEditedScene safely selects the added node even when history limit is 0
+    // (command is destroyed immediately inside ExecuteSceneCommand).
+    editor->GetEngineContext()->SetSceneCommandHistoryLimit(0);
+    ASSERT_TRUE(editor->AddSceneToEditedScene(gripper_path));
+    ASSERT_NE(editor->GetSelected(), nullptr);
+    EXPECT_TRUE(editor->GetSelected()->GetSceneInstance().IsValid());
+    editor->GetEngineContext()->SetSceneCommandHistoryLimit(256);
+
     // 5. Headless SceneEditorPanel draw with all 6 categories & badges succeeds cleanly.
     {
         auto* panel = Object::New<SceneEditorPanel>();

@@ -6417,3 +6417,163 @@ TEST_F(TestResourceFormatScene, p21b0_cycle_detection_blocks_transitive_cycles_a
 
     Object::Delete(unsaved_world);
 }
+
+TEST_F(TestResourceFormatScene, p21b4_save_cycle_guard_reads_fresh_on_disk_dependencies_across_stale_caches) {
+    using namespace gobot;
+
+    const std::string scene_a = "res://p21b4_stale_a.jscn";
+    const std::string scene_b = "res://p21b4_stale_b.jscn";
+    const std::string scene_c = "res://p21b4_stale_c.jscn";
+    auto save_empty_scene = [](const std::string& path, const std::string& root_name) {
+        auto* node = Object::New<Node3D>();
+        node->SetName(root_name);
+        auto packed = MakeRef<PackedScene>();
+        EXPECT_TRUE(packed->Pack(node));
+        EXPECT_TRUE(ResourceSaver::Save(packed, path));
+        Object::Delete(node);
+    };
+    save_empty_scene(scene_a, "SceneA");
+    save_empty_scene(scene_b, "SceneB");
+    save_empty_scene(scene_c, "SceneC");
+
+    // Simulate two editors holding stale in-memory PackedScene handles before mutual save:
+    // Editor 1 loads B (currently empty) and mounts it under A; Editor 2 loads A (currently empty)
+    // and mounts it under B, then saves B.jscn to disk.
+    auto stale_b = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_b, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    auto stale_a = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_a, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(stale_b.IsValid());
+    ASSERT_TRUE(stale_a.IsValid());
+    stale_b->SetPathWithoutCache(scene_b);
+    stale_a->SetPathWithoutCache(scene_a);
+
+    // Save B.jscn -> A.jscn on disk (first edge succeeds).
+    {
+        auto* root_b = Object::New<Node3D>();
+        root_b->SetName("SceneB");
+        Node* inst_a = stale_a->Instantiate();
+        ASSERT_NE(inst_a, nullptr);
+        inst_a->SetSceneInstance(stale_a);
+        root_b->AddChild(inst_a);
+        auto packed_b = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_b->Pack(root_b));
+        ASSERT_TRUE(ResourceSaver::Save(packed_b, scene_b));
+        Object::Delete(root_b);
+    }
+
+    std::string original_a_bytes;
+    {
+        std::ifstream in(project_settings.GlobalizePath(scene_a), std::ios::binary);
+        original_a_bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    ASSERT_FALSE(original_a_bytes.empty());
+
+    // Now Editor 1 attempts to save A.jscn referencing stale_b (whose in-memory SceneState is STILL
+    // empty, while B.jscn on disk now references A.jscn). Saver MUST inspect disk and reject!
+    auto* root_a = Object::New<Node3D>();
+    root_a->SetName("SceneA");
+    Node* inst_b = stale_b->Instantiate();
+    ASSERT_NE(inst_b, nullptr);
+    inst_b->SetSceneInstance(stale_b);
+    root_a->AddChild(inst_b);
+    auto packed_a = MakeRef<PackedScene>();
+    ASSERT_TRUE(packed_a->Pack(root_a));
+
+    std::string cycle_chain;
+    EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle(scene_a, stale_b, &cycle_chain));
+    EXPECT_TRUE(PackedScene::HasSceneDependencyCycleForSaveTarget(scene_a, packed_a, &cycle_chain));
+    EXPECT_FALSE(ResourceSaver::Save(packed_a, scene_a));
+
+    // Original A.jscn bytes remain intact and both A.jscn and B.jscn cold-load cleanly.
+    std::string after_a_bytes;
+    {
+        std::ifstream in(project_settings.GlobalizePath(scene_a), std::ios::binary);
+        after_a_bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    EXPECT_EQ(after_a_bytes, original_a_bytes);
+    EXPECT_TRUE(ResourceLoader::Load(scene_a, "PackedScene", ResourceFormatLoader::CacheMode::Ignore).IsValid());
+    EXPECT_TRUE(ResourceLoader::Load(scene_b, "PackedScene", ResourceFormatLoader::CacheMode::Ignore).IsValid());
+
+    // Also verify 3-hop transitive stale-cache cycle: B -> C on disk, then C -> A on disk,
+    // while packed_a still only holds stale_b (empty in memory).
+    {
+        auto stale_c = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(scene_c, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(stale_c.IsValid());
+        stale_c->SetPathWithoutCache(scene_c);
+
+        // Overwrite B -> C
+        auto* root_b2 = Object::New<Node3D>();
+        root_b2->SetName("SceneB");
+        Node* inst_c = stale_c->Instantiate();
+        ASSERT_NE(inst_c, nullptr);
+        inst_c->SetSceneInstance(stale_c);
+        root_b2->AddChild(inst_c);
+        auto packed_b2 = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_b2->Pack(root_b2));
+        ASSERT_TRUE(ResourceSaver::Save(packed_b2, scene_b));
+        Object::Delete(root_b2);
+
+        // Overwrite C -> A
+        auto* root_c = Object::New<Node3D>();
+        root_c->SetName("SceneC");
+        Node* inst_a2 = stale_a->Instantiate();
+        ASSERT_NE(inst_a2, nullptr);
+        inst_a2->SetSceneInstance(stale_a);
+        root_c->AddChild(inst_a2);
+        auto packed_c = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_c->Pack(root_c));
+        ASSERT_TRUE(ResourceSaver::Save(packed_c, scene_c));
+        Object::Delete(root_c);
+    }
+
+    cycle_chain.clear();
+    EXPECT_TRUE(PackedScene::HasSceneDependencyCycleForSaveTarget(scene_a, packed_a, &cycle_chain));
+    EXPECT_NE(cycle_chain.find("p21b4_stale_c.jscn"), std::string::npos);
+    EXPECT_FALSE(ResourceSaver::Save(packed_a, scene_a));
+
+    Object::Delete(root_a);
+}
+
+TEST_F(TestResourceFormatScene, p21b4_v4_migration_rejects_malformed_non_string_name_on_instance_child) {
+    using namespace gobot;
+
+    const std::string sub_path = "res://p21b4_sub_v4.jscn";
+    {
+        auto* sub = Object::New<Node3D>();
+        sub->SetName("Sub");
+        auto p = MakeRef<PackedScene>();
+        ASSERT_TRUE(p->Pack(sub));
+        ASSERT_TRUE(ResourceSaver::Save(p, sub_path));
+        Object::Delete(sub);
+    }
+
+    auto make_v4_doc = [&](const Json& child_name_value) {
+        return Json{
+                {"__VERSION__", 4},
+                {"__META_TYPE__", "SCENE"},
+                {"__TYPE__", "PackedScene"},
+                {"__EXT_RESOURCES__", Json::array({
+                        {{"__ID__", "1_sub"}, {"__PATH__", sub_path}, {"__TYPE__", "PackedScene"}}
+                })},
+                {"__NODES__", Json::array({
+                        {{"type", "Node3D"}, {"name", "World"}, {"parent", -1}},
+                        {{"type", "Node3D"}, {"name", "SubInst"}, {"parent", 0}, {"instance", "ExtResource(1_sub)"}},
+                        {{"type", "Node3D"}, {"name", child_name_value}, {"parent", 1}}
+                })}
+        };
+    };
+
+    for (const Json& bad_name : {Json{{"invalid", 1}}, Json(42), Json::array(), Json(true), Json(nullptr)}) {
+        const std::string bad_path = "res://p21b4_bad_v4_name.jscn";
+        Json doc = make_v4_doc(bad_name);
+        {
+            std::ofstream out(project_settings.GlobalizePath(bad_path));
+            out << doc.dump(2);
+        }
+        const SceneDocumentMigrationResult migration = MigrateSceneDocumentToCurrentVersion(doc, bad_path);
+        EXPECT_FALSE(migration.ok) << "Expected migration failure for non-string name: " << bad_name.dump();
+        EXPECT_FALSE(ResourceLoader::Load(bad_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore).IsValid());
+    }
+}

@@ -648,17 +648,18 @@ bool Editor::AddSceneToEditedScene(const std::string& path, Node* parent) {
         }
     }
 
+    auto command_result = std::make_shared<SceneCommandNodeResult>();
     auto command = std::make_unique<AddPackedSceneChildCommand>(
             target_parent->GetInstanceId(),
             packed_scene,
             true,
-            true);
-    AddPackedSceneChildCommand* command_ptr = command.get();
+            true,
+            command_result);
     if (!engine_context_->ExecuteSceneCommand(std::move(command))) {
         return false;
     }
 
-    auto* added = Object::PointerCastTo<Node>(ObjectDB::GetInstance(command_ptr->GetChildId()));
+    auto* added = Object::PointerCastTo<Node>(ObjectDB::GetInstance(command_result->node_id));
     SetSelected(added);
     return true;
 }

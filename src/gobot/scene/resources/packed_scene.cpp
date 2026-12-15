@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <queue>
 #include <unordered_map>
@@ -22,6 +23,7 @@
 #include "gobot/core/math/math_defs.hpp"
 #include "gobot/core/object.hpp"
 #include "gobot/core/registration.hpp"
+#include "gobot/core/string_utils.hpp"
 #include "gobot/log.hpp"
 #include "gobot/scene/node.hpp"
 
@@ -3174,6 +3176,134 @@ std::string FormatSceneDependencyLabel(const std::string& raw_path, const std::s
     return canonical_path;
 }
 
+bool IsSceneFormatPath(const std::string& path) {
+    const std::string ext = ToLower(std::filesystem::path(path).extension().string());
+    return ext == ".jscn" || ext == ".jres";
+}
+
+bool TryReadOnDiskSceneDependencies(
+        const std::string& raw_path,
+        std::vector<std::string>* out_dep_paths) {
+    if (out_dep_paths != nullptr) {
+        out_dep_paths->clear();
+    }
+    if (raw_path.empty()) {
+        return false;
+    }
+    std::string global_path = raw_path;
+    if (ProjectSettings::HasInstance()) {
+        global_path = ProjectSettings::GetInstance()->GlobalizePath(raw_path);
+    }
+    if (global_path.empty() || !IsSceneFormatPath(global_path)) {
+        return false;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(global_path, ec) || ec) {
+        return false;
+    }
+    std::ifstream input(global_path);
+    if (!input.is_open()) {
+        return false;
+    }
+    Json doc;
+    try {
+        doc = Json::parse(input);
+    } catch (const Json::exception&) {
+        return false;
+    }
+    if (!doc.is_object()) {
+        return false;
+    }
+    const auto ext_it = doc.find("__EXT_RESOURCES__");
+    if (ext_it == doc.end() || !ext_it->is_array()) {
+        return true;
+    }
+    const std::filesystem::path base_dir = std::filesystem::path(global_path).parent_path();
+    for (const Json& ext_res : *ext_it) {
+        if (!ext_res.is_object()) {
+            continue;
+        }
+        const auto path_it = ext_res.find("__PATH__");
+        if (path_it == ext_res.end() || !path_it->is_string()) {
+            continue;
+        }
+        std::string dep_path = path_it->get<std::string>();
+        if (dep_path.empty()) {
+            continue;
+        }
+        if (dep_path.find("://") == std::string::npos) {
+            const std::filesystem::path dep_fs(dep_path);
+            if (dep_fs.is_relative()) {
+                dep_path = (base_dir / dep_fs).lexically_normal().generic_string();
+            }
+        }
+        if (!IsSceneFormatPath(dep_path)) {
+            continue;
+        }
+        if (out_dep_paths != nullptr) {
+            out_dep_paths->push_back(std::move(dep_path));
+        }
+    }
+    return true;
+}
+
+std::string FormatCycleChain(const std::vector<std::string>& chain, const std::string& terminal_label) {
+    std::string formatted;
+    for (const auto& step : chain) {
+        if (!formatted.empty()) {
+            formatted += " -> ";
+        }
+        formatted += step;
+    }
+    if (!formatted.empty()) {
+        formatted += " -> ";
+    }
+    formatted += terminal_label;
+    return formatted;
+}
+
+bool SearchSceneDependencyCycleByPath(
+        const std::string& canonical_target,
+        const std::string& raw_path,
+        std::unordered_set<std::string>& visited_paths,
+        std::vector<std::string>& chain,
+        std::string* out_cycle_chain) {
+    if (raw_path.empty() || !IsSceneFormatPath(raw_path)) {
+        return false;
+    }
+    const std::string current_canonical = CanonicalizeSceneDependencyPath(raw_path);
+    if (current_canonical.empty()) {
+        return false;
+    }
+    const std::string current_label = FormatSceneDependencyLabel(raw_path, current_canonical);
+    if (current_canonical == canonical_target) {
+        if (out_cycle_chain != nullptr) {
+            *out_cycle_chain = FormatCycleChain(chain, current_label);
+        }
+        return true;
+    }
+    if (!visited_paths.insert(current_canonical).second) {
+        return false;
+    }
+
+    chain.push_back(current_label);
+    std::vector<std::string> disk_deps;
+    if (TryReadOnDiskSceneDependencies(raw_path, &disk_deps)) {
+        for (const std::string& dep_path : disk_deps) {
+            if (SearchSceneDependencyCycleByPath(
+                        canonical_target,
+                        dep_path,
+                        visited_paths,
+                        chain,
+                        out_cycle_chain)) {
+                return true;
+            }
+        }
+    }
+    chain.pop_back();
+    return false;
+}
+
 bool SearchSceneDependencyCycle(
         const std::string& canonical_target,
         const Ref<PackedScene>& current_scene,
@@ -3190,18 +3320,7 @@ bool SearchSceneDependencyCycle(
 
     if (!current_canonical.empty() && current_canonical == canonical_target) {
         if (out_cycle_chain != nullptr) {
-            std::string formatted;
-            for (const auto& step : chain) {
-                if (!formatted.empty()) {
-                    formatted += " -> ";
-                }
-                formatted += step;
-            }
-            if (!formatted.empty()) {
-                formatted += " -> ";
-            }
-            formatted += current_label;
-            *out_cycle_chain = std::move(formatted);
+            *out_cycle_chain = FormatCycleChain(chain, current_label);
         }
         return true;
     }
@@ -3218,21 +3337,38 @@ bool SearchSceneDependencyCycle(
         chain.push_back(current_label);
     }
 
-    const Ref<SceneState> state = current_scene->GetState();
-    if (state.IsValid()) {
-        for (std::size_t i = 0; i < state->GetNodeCount(); ++i) {
-            const Ref<PackedScene> dep = state->GetNodeInstance(i);
-            if (!dep.IsValid()) {
-                continue;
-            }
-            if (SearchSceneDependencyCycle(
+    // Prefer the authoritative on-disk dependency graph when the referenced scene file exists so
+    // stale in-memory PackedScene caches (e.g. from another EngineContext saving a mutual link)
+    // cannot miss a cycle that would fail on reload.
+    std::vector<std::string> disk_deps;
+    if (!current_raw_path.empty() && TryReadOnDiskSceneDependencies(current_raw_path, &disk_deps)) {
+        for (const std::string& dep_path : disk_deps) {
+            if (SearchSceneDependencyCycleByPath(
                         canonical_target,
-                        dep,
-                        visited_scenes,
+                        dep_path,
                         visited_paths,
                         chain,
                         out_cycle_chain)) {
                 return true;
+            }
+        }
+    } else {
+        const Ref<SceneState> state = current_scene->GetState();
+        if (state.IsValid()) {
+            for (std::size_t i = 0; i < state->GetNodeCount(); ++i) {
+                const Ref<PackedScene> dep = state->GetNodeInstance(i);
+                if (!dep.IsValid()) {
+                    continue;
+                }
+                if (SearchSceneDependencyCycle(
+                            canonical_target,
+                            dep,
+                            visited_scenes,
+                            visited_paths,
+                            chain,
+                            out_cycle_chain)) {
+                    return true;
+                }
             }
         }
     }
@@ -3268,6 +3404,32 @@ bool PackedScene::WouldCreateSceneDependencyCycle(
             canonical_target,
             candidate_scene,
             visited_scenes,
+            visited_paths,
+            chain,
+            out_cycle_chain);
+}
+
+bool PackedScene::WouldDependencyPathCreateSceneCycle(
+        const std::string& target_scene_path,
+        const std::string& dependency_path,
+        std::string* out_cycle_chain) {
+    if (out_cycle_chain != nullptr) {
+        out_cycle_chain->clear();
+    }
+    if (target_scene_path.empty() || dependency_path.empty() || !IsSceneFormatPath(dependency_path)) {
+        return false;
+    }
+    const std::string canonical_target = CanonicalizeSceneDependencyPath(target_scene_path);
+    if (canonical_target.empty()) {
+        return false;
+    }
+
+    std::unordered_set<std::string> visited_paths;
+    std::vector<std::string> chain;
+    chain.push_back(FormatSceneDependencyLabel(target_scene_path, canonical_target));
+    return SearchSceneDependencyCycleByPath(
+            canonical_target,
+            dependency_path,
             visited_paths,
             chain,
             out_cycle_chain);

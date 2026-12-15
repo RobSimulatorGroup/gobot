@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -256,14 +257,77 @@ py::object NodeAddChild(PyNodeHandle& handle, PyNodeHandle& child_handle, bool f
 
 namespace {
 
-const Node* ResolveOwnershipSceneRoot(const PyNodeHandle& handle) {
+std::mutex& IndependentScenePathsMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<std::uint64_t, std::string>& IndependentScenePaths() {
+    static std::unordered_map<std::uint64_t, std::string> paths;
+    return paths;
+}
+
+const Node* ResolveOwnershipSceneRoot(const PyNodeHandle& handle, const Node* node) {
+    if (node == nullptr) {
+        return nullptr;
+    }
     if (handle.state && handle.state->context != nullptr && IsAppContextLive(handle.state->context)) {
-        return SceneRootForContext(*handle.state->context);
+        const Node* ctx_root = SceneRootForContext(*handle.state->context);
+        if (ctx_root != nullptr && IsNodeInSubtree(ctx_root, node)) {
+            return ctx_root;
+        }
+    }
+    if (EngineContext* owner = FindAppContextForSceneRoot(node); owner != nullptr) {
+        const Node* owner_root = SceneRootForContext(*owner);
+        if (owner_root != nullptr && IsNodeInSubtree(owner_root, node)) {
+            return owner_root;
+        }
     }
     return nullptr;
 }
 
 } // namespace
+
+void RegisterIndependentScenePath(ObjectID root_id, std::string scene_path) {
+    if (!root_id.IsValid() || scene_path.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(IndependentScenePathsMutex());
+    IndependentScenePaths()[static_cast<std::uint64_t>(root_id)] = std::move(scene_path);
+}
+
+void UnregisterIndependentScenePath(ObjectID root_id) {
+    if (!root_id.IsValid()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(IndependentScenePathsMutex());
+    IndependentScenePaths().erase(static_cast<std::uint64_t>(root_id));
+}
+
+std::string FindScenePathForNode(const Node* node, const EngineContext* preferred_context) {
+    if (node == nullptr) {
+        return {};
+    }
+    if (preferred_context != nullptr) {
+        const Node* ctx_root = preferred_context->GetSceneRoot();
+        if (ctx_root != nullptr && IsNodeInSubtree(ctx_root, node) && !preferred_context->GetScenePath().empty()) {
+            return preferred_context->GetScenePath();
+        }
+    }
+    if (EngineContext* owner = FindAppContextForSceneRoot(node); owner != nullptr) {
+        const Node* owner_root = owner->GetSceneRoot();
+        if (owner_root != nullptr && IsNodeInSubtree(owner_root, node) && !owner->GetScenePath().empty()) {
+            return owner->GetScenePath();
+        }
+    }
+    const Node* top = node;
+    while (top->GetParent() != nullptr) {
+        top = top->GetParent();
+    }
+    std::lock_guard<std::mutex> lock(IndependentScenePathsMutex());
+    const auto it = IndependentScenePaths().find(static_cast<std::uint64_t>(top->GetInstanceId()));
+    return it != IndependentScenePaths().end() ? it->second : std::string();
+}
 
 py::object NodeAddSceneInstance(PyNodeHandle& handle,
                                 const std::string& scene_path,
@@ -287,25 +351,25 @@ py::object NodeAddSceneInstance(PyNodeHandle& handle,
         packed_scene->SetPath(ProjectSettings::GetInstance()->LocalizePath(scene_path), false);
     }
 
-    if (const Node* ctx_root = active_ctx.GetSceneRoot();
-        ctx_root != nullptr && IsNodeInSubtree(ctx_root, node) && !active_ctx.GetScenePath().empty()) {
+    const std::string owner_scene_path = FindScenePathForNode(node, &active_ctx);
+    if (!owner_scene_path.empty()) {
         std::string cycle_chain;
         if (PackedScene::WouldCreateSceneDependencyCycle(
-                    active_ctx.GetScenePath(), packed_scene, &cycle_chain)) {
+                    owner_scene_path, packed_scene, &cycle_chain)) {
             throw std::runtime_error(
                     "cannot add scene instance '" + scene_path + "': cyclic scene dependency (" +
                     cycle_chain + ")");
         }
     }
 
+    auto command_result = std::make_shared<SceneCommandNodeResult>();
     auto command = std::make_unique<AddPackedSceneChildCommand>(
-            node->GetInstanceId(), packed_scene, force_readable_name, true);
-    AddPackedSceneChildCommand* command_ptr = command.get();
+            node->GetInstanceId(), packed_scene, force_readable_name, true, command_result);
     if (!active_ctx.ExecuteSceneCommand(std::move(command))) {
         throw std::runtime_error("failed to attach scene instance '" + scene_path + "'");
     }
 
-    Node* added = Object::PointerCastTo<Node>(ObjectDB::GetInstance(command_ptr->GetChildId()));
+    Node* added = Object::PointerCastTo<Node>(ObjectDB::GetInstance(command_result->node_id));
     if (added == nullptr) {
         throw std::runtime_error("attached scene instance node could not be resolved");
     }
@@ -324,18 +388,18 @@ std::string NodeGetSceneInstancePath(const PyNodeHandle& handle) {
 
 bool NodeIsInherited(const PyNodeHandle& handle) {
     const Node* node = handle.Resolve();
-    return Node::IsInheritedSceneInstanceNode(node, ResolveOwnershipSceneRoot(handle));
+    return Node::IsInheritedSceneInstanceNode(node, ResolveOwnershipSceneRoot(handle, node));
 }
 
 bool NodeIsLocalChild(const PyNodeHandle& handle) {
     const Node* node = handle.Resolve();
-    return Node::IsLocalChildInsideSceneInstance(node, ResolveOwnershipSceneRoot(handle));
+    return Node::IsLocalChildInsideSceneInstance(node, ResolveOwnershipSceneRoot(handle, node));
 }
 
 py::list NodeGetUnresolvedAttachments(const PyNodeHandle& handle) {
     const Node* node = handle.Resolve();
     py::list result;
-    const Node* scene_root = ResolveOwnershipSceneRoot(handle);
+    const Node* scene_root = ResolveOwnershipSceneRoot(handle, node);
     if (!node->GetSceneInstance().IsValid() || Node::IsInheritedSceneInstanceNode(node, scene_root)) {
         return result;
     }
@@ -391,14 +455,14 @@ py::object NodeReattachUnresolvedAttachment(PyNodeHandle& handle,
         throw py::value_error("invalid local attachment parent_subpath '" + parent_subpath + "'");
     }
 
+    auto command_result = std::make_shared<SceneCommandNodeResult>();
     auto command = std::make_unique<ReattachUnresolvedAttachmentCommand>(
-            node->GetInstanceId(), attachment_id, parent_subpath, name);
-    ReattachUnresolvedAttachmentCommand* command_ptr = command.get();
+            node->GetInstanceId(), attachment_id, parent_subpath, name, command_result);
     if (!active_ctx.ExecuteSceneCommand(std::move(command))) {
         throw std::runtime_error("failed to reattach unresolved local attachment");
     }
 
-    Node* reattached = Object::PointerCastTo<Node>(ObjectDB::GetInstance(command_ptr->GetReattachedNodeId()));
+    Node* reattached = Object::PointerCastTo<Node>(ObjectDB::GetInstance(command_result->node_id));
     if (reattached == nullptr) {
         throw std::runtime_error("reattached local attachment node could not be resolved");
     }

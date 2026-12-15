@@ -1695,22 +1695,26 @@ ReattachUnresolvedAttachmentCommand::ReattachUnresolvedAttachmentCommand(
         ObjectID instance_id,
         std::uint64_t attachment_id,
         std::string raw_parent_subpath,
-        std::string target_name)
+        std::string target_name,
+        std::shared_ptr<SceneCommandNodeResult> result)
     : instance_id_(instance_id),
       attachment_id_(attachment_id),
       raw_parent_subpath_(std::move(raw_parent_subpath)),
-      target_name_(std::move(target_name)) {
+      target_name_(std::move(target_name)),
+      result_(std::move(result)) {
 }
 
 ReattachUnresolvedAttachmentCommand::ReattachUnresolvedAttachmentCommand(
         ObjectID instance_id,
         std::uint64_t attachment_id,
         NodePath new_parent_subpath,
-        std::string target_name)
+        std::string target_name,
+        std::shared_ptr<SceneCommandNodeResult> result)
     : instance_id_(instance_id),
       attachment_id_(attachment_id),
       new_parent_subpath_(std::move(new_parent_subpath)),
-      target_name_(std::move(target_name)) {
+      target_name_(std::move(target_name)),
+      result_(std::move(result)) {
 }
 
 bool ReattachUnresolvedAttachmentCommand::Do() {
@@ -1831,6 +1835,9 @@ bool ReattachUnresolvedAttachmentCommand::Do() {
         removed_attachment_ = std::move(removed_record);
         removed_index_ = removed_idx;
         reattached_node_id_ = root_node->GetInstanceId();
+        if (result_ != nullptr) {
+            result_->node_id = reattached_node_id_;
+        }
         attached_parent_id_ = attach_parent->GetInstanceId();
         attached_name_ = root_node->GetName();
         attached_index_ = static_cast<std::size_t>(root_node->GetIndex());
@@ -1907,6 +1914,9 @@ bool ReattachUnresolvedAttachmentCommand::Do() {
     removed_attachment_ = std::move(removed_record);
     removed_index_ = removed_idx;
     detached_owner_.reset();
+    if (result_ != nullptr) {
+        result_->node_id = reattached_node_id_;
+    }
     return true;
 }
 
@@ -2222,11 +2232,13 @@ std::string RemoveChildNodeCommand::GetName() const {
 AddPackedSceneChildCommand::AddPackedSceneChildCommand(ObjectID parent_id,
                                                        Ref<PackedScene> packed_scene,
                                                        bool force_readable_name,
-                                                       bool mark_scene_instance)
+                                                       bool mark_scene_instance,
+                                                       std::shared_ptr<SceneCommandNodeResult> result)
     : parent_id_(parent_id),
       packed_scene_(std::move(packed_scene)),
       force_readable_name_(force_readable_name),
-      mark_scene_instance_(mark_scene_instance) {
+      mark_scene_instance_(mark_scene_instance),
+      result_(std::move(result)) {
 }
 
 bool AddPackedSceneChildCommand::Do() {
@@ -2282,6 +2294,9 @@ bool AddPackedSceneChildCommand::Do() {
         child_id_ = child->GetInstanceId();
         attached_name_ = child->GetName();
         target_index_ = static_cast<std::size_t>(child->GetIndex());
+        if (result_ != nullptr) {
+            result_->node_id = child_id_;
+        }
         PackedScene::DispatchSceneInstantiated(pending_instantiated);
     } else {
         if (!parent->AttachChild(child, false, attached_name_) || child->GetParent() != parent) {
@@ -2290,6 +2305,9 @@ bool AddPackedSceneChildCommand::Do() {
         if (target_index_.has_value() && parent->GetChildCount() > 0) {
             const std::size_t clamped_index = std::min(*target_index_, parent->GetChildCount() - 1);
             parent->MoveChild(child, static_cast<int>(clamped_index));
+        }
+        if (result_ != nullptr) {
+            result_->node_id = child_id_;
         }
     }
     detached_owner_.reset();

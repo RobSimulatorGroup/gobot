@@ -295,7 +295,16 @@ bool MigrateV4ToV5(Json& document,
 
             std::string normalized_name;
             const auto name_it = node.find("name");
-            if (name_it != node.end() && name_it->is_string()) {
+            if (name_it != node.end()) {
+                if (!name_it->is_string()) {
+                    if (error != nullptr) {
+                        *error = fmt::format(
+                                "Scene node at index {} has non-string 'name' in '{}'.",
+                                i,
+                                source_path);
+                    }
+                    return false;
+                }
                 normalized_name = normalize_legacy_name(name_it->get<std::string>());
             }
 

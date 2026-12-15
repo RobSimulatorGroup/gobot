@@ -291,17 +291,30 @@ struct PyTactileSensorConfig {
 };
 
 std::uint64_t ActiveSceneEpoch();
+void RegisterIndependentScenePath(ObjectID root_id, std::string scene_path);
+void UnregisterIndependentScenePath(ObjectID root_id);
+std::string FindScenePathForNode(const Node* node, const EngineContext* preferred_context = nullptr);
 
 struct PyScene {
     Node* root{nullptr};
+    ObjectID root_id{};
     std::uint64_t scene_epoch{0};
+    std::string source_path;
 
-    explicit PyScene(Node* root_node)
+    explicit PyScene(Node* root_node, std::string scene_source_path = {})
         : root(root_node),
-          scene_epoch(ActiveSceneEpoch()) {
+          root_id(root_node != nullptr ? root_node->GetInstanceId() : ObjectID()),
+          scene_epoch(ActiveSceneEpoch()),
+          source_path(std::move(scene_source_path)) {
+        if (root_id.IsValid() && !source_path.empty()) {
+            RegisterIndependentScenePath(root_id, source_path);
+        }
     }
 
     ~PyScene() {
+        if (root_id.IsValid()) {
+            UnregisterIndependentScenePath(root_id);
+        }
         if (root != nullptr) {
             Object::Delete(root);
             root = nullptr;

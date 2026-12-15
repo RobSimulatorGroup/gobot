@@ -5162,3 +5162,70 @@ TEST_F(TestSceneCommand, p21b1_rename_resource_file_updates_unresolved_attachmen
     ASSERT_TRUE(stack.Undo());
     EXPECT_EQ(loaded_gripper->GetPath(), gripper_old);
 }
+
+TEST_F(TestSceneCommand, p21b4_command_node_result_survives_zero_history_limit_destruction) {
+    using namespace gobot;
+
+    struct TrackedAddPacked final : AddPackedSceneChildCommand {
+        using AddPackedSceneChildCommand::AddPackedSceneChildCommand;
+        bool* destroyed_flag{nullptr};
+        ~TrackedAddPacked() override {
+            if (destroyed_flag != nullptr) {
+                *destroyed_flag = true;
+            }
+        }
+    };
+    struct TrackedReattach final : ReattachUnresolvedAttachmentCommand {
+        using ReattachUnresolvedAttachmentCommand::ReattachUnresolvedAttachmentCommand;
+        bool* destroyed_flag{nullptr};
+        ~TrackedReattach() override {
+            if (destroyed_flag != nullptr) {
+                *destroyed_flag = true;
+            }
+        }
+    };
+
+    root = Object::New<Node3D>();
+    root->SetName("World");
+
+    auto scene = MakeRef<PackedScene>();
+    scene->GetState()->AddNode(SceneState::NodeData{.type = "Node3D", .name = "Robot", .parent = -1});
+
+    SceneCommandStack stack;
+    stack.SetMaxHistorySize(0);
+
+    bool add_destroyed = false;
+    auto add_result = std::make_shared<SceneCommandNodeResult>();
+    auto add_cmd = std::make_unique<TrackedAddPacked>(
+            root->GetInstanceId(), scene, true, true, add_result);
+    add_cmd->destroyed_flag = &add_destroyed;
+    ASSERT_TRUE(stack.Execute(std::move(add_cmd)));
+    ASSERT_TRUE(add_destroyed);
+    ASSERT_TRUE(add_result->node_id.IsValid());
+    Node* robot = Object::PointerCastTo<Node>(ObjectDB::GetInstance(add_result->node_id));
+    ASSERT_NE(robot, nullptr);
+    EXPECT_EQ(robot->GetParent(), root);
+
+    auto att_slice = MakeRef<PackedScene>();
+    att_slice->GetState()->AddNode(SceneState::NodeData{.type = "Node3D", .name = "LocalSensor", .parent = -1});
+    UnresolvedInstanceAttachment att;
+    att.parent_subpath = NodePath("OldMount");
+    att.node_name = "LocalSensor";
+    att.node_type = "Node3D";
+    att.reason = UnresolvedAttachmentReason::MissingParent;
+    att.subtree = att_slice;
+    const std::uint64_t att_id = robot->AddUnresolvedInstanceAttachment(std::move(att));
+
+    bool reattach_destroyed = false;
+    auto reattach_result = std::make_shared<SceneCommandNodeResult>();
+    auto reattach_cmd = std::make_unique<TrackedReattach>(
+            robot->GetInstanceId(), att_id, std::string("."), std::string(), reattach_result);
+    reattach_cmd->destroyed_flag = &reattach_destroyed;
+    ASSERT_TRUE(stack.Execute(std::move(reattach_cmd)));
+    ASSERT_TRUE(reattach_destroyed);
+    ASSERT_TRUE(reattach_result->node_id.IsValid());
+    Node* sensor = Object::PointerCastTo<Node>(ObjectDB::GetInstance(reattach_result->node_id));
+    ASSERT_NE(sensor, nullptr);
+    EXPECT_EQ(sensor->GetParent(), robot);
+    EXPECT_EQ(sensor->GetName(), "LocalSensor");
+}

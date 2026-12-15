@@ -116,6 +116,11 @@ public:
             const Ref<PackedScene>& candidate_scene,
             std::string* out_cycle_chain = nullptr);
 
+    static bool WouldDependencyPathCreateSceneCycle(
+            const std::string& target_scene_path,
+            const std::string& dependency_path,
+            std::string* out_cycle_chain = nullptr);
+
     static bool HasSceneDependencyCycleForSaveTarget(
             const std::string& target_scene_path,
             const Ref<PackedScene>& packed_scene,
