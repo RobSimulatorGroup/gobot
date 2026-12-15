@@ -1,0 +1,747 @@
+/*
+ * The gobot is a robot simulation platform.
+ * Copyright(c) 2021-2026, RobSimulatorGroup, Qiqi Wu<1258552199@qq.com>.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "editor_test_helpers.hpp"
+
+using gobot::test_editor::ContainsName;
+using gobot::test_editor::FindInspectorPropertyEditor;
+
+TEST(TestEditorInteractions, p13c_play_selection_tracks_object_id_and_clears_when_runtime_node_deleted) {
+    using namespace gobot;
+
+    ProjectSettings settings;
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    Node* edited_root = editor->GetEditedSceneRoot();
+
+    auto* edited_mesh = Object::New<MeshInstance3D>();
+    edited_mesh->SetName("MeshA");
+    edited_mesh->SetMesh(MakeRef<BoxMesh>());
+    edited_root->AddChild(edited_mesh);
+
+    auto* edited_parent = edited_root->GetParent();
+    ASSERT_NE(edited_parent, nullptr);
+    editor->RemoveChild(edited_parent);
+    tree->GetRoot()->AddChild(edited_parent);
+
+    editor->SetSelected(edited_mesh);
+    ASSERT_TRUE(editor->StartScenePlaySession());
+    Node* runtime_root = editor->GetActiveSceneRoot();
+    Node* runtime_mesh = editor->GetSelected();
+    ASSERT_NE(runtime_root, nullptr);
+    ASSERT_NE(runtime_mesh, nullptr);
+    ASSERT_TRUE(editor->IsRuntimeNode(runtime_mesh));
+
+    // 1. Deleting the currently selected runtime node must cause GetSelected() to return nullptr (never dangling).
+    const ObjectID deleted_id = runtime_mesh->GetInstanceId();
+    runtime_root->RemoveChild(runtime_mesh);
+    Object::Delete(runtime_mesh);
+    EXPECT_EQ(ObjectDB::GetInstance(deleted_id), nullptr);
+    EXPECT_EQ(editor->GetSelected(), nullptr);
+
+    // 2. Detaching a selected runtime node from the runtime tree also clears GetSelected() during Play Mode.
+    auto* runtime_temp = Object::New<Node3D>();
+    runtime_temp->SetName("RuntimeTemp");
+    runtime_root->AddChild(runtime_temp);
+    editor->SetSelected(runtime_temp);
+    ASSERT_EQ(editor->GetSelected(), runtime_temp);
+    runtime_root->RemoveChild(runtime_temp);
+    EXPECT_EQ(editor->GetSelected(), nullptr);
+    Object::Delete(runtime_temp);
+
+    // 3. ResetScenePlaySession and StopScenePlaySession succeed safely after selected runtime node deletion.
+    ASSERT_TRUE(editor->ResetScenePlaySession());
+    EXPECT_EQ(editor->GetSelected(), nullptr);
+    editor->StopScenePlaySession();
+    EXPECT_EQ(editor->GetSelected(), edited_root);
+
+    tree->GetRoot()->RemoveChild(edited_parent);
+    editor->AddChild(edited_parent);
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+}
+
+TEST(TestEditorInteractions, p13c_inspector_sharing_scan_skips_non_resource_containers) {
+    using namespace gobot;
+
+    ProjectSettings settings;
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    Node* edited_root = editor->GetEditedSceneRoot();
+
+    auto mat = MakeRef<PBRMaterial3D>();
+    auto* mesh_node = Object::New<MeshInstance3D>();
+    mesh_node->SetName("HeroMesh");
+    mesh_node->SetMesh(MakeRef<BoxMesh>());
+    mesh_node->SetMaterial(mat);
+    edited_root->AddChild(mesh_node);
+
+    auto* terrain = Object::New<Terrain3D>();
+    terrain->SetName("HeavyTerrain");
+    TerrainMeshPatch patch;
+    patch.vertices = {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}};
+    patch.indices = {0, 1, 2};
+    terrain->SetMeshPatches({patch});
+    edited_root->AddChild(terrain);
+
+    auto* probe_node = Object::New<SharingScanContainerProbeNode>();
+    probe_node->SetName("ContainerProbe");
+    probe_node->SetHeavyPatches({patch});
+    edited_root->AddChild(probe_node);
+
+    SharingScanContainerProbeNode::non_resource_getter_calls = 0;
+    SharingScanContainerProbeNode::resource_container_getter_calls = 0;
+
+    // Scanning scene sharing must NOT invoke getters for non-resource containers like std::vector<TerrainMeshPatch>.
+    const auto exclusive_info = EditorPropertyResource::InspectResourceSharing(
+            mat.Get(), mesh_node, "material", edited_root);
+    EXPECT_FALSE(exclusive_info.is_shared);
+    EXPECT_EQ(SharingScanContainerProbeNode::non_resource_getter_calls, 0);
+    EXPECT_GT(SharingScanContainerProbeNode::resource_container_getter_calls, 0);
+
+    // Containers that DO hold Ref<Resource> elements are still scanned and lock shared resources.
+    SharingScanContainerProbeNode::non_resource_getter_calls = 0;
+    SharingScanContainerProbeNode::resource_container_getter_calls = 0;
+    probe_node->SetMaterialList({mat});
+    const auto shared_info = EditorPropertyResource::InspectResourceSharing(
+            mat.Get(), mesh_node, "material", edited_root);
+    EXPECT_TRUE(shared_info.is_shared);
+    EXPECT_TRUE(shared_info.is_referenced_elsewhere_in_scene);
+    EXPECT_EQ(SharingScanContainerProbeNode::non_resource_getter_calls, 0);
+    EXPECT_GT(SharingScanContainerProbeNode::resource_container_getter_calls, 0);
+
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+}
+
+TEST(TestEditorInteractions, p13c_editor_pause_and_resume_preserves_declared_play_backend_and_world) {
+    using namespace gobot;
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_p13c_editor_pause_resume_declared_backend";
+    std::filesystem::remove_all(project_dir);
+    std::filesystem::create_directories(project_dir);
+
+    setenv("PYTHONNOUSERSITE", "1", 1);
+    setenv("GOBOT_PYTHON_EXECUTABLE", GOBOT_TEST_PYTHON_EXECUTABLE, 1);
+    setenv("PYTHONPATH", GOBOT_TEST_PYTHON_PATH, 1);
+    setenv("HOME", "/tmp/gobot-test-home", 1);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+
+    Node* edited_root = editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+    Node* edited_parent = edited_root->GetParent();
+    ASSERT_NE(edited_parent, nullptr);
+    editor->RemoveChild(edited_parent);
+    tree->GetRoot()->AddChild(edited_parent);
+
+    const std::string source =
+            "import gobot\n"
+            "class Script(gobot.NodeScript):\n"
+            "    play_backend = gobot.PhysicsBackendType.Null\n";
+    {
+        std::ofstream script_out(project_dir / "declare_null.py");
+        ASSERT_TRUE(script_out.good());
+        script_out << source;
+    }
+    auto script = MakeRef<PythonScript>();
+    script->SetPath("res://declare_null.py", false);
+    script->SetSourceCode(source);
+    edited_root->SetScript(script);
+
+    // 1. Fresh Editor::PlayScene() applies declared Null backend and builds a Null physics world.
+    ASSERT_TRUE(editor->PlayScene()) << editor->GetScenePlaySessionLastError();
+    EXPECT_TRUE(editor->IsScenePlaySessionRunning());
+    EXPECT_EQ(simulation.GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_FALSE(simulation.IsPaused());
+    ASSERT_TRUE(simulation.HasWorld());
+    PhysicsWorld* initial_world = simulation.GetWorld().Get();
+    Node* initial_runtime_root = editor->GetActiveSceneRoot();
+    ASSERT_NE(initial_world, nullptr);
+    ASSERT_NE(initial_runtime_root, nullptr);
+
+    // 2. Pause -> Step -> Resume via Editor::PlayScene() must reuse the existing world and Null backend.
+    ASSERT_TRUE(editor->PauseScene());
+    EXPECT_TRUE(simulation.IsPaused());
+    EXPECT_TRUE(editor->IsScenePlaySessionRunning());
+    EXPECT_EQ(simulation.GetBackendType(), PhysicsBackendType::Null);
+
+    ASSERT_TRUE(editor->StepScene());
+    EXPECT_EQ(simulation.GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_EQ(simulation.GetWorld().Get(), initial_world);
+    EXPECT_EQ(simulation.GetFrameCount(), 1u);
+
+    ASSERT_TRUE(editor->PlayScene()) << editor->GetScenePlaySessionLastError();
+    EXPECT_TRUE(editor->IsScenePlaySessionRunning());
+    EXPECT_FALSE(simulation.IsPaused());
+    EXPECT_EQ(simulation.GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_EQ(simulation.GetWorld().Get(), initial_world);
+    EXPECT_EQ(editor->GetActiveSceneRoot(), initial_runtime_root);
+    EXPECT_EQ(simulation.GetFrameCount(), 1u);
+
+    // 3. ResetScenePlaySession() also preserves the declared Null backend on the fresh runtime clone.
+    ASSERT_TRUE(editor->ResetScenePlaySession()) << editor->GetScenePlaySessionLastError();
+    EXPECT_TRUE(editor->IsScenePlaySessionRunning());
+    EXPECT_EQ(simulation.GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_TRUE(simulation.HasWorld());
+
+    // 4. StopScene() stops the session and restores the prior backend (MuJoCoCpu when available).
+    ASSERT_TRUE(editor->StopScene());
+    EXPECT_FALSE(editor->IsScenePlaySessionRunning());
+    const PhysicsBackendInfo mujoco_info = PhysicsServer::GetBackendInfo(PhysicsBackendType::MuJoCoCpu);
+    if (mujoco_info.available) {
+        EXPECT_EQ(simulation.GetBackendType(), PhysicsBackendType::MuJoCoCpu);
+    }
+
+    tree->GetRoot()->RemoveChild(edited_parent);
+    editor->AddChild(edited_parent);
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+    std::filesystem::remove_all(project_dir);
+}
+
+TEST(TestEditorInteractions, p13c_physics_panel_draw_preserves_stop_backend_restoration) {
+    using namespace gobot;
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_p13c_physics_panel_draw_backend";
+    std::filesystem::remove_all(project_dir);
+    std::filesystem::create_directories(project_dir);
+
+    setenv("PYTHONNOUSERSITE", "1", 1);
+    setenv("GOBOT_PYTHON_EXECUTABLE", GOBOT_TEST_PYTHON_EXECUTABLE, 1);
+    setenv("PYTHONPATH", GOBOT_TEST_PYTHON_PATH, 1);
+    setenv("HOME", "/tmp/gobot-test-home", 1);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+
+    auto& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(800.0f, 600.0f);
+    unsigned char* pixels = nullptr;
+    int width = 0;
+    int height = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+
+    auto* panel = Object::New<PhysicsPanel>();
+    auto draw_panel = [&]() {
+        ImGui::NewFrame();
+        ImGui::Begin("PhysicsPanelTest");
+        panel->OnImGuiContent();
+        ImGui::End();
+        ImGui::EndFrame();
+    };
+
+    Node* edited_root = editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+    Node* edited_parent = edited_root->GetParent();
+    ASSERT_NE(edited_parent, nullptr);
+    editor->RemoveChild(edited_parent);
+    tree->GetRoot()->AddChild(edited_parent);
+
+    const std::string source =
+            "import gobot\n"
+            "class Script(gobot.NodeScript):\n"
+            "    play_backend = gobot.PhysicsBackendType.Null\n";
+    {
+        std::ofstream script_out(project_dir / "declare_null.py");
+        ASSERT_TRUE(script_out.good());
+        script_out << source;
+    }
+    auto script = MakeRef<PythonScript>();
+    script->SetPath("res://declare_null.py", false);
+    script->SetSourceCode(source);
+    edited_root->SetScript(script);
+
+    simulation.SetBackendType(PhysicsBackendType::MuJoCoCpu);
+    draw_panel();
+    EXPECT_EQ(simulation.GetBackendType(), PhysicsBackendType::MuJoCoCpu);
+    EXPECT_EQ(panel->GetSelectedBackend(), PhysicsBackendType::MuJoCoCpu);
+    EXPECT_EQ(panel->GetDisplayedBackend(), PhysicsBackendType::MuJoCoCpu);
+
+    // During Play (and Pause), PhysicsPanel displays the runtime Null backend without clobbering
+    // the pre-Play selection or mutating SimulationServer.
+    ASSERT_TRUE(editor->PlayScene()) << editor->GetScenePlaySessionLastError();
+    draw_panel();
+    EXPECT_EQ(simulation.GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_EQ(panel->GetDisplayedBackend(), PhysicsBackendType::Null);
+    EXPECT_EQ(panel->GetSelectedBackend(), PhysicsBackendType::MuJoCoCpu);
+
+    ASSERT_TRUE(editor->PauseScene());
+    draw_panel();
+    EXPECT_EQ(simulation.GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_EQ(panel->GetDisplayedBackend(), PhysicsBackendType::Null);
+    EXPECT_EQ(panel->GetSelectedBackend(), PhysicsBackendType::MuJoCoCpu);
+
+    // After StopScene() restores MuJoCoCpu, redrawing PhysicsPanel must NOT overwrite it back to Null.
+    ASSERT_TRUE(editor->StopScene());
+    EXPECT_EQ(simulation.GetBackendType(), PhysicsBackendType::MuJoCoCpu);
+    draw_panel();
+    EXPECT_EQ(simulation.GetBackendType(), PhysicsBackendType::MuJoCoCpu);
+    EXPECT_EQ(panel->GetSelectedBackend(), PhysicsBackendType::MuJoCoCpu);
+    EXPECT_EQ(panel->GetDisplayedBackend(), PhysicsBackendType::MuJoCoCpu);
+
+    // Passive redraws when idle also never overwrite an externally selected backend.
+    simulation.SetBackendType(PhysicsBackendType::Null);
+    draw_panel();
+    EXPECT_EQ(simulation.GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_EQ(panel->GetSelectedBackend(), PhysicsBackendType::Null);
+    EXPECT_EQ(panel->GetDisplayedBackend(), PhysicsBackendType::Null);
+
+    Object::Delete(panel);
+    tree->GetRoot()->RemoveChild(edited_parent);
+    editor->AddChild(edited_parent);
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+    std::filesystem::remove_all(project_dir);
+}
+
+namespace gobot {
+namespace {
+
+class P13CProxyOwnerTestNode : public Node3D {
+    GOBCLASS(P13CProxyOwnerTestNode, Node3D)
+public:
+    Ref<Resource> resource;
+    Ref<Resource> GetResource() const { return resource; }
+    void SetResource(const Ref<Resource>& value) { resource = value; }
+};
+
+class P13CProxyHolderTestResource : public Resource {
+    GOBCLASS(P13CProxyHolderTestResource, Resource)
+public:
+    Ref<Resource> GetMaterial() const { return material_; }
+    void SetMaterial(const Ref<Resource>& value) { material_ = value; }
+
+    Ref<Resource> GetTexture() const { return texture_; }
+    void SetTexture(const Ref<Resource>& value) { texture_ = value; }
+
+    float GetGain() const { return gain_; }
+    void SetGain(float value) { gain_ = value; }
+
+private:
+    Ref<Resource> material_;
+    Ref<Resource> texture_;
+    float gain_{1.0f};
+};
+
+class P13CDelegatingProxyTestResource : public Resource {
+    GOBCLASS(P13CDelegatingProxyTestResource, Resource)
+public:
+    [[nodiscard]] bool ShouldCloneForRuntimeScene() const override { return true; }
+
+    Ref<Resource> GetHolder() const { return holder_; }
+    void SetHolder(const Ref<Resource>& value) {
+        holder_ = dynamic_pointer_cast<P13CProxyHolderTestResource>(value);
+    }
+
+    Ref<Resource> GetDirectMaterial() const { return direct_material_; }
+    void SetDirectMaterial(const Ref<Resource>& value) { direct_material_ = value; }
+
+    Ref<Resource> GetProxyMaterial() const {
+        return holder_.IsValid() ? holder_->GetMaterial() : Ref<Resource>{};
+    }
+    void SetProxyMaterial(const Ref<Resource>& value) {
+        if (holder_.IsValid()) {
+            holder_->SetMaterial(value);
+        }
+    }
+
+    Ref<Resource> GetProxyTexture() const {
+        return holder_.IsValid() ? holder_->GetTexture() : Ref<Resource>{};
+    }
+    void SetProxyTexture(const Ref<Resource>& value) {
+        if (holder_.IsValid()) {
+            holder_->SetTexture(value);
+        }
+    }
+
+    float GetProxyGain() const {
+        return holder_.IsValid() ? holder_->GetGain() : 0.0f;
+    }
+    void SetProxyGain(float value) {
+        if (holder_.IsValid()) {
+            holder_->SetGain(value);
+        }
+    }
+
+private:
+    Ref<P13CProxyHolderTestResource> holder_;
+    Ref<Resource> direct_material_;
+};
+
+class P13CReverseDelegatingProxyTestResource : public Resource {
+    GOBCLASS(P13CReverseDelegatingProxyTestResource, Resource)
+public:
+    [[nodiscard]] bool ShouldCloneForRuntimeScene() const override { return true; }
+
+    Ref<Resource> GetProxyMaterial() const {
+        return holder_.IsValid() ? holder_->GetMaterial() : Ref<Resource>{};
+    }
+    void SetProxyMaterial(const Ref<Resource>& value) {
+        if (holder_.IsValid()) {
+            holder_->SetMaterial(value);
+        }
+    }
+
+    Ref<Resource> GetProxyTexture() const {
+        return holder_.IsValid() ? holder_->GetTexture() : Ref<Resource>{};
+    }
+    void SetProxyTexture(const Ref<Resource>& value) {
+        if (holder_.IsValid()) {
+            holder_->SetTexture(value);
+        }
+    }
+
+    float GetProxyGain() const {
+        return holder_.IsValid() ? holder_->GetGain() : 0.0f;
+    }
+    void SetProxyGain(float value) {
+        if (holder_.IsValid()) {
+            holder_->SetGain(value);
+        }
+    }
+
+    Ref<Resource> GetHolder() const { return holder_; }
+    void SetHolder(const Ref<Resource>& value) {
+        holder_ = dynamic_pointer_cast<P13CProxyHolderTestResource>(value);
+    }
+
+private:
+    Ref<P13CProxyHolderTestResource> holder_;
+};
+
+class P13CIndependentProxyTestResource : public P13CDelegatingProxyTestResource {
+    GOBCLASS(P13CIndependentProxyTestResource, P13CDelegatingProxyTestResource)
+public:
+    Ref<Resource> Clone(bool copy_subresource = false) const override {
+        if (copy_subresource) {
+            return Resource::Clone(true);
+        }
+        auto copy = MakeRef<P13CIndependentProxyTestResource>();
+        copy->SetHolder(GetHolder());
+        copy->SetDirectMaterial(GetDirectMaterial());
+        return copy;
+    }
+};
+
+class P13CNonIsolatedProxyTestResource : public P13CDelegatingProxyTestResource {
+    GOBCLASS(P13CNonIsolatedProxyTestResource, P13CDelegatingProxyTestResource)
+public:
+    [[nodiscard]] bool ShouldCloneForRuntimeScene() const override { return false; }
+};
+
+void RegisterP13CProxyInspectorTestTypes() {
+    static bool registered = false;
+    if (registered) {
+        return;
+    }
+    registered = true;
+    Class_<P13CProxyOwnerTestNode>("P13CProxyOwnerTestNode")
+            .constructor()(CtorAsRawPtr)
+            .property("owner", &P13CProxyOwnerTestNode::GetResource, &P13CProxyOwnerTestNode::SetResource);
+    Class_<P13CProxyHolderTestResource>("P13CProxyHolderTestResource")
+            .constructor()(CtorAsRawPtr)
+            .property("material", &P13CProxyHolderTestResource::GetMaterial, &P13CProxyHolderTestResource::SetMaterial)
+            .property("texture", &P13CProxyHolderTestResource::GetTexture, &P13CProxyHolderTestResource::SetTexture)
+            .property("gain", &P13CProxyHolderTestResource::GetGain, &P13CProxyHolderTestResource::SetGain);
+    Class_<P13CDelegatingProxyTestResource>("P13CDelegatingProxyTestResource")
+            .constructor()(CtorAsRawPtr)
+            .property("holder", &P13CDelegatingProxyTestResource::GetHolder, &P13CDelegatingProxyTestResource::SetHolder)(
+                    RuntimeOwnedPropertySetters())
+            .property("direct_material", &P13CDelegatingProxyTestResource::GetDirectMaterial, &P13CDelegatingProxyTestResource::SetDirectMaterial)(
+                    RuntimeOwnedPropertySetters())
+            .property("proxy_material", &P13CDelegatingProxyTestResource::GetProxyMaterial, &P13CDelegatingProxyTestResource::SetProxyMaterial)
+            .property("proxy_texture", &P13CDelegatingProxyTestResource::GetProxyTexture, &P13CDelegatingProxyTestResource::SetProxyTexture)
+            .property("proxy_gain", &P13CDelegatingProxyTestResource::GetProxyGain, &P13CDelegatingProxyTestResource::SetProxyGain);
+    Class_<P13CReverseDelegatingProxyTestResource>("P13CReverseDelegatingProxyTestResource")
+            .constructor()(CtorAsRawPtr)
+            .property("proxy_material", &P13CReverseDelegatingProxyTestResource::GetProxyMaterial, &P13CReverseDelegatingProxyTestResource::SetProxyMaterial)
+            .property("proxy_texture", &P13CReverseDelegatingProxyTestResource::GetProxyTexture, &P13CReverseDelegatingProxyTestResource::SetProxyTexture)
+            .property("proxy_gain", &P13CReverseDelegatingProxyTestResource::GetProxyGain, &P13CReverseDelegatingProxyTestResource::SetProxyGain)
+            .property("holder", &P13CReverseDelegatingProxyTestResource::GetHolder, &P13CReverseDelegatingProxyTestResource::SetHolder);
+    Class_<P13CIndependentProxyTestResource>("P13CIndependentProxyTestResource")
+            .constructor()(CtorAsRawPtr);
+    Class_<P13CNonIsolatedProxyTestResource>("P13CNonIsolatedProxyTestResource")
+            .constructor()(CtorAsRawPtr);
+}
+
+} // namespace
+} // namespace gobot
+
+TEST(TestEditorInteractions, p13c_runtime_inspector_blocks_shared_proxy_slot_writes) {
+    using namespace gobot;
+
+    RegisterP13CProxyInspectorTestTypes();
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_p13c_runtime_proxy_slot_guard";
+    std::filesystem::remove_all(project_dir);
+    std::filesystem::create_directories(project_dir);
+
+    setenv("PYTHONNOUSERSITE", "1", 1);
+    setenv("GOBOT_PYTHON_EXECUTABLE", GOBOT_TEST_PYTHON_EXECUTABLE, 1);
+    setenv("PYTHONPATH", GOBOT_TEST_PYTHON_PATH, 1);
+    setenv("HOME", "/tmp/gobot-test-home", 1);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+
+    Node* edited_root = editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+    Node* edited_parent = edited_root->GetParent();
+    ASSERT_NE(edited_parent, nullptr);
+    editor->RemoveChild(edited_parent);
+    tree->GetRoot()->AddChild(edited_parent);
+
+    const std::string source =
+            "import gobot\n"
+            "class Script(gobot.NodeScript):\n"
+            "    play_backend = gobot.PhysicsBackendType.Null\n";
+    {
+        std::ofstream script_out(project_dir / "declare_null.py");
+        ASSERT_TRUE(script_out.good());
+        script_out << source;
+    }
+    auto script = MakeRef<PythonScript>();
+    script->SetPath("res://declare_null.py", false);
+    script->SetSourceCode(source);
+    edited_root->SetScript(script);
+
+    auto material = MakeRef<PBRMaterial3D>();
+    auto replacement_material = MakeRef<PBRMaterial3D>();
+    auto direct_material = MakeRef<PBRMaterial3D>();
+    auto texture = MakeRef<Texture2D>();
+    auto replacement_texture = MakeRef<Texture2D>();
+
+    auto holder = MakeRef<P13CProxyHolderTestResource>();
+    holder->SetPathWithoutCache("res://p13c_source_external_holder.jres");
+    holder->SetMaterial(material);
+    holder->SetTexture(texture);
+    holder->SetGain(7.5f);
+
+    auto* delegating_node = Object::New<P13CProxyOwnerTestNode>();
+    delegating_node->SetName("DelegatingProxyNode");
+    auto delegating_owner = MakeRef<P13CDelegatingProxyTestResource>();
+    delegating_owner->SetHolder(holder);
+    delegating_owner->SetDirectMaterial(direct_material);
+    delegating_node->SetResource(delegating_owner);
+    edited_root->AddChild(delegating_node);
+
+    auto* reverse_node = Object::New<P13CProxyOwnerTestNode>();
+    reverse_node->SetName("ReverseProxyNode");
+    auto reverse_owner = MakeRef<P13CReverseDelegatingProxyTestResource>();
+    reverse_owner->SetHolder(holder);
+    reverse_node->SetResource(reverse_owner);
+    edited_root->AddChild(reverse_node);
+
+    auto* independent_node = Object::New<P13CProxyOwnerTestNode>();
+    independent_node->SetName("IndependentProxyNode");
+    auto independent_owner = MakeRef<P13CIndependentProxyTestResource>();
+    independent_owner->SetHolder(holder);
+    independent_owner->SetDirectMaterial(direct_material);
+    independent_node->SetResource(independent_owner);
+    edited_root->AddChild(independent_node);
+
+    auto* non_isolated_node = Object::New<P13CProxyOwnerTestNode>();
+    non_isolated_node->SetName("NonIsolatedProxyNode");
+    auto non_isolated_owner = MakeRef<P13CNonIsolatedProxyTestResource>();
+    non_isolated_owner->SetHolder(holder);
+    non_isolated_node->SetResource(non_isolated_owner);
+    edited_root->AddChild(non_isolated_node);
+
+    auto empty_holder = MakeRef<P13CProxyHolderTestResource>();
+    empty_holder->SetPathWithoutCache("res://p13c_source_empty_external_holder.jres");
+    empty_holder->SetGain(0.0f);
+
+    auto* empty_proxy_node = Object::New<P13CProxyOwnerTestNode>();
+    empty_proxy_node->SetName("EmptyProxyNode");
+    auto empty_proxy_owner = MakeRef<P13CDelegatingProxyTestResource>();
+    empty_proxy_owner->SetHolder(empty_holder);
+    empty_proxy_node->SetResource(empty_proxy_owner);
+    edited_root->AddChild(empty_proxy_node);
+
+    ASSERT_TRUE(editor->PlayScene()) << editor->GetScenePlaySessionLastError();
+
+    auto assert_proxy_slot_blocked = [&](Resource* runtime_res, const std::string& prop_name, const Variant& new_val, bool is_resource_slot) {
+        SCOPED_TRACE(std::string(runtime_res->GetClassStringName()) + "." + prop_name);
+        Variant target(runtime_res);
+        VariantCache cache(target);
+        PropertyDataModel model(cache, runtime_res->GetType().get_property(prop_name));
+        EXPECT_TRUE(model.IsRuntimeTarget());
+        EXPECT_TRUE(model.IsPropertyReadOnly());
+        EXPECT_FALSE(model.GetProvenanceInfo().disabled_reason.empty());
+        EXPECT_FALSE(model.SetValue(new_val, false));
+        if (is_resource_slot) {
+            EXPECT_FALSE(EditorPropertyResource::CanMakeUnique(&model));
+            EXPECT_FALSE(EditorPropertyResource::MakeUnique(&model));
+            EXPECT_FALSE(EditorPropertyResource::ClearResource(&model));
+        }
+    };
+
+    // 1. Delegating proxy: proxy_material, proxy_texture, proxy_gain are blocked; owned direct_material stays writable.
+    auto* live_delegating = Object::PointerCastTo<P13CProxyOwnerTestNode>(
+            editor->GetActiveSceneRoot()->GetNodeOrNull(NodePath("DelegatingProxyNode")));
+    ASSERT_NE(live_delegating, nullptr);
+    auto runtime_delegating = dynamic_pointer_cast<P13CDelegatingProxyTestResource>(live_delegating->resource);
+    ASSERT_TRUE(runtime_delegating.IsValid());
+    ASSERT_NE(runtime_delegating.Get(), delegating_owner.Get());
+    EXPECT_TRUE(editor->IsRuntimeObject(runtime_delegating.Get()));
+    EXPECT_FALSE(editor->IsRuntimeObject(holder.Get()));
+    EXPECT_FALSE(EditorPropertyResource::InspectRuntimeResourceSharing(runtime_delegating.Get(), editor).is_shared);
+
+    assert_proxy_slot_blocked(runtime_delegating.Get(), "proxy_material", Variant(Ref<Resource>(replacement_material)), true);
+    assert_proxy_slot_blocked(runtime_delegating.Get(), "proxy_texture", Variant(Ref<Resource>(replacement_texture)), true);
+    assert_proxy_slot_blocked(runtime_delegating.Get(), "proxy_gain", Variant(99.0f), false);
+    EXPECT_EQ(holder->GetMaterial().Get(), material.Get());
+    EXPECT_EQ(holder->GetTexture().Get(), texture.Get());
+    EXPECT_FLOAT_EQ(holder->GetGain(), 7.5f);
+
+    {
+        Variant target(runtime_delegating.Get());
+        VariantCache cache(target);
+        PropertyDataModel direct_model(cache, runtime_delegating->GetType().get_property("direct_material"));
+        EXPECT_TRUE(direct_model.IsRuntimeTarget());
+        EXPECT_FALSE(direct_model.IsPropertyReadOnly());
+        EXPECT_TRUE(EditorPropertyResource::ClearResource(&direct_model));
+        EXPECT_FALSE(runtime_delegating->GetDirectMaterial().IsValid());
+        EXPECT_EQ(delegating_owner->GetDirectMaterial().Get(), direct_material.Get());
+    }
+
+    // 2. Reverse registration order delegating proxy: proxy_material, proxy_texture, proxy_gain all blocked.
+    auto* live_reverse = Object::PointerCastTo<P13CProxyOwnerTestNode>(
+            editor->GetActiveSceneRoot()->GetNodeOrNull(NodePath("ReverseProxyNode")));
+    ASSERT_NE(live_reverse, nullptr);
+    auto runtime_reverse = dynamic_pointer_cast<P13CReverseDelegatingProxyTestResource>(live_reverse->resource);
+    ASSERT_TRUE(runtime_reverse.IsValid());
+    ASSERT_NE(runtime_reverse.Get(), reverse_owner.Get());
+    assert_proxy_slot_blocked(runtime_reverse.Get(), "proxy_material", Variant(Ref<Resource>(replacement_material)), true);
+    assert_proxy_slot_blocked(runtime_reverse.Get(), "proxy_texture", Variant(Ref<Resource>(replacement_texture)), true);
+    assert_proxy_slot_blocked(runtime_reverse.Get(), "proxy_gain", Variant(42.0f), false);
+    EXPECT_EQ(holder->GetMaterial().Get(), material.Get());
+    EXPECT_EQ(holder->GetTexture().Get(), texture.Get());
+    EXPECT_FLOAT_EQ(holder->GetGain(), 7.5f);
+
+    // 3. Independent shallow Clone(false) proxy: unverified reflected slots are also blocked in Play Inspector.
+    auto* live_independent = Object::PointerCastTo<P13CProxyOwnerTestNode>(
+            editor->GetActiveSceneRoot()->GetNodeOrNull(NodePath("IndependentProxyNode")));
+    ASSERT_NE(live_independent, nullptr);
+    auto runtime_independent = dynamic_pointer_cast<P13CIndependentProxyTestResource>(live_independent->resource);
+    ASSERT_TRUE(runtime_independent.IsValid());
+    ASSERT_NE(runtime_independent.Get(), independent_owner.Get());
+    assert_proxy_slot_blocked(runtime_independent.Get(), "proxy_material", Variant(Ref<Resource>(replacement_material)), true);
+    EXPECT_EQ(holder->GetMaterial().Get(), material.Get());
+
+    // 4. Make Unique during Play Mode on a non-isolated proxy resource also marks its shared proxy slots read-only.
+    auto* live_non_isolated = Object::PointerCastTo<P13CProxyOwnerTestNode>(
+            editor->GetActiveSceneRoot()->GetNodeOrNull(NodePath("NonIsolatedProxyNode")));
+    ASSERT_NE(live_non_isolated, nullptr);
+    ASSERT_EQ(live_non_isolated->resource.Get(), non_isolated_owner.Get());
+    {
+        Variant node_target(live_non_isolated);
+        VariantCache node_cache(node_target);
+        PropertyDataModel owner_model(node_cache, live_non_isolated->GetType().get_property("owner"));
+        ASSERT_TRUE(owner_model.IsRuntimeTarget());
+        ASSERT_TRUE(EditorPropertyResource::MakeUnique(&owner_model));
+    }
+    auto unique_runtime = dynamic_pointer_cast<P13CNonIsolatedProxyTestResource>(live_non_isolated->resource);
+    ASSERT_TRUE(unique_runtime.IsValid());
+    ASSERT_NE(unique_runtime.Get(), non_isolated_owner.Get());
+    EXPECT_TRUE(editor->IsRuntimeObject(unique_runtime.Get()));
+    assert_proxy_slot_blocked(unique_runtime.Get(), "proxy_material", Variant(Ref<Resource>(replacement_material)), true);
+    assert_proxy_slot_blocked(unique_runtime.Get(), "proxy_texture", Variant(Ref<Resource>(replacement_texture)), true);
+    assert_proxy_slot_blocked(unique_runtime.Get(), "proxy_gain", Variant(123.0f), false);
+    EXPECT_EQ(holder->GetMaterial().Get(), material.Get());
+    EXPECT_EQ(holder->GetTexture().Get(), texture.Get());
+    EXPECT_FLOAT_EQ(holder->GetGain(), 7.5f);
+
+    auto* live_empty = Object::PointerCastTo<P13CProxyOwnerTestNode>(
+            editor->GetActiveSceneRoot()->GetNodeOrNull(NodePath("EmptyProxyNode")));
+    ASSERT_NE(live_empty, nullptr);
+    auto runtime_empty = dynamic_pointer_cast<P13CDelegatingProxyTestResource>(live_empty->resource);
+    ASSERT_TRUE(runtime_empty.IsValid());
+    ASSERT_NE(runtime_empty.Get(), empty_proxy_owner.Get());
+    {
+        Variant node_target(live_empty);
+        VariantCache node_cache(node_target);
+        PropertyDataModel owner_model(node_cache, live_empty->GetType().get_property("owner"));
+        for (bool make_unique : {false, true}) {
+            SCOPED_TRACE(make_unique);
+            if (make_unique) {
+                ASSERT_TRUE(EditorPropertyResource::MakeUnique(&owner_model));
+                auto unique = dynamic_pointer_cast<P13CDelegatingProxyTestResource>(live_empty->resource);
+                ASSERT_TRUE(unique.IsValid());
+                ASSERT_NE(unique.Get(), runtime_empty.Get());
+                runtime_empty = std::move(unique);
+            }
+            EXPECT_EQ(runtime_empty->GetHolder().Get(), empty_holder.Get());
+            EXPECT_FALSE(runtime_empty->IsRuntimePropertyReadOnly("proxy_material"));
+            EXPECT_FALSE(runtime_empty->IsRuntimePropertyReadOnly("proxy_gain"));
+            assert_proxy_slot_blocked(runtime_empty.Get(), "proxy_material", Variant(Ref<Resource>(replacement_material)), true);
+            assert_proxy_slot_blocked(runtime_empty.Get(), "proxy_texture", Variant(Ref<Resource>(replacement_texture)), true);
+            assert_proxy_slot_blocked(runtime_empty.Get(), "proxy_gain", Variant(123.0f), false);
+
+            Variant target(runtime_empty.Get());
+            VariantCache cache(target);
+            PropertyDataModel direct_model(cache, runtime_empty->GetType().get_property("direct_material"));
+            EXPECT_FALSE(direct_model.IsPropertyReadOnly());
+            EXPECT_FALSE(runtime_empty->GetDirectMaterial().IsValid());
+            ASSERT_TRUE(direct_model.SetValue(Variant(Ref<Resource>(replacement_material)), false));
+            EXPECT_EQ(runtime_empty->GetDirectMaterial().Get(), replacement_material.Get());
+            ASSERT_TRUE(EditorPropertyResource::ClearResource(&direct_model));
+        }
+    }
+
+    ASSERT_TRUE(editor->StopScene());
+    EXPECT_EQ(holder->GetMaterial().Get(), material.Get());
+    EXPECT_EQ(holder->GetTexture().Get(), texture.Get());
+    EXPECT_FLOAT_EQ(holder->GetGain(), 7.5f);
+    EXPECT_EQ(delegating_owner->GetProxyMaterial().Get(), material.Get());
+    EXPECT_EQ(delegating_owner->GetDirectMaterial().Get(), direct_material.Get());
+    EXPECT_FALSE(empty_holder->GetMaterial().IsValid());
+    EXPECT_FALSE(empty_holder->GetTexture().IsValid());
+    EXPECT_FLOAT_EQ(empty_holder->GetGain(), 0.0f);
+    EXPECT_FALSE(empty_proxy_owner->GetDirectMaterial().IsValid());
+
+    tree->GetRoot()->RemoveChild(edited_parent);
+    editor->AddChild(edited_parent);
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+    std::filesystem::remove_all(project_dir);
+}

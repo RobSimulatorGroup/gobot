@@ -167,7 +167,10 @@ gtest_discover_tests(test_node3d_editor_camera
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 set_target_properties(test_node3d_editor_camera PROPERTIES FOLDER tests)
 add_executable(test_editor_interactions
-        editor/test_editor_interactions.cpp)
+        editor/test_editor_interactions.cpp
+        editor/test_editor_play_and_proxy.cpp
+        editor/test_editor_inspector_containers.cpp
+        editor/test_editor_inspector_multiselect.cpp)
 target_compile_options(test_editor_interactions PUBLIC "${GOBOT_COMPILE_OPTIONS}")
 target_include_directories(test_editor_interactions PRIVATE
         ${PROJECT_SOURCE_DIR}/3rdparty/ImGuiColorTextEdit
