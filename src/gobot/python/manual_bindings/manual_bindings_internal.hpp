@@ -469,8 +469,21 @@ py::object FindNode(PyNodeHandle& handle, const std::string& path);
 py::object NodeGetProperty(const PyNodeHandle& handle, const std::string& name);
 void NodeSetProperty(PyNodeHandle& handle, const std::string& name, const py::handle& value);
 py::object NodeAddChild(PyNodeHandle& handle, PyNodeHandle& child_handle, bool force_readable_name);
+py::object NodeAddSceneInstance(PyNodeHandle& handle,
+                                const std::string& scene_path,
+                                bool force_readable_name);
 py::object NodeRemoveChild(PyNodeHandle& handle, PyNodeHandle& child_handle, bool delete_child);
 void NodeReparent(PyNodeHandle& handle, PyNodeHandle& parent_handle);
+bool NodeIsSceneInstance(const PyNodeHandle& handle);
+std::string NodeGetSceneInstancePath(const PyNodeHandle& handle);
+bool NodeIsInherited(const PyNodeHandle& handle);
+bool NodeIsLocalChild(const PyNodeHandle& handle);
+py::list NodeGetUnresolvedAttachments(const PyNodeHandle& handle);
+void NodeDeleteUnresolvedAttachment(PyNodeHandle& handle, std::uint64_t attachment_id);
+py::object NodeReattachUnresolvedAttachment(PyNodeHandle& handle,
+                                            std::uint64_t attachment_id,
+                                            const std::string& parent_subpath,
+                                            const std::string& name);
 py::object NodeGetParent(PyNodeHandle& handle);
 py::list NodeGetPropertyNames(const PyNodeHandle& handle);
 std::string NodeGetName(const PyNodeHandle& handle);

@@ -1855,3 +1855,39 @@ TEST_F(TestScenePlaySession, p21a3_play_mode_expands_local_children_and_nested_i
     EXPECT_EQ(edited_robot->GetUnresolvedInstanceAttachments().size(), 1u);
     EXPECT_FALSE(context->IsSceneDirty());
 }
+
+TEST_F(TestScenePlaySession, p21b3_play_mode_rejects_python_add_scene_instance_and_unresolved_attachment_mutations) {
+    using namespace gobot;
+
+    auto script = MakeScript("scripts/p21b3_reject_play_mutations.py", R"PY(
+import gobot
+
+class Script(gobot.NodeScript):
+    def _ready(self):
+        blocked = 0
+        for fn in (
+            lambda: self.node.add_scene_instance("res://any.jscn"),
+            lambda: self.node.delete_unresolved_attachment(1),
+            lambda: self.node.reattach_unresolved_attachment(1, "."),
+        ):
+            try:
+                fn()
+            except RuntimeError:
+                blocked += 1
+        self.node.semantic_label = f"blocked_{blocked}"
+)PY");
+
+    auto* runner = Object::New<Node3D>();
+    runner->SetName("Runner");
+    runner->SetScript(script);
+    root->AddChild(runner);
+
+    ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+    Node* runtime_root = session.GetRuntimeRoot();
+    ASSERT_NE(runtime_root, nullptr);
+    Node* runtime_runner = runtime_root->GetNodeOrNull(NodePath("Runner"));
+    ASSERT_NE(runtime_runner, nullptr);
+    EXPECT_EQ(runtime_runner->GetSemanticLabel(), "blocked_3");
+    session.Stop();
+    EXPECT_TRUE(runner->GetSemanticLabel().empty());
+}

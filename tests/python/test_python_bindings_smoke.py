@@ -1544,6 +1544,168 @@ def main():
     ctx_b.clear_scene()
     assert not old_alias.valid and not moved.valid
 
+    # P2.1b: End-to-end local child additions, local nested scene instances, cycle protection,
+    # and unresolved attachment delete/reattach with Undo/Redo & tombstone handle isolation.
+    with TemporaryDirectory() as p21b_project:
+        gobot.set_project_path(p21b_project)
+        p21b_ctx = gobot.app.create_context()
+        p21b_ctx.set_project_path(p21b_project)
+
+        # Build source Robot.jscn (Robot -> BaseLink, Wrist) and Gripper.jscn (Gripper -> Finger).
+        robot_src = gobot.create_node("Node3D", "Robot")
+        robot_src.add_child(gobot.create_node("Node3D", "BaseLink"))
+        robot_src.add_child(gobot.create_node("Node3D", "Wrist"))
+        gobot.save_scene(robot_src, "res://robot.jscn")
+
+        gripper_src = gobot.create_node("Node3D", "Gripper")
+        finger_src = gobot.create_node("Joint3D", "Finger")
+        finger_src.set("drive_stiffness", 50.0)
+        gripper_src.add_child(finger_src)
+        gobot.save_scene(gripper_src, "res://gripper.jscn")
+
+        # Create empty world.jscn and load it into p21b_ctx.
+        world_seed = gobot.create_node("Node3D", "World")
+        gobot.save_scene(world_seed, "res://world.jscn")
+        world_root = p21b_ctx.load_scene("res://world.jscn")
+
+        # Mount Robot at root, then mount local Camera3D and local nested Gripper under Robot/Wrist.
+        robot = world_root.add_scene_instance("res://robot.jscn")
+        assert robot.is_scene_instance is True
+        assert robot.scene_instance_path == "res://robot.jscn"
+        assert robot.is_inherited is False
+        assert robot.is_local_child is False
+
+        wrist = robot.find("Wrist")
+        assert wrist is not None
+        assert wrist.is_inherited is True
+        assert wrist.is_local_child is False
+
+        # Inherited nodes remain structurally protected.
+        try:
+            wrist.name = "IllegalRename"
+            raise AssertionError("expected renaming inherited node to fail")
+        except RuntimeError:
+            pass
+        try:
+            wrist.reparent(world_root)
+            raise AssertionError("expected reparenting inherited node to fail")
+        except RuntimeError:
+            pass
+
+        cam = wrist.add_child(gobot.create_node("Camera3D", "RGBCam"), True)
+        assert cam.is_local_child is True
+        assert cam.is_inherited is False
+        assert cam.is_scene_instance is False
+        cam.set("fov_y", 72.0)
+
+        gripper = wrist.add_scene_instance("res://gripper.jscn")
+        assert gripper.is_local_child is True
+        assert gripper.is_scene_instance is True
+        assert gripper.scene_instance_path == "res://gripper.jscn"
+        assert gripper.is_inherited is False
+        finger = gripper.find("Finger")
+        assert finger is not None
+        assert finger.is_inherited is True
+        assert finger.is_local_child is False
+        finger.set("drive_stiffness", 160.0)
+
+        # Self-cycle and transitive cycle (World -> Wrapper -> World) are rejected.
+        try:
+            world_root.add_scene_instance("res://world.jscn")
+            raise AssertionError("expected self-cycle add_scene_instance to fail")
+        except RuntimeError:
+            pass
+
+        gobot.save_scene(world_root, "res://world.jscn")
+
+        # Wrap world.jscn inside wrapper.jscn and verify adding wrapper.jscn back into world.jscn fails.
+        wrap_ctx = gobot.app.create_context()
+        wrap_ctx.set_project_path(p21b_project)
+        wrap_seed = gobot.create_node("Node3D", "Wrap")
+        gobot.save_scene(wrap_seed, "res://wrapper.jscn")
+        wrap_root = wrap_ctx.load_scene("res://wrapper.jscn")
+        wrap_root.add_scene_instance("res://world.jscn")
+        gobot.save_scene(wrap_root, "res://wrapper.jscn")
+        wrap_ctx.clear_scene()
+
+        try:
+            world_root.add_scene_instance("res://wrapper.jscn")
+            raise AssertionError("expected transitive cycle add_scene_instance to fail")
+        except RuntimeError:
+            pass
+
+        # Mutate robot.jscn: rename Wrist -> NewWrist so both RGBCam and Gripper become MissingParent unresolved attachments!
+        robot_src_v2 = gobot.create_node("Node3D", "Robot")
+        robot_src_v2.add_child(gobot.create_node("Node3D", "BaseLink"))
+        new_wrist_src = gobot.create_node("Node3D", "NewWrist")
+        new_wrist_src.add_child(gobot.create_node("Node3D", "RGBCam"))  # triggers NameConflict if reattached without rename
+        robot_src_v2.add_child(new_wrist_src)
+        gobot.save_scene(robot_src_v2, "res://robot.jscn")
+
+        # Reload world.jscn and inspect unresolved_attachments.
+        reloaded_world = p21b_ctx.load_scene("res://world.jscn")
+        reloaded_robot = reloaded_world.find("Robot")
+        assert reloaded_robot is not None
+        attachments = reloaded_robot.unresolved_attachments
+        assert len(attachments) == 2
+        by_name = {entry["node_name"]: entry for entry in attachments}
+        assert set(by_name.keys()) == {"RGBCam", "Gripper"}
+        assert by_name["RGBCam"]["reason"] == "missing_parent"
+        assert by_name["RGBCam"]["parent_subpath"] == "Wrist"
+        assert by_name["Gripper"]["reason"] == "missing_parent"
+
+        # Invalid raw parent_subpath with empty segment MUST raise ValueError BEFORE NodePath construction.
+        try:
+            reloaded_robot.reattach_unresolved_attachment(by_name["RGBCam"]["id"], "NewWrist//Sub")
+            raise AssertionError("expected ValueError on Wrist//Sub empty path segment")
+        except ValueError:
+            pass
+
+        # NameConflict under NewWrist is rejected without explicit name, succeeds with explicit name="RGBCam2".
+        try:
+            reloaded_robot.reattach_unresolved_attachment(by_name["RGBCam"]["id"], "NewWrist")
+            raise AssertionError("expected RuntimeError on NameConflict without explicit rename")
+        except RuntimeError:
+            pass
+
+        reattached_cam = reloaded_robot.reattach_unresolved_attachment(
+            by_name["RGBCam"]["id"], "NewWrist", name="RGBCam2"
+        )
+        assert reattached_cam.valid is True
+        assert reattached_cam.name == "RGBCam2"
+        assert reattached_cam.is_local_child is True
+        assert abs(float(reattached_cam.get("fov_y")) - 72.0) < 1e-5
+        reattached_cam_id = reattached_cam.id
+        assert len(reloaded_robot.unresolved_attachments) == 1
+
+        # Undo reattach tombstones handle and restores unresolved attachment; Redo restores exact same ObjectID!
+        assert p21b_ctx.undo() is True
+        assert reattached_cam.valid is False
+        assert len(reloaded_robot.unresolved_attachments) == 2
+        assert p21b_ctx.redo() is True
+        assert reattached_cam.valid is True
+        assert reattached_cam.id == reattached_cam_id
+        assert len(reloaded_robot.unresolved_attachments) == 1
+
+        # Reattach local nested Gripper and verify its preserved override survived!
+        reattached_gripper = reloaded_robot.reattach_unresolved_attachment(
+            by_name["Gripper"]["id"], "NewWrist"
+        )
+        assert reattached_gripper.is_local_child is True
+        assert reattached_gripper.is_scene_instance is True
+        assert abs(float(reattached_gripper.find("Finger").get("drive_stiffness")) - 160.0) < 1e-5
+        assert len(reloaded_robot.unresolved_attachments) == 0
+
+        # Undo Gripper reattach -> delete_unresolved_attachment -> Undo restores it.
+        assert p21b_ctx.undo() is True
+        assert len(reloaded_robot.unresolved_attachments) == 1
+        reloaded_robot.delete_unresolved_attachment(by_name["Gripper"]["id"])
+        assert len(reloaded_robot.unresolved_attachments) == 0
+        assert p21b_ctx.undo() is True
+        assert len(reloaded_robot.unresolved_attachments) == 1
+
+        p21b_ctx.clear_scene()
+
     assert_stubs_match_runtime()
 
 
