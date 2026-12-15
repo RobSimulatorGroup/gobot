@@ -296,14 +296,21 @@ public:
 
     void SetSceneInstance(const Ref<PackedScene>& scene);
     Ref<PackedScene> GetSceneInstance() const;
+    [[nodiscard]] bool IsInheritedFromSceneInstance() const;
 
     static Node* FindOutermostSceneInstance(Node* node, const Node* scene_root = nullptr);
     static const Node* FindOutermostSceneInstance(const Node* node, const Node* scene_root = nullptr);
+    static Node* FindOwningSceneInstance(Node* node, const Node* scene_root = nullptr);
+    static const Node* FindOwningSceneInstance(const Node* node, const Node* scene_root = nullptr);
+    static Node* FindEnclosingSceneInstance(Node* node, const Node* scene_root = nullptr);
+    static const Node* FindEnclosingSceneInstance(const Node* node, const Node* scene_root = nullptr);
     static bool IsInsideSceneInstance(const Node* node, const Node* scene_root = nullptr);
     static bool IsInheritedSceneInstanceNode(const Node* node, const Node* scene_root = nullptr);
+    static bool IsLocalChildInsideSceneInstance(const Node* node, const Node* scene_root = nullptr);
     static SceneInstanceOverrideTarget ResolvePropertyOverrideTarget(
             Node* node,
             const Node* scene_root = nullptr);
+    Node* ResolveOwnedOverrideTarget(const NodePath& target) const;
 
     bool SetPropertyOverride(const NodePath& target, const std::string& property, const Variant& value);
     bool ClearPropertyOverride(const NodePath& target, const std::string& property);
@@ -405,9 +412,14 @@ private:
     bool detached_owned_by_caller_ = false;
     bool deleted_in_undo_ = false;
     mutable NodePath path_cache_;
+    bool scene_instance_inherited_ = false;
     Ref<PackedScene> scene_instance_;
     std::unique_ptr<std::vector<PropertyOverride>> scene_instance_overrides_;
     Ref<PythonScript> script_;
+
+    void BindInstantiatedSceneInstance(const Ref<PackedScene>& scene);
+    static void MarkDescendantsInheritedFromSceneInstance(Node* root);
+    static void ClearOwnedInheritedFlags(Node* root);
 
     static bool ApplyValidatedOverrideValue(
             Node* target_node,

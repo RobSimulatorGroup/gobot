@@ -838,11 +838,11 @@ bool RenameNodeCommand::Do() {
         return false;
     }
     if (Node::IsInheritedSceneInstanceNode(node)) {
-        const Node* outermost = Node::FindOutermostSceneInstance(node);
+        const Node* owner = Node::FindOwningSceneInstance(node);
         LOG_ERROR("{} failed: cannot rename inherited node '{}' inside scene instance '{}'.",
                   GetName(),
                   node->GetName(),
-                  outermost != nullptr ? outermost->GetName() : std::string());
+                  owner != nullptr ? owner->GetName() : std::string());
         return false;
     }
     if (!captured_old_name_) {
@@ -913,11 +913,11 @@ bool SetObjectPropertyCommand::Do() {
 
     if (Node* node = Object::PointerCastTo<Node>(object); node != nullptr) {
         if (property_name_ == "name" && Node::IsInheritedSceneInstanceNode(node)) {
-            const Node* outermost = Node::FindOutermostSceneInstance(node);
+            const Node* owner = Node::FindOwningSceneInstance(node);
             LOG_ERROR("{} failed: cannot rename inherited node '{}' inside scene instance '{}'.",
                       GetName(),
                       node->GetName(),
-                      outermost != nullptr ? outermost->GetName() : std::string());
+                      owner != nullptr ? owner->GetName() : std::string());
             return false;
         }
         std::string edit_error;
@@ -1144,11 +1144,11 @@ bool SetNodePropertyCommand::Do() {
         return false;
     }
     if (property_name_ == "name" && Node::IsInheritedSceneInstanceNode(node)) {
-        const Node* outermost = Node::FindOutermostSceneInstance(node);
+        const Node* owner = Node::FindOwningSceneInstance(node);
         LOG_ERROR("{} failed: cannot rename inherited node '{}' inside scene instance '{}'.",
                   GetName(),
                   node->GetName(),
-                  outermost != nullptr ? outermost->GetName() : std::string());
+                  owner != nullptr ? owner->GetName() : std::string());
         return false;
     }
     std::string edit_error;
@@ -1359,7 +1359,7 @@ bool ClearPropertyOverrideCommand::Do() {
             return false;
         }
         previous_override_ = std::move(existing);
-        if (Node* target_node = instance_root->GetNodeOrNull(target_path_); target_node != nullptr) {
+        if (Node* target_node = instance_root->ResolveOwnedOverrideTarget(target_path_); target_node != nullptr) {
             undo_state_ = target_node->CapturePropertyUndoState(property_name_);
         }
     }
@@ -1377,7 +1377,7 @@ bool ClearPropertyOverrideCommand::Do() {
         }
         return false;
     }
-    if (Node* target_node = instance_root->GetNodeOrNull(target_path_); target_node != nullptr) {
+    if (Node* target_node = instance_root->ResolveOwnedOverrideTarget(target_path_); target_node != nullptr) {
         if (initial_capture) {
             after_undo_state_ = target_node->CapturePropertyUndoState(property_name_);
         } else if (after_undo_state_) {
@@ -1402,7 +1402,7 @@ bool ClearPropertyOverrideCommand::Undo() {
         return false;
     }
     if (undo_state_) {
-        if (Node* target_node = instance_root->GetNodeOrNull(target_path_); target_node != nullptr) {
+        if (Node* target_node = instance_root->ResolveOwnedOverrideTarget(target_path_); target_node != nullptr) {
             target_node->RestorePropertyUndoState(property_name_, *undo_state_);
         }
     }
@@ -1437,9 +1437,8 @@ bool RebindPropertyOverrideCommand::Do() {
         return false;
     }
 
-    if (const Node* outermost = Node::FindOutermostSceneInstance(instance_root);
-        outermost != nullptr && outermost != instance_root) {
-        LOG_ERROR("{} failed: nested instance '{}' does not own overrides.", GetName(), instance_root->GetName());
+    if (Node::IsInheritedSceneInstanceNode(instance_root)) {
+        LOG_ERROR("{} failed: inherited scene instance '{}' does not own overrides.", GetName(), instance_root->GetName());
         return false;
     }
 
@@ -1453,9 +1452,9 @@ bool RebindPropertyOverrideCommand::Do() {
     old_target_path_ = std::move(normalized_old);
     new_target_path_ = std::move(normalized_new);
 
-    Node* new_target_node = instance_root->GetNodeOrNull(new_target_path_);
+    Node* new_target_node = instance_root->ResolveOwnedOverrideTarget(new_target_path_);
     if (new_target_node == nullptr) {
-        LOG_ERROR("{} failed: destination target '{}' does not exist in '{}'.",
+        LOG_ERROR("{} failed: destination target '{}' does not exist or is not owned by '{}'.",
                   GetName(),
                   new_target_path_,
                   instance_root->GetName());
@@ -1501,7 +1500,7 @@ bool RebindPropertyOverrideCommand::Do() {
         return false;
     }
 
-    Node* old_target_node = instance_root->GetNodeOrNull(old_target_path_);
+    Node* old_target_node = instance_root->ResolveOwnedOverrideTarget(old_target_path_);
     if (initial_capture) {
         previous_old_override_ = source_record;
         if (!same_slot) {
@@ -1586,7 +1585,7 @@ bool RebindPropertyOverrideCommand::Undo() {
     }
 
     if (new_target_undo_state_) {
-        if (Node* new_target_node = instance_root->GetNodeOrNull(new_target_path_); new_target_node != nullptr) {
+        if (Node* new_target_node = instance_root->ResolveOwnedOverrideTarget(new_target_path_); new_target_node != nullptr) {
             new_target_node->RestorePropertyUndoState(new_property_name_, *new_target_undo_state_);
         }
     }
@@ -1595,7 +1594,7 @@ bool RebindPropertyOverrideCommand::Undo() {
         return false;
     }
     if (old_target_undo_state_) {
-        if (Node* old_target_node = instance_root->GetNodeOrNull(old_target_path_); old_target_node != nullptr) {
+        if (Node* old_target_node = instance_root->ResolveOwnedOverrideTarget(old_target_path_); old_target_node != nullptr) {
             old_target_node->RestorePropertyUndoState(old_property_name_, *old_target_undo_state_);
         }
     }

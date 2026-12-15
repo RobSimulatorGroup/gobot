@@ -2040,11 +2040,7 @@ Node* PackedScene::Instantiate() const {
                 cleanup();
                 return nullptr;
             }
-            node->SetSceneInstance(node_data->instance);
-            // If node_data->instance's own root was itself a nested scene instance, its inner
-            // overrides are already applied to the instantiated subtree and belong to the inner
-            // scene, not to this outer instance node.
-            node->scene_instance_overrides_.reset();
+            node->BindInstantiatedSceneInstance(node_data->instance);
         } else {
             Type node_type = Type::get_by_name(node_data->type);
             if (!node_type.is_valid()) {
@@ -2208,7 +2204,7 @@ Node* PackedScene::Instantiate() const {
         bool instance_has_applicable = false;
 
         for (const auto& group : groups) {
-            Node* target_node = node->GetNodeOrNull(group.target);
+            Node* target_node = node->ResolveOwnedOverrideTarget(group.target);
             if (target_node == nullptr) {
                 for (const auto& property_override : group.overrides) {
                     LOG_WARN("Preserving unresolved property override '{}' on missing target '{}' in scene instance '{}'.",

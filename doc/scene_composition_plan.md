@@ -188,3 +188,80 @@ Before P1 is considered complete, automated C++ tests must verify all of the fol
 7. **Dangling override safety and v3 compatibility**:
    - Renaming or reparenting a descendant in the source asset produces a logged warning while preserving the unresolved override data across save/load.
    - Loading existing `.jscn` v3 fixtures migrates conservatively with zero behavioral regression.
+
+---
+
+## P2.1 Architecture: Local Child Additions Inside Scene Instances
+
+P2.1 enables attaching user-authored local children (cameras, sensors, meshes, collision shapes, or local nested scene instances such as grippers) inside an instanced scene without flattening or mutating the source asset.
+
+### 1. Ownership vs Containment (Six-Category Node Behavior Truth Table)
+
+P2.1 separates **inheritance ownership** (which scene instance owns a node's property overrides and locks its structure) from **tree containment** (whether a node sits geometrically underneath an instance root).
+
+A non-serialized runtime flag `Node::scene_instance_inherited_` marks descendants created from an instanced `PackedScene`. Instance roots themselves always keep `scene_instance_inherited_ = false`; descendants of a source scene (including nested instances authored inside that source scene) are marked `true`.
+
+Four orthogonal queries govern all Scene, Command, Inspector, and Editor decisions:
+- `Node::FindOwningSceneInstance(node, scene_root)`: returns the instance root that owns overrides for `node` (`node` itself if non-inherited instance root; nearest non-inherited ancestor if `scene_instance_inherited_`; `nullptr` for regular nodes and local non-instance children inside an instance).
+- `Node::IsInheritedSceneInstanceNode(node, scene_root)`: `owner != nullptr && owner != node`.
+- `Node::FindEnclosingSceneInstance(node, scene_root)`: nearest strict ancestor with a valid `scene_instance_`.
+- `Node::IsLocalChildInsideSceneInstance(node, scene_root)`: `!IsInheritedSceneInstanceNode(node, scene_root) && FindEnclosingSceneInstance(node, scene_root) != nullptr`.
+- `Node::FindOutermostSceneInstance(node, scene_root)` is retained exclusively for two-stage viewport picking.
+
+| Node Category (`World -> Robot[inst] -> wrist[inh] -> ...`) | `GetSceneInstance()` | `inherited_` | `FindOwningSceneInstance` | `IsLocalChildInsideSceneInstance` | Structural Edits (Delete / Rename / Reparent) | Property Edit Channel |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Regular node (`Light`) | Invalid | `false` | `nullptr` | `false` | Allowed | Direct node property |
+| Top-level instance root (`Robot`) | `G1.jscn` | `false` | `Robot` | `false` | Allowed | `Robot` `"."` override |
+| Inherited descendant (`Robot/wrist`, source-nested `Robot/Hand[inst]/finger`) | Invalid / `Hand.jscn` | `true` | `Robot` | `false` | Blocked | `Robot` relative override |
+| Local regular child (`Robot/wrist/RGBCamera`, child `Lens`) | Invalid | `false` | `nullptr` | `true` | Allowed | Direct node property (never `Robot` override) |
+| Local nested instance root (`Robot/wrist/Gripper`) | `Gripper.jscn` | `false` | `Gripper` | `true` | Allowed | `Gripper` `"."` override |
+| Inherited descendant of local nested instance (`Robot/wrist/Gripper/finger`) | Invalid | `true` | `Gripper` | `false` | Blocked | `Gripper` relative override |
+
+### 2. Unified Scene-Layer Instance Binding
+
+Callers outside `Node` / `PackedScene` (`SceneCommand`, `EditedScene`, Python bindings) must never mutate `scene_instance_inherited_` directly:
+- **Bind (`Node::SetSceneInstance(valid_scene)`)**: binds the `PackedScene`, clears stale instance overrides/unresolved attachments, and recursively marks all existing descendants as `scene_instance_inherited_ = true`.
+- **Replace reference (`Node::ReplaceSceneInstancePreservingOverrides(valid_scene)`)**: swaps only the `PackedScene` reference (e.g., on file rename) while preserving existing overrides, unresolved attachments, and the inherited/local split.
+- **Unbind (`Node::SetSceneInstance({})`)**: clears instance metadata and clears `scene_instance_inherited_` across directly owned inherited descendants, stopping at local child roots and promoting inherited nested instances into independent roots so their own inherited descendants remain consistent.
+
+### 3. Full-Lifecycle Override Target Isolation
+
+All override write, clear, clear-all, restore, undo/redo, rebind, and shared-resource inspection paths resolve targets strictly through:
+
+```cpp
+Node* Node::ResolveOwnedOverrideTarget(const NodePath& target) const;
+```
+
+`ResolveOwnedOverrideTarget` rejects any target whose `FindOwningSceneInstance(candidate, this) != this`. If a source asset deletes an inherited node (`wrist/Camera`) and the user attaches a local child with the same name (`wrist/Camera`), existing dangling overrides—including across delete warning + Undo—remain `Unresolved` and can never overwrite the local child.
+
+### 4. Conditional `.jscn` v5 Format, Strict `parent_subpath`, and Unresolved Attachments
+
+- `SceneState::NodeData` adds an optional `NodePath parent_subpath` (empty for ordinary parents; `"."` or normalized relative path such as `"pelvis/wrist_link"` when attached inside a scene instance).
+- **Conditional v5**: Scenes with no `parent_subpath` continue saving as `__VERSION__: 4` (zero diff on existing assets). Scenes using `parent_subpath` save as `__VERSION__: 5` so older v4-only loaders fail explicitly instead of mis-attaching local children.
+- **Strict path validation**: `parent_subpath` rejects `".."`, empty segments, absolute paths, and subnames **before** path simplification.
+- **Legacy v3/v4 migration**: `MigrateV4ToV5` rejects explicit `parent_subpath` in v4 documents while migrating any legacy v3/v4 node whose `parent` directly points to an instance node to `parent_subpath = "."`.
+- **Unresolved attachments**: When `parent_subpath` fails to resolve (`MissingParent`) or collides with an existing sibling (`NameConflict`), the failed local subtree is **not instantiated**; its `SceneState` slice is preserved on the instance root as an `UnresolvedInstanceAttachment` (semantic lossless preservation across `PackMode::Authoring` saves, excluded from the active tree, `ExpandInstances`, Play Mode, and physics compilation).
+
+### 5. Parse-Before-Instantiate & Strictly Paired Bulk Property Restore
+
+During `PackedScene::Instantiate()`, host instances and their inherited trees are constructed first; `parent_subpath` attachments are validated against the host via `ResolveOwnedOverrideTarget` and sibling name availability **before** instantiating local subtrees. Failed local subtrees are sliced directly from `SceneState` without ever creating nodes or firing `OnSceneInstantiated()`.
+
+Before mounting valid local subtrees, each host instance collects a fixed list of its own inherited subtree nodes and invokes `OnBeforeBulkPropertyRestore()` in forward order, mounts valid local children in assembly pose, restores properties and overrides, and invokes `OnAfterBulkPropertyRestore()` in reverse order on that exact same list—guaranteeing strict 1:1 Before/After pairing without relying on idempotency.
+
+### 6. Physics Compilation Boundary for Local Attachments
+
+| Local Attachment Type | P2.1 Support Scope |
+| --- | --- |
+| `Camera3D` | Fully supported |
+| `Sensor3D` | Fully supported (verified owning link attachment) |
+| `MeshInstance3D` | Fully supported |
+| `CollisionShape3D` | Supported (verified owning link collision attachment) |
+| Independent `Robot3D` gripper instance | Supported for scene composition, hierarchy follow in authoring/display, and independent `PhysicsRobotSnapshot` compilation (per [`physics_scene_compiler.cpp`](../src/gobot/physics/physics_scene_compiler.cpp)) |
+| Rigid dynamic coupling between two separate `Robot3D`s | Out of scope for P2.1; deferred to an explicit robot-to-robot joint/assembly mechanism |
+
+### 7. Implementation Milestones
+
+- [x] **P2.1a-1**: Ownership model, six-category truth table doc, unified instance binding, full-lifecycle `ResolveOwnedOverrideTarget` isolation & regression tests.
+- [ ] **P2.1a-2**: Conditional v5 format, strict `parent_subpath` validation & v4→v5 migration, `UnresolvedInstanceAttachment` slicing, `InheritedPropertyCache` path reservation & nested scene tests.
+- [ ] **P2.1a-3**: Parse-before-instantiate lifecycle, strictly paired bulk property restore, Motion-mode zero double-offset, Play `ExpandInstances`, and physics compilation boundary tests.
+- [ ] **P2.1b**: `SceneCommand` local child editing, `DeleteUnresolvedAttachmentCommand` / `ReattachUnresolvedAttachmentCommand`, Editor SceneTree/Inspector/Viewport updates, shared-resource lock, and Python bindings.

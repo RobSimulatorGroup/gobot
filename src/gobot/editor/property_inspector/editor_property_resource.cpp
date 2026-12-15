@@ -447,7 +447,7 @@ bool ScanSubtreeForOtherResourceReferences(
                 if (ov_res != nullptr) {
                     const Node* resolved = (ov.target == NodePath("."))
                                                    ? node
-                                                   : node->GetNodeOrNull(ov.target);
+                                                   : node->ResolveOwnedOverrideTarget(ov.target);
                     if (resolved != nullptr) {
                         const Resource* live_res = ExtractResourcePtr(resolved->Get(ov.property));
                         if (live_res != nullptr && live_res == ov_res) {

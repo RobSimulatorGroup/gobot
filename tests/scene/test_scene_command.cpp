@@ -4317,3 +4317,452 @@ TEST_F(TestSceneCommand, robot3d_mode_undo_and_redo_respect_current_joint_owners
     EXPECT_EQ(first->GetMode(), RobotMode::Assembly);
     EXPECT_EQ(joint->GetMotionReferencePosition(), 9.0);
 }
+
+TEST_F(TestSceneCommand, p21a1_six_category_ownership_truth_table_and_unified_binding) {
+    using namespace gobot;
+
+    // Build source nested Hand scene: HandRoot -> Palm
+    auto hand_scene = MakeRef<PackedScene>();
+    {
+        auto* hand_root = Object::New<Node3D>();
+        hand_root->SetName("Hand");
+        auto* palm = Object::New<Node3D>();
+        palm->SetName("Palm");
+        hand_root->AddChild(palm);
+        ASSERT_TRUE(hand_scene->Pack(hand_root));
+        Object::Delete(hand_root);
+    }
+
+    // Build source Robot scene containing Wrist + source-nested Hand instance.
+    auto robot_scene = MakeRef<PackedScene>();
+    {
+        auto* robot_root = Object::New<Node3D>();
+        robot_root->SetName("Robot");
+        auto* wrist = Object::New<Node3D>();
+        wrist->SetName("Wrist");
+        robot_root->AddChild(wrist);
+
+        Node* hand_inst = hand_scene->Instantiate();
+        ASSERT_NE(hand_inst, nullptr);
+        hand_inst->SetSceneInstance(hand_scene);
+        wrist->AddChild(hand_inst);
+
+        ASSERT_TRUE(robot_scene->Pack(robot_root));
+        Object::Delete(robot_root);
+    }
+
+    // Build source Gripper scene for local nested instance mounting: Gripper -> Finger
+    auto gripper_scene = MakeRef<PackedScene>();
+    {
+        auto* gripper_root = Object::New<Node3D>();
+        gripper_root->SetName("Gripper");
+        auto* finger = Object::New<Node3D>();
+        finger->SetName("Finger");
+        gripper_root->AddChild(finger);
+        ASSERT_TRUE(gripper_scene->Pack(gripper_root));
+        Object::Delete(gripper_root);
+    }
+
+    // Assemble World with all 6 node categories.
+    root = Object::New<Node3D>();
+    root->SetName("World");
+
+    auto* regular_light = Object::New<Node3D>();
+    regular_light->SetName("Light");
+    root->AddChild(regular_light);
+
+    Node* robot = robot_scene->Instantiate();
+    ASSERT_NE(robot, nullptr);
+    robot->SetSceneInstance(robot_scene);
+    root->AddChild(robot);
+
+    Node* wrist = robot->GetNodeOrNull(NodePath("Wrist"));
+    Node* source_hand = robot->GetNodeOrNull(NodePath("Wrist/Hand"));
+    Node* source_palm = robot->GetNodeOrNull(NodePath("Wrist/Hand/Palm"));
+    ASSERT_NE(wrist, nullptr);
+    ASSERT_NE(source_hand, nullptr);
+    ASSERT_NE(source_palm, nullptr);
+
+    // Local regular child + descendant attached after binding Robot.
+    auto* rgb_camera = Object::New<Camera3D>();
+    rgb_camera->SetName("RGBCamera");
+    rgb_camera->SetFovy(static_cast<RealType>(55.0));
+    auto* lens = Object::New<Node3D>();
+    lens->SetName("Lens");
+    rgb_camera->AddChild(lens);
+    wrist->AddChild(rgb_camera);
+
+    // Local nested scene instance + local child inside that nested instance.
+    Node* gripper = gripper_scene->Instantiate();
+    ASSERT_NE(gripper, nullptr);
+    gripper->SetSceneInstance(gripper_scene);
+    Node* finger = gripper->GetNodeOrNull(NodePath("Finger"));
+    ASSERT_NE(finger, nullptr);
+    auto* tip_sensor = Object::New<Node3D>();
+    tip_sensor->SetName("TipSensor");
+    finger->AddChild(tip_sensor);
+    wrist->AddChild(gripper);
+
+    // Verify all 6 categories with both scene_root = nullptr and scene_root = root.
+    for (const Node* scope : {static_cast<const Node*>(nullptr), static_cast<const Node*>(root)}) {
+        // 1. Regular node
+        EXPECT_FALSE(regular_light->IsInheritedFromSceneInstance());
+        EXPECT_EQ(Node::FindOwningSceneInstance(regular_light, scope), nullptr);
+        EXPECT_FALSE(Node::IsInheritedSceneInstanceNode(regular_light, scope));
+        EXPECT_EQ(Node::FindEnclosingSceneInstance(regular_light, scope), nullptr);
+        EXPECT_FALSE(Node::IsLocalChildInsideSceneInstance(regular_light, scope));
+
+        // 2. Top-level instance root
+        EXPECT_FALSE(robot->IsInheritedFromSceneInstance());
+        EXPECT_EQ(Node::FindOwningSceneInstance(robot, scope), robot);
+        EXPECT_FALSE(Node::IsInheritedSceneInstanceNode(robot, scope));
+        EXPECT_EQ(Node::FindEnclosingSceneInstance(robot, scope), nullptr);
+        EXPECT_FALSE(Node::IsLocalChildInsideSceneInstance(robot, scope));
+
+        // 3. Inherited descendants (including source-nested Hand and Palm)
+        EXPECT_TRUE(wrist->IsInheritedFromSceneInstance());
+        EXPECT_EQ(Node::FindOwningSceneInstance(wrist, scope), robot);
+        EXPECT_TRUE(Node::IsInheritedSceneInstanceNode(wrist, scope));
+        EXPECT_EQ(Node::FindEnclosingSceneInstance(wrist, scope), robot);
+        EXPECT_FALSE(Node::IsLocalChildInsideSceneInstance(wrist, scope));
+
+        EXPECT_TRUE(source_hand->IsInheritedFromSceneInstance());
+        EXPECT_EQ(Node::FindOwningSceneInstance(source_hand, scope), robot);
+        EXPECT_TRUE(Node::IsInheritedSceneInstanceNode(source_hand, scope));
+        EXPECT_EQ(Node::FindEnclosingSceneInstance(source_hand, scope), robot);
+        EXPECT_FALSE(Node::IsLocalChildInsideSceneInstance(source_hand, scope));
+
+        EXPECT_TRUE(source_palm->IsInheritedFromSceneInstance());
+        EXPECT_EQ(Node::FindOwningSceneInstance(source_palm, scope), robot);
+        EXPECT_TRUE(Node::IsInheritedSceneInstanceNode(source_palm, scope));
+        EXPECT_EQ(Node::FindEnclosingSceneInstance(source_palm, scope), source_hand);
+        EXPECT_FALSE(Node::IsLocalChildInsideSceneInstance(source_palm, scope));
+
+        // 4. Local regular child and its descendant
+        EXPECT_FALSE(rgb_camera->IsInheritedFromSceneInstance());
+        EXPECT_EQ(Node::FindOwningSceneInstance(rgb_camera, scope), nullptr);
+        EXPECT_FALSE(Node::IsInheritedSceneInstanceNode(rgb_camera, scope));
+        EXPECT_EQ(Node::FindEnclosingSceneInstance(rgb_camera, scope), robot);
+        EXPECT_TRUE(Node::IsLocalChildInsideSceneInstance(rgb_camera, scope));
+        EXPECT_EQ(Node::FindOutermostSceneInstance(rgb_camera, scope), robot);
+
+        EXPECT_FALSE(lens->IsInheritedFromSceneInstance());
+        EXPECT_EQ(Node::FindOwningSceneInstance(lens, scope), nullptr);
+        EXPECT_FALSE(Node::IsInheritedSceneInstanceNode(lens, scope));
+        EXPECT_EQ(Node::FindEnclosingSceneInstance(lens, scope), robot);
+        EXPECT_TRUE(Node::IsLocalChildInsideSceneInstance(lens, scope));
+
+        // 5. Local nested instance root
+        EXPECT_FALSE(gripper->IsInheritedFromSceneInstance());
+        EXPECT_EQ(Node::FindOwningSceneInstance(gripper, scope), gripper);
+        EXPECT_FALSE(Node::IsInheritedSceneInstanceNode(gripper, scope));
+        EXPECT_EQ(Node::FindEnclosingSceneInstance(gripper, scope), robot);
+        EXPECT_TRUE(Node::IsLocalChildInsideSceneInstance(gripper, scope));
+        EXPECT_EQ(Node::FindOutermostSceneInstance(gripper, scope), robot);
+
+        // 6. Inherited descendant of local nested instance
+        EXPECT_TRUE(finger->IsInheritedFromSceneInstance());
+        EXPECT_EQ(Node::FindOwningSceneInstance(finger, scope), gripper);
+        EXPECT_TRUE(Node::IsInheritedSceneInstanceNode(finger, scope));
+        EXPECT_EQ(Node::FindEnclosingSceneInstance(finger, scope), gripper);
+        EXPECT_FALSE(Node::IsLocalChildInsideSceneInstance(finger, scope));
+        EXPECT_EQ(Node::FindOutermostSceneInstance(finger, scope), robot);
+
+        // Local child inside local nested instance
+        EXPECT_FALSE(tip_sensor->IsInheritedFromSceneInstance());
+        EXPECT_EQ(Node::FindOwningSceneInstance(tip_sensor, scope), nullptr);
+        EXPECT_FALSE(Node::IsInheritedSceneInstanceNode(tip_sensor, scope));
+        EXPECT_EQ(Node::FindEnclosingSceneInstance(tip_sensor, scope), gripper);
+        EXPECT_TRUE(Node::IsLocalChildInsideSceneInstance(tip_sensor, scope));
+    }
+
+    // Verify scene_root truncation when scene_root is an inherited descendant.
+    EXPECT_EQ(Node::FindOwningSceneInstance(wrist, wrist), nullptr);
+    EXPECT_EQ(Node::FindOwningSceneInstance(source_palm, source_hand), nullptr);
+
+    // Verify ResolveOwnedOverrideTarget & SetPropertyOverride boundaries.
+    EXPECT_EQ(robot->ResolveOwnedOverrideTarget(NodePath(".")), robot);
+    EXPECT_EQ(robot->ResolveOwnedOverrideTarget(NodePath("Wrist")), wrist);
+    EXPECT_EQ(robot->ResolveOwnedOverrideTarget(NodePath("Wrist/Hand")), source_hand);
+    EXPECT_EQ(robot->ResolveOwnedOverrideTarget(NodePath("Wrist/Hand/Palm")), source_palm);
+    EXPECT_EQ(robot->ResolveOwnedOverrideTarget(NodePath("Wrist/RGBCamera")), nullptr);
+    EXPECT_EQ(robot->ResolveOwnedOverrideTarget(NodePath("Wrist/RGBCamera/Lens")), nullptr);
+    EXPECT_EQ(robot->ResolveOwnedOverrideTarget(NodePath("Wrist/Gripper")), nullptr);
+    EXPECT_EQ(robot->ResolveOwnedOverrideTarget(NodePath("Wrist/Gripper/Finger")), nullptr);
+    EXPECT_EQ(source_hand->ResolveOwnedOverrideTarget(NodePath("Palm")), nullptr);
+    EXPECT_EQ(gripper->ResolveOwnedOverrideTarget(NodePath(".")), gripper);
+    EXPECT_EQ(gripper->ResolveOwnedOverrideTarget(NodePath("Finger")), finger);
+    EXPECT_EQ(gripper->ResolveOwnedOverrideTarget(NodePath("Finger/TipSensor")), nullptr);
+
+    // Outer Robot cannot author overrides on local children or local nested instances.
+    EXPECT_FALSE(robot->SetPropertyOverride(
+            NodePath("Wrist/RGBCamera"), "fov_y", Variant(static_cast<RealType>(90.0))));
+    EXPECT_NEAR(rgb_camera->GetFovy(), static_cast<RealType>(55.0), CMP_EPSILON);
+    EXPECT_FALSE(robot->SetPropertyOverride(
+            NodePath("Wrist/Gripper"), "position", Variant(Vector3(1.0, 2.0, 3.0))));
+    EXPECT_FALSE(robot->SetPropertyOverride(
+            NodePath("Wrist/Gripper/Finger"), "position", Variant(Vector3(1.0, 2.0, 3.0))));
+    // Source-nested Hand cannot author overrides directly.
+    EXPECT_FALSE(source_hand->SetPropertyOverride(
+            NodePath("Palm"), "position", Variant(Vector3(1.0, 0.0, 0.0))));
+
+    // Property editing commands route to the right channel per node category.
+    SceneCommandStack stack;
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            rgb_camera->GetInstanceId(), "fov_y", Variant(static_cast<RealType>(62.0)))));
+    EXPECT_NEAR(rgb_camera->GetFovy(), static_cast<RealType>(62.0), CMP_EPSILON);
+    EXPECT_TRUE(robot->GetPropertyOverrides().empty());
+
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            finger->GetInstanceId(), "position", Variant(Vector3(0.0, 0.5, 0.0)))));
+    EXPECT_TRUE(robot->GetPropertyOverrides().empty());
+    EXPECT_TRUE(gripper->HasPropertyOverride(NodePath("Finger"), "position"));
+
+    // Local children and local nested instance roots can be renamed; inherited nodes cannot.
+    ASSERT_TRUE(stack.Execute(std::make_unique<RenameNodeCommand>(
+            rgb_camera->GetInstanceId(), "DepthCamera")));
+    EXPECT_EQ(rgb_camera->GetName(), "DepthCamera");
+    EXPECT_FALSE(stack.Execute(std::make_unique<RenameNodeCommand>(
+            wrist->GetInstanceId(), "RenamedWrist")));
+    EXPECT_FALSE(stack.Execute(std::make_unique<RenameNodeCommand>(
+            finger->GetInstanceId(), "RenamedFinger")));
+    ASSERT_TRUE(stack.Execute(std::make_unique<RenameNodeCommand>(
+            gripper->GetInstanceId(), "LeftGripper")));
+    EXPECT_EQ(gripper->GetName(), "LeftGripper");
+
+    // Unbinding Robot promotes source-nested Hand to an independent instance root and leaves
+    // local nested Gripper (and its inherited Finger) intact.
+    robot->SetSceneInstance({});
+    EXPECT_FALSE(wrist->IsInheritedFromSceneInstance());
+    EXPECT_FALSE(source_hand->IsInheritedFromSceneInstance());
+    EXPECT_TRUE(source_hand->GetSceneInstance().IsValid());
+    EXPECT_TRUE(source_palm->IsInheritedFromSceneInstance());
+    EXPECT_EQ(Node::FindOwningSceneInstance(source_palm, root), source_hand);
+
+    EXPECT_FALSE(gripper->IsInheritedFromSceneInstance());
+    EXPECT_TRUE(gripper->GetSceneInstance().IsValid());
+    EXPECT_TRUE(finger->IsInheritedFromSceneInstance());
+    EXPECT_EQ(Node::FindOwningSceneInstance(finger, root), gripper);
+    EXPECT_FALSE(tip_sensor->IsInheritedFromSceneInstance());
+    EXPECT_EQ(Node::FindEnclosingSceneInstance(tip_sensor, root), gripper);
+}
+
+TEST_F(TestSceneCommand, p21a1_dangling_override_never_bleeds_into_same_name_local_child_across_undo_redo) {
+    using namespace gobot;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "gobot_p21a1_override_isolation_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(tmp_dir.string()));
+    ResourceSaver saver;
+    ResourceLoader loader;
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    ResourceSaver::AddResourceFormatSaver(scene_saver);
+    ResourceLoader::AddResourceFormatLoader(scene_loader);
+    struct SceneFormatCleanup {
+        Ref<ResourceFormatSaverScene> saver;
+        Ref<ResourceFormatLoaderScene> loader;
+        std::filesystem::path dir;
+        ~SceneFormatCleanup() {
+            ResourceSaver::RemoveResourceFormatSaver(saver);
+            ResourceLoader::RemoveResourceFormatLoader(loader);
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{scene_saver, scene_loader, tmp_dir};
+
+    const std::string robot_path = "res://p21a1_robot.jscn";
+    const std::string world_path = "res://p21a1_world.jscn";
+
+    // 1. Author Robot with Wrist/Camera (fov_y = 60).
+    {
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        auto* wrist = Object::New<Node3D>();
+        wrist->SetName("Wrist");
+        auto* cam = Object::New<Camera3D>();
+        cam->SetName("Camera");
+        cam->SetFovy(static_cast<RealType>(60.0));
+        wrist->AddChild(cam);
+        robot->AddChild(wrist);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+
+    // 2. Author World instancing Robot and overriding Wrist/Camera.fov_y = 75.
+    {
+        auto robot_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+        ASSERT_TRUE(robot_asset.IsValid());
+
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+        Node* robot_inst = robot_asset->Instantiate();
+        ASSERT_NE(robot_inst, nullptr);
+        robot_inst->SetSceneInstance(robot_asset);
+        world->AddChild(robot_inst);
+
+        ASSERT_TRUE(robot_inst->SetPropertyOverride(
+                NodePath("Wrist/Camera"), "fov_y", Variant(static_cast<RealType>(75.0))));
+
+        auto world_packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(world_packed->Pack(world, PackedScene::PackMode::Authoring));
+        ASSERT_TRUE(ResourceSaver::Save(world_packed, world_path));
+        Object::Delete(world);
+    }
+
+    // 3. Remove Camera from source Robot asset and reload World -> override becomes Unresolved.
+    {
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        auto* wrist = Object::New<Node3D>();
+        wrist->SetName("Wrist");
+        auto* spare_cam = Object::New<Camera3D>();
+        spare_cam->SetName("SpareCamera");
+        spare_cam->SetFovy(static_cast<RealType>(50.0));
+        wrist->AddChild(spare_cam);
+        robot->AddChild(wrist);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+
+    auto world_reloaded = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(world_reloaded.IsValid());
+    root = Object::PointerCastTo<Node3D>(world_reloaded->Instantiate());
+    ASSERT_NE(root, nullptr);
+
+    Node* robot_inst = root->GetNodeOrNull(NodePath("Robot"));
+    Node* wrist = root->GetNodeOrNull(NodePath("Robot/Wrist"));
+    ASSERT_NE(robot_inst, nullptr);
+    ASSERT_NE(wrist, nullptr);
+
+    PropertyOverride unresolved_record;
+    ASSERT_TRUE(robot_inst->TryGetPropertyOverrideRecord(
+            NodePath("Wrist/Camera"), "fov_y", &unresolved_record));
+    EXPECT_EQ(unresolved_record.status, PropertyOverrideStatus::Unresolved);
+
+    // 4. Attach a brand new local Camera under Wrist with the EXACT same name and fov_y = 45.
+    auto* local_cam = Object::New<Camera3D>();
+    local_cam->SetName("Camera");
+    local_cam->SetFovy(static_cast<RealType>(45.0));
+    wrist->AddChild(local_cam);
+
+    ASSERT_EQ(robot_inst->GetNodeOrNull(NodePath("Wrist/Camera")), local_cam);
+    EXPECT_EQ(robot_inst->ResolveOwnedOverrideTarget(NodePath("Wrist/Camera")), nullptr);
+
+    // SetPropertyOverride must reject targeting the same-name local child.
+    EXPECT_FALSE(robot_inst->SetPropertyOverride(
+            NodePath("Wrist/Camera"), "fov_y", Variant(static_cast<RealType>(88.0))));
+    EXPECT_NEAR(local_cam->GetFovy(), static_cast<RealType>(45.0), CMP_EPSILON);
+
+    // RebindPropertyOverrideCommand must reject targeting the same-name local child.
+    SceneCommandStack stack;
+    EXPECT_FALSE(stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
+            robot_inst->GetInstanceId(),
+            NodePath("Wrist/Camera"),
+            "fov_y",
+            NodePath("Wrist/Camera"),
+            "fov_y")));
+    EXPECT_NEAR(local_cam->GetFovy(), static_cast<RealType>(45.0), CMP_EPSILON);
+
+    // Deleting the dangling warning and UNDOING must NOT bleed saved value 75 onto local_cam!
+    ASSERT_TRUE(stack.Execute(std::make_unique<ClearPropertyOverrideCommand>(
+            robot_inst->GetInstanceId(), NodePath("Wrist/Camera"), "fov_y")));
+    EXPECT_FALSE(robot_inst->HasPropertyOverride(NodePath("Wrist/Camera"), "fov_y"));
+    EXPECT_NEAR(local_cam->GetFovy(), static_cast<RealType>(45.0), CMP_EPSILON);
+
+    ASSERT_TRUE(stack.Undo());
+    PropertyOverride restored_record;
+    ASSERT_TRUE(robot_inst->TryGetPropertyOverrideRecord(
+            NodePath("Wrist/Camera"), "fov_y", &restored_record));
+    EXPECT_EQ(restored_record.status, PropertyOverrideStatus::Unresolved);
+    EXPECT_NEAR(local_cam->GetFovy(), static_cast<RealType>(45.0), CMP_EPSILON);
+
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_FALSE(robot_inst->HasPropertyOverride(NodePath("Wrist/Camera"), "fov_y"));
+    EXPECT_NEAR(local_cam->GetFovy(), static_cast<RealType>(45.0), CMP_EPSILON);
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_TRUE(robot_inst->HasPropertyOverride(NodePath("Wrist/Camera"), "fov_y"));
+    EXPECT_NEAR(local_cam->GetFovy(), static_cast<RealType>(45.0), CMP_EPSILON);
+
+    // Rebinding to a real inherited SpareCamera still succeeds and leaves local_cam untouched.
+    ASSERT_TRUE(stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
+            robot_inst->GetInstanceId(),
+            NodePath("Wrist/Camera"),
+            "fov_y",
+            NodePath("Wrist/SpareCamera"),
+            "fov_y")));
+    auto* spare_cam = Object::PointerCastTo<Camera3D>(robot_inst->GetNodeOrNull(NodePath("Wrist/SpareCamera")));
+    ASSERT_NE(spare_cam, nullptr);
+    EXPECT_NEAR(spare_cam->GetFovy(), static_cast<RealType>(75.0), CMP_EPSILON);
+    EXPECT_NEAR(local_cam->GetFovy(), static_cast<RealType>(45.0), CMP_EPSILON);
+
+    // Undo rebind must restore the dangling record as Unresolved without touching local_cam.
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_NEAR(spare_cam->GetFovy(), static_cast<RealType>(50.0), CMP_EPSILON);
+    EXPECT_NEAR(local_cam->GetFovy(), static_cast<RealType>(45.0), CMP_EPSILON);
+    ASSERT_TRUE(robot_inst->TryGetPropertyOverrideRecord(
+            NodePath("Wrist/Camera"), "fov_y", &restored_record));
+    EXPECT_EQ(restored_record.status, PropertyOverrideStatus::Unresolved);
+
+    // ClearAllPropertyOverrides must also leave local_cam untouched.
+    robot_inst->ClearAllPropertyOverrides();
+    EXPECT_TRUE(robot_inst->GetPropertyOverrides().empty());
+    EXPECT_NEAR(local_cam->GetFovy(), static_cast<RealType>(45.0), CMP_EPSILON);
+
+    Object::Delete(root);
+    root = nullptr;
+}
+
+TEST_F(TestSceneCommand, p21a1_local_joint_inside_instance_restores_undo_state_normally) {
+    using namespace gobot;
+
+    auto base_scene = MakeRef<PackedScene>();
+    {
+        auto* mount = Object::New<Node3D>();
+        mount->SetName("Mount");
+        ASSERT_TRUE(base_scene->Pack(mount));
+        Object::Delete(mount);
+    }
+
+    root = Object::New<Node3D>();
+    root->SetName("World");
+    Node* inst = base_scene->Instantiate();
+    ASSERT_NE(inst, nullptr);
+    inst->SetSceneInstance(base_scene);
+    root->AddChild(inst);
+
+    auto* local_joint = Object::New<Joint3D>();
+    local_joint->SetName("LocalJoint");
+    local_joint->SetJointType(JointType::Revolute);
+    local_joint->SetLowerLimit(static_cast<RealType>(-2.0));
+    local_joint->SetUpperLimit(static_cast<RealType>(2.0));
+    local_joint->SetJointPosition(static_cast<RealType>(1.5));
+    inst->AddChild(local_joint);
+
+    ASSERT_TRUE(Node::IsLocalChildInsideSceneInstance(local_joint, root));
+    ASSERT_EQ(Node::FindOwningSceneInstance(local_joint, root), nullptr);
+
+    SceneCommandStack stack;
+    // Tightening upper_limit clamps joint_position to 0.5; Undo must restore joint_position to 1.5!
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            local_joint->GetInstanceId(), "upper_limit", Variant(static_cast<RealType>(0.5)))));
+    EXPECT_NEAR(local_joint->GetUpperLimit(), static_cast<RealType>(0.5), CMP_EPSILON);
+    EXPECT_NEAR(local_joint->GetJointPosition(), static_cast<RealType>(0.5), CMP_EPSILON);
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_NEAR(local_joint->GetUpperLimit(), static_cast<RealType>(2.0), CMP_EPSILON);
+    EXPECT_NEAR(local_joint->GetJointPosition(), static_cast<RealType>(1.5), CMP_EPSILON);
+}
