@@ -2105,3 +2105,160 @@ TEST(TestSimulationServer, p20_r2_external_session_blocks_deleted_root_on_reset_
         Object::Delete(world);
     }
 }
+
+TEST(TestSimulationServer, async_inflight_completion_defers_sync_while_scene_root_is_tombstoned) {
+    using namespace gobot;
+
+    auto drain = [](SimulationServer& server) {
+        for (int attempt = 0; attempt < 2000; ++attempt) {
+            server.AdvanceRealtime(0.0);
+            if (!server.IsAsyncOperationPending()) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+
+    // 1. In-flight async Reset and Step defer scene sync while the root is tombstoned, avoid
+    // faulting the world, and automatically flush to the revived root on the next poll after Undo.
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("world");
+        Robot3D* robot = CreateRobotScene();
+        auto* joint = Object::PointerCastTo<Joint3D>(robot->GetChild(1));
+        ASSERT_NE(joint, nullptr);
+        robot->SetMode(RobotMode::Motion);
+        joint->SetJointPosition(0.0);
+        world->AddChild(robot);
+
+        SceneCommandStack stack;
+        SimulationServer server(PhysicsBackendType::Null, false);
+        ASSERT_TRUE(server.SetAsyncSteppingEnabled(true));
+        server.SetSyncSceneOnFixedStep(false);
+        ASSERT_TRUE(server.BuildWorldFromScene(robot)) << server.GetLastError();
+        ASSERT_TRUE(drain(server));
+
+        // Queue async Reset, then tombstone the compiled root before polling its completion.
+        joint->SetJointPosition(0.75);
+        ASSERT_TRUE(server.Reset()) << server.GetLastError();
+        ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+                world->GetInstanceId(), robot->GetInstanceId(), true)));
+        ASSERT_TRUE(drain(server));
+
+        EXPECT_FALSE(server.IsFaulted());
+        EXPECT_TRUE(server.IsWorldReady());
+        EXPECT_DOUBLE_EQ(joint->GetJointPosition(), 0.75);
+        EXPECT_FALSE(server.SyncSceneFromWorld());
+        EXPECT_FALSE(server.IsFaulted());
+
+        // Polling again while still tombstoned keeps deferring without writing or faulting.
+        server.AdvanceRealtime(0.0);
+        EXPECT_FALSE(server.IsFaulted());
+        EXPECT_DOUBLE_EQ(joint->GetJointPosition(), 0.75);
+
+        // Undoing delete revives the root; the next poll automatically flushes the deferred reset.
+        ASSERT_TRUE(stack.Undo());
+        server.AdvanceRealtime(0.0);
+        EXPECT_FALSE(server.IsFaulted());
+        EXPECT_TRUE(server.IsWorldReady());
+        EXPECT_DOUBLE_EQ(joint->GetJointPosition(), 0.0);
+
+        // Same check for an in-flight Step with scene sync enabled.
+        server.SetSyncSceneOnFixedStep(true);
+        joint->SetJointPosition(0.5);
+        ASSERT_TRUE(server.RequestStep()) << server.GetLastError();
+        ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+                world->GetInstanceId(), robot->GetInstanceId(), true)));
+        ASSERT_TRUE(drain(server));
+
+        EXPECT_FALSE(server.IsFaulted());
+        EXPECT_TRUE(server.IsWorldReady());
+        EXPECT_EQ(server.GetFrameCount(), 1u);
+        EXPECT_DOUBLE_EQ(joint->GetJointPosition(), 0.5);
+
+        ASSERT_TRUE(stack.Undo());
+        server.AdvanceRealtime(0.0);
+        EXPECT_FALSE(server.IsFaulted());
+        EXPECT_DOUBLE_EQ(joint->GetJointPosition(), 0.0);
+
+        server.ClearWorld();
+        Object::Delete(world);
+    }
+
+    // 2. In-flight async RequestRestoreCheckpoint defers sync while tombstoned and can also be
+    // flushed explicitly via SyncSceneFromWorld() after Undo.
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("world");
+        Robot3D* robot = CreateRobotScene();
+        auto* joint = Object::PointerCastTo<Joint3D>(robot->GetChild(1));
+        ASSERT_NE(joint, nullptr);
+        robot->SetMode(RobotMode::Motion);
+        joint->SetJointPosition(0.0);
+        world->AddChild(robot);
+
+        SceneCommandStack stack;
+        SimulationServer server(PhysicsBackendType::Null, false);
+        ASSERT_TRUE(server.SetAsyncSteppingEnabled(true));
+        server.SetSyncSceneOnFixedStep(false);
+        ASSERT_TRUE(server.BuildWorldFromScene(robot)) << server.GetLastError();
+        ASSERT_TRUE(drain(server));
+
+        ASSERT_TRUE(server.RequestCheckpoint()) << server.GetLastError();
+        ASSERT_TRUE(drain(server));
+        const SimulationCheckpoint checkpoint = server.GetCompletedCheckpoint();
+        ASSERT_TRUE(checkpoint.physics.IsValid());
+
+        joint->SetJointPosition(0.6);
+        ASSERT_TRUE(server.RequestRestoreCheckpoint(checkpoint)) << server.GetLastError();
+        ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+                world->GetInstanceId(), robot->GetInstanceId(), true)));
+        ASSERT_TRUE(drain(server));
+
+        EXPECT_FALSE(server.IsFaulted());
+        EXPECT_TRUE(server.IsWorldReady());
+        EXPECT_NEAR(joint->GetJointPosition(), 0.6, CMP_EPSILON);
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_TRUE(server.SyncSceneFromWorld()) << server.GetLastError();
+        EXPECT_FALSE(server.IsFaulted());
+        EXPECT_DOUBLE_EQ(joint->GetJointPosition(), 0.0);
+
+        server.ClearWorld();
+        Object::Delete(world);
+    }
+
+    // 3. If the tombstoned root is permanently destroyed while a deferred sync is pending, the
+    // next poll latches a scene synchronization failure instead of staying silently ready.
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("world");
+        Robot3D* robot = CreateRobotScene();
+        world->AddChild(robot);
+
+        SceneCommandStack stack;
+        SimulationServer server(PhysicsBackendType::Null, false);
+        ASSERT_TRUE(server.SetAsyncSteppingEnabled(true));
+        server.SetSyncSceneOnFixedStep(false);
+        ASSERT_TRUE(server.BuildWorldFromScene(robot)) << server.GetLastError();
+        ASSERT_TRUE(drain(server));
+
+        ASSERT_TRUE(server.Reset()) << server.GetLastError();
+        ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+                world->GetInstanceId(), robot->GetInstanceId(), true)));
+        ASSERT_TRUE(drain(server));
+        EXPECT_FALSE(server.IsFaulted());
+        EXPECT_TRUE(server.IsWorldReady());
+
+        // Clearing the undo stack frees the tombstoned root permanently.
+        stack.Clear();
+        server.AdvanceRealtime(0.0);
+        EXPECT_TRUE(server.IsFaulted());
+        EXPECT_TRUE(server.IsPaused());
+        EXPECT_FALSE(server.IsWorldReady());
+
+        server.ClearWorld();
+        Object::Delete(world);
+    }
+}
