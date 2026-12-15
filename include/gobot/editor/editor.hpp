@@ -132,7 +132,7 @@ public:
 
     void RequestImportSceneFromPath(const std::string& path);
 
-    bool AddSceneToEditedScene(const std::string& path);
+    bool AddSceneToEditedScene(const std::string& path, Node* parent = nullptr);
 
     bool AddGroundToEditedScene();
 

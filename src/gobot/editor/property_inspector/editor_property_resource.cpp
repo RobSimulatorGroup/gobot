@@ -377,6 +377,12 @@ bool SubtreePackedScenesReferenceResource(const Node* node,
         PackedSceneReferencesResource(node->GetSceneInstance(), target, visited_scenes, visited_resources)) {
         return true;
     }
+    for (const auto& attachment : node->GetUnresolvedInstanceAttachments()) {
+        if (attachment.subtree.IsValid() &&
+            PackedSceneReferencesResource(attachment.subtree, target, visited_scenes, visited_resources)) {
+            return true;
+        }
+    }
     for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
         if (SubtreePackedScenesReferenceResource(
                     node->GetChild(static_cast<int>(i)),

@@ -25,13 +25,16 @@ struct SceneTreeNodeDisplayInfo {
     bool is_outermost_instance_root{false};
     bool is_inherited{false};
     bool is_inside_instance{false};
+    bool is_local_child{false};
     std::size_t direct_override_count{0};
     std::size_t subtree_override_count{0};
     std::size_t unresolved_override_count{0};
     std::size_t rejected_override_count{0};
     std::size_t direct_rejected_override_count{0};
+    std::size_t unresolved_attachment_count{0};
     std::string source_scene_path;
     std::string relative_override_path;
+    std::string enclosing_instance_name;
 };
 
 class GOBOT_EXPORT SceneEditorPanel : public ImGuiWindow {
@@ -61,6 +64,13 @@ public:
     static bool CanAddChildToNode(const Node* node, const Node* scene_root, bool scene_tree_read_only);
 
     static bool CanDeleteNode(const Node* node, const Node* scene_root, bool scene_tree_read_only);
+
+    static bool CanDragNode(const Node* node, const Node* scene_root, bool scene_tree_read_only);
+
+    static bool CanReparentNode(const Node* node,
+                                const Node* new_parent,
+                                const Node* scene_root,
+                                bool scene_tree_read_only);
 
 private:
     Node* GetAddChildTarget(Node* scene_root) const;
@@ -99,7 +109,23 @@ private:
 
     void FlushPendingScriptOpen();
 
+    void FlushPendingDropAction();
+
+    struct PendingDropAction {
+        enum class Kind {
+            None,
+            AttachScript,
+            AddSceneInstance,
+            ReparentNode
+        };
+        Kind kind{Kind::None};
+        ObjectID target_node_id{};
+        ObjectID source_node_id{};
+        std::string resource_path;
+    };
+
     ImGuiTextFilter* filter_{nullptr};
+    PendingDropAction pending_drop_action_;
     ObjectID double_clicked_id_{};
     Node* current_{nullptr};
     ObjectID add_child_parent_id_{};

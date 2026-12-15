@@ -609,7 +609,7 @@ void Editor::RequestImportSceneFromPath(const std::string& path) {
     });
 }
 
-bool Editor::AddSceneToEditedScene(const std::string& path) {
+bool Editor::AddSceneToEditedScene(const std::string& path, Node* parent) {
     if (IsScenePlaySessionRunning()) {
         LOG_WARN("Cannot add scene '{}' while Scene Play is active.", path);
         return false;
@@ -618,6 +618,13 @@ bool Editor::AddSceneToEditedScene(const std::string& path) {
     Node3D* root = GetEditedSceneRoot();
     if (root == nullptr || engine_context_ == nullptr) {
         LOG_ERROR("Cannot add scene '{}': no edited scene.", path);
+        return false;
+    }
+
+    Node* target_parent = parent != nullptr ? parent : static_cast<Node*>(root);
+    if (target_parent->IsDeletedInUndo() ||
+        (target_parent != root && !root->IsAncestorOf(target_parent))) {
+        LOG_ERROR("Cannot add scene '{}': target parent is not part of the edited scene.", path);
         return false;
     }
 
@@ -631,8 +638,18 @@ bool Editor::AddSceneToEditedScene(const std::string& path) {
         packed_scene->SetPath(path, false);
     }
 
+    if (!current_scene_path_.empty()) {
+        std::string cycle_chain;
+        if (PackedScene::WouldCreateSceneDependencyCycle(current_scene_path_, packed_scene, &cycle_chain)) {
+            LOG_ERROR("Cannot add scene '{}': cyclic scene instance dependency detected ({}).",
+                      path,
+                      cycle_chain);
+            return false;
+        }
+    }
+
     auto command = std::make_unique<AddPackedSceneChildCommand>(
-            root->GetInstanceId(),
+            target_parent->GetInstanceId(),
             packed_scene,
             true,
             true);
@@ -641,7 +658,7 @@ bool Editor::AddSceneToEditedScene(const std::string& path) {
         return false;
     }
 
-    auto* added = Object::PointerCastTo<Node3D>(ObjectDB::GetInstance(command_ptr->GetChildId()));
+    auto* added = Object::PointerCastTo<Node>(ObjectDB::GetInstance(command_ptr->GetChildId()));
     SetSelected(added);
     return true;
 }
