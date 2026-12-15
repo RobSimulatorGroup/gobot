@@ -65,21 +65,6 @@ bool HasLockedMotionJoint(const Node* node, const Node* root_robot) {
     return false;
 }
 
-bool SubtreeContainsJoint(const Node* node) {
-    if (node == nullptr || Object::PointerCastTo<Robot3D>(node) != nullptr) {
-        return false;
-    }
-    if (Object::PointerCastTo<Joint3D>(node) != nullptr) {
-        return true;
-    }
-    for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
-        if (SubtreeContainsJoint(node->GetChild(static_cast<int>(i)))) {
-            return true;
-        }
-    }
-    return false;
-}
-
 } // namespace
 
 void Robot3D::SetSourcePath(std::string source_path) {
@@ -116,19 +101,53 @@ RobotMode Robot3D::GetMode() const {
     return mode_;
 }
 
-bool Robot3D::CanEditChildren(const Node* child, std::string* out_reason) const {
-    if (mode_ == RobotMode::Motion &&
-        HasLockedMotionJoint(this, this) &&
-        (child == nullptr || SubtreeContainsJoint(child))) {
-        if (out_reason != nullptr) {
-            *out_reason = "Cannot modify articulated hierarchy inside Robot3D '" + GetName() +
-                          "' while Motion mode is active; switch Robot3D to Assembly mode first.";
+const Robot3D* Robot3D::FindOwningRobot(const Node* parent) {
+    for (const Node* ancestor = parent; ancestor != nullptr; ancestor = ancestor->GetParent()) {
+        if (const auto* robot = Object::PointerCastTo<Robot3D>(ancestor)) {
+            return robot;
         }
+    }
+    return nullptr;
+}
+
+bool Robot3D::HasArticulatedJoint(const Node* node, bool posed_only) {
+    if (node == nullptr || Object::PointerCastTo<Robot3D>(node) != nullptr) {
         return false;
     }
+    if (const auto* joint = Object::PointerCastTo<Joint3D>(node);
+        joint != nullptr && (!posed_only || joint->IsMotionEditLocked() || joint->HasMotionOffset())) {
+        return true;
+    }
+    for (std::size_t index = 0; index < node->GetChildCount(); ++index) {
+        if (HasArticulatedJoint(node->GetChild(static_cast<int>(index)), posed_only)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Robot3D::CanEditChildren(const Node* child, std::string* out_reason) const {
     // Robot3D defines the articulation ownership boundary for its subtree, matching
     // Joint3D::SyncMotionModeFromAncestorRobot() and SetJointMotionModeRecursive().
-    return true;
+    if (mode_ != RobotMode::Motion) {
+        return true;
+    }
+    if (HasLockedMotionJoint(this, this)) {
+        if (child != nullptr && !HasArticulatedJoint(child, false)) {
+            return true;
+        }
+    } else if (child == nullptr || FindOwningRobot(child->GetParent()) == this ||
+               !HasArticulatedJoint(child, true)) {
+        // Unlocked Motion robot: allow edits, except bringing in a foreign subtree whose
+        // joints are already posed. Attaching it would enable motion mode on those joints
+        // and apply their offsets on top of the serialized assembly transforms.
+        return true;
+    }
+    if (out_reason != nullptr) {
+        *out_reason = "Cannot modify articulated hierarchy inside Robot3D '" + GetName() +
+                      "' while Motion mode is active; switch Robot3D to Assembly mode first.";
+    }
+    return false;
 }
 
 std::unique_ptr<NodePropertyUndoState> Robot3D::CapturePropertyUndoState(
@@ -151,7 +170,7 @@ void Robot3D::RestorePropertyUndoState(
     }
     for (const auto& snapshot : mode_state->joints) {
         if (auto* joint = Object::PointerCastTo<Joint3D>(ObjectDB::GetInstance(snapshot.joint_id));
-            joint != nullptr && !joint->IsDeletedInUndo()) {
+            joint != nullptr && !joint->IsDeletedInUndo() && FindOwningRobot(joint->GetParent()) == this) {
             joint->RestoreMotionReferenceState(
                     snapshot.motion_reference_position,
                     snapshot.has_authored_motion_reference,

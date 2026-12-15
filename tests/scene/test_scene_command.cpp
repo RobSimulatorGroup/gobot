@@ -4226,3 +4226,94 @@ TEST_F(TestSceneCommand, add_and_add_packed_undo_respect_motion_edit_locks) {
         root = nullptr;
     }
 }
+TEST_F(TestSceneCommand, robot3d_reparent_rejects_posed_subtree_that_would_lock_on_attach) {
+    using namespace gobot;
+
+    root = Object::New<Node3D>();
+    auto* source = Object::New<Node3D>();
+    source->SetName("Source");
+    root->AddChild(source);
+    auto* arm = Object::New<Node3D>();
+    arm->SetName("Arm");
+    source->AddChild(arm);
+    auto* slider = Object::New<Joint3D>();
+    slider->SetName("Slider");
+    arm->AddChild(slider);
+    auto* link = Object::New<Link3D>();
+    link->SetName("Link");
+    slider->AddChild(link);
+    slider->SetJointType(JointType::Prismatic);
+    slider->SetMotionReferencePosition(0.0);
+    slider->SetJointPosition(2.0);
+    const Affine3 assembly_transform = link->GetTransform();
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("Robot");
+    root->AddChild(robot);
+    auto* target = Object::New<Node3D>();
+    target->SetName("Target");
+    robot->AddChild(target);
+    robot->SetMode(RobotMode::Motion);
+
+    SceneCommandStack stack;
+    stack.MarkClean();
+    ASSERT_FALSE(stack.Execute(std::make_unique<ReparentNodeCommand>(
+            arm->GetInstanceId(), target->GetInstanceId())));
+    EXPECT_EQ(arm->GetParent(), source);
+    EXPECT_FALSE(slider->IsMotionModeEnabled());
+    EXPECT_TRUE(link->GetTransform().isApprox(assembly_transform, CMP_EPSILON));
+    EXPECT_FALSE(stack.IsDirty());
+    EXPECT_FALSE(stack.DidLastOperationMutateScene());
+    EXPECT_FALSE(stack.CanUndo());
+
+    slider->SetJointPosition(0.0);
+    ASSERT_TRUE(stack.Execute(std::make_unique<ReparentNodeCommand>(
+            arm->GetInstanceId(), target->GetInstanceId())));
+    EXPECT_TRUE(slider->IsMotionModeEnabled());
+    EXPECT_FALSE(slider->IsMotionEditLocked());
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(arm->GetParent(), source);
+    EXPECT_FALSE(slider->IsMotionModeEnabled());
+}
+
+TEST_F(TestSceneCommand, robot3d_mode_undo_and_redo_respect_current_joint_ownership) {
+    using namespace gobot;
+
+    root = Object::New<Node3D>();
+    auto* first = Object::New<Robot3D>();
+    first->SetName("First");
+    root->AddChild(first);
+    auto* second = Object::New<Robot3D>();
+    second->SetName("Second");
+    root->AddChild(second);
+    auto* arm = Object::New<Node3D>();
+    arm->SetName("Arm");
+    first->AddChild(arm);
+    auto* joint = Object::New<Joint3D>();
+    joint->SetName("Slider");
+    arm->AddChild(joint);
+    joint->SetJointType(JointType::Prismatic);
+    joint->SetMotionReferencePosition(0.0);
+    joint->SetJointPosition(2.0);
+    first->SetMode(RobotMode::Motion);
+
+    SceneCommandStack stack;
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            first->GetInstanceId(), "mode", Variant(RobotMode::Assembly))));
+
+    // Reparent arm into a different Robot3D and update its joint reference there.
+    SceneCommandStack external;
+    ASSERT_TRUE(external.Execute(std::make_unique<ReparentNodeCommand>(
+            arm->GetInstanceId(), second->GetInstanceId())));
+    joint->SetMotionReferencePosition(7.0);
+
+    // Undoing/redoing First's mode must NOT overwrite the joint now owned by Second.
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(first->GetMode(), RobotMode::Motion);
+    EXPECT_EQ(joint->GetMotionReferencePosition(), 7.0);
+
+    joint->SetMotionReferencePosition(9.0);
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_EQ(first->GetMode(), RobotMode::Assembly);
+    EXPECT_EQ(joint->GetMotionReferencePosition(), 9.0);
+}

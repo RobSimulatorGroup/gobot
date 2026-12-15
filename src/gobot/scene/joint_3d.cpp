@@ -268,13 +268,17 @@ Affine3 Joint3D::GetCurrentMotionDelta() const {
     return current_motion * reference_motion.inverse();
 }
 
+bool Joint3D::HasMotionOffset() const {
+    return !GetCurrentMotionDelta().isApprox(Affine3::Identity(), CMP_EPSILON);
+}
+
 void Joint3D::ApplyJointMotion() {
     if (!motion_mode_enabled_) {
         return;
     }
 
     if (!assembly_pose_valid_) {
-        if (GetCurrentMotionDelta().isApprox(Affine3::Identity(), CMP_EPSILON)) {
+        if (!HasMotionOffset()) {
             return;
         }
         CaptureAssemblyPose();

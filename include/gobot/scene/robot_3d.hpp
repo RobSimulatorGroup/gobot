@@ -54,6 +54,11 @@ public:
     void OnAfterBulkPropertyRestore() override;
 
 private:
+    friend class Joint3D;
+
+    static const Robot3D* FindOwningRobot(const Node* parent);
+    static bool HasArticulatedJoint(const Node* subtree, bool posed_only);
+
     void SetJointMotionModeRecursive(Node* node, bool enabled);
 
     std::string source_path_;
