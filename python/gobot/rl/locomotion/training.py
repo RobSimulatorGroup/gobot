@@ -194,12 +194,13 @@ def _canonical_task_identity(cfg):
     gait_clock = task_identity.get('gait_clock')
     if isinstance(gait_clock, dict) and gait_clock.get('enabled') is False:
         task_identity.pop('gait_clock', None)
-    elif isinstance(gait_clock, dict) and (
-        gait_clock.get('turn_period') is None and gait_clock.get('turn_fast_period') is None
-    ):
-        gait_clock.pop('turn_period', None)
-        gait_clock.pop('turn_fast_period', None)
-        gait_clock.pop('turn_yaw_range', None)
+    elif isinstance(gait_clock, dict):
+        if gait_clock.get('turn_period') is None and gait_clock.get('turn_fast_period') is None:
+            gait_clock.pop('turn_period', None)
+            gait_clock.pop('turn_fast_period', None)
+            gait_clock.pop('turn_yaw_range', None)
+        if float(gait_clock.get('run_launch_clock_s', 0.0)) == 0.0:
+            gait_clock.pop('run_launch_clock_s', None)
     return task_identity
 
 
@@ -680,7 +681,12 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
         if resume or initialize or fork_from:
             source_path = resume or fork_from or initialize
             payload = torch.load(source_path, map_location='cpu', weights_only=False)
-            validate_policy(policy_manifest_from_checkpoint(payload), env, cfg)
+            validate_policy(
+                policy_manifest_from_checkpoint(payload),
+                env,
+                cfg,
+                allow_fork_run_launch_clock_change=bool(fork_from),
+            )
             if resume or fork_from:
                 info = payload['infos']
                 if resume and not _matches_resume_signature(info, signature, signature_data, use_amp=use_amp, exp=exp):

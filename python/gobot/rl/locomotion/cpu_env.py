@@ -173,6 +173,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         self._last_turn_anchor_sums: np.ndarray | None = None
         self._last_turn_in_place_sums: np.ndarray | None = None
         self._last_cycle_mean_sums: np.ndarray | None = None
+        self._last_run_launch_clock_sums: np.ndarray | None = None
         self._turn_in_place_anchor: TurnInPlaceAnchorTracker | None = (
             TurnInPlaceAnchorTracker(self.num_envs, backend="numpy")
             if float(self.cfg_obj.rewards.turn_in_place_anchor) != 0.0
@@ -637,6 +638,8 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 training_stats["turn_in_place_kernel_sums"] = self._last_turn_in_place_sums
             if self._last_cycle_mean_sums is not None:
                 training_stats["cycle_mean_kernel_sums"] = self._last_cycle_mean_sums
+            if self._last_run_launch_clock_sums is not None:
+                training_stats["run_launch_clock_sums"] = self._last_run_launch_clock_sums
         self._mark_profile(profile_marks, "reward")
         log_values: dict[str, float] = {}
         if self.collect_step_extras:
@@ -931,6 +934,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             result["gait_weight"] = self._gait_clock.weight.copy()
             result["gait_active"] = self._gait_clock.active.copy()
             result["gait_from_run"] = self._gait_clock.from_run.copy()
+            result["gait_run_launch_remaining"] = self._gait_clock.run_launch_remaining.copy()
         return result
 
     @property
@@ -1781,6 +1785,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 weights[low_speed_index] * low_speed_kernel,
             )
             self._last_low_speed_kernel = low_speed_kernel
+        self._last_run_launch_clock_sums = None
         if "gait_contact_match" in self._reward_term_names and self._gait_clock is not None:
             gait_match_index = self._reward_term_names.index("gait_contact_match")
             gait_weight, gait_swing, gait_progress = self._gait_clock.schedule()
@@ -1806,11 +1811,31 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 swing_contact_penalty=reward_cfg.gait_swing_contact_penalty,
                 swing_contact_grace=reward_cfg.gait_swing_contact_grace,
             )
+            weighted_gait_match = weights[gait_match_index] * gait_match
             self._set_reward_term(
                 terms,
                 "gait_contact_match",
-                weights[gait_match_index] * gait_match,
+                weighted_gait_match,
             )
+            if self.collect_training_stats:
+                launch_f = (self._gait_clock.run_launch_remaining > np.float32(1.0e-6)).astype(np.float32)
+                run_thr = self.cfg_obj.gait_clock.run_speed
+                vx_gt_run = (
+                    float((self.command_b[:, 0] > np.float32(run_thr)).sum())
+                    if run_thr is not None
+                    else 0.0
+                )
+                self._last_run_launch_clock_sums = np.asarray(
+                    (
+                        float(self.num_envs),
+                        vx_gt_run,
+                        float(launch_f.sum()),
+                        float((weighted_gait_match * launch_f).sum()),
+                        float(weighted_gait_match.sum()),
+                        float((gait_match * launch_f).sum()),
+                    ),
+                    dtype=np.float32,
+                )
         self._last_turn_anchor_sums = None
         if (
             "turn_in_place_anchor" in self._reward_term_names

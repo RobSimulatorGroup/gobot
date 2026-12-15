@@ -107,7 +107,14 @@ def apply_manifest_runtime_overrides(cfg, manifest, *, play: bool = True) -> Non
         cfg.gait_clock = BipedalGaitClockCfg(enabled=False)
 
 
-def validate_policy(manifest, env, cfg, *, allow_model_change=False):
+def validate_policy(
+    manifest,
+    env,
+    cfg,
+    *,
+    allow_model_change=False,
+    allow_fork_run_launch_clock_change=False,
+):
     kind = manifest.extras.get("scene_digest_kind")
     if kind == "robot_snapshot_v1":
         resource = manifest.extras["robot_resource_path"]
@@ -139,11 +146,21 @@ def validate_policy(manifest, env, cfg, *, allow_model_change=False):
     if saved_clock is not None:
         expected_clock = json.loads(json.dumps(cfg.gait_clock.to_manifest_dict()))
         saved_clock_norm = json.loads(json.dumps(saved_clock))
-        if not cfg.gait_clock.enabled or any(
-            saved_clock_norm.get(k) != v
-            for k, v in expected_clock.items()
-            if k not in MANIFEST_IGNORED_CLOCK_KEYS
-        ):
+        if not cfg.gait_clock.enabled:
+            raise ValueError("policy bipedal gait clock does not match the runtime")
+        clock_keys = (set(expected_clock.keys()) | set(saved_clock_norm.keys())) - MANIFEST_IGNORED_CLOCK_KEYS
+        for k in clock_keys:
+            saved_val = saved_clock_norm.get(k)
+            expected_val = expected_clock.get(k)
+            if saved_val == expected_val:
+                continue
+            if (
+                allow_fork_run_launch_clock_change
+                and k == "run_launch_clock_s"
+                and float(saved_val or 0.0) == 0.0
+                and float(expected_val or 0.0) > 0.0
+            ):
+                continue
             raise ValueError("policy bipedal gait clock does not match the runtime")
     elif cfg.gait_clock.enabled:
         raise ValueError("policy has no bipedal gait clock information")

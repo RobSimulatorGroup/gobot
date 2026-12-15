@@ -48,6 +48,7 @@ class BipedalGaitClockCfg:
     closing_step_on_stop: bool = False
     run_speed: float | None = 1.2
     run_resume_time: float = 0.02
+    run_launch_clock_s: float = 0.0
     require_feet_down_on_run_resume: bool = True
     randomize_start_foot: bool = True
     default_start_foot: Literal["left", "right"] = "left"
@@ -110,6 +111,8 @@ class BipedalGaitClockCfg:
             raise ValueError("run_speed must be None or finite positive")
         if not math.isfinite(self.run_resume_time) or self.run_resume_time < 0.0:
             raise ValueError("run_resume_time must be finite and non-negative")
+        if not math.isfinite(self.run_launch_clock_s) or self.run_launch_clock_s < 0.0:
+            raise ValueError("run_launch_clock_s must be finite and non-negative")
         if self.default_start_foot not in ("left", "right"):
             raise ValueError(
                 f"default_start_foot must be 'left' or 'right', got {self.default_start_foot!r}"
@@ -142,6 +145,8 @@ class BipedalGaitClockCfg:
             payload.pop("turn_period", None)
             payload.pop("turn_fast_period", None)
             payload.pop("turn_yaw_range", None)
+        if float(self.run_launch_clock_s) == 0.0:
+            payload.pop("run_launch_clock_s", None)
         return payload
 
 
@@ -191,6 +196,7 @@ class NumpyBipedalGaitClock:
         self.prev_double_support = np.ones(self.num_envs, dtype=bool)
         self.from_run = np.zeros(self.num_envs, dtype=bool)
         self.resume_time = np.zeros(self.num_envs, dtype=np.float32)
+        self.run_launch_remaining = np.zeros(self.num_envs, dtype=np.float32)
 
     def reset_seed(self, seed: int) -> None:
         self._rng = np.random.default_rng(int(seed) + 7919)
@@ -208,6 +214,7 @@ class NumpyBipedalGaitClock:
         self.prev_double_support[idx] = True
         self.from_run[idx] = False
         self.resume_time[idx] = np.float32(0.0)
+        self.run_launch_remaining[idx] = np.float32(0.0)
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -222,6 +229,7 @@ class NumpyBipedalGaitClock:
             "prev_double_support": self.prev_double_support.copy(),
             "from_run": self.from_run.copy(),
             "resume_time": self.resume_time.copy(),
+            "run_launch_remaining": self.run_launch_remaining.copy(),
             "rng_state": self._rng.bit_generator.state,
         }
 
@@ -238,6 +246,10 @@ class NumpyBipedalGaitClock:
         self.prev_double_support[...] = snap["prev_double_support"]
         self.from_run[...] = snap["from_run"]
         self.resume_time[...] = snap["resume_time"]
+        if "run_launch_remaining" in snap:
+            self.run_launch_remaining[...] = snap["run_launch_remaining"]
+        else:
+            self.run_launch_remaining[...] = np.float32(0.0)
         if "rng_state" in snap:
             self._rng.bit_generator.state = dict(snap["rng_state"])
 
@@ -296,7 +308,7 @@ class NumpyBipedalGaitClock:
         )
         return (x * x * (np.float32(3.0) - np.float32(2.0) * x)).astype(np.float32)
 
-    def target_weight(self, command: np.ndarray) -> np.ndarray:
+    def _base_target_weight(self, command: np.ndarray) -> np.ndarray:
         cfg = self.cfg
         normalized = np.linalg.norm(command / self._reference[None, :], axis=1).astype(np.float32)
         x = np.clip(
@@ -307,6 +319,11 @@ class NumpyBipedalGaitClock:
         weight = x * x * (np.float32(3.0) - np.float32(2.0) * x)
         weight = np.float32(cfg.fast_weight) + np.float32(1.0 - cfg.fast_weight) * weight
         weight = np.where(self._command_moving(command), weight, np.float32(0.0))
+        return weight.astype(np.float32)
+
+    def target_weight(self, command: np.ndarray) -> np.ndarray:
+        cfg = self.cfg
+        weight = self._base_target_weight(command)
         if cfg.run_speed is not None:
             fade = (command[:, 0] <= np.float32(cfg.run_speed)).astype(np.float32)
             weight = weight * fade
@@ -366,7 +383,11 @@ class NumpyBipedalGaitClock:
         else:
             slewing_arr = np.asarray(slewing, dtype=bool).reshape(self.num_envs)
 
-        raw_target = self.target_weight(cmd)
+        base_target = self._base_target_weight(cmd)
+        if cfg.run_speed is not None:
+            raw_target = (base_target * (cmd[:, 0] <= np.float32(cfg.run_speed)).astype(np.float32)).astype(np.float32)
+        else:
+            raw_target = base_target
         target = raw_target.copy()
         target_speed = self.target_speed(cmd)
         target_turn = self.target_turn_blend(cmd)
@@ -394,13 +415,34 @@ class NumpyBipedalGaitClock:
 
         new_from_run = self.from_run.copy()
         new_resume_time = self.resume_time.copy()
+        new_run_launch_remaining = np.zeros(self.num_envs, dtype=np.float32)
         if cfg.run_speed is not None:
             run_thr = np.float32(cfg.run_speed)
             rising = (intent_cmd[:, 0] > run_thr) | (cmd[:, 0] > run_thr)
-            new_from_run = new_from_run | rising
+            if cfg.run_launch_clock_s > 0.0:
+                launch_start = (~self.active) & (~self.from_run) & rising & moving
+                launch_cont_rem = np.where(
+                    (self.run_launch_remaining > np.float32(1.0e-6)) & rising & moving,
+                    self.run_launch_remaining - dt_arr,
+                    np.float32(0.0),
+                )
+                new_run_launch_remaining = np.where(
+                    launch_start,
+                    np.float32(cfg.run_launch_clock_s),
+                    np.where(
+                        launch_cont_rem > np.float32(1.0e-6),
+                        launch_cont_rem,
+                        np.float32(0.0),
+                    ),
+                ).astype(np.float32)
+                in_launch = new_run_launch_remaining > np.float32(1.0e-6)
+            else:
+                in_launch = np.zeros(self.num_envs, dtype=bool)
+            new_from_run = new_from_run | (rising & (~in_launch))
             settled_stand = (~moving) & (~slewing_arr)
             new_from_run = new_from_run & (~settled_stand)
             blocked = new_from_run
+            target = np.where(in_launch, base_target, target)
             target = np.where(blocked, np.float32(0.0), target)
             starting = starting & (~blocked)
             feet_ok = feet_down_arr if cfg.require_feet_down_on_run_resume else np.ones(self.num_envs, dtype=bool)
@@ -490,6 +532,7 @@ class NumpyBipedalGaitClock:
             self.prev_double_support[sel] = double_support[sel]
         self.from_run[sel] = new_from_run[sel]
         self.resume_time[sel] = new_resume_time[sel]
+        self.run_launch_remaining[sel] = new_run_launch_remaining[sel]
 
     def observation(self) -> np.ndarray:
         """Return ``(N, 3)`` float32 ``(w * sin(2*pi*phase), w * cos(2*pi*phase), w)``."""
@@ -549,6 +592,7 @@ class BipedalGaitClock:
         self.prev_double_support = torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
         self.from_run = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.resume_time = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
+        self.run_launch_remaining = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
 
     def reset_seed(self, seed: int) -> None:
         self._generator.manual_seed(int(seed) + 7919)
@@ -572,6 +616,7 @@ class BipedalGaitClock:
         self.prev_double_support[idx] = True
         self.from_run[idx] = False
         self.resume_time[idx] = 0.0
+        self.run_launch_remaining[idx] = 0.0
 
     def snapshot(self) -> dict[str, Any]:
         # Always allocate normal (non-inference) tensors so subsequent reset()
@@ -589,6 +634,7 @@ class BipedalGaitClock:
                 "prev_double_support": self.prev_double_support.clone(),
                 "from_run": self.from_run.clone(),
                 "resume_time": self.resume_time.clone(),
+                "run_launch_remaining": self.run_launch_remaining.clone(),
                 "rng_state": self._generator.get_state().clone(),
             }
 
@@ -605,6 +651,10 @@ class BipedalGaitClock:
         self.prev_double_support.copy_(snap["prev_double_support"])
         self.from_run.copy_(snap["from_run"])
         self.resume_time.copy_(snap["resume_time"])
+        if "run_launch_remaining" in snap:
+            self.run_launch_remaining.copy_(snap["run_launch_remaining"])
+        else:
+            self.run_launch_remaining.zero_()
         if "rng_state" in snap:
             self._generator.set_state(snap["rng_state"])
 
@@ -657,7 +707,7 @@ class BipedalGaitClock:
         x = torch.clamp((yaw_mag - float(low)) / float(high - low), 0.0, 1.0)
         return x * x * (3.0 - 2.0 * x)
 
-    def target_weight(self, command: Any) -> Any:
+    def _base_target_weight(self, command: Any) -> Any:
         torch = self._torch
         cfg = self.cfg
         normalized = torch.linalg.vector_norm(command / self._reference.unsqueeze(0), dim=1)
@@ -665,6 +715,11 @@ class BipedalGaitClock:
         weight = x * x * (3.0 - 2.0 * x)
         weight = float(cfg.fast_weight) + (1.0 - float(cfg.fast_weight)) * weight
         weight = torch.where(self._command_moving(command), weight, torch.zeros_like(weight))
+        return weight
+
+    def target_weight(self, command: Any) -> Any:
+        cfg = self.cfg
+        weight = self._base_target_weight(command)
         if cfg.run_speed is not None:
             fade = (command[:, 0] <= float(cfg.run_speed)).to(dtype=weight.dtype)
             weight = weight * fade
@@ -719,7 +774,11 @@ class BipedalGaitClock:
         else:
             slewing_t = torch.as_tensor(slewing, dtype=torch.bool, device=self.device).reshape(self.num_envs)
 
-        raw_target = self.target_weight(cmd)
+        base_target = self._base_target_weight(cmd)
+        if cfg.run_speed is not None:
+            raw_target = base_target * (cmd[:, 0] <= float(cfg.run_speed)).to(dtype=base_target.dtype)
+        else:
+            raw_target = base_target
         target = raw_target
         target_speed = self.target_speed(cmd)
         target_turn = self.target_turn_blend(cmd)
@@ -747,13 +806,34 @@ class BipedalGaitClock:
 
         new_from_run = self.from_run
         new_resume_time = self.resume_time
+        new_run_launch_remaining = torch.zeros_like(self.run_launch_remaining)
         if cfg.run_speed is not None:
             run_thr = float(cfg.run_speed)
             rising = (intent_cmd[:, 0] > run_thr) | (cmd[:, 0] > run_thr)
-            new_from_run = new_from_run | rising
+            if cfg.run_launch_clock_s > 0.0:
+                launch_start = (~self.active) & (~self.from_run) & rising & moving
+                launch_cont_rem = torch.where(
+                    (self.run_launch_remaining > 1.0e-6) & rising & moving,
+                    self.run_launch_remaining - dt_t,
+                    torch.zeros_like(self.run_launch_remaining),
+                )
+                new_run_launch_remaining = torch.where(
+                    launch_start,
+                    torch.full_like(self.run_launch_remaining, float(cfg.run_launch_clock_s)),
+                    torch.where(
+                        launch_cont_rem > 1.0e-6,
+                        launch_cont_rem,
+                        torch.zeros_like(self.run_launch_remaining),
+                    ),
+                )
+                in_launch = new_run_launch_remaining > 1.0e-6
+            else:
+                in_launch = torch.zeros_like(self.from_run)
+            new_from_run = new_from_run | (rising & (~in_launch))
             settled_stand = (~moving) & (~slewing_t)
             new_from_run = new_from_run & (~settled_stand)
             blocked = new_from_run
+            target = torch.where(in_launch, base_target, target)
             target = torch.where(blocked, torch.zeros_like(target), target)
             starting = starting & (~blocked)
             feet_ok = feet_down_t if cfg.require_feet_down_on_run_resume else torch.ones_like(feet_down_t)
@@ -849,6 +929,7 @@ class BipedalGaitClock:
                 self.prev_double_support.copy_(double_support)
             self.from_run.copy_(new_from_run)
             self.resume_time.copy_(new_resume_time)
+            self.run_launch_remaining.copy_(new_run_launch_remaining)
         else:
             self.phase.copy_(torch.where(sel, new_phase, self.phase))
             self.weight.copy_(torch.where(sel, new_weight, self.weight))
@@ -862,6 +943,7 @@ class BipedalGaitClock:
                 self.prev_double_support.copy_(torch.where(sel, double_support, self.prev_double_support))
             self.from_run.copy_(torch.where(sel, new_from_run, self.from_run))
             self.resume_time.copy_(torch.where(sel, new_resume_time, self.resume_time))
+            self.run_launch_remaining.copy_(torch.where(sel, new_run_launch_remaining, self.run_launch_remaining))
 
     def observation(self) -> Any:
         torch = self._torch
