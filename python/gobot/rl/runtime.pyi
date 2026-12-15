@@ -252,6 +252,12 @@ class NativeLocomotionBatchBackend:
         mixed_ang_vel_z: Sequence[float],
         min_magnitude: float,
     ) -> None: ...
+    def set_command_stand_exit_run_sampling(
+        self,
+        *,
+        stand_exit_run_prob: float,
+        velocity_x_range: Sequence[float],
+    ) -> None: ...
     def reset_commands(self, env_ids: Sequence[int]) -> None: ...
     def set_commands(
         self,

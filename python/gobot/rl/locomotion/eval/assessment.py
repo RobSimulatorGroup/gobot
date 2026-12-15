@@ -35,6 +35,7 @@ def fixed_commands(cfg):
         'rel_run_envs',
         'rel_turn_in_place_envs',
         'stand_exit_turn_in_place_prob',
+        'stand_exit_run_prob',
         'rel_low_speed_straight_envs',
         'rel_low_speed_envs',
     ):

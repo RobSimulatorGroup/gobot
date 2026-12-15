@@ -42,6 +42,9 @@ def _make_g1_flat_env(
     rel_forward_envs: float = 0.2,
     rel_turn_in_place_envs: float = 0.0,
     stand_exit_turn_in_place_prob: float = 0.0,
+    stand_exit_run_prob: float = 0.0,
+    stand_exit_run_velocity_x: tuple[float, float] = (1.2, 2.2),
+    stand_exit_run_start_step: int = 0,
     turn_in_place_deadband: float = 0.2,
     rel_low_speed_straight_envs: float = 0.0,
     low_speed_straight_speed_range: tuple[float, float] = (0.08, 0.25),
@@ -57,6 +60,7 @@ def _make_g1_flat_env(
     low_speed_mixed_lin_vel_y: tuple[float, float] = (-0.20, 0.20),
     low_speed_mixed_ang_vel_z: tuple[float, float] = (-0.40, 0.40),
     low_speed_min_magnitude: float = 0.10,
+    lin_vel_x: tuple[float, float] = (-0.6, 1.0),
 ):
     if backend == "mujoco-warp" and not torch.cuda.is_available():
         pytest.skip("CUDA required for mujoco-warp command transition tests")
@@ -74,6 +78,9 @@ def _make_g1_flat_env(
     cfg.command.rel_run_envs = 0.0
     cfg.command.rel_turn_in_place_envs = rel_turn_in_place_envs
     cfg.command.stand_exit_turn_in_place_prob = stand_exit_turn_in_place_prob
+    cfg.command.stand_exit_run_prob = stand_exit_run_prob
+    cfg.command.stand_exit_run_velocity_x = stand_exit_run_velocity_x
+    cfg.command.stand_exit_run_start_step = stand_exit_run_start_step
     cfg.command.turn_in_place_deadband = turn_in_place_deadband
     cfg.command.rel_low_speed_straight_envs = rel_low_speed_straight_envs
     cfg.command.low_speed_straight_speed_range = low_speed_straight_speed_range
@@ -90,7 +97,7 @@ def _make_g1_flat_env(
     cfg.command.low_speed_mixed_ang_vel_z = low_speed_mixed_ang_vel_z
     cfg.command.low_speed_min_magnitude = low_speed_min_magnitude
     cfg.command.heading_command = rel_heading_envs > 0.0
-    cfg.command.ranges.lin_vel_x = (-0.6, 1.0)
+    cfg.command.ranges.lin_vel_x = lin_vel_x
     cfg.command.ranges.lin_vel_y = (-0.4, 0.4)
     cfg.command.ranges.ang_vel_z = (-0.8, 0.8)
     device = "cuda:0" if backend == "mujoco-warp" else "cpu"
@@ -155,6 +162,18 @@ def test_command_cfg_validation_rejects_invalid_turn_in_place_parameters():
         UniformVelocityCommandCfg(low_speed_straight_backward_prob=1.2)
     with pytest.raises(ValueError, match="low_speed_min_magnitude"):
         UniformVelocityCommandCfg(low_speed_min_magnitude=-0.05)
+    with pytest.raises(ValueError, match="stand_exit_run_prob"):
+        UniformVelocityCommandCfg(stand_exit_run_prob=-0.1)
+    with pytest.raises(ValueError, match="stand_exit_run_prob"):
+        UniformVelocityCommandCfg(stand_exit_run_prob=1.1)
+    with pytest.raises(ValueError, match="stand_exit_run_velocity_x"):
+        UniformVelocityCommandCfg(stand_exit_run_velocity_x=(0.0, 2.0))
+    with pytest.raises(ValueError, match="stand_exit_run_velocity_x"):
+        UniformVelocityCommandCfg(stand_exit_run_velocity_x=(2.2, 1.2))
+    with pytest.raises(ValueError, match="stand_exit_run_start_step"):
+        UniformVelocityCommandCfg(stand_exit_run_start_step=-1)
+    with pytest.raises(ValueError, match="stand_exit_run_start_step"):
+        UniformVelocityCommandCfg(stand_exit_run_start_step=True)
 
 
 def test_step2b_defaults_preserve_910f09b_signature_and_opt_in_diverges():
@@ -201,6 +220,9 @@ def test_step2b_defaults_preserve_910f09b_signature_and_opt_in_diverges():
     opt_mode_split_cfg = task_config(g1_exp)
     opt_mode_split_cfg.command.rel_low_speed_envs = 0.35
     opt_mode_split_cfg.command.low_speed_start_step = 240_000
+    opt_stand_exit_run_cfg = task_config(g1_exp)
+    opt_stand_exit_run_cfg.command.stand_exit_run_prob = 0.30
+    opt_stand_exit_run_cfg.command.stand_exit_run_start_step = 240_000
     agent = agent_config(g1_exp, experiment_name=base_cfg.name)
 
     base_sig = _training_signature_hash(
@@ -218,6 +240,9 @@ def test_step2b_defaults_preserve_910f09b_signature_and_opt_in_diverges():
     mode_split_sig = _training_signature_hash(
         _build_training_signature_data(g1_exp, opt_mode_split_cfg, agent, backend="mujoco-warp", use_amp=False)
     )
+    stand_exit_run_sig = _training_signature_hash(
+        _build_training_signature_data(g1_exp, opt_stand_exit_run_cfg, agent, backend="mujoco-warp", use_amp=False)
+    )
     assert stand_sig != base_sig
     assert general_sig != base_sig
     assert stand_sig != general_sig
@@ -225,6 +250,8 @@ def test_step2b_defaults_preserve_910f09b_signature_and_opt_in_diverges():
     assert low_speed_sig != stand_sig
     assert mode_split_sig != base_sig
     assert mode_split_sig != low_speed_sig
+    assert stand_exit_run_sig != base_sig
+    assert stand_exit_run_sig != mode_split_sig
 
 
 def test_default_cpu_command_rng_sequence_matches_legacy_draw_count():
@@ -921,5 +948,210 @@ def test_exact_low_speed_mode_and_stand_exit_detail_telemetry():
             + summary["Command/stand_exit_slow_bwd"]
             + summary["Command/stand_exit_slow_lat"]
         ) > 0
+        assert "Command/stand_exit_pure_run" in summary
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("backend", ["mujoco-cpu", "mujoco-warp"])
+def test_stand_exit_run_sampling_semantics_heading_off_low_speed_safe_and_start_step_gate(backend):
+    # 1) Hard check: stand_exit_run_prob=1.0 never fires on reset, never overrides
+    #    stand-exit pure turns, converts all remaining stand exits to pure forward
+    #    vx in [1.2, 2.2] with vy=wz=0 and heading disabled, and is NOT overwritten
+    #    by rel_low_speed_envs=1.0.
+    env = _make_g1_flat_env(
+        backend=backend,
+        num_envs=64,
+        seed=83,
+        resampling_time_range=(0.04, 0.04),
+        rel_standing_envs=0.5,
+        rel_heading_envs=1.0,
+        rel_forward_envs=0.0,
+        stand_exit_turn_in_place_prob=0.5,
+        stand_exit_run_prob=1.0,
+        stand_exit_run_velocity_x=(1.2, 2.2),
+        stand_exit_run_start_step=0,
+        rel_low_speed_envs=1.0,
+        low_speed_start_step=0,
+        lin_vel_x=(-2.0, 3.0),
+    )
+    try:
+        env.reset(seed=83)
+        reset_cmd = _to_numpy(env.locomotion_state()["command"]).copy()
+        reset_is_pure_run = (
+            (reset_cmd[:, 0] >= 1.2 - 1e-5)
+            & (reset_cmd[:, 0] <= 2.2 + 1e-5)
+            & (np.abs(reset_cmd[:, 1]) <= 1e-6)
+            & (np.abs(reset_cmd[:, 2]) <= 1e-6)
+        )
+        # On reset with rel_low_speed_envs=1.0, stand_exit_run must NOT fire.
+        assert int(reset_is_pure_run.sum()) == 0
+
+        prev_standing = np.linalg.norm(reset_cmd, axis=1) <= 1e-6
+        prev_cmd = reset_cmd
+        stand_exit_total = 0
+        stand_exit_turn = 0
+        stand_exit_run = 0
+        heading_checked = 0
+        actions = _zero_action(env, backend)
+        for step_idx in range(32):
+            state = env.step(actions)
+            done = _to_numpy(state.terminated | state.truncated).astype(bool)
+            cmd = _to_numpy(env.locomotion_state()["command"]).copy()
+            now_standing = np.linalg.norm(cmd, axis=1) <= 1e-6
+            if step_idx % 2 == 1:
+                # Resample step (every 0.04 s = 2 steps)
+                exits = prev_standing & (~now_standing) & (~done)
+                for idx in np.flatnonzero(exits):
+                    stand_exit_total += 1
+                    vx, vy, wz = float(cmd[idx, 0]), float(cmd[idx, 1]), float(cmd[idx, 2])
+                    if abs(vx) <= 1e-6 and abs(vy) <= 1e-6 and abs(wz) > 1e-6:
+                        stand_exit_turn += 1
+                    else:
+                        stand_exit_run += 1
+                        assert 1.2 - 1e-5 <= vx <= 2.2 + 1e-5, f"Unexpected stand_exit_run vx={vx}"
+                        assert abs(vy) <= 1e-6 and abs(wz) <= 1e-6
+            else:
+                if step_idx > 0:
+                    prev_pure_run = (
+                        (prev_cmd[:, 0] >= 1.2 - 1e-5)
+                        & (np.abs(prev_cmd[:, 1]) <= 1e-6)
+                        & (np.abs(prev_cmd[:, 2]) <= 1e-6)
+                        & (~done)
+                    )
+                    for idx in np.flatnonzero(prev_pure_run):
+                        heading_checked += 1
+                        assert abs(float(cmd[idx, 2])) <= 1e-6, (
+                            f"Heading leaked wz={cmd[idx, 2]} onto stand_exit_run env {idx}"
+                        )
+            prev_standing = now_standing
+            prev_cmd = cmd
+
+        assert stand_exit_total >= 40
+        assert stand_exit_turn >= 10
+        assert stand_exit_run >= 10
+        assert stand_exit_turn + stand_exit_run == stand_exit_total
+        assert heading_checked >= 10
+    finally:
+        env.close()
+
+    # 2) start_step gate + curriculum upper bound guard:
+    #    Before stand_exit_run_start_step, zero stand_exit_run fires and RNG matches
+    #    a prob=0 baseline; once common_step_counter >= start_step, it activates and
+    #    respects ranges.lin_vel_x upper clamp ([-1.5, 2.0] -> vx <= 2.0).
+    base_cmds = []
+    env_base = _make_g1_flat_env(
+        backend=backend,
+        num_envs=32,
+        seed=91,
+        resampling_time_range=(0.02, 0.02),
+        rel_standing_envs=0.5,
+        rel_forward_envs=0.0,
+        stand_exit_turn_in_place_prob=0.0,
+        stand_exit_run_prob=0.0,
+        rel_low_speed_envs=1.0,
+        lin_vel_x=(-1.5, 2.0),
+    )
+    try:
+        env_base.reset(seed=91)
+        actions_base = _zero_action(env_base, backend)
+        for _ in range(5):
+            env_base.step(actions_base)
+            base_cmds.append(_to_numpy(env_base.locomotion_state()["command"]).copy())
+    finally:
+        env_base.close()
+
+    env_gated = _make_g1_flat_env(
+        backend=backend,
+        num_envs=32,
+        seed=91,
+        resampling_time_range=(0.02, 0.02),
+        rel_standing_envs=0.5,
+        rel_forward_envs=0.0,
+        stand_exit_turn_in_place_prob=0.0,
+        stand_exit_run_prob=1.0,
+        stand_exit_run_velocity_x=(1.2, 2.2),
+        stand_exit_run_start_step=6,
+        rel_low_speed_envs=1.0,
+        lin_vel_x=(-1.5, 2.0),
+    )
+    try:
+        env_gated.reset(seed=91)
+        actions = _zero_action(env_gated, backend)
+        for expected_cmd in base_cmds:
+            env_gated.step(actions)
+            np.testing.assert_allclose(
+                _to_numpy(env_gated.locomotion_state()["command"]),
+                expected_cmd,
+                atol=1e-6,
+            )
+        # Step 6..15: stand_exit_run activates, clamped to [1.2, 2.0]
+        prev_standing = np.linalg.norm(_to_numpy(env_gated.locomotion_state()["command"]), axis=1) <= 1e-6
+        activated_hits = 0
+        for _ in range(10):
+            st = env_gated.step(actions)
+            done = _to_numpy(st.terminated | st.truncated).astype(bool)
+            cmd = _to_numpy(env_gated.locomotion_state()["command"]).copy()
+            now_standing = np.linalg.norm(cmd, axis=1) <= 1e-6
+            exits = prev_standing & (~now_standing) & (~done)
+            for idx in np.flatnonzero(exits):
+                activated_hits += 1
+                assert 1.2 - 1e-5 <= float(cmd[idx, 0]) <= 2.0 + 1e-5
+                assert abs(float(cmd[idx, 1])) <= 1e-6
+                assert abs(float(cmd[idx, 2])) <= 1e-6
+            prev_standing = now_standing
+        assert activated_hits >= 20
+    finally:
+        env_gated.close()
+
+
+def test_stand_exit_pure_run_telemetry_and_legacy_6elem_compat():
+    from gobot.rl.locomotion.ops.training_log import TrainingStatistics
+    from gobot.rl.training.distributed import DistributedTraining
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for Warp stand_exit_pure_run telemetry test")
+    cfg = task_config(Experiment(robot="g1", stage="flat"))
+    cfg.command_curriculum = ()
+    cfg.command.ranges.lin_vel_x = (-2.0, 3.0)
+    cfg.command.resampling_time_range = (0.02, 0.02)
+    cfg.command.rel_standing_envs = 0.5
+    cfg.command.rel_forward_envs = 0.0
+    cfg.command.stand_exit_turn_in_place_prob = 0.5
+    cfg.command.stand_exit_run_prob = 1.0
+    cfg.command.stand_exit_run_velocity_x = (1.2, 2.2)
+    cfg.command.stand_exit_run_start_step = 0
+    cfg.command.rel_low_speed_envs = 1.0
+    cfg.domain_randomization.enabled = False
+    cfg.push_enabled = False
+    env = make_velocity_env(
+        cfg,
+        backend="mujoco-warp",
+        num_envs=64,
+        device="cuda:0",
+        seed=37,
+        collect_step_extras=False,
+        collect_training_stats=True,
+    )
+    try:
+        log = TrainingStatistics(64, env.num_actions, env._reward_term_names, cfg, "cuda:0")
+        actions = torch.zeros(64, env.num_actions, device="cuda:0")
+        for _ in range(12):
+            state = env.step(actions)
+            done = state.terminated | state.truncated
+            log.record(actions, state.reward, done, state.info["training_stats"])
+        summary = log.summarize(DistributedTraining("cuda:0"), env)["log"]
+        assert summary["Command/stand_exit_eligible"] > 0
+        assert summary["Command/stand_exit_pure_run"] > 0
+        assert summary["Command/stand_exit_run"] == summary["Command/stand_exit_pure_run"]
+
+        # Legacy 6-element stand_exit_detail_events remains accepted cleanly
+        log.begin_update()
+        st = dict(state.info["training_stats"])
+        st["stand_exit_detail_events"] = torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.float32, device="cuda:0")
+        log.record(actions, state.reward, done, st)
+        legacy_summary = log.summarize(DistributedTraining("cuda:0"), env)["log"]
+        assert legacy_summary["Command/stand_exit_run"] == 6
+        assert legacy_summary["Command/stand_exit_pure_run"] == 0
     finally:
         env.close()

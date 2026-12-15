@@ -33,6 +33,8 @@ struct LocomotionCommandConfig {
     RealType run_environment_ratio{0.0};
     RealType turn_in_place_environment_ratio{0.0};
     RealType stand_exit_turn_in_place_probability{0.0};
+    RealType stand_exit_run_probability{0.0};
+    std::array<RealType, 2> stand_exit_run_velocity_x{1.2, 2.2};
     RealType turn_in_place_deadband{0.2};
     RealType low_speed_straight_environment_ratio{0.0};
     std::array<RealType, 2> low_speed_straight_speed_range{0.08, 0.25};
@@ -97,6 +99,9 @@ public:
                              const std::array<RealType, 2>& mixed_linear_velocity_y,
                              const std::array<RealType, 2>& mixed_angular_velocity_z,
                              RealType min_magnitude);
+
+    void SetStandExitRunSampling(RealType stand_exit_run_probability,
+                                 const std::array<RealType, 2>& velocity_x_range);
 
     void Reset(std::span<const std::size_t> environment_indices);
 
@@ -193,6 +198,8 @@ private:
     void Resample(std::size_t environment_index, bool is_reset = false);
 
     void SampleTurnInPlace(std::size_t environment_index);
+
+    void SampleStandExitRun(std::size_t environment_index);
 
     void SampleLowSpeedStraight(std::size_t environment_index);
 

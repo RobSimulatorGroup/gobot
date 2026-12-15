@@ -55,6 +55,15 @@ def _canonical_task_identity(cfg):
             command.pop('rel_turn_in_place_envs', None)
         if command.get('stand_exit_turn_in_place_prob') == 0.0:
             command.pop('stand_exit_turn_in_place_prob', None)
+        if command.get('stand_exit_run_prob') == 0.0:
+            command.pop('stand_exit_run_prob', None)
+        if (
+            isinstance(command.get('stand_exit_run_velocity_x'), (tuple, list))
+            and tuple(command['stand_exit_run_velocity_x']) == (1.2, 2.2)
+        ):
+            command.pop('stand_exit_run_velocity_x', None)
+        if command.get('stand_exit_run_start_step') == 0:
+            command.pop('stand_exit_run_start_step', None)
         if command.get('turn_in_place_deadband') == 0.2:
             command.pop('turn_in_place_deadband', None)
         if command.get('rel_low_speed_straight_envs') == 0.0:
