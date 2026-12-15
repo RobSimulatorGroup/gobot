@@ -13,7 +13,15 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from .assessment import array, evaluation_scene, fixed_commands, heading_angle, rollout
+from .assessment import (
+    array,
+    describe_scene_terrain_resource,
+    evaluation_scene,
+    fixed_commands,
+    heading_angle,
+    resolve_evaluation_scene_path,
+    rollout,
+)
 
 
 @dataclass(frozen=True)
@@ -290,7 +298,14 @@ class _ActiveLandingCounter:
         self.first_lift_time_s = np.full(self.num_envs, np.nan, dtype=np.float64)
         self.first_sustained_swing_time_s = np.full(self.num_envs, np.nan, dtype=np.float64)
         self.first_sustained_swing_foot = np.full(self.num_envs, -1, dtype=np.int64)
+        self.first_sustained_swing_duration_s = np.full(self.num_envs, np.nan, dtype=np.float64)
+        self.first_sustained_swing_peak_clearance_m = np.full(self.num_envs, np.nan, dtype=np.float64)
         self._swing_start_time_s: np.ndarray | None = None
+        self._swing_peak_height_m: np.ndarray | None = None
+        self._per_foot_first_sustained_time_s: np.ndarray | None = None
+        self._per_foot_first_sustained_duration_s: np.ndarray | None = None
+        self._per_foot_first_sustained_peak_clearance_m: np.ndarray | None = None
+        self._per_foot_first_sustained_open: np.ndarray | None = None
         self._effective_landing_feet: list[list[int]] | None = None
 
     def _ensure_feet(self, num_feet: int) -> None:
@@ -301,6 +316,11 @@ class _ActiveLandingCounter:
         self.per_foot_effective_landings = np.zeros((self.num_envs, self._num_feet), dtype=np.int64)
         self._swing_steps = np.zeros((self.num_envs, self._num_feet), dtype=np.int64)
         self._swing_start_time_s = np.full((self.num_envs, self._num_feet), np.nan, dtype=np.float64)
+        self._swing_peak_height_m = np.full((self.num_envs, self._num_feet), np.nan, dtype=np.float64)
+        self._per_foot_first_sustained_time_s = np.full((self.num_envs, self._num_feet), np.nan, dtype=np.float64)
+        self._per_foot_first_sustained_duration_s = np.full((self.num_envs, self._num_feet), np.nan, dtype=np.float64)
+        self._per_foot_first_sustained_peak_clearance_m = np.full((self.num_envs, self._num_feet), np.nan, dtype=np.float64)
+        self._per_foot_first_sustained_open = np.zeros((self.num_envs, self._num_feet), dtype=bool)
         self._completed_swings = [
             [[] for _ in range(self._num_feet)] for _ in range(self.num_envs)
         ]
@@ -350,7 +370,22 @@ class _ActiveLandingCounter:
                         self._effective_landing_feet[env_i].append(int(foot_i))
 
         # Advance continuous swing step counters for active environments; reset on contact.
+        assert self._swing_peak_height_m is not None
+        assert self._per_foot_first_sustained_time_s is not None
+        assert self._per_foot_first_sustained_duration_s is not None
+        assert self._per_foot_first_sustained_peak_clearance_m is not None
+        assert self._per_foot_first_sustained_open is not None
+
+        foot_height_raw = physical.get("foot_height")
+        foot_height: np.ndarray | None = None
+        if foot_height_raw is not None:
+            fh = np.asarray(foot_height_raw, dtype=np.float64)
+            if fh.shape == contact.shape:
+                foot_height = fh
+
         in_air = (~contact) & active[:, None]
+        # Close any open first-sustained-swing interval upon touchdown or episode end.
+        self._per_foot_first_sustained_open &= in_air
         if count_now:
             cur_rel_t = (self.active_steps - 1).astype(np.float64) * self.step_dt
             new_air = in_air & (self._swing_steps == 0)
@@ -362,8 +397,49 @@ class _ActiveLandingCounter:
         else:
             self._swing_start_time_s = np.where(contact, np.nan, self._swing_start_time_s)
         self._swing_steps = np.where(contact, 0, self._swing_steps + in_air.astype(np.int64))
+        if foot_height is not None:
+            updated_peak = np.where(
+                np.isnan(self._swing_peak_height_m),
+                foot_height,
+                np.maximum(self._swing_peak_height_m, foot_height),
+            )
+            self._swing_peak_height_m = np.where(
+                contact,
+                np.nan,
+                np.where(in_air, updated_peak, self._swing_peak_height_m),
+            )
+        else:
+            self._swing_peak_height_m = np.where(contact, np.nan, self._swing_peak_height_m)
+
         if count_now:
             sustained = (self._swing_steps * self.step_dt >= self.min_effective_swing_s - 1e-9) & active[:, None]
+            # Per-foot first sustained low-force interval onset & ongoing duration/peak-clearance tracking.
+            new_pf = sustained & np.isnan(self._per_foot_first_sustained_time_s)
+            if new_pf.any():
+                e_ids, f_ids = np.nonzero(new_pf)
+                for env_i, foot_i in zip(e_ids.tolist(), f_ids.tolist()):
+                    onset = self._swing_start_time_s[env_i, foot_i]
+                    if np.isfinite(onset):
+                        self._per_foot_first_sustained_time_s[env_i, foot_i] = float(onset)
+                    else:
+                        self._per_foot_first_sustained_time_s[env_i, foot_i] = max(
+                            0.0,
+                            float((self.active_steps[env_i] - self._swing_steps[env_i, foot_i]) * self.step_dt),
+                        )
+                    self._per_foot_first_sustained_open[env_i, foot_i] = True
+            open_pf = self._per_foot_first_sustained_open
+            if open_pf.any():
+                self._per_foot_first_sustained_duration_s = np.where(
+                    open_pf,
+                    self._swing_steps.astype(np.float64) * self.step_dt,
+                    self._per_foot_first_sustained_duration_s,
+                )
+                self._per_foot_first_sustained_peak_clearance_m = np.where(
+                    open_pf,
+                    self._swing_peak_height_m,
+                    self._per_foot_first_sustained_peak_clearance_m,
+                )
+
             need_first = np.isnan(self.first_sustained_swing_time_s) & sustained.any(axis=1)
             if need_first.any():
                 for env_i in np.nonzero(need_first)[0].tolist():
@@ -377,6 +453,14 @@ class _ActiveLandingCounter:
                             float((self.active_steps[env_i] - self._swing_steps[env_i, foot_i]) * self.step_dt),
                         )
                     self.first_sustained_swing_foot[env_i] = foot_i
+            # Keep the episode-level first-sustained-swing duration and peak clearance synchronized
+            # with that foot's first sustained interval until touchdown.
+            has_first = self.first_sustained_swing_foot >= 0
+            if has_first.any():
+                env_idx = np.nonzero(has_first)[0]
+                foot_idx = self.first_sustained_swing_foot[env_idx]
+                self.first_sustained_swing_duration_s[env_idx] = self._per_foot_first_sustained_duration_s[env_idx, foot_idx]
+                self.first_sustained_swing_peak_clearance_m[env_idx] = self._per_foot_first_sustained_peak_clearance_m[env_idx, foot_idx]
         self._prev_contact = contact
         return effective_out
 
@@ -402,6 +486,11 @@ class _ActiveLandingCounter:
                 "first_lift_time_s": None,
                 "first_sustained_swing_time_s": None,
                 "first_sustained_swing_foot": None,
+                "first_sustained_swing_duration_s": None,
+                "first_sustained_swing_peak_clearance_m": None,
+                "per_foot_first_sustained_swing_time_s": [],
+                "per_foot_first_sustained_swing_duration_s": [],
+                "per_foot_first_sustained_swing_peak_clearance_m": [],
                 "landing_alternation_rate": None,
                 "effective_landing_sequence_head": [],
             }
@@ -456,6 +545,28 @@ class _ActiveLandingCounter:
                 else None
             ),
             "first_sustained_swing_foot": first_sw_foot,
+            "first_sustained_swing_duration_s": (
+                float(self.first_sustained_swing_duration_s[idx])
+                if np.isfinite(self.first_sustained_swing_duration_s[idx])
+                else None
+            ),
+            "first_sustained_swing_peak_clearance_m": (
+                float(self.first_sustained_swing_peak_clearance_m[idx])
+                if np.isfinite(self.first_sustained_swing_peak_clearance_m[idx])
+                else None
+            ),
+            "per_foot_first_sustained_swing_time_s": [
+                (float(v) if np.isfinite(v) else None)
+                for v in self._per_foot_first_sustained_time_s[idx].tolist()
+            ],
+            "per_foot_first_sustained_swing_duration_s": [
+                (float(v) if np.isfinite(v) else None)
+                for v in self._per_foot_first_sustained_duration_s[idx].tolist()
+            ],
+            "per_foot_first_sustained_swing_peak_clearance_m": [
+                (float(v) if np.isfinite(v) else None)
+                for v in self._per_foot_first_sustained_peak_clearance_m[idx].tolist()
+            ],
             "landing_alternation_rate": alt_rate,
             "effective_landing_sequence_head": seq_head,
         }
@@ -476,6 +587,10 @@ class _ActiveLandingCounter:
             "double_support_ratio": _finite_stats([e["double_support_ratio"] for e in eps]),
             "first_lift_time_s": _finite_stats([e["first_lift_time_s"] for e in eps]),
             "first_sustained_swing_time_s": _finite_stats([e["first_sustained_swing_time_s"] for e in eps]),
+            "first_sustained_swing_duration_s": _finite_stats([e["first_sustained_swing_duration_s"] for e in eps]),
+            "first_sustained_swing_peak_clearance_m": _finite_stats(
+                [e["first_sustained_swing_peak_clearance_m"] for e in eps]
+            ),
             "first_sustained_swing_left_count": sum(1 for e in eps if e["first_sustained_swing_foot"] == "left"),
             "first_sustained_swing_right_count": sum(1 for e in eps if e["first_sustained_swing_foot"] == "right"),
             "landing_alternation_rate": _finite_stats([e["landing_alternation_rate"] for e in eps]),
@@ -2129,6 +2244,7 @@ def _build_env_cfg_for_manifest(
     terrain: str,
     experiment_info: dict[str, Any] | None = None,
     start_foot: str | None = None,
+    scene_path: str | None = None,
 ):
     from ..manifest import apply_manifest_runtime_overrides
     from ..presets import Experiment, task_config
@@ -2155,16 +2271,9 @@ def _build_env_cfg_for_manifest(
     cfg.episode_length_s = 1e9
     cfg.terrain_out_of_bounds = False
     cfg.spawn_jitter = 0.0
-    if terrain == "flat":
-        cfg.scene_path = task_config(Experiment(robot=exp.robot, stage="flat"), play=True).scene_path
-    elif (
-        not exp.stage.startswith("flat")
-        and getattr(manifest, "scene_path", None)
-        and (Path(cfg.project_path) / str(manifest.scene_path).removeprefix("res://")).is_file()
-    ):
-        cfg.scene_path = str(manifest.scene_path)
-    else:
-        cfg.scene_path = task_config(Experiment(robot=exp.robot, stage="rough"), play=True).scene_path
+    cfg.scene_path = resolve_evaluation_scene_path(
+        cfg, manifest, exp=exp, terrain=terrain, scene_path=scene_path
+    )
     return exp, cfg
 
 
@@ -2263,6 +2372,7 @@ def evaluate_diagnostics(
     backend: str = "mujoco-warp",
     device: str = "cuda:0",
     terrain: str = "flat",
+    scene_path: str | None = None,
     robot: str | None = None,
     allow_model_change: bool = False,
     start_foot: str | None = None,
@@ -2304,7 +2414,9 @@ def evaluate_diagnostics(
         terrain=terrain,
         experiment_info=experiment_info,
         start_foot=start_foot,
+        scene_path=scene_path,
     )
+    source_scene_meta = describe_scene_terrain_resource(cfg.project_path, cfg.scene_path)
     checkpoint_natural_steps: int | None = None
     eval_step_counter: int | None = (
         int(training_step_counter) if training_step_counter is not None else None
@@ -2346,6 +2458,7 @@ def evaluate_diagnostics(
             seconds=max(seconds, 12.0),
             slope=0.0,
         )
+        eval_scene_meta = describe_scene_terrain_resource(cfg.project_path, cfg.scene_path)
         env = make_velocity_env(
             cfg,
             num_envs=num_envs,
@@ -2388,6 +2501,11 @@ def evaluate_diagnostics(
                 "robot": exp.robot,
                 "task_name": str(cfg.name),
                 "terrain": terrain,
+                "source_scene_path": source_scene_meta["scene_path"],
+                "source_scene_sha256": source_scene_meta["scene_sha256"],
+                "terrain_resource_path": source_scene_meta["terrain_resource_path"],
+                "terrain_resource_sha256": source_scene_meta["terrain_resource_sha256"],
+                "evaluation_terrain_resource_sha256": eval_scene_meta["terrain_resource_sha256"],
                 "backend": backend,
                 "device": device,
                 "seed": int(seed),
@@ -2419,6 +2537,11 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True, help="Output JSON report path")
     parser.add_argument("--robot", choices=("g1", "go1"), default=None)
     parser.add_argument("--terrain", choices=("flat", "rough"), default="flat")
+    parser.add_argument(
+        "--scene-path",
+        default=None,
+        help="Explicit authored scene path (e.g. res://g1_scene.jscn); required for cross-stage flat->rough evaluation.",
+    )
     parser.add_argument("--backend", choices=("mujoco-warp", "mujoco-cpu"), default="mujoco-warp")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--num-envs", type=int, default=16)
@@ -2449,6 +2572,7 @@ def main() -> None:
         backend=args.backend,
         device=args.device,
         terrain=args.terrain,
+        scene_path=args.scene_path,
         robot=args.robot,
         allow_model_change=args.allow_model_change,
         start_foot=args.start_foot,

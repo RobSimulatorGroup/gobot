@@ -242,7 +242,11 @@ def validate_obs_expansion_source(
             "obs-expansion warm-start requires a robot-bound scene digest "
             f"(robot_physics_v1 or robot_snapshot_v1), got {kind!r}"
         )
-    if source_manifest.scene_digest and str(digest) != str(source_manifest.scene_digest):
+    if not str(source_manifest.scene_digest or "").strip():
+        raise ValueError(
+            "obs-expansion source manifest requires a non-empty robot physics scene_digest"
+        )
+    if str(digest) != str(source_manifest.scene_digest):
         raise ValueError(
             f"obs-expansion robot physics digest mismatch: source={source_manifest.scene_digest}, "
             f"target={digest}"

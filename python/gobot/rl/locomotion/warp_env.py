@@ -1353,6 +1353,7 @@ class WarpVelocityEnv:
                 "foot_velocity": self._foot_velocity_world(),
                 "angular_momentum": self._arrays["sensordata"][:, self._sensor_slices[2]],
                 "foot_position": self._arrays["site_xpos"].index_select(1, self._site_ids),
+                "foot_height": self._foot_height,
                 "foot_force": self._feet_contact["force"],
                 "command_mode": self._command_mode,
                 "joint_effort": self._arrays["qfrc_actuator"].index_select(1, self._joint_dof_ids),
