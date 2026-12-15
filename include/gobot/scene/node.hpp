@@ -298,6 +298,10 @@ public:
     Ref<PackedScene> GetSceneInstance() const;
     [[nodiscard]] bool IsInheritedFromSceneInstance() const;
     static std::string NormalizeSerializedNodeName(const std::string& raw_name);
+    static std::string ResolveFastUniqueChildName(
+            const std::string& candidate_name,
+            const std::unordered_set<std::string>& existing_names,
+            std::size_t child_count);
 
     static Node* FindOutermostSceneInstance(Node* node, const Node* scene_root = nullptr);
     static const Node* FindOutermostSceneInstance(const Node* node, const Node* scene_root = nullptr);

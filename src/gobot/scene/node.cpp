@@ -478,9 +478,14 @@ void Node::ValidateChildName(Node* child, bool force_human_readable) {
         }
 
         if (!unique) {
-            // Temporarily set as default
-            std::string name = "@" + child->GetName() + "@" + std::to_string(children_.size());
-            child->name_ = name;
+            std::unordered_set<std::string> existing_names;
+            existing_names.reserve(children_.size());
+            for (const auto& ith_child : children_) {
+                if (ith_child != child) {
+                    existing_names.insert(ith_child->name_);
+                }
+            }
+            child->name_ = ResolveFastUniqueChildName(child->GetName(), existing_names, children_.size());
         }
     }
 }
@@ -1202,6 +1207,21 @@ std::string Node::NormalizeSerializedNodeName(const std::string& raw_name) {
         sanitized = ReplaceAll(sanitized, invalid, "");
     }
     return sanitized;
+}
+
+std::string Node::ResolveFastUniqueChildName(
+        const std::string& candidate_name,
+        const std::unordered_set<std::string>& existing_names,
+        std::size_t child_count) {
+    if (!candidate_name.empty() && !existing_names.contains(candidate_name)) {
+        return candidate_name;
+    }
+    for (std::size_t suffix = child_count; ; ++suffix) {
+        std::string attempt = "@" + candidate_name + "@" + std::to_string(suffix);
+        if (!existing_names.contains(attempt)) {
+            return attempt;
+        }
+    }
 }
 
 const Node* Node::FindOutermostSceneInstance(const Node* node, const Node* scene_root) {

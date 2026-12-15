@@ -275,6 +275,7 @@ bool ResourceFormatLoaderSceneInstance::ReadDocument(Transaction& transaction) {
     }
 
     is_scene_ = (migration.kind == SceneDocumentKind::Scene);
+    source_version_ = migration.source_version;
 
     if (json.contains("__TYPE__") && json["__TYPE__"].is_string()) {
         res_type_ = json["__TYPE__"].get<std::string>();
@@ -679,6 +680,9 @@ bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json,
                           node_data.name,
                           local_path_);
                 return false;
+            }
+            if (source_version_ > 0 && source_version_ < 5) {
+                node_data.allow_legacy_name_disambiguation = true;
             }
         }
 
@@ -1246,6 +1250,13 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
     }
 
     if (packed_scene_.IsValid()) {
+        std::string cycle_chain;
+        if (PackedScene::HasSceneDependencyCycleForSaveTarget(global_path, packed_scene_, &cycle_chain)) {
+            LOG_ERROR("Cannot save scene '{}': cyclic scene instance dependency detected ({}).",
+                      local_path_,
+                      cycle_chain);
+            return false;
+        }
         // Add instances to external resources if saving a packed scene.
         for (std::size_t i = 0; i < packed_scene_->GetState()->GetNodeCount(); i++) {
             Ref<PackedScene> instance = packed_scene_->GetState()->GetNodeInstance(i);

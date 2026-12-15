@@ -884,6 +884,11 @@ void Joint3D::RestorePropertyUndoState(
     ApplyJointMotion();
 }
 
+void Joint3D::OnBeforeBulkPropertyRestore() {
+    has_authored_motion_reference_ = true;
+    Node3D::OnBeforeBulkPropertyRestore();
+}
+
 void Joint3D::OnSceneInstantiated() {
     has_authored_motion_reference_ = true;
     Node3D::OnSceneInstantiated();
