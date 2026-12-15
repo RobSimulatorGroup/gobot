@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "gobot/core/io/resource.hpp"
@@ -163,6 +164,8 @@ public:
 
 private:
     struct InheritedPropertyCache;
+
+    Node* InstantiateInternal(std::unordered_set<const PackedScene*>& visiting) const;
 
     const InheritedPropertyCache& EnsureInheritedPropertyCache() const;
 

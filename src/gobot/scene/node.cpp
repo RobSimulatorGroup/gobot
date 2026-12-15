@@ -1122,6 +1122,7 @@ void Node::MarkDescendantsInheritedFromSceneInstance(Node* root) {
             continue;
         }
         child->scene_instance_inherited_ = true;
+        child->scene_instance_unresolved_attachments_.reset();
         MarkDescendantsInheritedFromSceneInstance(child);
     }
 }

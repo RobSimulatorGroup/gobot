@@ -2266,479 +2266,729 @@ bool PackedScene::Pack(Node* root, PackMode mode) {
 }
 
 Node* PackedScene::Instantiate() const {
+    std::unordered_set<const PackedScene*> visiting;
+    return InstantiateInternal(visiting);
+}
+
+Node* PackedScene::InstantiateInternal(std::unordered_set<const PackedScene*>& visiting) const {
     if (!state_.IsValid() || state_->GetNodeCount() == 0) {
         LOG_ERROR("PackedScene instantiate failed: empty or invalid SceneState.");
         return nullptr;
     }
 
-    std::vector<Node*> nodes;
-    nodes.reserve(state_->GetNodeCount());
-    std::vector<DeferredPropertyRestore> deferred_properties;
-
-    auto cleanup = [&nodes]() {
-        std::vector<Node*> roots;
-        roots.reserve(nodes.size());
-        for (Node* node : nodes) {
-            if (node != nullptr && node->GetParent() == nullptr) {
-                roots.push_back(node);
+    if (!visiting.insert(this).second) {
+        LOG_ERROR("PackedScene instantiate failed: cyclic PackedScene dependency detected.");
+        return nullptr;
+    }
+    struct VisitingGuard {
+        std::unordered_set<const PackedScene*>* set = nullptr;
+        const PackedScene* key = nullptr;
+        ~VisitingGuard() {
+            if (set != nullptr) {
+                set->erase(key);
             }
         }
-        for (Node* root : roots) {
-            Object::Delete(root);
-        }
-    };
+    } visiting_guard{&visiting, this};
 
+    const std::size_t node_count = state_->GetNodeCount();
+
+    // Phase 1: Validate SceneState topology and partition ordinary vs instance-local mount edges
+    // BEFORE allocating any Node objects.
     int root_index = -1;
-    for (std::size_t i = 0; i < state_->GetNodeCount(); ++i) {
+    std::vector<std::vector<std::size_t>> ordinary_children(node_count);
+    std::vector<std::vector<std::size_t>> local_mount_children(node_count);
+    std::vector<NodePath> normalized_mount_subpaths(node_count);
+
+    for (std::size_t i = 0; i < node_count; ++i) {
         const SceneState::NodeData* node_data = state_->GetNodeData(i);
         if (node_data == nullptr) {
             LOG_ERROR("PackedScene instantiate failed: missing node data at index {}.", i);
-            cleanup();
             return nullptr;
         }
-
-        Node* node = nullptr;
-        if (node_data->instance.IsValid()) {
-            node = node_data->instance->Instantiate();
-            if (node == nullptr) {
-                LOG_ERROR("PackedScene instantiate failed: cannot instantiate node '{}' from scene instance at index {}.",
-                          node_data->name, i);
-                cleanup();
-                return nullptr;
-            }
-            node->BindInstantiatedSceneInstance(node_data->instance);
-        } else {
-            Type node_type = Type::get_by_name(node_data->type);
-            if (!node_type.is_valid()) {
-                LOG_ERROR("PackedScene instantiate failed: unknown node type '{}' at index {}.",
-                          node_data->type, i);
-                cleanup();
-                return nullptr;
-            }
-
-            Variant new_obj = node_type.create();
-            bool success = false;
-            node = new_obj.convert<Node*>(&success);
-            if (!success || node == nullptr) {
-                LOG_ERROR("PackedScene instantiate failed: cannot create node '{}' of type '{}' at index {}.",
-                          node_data->name, node_data->type, i);
-                cleanup();
-                return nullptr;
-            }
-        }
-
-        if (!node_data->name.empty()) {
-            node->SetName(node_data->name);
-        }
-
-        if (!node_data->instance.IsValid()) {
-            std::string failed_property_name;
-            if (!ApplyNodeProperties(
-                    node,
-                    node_data->properties,
-                    &deferred_properties,
-                    &failed_property_name,
-                    false)) {
-                LOG_ERROR("Failed to restore property '{}' on node '{}' of type '{}'.",
-                          failed_property_name,
-                          node_data->name,
-                          node_data->type);
-                LOG_ERROR("PackedScene instantiate aborted at node index {} while restoring property '{}'.",
-                          i,
-                          failed_property_name);
-                cleanup();
-                Object::Delete(node);
-                return nullptr;
-            }
-        }
-
-        if (!node_data->instance.IsValid() && !node_data->overrides.empty()) {
-            LOG_WARN("Ignoring {} property override(s) on non-instance node '{}'.",
-                     node_data->overrides.size(),
-                     node_data->name);
-        }
-
         if (node_data->parent == -1) {
             if (root_index != -1) {
                 LOG_ERROR("PackedScene instantiate failed: multiple root nodes, existing root index {}, duplicate index {}.",
                           root_index, i);
-                cleanup();
-                Object::Delete(node);
+                return nullptr;
+            }
+            if (!node_data->parent_subpath.IsEmpty()) {
+                LOG_ERROR("PackedScene instantiate failed: root node '{}' must not specify parent_subpath.",
+                          node_data->name);
                 return nullptr;
             }
             root_index = static_cast<int>(i);
+            continue;
         }
-
-        nodes.push_back(node);
+        if (node_data->parent < 0 || static_cast<std::size_t>(node_data->parent) >= node_count) {
+            LOG_ERROR("PackedScene instantiate failed: node index {} has invalid parent index {}.",
+                      i, node_data->parent);
+            return nullptr;
+        }
+        const std::size_t parent_idx = static_cast<std::size_t>(node_data->parent);
+        const SceneState::NodeData* parent_data = state_->GetNodeData(parent_idx);
+        if (parent_data == nullptr) {
+            LOG_ERROR("PackedScene instantiate failed: missing parent node data at index {}.", parent_idx);
+            return nullptr;
+        }
+        if (parent_data->instance.IsValid()) {
+            NodePath normalized_subpath;
+            if (node_data->parent_subpath.IsEmpty() ||
+                !NormalizeLocalAttachmentParentSubpath(node_data->parent_subpath, &normalized_subpath)) {
+                LOG_ERROR("PackedScene instantiate failed: local child '{}' under scene instance '{}' has missing or invalid parent_subpath '{}'.",
+                          node_data->name,
+                          parent_data->name,
+                          node_data->parent_subpath);
+                return nullptr;
+            }
+            normalized_mount_subpaths[i] = std::move(normalized_subpath);
+            local_mount_children[parent_idx].push_back(i);
+        } else {
+            if (!node_data->parent_subpath.IsEmpty()) {
+                LOG_ERROR("PackedScene instantiate failed: node '{}' specifies parent_subpath '{}' under non-instance parent '{}'.",
+                          node_data->name,
+                          node_data->parent_subpath,
+                          parent_data->name);
+                return nullptr;
+            }
+            ordinary_children[parent_idx].push_back(i);
+        }
     }
 
     if (root_index == -1) {
         LOG_ERROR("PackedScene instantiate failed: no root node.");
-        cleanup();
         return nullptr;
     }
 
-    for (std::size_t i = 0; i < state_->GetNodeCount(); ++i) {
-        const SceneState::NodeData* node_data = state_->GetNodeData(i);
-        if (node_data->parent == -1) {
-            continue;
+    // Verify single-tree acyclicity across all edges before instantiating anything.
+    {
+        std::vector<bool> reachable(node_count, false);
+        std::queue<std::size_t> q;
+        reachable[static_cast<std::size_t>(root_index)] = true;
+        q.push(static_cast<std::size_t>(root_index));
+        std::size_t visited_count = 0;
+        while (!q.empty()) {
+            const std::size_t cur = q.front();
+            q.pop();
+            ++visited_count;
+            for (std::size_t child_idx : ordinary_children[cur]) {
+                if (reachable[child_idx]) {
+                    LOG_ERROR("PackedScene instantiate failed: cycle detected in SceneState.");
+                    return nullptr;
+                }
+                reachable[child_idx] = true;
+                q.push(child_idx);
+            }
+            for (std::size_t child_idx : local_mount_children[cur]) {
+                if (reachable[child_idx]) {
+                    LOG_ERROR("PackedScene instantiate failed: cycle detected in SceneState.");
+                    return nullptr;
+                }
+                reachable[child_idx] = true;
+                q.push(child_idx);
+            }
         }
-
-        if (node_data->parent < 0 || static_cast<std::size_t>(node_data->parent) >= nodes.size()) {
-            LOG_ERROR("PackedScene instantiate failed: node index {} has invalid parent index {}.",
-                      i, node_data->parent);
-            cleanup();
+        if (visited_count != node_count) {
+            LOG_ERROR("PackedScene instantiate failed: disconnected cycle or unreachable nodes in SceneState.");
             return nullptr;
         }
-
-        nodes[static_cast<std::size_t>(node_data->parent)]->AddChild(nodes[i]);
     }
 
-    struct ApplicableOverrideEntry {
-        Node* instance_node = nullptr;
-        Node* target_node = nullptr;
-        NodePath target_path;
-        SceneState::PropertyData property;
-        std::optional<Json> raw_json;
-        PropertyInfo info;
-        bool is_override = true;
-    };
-    std::vector<Node*> bulk_restore_instances;
-    std::vector<ApplicableOverrideEntry> non_deferred_override_entries;
-
-    for (std::size_t i = 0; i < state_->GetNodeCount(); ++i) {
-        const SceneState::NodeData* node_data = state_->GetNodeData(i);
-        if (node_data == nullptr || !node_data->instance.IsValid() || node_data->overrides.empty()) {
-            continue;
+    // Phase 2: Recursive parse-before-instantiate per ordinary component.
+    // Host instances are built first, mount targets and sibling names are validated BEFORE
+    // instantiating local subtrees, failed mounts are sliced from SceneState without ever
+    // creating nodes or firing OnSceneInstantiated(), and BulkPropertyRestore Before/After
+    // notifications are invoked strictly 1:1 on the frozen host inherited node list.
+    auto instantiate_subtree = [&](std::size_t subtree_root_idx, auto&& self_ref) -> Node* {
+        // Collect this component (all nodes reachable via ordinary edges without crossing local mounts).
+        std::vector<std::size_t> component_indices;
+        {
+            std::queue<std::size_t> q;
+            q.push(subtree_root_idx);
+            while (!q.empty()) {
+                const std::size_t cur = q.front();
+                q.pop();
+                component_indices.push_back(cur);
+                for (std::size_t child_idx : ordinary_children[cur]) {
+                    q.push(child_idx);
+                }
+            }
         }
 
-        Node* node = nodes[i];
-        struct TargetOverrideGroup {
-            NodePath target;
-            std::vector<PropertyOverride> overrides;
+        std::unordered_map<std::size_t, Node*> component_nodes;
+        component_nodes.reserve(component_indices.size());
+        std::vector<DeferredPropertyRestore> deferred_properties;
+
+        struct ValidLocalMount {
+            std::size_t mount_idx = 0;
+            Node* instance_node = nullptr;
+            Node* attach_parent = nullptr;
+            std::string exact_name;
+            Node* local_root = nullptr;
+            bool attached = false;
         };
-        std::vector<TargetOverrideGroup> groups;
-        std::unordered_map<std::string, std::size_t> group_indices;
+        std::vector<ValidLocalMount> valid_mounts;
 
-        auto get_or_create_target_group = [&](const NodePath& target) -> TargetOverrideGroup& {
-            const std::string target_key = static_cast<std::string>(target);
-            auto [it, inserted] = group_indices.emplace(target_key, groups.size());
-            if (inserted) {
-                groups.push_back({target, {}});
+        auto cleanup = [&]() {
+            for (auto& mount : valid_mounts) {
+                if (mount.local_root != nullptr && !mount.attached) {
+                    Object::Delete(mount.local_root);
+                    mount.local_root = nullptr;
+                }
             }
-            return groups[it->second];
+            std::vector<Node*> roots;
+            roots.reserve(component_nodes.size());
+            for (const auto& [idx, node] : component_nodes) {
+                if (node != nullptr && node->GetParent() == nullptr) {
+                    roots.push_back(node);
+                }
+            }
+            for (Node* r : roots) {
+                Object::Delete(r);
+            }
+            component_nodes.clear();
         };
 
-        for (const auto& raw_override : node_data->overrides) {
-            if (raw_override.property.empty() || raw_override.property == "name") {
-                LOG_WARN("Ignoring invalid property override '{}' on scene instance '{}'.",
-                         raw_override.property,
-                         node->GetName());
-                continue;
-            }
-            NodePath normalized_target;
-            if (!NormalizeOverrideTarget(raw_override.target, &normalized_target)) {
-                LOG_WARN("Ignoring property override '{}' with invalid target '{}' on scene instance '{}'.",
-                         raw_override.property,
-                         raw_override.target,
-                         node->GetName());
-                continue;
-            }
-
-            auto& target_overrides = get_or_create_target_group(normalized_target).overrides;
-            auto existing = std::find_if(
-                    target_overrides.begin(),
-                    target_overrides.end(),
-                    [&](const PropertyOverride& candidate) {
-                        return candidate.property == raw_override.property;
-                    });
-            if (existing != target_overrides.end()) {
-                existing->value = raw_override.value;
-                existing->raw_json = raw_override.raw_json;
-                existing->status = raw_override.status;
+        // 2.1 Create nodes for this ordinary component (including host scene instances).
+        for (std::size_t idx : component_indices) {
+            const SceneState::NodeData* node_data = state_->GetNodeData(idx);
+            Node* node = nullptr;
+            if (node_data->instance.IsValid()) {
+                node = node_data->instance->InstantiateInternal(visiting);
+                if (node == nullptr) {
+                    LOG_ERROR("PackedScene instantiate failed: cannot instantiate node '{}' from scene instance at index {}.",
+                              node_data->name, idx);
+                    cleanup();
+                    return nullptr;
+                }
+                node->BindInstantiatedSceneInstance(node_data->instance);
             } else {
-                target_overrides.push_back({
-                        normalized_target,
-                        raw_override.property,
-                        raw_override.value,
-                        raw_override.raw_json,
-                        raw_override.status});
+                Type node_type = Type::get_by_name(node_data->type);
+                if (!node_type.is_valid()) {
+                    LOG_ERROR("PackedScene instantiate failed: unknown node type '{}' at index {}.",
+                              node_data->type, idx);
+                    cleanup();
+                    return nullptr;
+                }
+
+                Variant new_obj = node_type.create();
+                bool success = false;
+                node = new_obj.convert<Node*>(&success);
+                if (!success || node == nullptr) {
+                    LOG_ERROR("PackedScene instantiate failed: cannot create node '{}' of type '{}' at index {}.",
+                              node_data->name, node_data->type, idx);
+                    cleanup();
+                    return nullptr;
+                }
             }
+
+            if (!node_data->name.empty()) {
+                node->SetName(node_data->name);
+            }
+
+            if (!node_data->instance.IsValid()) {
+                std::string failed_property_name;
+                if (!ApplyNodeProperties(
+                        node,
+                        node_data->properties,
+                        &deferred_properties,
+                        &failed_property_name,
+                        false)) {
+                    LOG_ERROR("Failed to restore property '{}' on node '{}' of type '{}'.",
+                              failed_property_name,
+                              node_data->name,
+                              node_data->type);
+                    LOG_ERROR("PackedScene instantiate aborted at node index {} while restoring property '{}'.",
+                              idx,
+                              failed_property_name);
+                    cleanup();
+                    Object::Delete(node);
+                    return nullptr;
+                }
+            }
+
+            if (!node_data->instance.IsValid() && !node_data->overrides.empty()) {
+                LOG_WARN("Ignoring {} property override(s) on non-instance node '{}'.",
+                         node_data->overrides.size(),
+                         node_data->name);
+            }
+
+            component_nodes.emplace(idx, node);
         }
 
-        std::vector<ApplicableOverrideEntry> instance_non_deferred_entries;
-        bool instance_has_applicable = false;
+        // 2.2 Connect ordinary parent-child edges within this component.
+        for (std::size_t idx : component_indices) {
+            if (idx == subtree_root_idx) {
+                continue;
+            }
+            const SceneState::NodeData* node_data = state_->GetNodeData(idx);
+            Node* parent_node = component_nodes.at(static_cast<std::size_t>(node_data->parent));
+            Node* child_node = component_nodes.at(idx);
+            parent_node->AddChild(child_node);
+        }
 
-        for (const auto& group : groups) {
-            Node* target_node = node->ResolveOwnedOverrideTarget(group.target);
-            if (target_node == nullptr) {
-                for (const auto& property_override : group.overrides) {
-                    LOG_WARN("Preserving unresolved property override '{}' on missing target '{}' in scene instance '{}'.",
-                             property_override.property,
-                             group.target,
-                             node->GetName());
-                    node->StorePropertyOverrideRecord(
-                            group.target,
-                            property_override.property,
-                            property_override.value,
-                            property_override.raw_json,
-                            PropertyOverrideStatus::Unresolved);
-                }
+        // 2.3 Resolve host instance overrides BEFORE any local children are mounted.
+        struct ApplicableOverrideEntry {
+            Node* instance_node = nullptr;
+            Node* target_node = nullptr;
+            NodePath target_path;
+            SceneState::PropertyData property;
+            std::optional<Json> raw_json;
+            PropertyInfo info;
+            bool is_override = true;
+        };
+        std::vector<Node*> bulk_restore_instances;
+        std::unordered_set<Node*> bulk_restore_instance_set;
+        auto mark_instance_for_bulk_restore = [&](Node* inst_node) {
+            if (inst_node != nullptr && bulk_restore_instance_set.insert(inst_node).second) {
+                bulk_restore_instances.push_back(inst_node);
+            }
+        };
+        std::vector<ApplicableOverrideEntry> non_deferred_override_entries;
+
+        for (std::size_t idx : component_indices) {
+            const SceneState::NodeData* node_data = state_->GetNodeData(idx);
+            if (node_data == nullptr || !node_data->instance.IsValid() || node_data->overrides.empty()) {
                 continue;
             }
 
-            const Type target_type = Object::GetDerivedTypeByInstance(Instance(target_node));
-            std::unordered_set<std::string> group_applicable_names;
+            Node* node = component_nodes.at(idx);
+            struct TargetOverrideGroup {
+                NodePath target;
+                std::vector<PropertyOverride> overrides;
+            };
+            std::vector<TargetOverrideGroup> groups;
+            std::unordered_map<std::string, std::size_t> group_indices;
 
-            for (const auto& property_override : group.overrides) {
-                const Property reflected_property = target_type.get_property(property_override.property);
-                PropertyInfo property_info;
-                if (reflected_property.is_valid()) {
-                    const Variant metadata = reflected_property.get_metadata(PROPERTY_INFO_KEY);
-                    if (metadata.is_valid()) {
-                        property_info = metadata.get_value<PropertyInfo>();
-                    }
+            auto get_or_create_target_group = [&](const NodePath& target) -> TargetOverrideGroup& {
+                const std::string target_key = static_cast<std::string>(target);
+                auto [it, inserted] = group_indices.emplace(target_key, groups.size());
+                if (inserted) {
+                    groups.push_back({target, {}});
                 }
-                USING_ENUM_BITWISE_OPERATORS;
-                if (!reflected_property.is_valid() ||
-                    reflected_property.is_readonly() ||
-                    !static_cast<bool>(property_info.usage & PropertyUsageFlags::Storage) ||
-                    !property_info.instance_overridable) {
-                    LOG_WARN("Preserving unresolved property override '{}' on target '{}' (type '{}') in scene instance '{}': property is missing, not writable, or not overridable.",
-                             property_override.property,
-                             group.target,
-                             target_node->GetClassStringName(),
+                return groups[it->second];
+            };
+
+            for (const auto& raw_override : node_data->overrides) {
+                if (raw_override.property.empty() || raw_override.property == "name") {
+                    LOG_WARN("Ignoring invalid property override '{}' on scene instance '{}'.",
+                             raw_override.property,
                              node->GetName());
-                    node->StorePropertyOverrideRecord(
-                            group.target,
-                            property_override.property,
-                            property_override.value,
-                            property_override.raw_json,
-                            PropertyOverrideStatus::Unresolved);
+                    continue;
+                }
+                NodePath normalized_target;
+                if (!NormalizeOverrideTarget(raw_override.target, &normalized_target)) {
+                    LOG_WARN("Ignoring property override '{}' with invalid target '{}' on scene instance '{}'.",
+                             raw_override.property,
+                             raw_override.target,
+                             node->GetName());
                     continue;
                 }
 
-                Variant stored_value;
-                std::string resolve_error;
-                if (!ResolvePropertyOverrideValueForTarget(
-                        target_node,
-                        property_override.property,
-                        property_override,
-                        &stored_value,
-                        &resolve_error)) {
-                    LOG_WARN("Preserving rejected property override '{}' on target '{}' (type '{}') in scene instance '{}': {}",
-                             property_override.property,
-                             group.target,
-                             target_node->GetClassStringName(),
-                             node->GetName(),
-                             resolve_error);
-                    node->StorePropertyOverrideRecord(
-                            group.target,
-                            property_override.property,
-                            property_override.value,
-                            property_override.raw_json,
-                            PropertyOverrideStatus::Rejected);
-                    continue;
-                }
-
-                group_applicable_names.insert(property_override.property);
-                instance_has_applicable = true;
-                if (property_info.deferred_restore) {
-                    deferred_properties.push_back({
-                            node,
-                            target_node,
-                            group.target,
-                            {property_override.property, std::move(stored_value)},
-                            property_override.raw_json,
-                            property_info.restore_priority,
-                            true});
+                auto& target_overrides = get_or_create_target_group(normalized_target).overrides;
+                auto existing = std::find_if(
+                        target_overrides.begin(),
+                        target_overrides.end(),
+                        [&](const PropertyOverride& candidate) {
+                            return candidate.property == raw_override.property;
+                        });
+                if (existing != target_overrides.end()) {
+                    existing->value = raw_override.value;
+                    existing->raw_json = raw_override.raw_json;
+                    existing->status = raw_override.status;
                 } else {
-                    instance_non_deferred_entries.push_back({
-                            node,
-                            target_node,
-                            group.target,
-                            {property_override.property, std::move(stored_value)},
-                            property_override.raw_json,
-                            property_info,
-                            true});
+                    target_overrides.push_back({
+                            normalized_target,
+                            raw_override.property,
+                            raw_override.value,
+                            raw_override.raw_json,
+                            raw_override.status});
                 }
             }
 
-            if (!group_applicable_names.empty()) {
-                const std::vector<std::string> explicit_dependents =
-                        CollectExplicitDependentProperties(target_node, group_applicable_names);
+            std::vector<ApplicableOverrideEntry> instance_non_deferred_entries;
+            bool instance_has_applicable = false;
 
-                USING_ENUM_BITWISE_OPERATORS;
-                for (const auto& dep_name : explicit_dependents) {
-                    const Property reflected = target_type.get_property(dep_name);
-                    if (!reflected.is_valid() || reflected.is_readonly()) {
+            for (const auto& group : groups) {
+                Node* target_node = node->ResolveOwnedOverrideTarget(group.target);
+                if (target_node == nullptr) {
+                    for (const auto& property_override : group.overrides) {
+                        LOG_WARN("Preserving unresolved property override '{}' on missing target '{}' in scene instance '{}'.",
+                                 property_override.property,
+                                 group.target,
+                                 node->GetName());
+                        node->StorePropertyOverrideRecord(
+                                group.target,
+                                property_override.property,
+                                property_override.value,
+                                property_override.raw_json,
+                                PropertyOverrideStatus::Unresolved);
+                    }
+                    continue;
+                }
+
+                const Type target_type = Object::GetDerivedTypeByInstance(Instance(target_node));
+                std::unordered_set<std::string> group_applicable_names;
+
+                for (const auto& property_override : group.overrides) {
+                    const Property reflected_property = target_type.get_property(property_override.property);
+                    PropertyInfo property_info;
+                    if (reflected_property.is_valid()) {
+                        const Variant metadata = reflected_property.get_metadata(PROPERTY_INFO_KEY);
+                        if (metadata.is_valid()) {
+                            property_info = metadata.get_value<PropertyInfo>();
+                        }
+                    }
+                    USING_ENUM_BITWISE_OPERATORS;
+                    if (!reflected_property.is_valid() ||
+                        reflected_property.is_readonly() ||
+                        !static_cast<bool>(property_info.usage & PropertyUsageFlags::Storage) ||
+                        !property_info.instance_overridable) {
+                        LOG_WARN("Preserving unresolved property override '{}' on target '{}' (type '{}') in scene instance '{}': property is missing, not writable, or not overridable.",
+                                 property_override.property,
+                                 group.target,
+                                 target_node->GetClassStringName(),
+                                 node->GetName());
+                        node->StorePropertyOverrideRecord(
+                                group.target,
+                                property_override.property,
+                                property_override.value,
+                                property_override.raw_json,
+                                PropertyOverrideStatus::Unresolved);
                         continue;
                     }
-                    const PropertyInfo dep_info = GetPropertyInfoForType(target_type, dep_name);
-                    if (!static_cast<bool>(dep_info.usage & PropertyUsageFlags::Storage) ||
-                        !dep_info.instance_overridable) {
+
+                    Variant stored_value;
+                    std::string resolve_error;
+                    if (!ResolvePropertyOverrideValueForTarget(
+                            target_node,
+                            property_override.property,
+                            property_override,
+                            &stored_value,
+                            &resolve_error)) {
+                        LOG_WARN("Preserving rejected property override '{}' on target '{}' (type '{}') in scene instance '{}': {}",
+                                 property_override.property,
+                                 group.target,
+                                 target_node->GetClassStringName(),
+                                 node->GetName(),
+                                 resolve_error);
+                        node->StorePropertyOverrideRecord(
+                                group.target,
+                                property_override.property,
+                                property_override.value,
+                                property_override.raw_json,
+                                PropertyOverrideStatus::Rejected);
                         continue;
                     }
-                    Variant inherited_dep;
-                    if (node_data->instance->TryGetInheritedProperty(group.target, dep_name, &inherited_dep) &&
-                        inherited_dep.is_valid()) {
-                        instance_has_applicable = true;
-                        if (dep_info.deferred_restore) {
-                            deferred_properties.push_back({
-                                    node,
-                                    target_node,
-                                    group.target,
-                                    {dep_name, std::move(inherited_dep)},
-                                    std::nullopt,
-                                    dep_info.restore_priority,
-                                    false});
-                        } else {
-                            instance_non_deferred_entries.push_back({
-                                    node,
-                                    target_node,
-                                    group.target,
-                                    {dep_name, std::move(inherited_dep)},
-                                    std::nullopt,
-                                    dep_info,
-                                    false});
+
+                    group_applicable_names.insert(property_override.property);
+                    instance_has_applicable = true;
+                    if (property_info.deferred_restore) {
+                        deferred_properties.push_back({
+                                node,
+                                target_node,
+                                group.target,
+                                {property_override.property, std::move(stored_value)},
+                                property_override.raw_json,
+                                property_info.restore_priority,
+                                true});
+                    } else {
+                        instance_non_deferred_entries.push_back({
+                                node,
+                                target_node,
+                                group.target,
+                                {property_override.property, std::move(stored_value)},
+                                property_override.raw_json,
+                                property_info,
+                                true});
+                    }
+                }
+
+                if (!group_applicable_names.empty()) {
+                    const std::vector<std::string> explicit_dependents =
+                            CollectExplicitDependentProperties(target_node, group_applicable_names);
+
+                    USING_ENUM_BITWISE_OPERATORS;
+                    for (const auto& dep_name : explicit_dependents) {
+                        const Property reflected = target_type.get_property(dep_name);
+                        if (!reflected.is_valid() || reflected.is_readonly()) {
+                            continue;
+                        }
+                        const PropertyInfo dep_info = GetPropertyInfoForType(target_type, dep_name);
+                        if (!static_cast<bool>(dep_info.usage & PropertyUsageFlags::Storage) ||
+                            !dep_info.instance_overridable) {
+                            continue;
+                        }
+                        Variant inherited_dep;
+                        if (node_data->instance->TryGetInheritedProperty(group.target, dep_name, &inherited_dep) &&
+                            inherited_dep.is_valid()) {
+                            instance_has_applicable = true;
+                            if (dep_info.deferred_restore) {
+                                deferred_properties.push_back({
+                                        node,
+                                        target_node,
+                                        group.target,
+                                        {dep_name, std::move(inherited_dep)},
+                                        std::nullopt,
+                                        dep_info.restore_priority,
+                                        false});
+                            } else {
+                                instance_non_deferred_entries.push_back({
+                                        node,
+                                        target_node,
+                                        group.target,
+                                        {dep_name, std::move(inherited_dep)},
+                                        std::nullopt,
+                                        dep_info,
+                                        false});
+                            }
                         }
                     }
                 }
             }
+
+            if (instance_has_applicable) {
+                mark_instance_for_bulk_restore(node);
+            }
+
+            std::stable_sort(
+                    instance_non_deferred_entries.begin(),
+                    instance_non_deferred_entries.end(),
+                    [](const ApplicableOverrideEntry& lhs, const ApplicableOverrideEntry& rhs) {
+                        return lhs.info.restore_priority < rhs.info.restore_priority;
+                    });
+            for (auto& entry : instance_non_deferred_entries) {
+                non_deferred_override_entries.push_back(std::move(entry));
+            }
         }
 
-        if (instance_has_applicable) {
-            bulk_restore_instances.push_back(node);
+        // 2.4 Validate local attachment mount points and detect sibling name conflicts BEFORE
+        // instantiating any local child subtree. Failed mounts are sliced from SceneState directly.
+        for (std::size_t idx : component_indices) {
+            if (local_mount_children[idx].empty()) {
+                continue;
+            }
+            Node* inst_node = component_nodes.at(idx);
+            std::unordered_map<Node*, std::unordered_set<std::string>> claimed_child_names;
+
+            for (std::size_t mount_idx : local_mount_children[idx]) {
+                const SceneState::NodeData* mount_data = state_->GetNodeData(mount_idx);
+                const NodePath& mount_subpath = normalized_mount_subpaths[mount_idx];
+
+                Node* attach_parent = inst_node->ResolveOwnedOverrideTarget(mount_subpath);
+                if (attach_parent == nullptr) {
+                    LOG_WARN("Preserving unresolved local attachment '{}' (type '{}') under missing mount path '{}' in scene instance '{}'.",
+                             mount_data->name,
+                             mount_data->type,
+                             mount_subpath,
+                             inst_node->GetName());
+                    UnresolvedInstanceAttachment record;
+                    record.parent_subpath = mount_subpath;
+                    record.node_name = mount_data->name;
+                    record.node_type = mount_data->type;
+                    record.reason = UnresolvedAttachmentReason::MissingParent;
+                    record.subtree = SliceSubtreeState(*state_.Get(), mount_idx);
+                    inst_node->AddUnresolvedInstanceAttachment(std::move(record));
+                    continue;
+                }
+
+                const std::string effective_name =
+                        attach_parent->IsValidExactName(mount_data->name, false)
+                                ? mount_data->name
+                                : attach_parent->ValidateNodeName(mount_data->name);
+                if (effective_name.empty() ||
+                    !attach_parent->IsChildNameAvailable(nullptr, effective_name) ||
+                    claimed_child_names[attach_parent].contains(effective_name)) {
+                    LOG_WARN("Preserving unresolved local attachment '{}' (type '{}') under '{}' in scene instance '{}': sibling name conflict.",
+                             mount_data->name,
+                             mount_data->type,
+                             mount_subpath,
+                             inst_node->GetName());
+                    UnresolvedInstanceAttachment record;
+                    record.parent_subpath = mount_subpath;
+                    record.node_name = mount_data->name;
+                    record.node_type = mount_data->type;
+                    record.reason = UnresolvedAttachmentReason::NameConflict;
+                    record.subtree = SliceSubtreeState(*state_.Get(), mount_idx);
+                    inst_node->AddUnresolvedInstanceAttachment(std::move(record));
+                    continue;
+                }
+
+                claimed_child_names[attach_parent].insert(effective_name);
+                mark_instance_for_bulk_restore(inst_node);
+                valid_mounts.push_back({
+                        mount_idx,
+                        inst_node,
+                        attach_parent,
+                        effective_name,
+                        nullptr,
+                        false});
+            }
         }
 
-        std::stable_sort(
-                instance_non_deferred_entries.begin(),
-                instance_non_deferred_entries.end(),
-                [](const ApplicableOverrideEntry& lhs, const ApplicableOverrideEntry& rhs) {
-                    return lhs.info.restore_priority < rhs.info.restore_priority;
-                });
-        for (auto& entry : instance_non_deferred_entries) {
-            non_deferred_override_entries.push_back(std::move(entry));
-        }
-    }
-
-    for (Node* instance_node : bulk_restore_instances) {
-        Node::NotifySubtreeBeforeBulkPropertyRestore(instance_node);
-    }
-
-    for (const auto& entry : non_deferred_override_entries) {
-        if (!entry.is_override) {
-            if (!entry.target_node->Set(entry.property.name, entry.property.value)) {
-                LOG_ERROR("Failed to restore dependent property '{}' on target '{}' (type '{}') in scene instance '{}'.",
-                          entry.property.name,
-                          entry.target_path,
-                          entry.target_node->GetClassStringName(),
-                          entry.instance_node->GetName());
+        // 2.5 Instantiate only validated local child subtrees (each completes its own lifecycle).
+        for (auto& mount : valid_mounts) {
+            mount.local_root = self_ref(mount.mount_idx, self_ref);
+            if (mount.local_root == nullptr) {
                 cleanup();
                 return nullptr;
             }
-            continue;
         }
 
-        if (!Node::ApplyValidatedOverrideValue(
-                entry.target_node,
-                entry.property.name,
-                entry.property.value,
-                nullptr)) {
-            LOG_WARN("Preserving rejected property override '{}' on target '{}' (type '{}') in scene instance '{}': setter rejected value.",
-                     entry.property.name,
-                     entry.target_path,
-                     entry.target_node->GetClassStringName(),
-                     entry.instance_node->GetName());
+        // 2.6 Freeze host inherited nodes BEFORE mounting local subtrees so Before/After bulk
+        // property restore notifications are strictly paired 1:1 per node without leaking into
+        // newly attached local subtrees.
+        std::vector<Node*> bulk_restore_nodes;
+        std::unordered_set<Node*> bulk_restore_node_set;
+        auto collect_host_subtree = [&](Node* current, auto&& collect_ref) -> void {
+            if (current == nullptr || !bulk_restore_node_set.insert(current).second) {
+                return;
+            }
+            bulk_restore_nodes.push_back(current);
+            for (std::size_t c = 0; c < current->GetChildCount(); ++c) {
+                collect_ref(current->GetChild(static_cast<int>(c)), collect_ref);
+            }
+        };
+        for (Node* inst_node : bulk_restore_instances) {
+            collect_host_subtree(inst_node, collect_host_subtree);
+        }
+
+        for (Node* bulk_node : bulk_restore_nodes) {
+            bulk_node->OnBeforeBulkPropertyRestore();
+        }
+
+        // Mount validated local child subtrees while host robots/joints are in assembly pose.
+        for (auto& mount : valid_mounts) {
+            if (!mount.attach_parent->AttachChild(mount.local_root, false, mount.exact_name)) {
+                LOG_ERROR("PackedScene instantiate failed: could not attach validated local child '{}' under '{}'.",
+                          mount.exact_name,
+                          mount.attach_parent->GetName());
+                for (auto it = bulk_restore_nodes.rbegin(); it != bulk_restore_nodes.rend(); ++it) {
+                    (*it)->OnAfterBulkPropertyRestore();
+                }
+                cleanup();
+                return nullptr;
+            }
+            mount.attached = true;
+        }
+
+        for (const auto& entry : non_deferred_override_entries) {
+            if (!entry.is_override) {
+                if (!entry.target_node->Set(entry.property.name, entry.property.value)) {
+                    LOG_ERROR("Failed to restore dependent property '{}' on target '{}' (type '{}') in scene instance '{}'.",
+                              entry.property.name,
+                              entry.target_path,
+                              entry.target_node->GetClassStringName(),
+                              entry.instance_node->GetName());
+                    cleanup();
+                    return nullptr;
+                }
+                continue;
+            }
+
+            if (!Node::ApplyValidatedOverrideValue(
+                    entry.target_node,
+                    entry.property.name,
+                    entry.property.value,
+                    nullptr)) {
+                LOG_WARN("Preserving rejected property override '{}' on target '{}' (type '{}') in scene instance '{}': setter rejected value.",
+                         entry.property.name,
+                         entry.target_path,
+                         entry.target_node->GetClassStringName(),
+                         entry.instance_node->GetName());
+                entry.instance_node->StorePropertyOverrideRecord(
+                        entry.target_path,
+                        entry.property.name,
+                        entry.property.value,
+                        entry.raw_json,
+                        PropertyOverrideStatus::Rejected);
+                continue;
+            }
+
             entry.instance_node->StorePropertyOverrideRecord(
                     entry.target_path,
                     entry.property.name,
                     entry.property.value,
-                    entry.raw_json,
-                    PropertyOverrideStatus::Rejected);
-            continue;
+                    std::nullopt,
+                    PropertyOverrideStatus::Applied);
         }
 
-        entry.instance_node->StorePropertyOverrideRecord(
-                entry.target_path,
-                entry.property.name,
-                entry.property.value,
-                std::nullopt,
-                PropertyOverrideStatus::Applied);
-    }
+        std::stable_sort(
+                deferred_properties.begin(),
+                deferred_properties.end(),
+                [](const DeferredPropertyRestore& lhs, const DeferredPropertyRestore& rhs) {
+                    return lhs.restore_priority < rhs.restore_priority;
+                });
 
-    std::stable_sort(
-            deferred_properties.begin(),
-            deferred_properties.end(),
-            [](const DeferredPropertyRestore& lhs, const DeferredPropertyRestore& rhs) {
-                return lhs.restore_priority < rhs.restore_priority;
-            });
-
-    for (const auto& deferred : deferred_properties) {
-        if (deferred.instance_node == nullptr) {
-            if (!deferred.target_node->Set(deferred.property.name, deferred.property.value)) {
-                LOG_ERROR("Failed to restore deferred property '{}' on node '{}' of type '{}'.",
-                          deferred.property.name,
-                          deferred.target_node->GetName(),
-                          deferred.target_node->GetClassStringName());
-                cleanup();
-                return nullptr;
+        for (const auto& deferred : deferred_properties) {
+            if (deferred.instance_node == nullptr) {
+                if (!deferred.target_node->Set(deferred.property.name, deferred.property.value)) {
+                    LOG_ERROR("Failed to restore deferred property '{}' on node '{}' of type '{}'.",
+                              deferred.property.name,
+                              deferred.target_node->GetName(),
+                              deferred.target_node->GetClassStringName());
+                    cleanup();
+                    return nullptr;
+                }
+                continue;
             }
-            continue;
-        }
 
-        if (!deferred.is_override) {
-            if (!deferred.target_node->Set(deferred.property.name, deferred.property.value)) {
-                LOG_ERROR("Failed to restore deferred dependent property '{}' on target '{}' (type '{}') in scene instance '{}'.",
-                          deferred.property.name,
-                          deferred.target_path,
-                          deferred.target_node->GetClassStringName(),
-                          deferred.instance_node->GetName());
-                cleanup();
-                return nullptr;
+            if (!deferred.is_override) {
+                if (!deferred.target_node->Set(deferred.property.name, deferred.property.value)) {
+                    LOG_ERROR("Failed to restore deferred dependent property '{}' on target '{}' (type '{}') in scene instance '{}'.",
+                              deferred.property.name,
+                              deferred.target_path,
+                              deferred.target_node->GetClassStringName(),
+                              deferred.instance_node->GetName());
+                    cleanup();
+                    return nullptr;
+                }
+                continue;
             }
-            continue;
-        }
 
-        if (!Node::ApplyValidatedOverrideValue(
-                deferred.target_node,
-                deferred.property.name,
-                deferred.property.value,
-                nullptr)) {
-            LOG_WARN("Preserving rejected deferred property override '{}' on target '{}' (type '{}') in scene instance '{}': setter rejected value.",
-                     deferred.property.name,
-                     deferred.target_path,
-                     deferred.target_node->GetClassStringName(),
-                     deferred.instance_node->GetName());
+            if (!Node::ApplyValidatedOverrideValue(
+                    deferred.target_node,
+                    deferred.property.name,
+                    deferred.property.value,
+                    nullptr)) {
+                LOG_WARN("Preserving rejected deferred property override '{}' on target '{}' (type '{}') in scene instance '{}': setter rejected value.",
+                         deferred.property.name,
+                         deferred.target_path,
+                         deferred.target_node->GetClassStringName(),
+                         deferred.instance_node->GetName());
+                deferred.instance_node->StorePropertyOverrideRecord(
+                        deferred.target_path,
+                        deferred.property.name,
+                        deferred.property.value,
+                        deferred.raw_json,
+                        PropertyOverrideStatus::Rejected);
+                continue;
+            }
+
             deferred.instance_node->StorePropertyOverrideRecord(
                     deferred.target_path,
                     deferred.property.name,
                     deferred.property.value,
-                    deferred.raw_json,
-                    PropertyOverrideStatus::Rejected);
-            continue;
+                    std::nullopt,
+                    PropertyOverrideStatus::Applied);
         }
 
-        deferred.instance_node->StorePropertyOverrideRecord(
-                deferred.target_path,
-                deferred.property.name,
-                deferred.property.value,
-                std::nullopt,
-                PropertyOverrideStatus::Applied);
-    }
-
-    for (auto it = bulk_restore_instances.rbegin(); it != bulk_restore_instances.rend(); ++it) {
-        Node::NotifySubtreeAfterBulkPropertyRestore(*it);
-    }
-
-    for (std::size_t i = 0; i < state_->GetNodeCount(); ++i) {
-        const SceneState::NodeData* node_data = state_->GetNodeData(i);
-        if (node_data != nullptr && !node_data->instance.IsValid() && nodes[i] != nullptr) {
-            nodes[i]->OnSceneInstantiated();
+        for (auto it = bulk_restore_nodes.rbegin(); it != bulk_restore_nodes.rend(); ++it) {
+            (*it)->OnAfterBulkPropertyRestore();
         }
-    }
 
-    return nodes[static_cast<std::size_t>(root_index)];
+        // 2.7 Notify OnSceneInstantiated only for non-instance nodes created in this component.
+        for (std::size_t idx : component_indices) {
+            const SceneState::NodeData* node_data = state_->GetNodeData(idx);
+            Node* node = component_nodes.at(idx);
+            if (node_data != nullptr && !node_data->instance.IsValid() && node != nullptr) {
+                node->OnSceneInstantiated();
+            }
+        }
+
+        return component_nodes.at(subtree_root_idx);
+    };
+
+    return instantiate_subtree(static_cast<std::size_t>(root_index), instantiate_subtree);
 }
 
 } 

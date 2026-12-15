@@ -11,6 +11,7 @@
 #include <gobot/physics/physics_server.hpp>
 #include <gobot/physics/physics_scene_compiler.hpp>
 #include <gobot/physics/backends/mujoco_scene_compiler.hpp>
+#include <gobot/scene/camera_3d.hpp>
 #include <gobot/scene/collision_shape_3d.hpp>
 #include <gobot/scene/joint_3d.hpp>
 #include <gobot/scene/link_3d.hpp>
@@ -20,6 +21,7 @@
 #include <gobot/scene/resources/convex_mesh_shape_3d.hpp>
 #include <gobot/scene/resources/joint_actuator_config.hpp>
 #include <gobot/scene/resources/mesh.hpp>
+#include <gobot/scene/resources/packed_scene.hpp>
 #include <gobot/scene/resources/physics_material_3d.hpp>
 #include <gobot/scene/resources/sensor_noise_model.hpp>
 #include <gobot/scene/rigid_body_3d.hpp>
@@ -2941,4 +2943,172 @@ TEST(TestPhysicsServer, tilted_scaled_heightfield_raycast_and_mujoco_sensor_pari
 
     gobot::Object::Delete(root);
 #endif
+}
+
+TEST(TestPhysicsServer, p21a3_local_attachments_and_nested_robot_instance_physics_compile_boundaries) {
+    using namespace gobot;
+
+    // Build Arm Robot3D asset: base_link -> arm_joint -> wrist_link
+    auto arm_scene = MakeRef<PackedScene>();
+    {
+        auto* arm = Object::New<Robot3D>();
+        arm->SetName("Arm");
+        auto* base_link = Object::New<Link3D>();
+        base_link->SetName("base_link");
+        base_link->SetMass(2.0);
+        base_link->SetInertiaDiagonal({0.1, 0.1, 0.1});
+        arm->AddChild(base_link);
+
+        auto* arm_joint = Object::New<Joint3D>();
+        arm_joint->SetName("arm_joint");
+        arm_joint->SetJointType(JointType::Revolute);
+        arm_joint->SetParentLink("base_link");
+        arm_joint->SetChildLink("wrist_link");
+        base_link->AddChild(arm_joint);
+
+        auto* wrist_link = Object::New<Link3D>();
+        wrist_link->SetName("wrist_link");
+        wrist_link->SetMass(1.0);
+        wrist_link->SetInertiaDiagonal({0.05, 0.05, 0.05});
+        arm_joint->AddChild(wrist_link);
+
+        ASSERT_TRUE(arm_scene->Pack(arm));
+        Object::Delete(arm);
+    }
+
+    // Build independent Gripper Robot3D asset: gripper_base -> finger_joint -> finger_link
+    auto gripper_scene = MakeRef<PackedScene>();
+    {
+        auto* gripper = Object::New<Robot3D>();
+        gripper->SetName("Gripper");
+        auto* gripper_base = Object::New<Link3D>();
+        gripper_base->SetName("gripper_base");
+        gripper_base->SetMass(0.4);
+        gripper_base->SetInertiaDiagonal({0.02, 0.02, 0.02});
+        gripper->AddChild(gripper_base);
+
+        auto* finger_joint = Object::New<Joint3D>();
+        finger_joint->SetName("finger_joint");
+        finger_joint->SetJointType(JointType::Prismatic);
+        finger_joint->SetParentLink("gripper_base");
+        finger_joint->SetChildLink("finger_link");
+        gripper_base->AddChild(finger_joint);
+
+        auto* finger_link = Object::New<Link3D>();
+        finger_link->SetName("finger_link");
+        finger_link->SetMass(0.1);
+        finger_link->SetInertiaDiagonal({0.01, 0.01, 0.01});
+        finger_joint->AddChild(finger_link);
+
+        ASSERT_TRUE(gripper_scene->Pack(gripper));
+        Object::Delete(gripper);
+    }
+
+    // Assemble World with Arm instance + local Camera3D, IMUSensor3D, CollisionShape3D,
+    // MeshInstance3D, independent nested Robot3D Gripper, AND one unresolved attachment.
+    auto world_scene = MakeRef<PackedScene>();
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+
+        Node* arm_inst = arm_scene->Instantiate();
+        ASSERT_NE(arm_inst, nullptr);
+        arm_inst->SetSceneInstance(arm_scene);
+        world->AddChild(arm_inst);
+
+        Node* wrist = arm_inst->GetNodeOrNull(NodePath("base_link/arm_joint/wrist_link"));
+        ASSERT_NE(wrist, nullptr);
+
+        auto* cam = Object::New<Camera3D>();
+        cam->SetName("WristCamera");
+        wrist->AddChild(cam);
+
+        auto* imu = Object::New<IMUSensor3D>();
+        imu->SetName("WristIMU");
+        wrist->AddChild(imu);
+
+        auto* collider = Object::New<CollisionShape3D>();
+        collider->SetName("WristGuard");
+        auto box = MakeRef<BoxShape3D>();
+        box->SetSize({0.1, 0.1, 0.1});
+        collider->SetShape(box);
+        wrist->AddChild(collider);
+
+        auto* visual = Object::New<MeshInstance3D>();
+        visual->SetName("WristBracket");
+        wrist->AddChild(visual);
+
+        Node* gripper_inst = gripper_scene->Instantiate();
+        ASSERT_NE(gripper_inst, nullptr);
+        gripper_inst->SetSceneInstance(gripper_scene);
+        wrist->AddChild(gripper_inst);
+
+        // Add an unresolved attachment containing a sensor; it must NEVER enter PhysicsSceneCompiler output.
+        auto ghost_scene = MakeRef<PackedScene>();
+        {
+            auto* ghost_imu = Object::New<IMUSensor3D>();
+            ghost_imu->SetName("GhostIMU");
+            ASSERT_TRUE(ghost_scene->Pack(ghost_imu));
+            Object::Delete(ghost_imu);
+        }
+        UnresolvedInstanceAttachment unresolved;
+        unresolved.parent_subpath = NodePath("missing_link");
+        unresolved.node_name = "GhostIMU";
+        unresolved.node_type = "IMUSensor3D";
+        unresolved.reason = UnresolvedAttachmentReason::MissingParent;
+        unresolved.subtree = ghost_scene;
+        arm_inst->AddUnresolvedInstanceAttachment(std::move(unresolved));
+
+        ASSERT_TRUE(world_scene->Pack(world, PackedScene::PackMode::Authoring));
+        Object::Delete(world);
+    }
+
+    // Re-instantiate via P2.1a-3 parse-before-instantiate and compile physics snapshot.
+    Node* reloaded_world = world_scene->Instantiate();
+    ASSERT_NE(reloaded_world, nullptr);
+
+    Node* reloaded_arm = reloaded_world->GetNodeOrNull(NodePath("Arm"));
+    ASSERT_NE(reloaded_arm, nullptr);
+    ASSERT_EQ(reloaded_arm->GetUnresolvedInstanceAttachments().size(), 1u);
+
+    CompiledPhysicsScene compiled;
+    std::string error;
+    ASSERT_TRUE(PhysicsSceneCompiler::Compile(reloaded_world, &compiled, &error)) << error;
+
+    // P2.1 physics boundary: Arm and locally mounted Robot3D Gripper compile as 2 independent
+    // PhysicsRobotSnapshots (no implicit rigid joint between separate Robot3D instances).
+    ASSERT_EQ(compiled.snapshot.robots.size(), 2u);
+
+    const PhysicsRobotSnapshot* arm_snap = nullptr;
+    const PhysicsRobotSnapshot* gripper_snap = nullptr;
+    for (const auto& r : compiled.snapshot.robots) {
+        if (r.name == "Arm") arm_snap = &r;
+        if (r.name == "Gripper") gripper_snap = &r;
+    }
+    ASSERT_NE(arm_snap, nullptr);
+    ASSERT_NE(gripper_snap, nullptr);
+
+    // Local CollisionShape3D attaches to Arm's wrist_link.
+    const PhysicsLinkSnapshot* wrist_snap = nullptr;
+    for (const auto& link : arm_snap->links) {
+        if (link.name == "wrist_link") {
+            wrist_snap = &link;
+            break;
+        }
+    }
+    ASSERT_NE(wrist_snap, nullptr);
+    ASSERT_EQ(wrist_snap->collision_shapes.size(), 1u);
+    EXPECT_EQ(wrist_snap->collision_shapes[0].name, "WristGuard");
+
+    // Local IMUSensor3D attaches to Arm's wrist_link, while unresolved GhostIMU is excluded.
+    ASSERT_EQ(arm_snap->sensors.size(), 1u);
+    EXPECT_EQ(arm_snap->sensors[0].name, "WristIMU");
+    EXPECT_EQ(arm_snap->sensors[0].link_name, "wrist_link");
+
+    // Independent Gripper compiles its own links and joint cleanly.
+    ASSERT_EQ(gripper_snap->links.size(), 2u);
+    ASSERT_EQ(gripper_snap->joints.size(), 1u);
+    EXPECT_EQ(gripper_snap->joints[0].name, "finger_joint");
+
+    Object::Delete(reloaded_world);
 }

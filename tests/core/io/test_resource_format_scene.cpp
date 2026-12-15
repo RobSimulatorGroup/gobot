@@ -1847,6 +1847,43 @@ private:
     std::vector<Ref<Material>> material_slots_;
     Ref<Material> default_material_;
 };
+
+class P21LifecycleProbeNode : public Node3D {
+    GOBCLASS(P21LifecycleProbeNode, Node3D)
+public:
+    static inline int s_constructed_count = 0;
+    static inline int s_on_instantiated_count = 0;
+
+    P21LifecycleProbeNode() {
+        ++s_constructed_count;
+    }
+
+    void SetTag(const std::string& tag) { tag_ = tag; }
+    const std::string& GetTag() const { return tag_; }
+
+    void OnBeforeBulkPropertyRestore() override {
+        ++before_bulk_count;
+        Node3D::OnBeforeBulkPropertyRestore();
+    }
+
+    void OnAfterBulkPropertyRestore() override {
+        ++after_bulk_count;
+        Node3D::OnAfterBulkPropertyRestore();
+    }
+
+    void OnSceneInstantiated() override {
+        ++on_instantiated_count;
+        ++s_on_instantiated_count;
+        Node3D::OnSceneInstantiated();
+    }
+
+    int before_bulk_count = 0;
+    int after_bulk_count = 0;
+    int on_instantiated_count = 0;
+
+private:
+    std::string tag_;
+};
 }
 
 GOBOT_REGISTRATION {
@@ -1865,6 +1902,10 @@ GOBOT_REGISTRATION {
             .property("default_material",
                       &P14SerializerContainerProbeNode::GetDefaultMaterial,
                       &P14SerializerContainerProbeNode::SetDefaultMaterial);
+
+    Class_<P21LifecycleProbeNode>("P21LifecycleProbeNode")
+            .constructor()(CtorAsRawPtr)
+            .property("tag", &P21LifecycleProbeNode::GetTag, &P21LifecycleProbeNode::SetTag);
 }
 
 TEST_F(TestResourceFormatScene, material_map_round_trips_typed_references_and_rejects_wrong_resources) {
@@ -5129,4 +5170,592 @@ TEST_F(TestResourceFormatScene, p21a2_inherited_property_cache_local_attachments
     EXPECT_TRUE(world_scene->HasNodePath(NodePath("Robot/Wrist/DupCam")));
     ASSERT_TRUE(world_scene->TryGetInheritedProperty(NodePath("Robot/Wrist/DupCam"), "fov_y", &val));
     EXPECT_NEAR(val.convert<RealType>(), static_cast<RealType>(51.0), CMP_EPSILON);
+}
+
+TEST_F(TestResourceFormatScene, p21a3_local_children_nested_instance_sibling_isolation_and_two_level_round_trip) {
+    using namespace gobot;
+
+    const std::string robot_path = "res://p21a3_robot.jscn";
+    const std::string gripper_path = "res://p21a3_gripper.jscn";
+    const std::string world_path = "res://p21a3_world.jscn";
+    const std::string stage_path = "res://p21a3_stage.jscn";
+
+    {
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        auto* wrist = Object::New<Node3D>();
+        wrist->SetName("Wrist");
+        robot->AddChild(wrist);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+    {
+        auto* gripper = Object::New<Node3D>();
+        gripper->SetName("Gripper");
+        auto* finger = Object::New<Node3D>();
+        finger->SetName("Finger");
+        finger->SetPosition(Vector3(0.1, 0.0, 0.0));
+        gripper->AddChild(finger);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(gripper));
+        ASSERT_TRUE(ResourceSaver::Save(packed, gripper_path));
+        Object::Delete(gripper);
+    }
+
+    auto robot_asset = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    auto gripper_asset = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(gripper_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(robot_asset.IsValid());
+    ASSERT_TRUE(gripper_asset.IsValid());
+
+    // Build World with RobotA (with local subtree, root local child, and local nested Gripper)
+    // and untouched sibling RobotB.
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+
+        Node* robot_a = robot_asset->Instantiate();
+        ASSERT_NE(robot_a, nullptr);
+        robot_a->SetName("RobotA");
+        robot_a->SetSceneInstance(robot_asset);
+        world->AddChild(robot_a);
+
+        Node* robot_b = robot_asset->Instantiate();
+        ASSERT_NE(robot_b, nullptr);
+        robot_b->SetName("RobotB");
+        robot_b->SetSceneInstance(robot_asset);
+        world->AddChild(robot_b);
+
+        // Local child directly under instance root (parent_subpath = ".")
+        auto* root_tag = Object::New<Node3D>();
+        root_tag->SetName("RootTag");
+        root_tag->SetPosition(Vector3(0.0, 0.0, 1.25));
+        robot_a->AddChild(root_tag);
+
+        // Local subtree under Wrist: Mount -> RGBCamera
+        Node* wrist_a = robot_a->GetNodeOrNull(NodePath("Wrist"));
+        ASSERT_NE(wrist_a, nullptr);
+        auto* mount = Object::New<Node3D>();
+        mount->SetName("Mount");
+        mount->SetPosition(Vector3(0.2, 0.3, 0.4));
+        auto* cam = Object::New<Camera3D>();
+        cam->SetName("RGBCamera");
+        cam->SetFovy(static_cast<RealType>(64.0));
+        mount->AddChild(cam);
+        wrist_a->AddChild(mount);
+
+        // Local nested instance Gripper with its own override AND its own local child TipSensor
+        Node* gripper = gripper_asset->Instantiate();
+        ASSERT_NE(gripper, nullptr);
+        gripper->SetName("Gripper");
+        gripper->SetSceneInstance(gripper_asset);
+        ASSERT_TRUE(gripper->SetPropertyOverride(
+                NodePath("Finger"), "position", Variant(Vector3(0.5, 0.25, 0.0))));
+        Node* finger = gripper->GetNodeOrNull(NodePath("Finger"));
+        ASSERT_NE(finger, nullptr);
+        auto* tip = Object::New<Camera3D>();
+        tip->SetName("TipSensor");
+        tip->SetFovy(static_cast<RealType>(48.0));
+        finger->AddChild(tip);
+        wrist_a->AddChild(gripper);
+
+        auto world_packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(world_packed->Pack(world, PackedScene::PackMode::Authoring));
+        ASSERT_TRUE(ResourceSaver::Save(world_packed, world_path));
+        Object::Delete(world);
+    }
+
+    // Reload World and verify full instantiation + ownership predicates + sibling isolation.
+    auto loaded_world = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(loaded_world.IsValid());
+    Node* world_root = loaded_world->Instantiate();
+    ASSERT_NE(world_root, nullptr);
+
+    Node* robot_a = world_root->GetNodeOrNull(NodePath("RobotA"));
+    Node* robot_b = world_root->GetNodeOrNull(NodePath("RobotB"));
+    ASSERT_NE(robot_a, nullptr);
+    ASSERT_NE(robot_b, nullptr);
+    EXPECT_TRUE(robot_a->GetUnresolvedInstanceAttachments().empty());
+    EXPECT_TRUE(robot_b->GetUnresolvedInstanceAttachments().empty());
+
+    // Sibling RobotB must be completely untouched.
+    EXPECT_EQ(robot_b->GetNodeOrNull(NodePath("RootTag")), nullptr);
+    EXPECT_EQ(robot_b->GetNodeOrNull(NodePath("Wrist/Mount")), nullptr);
+    EXPECT_EQ(robot_b->GetNodeOrNull(NodePath("Wrist/Gripper")), nullptr);
+
+    auto* restored_root_tag = Object::PointerCastTo<Node3D>(robot_a->GetNodeOrNull(NodePath("RootTag")));
+    auto* restored_mount = Object::PointerCastTo<Node3D>(robot_a->GetNodeOrNull(NodePath("Wrist/Mount")));
+    auto* restored_cam = Object::PointerCastTo<Camera3D>(robot_a->GetNodeOrNull(NodePath("Wrist/Mount/RGBCamera")));
+    Node* restored_gripper = robot_a->GetNodeOrNull(NodePath("Wrist/Gripper"));
+    auto* restored_finger = Object::PointerCastTo<Node3D>(robot_a->GetNodeOrNull(NodePath("Wrist/Gripper/Finger")));
+    auto* restored_tip = Object::PointerCastTo<Camera3D>(robot_a->GetNodeOrNull(NodePath("Wrist/Gripper/Finger/TipSensor")));
+    ASSERT_NE(restored_root_tag, nullptr);
+    ASSERT_NE(restored_mount, nullptr);
+    ASSERT_NE(restored_cam, nullptr);
+    ASSERT_NE(restored_gripper, nullptr);
+    ASSERT_NE(restored_finger, nullptr);
+    ASSERT_NE(restored_tip, nullptr);
+
+    EXPECT_TRUE(restored_root_tag->GetPosition().isApprox(Vector3(0.0, 0.0, 1.25), 1.0e-5));
+    EXPECT_TRUE(restored_mount->GetPosition().isApprox(Vector3(0.2, 0.3, 0.4), 1.0e-5));
+    EXPECT_NEAR(restored_cam->GetFovy(), static_cast<RealType>(64.0), CMP_EPSILON);
+    EXPECT_TRUE(restored_finger->GetPosition().isApprox(Vector3(0.5, 0.25, 0.0), 1.0e-5));
+    EXPECT_NEAR(restored_tip->GetFovy(), static_cast<RealType>(48.0), CMP_EPSILON);
+
+    // Ownership predicates after disk round-trip match the six-category truth table.
+    EXPECT_TRUE(Node::IsLocalChildInsideSceneInstance(restored_root_tag, world_root));
+    EXPECT_TRUE(Node::IsLocalChildInsideSceneInstance(restored_mount, world_root));
+    EXPECT_TRUE(Node::IsLocalChildInsideSceneInstance(restored_cam, world_root));
+    EXPECT_EQ(Node::FindOwningSceneInstance(restored_cam, world_root), nullptr);
+    EXPECT_TRUE(Node::IsLocalChildInsideSceneInstance(restored_gripper, world_root));
+    EXPECT_EQ(Node::FindOwningSceneInstance(restored_gripper, world_root), restored_gripper);
+    EXPECT_TRUE(Node::IsInheritedSceneInstanceNode(restored_finger, world_root));
+    EXPECT_EQ(Node::FindOwningSceneInstance(restored_finger, world_root), restored_gripper);
+    EXPECT_TRUE(restored_gripper->HasPropertyOverride(NodePath("Finger"), "position"));
+    EXPECT_TRUE(robot_a->GetPropertyOverrides().empty());
+    EXPECT_TRUE(Node::IsLocalChildInsideSceneInstance(restored_tip, world_root));
+    EXPECT_EQ(Node::FindOwningSceneInstance(restored_tip, world_root), nullptr);
+    Object::Delete(world_root);
+
+    // Two-level nested scene: Stage instances World and overrides both RobotA's local camera
+    // and RobotA's local Gripper finger!
+    {
+        auto* stage = Object::New<Node3D>();
+        stage->SetName("Stage");
+        Node* world_inst = loaded_world->Instantiate();
+        ASSERT_NE(world_inst, nullptr);
+        world_inst->SetName("WorldInst");
+        world_inst->SetSceneInstance(loaded_world);
+        stage->AddChild(world_inst);
+
+        ASSERT_TRUE(world_inst->SetPropertyOverride(
+                NodePath("RobotA/Wrist/Mount/RGBCamera"), "fov_y", Variant(static_cast<RealType>(91.0))));
+        ASSERT_TRUE(world_inst->SetPropertyOverride(
+                NodePath("RobotA/Wrist/Gripper/Finger"), "position", Variant(Vector3(0.8, 0.0, 0.0))));
+
+        auto stage_packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(stage_packed->Pack(stage, PackedScene::PackMode::Authoring));
+        ASSERT_TRUE(ResourceSaver::Save(stage_packed, stage_path));
+        Object::Delete(stage);
+    }
+
+    auto loaded_stage = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(stage_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(loaded_stage.IsValid());
+    Node* stage_root = loaded_stage->Instantiate();
+    ASSERT_NE(stage_root, nullptr);
+
+    Node* stage_world_inst = stage_root->GetNodeOrNull(NodePath("WorldInst"));
+    auto* stage_cam = Object::PointerCastTo<Camera3D>(
+            stage_root->GetNodeOrNull(NodePath("WorldInst/RobotA/Wrist/Mount/RGBCamera")));
+    auto* stage_finger = Object::PointerCastTo<Node3D>(
+            stage_root->GetNodeOrNull(NodePath("WorldInst/RobotA/Wrist/Gripper/Finger")));
+    ASSERT_NE(stage_world_inst, nullptr);
+    ASSERT_NE(stage_cam, nullptr);
+    ASSERT_NE(stage_finger, nullptr);
+    EXPECT_NEAR(stage_cam->GetFovy(), static_cast<RealType>(91.0), CMP_EPSILON);
+    EXPECT_TRUE(stage_finger->GetPosition().isApprox(Vector3(0.8, 0.0, 0.0), 1.0e-5));
+    EXPECT_EQ(Node::FindOwningSceneInstance(stage_cam, stage_root), stage_world_inst);
+    EXPECT_EQ(Node::FindOwningSceneInstance(stage_finger, stage_root), stage_world_inst);
+    Object::Delete(stage_root);
+}
+
+TEST_F(TestResourceFormatScene, p21a3_failed_mounts_never_instantiate_and_paired_bulk_restore_lifecycle) {
+    using namespace gobot;
+
+    const std::string host_path = "res://p21a3_probe_host.jscn";
+    const std::string valid_nested_path = "res://p21a3_probe_valid_nested.jscn";
+    const std::string failed_nested_path = "res://p21a3_probe_failed_nested.jscn";
+    const std::string world_path = "res://p21a3_probe_world.jscn";
+    const std::string resaved_world_path = "res://p21a3_probe_world_resaved.jscn";
+
+    // Host scene: Robot -> Wrist -> (HostProbe, BuiltinCam)
+    {
+        auto* host = Object::New<Node3D>();
+        host->SetName("Robot");
+        auto* wrist = Object::New<Node3D>();
+        wrist->SetName("Wrist");
+        auto* host_probe = Object::New<P21LifecycleProbeNode>();
+        host_probe->SetName("HostProbe");
+        host_probe->SetTag("host");
+        auto* builtin_cam = Object::New<Camera3D>();
+        builtin_cam->SetName("BuiltinCam");
+        builtin_cam->SetFovy(static_cast<RealType>(42.0));
+        wrist->AddChild(host_probe);
+        wrist->AddChild(builtin_cam);
+        host->AddChild(wrist);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(host));
+        ASSERT_TRUE(ResourceSaver::Save(packed, host_path));
+        Object::Delete(host);
+    }
+
+    // Valid nested scene: ValidGripper -> GripperProbe
+    {
+        auto* valid_gripper = Object::New<Node3D>();
+        valid_gripper->SetName("ValidGripper");
+        auto* gripper_probe = Object::New<P21LifecycleProbeNode>();
+        gripper_probe->SetName("GripperProbe");
+        gripper_probe->SetTag("valid_nested");
+        valid_gripper->AddChild(gripper_probe);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(valid_gripper));
+        ASSERT_TRUE(ResourceSaver::Save(packed, valid_nested_path));
+        Object::Delete(valid_gripper);
+    }
+
+    // Failed nested scene: MUST NEVER BE INSTANTIATED when mounted under a missing parent!
+    {
+        auto* failed_gripper = Object::New<Node3D>();
+        failed_gripper->SetName("FailedGripper");
+        auto* failed_probe = Object::New<P21LifecycleProbeNode>();
+        failed_probe->SetName("FailedInstProbe");
+        failed_probe->SetTag("must_not_run");
+        failed_gripper->AddChild(failed_probe);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(failed_gripper));
+        ASSERT_TRUE(ResourceSaver::Save(packed, failed_nested_path));
+        Object::Delete(failed_gripper);
+    }
+
+    // Write World v5 with:
+    // - 1 valid local nested instance (ValidGripper with override + its own local probe ValidLocalProbe)
+    // - 1 MissingParent local nested instance (FailedGripper under MissingLink)
+    // - 1 NameConflict with inherited BuiltinCam (ConflictProbe)
+    // - 2 duplicate local mounts targeting Wrist/DupProbe (first valid, second NameConflict)
+    Json world_doc = {
+            {"__VERSION__", 5},
+            {"__META_TYPE__", "SCENE"},
+            {"__TYPE__", "PackedScene"},
+            {"__EXT_RESOURCES__", Json::array({
+                    {{"__ID__", "1_host"}, {"__PATH__", host_path}, {"__TYPE__", "PackedScene"}},
+                    {{"__ID__", "2_valid"}, {"__PATH__", valid_nested_path}, {"__TYPE__", "PackedScene"}},
+                    {{"__ID__", "3_failed"}, {"__PATH__", failed_nested_path}, {"__TYPE__", "PackedScene"}}
+            })},
+            {"__SUB_RESOURCES__", Json::array()},
+            {"__NODES__", Json::array({
+                    {{"type", "Node3D"}, {"name", "World"}, {"parent", -1}, {"properties", Json::object()}},
+                    {{"type", "Node3D"}, {"name", "Robot"}, {"parent", 0}, {"instance", "ExtResource(1_host)"},
+                     {"overrides", {{"Wrist/HostProbe", {{"tag", "host_overridden"}}}}}},
+                    {{"type", "Node3D"}, {"name", "ValidGripper"}, {"parent", 1}, {"parent_subpath", "Wrist"},
+                     {"instance", "ExtResource(2_valid)"},
+                     {"overrides", {{"GripperProbe", {{"tag", "gripper_overridden"}}}}}},
+                    {{"type", "P21LifecycleProbeNode"}, {"name", "ValidLocalProbe"}, {"parent", 2},
+                     {"parent_subpath", "GripperProbe"}, {"properties", {{"tag", "valid_local"}}}},
+                    {{"type", "Node3D"}, {"name", "FailedGripper"}, {"parent", 1}, {"parent_subpath", "MissingLink"},
+                     {"instance", "ExtResource(3_failed)"}},
+                    {{"type", "P21LifecycleProbeNode"}, {"name", "BuiltinCam"}, {"parent", 1},
+                     {"parent_subpath", "Wrist"}, {"properties", {{"tag", "conflict_with_inherited"}}}},
+                    {{"type", "P21LifecycleProbeNode"}, {"name", "DupProbe"}, {"parent", 1},
+                     {"parent_subpath", "Wrist"}, {"properties", {{"tag", "first_wins"}}}},
+                    {{"type", "P21LifecycleProbeNode"}, {"name", "DupProbe"}, {"parent", 1},
+                     {"parent_subpath", "Wrist"}, {"properties", {{"tag", "second_conflicts"}}}}
+            })}
+    };
+    {
+        std::ofstream out(project_settings.GlobalizePath(world_path), std::ios::binary | std::ios::trunc);
+        out << world_doc.dump(4);
+    }
+
+    auto loaded_world = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(loaded_world.IsValid());
+
+    // Reset static lifecycle counters right before Instantiate().
+    P21LifecycleProbeNode::s_constructed_count = 0;
+    P21LifecycleProbeNode::s_on_instantiated_count = 0;
+
+    Node* world_root = loaded_world->Instantiate();
+    ASSERT_NE(world_root, nullptr);
+
+    // Exactly 4 valid P21LifecycleProbeNode objects should be constructed:
+    // HostProbe, GripperProbe, ValidLocalProbe, and the first DupProbe.
+    // The 3 failed mounts (FailedInstProbe, conflicting BuiltinCam, second DupProbe) MUST NOT be constructed!
+    EXPECT_EQ(P21LifecycleProbeNode::s_constructed_count, 4);
+    EXPECT_EQ(P21LifecycleProbeNode::s_on_instantiated_count, 4);
+
+    Node* robot = world_root->GetNodeOrNull(NodePath("Robot"));
+    ASSERT_NE(robot, nullptr);
+
+    auto* host_probe = Object::PointerCastTo<P21LifecycleProbeNode>(robot->GetNodeOrNull(NodePath("Wrist/HostProbe")));
+    auto* gripper_probe = Object::PointerCastTo<P21LifecycleProbeNode>(
+            robot->GetNodeOrNull(NodePath("Wrist/ValidGripper/GripperProbe")));
+    auto* valid_local_probe = Object::PointerCastTo<P21LifecycleProbeNode>(
+            robot->GetNodeOrNull(NodePath("Wrist/ValidGripper/GripperProbe/ValidLocalProbe")));
+    auto* first_dup = Object::PointerCastTo<P21LifecycleProbeNode>(robot->GetNodeOrNull(NodePath("Wrist/DupProbe")));
+    auto* inherited_cam = Object::PointerCastTo<Camera3D>(robot->GetNodeOrNull(NodePath("Wrist/BuiltinCam")));
+    ASSERT_NE(host_probe, nullptr);
+    ASSERT_NE(gripper_probe, nullptr);
+    ASSERT_NE(valid_local_probe, nullptr);
+    ASSERT_NE(first_dup, nullptr);
+    ASSERT_NE(inherited_cam, nullptr);
+
+    EXPECT_EQ(host_probe->GetTag(), "host_overridden");
+    EXPECT_EQ(gripper_probe->GetTag(), "gripper_overridden");
+    EXPECT_EQ(valid_local_probe->GetTag(), "valid_local");
+    EXPECT_EQ(first_dup->GetTag(), "first_wins");
+    EXPECT_NEAR(inherited_cam->GetFovy(), static_cast<RealType>(42.0), CMP_EPSILON);
+
+    // Strictly paired 1:1 Before/After bulk restore notifications:
+    // - host_probe participates in host's bulk restore once: before==1, after==1
+    // - gripper_probe participates in ValidGripper's bulk restore once (NOT host's!): before==1, after==1
+    // - valid_local_probe and first_dup are local nodes, never receive unmatched After: before==0, after==0
+    EXPECT_EQ(host_probe->before_bulk_count, 1);
+    EXPECT_EQ(host_probe->after_bulk_count, 1);
+    EXPECT_EQ(gripper_probe->before_bulk_count, 1);
+    EXPECT_EQ(gripper_probe->after_bulk_count, 1);
+    EXPECT_EQ(valid_local_probe->before_bulk_count, 0);
+    EXPECT_EQ(valid_local_probe->after_bulk_count, 0);
+    EXPECT_EQ(first_dup->before_bulk_count, 0);
+    EXPECT_EQ(first_dup->after_bulk_count, 0);
+
+    // Exactly 3 unresolved attachments preserved on Robot in document order.
+    const auto& unresolved = robot->GetUnresolvedInstanceAttachments();
+    ASSERT_EQ(unresolved.size(), 3u);
+    EXPECT_EQ(unresolved[0].reason, UnresolvedAttachmentReason::MissingParent);
+    EXPECT_EQ(unresolved[0].node_name, "FailedGripper");
+    EXPECT_EQ(unresolved[0].parent_subpath, NodePath("MissingLink"));
+    EXPECT_EQ(unresolved[1].reason, UnresolvedAttachmentReason::NameConflict);
+    EXPECT_EQ(unresolved[1].node_name, "BuiltinCam");
+    EXPECT_EQ(unresolved[2].reason, UnresolvedAttachmentReason::NameConflict);
+    EXPECT_EQ(unresolved[2].node_name, "DupProbe");
+
+    // Re-saving in Authoring mode preserves all 3 unresolved attachments losslessly across reload.
+    {
+        auto resaved = MakeRef<PackedScene>();
+        ASSERT_TRUE(resaved->Pack(world_root, PackedScene::PackMode::Authoring));
+        ASSERT_TRUE(ResourceSaver::Save(resaved, resaved_world_path));
+    }
+    Object::Delete(world_root);
+
+    auto reloaded_again = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(resaved_world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(reloaded_again.IsValid());
+    P21LifecycleProbeNode::s_constructed_count = 0;
+    Node* world_root_2 = reloaded_again->Instantiate();
+    ASSERT_NE(world_root_2, nullptr);
+    EXPECT_EQ(P21LifecycleProbeNode::s_constructed_count, 4);
+    Node* robot_2 = world_root_2->GetNodeOrNull(NodePath("Robot"));
+    ASSERT_NE(robot_2, nullptr);
+    ASSERT_EQ(robot_2->GetUnresolvedInstanceAttachments().size(), 3u);
+    EXPECT_EQ(robot_2->GetUnresolvedInstanceAttachments()[0].node_name, "FailedGripper");
+    EXPECT_EQ(robot_2->GetUnresolvedInstanceAttachments()[1].node_name, "BuiltinCam");
+    EXPECT_EQ(robot_2->GetUnresolvedInstanceAttachments()[2].node_name, "DupProbe");
+    Object::Delete(world_root_2);
+
+    // Cyclic in-memory PackedScene dependency must fail cleanly without stack overflow.
+    auto cycle_a = MakeRef<PackedScene>();
+    auto cycle_b = MakeRef<PackedScene>();
+    SceneState::NodeData node_a;
+    node_a.type = "Node3D";
+    node_a.name = "A";
+    node_a.parent = -1;
+    node_a.instance = cycle_b;
+    cycle_a->GetState()->AddNode(node_a);
+
+    SceneState::NodeData node_b;
+    node_b.type = "Node3D";
+    node_b.name = "B";
+    node_b.parent = -1;
+    node_b.instance = cycle_a;
+    cycle_b->GetState()->AddNode(node_b);
+
+    EXPECT_EQ(cycle_a->Instantiate(), nullptr);
+    cycle_a->GetState()->Clear();
+    cycle_b->GetState()->Clear();
+}
+
+TEST_F(TestResourceFormatScene, p21a3_motion_mode_robot_with_local_children_and_nested_motion_gripper_zero_double_offset) {
+    using namespace gobot;
+
+    const std::string arm_path = "res://p21a3_motion_arm.jscn";
+    const std::string gripper_path = "res://p21a3_motion_gripper.jscn";
+    const std::string world_path = "res://p21a3_motion_world.jscn";
+
+    // Source Arm saved in Motion mode with prismatic joint displaced by +0.4 along +X.
+    {
+        auto* arm = Object::New<Robot3D>();
+        arm->SetName("Arm");
+        auto* joint = Object::New<Joint3D>();
+        joint->SetName("ArmJoint");
+        joint->SetJointType(JointType::Prismatic);
+        joint->SetAxis(Vector3(1.0, 0.0, 0.0));
+        joint->SetLowerLimit(static_cast<RealType>(-2.0));
+        joint->SetUpperLimit(static_cast<RealType>(2.0));
+        joint->SetMotionReferencePosition(static_cast<RealType>(0.0));
+        arm->AddChild(joint);
+
+        auto* wrist = Object::New<Link3D>();
+        wrist->SetName("WristLink");
+        wrist->SetPosition(Vector3(1.0, 0.0, 0.0));
+        joint->AddChild(wrist);
+
+        arm->SetMode(RobotMode::Motion);
+        joint->SetJointPosition(static_cast<RealType>(0.4));
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(arm));
+        ASSERT_TRUE(ResourceSaver::Save(packed, arm_path));
+        Object::Delete(arm);
+    }
+
+    // Source Gripper saved in Motion mode with prismatic finger displaced by +0.2 along +Y.
+    {
+        auto* gripper = Object::New<Robot3D>();
+        gripper->SetName("Gripper");
+        auto* finger_joint = Object::New<Joint3D>();
+        finger_joint->SetName("FingerJoint");
+        finger_joint->SetJointType(JointType::Prismatic);
+        finger_joint->SetAxis(Vector3(0.0, 1.0, 0.0));
+        finger_joint->SetLowerLimit(static_cast<RealType>(-1.0));
+        finger_joint->SetUpperLimit(static_cast<RealType>(1.0));
+        finger_joint->SetMotionReferencePosition(static_cast<RealType>(0.0));
+        gripper->AddChild(finger_joint);
+
+        auto* finger = Object::New<Link3D>();
+        finger->SetName("FingerLink");
+        finger->SetPosition(Vector3(0.0, 0.5, 0.0));
+        finger_joint->AddChild(finger);
+
+        gripper->SetMode(RobotMode::Motion);
+        finger_joint->SetJointPosition(static_cast<RealType>(0.2));
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(gripper));
+        ASSERT_TRUE(ResourceSaver::Save(packed, gripper_path));
+        Object::Delete(gripper);
+    }
+
+    auto arm_asset = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(arm_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    auto gripper_asset = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(gripper_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(arm_asset.IsValid());
+    ASSERT_TRUE(gripper_asset.IsValid());
+
+    // Author World: switch Arm to Assembly briefly to attach local children at exact assembly poses,
+    // then return Arm to its inherited Motion state (no overrides on Arm at all!).
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+        auto* arm_inst = Object::PointerCastTo<Robot3D>(arm_asset->Instantiate());
+        ASSERT_NE(arm_inst, nullptr);
+        arm_inst->SetSceneInstance(arm_asset);
+        world->AddChild(arm_inst);
+        ASSERT_EQ(arm_inst->GetMode(), RobotMode::Motion);
+
+        // Temporarily switch to Assembly to place local attachments cleanly in assembly coordinates.
+        arm_inst->SetMode(RobotMode::Assembly);
+
+        Node* arm_joint = arm_inst->GetNodeOrNull(NodePath("ArmJoint"));
+        Node* wrist_link = arm_inst->GetNodeOrNull(NodePath("ArmJoint/WristLink"));
+        ASSERT_NE(arm_joint, nullptr);
+        ASSERT_NE(wrist_link, nullptr);
+
+        // Direct local child under Joint3D (tests Joint3D::AddChildNotify double-offset regression!).
+        auto* joint_cam = Object::New<Camera3D>();
+        joint_cam->SetName("JointMountCam");
+        joint_cam->SetPosition(Vector3(0.5, 0.0, 0.25));
+        arm_joint->AddChild(joint_cam);
+
+        // Local child under driven Link3D.
+        auto* wrist_cam = Object::New<Camera3D>();
+        wrist_cam->SetName("WristCam");
+        wrist_cam->SetPosition(Vector3(0.0, 0.0, 0.3));
+        wrist_link->AddChild(wrist_cam);
+
+        // Local nested Motion-mode Robot3D gripper under WristLink.
+        auto* gripper_inst = Object::PointerCastTo<Robot3D>(gripper_asset->Instantiate());
+        ASSERT_NE(gripper_inst, nullptr);
+        gripper_inst->SetSceneInstance(gripper_asset);
+        ASSERT_TRUE(gripper_inst->SetPropertyOverride(
+                NodePath("."), "position", Variant(Vector3(0.25, 0.0, 0.0))));
+        wrist_link->AddChild(gripper_inst);
+
+        arm_inst->SetMode(RobotMode::Motion);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(world, PackedScene::PackMode::Authoring));
+        ASSERT_TRUE(ResourceSaver::Save(packed, world_path));
+        Object::Delete(world);
+    }
+
+    // Reload World from disk and verify ZERO double motion offset.
+    auto reloaded_world = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(reloaded_world.IsValid());
+    Node* world_root = reloaded_world->Instantiate();
+    ASSERT_NE(world_root, nullptr);
+
+    auto* arm = Object::PointerCastTo<Robot3D>(world_root->GetNodeOrNull(NodePath("Arm")));
+    auto* wrist_link = Object::PointerCastTo<Link3D>(world_root->GetNodeOrNull(NodePath("Arm/ArmJoint/WristLink")));
+    auto* joint_cam = Object::PointerCastTo<Camera3D>(world_root->GetNodeOrNull(NodePath("Arm/ArmJoint/JointMountCam")));
+    auto* wrist_cam = Object::PointerCastTo<Camera3D>(world_root->GetNodeOrNull(NodePath("Arm/ArmJoint/WristLink/WristCam")));
+    auto* gripper = Object::PointerCastTo<Robot3D>(world_root->GetNodeOrNull(NodePath("Arm/ArmJoint/WristLink/Gripper")));
+    auto* finger = Object::PointerCastTo<Link3D>(
+            world_root->GetNodeOrNull(NodePath("Arm/ArmJoint/WristLink/Gripper/FingerJoint/FingerLink")));
+    ASSERT_NE(arm, nullptr);
+    ASSERT_NE(wrist_link, nullptr);
+    ASSERT_NE(joint_cam, nullptr);
+    ASSERT_NE(wrist_cam, nullptr);
+    ASSERT_NE(gripper, nullptr);
+    ASSERT_NE(finger, nullptr);
+
+    EXPECT_EQ(arm->GetMode(), RobotMode::Motion);
+    EXPECT_EQ(gripper->GetMode(), RobotMode::Motion);
+
+    // Motion pose: ArmJoint displaced +0.4 along +X (applied ONCE, never +0.8!).
+    EXPECT_TRUE(wrist_link->GetPosition().isApprox(Vector3(1.4, 0.0, 0.0), 1.0e-5))
+            << "wrist_link pos=" << wrist_link->GetPosition().transpose();
+    EXPECT_TRUE(joint_cam->GetPosition().isApprox(Vector3(0.9, 0.0, 0.25), 1.0e-5))
+            << "joint_cam pos=" << joint_cam->GetPosition().transpose();
+    EXPECT_TRUE(wrist_cam->GetPosition().isApprox(Vector3(0.0, 0.0, 0.3), 1.0e-5));
+    EXPECT_TRUE(gripper->GetPosition().isApprox(Vector3(0.25, 0.0, 0.0), 1.0e-5));
+    // Gripper's own FingerJoint displaced +0.2 along +Y (0.5 + 0.2 = 0.7, applied ONCE!).
+    EXPECT_TRUE(finger->GetPosition().isApprox(Vector3(0.0, 0.7, 0.0), 1.0e-5))
+            << "finger pos=" << finger->GetPosition().transpose();
+
+    // Switching outer Arm back to Assembly restores exact assembly poses of Arm's direct
+    // children WITHOUT disturbing independent Gripper's Motion mode or finger pose!
+    arm->SetMode(RobotMode::Assembly);
+    EXPECT_TRUE(wrist_link->GetPosition().isApprox(Vector3(1.0, 0.0, 0.0), 1.0e-5));
+    EXPECT_TRUE(joint_cam->GetPosition().isApprox(Vector3(0.5, 0.0, 0.25), 1.0e-5))
+            << "assembly joint_cam pos=" << joint_cam->GetPosition().transpose();
+    EXPECT_EQ(gripper->GetMode(), RobotMode::Motion);
+    EXPECT_TRUE(finger->GetPosition().isApprox(Vector3(0.0, 0.7, 0.0), 1.0e-5));
+
+    // Also verify Motion mode + joint_position override on Arm (0.7) with local attachments.
+    arm->SetMode(RobotMode::Motion);
+    ASSERT_TRUE(arm->SetPropertyOverride(
+            NodePath("ArmJoint"), "joint_position", Variant(static_cast<RealType>(0.7))));
+    EXPECT_TRUE(joint_cam->GetPosition().isApprox(Vector3(1.2, 0.0, 0.25), 1.0e-5));
+
+    const std::string world_override_path = "res://p21a3_motion_world_override.jscn";
+    {
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(world_root, PackedScene::PackMode::Authoring));
+        ASSERT_TRUE(ResourceSaver::Save(packed, world_override_path));
+    }
+    Object::Delete(world_root);
+
+    auto reloaded_override = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_override_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(reloaded_override.IsValid());
+    Node* world_root_2 = reloaded_override->Instantiate();
+    ASSERT_NE(world_root_2, nullptr);
+    auto* arm_2 = Object::PointerCastTo<Robot3D>(world_root_2->GetNodeOrNull(NodePath("Arm")));
+    auto* joint_cam_2 = Object::PointerCastTo<Camera3D>(world_root_2->GetNodeOrNull(NodePath("Arm/ArmJoint/JointMountCam")));
+    ASSERT_NE(arm_2, nullptr);
+    ASSERT_NE(joint_cam_2, nullptr);
+    EXPECT_TRUE(joint_cam_2->GetPosition().isApprox(Vector3(1.2, 0.0, 0.25), 1.0e-5));
+    arm_2->SetMode(RobotMode::Assembly);
+    EXPECT_TRUE(joint_cam_2->GetPosition().isApprox(Vector3(0.5, 0.0, 0.25), 1.0e-5));
+    Object::Delete(world_root_2);
 }
