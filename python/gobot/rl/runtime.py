@@ -751,6 +751,21 @@ class NativeLocomotionBatchBackend:
             float(min_magnitude),
         )
 
+    def set_command_stand_exit_run_sampling(
+        self,
+        *,
+        stand_exit_run_prob: float,
+        velocity_x_range: Sequence[float],
+    ) -> None:
+        self._require_view()
+        setter = getattr(self._view, "set_command_stand_exit_run_sampling", None)
+        if setter is None:
+            raise RuntimeError("Gobot native locomotion batch view has no stand-exit run command sampler")
+        setter(
+            float(stand_exit_run_prob),
+            (float(velocity_x_range[0]), float(velocity_x_range[1])),
+        )
+
     def set_stepping_gate_debounce(self, debounce_s: float) -> None:
         self._require_view()
         setter = getattr(self._view, "set_stepping_gate_debounce", None)

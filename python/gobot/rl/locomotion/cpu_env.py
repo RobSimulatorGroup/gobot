@@ -538,6 +538,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         self.profile_step_counter += 1
         self._sync_low_speed_straight_sampling()
         self._sync_low_speed_sampling()
+        self._sync_stand_exit_run_sampling()
         motion_before = None
         if self._motion_spec is not None:
             from .motion import motion_features
@@ -1307,6 +1308,8 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         self._applied_low_speed_straight_prob = self._effective_low_speed_straight_prob()
         self._applied_low_speed_prob = None
         self._sync_low_speed_sampling(force=True)
+        self._applied_stand_exit_run_prob = None
+        self._sync_stand_exit_run_sampling(force=True)
         self._apply_command_curriculum()
 
     def _effective_low_speed_straight_prob(self) -> float:
@@ -1371,6 +1374,34 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         )
         self._applied_low_speed_prob = prob
 
+    def _effective_stand_exit_run_prob(self) -> float:
+        command_cfg = self.cfg_obj.command
+        prob = float(command_cfg.stand_exit_run_prob)
+        if prob <= 0.0:
+            return 0.0
+        if (
+            command_cfg.stand_exit_run_start_step > 0
+            and self.common_step_counter < command_cfg.stand_exit_run_start_step
+        ):
+            return 0.0
+        return prob
+
+    def _sync_stand_exit_run_sampling(self, *, force: bool = False) -> None:
+        if not hasattr(self, "backend"):
+            return
+        prob = self._effective_stand_exit_run_prob()
+        if not force and getattr(self, "_applied_stand_exit_run_prob", None) == prob:
+            return
+        command_cfg = self.cfg_obj.command
+        if prob <= 0.0 and not hasattr(getattr(self.backend, "_view", None), "set_command_stand_exit_run_sampling"):
+            self._applied_stand_exit_run_prob = 0.0
+            return
+        self.backend.set_command_stand_exit_run_sampling(
+            stand_exit_run_prob=prob,
+            velocity_x_range=command_cfg.stand_exit_run_velocity_x,
+        )
+        self._applied_stand_exit_run_prob = prob
+
     def _initialize_spawn_assignments(self) -> None:
         rows, cols = self._spawn_grid_shape
         if rows <= 0 or cols <= 0:
@@ -1430,6 +1461,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             )
             self._sync_low_speed_straight_sampling()
             self._sync_low_speed_sampling()
+            self._sync_stand_exit_run_sampling()
 
     def _reset_all(self):
         env_ids = np.arange(self.num_envs, dtype=np.int64)

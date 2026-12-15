@@ -29,6 +29,9 @@ class UniformVelocityCommandCfg:
     rel_run_envs: float = 0.0
     rel_turn_in_place_envs: float = 0.0
     stand_exit_turn_in_place_prob: float = 0.0
+    stand_exit_run_prob: float = 0.0
+    stand_exit_run_velocity_x: tuple[float, float] = (1.2, 2.2)
+    stand_exit_run_start_step: int = 0
     turn_in_place_deadband: float = 0.2
     rel_low_speed_straight_envs: float = 0.0
     low_speed_straight_speed_range: tuple[float, float] = (0.08, 0.25)
@@ -63,6 +66,7 @@ class UniformVelocityCommandCfg:
         for name in (
             "rel_turn_in_place_envs",
             "stand_exit_turn_in_place_prob",
+            "stand_exit_run_prob",
             "rel_low_speed_straight_envs",
             "rel_low_speed_envs",
             "low_speed_straight_backward_prob",
@@ -93,6 +97,12 @@ class UniformVelocityCommandCfg:
             or self.low_speed_start_step < 0
         ):
             raise ValueError("low_speed_start_step must be a non-negative integer")
+        if (
+            isinstance(self.stand_exit_run_start_step, bool)
+            or not isinstance(self.stand_exit_run_start_step, int)
+            or self.stand_exit_run_start_step < 0
+        ):
+            raise ValueError("stand_exit_run_start_step must be a non-negative integer")
         if len(self.low_speed_mode_probabilities) != 4:
             raise ValueError("low_speed_mode_probabilities must contain four probabilities")
         mode_probs = tuple(float(v) for v in self.low_speed_mode_probabilities)
@@ -102,6 +112,7 @@ class UniformVelocityCommandCfg:
             raise ValueError("low_speed_mode_probabilities must be finite, nonnegative and sum to one")
         self.low_speed_mode_probabilities = mode_probs
         for name in (
+            "stand_exit_run_velocity_x",
             "low_speed_straight_range",
             "low_speed_turn_range",
             "low_speed_lateral_range",

@@ -417,7 +417,7 @@ class TrainingStatistics:
         self.low_speed_straight_sum = torch.zeros(1, device=device)
         self.low_speed_straight_signed_sums = torch.zeros(2, device=device)
         self.exact_low_speed_sums = torch.zeros(3, device=device)
-        self.stand_exit_detail_sums = torch.zeros(6, device=device)
+        self.stand_exit_detail_sums = torch.zeros(7, device=device)
         self._has_command_stats = False
         self._has_command_band_stats = False
         self._has_low_speed_straight_stats = False
@@ -517,13 +517,15 @@ class TrainingStatistics:
             )
         if 'stand_exit_detail_events' in stats and stats['stand_exit_detail_events'] is not None:
             self._has_stand_exit_detail_stats = True
-            self.stand_exit_detail_sums.add_(
-                torch.as_tensor(
-                    stats['stand_exit_detail_events'],
-                    device=self.stand_exit_detail_sums.device,
-                    dtype=torch.float32,
-                ).reshape(6)
-            )
+            raw_sed = torch.as_tensor(
+                stats['stand_exit_detail_events'],
+                device=self.stand_exit_detail_sums.device,
+                dtype=torch.float32,
+            ).reshape(-1)
+            if raw_sed.numel() == 6:
+                self.stand_exit_detail_sums[:6].add_(raw_sed)
+            else:
+                self.stand_exit_detail_sums.add_(raw_sed.reshape(7))
         if 'low_speed_kernel_sums' in stats and stats['low_speed_kernel_sums'] is not None:
             self._has_low_speed_stats = True
             self.low_speed_sums.add_(torch.as_tensor(stats['low_speed_kernel_sums'], device=self.low_speed_sums.device, dtype=torch.float32))
@@ -667,6 +669,7 @@ class TrainingStatistics:
             log['Command/stand_exit_slow_bwd'] = int(round(sed[3]))
             log['Command/stand_exit_slow_lat'] = int(round(sed[4]))
             log['Command/stand_exit_run'] = int(round(sed[5]))
+            log['Command/stand_exit_pure_run'] = int(round(sed[6]))
         if self._has_low_speed_stats:
             ls_sums = distributed.reduce(self.low_speed_sums)
             ls_max = distributed.reduce(self.low_speed_max, maximum=True)

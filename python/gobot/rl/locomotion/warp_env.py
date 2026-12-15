@@ -689,7 +689,7 @@ class WarpVelocityEnv:
             3, dtype=torch.float32, device=self._torch_device
         )
         self._step_stand_exit_detail_events = torch.zeros(
-            6, dtype=torch.float32, device=self._torch_device
+            7, dtype=torch.float32, device=self._torch_device
         )
         self._training_command_metrics = None
         self._training_command_band_sums = None
@@ -1613,6 +1613,37 @@ class WarpVelocityEnv:
         self._is_run_env[turn_ids] = False
         self._is_turn_in_place_env[turn_ids] = True
 
+    def _effective_stand_exit_run_prob(self) -> float:
+        cfg = self.cfg_obj.command
+        prob = float(cfg.stand_exit_run_prob)
+        if prob <= 0.0:
+            return 0.0
+        if (
+            cfg.stand_exit_run_start_step > 0
+            and self.common_step_counter < cfg.stand_exit_run_start_step
+        ):
+            return 0.0
+        return prob
+
+    def _sample_stand_exit_run(self, run_ids: torch.Tensor) -> None:
+        if run_ids.numel() == 0:
+            return
+        cfg = self.cfg_obj.command
+        _, x_max = sorted(float(v) for v in cfg.ranges.lin_vel_x)
+        lo, hi = sorted(float(v) for v in cfg.stand_exit_run_velocity_x)
+        hi = min(hi, max(0.0, x_max))
+        if hi < lo:
+            return
+        count = int(run_ids.numel())
+        self._command[run_ids, 0] = self._uniform((count,), lo, hi)
+        self._command[run_ids, 1:] = 0.0
+        self._command_world[run_ids] = self._command[run_ids]
+        self._is_heading_env[run_ids] = False
+        self._is_world_env[run_ids] = False
+        self._is_forward_env[run_ids] = False
+        self._is_run_env[run_ids] = True
+        self._is_turn_in_place_env[run_ids] = False
+
     def _effective_low_speed_straight_prob(self) -> float:
         cfg = self.cfg_obj.command
         prob = float(cfg.rel_low_speed_straight_envs)
@@ -1940,14 +1971,15 @@ class WarpVelocityEnv:
             self._command_world[run_ids] = self._command[run_ids]
             self._is_heading_env[run_ids] = False
             self._is_world_env[run_ids] = False
+        running_allowed = None
         if self.cfg_obj.running_terrain_types:
-            allowed = running_terrain_allowed_mask(
+            running_allowed = running_terrain_allowed_mask(
                 self._terrain_types[env_ids],
                 self._terrain_levels[env_ids],
                 allowed_types=self.cfg_obj.running_terrain_types,
                 max_running_level=self.cfg_obj.max_running_terrain_level,
             )
-            walking_ids = env_ids[~allowed]
+            walking_ids = env_ids[~running_allowed]
             self._command[walking_ids, 0] = self._command[walking_ids, 0].clamp(max=1.2)
             self._is_run_env[walking_ids] = False
         if cfg.rel_turn_in_place_envs > 0.0:
@@ -1970,6 +2002,20 @@ class WarpVelocityEnv:
                             wz = self._command[stand_exit_ids, 2]
                             self._step_command_events[1].add_((wz > 0.0).sum().to(torch.float32))
                             self._step_command_events[2].add_((wz < 0.0).sum().to(torch.float32))
+            stand_exit_run_prob = self._effective_stand_exit_run_prob()
+            if stand_exit_run_prob > 0.0:
+                _, x_max = sorted(float(v) for v in cfg.ranges.lin_vel_x)
+                run_lo, _ = sorted(float(v) for v in cfg.stand_exit_run_velocity_x)
+                if max(0.0, x_max) >= run_lo:
+                    run_eligible_mask = eligible_mask & (~self._is_turn_in_place_env[env_ids])
+                    if running_allowed is not None:
+                        run_eligible_mask = run_eligible_mask & running_allowed
+                    run_eligible_ids = env_ids[run_eligible_mask]
+                    if run_eligible_ids.numel() > 0:
+                        draw = self._uniform((int(run_eligible_ids.numel()),), 0.0, 1.0) <= stand_exit_run_prob
+                        stand_exit_run_ids = run_eligible_ids[draw]
+                        if stand_exit_run_ids.numel() > 0:
+                            self._sample_stand_exit_run(stand_exit_run_ids)
         low_speed_prob = self._effective_low_speed_straight_prob()
         if low_speed_prob > 0.0:
             eligible_mask = (
@@ -2032,6 +2078,9 @@ class WarpVelocityEnv:
                 )
                 self._step_stand_exit_detail_events[5].add_(
                     (vx_se > 1.2).sum().to(torch.float32)
+                )
+                self._step_stand_exit_detail_events[6].add_(
+                    ((vx_se > 1.2) & vy0 & wz0).sum().to(torch.float32)
                 )
         self._target_command[env_ids] = self._command[env_ids]
         self._command_counter[env_ids] += 1

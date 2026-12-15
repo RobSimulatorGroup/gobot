@@ -535,6 +535,14 @@ public:
                 static_cast<RealType>(min_magnitude));
     }
 
+    void SetCommandStandExitRunSampling(double stand_exit_run_prob,
+                                        const std::array<double, 2>& velocity_x_range) {
+        batch_runtime_.CommandRuntime().SetStandExitRunSampling(
+                static_cast<RealType>(stand_exit_run_prob),
+                {static_cast<RealType>(velocity_x_range[0]),
+                 static_cast<RealType>(velocity_x_range[1])});
+    }
+
     void SetSteppingGateDebounce(double debounce_s) {
         batch_runtime_.SetSteppingGateDebounce(static_cast<RealType>(debounce_s));
     }
@@ -1333,6 +1341,10 @@ void RegisterManualLocomotionBatchBindings(py::module_& module, PyAppContextClas
                  py::arg("mixed_lin_vel_y"),
                  py::arg("mixed_ang_vel_z"),
                  py::arg("min_magnitude"))
+            .def("set_command_stand_exit_run_sampling",
+                 &PyLocomotionBatchView::SetCommandStandExitRunSampling,
+                 py::arg("stand_exit_run_prob"),
+                 py::arg("velocity_x_range"))
             .def("set_stepping_gate_debounce",
                  &PyLocomotionBatchView::SetSteppingGateDebounce,
                  py::arg("debounce_s"))

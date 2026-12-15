@@ -129,6 +129,8 @@ void LocomotionCommandRuntime::Configure(const LocomotionCommandConfig& config) 
     config_.turn_in_place_environment_ratio = ClampRatio(config.turn_in_place_environment_ratio);
     config_.stand_exit_turn_in_place_probability =
             ClampRatio(config.stand_exit_turn_in_place_probability);
+    SetStandExitRunSampling(config.stand_exit_run_probability,
+                            config.stand_exit_run_velocity_x);
     SetLowSpeedStraightSampling(config.low_speed_straight_environment_ratio,
                                 config.low_speed_straight_speed_range);
     SetLowSpeedSampling(config.low_speed_environment_ratio,
@@ -247,6 +249,26 @@ void LocomotionCommandRuntime::SetLowSpeedSampling(
     config_.low_speed_mixed_linear_velocity_y = mixed_linear_velocity_y;
     config_.low_speed_mixed_angular_velocity_z = mixed_angular_velocity_z;
     config_.low_speed_min_magnitude = min_magnitude;
+}
+
+void LocomotionCommandRuntime::SetStandExitRunSampling(
+        RealType stand_exit_run_probability,
+        const std::array<RealType, 2>& velocity_x_range) {
+    if (!std::isfinite(stand_exit_run_probability) ||
+        stand_exit_run_probability < 0.0 ||
+        stand_exit_run_probability > 1.0) {
+        throw std::invalid_argument(
+                "stand_exit_run_probability must be finite and within [0, 1]");
+    }
+    if (!std::isfinite(velocity_x_range[0]) ||
+        !std::isfinite(velocity_x_range[1]) ||
+        velocity_x_range[0] <= 0.0 ||
+        velocity_x_range[1] < velocity_x_range[0]) {
+        throw std::invalid_argument(
+                "stand_exit_run_velocity_x must satisfy 0 < min <= max");
+    }
+    config_.stand_exit_run_probability = ClampRatio(stand_exit_run_probability);
+    config_.stand_exit_run_velocity_x = velocity_x_range;
 }
 
 bool LocomotionCommandRuntime::IsConfigured() const {
@@ -619,6 +641,27 @@ void LocomotionCommandRuntime::SampleLowSpeedModes(std::size_t environment_index
     turn_in_place_environment_mask_[environment_index] = (mode == 1) ? 1 : 0;
 }
 
+void LocomotionCommandRuntime::SampleStandExitRun(std::size_t environment_index) {
+    const std::size_t offset = environment_index * kCommandDimension;
+    const float max_x = std::max(0.0f, ranges_[LinearVelocityXMax]);
+    const float lo = static_cast<float>(config_.stand_exit_run_velocity_x[0]);
+    const float hi = std::min(static_cast<float>(config_.stand_exit_run_velocity_x[1]), max_x);
+    if (hi < lo) {
+        return;
+    }
+    commands_[offset + 0] = Uniform(environment_index, lo, hi);
+    commands_[offset + 1] = 0.0f;
+    commands_[offset + 2] = 0.0f;
+    for (std::size_t axis = 0; axis < kCommandDimension; ++axis) {
+        world_commands_[offset + axis] = commands_[offset + axis];
+    }
+    heading_environment_mask_[environment_index] = 0;
+    world_environment_mask_[environment_index] = 0;
+    forward_environment_mask_[environment_index] = 0;
+    run_environment_mask_[environment_index] = 1;
+    turn_in_place_environment_mask_[environment_index] = 0;
+}
+
 void LocomotionCommandRuntime::UpdateTransitionState(
         std::size_t environment_index,
         bool is_reset,
@@ -812,6 +855,17 @@ void LocomotionCommandRuntime::Resample(std::size_t environment_index, bool is_r
         if (Uniform(environment_index, 0.0f, 1.0f) <=
             static_cast<float>(config_.stand_exit_turn_in_place_probability)) {
             SampleTurnInPlace(environment_index);
+        }
+    }
+    if (!is_reset &&
+        config_.stand_exit_run_probability > 0.0 &&
+        previous_standing &&
+        standing_environment_mask_[environment_index] == 0 &&
+        turn_in_place_environment_mask_[environment_index] == 0 &&
+        ranges_[LinearVelocityXMax] >= static_cast<float>(config_.stand_exit_run_velocity_x[0])) {
+        if (Uniform(environment_index, 0.0f, 1.0f) <=
+            static_cast<float>(config_.stand_exit_run_probability)) {
+            SampleStandExitRun(environment_index);
         }
     }
     if (config_.low_speed_straight_environment_ratio > 0.0 &&
