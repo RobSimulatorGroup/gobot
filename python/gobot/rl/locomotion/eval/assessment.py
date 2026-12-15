@@ -277,7 +277,16 @@ def evaluate(checkpoint, output, *, steps=None, count=None, seed=71, final=False
     if robust:
         cfg.domain_randomization.enabled=True
         cfg.push_enabled=True
-    cfg.scene_path=task_config(replace(exp,stage=terrain),play=True).scene_path
+    default_terrain = 'flat' if exp.stage.startswith('flat') else 'rough'
+    if (
+        terrain == default_terrain
+        and manifest is not None
+        and getattr(manifest, 'scene_path', None)
+        and (Path(cfg.project_path) / str(manifest.scene_path).removeprefix('res://')).is_file()
+    ):
+        cfg.scene_path = str(manifest.scene_path)
+    else:
+        cfg.scene_path = task_config(replace(exp, stage=terrain), play=True).scene_path
     folder=Path(cfg.project_path)/'assets/evaluation'/Path(output).stem
     seconds=(steps or exp.eval_steps)*.02
     cfg.scene_path=evaluation_scene(cfg,folder,seed,continuous=terrain=='flat',seconds=seconds,slope=slope)

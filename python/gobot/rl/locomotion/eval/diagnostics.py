@@ -2157,6 +2157,12 @@ def _build_env_cfg_for_manifest(
     cfg.spawn_jitter = 0.0
     if terrain == "flat":
         cfg.scene_path = task_config(Experiment(robot=exp.robot, stage="flat"), play=True).scene_path
+    elif (
+        not exp.stage.startswith("flat")
+        and getattr(manifest, "scene_path", None)
+        and (Path(cfg.project_path) / str(manifest.scene_path).removeprefix("res://")).is_file()
+    ):
+        cfg.scene_path = str(manifest.scene_path)
     else:
         cfg.scene_path = task_config(Experiment(robot=exp.robot, stage="rough"), play=True).scene_path
     return exp, cfg

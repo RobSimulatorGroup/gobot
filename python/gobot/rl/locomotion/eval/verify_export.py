@@ -37,7 +37,7 @@ def verify_export(checkpoint, output, *, project_path=None):
     cfg = task_config(Experiment(**payload['infos']['experiment']), play=True)
     if project_path is not None:
         cfg.project_path = Path(project_path).resolve()
-    apply_manifest_runtime_overrides(cfg, manifest, play=True)
+    apply_manifest_runtime_overrides(cfg, manifest, play=True, restore_scene_path=True)
     fixed_commands(cfg)
     env = make_velocity_env(cfg, num_envs=2, backend='mujoco-cpu', collect_step_extras=False)
     try:

@@ -409,6 +409,32 @@ class LocomotionSymmetrySpec:
         return self._mirror_by_spec(obs, self.critic_spec)
 
 
+def _authored_height_scan_offsets(robot: Any, sensor_name: str) -> tuple[tuple[float, float, float], ...] | None:
+    """Derive yaw-aligned grid/sample ray offsets from an authored robot node (for CPU envs)."""
+    if robot is None:
+        return None
+    import gobot
+    from gobot.rl.common.scene_utils import find_node_by_name
+
+    node = find_node_by_name(robot, sensor_name)
+    if node is None:
+        return None
+    if getattr(node, "pattern_mode", None) == gobot.RayPatternMode.Grid:
+        size = tuple(float(v) for v in node.grid_size)
+        res = float(node.grid_resolution)
+        x = np.arange(-size[0] / 2.0, size[0] / 2.0 + res * 0.5, res)
+        y = np.arange(-size[1] / 2.0, size[1] / 2.0 + res * 0.5, res)
+        grid_x, grid_y = np.meshgrid(x, y, indexing="xy")
+        return tuple(
+            (float(px), float(py), 0.0)
+            for px, py in zip(grid_x.reshape(-1), grid_y.reshape(-1), strict=True)
+        )
+    sample_offsets = getattr(node, "sample_offsets", None)
+    if sample_offsets:
+        return tuple(tuple(float(v) for v in pt) for pt in sample_offsets)
+    return None
+
+
 def _unwrap_locomotion_env(env: Any) -> tuple[Any, Any]:
     """Return ``(obs_env, core_env)`` stripping RslRlVecEnvWrapper and HistoryVelocityEnv."""
     cur = env
@@ -461,10 +487,14 @@ def symmetry_spec_from_env(env: Any) -> LocomotionSymmetrySpec:
         if isinstance(runtimes, Mapping) and sensor_name in runtimes:
             height_idx = derive_height_scan_mirror_map(runtimes[sensor_name].spec.local_offsets)
         else:
-            raise ValueError(
-                f"height_scan is present in observations but {sensor_name!r} raycast offsets "
-                "are unavailable to derive an exact sagittal flip"
-            )
+            authored_offsets = _authored_height_scan_offsets(getattr(core, "robot", None), sensor_name)
+            if authored_offsets is not None:
+                height_idx = derive_height_scan_mirror_map(authored_offsets)
+            else:
+                raise ValueError(
+                    f"height_scan is present in observations but {sensor_name!r} raycast offsets "
+                    "are unavailable to derive an exact sagittal flip"
+                )
 
     spec = LocomotionSymmetrySpec(
         actor_spec=actor_spec,

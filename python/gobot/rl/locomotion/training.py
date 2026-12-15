@@ -20,7 +20,11 @@ from gobot.rl import RslRlVecEnvWrapper
 from gobot.rl.common.io import atomic_json
 from gobot.rl.locomotion import make_velocity_env
 from gobot.rl.locomotion.ops.budget import TrainingBudget
-from gobot.rl.locomotion.manifest import build_policy_manifest, validate_policy
+from gobot.rl.locomotion.manifest import (
+    build_policy_manifest,
+    validate_obs_expansion_source,
+    validate_policy,
+)
 from gobot.rl.locomotion.ppo import rsl_rl_train_cfg
 from gobot.rl.locomotion.motion import MotionPriorCfg, ReferenceStateInitializer
 from gobot.rl.policy import POLICY_MANIFEST_KEY, policy_manifest_from_checkpoint, write_policy_manifest_sidecar
@@ -539,8 +543,162 @@ def _evaluate_checkpoint(exp, candidate, output, *, distributed, backend, budget
             stream.close()
 
 
+def expand_actor_state_dict_for_obs_prefix(
+    source_actor_state: dict[str, torch.Tensor],
+    target_actor_state: dict[str, torch.Tensor],
+    *,
+    source_obs_dim: int,
+    target_obs_dim: int,
+    normalizer_max_count: int = 1_000_000,
+) -> dict[str, torch.Tensor]:
+    """Migrate a prefix-compatible actor state_dict into an expanded observation space.
+
+    The first MLP layer copies columns ``[:, :source_obs_dim]`` verbatim and zero-initializes
+    the newly appended columns ``[:, source_obs_dim:target_obs_dim]`` so step-0 deterministic
+    actions match the source policy regardless of appended values. The freshly initialized
+    action distribution parameters from ``target_actor_state`` are preserved so warm-start
+    and from-scratch runs share an identical exploration schedule. Observation normalizer
+    statistics are copied for ``[:source_obs_dim]`` and ``count`` is capped at
+    ``normalizer_max_count`` so new dimensions can adapt smoothly.
+    """
+    if source_obs_dim <= 0 or target_obs_dim <= source_obs_dim:
+        raise ValueError(
+            f"invalid obs expansion dimensions: source={source_obs_dim}, target={target_obs_dim}"
+        )
+    if isinstance(normalizer_max_count, bool) or int(normalizer_max_count) < 1:
+        raise ValueError("normalizer_max_count must be a positive integer")
+    src_keys = set(source_actor_state.keys())
+    dst_keys = set(target_actor_state.keys())
+    if src_keys != dst_keys:
+        raise ValueError(
+            f"actor_state_dict keys mismatch for obs expansion: "
+            f"missing={sorted(dst_keys - src_keys)}, extra={sorted(src_keys - dst_keys)}"
+        )
+
+    expanded: dict[str, torch.Tensor] = {}
+    for key, dst in target_actor_state.items():
+        if key.startswith("distribution."):
+            expanded[key] = dst.clone()
+            continue
+        src = source_actor_state[key]
+        if key == "mlp.0.weight":
+            if (
+                src.ndim != 2
+                or dst.ndim != 2
+                or src.shape[0] != dst.shape[0]
+                or src.shape[1] != source_obs_dim
+                or dst.shape[1] != target_obs_dim
+            ):
+                raise ValueError(
+                    f"incompatible mlp.0.weight shapes for obs expansion: "
+                    f"source={tuple(src.shape)}, target={tuple(dst.shape)}"
+                )
+            weight = torch.zeros_like(dst)
+            weight[:, :source_obs_dim].copy_(src.to(device=dst.device, dtype=dst.dtype))
+            expanded[key] = weight
+        elif key in ("obs_normalizer._mean", "obs_normalizer._var", "obs_normalizer._std"):
+            if src.shape != (1, source_obs_dim) or dst.shape != (1, target_obs_dim):
+                raise ValueError(
+                    f"incompatible {key} shapes for obs expansion: "
+                    f"source={tuple(src.shape)}, target={tuple(dst.shape)}"
+                )
+            tensor = torch.zeros_like(dst) if key == "obs_normalizer._mean" else torch.ones_like(dst)
+            tensor[:, :source_obs_dim].copy_(src.to(device=dst.device, dtype=dst.dtype))
+            expanded[key] = tensor
+        elif key == "obs_normalizer.count":
+            capped = min(int(src.item()), int(normalizer_max_count))
+            expanded[key] = torch.tensor(capped, dtype=dst.dtype, device=dst.device)
+        else:
+            if src.shape != dst.shape:
+                raise ValueError(
+                    f"incompatible actor tensor {key!r} shapes: "
+                    f"source={tuple(src.shape)}, target={tuple(dst.shape)}"
+                )
+            expanded[key] = src.to(device=dst.device, dtype=dst.dtype).clone()
+    return expanded
+
+
+def warmup_expanded_obs_normalizer(
+    alg,
+    wrapper: RslRlVecEnvWrapper,
+    *,
+    source_obs_dim: int,
+    target_obs_dim: int,
+    warmup_steps: int,
+    distributed,
+) -> dict:
+    """Calibrate only the newly appended observation normalizer slice on live rollouts.
+
+    Runs deterministic actions without mutating the source prefix statistics or advancing
+    ``obs_normalizer.count``. Caller is responsible for restoring environment state after
+    warmup so iteration 0 starts clean.
+    """
+    if isinstance(warmup_steps, bool) or int(warmup_steps) < 1:
+        raise ValueError("warmup_steps must be a positive integer")
+    normalizer = getattr(alg.actor, "obs_normalizer", None)
+    if not getattr(alg.actor, "obs_normalization", False) or normalizer is None:
+        raise ValueError("obs-expansion warmup requires actor obs_normalization=True")
+    new_dim = int(target_obs_dim - source_obs_dim)
+    if new_dim <= 0:
+        raise ValueError(f"invalid expanded slice [{source_obs_dim}:{target_obs_dim}]")
+
+    was_training = bool(alg.actor.training)
+    alg.actor.eval()
+    device = normalizer._mean.device
+    sum_x = torch.zeros(new_dim, dtype=torch.float64, device=device)
+    sum_x2 = torch.zeros(new_dim, dtype=torch.float64, device=device)
+    local_samples = 0
+    try:
+        with torch.inference_mode():
+            obs = wrapper.get_observations()
+            for _ in range(int(warmup_steps)):
+                tail = obs["actor"][..., source_obs_dim:target_obs_dim].detach().to(
+                    device=device, dtype=torch.float64
+                )
+                if not bool(torch.isfinite(tail).all()):
+                    raise ValueError("non-finite expanded observations encountered during normalizer warmup")
+                sum_x.add_(tail.sum(dim=0))
+                sum_x2.add_((tail * tail).sum(dim=0))
+                local_samples += int(tail.shape[0])
+                action = alg.actor(obs, stochastic_output=False)
+                obs, _, _, _ = wrapper.step(action)
+    finally:
+        alg.actor.train(was_training)
+
+    packed = torch.cat((sum_x, sum_x2, torch.tensor([float(local_samples)], dtype=torch.float64, device=device)))
+    reduced = distributed.reduce(packed)
+    reduced_t = torch.as_tensor(reduced, dtype=torch.float64, device=device)
+    total_samples = float(reduced_t[-1].item())
+    if total_samples <= 0.0:
+        raise ValueError("obs-expansion normalizer warmup collected zero samples")
+    mean = reduced_t[:new_dim] / total_samples
+    var = torch.clamp(reduced_t[new_dim : 2 * new_dim] / total_samples - mean * mean, min=0.0)
+    std = torch.sqrt(var)
+    if not bool(torch.isfinite(mean).all() and torch.isfinite(std).all()):
+        raise ValueError("non-finite normalizer statistics computed during obs-expansion warmup")
+
+    with torch.no_grad():
+        normalizer._mean[:, source_obs_dim:target_obs_dim].copy_(mean.to(dtype=normalizer._mean.dtype))
+        normalizer._var[:, source_obs_dim:target_obs_dim].copy_(var.to(dtype=normalizer._var.dtype))
+        normalizer._std[:, source_obs_dim:target_obs_dim].copy_(std.to(dtype=normalizer._std.dtype))
+
+    return {
+        "warmup_steps": int(warmup_steps),
+        "total_samples": int(round(total_samples)),
+        "mean_min": float(mean.min().item()),
+        "mean_max": float(mean.max().item()),
+        "std_min": float(std.min().item()),
+        "std_max": float(std.max().item()),
+        "normalizer_count": int(normalizer.count.item()),
+    }
+
+
 def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget_file=None,
-        task_cfg, resume=None, initialize=None, fork_from=None, no_eval=True, agent_cfg=None,
+        task_cfg, resume=None, initialize=None, fork_from=None,
+        initialize_obs_expansion: bool = False,
+        obs_expansion_warmup_steps: int = 50,
+        obs_expansion_normalizer_max_count: int = 1_000_000,
+        no_eval=True, agent_cfg=None,
         terrain_reference=None, evaluation_command=()):
     """Train velocity PPO, one environment batch per process under torchrun.
 
@@ -561,6 +719,16 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
         raise ValueError('--terrain-reference requires rough baseline training')
     if sum(bool(source) for source in (resume, initialize, fork_from)) > 1:
         raise ValueError('choose at most one of resume, initialize, or fork_from')
+    if initialize_obs_expansion:
+        if not initialize:
+            raise ValueError('initialize_obs_expansion requires initialize')
+        if isinstance(obs_expansion_warmup_steps, bool) or int(obs_expansion_warmup_steps) < 0:
+            raise ValueError('obs_expansion_warmup_steps must be a non-negative integer')
+        if (
+            isinstance(obs_expansion_normalizer_max_count, bool)
+            or int(obs_expansion_normalizer_max_count) < 1
+        ):
+            raise ValueError('obs_expansion_normalizer_max_count must be a positive integer')
     cfg = deepcopy(task_cfg)
     config = deepcopy(agent_cfg) if agent_cfg is not None else agent_config(exp, experiment_name=cfg.name)
     validate_agent_config(exp, config)
@@ -616,6 +784,14 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
             'num_envs_per_rank': exp.num_envs, 'total_num_envs': exp.num_envs * distributed.world_size}
         if fork_from is not None:
             config_payload['fork_from'] = str(Path(fork_from).resolve())
+        if initialize is not None:
+            config_payload['initialize'] = str(Path(initialize).resolve())
+            if initialize_obs_expansion:
+                config_payload['initialize_obs_expansion'] = {
+                    'enabled': True,
+                    'warmup_steps': int(obs_expansion_warmup_steps),
+                    'normalizer_max_count': int(obs_expansion_normalizer_max_count),
+                }
         atomic_json(directory / 'config.json', config_payload)
 
     try:
@@ -678,36 +854,77 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
         if use_amp and alg.reference.metadata['robot_digest'] != manifest.scene_digest:
             raise ValueError('reference dataset physics differs from authored robot')
         first = 0
+        obs_expansion_summary = None
         if resume or initialize or fork_from:
             source_path = resume or fork_from or initialize
             payload = torch.load(source_path, map_location='cpu', weights_only=False)
-            validate_policy(
-                policy_manifest_from_checkpoint(payload),
-                env,
-                cfg,
-                allow_fork_run_launch_clock_change=bool(fork_from),
-            )
-            if resume or fork_from:
-                info = payload['infos']
-                if resume and not _matches_resume_signature(info, signature, signature_data, use_amp=use_amp, exp=exp):
-                    raise ValueError('resume configuration signature changed; use initialize or fork_from to start a new experiment')
-                if info.get('world_size') != distributed.world_size or info.get('num_envs_per_rank') != exp.num_envs:
-                    mode = 'resume' if resume else 'fork_from'
-                    raise ValueError(f'{mode} requires the same world size and num_envs per rank; use initialize to start a new experiment')
-                if len(info['rank_states']) != distributed.world_size:
-                    raise ValueError('checkpoint is missing worker states')
-                alg.load(payload, None, True)
-                local_state = info['rank_states'][distributed.rank]
-                wrapper.load_training_state_dict(local_state['env_state'])
-                restore_rng(local_state['rng'], device)
-                first = int(payload['iter']) + 1
-                if resume:
-                    best = info.get('best_score')
-                    last_validation = info.get('validation')
+            source_manifest = policy_manifest_from_checkpoint(payload)
+            if initialize and initialize_obs_expansion:
+                expansion_info = validate_obs_expansion_source(
+                    source_manifest,
+                    env,
+                    cfg,
+                    target_model_cfg=manifest.model,
+                )
+                expanded_actor = expand_actor_state_dict_for_obs_prefix(
+                    payload['actor_state_dict'],
+                    alg.actor.state_dict(),
+                    source_obs_dim=expansion_info['source_obs_dim'],
+                    target_obs_dim=expansion_info['target_obs_dim'],
+                    normalizer_max_count=obs_expansion_normalizer_max_count,
+                )
+                alg.actor.load_state_dict(expanded_actor)
+                warmup_summary = None
+                if int(obs_expansion_warmup_steps) > 0:
+                    pre_warmup_state = deepcopy(wrapper.training_state_dict())
+                    warmup_summary = warmup_expanded_obs_normalizer(
+                        alg,
+                        wrapper,
+                        source_obs_dim=expansion_info['source_obs_dim'],
+                        target_obs_dim=expansion_info['target_obs_dim'],
+                        warmup_steps=int(obs_expansion_warmup_steps),
+                        distributed=distributed,
+                    )
+                    wrapper.load_training_state_dict(pre_warmup_state)
+                obs_expansion_summary = {
+                    'source_checkpoint': str(Path(initialize).resolve()),
+                    'source_obs_dim': expansion_info['source_obs_dim'],
+                    'target_obs_dim': expansion_info['target_obs_dim'],
+                    'appended_fields': list(expansion_info['appended_fields']),
+                    'normalizer_max_count': int(obs_expansion_normalizer_max_count),
+                    'warmup': warmup_summary,
+                }
+                distributed.on_main(
+                    lambda: atomic_json(directory / 'obs_expansion_init.json', obs_expansion_summary)
+                )
             else:
-                distribution_state = deepcopy(alg.actor.distribution.state_dict())
-                alg.actor.load_state_dict(payload['actor_state_dict'])
-                alg.actor.distribution.load_state_dict(distribution_state)
+                validate_policy(
+                    source_manifest,
+                    env,
+                    cfg,
+                    allow_fork_run_launch_clock_change=bool(fork_from),
+                )
+                if resume or fork_from:
+                    info = payload['infos']
+                    if resume and not _matches_resume_signature(info, signature, signature_data, use_amp=use_amp, exp=exp):
+                        raise ValueError('resume configuration signature changed; use initialize or fork_from to start a new experiment')
+                    if info.get('world_size') != distributed.world_size or info.get('num_envs_per_rank') != exp.num_envs:
+                        mode = 'resume' if resume else 'fork_from'
+                        raise ValueError(f'{mode} requires the same world size and num_envs per rank; use initialize to start a new experiment')
+                    if len(info['rank_states']) != distributed.world_size:
+                        raise ValueError('checkpoint is missing worker states')
+                    alg.load(payload, None, True)
+                    local_state = info['rank_states'][distributed.rank]
+                    wrapper.load_training_state_dict(local_state['env_state'])
+                    restore_rng(local_state['rng'], device)
+                    first = int(payload['iter']) + 1
+                    if resume:
+                        best = info.get('best_score')
+                        last_validation = info.get('validation')
+                else:
+                    distribution_state = deepcopy(alg.actor.distribution.state_dict())
+                    alg.actor.load_state_dict(payload['actor_state_dict'])
+                    alg.actor.distribution.load_state_dict(distribution_state)
         if not resume:
             wrapper.episode_length_buf = torch.randint_like(
                 wrapper.episode_length_buf, high=wrapper.max_episode_length)
@@ -748,6 +965,10 @@ def run(exp: RunConfig, directory, *, backend='mujoco-warp', device=None, budget
                 if fork_from is not None:
                     save_infos['fork_from'] = str(Path(fork_from).resolve())
                     save_infos['fork_from_iter'] = first - 1
+                if initialize is not None:
+                    save_infos['initialize'] = str(Path(initialize).resolve())
+                if obs_expansion_summary is not None:
+                    save_infos['initialize_obs_expansion'] = obs_expansion_summary
                 payload.update(iter=iteration, infos=save_infos)
                 for path in paths:
                     temporary = path.with_suffix('.tmp')

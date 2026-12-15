@@ -2,12 +2,14 @@
 from __future__ import annotations
 from pathlib import Path
 from dataclasses import asdict, replace
+import math
 import numpy as np
 import json
 from gobot.rl.policy import PolicyManifest, scene_bundle_digest, validate_physics_snapshot
 from gobot.rl.rsl_rl import RslRlVecEnvWrapper
 from gobot.rl.spec import validate_spec_metadata
 from .gait_clock import BipedalGaitClockCfg, MANIFEST_IGNORED_CLOCK_KEYS
+from .observation import observation_spec_from_metadata
 from .robot_model import relative_robot_snapshot
 
 def build_policy_manifest(
@@ -84,9 +86,17 @@ def build_policy_manifest(
     )
 
 
-def apply_manifest_runtime_overrides(cfg, manifest, *, play: bool = True) -> None:
-    """Restore manifest-bound observation and gait-clock settings before env construction."""
+def apply_manifest_runtime_overrides(
+    cfg,
+    manifest,
+    *,
+    play: bool = True,
+    restore_scene_path: bool = False,
+) -> None:
+    """Restore manifest-bound scene, solver, observation, and gait-clock settings before env construction."""
     extras = manifest.extras or {}
+    if restore_scene_path and getattr(manifest, "scene_path", None):
+        cfg.scene_path = str(manifest.scene_path)
     if "include_height_scan" in extras:
         cfg.observations.include_height_scan = bool(extras["include_height_scan"])
     if "include_base_lin_vel" in extras:
@@ -95,6 +105,9 @@ def apply_manifest_runtime_overrides(cfg, manifest, *, play: bool = True) -> Non
         cfg.observations.history_length = int(extras["history_length"])
     if "height_scan_max_distance" in extras:
         cfg.observations.terrain_scan_max_distance = float(extras["height_scan_max_distance"])
+    saved_solver = extras.get("solver_settings")
+    if isinstance(saved_solver, dict) and saved_solver:
+        cfg.mujoco_solver_settings = dict(saved_solver)
     if isinstance(manifest.control, dict) and "action_clip" in manifest.control:
         cfg.action_clip = manifest.control["action_clip"]
     saved_clock = extras.get("bipedal_gait_clock")
@@ -188,6 +201,163 @@ def validate_policy(
         expected = np.asarray(values, dtype=np.float32)
         if actual.shape != expected.shape or not np.allclose(actual, expected, rtol=1e-6, atol=1e-7):
             raise ValueError(f"policy control {key!r} does not match the robot profile")
+
+
+def validate_obs_expansion_source(
+    source_manifest,
+    env,
+    cfg,
+    *,
+    target_model_cfg: dict | None = None,
+) -> dict:
+    """Strictly validate a flat-to-rough prefix observation expansion warm-start source.
+
+    Every robot physics, solver, control, history, and gait-clock contract must match
+    strictly; the ONLY permitted delta is appending ``height_scan`` to the tail of the
+    actor observation specification for the same robot across terrain stages.
+    """
+    if source_manifest is None:
+        raise ValueError("warm-start source checkpoint has no Gobot policy manifest")
+    extras = source_manifest.extras or {}
+    source_robot = extras.get("robot_name")
+    if source_robot is not None and str(source_robot) != str(cfg.robot_name):
+        raise ValueError(
+            f"obs-expansion robot mismatch: source={source_robot!r}, target={cfg.robot_name!r}"
+        )
+
+    kind = extras.get("scene_digest_kind")
+    if kind == "robot_snapshot_v1":
+        resource = extras["robot_resource_path"]
+        if resource != cfg.robot_resource_path:
+            raise ValueError("policy robot resource differs from the runtime")
+        digest = scene_bundle_digest(Path(cfg.project_path), resource)
+        snapshot = env.context.compile_physics_scene_snapshot()
+        robot = next(item for item in snapshot["robots"] if item["name"] == cfg.robot_name)
+        validate_physics_snapshot(extras["robot_snapshot"], relative_robot_snapshot(robot))
+    elif kind == "robot_physics_v1":
+        from .robot_model import robot_physics_digest
+        digest = robot_physics_digest(env.compiled_artifact, cfg.robot_name)
+    else:
+        raise ValueError(
+            "obs-expansion warm-start requires a robot-bound scene digest "
+            f"(robot_physics_v1 or robot_snapshot_v1), got {kind!r}"
+        )
+    if source_manifest.scene_digest and str(digest) != str(source_manifest.scene_digest):
+        raise ValueError(
+            f"obs-expansion robot physics digest mismatch: source={source_manifest.scene_digest}, "
+            f"target={digest}"
+        )
+
+    validate_spec_metadata(source_manifest.action_spec, env.action_spec, kind="action")
+    runtime_joint_names = tuple(str(name) for name in env.joint_names)
+    if runtime_joint_names != tuple(source_manifest.joint_names):
+        raise ValueError("obs-expansion joint order does not match the runtime")
+    if not math.isclose(float(env.physics_dt), float(source_manifest.physics_dt), rel_tol=0.0, abs_tol=1.0e-12):
+        raise ValueError("obs-expansion physics_dt does not match the runtime")
+    if int(env.decimation) != int(source_manifest.decimation):
+        raise ValueError("obs-expansion decimation does not match the runtime")
+
+    if bool(extras.get("include_height_scan", False)):
+        raise ValueError("obs-expansion source must have include_height_scan=False")
+    if not bool(cfg.observations.include_height_scan):
+        raise ValueError("obs-expansion target must have include_height_scan=True")
+
+    source_obs_spec = observation_spec_from_metadata(source_manifest.observation_spec)
+    target_obs_spec = env.observation_spec
+    if source_obs_spec.version != target_obs_spec.version:
+        raise ValueError(
+            f"obs-expansion schema version mismatch: source={source_obs_spec.version!r}, "
+            f"target={target_obs_spec.version!r}"
+        )
+    prefix_len = len(source_obs_spec.fields)
+    if (
+        prefix_len >= len(target_obs_spec.fields)
+        or source_obs_spec.fields != target_obs_spec.fields[:prefix_len]
+    ):
+        raise ValueError("obs-expansion requires source observation fields to be an exact prefix of target")
+    appended_fields = tuple(field.name for field in target_obs_spec.fields[prefix_len:])
+    if appended_fields != ("height_scan",):
+        raise ValueError(
+            f"obs-expansion only supports appending ('height_scan',), got {appended_fields!r}"
+        )
+
+    frame_meta = extras.get("actor_frame_observation_spec")
+    if frame_meta is not None:
+        source_frame_spec = observation_spec_from_metadata(frame_meta)
+        target_frame_spec = getattr(env, "frame_observation_spec", env.observation_spec)
+        frame_prefix = len(source_frame_spec.fields)
+        if (
+            source_frame_spec.version != target_frame_spec.version
+            or frame_prefix >= len(target_frame_spec.fields)
+            or source_frame_spec.fields != target_frame_spec.fields[:frame_prefix]
+            or tuple(f.name for f in target_frame_spec.fields[frame_prefix:]) != ("height_scan",)
+        ):
+            raise ValueError("obs-expansion actor_frame_observation_spec does not match prefix + height_scan")
+
+    saved_gait = extras.get("natural_gait")
+    if saved_gait is not None:
+        expected = json.loads(json.dumps(asdict(cfg.gait)))
+        saved_gait_norm = json.loads(json.dumps(saved_gait))
+        if any(saved_gait_norm.get(k) != v for k, v in expected.items() if k != "weight"):
+            raise ValueError("obs-expansion natural gait clock does not match the runtime")
+    elif cfg.gait.enabled:
+        raise ValueError("obs-expansion source has no natural gait clock information")
+
+    saved_clock = extras.get("bipedal_gait_clock")
+    if saved_clock is not None:
+        if not cfg.gait_clock.enabled:
+            raise ValueError("obs-expansion bipedal gait clock does not match the runtime")
+        expected_clock = json.loads(json.dumps(cfg.gait_clock.to_manifest_dict()))
+        saved_clock_norm = json.loads(json.dumps(saved_clock))
+        clock_keys = (set(expected_clock.keys()) | set(saved_clock_norm.keys())) - MANIFEST_IGNORED_CLOCK_KEYS
+        if any(saved_clock_norm.get(k) != expected_clock.get(k) for k in clock_keys):
+            raise ValueError("obs-expansion bipedal gait clock does not match the runtime")
+    elif cfg.gait_clock.enabled:
+        raise ValueError("obs-expansion source has no bipedal gait clock information")
+
+    if source_manifest.control.get("action_clip") != cfg.action_clip:
+        raise ValueError("obs-expansion action clipping does not match the runtime")
+    if int(extras.get("history_length", 1)) != int(cfg.observations.history_length):
+        raise ValueError("obs-expansion observation history does not match the runtime")
+    if "include_base_lin_vel" in extras and bool(extras["include_base_lin_vel"]) != bool(cfg.observations.include_base_lin_vel):
+        raise ValueError("obs-expansion base linear velocity setting does not match the runtime")
+    if extras.get("state_timing") != "post_step":
+        raise ValueError("obs-expansion sensor timing does not match the task")
+    if dict(extras.get("solver_settings", {})) != dict(cfg.mujoco_solver_settings):
+        raise ValueError("obs-expansion solver settings do not match the task")
+    for key, values in (
+        ("kp", cfg.kp),
+        ("kd", cfg.kd),
+        ("default_joint_position", cfg.default_joint_pos),
+        ("action_scale", env.action_scale),
+    ):
+        actual = np.asarray(source_manifest.control.get(key, ()), dtype=np.float32)
+        expected = np.asarray(values, dtype=np.float32)
+        if actual.shape != expected.shape or not np.allclose(actual, expected, rtol=1e-6, atol=1e-7):
+            raise ValueError(f"obs-expansion control {key!r} does not match the robot profile")
+
+    if target_model_cfg is not None:
+        src_model = source_manifest.model or {}
+        if str(src_model.get("type", "mlp")) != str(target_model_cfg.get("type", "mlp")):
+            raise ValueError("obs-expansion model type does not match target")
+        if str(src_model.get("activation", "")) != str(target_model_cfg.get("activation", "")):
+            raise ValueError("obs-expansion actor activation does not match target")
+        if tuple(src_model.get("hidden_dims", ())) != tuple(target_model_cfg.get("hidden_dims", ())):
+            raise ValueError("obs-expansion actor hidden_dims do not match target")
+        if not math.isclose(
+            float(src_model.get("obs_normalizer_eps", 1.0e-2)),
+            float(target_model_cfg.get("obs_normalizer_eps", 1.0e-2)),
+            rel_tol=0.0,
+            abs_tol=1.0e-12,
+        ):
+            raise ValueError("obs-expansion obs_normalizer_eps does not match target")
+
+    return {
+        "source_obs_dim": int(source_obs_spec.dim),
+        "target_obs_dim": int(target_obs_spec.dim),
+        "appended_slice": (int(source_obs_spec.dim), int(target_obs_spec.dim)),
+        "appended_fields": appended_fields,
+    }
 
 
 def deployment_manifest(manifest, env, cfg):
