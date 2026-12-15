@@ -268,17 +268,10 @@ bool ResourceFormatLoaderSceneInstance::ReadDocument(Transaction& transaction) {
         return false;
     }
     if (migration.migrated) {
-        if (migration.source_version < kSceneDocumentDefaultWriteVersion) {
-            LOG_INFO("Migrated scene/resource '{}' in memory from format version {} to {}.",
-                     local_path_,
-                     migration.source_version,
-                     migration.target_version);
-        } else {
-            LOG_TRACE("Normalized scene/resource '{}' in memory from format version {} to {}.",
-                      local_path_,
-                      migration.source_version,
-                      migration.target_version);
-        }
+        LOG_INFO("Migrated scene/resource '{}' in memory from format version {} to {}.",
+                 local_path_,
+                 migration.source_version,
+                 migration.target_version);
     }
 
     is_scene_ = (migration.kind == SceneDocumentKind::Scene);
@@ -1270,13 +1263,7 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
     }
 
     Json root;
-    const bool uses_local_attachments =
-            packed_scene_.IsValid() &&
-            packed_scene_->GetState().IsValid() &&
-            packed_scene_->GetState()->HasLocalInstanceAttachments();
-    root["__VERSION__"] = uses_local_attachments
-            ? kSceneDocumentLocalAttachmentsVersion
-            : kSceneDocumentDefaultWriteVersion;
+    root["__VERSION__"] = kSceneDocumentCurrentVersion;
     root["__META_TYPE__"] = packed_scene_.IsValid() ? "SCENE" : "RESOURCE";
 
     root["__EXT_RESOURCES__"] = Json::array();

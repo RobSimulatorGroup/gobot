@@ -713,7 +713,7 @@ TEST_F(TestResourceFormatScene, packed_scene_saves_child_scene_as_external_insta
     ASSERT_TRUE(input.is_open());
     gobot::Json saved_json;
     input >> saved_json;
-    ASSERT_EQ(saved_json["__VERSION__"], gobot::kSceneDocumentDefaultWriteVersion);
+    ASSERT_EQ(saved_json["__VERSION__"], gobot::kSceneDocumentCurrentVersion);
     ASSERT_EQ(saved_json["__EXT_RESOURCES__"].size(), 1);
     EXPECT_EQ(saved_json["__EXT_RESOURCES__"][0]["__PATH__"], "res://robot_asset.jscn");
     ASSERT_EQ(saved_json["__NODES__"].size(), 2);
@@ -2086,14 +2086,19 @@ TEST_F(TestResourceFormatScene, v3_scene_and_resource_documents_load_without_mod
     EXPECT_EQ(read_file_bytes(material_disk_path), raw_material);
     EXPECT_EQ(read_file_bytes(scene_disk_path), raw_scene);
 
-    // Saving without instance-local attachments writes the default format version (v4).
+    // Saving always writes the current format version (v5) for both .jscn and .jres.
     const std::string resaved_path = "res://p02_v3_scene_resaved.jscn";
     ASSERT_TRUE(ResourceSaver::Save(loaded_scene, resaved_path));
     const Json resaved_json = LoadJsonFile(project_settings.GlobalizePath(resaved_path));
     ASSERT_TRUE(resaved_json.contains("__VERSION__"));
-    EXPECT_EQ(resaved_json["__VERSION__"], kSceneDocumentDefaultWriteVersion);
-    EXPECT_EQ(kSceneDocumentDefaultWriteVersion, 4);
+    EXPECT_EQ(resaved_json["__VERSION__"], kSceneDocumentCurrentVersion);
     EXPECT_EQ(kSceneDocumentCurrentVersion, 5);
+
+    const std::string resaved_mat_path = "res://p02_v3_material_resaved.jres";
+    ASSERT_TRUE(ResourceSaver::Save(loaded_mat, resaved_mat_path));
+    const Json resaved_mat_json = LoadJsonFile(project_settings.GlobalizePath(resaved_mat_path));
+    ASSERT_TRUE(resaved_mat_json.contains("__VERSION__"));
+    EXPECT_EQ(resaved_mat_json["__VERSION__"], kSceneDocumentCurrentVersion);
 }
 
 TEST_F(TestResourceFormatScene, rejects_unsupported_legacy_future_and_malformed_document_versions) {
@@ -2493,7 +2498,7 @@ TEST_F(TestResourceFormatScene, p12_v4_saver_round_trips_root_and_descendant_ove
     ASSERT_TRUE(ResourceSaver::Save(world, world_path));
 
     const Json saved_json = LoadJsonFile(project_settings.GlobalizePath(world_path));
-    EXPECT_EQ(saved_json["__VERSION__"], 4);
+    EXPECT_EQ(saved_json["__VERSION__"], kSceneDocumentCurrentVersion);
     ASSERT_EQ(saved_json["__NODES__"].size(), 1u);
     EXPECT_FALSE(saved_json["__NODES__"][0].contains("properties"));
     ASSERT_TRUE(saved_json["__NODES__"][0].contains("overrides"));
@@ -2587,9 +2592,9 @@ TEST_F(TestResourceFormatScene, p12_v4_three_instance_selective_inheritance_and_
     Object::Delete(world_root);
     ASSERT_TRUE(ResourceSaver::Save(world_scene, world_path));
 
-    // Verify clean v4 JSON on disk (no legacy properties on instances).
+    // Verify clean current-version JSON on disk (no legacy properties on instances).
     const Json world_json = LoadJsonFile(project_settings.GlobalizePath(world_path));
-    EXPECT_EQ(world_json["__VERSION__"], 4);
+    EXPECT_EQ(world_json["__VERSION__"], kSceneDocumentCurrentVersion);
     ASSERT_EQ(world_json["__NODES__"].size(), 4u);
     EXPECT_FALSE(world_json["__NODES__"][1].contains("properties"));
     EXPECT_TRUE(world_json["__NODES__"][1].contains("overrides"));
@@ -4699,7 +4704,7 @@ TEST_F(TestResourceFormatScene, p14_jscn_round_trips_bool_vector_and_cleared_def
     Object::Delete(world_inst);
 }
 
-TEST_F(TestResourceFormatScene, p21a2_conditional_v5_strict_parent_subpath_and_legacy_v4_migration) {
+TEST_F(TestResourceFormatScene, p21a2_v5_write_strict_parent_subpath_and_legacy_v4_migration) {
     using namespace gobot;
 
     // 1. Strict parent_subpath validation rejects ".." BEFORE simplification and rejects empty segments.
@@ -4753,8 +4758,9 @@ TEST_F(TestResourceFormatScene, p21a2_conditional_v5_strict_parent_subpath_and_l
             ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
     ASSERT_TRUE(robot_asset.IsValid());
 
-    // 2. Scene with instance overrides ONLY (no local attachments) must stay __VERSION__: 4.
-    const std::string v4_world_path = "res://p21a2_v4_only_world.jscn";
+    // 2. Scene with instance overrides ONLY (no local attachments) still writes __VERSION__: 5
+    // without emitting 'parent_subpath'.
+    const std::string overrides_only_world_path = "res://p21a2_overrides_only_world.jscn";
     {
         auto* world = Object::New<Node3D>();
         world->SetName("World");
@@ -4767,13 +4773,13 @@ TEST_F(TestResourceFormatScene, p21a2_conditional_v5_strict_parent_subpath_and_l
         auto packed = MakeRef<PackedScene>();
         ASSERT_TRUE(packed->Pack(world));
         EXPECT_FALSE(packed->GetState()->HasLocalInstanceAttachments());
-        ASSERT_TRUE(ResourceSaver::Save(packed, v4_world_path));
+        ASSERT_TRUE(ResourceSaver::Save(packed, overrides_only_world_path));
         Object::Delete(world);
     }
-    const Json v4_json = LoadJsonFile(project_settings.GlobalizePath(v4_world_path));
-    EXPECT_EQ(v4_json["__VERSION__"], 4);
-    ASSERT_EQ(v4_json["__NODES__"].size(), 2u);
-    EXPECT_FALSE(v4_json["__NODES__"][1].contains("parent_subpath"));
+    const Json overrides_only_json = LoadJsonFile(project_settings.GlobalizePath(overrides_only_world_path));
+    EXPECT_EQ(overrides_only_json["__VERSION__"], kSceneDocumentCurrentVersion);
+    ASSERT_EQ(overrides_only_json["__NODES__"].size(), 2u);
+    EXPECT_FALSE(overrides_only_json["__NODES__"][1].contains("parent_subpath"));
 
     // 3. Scene with local attachments (under "." and under "Wrist") writes __VERSION__: 5.
     const std::string v5_world_path = "res://p21a2_v5_local_world.jscn";

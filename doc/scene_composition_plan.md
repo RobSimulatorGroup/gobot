@@ -234,10 +234,10 @@ Node* Node::ResolveOwnedOverrideTarget(const NodePath& target) const;
 
 `ResolveOwnedOverrideTarget` rejects any target whose `FindOwningSceneInstance(candidate, this) != this`. If a source asset deletes an inherited node (`wrist/Camera`) and the user attaches a local child with the same name (`wrist/Camera`), existing dangling overrides—including across delete warning + Undo—remain `Unresolved` and can never overwrite the local child.
 
-### 4. Conditional `.jscn` v5 Format, Strict `parent_subpath`, and Unresolved Attachments
+### 4. `.jscn` v5 Format, Strict `parent_subpath`, and Unresolved Attachments
 
 - `SceneState::NodeData` adds an optional `NodePath parent_subpath` (empty for ordinary parents; `"."` or normalized relative path such as `"pelvis/wrist_link"` when attached inside a scene instance).
-- **Conditional v5**: Scenes with no `parent_subpath` continue saving as `__VERSION__: 4` (zero diff on existing assets). Scenes using `parent_subpath` save as `__VERSION__: 5` so older v4-only loaders fail explicitly instead of mis-attaching local children.
+- **Uniform v5 write, v3/v4 read**: All newly saved `.jscn` and `.jres` files write `__VERSION__: 5` (`kSceneDocumentCurrentVersion`), omitting `parent_subpath` whenever empty. Older v4-only loaders fail explicitly instead of silently ignoring `parent_subpath` and mis-attaching local children under the instance root; existing v3 and v4 `.jscn`/`.jres` assets continue loading via in-memory `v3 → v4 → v5` migration without mutating files on disk. Historical asset migration is deferred to a separate pass.
 - **Strict path validation**: `parent_subpath` rejects `".."`, empty segments, absolute paths, and subnames **before** path simplification.
 - **Legacy v3/v4 migration**: `MigrateV4ToV5` rejects explicit `parent_subpath` in v4 documents while migrating any legacy v3/v4 node whose `parent` directly points to an instance node to `parent_subpath = "."` (and assigning a deterministic collision-free `@<Type>@legacy_<index>` name when the legacy node had no name).
 - **Canonical name parity**: `Node::NormalizeSerializedNodeName` is shared by `InheritedPropertyCache::Build` and `PackedScene::Instantiate()` (both ordinary children and local mounts, preserving engine-generated `@Name@N` siblings across `Authoring` and `ExpandInstances`).
@@ -263,7 +263,7 @@ Before mounting valid local subtrees, each host instance collects a fixed list o
 ### 7. Implementation Milestones
 
 - [x] **P2.1a-1**: Ownership model, six-category truth table doc, unified instance binding, full-lifecycle `ResolveOwnedOverrideTarget` isolation & regression tests.
-- [x] **P2.1a-2**: Conditional v5 format, strict `parent_subpath` validation & v4→v5 migration, `UnresolvedInstanceAttachment` slicing, `InheritedPropertyCache` path reservation & nested scene tests.
+- [x] **P2.1a-2**: `.jscn` v5 format (uniform v5 write with v3/v4 in-memory migration), strict `parent_subpath` validation & v4→v5 migration, `UnresolvedInstanceAttachment` slicing, `InheritedPropertyCache` path reservation & nested scene tests.
 - [x] **P2.1a-3**: Parse-before-instantiate lifecycle, strictly paired bulk property restore, Motion-mode zero double-offset, Play `ExpandInstances`, and physics compilation boundary tests.
 - [x] **P2.1a-4**: Reversible multi-layer `inherited_instance_depth_` ownership, unified `NormalizeSerializedNodeName` cache/tree parity and `@` generated name preservation, RAII bulk restore guard, parented `OnSceneInstantiated()` timing, legacy unnamed migration, and `InstantiationContext` decomposition.
 - [ ] **P2.1b**: `SceneCommand` local child editing, `DeleteUnresolvedAttachmentCommand` / `ReattachUnresolvedAttachmentCommand`, Editor SceneTree/Inspector/Viewport updates, shared-resource lock, and Python bindings.

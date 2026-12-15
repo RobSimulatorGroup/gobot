@@ -685,7 +685,7 @@ def main():
         assert any(node["name"] == "ground" and node["type"] == "Node3D" for node in world_scene["__NODES__"])
         robot_instance_nodes = [node for node in world_scene["__NODES__"] if node["name"] == "test_bot"]
         assert len(robot_instance_nodes) == 1
-        assert world_scene["__VERSION__"] == 4
+        assert world_scene["__VERSION__"] == 5
         assert str(robot_instance_nodes[0]["instance"]).startswith("ExtResource(")
         assert "properties" not in robot_instance_nodes[0]
 
