@@ -74,10 +74,10 @@ Input::~Input() {
 
 void Input::Reset()
 {
-    memset(key_pressed_, 0, static_cast<KeyCodeUInt>(KeyCode::KeyCodeMaxNum));
-    memset(key_held_, 0, static_cast<KeyCodeUInt>(KeyCode::KeyCodeMaxNum));
+    memset(key_pressed_, 0, sizeof(key_pressed_));
+    memset(key_held_, 0, sizeof(key_held_));
 
-    memset(mouse_clicked_, 0, static_cast<MouseButtonUInt>(MouseButton::ButtonMaxNum));
+    memset(mouse_clicked_, 0, sizeof(mouse_clicked_));
     for (std::size_t i = 0; i < static_cast<std::size_t>(MouseButton::ButtonMaxNum); ++i) {
         mouse_pressed_position_[i] = Vector2i::Zero();
         mouse_drag_max_distance_sqr_[i] = 0.0f;
@@ -91,8 +91,8 @@ void Input::Reset()
 
 void Input::ResetPressed()
 {
-    memset(key_pressed_, 0, static_cast<KeyCodeUInt>(KeyCode::KeyCodeMaxNum));
-    memset(mouse_clicked_, 0, static_cast<MouseButtonUInt>(MouseButton::ButtonMaxNum));
+    memset(key_pressed_, 0, sizeof(key_pressed_));
+    memset(mouse_clicked_, 0, sizeof(mouse_clicked_));
     scroll_offset_ = 0.0f;
 }
 

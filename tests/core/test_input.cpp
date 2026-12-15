@@ -77,3 +77,34 @@ TEST(TestInput, EscapeReleasesControlFocus) {
 
     FireKeyReleased(gobot::KeyCode::Escape);
 }
+
+TEST(TestInput, ResetAndResetPressedClearAllMouseButtons) {
+    auto* input = GetTestInput();
+    const gobot::MouseButton buttons[] = {
+        gobot::MouseButton::Left,
+        gobot::MouseButton::Middle,
+        gobot::MouseButton::Right,
+        gobot::MouseButton::X1,
+        gobot::MouseButton::X2,
+    };
+
+    for (gobot::MouseButton button : buttons) {
+        gobot::Event::Fire(gobot::MouseButtonPressedEvent(button, 0, 0, gobot::MouseButtonClickMode::Double));
+        EXPECT_EQ(input->GetMouseClickedState(button), gobot::MouseClickedState::DoubleClicked);
+    }
+
+    input->Reset();
+    for (gobot::MouseButton button : buttons) {
+        EXPECT_EQ(input->GetMouseClickedState(button), gobot::MouseClickedState::None);
+    }
+
+    for (gobot::MouseButton button : buttons) {
+        gobot::Event::Fire(gobot::MouseButtonPressedEvent(button, 0, 0, gobot::MouseButtonClickMode::Single));
+        EXPECT_EQ(input->GetMouseClickedState(button), gobot::MouseClickedState::SingleClicked);
+    }
+
+    input->ResetPressed();
+    for (gobot::MouseButton button : buttons) {
+        EXPECT_EQ(input->GetMouseClickedState(button), gobot::MouseClickedState::None);
+    }
+}
