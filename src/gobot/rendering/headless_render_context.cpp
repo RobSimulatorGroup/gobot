@@ -9,6 +9,7 @@
 #include "gobot/drivers/opengl/rasterizer_gl.hpp"
 #include "gobot/log.hpp"
 #include "gobot/rendering/render_server.hpp"
+#include "gobot/rendering/renderer_compositor.hpp"
 
 #include <memory>
 
@@ -26,6 +27,9 @@ struct HeadlessRenderContext::PlatformContext {
     EGLContext context = EGL_NO_CONTEXT;
     EGLSurface surface = EGL_NO_SURFACE;
 #endif
+    // Rasterizer factory that was registered before this context installed the GL backend.
+    Rasterizer::CreateFunction previous_create_function = nullptr;
+    bool installed_rasterizer = false;
 };
 
 namespace {
@@ -90,6 +94,10 @@ void HeadlessRenderContext::Shutdown() {
                 eglMakeCurrent(platform_->display, platform_->surface, platform_->surface, platform_->context);
             }
             render_server_.reset();
+            if (platform_->installed_rasterizer) {
+                Rasterizer::SetCreateFunction(platform_->previous_create_function);
+                platform_->installed_rasterizer = false;
+            }
             eglMakeCurrent(platform_->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
             if (platform_->context != EGL_NO_CONTEXT) {
                 eglDestroyContext(platform_->display, platform_->context);
@@ -210,6 +218,8 @@ bool HeadlessRenderContext::Initialize() {
         return false;
     }
 
+    platform_->previous_create_function = Rasterizer::GetCreateFunction();
+    platform_->installed_rasterizer = true;
     opengl::GLRasterizer::MakeCurrent();
     render_server_ = std::make_unique<RenderServer>();
 

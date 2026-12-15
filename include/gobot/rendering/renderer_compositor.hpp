@@ -21,11 +21,19 @@ protected:
     static Rasterizer*(*CreateFunc)();
 
 public:
+    using CreateFunction = Rasterizer* (*)();
+
     Rasterizer();
 
     virtual ~Rasterizer();
 
     static Rasterizer* Create();
+
+    // The registered backend factory is process-global. Temporary owners such as a headless
+    // render context must restore the previous factory when they release their backend.
+    static CreateFunction GetCreateFunction();
+
+    static void SetCreateFunction(CreateFunction create_function);
 
     static Rasterizer* GetInstance();
 

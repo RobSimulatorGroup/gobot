@@ -23,6 +23,14 @@ Rasterizer* Rasterizer::Create() {
     return CreateFunc();
 }
 
+Rasterizer::CreateFunction Rasterizer::GetCreateFunction() {
+    return CreateFunc;
+}
+
+void Rasterizer::SetCreateFunction(CreateFunction create_function) {
+    CreateFunc = create_function;
+}
+
 Rasterizer::~Rasterizer() {
     s_singleton = nullptr;
 }

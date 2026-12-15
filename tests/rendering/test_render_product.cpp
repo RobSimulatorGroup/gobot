@@ -337,4 +337,40 @@ TEST(RenderProduct, opengl_material_and_texture_storage_free_and_preserve_bound_
     EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
 }
 
+// A headless EGL context temporarily installs the GL rasterizer factory. After it shuts down,
+// later render servers must use the previously registered backend again instead of a GL backend
+// that no longer has a current context.
+TEST(RenderProduct, opengl_headless_context_restores_previous_rasterizer_on_shutdown) {
+    if (std::getenv("GOBOT_RUN_RENDER_GPU_TEST") == nullptr) {
+        GTEST_SKIP() << "Set GOBOT_RUN_RENDER_GPU_TEST=1 on an EGL runner.";
+    }
+    {
+        HeadlessRenderContext context;
+        ASSERT_TRUE(context.Initialize()) << context.GetLastError();
+        ASSERT_NE(opengl::TextureStorage::GetInstance(), nullptr);
+        context.Shutdown();
+        EXPECT_FALSE(RenderServer::HasInstance());
+    }
+
+    auto render_server = std::make_unique<RenderServer>();
+    auto* root = Object::New<Node3D>();
+    root->SetName("World");
+    Camera3D camera;
+    camera.SetViewMatrix({2.0, -2.0, 1.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
+
+    RenderProductDesc desc;
+    desc.width = 8;
+    desc.height = 6;
+    desc.outputs = {RenderOutputType::Rgb};
+    desc.device = RenderDevice::Cpu;
+    RenderProduct product(desc);
+    const auto frame = product.Capture(CaptureRenderSceneSnapshot(root),
+                                       CaptureRenderViewSnapshot(camera));
+    ASSERT_NE(frame, nullptr);
+    ASSERT_NE(frame->Get(RenderOutputType::Rgb), nullptr);
+    EXPECT_EQ(frame->Get(RenderOutputType::Rgb)->GetByteSize(), 6u * 8u * 3u);
+
+    Object::Delete(root);
+}
+
 } // namespace gobot
