@@ -191,6 +191,10 @@ private:
     // root to be alive; pure world stepping and checkpoints do not.
     bool EnsureCompiledSceneRootLive();
 
+    // True when the compiled scene root still exists in ObjectDB but is currently tombstoned
+    // on an undo stack (so a later Undo can revive the same ObjectID).
+    bool IsCompiledSceneRootTombstoned() const;
+
     bool EnsureActiveSessionReady();
 
     bool IsExternalSessionCurrent(const Ref<ExternalSimulationDriver>& driver,
@@ -251,6 +255,7 @@ private:
     std::unique_ptr<SimulationWorker> worker_;
     SimulationCheckpoint completed_checkpoint_;
     std::weak_ptr<const SimulationStateFrame> last_applied_frame_;
+    bool deferred_scene_sync_pending_{false};
 };
 
 } // namespace gobot

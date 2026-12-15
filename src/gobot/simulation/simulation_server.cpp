@@ -996,7 +996,16 @@ int SimulationServer::PollWorker() {
     if (!worker_) return 0;
     auto completion = worker_->Poll();
     auto queued = dynamic_pointer_cast<QueuedPhysicsWorld>(world_);
-    if (!completion || !queued || completion->frame->epoch != session_clock_epoch_) return 0;
+    if (!queued) return 0;
+    if (!completion) {
+        if (deferred_scene_sync_pending_ && !faulted_ && !IsCompiledSceneRootTombstoned()) {
+            if (!SyncSceneFromWorld()) {
+                LatchFailure("scene synchronization");
+            }
+        }
+        return 0;
+    }
+    if (completion->frame->epoch != session_clock_epoch_) return 0;
     const auto& frame = completion->frame;
     last_physics_step_result_ = frame->step;
     simulation_time_ = frame->simulation_time;
@@ -1010,8 +1019,14 @@ int SimulationServer::PollWorker() {
     if (backend_initialized) queued->SetBackendReady(completion->capabilities, std::move(completion->artifact));
     if (frame->step.state_valid) {
         queued->Publish(frame);
-        if (sync_scene_on_fixed_step_ || backend_initialized || !frame->step.completed) {
-            if (!SyncSceneFromWorld()) {
+        if (sync_scene_on_fixed_step_ || backend_initialized || !frame->step.completed ||
+            deferred_scene_sync_pending_) {
+            if (IsCompiledSceneRootTombstoned()) {
+                // Undo can still revive the root with the same ObjectID; defer the scene write
+                // instead of faulting the world. Permanent destruction faults on the next poll
+                // or SyncSceneFromWorld().
+                deferred_scene_sync_pending_ = true;
+            } else if (!SyncSceneFromWorld()) {
                 LatchFailure("scene synchronization");
                 return advanced;
             }
@@ -1343,12 +1358,16 @@ bool SimulationServer::SyncSceneFromWorld() {
     }
     const auto queued = dynamic_pointer_cast<QueuedPhysicsWorld>(world_);
     const auto frame = queued ? queued->GetFrame() : std::shared_ptr<const SimulationStateFrame>{};
-    if (frame && (frame->epoch != session_clock_epoch_ || last_applied_frame_.lock() == frame)) return true;
+    if (frame && (frame->epoch != session_clock_epoch_ ||
+                  (!deferred_scene_sync_pending_ && last_applied_frame_.lock() == frame))) {
+        return true;
+    }
     if (!ApplyWorldStateToScene()) {
         LatchFailure("scene synchronization");
         return false;
     }
     last_applied_frame_ = frame;
+    deferred_scene_sync_pending_ = false;
     return true;
 }
 
@@ -1389,6 +1408,14 @@ bool SimulationServer::EnsureCompiledSceneRootLive() {
         return false;
     }
     return true;
+}
+
+bool SimulationServer::IsCompiledSceneRootTombstoned() const {
+    if (scene_bindings_.scene_root_id.IsNull()) {
+        return false;
+    }
+    auto* node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(scene_bindings_.scene_root_id));
+    return node != nullptr && node->IsDeletedInUndo();
 }
 
 bool SimulationServer::EnsureActiveSessionReady() {
@@ -1693,6 +1720,7 @@ void SimulationServer::ResetClock() {
     frame_count_ = 0;
     last_step_count_ = 0;
     faulted_ = false;
+    deferred_scene_sync_pending_ = false;
     last_physics_step_result_ = {};
 }
 
