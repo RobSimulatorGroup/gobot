@@ -319,6 +319,15 @@ std::shared_ptr<DetachedNodeOwner> Node::RetainWhileDetached() {
     return owner;
 }
 
+bool Node::IsDeletedInUndo() const {
+    for (const Node* current = this; current != nullptr; current = current->parent_) {
+        if (current->deleted_in_undo_) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void Node::NotificationCallBack(NotificationType notification) {
     switch (notification) {
 
@@ -347,8 +356,9 @@ void Node::NotificationCallBack(NotificationType notification) {
         } break;
 
         case NotificationType::PreDelete: {
+            deleted_in_undo_ = false;
             if (parent_) {
-                parent_->RemoveChild(this);
+                parent_->RemoveChildInternal(this, true);
             }
 
             // Kill children as cleanly as possible
@@ -394,6 +404,38 @@ void Node::SetName(const std::string &p_name) {
     if (IsInsideTree()) {
         // TODO: Signal nodeRenamed to this node
     }
+}
+
+bool Node::IsValidExactName(const std::string& exact_name, bool allow_empty) const {
+    if (exact_name.empty()) {
+        return allow_empty;
+    }
+    // Engine-generated unique sibling names reserve '@' (e.g. "@link@1").
+    // Preserve '@' when restoring exact names, while still rejecting all other
+    // invalid path characters so NodePath resolution cannot be broken.
+    for (const auto& invalid : invalid_node_name_characters) {
+        if (invalid != "@" && exact_name.find(invalid) != std::string::npos) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Node::RestoreExactName(const std::string& exact_name) {
+    // Allow restoring an empty name only when detached (e.g. rolling back an unnamed
+    // newly created node), never while parented inside a scene tree.
+    if (!IsValidExactName(exact_name, parent_ == nullptr)) {
+        return false;
+    }
+    if (name_ == exact_name) {
+        return true;
+    }
+    if (parent_ != nullptr && !parent_->IsChildNameAvailable(this, exact_name)) {
+        return false;
+    }
+    SetNameNoCheck(exact_name);
+    PropagateNotification(NotificationType::PathRenamed);
+    return true;
 }
 
 void Node::SetSemanticLabel(const std::string& semantic_label) {
@@ -551,22 +593,49 @@ void Node::AddChildNoCheck(Node *child, const std::string &name) {
 }
 
 void Node::AddChild(Node *child, bool force_readable_name) {
-    ERR_FAIL_NULL(child);
-    ERR_FAIL_COND_MSG(child == this, fmt::format("Can't add child '{}' to itself.", child->GetName()));
-    ERR_FAIL_COND_MSG(child->parent_ != nullptr,
+    AttachChild(child, force_readable_name, {});
+}
+
+bool Node::AttachChild(Node* child, bool force_readable_name, const std::string& exact_name) {
+    ERR_FAIL_NULL_V(child, false);
+    ERR_FAIL_COND_V_MSG(IsDeletedInUndo(), false,
+                      fmt::format("Can't add child '{}' to deleted-in-undo parent '{}'.",
+                                  child->GetName(), GetName()));
+    ERR_FAIL_COND_V_MSG(child->IsDeletedInUndo(), false,
+                      fmt::format("Can't add deleted-in-undo child '{}' to '{}'.",
+                                  child->GetName(), GetName()));
+    ERR_FAIL_COND_V_MSG(child == this, false, fmt::format("Can't add child '{}' to itself.", child->GetName()));
+    ERR_FAIL_COND_V_MSG(child->parent_ != nullptr, false,
                       fmt::format("Can't add child '{}' to '{}', already has a parent '{}'.",
                                   child->GetName(), GetName(), child->parent_->GetName()));
-    ERR_FAIL_COND_MSG(child->IsAncestorOf(this),
+    ERR_FAIL_COND_V_MSG(child->IsAncestorOf(this), false,
                       fmt::format("Can't add ancestor '{}' as child of '{}'.",
                                   child->GetName(), GetName()));
 
-    ValidateChildName(child, force_readable_name);
-    AddChildNoCheck(child, child->name_);
+    if (exact_name.empty()) {
+        ValidateChildName(child, force_readable_name);
+        AddChildNoCheck(child, child->name_);
+    } else {
+        ERR_FAIL_COND_V_MSG(!IsValidExactName(exact_name, false), false,
+                           fmt::format("Can't restore child '{}': name contains invalid path characters.",
+                                       exact_name));
+        ERR_FAIL_COND_V_MSG(!IsChildNameAvailable(child, exact_name), false,
+                           fmt::format("Can't restore child '{}': parent '{}' already has that name.",
+                                       exact_name, GetName()));
+        AddChildNoCheck(child, exact_name);
+    }
+    return true;
 }
 
 void Node::AddSibling(Node *sibling, bool force_readable_name) {
     ERR_FAIL_NULL(sibling);
     ERR_FAIL_NULL(parent_);
+    ERR_FAIL_COND_MSG(IsDeletedInUndo(),
+                      fmt::format("Can't add sibling '{}' next to deleted-in-undo node '{}'.",
+                                  sibling->GetName(), GetName()));
+    ERR_FAIL_COND_MSG(sibling->IsDeletedInUndo(),
+                      fmt::format("Can't add deleted-in-undo sibling '{}' next to '{}'.",
+                                  sibling->GetName(), GetName()));
     ERR_FAIL_COND_MSG(sibling == this, fmt::format("Can't add sibling '%s' to itself.", sibling->GetName()));
 
     parent_->AddChild(sibling, force_readable_name);
@@ -574,7 +643,19 @@ void Node::AddSibling(Node *sibling, bool force_readable_name) {
 }
 
 void Node::RemoveChild(Node *child) {
+    RemoveChildInternal(child, false);
+}
+
+void Node::RemoveChildInternal(Node *child, bool allow_deleted_in_undo) {
     ERR_FAIL_NULL(child);
+    if (!allow_deleted_in_undo) {
+        ERR_FAIL_COND_MSG(IsDeletedInUndo(),
+                          fmt::format("Cannot remove child '{}' from deleted-in-undo parent '{}'.",
+                                      child->GetName(), GetName()));
+        ERR_FAIL_COND_MSG(child->IsDeletedInUndo(),
+                          fmt::format("Cannot remove deleted-in-undo child '{}' from '{}'.",
+                                      child->GetName(), GetName()));
+    }
 
     auto it = std::find(children_.begin(), children_.end(), child);
     ERR_FAIL_COND_MSG(it == children_.end(),
@@ -602,13 +683,10 @@ Node* Node::GetChild(int index) const {
     return children_[index];
 }
 
-Node* Node::GetChildByName(const std::string &name) const {
-    for (const auto & child : children_) {
-        if (child->name_ == name)
-            return child;
-    }
-
-    return nullptr;
+bool Node::IsChildNameAvailable(const Node* child, const std::string& name) const {
+    return std::none_of(children_.begin(), children_.end(), [&](const Node* sibling) {
+        return sibling != child && sibling->name_ == name;
+    });
 }
 
 Node* Node::GetNodeOrNull(const NodePath &path) const {
@@ -719,17 +797,38 @@ bool Node::HasNode(const NodePath &path) const {
 }
 
 void Node::Reparent(Node *parent) {
-    ERR_FAIL_NULL(parent);
-    ERR_FAIL_NULL_MSG(parent_, "Node needs a parent to be reparented.");
-    ERR_FAIL_COND_MSG(parent == this, fmt::format("Can't reparent node '{}' to itself.", GetName()));
-    ERR_FAIL_COND_MSG(IsAncestorOf(parent),
+    ReparentInternal(parent, {});
+}
+
+bool Node::ReparentInternal(Node* parent, const std::string& exact_name) {
+    ERR_FAIL_NULL_V(parent, false);
+    ERR_FAIL_NULL_V_MSG(parent_, false, "Node needs a parent to be reparented.");
+    ERR_FAIL_COND_V_MSG(IsDeletedInUndo(), false,
+                      fmt::format("Can't reparent deleted-in-undo node '{}' to '{}'.",
+                                  GetName(), parent->GetName()));
+    ERR_FAIL_COND_V_MSG(parent->IsDeletedInUndo(), false,
+                      fmt::format("Can't reparent node '{}' to deleted-in-undo parent '{}'.",
+                                  GetName(), parent->GetName()));
+    ERR_FAIL_COND_V_MSG(parent == this, false, fmt::format("Can't reparent node '{}' to itself.", GetName()));
+    ERR_FAIL_COND_V_MSG(IsAncestorOf(parent), false,
                       fmt::format("Can't reparent node '{}' to its descendant '{}'.",
                                   GetName(), parent->GetName()));
 
-    if (parent == parent_) return;
+    if (!exact_name.empty()) {
+        // Validate everything before detaching so a rejected restore never orphans this node.
+        ERR_FAIL_COND_V_MSG(!IsValidExactName(exact_name, false), false,
+                           fmt::format("Can't restore child '{}': name contains invalid path characters.",
+                                       exact_name));
+        ERR_FAIL_COND_V_MSG(!parent->IsChildNameAvailable(this, exact_name), false,
+                           fmt::format("Can't restore child '{}': parent '{}' already has that name.",
+                                       exact_name, parent->GetName()));
+    }
+    if (parent == parent_) {
+        return exact_name.empty() || RestoreExactName(exact_name);
+    }
 
     parent_->RemoveChild(this);
-    parent->AddChild(this);
+    return parent->AttachChild(this, false, exact_name);
 }
 
 Node* Node::GetParent() const {
@@ -929,6 +1028,8 @@ void Node::PropagateAfterExitTree() {
 
 void Node::MoveChild(Node *child, int index) {
     ERR_FAIL_NULL(child);
+    ERR_FAIL_COND_MSG(IsDeletedInUndo(),
+                      fmt::format("Can't reorder children of deleted-in-undo parent '{}'.", GetName()));
     ERR_FAIL_COND_MSG(child->parent_ != this, "Moving child is not a child of this node.");
     ERR_FAIL_INDEX_MSG(index, children_.size(), fmt::format("Invalid new child index {}.", index));
 

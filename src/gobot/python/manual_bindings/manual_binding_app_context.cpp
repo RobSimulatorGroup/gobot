@@ -209,6 +209,11 @@ void RegisterManualAppContextBindings(py::module_& module) {
                     throw std::runtime_error("failed to cancel Gobot scene transaction");
                 }
             })
+            .def("abort_transaction", [](EngineContext& context) {
+                if (IsSceneScriptRuntimeMutation() || !context.AbortSceneTransaction()) {
+                    throw std::runtime_error("failed to abort Gobot scene transaction");
+                }
+            })
             .def("transaction", [](EngineContext& context, const std::string& name) {
                 return PySceneTransaction(name, &context);
             }, py::arg("name") = "Scene Transaction")

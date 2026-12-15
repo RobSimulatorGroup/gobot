@@ -317,15 +317,20 @@ std::vector<Node*> Editor::GetSelectedNodes() const {
     result.reserve(selected_ids_.size());
     std::unordered_set<ObjectID> seen;
     const bool play_running = IsScenePlaySessionRunning();
+    Node* edited_root = play_running ? nullptr : GetEditedSceneRoot();
     for (const ObjectID id : selected_ids_) {
         if (id.IsNull() || !seen.insert(id).second) {
             continue;
         }
         auto* node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(id));
-        if (node == nullptr) {
+        if (node == nullptr || node->IsDeletedInUndo()) {
             continue;
         }
         if (play_running && !IsRuntimeNode(node)) {
+            continue;
+        }
+        if (!play_running && edited_root != nullptr &&
+            node != edited_root && !edited_root->IsAncestorOf(node)) {
             continue;
         }
         result.push_back(node);
@@ -338,14 +343,20 @@ std::size_t Editor::GetSelectionCount() const {
 }
 
 bool Editor::IsSelected(const Node* node) const {
-    if (node == nullptr) {
+    if (node == nullptr || node->IsDeletedInUndo()) {
         return false;
     }
     const ObjectID target_id = node->GetInstanceId();
     if (target_id.IsNull()) {
         return false;
     }
-    if (IsScenePlaySessionRunning() && !IsRuntimeNode(node)) {
+    const bool play_running = IsScenePlaySessionRunning();
+    if (play_running) {
+        if (!IsRuntimeNode(node)) {
+            return false;
+        }
+    } else if (Node* edited_root = GetEditedSceneRoot();
+               edited_root != nullptr && node != edited_root && !edited_root->IsAncestorOf(node)) {
         return false;
     }
     return std::find(selected_ids_.begin(), selected_ids_.end(), target_id) != selected_ids_.end();
@@ -362,8 +373,9 @@ void Editor::SetSelected(Node* selected) {
 void Editor::SetSelectedNodes(const std::vector<Node*>& nodes, Node* primary) {
     selected_ids_.clear();
     const bool play_running = IsScenePlaySessionRunning();
+    Node* edited_root = play_running ? nullptr : GetEditedSceneRoot();
     auto normalize_node = [&](Node* candidate) -> Node* {
-        if (candidate == nullptr) {
+        if (candidate == nullptr || candidate->IsDeletedInUndo()) {
             return nullptr;
         }
         if (play_running && !IsRuntimeNode(candidate)) {
@@ -371,6 +383,10 @@ void Editor::SetSelectedNodes(const std::vector<Node*>& nodes, Node* primary) {
                     GetEditedSceneRoot(),
                     candidate,
                     scene_play_session_->GetRuntimeRoot());
+        }
+        if (!play_running && edited_root != nullptr &&
+            candidate != edited_root && !edited_root->IsAncestorOf(candidate)) {
+            return nullptr;
         }
         return candidate;
     };
@@ -1324,7 +1340,8 @@ Robot3D* Editor::ResolvePlanningRobot(Node* scene_root) const {
         const ObjectID pinned = motion_planning_session_->GetPinnedRobotId();
         if (pinned.IsValid()) {
             auto* pinned_robot = Object::PointerCastTo<Robot3D>(ObjectDB::GetInstance(pinned));
-            if (pinned_robot != nullptr && (pinned_robot == scene_root || scene_root->IsAncestorOf(pinned_robot))) {
+            if (pinned_robot != nullptr && !pinned_robot->IsDeletedInUndo() &&
+                (pinned_robot == scene_root || scene_root->IsAncestorOf(pinned_robot))) {
                 return pinned_robot;
             }
         }
@@ -1546,7 +1563,7 @@ Node* Editor::ResolveSelectionAfterCommand(Node* edited_scene_root, ObjectID pre
     }
     if (!previous_selected_id.IsNull()) {
         auto* previous = Object::PointerCastTo<Node>(ObjectDB::GetInstance(previous_selected_id));
-        if (previous != nullptr &&
+        if (previous != nullptr && !previous->IsDeletedInUndo() &&
             (previous == edited_scene_root || edited_scene_root->IsAncestorOf(previous))) {
             return previous;
         }
@@ -1566,7 +1583,7 @@ void Editor::UndoSceneCommand() {
     std::vector<Node*> live_nodes;
     for (const ObjectID prev_id : previous_selected_ids) {
         if (auto* prev = Object::PointerCastTo<Node>(ObjectDB::GetInstance(prev_id));
-            prev != nullptr && edited_root != nullptr &&
+            prev != nullptr && !prev->IsDeletedInUndo() && edited_root != nullptr &&
             (prev == edited_root || edited_root->IsAncestorOf(prev))) {
             live_nodes.push_back(prev);
         }
@@ -1591,7 +1608,7 @@ void Editor::RedoSceneCommand() {
     std::vector<Node*> live_nodes;
     for (const ObjectID prev_id : previous_selected_ids) {
         if (auto* prev = Object::PointerCastTo<Node>(ObjectDB::GetInstance(prev_id));
-            prev != nullptr && edited_root != nullptr &&
+            prev != nullptr && !prev->IsDeletedInUndo() && edited_root != nullptr &&
             (prev == edited_root || edited_root->IsAncestorOf(prev))) {
             live_nodes.push_back(prev);
         }

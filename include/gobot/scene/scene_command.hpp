@@ -30,6 +30,8 @@ public:
     virtual bool AffectsSceneDirtyState() const;
     // Cancelling an uncommitted edit may also return ownership to its caller.
     virtual bool Rollback() { return Undo(); }
+    // True when the most recent failed Do()/Undo()/Rollback() left partial scene changes.
+    [[nodiscard]] virtual bool DidLastFailureMutateScene() const { return false; }
 };
 
 class GOBOT_EXPORT CompoundSceneCommand : public SceneCommand {
@@ -42,30 +44,43 @@ public:
     bool Do() override;
     bool Undo() override;
     bool Rollback() override;
+    [[nodiscard]] bool DidLastFailureMutateScene() const override;
     std::string GetName() const override;
     [[nodiscard]] bool CanMergeWith(const SceneCommand& next) const override;
     bool MergeWith(const SceneCommand& next) override;
     bool AffectsSceneDirtyState() const override;
 
 private:
+    friend class SceneCommandStack;
+    void MarkExecuted();
+
     std::string name_;
     std::vector<std::unique_ptr<SceneCommand>> commands_;
+    std::optional<std::size_t> applied_count_;
+    bool last_failure_mutated_scene_{false};
     bool allow_merge_{false};
     std::uint64_t merge_group_id_{0};
 };
 
 class GOBOT_EXPORT SceneCommandStack {
 public:
+    static constexpr std::size_t kDefaultMaxHistorySize = 256;
+
     bool Execute(std::unique_ptr<SceneCommand> command);
     bool Undo();
     bool Redo();
 
     void Clear();
     void MarkClean();
+    void SetMaxHistorySize(std::size_t max_history_size);
+    [[nodiscard]] std::size_t GetMaxHistorySize() const;
     bool BeginTransaction(std::string name);
     bool CommitTransaction(bool allow_merge = false, std::uint64_t merge_group_id = 0);
     bool CancelTransaction();
+    bool AbortTransaction();
     [[nodiscard]] bool IsInTransaction() const;
+    [[nodiscard]] bool IsCancellingTransaction() const;
+    [[nodiscard]] bool DidLastOperationMutateScene() const;
 
     [[nodiscard]] bool CanUndo() const;
     [[nodiscard]] bool CanRedo() const;
@@ -80,15 +95,23 @@ private:
         std::size_t scene_revision;
     };
     bool PushExecutedCommand(std::unique_ptr<SceneCommand> command, std::size_t scene_revision);
+    void TrimHistoryToMaxSize();
+    void MarkCurrentRevisionMutated();
     [[nodiscard]] std::size_t CurrentSceneRevision() const;
 
     std::vector<HistoryEntry> commands_;
     std::size_t index_{0};
+    std::size_t base_revision_{0};
     std::size_t saved_revision_{0};
+    std::size_t transaction_start_revision_{0};
     std::size_t transaction_revision_{0};
     std::size_t version_{0};
-    std::vector<std::unique_ptr<SceneCommand>> transaction_commands_;
+    std::size_t max_history_size_{kDefaultMaxHistorySize};
+    std::vector<HistoryEntry> transaction_commands_;
     std::string transaction_name_;
+    bool transaction_cancelling_{false};
+    bool last_operation_mutated_scene_{false};
+    bool unsaved_untracked_changes_{false};
 };
 
 class GOBOT_EXPORT RenameNodeCommand : public SceneCommand {
@@ -104,6 +127,7 @@ private:
     ObjectID node_id_;
     std::string old_name_;
     std::string new_name_;
+    std::string redo_name_;
     bool captured_old_name_{false};
 };
 
@@ -136,6 +160,7 @@ private:
     std::optional<PropertyOverride> previous_override_;
     std::shared_ptr<const NodePropertyUndoState> undo_state_;
     std::shared_ptr<const NodePropertyUndoState> after_undo_state_;
+    std::optional<std::string> redo_name_;
 };
 
 class GOBOT_EXPORT SetNodePropertyCommand : public SceneCommand {
@@ -160,6 +185,7 @@ private:
     std::optional<PropertyOverride> previous_override_;
     std::shared_ptr<const NodePropertyUndoState> undo_state_;
     std::shared_ptr<const NodePropertyUndoState> after_undo_state_;
+    std::optional<std::string> redo_name_;
 };
 
 class GOBOT_EXPORT ClearPropertyOverrideCommand : public SceneCommand {
@@ -222,6 +248,10 @@ private:
     ObjectID child_id_;
     bool force_readable_name_{false};
     bool return_to_caller_on_rollback_{false};
+    bool captured_initial_state_{false};
+    std::optional<std::size_t> target_index_;
+    std::string initial_detached_name_;
+    std::string attached_name_;
     std::shared_ptr<DetachedNodeOwner> detached_owner_;
 };
 
@@ -238,7 +268,9 @@ private:
     ObjectID child_id_;
     ObjectID detached_child_id_;
     std::shared_ptr<DetachedNodeOwner> detached_owner_;
-    Ref<PackedScene> deleted_child_snapshot_;
+    std::size_t original_index_{0};
+    std::string original_name_;
+    bool captured_original_state_{false};
     bool delete_child_{false};
 };
 
@@ -260,6 +292,8 @@ private:
     Ref<PackedScene> packed_scene_;
     bool force_readable_name_{false};
     bool mark_scene_instance_{false};
+    std::optional<std::size_t> target_index_;
+    std::string attached_name_;
     std::shared_ptr<DetachedNodeOwner> detached_owner_;
 };
 
@@ -275,6 +309,9 @@ private:
     ObjectID node_id_;
     ObjectID old_parent_id_;
     ObjectID new_parent_id_;
+    std::size_t old_index_{0};
+    std::string old_name_;
+    std::string new_name_;
     bool captured_old_parent_{false};
 };
 

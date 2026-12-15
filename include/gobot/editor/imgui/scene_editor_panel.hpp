@@ -100,15 +100,15 @@ private:
     void FlushPendingScriptOpen();
 
     ImGuiTextFilter* filter_{nullptr};
-    Node* double_clicked_{nullptr};
+    ObjectID double_clicked_id_{};
     Node* current_{nullptr};
-    Node* add_child_parent_{nullptr};
+    ObjectID add_child_parent_id_{};
     std::string pending_open_scene_instance_path_;
     std::string pending_open_script_path_;
     bool open_add_child_dialog_{false};
     std::string add_node_search_;
     std::string selected_add_node_id_;
-    Node* attach_script_node_{nullptr};
+    ObjectID attach_script_node_id_{};
     bool open_attach_script_dialog_{false};
     bool attach_script_create_new_{true};
     bool attach_script_template_enabled_{true};

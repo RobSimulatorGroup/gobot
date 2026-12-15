@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <thread>
 #include <vector>
 
 #include <gobot/scene/collision_shape_3d.hpp>
@@ -12,6 +14,7 @@
 #include <gobot/scene/resources/box_shape_3d.hpp>
 #include <gobot/scene/resources/capsule_shape_3d.hpp>
 #include <gobot/scene/resources/physics_material_3d.hpp>
+#include <gobot/scene/scene_command.hpp>
 #include <gobot/scene/scene_tree.hpp>
 #include <gobot/scene/window.hpp>
 #include <gobot/physics/backends/mujoco_physics_world.hpp>
@@ -1800,4 +1803,305 @@ TEST(TestSimulationServer, mujoco_affine_position_actuator_damping_does_not_inje
     const gobot::RealType pos_with_large_default = run_with_default_damping(10.0);
     EXPECT_NEAR(pos_with_large_default, pos_without_default, 1.0e-6);
 #endif
+}
+
+TEST(TestSimulationServer, p20_review_tombstoned_scene_root_blocks_simulation_and_recovers_on_undo) {
+    auto* world = gobot::Object::New<gobot::Node3D>();
+    world->SetName("world");
+    gobot::Robot3D* robot = CreateRobotScene();
+    world->AddChild(robot);
+
+    gobot::SceneCommandStack stack;
+    gobot::SimulationServer server;
+    ASSERT_TRUE(server.BuildWorldFromScene(robot)) << server.GetLastError();
+    ASSERT_EQ(server.GetSceneRoot(), robot);
+    ASSERT_TRUE(server.StepOnce()) << server.GetLastError();
+    const std::uint64_t frames_before_delete = server.GetFrameCount();
+
+    // Deleting the compiled subtree tombstones it in undo history: SimulationServer must reject it.
+    ASSERT_TRUE(stack.Execute(std::make_unique<gobot::RemoveChildNodeCommand>(
+            world->GetInstanceId(), robot->GetInstanceId(), true)));
+    EXPECT_EQ(server.GetSceneRoot(), nullptr);
+    EXPECT_FALSE(server.SyncSceneFromWorld());
+    EXPECT_FALSE(server.StepOnce());
+    EXPECT_EQ(server.GetFrameCount(), frames_before_delete);
+
+    // Building a new world directly from a tombstoned subtree must also be rejected.
+    gobot::SimulationServer second_server;
+    EXPECT_FALSE(second_server.BuildWorldFromScene(robot));
+
+    // Undoing delete revives the same ObjectID so the existing simulation world recovers cleanly.
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(server.GetSceneRoot(), robot);
+    ASSERT_TRUE(server.Reset()) << server.GetLastError();
+    ASSERT_TRUE(server.SyncSceneFromWorld()) << server.GetLastError();
+    ASSERT_TRUE(server.StepOnce()) << server.GetLastError();
+
+    server.ClearWorld();
+    gobot::Object::Delete(world);
+}
+
+TEST(TestSimulationServer, p20_r2_async_native_and_control_callback_reject_deleted_scene_root) {
+    using namespace gobot;
+
+    auto drain = [](SimulationServer& server) {
+        for (int attempt = 0; attempt < 2000; ++attempt) {
+            server.AdvanceRealtime(0.0);
+            if (!server.IsAsyncOperationPending()) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+
+    // 1. Native async mode with scene sync: deleting the scene root rejects new RequestStep.
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("world");
+        Robot3D* robot = CreateRobotScene();
+        world->AddChild(robot);
+
+        SceneCommandStack stack;
+        SimulationServer server(PhysicsBackendType::Null, false);
+        ASSERT_TRUE(server.SetAsyncSteppingEnabled(true));
+        server.SetSyncSceneOnFixedStep(true);
+        ASSERT_TRUE(server.BuildWorldFromScene(robot)) << server.GetLastError();
+        ASSERT_TRUE(drain(server));
+        ASSERT_TRUE(server.IsWorldReady());
+
+        ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+                world->GetInstanceId(), robot->GetInstanceId(), true)));
+        EXPECT_EQ(server.GetSceneRoot(), nullptr);
+        EXPECT_FALSE(server.RequestStep());
+        ASSERT_TRUE(drain(server));
+        EXPECT_EQ(server.GetFrameCount(), 0u);
+
+        // Undoing delete revives the root and allows async stepping again.
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_EQ(server.GetSceneRoot(), robot);
+        EXPECT_TRUE(server.RequestStep()) << server.GetLastError();
+        ASSERT_TRUE(drain(server));
+        EXPECT_EQ(server.GetFrameCount(), 1u);
+
+        // Async control callback deleting the root must abort submission before advancing.
+        EXPECT_FALSE(server.RequestStep([&](RealType) {
+            ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+                    world->GetInstanceId(), robot->GetInstanceId(), true)));
+        }));
+        ASSERT_TRUE(drain(server));
+        EXPECT_EQ(server.GetFrameCount(), 1u);
+
+        server.ClearWorld();
+        Object::Delete(world);
+    }
+
+    // 2. Sync native mode with scene sync: control callback deleting scene root aborts before backend advances.
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("world");
+        Robot3D* robot = CreateRobotScene();
+        world->AddChild(robot);
+
+        SceneCommandStack stack;
+        SimulationServer server(PhysicsBackendType::Null, false);
+        server.SetSyncSceneOnFixedStep(true);
+        ASSERT_TRUE(server.BuildWorldFromScene(robot)) << server.GetLastError();
+
+        EXPECT_FALSE(server.StepOnce([&](RealType) {
+            ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+                    world->GetInstanceId(), robot->GetInstanceId(), true)));
+        }));
+        EXPECT_EQ(server.GetFrameCount(), 0u);
+
+        server.ClearWorld();
+        Object::Delete(world);
+    }
+}
+
+TEST(TestSimulationServer, p20_world_only_stepping_does_not_depend_on_authoring_scene_root) {
+    using namespace gobot;
+
+    auto drain = [](SimulationServer& server) {
+        for (int attempt = 0; attempt < 2000; ++attempt) {
+            server.AdvanceRealtime(0.0);
+            if (!server.IsAsyncOperationPending()) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+
+    // Compiled worlds are runtime artifacts: with scene sync disabled, stepping and checkpoints keep
+    // working while the authoring root is tombstoned; scene-facing calls are still rejected.
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("world");
+        Robot3D* robot = CreateRobotScene();
+        world->AddChild(robot);
+
+        SceneCommandStack stack;
+        SimulationServer server(PhysicsBackendType::Null, false);
+        server.SetSyncSceneOnFixedStep(false);
+        ASSERT_TRUE(server.BuildWorldFromScene(robot)) << server.GetLastError();
+
+        ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+                world->GetInstanceId(), robot->GetInstanceId(), true)));
+        EXPECT_EQ(server.GetSceneRoot(), nullptr);
+        EXPECT_TRUE(server.StepOnce()) << server.GetLastError();
+        EXPECT_EQ(server.GetFrameCount(), 1u);
+        EXPECT_TRUE(server.RequestCheckpoint()) << server.GetLastError();
+        const SimulationCheckpoint checkpoint = server.GetCompletedCheckpoint();
+        ASSERT_TRUE(checkpoint.physics.IsValid());
+        EXPECT_FALSE(server.SyncSceneFromWorld());
+        EXPECT_FALSE(server.Reset());
+        EXPECT_FALSE(server.RequestRestoreCheckpoint(checkpoint));
+        EXPECT_TRUE(server.IsWorldReady());
+        EXPECT_EQ(server.GetFrameCount(), 1u);
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_TRUE(server.SyncSceneFromWorld()) << server.GetLastError();
+        EXPECT_TRUE(server.RequestRestoreCheckpoint(checkpoint)) << server.GetLastError();
+        EXPECT_TRUE(server.Reset()) << server.GetLastError();
+
+        server.ClearWorld();
+        Object::Delete(world);
+    }
+
+    // Async native mode without scene sync keeps accepting world-only steps, while scene-facing
+    // resets, restores, and syncs reject upfront without clobbering state or faulting the server.
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("world");
+        Robot3D* robot = CreateRobotScene();
+        world->AddChild(robot);
+
+        SceneCommandStack stack;
+        SimulationServer server(PhysicsBackendType::Null, false);
+        ASSERT_TRUE(server.SetAsyncSteppingEnabled(true));
+        server.SetSyncSceneOnFixedStep(false);
+        ASSERT_TRUE(server.BuildWorldFromScene(robot)) << server.GetLastError();
+        ASSERT_TRUE(drain(server));
+
+        ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+                world->GetInstanceId(), robot->GetInstanceId(), true)));
+        EXPECT_FALSE(server.SyncSceneFromWorld());
+        EXPECT_TRUE(server.RequestStep()) << server.GetLastError();
+        ASSERT_TRUE(drain(server));
+        EXPECT_EQ(server.GetFrameCount(), 1u);
+        EXPECT_TRUE(server.RequestCheckpoint()) << server.GetLastError();
+        ASSERT_TRUE(drain(server));
+        const SimulationCheckpoint checkpoint = server.GetCompletedCheckpoint();
+        ASSERT_TRUE(checkpoint.physics.IsValid());
+        EXPECT_FALSE(server.Reset());
+        EXPECT_FALSE(server.RequestRestoreCheckpoint(checkpoint));
+        EXPECT_TRUE(server.IsWorldReady());
+        EXPECT_EQ(server.GetFrameCount(), 1u);
+        EXPECT_TRUE(server.GetCompletedCheckpoint().physics.IsValid());
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_TRUE(server.SyncSceneFromWorld()) << server.GetLastError();
+        EXPECT_TRUE(server.RequestRestoreCheckpoint(checkpoint)) << server.GetLastError();
+        ASSERT_TRUE(drain(server));
+        EXPECT_TRUE(server.IsWorldReady());
+        EXPECT_TRUE(server.Reset()) << server.GetLastError();
+        ASSERT_TRUE(drain(server));
+        EXPECT_TRUE(server.IsWorldReady());
+        server.ClearWorld();
+        Object::Delete(world);
+    }
+}
+
+TEST(TestSimulationServer, p20_r2_external_session_blocks_deleted_root_on_reset_callback_and_inflight_sync) {
+    using namespace gobot;
+
+    // 1. Synchronous external session: ResetExternalSession(token) and control callback reject deleted root.
+    {
+        auto* world = Object::New<Node3D>();
+        auto* child = Object::New<Node3D>();
+        child->SetName("scene");
+        world->AddChild(child);
+
+        SceneCommandStack stack;
+        SimulationServer server(PhysicsBackendType::Null, false);
+        auto driver = MakeRef<TestExternalSimulationDriver>();
+        const auto token = server.BeginExternalSession(driver, child, static_cast<RealType>(0.01), 1);
+        ASSERT_NE(token, 0u);
+
+        ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+                world->GetInstanceId(), child->GetInstanceId(), true)));
+        EXPECT_EQ(server.GetSceneRoot(), nullptr);
+        EXPECT_FALSE(server.Reset());
+        EXPECT_FALSE(server.ResetExternalSession(token));
+        EXPECT_EQ(driver->reset_count, 0);
+        EXPECT_EQ(driver->sync_count, 0);
+
+        // Undo revives root; deleting root inside sync control callback aborts before Step().
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_FALSE(server.StepOnce([&](RealType) {
+            ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+                    world->GetInstanceId(), child->GetInstanceId(), true)));
+        }));
+        EXPECT_EQ(driver->step_count, 0);
+        EXPECT_EQ(server.GetFrameCount(), 0u);
+
+        // Undo again; deleting root inside driver->Reset() must skip driver->SyncScene().
+        ASSERT_TRUE(stack.Undo());
+        driver->reset_callback = [&]() {
+            ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+                    world->GetInstanceId(), child->GetInstanceId(), true)));
+        };
+        EXPECT_FALSE(server.ResetExternalSession(token));
+        EXPECT_EQ(driver->reset_count, 1);
+        EXPECT_EQ(driver->sync_count, 0);
+
+        ASSERT_TRUE(server.EndExternalSession(token));
+        Object::Delete(world);
+    }
+
+    // 2. Asynchronous external session: in-flight completion skips SyncScene(), and callback deletion aborts Step().
+    {
+        auto* world = Object::New<Node3D>();
+        auto* child = Object::New<Node3D>();
+        child->SetName("async_scene");
+        world->AddChild(child);
+
+        SceneCommandStack stack;
+        SimulationServer server(PhysicsBackendType::Null, false);
+        auto driver = MakeRef<TestExternalSimulationDriver>();
+        driver->asynchronous = true;
+        driver->ready = true;
+        const RealType dt = static_cast<RealType>(0.01);
+        const auto token = server.BeginExternalSession(driver, child, dt, 1);
+        ASSERT_NE(token, 0u);
+        server.SetSyncSceneOnFixedStep(true);
+
+        // Callback deleting root in async RequestStep must abort before driver->Step().
+        EXPECT_FALSE(server.RequestStep([&](RealType) {
+            ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+                    world->GetInstanceId(), child->GetInstanceId(), true)));
+        }));
+        EXPECT_EQ(driver->step_count, 0);
+
+        // Restore root, submit an in-flight step, delete root before completion, then poll.
+        ASSERT_TRUE(stack.Undo());
+        ASSERT_TRUE(server.RequestStep()) << server.GetLastError();
+        EXPECT_EQ(driver->step_count, 1);
+        ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+                world->GetInstanceId(), child->GetInstanceId(), true)));
+        EXPECT_EQ(server.GetSceneRoot(), nullptr);
+
+        driver->completion = ExternalSimulationCompletion{
+                .step = {.completed = true, .advanced_time = dt, .state_valid = true},
+                .tick = 1,
+                .simulation_time = dt,
+                .physics_step = true};
+        server.AdvanceRealtime(0.0);
+        EXPECT_EQ(driver->sync_count, 0);
+        EXPECT_TRUE(server.IsFaulted());
+
+        ASSERT_TRUE(server.EndExternalSession(token));
+        Object::Delete(world);
+    }
 }

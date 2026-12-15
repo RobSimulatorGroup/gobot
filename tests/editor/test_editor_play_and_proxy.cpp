@@ -745,3 +745,219 @@ TEST(TestEditorInteractions, p13c_runtime_inspector_blocks_shared_proxy_slot_wri
     Object::Delete(tree);
     std::filesystem::remove_all(project_dir);
 }
+
+TEST(TestEditorInteractions, p20_deleted_in_undo_node_hidden_from_editor_selection_inspector_and_viewport) {
+    using namespace gobot;
+
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    ProjectSettings settings;
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    Node* edited_root = editor->GetEditedSceneRoot();
+    auto* context = editor->GetEngineContext();
+    ASSERT_NE(edited_root, nullptr);
+    ASSERT_NE(context, nullptr);
+
+    auto* node_a = Object::New<Node3D>();
+    node_a->SetName("NodeA");
+    auto* node_b = Object::New<Node3D>();
+    node_b->SetName("NodeB");
+    auto* sub_b = Object::New<Node3D>();
+    sub_b->SetName("SubB");
+    node_b->AddChild(sub_b);
+    edited_root->AddChild(node_a);
+    edited_root->AddChild(node_b);
+
+    const ObjectID b_id = node_b->GetInstanceId();
+    const ObjectID sub_b_id = sub_b->GetInstanceId();
+
+    editor->SetSelectedNodes({node_a, sub_b}, sub_b);
+    ASSERT_EQ(editor->GetSelectionCount(), 2u);
+    ASSERT_EQ(editor->GetSelected(), sub_b);
+    ASSERT_TRUE(editor->IsSelected(sub_b));
+
+    // Delete NodeB through EngineContext without manually clearing Editor selection first.
+    ASSERT_TRUE(context->ExecuteSceneCommand(std::make_unique<RemoveChildNodeCommand>(
+            edited_root->GetInstanceId(), b_id, true)));
+    ASSERT_TRUE(node_b->IsDeletedInUndo());
+    ASSERT_TRUE(sub_b->IsDeletedInUndo());
+
+    // Tombstoned nodes and descendants must be excluded from selection queries and SetSelected.
+    EXPECT_EQ(editor->GetSelectionCount(), 1u);
+    EXPECT_EQ(editor->GetSelected(), node_a);
+    EXPECT_FALSE(editor->IsSelected(node_b));
+    EXPECT_FALSE(editor->IsSelected(sub_b));
+
+    editor->SetSelected(node_b);
+    EXPECT_EQ(editor->GetSelectionCount(), 0u);
+    EXPECT_EQ(editor->GetSelected(), nullptr);
+    editor->SetSelected(sub_b);
+    EXPECT_EQ(editor->GetSelectionCount(), 0u);
+
+    // Direct PropertyDataModel bound to a tombstoned node must refuse writes.
+    Variant sub_var(sub_b);
+    VariantCache sub_cache(sub_var);
+    PropertyDataModel pos_model(sub_cache, sub_b->GetType().get_property("position"));
+    std::string reason;
+    EXPECT_TRUE(pos_model.IsTargetReadOnly(0, &reason));
+    EXPECT_FALSE(reason.empty());
+    EXPECT_FALSE(pos_model.SetValue(Variant(Vector3(9.0, 0.0, 0.0)), false));
+    EXPECT_TRUE(sub_b->GetPosition().isApprox(Vector3::Zero(), 1.0e-5));
+
+    // Undo restores the original ObjectIDs and re-enables selection and editing.
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_EQ(ObjectDB::GetInstance(b_id), node_b);
+    EXPECT_EQ(ObjectDB::GetInstance(sub_b_id), sub_b);
+    EXPECT_FALSE(node_b->IsDeletedInUndo());
+    EXPECT_FALSE(sub_b->IsDeletedInUndo());
+
+    editor->SetSelected(sub_b);
+    EXPECT_EQ(editor->GetSelected(), sub_b);
+    EXPECT_TRUE(editor->IsSelected(sub_b));
+    EXPECT_FALSE(pos_model.IsTargetReadOnly(0));
+    ASSERT_TRUE(pos_model.SetValue(Variant(Vector3(3.0, 4.0, 5.0)), false));
+    EXPECT_TRUE(sub_b->GetPosition().isApprox(Vector3(3.0, 4.0, 5.0), 1.0e-5));
+
+    // Re-deleting and switching to a new scene clears undo history and frees the deleted subtree.
+    ASSERT_TRUE(context->UndoSceneCommand());
+    ASSERT_TRUE(context->RedoSceneCommand());
+    ASSERT_TRUE(context->ExecuteSceneCommand(std::make_unique<RemoveChildNodeCommand>(
+            edited_root->GetInstanceId(), b_id, true)));
+    EXPECT_EQ(editor->GetSelected(), nullptr);
+    ASSERT_TRUE(editor->NewEditedScene());
+    EXPECT_EQ(ObjectDB::GetInstance(b_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(sub_b_id), nullptr);
+
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+    EditorInspector::RemoveInspectorPlugin(default_plugin);
+}
+
+TEST(TestEditorInteractions, p20_partial_cancel_abort_and_mutating_undo_failure_notify_scene_changed) {
+    using namespace gobot;
+
+    ProjectSettings settings;
+    SimulationServer simulation(PhysicsBackendType::Null, false);
+    EngineContext context(&settings, &simulation);
+    auto* root = Object::New<Node3D>();
+    root->SetName("World");
+    auto* first = Object::New<Node3D>();
+    first->SetName("A");
+    auto* second = Object::New<Node3D>();
+    second->SetName("B");
+    root->AddChild(first);
+    root->AddChild(second);
+    context.SetSceneRoot(root, false);
+
+    // 1. Partial cancel across two commands in a transaction must notify once;
+    // a blocked retry with no further rollback must not spuriously notify.
+    ASSERT_TRUE(context.BeginSceneTransaction("delete both"));
+    ASSERT_TRUE(context.ExecuteSceneCommand(std::make_unique<RemoveChildNodeCommand>(
+            root->GetInstanceId(), first->GetInstanceId(), true)));
+    ASSERT_TRUE(context.ExecuteSceneCommand(std::make_unique<RemoveChildNodeCommand>(
+            root->GetInstanceId(), second->GetInstanceId(), true)));
+
+    auto* conflict = Object::New<Node3D>();
+    conflict->SetName("A");
+    root->AddChild(conflict);
+
+    int notifications = 0;
+    context.SetSceneChangedCallback([&]() { ++notifications; });
+
+    ASSERT_FALSE(context.CancelSceneTransaction());
+    EXPECT_EQ(second->GetParent(), root);
+    EXPECT_TRUE(first->IsDeletedInUndo());
+    EXPECT_EQ(notifications, 1);
+
+    // Retrying while conflict still blocks A makes no further scene change -> 0 new notifications.
+    ASSERT_FALSE(context.CancelSceneTransaction());
+    EXPECT_EQ(notifications, 1);
+
+    root->RemoveChild(conflict);
+    Object::Delete(conflict);
+    ASSERT_TRUE(context.CancelSceneTransaction());
+    EXPECT_EQ(first->GetParent(), root);
+    EXPECT_EQ(notifications, 2);
+
+    // 2. Partial cancel inside a nested CompoundSceneCommand also notifies once.
+    notifications = 0;
+    std::vector<std::unique_ptr<SceneCommand>> nested;
+    nested.push_back(std::make_unique<RemoveChildNodeCommand>(
+            root->GetInstanceId(), first->GetInstanceId(), true));
+    nested.push_back(std::make_unique<RemoveChildNodeCommand>(
+            root->GetInstanceId(), second->GetInstanceId(), true));
+    ASSERT_TRUE(context.BeginSceneTransaction("outer nested"));
+    ASSERT_TRUE(context.ExecuteSceneCommand(std::make_unique<CompoundSceneCommand>(
+            "nested delete", std::move(nested))));
+    notifications = 0;
+
+    conflict = Object::New<Node3D>();
+    conflict->SetName("A");
+    root->AddChild(conflict);
+    ASSERT_FALSE(context.CancelSceneTransaction());
+    EXPECT_EQ(second->GetParent(), root);
+    EXPECT_EQ(notifications, 1);
+
+    ASSERT_FALSE(context.CancelSceneTransaction());
+    EXPECT_EQ(notifications, 1);
+
+    root->RemoveChild(conflict);
+    Object::Delete(conflict);
+    ASSERT_TRUE(context.CancelSceneTransaction());
+    EXPECT_EQ(first->GetParent(), root);
+    EXPECT_EQ(notifications, 2);
+
+    // 3. Committed compound Undo hitting a mid-flight conflict performs best-effort
+    // compensation, conservatively marks dirty, and notifies the editor.
+    ASSERT_TRUE(context.BeginSceneTransaction("delete A rename B"));
+    ASSERT_TRUE(context.ExecuteSceneCommand(std::make_unique<RemoveChildNodeCommand>(
+            root->GetInstanceId(), first->GetInstanceId(), true)));
+    ASSERT_TRUE(context.ExecuteSceneCommand(std::make_unique<RenameNodeCommand>(
+            second->GetInstanceId(), "B_after")));
+    ASSERT_TRUE(context.CommitSceneTransaction());
+    context.MarkSceneClean();
+
+    conflict = Object::New<Node3D>();
+    conflict->SetName("A");
+    root->AddChild(conflict);
+
+    notifications = 0;
+    EXPECT_FALSE(context.UndoSceneCommand());
+    EXPECT_EQ(second->GetName(), "B_after");
+    EXPECT_TRUE(context.IsSceneDirty());
+    EXPECT_EQ(notifications, 1);
+
+    root->RemoveChild(conflict);
+    Object::Delete(conflict);
+    ASSERT_TRUE(context.UndoSceneCommand());
+    EXPECT_EQ(first->GetParent(), root);
+    EXPECT_EQ(second->GetName(), "B");
+    EXPECT_EQ(notifications, 2);
+
+    // 4. AbortSceneTransaction provides an escape hatch from a stuck cancel, marks dirty, and notifies.
+    ASSERT_TRUE(context.BeginSceneTransaction("abortable"));
+    ASSERT_TRUE(context.ExecuteSceneCommand(std::make_unique<RemoveChildNodeCommand>(
+            root->GetInstanceId(), first->GetInstanceId(), true)));
+    conflict = Object::New<Node3D>();
+    conflict->SetName("A");
+    root->AddChild(conflict);
+    ASSERT_FALSE(context.CancelSceneTransaction());
+    EXPECT_TRUE(context.IsInSceneTransaction());
+
+    notifications = 0;
+    ASSERT_TRUE(context.AbortSceneTransaction());
+    EXPECT_FALSE(context.IsInSceneTransaction());
+    EXPECT_TRUE(context.IsSceneDirty());
+    EXPECT_EQ(notifications, 1);
+
+    context.SetSceneChangedCallback({});
+    context.ClearScene();
+    Object::Delete(root);
+}

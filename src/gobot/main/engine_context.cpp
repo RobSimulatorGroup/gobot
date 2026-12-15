@@ -23,10 +23,12 @@ EngineContext::EngineContext(ProjectSettings* project_settings,
 }
 
 EngineContext::~EngineContext() {
+    ProjectSettings::Scope project_scope(project_settings_);
     scene_play_lock_count_ = 0;
     if (scene_binding_callback_) scene_binding_callback_(nullptr, scene_epoch_);
     ClearDebugArrows();
     ClearWorld();
+    scene_command_stack_.Clear();
     ClearOwnedScene();
 }
 
@@ -522,11 +524,11 @@ bool EngineContext::ExecuteSceneCommand(std::unique_ptr<SceneCommand> command) {
                     }
                 });
     }
-    if (!scene_command_stack_.Execute(std::move(command))) {
-        return false;
+    const bool ok = scene_command_stack_.Execute(std::move(command));
+    if (ok || scene_command_stack_.DidLastOperationMutateScene()) {
+        NotifySceneMutated();
     }
-    NotifySceneMutated();
-    return true;
+    return ok;
 }
 
 bool EngineContext::UndoSceneCommand() {
@@ -535,11 +537,11 @@ bool EngineContext::UndoSceneCommand() {
         return false;
     }
     ProjectSettings::Scope project_scope(project_settings_);
-    if (!scene_command_stack_.Undo()) {
-        return false;
+    const bool ok = scene_command_stack_.Undo();
+    if (ok || scene_command_stack_.DidLastOperationMutateScene()) {
+        NotifySceneMutated();
     }
-    NotifySceneMutated();
-    return true;
+    return ok;
 }
 
 bool EngineContext::RedoSceneCommand() {
@@ -548,11 +550,11 @@ bool EngineContext::RedoSceneCommand() {
         return false;
     }
     ProjectSettings::Scope project_scope(project_settings_);
-    if (!scene_command_stack_.Redo()) {
-        return false;
+    const bool ok = scene_command_stack_.Redo();
+    if (ok || scene_command_stack_.DidLastOperationMutateScene()) {
+        NotifySceneMutated();
     }
-    NotifySceneMutated();
-    return true;
+    return ok;
 }
 
 bool EngineContext::BeginSceneTransaction(const std::string& name) {
@@ -581,15 +583,37 @@ bool EngineContext::CancelSceneTransaction() {
         return false;
     }
     ProjectSettings::Scope project_scope(project_settings_);
-    if (!scene_command_stack_.CancelTransaction()) {
+    const bool ok = scene_command_stack_.CancelTransaction();
+    if (ok || scene_command_stack_.DidLastOperationMutateScene()) {
+        NotifySceneMutated();
+    }
+    return ok;
+}
+
+bool EngineContext::AbortSceneTransaction() {
+    if (IsScenePlayActive()) {
+        LOG_WARN("Cannot abort scene transaction while a scene play session is active.");
         return false;
     }
-    NotifySceneMutated();
-    return true;
+    ProjectSettings::Scope project_scope(project_settings_);
+    const bool ok = scene_command_stack_.AbortTransaction();
+    if (ok || scene_command_stack_.DidLastOperationMutateScene()) {
+        NotifySceneMutated();
+    }
+    return ok;
 }
 
 bool EngineContext::IsInSceneTransaction() const {
     return scene_command_stack_.IsInTransaction();
+}
+
+void EngineContext::SetSceneCommandHistoryLimit(std::size_t max_history_size) {
+    ProjectSettings::Scope project_scope(project_settings_);
+    scene_command_stack_.SetMaxHistorySize(max_history_size);
+}
+
+std::size_t EngineContext::GetSceneCommandHistoryLimit() const {
+    return scene_command_stack_.GetMaxHistorySize();
 }
 
 bool EngineContext::CanUndoSceneCommand() const {

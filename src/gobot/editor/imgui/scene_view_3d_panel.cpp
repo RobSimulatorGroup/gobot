@@ -79,7 +79,7 @@ Robot3D* FindFirstRobot(Node* node) {
 Node* ResolveHoveredNode(Node* root, ObjectID id) {
     if (!root || id.IsNull()) return nullptr;
     auto* node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(id));
-    return node && (node == root || root->IsAncestorOf(node)) ? node : nullptr;
+    return node && !node->IsDeletedInUndo() && (node == root || root->IsAncestorOf(node)) ? node : nullptr;
 }
 
 Robot3D* FindActiveRobot(Node* scene_root, Node* hovered_node) {

@@ -473,7 +473,7 @@ void RegisterManualModuleFunctions(py::module_& module) {
     module.def("_node_from_id", [](std::uint64_t id, const py::object& context_object) -> py::object {
         EnsureRuntimeContext();
         auto* node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(ObjectID(id)));
-        if (node == nullptr) {
+        if (node == nullptr || node->IsDeletedInUndo()) {
             return py::none();
         }
         if (IsSceneScriptRuntimeMutation() && !IsNodeAccessibleInActivePlayScript(node)) {

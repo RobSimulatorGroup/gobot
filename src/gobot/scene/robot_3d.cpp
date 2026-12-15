@@ -150,7 +150,8 @@ void Robot3D::RestorePropertyUndoState(
         return;
     }
     for (const auto& snapshot : mode_state->joints) {
-        if (auto* joint = Object::PointerCastTo<Joint3D>(ObjectDB::GetInstance(snapshot.joint_id))) {
+        if (auto* joint = Object::PointerCastTo<Joint3D>(ObjectDB::GetInstance(snapshot.joint_id));
+            joint != nullptr && !joint->IsDeletedInUndo()) {
             joint->RestoreMotionReferenceState(
                     snapshot.motion_reference_position,
                     snapshot.has_authored_motion_reference,

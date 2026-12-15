@@ -13,6 +13,7 @@
 #include "gobot/core/io/resource_saver.hpp"
 #include "gobot/core/object.hpp"
 #include "gobot/core/registration.hpp"
+#include "gobot/main/engine_context.hpp"
 #include "gobot/rendering/render_server.hpp"
 #include "gobot/scene/camera_3d.hpp"
 #include "gobot/scene/joint_3d.hpp"
@@ -23,9 +24,11 @@
 #include "gobot/scene/node_3d.hpp"
 #include "gobot/scene/robot_3d.hpp"
 #include "gobot/scene/resources/material.hpp"
+#include "gobot/scene/resources/primitive_mesh.hpp"
 #include "gobot/scene/scene_command.hpp"
 #include "gobot/scene/scene_tree.hpp"
 #include "gobot/scene/window.hpp"
+#include "gobot/simulation/simulation_server.hpp"
 
 namespace gobot {
 
@@ -199,7 +202,7 @@ TEST_F(TestSceneCommand, cancelled_transaction_reverts_executed_commands) {
     EXPECT_FALSE(stack.CanUndo());
 }
 
-TEST_F(TestSceneCommand, delete_undo_restores_new_node_without_reviving_old_id) {
+TEST_F(TestSceneCommand, delete_undo_preserves_object_id_and_frees_on_history_clear) {
     root = gobot::Object::New<gobot::Node3D>();
     root->SetName("root");
     detached = gobot::Object::New<gobot::Node3D>();
@@ -212,17 +215,24 @@ TEST_F(TestSceneCommand, delete_undo_restores_new_node_without_reviving_old_id) 
             root->GetInstanceId(),
             detached->GetInstanceId(),
             true)));
+    gobot::Node* tombstoned = detached;
     detached = nullptr;
 
     EXPECT_EQ(root->GetChildCount(), 0);
-    EXPECT_EQ(gobot::ObjectDB::GetInstance(old_child_id), nullptr);
+    EXPECT_EQ(gobot::ObjectDB::GetInstance(old_child_id), tombstoned);
+    EXPECT_TRUE(tombstoned->IsDeletedInUndo());
 
     ASSERT_TRUE(stack.Undo());
     ASSERT_EQ(root->GetChildCount(), 1);
     gobot::Node* restored = root->GetChild(0);
-    ASSERT_NE(restored, nullptr);
+    ASSERT_EQ(restored, tombstoned);
     EXPECT_EQ(restored->GetName(), "child");
-    EXPECT_NE(restored->GetInstanceId(), old_child_id);
+    EXPECT_EQ(restored->GetInstanceId(), old_child_id);
+    EXPECT_FALSE(restored->IsDeletedInUndo());
+
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_TRUE(tombstoned->IsDeletedInUndo());
+    stack.Clear();
     EXPECT_EQ(gobot::ObjectDB::GetInstance(old_child_id), nullptr);
 }
 
@@ -3732,4 +3742,487 @@ TEST_F(TestSceneCommand, p14c_gesture_scoped_compound_merge_produces_one_undo_pe
     EXPECT_NEAR(light_a->GetInnerAngle(), 12.0, 1.0e-5);
     EXPECT_NEAR(light_b->GetOuterAngle(), 30.0, 1.0e-5);
     EXPECT_NEAR(light_b->GetInnerAngle(), 12.0, 1.0e-5);
+}
+
+TEST_F(TestSceneCommand, p20_delete_preserves_object_id_order_exact_name_and_frees_on_history_clear) {
+    using namespace gobot;
+
+    root = Object::New<Node3D>();
+    root->SetName("Root");
+    auto* a = Object::New<Node3D>();
+    a->SetName("A");
+    auto* b = Object::New<Node3D>();
+    b->SetName("B");
+    auto* b_child = Object::New<Node3D>();
+    b_child->SetName("BChild");
+    b->AddChild(b_child);
+    auto* c = Object::New<Node3D>();
+    c->SetName("C");
+    root->AddChild(a);
+    root->AddChild(b);
+    root->AddChild(c);
+
+    const ObjectID b_id = b->GetInstanceId();
+    const ObjectID b_child_id = b_child->GetInstanceId();
+
+    SceneCommandStack stack;
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            b_id, "position", Variant(Vector3(1.0, 2.0, 3.0)))));
+    ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+            root->GetInstanceId(), b_id, true)));
+
+    EXPECT_EQ(root->GetChildCount(), 2u);
+    EXPECT_EQ(ObjectDB::GetInstance(b_id), b);
+    EXPECT_EQ(ObjectDB::GetInstance(b_child_id), b_child);
+    EXPECT_TRUE(b->IsDeletedInUndo());
+    EXPECT_TRUE(b_child->IsDeletedInUndo());
+
+    // Undo restores the exact ObjectIDs, name, and original middle sibling index (1).
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(root->GetChildCount(), 3u);
+    EXPECT_EQ(root->GetChild(0), a);
+    EXPECT_EQ(root->GetChild(1), b);
+    EXPECT_EQ(root->GetChild(2), c);
+    EXPECT_EQ(b->GetInstanceId(), b_id);
+    EXPECT_EQ(b_child->GetInstanceId(), b_child_id);
+    EXPECT_FALSE(b->IsDeletedInUndo());
+    EXPECT_FALSE(b_child->IsDeletedInUndo());
+    EXPECT_TRUE(b->GetPosition().isApprox(Vector3(1.0, 2.0, 3.0), 1.0e-5));
+
+    // Earlier edit before delete remains undoable across the preserved ObjectID.
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_TRUE(b->GetPosition().isApprox(Vector3::Zero(), 1.0e-5));
+    ASSERT_TRUE(stack.Redo());
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_TRUE(b->IsDeletedInUndo());
+
+    // Removing C before Undo clamps original index 1 to the end without failing.
+    root->RemoveChild(c);
+    Object::Delete(c);
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(root->GetChildCount(), 2u);
+    EXPECT_EQ(root->GetChild(0), a);
+    EXPECT_EQ(root->GetChild(1), b);
+
+    // Re-delete then Clear() must free the entire tombstoned subtree (no memory leak).
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_TRUE(b->IsDeletedInUndo());
+    stack.Clear();
+    EXPECT_EQ(ObjectDB::GetInstance(b_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(b_child_id), nullptr);
+}
+
+TEST_F(TestSceneCommand, p20_tombstone_blocks_tree_mutations_and_reparent_validates_before_detach) {
+    using namespace gobot;
+
+    root = Object::New<Node3D>();
+    root->SetName("Root");
+    auto* live = Object::New<Node3D>();
+    live->SetName("Live");
+    auto* doomed = Object::New<Node3D>();
+    doomed->SetName("Doomed");
+    auto* doomed_child = Object::New<Node3D>();
+    doomed_child->SetName("DoomedChild");
+    doomed->AddChild(doomed_child);
+    root->AddChild(live);
+    root->AddChild(doomed);
+
+    SceneCommandStack stack;
+    ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+            root->GetInstanceId(), doomed->GetInstanceId(), true)));
+    ASSERT_TRUE(doomed->IsDeletedInUndo());
+    ASSERT_TRUE(doomed_child->IsDeletedInUndo());
+
+    // Commands targeting tombstoned nodes or descendants must fail.
+    EXPECT_FALSE(stack.Execute(std::make_unique<RenameNodeCommand>(doomed->GetInstanceId(), "Nope")));
+    EXPECT_FALSE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            doomed_child->GetInstanceId(), "position", Variant(Vector3(5.0, 0.0, 0.0)))));
+
+    // Direct Reparent() to a tombstoned target must reject BEFORE detaching the live node.
+    live->Reparent(doomed);
+    EXPECT_EQ(live->GetParent(), root);
+
+    // Direct Reparent() from a tombstoned subtree to a live parent must also reject.
+    doomed_child->Reparent(root);
+    EXPECT_EQ(doomed_child->GetParent(), doomed);
+    EXPECT_EQ(root->GetChildCount(), 1u);
+
+    // Undo restores both nodes intact.
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(doomed->GetParent(), root);
+    EXPECT_EQ(doomed_child->GetParent(), doomed);
+}
+
+TEST_F(TestSceneCommand, p20_history_cap_trims_undo_and_redo_and_configurable_on_engine_context) {
+    using namespace gobot;
+
+    ProjectSettings settings;
+    SimulationServer simulation(PhysicsBackendType::Null, false);
+    EngineContext context(&settings, &simulation);
+    EXPECT_EQ(context.GetSceneCommandHistoryLimit(), SceneCommandStack::kDefaultMaxHistorySize);
+
+    auto* scene_root = Object::New<Node3D>();
+    scene_root->SetName("Scene");
+    context.SetSceneRoot(scene_root, false);
+
+    // Lowering the limit while all commands are in Redo must also trim the Redo queue.
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(context.ExecuteSceneCommand(std::make_unique<RenameNodeCommand>(
+                scene_root->GetInstanceId(), "Name" + std::to_string(i))));
+        // Prevent merge across distinct commands by inserting a non-merging position edit?
+        // Actually RenameNodeCommand merges if consecutive; alternate with distinct nodes instead.
+    }
+    context.SetSceneRoot(scene_root, false);
+
+    std::vector<ObjectID> deleted_ids;
+    for (int i = 0; i < 4; ++i) {
+        auto* n = Object::New<Node3D>();
+        n->SetName("Victim" + std::to_string(i));
+        scene_root->AddChild(n);
+        deleted_ids.push_back(n->GetInstanceId());
+        ASSERT_TRUE(context.ExecuteSceneCommand(std::make_unique<RemoveChildNodeCommand>(
+                scene_root->GetInstanceId(), n->GetInstanceId(), true)));
+    }
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(context.UndoSceneCommand());
+    }
+    ASSERT_TRUE(context.CanRedoSceneCommand());
+
+    context.SetSceneCommandHistoryLimit(1);
+    EXPECT_EQ(context.GetSceneCommandHistoryLimit(), 1u);
+    ASSERT_TRUE(context.RedoSceneCommand());
+    EXPECT_FALSE(context.CanRedoSceneCommand());
+
+    // Evicting the oldest deleted command frees its tombstoned subtree.
+    ASSERT_TRUE(context.ExecuteSceneCommand(std::make_unique<RemoveChildNodeCommand>(
+            scene_root->GetInstanceId(), deleted_ids[1], true)));
+    EXPECT_EQ(ObjectDB::GetInstance(deleted_ids[0]), nullptr);
+    EXPECT_NE(ObjectDB::GetInstance(deleted_ids[1]), nullptr);
+
+    context.ClearScene();
+    Object::Delete(scene_root);
+}
+
+TEST_F(TestSceneCommand, p20_exact_name_restoration_on_reparent_detach_add_and_rename_undo_redo) {
+    using namespace gobot;
+
+    root = Object::New<Node3D>();
+    root->SetName("Root");
+    auto* first = Object::New<Node3D>();
+    first->SetName("First");
+    auto* second = Object::New<Node3D>();
+    second->SetName("Second");
+    root->AddChild(first);
+    root->AddChild(second);
+
+    auto* first_link = Object::New<Node3D>();
+    first_link->SetName("link");
+    auto* first_other = Object::New<Node3D>();
+    first_other->SetName("other");
+    first->AddChild(first_link);
+    first->AddChild(first_other);
+
+    auto* second_link = Object::New<Node3D>();
+    second_link->SetName("link");
+    second->AddChild(second_link);
+
+    SceneCommandStack stack;
+
+    // 1. Reparent colliding into sibling 'link' then cancel transaction restores exact name 'link' and index 0.
+    ASSERT_TRUE(stack.BeginTransaction("reparent collide"));
+    ASSERT_TRUE(stack.Execute(std::make_unique<ReparentNodeCommand>(
+            first_link->GetInstanceId(), second->GetInstanceId())));
+    ASSERT_EQ(first_link->GetParent(), second);
+    const std::string generated_name = first_link->GetName();
+    ASSERT_NE(generated_name, "link");
+    ASSERT_TRUE(stack.CancelTransaction());
+    EXPECT_EQ(first_link->GetParent(), first);
+    EXPECT_EQ(first_link->GetName(), "link");
+    EXPECT_EQ(first_link->GetIndex(), 0);
+    EXPECT_FALSE(stack.IsDirty());
+
+    // 2. Two-step Detach + Add colliding into sibling 'link' then Undo restores exact 'first/link' at index 0.
+    ASSERT_TRUE(stack.BeginTransaction("two-step reparent"));
+    ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+            first->GetInstanceId(), first_link->GetInstanceId(), false)));
+    ASSERT_TRUE(stack.Execute(std::make_unique<AddChildNodeCommand>(
+            second->GetInstanceId(), first_link->GetInstanceId(), false)));
+    ASSERT_TRUE(stack.CommitTransaction());
+    ASSERT_EQ(first_link->GetParent(), second);
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(first_link->GetParent(), first);
+    EXPECT_EQ(first_link->GetName(), "link");
+    EXPECT_EQ(first_link->GetIndex(), 0);
+
+    // 3. Engine-generated '@' name preserved on Undo across Rename / SetObjectProperty / SetNodeProperty,
+    // and occupied Redo target name is rejected without silent substitution.
+    auto* generated = Object::New<Node3D>();
+    generated->SetName("link");
+    second->AddChild(generated, false);
+    const std::string at_name = generated->GetName();
+    ASSERT_NE(at_name.find('@'), std::string::npos);
+
+    ASSERT_TRUE(stack.Execute(std::make_unique<RenameNodeCommand>(generated->GetInstanceId(), "user")));
+    EXPECT_EQ(generated->GetName(), "user");
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(generated->GetName(), at_name);
+
+    // Block 'user' on Redo -> Redo rejects without mutating and succeeds once blocker is removed.
+    auto* blocker = Object::New<Node3D>();
+    blocker->SetName("user");
+    second->AddChild(blocker);
+    EXPECT_FALSE(stack.Redo());
+    EXPECT_EQ(generated->GetName(), at_name);
+    EXPECT_TRUE(stack.CanRedo());
+    second->RemoveChild(blocker);
+    Object::Delete(blocker);
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_EQ(generated->GetName(), "user");
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(generated->GetName(), at_name);
+
+    // Same exact '@' name preservation for reflected SetObjectPropertyCommand("name") and SetNodePropertyCommand("name").
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+            generated->GetInstanceId(), "name", Variant(std::string("via_obj")), false)));
+    EXPECT_EQ(generated->GetName(), "via_obj");
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(generated->GetName(), at_name);
+
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            generated->GetInstanceId(), "name", Variant(std::string("via_node")))));
+    EXPECT_EQ(generated->GetName(), "via_node");
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(generated->GetName(), at_name);
+}
+
+TEST_F(TestSceneCommand, p20_cancel_transaction_retry_lock_and_abort_escape_hatch) {
+    using namespace gobot;
+
+    root = Object::New<Node3D>();
+    root->SetName("Root");
+    auto* a = Object::New<Node3D>();
+    a->SetName("A");
+    auto* b = Object::New<Node3D>();
+    b->SetName("B");
+    root->AddChild(a);
+    root->AddChild(b);
+    const ObjectID a_id = a->GetInstanceId();
+
+    SceneCommandStack stack;
+    stack.MarkClean();
+
+    // 1. Failed cancel locks transaction (blocks Commit/Execute) and preserves tombstoned A for retry.
+    ASSERT_TRUE(stack.BeginTransaction("delete A and B"));
+    ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+            root->GetInstanceId(), a_id, true)));
+    ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+            root->GetInstanceId(), b->GetInstanceId(), true)));
+
+    auto* conflict = Object::New<Node3D>();
+    conflict->SetName("A");
+    root->AddChild(conflict);
+
+    EXPECT_FALSE(stack.CancelTransaction());
+    EXPECT_TRUE(stack.IsInTransaction());
+    EXPECT_TRUE(stack.IsCancellingTransaction());
+    EXPECT_EQ(b->GetParent(), root);
+    EXPECT_EQ(ObjectDB::GetInstance(a_id), a);
+    EXPECT_TRUE(a->IsDeletedInUndo());
+    EXPECT_TRUE(stack.IsDirty());
+
+    // Cannot commit or execute new edits while cancelling.
+    EXPECT_FALSE(stack.CommitTransaction());
+    EXPECT_FALSE(stack.Execute(std::make_unique<RenameNodeCommand>(b->GetInstanceId(), "Blocked")));
+
+    // Resolving conflict and retrying CancelTransaction restores A cleanly.
+    root->RemoveChild(conflict);
+    Object::Delete(conflict);
+    ASSERT_TRUE(stack.CancelTransaction());
+    EXPECT_FALSE(stack.IsInTransaction());
+    EXPECT_FALSE(stack.IsCancellingTransaction());
+    EXPECT_EQ(a->GetParent(), root);
+    EXPECT_FALSE(stack.IsDirty());
+
+    // 2. Permanent failure (conflict remains): AbortTransaction unlocks the stack, frees remaining
+    // tombstoned subtree, marks dirty, and lets subsequent transactions succeed.
+    ASSERT_TRUE(stack.BeginTransaction("unrecoverable cancel"));
+    ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+            root->GetInstanceId(), a_id, true)));
+    conflict = Object::New<Node3D>();
+    conflict->SetName("A");
+    root->AddChild(conflict);
+    EXPECT_FALSE(stack.CancelTransaction());
+    EXPECT_TRUE(stack.IsCancellingTransaction());
+
+    ASSERT_TRUE(stack.AbortTransaction());
+    EXPECT_FALSE(stack.IsInTransaction());
+    EXPECT_FALSE(stack.IsCancellingTransaction());
+    EXPECT_TRUE(stack.IsDirty());
+    EXPECT_EQ(ObjectDB::GetInstance(a_id), nullptr);
+
+    ASSERT_TRUE(stack.BeginTransaction("fresh tx"));
+    ASSERT_TRUE(stack.Execute(std::make_unique<RenameNodeCommand>(b->GetInstanceId(), "B2")));
+    ASSERT_TRUE(stack.CommitTransaction());
+    EXPECT_EQ(b->GetName(), "B2");
+}
+
+TEST_F(TestSceneCommand, p20_compound_partial_failure_best_effort_rollback_marks_dirty_and_retries) {
+    using namespace gobot;
+
+    root = Object::New<Node3D>();
+    root->SetName("Root");
+    auto* a = Object::New<Node3D>();
+    a->SetName("A");
+    auto* b = Object::New<Node3D>();
+    b->SetName("B");
+    root->AddChild(a);
+    root->AddChild(b);
+
+    SceneCommandStack stack;
+    ASSERT_TRUE(stack.BeginTransaction("delete A and rename B"));
+    ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+            root->GetInstanceId(), a->GetInstanceId(), true)));
+    ASSERT_TRUE(stack.Execute(std::make_unique<RenameNodeCommand>(
+            b->GetInstanceId(), "B_renamed")));
+    ASSERT_TRUE(stack.CommitTransaction());
+    stack.MarkClean();
+    ASSERT_FALSE(stack.IsDirty());
+
+    // Block restoring A during Undo -> B is undone then best-effort re-applied,
+    // and the stack conservatively marks dirty and notifies mutation.
+    auto* conflict = Object::New<Node3D>();
+    conflict->SetName("A");
+    root->AddChild(conflict);
+
+    EXPECT_FALSE(stack.Undo());
+    EXPECT_TRUE(stack.DidLastOperationMutateScene());
+    EXPECT_TRUE(stack.IsDirty());
+    EXPECT_EQ(b->GetName(), "B_renamed");
+    EXPECT_TRUE(stack.CanUndo());
+
+    // Once the conflict is removed, retrying Undo succeeds cleanly.
+    root->RemoveChild(conflict);
+    Object::Delete(conflict);
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(a->GetParent(), root);
+    EXPECT_EQ(b->GetName(), "B");
+    // Dirty flag persists across history navigation until explicitly saved/marked clean.
+    EXPECT_TRUE(stack.IsDirty());
+
+    // Likewise for Redo failing partway after applying step 0: step 0 rolls back, stack stays dirty & retryable.
+    stack.MarkClean();
+    auto* blocker_b = Object::New<Node3D>();
+    blocker_b->SetName("B_renamed");
+    root->AddChild(blocker_b);
+
+    EXPECT_FALSE(stack.Redo());
+    EXPECT_TRUE(stack.DidLastOperationMutateScene());
+    EXPECT_TRUE(stack.IsDirty());
+    EXPECT_EQ(a->GetParent(), root);
+    EXPECT_EQ(b->GetName(), "B");
+    EXPECT_TRUE(stack.CanRedo());
+
+    root->RemoveChild(blocker_b);
+    Object::Delete(blocker_b);
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_TRUE(a->IsDeletedInUndo());
+    EXPECT_EQ(b->GetName(), "B_renamed");
+    EXPECT_TRUE(stack.IsDirty());
+}
+
+TEST_F(TestSceneCommand, p20_engine_context_teardown_clears_tombstoned_camera_and_mesh_cleanly) {
+    using namespace gobot;
+
+    ProjectSettings settings;
+    RenderServer render_server;
+    SimulationServer simulation(PhysicsBackendType::Null, false);
+
+    ObjectID mesh_id;
+    ObjectID cam_id;
+    {
+        EngineContext context(&settings, &simulation);
+        auto* scene_root = Object::New<Node3D>();
+        scene_root->SetName("TeardownRoot");
+        auto* mesh_node = Object::New<MeshInstance3D>();
+        mesh_node->SetName("DoomedMesh");
+        mesh_node->SetMesh(MakeRef<BoxMesh>());
+        mesh_node->SetMaterial(MakeRef<PBRMaterial3D>());
+        auto* cam_node = Object::New<Camera3D>();
+        cam_node->SetName("DoomedCam");
+        scene_root->AddChild(mesh_node);
+        scene_root->AddChild(cam_node);
+        mesh_id = mesh_node->GetInstanceId();
+        cam_id = cam_node->GetInstanceId();
+        context.SetSceneRoot(scene_root, true);
+
+        ASSERT_TRUE(context.ExecuteSceneCommand(std::make_unique<RemoveChildNodeCommand>(
+                scene_root->GetInstanceId(), mesh_id, true)));
+        ASSERT_TRUE(context.ExecuteSceneCommand(std::make_unique<RemoveChildNodeCommand>(
+                scene_root->GetInstanceId(), cam_id, true)));
+        ASSERT_TRUE(mesh_node->IsDeletedInUndo());
+        ASSERT_TRUE(cam_node->IsDeletedInUndo());
+        // Destroy EngineContext without undoing while RenderServer & ProjectSettings are still alive.
+    }
+
+    EXPECT_EQ(ObjectDB::GetInstance(mesh_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(cam_id), nullptr);
+}
+
+TEST_F(TestSceneCommand, add_and_add_packed_undo_respect_motion_edit_locks) {
+    using namespace gobot;
+
+    for (const bool packed : {false, true}) {
+        SCOPED_TRACE(packed);
+        root = Object::New<Node3D>();
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("Robot");
+        root->AddChild(robot);
+        auto* slider = Object::New<Joint3D>();
+        slider->SetName("Slider");
+        robot->AddChild(slider);
+        slider->SetJointType(JointType::Prismatic);
+        slider->SetMotionReferencePosition(0.0);
+        slider->SetJointPosition(0.0);
+
+        SceneCommandStack stack;
+        Node3D* link = nullptr;
+        if (!packed) {
+            link = Object::New<Link3D>();
+            link->SetName("Link");
+            ASSERT_TRUE(stack.Execute(std::make_unique<AddChildNodeCommand>(
+                    slider->GetInstanceId(), link->GetInstanceId(), true)));
+        } else {
+            auto* proto = Object::New<Link3D>();
+            proto->SetName("Link");
+            auto asset = MakeRef<PackedScene>();
+            ASSERT_TRUE(asset->Pack(proto));
+            Object::Delete(proto);
+            ASSERT_TRUE(stack.Execute(std::make_unique<AddPackedSceneChildCommand>(
+                    slider->GetInstanceId(), asset, true, true)));
+            link = Object::PointerCastTo<Node3D>(slider->GetChild(0));
+            ASSERT_NE(link, nullptr);
+        }
+
+        const Affine3 assembly_pose = link->GetTransform();
+        robot->SetMode(RobotMode::Motion);
+        slider->SetJointPosition(2.0);
+        ASSERT_TRUE(slider->IsMotionEditLocked());
+        stack.MarkClean();
+
+        EXPECT_FALSE(stack.Undo());
+        EXPECT_EQ(link->GetParent(), slider);
+        EXPECT_FALSE(stack.DidLastOperationMutateScene());
+        EXPECT_FALSE(stack.IsDirty());
+
+        robot->SetMode(RobotMode::Assembly);
+        EXPECT_TRUE(link->GetTransform().isApprox(assembly_pose, CMP_EPSILON));
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_EQ(link->GetParent(), nullptr);
+        ASSERT_TRUE(stack.Redo());
+        EXPECT_EQ(link->GetParent(), slider);
+
+        stack.Clear();
+        Object::Delete(root);
+        root = nullptr;
+    }
 }

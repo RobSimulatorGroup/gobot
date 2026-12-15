@@ -9,6 +9,7 @@
 #include <gobot/scene/gaussian_splat_3d.hpp>
 #include <gobot/scene/mesh_instance_3d.hpp>
 #include <gobot/scene/node_3d.hpp>
+#include <gobot/scene/scene_command.hpp>
 #include <gobot/scene/deformable_body_3d.hpp>
 #include <gobot/scene/resources/array_mesh.hpp>
 #include <gobot/scene/resources/gaussian_splat.hpp>
@@ -176,6 +177,43 @@ TEST(RenderProduct, gaussian_capture_never_silently_omits_cuda_background) {
 
     Object::Delete(root);
     std::filesystem::remove(path);
+}
+
+TEST(RenderProduct, p20_review_camera_sensor_rejects_tombstoned_camera_and_recovers_on_undo) {
+    auto render_server = std::make_unique<RenderServer>();
+    auto* root = Object::New<Node3D>();
+    root->SetName("world");
+    auto* camera = Object::New<Camera3D>();
+    camera->SetName("camera");
+    camera->SetPerspective(60.0, 0.1, 20.0);
+    camera->SetViewMatrix({0.0, 0.0, 3.0}, {0.0, 0.0, 0.0}, {0.0, 1.0, 0.0});
+    root->AddChild(camera);
+
+    RenderProductDesc desc;
+    desc.width = 8;
+    desc.height = 6;
+    desc.device = RenderDevice::Cpu;
+    desc.outputs = {RenderOutputType::Rgb};
+
+    CameraSensor sensor(camera, root, desc);
+    auto before = sensor.Capture();
+    ASSERT_NE(before, nullptr);
+    ASSERT_NE(before->Get(RenderOutputType::Rgb), nullptr);
+
+    SceneCommandStack stack;
+    ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+            root->GetInstanceId(), camera->GetInstanceId(), true)));
+    EXPECT_TRUE(camera->IsDeletedInUndo());
+    EXPECT_THROW((void)sensor.Capture(), std::runtime_error);
+    EXPECT_THROW((void)CameraSensor(camera, root, desc), std::invalid_argument);
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_FALSE(camera->IsDeletedInUndo());
+    auto after_undo = sensor.Capture();
+    ASSERT_NE(after_undo, nullptr);
+    ASSERT_NE(after_undo->Get(RenderOutputType::Rgb), nullptr);
+
+    Object::Delete(root);
 }
 
 TEST(RenderProduct, opengl_default_shader_preserves_smooth_normals_and_guards_zero_tangents) {

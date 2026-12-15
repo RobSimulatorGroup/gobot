@@ -603,6 +603,12 @@ bool PropertyDataModel::IsTargetReadOnly(std::size_t index, std::string* out_rea
     if (node == nullptr) {
         return false;
     }
+    if (node->IsDeletedInUndo()) {
+        if (out_reason != nullptr) {
+            *out_reason = "Node has been deleted in undo history.";
+        }
+        return true;
+    }
 
     Editor* editor = Editor::GetInstanceOrNull();
     const Node* scene_root = editor != nullptr ? editor->GetEditedSceneRoot() : nullptr;
