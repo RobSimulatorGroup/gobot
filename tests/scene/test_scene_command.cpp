@@ -74,9 +74,25 @@ private:
     RealType inner_value_{static_cast<RealType>(25.0)};
 };
 
+class P21bCommandProbeNode : public Node3D {
+    GOBCLASS(P21bCommandProbeNode, Node3D)
+public:
+    static inline int s_instantiated_count = 0;
+    static inline std::string s_last_parent_name;
+
+    void OnSceneInstantiated() override {
+        ++s_instantiated_count;
+        s_last_parent_name = GetParent() != nullptr ? GetParent()->GetName() : std::string();
+        Node3D::OnSceneInstantiated();
+    }
+};
+
 } // namespace gobot
 
 GOBOT_REGISTRATION {
+    gobot::Class_<gobot::P21bCommandProbeNode>("P21bCommandProbeNode")
+            .constructor()(CtorAsRawPtr);
+
     gobot::Class_<gobot::RejectLargeScaleNode3D>("RejectLargeScaleNode3D")
             .constructor()(CtorAsRawPtr);
 
@@ -1106,26 +1122,48 @@ TEST_F(TestSceneCommand, p12e_inner_instance_structural_commands_are_blocked_whi
     EXPECT_EQ(left->GetParent(), robot_a);
     EXPECT_EQ(finger->GetParent(), hand);
 
-    // 3. Reparenting inherited nodes out of an instance OR external nodes into an instance is rejected.
+    // 3. Reparenting inherited nodes out of an instance is rejected, while reparenting
+    //    external nodes into an instance creates a local child (reverted below via Undo).
     EXPECT_FALSE(stack.Execute(std::make_unique<ReparentNodeCommand>(left->GetInstanceId(), root->GetInstanceId())));
     EXPECT_FALSE(stack.Execute(std::make_unique<ReparentNodeCommand>(finger->GetInstanceId(), group->GetInstanceId())));
-    EXPECT_FALSE(stack.Execute(std::make_unique<ReparentNodeCommand>(external_node->GetInstanceId(), robot_a->GetInstanceId())));
-    EXPECT_FALSE(stack.Execute(std::make_unique<ReparentNodeCommand>(external_node->GetInstanceId(), left->GetInstanceId())));
     EXPECT_EQ(left->GetParent(), robot_a);
+
+    ASSERT_TRUE(stack.Execute(std::make_unique<ReparentNodeCommand>(external_node->GetInstanceId(), robot_a->GetInstanceId())));
+    EXPECT_EQ(external_node->GetParent(), robot_a);
+    EXPECT_TRUE(Node::IsLocalChildInsideSceneInstance(external_node, root));
+    ASSERT_TRUE(stack.Undo());
     EXPECT_EQ(external_node->GetParent(), root);
 
-    // 4. Adding new nodes or packed scenes under a scene instance root or descendant is rejected.
+    ASSERT_TRUE(stack.Execute(std::make_unique<ReparentNodeCommand>(external_node->GetInstanceId(), left->GetInstanceId())));
+    EXPECT_EQ(external_node->GetParent(), left);
+    EXPECT_TRUE(Node::IsLocalChildInsideSceneInstance(external_node, root));
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(external_node->GetParent(), root);
+
+    // 4. Adding new local nodes or packed scenes under a scene instance root or inherited descendant succeeds
+    //    and cleanly undoes without disturbing inherited children.
     auto* detached = Object::New<Node3D>();
     detached->SetName("Detached");
-    EXPECT_FALSE(stack.Execute(std::make_unique<AddChildNodeCommand>(robot_a->GetInstanceId(), detached->GetInstanceId(), false)));
-    EXPECT_FALSE(stack.Execute(std::make_unique<AddChildNodeCommand>(left->GetInstanceId(), detached->GetInstanceId(), false)));
-    EXPECT_EQ(detached->GetParent(), nullptr);
-    Object::Delete(detached);
-
     const std::size_t children_before = robot_a->GetChildCount();
-    EXPECT_FALSE(stack.Execute(std::make_unique<AddPackedSceneChildCommand>(robot_a->GetInstanceId(), hand_prefab, true, true)));
-    EXPECT_FALSE(stack.Execute(std::make_unique<AddPackedSceneChildCommand>(left->GetInstanceId(), hand_prefab, true, true)));
+    ASSERT_TRUE(stack.Execute(std::make_unique<AddChildNodeCommand>(robot_a->GetInstanceId(), detached->GetInstanceId(), false)));
+    EXPECT_EQ(detached->GetParent(), robot_a);
+    EXPECT_TRUE(Node::IsLocalChildInsideSceneInstance(detached, root));
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(detached->GetParent(), nullptr);
+    ASSERT_TRUE(stack.Execute(std::make_unique<AddChildNodeCommand>(left->GetInstanceId(), detached->GetInstanceId(), false)));
+    EXPECT_EQ(detached->GetParent(), left);
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(detached->GetParent(), nullptr);
+
+    ASSERT_TRUE(stack.Execute(std::make_unique<AddPackedSceneChildCommand>(robot_a->GetInstanceId(), hand_prefab, true, true)));
+    EXPECT_EQ(robot_a->GetChildCount(), children_before + 1);
+    ASSERT_TRUE(stack.Undo());
     EXPECT_EQ(robot_a->GetChildCount(), children_before);
+    ASSERT_TRUE(stack.Execute(std::make_unique<AddPackedSceneChildCommand>(left->GetInstanceId(), hand_prefab, true, true)));
+    EXPECT_EQ(left->GetChildCount(), 1u);
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(left->GetChildCount(), 0u);
+    stack.Clear();
 
     // Property override on Left still binds cleanly to Left and never misbinds to Right.
     ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(left->GetInstanceId(), "drive_stiffness", Variant(55.0))));
@@ -4765,4 +4803,362 @@ TEST_F(TestSceneCommand, p21a1_local_joint_inside_instance_restores_undo_state_n
     ASSERT_TRUE(stack.Undo());
     EXPECT_NEAR(local_joint->GetUpperLimit(), static_cast<RealType>(2.0), CMP_EPSILON);
     EXPECT_NEAR(local_joint->GetJointPosition(), static_cast<RealType>(1.5), CMP_EPSILON);
+}
+
+TEST_F(TestSceneCommand, p21b1_local_child_and_local_nested_instance_commands_round_trip) {
+    using namespace gobot;
+
+    auto robot_scene = MakeRef<PackedScene>();
+    {
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        auto* wrist_a = Object::New<Node3D>();
+        wrist_a->SetName("WristA");
+        auto* wrist_b = Object::New<Node3D>();
+        wrist_b->SetName("WristB");
+        robot->AddChild(wrist_a);
+        robot->AddChild(wrist_b);
+        ASSERT_TRUE(robot_scene->Pack(robot));
+        Object::Delete(robot);
+    }
+
+    auto gripper_scene = MakeRef<PackedScene>();
+    {
+        auto* gripper = Object::New<Node3D>();
+        gripper->SetName("Gripper");
+        auto* finger = Object::New<Joint3D>();
+        finger->SetName("Finger");
+        finger->SetDriveStiffness(static_cast<RealType>(100.0));
+        gripper->AddChild(finger);
+        ASSERT_TRUE(gripper_scene->Pack(gripper));
+        Object::Delete(gripper);
+    }
+
+    root = Object::New<Node3D>();
+    root->SetName("World");
+    Node* robot_inst = robot_scene->Instantiate();
+    ASSERT_NE(robot_inst, nullptr);
+    robot_inst->SetSceneInstance(robot_scene);
+    root->AddChild(robot_inst);
+
+    Node* wrist_a = robot_inst->GetNodeOrNull(NodePath("WristA"));
+    Node* wrist_b = robot_inst->GetNodeOrNull(NodePath("WristB"));
+    ASSERT_NE(wrist_a, nullptr);
+    ASSERT_NE(wrist_b, nullptr);
+
+    SceneCommandStack stack;
+
+    // 1. Add a local Camera3D under inherited WristA, edit its property directly (no Robot override), rename, reparent, delete+undo.
+    auto* cam = Object::New<Camera3D>();
+    cam->SetName("RGBCamera");
+    const ObjectID cam_id = cam->GetInstanceId();
+    ASSERT_TRUE(stack.Execute(std::make_unique<AddChildNodeCommand>(wrist_a->GetInstanceId(), cam_id, true)));
+    EXPECT_TRUE(Node::IsLocalChildInsideSceneInstance(cam, root));
+    EXPECT_EQ(Node::FindOwningSceneInstance(cam, root), nullptr);
+
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            cam_id, "fov_y", Variant(static_cast<RealType>(72.0)))));
+    EXPECT_TRUE(robot_inst->GetPropertyOverrides().empty());
+    EXPECT_NEAR(cam->GetFovy(), static_cast<RealType>(72.0), CMP_EPSILON);
+
+    ASSERT_TRUE(stack.Execute(std::make_unique<RenameNodeCommand>(cam_id, "WristCam")));
+    EXPECT_EQ(cam->GetName(), "WristCam");
+
+    // Reparent inside -> inside (WristA -> WristB), inside -> outside (World), outside -> inside (WristA).
+    ASSERT_TRUE(stack.Execute(std::make_unique<ReparentNodeCommand>(cam_id, wrist_b->GetInstanceId())));
+    EXPECT_EQ(cam->GetParent(), wrist_b);
+    ASSERT_TRUE(stack.Execute(std::make_unique<ReparentNodeCommand>(cam_id, root->GetInstanceId())));
+    EXPECT_EQ(cam->GetParent(), root);
+    EXPECT_FALSE(Node::IsLocalChildInsideSceneInstance(cam, root));
+    ASSERT_TRUE(stack.Execute(std::make_unique<ReparentNodeCommand>(cam_id, wrist_a->GetInstanceId())));
+    EXPECT_EQ(cam->GetParent(), wrist_a);
+    EXPECT_TRUE(Node::IsLocalChildInsideSceneInstance(cam, root));
+
+    // Delete local camera (delete=true), undo delete preserves ObjectID, then undo back to WristB and redo!
+    ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(wrist_a->GetInstanceId(), cam_id, true)));
+    EXPECT_TRUE(cam->IsDeletedInUndo());
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_FALSE(cam->IsDeletedInUndo());
+    EXPECT_EQ(cam->GetInstanceId(), cam_id);
+    EXPECT_EQ(cam->GetParent(), wrist_a);
+
+    // 2. Add a local nested scene instance (Gripper) under WristA.
+    auto add_gripper = std::make_unique<AddPackedSceneChildCommand>(
+            wrist_a->GetInstanceId(), gripper_scene, true, true);
+    AddPackedSceneChildCommand* add_gripper_ptr = add_gripper.get();
+    ASSERT_TRUE(stack.Execute(std::move(add_gripper)));
+    Node* gripper = Object::PointerCastTo<Node>(ObjectDB::GetInstance(add_gripper_ptr->GetChildId()));
+    ASSERT_NE(gripper, nullptr);
+    Node* finger = gripper->GetNodeOrNull(NodePath("Finger"));
+    ASSERT_NE(finger, nullptr);
+
+    EXPECT_TRUE(Node::IsLocalChildInsideSceneInstance(gripper, root));
+    EXPECT_EQ(Node::FindOwningSceneInstance(gripper, root), gripper);
+    EXPECT_TRUE(Node::IsInheritedSceneInstanceNode(finger, root));
+    EXPECT_EQ(Node::FindOwningSceneInstance(finger, root), gripper);
+
+    // Local nested instance root CAN be renamed; its inherited Finger CANNOT be renamed/removed/reparented.
+    ASSERT_TRUE(stack.Execute(std::make_unique<RenameNodeCommand>(gripper->GetInstanceId(), "LeftGripper")));
+    EXPECT_EQ(gripper->GetName(), "LeftGripper");
+    EXPECT_FALSE(stack.Execute(std::make_unique<RenameNodeCommand>(finger->GetInstanceId(), "BadFinger")));
+    EXPECT_FALSE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(gripper->GetInstanceId(), finger->GetInstanceId(), true)));
+    EXPECT_FALSE(stack.Execute(std::make_unique<ReparentNodeCommand>(finger->GetInstanceId(), root->GetInstanceId())));
+
+    // Editing Finger writes an override to LeftGripper, NOT Robot!
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            finger->GetInstanceId(), "drive_stiffness", Variant(static_cast<RealType>(185.0)))));
+    EXPECT_TRUE(robot_inst->GetPropertyOverrides().empty());
+    EXPECT_TRUE(gripper->HasPropertyOverride(NodePath("Finger"), "drive_stiffness"));
+
+    // Pack(Authoring) -> Instantiate round-trips both local camera and local nested gripper with its override.
+    auto world_packed = MakeRef<PackedScene>();
+    ASSERT_TRUE(world_packed->Pack(root, PackedScene::PackMode::Authoring));
+    Node* reloaded = world_packed->Instantiate();
+    ASSERT_NE(reloaded, nullptr);
+    auto* reloaded_cam = Object::PointerCastTo<Camera3D>(reloaded->GetNodeOrNull(NodePath("Robot/WristA/WristCam")));
+    auto* reloaded_finger = Object::PointerCastTo<Joint3D>(
+            reloaded->GetNodeOrNull(NodePath("Robot/WristA/LeftGripper/Finger")));
+    ASSERT_NE(reloaded_cam, nullptr);
+    ASSERT_NE(reloaded_finger, nullptr);
+    EXPECT_NEAR(reloaded_cam->GetFovy(), static_cast<RealType>(72.0), CMP_EPSILON);
+    EXPECT_NEAR(reloaded_finger->GetDriveStiffness(), static_cast<RealType>(185.0), CMP_EPSILON);
+    Object::Delete(reloaded);
+}
+
+TEST_F(TestSceneCommand, p21b1_delete_and_reattach_unresolved_attachment_atomic_callbacks_object_id_and_motion_lock) {
+    using namespace gobot;
+
+    auto robot_scene = MakeRef<PackedScene>();
+    {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("Robot");
+        auto* base_link = Object::New<Link3D>();
+        base_link->SetName("BaseLink");
+        auto* slider = Object::New<Joint3D>();
+        slider->SetName("Slider");
+        slider->SetJointType(JointType::Prismatic);
+        slider->SetAxis(Vector3(1.0, 0.0, 0.0));
+        auto* wrist = Object::New<Link3D>();
+        wrist->SetName("Wrist");
+        auto* existing_cam = Object::New<Camera3D>();
+        existing_cam->SetName("RGBCam");
+        wrist->AddChild(existing_cam);
+        slider->AddChild(wrist);
+        robot->AddChild(base_link);
+        robot->AddChild(slider);
+        ASSERT_TRUE(robot_scene->Pack(robot));
+        Object::Delete(robot);
+    }
+
+    auto probe_slice = MakeRef<PackedScene>();
+    probe_slice->GetState()->AddNode(SceneState::NodeData{
+            .type = "P21bCommandProbeNode",
+            .name = "RGBCam",
+            .parent = -1,
+            .properties = {{"semantic_label", Variant(std::string("saved_probe"))}}});
+
+    root = Object::New<Node3D>();
+    root->SetName("World");
+    auto* robot_inst = Object::PointerCastTo<Robot3D>(robot_scene->Instantiate());
+    ASSERT_NE(robot_inst, nullptr);
+    robot_inst->SetSceneInstance(robot_scene);
+    root->AddChild(robot_inst);
+
+    // Add two unresolved attachments on robot_inst.
+    UnresolvedInstanceAttachment missing_att;
+    missing_att.parent_subpath = NodePath("OldWrist");
+    missing_att.node_name = "RGBCam";
+    missing_att.node_type = "P21bCommandProbeNode";
+    missing_att.reason = UnresolvedAttachmentReason::MissingParent;
+    missing_att.subtree = probe_slice;
+    const std::uint64_t id_1 = robot_inst->AddUnresolvedInstanceAttachment(missing_att);
+
+    UnresolvedInstanceAttachment second_att = missing_att;
+    second_att.node_name = "AuxProbe";
+    const std::uint64_t id_2 = robot_inst->AddUnresolvedInstanceAttachment(second_att);
+    ASSERT_EQ(robot_inst->GetUnresolvedInstanceAttachments().size(), 2u);
+
+    SceneCommandStack stack;
+
+    // 1. DeleteUnresolvedAttachmentCommand + Undo preserves exact index and id.
+    ASSERT_TRUE(stack.Execute(std::make_unique<DeleteUnresolvedAttachmentCommand>(robot_inst->GetInstanceId(), id_1)));
+    ASSERT_EQ(robot_inst->GetUnresolvedInstanceAttachments().size(), 1u);
+    EXPECT_EQ(robot_inst->GetUnresolvedInstanceAttachments()[0].id, id_2);
+    ASSERT_TRUE(stack.Undo());
+    ASSERT_EQ(robot_inst->GetUnresolvedInstanceAttachments().size(), 2u);
+    EXPECT_EQ(robot_inst->GetUnresolvedInstanceAttachments()[0].id, id_1);
+    EXPECT_EQ(robot_inst->GetUnresolvedInstanceAttachments()[1].id, id_2);
+
+    // 2. Raw string path validation rejects empty segments ("Slider//Wrist"), leading slash, and ".." BEFORE instantiating.
+    P21bCommandProbeNode::s_instantiated_count = 0;
+    EXPECT_FALSE(stack.Execute(std::make_unique<ReattachUnresolvedAttachmentCommand>(
+            robot_inst->GetInstanceId(), id_1, std::string("Slider//Wrist"))));
+    EXPECT_FALSE(stack.Execute(std::make_unique<ReattachUnresolvedAttachmentCommand>(
+            robot_inst->GetInstanceId(), id_1, std::string("/Slider/Wrist"))));
+    EXPECT_FALSE(stack.Execute(std::make_unique<ReattachUnresolvedAttachmentCommand>(
+            robot_inst->GetInstanceId(), id_1, std::string("Slider/../BaseLink"))));
+    EXPECT_EQ(P21bCommandProbeNode::s_instantiated_count, 0);
+
+    // 3. NameConflict under Slider/Wrist (already has "RGBCam") strictly rejected by default with 0 callbacks.
+    EXPECT_FALSE(stack.Execute(std::make_unique<ReattachUnresolvedAttachmentCommand>(
+            robot_inst->GetInstanceId(), id_1, std::string("Slider/Wrist"))));
+    EXPECT_EQ(P21bCommandProbeNode::s_instantiated_count, 0);
+    EXPECT_EQ(robot_inst->GetUnresolvedInstanceAttachments().size(), 2u);
+
+    // 4. Motion-locked Joint3D rejects BOTH Reattach and AddPackedSceneChild atomically with ZERO OnSceneInstantiated() callbacks!
+    auto* slider = Object::PointerCastTo<Joint3D>(robot_inst->GetNodeOrNull(NodePath("Slider")));
+    ASSERT_NE(slider, nullptr);
+    robot_inst->SetMode(RobotMode::Motion);
+    slider->SetJointPosition(static_cast<RealType>(1.5));
+    ASSERT_TRUE(slider->IsMotionEditLocked());
+    stack.MarkClean();
+
+    P21bCommandProbeNode::s_instantiated_count = 0;
+    EXPECT_FALSE(stack.Execute(std::make_unique<ReattachUnresolvedAttachmentCommand>(
+            robot_inst->GetInstanceId(), id_1, std::string("Slider/Wrist"), std::string("RGBCam2"))));
+    EXPECT_EQ(P21bCommandProbeNode::s_instantiated_count, 0);
+    EXPECT_EQ(robot_inst->GetUnresolvedInstanceAttachments().size(), 2u);
+    EXPECT_FALSE(stack.IsDirty());
+
+    EXPECT_FALSE(stack.Execute(std::make_unique<AddPackedSceneChildCommand>(
+            slider->GetInstanceId(), probe_slice, true, false)));
+    EXPECT_EQ(P21bCommandProbeNode::s_instantiated_count, 0);
+    EXPECT_FALSE(stack.IsDirty());
+
+    // 5. Switch back to Assembly: explicit target_name "RGBCam2" resolves NameConflict cleanly!
+    robot_inst->SetMode(RobotMode::Assembly);
+    P21bCommandProbeNode::s_instantiated_count = 0;
+    P21bCommandProbeNode::s_last_parent_name.clear();
+    auto reattach_cmd = std::make_unique<ReattachUnresolvedAttachmentCommand>(
+            robot_inst->GetInstanceId(), id_1, std::string("Slider/Wrist"), std::string("RGBCam2"));
+    ReattachUnresolvedAttachmentCommand* reattach_ptr = reattach_cmd.get();
+    ASSERT_TRUE(stack.Execute(std::move(reattach_cmd)));
+    EXPECT_EQ(P21bCommandProbeNode::s_instantiated_count, 1);
+    EXPECT_EQ(P21bCommandProbeNode::s_last_parent_name, "Wrist");
+    ASSERT_EQ(robot_inst->GetUnresolvedInstanceAttachments().size(), 1u);
+
+    const ObjectID reattached_id = reattach_ptr->GetReattachedNodeId();
+    auto* reattached = Object::PointerCastTo<P21bCommandProbeNode>(ObjectDB::GetInstance(reattached_id));
+    ASSERT_NE(reattached, nullptr);
+    EXPECT_EQ(reattached->GetName(), "RGBCam2");
+    EXPECT_EQ(reattached->GetSemanticLabel(), "saved_probe");
+    EXPECT_TRUE(Node::IsLocalChildInsideSceneInstance(reattached, root));
+
+    // Edit property -> Undo property -> Undo Reattach (tombstoned & attachment restored) ->
+    // Redo Reattach (SAME ObjectID, NO duplicate OnSceneInstantiated!) -> Redo property!
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            reattached_id, "semantic_label", Variant(std::string("edited_after_reattach")))));
+    EXPECT_EQ(reattached->GetSemanticLabel(), "edited_after_reattach");
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(reattached->GetSemanticLabel(), "saved_probe");
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_TRUE(reattached->IsDeletedInUndo());
+    EXPECT_EQ(reattached->GetParent(), nullptr);
+    ASSERT_EQ(robot_inst->GetUnresolvedInstanceAttachments().size(), 2u);
+    EXPECT_EQ(robot_inst->GetUnresolvedInstanceAttachments()[0].id, id_1);
+
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_FALSE(reattached->IsDeletedInUndo());
+    EXPECT_EQ(reattached->GetInstanceId(), reattached_id);
+    EXPECT_EQ(reattached->GetParent(), robot_inst->GetNodeOrNull(NodePath("Slider/Wrist")));
+    EXPECT_EQ(P21bCommandProbeNode::s_instantiated_count, 1); // No duplicate callback on Redo!
+    EXPECT_EQ(robot_inst->GetUnresolvedInstanceAttachments().size(), 1u);
+
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_EQ(reattached->GetSemanticLabel(), "edited_after_reattach");
+
+    // Undo back to tombstoned state and Clear() stack: tombstoned node must be freed with zero leak.
+    ASSERT_TRUE(stack.Undo());
+    ASSERT_TRUE(stack.Undo());
+    ASSERT_TRUE(reattached->IsDeletedInUndo());
+    stack.Clear();
+    EXPECT_EQ(ObjectDB::GetInstance(reattached_id), nullptr);
+}
+
+TEST_F(TestSceneCommand, p21b1_rename_resource_file_updates_unresolved_attachment_subtree_references) {
+    using namespace gobot;
+
+    const std::filesystem::path temp_dir =
+            std::filesystem::temp_directory_path() / "gobot_p21b1_rename_unresolved_test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+    ASSERT_FALSE(ec);
+
+    struct CleanupDir {
+        std::filesystem::path dir;
+        ~CleanupDir() {
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } cleanup_dir{temp_dir};
+
+    ProjectSettings project_settings(false);
+    ASSERT_TRUE(project_settings.SetProjectPath(temp_dir.string()));
+    ProjectSettings::Scope project_scope(&project_settings);
+    ResourceSaver saver;
+    ResourceLoader loader;
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    ResourceSaver::AddResourceFormatSaver(scene_saver);
+    ResourceLoader::AddResourceFormatLoader(scene_loader);
+    struct IoCleanup {
+        Ref<ResourceFormatSaverScene> saver;
+        Ref<ResourceFormatLoaderScene> loader;
+        ~IoCleanup() {
+            ResourceSaver::RemoveResourceFormatSaver(saver);
+            ResourceLoader::RemoveResourceFormatLoader(loader);
+        }
+    } io_cleanup{scene_saver, scene_loader};
+
+    const std::string gripper_old = "res://gripper_old.jscn";
+    const std::string gripper_new = "res://gripper_new.jscn";
+    {
+        auto* g = Object::New<Node3D>();
+        g->SetName("Gripper");
+        auto packed_g = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_g->Pack(g));
+        ASSERT_TRUE(ResourceSaver::Save(packed_g, gripper_old));
+        Object::Delete(g);
+    }
+
+    auto loaded_gripper = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(gripper_old, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(loaded_gripper.IsValid());
+    loaded_gripper->SetPathWithoutCache(gripper_old);
+    ASSERT_EQ(loaded_gripper->GetPath(), gripper_old);
+
+    auto host_scene = MakeRef<PackedScene>();
+    host_scene->GetState()->AddNode(SceneState::NodeData{.type = "Node3D", .name = "Robot", .parent = -1});
+
+    root = Object::New<Node3D>();
+    root->SetName("World");
+    Node* robot = host_scene->Instantiate();
+    ASSERT_NE(robot, nullptr);
+    robot->SetSceneInstance(host_scene);
+    root->AddChild(robot);
+
+    auto unresolved_slice = MakeRef<PackedScene>();
+    unresolved_slice->GetState()->AddNode(SceneState::NodeData{
+            .type = "Node3D",
+            .name = "LocalGripper",
+            .parent = -1,
+            .instance = loaded_gripper});
+    UnresolvedInstanceAttachment att;
+    att.parent_subpath = NodePath("MissingWrist");
+    att.node_name = "LocalGripper";
+    att.node_type = "Node3D";
+    att.reason = UnresolvedAttachmentReason::MissingParent;
+    att.subtree = unresolved_slice;
+    robot->AddUnresolvedInstanceAttachment(std::move(att));
+
+    SceneCommandStack stack;
+    ASSERT_TRUE(stack.Execute(std::make_unique<RenameResourceFileCommand>(
+            gripper_old, gripper_new, root->GetInstanceId())));
+    EXPECT_EQ(loaded_gripper->GetPath(), gripper_new);
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(loaded_gripper->GetPath(), gripper_old);
 }

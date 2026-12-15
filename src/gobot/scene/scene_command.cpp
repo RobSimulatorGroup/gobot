@@ -867,6 +867,14 @@ bool RenameNodeCommand::Undo() {
     if (node == nullptr || !captured_old_name_) {
         return false;
     }
+    if (Node::IsInheritedSceneInstanceNode(node)) {
+        const Node* owner = Node::FindOwningSceneInstance(node);
+        LOG_ERROR("{} undo failed: cannot rename inherited node '{}' inside scene instance '{}'.",
+                  GetName(),
+                  node->GetName(),
+                  owner != nullptr ? owner->GetName() : std::string());
+        return false;
+    }
     if (!node->RestoreExactName(old_name_)) {
         LOG_ERROR("{} undo failed: cannot restore exact name '{}' on node '{}'.",
                   GetName(),
@@ -1605,6 +1613,369 @@ std::string RebindPropertyOverrideCommand::GetName() const {
     return "Rebind Property Override";
 }
 
+namespace {
+
+bool IsValidAttachmentExactName(const std::string& name) {
+    if (name.empty()) {
+        return false;
+    }
+    for (const char ch : name) {
+        if (ch == '.' || ch == ':' || ch == '/' || ch == '\\' || ch == ' ') {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+DeleteUnresolvedAttachmentCommand::DeleteUnresolvedAttachmentCommand(
+        ObjectID instance_id,
+        std::uint64_t attachment_id)
+    : instance_id_(instance_id),
+      attachment_id_(attachment_id) {
+}
+
+bool DeleteUnresolvedAttachmentCommand::Do() {
+    Node* instance_root = ResolveNode(instance_id_, GetName(), "scene instance");
+    if (instance_root == nullptr || !instance_root->GetSceneInstance().IsValid() || attachment_id_ == 0) {
+        return false;
+    }
+    if (Node::IsInheritedSceneInstanceNode(instance_root)) {
+        const Node* owner = Node::FindOwningSceneInstance(instance_root);
+        LOG_ERROR("{} failed: inherited scene instance '{}' does not own unresolved attachments (owned by '{}').",
+                  GetName(),
+                  instance_root->GetName(),
+                  owner != nullptr ? owner->GetName() : std::string());
+        return false;
+    }
+
+    UnresolvedInstanceAttachment removed;
+    std::size_t index = 0;
+    if (!instance_root->RemoveUnresolvedInstanceAttachment(attachment_id_, &removed, &index)) {
+        LOG_ERROR("{} failed: unresolved attachment id {} not found on scene instance '{}'.",
+                  GetName(),
+                  attachment_id_,
+                  instance_root->GetName());
+        return false;
+    }
+    removed_attachment_ = std::move(removed);
+    removed_index_ = index;
+    return true;
+}
+
+bool DeleteUnresolvedAttachmentCommand::Undo() {
+    Node* instance_root = ResolveNode(instance_id_, GetName(), "scene instance");
+    if (instance_root == nullptr ||
+        !instance_root->GetSceneInstance().IsValid() ||
+        !removed_attachment_.has_value()) {
+        return false;
+    }
+    if (Node::IsInheritedSceneInstanceNode(instance_root)) {
+        LOG_ERROR("{} undo failed: inherited scene instance '{}' does not own unresolved attachments.",
+                  GetName(),
+                  instance_root->GetName());
+        return false;
+    }
+    if (!instance_root->InsertUnresolvedInstanceAttachment(removed_index_, *removed_attachment_)) {
+        LOG_ERROR("{} undo failed: cannot restore unresolved attachment id {} on '{}'.",
+                  GetName(),
+                  removed_attachment_->id,
+                  instance_root->GetName());
+        return false;
+    }
+    return true;
+}
+
+std::string DeleteUnresolvedAttachmentCommand::GetName() const {
+    return "Delete Unresolved Attachment";
+}
+
+ReattachUnresolvedAttachmentCommand::ReattachUnresolvedAttachmentCommand(
+        ObjectID instance_id,
+        std::uint64_t attachment_id,
+        std::string raw_parent_subpath,
+        std::string target_name)
+    : instance_id_(instance_id),
+      attachment_id_(attachment_id),
+      raw_parent_subpath_(std::move(raw_parent_subpath)),
+      target_name_(std::move(target_name)) {
+}
+
+ReattachUnresolvedAttachmentCommand::ReattachUnresolvedAttachmentCommand(
+        ObjectID instance_id,
+        std::uint64_t attachment_id,
+        NodePath new_parent_subpath,
+        std::string target_name)
+    : instance_id_(instance_id),
+      attachment_id_(attachment_id),
+      new_parent_subpath_(std::move(new_parent_subpath)),
+      target_name_(std::move(target_name)) {
+}
+
+bool ReattachUnresolvedAttachmentCommand::Do() {
+    Node* instance_root = ResolveNode(instance_id_, GetName(), "scene instance");
+    if (instance_root == nullptr || !instance_root->GetSceneInstance().IsValid() || attachment_id_ == 0) {
+        return false;
+    }
+    if (Node::IsInheritedSceneInstanceNode(instance_root)) {
+        const Node* owner = Node::FindOwningSceneInstance(instance_root);
+        LOG_ERROR("{} failed: inherited scene instance '{}' does not own unresolved attachments (owned by '{}').",
+                  GetName(),
+                  instance_root->GetName(),
+                  owner != nullptr ? owner->GetName() : std::string());
+        return false;
+    }
+
+    if (!reattached_node_id_.IsValid()) {
+        NodePath normalized_subpath;
+        const bool valid_subpath = raw_parent_subpath_.has_value()
+                ? PackedScene::NormalizeLocalAttachmentParentSubpath(*raw_parent_subpath_, &normalized_subpath)
+                : PackedScene::NormalizeLocalAttachmentParentSubpath(new_parent_subpath_, &normalized_subpath);
+        if (!valid_subpath) {
+            LOG_ERROR("{} failed: invalid target parent_subpath '{}'.",
+                      GetName(),
+                      raw_parent_subpath_.has_value()
+                              ? *raw_parent_subpath_
+                              : static_cast<std::string>(new_parent_subpath_));
+            return false;
+        }
+
+        UnresolvedInstanceAttachment record;
+        if (!instance_root->TryGetUnresolvedInstanceAttachment(attachment_id_, &record) ||
+            !record.subtree.IsValid()) {
+            LOG_ERROR("{} failed: unresolved attachment id {} not found or missing subtree on '{}'.",
+                      GetName(),
+                      attachment_id_,
+                      instance_root->GetName());
+            return false;
+        }
+
+        Node* attach_parent = instance_root->ResolveOwnedOverrideTarget(normalized_subpath);
+        if (attach_parent == nullptr) {
+            LOG_ERROR("{} failed: destination mount path '{}' does not exist or is not owned by '{}'.",
+                      GetName(),
+                      normalized_subpath,
+                      instance_root->GetName());
+            return false;
+        }
+
+        const std::string effective_name = target_name_.empty()
+                ? Node::NormalizeSerializedNodeName(record.node_name)
+                : target_name_;
+        if (!IsValidAttachmentExactName(effective_name)) {
+            LOG_ERROR("{} failed: invalid target node name '{}'.", GetName(), effective_name);
+            return false;
+        }
+        if (!attach_parent->IsChildNameAvailable(nullptr, effective_name)) {
+            LOG_ERROR("{} failed: mount target '{}' already has a child named '{}'.",
+                      GetName(),
+                      normalized_subpath,
+                      effective_name);
+            return false;
+        }
+
+        std::vector<Node*> pending_instantiated;
+        Node* root_node = record.subtree->InstantiateDeferred(&pending_instantiated);
+        if (root_node == nullptr) {
+            LOG_ERROR("{} failed: could not instantiate unresolved attachment subtree '{}'.",
+                      GetName(),
+                      record.node_name);
+            return false;
+        }
+
+        auto cleanup_new_root = [&]() {
+            if (root_node != nullptr) {
+                Object::Delete(root_node);
+                root_node = nullptr;
+            }
+        };
+
+        if (root_node->IsInheritedFromSceneInstance() ||
+            root_node == attach_parent ||
+            root_node->GetParent() != nullptr ||
+            root_node->IsAncestorOf(attach_parent)) {
+            LOG_ERROR("{} failed: instantiated attachment root '{}' cannot be mounted under '{}'.",
+                      GetName(),
+                      root_node->GetName(),
+                      attach_parent->GetName());
+            cleanup_new_root();
+            return false;
+        }
+
+        {
+            std::string edit_error;
+            if (!attach_parent->CanEditChildren(root_node, &edit_error)) {
+                LOG_ERROR("{} failed: {}", GetName(), edit_error);
+                cleanup_new_root();
+                return false;
+            }
+        }
+
+        UnresolvedInstanceAttachment removed_record;
+        std::size_t removed_idx = 0;
+        if (!instance_root->RemoveUnresolvedInstanceAttachment(attachment_id_, &removed_record, &removed_idx)) {
+            cleanup_new_root();
+            return false;
+        }
+
+        if (!attach_parent->AttachChild(root_node, false, effective_name) ||
+            root_node->GetParent() != attach_parent) {
+            instance_root->InsertUnresolvedInstanceAttachment(removed_idx, std::move(removed_record));
+            cleanup_new_root();
+            return false;
+        }
+
+        new_parent_subpath_ = std::move(normalized_subpath);
+        raw_parent_subpath_.reset();
+        removed_attachment_ = std::move(removed_record);
+        removed_index_ = removed_idx;
+        reattached_node_id_ = root_node->GetInstanceId();
+        attached_parent_id_ = attach_parent->GetInstanceId();
+        attached_name_ = root_node->GetName();
+        attached_index_ = static_cast<std::size_t>(root_node->GetIndex());
+        detached_owner_.reset();
+
+        PackedScene::DispatchSceneInstantiated(pending_instantiated);
+        return true;
+    }
+
+    // Redo path: resurrect the exact same ObjectID without re-firing OnSceneInstantiated().
+    Node* attach_parent = instance_root->ResolveOwnedOverrideTarget(new_parent_subpath_);
+    if (attach_parent == nullptr || attach_parent->GetInstanceId() != attached_parent_id_) {
+        LOG_ERROR("{} redo failed: mount target '{}' is no longer available on '{}'.",
+                  GetName(),
+                  new_parent_subpath_,
+                  instance_root->GetName());
+        return false;
+    }
+    if (!instance_root->TryGetUnresolvedInstanceAttachment(attachment_id_, nullptr)) {
+        LOG_ERROR("{} redo failed: unresolved attachment id {} is missing on '{}'.",
+                  GetName(),
+                  attachment_id_,
+                  instance_root->GetName());
+        return false;
+    }
+    Node* reattached_node = ResolveNode(reattached_node_id_, GetName(), "reattached child", true);
+    if (reattached_node == nullptr ||
+        reattached_node->GetParent() != nullptr ||
+        !reattached_node->IsDeletedInUndo() ||
+        !detached_owner_ ||
+        reattached_node->IsInheritedFromSceneInstance()) {
+        LOG_ERROR("{} redo failed: reattached node is no longer held by undo history.", GetName());
+        return false;
+    }
+    if (reattached_node == attach_parent || reattached_node->IsAncestorOf(attach_parent)) {
+        LOG_ERROR("{} redo failed: reattaching '{}' under '{}' would form a cycle.",
+                  GetName(),
+                  reattached_node->GetName(),
+                  attach_parent->GetName());
+        return false;
+    }
+    {
+        std::string edit_error;
+        if (!attach_parent->CanEditChildren(reattached_node, &edit_error)) {
+            LOG_ERROR("{} redo failed: {}", GetName(), edit_error);
+            return false;
+        }
+    }
+    if (!attach_parent->IsChildNameAvailable(reattached_node, attached_name_)) {
+        LOG_ERROR("{} redo failed: mount target '{}' already has a child named '{}'.",
+                  GetName(),
+                  new_parent_subpath_,
+                  attached_name_);
+        return false;
+    }
+
+    UnresolvedInstanceAttachment removed_record;
+    std::size_t removed_idx = 0;
+    if (!instance_root->RemoveUnresolvedInstanceAttachment(attachment_id_, &removed_record, &removed_idx)) {
+        return false;
+    }
+
+    reattached_node->SetDeletedInUndo(false);
+    if (!attach_parent->AttachChild(reattached_node, false, attached_name_) ||
+        reattached_node->GetParent() != attach_parent) {
+        reattached_node->SetDeletedInUndo(true);
+        instance_root->InsertUnresolvedInstanceAttachment(removed_idx, std::move(removed_record));
+        return false;
+    }
+    if (attach_parent->GetChildCount() > 0) {
+        const std::size_t clamped_index = std::min(attached_index_, attach_parent->GetChildCount() - 1);
+        attach_parent->MoveChild(reattached_node, static_cast<int>(clamped_index));
+    }
+    removed_attachment_ = std::move(removed_record);
+    removed_index_ = removed_idx;
+    detached_owner_.reset();
+    return true;
+}
+
+bool ReattachUnresolvedAttachmentCommand::Undo() {
+    Node* instance_root = ResolveNode(instance_id_, GetName(), "scene instance");
+    Node* attach_parent = ResolveNode(attached_parent_id_, GetName(), "mount parent");
+    Node* reattached_node = ResolveNode(reattached_node_id_, GetName(), "reattached child");
+    if (instance_root == nullptr ||
+        attach_parent == nullptr ||
+        reattached_node == nullptr ||
+        !instance_root->GetSceneInstance().IsValid() ||
+        !removed_attachment_.has_value()) {
+        return false;
+    }
+    if (Node::IsInheritedSceneInstanceNode(instance_root) ||
+        Node::IsInheritedSceneInstanceNode(reattached_node)) {
+        LOG_ERROR("{} undo failed: invalid scene instance ownership on '{}'.",
+                  GetName(),
+                  reattached_node->GetName());
+        return false;
+    }
+    if (reattached_node->GetParent() != attach_parent) {
+        LOG_ERROR("{} undo failed: node '{}' is no longer parented to '{}'.",
+                  GetName(),
+                  reattached_node->GetName(),
+                  attach_parent->GetName());
+        return false;
+    }
+    if (instance_root->TryGetUnresolvedInstanceAttachment(removed_attachment_->id, nullptr)) {
+        LOG_ERROR("{} undo failed: unresolved attachment id {} already exists on '{}'.",
+                  GetName(),
+                  removed_attachment_->id,
+                  instance_root->GetName());
+        return false;
+    }
+    {
+        std::string edit_error;
+        if (!attach_parent->CanEditChildren(reattached_node, &edit_error)) {
+            LOG_ERROR("{} undo failed: {}", GetName(), edit_error);
+            return false;
+        }
+    }
+
+    attached_index_ = static_cast<std::size_t>(reattached_node->GetIndex());
+    attach_parent->RemoveChild(reattached_node);
+    detached_owner_ = reattached_node->RetainWhileDetached();
+    reattached_node->SetDeletedInUndo(true);
+
+    if (!instance_root->InsertUnresolvedInstanceAttachment(removed_index_, *removed_attachment_)) {
+        reattached_node->SetDeletedInUndo(false);
+        attach_parent->AttachChild(reattached_node, false, attached_name_);
+        if (attach_parent->GetChildCount() > 0) {
+            const std::size_t clamped_index = std::min(attached_index_, attach_parent->GetChildCount() - 1);
+            attach_parent->MoveChild(reattached_node, static_cast<int>(clamped_index));
+        }
+        detached_owner_.reset();
+        return false;
+    }
+    return true;
+}
+
+std::string ReattachUnresolvedAttachmentCommand::GetName() const {
+    return "Reattach Unresolved Attachment";
+}
+
+ObjectID ReattachUnresolvedAttachmentCommand::GetReattachedNodeId() const {
+    return reattached_node_id_;
+}
+
 AddChildNodeCommand::AddChildNodeCommand(ObjectID parent_id, ObjectID child_id, bool force_readable_name)
     : parent_id_(parent_id),
       child_id_(child_id),
@@ -1623,13 +1994,10 @@ bool AddChildNodeCommand::Do() {
                   child->GetName());
         return false;
     }
-    if (Node::IsInsideSceneInstance(parent)) {
-        const Node* outermost = Node::FindOutermostSceneInstance(parent);
-        LOG_ERROR("{} failed: cannot add child '{}' under node '{}' inside scene instance '{}'.",
+    if (child->IsInheritedFromSceneInstance()) {
+        LOG_ERROR("{} failed: cannot attach inherited scene-instance node '{}' as a new child.",
                   GetName(),
-                  child->GetName(),
-                  parent->GetName(),
-                  outermost != nullptr ? outermost->GetName() : std::string());
+                  child->GetName());
         return false;
     }
     {
@@ -1688,12 +2056,12 @@ Node* AddChildNodeCommand::DetachChild() {
                   parent->GetName());
         return nullptr;
     }
-    if (Node::IsInheritedSceneInstanceNode(child) || Node::IsInsideSceneInstance(parent)) {
-        const Node* outermost = Node::FindOutermostSceneInstance(child);
+    if (Node::IsInheritedSceneInstanceNode(child)) {
+        const Node* owner = Node::FindOwningSceneInstance(child);
         LOG_ERROR("{} undo failed: cannot detach inherited child '{}' inside scene instance '{}'.",
                   GetName(),
                   child->GetName(),
-                  outermost != nullptr ? outermost->GetName() : std::string());
+                  owner != nullptr ? owner->GetName() : std::string());
         return nullptr;
     }
     {
@@ -1753,12 +2121,12 @@ bool RemoveChildNodeCommand::Do() {
                   parent->GetName());
         return false;
     }
-    if (Node::IsInheritedSceneInstanceNode(child) || Node::IsInsideSceneInstance(parent)) {
-        const Node* outermost = Node::FindOutermostSceneInstance(child);
+    if (Node::IsInheritedSceneInstanceNode(child)) {
+        const Node* owner = Node::FindOwningSceneInstance(child);
         LOG_ERROR("{} failed: cannot remove inherited child '{}' inside scene instance '{}'.",
                   GetName(),
                   child->GetName(),
-                  outermost != nullptr ? outermost->GetName() : std::string());
+                  owner != nullptr ? owner->GetName() : std::string());
         return false;
     }
     {
@@ -1794,20 +2162,12 @@ bool RemoveChildNodeCommand::Undo() {
     if (parent == nullptr || !captured_original_state_) {
         return false;
     }
-    if (Node::IsInsideSceneInstance(parent)) {
-        const Node* outermost = Node::FindOutermostSceneInstance(parent);
-        LOG_ERROR("{} undo failed: cannot restore child under '{}' inside scene instance '{}'.",
-                  GetName(),
-                  parent->GetName(),
-                  outermost != nullptr ? outermost->GetName() : std::string());
-        return false;
-    }
 
     Node* child = ResolveNode(delete_child_ ? child_id_ : detached_child_id_,
                               GetName(),
                               "child",
                               delete_child_);
-    if (child == nullptr || child->GetParent() != nullptr) {
+    if (child == nullptr || child->GetParent() != nullptr || child->IsInheritedFromSceneInstance()) {
         return false;
     }
     if (delete_child_ && (!child->IsDeletedInUndo() || !detached_owner_)) {
@@ -1874,20 +2234,13 @@ bool AddPackedSceneChildCommand::Do() {
     if (parent == nullptr || !packed_scene_.IsValid()) {
         return false;
     }
-    if (Node::IsInsideSceneInstance(parent)) {
-        const Node* outermost = Node::FindOutermostSceneInstance(parent);
-        LOG_ERROR("{} failed: cannot add scene child under node '{}' inside scene instance '{}'.",
-                  GetName(),
-                  parent->GetName(),
-                  outermost != nullptr ? outermost->GetName() : std::string());
-        return false;
-    }
     Node* child = nullptr;
     bool instantiated_now = false;
+    std::vector<Node*> pending_instantiated;
     if (child_id_.IsValid()) {
         child = ResolveNode(child_id_, GetName(), "child");
     } else {
-        child = packed_scene_->Instantiate();
+        child = packed_scene_->InstantiateDeferred(&pending_instantiated);
         if (child == nullptr) {
             LOG_ERROR("{} failed: cannot instantiate packed scene child.", GetName());
             return false;
@@ -1905,7 +2258,8 @@ bool AddPackedSceneChildCommand::Do() {
         }
     };
 
-    if (child == nullptr || child == parent || child->GetParent() != nullptr || child->IsAncestorOf(parent)) {
+    if (child == nullptr || child == parent || child->GetParent() != nullptr ||
+        child->IsAncestorOf(parent) || child->IsInheritedFromSceneInstance()) {
         LOG_ERROR("{} failed: child is unavailable, already parented, or forms a cycle.", GetName());
         cleanup_new_child();
         return false;
@@ -1928,6 +2282,7 @@ bool AddPackedSceneChildCommand::Do() {
         child_id_ = child->GetInstanceId();
         attached_name_ = child->GetName();
         target_index_ = static_cast<std::size_t>(child->GetIndex());
+        PackedScene::DispatchSceneInstantiated(pending_instantiated);
     } else {
         if (!parent->AttachChild(child, false, attached_name_) || child->GetParent() != parent) {
             return false;
@@ -1947,12 +2302,12 @@ bool AddPackedSceneChildCommand::Undo() {
     if (parent == nullptr || child == nullptr || child->GetParent() != parent) {
         return false;
     }
-    if (Node::IsInheritedSceneInstanceNode(child) || Node::IsInsideSceneInstance(parent)) {
-        const Node* outermost = Node::FindOutermostSceneInstance(child);
+    if (Node::IsInheritedSceneInstanceNode(child)) {
+        const Node* owner = Node::FindOwningSceneInstance(child);
         LOG_ERROR("{} undo failed: cannot detach inherited child '{}' inside scene instance '{}'.",
                   GetName(),
                   child->GetName(),
-                  outermost != nullptr ? outermost->GetName() : std::string());
+                  owner != nullptr ? owner->GetName() : std::string());
         return false;
     }
     {
@@ -2000,20 +2355,11 @@ bool ReparentNodeCommand::Do() {
         return false;
     }
     if (Node::IsInheritedSceneInstanceNode(node)) {
-        const Node* outermost = Node::FindOutermostSceneInstance(node);
+        const Node* owner = Node::FindOwningSceneInstance(node);
         LOG_ERROR("{} failed: cannot reparent inherited node '{}' inside scene instance '{}'.",
                   GetName(),
                   node->GetName(),
-                  outermost != nullptr ? outermost->GetName() : std::string());
-        return false;
-    }
-    if (Node::IsInsideSceneInstance(new_parent)) {
-        const Node* outermost = Node::FindOutermostSceneInstance(new_parent);
-        LOG_ERROR("{} failed: cannot reparent node '{}' under '{}' inside scene instance '{}'.",
-                  GetName(),
-                  node->GetName(),
-                  new_parent->GetName(),
-                  outermost != nullptr ? outermost->GetName() : std::string());
+                  owner != nullptr ? owner->GetName() : std::string());
         return false;
     }
     if (Node* current_parent = node->GetParent(); current_parent != nullptr) {
@@ -2060,13 +2406,12 @@ bool ReparentNodeCommand::Undo() {
     if (node == nullptr || old_parent == nullptr || !captured_old_parent_) {
         return false;
     }
-    if (Node::IsInheritedSceneInstanceNode(node) || Node::IsInsideSceneInstance(old_parent)) {
-        const Node* outermost = Node::FindOutermostSceneInstance(
-                Node::IsInheritedSceneInstanceNode(node) ? node : old_parent);
-        LOG_ERROR("{} undo failed: cannot reparent node '{}' inside scene instance '{}'.",
+    if (Node::IsInheritedSceneInstanceNode(node)) {
+        const Node* owner = Node::FindOwningSceneInstance(node);
+        LOG_ERROR("{} undo failed: cannot reparent inherited node '{}' inside scene instance '{}'.",
                   GetName(),
                   node->GetName(),
-                  outermost != nullptr ? outermost->GetName() : std::string());
+                  owner != nullptr ? owner->GetName() : std::string());
         return false;
     }
     if (Node* current_parent = node->GetParent(); current_parent != nullptr) {
@@ -2417,6 +2762,28 @@ void UpdateResourceObjectReferences(Resource* resource,
         }
     }
 
+    if (auto* packed_scene = Object::PointerCastTo<PackedScene>(resource)) {
+        const Ref<SceneState> state = packed_scene->GetState();
+        if (state.IsValid()) {
+            for (std::size_t i = 0; i < state->GetNodeCount(); ++i) {
+                const SceneState::NodeData* node_data = state->GetNodeData(i);
+                if (node_data == nullptr) {
+                    continue;
+                }
+                if (node_data->instance.IsValid()) {
+                    UpdateResourceObjectReferences(
+                            node_data->instance.Get(), from_path, to_path, is_directory, visited);
+                }
+                for (const auto& prop : node_data->properties) {
+                    UpdateVariantResourceReferences(prop.value, from_path, to_path, is_directory, visited);
+                }
+                for (const auto& ov : node_data->overrides) {
+                    UpdateVariantResourceReferences(ov.value, from_path, to_path, is_directory, visited);
+                }
+            }
+        }
+    }
+
     const Type type = resource->GetType();
     for (const auto& property : type.get_properties()) {
         if (!property.is_valid()) {
@@ -2647,6 +3014,13 @@ void RenameResourceFileCommand::UpdateOpenSceneReferences(const std::string& fro
             if (property_override.value.is_valid()) {
                 UpdateVariantResourceReferences(
                         property_override.value, from_path, to_path, is_directory, visited_resources);
+            }
+        }
+
+        for (const auto& attachment : node->GetUnresolvedInstanceAttachments()) {
+            if (attachment.subtree.IsValid()) {
+                UpdateResourceObjectReferences(
+                        attachment.subtree.Get(), from_path, to_path, is_directory, visited_resources);
             }
         }
 

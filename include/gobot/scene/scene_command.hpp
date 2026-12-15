@@ -239,6 +239,52 @@ private:
     std::shared_ptr<const NodePropertyUndoState> after_new_target_undo_state_;
 };
 
+class GOBOT_EXPORT DeleteUnresolvedAttachmentCommand : public SceneCommand {
+public:
+    DeleteUnresolvedAttachmentCommand(ObjectID instance_id, std::uint64_t attachment_id);
+
+    bool Do() override;
+    bool Undo() override;
+    std::string GetName() const override;
+
+private:
+    ObjectID instance_id_;
+    std::uint64_t attachment_id_{0};
+    std::optional<UnresolvedInstanceAttachment> removed_attachment_;
+    std::size_t removed_index_{0};
+};
+
+class GOBOT_EXPORT ReattachUnresolvedAttachmentCommand : public SceneCommand {
+public:
+    ReattachUnresolvedAttachmentCommand(ObjectID instance_id,
+                                        std::uint64_t attachment_id,
+                                        std::string raw_parent_subpath,
+                                        std::string target_name = {});
+    ReattachUnresolvedAttachmentCommand(ObjectID instance_id,
+                                        std::uint64_t attachment_id,
+                                        NodePath new_parent_subpath,
+                                        std::string target_name = {});
+
+    bool Do() override;
+    bool Undo() override;
+    std::string GetName() const override;
+    [[nodiscard]] ObjectID GetReattachedNodeId() const;
+
+private:
+    ObjectID instance_id_;
+    std::uint64_t attachment_id_{0};
+    std::optional<std::string> raw_parent_subpath_;
+    NodePath new_parent_subpath_;
+    std::string target_name_;
+    ObjectID reattached_node_id_{};
+    ObjectID attached_parent_id_{};
+    std::string attached_name_;
+    std::size_t attached_index_{0};
+    std::optional<UnresolvedInstanceAttachment> removed_attachment_;
+    std::size_t removed_index_{0};
+    std::shared_ptr<DetachedNodeOwner> detached_owner_;
+};
+
 class GOBOT_EXPORT AddChildNodeCommand : public SceneCommand {
 public:
     AddChildNodeCommand(ObjectID parent_id, ObjectID child_id, bool force_readable_name);
