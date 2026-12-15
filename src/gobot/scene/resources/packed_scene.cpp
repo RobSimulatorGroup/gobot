@@ -552,8 +552,9 @@ void PackedScene::InheritedPropertyCache::Build(
             }
 
             if (auto root_it = cache.nodes_by_path.find(node_path); root_it != cache.nodes_by_path.end()) {
-                if (!node_data->name.empty()) {
-                    root_it->second.name = node_data->name;
+                const std::string resolved_root_name = Node::NormalizeSerializedNodeName(node_data->name);
+                if (!resolved_root_name.empty()) {
+                    root_it->second.name = resolved_root_name;
                 }
             }
 
@@ -747,7 +748,8 @@ void PackedScene::InheritedPropertyCache::Build(
         } else {
             NodeEntry entry;
             entry.type = node_data->type;
-            entry.name = node_data->name;
+            const std::string resolved_name = Node::NormalizeSerializedNodeName(node_data->name);
+            entry.name = resolved_name.empty() ? node_data->name : resolved_name;
             for (const auto& property : node_data->properties) {
                 entry.authored_properties[property.name] = property.value;
             }
@@ -777,10 +779,11 @@ void PackedScene::InheritedPropertyCache::Build(
                     // MissingParent: unresolved local attachment is excluded from inherited cache.
                     continue;
                 }
-                if (child_data->name.empty()) {
+                const std::string effective_name = Node::NormalizeSerializedNodeName(child_data->name);
+                if (effective_name.empty()) {
                     continue;
                 }
-                const std::string child_path = CombineRelativePaths(attach_parent_path, child_data->name);
+                const std::string child_path = CombineRelativePaths(attach_parent_path, effective_name);
                 if (cache.nodes_by_path.contains(child_path) || reserved_paths.contains(child_path)) {
                     // NameConflict with inherited sibling or an earlier local attachment at the same slot.
                     continue;
@@ -788,7 +791,9 @@ void PackedScene::InheritedPropertyCache::Build(
                 reserved_paths.insert(child_path);
                 pending.emplace(child_idx, child_path);
             } else {
-                const std::string child_path = CombineRelativePaths(node_path, child_data->name);
+                const std::string effective_name = Node::NormalizeSerializedNodeName(child_data->name);
+                const std::string child_path = CombineRelativePaths(
+                        node_path, effective_name.empty() ? child_data->name : effective_name);
                 reserved_paths.insert(child_path);
                 pending.emplace(child_idx, child_path);
             }
@@ -2265,170 +2270,37 @@ bool PackedScene::Pack(Node* root, PackMode mode) {
     return true;
 }
 
-Node* PackedScene::Instantiate() const {
-    std::unordered_set<const PackedScene*> visiting;
-    return InstantiateInternal(visiting);
-}
+struct PackedScene::InstantiationContext {
+    struct ValidLocalMount {
+        std::size_t mount_idx = 0;
+        Node* instance_node = nullptr;
+        Node* attach_parent = nullptr;
+        std::string exact_name;
+        Node* local_root = nullptr;
+        bool attached = false;
+    };
 
-Node* PackedScene::InstantiateInternal(std::unordered_set<const PackedScene*>& visiting) const {
-    if (!state_.IsValid() || state_->GetNodeCount() == 0) {
-        LOG_ERROR("PackedScene instantiate failed: empty or invalid SceneState.");
-        return nullptr;
-    }
+    struct ApplicableOverrideEntry {
+        Node* instance_node = nullptr;
+        Node* target_node = nullptr;
+        NodePath target_path;
+        SceneState::PropertyData property;
+        std::optional<Json> raw_json;
+        PropertyInfo info;
+        bool is_override = true;
+    };
 
-    if (!visiting.insert(this).second) {
-        LOG_ERROR("PackedScene instantiate failed: cyclic PackedScene dependency detected.");
-        return nullptr;
-    }
-    struct VisitingGuard {
-        std::unordered_set<const PackedScene*>* set = nullptr;
-        const PackedScene* key = nullptr;
-        ~VisitingGuard() {
-            if (set != nullptr) {
-                set->erase(key);
+    struct ScopedComponentCleanup {
+        std::unordered_map<std::size_t, Node*>& component_nodes;
+        std::vector<ValidLocalMount>& valid_mounts;
+        bool committed = false;
+
+        void Commit() { committed = true; }
+
+        ~ScopedComponentCleanup() {
+            if (committed) {
+                return;
             }
-        }
-    } visiting_guard{&visiting, this};
-
-    const std::size_t node_count = state_->GetNodeCount();
-
-    // Phase 1: Validate SceneState topology and partition ordinary vs instance-local mount edges
-    // BEFORE allocating any Node objects.
-    int root_index = -1;
-    std::vector<std::vector<std::size_t>> ordinary_children(node_count);
-    std::vector<std::vector<std::size_t>> local_mount_children(node_count);
-    std::vector<NodePath> normalized_mount_subpaths(node_count);
-
-    for (std::size_t i = 0; i < node_count; ++i) {
-        const SceneState::NodeData* node_data = state_->GetNodeData(i);
-        if (node_data == nullptr) {
-            LOG_ERROR("PackedScene instantiate failed: missing node data at index {}.", i);
-            return nullptr;
-        }
-        if (node_data->parent == -1) {
-            if (root_index != -1) {
-                LOG_ERROR("PackedScene instantiate failed: multiple root nodes, existing root index {}, duplicate index {}.",
-                          root_index, i);
-                return nullptr;
-            }
-            if (!node_data->parent_subpath.IsEmpty()) {
-                LOG_ERROR("PackedScene instantiate failed: root node '{}' must not specify parent_subpath.",
-                          node_data->name);
-                return nullptr;
-            }
-            root_index = static_cast<int>(i);
-            continue;
-        }
-        if (node_data->parent < 0 || static_cast<std::size_t>(node_data->parent) >= node_count) {
-            LOG_ERROR("PackedScene instantiate failed: node index {} has invalid parent index {}.",
-                      i, node_data->parent);
-            return nullptr;
-        }
-        const std::size_t parent_idx = static_cast<std::size_t>(node_data->parent);
-        const SceneState::NodeData* parent_data = state_->GetNodeData(parent_idx);
-        if (parent_data == nullptr) {
-            LOG_ERROR("PackedScene instantiate failed: missing parent node data at index {}.", parent_idx);
-            return nullptr;
-        }
-        if (parent_data->instance.IsValid()) {
-            NodePath normalized_subpath;
-            if (node_data->parent_subpath.IsEmpty() ||
-                !NormalizeLocalAttachmentParentSubpath(node_data->parent_subpath, &normalized_subpath)) {
-                LOG_ERROR("PackedScene instantiate failed: local child '{}' under scene instance '{}' has missing or invalid parent_subpath '{}'.",
-                          node_data->name,
-                          parent_data->name,
-                          node_data->parent_subpath);
-                return nullptr;
-            }
-            normalized_mount_subpaths[i] = std::move(normalized_subpath);
-            local_mount_children[parent_idx].push_back(i);
-        } else {
-            if (!node_data->parent_subpath.IsEmpty()) {
-                LOG_ERROR("PackedScene instantiate failed: node '{}' specifies parent_subpath '{}' under non-instance parent '{}'.",
-                          node_data->name,
-                          node_data->parent_subpath,
-                          parent_data->name);
-                return nullptr;
-            }
-            ordinary_children[parent_idx].push_back(i);
-        }
-    }
-
-    if (root_index == -1) {
-        LOG_ERROR("PackedScene instantiate failed: no root node.");
-        return nullptr;
-    }
-
-    // Verify single-tree acyclicity across all edges before instantiating anything.
-    {
-        std::vector<bool> reachable(node_count, false);
-        std::queue<std::size_t> q;
-        reachable[static_cast<std::size_t>(root_index)] = true;
-        q.push(static_cast<std::size_t>(root_index));
-        std::size_t visited_count = 0;
-        while (!q.empty()) {
-            const std::size_t cur = q.front();
-            q.pop();
-            ++visited_count;
-            for (std::size_t child_idx : ordinary_children[cur]) {
-                if (reachable[child_idx]) {
-                    LOG_ERROR("PackedScene instantiate failed: cycle detected in SceneState.");
-                    return nullptr;
-                }
-                reachable[child_idx] = true;
-                q.push(child_idx);
-            }
-            for (std::size_t child_idx : local_mount_children[cur]) {
-                if (reachable[child_idx]) {
-                    LOG_ERROR("PackedScene instantiate failed: cycle detected in SceneState.");
-                    return nullptr;
-                }
-                reachable[child_idx] = true;
-                q.push(child_idx);
-            }
-        }
-        if (visited_count != node_count) {
-            LOG_ERROR("PackedScene instantiate failed: disconnected cycle or unreachable nodes in SceneState.");
-            return nullptr;
-        }
-    }
-
-    // Phase 2: Recursive parse-before-instantiate per ordinary component.
-    // Host instances are built first, mount targets and sibling names are validated BEFORE
-    // instantiating local subtrees, failed mounts are sliced from SceneState without ever
-    // creating nodes or firing OnSceneInstantiated(), and BulkPropertyRestore Before/After
-    // notifications are invoked strictly 1:1 on the frozen host inherited node list.
-    auto instantiate_subtree = [&](std::size_t subtree_root_idx, auto&& self_ref) -> Node* {
-        // Collect this component (all nodes reachable via ordinary edges without crossing local mounts).
-        std::vector<std::size_t> component_indices;
-        {
-            std::queue<std::size_t> q;
-            q.push(subtree_root_idx);
-            while (!q.empty()) {
-                const std::size_t cur = q.front();
-                q.pop();
-                component_indices.push_back(cur);
-                for (std::size_t child_idx : ordinary_children[cur]) {
-                    q.push(child_idx);
-                }
-            }
-        }
-
-        std::unordered_map<std::size_t, Node*> component_nodes;
-        component_nodes.reserve(component_indices.size());
-        std::vector<DeferredPropertyRestore> deferred_properties;
-
-        struct ValidLocalMount {
-            std::size_t mount_idx = 0;
-            Node* instance_node = nullptr;
-            Node* attach_parent = nullptr;
-            std::string exact_name;
-            Node* local_root = nullptr;
-            bool attached = false;
-        };
-        std::vector<ValidLocalMount> valid_mounts;
-
-        auto cleanup = [&]() {
             for (auto& mount : valid_mounts) {
                 if (mount.local_root != nullptr && !mount.attached) {
                     Object::Delete(mount.local_root);
@@ -2442,108 +2314,161 @@ Node* PackedScene::InstantiateInternal(std::unordered_set<const PackedScene*>& v
                     roots.push_back(node);
                 }
             }
-            for (Node* r : roots) {
-                Object::Delete(r);
+            for (Node* root : roots) {
+                Object::Delete(root);
             }
             component_nodes.clear();
-        };
+        }
+    };
 
-        // 2.1 Create nodes for this ordinary component (including host scene instances).
-        for (std::size_t idx : component_indices) {
-            const SceneState::NodeData* node_data = state_->GetNodeData(idx);
-            Node* node = nullptr;
-            if (node_data->instance.IsValid()) {
-                node = node_data->instance->InstantiateInternal(visiting);
-                if (node == nullptr) {
-                    LOG_ERROR("PackedScene instantiate failed: cannot instantiate node '{}' from scene instance at index {}.",
-                              node_data->name, idx);
-                    cleanup();
-                    return nullptr;
-                }
-                node->BindInstantiatedSceneInstance(node_data->instance);
-            } else {
-                Type node_type = Type::get_by_name(node_data->type);
-                if (!node_type.is_valid()) {
-                    LOG_ERROR("PackedScene instantiate failed: unknown node type '{}' at index {}.",
-                              node_data->type, idx);
-                    cleanup();
-                    return nullptr;
-                }
+    struct ScopedBulkPropertyRestore {
+        std::vector<Node*> nodes;
+        bool active = false;
 
-                Variant new_obj = node_type.create();
-                bool success = false;
-                node = new_obj.convert<Node*>(&success);
-                if (!success || node == nullptr) {
-                    LOG_ERROR("PackedScene instantiate failed: cannot create node '{}' of type '{}' at index {}.",
-                              node_data->name, node_data->type, idx);
-                    cleanup();
-                    return nullptr;
-                }
+        void Begin() {
+            if (active) {
+                return;
             }
-
-            if (!node_data->name.empty()) {
-                node->SetName(node_data->name);
+            for (Node* node : nodes) {
+                node->OnBeforeBulkPropertyRestore();
             }
-
-            if (!node_data->instance.IsValid()) {
-                std::string failed_property_name;
-                if (!ApplyNodeProperties(
-                        node,
-                        node_data->properties,
-                        &deferred_properties,
-                        &failed_property_name,
-                        false)) {
-                    LOG_ERROR("Failed to restore property '{}' on node '{}' of type '{}'.",
-                              failed_property_name,
-                              node_data->name,
-                              node_data->type);
-                    LOG_ERROR("PackedScene instantiate aborted at node index {} while restoring property '{}'.",
-                              idx,
-                              failed_property_name);
-                    cleanup();
-                    Object::Delete(node);
-                    return nullptr;
-                }
-            }
-
-            if (!node_data->instance.IsValid() && !node_data->overrides.empty()) {
-                LOG_WARN("Ignoring {} property override(s) on non-instance node '{}'.",
-                         node_data->overrides.size(),
-                         node_data->name);
-            }
-
-            component_nodes.emplace(idx, node);
+            active = true;
         }
 
-        // 2.2 Connect ordinary parent-child edges within this component.
-        for (std::size_t idx : component_indices) {
-            if (idx == subtree_root_idx) {
+        void End() {
+            if (!active) {
+                return;
+            }
+            active = false;
+            for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
+                (*it)->OnAfterBulkPropertyRestore();
+            }
+        }
+
+        ~ScopedBulkPropertyRestore() {
+            End();
+        }
+    };
+
+    const SceneState* state_ = nullptr;
+    std::unordered_set<const PackedScene*>* visiting_ = nullptr;
+    int root_index = -1;
+    std::vector<std::vector<std::size_t>> ordinary_children;
+    std::vector<std::vector<std::size_t>> local_mount_children;
+    std::vector<NodePath> normalized_mount_subpaths;
+
+    bool ValidateAndPartitionTopology() {
+        const std::size_t node_count = state_->GetNodeCount();
+        root_index = -1;
+        ordinary_children.assign(node_count, {});
+        local_mount_children.assign(node_count, {});
+        normalized_mount_subpaths.assign(node_count, NodePath());
+
+        for (std::size_t i = 0; i < node_count; ++i) {
+            const SceneState::NodeData* node_data = state_->GetNodeData(i);
+            if (node_data == nullptr) {
+                LOG_ERROR("PackedScene instantiate failed: missing node data at index {}.", i);
+                return false;
+            }
+            if (node_data->parent == -1) {
+                if (root_index != -1) {
+                    LOG_ERROR("PackedScene instantiate failed: multiple root nodes, existing root index {}, duplicate index {}.",
+                              root_index, i);
+                    return false;
+                }
+                if (!node_data->parent_subpath.IsEmpty()) {
+                    LOG_ERROR("PackedScene instantiate failed: root node '{}' must not specify parent_subpath.",
+                              node_data->name);
+                    return false;
+                }
+                root_index = static_cast<int>(i);
                 continue;
             }
-            const SceneState::NodeData* node_data = state_->GetNodeData(idx);
-            Node* parent_node = component_nodes.at(static_cast<std::size_t>(node_data->parent));
-            Node* child_node = component_nodes.at(idx);
-            parent_node->AddChild(child_node);
+            if (node_data->parent < 0 || static_cast<std::size_t>(node_data->parent) >= node_count) {
+                LOG_ERROR("PackedScene instantiate failed: node index {} has invalid parent index {}.",
+                          i, node_data->parent);
+                return false;
+            }
+            const std::size_t parent_idx = static_cast<std::size_t>(node_data->parent);
+            const SceneState::NodeData* parent_data = state_->GetNodeData(parent_idx);
+            if (parent_data == nullptr) {
+                LOG_ERROR("PackedScene instantiate failed: missing parent node data at index {}.", parent_idx);
+                return false;
+            }
+            if (parent_data->instance.IsValid()) {
+                NodePath normalized_subpath;
+                if (node_data->parent_subpath.IsEmpty() ||
+                    !PackedScene::NormalizeLocalAttachmentParentSubpath(node_data->parent_subpath, &normalized_subpath)) {
+                    LOG_ERROR("PackedScene instantiate failed: local child '{}' under scene instance '{}' has missing or invalid parent_subpath '{}'.",
+                              node_data->name,
+                              parent_data->name,
+                              node_data->parent_subpath);
+                    return false;
+                }
+                normalized_mount_subpaths[i] = std::move(normalized_subpath);
+                local_mount_children[parent_idx].push_back(i);
+            } else {
+                if (!node_data->parent_subpath.IsEmpty()) {
+                    LOG_ERROR("PackedScene instantiate failed: node '{}' specifies parent_subpath '{}' under non-instance parent '{}'.",
+                              node_data->name,
+                              node_data->parent_subpath,
+                              parent_data->name);
+                    return false;
+                }
+                ordinary_children[parent_idx].push_back(i);
+            }
         }
 
-        // 2.3 Resolve host instance overrides BEFORE any local children are mounted.
-        struct ApplicableOverrideEntry {
-            Node* instance_node = nullptr;
-            Node* target_node = nullptr;
-            NodePath target_path;
-            SceneState::PropertyData property;
-            std::optional<Json> raw_json;
-            PropertyInfo info;
-            bool is_override = true;
-        };
-        std::vector<Node*> bulk_restore_instances;
-        std::unordered_set<Node*> bulk_restore_instance_set;
+        if (root_index == -1) {
+            LOG_ERROR("PackedScene instantiate failed: no root node.");
+            return false;
+        }
+
+        std::vector<bool> reachable(node_count, false);
+        std::queue<std::size_t> q;
+        reachable[static_cast<std::size_t>(root_index)] = true;
+        q.push(static_cast<std::size_t>(root_index));
+        std::size_t visited_count = 0;
+        while (!q.empty()) {
+            const std::size_t cur = q.front();
+            q.pop();
+            ++visited_count;
+            for (std::size_t child_idx : ordinary_children[cur]) {
+                if (reachable[child_idx]) {
+                    LOG_ERROR("PackedScene instantiate failed: cycle detected in SceneState.");
+                    return false;
+                }
+                reachable[child_idx] = true;
+                q.push(child_idx);
+            }
+            for (std::size_t child_idx : local_mount_children[cur]) {
+                if (reachable[child_idx]) {
+                    LOG_ERROR("PackedScene instantiate failed: cycle detected in SceneState.");
+                    return false;
+                }
+                reachable[child_idx] = true;
+                q.push(child_idx);
+            }
+        }
+        if (visited_count != node_count) {
+            LOG_ERROR("PackedScene instantiate failed: disconnected cycle or unreachable nodes in SceneState.");
+            return false;
+        }
+        return true;
+    }
+
+    void CollectInstanceOverrides(
+            const std::vector<std::size_t>& component_indices,
+            const std::unordered_map<std::size_t, Node*>& component_nodes,
+            std::vector<ApplicableOverrideEntry>& non_deferred_override_entries,
+            std::vector<DeferredPropertyRestore>& deferred_properties,
+            std::vector<Node*>& bulk_restore_instances,
+            std::unordered_set<Node*>& bulk_restore_instance_set) const {
         auto mark_instance_for_bulk_restore = [&](Node* inst_node) {
             if (inst_node != nullptr && bulk_restore_instance_set.insert(inst_node).second) {
                 bulk_restore_instances.push_back(inst_node);
             }
         };
-        std::vector<ApplicableOverrideEntry> non_deferred_override_entries;
 
         for (std::size_t idx : component_indices) {
             const SceneState::NodeData* node_data = state_->GetNodeData(idx);
@@ -2760,9 +2685,20 @@ Node* PackedScene::InstantiateInternal(std::unordered_set<const PackedScene*>& v
                 non_deferred_override_entries.push_back(std::move(entry));
             }
         }
+    }
 
-        // 2.4 Validate local attachment mount points and detect sibling name conflicts BEFORE
-        // instantiating any local child subtree. Failed mounts are sliced from SceneState directly.
+    void ResolveLocalMounts(
+            const std::vector<std::size_t>& component_indices,
+            const std::unordered_map<std::size_t, Node*>& component_nodes,
+            std::vector<ValidLocalMount>& valid_mounts,
+            std::vector<Node*>& bulk_restore_instances,
+            std::unordered_set<Node*>& bulk_restore_instance_set) const {
+        auto mark_instance_for_bulk_restore = [&](Node* inst_node) {
+            if (inst_node != nullptr && bulk_restore_instance_set.insert(inst_node).second) {
+                bulk_restore_instances.push_back(inst_node);
+            }
+        };
+
         for (std::size_t idx : component_indices) {
             if (local_mount_children[idx].empty()) {
                 continue;
@@ -2786,15 +2722,12 @@ Node* PackedScene::InstantiateInternal(std::unordered_set<const PackedScene*>& v
                     record.node_name = mount_data->name;
                     record.node_type = mount_data->type;
                     record.reason = UnresolvedAttachmentReason::MissingParent;
-                    record.subtree = SliceSubtreeState(*state_.Get(), mount_idx);
+                    record.subtree = PackedScene::SliceSubtreeState(*state_, mount_idx);
                     inst_node->AddUnresolvedInstanceAttachment(std::move(record));
                     continue;
                 }
 
-                const std::string effective_name =
-                        attach_parent->IsValidExactName(mount_data->name, false)
-                                ? mount_data->name
-                                : attach_parent->ValidateNodeName(mount_data->name);
+                const std::string effective_name = Node::NormalizeSerializedNodeName(mount_data->name);
                 if (effective_name.empty() ||
                     !attach_parent->IsChildNameAvailable(nullptr, effective_name) ||
                     claimed_child_names[attach_parent].contains(effective_name)) {
@@ -2808,7 +2741,7 @@ Node* PackedScene::InstantiateInternal(std::unordered_set<const PackedScene*>& v
                     record.node_name = mount_data->name;
                     record.node_type = mount_data->type;
                     record.reason = UnresolvedAttachmentReason::NameConflict;
-                    record.subtree = SliceSubtreeState(*state_.Get(), mount_idx);
+                    record.subtree = PackedScene::SliceSubtreeState(*state_, mount_idx);
                     inst_node->AddUnresolvedInstanceAttachment(std::move(record));
                     continue;
                 }
@@ -2824,53 +2757,11 @@ Node* PackedScene::InstantiateInternal(std::unordered_set<const PackedScene*>& v
                         false});
             }
         }
+    }
 
-        // 2.5 Instantiate only validated local child subtrees (each completes its own lifecycle).
-        for (auto& mount : valid_mounts) {
-            mount.local_root = self_ref(mount.mount_idx, self_ref);
-            if (mount.local_root == nullptr) {
-                cleanup();
-                return nullptr;
-            }
-        }
-
-        // 2.6 Freeze host inherited nodes BEFORE mounting local subtrees so Before/After bulk
-        // property restore notifications are strictly paired 1:1 per node without leaking into
-        // newly attached local subtrees.
-        std::vector<Node*> bulk_restore_nodes;
-        std::unordered_set<Node*> bulk_restore_node_set;
-        auto collect_host_subtree = [&](Node* current, auto&& collect_ref) -> void {
-            if (current == nullptr || !bulk_restore_node_set.insert(current).second) {
-                return;
-            }
-            bulk_restore_nodes.push_back(current);
-            for (std::size_t c = 0; c < current->GetChildCount(); ++c) {
-                collect_ref(current->GetChild(static_cast<int>(c)), collect_ref);
-            }
-        };
-        for (Node* inst_node : bulk_restore_instances) {
-            collect_host_subtree(inst_node, collect_host_subtree);
-        }
-
-        for (Node* bulk_node : bulk_restore_nodes) {
-            bulk_node->OnBeforeBulkPropertyRestore();
-        }
-
-        // Mount validated local child subtrees while host robots/joints are in assembly pose.
-        for (auto& mount : valid_mounts) {
-            if (!mount.attach_parent->AttachChild(mount.local_root, false, mount.exact_name)) {
-                LOG_ERROR("PackedScene instantiate failed: could not attach validated local child '{}' under '{}'.",
-                          mount.exact_name,
-                          mount.attach_parent->GetName());
-                for (auto it = bulk_restore_nodes.rbegin(); it != bulk_restore_nodes.rend(); ++it) {
-                    (*it)->OnAfterBulkPropertyRestore();
-                }
-                cleanup();
-                return nullptr;
-            }
-            mount.attached = true;
-        }
-
+    static bool ApplyOverridesAndDeferredProperties(
+            const std::vector<ApplicableOverrideEntry>& non_deferred_override_entries,
+            std::vector<DeferredPropertyRestore>& deferred_properties) {
         for (const auto& entry : non_deferred_override_entries) {
             if (!entry.is_override) {
                 if (!entry.target_node->Set(entry.property.name, entry.property.value)) {
@@ -2879,8 +2770,7 @@ Node* PackedScene::InstantiateInternal(std::unordered_set<const PackedScene*>& v
                               entry.target_path,
                               entry.target_node->GetClassStringName(),
                               entry.instance_node->GetName());
-                    cleanup();
-                    return nullptr;
+                    return false;
                 }
                 continue;
             }
@@ -2926,8 +2816,7 @@ Node* PackedScene::InstantiateInternal(std::unordered_set<const PackedScene*>& v
                               deferred.property.name,
                               deferred.target_node->GetName(),
                               deferred.target_node->GetClassStringName());
-                    cleanup();
-                    return nullptr;
+                    return false;
                 }
                 continue;
             }
@@ -2939,8 +2828,7 @@ Node* PackedScene::InstantiateInternal(std::unordered_set<const PackedScene*>& v
                               deferred.target_path,
                               deferred.target_node->GetClassStringName(),
                               deferred.instance_node->GetName());
-                    cleanup();
-                    return nullptr;
+                    return false;
                 }
                 continue;
             }
@@ -2972,23 +2860,237 @@ Node* PackedScene::InstantiateInternal(std::unordered_set<const PackedScene*>& v
                     PropertyOverrideStatus::Applied);
         }
 
-        for (auto it = bulk_restore_nodes.rbegin(); it != bulk_restore_nodes.rend(); ++it) {
-            (*it)->OnAfterBulkPropertyRestore();
-        }
+        return true;
+    }
 
-        // 2.7 Notify OnSceneInstantiated only for non-instance nodes created in this component.
-        for (std::size_t idx : component_indices) {
-            const SceneState::NodeData* node_data = state_->GetNodeData(idx);
-            Node* node = component_nodes.at(idx);
-            if (node_data != nullptr && !node_data->instance.IsValid() && node != nullptr) {
-                node->OnSceneInstantiated();
+    Node* InstantiateSubtree(
+            std::size_t subtree_root_idx,
+            std::vector<Node*>* out_pending_instantiated) const {
+        std::vector<std::size_t> component_indices;
+        {
+            std::queue<std::size_t> q;
+            q.push(subtree_root_idx);
+            while (!q.empty()) {
+                const std::size_t cur = q.front();
+                q.pop();
+                component_indices.push_back(cur);
+                for (std::size_t child_idx : ordinary_children[cur]) {
+                    q.push(child_idx);
+                }
             }
         }
 
-        return component_nodes.at(subtree_root_idx);
-    };
+        std::unordered_map<std::size_t, Node*> component_nodes;
+        component_nodes.reserve(component_indices.size());
+        std::vector<DeferredPropertyRestore> deferred_properties;
+        std::vector<ValidLocalMount> valid_mounts;
 
-    return instantiate_subtree(static_cast<std::size_t>(root_index), instantiate_subtree);
+        // Declared BEFORE ScopedBulkPropertyRestore so unwind always ends bulk restore before deleting nodes.
+        ScopedComponentCleanup cleanup_guard{component_nodes, valid_mounts};
+
+        // 2.1 Create nodes for this ordinary component (including host scene instances).
+        for (std::size_t idx : component_indices) {
+            const SceneState::NodeData* node_data = state_->GetNodeData(idx);
+            Node* node = nullptr;
+            if (node_data->instance.IsValid()) {
+                node = node_data->instance->InstantiateInternal(*visiting_);
+                if (node == nullptr) {
+                    LOG_ERROR("PackedScene instantiate failed: cannot instantiate node '{}' from scene instance at index {}.",
+                              node_data->name, idx);
+                    return nullptr;
+                }
+                node->BindInstantiatedSceneInstance(node_data->instance);
+            } else {
+                Type node_type = Type::get_by_name(node_data->type);
+                if (!node_type.is_valid()) {
+                    LOG_ERROR("PackedScene instantiate failed: unknown node type '{}' at index {}.",
+                              node_data->type, idx);
+                    return nullptr;
+                }
+
+                Variant new_obj = node_type.create();
+                bool success = false;
+                node = new_obj.convert<Node*>(&success);
+                if (!success || node == nullptr) {
+                    LOG_ERROR("PackedScene instantiate failed: cannot create node '{}' of type '{}' at index {}.",
+                              node_data->name, node_data->type, idx);
+                    return nullptr;
+                }
+            }
+
+            const std::string resolved_name = Node::NormalizeSerializedNodeName(node_data->name);
+            if (!resolved_name.empty()) {
+                if (!node->RestoreExactName(resolved_name)) {
+                    node->SetName(resolved_name);
+                }
+            }
+
+            if (!node_data->instance.IsValid()) {
+                std::string failed_property_name;
+                if (!ApplyNodeProperties(
+                        node,
+                        node_data->properties,
+                        &deferred_properties,
+                        &failed_property_name,
+                        false)) {
+                    LOG_ERROR("Failed to restore property '{}' on node '{}' of type '{}'.",
+                              failed_property_name,
+                              node_data->name,
+                              node_data->type);
+                    LOG_ERROR("PackedScene instantiate aborted at node index {} while restoring property '{}'.",
+                              idx,
+                              failed_property_name);
+                    Object::Delete(node);
+                    return nullptr;
+                }
+            }
+
+            if (!node_data->instance.IsValid() && !node_data->overrides.empty()) {
+                LOG_WARN("Ignoring {} property override(s) on non-instance node '{}'.",
+                         node_data->overrides.size(),
+                         node_data->name);
+            }
+
+            component_nodes.emplace(idx, node);
+        }
+
+        // 2.2 Connect ordinary parent-child edges within this component.
+        for (std::size_t idx : component_indices) {
+            if (idx == subtree_root_idx) {
+                continue;
+            }
+            const SceneState::NodeData* node_data = state_->GetNodeData(idx);
+            Node* parent_node = component_nodes.at(static_cast<std::size_t>(node_data->parent));
+            Node* child_node = component_nodes.at(idx);
+            parent_node->AddChild(child_node);
+        }
+
+        // 2.3 Collect overrides and 2.4 validate local mounts BEFORE instantiating local subtrees.
+        std::vector<Node*> bulk_restore_instances;
+        std::unordered_set<Node*> bulk_restore_instance_set;
+        std::vector<ApplicableOverrideEntry> non_deferred_override_entries;
+        CollectInstanceOverrides(
+                component_indices,
+                component_nodes,
+                non_deferred_override_entries,
+                deferred_properties,
+                bulk_restore_instances,
+                bulk_restore_instance_set);
+        ResolveLocalMounts(
+                component_indices,
+                component_nodes,
+                valid_mounts,
+                bulk_restore_instances,
+                bulk_restore_instance_set);
+
+        // 2.5 Instantiate only validated local child subtrees, deferring OnSceneInstantiated()
+        // until after they are attached to their real parent in 2.6.
+        std::vector<Node*> local_pending_instantiated;
+        for (auto& mount : valid_mounts) {
+            mount.local_root = InstantiateSubtree(mount.mount_idx, &local_pending_instantiated);
+            if (mount.local_root == nullptr) {
+                return nullptr;
+            }
+        }
+
+        // 2.6 Freeze host inherited nodes BEFORE mounting local subtrees so Before/After bulk
+        // property restore notifications are strictly paired 1:1 on ALL paths via RAII.
+        std::vector<Node*> bulk_restore_nodes;
+        std::unordered_set<Node*> bulk_restore_node_set;
+        auto collect_host_subtree = [&](Node* current, auto&& collect_ref) -> void {
+            if (current == nullptr || !bulk_restore_node_set.insert(current).second) {
+                return;
+            }
+            bulk_restore_nodes.push_back(current);
+            for (std::size_t c = 0; c < current->GetChildCount(); ++c) {
+                collect_ref(current->GetChild(static_cast<int>(c)), collect_ref);
+            }
+        };
+        for (Node* inst_node : bulk_restore_instances) {
+            collect_host_subtree(inst_node, collect_host_subtree);
+        }
+
+        ScopedBulkPropertyRestore bulk_restore{std::move(bulk_restore_nodes), false};
+        bulk_restore.Begin();
+
+        // Mount validated local child subtrees while host robots/joints are in assembly pose.
+        for (auto& mount : valid_mounts) {
+            if (!mount.attach_parent->AttachChild(mount.local_root, false, mount.exact_name)) {
+                LOG_ERROR("PackedScene instantiate failed: could not attach validated local child '{}' under '{}'.",
+                          mount.exact_name,
+                          mount.attach_parent->GetName());
+                return nullptr;
+            }
+            mount.attached = true;
+        }
+
+        if (!ApplyOverridesAndDeferredProperties(non_deferred_override_entries, deferred_properties)) {
+            return nullptr;
+        }
+
+        bulk_restore.End();
+
+        // Collect pending OnSceneInstantiated() notifications (fired at top-level after full mount).
+        if (out_pending_instantiated != nullptr) {
+            for (std::size_t idx : component_indices) {
+                const SceneState::NodeData* node_data = state_->GetNodeData(idx);
+                Node* node = component_nodes.at(idx);
+                if (node_data != nullptr && !node_data->instance.IsValid() && node != nullptr) {
+                    out_pending_instantiated->push_back(node);
+                }
+            }
+            for (Node* local_node : local_pending_instantiated) {
+                out_pending_instantiated->push_back(local_node);
+            }
+        }
+
+        cleanup_guard.Commit();
+        return component_nodes.at(subtree_root_idx);
+    }
+};
+
+Node* PackedScene::Instantiate() const {
+    std::unordered_set<const PackedScene*> visiting;
+    return InstantiateInternal(visiting);
+}
+
+Node* PackedScene::InstantiateInternal(std::unordered_set<const PackedScene*>& visiting) const {
+    if (!state_.IsValid() || state_->GetNodeCount() == 0) {
+        LOG_ERROR("PackedScene instantiate failed: empty or invalid SceneState.");
+        return nullptr;
+    }
+
+    if (!visiting.insert(this).second) {
+        LOG_ERROR("PackedScene instantiate failed: cyclic PackedScene dependency detected.");
+        return nullptr;
+    }
+    struct VisitingGuard {
+        std::unordered_set<const PackedScene*>* set = nullptr;
+        const PackedScene* key = nullptr;
+        ~VisitingGuard() {
+            if (set != nullptr) {
+                set->erase(key);
+            }
+        }
+    } visiting_guard{&visiting, this};
+
+    InstantiationContext ctx{state_.Get(), &visiting};
+    if (!ctx.ValidateAndPartitionTopology()) {
+        return nullptr;
+    }
+
+    std::vector<Node*> pending_instantiated;
+    Node* root = ctx.InstantiateSubtree(static_cast<std::size_t>(ctx.root_index), &pending_instantiated);
+    if (root == nullptr) {
+        return nullptr;
+    }
+
+    for (Node* node : pending_instantiated) {
+        if (node != nullptr) {
+            node->OnSceneInstantiated();
+        }
+    }
+    return root;
 }
 
 } 

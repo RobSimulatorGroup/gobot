@@ -1112,7 +1112,7 @@ bool Node::IsPhysicsProcessing() const {
     return false;
 }
 
-void Node::MarkDescendantsInheritedFromSceneInstance(Node* root) {
+void Node::IncrementDescendantInheritedDepth(Node* root) {
     if (root == nullptr) {
         return;
     }
@@ -1121,39 +1121,37 @@ void Node::MarkDescendantsInheritedFromSceneInstance(Node* root) {
         if (child == nullptr) {
             continue;
         }
-        child->scene_instance_inherited_ = true;
-        child->scene_instance_unresolved_attachments_.reset();
-        MarkDescendantsInheritedFromSceneInstance(child);
+        ++child->inherited_instance_depth_;
+        IncrementDescendantInheritedDepth(child);
     }
 }
 
-void Node::ClearOwnedInheritedFlags(Node* root) {
+void Node::DecrementOwnedInheritedDepth(Node* root, std::uint32_t base_depth) {
     if (root == nullptr) {
         return;
     }
     for (std::size_t i = 0; i < root->GetChildCount(); ++i) {
         Node* child = root->GetChild(static_cast<int>(i));
-        if (child == nullptr || !child->scene_instance_inherited_) {
+        if (child == nullptr || child->inherited_instance_depth_ <= base_depth) {
+            // Reached a local child root added after this instance was bound; stop so its
+            // own local/nested ownership remains untouched.
             continue;
         }
-        child->scene_instance_inherited_ = false;
-        if (child->scene_instance_.IsValid()) {
-            // Inherited nested instance becomes an independent instance root; keep its
-            // own inherited descendants marked so ownership stays consistent.
-            continue;
-        }
-        ClearOwnedInheritedFlags(child);
+        --child->inherited_instance_depth_;
+        DecrementOwnedInheritedDepth(child, base_depth);
     }
 }
 
 void Node::BindInstantiatedSceneInstance(const Ref<PackedScene>& scene) {
+    const bool had_instance = scene_instance_.IsValid();
     scene_instance_ = scene;
     scene_instance_overrides_.reset();
     scene_instance_unresolved_attachments_.reset();
+    if (had_instance) {
+        DecrementOwnedInheritedDepth(this, inherited_instance_depth_);
+    }
     if (scene_instance_.IsValid()) {
-        MarkDescendantsInheritedFromSceneInstance(this);
-    } else {
-        ClearOwnedInheritedFlags(this);
+        IncrementDescendantInheritedDepth(this);
     }
 }
 
@@ -1169,7 +1167,11 @@ void Node::ReplaceSceneInstancePreservingOverrides(const Ref<PackedScene>& scene
         BindInstantiatedSceneInstance({});
         return;
     }
+    const bool had_instance = scene_instance_.IsValid();
     scene_instance_ = scene;
+    if (!had_instance) {
+        IncrementDescendantInheritedDepth(this);
+    }
 }
 
 Ref<PackedScene> Node::GetSceneInstance() const {
@@ -1177,7 +1179,29 @@ Ref<PackedScene> Node::GetSceneInstance() const {
 }
 
 bool Node::IsInheritedFromSceneInstance() const {
-    return scene_instance_inherited_;
+    return inherited_instance_depth_ > 0;
+}
+
+std::string Node::NormalizeSerializedNodeName(const std::string& raw_name) {
+    if (raw_name.empty()) {
+        return {};
+    }
+    static const char* const kInvalidChars[] = {".", ":", "@", "/", "\\", " "};
+    bool valid_exact = true;
+    for (const char* invalid : kInvalidChars) {
+        if (invalid[0] != '@' && raw_name.find(invalid) != std::string::npos) {
+            valid_exact = false;
+            break;
+        }
+    }
+    if (valid_exact) {
+        return raw_name;
+    }
+    std::string sanitized = raw_name;
+    for (const char* invalid : kInvalidChars) {
+        sanitized = ReplaceAll(sanitized, invalid, "");
+    }
+    return sanitized;
 }
 
 const Node* Node::FindOutermostSceneInstance(const Node* node, const Node* scene_root) {
@@ -1216,14 +1240,14 @@ const Node* Node::FindOwningSceneInstance(const Node* node, const Node* scene_ro
     if (scene_root != nullptr && node != scene_root && !scene_root->IsAncestorOf(node)) {
         return nullptr;
     }
-    if (!node->scene_instance_inherited_) {
+    if (node->inherited_instance_depth_ == 0) {
         return node->scene_instance_.IsValid() ? node : nullptr;
     }
     if (node == scene_root) {
         return nullptr;
     }
     for (const Node* current = node->parent_; current != nullptr; current = current->parent_) {
-        if (!current->scene_instance_inherited_) {
+        if (current->inherited_instance_depth_ == 0) {
             return current->scene_instance_.IsValid() ? current : nullptr;
         }
         if (current == scene_root) {

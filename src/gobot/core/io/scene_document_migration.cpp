@@ -230,8 +230,18 @@ bool MigrateV4ToV5(Json& document,
     }
 
     // Legacy v3/v4 documents accepted by HasValidHierarchy could parent a node directly under an
-    // instance node without 'parent_subpath'. Normalize those legacy entries to "." so they remain
-    // loadable after v5 validation requires explicit 'parent_subpath'.
+    // instance node without 'parent_subpath' (and optionally without a 'name'). Normalize those
+    // legacy entries to "." and assign a deterministic collision-free name when unnamed so they
+    // remain loadable under v5 validation.
+    auto has_non_at_invalid_char = [](const std::string& raw) -> bool {
+        for (char ch : raw) {
+            if (ch == '.' || ch == ':' || ch == '/' || ch == '\\' || ch == ' ') {
+                return true;
+            }
+        }
+        return false;
+    };
+
     for (std::size_t i = 0; i < node_count; ++i) {
         Json& node = (*nodes_it)[i];
         if (!node.is_object()) {
@@ -253,6 +263,50 @@ bool MigrateV4ToV5(Json& document,
                       parent_idx,
                       source_path);
             node["parent_subpath"] = ".";
+
+            bool needs_legacy_name = false;
+            const auto name_it = node.find("name");
+            if (name_it == node.end()) {
+                needs_legacy_name = true;
+            } else if (name_it->is_string()) {
+                const std::string raw_name = name_it->get<std::string>();
+                if (raw_name.empty()) {
+                    needs_legacy_name = true;
+                } else if (has_non_at_invalid_char(raw_name)) {
+                    std::string stripped;
+                    for (char ch : raw_name) {
+                        if (ch != '.' && ch != ':' && ch != '/' && ch != '\\' && ch != ' ' && ch != '@') {
+                            stripped.push_back(ch);
+                        }
+                    }
+                    if (stripped.empty()) {
+                        needs_legacy_name = true;
+                    }
+                }
+            }
+            if (needs_legacy_name) {
+                auto strip_type_chars = [](const std::string& raw) -> std::string {
+                    std::string out;
+                    out.reserve(raw.size());
+                    for (char ch : raw) {
+                        if (ch != '.' && ch != ':' && ch != '/' && ch != '\\' && ch != ' ' && ch != '@') {
+                            out.push_back(ch);
+                        }
+                    }
+                    return out;
+                };
+                std::string type_part;
+                if (const auto type_it = node.find("type"); type_it != node.end() && type_it->is_string()) {
+                    type_part = strip_type_chars(type_it->get<std::string>());
+                } else if (const auto legacy_type_it = node.find("__TYPE__");
+                           legacy_type_it != node.end() && legacy_type_it->is_string()) {
+                    type_part = strip_type_chars(legacy_type_it->get<std::string>());
+                }
+                if (type_part.empty()) {
+                    type_part = "Node";
+                }
+                node["name"] = fmt::format("@{}@legacy_{}", type_part, i);
+            }
         }
     }
 

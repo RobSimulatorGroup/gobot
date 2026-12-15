@@ -297,6 +297,7 @@ public:
     void SetSceneInstance(const Ref<PackedScene>& scene);
     Ref<PackedScene> GetSceneInstance() const;
     [[nodiscard]] bool IsInheritedFromSceneInstance() const;
+    static std::string NormalizeSerializedNodeName(const std::string& raw_name);
 
     static Node* FindOutermostSceneInstance(Node* node, const Node* scene_root = nullptr);
     static const Node* FindOutermostSceneInstance(const Node* node, const Node* scene_root = nullptr);
@@ -426,15 +427,15 @@ private:
     bool detached_owned_by_caller_ = false;
     bool deleted_in_undo_ = false;
     mutable NodePath path_cache_;
-    bool scene_instance_inherited_ = false;
+    std::uint32_t inherited_instance_depth_ = 0;
     Ref<PackedScene> scene_instance_;
     std::unique_ptr<std::vector<PropertyOverride>> scene_instance_overrides_;
     std::unique_ptr<std::vector<UnresolvedInstanceAttachment>> scene_instance_unresolved_attachments_;
     Ref<PythonScript> script_;
 
     void BindInstantiatedSceneInstance(const Ref<PackedScene>& scene);
-    static void MarkDescendantsInheritedFromSceneInstance(Node* root);
-    static void ClearOwnedInheritedFlags(Node* root);
+    static void IncrementDescendantInheritedDepth(Node* root);
+    static void DecrementOwnedInheritedDepth(Node* root, std::uint32_t base_depth);
 
     static bool ApplyValidatedOverrideValue(
             Node* target_node,

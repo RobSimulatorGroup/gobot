@@ -164,6 +164,7 @@ public:
 
 private:
     struct InheritedPropertyCache;
+    struct InstantiationContext;
 
     Node* InstantiateInternal(std::unordered_set<const PackedScene*>& visiting) const;
 
