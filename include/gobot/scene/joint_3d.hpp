@@ -17,6 +17,8 @@
 
 namespace gobot {
 
+class Robot3D;
+
 class GOBOT_EXPORT Joint3D : public Node3D {
     GOBCLASS(Joint3D, Node3D)
 
@@ -223,6 +225,8 @@ protected:
     void RemoveChildNotify(Node* child) override;
 
 private:
+    friend class Robot3D;
+
     struct ChildAssemblyTransform {
         ObjectID child_id;
         Affine3 transform{Affine3::Identity()};
@@ -233,6 +237,8 @@ private:
     Affine3 GetJointMotionTransform(RealType joint_position) const;
 
     Affine3 GetCurrentMotionDelta() const;
+
+    bool HasMotionOffset() const;
 
     void ApplyJointMotion();
 
