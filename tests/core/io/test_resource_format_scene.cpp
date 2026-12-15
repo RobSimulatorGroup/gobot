@@ -713,7 +713,7 @@ TEST_F(TestResourceFormatScene, packed_scene_saves_child_scene_as_external_insta
     ASSERT_TRUE(input.is_open());
     gobot::Json saved_json;
     input >> saved_json;
-    ASSERT_EQ(saved_json["__VERSION__"], gobot::kSceneDocumentCurrentVersion);
+    ASSERT_EQ(saved_json["__VERSION__"], gobot::kSceneDocumentDefaultWriteVersion);
     ASSERT_EQ(saved_json["__EXT_RESOURCES__"].size(), 1);
     EXPECT_EQ(saved_json["__EXT_RESOURCES__"][0]["__PATH__"], "res://robot_asset.jscn");
     ASSERT_EQ(saved_json["__NODES__"].size(), 2);
@@ -2037,13 +2037,14 @@ TEST_F(TestResourceFormatScene, v3_scene_and_resource_documents_load_without_mod
     EXPECT_EQ(read_file_bytes(material_disk_path), raw_material);
     EXPECT_EQ(read_file_bytes(scene_disk_path), raw_scene);
 
-    // Saving writes the current format version (v4).
+    // Saving without instance-local attachments writes the default format version (v4).
     const std::string resaved_path = "res://p02_v3_scene_resaved.jscn";
     ASSERT_TRUE(ResourceSaver::Save(loaded_scene, resaved_path));
     const Json resaved_json = LoadJsonFile(project_settings.GlobalizePath(resaved_path));
     ASSERT_TRUE(resaved_json.contains("__VERSION__"));
-    EXPECT_EQ(resaved_json["__VERSION__"], kSceneDocumentCurrentVersion);
-    EXPECT_EQ(kSceneDocumentCurrentVersion, 4);
+    EXPECT_EQ(resaved_json["__VERSION__"], kSceneDocumentDefaultWriteVersion);
+    EXPECT_EQ(kSceneDocumentDefaultWriteVersion, 4);
+    EXPECT_EQ(kSceneDocumentCurrentVersion, 5);
 }
 
 TEST_F(TestResourceFormatScene, rejects_unsupported_legacy_future_and_malformed_document_versions) {
@@ -2061,7 +2062,7 @@ TEST_F(TestResourceFormatScene, rejects_unsupported_legacy_future_and_malformed_
             "0",                    // unsupported legacy
             "1",                    // unsupported legacy
             "2",                    // unsupported legacy
-            "5",                    // unsupported future
+            "6",                    // unsupported future
             "99",                   // unsupported future
             "18446744073709551615", // uint64 future overflow
             "\"3\"",                // string
@@ -2169,7 +2170,7 @@ TEST_F(TestResourceFormatScene, version_migration_runs_before_external_resource_
     {
         std::ofstream out(bad_scene_disk_path, std::ios::binary | std::ios::trunc);
         out << R"JSON({
-    "__VERSION__": 5,
+    "__VERSION__": 6,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [
@@ -2260,11 +2261,11 @@ TEST_F(TestResourceFormatScene, nested_scene_or_resource_version_failure_aborts_
     ASSERT_TRUE(cached_mat_before.IsValid());
     ASSERT_EQ(initial_world->GetState()->GetNodeCount(), 2u);
 
-    // Corrupt nested child scene to unsupported future version 5; Replace reload must fail cleanly
+    // Corrupt nested child scene to unsupported future version 6; Replace reload must fail cleanly
     // without polluting any cached parent/child/material resources.
     const std::string child_disk_path = project_settings.GlobalizePath(child_path);
     Json child_json = LoadJsonFile(child_disk_path);
-    child_json["__VERSION__"] = 5;
+    child_json["__VERSION__"] = 6;
     const std::string bad_child_text = child_json.dump(4);
     {
         std::ofstream out(child_disk_path, std::ios::binary | std::ios::trunc);
@@ -3552,7 +3553,7 @@ TEST_F(TestResourceFormatScene, p12f_dangling_string_colliding_with_real_resourc
                 MigrateSceneDocumentToCurrentVersion(nested_v3, "res://p12f_v3_nested_motion_assembly.jscn");
         ASSERT_TRUE(migration.ok) << migration.error;
         ASSERT_TRUE(migration.migrated);
-        EXPECT_EQ(nested_v3["__VERSION__"], 4);
+        EXPECT_EQ(nested_v3["__VERSION__"], kSceneDocumentCurrentVersion);
         ASSERT_TRUE(nested_v3["__NODES__"][1]["properties"].contains("motion_reference_position"));
         EXPECT_DOUBLE_EQ(nested_v3["__NODES__"][1]["properties"]["motion_reference_position"].get<double>(), 1.5);
         EXPECT_FALSE(nested_v3["__NODES__"][3]["properties"].contains("motion_reference_position"));
@@ -4647,4 +4648,485 @@ TEST_F(TestResourceFormatScene, p14_jscn_round_trips_bool_vector_and_cleared_def
     EXPECT_FALSE(world_probe->GetMaterialSlots()[0].IsValid());
     EXPECT_FALSE(world_probe->GetMaterialSlots()[1].IsValid());
     Object::Delete(world_inst);
+}
+
+TEST_F(TestResourceFormatScene, p21a2_conditional_v5_strict_parent_subpath_and_legacy_v4_migration) {
+    using namespace gobot;
+
+    // 1. Strict parent_subpath validation rejects ".." BEFORE simplification and rejects empty segments.
+    NodePath normalized;
+    EXPECT_TRUE(PackedScene::NormalizeLocalAttachmentParentSubpath(std::string("."), &normalized));
+    EXPECT_EQ(normalized, NodePath("."));
+    EXPECT_TRUE(PackedScene::NormalizeLocalAttachmentParentSubpath(std::string("Wrist"), &normalized));
+    EXPECT_EQ(normalized, NodePath("Wrist"));
+    EXPECT_TRUE(PackedScene::NormalizeLocalAttachmentParentSubpath(std::string("Pelvis/Arm/Wrist"), &normalized));
+    EXPECT_EQ(normalized, NodePath("Pelvis/Arm/Wrist"));
+
+    const std::vector<std::string> invalid_raw_paths = {
+            "",
+            "/",
+            "/Wrist",
+            "Wrist/",
+            "Wrist//Link",
+            "Arm/../Wrist",
+            "../Wrist",
+            "..",
+            "./Wrist",
+            "Wrist/.",
+            "Wrist:fov_y",
+            ":fov_y"
+    };
+    for (const auto& bad : invalid_raw_paths) {
+        SCOPED_TRACE("raw parent_subpath: " + bad);
+        EXPECT_FALSE(PackedScene::NormalizeLocalAttachmentParentSubpath(bad, &normalized));
+    }
+    EXPECT_FALSE(PackedScene::NormalizeLocalAttachmentParentSubpath(NodePath("Arm/../Wrist"), &normalized));
+    EXPECT_FALSE(PackedScene::NormalizeLocalAttachmentParentSubpath(NodePath("./Wrist"), &normalized));
+    EXPECT_FALSE(PackedScene::NormalizeLocalAttachmentParentSubpath(NodePath("/Wrist"), &normalized));
+    EXPECT_FALSE(PackedScene::NormalizeLocalAttachmentParentSubpath(NodePath("Wrist:fov_y"), &normalized));
+    EXPECT_TRUE(PackedScene::NormalizeLocalAttachmentParentSubpath(NodePath("."), &normalized));
+    EXPECT_TRUE(PackedScene::NormalizeLocalAttachmentParentSubpath(NodePath("Pelvis/Wrist"), &normalized));
+
+    // Build a simple Robot asset on disk.
+    const std::string robot_path = "res://p21a2_robot.jscn";
+    {
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        auto* wrist = Object::New<Node3D>();
+        wrist->SetName("Wrist");
+        robot->AddChild(wrist);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+    auto robot_asset = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(robot_asset.IsValid());
+
+    // 2. Scene with instance overrides ONLY (no local attachments) must stay __VERSION__: 4.
+    const std::string v4_world_path = "res://p21a2_v4_only_world.jscn";
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+        Node* inst = robot_asset->Instantiate();
+        ASSERT_NE(inst, nullptr);
+        inst->SetSceneInstance(robot_asset);
+        world->AddChild(inst);
+        ASSERT_TRUE(inst->SetPropertyOverride(NodePath("."), "position", Variant(Vector3(1.0, 2.0, 3.0))));
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(world));
+        EXPECT_FALSE(packed->GetState()->HasLocalInstanceAttachments());
+        ASSERT_TRUE(ResourceSaver::Save(packed, v4_world_path));
+        Object::Delete(world);
+    }
+    const Json v4_json = LoadJsonFile(project_settings.GlobalizePath(v4_world_path));
+    EXPECT_EQ(v4_json["__VERSION__"], 4);
+    ASSERT_EQ(v4_json["__NODES__"].size(), 2u);
+    EXPECT_FALSE(v4_json["__NODES__"][1].contains("parent_subpath"));
+
+    // 3. Scene with local attachments (under "." and under "Wrist") writes __VERSION__: 5.
+    const std::string v5_world_path = "res://p21a2_v5_local_world.jscn";
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+        Node* inst = robot_asset->Instantiate();
+        ASSERT_NE(inst, nullptr);
+        inst->SetSceneInstance(robot_asset);
+        world->AddChild(inst);
+
+        auto* root_tag = Object::New<Node3D>();
+        root_tag->SetName("RootMarker");
+        inst->AddChild(root_tag);
+
+        Node* wrist = inst->GetNodeOrNull(NodePath("Wrist"));
+        ASSERT_NE(wrist, nullptr);
+        auto* cam = Object::New<Camera3D>();
+        cam->SetName("RGBCamera");
+        cam->SetFovy(static_cast<RealType>(63.0));
+        wrist->AddChild(cam);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(world));
+        EXPECT_TRUE(packed->GetState()->HasLocalInstanceAttachments());
+        ASSERT_TRUE(ResourceSaver::Save(packed, v5_world_path));
+        Object::Delete(world);
+    }
+    const Json v5_json = LoadJsonFile(project_settings.GlobalizePath(v5_world_path));
+    EXPECT_EQ(v5_json["__VERSION__"], 5);
+    ASSERT_EQ(v5_json["__NODES__"].size(), 4u);
+    EXPECT_EQ(v5_json["__NODES__"][2]["name"], "RGBCamera");
+    EXPECT_EQ(v5_json["__NODES__"][2]["parent"], 1);
+    EXPECT_EQ(v5_json["__NODES__"][2]["parent_subpath"], "Wrist");
+    EXPECT_EQ(v5_json["__NODES__"][3]["name"], "RootMarker");
+    EXPECT_EQ(v5_json["__NODES__"][3]["parent"], 1);
+    EXPECT_EQ(v5_json["__NODES__"][3]["parent_subpath"], ".");
+
+    // 4. Reject malformed v4/v5 documents.
+    auto write_and_expect_reject = [&](const std::string& name, const Json& doc) {
+        const std::string path = "res://" + name + ".jscn";
+        const std::string disk_path = project_settings.GlobalizePath(path);
+        std::ofstream out(disk_path, std::ios::binary | std::ios::trunc);
+        out << doc.dump(4);
+        out.close();
+        SCOPED_TRACE(name);
+        EXPECT_FALSE(ResourceLoader::Load(
+                path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore).IsValid());
+    };
+
+    // 4a. v4 containing explicit parent_subpath must fail migration.
+    {
+        Json bad = v5_json;
+        bad["__VERSION__"] = 4;
+        write_and_expect_reject("p21a2_bad_v4_with_subpath", bad);
+    }
+    // 4b. v5 with parent_subpath on root node.
+    {
+        Json bad = v5_json;
+        bad["__NODES__"][0]["parent_subpath"] = ".";
+        write_and_expect_reject("p21a2_bad_v5_root_subpath", bad);
+    }
+    // 4c. v5 with parent_subpath under non-instance parent.
+    {
+        Json bad = v5_json;
+        bad["__NODES__"].push_back({
+                {"type", "Node3D"},
+                {"name", "BadLocal"},
+                {"parent", 0},
+                {"parent_subpath", "."},
+                {"properties", Json::object()}
+        });
+        write_and_expect_reject("p21a2_bad_v5_non_instance_parent", bad);
+    }
+    // 4d. v5 child parented under instance missing parent_subpath.
+    {
+        Json bad = v5_json;
+        bad["__NODES__"][3].erase("parent_subpath");
+        write_and_expect_reject("p21a2_bad_v5_missing_subpath", bad);
+    }
+    // 4e. v5 invalid parent_subpath ("Arm/../Wrist" and non-string).
+    {
+        Json bad = v5_json;
+        bad["__NODES__"][3]["parent_subpath"] = "Arm/../Wrist";
+        write_and_expect_reject("p21a2_bad_v5_dotdot_subpath", bad);
+    }
+    {
+        Json bad = v5_json;
+        bad["__NODES__"][3]["parent_subpath"] = 123;
+        write_and_expect_reject("p21a2_bad_v5_non_string_subpath", bad);
+    }
+
+    // 5. Legacy v3/v4 direct child under instance (accepted by HasValidHierarchy) migrates to ".".
+    for (int legacy_ver : {3, 4}) {
+        Json legacy = {
+                {"__VERSION__", legacy_ver},
+                {"__META_TYPE__", "SCENE"},
+                {"__TYPE__", "PackedScene"},
+                {"__EXT_RESOURCES__", Json::array({{
+                        {"__ID__", "1_robot"},
+                        {"__PATH__", robot_path},
+                        {"__TYPE__", "PackedScene"}
+                }})},
+                {"__SUB_RESOURCES__", Json::array()},
+                {"__NODES__", Json::array({
+                        {{"type", "Node3D"}, {"name", "World"}, {"parent", -1}, {"properties", Json::object()}},
+                        {{"type", "Node3D"}, {"name", "Robot"}, {"parent", 0}, {"instance", "ExtResource(1_robot)"}},
+                        {{"type", "Node3D"}, {"name", "LegacyDirectChild"}, {"parent", 1}, {"properties", Json::object()}}
+                })}
+        };
+        const std::string legacy_path = "res://p21a2_legacy_v" + std::to_string(legacy_ver) + ".jscn";
+        {
+            std::ofstream out(project_settings.GlobalizePath(legacy_path), std::ios::binary | std::ios::trunc);
+            out << legacy.dump(4);
+        }
+        auto loaded = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(legacy_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(loaded.IsValid()) << "legacy version " << legacy_ver;
+        ASSERT_EQ(loaded->GetState()->GetNodeCount(), 3u);
+        EXPECT_EQ(loaded->GetState()->GetNodeData(2)->parent, 1);
+        EXPECT_EQ(loaded->GetState()->GetNodeData(2)->parent_subpath, NodePath("."));
+    }
+}
+
+TEST_F(TestResourceFormatScene, p21a2_pack_local_children_nested_instance_and_unresolved_attachment_slice) {
+    using namespace gobot;
+
+    const std::string robot_path = "res://p21a2_slice_robot.jscn";
+    const std::string gripper_path = "res://p21a2_slice_gripper.jscn";
+    const std::string ext_mat_path = "res://p21a2_slice_ext_mat.jres";
+    const std::string world_path = "res://p21a2_slice_world.jscn";
+
+    auto ext_mat = MakeRef<PBRMaterial3D>();
+    ext_mat->SetRoughness(0.15f);
+    ext_mat->SetPath(ext_mat_path, true);
+    ASSERT_TRUE(ResourceSaver::Save(ext_mat, ext_mat_path));
+
+    {
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        auto* wrist = Object::New<Node3D>();
+        wrist->SetName("Wrist");
+        robot->AddChild(wrist);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+    {
+        auto* gripper = Object::New<Node3D>();
+        gripper->SetName("Gripper");
+        auto* finger = Object::New<Node3D>();
+        finger->SetName("Finger");
+        gripper->AddChild(finger);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(gripper));
+        ASSERT_TRUE(ResourceSaver::Save(packed, gripper_path));
+        Object::Delete(gripper);
+    }
+
+    auto robot_asset = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    auto gripper_asset = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(gripper_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(robot_asset.IsValid());
+    ASSERT_TRUE(gripper_asset.IsValid());
+
+    // Build an unresolved local subtree (Mount -> LocalGripper[inst + unresolved raw_json override] + LocalMesh[ext_mat])
+    // and slice it through PackedScene::SliceSubtreeState.
+    Ref<PackedScene> sliced_unresolved;
+    {
+        auto* scratch_world = Object::New<Node3D>();
+        scratch_world->SetName("Scratch");
+        auto* mount = Object::New<Node3D>();
+        mount->SetName("Mount");
+        auto* local_mesh = Object::New<MeshInstance3D>();
+        local_mesh->SetName("Housing");
+        local_mesh->SetMaterial(ext_mat);
+        mount->AddChild(local_mesh);
+
+        Node* local_gripper = gripper_asset->Instantiate();
+        ASSERT_NE(local_gripper, nullptr);
+        local_gripper->SetSceneInstance(gripper_asset);
+        ASSERT_TRUE(local_gripper->SetPropertyOverride(
+                NodePath("Finger"), "position", Variant(Vector3(0.0, 0.2, 0.0))));
+        Node* finger = local_gripper->GetNodeOrNull(NodePath("Finger"));
+        ASSERT_NE(finger, nullptr);
+        auto* tip = Object::New<Node3D>();
+        tip->SetName("TipSensor");
+        finger->AddChild(tip);
+        mount->AddChild(local_gripper);
+        scratch_world->AddChild(mount);
+
+        auto scratch_packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(scratch_packed->Pack(scratch_world, PackedScene::PackMode::Authoring));
+        Object::Delete(scratch_world);
+
+        // Index 0 = Scratch, index 1 = Mount (subtree of 4 nodes: Mount, Housing, Gripper, TipSensor).
+        ASSERT_EQ(scratch_packed->GetState()->GetNodeCount(), 5u);
+        sliced_unresolved = PackedScene::SliceSubtreeState(*scratch_packed->GetState().Get(), 1);
+        ASSERT_TRUE(sliced_unresolved.IsValid());
+        ASSERT_EQ(sliced_unresolved->GetState()->GetNodeCount(), 4u);
+        EXPECT_EQ(sliced_unresolved->GetState()->GetNodeData(0)->name, "Mount");
+        EXPECT_EQ(sliced_unresolved->GetState()->GetNodeData(0)->parent, -1);
+        EXPECT_TRUE(sliced_unresolved->GetState()->GetNodeData(0)->parent_subpath.IsEmpty());
+        EXPECT_EQ(sliced_unresolved->GetState()->GetNodeData(1)->name, "Housing");
+        EXPECT_EQ(sliced_unresolved->GetState()->GetNodeData(1)->parent, 0);
+        EXPECT_EQ(sliced_unresolved->GetState()->GetNodeData(2)->name, "Gripper");
+        EXPECT_EQ(sliced_unresolved->GetState()->GetNodeData(2)->parent, 0);
+        EXPECT_TRUE(sliced_unresolved->GetState()->GetNodeData(2)->instance.IsValid());
+        EXPECT_EQ(sliced_unresolved->GetState()->GetNodeData(3)->name, "TipSensor");
+        EXPECT_EQ(sliced_unresolved->GetState()->GetNodeData(3)->parent, 2);
+        EXPECT_EQ(sliced_unresolved->GetState()->GetNodeData(3)->parent_subpath, NodePath("Finger"));
+    }
+
+    // Attach both an active local camera AND the unresolved attachment to Robot.
+    auto* world = Object::New<Node3D>();
+    world->SetName("World");
+    Node* robot_inst = robot_asset->Instantiate();
+    ASSERT_NE(robot_inst, nullptr);
+    robot_inst->SetSceneInstance(robot_asset);
+    world->AddChild(robot_inst);
+
+    Node* wrist = robot_inst->GetNodeOrNull(NodePath("Wrist"));
+    ASSERT_NE(wrist, nullptr);
+    auto* active_cam = Object::New<Camera3D>();
+    active_cam->SetName("ActiveCam");
+    wrist->AddChild(active_cam);
+
+    UnresolvedInstanceAttachment unresolved;
+    unresolved.parent_subpath = NodePath("OldWrist");
+    unresolved.node_name = "Mount";
+    unresolved.node_type = "Node3D";
+    unresolved.reason = UnresolvedAttachmentReason::MissingParent;
+    unresolved.subtree = sliced_unresolved;
+    const std::uint64_t assigned_id = robot_inst->AddUnresolvedInstanceAttachment(std::move(unresolved));
+    EXPECT_NE(assigned_id, 0u);
+    ASSERT_EQ(robot_inst->GetUnresolvedInstanceAttachments().size(), 1u);
+
+    // PackMode::ExpandInstances must exclude unresolved attachments and flatten active local children.
+    {
+        auto expanded = MakeRef<PackedScene>();
+        ASSERT_TRUE(expanded->Pack(world, PackedScene::PackMode::ExpandInstances));
+        EXPECT_FALSE(expanded->GetState()->HasLocalInstanceAttachments());
+        bool found_active_cam = false;
+        bool found_unresolved_mount = false;
+        for (std::size_t i = 0; i < expanded->GetState()->GetNodeCount(); ++i) {
+            const auto* nd = expanded->GetState()->GetNodeData(i);
+            if (nd->name == "ActiveCam") found_active_cam = true;
+            if (nd->name == "Mount") found_unresolved_mount = true;
+        }
+        EXPECT_TRUE(found_active_cam);
+        EXPECT_FALSE(found_unresolved_mount);
+    }
+
+    // PackMode::Authoring + Save writes both active local child and unresolved attachment verbatim,
+    // including external resources referenced inside the unresolved subtree (Gripper + ext_mat).
+    auto authoring = MakeRef<PackedScene>();
+    ASSERT_TRUE(authoring->Pack(world, PackedScene::PackMode::Authoring));
+    ASSERT_TRUE(ResourceSaver::Save(authoring, world_path));
+    Object::Delete(world);
+
+    const Json saved = LoadJsonFile(project_settings.GlobalizePath(world_path));
+    EXPECT_EQ(saved["__VERSION__"], 5);
+    bool has_gripper_ext = false;
+    bool has_mat_ext = false;
+    for (const auto& ext : saved["__EXT_RESOURCES__"]) {
+        if (ext["__PATH__"] == gripper_path) has_gripper_ext = true;
+        if (ext["__PATH__"] == ext_mat_path) has_mat_ext = true;
+    }
+    EXPECT_TRUE(has_gripper_ext);
+    EXPECT_TRUE(has_mat_ext);
+
+    auto loaded_world = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(loaded_world.IsValid());
+    // World, Robot, ActiveCam, Mount, Housing, Gripper, TipSensor = 7 nodes
+    ASSERT_EQ(loaded_world->GetState()->GetNodeCount(), 7u);
+    EXPECT_EQ(loaded_world->GetState()->GetNodeData(3)->name, "Mount");
+    EXPECT_EQ(loaded_world->GetState()->GetNodeData(3)->parent, 1);
+    EXPECT_EQ(loaded_world->GetState()->GetNodeData(3)->parent_subpath, NodePath("OldWrist"));
+    EXPECT_EQ(loaded_world->GetState()->GetNodeData(6)->name, "TipSensor");
+    EXPECT_EQ(loaded_world->GetState()->GetNodeData(6)->parent, 5);
+    EXPECT_EQ(loaded_world->GetState()->GetNodeData(6)->parent_subpath, NodePath("Finger"));
+
+    loaded_world.Reset();
+    authoring.Reset();
+    sliced_unresolved.Reset();
+    robot_asset.Reset();
+    gripper_asset.Reset();
+    ext_mat.Reset();
+}
+
+TEST_F(TestResourceFormatScene, p21a2_inherited_property_cache_local_attachments_and_conflict_reservation) {
+    using namespace gobot;
+
+    const std::string robot_path = "res://p21a2_cache_robot.jscn";
+    const std::string gripper_path = "res://p21a2_cache_gripper.jscn";
+    const std::string world_path = "res://p21a2_cache_world.jscn";
+
+    {
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        auto* wrist = Object::New<Node3D>();
+        wrist->SetName("Wrist");
+        auto* inherited_cam = Object::New<Camera3D>();
+        inherited_cam->SetName("BuiltinCam");
+        inherited_cam->SetFovy(static_cast<RealType>(40.0));
+        wrist->AddChild(inherited_cam);
+        robot->AddChild(wrist);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+    {
+        auto* gripper = Object::New<Node3D>();
+        gripper->SetName("Gripper");
+        auto* finger = Object::New<Camera3D>();
+        finger->SetName("FingerCam");
+        finger->SetFovy(static_cast<RealType>(70.0));
+        gripper->AddChild(finger);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(gripper));
+        ASSERT_TRUE(ResourceSaver::Save(packed, gripper_path));
+        Object::Delete(gripper);
+    }
+
+    auto robot_asset = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    auto gripper_asset = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(gripper_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(robot_asset.IsValid());
+    ASSERT_TRUE(gripper_asset.IsValid());
+
+    // Build a v5 SceneState containing:
+    // - valid local camera Wrist/RGBCamera (fov_y = 55)
+    // - valid local nested instance Wrist/Gripper with FingerCam override (fov_y = 82) + local child TipCam (fov_y = 33)
+    // - MissingParent local camera MissingLink/GhostCam
+    // - NameConflict with inherited Wrist/BuiltinCam (fov_y = 99 -> must NOT overwrite inherited 40!)
+    // - Two duplicate local attachments both targeting Wrist/DupCam (51 then 89 -> first wins via reservation!)
+    Json world_doc = {
+            {"__VERSION__", 5},
+            {"__META_TYPE__", "SCENE"},
+            {"__TYPE__", "PackedScene"},
+            {"__EXT_RESOURCES__", Json::array({
+                    {{"__ID__", "1_robot"}, {"__PATH__", robot_path}, {"__TYPE__", "PackedScene"}},
+                    {{"__ID__", "2_gripper"}, {"__PATH__", gripper_path}, {"__TYPE__", "PackedScene"}}
+            })},
+            {"__SUB_RESOURCES__", Json::array()},
+            {"__NODES__", Json::array({
+                    {{"type", "Node3D"}, {"name", "World"}, {"parent", -1}, {"properties", Json::object()}},
+                    {{"type", "Node3D"}, {"name", "Robot"}, {"parent", 0}, {"instance", "ExtResource(1_robot)"}},
+                    {{"type", "Camera3D"}, {"name", "RGBCamera"}, {"parent", 1}, {"parent_subpath", "Wrist"},
+                     {"properties", {{"fov_y", 55.0}}}},
+                    {{"type", "Node3D"}, {"name", "Gripper"}, {"parent", 1}, {"parent_subpath", "Wrist"},
+                     {"instance", "ExtResource(2_gripper)"},
+                     {"overrides", {{"FingerCam", {{"fov_y", 82.0}}}}}},
+                    {{"type", "Camera3D"}, {"name", "TipCam"}, {"parent", 3}, {"parent_subpath", "FingerCam"},
+                     {"properties", {{"fov_y", 33.0}}}},
+                    {{"type", "Camera3D"}, {"name", "GhostCam"}, {"parent", 1}, {"parent_subpath", "MissingLink"},
+                     {"properties", {{"fov_y", 44.0}}}},
+                    {{"type", "Camera3D"}, {"name", "BuiltinCam"}, {"parent", 1}, {"parent_subpath", "Wrist"},
+                     {"properties", {{"fov_y", 99.0}}}},
+                    {{"type", "Camera3D"}, {"name", "DupCam"}, {"parent", 1}, {"parent_subpath", "Wrist"},
+                     {"properties", {{"fov_y", 51.0}}}},
+                    {{"type", "Camera3D"}, {"name", "DupCam"}, {"parent", 1}, {"parent_subpath", "Wrist"},
+                     {"properties", {{"fov_y", 89.0}}}}
+            })}
+    };
+    {
+        std::ofstream out(project_settings.GlobalizePath(world_path), std::ios::binary | std::ios::trunc);
+        out << world_doc.dump(4);
+    }
+
+    auto world_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(world_scene.IsValid());
+
+    Variant val;
+    // Valid local camera
+    EXPECT_TRUE(world_scene->HasNodePath(NodePath("Robot/Wrist/RGBCamera")));
+    ASSERT_TRUE(world_scene->TryGetInheritedProperty(NodePath("Robot/Wrist/RGBCamera"), "fov_y", &val));
+    EXPECT_NEAR(val.convert<RealType>(), static_cast<RealType>(55.0), CMP_EPSILON);
+
+    // Valid local nested instance + override + nested local child
+    EXPECT_TRUE(world_scene->HasNodePath(NodePath("Robot/Wrist/Gripper/FingerCam")));
+    ASSERT_TRUE(world_scene->TryGetInheritedProperty(NodePath("Robot/Wrist/Gripper/FingerCam"), "fov_y", &val));
+    EXPECT_NEAR(val.convert<RealType>(), static_cast<RealType>(82.0), CMP_EPSILON);
+    EXPECT_TRUE(world_scene->HasNodePath(NodePath("Robot/Wrist/Gripper/FingerCam/TipCam")));
+    ASSERT_TRUE(world_scene->TryGetInheritedProperty(NodePath("Robot/Wrist/Gripper/FingerCam/TipCam"), "fov_y", &val));
+    EXPECT_NEAR(val.convert<RealType>(), static_cast<RealType>(33.0), CMP_EPSILON);
+
+    // MissingParent excluded from cache
+    EXPECT_FALSE(world_scene->HasNodePath(NodePath("Robot/MissingLink/GhostCam")));
+
+    // NameConflict with inherited sibling must NOT overwrite inherited BuiltinCam (40)
+    ASSERT_TRUE(world_scene->TryGetInheritedProperty(NodePath("Robot/Wrist/BuiltinCam"), "fov_y", &val));
+    EXPECT_NEAR(val.convert<RealType>(), static_cast<RealType>(40.0), CMP_EPSILON);
+
+    // Duplicate local attachments: first entry (51) reserves slot and wins over second (89)
+    EXPECT_TRUE(world_scene->HasNodePath(NodePath("Robot/Wrist/DupCam")));
+    ASSERT_TRUE(world_scene->TryGetInheritedProperty(NodePath("Robot/Wrist/DupCam"), "fov_y", &val));
+    EXPECT_NEAR(val.convert<RealType>(), static_cast<RealType>(51.0), CMP_EPSILON);
 }

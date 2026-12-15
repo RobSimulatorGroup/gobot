@@ -422,8 +422,10 @@ void PackedScene::InheritedPropertyCache::Build(
     };
 
     std::vector<bool> visited(node_count, false);
+    std::unordered_set<std::string> reserved_paths;
     std::queue<std::pair<std::size_t, std::string>> pending;
     pending.emplace(root_index, ".");
+    reserved_paths.insert(".");
     visited[root_index] = true;
 
     while (!pending.empty()) {
@@ -435,6 +437,7 @@ void PackedScene::InheritedPropertyCache::Build(
             continue;
         }
 
+        std::unordered_set<std::string> owned_instance_paths;
         if (node_data->instance.IsValid()) {
             const Ref<PackedScene> child_scene = node_data->instance;
             record_dependency(child_scene);
@@ -543,6 +546,8 @@ void PackedScene::InheritedPropertyCache::Build(
                 merged_entry.effective_properties = sub_entry.effective_properties;
                 merged_entry.effective_coupled_resolved = sub_entry.effective_coupled_resolved;
                 const std::string combined = CombineRelativePaths(node_path, sub_path);
+                owned_instance_paths.insert(combined);
+                reserved_paths.insert(combined);
                 cache.nodes_by_path[combined] = std::move(merged_entry);
             }
 
@@ -746,6 +751,7 @@ void PackedScene::InheritedPropertyCache::Build(
             for (const auto& property : node_data->properties) {
                 entry.authored_properties[property.name] = property.value;
             }
+            reserved_paths.insert(node_path);
             cache.nodes_by_path[node_path] = std::move(entry);
         }
 
@@ -758,7 +764,34 @@ void PackedScene::InheritedPropertyCache::Build(
             if (child_data == nullptr) {
                 continue;
             }
-            pending.emplace(child_idx, CombineRelativePaths(node_path, child_data->name));
+            if (node_data->instance.IsValid()) {
+                NodePath normalized_subpath;
+                if (child_data->parent_subpath.IsEmpty() ||
+                    !PackedScene::NormalizeLocalAttachmentParentSubpath(
+                            child_data->parent_subpath, &normalized_subpath)) {
+                    continue;
+                }
+                const std::string attach_parent_path = CombineRelativePaths(
+                        node_path, static_cast<std::string>(normalized_subpath));
+                if (!owned_instance_paths.contains(attach_parent_path)) {
+                    // MissingParent: unresolved local attachment is excluded from inherited cache.
+                    continue;
+                }
+                if (child_data->name.empty()) {
+                    continue;
+                }
+                const std::string child_path = CombineRelativePaths(attach_parent_path, child_data->name);
+                if (cache.nodes_by_path.contains(child_path) || reserved_paths.contains(child_path)) {
+                    // NameConflict with inherited sibling or an earlier local attachment at the same slot.
+                    continue;
+                }
+                reserved_paths.insert(child_path);
+                pending.emplace(child_idx, child_path);
+            } else {
+                const std::string child_path = CombineRelativePaths(node_path, child_data->name);
+                reserved_paths.insert(child_path);
+                pending.emplace(child_idx, child_path);
+            }
         }
     }
 
@@ -783,6 +816,15 @@ Ref<PackedScene> SceneState::GetNodeInstance(std::size_t idx) const {
     }
 
     return nodes_[idx].instance;
+}
+
+bool SceneState::HasLocalInstanceAttachments() const {
+    for (const auto& node : nodes_) {
+        if (!node.parent_subpath.IsEmpty()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 int SceneState::AddNode(const NodeData& node) {
@@ -917,6 +959,147 @@ bool PackedScene::NormalizeOverrideTarget(const NodePath& target, NodePath* out_
         *out_normalized = std::move(simplified);
     }
     return true;
+}
+
+bool PackedScene::NormalizeLocalAttachmentParentSubpath(
+        const std::string& raw_subpath,
+        NodePath* out_normalized) {
+    if (raw_subpath.empty()) {
+        return false;
+    }
+    if (raw_subpath.front() == '/' || raw_subpath.back() == '/' ||
+        raw_subpath.find(':') != std::string::npos) {
+        return false;
+    }
+    if (raw_subpath == ".") {
+        if (out_normalized != nullptr) {
+            *out_normalized = NodePath(".");
+        }
+        return true;
+    }
+
+    std::vector<std::string> segments;
+    std::size_t start = 0;
+    while (start <= raw_subpath.size()) {
+        const std::size_t slash = raw_subpath.find('/', start);
+        const std::size_t end = (slash == std::string::npos) ? raw_subpath.size() : slash;
+        const std::string segment = raw_subpath.substr(start, end - start);
+        if (segment.empty() || segment == "." || segment == "..") {
+            return false;
+        }
+        segments.push_back(segment);
+        if (slash == std::string::npos) {
+            break;
+        }
+        start = slash + 1;
+    }
+
+    if (segments.empty()) {
+        return false;
+    }
+    if (out_normalized != nullptr) {
+        *out_normalized = NodePath(segments, false);
+    }
+    return true;
+}
+
+bool PackedScene::NormalizeLocalAttachmentParentSubpath(
+        const NodePath& subpath,
+        NodePath* out_normalized) {
+    if (subpath.IsEmpty() || subpath.IsAbsolute() || subpath.GetSubNameCount() > 0) {
+        return false;
+    }
+
+    // Inspect raw segments BEFORE any simplification so paths like "arm/../wrist" are rejected.
+    const std::vector<std::string> names = subpath.GetNames();
+    if (names.empty()) {
+        return false;
+    }
+    if (names.size() == 1 && names[0] == ".") {
+        if (out_normalized != nullptr) {
+            *out_normalized = NodePath(".");
+        }
+        return true;
+    }
+    for (const std::string& segment : names) {
+        if (segment.empty() || segment == "." || segment == "..") {
+            return false;
+        }
+    }
+    if (out_normalized != nullptr) {
+        *out_normalized = NodePath(names, false);
+    }
+    return true;
+}
+
+Ref<PackedScene> PackedScene::SliceSubtreeState(
+        const SceneState& source_state,
+        std::size_t root_index) {
+    const std::size_t node_count = source_state.GetNodeCount();
+    if (root_index >= node_count || source_state.GetNodeData(root_index) == nullptr) {
+        return {};
+    }
+
+    std::vector<std::vector<std::size_t>> children(node_count);
+    for (std::size_t i = 0; i < node_count; ++i) {
+        const SceneState::NodeData* data = source_state.GetNodeData(i);
+        if (data == nullptr) {
+            return {};
+        }
+        if (data->parent >= 0 && static_cast<std::size_t>(data->parent) < node_count) {
+            children[static_cast<std::size_t>(data->parent)].push_back(i);
+        }
+    }
+
+    std::vector<bool> in_subtree(node_count, false);
+    std::queue<std::size_t> pending;
+    in_subtree[root_index] = true;
+    pending.push(root_index);
+    while (!pending.empty()) {
+        const std::size_t current = pending.front();
+        pending.pop();
+        for (std::size_t child_idx : children[current]) {
+            if (!in_subtree[child_idx]) {
+                in_subtree[child_idx] = true;
+                pending.push(child_idx);
+            }
+        }
+    }
+
+    // Preserve original node ordering while mapping root_index to index 0.
+    std::vector<std::size_t> selected_indices;
+    selected_indices.push_back(root_index);
+    for (std::size_t i = 0; i < node_count; ++i) {
+        if (i != root_index && in_subtree[i]) {
+            selected_indices.push_back(i);
+        }
+    }
+
+    std::vector<int> index_remap(node_count, -1);
+    for (std::size_t new_idx = 0; new_idx < selected_indices.size(); ++new_idx) {
+        index_remap[selected_indices[new_idx]] = static_cast<int>(new_idx);
+    }
+
+    auto sliced_state = Ref<SceneState>(Object::New<SceneState>());
+    for (std::size_t old_idx : selected_indices) {
+        SceneState::NodeData copied = *source_state.GetNodeData(old_idx);
+        if (old_idx == root_index) {
+            copied.parent = -1;
+            copied.parent_subpath = NodePath();
+        } else {
+            copied.parent = (copied.parent >= 0 && static_cast<std::size_t>(copied.parent) < node_count)
+                                    ? index_remap[static_cast<std::size_t>(copied.parent)]
+                                    : -1;
+            if (copied.parent < 0) {
+                return {};
+            }
+        }
+        sliced_state->AddNode(copied);
+    }
+
+    auto sliced_scene = MakeRef<PackedScene>();
+    sliced_scene->SetState(sliced_state);
+    return sliced_scene;
 }
 
 namespace {
@@ -1934,11 +2117,16 @@ bool PackedScene::Pack(Node* root, PackMode mode) {
 
     const bool expand_instances = (mode == PackMode::ExpandInstances);
 
-    auto pack_node = [this, expand_instances](Node* node, int parent, auto&& pack_node_ref) -> int {
+    auto pack_node = [this, expand_instances](
+                             Node* node,
+                             int parent,
+                             const NodePath& parent_subpath,
+                             auto&& pack_node_ref) -> int {
         SceneState::NodeData node_data;
         node_data.type = node->GetClassStringName();
         node_data.name = node->GetName();
         node_data.parent = parent;
+        node_data.parent_subpath = parent_subpath;
         if (!expand_instances) {
             node_data.instance = node->GetSceneInstance();
             if (node_data.instance.IsValid()) {
@@ -1948,7 +2136,85 @@ bool PackedScene::Pack(Node* root, PackMode mode) {
 
         const bool is_authored_instance = !expand_instances && node_data.instance.IsValid();
         if (is_authored_instance) {
-            return state_->AddNode(node_data);
+            const int instance_index = state_->AddNode(node_data);
+
+            auto pack_local_children = [&](Node* current, auto&& self_ref) -> void {
+                for (std::size_t i = 0; i < current->GetChildCount(); ++i) {
+                    Node* child = current->GetChild(static_cast<int>(i));
+                    if (child == nullptr) {
+                        continue;
+                    }
+                    if (child->IsInheritedFromSceneInstance()) {
+                        self_ref(child, self_ref);
+                        continue;
+                    }
+                    const NodePath raw_subpath =
+                            (current == node) ? NodePath(".") : node->GetPathTo(current);
+                    NodePath normalized_subpath;
+                    if (!NormalizeLocalAttachmentParentSubpath(raw_subpath, &normalized_subpath)) {
+                        LOG_WARN("Skipping local child '{}' under scene instance '{}': invalid mount path '{}'.",
+                                 child->GetName(),
+                                 node->GetName(),
+                                 raw_subpath);
+                        continue;
+                    }
+                    pack_node_ref(child, instance_index, normalized_subpath, pack_node_ref);
+                }
+            };
+            pack_local_children(node, pack_local_children);
+
+            for (const auto& attachment : node->GetUnresolvedInstanceAttachments()) {
+                if (!attachment.subtree.IsValid() || !attachment.subtree->GetState().IsValid()) {
+                    continue;
+                }
+                NodePath normalized_subpath;
+                if (!NormalizeLocalAttachmentParentSubpath(attachment.parent_subpath, &normalized_subpath)) {
+                    LOG_WARN("Skipping unresolved attachment '{}' under scene instance '{}': invalid parent_subpath '{}'.",
+                             attachment.node_name,
+                             node->GetName(),
+                             attachment.parent_subpath);
+                    continue;
+                }
+                const Ref<SceneState> sub_state = attachment.subtree->GetState();
+                const std::size_t sub_count = sub_state->GetNodeCount();
+                if (sub_count == 0) {
+                    continue;
+                }
+                std::size_t sub_root_count = 0;
+                bool sub_valid = true;
+                for (std::size_t k = 0; k < sub_count; ++k) {
+                    const SceneState::NodeData* sub_node = sub_state->GetNodeData(k);
+                    if (sub_node == nullptr) {
+                        sub_valid = false;
+                        break;
+                    }
+                    if (sub_node->parent < 0) {
+                        ++sub_root_count;
+                    } else if (static_cast<std::size_t>(sub_node->parent) >= sub_count) {
+                        sub_valid = false;
+                        break;
+                    }
+                }
+                if (!sub_valid || sub_root_count != 1) {
+                    LOG_WARN("Skipping malformed unresolved attachment '{}' under scene instance '{}'.",
+                             attachment.node_name,
+                             node->GetName());
+                    continue;
+                }
+                const int base_offset = static_cast<int>(state_->GetNodeCount());
+                for (std::size_t k = 0; k < sub_count; ++k) {
+                    SceneState::NodeData copied = *sub_state->GetNodeData(k);
+                    if (copied.parent < 0) {
+                        copied.parent = instance_index;
+                        copied.parent_subpath = normalized_subpath;
+                    } else {
+                        copied.parent = base_offset + copied.parent;
+                    }
+                    state_->AddNode(copied);
+                }
+            }
+
+            return instance_index;
         }
 
         auto type = Object::GetDerivedTypeByInstance(Instance(node));
@@ -1987,13 +2253,13 @@ bool PackedScene::Pack(Node* root, PackMode mode) {
         const int node_index = state_->AddNode(node_data);
 
         for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
-            pack_node_ref(node->GetChild(static_cast<int>(i)), node_index, pack_node_ref);
+            pack_node_ref(node->GetChild(static_cast<int>(i)), node_index, NodePath(), pack_node_ref);
         }
 
         return node_index;
     };
 
-    pack_node(root, -1, pack_node);
+    pack_node(root, -1, NodePath(), pack_node);
     inherited_property_cache_.reset();
     MarkChanged();
     return true;

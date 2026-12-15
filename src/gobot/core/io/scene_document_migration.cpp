@@ -192,11 +192,79 @@ bool MigrateV3ToV4(Json& document,
     return true;
 }
 
+bool MigrateV4ToV5(Json& document,
+                   SceneDocumentKind kind,
+                   const std::string& source_path,
+                   std::string* error) {
+    if (kind == SceneDocumentKind::Resource) {
+        return true;
+    }
+
+    const auto nodes_it = document.find("__NODES__");
+    if (nodes_it == document.end()) {
+        return true;
+    }
+    if (!nodes_it->is_array()) {
+        if (error != nullptr) {
+            *error = "__NODES__ must be an array.";
+        }
+        return false;
+    }
+
+    const std::size_t node_count = nodes_it->size();
+    std::vector<bool> is_instance_node(node_count, false);
+    for (std::size_t i = 0; i < node_count; ++i) {
+        const Json& node = (*nodes_it)[i];
+        if (!node.is_object()) {
+            continue;
+        }
+        if (node.contains("parent_subpath")) {
+            if (error != nullptr) {
+                *error = "Scene v4 document must not contain 'parent_subpath' (requires __VERSION__ 5).";
+            }
+            return false;
+        }
+        if (node.contains("instance")) {
+            is_instance_node[i] = true;
+        }
+    }
+
+    // Legacy v3/v4 documents accepted by HasValidHierarchy could parent a node directly under an
+    // instance node without 'parent_subpath'. Normalize those legacy entries to "." so they remain
+    // loadable after v5 validation requires explicit 'parent_subpath'.
+    for (std::size_t i = 0; i < node_count; ++i) {
+        Json& node = (*nodes_it)[i];
+        if (!node.is_object()) {
+            continue;
+        }
+        auto parent_it = node.find("parent");
+        if (parent_it == node.end()) {
+            parent_it = node.find("__PARENT__");
+        }
+        if (parent_it == node.end() || !parent_it->is_number_integer()) {
+            continue;
+        }
+        const std::int64_t parent_idx = parent_it->get<std::int64_t>();
+        if (parent_idx >= 0 &&
+            static_cast<std::size_t>(parent_idx) < node_count &&
+            is_instance_node[static_cast<std::size_t>(parent_idx)]) {
+            LOG_TRACE("Migrating legacy direct child at index {} under instance parent {} in '{}' to parent_subpath '.'.",
+                      i,
+                      parent_idx,
+                      source_path);
+            node["parent_subpath"] = ".";
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
 const std::vector<SceneDocumentMigrationStep>& GetSceneDocumentMigrationSteps() {
     static const std::vector<SceneDocumentMigrationStep> kSteps{
-            {3, 4, &MigrateV3ToV4}
+            {3, 4, &MigrateV3ToV4},
+            {4, 5, &MigrateV4ToV5}
     };
     return kSteps;
 }

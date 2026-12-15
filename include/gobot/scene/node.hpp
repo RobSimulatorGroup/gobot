@@ -333,6 +333,20 @@ public:
     [[nodiscard]] const std::vector<PropertyOverride>& GetPropertyOverrides() const;
     void ClearAllPropertyOverrides();
 
+    [[nodiscard]] const std::vector<UnresolvedInstanceAttachment>& GetUnresolvedInstanceAttachments() const;
+    bool TryGetUnresolvedInstanceAttachment(
+            std::uint64_t attachment_id,
+            UnresolvedInstanceAttachment* out_attachment) const;
+    std::uint64_t AddUnresolvedInstanceAttachment(UnresolvedInstanceAttachment attachment);
+    bool RemoveUnresolvedInstanceAttachment(
+            std::uint64_t attachment_id,
+            UnresolvedInstanceAttachment* out_removed = nullptr,
+            std::size_t* out_index = nullptr);
+    bool InsertUnresolvedInstanceAttachment(
+            std::size_t index,
+            UnresolvedInstanceAttachment attachment);
+    void ClearUnresolvedInstanceAttachments();
+
     void SetScript(const Ref<PythonScript>& script);
     Ref<PythonScript> GetScript() const;
 
@@ -415,6 +429,7 @@ private:
     bool scene_instance_inherited_ = false;
     Ref<PackedScene> scene_instance_;
     std::unique_ptr<std::vector<PropertyOverride>> scene_instance_overrides_;
+    std::unique_ptr<std::vector<UnresolvedInstanceAttachment>> scene_instance_unresolved_attachments_;
     Ref<PythonScript> script_;
 
     void BindInstantiatedSceneInstance(const Ref<PackedScene>& scene);

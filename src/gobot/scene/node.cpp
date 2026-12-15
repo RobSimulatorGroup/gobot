@@ -9,6 +9,7 @@
 #include "gobot/scene/node.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <queue>
@@ -1147,6 +1148,7 @@ void Node::ClearOwnedInheritedFlags(Node* root) {
 void Node::BindInstantiatedSceneInstance(const Ref<PackedScene>& scene) {
     scene_instance_ = scene;
     scene_instance_overrides_.reset();
+    scene_instance_unresolved_attachments_.reset();
     if (scene_instance_.IsValid()) {
         MarkDescendantsInheritedFromSceneInstance(this);
     } else {
@@ -1659,6 +1661,120 @@ void Node::ClearAllPropertyOverrides() {
         restore.target_node->Set(restore.property, std::move(restore.value));
     }
     NotifySubtreeAfterBulkPropertyRestore(this);
+}
+
+const std::vector<UnresolvedInstanceAttachment>& Node::GetUnresolvedInstanceAttachments() const {
+    static const std::vector<UnresolvedInstanceAttachment> kEmptyAttachments;
+    if (!scene_instance_unresolved_attachments_) {
+        return kEmptyAttachments;
+    }
+    return *scene_instance_unresolved_attachments_;
+}
+
+bool Node::TryGetUnresolvedInstanceAttachment(
+        std::uint64_t attachment_id,
+        UnresolvedInstanceAttachment* out_attachment) const {
+    if (out_attachment != nullptr) {
+        *out_attachment = {};
+    }
+    if (attachment_id == 0 || !scene_instance_unresolved_attachments_) {
+        return false;
+    }
+    const auto it = std::find_if(
+            scene_instance_unresolved_attachments_->begin(),
+            scene_instance_unresolved_attachments_->end(),
+            [attachment_id](const UnresolvedInstanceAttachment& entry) {
+                return entry.id == attachment_id;
+            });
+    if (it == scene_instance_unresolved_attachments_->end()) {
+        return false;
+    }
+    if (out_attachment != nullptr) {
+        *out_attachment = *it;
+    }
+    return true;
+}
+
+std::uint64_t Node::AddUnresolvedInstanceAttachment(UnresolvedInstanceAttachment attachment) {
+    static std::atomic<std::uint64_t> s_next_attachment_id{1};
+    if (attachment.id == 0) {
+        attachment.id = s_next_attachment_id.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (!scene_instance_unresolved_attachments_) {
+        scene_instance_unresolved_attachments_ =
+                std::make_unique<std::vector<UnresolvedInstanceAttachment>>();
+    }
+    const std::uint64_t assigned_id = attachment.id;
+    scene_instance_unresolved_attachments_->push_back(std::move(attachment));
+    return assigned_id;
+}
+
+bool Node::RemoveUnresolvedInstanceAttachment(
+        std::uint64_t attachment_id,
+        UnresolvedInstanceAttachment* out_removed,
+        std::size_t* out_index) {
+    if (out_removed != nullptr) {
+        *out_removed = {};
+    }
+    if (out_index != nullptr) {
+        *out_index = 0;
+    }
+    if (attachment_id == 0 || !scene_instance_unresolved_attachments_) {
+        return false;
+    }
+    const auto it = std::find_if(
+            scene_instance_unresolved_attachments_->begin(),
+            scene_instance_unresolved_attachments_->end(),
+            [attachment_id](const UnresolvedInstanceAttachment& entry) {
+                return entry.id == attachment_id;
+            });
+    if (it == scene_instance_unresolved_attachments_->end()) {
+        return false;
+    }
+    const std::size_t idx = static_cast<std::size_t>(
+            std::distance(scene_instance_unresolved_attachments_->begin(), it));
+    if (out_index != nullptr) {
+        *out_index = idx;
+    }
+    if (out_removed != nullptr) {
+        *out_removed = std::move(*it);
+    }
+    scene_instance_unresolved_attachments_->erase(it);
+    if (scene_instance_unresolved_attachments_->empty()) {
+        scene_instance_unresolved_attachments_.reset();
+    }
+    return true;
+}
+
+bool Node::InsertUnresolvedInstanceAttachment(
+        std::size_t index,
+        UnresolvedInstanceAttachment attachment) {
+    if (attachment.id == 0) {
+        AddUnresolvedInstanceAttachment(std::move(attachment));
+        return true;
+    }
+    if (!scene_instance_unresolved_attachments_) {
+        scene_instance_unresolved_attachments_ =
+                std::make_unique<std::vector<UnresolvedInstanceAttachment>>();
+    }
+    const bool duplicate_id = std::any_of(
+            scene_instance_unresolved_attachments_->begin(),
+            scene_instance_unresolved_attachments_->end(),
+            [id = attachment.id](const UnresolvedInstanceAttachment& entry) {
+                return entry.id == id;
+            });
+    if (duplicate_id) {
+        return false;
+    }
+    const std::size_t clamped_index = std::min(index, scene_instance_unresolved_attachments_->size());
+    scene_instance_unresolved_attachments_->insert(
+            scene_instance_unresolved_attachments_->begin() + static_cast<std::ptrdiff_t>(clamped_index),
+            std::move(attachment));
+    return true;
+}
+
+void Node::ClearUnresolvedInstanceAttachments() {
+    scene_instance_unresolved_attachments_.reset();
 }
 
 void Node::ReapplyTargetProperties(

@@ -36,6 +36,20 @@ struct PropertyOverride {
     PropertyOverrideStatus status = PropertyOverrideStatus::Applied;
 };
 
+enum class UnresolvedAttachmentReason {
+    MissingParent,
+    NameConflict
+};
+
+struct UnresolvedInstanceAttachment {
+    std::uint64_t id = 0;
+    NodePath parent_subpath;
+    std::string node_name;
+    std::string node_type;
+    UnresolvedAttachmentReason reason = UnresolvedAttachmentReason::MissingParent;
+    Ref<PackedScene> subtree;
+};
+
 class GOBOT_EXPORT SceneState : public RefCounted {
     GOBCLASS(SceneState, RefCounted)
 public:
@@ -50,6 +64,7 @@ public:
         std::string type;
         std::string name;
         int parent = -1;
+        NodePath parent_subpath; // Empty for ordinary parents; "." or relative path when mounted under an instanced parent
         Ref<PackedScene> instance;
         std::vector<PropertyData> properties;
         std::vector<PropertyOverride> overrides;
@@ -60,6 +75,8 @@ public:
     const NodeData* GetNodeData(std::size_t idx) const;
 
     Ref<PackedScene> GetNodeInstance(std::size_t idx) const;
+
+    [[nodiscard]] bool HasLocalInstanceAttachments() const;
 
     int AddNode(const NodeData& node);
 
@@ -91,6 +108,18 @@ public:
     Node* Instantiate() const;
 
     static bool NormalizeOverrideTarget(const NodePath& target, NodePath* out_normalized);
+
+    static bool NormalizeLocalAttachmentParentSubpath(
+            const std::string& raw_subpath,
+            NodePath* out_normalized);
+
+    static bool NormalizeLocalAttachmentParentSubpath(
+            const NodePath& subpath,
+            NodePath* out_normalized);
+
+    static Ref<PackedScene> SliceSubtreeState(
+            const SceneState& source_state,
+            std::size_t root_index);
 
     static bool ResolvePropertyOverrideValueForTarget(
             const Node* target_node,

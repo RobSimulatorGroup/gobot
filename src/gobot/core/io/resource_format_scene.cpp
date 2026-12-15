@@ -268,10 +268,17 @@ bool ResourceFormatLoaderSceneInstance::ReadDocument(Transaction& transaction) {
         return false;
     }
     if (migration.migrated) {
-        LOG_INFO("Migrated scene/resource '{}' in memory from format version {} to {}.",
-                 local_path_,
-                 migration.source_version,
-                 migration.target_version);
+        if (migration.source_version < kSceneDocumentDefaultWriteVersion) {
+            LOG_INFO("Migrated scene/resource '{}' in memory from format version {} to {}.",
+                     local_path_,
+                     migration.source_version,
+                     migration.target_version);
+        } else {
+            LOG_TRACE("Normalized scene/resource '{}' in memory from format version {} to {}.",
+                      local_path_,
+                      migration.source_version,
+                      migration.target_version);
+        }
     }
 
     is_scene_ = (migration.kind == SceneDocumentKind::Scene);
@@ -665,6 +672,23 @@ bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json,
             return false;
         }
 
+        if (node_json.contains("parent_subpath")) {
+            if (!node_json["parent_subpath"].is_string()) {
+                LOG_ERROR("Scene node '{}' parent_subpath must be a string in '{}'.",
+                          node_data.name,
+                          local_path_);
+                return false;
+            }
+            const std::string raw_subpath = node_json["parent_subpath"].get<std::string>();
+            if (!PackedScene::NormalizeLocalAttachmentParentSubpath(raw_subpath, &node_data.parent_subpath)) {
+                LOG_ERROR("Invalid parent_subpath '{}' for scene node '{}' in '{}'.",
+                          raw_subpath,
+                          node_data.name,
+                          local_path_);
+                return false;
+            }
+        }
+
         if (node_json.contains("instance")) {
             Variant instance_variant{Ref<Resource>()};
             if (!VariantSerializer::JsonToVariant(instance_variant, node_json["instance"], this)) {
@@ -700,7 +724,7 @@ bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json,
                 return false;
             }
             if (node_data.instance.IsValid()) {
-                LOG_ERROR("Scene v4 instance node '{}' in '{}' must use 'overrides' instead of 'properties'.",
+                LOG_ERROR("Scene instance node '{}' in '{}' must use 'overrides' instead of 'properties'.",
                           node_data.name,
                           local_path_);
                 return false;
@@ -1070,6 +1094,43 @@ bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json,
         LOG_ERROR("Scene '{}' must contain a single rooted tree without cycles.", local_path_);
         return false;
     }
+
+    for (std::size_t i = 0; i < state->GetNodeCount(); ++i) {
+        const SceneState::NodeData* node_data = state->GetNodeData(i);
+        if (node_data == nullptr) {
+            return false;
+        }
+        if (node_data->parent == -1) {
+            if (!node_data->parent_subpath.IsEmpty()) {
+                LOG_ERROR("Root scene node '{}' in '{}' must not specify 'parent_subpath'.",
+                          node_data->name,
+                          local_path_);
+                return false;
+            }
+            continue;
+        }
+        const SceneState::NodeData* parent_data =
+                state->GetNodeData(static_cast<std::size_t>(node_data->parent));
+        if (parent_data == nullptr) {
+            return false;
+        }
+        const bool parent_is_instance = parent_data->instance.IsValid();
+        if (!node_data->parent_subpath.IsEmpty() && !parent_is_instance) {
+            LOG_ERROR("Scene node '{}' in '{}' specifies 'parent_subpath' '{}' under non-instance parent '{}'.",
+                      node_data->name,
+                      local_path_,
+                      node_data->parent_subpath,
+                      parent_data->name);
+            return false;
+        }
+        if (parent_is_instance && node_data->parent_subpath.IsEmpty()) {
+            LOG_ERROR("Scene node '{}' in '{}' parented under scene instance '{}' must specify 'parent_subpath'.",
+                      node_data->name,
+                      local_path_,
+                      parent_data->name);
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1209,7 +1270,13 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
     }
 
     Json root;
-    root["__VERSION__"] = kSceneDocumentCurrentVersion;
+    const bool uses_local_attachments =
+            packed_scene_.IsValid() &&
+            packed_scene_->GetState().IsValid() &&
+            packed_scene_->GetState()->HasLocalInstanceAttachments();
+    root["__VERSION__"] = uses_local_attachments
+            ? kSceneDocumentLocalAttachmentsVersion
+            : kSceneDocumentDefaultWriteVersion;
     root["__META_TYPE__"] = packed_scene_.IsValid() ? "SCENE" : "RESOURCE";
 
     root["__EXT_RESOURCES__"] = Json::array();
@@ -1428,6 +1495,9 @@ Json ResourceFormatSaverSceneInstance::SaveSceneNodes() {
         node_json["type"] = node_data->type;
         node_json["name"] = node_data->name;
         node_json["parent"] = node_data->parent;
+        if (!node_data->parent_subpath.IsEmpty()) {
+            node_json["parent_subpath"] = static_cast<std::string>(node_data->parent_subpath);
+        }
         if (node_data->instance.IsValid()) {
             Ref<Resource> instance_resource = node_data->instance;
             node_json["instance"] = VariantSerializer::VariantToJson(Variant(instance_resource), this);

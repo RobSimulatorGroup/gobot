@@ -262,6 +262,6 @@ Before mounting valid local subtrees, each host instance collects a fixed list o
 ### 7. Implementation Milestones
 
 - [x] **P2.1a-1**: Ownership model, six-category truth table doc, unified instance binding, full-lifecycle `ResolveOwnedOverrideTarget` isolation & regression tests.
-- [ ] **P2.1a-2**: Conditional v5 format, strict `parent_subpath` validation & v4→v5 migration, `UnresolvedInstanceAttachment` slicing, `InheritedPropertyCache` path reservation & nested scene tests.
+- [x] **P2.1a-2**: Conditional v5 format, strict `parent_subpath` validation & v4→v5 migration, `UnresolvedInstanceAttachment` slicing, `InheritedPropertyCache` path reservation & nested scene tests.
 - [ ] **P2.1a-3**: Parse-before-instantiate lifecycle, strictly paired bulk property restore, Motion-mode zero double-offset, Play `ExpandInstances`, and physics compilation boundary tests.
 - [ ] **P2.1b**: `SceneCommand` local child editing, `DeleteUnresolvedAttachmentCommand` / `ReattachUnresolvedAttachmentCommand`, Editor SceneTree/Inspector/Viewport updates, shared-resource lock, and Python bindings.
