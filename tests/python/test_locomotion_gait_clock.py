@@ -595,3 +595,401 @@ def test_warp_and_cpu_gait_clock_frame_by_frame_parity_and_partial_reset():
     finally:
         env_cpu.close()
         env_warp.close()
+
+
+@pytest.mark.parametrize("start_foot", ["left", "right"])
+def test_run_launch_clock_exact_20_frames_edge_cases_and_parity(start_foot):
+    cfg = BipedalGaitClockCfg(
+        enabled=True,
+        period=0.65,
+        fast_period=0.58,
+        swing_ratio=0.30,
+        fast_swing_ratio=0.40,
+        start_hold_time=0.20,
+        run_speed=1.2,
+        run_resume_time=0.02,
+        run_launch_clock_s=0.40,
+        randomize_start_foot=False,
+        default_start_foot=start_foot,
+    )
+    cfg_zero = BipedalGaitClockCfg(
+        enabled=True,
+        period=0.65,
+        fast_period=0.58,
+        swing_ratio=0.30,
+        fast_swing_ratio=0.40,
+        start_hold_time=0.20,
+        run_speed=1.2,
+        run_resume_time=0.02,
+        run_launch_clock_s=0.0,
+        randomize_start_foot=False,
+        default_start_foot=start_foot,
+    )
+    np_clk = NumpyBipedalGaitClock(cfg, num_envs=4, step_dt=0.02, seed=42)
+    th_clk = BipedalGaitClock(cfg, num_envs=4, step_dt=0.02, device="cpu", seed=42)
+    ref_zero = NumpyBipedalGaitClock(cfg_zero, num_envs=1, step_dt=0.02, seed=42)
+
+    def _assert_parity():
+        np.testing.assert_allclose(np_clk.observation(), th_clk.observation().numpy(), atol=1e-6)
+        np.testing.assert_allclose(np_clk.weight, th_clk.weight.numpy(), atol=1e-6)
+        np.testing.assert_array_equal(np_clk.from_run, th_clk.from_run.numpy())
+        np.testing.assert_allclose(np_clk.run_launch_remaining, th_clk.run_launch_remaining.numpy(), atol=1e-6)
+
+    # Stand 5 frames: all envs inactive, env 2 starts walking at 0.8 (so walk->run must NOT launch).
+    np_clk.advance([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.8, 0.0, 0.0], [0.0, 0.0, 0.0]], 0.0)
+    th_clk.advance([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.8, 0.0, 0.0], [0.0, 0.0, 0.0]], 0.0)
+    ref_zero.advance([[0.0, 0.0, 0.0]], 0.0)
+    for _ in range(4):
+        np_clk.advance([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.8, 0.0, 0.0], [0.0, 0.0, 0.0]], 0.02)
+        th_clk.advance([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.8, 0.0, 0.0], [0.0, 0.0, 0.0]], 0.02)
+        ref_zero.advance([[0.0, 0.0, 0.0]], 0.02)
+    _assert_parity()
+
+    # Step into run:
+    # - env 0: stand -> run 1.5 sustained for 25 frames -> exact 20 active frames, frame 21 switches to from_run=True
+    # - env 1: stand -> run 2.0 for 5 frames -> early decel walk 0.8 for 3 frames -> run 2.0 again (must NOT re-launch)
+    # - env 2: already walking 0.8 -> run 1.5 (must NOT launch, immediately from_run=True, weight=0.0)
+    # - env 3: stand -> run 1.5 for 12 frames -> stop (0,0,0) until settled -> re-launch run 1.5 (fresh 20 frames)
+    env0_weights = []
+    env0_from_run = []
+    env0_rem = []
+    env3_relaunch_weights = []
+    for k in range(52):
+        c0 = [1.5, 0.0, 0.0]
+        if k < 5:
+            c1 = [2.0, 0.0, 0.0]
+        elif k < 8:
+            c1 = [0.8, 0.0, 0.0]
+        else:
+            c1 = [2.0, 0.0, 0.0]
+        c2 = [1.5, 0.0, 0.0]
+        if k < 12:
+            c3 = [1.5, 0.0, 0.0]
+        elif k < 30:
+            c3 = [0.0, 0.0, 0.0]
+        else:
+            c3 = [1.5, 0.0, 0.0]
+        cmd = [c0, c1, c2, c3]
+        if k == 7:
+            # Snapshot/restore mid-launch must preserve exact remaining countdown.
+            snap_np = np_clk.snapshot()
+            snap_th = th_clk.snapshot()
+            np_clk.advance([[0.0, 0.0, 0.0]] * 4, 0.02)
+            th_clk.advance([[0.0, 0.0, 0.0]] * 4, 0.02)
+            np_clk.restore(snap_np)
+            th_clk.restore(snap_th)
+        np_clk.advance(cmd, 0.02)
+        th_clk.advance(cmd, 0.02)
+        ref_zero.advance([[1.5, 0.0, 0.0]], 0.02)
+        _assert_parity()
+
+        # Legacy 0.0 immediately blocks.
+        assert ref_zero.weight[0] == 0.0 and ref_zero.from_run[0]
+        # Env 2 (walk -> run) immediately blocks.
+        assert np_clk.weight[2] == 0.0 and np_clk.from_run[2] and np_clk.run_launch_remaining[2] == 0.0
+
+        if k < 25:
+            env0_weights.append(float(np_clk.weight[0]))
+            env0_from_run.append(bool(np_clk.from_run[0]))
+            env0_rem.append(float(np_clk.run_launch_remaining[0]))
+        if k == 0:
+            expected_start_phase = 0.4 if start_foot == "right" else 0.9
+            assert float(np_clk.phase[0]) == pytest.approx(expected_start_phase, abs=1e-6)
+            assert int(np_clk.hold[0]) == 10
+        if k == 5:
+            # Env 1 decelerated to 0.8: clears launch timer, stays walking without from_run.
+            assert np_clk.weight[1] == pytest.approx(1.0)
+            assert not np_clk.from_run[1]
+            assert np_clk.run_launch_remaining[1] == 0.0
+        if k == 8:
+            # Env 1 accelerated back to 2.0 while already walking: immediately enters from_run.
+            assert np_clk.weight[1] == 0.0 and np_clk.from_run[1]
+        if k == 12:
+            # Env 3 stopped mid-launch: clears launch timer immediately and does not latch from_run.
+            assert np_clk.run_launch_remaining[3] == 0.0
+            assert not np_clk.from_run[3]
+        if k == 29:
+            # By end of stop window, env 3 has finished step and settled to inactive.
+            assert np_clk.weight[3] == 0.0 and not np_clk.active[3] and not np_clk.from_run[3]
+        if k >= 30:
+            env3_relaunch_weights.append(float(np_clk.weight[3]))
+
+    # Env 0: EXACTLY 20 policy decision frames (k=0..19) active, frame 21 (k=20) off & from_run=True.
+    assert sum(w > 0.5 for w in env0_weights) == 20
+    assert all(w == pytest.approx(1.0) for w in env0_weights[:20])
+    assert all(not fr for fr in env0_from_run[:20])
+    assert env0_rem[0] == pytest.approx(0.40, abs=1e-6)
+    assert env0_rem[19] == pytest.approx(0.02, abs=1e-5)
+    assert all(w == 0.0 for w in env0_weights[20:])
+    assert all(fr for fr in env0_from_run[20:])
+    assert all(r == 0.0 for r in env0_rem[20:])
+
+    # Env 3 re-launch after stop: ALSO exact 20 active frames (k=10..29), frame 21 (k=30) off!
+    assert len(env3_relaunch_weights) == 22
+    assert all(w == pytest.approx(1.0) for w in env3_relaunch_weights[:20])
+    assert all(w == 0.0 for w in env3_relaunch_weights[20:])
+
+    # Run -> stop -> settled -> re-launch on env 0: gets a fresh 20-frame launch window.
+    np_clk.advance([[0.0, 0.0, 0.0]] * 4, 0.02)
+    th_clk.advance([[0.0, 0.0, 0.0]] * 4, 0.02)
+    assert not np_clk.from_run[0] and not np_clk.active[0]
+    np_clk.advance([[1.5, 0.0, 0.0]] * 4, 0.02)
+    th_clk.advance([[1.5, 0.0, 0.0]] * 4, 0.02)
+    _assert_parity()
+    assert np_clk.weight[0] == pytest.approx(1.0) and np_clk.run_launch_remaining[0] == pytest.approx(0.40, abs=1e-6)
+
+    # Partial reset mid-launch clears env 0 only, keeping env 1 untouched.
+    np_clk.advance([[1.5, 0.0, 0.0]] * 4, 0.02)
+    th_clk.advance([[1.5, 0.0, 0.0]] * 4, 0.02)
+    assert np_clk.run_launch_remaining[1] == pytest.approx(0.38, abs=1e-5)
+    np_clk.reset(np.array([0], dtype=np.int64))
+    th_clk.reset(torch.tensor([0], dtype=torch.long))
+    assert np_clk.run_launch_remaining[0] == 0.0 and th_clk.run_launch_remaining[0].item() == 0.0
+    assert np_clk.run_launch_remaining[1] == pytest.approx(0.38, abs=1e-5)
+    assert th_clk.run_launch_remaining[1].item() == pytest.approx(0.38, abs=1e-5)
+
+    # After launch expires, run -> walk_0.8 respects feet_down resume gating.
+    for _ in range(25):
+        np_clk.advance([[1.5, 0.0, 0.0]] * 4, 0.02, feet_down=[False] * 4)
+        th_clk.advance([[1.5, 0.0, 0.0]] * 4, 0.02, feet_down=[False] * 4)
+    assert np.all(np_clk.from_run) and np.all(np_clk.weight == 0.0)
+    np_clk.advance([[0.8, 0.0, 0.0]] * 4, 0.02, feet_down=[False, True, False, True])
+    th_clk.advance([[0.8, 0.0, 0.0]] * 4, 0.02, feet_down=[False, True, False, True])
+    _assert_parity()
+    assert np_clk.from_run[0] and np_clk.weight[0] == 0.0
+    assert (not np_clk.from_run[1]) and np_clk.weight[1] == pytest.approx(1.0)
+
+
+def test_run_launch_clock_manifest_fork_signature_and_onnx_input_parity(tmp_path):
+    import onnxruntime as ort
+    from rsl_rl.models import MLPModel
+    from tensordict import TensorDict
+    from gobot.rl.checkpoint_policy import CheckpointPolicy
+    from gobot.rl.export import export_actor
+    from gobot.rl.policy import policy_manifest_from_onnx_metadata
+
+    base_cfg = _make_g1_flat_clock_cfg(external=False)
+    launch_cfg = _make_g1_flat_clock_cfg(external=False)
+    launch_cfg.gait_clock.run_launch_clock_s = 0.40
+
+    # Default 0.0 omitted from manifest dict & canonical training signature; 0.40 included.
+    base_dict = base_cfg.gait_clock.to_manifest_dict()
+    assert "run_launch_clock_s" not in base_dict
+    assert BipedalGaitClockCfg.from_mapping(base_dict).run_launch_clock_s == 0.0
+    launch_dict = launch_cfg.gait_clock.to_manifest_dict()
+    assert launch_dict["run_launch_clock_s"] == pytest.approx(0.40)
+    assert BipedalGaitClockCfg.from_mapping(launch_dict).run_launch_clock_s == pytest.approx(0.40)
+
+    assert "run_launch_clock_s" not in _canonical_task_identity(base_cfg)["gait_clock"]
+    assert _canonical_task_identity(launch_cfg)["gait_clock"]["run_launch_clock_s"] == pytest.approx(0.40)
+    exp = Experiment(robot="g1", stage="flat")
+    sig_base = _build_training_signature_data(exp, base_cfg, {"seed": 42}, backend="mujoco-warp", use_amp=False)
+    sig_launch = _build_training_signature_data(exp, launch_cfg, {"seed": 42}, backend="mujoco-warp", use_amp=False)
+    assert sig_base != sig_launch
+
+    # Strict manifest validation vs explicit fork_from 0.0 -> 0.40 allowance.
+    env_cfg = _make_g1_flat_clock_cfg(external=True, start_foot="left")
+    env_cfg.gait_clock.run_launch_clock_s = 0.40
+    env = make_velocity_env(env_cfg, backend="mujoco-cpu", num_envs=2, seed=29, collect_step_extras=True)
+    env.collect_training_stats = True
+    try:
+        base_ext_cfg = _make_g1_flat_clock_cfg(external=True, start_foot="left")
+        manifest_base = build_policy_manifest(
+            env, base_ext_cfg, {"actor": {"activation": "elu", "hidden_dims": (32, 32)}}, Path(env_cfg.project_path)
+        )
+        manifest_launch = build_policy_manifest(
+            env, env_cfg, {"actor": {"activation": "elu", "hidden_dims": (32, 32)}}, Path(env_cfg.project_path)
+        )
+        assert "run_launch_clock_s" not in manifest_base.extras["bipedal_gait_clock"]
+        assert manifest_launch.extras["bipedal_gait_clock"]["run_launch_clock_s"] == pytest.approx(0.40)
+
+        # Strict resume/eval/deploy rejects 0.0 parent vs 0.40 runtime AND 0.40 manifest vs 0.0 runtime.
+        with pytest.raises(ValueError, match="bipedal gait clock"):
+            validate_policy(manifest_base, env, env_cfg)
+        with pytest.raises(ValueError, match="bipedal gait clock"):
+            validate_policy(manifest_launch, env, base_ext_cfg)
+        with pytest.raises(ValueError, match="bipedal gait clock"):
+            validate_policy(manifest_launch, env, base_ext_cfg, allow_fork_run_launch_clock_change=True)
+
+        # Explicit fork_from allows ONLY 0.0 -> >0.0 for run_launch_clock_s.
+        validate_policy(manifest_base, env, env_cfg, allow_fork_run_launch_clock_change=True)
+        bad_fork_cfg = _make_g1_flat_clock_cfg(external=True, start_foot="left")
+        bad_fork_cfg.gait_clock.run_launch_clock_s = 0.40
+        bad_fork_cfg.gait_clock.period = 0.70
+        with pytest.raises(ValueError, match="bipedal gait clock"):
+            validate_policy(manifest_base, env, bad_fork_cfg, allow_fork_run_launch_clock_change=True)
+        bad_rechange_cfg = _make_g1_flat_clock_cfg(external=True, start_foot="left")
+        bad_rechange_cfg.gait_clock.run_launch_clock_s = 0.20
+        with pytest.raises(ValueError, match="bipedal gait clock"):
+            validate_policy(manifest_launch, env, bad_rechange_cfg, allow_fork_run_launch_clock_change=True)
+
+        # apply_manifest_runtime_overrides restores run_launch_clock_s=0.40 cleanly.
+        fresh_cfg = task_config(Experiment(robot="g1", stage="flat"), play=True)
+        apply_manifest_runtime_overrides(fresh_cfg, manifest_launch, play=True)
+        assert fresh_cfg.gait_clock.run_launch_clock_s == pytest.approx(0.40)
+        validate_policy(manifest_launch, env, fresh_cfg)
+
+        # Export ONNX & verify exact 20-frame launch clock input + ONNX/Torch parity + telemetry.
+        dummy_obs = TensorDict({"actor": torch.zeros(2, env.num_obs)}, batch_size=[2])
+        actor = MLPModel(
+            dummy_obs,
+            {"actor": ["actor"]},
+            "actor",
+            env.num_actions,
+            hidden_dims=[32, 32],
+            activation="elu",
+            obs_normalization=True,
+        ).eval()
+        policy = CheckpointPolicy(actor.state_dict(), manifest_launch).eval()
+        onnx_path = tmp_path / "g1_launch_clock.onnx"
+        export_actor(actor.state_dict(), manifest_launch, onnx_path)
+
+        session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+        onnx_manifest = policy_manifest_from_onnx_metadata(session.get_modelmeta().custom_metadata_map)
+        assert onnx_manifest is not None
+        assert onnx_manifest.extras["bipedal_gait_clock"]["run_launch_clock_s"] == pytest.approx(0.40)
+        assembler = VelocityActorObservationAssembler.from_manifest(onnx_manifest)
+        slices = observation_field_slices(env.observation_spec)
+
+        env.reset()
+        assembler.reset()
+        stats = TrainingStatistics(2, env.num_actions, env._reward_term_names, env_cfg, torch.device("cpu"))
+        stats.begin_update()
+        launch_weights = []
+        launch_gm_rewards = []
+        onnx_batches = []
+        for step_idx in range(30):
+            cmd = (0.0, 0.0, 0.0) if step_idx < 5 else (1.5, 0.0, 0.0)
+            if step_idx == 5:
+                # Repeated set_command on onset frame must be idempotent.
+                for _ in range(3):
+                    env.set_command(cmd)
+            elif step_idx == 10:
+                # Same-frame speed overwrite during launch must NOT restart launch countdown.
+                env.set_command((1.8, 0.0, 0.0))
+            env.set_command(cmd)
+            obs_env = env.get_observations()["actor"].copy()
+            st = env.locomotion_state()
+            feet_down = np.all(np.asarray(st["foot_contact"]) > 0.0, axis=1)
+            obs_asm = assembler.assemble(
+                base_lin_vel_b=st["base_linear_velocity_body"],
+                base_ang_vel_b=st["base_angular_velocity_body"],
+                projected_gravity=obs_env[:, slices["projected_gravity"]],
+                joint_pos=st["joint_position"],
+                joint_vel=st["joint_velocity"],
+                last_action=obs_env[:, slices["last_action"]],
+                command=st["command"],
+                feet_down=feet_down,
+            )
+            np.testing.assert_allclose(obs_env[:, slices["gait_clock"]], obs_asm[:, slices["gait_clock"]], atol=1e-6)
+            onnx_batches.append(obs_asm)
+            with torch.inference_mode():
+                act_t = policy(torch.as_tensor(obs_asm))
+            act_onnx = session.run(None, {session.get_inputs()[0].name: obs_asm})[0]
+            np.testing.assert_allclose(act_onnx, act_t.numpy(), atol=1e-5)
+
+            step_state = env.step(act_onnx)
+            ts_torch = {
+                k: torch.as_tensor(v) if isinstance(v, np.ndarray) else v
+                for k, v in step_state.info["training_stats"].items()
+            }
+            ts_torch["reset_reason"] = torch.zeros(2, dtype=torch.long)
+            stats.record(
+                act_t,
+                torch.as_tensor(step_state.reward),
+                torch.as_tensor(step_state.terminated | step_state.truncated),
+                ts_torch,
+            )
+            if step_idx >= 5:
+                launch_weights.append(float(obs_asm[0, slices["gait_clock"]][2]))
+                launch_gm_rewards.append(float(step_state.info["reward_terms"]["gait_contact_match"][0]))
+
+        # Exact 20 active frames (k=0..19) then 5 zero frames (k=20..24) in ONNX input!
+        assert len(launch_weights) == 25
+        assert all(w == pytest.approx(1.0) for w in launch_weights[:20])
+        assert all(w == 0.0 for w in launch_weights[20:])
+        assert all(r == 0.0 for r in launch_gm_rewards[20:])
+        assert any(r != 0.0 for r in launch_gm_rewards[:20])
+        summary = stats.summarize(DistributedTraining(0, 1, 0), env)["log"]
+        assert summary["RunLaunchClock/active_frames"] == 40  # 20 frames * 2 envs
+        assert summary["RunLaunchClock/active_of_run_fraction"] == pytest.approx(20.0 / 25.0, abs=1e-5)
+    finally:
+        env.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Warp/CPU run launch parity check")
+def test_warp_cpu_run_launch_clock_parity_and_partial_reset():
+    cfg_cpu = _make_g1_flat_clock_cfg(external=True, start_foot="right", history_length=1)
+    cfg_warp = _make_g1_flat_clock_cfg(external=True, start_foot="right", history_length=1)
+    cfg_cpu.gait_clock.run_launch_clock_s = 0.40
+    cfg_warp.gait_clock.run_launch_clock_s = 0.40
+    env_cpu = make_velocity_env(cfg_cpu, backend="mujoco-cpu", num_envs=2, seed=37, collect_step_extras=True)
+    env_warp = make_velocity_env(
+        cfg_warp, backend="mujoco-warp", num_envs=2, device="cuda:0", seed=37,
+        collect_step_extras=True, capture_graphs=True,
+    )
+    env_warp.collect_training_stats = True
+    try:
+        slices = observation_field_slices(env_cpu.observation_spec)
+        env_cpu.reset()
+        env_warp.reset()
+        zero_np = np.zeros((2, env_cpu.num_actions), dtype=np.float32)
+        zero_t = torch.zeros((2, env_warp.num_actions), device="cuda:0")
+
+        # 3 stand -> 24 run 1.5 (exact 20 active + 4 off) -> 3 stop -> 22 run 2.0 (exact 20 active + 2 off)
+        cmds = (
+            [(0.0, 0.0, 0.0)] * 3
+            + [(1.5, 0.0, 0.0)] * 24
+            + [(0.0, 0.0, 0.0)] * 3
+            + [(2.0, 0.0, 0.0)] * 22
+        )
+        run1_weights = []
+        run2_weights = []
+        launch_frames_warp = 0
+        for step_idx, cmd in enumerate(cmds):
+            if step_idx in (3, 12, 30):
+                for _ in range(3):
+                    env_warp.set_command(cmd)
+            if step_idx == 10:
+                env_cpu.set_command((1.9, 0.0, 0.0))
+                env_warp.set_command((1.9, 0.0, 0.0))
+            env_cpu.set_command(cmd)
+            env_warp.set_command(cmd)
+            obs_c = env_cpu.get_observations()["actor"][:, slices["gait_clock"]]
+            obs_w = env_warp.get_observations()["actor"][:, slices["gait_clock"]].detach().cpu().numpy()
+            np.testing.assert_allclose(obs_c, obs_w, atol=1e-6)
+            if 3 <= step_idx < 27:
+                run1_weights.append(float(obs_w[0, 2]))
+            if step_idx >= 30:
+                run2_weights.append(float(obs_w[0, 2]))
+            env_cpu.step(zero_np)
+            st_w = env_warp.step(zero_t)
+            rlc = st_w.info["training_stats"]["run_launch_clock_sums"]
+            launch_frames_warp += int(round(float(rlc[2].item())))
+
+        assert sum(w > 0.5 for w in run1_weights) == 20
+        assert all(w == pytest.approx(1.0) for w in run1_weights[:20])
+        assert all(w == 0.0 for w in run1_weights[20:])
+        assert sum(w > 0.5 for w in run2_weights) == 20
+        assert all(w == pytest.approx(1.0) for w in run2_weights[:20])
+        assert all(w == 0.0 for w in run2_weights[20:])
+        assert launch_frames_warp == 80  # (20 + 20) * 2 envs
+
+        # Partial reset isolation mid-launch on Warp with capture_graphs=True.
+        env_warp.reset()
+        env_warp.set_command((0.0, 0.0, 0.0))
+        env_warp.step(zero_t)
+        env_warp.set_command((1.5, 0.0, 0.0))
+        with torch.inference_mode():
+            for _ in range(5):
+                env_warp.step(zero_t)
+        rem1_before = float(env_warp.locomotion_state()["gait_run_launch_remaining"][1].item())
+        assert rem1_before == pytest.approx(0.30, abs=1e-5)
+        env_warp.reset(torch.tensor([0], dtype=torch.long, device="cuda:0"))
+        # Env 0 resets then re-initializes on external command (1.5,0,0) -> fresh 0.40s; env 1 stays 0.30s.
+        rem_after = env_warp.locomotion_state()["gait_run_launch_remaining"].detach().cpu().numpy()
+        assert rem_after[0] == pytest.approx(0.40, abs=1e-5)
+        assert rem_after[1] == pytest.approx(0.30, abs=1e-5)
+    finally:
+        env_cpu.close()
+        env_warp.close()

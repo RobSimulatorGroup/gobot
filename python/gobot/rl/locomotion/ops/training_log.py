@@ -437,6 +437,8 @@ class TrainingStatistics:
         self._has_turn_in_place_kernel_stats = False
         self.cycle_mean_kernel_sums = torch.zeros(12, device=device)
         self._has_cycle_mean_kernel_stats = False
+        self.run_launch_clock_sums = torch.zeros(6, device=device)
+        self._has_run_launch_clock_stats = False
         self.begin_update()
 
     def begin_update(self):
@@ -469,6 +471,8 @@ class TrainingStatistics:
         self._has_turn_in_place_kernel_stats = False
         self.cycle_mean_kernel_sums.zero_()
         self._has_cycle_mean_kernel_stats = False
+        self.run_launch_clock_sums.zero_()
+        self._has_run_launch_clock_stats = False
 
     def record(self, action, reward, done, stats):
         action = action.detach()
@@ -577,6 +581,15 @@ class TrainingStatistics:
                 torch.as_tensor(
                     stats['cycle_mean_kernel_sums'],
                     device=self.cycle_mean_kernel_sums.device,
+                    dtype=torch.float32,
+                )
+            )
+        if 'run_launch_clock_sums' in stats and stats['run_launch_clock_sums'] is not None:
+            self._has_run_launch_clock_stats = True
+            self.run_launch_clock_sums.add_(
+                torch.as_tensor(
+                    stats['run_launch_clock_sums'],
+                    device=self.run_launch_clock_sums.device,
                     dtype=torch.float32,
                 )
             )
@@ -721,6 +734,15 @@ class TrainingStatistics:
             log['CycleMeanKernel/mixed_ready_fraction'] = mean(cm[10], cm[9])
             log['CycleMeanKernel/ready_mean'] = mean(cm[2], cm[1])
             log['CycleMeanKernel/active_mean'] = mean(cm[11], cm[0])
+        if self._has_run_launch_clock_stats:
+            rlc = distributed.reduce(self.run_launch_clock_sums)
+            log['RunLaunchClock/active_frames'] = int(round(rlc[2]))
+            log['RunLaunchClock/active_frame_fraction'] = mean(rlc[2], rlc[0])
+            log['RunLaunchClock/active_of_run_fraction'] = mean(rlc[2], rlc[1])
+            log['RunLaunchClock/gait_contact_match_weighted_mean'] = mean(rlc[3], rlc[2])
+            log['RunLaunchClock/gait_contact_match_unweighted_mean'] = mean(rlc[5], rlc[2])
+            log['RunLaunchClock/gait_contact_match_global_contrib'] = mean(rlc[3], rlc[0])
+            log['RunLaunchClock/gait_contact_match_share_of_total'] = mean(rlc[3], rlc[4])
         return {'episode_reward': mean(completed[0], episodes),
                 'episode_steps': mean(completed[1], episodes), 'episodes_completed': episodes,
                 'terrain_level': log['Curriculum/terrain_levels/mean'], 'log': log}
@@ -754,7 +776,12 @@ def format_training_log(metrics, *, target_iteration, remaining_iterations, aver
             suffix = ' episodes/update'
             spec = 'd'
         elif key.startswith('Command/stand_exit_') or (
-            (key.startswith('Command/') or key.startswith('TurnAnchor/')) and key.endswith('_frames')
+            (
+                key.startswith('Command/')
+                or key.startswith('TurnAnchor/')
+                or key.startswith('RunLaunchClock/')
+            )
+            and key.endswith('_frames')
         ):
             spec = 'd'
         elif key.startswith('Command/') and key.endswith('_s'):

@@ -355,6 +355,7 @@ class WarpVelocityEnv:
         self._training_turn_anchor_sums: torch.Tensor | None = None
         self._training_turn_in_place_sums: torch.Tensor | None = None
         self._training_cycle_mean_sums: torch.Tensor | None = None
+        self._training_run_launch_clock_sums: torch.Tensor | None = None
         self._turn_in_place_anchor: TurnInPlaceAnchorTracker | None = (
             TurnInPlaceAnchorTracker(self.num_envs, backend="torch", device=self._torch_device)
             if float(self.cfg_obj.rewards.turn_in_place_anchor) != 0.0
@@ -1125,6 +1126,8 @@ class WarpVelocityEnv:
                 training_stats["turn_in_place_kernel_sums"] = self._training_turn_in_place_sums
             if self._training_cycle_mean_sums is not None:
                 training_stats["cycle_mean_kernel_sums"] = self._training_cycle_mean_sums
+            if self._training_run_launch_clock_sums is not None:
+                training_stats["run_launch_clock_sums"] = self._training_run_launch_clock_sums
             info["training_stats"] = training_stats
         if transition_obs is not None:
             info["transition_observation"] = transition_obs
@@ -1369,6 +1372,7 @@ class WarpVelocityEnv:
             result["gait_weight"] = self._gait_clock.weight
             result["gait_active"] = self._gait_clock.active
             result["gait_from_run"] = self._gait_clock.from_run
+            result["gait_run_launch_remaining"] = self._gait_clock.run_launch_remaining
         return result
 
     @property
@@ -2606,6 +2610,7 @@ class WarpVelocityEnv:
                         max_command=reward_cfg.low_speed_max_command,
                     )
                 )
+        self._training_run_launch_clock_sums = None
         if "gait_contact_match" in self._reward_term_names and self._gait_clock is not None:
             gait_match_index = self._reward_term_names.index("gait_contact_match")
             gait_weight, gait_swing, gait_progress = self._gait_clock.schedule()
@@ -2630,7 +2635,27 @@ class WarpVelocityEnv:
                 swing_contact_penalty=reward_cfg.gait_swing_contact_penalty,
                 swing_contact_grace=reward_cfg.gait_swing_contact_grace,
             )
-            terms[:, gait_match_index] = self._reward_weights[gait_match_index] * gait_match
+            weighted_gait_match = self._reward_weights[gait_match_index] * gait_match
+            terms[:, gait_match_index] = weighted_gait_match
+            if getattr(self, "collect_training_stats", False):
+                launch_f = (self._gait_clock.run_launch_remaining > 1.0e-6).to(torch.float32)
+                total_f = torch.as_tensor(
+                    float(self.num_envs), device=self._torch_device, dtype=torch.float32
+                )
+                run_thr = self.cfg_obj.gait_clock.run_speed
+                vx_gt_run = (
+                    (self._command[:, 0] > float(run_thr)).to(torch.float32).sum()
+                    if run_thr is not None
+                    else torch.zeros((), device=self._torch_device, dtype=torch.float32)
+                )
+                self._training_run_launch_clock_sums = torch.stack((
+                    total_f,
+                    vx_gt_run,
+                    launch_f.sum(),
+                    (weighted_gait_match * launch_f).sum(),
+                    weighted_gait_match.sum(),
+                    (gait_match * launch_f).sum(),
+                ))
         self._training_turn_anchor_sums = None
         if (
             "turn_in_place_anchor" in self._reward_term_names
