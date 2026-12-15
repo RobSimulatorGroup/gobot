@@ -12,7 +12,17 @@ import torch
 
 from gobot.rl.checkpoint_policy import CheckpointPolicy
 from gobot.rl.locomotion import make_velocity_env
-from gobot.rl.locomotion.eval.diagnostics import _build_env_cfg_for_manifest
+from gobot.rl.locomotion.eval.assessment import (
+    describe_scene_terrain_resource,
+    evaluate as evaluate_assessment,
+    resolve_evaluation_scene_path,
+)
+from gobot.rl.locomotion.eval.diagnostics import (
+    DiagnosticScenarioSpec,
+    _ActiveLandingCounter,
+    _build_env_cfg_for_manifest,
+    evaluate_diagnostics,
+)
 from gobot.rl.locomotion.eval.verify_export import verify_export
 from gobot.rl.locomotion.manifest import (
     apply_manifest_runtime_overrides,
@@ -284,8 +294,180 @@ def test_obs_expansion_strict_contract_rejections(tmp_path):
                 rough_cfg,
                 target_model_cfg={"type": "mlp", "activation": "elu", "hidden_dims": (128, 64), "obs_normalizer_eps": 1e-2},
             )
+
+        # Empty or whitespace-only robot physics scene_digest MUST be rejected.
+        for empty_digest in ("", "   "):
+            empty_digest_manifest = replace(source_manifest, scene_digest=empty_digest)
+            with pytest.raises(ValueError, match="non-empty robot physics scene_digest"):
+                validate_obs_expansion_source(empty_digest_manifest, env_ok, rough_cfg)
     finally:
         env_ok.close()
+
+
+def test_eval_scene_resolution_no_silent_fallback_and_resource_hashes(tmp_path):
+    """Same-stage missing scene fails loudly, cross-stage flat->rough requires explicit scene_path, and reports log resource hashes."""
+    flat_ckpt, flat_payload = _make_tiny_flat_parent(tmp_path)
+    flat_manifest = policy_manifest_from_checkpoint(flat_payload)
+    assert flat_manifest is not None
+    flat_exp = Experiment(**flat_payload["infos"]["experiment"])
+    flat_cfg = task_config(flat_exp, play=True)
+
+    # 1. Cross-stage flat -> rough WITHOUT explicit scene_path MUST raise ValueError (no silent fallback to g1_velocity_scene).
+    with pytest.raises(ValueError, match="cross-stage evaluation.*explicit scene_path"):
+        resolve_evaluation_scene_path(flat_cfg, flat_manifest, exp=flat_exp, terrain="rough")
+    with pytest.raises(ValueError, match="cross-stage evaluation.*explicit scene_path"):
+        _build_env_cfg_for_manifest(
+            flat_manifest, robot="g1", terrain="rough", experiment_info=flat_payload["infos"]["experiment"]
+        )
+    with pytest.raises(ValueError, match="cross-stage evaluation.*explicit scene_path"):
+        evaluate_assessment(
+            flat_ckpt,
+            tmp_path / "reject_cross_stage.json",
+            steps=2,
+            count=2,
+            backend="mujoco-cpu",
+            device="cpu",
+            terrain="rough",
+        )
+
+    # 2. Cross-stage flat -> rough WITH explicit scene_path binds directly to g1_scene.jscn (rough_terrain.jres).
+    _, explicit_cfg = _build_env_cfg_for_manifest(
+        flat_manifest,
+        robot="g1",
+        terrain="rough",
+        experiment_info=flat_payload["infos"]["experiment"],
+        scene_path="res://g1_scene.jscn",
+    )
+    assert explicit_cfg.scene_path == "res://g1_scene.jscn"
+    meta = describe_scene_terrain_resource(explicit_cfg.project_path, explicit_cfg.scene_path)
+    assert meta["scene_path"] == "res://g1_scene.jscn"
+    assert meta["terrain_resource_path"] == "res://terrain/rough_terrain.jres"
+    assert meta["scene_sha256"] and meta["scene_sha256"].startswith("sha256:")
+    assert meta["terrain_resource_sha256"] and meta["terrain_resource_sha256"].startswith("sha256:")
+
+    # 3. Same-stage missing scene file MUST raise FileNotFoundError instead of falling back to another terrain.
+    missing_flat_manifest = replace(flat_manifest, scene_path="res://nonexistent_flat_scene.jscn")
+    with pytest.raises(FileNotFoundError, match="same-stage evaluation scene from manifest is missing"):
+        _build_env_cfg_for_manifest(
+            missing_flat_manifest,
+            robot="g1",
+            terrain="flat",
+            experiment_info=flat_payload["infos"]["experiment"],
+        )
+    missing_rough_exp = replace(flat_exp, stage="rough")
+    missing_rough_manifest = replace(
+        flat_manifest,
+        task_name="g1_rough_velocity",
+        scene_path="res://nonexistent_rough_scene.jscn",
+    )
+    with pytest.raises(FileNotFoundError, match="same-stage evaluation scene from manifest is missing"):
+        _build_env_cfg_for_manifest(
+            missing_rough_manifest,
+            robot="g1",
+            terrain="rough",
+            experiment_info={**flat_payload["infos"]["experiment"], "stage": "rough"},
+        )
+    # Missing explicit scene_path also raises FileNotFoundError.
+    with pytest.raises(FileNotFoundError, match="explicit evaluation scene not found"):
+        resolve_evaluation_scene_path(
+            flat_cfg, flat_manifest, exp=missing_rough_exp, terrain="rough", scene_path="res://does_not_exist.jscn"
+        )
+
+    # 4. End-to-end diagnostics and assessment reports record resolved scene/terrain paths and SHA-256 digests.
+    short_spec = (
+        DiagnosticScenarioSpec(
+            "smoke_fwd",
+            "low_speed",
+            (0.2, 0.0, 0.0),
+            steps=8,
+            sequence=((0.0, (0.0, 0.0, 0.0)), (0.04, (0.2, 0.0, 0.0))),
+            steady_start_s=0.06,
+        ),
+    )
+    diag_rep = evaluate_diagnostics(
+        flat_ckpt,
+        tmp_path / "diag_smoke.json",
+        scenarios=short_spec,
+        num_envs=2,
+        seed=71,
+        backend="mujoco-cpu",
+        device="cpu",
+        terrain="flat",
+    )
+    assert diag_rep["source_scene_path"] == "res://g1_flat_scene.jscn"
+    assert diag_rep["terrain_resource_path"] == "res://terrain/flat_terrain.jres"
+    assert diag_rep["source_scene_sha256"].startswith("sha256:")
+    assert diag_rep["terrain_resource_sha256"].startswith("sha256:")
+    assert diag_rep["evaluation_terrain_resource_sha256"].startswith("sha256:")
+
+    assess_rep = evaluate_assessment(
+        flat_ckpt,
+        tmp_path / "assess_smoke.json",
+        steps=5,
+        count=2,
+        seed=71,
+        backend="mujoco-cpu",
+        device="cpu",
+        terrain="flat",
+        commands=[(0.0, 0.0, 0.0)],
+    )
+    assert assess_rep["source_scene_path"] == "res://g1_flat_scene.jscn"
+    assert assess_rep["terrain_resource_path"] == "res://terrain/flat_terrain.jres"
+    assert assess_rep["source_scene_sha256"].startswith("sha256:")
+    assert assess_rep["terrain_resource_sha256"].startswith("sha256:")
+    assert assess_rep["evaluation_terrain_resource_sha256"].startswith("sha256:")
+
+
+def test_active_landing_counter_records_auxiliary_foot_clearance_and_duration():
+    """Auxiliary peak sole clearance distinguishes shallow unload from true swing without altering official hard gate."""
+    counter = _ActiveLandingCounter(num_envs=2, force_threshold=10.0, step_dt=0.02, min_effective_swing_s=0.06)
+    active = np.array([True, True], dtype=bool)
+    # 12 steps at 50 Hz:
+    # Env 0: right foot (idx=1) has early shallow unload at steps 2..4 (0.06s, peak 0.0012 m);
+    #        left foot (idx=0) swings cleanly at steps 6..10 (0.10s, peak 0.032 m).
+    # Env 1: left foot (idx=0) swings cleanly at steps 3..7 (0.10s, peak 0.028 m), right stays planted.
+    for step in range(12):
+        forces = np.full((2, 2, 3), 200.0, dtype=np.float64)
+        heights = np.zeros((2, 2), dtype=np.float64)
+        if 2 <= step <= 4:
+            forces[0, 1] = 0.0
+            heights[0, 1] = [0.0005, 0.0012, 0.0008][step - 2]
+        if 6 <= step <= 10:
+            forces[0, 0] = 0.0
+            heights[0, 0] = [0.010, 0.025, 0.032, 0.022, 0.008][step - 6]
+        if 3 <= step <= 7:
+            forces[1, 0] = 0.0
+            heights[1, 0] = [0.008, 0.020, 0.028, 0.019, 0.005][step - 3]
+        counter.update({"foot_force": forces, "foot_height": heights}, active, count_now=True)
+
+    e0 = counter.episode_metrics(0)
+    # Official hard gate still records the early right-foot sustained low-force event at t=0.04 s.
+    assert e0["first_sustained_swing_foot"] == "right"
+    assert e0["first_sustained_swing_time_s"] == pytest.approx(0.04)
+    assert e0["first_sustained_swing_duration_s"] == pytest.approx(0.06)
+    assert e0["first_sustained_swing_peak_clearance_m"] == pytest.approx(0.0012)
+    # Per-foot auxiliary metrics also capture the subsequent designated left-foot true swing.
+    assert e0["per_foot_first_sustained_swing_time_s"][0] == pytest.approx(0.12)
+    assert e0["per_foot_first_sustained_swing_duration_s"][0] == pytest.approx(0.10)
+    assert e0["per_foot_first_sustained_swing_peak_clearance_m"][0] == pytest.approx(0.032)
+
+    e1 = counter.episode_metrics(1)
+    assert e1["first_sustained_swing_foot"] == "left"
+    assert e1["first_sustained_swing_time_s"] == pytest.approx(0.06)
+    assert e1["first_sustained_swing_duration_s"] == pytest.approx(0.10)
+    assert e1["first_sustained_swing_peak_clearance_m"] == pytest.approx(0.028)
+
+    # Graceful behavior when synthetic physical dict omits foot_height.
+    counter_no_fh = _ActiveLandingCounter(num_envs=1, force_threshold=10.0, step_dt=0.02, min_effective_swing_s=0.06)
+    for step in range(5):
+        f = np.full((1, 2, 3), 200.0)
+        if 1 <= step <= 3:
+            f[0, 0] = 0.0
+        counter_no_fh.update({"foot_force": f}, np.array([True]), count_now=True)
+    em = counter_no_fh.episode_metrics(0)
+    assert em["first_sustained_swing_foot"] == "left"
+    assert em["first_sustained_swing_duration_s"] == pytest.approx(0.06)
+    assert em["first_sustained_swing_peak_clearance_m"] is None
 
 
 def test_obs_expansion_end_to_end_train_verify_export_and_manifest_restoration(tmp_path):

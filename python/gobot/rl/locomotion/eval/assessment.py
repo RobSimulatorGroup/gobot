@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from copy import deepcopy
 from dataclasses import replace
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -48,6 +49,98 @@ def fixed_commands(cfg):
     cfg.observations.actor_noise = False
     cfg.push_enabled = cfg.domain_randomization.enabled = False
     cfg.terrain_curriculum = False
+
+
+def describe_scene_terrain_resource(project_path: str | Path, scene_path: str) -> dict[str, str | None]:
+    """Return resolved scene and authored terrain resource paths with SHA-256 digests."""
+    root = Path(project_path).resolve()
+    rel_scene = str(scene_path).removeprefix('res://')
+    scene_file = (root / rel_scene).resolve()
+    if not scene_file.is_file():
+        raise FileNotFoundError(f'evaluation scene not found: {scene_path} ({scene_file})')
+    scene_bytes = scene_file.read_bytes()
+    scene_sha = f'sha256:{hashlib.sha256(scene_bytes).hexdigest()}'
+    scene_json = json.loads(scene_bytes.decode('utf-8'))
+    terrain_paths = [
+        item['__PATH__']
+        for item in scene_json.get('__EXT_RESOURCES__', [])
+        if item.get('__TYPE__') == 'TerrainGeneratorConfig'
+    ]
+    terrain_rel = str(terrain_paths[0]) if len(terrain_paths) == 1 else None
+    terrain_sha = None
+    if terrain_rel is not None:
+        terrain_file = (root / terrain_rel.removeprefix('res://')).resolve()
+        if not terrain_file.is_file():
+            raise FileNotFoundError(
+                f'terrain resource referenced by {scene_path} not found: {terrain_rel} ({terrain_file})'
+            )
+        terrain_sha = f'sha256:{hashlib.sha256(terrain_file.read_bytes()).hexdigest()}'
+    return {
+        'scene_path': str(scene_path),
+        'scene_sha256': scene_sha,
+        'terrain_resource_path': terrain_rel,
+        'terrain_resource_sha256': terrain_sha,
+    }
+
+
+def resolve_evaluation_scene_path(
+    cfg,
+    manifest,
+    *,
+    exp: Experiment,
+    terrain: str,
+    scene_path: str | None = None,
+) -> str:
+    """Resolve the authored scene for evaluation without silent terrain fallback.
+
+    - Explicit ``scene_path`` always binds directly and must exist on disk.
+    - Same-stage evaluation requires the manifest's bound ``scene_path`` to exist on disk
+      (raising ``FileNotFoundError`` if missing rather than silently falling back).
+    - Cross-stage evaluation onto ``flat`` selects the robot's unambiguous flat scene.
+    - Cross-stage evaluation onto ``rough`` (e.g. a flat policy evaluated on rough terrain)
+      requires an explicit ``scene_path`` so the target rough terrain cannot be chosen silently.
+    """
+    if terrain not in {'flat', 'rough'}:
+        raise ValueError(f"evaluation terrain must be 'flat' or 'rough', got {terrain!r}")
+    root = Path(cfg.project_path).resolve()
+    if scene_path is not None:
+        selected = str(scene_path).strip()
+        if not selected:
+            raise ValueError('explicit evaluation scene_path must be non-empty')
+        candidate = root / selected.removeprefix('res://')
+        if not candidate.is_file():
+            raise FileNotFoundError(f'explicit evaluation scene not found: {selected} ({candidate})')
+        return selected
+
+    default_terrain = 'flat' if str(exp.stage).startswith('flat') else 'rough'
+    if terrain == default_terrain:
+        manifest_scene = (
+            str(getattr(manifest, 'scene_path', '') or '').strip() if manifest is not None else ''
+        )
+        if manifest_scene:
+            candidate = root / manifest_scene.removeprefix('res://')
+            if not candidate.is_file():
+                raise FileNotFoundError(
+                    f'same-stage evaluation scene from manifest is missing: {manifest_scene} ({candidate})'
+                )
+            return manifest_scene
+        selected = str(task_config(replace(exp, stage=terrain), play=True).scene_path)
+        candidate = root / selected.removeprefix('res://')
+        if not candidate.is_file():
+            raise FileNotFoundError(f'default evaluation scene not found: {selected} ({candidate})')
+        return selected
+
+    if terrain == 'flat':
+        selected = str(task_config(replace(exp, stage='flat'), play=True).scene_path)
+        candidate = root / selected.removeprefix('res://')
+        if not candidate.is_file():
+            raise FileNotFoundError(f'flat evaluation scene not found: {selected} ({candidate})')
+        return selected
+
+    raise ValueError(
+        f'cross-stage evaluation of {exp.stage!r} policy on rough terrain requires an explicit '
+        f'scene_path (e.g. "res://g1_scene.jscn") to avoid silent terrain fallback'
+    )
 
 
 def evaluation_scene(cfg, directory, seed, *, continuous=False, speed=3., seconds=30., slope=0.):
@@ -259,7 +352,7 @@ def rank_report(report):
     return [float(report.get('stage_passed',report['passed'])),worst,average,-violation,natural,-float(np.mean([r['foot_slip_m2_s2'] for r in results]))]
 
 
-def evaluate(checkpoint, output, *, steps=None, count=None, seed=71, final=False, device='cuda:0', backend='mujoco-warp', terrain=None, slope=0., robust=False, allow_model_change=False, commands=None):
+def evaluate(checkpoint, output, *, steps=None, count=None, seed=71, final=False, device='cuda:0', backend='mujoco-warp', terrain=None, scene_path=None, slope=0., robust=False, allow_model_change=False, commands=None):
     if (steps is not None and steps < 1) or (count is not None and count < 1):
         raise ValueError('evaluation steps and environment count must be positive')
     payload=torch.load(checkpoint,map_location='cpu',weights_only=False)
@@ -277,19 +370,14 @@ def evaluate(checkpoint, output, *, steps=None, count=None, seed=71, final=False
     if robust:
         cfg.domain_randomization.enabled=True
         cfg.push_enabled=True
-    default_terrain = 'flat' if exp.stage.startswith('flat') else 'rough'
-    if (
-        terrain == default_terrain
-        and manifest is not None
-        and getattr(manifest, 'scene_path', None)
-        and (Path(cfg.project_path) / str(manifest.scene_path).removeprefix('res://')).is_file()
-    ):
-        cfg.scene_path = str(manifest.scene_path)
-    else:
-        cfg.scene_path = task_config(replace(exp, stage=terrain), play=True).scene_path
+    cfg.scene_path = resolve_evaluation_scene_path(
+        cfg, manifest, exp=exp, terrain=terrain, scene_path=scene_path
+    )
+    source_scene_meta = describe_scene_terrain_resource(cfg.project_path, cfg.scene_path)
     folder=Path(cfg.project_path)/'assets/evaluation'/Path(output).stem
     seconds=(steps or exp.eval_steps)*.02
     cfg.scene_path=evaluation_scene(cfg,folder,seed,continuous=terrain=='flat',seconds=seconds,slope=slope)
+    eval_scene_meta = describe_scene_terrain_resource(cfg.project_path, cfg.scene_path)
     is_flat=terrain=='flat'
     count=count or exp.eval_envs
     if not is_flat:
@@ -338,6 +426,13 @@ def evaluate(checkpoint, output, *, steps=None, count=None, seed=71, final=False
         if exp.recipe!='baseline' and is_flat: passed &= all(r['natural_admission']>=threshold for r in results if r['command'][0]>.2)
         report={'schema_version':1,'robot':exp.robot,'stage':terrain,'training_stage':exp.stage,'checkpoint':str(checkpoint),
                 'checkpoint_iteration':payload.get('iter'),'seed':seed,'backend':backend,
+                'source_scene_path':source_scene_meta['scene_path'],
+                'source_scene_sha256':source_scene_meta['scene_sha256'],
+                'terrain_resource_path':source_scene_meta['terrain_resource_path'],
+                'terrain_resource_sha256':source_scene_meta['terrain_resource_sha256'],
+                'evaluation_scene_path':eval_scene_meta['scene_path'],
+                'evaluation_terrain_resource_path':eval_scene_meta['terrain_resource_path'],
+                'evaluation_terrain_resource_sha256':eval_scene_meta['terrain_resource_sha256'],
                 'checkpoint_robot_digest':manifest.scene_digest,'runtime_robot_digest':runtime_digest,
                 'model_changed':manifest.scene_digest!=runtime_digest,'model_change_allowed':allow_model_change,
                 'protocol':'heldout_admission' if final else 'validation', 'slope_degrees':slope, 'robustness':robust, 'passed':bool(passed),'scenarios':results}
@@ -357,6 +452,7 @@ def main():
     p.add_argument('--seed',type=int,default=71);p.add_argument('--steps',type=int);p.add_argument('--num-envs',type=int)
     p.add_argument('--final',action='store_true');p.add_argument('--device',default='cuda:0')
     p.add_argument('--terrain',choices=('flat','rough'))
+    p.add_argument('--scene-path',default=None,help='Explicit authored scene path (e.g. res://g1_scene.jscn); required for cross-stage flat->rough evaluation')
     p.add_argument('--allow-model-change',action='store_true',help='Evaluate policy transfer to a different robot model; observations and controls must still match')
     command_args=p.add_mutually_exclusive_group()
     command_args.add_argument('--speeds',type=float,nargs='+',help='Evaluate these forward/backward speeds (m/s)')
@@ -368,7 +464,7 @@ def main():
     add_budget_arguments(p)
     a=p.parse_args();torch.set_num_threads(4)
     with evaluation_budget(a, stage='assessment'):
-        result=evaluate(a.checkpoint,a.output,steps=a.steps,count=a.num_envs,seed=a.seed,final=a.final,device=a.device,backend=a.backend,terrain=a.terrain,allow_model_change=a.allow_model_change,commands=[(speed,0.,0.) for speed in a.speeds] if a.speeds else a.commands,slope=a.slope,robust=a.robust)
+        result=evaluate(a.checkpoint,a.output,steps=a.steps,count=a.num_envs,seed=a.seed,final=a.final,device=a.device,backend=a.backend,terrain=a.terrain,scene_path=a.scene_path,allow_model_change=a.allow_model_change,commands=[(speed,0.,0.) for speed in a.speeds] if a.speeds else a.commands,slope=a.slope,robust=a.robust)
     print(json.dumps({k:v for k,v in result.items() if k!='scenarios'}))
 
 if __name__=='__main__':main()

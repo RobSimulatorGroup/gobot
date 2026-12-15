@@ -932,6 +932,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         result.update(
             command_mode=np.asarray(state.command_mode),
             joint_effort=np.asarray(state.torques),
+            foot_height=np.asarray(state.foot_height),
             foot_force=np.asarray(state.foot_contact_force),
             command=self.command_b,
             target_command=np.asarray(state.target_command),
