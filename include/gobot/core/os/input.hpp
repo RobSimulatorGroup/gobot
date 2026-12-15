@@ -125,10 +125,10 @@ private:
 
     mutable std::mutex mutex_;
 
-    bool key_pressed_[static_cast<KeyCodeUInt>(KeyCode::KeyCodeMaxNum)];
-    bool key_held_[static_cast<KeyCodeUInt>(KeyCode::KeyCodeMaxNum)];
+    bool key_pressed_[static_cast<KeyCodeUInt>(KeyCode::KeyCodeMaxNum)]{};
+    bool key_held_[static_cast<KeyCodeUInt>(KeyCode::KeyCodeMaxNum)]{};
 
-    MouseClickedState mouse_clicked_[static_cast<MouseButtonUInt>(MouseButton::ButtonMaxNum)];
+    MouseClickedState mouse_clicked_[static_cast<MouseButtonUInt>(MouseButton::ButtonMaxNum)]{};
 
     float scroll_offset_{0.0f};
 
