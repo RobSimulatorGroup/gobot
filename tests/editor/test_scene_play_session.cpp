@@ -13,6 +13,7 @@
 #include <gobot/editor/scene_play_session.hpp>
 #include <gobot/main/engine_context.hpp>
 #include <gobot/python/python_app_context.hpp>
+#include <gobot/scene/camera_3d.hpp>
 #include <gobot/scene/collision_shape_3d.hpp>
 #include <gobot/scene/joint_3d.hpp>
 #include <gobot/scene/link_3d.hpp>
@@ -1761,4 +1762,96 @@ TEST_F(TestScenePlaySession, p13c_pr2_planning_example_start_step_and_stop_in_pl
     root->SetName("EditedRoot");
     tree->GetRoot()->AddChild(root);
     context->SetSceneRoot(root, false, "res://scene.jscn");
+}
+
+TEST_F(TestScenePlaySession, p21a3_play_mode_expands_local_children_and_nested_instance_excluding_unresolved_attachments) {
+    using namespace gobot;
+
+    auto robot_scene = MakeRef<PackedScene>();
+    {
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        auto* wrist = Object::New<Node3D>();
+        wrist->SetName("Wrist");
+        robot->AddChild(wrist);
+        ASSERT_TRUE(robot_scene->Pack(robot));
+        Object::Delete(robot);
+    }
+
+    auto gripper_scene = MakeRef<PackedScene>();
+    {
+        auto* gripper = Object::New<Node3D>();
+        gripper->SetName("Gripper");
+        auto* finger = Object::New<Node3D>();
+        finger->SetName("Finger");
+        finger->SetPosition(Vector3(0.0, 0.0, 0.0));
+        gripper->AddChild(finger);
+        ASSERT_TRUE(gripper_scene->Pack(gripper));
+        Object::Delete(gripper);
+    }
+
+    Node* edited_robot = robot_scene->Instantiate();
+    ASSERT_NE(edited_robot, nullptr);
+    edited_robot->SetSceneInstance(robot_scene);
+    root->AddChild(edited_robot);
+
+    Node* edited_wrist = edited_robot->GetNodeOrNull(NodePath("Wrist"));
+    ASSERT_NE(edited_wrist, nullptr);
+    auto* local_cam = Object::New<Camera3D>();
+    local_cam->SetName("WristCam");
+    local_cam->SetFovy(static_cast<RealType>(66.0));
+    edited_wrist->AddChild(local_cam);
+
+    Node* edited_gripper = gripper_scene->Instantiate();
+    ASSERT_NE(edited_gripper, nullptr);
+    edited_gripper->SetSceneInstance(gripper_scene);
+    ASSERT_TRUE(edited_gripper->SetPropertyOverride(
+            NodePath("Finger"), "position", Variant(Vector3(0.3, 0.0, 0.0))));
+    edited_wrist->AddChild(edited_gripper);
+
+    // Attach an unresolved attachment that must stay out of Play Mode runtime clone.
+    auto ghost_scene = MakeRef<PackedScene>();
+    {
+        auto* ghost = Object::New<Node3D>();
+        ghost->SetName("GhostMount");
+        ASSERT_TRUE(ghost_scene->Pack(ghost));
+        Object::Delete(ghost);
+    }
+    UnresolvedInstanceAttachment unresolved;
+    unresolved.parent_subpath = NodePath("DeletedWrist");
+    unresolved.node_name = "GhostMount";
+    unresolved.node_type = "Node3D";
+    unresolved.reason = UnresolvedAttachmentReason::MissingParent;
+    unresolved.subtree = ghost_scene;
+    edited_robot->AddUnresolvedInstanceAttachment(std::move(unresolved));
+
+    context->MarkSceneClean();
+    ASSERT_FALSE(context->IsSceneDirty());
+
+    ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+    Node* runtime_root = session.GetRuntimeRoot();
+    ASSERT_NE(runtime_root, nullptr);
+
+    auto* runtime_cam = Object::PointerCastTo<Camera3D>(
+            runtime_root->GetNodeOrNull(NodePath("Robot/Wrist/WristCam")));
+    auto* runtime_finger = Object::PointerCastTo<Node3D>(
+            runtime_root->GetNodeOrNull(NodePath("Robot/Wrist/Gripper/Finger")));
+    ASSERT_NE(runtime_cam, nullptr);
+    ASSERT_NE(runtime_finger, nullptr);
+    EXPECT_NEAR(runtime_cam->GetFovy(), static_cast<RealType>(66.0), CMP_EPSILON);
+    EXPECT_TRUE(runtime_finger->GetPosition().isApprox(Vector3(0.3, 0.0, 0.0), 1.0e-5));
+    EXPECT_EQ(runtime_root->GetNodeOrNull(NodePath("Robot/GhostMount")), nullptr);
+    EXPECT_EQ(runtime_root->GetNodeOrNull(NodePath("Robot/DeletedWrist/GhostMount")), nullptr);
+
+    // Mutate runtime clone and stop Play Mode.
+    runtime_cam->SetFovy(static_cast<RealType>(12.0));
+    session.Stop();
+
+    // Edited scene preserves instance bindings, local children, overrides, and unresolved attachment.
+    EXPECT_EQ(edited_robot->GetSceneInstance().Get(), robot_scene.Get());
+    EXPECT_EQ(edited_gripper->GetSceneInstance().Get(), gripper_scene.Get());
+    EXPECT_TRUE(edited_gripper->HasPropertyOverride(NodePath("Finger"), "position"));
+    EXPECT_NEAR(local_cam->GetFovy(), static_cast<RealType>(66.0), CMP_EPSILON);
+    EXPECT_EQ(edited_robot->GetUnresolvedInstanceAttachments().size(), 1u);
+    EXPECT_FALSE(context->IsSceneDirty());
 }

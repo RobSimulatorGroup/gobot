@@ -875,7 +875,7 @@ void Joint3D::RestorePropertyUndoState(
     } else if (motion_mode_enabled_ && !assembly_pose_valid_) {
         CaptureAssemblyPose();
     }
-    if (!Node::IsInsideSceneInstance(this)) {
+    if (Node::FindOwningSceneInstance(this) == nullptr) {
         joint_position_ = ClampJointPosition(joint_state->joint_position);
         initial_position_ = ClampJointPosition(joint_state->initial_position);
     }

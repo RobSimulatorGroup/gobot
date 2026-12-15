@@ -16,7 +16,7 @@
 namespace gobot {
 
 inline constexpr int kSceneDocumentMinSupportedVersion = 3;
-inline constexpr int kSceneDocumentCurrentVersion = 4;
+inline constexpr int kSceneDocumentCurrentVersion = 5;
 
 enum class SceneDocumentKind {
     Scene,

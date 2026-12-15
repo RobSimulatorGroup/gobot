@@ -188,3 +188,82 @@ Before P1 is considered complete, automated C++ tests must verify all of the fol
 7. **Dangling override safety and v3 compatibility**:
    - Renaming or reparenting a descendant in the source asset produces a logged warning while preserving the unresolved override data across save/load.
    - Loading existing `.jscn` v3 fixtures migrates conservatively with zero behavioral regression.
+
+---
+
+## P2.1 Architecture: Local Child Additions Inside Scene Instances
+
+P2.1 enables attaching user-authored local children (cameras, sensors, meshes, collision shapes, or local nested scene instances such as grippers) inside an instanced scene without flattening or mutating the source asset.
+
+### 1. Ownership vs Containment (Six-Category Node Behavior Truth Table)
+
+P2.1 separates **inheritance ownership** (which scene instance owns a node's property overrides and locks its structure) from **tree containment** (whether a node sits geometrically underneath an instance root).
+
+A non-serialized runtime counter `Node::inherited_instance_depth_` tracks how many owning ancestor scene instances lie above each node (`0` means non-inherited; `> 0` means inherited from an owning ancestor instance). Instance roots keep their own depth unchanged when bound, while all existing descendants increment by `+1` on bind and decrement by `-1` on unbind (stopping at any child whose depth `<= base_depth`). This preserves inner local boundaries and nested `UnresolvedInstanceAttachment` records across outer bind/unbind transitions so outer binding is fully reversible.
+
+Four orthogonal queries govern all Scene, Command, Inspector, and Editor decisions:
+- `Node::FindOwningSceneInstance(node, scene_root)`: returns the instance root that owns overrides for `node` (`node` itself if non-inherited instance root; nearest `inherited_instance_depth_ == 0` ancestor if inherited; `nullptr` for regular nodes and local non-instance children inside an instance).
+- `Node::IsInheritedSceneInstanceNode(node, scene_root)`: `owner != nullptr && owner != node`.
+- `Node::FindEnclosingSceneInstance(node, scene_root)`: nearest strict ancestor with a valid `scene_instance_`.
+- `Node::IsLocalChildInsideSceneInstance(node, scene_root)`: `!IsInheritedSceneInstanceNode(node, scene_root) && FindEnclosingSceneInstance(node, scene_root) != nullptr`.
+- `Node::FindOutermostSceneInstance(node, scene_root)` is retained exclusively for two-stage viewport picking.
+
+| Node Category (`World -> Robot[inst] -> wrist[inh] -> ...`) | `GetSceneInstance()` | `inherited_` | `FindOwningSceneInstance` | `IsLocalChildInsideSceneInstance` | Structural Edits (Delete / Rename / Reparent) | Property Edit Channel |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Regular node (`Light`) | Invalid | `false` | `nullptr` | `false` | Allowed | Direct node property |
+| Top-level instance root (`Robot`) | `G1.jscn` | `false` | `Robot` | `false` | Allowed | `Robot` `"."` override |
+| Inherited descendant (`Robot/wrist`, source-nested `Robot/Hand[inst]/finger`) | Invalid / `Hand.jscn` | `true` | `Robot` | `false` | Blocked | `Robot` relative override |
+| Local regular child (`Robot/wrist/RGBCamera`, child `Lens`) | Invalid | `false` | `nullptr` | `true` | Allowed | Direct node property (never `Robot` override) |
+| Local nested instance root (`Robot/wrist/Gripper`) | `Gripper.jscn` | `false` | `Gripper` | `true` | Allowed | `Gripper` `"."` override |
+| Inherited descendant of local nested instance (`Robot/wrist/Gripper/finger`) | Invalid | `true` | `Gripper` | `false` | Blocked | `Gripper` relative override |
+
+### 2. Unified Scene-Layer Instance Binding
+
+Callers outside `Node` / `PackedScene` (`SceneCommand`, `EditedScene`, Python bindings) must never mutate `inherited_instance_depth_` directly:
+- **Bind (`Node::SetSceneInstance(valid_scene)`)**: binds the `PackedScene`, clears the root's own stale overrides/unresolved attachments, and increments `inherited_instance_depth_` across all descendants (while preserving inner nested instances' unresolved attachments and local boundaries).
+- **Replace reference (`Node::ReplaceSceneInstancePreservingOverrides(valid_scene)`)**: swaps only the `PackedScene` reference (e.g., on file rename) while preserving existing overrides, unresolved attachments, and the inherited/local split.
+- **Unbind (`Node::SetSceneInstance({})`)**: clears the root's own instance metadata and decrements `inherited_instance_depth_` across owned descendants (`depth > base_depth`), stopping at local child roots so outer bind/unbind is strictly reversible and restores inner local children, nested instances, and inner unresolved attachments intact.
+
+### 3. Full-Lifecycle Override Target Isolation
+
+All override write, clear, clear-all, restore, undo/redo, rebind, and shared-resource inspection paths resolve targets strictly through:
+
+```cpp
+Node* Node::ResolveOwnedOverrideTarget(const NodePath& target) const;
+```
+
+`ResolveOwnedOverrideTarget` rejects any target whose `FindOwningSceneInstance(candidate, this) != this`. If a source asset deletes an inherited node (`wrist/Camera`) and the user attaches a local child with the same name (`wrist/Camera`), existing dangling overrides—including across delete warning + Undo—remain `Unresolved` and can never overwrite the local child.
+
+### 4. `.jscn` v5 Format, Strict `parent_subpath`, and Unresolved Attachments
+
+- `SceneState::NodeData` adds an optional `NodePath parent_subpath` (empty for ordinary parents; `"."` or normalized relative path such as `"pelvis/wrist_link"` when attached inside a scene instance).
+- **Uniform v5 write, v3/v4 read**: All newly saved `.jscn` and `.jres` files write `__VERSION__: 5` (`kSceneDocumentCurrentVersion`), omitting `parent_subpath` whenever empty. Older v4-only loaders fail explicitly instead of silently ignoring `parent_subpath` and mis-attaching local children under the instance root; existing v3 and v4 `.jscn`/`.jres` assets continue loading via in-memory `v3 → v4 → v5` migration without mutating files on disk. Historical asset migration is deferred to a separate pass.
+- **Strict path validation**: `parent_subpath` rejects `".."`, empty segments, absolute paths, and subnames **before** path simplification.
+- **Legacy v3/v4 migration**: `MigrateV4ToV5` rejects explicit `parent_subpath` in v4 documents while migrating any legacy v3/v4 node whose `parent` directly points to an instance node to `parent_subpath = "."` (and assigning a deterministic collision-free `@<Type>@legacy_<index>` name when the legacy node had no name).
+- **Canonical name parity**: `Node::NormalizeSerializedNodeName` is shared by `InheritedPropertyCache::Build` and `PackedScene::Instantiate()` (both ordinary children and local mounts, preserving engine-generated `@Name@N` siblings across `Authoring` and `ExpandInstances`).
+- **Unresolved attachments**: When `parent_subpath` fails to resolve (`MissingParent`) or collides with an existing sibling (`NameConflict`), the failed local subtree is **not instantiated**; its `SceneState` slice is preserved on the instance root as an `UnresolvedInstanceAttachment` (semantic lossless preservation across `PackMode::Authoring` saves, excluded from the active tree, `ExpandInstances`, Play Mode, and physics compilation).
+
+### 5. Parse-Before-Instantiate & Strictly Paired Bulk Property Restore
+
+During `PackedScene::Instantiate()`, host instances and their inherited trees are constructed first; `parent_subpath` attachments are validated against the host via `ResolveOwnedOverrideTarget` and sibling name availability **before** instantiating local subtrees. Failed local subtrees are sliced directly from `SceneState` without ever creating nodes or firing `OnSceneInstantiated()`.
+
+Before mounting valid local subtrees, each host instance collects a fixed list of its own inherited subtree nodes and wraps `OnBeforeBulkPropertyRestore()` / `OnAfterBulkPropertyRestore()` in an RAII guard (`ScopedBulkPropertyRestore`, destroyed before node cleanup on any failure exit)—guaranteeing strict 1:1 Before/After pairing across both success and error paths. All `OnSceneInstantiated()` callbacks for validated local children are deferred until after the entire hierarchy is mounted and bulk-restored so local nodes always observe their actual parent.
+
+### 6. Physics Compilation Boundary for Local Attachments
+
+| Local Attachment Type | P2.1 Support Scope |
+| --- | --- |
+| `Camera3D` | Fully supported |
+| `Sensor3D` | Fully supported (verified owning link attachment) |
+| `MeshInstance3D` | Fully supported |
+| `CollisionShape3D` | Supported (verified owning link collision attachment) |
+| Independent `Robot3D` gripper instance | Supported for scene composition, hierarchy follow in authoring/display, and independent `PhysicsRobotSnapshot` compilation (per [`physics_scene_compiler.cpp`](../src/gobot/physics/physics_scene_compiler.cpp)) |
+| Rigid dynamic coupling between two separate `Robot3D`s | Out of scope for P2.1; deferred to an explicit robot-to-robot joint/assembly mechanism |
+
+### 7. Implementation Milestones
+
+- [x] **P2.1a-1**: Ownership model, six-category truth table doc, unified instance binding, full-lifecycle `ResolveOwnedOverrideTarget` isolation & regression tests.
+- [x] **P2.1a-2**: `.jscn` v5 format (uniform v5 write with v3/v4 in-memory migration), strict `parent_subpath` validation & v4→v5 migration, `UnresolvedInstanceAttachment` slicing, `InheritedPropertyCache` path reservation & nested scene tests.
+- [x] **P2.1a-3**: Parse-before-instantiate lifecycle, strictly paired bulk property restore, Motion-mode zero double-offset, Play `ExpandInstances`, and physics compilation boundary tests.
+- [x] **P2.1a-4**: Reversible multi-layer `inherited_instance_depth_` ownership, unified `NormalizeSerializedNodeName` cache/tree parity and `@` generated name preservation, RAII bulk restore guard, parented `OnSceneInstantiated()` timing, legacy unnamed migration, and `InstantiationContext` decomposition.
+- [ ] **P2.1b**: `SceneCommand` local child editing, `DeleteUnresolvedAttachmentCommand` / `ReattachUnresolvedAttachmentCommand`, Editor SceneTree/Inspector/Viewport updates, shared-resource lock, and Python bindings.

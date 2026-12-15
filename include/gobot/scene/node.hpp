@@ -296,14 +296,22 @@ public:
 
     void SetSceneInstance(const Ref<PackedScene>& scene);
     Ref<PackedScene> GetSceneInstance() const;
+    [[nodiscard]] bool IsInheritedFromSceneInstance() const;
+    static std::string NormalizeSerializedNodeName(const std::string& raw_name);
 
     static Node* FindOutermostSceneInstance(Node* node, const Node* scene_root = nullptr);
     static const Node* FindOutermostSceneInstance(const Node* node, const Node* scene_root = nullptr);
+    static Node* FindOwningSceneInstance(Node* node, const Node* scene_root = nullptr);
+    static const Node* FindOwningSceneInstance(const Node* node, const Node* scene_root = nullptr);
+    static Node* FindEnclosingSceneInstance(Node* node, const Node* scene_root = nullptr);
+    static const Node* FindEnclosingSceneInstance(const Node* node, const Node* scene_root = nullptr);
     static bool IsInsideSceneInstance(const Node* node, const Node* scene_root = nullptr);
     static bool IsInheritedSceneInstanceNode(const Node* node, const Node* scene_root = nullptr);
+    static bool IsLocalChildInsideSceneInstance(const Node* node, const Node* scene_root = nullptr);
     static SceneInstanceOverrideTarget ResolvePropertyOverrideTarget(
             Node* node,
             const Node* scene_root = nullptr);
+    Node* ResolveOwnedOverrideTarget(const NodePath& target) const;
 
     bool SetPropertyOverride(const NodePath& target, const std::string& property, const Variant& value);
     bool ClearPropertyOverride(const NodePath& target, const std::string& property);
@@ -325,6 +333,20 @@ public:
             Variant* out_value) const;
     [[nodiscard]] const std::vector<PropertyOverride>& GetPropertyOverrides() const;
     void ClearAllPropertyOverrides();
+
+    [[nodiscard]] const std::vector<UnresolvedInstanceAttachment>& GetUnresolvedInstanceAttachments() const;
+    bool TryGetUnresolvedInstanceAttachment(
+            std::uint64_t attachment_id,
+            UnresolvedInstanceAttachment* out_attachment) const;
+    std::uint64_t AddUnresolvedInstanceAttachment(UnresolvedInstanceAttachment attachment);
+    bool RemoveUnresolvedInstanceAttachment(
+            std::uint64_t attachment_id,
+            UnresolvedInstanceAttachment* out_removed = nullptr,
+            std::size_t* out_index = nullptr);
+    bool InsertUnresolvedInstanceAttachment(
+            std::size_t index,
+            UnresolvedInstanceAttachment attachment);
+    void ClearUnresolvedInstanceAttachments();
 
     void SetScript(const Ref<PythonScript>& script);
     Ref<PythonScript> GetScript() const;
@@ -405,9 +427,15 @@ private:
     bool detached_owned_by_caller_ = false;
     bool deleted_in_undo_ = false;
     mutable NodePath path_cache_;
+    std::uint32_t inherited_instance_depth_ = 0;
     Ref<PackedScene> scene_instance_;
     std::unique_ptr<std::vector<PropertyOverride>> scene_instance_overrides_;
+    std::unique_ptr<std::vector<UnresolvedInstanceAttachment>> scene_instance_unresolved_attachments_;
     Ref<PythonScript> script_;
+
+    void BindInstantiatedSceneInstance(const Ref<PackedScene>& scene);
+    static void IncrementDescendantInheritedDepth(Node* root);
+    static void DecrementOwnedInheritedDepth(Node* root, std::uint32_t base_depth);
 
     static bool ApplyValidatedOverrideValue(
             Node* target_node,

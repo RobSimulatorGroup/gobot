@@ -9,6 +9,7 @@
 #include "gobot/scene/node.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <queue>
@@ -1111,23 +1112,96 @@ bool Node::IsPhysicsProcessing() const {
     return false;
 }
 
+void Node::IncrementDescendantInheritedDepth(Node* root) {
+    if (root == nullptr) {
+        return;
+    }
+    for (std::size_t i = 0; i < root->GetChildCount(); ++i) {
+        Node* child = root->GetChild(static_cast<int>(i));
+        if (child == nullptr) {
+            continue;
+        }
+        ++child->inherited_instance_depth_;
+        IncrementDescendantInheritedDepth(child);
+    }
+}
+
+void Node::DecrementOwnedInheritedDepth(Node* root, std::uint32_t base_depth) {
+    if (root == nullptr) {
+        return;
+    }
+    for (std::size_t i = 0; i < root->GetChildCount(); ++i) {
+        Node* child = root->GetChild(static_cast<int>(i));
+        if (child == nullptr || child->inherited_instance_depth_ <= base_depth) {
+            // Reached a local child root added after this instance was bound; stop so its
+            // own local/nested ownership remains untouched.
+            continue;
+        }
+        --child->inherited_instance_depth_;
+        DecrementOwnedInheritedDepth(child, base_depth);
+    }
+}
+
+void Node::BindInstantiatedSceneInstance(const Ref<PackedScene>& scene) {
+    const bool had_instance = scene_instance_.IsValid();
+    scene_instance_ = scene;
+    scene_instance_overrides_.reset();
+    scene_instance_unresolved_attachments_.reset();
+    if (had_instance) {
+        DecrementOwnedInheritedDepth(this, inherited_instance_depth_);
+    }
+    if (scene_instance_.IsValid()) {
+        IncrementDescendantInheritedDepth(this);
+    }
+}
+
 void Node::SetSceneInstance(const Ref<PackedScene>& scene) {
     if (scene_instance_.Get() == scene.Get()) {
         return;
     }
-    scene_instance_ = scene;
-    scene_instance_overrides_.reset();
+    BindInstantiatedSceneInstance(scene);
 }
 
 void Node::ReplaceSceneInstancePreservingOverrides(const Ref<PackedScene>& scene) {
+    if (!scene.IsValid()) {
+        BindInstantiatedSceneInstance({});
+        return;
+    }
+    const bool had_instance = scene_instance_.IsValid();
     scene_instance_ = scene;
-    if (!scene_instance_.IsValid()) {
-        scene_instance_overrides_.reset();
+    if (!had_instance) {
+        IncrementDescendantInheritedDepth(this);
     }
 }
 
 Ref<PackedScene> Node::GetSceneInstance() const {
     return scene_instance_;
+}
+
+bool Node::IsInheritedFromSceneInstance() const {
+    return inherited_instance_depth_ > 0;
+}
+
+std::string Node::NormalizeSerializedNodeName(const std::string& raw_name) {
+    if (raw_name.empty()) {
+        return {};
+    }
+    static const char* const kInvalidChars[] = {".", ":", "@", "/", "\\", " "};
+    bool valid_exact = true;
+    for (const char* invalid : kInvalidChars) {
+        if (invalid[0] != '@' && raw_name.find(invalid) != std::string::npos) {
+            valid_exact = false;
+            break;
+        }
+    }
+    if (valid_exact) {
+        return raw_name;
+    }
+    std::string sanitized = raw_name;
+    for (const char* invalid : kInvalidChars) {
+        sanitized = ReplaceAll(sanitized, invalid, "");
+    }
+    return sanitized;
 }
 
 const Node* Node::FindOutermostSceneInstance(const Node* node, const Node* scene_root) {
@@ -1159,33 +1233,109 @@ Node* Node::FindOutermostSceneInstance(Node* node, const Node* scene_root) {
             FindOutermostSceneInstance(static_cast<const Node*>(node), scene_root));
 }
 
+const Node* Node::FindOwningSceneInstance(const Node* node, const Node* scene_root) {
+    if (node == nullptr) {
+        return nullptr;
+    }
+    if (scene_root != nullptr && node != scene_root && !scene_root->IsAncestorOf(node)) {
+        return nullptr;
+    }
+    if (node->inherited_instance_depth_ == 0) {
+        return node->scene_instance_.IsValid() ? node : nullptr;
+    }
+    if (node == scene_root) {
+        return nullptr;
+    }
+    for (const Node* current = node->parent_; current != nullptr; current = current->parent_) {
+        if (current->inherited_instance_depth_ == 0) {
+            return current->scene_instance_.IsValid() ? current : nullptr;
+        }
+        if (current == scene_root) {
+            break;
+        }
+    }
+    return nullptr;
+}
+
+Node* Node::FindOwningSceneInstance(Node* node, const Node* scene_root) {
+    return const_cast<Node*>(
+            FindOwningSceneInstance(static_cast<const Node*>(node), scene_root));
+}
+
+const Node* Node::FindEnclosingSceneInstance(const Node* node, const Node* scene_root) {
+    if (node == nullptr || node == scene_root) {
+        return nullptr;
+    }
+    if (scene_root != nullptr && !scene_root->IsAncestorOf(node)) {
+        return nullptr;
+    }
+    for (const Node* current = node->parent_; current != nullptr; current = current->parent_) {
+        if (current->scene_instance_.IsValid()) {
+            return current;
+        }
+        if (current == scene_root) {
+            break;
+        }
+    }
+    return nullptr;
+}
+
+Node* Node::FindEnclosingSceneInstance(Node* node, const Node* scene_root) {
+    return const_cast<Node*>(
+            FindEnclosingSceneInstance(static_cast<const Node*>(node), scene_root));
+}
+
 bool Node::IsInsideSceneInstance(const Node* node, const Node* scene_root) {
     return FindOutermostSceneInstance(node, scene_root) != nullptr;
 }
 
 bool Node::IsInheritedSceneInstanceNode(const Node* node, const Node* scene_root) {
-    const Node* outermost = FindOutermostSceneInstance(node, scene_root);
-    return outermost != nullptr && outermost != node;
+    const Node* owner = FindOwningSceneInstance(node, scene_root);
+    return owner != nullptr && owner != node;
+}
+
+bool Node::IsLocalChildInsideSceneInstance(const Node* node, const Node* scene_root) {
+    return node != nullptr &&
+           !IsInheritedSceneInstanceNode(node, scene_root) &&
+           FindEnclosingSceneInstance(node, scene_root) != nullptr;
 }
 
 SceneInstanceOverrideTarget Node::ResolvePropertyOverrideTarget(
         Node* node,
         const Node* scene_root) {
     SceneInstanceOverrideTarget resolved;
-    Node* outermost = FindOutermostSceneInstance(node, scene_root);
-    if (outermost == nullptr) {
+    Node* owner = FindOwningSceneInstance(node, scene_root);
+    if (owner == nullptr) {
         return resolved;
     }
 
-    const NodePath relative_path = outermost->GetPathTo(node);
+    const NodePath relative_path = owner->GetPathTo(node);
     NodePath normalized_path;
     if (!PackedScene::NormalizeOverrideTarget(relative_path, &normalized_path)) {
         return resolved;
     }
 
-    resolved.instance_root = outermost;
+    resolved.instance_root = owner;
     resolved.target_path = std::move(normalized_path);
     return resolved;
+}
+
+Node* Node::ResolveOwnedOverrideTarget(const NodePath& target) const {
+    if (!scene_instance_.IsValid() || IsInheritedSceneInstanceNode(this)) {
+        return nullptr;
+    }
+    NodePath normalized_target;
+    if (!PackedScene::NormalizeOverrideTarget(target, &normalized_target)) {
+        return nullptr;
+    }
+    Node* candidate = GetNodeOrNull(normalized_target);
+    if (candidate == nullptr) {
+        return nullptr;
+    }
+    if (FindOwningSceneInstance(candidate, this) != this) {
+        return nullptr;
+    }
+    return candidate;
 }
 
 bool Node::SetPropertyOverride(
@@ -1198,12 +1348,12 @@ bool Node::SetPropertyOverride(
                   GetName());
         return false;
     }
-    if (const Node* outermost = FindOutermostSceneInstance(this);
-        outermost != nullptr && outermost != this) {
-        LOG_ERROR("Cannot set property override '{}' on nested scene instance '{}': overrides must be authored on outermost scene instance '{}' (use Node::ResolvePropertyOverrideTarget).",
+    if (IsInheritedSceneInstanceNode(this)) {
+        const Node* owner = FindOwningSceneInstance(this);
+        LOG_ERROR("Cannot set property override '{}' on inherited scene instance '{}': overrides must be authored on owning scene instance '{}' (use Node::ResolvePropertyOverrideTarget).",
                   property,
                   GetName(),
-                  outermost->GetName());
+                  owner != nullptr ? owner->GetName() : std::string());
         return false;
     }
     if (property.empty() || property == "name") {
@@ -1221,12 +1371,19 @@ bool Node::SetPropertyOverride(
         return false;
     }
 
-    Node* target_node = GetNodeOrNull(normalized_target);
+    Node* target_node = ResolveOwnedOverrideTarget(normalized_target);
     if (target_node == nullptr) {
-        LOG_ERROR("Cannot set property override '{}' on missing target '{}' in scene instance '{}'.",
-                  property,
-                  normalized_target,
-                  GetName());
+        if (GetNodeOrNull(normalized_target) != nullptr) {
+            LOG_ERROR("Cannot set property override '{}' on local non-inherited target '{}' in scene instance '{}'.",
+                      property,
+                      normalized_target,
+                      GetName());
+        } else {
+            LOG_ERROR("Cannot set property override '{}' on missing target '{}' in scene instance '{}'.",
+                      property,
+                      normalized_target,
+                      GetName());
+        }
         return false;
     }
 
@@ -1305,12 +1462,12 @@ bool Node::ClearPropertyOverride(const NodePath& target, const std::string& prop
     if (!scene_instance_.IsValid() || !scene_instance_overrides_ || property.empty()) {
         return false;
     }
-    if (const Node* outermost = FindOutermostSceneInstance(this);
-        outermost != nullptr && outermost != this) {
-        LOG_ERROR("Cannot clear property override '{}' on nested scene instance '{}': overrides are owned by outermost scene instance '{}'.",
+    if (IsInheritedSceneInstanceNode(this)) {
+        const Node* owner = FindOwningSceneInstance(this);
+        LOG_ERROR("Cannot clear property override '{}' on inherited scene instance '{}': overrides are owned by owning scene instance '{}'.",
                   property,
                   GetName(),
-                  outermost->GetName());
+                  owner != nullptr ? owner->GetName() : std::string());
         return false;
     }
 
@@ -1330,7 +1487,7 @@ bool Node::ClearPropertyOverride(const NodePath& target, const std::string& prop
     }
 
     if (it->status == PropertyOverrideStatus::Applied) {
-        if (Node* target_node = GetNodeOrNull(normalized_target); target_node != nullptr) {
+        if (Node* target_node = ResolveOwnedOverrideTarget(normalized_target); target_node != nullptr) {
             std::string edit_error;
             if (!target_node->CanEditProperty(property, &edit_error)) {
                 LOG_ERROR("Cannot clear property override '{}' on target '{}' in scene instance '{}': {}",
@@ -1348,7 +1505,7 @@ bool Node::ClearPropertyOverride(const NodePath& target, const std::string& prop
         scene_instance_overrides_.reset();
     }
 
-    if (Node* target_node = GetNodeOrNull(normalized_target); target_node != nullptr) {
+    if (Node* target_node = ResolveOwnedOverrideTarget(normalized_target); target_node != nullptr) {
         const Type target_type = Object::GetDerivedTypeByInstance(Instance(target_node));
         const Property reflected = target_type.get_property(property);
         const PropertyInfo info = GetNodePropertyInfo(reflected);
@@ -1450,11 +1607,11 @@ const std::vector<PropertyOverride>& Node::GetPropertyOverrides() const {
 }
 
 void Node::ClearAllPropertyOverrides() {
-    if (const Node* outermost = FindOutermostSceneInstance(this);
-        outermost != nullptr && outermost != this) {
-        LOG_ERROR("Cannot clear property overrides on nested scene instance '{}': overrides are owned by outermost scene instance '{}'.",
+    if (IsInheritedSceneInstanceNode(this)) {
+        const Node* owner = FindOwningSceneInstance(this);
+        LOG_ERROR("Cannot clear property overrides on inherited scene instance '{}': overrides are owned by owning scene instance '{}'.",
                   GetName(),
-                  outermost->GetName());
+                  owner != nullptr ? owner->GetName() : std::string());
         return;
     }
     if (!scene_instance_overrides_) {
@@ -1486,7 +1643,7 @@ void Node::ClearAllPropertyOverrides() {
     std::vector<PendingPropertyRestore> collected_restores;
     USING_ENUM_BITWISE_OPERATORS;
     for (const auto& group : groups) {
-        Node* target_node = GetNodeOrNull(group.target);
+        Node* target_node = ResolveOwnedOverrideTarget(group.target);
         if (target_node == nullptr) {
             continue;
         }
@@ -1529,6 +1686,120 @@ void Node::ClearAllPropertyOverrides() {
         restore.target_node->Set(restore.property, std::move(restore.value));
     }
     NotifySubtreeAfterBulkPropertyRestore(this);
+}
+
+const std::vector<UnresolvedInstanceAttachment>& Node::GetUnresolvedInstanceAttachments() const {
+    static const std::vector<UnresolvedInstanceAttachment> kEmptyAttachments;
+    if (!scene_instance_unresolved_attachments_) {
+        return kEmptyAttachments;
+    }
+    return *scene_instance_unresolved_attachments_;
+}
+
+bool Node::TryGetUnresolvedInstanceAttachment(
+        std::uint64_t attachment_id,
+        UnresolvedInstanceAttachment* out_attachment) const {
+    if (out_attachment != nullptr) {
+        *out_attachment = {};
+    }
+    if (attachment_id == 0 || !scene_instance_unresolved_attachments_) {
+        return false;
+    }
+    const auto it = std::find_if(
+            scene_instance_unresolved_attachments_->begin(),
+            scene_instance_unresolved_attachments_->end(),
+            [attachment_id](const UnresolvedInstanceAttachment& entry) {
+                return entry.id == attachment_id;
+            });
+    if (it == scene_instance_unresolved_attachments_->end()) {
+        return false;
+    }
+    if (out_attachment != nullptr) {
+        *out_attachment = *it;
+    }
+    return true;
+}
+
+std::uint64_t Node::AddUnresolvedInstanceAttachment(UnresolvedInstanceAttachment attachment) {
+    static std::atomic<std::uint64_t> s_next_attachment_id{1};
+    if (attachment.id == 0) {
+        attachment.id = s_next_attachment_id.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (!scene_instance_unresolved_attachments_) {
+        scene_instance_unresolved_attachments_ =
+                std::make_unique<std::vector<UnresolvedInstanceAttachment>>();
+    }
+    const std::uint64_t assigned_id = attachment.id;
+    scene_instance_unresolved_attachments_->push_back(std::move(attachment));
+    return assigned_id;
+}
+
+bool Node::RemoveUnresolvedInstanceAttachment(
+        std::uint64_t attachment_id,
+        UnresolvedInstanceAttachment* out_removed,
+        std::size_t* out_index) {
+    if (out_removed != nullptr) {
+        *out_removed = {};
+    }
+    if (out_index != nullptr) {
+        *out_index = 0;
+    }
+    if (attachment_id == 0 || !scene_instance_unresolved_attachments_) {
+        return false;
+    }
+    const auto it = std::find_if(
+            scene_instance_unresolved_attachments_->begin(),
+            scene_instance_unresolved_attachments_->end(),
+            [attachment_id](const UnresolvedInstanceAttachment& entry) {
+                return entry.id == attachment_id;
+            });
+    if (it == scene_instance_unresolved_attachments_->end()) {
+        return false;
+    }
+    const std::size_t idx = static_cast<std::size_t>(
+            std::distance(scene_instance_unresolved_attachments_->begin(), it));
+    if (out_index != nullptr) {
+        *out_index = idx;
+    }
+    if (out_removed != nullptr) {
+        *out_removed = std::move(*it);
+    }
+    scene_instance_unresolved_attachments_->erase(it);
+    if (scene_instance_unresolved_attachments_->empty()) {
+        scene_instance_unresolved_attachments_.reset();
+    }
+    return true;
+}
+
+bool Node::InsertUnresolvedInstanceAttachment(
+        std::size_t index,
+        UnresolvedInstanceAttachment attachment) {
+    if (attachment.id == 0) {
+        AddUnresolvedInstanceAttachment(std::move(attachment));
+        return true;
+    }
+    if (!scene_instance_unresolved_attachments_) {
+        scene_instance_unresolved_attachments_ =
+                std::make_unique<std::vector<UnresolvedInstanceAttachment>>();
+    }
+    const bool duplicate_id = std::any_of(
+            scene_instance_unresolved_attachments_->begin(),
+            scene_instance_unresolved_attachments_->end(),
+            [id = attachment.id](const UnresolvedInstanceAttachment& entry) {
+                return entry.id == id;
+            });
+    if (duplicate_id) {
+        return false;
+    }
+    const std::size_t clamped_index = std::min(index, scene_instance_unresolved_attachments_->size());
+    scene_instance_unresolved_attachments_->insert(
+            scene_instance_unresolved_attachments_->begin() + static_cast<std::ptrdiff_t>(clamped_index),
+            std::move(attachment));
+    return true;
+}
+
+void Node::ClearUnresolvedInstanceAttachments() {
+    scene_instance_unresolved_attachments_.reset();
 }
 
 void Node::ReapplyTargetProperties(
@@ -1789,12 +2060,12 @@ bool Node::RestorePropertyOverrideRecord(const PropertyOverride& record) {
                   GetName());
         return false;
     }
-    if (const Node* outermost = FindOutermostSceneInstance(this);
-        outermost != nullptr && outermost != this) {
-        LOG_ERROR("Cannot restore property override '{}' on nested scene instance '{}': overrides are owned by outermost scene instance '{}'.",
+    if (IsInheritedSceneInstanceNode(this)) {
+        const Node* owner = FindOwningSceneInstance(this);
+        LOG_ERROR("Cannot restore property override '{}' on inherited scene instance '{}': overrides are owned by owning scene instance '{}'.",
                   record.property,
                   GetName(),
-                  outermost->GetName());
+                  owner != nullptr ? owner->GetName() : std::string());
         return false;
     }
     if (record.property.empty() || record.property == "name") {
@@ -1806,7 +2077,7 @@ bool Node::RestorePropertyOverrideRecord(const PropertyOverride& record) {
         return false;
     }
 
-    Node* target_node = GetNodeOrNull(normalized_target);
+    Node* target_node = ResolveOwnedOverrideTarget(normalized_target);
     if (target_node == nullptr) {
         StorePropertyOverrideRecord(
                 normalized_target,
@@ -2036,7 +2307,7 @@ void Node::RestorePropertyUndoState(
         const std::string& property_name,
         const NodePropertyUndoState& state) {
     (void)property_name;
-    if (Node::IsInsideSceneInstance(this)) {
+    if (Node::FindOwningSceneInstance(this) != nullptr) {
         return;
     }
     const auto* dep_state = dynamic_cast<const DependentPropertiesUndoState*>(&state);

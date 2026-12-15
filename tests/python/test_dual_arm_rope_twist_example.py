@@ -873,10 +873,13 @@ def test_authored_task_is_visible_and_runtime_driven() -> None:
 
 def test_legacy_v3_scene_migrates_in_memory_with_identical_artifact() -> None:
     builder = _builder()
-    v4_document = json.loads(SCENE.read_text(encoding="utf-8"))
-    assert v4_document["__VERSION__"] == 4
+    current_document = json.loads(SCENE.read_text(encoding="utf-8"))
+    assert current_document["__VERSION__"] == 5
 
-    v3_document = json.loads(json.dumps(v4_document))
+    v4_document = json.loads(json.dumps(current_document))
+    v4_document["__VERSION__"] = 4
+
+    v3_document = json.loads(json.dumps(current_document))
     v3_document["__VERSION__"] = 3
     stripped_joints = 0
     for node in v3_document["__NODES__"]:
@@ -885,33 +888,35 @@ def test_legacy_v3_scene_migrates_in_memory_with_identical_artifact() -> None:
             stripped_joints += 1
     assert stripped_joints == 18
 
-    with tempfile.TemporaryDirectory(prefix="gobot-rope-twist-v3-") as temporary:
-        output = Path(temporary)
-        builder._stage_project(output)
-        legacy_path = output / SCENE.name
-        legacy_text = json.dumps(v3_document, indent=4, ensure_ascii=True) + "\n"
-        legacy_path.write_text(legacy_text, encoding="utf-8")
+    current_artifact = _artifact()
+    current_model = mujoco.MjModel.from_xml_string(current_artifact.mujoco.content)
 
-        context = gobot.app.create_context()
-        try:
-            context.set_project_path(str(output))
-            context.load_scene("res://" + SCENE.name)
-            v3_artifact = CompiledMuJoCoIpcArtifact.from_context(context)
-        finally:
-            context.clear_scene()
+    for label, legacy_document in (("v3", v3_document), ("v4", v4_document)):
+        with tempfile.TemporaryDirectory(prefix=f"gobot-rope-twist-{label}-") as temporary:
+            output = Path(temporary)
+            builder._stage_project(output)
+            legacy_path = output / SCENE.name
+            legacy_text = json.dumps(legacy_document, indent=4, ensure_ascii=True) + "\n"
+            legacy_path.write_text(legacy_text, encoding="utf-8")
 
-        # In-memory v3 -> v4 migration must never overwrite the v3 file on disk.
-        assert legacy_path.read_text(encoding="utf-8") == legacy_text
+            context = gobot.app.create_context()
+            try:
+                context.set_project_path(str(output))
+                context.load_scene("res://" + SCENE.name)
+                legacy_artifact = CompiledMuJoCoIpcArtifact.from_context(context)
+            finally:
+                context.clear_scene()
 
-    v4_artifact = _artifact()
-    assert v3_artifact.mujoco.dimensions == v4_artifact.mujoco.dimensions
-    v3_model = mujoco.MjModel.from_xml_string(v3_artifact.mujoco.content)
-    v4_model = mujoco.MjModel.from_xml_string(v4_artifact.mujoco.content)
-    np.testing.assert_allclose(v3_model.qpos0, v4_model.qpos0, rtol=0.0, atol=1e-7)
-    np.testing.assert_allclose(v3_model.body_pos, v4_model.body_pos, rtol=0.0, atol=1e-7)
-    np.testing.assert_allclose(v3_model.body_quat, v4_model.body_quat, rtol=0.0, atol=1e-7)
-    np.testing.assert_allclose(v3_model.jnt_pos, v4_model.jnt_pos, rtol=0.0, atol=1e-7)
-    np.testing.assert_allclose(v3_model.jnt_axis, v4_model.jnt_axis, rtol=0.0, atol=1e-7)
+            # In-memory v3/v4 -> v5 migration must never overwrite the legacy file on disk.
+            assert legacy_path.read_text(encoding="utf-8") == legacy_text
+
+        assert legacy_artifact.mujoco.dimensions == current_artifact.mujoco.dimensions
+        legacy_model = mujoco.MjModel.from_xml_string(legacy_artifact.mujoco.content)
+        np.testing.assert_allclose(legacy_model.qpos0, current_model.qpos0, rtol=0.0, atol=1e-7)
+        np.testing.assert_allclose(legacy_model.body_pos, current_model.body_pos, rtol=0.0, atol=1e-7)
+        np.testing.assert_allclose(legacy_model.body_quat, current_model.body_quat, rtol=0.0, atol=1e-7)
+        np.testing.assert_allclose(legacy_model.jnt_pos, current_model.jnt_pos, rtol=0.0, atol=1e-7)
+        np.testing.assert_allclose(legacy_model.jnt_axis, current_model.jnt_axis, rtol=0.0, atol=1e-7)
 
 
 def main() -> int:
