@@ -823,6 +823,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
 
     def _limit_running_commands(self):
         if not self.cfg_obj.running_terrain_types:
+            self._running_allowed_mask = None
             return
         allowed = running_terrain_allowed_mask(
             self._spawn_type_cols,
@@ -830,8 +831,22 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             allowed_types=self.cfg_obj.running_terrain_types,
             max_running_level=self.cfg_obj.max_running_terrain_level,
         )
+        self._running_allowed_mask = np.asarray(allowed, dtype=bool)
         self.backend.state.command[~allowed, 0] = np.minimum(self.backend.state.command[~allowed, 0], 1.2)
-        self.backend.state.command_is_run_env[~allowed] = False
+        run_flags = self.backend.state.command_is_run_env
+        if getattr(run_flags, "flags", None) is not None and run_flags.flags.writeable:
+            run_flags[~allowed] = False
+
+    def _effective_run_env_mask(self, state=None) -> np.ndarray:
+        source = self.backend.state if state is None else state
+        mask = np.asarray(
+            getattr(source, "command_is_run_env", np.zeros(self.num_envs, dtype=bool)),
+            dtype=bool,
+        )
+        allowed = getattr(self, "_running_allowed_mask", None)
+        if allowed is not None:
+            return mask & allowed
+        return mask
 
     def _update_gait_clock_external_snapshot(
         self,
@@ -1040,7 +1055,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             "/velocity/command_vy": np.asarray(float(np.mean(command[:, 1])), dtype=np.float32),
             "/velocity/command_yaw": np.asarray(float(np.mean(command[:, 2])), dtype=np.float32),
             "/velocity/run_env_ratio": np.asarray(
-                float(np.mean(self.backend.state.command_is_run_env)), dtype=np.float32
+                float(np.mean(self._effective_run_env_mask())), dtype=np.float32
             ),
         }
 
@@ -1728,10 +1743,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             "trunk_head_collision",
             weights[15] * np.asarray(state.trunk_head_collision_count, dtype=np.float32),
         )
-        run_mask = np.asarray(
-            getattr(state, "command_is_run_env", np.zeros(self.num_envs, dtype=bool)),
-            dtype=bool,
-        )
+        run_mask = self._effective_run_env_mask(state)
         if "run_progress" in self._reward_term_names:
             progress_index = self._reward_term_names.index("run_progress")
             run_progress = np.clip(

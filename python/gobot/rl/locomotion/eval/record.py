@@ -11,7 +11,7 @@ from PIL import Image, ImageDraw
 from gobot.rl.checkpoint_policy import CheckpointPolicy
 from gobot.rl.policy import policy_manifest_from_checkpoint
 from gobot.rl.locomotion import make_velocity_env
-from gobot.rl.locomotion.manifest import validate_policy
+from gobot.rl.locomotion.manifest import apply_manifest_runtime_overrides, validate_policy
 from ..presets import Experiment, task_config
 from .assessment import fixed_commands, evaluation_scene
 from ..ops.evaluation_budget import add_budget_arguments, evaluation_budget
@@ -40,8 +40,12 @@ def main():
 def record(args):
     torch.set_num_threads(4)
     payload = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
+    manifest = policy_manifest_from_checkpoint(payload)
+    if manifest is None:
+        raise ValueError('checkpoint has no Gobot policy manifest')
     experiment = Experiment(**payload['infos']['experiment'])
     cfg = task_config(experiment, play=True)
+    apply_manifest_runtime_overrides(cfg, manifest, play=True, restore_scene_path=True)
     fixed_commands(cfg)
     cfg.scene_path = evaluation_scene(cfg, Path(cfg.project_path)/'assets/evaluation/video', args.seed,
         continuous=args.continuous, speed=max(args.speed,3.), seconds=args.seconds)
@@ -50,7 +54,6 @@ def record(args):
     writer = None
     sensor = view = camera = None
     try:
-        manifest = policy_manifest_from_checkpoint(payload)
         validate_policy(manifest, env, cfg, allow_model_change=args.allow_model_change)
         policy = CheckpointPolicy(payload['actor_state_dict'], manifest).eval().cuda()
         env.set_terrain_assignments([0 if args.continuous else args.level], [0 if args.continuous else args.terrain_type], fixed=True)
