@@ -2065,13 +2065,15 @@ TEST(TestEditorInteractions, p13c_play_start_and_reset_remap_or_clear_selection_
     EXPECT_NE(remapped_b, edited_mesh_b);
     EXPECT_TRUE(editor->IsRuntimeNode(remapped_b));
     EXPECT_EQ(remapped_b->GetName(), "MeshB");
+    const ObjectID remapped_b_id = remapped_b->GetInstanceId();
 
     // 3. ResetScenePlaySession remaps selection to the fresh runtime clone (never back to edited scene).
     ASSERT_TRUE(editor->ResetScenePlaySession());
     Node* selected_after_reset = editor->GetSelected();
     ASSERT_NE(selected_after_reset, nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(remapped_b_id), nullptr);
     EXPECT_NE(selected_after_reset, edited_mesh_b);
-    EXPECT_NE(selected_after_reset, remapped_b);
+    EXPECT_NE(selected_after_reset->GetInstanceId(), remapped_b_id);
     EXPECT_TRUE(editor->IsRuntimeNode(selected_after_reset));
     EXPECT_EQ(selected_after_reset->GetName(), "MeshB");
 

@@ -61,6 +61,9 @@ public:
     /** RemoveChild returns ownership to the caller until attachment or RetainWhileDetached. */
     [[nodiscard]] bool IsDetachedOwnedByCaller() const { return detached_owned_by_caller_; }
 
+    /** True while this node or an ancestor is tombstoned in the undo history after a delete command. */
+    [[nodiscard]] bool IsDeletedInUndo() const;
+
     /**
      * @brief This name is unique among the siblings (other child node from the same
      *  parent). When set to an existing name, the node will be automatically renamed.
@@ -400,6 +403,7 @@ private:
     SceneTree *tree_ = nullptr;
     bool inside_tree_ = false;
     bool detached_owned_by_caller_ = false;
+    bool deleted_in_undo_ = false;
     mutable NodePath path_cache_;
     Ref<PackedScene> scene_instance_;
     std::unique_ptr<std::vector<PropertyOverride>> scene_instance_overrides_;
@@ -439,15 +443,28 @@ private:
     void PrintTreePretty(const std::string &prefix, bool last);
     void PrintTree(const Node *node);
 
-    Node *GetChildByName(const std::string& name) const;
+    bool IsChildNameAvailable(const Node* child, const std::string& name) const;
+    bool IsValidExactName(const std::string& exact_name, bool allow_empty) const;
+    bool RestoreExactName(const std::string& exact_name);
+    bool AttachChild(Node* child, bool force_readable_name, const std::string& exact_name);
+    bool ReparentInternal(Node* parent, const std::string& exact_name);
+
+    void SetDeletedInUndo(bool deleted) { deleted_in_undo_ = deleted; }
+
+    void RemoveChildInternal(Node* child, bool allow_deleted_in_undo);
 
     friend class SceneTree;
     friend class PackedScene;
     friend class ResourceFormatLoaderSceneInstance;
+    friend class RenameNodeCommand;
     friend class SetObjectPropertyCommand;
     friend class SetNodePropertyCommand;
     friend class ClearPropertyOverrideCommand;
     friend class RebindPropertyOverrideCommand;
+    friend class AddChildNodeCommand;
+    friend class RemoveChildNodeCommand;
+    friend class AddPackedSceneChildCommand;
+    friend class ReparentNodeCommand;
     friend class SetNode3DTransformCommand;
     friend class RenameResourceFileCommand;
 

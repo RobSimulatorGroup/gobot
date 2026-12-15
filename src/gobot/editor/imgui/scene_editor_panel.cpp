@@ -294,6 +294,20 @@ bool NodeAllowsAuxiliaryChild(const Node* node) {
     return node->CanEditChildren(&auxiliary_probe);
 }
 
+Node* ResolveLiveEditedSceneNode(ObjectID id, Node* edited_root) {
+    if (id.IsNull()) {
+        return nullptr;
+    }
+    auto* node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(id));
+    if (node == nullptr || node->IsDeletedInUndo()) {
+        return nullptr;
+    }
+    if (edited_root != nullptr && node != edited_root && !edited_root->IsAncestorOf(node)) {
+        return nullptr;
+    }
+    return node;
+}
+
 } // namespace
 
 SceneTreeNodeDisplayInfo SceneEditorPanel::DescribeNode(const Node* node, const Node* scene_root) {
@@ -421,19 +435,22 @@ void SceneEditorPanel::RequestOpenAddChildDialog(Node* parent) {
         return;
     }
 
-    add_child_parent_ = parent;
+    add_child_parent_id_ = parent->GetInstanceId();
     open_add_child_dialog_ = true;
     add_node_search_.clear();
     selected_add_node_id_.clear();
 }
 
 bool SceneEditorPanel::CreateSelectedAddNode() {
-    if (Editor::GetInstance()->IsSceneTreeReadOnly()) {
+    auto* editor = Editor::GetInstance();
+    if (editor->IsSceneTreeReadOnly()) {
         return false;
     }
 
-    if (add_child_parent_ == nullptr ||
+    Node* add_child_parent = ResolveLiveEditedSceneNode(add_child_parent_id_, editor->GetEditedSceneRoot());
+    if (add_child_parent == nullptr ||
         selected_add_node_id_.empty()) {
+        add_child_parent_id_ = ObjectID{};
         return false;
     }
 
@@ -442,11 +459,10 @@ bool SceneEditorPanel::CreateSelectedAddNode() {
         return false;
     }
 
-    auto* editor = Editor::GetInstance();
     auto* context = editor->GetEngineContext();
     if (context == nullptr ||
         !context->ExecuteSceneCommand(std::make_unique<AddChildNodeCommand>(
-                add_child_parent_->GetInstanceId(),
+                add_child_parent->GetInstanceId(),
                 node->GetInstanceId(),
                 true))) {
         Object::Delete(node);
@@ -461,11 +477,11 @@ void SceneEditorPanel::RequestOpenAttachScriptDialog(Node* node) {
         return;
     }
 
-    if (node == nullptr) {
+    if (node == nullptr || node->IsDeletedInUndo()) {
         return;
     }
 
-    attach_script_node_ = node;
+    attach_script_node_id_ = node->GetInstanceId();
     open_attach_script_dialog_ = true;
     attach_script_create_new_ = true;
     attach_script_template_enabled_ = true;
@@ -476,11 +492,14 @@ void SceneEditorPanel::RequestOpenAttachScriptDialog(Node* node) {
 }
 
 bool SceneEditorPanel::AttachSelectedScript() {
-    if (Editor::GetInstance()->IsSceneTreeReadOnly()) {
+    auto* editor = Editor::GetInstance();
+    if (editor->IsSceneTreeReadOnly()) {
         return false;
     }
 
-    if (attach_script_node_ == nullptr) {
+    Node* attach_script_node = ResolveLiveEditedSceneNode(attach_script_node_id_, editor->GetEditedSceneRoot());
+    if (attach_script_node == nullptr) {
+        attach_script_node_id_ = ObjectID{};
         return false;
     }
 
@@ -505,7 +524,7 @@ bool SceneEditorPanel::AttachSelectedScript() {
         }
     }
 
-    if (!AttachScript(attach_script_node_, local_path)) {
+    if (!AttachScript(attach_script_node, local_path)) {
         return false;
     }
 
@@ -513,7 +532,7 @@ bool SceneEditorPanel::AttachSelectedScript() {
         LOG_INFO("Created Python script: {}", local_path);
     }
     Editor::GetInstance()->RefreshResourcePanel();
-    attach_script_node_ = nullptr;
+    attach_script_node_id_ = ObjectID{};
     attach_script_candidates_.clear();
     return true;
 }
@@ -535,8 +554,8 @@ bool SceneEditorPanel::DeleteNode(Node* node) {
     auto* editor = Editor::GetInstance();
     Node* parent = node->GetParent();
     editor->SetSelected(parent);
-    if (double_clicked_ == node) {
-        double_clicked_ = nullptr;
+    if (double_clicked_id_ == node->GetInstanceId()) {
+        double_clicked_id_ = ObjectID{};
     }
 
     auto* context = editor->GetEngineContext();
@@ -661,7 +680,10 @@ void SceneEditorPanel::DrawAddChildDialog() {
         return;
     }
 
-    if (add_child_parent_ == nullptr) {
+    Node* add_child_parent = ResolveLiveEditedSceneNode(
+            add_child_parent_id_, Editor::GetInstance()->GetEditedSceneRoot());
+    if (add_child_parent == nullptr) {
+        add_child_parent_id_ = ObjectID{};
         ImGui::TextUnformatted("No parent selected");
         if (ImGui::Button("Cancel", {120.0f, 0.0f})) {
             ImGui::CloseCurrentPopup();
@@ -849,7 +871,10 @@ void SceneEditorPanel::DrawAttachScriptDialog() {
         return;
     }
 
-    if (attach_script_node_ == nullptr) {
+    Node* attach_script_node = ResolveLiveEditedSceneNode(
+            attach_script_node_id_, Editor::GetInstance()->GetEditedSceneRoot());
+    if (attach_script_node == nullptr) {
+        attach_script_node_id_ = ObjectID{};
         ImGui::TextUnformatted("No node selected.");
         if (ImGui::Button("Close", {120.0f, 0.0f})) {
             ImGui::CloseCurrentPopup();
@@ -860,7 +885,7 @@ void SceneEditorPanel::DrawAttachScriptDialog() {
 
         ImGui::Text("Node:");
         ImGui::SameLine(150.0f);
-        ImGui::TextUnformatted(attach_script_node_->GetName().c_str());
+        ImGui::TextUnformatted(attach_script_node->GetName().c_str());
         DrawHoverTooltip("Node that will receive the Python script");
 
         ImGui::Text("Script:");
@@ -996,7 +1021,7 @@ void SceneEditorPanel::DrawAttachScriptDialog() {
     }
     ImGui::SameLine();
     if (ImGui::Button("Cancel", {button_width, 0.0f})) {
-        attach_script_node_ = nullptr;
+        attach_script_node_id_ = ObjectID{};
         attach_script_candidates_.clear();
         ImGui::CloseCurrentPopup();
     }
@@ -1084,11 +1109,11 @@ bool SceneEditorPanel::DrawNode(Node* node)
         }
 
         bool double_clicked = false;
-        if(node == double_clicked_) {
+        if(node->GetInstanceId() == double_clicked_id_) {
             if (can_rename) {
                 double_clicked = true;
             } else {
-                double_clicked_ = nullptr;
+                double_clicked_id_ = ObjectID{};
             }
         }
 
@@ -1109,9 +1134,9 @@ bool SceneEditorPanel::DrawNode(Node* node)
         const bool toggled_open = ImGui::IsItemToggledOpen();
         ImRect node_row_rect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
         node_row_rect.Max.x = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
-        if (double_clicked_ == node && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+        if (double_clicked_id_ == node->GetInstanceId() && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
             !ImGui::IsItemHovered(ImGuiHoveredFlags_None)) {
-            double_clicked_ = nullptr;
+            double_clicked_id_ = ObjectID{};
         }
         ImGui::PopStyleColor();
         const bool dropped_resource_on_row = AcceptResourceDropOnNode(node);
@@ -1269,7 +1294,7 @@ bool SceneEditorPanel::DrawNode(Node* node)
             if (ImGui::SmallButton(ICON_MDI_LANGUAGE_PYTHON "##OpenNodeScript")) {
                 if (can_open_script) {
                     script_icon_clicked = true;
-                    double_clicked_ = nullptr;
+                    double_clicked_id_ = ObjectID{};
                     Editor::GetInstance()->OpenPythonScriptFromPath(python_script->GetPath());
                 }
             }
@@ -1345,7 +1370,7 @@ bool SceneEditorPanel::DrawNode(Node* node)
                             "visible",
                             Variant(!node_visible)));
                 }
-                double_clicked_ = nullptr;
+                double_clicked_id_ = ObjectID{};
             }
             if (!node_visible_in_tree && node_visible) {
                 ImGui::PopStyleColor();
@@ -1485,7 +1510,8 @@ bool SceneEditorPanel::DrawNode(Node* node)
                         const auto last = std::max(it_anchor, it_target);
                         std::vector<Node*> range_nodes;
                         for (auto it = first; it <= last; ++it) {
-                            if (auto* n = Object::PointerCastTo<Node>(ObjectDB::GetInstance(*it))) {
+                            if (auto* n = Object::PointerCastTo<Node>(ObjectDB::GetInstance(*it));
+                                n != nullptr && !n->IsDeletedInUndo()) {
                                 range_nodes.push_back(n);
                             }
                         }
@@ -1521,13 +1547,13 @@ bool SceneEditorPanel::DrawNode(Node* node)
                     selection_anchor_id_ = node->GetInstanceId();
                 }
                 pending_plain_release_id_ = ObjectID{};
-            } else if (double_clicked_ == node && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !node_row_hovered) {
-                double_clicked_ = nullptr;
+            } else if (double_clicked_id_ == node->GetInstanceId() && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !node_row_hovered) {
+                double_clicked_id_ = ObjectID{};
             }
         }
 
         if(!script_icon_clicked && !visibility_icon_clicked && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && node_row_hovered) {
-            double_clicked_ = can_rename ? node : nullptr;
+            double_clicked_id_ = can_rename ? node->GetInstanceId() : ObjectID{};
             editor->FocusSceneViewerPanel();
             if (auto* node_3d = Object::PointerCastTo<Node3D>(node)) {
                 Node3DEditor::GetInstance()->FocusNode(node_3d);
@@ -1599,8 +1625,9 @@ void SceneEditorPanel::FlushPendingSceneInstanceOpen() {
 
     std::string path = std::move(pending_open_scene_instance_path_);
     pending_open_scene_instance_path_.clear();
-    double_clicked_ = nullptr;
-    add_child_parent_ = nullptr;
+    double_clicked_id_ = ObjectID{};
+    add_child_parent_id_ = ObjectID{};
+    attach_script_node_id_ = ObjectID{};
     Editor::GetInstance()->RequestOpenSceneFromPath(path);
 }
 
@@ -1611,8 +1638,9 @@ void SceneEditorPanel::FlushPendingScriptOpen() {
 
     std::string path = std::move(pending_open_script_path_);
     pending_open_script_path_.clear();
-    double_clicked_ = nullptr;
-    add_child_parent_ = nullptr;
+    double_clicked_id_ = ObjectID{};
+    add_child_parent_id_ = ObjectID{};
+    attach_script_node_id_ = ObjectID{};
     Editor::GetInstance()->OpenPythonScriptFromPath(path);
 }
 

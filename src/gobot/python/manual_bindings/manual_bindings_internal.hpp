@@ -130,7 +130,7 @@ struct PyNodeHandle {
         }
         auto* object = ObjectDB::GetInstance(state->id);
         auto* node = Object::PointerCastTo<Node>(object);
-        if (node == nullptr) {
+        if (node == nullptr || node->IsDeletedInUndo()) {
             return nullptr;
         }
         if (!expected_type.empty()) {
@@ -358,7 +358,11 @@ struct PySceneTransaction {
                 throw std::runtime_error("failed to commit Gobot scene transaction '" + name + "'");
             }
         } else {
-            target.CancelSceneTransaction();
+            if (!target.CancelSceneTransaction()) {
+                target.AbortSceneTransaction();
+                throw std::runtime_error(
+                        "failed to cancel Gobot scene transaction '" + name + "'; transaction aborted");
+            }
         }
         return false;
     }

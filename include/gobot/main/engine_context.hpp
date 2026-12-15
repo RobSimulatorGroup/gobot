@@ -122,7 +122,10 @@ public:
     bool BeginSceneTransaction(const std::string& name);
     bool CommitSceneTransaction(bool allow_merge = false, std::uint64_t merge_group_id = 0);
     bool CancelSceneTransaction();
+    bool AbortSceneTransaction();
     bool IsInSceneTransaction() const;
+    void SetSceneCommandHistoryLimit(std::size_t max_history_size);
+    std::size_t GetSceneCommandHistoryLimit() const;
     bool CanUndoSceneCommand() const;
     bool CanRedoSceneCommand() const;
     bool IsSceneDirty() const;

@@ -1256,9 +1256,11 @@ bool PhysicsSceneCompiler::Compile(const Node* scene_root,
     }
 
     *compiled_scene = {};
-    if (scene_root == nullptr) {
+    if (scene_root == nullptr || scene_root->IsDeletedInUndo()) {
         if (error != nullptr) {
-            *error = "Cannot compile a physics scene from a null scene root.";
+            *error = scene_root == nullptr
+                    ? "Cannot compile a physics scene from a null scene root."
+                    : "Cannot compile a physics scene from a deleted-in-undo scene root.";
         }
         return false;
     }

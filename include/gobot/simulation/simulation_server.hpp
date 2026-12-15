@@ -187,6 +187,10 @@ private:
 
     bool EnsureWorldReady();
 
+    // Scene-facing paths (scene sync, applying world state) require the compiled authoring
+    // root to be alive; pure world stepping and checkpoints do not.
+    bool EnsureCompiledSceneRootLive();
+
     bool EnsureActiveSessionReady();
 
     bool IsExternalSessionCurrent(const Ref<ExternalSimulationDriver>& driver,

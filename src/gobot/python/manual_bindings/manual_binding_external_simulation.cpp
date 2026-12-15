@@ -135,7 +135,7 @@ public:
             std::unordered_map<std::size_t, Affine3> transforms;
             for (const auto& [environment, id] : contact_roots_) {
                 const auto* root = Object::PointerCastTo<Node3D>(ObjectDB::GetInstance(id));
-                if (!root) {
+                if (!root || root->IsDeletedInUndo()) {
                     contact_frame_.reset();
                     last_error_ = "Contact presentation root is no longer alive";
                     return false;
@@ -208,6 +208,9 @@ private:
             }
         }
         Node* scene_root = Object::PointerCastTo<Node>(ObjectDB::GetInstance(scene_root_id_));
+        if (scene_root != nullptr && scene_root->IsDeletedInUndo()) {
+            scene_root = nullptr;
+        }
         if constexpr (RequireScene) {
             if (scene_root == nullptr) {
                 last_error_ = "External simulation scene is no longer alive.";

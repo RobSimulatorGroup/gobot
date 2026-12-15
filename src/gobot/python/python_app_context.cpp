@@ -115,9 +115,9 @@ struct GobotRuntime {
     }
 
     ~GobotRuntime() {
-        headless_render_context.reset();
         UnregisterAppContext(app_context.get());
         app_context.reset();
+        headless_render_context.reset();
         if (owns_simulation_server && app_simulation_server != nullptr) {
             Object::Delete(app_simulation_server);
             app_simulation_server = nullptr;

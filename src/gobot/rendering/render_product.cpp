@@ -340,7 +340,8 @@ CameraSensor::CameraSensor(Camera3D* camera, Node* root, RenderProductDesc desc)
     : camera_id_(camera != nullptr ? camera->GetInstanceId() : ObjectID()),
       root_id_(root != nullptr ? root->GetInstanceId() : ObjectID()),
       render_product_(std::make_shared<RenderProduct>(std::move(desc))) {
-    if (camera == nullptr || root == nullptr) {
+    if (camera == nullptr || root == nullptr ||
+        camera->IsDeletedInUndo() || root->IsDeletedInUndo()) {
         throw std::invalid_argument("camera sensor requires a camera and scene root");
     }
 }
@@ -348,7 +349,8 @@ CameraSensor::CameraSensor(Camera3D* camera, Node* root, RenderProductDesc desc)
 std::shared_ptr<RenderFrame> CameraSensor::Capture() {
     auto* camera = Object::PointerCastTo<Camera3D>(ObjectDB::GetInstance(camera_id_));
     auto* root = Object::PointerCastTo<Node>(ObjectDB::GetInstance(root_id_));
-    if (camera == nullptr || root == nullptr) {
+    if (camera == nullptr || root == nullptr ||
+        camera->IsDeletedInUndo() || root->IsDeletedInUndo()) {
         throw std::runtime_error("camera sensor camera or scene root is no longer valid");
     }
 

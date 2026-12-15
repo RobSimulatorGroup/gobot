@@ -1,5 +1,6 @@
 import ast
 import dataclasses
+import gc
 import importlib
 import inspect
 import json
@@ -247,6 +248,98 @@ def main():
     assert committed.valid
     base.name = "new_branch"
     assert not committed.valid
+
+    # P2.0: remove_child(delete=True) tombstones deleted subtree in undo history, hides it
+    # from independent Borrowed handles and _node_from_id, and preserves ObjectID on Undo.
+    del_parent = gobot.create_node("Node3D", "del_parent")
+    del_leaf = gobot.create_node("Node3D", "del_leaf")
+    base.add_child(del_parent)
+    del_parent.add_child(del_leaf)
+    del_parent_id = del_parent.id
+    del_leaf_id = del_leaf.id
+    del_parent.position = (1.5, 2.5, 3.5)
+    borrowed_parent = base.find("del_parent")
+    borrowed_leaf = base.find("del_parent/del_leaf")
+    assert borrowed_parent is not None and borrowed_parent.valid
+    assert borrowed_leaf is not None and borrowed_leaf.valid
+
+    base.remove_child(del_parent, delete=True)
+    assert not del_parent.valid
+    assert not borrowed_parent.valid
+    assert not borrowed_leaf.valid
+    assert gobot._node_from_id(del_parent_id) is None
+    assert gobot._node_from_id(del_leaf_id) is None
+    try:
+        _ = borrowed_leaf.name
+        raise AssertionError("expected ReferenceError for tombstoned node handle")
+    except ReferenceError:
+        pass
+
+    assert context.undo() is True
+    assert not del_parent.valid  # handle passed to remove_child(..., delete=True) stays explicitly invalidated
+    assert borrowed_parent.valid and borrowed_parent.id == del_parent_id
+    assert borrowed_leaf.valid and borrowed_leaf.id == del_leaf_id
+    assert_close_tuple(borrowed_parent.position, (1.5, 2.5, 3.5))
+    # Earlier property edit before delete can now be undone across the preserved ObjectID.
+    assert context.undo() is True
+    assert_close_tuple(borrowed_parent.position, (0.0, 0.0, 0.0))
+    assert context.redo() is True
+    assert context.redo() is True
+    assert not borrowed_parent.valid
+    assert not borrowed_leaf.valid
+    assert gobot._node_from_id(del_parent_id) is None
+    assert gobot._node_from_id(del_leaf_id) is None
+
+    # P2.0 review: CameraSensor bound to a deleted-in-undo camera must fail capture until Undo restores it.
+    cam_node = gobot.create_node("Camera3D", "smoke_cam")
+    base.add_child(cam_node)
+    cam_sensor = gobot.render.CameraSensor(cam_node, root=root, width=8, height=6, device="cpu")
+    egl_available = True
+    try:
+        assert cam_sensor.capture()["rgb"].numpy().shape == (6, 8, 3)
+    except RuntimeError as error:
+        if "EGL" in str(error) or "egl" in str(error):
+            egl_available = False
+        else:
+            raise
+    if egl_available:
+        base.remove_child(cam_node, delete=True)
+        assert not cam_node.valid
+        try:
+            cam_sensor.capture()
+            raise AssertionError("expected RuntimeError when capturing from tombstoned camera")
+        except RuntimeError:
+            pass
+        assert context.undo() is True
+        assert cam_sensor.capture()["rgb"].numpy().shape == (6, 8, 3)
+        cam_sensor = None
+        gc.collect()
+        gobot.render._shutdown_headless_render_context()
+    else:
+        cam_sensor = None
+
+    # P2.0: `with context.transaction(...)` rollback + explicit abort_transaction escape hatch.
+    tx_victim = gobot.create_node("Node3D", "tx_victim")
+    base.add_child(tx_victim)
+    caught_value_error = False
+    try:
+        with context.transaction("normal rollback"):
+            tx_victim.position = (4.0, 5.0, 6.0)
+            raise ValueError("trigger rollback")
+    except ValueError:
+        caught_value_error = True
+    assert caught_value_error
+    assert_close_tuple(tx_victim.position, (0.0, 0.0, 0.0))
+
+    # Explicit abort_transaction exits cleanly, marks dirty, and allows subsequent transactions.
+    context.mark_scene_clean()
+    context.begin_transaction("explicit abort")
+    tx_victim.position = (9.0, 0.0, 0.0)
+    context.abort_transaction()
+    assert context.scene_dirty
+    with context.transaction("post-abort tx"):
+        tx_victim.position = (1.0, 0.0, 0.0)
+    assert_close_tuple(tx_victim.position, (1.0, 0.0, 0.0))
 
     with TemporaryDirectory() as directory:
         save_path = Path(directory) / "transaction.jscn"

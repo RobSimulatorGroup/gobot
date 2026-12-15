@@ -78,14 +78,21 @@ struct ResolvedSceneBindings {
     std::vector<DeformableBody3D*> deformables;
 };
 
+template <typename NodeType = Node>
+NodeType* ResolveLiveNode(ObjectID object_id) {
+    auto* node = Object::PointerCastTo<NodeType>(ObjectDB::GetInstance(object_id));
+    return (node != nullptr && !node->IsDeletedInUndo()) ? node : nullptr;
+}
+
 bool IsOwnedBySceneRoot(const Node* scene_root, const Node* node) {
     return scene_root != nullptr && node != nullptr &&
+           !scene_root->IsDeletedInUndo() && !node->IsDeletedInUndo() &&
            (scene_root == node || scene_root->IsAncestorOf(node));
 }
 
 template <typename NodeType>
 NodeType* ResolveBoundNode(ObjectID object_id, Node* scene_root) {
-    auto* node = Object::PointerCastTo<NodeType>(ObjectDB::GetInstance(object_id));
+    auto* node = ResolveLiveNode<NodeType>(object_id);
     return IsOwnedBySceneRoot(scene_root, node) ? node : nullptr;
 }
 
@@ -94,8 +101,7 @@ bool ResolveSceneBindings(const PhysicsSceneBindings& bindings,
                           ResolvedSceneBindings* resolved,
                           std::string* error) {
     *resolved = {};
-    resolved->scene_root = Object::PointerCastTo<Node>(
-            ObjectDB::GetInstance(bindings.scene_root_id));
+    resolved->scene_root = ResolveLiveNode<Node>(bindings.scene_root_id);
     if (resolved->scene_root == nullptr) {
         *error = "Compiled physics scene root is no longer alive.";
         return false;
@@ -437,10 +443,14 @@ bool SimulationServer::BuildWorldFromScene(const Node* scene_root) {
         SetLastError("Clear the current asynchronous world and let it retire before building another world.");
         return false;
     }
+    if (scene_root != nullptr && scene_root->IsDeletedInUndo()) {
+        SetLastError("Physics scene root is no longer alive.");
+        return false;
+    }
     const ObjectID requested_scene_root_id =
             scene_root != nullptr ? scene_root->GetInstanceId() : ObjectID{};
     ClearExternalSession();
-    scene_root = Object::PointerCastTo<Node>(ObjectDB::GetInstance(requested_scene_root_id));
+    scene_root = ResolveLiveNode<Node>(requested_scene_root_id);
     if (requested_scene_root_id != ObjectID{} && scene_root == nullptr) {
         SetLastError("Physics scene root was deleted while closing the previous simulation session.");
         return false;
@@ -503,10 +513,14 @@ bool SimulationServer::RebuildWorldFromScene(const Node* scene_root, bool preser
         SetLastError("Stop asynchronous playback before rebuilding the authored scene.");
         return false;
     }
+    if (scene_root != nullptr && scene_root->IsDeletedInUndo()) {
+        SetLastError("Physics scene root is no longer alive.");
+        return false;
+    }
     const ObjectID requested_scene_root_id =
             scene_root != nullptr ? scene_root->GetInstanceId() : ObjectID{};
     ClearExternalSession();
-    scene_root = Object::PointerCastTo<Node>(ObjectDB::GetInstance(requested_scene_root_id));
+    scene_root = ResolveLiveNode<Node>(requested_scene_root_id);
     if (requested_scene_root_id != ObjectID{} && scene_root == nullptr) {
         SetLastError("Physics scene root was deleted while closing the previous simulation session.");
         return false;
@@ -567,9 +581,9 @@ bool SimulationServer::RebuildWorldFromScene(const Node* scene_root, bool preser
 
 const Node* SimulationServer::GetSceneRoot() const {
     if (external_driver_.IsValid()) {
-        return Object::PointerCastTo<Node>(ObjectDB::GetInstance(external_scene_root_id_));
+        return ResolveLiveNode<Node>(external_scene_root_id_);
     }
-    return Object::PointerCastTo<Node>(ObjectDB::GetInstance(scene_bindings_.scene_root_id));
+    return ResolveLiveNode<Node>(scene_bindings_.scene_root_id);
 }
 
 void SimulationServer::ClearWorld() {
@@ -623,8 +637,8 @@ std::uint64_t SimulationServer::BeginExternalSession(Ref<ExternalSimulationDrive
         SetLastError("External simulation session requires a driver.");
         return 0;
     }
-    if (scene_root == nullptr) {
-        SetLastError("External simulation session requires a scene root.");
+    if (scene_root == nullptr || scene_root->IsDeletedInUndo()) {
+        SetLastError("External simulation session requires a live scene root.");
         return 0;
     }
     const ObjectID requested_scene_root_id = scene_root->GetInstanceId();
@@ -635,7 +649,7 @@ std::uint64_t SimulationServer::BeginExternalSession(Ref<ExternalSimulationDrive
     }
 
     ClearWorld();
-    scene_root = Object::PointerCastTo<Node>(ObjectDB::GetInstance(requested_scene_root_id));
+    scene_root = ResolveLiveNode<Node>(requested_scene_root_id);
     if (scene_root == nullptr) {
         SetLastError(
                 "External simulation scene root was deleted while closing the previous session.");
@@ -674,6 +688,9 @@ bool SimulationServer::ResetExternalSession(std::uint64_t session_token) {
         SetLastError("External simulation session token is stale.");
         return false;
     }
+    if (!EnsureActiveSessionReady()) {
+        return false;
+    }
     Ref<ExternalSimulationDriver> driver = external_driver_;
     const bool reset_succeeded = driver->Reset();
     if (!IsExternalSessionCurrent(driver, session_token)) {
@@ -690,6 +707,10 @@ bool SimulationServer::ResetExternalSession(std::uint64_t session_token) {
         external_session_ready_ = false;
         last_error_.clear();
         return true;
+    }
+    if (!EnsureActiveSessionReady()) {
+        LatchFailure("external reset synchronization");
+        return false;
     }
     const bool sync_succeeded = driver->SyncScene();
     if (!IsExternalSessionCurrent(driver, session_token)) {
@@ -761,6 +782,11 @@ bool SimulationServer::Reset() {
 
     if (external_driver_.IsValid()) {
         return ResetExternalSession(external_session_token_);
+    }
+
+    // Both synchronous and asynchronous resets write the reset state back into the authoring scene.
+    if (!EnsureCompiledSceneRootLive()) {
+        return false;
     }
 
     if (auto queued = dynamic_pointer_cast<QueuedPhysicsWorld>(world_)) {
@@ -1051,6 +1077,10 @@ int SimulationServer::PollExternalWorker() {
         external_diagnostics_.average_step_latency_ms = external_step_latency_sum_ms_ / external_step_latency_count_;
     }
     if (step.state_valid && (sync_scene_on_fixed_step_ || !result->physics_step || !step.completed)) {
+        if (!EnsureActiveSessionReady()) {
+            LatchFailure("provider scene synchronization");
+            return advanced;
+        }
         bool synchronized = false;
         std::string synchronization_error;
         try { synchronized = driver->SyncScene(); }
@@ -1099,7 +1129,10 @@ bool SimulationServer::RequestStep(const FixedStepCallback& callback) {
         try {
             if (faulted_ || !driver->CanRequestStep() || !EnsureActiveSessionReady()) return false;
             if (callback) callback(physics_world_settings_.fixed_time_step);
-            if (!IsExternalSessionCurrent(driver, token) || session_clock_epoch_ != epoch || faulted_) return false;
+            if (!IsExternalSessionCurrent(driver, token) || session_clock_epoch_ != epoch ||
+                faulted_ || !EnsureActiveSessionReady()) {
+                return false;
+            }
             const bool accepted = driver->Step(physics_world_settings_.fixed_time_step);
             if (!IsExternalSessionCurrent(driver, token) || session_clock_epoch_ != epoch) return false;
             if (!accepted) {
@@ -1123,7 +1156,10 @@ bool SimulationServer::RequestStep(const FixedStepCallback& callback) {
     }
     auto queued = dynamic_pointer_cast<QueuedPhysicsWorld>(world_);
     if (!queued) return StepOnce(callback);
-    if (faulted_ || !queued->IsBackendReady() || !worker_->CanSubmit()) return false;
+    if (faulted_ || !queued->IsBackendReady() || !worker_->CanSubmit() || !EnsureWorldReady() ||
+        (sync_scene_on_fixed_step_ && !EnsureCompiledSceneRootLive())) {
+        return false;
+    }
     const auto epoch = session_clock_epoch_;
     if (callback) {
         try {
@@ -1139,6 +1175,10 @@ bool SimulationServer::RequestStep(const FixedStepCallback& callback) {
         }
     }
     if (session_clock_epoch_ != epoch || world_.Get() != queued.Get() || faulted_) return false;
+    if (!EnsureWorldReady() || (sync_scene_on_fixed_step_ && !EnsureCompiledSceneRootLive())) {
+        queued->DiscardCommands();
+        return false;
+    }
     SimulationWorker::Request request;
     request.epoch = epoch;
     request.tick = frame_count_;
@@ -1159,7 +1199,7 @@ bool SimulationServer::RequestStep(const FixedStepCallback& callback) {
 }
 
 bool SimulationServer::RequestCheckpoint() {
-    if (!world_.IsValid() || faulted_) return false;
+    if (faulted_ || !EnsureWorldReady()) return false;
     auto queued = dynamic_pointer_cast<QueuedPhysicsWorld>(world_);
     if (!queued) {
         completed_checkpoint_ = {world_->CaptureCheckpoint(), frame_count_, simulation_time_};
@@ -1182,7 +1222,10 @@ bool SimulationServer::RequestCheckpoint() {
 }
 
 bool SimulationServer::RequestRestoreCheckpoint(const SimulationCheckpoint& checkpoint) {
-    if (!world_.IsValid() || !checkpoint.physics.IsValid()) return false;
+    // Both synchronous and asynchronous checkpoint restores write back into the authoring scene.
+    if (!checkpoint.physics.IsValid() || !EnsureWorldReady() || !EnsureCompiledSceneRootLive()) {
+        return false;
+    }
     if (!dynamic_pointer_cast<QueuedPhysicsWorld>(world_).IsValid()) {
         if (!world_->RestoreCheckpoint(checkpoint.physics)) {
             SetLastError(world_->GetLastError());
@@ -1295,6 +1338,9 @@ bool SimulationServer::SyncSceneFromWorld() {
         return true;
     }
 
+    if (!EnsureCompiledSceneRootLive()) {
+        return false;
+    }
     const auto queued = dynamic_pointer_cast<QueuedPhysicsWorld>(world_);
     const auto frame = queued ? queued->GetFrame() : std::shared_ptr<const SimulationStateFrame>{};
     if (frame && (frame->epoch != session_clock_epoch_ || last_applied_frame_.lock() == frame)) return true;
@@ -1336,9 +1382,18 @@ bool SimulationServer::EnsureWorldReady() {
     return true;
 }
 
+bool SimulationServer::EnsureCompiledSceneRootLive() {
+    if (!scene_bindings_.scene_root_id.IsNull() &&
+        ResolveLiveNode<Node>(scene_bindings_.scene_root_id) == nullptr) {
+        SetLastError("Compiled physics scene root is no longer alive.");
+        return false;
+    }
+    return true;
+}
+
 bool SimulationServer::EnsureActiveSessionReady() {
     if (external_driver_.IsValid()) {
-        if (ObjectDB::GetInstance(external_scene_root_id_) == nullptr) {
+        if (ResolveLiveNode<Node>(external_scene_root_id_) == nullptr) {
             SetLastError("External simulation scene is no longer alive.");
             return false;
         }
@@ -1388,6 +1443,13 @@ SimulationServer::FixedStepResult SimulationServer::StepFixed(
     if (!EnsureActiveSessionReady()) {
         return {};
     }
+    // Only reject before advancing when this tick will write back into the authoring scene.
+    const auto scene_sync_ready = [this]() {
+        return external_driver_.IsValid() || !sync_scene_on_fixed_step_ || EnsureCompiledSceneRootLive();
+    };
+    if (!scene_sync_ready()) {
+        return {};
+    }
 
     const RealType fixed_delta = physics_world_settings_.fixed_time_step;
     const Ref<ExternalSimulationDriver> active_external_driver = external_driver_;
@@ -1416,6 +1478,9 @@ SimulationServer::FixedStepResult SimulationServer::StepFixed(
         (*fixed_step_callback)(fixed_delta);
         if (fail_if_session_changed()) {
             return {.session_changed = true};
+        }
+        if (!EnsureActiveSessionReady() || !scene_sync_ready()) {
+            return {};
         }
     }
 
@@ -1477,6 +1542,9 @@ SimulationServer::FixedStepResult SimulationServer::StepFixed(
     if (sync_scene_on_fixed_step_) {
         GOBOT_PROFILE_ZONE("SimulationServer::ApplyWorldStateToScene");
         if (active_external_driver.IsValid()) {
+            if (!EnsureActiveSessionReady()) {
+                return {.advanced = true};
+            }
             const bool sync_succeeded = active_external_driver->SyncScene();
             if (fail_if_session_changed()) {
                 return {.advanced = true, .session_changed = true};
