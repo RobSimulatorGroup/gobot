@@ -85,7 +85,7 @@ Ref<Resource> ResourceLoader::LoadForImport(const std::string& path, const std::
 Ref<Resource> ResourceLoader::Load(const std::string &path,
                                    const std::string &type_hint,
                                    ResourceFormatLoader::CacheMode cache_mode) {
-    std::string local_path = ValidateLocalPath(path);
+    std::string local_path = NormalizeResourcePath(path);
     std::string global_path = ProjectSettings::GetInstance()->GlobalizePath(local_path);
 
     if (cache_mode == ResourceFormatLoader::CacheMode::Reuse) {
@@ -118,7 +118,7 @@ Ref<Resource> ResourceLoader::Load(const std::string &path,
 }
 
 bool ResourceLoader::Exists(const std::string &path, const std::string &type_hint) {
-    std::string local_path = ValidateLocalPath(path);
+    std::string local_path = NormalizeResourcePath(path);
     std::string global_path = ProjectSettings::GetInstance()->GlobalizePath(local_path);
 
     if (ResourceCache::Has(local_path)) {

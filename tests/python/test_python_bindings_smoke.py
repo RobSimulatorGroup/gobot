@@ -1795,6 +1795,91 @@ def main():
             pass
         left_ctx.clear_scene()
 
+        # 4) P2.1b-5: Plain relative host paths and backslash external resource paths must not
+        #    bypass direct self-mount or save-time cycle guards.
+        sub_a_path = "res://sub/p21b5_a.jscn"
+        deep_a_path = "res://deep/nested/p21b5_a2.jscn"
+        sub_b_path = "res://p21b5_b.jscn"
+        gobot.save_scene(gobot.create_node("Node3D", "SubA"), sub_a_path)
+        gobot.save_scene(gobot.create_node("Node3D", "DeepA"), deep_a_path)
+        gobot.save_scene(gobot.create_node("Node3D", "SubB"), sub_b_path)
+
+        for rel_host in ("sub/p21b5_a.jscn", "./sub/p21b5_a.jscn", r"sub\p21b5_a.jscn"):
+            standalone_rel = gobot.load_scene(rel_host)
+            before_count = standalone_rel.root.child_count
+            for candidate in (sub_a_path, "./sub/p21b5_a.jscn", r"sub\p21b5_a.jscn"):
+                try:
+                    standalone_rel.root.add_scene_instance(candidate)
+                    raise AssertionError(f"expected self-mount rejection for {rel_host} <- {candidate}")
+                except RuntimeError:
+                    pass
+                assert standalone_rel.root.child_count == before_count
+
+            ctx_rel_root = left_ctx.load_scene(rel_host)
+            before_ctx_count = ctx_rel_root.child_count
+            try:
+                ctx_rel_root.add_scene_instance(sub_a_path)
+                raise AssertionError(f"expected context self-mount rejection for {rel_host}")
+            except RuntimeError:
+                pass
+            assert ctx_rel_root.child_count == before_ctx_count
+            left_ctx.clear_scene()
+
+        # Pinning standalone source path at load time keeps self-mount guarded even after
+        # switching the active project path.
+        pinned_rel = gobot.load_scene("sub/p21b5_a.jscn")
+        sub_a_disk = Path(p21b_project) / "sub" / "p21b5_a.jscn"
+        with TemporaryDirectory() as other_project:
+            gobot.set_project_path(other_project)
+            try:
+                pinned_rel.root.add_scene_instance(str(sub_a_disk))
+                raise AssertionError("expected pinned standalone self-mount rejection across project switch")
+            except RuntimeError:
+                pass
+        gobot.set_project_path(p21b_project)
+
+        def _rewrite_b_ext_ref(target_res_path, raw_ext_path):
+            gobot.save_scene(gobot.create_node("Node3D", "SubB"), sub_b_path)
+            b_root = left_ctx.load_scene(sub_b_path)
+            b_root.add_scene_instance(target_res_path)
+            gobot.save_scene(b_root, sub_b_path)
+            left_ctx.clear_scene()
+            b_file = Path(p21b_project) / "p21b5_b.jscn"
+            b_doc = _json.loads(b_file.read_text(encoding="utf-8"))
+            assert len(b_doc["__EXT_RESOURCES__"]) == 1
+            b_doc["__EXT_RESOURCES__"][0]["__PATH__"] = raw_ext_path
+            b_file.write_text(_json.dumps(b_doc), encoding="utf-8")
+            reloaded_b = left_ctx.load_scene(sub_b_path)
+            assert reloaded_b.child_count == 1
+            left_ctx.clear_scene()
+
+        for target_res, target_rel_disk, raw_bs_path in (
+            (sub_a_path, Path("sub") / "p21b5_a.jscn", r"sub\p21b5_a.jscn"),
+            (deep_a_path, Path("deep") / "nested" / "p21b5_a2.jscn", r"deep\nested\p21b5_a2.jscn"),
+        ):
+            _rewrite_b_ext_ref(target_res, raw_bs_path)
+            host_a = left_ctx.load_scene(target_res)
+            try:
+                host_a.add_scene_instance(sub_b_path)
+                raise AssertionError(f"expected mount cycle rejection for backslash ref {raw_bs_path}")
+            except RuntimeError:
+                pass
+            left_ctx.clear_scene()
+
+            new_a_root = gobot.create_node("Node3D", "NewA")
+            new_a_root.add_scene_instance(sub_b_path)
+            target_disk = Path(p21b_project) / target_rel_disk
+            before_bytes = target_disk.read_bytes()
+            try:
+                gobot.save_scene(new_a_root, target_res)
+                raise AssertionError(f"expected save cycle rejection for backslash ref {raw_bs_path}")
+            except RuntimeError:
+                pass
+            assert target_disk.read_bytes() == before_bytes
+            left_ctx.load_scene(target_res)
+            left_ctx.load_scene(sub_b_path)
+            left_ctx.clear_scene()
+
     assert_stubs_match_runtime()
 
 

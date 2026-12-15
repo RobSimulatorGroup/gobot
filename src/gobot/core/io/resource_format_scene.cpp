@@ -317,12 +317,12 @@ bool ResourceFormatLoaderSceneInstance::ReadDocument(Transaction& transaction) {
                 return false;
             }
 
-            if (path.find("://") == std::string::npos && IsRelativePath(path)) {
-                // path is relative to file being loaded, so convert to a resource path
-                path = ProjectSettings::GetInstance()->LocalizePath(PathJoin(GetBaseDir(local_path_), path));
+            path = ResolveExternalResourcePath(local_path_, path);
+            if (path.empty()) {
+                LOG_ERROR("External resource '{}' of type '{}' resolved to an empty path in '{}'.",
+                          id, type, local_path_);
+                return false;
             }
-
-            path = ProjectSettings::GetInstance()->LocalizePath(ValidateLocalPath(path));
             if (ext_resources_.contains(id)) {
                 LOG_ERROR("Duplicate external resource id '{}' in '{}'.", id, local_path_);
                 return false;
@@ -1223,7 +1223,10 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
         packed_scene_ = gobot::dynamic_pointer_cast<PackedScene>(resource);
     }
 
-    auto global_path = ProjectSettings::GetInstance()->GlobalizePath(path);
+    local_path_ = ProjectSettings::GetInstance()->LocalizePath(path);
+    auto global_path = path.starts_with("res://")
+            ? ProjectSettings::GetInstance()->GlobalizePath(local_path_)
+            : ProjectSettings::GetInstance()->GlobalizePath(path);
     auto base_dir = GetBaseDir(global_path);
     if (!base_dir.empty()) {
         std::error_code dir_error;
@@ -1240,8 +1243,6 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
     USING_ENUM_BITWISE_OPERATORS;
     takeover_paths_ = static_cast<bool>(flags & ResourceSaverFlags::ReplaceSubResourcePaths);
 
-    local_path_ = ProjectSettings::GetInstance()->LocalizePath(path);
-
     // Save resources.
     if (packed_scene_.IsValid()) {
         FindSceneResources(packed_scene_);
@@ -1249,9 +1250,19 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
         FindResources(resource, true);
     }
 
+    std::string cycle_target_path = global_path;
+    {
+        std::error_code abs_ec;
+        const std::filesystem::path abs_target =
+                std::filesystem::absolute(std::filesystem::path(global_path), abs_ec);
+        if (!abs_ec && !abs_target.empty()) {
+            cycle_target_path = abs_target.lexically_normal().generic_string();
+        }
+    }
+
     if (packed_scene_.IsValid()) {
         std::string cycle_chain;
-        if (PackedScene::HasSceneDependencyCycleForSaveTarget(global_path, packed_scene_, &cycle_chain)) {
+        if (PackedScene::HasSceneDependencyCycleForSaveTarget(cycle_target_path, packed_scene_, &cycle_chain)) {
             LOG_ERROR("Cannot save scene '{}': cyclic scene instance dependency detected ({}).",
                       local_path_,
                       cycle_chain);
@@ -1275,7 +1286,10 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
 
     for (const auto& entry : external_resource_entries_) {
         std::string cycle_chain;
-        if (PackedScene::WouldDependencyPathCreateSceneCycle(global_path, entry.path, &cycle_chain)) {
+        const std::string resolved_entry_path =
+                ResolveExternalResourcePath(local_path_, entry.path);
+        if (PackedScene::WouldDependencyPathCreateSceneCycle(
+                    cycle_target_path, resolved_entry_path, &cycle_chain)) {
             LOG_ERROR("Cannot save scene/resource '{}': cyclic external dependency detected ({}).",
                       local_path_,
                       cycle_chain);

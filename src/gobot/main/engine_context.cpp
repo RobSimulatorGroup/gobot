@@ -6,6 +6,7 @@
 
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/io/resource_loader.hpp"
+#include "gobot/core/string_utils.hpp"
 #include "gobot/log.hpp"
 #include "gobot/main/runtime_scene_owner.hpp"
 #include "gobot/physics/physics_scene_compiler.hpp"
@@ -86,7 +87,8 @@ bool EngineContext::LoadScene(const std::string& scene_path) {
         return false;
     }
 
-    SetSceneRoot(scene_root, true, scene_path);
+    const std::string normalized_scene_path = NormalizeResourcePath(scene_path);
+    SetSceneRoot(scene_root, true, normalized_scene_path.empty() ? scene_path : normalized_scene_path);
     last_error_.clear();
     return true;
 }

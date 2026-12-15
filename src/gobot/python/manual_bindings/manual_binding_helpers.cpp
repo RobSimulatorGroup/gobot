@@ -348,7 +348,7 @@ py::object NodeAddSceneInstance(PyNodeHandle& handle,
         throw std::runtime_error("failed to load PackedScene from '" + scene_path + "'");
     }
     if (packed_scene->GetPath().empty()) {
-        packed_scene->SetPath(ProjectSettings::GetInstance()->LocalizePath(scene_path), false);
+        packed_scene->SetPath(NormalizeResourcePath(scene_path), false);
     }
 
     const std::string owner_scene_path = FindScenePathForNode(node, &active_ctx);

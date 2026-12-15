@@ -405,11 +405,11 @@ void RegisterManualModuleFunctions(py::module_& module) {
         std::string resolved_source_path = scene_path;
         {
             ProjectSettings::Scope project_scope(GetActiveAppContext().GetProjectSettings());
-            if (ProjectSettings::HasInstance()) {
-                const std::string globalized = ProjectSettings::GetInstance()->GlobalizePath(scene_path);
-                if (!globalized.empty()) {
-                    resolved_source_path = globalized;
-                }
+            const std::string normalized = NormalizeResourcePath(scene_path);
+            if (!normalized.empty()) {
+                resolved_source_path = ProjectSettings::HasInstance()
+                        ? ProjectSettings::GetInstance()->GlobalizePath(normalized)
+                        : normalized;
             }
         }
         return std::make_unique<PyScene>(LoadSceneRoot(scene_path), std::move(resolved_source_path));

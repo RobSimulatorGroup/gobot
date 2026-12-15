@@ -22,6 +22,7 @@
 #include "gobot/core/io/python_script.hpp"
 #include "gobot/core/io/resource_loader.hpp"
 #include "gobot/core/os/input.hpp"
+#include "gobot/core/string_utils.hpp"
 #include "gobot/editor/edited_scene.hpp"
 #include "gobot/editor/node3d_editor.hpp"
 #include "gobot/editor/project_hook_runner.hpp"
@@ -635,7 +636,7 @@ bool Editor::AddSceneToEditedScene(const std::string& path, Node* parent) {
         return false;
     }
     if (packed_scene->GetPath().empty()) {
-        packed_scene->SetPath(path, false);
+        packed_scene->SetPath(NormalizeResourcePath(path), false);
     }
 
     if (!current_scene_path_.empty()) {

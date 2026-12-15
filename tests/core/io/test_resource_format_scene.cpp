@@ -6577,3 +6577,124 @@ TEST_F(TestResourceFormatScene, p21b4_v4_migration_rejects_malformed_non_string_
         EXPECT_FALSE(ResourceLoader::Load(bad_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore).IsValid());
     }
 }
+
+TEST_F(TestResourceFormatScene, p21b5_cycle_guard_handles_backslash_external_refs_and_plain_relative_paths) {
+    using namespace gobot;
+
+    const std::string scene_a = "res://sub/p21b5_a.jscn";
+    const std::string scene_a_deep = "res://deep/nested/p21b5_a2.jscn";
+    const std::string scene_b = "res://p21b5_b.jscn";
+    const std::string scene_b_sub = "res://dir/p21b5_b2.jscn";
+
+    auto save_empty_node_scene = [](const std::string& path, const std::string& name) {
+        auto* root = Object::New<Node3D>();
+        root->SetName(name);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        ASSERT_TRUE(ResourceSaver::Save(packed, path));
+        Object::Delete(root);
+    };
+    save_empty_node_scene(scene_a, "SceneA");
+    save_empty_node_scene(scene_a_deep, "SceneA2");
+
+    // Direct self-mount check must reject plain relative / dot-relative / backslash host paths.
+    Ref<PackedScene> loaded_a = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_a, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+    ASSERT_TRUE(loaded_a.IsValid());
+    for (const std::string& host_alias : {
+                 std::string("res://sub/p21b5_a.jscn"),
+                 std::string("sub/p21b5_a.jscn"),
+                 std::string("./sub/p21b5_a.jscn"),
+                 std::string("sub\\p21b5_a.jscn")}) {
+        std::string cycle_chain;
+        EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle(host_alias, loaded_a, &cycle_chain))
+                << "Expected self-cycle detection for host alias: " << host_alias;
+    }
+
+    auto write_referencing_scene_with_raw_ext_path =
+            [&](const std::string& target_scene_path,
+                const std::string& target_root_name,
+                const Ref<PackedScene>& dep_scene,
+                const std::string& raw_ext_path) {
+                auto* root = Object::New<Node3D>();
+                root->SetName(target_root_name);
+                Node* inst = dep_scene->Instantiate();
+                ASSERT_NE(inst, nullptr);
+                inst->SetSceneInstance(dep_scene);
+                root->AddChild(inst);
+                auto packed = MakeRef<PackedScene>();
+                ASSERT_TRUE(packed->Pack(root));
+                ASSERT_TRUE(ResourceSaver::Save(packed, target_scene_path));
+                Object::Delete(root);
+
+                const std::string disk_path = project_settings.GlobalizePath(target_scene_path);
+                Json doc = LoadJsonFile(disk_path);
+                ASSERT_TRUE(doc.contains("__EXT_RESOURCES__"));
+                ASSERT_EQ(doc["__EXT_RESOURCES__"].size(), 1u);
+                doc["__EXT_RESOURCES__"][0]["__PATH__"] = raw_ext_path;
+                {
+                    std::ofstream out(disk_path);
+                    out << doc.dump(2);
+                }
+                // Confirm Gobot's loader actually accepts this exact raw __PATH__.
+                Ref<PackedScene> reloaded = dynamic_pointer_cast<PackedScene>(
+                        ResourceLoader::Load(target_scene_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+                ASSERT_TRUE(reloaded.IsValid()) << "Loader failed to load " << target_scene_path
+                                                << " with raw ext path " << raw_ext_path;
+            };
+
+    // 1) Single-backslash relative reference: B -> sub\p21b5_a.jscn
+    write_referencing_scene_with_raw_ext_path(scene_b, "SceneB", loaded_a, "sub\\p21b5_a.jscn");
+    Ref<PackedScene> loaded_b = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_b, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+    ASSERT_TRUE(loaded_b.IsValid());
+
+    std::string cycle_chain;
+    EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle(scene_a, loaded_b, &cycle_chain));
+    EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle("sub/p21b5_a.jscn", loaded_b, &cycle_chain));
+    EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle("./sub/p21b5_a.jscn", loaded_b, &cycle_chain));
+
+    // Saving a fresh scene that references B onto A must be rejected without modifying A on disk.
+    const std::string a_disk_path = project_settings.GlobalizePath(scene_a);
+    std::string original_a_bytes;
+    {
+        std::ifstream in(a_disk_path, std::ios::binary);
+        original_a_bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    {
+        auto* new_a = Object::New<Node3D>();
+        new_a->SetName("NewSceneA");
+        Node* inst_b = loaded_b->Instantiate();
+        ASSERT_NE(inst_b, nullptr);
+        inst_b->SetSceneInstance(loaded_b);
+        new_a->AddChild(inst_b);
+        auto packed_new_a = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_new_a->Pack(new_a));
+        EXPECT_FALSE(ResourceSaver::Save(packed_new_a, scene_a));
+        Object::Delete(new_a);
+    }
+    std::string after_a_bytes;
+    {
+        std::ifstream in(a_disk_path, std::ios::binary);
+        after_a_bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    EXPECT_EQ(after_a_bytes, original_a_bytes);
+    EXPECT_TRUE(ResourceLoader::Load(scene_a, "PackedScene", ResourceFormatLoader::CacheMode::Ignore).IsValid());
+    EXPECT_TRUE(ResourceLoader::Load(scene_b, "PackedScene", ResourceFormatLoader::CacheMode::Ignore).IsValid());
+
+    // 2) Multi-backslash relative reference (deep\nested\p21b5_a2.jscn) and parent traversal (..\sub\p21b5_a.jscn)
+    Ref<PackedScene> loaded_a_deep = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_a_deep, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+    ASSERT_TRUE(loaded_a_deep.IsValid());
+    write_referencing_scene_with_raw_ext_path(scene_b, "SceneBDeep", loaded_a_deep, "deep\\nested\\p21b5_a2.jscn");
+    Ref<PackedScene> loaded_b_deep = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_b, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+    ASSERT_TRUE(loaded_b_deep.IsValid());
+    EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle(scene_a_deep, loaded_b_deep, &cycle_chain));
+
+    write_referencing_scene_with_raw_ext_path(scene_b_sub, "SceneBSub", loaded_a, "..\\sub\\p21b5_a.jscn");
+    Ref<PackedScene> loaded_b_sub = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_b_sub, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+    ASSERT_TRUE(loaded_b_sub.IsValid());
+    EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle(scene_a, loaded_b_sub, &cycle_chain));
+}

@@ -3147,9 +3147,9 @@ std::string CanonicalizeSceneDependencyPath(const std::string& raw_path) {
     if (raw_path.empty()) {
         return {};
     }
-    std::string global_path = raw_path;
+    std::string global_path = NormalizeResourcePath(raw_path);
     if (ProjectSettings::HasInstance()) {
-        global_path = ProjectSettings::GetInstance()->GlobalizePath(raw_path);
+        global_path = ProjectSettings::GetInstance()->GlobalizePath(global_path);
     }
     if (global_path.empty()) {
         return {};
@@ -3165,11 +3165,9 @@ std::string CanonicalizeSceneDependencyPath(const std::string& raw_path) {
 
 std::string FormatSceneDependencyLabel(const std::string& raw_path, const std::string& canonical_path) {
     if (!raw_path.empty()) {
-        if (ProjectSettings::HasInstance()) {
-            const std::string localized = ProjectSettings::GetInstance()->LocalizePath(raw_path);
-            if (!localized.empty()) {
-                return localized;
-            }
+        const std::string normalized = NormalizeResourcePath(raw_path);
+        if (!normalized.empty()) {
+            return normalized;
         }
         return raw_path;
     }
@@ -3177,7 +3175,8 @@ std::string FormatSceneDependencyLabel(const std::string& raw_path, const std::s
 }
 
 bool IsSceneFormatPath(const std::string& path) {
-    const std::string ext = ToLower(std::filesystem::path(path).extension().string());
+    const std::string normalized = SimplifyPath(path);
+    const std::string ext = ToLower(std::filesystem::path(normalized).extension().string());
     return ext == ".jscn" || ext == ".jres";
 }
 
@@ -3190,9 +3189,10 @@ bool TryReadOnDiskSceneDependencies(
     if (raw_path.empty()) {
         return false;
     }
-    std::string global_path = raw_path;
+    const std::string owner_local_path = NormalizeResourcePath(raw_path);
+    std::string global_path = owner_local_path;
     if (ProjectSettings::HasInstance()) {
-        global_path = ProjectSettings::GetInstance()->GlobalizePath(raw_path);
+        global_path = ProjectSettings::GetInstance()->GlobalizePath(owner_local_path);
     }
     if (global_path.empty() || !IsSceneFormatPath(global_path)) {
         return false;
@@ -3218,7 +3218,6 @@ bool TryReadOnDiskSceneDependencies(
     if (ext_it == doc.end() || !ext_it->is_array()) {
         return true;
     }
-    const std::filesystem::path base_dir = std::filesystem::path(global_path).parent_path();
     for (const Json& ext_res : *ext_it) {
         if (!ext_res.is_object()) {
             continue;
@@ -3227,21 +3226,13 @@ bool TryReadOnDiskSceneDependencies(
         if (path_it == ext_res.end() || !path_it->is_string()) {
             continue;
         }
-        std::string dep_path = path_it->get<std::string>();
-        if (dep_path.empty()) {
-            continue;
-        }
-        if (dep_path.find("://") == std::string::npos) {
-            const std::filesystem::path dep_fs(dep_path);
-            if (dep_fs.is_relative()) {
-                dep_path = (base_dir / dep_fs).lexically_normal().generic_string();
-            }
-        }
-        if (!IsSceneFormatPath(dep_path)) {
+        const std::string dep_path =
+                ResolveExternalResourcePath(owner_local_path, path_it->get<std::string>());
+        if (dep_path.empty() || !IsSceneFormatPath(dep_path)) {
             continue;
         }
         if (out_dep_paths != nullptr) {
-            out_dep_paths->push_back(std::move(dep_path));
+            out_dep_paths->push_back(dep_path);
         }
     }
     return true;

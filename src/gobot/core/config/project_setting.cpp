@@ -171,7 +171,7 @@ std::string ProjectSettings::LocalizePath(std::string_view path) const {
         return SimplifyPath(path);
     }
 
-    auto simplify_path = SimplifyPath(ReplaceAll(path.data(), "\\", "/"));
+    auto simplify_path = SimplifyPath(ReplaceAll(std::string(path), "\\", "/"));
     if (project_path_.empty()) {
         return simplify_path;
     }

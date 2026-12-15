@@ -141,7 +141,7 @@ std::string SimplifyPath(std::string_view path) {
         }
     }
 
-    Replace(s, "\\", "/");
+    s = ReplaceAll(s, "\\", "/");
     while (true) { // in case of using 2 or more slash
         std::string compare = ReplaceAll(s, "//", "/");
         if (s == compare) {
@@ -187,6 +187,32 @@ std::string ValidateLocalPath(const std::string& path) {
     } else {
         return ProjectSettings::GetInstance()->LocalizePath(path);
     }
+}
+
+std::string NormalizeResourcePath(const std::string& path) {
+    if (path.empty()) {
+        return {};
+    }
+    if (!ProjectSettings::HasInstance()) {
+        return SimplifyPath(path);
+    }
+    return ProjectSettings::GetInstance()->LocalizePath(ValidateLocalPath(path));
+}
+
+std::string ResolveExternalResourcePath(const std::string& owner_path,
+                                        const std::string& resource_path) {
+    if (resource_path.empty()) {
+        return {};
+    }
+    std::string resolved = resource_path;
+    if (resolved.find("://") == std::string::npos && IsRelativePath(resolved)) {
+        const std::string owner_local_path = NormalizeResourcePath(owner_path);
+        const std::string base_dir = GetBaseDir(owner_local_path);
+        if (!base_dir.empty()) {
+            resolved = PathJoin(base_dir, resolved);
+        }
+    }
+    return NormalizeResourcePath(resolved);
 }
 
 // If the string is a valid file path, returns the base directory name
