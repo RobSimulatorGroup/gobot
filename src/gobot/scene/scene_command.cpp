@@ -1,6 +1,7 @@
 #include "gobot/scene/scene_command.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -464,6 +465,16 @@ bool SceneCommand::AffectsSceneDirtyState() const {
     return true;
 }
 
+std::uint64_t SceneCommandStack::AllocateStackId() {
+    static std::atomic<std::uint64_t> next_stack_id{1};
+    return next_stack_id.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint64_t SceneCommandStack::AllocateTransactionId() {
+    static std::atomic<std::uint64_t> next_transaction_id{1};
+    return next_transaction_id.fetch_add(1, std::memory_order_relaxed);
+}
+
 bool SceneCommandStack::Execute(std::unique_ptr<SceneCommand> command) {
     last_operation_mutated_scene_ = false;
     if (!command) {
@@ -617,6 +628,7 @@ void SceneCommandStack::Clear() {
     transaction_start_revision_ = 0;
     transaction_revision_ = 0;
     transaction_cancelling_ = false;
+    active_transaction_id_ = 0;
     last_operation_mutated_scene_ = false;
     unsaved_untracked_changes_ = false;
     ++version_;
@@ -650,6 +662,7 @@ bool SceneCommandStack::BeginTransaction(std::string name) {
     transaction_name_ = name.empty() ? "Scene Transaction" : std::move(name);
     transaction_commands_.clear();
     transaction_cancelling_ = false;
+    active_transaction_id_ = AllocateTransactionId();
     return true;
 }
 
@@ -668,6 +681,7 @@ bool SceneCommandStack::CommitTransaction(bool allow_merge, std::uint64_t merge_
     transaction_commands_.clear();
     transaction_name_.clear();
     transaction_cancelling_ = false;
+    active_transaction_id_ = 0;
 
     if (entries.empty()) {
         ++version_;
@@ -723,6 +737,7 @@ bool SceneCommandStack::CancelTransaction() {
 
     transaction_name_.clear();
     transaction_cancelling_ = false;
+    active_transaction_id_ = 0;
     last_operation_mutated_scene_ = mutated_any;
     ++version_;
     return true;
@@ -750,6 +765,7 @@ bool SceneCommandStack::AbortTransaction() {
     transaction_commands_.clear();
     transaction_name_.clear();
     transaction_cancelling_ = false;
+    active_transaction_id_ = 0;
     if (had_dirty_changes) {
         unsaved_untracked_changes_ = true;
         MarkCurrentRevisionMutated();
@@ -766,6 +782,14 @@ bool SceneCommandStack::IsInTransaction() const {
 
 bool SceneCommandStack::IsCancellingTransaction() const {
     return IsInTransaction() && transaction_cancelling_;
+}
+
+std::uint64_t SceneCommandStack::GetStackId() const {
+    return stack_id_;
+}
+
+std::uint64_t SceneCommandStack::GetActiveTransactionId() const {
+    return IsInTransaction() ? active_transaction_id_ : 0;
 }
 
 bool SceneCommandStack::DidLastOperationMutateScene() const {
