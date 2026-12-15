@@ -80,6 +80,8 @@ public:
     bool AbortTransaction();
     [[nodiscard]] bool IsInTransaction() const;
     [[nodiscard]] bool IsCancellingTransaction() const;
+    [[nodiscard]] std::uint64_t GetStackId() const;
+    [[nodiscard]] std::uint64_t GetActiveTransactionId() const;
     [[nodiscard]] bool DidLastOperationMutateScene() const;
 
     [[nodiscard]] bool CanUndo() const;
@@ -99,6 +101,10 @@ private:
     void MarkCurrentRevisionMutated();
     [[nodiscard]] std::size_t CurrentSceneRevision() const;
 
+    static std::uint64_t AllocateStackId();
+    static std::uint64_t AllocateTransactionId();
+
+    std::uint64_t stack_id_{AllocateStackId()};
     std::vector<HistoryEntry> commands_;
     std::size_t index_{0};
     std::size_t base_revision_{0};
@@ -110,6 +116,7 @@ private:
     std::vector<HistoryEntry> transaction_commands_;
     std::string transaction_name_;
     bool transaction_cancelling_{false};
+    std::uint64_t active_transaction_id_{0};
     bool last_operation_mutated_scene_{false};
     bool unsaved_untracked_changes_{false};
 };

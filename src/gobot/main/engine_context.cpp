@@ -607,6 +607,14 @@ bool EngineContext::IsInSceneTransaction() const {
     return scene_command_stack_.IsInTransaction();
 }
 
+std::uint64_t EngineContext::GetSceneCommandStackId() const {
+    return scene_command_stack_.GetStackId();
+}
+
+std::uint64_t EngineContext::GetActiveSceneTransactionId() const {
+    return scene_command_stack_.GetActiveTransactionId();
+}
+
 void EngineContext::SetSceneCommandHistoryLimit(std::size_t max_history_size) {
     ProjectSettings::Scope project_scope(project_settings_);
     scene_command_stack_.SetMaxHistorySize(max_history_size);

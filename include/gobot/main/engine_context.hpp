@@ -124,6 +124,8 @@ public:
     bool CancelSceneTransaction();
     bool AbortSceneTransaction();
     bool IsInSceneTransaction() const;
+    std::uint64_t GetSceneCommandStackId() const;
+    std::uint64_t GetActiveSceneTransactionId() const;
     void SetSceneCommandHistoryLimit(std::size_t max_history_size);
     std::size_t GetSceneCommandHistoryLimit() const;
     bool CanUndoSceneCommand() const;

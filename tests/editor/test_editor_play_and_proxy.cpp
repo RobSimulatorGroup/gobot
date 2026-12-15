@@ -6,6 +6,8 @@
 
 #include "editor_test_helpers.hpp"
 
+#include "gobot/editor/drag_transaction_controller.hpp"
+
 using gobot::test_editor::ContainsName;
 using gobot::test_editor::FindInspectorPropertyEditor;
 
@@ -959,5 +961,356 @@ TEST(TestEditorInteractions, p20_partial_cancel_abort_and_mutating_undo_failure_
 
     context.SetSceneChangedCallback({});
     context.ClearScene();
+    Object::Delete(root);
+}
+
+TEST(TestEditorInteractions, drag_transaction_controller_retains_state_after_failed_cancel) {
+    using namespace gobot;
+
+    // 1. Direct SceneCommandStack overload: failed Esc cancel retains active transaction for retry.
+    {
+        auto* root = Object::New<Node3D>();
+        auto* node = Object::New<Node3D>();
+        node->SetName("target");
+        root->AddChild(node);
+
+        SceneCommandStack stack;
+        SceneCommandStack external;
+        EditorDragTransactionController drag;
+
+        Affine3 moved = Affine3::Identity();
+        moved.translation().x() = static_cast<RealType>(7.0);
+        ASSERT_TRUE(drag.ExecuteMutation(
+                &stack,
+                "drag",
+                std::make_unique<SetNode3DTransformCommand>(node->GetInstanceId(), moved, false)));
+        ASSERT_TRUE(drag.IsTransactionActive());
+        ASSERT_TRUE(stack.IsInTransaction());
+
+        // Tombstone target externally so rollback fails.
+        ASSERT_TRUE(external.Execute(std::make_unique<RemoveChildNodeCommand>(
+                root->GetInstanceId(), node->GetInstanceId(), true)));
+        EXPECT_FALSE(drag.CancelOnEscape(&stack));
+        EXPECT_TRUE(drag.IsTransactionActive());
+        EXPECT_TRUE(drag.IsGestureCancelled());
+        EXPECT_TRUE(stack.IsInTransaction());
+
+        // Further drag mutations stay blocked, and CommitAndReset while cancelled must NOT commit.
+        Affine3 further = Affine3::Identity();
+        further.translation().x() = static_cast<RealType>(12.0);
+        EXPECT_FALSE(drag.ExecuteMutation(
+                &stack,
+                "drag",
+                std::make_unique<SetNode3DTransformCommand>(node->GetInstanceId(), further, false)));
+        EXPECT_FALSE(drag.CommitAndReset(&stack));
+        EXPECT_TRUE(drag.IsTransactionActive());
+        EXPECT_TRUE(drag.IsGestureCancelled());
+        EXPECT_TRUE(stack.IsInTransaction());
+
+        // Once conflict clears, retry CancelOnEscape succeeds and restores original pose.
+        ASSERT_TRUE(external.Undo());
+        EXPECT_TRUE(drag.CancelOnEscape(&stack));
+        EXPECT_FALSE(drag.IsTransactionActive());
+        EXPECT_FALSE(stack.IsInTransaction());
+        EXPECT_NEAR(node->GetPosition().x(), 0.0, 1.0e-5);
+
+        // Release clears cancel latch so a new drag transaction can begin cleanly.
+        EXPECT_TRUE(drag.CommitAndReset(&stack));
+        EXPECT_FALSE(drag.IsGestureCancelled());
+        ASSERT_TRUE(drag.ExecuteMutation(
+                &stack,
+                "drag2",
+                std::make_unique<SetNode3DTransformCommand>(node->GetInstanceId(), moved, false)));
+        ASSERT_TRUE(drag.CommitAndReset(&stack));
+        EXPECT_FALSE(stack.IsInTransaction());
+        EXPECT_NEAR(node->GetPosition().x(), 7.0, 1.0e-5);
+
+        Object::Delete(root);
+    }
+
+    // 2. EngineContext overload matches the same retry semantics.
+    {
+        ProjectSettings settings;
+        SimulationServer simulation(PhysicsBackendType::Null, false);
+        EngineContext context(&settings, &simulation);
+        auto* root = Object::New<Node3D>();
+        auto* node = Object::New<Node3D>();
+        node->SetName("target_ctx");
+        root->AddChild(node);
+        context.SetSceneRoot(root, false);
+
+        SceneCommandStack external;
+        EditorDragTransactionController drag;
+        Affine3 moved = Affine3::Identity();
+        moved.translation().x() = static_cast<RealType>(5.0);
+        ASSERT_TRUE(drag.ExecuteMutation(
+                &context,
+                "drag_ctx",
+                std::make_unique<SetNode3DTransformCommand>(node->GetInstanceId(), moved, false)));
+        ASSERT_TRUE(external.Execute(std::make_unique<RemoveChildNodeCommand>(
+                root->GetInstanceId(), node->GetInstanceId(), true)));
+        EXPECT_FALSE(drag.CancelOnEscape(&context));
+        EXPECT_TRUE(drag.IsTransactionActive());
+        EXPECT_TRUE(context.IsInSceneTransaction());
+
+        ASSERT_TRUE(external.Undo());
+        EXPECT_TRUE(drag.CommitAndReset(&context));
+        EXPECT_FALSE(drag.IsTransactionActive());
+        EXPECT_FALSE(drag.IsGestureCancelled());
+        EXPECT_FALSE(context.IsInSceneTransaction());
+        EXPECT_NEAR(node->GetPosition().x(), 0.0, 1.0e-5);
+
+        context.ClearScene();
+        Object::Delete(root);
+    }
+}
+
+TEST(TestEditorInteractions, drag_controller_transaction_id_guards_unrelated_transactions) {
+    using namespace gobot;
+
+    // 1. SceneCommandStack overload.
+    {
+        auto* root = Object::New<Node3D>();
+        auto* dragged = Object::New<Node3D>();
+        dragged->SetName("dragged");
+        auto* unrelated = Object::New<Node3D>();
+        unrelated->SetName("unrelated");
+        root->AddChild(dragged);
+        root->AddChild(unrelated);
+
+        SceneCommandStack stack;
+        SceneCommandStack external;
+        EditorDragTransactionController drag;
+
+        Affine3 moved = Affine3::Identity();
+        moved.translation().x() = static_cast<RealType>(7.0);
+        ASSERT_TRUE(drag.ExecuteMutation(
+                &stack,
+                "drag",
+                std::make_unique<SetNode3DTransformCommand>(dragged->GetInstanceId(), moved, false)));
+        ASSERT_TRUE(external.Execute(std::make_unique<RemoveChildNodeCommand>(
+                root->GetInstanceId(), dragged->GetInstanceId(), true)));
+        ASSERT_FALSE(drag.CancelOnEscape(&stack));
+        ASSERT_TRUE(drag.IsTransactionActive());
+        ASSERT_TRUE(drag.IsGestureCancelled());
+
+        ASSERT_TRUE(external.Undo());
+        ASSERT_TRUE(stack.CancelTransaction());
+
+        ASSERT_TRUE(stack.BeginTransaction("unrelated edit"));
+        ASSERT_TRUE(stack.Execute(std::make_unique<RenameNodeCommand>(unrelated->GetInstanceId(), "keep")));
+
+        EXPECT_TRUE(drag.CommitAndReset(&stack));
+        EXPECT_FALSE(drag.IsTransactionActive());
+        EXPECT_FALSE(drag.IsGestureCancelled());
+        EXPECT_TRUE(stack.IsInTransaction());
+        EXPECT_EQ(unrelated->GetName(), "keep");
+        ASSERT_TRUE(stack.CommitTransaction());
+        EXPECT_EQ(unrelated->GetName(), "keep");
+
+        // Clear() never recycles transaction IDs.
+        ASSERT_TRUE(drag.ExecuteMutation(
+                &stack,
+                "drag_before_clear",
+                std::make_unique<SetNode3DTransformCommand>(dragged->GetInstanceId(), moved, false)));
+        stack.Clear();
+        ASSERT_TRUE(stack.BeginTransaction("post_clear_tx"));
+        ASSERT_TRUE(stack.Execute(std::make_unique<RenameNodeCommand>(unrelated->GetInstanceId(), "post_clear")));
+        EXPECT_FALSE(drag.CancelOnEscape(&stack));
+        EXPECT_TRUE(stack.IsInTransaction());
+        EXPECT_EQ(unrelated->GetName(), "post_clear");
+        EXPECT_TRUE(drag.CommitAndReset(&stack));
+        EXPECT_TRUE(stack.IsInTransaction());
+        ASSERT_TRUE(stack.CommitTransaction());
+
+        Object::Delete(root);
+    }
+
+    // 2. EngineContext overload.
+    {
+        ProjectSettings settings;
+        SimulationServer simulation(PhysicsBackendType::Null, false);
+        EngineContext context(&settings, &simulation);
+        auto* root = Object::New<Node3D>();
+        auto* dragged = Object::New<Node3D>();
+        dragged->SetName("dragged_ctx");
+        auto* unrelated = Object::New<Node3D>();
+        unrelated->SetName("unrelated_ctx");
+        root->AddChild(dragged);
+        root->AddChild(unrelated);
+        context.SetSceneRoot(root, false);
+
+        SceneCommandStack external;
+        EditorDragTransactionController drag;
+        Affine3 moved = Affine3::Identity();
+        moved.translation().x() = static_cast<RealType>(5.0);
+        ASSERT_TRUE(drag.ExecuteMutation(
+                &context,
+                "drag_ctx",
+                std::make_unique<SetNode3DTransformCommand>(dragged->GetInstanceId(), moved, false)));
+        ASSERT_TRUE(external.Execute(std::make_unique<RemoveChildNodeCommand>(
+                root->GetInstanceId(), dragged->GetInstanceId(), true)));
+        ASSERT_FALSE(drag.CancelOnEscape(&context));
+        ASSERT_TRUE(external.Undo());
+        ASSERT_TRUE(context.CancelSceneTransaction());
+
+        ASSERT_TRUE(context.BeginSceneTransaction("unrelated_ctx_tx"));
+        ASSERT_TRUE(context.ExecuteSceneCommand(
+                std::make_unique<RenameNodeCommand>(unrelated->GetInstanceId(), "keep_ctx")));
+
+        EXPECT_TRUE(drag.CommitAndReset(&context));
+        EXPECT_FALSE(drag.IsTransactionActive());
+        EXPECT_FALSE(drag.IsGestureCancelled());
+        EXPECT_TRUE(context.IsInSceneTransaction());
+        EXPECT_EQ(unrelated->GetName(), "keep_ctx");
+        ASSERT_TRUE(context.CommitSceneTransaction());
+
+        context.ClearScene();
+        Object::Delete(root);
+    }
+}
+
+TEST(TestEditorInteractions, drag_controller_cannot_cancel_or_commit_different_stack) {
+    using namespace gobot;
+
+    // 1. Two independent SceneCommandStacks have distinct stack/transaction tokens.
+    {
+        auto* root = Object::New<Node3D>();
+        auto* first = Object::New<Node3D>();
+        first->SetName("drag");
+        auto* second = Object::New<Node3D>();
+        second->SetName("other");
+        root->AddChild(first);
+        root->AddChild(second);
+
+        SceneCommandStack first_stack;
+        SceneCommandStack second_stack;
+        EXPECT_NE(first_stack.GetStackId(), second_stack.GetStackId());
+
+        EditorDragTransactionController drag;
+        ASSERT_TRUE(drag.ExecuteMutation(
+                &first_stack,
+                "drag",
+                std::make_unique<RenameNodeCommand>(first->GetInstanceId(), "dragging")));
+        ASSERT_TRUE(second_stack.BeginTransaction("another document"));
+        EXPECT_NE(first_stack.GetActiveTransactionId(), second_stack.GetActiveTransactionId());
+        ASSERT_TRUE(second_stack.Execute(
+                std::make_unique<RenameNodeCommand>(second->GetInstanceId(), "keep")));
+
+        EXPECT_FALSE(drag.CancelOnEscape(&second_stack));
+        EXPECT_FALSE(drag.CommitAndReset(&second_stack));
+        EXPECT_FALSE(drag.ExecuteMutation(
+                &second_stack,
+                "wrong",
+                std::make_unique<RenameNodeCommand>(second->GetInstanceId(), "clobbered")));
+        EXPECT_TRUE(second_stack.IsInTransaction());
+        EXPECT_EQ(second->GetName(), "keep");
+        EXPECT_TRUE(first_stack.IsInTransaction());
+        EXPECT_TRUE(drag.IsTransactionActive());
+
+        EXPECT_TRUE(drag.CancelOnEscape(&first_stack));
+        EXPECT_FALSE(first_stack.IsInTransaction());
+        EXPECT_EQ(first->GetName(), "drag");
+        EXPECT_TRUE(second_stack.IsInTransaction());
+        EXPECT_EQ(second->GetName(), "keep");
+
+        ASSERT_TRUE(second_stack.CancelTransaction());
+        Object::Delete(root);
+    }
+
+    // 2. EngineContext overload enforces the same cross-context isolation.
+    {
+        ProjectSettings settings_a;
+        SimulationServer sim_a(PhysicsBackendType::Null, false);
+        EngineContext ctx_a(&settings_a, &sim_a);
+
+        ProjectSettings settings_b;
+        SimulationServer sim_b(PhysicsBackendType::Null, false);
+        EngineContext ctx_b(&settings_b, &sim_b);
+
+        auto* root_a = Object::New<Node3D>();
+        auto* node_a = Object::New<Node3D>();
+        node_a->SetName("drag_a");
+        root_a->AddChild(node_a);
+        ctx_a.SetSceneRoot(root_a, false);
+
+        auto* root_b = Object::New<Node3D>();
+        auto* node_b = Object::New<Node3D>();
+        node_b->SetName("other_b");
+        root_b->AddChild(node_b);
+        ctx_b.SetSceneRoot(root_b, false);
+
+        EditorDragTransactionController drag;
+        ASSERT_TRUE(drag.ExecuteMutation(
+                &ctx_a,
+                "drag_a",
+                std::make_unique<RenameNodeCommand>(node_a->GetInstanceId(), "dragging_a")));
+        ASSERT_TRUE(ctx_b.BeginSceneTransaction("doc_b"));
+        ASSERT_TRUE(ctx_b.ExecuteSceneCommand(
+                std::make_unique<RenameNodeCommand>(node_b->GetInstanceId(), "keep_b")));
+
+        EXPECT_FALSE(drag.CancelOnEscape(&ctx_b));
+        EXPECT_FALSE(drag.CommitAndReset(&ctx_b));
+        EXPECT_TRUE(ctx_b.IsInSceneTransaction());
+        EXPECT_EQ(node_b->GetName(), "keep_b");
+        EXPECT_TRUE(ctx_a.IsInSceneTransaction());
+
+        EXPECT_TRUE(drag.CommitAndReset(&ctx_a));
+        EXPECT_FALSE(ctx_a.IsInSceneTransaction());
+        EXPECT_EQ(node_a->GetName(), "dragging_a");
+        EXPECT_TRUE(ctx_b.IsInSceneTransaction());
+        EXPECT_EQ(node_b->GetName(), "keep_b");
+
+        ASSERT_TRUE(ctx_b.CancelSceneTransaction());
+        ctx_a.ClearScene();
+        ctx_b.ClearScene();
+        Object::Delete(root_a);
+        Object::Delete(root_b);
+    }
+}
+
+TEST(TestEditorInteractions, drag_controller_abandon_recovers_from_unreachable_owner_stack) {
+    using namespace gobot;
+
+    auto* root = Object::New<Node3D>();
+    auto* node = Object::New<Node3D>();
+    node->SetName("drag");
+    root->AddChild(node);
+
+    EditorDragTransactionController drag;
+    {
+        SceneCommandStack owner_stack;
+        ASSERT_TRUE(drag.ExecuteMutation(
+                &owner_stack,
+                "drag",
+                std::make_unique<RenameNodeCommand>(node->GetInstanceId(), "dragging")));
+        ASSERT_TRUE(drag.IsTransactionActive());
+        ASSERT_TRUE(owner_stack.CancelTransaction());
+    }
+
+    // The owner stack is gone; a different stack can neither commit nor reuse the stale gesture.
+    SceneCommandStack replacement_stack;
+    EXPECT_FALSE(drag.CommitAndReset(&replacement_stack));
+    EXPECT_FALSE(drag.ExecuteMutation(
+            &replacement_stack,
+            "drag",
+            std::make_unique<RenameNodeCommand>(node->GetInstanceId(), "blocked")));
+    EXPECT_TRUE(drag.IsTransactionActive());
+    EXPECT_FALSE(replacement_stack.IsInTransaction());
+
+    // Abandon clears only local state, after which a new gesture works on the replacement stack.
+    drag.Abandon();
+    EXPECT_FALSE(drag.IsTransactionActive());
+    EXPECT_FALSE(drag.IsGestureCancelled());
+    EXPECT_FALSE(replacement_stack.IsInTransaction());
+    ASSERT_TRUE(drag.ExecuteMutation(
+            &replacement_stack,
+            "drag",
+            std::make_unique<RenameNodeCommand>(node->GetInstanceId(), "dragging_again")));
+    EXPECT_TRUE(drag.CommitAndReset(&replacement_stack));
+    EXPECT_FALSE(replacement_stack.IsInTransaction());
+    EXPECT_EQ(node->GetName(), "dragging_again");
+    EXPECT_TRUE(replacement_stack.CanUndo());
+
     Object::Delete(root);
 }
