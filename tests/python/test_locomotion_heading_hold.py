@@ -45,7 +45,7 @@ def test_heading_hold_module_imports_without_torch():
 def test_heading_hold_config_defaults_off_and_validation():
     default_cfg = HeadingHoldCfg()
     assert default_cfg.enabled is False
-    assert default_cfg.kp == 1.0
+    assert default_cfg.kp == 1.5
     assert default_cfg.max_yaw_rate == 0.6
     assert default_cfg.lock_on_reset is False
     assert HeadingHoldCfg.from_mapping(default_cfg.to_dict()) == default_cfg
@@ -143,7 +143,7 @@ def test_heading_hold_steering_takeover_and_clean_relock():
 
 def test_heading_hold_standing_lock_modes_and_partial_reset_isolation():
     # Interactive mode (lock_on_reset=False): standing unlocks heading.
-    ctrl_int = HeadingHoldController(HeadingHoldCfg(enabled=True, lock_on_reset=False), num_envs=2)
+    ctrl_int = HeadingHoldController(HeadingHoldCfg(enabled=True, kp=1.0, lock_on_reset=False), num_envs=2)
     ctrl_int.apply(np.array([[0.8, 0.0, 0.0], [0.8, 0.0, 0.0]], dtype=np.float32), yaw=np.array([0.0, 0.5]))
     assert np.all(ctrl_int.locked)
     out_stand, info_stand = ctrl_int.apply(
@@ -156,7 +156,7 @@ def test_heading_hold_standing_lock_modes_and_partial_reset_isolation():
     assert math.isclose(float(out_stand[1, 2]), -0.2, abs_tol=1e-6)
 
     # Partial reset clears only env 1 and never perturbs env 0.
-    ctrl_route = HeadingHoldController(HeadingHoldCfg(enabled=True, lock_on_reset=True), num_envs=2)
+    ctrl_route = HeadingHoldController(HeadingHoldCfg(enabled=True, kp=1.0, lock_on_reset=True), num_envs=2)
     ctrl_route.reset(initial_yaw=np.array([0.0, 0.0]))
     # Standing preserves route lock while keeping active=False and wz=0.
     out_s, info_s = ctrl_route.apply(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float32), yaw=np.array([0.1, -0.1]))

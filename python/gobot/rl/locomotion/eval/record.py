@@ -30,7 +30,7 @@ def main():
     p.add_argument('--continuous', action='store_true')
     p.add_argument('--allow-model-change', action='store_true', help='Record an explicit transfer to the current robot model')
     p.add_argument('--heading-hold', action='store_true', help='Opt-in straight heading-hold outer loop (disabled by default)')
-    p.add_argument('--heading-hold-kp', type=float, default=1.0)
+    p.add_argument('--heading-hold-kp', type=float, default=1.5)
     p.add_argument('--heading-hold-max-wz', type=float, default=0.6)
     p.add_argument('--seed', type=int, default=101)
     add_budget_arguments(p)
@@ -64,7 +64,7 @@ def record(args):
         env.reset(seed=args.seed)
         hh_cfg = HeadingHoldCfg(
             enabled=bool(getattr(args, 'heading_hold', False)),
-            kp=float(getattr(args, 'heading_hold_kp', 1.0)),
+            kp=float(getattr(args, 'heading_hold_kp', 1.5)),
             max_yaw_rate=float(getattr(args, 'heading_hold_max_wz', 0.6)),
             lock_on_reset=True,
         )

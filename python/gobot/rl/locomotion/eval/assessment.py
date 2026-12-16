@@ -546,7 +546,7 @@ def main():
     p.add_argument('--slope',type=float,default=0.)
     p.add_argument('--robust',action='store_true')
     p.add_argument('--heading-hold',action='store_true',help='Opt-in outer-loop straight heading hold (disabled by default; reported separately from open-loop)')
-    p.add_argument('--heading-hold-kp',type=float,default=1.0)
+    p.add_argument('--heading-hold-kp',type=float,default=1.5)
     p.add_argument('--heading-hold-max-wz',type=float,default=0.6)
     p.add_argument('--backend',default='mujoco-warp',choices=('mujoco-cpu','mujoco-warp'))
     add_budget_arguments(p)
