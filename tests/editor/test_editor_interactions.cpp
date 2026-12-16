@@ -3837,6 +3837,33 @@ TEST(TestEditorInteractions,
     write_text(robot_path, robot_bytes_before);
     EXPECT_TRUE(editor->ExportFlattenedSnapshot(snapshot_path));
 
+    // 6. P2.2-10: Out-of-range parent index or incompatible resource reference type inside Robot.jscn
+    //    MUST also fail closed during ExportFlattenedSnapshot and preserve the existing snapshot.
+    const std::string snapshot_after_p22_9 = read_bytes(snapshot_path);
+    {
+        Json bad_parent_robot = Json::parse(robot_bytes_before);
+        bad_parent_robot["__NODES__"][1]["parent"] = 999;
+        write_text(robot_path, bad_parent_robot.dump(2));
+    }
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(snapshot_path));
+    EXPECT_EQ(read_bytes(snapshot_path), snapshot_after_p22_9);
+
+    {
+        Json bad_ref_type_robot = Json::parse(robot_bytes_before);
+        bad_ref_type_robot["__NODES__"].push_back({
+                {"type", "MeshInstance3D"},
+                {"name", "BadMatMesh"},
+                {"parent", 0},
+                {"properties", {{"material", bad_ref_type_robot["__NODES__"][1]["instance"]}}}
+        });
+        write_text(robot_path, bad_ref_type_robot.dump(2));
+    }
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(snapshot_path));
+    EXPECT_EQ(read_bytes(snapshot_path), snapshot_after_p22_9);
+
+    write_text(robot_path, robot_bytes_before);
+    EXPECT_TRUE(editor->ExportFlattenedSnapshot(snapshot_path));
+
     Object::Delete(editor);
     tree->Finalize();
     Object::Delete(tree);

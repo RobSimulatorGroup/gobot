@@ -8,6 +8,8 @@
 
 #include <functional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -54,6 +56,17 @@ struct SceneDocumentSubResourceSummary {
     std::string type;
 };
 
+struct SceneDocumentValidatedSummary {
+    SceneDocumentKind kind = SceneDocumentKind::Scene;
+    int source_version = 0;
+    bool migrated = false;
+    std::string resource_type;
+    std::vector<SceneDocumentExternalResourceEntry> ext_resources;
+    std::vector<SceneDocumentSubResourceSummary> sub_resources;
+    std::unordered_map<std::string, std::vector<std::string>> ext_required_types;
+    std::unordered_set<std::string> instance_ext_ids;
+};
+
 GOBOT_EXPORT bool ValidateSceneDocumentHeader(
         const Json& document,
         const std::string& source_path,
@@ -62,6 +75,21 @@ GOBOT_EXPORT bool ValidateSceneDocumentHeader(
         SceneDocumentKind* out_kind = nullptr,
         int* out_version = nullptr,
         std::string* out_error = nullptr);
+
+GOBOT_EXPORT bool ReadSceneDocumentParentIndex(
+        const Json& value,
+        std::size_t node_count,
+        int& out_parent);
+
+GOBOT_EXPORT bool ValidateSceneDocumentNodeHierarchy(const std::vector<int>& parents);
+
+GOBOT_EXPORT bool IsValidSceneDocumentLocalAttachmentParentSubpath(std::string_view raw_subpath);
+
+GOBOT_EXPORT bool IsValidSceneDocumentOverrideTargetPath(std::string_view raw_target);
+
+GOBOT_EXPORT bool IsSceneDocumentResourceTypeCompatible(
+        const std::string& actual_type_name,
+        const std::string& expected_type_name);
 
 GOBOT_EXPORT bool ParseSceneDocumentResourceReference(
         const Json& value,
@@ -80,14 +108,18 @@ GOBOT_EXPORT bool ParseSceneDocumentSubResources(
         std::vector<SceneDocumentSubResourceSummary>* out_entries,
         std::string* out_error = nullptr);
 
-GOBOT_EXPORT bool ValidateSceneDocumentInstanceReferences(
+GOBOT_EXPORT bool ValidateMigratedSceneDocument(
         const Json& document,
-        SceneDocumentKind kind,
         const std::string& owner_local_path,
-        const std::vector<SceneDocumentExternalResourceEntry>& ext_entries,
-        const std::vector<SceneDocumentSubResourceSummary>& sub_entries,
-        std::unordered_set<std::string>* out_instance_ext_ids = nullptr,
+        SceneDocumentValidatedSummary* out_summary = nullptr,
         std::string* out_error = nullptr);
+
+GOBOT_EXPORT bool ValidateSceneDocument(
+        Json& document,
+        const std::string& owner_local_path,
+        SceneDocumentValidatedSummary* out_summary = nullptr,
+        std::string* out_error = nullptr,
+        bool run_migration = true);
 
 GOBOT_EXPORT const std::vector<SceneDocumentMigrationStep>& GetSceneDocumentMigrationSteps();
 

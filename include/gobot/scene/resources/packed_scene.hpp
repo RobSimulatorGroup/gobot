@@ -157,6 +157,11 @@ public:
             const Ref<PackedScene>& packed_scene,
             std::string* out_cycle_chain = nullptr);
 
+    static bool ValidateSerializedDocumentForSave(
+            const std::string& target_scene_path,
+            const Json& document,
+            std::string* out_error = nullptr);
+
     static bool NormalizeOverrideTarget(const NodePath& target, NodePath* out_normalized);
 
     static bool NormalizeLocalAttachmentParentSubpath(

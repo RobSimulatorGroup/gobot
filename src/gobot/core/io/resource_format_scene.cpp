@@ -41,41 +41,18 @@ bool ShouldSerializeResourceProperty(std::string_view property_name, bool main_r
     return main_resource || !IsResourceIdentityProperty(property_name);
 }
 
-bool ReadParentIndex(const Json& value, std::size_t node_count, int& parent) {
-    if (value.is_null() || (value.is_number_integer() && value == -1)) {
-        parent = -1;
-        return true;
-    }
-    if (!value.is_number_integer() || value < 0 || value >= node_count ||
-        value > std::numeric_limits<int>::max()) {
-        return false;
-    }
-    parent = value.get<int>();
-    return true;
-}
-
 bool HasValidHierarchy(const SceneState& state) {
     const auto count = state.GetNodeCount();
-    std::vector<std::size_t> visited_from(count, count);
-    std::size_t roots = 0;
-    for (std::size_t start = 0; start < count; ++start) {
-        if (state.GetNodeData(start)->parent == -1) {
-            ++roots;
+    std::vector<int> parents;
+    parents.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const SceneState::NodeData* node_data = state.GetNodeData(i);
+        if (node_data == nullptr) {
+            return false;
         }
-        std::size_t current = start;
-        while (visited_from[current] == count) {
-            visited_from[current] = start;
-            const int parent = state.GetNodeData(current)->parent;
-            if (parent == -1) {
-                break;
-            }
-            current = static_cast<std::size_t>(parent); // range checked by ReadParentIndex
-            if (visited_from[current] == start) {
-                return false;
-            }
-        }
+        parents.push_back(node_data->parent);
     }
-    return roots == 1;
+    return ValidateSceneDocumentNodeHierarchy(parents);
 }
 
 bool IsRefWrapperType(const Type& type) {
@@ -227,77 +204,63 @@ bool ResourceFormatLoaderSceneInstance::ReadDocument(Transaction& transaction) {
         return false;
     }
 
-    const SceneDocumentMigrationResult migration =
-            MigrateSceneDocumentToCurrentVersion(json, local_path_);
-    if (!migration.ok) {
-        LOG_ERROR("{}", migration.error);
+    SceneDocumentValidatedSummary validated_summary;
+    std::string doc_error;
+    if (!ValidateSceneDocument(json, local_path_, &validated_summary, &doc_error, true)) {
+        LOG_ERROR("{}", doc_error);
         return false;
     }
-    if (migration.migrated) {
+    if (validated_summary.migrated) {
         LOG_INFO("Migrated scene/resource '{}' in memory from format version {} to {}.",
                  local_path_,
-                 migration.source_version,
-                 migration.target_version);
+                 validated_summary.source_version,
+                 kSceneDocumentCurrentVersion);
     }
 
-    is_scene_ = (migration.kind == SceneDocumentKind::Scene);
-    source_version_ = migration.source_version;
+    is_scene_ = (validated_summary.kind == SceneDocumentKind::Scene);
+    source_version_ = validated_summary.source_version;
+    res_type_ = json["__TYPE__"].get<std::string>();
 
-    if (json.contains("__TYPE__") && json["__TYPE__"].is_string()) {
-        res_type_ = json["__TYPE__"].get<std::string>();
-    } else {
-        LOG_ERROR("The json in '{}' must contain string __TYPE__", local_path_);
-        return false;
-    }
-
-    if (json.contains("__EXT_RESOURCES__")) {
-        std::vector<SceneDocumentExternalResourceEntry> parsed_ext_resources;
-        std::string ext_error;
-        if (!ParseSceneDocumentExternalResources(json, local_path_, &parsed_ext_resources, &ext_error)) {
-            LOG_ERROR("{}", ext_error);
-            return false;
-        }
-        for (const auto& entry : parsed_ext_resources) {
-            const std::string& path = entry.resolved_path;
-            const std::string& type = entry.type;
-            const std::string& id = entry.id;
-            const auto extension = ToLower(std::filesystem::path(path).extension().string());
-            const bool scene_format = extension == ".jscn" || extension == ".jres";
-            using CacheMode = ResourceFormatLoader::CacheMode;
-            // External assets normally retain their shared identity. Scene instances must read
-            // fresh authored state for Replace and must stay isolated for Ignore.
-            const CacheMode mode = type == "PackedScene" ? cache_mode_ : CacheMode::Reuse;
-            Ref<Resource> res;
-            if (const auto found = transaction.files.find(path); found != transaction.files.end()) {
-                res = found->second;
-            } else {
-                if (mode == CacheMode::Reuse &&
-                    (cache_mode_ != CacheMode::Ignore || !scene_format)) {
-                    res = ResourceCache::GetRef(path);
-                }
-                if (!res.IsValid()) {
-                    const CacheMode dependency_mode = cache_mode_ == CacheMode::Ignore ? CacheMode::Ignore : mode;
-                    if (scene_format) {
-                        res = LoadFile(path, dependency_mode, transaction);
-                    } else {
-                        // File loaders return an unpublished resource in Ignore mode. Its path is
-                        // published alongside the validating scene, or kept private for Ignore.
-                        res = dependency_mode == CacheMode::Ignore
-                                ? ResourceLoader::Load(path, type, CacheMode::Ignore)
-                                : ResourceLoader::LoadForImport(path, type, transaction.imports);
-                        if (res.IsValid()) {
-                            res = transaction.Stage(res, path, dependency_mode);
-                        }
+    for (const auto& entry : validated_summary.ext_resources) {
+        const std::string& path = entry.resolved_path;
+        const std::string& type = entry.type;
+        const std::string& id = entry.id;
+        const auto extension = ToLower(std::filesystem::path(path).extension().string());
+        const bool scene_format = extension == ".jscn" || extension == ".jres";
+        using CacheMode = ResourceFormatLoader::CacheMode;
+        // External assets normally retain their shared identity. Scene instances must read
+        // fresh authored state for Replace and must stay isolated for Ignore.
+        const CacheMode mode = type == "PackedScene" ? cache_mode_ : CacheMode::Reuse;
+        Ref<Resource> res;
+        if (const auto found = transaction.files.find(path); found != transaction.files.end()) {
+            res = found->second;
+        } else {
+            if (mode == CacheMode::Reuse &&
+                (cache_mode_ != CacheMode::Ignore || !scene_format)) {
+                res = ResourceCache::GetRef(path);
+            }
+            if (!res.IsValid()) {
+                const CacheMode dependency_mode = cache_mode_ == CacheMode::Ignore ? CacheMode::Ignore : mode;
+                if (scene_format) {
+                    res = LoadFile(path, dependency_mode, transaction);
+                } else {
+                    // File loaders return an unpublished resource in Ignore mode. Its path is
+                    // published alongside the validating scene, or kept private for Ignore.
+                    res = dependency_mode == CacheMode::Ignore
+                            ? ResourceLoader::Load(path, type, CacheMode::Ignore)
+                            : ResourceLoader::LoadForImport(path, type, transaction.imports);
+                    if (res.IsValid()) {
+                        res = transaction.Stage(res, path, dependency_mode);
                     }
                 }
-                if (!res.IsValid()) {
-                    LOG_ERROR("Cannot load type:{} from path:{}", type, path);
-                    return false;
-                }
-                transaction.files.emplace(path, res);
             }
-            ext_resources_[id] = res;
+            if (!res.IsValid()) {
+                LOG_ERROR("Cannot load type:{} from path:{}", type, path);
+                return false;
+            }
+            transaction.files.emplace(path, res);
         }
+        ext_resources_[id] = res;
     }
 
     auto load_resource_properties = [this](const Ref<Resource>& target,
@@ -579,7 +542,7 @@ bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json,
         if (parent == node_json.end()) {
             parent = node_json.find("__PARENT__");
         }
-        if (parent != node_json.end() && !ReadParentIndex(*parent, nodes_json.size(), node_data.parent)) {
+        if (parent != node_json.end() && !ReadSceneDocumentParentIndex(*parent, nodes_json.size(), node_data.parent)) {
             LOG_ERROR("Invalid parent index for scene node '{}': {}", node_data.name, parent->dump());
             return false;
         }
@@ -1160,12 +1123,16 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
 
     USING_ENUM_BITWISE_OPERATORS;
     takeover_paths_ = static_cast<bool>(flags & ResourceSaverFlags::ReplaceSubResourcePaths);
+    has_self_reference_ = false;
 
     // Save resources.
     if (packed_scene_.IsValid()) {
         FindSceneResources(packed_scene_);
     } else {
         FindResources(resource, true);
+    }
+    if (has_self_reference_) {
+        return false;
     }
 
     std::string cycle_target_path = global_path;
@@ -1179,13 +1146,6 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
     }
 
     if (packed_scene_.IsValid()) {
-        std::string cycle_chain;
-        if (PackedScene::HasSceneDependencyCycleForSaveTarget(cycle_target_path, packed_scene_, &cycle_chain)) {
-            LOG_ERROR("Cannot save scene '{}': invalid or cyclic scene instance dependency detected ({}).",
-                      local_path_,
-                      cycle_chain);
-            return false;
-        }
         // Add instances to external resources if saving a packed scene.
         for (std::size_t i = 0; i < packed_scene_->GetState()->GetNodeCount(); i++) {
             Ref<PackedScene> instance = packed_scene_->GetState()->GetNodeInstance(i);
@@ -1199,19 +1159,6 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
                 }
                 RegisterExternalResource(instance);
             }
-        }
-    }
-
-    for (const auto& entry : external_resource_entries_) {
-        std::string cycle_chain;
-        const std::string resolved_entry_path =
-                ResolveExternalResourcePath(cycle_target_path, entry.path);
-        if (PackedScene::WouldDependencyPathCreateSceneCycle(
-                    cycle_target_path, resolved_entry_path, &cycle_chain, true)) {
-            LOG_ERROR("Cannot save scene/resource '{}': invalid or cyclic external dependency detected ({}).",
-                      local_path_,
-                      cycle_chain);
-            return false;
         }
     }
 
@@ -1230,6 +1177,7 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
 
     std::unordered_set<std::string> used_unique_ids;
     std::unordered_map<Ref<Resource>, std::string> assigned_sub_ids;
+    std::vector<std::pair<Ref<Resource>, std::string>> pending_takeover_paths;
 
     for (const auto& res : saved_resources_) {
         if ((packed_scene_.IsValid() || res != saved_resources_.back()) && res->IsBuiltIn()) {
@@ -1298,8 +1246,7 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
                 assigned_sub_ids.emplace(saved_resource, sub_id);
             }
             if (takeover_paths_) {
-                saved_resource->SetUniqueId(sub_id);
-                saved_resource->SetPathWithoutCache(path + "::" + sub_id);
+                pending_takeover_paths.emplace_back(saved_resource, sub_id);
             }
             internal_resources_[saved_resource] = sub_id;
 
@@ -1311,6 +1258,23 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
     if (packed_scene_.IsValid()) {
         root["__TYPE__"] = "PackedScene";
         root["__NODES__"] = SaveSceneNodes();
+    }
+
+    {
+        std::string validation_error;
+        if (!PackedScene::ValidateSerializedDocumentForSave(cycle_target_path, root, &validation_error)) {
+            LOG_ERROR("Cannot save scene/resource '{}': {}", local_path_, validation_error);
+            return false;
+        }
+    }
+    if (packed_scene_.IsValid()) {
+        std::string cycle_chain;
+        if (PackedScene::HasSceneDependencyCycleForSaveTarget(cycle_target_path, packed_scene_, &cycle_chain)) {
+            LOG_ERROR("Cannot save scene '{}': invalid or cyclic scene instance dependency detected ({}).",
+                      local_path_,
+                      cycle_chain);
+            return false;
+        }
     }
 
     std::string serialized_payload;
@@ -1386,6 +1350,12 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
         }
     }
     if (write_error == 0 && ::rename(temp_path.c_str(), target_path.c_str()) == 0) {
+        if (takeover_paths_) {
+            for (const auto& [saved_resource, sub_id] : pending_takeover_paths) {
+                saved_resource->SetUniqueId(sub_id);
+                saved_resource->SetPathWithoutCache(path + "::" + sub_id);
+            }
+        }
         return true;
     }
     const int save_error = write_error != 0 ? write_error : errno;
@@ -1582,6 +1552,7 @@ void ResourceFormatSaverSceneInstance::FindResources(const Variant &variant, boo
         if (!main && !res->IsBuiltIn()) {
             if (res->GetPath() == local_path_) {
                 LOG_ERROR("Circular reference to resource being saved found: {}.", local_path_);
+                has_self_reference_ = true;
                 return;
             }
 

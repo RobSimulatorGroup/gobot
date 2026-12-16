@@ -85,6 +85,7 @@ private:
     Json SaveSceneNodes();
 
     bool takeover_paths_ = false;
+    bool has_self_reference_ = false;
     Ref<PackedScene> packed_scene_;
     std::string local_path_;
     std::unordered_map<Ref<Resource>, std::string> external_resources_;
