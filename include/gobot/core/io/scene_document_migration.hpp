@@ -8,6 +8,7 @@
 
 #include <functional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "gobot/core/macros.hpp"
@@ -48,6 +49,11 @@ struct SceneDocumentExternalResourceEntry {
     std::string resolved_path;
 };
 
+struct SceneDocumentSubResourceSummary {
+    std::string id;
+    std::string type;
+};
+
 GOBOT_EXPORT bool ValidateSceneDocumentHeader(
         const Json& document,
         const std::string& source_path,
@@ -57,10 +63,30 @@ GOBOT_EXPORT bool ValidateSceneDocumentHeader(
         int* out_version = nullptr,
         std::string* out_error = nullptr);
 
+GOBOT_EXPORT bool ParseSceneDocumentResourceReference(
+        const Json& value,
+        bool* out_is_external = nullptr,
+        std::string* out_id = nullptr);
+
 GOBOT_EXPORT bool ParseSceneDocumentExternalResources(
         const Json& document,
         const std::string& owner_local_path,
         std::vector<SceneDocumentExternalResourceEntry>* out_entries,
+        std::string* out_error = nullptr);
+
+GOBOT_EXPORT bool ParseSceneDocumentSubResources(
+        const Json& document,
+        const std::string& owner_local_path,
+        std::vector<SceneDocumentSubResourceSummary>* out_entries,
+        std::string* out_error = nullptr);
+
+GOBOT_EXPORT bool ValidateSceneDocumentInstanceReferences(
+        const Json& document,
+        SceneDocumentKind kind,
+        const std::string& owner_local_path,
+        const std::vector<SceneDocumentExternalResourceEntry>& ext_entries,
+        const std::vector<SceneDocumentSubResourceSummary>& sub_entries,
+        std::unordered_set<std::string>* out_instance_ext_ids = nullptr,
         std::string* out_error = nullptr);
 
 GOBOT_EXPORT const std::vector<SceneDocumentMigrationStep>& GetSceneDocumentMigrationSteps();

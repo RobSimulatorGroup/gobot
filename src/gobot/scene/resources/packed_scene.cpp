@@ -3260,6 +3260,7 @@ struct OnDiskSceneDependencyEdge {
     std::string resolved_path;
     bool is_relative = false;
     std::size_t up_dip = 0;
+    bool must_be_scene = false;
 };
 
 struct ActiveSceneFrame {
@@ -3311,7 +3312,7 @@ struct SceneCycleSearchState {
     std::unordered_set<const PackedScene*> active_scenes;
     std::unordered_set<const PackedScene*> completed_scenes;
     std::unordered_set<std::string> active_logical_paths;
-    std::unordered_set<std::string> completed_logical_paths;
+    std::unordered_map<std::string, SceneDocumentKind> completed_logical_paths;
     std::vector<ActiveSceneFrame> active_stack;
     std::size_t visit_count = 0;
 };
@@ -3320,7 +3321,8 @@ struct SceneDependencyScanState {
     std::unordered_set<const PackedScene*> active_scenes;
     std::unordered_set<const PackedScene*> finished_scenes;
     std::unordered_set<std::string> active_logical_paths;
-    std::unordered_set<std::string> finished_logical_paths;
+    std::unordered_map<std::string, SceneDocumentKind> finished_logical_paths;
+    std::unordered_set<std::string> failed_logical_paths;
     std::vector<ActiveSceneFrame> active_stack;
     std::size_t visit_count = 0;
     bool complete = true;
@@ -3541,9 +3543,13 @@ bool IsProvenInfiniteSymlinkRecursion(
 OnDiskSceneDependencyReadStatus TryReadOnDiskSceneDependencies(
         const std::string& raw_path,
         std::vector<OnDiskSceneDependencyEdge>* out_edges,
+        SceneDocumentKind* out_kind = nullptr,
         std::string* out_error = nullptr) {
     if (out_edges != nullptr) {
         out_edges->clear();
+    }
+    if (out_kind != nullptr) {
+        *out_kind = SceneDocumentKind::Scene;
     }
     if (out_error != nullptr) {
         out_error->clear();
@@ -3607,17 +3613,11 @@ OnDiskSceneDependencyReadStatus TryReadOnDiskSceneDependencies(
         }
         return OnDiskSceneDependencyReadStatus::Error;
     }
-    std::string header_error;
-    if (!ValidateSceneDocumentHeader(
-                doc,
-                owner_local_path,
-                kSceneDocumentMinSupportedVersion,
-                kSceneDocumentCurrentVersion,
-                nullptr,
-                nullptr,
-                &header_error)) {
+    const SceneDocumentMigrationResult migration =
+            MigrateSceneDocumentToCurrentVersion(doc, owner_local_path);
+    if (!migration.ok) {
         if (out_error != nullptr) {
-            *out_error = header_error;
+            *out_error = migration.error;
         }
         return OnDiskSceneDependencyReadStatus::Error;
     }
@@ -3635,6 +3635,32 @@ OnDiskSceneDependencyReadStatus TryReadOnDiskSceneDependencies(
         }
         return OnDiskSceneDependencyReadStatus::Error;
     }
+    std::vector<SceneDocumentSubResourceSummary> sub_entries;
+    std::string sub_error;
+    if (!ParseSceneDocumentSubResources(doc, owner_local_path, &sub_entries, &sub_error)) {
+        if (out_error != nullptr) {
+            *out_error = sub_error;
+        }
+        return OnDiskSceneDependencyReadStatus::Error;
+    }
+    std::unordered_set<std::string> instance_ext_ids;
+    std::string ref_error;
+    if (!ValidateSceneDocumentInstanceReferences(
+                doc,
+                migration.kind,
+                owner_local_path,
+                ext_entries,
+                sub_entries,
+                &instance_ext_ids,
+                &ref_error)) {
+        if (out_error != nullptr) {
+            *out_error = ref_error;
+        }
+        return OnDiskSceneDependencyReadStatus::Error;
+    }
+    if (out_kind != nullptr) {
+        *out_kind = migration.kind;
+    }
     for (const SceneDocumentExternalResourceEntry& entry : ext_entries) {
         if (!IsSceneFormatPath(entry.resolved_path)) {
             continue;
@@ -3644,7 +3670,11 @@ OnDiskSceneDependencyReadStatus TryReadOnDiskSceneDependencies(
                     entry.raw_path.find("://") == std::string::npos && IsRelativePath(entry.raw_path);
             const std::size_t up_dip = is_relative ? ComputeRelativeUpDip(entry.raw_path) : 0;
             out_edges->push_back(OnDiskSceneDependencyEdge{
-                    entry.raw_path, entry.resolved_path, is_relative, up_dip});
+                    entry.raw_path,
+                    entry.resolved_path,
+                    is_relative,
+                    up_dip,
+                    instance_ext_ids.contains(entry.id)});
         }
     }
     return OnDiskSceneDependencyReadStatus::Ok;
@@ -3671,6 +3701,7 @@ bool SearchSceneDependencyCycleByPath(
         bool incoming_is_relative,
         std::size_t incoming_up_dip,
         bool require_exists,
+        bool must_be_scene,
         std::vector<std::string>& chain,
         std::string* out_cycle_chain) {
     if (raw_path.empty() || !IsSceneFormatPath(raw_path)) {
@@ -3697,7 +3728,15 @@ bool SearchSceneDependencyCycleByPath(
         }
         return true;
     }
-    if (state.completed_logical_paths.contains(logical_path)) {
+    if (const auto completed_it = state.completed_logical_paths.find(logical_path);
+        completed_it != state.completed_logical_paths.end()) {
+        if (must_be_scene && completed_it->second != SceneDocumentKind::Scene) {
+            if (out_cycle_chain != nullptr) {
+                *out_cycle_chain = FormatCycleChain(
+                        chain, current_label + " [scene instance dependency is not a SCENE document]");
+            }
+            return true;
+        }
         return false;
     }
 
@@ -3735,9 +3774,10 @@ bool SearchSceneDependencyCycleByPath(
     ScopedChainLabelGuard chain_guard{&chain, true};
 
     std::vector<OnDiskSceneDependencyEdge> disk_edges;
+    SceneDocumentKind doc_kind = SceneDocumentKind::Scene;
     std::string read_error;
     const OnDiskSceneDependencyReadStatus read_status =
-            TryReadOnDiskSceneDependencies(logical_path, &disk_edges, &read_error);
+            TryReadOnDiskSceneDependencies(logical_path, &disk_edges, &doc_kind, &read_error);
     if (read_status == OnDiskSceneDependencyReadStatus::Error) {
         if (out_cycle_chain != nullptr) {
             *out_cycle_chain = FormatCycleChain(
@@ -3755,6 +3795,13 @@ bool SearchSceneDependencyCycleByPath(
         }
         return false;
     }
+    if (must_be_scene && doc_kind != SceneDocumentKind::Scene) {
+        if (out_cycle_chain != nullptr) {
+            *out_cycle_chain = FormatCycleChain(
+                    chain, "[scene instance dependency '" + logical_path + "' is not a SCENE document]");
+        }
+        return true;
+    }
     for (const OnDiskSceneDependencyEdge& edge : disk_edges) {
         if (SearchSceneDependencyCycleByPath(
                     state,
@@ -3762,12 +3809,13 @@ bool SearchSceneDependencyCycleByPath(
                     edge.is_relative,
                     edge.up_dip,
                     true,
+                    edge.must_be_scene,
                     chain,
                     out_cycle_chain)) {
             return true;
         }
     }
-    state.completed_logical_paths.insert(logical_path);
+    state.completed_logical_paths.emplace(logical_path, doc_kind);
     return false;
 }
 
@@ -3826,8 +3874,18 @@ bool SearchSceneDependencyCycle(
     if (state.completed_scenes.contains(current_scene.Get())) {
         return false;
     }
-    if (!current_logical.empty() && state.completed_logical_paths.contains(current_logical)) {
-        return false;
+    if (!current_logical.empty()) {
+        if (const auto completed_it = state.completed_logical_paths.find(current_logical);
+            completed_it != state.completed_logical_paths.end()) {
+            if (completed_it->second != SceneDocumentKind::Scene) {
+                if (out_cycle_chain != nullptr) {
+                    *out_cycle_chain = FormatCycleChain(
+                            chain, current_label + " [scene instance dependency is not a SCENE document]");
+                }
+                return true;
+            }
+            return false;
+        }
     }
     if (state.active_stack.size() >= kMaxSceneDependencyDepth ||
         state.active_scenes.size() >= kMaxSceneDependencyDepth) {
@@ -3878,10 +3936,11 @@ bool SearchSceneDependencyCycle(
     // stale in-memory PackedScene caches (e.g. from another EngineContext saving a mutual link)
     // cannot miss a cycle that would fail on reload.
     std::vector<OnDiskSceneDependencyEdge> disk_edges;
+    SceneDocumentKind doc_kind = SceneDocumentKind::Scene;
     std::string read_error;
     const OnDiskSceneDependencyReadStatus read_status =
             !current_logical.empty()
-                    ? TryReadOnDiskSceneDependencies(current_logical, &disk_edges, &read_error)
+                    ? TryReadOnDiskSceneDependencies(current_logical, &disk_edges, &doc_kind, &read_error)
                     : OnDiskSceneDependencyReadStatus::NotFound;
     if (read_status == OnDiskSceneDependencyReadStatus::Error) {
         if (out_cycle_chain != nullptr) {
@@ -3891,6 +3950,13 @@ bool SearchSceneDependencyCycle(
         return true;
     }
     if (read_status == OnDiskSceneDependencyReadStatus::Ok) {
+        if (doc_kind != SceneDocumentKind::Scene) {
+            if (out_cycle_chain != nullptr) {
+                *out_cycle_chain = FormatCycleChain(
+                        chain, "[scene instance dependency '" + current_logical + "' is not a SCENE document]");
+            }
+            return true;
+        }
         for (const OnDiskSceneDependencyEdge& edge : disk_edges) {
             if (SearchSceneDependencyCycleByPath(
                         state,
@@ -3898,12 +3964,13 @@ bool SearchSceneDependencyCycle(
                         edge.is_relative,
                         edge.up_dip,
                         true,
+                        edge.must_be_scene,
                         chain,
                         out_cycle_chain)) {
                 return true;
             }
         }
-        state.completed_logical_paths.insert(current_logical);
+        state.completed_logical_paths.emplace(current_logical, doc_kind);
     } else {
         const Ref<SceneState> scene_state = current_scene->GetState();
         if (scene_state.IsValid()) {
@@ -3932,6 +3999,7 @@ void CollectOnDiskSceneDependenciesRecursive(
         bool incoming_is_relative,
         std::size_t incoming_up_dip,
         bool require_exists,
+        bool must_be_scene,
         SceneDependencyScanState& state,
         std::unordered_set<std::string>* out_resolved_paths) {
     if (raw_path.empty() || out_resolved_paths == nullptr || !IsSceneFormatPath(raw_path)) {
@@ -3951,7 +4019,15 @@ void CollectOnDiskSceneDependenciesRecursive(
         state.MarkIncomplete("Cyclic scene dependency detected at '" + logical_path + "'.");
         return;
     }
-    if (state.finished_logical_paths.contains(logical_path)) {
+    if (state.failed_logical_paths.contains(logical_path)) {
+        return;
+    }
+    if (const auto finished_it = state.finished_logical_paths.find(logical_path);
+        finished_it != state.finished_logical_paths.end()) {
+        if (must_be_scene && finished_it->second != SceneDocumentKind::Scene) {
+            state.MarkIncomplete(
+                    "Scene instance dependency '" + logical_path + "' is not a SCENE document.");
+        }
         return;
     }
 
@@ -3978,23 +4054,28 @@ void CollectOnDiskSceneDependenciesRecursive(
     ScopedActiveFrameGuard frame_guard{&state.active_stack};
 
     std::vector<OnDiskSceneDependencyEdge> disk_edges;
+    SceneDocumentKind doc_kind = SceneDocumentKind::Scene;
     std::string read_error;
     const OnDiskSceneDependencyReadStatus read_status =
-            TryReadOnDiskSceneDependencies(logical_path, &disk_edges, &read_error);
+            TryReadOnDiskSceneDependencies(logical_path, &disk_edges, &doc_kind, &read_error);
     if (read_status == OnDiskSceneDependencyReadStatus::Error) {
         state.MarkIncomplete(read_error.empty()
                                      ? ("Failed to read scene dependency '" + logical_path + "'.")
                                      : read_error);
-        state.finished_logical_paths.insert(logical_path);
+        state.failed_logical_paths.insert(logical_path);
         return;
     }
     if (read_status == OnDiskSceneDependencyReadStatus::NotFound) {
         if (require_exists) {
             state.MarkIncomplete(
                     "Referenced scene/resource dependency '" + logical_path + "' does not exist on disk.");
-            state.finished_logical_paths.insert(logical_path);
+            state.failed_logical_paths.insert(logical_path);
         }
         return;
+    }
+    if (must_be_scene && doc_kind != SceneDocumentKind::Scene) {
+        state.MarkIncomplete(
+                "Scene instance dependency '" + logical_path + "' is not a SCENE document.");
     }
     for (const OnDiskSceneDependencyEdge& edge : disk_edges) {
         CollectOnDiskSceneDependenciesRecursive(
@@ -4002,10 +4083,11 @@ void CollectOnDiskSceneDependenciesRecursive(
                 edge.is_relative,
                 edge.up_dip,
                 true,
+                edge.must_be_scene,
                 state,
                 out_resolved_paths);
     }
-    state.finished_logical_paths.insert(logical_path);
+    state.finished_logical_paths.emplace(logical_path, doc_kind);
 }
 
 void CollectReferencedScenePathsFromScene(
@@ -4053,7 +4135,7 @@ void CollectReferencedScenePathsFromScene(
         // Scan via the logical resource path first so relative __EXT_RESOURCES__ resolve from
         // the symlink's directory, matching ResourceFormatLoaderSceneInstance.
         CollectOnDiskSceneDependenciesRecursive(
-                logical_scene_path, false, 0, false, state, out_resolved_paths);
+                logical_scene_path, false, 0, false, true, state, out_resolved_paths);
     }
     if (!clean_resolved_key.empty()) {
         if (!canonical_from_key.empty()) {
@@ -4061,7 +4143,7 @@ void CollectReferencedScenePathsFromScene(
         }
         if (logical_scene_path.empty() || canonical_from_key != canonical_from_logical) {
             CollectOnDiskSceneDependenciesRecursive(
-                    clean_resolved_key, false, 0, false, state, out_resolved_paths);
+                    clean_resolved_key, false, 0, false, true, state, out_resolved_paths);
         }
     }
     const Ref<SceneState> scene_state = scene->GetState();
@@ -4121,7 +4203,7 @@ bool PackedScene::CollectReferencedScenePaths(
     }
     SceneDependencyScanState state;
     CollectOnDiskSceneDependenciesRecursive(
-            scene_path, false, 0, false, state, out_resolved_paths);
+            scene_path, false, 0, false, false, state, out_resolved_paths);
     if (!state.complete && out_error != nullptr) {
         *out_error = state.error;
     }
@@ -4199,7 +4281,8 @@ bool PackedScene::WouldCreateSceneDependencyCycle(
 bool PackedScene::WouldDependencyPathCreateSceneCycle(
         const std::string& target_scene_path,
         const std::string& dependency_path,
-        std::string* out_cycle_chain) {
+        std::string* out_cycle_chain,
+        bool require_exists) {
     if (out_cycle_chain != nullptr) {
         out_cycle_chain->clear();
     }
@@ -4220,6 +4303,7 @@ bool PackedScene::WouldDependencyPathCreateSceneCycle(
             dependency_path,
             false,
             0,
+            require_exists,
             false,
             chain,
             out_cycle_chain);
@@ -4241,6 +4325,7 @@ bool PackedScene::HasSceneDependencyCycleForSaveTarget(
     }
 
     const Ref<SceneState> scene_state = packed_scene->GetState();
+    const std::string target_local_path = NormalizeResourcePath(target_scene_path);
     const std::string target_label = FormatSceneDependencyLabel(target_scene_path, canonical_target);
     SceneCycleSearchState search_state;
     search_state.canonical_target = canonical_target;
@@ -4248,6 +4333,26 @@ bool PackedScene::HasSceneDependencyCycleForSaveTarget(
         const Ref<PackedScene> dep = scene_state->GetNodeInstance(i);
         if (!dep.IsValid()) {
             continue;
+        }
+        const std::string raw_dep_path = dep->GetPath();
+        if (!raw_dep_path.empty() && raw_dep_path.find("::") == std::string::npos) {
+            const std::string resolved_dep_path =
+                    ResolveExternalResourcePath(target_local_path, raw_dep_path);
+            if (!resolved_dep_path.empty() && IsSceneFormatPath(resolved_dep_path)) {
+                std::vector<std::string> path_chain{target_label};
+                if (SearchSceneDependencyCycleByPath(
+                            search_state,
+                            resolved_dep_path,
+                            false,
+                            0,
+                            true,
+                            true,
+                            path_chain,
+                            out_cycle_chain)) {
+                    return true;
+                }
+                continue;
+            }
         }
         std::vector<std::string> chain{target_label};
         if (SearchSceneDependencyCycle(

@@ -86,40 +86,6 @@ bool IsRefWrapperType(const Type& type) {
     return raw_type.is_wrapper() && raw_type.get_wrapper_holder_type() == WrapperHolderType::Ref;
 }
 
-bool TryParseResourceReferenceJson(
-        const Json& value,
-        bool* out_is_external,
-        std::string* out_id) {
-    if (!value.is_string()) {
-        return false;
-    }
-    const std::string text = value.get<std::string>();
-    constexpr std::string_view kExtPrefix = "ExtResource(";
-    constexpr std::string_view kSubPrefix = "SubResource(";
-    if (text.empty() || text.back() != ')') {
-        return false;
-    }
-    if (text.starts_with(kExtPrefix) && text.size() > kExtPrefix.size() + 1) {
-        if (out_is_external != nullptr) {
-            *out_is_external = true;
-        }
-        if (out_id != nullptr) {
-            *out_id = text.substr(kExtPrefix.size(), text.size() - kExtPrefix.size() - 1);
-        }
-        return true;
-    }
-    if (text.starts_with(kSubPrefix) && text.size() > kSubPrefix.size() + 1) {
-        if (out_is_external != nullptr) {
-            *out_is_external = false;
-        }
-        if (out_id != nullptr) {
-            *out_id = text.substr(kSubPrefix.size(), text.size() - kSubPrefix.size() - 1);
-        }
-        return true;
-    }
-    return false;
-}
-
 PropertyInfo GetScenePropertyInfo(const Property& property) {
     PropertyInfo property_info;
     if (!property.is_valid()) {
@@ -371,31 +337,15 @@ bool ResourceFormatLoaderSceneInstance::ReadDocument(Transaction& transaction) {
     };
 
     if (json.contains("__SUB_RESOURCES__")) {
-        const Json& sub_resources = json["__SUB_RESOURCES__"];
-        if (!sub_resources.is_array()) {
-            LOG_ERROR("__SUB_RESOURCES__ must be an array in '{}'.", local_path_);
+        std::string sub_error;
+        if (!ParseSceneDocumentSubResources(json, local_path_, nullptr, &sub_error)) {
+            LOG_ERROR("{}", sub_error);
             return false;
         }
+        const Json& sub_resources = json["__SUB_RESOURCES__"];
         for (const auto& sub_res : sub_resources) {
-            if (!sub_res.is_object()) {
-                LOG_ERROR("Sub-resource entry must be an object in '{}'.", local_path_);
-                return false;
-            }
-            if (!sub_res.contains("__TYPE__") || !sub_res["__TYPE__"].is_string()) {
-                LOG_ERROR("Missing string '__TYPE__' in sub-resource");
-                return false;
-            }
-            if (!sub_res.contains("__ID__") || !sub_res["__ID__"].is_string()) {
-                LOG_ERROR("Missing string '__ID__' in sub-resource");
-                return false;
-            }
-
             const std::string type = sub_res["__TYPE__"].get<std::string>();
             const std::string id = sub_res["__ID__"].get<std::string>();
-            if (sub_resources_.contains(id)) {
-                LOG_ERROR("Duplicate sub-resource id '{}' in '{}'.", id, local_path_);
-                return false;
-            }
             if (type == "PBRMaterial3D") {
                 auto albedo_it = sub_res.find("albedo");
                 if (albedo_it != sub_res.end()) {
@@ -551,7 +501,7 @@ bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json,
 
         bool is_external = false;
         std::string resource_id;
-        if (TryParseResourceReferenceJson(property_json, &is_external, &resource_id)) {
+        if (ParseSceneDocumentResourceReference(property_json, &is_external, &resource_id)) {
             Ref<Resource> matched_resource;
             if (is_external) {
                 if (const auto it = ext_resources_.find(resource_id); it != ext_resources_.end()) {
@@ -1255,9 +1205,9 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
     for (const auto& entry : external_resource_entries_) {
         std::string cycle_chain;
         const std::string resolved_entry_path =
-                ResolveExternalResourcePath(local_path_, entry.path);
+                ResolveExternalResourcePath(cycle_target_path, entry.path);
         if (PackedScene::WouldDependencyPathCreateSceneCycle(
-                    cycle_target_path, resolved_entry_path, &cycle_chain)) {
+                    cycle_target_path, resolved_entry_path, &cycle_chain, true)) {
             LOG_ERROR("Cannot save scene/resource '{}': invalid or cyclic external dependency detected ({}).",
                       local_path_,
                       cycle_chain);
@@ -1514,7 +1464,7 @@ Json ResourceFormatSaverSceneInstance::SaveSceneNodes() {
                             override_types_json[target_key] = Json::object();
                         }
                         override_types_json[target_key][property_name] = "Resource";
-                    } else if (TryParseResourceReferenceJson(serialized, nullptr, nullptr)) {
+                    } else if (ParseSceneDocumentResourceReference(serialized, nullptr, nullptr)) {
                         if (!override_types_json.contains(target_key)) {
                             override_types_json[target_key] = Json::object();
                         }
@@ -1522,7 +1472,7 @@ Json ResourceFormatSaverSceneInstance::SaveSceneNodes() {
                     }
                 } else if (raw_json.has_value()) {
                     overrides_json[target_key][property_name] = *raw_json;
-                    if (TryParseResourceReferenceJson(*raw_json, nullptr, nullptr)) {
+                    if (ParseSceneDocumentResourceReference(*raw_json, nullptr, nullptr)) {
                         if (!override_types_json.contains(target_key)) {
                             override_types_json[target_key] = Json::object();
                         }

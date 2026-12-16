@@ -149,7 +149,8 @@ public:
     static bool WouldDependencyPathCreateSceneCycle(
             const std::string& target_scene_path,
             const std::string& dependency_path,
-            std::string* out_cycle_chain = nullptr);
+            std::string* out_cycle_chain = nullptr,
+            bool require_exists = true);
 
     static bool HasSceneDependencyCycleForSaveTarget(
             const std::string& target_scene_path,

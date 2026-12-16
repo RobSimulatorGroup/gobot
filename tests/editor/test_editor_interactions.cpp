@@ -3813,6 +3813,30 @@ TEST(TestEditorInteractions,
     write_text(hand_path, hand_bytes_before);
     EXPECT_TRUE(editor->ExportFlattenedSnapshot(snapshot_path));
 
+    // 5. P2.2-9: Missing direct dependency (Robot.jscn moved away) or unresolved instance ExtResource ID
+    //    inside Robot.jscn MUST also fail closed and leave snapshot untouched.
+    const std::string snapshot_after_restore = read_bytes(snapshot_path);
+    std::filesystem::rename(settings.GlobalizePath(robot_path), tmp_dir / "Robot_moved.jscn", ec);
+    ASSERT_FALSE(ec);
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(snapshot_path));
+    EXPECT_EQ(read_bytes(snapshot_path), snapshot_after_restore);
+
+    std::filesystem::rename(tmp_dir / "Robot_moved.jscn", settings.GlobalizePath(robot_path), ec);
+    ASSERT_FALSE(ec);
+    {
+        Json mismatched_robot = Json::parse(robot_bytes_before);
+        ASSERT_TRUE(mismatched_robot["__EXT_RESOURCES__"].is_array());
+        ASSERT_FALSE(mismatched_robot["__EXT_RESOURCES__"].empty());
+        mismatched_robot["__EXT_RESOURCES__"][0]["__ID__"] =
+                "changed_" + mismatched_robot["__EXT_RESOURCES__"][0]["__ID__"].get<std::string>();
+        write_text(robot_path, mismatched_robot.dump(2));
+    }
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(snapshot_path));
+    EXPECT_EQ(read_bytes(snapshot_path), snapshot_after_restore);
+
+    write_text(robot_path, robot_bytes_before);
+    EXPECT_TRUE(editor->ExportFlattenedSnapshot(snapshot_path));
+
     Object::Delete(editor);
     tree->Finalize();
     Object::Delete(tree);
