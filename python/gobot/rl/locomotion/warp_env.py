@@ -856,6 +856,7 @@ class WarpVelocityEnv:
         types = self._terrain_grid.assign_curriculum_types(
             self.num_envs,
             fallback="floor",
+            proportions=self.cfg_obj.terrain_type_proportions,
         )
         self._terrain_types = torch.as_tensor(
             types, dtype=torch.long, device=self._torch_device
