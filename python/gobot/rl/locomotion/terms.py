@@ -693,3 +693,321 @@ class CausalCycleVelocityTracker:
             dtype=np.float32,
         )
         return out, stats
+
+
+def heading_from_quat_numpy(quat: np.ndarray) -> np.ndarray:
+    """Extract yaw heading (radians, float32) from a batch of WXYZ quaternions ``(N, 4)``."""
+    q = np.asarray(quat, dtype=np.float32)
+    w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    return np.arctan2(
+        np.float32(2.0) * (w * z + x * y),
+        np.float32(1.0) - np.float32(2.0) * (y * y + z * z),
+    ).astype(np.float32, copy=False)
+
+
+class StraightHeadingAnchorTracker:
+    """Stateful world-yaw heading anchor for open-loop straight moving commands (NumPy or Torch).
+
+    Exact yaw analogue of ``TurnInPlaceAnchorTracker`` for straight locomotion:
+    - Active strictly on open-loop straight moving commands:
+      ``(|cmd_wz| <= 1e-6) & (||cmd_xy|| > min_command) & (~is_heading_env)``.
+      Standing, pure turns, curve turns, and ``is_heading_env=True`` frames
+      always return 0.
+    - When entering a straight segment from standing (previous step standing),
+      fresh reset with seeded pre-step spawn heading, or a settled straight
+      segment whose command resampled/changed, the anchor locks immediately at
+      the pre-step heading so even step 1 yaw kick is scored.
+    - When entering a straight segment from a non-standing, non-settled state
+      (e.g. exiting a turn/curve or heading-controlled segment), the anchor
+      follows the pelvis heading for ``settling_time`` seconds before locking.
+    - Returns ``clamp(|wrap_to_pi(heading - anchor_yaw)| - deadband, 0, saturation)``
+      in radians on active straight steps (0 otherwise). Mirror-invariant under
+      ``(y, yaw, vy, wz) -> (-y, -yaw, -vy, -wz)``.
+    """
+
+    def __init__(self, num_envs: int, *, backend: str = "numpy", device=None) -> None:
+        self.num_envs = int(num_envs)
+        self.backend = str(backend)
+        if self.backend == "torch":
+            import torch
+
+            self._torch = torch
+            self._device = device
+            self.anchor_yaw = torch.zeros((self.num_envs,), dtype=torch.float32, device=device)
+            self.straight_time = torch.zeros((self.num_envs,), dtype=torch.float32, device=device)
+            self.from_stand = torch.zeros((self.num_envs,), dtype=torch.bool, device=device)
+            self.was_straight = torch.zeros((self.num_envs,), dtype=torch.bool, device=device)
+            self.was_standing = torch.zeros((self.num_envs,), dtype=torch.bool, device=device)
+            self.was_settling = torch.zeros((self.num_envs,), dtype=torch.bool, device=device)
+            self.fresh = torch.ones((self.num_envs,), dtype=torch.bool, device=device)
+            self.has_anchor_yaw = torch.zeros((self.num_envs,), dtype=torch.bool, device=device)
+        elif self.backend == "numpy":
+            self._torch = None
+            self._device = None
+            self.anchor_yaw = np.zeros((self.num_envs,), dtype=np.float32)
+            self.straight_time = np.zeros((self.num_envs,), dtype=np.float32)
+            self.from_stand = np.zeros((self.num_envs,), dtype=bool)
+            self.was_straight = np.zeros((self.num_envs,), dtype=bool)
+            self.was_standing = np.zeros((self.num_envs,), dtype=bool)
+            self.was_settling = np.zeros((self.num_envs,), dtype=bool)
+            self.fresh = np.ones((self.num_envs,), dtype=bool)
+            self.has_anchor_yaw = np.zeros((self.num_envs,), dtype=bool)
+        else:
+            raise ValueError(f"Unknown backend {backend!r}; expected 'numpy' or 'torch'")
+
+    def reset(self, env_ids=None) -> None:
+        if env_ids is None:
+            idx = slice(None)
+        elif self.backend == "torch":
+            if env_ids.numel() == 0:
+                return
+            idx = env_ids
+        else:
+            idx = np.asarray(env_ids, dtype=np.int64).reshape(-1)
+            if idx.size == 0:
+                return
+        self.anchor_yaw[idx] = 0.0
+        self.straight_time[idx] = 0.0
+        self.from_stand[idx] = False
+        self.was_straight[idx] = False
+        self.was_standing[idx] = False
+        self.was_settling[idx] = False
+        self.fresh[idx] = True
+        self.has_anchor_yaw[idx] = False
+
+    def seed_heading(self, heading, env_ids=None) -> None:
+        """Record exact pre-step spawn heading for freshly reset envs.
+
+        ``heading`` must have shape ``(num_envs,)`` when ``env_ids is None`` or
+        shape ``(len(env_ids),)`` matching ``env_ids``.
+        """
+        if env_ids is None:
+            if self.backend == "torch":
+                h = heading.to(device=self._device, dtype=self._torch.float32).reshape(-1)
+                if h.numel() != self.num_envs:
+                    raise ValueError(f"expected heading of length {self.num_envs}, got {h.numel()}")
+                self.anchor_yaw.copy_(h)
+                self.has_anchor_yaw.fill_(True)
+            else:
+                h = np.asarray(heading, dtype=np.float32).reshape(-1)
+                if h.size != self.num_envs:
+                    raise ValueError(f"expected heading of length {self.num_envs}, got {h.size}")
+                self.anchor_yaw[:] = h
+                self.has_anchor_yaw[:] = True
+            return
+        if self.backend == "torch":
+            if env_ids.numel() == 0:
+                return
+            h = heading.to(device=self._device, dtype=self._torch.float32).reshape(-1)
+            if h.numel() != env_ids.numel():
+                raise ValueError(f"expected heading of length {env_ids.numel()}, got {h.numel()}")
+            self.anchor_yaw[env_ids] = h
+            self.has_anchor_yaw[env_ids] = True
+        else:
+            idx = np.asarray(env_ids, dtype=np.int64).reshape(-1)
+            if idx.size == 0:
+                return
+            h = np.asarray(heading, dtype=np.float32).reshape(-1)
+            if h.size != idx.size:
+                raise ValueError(f"expected heading of length {idx.size}, got {h.size}")
+            self.anchor_yaw[idx] = h
+            self.has_anchor_yaw[idx] = True
+
+    def on_command_change(self, env_ids, heading) -> None:
+        """Start a fresh segment boundary on mid-episode command resample/change.
+
+        ``heading`` must have shape ``(len(env_ids),)`` matching ``env_ids``.
+        Envs that were standing, settled-straight, or freshly seeded can lock
+        immediately at ``heading`` on the next straight step; envs exiting a
+        turn/curve/heading segment or still settling retain the full settling
+        grace window.
+        """
+        if self.backend == "torch":
+            if env_ids.numel() == 0:
+                return
+            h = heading.to(device=self._device, dtype=self._torch.float32).reshape(-1)
+            if h.numel() != env_ids.numel():
+                raise ValueError(f"expected heading of length {env_ids.numel()}, got {h.numel()}")
+            can_lock = (
+                self.was_standing[env_ids]
+                | (self.was_straight[env_ids] & (~self.was_settling[env_ids]))
+                | (self.fresh[env_ids] & self.has_anchor_yaw[env_ids])
+            )
+            self.anchor_yaw[env_ids] = h
+            self.has_anchor_yaw[env_ids] = True
+            self.straight_time[env_ids] = 0.0
+            self.from_stand[env_ids] = False
+            self.was_straight[env_ids] = False
+            self.was_settling[env_ids] = False
+            self.was_standing[env_ids] = can_lock
+            self.fresh[env_ids] = False
+            return
+
+        idx = np.asarray(env_ids, dtype=np.int64).reshape(-1)
+        if idx.size == 0:
+            return
+        h = np.asarray(heading, dtype=np.float32).reshape(-1)
+        if h.size != idx.size:
+            raise ValueError(f"expected heading of length {idx.size}, got {h.size}")
+        can_lock = (
+            self.was_standing[idx]
+            | (self.was_straight[idx] & (~self.was_settling[idx]))
+            | (self.fresh[idx] & self.has_anchor_yaw[idx])
+        )
+        self.anchor_yaw[idx] = h
+        self.has_anchor_yaw[idx] = True
+        self.straight_time[idx] = 0.0
+        self.from_stand[idx] = False
+        self.was_straight[idx] = False
+        self.was_settling[idx] = False
+        self.was_standing[idx] = can_lock
+        self.fresh[idx] = False
+
+    def step(
+        self,
+        command,
+        base_heading,
+        *,
+        is_heading_env=None,
+        step_dt: float,
+        deadband: float = 0.05,
+        saturation: float = 0.80,
+        settling_time: float = 0.5,
+        min_command: float = 0.05,
+        collect_stats: bool = False,
+    ):
+        dt = float(step_dt)
+        db = float(deadband)
+        sat = float(saturation)
+        settle_limit = float(settling_time) - 1.0e-6
+        min_cmd = float(min_command)
+        if self.backend == "torch":
+            torch = self._torch
+            h = base_heading.to(device=self._device, dtype=torch.float32).reshape(-1)
+            cmd_vx = command[:, 0]
+            cmd_vy = command[:, 1]
+            cmd_wz = command[:, 2]
+            cmd_xy_norm = (cmd_vx * cmd_vx + cmd_vy * cmd_vy).sqrt()
+            cmd_mag = cmd_xy_norm + cmd_wz.abs()
+            is_standing = cmd_mag <= min_cmd
+            if is_heading_env is None:
+                heading_mask = torch.zeros_like(is_standing)
+            else:
+                heading_mask = is_heading_env.to(device=self._device, dtype=torch.bool).reshape(-1)
+            straight = (cmd_wz.abs() <= 1.0e-6) & (cmd_xy_norm > min_cmd) & (~heading_mask)
+            entered = straight & (~self.was_straight)
+            immediate_entry = (self.was_standing & (~self.fresh)) | (
+                self.fresh & self.has_anchor_yaw
+            )
+            self.from_stand.copy_(torch.where(entered, immediate_entry, self.from_stand))
+            self.straight_time.copy_(
+                torch.where(
+                    straight & (~entered),
+                    self.straight_time + dt,
+                    torch.zeros_like(self.straight_time),
+                )
+            )
+            settling = (~self.from_stand) & (self.straight_time < settle_limit)
+            missing_anchor = self.fresh & (~self.has_anchor_yaw)
+            follow = (~straight) | missing_anchor | settling
+            self.anchor_yaw.copy_(torch.where(follow, h, self.anchor_yaw))
+            self.has_anchor_yaw.fill_(True)
+            self.was_straight.copy_(straight)
+            self.was_standing.copy_(is_standing)
+            self.was_settling.copy_(straight & settling)
+            self.fresh.fill_(False)
+            diff = h - self.anchor_yaw
+            delta = torch.atan2(torch.sin(diff), torch.cos(diff))
+            abs_yaw = delta.abs()
+            excess = torch.clamp(abs_yaw - db, min=0.0, max=sat) * straight.to(dtype=torch.float32)
+            if not collect_stats:
+                return excess, None
+            anchored = straight & (~follow)
+            anch_f = anchored.to(dtype=torch.float32)
+            nonzero_penalty = anchored & (excess > 0.0)
+            vx_zero = cmd_vx.abs() <= 1.0e-6
+            vy_zero = cmd_vy.abs() <= 1.0e-6
+            fwd_straight = straight & (cmd_vx > 1.0e-6) & vy_zero
+            bwd_straight = straight & (cmd_vx < -1.0e-6) & vy_zero
+            lat_straight = straight & vx_zero & (~vy_zero)
+            diag_straight = straight & (~vx_zero) & (~vy_zero)
+            total_frames = torch.as_tensor(
+                float(command.shape[0]), dtype=torch.float32, device=h.device
+            )
+            stats = torch.stack((
+                straight.to(dtype=torch.float32).sum(),
+                anch_f.sum(),
+                (abs_yaw * anch_f).sum(),
+                (excess * anch_f).sum(),
+                total_frames,
+                nonzero_penalty.to(dtype=torch.float32).sum(),
+                fwd_straight.to(dtype=torch.float32).sum(),
+                bwd_straight.to(dtype=torch.float32).sum(),
+                lat_straight.to(dtype=torch.float32).sum(),
+                diag_straight.to(dtype=torch.float32).sum(),
+            ))
+            return excess, stats
+
+        h = np.asarray(base_heading, dtype=np.float32).reshape(-1)
+        cmd = np.asarray(command, dtype=np.float32)
+        cmd_vx = cmd[:, 0]
+        cmd_vy = cmd[:, 1]
+        cmd_wz = cmd[:, 2]
+        cmd_xy_norm = np.sqrt(cmd_vx * cmd_vx + cmd_vy * cmd_vy)
+        cmd_mag = cmd_xy_norm + np.abs(cmd_wz)
+        is_standing = cmd_mag <= min_cmd
+        if is_heading_env is None:
+            heading_mask = np.zeros_like(is_standing)
+        else:
+            heading_mask = np.asarray(is_heading_env, dtype=bool).reshape(-1)
+        straight = (np.abs(cmd_wz) <= 1.0e-6) & (cmd_xy_norm > min_cmd) & (~heading_mask)
+        entered = straight & (~self.was_straight)
+        immediate_entry = (self.was_standing & (~self.fresh)) | (
+            self.fresh & self.has_anchor_yaw
+        )
+        self.from_stand = np.where(entered, immediate_entry, self.from_stand)
+        self.straight_time = np.where(
+            straight & (~entered),
+            self.straight_time + np.float32(dt),
+            np.float32(0.0),
+        ).astype(np.float32, copy=False)
+        settling = (~self.from_stand) & (self.straight_time < settle_limit)
+        missing_anchor = self.fresh & (~self.has_anchor_yaw)
+        follow = (~straight) | missing_anchor | settling
+        self.anchor_yaw = np.where(follow, h, self.anchor_yaw).astype(np.float32, copy=False)
+        self.has_anchor_yaw[:] = True
+        self.was_straight = straight.copy()
+        self.was_standing = is_standing.copy()
+        self.was_settling = (straight & settling).copy()
+        self.fresh[:] = False
+        diff = h - self.anchor_yaw
+        delta = np.arctan2(np.sin(diff), np.cos(diff)).astype(np.float32, copy=False)
+        abs_yaw = np.abs(delta).astype(np.float32, copy=False)
+        excess = (np.clip(abs_yaw - db, 0.0, sat) * straight.astype(np.float32)).astype(np.float32)
+        if not collect_stats:
+            return excess, None
+        anchored = straight & (~follow)
+        anch_f = anchored.astype(np.float32)
+        nonzero_penalty = anchored & (excess > 0.0)
+        vx_zero = np.abs(cmd_vx) <= 1.0e-6
+        vy_zero = np.abs(cmd_vy) <= 1.0e-6
+        fwd_straight = straight & (cmd_vx > 1.0e-6) & vy_zero
+        bwd_straight = straight & (cmd_vx < -1.0e-6) & vy_zero
+        lat_straight = straight & vx_zero & (~vy_zero)
+        diag_straight = straight & (~vx_zero) & (~vy_zero)
+        stats = np.asarray(
+            (
+                float(straight.astype(np.float32).sum()),
+                float(anch_f.sum()),
+                float((abs_yaw * anch_f).sum()),
+                float((excess * anch_f).sum()),
+                float(cmd.shape[0]),
+                float(nonzero_penalty.astype(np.float32).sum()),
+                float(fwd_straight.astype(np.float32).sum()),
+                float(bwd_straight.astype(np.float32).sum()),
+                float(lat_straight.astype(np.float32).sum()),
+                float(diag_straight.astype(np.float32).sum()),
+            ),
+            dtype=np.float32,
+        )
+        return excess, stats

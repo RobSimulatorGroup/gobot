@@ -159,6 +159,20 @@ def _canonical_task_identity(cfg):
             rewards.pop('turn_in_place_anchor_min_command', None)
         if rewards.get('turn_in_place_anchor_start_step') == 0:
             rewards.pop('turn_in_place_anchor_start_step', None)
+        # Omit opt-in straight-motion heading anchor defaults so unchanged
+        # legacy recipes retain their commit-910f09b training signature.
+        if rewards.get('straight_heading_anchor') == 0.0:
+            rewards.pop('straight_heading_anchor', None)
+        if rewards.get('straight_heading_anchor_deadband') == 0.05:
+            rewards.pop('straight_heading_anchor_deadband', None)
+        if rewards.get('straight_heading_anchor_saturation') == 0.80:
+            rewards.pop('straight_heading_anchor_saturation', None)
+        if rewards.get('straight_heading_anchor_settling_time') == 0.5:
+            rewards.pop('straight_heading_anchor_settling_time', None)
+        if rewards.get('straight_heading_anchor_min_command') == 0.05:
+            rewards.pop('straight_heading_anchor_min_command', None)
+        if rewards.get('straight_heading_anchor_start_step') == 0:
+            rewards.pop('straight_heading_anchor_start_step', None)
         # Omit opt-in pure-turn velocity-tracking kernel defaults so unchanged
         # legacy recipes retain their commit-910f09b training signature.
         if rewards.get('track_turn_in_place') == 0.0:

@@ -36,8 +36,10 @@ from .gait import bound_gait_score_numpy
 from .gait_clock import NumpyBipedalGaitClock
 from .terms import (
     CausalCycleVelocityTracker,
+    StraightHeadingAnchorTracker,
     TurnInPlaceAnchorTracker,
     gait_contact_match_reward,
+    heading_from_quat_numpy,
     locomotion_failure_mask,
     low_speed_velocity_tracking_kernel,
     posture_std,
@@ -159,6 +161,8 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             extra_reward_terms.append("gait_contact_match")
         if float(self.cfg_obj.rewards.turn_in_place_anchor) != 0.0:
             extra_reward_terms.append("turn_in_place_anchor")
+        if float(self.cfg_obj.rewards.straight_heading_anchor) != 0.0:
+            extra_reward_terms.append("straight_heading_anchor")
         if float(self.cfg_obj.rewards.track_turn_in_place) != 0.0:
             extra_reward_terms.append("track_turn_in_place")
         if float(self.cfg_obj.rewards.track_velocity_cycle_mean) != 0.0:
@@ -171,12 +175,18 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         self._applied_low_speed_straight_prob: float | None = None
         self._last_pure_turn_tracking: np.ndarray | None = None
         self._last_turn_anchor_sums: np.ndarray | None = None
+        self._last_heading_anchor_sums: np.ndarray | None = None
         self._last_turn_in_place_sums: np.ndarray | None = None
         self._last_cycle_mean_sums: np.ndarray | None = None
         self._last_run_launch_clock_sums: np.ndarray | None = None
         self._turn_in_place_anchor: TurnInPlaceAnchorTracker | None = (
             TurnInPlaceAnchorTracker(self.num_envs, backend="numpy")
             if float(self.cfg_obj.rewards.turn_in_place_anchor) != 0.0
+            else None
+        )
+        self._straight_heading_anchor: StraightHeadingAnchorTracker | None = (
+            StraightHeadingAnchorTracker(self.num_envs, backend="numpy")
+            if float(self.cfg_obj.rewards.straight_heading_anchor) != 0.0
             else None
         )
         self._cycle_velocity_tracker: CausalCycleVelocityTracker | None = (
@@ -634,6 +644,8 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 training_stats["pure_turn_tracking_sums"] = self._last_pure_turn_tracking
             if self._last_turn_anchor_sums is not None:
                 training_stats["turn_anchor_sums"] = self._last_turn_anchor_sums
+            if self._last_heading_anchor_sums is not None:
+                training_stats["heading_anchor_sums"] = self._last_heading_anchor_sums
             if self._last_turn_in_place_sums is not None:
                 training_stats["turn_in_place_kernel_sums"] = self._last_turn_in_place_sums
             if self._last_cycle_mean_sums is not None:
@@ -697,7 +709,10 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             (~done_envs).astype(np.float32) * self.step_dt, np)
         time_left_before = (
             np.asarray(batch_state.command_time_left, dtype=np.float32).copy()
-            if self._cycle_velocity_tracker is not None
+            if (
+                self._cycle_velocity_tracker is not None
+                or self._straight_heading_anchor is not None
+            )
             and self.cfg_obj.command.source != "external"
             else None
         )
@@ -710,7 +725,14 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             )
             resampled_ids = np.flatnonzero(resampled).astype(np.int64)
             if resampled_ids.size > 0:
-                self._cycle_velocity_tracker.reset(resampled_ids)
+                if self._cycle_velocity_tracker is not None:
+                    self._cycle_velocity_tracker.reset(resampled_ids)
+                if self._straight_heading_anchor is not None:
+                    heading_now = heading_from_quat_numpy(batch_state.base_quaternion)
+                    self._straight_heading_anchor.on_command_change(
+                        resampled_ids,
+                        heading_now[resampled_ids],
+                    )
         self._limit_running_commands()
         if self._gait_clock is not None:
             dt_vec = (~done_envs).astype(np.float32) * np.float32(self.step_dt)
@@ -893,12 +915,19 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             time_left=time_left,
         )
         new_command = np.asarray(self.command_b, dtype=np.float32)
-        if self._cycle_velocity_tracker is not None:
+        if self._cycle_velocity_tracker is not None or self._straight_heading_anchor is not None:
             changed_ids = np.flatnonzero(
                 np.linalg.norm(new_command - prev_command, axis=1) > np.float32(1.0e-4)
             ).astype(np.int64)
             if changed_ids.size > 0:
-                self._cycle_velocity_tracker.reset(changed_ids)
+                if self._cycle_velocity_tracker is not None:
+                    self._cycle_velocity_tracker.reset(changed_ids)
+                if self._straight_heading_anchor is not None:
+                    heading_now = heading_from_quat_numpy(self.backend.state.base_quaternion)
+                    self._straight_heading_anchor.on_command_change(
+                        changed_ids,
+                        heading_now[changed_ids],
+                    )
         if self._gait_clock is not None and not np.array_equal(prev_command, new_command):
             if self._gait_clock_pre_step_snapshot is not None:
                 self._gait_clock.restore(self._gait_clock_pre_step_snapshot)
@@ -1887,6 +1916,53 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                     np.zeros((self.num_envs,), dtype=np.float32),
                 )
                 self._last_turn_anchor_sums = None
+        self._last_heading_anchor_sums = None
+        if (
+            "straight_heading_anchor" in self._reward_term_names
+            and self._straight_heading_anchor is not None
+        ):
+            h_anchor_index = self._reward_term_names.index("straight_heading_anchor")
+            h_anchor_active = (
+                reward_cfg.straight_heading_anchor_start_step <= 0
+                or self.common_step_counter > reward_cfg.straight_heading_anchor_start_step
+            )
+            if self._advance_task_time:
+                is_heading_env = (
+                    np.zeros(self.num_envs, dtype=bool)
+                    if self.cfg_obj.command.source == "external"
+                    else np.asarray(
+                        getattr(state, "command_is_heading_env", np.zeros(self.num_envs, dtype=bool)),
+                        dtype=bool,
+                    )
+                )
+                h_anchor_excess, h_anchor_stats = self._straight_heading_anchor.step(
+                    command,
+                    heading_from_quat_numpy(base_quaternion),
+                    is_heading_env=is_heading_env,
+                    step_dt=step_dt,
+                    deadband=reward_cfg.straight_heading_anchor_deadband,
+                    saturation=reward_cfg.straight_heading_anchor_saturation,
+                    settling_time=reward_cfg.straight_heading_anchor_settling_time,
+                    min_command=reward_cfg.straight_heading_anchor_min_command,
+                    collect_stats=bool(getattr(self, "collect_training_stats", False)) and h_anchor_active,
+                )
+            else:
+                h_anchor_excess = np.zeros((self.num_envs,), dtype=np.float32)
+                h_anchor_stats = None
+            if h_anchor_active:
+                self._set_reward_term(
+                    terms,
+                    "straight_heading_anchor",
+                    weights[h_anchor_index] * h_anchor_excess,
+                )
+                self._last_heading_anchor_sums = h_anchor_stats
+            else:
+                self._set_reward_term(
+                    terms,
+                    "straight_heading_anchor",
+                    np.zeros((self.num_envs,), dtype=np.float32),
+                )
+                self._last_heading_anchor_sums = None
         self._last_turn_in_place_sums = None
         if "track_turn_in_place" in self._reward_term_names:
             turn_index = self._reward_term_names.index("track_turn_in_place")
@@ -2184,6 +2260,12 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             self._gait_clock.reset(env_ids)
         if self._turn_in_place_anchor is not None:
             self._turn_in_place_anchor.reset(env_ids)
+        if self._straight_heading_anchor is not None:
+            self._straight_heading_anchor.reset(env_ids)
+            self._straight_heading_anchor.seed_heading(
+                heading_from_quat_numpy(base_orientations),
+                env_ids,
+            )
         if self._cycle_velocity_tracker is not None:
             self._cycle_velocity_tracker.reset(env_ids)
         if any(self.cfg_obj.spawn_offset_xy):

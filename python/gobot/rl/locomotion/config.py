@@ -117,6 +117,12 @@ class VelocityRewardCfg:
     turn_in_place_anchor_braking_time: float = 0.8
     turn_in_place_anchor_min_command: float = 0.04
     turn_in_place_anchor_start_step: int = 0
+    straight_heading_anchor: float = 0.0
+    straight_heading_anchor_deadband: float = 0.05
+    straight_heading_anchor_saturation: float = 0.80
+    straight_heading_anchor_settling_time: float = 0.5
+    straight_heading_anchor_min_command: float = 0.05
+    straight_heading_anchor_start_step: int = 0
     track_turn_in_place: float = 0.0
     turn_in_place_lin_vel_std: float = 0.10
     turn_in_place_ang_vel_std: float = 0.25
@@ -254,6 +260,34 @@ class VelocityRewardCfg:
             or self.turn_in_place_anchor_start_step < 0
         ):
             raise ValueError("turn_in_place_anchor_start_step must be a non-negative integer")
+        if not math.isfinite(self.straight_heading_anchor):
+            raise ValueError("straight_heading_anchor must be finite")
+        if (
+            not math.isfinite(self.straight_heading_anchor_deadband)
+            or self.straight_heading_anchor_deadband < 0.0
+        ):
+            raise ValueError("straight_heading_anchor_deadband must be finite and non-negative")
+        if (
+            not math.isfinite(self.straight_heading_anchor_saturation)
+            or self.straight_heading_anchor_saturation <= 0.0
+        ):
+            raise ValueError("straight_heading_anchor_saturation must be finite and positive")
+        if (
+            not math.isfinite(self.straight_heading_anchor_settling_time)
+            or self.straight_heading_anchor_settling_time < 0.0
+        ):
+            raise ValueError("straight_heading_anchor_settling_time must be finite and non-negative")
+        if (
+            not math.isfinite(self.straight_heading_anchor_min_command)
+            or self.straight_heading_anchor_min_command < 0.0
+        ):
+            raise ValueError("straight_heading_anchor_min_command must be finite and non-negative")
+        if (
+            isinstance(self.straight_heading_anchor_start_step, bool)
+            or not isinstance(self.straight_heading_anchor_start_step, int)
+            or self.straight_heading_anchor_start_step < 0
+        ):
+            raise ValueError("straight_heading_anchor_start_step must be a non-negative integer")
         if not math.isfinite(self.track_turn_in_place):
             raise ValueError("track_turn_in_place must be finite")
         if self.turn_in_place_combine not in ("product", "mean"):
