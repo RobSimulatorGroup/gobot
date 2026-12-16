@@ -77,6 +77,18 @@ TEST(TestStringUtils, test_normalize_and_resolve_external_resource_path) {
     EXPECT_EQ(gobot::ResolveExternalResourcePath("res://dir1/B.jscn", "res://sub\\A.jscn"), "res://sub/A.jscn");
     EXPECT_EQ(gobot::ResolveExternalResourcePath("/tmp/outside/dir1/B.jscn", "..\\dir2\\A.jscn"),
               "/tmp/outside/dir2/A.jscn");
+
+    const std::string expected_sub_a =
+            (std::filesystem::weakly_canonical(project_dir) / "sub" / "A.jscn").lexically_normal().generic_string();
+    EXPECT_EQ(gobot::ResolveAbsoluteResourcePath("sub/A.jscn"), expected_sub_a);
+    EXPECT_EQ(gobot::ResolveAbsoluteResourcePath("res://sub\\A.jscn"), expected_sub_a);
+    EXPECT_EQ(gobot::ResolveAbsoluteResourcePath((project_dir / "sub" / "A.jscn").string()), expected_sub_a);
+    EXPECT_EQ(gobot::ResolveAbsoluteResourcePath("/tmp/outside/sub\\A.jscn"), "/tmp/outside/sub/A.jscn");
+
+    gobot::ProjectSettings empty_project_settings(false);
+    gobot::ProjectSettings::Scope empty_scope(&empty_project_settings);
+    EXPECT_TRUE(gobot::ResolveAbsoluteResourcePath("res://does_not_exist_anywhere.jscn").empty());
+    EXPECT_EQ(gobot::ResolveAbsoluteResourcePath("/tmp/outside/sub\\A.jscn"), "/tmp/outside/sub/A.jscn");
 }
 
 TEST(TestStringUtils, test_validate_local_path) {

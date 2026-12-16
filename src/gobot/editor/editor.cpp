@@ -639,9 +639,13 @@ bool Editor::AddSceneToEditedScene(const std::string& path, Node* parent) {
         packed_scene->SetPath(NormalizeResourcePath(path), false);
     }
 
-    if (!current_scene_path_.empty()) {
+    const std::string owner_scene_path =
+            !engine_context_->GetSceneSourcePath().empty()
+                    ? engine_context_->GetSceneSourcePath()
+                    : current_scene_path_;
+    if (!owner_scene_path.empty()) {
         std::string cycle_chain;
-        if (PackedScene::WouldCreateSceneDependencyCycle(current_scene_path_, packed_scene, &cycle_chain)) {
+        if (PackedScene::WouldCreateSceneDependencyCycle(owner_scene_path, packed_scene, &cycle_chain)) {
             LOG_ERROR("Cannot add scene '{}': cyclic scene instance dependency detected ({}).",
                       path,
                       cycle_chain);

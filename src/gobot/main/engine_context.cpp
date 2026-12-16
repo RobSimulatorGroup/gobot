@@ -107,6 +107,7 @@ void EngineContext::SetSceneRoot(Node* scene_root, bool take_ownership, const st
             runtime_scene_owner_.reset();
         }
         scene_path_ = scene_path;
+        scene_source_path_ = ResolveSceneSourcePath(scene_path_);
         ClearWorld();
         scene_command_stack_.Clear();
         scene_command_stack_.MarkClean();
@@ -126,6 +127,7 @@ void EngineContext::SetSceneRoot(Node* scene_root, bool take_ownership, const st
         AttachOwnedSceneToRuntimeTree();
     }
     scene_path_ = scene_path;
+    scene_source_path_ = ResolveSceneSourcePath(scene_path_);
     if (scene_binding_callback_) scene_binding_callback_(scene_root_, scene_epoch_);
 }
 
@@ -137,19 +139,54 @@ const std::string& EngineContext::GetScenePath() const {
     return scene_path_;
 }
 
+const std::string& EngineContext::GetSceneSourcePath() const {
+    return scene_source_path_;
+}
+
 void EngineContext::SetScenePath(const std::string& scene_path) {
     scene_path_ = scene_path;
+    scene_source_path_ = ResolveSceneSourcePath(scene_path_);
+}
+
+std::string EngineContext::ResolveSceneSourcePath(const std::string& scene_path) const {
+    if (scene_path.empty()) {
+        return {};
+    }
+    ProjectSettings::Scope project_scope(project_settings_);
+    return ResolveAbsoluteResourcePath(scene_path);
 }
 
 bool EngineContext::SyncMovedScenePath(const std::string& from_path,
                                        const std::string& to_path,
                                        bool is_directory) {
+    ProjectSettings::Scope project_scope(project_settings_);
+    if (!scene_source_path_.empty()) {
+        const std::string resolved_from = ResolveAbsoluteResourcePath(from_path);
+        const std::string resolved_to = ResolveAbsoluteResourcePath(to_path);
+        if (!resolved_from.empty() && !resolved_to.empty()) {
+            std::string rewritten_source;
+            if (!RenameResourceFileCommand::RewriteMovedPath(
+                        scene_source_path_, resolved_from, resolved_to, is_directory, &rewritten_source)) {
+                return false;
+            }
+            scene_source_path_ = std::move(rewritten_source);
+            std::string rewritten_path;
+            if (RenameResourceFileCommand::RewriteMovedPath(
+                        scene_path_, from_path, to_path, is_directory, &rewritten_path)) {
+                scene_path_ = std::move(rewritten_path);
+            } else {
+                scene_path_ = NormalizeResourcePath(scene_source_path_);
+            }
+            return true;
+        }
+    }
     std::string rewritten;
     if (!RenameResourceFileCommand::RewriteMovedPath(
                 scene_path_, from_path, to_path, is_directory, &rewritten)) {
         return false;
     }
     scene_path_ = std::move(rewritten);
+    scene_source_path_ = ResolveAbsoluteResourcePath(scene_path_);
     return true;
 }
 
@@ -176,6 +213,7 @@ void EngineContext::ClearScene() {
     scene_root_ = nullptr;
     owns_scene_root_ = false;
     scene_path_.clear();
+    scene_source_path_.clear();
     if (scene_binding_callback_) scene_binding_callback_(nullptr, scene_epoch_);
 }
 

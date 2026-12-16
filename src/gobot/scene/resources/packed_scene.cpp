@@ -3305,7 +3305,11 @@ bool SearchSceneDependencyCycle(
     if (!current_scene.IsValid()) {
         return false;
     }
-    const std::string current_raw_path = current_scene->GetPath();
+    const std::string& resolved_path = current_scene->GetResolvedPath();
+    const std::string current_raw_path =
+            (!resolved_path.empty() && resolved_path.find("::") == std::string::npos)
+                    ? resolved_path
+                    : current_scene->GetPath();
     const std::string current_canonical = CanonicalizeSceneDependencyPath(current_raw_path);
     const std::string current_label = FormatSceneDependencyLabel(current_raw_path, current_canonical);
 

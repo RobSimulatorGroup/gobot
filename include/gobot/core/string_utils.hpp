@@ -44,6 +44,8 @@ std::string GOBOT_EXPORT NormalizeResourcePath(const std::string& path);
 std::string GOBOT_EXPORT ResolveExternalResourcePath(const std::string& owner_path,
                                                      const std::string& resource_path);
 
+std::string GOBOT_EXPORT ResolveAbsoluteResourcePath(const std::string& path);
+
 std::string GOBOT_EXPORT GetBaseDir(std::string_view path);
 
 std::string GOBOT_EXPORT PathJoin(std::string_view base, std::string_view file);

@@ -310,14 +310,24 @@ std::string FindScenePathForNode(const Node* node, const EngineContext* preferre
     }
     if (preferred_context != nullptr) {
         const Node* ctx_root = preferred_context->GetSceneRoot();
-        if (ctx_root != nullptr && IsNodeInSubtree(ctx_root, node) && !preferred_context->GetScenePath().empty()) {
-            return preferred_context->GetScenePath();
+        if (ctx_root != nullptr && IsNodeInSubtree(ctx_root, node)) {
+            if (!preferred_context->GetSceneSourcePath().empty()) {
+                return preferred_context->GetSceneSourcePath();
+            }
+            if (!preferred_context->GetScenePath().empty()) {
+                return preferred_context->GetScenePath();
+            }
         }
     }
     if (EngineContext* owner = FindAppContextForSceneRoot(node); owner != nullptr) {
         const Node* owner_root = owner->GetSceneRoot();
-        if (owner_root != nullptr && IsNodeInSubtree(owner_root, node) && !owner->GetScenePath().empty()) {
-            return owner->GetScenePath();
+        if (owner_root != nullptr && IsNodeInSubtree(owner_root, node)) {
+            if (!owner->GetSceneSourcePath().empty()) {
+                return owner->GetSceneSourcePath();
+            }
+            if (!owner->GetScenePath().empty()) {
+                return owner->GetScenePath();
+            }
         }
     }
     const Node* top = node;

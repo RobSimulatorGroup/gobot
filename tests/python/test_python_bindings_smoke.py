@@ -1880,6 +1880,80 @@ def main():
             left_ctx.load_scene(sub_b_path)
             left_ctx.clear_scene()
 
+        # 5) P2.1b-6: EngineContext pins scene source path identity on load so switching projects
+        #    preserves user-visible scene_path while keeping cross-project cycle detection accurate
+        #    (even when a same-named res:// scene from the previous project stays live in ResourceCache).
+        with TemporaryDirectory() as proj_a, TemporaryDirectory() as proj_b:
+            for project_dir, root_name in ((proj_a, "ProjA"), (proj_b, "ProjB")):
+                gobot.set_project_path(project_dir)
+                scene_root = gobot.create_node("Node3D", root_name)
+                scene_root.add_child(gobot.create_node("Node3D", "MountPoint"))
+                gobot.save_scene(scene_root, "res://sub/A.jscn")
+
+            disk_a = str(Path(proj_a) / "sub" / "A.jscn")
+            disk_b = str(Path(proj_b) / "sub" / "A.jscn")
+
+            # Uncached path: load A in proj_a, switch context to proj_b.
+            switch_ctx = gobot.app.create_context()
+            switch_ctx.set_project_path(proj_a)
+            root_a = switch_ctx.load_scene("sub/A.jscn")
+            assert switch_ctx.scene_path == "res://sub/A.jscn"
+            switch_ctx.set_project_path(proj_b)
+            assert switch_ctx.scene_path == "res://sub/A.jscn"
+
+            before_children = root_a.child_count
+            try:
+                root_a.add_scene_instance(disk_a)
+                raise AssertionError("expected self-mount rejection for original project scene after project switch")
+            except RuntimeError:
+                pass
+            assert root_a.child_count == before_children
+
+            mount_point = root_a.find("MountPoint")
+            assert mount_point is not None
+            try:
+                mount_point.add_scene_instance(disk_a)
+                raise AssertionError("expected descendant self-mount rejection after project switch")
+            except RuntimeError:
+                pass
+            assert mount_point.child_count == 0
+
+            mounted_b_abs = root_a.add_scene_instance(disk_b)
+            assert mounted_b_abs.name == "ProjB"
+            mounted_b_res = root_a.add_scene_instance("res://sub/A.jscn")
+            assert mounted_b_res.is_scene_instance
+            mounted_b_rel = root_a.add_scene_instance("sub/A.jscn")
+            assert mounted_b_rel.is_scene_instance
+            assert root_a.child_count == before_children + 3
+
+            # Cached cross-project PackedScene: keep proj_a's res://sub/A.jscn live in ResourceCache.
+            gobot.set_project_path(proj_a)
+            cache_holder = gobot.create_node("Node3D", "CacheHolder")
+            cache_holder.add_scene_instance("res://sub/A.jscn")
+
+            # Under proj_b, proj_a's open scene must still reject disk_a even when ResourceCache returns
+            # the cached PackedScene whose GetPath() is "res://sub/A.jscn".
+            try:
+                root_a.add_scene_instance(disk_a)
+                raise AssertionError("expected cached self-mount rejection across project switch")
+            except RuntimeError:
+                pass
+
+            # Reloading sub/A.jscn under proj_b pins identity to proj_b: reject proj_b, allow cached proj_a.
+            root_b = switch_ctx.load_scene("sub/A.jscn")
+            assert switch_ctx.scene_path == "res://sub/A.jscn"
+            for self_b_candidate in (disk_b, "res://sub/A.jscn", "sub/A.jscn"):
+                try:
+                    root_b.add_scene_instance(self_b_candidate)
+                    raise AssertionError(f"expected proj_b self-mount rejection for {self_b_candidate}")
+                except RuntimeError:
+                    pass
+            mounted_cached_a = root_b.add_scene_instance(disk_a)
+            assert mounted_cached_a.name == "ProjA"
+            switch_ctx.clear_scene()
+            assert switch_ctx.scene_path == ""
+        gobot.set_project_path(p21b_project)
+
     assert_stubs_match_runtime()
 
 
