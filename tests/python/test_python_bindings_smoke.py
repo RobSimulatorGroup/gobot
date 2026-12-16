@@ -1954,6 +1954,226 @@ def main():
             assert switch_ctx.scene_path == ""
         gobot.set_project_path(p21b_project)
 
+        # 6) P2.2: Non-destructive save_scene(..., flatten=True), >1 MiB ArrayMesh no-sidecar guarantee,
+        #    and undoable edit-mode Node.flatten_scene_instance() preserving local nested instances.
+        with TemporaryDirectory() as p22_project:
+            gobot.set_project_path(p22_project)
+            p22_ctx = gobot.app.create_context()
+            p22_ctx.set_project_path(p22_project)
+
+            # Build Hand -> Finger, Robot -> Wrist -> Hand[inst], Gripper -> JawCam.
+            hand_root = gobot.create_node("Node3D", "Hand")
+            hand_finger = gobot.create_node("Camera3D", "FingerCam")
+            hand_finger.set("fov_y", 52.0)
+            hand_root.add_child(hand_finger)
+            gobot.save_scene(hand_root, "res://p22_hand.jscn")
+
+            robot_root = gobot.create_node("Node3D", "Robot")
+            wrist_node = gobot.create_node("Node3D", "Wrist")
+            old_mount = gobot.create_node("Node3D", "OldMount")
+            wrist_node.add_child(old_mount)
+            wrist_node.add_scene_instance("res://p22_hand.jscn")
+            robot_root.add_child(wrist_node)
+            gobot.save_scene(robot_root, "res://p22_robot.jscn")
+
+            gripper_root = gobot.create_node("Node3D", "Gripper")
+            jaw_cam = gobot.create_node("Camera3D", "JawCam")
+            jaw_cam.set("fov_y", 45.0)
+            gripper_root.add_child(jaw_cam)
+            gobot.save_scene(gripper_root, "res://p22_gripper.jscn")
+
+            # Compose World -> Robot[inst] with override + local RGBCam + local Gripper[inst] + stale mount child.
+            world_root = gobot.create_node("Node3D", "World")
+            inst_robot = world_root.add_scene_instance("res://p22_robot.jscn")
+            inst_wrist = inst_robot.find("Wrist")
+            inst_old_mount = inst_robot.find("Wrist/OldMount")
+            inst_finger = inst_robot.find("Wrist/Hand/FingerCam")
+            assert inst_wrist is not None and inst_old_mount is not None and inst_finger is not None
+            inst_finger.set("fov_y", 68.0)
+
+            local_cam = gobot.create_node("Camera3D", "RGBCam")
+            local_cam.set("fov_y", 63.0)
+            inst_wrist.add_child(local_cam)
+
+            local_gripper = inst_wrist.add_scene_instance("res://p22_gripper.jscn")
+            local_jaw = local_gripper.find("JawCam")
+            assert local_jaw is not None
+            local_jaw.set("fov_y", 74.0)
+
+            inst_old_mount.add_child(gobot.create_node("Node3D", "LostAttachment"))
+            gobot.save_scene(world_root, "res://p22_world.jscn")
+
+            # Remove OldMount from source Robot so reload creates 1 unresolved local attachment.
+            robot_v2 = gobot.create_node("Node3D", "Robot")
+            wrist_v2 = gobot.create_node("Node3D", "Wrist")
+            wrist_v2.add_scene_instance("res://p22_hand.jscn")
+            robot_v2.add_child(wrist_v2)
+            gobot.save_scene(robot_v2, "res://p22_robot.jscn")
+
+            loaded_world = p22_ctx.load_scene("res://p22_world.jscn")
+            loaded_robot = loaded_world.find("Robot")
+            loaded_hand = loaded_world.find("Robot/Wrist/Hand")
+            loaded_finger = loaded_world.find("Robot/Wrist/Hand/FingerCam")
+            loaded_rgb = loaded_world.find("Robot/Wrist/RGBCam")
+            loaded_gripper = loaded_world.find("Robot/Wrist/Gripper")
+            loaded_jaw = loaded_world.find("Robot/Wrist/Gripper/JawCam")
+            assert all(
+                n is not None
+                for n in (loaded_robot, loaded_hand, loaded_finger, loaded_rgb, loaded_gripper, loaded_jaw)
+            )
+            assert len(loaded_robot.unresolved_attachments) == 1
+
+            # 6a. Non-destructive save_scene(..., flatten=True): zero instances, original scene untouched.
+            snapshot_path = "res://p22_snapshot.jscn"
+            gobot.save_scene(loaded_world, snapshot_path, flatten=True)
+            assert loaded_robot.is_scene_instance
+            assert loaded_gripper.is_scene_instance
+            assert len(loaded_robot.unresolved_attachments) == 1
+
+            snapshot_doc = json.loads((Path(p22_project) / "p22_snapshot.jscn").read_text(encoding="utf-8"))
+            assert snapshot_doc["__VERSION__"] == 5
+            assert all(ext["__TYPE__"] != "PackedScene" for ext in snapshot_doc["__EXT_RESOURCES__"])
+            for node_doc in snapshot_doc["__NODES__"]:
+                assert "instance" not in node_doc
+                assert "parent_subpath" not in node_doc
+                assert "overrides" not in node_doc
+
+            # Mutate source Hand and Gripper on disk, then verify snapshot reload is completely independent.
+            hand_mut = gobot.create_node("Node3D", "Hand")
+            hand_finger_mut = gobot.create_node("Camera3D", "FingerCam")
+            hand_finger_mut.set("fov_y", 19.0)
+            hand_mut.add_child(hand_finger_mut)
+            gobot.save_scene(hand_mut, "res://p22_hand.jscn")
+
+            gripper_mut = gobot.create_node("Node3D", "Gripper")
+            jaw_mut = gobot.create_node("Camera3D", "JawCam")
+            jaw_mut.set("fov_y", 17.0)
+            gripper_mut.add_child(jaw_mut)
+            gobot.save_scene(gripper_mut, "res://p22_gripper.jscn")
+
+            snap_scene = gobot.load_scene(snapshot_path)
+            snap_robot = snap_scene.root.find("Robot")
+            snap_finger = snap_scene.root.find("Robot/Wrist/Hand/FingerCam")
+            snap_rgb = snap_scene.root.find("Robot/Wrist/RGBCam")
+            snap_jaw = snap_scene.root.find("Robot/Wrist/Gripper/JawCam")
+            assert snap_robot is not None and not snap_robot.is_scene_instance
+            assert snap_finger is not None and abs(snap_finger.get("fov_y") - 68.0) < 1e-4
+            assert snap_rgb is not None and abs(snap_rgb.get("fov_y") - 63.0) < 1e-4
+            assert snap_jaw is not None and abs(snap_jaw.get("fov_y") - 74.0) < 1e-4
+
+            # 6b. Large (>1 MiB) built-in ArrayMesh: flatten=True MUST skip ExternalizeLargeSceneMeshes
+            #     (no .meshes sidecar created; mesh stays embedded in __SUB_RESOURCES__).
+            big_mesh_doc = {
+                "__VERSION__": 5,
+                "__META_TYPE__": "SCENE",
+                "__TYPE__": "PackedScene",
+                "__EXT_RESOURCES__": [],
+                "__SUB_RESOURCES__": [
+                    {
+                        "__TYPE__": "ArrayMesh",
+                        "__ID__": "ArrayMesh_big01",
+                        "surfaces": [
+                            {
+                                "vertices": [
+                                    {"matrix_data": {"rows": 3, "cols": 1, "storage": [0.0, 0.0, 0.0]}},
+                                    {"matrix_data": {"rows": 3, "cols": 1, "storage": [1.0, 0.0, 0.0]}},
+                                    {"matrix_data": {"rows": 3, "cols": 1, "storage": [0.0, 1.0, 0.0]}},
+                                ],
+                                "indices": [0, 1, 2] * 90000,
+                                "normals": [],
+                                "tangents": [],
+                                "uv0": [],
+                                "colors": [],
+                                "material": None,
+                            }
+                        ],
+                        "material": None,
+                    }
+                ],
+                "__NODES__": [
+                    {
+                        "type": "MeshInstance3D",
+                        "name": "BigMesh",
+                        "parent": -1,
+                        "properties": {
+                            "mesh": "SubResource(ArrayMesh_big01)",
+                        },
+                    }
+                ],
+            }
+            (Path(p22_project) / "p22_big_mesh_asset.jscn").write_text(
+                json.dumps(big_mesh_doc), encoding="utf-8"
+            )
+            big_world = gobot.create_node("Node3D", "BigWorld")
+            big_world.add_scene_instance("res://p22_big_mesh_asset.jscn")
+            gobot.save_scene(big_world, "res://p22_big_snapshot.jscn", flatten=True)
+            assert not (Path(p22_project) / "p22_big_snapshot.meshes").exists()
+            big_snap_doc = json.loads((Path(p22_project) / "p22_big_snapshot.jscn").read_text(encoding="utf-8"))
+            assert any(sub["__TYPE__"] == "ArrayMesh" for sub in big_snap_doc.get("__SUB_RESOURCES__", []))
+            assert all(not ext["__PATH__"].endswith(".ply") for ext in big_snap_doc["__EXT_RESOURCES__"])
+            reloaded_big = gobot.load_scene("res://p22_big_snapshot.jscn")
+            assert reloaded_big.root.find("BigMesh") is not None
+            # Sanity check: the same >1 MiB built-in mesh crosses ExternalizeLargeSceneMeshes under flatten=False.
+            gobot.save_scene(reloaded_big.root, "res://p22_big_nonflatten.jscn", flatten=False)
+            assert (Path(p22_project) / "p22_big_nonflatten.meshes" / "mesh_0000.ply").is_file()
+
+            # 6c. In-place Node.flatten_scene_instance() + undo/redo + local nested instance preservation.
+            robot_id = loaded_robot.id
+            hand_id = loaded_hand.id
+            finger_id = loaded_finger.id
+            gripper_id = loaded_gripper.id
+
+            # Inherited nested instance and local non-instance reject flatten_scene_instance().
+            for invalid_target in (loaded_hand, loaded_rgb, loaded_world):
+                try:
+                    invalid_target.flatten_scene_instance()
+                    raise AssertionError(f"expected flatten_scene_instance failure on {invalid_target.name}")
+                except RuntimeError:
+                    pass
+
+            # Pre-flatten override -> Flatten -> post-flatten rename/edit -> Undo all -> Redo.
+            loaded_finger.set("fov_y", 81.0)
+            loaded_robot.flatten_scene_instance()
+            assert loaded_robot.id == robot_id
+            assert loaded_hand.id == hand_id
+            assert loaded_finger.id == finger_id
+            assert loaded_gripper.id == gripper_id
+            assert not loaded_robot.is_scene_instance
+            assert not loaded_hand.is_scene_instance
+            assert not loaded_hand.is_inherited
+            assert not loaded_finger.is_inherited
+            assert len(loaded_robot.unresolved_attachments) == 0
+            # Local nested Gripper remains an independent scene instance!
+            assert loaded_gripper.is_scene_instance
+            assert not loaded_gripper.is_inherited
+            assert loaded_jaw.is_inherited
+
+            loaded_hand.name = "HandFlattened"
+            assert loaded_hand.name == "HandFlattened"
+
+            assert p22_ctx.undo()  # undo rename
+            assert loaded_hand.name == "Hand"
+            assert p22_ctx.undo()  # undo flatten
+            assert loaded_robot.is_scene_instance
+            assert loaded_hand.is_inherited
+            assert loaded_finger.is_inherited
+            assert len(loaded_robot.unresolved_attachments) == 1
+            assert abs(loaded_finger.get("fov_y") - 81.0) < 1e-4
+            assert p22_ctx.undo()  # undo pre-flatten override 81 -> 68
+            assert abs(loaded_finger.get("fov_y") - 68.0) < 1e-4
+
+            assert p22_ctx.redo()  # redo 81
+            assert p22_ctx.redo()  # redo flatten
+            assert not loaded_robot.is_scene_instance
+            assert loaded_gripper.is_scene_instance
+
+            # Independently flatten the local nested Gripper instance.
+            loaded_gripper.flatten_scene_instance()
+            assert not loaded_gripper.is_scene_instance
+            assert not loaded_jaw.is_inherited
+            p22_ctx.clear_scene()
+        gobot.set_project_path(p21b_project)
+
     assert_stubs_match_runtime()
 
 

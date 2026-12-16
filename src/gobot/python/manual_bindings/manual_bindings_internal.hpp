@@ -464,7 +464,7 @@ MeshInstance3D* CreateBoxVisual(const std::string& name,
                                 const Vector3& size,
                                 const Vector3& position = Vector3::Zero());
 Node* LoadSceneRoot(const std::string& scene_path);
-bool SaveSceneRoot(Node* root, const std::string& path);
+bool SaveSceneRoot(Node* root, const std::string& path, bool flatten = false);
 Ref<PythonScript> LoadPythonScriptResource(const std::string& script_path);
 void ImportMJCFScene(const std::string& xml_path,
                      const std::string& scene_path,
@@ -493,6 +493,7 @@ bool NodeIsInherited(const PyNodeHandle& handle);
 bool NodeIsLocalChild(const PyNodeHandle& handle);
 py::list NodeGetUnresolvedAttachments(const PyNodeHandle& handle);
 void NodeDeleteUnresolvedAttachment(PyNodeHandle& handle, std::uint64_t attachment_id);
+void NodeFlattenSceneInstance(PyNodeHandle& handle);
 py::object NodeReattachUnresolvedAttachment(PyNodeHandle& handle,
                                             std::uint64_t attachment_id,
                                             const std::string& parent_subpath,

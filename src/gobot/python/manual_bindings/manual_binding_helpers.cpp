@@ -446,6 +446,23 @@ void NodeDeleteUnresolvedAttachment(PyNodeHandle& handle, std::uint64_t attachme
     });
 }
 
+void NodeFlattenSceneInstance(PyNodeHandle& handle) {
+    Node* node = handle.Resolve();
+    ScopedActiveAppContext scoped_context(handle.state ? handle.state->context : nullptr);
+    EngineContext& active_ctx = GetActiveAppContext();
+    if (IsSceneScriptRuntimeMutation() || active_ctx.IsScenePlayActive()) {
+        throw std::runtime_error("cannot flatten scene instances while a scene play session is active");
+    }
+    const Node* scene_root = ResolveOwnershipSceneRoot(handle, node);
+    std::string reason;
+    if (!Node::CanFlattenSceneInstance(node, scene_root, &reason)) {
+        throw std::runtime_error("cannot flatten scene instance '" + node->GetName() + "': " + reason);
+    }
+    ExecuteSceneMutation("flatten_scene_instance", [&]() {
+        return std::make_unique<FlattenSceneInstanceCommand>(node->GetInstanceId());
+    });
+}
+
 py::object NodeReattachUnresolvedAttachment(PyNodeHandle& handle,
                                             std::uint64_t attachment_id,
                                             const std::string& parent_subpath,

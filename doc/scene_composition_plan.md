@@ -267,3 +267,35 @@ Before mounting valid local subtrees, each host instance collects a fixed list o
 - [x] **P2.1a-3**: Parse-before-instantiate lifecycle, strictly paired bulk property restore, Motion-mode zero double-offset, Play `ExpandInstances`, and physics compilation boundary tests.
 - [x] **P2.1a-4**: Reversible multi-layer `inherited_instance_depth_` ownership, unified `NormalizeSerializedNodeName` cache/tree parity and `@` generated name preservation, RAII bulk restore guard, parented `OnSceneInstantiated()` timing, legacy unnamed migration, and `InstantiationContext` decomposition.
 - [x] **P2.1b**: Foundation P2.1a boundary fixes (deferred nested-instance callbacks, unified sibling cache naming, legacy v4 colliding direct-child migration, transitive scene-cycle guard in Editor/Python/Saver), `SceneCommand` local child editing & atomic `DeleteUnresolvedAttachmentCommand` / `ReattachUnresolvedAttachmentCommand`, Editor SceneTree/Inspector/Viewport updates with deferred drop execution & shared-resource lock, and edit-mode Python composition/recovery bindings.
+
+---
+
+## P2.2 Architecture: Explicit `Flatten` and Non-Destructive Flattened Snapshot Export
+
+P2.2 introduces two complementary workflows for turning instanced scenes into standalone authoring data or reproducible experiment snapshots while keeping source assets and shared resources safe.
+
+### 1. Shared Non-Destructive Flattened Snapshot Export (`ExportFlattenedSnapshot`)
+
+- **Unified Scene-layer service**: `PackedScene::ExportFlattenedSnapshot(Node* root, const std::string& path, FlattenedExportReport* out_report)` is shared by `EditedScene::ExportFlattenedSnapshot`, `Editor::ExportFlattenedSnapshot`, and Python `gobot.save_scene(root, path, flatten=True)`.
+- **Full recursive expansion**: packs with `PackedScene::PackMode::ExpandInstances`, expanding top-level instances, inherited nested instances, and locally mounted nested instances into inline `__NODES__` with zero `instance`, `parent_subpath`, or `overrides` fields and zero `PackedScene` entries in `__EXT_RESOURCES__`. Built-in sub-resources are embedded in `__SUB_RESOURCES__`, while external non-scene asset files (`.ply`, `.png`, `.py`, `.jres`) remain `__EXT_RESOURCES__`.
+- **Zero in-memory mutation**:
+  - `ResourceFormatSaverSceneInstance::Save()` assigns per-document `__ID__` strings in a local table without mutating live `Resource::unique_id_` or `revision_`, and `ExportFlattenedSnapshot` saves with `ResourceSaverFlags::None`.
+  - Python `save_scene(..., flatten=True)` skips `ExternalizeLargeSceneMeshes` so live built-in meshes (>1 MiB) never incur path/revision mutations or unexpected `.meshes/` sidecars.
+- **Diagnostics and overwrite protection**:
+  - `FlattenedExportReport` counts expanded instances plus excluded `Unresolved`/`Rejected` overrides and `UnresolvedInstanceAttachment` records, logging `LOG_WARN` and showing an Editor summary notice when non-active records are excluded.
+  - `Editor::ExportFlattenedSnapshot` (and `File > Export Flattened Snapshot...`) is disabled during Play Mode, leaves `current_scene_path_`, `scene_dirty_`, and undo history unchanged, and refuses to overwrite the currently open authored scene or any recursively referenced source `.jscn` (`PackedScene::CollectReferencedScenePaths`), while permitting overwriting independent snapshot files.
+
+### 2. In-Place Undoable `FlattenSceneInstanceCommand`
+
+- **Exact ownership boundary**: `Node::CanFlattenSceneInstance` allows flattening top-level instance roots (including an instanced scene root) and locally mounted nested instance roots (`inherited_instance_depth_ == 0`), while rejecting inherited nested instances (`inherited_instance_depth_ > 0`) so override ownership stays unambiguous.
+- **Selective recursive flatten**: flattening traverses only owned inherited descendants (`child->inherited_instance_depth_ > 0`), clearing `scene_instance_`, `overrides`, `unresolved_attachments`, and resetting `inherited_instance_depth_` to `0` across arbitrary depths of inherited nested instances—while stopping at `depth == 0` so locally mounted ordinary children and locally mounted nested instances remain intact.
+- **Zero `ObjectID` churn & topology-validated Undo/Redo**: `FlattenSceneInstanceCommand` snapshots `(node_id, parent_id, node_name, inherited_instance_depth, scene_instance, overrides, unresolved_attachments)` in pre-order. Both `Undo()` and `Redo()` perform full pre-flight validation of node liveness, parent-child topology, inherited names, and sibling order before mutating any node, preserving Motion-mode poses and prior override undo history seamlessly.
+- **Deferred UI + warning confirmation**: `SceneEditorPanel` right-click `Flatten Scene Instance` defers execution until after tree traversal (`FlushPendingFlattenAction`) and prompts with exact discard counts from `Node::InspectFlattenSceneInstance` whenever unresolved/rejected overrides or unresolved attachments would be discarded.
+- **Shared-resource protection across cache and undo history**: `EditorPropertyResource::InspectResourceSharing` protects built-in sub-resources not only when referenced by sibling instances in the active tree, but also when registered in `ResourceCache` (`Resource::IsCachedInResourceCache()`) OR referenced by any `PackedScene` retained in `SceneCommandStack` (`CollectReferencedPackedScenes`, covering single-instance flatten after `CacheMode::Ignore` load).
+- **Python parity**: `gobot.save_scene(root, path, flatten=False)` and edit-mode `Node.flatten_scene_instance()` (backed by `FlattenSceneInstanceCommand`) are exposed with matching `_core.pyi` stubs.
+
+### 3. P2.2 Milestones
+
+- [x] **P2.2-1**: Shared `PackedScene::ExportFlattenedSnapshot` / `FlattenedExportReport` / `CollectReferencedScenePaths`, non-mutating saver sub-resource IDs, `Resource::IsCachedInResourceCache`, `Node` flatten preview/snapshots, `FlattenSceneInstanceCommand` with full topology validation & `SceneCommandStack::CollectReferencedPackedScenes`.
+- [x] **P2.2-2**: `EditedScene::Pack()` + `Pack(PackMode)` (preserving RTTR parameterless `pack`), `EditedScene`/`Editor::ExportFlattenedSnapshot` with overwrite guards and warning dialog, `SceneEditorPanel` deferred `Flatten Scene Instance` & confirmation popup, and `InspectResourceSharing` cache + undo-stack shared-resource lock.
+- [x] **P2.2-3**: Python `save_scene(..., flatten=False)` (skipping large-mesh externalization on flatten), edit-mode `Node.flatten_scene_instance()`, `_core.pyi` stubs, >1 MiB mesh snapshot & flatten undo/redo smoke tests, and roadmap doc update.
