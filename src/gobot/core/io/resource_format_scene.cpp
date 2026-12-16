@@ -1311,15 +1311,14 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
     }
 
     std::unordered_set<std::string> used_unique_ids;
+    std::unordered_map<Ref<Resource>, std::string> assigned_sub_ids;
 
-    for (auto& res : saved_resources_) {
+    for (const auto& res : saved_resources_) {
         if ((packed_scene_.IsValid() || res != saved_resources_.back()) && res->IsBuiltIn()) {
-            if (!res->GetUniqueId().empty()) {
-                if (used_unique_ids.contains(res->GetUniqueId())) {
-                    res->SetUniqueId(""); // Repeated.
-                } else {
-                    used_unique_ids.emplace(res->GetUniqueId());
-                }
+            const std::string existing_id = res->GetUniqueId();
+            if (!existing_id.empty() && !used_unique_ids.contains(existing_id)) {
+                used_unique_ids.emplace(existing_id);
+                assigned_sub_ids.emplace(res, existing_id);
             }
         }
     }
@@ -1364,25 +1363,29 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
             }
             auto class_name = type.get_name();
             resource_data_json["__TYPE__"] = class_name;
-            if (saved_resource->GetUniqueId().empty()) {
-                std::string new_id;
+            std::string sub_id;
+            if (const auto assigned_it = assigned_sub_ids.find(saved_resource);
+                assigned_it != assigned_sub_ids.end()) {
+                sub_id = assigned_it->second;
+            } else {
                 while (true) {
-                    new_id = std::string(class_name.data()) + "_" + Resource::GenerateResourceUniqueId();
+                    sub_id = std::string(class_name.data()) + "_" + Resource::GenerateResourceUniqueId();
 
-                    if (!used_unique_ids.contains(new_id)) {
+                    if (!used_unique_ids.contains(sub_id)) {
                         break;
                     }
                 }
 
-                saved_resource->SetUniqueId(new_id);
-                used_unique_ids.insert(new_id);
+                used_unique_ids.insert(sub_id);
+                assigned_sub_ids.emplace(saved_resource, sub_id);
             }
             if (takeover_paths_) {
-                saved_resource->SetPathWithoutCache(path + "::" + saved_resource->GetUniqueId());
+                saved_resource->SetUniqueId(sub_id);
+                saved_resource->SetPathWithoutCache(path + "::" + sub_id);
             }
-            internal_resources_[saved_resource] = saved_resource->GetUniqueId();
+            internal_resources_[saved_resource] = sub_id;
 
-            resource_data_json["__ID__"] = saved_resource->GetUniqueId();
+            resource_data_json["__ID__"] = sub_id;
             root["__SUB_RESOURCES__"].emplace_back(resource_data_json);
         }
     }

@@ -42,6 +42,19 @@ enum class UnresolvedAttachmentReason {
     NameConflict
 };
 
+struct FlattenedExportReport {
+    std::size_t flattened_instance_count = 0;
+    std::size_t excluded_unresolved_overrides = 0;
+    std::size_t excluded_rejected_overrides = 0;
+    std::size_t excluded_unresolved_attachments = 0;
+
+    [[nodiscard]] bool HasWarnings() const {
+        return excluded_unresolved_overrides > 0 ||
+               excluded_rejected_overrides > 0 ||
+               excluded_unresolved_attachments > 0;
+    }
+};
+
 struct UnresolvedInstanceAttachment {
     std::uint64_t id = 0;
     NodePath parent_subpath;
@@ -106,6 +119,14 @@ public:
     void SetState(const Ref<SceneState>& state);
 
     bool Pack(Node* root, PackMode mode = PackMode::Authoring);
+
+    static FlattenedExportReport CollectFlattenedExportReport(const Node* root);
+    static bool ExportFlattenedSnapshot(Node* root,
+                                        const std::string& path,
+                                        FlattenedExportReport* out_report = nullptr);
+    static void CollectReferencedScenePaths(
+            const Node* root,
+            std::unordered_set<std::string>* out_resolved_paths);
 
     Node* Instantiate() const;
     Node* InstantiateDeferred(std::vector<Node*>* out_pending_instantiated) const;

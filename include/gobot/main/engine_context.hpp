@@ -135,6 +135,7 @@ public:
     std::size_t GetSceneCommandVersion() const;
     std::string GetUndoSceneCommandName() const;
     std::string GetRedoSceneCommandName() const;
+    void CollectCommandReferencedPackedScenes(std::vector<Ref<PackedScene>>* out_scenes) const;
     void MarkSceneClean();
     void MarkSceneDirtyBaseline();
     void AcquireScenePlayLock();

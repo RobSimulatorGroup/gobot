@@ -315,8 +315,9 @@ bool VariantSerializer::SaveResource(const Variant& variant,
         }
         if (resource_format_saver->external_resources_.contains(res)) {
             writer = fmt::format("ExtResource({})", resource_format_saver->external_resources_[res]);
-        } else if (resource_format_saver->internal_resources_.contains(res)) {
-            writer = fmt::format("SubResource({})", res->GetUniqueId());
+        } else if (const auto it = resource_format_saver->internal_resources_.find(res);
+                   it != resource_format_saver->internal_resources_.end()) {
+            writer = fmt::format("SubResource({})", it->second);
         } else if (!res.IsValid()) {
             writer = nullptr;
         } else {

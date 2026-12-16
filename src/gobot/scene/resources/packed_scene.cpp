@@ -19,6 +19,7 @@
 #include <utility>
 
 #include "gobot/core/config/project_setting.hpp"
+#include "gobot/core/io/resource_saver.hpp"
 #include "gobot/core/io/variant_serializer.hpp"
 #include "gobot/core/math/math_defs.hpp"
 #include "gobot/core/object.hpp"
@@ -2335,6 +2336,125 @@ bool PackedScene::Pack(Node* root, PackMode mode) {
     inherited_property_cache_.reset();
     MarkChanged();
     return true;
+}
+
+FlattenedExportReport PackedScene::CollectFlattenedExportReport(const Node* root) {
+    FlattenedExportReport report;
+    if (root == nullptr) {
+        return report;
+    }
+
+    auto visit = [&](const Node* node, auto&& self_ref) -> void {
+        if (node == nullptr) {
+            return;
+        }
+        if (node->GetSceneInstance().IsValid()) {
+            ++report.flattened_instance_count;
+            for (const auto& entry : node->GetPropertyOverrides()) {
+                if (entry.status == PropertyOverrideStatus::Unresolved) {
+                    ++report.excluded_unresolved_overrides;
+                } else if (entry.status == PropertyOverrideStatus::Rejected) {
+                    ++report.excluded_rejected_overrides;
+                }
+            }
+            report.excluded_unresolved_attachments += node->GetUnresolvedInstanceAttachments().size();
+        }
+        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+            self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+        }
+    };
+
+    visit(root, visit);
+    return report;
+}
+
+bool PackedScene::ExportFlattenedSnapshot(Node* root,
+                                          const std::string& path,
+                                          FlattenedExportReport* out_report) {
+    if (root == nullptr || path.empty()) {
+        return false;
+    }
+
+    const FlattenedExportReport report = CollectFlattenedExportReport(root);
+    if (out_report != nullptr) {
+        *out_report = report;
+    }
+
+    Ref<PackedScene> packed_scene = MakeRef<PackedScene>();
+    if (!packed_scene->Pack(root, PackMode::ExpandInstances)) {
+        return false;
+    }
+
+    if (!ResourceSaver::Save(packed_scene, path, ResourceSaverFlags::None)) {
+        return false;
+    }
+
+    if (report.HasWarnings()) {
+        LOG_WARN("Exported flattened snapshot '{}' with excluded non-active entries: "
+                 "{} unresolved override(s), {} rejected override(s), {} unresolved local attachment(s).",
+                 path,
+                 report.excluded_unresolved_overrides,
+                 report.excluded_rejected_overrides,
+                 report.excluded_unresolved_attachments);
+    }
+
+    return true;
+}
+
+void PackedScene::CollectReferencedScenePaths(
+        const Node* root,
+        std::unordered_set<std::string>* out_resolved_paths) {
+    if (root == nullptr || out_resolved_paths == nullptr) {
+        return;
+    }
+
+    std::unordered_set<const PackedScene*> visited_scenes;
+
+    auto collect_scene = [&](const Ref<PackedScene>& scene, auto&& self_ref) -> void {
+        if (!scene.IsValid() || !visited_scenes.insert(scene.Get()).second) {
+            return;
+        }
+        const std::string& resolved_key = scene->GetResolvedPath();
+        const std::string candidate =
+                (!resolved_key.empty() && resolved_key.find("::") == std::string::npos)
+                        ? resolved_key
+                        : scene->GetPath();
+        if (!candidate.empty()) {
+            const std::string canonical = ResolveAbsoluteResourcePath(candidate);
+            if (!canonical.empty()) {
+                out_resolved_paths->insert(canonical);
+            }
+        }
+        const Ref<SceneState> state = scene->GetState();
+        if (!state.IsValid()) {
+            return;
+        }
+        for (std::size_t i = 0; i < state->GetNodeCount(); ++i) {
+            const SceneState::NodeData* node_data = state->GetNodeData(i);
+            if (node_data != nullptr && node_data->instance.IsValid()) {
+                self_ref(node_data->instance, self_ref);
+            }
+        }
+    };
+
+    auto visit_node = [&](const Node* node, auto&& self_ref) -> void {
+        if (node == nullptr) {
+            return;
+        }
+        if (const Ref<PackedScene> inst = node->GetSceneInstance(); inst.IsValid()) {
+            collect_scene(inst, collect_scene);
+        }
+        for (const auto& attachment : node->GetUnresolvedInstanceAttachments()) {
+            if (attachment.subtree.IsValid()) {
+                collect_scene(attachment.subtree, collect_scene);
+            }
+        }
+        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+            self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+        }
+    };
+
+    visit_node(root, visit_node);
 }
 
 struct PackedScene::InstantiationContext {

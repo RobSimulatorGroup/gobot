@@ -38,6 +38,22 @@ struct SceneInstanceOverrideTarget {
     }
 };
 
+struct FlattenSceneInstancePreview {
+    std::size_t flattened_node_count = 0;
+    std::size_t flattened_nested_instance_count = 0;
+    std::size_t preserved_local_child_count = 0;
+    std::size_t preserved_local_instance_count = 0;
+    std::size_t discarded_unresolved_overrides = 0;
+    std::size_t discarded_rejected_overrides = 0;
+    std::size_t discarded_unresolved_attachments = 0;
+
+    [[nodiscard]] bool HasDiscardedWarnings() const {
+        return discarded_unresolved_overrides > 0 ||
+               discarded_rejected_overrides > 0 ||
+               discarded_unresolved_attachments > 0;
+    }
+};
+
 struct GOBOT_EXPORT NodePropertyUndoState {
     virtual ~NodePropertyUndoState() = default;
 };
@@ -313,6 +329,10 @@ public:
     static bool IsInsideSceneInstance(const Node* node, const Node* scene_root = nullptr);
     static bool IsInheritedSceneInstanceNode(const Node* node, const Node* scene_root = nullptr);
     static bool IsLocalChildInsideSceneInstance(const Node* node, const Node* scene_root = nullptr);
+    static bool CanFlattenSceneInstance(const Node* node,
+                                        const Node* scene_root = nullptr,
+                                        std::string* out_reason = nullptr);
+    static FlattenSceneInstancePreview InspectFlattenSceneInstance(const Node* instance_root);
     static SceneInstanceOverrideTarget ResolvePropertyOverrideTarget(
             Node* node,
             const Node* scene_root = nullptr);
@@ -459,6 +479,20 @@ private:
 
     void ReplaceSceneInstancePreservingOverrides(const Ref<PackedScene>& scene);
 
+    struct FlattenNodeSnapshot {
+        ObjectID node_id{};
+        ObjectID parent_id{};
+        std::string node_name;
+        std::uint32_t inherited_instance_depth{0};
+        Ref<PackedScene> scene_instance;
+        std::vector<PropertyOverride> overrides;
+        std::vector<UnresolvedInstanceAttachment> unresolved_attachments;
+    };
+
+    bool CaptureFlattenSnapshots(std::vector<FlattenNodeSnapshot>* out_snapshots) const;
+    void ClearSceneInstanceForFlatten();
+    void RestoreFlattenNodeSnapshot(const FlattenNodeSnapshot& snapshot);
+
     struct PendingPropertyRestore {
         Node* target_node = nullptr;
         std::string property;
@@ -501,6 +535,7 @@ private:
     friend class ReparentNodeCommand;
     friend class SetNode3DTransformCommand;
     friend class RenameResourceFileCommand;
+    friend class FlattenSceneInstanceCommand;
 
     void SetTree(SceneTree *tree);
 

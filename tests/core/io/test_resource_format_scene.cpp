@@ -16,6 +16,7 @@
 #include <gobot/core/io/variant_serializer.hpp>
 #include <gobot/core/io/python_script.hpp>
 #include <gobot/core/config/project_setting.hpp>
+#include <gobot/core/string_utils.hpp>
 #include <gobot/scene/camera_3d.hpp>
 #include <gobot/scene/collision_shape_3d.hpp>
 #include <gobot/scene/deformable_body_3d.hpp>
@@ -6697,4 +6698,398 @@ TEST_F(TestResourceFormatScene, p21b5_cycle_guard_handles_backslash_external_ref
             ResourceLoader::Load(scene_b_sub, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
     ASSERT_TRUE(loaded_b_sub.IsValid());
     EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle(scene_a, loaded_b_sub, &cycle_chain));
+}
+
+TEST_F(TestResourceFormatScene, p22_export_flattened_snapshot_is_self_contained_and_non_destructive) {
+    using namespace gobot;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "gobot_p22_flattened_snapshot_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    struct TempDirCleanup {
+        std::filesystem::path dir;
+        ~TempDirCleanup() {
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{tmp_dir};
+
+    ASSERT_TRUE(project_settings.SetProjectPath(tmp_dir.string()));
+
+    const std::string hand_path = "res://p22_hand.jscn";
+    const std::string robot_path = "res://p22_robot.jscn";
+    const std::string gripper_path = "res://p22_gripper.jscn";
+    const std::string lost_scene_path = "res://p22_lost_sensor.jscn";
+    const std::string world_path = "res://p22_world.jscn";
+    const std::string snapshot_path = "res://p22_snapshot.jscn";
+
+    // 1. Author Hand asset with a built-in PBRMaterial3D.
+    {
+        auto* hand = Object::New<Node3D>();
+        hand->SetName("Hand");
+        auto* finger = Object::New<MeshInstance3D>();
+        finger->SetName("Finger");
+        auto box = MakeRef<BoxMesh>();
+        auto mat = MakeRef<PBRMaterial3D>();
+        mat->SetAlbedo(Color(0.2f, 0.4f, 0.6f, 1.0f));
+        finger->SetMesh(box);
+        finger->SetMaterial(mat);
+        hand->AddChild(finger);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(hand));
+        ASSERT_TRUE(ResourceSaver::Save(packed, hand_path));
+        Object::Delete(hand);
+    }
+
+    // 2. Author Robot asset (Motion mode Robot3D + nested Hand instance + built-in material).
+    {
+        Ref<PackedScene> hand_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(hand_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(hand_asset.IsValid());
+
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("G1");
+        robot->SetMode(RobotMode::Assembly);
+
+        auto* base = Object::New<Link3D>();
+        base->SetName("Base");
+        auto* body_mesh = Object::New<MeshInstance3D>();
+        body_mesh->SetName("BodyMesh");
+        body_mesh->SetMesh(MakeRef<BoxMesh>());
+        auto body_mat = MakeRef<PBRMaterial3D>();
+        body_mat->SetAlbedo(Color(0.15f, 0.25f, 0.35f, 1.0f));
+        body_mesh->SetMaterial(body_mat);
+        base->AddChild(body_mesh);
+
+        auto* knee = Object::New<Joint3D>();
+        knee->SetName("Knee");
+        knee->SetJointType(JointType::Revolute);
+        knee->SetAxis(Vector3(0.0, 0.0, 1.0));
+        knee->SetLowerLimit(static_cast<RealType>(-1.5));
+        knee->SetUpperLimit(static_cast<RealType>(1.5));
+        knee->SetDriveStiffness(static_cast<RealType>(100.0));
+        knee->SetParentLink("Base");
+        knee->SetChildLink("Wrist");
+
+        auto* wrist = Object::New<Link3D>();
+        wrist->SetName("Wrist");
+        wrist->SetPosition(Vector3(0.5, 0.0, 0.0));
+
+        Node* hand_inst = hand_asset->Instantiate();
+        ASSERT_NE(hand_inst, nullptr);
+        hand_inst->SetSceneInstance(hand_asset);
+        wrist->AddChild(hand_inst);
+
+        auto* old_mount = Object::New<Node3D>();
+        old_mount->SetName("OldMount");
+        wrist->AddChild(old_mount);
+
+        knee->AddChild(wrist);
+        base->AddChild(knee);
+        robot->AddChild(base);
+
+        robot->SetMode(RobotMode::Motion);
+        knee->SetJointPosition(static_cast<RealType>(0.45));
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+
+    // 3. Author Gripper asset (mounted locally onto Robot/Base/Knee/Wrist) and LostSensor asset.
+    {
+        auto* gripper = Object::New<Node3D>();
+        gripper->SetName("Gripper");
+        auto* jaw = Object::New<Camera3D>();
+        jaw->SetName("JawCam");
+        jaw->SetFovy(static_cast<RealType>(50.0));
+        gripper->AddChild(jaw);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(gripper));
+        ASSERT_TRUE(ResourceSaver::Save(packed, gripper_path));
+        Object::Delete(gripper);
+    }
+    {
+        auto* lost = Object::New<Node3D>();
+        lost->SetName("LostSensor");
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(lost));
+        ASSERT_TRUE(ResourceSaver::Save(packed, lost_scene_path));
+        Object::Delete(lost);
+    }
+
+    // 4. Author World with Robot instance + override + local Camera + local Gripper instance +
+    //    local node under OldMount (which we'll later delete in source to create an Unresolved attachment).
+    {
+        Ref<PackedScene> robot_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        Ref<PackedScene> gripper_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(gripper_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        Ref<PackedScene> lost_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(lost_scene_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(robot_asset.IsValid() && gripper_asset.IsValid() && lost_asset.IsValid());
+
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+
+        Node* robot_inst = robot_asset->Instantiate();
+        ASSERT_NE(robot_inst, nullptr);
+        robot_inst->SetName("Robot_A");
+        robot_inst->SetSceneInstance(robot_asset);
+        world->AddChild(robot_inst);
+
+        ASSERT_TRUE(robot_inst->SetPropertyOverride(
+                NodePath("Base/Knee"), "drive_stiffness", Variant(static_cast<RealType>(80.0))));
+        ASSERT_TRUE(robot_inst->SetPropertyOverride(
+                NodePath("Base/Knee/Wrist/OldMount"), "position", Variant(Vector3(1.0, 2.0, 3.0))));
+
+        Node* wrist = robot_inst->GetNodeOrNull(NodePath("Base/Knee/Wrist"));
+        Node* old_mount = robot_inst->GetNodeOrNull(NodePath("Base/Knee/Wrist/OldMount"));
+        ASSERT_NE(wrist, nullptr);
+        ASSERT_NE(old_mount, nullptr);
+
+        auto* rgb = Object::New<Camera3D>();
+        rgb->SetName("RGBCam");
+        rgb->SetFovy(static_cast<RealType>(64.0));
+        wrist->AddChild(rgb);
+
+        Node* gripper_inst = gripper_asset->Instantiate();
+        ASSERT_NE(gripper_inst, nullptr);
+        gripper_inst->SetSceneInstance(gripper_asset);
+        wrist->AddChild(gripper_inst);
+        ASSERT_TRUE(gripper_inst->SetPropertyOverride(
+                NodePath("JawCam"), "fov_y", Variant(static_cast<RealType>(72.0))));
+
+        Node* lost_inst = lost_asset->Instantiate();
+        ASSERT_NE(lost_inst, nullptr);
+        lost_inst->SetSceneInstance(lost_asset);
+        old_mount->AddChild(lost_inst);
+
+        auto packed_world = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_world->Pack(world, PackedScene::PackMode::Authoring));
+        ASSERT_TRUE(ResourceSaver::Save(packed_world, world_path));
+        Object::Delete(world);
+    }
+
+    // 5. Remove OldMount from Robot source so World reload produces 1 unresolved override + 1 unresolved attachment.
+    {
+        Ref<PackedScene> hand_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(hand_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(hand_asset.IsValid());
+
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("G1");
+        robot->SetMode(RobotMode::Assembly);
+
+        auto* base = Object::New<Link3D>();
+        base->SetName("Base");
+        auto* body_mesh = Object::New<MeshInstance3D>();
+        body_mesh->SetName("BodyMesh");
+        body_mesh->SetMesh(MakeRef<BoxMesh>());
+        auto body_mat = MakeRef<PBRMaterial3D>();
+        body_mat->SetAlbedo(Color(0.15f, 0.25f, 0.35f, 1.0f));
+        body_mesh->SetMaterial(body_mat);
+        base->AddChild(body_mesh);
+
+        auto* knee = Object::New<Joint3D>();
+        knee->SetName("Knee");
+        knee->SetJointType(JointType::Revolute);
+        knee->SetAxis(Vector3(0.0, 0.0, 1.0));
+        knee->SetLowerLimit(static_cast<RealType>(-1.5));
+        knee->SetUpperLimit(static_cast<RealType>(1.5));
+        knee->SetDriveStiffness(static_cast<RealType>(100.0));
+        knee->SetParentLink("Base");
+        knee->SetChildLink("Wrist");
+
+        auto* wrist = Object::New<Link3D>();
+        wrist->SetName("Wrist");
+        wrist->SetPosition(Vector3(0.5, 0.0, 0.0));
+
+        Node* hand_inst = hand_asset->Instantiate();
+        ASSERT_NE(hand_inst, nullptr);
+        hand_inst->SetSceneInstance(hand_asset);
+        wrist->AddChild(hand_inst);
+
+        knee->AddChild(wrist);
+        base->AddChild(knee);
+        robot->AddChild(base);
+        robot->SetMode(RobotMode::Motion);
+        knee->SetJointPosition(static_cast<RealType>(0.45));
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+
+    // 6. Reload World via CacheMode::Reuse and inject a Rejected override via world JSON (or verify both Unresolved + Rejected).
+    {
+        const std::string world_disk = project_settings.GlobalizePath(world_path);
+        std::ifstream in(world_disk);
+        ASSERT_TRUE(in.is_open());
+        Json doc = Json::parse(in);
+        for (auto& node_json : doc["__NODES__"]) {
+            if (node_json["name"] == "Robot_A") {
+                node_json["overrides"]["Base/Knee"]["drive_stiffness_invalid_rejected"] = "bad";
+                node_json["overrides"]["Base/Knee"]["joint_type"] = "not_a_valid_joint_type";
+            }
+        }
+        std::ofstream out(world_disk, std::ios::trunc);
+        out << doc.dump(4);
+    }
+
+    Ref<PackedScene> reloaded_world_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(reloaded_world_scene.IsValid());
+    Node* world = reloaded_world_scene->Instantiate();
+    ASSERT_NE(world, nullptr);
+
+    Node* robot_a = world->GetNodeOrNull(NodePath("Robot_A"));
+    auto* body_mesh = Object::PointerCastTo<MeshInstance3D>(world->GetNodeOrNull(NodePath("Robot_A/Base/BodyMesh")));
+    auto* knee_before = Object::PointerCastTo<Joint3D>(world->GetNodeOrNull(NodePath("Robot_A/Base/Knee")));
+    auto* wrist_before = Object::PointerCastTo<Link3D>(world->GetNodeOrNull(NodePath("Robot_A/Base/Knee/Wrist")));
+    ASSERT_NE(robot_a, nullptr);
+    ASSERT_NE(body_mesh, nullptr);
+    ASSERT_NE(knee_before, nullptr);
+    ASSERT_NE(wrist_before, nullptr);
+    ASSERT_TRUE(body_mesh->GetMaterial().IsValid());
+
+    const std::string mat_uid_before = body_mesh->GetMaterial()->GetUniqueId();
+    const std::uint64_t mat_rev_before = body_mesh->GetMaterial()->GetRevision();
+    const std::string mat_path_before = body_mesh->GetMaterial()->GetPath();
+    const Vector3 wrist_motion_pos_before = wrist_before->GetPosition();
+
+    // CollectReferencedScenePaths must discover G1, Hand (nested), Gripper (local nested), and LostSensor (unresolved attachment).
+    std::unordered_set<std::string> referenced_paths;
+    PackedScene::CollectReferencedScenePaths(world, &referenced_paths);
+    EXPECT_TRUE(referenced_paths.contains(ResolveAbsoluteResourcePath(robot_path)));
+    EXPECT_TRUE(referenced_paths.contains(ResolveAbsoluteResourcePath(hand_path)));
+    EXPECT_TRUE(referenced_paths.contains(ResolveAbsoluteResourcePath(gripper_path)));
+    EXPECT_TRUE(referenced_paths.contains(ResolveAbsoluteResourcePath(lost_scene_path)));
+
+    // 7. Export Flattened Snapshot.
+    FlattenedExportReport report;
+    ASSERT_TRUE(PackedScene::ExportFlattenedSnapshot(world, snapshot_path, &report));
+    EXPECT_EQ(report.flattened_instance_count, 3u); // Robot_A + inherited Hand + local Gripper
+    EXPECT_GE(report.excluded_unresolved_overrides, 1u);
+    EXPECT_GE(report.excluded_rejected_overrides, 1u);
+    EXPECT_EQ(report.excluded_unresolved_attachments, 1u);
+    EXPECT_TRUE(report.HasWarnings());
+
+    // Non-destructive guarantees on in-memory scene & live cached sub-resources.
+    EXPECT_TRUE(robot_a->GetSceneInstance().IsValid());
+    EXPECT_EQ(robot_a->GetUnresolvedInstanceAttachments().size(), 1u);
+    EXPECT_EQ(body_mesh->GetMaterial()->GetUniqueId(), mat_uid_before);
+    EXPECT_EQ(body_mesh->GetMaterial()->GetRevision(), mat_rev_before);
+    EXPECT_EQ(body_mesh->GetMaterial()->GetPath(), mat_path_before);
+
+    // Inspect exported JSON directly: zero instance / parent_subpath / overrides / PackedScene ext resources.
+    {
+        std::ifstream in(project_settings.GlobalizePath(snapshot_path));
+        ASSERT_TRUE(in.is_open());
+        const Json snap_json = Json::parse(in);
+        EXPECT_EQ(snap_json["__VERSION__"], 5);
+        for (const auto& ext : snap_json["__EXT_RESOURCES__"]) {
+            EXPECT_NE(ext["__TYPE__"], "PackedScene");
+        }
+        bool found_rgb = false;
+        bool found_jaw = false;
+        bool found_finger = false;
+        for (const auto& node_json : snap_json["__NODES__"]) {
+            EXPECT_FALSE(node_json.contains("instance"));
+            EXPECT_FALSE(node_json.contains("parent_subpath"));
+            EXPECT_FALSE(node_json.contains("overrides"));
+            if (node_json["name"] == "RGBCam") found_rgb = true;
+            if (node_json["name"] == "JawCam") found_jaw = true;
+            if (node_json["name"] == "Finger") found_finger = true;
+        }
+        EXPECT_TRUE(found_rgb);
+        EXPECT_TRUE(found_jaw);
+        EXPECT_TRUE(found_finger);
+    }
+
+    // 8. Mutate source Robot, Hand, and Gripper assets on disk AFTER snapshot export.
+    {
+        auto* hand = Object::New<Node3D>();
+        hand->SetName("Hand");
+        auto* finger = Object::New<MeshInstance3D>();
+        finger->SetName("Finger");
+        auto mat = MakeRef<PBRMaterial3D>();
+        mat->SetAlbedo(Color(0.99f, 0.01f, 0.01f, 1.0f));
+        finger->SetMesh(MakeRef<BoxMesh>());
+        finger->SetMaterial(mat);
+        hand->AddChild(finger);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(hand));
+        ASSERT_TRUE(ResourceSaver::Save(packed, hand_path));
+        Object::Delete(hand);
+    }
+    {
+        auto* gripper = Object::New<Node3D>();
+        gripper->SetName("Gripper");
+        auto* jaw = Object::New<Camera3D>();
+        jaw->SetName("JawCam");
+        jaw->SetFovy(static_cast<RealType>(12.0));
+        gripper->AddChild(jaw);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(gripper));
+        ASSERT_TRUE(ResourceSaver::Save(packed, gripper_path));
+        Object::Delete(gripper);
+    }
+    {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("G1");
+        auto* base = Object::New<Link3D>();
+        base->SetName("Base");
+        auto* knee = Object::New<Joint3D>();
+        knee->SetName("Knee");
+        knee->SetDriveStiffness(static_cast<RealType>(999.0));
+        base->AddChild(knee);
+        robot->AddChild(base);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+
+    // 9. Reload flattened snapshot with CacheMode::Ignore and verify 100% independence & Motion pose fidelity.
+    Ref<PackedScene> loaded_snapshot = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(loaded_snapshot.IsValid());
+    Node* snap_root = loaded_snapshot->Instantiate();
+    ASSERT_NE(snap_root, nullptr);
+
+    auto* snap_robot = Object::PointerCastTo<Robot3D>(snap_root->GetNodeOrNull(NodePath("Robot_A")));
+    auto* snap_knee = Object::PointerCastTo<Joint3D>(snap_root->GetNodeOrNull(NodePath("Robot_A/Base/Knee")));
+    auto* snap_wrist = Object::PointerCastTo<Link3D>(snap_root->GetNodeOrNull(NodePath("Robot_A/Base/Knee/Wrist")));
+    auto* snap_finger = Object::PointerCastTo<MeshInstance3D>(snap_root->GetNodeOrNull(NodePath("Robot_A/Base/Knee/Wrist/Hand/Finger")));
+    auto* snap_rgb = Object::PointerCastTo<Camera3D>(snap_root->GetNodeOrNull(NodePath("Robot_A/Base/Knee/Wrist/RGBCam")));
+    auto* snap_jaw = Object::PointerCastTo<Camera3D>(snap_root->GetNodeOrNull(NodePath("Robot_A/Base/Knee/Wrist/Gripper/JawCam")));
+    ASSERT_NE(snap_robot, nullptr);
+    ASSERT_NE(snap_knee, nullptr);
+    ASSERT_NE(snap_wrist, nullptr);
+    ASSERT_NE(snap_finger, nullptr);
+    ASSERT_NE(snap_rgb, nullptr);
+    ASSERT_NE(snap_jaw, nullptr);
+
+    EXPECT_FALSE(snap_robot->GetSceneInstance().IsValid());
+    EXPECT_EQ(snap_robot->GetMode(), RobotMode::Motion);
+    EXPECT_NEAR(snap_knee->GetDriveStiffness(), static_cast<RealType>(80.0), CMP_EPSILON);
+    EXPECT_NEAR(snap_knee->GetJointPosition(), static_cast<RealType>(0.45), CMP_EPSILON);
+    EXPECT_TRUE(snap_wrist->GetPosition().isApprox(wrist_motion_pos_before, static_cast<RealType>(1e-4)));
+    EXPECT_NEAR(snap_rgb->GetFovy(), static_cast<RealType>(64.0), CMP_EPSILON);
+    EXPECT_NEAR(snap_jaw->GetFovy(), static_cast<RealType>(72.0), CMP_EPSILON);
+    auto snap_finger_mat = dynamic_pointer_cast<PBRMaterial3D>(snap_finger->GetMaterial());
+    ASSERT_TRUE(snap_finger_mat.IsValid());
+    EXPECT_NEAR(snap_finger_mat->GetAlbedo().red(), 0.2f, 1e-4f);
+
+    // Switching flattened snapshot robot back to Assembly restores exact assembly offset (no double-offset).
+    snap_robot->SetMode(RobotMode::Assembly);
+    EXPECT_TRUE(snap_wrist->GetPosition().isApprox(Vector3(0.5, 0.0, 0.0), static_cast<RealType>(1e-4)));
+
+    Object::Delete(snap_root);
+    Object::Delete(world);
 }

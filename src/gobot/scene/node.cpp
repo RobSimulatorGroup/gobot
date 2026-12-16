@@ -1320,6 +1320,150 @@ bool Node::IsLocalChildInsideSceneInstance(const Node* node, const Node* scene_r
            FindEnclosingSceneInstance(node, scene_root) != nullptr;
 }
 
+bool Node::CanFlattenSceneInstance(const Node* node,
+                                   const Node* scene_root,
+                                   std::string* out_reason) {
+    auto set_reason = [out_reason](std::string reason) {
+        if (out_reason != nullptr) {
+            *out_reason = std::move(reason);
+        }
+    };
+    if (node == nullptr || node->IsDeletedInUndo()) {
+        set_reason("Node is null or deleted.");
+        return false;
+    }
+    if (scene_root != nullptr && node != scene_root && !scene_root->IsAncestorOf(node)) {
+        set_reason("Node is outside the active scene root.");
+        return false;
+    }
+    if (!node->scene_instance_.IsValid()) {
+        set_reason("Node is not a scene instance.");
+        return false;
+    }
+    if (node->inherited_instance_depth_ > 0 || IsInheritedSceneInstanceNode(node, scene_root)) {
+        set_reason("Cannot flatten an inherited nested scene instance directly; flatten its owning scene instance first.");
+        return false;
+    }
+    if (out_reason != nullptr) {
+        out_reason->clear();
+    }
+    return true;
+}
+
+FlattenSceneInstancePreview Node::InspectFlattenSceneInstance(const Node* instance_root) {
+    FlattenSceneInstancePreview preview;
+    if (!CanFlattenSceneInstance(instance_root)) {
+        return preview;
+    }
+
+    auto count_local_instances = [&](const Node* local_node, auto&& self_ref) -> void {
+        if (local_node == nullptr) {
+            return;
+        }
+        if (local_node->scene_instance_.IsValid() && local_node->inherited_instance_depth_ == 0) {
+            ++preview.preserved_local_instance_count;
+            // Local nested instance owns its own inherited subtree; keep scanning for deeper local children.
+        }
+        for (std::size_t i = 0; i < local_node->GetChildCount(); ++i) {
+            self_ref(local_node->GetChild(static_cast<int>(i)), self_ref);
+        }
+    };
+
+    auto visit_owned = [&](const Node* current, bool is_root, auto&& self_ref) -> void {
+        if (current == nullptr) {
+            return;
+        }
+        ++preview.flattened_node_count;
+        if (!is_root && current->scene_instance_.IsValid()) {
+            ++preview.flattened_nested_instance_count;
+        }
+        if (current->scene_instance_.IsValid()) {
+            for (const auto& entry : current->GetPropertyOverrides()) {
+                if (entry.status == PropertyOverrideStatus::Unresolved) {
+                    ++preview.discarded_unresolved_overrides;
+                } else if (entry.status == PropertyOverrideStatus::Rejected) {
+                    ++preview.discarded_rejected_overrides;
+                }
+            }
+            preview.discarded_unresolved_attachments += current->GetUnresolvedInstanceAttachments().size();
+        }
+        for (std::size_t i = 0; i < current->GetChildCount(); ++i) {
+            const Node* child = current->GetChild(static_cast<int>(i));
+            if (child == nullptr) {
+                continue;
+            }
+            if (child->inherited_instance_depth_ > 0) {
+                self_ref(child, false, self_ref);
+            } else {
+                ++preview.preserved_local_child_count;
+                count_local_instances(child, count_local_instances);
+            }
+        }
+    };
+
+    visit_owned(instance_root, true, visit_owned);
+    return preview;
+}
+
+bool Node::CaptureFlattenSnapshots(std::vector<FlattenNodeSnapshot>* out_snapshots) const {
+    if (out_snapshots == nullptr || !CanFlattenSceneInstance(this)) {
+        return false;
+    }
+    out_snapshots->clear();
+
+    auto capture = [&](const Node* current, bool is_root, auto&& self_ref) -> void {
+        if (current == nullptr) {
+            return;
+        }
+        FlattenNodeSnapshot snap;
+        snap.node_id = current->GetInstanceId();
+        snap.parent_id = (!is_root && current->GetParent() != nullptr)
+                                 ? current->GetParent()->GetInstanceId()
+                                 : ObjectID{};
+        snap.node_name = current->GetName();
+        snap.inherited_instance_depth = current->inherited_instance_depth_;
+        snap.scene_instance = current->scene_instance_;
+        snap.overrides = current->GetPropertyOverrides();
+        snap.unresolved_attachments = current->GetUnresolvedInstanceAttachments();
+        out_snapshots->push_back(std::move(snap));
+
+        for (std::size_t i = 0; i < current->GetChildCount(); ++i) {
+            const Node* child = current->GetChild(static_cast<int>(i));
+            if (child == nullptr || child->inherited_instance_depth_ == 0) {
+                // Stop at local child roots (ordinary local children and local nested instances).
+                continue;
+            }
+            self_ref(child, false, self_ref);
+        }
+    };
+
+    capture(this, true, capture);
+    return !out_snapshots->empty();
+}
+
+void Node::ClearSceneInstanceForFlatten() {
+    scene_instance_.Reset();
+    scene_instance_overrides_.reset();
+    scene_instance_unresolved_attachments_.reset();
+    inherited_instance_depth_ = 0;
+}
+
+void Node::RestoreFlattenNodeSnapshot(const FlattenNodeSnapshot& snapshot) {
+    scene_instance_ = snapshot.scene_instance;
+    inherited_instance_depth_ = snapshot.inherited_instance_depth;
+    if (!snapshot.overrides.empty()) {
+        scene_instance_overrides_ = std::make_unique<std::vector<PropertyOverride>>(snapshot.overrides);
+    } else {
+        scene_instance_overrides_.reset();
+    }
+    if (!snapshot.unresolved_attachments.empty()) {
+        scene_instance_unresolved_attachments_ =
+                std::make_unique<std::vector<UnresolvedInstanceAttachment>>(snapshot.unresolved_attachments);
+    } else {
+        scene_instance_unresolved_attachments_.reset();
+    }
+}
+
 SceneInstanceOverrideTarget Node::ResolvePropertyOverrideTarget(
         Node* node,
         const Node* scene_root) {
