@@ -11,6 +11,7 @@ from PIL import Image, ImageDraw
 from gobot.rl.checkpoint_policy import CheckpointPolicy
 from gobot.rl.policy import policy_manifest_from_checkpoint
 from gobot.rl.locomotion import make_velocity_env
+from gobot.rl.locomotion.heading_hold import HeadingHoldCfg, HeadingHoldController
 from gobot.rl.locomotion.manifest import apply_manifest_runtime_overrides, validate_policy
 from ..presets import Experiment, task_config
 from .assessment import fixed_commands, evaluation_scene
@@ -28,6 +29,9 @@ def main():
     p.add_argument('--transition', action='store_true')
     p.add_argument('--continuous', action='store_true')
     p.add_argument('--allow-model-change', action='store_true', help='Record an explicit transfer to the current robot model')
+    p.add_argument('--heading-hold', action='store_true', help='Opt-in straight heading-hold outer loop (disabled by default)')
+    p.add_argument('--heading-hold-kp', type=float, default=1.0)
+    p.add_argument('--heading-hold-max-wz', type=float, default=0.6)
     p.add_argument('--seed', type=int, default=101)
     add_budget_arguments(p)
     args = p.parse_args()
@@ -58,6 +62,16 @@ def record(args):
         policy = CheckpointPolicy(payload['actor_state_dict'], manifest).eval().cuda()
         env.set_terrain_assignments([0 if args.continuous else args.level], [0 if args.continuous else args.terrain_type], fixed=True)
         env.reset(seed=args.seed)
+        hh_cfg = HeadingHoldCfg(
+            enabled=bool(getattr(args, 'heading_hold', False)),
+            kp=float(getattr(args, 'heading_hold_kp', 1.0)),
+            max_yaw_rate=float(getattr(args, 'heading_hold_max_wz', 0.6)),
+            lock_on_reset=True,
+        )
+        hh = HeadingHoldController(hh_cfg, num_envs=1)
+        if hh.enabled:
+            init_q = env.locomotion_state()['base_quaternion'].detach().cpu().numpy()
+            hh.reset(initial_quaternion=init_q)
         root = env.context.root
         links, stack = [], [root]
         while stack:
@@ -82,14 +96,21 @@ def record(args):
                 speed = args.speed
                 if args.transition:
                     speed = 0. if elapsed < 2 or elapsed >= 16 else .8 if elapsed < 6 or elapsed >= 12 else 2.
-                env.set_command((speed, 0., 0.))
+                user_cmd = (speed, 0., 0.)
+                if hh.enabled:
+                    cur_q = env.locomotion_state()['base_quaternion'].detach().cpu().numpy()
+                    applied_cmd, _ = hh.apply(user_cmd, quaternion=cur_q)
+                    env.set_command(applied_cmd)
+                else:
+                    applied_cmd = user_cmd
+                    env.set_command(user_cmd)
                 state = env.step(policy(env.get_observations()['actor']))
                 physical = state.info['transition_state']
                 fallen = bool(state.terminated[0])
                 position = physical['base_position'][0].cpu().numpy()
                 velocity = float(physical['base_linear_velocity_body'][0, 0])
                 trajectory.append({'time': elapsed, 'position': position.tolist(), 'speed': velocity,
-                                   'command': speed, 'fallen': fallen,
+                                   'command': speed, 'applied_wz': float(applied_cmd[2]), 'fallen': fallen,
                                    'contact': physical['foot_contact'][0].cpu().tolist()})
                 if fallen or bool(state.truncated[0]):
                     # The environment has reset; never show that reset as recovery.
@@ -103,7 +124,8 @@ def record(args):
                     del frame
                     draw = ImageDraw.Draw(image)
                     draw.rectangle((0, 0, 960, 52), fill=(18, 24, 30))
-                    draw.text((16, 10), f'Gobot {cfg.robot_name} candidate | t={elapsed:.2f}s | command={speed:.2f} m/s | measured={velocity:.2f} m/s', fill='white')
+                    mode_label = f'HF(kp={hh_cfg.kp:g})' if hh.enabled else 'OL'
+                    draw.text((16, 10), f'Gobot {cfg.robot_name} [{mode_label}] | t={elapsed:.2f}s | cmd={speed:.2f} m/s | meas={velocity:.2f} m/s', fill='white')
                     if frames == 0: image.save(args.output.with_suffix('.png'))
                     writer.stdin.write(np.asarray(image).tobytes())
                     frames += 1
@@ -115,7 +137,8 @@ def record(args):
         if writer.wait() != 0: raise RuntimeError('video encoder failed')
         writer = None
         args.output.with_suffix('.json').write_text(json.dumps({'checkpoint': str(args.checkpoint), 'frames': frames,
-            'scenario': cfg.scene_path, 'model_change_allowed': args.allow_model_change, 'candidate_only': True, 'trajectory': trajectory}, indent=2) + '\n')
+            'scenario': cfg.scene_path, 'model_change_allowed': args.allow_model_change, 'candidate_only': True,
+            'heading_hold': hh_cfg.to_dict(), 'trajectory': trajectory}, indent=2) + '\n')
         print(f'Recorded {frames} frames to {args.output}; fallen={trajectory[-1]["fallen"] if trajectory else None}')
     finally:
         if writer is not None:

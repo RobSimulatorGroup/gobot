@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import gobot
+from gobot.rl.locomotion.heading_hold import HeadingHoldCfg
 from gobot.rl.locomotion.presets import Experiment, task_config
 from gobot.rl.locomotion.playback import VelocityPolicyPlayback
 
@@ -23,13 +24,19 @@ class Script(gobot.NodeScript):
             )
         cfg = task_config(Experiment(robot="g1", recipe="baseline", stage="rough"), play=True)
         cfg.project_path = project
-        self.playback = VelocityPolicyPlayback(self.context, self.get_root(), cfg, policy)
+        hh_env = os.environ.get('GOBOT_HEADING_HOLD', '').strip().lower()
+        heading_hold = HeadingHoldCfg(enabled=hh_env in {'1', 'true', 'yes', 'on'})
+        self.playback = VelocityPolicyPlayback(
+            self.context, self.get_root(), cfg, policy, heading_hold=heading_hold
+        )
     def _physics_process(self, delta):
         inputs = self.context.input
         if inputs.is_key_pressed('R'):
             self.playback.session.reset()
         if inputs.is_key_pressed('T'):
             self.running = not self.running
+        if inputs.is_key_pressed('H'):
+            self.playback.set_heading_hold(not self.playback.heading_hold_enabled)
         if inputs.has_control_focus:
             self.playback.command = ((2. if self.running else 1.) * float(inputs.is_key_held('W')) - .3 * float(inputs.is_key_held('S')),
                 .3 * (float(inputs.is_key_held('Q')) - float(inputs.is_key_held('E'))),
