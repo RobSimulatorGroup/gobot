@@ -7393,7 +7393,7 @@ TEST_F(TestResourceFormatScene,
                 {"__SUB_RESOURCES__", Json::array()},
                 {"__NODES__", Json::array({
                         {{"type", "Node3D"}, {"name", "Hand"}, {"parent", -1}},
-                        {{"type", "Node3D"}, {"name", "BackRef"}, {"parent", 0}, {"instance", "ExtResource(\"1\")"}}
+                        {{"type", "Node3D"}, {"name", "BackRef"}, {"parent", 0}, {"instance", "ExtResource(1)"}}
                 })}
         };
         std::ofstream out(project_settings.GlobalizePath(hand_b_path), std::ios::trunc);
@@ -7437,8 +7437,233 @@ TEST_F(TestResourceFormatScene,
         out.close();
 
         std::unordered_set<std::string> loop_refs;
-        PackedScene::CollectReferencedScenePaths(loop_scene, &loop_refs);
+        std::string loop_error;
+        EXPECT_FALSE(PackedScene::CollectReferencedScenePaths(loop_scene, &loop_refs, &loop_error));
+        EXPECT_FALSE(loop_error.empty());
         EXPECT_TRUE(loop_refs.contains(ResolveAbsoluteResourcePath(loop_scene)));
         EXPECT_TRUE(loop_refs.contains(ResolveAbsoluteResourcePath(sibling_scene)));
+
+        std::string loop_cycle_chain;
+        EXPECT_TRUE(PackedScene::WouldDependencyPathCreateSceneCycle(
+                sibling_scene, loop_scene, &loop_cycle_chain));
+        EXPECT_NE(loop_cycle_chain.find("unbounded symlink recursion"), std::string::npos);
+    }
+}
+
+TEST_F(TestResourceFormatScene,
+       p22_7_nested_directory_symlink_aliases_with_dotdot_and_fail_closed_unbounded_scans) {
+    using namespace gobot;
+
+    const std::filesystem::path root_dir(project_settings.GetProjectPath());
+    const std::filesystem::path base_dir = root_dir / "p22_7_nested_symlink";
+    std::error_code ec;
+    std::filesystem::remove_all(base_dir, ec);
+    std::filesystem::create_directories(base_dir / "shared", ec);
+    std::filesystem::create_directories(base_dir / "X" / "Y", ec);
+    std::filesystem::create_directories(base_dir / "Next", ec);
+    std::filesystem::create_directories(base_dir / "grow_shared", ec);
+    std::filesystem::create_directories(base_dir / "G" / "D" / "D" / "E", ec);
+    std::filesystem::create_directories(base_dir / "dotdot_loop" / "P" / "Q", ec);
+    std::filesystem::create_directories(base_dir / "deep_chain", ec);
+    std::filesystem::create_directories(base_dir / "eloop_dir", ec);
+    ASSERT_FALSE(ec);
+    struct ScopedDirCleanup {
+        std::filesystem::path dir;
+        ~ScopedDirCleanup() {
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } dir_cleanup{base_dir};
+
+    auto write_scene_json = [&](const std::string& res_path,
+                                const std::string& root_name,
+                                const std::string& child_name,
+                                const std::vector<std::string>& ext_scene_paths) {
+        Json ext_resources = Json::array();
+        Json nodes = Json::array({
+                {{"type", "Node3D"}, {"name", root_name}, {"parent", -1}}
+        });
+        if (!child_name.empty()) {
+            nodes.push_back({{"type", "Node3D"}, {"name", child_name}, {"parent", 0}});
+        }
+        for (std::size_t i = 0; i < ext_scene_paths.size(); ++i) {
+            const std::string id = std::to_string(i + 1);
+            ext_resources.push_back({
+                    {"__ID__", id},
+                    {"__TYPE__", "PackedScene"},
+                    {"__PATH__", ext_scene_paths[i]}
+            });
+            nodes.push_back({
+                    {"type", "Node3D"},
+                    {"name", i == 0 ? "Hand" : ("Hand" + std::to_string(i + 1))},
+                    {"parent", 0},
+                    {"instance", "ExtResource(" + id + ")"}
+            });
+        }
+        Json doc = {
+                {"__VERSION__", 5},
+                {"__META_TYPE__", "SCENE"},
+                {"__TYPE__", "PackedScene"},
+                {"__EXT_RESOURCES__", ext_resources},
+                {"__SUB_RESOURCES__", Json::array()},
+                {"__NODES__", nodes}
+        };
+        const std::string global_path = project_settings.GlobalizePath(res_path);
+        std::filesystem::create_directories(std::filesystem::path(global_path).parent_path(), ec);
+        std::ofstream out(global_path, std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << doc.dump(2);
+    };
+
+    // 1. Finite nested directory symlink alias with `..`:
+    //    World -> X/Y/link/Robot.jscn -> X/Next/Robot.jscn -> Next/Robot.jscn
+    //    where X/Y/link -> ../../shared and X/Next -> ../shared both map to shared/Robot.jscn.
+    std::filesystem::create_directory_symlink("../../shared", base_dir / "X" / "Y" / "link", ec);
+    if (ec) {
+        GTEST_SKIP() << "Filesystem does not support directory symlinks: " << ec.message();
+    }
+    std::filesystem::create_directory_symlink("../shared", base_dir / "X" / "Next", ec);
+    ASSERT_FALSE(ec);
+
+    const std::string world_path = "res://p22_7_nested_symlink/World.jscn";
+    const std::string shared_robot_path = "res://p22_7_nested_symlink/shared/Robot.jscn";
+    const std::string next_robot_path = "res://p22_7_nested_symlink/Next/Robot.jscn";
+    write_scene_json(next_robot_path, "Hand", "Tip", {});
+    write_scene_json(shared_robot_path, "Robot", "", {"../../Next/Robot.jscn"});
+    write_scene_json(world_path, "World", "", {"X/Y/link/Robot.jscn"});
+
+    {
+        Ref<PackedScene> fresh = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(fresh.IsValid());
+        Node* root = fresh->Instantiate();
+        ASSERT_NE(root, nullptr);
+        EXPECT_NE(root->GetNodeOrNull(NodePath("Hand/Hand/Hand/Tip")), nullptr);
+        Object::Delete(root);
+
+        std::unordered_set<std::string> refs;
+        std::string scan_err;
+        EXPECT_TRUE(PackedScene::CollectReferencedScenePaths(world_path, &refs, &scan_err)) << scan_err;
+        EXPECT_TRUE(scan_err.empty());
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(world_path)));
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(shared_robot_path)));
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(next_robot_path)));
+
+        std::string cycle_chain;
+        EXPECT_TRUE(PackedScene::WouldDependencyPathCreateSceneCycle(
+                next_robot_path, world_path, &cycle_chain));
+        EXPECT_NE(cycle_chain.find("X/Y/link/Robot.jscn"), std::string::npos);
+        EXPECT_NE(cycle_chain.find("X/Next/Robot.jscn"), std::string::npos);
+        EXPECT_NE(cycle_chain.find("Next/Robot.jscn"), std::string::npos);
+
+        // Saving Next/Robot.jscn referencing World.jscn MUST be rejected as a cycle.
+        Ref<PackedScene> world_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(world_asset.IsValid());
+        world_asset->SetPathWithoutCache(world_path);
+        auto* cyclic_next = Object::New<Node3D>();
+        cyclic_next->SetName("Hand");
+        auto* world_inst = Object::New<Node3D>();
+        world_inst->SetName("BackWorld");
+        world_inst->SetSceneInstance(world_asset);
+        cyclic_next->AddChild(world_inst);
+        auto packed_next = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_next->Pack(cyclic_next));
+        EXPECT_FALSE(ResourceSaver::Save(packed_next, next_robot_path));
+        Object::Delete(cyclic_next);
+    }
+
+    // 2. Growing finite nested directory symlink alias:
+    //    GrowWorld -> G/link1/Robot.jscn (depth 3) -> G/D/E/Robot.jscn (depth 4, same physical file)
+    //    -> G/D/D/E/Robot.jscn (depth 5, leaf). Must NOT trigger pumping false positive.
+    {
+        std::filesystem::create_directory_symlink("../grow_shared", base_dir / "G" / "link1", ec);
+        ASSERT_FALSE(ec);
+        std::filesystem::create_directory_symlink("../../grow_shared", base_dir / "G" / "D" / "E", ec);
+        ASSERT_FALSE(ec);
+
+        const std::string grow_world = "res://p22_7_nested_symlink/GrowWorld.jscn";
+        const std::string grow_shared = "res://p22_7_nested_symlink/grow_shared/Robot.jscn";
+        const std::string grow_leaf = "res://p22_7_nested_symlink/G/D/D/E/Robot.jscn";
+        write_scene_json(grow_leaf, "Leaf", "Tip", {});
+        write_scene_json(grow_shared, "Robot", "", {"../D/E/Robot.jscn"});
+        write_scene_json(grow_world, "World", "", {"G/link1/Robot.jscn"});
+
+        std::unordered_set<std::string> refs;
+        std::string scan_err;
+        EXPECT_TRUE(PackedScene::CollectReferencedScenePaths(grow_world, &refs, &scan_err)) << scan_err;
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(grow_leaf)));
+        EXPECT_TRUE(PackedScene::WouldDependencyPathCreateSceneCycle(grow_leaf, grow_world, nullptr));
+    }
+
+    // 3. Infinite directory symlink loop using `..`:
+    //    P/Q/link -> ../../P, P/Q/Loop.jscn references "../Q/link/Q/Loop.jscn" and "Sibling.jscn".
+    //    Must terminate immediately, return false (incomplete scan), collect Sibling.jscn, and fail closed.
+    {
+        std::filesystem::create_directory_symlink(
+                "../../P", base_dir / "dotdot_loop" / "P" / "Q" / "link", ec);
+        ASSERT_FALSE(ec);
+
+        const std::string loop_scene = "res://p22_7_nested_symlink/dotdot_loop/P/Q/Loop.jscn";
+        const std::string sibling_scene = "res://p22_7_nested_symlink/dotdot_loop/P/Q/Sibling.jscn";
+        write_scene_json(sibling_scene, "Sibling", "", {});
+        write_scene_json(loop_scene, "Loop", "", {"../Q/link/Q/Loop.jscn", "Sibling.jscn"});
+
+        std::unordered_set<std::string> refs;
+        std::string scan_err;
+        EXPECT_FALSE(PackedScene::CollectReferencedScenePaths(loop_scene, &refs, &scan_err));
+        EXPECT_FALSE(scan_err.empty());
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(loop_scene)));
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(sibling_scene)));
+
+        std::string cycle_chain;
+        EXPECT_TRUE(PackedScene::WouldDependencyPathCreateSceneCycle(
+                sibling_scene, loop_scene, &cycle_chain));
+        EXPECT_NE(cycle_chain.find("unbounded symlink recursion"), std::string::npos);
+    }
+
+    // 4. Depth-limit fail-closed (>128 finite chain) and ELOOP file symlink loop fail-closed.
+    {
+        constexpr int kDeepCount = 132;
+        for (int i = 0; i < kDeepCount; ++i) {
+            const std::string path =
+                    "res://p22_7_nested_symlink/deep_chain/s_" + std::to_string(i) + ".jscn";
+            std::vector<std::string> deps;
+            if (i + 1 < kDeepCount) {
+                deps.push_back("s_" + std::to_string(i + 1) + ".jscn");
+            }
+            write_scene_json(path, "S" + std::to_string(i), "", deps);
+        }
+        const std::string head_path = "res://p22_7_nested_symlink/deep_chain/s_0.jscn";
+        const std::string unrelated_path = "res://p22_7_nested_symlink/deep_chain/Unrelated.jscn";
+        write_scene_json(unrelated_path, "Unrelated", "", {});
+
+        std::unordered_set<std::string> refs;
+        std::string scan_err;
+        EXPECT_FALSE(PackedScene::CollectReferencedScenePaths(head_path, &refs, &scan_err));
+        EXPECT_NE(scan_err.find("depth limit"), std::string::npos);
+
+        std::string cycle_chain;
+        EXPECT_TRUE(PackedScene::WouldDependencyPathCreateSceneCycle(
+                unrelated_path, head_path, &cycle_chain));
+        EXPECT_NE(cycle_chain.find("depth limit"), std::string::npos);
+    }
+    {
+        std::filesystem::create_symlink("bad_b.jscn", base_dir / "eloop_dir" / "bad_a.jscn", ec);
+        ASSERT_FALSE(ec);
+        std::filesystem::create_symlink("bad_a.jscn", base_dir / "eloop_dir" / "bad_b.jscn", ec);
+        ASSERT_FALSE(ec);
+
+        const std::string eloop_world = "res://p22_7_nested_symlink/eloop_dir/EloopWorld.jscn";
+        const std::string other_path = "res://p22_7_nested_symlink/eloop_dir/Other.jscn";
+        write_scene_json(eloop_world, "EloopWorld", "", {"bad_a.jscn"});
+        write_scene_json(other_path, "Other", "", {});
+
+        std::unordered_set<std::string> refs;
+        std::string scan_err;
+        EXPECT_FALSE(PackedScene::CollectReferencedScenePaths(eloop_world, &refs, &scan_err));
+        EXPECT_FALSE(scan_err.empty());
+        EXPECT_TRUE(PackedScene::WouldDependencyPathCreateSceneCycle(
+                other_path, eloop_world, nullptr));
     }
 }

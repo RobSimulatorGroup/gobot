@@ -124,15 +124,18 @@ public:
     static bool ExportFlattenedSnapshot(Node* root,
                                         const std::string& path,
                                         FlattenedExportReport* out_report = nullptr);
-    static void CollectReferencedScenePaths(
+    static bool CollectReferencedScenePaths(
             const Node* root,
-            std::unordered_set<std::string>* out_resolved_paths);
-    static void CollectReferencedScenePaths(
+            std::unordered_set<std::string>* out_resolved_paths,
+            std::string* out_error = nullptr);
+    static bool CollectReferencedScenePaths(
             const Ref<PackedScene>& scene,
-            std::unordered_set<std::string>* out_resolved_paths);
-    static void CollectReferencedScenePaths(
+            std::unordered_set<std::string>* out_resolved_paths,
+            std::string* out_error = nullptr);
+    static bool CollectReferencedScenePaths(
             const std::string& scene_path,
-            std::unordered_set<std::string>* out_resolved_paths);
+            std::unordered_set<std::string>* out_resolved_paths,
+            std::string* out_error = nullptr);
 
     Node* Instantiate() const;
     Node* InstantiateDeferred(std::vector<Node*>* out_pending_instantiated) const;

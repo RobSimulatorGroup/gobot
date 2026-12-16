@@ -3541,3 +3541,142 @@ TEST(TestEditorInteractions,
     tree->Finalize();
     Object::Delete(tree);
 }
+
+TEST(TestEditorInteractions,
+     p22_7_editor_export_guard_protects_nested_dotdot_symlink_aliases_and_fails_closed_on_incomplete_scan) {
+    using namespace gobot;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "gobot_p22_7_nested_alias_editor_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir / "shared", ec);
+    std::filesystem::create_directories(tmp_dir / "X" / "Y", ec);
+    std::filesystem::create_directories(tmp_dir / "Next", ec);
+    std::filesystem::create_directories(tmp_dir / "loop_dir", ec);
+    ASSERT_FALSE(ec);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(tmp_dir.string()));
+    RenderServer render_server;
+    SimulationServer simulation;
+    ResourceSaver saver;
+    ResourceLoader loader;
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    ResourceSaver::AddResourceFormatSaver(scene_saver);
+    ResourceLoader::AddResourceFormatLoader(scene_loader);
+    struct SceneCleanup {
+        Ref<ResourceFormatSaverScene> saver;
+        Ref<ResourceFormatLoaderScene> loader;
+        std::filesystem::path dir;
+        ~SceneCleanup() {
+            ResourceSaver::RemoveResourceFormatSaver(saver);
+            ResourceLoader::RemoveResourceFormatLoader(loader);
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{scene_saver, scene_loader, tmp_dir};
+
+    std::filesystem::create_directory_symlink("../../shared", tmp_dir / "X" / "Y" / "link", ec);
+    if (ec) {
+        GTEST_SKIP() << "Filesystem does not support directory symlinks: " << ec.message();
+    }
+    std::filesystem::create_directory_symlink("../shared", tmp_dir / "X" / "Next", ec);
+    ASSERT_FALSE(ec);
+
+    auto write_scene_json = [&](const std::string& res_path,
+                                const std::string& root_name,
+                                const std::string& child_name,
+                                const std::vector<std::string>& ext_paths) {
+        Json ext_resources = Json::array();
+        Json nodes = Json::array({
+                {{"type", "Node3D"}, {"name", root_name}, {"parent", -1}}
+        });
+        if (!child_name.empty()) {
+            nodes.push_back({{"type", "Node3D"}, {"name", child_name}, {"parent", 0}});
+        }
+        for (std::size_t i = 0; i < ext_paths.size(); ++i) {
+            const std::string id = std::to_string(i + 1);
+            ext_resources.push_back({
+                    {"__ID__", id},
+                    {"__TYPE__", "PackedScene"},
+                    {"__PATH__", ext_paths[i]}
+            });
+            nodes.push_back({
+                    {"type", "Node3D"},
+                    {"name", i == 0 ? "Hand" : ("Hand" + std::to_string(i + 1))},
+                    {"parent", 0},
+                    {"instance", "ExtResource(" + id + ")"}
+            });
+        }
+        Json doc = {
+                {"__VERSION__", 5},
+                {"__META_TYPE__", "SCENE"},
+                {"__TYPE__", "PackedScene"},
+                {"__EXT_RESOURCES__", ext_resources},
+                {"__SUB_RESOURCES__", Json::array()},
+                {"__NODES__", nodes}
+        };
+        std::ofstream out(settings.GlobalizePath(res_path), std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << doc.dump(2);
+    };
+
+    auto read_bytes = [&](const std::string& res_path) -> std::string {
+        std::ifstream in(settings.GlobalizePath(res_path), std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+
+    const std::string world_path = "res://World.jscn";
+    const std::string shared_robot_path = "res://shared/Robot.jscn";
+    const std::string next_robot_path = "res://Next/Robot.jscn";
+    const std::string snapshot_ok_path = "res://p22_7_snapshot_ok.jscn";
+    const std::string snapshot_blocked_path = "res://p22_7_snapshot_blocked.jscn";
+
+    write_scene_json(next_robot_path, "Hand", "Tip", {});
+    write_scene_json(shared_robot_path, "Robot", "", {"../../Next/Robot.jscn"});
+    write_scene_json(world_path, "World", "", {});
+
+    const std::string next_bytes_before = read_bytes(next_robot_path);
+    const std::string shared_bytes_before = read_bytes(shared_robot_path);
+
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    ASSERT_TRUE(editor->OpenSceneFromPath(world_path));
+
+    // 1. Externally update open World.jscn to reference X/Y/link/Robot.jscn -> X/Next/Robot.jscn -> Next/Robot.jscn.
+    write_scene_json(world_path, "World", "", {"X/Y/link/Robot.jscn"});
+    {
+        Ref<PackedScene> fresh = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(fresh.IsValid());
+        Node* fresh_root = fresh->Instantiate();
+        ASSERT_NE(fresh_root, nullptr);
+        EXPECT_NE(fresh_root->GetNodeOrNull(NodePath("Hand/Hand/Hand/Tip")), nullptr);
+        Object::Delete(fresh_root);
+    }
+
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(next_robot_path));
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(shared_robot_path));
+    EXPECT_EQ(read_bytes(next_robot_path), next_bytes_before);
+    EXPECT_EQ(read_bytes(shared_robot_path), shared_bytes_before);
+    EXPECT_TRUE(editor->ExportFlattenedSnapshot(snapshot_ok_path));
+
+    // 2. Externally update open World.jscn to reference a directory symlink loop (loop_dir/sub -> .).
+    //    Because dependency scanning cannot complete, Editor MUST fail closed and refuse exporting
+    //    even to an unrelated snapshot path.
+    std::filesystem::create_directory_symlink(".", tmp_dir / "loop_dir" / "sub", ec);
+    ASSERT_FALSE(ec);
+    const std::string loop_scene = "res://loop_dir/Loop.jscn";
+    write_scene_json(loop_scene, "Loop", "", {"sub/Loop.jscn"});
+    write_scene_json(world_path, "World", "", {"loop_dir/Loop.jscn"});
+
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(snapshot_blocked_path));
+    EXPECT_FALSE(std::filesystem::exists(settings.GlobalizePath(snapshot_blocked_path)));
+
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+}

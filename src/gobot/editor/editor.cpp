@@ -593,21 +593,49 @@ bool Editor::ExportFlattenedSnapshot(const std::string& path, FlattenedExportRep
     }
 
     std::unordered_set<std::string> referenced_scene_paths;
+    bool dependency_scan_complete = true;
+    std::string dependency_scan_error;
+    auto record_scan_result = [&](bool ok, const std::string& error) {
+        if (!ok) {
+            dependency_scan_complete = false;
+            if (dependency_scan_error.empty() && !error.empty()) {
+                dependency_scan_error = error;
+            }
+        }
+    };
     // 1. Latest recursive on-disk dependencies of the currently open authored scene file itself.
     if (!current_scene_path_.empty()) {
-        PackedScene::CollectReferencedScenePaths(current_scene_path_, &referenced_scene_paths);
+        std::string err;
+        record_scan_result(
+                PackedScene::CollectReferencedScenePaths(
+                        current_scene_path_, &referenced_scene_paths, &err),
+                err);
     }
     if (!open_source.empty() && open_source != current_source) {
-        PackedScene::CollectReferencedScenePaths(open_source, &referenced_scene_paths);
+        std::string err;
+        record_scan_result(
+                PackedScene::CollectReferencedScenePaths(
+                        open_source, &referenced_scene_paths, &err),
+                err);
     }
     // 2. Active scene tree instances, unresolved attachments, and their on-disk dependencies.
-    PackedScene::CollectReferencedScenePaths(edited_scene_->GetRoot(), &referenced_scene_paths);
+    {
+        std::string err;
+        record_scan_result(
+                PackedScene::CollectReferencedScenePaths(
+                        edited_scene_->GetRoot(), &referenced_scene_paths, &err),
+                err);
+    }
     // 3. Undo/Redo-retained scene instances and their on-disk dependencies.
     if (engine_context_ != nullptr) {
         std::vector<Ref<PackedScene>> retained_scenes;
         engine_context_->CollectCommandReferencedPackedScenes(&retained_scenes);
         for (const Ref<PackedScene>& retained_scene : retained_scenes) {
-            PackedScene::CollectReferencedScenePaths(retained_scene, &referenced_scene_paths);
+            std::string err;
+            record_scan_result(
+                    PackedScene::CollectReferencedScenePaths(
+                            retained_scene, &referenced_scene_paths, &err),
+                    err);
         }
     }
     if (referenced_scene_paths.contains(resolved_target)) {
@@ -615,6 +643,18 @@ bool Editor::ExportFlattenedSnapshot(const std::string& path, FlattenedExportRep
                 "Refusing to overwrite referenced source scene asset '{}' with a flattened snapshot. "
                 "Choose a separate output .jscn file.",
                 path);
+        LOG_ERROR("{}", msg);
+        RequestExportNotice("Export Flattened Snapshot Blocked", msg);
+        return false;
+    }
+    if (!dependency_scan_complete) {
+        const std::string msg = fmt::format(
+                "Refusing to export flattened snapshot '{}': unable to completely verify referenced "
+                "source scene dependencies ({}).",
+                path,
+                dependency_scan_error.empty()
+                        ? "incomplete scene dependency scan"
+                        : dependency_scan_error);
         LOG_ERROR("{}", msg);
         RequestExportNotice("Export Flattened Snapshot Blocked", msg);
         return false;
