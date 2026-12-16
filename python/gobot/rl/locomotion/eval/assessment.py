@@ -124,6 +124,16 @@ def resolve_evaluation_scene_path(
                     f'same-stage evaluation scene from manifest is missing: {manifest_scene} ({candidate})'
                 )
             return manifest_scene
+        if manifest is not None:
+            raise ValueError(
+                f'same-stage evaluation on {terrain!r} with an empty manifest scene_path requires '
+                f'an explicit scene_path to avoid silent terrain fallback'
+            )
+        if terrain == 'rough':
+            raise ValueError(
+                'same-stage rough evaluation without a manifest scene_path requires an explicit '
+                'scene_path (e.g. "res://g1_scene.jscn") to avoid silent terrain fallback'
+            )
         selected = str(task_config(replace(exp, stage=terrain), play=True).scene_path)
         candidate = root / selected.removeprefix('res://')
         if not candidate.is_file():
