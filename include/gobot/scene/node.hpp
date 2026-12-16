@@ -396,6 +396,10 @@ public:
             const Variant& value,
             Variant* out_effective_value = nullptr);
 
+    [[nodiscard]] static bool ArePropertyValuesEquivalent(
+            const Variant& lhs,
+            const Variant& rhs);
+
     virtual void CollectDependentProperties(
             const std::string& property_name,
             std::vector<std::string>* out_dependents) const;

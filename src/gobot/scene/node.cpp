@@ -2179,6 +2179,10 @@ bool Node::ApplyValidatedPropertyValue(
     return true;
 }
 
+bool Node::ArePropertyValuesEquivalent(const Variant& lhs, const Variant& rhs) {
+    return VariantValuesEquivalent(lhs, rhs);
+}
+
 bool Node::ApplyValidatedOverrideValue(
         Node* target_node,
         const std::string& property,
