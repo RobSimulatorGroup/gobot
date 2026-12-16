@@ -141,6 +141,8 @@ struct ResourceFormatLoaderSceneInstance::Transaction {
     std::vector<Update> updates;
     std::unordered_map<std::string, Ref<Resource>> files;
     std::unordered_set<std::string> reading;
+    std::unordered_map<const PackedScene*, Ref<PackedScene>> staged_scenes;
+    std::unordered_map<const PackedScene*, Ref<PackedScene>> preview_scenes;
     ResourceImportFiles imports;
 
     Ref<Resource> Stage(const Ref<Resource>& staged, const std::string& path, CacheMode mode,
@@ -152,8 +154,92 @@ struct ResourceFormatLoaderSceneInstance::Transaction {
                 target = cached;
             }
         }
+        if (target != staged) {
+            if (auto target_scene = dynamic_pointer_cast<PackedScene>(target); target_scene.IsValid()) {
+                if (auto staged_scene = dynamic_pointer_cast<PackedScene>(staged); staged_scene.IsValid()) {
+                    staged_scenes[target_scene.Get()] = staged_scene;
+                    preview_scenes.clear();
+                }
+            }
+        }
         updates.push_back({path, id, staged, target, mode});
         return target;
+    }
+
+    // Returns a read-only view of `scene` that reflects all PackedScene states staged
+    // in this transaction (including transitively nested instances) without mutating any
+    // cached target before Commit().
+    Ref<PackedScene> ResolveInspectionScene(
+            const Ref<PackedScene>& scene,
+            std::unordered_set<const PackedScene*>* visiting = nullptr) {
+        if (!scene.IsValid() || staged_scenes.empty()) {
+            return scene;
+        }
+        if (const auto cached_it = preview_scenes.find(scene.Get()); cached_it != preview_scenes.end()) {
+            return cached_it->second;
+        }
+
+        std::unordered_set<const PackedScene*> local_visiting;
+        if (visiting == nullptr) {
+            visiting = &local_visiting;
+        }
+        if (!visiting->insert(scene.Get()).second) {
+            return scene;
+        }
+        struct VisitingGuard {
+            std::unordered_set<const PackedScene*>* set = nullptr;
+            const PackedScene* key = nullptr;
+            ~VisitingGuard() {
+                if (set != nullptr) {
+                    set->erase(key);
+                }
+            }
+        } guard{visiting, scene.Get()};
+
+        Ref<PackedScene> source = scene;
+        if (const auto staged_it = staged_scenes.find(scene.Get()); staged_it != staged_scenes.end()) {
+            source = staged_it->second;
+        }
+
+        const Ref<SceneState> source_state = source.IsValid() ? source->GetState() : Ref<SceneState>();
+        if (!source_state.IsValid()) {
+            preview_scenes.emplace(scene.Get(), source);
+            return source;
+        }
+
+        bool any_child_remapped = false;
+        std::vector<Ref<PackedScene>> resolved_children(source_state->GetNodeCount());
+        for (std::size_t i = 0; i < source_state->GetNodeCount(); ++i) {
+            const SceneState::NodeData* child_data = source_state->GetNodeData(i);
+            if (child_data != nullptr && child_data->instance.IsValid()) {
+                Ref<PackedScene> resolved_child = ResolveInspectionScene(child_data->instance, visiting);
+                if (resolved_child.Get() != child_data->instance.Get()) {
+                    any_child_remapped = true;
+                }
+                resolved_children[i] = std::move(resolved_child);
+            }
+        }
+
+        Ref<PackedScene> result = source;
+        if (any_child_remapped) {
+            Ref<PackedScene> preview = MakeRef<PackedScene>();
+            Ref<SceneState> preview_state = preview->GetState();
+            for (std::size_t i = 0; i < source_state->GetNodeCount(); ++i) {
+                const SceneState::NodeData* child_data = source_state->GetNodeData(i);
+                if (child_data == nullptr) {
+                    continue;
+                }
+                SceneState::NodeData copy = *child_data;
+                if (resolved_children[i].IsValid()) {
+                    copy.instance = resolved_children[i];
+                }
+                preview_state->AddNode(copy);
+            }
+            result = std::move(preview);
+        }
+
+        preview_scenes.emplace(scene.Get(), result);
+        return result;
     }
 
     bool Commit(const Ref<Resource>& main_resource) {
@@ -402,7 +488,7 @@ bool ResourceFormatLoaderSceneInstance::ReadDocument(Transaction& transaction) {
         }
 
         Ref<PackedScene> staged_scene = MakeRef<PackedScene>();
-        if (!LoadSceneNodes(json["__NODES__"], staged_scene)) {
+        if (!LoadSceneNodes(json["__NODES__"], staged_scene, transaction)) {
             return false;
         }
 
@@ -414,7 +500,8 @@ bool ResourceFormatLoaderSceneInstance::ReadDocument(Transaction& transaction) {
 }
 
 bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json,
-                                                       const Ref<PackedScene>& target_scene) {
+                                                       const Ref<PackedScene>& target_scene,
+                                                       Transaction& transaction) {
     if (!nodes_json.is_array()) {
         LOG_ERROR("__NODES__ must be an array");
         return false;
@@ -533,6 +620,7 @@ bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json,
         }
 
         SceneState::NodeData node_data;
+        Ref<PackedScene> inspection_instance;
         if (node_json.contains("type") && node_json["type"].is_string()) {
             node_data.type = node_json["type"].get<std::string>();
         } else if (node_json.contains("__TYPE__") && node_json["__TYPE__"].is_string()) {
@@ -589,9 +677,13 @@ bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json,
             bool success{false};
             Ref<Resource> instance_resource = instance_variant.convert<Ref<Resource>>(&success);
             node_data.instance = success ? dynamic_pointer_cast<PackedScene>(instance_resource) : Ref<PackedScene>();
+            if (node_data.instance.IsValid()) {
+                inspection_instance = transaction.ResolveInspectionScene(node_data.instance);
+            }
             if (!node_data.instance.IsValid() ||
-                !node_data.instance->GetState().IsValid() ||
-                node_data.instance->GetState()->GetNodeCount() == 0) {
+                !inspection_instance.IsValid() ||
+                !inspection_instance->GetState().IsValid() ||
+                inspection_instance->GetState()->GetNodeCount() == 0) {
                 LOG_ERROR("Scene instance for node '{}' is not a valid instantiable PackedScene.", node_data.name);
                 return false;
             }
@@ -761,7 +853,7 @@ bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json,
 
                     std::string target_type_name;
                     const bool target_exists =
-                            node_data.instance->TryGetNodeType(normalized_target, &target_type_name);
+                            inspection_instance->TryGetNodeType(normalized_target, &target_type_name);
                     Node* target_prototype =
                             target_exists ? prototype_pool.GetOrCreate(target_type_name) : nullptr;
                     const Type target_type =
@@ -917,7 +1009,7 @@ bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json,
                                     continue;
                                 }
                                 Variant inherited_val;
-                                if (node_data.instance->TryGetInheritedProperty(
+                                if (inspection_instance->TryGetInheritedProperty(
                                         normalized_target, prop_name, &inherited_val) &&
                                     inherited_val.is_valid()) {
                                     const Type prop_type = prop.get_type();

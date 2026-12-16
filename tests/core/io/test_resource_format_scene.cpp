@@ -8866,3 +8866,192 @@ TEST_F(TestResourceFormatScene,
     EXPECT_TRUE(ResourceSaver::Save(packed_world, snapshot_path));
     expect_scene_loads_and_instantiates(snapshot_path, "Robot/Hand/Tip");
 }
+
+TEST_F(TestResourceFormatScene, p22_12_replace_validates_staged_instance_state_and_preserves_rollback_and_identity) {
+    using namespace gobot;
+    using CacheMode = ResourceFormatLoader::CacheMode;
+
+    const std::string hand_path = "res://p22_12_replace_hand.jscn";
+    const std::string robot_path = "res://p22_12_replace_robot.jscn";
+    const std::string world_path = "res://p22_12_replace_world.jscn";
+
+    auto save_hand = [&](bool include_sensor) {
+        auto* hand = Object::New<Node3D>();
+        hand->SetName("Hand");
+        auto* tip = Object::New<Node3D>();
+        tip->SetName("Tip");
+        hand->AddChild(tip);
+        if (include_sensor) {
+            auto* sensor = Object::New<Node3D>();
+            sensor->SetName("Sensor");
+            hand->AddChild(sensor);
+        }
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(hand));
+        Object::Delete(hand);
+        ASSERT_TRUE(ResourceSaver::Save(packed, hand_path));
+    };
+
+    auto read_text = [&](const std::string& res_path) -> std::string {
+        std::ifstream in(project_settings.GlobalizePath(res_path), std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    auto write_text = [&](const std::string& res_path, const std::string& content) {
+        std::ofstream out(project_settings.GlobalizePath(res_path), std::ios::binary | std::ios::trunc);
+        out << content;
+        ASSERT_TRUE(out.good());
+    };
+
+    save_hand(false);
+    auto cached_hand = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(hand_path, "PackedScene", CacheMode::Reuse));
+    ASSERT_TRUE(cached_hand.IsValid());
+
+    {
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        Node* hand_inst = cached_hand->Instantiate();
+        ASSERT_NE(hand_inst, nullptr);
+        hand_inst->SetSceneInstance(cached_hand);
+        ASSERT_TRUE(hand_inst->SetPropertyOverride(NodePath("Tip"), "position", Variant(Vector3(1.0, 2.0, 3.0))));
+        robot->AddChild(hand_inst);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        Object::Delete(robot);
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+    }
+
+    auto cached_robot = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(robot_path, "PackedScene", CacheMode::Replace));
+    ASSERT_TRUE(cached_robot.IsValid());
+    ASSERT_EQ(cached_robot->GetState()->GetNodeInstance(1).Get(), cached_hand.Get());
+
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+        Node* robot_inst = cached_robot->Instantiate();
+        ASSERT_NE(robot_inst, nullptr);
+        robot_inst->SetSceneInstance(cached_robot);
+        ASSERT_TRUE(robot_inst->SetPropertyOverride(NodePath("Hand/Tip"), "position", Variant(Vector3(4.0, 5.0, 6.0))));
+        world->AddChild(robot_inst);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(world));
+        Object::Delete(world);
+        ASSERT_TRUE(ResourceSaver::Save(packed, world_path));
+    }
+
+    auto cached_world = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", CacheMode::Replace));
+    ASSERT_TRUE(cached_world.IsValid());
+    ASSERT_EQ(cached_world->GetState()->GetNodeInstance(1).Get(), cached_robot.Get());
+
+    const std::string robot_bytes = read_text(robot_path);
+    const std::string world_bytes = read_text(world_path);
+
+    // 1. Empty the cached Hand state in memory while disk files remain valid.
+    cached_hand->SetState(MakeRef<SceneState>());
+    ASSERT_EQ(cached_hand->GetState()->GetNodeCount(), 0u);
+
+    // CacheMode::Ignore loads a private snapshot without mutating the empty cached Hand.
+    {
+        auto isolated = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(robot_path, "PackedScene", CacheMode::Ignore));
+        ASSERT_TRUE(isolated.IsValid());
+        EXPECT_EQ(cached_hand->GetState()->GetNodeCount(), 0u);
+    }
+
+    // An uncached scene loading with CacheMode::Reuse still rejects the empty cached Hand.
+    {
+        const std::string reuse_robot_path = "res://p22_12_reuse_robot.jscn";
+        write_text(reuse_robot_path, robot_bytes);
+        EXPECT_FALSE(ResourceLoader::Load(reuse_robot_path, "PackedScene", CacheMode::Reuse).IsValid());
+        EXPECT_EQ(cached_hand->GetState()->GetNodeCount(), 0u);
+    }
+
+    // A failed CacheMode::Replace on Robot must preserve transaction rollback (cached Hand stays empty).
+    {
+        Json broken_robot = Json::parse(robot_bytes);
+        broken_robot["__NODES__"][1]["parent"] = 999;
+        write_text(robot_path, broken_robot.dump(2));
+        EXPECT_FALSE(ResourceLoader::Load(robot_path, "PackedScene", CacheMode::Replace).IsValid());
+        EXPECT_EQ(cached_hand->GetState()->GetNodeCount(), 0u);
+        write_text(robot_path, robot_bytes);
+    }
+
+    // 2. CacheMode::Replace on Robot recovers the empty cached Hand from valid disk state,
+    // preserves both cached identities, and keeps Robot's override on Hand/Tip Applied.
+    {
+        auto replaced_robot = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(robot_path, "PackedScene", CacheMode::Replace));
+        ASSERT_TRUE(replaced_robot.IsValid());
+        EXPECT_EQ(replaced_robot.Get(), cached_robot.Get());
+        EXPECT_EQ(replaced_robot->GetState()->GetNodeInstance(1).Get(), cached_hand.Get());
+        EXPECT_GT(cached_hand->GetState()->GetNodeCount(), 0u);
+
+        const SceneState::NodeData* hand_node = replaced_robot->GetState()->GetNodeData(1);
+        ASSERT_NE(hand_node, nullptr);
+        ASSERT_EQ(hand_node->overrides.size(), 1u);
+        EXPECT_EQ(hand_node->overrides[0].status, PropertyOverrideStatus::Applied);
+
+        Node* inst = replaced_robot->Instantiate();
+        ASSERT_NE(inst, nullptr);
+        auto* tip = Object::PointerCastTo<Node3D>(inst->GetNodeOrNull(NodePath("Hand/Tip")));
+        ASSERT_NE(tip, nullptr);
+        EXPECT_TRUE(tip->GetPosition().isApprox(Vector3(1.0, 2.0, 3.0), CMP_EPSILON));
+        Object::Delete(inst);
+    }
+
+    // 3. 3-level Replace (World -> Robot -> Hand): empty cached Hand + add new Sensor on disk +
+    // author World override targeting Hand/Sensor. Transitive staged preview must resolve both
+    // the non-empty check and Hand/Sensor override status without mutating cached Hand on failure.
+    save_hand(true);
+    cached_hand->SetState(MakeRef<SceneState>());
+    ASSERT_EQ(cached_hand->GetState()->GetNodeCount(), 0u);
+
+    {
+        Json updated_world = Json::parse(world_bytes);
+        Json sensor_pos = updated_world["__NODES__"][1]["overrides"]["Hand/Tip"]["position"];
+        sensor_pos["matrix_data"]["storage"] = Json::array({7.0, 8.0, 9.0});
+        updated_world["__NODES__"][1]["overrides"]["Hand/Sensor"] = {
+                {"position", sensor_pos}
+        };
+        write_text(world_path, updated_world.dump(2));
+
+        // Failed 3-level Replace must leave cached_hand empty.
+        Json broken_world = updated_world;
+        broken_world["__NODES__"][1]["parent"] = 999;
+        write_text(world_path, broken_world.dump(2));
+        EXPECT_FALSE(ResourceLoader::Load(world_path, "PackedScene", CacheMode::Replace).IsValid());
+        EXPECT_EQ(cached_hand->GetState()->GetNodeCount(), 0u);
+
+        write_text(world_path, updated_world.dump(2));
+        auto replaced_world = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(world_path, "PackedScene", CacheMode::Replace));
+        ASSERT_TRUE(replaced_world.IsValid());
+        EXPECT_EQ(replaced_world.Get(), cached_world.Get());
+        EXPECT_EQ(replaced_world->GetState()->GetNodeInstance(1).Get(), cached_robot.Get());
+        EXPECT_EQ(cached_robot->GetState()->GetNodeInstance(1).Get(), cached_hand.Get());
+        EXPECT_GT(cached_hand->GetState()->GetNodeCount(), 0u);
+
+        const SceneState::NodeData* robot_node = replaced_world->GetState()->GetNodeData(1);
+        ASSERT_NE(robot_node, nullptr);
+        bool found_sensor_applied = false;
+        for (const auto& ov : robot_node->overrides) {
+            if (ov.target == NodePath("Hand/Sensor") && ov.property == "position") {
+                EXPECT_EQ(ov.status, PropertyOverrideStatus::Applied);
+                found_sensor_applied = true;
+            }
+        }
+        EXPECT_TRUE(found_sensor_applied);
+
+        Node* inst = replaced_world->Instantiate();
+        ASSERT_NE(inst, nullptr);
+        auto* tip = Object::PointerCastTo<Node3D>(inst->GetNodeOrNull(NodePath("Robot/Hand/Tip")));
+        auto* sensor = Object::PointerCastTo<Node3D>(inst->GetNodeOrNull(NodePath("Robot/Hand/Sensor")));
+        ASSERT_NE(tip, nullptr);
+        ASSERT_NE(sensor, nullptr);
+        EXPECT_TRUE(tip->GetPosition().isApprox(Vector3(4.0, 5.0, 6.0), CMP_EPSILON));
+        EXPECT_TRUE(sensor->GetPosition().isApprox(Vector3(7.0, 8.0, 9.0), CMP_EPSILON));
+        Object::Delete(inst);
+    }
+}
