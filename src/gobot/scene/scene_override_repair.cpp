@@ -518,12 +518,24 @@ std::optional<ResourceValueSnapshot> CaptureResourceValueSnapshotIfResource(cons
             }
             Variant prop_val = res->Get(prop_name);
             if (prop_val.is_valid()) {
+                const Type prop_val_type = prop_val.get_type();
+                if (prop_val_type.is_valid() &&
+                    prop_val_type.is_wrapper() &&
+                    prop_val_type.get_wrapper_holder_type() == WrapperHolderType::Ref) {
+                    bool sub_ok = false;
+                    const Ref<Resource> sub_res = prop_val.convert<Ref<Resource>>(&sub_ok);
+                    if (sub_ok && sub_res.IsValid()) {
+                        snapshot.nested_resource_revisions.emplace_back(sub_res.Get(), sub_res->GetRevision());
+                    }
+                }
                 snapshot.storage_properties.emplace_back(prop_name, std::move(prop_val));
             }
         }
         std::sort(snapshot.storage_properties.begin(),
                   snapshot.storage_properties.end(),
                   [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::sort(snapshot.nested_resource_revisions.begin(),
+                  snapshot.nested_resource_revisions.end());
     }
     return snapshot;
 }
@@ -744,8 +756,28 @@ TargetNodeStateSnapshot CaptureTargetNodeStateSnapshot(
                   return a.property < b.property;
               });
 
-    const std::unordered_set<std::string> closure = CollectDependencyPropertyClosure(target_node, seeds);
-    std::vector<std::string> sorted_props(closure.begin(), closure.end());
+    // Snapshot all writable Storage properties on this target node (plus any touched/dependent properties)
+    // so direct in-place C++ mutations (e.g., SetUpperLimit, SetSemanticLabel, SetMode) are caught as StalePlan.
+    std::unordered_set<std::string> props_to_capture =
+            CollectDependencyPropertyClosure(target_node, seeds);
+    const Type target_type = Object::GetDerivedTypeByInstance(Instance(const_cast<Node*>(target_node)));
+    if (target_type.is_valid()) {
+        USING_ENUM_BITWISE_OPERATORS;
+        for (const auto& prop : target_type.get_properties()) {
+            if (!prop.is_valid() || prop.is_readonly()) {
+                continue;
+            }
+            const std::string prop_name = prop.get_name().to_string();
+            if (prop_name.empty() || prop_name == "name") {
+                continue;
+            }
+            const PropertyInfo info = GetPropertyInfo(prop);
+            if (static_cast<bool>(info.usage & PropertyUsageFlags::Storage)) {
+                props_to_capture.insert(prop_name);
+            }
+        }
+    }
+    std::vector<std::string> sorted_props(props_to_capture.begin(), props_to_capture.end());
     std::sort(sorted_props.begin(), sorted_props.end());
     for (const auto& prop_name : sorted_props) {
         Variant val = ReadEffectiveAuthoringPropertyValue(target_node, prop_name);

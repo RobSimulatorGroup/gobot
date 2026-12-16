@@ -480,6 +480,9 @@ private:
             PropertyOverrideStatus status = PropertyOverrideStatus::Applied);
 
     bool RestorePropertyOverrideRecord(const PropertyOverride& record);
+    bool InsertPropertyOverrideRecordAt(std::size_t index, const PropertyOverride& record);
+    void ReplacePropertyOverrideRecordsExact(std::vector<PropertyOverride> records);
+    void ReplaceUnresolvedInstanceAttachmentsExact(std::vector<UnresolvedInstanceAttachment> attachments);
 
     void ReplaceSceneInstancePreservingOverrides(const Ref<PackedScene>& scene);
 
@@ -540,6 +543,7 @@ private:
     friend class SetNode3DTransformCommand;
     friend class RenameResourceFileCommand;
     friend class FlattenSceneInstanceCommand;
+    friend class ApplyOverrideRepairPlanCommand;
 
     void SetTree(SceneTree *tree);
 

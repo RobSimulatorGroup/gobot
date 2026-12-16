@@ -2307,6 +2307,52 @@ bool Node::RestorePropertyOverrideRecord(const PropertyOverride& record) {
     return true;
 }
 
+bool Node::InsertPropertyOverrideRecordAt(std::size_t index, const PropertyOverride& record) {
+    if (!RestorePropertyOverrideRecord(record)) {
+        return false;
+    }
+    if (!scene_instance_overrides_ || scene_instance_overrides_->size() <= 1) {
+        return true;
+    }
+    NodePath normalized_target;
+    if (!PackedScene::NormalizeOverrideTarget(record.target, &normalized_target)) {
+        return true;
+    }
+    auto it = std::find_if(
+            scene_instance_overrides_->begin(),
+            scene_instance_overrides_->end(),
+            [&](const PropertyOverride& entry) {
+                return entry.target == normalized_target && entry.property == record.property;
+            });
+    if (it == scene_instance_overrides_->end()) {
+        return true;
+    }
+    const std::size_t clamped_index = std::min(index, scene_instance_overrides_->size() - 1);
+    PropertyOverride moved = std::move(*it);
+    scene_instance_overrides_->erase(it);
+    scene_instance_overrides_->insert(
+            scene_instance_overrides_->begin() + static_cast<std::ptrdiff_t>(clamped_index),
+            std::move(moved));
+    return true;
+}
+
+void Node::ReplacePropertyOverrideRecordsExact(std::vector<PropertyOverride> records) {
+    if (records.empty()) {
+        scene_instance_overrides_.reset();
+        return;
+    }
+    scene_instance_overrides_ = std::make_unique<std::vector<PropertyOverride>>(std::move(records));
+}
+
+void Node::ReplaceUnresolvedInstanceAttachmentsExact(std::vector<UnresolvedInstanceAttachment> attachments) {
+    if (attachments.empty()) {
+        scene_instance_unresolved_attachments_.reset();
+        return;
+    }
+    scene_instance_unresolved_attachments_ =
+            std::make_unique<std::vector<UnresolvedInstanceAttachment>>(std::move(attachments));
+}
+
 void Node::SetScript(const Ref<PythonScript>& script) {
     script_ = script;
 }

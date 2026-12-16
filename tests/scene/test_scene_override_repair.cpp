@@ -6,23 +6,33 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cmath>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "gobot/core/config/project_setting.hpp"
+#include "gobot/core/io/resource_format_scene.hpp"
+#include "gobot/core/io/resource_loader.hpp"
+#include "gobot/core/io/resource_saver.hpp"
 #include "gobot/core/object.hpp"
 #include "gobot/core/registration.hpp"
 #include "gobot/scene/camera_3d.hpp"
 #include "gobot/scene/joint_3d.hpp"
 #include "gobot/scene/light_3d.hpp"
 #include "gobot/scene/link_3d.hpp"
+#include "gobot/scene/mesh_instance_3d.hpp"
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/node_3d.hpp"
 #include "gobot/scene/resources/material.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
 #include "gobot/scene/robot_3d.hpp"
+#include "gobot/scene/scene_command.hpp"
 #include "gobot/scene/scene_override_repair.hpp"
+#include "gobot/scene/scene_tree.hpp"
+#include "gobot/scene/window.hpp"
 
 namespace gobot {
 namespace {
@@ -113,6 +123,60 @@ public:
 private:
     int transient_flag_{0};
     int locked_flag_{0};
+};
+
+class RepairCallbackProbeNode3D : public Node3D {
+    GOBCLASS(RepairCallbackProbeNode3D, Node3D)
+public:
+    static inline std::atomic<int> s_instantiated_count{0};
+    static inline std::atomic<int> s_instantiated_with_parent_count{0};
+
+    static void ResetCounters() {
+        s_instantiated_count.store(0);
+        s_instantiated_with_parent_count.store(0);
+    }
+
+    void OnSceneInstantiated() override {
+        s_instantiated_count.fetch_add(1);
+        if (GetParent() != nullptr) {
+            s_instantiated_with_parent_count.fetch_add(1);
+        }
+        Node3D::OnSceneInstantiated();
+    }
+};
+
+Ref<PackedScene> MakeProbeSubtree(const std::string& name) {
+    auto* node = Object::New<RepairCallbackProbeNode3D>();
+    node->SetName(name);
+    return PackAndDelete(node);
+}
+
+struct ScopedTempSceneIoEnv {
+    std::filesystem::path dir;
+    ProjectSettings settings;
+    ResourceSaver saver;
+    ResourceLoader loader;
+    Ref<ResourceFormatSaverScene> scene_saver;
+    Ref<ResourceFormatLoaderScene> scene_loader;
+
+    explicit ScopedTempSceneIoEnv(const std::string& suffix) {
+        dir = std::filesystem::temp_directory_path() /
+              ("gobot_p23_repair_" + suffix + "_" + std::to_string(std::rand()));
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        EXPECT_TRUE(settings.SetProjectPath(dir.string()));
+        scene_saver = MakeRef<ResourceFormatSaverScene>();
+        scene_loader = MakeRef<ResourceFormatLoaderScene>();
+        ResourceSaver::AddResourceFormatSaver(scene_saver);
+        ResourceLoader::AddResourceFormatLoader(scene_loader);
+    }
+
+    ~ScopedTempSceneIoEnv() {
+        ResourceSaver::RemoveResourceFormatSaver(scene_saver);
+        ResourceLoader::RemoveResourceFormatLoader(scene_loader);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
 };
 
 } // namespace
@@ -1117,6 +1181,864 @@ TEST(SceneOverrideRepairTest, p23_1_fingerprints_detect_inplace_packed_scene_and
     EXPECT_NE(plan1.scene_instance_fingerprint, plan3.scene_instance_fingerprint);
 }
 
+TEST(SceneOverrideRepairTest, p23_2_three_phase_apply_undo_redo_and_object_id_preservation) {
+    RepairCallbackProbeNode3D::ResetCounters();
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("Robot");
+    auto* arm = Object::New<Link3D>();
+    arm->SetName("Arm");
+    auto* mid = Object::New<Link3D>();
+    mid->SetName("Mid");
+    auto* wrist = Object::New<Joint3D>();
+    wrist->SetName("Wrist");
+    wrist->SetJointType(JointType::Revolute);
+    wrist->SetLowerLimit(-0.5);
+    wrist->SetUpperLimit(0.5);
+    auto* existing_child = Object::New<Node3D>();
+    existing_child->SetName("ExistingChild");
+    wrist->AddChild(existing_child);
+    mid->AddChild(wrist);
+    arm->AddChild(mid);
+    robot->AddChild(arm);
+    Ref<PackedScene> scene = PackAndDelete(robot);
+
+    // Interleave manual Medium override + safe overrides (joint_position, initial_position, upper_limit)
+    // and manual NameConflict attachment + 2 safe probe attachments.
+    PropertyOverride manual_med;
+    manual_med.target = NodePath("LeftArm/Wrist"); // Medium UniqueLeafName, stays manual
+    manual_med.property = "drive_damping";
+    manual_med.value = Variant(static_cast<RealType>(3.0));
+
+    PropertyOverride pos_ov;
+    pos_ov.target = NodePath("Arm/Wrist");
+    pos_ov.property = "joint_position";
+    pos_ov.value = Variant(static_cast<RealType>(1.2));
+
+    PropertyOverride init_ov;
+    init_ov.target = NodePath("Arm/Wrist");
+    init_ov.property = "initial_position";
+    init_ov.value = Variant(static_cast<RealType>(1.1));
+
+    PropertyOverride upper_ov;
+    upper_ov.target = NodePath("Arm/Wrist");
+    upper_ov.property = "upper_limit";
+    upper_ov.value = Variant(static_cast<RealType>(2.0));
+
+    auto [world, inst] = InstantiateHostWithUnresolved(
+            scene,
+            "Robot",
+            {manual_med, pos_ov, init_ov, upper_ov},
+            {{"Arm/Mid/Wrist", "ExistingChild", MakeProbeSubtree("ExistingChild")},
+             {"Arm/Wrist", "ProbeA", MakeProbeSubtree("ProbeA")},
+             {"Arm/Wrist", "ProbeB", MakeProbeSubtree("ProbeB")}});
+
+    ASSERT_EQ(RepairCallbackProbeNode3D::s_instantiated_count.load(), 0);
+    ASSERT_EQ(inst->GetUnresolvedInstanceAttachments().size(), 3u);
+    const std::uint64_t att_conflict_id = inst->GetUnresolvedInstanceAttachments()[0].id;
+    const std::uint64_t att_a_id = inst->GetUnresolvedInstanceAttachments()[1].id;
+    const std::uint64_t att_b_id = inst->GetUnresolvedInstanceAttachments()[2].id;
+
+    SceneCommandStack stack;
+    const OverrideRepairApplyResult res = ApplySafeOverrideRepairs(inst, &stack);
+    EXPECT_EQ(res.status, OverrideRepairApplyStatus::Applied);
+    EXPECT_TRUE(res.changed);
+    EXPECT_EQ(res.applied_overrides, 3u);
+    EXPECT_EQ(res.applied_attachments, 2u);
+    EXPECT_EQ(res.remaining_overrides, 1u);
+    EXPECT_EQ(res.remaining_attachments, 1u);
+    ASSERT_EQ(res.reattached_node_ids.size(), 2u);
+    EXPECT_TRUE(stack.IsDirty());
+    EXPECT_TRUE(stack.CanUndo());
+
+    // OnSceneInstantiated fired once per mounted probe AFTER parenting.
+    EXPECT_EQ(RepairCallbackProbeNode3D::s_instantiated_count.load(), 2);
+    EXPECT_EQ(RepairCallbackProbeNode3D::s_instantiated_with_parent_count.load(), 2);
+
+    auto* live_wrist = Object::PointerCastTo<Joint3D>(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist")));
+    ASSERT_NE(live_wrist, nullptr);
+    EXPECT_NEAR(live_wrist->GetUpperLimit(), 2.0, 1e-6);
+    EXPECT_NEAR(live_wrist->GetInitialPosition(), 1.1, 1e-6);
+    EXPECT_NEAR(live_wrist->GetJointPosition(), 1.2, 1e-6);
+
+    Node* probe_a = live_wrist->GetNodeOrNull(NodePath("ProbeA"));
+    Node* probe_b = live_wrist->GetNodeOrNull(NodePath("ProbeB"));
+    ASSERT_NE(probe_a, nullptr);
+    ASSERT_NE(probe_b, nullptr);
+    const ObjectID id_a = probe_a->GetInstanceId();
+    const ObjectID id_b = probe_b->GetInstanceId();
+    EXPECT_EQ(res.reattached_node_ids[0], id_a);
+    EXPECT_EQ(res.reattached_node_ids[1], id_b);
+    EXPECT_FALSE(probe_a->IsInheritedFromSceneInstance());
+    EXPECT_FALSE(probe_b->IsInheritedFromSceneInstance());
+
+    // Undo restores exact property values, exact override order, tombstones both probes,
+    // and restores unresolved attachments in exact original order [conflict, ProbeA, ProbeB].
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_FALSE(stack.IsDirty());
+    EXPECT_NEAR(live_wrist->GetUpperLimit(), 0.5, 1e-6);
+    EXPECT_NEAR(live_wrist->GetInitialPosition(), 0.0, 1e-6);
+    EXPECT_NEAR(live_wrist->GetJointPosition(), 0.0, 1e-6);
+    EXPECT_EQ(live_wrist->GetNodeOrNull(NodePath("ProbeA")), nullptr);
+    EXPECT_EQ(live_wrist->GetNodeOrNull(NodePath("ProbeB")), nullptr);
+
+    auto* tomb_a = Object::PointerCastTo<Node>(ObjectDB::GetInstance(id_a));
+    auto* tomb_b = Object::PointerCastTo<Node>(ObjectDB::GetInstance(id_b));
+    ASSERT_NE(tomb_a, nullptr);
+    ASSERT_NE(tomb_b, nullptr);
+    EXPECT_TRUE(tomb_a->IsDeletedInUndo());
+    EXPECT_TRUE(tomb_b->IsDeletedInUndo());
+
+    // Verify exact original unresolved attachment order restored!
+    ASSERT_EQ(inst->GetUnresolvedInstanceAttachments().size(), 3u);
+    EXPECT_EQ(inst->GetUnresolvedInstanceAttachments()[0].id, att_conflict_id);
+    EXPECT_EQ(inst->GetUnresolvedInstanceAttachments()[1].id, att_a_id);
+    EXPECT_EQ(inst->GetUnresolvedInstanceAttachments()[2].id, att_b_id);
+
+    // Verify exact original override order restored!
+    ASSERT_EQ(inst->GetPropertyOverrides().size(), 4u);
+    EXPECT_EQ(inst->GetPropertyOverrides()[0].property, "drive_damping");
+    EXPECT_EQ(inst->GetPropertyOverrides()[1].property, "joint_position");
+    EXPECT_EQ(inst->GetPropertyOverrides()[2].property, "initial_position");
+    EXPECT_EQ(inst->GetPropertyOverrides()[3].property, "upper_limit");
+
+    // CollectReferencedPackedScenes covers tombstoned attachment subtrees.
+    std::vector<Ref<PackedScene>> retained_scenes;
+    stack.CollectReferencedPackedScenes(&retained_scenes);
+    EXPECT_GE(retained_scenes.size(), 3u);
+
+    // Redo resurrects exact same ObjectIDs WITHOUT re-firing OnSceneInstantiated!
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_EQ(RepairCallbackProbeNode3D::s_instantiated_count.load(), 2);
+    EXPECT_EQ(live_wrist->GetNodeOrNull(NodePath("ProbeA"))->GetInstanceId(), id_a);
+    EXPECT_EQ(live_wrist->GetNodeOrNull(NodePath("ProbeB"))->GetInstanceId(), id_b);
+    EXPECT_NEAR(live_wrist->GetUpperLimit(), 2.0, 1e-6);
+    EXPECT_NEAR(live_wrist->GetInitialPosition(), 1.1, 1e-6);
+    EXPECT_NEAR(live_wrist->GetJointPosition(), 1.2, 1e-6);
+
+    // Undo then clear stack frees tombstoned nodes from ObjectDB.
+    ASSERT_TRUE(stack.Undo());
+    stack.Clear();
+    EXPECT_EQ(ObjectDB::GetInstance(id_a), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(id_b), nullptr);
+}
+
+TEST(SceneOverrideRepairTest, p23_2_failure_injection_in_live_scene_tree_rolls_back_with_zero_instantiated_callbacks) {
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("Robot");
+    auto* arm = Object::New<Link3D>();
+    arm->SetName("Arm");
+    auto* mid = Object::New<Link3D>();
+    mid->SetName("Mid");
+    auto* wrist = Object::New<Joint3D>();
+    wrist->SetName("Wrist");
+    wrist->SetJointType(JointType::Revolute);
+    wrist->SetLowerLimit(-0.5);
+    wrist->SetUpperLimit(0.5);
+    mid->AddChild(wrist);
+    arm->AddChild(mid);
+    robot->AddChild(arm);
+    Ref<PackedScene> scene = PackAndDelete(robot);
+
+    PropertyOverride pos_ov;
+    pos_ov.target = NodePath("Arm/Wrist");
+    pos_ov.property = "joint_position";
+    pos_ov.value = Variant(static_cast<RealType>(1.2));
+
+    PropertyOverride upper_ov;
+    upper_ov.target = NodePath("Arm/Wrist");
+    upper_ov.property = "upper_limit";
+    upper_ov.value = Variant(static_cast<RealType>(2.0));
+
+    auto [world, inst] = InstantiateHostWithUnresolved(
+            scene,
+            "Robot",
+            {pos_ov, upper_ov},
+            {{"Arm/Wrist", "ProbeA", MakeProbeSubtree("ProbeA")},
+             {"Arm/Wrist", "ProbeB", MakeProbeSubtree("ProbeB")}});
+
+    // Mount into a real headless SceneTree to verify live EnterTree/ExitTree rollback state.
+    SceneTree* tree = SceneTree::New<SceneTree>(false);
+    tree->Initialize();
+    struct TreeCleanup {
+        SceneTree* tree{nullptr};
+        ~TreeCleanup() {
+            if (tree != nullptr) {
+                tree->Finalize();
+                SceneTree::Delete(tree);
+            }
+        }
+    } tree_cleanup{tree};
+    Node* raw_world = world.release();
+    tree->GetRoot()->AddChild(raw_world);
+    ASSERT_TRUE(inst->IsInsideTree());
+
+    auto* live_wrist = Object::PointerCastTo<Joint3D>(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist")));
+    ASSERT_NE(live_wrist, nullptr);
+    ASSERT_TRUE(live_wrist->IsInsideTree());
+    const std::uint64_t id0 = inst->GetUnresolvedInstanceAttachments()[0].id;
+    const std::uint64_t id1 = inst->GetUnresolvedInstanceAttachments()[1].id;
+
+    SceneCommandStack stack;
+
+    // 1. Attachment #0 mounts into live SceneTree, Attachment #1 fails -> rollback with 0 OnSceneInstantiated!
+    {
+        RepairCallbackProbeNode3D::ResetCounters();
+        detail::ScopedOverrideRepairFailureInjection inject(
+                detail::OverrideRepairFailurePoint::InitialAttachmentStep, 1);
+        const OverrideRepairApplyResult res = ApplySafeOverrideRepairs(inst, &stack);
+        EXPECT_EQ(res.status, OverrideRepairApplyStatus::FailedRolledBack);
+        EXPECT_FALSE(res.changed);
+        EXPECT_EQ(RepairCallbackProbeNode3D::s_instantiated_count.load(), 0);
+        EXPECT_FALSE(stack.IsDirty());
+        EXPECT_FALSE(stack.CanUndo());
+        EXPECT_FALSE(stack.DidLastOperationMutateScene());
+        EXPECT_EQ(live_wrist->GetChildCount(), 0u);
+        ASSERT_EQ(inst->GetUnresolvedInstanceAttachments().size(), 2u);
+        EXPECT_EQ(inst->GetUnresolvedInstanceAttachments()[0].id, id0);
+        EXPECT_EQ(inst->GetUnresolvedInstanceAttachments()[1].id, id1);
+    }
+
+    // 2. Both attachments mount + Override #0 (upper_limit) succeeds, Override #1 (joint_position) fails!
+    {
+        RepairCallbackProbeNode3D::ResetCounters();
+        detail::ScopedOverrideRepairFailureInjection inject(
+                detail::OverrideRepairFailurePoint::InitialOverrideStep, 1);
+        const OverrideRepairApplyResult res = ApplySafeOverrideRepairs(inst, &stack);
+        EXPECT_EQ(res.status, OverrideRepairApplyStatus::FailedRolledBack);
+        EXPECT_FALSE(res.changed);
+        EXPECT_EQ(RepairCallbackProbeNode3D::s_instantiated_count.load(), 0);
+        EXPECT_FALSE(stack.IsDirty());
+        EXPECT_FALSE(stack.CanUndo());
+        EXPECT_FALSE(stack.DidLastOperationMutateScene());
+        EXPECT_EQ(live_wrist->GetChildCount(), 0u);
+        EXPECT_NEAR(live_wrist->GetUpperLimit(), 0.5, 1e-6);
+        EXPECT_NEAR(live_wrist->GetJointPosition(), 0.0, 1e-6);
+        ASSERT_EQ(inst->GetPropertyOverrides().size(), 2u);
+        EXPECT_EQ(inst->GetPropertyOverrides()[0].property, "joint_position");
+        EXPECT_EQ(inst->GetPropertyOverrides()[0].status, PropertyOverrideStatus::Unresolved);
+        EXPECT_EQ(inst->GetPropertyOverrides()[1].property, "upper_limit");
+        EXPECT_EQ(inst->GetPropertyOverrides()[1].status, PropertyOverrideStatus::Unresolved);
+        ASSERT_EQ(inst->GetUnresolvedInstanceAttachments().size(), 2u);
+        EXPECT_EQ(inst->GetUnresolvedInstanceAttachments()[0].id, id0);
+        EXPECT_EQ(inst->GetUnresolvedInstanceAttachments()[1].id, id1);
+    }
+
+    // 3. Stage C real-scene final-state verification fails BEFORE Stage D -> rollback with 0 callbacks!
+    {
+        RepairCallbackProbeNode3D::ResetCounters();
+        detail::ScopedOverrideRepairFailureInjection inject(
+                detail::OverrideRepairFailurePoint::InitialFinalVerification, 0);
+        const OverrideRepairApplyResult res = ApplySafeOverrideRepairs(inst, &stack);
+        EXPECT_EQ(res.status, OverrideRepairApplyStatus::FailedRolledBack);
+        EXPECT_FALSE(res.changed);
+        EXPECT_EQ(RepairCallbackProbeNode3D::s_instantiated_count.load(), 0);
+        EXPECT_FALSE(stack.IsDirty());
+        EXPECT_FALSE(stack.CanUndo());
+        EXPECT_EQ(live_wrist->GetChildCount(), 0u);
+        EXPECT_NEAR(live_wrist->GetUpperLimit(), 0.5, 1e-6);
+        EXPECT_NEAR(live_wrist->GetJointPosition(), 0.0, 1e-6);
+    }
+
+    // 4. Unrecoverable rollback failure explicitly reports FailedPartialChanges & marks stack dirty!
+    {
+        RepairCallbackProbeNode3D::ResetCounters();
+        detail::ScopedOverrideRepairFailureInjection inject(
+                detail::OverrideRepairFailurePoint::InitialOverrideStep, 1, true, true);
+        const OverrideRepairApplyResult res = ApplySafeOverrideRepairs(inst, &stack);
+        EXPECT_EQ(res.status, OverrideRepairApplyStatus::FailedPartialChanges);
+        EXPECT_FALSE(res.changed);
+        EXPECT_EQ(RepairCallbackProbeNode3D::s_instantiated_count.load(), 0);
+        EXPECT_TRUE(stack.DidLastOperationMutateScene());
+        EXPECT_TRUE(stack.IsDirty());
+        EXPECT_FALSE(stack.CanUndo());
+    }
+}
+
+TEST(SceneOverrideRepairTest, p23_2_redo_and_undo_midway_failure_keep_cursor_and_scene_consistent) {
+    RepairCallbackProbeNode3D::ResetCounters();
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("Robot");
+    auto* arm = Object::New<Link3D>();
+    arm->SetName("Arm");
+    auto* mid = Object::New<Link3D>();
+    mid->SetName("Mid");
+    auto* wrist = Object::New<Joint3D>();
+    wrist->SetName("Wrist");
+    wrist->SetJointType(JointType::Revolute);
+    wrist->SetLowerLimit(-0.5);
+    wrist->SetUpperLimit(0.5);
+    mid->AddChild(wrist);
+    arm->AddChild(mid);
+    robot->AddChild(arm);
+    Ref<PackedScene> scene = PackAndDelete(robot);
+
+    PropertyOverride upper_ov;
+    upper_ov.target = NodePath("Arm/Wrist");
+    upper_ov.property = "upper_limit";
+    upper_ov.value = Variant(static_cast<RealType>(2.0));
+
+    PropertyOverride pos_ov;
+    pos_ov.target = NodePath("Arm/Wrist");
+    pos_ov.property = "joint_position";
+    pos_ov.value = Variant(static_cast<RealType>(1.2));
+
+    auto [world, inst] = InstantiateHostWithUnresolved(
+            scene,
+            "Robot",
+            {upper_ov, pos_ov},
+            {{"Arm/Wrist", "ProbeA", MakeProbeSubtree("ProbeA")},
+             {"Arm/Wrist", "ProbeB", MakeProbeSubtree("ProbeB")}});
+
+    SceneCommandStack stack;
+    const OverrideRepairApplyResult res = ApplySafeOverrideRepairs(inst, &stack);
+    ASSERT_EQ(res.status, OverrideRepairApplyStatus::Applied);
+    ASSERT_EQ(res.reattached_node_ids.size(), 2u);
+    const ObjectID id_a = res.reattached_node_ids[0];
+    const ObjectID id_b = res.reattached_node_ids[1];
+    auto* live_wrist = Object::PointerCastTo<Joint3D>(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist")));
+    ASSERT_NE(live_wrist, nullptr);
+
+    // Undo cleanly.
+    ASSERT_TRUE(stack.Undo());
+    ASSERT_TRUE(stack.CanRedo());
+
+    // Inject failure during RedoAttachmentStep(1): ProbeA must re-tombstone and CanRedo() stay true!
+    {
+        detail::ScopedOverrideRepairFailureInjection inject(
+                detail::OverrideRepairFailurePoint::RedoAttachmentStep, 1);
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_TRUE(stack.CanRedo());
+        EXPECT_FALSE(stack.CanUndo());
+        EXPECT_EQ(live_wrist->GetChildCount(), 0u);
+        EXPECT_TRUE(Object::PointerCastTo<Node>(ObjectDB::GetInstance(id_a))->IsDeletedInUndo());
+        EXPECT_EQ(inst->GetUnresolvedInstanceAttachments().size(), 2u);
+    }
+
+    // Inject failure during RedoOverrideStep(1): both attachments & Override #0 must roll back cleanly!
+    {
+        detail::ScopedOverrideRepairFailureInjection inject(
+                detail::OverrideRepairFailurePoint::RedoOverrideStep, 1);
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_TRUE(stack.CanRedo());
+        EXPECT_EQ(live_wrist->GetChildCount(), 0u);
+        EXPECT_NEAR(live_wrist->GetUpperLimit(), 0.5, 1e-6);
+        EXPECT_NEAR(live_wrist->GetJointPosition(), 0.0, 1e-6);
+        EXPECT_EQ(inst->GetUnresolvedInstanceAttachments().size(), 2u);
+    }
+
+    // Clean Redo now succeeds with preserved ObjectIDs and zero extra callbacks!
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_EQ(RepairCallbackProbeNode3D::s_instantiated_count.load(), 2);
+    EXPECT_EQ(live_wrist->GetNodeOrNull(NodePath("ProbeA"))->GetInstanceId(), id_a);
+    EXPECT_EQ(live_wrist->GetNodeOrNull(NodePath("ProbeB"))->GetInstanceId(), id_b);
+    EXPECT_NEAR(live_wrist->GetJointPosition(), 1.2, 1e-6);
+
+    // Inject failure during UndoAttachmentStep(0): forward recovery keeps post-Do state & CanUndo() true!
+    {
+        detail::ScopedOverrideRepairFailureInjection inject(
+                detail::OverrideRepairFailurePoint::UndoAttachmentStep, 0);
+        EXPECT_FALSE(stack.Undo());
+        EXPECT_TRUE(stack.CanUndo());
+        EXPECT_FALSE(stack.CanRedo());
+        EXPECT_NE(live_wrist->GetNodeOrNull(NodePath("ProbeA")), nullptr);
+        EXPECT_NE(live_wrist->GetNodeOrNull(NodePath("ProbeB")), nullptr);
+        EXPECT_NEAR(live_wrist->GetUpperLimit(), 2.0, 1e-6);
+        EXPECT_NEAR(live_wrist->GetJointPosition(), 1.2, 1e-6);
+    }
+
+    // Clean Undo now succeeds!
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(live_wrist->GetChildCount(), 0u);
+    EXPECT_NEAR(live_wrist->GetUpperLimit(), 0.5, 1e-6);
+    EXPECT_NEAR(live_wrist->GetJointPosition(), 0.0, 1e-6);
+}
+
+TEST(SceneOverrideRepairTest, p23_2_zero_history_limit_has_no_dangling_access_or_spurious_dirty) {
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("Robot");
+    auto* arm = Object::New<Link3D>();
+    arm->SetName("Arm");
+    auto* mid = Object::New<Link3D>();
+    mid->SetName("Mid");
+    auto* wrist = Object::New<Joint3D>();
+    wrist->SetName("Wrist");
+    mid->AddChild(wrist);
+    arm->AddChild(mid);
+    robot->AddChild(arm);
+    Ref<PackedScene> scene = PackAndDelete(robot);
+
+    // 1. Zero safe items -> NothingToApply, stack stays clean.
+    {
+        auto [world, inst] = InstantiateHostWithUnresolved(scene, "Robot", {});
+        SceneCommandStack stack;
+        stack.SetMaxHistorySize(0);
+        const OverrideRepairApplyResult res = ApplySafeOverrideRepairs(inst, &stack);
+        EXPECT_EQ(res.status, OverrideRepairApplyStatus::NothingToApply);
+        EXPECT_FALSE(res.changed);
+        EXPECT_FALSE(stack.IsDirty());
+    }
+
+    // 2. History limit 0: injected failure stays clean; valid apply returns full result with no UB.
+    {
+        PropertyOverride ov;
+        ov.target = NodePath("Arm/Wrist");
+        ov.property = "drive_stiffness";
+        ov.value = Variant(static_cast<RealType>(95.0));
+
+        auto [world, inst] = InstantiateHostWithUnresolved(
+                scene, "Robot", {ov}, {{"Arm/Wrist", "Cam", MakeSimpleSubtree("Cam")}});
+
+        SceneCommandStack stack;
+        stack.SetMaxHistorySize(0);
+
+        {
+            detail::ScopedOverrideRepairFailureInjection inject(
+                    detail::OverrideRepairFailurePoint::InitialOverrideStep, 0);
+            const OverrideRepairApplyResult fail_res = ApplySafeOverrideRepairs(inst, &stack);
+            EXPECT_EQ(fail_res.status, OverrideRepairApplyStatus::FailedRolledBack);
+            EXPECT_FALSE(fail_res.changed);
+            EXPECT_FALSE(stack.IsDirty());
+        }
+
+        const OverrideRepairApplyResult ok_res = ApplySafeOverrideRepairs(inst, &stack);
+        EXPECT_EQ(ok_res.status, OverrideRepairApplyStatus::Applied);
+        EXPECT_TRUE(ok_res.changed);
+        EXPECT_EQ(ok_res.applied_overrides, 1u);
+        EXPECT_EQ(ok_res.applied_attachments, 1u);
+        ASSERT_EQ(ok_res.reattached_node_ids.size(), 1u);
+        EXPECT_NE(ObjectDB::GetInstance(ok_res.reattached_node_ids[0]), nullptr);
+        EXPECT_TRUE(stack.IsDirty());
+        EXPECT_FALSE(stack.CanUndo());
+    }
+}
+
+TEST(SceneOverrideRepairTest, p23_2_stale_plan_detects_inplace_resources_cache_replace_and_direct_edits) {
+    ScopedTempSceneIoEnv temp_env("stale");
+
+    // Create Robot.jscn on disk and load via CacheMode::Reuse.
+    {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("Robot");
+        auto* arm = Object::New<Link3D>();
+        arm->SetName("Arm");
+        auto* mid = Object::New<Link3D>();
+        mid->SetName("Mid");
+        auto* wrist = Object::New<Joint3D>();
+        wrist->SetName("Wrist");
+        wrist->SetLowerLimit(-1.0);
+        wrist->SetUpperLimit(1.0);
+        auto* mesh = Object::New<MeshInstance3D>();
+        mesh->SetName("Mesh");
+        wrist->AddChild(mesh);
+        mid->AddChild(wrist);
+        arm->AddChild(mid);
+        robot->AddChild(arm);
+        Ref<PackedScene> to_save = PackAndDelete(robot);
+        ASSERT_TRUE(ResourceSaver::Save(to_save, "res://Robot.jscn"));
+    }
+
+    Ref<PackedScene> cached_robot = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load("res://Robot.jscn", "", ResourceFormatLoader::CacheMode::Reuse));
+    ASSERT_TRUE(cached_robot.IsValid());
+
+    Ref<PBRMaterial3D> override_mat = MakeRef<PBRMaterial3D>();
+    override_mat->SetAlbedo(Color(0.2f, 0.4f, 0.6f, 1.0f));
+
+    PropertyOverride stiff_ov;
+    stiff_ov.target = NodePath("Arm/Wrist");
+    stiff_ov.property = "drive_stiffness";
+    stiff_ov.value = Variant(static_cast<RealType>(100.0));
+
+    PropertyOverride mat_ov;
+    mat_ov.target = NodePath("Arm/Wrist/Mesh");
+    mat_ov.property = "material";
+    mat_ov.value = Variant(Ref<Material>(override_mat));
+
+    auto [world, inst] = InstantiateHostWithUnresolved(
+            cached_robot,
+            "Robot",
+            {stiff_ov, mat_ov},
+            {{"Arm/Wrist", "WristCam", MakeSimpleSubtree("WristCam")}});
+
+    SceneCommandStack stack;
+
+    // 1. Direct C++ mutation on target node (bypassing SceneCommandStack) -> StalePlan.
+    {
+        const OverrideRepairPlan plan = BuildOverrideRepairPlan(inst);
+        ASSERT_EQ(plan.safe_overrides.size(), 2u);
+        auto* live_wrist = Object::PointerCastTo<Joint3D>(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist")));
+        ASSERT_NE(live_wrist, nullptr);
+        live_wrist->SetUpperLimit(1.5);
+
+        const OverrideRepairApplyResult res = ApplyOverrideRepairPlan(inst, plan, &stack);
+        EXPECT_EQ(res.status, OverrideRepairApplyStatus::StalePlan);
+        EXPECT_FALSE(res.changed);
+        EXPECT_FALSE(stack.IsDirty());
+    }
+
+    // 2. In-place mutation of Ref<PBRMaterial3D> inside override value (same pointer!) -> StalePlan.
+    {
+        const OverrideRepairPlan plan = BuildOverrideRepairPlan(inst);
+        override_mat->SetAlbedo(Color(0.9f, 0.1f, 0.1f, 1.0f));
+
+        const OverrideRepairApplyResult res = ApplyOverrideRepairPlan(inst, plan, &stack);
+        EXPECT_EQ(res.status, OverrideRepairApplyStatus::StalePlan);
+        EXPECT_FALSE(res.changed);
+        EXPECT_FALSE(stack.IsDirty());
+    }
+
+    // 3. In-place Pack() on attachment subtree (same PackedScene* pointer!) -> StalePlan.
+    {
+        const OverrideRepairPlan plan = BuildOverrideRepairPlan(inst);
+        ASSERT_EQ(plan.safe_attachments.size(), 1u);
+        auto* updated_cam = Object::New<Camera3D>();
+        updated_cam->SetName("WristCam");
+        updated_cam->SetFovy(82.0);
+        ASSERT_TRUE(plan.safe_attachments[0].subtree->Pack(updated_cam));
+        Object::Delete(updated_cam);
+
+        const OverrideRepairApplyResult res = ApplyOverrideRepairPlan(inst, plan, &stack);
+        EXPECT_EQ(res.status, OverrideRepairApplyStatus::StalePlan);
+        EXPECT_FALSE(res.changed);
+        EXPECT_FALSE(stack.IsDirty());
+    }
+
+    // 4. In-place CacheMode::Replace on cached Robot.jscn (same PackedScene* pointer!) -> StalePlan.
+    {
+        const OverrideRepairPlan plan = BuildOverrideRepairPlan(inst);
+        // Save updated Robot.jscn to disk and load with CacheMode::Replace.
+        auto* robot2 = Object::New<Robot3D>();
+        robot2->SetName("Robot");
+        auto* arm2 = Object::New<Link3D>();
+        arm2->SetName("Arm");
+        auto* mid2 = Object::New<Link3D>();
+        mid2->SetName("Mid");
+        auto* wrist2 = Object::New<Joint3D>();
+        wrist2->SetName("Wrist");
+        wrist2->SetDriveDamping(12.0);
+        auto* mesh2 = Object::New<MeshInstance3D>();
+        mesh2->SetName("Mesh");
+        wrist2->AddChild(mesh2);
+        mid2->AddChild(wrist2);
+        arm2->AddChild(mid2);
+        robot2->AddChild(arm2);
+        Ref<PackedScene> to_save2 = PackAndDelete(robot2);
+        ASSERT_TRUE(ResourceSaver::Save(to_save2, "res://Robot.jscn"));
+
+        Ref<PackedScene> replaced = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load("res://Robot.jscn", "", ResourceFormatLoader::CacheMode::Replace));
+        ASSERT_EQ(replaced.Get(), cached_robot.Get());
+
+        const OverrideRepairApplyResult res = ApplyOverrideRepairPlan(inst, plan, &stack);
+        EXPECT_EQ(res.status, OverrideRepairApplyStatus::StalePlan);
+        EXPECT_FALSE(res.changed);
+        EXPECT_FALSE(stack.IsDirty());
+    }
+
+    // 5. External occupation of destination slot after preview -> StalePlan (never overwrites).
+    {
+        const OverrideRepairPlan plan = BuildOverrideRepairPlan(inst);
+        ASSERT_TRUE(inst->SetPropertyOverride(
+                NodePath("Arm/Mid/Wrist"), "drive_stiffness", Variant(static_cast<RealType>(777.0))));
+
+        const OverrideRepairApplyResult res = ApplyOverrideRepairPlan(inst, plan, &stack);
+        EXPECT_EQ(res.status, OverrideRepairApplyStatus::StalePlan);
+        EXPECT_FALSE(res.changed);
+        Variant live_val;
+        ASSERT_TRUE(inst->TryGetPropertyOverride(NodePath("Arm/Mid/Wrist"), "drive_stiffness", &live_val));
+        EXPECT_NEAR(live_val.to_double(), 777.0, 1e-6);
+    }
+
+    // 6. Fresh ApplySafeOverrideRepairs repairs remaining safe items cleanly.
+    const OverrideRepairApplyResult fresh_res = ApplySafeOverrideRepairs(inst, &stack);
+    EXPECT_EQ(fresh_res.status, OverrideRepairApplyStatus::Applied);
+    EXPECT_EQ(fresh_res.applied_overrides, 1u); // mat_ov (stiff_ov now blocked by TargetSlotOccupied)
+    EXPECT_EQ(fresh_res.applied_attachments, 1u);
+    EXPECT_EQ(fresh_res.remaining_overrides, 1u);
+    EXPECT_EQ(fresh_res.remaining_attachments, 0u);
+}
+
+TEST(SceneOverrideRepairTest, p23_2_end_to_end_reimport_repair_save_nocache_reload_and_instantiate) {
+    ScopedTempSceneIoEnv temp_env("e2e");
+
+    // 1. Save v1 Robot.jscn: Base/Arm/Wrist -> TipLink.
+    {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("Robot");
+        auto* base = Object::New<Link3D>();
+        base->SetName("Base");
+        auto* arm = Object::New<Link3D>();
+        arm->SetName("Arm");
+        auto* wrist = Object::New<Joint3D>();
+        wrist->SetName("Wrist");
+        wrist->SetJointType(JointType::Revolute);
+        wrist->SetLowerLimit(-2.0);
+        wrist->SetUpperLimit(2.0);
+        auto* tip = Object::New<Link3D>();
+        tip->SetName("TipLink");
+        wrist->AddChild(tip);
+        arm->AddChild(wrist);
+        base->AddChild(arm);
+        robot->AddChild(base);
+        Ref<PackedScene> robot_v1 = PackAndDelete(robot);
+        ASSERT_TRUE(ResourceSaver::Save(robot_v1, "res://Robot.jscn"));
+    }
+
+    // 2. Author World.jscn referencing Robot.jscn with overrides and a local WristCam.
+    {
+        Ref<PackedScene> robot_ref = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load("res://Robot.jscn", "", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(robot_ref.IsValid());
+
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+        Node* robot_inst = robot_ref->Instantiate();
+        ASSERT_NE(robot_inst, nullptr);
+        robot_inst->SetName("RobotA");
+        robot_inst->SetSceneInstance(robot_ref);
+        world->AddChild(robot_inst);
+
+        ASSERT_TRUE(robot_inst->SetPropertyOverride(
+                NodePath("Base/Arm/Wrist"), "upper_limit", Variant(static_cast<RealType>(2.5))));
+        ASSERT_TRUE(robot_inst->SetPropertyOverride(
+                NodePath("Base/Arm/Wrist"), "initial_position", Variant(static_cast<RealType>(1.1))));
+        ASSERT_TRUE(robot_inst->SetPropertyOverride(
+                NodePath("Base/Arm/Wrist"), "joint_position", Variant(static_cast<RealType>(1.2))));
+        ASSERT_TRUE(robot_inst->SetPropertyOverride(
+                NodePath("Base/Arm/Wrist/TipLink"), "position", Variant(Vector3(1.0, 2.0, 3.0))));
+
+        auto* local_cam = Object::New<Camera3D>();
+        local_cam->SetName("WristCam");
+        local_cam->SetFovy(72.0);
+        robot_inst->GetNodeOrNull(NodePath("Base/Arm/Wrist"))->AddChild(local_cam);
+
+        Ref<PackedScene> world_packed = PackAndDelete(world);
+        ASSERT_TRUE(ResourceSaver::Save(world_packed, "res://World.jscn"));
+    }
+
+    // 3. Re-import v2 Robot.jscn inserting FixedJoint above Wrist and narrowing default limits [-0.5, 0.5].
+    {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("Robot");
+        auto* base = Object::New<Link3D>();
+        base->SetName("Base");
+        auto* arm = Object::New<Link3D>();
+        arm->SetName("Arm");
+        auto* fixed = Object::New<Joint3D>();
+        fixed->SetName("FixedJoint");
+        auto* wrist = Object::New<Joint3D>();
+        wrist->SetName("Wrist");
+        wrist->SetJointType(JointType::Revolute);
+        wrist->SetLowerLimit(-0.5);
+        wrist->SetUpperLimit(0.5);
+        auto* tip = Object::New<Link3D>();
+        tip->SetName("TipLink");
+        wrist->AddChild(tip);
+        fixed->AddChild(wrist);
+        arm->AddChild(fixed);
+        base->AddChild(arm);
+        robot->AddChild(base);
+        Ref<PackedScene> robot_v2 = PackAndDelete(robot);
+        ASSERT_TRUE(ResourceSaver::Save(robot_v2, "res://Robot.jscn"));
+    }
+
+    // 4. Cold-load World.jscn (CacheMode::Ignore), repair safely, and save back to disk.
+    {
+        Ref<PackedScene> loaded_world = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load("res://World.jscn", "", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(loaded_world.IsValid());
+        ScopedNode world(loaded_world->Instantiate());
+        ASSERT_NE(world, nullptr);
+        Node* robot_inst = world->GetNodeOrNull(NodePath("RobotA"));
+        ASSERT_NE(robot_inst, nullptr);
+        EXPECT_EQ(robot_inst->GetPropertyOverrides().size(), 4u);
+        EXPECT_EQ(robot_inst->GetUnresolvedInstanceAttachments().size(), 1u);
+
+        SceneCommandStack stack;
+        const OverrideRepairApplyResult res = ApplySafeOverrideRepairs(robot_inst, &stack);
+        EXPECT_EQ(res.status, OverrideRepairApplyStatus::Applied);
+        EXPECT_EQ(res.applied_overrides, 4u);
+        EXPECT_EQ(res.applied_attachments, 1u);
+        EXPECT_EQ(res.remaining_overrides, 0u);
+        EXPECT_EQ(res.remaining_attachments, 0u);
+
+        // Verify Undo -> Redo round-trip on disk-loaded raw_json overrides preserves raw_json & values!
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_EQ(robot_inst->GetUnresolvedInstanceAttachments().size(), 1u);
+        EXPECT_EQ(robot_inst->GetPropertyOverrides().size(), 4u);
+        for (const auto& entry : robot_inst->GetPropertyOverrides()) {
+            EXPECT_EQ(entry.status, PropertyOverrideStatus::Unresolved);
+            EXPECT_TRUE(entry.raw_json.has_value());
+        }
+        ASSERT_TRUE(stack.Redo());
+        EXPECT_EQ(robot_inst->GetUnresolvedInstanceAttachments().size(), 0u);
+
+        Ref<PackedScene> repaired_world = MakeRef<PackedScene>();
+        ASSERT_TRUE(repaired_world->Pack(world.get()));
+        ASSERT_TRUE(ResourceSaver::Save(repaired_world, "res://World.jscn"));
+    }
+
+    // 5. Cold-load repaired World.jscn (CacheMode::Ignore) & Instantiate -> verify 0 warnings & exact values!
+    {
+        Ref<PackedScene> reloaded_world = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load("res://World.jscn", "", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(reloaded_world.IsValid());
+        ScopedNode world(reloaded_world->Instantiate());
+        ASSERT_NE(world, nullptr);
+        Node* robot_inst = world->GetNodeOrNull(NodePath("RobotA"));
+        ASSERT_NE(robot_inst, nullptr);
+        EXPECT_EQ(robot_inst->GetUnresolvedInstanceAttachments().size(), 0u);
+        for (const auto& entry : robot_inst->GetPropertyOverrides()) {
+            EXPECT_EQ(entry.status, PropertyOverrideStatus::Applied);
+        }
+
+        auto* wrist = Object::PointerCastTo<Joint3D>(
+                robot_inst->GetNodeOrNull(NodePath("Base/Arm/FixedJoint/Wrist")));
+        ASSERT_NE(wrist, nullptr);
+        EXPECT_NEAR(wrist->GetUpperLimit(), 2.5, 1e-6);
+        EXPECT_NEAR(wrist->GetInitialPosition(), 1.1, 1e-6);
+        EXPECT_NEAR(wrist->GetJointPosition(), 1.2, 1e-6);
+
+        auto* tip = Object::PointerCastTo<Link3D>(
+                robot_inst->GetNodeOrNull(NodePath("Base/Arm/FixedJoint/Wrist/TipLink")));
+        ASSERT_NE(tip, nullptr);
+        EXPECT_TRUE(tip->GetPosition().isApprox(Vector3(1.0, 2.0, 3.0), static_cast<RealType>(1e-5)));
+
+        auto* cam = Object::PointerCastTo<Camera3D>(
+                robot_inst->GetNodeOrNull(NodePath("Base/Arm/FixedJoint/Wrist/WristCam")));
+        ASSERT_NE(cam, nullptr);
+        EXPECT_NEAR(cam->GetFovy(), 72.0, 1e-6);
+        EXPECT_FALSE(cam->IsInheritedFromSceneInstance());
+    }
+}
+
+TEST(SceneOverrideRepairTest, p23_2_motion_mode_assembly_transform_verification_has_no_false_positive) {
+    // When a sibling joint is already posed in Motion mode (so its child's display transform differs
+    // from its assembly transform) and another property on the child or an unlocked sibling is repaired,
+    // Stage C verification reads assembly transforms via ResolveSerializedProperty without false positives.
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("Robot");
+    auto* arm = Object::New<Link3D>();
+    arm->SetName("Arm");
+    auto* mid = Object::New<Link3D>();
+    mid->SetName("Mid");
+    auto* joint = Object::New<Joint3D>();
+    joint->SetName("Shoulder");
+    joint->SetJointType(JointType::Revolute);
+    joint->SetAxis(Vector3(0.0, 0.0, 1.0));
+    joint->SetLowerLimit(-2.0);
+    joint->SetUpperLimit(2.0);
+    joint->SetMotionReferencePosition(0.0);
+    joint->SetJointPosition(0.75);
+    auto* link = Object::New<Link3D>();
+    link->SetName("UpperArm");
+    link->SetPosition(Vector3(1.0, 0.0, 0.0));
+    joint->AddChild(link);
+    mid->AddChild(joint);
+    arm->AddChild(mid);
+    robot->AddChild(arm);
+    robot->SetMode(RobotMode::Motion);
+    Ref<PackedScene> scene = PackAndDelete(robot);
+
+    // Existing Applied override on UpperArm.position = (1, 0, 0) (assembly value, while live display
+    // position is rotated by 0.75 rad!). Repair UpperArm.mass = 3.5 -> Stage C checks existing Applied
+    // overrides on UpperArm via ResolveSerializedProperty and must NOT false-positive!
+    PropertyOverride existing_pos;
+    existing_pos.target = NodePath("Arm/Mid/Shoulder/UpperArm");
+    existing_pos.property = "position";
+    existing_pos.value = Variant(Vector3(1.0, 0.0, 0.0));
+
+    PropertyOverride mass_ov;
+    mass_ov.target = NodePath("Arm/Shoulder/UpperArm");
+    mass_ov.property = "mass";
+    mass_ov.value = Variant(static_cast<RealType>(3.5));
+
+    auto [world, inst] = InstantiateHostWithUnresolved(scene, "Robot", {existing_pos, mass_ov});
+    auto* live_link = Object::PointerCastTo<Link3D>(
+            inst->GetNodeOrNull(NodePath("Arm/Mid/Shoulder/UpperArm")));
+    ASSERT_NE(live_link, nullptr);
+    // Confirm display transform actually differs from assembly (1, 0, 0)!
+    EXPECT_FALSE(live_link->GetPosition().isApprox(Vector3(1.0, 0.0, 0.0), static_cast<RealType>(1e-3)));
+
+    SceneCommandStack stack;
+    const OverrideRepairApplyResult res = ApplySafeOverrideRepairs(inst, &stack);
+    EXPECT_EQ(res.status, OverrideRepairApplyStatus::Applied);
+    EXPECT_EQ(res.applied_overrides, 1u);
+    EXPECT_NEAR(live_link->GetMass(), 3.5, 1e-6);
+}
+
+TEST(SceneOverrideRepairTest, p23_2_motion_mode_three_phase_mount_under_unlocked_joint_then_pose_undo_redo) {
+    // Phase 1 mounts Camera3D under unlocked Motion-mode Joint3D, then Phase 3 poses Joint3D.joint_position
+    // (which captures assembly pose and locks Joint3D!). Undo must reverse Phase 3 -> unlock Joint3D ->
+    // detach Camera3D cleanly; Redo must resurrect same ObjectID and re-apply pose!
+    RepairCallbackProbeNode3D::ResetCounters();
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("Robot");
+    auto* arm = Object::New<Link3D>();
+    arm->SetName("Arm");
+    auto* mid = Object::New<Link3D>();
+    mid->SetName("Mid");
+    auto* wrist = Object::New<Joint3D>();
+    wrist->SetName("Wrist");
+    wrist->SetJointType(JointType::Revolute);
+    wrist->SetAxis(Vector3(0.0, 0.0, 1.0));
+    wrist->SetLowerLimit(-2.0);
+    wrist->SetUpperLimit(2.0);
+    mid->AddChild(wrist);
+    arm->AddChild(mid);
+    robot->AddChild(arm);
+    robot->SetMode(RobotMode::Motion);
+    Ref<PackedScene> scene = PackAndDelete(robot);
+
+    PropertyOverride pose_ov;
+    pose_ov.target = NodePath("Arm/Wrist");
+    pose_ov.property = "joint_position";
+    pose_ov.value = Variant(static_cast<RealType>(0.65));
+
+    auto [world, inst] = InstantiateHostWithUnresolved(
+            scene,
+            "Robot",
+            {pose_ov},
+            {{"Arm/Wrist", "WristProbe", MakeProbeSubtree("WristProbe")}});
+
+    auto* live_wrist = Object::PointerCastTo<Joint3D>(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist")));
+    ASSERT_NE(live_wrist, nullptr);
+    live_wrist->RestoreMotionReferenceState(0.0, true, false);
+    ASSERT_TRUE(live_wrist->IsMotionModeEnabled());
+    ASSERT_FALSE(live_wrist->IsMotionEditLocked());
+
+    SceneCommandStack stack;
+    const OverrideRepairApplyResult res = ApplySafeOverrideRepairs(inst, &stack);
+    EXPECT_EQ(res.status, OverrideRepairApplyStatus::Applied);
+    EXPECT_EQ(res.applied_overrides, 1u);
+    EXPECT_EQ(res.applied_attachments, 1u);
+    ASSERT_EQ(res.reattached_node_ids.size(), 1u);
+    EXPECT_EQ(RepairCallbackProbeNode3D::s_instantiated_count.load(), 1);
+    EXPECT_TRUE(live_wrist->IsMotionEditLocked());
+    EXPECT_NEAR(live_wrist->GetJointPosition(), 0.65, 1e-6);
+
+    const ObjectID probe_id = res.reattached_node_ids[0];
+    ASSERT_NE(live_wrist->GetNodeOrNull(NodePath("WristProbe")), nullptr);
+
+    // Undo unlocks Wrist first (Phase 3), then detaches WristProbe (Phase 1).
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_FALSE(live_wrist->IsMotionEditLocked());
+    EXPECT_NEAR(live_wrist->GetJointPosition(), 0.0, 1e-6);
+    EXPECT_EQ(live_wrist->GetNodeOrNull(NodePath("WristProbe")), nullptr);
+    EXPECT_EQ(inst->GetUnresolvedInstanceAttachments().size(), 1u);
+
+    // Redo resurrects exact same ObjectID, re-poses Wrist, and re-locks Motion pose!
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_EQ(RepairCallbackProbeNode3D::s_instantiated_count.load(), 1);
+    EXPECT_TRUE(live_wrist->IsMotionEditLocked());
+    EXPECT_NEAR(live_wrist->GetJointPosition(), 0.65, 1e-6);
+    ASSERT_NE(live_wrist->GetNodeOrNull(NodePath("WristProbe")), nullptr);
+    EXPECT_EQ(live_wrist->GetNodeOrNull(NodePath("WristProbe"))->GetInstanceId(), probe_id);
+}
+
 } // namespace gobot
 
 GOBOT_REGISTRATION {
@@ -1137,4 +2059,7 @@ GOBOT_REGISTRATION {
                                     .SetUsageFlags(PropertyUsageFlags::Storage)
                                     .SetInstanceOverridable(false)))
             .property_readonly("read_only_metric", &NonStoragePropertyNode3D::GetReadOnlyMetric);
+
+    Class_<RepairCallbackProbeNode3D>("RepairCallbackProbeNode3D")
+            .constructor()(CtorAsRawPtr);
 }

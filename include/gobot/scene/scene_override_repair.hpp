@@ -18,6 +18,7 @@
 #include "gobot/core/math/geometry.hpp"
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
+#include "gobot/scene/scene_command.hpp"
 
 namespace gobot {
 
@@ -89,6 +90,7 @@ struct ResourceValueSnapshot {
     const Resource* resource_ptr{nullptr};
     std::uint64_t resource_revision{0};
     std::vector<std::pair<std::string, Variant>> storage_properties;
+    std::vector<std::pair<const Resource*, std::uint64_t>> nested_resource_revisions;
     std::optional<PackedSceneFingerprint> packed_scene_fingerprint;
 };
 
@@ -254,5 +256,139 @@ struct OverrideRepairPlan {
 
 [[nodiscard]] GOBOT_EXPORT OverrideRepairPlan BuildOverrideRepairPlan(
         const Node* instance_root);
+
+enum class OverrideRepairApplyStatus {
+    Applied,
+    NothingToApply,
+    StalePlan,
+    FailedRolledBack,
+    FailedPartialChanges,
+};
+
+[[nodiscard]] GOBOT_EXPORT const char* OverrideRepairApplyStatusToString(
+        OverrideRepairApplyStatus status) noexcept;
+
+struct OverrideRepairApplyResult {
+    OverrideRepairApplyStatus status{OverrideRepairApplyStatus::NothingToApply};
+    std::size_t applied_overrides{0};
+    std::size_t applied_attachments{0};
+    std::size_t remaining_overrides{0};
+    std::size_t remaining_attachments{0};
+    bool changed{false};
+    std::vector<ObjectID> reattached_node_ids;
+    std::string error;
+};
+
+[[nodiscard]] GOBOT_EXPORT bool IsOverrideRepairPlanFresh(
+        const Node* instance_root,
+        const OverrideRepairPlan& plan,
+        std::string* out_reason = nullptr);
+
+class GOBOT_EXPORT ApplyOverrideRepairPlanCommand : public SceneCommand {
+public:
+    explicit ApplyOverrideRepairPlanCommand(
+            OverrideRepairPlan plan,
+            std::shared_ptr<OverrideRepairApplyResult> result = nullptr);
+    ~ApplyOverrideRepairPlanCommand() override;
+
+    bool Do() override;
+    bool Undo() override;
+    bool Rollback() override;
+    [[nodiscard]] bool DidLastFailureMutateScene() const override;
+    std::string GetName() const override;
+    void CollectReferencedPackedScenes(std::vector<Ref<PackedScene>>* out_scenes) const override;
+
+    [[nodiscard]] const OverrideRepairPlan& GetPlan() const noexcept { return plan_; }
+    [[nodiscard]] std::shared_ptr<OverrideRepairApplyResult> GetResult() const noexcept { return result_; }
+
+private:
+    struct ExecutedAttachmentRecord {
+        std::uint64_t attachment_id{0};
+        std::size_t source_attachment_index{0};
+        UnresolvedInstanceAttachment removed_attachment;
+        std::size_t removed_index{0};
+        ObjectID reattached_node_id{};
+        ObjectID attached_parent_id{};
+        NodePath new_parent_subpath;
+        std::string attached_name;
+        std::size_t attached_index{0};
+        std::shared_ptr<DetachedNodeOwner> detached_owner;
+    };
+
+    struct ExecutedOverrideRecord {
+        std::size_t source_override_index{0};
+        PropertyOverride previous_old_override;
+        ObjectID target_node_id{};
+        NodePath new_target_path;
+        std::string new_property;
+        Variant original_value;
+        std::unique_ptr<NodePropertyUndoState> pre_undo_state;
+        std::unique_ptr<NodePropertyUndoState> post_undo_state;
+        std::optional<RealType> pre_joint_motion_reference;
+        std::optional<bool> pre_joint_has_authored_motion_reference;
+    };
+
+    bool DoInitial(Node* instance_root);
+    bool DoRedo(Node* instance_root);
+    bool VerifyRealSceneFinalState(Node* instance_root, std::string* out_error) const;
+    void UpdateResultCounts(const Node* instance_root,
+                            OverrideRepairApplyStatus status,
+                            std::string error = {});
+
+    OverrideRepairPlan plan_;
+    std::shared_ptr<OverrideRepairApplyResult> result_;
+    bool has_executed_once_{false};
+    bool applied_{false};
+    bool last_failure_mutated_scene_{false};
+    std::vector<ExecutedAttachmentRecord> executed_attachments_;
+    std::vector<ExecutedOverrideRecord> executed_overrides_;
+    std::vector<PropertyOverride> pre_batch_overrides_;
+    std::vector<UnresolvedInstanceAttachment> pre_batch_attachments_;
+};
+
+GOBOT_EXPORT OverrideRepairApplyResult ApplyOverrideRepairPlan(
+        Node* instance_root,
+        const OverrideRepairPlan& plan,
+        SceneCommandStack* command_stack = nullptr);
+
+GOBOT_EXPORT OverrideRepairApplyResult ApplySafeOverrideRepairs(
+        Node* instance_root,
+        SceneCommandStack* command_stack = nullptr);
+
+namespace detail {
+
+enum class OverrideRepairFailurePoint {
+    None,
+    InitialAttachmentStep,
+    InitialOverrideStep,
+    InitialFinalVerification,
+    UndoOverrideStep,
+    UndoAttachmentStep,
+    RedoAttachmentStep,
+    RedoOverrideStep,
+    RollbackFailure,
+};
+
+class GOBOT_EXPORT ScopedOverrideRepairFailureInjection {
+public:
+    explicit ScopedOverrideRepairFailureInjection(
+            OverrideRepairFailurePoint point,
+            std::size_t target_step_index = 0,
+            bool trigger_once = true,
+            bool also_fail_rollback = false);
+    ~ScopedOverrideRepairFailureInjection();
+
+    ScopedOverrideRepairFailureInjection(const ScopedOverrideRepairFailureInjection&) = delete;
+    ScopedOverrideRepairFailureInjection& operator=(const ScopedOverrideRepairFailureInjection&) = delete;
+
+private:
+    OverrideRepairFailurePoint prev_point_{OverrideRepairFailurePoint::None};
+    std::size_t prev_step_index_{0};
+    bool prev_trigger_once_{true};
+    bool prev_triggered_{false};
+    bool prev_also_fail_rollback_{false};
+};
+
+} // namespace detail
 
 } // namespace gobot
