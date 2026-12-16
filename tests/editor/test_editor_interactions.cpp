@@ -1124,18 +1124,19 @@ TEST(TestEditorInteractions, p13a_scene_tree_instance_expansion_selection_badges
     EXPECT_FALSE(hand_a_info.is_outermost_instance_root);
     EXPECT_TRUE(hand_a_info.is_inherited);
 
-    // 5. Structural read-only guards: outermost root can rename/delete (not add child); inherited cannot rename/delete/add child.
+    // 5. Structural guards: outermost root can rename/delete/add local child; inherited cannot rename/delete,
+    //    but CAN accept local children when not Motion-locked.
     EXPECT_TRUE(SceneEditorPanel::CanRenameNode(robot_a, world, false));
     EXPECT_TRUE(SceneEditorPanel::CanDeleteNode(robot_a, world, false));
-    EXPECT_FALSE(SceneEditorPanel::CanAddChildToNode(robot_a, world, false));
+    EXPECT_TRUE(SceneEditorPanel::CanAddChildToNode(robot_a, world, false));
 
     EXPECT_FALSE(SceneEditorPanel::CanRenameNode(knee_a, world, false));
     EXPECT_FALSE(SceneEditorPanel::CanDeleteNode(knee_a, world, false));
-    EXPECT_FALSE(SceneEditorPanel::CanAddChildToNode(knee_a, world, false));
+    EXPECT_TRUE(SceneEditorPanel::CanAddChildToNode(knee_a, world, false));
 
     EXPECT_FALSE(SceneEditorPanel::CanRenameNode(hand_a, world, false));
     EXPECT_FALSE(SceneEditorPanel::CanDeleteNode(hand_a, world, false));
-    EXPECT_FALSE(SceneEditorPanel::CanAddChildToNode(hand_a, world, false));
+    EXPECT_TRUE(SceneEditorPanel::CanAddChildToNode(hand_a, world, false));
 
     // Plain Motion Robot3D and its non-driven BaseLink allow auxiliary children, while a locked Joint3D (and its driven subtree) do not.
     auto* plain_robot = Object::New<Robot3D>();
@@ -2307,6 +2308,438 @@ TEST(TestEditorInteractions, p13c_inspector_locks_texture_shared_across_slots_of
     editor->StopScenePlaySession();
     tree->GetRoot()->RemoveChild(edited_parent);
     editor->AddChild(edited_parent);
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+}
+
+TEST(TestEditorInteractions, p21b2_six_category_describe_node_reparent_drop_mount_cycle_and_viewport_picking) {
+    using namespace gobot;
+
+    const std::filesystem::path temp_dir =
+            std::filesystem::temp_directory_path() / "gobot_p21b2_editor_six_cat";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+    ASSERT_FALSE(ec);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(temp_dir.string()));
+    RenderServer render_server;
+    ResourceSaver saver;
+    ResourceLoader loader;
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    ResourceSaver::AddResourceFormatSaver(scene_saver);
+    ResourceLoader::AddResourceFormatLoader(scene_loader);
+    struct Cleanup {
+        Ref<ResourceFormatSaverScene> saver;
+        Ref<ResourceFormatLoaderScene> loader;
+        std::filesystem::path dir;
+        ~Cleanup() {
+            ResourceSaver::RemoveResourceFormatSaver(saver);
+            ResourceLoader::RemoveResourceFormatLoader(loader);
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{scene_saver, scene_loader, temp_dir};
+
+    const std::string hand_path = "res://hand.jscn";
+    const std::string robot_path = "res://robot.jscn";
+    const std::string gripper_path = "res://gripper.jscn";
+    const std::string world_path = "res://world.jscn";
+
+    {
+        auto* hand = Object::New<Node3D>();
+        hand->SetName("Hand");
+        auto* palm = Object::New<Node3D>();
+        palm->SetName("Palm");
+        hand->AddChild(palm);
+        auto p = MakeRef<PackedScene>();
+        ASSERT_TRUE(p->Pack(hand));
+        ASSERT_TRUE(ResourceSaver::Save(p, hand_path));
+        Object::Delete(hand);
+    }
+    auto hand_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(hand_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(hand_scene.IsValid());
+
+    {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("Robot");
+        auto* wrist = Object::New<Link3D>();
+        wrist->SetName("Wrist");
+        robot->AddChild(wrist);
+        Node* inh_hand = hand_scene->Instantiate();
+        ASSERT_NE(inh_hand, nullptr);
+        inh_hand->SetSceneInstance(hand_scene);
+        wrist->AddChild(inh_hand);
+        auto p = MakeRef<PackedScene>();
+        ASSERT_TRUE(p->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(p, robot_path));
+        Object::Delete(robot);
+    }
+
+    {
+        auto* gripper = Object::New<Node3D>();
+        gripper->SetName("Gripper");
+        auto* finger = Object::New<Joint3D>();
+        finger->SetName("Finger");
+        finger->SetDriveStiffness(static_cast<RealType>(60.0));
+        gripper->AddChild(finger);
+        auto p = MakeRef<PackedScene>();
+        ASSERT_TRUE(p->Pack(gripper));
+        ASSERT_TRUE(ResourceSaver::Save(p, gripper_path));
+        Object::Delete(gripper);
+    }
+
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    Node* world = editor->GetEditedSceneRoot();
+    ASSERT_NE(world, nullptr);
+
+    auto* light = Object::New<Node3D>();
+    light->SetName("Light");
+    world->AddChild(light);
+
+    // Mount Robot at scene root and Gripper locally under Robot/Wrist via Editor::AddSceneToEditedScene(path, parent).
+    ASSERT_TRUE(editor->AddSceneToEditedScene(robot_path));
+    Node* robot = world->GetNodeOrNull(NodePath("Robot"));
+    ASSERT_NE(robot, nullptr);
+    Node* wrist = robot->GetNodeOrNull(NodePath("Wrist"));
+    Node* inh_hand = robot->GetNodeOrNull(NodePath("Wrist/Hand"));
+    ASSERT_NE(wrist, nullptr);
+    ASSERT_NE(inh_hand, nullptr);
+
+    // Add local regular child RGBCamera under Wrist.
+    auto* cam = Object::New<Camera3D>();
+    cam->SetName("RGBCamera");
+    wrist->AddChild(cam);
+
+    // Add local nested instance Gripper under Wrist via Editor::AddSceneToEditedScene(gripper_path, wrist).
+    ASSERT_TRUE(editor->AddSceneToEditedScene(gripper_path, wrist));
+    Node* gripper = wrist->GetNodeOrNull(NodePath("Gripper"));
+    ASSERT_NE(gripper, nullptr);
+    Node* finger = gripper->GetNodeOrNull(NodePath("Finger"));
+    ASSERT_NE(finger, nullptr);
+
+    // Add an override + unresolved attachment on Robot AND separately on local nested Gripper.
+    ASSERT_TRUE(robot->SetPropertyOverride(NodePath("Wrist"), "semantic_label", Variant(std::string("robot_ov"))));
+    {
+        UnresolvedInstanceAttachment att;
+        att.parent_subpath = NodePath("OldLink");
+        att.node_name = "LostCam";
+        att.node_type = "Camera3D";
+        att.subtree = MakeRef<PackedScene>();
+        robot->AddUnresolvedInstanceAttachment(std::move(att));
+    }
+    ASSERT_TRUE(gripper->SetPropertyOverride(NodePath("Finger"), "drive_stiffness", Variant(static_cast<RealType>(120.0))));
+    {
+        UnresolvedInstanceAttachment att;
+        att.parent_subpath = NodePath("MissingTip");
+        att.node_name = "TipSensor";
+        att.node_type = "Node3D";
+        att.subtree = MakeRef<PackedScene>();
+        gripper->AddUnresolvedInstanceAttachment(std::move(att));
+    }
+
+    // 1. DescribeNode matches all 6 categories accurately (owning instance, NOT outermost!).
+    const auto light_info = SceneEditorPanel::DescribeNode(light, world);
+    EXPECT_FALSE(light_info.is_instance_root);
+    EXPECT_FALSE(light_info.is_inherited);
+    EXPECT_FALSE(light_info.is_local_child);
+
+    const auto robot_info = SceneEditorPanel::DescribeNode(robot, world);
+    EXPECT_TRUE(robot_info.is_outermost_instance_root);
+    EXPECT_FALSE(robot_info.is_local_child);
+    EXPECT_EQ(robot_info.subtree_override_count, 1u);
+    EXPECT_EQ(robot_info.unresolved_attachment_count, 1u);
+    EXPECT_EQ(robot_info.source_scene_path, robot_path);
+
+    const auto wrist_info = SceneEditorPanel::DescribeNode(wrist, world);
+    EXPECT_TRUE(wrist_info.is_inherited);
+    EXPECT_FALSE(wrist_info.is_local_child);
+    EXPECT_EQ(wrist_info.direct_override_count, 1u);
+    EXPECT_EQ(wrist_info.relative_override_path, "Wrist");
+
+    const auto cam_info = SceneEditorPanel::DescribeNode(cam, world);
+    EXPECT_TRUE(cam_info.is_local_child);
+    EXPECT_FALSE(cam_info.is_inherited);
+    EXPECT_FALSE(cam_info.is_instance_root);
+    EXPECT_EQ(cam_info.enclosing_instance_name, "Robot");
+    EXPECT_TRUE(cam_info.source_scene_path.empty());
+    EXPECT_TRUE(cam_info.relative_override_path.empty());
+    EXPECT_EQ(cam_info.direct_override_count, 0u);
+
+    const auto gripper_info = SceneEditorPanel::DescribeNode(gripper, world);
+    EXPECT_TRUE(gripper_info.is_local_child);
+    EXPECT_TRUE(gripper_info.is_instance_root);
+    EXPECT_TRUE(gripper_info.is_outermost_instance_root);
+    EXPECT_FALSE(gripper_info.is_inherited);
+    EXPECT_EQ(gripper_info.enclosing_instance_name, "Robot");
+    EXPECT_EQ(gripper_info.source_scene_path, gripper_path);
+    EXPECT_EQ(gripper_info.subtree_override_count, 1u);
+    EXPECT_EQ(gripper_info.unresolved_attachment_count, 1u);
+
+    const auto finger_info = SceneEditorPanel::DescribeNode(finger, world);
+    EXPECT_TRUE(finger_info.is_inherited);
+    EXPECT_FALSE(finger_info.is_local_child);
+    EXPECT_EQ(finger_info.source_scene_path, gripper_path);
+    EXPECT_EQ(finger_info.relative_override_path, "Finger");
+    EXPECT_EQ(finger_info.direct_override_count, 1u);
+
+    // 2. CanDragNode & CanReparentNode enforce inherited lock while allowing local children & local instances.
+    EXPECT_FALSE(SceneEditorPanel::CanDragNode(wrist, world, false));
+    EXPECT_FALSE(SceneEditorPanel::CanDragNode(inh_hand, world, false));
+    EXPECT_FALSE(SceneEditorPanel::CanDragNode(finger, world, false));
+    EXPECT_TRUE(SceneEditorPanel::CanDragNode(cam, world, false));
+    EXPECT_TRUE(SceneEditorPanel::CanDragNode(gripper, world, false));
+    EXPECT_TRUE(SceneEditorPanel::CanReparentNode(cam, world, world, false));
+    EXPECT_TRUE(SceneEditorPanel::CanReparentNode(light, wrist, world, false));
+    EXPECT_FALSE(SceneEditorPanel::CanReparentNode(wrist, world, world, false));
+    EXPECT_FALSE(SceneEditorPanel::CanReparentNode(gripper, finger, world, false)); // Cycle!
+
+    // 3. Two-stage viewport picking folds local child and local nested instance descendants to outermost Robot.
+    EXPECT_EQ(Editor::ResolveViewportPickSelection(cam, nullptr, world), robot);
+    EXPECT_EQ(Editor::ResolveViewportPickSelection(finger, nullptr, world), robot);
+    EXPECT_EQ(Editor::ResolveViewportPickSelection(cam, robot, world), cam);
+    EXPECT_EQ(Editor::ResolveViewportPickSelection(finger, robot, world), finger);
+
+    // 4. Transitive cycle check in Editor::AddSceneToEditedScene blocks adding a scene referencing current_scene_path_.
+    ASSERT_TRUE(editor->SaveEditedScene(world_path));
+    ASSERT_TRUE(editor->OpenSceneFromPath(world_path));
+    EXPECT_FALSE(editor->AddSceneToEditedScene(world_path));
+    // Also create a scene B referencing world_path and verify adding B into open world_path is blocked!
+    const std::string wrapper_path = "res://wrapper_of_world.jscn";
+    {
+        auto loaded_world = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+        ASSERT_TRUE(loaded_world.IsValid());
+        auto* wrap = Object::New<Node3D>();
+        wrap->SetName("Wrap");
+        Node* w_inst = loaded_world->Instantiate();
+        ASSERT_NE(w_inst, nullptr);
+        w_inst->SetSceneInstance(loaded_world);
+        wrap->AddChild(w_inst);
+        auto pw = MakeRef<PackedScene>();
+        ASSERT_TRUE(pw->Pack(wrap));
+        ASSERT_TRUE(ResourceSaver::Save(pw, wrapper_path));
+        Object::Delete(wrap);
+    }
+    EXPECT_FALSE(editor->AddSceneToEditedScene(wrapper_path));
+
+    // Also verify AddSceneToEditedScene safely selects the added node even when history limit is 0
+    // (command is destroyed immediately inside ExecuteSceneCommand).
+    editor->GetEngineContext()->SetSceneCommandHistoryLimit(0);
+    ASSERT_TRUE(editor->AddSceneToEditedScene(gripper_path));
+    ASSERT_NE(editor->GetSelected(), nullptr);
+    EXPECT_TRUE(editor->GetSelected()->GetSceneInstance().IsValid());
+    editor->GetEngineContext()->SetSceneCommandHistoryLimit(256);
+
+    // 5. Headless SceneEditorPanel draw with all 6 categories & badges succeeds cleanly.
+    {
+        auto* panel = Object::New<SceneEditorPanel>();
+        ImGuiIO& io = ImGui::GetIO();
+        io.DisplaySize = ImVec2(800.0f, 600.0f);
+        unsigned char* font_pixels = nullptr;
+        int font_w = 0;
+        int font_h = 0;
+        io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_w, &font_h);
+        ImGui::NewFrame();
+        panel->OnImGui();
+        ImGui::EndFrame();
+        Object::Delete(panel);
+    }
+
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+}
+
+TEST(TestEditorInteractions, p21b2_inspector_rebind_pruning_unresolved_attachments_and_sharing_lock) {
+    using namespace gobot;
+
+    ProjectSettings settings;
+    RenderServer render_server;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    auto* context = editor->GetEngineContext();
+    Node* world = editor->GetEditedSceneRoot();
+
+    // Source robot with BaseLink + Slider(Prismatic) -> Wrist -> InheritedCam.
+    auto robot_scene = MakeRef<PackedScene>();
+    {
+        auto* src_robot = Object::New<Robot3D>();
+        src_robot->SetName("Robot");
+        auto* base_link = Object::New<Link3D>();
+        base_link->SetName("BaseLink");
+        auto* slider = Object::New<Joint3D>();
+        slider->SetName("Slider");
+        slider->SetJointType(JointType::Prismatic);
+        slider->SetAxis(Vector3(1.0, 0.0, 0.0));
+        auto* wrist = Object::New<Link3D>();
+        wrist->SetName("Wrist");
+        auto* inh_cam = Object::New<Camera3D>();
+        inh_cam->SetName("RGBCam");
+        inh_cam->SetFovy(static_cast<RealType>(50.0));
+        wrist->AddChild(inh_cam);
+        slider->AddChild(wrist);
+        src_robot->AddChild(base_link);
+        src_robot->AddChild(slider);
+        ASSERT_TRUE(robot_scene->Pack(src_robot));
+        Object::Delete(src_robot);
+    }
+
+    // Instantiate Robot from a wrapper scene carrying a dangling override OldCam.fov_y = 75.0.
+    auto world_wrapper = MakeRef<PackedScene>();
+    SceneState::NodeData robot_data;
+    robot_data.type = "Robot3D";
+    robot_data.name = "Robot";
+    robot_data.parent = -1;
+    robot_data.instance = robot_scene;
+    robot_data.overrides.push_back({
+            NodePath("OldCam"),
+            "fov_y",
+            Variant(static_cast<RealType>(75.0)),
+            std::nullopt,
+            PropertyOverrideStatus::Applied});
+    world_wrapper->GetState()->AddNode(robot_data);
+    auto* robot = Object::PointerCastTo<Robot3D>(world_wrapper->Instantiate());
+    ASSERT_NE(robot, nullptr);
+    world->AddChild(robot);
+
+    // Attach a local Camera3D under BaseLink (MUST be excluded from Robot's override Rebind candidates!).
+    Node* base_link = robot->GetNodeOrNull(NodePath("BaseLink"));
+    ASSERT_NE(base_link, nullptr);
+    auto* local_cam = Object::New<Camera3D>();
+    local_cam->SetName("LocalCam");
+    base_link->AddChild(local_cam);
+
+    PropertyOverride dangling;
+    ASSERT_TRUE(robot->TryGetPropertyOverrideRecord(NodePath("OldCam"), "fov_y", &dangling));
+    ASSERT_EQ(dangling.status, PropertyOverrideStatus::Unresolved);
+
+    // 1. CollectRebindCandidates MUST include inherited Slider/Wrist/RGBCam and EXCLUDE LocalCam!
+    const auto rebind_candidates = EditorInspector::CollectRebindCandidates(robot, dangling, false);
+    ASSERT_EQ(rebind_candidates.size(), 1u);
+    EXPECT_EQ(static_cast<std::string>(rebind_candidates[0].target), "Slider/Wrist/RGBCam");
+
+    // 2. Add an unresolved local attachment carrying a MeshInstance3D with a built-in material shared with a live node.
+    auto shared_mat = MakeRef<PBRMaterial3D>();
+    shared_mat->SetAlbedo(Color(0.9f, 0.2f, 0.1f, 1.0f));
+    auto unique_local_mat = MakeRef<PBRMaterial3D>();
+    unique_local_mat->SetAlbedo(Color(0.1f, 0.9f, 0.2f, 1.0f));
+
+    auto* local_mesh_unique = Object::New<MeshInstance3D>();
+    local_mesh_unique->SetName("UniqueLocalMesh");
+    local_mesh_unique->SetMaterial(unique_local_mat);
+    base_link->AddChild(local_mesh_unique);
+
+    auto* live_mesh_shared = Object::New<MeshInstance3D>();
+    live_mesh_shared->SetName("LiveSharedMesh");
+    live_mesh_shared->SetMaterial(shared_mat);
+    world->AddChild(live_mesh_shared);
+
+    auto attachment_slice = MakeRef<PackedScene>();
+    {
+        auto* lost_mesh = Object::New<MeshInstance3D>();
+        lost_mesh->SetName("RGBCam");
+        lost_mesh->SetMaterial(shared_mat);
+        ASSERT_TRUE(attachment_slice->Pack(lost_mesh));
+        Object::Delete(lost_mesh);
+    }
+
+    UnresolvedInstanceAttachment unresolved_att;
+    unresolved_att.parent_subpath = NodePath("Slider/Wrist");
+    unresolved_att.node_name = "RGBCam";
+    unresolved_att.node_type = "MeshInstance3D";
+    unresolved_att.reason = UnresolvedAttachmentReason::NameConflict;
+    unresolved_att.subtree = attachment_slice;
+    const std::uint64_t att_id = robot->AddUnresolvedInstanceAttachment(unresolved_att);
+
+    // 3. Shared-resource lock: unique local child material is NOT locked; material shared with unresolved attachment IS locked!
+    EXPECT_FALSE(EditorPropertyResource::InspectResourceSharing(
+            unique_local_mat.Get(), local_mesh_unique, "material", world).is_shared);
+    const auto shared_info = EditorPropertyResource::InspectResourceSharing(
+            shared_mat.Get(), live_mesh_shared, "material", world);
+    EXPECT_TRUE(shared_info.is_shared);
+    EXPECT_TRUE(shared_info.is_referenced_by_source_scene);
+
+    // 4. CollectUnresolvedAttachmentWarnings & CollectReattachParentCandidates (with Motion lock via CanEditChildren!).
+    const auto att_warnings = EditorInspector::CollectUnresolvedAttachmentWarnings(robot, world);
+    ASSERT_EQ(att_warnings.size(), 1u);
+    EXPECT_EQ(att_warnings[0].attachment_id, att_id);
+    EXPECT_EQ(att_warnings[0].reason, UnresolvedAttachmentReason::NameConflict);
+    EXPECT_TRUE(EditorInspector::CollectUnresolvedAttachmentWarnings(base_link, world).empty());
+
+    // Lock Slider in Motion mode: Slider and its driven Wrist/RGBCam MUST be filtered out by CanEditChildren(probe)!
+    auto* slider = Object::PointerCastTo<Joint3D>(robot->GetNodeOrNull(NodePath("Slider")));
+    ASSERT_NE(slider, nullptr);
+    robot->SetMode(RobotMode::Motion);
+    slider->SetJointPosition(static_cast<RealType>(1.0));
+    ASSERT_TRUE(slider->IsMotionEditLocked());
+
+    UnresolvedInstanceAttachment live_att;
+    ASSERT_TRUE(robot->TryGetUnresolvedInstanceAttachment(att_id, &live_att));
+    const auto motion_candidates = EditorInspector::CollectReattachParentCandidates(robot, live_att);
+    for (const auto& c : motion_candidates) {
+        const std::string p = static_cast<std::string>(c.parent_subpath);
+        EXPECT_NE(p, "Slider");
+        EXPECT_NE(p, "Slider/Wrist");
+        EXPECT_NE(p, "Slider/Wrist/RGBCam");
+        EXPECT_NE(p, "BaseLink/LocalCam"); // Local children excluded!
+    }
+    EXPECT_GE(motion_candidates.size(), 2u); // "." and "BaseLink"
+
+    // Switch back to Assembly: Slider/Wrist appears first (matches original parent) with has_name_conflict & suggested_name "RGBCam2"!
+    robot->SetMode(RobotMode::Assembly);
+    const auto asm_candidates = EditorInspector::CollectReattachParentCandidates(robot, live_att);
+    ASSERT_FALSE(asm_candidates.empty());
+    EXPECT_EQ(static_cast<std::string>(asm_candidates[0].parent_subpath), "Slider/Wrist");
+    EXPECT_TRUE(asm_candidates[0].matches_original_parent);
+    EXPECT_TRUE(asm_candidates[0].has_name_conflict);
+    EXPECT_EQ(asm_candidates[0].suggested_name, "RGBCam2");
+
+    // 5. Reattach via EditorInspector helper (with suggested name) + Undo + Delete + Undo.
+    EXPECT_FALSE(EditorInspector::ReattachUnresolvedAttachmentWarning(
+            robot, att_id, "Slider/Wrist", "RGBCam", context)); // Conflict rejected!
+    ASSERT_TRUE(EditorInspector::ReattachUnresolvedAttachmentWarning(
+            robot, att_id, "Slider/Wrist", "RGBCam2", context));
+    EXPECT_TRUE(EditorInspector::CollectUnresolvedAttachmentWarnings(robot, world).empty());
+    EXPECT_NE(robot->GetNodeOrNull(NodePath("Slider/Wrist/RGBCam2")), nullptr);
+
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_EQ(EditorInspector::CollectUnresolvedAttachmentWarnings(robot, world).size(), 1u);
+    EXPECT_EQ(robot->GetNodeOrNull(NodePath("Slider/Wrist/RGBCam2")), nullptr);
+
+    ASSERT_TRUE(EditorInspector::DeleteUnresolvedAttachmentWarning(robot, att_id, context));
+    EXPECT_TRUE(EditorInspector::CollectUnresolvedAttachmentWarnings(robot, world).empty());
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_EQ(EditorInspector::CollectUnresolvedAttachmentWarnings(robot, world).size(), 1u);
+
+    // 6. Headless ImGui render of EditorInspector with both Override and Attachment warnings succeeds cleanly.
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+    Variant robot_var(robot);
+    auto* inspector = Object::New<EditorInspector>(robot_var);
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(800.0f, 600.0f);
+    unsigned char* font_pixels = nullptr;
+    int font_w = 0;
+    int font_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_w, &font_h);
+    ImGui::NewFrame();
+    ImGui::Begin("P21b2WarningsRenderTest");
+    inspector->OnImGui();
+    ImGui::End();
+    ImGui::EndFrame();
+
+    Object::Delete(inspector);
+    EditorInspector::RemoveInspectorPlugin(default_plugin);
     Object::Delete(editor);
     tree->Finalize();
     Object::Delete(tree);

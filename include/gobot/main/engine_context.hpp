@@ -48,6 +48,7 @@ public:
                       const std::string& scene_path = "");
     Node* GetSceneRoot() const;
     const std::string& GetScenePath() const;
+    const std::string& GetSceneSourcePath() const;
     void SetScenePath(const std::string& scene_path);
     bool SyncMovedScenePath(const std::string& from_path,
                             const std::string& to_path,
@@ -148,6 +149,7 @@ private:
     void ClearOwnedScene();
     void AttachOwnedSceneToRuntimeTree();
     void AdvanceSceneEpoch();
+    std::string ResolveSceneSourcePath(const std::string& scene_path) const;
     void SetLastError(std::string error);
 
     ProjectSettings* project_settings_{nullptr};
@@ -160,6 +162,7 @@ private:
     // with ReferenceError instead of accidentally resolving into a new scene.
     std::uint64_t scene_epoch_{1};
     std::string scene_path_;
+    std::string scene_source_path_;
     std::string last_error_;
     std::vector<DebugArrow> debug_arrows_;
     SceneChangedCallback scene_changed_callback_;

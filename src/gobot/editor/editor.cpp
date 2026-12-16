@@ -22,6 +22,7 @@
 #include "gobot/core/io/python_script.hpp"
 #include "gobot/core/io/resource_loader.hpp"
 #include "gobot/core/os/input.hpp"
+#include "gobot/core/string_utils.hpp"
 #include "gobot/editor/edited_scene.hpp"
 #include "gobot/editor/node3d_editor.hpp"
 #include "gobot/editor/project_hook_runner.hpp"
@@ -609,7 +610,7 @@ void Editor::RequestImportSceneFromPath(const std::string& path) {
     });
 }
 
-bool Editor::AddSceneToEditedScene(const std::string& path) {
+bool Editor::AddSceneToEditedScene(const std::string& path, Node* parent) {
     if (IsScenePlaySessionRunning()) {
         LOG_WARN("Cannot add scene '{}' while Scene Play is active.", path);
         return false;
@@ -621,6 +622,13 @@ bool Editor::AddSceneToEditedScene(const std::string& path) {
         return false;
     }
 
+    Node* target_parent = parent != nullptr ? parent : static_cast<Node*>(root);
+    if (target_parent->IsDeletedInUndo() ||
+        (target_parent != root && !root->IsAncestorOf(target_parent))) {
+        LOG_ERROR("Cannot add scene '{}': target parent is not part of the edited scene.", path);
+        return false;
+    }
+
     Ref<Resource> resource = ResourceLoader::Load(path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse);
     Ref<PackedScene> packed_scene = dynamic_pointer_cast<PackedScene>(resource);
     if (!packed_scene.IsValid()) {
@@ -628,20 +636,35 @@ bool Editor::AddSceneToEditedScene(const std::string& path) {
         return false;
     }
     if (packed_scene->GetPath().empty()) {
-        packed_scene->SetPath(path, false);
+        packed_scene->SetPath(NormalizeResourcePath(path), false);
     }
 
+    const std::string owner_scene_path =
+            !engine_context_->GetSceneSourcePath().empty()
+                    ? engine_context_->GetSceneSourcePath()
+                    : current_scene_path_;
+    if (!owner_scene_path.empty()) {
+        std::string cycle_chain;
+        if (PackedScene::WouldCreateSceneDependencyCycle(owner_scene_path, packed_scene, &cycle_chain)) {
+            LOG_ERROR("Cannot add scene '{}': cyclic scene instance dependency detected ({}).",
+                      path,
+                      cycle_chain);
+            return false;
+        }
+    }
+
+    auto command_result = std::make_shared<SceneCommandNodeResult>();
     auto command = std::make_unique<AddPackedSceneChildCommand>(
-            root->GetInstanceId(),
+            target_parent->GetInstanceId(),
             packed_scene,
             true,
-            true);
-    AddPackedSceneChildCommand* command_ptr = command.get();
+            true,
+            command_result);
     if (!engine_context_->ExecuteSceneCommand(std::move(command))) {
         return false;
     }
 
-    auto* added = Object::PointerCastTo<Node3D>(ObjectDB::GetInstance(command_ptr->GetChildId()));
+    auto* added = Object::PointerCastTo<Node>(ObjectDB::GetInstance(command_result->node_id));
     SetSelected(added);
     return true;
 }

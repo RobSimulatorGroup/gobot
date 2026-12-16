@@ -1544,6 +1544,416 @@ def main():
     ctx_b.clear_scene()
     assert not old_alias.valid and not moved.valid
 
+    # P2.1b: End-to-end local child additions, local nested scene instances, cycle protection,
+    # and unresolved attachment delete/reattach with Undo/Redo & tombstone handle isolation.
+    with TemporaryDirectory() as p21b_project:
+        gobot.set_project_path(p21b_project)
+        p21b_ctx = gobot.app.create_context()
+        p21b_ctx.set_project_path(p21b_project)
+
+        # Build source Robot.jscn (Robot -> BaseLink, Wrist) and Gripper.jscn (Gripper -> Finger).
+        robot_src = gobot.create_node("Node3D", "Robot")
+        robot_src.add_child(gobot.create_node("Node3D", "BaseLink"))
+        robot_src.add_child(gobot.create_node("Node3D", "Wrist"))
+        gobot.save_scene(robot_src, "res://robot.jscn")
+
+        gripper_src = gobot.create_node("Node3D", "Gripper")
+        finger_src = gobot.create_node("Joint3D", "Finger")
+        finger_src.set("drive_stiffness", 50.0)
+        gripper_src.add_child(finger_src)
+        gobot.save_scene(gripper_src, "res://gripper.jscn")
+
+        # Create empty world.jscn and load it into p21b_ctx.
+        world_seed = gobot.create_node("Node3D", "World")
+        gobot.save_scene(world_seed, "res://world.jscn")
+        world_root = p21b_ctx.load_scene("res://world.jscn")
+
+        # Mount Robot at root, then mount local Camera3D and local nested Gripper under Robot/Wrist.
+        robot = world_root.add_scene_instance("res://robot.jscn")
+        assert robot.is_scene_instance is True
+        assert robot.scene_instance_path == "res://robot.jscn"
+        assert robot.is_inherited is False
+        assert robot.is_local_child is False
+
+        wrist = robot.find("Wrist")
+        assert wrist is not None
+        assert wrist.is_inherited is True
+        assert wrist.is_local_child is False
+
+        # Inherited nodes remain structurally protected.
+        try:
+            wrist.name = "IllegalRename"
+            raise AssertionError("expected renaming inherited node to fail")
+        except RuntimeError:
+            pass
+        try:
+            wrist.reparent(world_root)
+            raise AssertionError("expected reparenting inherited node to fail")
+        except RuntimeError:
+            pass
+
+        cam = wrist.add_child(gobot.create_node("Camera3D", "RGBCam"), True)
+        assert cam.is_local_child is True
+        assert cam.is_inherited is False
+        assert cam.is_scene_instance is False
+        cam.set("fov_y", 72.0)
+
+        gripper = wrist.add_scene_instance("res://gripper.jscn")
+        assert gripper.is_local_child is True
+        assert gripper.is_scene_instance is True
+        assert gripper.scene_instance_path == "res://gripper.jscn"
+        assert gripper.is_inherited is False
+        finger = gripper.find("Finger")
+        assert finger is not None
+        assert finger.is_inherited is True
+        assert finger.is_local_child is False
+        finger.set("drive_stiffness", 160.0)
+
+        # Self-cycle and transitive cycle (World -> Wrapper -> World) are rejected.
+        try:
+            world_root.add_scene_instance("res://world.jscn")
+            raise AssertionError("expected self-cycle add_scene_instance to fail")
+        except RuntimeError:
+            pass
+
+        gobot.save_scene(world_root, "res://world.jscn")
+
+        # Wrap world.jscn inside wrapper.jscn and verify adding wrapper.jscn back into world.jscn fails.
+        wrap_ctx = gobot.app.create_context()
+        wrap_ctx.set_project_path(p21b_project)
+        wrap_seed = gobot.create_node("Node3D", "Wrap")
+        gobot.save_scene(wrap_seed, "res://wrapper.jscn")
+        wrap_root = wrap_ctx.load_scene("res://wrapper.jscn")
+        wrap_root.add_scene_instance("res://world.jscn")
+        gobot.save_scene(wrap_root, "res://wrapper.jscn")
+        wrap_ctx.clear_scene()
+
+        try:
+            world_root.add_scene_instance("res://wrapper.jscn")
+            raise AssertionError("expected transitive cycle add_scene_instance to fail")
+        except RuntimeError:
+            pass
+
+        # Mutate robot.jscn: rename Wrist -> NewWrist so both RGBCam and Gripper become MissingParent unresolved attachments!
+        robot_src_v2 = gobot.create_node("Node3D", "Robot")
+        robot_src_v2.add_child(gobot.create_node("Node3D", "BaseLink"))
+        new_wrist_src = gobot.create_node("Node3D", "NewWrist")
+        new_wrist_src.add_child(gobot.create_node("Node3D", "RGBCam"))  # triggers NameConflict if reattached without rename
+        robot_src_v2.add_child(new_wrist_src)
+        gobot.save_scene(robot_src_v2, "res://robot.jscn")
+
+        # Reload world.jscn and inspect unresolved_attachments.
+        reloaded_world = p21b_ctx.load_scene("res://world.jscn")
+        reloaded_robot = reloaded_world.find("Robot")
+        assert reloaded_robot is not None
+        attachments = reloaded_robot.unresolved_attachments
+        assert len(attachments) == 2
+        by_name = {entry["node_name"]: entry for entry in attachments}
+        assert set(by_name.keys()) == {"RGBCam", "Gripper"}
+        assert by_name["RGBCam"]["reason"] == "missing_parent"
+        assert by_name["RGBCam"]["parent_subpath"] == "Wrist"
+        assert by_name["Gripper"]["reason"] == "missing_parent"
+
+        # Invalid raw parent_subpath with empty segment MUST raise ValueError BEFORE NodePath construction.
+        try:
+            reloaded_robot.reattach_unresolved_attachment(by_name["RGBCam"]["id"], "NewWrist//Sub")
+            raise AssertionError("expected ValueError on Wrist//Sub empty path segment")
+        except ValueError:
+            pass
+
+        # NameConflict under NewWrist is rejected without explicit name, succeeds with explicit name="RGBCam2".
+        try:
+            reloaded_robot.reattach_unresolved_attachment(by_name["RGBCam"]["id"], "NewWrist")
+            raise AssertionError("expected RuntimeError on NameConflict without explicit rename")
+        except RuntimeError:
+            pass
+
+        reattached_cam = reloaded_robot.reattach_unresolved_attachment(
+            by_name["RGBCam"]["id"], "NewWrist", name="RGBCam2"
+        )
+        assert reattached_cam.valid is True
+        assert reattached_cam.name == "RGBCam2"
+        assert reattached_cam.is_local_child is True
+        assert abs(float(reattached_cam.get("fov_y")) - 72.0) < 1e-5
+        reattached_cam_id = reattached_cam.id
+        assert len(reloaded_robot.unresolved_attachments) == 1
+
+        # Undo reattach tombstones handle and restores unresolved attachment; Redo restores exact same ObjectID!
+        assert p21b_ctx.undo() is True
+        assert reattached_cam.valid is False
+        assert len(reloaded_robot.unresolved_attachments) == 2
+        assert p21b_ctx.redo() is True
+        assert reattached_cam.valid is True
+        assert reattached_cam.id == reattached_cam_id
+        assert len(reloaded_robot.unresolved_attachments) == 1
+
+        # Reattach local nested Gripper and verify its preserved override survived!
+        reattached_gripper = reloaded_robot.reattach_unresolved_attachment(
+            by_name["Gripper"]["id"], "NewWrist"
+        )
+        assert reattached_gripper.is_local_child is True
+        assert reattached_gripper.is_scene_instance is True
+        assert abs(float(reattached_gripper.find("Finger").get("drive_stiffness")) - 160.0) < 1e-5
+        assert len(reloaded_robot.unresolved_attachments) == 0
+
+        # Undo Gripper reattach -> delete_unresolved_attachment -> Undo restores it.
+        assert p21b_ctx.undo() is True
+        assert len(reloaded_robot.unresolved_attachments) == 1
+        reloaded_robot.delete_unresolved_attachment(by_name["Gripper"]["id"])
+        assert len(reloaded_robot.unresolved_attachments) == 0
+        assert p21b_ctx.undo() is True
+        assert len(reloaded_robot.unresolved_attachments) == 1
+
+        p21b_ctx.clear_scene()
+
+        # P2.1b-4 review regressions:
+        # 1) Two contexts opening A & B and mutually mounting each other: saving B succeeds,
+        #    saving A MUST reject via on-disk cycle scan and preserve A's bytes intact.
+        import json as _json
+
+        a_path = "res://p21b4_a.jscn"
+        b_path = "res://p21b4_b.jscn"
+        c_path = "res://p21b4_c.jscn"
+        for root_name, path in (("SceneA", a_path), ("SceneB", b_path), ("SceneC", c_path)):
+            n = gobot.create_node("Node3D", root_name)
+            if path == b_path:
+                n.add_child(gobot.create_node("Node3D", "Wrist"))
+            gobot.save_scene(n, path)
+
+        left_ctx = gobot.app.create_context()
+        right_ctx = gobot.app.create_context()
+        left_ctx.set_project_path(p21b_project)
+        right_ctx.set_project_path(p21b_project)
+        left_a = left_ctx.load_scene(a_path)
+        right_b = right_ctx.load_scene(b_path)
+        left_a.add_scene_instance(b_path)
+        right_b.add_scene_instance(a_path)
+        gobot.save_scene(right_b, b_path)
+
+        a_disk = Path(p21b_project) / "p21b4_a.jscn"
+        original_a_bytes = a_disk.read_bytes()
+        try:
+            gobot.save_scene(left_a, a_path)
+            raise AssertionError("expected two-context mutual cycle save to fail")
+        except RuntimeError:
+            pass
+        assert a_disk.read_bytes() == original_a_bytes
+        left_ctx.load_scene(a_path)
+        right_ctx.load_scene(b_path)
+        left_ctx.clear_scene()
+        right_ctx.clear_scene()
+
+        # 2) Standalone gobot.load_scene(A) rejects self-mount AND reports accurate ownership
+        #    even when the active app context has a different scene C loaded.
+        active_ctx = gobot.app.context()
+        active_ctx.set_project_path(p21b_project)
+        # Re-seed clean B (without A) and A mounting B + local Cam.
+        clean_b = gobot.create_node("Node3D", "SceneB")
+        clean_b.add_child(gobot.create_node("Node3D", "Wrist"))
+        gobot.save_scene(clean_b, b_path)
+        seeded_a = left_ctx.load_scene(a_path)
+        mounted_b = seeded_a.add_scene_instance(b_path)
+        mounted_b.find("Wrist").add_child(gobot.create_node("Camera3D", "Cam"))
+        gobot.save_scene(seeded_a, a_path)
+        left_ctx.clear_scene()
+
+        active_ctx.load_scene(c_path)
+        standalone_a = gobot.load_scene(a_path)
+        standalone_wrist = standalone_a.root.find("SceneB/Wrist")
+        assert standalone_wrist is not None
+        assert standalone_wrist.is_inherited is True
+        standalone_cam = standalone_wrist.find("Cam")
+        assert standalone_cam is not None
+        assert standalone_cam.is_local_child is True
+
+        before_children = standalone_a.root.child_count
+        try:
+            standalone_a.root.add_scene_instance(a_path)
+            raise AssertionError("expected standalone gobot.load_scene self-mount to fail")
+        except RuntimeError:
+            pass
+        assert standalone_a.root.child_count == before_children
+        try:
+            standalone_wrist.add_scene_instance(a_path)
+            raise AssertionError("expected standalone descendant self-mount to fail")
+        except RuntimeError:
+            pass
+        active_ctx.clear_scene()
+
+        # 3) Legacy v4 scene with non-string 'name' on an instance direct child must fail load.
+        bad_v4_disk = Path(p21b_project) / "p21b4_bad_v4.jscn"
+        bad_doc = _json.loads(a_disk.read_text(encoding="utf-8"))
+        bad_doc["__VERSION__"] = 4
+        local_node = bad_doc["__NODES__"][-1]
+        local_node.pop("parent_subpath", None)
+        local_node["name"] = {"invalid": 1}
+        bad_v4_disk.write_text(_json.dumps(bad_doc), encoding="utf-8")
+        try:
+            left_ctx.load_scene("res://p21b4_bad_v4.jscn")
+            raise AssertionError("expected malformed v4 non-string name to fail load")
+        except RuntimeError:
+            pass
+        left_ctx.clear_scene()
+
+        # 4) P2.1b-5: Plain relative host paths and backslash external resource paths must not
+        #    bypass direct self-mount or save-time cycle guards.
+        sub_a_path = "res://sub/p21b5_a.jscn"
+        deep_a_path = "res://deep/nested/p21b5_a2.jscn"
+        sub_b_path = "res://p21b5_b.jscn"
+        gobot.save_scene(gobot.create_node("Node3D", "SubA"), sub_a_path)
+        gobot.save_scene(gobot.create_node("Node3D", "DeepA"), deep_a_path)
+        gobot.save_scene(gobot.create_node("Node3D", "SubB"), sub_b_path)
+
+        for rel_host in ("sub/p21b5_a.jscn", "./sub/p21b5_a.jscn", r"sub\p21b5_a.jscn"):
+            standalone_rel = gobot.load_scene(rel_host)
+            before_count = standalone_rel.root.child_count
+            for candidate in (sub_a_path, "./sub/p21b5_a.jscn", r"sub\p21b5_a.jscn"):
+                try:
+                    standalone_rel.root.add_scene_instance(candidate)
+                    raise AssertionError(f"expected self-mount rejection for {rel_host} <- {candidate}")
+                except RuntimeError:
+                    pass
+                assert standalone_rel.root.child_count == before_count
+
+            ctx_rel_root = left_ctx.load_scene(rel_host)
+            before_ctx_count = ctx_rel_root.child_count
+            try:
+                ctx_rel_root.add_scene_instance(sub_a_path)
+                raise AssertionError(f"expected context self-mount rejection for {rel_host}")
+            except RuntimeError:
+                pass
+            assert ctx_rel_root.child_count == before_ctx_count
+            left_ctx.clear_scene()
+
+        # Pinning standalone source path at load time keeps self-mount guarded even after
+        # switching the active project path.
+        pinned_rel = gobot.load_scene("sub/p21b5_a.jscn")
+        sub_a_disk = Path(p21b_project) / "sub" / "p21b5_a.jscn"
+        with TemporaryDirectory() as other_project:
+            gobot.set_project_path(other_project)
+            try:
+                pinned_rel.root.add_scene_instance(str(sub_a_disk))
+                raise AssertionError("expected pinned standalone self-mount rejection across project switch")
+            except RuntimeError:
+                pass
+        gobot.set_project_path(p21b_project)
+
+        def _rewrite_b_ext_ref(target_res_path, raw_ext_path):
+            gobot.save_scene(gobot.create_node("Node3D", "SubB"), sub_b_path)
+            b_root = left_ctx.load_scene(sub_b_path)
+            b_root.add_scene_instance(target_res_path)
+            gobot.save_scene(b_root, sub_b_path)
+            left_ctx.clear_scene()
+            b_file = Path(p21b_project) / "p21b5_b.jscn"
+            b_doc = _json.loads(b_file.read_text(encoding="utf-8"))
+            assert len(b_doc["__EXT_RESOURCES__"]) == 1
+            b_doc["__EXT_RESOURCES__"][0]["__PATH__"] = raw_ext_path
+            b_file.write_text(_json.dumps(b_doc), encoding="utf-8")
+            reloaded_b = left_ctx.load_scene(sub_b_path)
+            assert reloaded_b.child_count == 1
+            left_ctx.clear_scene()
+
+        for target_res, target_rel_disk, raw_bs_path in (
+            (sub_a_path, Path("sub") / "p21b5_a.jscn", r"sub\p21b5_a.jscn"),
+            (deep_a_path, Path("deep") / "nested" / "p21b5_a2.jscn", r"deep\nested\p21b5_a2.jscn"),
+        ):
+            _rewrite_b_ext_ref(target_res, raw_bs_path)
+            host_a = left_ctx.load_scene(target_res)
+            try:
+                host_a.add_scene_instance(sub_b_path)
+                raise AssertionError(f"expected mount cycle rejection for backslash ref {raw_bs_path}")
+            except RuntimeError:
+                pass
+            left_ctx.clear_scene()
+
+            new_a_root = gobot.create_node("Node3D", "NewA")
+            new_a_root.add_scene_instance(sub_b_path)
+            target_disk = Path(p21b_project) / target_rel_disk
+            before_bytes = target_disk.read_bytes()
+            try:
+                gobot.save_scene(new_a_root, target_res)
+                raise AssertionError(f"expected save cycle rejection for backslash ref {raw_bs_path}")
+            except RuntimeError:
+                pass
+            assert target_disk.read_bytes() == before_bytes
+            left_ctx.load_scene(target_res)
+            left_ctx.load_scene(sub_b_path)
+            left_ctx.clear_scene()
+
+        # 5) P2.1b-6: EngineContext pins scene source path identity on load so switching projects
+        #    preserves user-visible scene_path while keeping cross-project cycle detection accurate
+        #    (even when a same-named res:// scene from the previous project stays live in ResourceCache).
+        with TemporaryDirectory() as proj_a, TemporaryDirectory() as proj_b:
+            for project_dir, root_name in ((proj_a, "ProjA"), (proj_b, "ProjB")):
+                gobot.set_project_path(project_dir)
+                scene_root = gobot.create_node("Node3D", root_name)
+                scene_root.add_child(gobot.create_node("Node3D", "MountPoint"))
+                gobot.save_scene(scene_root, "res://sub/A.jscn")
+
+            disk_a = str(Path(proj_a) / "sub" / "A.jscn")
+            disk_b = str(Path(proj_b) / "sub" / "A.jscn")
+
+            # Uncached path: load A in proj_a, switch context to proj_b.
+            switch_ctx = gobot.app.create_context()
+            switch_ctx.set_project_path(proj_a)
+            root_a = switch_ctx.load_scene("sub/A.jscn")
+            assert switch_ctx.scene_path == "res://sub/A.jscn"
+            switch_ctx.set_project_path(proj_b)
+            assert switch_ctx.scene_path == "res://sub/A.jscn"
+
+            before_children = root_a.child_count
+            try:
+                root_a.add_scene_instance(disk_a)
+                raise AssertionError("expected self-mount rejection for original project scene after project switch")
+            except RuntimeError:
+                pass
+            assert root_a.child_count == before_children
+
+            mount_point = root_a.find("MountPoint")
+            assert mount_point is not None
+            try:
+                mount_point.add_scene_instance(disk_a)
+                raise AssertionError("expected descendant self-mount rejection after project switch")
+            except RuntimeError:
+                pass
+            assert mount_point.child_count == 0
+
+            mounted_b_abs = root_a.add_scene_instance(disk_b)
+            assert mounted_b_abs.name == "ProjB"
+            mounted_b_res = root_a.add_scene_instance("res://sub/A.jscn")
+            assert mounted_b_res.is_scene_instance
+            mounted_b_rel = root_a.add_scene_instance("sub/A.jscn")
+            assert mounted_b_rel.is_scene_instance
+            assert root_a.child_count == before_children + 3
+
+            # Cached cross-project PackedScene: keep proj_a's res://sub/A.jscn live in ResourceCache.
+            gobot.set_project_path(proj_a)
+            cache_holder = gobot.create_node("Node3D", "CacheHolder")
+            cache_holder.add_scene_instance("res://sub/A.jscn")
+
+            # Under proj_b, proj_a's open scene must still reject disk_a even when ResourceCache returns
+            # the cached PackedScene whose GetPath() is "res://sub/A.jscn".
+            try:
+                root_a.add_scene_instance(disk_a)
+                raise AssertionError("expected cached self-mount rejection across project switch")
+            except RuntimeError:
+                pass
+
+            # Reloading sub/A.jscn under proj_b pins identity to proj_b: reject proj_b, allow cached proj_a.
+            root_b = switch_ctx.load_scene("sub/A.jscn")
+            assert switch_ctx.scene_path == "res://sub/A.jscn"
+            for self_b_candidate in (disk_b, "res://sub/A.jscn", "sub/A.jscn"):
+                try:
+                    root_b.add_scene_instance(self_b_candidate)
+                    raise AssertionError(f"expected proj_b self-mount rejection for {self_b_candidate}")
+                except RuntimeError:
+                    pass
+            mounted_cached_a = root_b.add_scene_instance(disk_a)
+            assert mounted_cached_a.name == "ProjA"
+            switch_ctx.clear_scene()
+            assert switch_ctx.scene_path == ""
+        gobot.set_project_path(p21b_project)
+
     assert_stubs_match_runtime()
 
 

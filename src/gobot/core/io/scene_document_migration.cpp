@@ -8,6 +8,8 @@
 
 #include <cstdint>
 #include <limits>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include <fmt/format.h>
@@ -230,17 +232,44 @@ bool MigrateV4ToV5(Json& document,
     }
 
     // Legacy v3/v4 documents accepted by HasValidHierarchy could parent a node directly under an
-    // instance node without 'parent_subpath' (and optionally without a 'name'). Normalize those
-    // legacy entries to "." and assign a deterministic collision-free name when unnamed so they
-    // remain loadable under v5 validation.
-    auto has_non_at_invalid_char = [](const std::string& raw) -> bool {
+    // instance node without 'parent_subpath' (and optionally without a 'name', or with duplicate
+    // normalized sibling names). Normalize those legacy entries to "." and assign deterministic
+    // collision-free names when unnamed or colliding so they remain loadable under v5 validation.
+    auto normalize_legacy_name = [](const std::string& raw) -> std::string {
+        if (raw.empty()) {
+            return {};
+        }
+        bool valid_exact = true;
         for (char ch : raw) {
             if (ch == '.' || ch == ':' || ch == '/' || ch == '\\' || ch == ' ') {
-                return true;
+                valid_exact = false;
+                break;
             }
         }
-        return false;
+        if (valid_exact) {
+            return raw;
+        }
+        std::string stripped;
+        stripped.reserve(raw.size());
+        for (char ch : raw) {
+            if (ch != '.' && ch != ':' && ch != '/' && ch != '\\' && ch != ' ' && ch != '@') {
+                stripped.push_back(ch);
+            }
+        }
+        return stripped;
     };
+    auto strip_type_chars = [](const std::string& raw) -> std::string {
+        std::string out;
+        out.reserve(raw.size());
+        for (char ch : raw) {
+            if (ch != '.' && ch != ':' && ch != '/' && ch != '\\' && ch != ' ' && ch != '@') {
+                out.push_back(ch);
+            }
+        }
+        return out;
+    };
+
+    std::unordered_map<std::size_t, std::unordered_set<std::string>> claimed_legacy_names_by_parent;
 
     for (std::size_t i = 0; i < node_count; ++i) {
         Json& node = (*nodes_it)[i];
@@ -264,48 +293,43 @@ bool MigrateV4ToV5(Json& document,
                       source_path);
             node["parent_subpath"] = ".";
 
-            bool needs_legacy_name = false;
+            std::string normalized_name;
             const auto name_it = node.find("name");
-            if (name_it == node.end()) {
-                needs_legacy_name = true;
-            } else if (name_it->is_string()) {
-                const std::string raw_name = name_it->get<std::string>();
-                if (raw_name.empty()) {
-                    needs_legacy_name = true;
-                } else if (has_non_at_invalid_char(raw_name)) {
-                    std::string stripped;
-                    for (char ch : raw_name) {
-                        if (ch != '.' && ch != ':' && ch != '/' && ch != '\\' && ch != ' ' && ch != '@') {
-                            stripped.push_back(ch);
-                        }
+            if (name_it != node.end()) {
+                if (!name_it->is_string()) {
+                    if (error != nullptr) {
+                        *error = fmt::format(
+                                "Scene node at index {} has non-string 'name' in '{}'.",
+                                i,
+                                source_path);
                     }
-                    if (stripped.empty()) {
-                        needs_legacy_name = true;
-                    }
+                    return false;
                 }
+                normalized_name = normalize_legacy_name(name_it->get<std::string>());
             }
-            if (needs_legacy_name) {
-                auto strip_type_chars = [](const std::string& raw) -> std::string {
-                    std::string out;
-                    out.reserve(raw.size());
-                    for (char ch : raw) {
-                        if (ch != '.' && ch != ':' && ch != '/' && ch != '\\' && ch != ' ' && ch != '@') {
-                            out.push_back(ch);
-                        }
+
+            auto& claimed = claimed_legacy_names_by_parent[static_cast<std::size_t>(parent_idx)];
+            if (normalized_name.empty() || claimed.contains(normalized_name)) {
+                std::string base_part = normalized_name;
+                if (base_part.empty()) {
+                    if (const auto type_it = node.find("type"); type_it != node.end() && type_it->is_string()) {
+                        base_part = strip_type_chars(type_it->get<std::string>());
+                    } else if (const auto legacy_type_it = node.find("__TYPE__");
+                               legacy_type_it != node.end() && legacy_type_it->is_string()) {
+                        base_part = strip_type_chars(legacy_type_it->get<std::string>());
                     }
-                    return out;
-                };
-                std::string type_part;
-                if (const auto type_it = node.find("type"); type_it != node.end() && type_it->is_string()) {
-                    type_part = strip_type_chars(type_it->get<std::string>());
-                } else if (const auto legacy_type_it = node.find("__TYPE__");
-                           legacy_type_it != node.end() && legacy_type_it->is_string()) {
-                    type_part = strip_type_chars(legacy_type_it->get<std::string>());
+                    if (base_part.empty()) {
+                        base_part = "Node";
+                    }
                 }
-                if (type_part.empty()) {
-                    type_part = "Node";
+                std::string candidate = fmt::format("@{}@legacy_{}", base_part, i);
+                for (std::size_t suffix = 1; claimed.contains(candidate); ++suffix) {
+                    candidate = fmt::format("@{}@legacy_{}_{}", base_part, i, suffix);
                 }
-                node["name"] = fmt::format("@{}@legacy_{}", type_part, i);
+                node["name"] = candidate;
+                claimed.insert(std::move(candidate));
+            } else {
+                claimed.insert(std::move(normalized_name));
             }
         }
     }

@@ -69,6 +69,7 @@ public:
         Ref<PackedScene> instance;
         std::vector<PropertyData> properties;
         std::vector<PropertyOverride> overrides;
+        bool allow_legacy_name_disambiguation = false; // Runtime-only flag for migrated v3/v4 direct instance children
     };
 
     std::size_t GetNodeCount() const;
@@ -107,6 +108,23 @@ public:
     bool Pack(Node* root, PackMode mode = PackMode::Authoring);
 
     Node* Instantiate() const;
+    Node* InstantiateDeferred(std::vector<Node*>* out_pending_instantiated) const;
+    static void DispatchSceneInstantiated(const std::vector<Node*>& pending_nodes);
+
+    static bool WouldCreateSceneDependencyCycle(
+            const std::string& target_scene_path,
+            const Ref<PackedScene>& candidate_scene,
+            std::string* out_cycle_chain = nullptr);
+
+    static bool WouldDependencyPathCreateSceneCycle(
+            const std::string& target_scene_path,
+            const std::string& dependency_path,
+            std::string* out_cycle_chain = nullptr);
+
+    static bool HasSceneDependencyCycleForSaveTarget(
+            const std::string& target_scene_path,
+            const Ref<PackedScene>& packed_scene,
+            std::string* out_cycle_chain = nullptr);
 
     static bool NormalizeOverrideTarget(const NodePath& target, NodePath* out_normalized);
 
@@ -166,7 +184,9 @@ private:
     struct InheritedPropertyCache;
     struct InstantiationContext;
 
-    Node* InstantiateInternal(std::unordered_set<const PackedScene*>& visiting) const;
+    Node* InstantiateInternal(
+            std::unordered_set<const PackedScene*>& visiting,
+            std::vector<Node*>* out_pending_instantiated) const;
 
     const InheritedPropertyCache& EnsureInheritedPropertyCache() const;
 

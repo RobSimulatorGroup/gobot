@@ -141,7 +141,7 @@ std::string SimplifyPath(std::string_view path) {
         }
     }
 
-    Replace(s, "\\", "/");
+    s = ReplaceAll(s, "\\", "/");
     while (true) { // in case of using 2 or more slash
         std::string compare = ReplaceAll(s, "//", "/");
         if (s == compare) {
@@ -187,6 +187,78 @@ std::string ValidateLocalPath(const std::string& path) {
     } else {
         return ProjectSettings::GetInstance()->LocalizePath(path);
     }
+}
+
+std::string NormalizeResourcePath(const std::string& path) {
+    if (path.empty()) {
+        return {};
+    }
+    if (!ProjectSettings::HasInstance()) {
+        return SimplifyPath(path);
+    }
+    return ProjectSettings::GetInstance()->LocalizePath(ValidateLocalPath(path));
+}
+
+std::string ResolveExternalResourcePath(const std::string& owner_path,
+                                        const std::string& resource_path) {
+    if (resource_path.empty()) {
+        return {};
+    }
+    std::string resolved = resource_path;
+    if (resolved.find("://") == std::string::npos && IsRelativePath(resolved)) {
+        const std::string owner_local_path = NormalizeResourcePath(owner_path);
+        const std::string base_dir = GetBaseDir(owner_local_path);
+        if (!base_dir.empty()) {
+            resolved = PathJoin(base_dir, resolved);
+        }
+    }
+    return NormalizeResourcePath(resolved);
+}
+
+std::string ResolveAbsoluteResourcePath(const std::string& path) {
+    if (path.empty()) {
+        return {};
+    }
+    const std::string normalized = NormalizeResourcePath(path);
+    if (normalized.empty()) {
+        return {};
+    }
+
+    std::string global_path = normalized;
+    if (normalized.starts_with("res://")) {
+        if (!ProjectSettings::HasInstance()) {
+            return {};
+        }
+        const auto* settings = ProjectSettings::GetInstance();
+        global_path = settings->GlobalizePath(normalized);
+        if (global_path.empty()) {
+            return {};
+        }
+        if (settings->GetProjectPath().empty()) {
+            std::error_code exists_ec;
+            if (!std::filesystem::exists(std::filesystem::path(global_path), exists_ec) || exists_ec) {
+                return {};
+            }
+        }
+    } else if (ProjectSettings::HasInstance()) {
+        global_path = ProjectSettings::GetInstance()->GlobalizePath(normalized);
+    }
+
+    if (global_path.empty() || global_path.find("://") != std::string::npos) {
+        return {};
+    }
+
+    std::error_code ec;
+    const std::filesystem::path fs_path(global_path);
+    const std::filesystem::path abs_path = std::filesystem::absolute(fs_path, ec);
+    if (ec || abs_path.empty()) {
+        return fs_path.lexically_normal().generic_string();
+    }
+    const std::filesystem::path canonical = std::filesystem::weakly_canonical(abs_path, ec);
+    if (!ec && !canonical.empty()) {
+        return canonical.lexically_normal().generic_string();
+    }
+    return abs_path.lexically_normal().generic_string();
 }
 
 // If the string is a valid file path, returns the base directory name

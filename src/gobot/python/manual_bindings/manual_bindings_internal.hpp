@@ -291,17 +291,30 @@ struct PyTactileSensorConfig {
 };
 
 std::uint64_t ActiveSceneEpoch();
+void RegisterIndependentScenePath(ObjectID root_id, std::string scene_path);
+void UnregisterIndependentScenePath(ObjectID root_id);
+std::string FindScenePathForNode(const Node* node, const EngineContext* preferred_context = nullptr);
 
 struct PyScene {
     Node* root{nullptr};
+    ObjectID root_id{};
     std::uint64_t scene_epoch{0};
+    std::string source_path;
 
-    explicit PyScene(Node* root_node)
+    explicit PyScene(Node* root_node, std::string scene_source_path = {})
         : root(root_node),
-          scene_epoch(ActiveSceneEpoch()) {
+          root_id(root_node != nullptr ? root_node->GetInstanceId() : ObjectID()),
+          scene_epoch(ActiveSceneEpoch()),
+          source_path(std::move(scene_source_path)) {
+        if (root_id.IsValid() && !source_path.empty()) {
+            RegisterIndependentScenePath(root_id, source_path);
+        }
     }
 
     ~PyScene() {
+        if (root_id.IsValid()) {
+            UnregisterIndependentScenePath(root_id);
+        }
         if (root != nullptr) {
             Object::Delete(root);
             root = nullptr;
@@ -469,8 +482,21 @@ py::object FindNode(PyNodeHandle& handle, const std::string& path);
 py::object NodeGetProperty(const PyNodeHandle& handle, const std::string& name);
 void NodeSetProperty(PyNodeHandle& handle, const std::string& name, const py::handle& value);
 py::object NodeAddChild(PyNodeHandle& handle, PyNodeHandle& child_handle, bool force_readable_name);
+py::object NodeAddSceneInstance(PyNodeHandle& handle,
+                                const std::string& scene_path,
+                                bool force_readable_name);
 py::object NodeRemoveChild(PyNodeHandle& handle, PyNodeHandle& child_handle, bool delete_child);
 void NodeReparent(PyNodeHandle& handle, PyNodeHandle& parent_handle);
+bool NodeIsSceneInstance(const PyNodeHandle& handle);
+std::string NodeGetSceneInstancePath(const PyNodeHandle& handle);
+bool NodeIsInherited(const PyNodeHandle& handle);
+bool NodeIsLocalChild(const PyNodeHandle& handle);
+py::list NodeGetUnresolvedAttachments(const PyNodeHandle& handle);
+void NodeDeleteUnresolvedAttachment(PyNodeHandle& handle, std::uint64_t attachment_id);
+py::object NodeReattachUnresolvedAttachment(PyNodeHandle& handle,
+                                            std::uint64_t attachment_id,
+                                            const std::string& parent_subpath,
+                                            const std::string& name);
 py::object NodeGetParent(PyNodeHandle& handle);
 py::list NodeGetPropertyNames(const PyNodeHandle& handle);
 std::string NodeGetName(const PyNodeHandle& handle);

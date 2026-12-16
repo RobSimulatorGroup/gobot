@@ -118,6 +118,24 @@ struct OverrideRebindCandidate {
     bool exact_property_match{false};
 };
 
+struct UnresolvedAttachmentWarningEntry {
+    std::uint64_t attachment_id{0};
+    NodePath parent_subpath;
+    std::string node_name;
+    std::string node_type;
+    UnresolvedAttachmentReason reason{UnresolvedAttachmentReason::MissingParent};
+    std::size_t subtree_node_count{0};
+};
+
+struct AttachmentReattachCandidate {
+    NodePath parent_subpath;
+    std::string node_name;
+    std::string node_type;
+    bool matches_original_parent{false};
+    bool has_name_conflict{false};
+    std::string suggested_name;
+};
+
 class GOBOT_EXPORT EditorInspector : public ImGuiNode {
     GOBCLASS(EditorInspector, ImGuiNode)
 public:
@@ -184,6 +202,24 @@ public:
                                       const std::string& new_property,
                                       EngineContext* context);
 
+    static std::vector<UnresolvedAttachmentWarningEntry> CollectUnresolvedAttachmentWarnings(
+            const Node* node,
+            const Node* scene_root);
+
+    static std::vector<AttachmentReattachCandidate> CollectReattachParentCandidates(
+            const Node* instance_root,
+            const UnresolvedInstanceAttachment& attachment);
+
+    static bool DeleteUnresolvedAttachmentWarning(Node* instance_root,
+                                                  std::uint64_t attachment_id,
+                                                  EngineContext* context);
+
+    static bool ReattachUnresolvedAttachmentWarning(Node* instance_root,
+                                                    std::uint64_t attachment_id,
+                                                    const std::string& new_parent_subpath,
+                                                    const std::string& target_name,
+                                                    EngineContext* context);
+
 private:
     void BuildCommonPropertiesAndEditors();
 
@@ -213,6 +249,15 @@ private:
     std::string rebind_old_property_;
     std::string rebind_filter_;
     bool rebind_show_other_properties_{false};
+    bool open_reattach_popup_{false};
+    std::uint64_t reattach_attachment_id_{0};
+    std::string reattach_target_name_;
+    std::string reattach_filter_;
+    bool reattach_candidates_valid_{false};
+    ObjectID reattach_cached_instance_id_{};
+    std::uint64_t reattach_cached_attachment_id_{0};
+    std::uint64_t reattach_cached_scene_version_{0};
+    std::vector<AttachmentReattachCandidate> reattach_candidates_;
 };
 
 

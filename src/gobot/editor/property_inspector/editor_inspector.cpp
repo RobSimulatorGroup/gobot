@@ -612,7 +612,9 @@ std::vector<OverrideRebindCandidate> EditorInspector::CollectRebindCandidates(
         const PropertyOverride& source_record,
         bool include_different_property_names) {
     std::vector<OverrideRebindCandidate> candidates;
-    if (instance_root == nullptr || !instance_root->GetSceneInstance().IsValid()) {
+    if (instance_root == nullptr ||
+        !instance_root->GetSceneInstance().IsValid() ||
+        Node::IsInheritedSceneInstanceNode(instance_root)) {
         return candidates;
     }
 
@@ -621,6 +623,9 @@ std::vector<OverrideRebindCandidate> EditorInspector::CollectRebindCandidates(
 
     auto collect_from_node = [&](const Node* candidate_node, const auto& self_ref) -> void {
         if (candidate_node == nullptr) {
+            return;
+        }
+        if (Node::FindOwningSceneInstance(candidate_node, instance_root) != instance_root) {
             return;
         }
 
@@ -692,7 +697,11 @@ std::vector<OverrideRebindCandidate> EditorInspector::CollectRebindCandidates(
         }
 
         for (std::size_t i = 0; i < candidate_node->GetChildCount(); ++i) {
-            self_ref(candidate_node->GetChild(static_cast<int>(i)), self_ref);
+            const Node* child = candidate_node->GetChild(static_cast<int>(i));
+            if (child == nullptr || Node::FindOwningSceneInstance(child, instance_root) != instance_root) {
+                continue;
+            }
+            self_ref(child, self_ref);
         }
     };
 
@@ -754,6 +763,172 @@ bool EditorInspector::RebindOverrideWarning(Node* instance_root,
     return command.Do();
 }
 
+namespace {
+
+std::string SuggestAvailableAttachmentName(const Node* parent, const std::string& base_name) {
+    std::string seed = Node::NormalizeSerializedNodeName(base_name);
+    if (seed.empty()) {
+        seed = "Node";
+    }
+    if (parent == nullptr || parent->IsChildNameAvailable(nullptr, seed)) {
+        return seed;
+    }
+    for (std::size_t suffix = 2; ; ++suffix) {
+        std::string attempt = seed + std::to_string(suffix);
+        if (parent->IsChildNameAvailable(nullptr, attempt)) {
+            return attempt;
+        }
+    }
+}
+
+} // namespace
+
+std::vector<UnresolvedAttachmentWarningEntry> EditorInspector::CollectUnresolvedAttachmentWarnings(
+        const Node* node,
+        const Node* scene_root) {
+    std::vector<UnresolvedAttachmentWarningEntry> warnings;
+    if (node == nullptr ||
+        !node->GetSceneInstance().IsValid() ||
+        Node::IsInheritedSceneInstanceNode(node, scene_root)) {
+        return warnings;
+    }
+
+    for (const auto& entry : node->GetUnresolvedInstanceAttachments()) {
+        UnresolvedAttachmentWarningEntry item;
+        item.attachment_id = entry.id;
+        item.parent_subpath = entry.parent_subpath;
+        item.node_name = entry.node_name;
+        item.node_type = entry.node_type;
+        item.reason = entry.reason;
+        if (entry.subtree.IsValid() && entry.subtree->GetState().IsValid()) {
+            item.subtree_node_count = entry.subtree->GetState()->GetNodeCount();
+        }
+        warnings.push_back(std::move(item));
+    }
+    return warnings;
+}
+
+std::vector<AttachmentReattachCandidate> EditorInspector::CollectReattachParentCandidates(
+        const Node* instance_root,
+        const UnresolvedInstanceAttachment& attachment) {
+    std::vector<AttachmentReattachCandidate> candidates;
+    if (instance_root == nullptr ||
+        !instance_root->GetSceneInstance().IsValid() ||
+        Node::IsInheritedSceneInstanceNode(instance_root) ||
+        !attachment.subtree.IsValid()) {
+        return candidates;
+    }
+
+    // Instantiate a silent probe without firing OnSceneInstantiated() so we delegate
+    // permission checks directly to cand->CanEditChildren(probe) without guessing node types.
+    std::unique_ptr<Node, void (*)(Node*)> probe(
+            attachment.subtree->InstantiateDeferred(nullptr),
+            [](Node* p) {
+                if (p != nullptr) {
+                    Object::Delete(p);
+                }
+            });
+    if (probe == nullptr) {
+        return candidates;
+    }
+
+    NodePath normalized_original;
+    const bool has_original = PackedScene::NormalizeLocalAttachmentParentSubpath(
+            attachment.parent_subpath, &normalized_original);
+    const std::string base_name = Node::NormalizeSerializedNodeName(attachment.node_name);
+
+    auto collect_from_node = [&](const Node* candidate_node, const auto& self_ref) -> void {
+        if (candidate_node == nullptr ||
+            Node::FindOwningSceneInstance(candidate_node, instance_root) != instance_root) {
+            return;
+        }
+
+        NodePath rel_path(".");
+        if (candidate_node != instance_root) {
+            if (!PackedScene::NormalizeLocalAttachmentParentSubpath(
+                        instance_root->GetPathTo(candidate_node), &rel_path)) {
+                return;
+            }
+        }
+
+        if (candidate_node->CanEditChildren(probe.get())) {
+            AttachmentReattachCandidate cand;
+            cand.parent_subpath = rel_path;
+            cand.node_name = candidate_node->GetName();
+            const Type node_type = Object::GetDerivedTypeByInstance(Instance(const_cast<Node*>(candidate_node)));
+            cand.node_type = node_type.get_name().to_string();
+            cand.matches_original_parent = (has_original && rel_path == normalized_original);
+            cand.has_name_conflict = base_name.empty() || !candidate_node->IsChildNameAvailable(nullptr, base_name);
+            cand.suggested_name = SuggestAvailableAttachmentName(candidate_node, base_name);
+            candidates.push_back(std::move(cand));
+        }
+
+        for (std::size_t i = 0; i < candidate_node->GetChildCount(); ++i) {
+            const Node* child = candidate_node->GetChild(static_cast<int>(i));
+            if (child == nullptr || Node::FindOwningSceneInstance(child, instance_root) != instance_root) {
+                continue;
+            }
+            self_ref(child, self_ref);
+        }
+    };
+
+    collect_from_node(instance_root, collect_from_node);
+
+    std::stable_sort(candidates.begin(), candidates.end(),
+                     [](const AttachmentReattachCandidate& a, const AttachmentReattachCandidate& b) {
+                         if (a.matches_original_parent != b.matches_original_parent) {
+                             return a.matches_original_parent;
+                         }
+                         if (a.has_name_conflict != b.has_name_conflict) {
+                             return !a.has_name_conflict;
+                         }
+                         return static_cast<std::string>(a.parent_subpath) <
+                                static_cast<std::string>(b.parent_subpath);
+                     });
+    return candidates;
+}
+
+bool EditorInspector::DeleteUnresolvedAttachmentWarning(Node* instance_root,
+                                                        std::uint64_t attachment_id,
+                                                        EngineContext* context) {
+    if (instance_root == nullptr ||
+        !instance_root->GetSceneInstance().IsValid() ||
+        attachment_id == 0) {
+        return false;
+    }
+    if (context != nullptr) {
+        return context->ExecuteSceneCommand(std::make_unique<DeleteUnresolvedAttachmentCommand>(
+                instance_root->GetInstanceId(), attachment_id));
+    }
+    DeleteUnresolvedAttachmentCommand command(instance_root->GetInstanceId(), attachment_id);
+    return command.Do();
+}
+
+bool EditorInspector::ReattachUnresolvedAttachmentWarning(Node* instance_root,
+                                                          std::uint64_t attachment_id,
+                                                          const std::string& new_parent_subpath,
+                                                          const std::string& target_name,
+                                                          EngineContext* context) {
+    if (instance_root == nullptr ||
+        !instance_root->GetSceneInstance().IsValid() ||
+        attachment_id == 0) {
+        return false;
+    }
+    if (context != nullptr) {
+        return context->ExecuteSceneCommand(std::make_unique<ReattachUnresolvedAttachmentCommand>(
+                instance_root->GetInstanceId(),
+                attachment_id,
+                new_parent_subpath,
+                target_name));
+    }
+    ReattachUnresolvedAttachmentCommand command(
+            instance_root->GetInstanceId(),
+            attachment_id,
+            new_parent_subpath,
+            target_name);
+    return command.Do();
+}
+
 void EditorInspector::DrawOverrideWarningsSection() {
     if (IsMultiTarget()) {
         return;
@@ -770,7 +945,9 @@ void EditorInspector::DrawOverrideWarningsSection() {
 
     const Node* scene_root = editor != nullptr ? editor->GetEditedSceneRoot() : nullptr;
     const auto warnings = CollectOverrideWarnings(node, scene_root);
-    if (warnings.empty()) {
+    const auto attachment_warnings = CollectUnresolvedAttachmentWarnings(node, scene_root);
+    const std::size_t total_warnings = warnings.size() + attachment_warnings.size();
+    if (total_warnings == 0) {
         return;
     }
 
@@ -781,15 +958,15 @@ void EditorInspector::DrawOverrideWarningsSection() {
     ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.80f, 0.48f, 0.14f, 0.98f));
     const std::string header_label = fmt::format(
             ICON_MDI_ALERT " Override Warnings ({})###OverrideWarningsSection",
-            warnings.size());
+            total_warnings);
     const bool section_open = ImGui::CollapsingHeader(header_label.c_str(), ImGuiTreeNodeFlags_DefaultOpen);
     ImGui::PopStyleColor(3);
 
     if (section_open) {
         ImGui::Indent(ImGui::GetStyle().IndentSpacing * 0.5f);
         ImGui::TextWrapped(
-                "Some saved overrides could not be applied to this scene instance. "
-                "They are preserved on save; delete or explicitly rebind each entry below.");
+                "Some saved overrides or local child attachments could not be applied to this scene instance. "
+                "They are preserved on save; delete or explicitly repair each entry below.");
         ImGui::Spacing();
 
         for (std::size_t i = 0; i < warnings.size(); ++i) {
@@ -831,11 +1008,52 @@ void EditorInspector::DrawOverrideWarningsSection() {
                 DeleteOverrideWarning(node, warning.target, warning.property, context);
             }
 
-            if (i + 1 < warnings.size()) {
+            if (i + 1 < warnings.size() || !attachment_warnings.empty()) {
                 ImGui::Separator();
             }
             ImGui::PopID();
         }
+
+        for (std::size_t i = 0; i < attachment_warnings.size(); ++i) {
+            const auto& att = attachment_warnings[i];
+            const std::string parent_str = static_cast<std::string>(att.parent_subpath);
+            ImGui::PushID(static_cast<int>(warnings.size() + i));
+
+            const char* status_text = att.reason == UnresolvedAttachmentReason::MissingParent
+                    ? "[Unresolved Child]"
+                    : "[Name Conflict]";
+            const ImVec4 status_color = att.reason == UnresolvedAttachmentReason::MissingParent
+                    ? ImVec4(1.0f, 0.72f, 0.32f, 1.0f)
+                    : ImVec4(1.0f, 0.50f, 0.38f, 1.0f);
+
+            ImGui::PushStyleColor(ImGuiCol_Text, status_color);
+            ImGui::TextUnformatted(status_text);
+            ImGui::PopStyleColor();
+            ImGui::SameLine();
+            ImGui::Text("%s/%s (%s)", parent_str.c_str(), att.node_name.c_str(), att.node_type.c_str());
+
+            if (att.subtree_node_count > 1) {
+                ImGui::TextDisabled("Preserved subtree: %zu nodes", att.subtree_node_count);
+            }
+
+            if (ImGui::SmallButton(ICON_MDI_LINK_VARIANT " Reattach to...")) {
+                reattach_attachment_id_ = att.attachment_id;
+                reattach_target_name_ = Node::NormalizeSerializedNodeName(att.node_name);
+                reattach_filter_.clear();
+                reattach_candidates_valid_ = false;
+                open_reattach_popup_ = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton(ICON_MDI_DELETE " Delete")) {
+                DeleteUnresolvedAttachmentWarning(node, att.attachment_id, context);
+            }
+
+            if (i + 1 < attachment_warnings.size()) {
+                ImGui::Separator();
+            }
+            ImGui::PopID();
+        }
+
         ImGui::Unindent(ImGui::GetStyle().IndentSpacing * 0.5f);
         ImGui::Spacing();
     }
@@ -894,6 +1112,98 @@ void EditorInspector::DrawOverrideWarningsSection() {
         }
         if (shown == 0) {
             ImGui::TextDisabled("No compatible editable target properties found.");
+        }
+        ImGui::EndChild();
+
+        if (ImGui::Button("Cancel")) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    if (open_reattach_popup_) {
+        ImGui::OpenPopup("ReattachAttachmentPopup");
+        open_reattach_popup_ = false;
+    }
+
+    if (ImGui::BeginPopupModal("ReattachAttachmentPopup", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        UnresolvedInstanceAttachment source_att;
+        if (!node->TryGetUnresolvedInstanceAttachment(reattach_attachment_id_, &source_att)) {
+            ImGui::TextDisabled("Unresolved attachment entry no longer exists.");
+            if (ImGui::Button("Close")) {
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+            return;
+        }
+
+        const std::uint64_t scene_version = editor != nullptr ? editor->GetSceneChangeVersion() : 0;
+        if (!reattach_candidates_valid_ ||
+            reattach_cached_instance_id_ != node->GetInstanceId() ||
+            reattach_cached_attachment_id_ != reattach_attachment_id_ ||
+            reattach_cached_scene_version_ != scene_version) {
+            reattach_candidates_ = CollectReattachParentCandidates(node, source_att);
+            reattach_cached_instance_id_ = node->GetInstanceId();
+            reattach_cached_attachment_id_ = reattach_attachment_id_;
+            reattach_cached_scene_version_ = scene_version;
+            reattach_candidates_valid_ = true;
+        }
+
+        const std::string orig_parent_str = static_cast<std::string>(source_att.parent_subpath);
+        ImGui::Text("Reattach: %s/%s (%s)",
+                    orig_parent_str.c_str(),
+                    source_att.node_name.c_str(),
+                    source_att.node_type.c_str());
+        ImGui::SetNextItemWidth(340.0f);
+        ImGui::InputText("Node name", &reattach_target_name_);
+        ImGui::SetNextItemWidth(340.0f);
+        ImGui::InputTextWithHint("##ReattachFilter", "Filter mount parent path...", &reattach_filter_);
+        ImGui::Separator();
+
+        ImGui::BeginChild("ReattachCandidates", ImVec2(460.0f, 220.0f), true);
+        std::size_t shown = 0;
+        for (std::size_t idx = 0; idx < reattach_candidates_.size(); ++idx) {
+            const auto& cand = reattach_candidates_[idx];
+            const std::string cand_path = static_cast<std::string>(cand.parent_subpath);
+            const Node* live_parent = node->ResolveOwnedOverrideTarget(cand.parent_subpath);
+            const bool live_conflict =
+                    reattach_target_name_.empty() ||
+                    live_parent == nullptr ||
+                    !live_parent->IsChildNameAvailable(nullptr, reattach_target_name_);
+            const std::string display = fmt::format(
+                    "{}  ({}){}",
+                    cand_path,
+                    cand.node_type,
+                    live_conflict ? "  [Name Conflict]" : "");
+            if (!reattach_filter_.empty() &&
+                !ContainsPropertyFilterCaseInsensitive(display, reattach_filter_)) {
+                continue;
+            }
+            ++shown;
+            ImGui::PushID(static_cast<int>(idx));
+            if (live_conflict) {
+                ImGui::BeginDisabled();
+                ImGui::Selectable(display.c_str(), false);
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Use suggested")) {
+                    reattach_target_name_ = SuggestAvailableAttachmentName(live_parent, source_att.node_name);
+                }
+            } else if (ImGui::Selectable(display.c_str())) {
+                if (ReattachUnresolvedAttachmentWarning(
+                            node,
+                            reattach_attachment_id_,
+                            cand_path,
+                            reattach_target_name_,
+                            context)) {
+                    reattach_candidates_valid_ = false;
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            ImGui::PopID();
+        }
+        if (shown == 0) {
+            ImGui::TextDisabled("No compatible editable mount targets found.");
         }
         ImGui::EndChild();
 

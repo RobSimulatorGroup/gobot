@@ -10,16 +10,20 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <queue>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
+#include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/io/variant_serializer.hpp"
 #include "gobot/core/math/math_defs.hpp"
 #include "gobot/core/object.hpp"
 #include "gobot/core/registration.hpp"
+#include "gobot/core/string_utils.hpp"
 #include "gobot/log.hpp"
 #include "gobot/scene/node.hpp"
 
@@ -421,16 +425,46 @@ void PackedScene::InheritedPropertyCache::Build(
                 dep_state.IsValid() ? dep_state->GetRevision() : 0});
     };
 
+    struct PendingCacheNode {
+        std::size_t node_idx = 0;
+        std::string node_path;
+        std::string assigned_name;
+    };
+
+    auto resolve_initial_candidate_name = [&](const SceneState::NodeData& data) -> std::string {
+        const std::string normalized = Node::NormalizeSerializedNodeName(data.name);
+        if (!normalized.empty()) {
+            return normalized;
+        }
+        if (data.instance.IsValid()) {
+            const Ref<SceneState> inst_state = data.instance->GetState();
+            if (inst_state.IsValid()) {
+                for (std::size_t k = 0; k < inst_state->GetNodeCount(); ++k) {
+                    const SceneState::NodeData* inst_root = inst_state->GetNodeData(k);
+                    if (inst_root != nullptr && inst_root->parent == -1) {
+                        const std::string inst_name = Node::NormalizeSerializedNodeName(inst_root->name);
+                        return inst_name.empty() ? inst_root->name : inst_name;
+                    }
+                }
+            }
+        }
+        return {};
+    };
+
     std::vector<bool> visited(node_count, false);
     std::unordered_set<std::string> reserved_paths;
-    std::queue<std::pair<std::size_t, std::string>> pending;
-    pending.emplace(root_index, ".");
+    std::queue<PendingCacheNode> pending;
+    const SceneState::NodeData* root_data = state->GetNodeData(root_index);
+    pending.push({root_index, ".", root_data != nullptr ? resolve_initial_candidate_name(*root_data) : std::string()});
     reserved_paths.insert(".");
     visited[root_index] = true;
 
     while (!pending.empty()) {
-        const auto [node_idx, node_path] = std::move(pending.front());
+        const PendingCacheNode current_item = std::move(pending.front());
         pending.pop();
+        const std::size_t node_idx = current_item.node_idx;
+        const std::string& node_path = current_item.node_path;
+        const std::string& assigned_name = current_item.assigned_name;
 
         const SceneState::NodeData* node_data = state->GetNodeData(node_idx);
         if (node_data == nullptr) {
@@ -438,6 +472,7 @@ void PackedScene::InheritedPropertyCache::Build(
         }
 
         std::unordered_set<std::string> owned_instance_paths;
+        std::unordered_map<std::string, std::unordered_set<std::string>> instance_child_names_by_parent;
         if (node_data->instance.IsValid()) {
             const Ref<PackedScene> child_scene = node_data->instance;
             record_dependency(child_scene);
@@ -548,13 +583,20 @@ void PackedScene::InheritedPropertyCache::Build(
                 const std::string combined = CombineRelativePaths(node_path, sub_path);
                 owned_instance_paths.insert(combined);
                 reserved_paths.insert(combined);
+                if (sub_path != ".") {
+                    const std::size_t slash = combined.rfind('/');
+                    const std::string parent_key = (slash == std::string::npos) ? std::string(".") : combined.substr(0, slash);
+                    const std::string child_segment = (slash == std::string::npos) ? combined : combined.substr(slash + 1);
+                    if (!child_segment.empty()) {
+                        instance_child_names_by_parent[parent_key].insert(child_segment);
+                    }
+                }
                 cache.nodes_by_path[combined] = std::move(merged_entry);
             }
 
             if (auto root_it = cache.nodes_by_path.find(node_path); root_it != cache.nodes_by_path.end()) {
-                const std::string resolved_root_name = Node::NormalizeSerializedNodeName(node_data->name);
-                if (!resolved_root_name.empty()) {
-                    root_it->second.name = resolved_root_name;
+                if (!assigned_name.empty()) {
+                    root_it->second.name = assigned_name;
                 }
             }
 
@@ -748,14 +790,16 @@ void PackedScene::InheritedPropertyCache::Build(
         } else {
             NodeEntry entry;
             entry.type = node_data->type;
-            const std::string resolved_name = Node::NormalizeSerializedNodeName(node_data->name);
-            entry.name = resolved_name.empty() ? node_data->name : resolved_name;
+            entry.name = assigned_name;
             for (const auto& property : node_data->properties) {
                 entry.authored_properties[property.name] = property.value;
             }
             reserved_paths.insert(node_path);
             cache.nodes_by_path[node_path] = std::move(entry);
         }
+
+        std::unordered_set<std::string> ordinary_sibling_names;
+        std::size_t ordinary_sibling_count = 0;
 
         for (std::size_t child_idx : children[node_idx]) {
             if (visited[child_idx]) {
@@ -779,23 +823,46 @@ void PackedScene::InheritedPropertyCache::Build(
                     // MissingParent: unresolved local attachment is excluded from inherited cache.
                     continue;
                 }
-                const std::string effective_name = Node::NormalizeSerializedNodeName(child_data->name);
-                if (effective_name.empty()) {
-                    continue;
+                std::string effective_name = Node::NormalizeSerializedNodeName(child_data->name);
+                auto& sibling_names = instance_child_names_by_parent[attach_parent_path];
+                if (effective_name.empty() || sibling_names.contains(effective_name)) {
+                    if (child_data->allow_legacy_name_disambiguation) {
+                        effective_name = Node::ResolveFastUniqueChildName(
+                                effective_name,
+                                sibling_names,
+                                sibling_names.size());
+                    } else {
+                        // NameConflict with inherited sibling or an earlier local attachment at the same slot.
+                        continue;
+                    }
                 }
                 const std::string child_path = CombineRelativePaths(attach_parent_path, effective_name);
                 if (cache.nodes_by_path.contains(child_path) || reserved_paths.contains(child_path)) {
-                    // NameConflict with inherited sibling or an earlier local attachment at the same slot.
-                    continue;
+                    if (child_data->allow_legacy_name_disambiguation) {
+                        sibling_names.insert(effective_name);
+                        effective_name = Node::ResolveFastUniqueChildName(
+                                effective_name,
+                                sibling_names,
+                                sibling_names.size());
+                    } else {
+                        continue;
+                    }
                 }
-                reserved_paths.insert(child_path);
-                pending.emplace(child_idx, child_path);
+                const std::string final_child_path = CombineRelativePaths(attach_parent_path, effective_name);
+                sibling_names.insert(effective_name);
+                reserved_paths.insert(final_child_path);
+                pending.push({child_idx, final_child_path, effective_name});
             } else {
-                const std::string effective_name = Node::NormalizeSerializedNodeName(child_data->name);
-                const std::string child_path = CombineRelativePaths(
-                        node_path, effective_name.empty() ? child_data->name : effective_name);
+                const std::string candidate_name = resolve_initial_candidate_name(*child_data);
+                const std::string final_name = Node::ResolveFastUniqueChildName(
+                        candidate_name,
+                        ordinary_sibling_names,
+                        ordinary_sibling_count);
+                ordinary_sibling_names.insert(final_name);
+                ++ordinary_sibling_count;
+                const std::string child_path = CombineRelativePaths(node_path, final_name);
                 reserved_paths.insert(child_path);
-                pending.emplace(child_idx, child_path);
+                pending.push({child_idx, child_path, final_name});
             }
         }
     }
@@ -2727,26 +2794,43 @@ struct PackedScene::InstantiationContext {
                     continue;
                 }
 
-                const std::string effective_name = Node::NormalizeSerializedNodeName(mount_data->name);
-                if (effective_name.empty() ||
-                    !attach_parent->IsChildNameAvailable(nullptr, effective_name) ||
-                    claimed_child_names[attach_parent].contains(effective_name)) {
-                    LOG_WARN("Preserving unresolved local attachment '{}' (type '{}') under '{}' in scene instance '{}': sibling name conflict.",
-                             mount_data->name,
-                             mount_data->type,
-                             mount_subpath,
-                             inst_node->GetName());
-                    UnresolvedInstanceAttachment record;
-                    record.parent_subpath = mount_subpath;
-                    record.node_name = mount_data->name;
-                    record.node_type = mount_data->type;
-                    record.reason = UnresolvedAttachmentReason::NameConflict;
-                    record.subtree = PackedScene::SliceSubtreeState(*state_, mount_idx);
-                    inst_node->AddUnresolvedInstanceAttachment(std::move(record));
-                    continue;
+                std::string effective_name = Node::NormalizeSerializedNodeName(mount_data->name);
+                auto& claimed_names = claimed_child_names[attach_parent];
+                const bool name_conflict =
+                        effective_name.empty() ||
+                        !attach_parent->IsChildNameAvailable(nullptr, effective_name) ||
+                        claimed_names.contains(effective_name);
+                if (name_conflict) {
+                    if (mount_data->allow_legacy_name_disambiguation) {
+                        std::unordered_set<std::string> existing_names = claimed_names;
+                        existing_names.reserve(attach_parent->GetChildCount() + claimed_names.size());
+                        for (std::size_t c = 0; c < attach_parent->GetChildCount(); ++c) {
+                            if (const Node* existing_child = attach_parent->GetChild(static_cast<int>(c))) {
+                                existing_names.insert(existing_child->GetName());
+                            }
+                        }
+                        effective_name = Node::ResolveFastUniqueChildName(
+                                effective_name,
+                                existing_names,
+                                attach_parent->GetChildCount() + claimed_names.size());
+                    } else {
+                        LOG_WARN("Preserving unresolved local attachment '{}' (type '{}') under '{}' in scene instance '{}': sibling name conflict.",
+                                 mount_data->name,
+                                 mount_data->type,
+                                 mount_subpath,
+                                 inst_node->GetName());
+                        UnresolvedInstanceAttachment record;
+                        record.parent_subpath = mount_subpath;
+                        record.node_name = mount_data->name;
+                        record.node_type = mount_data->type;
+                        record.reason = UnresolvedAttachmentReason::NameConflict;
+                        record.subtree = PackedScene::SliceSubtreeState(*state_, mount_idx);
+                        inst_node->AddUnresolvedInstanceAttachment(std::move(record));
+                        continue;
+                    }
                 }
 
-                claimed_child_names[attach_parent].insert(effective_name);
+                claimed_names.insert(effective_name);
                 mark_instance_for_bulk_restore(inst_node);
                 valid_mounts.push_back({
                         mount_idx,
@@ -2884,6 +2968,7 @@ struct PackedScene::InstantiationContext {
         component_nodes.reserve(component_indices.size());
         std::vector<DeferredPropertyRestore> deferred_properties;
         std::vector<ValidLocalMount> valid_mounts;
+        std::vector<Node*> nested_instance_pending;
 
         // Declared BEFORE ScopedBulkPropertyRestore so unwind always ends bulk restore before deleting nodes.
         ScopedComponentCleanup cleanup_guard{component_nodes, valid_mounts};
@@ -2893,7 +2978,7 @@ struct PackedScene::InstantiationContext {
             const SceneState::NodeData* node_data = state_->GetNodeData(idx);
             Node* node = nullptr;
             if (node_data->instance.IsValid()) {
-                node = node_data->instance->InstantiateInternal(*visiting_);
+                node = node_data->instance->InstantiateInternal(*visiting_, &nested_instance_pending);
                 if (node == nullptr) {
                     LOG_ERROR("PackedScene instantiate failed: cannot instantiate node '{}' from scene instance at index {}.",
                               node_data->name, idx);
@@ -3032,6 +3117,11 @@ struct PackedScene::InstantiationContext {
 
         // Collect pending OnSceneInstantiated() notifications (fired at top-level after full mount).
         if (out_pending_instantiated != nullptr) {
+            for (Node* nested_node : nested_instance_pending) {
+                if (nested_node != nullptr) {
+                    out_pending_instantiated->push_back(nested_node);
+                }
+            }
             for (std::size_t idx : component_indices) {
                 const SceneState::NodeData* node_data = state_->GetNodeData(idx);
                 Node* node = component_nodes.at(idx);
@@ -3040,7 +3130,9 @@ struct PackedScene::InstantiationContext {
                 }
             }
             for (Node* local_node : local_pending_instantiated) {
-                out_pending_instantiated->push_back(local_node);
+                if (local_node != nullptr) {
+                    out_pending_instantiated->push_back(local_node);
+                }
             }
         }
 
@@ -3049,12 +3141,359 @@ struct PackedScene::InstantiationContext {
     }
 };
 
-Node* PackedScene::Instantiate() const {
-    std::unordered_set<const PackedScene*> visiting;
-    return InstantiateInternal(visiting);
+namespace {
+
+std::string CanonicalizeSceneDependencyPath(const std::string& raw_path) {
+    if (raw_path.empty()) {
+        return {};
+    }
+    std::string global_path = NormalizeResourcePath(raw_path);
+    if (ProjectSettings::HasInstance()) {
+        global_path = ProjectSettings::GetInstance()->GlobalizePath(global_path);
+    }
+    if (global_path.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    const std::filesystem::path fs_path(global_path);
+    const std::filesystem::path canonical = std::filesystem::weakly_canonical(fs_path, ec);
+    if (!ec && !canonical.empty()) {
+        return canonical.lexically_normal().generic_string();
+    }
+    return fs_path.lexically_normal().generic_string();
 }
 
-Node* PackedScene::InstantiateInternal(std::unordered_set<const PackedScene*>& visiting) const {
+std::string FormatSceneDependencyLabel(const std::string& raw_path, const std::string& canonical_path) {
+    if (!raw_path.empty()) {
+        const std::string normalized = NormalizeResourcePath(raw_path);
+        if (!normalized.empty()) {
+            return normalized;
+        }
+        return raw_path;
+    }
+    return canonical_path;
+}
+
+bool IsSceneFormatPath(const std::string& path) {
+    const std::string normalized = SimplifyPath(path);
+    const std::string ext = ToLower(std::filesystem::path(normalized).extension().string());
+    return ext == ".jscn" || ext == ".jres";
+}
+
+bool TryReadOnDiskSceneDependencies(
+        const std::string& raw_path,
+        std::vector<std::string>* out_dep_paths) {
+    if (out_dep_paths != nullptr) {
+        out_dep_paths->clear();
+    }
+    if (raw_path.empty()) {
+        return false;
+    }
+    const std::string owner_local_path = NormalizeResourcePath(raw_path);
+    std::string global_path = owner_local_path;
+    if (ProjectSettings::HasInstance()) {
+        global_path = ProjectSettings::GetInstance()->GlobalizePath(owner_local_path);
+    }
+    if (global_path.empty() || !IsSceneFormatPath(global_path)) {
+        return false;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(global_path, ec) || ec) {
+        return false;
+    }
+    std::ifstream input(global_path);
+    if (!input.is_open()) {
+        return false;
+    }
+    Json doc;
+    try {
+        doc = Json::parse(input);
+    } catch (const Json::exception&) {
+        return false;
+    }
+    if (!doc.is_object()) {
+        return false;
+    }
+    const auto ext_it = doc.find("__EXT_RESOURCES__");
+    if (ext_it == doc.end() || !ext_it->is_array()) {
+        return true;
+    }
+    for (const Json& ext_res : *ext_it) {
+        if (!ext_res.is_object()) {
+            continue;
+        }
+        const auto path_it = ext_res.find("__PATH__");
+        if (path_it == ext_res.end() || !path_it->is_string()) {
+            continue;
+        }
+        const std::string dep_path =
+                ResolveExternalResourcePath(owner_local_path, path_it->get<std::string>());
+        if (dep_path.empty() || !IsSceneFormatPath(dep_path)) {
+            continue;
+        }
+        if (out_dep_paths != nullptr) {
+            out_dep_paths->push_back(dep_path);
+        }
+    }
+    return true;
+}
+
+std::string FormatCycleChain(const std::vector<std::string>& chain, const std::string& terminal_label) {
+    std::string formatted;
+    for (const auto& step : chain) {
+        if (!formatted.empty()) {
+            formatted += " -> ";
+        }
+        formatted += step;
+    }
+    if (!formatted.empty()) {
+        formatted += " -> ";
+    }
+    formatted += terminal_label;
+    return formatted;
+}
+
+bool SearchSceneDependencyCycleByPath(
+        const std::string& canonical_target,
+        const std::string& raw_path,
+        std::unordered_set<std::string>& visited_paths,
+        std::vector<std::string>& chain,
+        std::string* out_cycle_chain) {
+    if (raw_path.empty() || !IsSceneFormatPath(raw_path)) {
+        return false;
+    }
+    const std::string current_canonical = CanonicalizeSceneDependencyPath(raw_path);
+    if (current_canonical.empty()) {
+        return false;
+    }
+    const std::string current_label = FormatSceneDependencyLabel(raw_path, current_canonical);
+    if (current_canonical == canonical_target) {
+        if (out_cycle_chain != nullptr) {
+            *out_cycle_chain = FormatCycleChain(chain, current_label);
+        }
+        return true;
+    }
+    if (!visited_paths.insert(current_canonical).second) {
+        return false;
+    }
+
+    chain.push_back(current_label);
+    std::vector<std::string> disk_deps;
+    if (TryReadOnDiskSceneDependencies(raw_path, &disk_deps)) {
+        for (const std::string& dep_path : disk_deps) {
+            if (SearchSceneDependencyCycleByPath(
+                        canonical_target,
+                        dep_path,
+                        visited_paths,
+                        chain,
+                        out_cycle_chain)) {
+                return true;
+            }
+        }
+    }
+    chain.pop_back();
+    return false;
+}
+
+bool SearchSceneDependencyCycle(
+        const std::string& canonical_target,
+        const Ref<PackedScene>& current_scene,
+        std::unordered_set<const PackedScene*>& visited_scenes,
+        std::unordered_set<std::string>& visited_paths,
+        std::vector<std::string>& chain,
+        std::string* out_cycle_chain) {
+    if (!current_scene.IsValid()) {
+        return false;
+    }
+    const std::string& resolved_path = current_scene->GetResolvedPath();
+    const std::string current_raw_path =
+            (!resolved_path.empty() && resolved_path.find("::") == std::string::npos)
+                    ? resolved_path
+                    : current_scene->GetPath();
+    const std::string current_canonical = CanonicalizeSceneDependencyPath(current_raw_path);
+    const std::string current_label = FormatSceneDependencyLabel(current_raw_path, current_canonical);
+
+    if (!current_canonical.empty() && current_canonical == canonical_target) {
+        if (out_cycle_chain != nullptr) {
+            *out_cycle_chain = FormatCycleChain(chain, current_label);
+        }
+        return true;
+    }
+
+    if (!visited_scenes.insert(current_scene.Get()).second) {
+        return false;
+    }
+    if (!current_canonical.empty() && !visited_paths.insert(current_canonical).second) {
+        return false;
+    }
+
+    const bool pushed_label = !current_label.empty();
+    if (pushed_label) {
+        chain.push_back(current_label);
+    }
+
+    // Prefer the authoritative on-disk dependency graph when the referenced scene file exists so
+    // stale in-memory PackedScene caches (e.g. from another EngineContext saving a mutual link)
+    // cannot miss a cycle that would fail on reload.
+    std::vector<std::string> disk_deps;
+    if (!current_raw_path.empty() && TryReadOnDiskSceneDependencies(current_raw_path, &disk_deps)) {
+        for (const std::string& dep_path : disk_deps) {
+            if (SearchSceneDependencyCycleByPath(
+                        canonical_target,
+                        dep_path,
+                        visited_paths,
+                        chain,
+                        out_cycle_chain)) {
+                return true;
+            }
+        }
+    } else {
+        const Ref<SceneState> state = current_scene->GetState();
+        if (state.IsValid()) {
+            for (std::size_t i = 0; i < state->GetNodeCount(); ++i) {
+                const Ref<PackedScene> dep = state->GetNodeInstance(i);
+                if (!dep.IsValid()) {
+                    continue;
+                }
+                if (SearchSceneDependencyCycle(
+                            canonical_target,
+                            dep,
+                            visited_scenes,
+                            visited_paths,
+                            chain,
+                            out_cycle_chain)) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if (pushed_label) {
+        chain.pop_back();
+    }
+    return false;
+}
+
+} // namespace
+
+bool PackedScene::WouldCreateSceneDependencyCycle(
+        const std::string& target_scene_path,
+        const Ref<PackedScene>& candidate_scene,
+        std::string* out_cycle_chain) {
+    if (out_cycle_chain != nullptr) {
+        out_cycle_chain->clear();
+    }
+    if (target_scene_path.empty() || !candidate_scene.IsValid()) {
+        return false;
+    }
+    const std::string canonical_target = CanonicalizeSceneDependencyPath(target_scene_path);
+    if (canonical_target.empty()) {
+        return false;
+    }
+
+    std::unordered_set<const PackedScene*> visited_scenes;
+    std::unordered_set<std::string> visited_paths;
+    std::vector<std::string> chain;
+    chain.push_back(FormatSceneDependencyLabel(target_scene_path, canonical_target));
+    return SearchSceneDependencyCycle(
+            canonical_target,
+            candidate_scene,
+            visited_scenes,
+            visited_paths,
+            chain,
+            out_cycle_chain);
+}
+
+bool PackedScene::WouldDependencyPathCreateSceneCycle(
+        const std::string& target_scene_path,
+        const std::string& dependency_path,
+        std::string* out_cycle_chain) {
+    if (out_cycle_chain != nullptr) {
+        out_cycle_chain->clear();
+    }
+    if (target_scene_path.empty() || dependency_path.empty() || !IsSceneFormatPath(dependency_path)) {
+        return false;
+    }
+    const std::string canonical_target = CanonicalizeSceneDependencyPath(target_scene_path);
+    if (canonical_target.empty()) {
+        return false;
+    }
+
+    std::unordered_set<std::string> visited_paths;
+    std::vector<std::string> chain;
+    chain.push_back(FormatSceneDependencyLabel(target_scene_path, canonical_target));
+    return SearchSceneDependencyCycleByPath(
+            canonical_target,
+            dependency_path,
+            visited_paths,
+            chain,
+            out_cycle_chain);
+}
+
+bool PackedScene::HasSceneDependencyCycleForSaveTarget(
+        const std::string& target_scene_path,
+        const Ref<PackedScene>& packed_scene,
+        std::string* out_cycle_chain) {
+    if (out_cycle_chain != nullptr) {
+        out_cycle_chain->clear();
+    }
+    if (target_scene_path.empty() || !packed_scene.IsValid() || !packed_scene->GetState().IsValid()) {
+        return false;
+    }
+    const std::string canonical_target = CanonicalizeSceneDependencyPath(target_scene_path);
+    if (canonical_target.empty()) {
+        return false;
+    }
+
+    const Ref<SceneState> state = packed_scene->GetState();
+    const std::string target_label = FormatSceneDependencyLabel(target_scene_path, canonical_target);
+    for (std::size_t i = 0; i < state->GetNodeCount(); ++i) {
+        const Ref<PackedScene> dep = state->GetNodeInstance(i);
+        if (!dep.IsValid()) {
+            continue;
+        }
+        std::unordered_set<const PackedScene*> visited_scenes;
+        std::unordered_set<std::string> visited_paths;
+        std::vector<std::string> chain{target_label};
+        if (SearchSceneDependencyCycle(
+                    canonical_target,
+                    dep,
+                    visited_scenes,
+                    visited_paths,
+                    chain,
+                    out_cycle_chain)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void PackedScene::DispatchSceneInstantiated(const std::vector<Node*>& pending_nodes) {
+    for (Node* node : pending_nodes) {
+        if (node != nullptr) {
+            node->OnSceneInstantiated();
+        }
+    }
+}
+
+Node* PackedScene::Instantiate() const {
+    std::vector<Node*> pending_instantiated;
+    Node* root = InstantiateDeferred(&pending_instantiated);
+    if (root == nullptr) {
+        return nullptr;
+    }
+    DispatchSceneInstantiated(pending_instantiated);
+    return root;
+}
+
+Node* PackedScene::InstantiateDeferred(std::vector<Node*>* out_pending_instantiated) const {
+    std::unordered_set<const PackedScene*> visiting;
+    return InstantiateInternal(visiting, out_pending_instantiated);
+}
+
+Node* PackedScene::InstantiateInternal(
+        std::unordered_set<const PackedScene*>& visiting,
+        std::vector<Node*>* out_pending_instantiated) const {
     if (!state_.IsValid() || state_->GetNodeCount() == 0) {
         LOG_ERROR("PackedScene instantiate failed: empty or invalid SceneState.");
         return nullptr;
@@ -3079,18 +3518,7 @@ Node* PackedScene::InstantiateInternal(std::unordered_set<const PackedScene*>& v
         return nullptr;
     }
 
-    std::vector<Node*> pending_instantiated;
-    Node* root = ctx.InstantiateSubtree(static_cast<std::size_t>(ctx.root_index), &pending_instantiated);
-    if (root == nullptr) {
-        return nullptr;
-    }
-
-    for (Node* node : pending_instantiated) {
-        if (node != nullptr) {
-            node->OnSceneInstantiated();
-        }
-    }
-    return root;
+    return ctx.InstantiateSubtree(static_cast<std::size_t>(ctx.root_index), out_pending_instantiated);
 }
 
 } 

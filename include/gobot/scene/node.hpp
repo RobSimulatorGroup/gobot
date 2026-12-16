@@ -297,7 +297,12 @@ public:
     void SetSceneInstance(const Ref<PackedScene>& scene);
     Ref<PackedScene> GetSceneInstance() const;
     [[nodiscard]] bool IsInheritedFromSceneInstance() const;
+    bool IsChildNameAvailable(const Node* child, const std::string& name) const;
     static std::string NormalizeSerializedNodeName(const std::string& raw_name);
+    static std::string ResolveFastUniqueChildName(
+            const std::string& candidate_name,
+            const std::unordered_set<std::string>& existing_names,
+            std::size_t child_count);
 
     static Node* FindOutermostSceneInstance(Node* node, const Node* scene_root = nullptr);
     static const Node* FindOutermostSceneInstance(const Node* node, const Node* scene_root = nullptr);
@@ -471,7 +476,6 @@ private:
     void PrintTreePretty(const std::string &prefix, bool last);
     void PrintTree(const Node *node);
 
-    bool IsChildNameAvailable(const Node* child, const std::string& name) const;
     bool IsValidExactName(const std::string& exact_name, bool allow_empty) const;
     bool RestoreExactName(const std::string& exact_name);
     bool AttachChild(Node* child, bool force_readable_name, const std::string& exact_name);
@@ -489,6 +493,8 @@ private:
     friend class SetNodePropertyCommand;
     friend class ClearPropertyOverrideCommand;
     friend class RebindPropertyOverrideCommand;
+    friend class DeleteUnresolvedAttachmentCommand;
+    friend class ReattachUnresolvedAttachmentCommand;
     friend class AddChildNodeCommand;
     friend class RemoveChildNodeCommand;
     friend class AddPackedSceneChildCommand;

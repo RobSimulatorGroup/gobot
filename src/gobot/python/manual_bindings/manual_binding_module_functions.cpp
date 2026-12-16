@@ -402,7 +402,16 @@ void RegisterManualModuleFunctions(py::module_& module) {
 
     module.def("load_scene", [](const std::string& scene_path) {
         EnsureRuntimeContext();
-        return std::make_unique<PyScene>(LoadSceneRoot(scene_path));
+        std::string resolved_source_path;
+        {
+            ProjectSettings::Scope project_scope(GetActiveAppContext().GetProjectSettings());
+            resolved_source_path = ResolveAbsoluteResourcePath(scene_path);
+            if (resolved_source_path.empty()) {
+                const std::string normalized = NormalizeResourcePath(scene_path);
+                resolved_source_path = normalized.empty() ? scene_path : normalized;
+            }
+        }
+        return std::make_unique<PyScene>(LoadSceneRoot(scene_path), std::move(resolved_source_path));
     }, py::arg("scene_path"));
 
     module.def("create_node", [](const std::string& type_name, const std::string& name) {

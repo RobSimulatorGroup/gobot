@@ -199,6 +199,104 @@ TEST_F(EngineContextIsolation, SceneBindingLifecycleStaysWithinItsContext) {
     EXPECT_EQ(second_events.back(), ObjectID{});
 }
 
+TEST_F(EngineContextIsolation, SceneSourcePathStaysPinnedAcrossProjectSwitch) {
+    auto save_named_scene = [](ProjectSettings& settings, const std::string& name, const std::string& path) {
+        ProjectSettings::Scope scope(&settings);
+        auto* root = Object::New<Node3D>();
+        root->SetName(name);
+        Ref<PackedScene> packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        ASSERT_TRUE(ResourceSaver::Save(packed, path));
+        Object::Delete(root);
+    };
+
+    save_named_scene(first, "FirstA", "res://sub/A.jscn");
+    save_named_scene(second, "SecondA", "res://sub/A.jscn");
+
+    const std::string first_disk =
+            std::filesystem::weakly_canonical(directory / "a" / "sub" / "A.jscn").lexically_normal().generic_string();
+    const std::string second_disk =
+            std::filesystem::weakly_canonical(directory / "b" / "sub" / "A.jscn").lexically_normal().generic_string();
+
+    // Keep Project A's PackedScene cached with GetPath() == "res://sub/A.jscn" across project switch.
+    Ref<PackedScene> cached_first_scene;
+    {
+        ProjectSettings::Scope scope(&first);
+        cached_first_scene = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load("res://sub/A.jscn", "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(cached_first_scene.IsValid());
+        EXPECT_EQ(cached_first_scene->GetPath(), "res://sub/A.jscn");
+    }
+
+    ProjectSettings switching_project(false);
+    ASSERT_TRUE(switching_project.SetProjectPath((directory / "a").string()));
+    SimulationServer sim(PhysicsBackendType::Null, false);
+    EngineContext context(&switching_project, &sim);
+
+    ASSERT_TRUE(context.LoadScene("sub/A.jscn")) << context.GetLastError();
+    EXPECT_EQ(context.GetScenePath(), "res://sub/A.jscn");
+    EXPECT_EQ(context.GetSceneSourcePath(), first_disk);
+
+    // Switch project while keeping Project A's scene open.
+    ASSERT_TRUE(context.SetProjectPath((directory / "b").string())) << context.GetLastError();
+    EXPECT_EQ(context.GetScenePath(), "res://sub/A.jscn");
+    EXPECT_EQ(context.GetSceneSourcePath(), first_disk);
+
+    // Moving a same-named file in Project B must not rewrite Project A's scene path identity.
+    EXPECT_FALSE(context.SyncMovedScenePath("res://sub/A.jscn", "res://archive/A.jscn", false));
+    EXPECT_EQ(context.GetScenePath(), "res://sub/A.jscn");
+    EXPECT_EQ(context.GetSceneSourcePath(), first_disk);
+
+    {
+        ProjectSettings::Scope scope(&switching_project);
+        Ref<PackedScene> loaded_first_again = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(first_disk, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(loaded_first_again.IsValid());
+        EXPECT_EQ(loaded_first_again.Get(), cached_first_scene.Get());
+
+        Ref<PackedScene> loaded_second = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load("res://sub/A.jscn", "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(loaded_second.IsValid());
+
+        // Self-mount of Project A's scene must still be rejected even when cached with "res://sub/A.jscn".
+        std::string cycle_chain;
+        EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle(
+                context.GetSceneSourcePath(), loaded_first_again, &cycle_chain));
+        // Mounting Project B's same-named scene into Project A's scene must be allowed.
+        EXPECT_FALSE(PackedScene::WouldCreateSceneDependencyCycle(
+                context.GetSceneSourcePath(), loaded_second, &cycle_chain));
+    }
+
+    // Reloading "sub/A.jscn" under Project B updates the pinned identity to Project B.
+    ASSERT_TRUE(context.LoadScene("sub/A.jscn")) << context.GetLastError();
+    EXPECT_EQ(context.GetScenePath(), "res://sub/A.jscn");
+    EXPECT_EQ(context.GetSceneSourcePath(), second_disk);
+
+    {
+        ProjectSettings::Scope scope(&switching_project);
+        Ref<PackedScene> loaded_second = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(second_disk, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(loaded_second.IsValid());
+        std::string cycle_chain;
+        EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle(
+                context.GetSceneSourcePath(), loaded_second, &cycle_chain));
+        EXPECT_FALSE(PackedScene::WouldCreateSceneDependencyCycle(
+                context.GetSceneSourcePath(), cached_first_scene, &cycle_chain));
+    }
+
+    // Same-project move updates both user-visible scene_path and pinned scene_source_path.
+    EXPECT_TRUE(context.SyncMovedScenePath("res://sub/A.jscn", "res://archive/A.jscn", false));
+    EXPECT_EQ(context.GetScenePath(), "res://archive/A.jscn");
+    EXPECT_EQ(context.GetSceneSourcePath(),
+              std::filesystem::weakly_canonical(directory / "b" / "archive" / "A.jscn")
+                      .lexically_normal()
+                      .generic_string());
+
+    context.ClearScene();
+    EXPECT_TRUE(context.GetScenePath().empty());
+    EXPECT_TRUE(context.GetSceneSourcePath().empty());
+}
+
 } // namespace gobot
 
 TEST(EngineContextRuntimeTargets, ClampControlTargetsWithoutMutatingSceneOrUndoHistory) {

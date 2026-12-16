@@ -17,6 +17,11 @@ void RegisterManualNodeBindings(PyNodeClass& node_class, PyNode3DClass& node3d_c
             .def_property_readonly("type_name", &NodeTypeName)
             .def_property_readonly("path", &NodeGetPath)
             .def_property_readonly("valid", &NodeIsValid)
+            .def_property_readonly("is_scene_instance", &NodeIsSceneInstance)
+            .def_property_readonly("scene_instance_path", &NodeGetSceneInstancePath)
+            .def_property_readonly("is_inherited", &NodeIsInherited)
+            .def_property_readonly("is_local_child", &NodeIsLocalChild)
+            .def_property_readonly("unresolved_attachments", &NodeGetUnresolvedAttachments)
             .def_property_readonly("child_count", [](const PyNodeHandle& handle) {
                 return handle.Resolve()->GetChildCount();
             })
@@ -25,6 +30,18 @@ void RegisterManualNodeBindings(PyNodeClass& node_class, PyNode3DClass& node3d_c
             .def("child", &GetNodeChild, py::arg("index"))
             .def("find", &FindNode, py::arg("path"))
             .def("add_child", &NodeAddChild, py::arg("child"), py::arg("force_readable_name") = false)
+            .def("add_scene_instance",
+                 &NodeAddSceneInstance,
+                 py::arg("scene_path"),
+                 py::arg("force_readable_name") = true)
+            .def("delete_unresolved_attachment",
+                 &NodeDeleteUnresolvedAttachment,
+                 py::arg("attachment_id"))
+            .def("reattach_unresolved_attachment",
+                 &NodeReattachUnresolvedAttachment,
+                 py::arg("attachment_id"),
+                 py::arg("parent_subpath"),
+                 py::arg("name") = "")
             .def("remove_child", &NodeRemoveChild, py::arg("child"), py::arg("delete") = false)
             .def("remove", [](PyNodeHandle& handle, bool delete_node) -> py::object {
                 Node* node = handle.Resolve();

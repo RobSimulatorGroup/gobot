@@ -215,6 +215,8 @@ public:
             const std::string& property_name,
             const NodePropertyUndoState& state) override;
 
+    void OnBeforeBulkPropertyRestore() override;
+
     void OnSceneInstantiated() override;
 
 protected:

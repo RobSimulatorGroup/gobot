@@ -1857,6 +1857,7 @@ public:
     static inline int s_after_bulk_count = 0;
     static inline bool s_last_saw_parent_on_instantiated = false;
     static inline std::string s_last_parent_name_on_instantiated;
+    static inline std::vector<std::pair<std::string, std::string>> s_instantiated_parent_log;
 
     P21LifecycleProbeNode() {
         ++s_constructed_count;
@@ -1882,6 +1883,7 @@ public:
         ++s_on_instantiated_count;
         s_last_saw_parent_on_instantiated = (GetParent() != nullptr);
         s_last_parent_name_on_instantiated = GetParent() != nullptr ? GetParent()->GetName() : std::string();
+        s_instantiated_parent_log.emplace_back(GetName(), s_last_parent_name_on_instantiated);
         Node3D::OnSceneInstantiated();
     }
 
@@ -6112,4 +6114,587 @@ TEST_F(TestResourceFormatScene, p21a4_raii_bulk_restore_on_deferred_failure_pare
         EXPECT_TRUE(loaded->HasNodePath(NodePath("Robot/" + migrated_child->GetName())));
         Object::Delete(root);
     }
+}
+
+TEST_F(TestResourceFormatScene, p21b0_local_nested_instance_callbacks_wait_for_mount_and_deferred_api_is_silent) {
+    using namespace gobot;
+
+    auto robot_scene = MakeRef<PackedScene>();
+    robot_scene->GetState()->AddNode(SceneState::NodeData{.type = "Node3D", .name = "Robot", .parent = -1});
+    robot_scene->GetState()->AddNode(SceneState::NodeData{.type = "Node3D", .name = "Wrist", .parent = 0});
+
+    auto gripper_scene = MakeRef<PackedScene>();
+    gripper_scene->GetState()->AddNode(SceneState::NodeData{
+            .type = "P21LifecycleProbeNode", .name = "Gripper", .parent = -1});
+    gripper_scene->GetState()->AddNode(SceneState::NodeData{
+            .type = "P21LifecycleProbeNode", .name = "Finger", .parent = 0});
+
+    auto world_scene = MakeRef<PackedScene>();
+    world_scene->GetState()->AddNode(SceneState::NodeData{.type = "Node3D", .name = "World", .parent = -1});
+    world_scene->GetState()->AddNode(SceneState::NodeData{
+            .type = "Node3D", .name = "Robot", .parent = 0, .instance = robot_scene});
+    world_scene->GetState()->AddNode(SceneState::NodeData{
+            .type = "P21LifecycleProbeNode",
+            .name = "LocalGripper",
+            .parent = 1,
+            .parent_subpath = NodePath("Wrist"),
+            .instance = gripper_scene});
+
+    // 1. Instantiate() fires OnSceneInstantiated() on both local nested instance root and its
+    //    inherited child AFTER LocalGripper is mounted under Robot/Wrist.
+    P21LifecycleProbeNode::s_on_instantiated_count = 0;
+    P21LifecycleProbeNode::s_instantiated_parent_log.clear();
+    Node* world_root = world_scene->Instantiate();
+    ASSERT_NE(world_root, nullptr);
+    auto* local_gripper = Object::PointerCastTo<P21LifecycleProbeNode>(
+            world_root->GetNodeOrNull(NodePath("Robot/Wrist/LocalGripper")));
+    auto* finger = Object::PointerCastTo<P21LifecycleProbeNode>(
+            world_root->GetNodeOrNull(NodePath("Robot/Wrist/LocalGripper/Finger")));
+    ASSERT_NE(local_gripper, nullptr);
+    ASSERT_NE(finger, nullptr);
+    EXPECT_EQ(P21LifecycleProbeNode::s_on_instantiated_count, 2);
+    EXPECT_EQ(local_gripper->on_instantiated_count, 1);
+    EXPECT_EQ(finger->on_instantiated_count, 1);
+    ASSERT_EQ(P21LifecycleProbeNode::s_instantiated_parent_log.size(), 2u);
+    EXPECT_EQ(P21LifecycleProbeNode::s_instantiated_parent_log[0],
+              std::make_pair(std::string("LocalGripper"), std::string("Wrist")));
+    EXPECT_EQ(P21LifecycleProbeNode::s_instantiated_parent_log[1],
+              std::make_pair(std::string("Finger"), std::string("LocalGripper")));
+    Object::Delete(world_root);
+
+    // 2. InstantiateDeferred() emits ZERO callbacks until DispatchSceneInstantiated() is invoked.
+    P21LifecycleProbeNode::s_on_instantiated_count = 0;
+    P21LifecycleProbeNode::s_instantiated_parent_log.clear();
+    std::vector<Node*> pending;
+    Node* deferred_root = world_scene->InstantiateDeferred(&pending);
+    ASSERT_NE(deferred_root, nullptr);
+    EXPECT_EQ(P21LifecycleProbeNode::s_on_instantiated_count, 0);
+    EXPECT_FALSE(pending.empty());
+    Object::Delete(deferred_root);
+    EXPECT_EQ(P21LifecycleProbeNode::s_on_instantiated_count, 0);
+}
+
+TEST_F(TestResourceFormatScene, p21b0_ordinary_sibling_normalized_name_collision_matches_inherited_cache) {
+    using namespace gobot;
+
+    auto asset_scene = MakeRef<PackedScene>();
+    asset_scene->GetState()->AddNode(SceneState::NodeData{
+            .type = "Node3D", .name = "AssetRoot", .parent = -1});
+    asset_scene->GetState()->AddNode(SceneState::NodeData{
+            .type = "Node3D",
+            .name = "Cam era",
+            .parent = 0,
+            .properties = {{"semantic_label", Variant(std::string("first"))}}});
+    asset_scene->GetState()->AddNode(SceneState::NodeData{
+            .type = "Node3D",
+            .name = "Camera",
+            .parent = 0,
+            .properties = {{"semantic_label", Variant(std::string("second"))}}});
+
+    Node* instance_root = asset_scene->Instantiate();
+    ASSERT_NE(instance_root, nullptr);
+    instance_root->SetSceneInstance(asset_scene);
+
+    ASSERT_EQ(instance_root->GetChildCount(), 2u);
+    Node* first_cam = instance_root->GetChild(0);
+    Node* second_cam = instance_root->GetChild(1);
+    ASSERT_NE(first_cam, nullptr);
+    ASSERT_NE(second_cam, nullptr);
+    EXPECT_EQ(first_cam->GetName(), "Camera");
+    EXPECT_EQ(second_cam->GetName(), "@Camera@1");
+    EXPECT_EQ(first_cam->GetSemanticLabel(), "first");
+    EXPECT_EQ(second_cam->GetSemanticLabel(), "second");
+
+    // InheritedPropertyCache MUST resolve the exact same values as the runtime tree so Revert works.
+    Variant inherited_first;
+    Variant inherited_second;
+    ASSERT_TRUE(asset_scene->TryGetInheritedProperty(NodePath("Camera"), "semantic_label", &inherited_first));
+    ASSERT_TRUE(asset_scene->TryGetInheritedProperty(NodePath("@Camera@1"), "semantic_label", &inherited_second));
+    EXPECT_EQ(inherited_first.get_value<std::string>(), "first");
+    EXPECT_EQ(inherited_second.get_value<std::string>(), "second");
+
+    // Overriding Camera and clearing (Revert) restores "first", never "second".
+    ASSERT_TRUE(instance_root->SetPropertyOverride(
+            NodePath("Camera"), "semantic_label", Variant(std::string("overridden"))));
+    EXPECT_EQ(first_cam->GetSemanticLabel(), "overridden");
+    ASSERT_TRUE(instance_root->ClearPropertyOverride(NodePath("Camera"), "semantic_label"));
+    EXPECT_EQ(first_cam->GetSemanticLabel(), "first");
+
+    Object::Delete(instance_root);
+}
+
+TEST_F(TestResourceFormatScene, p21b0_legacy_v4_colliding_direct_children_migrate_while_v5_stays_strict) {
+    using namespace gobot;
+
+    const std::string robot_path = "res://p21b0_legacy_robot.jscn";
+    const std::string legacy_v4_path = "res://p21b0_legacy_dup_v4.jscn";
+    const std::string strict_v5_path = "res://p21b0_strict_dup_v5.jscn";
+    {
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        auto* wrist = Object::New<Node3D>();
+        wrist->SetName("Wrist");
+        wrist->SetSemanticLabel("inherited_wrist");
+        robot->AddChild(wrist);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+
+    // Legacy v4 document: direct child colliding with inherited "Wrist", plus two duplicate "Dup" children.
+    Json v4_doc = {
+            {"__VERSION__", 4},
+            {"__META_TYPE__", "SCENE"},
+            {"__TYPE__", "PackedScene"},
+            {"__EXT_RESOURCES__", Json::array({
+                    {{"__ID__", "1_robot"}, {"__PATH__", robot_path}, {"__TYPE__", "PackedScene"}}
+            })},
+            {"__SUB_RESOURCES__", Json::array()},
+            {"__NODES__", Json::array({
+                    {{"type", "Node3D"}, {"name", "World"}, {"parent", -1}},
+                    {{"type", "Node3D"}, {"name", "Robot"}, {"parent", 0}, {"instance", "ExtResource(1_robot)"}},
+                    {{"type", "Node3D"}, {"name", "Wrist"}, {"parent", 1}, {"properties", {{"semantic_label", "legacy_wrist_collision"}}}},
+                    {{"type", "Node3D"}, {"name", "Dup"}, {"parent", 1}, {"properties", {{"semantic_label", "dup_first"}}}},
+                    {{"type", "Node3D"}, {"name", "Dup"}, {"parent", 1}, {"properties", {{"semantic_label", "dup_second"}}}}
+            })}
+    };
+    {
+        std::ofstream out(project_settings.GlobalizePath(legacy_v4_path), std::ios::binary | std::ios::trunc);
+        out << v4_doc.dump(4);
+    }
+
+    auto loaded_v4 = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(legacy_v4_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(loaded_v4.IsValid());
+    Node* root_v4 = loaded_v4->Instantiate();
+    ASSERT_NE(root_v4, nullptr);
+    Node* robot_v4 = root_v4->GetNodeOrNull(NodePath("Robot"));
+    ASSERT_NE(robot_v4, nullptr);
+    EXPECT_TRUE(robot_v4->GetUnresolvedInstanceAttachments().empty());
+    ASSERT_EQ(robot_v4->GetChildCount(), 4u);
+    EXPECT_EQ(robot_v4->GetChild(0)->GetName(), "Wrist");
+    EXPECT_EQ(robot_v4->GetChild(0)->GetSemanticLabel(), "inherited_wrist");
+    EXPECT_EQ(robot_v4->GetChild(1)->GetSemanticLabel(), "legacy_wrist_collision");
+    EXPECT_EQ(robot_v4->GetChild(2)->GetName(), "Dup");
+    EXPECT_EQ(robot_v4->GetChild(2)->GetSemanticLabel(), "dup_first");
+    EXPECT_EQ(robot_v4->GetChild(3)->GetSemanticLabel(), "dup_second");
+
+    // InheritedPropertyCache MUST match the disambiguated runtime tree paths for all 4 children.
+    for (int i = 0; i < 4; ++i) {
+        Node* child = robot_v4->GetChild(i);
+        Variant cached_label;
+        const NodePath cache_path("Robot/" + child->GetName());
+        EXPECT_TRUE(loaded_v4->TryGetInheritedProperty(cache_path, "semantic_label", &cached_label))
+                << "Missing cache entry for " << static_cast<std::string>(cache_path);
+        if (cached_label.is_valid()) {
+            EXPECT_EQ(cached_label.get_value<std::string>(), child->GetSemanticLabel());
+        }
+    }
+    Object::Delete(root_v4);
+
+    // Equivalent native v5 document MUST still strictly preserve NameConflict as UnresolvedInstanceAttachment.
+    Json v5_doc = {
+            {"__VERSION__", 5},
+            {"__META_TYPE__", "SCENE"},
+            {"__TYPE__", "PackedScene"},
+            {"__EXT_RESOURCES__", Json::array({
+                    {{"__ID__", "1_robot"}, {"__PATH__", robot_path}, {"__TYPE__", "PackedScene"}}
+            })},
+            {"__SUB_RESOURCES__", Json::array()},
+            {"__NODES__", Json::array({
+                    {{"type", "Node3D"}, {"name", "World"}, {"parent", -1}},
+                    {{"type", "Node3D"}, {"name", "Robot"}, {"parent", 0}, {"instance", "ExtResource(1_robot)"}},
+                    {{"type", "Node3D"}, {"name", "Wrist"}, {"parent", 1}, {"parent_subpath", "."},
+                     {"properties", {{"semantic_label", "v5_conflict"}}}}
+            })}
+    };
+    {
+        std::ofstream out(project_settings.GlobalizePath(strict_v5_path), std::ios::binary | std::ios::trunc);
+        out << v5_doc.dump(4);
+    }
+
+    auto loaded_v5 = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(strict_v5_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(loaded_v5.IsValid());
+    Node* root_v5 = loaded_v5->Instantiate();
+    ASSERT_NE(root_v5, nullptr);
+    Node* robot_v5 = root_v5->GetNodeOrNull(NodePath("Robot"));
+    ASSERT_NE(robot_v5, nullptr);
+    EXPECT_EQ(robot_v5->GetChildCount(), 1u);
+    ASSERT_EQ(robot_v5->GetUnresolvedInstanceAttachments().size(), 1u);
+    EXPECT_EQ(robot_v5->GetUnresolvedInstanceAttachments()[0].reason, UnresolvedAttachmentReason::NameConflict);
+    Object::Delete(root_v5);
+}
+
+TEST_F(TestResourceFormatScene, p21b0_cycle_detection_blocks_transitive_cycles_and_preserves_save_as_target) {
+    using namespace gobot;
+
+    const std::string scene_a_path = "res://p21b0_cycle_a.jscn";
+    const std::string scene_b_path = "res://p21b0_cycle_b.jscn";
+
+    // Create A.jscn (valid leaf scene).
+    {
+        auto* root_a = Object::New<Node3D>();
+        root_a->SetName("SceneA");
+        root_a->SetSemanticLabel("original_a");
+        auto packed_a = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_a->Pack(root_a));
+        ASSERT_TRUE(ResourceSaver::Save(packed_a, scene_a_path));
+        Object::Delete(root_a);
+    }
+
+    std::string original_a_bytes;
+    {
+        std::ifstream in(project_settings.GlobalizePath(scene_a_path), std::ios::binary);
+        original_a_bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    ASSERT_FALSE(original_a_bytes.empty());
+
+    // Create B.jscn that instances A.jscn.
+    auto loaded_a = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_a_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(loaded_a.IsValid());
+    {
+        auto* root_b = Object::New<Node3D>();
+        root_b->SetName("SceneB");
+        Node* inst_a = loaded_a->Instantiate();
+        ASSERT_NE(inst_a, nullptr);
+        inst_a->SetSceneInstance(loaded_a);
+        root_b->AddChild(inst_a);
+        auto packed_b = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_b->Pack(root_b));
+        ASSERT_TRUE(ResourceSaver::Save(packed_b, scene_b_path));
+        Object::Delete(root_b);
+    }
+
+    auto loaded_b = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_b_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(loaded_b.IsValid());
+
+    // 1. Direct self-cycle A -> A and transitive cycle A -> B -> A are both detected.
+    std::string cycle_chain;
+    EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle(scene_a_path, loaded_a, &cycle_chain));
+    EXPECT_FALSE(cycle_chain.empty());
+    EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle(scene_a_path, loaded_b, &cycle_chain));
+    EXPECT_NE(cycle_chain.find("p21b0_cycle_b.jscn"), std::string::npos);
+
+    // Non-cyclic target C -> B -> A is allowed.
+    EXPECT_FALSE(PackedScene::WouldCreateSceneDependencyCycle("res://p21b0_cycle_c.jscn", loaded_b, &cycle_chain));
+
+    // 2. Saving a scene that instances B.jscn via "Save As -> A.jscn" MUST fail and preserve original A.jscn intact!
+    auto* unsaved_world = Object::New<Node3D>();
+    unsaved_world->SetName("World");
+    Node* inst_b = loaded_b->Instantiate();
+    ASSERT_NE(inst_b, nullptr);
+    inst_b->SetSceneInstance(loaded_b);
+    unsaved_world->AddChild(inst_b);
+
+    auto packed_world = MakeRef<PackedScene>();
+    ASSERT_TRUE(packed_world->Pack(unsaved_world));
+    EXPECT_TRUE(PackedScene::HasSceneDependencyCycleForSaveTarget(scene_a_path, packed_world, &cycle_chain));
+    EXPECT_FALSE(ResourceSaver::Save(packed_world, scene_a_path));
+
+    // Verify A.jscn on disk is byte-for-byte unchanged and still cold-loads cleanly.
+    std::string after_a_bytes;
+    {
+        std::ifstream in(project_settings.GlobalizePath(scene_a_path), std::ios::binary);
+        after_a_bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    EXPECT_EQ(after_a_bytes, original_a_bytes);
+
+    auto cold_reloaded_a = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_a_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(cold_reloaded_a.IsValid());
+    Node* cold_root = cold_reloaded_a->Instantiate();
+    ASSERT_NE(cold_root, nullptr);
+    EXPECT_EQ(cold_root->GetSemanticLabel(), "original_a");
+    Object::Delete(cold_root);
+
+    // Normal Save of B.jscn over B.jscn (which only references A.jscn) still succeeds.
+    EXPECT_FALSE(PackedScene::HasSceneDependencyCycleForSaveTarget(scene_b_path, loaded_b, &cycle_chain));
+    EXPECT_TRUE(ResourceSaver::Save(loaded_b, scene_b_path));
+
+    Object::Delete(unsaved_world);
+}
+
+TEST_F(TestResourceFormatScene, p21b4_save_cycle_guard_reads_fresh_on_disk_dependencies_across_stale_caches) {
+    using namespace gobot;
+
+    const std::string scene_a = "res://p21b4_stale_a.jscn";
+    const std::string scene_b = "res://p21b4_stale_b.jscn";
+    const std::string scene_c = "res://p21b4_stale_c.jscn";
+    auto save_empty_scene = [](const std::string& path, const std::string& root_name) {
+        auto* node = Object::New<Node3D>();
+        node->SetName(root_name);
+        auto packed = MakeRef<PackedScene>();
+        EXPECT_TRUE(packed->Pack(node));
+        EXPECT_TRUE(ResourceSaver::Save(packed, path));
+        Object::Delete(node);
+    };
+    save_empty_scene(scene_a, "SceneA");
+    save_empty_scene(scene_b, "SceneB");
+    save_empty_scene(scene_c, "SceneC");
+
+    // Simulate two editors holding stale in-memory PackedScene handles before mutual save:
+    // Editor 1 loads B (currently empty) and mounts it under A; Editor 2 loads A (currently empty)
+    // and mounts it under B, then saves B.jscn to disk.
+    auto stale_b = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_b, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    auto stale_a = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_a, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(stale_b.IsValid());
+    ASSERT_TRUE(stale_a.IsValid());
+    stale_b->SetPathWithoutCache(scene_b);
+    stale_a->SetPathWithoutCache(scene_a);
+
+    // Save B.jscn -> A.jscn on disk (first edge succeeds).
+    {
+        auto* root_b = Object::New<Node3D>();
+        root_b->SetName("SceneB");
+        Node* inst_a = stale_a->Instantiate();
+        ASSERT_NE(inst_a, nullptr);
+        inst_a->SetSceneInstance(stale_a);
+        root_b->AddChild(inst_a);
+        auto packed_b = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_b->Pack(root_b));
+        ASSERT_TRUE(ResourceSaver::Save(packed_b, scene_b));
+        Object::Delete(root_b);
+    }
+
+    std::string original_a_bytes;
+    {
+        std::ifstream in(project_settings.GlobalizePath(scene_a), std::ios::binary);
+        original_a_bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    ASSERT_FALSE(original_a_bytes.empty());
+
+    // Now Editor 1 attempts to save A.jscn referencing stale_b (whose in-memory SceneState is STILL
+    // empty, while B.jscn on disk now references A.jscn). Saver MUST inspect disk and reject!
+    auto* root_a = Object::New<Node3D>();
+    root_a->SetName("SceneA");
+    Node* inst_b = stale_b->Instantiate();
+    ASSERT_NE(inst_b, nullptr);
+    inst_b->SetSceneInstance(stale_b);
+    root_a->AddChild(inst_b);
+    auto packed_a = MakeRef<PackedScene>();
+    ASSERT_TRUE(packed_a->Pack(root_a));
+
+    std::string cycle_chain;
+    EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle(scene_a, stale_b, &cycle_chain));
+    EXPECT_TRUE(PackedScene::HasSceneDependencyCycleForSaveTarget(scene_a, packed_a, &cycle_chain));
+    EXPECT_FALSE(ResourceSaver::Save(packed_a, scene_a));
+
+    // Original A.jscn bytes remain intact and both A.jscn and B.jscn cold-load cleanly.
+    std::string after_a_bytes;
+    {
+        std::ifstream in(project_settings.GlobalizePath(scene_a), std::ios::binary);
+        after_a_bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    EXPECT_EQ(after_a_bytes, original_a_bytes);
+    EXPECT_TRUE(ResourceLoader::Load(scene_a, "PackedScene", ResourceFormatLoader::CacheMode::Ignore).IsValid());
+    EXPECT_TRUE(ResourceLoader::Load(scene_b, "PackedScene", ResourceFormatLoader::CacheMode::Ignore).IsValid());
+
+    // Also verify 3-hop transitive stale-cache cycle: B -> C on disk, then C -> A on disk,
+    // while packed_a still only holds stale_b (empty in memory).
+    {
+        auto stale_c = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(scene_c, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(stale_c.IsValid());
+        stale_c->SetPathWithoutCache(scene_c);
+
+        // Overwrite B -> C
+        auto* root_b2 = Object::New<Node3D>();
+        root_b2->SetName("SceneB");
+        Node* inst_c = stale_c->Instantiate();
+        ASSERT_NE(inst_c, nullptr);
+        inst_c->SetSceneInstance(stale_c);
+        root_b2->AddChild(inst_c);
+        auto packed_b2 = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_b2->Pack(root_b2));
+        ASSERT_TRUE(ResourceSaver::Save(packed_b2, scene_b));
+        Object::Delete(root_b2);
+
+        // Overwrite C -> A
+        auto* root_c = Object::New<Node3D>();
+        root_c->SetName("SceneC");
+        Node* inst_a2 = stale_a->Instantiate();
+        ASSERT_NE(inst_a2, nullptr);
+        inst_a2->SetSceneInstance(stale_a);
+        root_c->AddChild(inst_a2);
+        auto packed_c = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_c->Pack(root_c));
+        ASSERT_TRUE(ResourceSaver::Save(packed_c, scene_c));
+        Object::Delete(root_c);
+    }
+
+    cycle_chain.clear();
+    EXPECT_TRUE(PackedScene::HasSceneDependencyCycleForSaveTarget(scene_a, packed_a, &cycle_chain));
+    EXPECT_NE(cycle_chain.find("p21b4_stale_c.jscn"), std::string::npos);
+    EXPECT_FALSE(ResourceSaver::Save(packed_a, scene_a));
+
+    Object::Delete(root_a);
+}
+
+TEST_F(TestResourceFormatScene, p21b4_v4_migration_rejects_malformed_non_string_name_on_instance_child) {
+    using namespace gobot;
+
+    const std::string sub_path = "res://p21b4_sub_v4.jscn";
+    {
+        auto* sub = Object::New<Node3D>();
+        sub->SetName("Sub");
+        auto p = MakeRef<PackedScene>();
+        ASSERT_TRUE(p->Pack(sub));
+        ASSERT_TRUE(ResourceSaver::Save(p, sub_path));
+        Object::Delete(sub);
+    }
+
+    auto make_v4_doc = [&](const Json& child_name_value) {
+        return Json{
+                {"__VERSION__", 4},
+                {"__META_TYPE__", "SCENE"},
+                {"__TYPE__", "PackedScene"},
+                {"__EXT_RESOURCES__", Json::array({
+                        {{"__ID__", "1_sub"}, {"__PATH__", sub_path}, {"__TYPE__", "PackedScene"}}
+                })},
+                {"__NODES__", Json::array({
+                        {{"type", "Node3D"}, {"name", "World"}, {"parent", -1}},
+                        {{"type", "Node3D"}, {"name", "SubInst"}, {"parent", 0}, {"instance", "ExtResource(1_sub)"}},
+                        {{"type", "Node3D"}, {"name", child_name_value}, {"parent", 1}}
+                })}
+        };
+    };
+
+    for (const Json& bad_name : {Json{{"invalid", 1}}, Json(42), Json::array(), Json(true), Json(nullptr)}) {
+        const std::string bad_path = "res://p21b4_bad_v4_name.jscn";
+        Json doc = make_v4_doc(bad_name);
+        {
+            std::ofstream out(project_settings.GlobalizePath(bad_path));
+            out << doc.dump(2);
+        }
+        const SceneDocumentMigrationResult migration = MigrateSceneDocumentToCurrentVersion(doc, bad_path);
+        EXPECT_FALSE(migration.ok) << "Expected migration failure for non-string name: " << bad_name.dump();
+        EXPECT_FALSE(ResourceLoader::Load(bad_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore).IsValid());
+    }
+}
+
+TEST_F(TestResourceFormatScene, p21b5_cycle_guard_handles_backslash_external_refs_and_plain_relative_paths) {
+    using namespace gobot;
+
+    const std::string scene_a = "res://sub/p21b5_a.jscn";
+    const std::string scene_a_deep = "res://deep/nested/p21b5_a2.jscn";
+    const std::string scene_b = "res://p21b5_b.jscn";
+    const std::string scene_b_sub = "res://dir/p21b5_b2.jscn";
+
+    auto save_empty_node_scene = [](const std::string& path, const std::string& name) {
+        auto* root = Object::New<Node3D>();
+        root->SetName(name);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        ASSERT_TRUE(ResourceSaver::Save(packed, path));
+        Object::Delete(root);
+    };
+    save_empty_node_scene(scene_a, "SceneA");
+    save_empty_node_scene(scene_a_deep, "SceneA2");
+
+    // Direct self-mount check must reject plain relative / dot-relative / backslash host paths.
+    Ref<PackedScene> loaded_a = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_a, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+    ASSERT_TRUE(loaded_a.IsValid());
+    for (const std::string& host_alias : {
+                 std::string("res://sub/p21b5_a.jscn"),
+                 std::string("sub/p21b5_a.jscn"),
+                 std::string("./sub/p21b5_a.jscn"),
+                 std::string("sub\\p21b5_a.jscn")}) {
+        std::string cycle_chain;
+        EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle(host_alias, loaded_a, &cycle_chain))
+                << "Expected self-cycle detection for host alias: " << host_alias;
+    }
+
+    auto write_referencing_scene_with_raw_ext_path =
+            [&](const std::string& target_scene_path,
+                const std::string& target_root_name,
+                const Ref<PackedScene>& dep_scene,
+                const std::string& raw_ext_path) {
+                auto* root = Object::New<Node3D>();
+                root->SetName(target_root_name);
+                Node* inst = dep_scene->Instantiate();
+                ASSERT_NE(inst, nullptr);
+                inst->SetSceneInstance(dep_scene);
+                root->AddChild(inst);
+                auto packed = MakeRef<PackedScene>();
+                ASSERT_TRUE(packed->Pack(root));
+                ASSERT_TRUE(ResourceSaver::Save(packed, target_scene_path));
+                Object::Delete(root);
+
+                const std::string disk_path = project_settings.GlobalizePath(target_scene_path);
+                Json doc = LoadJsonFile(disk_path);
+                ASSERT_TRUE(doc.contains("__EXT_RESOURCES__"));
+                ASSERT_EQ(doc["__EXT_RESOURCES__"].size(), 1u);
+                doc["__EXT_RESOURCES__"][0]["__PATH__"] = raw_ext_path;
+                {
+                    std::ofstream out(disk_path);
+                    out << doc.dump(2);
+                }
+                // Confirm Gobot's loader actually accepts this exact raw __PATH__.
+                Ref<PackedScene> reloaded = dynamic_pointer_cast<PackedScene>(
+                        ResourceLoader::Load(target_scene_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+                ASSERT_TRUE(reloaded.IsValid()) << "Loader failed to load " << target_scene_path
+                                                << " with raw ext path " << raw_ext_path;
+            };
+
+    // 1) Single-backslash relative reference: B -> sub\p21b5_a.jscn
+    write_referencing_scene_with_raw_ext_path(scene_b, "SceneB", loaded_a, "sub\\p21b5_a.jscn");
+    Ref<PackedScene> loaded_b = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_b, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+    ASSERT_TRUE(loaded_b.IsValid());
+
+    std::string cycle_chain;
+    EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle(scene_a, loaded_b, &cycle_chain));
+    EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle("sub/p21b5_a.jscn", loaded_b, &cycle_chain));
+    EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle("./sub/p21b5_a.jscn", loaded_b, &cycle_chain));
+
+    // Saving a fresh scene that references B onto A must be rejected without modifying A on disk.
+    const std::string a_disk_path = project_settings.GlobalizePath(scene_a);
+    std::string original_a_bytes;
+    {
+        std::ifstream in(a_disk_path, std::ios::binary);
+        original_a_bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    {
+        auto* new_a = Object::New<Node3D>();
+        new_a->SetName("NewSceneA");
+        Node* inst_b = loaded_b->Instantiate();
+        ASSERT_NE(inst_b, nullptr);
+        inst_b->SetSceneInstance(loaded_b);
+        new_a->AddChild(inst_b);
+        auto packed_new_a = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_new_a->Pack(new_a));
+        EXPECT_FALSE(ResourceSaver::Save(packed_new_a, scene_a));
+        Object::Delete(new_a);
+    }
+    std::string after_a_bytes;
+    {
+        std::ifstream in(a_disk_path, std::ios::binary);
+        after_a_bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    EXPECT_EQ(after_a_bytes, original_a_bytes);
+    EXPECT_TRUE(ResourceLoader::Load(scene_a, "PackedScene", ResourceFormatLoader::CacheMode::Ignore).IsValid());
+    EXPECT_TRUE(ResourceLoader::Load(scene_b, "PackedScene", ResourceFormatLoader::CacheMode::Ignore).IsValid());
+
+    // 2) Multi-backslash relative reference (deep\nested\p21b5_a2.jscn) and parent traversal (..\sub\p21b5_a.jscn)
+    Ref<PackedScene> loaded_a_deep = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_a_deep, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+    ASSERT_TRUE(loaded_a_deep.IsValid());
+    write_referencing_scene_with_raw_ext_path(scene_b, "SceneBDeep", loaded_a_deep, "deep\\nested\\p21b5_a2.jscn");
+    Ref<PackedScene> loaded_b_deep = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_b, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+    ASSERT_TRUE(loaded_b_deep.IsValid());
+    EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle(scene_a_deep, loaded_b_deep, &cycle_chain));
+
+    write_referencing_scene_with_raw_ext_path(scene_b_sub, "SceneBSub", loaded_a, "..\\sub\\p21b5_a.jscn");
+    Ref<PackedScene> loaded_b_sub = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_b_sub, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+    ASSERT_TRUE(loaded_b_sub.IsValid());
+    EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle(scene_a, loaded_b_sub, &cycle_chain));
 }

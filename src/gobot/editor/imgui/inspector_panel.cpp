@@ -175,12 +175,26 @@ void InspectorPanel::OnImGuiContent() {
         } else if (inspected_node != nullptr) {
             const SceneTreeNodeDisplayInfo display_info = SceneEditorPanel::DescribeNode(
                     inspected_node, Editor::GetInstance()->GetEditedSceneRoot());
-            if (display_info.is_outermost_instance_root) {
+            if (display_info.is_local_child && display_info.is_outermost_instance_root) {
+                if (!display_info.source_scene_path.empty()) {
+                    ImGui::TextDisabled("Local Scene Instance: %s", display_info.source_scene_path.c_str());
+                } else {
+                    ImGui::TextDisabled("Local Scene Instance");
+                }
+                DrawHoverTooltip("Local nested scene instance authored inside an enclosing scene instance. Owns its own property overrides.");
+            } else if (display_info.is_outermost_instance_root) {
                 if (!display_info.source_scene_path.empty()) {
                     ImGui::TextDisabled("Scene Instance: %s", display_info.source_scene_path.c_str());
                 } else {
                     ImGui::TextDisabled("Scene Instance");
                 }
+            } else if (display_info.is_local_child) {
+                if (!display_info.enclosing_instance_name.empty()) {
+                    ImGui::TextDisabled("Local Child (inside %s)", display_info.enclosing_instance_name.c_str());
+                } else {
+                    ImGui::TextDisabled("Local Child");
+                }
+                DrawHoverTooltip("Local child authored in this scene. Property edits apply directly to this node.");
             } else if (display_info.is_inherited) {
                 if (!display_info.source_scene_path.empty()) {
                     ImGui::TextDisabled("Inherited (%s)  [%s]",
@@ -189,7 +203,7 @@ void InspectorPanel::OnImGuiContent() {
                 } else {
                     ImGui::TextDisabled("Inherited (%s)", display_info.relative_override_path.c_str());
                 }
-                DrawHoverTooltip("Structure is read-only. Property edits are stored as overrides on the outermost scene instance.");
+                DrawHoverTooltip("Structure is read-only. Property edits are stored as overrides on the owning scene instance.");
             }
         }
     }
