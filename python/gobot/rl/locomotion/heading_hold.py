@@ -77,7 +77,7 @@ class HeadingHoldCfg:
     """Configuration for the opt-in straight-motion heading-hold outer loop."""
 
     enabled: bool = False
-    kp: float = 1.0
+    kp: float = 1.5
     max_yaw_rate: float = 0.6
     deadband_rad: float = 0.0
     min_linear_speed: float = 0.05
