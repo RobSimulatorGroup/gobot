@@ -270,9 +270,21 @@ bool ResourceFormatLoaderSceneInstance::ReadDocument(Transaction& transaction) {
             LOG_ERROR("Resource property block must be an object in '{}'.", local_path_);
             return false;
         }
+        const Type target_type = target->GetType();
         for (const auto& [key, value] : prop_json.items()) {
             if (IsResourceIdentityProperty(key) || (is_sub_resource && key.starts_with("__"))) {
                 continue;
+            }
+            const Property reflected = target_type.get_property(key);
+            if (!reflected.is_valid()) {
+                continue;
+            }
+            if (reflected.is_readonly()) {
+                LOG_ERROR("Read-only property '{}' cannot be set on resource '{}' in '{}'.",
+                          key,
+                          target->GetClassStringName(),
+                          local_path_);
+                return false;
             }
             auto property_value = target->Get(key.c_str());
             if (!property_value.is_valid()) {
@@ -577,8 +589,10 @@ bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json,
             bool success{false};
             Ref<Resource> instance_resource = instance_variant.convert<Ref<Resource>>(&success);
             node_data.instance = success ? dynamic_pointer_cast<PackedScene>(instance_resource) : Ref<PackedScene>();
-            if (!node_data.instance.IsValid()) {
-                LOG_ERROR("Scene instance for node '{}' is not a valid PackedScene.", node_data.name);
+            if (!node_data.instance.IsValid() ||
+                !node_data.instance->GetState().IsValid() ||
+                node_data.instance->GetState()->GetNodeCount() == 0) {
+                LOG_ERROR("Scene instance for node '{}' is not a valid instantiable PackedScene.", node_data.name);
                 return false;
             }
         }
@@ -609,6 +623,18 @@ bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json,
             }
 
             for (const auto& [property_name, property_json] : properties_json.items()) {
+                const Property reflected = node_type.get_property(property_name);
+                if (!reflected.is_valid()) {
+                    LOG_ERROR("Unknown property '{}' on scene node type '{}'", property_name, node_data.type);
+                    continue;
+                }
+                if (reflected.is_readonly()) {
+                    LOG_ERROR("Read-only property '{}' cannot be set on scene node type '{}' in '{}'.",
+                              property_name,
+                              node_data.type,
+                              local_path_);
+                    return false;
+                }
                 Variant property_value = node->Get(property_name);
                 if (!property_value.is_valid()) {
                     LOG_ERROR("Unknown property '{}' on scene node type '{}'", property_name, node_data.type);
@@ -637,7 +663,6 @@ bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json,
                     return false;
                 }
 
-                const Property reflected = node_type.get_property(property_name);
                 const PropertyInfo prop_info = GetScenePropertyInfo(reflected);
                 if (prop_info.depends_on.empty()) {
                     Variant accepted_value;

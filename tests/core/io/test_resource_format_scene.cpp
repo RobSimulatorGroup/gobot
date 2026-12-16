@@ -8605,10 +8605,264 @@ TEST_F(TestResourceFormatScene,
         EXPECT_EQ(read_bytes(target_jres_path), target_bytes_before);
     }
 
-    // 7. Restoring clean Robot.jscn succeeds cleanly.
+    // 7. Restoring clean Robot.jscn succeeds cleanly and instantiates.
     write_text(robot_path, robot_bytes);
     EXPECT_TRUE(ResourceSaver::Save(packed_world, snapshot_path));
-    EXPECT_TRUE(ResourceLoader::Load(
-                        snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore)
-                        .IsValid());
+    {
+        Ref<PackedScene> reloaded = dynamic_pointer_cast<PackedScene>(ResourceLoader::Load(
+                snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(reloaded.IsValid());
+        Node* instantiated = reloaded->Instantiate();
+        ASSERT_NE(instantiated, nullptr);
+        EXPECT_NE(instantiated->GetNodeOrNull(NodePath("Robot/Hand")), nullptr);
+        Object::Delete(instantiated);
+    }
+}
+
+TEST_F(TestResourceFormatScene,
+       p22_11_readonly_properties_and_embedded_packed_scene_rejected_with_instantiate_checks) {
+    using namespace gobot;
+
+    const std::string dir = "res://p22_11_readonly_and_embedded_scene";
+    const std::filesystem::path global_dir = project_settings.GlobalizePath(dir);
+    {
+        std::error_code pre_ec;
+        std::filesystem::remove_all(global_dir, pre_ec);
+    }
+    struct DirCleanupGuard {
+        std::filesystem::path path;
+        ~DirCleanupGuard() {
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(path, cleanup_ec);
+        }
+    } cleanup_guard{global_dir};
+
+    const std::string hand_path = dir + "/Hand.jscn";
+    const std::string robot_path = dir + "/Robot.jscn";
+    const std::string snapshot_path = dir + "/Snapshot.jscn";
+    const std::string mat_path = dir + "/Mat.jres";
+    const std::string target_jres_path = dir + "/TargetMesh.jres";
+    const std::string bad_scene_jres_path = dir + "/BadSceneRes.jres";
+
+    auto read_bytes = [&](const std::string& res_path) -> std::string {
+        std::ifstream in(project_settings.GlobalizePath(res_path), std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    auto write_text = [&](const std::string& res_path, const std::string& text) {
+        const std::filesystem::path p(project_settings.GlobalizePath(res_path));
+        std::error_code ec;
+        std::filesystem::create_directories(p.parent_path(), ec);
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.is_open()) << p.string();
+        out << text;
+    };
+    auto expect_scene_loads_and_instantiates = [&](const std::string& res_path,
+                                                   const std::string& expected_node_path) {
+        Ref<PackedScene> loaded = dynamic_pointer_cast<PackedScene>(ResourceLoader::Load(
+                res_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(loaded.IsValid()) << res_path;
+        Node* inst = loaded->Instantiate();
+        ASSERT_NE(inst, nullptr) << res_path;
+        if (!expected_node_path.empty()) {
+            EXPECT_NE(inst->GetNodeOrNull(NodePath(expected_node_path)), nullptr)
+                    << res_path << " missing " << expected_node_path;
+        }
+        Object::Delete(inst);
+    };
+
+    // Build valid Hand -> Robot -> World chain plus external Material + BoxMesh .jres files.
+    {
+        auto* hand = Object::New<Node3D>();
+        hand->SetName("Hand");
+        auto* tip = Object::New<Node3D>();
+        tip->SetName("Tip");
+        hand->AddChild(tip);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(hand));
+        ASSERT_TRUE(ResourceSaver::Save(packed, hand_path));
+        Object::Delete(hand);
+    }
+    {
+        Ref<PackedScene> hand_asset = dynamic_pointer_cast<PackedScene>(ResourceLoader::Load(
+                hand_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(hand_asset.IsValid());
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        Node* hand_inst = hand_asset->Instantiate();
+        ASSERT_NE(hand_inst, nullptr);
+        hand_inst->SetSceneInstance(hand_asset);
+        robot->AddChild(hand_inst);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+
+    Ref<PackedScene> packed_world = MakeRef<PackedScene>();
+    {
+        Ref<PackedScene> robot_asset = dynamic_pointer_cast<PackedScene>(ResourceLoader::Load(
+                robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(robot_asset.IsValid());
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+        Node* robot_inst = robot_asset->Instantiate();
+        ASSERT_NE(robot_inst, nullptr);
+        robot_inst->SetSceneInstance(robot_asset);
+        world->AddChild(robot_inst);
+        ASSERT_TRUE(packed_world->Pack(world));
+        Object::Delete(world);
+    }
+
+    const std::string hand_bytes = read_bytes(hand_path);
+    const std::string robot_bytes = read_bytes(robot_path);
+
+    auto assert_world_save_rejected_and_direct_load_rejected = [&](const std::string& label) {
+        SCOPED_TRACE(label);
+        write_text(snapshot_path, hand_bytes);
+        expect_scene_loads_and_instantiates(snapshot_path, "Tip");
+
+        std::unordered_set<std::string> refs;
+        std::string err;
+        EXPECT_FALSE(PackedScene::CollectReferencedScenePaths(robot_path, &refs, &err));
+        EXPECT_FALSE(err.empty());
+        EXPECT_FALSE(ResourceLoader::Load(
+                             robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore)
+                             .IsValid());
+        EXPECT_FALSE(ResourceSaver::Save(packed_world, snapshot_path));
+        EXPECT_EQ(read_bytes(snapshot_path), hand_bytes);
+        expect_scene_loads_and_instantiates(snapshot_path, "Tip");
+    };
+
+    // 1. Read-only properties on scene nodes MUST be rejected uniformly (wrong type, matching type, null).
+    {
+        Json doc = Json::parse(robot_bytes);
+        doc["__NODES__"][0]["properties"]["child_count"] = "one";
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected_and_direct_load_rejected("node_readonly_wrong_type");
+    }
+    {
+        Json doc = Json::parse(robot_bytes);
+        doc["__NODES__"][0]["properties"]["child_count"] = 0;
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected_and_direct_load_rejected("node_readonly_matching_type");
+    }
+    {
+        Json doc = Json::parse(robot_bytes);
+        doc["__NODES__"][0]["properties"]["child_count"] = nullptr;
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected_and_direct_load_rejected("node_readonly_null");
+    }
+    {
+        Json doc = Json::parse(robot_bytes);
+        doc["__NODES__"][0]["properties"]["inside_tree"] = true;
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected_and_direct_load_rejected("node_readonly_inside_tree");
+    }
+
+    // 2. Read-only properties on sub-resources MUST be rejected uniformly (matching type and wrong type).
+    {
+        Json doc = Json::parse(robot_bytes);
+        doc["__SUB_RESOURCES__"] = Json::array({
+                {{"__TYPE__", "BoxMesh"}, {"__ID__", "box_ro"}, {"use_count", 1}}
+        });
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected_and_direct_load_rejected("sub_resource_readonly_matching_type");
+    }
+    {
+        Json doc = Json::parse(robot_bytes);
+        doc["__SUB_RESOURCES__"] = Json::array({
+                {{"__TYPE__", "BoxMesh"}, {"__ID__", "box_ro_bad"}, {"use_count", "one"}}
+        });
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected_and_direct_load_rejected("sub_resource_readonly_wrong_type");
+    }
+
+    // 3. Read-only properties on main __RESOURCE__ documents MUST be rejected on direct load and dependent save.
+    {
+        auto mat = MakeRef<PBRMaterial3D>();
+        mat->SetPathWithoutCache(mat_path);
+        ASSERT_TRUE(ResourceSaver::Save(mat, mat_path));
+        const std::string mat_bytes_clean = read_bytes(mat_path);
+
+        auto box = MakeRef<BoxMesh>();
+        ASSERT_TRUE(ResourceSaver::Save(box, target_jres_path));
+        const std::string target_jres_before = read_bytes(target_jres_path);
+        ASSERT_TRUE(ResourceLoader::Load(
+                            target_jres_path, "BoxMesh", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+
+        Json bad_mat = Json::parse(mat_bytes_clean);
+        bad_mat["__RESOURCE__"]["use_count"] = 1;
+        write_text(mat_path, bad_mat.dump(2));
+
+        EXPECT_FALSE(ResourceLoader::Load(
+                             mat_path, "PBRMaterial3D", ResourceFormatLoader::CacheMode::Ignore)
+                             .IsValid());
+        box->SetMaterial(mat);
+        EXPECT_FALSE(ResourceSaver::Save(box, target_jres_path));
+        EXPECT_EQ(read_bytes(target_jres_path), target_jres_before);
+        EXPECT_TRUE(ResourceLoader::Load(
+                            target_jres_path, "BoxMesh", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+
+        write_text(mat_path, mat_bytes_clean);
+        EXPECT_TRUE(ResourceSaver::Save(box, target_jres_path));
+        Ref<BoxMesh> reloaded_box = dynamic_pointer_cast<BoxMesh>(ResourceLoader::Load(
+                target_jres_path, "BoxMesh", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(reloaded_box.IsValid());
+        EXPECT_TRUE(reloaded_box->GetMaterial().IsValid());
+    }
+
+    // 4. Embedded SubResource PackedScene instances and RESOURCE-kind PackedScene documents MUST be rejected.
+    {
+        Json doc = Json::parse(robot_bytes);
+        doc["__SUB_RESOURCES__"] = Json::array({
+                {{"__TYPE__", "PackedScene"}, {"__ID__", "empty"}}
+        });
+        doc["__NODES__"][1]["instance"] = "SubResource(empty)";
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected_and_direct_load_rejected("empty_sub_resource_packed_scene_instance");
+    }
+    {
+        Json doc = Json::parse(robot_bytes);
+        doc["__SUB_RESOURCES__"] = Json::array({
+                {{"__TYPE__", "PackedScene"}, {"__ID__", "unused_empty"}}
+        });
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected_and_direct_load_rejected("unreferenced_sub_resource_packed_scene");
+    }
+    {
+        Json bad_scene_res = {
+                {"__VERSION__", kSceneDocumentCurrentVersion},
+                {"__META_TYPE__", "RESOURCE"},
+                {"__TYPE__", "PackedScene"},
+                {"__EXT_RESOURCES__", Json::array()},
+                {"__RESOURCE__", Json::object()}
+        };
+        write_text(bad_scene_jres_path, bad_scene_res.dump(2));
+        EXPECT_FALSE(ResourceLoader::Load(
+                             bad_scene_jres_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore)
+                             .IsValid());
+
+        Json doc = Json::parse(robot_bytes);
+        doc["__EXT_RESOURCES__"].push_back({
+                {"__ID__", "bad_scene_res"},
+                {"__TYPE__", "PackedScene"},
+                {"__PATH__", bad_scene_jres_path}
+        });
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected_and_direct_load_rejected("resource_kind_packed_scene_dependency");
+    }
+
+    // 5. Unknown properties remain forward-compatible, and restoring clean Robot.jscn loads and instantiates.
+    {
+        Json doc = Json::parse(robot_bytes);
+        doc["__NODES__"][0]["properties"]["future_unknown_property"] = 12345;
+        write_text(robot_path, doc.dump(2));
+        EXPECT_TRUE(ResourceSaver::Save(packed_world, snapshot_path));
+        expect_scene_loads_and_instantiates(snapshot_path, "Robot/Hand/Tip");
+    }
+    write_text(robot_path, robot_bytes);
+    EXPECT_TRUE(ResourceSaver::Save(packed_world, snapshot_path));
+    expect_scene_loads_and_instantiates(snapshot_path, "Robot/Hand/Tip");
 }

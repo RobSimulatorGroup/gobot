@@ -299,6 +299,35 @@ bool TryGetFixedMatrixDimensions(const Type& matrix_type, int* out_fixed_rows, i
     return true;
 }
 
+bool TryGetFixedMatrixDataArraySize(const Type& transform_type, std::size_t* out_expected_size) {
+    if (out_expected_size != nullptr) {
+        *out_expected_size = 0;
+    }
+    if (!transform_type.is_valid()) {
+        return false;
+    }
+    const Property md_prop = transform_type.get_property("matrix_data");
+    if (!md_prop.is_valid() || !md_prop.get_type().is_sequential_container()) {
+        return false;
+    }
+    const Variant default_obj = DefaultConstructContainerType(transform_type);
+    if (!default_obj.is_valid()) {
+        return false;
+    }
+    const Variant default_md = md_prop.get_value(default_obj);
+    if (!default_md.is_valid() || !default_md.is_sequential_container()) {
+        return false;
+    }
+    const auto view = default_md.create_sequential_view();
+    if (!view.is_valid() || view.get_size() == 0) {
+        return false;
+    }
+    if (out_expected_size != nullptr) {
+        *out_expected_size = view.get_size();
+    }
+    return true;
+}
+
 bool TryMakeAssociativeKeyToken(const Type& key_type, const Json& key_json, std::string* out_token) {
     if (out_token == nullptr || !key_type.is_valid()) {
         return false;
@@ -359,6 +388,17 @@ bool IsNodeClassType(const Type& type) {
         return true;
     }
     return type == node_base || type.is_derived_from(node_base);
+}
+
+bool IsPackedSceneClassType(const Type& type) {
+    if (!type.is_valid()) {
+        return false;
+    }
+    const Type packed_scene_type = Type::get_by_name("PackedScene");
+    if (!packed_scene_type.is_valid()) {
+        return type.get_name() == "PackedScene";
+    }
+    return type == packed_scene_type || type.is_derived_from(packed_scene_type);
 }
 
 bool IsPropertyInstanceOverridable(const std::string& node_type_name, const std::string& property_name) {
@@ -1582,6 +1622,17 @@ bool ValidateMigratedSceneDocument(
                                 owner_local_path));
                     }
                 }
+            } else if (child_name == "matrix_data" && child_it->is_array()) {
+                std::size_t expected_size = 0;
+                if (TryGetFixedMatrixDataArraySize(raw_type, &expected_size) &&
+                    child_it->size() != expected_size) {
+                    return set_error(fmt::format(
+                            "MatrixData array length {} does not match expected length {} for {} in '{}'.",
+                            child_it->size(),
+                            expected_size,
+                            prop_context,
+                            owner_local_path));
+                }
             }
         }
         return true;
@@ -1590,6 +1641,7 @@ bool ValidateMigratedSceneDocument(
     auto validate_object_properties = [&](const Type& owner_type,
                                           const Json& props_json,
                                           const std::unordered_map<std::string, std::string>& allowed_sub_types,
+                                          bool skip_resource_path,
                                           bool skip_dunder_keys,
                                           bool allow_null_non_seq,
                                           const std::string& context_label) -> bool {
@@ -1597,12 +1649,20 @@ bool ValidateMigratedSceneDocument(
             return true;
         }
         for (const auto& [prop_name, prop_val] : props_json.items()) {
-            if (prop_name == "resource_path" || (skip_dunder_keys && prop_name.starts_with("__"))) {
+            if ((skip_resource_path && prop_name == "resource_path") ||
+                (skip_dunder_keys && prop_name.starts_with("__"))) {
                 continue;
             }
             const Property prop = owner_type.get_property(prop_name);
-            if (!prop.is_valid() || prop.is_readonly()) {
+            if (!prop.is_valid()) {
                 continue;
+            }
+            if (prop.is_readonly()) {
+                return set_error(fmt::format(
+                        "Read-only property '{}' cannot be set on {} in '{}'.",
+                        prop_name,
+                        context_label,
+                        owner_local_path));
             }
             if (!validate_typed_value(
                         prop.get_type(),
@@ -1644,10 +1704,18 @@ bool ValidateMigratedSceneDocument(
                         sub_type_name,
                         owner_local_path));
             }
+            if (IsPackedSceneClassType(sub_type)) {
+                return set_error(fmt::format(
+                        "Sub-resource '{}' of type '{}' is not supported in '{}'; PackedScene must be stored as an external scene document.",
+                        sub_id,
+                        sub_type_name,
+                        owner_local_path));
+            }
             if (!validate_object_properties(
                         sub_type,
                         sub_res,
                         defined_sub_types,
+                        true,
                         true,
                         false,
                         fmt::format("sub-resource '{}' ({})", sub_id, sub_type_name))) {
@@ -1678,11 +1746,18 @@ bool ValidateMigratedSceneDocument(
                     main_type_name,
                     owner_local_path));
         }
+        if (IsPackedSceneClassType(main_type)) {
+            return set_error(fmt::format(
+                    "Resource document '{}' with __TYPE__ '{}' must use __META_TYPE__: SCENE.",
+                    owner_local_path,
+                    main_type_name));
+        }
         summary.resource_type = main_type_name;
         if (!validate_object_properties(
                     main_type,
                     *res_it,
                     defined_sub_types,
+                    true,
                     false,
                     false,
                     fmt::format("resource '{}'", main_type_name))) {
@@ -1804,38 +1879,25 @@ bool ValidateMigratedSceneDocument(
                         node_name,
                         owner_local_path));
             }
-            if (is_external) {
-                if (!ext_by_id.contains(ref_id)) {
-                    return set_error(fmt::format(
-                            "Cannot find ext-resource of id '{}' for scene instance node '{}' in '{}'.",
-                            ref_id,
-                            node_name,
-                            owner_local_path));
-                }
-                summary.instance_ext_ids.insert(ref_id);
-                if (!add_ext_requirement(
-                            ref_id,
-                            "PackedScene",
-                            fmt::format("scene instance node '{}'", node_name))) {
-                    return false;
-                }
-            } else {
-                const auto sub_it = defined_sub_types.find(ref_id);
-                if (sub_it == defined_sub_types.end()) {
-                    return set_error(fmt::format(
-                            "Cannot find sub-resource of id '{}' for scene instance node '{}' in '{}'.",
-                            ref_id,
-                            node_name,
-                            owner_local_path));
-                }
-                if (!IsSceneDocumentResourceTypeCompatible(sub_it->second, "PackedScene")) {
-                    return set_error(fmt::format(
-                            "Sub-resource '{}' of type '{}' referenced as scene instance for node '{}' is not a valid PackedScene in '{}'.",
-                            ref_id,
-                            sub_it->second,
-                            node_name,
-                            owner_local_path));
-                }
+            if (!is_external) {
+                return set_error(fmt::format(
+                        "Scene instance reference for node '{}' in '{}' must use ExtResource(...); embedded SubResource PackedScene instances are not supported.",
+                        node_name,
+                        owner_local_path));
+            }
+            if (!ext_by_id.contains(ref_id)) {
+                return set_error(fmt::format(
+                        "Cannot find ext-resource of id '{}' for scene instance node '{}' in '{}'.",
+                        ref_id,
+                        node_name,
+                        owner_local_path));
+            }
+            summary.instance_ext_ids.insert(ref_id);
+            if (!add_ext_requirement(
+                        ref_id,
+                        "PackedScene",
+                        fmt::format("scene instance node '{}'", node_name))) {
+                return false;
             }
             if (node_json.contains("properties")) {
                 return set_error(fmt::format(
@@ -1854,6 +1916,7 @@ bool ValidateMigratedSceneDocument(
                         node_type,
                         *props_it,
                         defined_sub_types,
+                        false,
                         false,
                         true,
                         fmt::format("scene node '{}' ({})", node_name, node_type_name))) {

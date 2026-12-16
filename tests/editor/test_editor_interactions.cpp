@@ -3864,6 +3864,50 @@ TEST(TestEditorInteractions,
     write_text(robot_path, robot_bytes_before);
     EXPECT_TRUE(editor->ExportFlattenedSnapshot(snapshot_path));
 
+    // 7. P2.2-11: Read-only properties on nodes/sub-resources and embedded SubResource PackedScene
+    //    instances inside Robot.jscn MUST fail closed and preserve the existing snapshot.
+    const std::string snapshot_after_p22_10 = read_bytes(snapshot_path);
+    {
+        Json ro_node_robot = Json::parse(robot_bytes_before);
+        ro_node_robot["__NODES__"][0]["properties"]["child_count"] = 0;
+        write_text(robot_path, ro_node_robot.dump(2));
+    }
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(snapshot_path));
+    EXPECT_EQ(read_bytes(snapshot_path), snapshot_after_p22_10);
+
+    {
+        Json ro_sub_robot = Json::parse(robot_bytes_before);
+        ro_sub_robot["__SUB_RESOURCES__"] = Json::array({
+                {{"__TYPE__", "BoxMesh"}, {"__ID__", "box_ro"}, {"use_count", 1}}
+        });
+        write_text(robot_path, ro_sub_robot.dump(2));
+    }
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(snapshot_path));
+    EXPECT_EQ(read_bytes(snapshot_path), snapshot_after_p22_10);
+
+    {
+        Json empty_sub_scene_robot = Json::parse(robot_bytes_before);
+        empty_sub_scene_robot["__SUB_RESOURCES__"] = Json::array({
+                {{"__TYPE__", "PackedScene"}, {"__ID__", "empty"}}
+        });
+        empty_sub_scene_robot["__NODES__"][1]["instance"] = "SubResource(empty)";
+        write_text(robot_path, empty_sub_scene_robot.dump(2));
+    }
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(snapshot_path));
+    EXPECT_EQ(read_bytes(snapshot_path), snapshot_after_p22_10);
+
+    write_text(robot_path, robot_bytes_before);
+    EXPECT_TRUE(editor->ExportFlattenedSnapshot(snapshot_path));
+    {
+        Ref<PackedScene> reloaded_snapshot = dynamic_pointer_cast<PackedScene>(ResourceLoader::Load(
+                snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(reloaded_snapshot.IsValid());
+        Node* instantiated_snapshot = reloaded_snapshot->Instantiate();
+        ASSERT_NE(instantiated_snapshot, nullptr);
+        EXPECT_NE(instantiated_snapshot->GetNodeOrNull(NodePath("Robot/Hand")), nullptr);
+        Object::Delete(instantiated_snapshot);
+    }
+
     Object::Delete(editor);
     tree->Finalize();
     Object::Delete(tree);
