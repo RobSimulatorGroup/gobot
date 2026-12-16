@@ -7220,3 +7220,225 @@ TEST_F(TestResourceFormatScene, p22_4_case_insensitive_jscn_save_and_on_disk_ref
     EXPECT_TRUE(referenced_from_path.contains(ResolveAbsoluteResourcePath(hand_new_path)));
     EXPECT_TRUE(referenced_from_path.contains(ResolveAbsoluteResourcePath(tip_path)));
 }
+
+TEST_F(TestResourceFormatScene,
+       p22_6_symlink_aliases_across_directories_collect_all_deps_detect_cycles_and_stop_symlink_loops) {
+    using namespace gobot;
+
+    const std::filesystem::path root_dir(project_settings.GetProjectPath());
+    const std::filesystem::path base_dir = root_dir / "p22_6_symlink_alias";
+    std::error_code ec;
+    std::filesystem::remove_all(base_dir, ec);
+    std::filesystem::create_directories(base_dir / "A", ec);
+    std::filesystem::create_directories(base_dir / "B", ec);
+    std::filesystem::create_directories(base_dir / "loop_dir", ec);
+    ASSERT_FALSE(ec);
+    struct ScopedDirCleanup {
+        std::filesystem::path dir;
+        ~ScopedDirCleanup() {
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } dir_cleanup{base_dir};
+
+    auto save_simple_scene = [](const std::string& path, const std::string& root_name, const std::string& child_name) {
+        auto* root = Object::New<Node3D>();
+        root->SetName(root_name);
+        if (!child_name.empty()) {
+            auto* child = Object::New<Node3D>();
+            child->SetName(child_name);
+            root->AddChild(child);
+        }
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        ASSERT_TRUE(ResourceSaver::Save(packed, path));
+        Object::Delete(root);
+    };
+
+    const std::string hand_a_path = "res://p22_6_symlink_alias/A/Hand.jscn";
+    const std::string hand_b_path = "res://p22_6_symlink_alias/B/Hand.jscn";
+    const std::string shared_path = "res://p22_6_symlink_alias/shared.jscn";
+    const std::string robot_a_path = "res://p22_6_symlink_alias/A/Robot.jscn";
+    const std::string robot_b_path = "res://p22_6_symlink_alias/B/Robot.jscn";
+    const std::string world_ab_path = "res://p22_6_symlink_alias/WorldAB.jscn";
+    const std::string world_ba_path = "res://p22_6_symlink_alias/WorldBA.jscn";
+
+    save_simple_scene(hand_a_path, "Hand", "TipA");
+    save_simple_scene(hand_b_path, "Hand", "TipB");
+
+    // shared.jscn references relative "Hand.jscn", which resolves to A/Hand.jscn when accessed
+    // through A/Robot.jscn and B/Hand.jscn when accessed through B/Robot.jscn.
+    {
+        Ref<PackedScene> hand_a = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(hand_a_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(hand_a.IsValid());
+        hand_a->SetPathWithoutCache(hand_a_path);
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        Node* hand_inst = hand_a->Instantiate();
+        ASSERT_NE(hand_inst, nullptr);
+        hand_inst->SetSceneInstance(hand_a);
+        robot->AddChild(hand_inst);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, shared_path));
+        Object::Delete(robot);
+
+        std::ifstream in(project_settings.GlobalizePath(shared_path));
+        ASSERT_TRUE(in.is_open());
+        Json doc = Json::parse(in);
+        ASSERT_TRUE(doc.contains("__EXT_RESOURCES__") && doc["__EXT_RESOURCES__"].is_array());
+        ASSERT_EQ(doc["__EXT_RESOURCES__"].size(), 1u);
+        doc["__EXT_RESOURCES__"][0]["__PATH__"] = "Hand.jscn";
+        std::ofstream out(project_settings.GlobalizePath(shared_path), std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << doc.dump(2);
+    }
+
+    std::filesystem::create_symlink("../shared.jscn", base_dir / "A" / "Robot.jscn", ec);
+    if (ec) {
+        GTEST_SKIP() << "Filesystem does not support symlinks: " << ec.message();
+    }
+    std::filesystem::create_symlink("../shared.jscn", base_dir / "B" / "Robot.jscn", ec);
+    ASSERT_FALSE(ec);
+
+    auto write_world_with_order = [&](const std::string& world_path,
+                                      const std::string& first_robot_path,
+                                      const std::string& second_robot_path) {
+        Ref<PackedScene> first = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(first_robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        Ref<PackedScene> second = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(second_robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(first.IsValid());
+        ASSERT_TRUE(second.IsValid());
+        first->SetPathWithoutCache(first_robot_path);
+        second->SetPathWithoutCache(second_robot_path);
+
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+        Node* r1 = first->Instantiate();
+        Node* r2 = second->Instantiate();
+        ASSERT_NE(r1, nullptr);
+        ASSERT_NE(r2, nullptr);
+        r1->SetName("RobotFirst");
+        r2->SetName("RobotSecond");
+        r1->SetSceneInstance(first);
+        r2->SetSceneInstance(second);
+        world->AddChild(r1);
+        world->AddChild(r2);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(world));
+        ASSERT_TRUE(ResourceSaver::Save(packed, world_path));
+        Object::Delete(world);
+    };
+
+    write_world_with_order(world_ab_path, robot_a_path, robot_b_path);
+    write_world_with_order(world_ba_path, robot_b_path, robot_a_path);
+
+    // 1. Both A -> B and B -> A dependency scans MUST discover both A/Hand.jscn and B/Hand.jscn.
+    for (const std::string& world_path : {world_ab_path, world_ba_path}) {
+        std::unordered_set<std::string> refs;
+        PackedScene::CollectReferencedScenePaths(world_path, &refs);
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(world_path)));
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(shared_path)));
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(hand_a_path)));
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(hand_b_path)));
+    }
+
+    // 2. Cached (CacheMode::Reuse) symlinked PackedScene has GetResolvedPath() == shared.jscn,
+    //    yet CollectReferencedScenePaths(scene) MUST scan via logical path A/Robot.jscn so A/Hand.jscn
+    //    is discovered.
+    {
+        Ref<PackedScene> cached_robot_a = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(robot_a_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(cached_robot_a.IsValid());
+        std::unordered_set<std::string> cached_refs;
+        PackedScene::CollectReferencedScenePaths(cached_robot_a, &cached_refs);
+        EXPECT_TRUE(cached_refs.contains(ResolveAbsoluteResourcePath(shared_path)));
+        EXPECT_TRUE(cached_refs.contains(ResolveAbsoluteResourcePath(hand_a_path)));
+    }
+
+    // 3. Cycle detection through symlink aliases: when B/Hand.jscn tries to reference WorldAB.jscn
+    //    (which lists acyclic A/Robot.jscn BEFORE B/Robot.jscn), ResourceSaver MUST reject saving
+    //    the cycle; and if B/Hand.jscn is externally edited on disk to reference WorldAB.jscn,
+    //    WouldDependencyPathCreateSceneCycle MUST still detect OuterAB -> B/Robot -> B/Hand -> WorldAB.
+    {
+        const std::string outer_path = "res://p22_6_symlink_alias/OuterAB.jscn";
+        write_world_with_order(outer_path, robot_a_path, robot_b_path);
+
+        Ref<PackedScene> world_ab = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(world_ab_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(world_ab.IsValid());
+        world_ab->SetPathWithoutCache(world_ab_path);
+        auto* cyclic_hand = Object::New<Node3D>();
+        cyclic_hand->SetName("Hand");
+        auto* dummy_inst = Object::New<Node3D>();
+        dummy_inst->SetName("BackRef");
+        dummy_inst->SetSceneInstance(world_ab);
+        cyclic_hand->AddChild(dummy_inst);
+        auto packed_hand = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_hand->Pack(cyclic_hand));
+        EXPECT_FALSE(ResourceSaver::Save(packed_hand, hand_b_path));
+        Object::Delete(cyclic_hand);
+
+        // Simulate an external on-disk edit making B/Hand.jscn reference WorldAB.jscn.
+        Json cyclic_hand_doc = {
+                {"__VERSION__", 5},
+                {"__META_TYPE__", "SCENE"},
+                {"__TYPE__", "PackedScene"},
+                {"__EXT_RESOURCES__", Json::array({
+                        {{"__ID__", "1"}, {"__TYPE__", "PackedScene"}, {"__PATH__", "../WorldAB.jscn"}}
+                })},
+                {"__SUB_RESOURCES__", Json::array()},
+                {"__NODES__", Json::array({
+                        {{"type", "Node3D"}, {"name", "Hand"}, {"parent", -1}},
+                        {{"type", "Node3D"}, {"name", "BackRef"}, {"parent", 0}, {"instance", "ExtResource(\"1\")"}}
+                })}
+        };
+        std::ofstream out(project_settings.GlobalizePath(hand_b_path), std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << cyclic_hand_doc.dump(2);
+        out.close();
+
+        std::string cycle_chain;
+        EXPECT_TRUE(PackedScene::WouldDependencyPathCreateSceneCycle(
+                world_ab_path, outer_path, &cycle_chain));
+        EXPECT_NE(cycle_chain.find("B/Robot.jscn"), std::string::npos);
+        EXPECT_NE(cycle_chain.find("B/Hand.jscn"), std::string::npos);
+    }
+
+    // 4. Directory symlink cycle (loop_dir/sub -> .) MUST terminate cleanly while still collecting
+    //    sibling dependencies.
+    {
+        const std::string loop_scene = "res://p22_6_symlink_alias/loop_dir/Loop.jscn";
+        const std::string sibling_scene = "res://p22_6_symlink_alias/loop_dir/Sibling.jscn";
+        save_simple_scene(sibling_scene, "Sibling", "");
+
+        std::filesystem::create_symlink(".", base_dir / "loop_dir" / "sub", ec);
+        ASSERT_FALSE(ec);
+
+        Json loop_doc = {
+                {"__VERSION__", 5},
+                {"__META_TYPE__", "SCENE"},
+                {"__TYPE__", "PackedScene"},
+                {"__EXT_RESOURCES__", Json::array({
+                        {{"__ID__", "1"}, {"__TYPE__", "PackedScene"}, {"__PATH__", "sub/Loop.jscn"}},
+                        {{"__ID__", "2"}, {"__TYPE__", "PackedScene"}, {"__PATH__", "Sibling.jscn"}}
+                })},
+                {"__SUB_RESOURCES__", Json::array()},
+                {"__NODES__", Json::array({
+                        {{"type", "Node3D"}, {"name", "LoopRoot"}, {"parent", -1}}
+                })}
+        };
+        std::ofstream out(project_settings.GlobalizePath(loop_scene), std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << loop_doc.dump(2);
+        out.close();
+
+        std::unordered_set<std::string> loop_refs;
+        PackedScene::CollectReferencedScenePaths(loop_scene, &loop_refs);
+        EXPECT_TRUE(loop_refs.contains(ResolveAbsoluteResourcePath(loop_scene)));
+        EXPECT_TRUE(loop_refs.contains(ResolveAbsoluteResourcePath(sibling_scene)));
+    }
+}

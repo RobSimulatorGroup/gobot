@@ -3302,6 +3302,46 @@ bool TryReadOnDiskSceneDependencies(
     return true;
 }
 
+std::string BuildActiveSceneRecursionKey(
+        const std::string& logical_path,
+        const std::string& canonical_file) {
+    if (canonical_file.empty()) {
+        return {};
+    }
+    std::string global_logical = logical_path;
+    if (ProjectSettings::HasInstance()) {
+        global_logical = ProjectSettings::GetInstance()->GlobalizePath(logical_path);
+    }
+    std::string canonical_parent;
+    if (!global_logical.empty() && global_logical.find("://") == std::string::npos) {
+        std::error_code ec;
+        const std::filesystem::path parent_fs = std::filesystem::path(global_logical).parent_path();
+        if (!parent_fs.empty()) {
+            const std::filesystem::path abs_parent = std::filesystem::absolute(parent_fs, ec);
+            const std::filesystem::path& base_parent =
+                    (!ec && !abs_parent.empty()) ? abs_parent : parent_fs;
+            ec.clear();
+            const std::filesystem::path canon_parent =
+                    std::filesystem::weakly_canonical(base_parent, ec);
+            canonical_parent = (!ec && !canon_parent.empty())
+                    ? canon_parent.lexically_normal().generic_string()
+                    : base_parent.lexically_normal().generic_string();
+        }
+    }
+    return canonical_parent + "\n" + canonical_file;
+}
+
+struct ScopedActiveKeyGuard {
+    std::unordered_set<std::string>* set = nullptr;
+    std::string key;
+
+    ~ScopedActiveKeyGuard() {
+        if (set != nullptr && !key.empty()) {
+            set->erase(key);
+        }
+    }
+};
+
 std::string FormatCycleChain(const std::vector<std::string>& chain, const std::string& terminal_label) {
     std::string formatted;
     for (const auto& step : chain) {
@@ -3320,35 +3360,46 @@ std::string FormatCycleChain(const std::vector<std::string>& chain, const std::s
 bool SearchSceneDependencyCycleByPath(
         const std::string& canonical_target,
         const std::string& raw_path,
-        std::unordered_set<std::string>& visited_paths,
+        std::unordered_set<std::string>& visited_logical_paths,
+        std::unordered_set<std::string>& active_canonical_keys,
         std::vector<std::string>& chain,
         std::string* out_cycle_chain) {
     if (raw_path.empty() || !IsSceneFormatPath(raw_path)) {
         return false;
     }
-    const std::string current_canonical = CanonicalizeSceneDependencyPath(raw_path);
+    const std::string logical_path = NormalizeResourcePath(raw_path);
+    if (logical_path.empty()) {
+        return false;
+    }
+    const std::string current_canonical = CanonicalizeSceneDependencyPath(logical_path);
     if (current_canonical.empty()) {
         return false;
     }
-    const std::string current_label = FormatSceneDependencyLabel(raw_path, current_canonical);
+    const std::string current_label = FormatSceneDependencyLabel(logical_path, current_canonical);
     if (current_canonical == canonical_target) {
         if (out_cycle_chain != nullptr) {
             *out_cycle_chain = FormatCycleChain(chain, current_label);
         }
         return true;
     }
-    if (!visited_paths.insert(current_canonical).second) {
+    const std::string active_key = BuildActiveSceneRecursionKey(logical_path, current_canonical);
+    if (!active_canonical_keys.insert(active_key).second) {
+        return false;
+    }
+    ScopedActiveKeyGuard active_guard{&active_canonical_keys, active_key};
+    if (!visited_logical_paths.insert(logical_path).second) {
         return false;
     }
 
     chain.push_back(current_label);
     std::vector<std::string> disk_deps;
-    if (TryReadOnDiskSceneDependencies(raw_path, &disk_deps)) {
+    if (TryReadOnDiskSceneDependencies(logical_path, &disk_deps)) {
         for (const std::string& dep_path : disk_deps) {
             if (SearchSceneDependencyCycleByPath(
                         canonical_target,
                         dep_path,
-                        visited_paths,
+                        visited_logical_paths,
+                        active_canonical_keys,
                         chain,
                         out_cycle_chain)) {
                 return true;
@@ -3363,19 +3414,37 @@ bool SearchSceneDependencyCycle(
         const std::string& canonical_target,
         const Ref<PackedScene>& current_scene,
         std::unordered_set<const PackedScene*>& visited_scenes,
-        std::unordered_set<std::string>& visited_paths,
+        std::unordered_set<std::string>& visited_logical_paths,
+        std::unordered_set<std::string>& active_canonical_keys,
         std::vector<std::string>& chain,
         std::string* out_cycle_chain) {
     if (!current_scene.IsValid()) {
         return false;
     }
     const std::string& resolved_path = current_scene->GetResolvedPath();
-    const std::string current_raw_path =
+    const std::string clean_resolved_path =
             (!resolved_path.empty() && resolved_path.find("::") == std::string::npos)
                     ? resolved_path
-                    : current_scene->GetPath();
-    const std::string current_canonical = CanonicalizeSceneDependencyPath(current_raw_path);
-    const std::string current_label = FormatSceneDependencyLabel(current_raw_path, current_canonical);
+                    : std::string();
+    const std::string raw_scene_path = current_scene->GetPath();
+    const std::string clean_logical_scene_path =
+            (!raw_scene_path.empty() && raw_scene_path.find("::") == std::string::npos)
+                    ? raw_scene_path
+                    : std::string();
+    std::string current_raw_path = clean_resolved_path;
+    if (!clean_logical_scene_path.empty()) {
+        if (clean_resolved_path.empty() ||
+            CanonicalizeSceneDependencyPath(clean_logical_scene_path) ==
+                    CanonicalizeSceneDependencyPath(clean_resolved_path)) {
+            current_raw_path = clean_logical_scene_path;
+        }
+    }
+    const std::string current_logical =
+            !current_raw_path.empty() ? NormalizeResourcePath(current_raw_path) : std::string();
+    const std::string current_canonical = CanonicalizeSceneDependencyPath(
+            current_logical.empty() ? current_raw_path : current_logical);
+    const std::string current_label = FormatSceneDependencyLabel(
+            current_logical.empty() ? current_raw_path : current_logical, current_canonical);
 
     if (!current_canonical.empty() && current_canonical == canonical_target) {
         if (out_cycle_chain != nullptr) {
@@ -3387,7 +3456,18 @@ bool SearchSceneDependencyCycle(
     if (!visited_scenes.insert(current_scene.Get()).second) {
         return false;
     }
-    if (!current_canonical.empty() && !visited_paths.insert(current_canonical).second) {
+    ScopedActiveKeyGuard active_guard;
+    if (!current_canonical.empty()) {
+        const std::string active_key = BuildActiveSceneRecursionKey(
+                current_logical.empty() ? current_raw_path : current_logical,
+                current_canonical);
+        if (!active_canonical_keys.insert(active_key).second) {
+            return false;
+        }
+        active_guard.set = &active_canonical_keys;
+        active_guard.key = active_key;
+    }
+    if (!current_logical.empty() && !visited_logical_paths.insert(current_logical).second) {
         return false;
     }
 
@@ -3400,12 +3480,13 @@ bool SearchSceneDependencyCycle(
     // stale in-memory PackedScene caches (e.g. from another EngineContext saving a mutual link)
     // cannot miss a cycle that would fail on reload.
     std::vector<std::string> disk_deps;
-    if (!current_raw_path.empty() && TryReadOnDiskSceneDependencies(current_raw_path, &disk_deps)) {
+    if (!current_logical.empty() && TryReadOnDiskSceneDependencies(current_logical, &disk_deps)) {
         for (const std::string& dep_path : disk_deps) {
             if (SearchSceneDependencyCycleByPath(
                         canonical_target,
                         dep_path,
-                        visited_paths,
+                        visited_logical_paths,
+                        active_canonical_keys,
                         chain,
                         out_cycle_chain)) {
                 return true;
@@ -3423,7 +3504,8 @@ bool SearchSceneDependencyCycle(
                             canonical_target,
                             dep,
                             visited_scenes,
-                            visited_paths,
+                            visited_logical_paths,
+                            active_canonical_keys,
                             chain,
                             out_cycle_chain)) {
                     return true;
@@ -3440,50 +3522,99 @@ bool SearchSceneDependencyCycle(
 
 void CollectOnDiskSceneDependenciesRecursive(
         const std::string& raw_path,
-        std::unordered_set<std::string>& visited_disk_paths,
+        std::unordered_set<std::string>& visited_logical_paths,
+        std::unordered_set<std::string>& active_canonical_keys,
         std::unordered_set<std::string>* out_resolved_paths) {
     if (raw_path.empty() || out_resolved_paths == nullptr || !IsSceneFormatPath(raw_path)) {
         return;
     }
-    const std::string canonical = ResolveAbsoluteResourcePath(raw_path);
+    const std::string logical_path = NormalizeResourcePath(raw_path);
+    if (logical_path.empty()) {
+        return;
+    }
+    const std::string canonical = ResolveAbsoluteResourcePath(logical_path);
     if (canonical.empty()) {
         return;
     }
     out_resolved_paths->insert(canonical);
-    if (!visited_disk_paths.insert(canonical).second) {
+
+    // Guard symlink and dependency cycles using the active stack of (canonical parent dir,
+    // canonical file) BEFORE recording visited_logical_paths, while deduplicating across sibling
+    // branches by normalized logical path so the same physical file referenced via symlinks in
+    // different directories still resolves relative dependencies in every directory.
+    const std::string active_key = BuildActiveSceneRecursionKey(logical_path, canonical);
+    if (!active_canonical_keys.insert(active_key).second) {
+        return;
+    }
+    ScopedActiveKeyGuard active_guard{&active_canonical_keys, active_key};
+
+    if (!visited_logical_paths.insert(logical_path).second) {
         return;
     }
     std::vector<std::string> disk_deps;
-    if (!TryReadOnDiskSceneDependencies(raw_path, &disk_deps)) {
+    if (!TryReadOnDiskSceneDependencies(logical_path, &disk_deps)) {
         return;
     }
     for (const std::string& dep_path : disk_deps) {
-        CollectOnDiskSceneDependenciesRecursive(dep_path, visited_disk_paths, out_resolved_paths);
+        CollectOnDiskSceneDependenciesRecursive(
+                dep_path, visited_logical_paths, active_canonical_keys, out_resolved_paths);
     }
 }
 
 void CollectReferencedScenePathsFromScene(
         const Ref<PackedScene>& scene,
         std::unordered_set<const PackedScene*>& visited_scenes,
-        std::unordered_set<std::string>& visited_disk_paths,
+        std::unordered_set<std::string>& visited_logical_paths,
         std::unordered_set<std::string>* out_resolved_paths) {
     if (!scene.IsValid() || out_resolved_paths == nullptr ||
         !visited_scenes.insert(scene.Get()).second) {
         return;
     }
+    const std::string raw_scene_path = scene->GetPath();
+    const std::string logical_scene_path =
+            (!raw_scene_path.empty() && raw_scene_path.find("::") == std::string::npos)
+                    ? raw_scene_path
+                    : std::string();
     const std::string& resolved_key = scene->GetResolvedPath();
-    const std::string candidate =
+    const std::string clean_resolved_key =
             (!resolved_key.empty() && resolved_key.find("::") == std::string::npos)
                     ? resolved_key
-                    : scene->GetPath();
-    if (!candidate.empty()) {
-        const std::string canonical = ResolveAbsoluteResourcePath(candidate);
-        if (!canonical.empty()) {
-            out_resolved_paths->insert(canonical);
+                    : std::string();
+
+    const std::string canonical_from_logical =
+            !logical_scene_path.empty()
+                    ? ResolveAbsoluteResourcePath(logical_scene_path)
+                    : std::string();
+    const std::string canonical_from_key =
+            !clean_resolved_key.empty()
+                    ? ResolveAbsoluteResourcePath(clean_resolved_key)
+                    : std::string();
+
+    if (!logical_scene_path.empty()) {
+        if (!canonical_from_logical.empty()) {
+            out_resolved_paths->insert(canonical_from_logical);
         }
-        // Merge recursive on-disk scene dependencies with the in-memory SceneState graph so
-        // externally updated source scenes cannot bypass overwrite protection via stale caches.
-        CollectOnDiskSceneDependenciesRecursive(candidate, visited_disk_paths, out_resolved_paths);
+        // Scan via the logical resource path first so relative __EXT_RESOURCES__ resolve from
+        // the symlink's directory, matching ResourceFormatLoaderSceneInstance.
+        std::unordered_set<std::string> active_canonical_keys;
+        CollectOnDiskSceneDependenciesRecursive(
+                logical_scene_path,
+                visited_logical_paths,
+                active_canonical_keys,
+                out_resolved_paths);
+    }
+    if (!clean_resolved_key.empty()) {
+        if (!canonical_from_key.empty()) {
+            out_resolved_paths->insert(canonical_from_key);
+        }
+        if (logical_scene_path.empty() || canonical_from_key != canonical_from_logical) {
+            std::unordered_set<std::string> active_canonical_keys;
+            CollectOnDiskSceneDependenciesRecursive(
+                    clean_resolved_key,
+                    visited_logical_paths,
+                    active_canonical_keys,
+                    out_resolved_paths);
+        }
     }
     const Ref<SceneState> state = scene->GetState();
     if (!state.IsValid()) {
@@ -3493,7 +3624,7 @@ void CollectReferencedScenePathsFromScene(
         const SceneState::NodeData* node_data = state->GetNodeData(i);
         if (node_data != nullptr && node_data->instance.IsValid()) {
             CollectReferencedScenePathsFromScene(
-                    node_data->instance, visited_scenes, visited_disk_paths, out_resolved_paths);
+                    node_data->instance, visited_scenes, visited_logical_paths, out_resolved_paths);
         }
     }
 }
@@ -3507,8 +3638,9 @@ void PackedScene::CollectReferencedScenePaths(
         return;
     }
     std::unordered_set<const PackedScene*> visited_scenes;
-    std::unordered_set<std::string> visited_disk_paths;
-    CollectReferencedScenePathsFromScene(scene, visited_scenes, visited_disk_paths, out_resolved_paths);
+    std::unordered_set<std::string> visited_logical_paths;
+    CollectReferencedScenePathsFromScene(
+            scene, visited_scenes, visited_logical_paths, out_resolved_paths);
 }
 
 void PackedScene::CollectReferencedScenePaths(
@@ -3517,8 +3649,10 @@ void PackedScene::CollectReferencedScenePaths(
     if (scene_path.empty() || out_resolved_paths == nullptr) {
         return;
     }
-    std::unordered_set<std::string> visited_disk_paths;
-    CollectOnDiskSceneDependenciesRecursive(scene_path, visited_disk_paths, out_resolved_paths);
+    std::unordered_set<std::string> visited_logical_paths;
+    std::unordered_set<std::string> active_canonical_keys;
+    CollectOnDiskSceneDependenciesRecursive(
+            scene_path, visited_logical_paths, active_canonical_keys, out_resolved_paths);
 }
 
 void PackedScene::CollectReferencedScenePaths(
@@ -3528,7 +3662,7 @@ void PackedScene::CollectReferencedScenePaths(
         return;
     }
     std::unordered_set<const PackedScene*> visited_scenes;
-    std::unordered_set<std::string> visited_disk_paths;
+    std::unordered_set<std::string> visited_logical_paths;
 
     auto visit_node = [&](const Node* node, auto&& self_ref) -> void {
         if (node == nullptr) {
@@ -3536,12 +3670,12 @@ void PackedScene::CollectReferencedScenePaths(
         }
         if (const Ref<PackedScene> inst = node->GetSceneInstance(); inst.IsValid()) {
             CollectReferencedScenePathsFromScene(
-                    inst, visited_scenes, visited_disk_paths, out_resolved_paths);
+                    inst, visited_scenes, visited_logical_paths, out_resolved_paths);
         }
         for (const auto& attachment : node->GetUnresolvedInstanceAttachments()) {
             if (attachment.subtree.IsValid()) {
                 CollectReferencedScenePathsFromScene(
-                        attachment.subtree, visited_scenes, visited_disk_paths, out_resolved_paths);
+                        attachment.subtree, visited_scenes, visited_logical_paths, out_resolved_paths);
             }
         }
         for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
@@ -3568,14 +3702,16 @@ bool PackedScene::WouldCreateSceneDependencyCycle(
     }
 
     std::unordered_set<const PackedScene*> visited_scenes;
-    std::unordered_set<std::string> visited_paths;
+    std::unordered_set<std::string> visited_logical_paths;
+    std::unordered_set<std::string> active_canonical_keys;
     std::vector<std::string> chain;
     chain.push_back(FormatSceneDependencyLabel(target_scene_path, canonical_target));
     return SearchSceneDependencyCycle(
             canonical_target,
             candidate_scene,
             visited_scenes,
-            visited_paths,
+            visited_logical_paths,
+            active_canonical_keys,
             chain,
             out_cycle_chain);
 }
@@ -3595,13 +3731,15 @@ bool PackedScene::WouldDependencyPathCreateSceneCycle(
         return false;
     }
 
-    std::unordered_set<std::string> visited_paths;
+    std::unordered_set<std::string> visited_logical_paths;
+    std::unordered_set<std::string> active_canonical_keys;
     std::vector<std::string> chain;
     chain.push_back(FormatSceneDependencyLabel(target_scene_path, canonical_target));
     return SearchSceneDependencyCycleByPath(
             canonical_target,
             dependency_path,
-            visited_paths,
+            visited_logical_paths,
+            active_canonical_keys,
             chain,
             out_cycle_chain);
 }
@@ -3629,13 +3767,15 @@ bool PackedScene::HasSceneDependencyCycleForSaveTarget(
             continue;
         }
         std::unordered_set<const PackedScene*> visited_scenes;
-        std::unordered_set<std::string> visited_paths;
+        std::unordered_set<std::string> visited_logical_paths;
+        std::unordered_set<std::string> active_canonical_keys;
         std::vector<std::string> chain{target_label};
         if (SearchSceneDependencyCycle(
                     canonical_target,
                     dep,
                     visited_scenes,
-                    visited_paths,
+                    visited_logical_paths,
+                    active_canonical_keys,
                     chain,
                     out_cycle_chain)) {
             return true;
