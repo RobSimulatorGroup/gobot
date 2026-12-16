@@ -521,6 +521,83 @@ bool Editor::SaveEditedScene(const std::string& path) const {
     return true;
 }
 
+bool Editor::ExportFlattenedSnapshot(const std::string& path, FlattenedExportReport* out_report) {
+    if (IsScenePlaySessionRunning()) {
+        LOG_WARN("Cannot export flattened snapshot '{}' while Scene Play is active.", path);
+        return false;
+    }
+    if (edited_scene_ == nullptr || edited_scene_->GetRoot() == nullptr) {
+        LOG_ERROR("Cannot export flattened snapshot '{}': edited scene is null.", path);
+        return false;
+    }
+    if (path.empty()) {
+        LOG_ERROR("Cannot export flattened snapshot: target path is empty.");
+        return false;
+    }
+
+    const std::string resolved_target = ResolveAbsoluteResourcePath(path);
+    if (!resolved_target.empty()) {
+        const std::string open_source =
+                (engine_context_ != nullptr && !engine_context_->GetSceneSourcePath().empty())
+                        ? ResolveAbsoluteResourcePath(engine_context_->GetSceneSourcePath())
+                        : (!current_scene_path_.empty() ? ResolveAbsoluteResourcePath(current_scene_path_) : std::string());
+        if (!open_source.empty() && open_source == resolved_target) {
+            const std::string msg = fmt::format(
+                    "Refusing to overwrite the currently open authored scene '{}' with a flattened snapshot. "
+                    "Choose a separate output .jscn file.",
+                    current_scene_path_.empty() ? path : current_scene_path_);
+            LOG_ERROR("{}", msg);
+            RequestExportNotice("Export Flattened Snapshot Blocked", msg);
+            return false;
+        }
+
+        std::unordered_set<std::string> referenced_scene_paths;
+        PackedScene::CollectReferencedScenePaths(edited_scene_->GetRoot(), &referenced_scene_paths);
+        if (referenced_scene_paths.contains(resolved_target)) {
+            const std::string msg = fmt::format(
+                    "Refusing to overwrite referenced source scene asset '{}' with a flattened snapshot. "
+                    "Choose a separate output .jscn file.",
+                    path);
+            LOG_ERROR("{}", msg);
+            RequestExportNotice("Export Flattened Snapshot Blocked", msg);
+            return false;
+        }
+    }
+
+    FlattenedExportReport report;
+    if (!edited_scene_->ExportFlattenedSnapshot(path, &report)) {
+        const std::string msg = fmt::format("Failed to export flattened snapshot to '{}'.", path);
+        LOG_ERROR("{}", msg);
+        RequestExportNotice("Export Flattened Snapshot Failed", msg);
+        return false;
+    }
+
+    if (out_report != nullptr) {
+        *out_report = report;
+    }
+    if (resource_panel_ != nullptr) {
+        resource_panel_->Refresh();
+    }
+
+    if (report.HasWarnings()) {
+        const std::string msg = fmt::format(
+                "Exported flattened snapshot to '{}'.\n\n"
+                "Excluded non-active authoring records:\n"
+                "- Unresolved overrides: {}\n"
+                "- Rejected overrides: {}\n"
+                "- Unresolved local attachments: {}\n\n"
+                "Your current edited scene remains unchanged.",
+                path,
+                report.excluded_unresolved_overrides,
+                report.excluded_rejected_overrides,
+                report.excluded_unresolved_attachments);
+        RequestExportNotice("Export Flattened Snapshot Complete (With Warnings)", msg);
+    }
+
+    LOG_INFO("Exported flattened snapshot: {}", path);
+    return true;
+}
+
 bool Editor::SaveCurrentScene() {
     if (!HasCurrentScenePath()) {
         OpenSceneFileDialog(SceneFileDialogMode::SaveAs);
@@ -1413,6 +1490,7 @@ void Editor::OnImGuiContent() {
     HandleSceneFileDialogSelection();
     DrawUnsavedSceneDialog();
     DrawPlayErrorDialog();
+    DrawExportNoticeDialog();
     DrawProjectLoadDialog();
 }
 
@@ -1429,6 +1507,9 @@ void Editor::DrawMenuBar() {
             }
             if (ImGui::MenuItem("Save Scene As...")) {
                 OpenSceneFileDialog(SceneFileDialogMode::SaveAs);
+            }
+            if (ImGui::MenuItem("Export Flattened Snapshot...", nullptr, false, !play_running)) {
+                OpenSceneFileDialog(SceneFileDialogMode::ExportFlattened);
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Load Scene...")) {
@@ -1722,6 +1803,36 @@ void Editor::DrawPlayErrorDialog() {
     ImGui::EndPopup();
 }
 
+void Editor::RequestExportNotice(std::string title, std::string message) {
+    export_notice_dialog_title_ = title.empty() ? "Export Flattened Snapshot" : std::move(title);
+    export_notice_dialog_message_ = std::move(message);
+    request_export_notice_dialog_ = true;
+}
+
+void Editor::DrawExportNoticeDialog() {
+    if (request_export_notice_dialog_) {
+        ImGui::OpenPopup("Export Flattened Snapshot Notice");
+        request_export_notice_dialog_ = false;
+    }
+
+    if (!ImGui::BeginPopupModal("Export Flattened Snapshot Notice", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        return;
+    }
+
+    if (!export_notice_dialog_title_.empty()) {
+        ImGui::TextUnformatted(export_notice_dialog_title_.c_str());
+        ImGui::Separator();
+    }
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 38.0f);
+    ImGui::TextUnformatted(export_notice_dialog_message_.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::Separator();
+    if (ImGui::Button("Close")) {
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
 void Editor::DrawProjectLoadDialog() {
     if (request_project_load_dialog_) {
         ImGui::OpenPopup("Preparing Project");
@@ -1840,13 +1951,15 @@ void Editor::OpenSceneFileDialog(SceneFileDialogMode mode) {
     if (file_browser_ == nullptr) {
         return;
     }
-    if (mode == SceneFileDialogMode::AddScene && IsScenePlaySessionRunning()) {
-        LOG_WARN("Cannot open Add Scene dialog while Scene Play is active.");
+    if ((mode == SceneFileDialogMode::AddScene || mode == SceneFileDialogMode::ExportFlattened) &&
+        IsScenePlaySessionRunning()) {
+        LOG_WARN("Cannot open {} dialog while Scene Play is active.",
+                 mode == SceneFileDialogMode::ExportFlattened ? "Export Flattened Snapshot" : "Add Scene");
         return;
     }
 
     scene_file_dialog_mode_ = mode;
-    if (mode == SceneFileDialogMode::SaveAs) {
+    if (mode == SceneFileDialogMode::SaveAs || mode == SceneFileDialogMode::ExportFlattened) {
         file_browser_->SetFlags(ImGuiFileBrowserFlags_EnterNewFilename);
     } else {
         file_browser_->SetFlags(0);
@@ -1855,6 +1968,10 @@ void Editor::OpenSceneFileDialog(SceneFileDialogMode mode) {
     if (mode == SceneFileDialogMode::SaveAs) {
         file_browser_->SetTitle("Save Scene");
         file_browser_->SetOkText("Save");
+        file_browser_->SetFileFilters({".jscn"});
+    } else if (mode == SceneFileDialogMode::ExportFlattened) {
+        file_browser_->SetTitle("Export Flattened Snapshot");
+        file_browser_->SetOkText("Export");
         file_browser_->SetFileFilters({".jscn"});
     } else if (mode == SceneFileDialogMode::AddScene) {
         file_browser_->SetTitle("Add Scene");
@@ -1894,7 +2011,9 @@ void Editor::HandleSceneFileDialogSelection() {
     }
 
     std::filesystem::path selected_path = file_browser_->GetSelected();
-    if (scene_file_dialog_mode_ == SceneFileDialogMode::SaveAs && selected_path.extension() != ".jscn") {
+    if ((scene_file_dialog_mode_ == SceneFileDialogMode::SaveAs ||
+         scene_file_dialog_mode_ == SceneFileDialogMode::ExportFlattened) &&
+        selected_path.extension() != ".jscn") {
         selected_path += ".jscn";
     }
 
@@ -1917,6 +2036,8 @@ void Editor::HandleSceneFileDialogSelection() {
         } else {
             LOG_ERROR("Failed to save scene: {}", scene_path);
         }
+    } else if (scene_file_dialog_mode_ == SceneFileDialogMode::ExportFlattened) {
+        ExportFlattenedSnapshot(scene_path);
     } else if (scene_file_dialog_mode_ == SceneFileDialogMode::Load) {
         if (IsNativeScenePath(scene_path)) {
             RequestOpenSceneFromPath(scene_path);

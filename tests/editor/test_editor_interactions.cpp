@@ -2744,3 +2744,345 @@ TEST(TestEditorInteractions, p21b2_inspector_rebind_pruning_unresolved_attachmen
     tree->Finalize();
     Object::Delete(tree);
 }
+
+TEST(TestEditorInteractions, p22_editor_export_flattened_snapshot_overwrite_guard_and_non_destructive) {
+    using namespace gobot;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "gobot_p22_editor_export_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(tmp_dir.string()));
+    RenderServer render_server;
+    SimulationServer simulation;
+    ResourceSaver saver;
+    ResourceLoader loader;
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    ResourceSaver::AddResourceFormatSaver(scene_saver);
+    ResourceLoader::AddResourceFormatLoader(scene_loader);
+    struct SceneFormatCleanup {
+        Ref<ResourceFormatSaverScene> saver;
+        Ref<ResourceFormatLoaderScene> loader;
+        std::filesystem::path dir;
+        ~SceneFormatCleanup() {
+            ResourceSaver::RemoveResourceFormatSaver(saver);
+            ResourceLoader::RemoveResourceFormatLoader(loader);
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{scene_saver, scene_loader, tmp_dir};
+
+    const std::string hand_path = "res://p22_ed_hand.jscn";
+    const std::string robot_path = "res://p22_ed_robot.jscn";
+    const std::string world_path = "res://p22_ed_world.jscn";
+    const std::string snapshot_path = "res://p22_ed_snapshot.jscn";
+
+    {
+        auto* hand = Object::New<Node3D>();
+        hand->SetName("Hand");
+        auto* tip = Object::New<Node3D>();
+        tip->SetName("Tip");
+        hand->AddChild(tip);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(hand));
+        ASSERT_TRUE(ResourceSaver::Save(packed, hand_path));
+        Object::Delete(hand);
+    }
+    {
+        Ref<PackedScene> hand_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(hand_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(hand_asset.IsValid());
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        Node* hand_inst = hand_asset->Instantiate();
+        hand_inst->SetSceneInstance(hand_asset);
+        robot->AddChild(hand_inst);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+    {
+        Ref<PackedScene> robot_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(robot_asset.IsValid());
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+        Node* robot_inst = robot_asset->Instantiate();
+        robot_inst->SetSceneInstance(robot_asset);
+        world->AddChild(robot_inst);
+
+        auto lost_slice = MakeRef<PackedScene>();
+        {
+            auto* lost = Object::New<Node3D>();
+            lost->SetName("LostCam");
+            ASSERT_TRUE(lost_slice->Pack(lost));
+            Object::Delete(lost);
+        }
+        UnresolvedInstanceAttachment att;
+        att.parent_subpath = NodePath("MissingMount");
+        att.node_name = "LostCam";
+        att.node_type = "Node3D";
+        att.reason = UnresolvedAttachmentReason::MissingParent;
+        att.subtree = lost_slice;
+        robot_inst->AddUnresolvedInstanceAttachment(att);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(world, PackedScene::PackMode::Authoring));
+        ASSERT_TRUE(ResourceSaver::Save(packed, world_path));
+        Object::Delete(world);
+    }
+
+    auto read_bytes = [&](const std::string& res_path) -> std::string {
+        std::ifstream in(settings.GlobalizePath(res_path), std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    const std::string world_bytes_before = read_bytes(world_path);
+    const std::string robot_bytes_before = read_bytes(robot_path);
+    const std::string hand_bytes_before = read_bytes(hand_path);
+
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+
+    ASSERT_TRUE(editor->OpenSceneFromPath(world_path));
+    Node* world = editor->GetEditedSceneRoot();
+    ASSERT_NE(world, nullptr);
+    Node* robot = world->GetNodeOrNull(NodePath("Robot"));
+    ASSERT_NE(robot, nullptr);
+
+    // Verify RTTR parameterless EditedScene::pack() remains invocable without explicit PackMode arg.
+    {
+        auto* edited_scene_node = Object::PointerCastTo<EditedScene>(world->GetParent());
+        ASSERT_NE(edited_scene_node, nullptr);
+        const Method pack_method = Type::get<EditedScene>().get_method("pack");
+        ASSERT_TRUE(pack_method.is_valid());
+        const Variant packed_result = pack_method.invoke(edited_scene_node);
+        ASSERT_TRUE(packed_result.is_valid());
+        EXPECT_TRUE(packed_result.convert<Ref<PackedScene>>().IsValid());
+    }
+
+    // Dirty the edited scene via an authored override command.
+    ASSERT_TRUE(editor->GetEngineContext()->ExecuteSceneCommand(
+            std::make_unique<SetNodePropertyCommand>(
+                    robot->GetInstanceId(), "position", Variant(Vector3(3.0, 0.0, 0.0)))));
+    ASSERT_TRUE(editor->IsSceneDirty());
+    const std::size_t cmd_version_before = editor->GetEngineContext()->GetSceneCommandVersion();
+
+    // Overwrite guards must reject overwriting the open authored scene, direct source scene, and nested source scene.
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(world_path));
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(robot_path));
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(hand_path));
+    EXPECT_EQ(read_bytes(world_path), world_bytes_before);
+    EXPECT_EQ(read_bytes(robot_path), robot_bytes_before);
+    EXPECT_EQ(read_bytes(hand_path), hand_bytes_before);
+
+    // Export to an independent snapshot file succeeds and leaves editor state completely untouched.
+    FlattenedExportReport report;
+    ASSERT_TRUE(editor->ExportFlattenedSnapshot(snapshot_path, &report));
+    EXPECT_EQ(report.flattened_instance_count, 2u);
+    EXPECT_EQ(report.excluded_unresolved_attachments, 1u);
+    EXPECT_TRUE(report.HasWarnings());
+
+    EXPECT_EQ(editor->GetCurrentScenePath(), world_path);
+    EXPECT_TRUE(editor->IsSceneDirty());
+    EXPECT_EQ(editor->GetEngineContext()->GetSceneCommandVersion(), cmd_version_before);
+    EXPECT_TRUE(robot->GetSceneInstance().IsValid());
+    EXPECT_EQ(robot->GetUnresolvedInstanceAttachments().size(), 1u);
+
+    // Overwriting an existing independent snapshot file IS allowed.
+    ASSERT_TRUE(editor->ExportFlattenedSnapshot(snapshot_path));
+
+    // Export is blocked while Play Mode is running.
+    Node* edited_parent = world->GetParent();
+    ASSERT_NE(edited_parent, nullptr);
+    editor->RemoveChild(edited_parent);
+    tree->GetRoot()->AddChild(edited_parent);
+    ASSERT_TRUE(editor->StartScenePlaySession());
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot("res://p22_ed_during_play.jscn"));
+    editor->StopScenePlaySession();
+    tree->GetRoot()->RemoveChild(edited_parent);
+    editor->AddChild(edited_parent);
+
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+}
+
+TEST(TestEditorInteractions, p22_flatten_single_and_sibling_instances_protect_cached_and_undo_retained_materials) {
+    using namespace gobot;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "gobot_p22_editor_flatten_sharing_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(tmp_dir.string()));
+    RenderServer render_server;
+    ResourceSaver saver;
+    ResourceLoader loader;
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    ResourceSaver::AddResourceFormatSaver(scene_saver);
+    ResourceLoader::AddResourceFormatLoader(scene_loader);
+    struct SceneFormatCleanup {
+        Ref<ResourceFormatSaverScene> saver;
+        Ref<ResourceFormatLoaderScene> loader;
+        std::filesystem::path dir;
+        ~SceneFormatCleanup() {
+            ResourceSaver::RemoveResourceFormatSaver(saver);
+            ResourceLoader::RemoveResourceFormatLoader(loader);
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{scene_saver, scene_loader, tmp_dir};
+
+    const std::string robot_path = "res://p22_share_robot.jscn";
+    const std::string world_single_path = "res://p22_share_world_single.jscn";
+
+    {
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        auto* body = Object::New<MeshInstance3D>();
+        body->SetName("BodyMesh");
+        body->SetMesh(MakeRef<BoxMesh>());
+        auto mat = MakeRef<PBRMaterial3D>();
+        mat->SetAlbedo(Color(0.2f, 0.3f, 0.4f, 1.0f));
+        body->SetMaterial(mat);
+        robot->AddChild(body);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+    {
+        Ref<PackedScene> robot_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(robot_asset.IsValid());
+        robot_asset->SetPathWithoutCache(robot_path);
+
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+        Node* robot_a = robot_asset->Instantiate();
+        ASSERT_NE(robot_a, nullptr);
+        robot_a->SetName("Robot_A");
+        robot_a->SetSceneInstance(robot_asset);
+        world->AddChild(robot_a);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(world, PackedScene::PackMode::Authoring));
+        ASSERT_TRUE(ResourceSaver::Save(packed, world_single_path));
+        Object::Delete(world);
+    }
+
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+
+    // Part A: Open existing WorldSingle containing ONLY ONE Robot instance via CacheMode::Ignore.
+    ASSERT_TRUE(editor->OpenSceneFromPath(world_single_path));
+    Node* world = editor->GetEditedSceneRoot();
+    Node* robot_a = world->GetNodeOrNull(NodePath("Robot_A"));
+    auto* body_a = Object::PointerCastTo<MeshInstance3D>(world->GetNodeOrNull(NodePath("Robot_A/BodyMesh")));
+    ASSERT_NE(robot_a, nullptr);
+    ASSERT_NE(body_a, nullptr);
+    ASSERT_TRUE(body_a->GetMaterial().IsValid());
+
+    // Confirm CacheMode::Ignore left the source sub-resource uncached in ResourceCache.
+    EXPECT_FALSE(body_a->GetMaterial()->IsCachedInResourceCache());
+
+    // SceneEditorPanel permission checks.
+    EXPECT_TRUE(SceneEditorPanel::CanFlattenSceneInstance(robot_a, world, false));
+    EXPECT_FALSE(SceneEditorPanel::CanFlattenSceneInstance(robot_a, world, true));
+    EXPECT_FALSE(SceneEditorPanel::CanFlattenSceneInstance(body_a, world, false));
+    EXPECT_FALSE(SceneEditorPanel::CanFlattenSceneInstance(world, world, false));
+
+    // Flatten Robot_A in-place via command stack.
+    EngineContext* context = editor->GetEngineContext();
+    ASSERT_NE(context, nullptr);
+    ASSERT_TRUE(context->ExecuteSceneCommand(
+            std::make_unique<FlattenSceneInstanceCommand>(robot_a->GetInstanceId())));
+    ASSERT_FALSE(robot_a->GetSceneInstance().IsValid());
+
+    // Even with NO sibling instance and IsCachedInResourceCache() == false, the undo-stack snapshot
+    // still holds Robot.jscn, so Inspector MUST keep the material locked as [Shared]!
+    const auto after_flatten_sharing = EditorPropertyResource::InspectResourceSharing(
+            body_a->GetMaterial().Get(), body_a, "material", world);
+    EXPECT_TRUE(after_flatten_sharing.is_shared);
+    EXPECT_TRUE(after_flatten_sharing.is_referenced_by_source_scene);
+
+    // Make Unique clones the material, unlocks it, and editing the clone does NOT corrupt the source material.
+    const Material* orig_mat_ptr = body_a->GetMaterial().Get();
+    Variant body_var(body_a);
+    VariantCache body_cache(body_var);
+    PropertyDataModel mat_model(body_cache, body_a->GetType().get_property("material"));
+    ASSERT_TRUE(EditorPropertyResource::MakeUnique(&mat_model));
+    ASSERT_NE(body_a->GetMaterial().Get(), orig_mat_ptr);
+    EXPECT_FALSE(EditorPropertyResource::InspectResourceSharing(
+            body_a->GetMaterial().Get(), body_a, "material", world).is_shared);
+
+    auto cloned_mat = dynamic_pointer_cast<PBRMaterial3D>(body_a->GetMaterial());
+    ASSERT_TRUE(cloned_mat.IsValid());
+    cloned_mat->SetAlbedo(Color(0.95f, 0.05f, 0.05f, 1.0f));
+
+    // Undo Make Unique -> Undo Flatten: original source asset material & inherited property are 100% intact!
+    ASSERT_TRUE(context->UndoSceneCommand()); // undo Make Unique
+    EXPECT_EQ(body_a->GetMaterial().Get(), orig_mat_ptr);
+    ASSERT_TRUE(context->UndoSceneCommand()); // undo Flatten
+    EXPECT_TRUE(robot_a->GetSceneInstance().IsValid());
+    auto restored_mat = dynamic_pointer_cast<PBRMaterial3D>(body_a->GetMaterial());
+    ASSERT_TRUE(restored_mat.IsValid());
+    EXPECT_NEAR(restored_mat->GetAlbedo().red(), 0.2f, 1e-4f);
+    EXPECT_NEAR(restored_mat->GetAlbedo().green(), 0.3f, 1e-4f);
+    EXPECT_NEAR(restored_mat->GetAlbedo().blue(), 0.4f, 1e-4f);
+
+    // Redo Flatten, save flattened world, and reopen via OpenSceneFromPath (CacheMode::Ignore, clean undo stack):
+    // now the local embedded material is truly exclusive and unlocked!
+    ASSERT_TRUE(context->RedoSceneCommand());
+    ASSERT_FALSE(robot_a->GetSceneInstance().IsValid());
+    ASSERT_TRUE(editor->SaveCurrentScene());
+    ASSERT_TRUE(editor->OpenSceneFromPath(world_single_path));
+    auto* reopened_body = Object::PointerCastTo<MeshInstance3D>(
+            editor->GetEditedSceneRoot()->GetNodeOrNull(NodePath("Robot_A/BodyMesh")));
+    ASSERT_NE(reopened_body, nullptr);
+    ASSERT_TRUE(reopened_body->GetMaterial().IsValid());
+    EXPECT_FALSE(EditorPropertyResource::InspectResourceSharing(
+            reopened_body->GetMaterial().Get(), reopened_body, "material", editor->GetEditedSceneRoot()).is_shared);
+
+    // Part B: Add two sibling instances via AddSceneToEditedScene (CacheMode::Reuse).
+    // Flatten Robot_1 -> locked by sibling & cache. Remove Robot_2 and clear undo history -> STILL locked by ResourceCache!
+    ASSERT_TRUE(editor->NewEditedScene());
+    ASSERT_TRUE(editor->AddSceneToEditedScene(robot_path));
+    ASSERT_TRUE(editor->AddSceneToEditedScene(robot_path));
+    Node* new_world = editor->GetEditedSceneRoot();
+    ASSERT_EQ(new_world->GetChildCount(), 2u);
+    Node* r1 = new_world->GetChild(0);
+    Node* r2 = new_world->GetChild(1);
+    auto* r1_body = Object::PointerCastTo<MeshInstance3D>(r1->GetNodeOrNull(NodePath("BodyMesh")));
+    ASSERT_NE(r1_body, nullptr);
+    ASSERT_TRUE(r1_body->GetMaterial().IsValid());
+    EXPECT_TRUE(r1_body->GetMaterial()->IsCachedInResourceCache());
+
+    ASSERT_TRUE(context->ExecuteSceneCommand(
+            std::make_unique<FlattenSceneInstanceCommand>(r1->GetInstanceId())));
+    EXPECT_TRUE(EditorPropertyResource::InspectResourceSharing(
+            r1_body->GetMaterial().Get(), r1_body, "material", new_world).is_shared);
+
+    ASSERT_TRUE(context->ExecuteSceneCommand(
+            std::make_unique<RemoveChildNodeCommand>(new_world->GetInstanceId(), r2->GetInstanceId(), true)));
+    context->MarkSceneDirtyBaseline(); // clears undo stack
+    const auto cache_locked = EditorPropertyResource::InspectResourceSharing(
+            r1_body->GetMaterial().Get(), r1_body, "material", new_world);
+    EXPECT_TRUE(cache_locked.is_shared);
+    EXPECT_TRUE(cache_locked.is_referenced_by_source_scene);
+
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+}

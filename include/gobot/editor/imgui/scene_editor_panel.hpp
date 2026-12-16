@@ -72,6 +72,12 @@ public:
                                 const Node* scene_root,
                                 bool scene_tree_read_only);
 
+    static bool CanFlattenSceneInstance(const Node* node,
+                                        const Node* scene_root,
+                                        bool scene_tree_read_only);
+
+    bool FlattenSceneInstance(Node* node);
+
 private:
     Node* GetAddChildTarget(Node* scene_root) const;
 
@@ -111,6 +117,10 @@ private:
 
     void FlushPendingDropAction();
 
+    void FlushPendingFlattenAction();
+
+    void DrawFlattenConfirmDialog();
+
     struct PendingDropAction {
         enum class Kind {
             None,
@@ -126,6 +136,10 @@ private:
 
     ImGuiTextFilter* filter_{nullptr};
     PendingDropAction pending_drop_action_;
+    ObjectID pending_flatten_node_id_{};
+    ObjectID confirm_flatten_node_id_{};
+    FlattenSceneInstancePreview confirm_flatten_preview_{};
+    bool open_flatten_confirm_dialog_{false};
     ObjectID double_clicked_id_{};
     Node* current_{nullptr};
     ObjectID add_child_parent_id_{};

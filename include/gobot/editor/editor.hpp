@@ -33,6 +33,7 @@ class PlanningSceneBridge;
 class InteractiveIKGhostSession;
 class MotionPlanningSession;
 class Robot3D;
+struct FlattenedExportReport;
 
 class GOBOT_EXPORT Editor : public ImGuiNode {
     GOBCLASS(Editor, Node)
@@ -118,6 +119,8 @@ public:
 
     bool SaveEditedScene(const std::string& path) const;
 
+    bool ExportFlattenedSnapshot(const std::string& path, FlattenedExportReport* out_report = nullptr);
+
     bool SaveCurrentScene();
 
     bool LoadEditedScene(const std::string& path);
@@ -193,6 +196,7 @@ private:
         Import,
         AddScene,
         SaveAs,
+        ExportFlattened,
     };
 
     void DrawMenuBar();
@@ -215,6 +219,8 @@ private:
 
     void DrawPlayErrorDialog();
 
+    void DrawExportNoticeDialog();
+
     void DrawProjectLoadDialog();
 
     bool OpenProjectFromPath(const std::string& path);
@@ -226,6 +232,8 @@ private:
     void UpdateProjectLoadHook();
 
     void RequestPlayError(std::string message);
+
+    void RequestExportNotice(std::string title, std::string message);
 
     void HandleQuitRequest();
 
@@ -283,6 +291,7 @@ private:
     bool redo_shortcut_down_{false};
     bool request_unsaved_scene_dialog_{false};
     bool request_play_error_dialog_{false};
+    bool request_export_notice_dialog_{false};
     bool request_project_load_dialog_{false};
     bool project_load_completion_handled_{false};
     bool project_load_succeeded_{false};
@@ -292,6 +301,8 @@ private:
     bool request_python_panel_focus_{false};
     std::function<void()> pending_scene_switch_action_;
     std::string play_error_dialog_message_;
+    std::string export_notice_dialog_title_;
+    std::string export_notice_dialog_message_;
     std::string active_project_hook_path_;
     std::string active_project_hook_global_path_;
     std::string active_project_hook_python_;

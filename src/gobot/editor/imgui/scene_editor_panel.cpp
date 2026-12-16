@@ -428,6 +428,28 @@ bool SceneEditorPanel::CanReparentNode(const Node* node,
            new_parent->CanEditChildren(node);
 }
 
+bool SceneEditorPanel::CanFlattenSceneInstance(const Node* node,
+                                               const Node* scene_root,
+                                               bool scene_tree_read_only) {
+    return !scene_tree_read_only && Node::CanFlattenSceneInstance(node, scene_root);
+}
+
+bool SceneEditorPanel::FlattenSceneInstance(Node* node) {
+    auto* editor = Editor::GetInstanceOrNull();
+    if (editor == nullptr) {
+        return false;
+    }
+    if (!CanFlattenSceneInstance(node, editor->GetEditedSceneRoot(), editor->IsSceneTreeReadOnly())) {
+        return false;
+    }
+    auto* context = editor->GetEngineContext();
+    if (context == nullptr) {
+        return false;
+    }
+    return context->ExecuteSceneCommand(
+            std::make_unique<FlattenSceneInstanceCommand>(node->GetInstanceId()));
+}
+
 SceneEditorPanel::SceneEditorPanel()
 {
     SetName("SceneTreePanel");
@@ -1529,6 +1551,17 @@ bool SceneEditorPanel::DrawNode(Node* node)
             if (!can_open_scene_instance) {
                 ImGui::EndDisabled();
             }
+            const bool can_flatten_scene_instance =
+                    CanFlattenSceneInstance(node, edited_scene_root, read_only);
+            if (!can_flatten_scene_instance) {
+                ImGui::BeginDisabled();
+            }
+            if (ImGui::MenuItem(ICON_MDI_LINK_OFF " Flatten Scene Instance")) {
+                pending_flatten_node_id_ = node->GetInstanceId();
+            }
+            if (!can_flatten_scene_instance) {
+                ImGui::EndDisabled();
+            }
             if (!can_open_script) {
                 ImGui::BeginDisabled();
             }
@@ -1791,6 +1824,102 @@ void SceneEditorPanel::FlushPendingDropAction() {
     }
 }
 
+void SceneEditorPanel::FlushPendingFlattenAction() {
+    if (pending_flatten_node_id_.IsNull()) {
+        return;
+    }
+
+    const ObjectID target_id = pending_flatten_node_id_;
+    pending_flatten_node_id_ = ObjectID{};
+
+    auto* editor = Editor::GetInstanceOrNull();
+    if (editor == nullptr || editor->IsSceneTreeReadOnly()) {
+        return;
+    }
+
+    Node* edited_root = editor->GetEditedSceneRoot();
+    Node* target = ResolveLiveEditedSceneNode(target_id, edited_root);
+    if (!CanFlattenSceneInstance(target, edited_root, false)) {
+        return;
+    }
+
+    const FlattenSceneInstancePreview preview = Node::InspectFlattenSceneInstance(target);
+    if (!preview.HasDiscardedWarnings()) {
+        FlattenSceneInstance(target);
+        return;
+    }
+
+    confirm_flatten_node_id_ = target->GetInstanceId();
+    confirm_flatten_preview_ = preview;
+    open_flatten_confirm_dialog_ = true;
+}
+
+void SceneEditorPanel::DrawFlattenConfirmDialog() {
+    if (open_flatten_confirm_dialog_) {
+        ImGui::OpenPopup("Flatten Scene Instance");
+        open_flatten_confirm_dialog_ = false;
+    }
+
+    if (!ImGui::BeginPopupModal("Flatten Scene Instance", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        return;
+    }
+
+    auto* editor = Editor::GetInstanceOrNull();
+    Node* edited_root = editor != nullptr ? editor->GetEditedSceneRoot() : nullptr;
+    const bool read_only = editor == nullptr || editor->IsSceneTreeReadOnly();
+    Node* target = ResolveLiveEditedSceneNode(confirm_flatten_node_id_, edited_root);
+    if (!CanFlattenSceneInstance(target, edited_root, read_only)) {
+        confirm_flatten_node_id_ = ObjectID{};
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+
+    const std::string source_path =
+            target->GetSceneInstance().IsValid() ? target->GetSceneInstance()->GetPath() : std::string();
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 36.0f);
+    ImGui::Text("Flatten scene instance '%s'%s?",
+                target->GetName().c_str(),
+                source_path.empty() ? "" : fmt::format(" ({})", source_path).c_str());
+    ImGui::Spacing();
+    ImGui::TextUnformatted("Flattening disconnects this instance from its source asset and will discard:");
+    if (confirm_flatten_preview_.discarded_unresolved_overrides > 0) {
+        ImGui::BulletText("%zu unresolved override(s)", confirm_flatten_preview_.discarded_unresolved_overrides);
+    }
+    if (confirm_flatten_preview_.discarded_rejected_overrides > 0) {
+        ImGui::BulletText("%zu rejected override(s)", confirm_flatten_preview_.discarded_rejected_overrides);
+    }
+    if (confirm_flatten_preview_.discarded_unresolved_attachments > 0) {
+        ImGui::BulletText("%zu unresolved local attachment(s)",
+                          confirm_flatten_preview_.discarded_unresolved_attachments);
+    }
+    if (confirm_flatten_preview_.flattened_nested_instance_count > 0) {
+        ImGui::Spacing();
+        ImGui::TextDisabled("%zu inherited nested instance(s) inside this asset will also be flattened.",
+                            confirm_flatten_preview_.flattened_nested_instance_count);
+    }
+    if (confirm_flatten_preview_.preserved_local_instance_count > 0) {
+        ImGui::TextDisabled("%zu locally mounted nested instance(s) will remain linked.",
+                            confirm_flatten_preview_.preserved_local_instance_count);
+    }
+    ImGui::Spacing();
+    ImGui::TextDisabled("This action can be undone with Ctrl+Z.");
+    ImGui::PopTextWrapPos();
+    ImGui::Separator();
+
+    if (ImGui::Button("Flatten")) {
+        FlattenSceneInstance(target);
+        confirm_flatten_node_id_ = ObjectID{};
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel")) {
+        confirm_flatten_node_id_ = ObjectID{};
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
 void SceneEditorPanel::OnImGuiContent()
 {
     FlushPendingScriptOpen();
@@ -1890,12 +2019,15 @@ void SceneEditorPanel::OnImGuiContent()
 
     FlushPendingDropAction();
 
+    FlushPendingFlattenAction();
+
     AcceptSceneResourceDrop();
 
     ImGui::EndChild();
 
     DrawAddChildDialog();
     DrawAttachScriptDialog();
+    DrawFlattenConfirmDialog();
 
     FlushPendingSceneInstanceOpen();
 }
