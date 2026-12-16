@@ -42,6 +42,7 @@ void RegisterManualNodeBindings(PyNodeClass& node_class, PyNode3DClass& node3d_c
                  py::arg("attachment_id"),
                  py::arg("parent_subpath"),
                  py::arg("name") = "")
+            .def("flatten_scene_instance", &NodeFlattenSceneInstance)
             .def("remove_child", &NodeRemoveChild, py::arg("child"), py::arg("delete") = false)
             .def("remove", [](PyNodeHandle& handle, bool delete_node) -> py::object {
                 Node* node = handle.Resolve();

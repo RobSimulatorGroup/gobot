@@ -20,8 +20,10 @@
 #include "gobot/editor/imgui/type_icons.hpp"
 #include "gobot/editor/property_inspector/editor_inspector.hpp"
 #include "gobot/log.hpp"
+#include "gobot/main/engine_context.hpp"
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/scene_command.hpp"
 #include "gobot/scene/resources/array_mesh.hpp"
 #include "gobot/scene/resources/material.hpp"
 #include "gobot/scene/resources/mesh.hpp"
@@ -1010,7 +1012,8 @@ ResourceSharingInfo EditorPropertyResource::InspectResourceSharing(
         const Resource* resource,
         const Node* owner_node,
         const std::string& owner_property,
-        const Node* scene_root) {
+        const Node* scene_root,
+        const SceneCommandStack* command_stack) {
     ResourceSharingInfo info;
     if (resource == nullptr) {
         return info;
@@ -1074,7 +1077,39 @@ ResourceSharingInfo EditorPropertyResource::InspectResourceSharing(
             info.reason = "Resource is still shared with the source scene asset — click Make Unique before editing sub-properties.";
             return info;
         }
+    }
 
+    if (resource->IsBuiltIn() && resource->IsCachedInResourceCache()) {
+        info.is_shared = true;
+        info.is_referenced_by_source_scene = true;
+        info.reason = "Resource is still shared with a cached source asset — click Make Unique before editing sub-properties.";
+        return info;
+    }
+
+    {
+        std::vector<Ref<PackedScene>> retained_scenes;
+        if (command_stack != nullptr) {
+            command_stack->CollectReferencedPackedScenes(&retained_scenes);
+        } else if (Editor* editor = Editor::GetInstanceOrNull();
+                   editor != nullptr && editor->GetEngineContext() != nullptr) {
+            editor->GetEngineContext()->CollectCommandReferencedPackedScenes(&retained_scenes);
+        }
+        if (!retained_scenes.empty()) {
+            std::unordered_set<const PackedScene*> visited_scenes;
+            std::unordered_set<const Resource*> visited_resources;
+            for (const Ref<PackedScene>& retained_scene : retained_scenes) {
+                if (PackedSceneReferencesResource(
+                            retained_scene, resource, visited_scenes, visited_resources)) {
+                    info.is_shared = true;
+                    info.is_referenced_by_source_scene = true;
+                    info.reason = "Resource is still referenced by a source scene in undo history — click Make Unique before editing sub-properties.";
+                    return info;
+                }
+            }
+        }
+    }
+
+    if (scan_root != nullptr) {
         const bool has_skip_slot = (owner_node != nullptr && !owner_property.empty());
         const LogicalResourceSlot skip_slot = has_skip_slot
                                                       ? LogicalResourceSlot{owner_node, {}, owner_property}

@@ -458,12 +458,12 @@ void RegisterManualModuleFunctions(py::module_& module) {
     }, py::arg("name"), py::arg("size"), py::arg("position") = py::make_tuple(0.0, 0.0, 0.0),
        py::return_value_policy::move);
 
-    module.def("save_scene", [](PyNodeHandle& root, const std::string& path) {
+    module.def("save_scene", [](PyNodeHandle& root, const std::string& path, bool flatten) {
         EnsureRuntimeContext();
-        if (!SaveSceneRoot(root.Resolve(), path)) {
+        if (!SaveSceneRoot(root.Resolve(), path, flatten)) {
             throw std::runtime_error("failed to save Gobot scene to '" + path + "'");
         }
-    }, py::arg("root"), py::arg("path"));
+    }, py::arg("root"), py::arg("path"), py::arg("flatten") = false);
 
     module.def("import_mjcf_scene", [](const std::string& xml_path,
                                        const std::string& scene_path,

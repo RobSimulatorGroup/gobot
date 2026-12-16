@@ -688,6 +688,11 @@ std::string EngineContext::GetRedoSceneCommandName() const {
     return scene_command_stack_.GetRedoName();
 }
 
+void EngineContext::CollectCommandReferencedPackedScenes(
+        std::vector<Ref<PackedScene>>* out_scenes) const {
+    scene_command_stack_.CollectReferencedPackedScenes(out_scenes);
+}
+
 void EngineContext::MarkSceneClean() {
     scene_command_stack_.MarkClean();
     NotifySceneMutated();

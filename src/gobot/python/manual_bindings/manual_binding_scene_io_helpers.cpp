@@ -244,13 +244,20 @@ Node* LoadSceneRoot(const std::string& scene_path) {
     return scene_root;
 }
 
-bool SaveSceneRoot(Node* root, const std::string& path) {
+bool SaveSceneRoot(Node* root, const std::string& path, bool flatten) {
     EngineContext* context = FindAppContextForSceneRoot(root);
     ProjectSettings::Scope project_scope((context == nullptr ? GetActiveAppContext() : *context).GetProjectSettings());
     if (root == nullptr) {
         throw std::invalid_argument("cannot save a null Gobot scene root");
     }
     const std::string global_path = ProjectSettings::GetInstance()->GlobalizePath(path);
+    if (flatten) {
+        // Non-destructive flattened snapshot export: delegate to the shared Scene-layer service
+        // and skip ExternalizeLargeSceneMeshes so live built-in meshes never get path/revision
+        // mutations or unexpected sidecars.
+        return PackedScene::ExportFlattenedSnapshot(root, global_path);
+    }
+
     ScopedExternalMeshPaths scoped_mesh_paths;
     if (!ExternalizeLargeSceneMeshes(root, global_path, &scoped_mesh_paths)) {
         return false;

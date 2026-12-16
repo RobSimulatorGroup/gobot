@@ -2,11 +2,11 @@
 
 #include "gobot/scene/node.hpp"
 #include "gobot/core/io/resource.hpp"
+#include "gobot/scene/resources/packed_scene.hpp"
 
 namespace gobot {
 
 class Node3D;
-class PackedScene;
 
 class GOBOT_EXPORT EditedScene : public Node {
     GOBCLASS(EditedScene, Node)
@@ -19,7 +19,12 @@ public:
 
     Ref<PackedScene> Pack() const;
 
+    Ref<PackedScene> Pack(PackedScene::PackMode mode) const;
+
     bool SaveToPath(const std::string& path) const;
+
+    bool ExportFlattenedSnapshot(const std::string& path,
+                                 FlattenedExportReport* out_report = nullptr) const;
 
     bool LoadFromPath(const std::string& path);
 

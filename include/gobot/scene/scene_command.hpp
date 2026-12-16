@@ -10,11 +10,11 @@
 
 #include "gobot/core/object.hpp"
 #include "gobot/core/math/geometry.hpp"
+#include "gobot/scene/node.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
 
 namespace gobot {
 
-class Node;
 class DetachedNodeOwner;
 struct NodePropertyUndoState;
 
@@ -36,6 +36,8 @@ public:
     virtual bool Rollback() { return Undo(); }
     // True when the most recent failed Do()/Undo()/Rollback() left partial scene changes.
     [[nodiscard]] virtual bool DidLastFailureMutateScene() const { return false; }
+    // Collect PackedScene references retained by this command (for shared-resource protection).
+    virtual void CollectReferencedPackedScenes(std::vector<Ref<PackedScene>>* out_scenes) const;
 };
 
 class GOBOT_EXPORT CompoundSceneCommand : public SceneCommand {
@@ -53,6 +55,7 @@ public:
     [[nodiscard]] bool CanMergeWith(const SceneCommand& next) const override;
     bool MergeWith(const SceneCommand& next) override;
     bool AffectsSceneDirtyState() const override;
+    void CollectReferencedPackedScenes(std::vector<Ref<PackedScene>>* out_scenes) const override;
 
 private:
     friend class SceneCommandStack;
@@ -94,6 +97,7 @@ public:
     [[nodiscard]] std::size_t GetVersion() const;
     [[nodiscard]] std::string GetUndoName() const;
     [[nodiscard]] std::string GetRedoName() const;
+    void CollectReferencedPackedScenes(std::vector<Ref<PackedScene>>* out_scenes) const;
 
 private:
     struct HistoryEntry {
@@ -250,6 +254,7 @@ public:
     bool Do() override;
     bool Undo() override;
     std::string GetName() const override;
+    void CollectReferencedPackedScenes(std::vector<Ref<PackedScene>>* out_scenes) const override;
 
 private:
     ObjectID instance_id_;
@@ -275,6 +280,7 @@ public:
     bool Undo() override;
     std::string GetName() const override;
     [[nodiscard]] ObjectID GetReattachedNodeId() const;
+    void CollectReferencedPackedScenes(std::vector<Ref<PackedScene>>* out_scenes) const override;
 
 private:
     ObjectID instance_id_;
@@ -300,6 +306,7 @@ public:
     bool Undo() override;
     bool Rollback() override;
     std::string GetName() const override;
+    void CollectReferencedPackedScenes(std::vector<Ref<PackedScene>>* out_scenes) const override;
 
 private:
     Node* DetachChild();
@@ -322,6 +329,7 @@ public:
     bool Do() override;
     bool Undo() override;
     std::string GetName() const override;
+    void CollectReferencedPackedScenes(std::vector<Ref<PackedScene>>* out_scenes) const override;
 
 private:
     ObjectID parent_id_;
@@ -346,6 +354,7 @@ public:
     bool Undo() override;
     std::string GetName() const override;
     [[nodiscard]] ObjectID GetChildId() const;
+    void CollectReferencedPackedScenes(std::vector<Ref<PackedScene>>* out_scenes) const override;
 
 private:
     ObjectID parent_id_;
@@ -443,6 +452,21 @@ private:
     std::string new_path_;
     ObjectID scene_root_id_{};
     PathMovedCallback on_path_moved_;
+};
+
+class GOBOT_EXPORT FlattenSceneInstanceCommand : public SceneCommand {
+public:
+    explicit FlattenSceneInstanceCommand(ObjectID instance_id);
+
+    bool Do() override;
+    bool Undo() override;
+    std::string GetName() const override;
+    void CollectReferencedPackedScenes(std::vector<Ref<PackedScene>>* out_scenes) const override;
+
+private:
+    ObjectID instance_id_;
+    bool captured_{false};
+    std::vector<Node::FlattenNodeSnapshot> snapshots_;
 };
 
 } // namespace gobot

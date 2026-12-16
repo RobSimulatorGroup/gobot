@@ -446,6 +446,35 @@ void NodeDeleteUnresolvedAttachment(PyNodeHandle& handle, std::uint64_t attachme
     });
 }
 
+void NodeFlattenSceneInstance(PyNodeHandle& handle) {
+    Node* node = handle.Resolve();
+    EngineContext* owner_context = FindAppContextForSceneRoot(node);
+    const bool play_active =
+            IsSceneScriptRuntimeMutation() ||
+            (owner_context != nullptr && owner_context->IsScenePlayActive()) ||
+            (owner_context == nullptr && GetActiveAppContextOrNull() != nullptr &&
+             GetActiveAppContextOrNull()->IsScenePlayActive());
+    if (play_active) {
+        throw std::runtime_error("cannot flatten scene instances while a scene play session is active");
+    }
+    const Node* scene_root = ResolveOwnershipSceneRoot(handle, node);
+    std::string reason;
+    if (!Node::CanFlattenSceneInstance(node, scene_root, &reason)) {
+        throw std::runtime_error("cannot flatten scene instance '" + node->GetName() + "': " + reason);
+    }
+    if (owner_context != nullptr) {
+        ScopedActiveAppContext scoped_context(owner_context);
+        ExecuteSceneMutation("flatten_scene_instance", [&]() {
+            return std::make_unique<FlattenSceneInstanceCommand>(node->GetInstanceId());
+        });
+        return;
+    }
+    FlattenSceneInstanceCommand command(node->GetInstanceId());
+    if (!command.Do()) {
+        throw std::runtime_error("failed to execute Gobot scene command");
+    }
+}
+
 py::object NodeReattachUnresolvedAttachment(PyNodeHandle& handle,
                                             std::uint64_t attachment_id,
                                             const std::string& parent_subpath,

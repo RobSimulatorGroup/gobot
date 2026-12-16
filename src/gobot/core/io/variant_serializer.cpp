@@ -13,6 +13,7 @@
 #include "gobot/core/object.hpp"
 #include "gobot/log.hpp"
 #include "gobot/core/io/resource_format_scene.hpp"
+#include "gobot/core/io/scene_document_migration.hpp"
 #include "rttr/enumeration.h"
 
 namespace gobot {
@@ -315,8 +316,9 @@ bool VariantSerializer::SaveResource(const Variant& variant,
         }
         if (resource_format_saver->external_resources_.contains(res)) {
             writer = fmt::format("ExtResource({})", resource_format_saver->external_resources_[res]);
-        } else if (resource_format_saver->internal_resources_.contains(res)) {
-            writer = fmt::format("SubResource({})", res->GetUniqueId());
+        } else if (const auto it = resource_format_saver->internal_resources_.find(res);
+                   it != resource_format_saver->internal_resources_.end()) {
+            writer = fmt::format("SubResource({})", it->second);
         } else if (!res.IsValid()) {
             writer = nullptr;
         } else {
@@ -609,26 +611,16 @@ bool VariantSerializer::LoadResource(Variant& variant,
                                      const Json& json,
                                      ResourceFormatLoaderSceneInstance* resource_format_loader) {
     if (json.is_string()) {
-        auto str = json.get<std::string>();
-        auto left_bracket = str.find('(');
-        auto right_bracket = str.rfind(')');
-        if (str.empty() || left_bracket == std::string::npos || right_bracket == std::string::npos ||
-            right_bracket <= left_bracket + 1) {
+        bool is_external = false;
+        std::string id;
+        if (!ParseSceneDocumentResourceReference(json, &is_external, &id)) {
             LOG_ERROR("Cannot load Resource of type: {}, malformed resource reference: {}",
                       variant.get_type().get_name().data(), json.dump(4));
             return false;
         }
-
-        auto key_word = str.substr(0, left_bracket);
-        auto id = str.substr(left_bracket + 1, right_bracket - left_bracket - 1);
-        if (key_word == "SubResource") {
-            return LoadSubResource(variant, id, resource_format_loader);
-        } else if (key_word == "ExtResource") {
-            return LoadExtResource(variant, id, resource_format_loader);
-        } else {
-            LOG_ERROR("Cannot load Resource of type: {}, from json: {}", variant.get_type().get_name().data(), json.dump(4));
-            return false;
-        }
+        return is_external
+                ? LoadExtResource(variant, id, resource_format_loader)
+                : LoadSubResource(variant, id, resource_format_loader);
     }
 
     return false;

@@ -283,6 +283,23 @@ void RestoreNode3DLocalTransform(
     }
 }
 
+void CollectPackedScenesInNodeTree(const Node* node, std::vector<Ref<PackedScene>>* out_scenes) {
+    if (node == nullptr || out_scenes == nullptr) {
+        return;
+    }
+    if (const Ref<PackedScene> inst = node->GetSceneInstance(); inst.IsValid()) {
+        out_scenes->push_back(inst);
+    }
+    for (const auto& att : node->GetUnresolvedInstanceAttachments()) {
+        if (att.subtree.IsValid()) {
+            out_scenes->push_back(att.subtree);
+        }
+    }
+    for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+        CollectPackedScenesInNodeTree(node->GetChild(static_cast<int>(i)), out_scenes);
+    }
+}
+
 } // namespace
 
 CompoundSceneCommand::CompoundSceneCommand(std::string name,
@@ -451,6 +468,20 @@ bool CompoundSceneCommand::AffectsSceneDirtyState() const {
         }
     }
     return false;
+}
+
+void CompoundSceneCommand::CollectReferencedPackedScenes(std::vector<Ref<PackedScene>>* out_scenes) const {
+    if (out_scenes == nullptr) {
+        return;
+    }
+    for (const auto& command : commands_) {
+        if (command != nullptr) {
+            command->CollectReferencedPackedScenes(out_scenes);
+        }
+    }
+}
+
+void SceneCommand::CollectReferencedPackedScenes(std::vector<Ref<PackedScene>>*) const {
 }
 
 bool SceneCommand::CanMergeWith(const SceneCommand&) const {
@@ -825,6 +856,22 @@ std::string SceneCommandStack::GetUndoName() const {
 
 std::string SceneCommandStack::GetRedoName() const {
     return CanRedo() ? commands_[index_].command->GetName() : std::string();
+}
+
+void SceneCommandStack::CollectReferencedPackedScenes(std::vector<Ref<PackedScene>>* out_scenes) const {
+    if (out_scenes == nullptr) {
+        return;
+    }
+    for (const auto& entry : commands_) {
+        if (entry.command != nullptr) {
+            entry.command->CollectReferencedPackedScenes(out_scenes);
+        }
+    }
+    for (const auto& entry : transaction_commands_) {
+        if (entry.command != nullptr) {
+            entry.command->CollectReferencedPackedScenes(out_scenes);
+        }
+    }
 }
 
 RenameNodeCommand::RenameNodeCommand(ObjectID node_id, std::string new_name)
@@ -1691,6 +1738,15 @@ std::string DeleteUnresolvedAttachmentCommand::GetName() const {
     return "Delete Unresolved Attachment";
 }
 
+void DeleteUnresolvedAttachmentCommand::CollectReferencedPackedScenes(
+        std::vector<Ref<PackedScene>>* out_scenes) const {
+    if (out_scenes != nullptr &&
+        removed_attachment_.has_value() &&
+        removed_attachment_->subtree.IsValid()) {
+        out_scenes->push_back(removed_attachment_->subtree);
+    }
+}
+
 ReattachUnresolvedAttachmentCommand::ReattachUnresolvedAttachmentCommand(
         ObjectID instance_id,
         std::uint64_t attachment_id,
@@ -1986,6 +2042,21 @@ ObjectID ReattachUnresolvedAttachmentCommand::GetReattachedNodeId() const {
     return reattached_node_id_;
 }
 
+void ReattachUnresolvedAttachmentCommand::CollectReferencedPackedScenes(
+        std::vector<Ref<PackedScene>>* out_scenes) const {
+    if (out_scenes == nullptr) {
+        return;
+    }
+    if (removed_attachment_.has_value() && removed_attachment_->subtree.IsValid()) {
+        out_scenes->push_back(removed_attachment_->subtree);
+    }
+    if (detached_owner_ != nullptr) {
+        if (auto* detached = Object::PointerCastTo<Node>(ObjectDB::GetInstance(reattached_node_id_))) {
+            CollectPackedScenesInNodeTree(detached, out_scenes);
+        }
+    }
+}
+
 AddChildNodeCommand::AddChildNodeCommand(ObjectID parent_id, ObjectID child_id, bool force_readable_name)
     : parent_id_(parent_id),
       child_id_(child_id),
@@ -2111,6 +2182,16 @@ std::string AddChildNodeCommand::GetName() const {
     return "Add Child Node";
 }
 
+void AddChildNodeCommand::CollectReferencedPackedScenes(
+        std::vector<Ref<PackedScene>>* out_scenes) const {
+    if (out_scenes == nullptr || detached_owner_ == nullptr) {
+        return;
+    }
+    if (auto* detached = Object::PointerCastTo<Node>(ObjectDB::GetInstance(child_id_))) {
+        CollectPackedScenesInNodeTree(detached, out_scenes);
+    }
+}
+
 RemoveChildNodeCommand::RemoveChildNodeCommand(ObjectID parent_id, ObjectID child_id, bool delete_child)
     : parent_id_(parent_id),
       child_id_(child_id),
@@ -2227,6 +2308,16 @@ bool RemoveChildNodeCommand::Undo() {
 
 std::string RemoveChildNodeCommand::GetName() const {
     return delete_child_ ? "Delete Child Node" : "Detach Child Node";
+}
+
+void RemoveChildNodeCommand::CollectReferencedPackedScenes(
+        std::vector<Ref<PackedScene>>* out_scenes) const {
+    if (out_scenes == nullptr || detached_owner_ == nullptr) {
+        return;
+    }
+    if (auto* detached = Object::PointerCastTo<Node>(ObjectDB::GetInstance(detached_child_id_))) {
+        CollectPackedScenesInNodeTree(detached, out_scenes);
+    }
 }
 
 AddPackedSceneChildCommand::AddPackedSceneChildCommand(ObjectID parent_id,
@@ -2347,6 +2438,21 @@ std::string AddPackedSceneChildCommand::GetName() const {
 
 ObjectID AddPackedSceneChildCommand::GetChildId() const {
     return child_id_;
+}
+
+void AddPackedSceneChildCommand::CollectReferencedPackedScenes(
+        std::vector<Ref<PackedScene>>* out_scenes) const {
+    if (out_scenes == nullptr) {
+        return;
+    }
+    if (packed_scene_.IsValid()) {
+        out_scenes->push_back(packed_scene_);
+    }
+    if (detached_owner_ != nullptr) {
+        if (auto* detached = Object::PointerCastTo<Node>(ObjectDB::GetInstance(child_id_))) {
+            CollectPackedScenesInNodeTree(detached, out_scenes);
+        }
+    }
 }
 
 ReparentNodeCommand::ReparentNodeCommand(ObjectID node_id, ObjectID new_parent_id)
@@ -3172,6 +3278,184 @@ void RenameResourceFileCommand::UpdateProjectSceneFileReferences(const std::stri
                  scene_local_path,
                  from_path,
                  to_path);
+    }
+}
+
+FlattenSceneInstanceCommand::FlattenSceneInstanceCommand(ObjectID instance_id)
+    : instance_id_(instance_id) {
+}
+
+bool FlattenSceneInstanceCommand::Do() {
+    Node* root = ResolveNode(instance_id_, GetName(), "scene instance");
+    if (root == nullptr) {
+        return false;
+    }
+
+    std::string reason;
+    if (!Node::CanFlattenSceneInstance(root, nullptr, &reason)) {
+        LOG_ERROR("{} failed on '{}': {}", GetName(), root->GetName(), reason);
+        return false;
+    }
+
+    std::vector<Node::FlattenNodeSnapshot> current_snapshots;
+    if (!root->CaptureFlattenSnapshots(&current_snapshots)) {
+        LOG_ERROR("{} failed: unable to capture flatten snapshot for '{}'.",
+                  GetName(),
+                  root->GetName());
+        return false;
+    }
+
+    if (captured_) {
+        if (current_snapshots.size() != snapshots_.size()) {
+            LOG_ERROR("{} redo failed: owned inherited subtree size changed for '{}'.",
+                      GetName(),
+                      root->GetName());
+            return false;
+        }
+        for (std::size_t i = 0; i < snapshots_.size(); ++i) {
+            const auto& expected = snapshots_[i];
+            const auto& actual = current_snapshots[i];
+            const bool identity_ok =
+                    actual.node_id == expected.node_id &&
+                    actual.inherited_instance_depth == expected.inherited_instance_depth &&
+                    actual.scene_instance.Get() == expected.scene_instance.Get();
+            const bool topology_ok =
+                    (i == 0) ||
+                    (actual.parent_id == expected.parent_id && actual.node_name == expected.node_name);
+            if (!identity_ok || !topology_ok) {
+                LOG_ERROR("{} redo failed: owned inherited subtree topology or instance binding diverged for '{}'.",
+                          GetName(),
+                          root->GetName());
+                return false;
+            }
+        }
+    }
+
+    std::vector<Node*> resolved_nodes;
+    resolved_nodes.reserve(current_snapshots.size());
+    for (const auto& snap : current_snapshots) {
+        Node* node = ResolveNode(snap.node_id, GetName(), "flattened node");
+        if (node == nullptr) {
+            return false;
+        }
+        resolved_nodes.push_back(node);
+    }
+
+    for (Node* node : resolved_nodes) {
+        node->ClearSceneInstanceForFlatten();
+    }
+
+    snapshots_ = std::move(current_snapshots);
+    captured_ = true;
+    return true;
+}
+
+bool FlattenSceneInstanceCommand::Undo() {
+    if (!captured_ || snapshots_.empty()) {
+        return false;
+    }
+
+    Node* root = ResolveNode(instance_id_, GetName(), "scene instance");
+    if (root == nullptr) {
+        return false;
+    }
+    if (root->GetInstanceId() != snapshots_[0].node_id) {
+        LOG_ERROR("{} undo failed: root node identity mismatch.", GetName());
+        return false;
+    }
+    if (root->IsInheritedFromSceneInstance() || root->GetSceneInstance().IsValid()) {
+        LOG_ERROR("{} undo failed: target '{}' is already bound to a scene instance or inherited.",
+                  GetName(),
+                  root->GetName());
+        return false;
+    }
+
+    std::vector<Node*> resolved_nodes;
+    resolved_nodes.reserve(snapshots_.size());
+    resolved_nodes.push_back(root);
+
+    std::unordered_map<ObjectID, std::size_t> last_sibling_index_by_parent;
+    for (std::size_t i = 1; i < snapshots_.size(); ++i) {
+        const auto& snap = snapshots_[i];
+        Node* node = ResolveNode(snap.node_id, GetName(), "restored inherited node");
+        if (node == nullptr) {
+            return false;
+        }
+        if (!root->IsAncestorOf(node)) {
+            LOG_ERROR("{} undo failed: node '{}' is no longer inside '{}'.",
+                      GetName(),
+                      node->GetName(),
+                      root->GetName());
+            return false;
+        }
+        Node* parent = node->GetParent();
+        if (parent == nullptr || parent->GetInstanceId() != snap.parent_id) {
+            LOG_ERROR("{} undo failed: node '{}' parent topology changed.",
+                      GetName(),
+                      node->GetName());
+            return false;
+        }
+        if (node->GetName() != snap.node_name) {
+            LOG_ERROR("{} undo failed: node '{}' was renamed (expected '{}').",
+                      GetName(),
+                      node->GetName(),
+                      snap.node_name);
+            return false;
+        }
+        if (node->IsInheritedFromSceneInstance() || node->GetSceneInstance().IsValid()) {
+            LOG_ERROR("{} undo failed: node '{}' already has scene instance ownership.",
+                      GetName(),
+                      node->GetName());
+            return false;
+        }
+        const int child_index = node->GetIndex();
+        if (child_index < 0) {
+            LOG_ERROR("{} undo failed: node '{}' has invalid child index.",
+                      GetName(),
+                      node->GetName());
+            return false;
+        }
+        const auto sibling_idx = static_cast<std::size_t>(child_index);
+        if (const auto it = last_sibling_index_by_parent.find(snap.parent_id);
+            it != last_sibling_index_by_parent.end()) {
+            if (sibling_idx <= it->second) {
+                LOG_ERROR("{} undo failed: sibling order changed for '{}' under parent '{}'.",
+                          GetName(),
+                          node->GetName(),
+                          parent->GetName());
+                return false;
+            }
+            it->second = sibling_idx;
+        } else {
+            last_sibling_index_by_parent.emplace(snap.parent_id, sibling_idx);
+        }
+        resolved_nodes.push_back(node);
+    }
+
+    for (std::size_t i = 0; i < snapshots_.size(); ++i) {
+        resolved_nodes[i]->RestoreFlattenNodeSnapshot(snapshots_[i]);
+    }
+    return true;
+}
+
+std::string FlattenSceneInstanceCommand::GetName() const {
+    return "Flatten Scene Instance";
+}
+
+void FlattenSceneInstanceCommand::CollectReferencedPackedScenes(
+        std::vector<Ref<PackedScene>>* out_scenes) const {
+    if (out_scenes == nullptr) {
+        return;
+    }
+    for (const auto& snap : snapshots_) {
+        if (snap.scene_instance.IsValid()) {
+            out_scenes->push_back(snap.scene_instance);
+        }
+        for (const auto& att : snap.unresolved_attachments) {
+            if (att.subtree.IsValid()) {
+                out_scenes->push_back(att.subtree);
+            }
+        }
     }
 }
 

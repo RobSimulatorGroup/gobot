@@ -42,6 +42,19 @@ enum class UnresolvedAttachmentReason {
     NameConflict
 };
 
+struct FlattenedExportReport {
+    std::size_t flattened_instance_count = 0;
+    std::size_t excluded_unresolved_overrides = 0;
+    std::size_t excluded_rejected_overrides = 0;
+    std::size_t excluded_unresolved_attachments = 0;
+
+    [[nodiscard]] bool HasWarnings() const {
+        return excluded_unresolved_overrides > 0 ||
+               excluded_rejected_overrides > 0 ||
+               excluded_unresolved_attachments > 0;
+    }
+};
+
 struct UnresolvedInstanceAttachment {
     std::uint64_t id = 0;
     NodePath parent_subpath;
@@ -107,6 +120,23 @@ public:
 
     bool Pack(Node* root, PackMode mode = PackMode::Authoring);
 
+    static FlattenedExportReport CollectFlattenedExportReport(const Node* root);
+    static bool ExportFlattenedSnapshot(Node* root,
+                                        const std::string& path,
+                                        FlattenedExportReport* out_report = nullptr);
+    static bool CollectReferencedScenePaths(
+            const Node* root,
+            std::unordered_set<std::string>* out_resolved_paths,
+            std::string* out_error = nullptr);
+    static bool CollectReferencedScenePaths(
+            const Ref<PackedScene>& scene,
+            std::unordered_set<std::string>* out_resolved_paths,
+            std::string* out_error = nullptr);
+    static bool CollectReferencedScenePaths(
+            const std::string& scene_path,
+            std::unordered_set<std::string>* out_resolved_paths,
+            std::string* out_error = nullptr);
+
     Node* Instantiate() const;
     Node* InstantiateDeferred(std::vector<Node*>* out_pending_instantiated) const;
     static void DispatchSceneInstantiated(const std::vector<Node*>& pending_nodes);
@@ -119,12 +149,18 @@ public:
     static bool WouldDependencyPathCreateSceneCycle(
             const std::string& target_scene_path,
             const std::string& dependency_path,
-            std::string* out_cycle_chain = nullptr);
+            std::string* out_cycle_chain = nullptr,
+            bool require_exists = true);
 
     static bool HasSceneDependencyCycleForSaveTarget(
             const std::string& target_scene_path,
             const Ref<PackedScene>& packed_scene,
             std::string* out_cycle_chain = nullptr);
+
+    static bool ValidateSerializedDocumentForSave(
+            const std::string& target_scene_path,
+            const Json& document,
+            std::string* out_error = nullptr);
 
     static bool NormalizeOverrideTarget(const NodePath& target, NodePath* out_normalized);
 

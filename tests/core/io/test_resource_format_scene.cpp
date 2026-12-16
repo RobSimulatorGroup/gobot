@@ -16,6 +16,7 @@
 #include <gobot/core/io/variant_serializer.hpp>
 #include <gobot/core/io/python_script.hpp>
 #include <gobot/core/config/project_setting.hpp>
+#include <gobot/core/string_utils.hpp>
 #include <gobot/scene/camera_3d.hpp>
 #include <gobot/scene/collision_shape_3d.hpp>
 #include <gobot/scene/deformable_body_3d.hpp>
@@ -6697,4 +6698,2438 @@ TEST_F(TestResourceFormatScene, p21b5_cycle_guard_handles_backslash_external_ref
             ResourceLoader::Load(scene_b_sub, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
     ASSERT_TRUE(loaded_b_sub.IsValid());
     EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle(scene_a, loaded_b_sub, &cycle_chain));
+}
+
+TEST_F(TestResourceFormatScene, p22_export_flattened_snapshot_is_self_contained_and_non_destructive) {
+    using namespace gobot;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "gobot_p22_flattened_snapshot_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    struct TempDirCleanup {
+        std::filesystem::path dir;
+        ~TempDirCleanup() {
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{tmp_dir};
+
+    ASSERT_TRUE(project_settings.SetProjectPath(tmp_dir.string()));
+
+    const std::string hand_path = "res://p22_hand.jscn";
+    const std::string robot_path = "res://p22_robot.jscn";
+    const std::string gripper_path = "res://p22_gripper.jscn";
+    const std::string lost_scene_path = "res://p22_lost_sensor.jscn";
+    const std::string world_path = "res://p22_world.jscn";
+    const std::string snapshot_path = "res://p22_snapshot.jscn";
+
+    // 1. Author Hand asset with a built-in PBRMaterial3D.
+    {
+        auto* hand = Object::New<Node3D>();
+        hand->SetName("Hand");
+        auto* finger = Object::New<MeshInstance3D>();
+        finger->SetName("Finger");
+        auto box = MakeRef<BoxMesh>();
+        auto mat = MakeRef<PBRMaterial3D>();
+        mat->SetAlbedo(Color(0.2f, 0.4f, 0.6f, 1.0f));
+        finger->SetMesh(box);
+        finger->SetMaterial(mat);
+        hand->AddChild(finger);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(hand));
+        ASSERT_TRUE(ResourceSaver::Save(packed, hand_path));
+        Object::Delete(hand);
+    }
+
+    // 2. Author Robot asset (Motion mode Robot3D + nested Hand instance + built-in material).
+    {
+        Ref<PackedScene> hand_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(hand_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(hand_asset.IsValid());
+
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("G1");
+        robot->SetMode(RobotMode::Assembly);
+
+        auto* base = Object::New<Link3D>();
+        base->SetName("Base");
+        auto* body_mesh = Object::New<MeshInstance3D>();
+        body_mesh->SetName("BodyMesh");
+        body_mesh->SetMesh(MakeRef<BoxMesh>());
+        auto body_mat = MakeRef<PBRMaterial3D>();
+        body_mat->SetAlbedo(Color(0.15f, 0.25f, 0.35f, 1.0f));
+        body_mesh->SetMaterial(body_mat);
+        base->AddChild(body_mesh);
+
+        auto* knee = Object::New<Joint3D>();
+        knee->SetName("Knee");
+        knee->SetJointType(JointType::Revolute);
+        knee->SetAxis(Vector3(0.0, 0.0, 1.0));
+        knee->SetLowerLimit(static_cast<RealType>(-1.5));
+        knee->SetUpperLimit(static_cast<RealType>(1.5));
+        knee->SetDriveStiffness(static_cast<RealType>(100.0));
+        knee->SetParentLink("Base");
+        knee->SetChildLink("Wrist");
+
+        auto* wrist = Object::New<Link3D>();
+        wrist->SetName("Wrist");
+        wrist->SetPosition(Vector3(0.5, 0.0, 0.0));
+
+        Node* hand_inst = hand_asset->Instantiate();
+        ASSERT_NE(hand_inst, nullptr);
+        hand_inst->SetSceneInstance(hand_asset);
+        wrist->AddChild(hand_inst);
+
+        auto* old_mount = Object::New<Node3D>();
+        old_mount->SetName("OldMount");
+        wrist->AddChild(old_mount);
+
+        knee->AddChild(wrist);
+        base->AddChild(knee);
+        robot->AddChild(base);
+
+        robot->SetMode(RobotMode::Motion);
+        knee->SetJointPosition(static_cast<RealType>(0.45));
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+
+    // 3. Author Gripper asset (mounted locally onto Robot/Base/Knee/Wrist) and LostSensor asset.
+    {
+        auto* gripper = Object::New<Node3D>();
+        gripper->SetName("Gripper");
+        auto* jaw = Object::New<Camera3D>();
+        jaw->SetName("JawCam");
+        jaw->SetFovy(static_cast<RealType>(50.0));
+        gripper->AddChild(jaw);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(gripper));
+        ASSERT_TRUE(ResourceSaver::Save(packed, gripper_path));
+        Object::Delete(gripper);
+    }
+    {
+        auto* lost = Object::New<Node3D>();
+        lost->SetName("LostSensor");
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(lost));
+        ASSERT_TRUE(ResourceSaver::Save(packed, lost_scene_path));
+        Object::Delete(lost);
+    }
+
+    // 4. Author World with Robot instance + override + local Camera + local Gripper instance +
+    //    local node under OldMount (which we'll later delete in source to create an Unresolved attachment).
+    {
+        Ref<PackedScene> robot_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        Ref<PackedScene> gripper_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(gripper_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        Ref<PackedScene> lost_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(lost_scene_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(robot_asset.IsValid() && gripper_asset.IsValid() && lost_asset.IsValid());
+
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+
+        Node* robot_inst = robot_asset->Instantiate();
+        ASSERT_NE(robot_inst, nullptr);
+        robot_inst->SetName("Robot_A");
+        robot_inst->SetSceneInstance(robot_asset);
+        world->AddChild(robot_inst);
+
+        ASSERT_TRUE(robot_inst->SetPropertyOverride(
+                NodePath("Base/Knee"), "drive_stiffness", Variant(static_cast<RealType>(80.0))));
+        ASSERT_TRUE(robot_inst->SetPropertyOverride(
+                NodePath("Base/Knee/Wrist/OldMount"), "position", Variant(Vector3(1.0, 2.0, 3.0))));
+
+        Node* wrist = robot_inst->GetNodeOrNull(NodePath("Base/Knee/Wrist"));
+        Node* old_mount = robot_inst->GetNodeOrNull(NodePath("Base/Knee/Wrist/OldMount"));
+        ASSERT_NE(wrist, nullptr);
+        ASSERT_NE(old_mount, nullptr);
+
+        auto* rgb = Object::New<Camera3D>();
+        rgb->SetName("RGBCam");
+        rgb->SetFovy(static_cast<RealType>(64.0));
+        wrist->AddChild(rgb);
+
+        Node* gripper_inst = gripper_asset->Instantiate();
+        ASSERT_NE(gripper_inst, nullptr);
+        gripper_inst->SetSceneInstance(gripper_asset);
+        wrist->AddChild(gripper_inst);
+        ASSERT_TRUE(gripper_inst->SetPropertyOverride(
+                NodePath("JawCam"), "fov_y", Variant(static_cast<RealType>(72.0))));
+
+        Node* lost_inst = lost_asset->Instantiate();
+        ASSERT_NE(lost_inst, nullptr);
+        lost_inst->SetSceneInstance(lost_asset);
+        old_mount->AddChild(lost_inst);
+
+        auto packed_world = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_world->Pack(world, PackedScene::PackMode::Authoring));
+        ASSERT_TRUE(ResourceSaver::Save(packed_world, world_path));
+        Object::Delete(world);
+    }
+
+    // 5. Remove OldMount from Robot source so World reload produces 1 unresolved override + 1 unresolved attachment.
+    {
+        Ref<PackedScene> hand_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(hand_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(hand_asset.IsValid());
+
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("G1");
+        robot->SetMode(RobotMode::Assembly);
+
+        auto* base = Object::New<Link3D>();
+        base->SetName("Base");
+        auto* body_mesh = Object::New<MeshInstance3D>();
+        body_mesh->SetName("BodyMesh");
+        body_mesh->SetMesh(MakeRef<BoxMesh>());
+        auto body_mat = MakeRef<PBRMaterial3D>();
+        body_mat->SetAlbedo(Color(0.15f, 0.25f, 0.35f, 1.0f));
+        body_mesh->SetMaterial(body_mat);
+        base->AddChild(body_mesh);
+
+        auto* knee = Object::New<Joint3D>();
+        knee->SetName("Knee");
+        knee->SetJointType(JointType::Revolute);
+        knee->SetAxis(Vector3(0.0, 0.0, 1.0));
+        knee->SetLowerLimit(static_cast<RealType>(-1.5));
+        knee->SetUpperLimit(static_cast<RealType>(1.5));
+        knee->SetDriveStiffness(static_cast<RealType>(100.0));
+        knee->SetParentLink("Base");
+        knee->SetChildLink("Wrist");
+
+        auto* wrist = Object::New<Link3D>();
+        wrist->SetName("Wrist");
+        wrist->SetPosition(Vector3(0.5, 0.0, 0.0));
+
+        Node* hand_inst = hand_asset->Instantiate();
+        ASSERT_NE(hand_inst, nullptr);
+        hand_inst->SetSceneInstance(hand_asset);
+        wrist->AddChild(hand_inst);
+
+        knee->AddChild(wrist);
+        base->AddChild(knee);
+        robot->AddChild(base);
+        robot->SetMode(RobotMode::Motion);
+        knee->SetJointPosition(static_cast<RealType>(0.45));
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+
+    // 6. Reload World via CacheMode::Reuse and inject a Rejected override via world JSON (or verify both Unresolved + Rejected).
+    {
+        const std::string world_disk = project_settings.GlobalizePath(world_path);
+        std::ifstream in(world_disk);
+        ASSERT_TRUE(in.is_open());
+        Json doc = Json::parse(in);
+        for (auto& node_json : doc["__NODES__"]) {
+            if (node_json["name"] == "Robot_A") {
+                node_json["overrides"]["Base/Knee"]["drive_stiffness_invalid_rejected"] = "bad";
+                node_json["overrides"]["Base/Knee"]["joint_type"] = "not_a_valid_joint_type";
+            }
+        }
+        std::ofstream out(world_disk, std::ios::trunc);
+        out << doc.dump(4);
+    }
+
+    Ref<PackedScene> reloaded_world_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(reloaded_world_scene.IsValid());
+    Node* world = reloaded_world_scene->Instantiate();
+    ASSERT_NE(world, nullptr);
+
+    Node* robot_a = world->GetNodeOrNull(NodePath("Robot_A"));
+    auto* body_mesh = Object::PointerCastTo<MeshInstance3D>(world->GetNodeOrNull(NodePath("Robot_A/Base/BodyMesh")));
+    auto* knee_before = Object::PointerCastTo<Joint3D>(world->GetNodeOrNull(NodePath("Robot_A/Base/Knee")));
+    auto* wrist_before = Object::PointerCastTo<Link3D>(world->GetNodeOrNull(NodePath("Robot_A/Base/Knee/Wrist")));
+    ASSERT_NE(robot_a, nullptr);
+    ASSERT_NE(body_mesh, nullptr);
+    ASSERT_NE(knee_before, nullptr);
+    ASSERT_NE(wrist_before, nullptr);
+    ASSERT_TRUE(body_mesh->GetMaterial().IsValid());
+
+    const std::string mat_uid_before = body_mesh->GetMaterial()->GetUniqueId();
+    const std::uint64_t mat_rev_before = body_mesh->GetMaterial()->GetRevision();
+    const std::string mat_path_before = body_mesh->GetMaterial()->GetPath();
+    const Vector3 wrist_motion_pos_before = wrist_before->GetPosition();
+
+    // CollectReferencedScenePaths must discover G1, Hand (nested), Gripper (local nested), and LostSensor (unresolved attachment).
+    std::unordered_set<std::string> referenced_paths;
+    PackedScene::CollectReferencedScenePaths(world, &referenced_paths);
+    EXPECT_TRUE(referenced_paths.contains(ResolveAbsoluteResourcePath(robot_path)));
+    EXPECT_TRUE(referenced_paths.contains(ResolveAbsoluteResourcePath(hand_path)));
+    EXPECT_TRUE(referenced_paths.contains(ResolveAbsoluteResourcePath(gripper_path)));
+    EXPECT_TRUE(referenced_paths.contains(ResolveAbsoluteResourcePath(lost_scene_path)));
+
+    // 7. Export Flattened Snapshot.
+    FlattenedExportReport report;
+    ASSERT_TRUE(PackedScene::ExportFlattenedSnapshot(world, snapshot_path, &report));
+    EXPECT_EQ(report.flattened_instance_count, 3u); // Robot_A + inherited Hand + local Gripper
+    EXPECT_GE(report.excluded_unresolved_overrides, 1u);
+    EXPECT_GE(report.excluded_rejected_overrides, 1u);
+    EXPECT_EQ(report.excluded_unresolved_attachments, 1u);
+    EXPECT_TRUE(report.HasWarnings());
+
+    // Non-destructive guarantees on in-memory scene & live cached sub-resources.
+    EXPECT_TRUE(robot_a->GetSceneInstance().IsValid());
+    EXPECT_EQ(robot_a->GetUnresolvedInstanceAttachments().size(), 1u);
+    EXPECT_EQ(body_mesh->GetMaterial()->GetUniqueId(), mat_uid_before);
+    EXPECT_EQ(body_mesh->GetMaterial()->GetRevision(), mat_rev_before);
+    EXPECT_EQ(body_mesh->GetMaterial()->GetPath(), mat_path_before);
+
+    // Inspect exported JSON directly: zero instance / parent_subpath / overrides / PackedScene ext resources.
+    {
+        std::ifstream in(project_settings.GlobalizePath(snapshot_path));
+        ASSERT_TRUE(in.is_open());
+        const Json snap_json = Json::parse(in);
+        EXPECT_EQ(snap_json["__VERSION__"], 5);
+        for (const auto& ext : snap_json["__EXT_RESOURCES__"]) {
+            EXPECT_NE(ext["__TYPE__"], "PackedScene");
+        }
+        bool found_rgb = false;
+        bool found_jaw = false;
+        bool found_finger = false;
+        for (const auto& node_json : snap_json["__NODES__"]) {
+            EXPECT_FALSE(node_json.contains("instance"));
+            EXPECT_FALSE(node_json.contains("parent_subpath"));
+            EXPECT_FALSE(node_json.contains("overrides"));
+            if (node_json["name"] == "RGBCam") found_rgb = true;
+            if (node_json["name"] == "JawCam") found_jaw = true;
+            if (node_json["name"] == "Finger") found_finger = true;
+        }
+        EXPECT_TRUE(found_rgb);
+        EXPECT_TRUE(found_jaw);
+        EXPECT_TRUE(found_finger);
+    }
+
+    // 8. Mutate source Robot, Hand, and Gripper assets on disk AFTER snapshot export.
+    {
+        auto* hand = Object::New<Node3D>();
+        hand->SetName("Hand");
+        auto* finger = Object::New<MeshInstance3D>();
+        finger->SetName("Finger");
+        auto mat = MakeRef<PBRMaterial3D>();
+        mat->SetAlbedo(Color(0.99f, 0.01f, 0.01f, 1.0f));
+        finger->SetMesh(MakeRef<BoxMesh>());
+        finger->SetMaterial(mat);
+        hand->AddChild(finger);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(hand));
+        ASSERT_TRUE(ResourceSaver::Save(packed, hand_path));
+        Object::Delete(hand);
+    }
+    {
+        auto* gripper = Object::New<Node3D>();
+        gripper->SetName("Gripper");
+        auto* jaw = Object::New<Camera3D>();
+        jaw->SetName("JawCam");
+        jaw->SetFovy(static_cast<RealType>(12.0));
+        gripper->AddChild(jaw);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(gripper));
+        ASSERT_TRUE(ResourceSaver::Save(packed, gripper_path));
+        Object::Delete(gripper);
+    }
+    {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("G1");
+        auto* base = Object::New<Link3D>();
+        base->SetName("Base");
+        auto* knee = Object::New<Joint3D>();
+        knee->SetName("Knee");
+        knee->SetDriveStiffness(static_cast<RealType>(999.0));
+        base->AddChild(knee);
+        robot->AddChild(base);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+
+    // 9. Reload flattened snapshot with CacheMode::Ignore and verify 100% independence & Motion pose fidelity.
+    Ref<PackedScene> loaded_snapshot = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(loaded_snapshot.IsValid());
+    Node* snap_root = loaded_snapshot->Instantiate();
+    ASSERT_NE(snap_root, nullptr);
+
+    auto* snap_robot = Object::PointerCastTo<Robot3D>(snap_root->GetNodeOrNull(NodePath("Robot_A")));
+    auto* snap_knee = Object::PointerCastTo<Joint3D>(snap_root->GetNodeOrNull(NodePath("Robot_A/Base/Knee")));
+    auto* snap_wrist = Object::PointerCastTo<Link3D>(snap_root->GetNodeOrNull(NodePath("Robot_A/Base/Knee/Wrist")));
+    auto* snap_finger = Object::PointerCastTo<MeshInstance3D>(snap_root->GetNodeOrNull(NodePath("Robot_A/Base/Knee/Wrist/Hand/Finger")));
+    auto* snap_rgb = Object::PointerCastTo<Camera3D>(snap_root->GetNodeOrNull(NodePath("Robot_A/Base/Knee/Wrist/RGBCam")));
+    auto* snap_jaw = Object::PointerCastTo<Camera3D>(snap_root->GetNodeOrNull(NodePath("Robot_A/Base/Knee/Wrist/Gripper/JawCam")));
+    ASSERT_NE(snap_robot, nullptr);
+    ASSERT_NE(snap_knee, nullptr);
+    ASSERT_NE(snap_wrist, nullptr);
+    ASSERT_NE(snap_finger, nullptr);
+    ASSERT_NE(snap_rgb, nullptr);
+    ASSERT_NE(snap_jaw, nullptr);
+
+    EXPECT_FALSE(snap_robot->GetSceneInstance().IsValid());
+    EXPECT_EQ(snap_robot->GetMode(), RobotMode::Motion);
+    EXPECT_NEAR(snap_knee->GetDriveStiffness(), static_cast<RealType>(80.0), CMP_EPSILON);
+    EXPECT_NEAR(snap_knee->GetJointPosition(), static_cast<RealType>(0.45), CMP_EPSILON);
+    EXPECT_TRUE(snap_wrist->GetPosition().isApprox(wrist_motion_pos_before, static_cast<RealType>(1e-4)));
+    EXPECT_NEAR(snap_rgb->GetFovy(), static_cast<RealType>(64.0), CMP_EPSILON);
+    EXPECT_NEAR(snap_jaw->GetFovy(), static_cast<RealType>(72.0), CMP_EPSILON);
+    auto snap_finger_mat = dynamic_pointer_cast<PBRMaterial3D>(snap_finger->GetMaterial());
+    ASSERT_TRUE(snap_finger_mat.IsValid());
+    EXPECT_NEAR(snap_finger_mat->GetAlbedo().red(), 0.2f, 1e-4f);
+
+    // Switching flattened snapshot robot back to Assembly restores exact assembly offset (no double-offset).
+    snap_robot->SetMode(RobotMode::Assembly);
+    EXPECT_TRUE(snap_wrist->GetPosition().isApprox(Vector3(0.5, 0.0, 0.0), static_cast<RealType>(1e-4)));
+
+    Object::Delete(snap_root);
+    Object::Delete(world);
+}
+
+TEST_F(TestResourceFormatScene, p22_4_case_insensitive_jscn_save_and_on_disk_referenced_scene_paths) {
+    using namespace gobot;
+
+    // 1. Uppercase .JSCN save & ExportFlattenedSnapshot must write __META_TYPE__ == "SCENE" and reload cleanly.
+    const std::string upper_scene_path = "res://p22_4_upper_scene.JSCN";
+    const std::string upper_snapshot_path = "res://p22_4_upper_snapshot.JSCN";
+    {
+        auto* root = Object::New<Node3D>();
+        root->SetName("UpperRoot");
+        auto* child = Object::New<Camera3D>();
+        child->SetName("UpperCam");
+        child->SetFovy(static_cast<RealType>(63.0));
+        root->AddChild(child);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        ASSERT_TRUE(ResourceSaver::Save(packed, upper_scene_path));
+        ASSERT_TRUE(PackedScene::ExportFlattenedSnapshot(root, upper_snapshot_path));
+        Object::Delete(root);
+    }
+
+    for (const std::string& p : {upper_scene_path, upper_snapshot_path}) {
+        std::ifstream in(project_settings.GlobalizePath(p));
+        ASSERT_TRUE(in.is_open());
+        const Json doc = Json::parse(in);
+        EXPECT_EQ(doc.at("__META_TYPE__").get<std::string>(), "SCENE");
+        EXPECT_EQ(doc.at("__NODES__").size(), 2u);
+
+        Ref<PackedScene> reloaded = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(p, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(reloaded.IsValid());
+        Node* inst = reloaded->Instantiate();
+        ASSERT_NE(inst, nullptr);
+        EXPECT_EQ(inst->GetName(), "UpperRoot");
+        auto* cam = Object::PointerCastTo<Camera3D>(inst->GetNodeOrNull(NodePath("UpperCam")));
+        ASSERT_NE(cam, nullptr);
+        EXPECT_NEAR(cam->GetFovy(), static_cast<RealType>(63.0), CMP_EPSILON);
+        Object::Delete(inst);
+    }
+
+    // Saving a non-PackedScene resource to uppercase .JSCN must be rejected consistently.
+    auto mat = MakeRef<PBRMaterial3D>();
+    EXPECT_FALSE(ResourceSaver::Save(mat, "res://p22_4_not_a_scene.JSCN"));
+
+    // 2. CollectReferencedScenePaths merges BOTH in-memory SceneState AND fresh recursive on-disk
+    //    dependencies (including transitive links & backslash relative paths), and terminates on cycles.
+    const std::string tip_path = "res://p22_4_tip.jscn";
+    const std::string hand_old_path = "res://p22_4_hand_old.jscn";
+    const std::string hand_new_path = "res://sub/p22_4_hand_new.jscn";
+    const std::string robot_path = "res://sub/p22_4_robot.jscn";
+
+    auto save_simple_node = [](const std::string& path, const std::string& name) {
+        auto* n = Object::New<Node3D>();
+        n->SetName(name);
+        auto p = MakeRef<PackedScene>();
+        ASSERT_TRUE(p->Pack(n));
+        ASSERT_TRUE(ResourceSaver::Save(p, path));
+        Object::Delete(n);
+    };
+    save_simple_node(tip_path, "Tip");
+    save_simple_node(hand_old_path, "HandOld");
+    {
+        Ref<PackedScene> tip_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(tip_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(tip_asset.IsValid());
+        tip_asset->SetPathWithoutCache(tip_path);
+        auto* hand_new = Object::New<Node3D>();
+        hand_new->SetName("HandNew");
+        Node* tip_inst = tip_asset->Instantiate();
+        tip_inst->SetSceneInstance(tip_asset);
+        hand_new->AddChild(tip_inst);
+        auto p = MakeRef<PackedScene>();
+        ASSERT_TRUE(p->Pack(hand_new));
+        ASSERT_TRUE(ResourceSaver::Save(p, hand_new_path));
+        Object::Delete(hand_new);
+    }
+    {
+        Ref<PackedScene> hand_old_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(hand_old_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(hand_old_asset.IsValid());
+        hand_old_asset->SetPathWithoutCache(hand_old_path);
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        Node* hand_inst = hand_old_asset->Instantiate();
+        hand_inst->SetSceneInstance(hand_old_asset);
+        robot->AddChild(hand_inst);
+        auto p = MakeRef<PackedScene>();
+        ASSERT_TRUE(p->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(p, robot_path));
+        Object::Delete(robot);
+    }
+
+    // Load Robot into memory while it still points to HandOld.
+    Ref<PackedScene> stale_robot = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(stale_robot.IsValid());
+    stale_robot->SetPathWithoutCache(robot_path);
+
+    // Externally update Robot.jscn on disk so it now references HandNew (via relative path with backslash)
+    // which transitively references Tip.jscn!
+    {
+        std::ifstream in(project_settings.GlobalizePath(robot_path));
+        ASSERT_TRUE(in.is_open());
+        Json doc = Json::parse(in);
+        ASSERT_TRUE(doc.contains("__EXT_RESOURCES__") && doc["__EXT_RESOURCES__"].is_array());
+        ASSERT_EQ(doc["__EXT_RESOURCES__"].size(), 1u);
+        doc["__EXT_RESOURCES__"][0]["__PATH__"] = ".\\p22_4_hand_new.jscn";
+        std::ofstream out(project_settings.GlobalizePath(robot_path), std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << doc.dump(2);
+    }
+
+    std::unordered_set<std::string> referenced;
+    PackedScene::CollectReferencedScenePaths(stale_robot, &referenced);
+    EXPECT_TRUE(referenced.contains(ResolveAbsoluteResourcePath(robot_path)));
+    EXPECT_TRUE(referenced.contains(ResolveAbsoluteResourcePath(hand_old_path)));
+    EXPECT_TRUE(referenced.contains(ResolveAbsoluteResourcePath(hand_new_path)));
+    EXPECT_TRUE(referenced.contains(ResolveAbsoluteResourcePath(tip_path)));
+
+    std::unordered_set<std::string> referenced_from_path;
+    PackedScene::CollectReferencedScenePaths(robot_path, &referenced_from_path);
+    EXPECT_TRUE(referenced_from_path.contains(ResolveAbsoluteResourcePath(robot_path)));
+    EXPECT_FALSE(referenced_from_path.contains(ResolveAbsoluteResourcePath(hand_old_path)));
+    EXPECT_TRUE(referenced_from_path.contains(ResolveAbsoluteResourcePath(hand_new_path)));
+    EXPECT_TRUE(referenced_from_path.contains(ResolveAbsoluteResourcePath(tip_path)));
+}
+
+TEST_F(TestResourceFormatScene,
+       p22_6_symlink_aliases_across_directories_collect_all_deps_detect_cycles_and_stop_symlink_loops) {
+    using namespace gobot;
+
+    const std::filesystem::path root_dir(project_settings.GetProjectPath());
+    const std::filesystem::path base_dir = root_dir / "p22_6_symlink_alias";
+    std::error_code ec;
+    std::filesystem::remove_all(base_dir, ec);
+    std::filesystem::create_directories(base_dir / "A", ec);
+    std::filesystem::create_directories(base_dir / "B", ec);
+    std::filesystem::create_directories(base_dir / "loop_dir", ec);
+    ASSERT_FALSE(ec);
+    struct ScopedDirCleanup {
+        std::filesystem::path dir;
+        ~ScopedDirCleanup() {
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } dir_cleanup{base_dir};
+
+    auto save_simple_scene = [](const std::string& path, const std::string& root_name, const std::string& child_name) {
+        auto* root = Object::New<Node3D>();
+        root->SetName(root_name);
+        if (!child_name.empty()) {
+            auto* child = Object::New<Node3D>();
+            child->SetName(child_name);
+            root->AddChild(child);
+        }
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        ASSERT_TRUE(ResourceSaver::Save(packed, path));
+        Object::Delete(root);
+    };
+
+    const std::string hand_a_path = "res://p22_6_symlink_alias/A/Hand.jscn";
+    const std::string hand_b_path = "res://p22_6_symlink_alias/B/Hand.jscn";
+    const std::string shared_path = "res://p22_6_symlink_alias/shared.jscn";
+    const std::string robot_a_path = "res://p22_6_symlink_alias/A/Robot.jscn";
+    const std::string robot_b_path = "res://p22_6_symlink_alias/B/Robot.jscn";
+    const std::string world_ab_path = "res://p22_6_symlink_alias/WorldAB.jscn";
+    const std::string world_ba_path = "res://p22_6_symlink_alias/WorldBA.jscn";
+
+    save_simple_scene(hand_a_path, "Hand", "TipA");
+    save_simple_scene(hand_b_path, "Hand", "TipB");
+
+    // shared.jscn references relative "Hand.jscn", which resolves to A/Hand.jscn when accessed
+    // through A/Robot.jscn and B/Hand.jscn when accessed through B/Robot.jscn.
+    {
+        Ref<PackedScene> hand_a = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(hand_a_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(hand_a.IsValid());
+        hand_a->SetPathWithoutCache(hand_a_path);
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        Node* hand_inst = hand_a->Instantiate();
+        ASSERT_NE(hand_inst, nullptr);
+        hand_inst->SetSceneInstance(hand_a);
+        robot->AddChild(hand_inst);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, shared_path));
+        Object::Delete(robot);
+
+        std::ifstream in(project_settings.GlobalizePath(shared_path));
+        ASSERT_TRUE(in.is_open());
+        Json doc = Json::parse(in);
+        ASSERT_TRUE(doc.contains("__EXT_RESOURCES__") && doc["__EXT_RESOURCES__"].is_array());
+        ASSERT_EQ(doc["__EXT_RESOURCES__"].size(), 1u);
+        doc["__EXT_RESOURCES__"][0]["__PATH__"] = "Hand.jscn";
+        std::ofstream out(project_settings.GlobalizePath(shared_path), std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << doc.dump(2);
+    }
+
+    std::filesystem::create_symlink("../shared.jscn", base_dir / "A" / "Robot.jscn", ec);
+    if (ec) {
+        GTEST_SKIP() << "Filesystem does not support symlinks: " << ec.message();
+    }
+    std::filesystem::create_symlink("../shared.jscn", base_dir / "B" / "Robot.jscn", ec);
+    ASSERT_FALSE(ec);
+
+    auto write_world_with_order = [&](const std::string& world_path,
+                                      const std::string& first_robot_path,
+                                      const std::string& second_robot_path) {
+        Ref<PackedScene> first = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(first_robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        Ref<PackedScene> second = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(second_robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(first.IsValid());
+        ASSERT_TRUE(second.IsValid());
+        first->SetPathWithoutCache(first_robot_path);
+        second->SetPathWithoutCache(second_robot_path);
+
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+        Node* r1 = first->Instantiate();
+        Node* r2 = second->Instantiate();
+        ASSERT_NE(r1, nullptr);
+        ASSERT_NE(r2, nullptr);
+        r1->SetName("RobotFirst");
+        r2->SetName("RobotSecond");
+        r1->SetSceneInstance(first);
+        r2->SetSceneInstance(second);
+        world->AddChild(r1);
+        world->AddChild(r2);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(world));
+        ASSERT_TRUE(ResourceSaver::Save(packed, world_path));
+        Object::Delete(world);
+    };
+
+    write_world_with_order(world_ab_path, robot_a_path, robot_b_path);
+    write_world_with_order(world_ba_path, robot_b_path, robot_a_path);
+
+    // 1. Both A -> B and B -> A dependency scans MUST discover both A/Hand.jscn and B/Hand.jscn.
+    for (const std::string& world_path : {world_ab_path, world_ba_path}) {
+        std::unordered_set<std::string> refs;
+        PackedScene::CollectReferencedScenePaths(world_path, &refs);
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(world_path)));
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(shared_path)));
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(hand_a_path)));
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(hand_b_path)));
+    }
+
+    // 2. Cached (CacheMode::Reuse) symlinked PackedScene has GetResolvedPath() == shared.jscn,
+    //    yet CollectReferencedScenePaths(scene) MUST scan via logical path A/Robot.jscn so A/Hand.jscn
+    //    is discovered.
+    {
+        Ref<PackedScene> cached_robot_a = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(robot_a_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(cached_robot_a.IsValid());
+        std::unordered_set<std::string> cached_refs;
+        PackedScene::CollectReferencedScenePaths(cached_robot_a, &cached_refs);
+        EXPECT_TRUE(cached_refs.contains(ResolveAbsoluteResourcePath(shared_path)));
+        EXPECT_TRUE(cached_refs.contains(ResolveAbsoluteResourcePath(hand_a_path)));
+    }
+
+    // 3. Cycle detection through symlink aliases: when B/Hand.jscn tries to reference WorldAB.jscn
+    //    (which lists acyclic A/Robot.jscn BEFORE B/Robot.jscn), ResourceSaver MUST reject saving
+    //    the cycle; and if B/Hand.jscn is externally edited on disk to reference WorldAB.jscn,
+    //    WouldDependencyPathCreateSceneCycle MUST still detect OuterAB -> B/Robot -> B/Hand -> WorldAB.
+    {
+        const std::string outer_path = "res://p22_6_symlink_alias/OuterAB.jscn";
+        write_world_with_order(outer_path, robot_a_path, robot_b_path);
+
+        Ref<PackedScene> world_ab = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(world_ab_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(world_ab.IsValid());
+        world_ab->SetPathWithoutCache(world_ab_path);
+        auto* cyclic_hand = Object::New<Node3D>();
+        cyclic_hand->SetName("Hand");
+        auto* dummy_inst = Object::New<Node3D>();
+        dummy_inst->SetName("BackRef");
+        dummy_inst->SetSceneInstance(world_ab);
+        cyclic_hand->AddChild(dummy_inst);
+        auto packed_hand = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_hand->Pack(cyclic_hand));
+        EXPECT_FALSE(ResourceSaver::Save(packed_hand, hand_b_path));
+        Object::Delete(cyclic_hand);
+
+        // Simulate an external on-disk edit making B/Hand.jscn reference WorldAB.jscn.
+        Json cyclic_hand_doc = {
+                {"__VERSION__", 5},
+                {"__META_TYPE__", "SCENE"},
+                {"__TYPE__", "PackedScene"},
+                {"__EXT_RESOURCES__", Json::array({
+                        {{"__ID__", "1"}, {"__TYPE__", "PackedScene"}, {"__PATH__", "../WorldAB.jscn"}}
+                })},
+                {"__SUB_RESOURCES__", Json::array()},
+                {"__NODES__", Json::array({
+                        {{"type", "Node3D"}, {"name", "Hand"}, {"parent", -1}},
+                        {{"type", "Node3D"}, {"name", "BackRef"}, {"parent", 0}, {"instance", "ExtResource(1)"}}
+                })}
+        };
+        std::ofstream out(project_settings.GlobalizePath(hand_b_path), std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << cyclic_hand_doc.dump(2);
+        out.close();
+
+        std::string cycle_chain;
+        EXPECT_TRUE(PackedScene::WouldDependencyPathCreateSceneCycle(
+                world_ab_path, outer_path, &cycle_chain));
+        EXPECT_NE(cycle_chain.find("B/Robot.jscn"), std::string::npos);
+        EXPECT_NE(cycle_chain.find("B/Hand.jscn"), std::string::npos);
+    }
+
+    // 4. Directory symlink cycle (loop_dir/sub -> .) MUST terminate cleanly while still collecting
+    //    sibling dependencies.
+    {
+        const std::string loop_scene = "res://p22_6_symlink_alias/loop_dir/Loop.jscn";
+        const std::string sibling_scene = "res://p22_6_symlink_alias/loop_dir/Sibling.jscn";
+        save_simple_scene(sibling_scene, "Sibling", "");
+
+        std::filesystem::create_symlink(".", base_dir / "loop_dir" / "sub", ec);
+        ASSERT_FALSE(ec);
+
+        Json loop_doc = {
+                {"__VERSION__", 5},
+                {"__META_TYPE__", "SCENE"},
+                {"__TYPE__", "PackedScene"},
+                {"__EXT_RESOURCES__", Json::array({
+                        {{"__ID__", "1"}, {"__TYPE__", "PackedScene"}, {"__PATH__", "sub/Loop.jscn"}},
+                        {{"__ID__", "2"}, {"__TYPE__", "PackedScene"}, {"__PATH__", "Sibling.jscn"}}
+                })},
+                {"__SUB_RESOURCES__", Json::array()},
+                {"__NODES__", Json::array({
+                        {{"type", "Node3D"}, {"name", "LoopRoot"}, {"parent", -1}}
+                })}
+        };
+        std::ofstream out(project_settings.GlobalizePath(loop_scene), std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << loop_doc.dump(2);
+        out.close();
+
+        std::unordered_set<std::string> loop_refs;
+        std::string loop_error;
+        EXPECT_FALSE(PackedScene::CollectReferencedScenePaths(loop_scene, &loop_refs, &loop_error));
+        EXPECT_FALSE(loop_error.empty());
+        EXPECT_TRUE(loop_refs.contains(ResolveAbsoluteResourcePath(loop_scene)));
+        EXPECT_TRUE(loop_refs.contains(ResolveAbsoluteResourcePath(sibling_scene)));
+
+        std::string loop_cycle_chain;
+        EXPECT_TRUE(PackedScene::WouldDependencyPathCreateSceneCycle(
+                sibling_scene, loop_scene, &loop_cycle_chain));
+        EXPECT_NE(loop_cycle_chain.find("unbounded symlink recursion"), std::string::npos);
+    }
+}
+
+TEST_F(TestResourceFormatScene,
+       p22_7_nested_directory_symlink_aliases_with_dotdot_and_fail_closed_unbounded_scans) {
+    using namespace gobot;
+
+    const std::filesystem::path root_dir(project_settings.GetProjectPath());
+    const std::filesystem::path base_dir = root_dir / "p22_7_nested_symlink";
+    std::error_code ec;
+    std::filesystem::remove_all(base_dir, ec);
+    std::filesystem::create_directories(base_dir / "shared", ec);
+    std::filesystem::create_directories(base_dir / "X" / "Y", ec);
+    std::filesystem::create_directories(base_dir / "Next", ec);
+    std::filesystem::create_directories(base_dir / "grow_shared", ec);
+    std::filesystem::create_directories(base_dir / "G" / "D" / "D" / "E", ec);
+    std::filesystem::create_directories(base_dir / "dotdot_loop" / "P" / "Q", ec);
+    std::filesystem::create_directories(base_dir / "deep_chain", ec);
+    std::filesystem::create_directories(base_dir / "eloop_dir", ec);
+    ASSERT_FALSE(ec);
+    struct ScopedDirCleanup {
+        std::filesystem::path dir;
+        ~ScopedDirCleanup() {
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } dir_cleanup{base_dir};
+
+    auto write_scene_json = [&](const std::string& res_path,
+                                const std::string& root_name,
+                                const std::string& child_name,
+                                const std::vector<std::string>& ext_scene_paths) {
+        Json ext_resources = Json::array();
+        Json nodes = Json::array({
+                {{"type", "Node3D"}, {"name", root_name}, {"parent", -1}}
+        });
+        if (!child_name.empty()) {
+            nodes.push_back({{"type", "Node3D"}, {"name", child_name}, {"parent", 0}});
+        }
+        for (std::size_t i = 0; i < ext_scene_paths.size(); ++i) {
+            const std::string id = std::to_string(i + 1);
+            ext_resources.push_back({
+                    {"__ID__", id},
+                    {"__TYPE__", "PackedScene"},
+                    {"__PATH__", ext_scene_paths[i]}
+            });
+            nodes.push_back({
+                    {"type", "Node3D"},
+                    {"name", i == 0 ? "Hand" : ("Hand" + std::to_string(i + 1))},
+                    {"parent", 0},
+                    {"instance", "ExtResource(" + id + ")"}
+            });
+        }
+        Json doc = {
+                {"__VERSION__", 5},
+                {"__META_TYPE__", "SCENE"},
+                {"__TYPE__", "PackedScene"},
+                {"__EXT_RESOURCES__", ext_resources},
+                {"__SUB_RESOURCES__", Json::array()},
+                {"__NODES__", nodes}
+        };
+        const std::string global_path = project_settings.GlobalizePath(res_path);
+        std::filesystem::create_directories(std::filesystem::path(global_path).parent_path(), ec);
+        std::ofstream out(global_path, std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << doc.dump(2);
+    };
+
+    // 1. Finite nested directory symlink alias with `..`:
+    //    World -> X/Y/link/Robot.jscn -> X/Next/Robot.jscn -> Next/Robot.jscn
+    //    where X/Y/link -> ../../shared and X/Next -> ../shared both map to shared/Robot.jscn.
+    std::filesystem::create_directory_symlink("../../shared", base_dir / "X" / "Y" / "link", ec);
+    if (ec) {
+        GTEST_SKIP() << "Filesystem does not support directory symlinks: " << ec.message();
+    }
+    std::filesystem::create_directory_symlink("../shared", base_dir / "X" / "Next", ec);
+    ASSERT_FALSE(ec);
+
+    const std::string world_path = "res://p22_7_nested_symlink/World.jscn";
+    const std::string shared_robot_path = "res://p22_7_nested_symlink/shared/Robot.jscn";
+    const std::string next_robot_path = "res://p22_7_nested_symlink/Next/Robot.jscn";
+    write_scene_json(next_robot_path, "Hand", "Tip", {});
+    write_scene_json(shared_robot_path, "Robot", "", {"../../Next/Robot.jscn"});
+    write_scene_json(world_path, "World", "", {"X/Y/link/Robot.jscn"});
+
+    {
+        Ref<PackedScene> fresh = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(fresh.IsValid());
+        Node* root = fresh->Instantiate();
+        ASSERT_NE(root, nullptr);
+        EXPECT_NE(root->GetNodeOrNull(NodePath("Hand/Hand/Hand/Tip")), nullptr);
+        Object::Delete(root);
+
+        std::unordered_set<std::string> refs;
+        std::string scan_err;
+        EXPECT_TRUE(PackedScene::CollectReferencedScenePaths(world_path, &refs, &scan_err)) << scan_err;
+        EXPECT_TRUE(scan_err.empty());
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(world_path)));
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(shared_robot_path)));
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(next_robot_path)));
+
+        std::string cycle_chain;
+        EXPECT_TRUE(PackedScene::WouldDependencyPathCreateSceneCycle(
+                next_robot_path, world_path, &cycle_chain));
+        EXPECT_NE(cycle_chain.find("X/Y/link/Robot.jscn"), std::string::npos);
+        EXPECT_NE(cycle_chain.find("X/Next/Robot.jscn"), std::string::npos);
+        EXPECT_NE(cycle_chain.find("Next/Robot.jscn"), std::string::npos);
+
+        // Saving Next/Robot.jscn referencing World.jscn MUST be rejected as a cycle.
+        Ref<PackedScene> world_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(world_asset.IsValid());
+        world_asset->SetPathWithoutCache(world_path);
+        auto* cyclic_next = Object::New<Node3D>();
+        cyclic_next->SetName("Hand");
+        auto* world_inst = Object::New<Node3D>();
+        world_inst->SetName("BackWorld");
+        world_inst->SetSceneInstance(world_asset);
+        cyclic_next->AddChild(world_inst);
+        auto packed_next = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_next->Pack(cyclic_next));
+        EXPECT_FALSE(ResourceSaver::Save(packed_next, next_robot_path));
+        Object::Delete(cyclic_next);
+    }
+
+    // 2. Growing finite nested directory symlink alias:
+    //    GrowWorld -> G/link1/Robot.jscn (depth 3) -> G/D/E/Robot.jscn (depth 4, same physical file)
+    //    -> G/D/D/E/Robot.jscn (depth 5, leaf). Must NOT trigger pumping false positive.
+    {
+        std::filesystem::create_directory_symlink("../grow_shared", base_dir / "G" / "link1", ec);
+        ASSERT_FALSE(ec);
+        std::filesystem::create_directory_symlink("../../grow_shared", base_dir / "G" / "D" / "E", ec);
+        ASSERT_FALSE(ec);
+
+        const std::string grow_world = "res://p22_7_nested_symlink/GrowWorld.jscn";
+        const std::string grow_shared = "res://p22_7_nested_symlink/grow_shared/Robot.jscn";
+        const std::string grow_leaf = "res://p22_7_nested_symlink/G/D/D/E/Robot.jscn";
+        write_scene_json(grow_leaf, "Leaf", "Tip", {});
+        write_scene_json(grow_shared, "Robot", "", {"../D/E/Robot.jscn"});
+        write_scene_json(grow_world, "World", "", {"G/link1/Robot.jscn"});
+
+        std::unordered_set<std::string> refs;
+        std::string scan_err;
+        EXPECT_TRUE(PackedScene::CollectReferencedScenePaths(grow_world, &refs, &scan_err)) << scan_err;
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(grow_leaf)));
+        EXPECT_TRUE(PackedScene::WouldDependencyPathCreateSceneCycle(grow_leaf, grow_world, nullptr));
+    }
+
+    // 3. Infinite directory symlink loop using `..`:
+    //    P/Q/link -> ../../P, P/Q/Loop.jscn references "../Q/link/Q/Loop.jscn" and "Sibling.jscn".
+    //    Must terminate immediately, return false (incomplete scan), collect Sibling.jscn, and fail closed.
+    {
+        std::filesystem::create_directory_symlink(
+                "../../P", base_dir / "dotdot_loop" / "P" / "Q" / "link", ec);
+        ASSERT_FALSE(ec);
+
+        const std::string loop_scene = "res://p22_7_nested_symlink/dotdot_loop/P/Q/Loop.jscn";
+        const std::string sibling_scene = "res://p22_7_nested_symlink/dotdot_loop/P/Q/Sibling.jscn";
+        write_scene_json(sibling_scene, "Sibling", "", {});
+        write_scene_json(loop_scene, "Loop", "", {"../Q/link/Q/Loop.jscn", "Sibling.jscn"});
+
+        std::unordered_set<std::string> refs;
+        std::string scan_err;
+        EXPECT_FALSE(PackedScene::CollectReferencedScenePaths(loop_scene, &refs, &scan_err));
+        EXPECT_FALSE(scan_err.empty());
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(loop_scene)));
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(sibling_scene)));
+
+        std::string cycle_chain;
+        EXPECT_TRUE(PackedScene::WouldDependencyPathCreateSceneCycle(
+                sibling_scene, loop_scene, &cycle_chain));
+        EXPECT_NE(cycle_chain.find("unbounded symlink recursion"), std::string::npos);
+    }
+
+    // 4. Depth-limit fail-closed (>128 finite chain) and ELOOP file symlink loop fail-closed.
+    {
+        constexpr int kDeepCount = 132;
+        for (int i = 0; i < kDeepCount; ++i) {
+            const std::string path =
+                    "res://p22_7_nested_symlink/deep_chain/s_" + std::to_string(i) + ".jscn";
+            std::vector<std::string> deps;
+            if (i + 1 < kDeepCount) {
+                deps.push_back("s_" + std::to_string(i + 1) + ".jscn");
+            }
+            write_scene_json(path, "S" + std::to_string(i), "", deps);
+        }
+        const std::string head_path = "res://p22_7_nested_symlink/deep_chain/s_0.jscn";
+        const std::string unrelated_path = "res://p22_7_nested_symlink/deep_chain/Unrelated.jscn";
+        write_scene_json(unrelated_path, "Unrelated", "", {});
+
+        std::unordered_set<std::string> refs;
+        std::string scan_err;
+        EXPECT_FALSE(PackedScene::CollectReferencedScenePaths(head_path, &refs, &scan_err));
+        EXPECT_NE(scan_err.find("depth limit"), std::string::npos);
+
+        std::string cycle_chain;
+        EXPECT_TRUE(PackedScene::WouldDependencyPathCreateSceneCycle(
+                unrelated_path, head_path, &cycle_chain));
+        EXPECT_NE(cycle_chain.find("depth limit"), std::string::npos);
+    }
+    {
+        std::filesystem::create_symlink("bad_b.jscn", base_dir / "eloop_dir" / "bad_a.jscn", ec);
+        ASSERT_FALSE(ec);
+        std::filesystem::create_symlink("bad_a.jscn", base_dir / "eloop_dir" / "bad_b.jscn", ec);
+        ASSERT_FALSE(ec);
+
+        const std::string eloop_world = "res://p22_7_nested_symlink/eloop_dir/EloopWorld.jscn";
+        const std::string other_path = "res://p22_7_nested_symlink/eloop_dir/Other.jscn";
+        write_scene_json(eloop_world, "EloopWorld", "", {"bad_a.jscn"});
+        write_scene_json(other_path, "Other", "", {});
+
+        std::unordered_set<std::string> refs;
+        std::string scan_err;
+        EXPECT_FALSE(PackedScene::CollectReferencedScenePaths(eloop_world, &refs, &scan_err));
+        EXPECT_FALSE(scan_err.empty());
+        EXPECT_TRUE(PackedScene::WouldDependencyPathCreateSceneCycle(
+                other_path, eloop_world, nullptr));
+    }
+}
+
+TEST_F(TestResourceFormatScene,
+       p22_8_dependency_scan_and_save_reject_existing_cycles_missing_deps_and_malformed_ext_resources) {
+    using namespace gobot;
+
+    const std::filesystem::path root_dir(project_settings.GetProjectPath());
+    const std::filesystem::path base_dir = root_dir / "p22_8_dep_validation";
+    std::error_code ec;
+    std::filesystem::remove_all(base_dir, ec);
+    std::filesystem::create_directories(base_dir / "sub", ec);
+    ASSERT_FALSE(ec);
+
+    auto read_bytes = [&](const std::string& res_path) -> std::string {
+        std::ifstream in(project_settings.GlobalizePath(res_path), std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    auto write_text = [&](const std::string& res_path, const std::string& content) {
+        const std::filesystem::path disk_path(project_settings.GlobalizePath(res_path));
+        std::filesystem::create_directories(disk_path.parent_path(), ec);
+        std::ofstream out(disk_path, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.is_open()) << disk_path;
+        out << content;
+        ASSERT_TRUE(out.good());
+    };
+    auto save_simple_scene = [&](const std::string& res_path,
+                                 const std::string& root_name,
+                                 const std::vector<std::string>& child_scene_paths) {
+        auto* root = Object::New<Node3D>();
+        root->SetName(root_name);
+        for (std::size_t i = 0; i < child_scene_paths.size(); ++i) {
+            Ref<PackedScene> child_asset = dynamic_pointer_cast<PackedScene>(
+                    ResourceLoader::Load(
+                            child_scene_paths[i], "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+            ASSERT_TRUE(child_asset.IsValid()) << child_scene_paths[i];
+            child_asset->SetPathWithoutCache(child_scene_paths[i]);
+            Node* inst = child_asset->Instantiate();
+            ASSERT_NE(inst, nullptr);
+            inst->SetName("Child_" + std::to_string(i));
+            inst->SetSceneInstance(child_asset);
+            root->AddChild(inst);
+        }
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        ASSERT_TRUE(ResourceSaver::Save(packed, res_path));
+        Object::Delete(root);
+    };
+
+    const std::string hand_path = "res://p22_8_dep_validation/Hand.jscn";
+    const std::string sibling_path = "res://p22_8_dep_validation/Sibling.jscn";
+    const std::string robot_path = "res://p22_8_dep_validation/sub/Robot.jscn";
+    const std::string world_path = "res://p22_8_dep_validation/World.jscn";
+    const std::string snapshot_path = "res://p22_8_dep_validation/Snapshot.jscn";
+
+    save_simple_scene(hand_path, "Hand", {});
+    save_simple_scene(sibling_path, "Sibling", {});
+    save_simple_scene(robot_path, "Robot", {hand_path, sibling_path});
+    save_simple_scene(world_path, "World", {robot_path});
+
+    const std::string hand_bytes_before = read_bytes(hand_path);
+    const std::string robot_bytes_before = read_bytes(robot_path);
+
+    // Load World -> Robot -> {Hand, Sibling} while healthy, then pack an authoring copy in memory.
+    Ref<PackedScene> loaded_world = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(loaded_world.IsValid());
+    Node* live_world = loaded_world->Instantiate();
+    ASSERT_NE(live_world, nullptr);
+    auto packed_world = MakeRef<PackedScene>();
+    ASSERT_TRUE(packed_world->Pack(live_world, PackedScene::PackMode::Authoring));
+    Object::Delete(live_world);
+
+    auto assert_save_rejected_and_target_preserved = [&](const std::string& label,
+                                                         bool expect_complete) {
+        SCOPED_TRACE(label);
+        write_text(snapshot_path, hand_bytes_before);
+        ASSERT_TRUE(ResourceLoader::Load(
+                            snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+
+        std::unordered_set<std::string> refs;
+        std::string scan_err;
+        const bool complete = PackedScene::CollectReferencedScenePaths(robot_path, &refs, &scan_err);
+        EXPECT_EQ(complete, expect_complete) << scan_err;
+        if (!expect_complete) {
+            EXPECT_FALSE(scan_err.empty());
+        }
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(robot_path)));
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(sibling_path)));
+
+        std::string cycle_chain;
+        EXPECT_TRUE(PackedScene::HasSceneDependencyCycleForSaveTarget(
+                snapshot_path, packed_world, &cycle_chain));
+        EXPECT_FALSE(cycle_chain.empty());
+
+        EXPECT_FALSE(ResourceSaver::Save(packed_world, snapshot_path));
+        EXPECT_EQ(read_bytes(snapshot_path), hand_bytes_before);
+        EXPECT_TRUE(ResourceLoader::Load(
+                            snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+    };
+
+    // 1. Missing dependency explicitly referenced by on-disk Robot.jscn (Hand moved away).
+    std::filesystem::rename(
+            project_settings.GlobalizePath(hand_path), base_dir / "Hand_moved.jscn", ec);
+    ASSERT_FALSE(ec);
+    assert_save_rejected_and_target_preserved("missing_on_disk_dependency", false);
+
+    // 2. Broken symlink at Hand.jscn.
+    std::filesystem::create_symlink(
+            "nonexistent_target.jscn", project_settings.GlobalizePath(hand_path), ec);
+    ASSERT_FALSE(ec);
+    assert_save_rejected_and_target_preserved("broken_symlink_dependency", false);
+    std::filesystem::remove(project_settings.GlobalizePath(hand_path), ec);
+
+    // 3. Existing normal dependency cycle NOT involving snapshot_path (Robot -> Hand -> Robot).
+    {
+        std::string cyclic_hand = robot_bytes_before;
+        const std::size_t pos = cyclic_hand.find(hand_path);
+        ASSERT_NE(pos, std::string::npos);
+        cyclic_hand.replace(pos, hand_path.size(), robot_path);
+        write_text(hand_path, cyclic_hand);
+    }
+    assert_save_rejected_and_target_preserved("existing_normal_cycle", false);
+
+    // 4. Malformed __EXT_RESOURCES__ entries matching Loader checks: [null], missing __ID__,
+    //    duplicate __ID__, empty __PATH__, and unsupported future __VERSION__.
+    {
+        std::string null_entry = hand_bytes_before;
+        const std::size_t bracket =
+                null_entry.find('[', null_entry.find("__EXT_RESOURCES__"));
+        ASSERT_NE(bracket, std::string::npos);
+        null_entry.insert(bracket + 1, "null");
+        write_text(hand_path, null_entry);
+        assert_save_rejected_and_target_preserved("malformed_ext_null", false);
+    }
+    {
+        Json missing_id = Json::parse(hand_bytes_before);
+        missing_id["__EXT_RESOURCES__"] = Json::array({
+                {{"__TYPE__", "PackedScene"}, {"__PATH__", sibling_path}}
+        });
+        write_text(hand_path, missing_id.dump(2));
+        assert_save_rejected_and_target_preserved("malformed_ext_missing_id", false);
+    }
+    {
+        Json dup_id = Json::parse(hand_bytes_before);
+        dup_id["__EXT_RESOURCES__"] = Json::array({
+                {{"__ID__", "1"}, {"__TYPE__", "PackedScene"}, {"__PATH__", sibling_path}},
+                {{"__ID__", "1"}, {"__TYPE__", "PackedScene"}, {"__PATH__", sibling_path}}
+        });
+        write_text(hand_path, dup_id.dump(2));
+        assert_save_rejected_and_target_preserved("malformed_ext_duplicate_id", false);
+    }
+    {
+        Json empty_path = Json::parse(hand_bytes_before);
+        empty_path["__EXT_RESOURCES__"] = Json::array({
+                {{"__ID__", "1"}, {"__TYPE__", "PackedScene"}, {"__PATH__", ""}}
+        });
+        write_text(hand_path, empty_path.dump(2));
+        assert_save_rejected_and_target_preserved("malformed_ext_empty_path", false);
+    }
+    {
+        Json future_ver = Json::parse(hand_bytes_before);
+        future_ver["__VERSION__"] = kSceneDocumentCurrentVersion + 1;
+        write_text(hand_path, future_ver.dump(2));
+        assert_save_rejected_and_target_preserved("unsupported_future_version", false);
+    }
+
+    // 5. Restore Hand.jscn and verify shared diamond DAG (World -> {Left, Right} -> Shared)
+    //    is deduplicated cleanly with zero false-positive cycle reports.
+    write_text(hand_path, hand_bytes_before);
+    {
+        const std::string shared_leaf = "res://p22_8_dep_validation/SharedLeaf.jscn";
+        const std::string left_branch = "res://p22_8_dep_validation/LeftBranch.jscn";
+        const std::string right_branch = "res://p22_8_dep_validation/RightBranch.jscn";
+        const std::string diamond_world = "res://p22_8_dep_validation/DiamondWorld.jscn";
+        save_simple_scene(shared_leaf, "SharedLeaf", {});
+        save_simple_scene(left_branch, "Left", {shared_leaf});
+        save_simple_scene(right_branch, "Right", {shared_leaf});
+        save_simple_scene(diamond_world, "DiamondWorld", {left_branch, right_branch});
+
+        std::unordered_set<std::string> diamond_refs;
+        std::string diamond_err;
+        EXPECT_TRUE(PackedScene::CollectReferencedScenePaths(
+                diamond_world, &diamond_refs, &diamond_err))
+                << diamond_err;
+        EXPECT_TRUE(diamond_err.empty());
+        EXPECT_TRUE(diamond_refs.contains(ResolveAbsoluteResourcePath(shared_leaf)));
+        EXPECT_TRUE(diamond_refs.contains(ResolveAbsoluteResourcePath(left_branch)));
+        EXPECT_TRUE(diamond_refs.contains(ResolveAbsoluteResourcePath(right_branch)));
+
+        Ref<PackedScene> loaded_diamond = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(
+                        diamond_world, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(loaded_diamond.IsValid());
+        std::string cycle_chain;
+        EXPECT_FALSE(PackedScene::HasSceneDependencyCycleForSaveTarget(
+                snapshot_path, loaded_diamond, &cycle_chain))
+                << cycle_chain;
+        EXPECT_TRUE(ResourceSaver::Save(loaded_diamond, snapshot_path));
+        EXPECT_TRUE(ResourceLoader::Load(
+                            snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+    }
+
+    // 6. Unsaved in-memory PackedScene (path not yet on disk) remains valid for cycle queries
+    //    and dependency scans, while still catching an in-memory cycle.
+    {
+        auto* unsaved_root = Object::New<Node3D>();
+        unsaved_root->SetName("Unsaved");
+        auto unsaved_scene = MakeRef<PackedScene>();
+        ASSERT_TRUE(unsaved_scene->Pack(unsaved_root));
+        Object::Delete(unsaved_root);
+        unsaved_scene->SetPathWithoutCache("res://p22_8_dep_validation/NeverSaved.jscn");
+
+        std::unordered_set<std::string> unsaved_refs;
+        std::string unsaved_err;
+        EXPECT_TRUE(PackedScene::CollectReferencedScenePaths(
+                unsaved_scene, &unsaved_refs, &unsaved_err))
+                << unsaved_err;
+        EXPECT_FALSE(PackedScene::WouldCreateSceneDependencyCycle(
+                snapshot_path, unsaved_scene, nullptr));
+        EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle(
+                "res://p22_8_dep_validation/NeverSaved.jscn", unsaved_scene, nullptr));
+    }
+}
+
+TEST_F(TestResourceFormatScene,
+       p22_9_save_and_dependency_scan_reject_missing_direct_deps_and_unresolved_instance_refs) {
+    using namespace gobot;
+
+    const std::filesystem::path root_dir(project_settings.GetProjectPath());
+    const std::filesystem::path base_dir = root_dir / "p22_9_direct_and_ref_validation";
+    std::error_code ec;
+    std::filesystem::remove_all(base_dir, ec);
+    std::filesystem::create_directories(base_dir / "sub", ec);
+    ASSERT_FALSE(ec);
+    struct ScopedDirCleanup {
+        std::filesystem::path dir;
+        ~ScopedDirCleanup() {
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{base_dir};
+
+    auto read_bytes = [&](const std::string& res_path) -> std::string {
+        std::ifstream in(project_settings.GlobalizePath(res_path), std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    auto write_text = [&](const std::string& res_path, const std::string& content) {
+        const std::filesystem::path disk_path(project_settings.GlobalizePath(res_path));
+        std::filesystem::create_directories(disk_path.parent_path(), ec);
+        std::ofstream out(disk_path, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.is_open()) << disk_path;
+        out << content;
+        ASSERT_TRUE(out.good());
+    };
+    auto save_simple_scene = [&](const std::string& res_path,
+                                 const std::string& root_name,
+                                 const std::vector<std::string>& child_scene_paths) {
+        auto* root = Object::New<Node3D>();
+        root->SetName(root_name);
+        for (std::size_t i = 0; i < child_scene_paths.size(); ++i) {
+            Ref<PackedScene> child_asset = dynamic_pointer_cast<PackedScene>(
+                    ResourceLoader::Load(
+                            child_scene_paths[i], "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+            ASSERT_TRUE(child_asset.IsValid()) << child_scene_paths[i];
+            child_asset->SetPathWithoutCache(child_scene_paths[i]);
+            Node* inst = child_asset->Instantiate();
+            ASSERT_NE(inst, nullptr);
+            inst->SetName(i == 0 ? "Hand" : ("Child_" + std::to_string(i)));
+            inst->SetSceneInstance(child_asset);
+            root->AddChild(inst);
+        }
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        ASSERT_TRUE(ResourceSaver::Save(packed, res_path));
+        Object::Delete(root);
+    };
+
+    const std::string hand_path = "res://p22_9_direct_and_ref_validation/Hand.jscn";
+    const std::string robot_path = "res://p22_9_direct_and_ref_validation/sub/Robot.jscn";
+    const std::string world_path = "res://p22_9_direct_and_ref_validation/World.jscn";
+    const std::string snapshot_path = "res://p22_9_direct_and_ref_validation/Snapshot.jscn";
+    const std::string ext_mat_path = "res://p22_9_direct_and_ref_validation/ExtMat.jres";
+    const std::string target_jres_path = "res://p22_9_direct_and_ref_validation/TargetMesh.jres";
+
+    save_simple_scene(hand_path, "Hand", {});
+    save_simple_scene(robot_path, "Robot", {hand_path});
+    save_simple_scene(world_path, "World", {robot_path});
+
+    auto ext_mat = MakeRef<PBRMaterial3D>();
+    ext_mat->SetRoughness(0.35f);
+    ext_mat->SetPathWithoutCache(ext_mat_path);
+    ASSERT_TRUE(ResourceSaver::Save(ext_mat, ext_mat_path));
+
+    auto target_mesh_baseline = MakeRef<BoxMesh>();
+    ASSERT_TRUE(ResourceSaver::Save(target_mesh_baseline, target_jres_path));
+    const std::string target_jres_bytes_before = read_bytes(target_jres_path);
+
+    const std::string hand_bytes_before = read_bytes(hand_path);
+    const std::string robot_bytes_before = read_bytes(robot_path);
+
+    // Pack World -> Robot -> Hand in memory while all assets are healthy.
+    Ref<PackedScene> loaded_world = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(loaded_world.IsValid());
+    Node* live_world = loaded_world->Instantiate();
+    ASSERT_NE(live_world, nullptr);
+    auto packed_world = MakeRef<PackedScene>();
+    ASSERT_TRUE(packed_world->Pack(live_world, PackedScene::PackMode::Authoring));
+    Object::Delete(live_world);
+
+    auto assert_world_save_rejected = [&](const std::string& label, bool expect_robot_scan_complete) {
+        SCOPED_TRACE(label);
+        write_text(snapshot_path, hand_bytes_before);
+        ASSERT_TRUE(ResourceLoader::Load(
+                            snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+
+        std::unordered_set<std::string> refs;
+        std::string scan_err;
+        const bool complete = PackedScene::CollectReferencedScenePaths(robot_path, &refs, &scan_err);
+        EXPECT_EQ(complete, expect_robot_scan_complete) << scan_err;
+        if (!expect_robot_scan_complete) {
+            EXPECT_FALSE(scan_err.empty());
+        }
+
+        std::string cycle_chain;
+        EXPECT_TRUE(PackedScene::HasSceneDependencyCycleForSaveTarget(
+                snapshot_path, packed_world, &cycle_chain));
+        EXPECT_FALSE(cycle_chain.empty());
+
+        EXPECT_FALSE(ResourceSaver::Save(packed_world, snapshot_path));
+        EXPECT_EQ(read_bytes(snapshot_path), hand_bytes_before);
+        EXPECT_TRUE(ResourceLoader::Load(
+                            snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+    };
+
+    // 1. Direct referenced scene file (Robot.jscn) moved away from disk -> save MUST fail and preserve target.
+    std::filesystem::rename(
+            project_settings.GlobalizePath(robot_path), base_dir / "MovedRobot.jscn", ec);
+    ASSERT_FALSE(ec);
+    EXPECT_TRUE(PackedScene::WouldDependencyPathCreateSceneCycle(snapshot_path, robot_path));
+    EXPECT_FALSE(PackedScene::WouldDependencyPathCreateSceneCycle(
+            snapshot_path, robot_path, nullptr, false));
+    assert_world_save_rejected("direct_missing_plain_scene", true);
+
+    std::filesystem::rename(
+            base_dir / "MovedRobot.jscn", project_settings.GlobalizePath(robot_path), ec);
+    ASSERT_FALSE(ec);
+
+    // 2. Direct referenced scene symlink moved away while its physical target still exists -> save MUST fail.
+    const std::string link_robot_path = "res://p22_9_direct_and_ref_validation/LinkRobot.jscn";
+    std::filesystem::create_symlink(
+            "sub/Robot.jscn", project_settings.GlobalizePath(link_robot_path), ec);
+    if (!ec) {
+        Ref<PackedScene> link_robot = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(
+                        link_robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(link_robot.IsValid());
+        link_robot->SetPathWithoutCache(link_robot_path);
+
+        auto* link_world = Object::New<Node3D>();
+        link_world->SetName("LinkWorld");
+        Node* inst = link_robot->Instantiate();
+        ASSERT_NE(inst, nullptr);
+        inst->SetSceneInstance(link_robot);
+        link_world->AddChild(inst);
+        auto packed_link_world = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_link_world->Pack(link_world, PackedScene::PackMode::Authoring));
+        Object::Delete(link_world);
+
+        std::filesystem::rename(
+                project_settings.GlobalizePath(link_robot_path), base_dir / "MovedLinkRobot.jscn", ec);
+        ASSERT_FALSE(ec);
+
+        write_text(snapshot_path, hand_bytes_before);
+        std::string link_chain;
+        EXPECT_TRUE(PackedScene::HasSceneDependencyCycleForSaveTarget(
+                snapshot_path, packed_link_world, &link_chain));
+        EXPECT_FALSE(link_chain.empty());
+        EXPECT_FALSE(ResourceSaver::Save(packed_link_world, snapshot_path));
+        EXPECT_EQ(read_bytes(snapshot_path), hand_bytes_before);
+        EXPECT_TRUE(ResourceLoader::Load(
+                            snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+        std::filesystem::remove(base_dir / "MovedLinkRobot.jscn", ec);
+    }
+
+    // 3. Direct missing external .jres dependency when saving a .jres resource -> save MUST fail.
+    {
+        auto mesh_with_ext_mat = MakeRef<BoxMesh>();
+        mesh_with_ext_mat->SetMaterial(ext_mat);
+        std::filesystem::rename(
+                project_settings.GlobalizePath(ext_mat_path), base_dir / "MovedExtMat.jres", ec);
+        ASSERT_FALSE(ec);
+
+        EXPECT_FALSE(ResourceSaver::Save(mesh_with_ext_mat, target_jres_path));
+        EXPECT_EQ(read_bytes(target_jres_path), target_jres_bytes_before);
+        EXPECT_TRUE(ResourceLoader::Load(
+                            target_jres_path, "BoxMesh", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+
+        std::filesystem::rename(
+                base_dir / "MovedExtMat.jres", project_settings.GlobalizePath(ext_mat_path), ec);
+        ASSERT_FALSE(ec);
+        EXPECT_TRUE(ResourceSaver::Save(mesh_with_ext_mat, target_jres_path));
+        EXPECT_TRUE(ResourceLoader::Load(
+                            target_jres_path, "BoxMesh", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+    }
+
+    // 4. Unresolved instance ExtResource ID in Robot.jscn (exact mismatch between __EXT_RESOURCES__ and __NODES__).
+    {
+        Json wrong_id = Json::parse(robot_bytes_before);
+        ASSERT_TRUE(wrong_id["__EXT_RESOURCES__"].is_array());
+        ASSERT_FALSE(wrong_id["__EXT_RESOURCES__"].empty());
+        wrong_id["__EXT_RESOURCES__"][0]["__ID__"] =
+                "changed_" + wrong_id["__EXT_RESOURCES__"][0]["__ID__"].get<std::string>();
+        write_text(robot_path, wrong_id.dump(2));
+        assert_world_save_rejected("unresolved_ext_resource_instance_id", false);
+    }
+
+    // 5. Malformed instance reference strings / non-string / SubResource mismatch / RESOURCE target / v5 instance+properties.
+    {
+        Json empty_id = Json::parse(robot_bytes_before);
+        empty_id["__NODES__"][1]["instance"] = "ExtResource()";
+        write_text(robot_path, empty_id.dump(2));
+        assert_world_save_rejected("malformed_empty_ext_resource_id", false);
+    }
+    {
+        Json trailing = Json::parse(robot_bytes_before);
+        trailing["__NODES__"][1]["instance"] =
+                trailing["__NODES__"][1]["instance"].get<std::string>() + "trailing";
+        write_text(robot_path, trailing.dump(2));
+        assert_world_save_rejected("malformed_trailing_ext_resource_ref", false);
+    }
+    {
+        Json non_string = Json::parse(robot_bytes_before);
+        non_string["__NODES__"][1]["instance"] = 42;
+        write_text(robot_path, non_string.dump(2));
+        assert_world_save_rejected("malformed_non_string_instance_ref", false);
+    }
+    {
+        Json missing_sub = Json::parse(robot_bytes_before);
+        missing_sub["__NODES__"][1]["instance"] = "SubResource(missing_sub)";
+        write_text(robot_path, missing_sub.dump(2));
+        assert_world_save_rejected("missing_sub_resource_instance_ref", false);
+    }
+    {
+        Json wrong_sub_type = Json::parse(robot_bytes_before);
+        wrong_sub_type["__SUB_RESOURCES__"] = Json::array({
+                {{"__ID__", "mat_sub"}, {"__TYPE__", "PBRMaterial3D"}}
+        });
+        wrong_sub_type["__NODES__"][1]["instance"] = "SubResource(mat_sub)";
+        write_text(robot_path, wrong_sub_type.dump(2));
+        assert_world_save_rejected("non_packed_scene_sub_resource_instance_ref", false);
+    }
+    {
+        Json dup_sub = Json::parse(robot_bytes_before);
+        dup_sub["__SUB_RESOURCES__"] = Json::array({
+                {{"__ID__", "dup_sub"}, {"__TYPE__", "PBRMaterial3D"}},
+                {{"__ID__", "dup_sub"}, {"__TYPE__", "PBRMaterial3D"}}
+        });
+        write_text(robot_path, dup_sub.dump(2));
+        assert_world_save_rejected("duplicate_sub_resource_id", false);
+    }
+    {
+        Json resource_target = Json::parse(robot_bytes_before);
+        resource_target["__EXT_RESOURCES__"][0]["__PATH__"] = ext_mat_path;
+        resource_target["__EXT_RESOURCES__"][0]["__TYPE__"] = "PBRMaterial3D";
+        write_text(robot_path, resource_target.dump(2));
+        assert_world_save_rejected("instance_pointing_to_jres_resource", false);
+    }
+    {
+        Json instance_with_props = Json::parse(robot_bytes_before);
+        instance_with_props["__NODES__"][1]["properties"] = Json::object();
+        write_text(robot_path, instance_with_props.dump(2));
+        assert_world_save_rejected("v5_instance_node_with_properties", false);
+    }
+    {
+        // Unresolved Ref<Resource> property on a regular node and on a sub-resource MUST be rejected,
+        // while a plain string property containing "ExtResource(...)" MUST remain valid.
+        Json bad_node_prop = Json::parse(robot_bytes_before);
+        bad_node_prop["__NODES__"].push_back({
+                {"type", "MeshInstance3D"},
+                {"name", "BadMesh"},
+                {"parent", 0},
+                {"properties", {{"material", "ExtResource(missing_mat_id)"}}}
+        });
+        write_text(robot_path, bad_node_prop.dump(2));
+        assert_world_save_rejected("unresolved_node_ref_property_ext_id", false);
+
+        Json bad_sub_prop = Json::parse(robot_bytes_before);
+        bad_sub_prop["__SUB_RESOURCES__"] = Json::array({
+                {{"__ID__", "box_1"}, {"__TYPE__", "BoxMesh"}, {"material", "SubResource(missing_sub_mat)"}}
+        });
+        write_text(robot_path, bad_sub_prop.dump(2));
+        assert_world_save_rejected("unresolved_sub_resource_ref_property_id", false);
+
+        Json literal_string_prop = Json::parse(robot_bytes_before);
+        literal_string_prop["__NODES__"][0]["properties"]["semantic_label"] =
+                "ExtResource(literal_string_label)";
+        write_text(robot_path, literal_string_prop.dump(2));
+        std::unordered_set<std::string> str_refs;
+        std::string str_err;
+        EXPECT_TRUE(PackedScene::CollectReferencedScenePaths(robot_path, &str_refs, &str_err))
+                << str_err;
+        EXPECT_TRUE(ResourceSaver::Save(packed_world, snapshot_path));
+        EXPECT_TRUE(ResourceLoader::Load(
+                            snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+    }
+
+    // 6. Restoring valid Robot.jscn succeeds and preserves unsaved in-memory root queries.
+    write_text(robot_path, robot_bytes_before);
+    {
+        std::unordered_set<std::string> refs;
+        std::string scan_err;
+        EXPECT_TRUE(PackedScene::CollectReferencedScenePaths(robot_path, &refs, &scan_err)) << scan_err;
+        EXPECT_TRUE(ResourceSaver::Save(packed_world, snapshot_path));
+        EXPECT_TRUE(ResourceLoader::Load(
+                            snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+
+        auto* unsaved_root = Object::New<Node3D>();
+        unsaved_root->SetName("UnsavedRoot");
+        auto unsaved_scene = MakeRef<PackedScene>();
+        ASSERT_TRUE(unsaved_scene->Pack(unsaved_root));
+        Object::Delete(unsaved_root);
+        unsaved_scene->SetPathWithoutCache("res://p22_9_direct_and_ref_validation/NeverSaved.jscn");
+
+        std::unordered_set<std::string> unsaved_refs;
+        std::string unsaved_err;
+        EXPECT_TRUE(PackedScene::CollectReferencedScenePaths(
+                unsaved_scene, &unsaved_refs, &unsaved_err))
+                << unsaved_err;
+        EXPECT_FALSE(PackedScene::WouldCreateSceneDependencyCycle(snapshot_path, unsaved_scene));
+        EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle(
+                "res://p22_9_direct_and_ref_validation/NeverSaved.jscn", unsaved_scene));
+    }
+}
+
+TEST_F(TestResourceFormatScene,
+       p22_10_unified_document_validation_rejects_ref_type_mismatches_and_bad_structure) {
+    using namespace gobot;
+
+    const std::string dir = "res://p22_10_unified_validation";
+    const std::filesystem::path global_dir = project_settings.GlobalizePath(dir);
+    {
+        std::error_code pre_ec;
+        std::filesystem::remove_all(global_dir, pre_ec);
+    }
+    struct DirCleanupGuard {
+        std::filesystem::path path;
+        ~DirCleanupGuard() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    } dir_cleanup{global_dir};
+    const std::string hand_path = dir + "/Hand.jscn";
+    const std::string robot_path = dir + "/sub/Robot.jscn";
+    const std::string snapshot_path = dir + "/Snapshot.jscn";
+    const std::string mat_path = dir + "/material.jres";
+    const std::string box_path = dir + "/box.jres";
+    const std::string target_jres_path = dir + "/target.jres";
+
+    auto read_bytes = [&](const std::string& res_path) -> std::string {
+        std::ifstream in(project_settings.GlobalizePath(res_path), std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    auto write_text = [&](const std::string& res_path, const std::string& text) {
+        const std::string global = project_settings.GlobalizePath(res_path);
+        std::error_code dir_ec;
+        std::filesystem::create_directories(std::filesystem::path(global).parent_path(), dir_ec);
+        std::ofstream out(global, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.is_open()) << global;
+        out << text;
+        ASSERT_TRUE(out.good());
+    };
+
+    // Build Hand.jscn -> Robot.jscn -> World in memory.
+    {
+        auto* hand = Object::New<Node3D>();
+        hand->SetName("Hand");
+        auto packed_hand = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_hand->Pack(hand));
+        Object::Delete(hand);
+        ASSERT_TRUE(ResourceSaver::Save(packed_hand, hand_path));
+    }
+    {
+        Ref<PackedScene> hand_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(hand_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(hand_asset.IsValid());
+        hand_asset->SetPathWithoutCache(hand_path);
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        Node* hand_inst = hand_asset->Instantiate();
+        ASSERT_NE(hand_inst, nullptr);
+        hand_inst->SetSceneInstance(hand_asset);
+        robot->AddChild(hand_inst);
+        auto packed_robot = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_robot->Pack(robot));
+        Object::Delete(robot);
+        ASSERT_TRUE(ResourceSaver::Save(packed_robot, robot_path));
+    }
+
+    Ref<PackedScene> packed_world = MakeRef<PackedScene>();
+    {
+        Ref<PackedScene> robot_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(robot_asset.IsValid());
+        robot_asset->SetPathWithoutCache(robot_path);
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+        Node* robot_inst = robot_asset->Instantiate();
+        ASSERT_NE(robot_inst, nullptr);
+        robot_inst->SetSceneInstance(robot_asset);
+        world->AddChild(robot_inst);
+        ASSERT_TRUE(packed_world->Pack(world));
+        Object::Delete(world);
+    }
+
+    const std::string hand_bytes = read_bytes(hand_path);
+    const std::string robot_bytes = read_bytes(robot_path);
+    ASSERT_FALSE(hand_bytes.empty());
+    ASSERT_FALSE(robot_bytes.empty());
+
+    auto assert_world_save_rejected = [&](const std::string& label) {
+        SCOPED_TRACE(label);
+        write_text(snapshot_path, hand_bytes);
+        ASSERT_TRUE(ResourceLoader::Load(
+                            snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+
+        std::unordered_set<std::string> refs;
+        std::string scan_err;
+        EXPECT_FALSE(PackedScene::CollectReferencedScenePaths(robot_path, &refs, &scan_err))
+                << label;
+        EXPECT_FALSE(scan_err.empty()) << label;
+
+        EXPECT_FALSE(ResourceSaver::Save(packed_world, snapshot_path)) << label;
+        EXPECT_EQ(read_bytes(snapshot_path), hand_bytes) << label;
+        EXPECT_TRUE(ResourceLoader::Load(
+                            snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid())
+                << label;
+    };
+
+    // 1. Direct external .jres replaced with incompatible resource type (BoxMesh instead of Material).
+    {
+        auto mat = MakeRef<PBRMaterial3D>();
+        mat->SetPathWithoutCache(mat_path);
+        ASSERT_TRUE(ResourceSaver::Save(mat, mat_path));
+
+        auto box = MakeRef<BoxMesh>();
+        ASSERT_TRUE(ResourceSaver::Save(box, target_jres_path));
+        ASSERT_TRUE(ResourceLoader::Load(
+                            target_jres_path, "BoxMesh", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+        const std::string target_bytes_before = read_bytes(target_jres_path);
+
+        // Overwrite material.jres with a valid BoxMesh.jres; saving BoxMesh referencing it MUST fail.
+        ASSERT_TRUE(ResourceSaver::Save(MakeRef<BoxMesh>(), mat_path));
+        box->SetMaterial(mat);
+        EXPECT_FALSE(ResourceSaver::Save(box, target_jres_path));
+        EXPECT_EQ(read_bytes(target_jres_path), target_bytes_before);
+        auto reloaded_box = dynamic_pointer_cast<BoxMesh>(ResourceLoader::Load(
+                target_jres_path, "BoxMesh", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(reloaded_box.IsValid());
+        EXPECT_FALSE(reloaded_box->GetMaterial().IsValid());
+
+        // Same when referenced via a scene MeshInstance3D's built-in sub-resource BoxMesh with ReplaceSubResourcePaths:
+        // failed save must also leave sub-resource identity untouched.
+        auto sub_box = MakeRef<BoxMesh>();
+        sub_box->SetMaterial(mat);
+        const std::string sub_id_before = sub_box->GetUniqueId();
+        const std::string sub_path_before = sub_box->GetPath();
+        auto* mesh_root = Object::New<MeshInstance3D>();
+        mesh_root->SetName("MeshRoot");
+        mesh_root->SetMesh(sub_box);
+        auto mesh_scene = MakeRef<PackedScene>();
+        ASSERT_TRUE(mesh_scene->Pack(mesh_root));
+        Object::Delete(mesh_root);
+
+        write_text(snapshot_path, hand_bytes);
+        EXPECT_FALSE(ResourceSaver::Save(
+                mesh_scene, snapshot_path, ResourceSaverFlags::ReplaceSubResourcePaths));
+        EXPECT_EQ(read_bytes(snapshot_path), hand_bytes);
+        EXPECT_EQ(sub_box->GetUniqueId(), sub_id_before);
+        EXPECT_EQ(sub_box->GetPath(), sub_path_before);
+
+        // Restoring a compatible Material allows saving both .jres and .jscn cleanly.
+        ASSERT_TRUE(ResourceSaver::Save(MakeRef<PBRMaterial3D>(), mat_path));
+        EXPECT_TRUE(ResourceSaver::Save(box, target_jres_path));
+        EXPECT_TRUE(ResourceLoader::Load(
+                            target_jres_path, "BoxMesh", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+        EXPECT_TRUE(ResourceSaver::Save(mesh_scene, snapshot_path));
+        EXPECT_TRUE(ResourceLoader::Load(
+                            snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+    }
+
+    // 2. Transitive .jres type mismatch (Robot.jscn -> box.jres -> material.jres replaced with SphereShape3D).
+    {
+        auto mat = MakeRef<PBRMaterial3D>();
+        mat->SetPathWithoutCache(mat_path);
+        ASSERT_TRUE(ResourceSaver::Save(mat, mat_path));
+        auto box = MakeRef<BoxMesh>();
+        box->SetMaterial(mat);
+        ASSERT_TRUE(ResourceSaver::Save(box, box_path));
+
+        Json doc = Json::parse(robot_bytes);
+        doc["__EXT_RESOURCES__"].push_back({
+                {"__ID__", "box_ext"},
+                {"__TYPE__", "BoxMesh"},
+                {"__PATH__", box_path}
+        });
+        doc["__NODES__"].push_back({
+                {"type", "MeshInstance3D"},
+                {"name", "Visual"},
+                {"parent", 0},
+                {"properties", {{"mesh", "ExtResource(box_ext)"}}}
+        });
+        write_text(robot_path, doc.dump(2));
+
+        // Healthy chain succeeds.
+        EXPECT_TRUE(ResourceSaver::Save(packed_world, snapshot_path));
+        EXPECT_TRUE(ResourceLoader::Load(
+                            snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+
+        // Replace leaf material.jres with CylinderShape3D -> transitive type mismatch MUST be rejected.
+        ASSERT_TRUE(ResourceSaver::Save(MakeRef<CylinderShape3D>(), mat_path));
+        assert_world_save_rejected("transitive_jres_material_replaced_with_shape");
+        ASSERT_TRUE(ResourceSaver::Save(MakeRef<PBRMaterial3D>(), mat_path));
+    }
+
+    // 3. External PackedScene ID referenced by a Material property (both shared with instance and standalone).
+    {
+        Json doc = Json::parse(robot_bytes);
+        doc["__NODES__"].push_back({
+                {"type", "MeshInstance3D"},
+                {"parent", 0},
+                {"name", "Mesh"},
+                {"properties", {{"material", doc["__NODES__"][1]["instance"]}}}
+        });
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected("shared_ext_packed_scene_referenced_as_material");
+    }
+    {
+        // Even without any instance node and with a misleading __TYPE__="PBRMaterial3D" in __EXT_RESOURCES__,
+        // the on-disk target Hand.jscn is a PackedScene and MUST be rejected for MeshInstance3D.material.
+        Json doc = {
+                {"__VERSION__", kSceneDocumentCurrentVersion},
+                {"__META_TYPE__", "SCENE"},
+                {"__TYPE__", "PackedScene"},
+                {"__EXT_RESOURCES__", {{
+                        {"__ID__", "lying_mat"},
+                        {"__TYPE__", "PBRMaterial3D"},
+                        {"__PATH__", hand_path}
+                }}},
+                {"__NODES__", {
+                        {{"type", "Node3D"}, {"name", "Robot"}, {"parent", -1}},
+                        {{"type", "MeshInstance3D"},
+                         {"name", "Mesh"},
+                         {"parent", 0},
+                         {"properties", {{"material", "ExtResource(lying_mat)"}}}}
+                }}
+        };
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected("standalone_ext_packed_scene_referenced_as_material");
+    }
+
+    // 4. Sub-resource type mismatch and diamond cache hit with stricter required_types.
+    {
+        Json doc = Json::parse(robot_bytes);
+        doc["__SUB_RESOURCES__"] = Json::array({
+                {{"__ID__", "shape_sub"}, {"__TYPE__", "CylinderShape3D"}}
+        });
+        doc["__NODES__"].push_back({
+                {"type", "MeshInstance3D"},
+                {"parent", 0},
+                {"name", "BadSubMatMesh"},
+                {"properties", {{"material", "SubResource(shape_sub)"}}}
+        });
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected("sub_resource_shape_referenced_as_material");
+    }
+    {
+        // Diamond DAG: Hand.jscn references box.jres as Mesh (valid, populates completed cache),
+        // then Robot.jscn references the same box.jres as Material (incompatible on cache hit).
+        Json hand_with_box = {
+                {"__VERSION__", kSceneDocumentCurrentVersion},
+                {"__META_TYPE__", "SCENE"},
+                {"__TYPE__", "PackedScene"},
+                {"__EXT_RESOURCES__", {{
+                        {"__ID__", "box_ref"},
+                        {"__TYPE__", "BoxMesh"},
+                        {"__PATH__", box_path}
+                }}},
+                {"__NODES__", {
+                        {{"type", "MeshInstance3D"},
+                         {"name", "Hand"},
+                         {"parent", -1},
+                         {"properties", {{"mesh", "ExtResource(box_ref)"}}}}
+                }}
+        };
+        write_text(hand_path, hand_with_box.dump(2));
+
+        Json robot_diamond = Json::parse(robot_bytes);
+        robot_diamond["__EXT_RESOURCES__"].push_back({
+                {"__ID__", "box_as_mat"},
+                {"__TYPE__", "PBRMaterial3D"},
+                {"__PATH__", box_path}
+        });
+        robot_diamond["__NODES__"].push_back({
+                {"type", "MeshInstance3D"},
+                {"name", "DiamondMesh"},
+                {"parent", 0},
+                {"properties", {{"material", "ExtResource(box_as_mat)"}}}
+        });
+        write_text(robot_path, robot_diamond.dump(2));
+        assert_world_save_rejected("diamond_cache_hit_rejects_incompatible_required_type");
+        write_text(hand_path, hand_bytes);
+    }
+
+    // 5. Shared structural validation (parent index, hierarchy cycles/roots, parent_subpath, node/sub types, MatrixData).
+    {
+        Json bad_parent = Json::parse(robot_bytes);
+        bad_parent["__NODES__"][1]["parent"] = 999;
+        write_text(robot_path, bad_parent.dump(2));
+        assert_world_save_rejected("parent_index_out_of_range");
+    }
+    {
+        Json overflow_parent = Json::parse(robot_bytes);
+        overflow_parent["__NODES__"][1]["parent"] = std::uint64_t{4294967296ULL};
+        write_text(robot_path, overflow_parent.dump(2));
+        assert_world_save_rejected("parent_index_uint64_overflow");
+    }
+    {
+        Json parent_cycle = Json::parse(robot_bytes);
+        parent_cycle["__NODES__"][0]["parent"] = 1;
+        parent_cycle["__NODES__"][1]["parent"] = 0;
+        write_text(robot_path, parent_cycle.dump(2));
+        assert_world_save_rejected("parent_hierarchy_cycle");
+    }
+    {
+        Json two_roots = Json::parse(robot_bytes);
+        two_roots["__NODES__"][1]["parent"] = -1;
+        write_text(robot_path, two_roots.dump(2));
+        assert_world_save_rejected("multiple_root_nodes");
+    }
+    {
+        Json bad_subpath = Json::parse(robot_bytes);
+        bad_subpath["__NODES__"].push_back({
+                {"type", "Node3D"},
+                {"name", "LocalBad"},
+                {"parent", 1},
+                {"parent_subpath", "arm/../wrist"}
+        });
+        write_text(robot_path, bad_subpath.dump(2));
+        assert_world_save_rejected("invalid_parent_subpath_dotdot");
+    }
+    {
+        Json missing_subpath = Json::parse(robot_bytes);
+        missing_subpath["__NODES__"].push_back({
+                {"type", "Node3D"},
+                {"name", "LocalMissingSubpath"},
+                {"parent", 1}
+        });
+        write_text(robot_path, missing_subpath.dump(2));
+        assert_world_save_rejected("missing_parent_subpath_under_instance");
+    }
+    {
+        Json non_inst_subpath = Json::parse(robot_bytes);
+        non_inst_subpath["__NODES__"].push_back({
+                {"type", "Node3D"},
+                {"name", "BadNonInstanceSubpath"},
+                {"parent", 0},
+                {"parent_subpath", "."}
+        });
+        write_text(robot_path, non_inst_subpath.dump(2));
+        assert_world_save_rejected("parent_subpath_under_non_instance");
+    }
+    {
+        Json non_node_type = Json::parse(robot_bytes);
+        non_node_type["__NODES__"].push_back({
+                {"type", "BoxMesh"},
+                {"name", "NotANode"},
+                {"parent", 0}
+        });
+        write_text(robot_path, non_node_type.dump(2));
+        assert_world_save_rejected("non_node_class_in_nodes");
+    }
+    {
+        Json non_res_sub = Json::parse(robot_bytes);
+        non_res_sub["__SUB_RESOURCES__"] = Json::array({
+                {{"__ID__", "bad_sub"}, {"__TYPE__", "Node3D"}}
+        });
+        write_text(robot_path, non_res_sub.dump(2));
+        assert_world_save_rejected("non_resource_class_in_sub_resources");
+    }
+    {
+        Json bad_vec_dims = Json::parse(robot_bytes);
+        bad_vec_dims["__NODES__"][0]["properties"]["position"] = {
+                {"matrix_data", {{"rows", 2}, {"cols", 1}, {"storage", {1.0, 2.0}}}}
+        };
+        write_text(robot_path, bad_vec_dims.dump(2));
+        assert_world_save_rejected("fixed_vector3_wrong_matrix_dimensions");
+    }
+
+    // 6. Direct and symlinked .jres self-cycle MUST be rejected without modifying the existing file.
+    {
+        auto self_box = MakeRef<BoxMesh>();
+        ASSERT_TRUE(ResourceSaver::Save(self_box, target_jres_path));
+        const std::string target_bytes_before = read_bytes(target_jres_path);
+
+        auto self_mat = MakeRef<PBRMaterial3D>();
+        self_mat->SetPathWithoutCache(target_jres_path);
+        self_box->SetMaterial(self_mat);
+        EXPECT_FALSE(ResourceSaver::Save(self_box, target_jres_path));
+        EXPECT_EQ(read_bytes(target_jres_path), target_bytes_before);
+
+        const std::string sym_path = dir + "/sym_to_target.jres";
+        std::error_code sym_ec;
+        std::filesystem::create_symlink(
+                "target.jres", project_settings.GlobalizePath(sym_path), sym_ec);
+        ASSERT_FALSE(sym_ec);
+        auto sym_mat = MakeRef<PBRMaterial3D>();
+        sym_mat->SetPathWithoutCache(sym_path);
+        self_box->SetMaterial(sym_mat);
+        EXPECT_FALSE(ResourceSaver::Save(self_box, target_jres_path));
+        EXPECT_EQ(read_bytes(target_jres_path), target_bytes_before);
+    }
+
+    // 7. Restoring clean Robot.jscn succeeds cleanly and instantiates.
+    write_text(robot_path, robot_bytes);
+    EXPECT_TRUE(ResourceSaver::Save(packed_world, snapshot_path));
+    {
+        Ref<PackedScene> reloaded = dynamic_pointer_cast<PackedScene>(ResourceLoader::Load(
+                snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(reloaded.IsValid());
+        Node* instantiated = reloaded->Instantiate();
+        ASSERT_NE(instantiated, nullptr);
+        EXPECT_NE(instantiated->GetNodeOrNull(NodePath("Robot/Hand")), nullptr);
+        Object::Delete(instantiated);
+    }
+}
+
+TEST_F(TestResourceFormatScene,
+       p22_11_readonly_properties_and_embedded_packed_scene_rejected_with_instantiate_checks) {
+    using namespace gobot;
+
+    const std::string dir = "res://p22_11_readonly_and_embedded_scene";
+    const std::filesystem::path global_dir = project_settings.GlobalizePath(dir);
+    {
+        std::error_code pre_ec;
+        std::filesystem::remove_all(global_dir, pre_ec);
+    }
+    struct DirCleanupGuard {
+        std::filesystem::path path;
+        ~DirCleanupGuard() {
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(path, cleanup_ec);
+        }
+    } cleanup_guard{global_dir};
+
+    const std::string hand_path = dir + "/Hand.jscn";
+    const std::string robot_path = dir + "/Robot.jscn";
+    const std::string snapshot_path = dir + "/Snapshot.jscn";
+    const std::string mat_path = dir + "/Mat.jres";
+    const std::string target_jres_path = dir + "/TargetMesh.jres";
+    const std::string bad_scene_jres_path = dir + "/BadSceneRes.jres";
+
+    auto read_bytes = [&](const std::string& res_path) -> std::string {
+        std::ifstream in(project_settings.GlobalizePath(res_path), std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    auto write_text = [&](const std::string& res_path, const std::string& text) {
+        const std::filesystem::path p(project_settings.GlobalizePath(res_path));
+        std::error_code ec;
+        std::filesystem::create_directories(p.parent_path(), ec);
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.is_open()) << p.string();
+        out << text;
+    };
+    auto expect_scene_loads_and_instantiates = [&](const std::string& res_path,
+                                                   const std::string& expected_node_path) {
+        Ref<PackedScene> loaded = dynamic_pointer_cast<PackedScene>(ResourceLoader::Load(
+                res_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(loaded.IsValid()) << res_path;
+        Node* inst = loaded->Instantiate();
+        ASSERT_NE(inst, nullptr) << res_path;
+        if (!expected_node_path.empty()) {
+            EXPECT_NE(inst->GetNodeOrNull(NodePath(expected_node_path)), nullptr)
+                    << res_path << " missing " << expected_node_path;
+        }
+        Object::Delete(inst);
+    };
+
+    // Build valid Hand -> Robot -> World chain plus external Material + BoxMesh .jres files.
+    {
+        auto* hand = Object::New<Node3D>();
+        hand->SetName("Hand");
+        auto* tip = Object::New<Node3D>();
+        tip->SetName("Tip");
+        hand->AddChild(tip);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(hand));
+        ASSERT_TRUE(ResourceSaver::Save(packed, hand_path));
+        Object::Delete(hand);
+    }
+    {
+        Ref<PackedScene> hand_asset = dynamic_pointer_cast<PackedScene>(ResourceLoader::Load(
+                hand_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(hand_asset.IsValid());
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        Node* hand_inst = hand_asset->Instantiate();
+        ASSERT_NE(hand_inst, nullptr);
+        hand_inst->SetSceneInstance(hand_asset);
+        robot->AddChild(hand_inst);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+
+    Ref<PackedScene> packed_world = MakeRef<PackedScene>();
+    {
+        Ref<PackedScene> robot_asset = dynamic_pointer_cast<PackedScene>(ResourceLoader::Load(
+                robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(robot_asset.IsValid());
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+        Node* robot_inst = robot_asset->Instantiate();
+        ASSERT_NE(robot_inst, nullptr);
+        robot_inst->SetSceneInstance(robot_asset);
+        world->AddChild(robot_inst);
+        ASSERT_TRUE(packed_world->Pack(world));
+        Object::Delete(world);
+    }
+
+    const std::string hand_bytes = read_bytes(hand_path);
+    const std::string robot_bytes = read_bytes(robot_path);
+
+    auto assert_world_save_rejected_and_direct_load_rejected = [&](const std::string& label) {
+        SCOPED_TRACE(label);
+        write_text(snapshot_path, hand_bytes);
+        expect_scene_loads_and_instantiates(snapshot_path, "Tip");
+
+        std::unordered_set<std::string> refs;
+        std::string err;
+        EXPECT_FALSE(PackedScene::CollectReferencedScenePaths(robot_path, &refs, &err));
+        EXPECT_FALSE(err.empty());
+        EXPECT_FALSE(ResourceLoader::Load(
+                             robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore)
+                             .IsValid());
+        EXPECT_FALSE(ResourceSaver::Save(packed_world, snapshot_path));
+        EXPECT_EQ(read_bytes(snapshot_path), hand_bytes);
+        expect_scene_loads_and_instantiates(snapshot_path, "Tip");
+    };
+
+    // 1. Read-only properties on scene nodes MUST be rejected uniformly (wrong type, matching type, null).
+    {
+        Json doc = Json::parse(robot_bytes);
+        doc["__NODES__"][0]["properties"]["child_count"] = "one";
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected_and_direct_load_rejected("node_readonly_wrong_type");
+    }
+    {
+        Json doc = Json::parse(robot_bytes);
+        doc["__NODES__"][0]["properties"]["child_count"] = 0;
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected_and_direct_load_rejected("node_readonly_matching_type");
+    }
+    {
+        Json doc = Json::parse(robot_bytes);
+        doc["__NODES__"][0]["properties"]["child_count"] = nullptr;
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected_and_direct_load_rejected("node_readonly_null");
+    }
+    {
+        Json doc = Json::parse(robot_bytes);
+        doc["__NODES__"][0]["properties"]["inside_tree"] = true;
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected_and_direct_load_rejected("node_readonly_inside_tree");
+    }
+
+    // 2. Read-only properties on sub-resources MUST be rejected uniformly (matching type and wrong type).
+    {
+        Json doc = Json::parse(robot_bytes);
+        doc["__SUB_RESOURCES__"] = Json::array({
+                {{"__TYPE__", "BoxMesh"}, {"__ID__", "box_ro"}, {"use_count", 1}}
+        });
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected_and_direct_load_rejected("sub_resource_readonly_matching_type");
+    }
+    {
+        Json doc = Json::parse(robot_bytes);
+        doc["__SUB_RESOURCES__"] = Json::array({
+                {{"__TYPE__", "BoxMesh"}, {"__ID__", "box_ro_bad"}, {"use_count", "one"}}
+        });
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected_and_direct_load_rejected("sub_resource_readonly_wrong_type");
+    }
+
+    // 3. Read-only properties on main __RESOURCE__ documents MUST be rejected on direct load and dependent save.
+    {
+        auto mat = MakeRef<PBRMaterial3D>();
+        mat->SetPathWithoutCache(mat_path);
+        ASSERT_TRUE(ResourceSaver::Save(mat, mat_path));
+        const std::string mat_bytes_clean = read_bytes(mat_path);
+
+        auto box = MakeRef<BoxMesh>();
+        ASSERT_TRUE(ResourceSaver::Save(box, target_jres_path));
+        const std::string target_jres_before = read_bytes(target_jres_path);
+        ASSERT_TRUE(ResourceLoader::Load(
+                            target_jres_path, "BoxMesh", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+
+        Json bad_mat = Json::parse(mat_bytes_clean);
+        bad_mat["__RESOURCE__"]["use_count"] = 1;
+        write_text(mat_path, bad_mat.dump(2));
+
+        EXPECT_FALSE(ResourceLoader::Load(
+                             mat_path, "PBRMaterial3D", ResourceFormatLoader::CacheMode::Ignore)
+                             .IsValid());
+        box->SetMaterial(mat);
+        EXPECT_FALSE(ResourceSaver::Save(box, target_jres_path));
+        EXPECT_EQ(read_bytes(target_jres_path), target_jres_before);
+        EXPECT_TRUE(ResourceLoader::Load(
+                            target_jres_path, "BoxMesh", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+
+        write_text(mat_path, mat_bytes_clean);
+        EXPECT_TRUE(ResourceSaver::Save(box, target_jres_path));
+        Ref<BoxMesh> reloaded_box = dynamic_pointer_cast<BoxMesh>(ResourceLoader::Load(
+                target_jres_path, "BoxMesh", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(reloaded_box.IsValid());
+        EXPECT_TRUE(reloaded_box->GetMaterial().IsValid());
+    }
+
+    // 4. Embedded SubResource PackedScene instances and RESOURCE-kind PackedScene documents MUST be rejected.
+    {
+        Json doc = Json::parse(robot_bytes);
+        doc["__SUB_RESOURCES__"] = Json::array({
+                {{"__TYPE__", "PackedScene"}, {"__ID__", "empty"}}
+        });
+        doc["__NODES__"][1]["instance"] = "SubResource(empty)";
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected_and_direct_load_rejected("empty_sub_resource_packed_scene_instance");
+    }
+    {
+        Json doc = Json::parse(robot_bytes);
+        doc["__SUB_RESOURCES__"] = Json::array({
+                {{"__TYPE__", "PackedScene"}, {"__ID__", "unused_empty"}}
+        });
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected_and_direct_load_rejected("unreferenced_sub_resource_packed_scene");
+    }
+    {
+        Json bad_scene_res = {
+                {"__VERSION__", kSceneDocumentCurrentVersion},
+                {"__META_TYPE__", "RESOURCE"},
+                {"__TYPE__", "PackedScene"},
+                {"__EXT_RESOURCES__", Json::array()},
+                {"__RESOURCE__", Json::object()}
+        };
+        write_text(bad_scene_jres_path, bad_scene_res.dump(2));
+        EXPECT_FALSE(ResourceLoader::Load(
+                             bad_scene_jres_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore)
+                             .IsValid());
+
+        Json doc = Json::parse(robot_bytes);
+        doc["__EXT_RESOURCES__"].push_back({
+                {"__ID__", "bad_scene_res"},
+                {"__TYPE__", "PackedScene"},
+                {"__PATH__", bad_scene_jres_path}
+        });
+        write_text(robot_path, doc.dump(2));
+        assert_world_save_rejected_and_direct_load_rejected("resource_kind_packed_scene_dependency");
+    }
+
+    // 5. Unknown properties remain forward-compatible, and restoring clean Robot.jscn loads and instantiates.
+    {
+        Json doc = Json::parse(robot_bytes);
+        doc["__NODES__"][0]["properties"]["future_unknown_property"] = 12345;
+        write_text(robot_path, doc.dump(2));
+        EXPECT_TRUE(ResourceSaver::Save(packed_world, snapshot_path));
+        expect_scene_loads_and_instantiates(snapshot_path, "Robot/Hand/Tip");
+    }
+    write_text(robot_path, robot_bytes);
+    EXPECT_TRUE(ResourceSaver::Save(packed_world, snapshot_path));
+    expect_scene_loads_and_instantiates(snapshot_path, "Robot/Hand/Tip");
+}
+
+TEST_F(TestResourceFormatScene, p22_12_replace_validates_staged_instance_state_and_preserves_rollback_and_identity) {
+    using namespace gobot;
+    using CacheMode = ResourceFormatLoader::CacheMode;
+
+    const std::string hand_path = "res://p22_12_replace_hand.jscn";
+    const std::string robot_path = "res://p22_12_replace_robot.jscn";
+    const std::string world_path = "res://p22_12_replace_world.jscn";
+    const std::string missing_dep_path = "res://p22_12_missing_dep.jscn";
+    const std::string wrong_type_path = "res://p22_12_wrong_type.jres";
+
+    auto save_hand = [&](bool include_sensor) {
+        auto* hand = Object::New<Node3D>();
+        hand->SetName("Hand");
+        auto* tip = Object::New<Node3D>();
+        tip->SetName("Tip");
+        hand->AddChild(tip);
+        if (include_sensor) {
+            auto* sensor = Object::New<Node3D>();
+            sensor->SetName("Sensor");
+            hand->AddChild(sensor);
+        }
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(hand));
+        Object::Delete(hand);
+        ASSERT_TRUE(ResourceSaver::Save(packed, hand_path));
+    };
+
+    auto read_text = [&](const std::string& res_path) -> std::string {
+        std::ifstream in(project_settings.GlobalizePath(res_path), std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    auto write_text = [&](const std::string& res_path, const std::string& content) {
+        std::ofstream out(project_settings.GlobalizePath(res_path), std::ios::binary | std::ios::trunc);
+        out << content;
+        ASSERT_TRUE(out.good());
+    };
+    auto append_broken_second_instance = [](const std::string& source_bytes,
+                                            const std::string& dep_path) -> std::string {
+        Json doc = Json::parse(source_bytes);
+        doc["__EXT_RESOURCES__"].push_back({
+                {"__ID__", "99"},
+                {"__PATH__", dep_path},
+                {"__TYPE__", "PackedScene"},
+        });
+        doc["__NODES__"].push_back({
+                {"type", "Node3D"},
+                {"name", "BrokenSecond"},
+                {"parent", 0},
+                {"instance", "ExtResource(99)"},
+        });
+        return doc.dump(2);
+    };
+
+    ASSERT_TRUE(ResourceSaver::Save(MakeRef<PhysicsMaterial3D>(), wrong_type_path));
+    ASSERT_FALSE(ResourceCache::Has(wrong_type_path));
+
+    save_hand(false);
+    auto cached_hand = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(hand_path, "PackedScene", CacheMode::Reuse));
+    ASSERT_TRUE(cached_hand.IsValid());
+
+    {
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        Node* hand_inst = cached_hand->Instantiate();
+        ASSERT_NE(hand_inst, nullptr);
+        hand_inst->SetSceneInstance(cached_hand);
+        ASSERT_TRUE(hand_inst->SetPropertyOverride(NodePath("Tip"), "position", Variant(Vector3(1.0, 2.0, 3.0))));
+        robot->AddChild(hand_inst);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        Object::Delete(robot);
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+    }
+
+    auto cached_robot = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(robot_path, "PackedScene", CacheMode::Replace));
+    ASSERT_TRUE(cached_robot.IsValid());
+    ASSERT_EQ(cached_robot->GetState()->GetNodeInstance(1).Get(), cached_hand.Get());
+
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+        Node* robot_inst = cached_robot->Instantiate();
+        ASSERT_NE(robot_inst, nullptr);
+        robot_inst->SetSceneInstance(cached_robot);
+        ASSERT_TRUE(robot_inst->SetPropertyOverride(NodePath("Hand/Tip"), "position", Variant(Vector3(4.0, 5.0, 6.0))));
+        world->AddChild(robot_inst);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(world));
+        Object::Delete(world);
+        ASSERT_TRUE(ResourceSaver::Save(packed, world_path));
+    }
+
+    auto cached_world = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", CacheMode::Replace));
+    ASSERT_TRUE(cached_world.IsValid());
+    ASSERT_EQ(cached_world->GetState()->GetNodeInstance(1).Get(), cached_robot.Get());
+
+    const std::string robot_bytes = read_text(robot_path);
+    const std::string world_bytes = read_text(world_path);
+
+    // 1. Empty the cached Hand state in memory while disk files remain valid.
+    cached_hand->SetState(MakeRef<SceneState>());
+    ASSERT_EQ(cached_hand->GetState()->GetNodeCount(), 0u);
+
+    // CacheMode::Ignore loads a private snapshot without mutating the empty cached Hand.
+    {
+        auto isolated = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(robot_path, "PackedScene", CacheMode::Ignore));
+        ASSERT_TRUE(isolated.IsValid());
+        EXPECT_EQ(cached_hand->GetState()->GetNodeCount(), 0u);
+    }
+
+    // An uncached scene loading with CacheMode::Reuse still rejects the empty cached Hand.
+    {
+        const std::string reuse_robot_path = "res://p22_12_reuse_robot.jscn";
+        write_text(reuse_robot_path, robot_bytes);
+        EXPECT_FALSE(ResourceLoader::Load(reuse_robot_path, "PackedScene", CacheMode::Reuse).IsValid());
+        EXPECT_EQ(cached_hand->GetState()->GetNodeCount(), 0u);
+    }
+
+    // A failed CacheMode::Replace on Robot AFTER Hand has been loaded and staged into the
+    // transaction must roll back without mutating cached Hand/Robot state or pointer identity:
+    // test both a subsequent missing external dependency and a post-staging LoadSceneNodes failure
+    // (after ResolveInspectionScene has inspected staged Hand).
+    {
+        const SceneState* hand_state_before = cached_hand->GetState().Get();
+        const SceneState* robot_state_before = cached_robot->GetState().Get();
+        ASSERT_EQ(cached_robot->GetState()->GetNodeCount(), 2u);
+
+        // (a) Valid first dependency (Hand) stages cleanly, then second external dependency fails to load.
+        write_text(robot_path, append_broken_second_instance(robot_bytes, missing_dep_path));
+        EXPECT_FALSE(ResourceLoader::Load(robot_path, "PackedScene", CacheMode::Replace).IsValid());
+        EXPECT_EQ(cached_hand->GetState().Get(), hand_state_before);
+        EXPECT_EQ(cached_hand->GetState()->GetNodeCount(), 0u);
+        EXPECT_EQ(cached_robot->GetState().Get(), robot_state_before);
+        EXPECT_EQ(cached_robot->GetState()->GetNodeCount(), 2u);
+        EXPECT_EQ(cached_robot->GetState()->GetNodeInstance(1).Get(), cached_hand.Get());
+        EXPECT_EQ(ResourceCache::GetRef(hand_path).Get(), cached_hand.Get());
+        EXPECT_EQ(ResourceCache::GetRef(robot_path).Get(), cached_robot.Get());
+
+        // (b) Both external dependencies stage cleanly, LoadSceneNodes inspects staged Hand via
+        // ResolveInspectionScene, then rejects the second instance whose loaded resource is not a PackedScene.
+        write_text(robot_path, append_broken_second_instance(robot_bytes, wrong_type_path));
+        EXPECT_FALSE(ResourceLoader::Load(robot_path, "PackedScene", CacheMode::Replace).IsValid());
+        EXPECT_EQ(cached_hand->GetState().Get(), hand_state_before);
+        EXPECT_EQ(cached_hand->GetState()->GetNodeCount(), 0u);
+        EXPECT_EQ(cached_robot->GetState().Get(), robot_state_before);
+        EXPECT_EQ(cached_robot->GetState()->GetNodeCount(), 2u);
+        EXPECT_EQ(cached_robot->GetState()->GetNodeInstance(1).Get(), cached_hand.Get());
+        EXPECT_EQ(ResourceCache::GetRef(hand_path).Get(), cached_hand.Get());
+        EXPECT_EQ(ResourceCache::GetRef(robot_path).Get(), cached_robot.Get());
+        EXPECT_FALSE(ResourceCache::Has(wrong_type_path));
+
+        write_text(robot_path, robot_bytes);
+    }
+
+    // 2. CacheMode::Replace on Robot recovers the empty cached Hand from valid disk state,
+    // preserves both cached identities, and keeps Robot's override on Hand/Tip Applied.
+    {
+        auto replaced_robot = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(robot_path, "PackedScene", CacheMode::Replace));
+        ASSERT_TRUE(replaced_robot.IsValid());
+        EXPECT_EQ(replaced_robot.Get(), cached_robot.Get());
+        EXPECT_EQ(replaced_robot->GetState()->GetNodeInstance(1).Get(), cached_hand.Get());
+        EXPECT_GT(cached_hand->GetState()->GetNodeCount(), 0u);
+
+        const SceneState::NodeData* hand_node = replaced_robot->GetState()->GetNodeData(1);
+        ASSERT_NE(hand_node, nullptr);
+        ASSERT_EQ(hand_node->overrides.size(), 1u);
+        EXPECT_EQ(hand_node->overrides[0].status, PropertyOverrideStatus::Applied);
+
+        Node* inst = replaced_robot->Instantiate();
+        ASSERT_NE(inst, nullptr);
+        auto* tip = Object::PointerCastTo<Node3D>(inst->GetNodeOrNull(NodePath("Hand/Tip")));
+        ASSERT_NE(tip, nullptr);
+        EXPECT_TRUE(tip->GetPosition().isApprox(Vector3(1.0, 2.0, 3.0), CMP_EPSILON));
+        Object::Delete(inst);
+    }
+
+    // 3. 3-level Replace (World -> Robot -> Hand): empty both cached Hand and cached Robot +
+    // add new Sensor on disk + author World override targeting Hand/Sensor. Transitive staged
+    // preview must resolve both the non-empty checks and Hand/Sensor override status, and any
+    // post-staging failure must roll back BOTH staged Hand and staged Robot cleanly.
+    save_hand(true);
+    cached_hand->SetState(MakeRef<SceneState>());
+    cached_robot->SetState(MakeRef<SceneState>());
+    ASSERT_EQ(cached_hand->GetState()->GetNodeCount(), 0u);
+    ASSERT_EQ(cached_robot->GetState()->GetNodeCount(), 0u);
+
+    {
+        Json updated_world = Json::parse(world_bytes);
+        Json sensor_pos = updated_world["__NODES__"][1]["overrides"]["Hand/Tip"]["position"];
+        sensor_pos["matrix_data"]["storage"] = Json::array({7.0, 8.0, 9.0});
+        updated_world["__NODES__"][1]["overrides"]["Hand/Sensor"] = {
+                {"position", sensor_pos}
+        };
+        const std::string updated_world_bytes = updated_world.dump(2);
+
+        const SceneState* hand_state_before = cached_hand->GetState().Get();
+        const SceneState* robot_state_before = cached_robot->GetState().Get();
+        const SceneState* world_state_before = cached_world->GetState().Get();
+        ASSERT_EQ(cached_world->GetState()->GetNodeData(1)->overrides.size(), 1u);
+
+        // (a) Valid first dependency (Robot -> Hand) stages both Hand and Robot, then second
+        // external dependency fails to load: both staged scenes must roll back untouched.
+        write_text(world_path, append_broken_second_instance(updated_world_bytes, missing_dep_path));
+        EXPECT_FALSE(ResourceLoader::Load(world_path, "PackedScene", CacheMode::Replace).IsValid());
+        EXPECT_EQ(cached_hand->GetState().Get(), hand_state_before);
+        EXPECT_EQ(cached_hand->GetState()->GetNodeCount(), 0u);
+        EXPECT_EQ(cached_robot->GetState().Get(), robot_state_before);
+        EXPECT_EQ(cached_robot->GetState()->GetNodeCount(), 0u);
+        EXPECT_EQ(cached_world->GetState().Get(), world_state_before);
+        EXPECT_EQ(cached_world->GetState()->GetNodeData(1)->overrides.size(), 1u);
+        EXPECT_EQ(ResourceCache::GetRef(hand_path).Get(), cached_hand.Get());
+        EXPECT_EQ(ResourceCache::GetRef(robot_path).Get(), cached_robot.Get());
+        EXPECT_EQ(ResourceCache::GetRef(world_path).Get(), cached_world.Get());
+
+        // (b) Robot -> Hand stages and World's LoadSceneNodes resolves the 3-level staged preview
+        // (including Hand/Sensor override), then fails on the non-PackedScene second instance.
+        write_text(world_path, append_broken_second_instance(updated_world_bytes, wrong_type_path));
+        EXPECT_FALSE(ResourceLoader::Load(world_path, "PackedScene", CacheMode::Replace).IsValid());
+        EXPECT_EQ(cached_hand->GetState().Get(), hand_state_before);
+        EXPECT_EQ(cached_hand->GetState()->GetNodeCount(), 0u);
+        EXPECT_EQ(cached_robot->GetState().Get(), robot_state_before);
+        EXPECT_EQ(cached_robot->GetState()->GetNodeCount(), 0u);
+        EXPECT_EQ(cached_world->GetState().Get(), world_state_before);
+        EXPECT_EQ(cached_world->GetState()->GetNodeData(1)->overrides.size(), 1u);
+        EXPECT_EQ(ResourceCache::GetRef(hand_path).Get(), cached_hand.Get());
+        EXPECT_EQ(ResourceCache::GetRef(robot_path).Get(), cached_robot.Get());
+        EXPECT_EQ(ResourceCache::GetRef(world_path).Get(), cached_world.Get());
+        EXPECT_FALSE(ResourceCache::Has(wrong_type_path));
+
+        write_text(world_path, updated_world_bytes);
+        auto replaced_world = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(world_path, "PackedScene", CacheMode::Replace));
+        ASSERT_TRUE(replaced_world.IsValid());
+        EXPECT_EQ(replaced_world.Get(), cached_world.Get());
+        EXPECT_EQ(replaced_world->GetState()->GetNodeInstance(1).Get(), cached_robot.Get());
+        EXPECT_EQ(cached_robot->GetState()->GetNodeInstance(1).Get(), cached_hand.Get());
+        EXPECT_EQ(cached_robot->GetState()->GetNodeCount(), 2u);
+        EXPECT_EQ(cached_hand->GetState()->GetNodeCount(), 3u);
+
+        const SceneState::NodeData* robot_node = replaced_world->GetState()->GetNodeData(1);
+        ASSERT_NE(robot_node, nullptr);
+        bool found_sensor_applied = false;
+        for (const auto& ov : robot_node->overrides) {
+            if (ov.target == NodePath("Hand/Sensor") && ov.property == "position") {
+                EXPECT_EQ(ov.status, PropertyOverrideStatus::Applied);
+                found_sensor_applied = true;
+            }
+        }
+        EXPECT_TRUE(found_sensor_applied);
+
+        Node* inst = replaced_world->Instantiate();
+        ASSERT_NE(inst, nullptr);
+        auto* tip = Object::PointerCastTo<Node3D>(inst->GetNodeOrNull(NodePath("Robot/Hand/Tip")));
+        auto* sensor = Object::PointerCastTo<Node3D>(inst->GetNodeOrNull(NodePath("Robot/Hand/Sensor")));
+        ASSERT_NE(tip, nullptr);
+        ASSERT_NE(sensor, nullptr);
+        EXPECT_TRUE(tip->GetPosition().isApprox(Vector3(4.0, 5.0, 6.0), CMP_EPSILON));
+        EXPECT_TRUE(sensor->GetPosition().isApprox(Vector3(7.0, 8.0, 9.0), CMP_EPSILON));
+        Object::Delete(inst);
+    }
 }

@@ -5229,3 +5229,535 @@ TEST_F(TestSceneCommand, p21b4_command_node_result_survives_zero_history_limit_d
     EXPECT_EQ(sensor->GetParent(), robot);
     EXPECT_EQ(sensor->GetName(), "LocalSensor");
 }
+
+TEST_F(TestSceneCommand, p22_flatten_scene_instance_preserves_local_instances_and_round_trips_undo_redo) {
+    using namespace gobot;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "gobot_p22_flatten_cmd_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(tmp_dir.string()));
+    ResourceSaver saver;
+    ResourceLoader loader;
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    ResourceSaver::AddResourceFormatSaver(scene_saver);
+    ResourceLoader::AddResourceFormatLoader(scene_loader);
+    struct SceneFormatCleanup {
+        Ref<ResourceFormatSaverScene> saver;
+        Ref<ResourceFormatLoaderScene> loader;
+        std::filesystem::path dir;
+        ~SceneFormatCleanup() {
+            ResourceSaver::RemoveResourceFormatSaver(saver);
+            ResourceLoader::RemoveResourceFormatLoader(loader);
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{scene_saver, scene_loader, tmp_dir};
+
+    const std::string hand_path = "res://p22_cmd_hand.jscn";
+    const std::string robot_path = "res://p22_cmd_robot.jscn";
+    const std::string gripper_path = "res://p22_cmd_gripper.jscn";
+    const std::string world_path = "res://p22_cmd_world.jscn";
+
+    // Build Hand -> Finger
+    {
+        auto* hand = Object::New<Node3D>();
+        hand->SetName("Hand");
+        auto* finger = Object::New<Node3D>();
+        finger->SetName("Finger");
+        hand->AddChild(finger);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(hand));
+        ASSERT_TRUE(ResourceSaver::Save(packed, hand_path));
+        Object::Delete(hand);
+    }
+
+    // Build Robot3D (Motion mode) -> Base -> Knee (Revolute) -> Wrist -> Hand[inst] & SiblingLink
+    {
+        Ref<PackedScene> hand_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(hand_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(hand_asset.IsValid());
+
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("Robot");
+        auto* base = Object::New<Link3D>();
+        base->SetName("Base");
+        auto* knee = Object::New<Joint3D>();
+        knee->SetName("Knee");
+        knee->SetJointType(JointType::Revolute);
+        knee->SetAxis(Vector3(0.0, 0.0, 1.0));
+        knee->SetLowerLimit(static_cast<RealType>(-1.5));
+        knee->SetUpperLimit(static_cast<RealType>(1.5));
+        knee->SetDriveStiffness(static_cast<RealType>(100.0));
+        knee->SetParentLink("Base");
+        knee->SetChildLink("Wrist");
+
+        auto* wrist = Object::New<Link3D>();
+        wrist->SetName("Wrist");
+        wrist->SetPosition(Vector3(0.4, 0.0, 0.0));
+        Node* hand_inst = hand_asset->Instantiate();
+        ASSERT_NE(hand_inst, nullptr);
+        hand_inst->SetSceneInstance(hand_asset);
+        wrist->AddChild(hand_inst);
+
+        auto* extra_link = Object::New<Node3D>();
+        extra_link->SetName("ExtraLink");
+        wrist->AddChild(extra_link);
+
+        auto* stale_mount = Object::New<Node3D>();
+        stale_mount->SetName("StaleMount");
+        wrist->AddChild(stale_mount);
+
+        knee->AddChild(wrist);
+        base->AddChild(knee);
+        robot->AddChild(base);
+        robot->SetMode(RobotMode::Motion);
+        knee->SetJointPosition(static_cast<RealType>(0.35));
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+
+    // Build Gripper -> GripFinger
+    {
+        auto* gripper = Object::New<Node3D>();
+        gripper->SetName("Gripper");
+        auto* grip_finger = Object::New<Camera3D>();
+        grip_finger->SetName("GripFinger");
+        grip_finger->SetFovy(static_cast<RealType>(48.0));
+        gripper->AddChild(grip_finger);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(gripper));
+        ASSERT_TRUE(ResourceSaver::Save(packed, gripper_path));
+        Object::Delete(gripper);
+    }
+
+    // Author World -> Robot[inst] with stale override + stale attachment + local RGBCam->Lens + local Gripper[inst].
+    {
+        Ref<PackedScene> robot_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        Ref<PackedScene> gripper_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(gripper_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(robot_asset.IsValid() && gripper_asset.IsValid());
+
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+        Node* robot_inst = robot_asset->Instantiate();
+        ASSERT_NE(robot_inst, nullptr);
+        robot_inst->SetSceneInstance(robot_asset);
+        world->AddChild(robot_inst);
+
+        ASSERT_TRUE(robot_inst->SetPropertyOverride(
+                NodePath("Base/Knee/Wrist/StaleMount"), "position", Variant(Vector3(1.0, 2.0, 3.0))));
+
+        Node* wrist = robot_inst->GetNodeOrNull(NodePath("Base/Knee/Wrist"));
+        Node* stale = robot_inst->GetNodeOrNull(NodePath("Base/Knee/Wrist/StaleMount"));
+        ASSERT_NE(wrist, nullptr);
+        ASSERT_NE(stale, nullptr);
+
+        auto* rgb = Object::New<Camera3D>();
+        rgb->SetName("RGBCam");
+        auto* lens = Object::New<Node3D>();
+        lens->SetName("Lens");
+        rgb->AddChild(lens);
+        wrist->AddChild(rgb);
+
+        Node* gripper_inst = gripper_asset->Instantiate();
+        ASSERT_NE(gripper_inst, nullptr);
+        gripper_inst->SetSceneInstance(gripper_asset);
+        wrist->AddChild(gripper_inst);
+        ASSERT_TRUE(gripper_inst->SetPropertyOverride(
+                NodePath("GripFinger"), "fov_y", Variant(static_cast<RealType>(70.0))));
+
+        auto* orphaned = Object::New<Node3D>();
+        orphaned->SetName("OrphanedSensor");
+        stale->AddChild(orphaned);
+
+        auto packed_world = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_world->Pack(world, PackedScene::PackMode::Authoring));
+        ASSERT_TRUE(ResourceSaver::Save(packed_world, world_path));
+        Object::Delete(world);
+    }
+
+    // Remove StaleMount from Robot source and add a rejected override in World JSON.
+    {
+        Ref<PackedScene> hand_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(hand_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("Robot");
+        auto* base = Object::New<Link3D>();
+        base->SetName("Base");
+        auto* knee = Object::New<Joint3D>();
+        knee->SetName("Knee");
+        knee->SetJointType(JointType::Revolute);
+        knee->SetAxis(Vector3(0.0, 0.0, 1.0));
+        knee->SetLowerLimit(static_cast<RealType>(-1.5));
+        knee->SetUpperLimit(static_cast<RealType>(1.5));
+        knee->SetDriveStiffness(static_cast<RealType>(100.0));
+        knee->SetParentLink("Base");
+        knee->SetChildLink("Wrist");
+
+        auto* wrist = Object::New<Link3D>();
+        wrist->SetName("Wrist");
+        wrist->SetPosition(Vector3(0.4, 0.0, 0.0));
+        Node* hand_inst = hand_asset->Instantiate();
+        hand_inst->SetSceneInstance(hand_asset);
+        wrist->AddChild(hand_inst);
+
+        auto* extra_link = Object::New<Node3D>();
+        extra_link->SetName("ExtraLink");
+        wrist->AddChild(extra_link);
+
+        knee->AddChild(wrist);
+        base->AddChild(knee);
+        robot->AddChild(base);
+        robot->SetMode(RobotMode::Motion);
+        knee->SetJointPosition(static_cast<RealType>(0.35));
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+    {
+        const std::string world_disk = settings.GlobalizePath(world_path);
+        std::ifstream in(world_disk);
+        Json doc = Json::parse(in);
+        for (auto& node_json : doc["__NODES__"]) {
+            if (node_json["name"] == "Robot") {
+                node_json["overrides"]["Base/Knee"]["joint_type"] = "bogus_enum_value";
+            }
+        }
+        std::ofstream out(world_disk, std::ios::trunc);
+        out << doc.dump(4);
+    }
+
+    Ref<PackedScene> reloaded_world = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(reloaded_world.IsValid());
+    root = Object::PointerCastTo<Node3D>(reloaded_world->Instantiate());
+    ASSERT_NE(root, nullptr);
+
+    auto* robot = Object::PointerCastTo<Robot3D>(root->GetNodeOrNull(NodePath("Robot")));
+    auto* knee = Object::PointerCastTo<Joint3D>(root->GetNodeOrNull(NodePath("Robot/Base/Knee")));
+    auto* wrist = Object::PointerCastTo<Link3D>(root->GetNodeOrNull(NodePath("Robot/Base/Knee/Wrist")));
+    Node* hand = root->GetNodeOrNull(NodePath("Robot/Base/Knee/Wrist/Hand"));
+    Node* finger = root->GetNodeOrNull(NodePath("Robot/Base/Knee/Wrist/Hand/Finger"));
+    Node* rgb = root->GetNodeOrNull(NodePath("Robot/Base/Knee/Wrist/RGBCam"));
+    Node* lens = root->GetNodeOrNull(NodePath("Robot/Base/Knee/Wrist/RGBCam/Lens"));
+    Node* gripper = root->GetNodeOrNull(NodePath("Robot/Base/Knee/Wrist/Gripper"));
+    auto* grip_finger = Object::PointerCastTo<Camera3D>(root->GetNodeOrNull(NodePath("Robot/Base/Knee/Wrist/Gripper/GripFinger")));
+    ASSERT_NE(robot, nullptr);
+    ASSERT_NE(knee, nullptr);
+    ASSERT_NE(wrist, nullptr);
+    ASSERT_NE(hand, nullptr);
+    ASSERT_NE(finger, nullptr);
+    ASSERT_NE(rgb, nullptr);
+    ASSERT_NE(lens, nullptr);
+    ASSERT_NE(gripper, nullptr);
+    ASSERT_NE(grip_finger, nullptr);
+
+    const ObjectID robot_id = robot->GetInstanceId();
+    const ObjectID knee_id = knee->GetInstanceId();
+    const ObjectID hand_id = hand->GetInstanceId();
+    const ObjectID finger_id = finger->GetInstanceId();
+    const ObjectID gripper_id = gripper->GetInstanceId();
+    const Vector3 wrist_motion_pos = wrist->GetPosition();
+    ASSERT_EQ(robot->GetUnresolvedInstanceAttachments().size(), 1u);
+    const std::uint64_t original_att_id = robot->GetUnresolvedInstanceAttachments()[0].id;
+
+    // Permission checks.
+    EXPECT_TRUE(Node::CanFlattenSceneInstance(robot, root));
+    EXPECT_TRUE(Node::CanFlattenSceneInstance(gripper, root));
+    std::string inherited_reason;
+    EXPECT_FALSE(Node::CanFlattenSceneInstance(hand, root, &inherited_reason));
+    EXPECT_FALSE(inherited_reason.empty());
+    EXPECT_FALSE(Node::CanFlattenSceneInstance(rgb, root));
+    EXPECT_FALSE(Node::CanFlattenSceneInstance(root, root));
+
+    // Preview checks.
+    const FlattenSceneInstancePreview preview = Node::InspectFlattenSceneInstance(robot);
+    EXPECT_EQ(preview.flattened_nested_instance_count, 1u);
+    EXPECT_EQ(preview.preserved_local_child_count, 2u);    // RGBCam + Gripper
+    EXPECT_EQ(preview.preserved_local_instance_count, 1u); // Gripper
+    EXPECT_EQ(preview.discarded_unresolved_overrides, 1u);
+    EXPECT_EQ(preview.discarded_rejected_overrides, 1u);
+    EXPECT_EQ(preview.discarded_unresolved_attachments, 1u);
+    EXPECT_TRUE(preview.HasDiscardedWarnings());
+
+    SceneCommandStack stack;
+
+    // Inherited nested instance cannot be flattened directly.
+    EXPECT_FALSE(stack.Execute(std::make_unique<FlattenSceneInstanceCommand>(hand_id)));
+
+    // 1. Pre-flatten override command.
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            knee_id, "drive_stiffness", Variant(static_cast<RealType>(88.0)))));
+    EXPECT_TRUE(robot->HasPropertyOverride(NodePath("Base/Knee"), "drive_stiffness"));
+    EXPECT_NEAR(knee->GetDriveStiffness(), static_cast<RealType>(88.0), CMP_EPSILON);
+
+    // 2. Flatten Robot in-place.
+    ASSERT_TRUE(stack.Execute(std::make_unique<FlattenSceneInstanceCommand>(robot_id)));
+
+    // Zero ObjectID churn & Motion pose preserved.
+    EXPECT_EQ(ObjectDB::GetInstance(robot_id), robot);
+    EXPECT_EQ(ObjectDB::GetInstance(knee_id), knee);
+    EXPECT_EQ(ObjectDB::GetInstance(hand_id), hand);
+    EXPECT_EQ(ObjectDB::GetInstance(finger_id), finger);
+    EXPECT_EQ(ObjectDB::GetInstance(gripper_id), gripper);
+    EXPECT_EQ(robot->GetMode(), RobotMode::Motion);
+    EXPECT_TRUE(wrist->GetPosition().isApprox(wrist_motion_pos, static_cast<RealType>(1e-4)));
+    EXPECT_NEAR(knee->GetDriveStiffness(), static_cast<RealType>(88.0), CMP_EPSILON);
+
+    // Owned inherited subtree flattened completely (including nested Hand -> Finger depth 2 -> 0).
+    EXPECT_FALSE(robot->GetSceneInstance().IsValid());
+    EXPECT_TRUE(robot->GetPropertyOverrides().empty());
+    EXPECT_TRUE(robot->GetUnresolvedInstanceAttachments().empty());
+    EXPECT_FALSE(hand->GetSceneInstance().IsValid());
+    EXPECT_FALSE(hand->IsInheritedFromSceneInstance());
+    EXPECT_FALSE(finger->IsInheritedFromSceneInstance());
+    EXPECT_EQ(Node::FindOwningSceneInstance(finger, root), nullptr);
+
+    // Local ordinary child & local nested instance preserved intact!
+    EXPECT_FALSE(rgb->IsInheritedFromSceneInstance());
+    EXPECT_FALSE(lens->IsInheritedFromSceneInstance());
+    EXPECT_TRUE(gripper->GetSceneInstance().IsValid());
+    EXPECT_FALSE(gripper->IsInheritedFromSceneInstance());
+    EXPECT_TRUE(grip_finger->IsInheritedFromSceneInstance());
+    EXPECT_EQ(Node::FindOwningSceneInstance(grip_finger, root), gripper);
+    EXPECT_TRUE(gripper->HasPropertyOverride(NodePath("GripFinger"), "fov_y"));
+    EXPECT_NEAR(grip_finger->GetFovy(), static_cast<RealType>(70.0), CMP_EPSILON);
+
+    // Undo stack must report retained PackedScenes (Robot, Hand, and unresolved attachment subtree).
+    std::vector<Ref<PackedScene>> retained_scenes;
+    stack.CollectReferencedPackedScenes(&retained_scenes);
+    EXPECT_GE(retained_scenes.size(), 3u);
+
+    // 3. Post-flatten edits on former inherited nodes now succeed (while Motion lock is still respected).
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            knee_id, "drive_stiffness", Variant(static_cast<RealType>(123.0)))));
+    EXPECT_NEAR(knee->GetDriveStiffness(), static_cast<RealType>(123.0), CMP_EPSILON);
+    ASSERT_TRUE(stack.Execute(std::make_unique<RenameNodeCommand>(hand_id, "HandRenamed")));
+    EXPECT_EQ(hand->GetName(), "HandRenamed");
+    // While Motion mode is active on driven Knee, deleting Finger under Hand is still blocked by Motion lock.
+    EXPECT_FALSE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(hand_id, finger_id, true)));
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            robot_id, "mode", Variant(RobotMode::Assembly))));
+    ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(hand_id, finger_id, true)));
+    EXPECT_TRUE(finger->IsDeletedInUndo());
+
+    // 4. Full Undo chain (delete -> Assembly->Motion -> rename -> direct edit -> flatten -> pre-flatten override).
+    ASSERT_TRUE(stack.Undo()); // undo delete finger
+    EXPECT_FALSE(finger->IsDeletedInUndo());
+    EXPECT_EQ(finger->GetParent(), hand);
+    ASSERT_TRUE(stack.Undo()); // undo Assembly -> Motion
+    EXPECT_EQ(robot->GetMode(), RobotMode::Motion);
+    EXPECT_TRUE(wrist->GetPosition().isApprox(wrist_motion_pos, static_cast<RealType>(1e-4)));
+    ASSERT_TRUE(stack.Undo()); // undo rename hand
+    EXPECT_EQ(hand->GetName(), "Hand");
+    ASSERT_TRUE(stack.Undo()); // undo direct edit 123 -> 88
+    EXPECT_NEAR(knee->GetDriveStiffness(), static_cast<RealType>(88.0), CMP_EPSILON);
+    ASSERT_TRUE(stack.Undo()); // undo Flatten!
+
+    EXPECT_TRUE(robot->GetSceneInstance().IsValid());
+    EXPECT_TRUE(hand->GetSceneInstance().IsValid());
+    EXPECT_TRUE(hand->IsInheritedFromSceneInstance());
+    EXPECT_TRUE(finger->IsInheritedFromSceneInstance());
+    EXPECT_EQ(Node::FindOwningSceneInstance(hand, root), robot);
+    EXPECT_EQ(Node::FindOwningSceneInstance(finger, root), robot);
+    EXPECT_TRUE(robot->HasPropertyOverride(NodePath("Base/Knee"), "drive_stiffness"));
+    EXPECT_EQ(robot->GetUnresolvedInstanceAttachments().size(), 1u);
+    EXPECT_EQ(robot->GetUnresolvedInstanceAttachments()[0].id, original_att_id);
+    {
+        PropertyOverride stale_ov;
+        ASSERT_TRUE(robot->TryGetPropertyOverrideRecord(NodePath("Base/Knee/Wrist/StaleMount"), "position", &stale_ov));
+        EXPECT_EQ(stale_ov.status, PropertyOverrideStatus::Unresolved);
+        PropertyOverride rej_ov;
+        ASSERT_TRUE(robot->TryGetPropertyOverrideRecord(NodePath("Base/Knee"), "joint_type", &rej_ov));
+        EXPECT_EQ(rej_ov.status, PropertyOverrideStatus::Rejected);
+    }
+
+    ASSERT_TRUE(stack.Undo()); // undo pre-flatten override 88 -> 100!
+    EXPECT_FALSE(robot->HasPropertyOverride(NodePath("Base/Knee"), "drive_stiffness"));
+    EXPECT_NEAR(knee->GetDriveStiffness(), static_cast<RealType>(100.0), CMP_EPSILON);
+
+    // 5. Full Redo chain (6 steps).
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_NEAR(knee->GetDriveStiffness(), static_cast<RealType>(88.0), CMP_EPSILON);
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_FALSE(robot->GetSceneInstance().IsValid());
+    EXPECT_FALSE(hand->GetSceneInstance().IsValid());
+    EXPECT_TRUE(gripper->GetSceneInstance().IsValid());
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_NEAR(knee->GetDriveStiffness(), static_cast<RealType>(123.0), CMP_EPSILON);
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_EQ(hand->GetName(), "HandRenamed");
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_EQ(robot->GetMode(), RobotMode::Assembly);
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_TRUE(finger->IsDeletedInUndo());
+}
+
+TEST_F(TestSceneCommand, p22_flatten_local_nested_instance_and_reject_out_of_band_topology_drift) {
+    using namespace gobot;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "gobot_p22_flatten_topology_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(tmp_dir.string()));
+    ResourceSaver saver;
+    ResourceLoader loader;
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    ResourceSaver::AddResourceFormatSaver(scene_saver);
+    ResourceLoader::AddResourceFormatLoader(scene_loader);
+    struct SceneFormatCleanup {
+        Ref<ResourceFormatSaverScene> saver;
+        Ref<ResourceFormatLoaderScene> loader;
+        std::filesystem::path dir;
+        ~SceneFormatCleanup() {
+            ResourceSaver::RemoveResourceFormatSaver(saver);
+            ResourceLoader::RemoveResourceFormatLoader(loader);
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{scene_saver, scene_loader, tmp_dir};
+
+    const std::string robot_path = "res://p22_topo_robot.jscn";
+    const std::string gripper_path = "res://p22_topo_gripper.jscn";
+    const std::string world_path = "res://p22_topo_world.jscn";
+
+    {
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        auto* a = Object::New<Node3D>();
+        a->SetName("A");
+        auto* b = Object::New<Node3D>();
+        b->SetName("B");
+        auto* wrist = Object::New<Node3D>();
+        wrist->SetName("Wrist");
+        robot->AddChild(a);
+        robot->AddChild(b);
+        robot->AddChild(wrist);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+    {
+        auto* gripper = Object::New<Node3D>();
+        gripper->SetName("Gripper");
+        auto* jaw = Object::New<Camera3D>();
+        jaw->SetName("Jaw");
+        jaw->SetFovy(static_cast<RealType>(55.0));
+        gripper->AddChild(jaw);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(gripper));
+        ASSERT_TRUE(ResourceSaver::Save(packed, gripper_path));
+        Object::Delete(gripper);
+    }
+
+    Ref<PackedScene> robot_asset = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+    Ref<PackedScene> gripper_asset = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(gripper_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+    ASSERT_TRUE(robot_asset.IsValid() && gripper_asset.IsValid());
+
+    root = Object::New<Node3D>();
+    root->SetName("World");
+    Node* robot = robot_asset->Instantiate();
+    robot->SetSceneInstance(robot_asset);
+    root->AddChild(robot);
+
+    Node* a = robot->GetNodeOrNull(NodePath("A"));
+    Node* b = robot->GetNodeOrNull(NodePath("B"));
+    Node* wrist = robot->GetNodeOrNull(NodePath("Wrist"));
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    ASSERT_NE(wrist, nullptr);
+
+    Node* gripper = gripper_asset->Instantiate();
+    gripper->SetSceneInstance(gripper_asset);
+    wrist->AddChild(gripper);
+    ASSERT_TRUE(gripper->SetPropertyOverride(NodePath("Jaw"), "fov_y", Variant(static_cast<RealType>(77.0))));
+
+    // 1. Independently flatten the local nested instance Gripper; Robot stays an instance.
+    SceneCommandStack stack;
+    ASSERT_TRUE(stack.Execute(std::make_unique<FlattenSceneInstanceCommand>(gripper->GetInstanceId())));
+    EXPECT_TRUE(robot->GetSceneInstance().IsValid());
+    EXPECT_FALSE(gripper->GetSceneInstance().IsValid());
+    EXPECT_TRUE(Node::IsLocalChildInsideSceneInstance(gripper, root));
+    Node* jaw = gripper->GetNodeOrNull(NodePath("Jaw"));
+    ASSERT_NE(jaw, nullptr);
+    EXPECT_FALSE(jaw->IsInheritedFromSceneInstance());
+    EXPECT_TRUE(Node::IsLocalChildInsideSceneInstance(jaw, root));
+
+    // Save & reload Authoring world -> Gripper persists as local non-instance subtree, no Gripper.jscn dependency.
+    {
+        auto packed_world = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_world->Pack(root, PackedScene::PackMode::Authoring));
+        ASSERT_TRUE(ResourceSaver::Save(packed_world, world_path));
+        Ref<PackedScene> reloaded = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(reloaded.IsValid());
+        Node* reloaded_root = reloaded->Instantiate();
+        ASSERT_NE(reloaded_root, nullptr);
+        Node* rl_robot = reloaded_root->GetNodeOrNull(NodePath("Robot"));
+        Node* rl_gripper = reloaded_root->GetNodeOrNull(NodePath("Robot/Wrist/Gripper"));
+        auto* rl_jaw = Object::PointerCastTo<Camera3D>(reloaded_root->GetNodeOrNull(NodePath("Robot/Wrist/Gripper/Jaw")));
+        ASSERT_NE(rl_robot, nullptr);
+        ASSERT_NE(rl_gripper, nullptr);
+        ASSERT_NE(rl_jaw, nullptr);
+        EXPECT_TRUE(rl_robot->GetSceneInstance().IsValid());
+        EXPECT_FALSE(rl_gripper->GetSceneInstance().IsValid());
+        EXPECT_FALSE(rl_jaw->IsInheritedFromSceneInstance());
+        EXPECT_NEAR(rl_jaw->GetFovy(), static_cast<RealType>(77.0), CMP_EPSILON);
+        Object::Delete(reloaded_root);
+    }
+
+    // 2. Flatten Robot and verify Undo strictly rejects out-of-band parent/name/sibling-order drift atomically.
+    FlattenSceneInstanceCommand flatten_robot(robot->GetInstanceId());
+    ASSERT_TRUE(flatten_robot.Do());
+    ASSERT_FALSE(robot->GetSceneInstance().IsValid());
+
+    // 2a. Out-of-band reparent A under B (both in snapshot set, but parent_id mismatches!).
+    a->Reparent(b);
+    EXPECT_FALSE(flatten_robot.Undo());
+    EXPECT_FALSE(robot->GetSceneInstance().IsValid());
+    EXPECT_FALSE(a->IsInheritedFromSceneInstance());
+    EXPECT_FALSE(b->IsInheritedFromSceneInstance());
+    a->Reparent(robot);
+    robot->MoveChild(a, 0);
+
+    // 2b. Out-of-band rename of A.
+    a->SetName("A_Drifted");
+    EXPECT_FALSE(flatten_robot.Undo());
+    EXPECT_FALSE(robot->GetSceneInstance().IsValid());
+    a->SetName("A");
+
+    // 2c. Out-of-band sibling reorder (B before A).
+    robot->MoveChild(b, 0);
+    EXPECT_FALSE(flatten_robot.Undo());
+    EXPECT_FALSE(robot->GetSceneInstance().IsValid());
+    robot->MoveChild(a, 0);
+
+    // Restored original topology -> Undo succeeds atomically!
+    ASSERT_TRUE(flatten_robot.Undo());
+    EXPECT_TRUE(robot->GetSceneInstance().IsValid());
+    EXPECT_TRUE(a->IsInheritedFromSceneInstance());
+    EXPECT_TRUE(b->IsInheritedFromSceneInstance());
+    EXPECT_TRUE(wrist->IsInheritedFromSceneInstance());
+
+    // 2d. Redo succeeds when topology matches.
+    ASSERT_TRUE(flatten_robot.Do());
+    EXPECT_FALSE(robot->GetSceneInstance().IsValid());
+}

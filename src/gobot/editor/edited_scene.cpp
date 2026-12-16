@@ -23,12 +23,16 @@ bool EditedScene::NewScene() {
 }
 
 Ref<PackedScene> EditedScene::Pack() const {
+    return Pack(PackedScene::PackMode::Authoring);
+}
+
+Ref<PackedScene> EditedScene::Pack(PackedScene::PackMode mode) const {
     if (root_ == nullptr) {
         return {};
     }
 
     Ref<PackedScene> packed_scene = MakeRef<PackedScene>();
-    if (!packed_scene->Pack(root_)) {
+    if (!packed_scene->Pack(root_, mode)) {
         return {};
     }
 
@@ -36,7 +40,7 @@ Ref<PackedScene> EditedScene::Pack() const {
 }
 
 bool EditedScene::SaveToPath(const std::string& path) const {
-    Ref<PackedScene> packed_scene = Pack();
+    Ref<PackedScene> packed_scene = Pack(PackedScene::PackMode::Authoring);
     if (!packed_scene.IsValid()) {
         return false;
     }
@@ -45,6 +49,15 @@ bool EditedScene::SaveToPath(const std::string& path) const {
     return ResourceSaver::Save(packed_scene, path,
                                ResourceSaverFlags::ReplaceSubResourcePaths |
                                ResourceSaverFlags::ChangePath);
+}
+
+bool EditedScene::ExportFlattenedSnapshot(const std::string& path,
+                                          FlattenedExportReport* out_report) const {
+    if (root_ == nullptr) {
+        LOG_ERROR("EditedScene cannot export flattened snapshot '{}': scene root is null.", path);
+        return false;
+    }
+    return PackedScene::ExportFlattenedSnapshot(root_, path, out_report);
 }
 
 bool EditedScene::LoadFromPath(const std::string& path) {
@@ -147,7 +160,7 @@ bool EditedScene::SetRoot(Node3D* root) {
 GOBOT_REGISTRATION {
     Class_<EditedScene>("EditedScene")
         .constructor()(CtorAsRawPtr)
-        .method("pack", &EditedScene::Pack)
+        .method("pack", static_cast<Ref<PackedScene> (EditedScene::*)() const>(&EditedScene::Pack))
         .method("save_to_path", &EditedScene::SaveToPath)
         .method("load_from_path", static_cast<bool (EditedScene::*)(const std::string&)>(&EditedScene::LoadFromPath));
 };

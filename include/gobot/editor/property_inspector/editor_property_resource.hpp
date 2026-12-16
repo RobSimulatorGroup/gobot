@@ -19,6 +19,7 @@ namespace gobot {
 class Editor;
 class Node;
 class Resource;
+class SceneCommandStack;
 
 struct ResourceSharingInfo {
     bool is_shared{false};
@@ -42,7 +43,8 @@ public:
     static ResourceSharingInfo InspectResourceSharing(const Resource* resource,
                                                       const Node* owner_node,
                                                       const std::string& owner_property,
-                                                      const Node* scene_root);
+                                                      const Node* scene_root,
+                                                      const SceneCommandStack* command_stack = nullptr);
 
     static ResourceSharingInfo InspectRuntimeResourceSharing(const Resource* resource,
                                                              const Editor* editor);

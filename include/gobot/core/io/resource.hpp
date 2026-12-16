@@ -39,6 +39,8 @@ public:
 
     [[nodiscard]] const std::string& GetResolvedPath() const { return resolved_cache_key_; }
 
+    [[nodiscard]] bool IsCachedInResourceCache() const { return path_cache_registered_; }
+
     void SetPathWithoutCache(const std::string& path);
 
     void SetName(const std::string &p_name);

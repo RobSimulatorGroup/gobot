@@ -28,7 +28,7 @@ private:
     struct Transaction;
     bool ReadDocument(Transaction& transaction);
     static Ref<Resource> LoadFile(const std::string& path, ResourceFormatLoader::CacheMode mode, Transaction& transaction);
-    bool LoadSceneNodes(const Json& nodes_json, const Ref<PackedScene>& target_scene);
+    bool LoadSceneNodes(const Json& nodes_json, const Ref<PackedScene>& target_scene, Transaction& transaction);
 
     Ref<Resource> resource_{nullptr};
     std::string file_context_;
@@ -85,6 +85,7 @@ private:
     Json SaveSceneNodes();
 
     bool takeover_paths_ = false;
+    bool has_self_reference_ = false;
     Ref<PackedScene> packed_scene_;
     std::string local_path_;
     std::unordered_map<Ref<Resource>, std::string> external_resources_;
