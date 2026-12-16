@@ -8874,6 +8874,8 @@ TEST_F(TestResourceFormatScene, p22_12_replace_validates_staged_instance_state_a
     const std::string hand_path = "res://p22_12_replace_hand.jscn";
     const std::string robot_path = "res://p22_12_replace_robot.jscn";
     const std::string world_path = "res://p22_12_replace_world.jscn";
+    const std::string missing_dep_path = "res://p22_12_missing_dep.jscn";
+    const std::string wrong_type_path = "res://p22_12_wrong_type.jres";
 
     auto save_hand = [&](bool include_sensor) {
         auto* hand = Object::New<Node3D>();
@@ -8901,6 +8903,25 @@ TEST_F(TestResourceFormatScene, p22_12_replace_validates_staged_instance_state_a
         out << content;
         ASSERT_TRUE(out.good());
     };
+    auto append_broken_second_instance = [](const std::string& source_bytes,
+                                            const std::string& dep_path) -> std::string {
+        Json doc = Json::parse(source_bytes);
+        doc["__EXT_RESOURCES__"].push_back({
+                {"__ID__", "99"},
+                {"__PATH__", dep_path},
+                {"__TYPE__", "PackedScene"},
+        });
+        doc["__NODES__"].push_back({
+                {"type", "Node3D"},
+                {"name", "BrokenSecond"},
+                {"parent", 0},
+                {"instance", "ExtResource(99)"},
+        });
+        return doc.dump(2);
+    };
+
+    ASSERT_TRUE(ResourceSaver::Save(MakeRef<PhysicsMaterial3D>(), wrong_type_path));
+    ASSERT_FALSE(ResourceCache::Has(wrong_type_path));
 
     save_hand(false);
     auto cached_hand = dynamic_pointer_cast<PackedScene>(
@@ -8968,13 +8989,39 @@ TEST_F(TestResourceFormatScene, p22_12_replace_validates_staged_instance_state_a
         EXPECT_EQ(cached_hand->GetState()->GetNodeCount(), 0u);
     }
 
-    // A failed CacheMode::Replace on Robot must preserve transaction rollback (cached Hand stays empty).
+    // A failed CacheMode::Replace on Robot AFTER Hand has been loaded and staged into the
+    // transaction must roll back without mutating cached Hand/Robot state or pointer identity:
+    // test both a subsequent missing external dependency and a post-staging LoadSceneNodes failure
+    // (after ResolveInspectionScene has inspected staged Hand).
     {
-        Json broken_robot = Json::parse(robot_bytes);
-        broken_robot["__NODES__"][1]["parent"] = 999;
-        write_text(robot_path, broken_robot.dump(2));
+        const SceneState* hand_state_before = cached_hand->GetState().Get();
+        const SceneState* robot_state_before = cached_robot->GetState().Get();
+        ASSERT_EQ(cached_robot->GetState()->GetNodeCount(), 2u);
+
+        // (a) Valid first dependency (Hand) stages cleanly, then second external dependency fails to load.
+        write_text(robot_path, append_broken_second_instance(robot_bytes, missing_dep_path));
         EXPECT_FALSE(ResourceLoader::Load(robot_path, "PackedScene", CacheMode::Replace).IsValid());
+        EXPECT_EQ(cached_hand->GetState().Get(), hand_state_before);
         EXPECT_EQ(cached_hand->GetState()->GetNodeCount(), 0u);
+        EXPECT_EQ(cached_robot->GetState().Get(), robot_state_before);
+        EXPECT_EQ(cached_robot->GetState()->GetNodeCount(), 2u);
+        EXPECT_EQ(cached_robot->GetState()->GetNodeInstance(1).Get(), cached_hand.Get());
+        EXPECT_EQ(ResourceCache::GetRef(hand_path).Get(), cached_hand.Get());
+        EXPECT_EQ(ResourceCache::GetRef(robot_path).Get(), cached_robot.Get());
+
+        // (b) Both external dependencies stage cleanly, LoadSceneNodes inspects staged Hand via
+        // ResolveInspectionScene, then rejects the second instance whose loaded resource is not a PackedScene.
+        write_text(robot_path, append_broken_second_instance(robot_bytes, wrong_type_path));
+        EXPECT_FALSE(ResourceLoader::Load(robot_path, "PackedScene", CacheMode::Replace).IsValid());
+        EXPECT_EQ(cached_hand->GetState().Get(), hand_state_before);
+        EXPECT_EQ(cached_hand->GetState()->GetNodeCount(), 0u);
+        EXPECT_EQ(cached_robot->GetState().Get(), robot_state_before);
+        EXPECT_EQ(cached_robot->GetState()->GetNodeCount(), 2u);
+        EXPECT_EQ(cached_robot->GetState()->GetNodeInstance(1).Get(), cached_hand.Get());
+        EXPECT_EQ(ResourceCache::GetRef(hand_path).Get(), cached_hand.Get());
+        EXPECT_EQ(ResourceCache::GetRef(robot_path).Get(), cached_robot.Get());
+        EXPECT_FALSE(ResourceCache::Has(wrong_type_path));
+
         write_text(robot_path, robot_bytes);
     }
 
@@ -9001,12 +9048,15 @@ TEST_F(TestResourceFormatScene, p22_12_replace_validates_staged_instance_state_a
         Object::Delete(inst);
     }
 
-    // 3. 3-level Replace (World -> Robot -> Hand): empty cached Hand + add new Sensor on disk +
-    // author World override targeting Hand/Sensor. Transitive staged preview must resolve both
-    // the non-empty check and Hand/Sensor override status without mutating cached Hand on failure.
+    // 3. 3-level Replace (World -> Robot -> Hand): empty both cached Hand and cached Robot +
+    // add new Sensor on disk + author World override targeting Hand/Sensor. Transitive staged
+    // preview must resolve both the non-empty checks and Hand/Sensor override status, and any
+    // post-staging failure must roll back BOTH staged Hand and staged Robot cleanly.
     save_hand(true);
     cached_hand->SetState(MakeRef<SceneState>());
+    cached_robot->SetState(MakeRef<SceneState>());
     ASSERT_EQ(cached_hand->GetState()->GetNodeCount(), 0u);
+    ASSERT_EQ(cached_robot->GetState()->GetNodeCount(), 0u);
 
     {
         Json updated_world = Json::parse(world_bytes);
@@ -9015,23 +9065,51 @@ TEST_F(TestResourceFormatScene, p22_12_replace_validates_staged_instance_state_a
         updated_world["__NODES__"][1]["overrides"]["Hand/Sensor"] = {
                 {"position", sensor_pos}
         };
-        write_text(world_path, updated_world.dump(2));
+        const std::string updated_world_bytes = updated_world.dump(2);
 
-        // Failed 3-level Replace must leave cached_hand empty.
-        Json broken_world = updated_world;
-        broken_world["__NODES__"][1]["parent"] = 999;
-        write_text(world_path, broken_world.dump(2));
+        const SceneState* hand_state_before = cached_hand->GetState().Get();
+        const SceneState* robot_state_before = cached_robot->GetState().Get();
+        const SceneState* world_state_before = cached_world->GetState().Get();
+        ASSERT_EQ(cached_world->GetState()->GetNodeData(1)->overrides.size(), 1u);
+
+        // (a) Valid first dependency (Robot -> Hand) stages both Hand and Robot, then second
+        // external dependency fails to load: both staged scenes must roll back untouched.
+        write_text(world_path, append_broken_second_instance(updated_world_bytes, missing_dep_path));
         EXPECT_FALSE(ResourceLoader::Load(world_path, "PackedScene", CacheMode::Replace).IsValid());
+        EXPECT_EQ(cached_hand->GetState().Get(), hand_state_before);
         EXPECT_EQ(cached_hand->GetState()->GetNodeCount(), 0u);
+        EXPECT_EQ(cached_robot->GetState().Get(), robot_state_before);
+        EXPECT_EQ(cached_robot->GetState()->GetNodeCount(), 0u);
+        EXPECT_EQ(cached_world->GetState().Get(), world_state_before);
+        EXPECT_EQ(cached_world->GetState()->GetNodeData(1)->overrides.size(), 1u);
+        EXPECT_EQ(ResourceCache::GetRef(hand_path).Get(), cached_hand.Get());
+        EXPECT_EQ(ResourceCache::GetRef(robot_path).Get(), cached_robot.Get());
+        EXPECT_EQ(ResourceCache::GetRef(world_path).Get(), cached_world.Get());
 
-        write_text(world_path, updated_world.dump(2));
+        // (b) Robot -> Hand stages and World's LoadSceneNodes resolves the 3-level staged preview
+        // (including Hand/Sensor override), then fails on the non-PackedScene second instance.
+        write_text(world_path, append_broken_second_instance(updated_world_bytes, wrong_type_path));
+        EXPECT_FALSE(ResourceLoader::Load(world_path, "PackedScene", CacheMode::Replace).IsValid());
+        EXPECT_EQ(cached_hand->GetState().Get(), hand_state_before);
+        EXPECT_EQ(cached_hand->GetState()->GetNodeCount(), 0u);
+        EXPECT_EQ(cached_robot->GetState().Get(), robot_state_before);
+        EXPECT_EQ(cached_robot->GetState()->GetNodeCount(), 0u);
+        EXPECT_EQ(cached_world->GetState().Get(), world_state_before);
+        EXPECT_EQ(cached_world->GetState()->GetNodeData(1)->overrides.size(), 1u);
+        EXPECT_EQ(ResourceCache::GetRef(hand_path).Get(), cached_hand.Get());
+        EXPECT_EQ(ResourceCache::GetRef(robot_path).Get(), cached_robot.Get());
+        EXPECT_EQ(ResourceCache::GetRef(world_path).Get(), cached_world.Get());
+        EXPECT_FALSE(ResourceCache::Has(wrong_type_path));
+
+        write_text(world_path, updated_world_bytes);
         auto replaced_world = dynamic_pointer_cast<PackedScene>(
                 ResourceLoader::Load(world_path, "PackedScene", CacheMode::Replace));
         ASSERT_TRUE(replaced_world.IsValid());
         EXPECT_EQ(replaced_world.Get(), cached_world.Get());
         EXPECT_EQ(replaced_world->GetState()->GetNodeInstance(1).Get(), cached_robot.Get());
         EXPECT_EQ(cached_robot->GetState()->GetNodeInstance(1).Get(), cached_hand.Get());
-        EXPECT_GT(cached_hand->GetState()->GetNodeCount(), 0u);
+        EXPECT_EQ(cached_robot->GetState()->GetNodeCount(), 2u);
+        EXPECT_EQ(cached_hand->GetState()->GetNodeCount(), 3u);
 
         const SceneState::NodeData* robot_node = replaced_world->GetState()->GetNodeData(1);
         ASSERT_NE(robot_node, nullptr);
