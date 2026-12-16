@@ -264,3 +264,85 @@ def test_env_training_state_roundtrip_and_validation():
             rows=5,
             cols=3,
         )
+
+
+def test_terrain_type_proportions_override_and_signature_compatibility():
+    from gobot.rl.locomotion.config import VelocityTaskCfg
+    from gobot.rl.locomotion.presets import Experiment, task_config
+    from gobot.rl.locomotion.training import (
+        _build_training_signature_data,
+        _canonical_task_identity,
+        _training_signature_hash,
+    )
+
+    step4c2_props = (0.30, 0.175, 0.175, 0.0875, 0.0875, 0.0875, 0.0875)
+    cfg_dummy = {"sub_terrains": [{"proportion": 0.2}] * 3 + [{"proportion": 0.1}] * 4}
+    default_types = assign_curriculum_terrain_types(1024, 7, cfg_dummy, fallback="floor")
+    assert np.bincount(default_types, minlength=7).tolist() == [204, 204, 204, 103, 103, 103, 103]
+
+    override_types = assign_curriculum_terrain_types(
+        1024, 7, cfg_dummy, fallback="floor", proportions=step4c2_props
+    )
+    assert np.bincount(override_types, minlength=7).tolist() == [306, 179, 179, 90, 90, 90, 90]
+    override_cpu = assign_curriculum_terrain_types(
+        1024, 7, cfg_dummy, fallback="proportional", proportions=step4c2_props
+    )
+    assert np.array_equal(override_types, override_cpu)
+
+    with pytest.raises(ValueError, match="length"):
+        assign_curriculum_terrain_types(16, 7, cfg_dummy, proportions=(0.5, 0.5))
+    with pytest.raises(ValueError, match="finite, non-negative"):
+        assign_curriculum_terrain_types(16, 2, cfg_dummy, proportions=(-0.1, 1.1))
+    with pytest.raises(ValueError, match="non-empty"):
+        VelocityTaskCfg(terrain_type_proportions=())
+    with pytest.raises(ValueError, match="positive"):
+        VelocityTaskCfg(terrain_type_proportions=(0.0, 0.0))
+    with pytest.raises(ValueError, match="finite non-negative"):
+        VelocityTaskCfg(terrain_type_proportions=(True, 0.5))
+
+    exp = Experiment(robot="g1", recipe="baseline", stage="rough", seed=42, num_envs=16, iterations=10)
+    cfg_default = task_config(exp)
+    assert "terrain_type_proportions" not in _canonical_task_identity(cfg_default)
+    cfg_override = task_config(exp)
+    cfg_override.terrain_type_proportions = step4c2_props
+    assert _canonical_task_identity(cfg_override)["terrain_type_proportions"] == step4c2_props
+    sig_default = _training_signature_hash(
+        _build_training_signature_data(exp, cfg_default, {"algorithm": {}}, backend="warp", use_amp=False)
+    )
+    sig_override = _training_signature_hash(
+        _build_training_signature_data(exp, cfg_override, {"algorithm": {}}, backend="warp", use_amp=False)
+    )
+    assert sig_default != sig_override
+
+
+def test_terrain_type_proportions_runtime_cpu_and_warp():
+    import torch
+    from gobot.rl.locomotion import make_velocity_env
+    from gobot.rl.locomotion.presets import Experiment, task_config
+
+    step4c2_props = (0.30, 0.175, 0.175, 0.0875, 0.0875, 0.0875, 0.0875)
+    expected_64 = proportional_counts(64, step4c2_props).tolist()
+
+    for backend in ("mujoco-cpu", "mujoco-warp"):
+        if backend == "mujoco-warp" and not torch.cuda.is_available():
+            continue
+        cfg = task_config(Experiment(robot="g1", recipe="baseline", stage="rough"), play=False)
+        cfg.scene_path = "res://g1_scene.jscn"
+        cfg.terrain_curriculum = True
+        cfg.terrain_type_proportions = step4c2_props
+        cfg.mujoco_solver_settings = {**cfg.mujoco_solver_settings, "convex_collision_iterations": 50}
+        device = "cuda:0" if backend == "mujoco-warp" else "cpu"
+        env = make_velocity_env(
+            cfg,
+            backend=backend,
+            num_envs=64,
+            device=device,
+            seed=42,
+            collect_step_extras=False,
+        )
+        try:
+            _, types = env.terrain_assignments
+            types_np = types.detach().cpu().numpy() if isinstance(types, torch.Tensor) else np.asarray(types)
+            assert np.bincount(types_np, minlength=7).tolist() == expected_64
+        finally:
+            env.close()

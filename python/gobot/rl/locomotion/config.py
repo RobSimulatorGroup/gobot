@@ -487,6 +487,7 @@ class VelocityTaskCfg:
     # Controls spawn-level progression over the authored terrain grid. Geometry
     # is owned by the TerrainGeneratorConfig referenced from the authored scene.
     terrain_curriculum: bool = True
+    terrain_type_proportions: tuple[float, ...] | None = None
     max_init_terrain_level: int | None = 5
     terrain_out_of_bounds: bool = True
     terrain_distance_buffer: float = 0.3
@@ -561,3 +562,18 @@ class VelocityTaskCfg:
                 raise ValueError("bipedal gait_clock requires exactly 2 feet")
         if float(self.rewards.gait_contact_match) != 0.0 and not self.gait_clock.enabled:
             raise ValueError("rewards.gait_contact_match requires gait_clock.enabled")
+        if self.terrain_type_proportions is not None:
+            raw = tuple(self.terrain_type_proportions)
+            if not raw:
+                raise ValueError("terrain_type_proportions must be non-empty when set")
+            values: list[float] = []
+            for item in raw:
+                if isinstance(item, bool) or not isinstance(item, (int, float)):
+                    raise ValueError("terrain_type_proportions entries must be finite non-negative numbers")
+                value = float(item)
+                if not math.isfinite(value) or value < 0.0:
+                    raise ValueError("terrain_type_proportions entries must be finite non-negative numbers")
+                values.append(value)
+            if sum(values) <= 0.0:
+                raise ValueError("terrain_type_proportions must contain at least one positive weight")
+            self.terrain_type_proportions = tuple(values)

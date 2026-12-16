@@ -42,6 +42,8 @@ def _training_signature_hash(signature_data):
 def _canonical_task_identity(cfg):
     task_identity = asdict(cfg)
     task_identity.pop('project_path', None)
+    if task_identity.get('terrain_type_proportions') is None:
+        task_identity.pop('terrain_type_proportions', None)
     observations = task_identity.get('observations')
     if isinstance(observations, dict):
         # Omit newly introduced backward-compatible defaults so unchanged legacy

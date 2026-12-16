@@ -65,16 +65,34 @@ def assign_curriculum_terrain_types(
     terrain_config: Mapping[str, Any],
     *,
     fallback: Literal["proportional", "floor"] = "proportional",
+    proportions: Sequence[float] | None = None,
 ) -> np.ndarray:
     """Assign initial curriculum terrain columns while preserving backend fallback semantics."""
+    if proportions is not None:
+        override = list(proportions)
+        if len(override) != cols:
+            raise ValueError(
+                f"terrain_type_proportions length ({len(override)}) must match terrain columns ({cols})"
+            )
+        override_arr = np.asarray(override, dtype=np.float64)
+        if not np.all(np.isfinite(override_arr)) or np.any(override_arr < 0.0) or not np.any(override_arr > 0.0):
+            raise ValueError("terrain_type_proportions must be finite, non-negative, and sum to > 0")
+        counts = proportional_counts(num_envs, override_arr)
+        types = np.repeat(np.arange(cols, dtype=np.int64), counts)
+        if types.size != num_envs:
+            raise RuntimeError(
+                f"terrain type assignment produced {types.size} entries for {num_envs} environments"
+            )
+        return types
+
     sub_terrains = terrain_config.get("sub_terrains", [])
-    proportions = [
+    resolved_proportions = [
         float(entry.get("proportion", 1.0))
         for entry in sub_terrains[:cols]
         if isinstance(entry, Mapping)
     ]
-    if len(proportions) == cols:
-        counts = proportional_counts(num_envs, proportions)
+    if len(resolved_proportions) == cols:
+        counts = proportional_counts(num_envs, resolved_proportions)
         types = np.repeat(np.arange(cols, dtype=np.int64), counts)
     elif fallback == "proportional":
         counts = proportional_counts(num_envs, [1.0] * cols)
@@ -205,12 +223,14 @@ class TerrainGridSpec:
         num_envs: int,
         *,
         fallback: Literal["proportional", "floor"] = "proportional",
+        proportions: Sequence[float] | None = None,
     ) -> np.ndarray:
         return assign_curriculum_terrain_types(
             num_envs,
             self.cols,
             self.terrain_config,
             fallback=fallback,
+            proportions=proportions,
         )
 
 

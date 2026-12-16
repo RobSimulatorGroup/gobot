@@ -1463,6 +1463,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         self._spawn_type_cols[:] = self._terrain_grid.assign_curriculum_types(
             self.num_envs,
             fallback="proportional",
+            proportions=self.cfg_obj.terrain_type_proportions,
         )
         max_init_level_cfg = self.cfg_obj.max_init_terrain_level
         max_init_level = rows - 1 if max_init_level_cfg is None else min(int(max_init_level_cfg), rows - 1)
