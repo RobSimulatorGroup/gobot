@@ -576,8 +576,13 @@ bool Editor::ExportFlattenedSnapshot(const std::string& path, FlattenedExportRep
     const std::string open_source =
             (engine_context_ != nullptr && !engine_context_->GetSceneSourcePath().empty())
                     ? ResolveAbsoluteResourcePath(engine_context_->GetSceneSourcePath())
-                    : (!current_scene_path_.empty() ? ResolveAbsoluteResourcePath(current_scene_path_) : std::string());
-    if (!open_source.empty() && open_source == resolved_target) {
+                    : std::string();
+    const std::string current_source =
+            !current_scene_path_.empty()
+                    ? ResolveAbsoluteResourcePath(current_scene_path_)
+                    : std::string();
+    if ((!open_source.empty() && open_source == resolved_target) ||
+        (!current_source.empty() && current_source == resolved_target)) {
         const std::string msg = fmt::format(
                 "Refusing to overwrite the currently open authored scene '{}' with a flattened snapshot. "
                 "Choose a separate output .jscn file.",
@@ -588,7 +593,16 @@ bool Editor::ExportFlattenedSnapshot(const std::string& path, FlattenedExportRep
     }
 
     std::unordered_set<std::string> referenced_scene_paths;
+    // 1. Latest recursive on-disk dependencies of the currently open authored scene file itself.
+    if (!current_scene_path_.empty()) {
+        PackedScene::CollectReferencedScenePaths(current_scene_path_, &referenced_scene_paths);
+    }
+    if (!open_source.empty() && open_source != current_source) {
+        PackedScene::CollectReferencedScenePaths(open_source, &referenced_scene_paths);
+    }
+    // 2. Active scene tree instances, unresolved attachments, and their on-disk dependencies.
     PackedScene::CollectReferencedScenePaths(edited_scene_->GetRoot(), &referenced_scene_paths);
+    // 3. Undo/Redo-retained scene instances and their on-disk dependencies.
     if (engine_context_ != nullptr) {
         std::vector<Ref<PackedScene>> retained_scenes;
         engine_context_->CollectCommandReferencedPackedScenes(&retained_scenes);

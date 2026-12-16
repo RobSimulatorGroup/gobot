@@ -3129,6 +3129,7 @@ TEST(TestEditorInteractions, p22_4_editor_export_guard_relative_path_disk_deps_a
     const std::string hand_path = "res://p22_4_hand.jscn";
     const std::string new_hand_path = "res://p22_4_new_hand.jscn";
     const std::string robot_path = "res://sub/p22_4_robot.jscn";
+    const std::string other_robot_path = "res://p22_4_other_robot.jscn";
     const std::string world_path = "res://p22_4_world.jscn";
 
     {
@@ -3176,6 +3177,20 @@ TEST(TestEditorInteractions, p22_4_editor_export_guard_relative_path_disk_deps_a
         Object::Delete(robot);
     }
     {
+        Ref<PackedScene> new_hand_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(new_hand_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(new_hand_asset.IsValid());
+        auto* other_robot = Object::New<Node3D>();
+        other_robot->SetName("OtherRobot");
+        Node* new_hand_inst = new_hand_asset->Instantiate();
+        new_hand_inst->SetSceneInstance(new_hand_asset);
+        other_robot->AddChild(new_hand_inst);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(other_robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, other_robot_path));
+        Object::Delete(other_robot);
+    }
+    {
         Ref<PackedScene> robot_asset = dynamic_pointer_cast<PackedScene>(
                 ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
         ASSERT_TRUE(robot_asset.IsValid());
@@ -3194,7 +3209,9 @@ TEST(TestEditorInteractions, p22_4_editor_export_guard_relative_path_disk_deps_a
         std::ifstream in(settings.GlobalizePath(res_path), std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     };
+    const std::string world_bytes_before = read_bytes(world_path);
     const std::string robot_bytes_before = read_bytes(robot_path);
+    const std::string other_robot_bytes_before = read_bytes(other_robot_path);
     const std::string hand_bytes_before = read_bytes(hand_path);
     const std::string new_hand_bytes_before = read_bytes(new_hand_path);
     const std::string tip_bytes_before = read_bytes(tip_path);
@@ -3246,13 +3263,51 @@ TEST(TestEditorInteractions, p22_4_editor_export_guard_relative_path_disk_deps_a
         out << robot_bytes_before;
     }
 
-    // 3. After in-place Flatten, Robot.jscn and Hand.jscn are still retained in the undo stack:
-    //    overwrite guard MUST continue blocking them until undo history no longer retains them.
+    // 2b. Externally update the currently open World.jscn file on disk so it now references
+    //     OtherRobot.jscn -> NewHand.jscn -> Tip.jscn. Even though in-memory World still points to
+    //     Robot.jscn, the guard MUST protect the open scene's latest on-disk recursive dependencies too.
+    {
+        std::string updated_world = world_bytes_before;
+        const std::size_t pos = updated_world.find(robot_path);
+        ASSERT_NE(pos, std::string::npos);
+        updated_world.replace(pos, robot_path.size(), other_robot_path);
+        std::ofstream out(settings.GlobalizePath(world_path), std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << updated_world;
+    }
+    {
+        Ref<PackedScene> fresh_world = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(fresh_world.IsValid());
+        Node* fresh_root = fresh_world->Instantiate();
+        ASSERT_NE(fresh_root, nullptr);
+        ASSERT_NE(fresh_root->GetNodeOrNull(NodePath("Robot/NewHand/Tip")), nullptr);
+        Object::Delete(fresh_root);
+    }
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(other_robot_path));
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(new_hand_path));
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(tip_path));
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(robot_path));
+    EXPECT_EQ(read_bytes(other_robot_path), other_robot_bytes_before);
+    EXPECT_EQ(read_bytes(new_hand_path), new_hand_bytes_before);
+    EXPECT_EQ(read_bytes(tip_path), tip_bytes_before);
+    EXPECT_EQ(read_bytes(robot_path), robot_bytes_before);
+
+    // Restore original World.jscn bytes.
+    {
+        std::ofstream out(settings.GlobalizePath(world_path), std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << world_bytes_before;
+    }
+
+    // 3. Verify Undo-stack protection and on-disk open-scene protection independently:
+    // 3a. Flatten Robot and save World so ONLY the undo stack still retains Robot.jscn -> Hand.jscn.
     EngineContext* context = editor->GetEngineContext();
     ASSERT_NE(context, nullptr);
     ASSERT_TRUE(context->ExecuteSceneCommand(
             std::make_unique<FlattenSceneInstanceCommand>(robot->GetInstanceId())));
     ASSERT_FALSE(robot->GetSceneInstance().IsValid());
+    ASSERT_TRUE(editor->SaveCurrentScene());
 
     EXPECT_FALSE(editor->ExportFlattenedSnapshot(robot_path));
     EXPECT_FALSE(editor->ExportFlattenedSnapshot(hand_path));
@@ -3272,8 +3327,24 @@ TEST(TestEditorInteractions, p22_4_editor_export_guard_relative_path_disk_deps_a
         Object::Delete(upper_root);
     }
 
-    // Once undo history is cleared and Robot is no longer referenced, exporting over robot_path is no longer blocked.
+    // 3b. Restore Robot via Undo & save World so disk World.jscn references Robot.jscn again, then
+    //     Redo Flatten and clear undo history WITHOUT saving World. Now ONLY disk World.jscn
+    //     references Robot.jscn -> Hand.jscn; overwrite guard MUST still block both!
+    ASSERT_TRUE(context->UndoSceneCommand());
+    ASSERT_TRUE(robot->GetSceneInstance().IsValid());
+    ASSERT_TRUE(editor->SaveCurrentScene());
+    ASSERT_TRUE(context->RedoSceneCommand());
+    ASSERT_FALSE(robot->GetSceneInstance().IsValid());
     context->MarkSceneDirtyBaseline();
+
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(robot_path));
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(hand_path));
+    EXPECT_EQ(read_bytes(robot_path), robot_bytes_before);
+    EXPECT_EQ(read_bytes(hand_path), hand_bytes_before);
+
+    // 3c. Once World is saved without the Robot reference AND undo history is empty, overwriting
+    //     robot_path is no longer blocked.
+    ASSERT_TRUE(editor->SaveCurrentScene());
     EXPECT_TRUE(editor->ExportFlattenedSnapshot(robot_path));
 
     Object::Delete(editor);

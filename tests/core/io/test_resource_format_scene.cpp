@@ -7212,4 +7212,11 @@ TEST_F(TestResourceFormatScene, p22_4_case_insensitive_jscn_save_and_on_disk_ref
     EXPECT_TRUE(referenced.contains(ResolveAbsoluteResourcePath(hand_old_path)));
     EXPECT_TRUE(referenced.contains(ResolveAbsoluteResourcePath(hand_new_path)));
     EXPECT_TRUE(referenced.contains(ResolveAbsoluteResourcePath(tip_path)));
+
+    std::unordered_set<std::string> referenced_from_path;
+    PackedScene::CollectReferencedScenePaths(robot_path, &referenced_from_path);
+    EXPECT_TRUE(referenced_from_path.contains(ResolveAbsoluteResourcePath(robot_path)));
+    EXPECT_FALSE(referenced_from_path.contains(ResolveAbsoluteResourcePath(hand_old_path)));
+    EXPECT_TRUE(referenced_from_path.contains(ResolveAbsoluteResourcePath(hand_new_path)));
+    EXPECT_TRUE(referenced_from_path.contains(ResolveAbsoluteResourcePath(tip_path)));
 }

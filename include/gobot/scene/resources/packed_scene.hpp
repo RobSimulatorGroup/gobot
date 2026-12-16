@@ -130,6 +130,9 @@ public:
     static void CollectReferencedScenePaths(
             const Ref<PackedScene>& scene,
             std::unordered_set<std::string>* out_resolved_paths);
+    static void CollectReferencedScenePaths(
+            const std::string& scene_path,
+            std::unordered_set<std::string>* out_resolved_paths);
 
     Node* Instantiate() const;
     Node* InstantiateDeferred(std::vector<Node*>* out_pending_instantiated) const;

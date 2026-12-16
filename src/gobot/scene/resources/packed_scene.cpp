@@ -3512,6 +3512,16 @@ void PackedScene::CollectReferencedScenePaths(
 }
 
 void PackedScene::CollectReferencedScenePaths(
+        const std::string& scene_path,
+        std::unordered_set<std::string>* out_resolved_paths) {
+    if (scene_path.empty() || out_resolved_paths == nullptr) {
+        return;
+    }
+    std::unordered_set<std::string> visited_disk_paths;
+    CollectOnDiskSceneDependenciesRecursive(scene_path, visited_disk_paths, out_resolved_paths);
+}
+
+void PackedScene::CollectReferencedScenePaths(
         const Node* root,
         std::unordered_set<std::string>* out_resolved_paths) {
     if (root == nullptr || out_resolved_paths == nullptr) {
