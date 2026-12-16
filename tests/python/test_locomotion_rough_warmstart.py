@@ -373,6 +373,47 @@ def test_eval_scene_resolution_no_silent_fallback_and_resource_hashes(tmp_path):
             flat_cfg, flat_manifest, exp=missing_rough_exp, terrain="rough", scene_path="res://does_not_exist.jscn"
         )
 
+    # 3b. Empty or whitespace manifest.scene_path MUST NOT silently fall back to g1_velocity_scene.jscn;
+    #     it must raise ValueError unless an explicit scene_path is supplied.
+    for empty_scene in ("", "   "):
+        empty_rough_manifest = replace(
+            flat_manifest,
+            task_name="g1_rough_velocity",
+            scene_path=empty_scene,
+        )
+        with pytest.raises(ValueError, match="empty manifest scene_path.*explicit scene_path"):
+            resolve_evaluation_scene_path(flat_cfg, empty_rough_manifest, exp=missing_rough_exp, terrain="rough")
+        with pytest.raises(ValueError, match="empty manifest scene_path.*explicit scene_path"):
+            _build_env_cfg_for_manifest(
+                empty_rough_manifest,
+                robot="g1",
+                terrain="rough",
+                experiment_info={**flat_payload["infos"]["experiment"], "stage": "rough"},
+            )
+        # Supplying an explicit scene_path resolves cleanly for legacy manifests with empty scene_path.
+        assert (
+            resolve_evaluation_scene_path(
+                flat_cfg,
+                empty_rough_manifest,
+                exp=missing_rough_exp,
+                terrain="rough",
+                scene_path="res://g1_scene.jscn",
+            )
+            == "res://g1_scene.jscn"
+        )
+        # Same-stage flat manifest with empty scene_path also requires explicit scene_path.
+        empty_flat_manifest = replace(flat_manifest, scene_path=empty_scene)
+        with pytest.raises(ValueError, match="empty manifest scene_path.*explicit scene_path"):
+            resolve_evaluation_scene_path(flat_cfg, empty_flat_manifest, exp=flat_exp, terrain="flat")
+
+    # 3c. build_policy_manifest rejects empty cfg.scene_path for newly authored manifests.
+    from gobot.rl.locomotion.manifest import build_policy_manifest
+
+    bad_cfg = task_config(flat_exp, play=True)
+    bad_cfg.scene_path = "   "
+    with pytest.raises(ValueError, match="non-empty cfg.scene_path"):
+        build_policy_manifest(None, bad_cfg, {}, Path(bad_cfg.project_path))
+
     # 4. End-to-end diagnostics and assessment reports record resolved scene/terrain paths and SHA-256 digests.
     short_spec = (
         DiagnosticScenarioSpec(

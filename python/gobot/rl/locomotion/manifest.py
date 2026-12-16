@@ -18,8 +18,11 @@ def build_policy_manifest(
     train_cfg: dict,
     project_path: Path,
 ) -> PolicyManifest:
+    scene_path = str(getattr(cfg, "scene_path", "") or "").strip()
+    if not scene_path:
+        raise ValueError("velocity policy manifest requires a non-empty cfg.scene_path")
     task_metadata = env.task_runtime_metadata
-    scene_digest = scene_bundle_digest(project_path, cfg.scene_path)
+    scene_digest = scene_bundle_digest(project_path, scene_path)
     robot_digest = scene_digest
     if cfg.robot_resource_path:
         from .robot_model import robot_physics_digest
@@ -46,7 +49,7 @@ def build_policy_manifest(
             "activation": str(train_cfg.get("actor", {}).get("activation", "elu")),
             "hidden_dims": tuple(train_cfg.get("actor", {}).get("hidden_dims", ())),
         },
-        scene_path=str(cfg.scene_path),
+        scene_path=scene_path,
         scene_digest=robot_digest,
         extras={
             "robot_name": str(cfg.robot_name),
