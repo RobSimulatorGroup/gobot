@@ -46,6 +46,13 @@ __all__ = [
 ]
 
 from .config import FootCfg, LocomotionRobotCfg, VelocityTaskCfg
+from .heading_hold import (
+    HeadingHoldCfg,
+    HeadingHoldController,
+    HeadingHoldStepInfo,
+    HeadingPerturbationCfg,
+    HeadingSensorPerturber,
+)
 
 def make_velocity_env(cfg, *, backend="mujoco-cpu", num_envs=64, device=None, seed=42, **kwargs):
     """Create a typed velocity environment from an authored scene and robot profile."""
@@ -65,4 +72,14 @@ def make_velocity_env(cfg, *, backend="mujoco-cpu", num_envs=64, device=None, se
         env = NaturalGaitEnv(env)
     return env
 
-__all__ += ["FootCfg", "LocomotionRobotCfg", "VelocityTaskCfg", "make_velocity_env"]
+__all__ += [
+    "FootCfg",
+    "HeadingHoldCfg",
+    "HeadingHoldController",
+    "HeadingHoldStepInfo",
+    "HeadingPerturbationCfg",
+    "HeadingSensorPerturber",
+    "LocomotionRobotCfg",
+    "VelocityTaskCfg",
+    "make_velocity_env",
+]

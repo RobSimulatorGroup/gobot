@@ -3,11 +3,12 @@ from pathlib import Path
 import numpy as np
 import gobot
 from . import make_velocity_env
+from .heading_hold import HeadingHoldCfg, HeadingHoldController
 from .manifest import apply_manifest_runtime_overrides, validate_policy
 from gobot.rl.policy import policy_manifest_from_onnx_metadata
 
 class VelocityPolicyPlayback:
-    def __init__(self, context, root, cfg, policy_path, *, device='cuda:0'):
+    def __init__(self, context, root, cfg, policy_path, *, device='cuda:0', heading_hold=None):
         import onnxruntime as ort
         import torch
         self.session = None
@@ -15,6 +16,17 @@ class VelocityPolicyPlayback:
         self.context = context
         self.cfg = cfg
         self.command = (0., 0., 0.)
+        self.last_applied_command = (0., 0., 0.)
+        self.last_heading_hold_info = None
+        if heading_hold is None or heading_hold is False:
+            self.heading_hold_cfg = HeadingHoldCfg(enabled=False)
+        elif heading_hold is True:
+            self.heading_hold_cfg = HeadingHoldCfg(enabled=True)
+        elif isinstance(heading_hold, HeadingHoldCfg):
+            self.heading_hold_cfg = heading_hold
+        else:
+            raise TypeError(f'heading_hold must be None, bool, or HeadingHoldCfg, got {type(heading_hold)!r}')
+        self._heading_hold = HeadingHoldController(self.heading_hold_cfg, num_envs=1)
         self.actor = ort.InferenceSession(str(policy_path), providers=['CPUExecutionProvider'])
         manifest = policy_manifest_from_onnx_metadata(self.actor.get_modelmeta().custom_metadata_map)
         if manifest is None:
@@ -41,6 +53,7 @@ class VelocityPolicyPlayback:
             _, columns = self.env.terrain_grid_shape
             self.env.set_terrain_assignments([cell // columns], [cell % columns], fixed=True)
             self.env.reset()
+            self._heading_hold.reset(initial_quaternion=self._base_quaternion())
             links = []
             stack = [root]
             while stack:
@@ -56,15 +69,43 @@ class VelocityPolicyPlayback:
         except Exception:
             self.close()
             raise
+    def _base_quaternion(self):
+        quat = self.env.locomotion_state()['base_quaternion']
+        if hasattr(quat, 'detach'):
+            quat = quat.detach().cpu().numpy()
+        return np.asarray(quat, dtype=np.float64)
+
+    @property
+    def heading_hold_enabled(self) -> bool:
+        return self._heading_hold.enabled
+
+    def set_heading_hold(self, enabled: bool) -> bool:
+        state = self._heading_hold.set_enabled(bool(enabled))
+        if state and self.env is not None:
+            self._heading_hold.reset(initial_quaternion=self._base_quaternion())
+        return state
+
     def step(self, *, nsteps=1):
         import torch
         for _ in range(nsteps):
-            self.env.set_command(self.command)
+            if self._heading_hold.enabled:
+                applied, info = self._heading_hold.apply(
+                    self.command,
+                    quaternion=self._base_quaternion(),
+                )
+                self.last_heading_hold_info = info
+                self.last_applied_command = tuple(float(v) for v in applied)
+                self.env.set_command(applied)
+            else:
+                self.last_heading_hold_info = None
+                self.last_applied_command = tuple(float(v) for v in self.command)
+                self.env.set_command(self.command)
             observation = self.env.get_observations()['actor'].detach().cpu().numpy()
             action = self.actor.run(None, {self.actor.get_inputs()[0].name: observation})[0]
             self.env.step(action)
     def reset(self):
         self.env.reset()
+        self._heading_hold.reset(initial_quaternion=self._base_quaternion())
     def close(self):
         session, self.session = self.session, None
         if session is not None:
