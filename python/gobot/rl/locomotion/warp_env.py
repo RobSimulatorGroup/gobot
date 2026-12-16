@@ -48,6 +48,7 @@ from .domain_randomization import apply_warp_startup_domain_randomization
 from .gait_clock import BipedalGaitClock
 from .terms import (
     CausalCycleVelocityTracker,
+    StraightHeadingAnchorTracker,
     TurnInPlaceAnchorTracker,
     gait_contact_match_reward,
     locomotion_failure_mask,
@@ -341,6 +342,8 @@ class WarpVelocityEnv:
             extra_reward_terms.append("gait_contact_match")
         if float(self.cfg_obj.rewards.turn_in_place_anchor) != 0.0:
             extra_reward_terms.append("turn_in_place_anchor")
+        if float(self.cfg_obj.rewards.straight_heading_anchor) != 0.0:
+            extra_reward_terms.append("straight_heading_anchor")
         if float(self.cfg_obj.rewards.track_turn_in_place) != 0.0:
             extra_reward_terms.append("track_turn_in_place")
         if float(self.cfg_obj.rewards.track_velocity_cycle_mean) != 0.0:
@@ -353,12 +356,18 @@ class WarpVelocityEnv:
         self._training_low_speed_straight_signed: torch.Tensor | None = None
         self._training_pure_turn_tracking: torch.Tensor | None = None
         self._training_turn_anchor_sums: torch.Tensor | None = None
+        self._training_heading_anchor_sums: torch.Tensor | None = None
         self._training_turn_in_place_sums: torch.Tensor | None = None
         self._training_cycle_mean_sums: torch.Tensor | None = None
         self._training_run_launch_clock_sums: torch.Tensor | None = None
         self._turn_in_place_anchor: TurnInPlaceAnchorTracker | None = (
             TurnInPlaceAnchorTracker(self.num_envs, backend="torch", device=self._torch_device)
             if float(self.cfg_obj.rewards.turn_in_place_anchor) != 0.0
+            else None
+        )
+        self._straight_heading_anchor: StraightHeadingAnchorTracker | None = (
+            StraightHeadingAnchorTracker(self.num_envs, backend="torch", device=self._torch_device)
+            if float(self.cfg_obj.rewards.straight_heading_anchor) != 0.0
             else None
         )
         self._cycle_velocity_tracker: CausalCycleVelocityTracker | None = (
@@ -985,6 +994,10 @@ class WarpVelocityEnv:
         previous = self._state.obs
         self._reset_idx(ids, torch.zeros_like(ids))
         self.provider.forward()
+        if self._straight_heading_anchor is not None and ids.numel() > 0:
+            self._straight_heading_anchor.seed_heading(
+                self._heading().index_select(0, ids), ids
+            )
         self._refresh_foot_contacts()
         self._compute_commands(dt=0.0, env_ids=ids)
         self.provider.sense()
@@ -1087,6 +1100,10 @@ class WarpVelocityEnv:
         # Any scene reset invalidates this cache for the whole batch.
         if reset_ids.numel() > 0:
             self._refresh_foot_contacts()
+            if self._straight_heading_anchor is not None:
+                self._straight_heading_anchor.seed_heading(
+                    self._heading().index_select(0, reset_ids), reset_ids
+                )
         command_dt = (~done).float() * self.step_dt
         self._commanded_displacement.add_(command_displacement_step(
             self._command, self._arrays["xquat"][:, self._base_body_id], command_dt, torch))
@@ -1122,6 +1139,8 @@ class WarpVelocityEnv:
                 training_stats["pure_turn_tracking_sums"] = self._training_pure_turn_tracking
             if self._training_turn_anchor_sums is not None:
                 training_stats["turn_anchor_sums"] = self._training_turn_anchor_sums
+            if self._training_heading_anchor_sums is not None:
+                training_stats["heading_anchor_sums"] = self._training_heading_anchor_sums
             if self._training_turn_in_place_sums is not None:
                 training_stats["turn_in_place_kernel_sums"] = self._training_turn_in_place_sums
             if self._training_cycle_mean_sums is not None:
@@ -1316,13 +1335,19 @@ class WarpVelocityEnv:
             self._pre_stop_mode[entering_stop] = prev_mode[entering_stop]
             self._stop_time[entering_stop] = 0.0
         self._stop_time[~new_standing] = 0.0
-        if self._cycle_velocity_tracker is not None:
+        if self._cycle_velocity_tracker is not None or self._straight_heading_anchor is not None:
             changed_ids = torch.nonzero(
                 torch.linalg.vector_norm(self._command - prev_command, dim=1) > 1.0e-4,
                 as_tuple=False,
             ).flatten()
             if changed_ids.numel() > 0:
-                self._cycle_velocity_tracker.reset(changed_ids)
+                if self._cycle_velocity_tracker is not None:
+                    self._cycle_velocity_tracker.reset(changed_ids)
+                if self._straight_heading_anchor is not None:
+                    self._straight_heading_anchor.on_command_change(
+                        changed_ids,
+                        self._heading().index_select(0, changed_ids),
+                    )
         if self._gait_clock is not None and not bool(torch.equal(prev_command, self._command)):
             if self._gait_clock_pre_step_snapshot is not None:
                 self._gait_clock.restore(self._gait_clock_pre_step_snapshot)
@@ -1523,6 +1548,8 @@ class WarpVelocityEnv:
             self._gait_clock.reset(env_ids)
         if self._turn_in_place_anchor is not None:
             self._turn_in_place_anchor.reset(env_ids)
+        if self._straight_heading_anchor is not None:
+            self._straight_heading_anchor.reset(env_ids)
         if self._cycle_velocity_tracker is not None:
             self._cycle_velocity_tracker.reset(env_ids)
         self._reset_push_timers(env_ids)
@@ -1927,6 +1954,11 @@ class WarpVelocityEnv:
             self._command_counter[env_ids]+=1
             if self._cycle_velocity_tracker is not None:
                 self._cycle_velocity_tracker.reset(env_ids)
+            if (not is_reset) and self._straight_heading_anchor is not None:
+                self._straight_heading_anchor.on_command_change(
+                    env_ids,
+                    self._heading().index_select(0, env_ids),
+                )
             self._update_command_transition_state(
                 env_ids,
                 is_reset=is_reset,
@@ -2091,6 +2123,11 @@ class WarpVelocityEnv:
         self._command_counter[env_ids] += 1
         if self._cycle_velocity_tracker is not None:
             self._cycle_velocity_tracker.reset(env_ids)
+        if (not is_reset) and self._straight_heading_anchor is not None:
+            self._straight_heading_anchor.on_command_change(
+                env_ids,
+                self._heading().index_select(0, env_ids),
+            )
         self._update_command_transition_state(
             env_ids,
             is_reset=is_reset,
@@ -2683,6 +2720,33 @@ class WarpVelocityEnv:
             else:
                 terms[:, anchor_index] = 0.0
                 self._training_turn_anchor_sums = None
+        self._training_heading_anchor_sums = None
+        if (
+            "straight_heading_anchor" in self._reward_term_names
+            and self._straight_heading_anchor is not None
+        ):
+            h_anchor_index = self._reward_term_names.index("straight_heading_anchor")
+            h_anchor_active = (
+                reward_cfg.straight_heading_anchor_start_step <= 0
+                or self.common_step_counter > reward_cfg.straight_heading_anchor_start_step
+            )
+            h_anchor_excess, h_anchor_stats = self._straight_heading_anchor.step(
+                self._command,
+                self._heading(),
+                is_heading_env=self._is_heading_env,
+                step_dt=self.step_dt,
+                deadband=reward_cfg.straight_heading_anchor_deadband,
+                saturation=reward_cfg.straight_heading_anchor_saturation,
+                settling_time=reward_cfg.straight_heading_anchor_settling_time,
+                min_command=reward_cfg.straight_heading_anchor_min_command,
+                collect_stats=bool(getattr(self, "collect_training_stats", False)) and h_anchor_active,
+            )
+            if h_anchor_active:
+                terms[:, h_anchor_index] = self._reward_weights[h_anchor_index] * h_anchor_excess
+                self._training_heading_anchor_sums = h_anchor_stats
+            else:
+                terms[:, h_anchor_index] = 0.0
+                self._training_heading_anchor_sums = None
         self._training_turn_in_place_sums = None
         if "track_turn_in_place" in self._reward_term_names:
             turn_index = self._reward_term_names.index("track_turn_in_place")
