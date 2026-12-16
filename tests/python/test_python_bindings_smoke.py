@@ -2171,6 +2171,48 @@ def main():
             loaded_gripper.flatten_scene_instance()
             assert not loaded_gripper.is_scene_instance
             assert not loaded_jaw.is_inherited
+
+            # 6d. P2.2-4 review regressions:
+            # - Flattening a standalone gobot.load_scene() must NOT dirty or pollute the active EngineContext undo stack.
+            # - Uppercase .JSCN snapshot export must write __META_TYPE__ == "SCENE" and reload cleanly.
+            import gc as _gc
+
+            default_ctx = gobot.app.context()
+            default_ctx.set_project_path(p22_project)
+            active_world = default_ctx.load_scene("res://p22_world.jscn")
+            active_world.name = "ActiveEditedWorld"
+            default_ctx.mark_scene_clean()
+            assert not default_ctx.scene_dirty
+            assert default_ctx.undo_name == "Rename Node"
+
+            p22_ctx.load_scene("res://p22_world.jscn")
+            p22_ctx.mark_scene_clean()
+
+            standalone_world = gobot.load_scene("res://p22_world.jscn")
+            standalone_robot = standalone_world.root.find("Robot")
+            assert standalone_robot is not None and standalone_robot.is_scene_instance
+            standalone_robot.flatten_scene_instance()
+            assert not standalone_robot.is_scene_instance
+            assert not default_ctx.scene_dirty
+            assert default_ctx.undo_name == "Rename Node"
+            assert not p22_ctx.scene_dirty
+
+            del standalone_robot
+            del standalone_world
+            _gc.collect()
+            assert default_ctx.undo() is True
+            assert active_world.name == "World"
+
+            upper_snapshot = "res://p22_4_UPPER.JSCN"
+            gobot.save_scene(active_world, upper_snapshot, flatten=True)
+            upper_doc = json.loads((Path(p22_project) / "p22_4_UPPER.JSCN").read_text(encoding="utf-8"))
+            assert upper_doc["__META_TYPE__"] == "SCENE"
+            assert len(upper_doc.get("__NODES__", [])) >= 6
+            reloaded_upper = gobot.load_scene(upper_snapshot)
+            assert reloaded_upper.root.name == "World"
+            assert reloaded_upper.root.find("Robot/Wrist/Hand/FingerCam") is not None
+
+            default_ctx.clear_scene()
             p22_ctx.clear_scene()
         gobot.set_project_path(p21b_project)
 

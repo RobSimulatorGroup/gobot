@@ -7093,3 +7093,123 @@ TEST_F(TestResourceFormatScene, p22_export_flattened_snapshot_is_self_contained_
     Object::Delete(snap_root);
     Object::Delete(world);
 }
+
+TEST_F(TestResourceFormatScene, p22_4_case_insensitive_jscn_save_and_on_disk_referenced_scene_paths) {
+    using namespace gobot;
+
+    // 1. Uppercase .JSCN save & ExportFlattenedSnapshot must write __META_TYPE__ == "SCENE" and reload cleanly.
+    const std::string upper_scene_path = "res://p22_4_upper_scene.JSCN";
+    const std::string upper_snapshot_path = "res://p22_4_upper_snapshot.JSCN";
+    {
+        auto* root = Object::New<Node3D>();
+        root->SetName("UpperRoot");
+        auto* child = Object::New<Camera3D>();
+        child->SetName("UpperCam");
+        child->SetFovy(static_cast<RealType>(63.0));
+        root->AddChild(child);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        ASSERT_TRUE(ResourceSaver::Save(packed, upper_scene_path));
+        ASSERT_TRUE(PackedScene::ExportFlattenedSnapshot(root, upper_snapshot_path));
+        Object::Delete(root);
+    }
+
+    for (const std::string& p : {upper_scene_path, upper_snapshot_path}) {
+        std::ifstream in(project_settings.GlobalizePath(p));
+        ASSERT_TRUE(in.is_open());
+        const Json doc = Json::parse(in);
+        EXPECT_EQ(doc.at("__META_TYPE__").get<std::string>(), "SCENE");
+        EXPECT_EQ(doc.at("__NODES__").size(), 2u);
+
+        Ref<PackedScene> reloaded = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(p, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(reloaded.IsValid());
+        Node* inst = reloaded->Instantiate();
+        ASSERT_NE(inst, nullptr);
+        EXPECT_EQ(inst->GetName(), "UpperRoot");
+        auto* cam = Object::PointerCastTo<Camera3D>(inst->GetNodeOrNull(NodePath("UpperCam")));
+        ASSERT_NE(cam, nullptr);
+        EXPECT_NEAR(cam->GetFovy(), static_cast<RealType>(63.0), CMP_EPSILON);
+        Object::Delete(inst);
+    }
+
+    // Saving a non-PackedScene resource to uppercase .JSCN must be rejected consistently.
+    auto mat = MakeRef<PBRMaterial3D>();
+    EXPECT_FALSE(ResourceSaver::Save(mat, "res://p22_4_not_a_scene.JSCN"));
+
+    // 2. CollectReferencedScenePaths merges BOTH in-memory SceneState AND fresh recursive on-disk
+    //    dependencies (including transitive links & backslash relative paths), and terminates on cycles.
+    const std::string tip_path = "res://p22_4_tip.jscn";
+    const std::string hand_old_path = "res://p22_4_hand_old.jscn";
+    const std::string hand_new_path = "res://sub/p22_4_hand_new.jscn";
+    const std::string robot_path = "res://sub/p22_4_robot.jscn";
+
+    auto save_simple_node = [](const std::string& path, const std::string& name) {
+        auto* n = Object::New<Node3D>();
+        n->SetName(name);
+        auto p = MakeRef<PackedScene>();
+        ASSERT_TRUE(p->Pack(n));
+        ASSERT_TRUE(ResourceSaver::Save(p, path));
+        Object::Delete(n);
+    };
+    save_simple_node(tip_path, "Tip");
+    save_simple_node(hand_old_path, "HandOld");
+    {
+        Ref<PackedScene> tip_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(tip_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(tip_asset.IsValid());
+        tip_asset->SetPathWithoutCache(tip_path);
+        auto* hand_new = Object::New<Node3D>();
+        hand_new->SetName("HandNew");
+        Node* tip_inst = tip_asset->Instantiate();
+        tip_inst->SetSceneInstance(tip_asset);
+        hand_new->AddChild(tip_inst);
+        auto p = MakeRef<PackedScene>();
+        ASSERT_TRUE(p->Pack(hand_new));
+        ASSERT_TRUE(ResourceSaver::Save(p, hand_new_path));
+        Object::Delete(hand_new);
+    }
+    {
+        Ref<PackedScene> hand_old_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(hand_old_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(hand_old_asset.IsValid());
+        hand_old_asset->SetPathWithoutCache(hand_old_path);
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        Node* hand_inst = hand_old_asset->Instantiate();
+        hand_inst->SetSceneInstance(hand_old_asset);
+        robot->AddChild(hand_inst);
+        auto p = MakeRef<PackedScene>();
+        ASSERT_TRUE(p->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(p, robot_path));
+        Object::Delete(robot);
+    }
+
+    // Load Robot into memory while it still points to HandOld.
+    Ref<PackedScene> stale_robot = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(stale_robot.IsValid());
+    stale_robot->SetPathWithoutCache(robot_path);
+
+    // Externally update Robot.jscn on disk so it now references HandNew (via relative path with backslash)
+    // which transitively references Tip.jscn!
+    {
+        std::ifstream in(project_settings.GlobalizePath(robot_path));
+        ASSERT_TRUE(in.is_open());
+        Json doc = Json::parse(in);
+        ASSERT_TRUE(doc.contains("__EXT_RESOURCES__") && doc["__EXT_RESOURCES__"].is_array());
+        ASSERT_EQ(doc["__EXT_RESOURCES__"].size(), 1u);
+        doc["__EXT_RESOURCES__"][0]["__PATH__"] = ".\\p22_4_hand_new.jscn";
+        std::ofstream out(project_settings.GlobalizePath(robot_path), std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << doc.dump(2);
+    }
+
+    std::unordered_set<std::string> referenced;
+    PackedScene::CollectReferencedScenePaths(stale_robot, &referenced);
+    EXPECT_TRUE(referenced.contains(ResolveAbsoluteResourcePath(robot_path)));
+    EXPECT_TRUE(referenced.contains(ResolveAbsoluteResourcePath(hand_old_path)));
+    EXPECT_TRUE(referenced.contains(ResolveAbsoluteResourcePath(hand_new_path)));
+    EXPECT_TRUE(referenced.contains(ResolveAbsoluteResourcePath(tip_path)));
+}

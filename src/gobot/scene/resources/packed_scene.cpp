@@ -2401,62 +2401,6 @@ bool PackedScene::ExportFlattenedSnapshot(Node* root,
     return true;
 }
 
-void PackedScene::CollectReferencedScenePaths(
-        const Node* root,
-        std::unordered_set<std::string>* out_resolved_paths) {
-    if (root == nullptr || out_resolved_paths == nullptr) {
-        return;
-    }
-
-    std::unordered_set<const PackedScene*> visited_scenes;
-
-    auto collect_scene = [&](const Ref<PackedScene>& scene, auto&& self_ref) -> void {
-        if (!scene.IsValid() || !visited_scenes.insert(scene.Get()).second) {
-            return;
-        }
-        const std::string& resolved_key = scene->GetResolvedPath();
-        const std::string candidate =
-                (!resolved_key.empty() && resolved_key.find("::") == std::string::npos)
-                        ? resolved_key
-                        : scene->GetPath();
-        if (!candidate.empty()) {
-            const std::string canonical = ResolveAbsoluteResourcePath(candidate);
-            if (!canonical.empty()) {
-                out_resolved_paths->insert(canonical);
-            }
-        }
-        const Ref<SceneState> state = scene->GetState();
-        if (!state.IsValid()) {
-            return;
-        }
-        for (std::size_t i = 0; i < state->GetNodeCount(); ++i) {
-            const SceneState::NodeData* node_data = state->GetNodeData(i);
-            if (node_data != nullptr && node_data->instance.IsValid()) {
-                self_ref(node_data->instance, self_ref);
-            }
-        }
-    };
-
-    auto visit_node = [&](const Node* node, auto&& self_ref) -> void {
-        if (node == nullptr) {
-            return;
-        }
-        if (const Ref<PackedScene> inst = node->GetSceneInstance(); inst.IsValid()) {
-            collect_scene(inst, collect_scene);
-        }
-        for (const auto& attachment : node->GetUnresolvedInstanceAttachments()) {
-            if (attachment.subtree.IsValid()) {
-                collect_scene(attachment.subtree, collect_scene);
-            }
-        }
-        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
-            self_ref(node->GetChild(static_cast<int>(i)), self_ref);
-        }
-    };
-
-    visit_node(root, visit_node);
-}
-
 struct PackedScene::InstantiationContext {
     struct ValidLocalMount {
         std::size_t mount_idx = 0;
@@ -3494,7 +3438,109 @@ bool SearchSceneDependencyCycle(
     return false;
 }
 
+void CollectOnDiskSceneDependenciesRecursive(
+        const std::string& raw_path,
+        std::unordered_set<std::string>& visited_disk_paths,
+        std::unordered_set<std::string>* out_resolved_paths) {
+    if (raw_path.empty() || out_resolved_paths == nullptr || !IsSceneFormatPath(raw_path)) {
+        return;
+    }
+    const std::string canonical = ResolveAbsoluteResourcePath(raw_path);
+    if (canonical.empty()) {
+        return;
+    }
+    out_resolved_paths->insert(canonical);
+    if (!visited_disk_paths.insert(canonical).second) {
+        return;
+    }
+    std::vector<std::string> disk_deps;
+    if (!TryReadOnDiskSceneDependencies(raw_path, &disk_deps)) {
+        return;
+    }
+    for (const std::string& dep_path : disk_deps) {
+        CollectOnDiskSceneDependenciesRecursive(dep_path, visited_disk_paths, out_resolved_paths);
+    }
+}
+
+void CollectReferencedScenePathsFromScene(
+        const Ref<PackedScene>& scene,
+        std::unordered_set<const PackedScene*>& visited_scenes,
+        std::unordered_set<std::string>& visited_disk_paths,
+        std::unordered_set<std::string>* out_resolved_paths) {
+    if (!scene.IsValid() || out_resolved_paths == nullptr ||
+        !visited_scenes.insert(scene.Get()).second) {
+        return;
+    }
+    const std::string& resolved_key = scene->GetResolvedPath();
+    const std::string candidate =
+            (!resolved_key.empty() && resolved_key.find("::") == std::string::npos)
+                    ? resolved_key
+                    : scene->GetPath();
+    if (!candidate.empty()) {
+        const std::string canonical = ResolveAbsoluteResourcePath(candidate);
+        if (!canonical.empty()) {
+            out_resolved_paths->insert(canonical);
+        }
+        // Merge recursive on-disk scene dependencies with the in-memory SceneState graph so
+        // externally updated source scenes cannot bypass overwrite protection via stale caches.
+        CollectOnDiskSceneDependenciesRecursive(candidate, visited_disk_paths, out_resolved_paths);
+    }
+    const Ref<SceneState> state = scene->GetState();
+    if (!state.IsValid()) {
+        return;
+    }
+    for (std::size_t i = 0; i < state->GetNodeCount(); ++i) {
+        const SceneState::NodeData* node_data = state->GetNodeData(i);
+        if (node_data != nullptr && node_data->instance.IsValid()) {
+            CollectReferencedScenePathsFromScene(
+                    node_data->instance, visited_scenes, visited_disk_paths, out_resolved_paths);
+        }
+    }
+}
+
 } // namespace
+
+void PackedScene::CollectReferencedScenePaths(
+        const Ref<PackedScene>& scene,
+        std::unordered_set<std::string>* out_resolved_paths) {
+    if (!scene.IsValid() || out_resolved_paths == nullptr) {
+        return;
+    }
+    std::unordered_set<const PackedScene*> visited_scenes;
+    std::unordered_set<std::string> visited_disk_paths;
+    CollectReferencedScenePathsFromScene(scene, visited_scenes, visited_disk_paths, out_resolved_paths);
+}
+
+void PackedScene::CollectReferencedScenePaths(
+        const Node* root,
+        std::unordered_set<std::string>* out_resolved_paths) {
+    if (root == nullptr || out_resolved_paths == nullptr) {
+        return;
+    }
+    std::unordered_set<const PackedScene*> visited_scenes;
+    std::unordered_set<std::string> visited_disk_paths;
+
+    auto visit_node = [&](const Node* node, auto&& self_ref) -> void {
+        if (node == nullptr) {
+            return;
+        }
+        if (const Ref<PackedScene> inst = node->GetSceneInstance(); inst.IsValid()) {
+            CollectReferencedScenePathsFromScene(
+                    inst, visited_scenes, visited_disk_paths, out_resolved_paths);
+        }
+        for (const auto& attachment : node->GetUnresolvedInstanceAttachments()) {
+            if (attachment.subtree.IsValid()) {
+                CollectReferencedScenePathsFromScene(
+                        attachment.subtree, visited_scenes, visited_disk_paths, out_resolved_paths);
+            }
+        }
+        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+            self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+        }
+    };
+
+    visit_node(root, visit_node);
+}
 
 bool PackedScene::WouldCreateSceneDependencyCycle(
         const std::string& target_scene_path,

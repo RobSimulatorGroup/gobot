@@ -103,6 +103,35 @@ std::string FileStemOrFilename(const std::string& path) {
     return name.empty() ? "[unsaved]" : name;
 }
 
+std::string ResolveExportTargetAbsolutePath(const std::string& path) {
+    if (path.empty()) {
+        return {};
+    }
+    std::string global_path = path;
+    if (ProjectSettings::HasInstance()) {
+        const auto* settings = ProjectSettings::GetInstance();
+        if (path.starts_with("res://")) {
+            global_path = settings->GlobalizePath(settings->LocalizePath(path));
+        } else {
+            global_path = settings->GlobalizePath(path);
+        }
+    }
+    if (global_path.empty() || global_path.find("://") != std::string::npos) {
+        return {};
+    }
+    std::error_code ec;
+    const std::filesystem::path fs_path(global_path);
+    const std::filesystem::path abs_path = std::filesystem::absolute(fs_path, ec);
+    if (ec || abs_path.empty()) {
+        return fs_path.lexically_normal().generic_string();
+    }
+    const std::filesystem::path canonical = std::filesystem::weakly_canonical(abs_path, ec);
+    if (!ec && !canonical.empty()) {
+        return canonical.lexically_normal().generic_string();
+    }
+    return abs_path.lexically_normal().generic_string();
+}
+
 std::optional<NodePath> CaptureRelativeNodePath(const Node* root, const Node* node) {
     if (root == nullptr || node == nullptr) {
         return std::nullopt;
@@ -535,37 +564,50 @@ bool Editor::ExportFlattenedSnapshot(const std::string& path, FlattenedExportRep
         return false;
     }
 
-    const std::string resolved_target = ResolveAbsoluteResourcePath(path);
-    if (!resolved_target.empty()) {
-        const std::string open_source =
-                (engine_context_ != nullptr && !engine_context_->GetSceneSourcePath().empty())
-                        ? ResolveAbsoluteResourcePath(engine_context_->GetSceneSourcePath())
-                        : (!current_scene_path_.empty() ? ResolveAbsoluteResourcePath(current_scene_path_) : std::string());
-        if (!open_source.empty() && open_source == resolved_target) {
-            const std::string msg = fmt::format(
-                    "Refusing to overwrite the currently open authored scene '{}' with a flattened snapshot. "
-                    "Choose a separate output .jscn file.",
-                    current_scene_path_.empty() ? path : current_scene_path_);
-            LOG_ERROR("{}", msg);
-            RequestExportNotice("Export Flattened Snapshot Blocked", msg);
-            return false;
-        }
+    const std::string resolved_target = ResolveExportTargetAbsolutePath(path);
+    if (resolved_target.empty()) {
+        const std::string msg = fmt::format(
+                "Failed to resolve target path '{}' for flattened snapshot export.", path);
+        LOG_ERROR("{}", msg);
+        RequestExportNotice("Export Flattened Snapshot Failed", msg);
+        return false;
+    }
 
-        std::unordered_set<std::string> referenced_scene_paths;
-        PackedScene::CollectReferencedScenePaths(edited_scene_->GetRoot(), &referenced_scene_paths);
-        if (referenced_scene_paths.contains(resolved_target)) {
-            const std::string msg = fmt::format(
-                    "Refusing to overwrite referenced source scene asset '{}' with a flattened snapshot. "
-                    "Choose a separate output .jscn file.",
-                    path);
-            LOG_ERROR("{}", msg);
-            RequestExportNotice("Export Flattened Snapshot Blocked", msg);
-            return false;
+    const std::string open_source =
+            (engine_context_ != nullptr && !engine_context_->GetSceneSourcePath().empty())
+                    ? ResolveAbsoluteResourcePath(engine_context_->GetSceneSourcePath())
+                    : (!current_scene_path_.empty() ? ResolveAbsoluteResourcePath(current_scene_path_) : std::string());
+    if (!open_source.empty() && open_source == resolved_target) {
+        const std::string msg = fmt::format(
+                "Refusing to overwrite the currently open authored scene '{}' with a flattened snapshot. "
+                "Choose a separate output .jscn file.",
+                current_scene_path_.empty() ? path : current_scene_path_);
+        LOG_ERROR("{}", msg);
+        RequestExportNotice("Export Flattened Snapshot Blocked", msg);
+        return false;
+    }
+
+    std::unordered_set<std::string> referenced_scene_paths;
+    PackedScene::CollectReferencedScenePaths(edited_scene_->GetRoot(), &referenced_scene_paths);
+    if (engine_context_ != nullptr) {
+        std::vector<Ref<PackedScene>> retained_scenes;
+        engine_context_->CollectCommandReferencedPackedScenes(&retained_scenes);
+        for (const Ref<PackedScene>& retained_scene : retained_scenes) {
+            PackedScene::CollectReferencedScenePaths(retained_scene, &referenced_scene_paths);
         }
+    }
+    if (referenced_scene_paths.contains(resolved_target)) {
+        const std::string msg = fmt::format(
+                "Refusing to overwrite referenced source scene asset '{}' with a flattened snapshot. "
+                "Choose a separate output .jscn file.",
+                path);
+        LOG_ERROR("{}", msg);
+        RequestExportNotice("Export Flattened Snapshot Blocked", msg);
+        return false;
     }
 
     FlattenedExportReport report;
-    if (!edited_scene_->ExportFlattenedSnapshot(path, &report)) {
+    if (!edited_scene_->ExportFlattenedSnapshot(resolved_target, &report)) {
         const std::string msg = fmt::format("Failed to export flattened snapshot to '{}'.", path);
         LOG_ERROR("{}", msg);
         RequestExportNotice("Export Flattened Snapshot Failed", msg);
@@ -2013,7 +2055,7 @@ void Editor::HandleSceneFileDialogSelection() {
     std::filesystem::path selected_path = file_browser_->GetSelected();
     if ((scene_file_dialog_mode_ == SceneFileDialogMode::SaveAs ||
          scene_file_dialog_mode_ == SceneFileDialogMode::ExportFlattened) &&
-        selected_path.extension() != ".jscn") {
+        ToLower(selected_path.extension().string()) != ".jscn") {
         selected_path += ".jscn";
     }
 

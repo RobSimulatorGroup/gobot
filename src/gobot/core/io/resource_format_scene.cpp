@@ -1219,7 +1219,7 @@ bool ResourceFormatLoaderScene::HandlesType(const std::string& type) const {
 
 bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<Resource> &resource, ResourceSaverFlags flags)
 {
-    if (path.ends_with(".jscn")) {
+    if (ToLower(GetFileExtension(path)) == "jscn") {
         packed_scene_ = gobot::dynamic_pointer_cast<PackedScene>(resource);
     }
 
@@ -1752,7 +1752,7 @@ ResourceFormatSaverScene* ResourceFormatSaverScene::GetInstance() {
 }
 
 bool ResourceFormatSaverScene::Save(const Ref<Resource> &resource, const std::string &path, ResourceSaverFlags flags) {
-    if (path.ends_with(".jscn") && !gobot::dynamic_pointer_cast<PackedScene>(resource)) {
+    if (ToLower(GetFileExtension(path)) == "jscn" && !gobot::dynamic_pointer_cast<PackedScene>(resource)) {
         return false;
     }
 

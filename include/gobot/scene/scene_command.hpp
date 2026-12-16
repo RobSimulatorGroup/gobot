@@ -306,6 +306,7 @@ public:
     bool Undo() override;
     bool Rollback() override;
     std::string GetName() const override;
+    void CollectReferencedPackedScenes(std::vector<Ref<PackedScene>>* out_scenes) const override;
 
 private:
     Node* DetachChild();

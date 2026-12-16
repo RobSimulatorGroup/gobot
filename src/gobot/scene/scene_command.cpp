@@ -283,6 +283,23 @@ void RestoreNode3DLocalTransform(
     }
 }
 
+void CollectPackedScenesInNodeTree(const Node* node, std::vector<Ref<PackedScene>>* out_scenes) {
+    if (node == nullptr || out_scenes == nullptr) {
+        return;
+    }
+    if (const Ref<PackedScene> inst = node->GetSceneInstance(); inst.IsValid()) {
+        out_scenes->push_back(inst);
+    }
+    for (const auto& att : node->GetUnresolvedInstanceAttachments()) {
+        if (att.subtree.IsValid()) {
+            out_scenes->push_back(att.subtree);
+        }
+    }
+    for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+        CollectPackedScenesInNodeTree(node->GetChild(static_cast<int>(i)), out_scenes);
+    }
+}
+
 } // namespace
 
 CompoundSceneCommand::CompoundSceneCommand(std::string name,
@@ -2035,23 +2052,7 @@ void ReattachUnresolvedAttachmentCommand::CollectReferencedPackedScenes(
     }
     if (detached_owner_ != nullptr) {
         if (auto* detached = Object::PointerCastTo<Node>(ObjectDB::GetInstance(reattached_node_id_))) {
-            auto collect_tree = [out_scenes](const Node* node, auto&& self_ref) -> void {
-                if (node == nullptr) {
-                    return;
-                }
-                if (const Ref<PackedScene> inst = node->GetSceneInstance(); inst.IsValid()) {
-                    out_scenes->push_back(inst);
-                }
-                for (const auto& att : node->GetUnresolvedInstanceAttachments()) {
-                    if (att.subtree.IsValid()) {
-                        out_scenes->push_back(att.subtree);
-                    }
-                }
-                for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
-                    self_ref(node->GetChild(static_cast<int>(i)), self_ref);
-                }
-            };
-            collect_tree(detached, collect_tree);
+            CollectPackedScenesInNodeTree(detached, out_scenes);
         }
     }
 }
@@ -2181,6 +2182,16 @@ std::string AddChildNodeCommand::GetName() const {
     return "Add Child Node";
 }
 
+void AddChildNodeCommand::CollectReferencedPackedScenes(
+        std::vector<Ref<PackedScene>>* out_scenes) const {
+    if (out_scenes == nullptr || detached_owner_ == nullptr) {
+        return;
+    }
+    if (auto* detached = Object::PointerCastTo<Node>(ObjectDB::GetInstance(child_id_))) {
+        CollectPackedScenesInNodeTree(detached, out_scenes);
+    }
+}
+
 RemoveChildNodeCommand::RemoveChildNodeCommand(ObjectID parent_id, ObjectID child_id, bool delete_child)
     : parent_id_(parent_id),
       child_id_(child_id),
@@ -2305,23 +2316,7 @@ void RemoveChildNodeCommand::CollectReferencedPackedScenes(
         return;
     }
     if (auto* detached = Object::PointerCastTo<Node>(ObjectDB::GetInstance(detached_child_id_))) {
-        auto collect_tree = [out_scenes](const Node* node, auto&& self_ref) -> void {
-            if (node == nullptr) {
-                return;
-            }
-            if (const Ref<PackedScene> inst = node->GetSceneInstance(); inst.IsValid()) {
-                out_scenes->push_back(inst);
-            }
-            for (const auto& att : node->GetUnresolvedInstanceAttachments()) {
-                if (att.subtree.IsValid()) {
-                    out_scenes->push_back(att.subtree);
-                }
-            }
-            for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
-                self_ref(node->GetChild(static_cast<int>(i)), self_ref);
-            }
-        };
-        collect_tree(detached, collect_tree);
+        CollectPackedScenesInNodeTree(detached, out_scenes);
     }
 }
 
@@ -2452,6 +2447,11 @@ void AddPackedSceneChildCommand::CollectReferencedPackedScenes(
     }
     if (packed_scene_.IsValid()) {
         out_scenes->push_back(packed_scene_);
+    }
+    if (detached_owner_ != nullptr) {
+        if (auto* detached = Object::PointerCastTo<Node>(ObjectDB::GetInstance(child_id_))) {
+            CollectPackedScenesInNodeTree(detached, out_scenes);
+        }
     }
 }
 

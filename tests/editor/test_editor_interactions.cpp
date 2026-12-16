@@ -3086,3 +3086,197 @@ TEST(TestEditorInteractions, p22_flatten_single_and_sibling_instances_protect_ca
     tree->Finalize();
     Object::Delete(tree);
 }
+
+TEST(TestEditorInteractions, p22_4_editor_export_guard_relative_path_disk_deps_and_undo_retained_sources) {
+    using namespace gobot;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "gobot_p22_4_editor_guard_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir / "sub", ec);
+
+    struct ScopedCwdAndCleanup {
+        std::filesystem::path old_cwd;
+        std::filesystem::path dir;
+        Ref<ResourceFormatSaverScene> saver;
+        Ref<ResourceFormatLoaderScene> loader;
+        ~ScopedCwdAndCleanup() {
+            std::error_code restore_ec;
+            std::filesystem::current_path(old_cwd, restore_ec);
+            if (saver.IsValid()) {
+                ResourceSaver::RemoveResourceFormatSaver(saver);
+            }
+            if (loader.IsValid()) {
+                ResourceLoader::RemoveResourceFormatLoader(loader);
+            }
+            std::filesystem::remove_all(dir, restore_ec);
+        }
+    };
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(tmp_dir.string()));
+    RenderServer render_server;
+    SimulationServer simulation;
+    ResourceSaver saver;
+    ResourceLoader loader;
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    ResourceSaver::AddResourceFormatSaver(scene_saver);
+    ResourceLoader::AddResourceFormatLoader(scene_loader);
+    ScopedCwdAndCleanup guard{std::filesystem::current_path(), tmp_dir, scene_saver, scene_loader};
+
+    const std::string tip_path = "res://p22_4_tip.jscn";
+    const std::string hand_path = "res://p22_4_hand.jscn";
+    const std::string new_hand_path = "res://p22_4_new_hand.jscn";
+    const std::string robot_path = "res://sub/p22_4_robot.jscn";
+    const std::string world_path = "res://p22_4_world.jscn";
+
+    {
+        auto* tip = Object::New<Node3D>();
+        tip->SetName("Tip");
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(tip));
+        ASSERT_TRUE(ResourceSaver::Save(packed, tip_path));
+        Object::Delete(tip);
+    }
+    {
+        auto* hand = Object::New<Node3D>();
+        hand->SetName("Hand");
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(hand));
+        ASSERT_TRUE(ResourceSaver::Save(packed, hand_path));
+        Object::Delete(hand);
+    }
+    {
+        Ref<PackedScene> tip_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(tip_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(tip_asset.IsValid());
+        auto* new_hand = Object::New<Node3D>();
+        new_hand->SetName("NewHand");
+        Node* tip_inst = tip_asset->Instantiate();
+        tip_inst->SetSceneInstance(tip_asset);
+        new_hand->AddChild(tip_inst);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(new_hand));
+        ASSERT_TRUE(ResourceSaver::Save(packed, new_hand_path));
+        Object::Delete(new_hand);
+    }
+    {
+        Ref<PackedScene> hand_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(hand_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(hand_asset.IsValid());
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        Node* hand_inst = hand_asset->Instantiate();
+        hand_inst->SetSceneInstance(hand_asset);
+        robot->AddChild(hand_inst);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+    {
+        Ref<PackedScene> robot_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(robot_asset.IsValid());
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+        Node* robot_inst = robot_asset->Instantiate();
+        robot_inst->SetSceneInstance(robot_asset);
+        world->AddChild(robot_inst);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(world, PackedScene::PackMode::Authoring));
+        ASSERT_TRUE(ResourceSaver::Save(packed, world_path));
+        Object::Delete(world);
+    }
+
+    auto read_bytes = [&](const std::string& res_path) -> std::string {
+        std::ifstream in(settings.GlobalizePath(res_path), std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    const std::string robot_bytes_before = read_bytes(robot_path);
+    const std::string hand_bytes_before = read_bytes(hand_path);
+    const std::string new_hand_bytes_before = read_bytes(new_hand_path);
+    const std::string tip_bytes_before = read_bytes(tip_path);
+
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+
+    ASSERT_TRUE(editor->OpenSceneFromPath(world_path));
+    Node* world = editor->GetEditedSceneRoot();
+    Node* robot = world->GetNodeOrNull(NodePath("Robot"));
+    ASSERT_NE(world, nullptr);
+    ASSERT_NE(robot, nullptr);
+
+    // 1. Plain relative path from process CWD inside project's sub/ directory MUST resolve consistently
+    //    between overwrite guard and actual write: source asset is blocked, distinct relative file succeeds in sub/.
+    std::filesystem::current_path(tmp_dir / "sub");
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot("p22_4_robot.jscn"));
+    EXPECT_EQ(read_bytes(robot_path), robot_bytes_before);
+
+    EXPECT_TRUE(editor->ExportFlattenedSnapshot("p22_4_rel_ok.jscn"));
+    EXPECT_TRUE(std::filesystem::exists(tmp_dir / "sub" / "p22_4_rel_ok.jscn"));
+    EXPECT_FALSE(std::filesystem::exists(tmp_dir / "p22_4_rel_ok.jscn"));
+    std::filesystem::current_path(guard.old_cwd);
+
+    // 2. Externally update Robot.jscn on disk so it now references NewHand.jscn -> Tip.jscn.
+    //    While World stays open with stale in-memory Robot, guard MUST block NewHand, transitive Tip, AND old Hand.
+    {
+        std::string updated_robot = robot_bytes_before;
+        const std::size_t pos = updated_robot.find(hand_path);
+        ASSERT_NE(pos, std::string::npos);
+        updated_robot.replace(pos, hand_path.size(), new_hand_path);
+        std::ofstream out(settings.GlobalizePath(robot_path), std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << updated_robot;
+    }
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(new_hand_path));
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(tip_path));
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(hand_path));
+    EXPECT_EQ(read_bytes(new_hand_path), new_hand_bytes_before);
+    EXPECT_EQ(read_bytes(tip_path), tip_bytes_before);
+    EXPECT_EQ(read_bytes(hand_path), hand_bytes_before);
+
+    // Restore original Robot.jscn bytes.
+    {
+        std::ofstream out(settings.GlobalizePath(robot_path), std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << robot_bytes_before;
+    }
+
+    // 3. After in-place Flatten, Robot.jscn and Hand.jscn are still retained in the undo stack:
+    //    overwrite guard MUST continue blocking them until undo history no longer retains them.
+    EngineContext* context = editor->GetEngineContext();
+    ASSERT_NE(context, nullptr);
+    ASSERT_TRUE(context->ExecuteSceneCommand(
+            std::make_unique<FlattenSceneInstanceCommand>(robot->GetInstanceId())));
+    ASSERT_FALSE(robot->GetSceneInstance().IsValid());
+
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(robot_path));
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(hand_path));
+    EXPECT_EQ(read_bytes(robot_path), robot_bytes_before);
+    EXPECT_EQ(read_bytes(hand_path), hand_bytes_before);
+
+    // Also verify uppercase .JSCN export produces a valid reloadable SCENE file.
+    const std::string upper_snapshot_path = "res://p22_4_UPPER_SNAPSHOT.JSCN";
+    ASSERT_TRUE(editor->ExportFlattenedSnapshot(upper_snapshot_path));
+    {
+        Ref<PackedScene> reloaded_upper = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(upper_snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(reloaded_upper.IsValid());
+        Node* upper_root = reloaded_upper->Instantiate();
+        ASSERT_NE(upper_root, nullptr);
+        EXPECT_NE(upper_root->GetNodeOrNull(NodePath("Robot/Hand")), nullptr);
+        Object::Delete(upper_root);
+    }
+
+    // Once undo history is cleared and Robot is no longer referenced, exporting over robot_path is no longer blocked.
+    context->MarkSceneDirtyBaseline();
+    EXPECT_TRUE(editor->ExportFlattenedSnapshot(robot_path));
+
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+}
