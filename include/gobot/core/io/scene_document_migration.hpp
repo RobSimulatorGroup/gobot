@@ -41,6 +41,28 @@ struct SceneDocumentMigrationResult {
     std::string error;
 };
 
+struct SceneDocumentExternalResourceEntry {
+    std::string id;
+    std::string type;
+    std::string raw_path;
+    std::string resolved_path;
+};
+
+GOBOT_EXPORT bool ValidateSceneDocumentHeader(
+        const Json& document,
+        const std::string& source_path,
+        int min_supported_version = kSceneDocumentMinSupportedVersion,
+        int max_supported_version = kSceneDocumentCurrentVersion,
+        SceneDocumentKind* out_kind = nullptr,
+        int* out_version = nullptr,
+        std::string* out_error = nullptr);
+
+GOBOT_EXPORT bool ParseSceneDocumentExternalResources(
+        const Json& document,
+        const std::string& owner_local_path,
+        std::vector<SceneDocumentExternalResourceEntry>* out_entries,
+        std::string* out_error = nullptr);
+
 GOBOT_EXPORT const std::vector<SceneDocumentMigrationStep>& GetSceneDocumentMigrationSteps();
 
 GOBOT_EXPORT SceneDocumentMigrationResult MigrateSceneDocumentWithSteps(

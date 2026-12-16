@@ -3680,3 +3680,140 @@ TEST(TestEditorInteractions,
     tree->Finalize();
     Object::Delete(tree);
 }
+
+TEST(TestEditorInteractions,
+     p22_8_editor_export_fails_closed_on_missing_cyclic_or_malformed_disk_dependencies) {
+    using namespace gobot;
+
+    const auto tmp_dir =
+            std::filesystem::temp_directory_path() / "gobot_p22_8_editor_dep_validation_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir / "sub", ec);
+    ASSERT_FALSE(ec);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(tmp_dir.string()));
+    RenderServer render_server;
+    SimulationServer simulation;
+    ResourceSaver saver;
+    ResourceLoader loader;
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    ResourceSaver::AddResourceFormatSaver(scene_saver);
+    ResourceLoader::AddResourceFormatLoader(scene_loader);
+    struct SceneFormatCleanup {
+        Ref<ResourceFormatSaverScene> saver;
+        Ref<ResourceFormatLoaderScene> loader;
+        std::filesystem::path dir;
+        ~SceneFormatCleanup() {
+            ResourceSaver::RemoveResourceFormatSaver(saver);
+            ResourceLoader::RemoveResourceFormatLoader(loader);
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{scene_saver, scene_loader, tmp_dir};
+
+    auto read_bytes = [&](const std::string& res_path) -> std::string {
+        std::ifstream in(settings.GlobalizePath(res_path), std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    auto write_text = [&](const std::string& res_path, const std::string& content) {
+        std::ofstream out(settings.GlobalizePath(res_path), std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << content;
+        ASSERT_TRUE(out.good());
+    };
+
+    const std::string hand_path = "res://Hand.jscn";
+    const std::string robot_path = "res://sub/Robot.jscn";
+    const std::string world_path = "res://World.jscn";
+    const std::string snapshot_path = "res://Snapshot.jscn";
+
+    {
+        auto* hand = Object::New<Node3D>();
+        hand->SetName("Hand");
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(hand));
+        ASSERT_TRUE(ResourceSaver::Save(packed, hand_path));
+        Object::Delete(hand);
+    }
+    {
+        Ref<PackedScene> hand_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(hand_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(hand_asset.IsValid());
+        auto* robot = Object::New<Node3D>();
+        robot->SetName("Robot");
+        Node* hand_inst = hand_asset->Instantiate();
+        hand_inst->SetSceneInstance(hand_asset);
+        robot->AddChild(hand_inst);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+    {
+        Ref<PackedScene> robot_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(robot_asset.IsValid());
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+        Node* robot_inst = robot_asset->Instantiate();
+        robot_inst->SetSceneInstance(robot_asset);
+        world->AddChild(robot_inst);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(world));
+        ASSERT_TRUE(ResourceSaver::Save(packed, world_path));
+        Object::Delete(world);
+    }
+
+    const std::string hand_bytes_before = read_bytes(hand_path);
+    const std::string robot_bytes_before = read_bytes(robot_path);
+
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+
+    ASSERT_TRUE(editor->OpenSceneFromPath(world_path));
+
+    // Baseline: healthy dependency graph exports cleanly to independent snapshot.
+    ASSERT_TRUE(editor->ExportFlattenedSnapshot(snapshot_path));
+    const std::string snapshot_bytes_before = read_bytes(snapshot_path);
+
+    // 1. Missing Hand.jscn on disk -> Editor export must fail closed and leave snapshot untouched.
+    std::filesystem::rename(settings.GlobalizePath(hand_path), tmp_dir / "Hand_moved.jscn", ec);
+    ASSERT_FALSE(ec);
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(snapshot_path));
+    EXPECT_EQ(read_bytes(snapshot_path), snapshot_bytes_before);
+
+    // 2. Normal dependency cycle Robot -> Hand -> Robot -> Editor export must fail closed.
+    {
+        std::string cyclic_hand = robot_bytes_before;
+        const std::size_t pos = cyclic_hand.find(hand_path);
+        ASSERT_NE(pos, std::string::npos);
+        cyclic_hand.replace(pos, hand_path.size(), robot_path);
+        write_text(hand_path, cyclic_hand);
+    }
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(snapshot_path));
+    EXPECT_EQ(read_bytes(snapshot_path), snapshot_bytes_before);
+
+    // 3. Malformed __EXT_RESOURCES__: [null] -> Editor export must fail closed.
+    {
+        std::string malformed = hand_bytes_before;
+        const std::size_t bracket = malformed.find('[', malformed.find("__EXT_RESOURCES__"));
+        ASSERT_NE(bracket, std::string::npos);
+        malformed.insert(bracket + 1, "null");
+        write_text(hand_path, malformed);
+    }
+    EXPECT_FALSE(editor->ExportFlattenedSnapshot(snapshot_path));
+    EXPECT_EQ(read_bytes(snapshot_path), snapshot_bytes_before);
+
+    // 4. Restoring healthy Hand.jscn allows exporting again.
+    write_text(hand_path, hand_bytes_before);
+    EXPECT_TRUE(editor->ExportFlattenedSnapshot(snapshot_path));
+
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+}

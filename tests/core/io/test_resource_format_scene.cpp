@@ -7667,3 +7667,228 @@ TEST_F(TestResourceFormatScene,
                 other_path, eloop_world, nullptr));
     }
 }
+
+TEST_F(TestResourceFormatScene,
+       p22_8_dependency_scan_and_save_reject_existing_cycles_missing_deps_and_malformed_ext_resources) {
+    using namespace gobot;
+
+    const std::filesystem::path root_dir(project_settings.GetProjectPath());
+    const std::filesystem::path base_dir = root_dir / "p22_8_dep_validation";
+    std::error_code ec;
+    std::filesystem::remove_all(base_dir, ec);
+    std::filesystem::create_directories(base_dir / "sub", ec);
+    ASSERT_FALSE(ec);
+
+    auto read_bytes = [&](const std::string& res_path) -> std::string {
+        std::ifstream in(project_settings.GlobalizePath(res_path), std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    auto write_text = [&](const std::string& res_path, const std::string& content) {
+        const std::filesystem::path disk_path(project_settings.GlobalizePath(res_path));
+        std::filesystem::create_directories(disk_path.parent_path(), ec);
+        std::ofstream out(disk_path, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.is_open()) << disk_path;
+        out << content;
+        ASSERT_TRUE(out.good());
+    };
+    auto save_simple_scene = [&](const std::string& res_path,
+                                 const std::string& root_name,
+                                 const std::vector<std::string>& child_scene_paths) {
+        auto* root = Object::New<Node3D>();
+        root->SetName(root_name);
+        for (std::size_t i = 0; i < child_scene_paths.size(); ++i) {
+            Ref<PackedScene> child_asset = dynamic_pointer_cast<PackedScene>(
+                    ResourceLoader::Load(
+                            child_scene_paths[i], "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+            ASSERT_TRUE(child_asset.IsValid()) << child_scene_paths[i];
+            child_asset->SetPathWithoutCache(child_scene_paths[i]);
+            Node* inst = child_asset->Instantiate();
+            ASSERT_NE(inst, nullptr);
+            inst->SetName("Child_" + std::to_string(i));
+            inst->SetSceneInstance(child_asset);
+            root->AddChild(inst);
+        }
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        ASSERT_TRUE(ResourceSaver::Save(packed, res_path));
+        Object::Delete(root);
+    };
+
+    const std::string hand_path = "res://p22_8_dep_validation/Hand.jscn";
+    const std::string sibling_path = "res://p22_8_dep_validation/Sibling.jscn";
+    const std::string robot_path = "res://p22_8_dep_validation/sub/Robot.jscn";
+    const std::string world_path = "res://p22_8_dep_validation/World.jscn";
+    const std::string snapshot_path = "res://p22_8_dep_validation/Snapshot.jscn";
+
+    save_simple_scene(hand_path, "Hand", {});
+    save_simple_scene(sibling_path, "Sibling", {});
+    save_simple_scene(robot_path, "Robot", {hand_path, sibling_path});
+    save_simple_scene(world_path, "World", {robot_path});
+
+    const std::string hand_bytes_before = read_bytes(hand_path);
+    const std::string robot_bytes_before = read_bytes(robot_path);
+
+    // Load World -> Robot -> {Hand, Sibling} while healthy, then pack an authoring copy in memory.
+    Ref<PackedScene> loaded_world = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(loaded_world.IsValid());
+    Node* live_world = loaded_world->Instantiate();
+    ASSERT_NE(live_world, nullptr);
+    auto packed_world = MakeRef<PackedScene>();
+    ASSERT_TRUE(packed_world->Pack(live_world, PackedScene::PackMode::Authoring));
+    Object::Delete(live_world);
+
+    auto assert_save_rejected_and_target_preserved = [&](const std::string& label,
+                                                         bool expect_complete) {
+        SCOPED_TRACE(label);
+        write_text(snapshot_path, hand_bytes_before);
+        ASSERT_TRUE(ResourceLoader::Load(
+                            snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+
+        std::unordered_set<std::string> refs;
+        std::string scan_err;
+        const bool complete = PackedScene::CollectReferencedScenePaths(robot_path, &refs, &scan_err);
+        EXPECT_EQ(complete, expect_complete) << scan_err;
+        if (!expect_complete) {
+            EXPECT_FALSE(scan_err.empty());
+        }
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(robot_path)));
+        EXPECT_TRUE(refs.contains(ResolveAbsoluteResourcePath(sibling_path)));
+
+        std::string cycle_chain;
+        EXPECT_TRUE(PackedScene::HasSceneDependencyCycleForSaveTarget(
+                snapshot_path, packed_world, &cycle_chain));
+        EXPECT_FALSE(cycle_chain.empty());
+
+        EXPECT_FALSE(ResourceSaver::Save(packed_world, snapshot_path));
+        EXPECT_EQ(read_bytes(snapshot_path), hand_bytes_before);
+        EXPECT_TRUE(ResourceLoader::Load(
+                            snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+    };
+
+    // 1. Missing dependency explicitly referenced by on-disk Robot.jscn (Hand moved away).
+    std::filesystem::rename(
+            project_settings.GlobalizePath(hand_path), base_dir / "Hand_moved.jscn", ec);
+    ASSERT_FALSE(ec);
+    assert_save_rejected_and_target_preserved("missing_on_disk_dependency", false);
+
+    // 2. Broken symlink at Hand.jscn.
+    std::filesystem::create_symlink(
+            "nonexistent_target.jscn", project_settings.GlobalizePath(hand_path), ec);
+    ASSERT_FALSE(ec);
+    assert_save_rejected_and_target_preserved("broken_symlink_dependency", false);
+    std::filesystem::remove(project_settings.GlobalizePath(hand_path), ec);
+
+    // 3. Existing normal dependency cycle NOT involving snapshot_path (Robot -> Hand -> Robot).
+    {
+        std::string cyclic_hand = robot_bytes_before;
+        const std::size_t pos = cyclic_hand.find(hand_path);
+        ASSERT_NE(pos, std::string::npos);
+        cyclic_hand.replace(pos, hand_path.size(), robot_path);
+        write_text(hand_path, cyclic_hand);
+    }
+    assert_save_rejected_and_target_preserved("existing_normal_cycle", false);
+
+    // 4. Malformed __EXT_RESOURCES__ entries matching Loader checks: [null], missing __ID__,
+    //    duplicate __ID__, empty __PATH__, and unsupported future __VERSION__.
+    {
+        std::string null_entry = hand_bytes_before;
+        const std::size_t bracket =
+                null_entry.find('[', null_entry.find("__EXT_RESOURCES__"));
+        ASSERT_NE(bracket, std::string::npos);
+        null_entry.insert(bracket + 1, "null");
+        write_text(hand_path, null_entry);
+        assert_save_rejected_and_target_preserved("malformed_ext_null", false);
+    }
+    {
+        Json missing_id = Json::parse(hand_bytes_before);
+        missing_id["__EXT_RESOURCES__"] = Json::array({
+                {{"__TYPE__", "PackedScene"}, {"__PATH__", sibling_path}}
+        });
+        write_text(hand_path, missing_id.dump(2));
+        assert_save_rejected_and_target_preserved("malformed_ext_missing_id", false);
+    }
+    {
+        Json dup_id = Json::parse(hand_bytes_before);
+        dup_id["__EXT_RESOURCES__"] = Json::array({
+                {{"__ID__", "1"}, {"__TYPE__", "PackedScene"}, {"__PATH__", sibling_path}},
+                {{"__ID__", "1"}, {"__TYPE__", "PackedScene"}, {"__PATH__", sibling_path}}
+        });
+        write_text(hand_path, dup_id.dump(2));
+        assert_save_rejected_and_target_preserved("malformed_ext_duplicate_id", false);
+    }
+    {
+        Json empty_path = Json::parse(hand_bytes_before);
+        empty_path["__EXT_RESOURCES__"] = Json::array({
+                {{"__ID__", "1"}, {"__TYPE__", "PackedScene"}, {"__PATH__", ""}}
+        });
+        write_text(hand_path, empty_path.dump(2));
+        assert_save_rejected_and_target_preserved("malformed_ext_empty_path", false);
+    }
+    {
+        Json future_ver = Json::parse(hand_bytes_before);
+        future_ver["__VERSION__"] = kSceneDocumentCurrentVersion + 1;
+        write_text(hand_path, future_ver.dump(2));
+        assert_save_rejected_and_target_preserved("unsupported_future_version", false);
+    }
+
+    // 5. Restore Hand.jscn and verify shared diamond DAG (World -> {Left, Right} -> Shared)
+    //    is deduplicated cleanly with zero false-positive cycle reports.
+    write_text(hand_path, hand_bytes_before);
+    {
+        const std::string shared_leaf = "res://p22_8_dep_validation/SharedLeaf.jscn";
+        const std::string left_branch = "res://p22_8_dep_validation/LeftBranch.jscn";
+        const std::string right_branch = "res://p22_8_dep_validation/RightBranch.jscn";
+        const std::string diamond_world = "res://p22_8_dep_validation/DiamondWorld.jscn";
+        save_simple_scene(shared_leaf, "SharedLeaf", {});
+        save_simple_scene(left_branch, "Left", {shared_leaf});
+        save_simple_scene(right_branch, "Right", {shared_leaf});
+        save_simple_scene(diamond_world, "DiamondWorld", {left_branch, right_branch});
+
+        std::unordered_set<std::string> diamond_refs;
+        std::string diamond_err;
+        EXPECT_TRUE(PackedScene::CollectReferencedScenePaths(
+                diamond_world, &diamond_refs, &diamond_err))
+                << diamond_err;
+        EXPECT_TRUE(diamond_err.empty());
+        EXPECT_TRUE(diamond_refs.contains(ResolveAbsoluteResourcePath(shared_leaf)));
+        EXPECT_TRUE(diamond_refs.contains(ResolveAbsoluteResourcePath(left_branch)));
+        EXPECT_TRUE(diamond_refs.contains(ResolveAbsoluteResourcePath(right_branch)));
+
+        Ref<PackedScene> loaded_diamond = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(
+                        diamond_world, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(loaded_diamond.IsValid());
+        std::string cycle_chain;
+        EXPECT_FALSE(PackedScene::HasSceneDependencyCycleForSaveTarget(
+                snapshot_path, loaded_diamond, &cycle_chain))
+                << cycle_chain;
+        EXPECT_TRUE(ResourceSaver::Save(loaded_diamond, snapshot_path));
+        EXPECT_TRUE(ResourceLoader::Load(
+                            snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore)
+                            .IsValid());
+    }
+
+    // 6. Unsaved in-memory PackedScene (path not yet on disk) remains valid for cycle queries
+    //    and dependency scans, while still catching an in-memory cycle.
+    {
+        auto* unsaved_root = Object::New<Node3D>();
+        unsaved_root->SetName("Unsaved");
+        auto unsaved_scene = MakeRef<PackedScene>();
+        ASSERT_TRUE(unsaved_scene->Pack(unsaved_root));
+        Object::Delete(unsaved_root);
+        unsaved_scene->SetPathWithoutCache("res://p22_8_dep_validation/NeverSaved.jscn");
+
+        std::unordered_set<std::string> unsaved_refs;
+        std::string unsaved_err;
+        EXPECT_TRUE(PackedScene::CollectReferencedScenePaths(
+                unsaved_scene, &unsaved_refs, &unsaved_err))
+                << unsaved_err;
+        EXPECT_FALSE(PackedScene::WouldCreateSceneDependencyCycle(
+                snapshot_path, unsaved_scene, nullptr));
+        EXPECT_TRUE(PackedScene::WouldCreateSceneDependencyCycle(
+                "res://p22_8_dep_validation/NeverSaved.jscn", unsaved_scene, nullptr));
+    }
+}

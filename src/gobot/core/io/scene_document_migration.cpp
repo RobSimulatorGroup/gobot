@@ -15,6 +15,7 @@
 #include <fmt/format.h>
 
 #include "gobot/core/object.hpp"
+#include "gobot/core/string_utils.hpp"
 #include "gobot/log.hpp"
 
 namespace gobot {
@@ -347,6 +348,190 @@ const std::vector<SceneDocumentMigrationStep>& GetSceneDocumentMigrationSteps() 
     return kSteps;
 }
 
+bool ValidateSceneDocumentHeader(
+        const Json& document,
+        const std::string& source_path,
+        int min_supported_version,
+        int max_supported_version,
+        SceneDocumentKind* out_kind,
+        int* out_version,
+        std::string* out_error) {
+    if (out_error != nullptr) {
+        out_error->clear();
+    }
+    auto set_error = [&](std::string message) -> bool {
+        if (out_error != nullptr) {
+            *out_error = std::move(message);
+        }
+        return false;
+    };
+
+    if (min_supported_version > max_supported_version) {
+        return set_error(fmt::format(
+                "Invalid scene/resource migration bounds for '{}': min supported version {} exceeds target version {}.",
+                source_path,
+                min_supported_version,
+                max_supported_version));
+    }
+
+    if (!document.is_object()) {
+        return set_error(fmt::format("Scene/resource root JSON must be an object in '{}'.", source_path));
+    }
+
+    const auto version_it = document.find("__VERSION__");
+    if (version_it == document.end() ||
+        (!version_it->is_number_integer() && !version_it->is_number_unsigned())) {
+        return set_error(fmt::format("The json in '{}' must contain integer __VERSION__.", source_path));
+    }
+
+    int version = 0;
+    if (version_it->is_number_unsigned()) {
+        const auto raw = version_it->get<std::uint64_t>();
+        if (max_supported_version < 0 || raw > static_cast<std::uint64_t>(max_supported_version)) {
+            return set_error(fmt::format(
+                    "Unsupported future scene/resource version {} in '{}'; latest supported version is {}.",
+                    raw,
+                    source_path,
+                    max_supported_version));
+        }
+        if (min_supported_version > 0 && raw < static_cast<std::uint64_t>(min_supported_version)) {
+            return set_error(fmt::format(
+                    "Unsupported legacy scene/resource version {} in '{}'; minimum supported version is {}.",
+                    raw,
+                    source_path,
+                    min_supported_version));
+        }
+        version = static_cast<int>(raw);
+    } else {
+        const auto raw = version_it->get<std::int64_t>();
+        if (raw < static_cast<std::int64_t>(min_supported_version)) {
+            return set_error(fmt::format(
+                    "Unsupported legacy scene/resource version {} in '{}'; minimum supported version is {}.",
+                    raw,
+                    source_path,
+                    min_supported_version));
+        }
+        if (raw > static_cast<std::int64_t>(max_supported_version)) {
+            return set_error(fmt::format(
+                    "Unsupported future scene/resource version {} in '{}'; latest supported version is {}.",
+                    raw,
+                    source_path,
+                    max_supported_version));
+        }
+        version = static_cast<int>(raw);
+    }
+
+    const auto meta_type_it = document.find("__META_TYPE__");
+    if (meta_type_it == document.end() || !meta_type_it->is_string()) {
+        return set_error(fmt::format("The json in '{}' must contain string __META_TYPE__.", source_path));
+    }
+
+    const std::string meta_type = meta_type_it->get<std::string>();
+    SceneDocumentKind kind = SceneDocumentKind::Scene;
+    if (meta_type == "SCENE") {
+        kind = SceneDocumentKind::Scene;
+    } else if (meta_type == "RESOURCE") {
+        kind = SceneDocumentKind::Resource;
+    } else {
+        return set_error(fmt::format(
+                "Unsupported __META_TYPE__ '{}' in '{}'; expected SCENE or RESOURCE.",
+                meta_type,
+                source_path));
+    }
+
+    if (out_kind != nullptr) {
+        *out_kind = kind;
+    }
+    if (out_version != nullptr) {
+        *out_version = version;
+    }
+    return true;
+}
+
+bool ParseSceneDocumentExternalResources(
+        const Json& document,
+        const std::string& owner_local_path,
+        std::vector<SceneDocumentExternalResourceEntry>* out_entries,
+        std::string* out_error) {
+    if (out_entries != nullptr) {
+        out_entries->clear();
+    }
+    if (out_error != nullptr) {
+        out_error->clear();
+    }
+    auto set_error = [&](std::string message) -> bool {
+        if (out_error != nullptr) {
+            *out_error = std::move(message);
+        }
+        return false;
+    };
+
+    if (!document.is_object()) {
+        return set_error(fmt::format(
+                "Scene/resource root JSON must be an object in '{}'.", owner_local_path));
+    }
+
+    const auto ext_it = document.find("__EXT_RESOURCES__");
+    if (ext_it == document.end()) {
+        return true;
+    }
+    if (!ext_it->is_array()) {
+        return set_error(fmt::format(
+                "__EXT_RESOURCES__ must be an array in '{}'.", owner_local_path));
+    }
+
+    std::unordered_set<std::string> seen_ids;
+    for (const auto& ext_res : *ext_it) {
+        if (!ext_res.is_object()) {
+            return set_error(fmt::format(
+                    "External resource entry must be an object in '{}'.", owner_local_path));
+        }
+        if (!ext_res.contains("__PATH__") || !ext_res["__PATH__"].is_string()) {
+            return set_error(fmt::format(
+                    "Missing string '__PATH__' in external resource of '{}'.", owner_local_path));
+        }
+        if (!ext_res.contains("__TYPE__") || !ext_res["__TYPE__"].is_string()) {
+            return set_error(fmt::format(
+                    "Missing string '__TYPE__' in external resource of '{}'.", owner_local_path));
+        }
+        if (!ext_res.contains("__ID__") || !ext_res["__ID__"].is_string()) {
+            return set_error(fmt::format(
+                    "Missing string '__ID__' in external resource of '{}'.", owner_local_path));
+        }
+
+        const std::string raw_path = ext_res["__PATH__"].get<std::string>();
+        const std::string type = ext_res["__TYPE__"].get<std::string>();
+        const std::string id = ext_res["__ID__"].get<std::string>();
+        if (raw_path.empty()) {
+            return set_error(fmt::format(
+                    "External resource '{}' of type '{}' has an empty path in '{}'.",
+                    id,
+                    type,
+                    owner_local_path));
+        }
+
+        const std::string resolved_path = ResolveExternalResourcePath(owner_local_path, raw_path);
+        if (resolved_path.empty()) {
+            return set_error(fmt::format(
+                    "External resource '{}' of type '{}' resolved to an empty path in '{}'.",
+                    id,
+                    type,
+                    owner_local_path));
+        }
+
+        if (!seen_ids.insert(id).second) {
+            return set_error(fmt::format(
+                    "Duplicate external resource id '{}' in '{}'.", id, owner_local_path));
+        }
+
+        if (out_entries != nullptr) {
+            out_entries->push_back(SceneDocumentExternalResourceEntry{
+                    id, type, raw_path, resolved_path});
+        }
+    }
+    return true;
+}
+
 SceneDocumentMigrationResult MigrateSceneDocumentWithSteps(
         Json& document,
         const std::string& source_path,
@@ -356,88 +541,19 @@ SceneDocumentMigrationResult MigrateSceneDocumentWithSteps(
     SceneDocumentMigrationResult result;
     result.target_version = target_version;
 
-    if (min_supported_version > target_version) {
-        result.error = fmt::format(
-                "Invalid scene/resource migration bounds for '{}': min supported version {} exceeds target version {}.",
+    int version = 0;
+    if (!ValidateSceneDocumentHeader(
+                document,
                 source_path,
                 min_supported_version,
-                target_version);
+                target_version,
+                &result.kind,
+                &version,
+                &result.error)) {
         return result;
-    }
-
-    if (!document.is_object()) {
-        result.error = fmt::format("Scene/resource root JSON must be an object in '{}'.", source_path);
-        return result;
-    }
-
-    const auto version_it = document.find("__VERSION__");
-    if (version_it == document.end() ||
-        (!version_it->is_number_integer() && !version_it->is_number_unsigned())) {
-        result.error = fmt::format("The json in '{}' must contain integer __VERSION__.", source_path);
-        return result;
-    }
-
-    int version = 0;
-    if (version_it->is_number_unsigned()) {
-        const auto raw = version_it->get<std::uint64_t>();
-        if (target_version < 0 || raw > static_cast<std::uint64_t>(target_version)) {
-            result.error = fmt::format(
-                    "Unsupported future scene/resource version {} in '{}'; latest supported version is {}.",
-                    raw,
-                    source_path,
-                    target_version);
-            return result;
-        }
-        if (min_supported_version > 0 && raw < static_cast<std::uint64_t>(min_supported_version)) {
-            result.error = fmt::format(
-                    "Unsupported legacy scene/resource version {} in '{}'; minimum supported version is {}.",
-                    raw,
-                    source_path,
-                    min_supported_version);
-            return result;
-        }
-        version = static_cast<int>(raw);
-    } else {
-        const auto raw = version_it->get<std::int64_t>();
-        if (raw < static_cast<std::int64_t>(min_supported_version)) {
-            result.error = fmt::format(
-                    "Unsupported legacy scene/resource version {} in '{}'; minimum supported version is {}.",
-                    raw,
-                    source_path,
-                    min_supported_version);
-            return result;
-        }
-        if (raw > static_cast<std::int64_t>(target_version)) {
-            result.error = fmt::format(
-                    "Unsupported future scene/resource version {} in '{}'; latest supported version is {}.",
-                    raw,
-                    source_path,
-                    target_version);
-            return result;
-        }
-        version = static_cast<int>(raw);
     }
 
     result.source_version = version;
-
-    const auto meta_type_it = document.find("__META_TYPE__");
-    if (meta_type_it == document.end() || !meta_type_it->is_string()) {
-        result.error = fmt::format("The json in '{}' must contain string __META_TYPE__.", source_path);
-        return result;
-    }
-
-    const std::string meta_type = meta_type_it->get<std::string>();
-    if (meta_type == "SCENE") {
-        result.kind = SceneDocumentKind::Scene;
-    } else if (meta_type == "RESOURCE") {
-        result.kind = SceneDocumentKind::Resource;
-    } else {
-        result.error = fmt::format(
-                "Unsupported __META_TYPE__ '{}' in '{}'; expected SCENE or RESOURCE.",
-                meta_type,
-                source_path);
-        return result;
-    }
 
     if (version == target_version) {
         result.ok = true;

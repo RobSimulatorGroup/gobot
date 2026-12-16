@@ -285,48 +285,16 @@ bool ResourceFormatLoaderSceneInstance::ReadDocument(Transaction& transaction) {
     }
 
     if (json.contains("__EXT_RESOURCES__")) {
-        const Json& ext_resources = json["__EXT_RESOURCES__"];
-        if (!ext_resources.is_array()) {
-            LOG_ERROR("__EXT_RESOURCES__ must be an array in '{}'.", local_path_);
+        std::vector<SceneDocumentExternalResourceEntry> parsed_ext_resources;
+        std::string ext_error;
+        if (!ParseSceneDocumentExternalResources(json, local_path_, &parsed_ext_resources, &ext_error)) {
+            LOG_ERROR("{}", ext_error);
             return false;
         }
-        for (const auto& ext_res: ext_resources) {
-            if (!ext_res.is_object()) {
-                LOG_ERROR("External resource entry must be an object in '{}'.", local_path_);
-                return false;
-            }
-            if (!ext_res.contains("__PATH__") || !ext_res["__PATH__"].is_string()) {
-                LOG_ERROR("Missing string '__PATH__' in external resource");
-                return false;
-            }
-            if (!ext_res.contains("__TYPE__") || !ext_res["__TYPE__"].is_string()) {
-                LOG_ERROR("Missing string '__TYPE__' in external resource");
-                return false;
-            }
-            if (!ext_res.contains("__ID__") || !ext_res["__ID__"].is_string()) {
-                LOG_ERROR("Missing string '__ID__' in external resource");
-                return false;
-            }
-
-            std::string path = ext_res["__PATH__"].get<std::string>();
-            const std::string type = ext_res["__TYPE__"].get<std::string>();
-            const std::string id = ext_res["__ID__"].get<std::string>();
-            if (path.empty()) {
-                LOG_ERROR("External resource '{}' of type '{}' has an empty path in '{}'.",
-                          id, type, local_path_);
-                return false;
-            }
-
-            path = ResolveExternalResourcePath(local_path_, path);
-            if (path.empty()) {
-                LOG_ERROR("External resource '{}' of type '{}' resolved to an empty path in '{}'.",
-                          id, type, local_path_);
-                return false;
-            }
-            if (ext_resources_.contains(id)) {
-                LOG_ERROR("Duplicate external resource id '{}' in '{}'.", id, local_path_);
-                return false;
-            }
+        for (const auto& entry : parsed_ext_resources) {
+            const std::string& path = entry.resolved_path;
+            const std::string& type = entry.type;
+            const std::string& id = entry.id;
             const auto extension = ToLower(std::filesystem::path(path).extension().string());
             const bool scene_format = extension == ".jscn" || extension == ".jres";
             using CacheMode = ResourceFormatLoader::CacheMode;
@@ -1263,7 +1231,7 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
     if (packed_scene_.IsValid()) {
         std::string cycle_chain;
         if (PackedScene::HasSceneDependencyCycleForSaveTarget(cycle_target_path, packed_scene_, &cycle_chain)) {
-            LOG_ERROR("Cannot save scene '{}': cyclic scene instance dependency detected ({}).",
+            LOG_ERROR("Cannot save scene '{}': invalid or cyclic scene instance dependency detected ({}).",
                       local_path_,
                       cycle_chain);
             return false;
@@ -1290,7 +1258,7 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
                 ResolveExternalResourcePath(local_path_, entry.path);
         if (PackedScene::WouldDependencyPathCreateSceneCycle(
                     cycle_target_path, resolved_entry_path, &cycle_chain)) {
-            LOG_ERROR("Cannot save scene/resource '{}': cyclic external dependency detected ({}).",
+            LOG_ERROR("Cannot save scene/resource '{}': invalid or cyclic external dependency detected ({}).",
                       local_path_,
                       cycle_chain);
             return false;
