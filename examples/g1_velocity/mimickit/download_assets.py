@@ -147,7 +147,6 @@ def _install_lock(target: Path):
 def _publish_directory(
     unpacked: Path,
     target: Path,
-    stage_root: Path,
     *,
     expected_sha: str,
     force: bool,
@@ -155,20 +154,39 @@ def _publish_directory(
     with _install_lock(target):
         if not force and is_installed(target, expected_sha256=expected_sha):
             return
-        if target.exists():
+        if target.exists() or target.is_symlink():
             if not force:
                 raise FileExistsError(
                     f"Target already exists with different contents: {target}. "
                     "Pass --force to replace it or choose another --output directory."
                 )
-            backup = stage_root / "previous"
-            target.rename(backup)
+            backup_container = Path(
+                tempfile.mkdtemp(dir=target.parent, prefix=f".{target.name}-backup-")
+            )
+            backup_path = backup_container / target.name
+            try:
+                target.rename(backup_path)
+            except BaseException:
+                shutil.rmtree(backup_container, ignore_errors=True)
+                raise
             try:
                 unpacked.rename(target)
-            except BaseException:
-                if not target.exists() and backup.exists():
-                    backup.rename(target)
-                raise
+            except BaseException as install_error:
+                if not target.exists() and not target.is_symlink():
+                    try:
+                        backup_path.rename(target)
+                    except BaseException as rollback_error:
+                        raise RuntimeError(
+                            f"Failed to replace '{target}' ({install_error}) and rollback failed "
+                            f"({rollback_error}). Previous assets were preserved at '{backup_path}'."
+                        ) from install_error
+                    shutil.rmtree(backup_container, ignore_errors=True)
+                    raise
+                raise RuntimeError(
+                    f"Failed to replace '{target}' ({install_error}) and could not restore backup "
+                    f"because '{target}' already exists. Previous assets were preserved at '{backup_path}'."
+                ) from install_error
+            shutil.rmtree(backup_container)
         else:
             unpacked.rename(target)
 
@@ -197,7 +215,9 @@ def ensure_assets(
             )
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".g1-motion-amp-") as tmp:
+    with tempfile.TemporaryDirectory(
+        dir=target.parent, prefix=".g1-motion-amp-", ignore_cleanup_errors=True
+    ) as tmp:
         stage_root = Path(tmp)
         if archive is not None:
             archive_path = Path(archive).expanduser().resolve()
@@ -222,7 +242,7 @@ def ensure_assets(
         if not is_installed(unpacked, expected_sha256=expected_sha):
             raise ValueError("Downloaded motion-AMP archive is missing required project files")
         _publish_directory(
-            unpacked, target, stage_root, expected_sha=expected_sha, force=force
+            unpacked, target, expected_sha=expected_sha, force=force
         )
     return target
 

@@ -192,6 +192,23 @@ def test_concurrent_publish_preserves_existing_directory_and_rolls_back_on_error
     with pytest.raises(OSError, match="simulated rename failure"):
         module.ensure_assets(target, archive=archive, sha256=digest, force=True)
     assert (target / "concurrent_marker.txt").read_text(encoding="utf-8") == "winner\n"
+    assert not list(tmp_path.glob(f".{target.name}-backup-*"))
+
+    # Case 4: if both install and rollback fail, backup survives outside TemporaryDirectory and
+    # the raised RuntimeError reports the exact recovery path.
+    def double_failing_rename(self, dest):
+        if Path(dest) == target:
+            raise OSError("simulated persistent rename failure")
+        return orig_rename(self, dest)
+
+    monkeypatch.setattr(Path, "rename", double_failing_rename)
+    with pytest.raises(RuntimeError, match="Previous assets were preserved at") as exc_info:
+        module.ensure_assets(target, archive=archive, sha256=digest, force=True)
+    monkeypatch.setattr(Path, "rename", orig_rename)
+    backups = list(tmp_path.glob(f".{target.name}-backup-*/{target.name}"))
+    assert len(backups) == 1
+    assert str(backups[0]) in str(exc_info.value)
+    assert (backups[0] / "concurrent_marker.txt").read_text(encoding="utf-8") == "winner\n"
 
 
 def test_supermimic_project_load_hook_installs_in_place_without_touching_project_files(
@@ -396,7 +413,7 @@ def test_g1_track_rejects_legacy_install_preserves_assets_and_upgrades_with_forc
     orig_rename = Path.rename
 
     def failing_swap(self, dest):
-        if self.name == "assets" and Path(dest) == project / "assets":
+        if self.parent.name.startswith(".g1-download-") and Path(dest) == project / "assets":
             raise OSError("simulated swap failure")
         return orig_rename(self, dest)
 
@@ -405,11 +422,70 @@ def test_g1_track_rejects_legacy_install_preserves_assets_and_upgrades_with_forc
         g1_track_prepare.ensure_assets(project, v2b_archive.as_uri(), v2b_digest, force=True)
     monkeypatch.setattr(Path, "rename", orig_rename)
     assert (project / "assets/project/assets/pelvis.STL").read_bytes() == b"solid v2\nendsolid v2\n"
+    assert not list(project.glob(".assets-backup-*"))
 
-    # Explicit force=True with v2b replaces v2 and updates the recorded digest.
+    # Explicit force=True with v2b replaces v2, updates the recorded digest, and cleans up backup.
     g1_track_prepare.ensure_assets(project, v2b_archive.as_uri(), v2b_digest, force=True)
     assert (project / "assets/project/assets/pelvis.STL").read_bytes() == b"solid v2b\nendsolid v2b\n"
     assert (project / "assets" / g1_track_prepare.DIGEST_FILENAME).read_text(encoding="utf-8").strip() == v2b_digest
+    assert not list(project.glob(".assets-backup-*"))
+
+
+def test_g1_track_force_upgrade_preserves_backup_when_install_and_rollback_both_fail(
+    tmp_path, monkeypatch
+):
+    project = _make_g1_track_project(tmp_path / "double_fail")
+    _write_files(project, _g1_track_fixture_files(b"solid old\nendsolid old\n", scene_version=3))
+    custom_note = project / "assets/custom_training_notes.txt"
+    custom_note.write_text("do-not-lose\n", encoding="utf-8")
+
+    v2_archive = tmp_path / "g1_track_v2.zip"
+    v2_digest = _make_zip(v2_archive, _g1_track_fixture_files(b"solid v2\nendsolid v2\n", scene_version=1))
+
+    # Case 1: simulated persistent rename failure on both install and rollback.
+    orig_rename = Path.rename
+
+    def double_failing_rename(self, dest):
+        if Path(dest) == project / "assets":
+            raise PermissionError("simulated unwritable destination")
+        return orig_rename(self, dest)
+
+    monkeypatch.setattr(Path, "rename", double_failing_rename)
+    with pytest.raises(RuntimeError, match="Previous assets were preserved at") as exc_info:
+        g1_track_prepare.ensure_assets(project, v2_archive.as_uri(), v2_digest, force=True)
+    monkeypatch.setattr(Path, "rename", orig_rename)
+
+    backups = list(project.glob(".assets-backup-*/assets"))
+    assert len(backups) == 1
+    backup_path = backups[0]
+    assert str(backup_path) in str(exc_info.value)
+    assert not (project / "assets").exists()
+    assert (backup_path / "custom_training_notes.txt").read_text(encoding="utf-8") == "do-not-lose\n"
+    assert json.loads((backup_path / "project/world.jscn").read_text())["__VERSION__"] == 3
+
+    # Case 2: real filesystem unwritable parent right after moving assets to backup (non-root POSIX).
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        fs_project = _make_g1_track_project(tmp_path / "fs_double_fail")
+        _write_files(fs_project, _g1_track_fixture_files(b"solid old\nendsolid old\n", scene_version=3))
+        (fs_project / "assets/custom_fs_note.txt").write_text("survive-chmod\n", encoding="utf-8")
+
+        def chmod_after_backup(self, dest):
+            result = orig_rename(self, dest)
+            if self == fs_project / "assets" and ".assets-backup-" in str(dest):
+                fs_project.chmod(0o555)
+            return result
+
+        monkeypatch.setattr(Path, "rename", chmod_after_backup)
+        try:
+            with pytest.raises(RuntimeError, match="Previous assets were preserved at") as fs_exc:
+                g1_track_prepare.ensure_assets(fs_project, v2_archive.as_uri(), v2_digest, force=True)
+            fs_backups = list(fs_project.glob(".assets-backup-*/assets"))
+            assert len(fs_backups) == 1
+            assert str(fs_backups[0]) in str(fs_exc.value)
+            assert (fs_backups[0] / "custom_fs_note.txt").read_text(encoding="utf-8") == "survive-chmod\n"
+        finally:
+            monkeypatch.setattr(Path, "rename", orig_rename)
+            fs_project.chmod(0o755)
 
 
 def test_g1_track_rejects_fresh_legacy_archive_and_preserves_custom_v1_install(tmp_path):

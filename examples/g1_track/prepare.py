@@ -177,6 +177,36 @@ def _install_lock(lock_path: Path):
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _replace_directory_with_backup(source_dir: Path, dest_dir: Path) -> None:
+    backup_container = Path(
+        tempfile.mkdtemp(dir=dest_dir.parent, prefix=f".{dest_dir.name}-backup-")
+    )
+    backup_path = backup_container / dest_dir.name
+    try:
+        dest_dir.rename(backup_path)
+    except BaseException:
+        shutil.rmtree(backup_container, ignore_errors=True)
+        raise
+    try:
+        source_dir.rename(dest_dir)
+    except BaseException as install_error:
+        if not dest_dir.exists() and not dest_dir.is_symlink():
+            try:
+                backup_path.rename(dest_dir)
+            except BaseException as rollback_error:
+                raise RuntimeError(
+                    f"Failed to replace '{dest_dir}' ({install_error}) and rollback failed "
+                    f"({rollback_error}). Previous assets were preserved at '{backup_path}'."
+                ) from install_error
+            shutil.rmtree(backup_container, ignore_errors=True)
+            raise
+        raise RuntimeError(
+            f"Failed to replace '{dest_dir}' ({install_error}) and could not restore backup "
+            f"because '{dest_dir}' already exists. Previous assets were preserved at '{backup_path}'."
+        ) from install_error
+    shutil.rmtree(backup_container)
+
+
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -213,7 +243,9 @@ def ensure_assets(project, url, sha256=None, *, archive=None, force=False):
     # Extract only the files used by the packaged presentation. Publish the
     # directory after all members have been read and their ZIP CRCs checked.
     required.update(("assets/project/motion.npz", "assets/project/project.gobot"))
-    with tempfile.TemporaryDirectory(dir=project, prefix=".g1-download-") as tmp:
+    with tempfile.TemporaryDirectory(
+        dir=project, prefix=".g1-download-", ignore_cleanup_errors=True
+    ) as tmp:
         stage = Path(tmp)
         if archive is not None:
             archive_path = Path(archive).expanduser().resolve()
@@ -258,18 +290,11 @@ def ensure_assets(project, url, sha256=None, *, archive=None, force=False):
         _validate_scene_file(stage / "assets/project/world.jscn")
         (stage / "assets" / DIGEST_FILENAME).write_text(f"{actual_sha256}\n", encoding="utf-8")
         with _install_lock(_lock_path_for(project)):
-            if assets.exists():
+            if assets.exists() or assets.is_symlink():
                 if not force:
                     _validate_existing_assets(project, required, expected_sha256=expected_sha256)
                     return
-                backup = stage / "previous_assets"
-                assets.rename(backup)
-                try:
-                    (stage / "assets").rename(assets)
-                except BaseException:
-                    if not assets.exists() and backup.exists():
-                        backup.rename(assets)
-                    raise
+                _replace_directory_with_backup(stage / "assets", assets)
             else:
                 (stage / "assets").rename(assets)
 
