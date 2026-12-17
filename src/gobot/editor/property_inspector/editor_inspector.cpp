@@ -1044,6 +1044,10 @@ const OverrideRepairPlan& EditorInspector::EnsureRepairPlanDisplayCache(
         if (const Ref<PackedScene> inst_scene = instance_root->GetSceneInstance(); inst_scene.IsValid()) {
             key.scene_instance_ptr = inst_scene.Get();
             key.scene_instance_revision = inst_scene->GetRevision();
+            if (const Ref<SceneState> inst_state = inst_scene->GetState(); inst_state.IsValid()) {
+                key.scene_instance_state_ptr = inst_state.Get();
+                key.scene_instance_state_revision = inst_state->GetRevision();
+            }
         }
     }
 
@@ -1082,6 +1086,10 @@ void EditorInspector::OpenApplySafeRepairsModal(
         if (const Ref<PackedScene> inst_scene = instance_root->GetSceneInstance(); inst_scene.IsValid()) {
             key.scene_instance_ptr = inst_scene.Get();
             key.scene_instance_revision = inst_scene->GetRevision();
+            if (const Ref<SceneState> inst_state = inst_scene->GetState(); inst_state.IsValid()) {
+                key.scene_instance_state_ptr = inst_state.Get();
+                key.scene_instance_state_revision = inst_state->GetRevision();
+            }
         }
     }
     repair_plan_cache_ = modal_repair_plan_;
@@ -1116,6 +1124,10 @@ OverrideRepairApplyResult EditorInspector::ConfirmApplySafeRepairsModal(
             if (const Ref<PackedScene> inst_scene = instance_root->GetSceneInstance(); inst_scene.IsValid()) {
                 key.scene_instance_ptr = inst_scene.Get();
                 key.scene_instance_revision = inst_scene->GetRevision();
+                if (const Ref<SceneState> inst_state = inst_scene->GetState(); inst_state.IsValid()) {
+                    key.scene_instance_state_ptr = inst_state.Get();
+                    key.scene_instance_state_revision = inst_state->GetRevision();
+                }
             }
         }
         repair_plan_cache_key_ = key;
@@ -1136,6 +1148,76 @@ OverrideRepairApplyResult EditorInspector::ConfirmApplySafeRepairsModal(
         apply_safe_modal_open_ = true;
     }
     return result;
+}
+
+bool EditorInspector::ApplyInlineSafeOverrideSuggestion(
+        Node* instance_root,
+        const NodePath& old_target,
+        const std::string& old_property,
+        const NodePath& expected_new_target,
+        const std::string& expected_new_property,
+        EngineContext* context) {
+    if (instance_root == nullptr ||
+        instance_root->IsDeletedInUndo() ||
+        (context != nullptr && context->IsScenePlayActive())) {
+        return false;
+    }
+    // Re-verify freshness on click (zero per-frame overhead) so stale display cache never silently clamps.
+    const OverrideRepairPlan fresh_plan = BuildOverrideRepairPlan(instance_root);
+    bool still_safe = false;
+    for (const auto& action : fresh_plan.safe_overrides) {
+        if (action.source_record.target == old_target &&
+            action.source_record.property == old_property &&
+            action.new_target_path == expected_new_target &&
+            action.new_property == expected_new_property) {
+            still_safe = true;
+            break;
+        }
+    }
+    if (!still_safe) {
+        InvalidateRepairPlanDisplayCache();
+        return false;
+    }
+    const bool ok = RebindOverrideWarning(
+            instance_root, old_target, old_property, expected_new_target, expected_new_property, context);
+    InvalidateRepairPlanDisplayCache();
+    return ok;
+}
+
+bool EditorInspector::ApplyInlineSafeAttachmentSuggestion(
+        Node* instance_root,
+        std::uint64_t attachment_id,
+        const NodePath& expected_new_parent_subpath,
+        const std::string& expected_effective_name,
+        EngineContext* context) {
+    if (instance_root == nullptr ||
+        instance_root->IsDeletedInUndo() ||
+        attachment_id == 0 ||
+        (context != nullptr && context->IsScenePlayActive())) {
+        return false;
+    }
+    const OverrideRepairPlan fresh_plan = BuildOverrideRepairPlan(instance_root);
+    bool still_safe = false;
+    for (const auto& action : fresh_plan.safe_attachments) {
+        if (action.attachment_id == attachment_id &&
+            action.new_parent_subpath == expected_new_parent_subpath &&
+            action.effective_node_name == expected_effective_name) {
+            still_safe = true;
+            break;
+        }
+    }
+    if (!still_safe) {
+        InvalidateRepairPlanDisplayCache();
+        return false;
+    }
+    const bool ok = ReattachUnresolvedAttachmentWarning(
+            instance_root,
+            attachment_id,
+            static_cast<std::string>(expected_new_parent_subpath),
+            expected_effective_name,
+            context);
+    InvalidateRepairPlanDisplayCache();
+    return ok;
 }
 
 void EditorInspector::DrawOverrideWarningsSection() {
@@ -1319,15 +1401,13 @@ void EditorInspector::DrawOverrideWarningsSection() {
             }
             if (safe_ov != nullptr) {
                 if (ImGui::SmallButton(ICON_MDI_CHECK " Apply Suggestion")) {
-                    if (RebindOverrideWarning(
-                                node,
-                                warning.target,
-                                warning.property,
-                                safe_ov->new_target_path,
-                                safe_ov->new_property,
-                                context)) {
-                        InvalidateRepairPlanDisplayCache();
-                    }
+                    (void)ApplyInlineSafeOverrideSuggestion(
+                            node,
+                            warning.target,
+                            warning.property,
+                            safe_ov->new_target_path,
+                            safe_ov->new_property,
+                            context);
                 }
                 ImGui::SameLine();
             }
@@ -1419,14 +1499,12 @@ void EditorInspector::DrawOverrideWarningsSection() {
             }
             if (safe_att != nullptr) {
                 if (ImGui::SmallButton(ICON_MDI_CHECK " Apply Suggestion")) {
-                    if (ReattachUnresolvedAttachmentWarning(
-                                node,
-                                att.attachment_id,
-                                static_cast<std::string>(safe_att->new_parent_subpath),
-                                safe_att->effective_node_name,
-                                context)) {
-                        InvalidateRepairPlanDisplayCache();
-                    }
+                    (void)ApplyInlineSafeAttachmentSuggestion(
+                            node,
+                            att.attachment_id,
+                            safe_att->new_parent_subpath,
+                            safe_att->effective_node_name,
+                            context);
                 }
                 ImGui::SameLine();
             }

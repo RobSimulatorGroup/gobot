@@ -378,6 +378,36 @@ TEST(TestEditorInteractions, p23_3_inspector_display_cache_invalidation_and_moda
     ASSERT_NE(mounted_cam, nullptr);
     EXPECT_NEAR(mounted_cam->GetFovy(), 90.0, 1e-6);
 
+    // 6. Inline single-row Apply Suggestion also re-verifies freshness on click:
+    //    if an out-of-band edit makes a cached safe override stale/value-changing, inline apply
+    //    rejects cleanly and invalidates display cache without silently clamping.
+    {
+        PropertyOverride ov_pos;
+        ov_pos.target = NodePath("Arm/Elbow");
+        ov_pos.property = "joint_position";
+        ov_pos.value = Variant(static_cast<RealType>(0.8));
+
+        Node* robot2 = BuildRepairTestRobotInstance(edited_root, robot_scene, {ov_pos}, {});
+        ASSERT_NE(robot2, nullptr);
+        const OverrideRepairPlan cached_plan =
+                inspector->EnsureRepairPlanDisplayCache(robot2, editor->GetSceneChangeVersion(), 1u);
+        ASSERT_EQ(cached_plan.safe_overrides.size(), 1u);
+
+        // Out-of-band tightening of Elbow.upper_limit turns 0.8 into ValueWouldChange (0.8 -> 0.5).
+        auto* elbow2 = Object::PointerCastTo<Joint3D>(robot2->GetNodeOrNull(NodePath("Arm/Mid/Elbow")));
+        ASSERT_NE(elbow2, nullptr);
+        elbow2->SetUpperLimit(0.5);
+
+        EXPECT_FALSE(inspector->ApplyInlineSafeOverrideSuggestion(
+                robot2,
+                NodePath("Arm/Elbow"),
+                "joint_position",
+                NodePath("Arm/Mid/Elbow"),
+                "joint_position",
+                context));
+        EXPECT_NEAR(elbow2->GetJointPosition(), 0.0, 1e-6);
+    }
+
     Object::Delete(inspector);
     EditorInspector::RemoveInspectorPlugin(default_plugin);
     Object::Delete(editor);

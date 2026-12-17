@@ -258,6 +258,21 @@ public:
             EngineContext* context,
             std::uint64_t scene_version = 0);
 
+    bool ApplyInlineSafeOverrideSuggestion(
+            Node* instance_root,
+            const NodePath& old_target,
+            const std::string& old_property,
+            const NodePath& expected_new_target,
+            const std::string& expected_new_property,
+            EngineContext* context);
+
+    bool ApplyInlineSafeAttachmentSuggestion(
+            Node* instance_root,
+            std::uint64_t attachment_id,
+            const NodePath& expected_new_parent_subpath,
+            const std::string& expected_effective_name,
+            EngineContext* context);
+
     [[nodiscard]] const OverrideRepairPlan& GetModalRepairPlan() const noexcept {
         return modal_repair_plan_;
     }
@@ -306,6 +321,8 @@ private:
         std::size_t attachment_count{0};
         const PackedScene* scene_instance_ptr{nullptr};
         std::uint64_t scene_instance_revision{0};
+        const SceneState* scene_instance_state_ptr{nullptr};
+        std::uint64_t scene_instance_state_revision{0};
 
         bool operator==(const RepairPlanDisplayCacheKey& other) const = default;
     };
