@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <functional>
 #include <map>
 #include <memory>
 #include <queue>
@@ -16,11 +18,16 @@
 #include <unordered_set>
 #include <utility>
 
+#include "gobot/core/io/image.hpp"
 #include "gobot/core/object.hpp"
 #include "gobot/core/registration.hpp"
 #include "gobot/scene/joint_3d.hpp"
 #include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/resources/array_mesh.hpp"
+#include "gobot/scene/resources/surface_mesh.hpp"
+#include "gobot/scene/resources/tetrahedral_mesh.hpp"
 #include "gobot/scene/robot_3d.hpp"
+#include "gobot/type_categroy.hpp"
 
 namespace gobot {
 namespace {
@@ -448,56 +455,387 @@ PathClassificationResult ClassifyPathCandidates(
     return result;
 }
 
-void CapturePackedSceneFingerprintRecursive(
-        const Ref<PackedScene>& scene,
-        std::unordered_set<const PackedScene*>* visited,
-        PackedSceneFingerprint* out_fingerprint) {
-    if (!scene.IsValid() || visited == nullptr || out_fingerprint == nullptr) {
+struct ResourceGraphAccumulator {
+    std::unordered_set<const PackedScene*> visited_scenes;
+    std::unordered_set<const Resource*> visited_resources;
+    std::vector<PackedSceneRevisionEntry> packed_scenes;
+    std::vector<ResourceStateEntry> resources;
+
+    void FinalizeCanonical() {
+        std::sort(packed_scenes.begin(), packed_scenes.end(),
+                  [](const PackedSceneRevisionEntry& a, const PackedSceneRevisionEntry& b) {
+                      if (a.scene_id != b.scene_id) {
+                          return static_cast<std::uint64_t>(a.scene_id) <
+                                 static_cast<std::uint64_t>(b.scene_id);
+                      }
+                      return std::less<const PackedScene*>{}(a.scene_ptr, b.scene_ptr);
+                  });
+        std::sort(resources.begin(), resources.end(),
+                  [](const ResourceStateEntry& a, const ResourceStateEntry& b) {
+                      if (a.resource_id != b.resource_id) {
+                          return static_cast<std::uint64_t>(a.resource_id) <
+                                 static_cast<std::uint64_t>(b.resource_id);
+                      }
+                      return std::less<const Resource*>{}(a.resource_ptr, b.resource_ptr);
+                  });
+    }
+};
+
+bool IsRefWrapperType(const Type& type) {
+    return type.is_valid() &&
+           type.is_wrapper() &&
+           type.get_wrapper_holder_type() == WrapperHolderType::Ref;
+}
+
+Variant UnwrapNonRefVariant(const Variant& value) {
+    if (!value.is_valid()) {
+        return value;
+    }
+    const Type type = value.get_type();
+    if (type.is_wrapper() && !IsRefWrapperType(type)) {
+        return value.extract_wrapped_value();
+    }
+    return value;
+}
+
+bool VariantContainsRefRecursive(const Variant& raw_value, int depth = 0) {
+    if (!raw_value.is_valid() || depth > 16) {
+        return false;
+    }
+    const Variant value = UnwrapNonRefVariant(raw_value);
+    const Type type = value.get_type();
+    if (!type.is_valid()) {
+        return false;
+    }
+    const TypeCategory category = GetTypeCategory(type);
+    if (category == TypeCategory::Ref) {
+        return true;
+    }
+    if (category == TypeCategory::Array) {
+        const VariantListView view = value.create_sequential_view();
+        for (std::size_t i = 0; i < view.get_size(); ++i) {
+            if (VariantContainsRefRecursive(view.get_value(i), depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (category == TypeCategory::Dictionary) {
+        const VariantMapView view = value.create_associative_view();
+        for (const auto& item : view) {
+            if (VariantContainsRefRecursive(item.first, depth + 1) ||
+                (!view.is_key_only_type() && VariantContainsRefRecursive(item.second, depth + 1))) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (category == TypeCategory::Compound) {
+        const Instance inst(value);
+        USING_ENUM_BITWISE_OPERATORS;
+        for (const auto& prop : type.get_properties()) {
+            if (!prop.is_valid()) {
+                continue;
+            }
+            const PropertyInfo info = GetPropertyInfo(prop);
+            if (!static_cast<bool>(info.usage & PropertyUsageFlags::Storage)) {
+                continue;
+            }
+            if (VariantContainsRefRecursive(prop.get_value(inst), depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+std::uint64_t ComputeBytesFnv1a64(const std::vector<std::uint8_t>& bytes) noexcept {
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (const std::uint8_t byte : bytes) {
+        hash ^= static_cast<std::uint64_t>(byte);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+void VisitPackedScene(const Ref<PackedScene>& scene, ResourceGraphAccumulator* acc);
+void VisitResource(const Ref<Resource>& res, ResourceGraphAccumulator* acc);
+void VisitVariantForResources(const Variant& raw_value, ResourceGraphAccumulator* acc, int depth = 0);
+
+void CollectRefObjectIdsInVariant(
+        const Variant& raw_value,
+        std::vector<ObjectID>* out_ids,
+        ResourceGraphAccumulator* acc,
+        int depth = 0) {
+    if (!raw_value.is_valid() || out_ids == nullptr || acc == nullptr || depth > 16) {
         return;
     }
-    if (!visited->insert(scene.Get()).second) {
+    const Variant value = UnwrapNonRefVariant(raw_value);
+    const Type type = value.get_type();
+    if (!type.is_valid()) {
         return;
     }
-    const Ref<SceneState> state = scene->GetState();
-    out_fingerprint->entries.push_back({
-            scene.Get(),
-            scene->GetRevision(),
-            state.Get(),
-            state.IsValid() ? state->GetRevision() : 0});
-    if (!state.IsValid()) {
+    const TypeCategory category = GetTypeCategory(type);
+    if (category == TypeCategory::Ref) {
+        bool ok = false;
+        const Ref<Resource> res = value.convert<Ref<Resource>>(&ok);
+        out_ids->push_back((ok && res.IsValid()) ? res->GetInstanceId() : ObjectID{});
+        if (ok && res.IsValid()) {
+            VisitResource(res, acc);
+        }
         return;
     }
-    for (std::size_t i = 0; i < state->GetNodeCount(); ++i) {
-        const SceneState::NodeData* data = state->GetNodeData(i);
-        if (data != nullptr && data->instance.IsValid()) {
-            CapturePackedSceneFingerprintRecursive(data->instance, visited, out_fingerprint);
+    if (category == TypeCategory::Array) {
+        const VariantListView view = value.create_sequential_view();
+        for (std::size_t i = 0; i < view.get_size(); ++i) {
+            CollectRefObjectIdsInVariant(view.get_value(i), out_ids, acc, depth + 1);
+        }
+        return;
+    }
+    if (category == TypeCategory::Dictionary) {
+        const VariantMapView view = value.create_associative_view();
+        for (const auto& item : view) {
+            CollectRefObjectIdsInVariant(item.first, out_ids, acc, depth + 1);
+            if (!view.is_key_only_type()) {
+                CollectRefObjectIdsInVariant(item.second, out_ids, acc, depth + 1);
+            }
+        }
+        return;
+    }
+    if (category == TypeCategory::Compound) {
+        const Instance inst(value);
+        USING_ENUM_BITWISE_OPERATORS;
+        for (const auto& prop : type.get_properties()) {
+            if (!prop.is_valid()) {
+                continue;
+            }
+            const PropertyInfo info = GetPropertyInfo(prop);
+            if (!static_cast<bool>(info.usage & PropertyUsageFlags::Storage)) {
+                continue;
+            }
+            CollectRefObjectIdsInVariant(prop.get_value(inst), out_ids, acc, depth + 1);
         }
     }
 }
 
-std::optional<ResourceValueSnapshot> CaptureResourceValueSnapshotIfResource(const Variant& value) {
-    if (!value.is_valid()) {
-        return std::nullopt;
+void CollectSanitizedPropertyValue(
+        const std::string& path_key,
+        const Variant& raw_value,
+        std::vector<std::pair<std::string, Variant>>* out_scalar_props,
+        std::vector<std::pair<std::string, std::vector<ObjectID>>>* out_ref_slots,
+        ResourceGraphAccumulator* acc,
+        int depth = 0) {
+    if (!raw_value.is_valid() || out_scalar_props == nullptr || out_ref_slots == nullptr || acc == nullptr) {
+        return;
     }
+    if (depth > 16 || !VariantContainsRefRecursive(raw_value)) {
+        out_scalar_props->emplace_back(path_key, raw_value);
+        return;
+    }
+
+    const Variant value = UnwrapNonRefVariant(raw_value);
     const Type type = value.get_type();
-    if (!type.is_valid() ||
-        !type.is_wrapper() ||
-        type.get_wrapper_holder_type() != WrapperHolderType::Ref) {
-        return std::nullopt;
+    if (!type.is_valid()) {
+        return;
     }
-    bool ok = false;
-    const Ref<Resource> res = value.convert<Ref<Resource>>(&ok);
-    if (!ok || !res.IsValid()) {
-        return std::nullopt;
+    const TypeCategory category = GetTypeCategory(type);
+    if (category == TypeCategory::Ref) {
+        bool ok = false;
+        const Ref<Resource> res = value.convert<Ref<Resource>>(&ok);
+        const ObjectID id = (ok && res.IsValid()) ? res->GetInstanceId() : ObjectID{};
+        out_ref_slots->emplace_back(path_key, std::vector<ObjectID>{id});
+        if (ok && res.IsValid()) {
+            VisitResource(res, acc);
+        }
+        return;
     }
+    if (category == TypeCategory::Array) {
+        const VariantListView view = value.create_sequential_view();
+        out_scalar_props->emplace_back(path_key + ".#size", Variant(static_cast<std::uint64_t>(view.get_size())));
+        for (std::size_t i = 0; i < view.get_size(); ++i) {
+            CollectSanitizedPropertyValue(
+                    path_key + "[" + std::to_string(i) + "]",
+                    view.get_value(i),
+                    out_scalar_props,
+                    out_ref_slots,
+                    acc,
+                    depth + 1);
+        }
+        return;
+    }
+    if (category == TypeCategory::Dictionary) {
+        const VariantMapView view = value.create_associative_view();
+        out_scalar_props->emplace_back(path_key + ".#size", Variant(static_cast<std::uint64_t>(view.get_size())));
+        std::vector<ObjectID> dict_refs;
+        CollectRefObjectIdsInVariant(value, &dict_refs, acc, depth + 1);
+        std::sort(dict_refs.begin(), dict_refs.end(), [](ObjectID a, ObjectID b) {
+            return static_cast<std::uint64_t>(a) < static_cast<std::uint64_t>(b);
+        });
+        out_ref_slots->emplace_back(path_key, std::move(dict_refs));
+        return;
+    }
+    if (category == TypeCategory::Compound) {
+        const Instance inst(value);
+        std::vector<std::pair<std::string, Property>> storage_props;
+        std::set<std::string> seen;
+        USING_ENUM_BITWISE_OPERATORS;
+        for (const auto& prop : type.get_properties()) {
+            if (!prop.is_valid()) {
+                continue;
+            }
+            const std::string sub_name = prop.get_name().to_string();
+            if (sub_name.empty() || !seen.insert(sub_name).second) {
+                continue;
+            }
+            const PropertyInfo info = GetPropertyInfo(prop);
+            if (!static_cast<bool>(info.usage & PropertyUsageFlags::Storage)) {
+                continue;
+            }
+            storage_props.emplace_back(sub_name, prop);
+        }
+        std::sort(storage_props.begin(), storage_props.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& [sub_name, prop] : storage_props) {
+            CollectSanitizedPropertyValue(
+                    path_key + "." + sub_name,
+                    prop.get_value(inst),
+                    out_scalar_props,
+                    out_ref_slots,
+                    acc,
+                    depth + 1);
+        }
+        return;
+    }
+    out_scalar_props->emplace_back(path_key, raw_value);
+}
 
-    ResourceValueSnapshot snapshot;
-    snapshot.resource_ptr = res.Get();
-    snapshot.resource_revision = res->GetRevision();
+void VisitVariantForResources(const Variant& raw_value, ResourceGraphAccumulator* acc, int depth) {
+    if (!raw_value.is_valid() || acc == nullptr || depth > 16) {
+        return;
+    }
+    const Variant value = UnwrapNonRefVariant(raw_value);
+    const Type type = value.get_type();
+    if (!type.is_valid()) {
+        return;
+    }
+    const TypeCategory category = GetTypeCategory(type);
+    if (category == TypeCategory::Ref) {
+        bool ok = false;
+        const Ref<Resource> res = value.convert<Ref<Resource>>(&ok);
+        if (ok && res.IsValid()) {
+            VisitResource(res, acc);
+        }
+        return;
+    }
+    if (category == TypeCategory::Array) {
+        const VariantListView view = value.create_sequential_view();
+        for (std::size_t i = 0; i < view.get_size(); ++i) {
+            VisitVariantForResources(view.get_value(i), acc, depth + 1);
+        }
+        return;
+    }
+    if (category == TypeCategory::Dictionary) {
+        const VariantMapView view = value.create_associative_view();
+        for (const auto& item : view) {
+            VisitVariantForResources(item.first, acc, depth + 1);
+            if (!view.is_key_only_type()) {
+                VisitVariantForResources(item.second, acc, depth + 1);
+            }
+        }
+        return;
+    }
+    if (category == TypeCategory::Compound) {
+        const Instance inst(value);
+        USING_ENUM_BITWISE_OPERATORS;
+        for (const auto& prop : type.get_properties()) {
+            if (!prop.is_valid()) {
+                continue;
+            }
+            const PropertyInfo info = GetPropertyInfo(prop);
+            if (!static_cast<bool>(info.usage & PropertyUsageFlags::Storage)) {
+                continue;
+            }
+            VisitVariantForResources(prop.get_value(inst), acc, depth + 1);
+        }
+    }
+}
 
+void VisitResource(const Ref<Resource>& res, ResourceGraphAccumulator* acc) {
+    if (!res.IsValid() || acc == nullptr) {
+        return;
+    }
     if (const auto packed = dynamic_pointer_cast<PackedScene>(res); packed.IsValid()) {
-        snapshot.packed_scene_fingerprint = CapturePackedSceneFingerprint(packed);
-        return snapshot;
+        VisitPackedScene(packed, acc);
+        return;
+    }
+    if (!acc->visited_resources.insert(res.Get()).second) {
+        return;
+    }
+
+    ResourceStateEntry entry;
+    entry.resource_id = res->GetInstanceId();
+    entry.resource_ptr = res.Get();
+    entry.resource_revision = res->GetRevision();
+    entry.resource_path = res->GetPath();
+
+    std::unordered_set<std::string> skipped_heavy_props;
+    if (const auto* array_mesh = Object::PointerCastTo<ArrayMesh>(res.Get())) {
+        skipped_heavy_props.insert("surfaces");
+        entry.storage_properties.emplace_back(
+                "__array_mesh_geometry_revision", Variant(array_mesh->GetGeometryRevision()));
+        entry.storage_properties.emplace_back(
+                "__array_mesh_topology_revision", Variant(array_mesh->GetTopologyRevision()));
+        entry.storage_properties.emplace_back(
+                "__array_mesh_surface_count", Variant(static_cast<std::uint64_t>(array_mesh->GetSurfaceCount())));
+        std::vector<ObjectID> surface_mat_ids;
+        const auto& surface_mats = array_mesh->GetSurfaceMaterials();
+        surface_mat_ids.reserve(surface_mats.size());
+        for (const Ref<Material>& mat : surface_mats) {
+            surface_mat_ids.push_back(mat.IsValid() ? mat->GetInstanceId() : ObjectID{});
+            if (mat.IsValid()) {
+                VisitResource(mat, acc);
+            }
+        }
+        entry.resource_ref_slots.emplace_back("__array_mesh_surface_materials", std::move(surface_mat_ids));
+    } else if (const auto* image = Object::PointerCastTo<Image>(res.Get())) {
+        skipped_heavy_props.insert("storage");
+        entry.storage_properties.emplace_back("__image_width", Variant(image->GetWidth()));
+        entry.storage_properties.emplace_back("__image_height", Variant(image->GetHeight()));
+        entry.storage_properties.emplace_back("__image_use_mipmaps", Variant(image->HasMipmaps()));
+        entry.storage_properties.emplace_back(
+                "__image_format", Variant(static_cast<int>(image->GetFormat())));
+        const auto& bytes = image->GetDataRef();
+        entry.storage_properties.emplace_back(
+                "__image_data_size", Variant(static_cast<std::uint64_t>(bytes.size())));
+        entry.storage_properties.emplace_back(
+                "__image_data_fnv1a", Variant(ComputeBytesFnv1a64(bytes)));
+    } else if (const auto* surface_mesh = Object::PointerCastTo<SurfaceMesh>(res.Get())) {
+        skipped_heavy_props.insert("vertices");
+        skipped_heavy_props.insert("triangles");
+        skipped_heavy_props.insert("uv0");
+        entry.storage_properties.emplace_back(
+                "__surface_mesh_vertex_count",
+                Variant(static_cast<std::uint64_t>(surface_mesh->GetVertices().size())));
+        entry.storage_properties.emplace_back(
+                "__surface_mesh_triangle_count",
+                Variant(static_cast<std::uint64_t>(surface_mesh->GetTriangles().size())));
+        entry.storage_properties.emplace_back(
+                "__surface_mesh_uv_count",
+                Variant(static_cast<std::uint64_t>(surface_mesh->GetUV0().size())));
+    } else if (const auto* tet_mesh = Object::PointerCastTo<TetrahedralMesh>(res.Get())) {
+        skipped_heavy_props.insert("vertices");
+        skipped_heavy_props.insert("tetrahedra");
+        skipped_heavy_props.insert("surface_triangles");
+        entry.storage_properties.emplace_back(
+                "__tet_mesh_vertex_count",
+                Variant(static_cast<std::uint64_t>(tet_mesh->GetVertices().size())));
+        entry.storage_properties.emplace_back(
+                "__tet_mesh_tetrahedron_count",
+                Variant(static_cast<std::uint64_t>(tet_mesh->GetTetrahedra().size())));
+        entry.storage_properties.emplace_back(
+                "__tet_mesh_surface_triangle_count",
+                Variant(static_cast<std::uint64_t>(tet_mesh->GetSurfaceTriangles().size())));
     }
 
     const Type res_type = Object::GetDerivedTypeByInstance(Instance(res.Get()));
@@ -509,7 +847,9 @@ std::optional<ResourceValueSnapshot> CaptureResourceValueSnapshotIfResource(cons
                 continue;
             }
             const std::string prop_name = prop.get_name().to_string();
-            if (prop_name.empty() || !seen.insert(prop_name).second) {
+            if (prop_name.empty() ||
+                skipped_heavy_props.contains(prop_name) ||
+                !seen.insert(prop_name).second) {
                 continue;
             }
             const PropertyInfo info = GetPropertyInfo(prop);
@@ -518,26 +858,54 @@ std::optional<ResourceValueSnapshot> CaptureResourceValueSnapshotIfResource(cons
             }
             Variant prop_val = res->Get(prop_name);
             if (prop_val.is_valid()) {
-                const Type prop_val_type = prop_val.get_type();
-                if (prop_val_type.is_valid() &&
-                    prop_val_type.is_wrapper() &&
-                    prop_val_type.get_wrapper_holder_type() == WrapperHolderType::Ref) {
-                    bool sub_ok = false;
-                    const Ref<Resource> sub_res = prop_val.convert<Ref<Resource>>(&sub_ok);
-                    if (sub_ok && sub_res.IsValid()) {
-                        snapshot.nested_resource_revisions.emplace_back(sub_res.Get(), sub_res->GetRevision());
-                    }
-                }
-                snapshot.storage_properties.emplace_back(prop_name, std::move(prop_val));
+                CollectSanitizedPropertyValue(
+                        prop_name, prop_val, &entry.storage_properties, &entry.resource_ref_slots, acc);
             }
         }
-        std::sort(snapshot.storage_properties.begin(),
-                  snapshot.storage_properties.end(),
-                  [](const auto& a, const auto& b) { return a.first < b.first; });
-        std::sort(snapshot.nested_resource_revisions.begin(),
-                  snapshot.nested_resource_revisions.end());
     }
-    return snapshot;
+
+    std::sort(entry.storage_properties.begin(),
+              entry.storage_properties.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::sort(entry.resource_ref_slots.begin(),
+              entry.resource_ref_slots.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    acc->resources.push_back(std::move(entry));
+}
+
+void VisitPackedScene(const Ref<PackedScene>& scene, ResourceGraphAccumulator* acc) {
+    if (!scene.IsValid() || acc == nullptr) {
+        return;
+    }
+    if (!acc->visited_scenes.insert(scene.Get()).second) {
+        return;
+    }
+    const Ref<SceneState> state = scene->GetState();
+    acc->packed_scenes.push_back({
+            scene->GetInstanceId(),
+            scene.Get(),
+            scene->GetRevision(),
+            state.IsValid() ? state->GetInstanceId() : ObjectID{},
+            state.Get(),
+            state.IsValid() ? state->GetRevision() : 0});
+    if (!state.IsValid()) {
+        return;
+    }
+    for (std::size_t i = 0; i < state->GetNodeCount(); ++i) {
+        const SceneState::NodeData* data = state->GetNodeData(i);
+        if (data == nullptr) {
+            continue;
+        }
+        if (data->instance.IsValid()) {
+            VisitPackedScene(data->instance, acc);
+        }
+        for (const auto& prop : data->properties) {
+            VisitVariantForResources(prop.value, acc);
+        }
+        for (const auto& ov : data->overrides) {
+            VisitVariantForResources(ov.value, acc);
+        }
+    }
 }
 
 std::unordered_set<std::string> CollectDependencyPropertyClosure(
@@ -728,7 +1096,7 @@ bool PreviewSinglePropertyEffect(
     return true;
 }
 
-TargetNodeStateSnapshot CaptureTargetNodeStateSnapshot(
+TargetNodeStateSnapshot CaptureTargetNodeStateSnapshotImpl(
         const Node* instance_root,
         const Node* target_node,
         const NodePath& target_path,
@@ -779,11 +1147,29 @@ TargetNodeStateSnapshot CaptureTargetNodeStateSnapshot(
     }
     std::vector<std::string> sorted_props(props_to_capture.begin(), props_to_capture.end());
     std::sort(sorted_props.begin(), sorted_props.end());
+    ResourceGraphAccumulator res_acc;
     for (const auto& prop_name : sorted_props) {
         Variant val = ReadEffectiveAuthoringPropertyValue(target_node, prop_name);
         if (val.is_valid()) {
-            snapshot.dependency_properties.emplace_back(prop_name, std::move(val));
+            CollectSanitizedPropertyValue(
+                    prop_name, val, &snapshot.dependency_properties, &snapshot.resource_ref_slots, &res_acc);
         }
+    }
+    for (const auto& entry : snapshot.existing_applied_overrides) {
+        VisitVariantForResources(entry.value, &res_acc);
+    }
+    std::sort(snapshot.dependency_properties.begin(),
+              snapshot.dependency_properties.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::sort(snapshot.resource_ref_slots.begin(),
+              snapshot.resource_ref_slots.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    if (!res_acc.packed_scenes.empty() || !res_acc.resources.empty()) {
+        res_acc.FinalizeCanonical();
+        ResourceValueSnapshot res_snap;
+        res_snap.packed_scenes = std::move(res_acc.packed_scenes);
+        res_snap.resources = std::move(res_acc.resources);
+        snapshot.resource_snapshot = std::move(res_snap);
     }
 
     if (const auto* joint = Object::PointerCastTo<Joint3D>(target_node)) {
@@ -1364,11 +1750,133 @@ UnresolvedOverrideCause ClassifyUnresolvedOverrideCause(
     return UnresolvedOverrideCause::NotOverridable;
 }
 
+bool ResourceStateEntry::operator==(const ResourceStateEntry& other) const {
+    if (resource_id != other.resource_id ||
+        resource_ptr != other.resource_ptr ||
+        resource_revision != other.resource_revision ||
+        resource_path != other.resource_path ||
+        storage_properties.size() != other.storage_properties.size() ||
+        resource_ref_slots != other.resource_ref_slots) {
+        return false;
+    }
+    for (std::size_t i = 0; i < storage_properties.size(); ++i) {
+        if (storage_properties[i].first != other.storage_properties[i].first ||
+            !Node::ArePropertyValuesEquivalent(
+                    storage_properties[i].second, other.storage_properties[i].second)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool PackedSceneFingerprint::operator==(const PackedSceneFingerprint& other) const {
+    return entries == other.entries && resource_entries == other.resource_entries;
+}
+
+bool ResourceValueSnapshot::operator==(const ResourceValueSnapshot& other) const {
+    return packed_scenes == other.packed_scenes && resources == other.resources;
+}
+
+bool TargetNodeStateSnapshot::operator==(const TargetNodeStateSnapshot& other) const {
+    if (target_node_id != other.target_node_id ||
+        target_path != other.target_path ||
+        class_name != other.class_name ||
+        edit_allowed != other.edit_allowed ||
+        resource_ref_slots != other.resource_ref_slots ||
+        resource_snapshot != other.resource_snapshot ||
+        joint_has_authored_motion_reference != other.joint_has_authored_motion_reference ||
+        joint_motion_mode_enabled != other.joint_motion_mode_enabled ||
+        owning_robot_mode != other.owning_robot_mode ||
+        dependency_properties.size() != other.dependency_properties.size() ||
+        existing_applied_overrides.size() != other.existing_applied_overrides.size()) {
+        return false;
+    }
+    if (joint_motion_reference_position.has_value() != other.joint_motion_reference_position.has_value()) {
+        return false;
+    }
+    if (joint_motion_reference_position.has_value() &&
+        std::abs(*joint_motion_reference_position - *other.joint_motion_reference_position) > 1e-6) {
+        return false;
+    }
+    for (std::size_t i = 0; i < dependency_properties.size(); ++i) {
+        if (dependency_properties[i].first != other.dependency_properties[i].first ||
+            !Node::ArePropertyValuesEquivalent(
+                    dependency_properties[i].second, other.dependency_properties[i].second)) {
+            return false;
+        }
+    }
+    for (std::size_t i = 0; i < existing_applied_overrides.size(); ++i) {
+        if (!detail::PropertyOverrideRecordsEqual(
+                    existing_applied_overrides[i], other.existing_applied_overrides[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+namespace detail {
+
+bool PropertyOverrideRecordsEqual(const PropertyOverride& a, const PropertyOverride& b) {
+    return a.target == b.target &&
+           a.property == b.property &&
+           a.status == b.status &&
+           a.raw_json == b.raw_json &&
+           Node::ArePropertyValuesEquivalent(a.value, b.value);
+}
+
+bool UnresolvedInstanceAttachmentsEqual(
+        const UnresolvedInstanceAttachment& a,
+        const UnresolvedInstanceAttachment& b) {
+    const ObjectID a_sub_id = a.subtree.IsValid() ? a.subtree->GetInstanceId() : ObjectID{};
+    const ObjectID b_sub_id = b.subtree.IsValid() ? b.subtree->GetInstanceId() : ObjectID{};
+    return a.id == b.id &&
+           a.parent_subpath == b.parent_subpath &&
+           a.node_name == b.node_name &&
+           a.node_type == b.node_type &&
+           a.reason == b.reason &&
+           a.subtree.Get() == b.subtree.Get() &&
+           a_sub_id == b_sub_id;
+}
+
+TargetNodeStateSnapshot CaptureTargetNodeStateSnapshot(
+        const Node* instance_root,
+        const Node* target_node,
+        const NodePath& target_path,
+        const std::vector<std::string>& touched_properties,
+        bool edit_allowed) {
+    return CaptureTargetNodeStateSnapshotImpl(
+            instance_root, target_node, target_path, touched_properties, edit_allowed);
+}
+
+} // namespace detail
+
 PackedSceneFingerprint CapturePackedSceneFingerprint(const Ref<PackedScene>& scene) {
     PackedSceneFingerprint fp;
-    std::unordered_set<const PackedScene*> visited;
-    CapturePackedSceneFingerprintRecursive(scene, &visited, &fp);
+    if (!scene.IsValid()) {
+        return fp;
+    }
+    ResourceGraphAccumulator acc;
+    VisitPackedScene(scene, &acc);
+    acc.FinalizeCanonical();
+    fp.entries = std::move(acc.packed_scenes);
+    fp.resource_entries = std::move(acc.resources);
     return fp;
+}
+
+std::optional<ResourceValueSnapshot> CaptureVariantResourceSnapshot(const Variant& value) {
+    if (!value.is_valid()) {
+        return std::nullopt;
+    }
+    ResourceGraphAccumulator acc;
+    VisitVariantForResources(value, &acc);
+    if (acc.packed_scenes.empty() && acc.resources.empty()) {
+        return std::nullopt;
+    }
+    acc.FinalizeCanonical();
+    ResourceValueSnapshot snapshot;
+    snapshot.packed_scenes = std::move(acc.packed_scenes);
+    snapshot.resources = std::move(acc.resources);
+    return snapshot;
 }
 
 std::vector<OverrideRebindCandidate> CollectOverrideRebindCandidates(
@@ -2302,8 +2810,8 @@ OverrideRepairPlan BuildOverrideRepairPlan(const Node* instance_root) {
     plan.safe_overrides.reserve(tentative_overrides.size());
     for (auto& item : tentative_overrides) {
         item.action.resource_value_snapshot =
-                CaptureResourceValueSnapshotIfResource(item.action.original_value);
-        item.action.target_state_snapshot = CaptureTargetNodeStateSnapshot(
+                CaptureVariantResourceSnapshot(item.action.original_value);
+        item.action.target_state_snapshot = CaptureTargetNodeStateSnapshotImpl(
                 instance_root,
                 item.target_node,
                 item.action.new_target_path,
@@ -2333,7 +2841,7 @@ OverrideRepairPlan BuildOverrideRepairPlan(const Node* instance_root) {
 
     plan.safe_attachments.reserve(tentative_attachments.size());
     for (auto& item : tentative_attachments) {
-        item.action.parent_state_snapshot = CaptureTargetNodeStateSnapshot(
+        item.action.parent_state_snapshot = CaptureTargetNodeStateSnapshotImpl(
                 instance_root,
                 item.parent_node,
                 item.action.new_parent_subpath,

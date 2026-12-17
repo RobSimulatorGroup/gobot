@@ -14,20 +14,25 @@
 #include <vector>
 
 #include "gobot/core/config/project_setting.hpp"
+#include "gobot/core/io/image.hpp"
 #include "gobot/core/io/resource_format_scene.hpp"
 #include "gobot/core/io/resource_loader.hpp"
 #include "gobot/core/io/resource_saver.hpp"
 #include "gobot/core/object.hpp"
 #include "gobot/core/registration.hpp"
 #include "gobot/scene/camera_3d.hpp"
+#include "gobot/scene/collision_shape_3d.hpp"
 #include "gobot/scene/joint_3d.hpp"
 #include "gobot/scene/light_3d.hpp"
 #include "gobot/scene/link_3d.hpp"
 #include "gobot/scene/mesh_instance_3d.hpp"
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/resources/array_mesh.hpp"
+#include "gobot/scene/resources/box_shape_3d.hpp"
 #include "gobot/scene/resources/material.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
+#include "gobot/scene/resources/texture.hpp"
 #include "gobot/scene/robot_3d.hpp"
 #include "gobot/scene/scene_command.hpp"
 #include "gobot/scene/scene_override_repair.hpp"
@@ -2039,6 +2044,501 @@ TEST(SceneOverrideRepairTest, p23_2_motion_mode_three_phase_mount_under_unlocked
     EXPECT_EQ(live_wrist->GetNodeOrNull(NodePath("WristProbe"))->GetInstanceId(), probe_id);
 }
 
+class CyclicFingerprintTestResource : public Resource {
+    GOBCLASS(CyclicFingerprintTestResource, Resource)
+public:
+    CyclicFingerprintTestResource() = default;
+
+    void SetPeer(const Ref<CyclicFingerprintTestResource>& peer) { peer_ = peer; }
+    [[nodiscard]] const Ref<CyclicFingerprintTestResource>& GetPeer() const { return peer_; }
+
+    void SetTag(int tag) { tag_ = tag; } // Deliberately omits MarkChanged() to verify property-level capture.
+    [[nodiscard]] int GetTag() const { return tag_; }
+
+private:
+    Ref<CyclicFingerprintTestResource> peer_;
+    int tag_{0};
+};
+
+class CyclicFingerprintHolderNode3D : public Node3D {
+    GOBCLASS(CyclicFingerprintHolderNode3D, Node3D)
+public:
+    CyclicFingerprintHolderNode3D() = default;
+
+    void SetPayload(const Ref<CyclicFingerprintTestResource>& payload) { payload_ = payload; }
+    [[nodiscard]] const Ref<CyclicFingerprintTestResource>& GetPayload() const { return payload_; }
+
+private:
+    Ref<CyclicFingerprintTestResource> payload_;
+};
+
+TEST(SceneOverrideRepairTest, p23_2b_redo_rejects_in_place_attachment_pack_and_cache_replace_and_preserves_cursor) {
+    auto build_robot_scene = []() -> Ref<PackedScene> {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("Robot");
+        auto* arm = Object::New<Link3D>();
+        arm->SetName("Arm");
+        auto* mid = Object::New<Link3D>();
+        mid->SetName("Mid");
+        auto* wrist = Object::New<Joint3D>();
+        wrist->SetName("Wrist");
+        wrist->SetDriveStiffness(10.0);
+        mid->AddChild(wrist);
+        arm->AddChild(mid);
+        robot->AddChild(arm);
+        return PackAndDelete(robot);
+    };
+
+    // 1. After Undo: in-place Pack() on attachment subtree (75 deg -> 90 deg) must reject Redo cleanly.
+    {
+        Ref<PackedScene> scene = build_robot_scene();
+        PropertyOverride ov;
+        ov.target = NodePath("Arm/Wrist");
+        ov.property = "drive_stiffness";
+        ov.value = Variant(static_cast<RealType>(80.0));
+
+        auto* cam75 = Object::New<Camera3D>();
+        cam75->SetName("WristCam");
+        cam75->SetFovy(75.0);
+        Ref<PackedScene> sub_ref = PackAndDelete(cam75);
+
+        auto [world, inst] = InstantiateHostWithUnresolved(
+                scene, "Robot", {ov}, {{"Arm/Wrist", "WristCam", sub_ref}});
+
+        SceneCommandStack stack;
+        const OverrideRepairPlan plan = BuildOverrideRepairPlan(inst);
+        ASSERT_EQ(plan.safe_overrides.size(), 1u);
+        ASSERT_EQ(plan.safe_attachments.size(), 1u);
+        Ref<PackedScene> live_sub_ref = plan.safe_attachments[0].subtree;
+        ASSERT_TRUE(live_sub_ref.IsValid());
+        ASSERT_EQ(ApplyOverrideRepairPlan(inst, plan, &stack).status, OverrideRepairApplyStatus::Applied);
+        ASSERT_TRUE(stack.Undo());
+        ASSERT_TRUE(stack.CanRedo());
+        ASSERT_FALSE(stack.IsDirty());
+
+        auto* cam90 = Object::New<Camera3D>();
+        cam90->SetName("WristCam");
+        cam90->SetFovy(90.0);
+        ASSERT_TRUE(live_sub_ref->Pack(cam90));
+        Object::Delete(cam90);
+
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_TRUE(stack.CanRedo());
+        EXPECT_FALSE(stack.CanUndo());
+        EXPECT_FALSE(stack.IsDirty());
+        EXPECT_FALSE(stack.DidLastOperationMutateScene());
+        auto* live_wrist = Object::PointerCastTo<Joint3D>(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist")));
+        ASSERT_NE(live_wrist, nullptr);
+        EXPECT_EQ(live_wrist->GetChildCount(), 0u);
+        EXPECT_NEAR(live_wrist->GetDriveStiffness(), 10.0, 1e-6);
+        EXPECT_EQ(inst->GetUnresolvedInstanceAttachments().size(), 1u);
+    }
+
+    // 2. Before Undo: in-place Pack() on attachment subtree BEFORE Undo must ALSO reject Redo
+    //    so a stale 75 deg tombstoned node is never resurrected when the live source record is 90 deg.
+    {
+        Ref<PackedScene> scene = build_robot_scene();
+        auto* cam75 = Object::New<Camera3D>();
+        cam75->SetName("WristCam");
+        cam75->SetFovy(75.0);
+        Ref<PackedScene> sub_ref = PackAndDelete(cam75);
+
+        auto [world, inst] = InstantiateHostWithUnresolved(
+                scene, "Robot", {}, {{"Arm/Wrist", "WristCam", sub_ref}});
+
+        SceneCommandStack stack;
+        ASSERT_EQ(inst->GetUnresolvedInstanceAttachments().size(), 1u);
+        Ref<PackedScene> live_sub_ref = inst->GetUnresolvedInstanceAttachments()[0].subtree;
+        ASSERT_TRUE(live_sub_ref.IsValid());
+        ASSERT_EQ(ApplySafeOverrideRepairs(inst, &stack).status, OverrideRepairApplyStatus::Applied);
+
+        auto* cam90 = Object::New<Camera3D>();
+        cam90->SetName("WristCam");
+        cam90->SetFovy(90.0);
+        ASSERT_TRUE(live_sub_ref->Pack(cam90));
+        Object::Delete(cam90);
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_TRUE(stack.CanRedo());
+        EXPECT_FALSE(stack.CanUndo());
+        EXPECT_FALSE(stack.IsDirty());
+        auto* live_wrist = Object::PointerCastTo<Joint3D>(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist")));
+        ASSERT_NE(live_wrist, nullptr);
+        EXPECT_EQ(live_wrist->GetChildCount(), 0u);
+        EXPECT_EQ(inst->GetUnresolvedInstanceAttachments().size(), 1u);
+    }
+
+    // 3. After Undo: CacheMode::Replace updating instance PackedScene in place must reject Redo.
+    {
+        ScopedTempSceneIoEnv temp_env("redo_cache_replace");
+        Ref<PackedScene> robot_v1 = build_robot_scene();
+        ASSERT_TRUE(ResourceSaver::Save(robot_v1, "res://Robot.jscn"));
+
+        Ref<PackedScene> cached_robot = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load("res://Robot.jscn", "", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(cached_robot.IsValid());
+
+        PropertyOverride ov;
+        ov.target = NodePath("Arm/Wrist");
+        ov.property = "drive_stiffness";
+        ov.value = Variant(static_cast<RealType>(80.0));
+
+        auto [world, inst] = InstantiateHostWithUnresolved(
+                cached_robot, "Robot", {ov}, {{"Arm/Wrist", "WristCam", MakeSimpleSubtree("WristCam")}});
+
+        SceneCommandStack stack;
+        ASSERT_EQ(ApplySafeOverrideRepairs(inst, &stack).status, OverrideRepairApplyStatus::Applied);
+        ASSERT_TRUE(stack.Undo());
+
+        auto* robot2 = Object::New<Robot3D>();
+        robot2->SetName("Robot");
+        auto* arm2 = Object::New<Link3D>();
+        arm2->SetName("Arm");
+        auto* mid2 = Object::New<Link3D>();
+        mid2->SetName("Mid");
+        auto* wrist2 = Object::New<Joint3D>();
+        wrist2->SetName("Wrist");
+        wrist2->SetDriveStiffness(25.0);
+        mid2->AddChild(wrist2);
+        arm2->AddChild(mid2);
+        robot2->AddChild(arm2);
+        Ref<PackedScene> robot_v2 = PackAndDelete(robot2);
+        ASSERT_TRUE(ResourceSaver::Save(robot_v2, "res://Robot.jscn"));
+
+        Ref<PackedScene> replaced = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load("res://Robot.jscn", "", ResourceFormatLoader::CacheMode::Replace));
+        ASSERT_EQ(replaced.Get(), cached_robot.Get());
+
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_TRUE(stack.CanRedo());
+        EXPECT_FALSE(stack.CanUndo());
+        EXPECT_FALSE(stack.IsDirty());
+        EXPECT_FALSE(stack.DidLastOperationMutateScene());
+        EXPECT_EQ(inst->GetUnresolvedInstanceAttachments().size(), 1u);
+    }
+}
+
+TEST(SceneOverrideRepairTest, p23_2b_redo_rejects_same_key_override_value_status_resource_and_target_state_drift) {
+    auto build_scene = []() -> Ref<PackedScene> {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("Robot");
+        auto* arm = Object::New<Link3D>();
+        arm->SetName("Arm");
+        auto* mid = Object::New<Link3D>();
+        mid->SetName("Mid");
+        auto* wrist = Object::New<Joint3D>();
+        wrist->SetName("Wrist");
+        wrist->SetJointType(JointType::Revolute);
+        wrist->SetLowerLimit(-2.0);
+        wrist->SetUpperLimit(2.0);
+        wrist->SetDriveStiffness(10.0);
+        auto* mesh = Object::New<MeshInstance3D>();
+        mesh->SetName("Mesh");
+        wrist->AddChild(mesh);
+        auto* helper = Object::New<Joint3D>();
+        helper->SetName("Helper");
+        helper->SetDriveStiffness(10.0);
+        mid->AddChild(wrist);
+        arm->AddChild(mid);
+        arm->AddChild(helper);
+        robot->AddChild(arm);
+        return PackAndDelete(robot);
+    };
+
+    // 1. Same-key Override record replaced with a different value/status (80.0 -> 95.0) after Undo
+    //    via public API -> Redo rejected cleanly without overwriting 95.0!
+    {
+        Ref<PackedScene> scene = build_scene();
+        PropertyOverride ov;
+        ov.target = NodePath("Arm/Wrist");
+        ov.property = "drive_stiffness";
+        ov.value = Variant(static_cast<RealType>(80.0));
+
+        auto [world, inst] = InstantiateHostWithUnresolved(scene, "Robot", {ov});
+        SceneCommandStack stack;
+        ASSERT_EQ(ApplySafeOverrideRepairs(inst, &stack).status, OverrideRepairApplyStatus::Applied);
+        ASSERT_TRUE(stack.Undo());
+
+        // Replace override at identical (Arm/Wrist, drive_stiffness) key with value 95.0.
+        auto* helper = Object::PointerCastTo<Joint3D>(inst->GetNodeOrNull(NodePath("Arm/Helper")));
+        ASSERT_NE(helper, nullptr);
+        ASSERT_TRUE(inst->ClearPropertyOverride(NodePath("Arm/Wrist"), "drive_stiffness"));
+        helper->SetName("Wrist");
+        ASSERT_TRUE(inst->SetPropertyOverride(
+                NodePath("Arm/Wrist"), "drive_stiffness", Variant(static_cast<RealType>(95.0))));
+        helper->SetName("Helper");
+
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_TRUE(stack.CanRedo());
+        EXPECT_FALSE(stack.CanUndo());
+        EXPECT_FALSE(stack.IsDirty());
+        auto* live_wrist = Object::PointerCastTo<Joint3D>(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist")));
+        ASSERT_NE(live_wrist, nullptr);
+        EXPECT_NEAR(live_wrist->GetDriveStiffness(), 10.0, 1e-6);
+        PropertyOverride live_rec;
+        ASSERT_TRUE(inst->TryGetPropertyOverrideRecord(NodePath("Arm/Wrist"), "drive_stiffness", &live_rec));
+        EXPECT_NEAR(live_rec.value.to_double(), 95.0, 1e-6);
+    }
+
+    // 2. Same-id UnresolvedInstanceAttachment record mutated (different subtree / node_name) after Undo
+    //    via public API -> Redo rejected cleanly!
+    {
+        Ref<PackedScene> scene = build_scene();
+        Ref<PackedScene> sub_a = MakeSimpleSubtree("WristCam");
+        Ref<PackedScene> sub_b = MakeSimpleSubtree("WristCam");
+
+        auto [world, inst] = InstantiateHostWithUnresolved(
+                scene, "Robot", {}, {{"Arm/Wrist", "WristCam", sub_a}});
+        ASSERT_EQ(inst->GetUnresolvedInstanceAttachments().size(), 1u);
+        const std::uint64_t att_id = inst->GetUnresolvedInstanceAttachments()[0].id;
+
+        SceneCommandStack stack;
+        ASSERT_EQ(ApplySafeOverrideRepairs(inst, &stack).status, OverrideRepairApplyStatus::Applied);
+        ASSERT_TRUE(stack.Undo());
+
+        UnresolvedInstanceAttachment removed;
+        std::size_t removed_idx = 0;
+        ASSERT_TRUE(inst->RemoveUnresolvedInstanceAttachment(att_id, &removed, &removed_idx));
+        removed.subtree = sub_b; // Different PackedScene under identical attachment id!
+        ASSERT_TRUE(inst->InsertUnresolvedInstanceAttachment(removed_idx, std::move(removed)));
+
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_TRUE(stack.CanRedo());
+        EXPECT_FALSE(stack.IsDirty());
+        EXPECT_EQ(inst->GetUnresolvedInstanceAttachments().size(), 1u);
+    }
+
+    // 3. Same-key Override holding Ref<PBRMaterial3D> mutated in place after Undo -> Redo rejected cleanly.
+    {
+        Ref<PackedScene> scene = build_scene();
+        Ref<PBRMaterial3D> mat = MakeRef<PBRMaterial3D>();
+        mat->SetAlbedo(Color(1.0f, 0.0f, 0.0f, 1.0f));
+
+        PropertyOverride mat_ov;
+        mat_ov.target = NodePath("Arm/Wrist/Mesh");
+        mat_ov.property = "material";
+        mat_ov.value = Variant(Ref<Material>(mat));
+
+        auto [world, inst] = InstantiateHostWithUnresolved(scene, "Robot", {mat_ov});
+        SceneCommandStack stack;
+        ASSERT_EQ(ApplySafeOverrideRepairs(inst, &stack).status, OverrideRepairApplyStatus::Applied);
+        ASSERT_TRUE(stack.Undo());
+
+        mat->SetAlbedo(Color(0.0f, 0.0f, 1.0f, 1.0f));
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_TRUE(stack.CanRedo());
+        EXPECT_FALSE(stack.IsDirty());
+        auto* live_mesh = Object::PointerCastTo<MeshInstance3D>(
+                inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/Mesh")));
+        ASSERT_NE(live_mesh, nullptr);
+        EXPECT_FALSE(live_mesh->GetMaterial().IsValid());
+    }
+
+    // 4. Target node property mutated directly via C++ after Undo -> Redo rejected before mutating scene.
+    {
+        Ref<PackedScene> scene = build_scene();
+        PropertyOverride pose_ov;
+        pose_ov.target = NodePath("Arm/Wrist");
+        pose_ov.property = "joint_position";
+        pose_ov.value = Variant(static_cast<RealType>(1.2));
+
+        auto [world, inst] = InstantiateHostWithUnresolved(scene, "Robot", {pose_ov});
+        auto* live_wrist = Object::PointerCastTo<Joint3D>(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist")));
+        ASSERT_NE(live_wrist, nullptr);
+
+        SceneCommandStack stack;
+        ASSERT_EQ(ApplySafeOverrideRepairs(inst, &stack).status, OverrideRepairApplyStatus::Applied);
+        EXPECT_NEAR(live_wrist->GetJointPosition(), 1.2, 1e-6);
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_NEAR(live_wrist->GetJointPosition(), 0.0, 1e-6);
+
+        // Shrink upper_limit directly after Undo so 1.2 would silently clamp if Redo ran!
+        live_wrist->SetUpperLimit(0.5);
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_TRUE(stack.CanRedo());
+        EXPECT_FALSE(stack.IsDirty());
+        EXPECT_NEAR(live_wrist->GetJointPosition(), 0.0, 1e-6);
+    }
+}
+
+TEST(SceneOverrideRepairTest, p23_2b_packed_scene_fingerprint_tracks_internal_resources_nested_textures_array_mesh_and_cycles) {
+    auto build_robot_scene = []() -> Ref<PackedScene> {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("Robot");
+        auto* arm = Object::New<Link3D>();
+        arm->SetName("Arm");
+        auto* mid = Object::New<Link3D>();
+        mid->SetName("Mid");
+        auto* wrist = Object::New<Joint3D>();
+        wrist->SetName("Wrist");
+        mid->AddChild(wrist);
+        arm->AddChild(mid);
+        robot->AddChild(arm);
+        return PackAndDelete(robot);
+    };
+
+    // 1. Attachment subtree with MeshInstance3D -> PBRMaterial3D::SetAlbedo() caught on DoInitial AND Redo!
+    {
+        Ref<PackedScene> robot_scene = build_robot_scene();
+        Ref<PBRMaterial3D> mat = MakeRef<PBRMaterial3D>();
+        mat->SetAlbedo(Color(1.0f, 0.0f, 0.0f, 1.0f));
+        auto* mesh_node = Object::New<MeshInstance3D>();
+        mesh_node->SetName("WristMesh");
+        mesh_node->SetMaterial(mat);
+        Ref<PackedScene> att_scene = PackAndDelete(mesh_node);
+
+        auto [world, inst] = InstantiateHostWithUnresolved(
+                robot_scene, "Robot", {}, {{"Arm/Wrist", "WristMesh", att_scene}});
+
+        const PackedSceneFingerprint fp_before = CapturePackedSceneFingerprint(att_scene);
+        const OverrideRepairPlan stale_plan = BuildOverrideRepairPlan(inst);
+        ASSERT_EQ(stale_plan.safe_attachments.size(), 1u);
+
+        mat->SetAlbedo(Color(0.0f, 1.0f, 0.0f, 1.0f));
+        EXPECT_NE(CapturePackedSceneFingerprint(att_scene), fp_before);
+
+        SceneCommandStack stack;
+        const OverrideRepairApplyResult stale_res = ApplyOverrideRepairPlan(inst, stale_plan, &stack);
+        EXPECT_EQ(stale_res.status, OverrideRepairApplyStatus::StalePlan);
+        EXPECT_FALSE(stale_res.changed);
+        EXPECT_FALSE(stack.IsDirty());
+
+        // Fresh apply + Undo, then mutate material again -> Redo must be rejected!
+        ASSERT_EQ(ApplySafeOverrideRepairs(inst, &stack).status, OverrideRepairApplyStatus::Applied);
+        ASSERT_TRUE(stack.Undo());
+        mat->SetAlbedo(Color(0.0f, 0.0f, 1.0f, 1.0f));
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_TRUE(stack.CanRedo());
+        EXPECT_FALSE(stack.IsDirty());
+    }
+
+    // 2. Attachment subtree with CollisionShape3D -> BoxShape3D::SetSize() (no MarkChanged()!) caught!
+    {
+        Ref<PackedScene> robot_scene = build_robot_scene();
+        Ref<BoxShape3D> box = MakeRef<BoxShape3D>();
+        box->SetSize(Vector3(1.0, 1.0, 1.0));
+        auto* col = Object::New<CollisionShape3D>();
+        col->SetName("WristCol");
+        col->SetShape(box);
+        Ref<PackedScene> att_scene = PackAndDelete(col);
+
+        auto [world, inst] = InstantiateHostWithUnresolved(
+                robot_scene, "Robot", {}, {{"Arm/Wrist", "WristCol", att_scene}});
+
+        const std::uint64_t rev_before = box->GetRevision();
+        const OverrideRepairPlan stale_plan = BuildOverrideRepairPlan(inst);
+        ASSERT_EQ(stale_plan.safe_attachments.size(), 1u);
+
+        box->SetSize(Vector3(3.0, 3.0, 3.0));
+        EXPECT_EQ(box->GetRevision(), rev_before); // Confirm revision did NOT bump, yet fingerprint catches it!
+
+        SceneCommandStack stack;
+        EXPECT_EQ(ApplyOverrideRepairPlan(inst, stale_plan, &stack).status, OverrideRepairApplyStatus::StalePlan);
+        ASSERT_EQ(ApplySafeOverrideRepairs(inst, &stack).status, OverrideRepairApplyStatus::Applied);
+        ASSERT_TRUE(stack.Undo());
+
+        box->SetSize(Vector3(4.0, 4.0, 4.0));
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_TRUE(stack.CanRedo());
+    }
+
+    // 3. Nested resource chain (PBRMaterial3D -> Texture2D -> Image::SetPixel), ArrayMesh surface material,
+    //    and NodeData::overrides resource mutations are all captured in PackedSceneFingerprint.
+    {
+        Ref<Image> img = MakeRef<Image>(2, 2, false, ImageFormat::RGBA8);
+        img->Fill(Color(1.0f, 0.0f, 0.0f, 1.0f));
+        Ref<Texture2D> tex = MakeRef<Texture2D>();
+        tex->SetImage(img);
+        Ref<PBRMaterial3D> surface_mat = MakeRef<PBRMaterial3D>();
+        surface_mat->SetAlbedo(Color(0.8f, 0.2f, 0.2f, 1.0f));
+        surface_mat->SetAlbedoTexture(tex);
+
+        Ref<ArrayMesh> arr_mesh = MakeRef<ArrayMesh>();
+        arr_mesh->SetMaterial(surface_mat);
+        arr_mesh->SetSurface(
+                {Vector3(0.0, 0.0, 0.0), Vector3(1.0, 0.0, 0.0), Vector3(0.0, 1.0, 0.0)},
+                {0u, 1u, 2u},
+                {Vector3(0.0, 0.0, 1.0), Vector3(0.0, 0.0, 1.0), Vector3(0.0, 0.0, 1.0)},
+                {},
+                {},
+                {});
+
+        auto* mesh_node = Object::New<MeshInstance3D>();
+        mesh_node->SetName("TriMesh");
+        mesh_node->SetMesh(arr_mesh);
+        Ref<PackedScene> mesh_scene = PackAndDelete(mesh_node);
+
+        const PackedSceneFingerprint fp0 = CapturePackedSceneFingerprint(mesh_scene);
+        // Mutating pixel deep inside Image (ArrayMesh -> surface_mat -> tex -> img) changes fingerprint!
+        img->SetPixel(0, 0, Color(0.0f, 1.0f, 0.0f, 1.0f));
+        const PackedSceneFingerprint fp1 = CapturePackedSceneFingerprint(mesh_scene);
+        EXPECT_NE(fp0, fp1);
+
+        // Mutating ArrayMesh's surface material albedo changes fingerprint!
+        surface_mat->SetAlbedo(Color(0.2f, 0.8f, 0.2f, 1.0f));
+        const PackedSceneFingerprint fp2 = CapturePackedSceneFingerprint(mesh_scene);
+        EXPECT_NE(fp1, fp2);
+
+        // NodeData::overrides holding a Ref<PBRMaterial3D> is also tracked!
+        auto* inner_mesh = Object::New<MeshInstance3D>();
+        inner_mesh->SetName("InnerMesh");
+        Ref<PackedScene> inner_scene = PackAndDelete(inner_mesh);
+
+        Ref<PBRMaterial3D> ov_mat = MakeRef<PBRMaterial3D>();
+        ov_mat->SetAlbedo(Color(0.5f, 0.5f, 0.5f, 1.0f));
+        auto* outer_root = Object::New<Node3D>();
+        outer_root->SetName("Outer");
+        Node* inst_child = inner_scene->Instantiate();
+        ASSERT_NE(inst_child, nullptr);
+        inst_child->SetName("InnerInst");
+        inst_child->SetSceneInstance(inner_scene);
+        ASSERT_TRUE(inst_child->SetPropertyOverride(NodePath("."), "material", Variant(Ref<Material>(ov_mat))));
+        outer_root->AddChild(inst_child);
+        Ref<PackedScene> outer_scene = PackAndDelete(outer_root);
+
+        const PackedSceneFingerprint outer_fp0 = CapturePackedSceneFingerprint(outer_scene);
+        ov_mat->SetAlbedo(Color(0.1f, 0.9f, 0.4f, 1.0f));
+        const PackedSceneFingerprint outer_fp1 = CapturePackedSceneFingerprint(outer_scene);
+        EXPECT_NE(outer_fp0, outer_fp1);
+    }
+
+    // 4. Shared references & cyclic Resource graphs terminate cleanly and detect deep scalar mutations.
+    {
+        Ref<CyclicFingerprintTestResource> res_a = MakeRef<CyclicFingerprintTestResource>();
+        Ref<CyclicFingerprintTestResource> res_b = MakeRef<CyclicFingerprintTestResource>();
+        res_a->SetTag(1);
+        res_b->SetTag(2);
+        res_a->SetPeer(res_b);
+        res_b->SetPeer(res_a); // Cycle A <-> B!
+
+        auto* root = Object::New<Node3D>();
+        root->SetName("CycleRoot");
+        auto* holder1 = Object::New<CyclicFingerprintHolderNode3D>();
+        holder1->SetName("Holder1");
+        holder1->SetPayload(res_a);
+        auto* holder2 = Object::New<CyclicFingerprintHolderNode3D>();
+        holder2->SetName("Holder2");
+        holder2->SetPayload(res_b); // Shared cyclic graph entered from two nodes!
+        root->AddChild(holder1);
+        root->AddChild(holder2);
+        Ref<PackedScene> cycle_scene = PackAndDelete(root);
+
+        const PackedSceneFingerprint fp0 = CapturePackedSceneFingerprint(cycle_scene);
+        const PackedSceneFingerprint fp0_repeat = CapturePackedSceneFingerprint(cycle_scene);
+        EXPECT_EQ(fp0, fp0_repeat);
+        EXPECT_EQ(fp0.resource_entries.size(), 2u);
+
+        res_b->SetTag(42);
+        const PackedSceneFingerprint fp1 = CapturePackedSceneFingerprint(cycle_scene);
+        EXPECT_NE(fp0, fp1);
+
+        // Break RefCounted cycle cleanly before exiting scope.
+        res_a->SetPeer({});
+        res_b->SetPeer({});
+    }
+}
+
 } // namespace gobot
 
 GOBOT_REGISTRATION {
@@ -2062,4 +2562,21 @@ GOBOT_REGISTRATION {
 
     Class_<RepairCallbackProbeNode3D>("RepairCallbackProbeNode3D")
             .constructor()(CtorAsRawPtr);
+
+    Class_<CyclicFingerprintTestResource>("CyclicFingerprintTestResource")
+            .constructor()(CtorAsRawPtr)
+            .property("peer",
+                      &CyclicFingerprintTestResource::GetPeer,
+                      &CyclicFingerprintTestResource::SetPeer)
+            .property("tag",
+                      &CyclicFingerprintTestResource::GetTag,
+                      &CyclicFingerprintTestResource::SetTag);
+
+    Class_<CyclicFingerprintHolderNode3D>("CyclicFingerprintHolderNode3D")
+            .constructor()(CtorAsRawPtr)
+            .property("payload",
+                      &CyclicFingerprintHolderNode3D::GetPayload,
+                      &CyclicFingerprintHolderNode3D::SetPayload);
+
+    Type::register_wrapper_converter_for_base_classes<Ref<CyclicFingerprintTestResource>, Ref<Resource>>();
 }

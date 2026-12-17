@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -82,80 +83,9 @@ Variant ReadEffectiveAuthoringPropertyValue(const Node* node, const std::string&
     return node->Get(property_name);
 }
 
-bool PropertyOverrideRecordsEqual(const PropertyOverride& a, const PropertyOverride& b) {
-    return a.target == b.target &&
-           a.property == b.property &&
-           a.status == b.status &&
-           a.raw_json == b.raw_json &&
-           Node::ArePropertyValuesEquivalent(a.value, b.value);
-}
-
-bool ResourceValueSnapshotsEqual(
-        const std::optional<ResourceValueSnapshot>& a,
-        const std::optional<ResourceValueSnapshot>& b) {
-    if (a.has_value() != b.has_value()) {
-        return false;
-    }
-    if (!a.has_value()) {
-        return true;
-    }
-    if (a->resource_ptr != b->resource_ptr ||
-        a->resource_revision != b->resource_revision ||
-        a->packed_scene_fingerprint != b->packed_scene_fingerprint ||
-        a->nested_resource_revisions != b->nested_resource_revisions ||
-        a->storage_properties.size() != b->storage_properties.size()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < a->storage_properties.size(); ++i) {
-        if (a->storage_properties[i].first != b->storage_properties[i].first ||
-            !Node::ArePropertyValuesEquivalent(
-                    a->storage_properties[i].second, b->storage_properties[i].second)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool TargetNodeStateSnapshotsEqual(
-        const TargetNodeStateSnapshot& a,
-        const TargetNodeStateSnapshot& b) {
-    if (a.target_node_id != b.target_node_id ||
-        a.target_path != b.target_path ||
-        a.class_name != b.class_name ||
-        a.edit_allowed != b.edit_allowed ||
-        a.joint_has_authored_motion_reference != b.joint_has_authored_motion_reference ||
-        a.joint_motion_mode_enabled != b.joint_motion_mode_enabled ||
-        a.owning_robot_mode != b.owning_robot_mode ||
-        a.dependency_properties.size() != b.dependency_properties.size() ||
-        a.existing_applied_overrides.size() != b.existing_applied_overrides.size()) {
-        return false;
-    }
-    if (a.joint_motion_reference_position.has_value() != b.joint_motion_reference_position.has_value()) {
-        return false;
-    }
-    if (a.joint_motion_reference_position.has_value() &&
-        std::abs(*a.joint_motion_reference_position - *b.joint_motion_reference_position) > 1e-6) {
-        return false;
-    }
-    for (std::size_t i = 0; i < a.dependency_properties.size(); ++i) {
-        if (a.dependency_properties[i].first != b.dependency_properties[i].first ||
-            !Node::ArePropertyValuesEquivalent(
-                    a.dependency_properties[i].second, b.dependency_properties[i].second)) {
-            return false;
-        }
-    }
-    for (std::size_t i = 0; i < a.existing_applied_overrides.size(); ++i) {
-        if (!PropertyOverrideRecordsEqual(
-                    a.existing_applied_overrides[i], b.existing_applied_overrides[i])) {
-            return false;
-        }
-    }
-    return true;
-}
-
 bool OverrideRepairActionsEqual(const OverrideRepairAction& a, const OverrideRepairAction& b) {
     return a.source_override_index == b.source_override_index &&
-           PropertyOverrideRecordsEqual(a.source_record, b.source_record) &&
+           detail::PropertyOverrideRecordsEqual(a.source_record, b.source_record) &&
            a.target_node_id == b.target_node_id &&
            a.new_target_path == b.new_target_path &&
            a.new_property == b.new_property &&
@@ -166,8 +96,8 @@ bool OverrideRepairActionsEqual(const OverrideRepairAction& a, const OverrideRep
            a.restore_priority == b.restore_priority &&
            Node::ArePropertyValuesEquivalent(a.original_value, b.original_value) &&
            Node::ArePropertyValuesEquivalent(a.expected_effective_value, b.expected_effective_value) &&
-           ResourceValueSnapshotsEqual(a.resource_value_snapshot, b.resource_value_snapshot) &&
-           TargetNodeStateSnapshotsEqual(a.target_state_snapshot, b.target_state_snapshot);
+           a.resource_value_snapshot == b.resource_value_snapshot &&
+           a.target_state_snapshot == b.target_state_snapshot;
 }
 
 bool AttachmentRepairActionsEqual(const AttachmentRepairAction& a, const AttachmentRepairAction& b) {
@@ -184,7 +114,7 @@ bool AttachmentRepairActionsEqual(const AttachmentRepairAction& a, const Attachm
            a.effective_node_name == b.effective_node_name &&
            a.confidence == b.confidence &&
            a.match_reason == b.match_reason &&
-           TargetNodeStateSnapshotsEqual(a.parent_state_snapshot, b.parent_state_snapshot);
+           a.parent_state_snapshot == b.parent_state_snapshot;
 }
 
 std::size_t CountNonAppliedOverrides(const Node* instance_root) {
@@ -633,12 +563,21 @@ bool ApplyOverrideRepairPlanCommand::DoInitial(Node* instance_root) {
     }
 
     // Stage B: Capture pre-batch exact override & unresolved attachment snapshots.
+    initial_scene_instance_id_ = instance_root->GetSceneInstance()->GetInstanceId();
+    has_undo_baseline_ = false;
+    undo_scene_instance_id_.reset();
+    undo_scene_instance_fingerprint_.reset();
     pre_batch_overrides_ = instance_root->GetPropertyOverrides();
     pre_batch_attachments_ = instance_root->GetUnresolvedInstanceAttachments();
     executed_attachments_.clear();
     executed_overrides_.clear();
     executed_attachments_.reserve(staged_attachments.size());
     executed_overrides_.reserve(plan_.safe_overrides.size());
+
+    std::map<ObjectID, std::vector<std::string>> touched_props_by_node;
+    for (const auto& ov_action : plan_.safe_overrides) {
+        touched_props_by_node[ov_action.target_node_id].push_back(ov_action.new_property);
+    }
 
     auto rollback_initial = [&](std::size_t mounted_count,
                                 std::size_t applied_override_count,
@@ -727,6 +666,12 @@ bool ApplyOverrideRepairPlanCommand::DoInitial(Node* instance_root) {
         ExecutedAttachmentRecord rec;
         rec.attachment_id = staged.action.attachment_id;
         rec.source_attachment_index = staged.action.source_attachment_index;
+        rec.initial_attachment = removed_record;
+        rec.initial_subtree_id = staged.action.subtree.IsValid()
+                ? staged.action.subtree->GetInstanceId()
+                : ObjectID{};
+        rec.initial_subtree_fingerprint = staged.action.subtree_fingerprint;
+        rec.initial_parent_state_snapshot = staged.action.parent_state_snapshot;
         rec.removed_attachment = std::move(removed_record);
         rec.removed_index = removed_idx;
         rec.reattached_node_id = staged.root_node->GetInstanceId();
@@ -774,6 +719,10 @@ bool ApplyOverrideRepairPlanCommand::DoInitial(Node* instance_root) {
         rec.new_target_path = ov_action.new_target_path;
         rec.new_property = ov_action.new_property;
         rec.original_value = ov_action.original_value;
+        rec.initial_source_resource_snapshot = CaptureVariantResourceSnapshot(live_source.value);
+        rec.initial_original_resource_snapshot = ov_action.resource_value_snapshot;
+        rec.snapshot_seed_properties = touched_props_by_node[ov_action.target_node_id];
+        rec.initial_target_state_snapshot = ov_action.target_state_snapshot;
         rec.pre_undo_state = target_node->CapturePropertyUndoState(ov_action.new_property);
         if (const auto* joint = Object::PointerCastTo<Joint3D>(target_node)) {
             rec.pre_joint_motion_reference = joint->GetMotionReferencePosition();
@@ -827,22 +776,58 @@ bool ApplyOverrideRepairPlanCommand::DoInitial(Node* instance_root) {
 }
 
 bool ApplyOverrideRepairPlanCommand::DoRedo(Node* instance_root) {
+    auto reject_stale_redo = [&](std::string reason) -> bool {
+        UpdateResultCounts(instance_root, OverrideRepairApplyStatus::StalePlan, std::move(reason));
+        return false;
+    };
+
     if (applied_) {
         return false;
     }
     if (!instance_root->GetSceneInstance().IsValid() ||
         Node::IsInheritedSceneInstanceNode(instance_root)) {
-        return false;
+        return reject_stale_redo("Node is no longer an owning scene instance root.");
+    }
+    if (instance_root->GetSceneInstance().Get() != plan_.scene_instance.Get() ||
+        instance_root->GetSceneInstance()->GetInstanceId() != initial_scene_instance_id_ ||
+        (undo_scene_instance_id_.has_value() &&
+         instance_root->GetSceneInstance()->GetInstanceId() != *undo_scene_instance_id_)) {
+        return reject_stale_redo("Scene instance asset reference changed since undo.");
+    }
+    const PackedSceneFingerprint live_scene_fp =
+            CapturePackedSceneFingerprint(instance_root->GetSceneInstance());
+    if (live_scene_fp != plan_.scene_instance_fingerprint ||
+        (undo_scene_instance_fingerprint_.has_value() &&
+         live_scene_fp != *undo_scene_instance_fingerprint_)) {
+        return reject_stale_redo(
+                "Scene instance PackedScene or an internal resource changed in place since undo.");
     }
 
-    // Pre-check all tombstoned attachments and override targets before mutating.
+    // Pre-check all tombstoned attachments, source records/fingerprints, and target states before mutating.
     for (const auto& att : executed_attachments_) {
         Node* attach_parent = instance_root->ResolveOwnedOverrideTarget(att.new_parent_subpath);
         if (attach_parent == nullptr || attach_parent->GetInstanceId() != att.attached_parent_id) {
-            return false;
+            return reject_stale_redo("Attachment mount parent is no longer available for redo.");
         }
-        if (!instance_root->TryGetUnresolvedInstanceAttachment(att.attachment_id, nullptr)) {
-            return false;
+        UnresolvedInstanceAttachment live_att;
+        if (!instance_root->TryGetUnresolvedInstanceAttachment(att.attachment_id, &live_att)) {
+            return reject_stale_redo("Unresolved attachment record is no longer present for redo.");
+        }
+        if (!detail::UnresolvedInstanceAttachmentsEqual(live_att, att.initial_attachment) ||
+            (att.undo_attachment.has_value() &&
+             !detail::UnresolvedInstanceAttachmentsEqual(live_att, *att.undo_attachment))) {
+            return reject_stale_redo("Unresolved attachment record changed since undo.");
+        }
+        if (!live_att.subtree.IsValid() ||
+            live_att.subtree->GetInstanceId() != att.initial_subtree_id) {
+            return reject_stale_redo("Unresolved attachment subtree reference changed since undo.");
+        }
+        const PackedSceneFingerprint live_subtree_fp = CapturePackedSceneFingerprint(live_att.subtree);
+        if (live_subtree_fp != att.initial_subtree_fingerprint ||
+            (att.undo_subtree_fingerprint.has_value() &&
+             live_subtree_fp != *att.undo_subtree_fingerprint)) {
+            return reject_stale_redo(
+                    "Unresolved attachment subtree or an internal resource changed in place since undo.");
         }
         Node* node = ResolveNodeForRepair(att.reattached_node_id, GetName().c_str(), "reattached child", true);
         if (node == nullptr ||
@@ -852,25 +837,57 @@ bool ApplyOverrideRepairPlanCommand::DoRedo(Node* instance_root) {
             node->IsInheritedFromSceneInstance() ||
             node == attach_parent ||
             node->IsAncestorOf(attach_parent)) {
-            return false;
+            return reject_stale_redo("Tombstoned attachment subtree is no longer valid for redo.");
         }
         if (!attach_parent->CanEditChildren(node) ||
             !attach_parent->IsChildNameAvailable(node, att.attached_name)) {
-            return false;
+            return reject_stale_redo("Attachment mount parent is locked or child name is occupied for redo.");
+        }
+        const TargetNodeStateSnapshot live_parent_snap = detail::CaptureTargetNodeStateSnapshot(
+                instance_root, attach_parent, att.new_parent_subpath, {}, true);
+        if (live_parent_snap != att.initial_parent_state_snapshot ||
+            (att.undo_parent_state_snapshot.has_value() &&
+             live_parent_snap != *att.undo_parent_state_snapshot)) {
+            return reject_stale_redo("Attachment mount parent state changed since undo.");
         }
     }
 
     for (const auto& ov : executed_overrides_) {
         Node* target_node = instance_root->ResolveOwnedOverrideTarget(ov.new_target_path);
         if (target_node == nullptr || target_node->GetInstanceId() != ov.target_node_id) {
-            return false;
+            return reject_stale_redo("Override target node is no longer available for redo.");
         }
+        PropertyOverride live_source;
         if (!instance_root->TryGetPropertyOverrideRecord(
-                    ov.previous_old_override.target, ov.previous_old_override.property, nullptr)) {
-            return false;
+                    ov.previous_old_override.target, ov.previous_old_override.property, &live_source)) {
+            return reject_stale_redo("Source override record is no longer present for redo.");
+        }
+        if (!detail::PropertyOverrideRecordsEqual(live_source, ov.previous_old_override) ||
+            (ov.undo_source_override.has_value() &&
+             !detail::PropertyOverrideRecordsEqual(live_source, *ov.undo_source_override))) {
+            return reject_stale_redo("Source override record value or status changed since undo.");
+        }
+        const auto live_source_res_snap = CaptureVariantResourceSnapshot(live_source.value);
+        if (live_source_res_snap != ov.initial_source_resource_snapshot ||
+            (has_undo_baseline_ && live_source_res_snap != ov.undo_source_resource_snapshot)) {
+            return reject_stale_redo("Source override resource mutated in place since undo.");
+        }
+        const auto live_orig_res_snap = CaptureVariantResourceSnapshot(ov.original_value);
+        if (live_orig_res_snap != ov.initial_original_resource_snapshot) {
+            return reject_stale_redo("Resolved override resource mutated in place since undo.");
         }
         if (instance_root->TryGetPropertyOverrideRecord(ov.new_target_path, ov.new_property, nullptr)) {
-            return false;
+            return reject_stale_redo("Destination override slot became occupied before redo.");
+        }
+        if (!target_node->CanEditProperty(ov.new_property)) {
+            return reject_stale_redo("Override target property is locked before redo.");
+        }
+        const TargetNodeStateSnapshot live_target_snap = detail::CaptureTargetNodeStateSnapshot(
+                instance_root, target_node, ov.new_target_path, ov.snapshot_seed_properties, true);
+        if (live_target_snap != ov.initial_target_state_snapshot ||
+            (ov.undo_target_state_snapshot.has_value() &&
+             live_target_snap != *ov.undo_target_state_snapshot)) {
+            return reject_stale_redo("Override target node state changed since undo.");
         }
     }
 
@@ -950,6 +967,12 @@ bool ApplyOverrideRepairPlanCommand::DoRedo(Node* instance_root) {
 
         applied_ = false;
         last_failure_mutated_scene_ = !rollback_ok;
+        UpdateResultCounts(
+                instance_root,
+                rollback_ok ? OverrideRepairApplyStatus::FailedRolledBack
+                            : OverrideRepairApplyStatus::FailedPartialChanges,
+                rollback_ok ? "Redo failed and rolled back cleanly."
+                            : "Redo failed and rollback left partial changes.");
         return false;
     };
 
@@ -1203,6 +1226,43 @@ bool ApplyOverrideRepairPlanCommand::Undo() {
             }
         }
     }
+
+    // 5. Capture post-Undo verification baseline so Redo detects any drift occurring after Undo.
+    undo_scene_instance_id_ = instance_root->GetSceneInstance()->GetInstanceId();
+    undo_scene_instance_fingerprint_ = CapturePackedSceneFingerprint(instance_root->GetSceneInstance());
+    for (auto& att : executed_attachments_) {
+        UnresolvedInstanceAttachment live_att;
+        if (instance_root->TryGetUnresolvedInstanceAttachment(att.attachment_id, &live_att)) {
+            att.undo_attachment = live_att;
+            att.undo_subtree_fingerprint = CapturePackedSceneFingerprint(live_att.subtree);
+        } else {
+            att.undo_attachment.reset();
+            att.undo_subtree_fingerprint.reset();
+        }
+        Node* attach_parent = instance_root->ResolveOwnedOverrideTarget(att.new_parent_subpath);
+        Node* node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(att.reattached_node_id));
+        const bool parent_edit_ok =
+                (attach_parent != nullptr && node != nullptr) ? attach_parent->CanEditChildren(node) : false;
+        att.undo_parent_state_snapshot = detail::CaptureTargetNodeStateSnapshot(
+                instance_root, attach_parent, att.new_parent_subpath, {}, parent_edit_ok);
+    }
+    for (auto& ov : executed_overrides_) {
+        PropertyOverride live_source;
+        if (instance_root->TryGetPropertyOverrideRecord(
+                    ov.previous_old_override.target, ov.previous_old_override.property, &live_source)) {
+            ov.undo_source_override = live_source;
+            ov.undo_source_resource_snapshot = CaptureVariantResourceSnapshot(live_source.value);
+        } else {
+            ov.undo_source_override.reset();
+            ov.undo_source_resource_snapshot.reset();
+        }
+        Node* target_node = instance_root->ResolveOwnedOverrideTarget(ov.new_target_path);
+        const bool prop_edit_ok =
+                (target_node != nullptr) ? target_node->CanEditProperty(ov.new_property) : false;
+        ov.undo_target_state_snapshot = detail::CaptureTargetNodeStateSnapshot(
+                instance_root, target_node, ov.new_target_path, ov.snapshot_seed_properties, prop_edit_ok);
+    }
+    has_undo_baseline_ = true;
 
     applied_ = false;
     last_failure_mutated_scene_ = false;
