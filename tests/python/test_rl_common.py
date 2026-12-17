@@ -836,7 +836,8 @@ def test_training_stdlib_modules_avoid_heavy_imports():
         "assert 'torch' not in sys.modules, 'torch leaked into stdlib training module'; "
         "assert 'rsl_rl' not in sys.modules, 'rsl_rl leaked into stdlib training module'"
     )
-    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    cmd = [sys.executable, *(["-S"] if sys.flags.no_site else []), "-c", code]
+    result = subprocess.run(cmd, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
 
 

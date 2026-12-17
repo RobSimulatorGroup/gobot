@@ -5,15 +5,15 @@
   "passed": true,
   "checkpoint_iteration": 17999,
   "source_checkpoint_sha256": "57da486886936432c6ec15560148ff06f4cef7ea5e2d464efed3100d136e9919",
-  "source_scene_digest": "sha256:8e07f956302140833854b5d4af782680fb1d405df8ccec9d7ea0c16c95ee60d7",
+  "source_scene_digest": "sha256:777e04d6171b7672b8070502520a4bf2196916315a84a88d9a68b4196410df41",
   "actor_weights_changed": false,
   "release_metadata": {
     "release_id": "g1_rough_simulation_v1_4C3_ctrl_fork_s42_18k",
     "release_weight": "4C3_ctrl_fork s42 18k",
     "recommended_training_recipe": "4C3_s3_yaw030",
     "recipe_weight_separation_note": "Default simulation release weight is frozen single-checkpoint 4C3_ctrl_fork s42 18k (chosen for superior complex-terrain, sensor-perturbation, push, and practical-turn robustness). Recommended training recipe for future runs remains 4C3_s3_yaw030 (dual-seed merged 16k-18k flat pass).",
-    "deployed_onnx_sha256": "91b868857f78ae3a332f9baf861cea36fd066a39133bc5d77fe07adcf56af2cb",
-    "deployed_manifest_sha256": "55563800bb8d5c36f29086d4ca1f23c1896ae06e830bf92b811373f432db6b76",
+    "deployed_onnx_sha256": "2493d55c88de050997c17caf7a948bb5ae46f9ef122d57114a7918c407443ddc",
+    "deployed_manifest_sha256": "ee42cab1d3fd018d0c50a36ba7c77693bfe3183311df1fd6b9c8204ee134476e",
     "contract": {
       "task_name": "g1_rough_velocity",
       "observation_schema": "gobot_velocity_v3",
@@ -418,21 +418,17 @@
   ],
   "rollback_targets": {
     "legacy_286_default_onnx": {
-      "sha256": "7ba38802e0acc1bb0ccf310ff2733908a647814b1321ecea9a432d93f00c8190",
-      "git_ref": "master (910f09b) / pre-step5 commit 9603368",
-      "backup_dir": "/home/wqq/.gemini/antigravity/brain/659b4ca6-e09a-4edb-889b-2e2f87056881/archive_g1_legacy_286_default"
+      "sha256": "37b5f2440b815e7edd95833b89b1a7d3e6467f3f9edeb7b482e5982328ae52dc",
+      "git_ref": "master (6d91126, Format v1) / pre-v1 master (910f09b)"
     },
     "rough_rollback_R1_s42_18k": {
-      "checkpoint_sha256": "12caa4864c837c15766d597d6fb390698cced53ce20d32e49b98ff29d41a1581",
-      "archive_dir": "/home/wqq/.gemini/antigravity/brain/659b4ca6-e09a-4edb-889b-2e2f87056881/archive_g1_rough_R1_s42_18k"
+      "checkpoint_sha256": "12caa4864c837c15766d597d6fb390698cced53ce20d32e49b98ff29d41a1581"
     },
     "flat_precision_alternate_4C3_yaw030_s42_18k": {
-      "checkpoint_sha256": "eff559ba2a122feb01458043b5e450451f98e63ebf63068df2564cb5bd4863bd",
-      "archive_dir": "/home/wqq/.gemini/antigravity/brain/659b4ca6-e09a-4edb-889b-2e2f87056881/archive_g1_rough_4C3_yaw030_s42_18k"
+      "checkpoint_sha256": "eff559ba2a122feb01458043b5e450451f98e63ebf63068df2564cb5bd4863bd"
     },
     "flat_baseline_A16_s43_18k": {
-      "checkpoint_sha256": "b40751981af3e8b82c1f324e8d56177687514675b462d014ba48a618058f09e7",
-      "archive_dir": "/home/wqq/.gemini/antigravity/brain/659b4ca6-e09a-4edb-889b-2e2f87056881/archive_g1_flat_A16_s43_18k"
+      "checkpoint_sha256": "b40751981af3e8b82c1f324e8d56177687514675b462d014ba48a618058f09e7"
     }
   }
 }

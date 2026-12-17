@@ -910,7 +910,7 @@ def test_run_launch_clock_manifest_fork_signature_and_onnx_input_parity(tmp_path
         assert all(w == 0.0 for w in launch_weights[20:])
         assert all(r == 0.0 for r in launch_gm_rewards[20:])
         assert any(r != 0.0 for r in launch_gm_rewards[:20])
-        summary = stats.summarize(DistributedTraining(0, 1, 0), env)["log"]
+        summary = stats.summarize(DistributedTraining("cpu"), env)["log"]
         assert summary["RunLaunchClock/active_frames"] == 40  # 20 frames * 2 envs
         assert summary["RunLaunchClock/active_of_run_fraction"] == pytest.approx(20.0 / 25.0, abs=1e-5)
     finally:

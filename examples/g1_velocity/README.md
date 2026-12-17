@@ -21,7 +21,7 @@ recorded in `policies/g1_velocity.verification.json`.
 | Default bundled simulation policy | `4C3_ctrl_fork s42 18k` | Selected for highest complex-terrain, perturbation, push, and practical-turn robustness (`14/15` unrelaxed hard gates; 1 explicit curve exception below). |
 | Recommended training recipe (future runs) | `4C3_s3_yaw030` | Dual-seed `16k–18k` merged window passed all flat gates; do not infer cross-seed recipe superiority from the single `4C3_ctrl_fork s42` weight. |
 | Flat-precision alternate archive | `4C3_s3_yaw030 s42 18k` | `12/12` curve (`max 0.0750 rad/s`), lower `15°` uphill speed (`0.612 m/s`) and `200 N` rear-diagonal push (`78–80%`). |
-| Historical rollback targets | `R1 s42 18k` / legacy `286`-dim ONNX (`master @ 910f09b`) | Restorable via `git checkout 910f09b -- examples/g1_velocity/policies/` (or archived backups). |
+| Historical rollback targets | `R1 s42 18k` / legacy `286`-dim ONNX (`master @ 6d91126`) | Restorable via `git checkout 6d91126 -- examples/g1_velocity/policies/` (Format v1 compatible; pre-v1 `910f09b` also preserved in git history). |
 
 ### Verified capability boundaries & formal release exception (held-out seeds `107 / 211 / 307`)
 
@@ -52,7 +52,7 @@ recorded in `policies/g1_velocity.verification.json`.
 ### Rollback to previous bundled `286`-dim ONNX
 
 ```bash
-git checkout 910f09b -- examples/g1_velocity/policies/g1_velocity.onnx \
+git checkout 6d91126 -- examples/g1_velocity/policies/g1_velocity.onnx \
   examples/g1_velocity/policies/g1_velocity.onnx.manifest.json \
   examples/g1_velocity/policies/g1_velocity.verification.json
 ```

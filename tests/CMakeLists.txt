@@ -944,11 +944,7 @@ if(GOB_BUILD_MUJOCO)
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_tracking_ppo.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_deployable_observations.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_diagnostics.py
-                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_command_transitions.py
-                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_gait_clock.py
-                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_symmetry.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_terrain_grid.py
-                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_training_log.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_training_terrain.py)
     set_tests_properties(test_python_mujoco_and_rl_cpu PROPERTIES
             ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
@@ -1012,6 +1008,42 @@ if(GOB_BUILD_MUJOCO)
             ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
+    add_test(NAME test_python_locomotion_command_transitions_cpu
+            COMMAND ${Python3_EXECUTABLE} -S
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_command_transitions.py
+                    -k "not warp and not test_stand_exit_pure_run_telemetry_and_legacy_6elem_compat")
+    set_tests_properties(test_python_locomotion_command_transitions_cpu PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+    add_test(NAME test_python_locomotion_gait_clock_cpu
+            COMMAND ${Python3_EXECUTABLE} -S
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_gait_clock.py
+                    -k "not warp")
+    set_tests_properties(test_python_locomotion_gait_clock_cpu PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+    add_test(NAME test_python_locomotion_symmetry_cpu
+            COMMAND ${Python3_EXECUTABLE} -S
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_symmetry.py
+                    -k "not warp")
+    set_tests_properties(test_python_locomotion_symmetry_cpu PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+    add_test(NAME test_python_training_log_cpu
+            COMMAND ${Python3_EXECUTABLE} -S
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_training_log.py
+                    -k "not test_warp_")
+    set_tests_properties(test_python_training_log_cpu PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
     add_test(NAME test_python_locomotion_domain_randomization_cpu
             COMMAND ${Python3_EXECUTABLE} -S
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
@@ -1034,7 +1066,7 @@ if(GOB_BUILD_MUJOCO)
             COMMAND ${Python3_EXECUTABLE} -S
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_turn_anchor.py
-                    -k "not warp")
+                    -k "not warp and not cuda")
     set_tests_properties(test_python_locomotion_turn_anchor_cpu PROPERTIES
             ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
@@ -1070,7 +1102,7 @@ if(GOB_BUILD_MUJOCO)
             COMMAND ${Python3_EXECUTABLE} -S
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_rough_warmstart.py
-                    -k "not warp")
+                    -k "not warp and not playback")
     set_tests_properties(test_python_locomotion_rough_warmstart_cpu PROPERTIES
             ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
@@ -1088,7 +1120,7 @@ if(GOB_BUILD_MUJOCO)
             COMMAND ${Python3_EXECUTABLE} -S
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_heading_hold.py
-                    -k "not warp")
+                    -k "not warp and not playback")
     set_tests_properties(test_python_locomotion_heading_hold_cpu PROPERTIES
             ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")

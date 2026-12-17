@@ -288,9 +288,10 @@ def test_rejects_legacy_scene_format_version(tmp_path, module, files_fn, _env):
 
 
 def test_bundled_g1_velocity_onnx_manifest_matches_v1_scenes():
+    import hashlib
     import onnxruntime as ort
     from gobot.rl.locomotion import make_velocity_env
-    from gobot.rl.locomotion.manifest import validate_policy
+    from gobot.rl.locomotion.manifest import apply_manifest_runtime_overrides, validate_policy
     from gobot.rl.locomotion.presets import Experiment, task_config
     from gobot.rl.policy import policy_manifest_from_onnx_metadata, scene_bundle_digest
 
@@ -308,15 +309,23 @@ def test_bundled_g1_velocity_onnx_manifest_matches_v1_scenes():
     )
     expected_scene_digest = scene_bundle_digest(project, manifest.scene_path)
     assert manifest.extras["training_scene_digest"] == expected_scene_digest
-    assert json.loads(verif_path.read_text(encoding="utf-8"))["source_scene_digest"] == expected_scene_digest
+    verif = json.loads(verif_path.read_text(encoding="utf-8"))
+    assert verif["source_scene_digest"] == expected_scene_digest
+    release_meta = verif.get("release_metadata", {})
+    if "deployed_onnx_sha256" in release_meta:
+        assert release_meta["deployed_onnx_sha256"] == hashlib.sha256(onnx_path.read_bytes()).hexdigest()
+    if "deployed_manifest_sha256" in release_meta:
+        assert release_meta["deployed_manifest_sha256"] == hashlib.sha256(sidecar_path.read_bytes()).hexdigest()
 
     cfg = task_config(Experiment(robot="g1", recipe="baseline", stage="rough"), play=True)
     cfg.project_path = project
+    apply_manifest_runtime_overrides(cfg, manifest, play=True, restore_scene_path=True)
     env = make_velocity_env(cfg, backend="mujoco-cpu", num_envs=1, device="cpu", collect_step_extras=False)
     try:
         validate_policy(manifest, env, cfg)
         env.reset(seed=1)
         obs = np.asarray(env.get_observations()["actor"], dtype=np.float32)
+        assert obs.shape[-1] == manifest.observation_spec["dim"]
         action = session.run(None, {session.get_inputs()[0].name: obs})[0]
         assert np.isfinite(action).all()
         env.step(action)

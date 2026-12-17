@@ -63,7 +63,8 @@ def test_observation_module_imports_without_torch():
         "import gobot.rl.locomotion.observation; "
         "assert 'torch' not in sys.modules"
     )
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    cmd = [sys.executable, *(["-S"] if sys.flags.no_site else []), "-c", code]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 

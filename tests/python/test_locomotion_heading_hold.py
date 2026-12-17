@@ -38,7 +38,8 @@ def test_heading_hold_module_imports_without_torch():
         "import gobot.rl.locomotion.heading_hold; "
         "assert 'torch' not in sys.modules"
     )
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    cmd = [sys.executable, *(["-S"] if sys.flags.no_site else []), "-c", code]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
@@ -437,4 +438,3 @@ def test_g1_editor_script_heading_hold_env_and_key_toggle(monkeypatch):
     s2.get_root = lambda: None
     s2._ready()
     assert s2.playback.heading_hold_enabled is True
-

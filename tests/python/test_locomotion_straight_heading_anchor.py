@@ -863,4 +863,3 @@ def test_straight_heading_anchor_end_to_end_train_telemetry_and_verify_export(tm
     assert deployed is not None
     assert deployed.observation_spec["dim"] == 289
     assert deployed.scene_path == "res://g1_scene.jscn"
-

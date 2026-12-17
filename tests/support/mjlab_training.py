@@ -16,8 +16,8 @@ import torch
 
 
 def helper(name):
-    path = Path(__file__).resolve().parents[2] / 'python/gobot/rl/locomotion' / f'{name}.py'
-    module_name = f'comparison_{name}'
+    path = (Path(__file__).resolve().parents[2] / 'python/gobot/rl/locomotion' / f'{name}.py').resolve()
+    module_name = 'comparison_' + name.replace('/', '_').replace('.', '_')
     if module_name in sys.modules:
         return sys.modules[module_name]
     spec = importlib.util.spec_from_file_location(module_name, path)
@@ -75,8 +75,8 @@ class TrainingLog:
     def __init__(self, env, runner, agent, directory):
         self.env, self.runner, self.agent = env, runner, agent
         self.directory = Path(directory)
-        self.shared = helper('training_log')
-        self.distributed = helper('distributed').DistributedTraining(
+        self.shared = helper('ops/training_log')
+        self.distributed = helper('../training/distributed').DistributedTraining(
             str(env.device), runner.gpu_global_rank, runner.gpu_local_rank, runner.gpu_world_size)
         rewards = env.reward_manager
         self.reward_names = tuple(rewards.active_terms)

@@ -151,9 +151,16 @@ jobs:
           uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_domain_randomization.py
           uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_command_transitions.py
           uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_gait_clock.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_symmetry.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_training_log.py
           uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_conditional_amp.py
           uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_turn_anchor.py
           uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_turn_in_place_kernel.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_cycle_velocity_reward.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_history_amp_symmetry.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_rough_warmstart.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_straight_heading_anchor.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_heading_hold.py
 
       - name: Restore pinned Newton G1 assets
         uses: actions/cache@v4
