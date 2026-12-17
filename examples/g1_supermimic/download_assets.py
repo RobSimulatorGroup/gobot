@@ -16,10 +16,11 @@ from zipfile import ZipFile
 HERE = Path(__file__).resolve().parent
 ASSET_URL = (
     "https://github.com/RobSimulatorGroup/gobot-example-assets/releases/download/"
-    "g1-supermimic-assets-v1/g1-supermimic-assets.zip"
+    "g1-supermimic-assets-v2/g1-supermimic-assets.zip"
 )
-ASSET_SHA256 = "c547eafe78a0b34be9c02da86ce208cf3d58f026928ca938cd73bd8416a5a28e"
+ASSET_SHA256 = "5acdb80c52ccac9651a07b8c548d8feb79bb057010a3f44d8bb32de45c5b054c"
 MODEL_PROTOCOL = "gobot_supermimic_official_model_v1"
+SCENE_FORMAT_VERSION = 1
 DEFAULT_OUTPUT = HERE
 DIGEST_FILENAME = "assets/supermimic/.asset_archive_sha256"
 
@@ -85,6 +86,9 @@ def is_installed(target: Path, *, expected_sha256: str | None = None) -> bool:
     except (OSError, json.JSONDecodeError):
         return False
     if profile.get("protocol") != MODEL_PROTOCOL or audit.get("passed") is not True:
+        return False
+    scene_version = scene.get("__VERSION__")
+    if type(scene_version) is not int or scene_version != SCENE_FORMAT_VERSION:
         return False
     for resource in scene.get("__EXT_RESOURCES__", ()):
         rel = str(resource.get("__PATH__", ""))

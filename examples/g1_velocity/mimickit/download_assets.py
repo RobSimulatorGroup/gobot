@@ -15,10 +15,11 @@ from zipfile import ZipFile
 
 ASSET_URL = (
     "https://github.com/RobSimulatorGroup/gobot-example-assets/releases/download/"
-    "g1-motion-amp-assets-v1/g1-motion-amp-assets.zip"
+    "g1-motion-amp-assets-v2/g1-motion-amp-assets.zip"
 )
-ASSET_SHA256 = "26e12ff6ab75cf35a23737dc1f1afee5b13e5b47a6ee0993188f46f166df749a"
+ASSET_SHA256 = "42d5d1ee6e5068940760523b2bc55d4488fb60ad654979f100f8d59ec8cc9419"
 PROFILE_SCHEMA = "gobot_motion_amp_export_v1"
+SCENE_FORMAT_VERSION = 1
 DEFAULT_OUTPUT = Path("examples/g1_velocity/assets/mimickit/gobot")
 DIGEST_FILENAME = ".asset_archive_sha256"
 
@@ -78,6 +79,9 @@ def is_installed(target: Path, *, expected_sha256: str | None = None) -> bool:
     except (OSError, json.JSONDecodeError):
         return False
     if profile.get("schema") != PROFILE_SCHEMA:
+        return False
+    scene_version = scene.get("__VERSION__")
+    if type(scene_version) is not int or scene_version != SCENE_FORMAT_VERSION:
         return False
     for resource in scene.get("__EXT_RESOURCES__", ()):
         rel = str(resource.get("__PATH__", ""))

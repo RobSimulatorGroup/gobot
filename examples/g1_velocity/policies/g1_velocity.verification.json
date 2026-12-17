@@ -5,7 +5,7 @@
   "passed": true,
   "checkpoint_iteration": 17999,
   "source_checkpoint_sha256": "770abb2fc19b188383f810a4cb7e24ae7c7e04bdafdb2e8c675b502d62057cf0",
-  "source_scene_digest": "sha256:093cdbc9027125d1f7e04e30785fce9ae90aba4674c397066be5b70b824e86dd",
+  "source_scene_digest": "sha256:e50fa53e984995045d7d7cf7d61f34c9ca7360297cb25d25ec3f8c2db0627149",
   "actor_weights_changed": false,
   "playback_smoke": {
     "passed": true,

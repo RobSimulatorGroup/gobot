@@ -2,6 +2,7 @@
 from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import numpy as np
@@ -11,7 +12,7 @@ from gobot.rl.motion_amp.features import Features
 from gobot.rl.motion_amp.motion import MotionLibrary
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT = ROOT/'examples/g1_velocity/assets/mimickit/gobot'
+PROJECT = Path(os.environ.get('GOBOT_MOTION_AMP_TEST_PROJECT', str(ROOT/'examples/g1_velocity/assets/mimickit/gobot')))
 
 
 def features(**kwargs):

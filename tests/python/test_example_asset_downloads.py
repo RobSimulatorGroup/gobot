@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
 from zipfile import ZipFile
 
+import numpy as np
 import pytest
 
 from examples.g1_supermimic import download_assets as supermimic_dl
+from examples.g1_track import prepare as g1_track_prepare
 from examples.g1_velocity.mimickit import download_assets as motion_amp_dl
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,11 +25,16 @@ def _make_zip(path: Path, files: dict[str, bytes]) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _supermimic_fixture_files(mesh_bytes: bytes = b"solid pelvis\nendsolid pelvis\n") -> dict[str, bytes]:
+def _supermimic_fixture_files(
+    mesh_bytes: bytes = b"solid pelvis\nendsolid pelvis\n",
+    *,
+    scene_version: int = 1,
+) -> dict[str, bytes]:
     scene = {
+        "__VERSION__": scene_version,
         "__EXT_RESOURCES__": [
             {"__ID__": "1", "__PATH__": "res://assets/supermimic/assets/pelvis.STL"}
-        ]
+        ],
     }
     return {
         "g1_29dof_flat_scene.jscn": json.dumps(scene).encode(),
@@ -40,11 +49,16 @@ def _supermimic_fixture_files(mesh_bytes: bytes = b"solid pelvis\nendsolid pelvi
     }
 
 
-def _motion_amp_fixture_files(mesh_bytes: bytes = b"solid pelvis\nendsolid pelvis\n") -> dict[str, bytes]:
+def _motion_amp_fixture_files(
+    mesh_bytes: bytes = b"solid pelvis\nendsolid pelvis\n",
+    *,
+    scene_version: int = 1,
+) -> dict[str, bytes]:
     scene = {
+        "__VERSION__": scene_version,
         "__EXT_RESOURCES__": [
             {"__ID__": "1", "__PATH__": "res://motion_amp/source/meshes/pelvis.STL"}
-        ]
+        ],
     }
     return {
         "project.gobot": b"{}\n",
@@ -224,8 +238,59 @@ def test_supermimic_project_load_hook_installs_in_place_without_touching_project
     assert (project / "sentinel.py").read_text(encoding="utf-8") == "# keep me\n"
 
 
+@pytest.mark.parametrize("module,files_fn,_env", MODULES)
+def test_rejects_legacy_scene_format_version(tmp_path, module, files_fn, _env):
+    archive_v3 = tmp_path / "legacy_v3.zip"
+    digest_v3 = _make_zip(archive_v3, files_fn(scene_version=3))
+    target = tmp_path / "legacy_out"
+    with pytest.raises(ValueError, match="missing required project files"):
+        module.ensure_assets(target, archive=archive_v3, sha256=digest_v3)
+    assert not target.exists()
+
+
+def test_bundled_g1_velocity_onnx_manifest_matches_v1_scenes():
+    import onnxruntime as ort
+    from gobot.rl.locomotion import make_velocity_env
+    from gobot.rl.locomotion.manifest import validate_policy
+    from gobot.rl.locomotion.presets import Experiment, task_config
+    from gobot.rl.policy import policy_manifest_from_onnx_metadata, scene_bundle_digest
+
+    project = ROOT / "examples/g1_velocity"
+    onnx_path = project / "policies/g1_velocity.onnx"
+    sidecar_path = project / "policies/g1_velocity.onnx.manifest.json"
+    verif_path = project / "policies/g1_velocity.verification.json"
+
+    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    manifest = policy_manifest_from_onnx_metadata(session.get_modelmeta().custom_metadata_map)
+    assert manifest is not None
+    assert json.loads(sidecar_path.read_text(encoding="utf-8")) == manifest.metadata()
+    assert manifest.scene_digest == scene_bundle_digest(
+        project, manifest.extras["robot_resource_path"]
+    )
+    expected_scene_digest = scene_bundle_digest(project, manifest.scene_path)
+    assert manifest.extras["training_scene_digest"] == expected_scene_digest
+    assert json.loads(verif_path.read_text(encoding="utf-8"))["source_scene_digest"] == expected_scene_digest
+
+    cfg = task_config(Experiment(robot="g1", recipe="baseline", stage="rough"), play=True)
+    cfg.project_path = project
+    env = make_velocity_env(cfg, backend="mujoco-cpu", num_envs=1, device="cpu", collect_step_extras=False)
+    try:
+        validate_policy(manifest, env, cfg)
+        env.reset(seed=1)
+        obs = np.asarray(env.get_observations()["actor"], dtype=np.float32)
+        action = session.run(None, {session.get_inputs()[0].name: obs})[0]
+        assert np.isfinite(action).all()
+        env.step(action)
+    finally:
+        env.close()
+
+
 def test_real_release_archives_if_present(tmp_path):
-    sm_zip = ROOT / "dist/example-assets/g1-supermimic-assets.zip"
+    dist_dir = Path(
+        os.environ.get("GOBOT_EXAMPLE_ASSETS_DIST_DIR", str(ROOT / "dist/example-assets/v2"))
+    )
+
+    sm_zip = dist_dir / "g1-supermimic-assets.zip"
     if sm_zip.is_file():
         sm_target = tmp_path / "supermimic"
         supermimic_dl.ensure_assets(sm_target, archive=sm_zip)
@@ -235,6 +300,10 @@ def test_real_release_archives_if_present(tmp_path):
         assert (sm_target / "assets/supermimic/policy.pt").is_file()
         assert (sm_target / "assets/supermimic/demo_motions/manifest.json").is_file()
         import gobot
+        from gobot.rl.supermimic.play.playback import create as create_supermimic_playback
+
+        scene_doc = json.loads((sm_target / "g1_29dof_flat_scene.jscn").read_text(encoding="utf-8"))
+        assert scene_doc["__VERSION__"] == gobot.SCENE_DOCUMENT_VERSION
         ctx = gobot.app.create_context()
         try:
             ctx.set_project_path(str(sm_target))
@@ -242,15 +311,81 @@ def test_real_release_archives_if_present(tmp_path):
             assert ctx.root is not None
         finally:
             ctx.clear_scene()
+        provider = create_supermimic_playback(
+            sm_target / "assets/supermimic/policy.pt",
+            sm_target / "assets/supermimic/demo_motions",
+            sm_target,
+            device="cpu",
+            backend="mujoco-cpu",
+            clip_index=0,
+        )
+        try:
+            provider.step(nsteps=2)
+            assert np.isfinite(provider.arrays["policy"]).all()
+            assert provider.arrays["status"][0, 8] == 0.0
+        finally:
+            provider.close()
 
-    amp_zip = ROOT / "dist/example-assets/g1-motion-amp-assets.zip"
+    amp_zip = dist_dir / "g1-motion-amp-assets.zip"
     if amp_zip.is_file():
         amp_target = tmp_path / "motion_amp"
         motion_amp_dl.ensure_assets(amp_target, archive=amp_zip)
         assert motion_amp_dl.is_installed(amp_target, expected_sha256=motion_amp_dl.ASSET_SHA256)
+        import gobot
         import torch
+        from gobot.rl.checkpoint_policy import CheckpointPolicy
+        from gobot.rl.motion_amp import MotionAMPEnv
+        from gobot.rl.motion_amp.training import validate_manifest
         from gobot.rl.policy import policy_manifest_from_checkpoint, scene_bundle_digest
-        ckpt = torch.load(amp_target / "policies/actor_eval.pt", map_location="cpu", weights_only=False)
+
+        scene_doc = json.loads((amp_target / "world.jscn").read_text(encoding="utf-8"))
+        assert scene_doc["__VERSION__"] == gobot.SCENE_DOCUMENT_VERSION
+        ckpt = torch.load(amp_target / "policies/actor_eval.pt", map_location="cpu", weights_only=True)
         manifest = policy_manifest_from_checkpoint(ckpt)
         assert manifest is not None
         assert manifest.scene_digest == scene_bundle_digest(amp_target, "res://world.jscn")
+        env = MotionAMPEnv(amp_target, num_envs=1, backend="mujoco-cpu", device="cpu", seed=1001)
+        try:
+            validated = validate_manifest(ckpt, env)
+            policy = CheckpointPolicy(ckpt["actor_state_dict"], validated).eval()
+            state = env.reset(seed=1001)
+            with torch.no_grad():
+                for _ in range(2):
+                    action = policy(state.obs["actor"])
+                    assert torch.isfinite(action).all()
+                    state = env.step(action)
+                    assert bool(state.info["transition_observation"]["valid"].all())
+        finally:
+            env.close()
+
+    trk_zip = dist_dir / "g1-track-deployment.zip"
+    if trk_zip.is_file():
+        trk_target = tmp_path / "g1_track"
+        trk_target.mkdir()
+        for name in g1_track_prepare.PROJECT_FILES:
+            shutil.copy2(ROOT / "examples/g1_track" / name, trk_target / name)
+        g1_track_prepare.ensure_assets(
+            trk_target, trk_zip.as_uri(), g1_track_prepare.DEPLOYMENT_SHA256
+        )
+        import gobot
+        import torch
+        from gobot.rl.tracking.inference import load_policy as load_tracking_policy
+
+        scene_doc = json.loads(
+            (trk_target / "assets/project/world.jscn").read_text(encoding="utf-8")
+        )
+        assert scene_doc["__VERSION__"] == gobot.SCENE_DOCUMENT_VERSION
+        env, wrapper, policy = load_tracking_policy(
+            trk_target / "assets/policy/policy.pt",
+            backend="mujoco-cpu",
+            project_path=trk_target / "assets/project",
+        )
+        try:
+            env.reset()
+            with torch.no_grad():
+                for _ in range(2):
+                    action = policy(wrapper.get_observations())
+                    assert torch.isfinite(action).all()
+                    env.step(action)
+        finally:
+            env.close()

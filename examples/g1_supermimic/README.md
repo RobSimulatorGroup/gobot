@@ -11,7 +11,7 @@ WM窗口8、想象长度32、Muon＋Adam、固定学习率2e-4、ReturnSampler�
 ## 场景与编辑器演示
 
 在编辑器中打开 `examples/g1_supermimic` 时，`project.gobot` 的 `project_load_hook` 会自动从
-`RobSimulatorGroup/gobot-example-assets`（Release `g1-supermimic-assets-v1`）下载并校验 G1 网格、审计资产、
+`RobSimulatorGroup/gobot-example-assets`（Release `g1-supermimic-assets-v2`）下载并校验 G1 网格、审计资产、
 已剥离的 8-GPU 推理策略（`policy.pt`）以及 8 条精选高难度 BONES 动作（360° 英雄落地空翻、侧手翻、起倒立、
 虎跃肩滚翻、360° 空翻、跑酷撑越、拳击闪避、360° 街舞），随后打开 `world.jscn` 双机器人对照场景：
 

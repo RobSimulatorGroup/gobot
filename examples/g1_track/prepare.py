@@ -15,8 +15,8 @@ from zipfile import ZipFile
 
 HERE = Path(__file__).resolve().parent
 DEPLOYMENT_URL = ("https://github.com/RobSimulatorGroup/gobot-example-assets/releases/download/"
-                  "g1-track-dance2-v1/g1-track-deployment.zip")
-DEPLOYMENT_SHA256 = "01fef329f4d31707d6f0ad9f1740771b62444223fb6b7878924f9fac0a28321d"
+                  "g1-track-dance2-v2/g1-track-deployment.zip")
+DEPLOYMENT_SHA256 = "1b7dd2d3ce736a25f9115b155cb068d2cbe710040d0a2b25fc6a1e4b89121fc9"
 PROJECT_FILES = ("world.jscn", "play.json", "play.py", "project.gobot", "prepare.py", "README.md")
 
 

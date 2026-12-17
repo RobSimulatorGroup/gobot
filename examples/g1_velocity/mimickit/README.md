@@ -7,7 +7,7 @@
 准备好的资源目录为 `examples/g1_velocity/assets/mimickit/gobot`：
 `world.jscn` 是场景来源，`motion_amp/motions.npz` 是 walk/run 动作库，
 `profile.json` 包含布局、控制参数和数据来源，`policies/actor_eval.pt` 为精简步行推理模型。
-可直接从 `RobSimulatorGroup/gobot-example-assets`（Release `g1-motion-amp-assets-v1`）下载并校验：
+可直接从 `RobSimulatorGroup/gobot-example-assets`（Release `g1-motion-amp-assets-v2`）下载并校验：
 
 ```bash
 .venv/bin/python -m examples.g1_velocity.mimickit.download_assets
