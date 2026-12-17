@@ -13,9 +13,8 @@ to the predicted root xy + yaw, matching
 from __future__ import annotations
 
 import torch
-from .rotation_primitives import matrix_from_quat, quat_inv, quat_mul, yaw_quat
-
-from .rotations import rotation_error_magnitude, small_matmul
+from gobot.rl.common.rotation_primitives import matrix_from_quat, quat_inv, quat_mul, yaw_quat
+from gobot.rl.common.rotations import rotation_error_magnitude, small_matmul
 
 
 def _reanchor_targets(

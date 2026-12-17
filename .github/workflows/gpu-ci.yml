@@ -148,6 +148,12 @@ jobs:
           uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_rope_async_runtime.py
           uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_numerics.py
           uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_velocity_reliability.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_domain_randomization.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_command_transitions.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_gait_clock.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_conditional_amp.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_turn_anchor.py
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_locomotion_turn_in_place_kernel.py
 
       - name: Restore pinned Newton G1 assets
         uses: actions/cache@v4

@@ -75,6 +75,8 @@ public:
 
     void ClearResetContacts(std::span<const std::size_t> environment_indices);
 
+    void SetSteppingGateDebounce(RealType debounce_s);
+
     // Retain the last ray sample while extracting a physics substep for rewards.
     void UpdateState(const PhysicsRobotBatchStepResult& physics_state, bool update_rays = true);
 
@@ -190,6 +192,12 @@ public:
     std::span<float> FootAirTimes();
     std::span<const float> FootAirTimes() const;
 
+    std::span<float> FootContactTimes();
+    std::span<const float> FootContactTimes() const;
+
+    std::span<float> FootSteppingGateContactTimes();
+    std::span<const float> FootSteppingGateContactTimes() const;
+
     std::span<float> FootPeakHeights();
     std::span<const float> FootPeakHeights() const;
 
@@ -252,6 +260,8 @@ private:
     std::vector<float> trunk_head_collision_counts_;
     std::vector<float> foot_air_times_;
     std::vector<float> foot_contact_times_;
+    std::vector<float> foot_stepping_gate_contact_times_;
+    float stepping_gate_debounce_s_{0.0f};
     std::vector<float> foot_peak_heights_;
     std::vector<float> first_contacts_;
     std::vector<float> landing_forces_;

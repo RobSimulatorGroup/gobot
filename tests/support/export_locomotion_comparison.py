@@ -18,7 +18,7 @@ from gobot.rl.policy import policy_manifest_from_checkpoint
 from gobot.rl.locomotion import make_velocity_env
 from gobot.rl.locomotion.presets import Experiment, task_config, MJLAB_REFERENCE_REVISION
 from gobot.rl.locomotion.manifest import validate_policy
-from gobot.rl.locomotion.assessment import fixed_commands, evaluation_scene
+from gobot.rl.locomotion.eval.assessment import fixed_commands, evaluation_scene
 
 
 def export(checkpoint, output, *, seeds=(71,72,73), device='cuda:0', allow_model_change=False):

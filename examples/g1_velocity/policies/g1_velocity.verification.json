@@ -1,16 +1,132 @@
 {
   "candidate_only": true,
   "samples": 128,
-  "maximum_absolute_action_error": 1.6689300537109375e-06,
+  "maximum_absolute_action_error": 1.430511474609375e-06,
   "passed": true,
   "checkpoint_iteration": 17999,
-  "source_checkpoint_sha256": "770abb2fc19b188383f810a4cb7e24ae7c7e04bdafdb2e8c675b502d62057cf0",
-  "source_scene_digest": "sha256:e50fa53e984995045d7d7cf7d61f34c9ca7360297cb25d25ec3f8c2db0627149",
+  "source_checkpoint_sha256": "57da486886936432c6ec15560148ff06f4cef7ea5e2d464efed3100d136e9919",
+  "source_scene_digest": "sha256:8e07f956302140833854b5d4af782680fb1d405df8ccec9d7ea0c16c95ee60d7",
   "actor_weights_changed": false,
+  "release_metadata": {
+    "release_id": "g1_rough_simulation_v1_4C3_ctrl_fork_s42_18k",
+    "release_weight": "4C3_ctrl_fork s42 18k",
+    "recommended_training_recipe": "4C3_s3_yaw030",
+    "recipe_weight_separation_note": "Default simulation release weight is frozen single-checkpoint 4C3_ctrl_fork s42 18k (chosen for superior complex-terrain, sensor-perturbation, push, and practical-turn robustness). Recommended training recipe for future runs remains 4C3_s3_yaw030 (dual-seed merged 16k-18k flat pass).",
+    "deployed_onnx_sha256": "91b868857f78ae3a332f9baf861cea36fd066a39133bc5d77fe07adcf56af2cb",
+    "deployed_manifest_sha256": "55563800bb8d5c36f29086d4ca1f23c1896ae06e830bf92b811373f432db6b76",
+    "contract": {
+      "task_name": "g1_rough_velocity",
+      "observation_schema": "gobot_velocity_v3",
+      "observation_dim": 289,
+      "action_dim": 29,
+      "include_base_lin_vel": true,
+      "include_height_scan": true,
+      "height_scan_dim": 187,
+      "solver_convex_collision_iterations": 50,
+      "bipedal_gait_clock_enabled": true,
+      "run_launch_clock_s": 0.4,
+      "heading_hold_default_enabled": false,
+      "heading_hold_recommended_sim_cfg": {
+        "enabled": true,
+        "kp": 1.5,
+        "max_yaw_rate": 0.6
+      }
+    }
+  },
+  "release_exceptions": [
+    {
+      "gate": "flat_curve_ge_67pct",
+      "status": "FAIL \u2014 accepted release exception",
+      "original_threshold": "steady_state_abs_yaw_error_rad_s <= 0.1000 on >= 67% (>= 8/12) of cells across 3 held-out seeds",
+      "observed_heldout_3seed": {
+        "seeds": [
+          107,
+          211,
+          307
+        ],
+        "passed_cells": "6/12 (50.0%)",
+        "mean_abs_yaw_err_rad_s": 0.0976,
+        "max_abs_yaw_err_rad_s": 0.1022,
+        "mean_forward_vx_m_s": 0.58,
+        "falls": 0,
+        "systematic_opposite_foot_cells": {
+          "curve_0.6_yaw_pos_0.4|R": [
+            0.1022,
+            0.1022,
+            0.1022
+          ],
+          "curve_0.6_yaw_neg_0.4|L": [
+            0.1015,
+            0.1015,
+            0.1013
+          ]
+        }
+      },
+      "rationale": "Systematic +0.0013 to +0.0022 rad/s (+2.2% max) opposite-foot curve yaw error with nominal forward speed and zero falls. Accepted as explicit single-gate release exception (14/15 unrelaxed hard gates passed) in favor of superior OL 12-15 cm stairs (93.2%), HF 15 deg uphill speed (0.6753 m/s, 3/3 seeds >= 0.65), 11-regime sensor perturbation safety (0/2,112 falls, 1,056/1,056 stairs), randomized-phase 200 N push (OL 99.5% / HF 100.0%, rear-diagonal 96/96), and 180-deg practical turn drift (5.00 cm mean)."
+    }
+  ],
+  "step4c4_heldout_3seed_verification": {
+    "heldout_seeds": [
+      107,
+      211,
+      307
+    ],
+    "unrelaxed_hard_gates_passed": "14/15 (1 FAIL \u2014 accepted release exception: flat_curve_ge_67pct)",
+    "open_loop_default": {
+      "flat_yaw_0.3_same_cell": "12/12 (mean drift 0.040 m, max 0.046 m)",
+      "flat_yaw_0.6": "12/12 (min |wz| 0.4854 rad/s)",
+      "flat_curve": "6/12 FAIL \u2014 accepted release exception (mean 0.0976, max 0.1022 rad/s, vx 0.580 m/s, 0 falls)",
+      "flat_slow_walk_fw01_bw01_fw02_bw02": "6/6, 6/6, 6/6, 6/6 (0 misses)",
+      "flat_run_2.0_falls": "0/48 (vx 1.882 m/s)",
+      "wrong_first_swing": "0/768 (median clearance 30.1 mm)",
+      "practical_turns_90_180_le_15cm": "768/768 (100.0%, 0 falls; 180@0.3 mean 5.00 cm, max 5.83 cm)",
+      "rough_pyramid_slope": "353/480 (73.5%, 0f)",
+      "rough_stairs_6_to_10cm": "573/576 (99.5%, 0f)",
+      "rough_stairs_12_to_15cm": "358/384 (93.2%, 0f; worst 15cm cell 31/32)",
+      "rough_random_rough_falls": "2/480 (full 7-terrain grid 3/3,360)",
+      "push_150N_8dir": "fixed 384/384 (100.0%), random-phase 384/384 (100.0%)",
+      "push_200N_8dir": "fixed 373/384 (97.1%, rDiag 96/96), random-phase 382/384 (99.5%, rDiag 96/96)",
+      "push_250N_8dir": "fixed 235/384 (61.2%), random-phase 268/384 (69.8%)",
+      "friction_zero_fall_min_mu_s107": {
+        "all_7_scenarios": 0.25,
+        "walk_0.8": 0.15
+      }
+    },
+    "optional_sim_heading_hold_kp1.5": {
+      "disclaimer": "Optional simulation outer loop (enabled=False by default) reading simulation base quaternion; NOT hardware IMU or real-robot state estimation.",
+      "rough_pyramid_slope": "475/480 (99.0%, 0f; L5-9 235/240)",
+      "rough_stairs_6_to_10cm": "576/576 (100.0%, 0f)",
+      "rough_stairs_12_to_15cm": "384/384 (100.0%, 0f; worst 15cm cell 32/32)",
+      "rough_random_rough_falls": "2/480 (full 7-terrain grid 2/3,360)",
+      "slope_15deg_uphill_vx_m_s": {
+        "mean": 0.6753,
+        "per_seed": [
+          0.6787,
+          0.6775,
+          0.6698
+        ],
+        "dz_m": 1.134,
+        "abs_yaw_deg": 9.6,
+        "gt15_count": "4/96",
+        "falls": 0
+      },
+      "sensor_perturbations_11_regimes": "0/2,112 falls; 15cm stairs 1,056/1,056 (100.0%, worst cell 32/32)",
+      "push_150N_8dir": "fixed 384/384 (100.0%), random-phase 384/384 (100.0%)",
+      "push_200N_8dir": "fixed 382/384 (99.5%, rDiag 96/96), random-phase 384/384 (100.0%, rDiag 96/96)",
+      "push_250N_8dir": "fixed 239/384 (62.2%), random-phase 256/384 (66.7%)"
+    }
+  },
   "playback_smoke": {
     "passed": true,
-    "steps": 1000,
-    "seconds": 20.0,
+    "backend": "mujoco-cpu",
+    "seed": 107,
+    "obs_dim": 289,
+    "steps": 1375,
+    "seconds": 27.5,
+    "max_abs_assembler_vs_env_obs_err": 0.0,
+    "max_abs_onnx_vs_torch_act_err": 2.9802322387695312e-06,
+    "run_launch_clock_active_frames": 20,
+    "run_launch_clock_frame21_from_run": true,
     "phases": [
       {
         "name": "stand",
@@ -21,16 +137,16 @@
         ],
         "steps": 150,
         "mean_velocity": [
-          -0.008720436269577476,
-          -0.0017342235474097833,
-          0.0008436022485875582
+          0.020479629517503782,
+          0.00024660010756178964,
+          0.00037847357422530575
         ],
         "mean_angular_velocity": [
-          0.001821073552928283,
-          -0.004040351770581765,
-          -0.00568767108488828
+          0.0002757866344230327,
+          -0.041841781771120926,
+          0.0011194482042871338
         ],
-        "minimum_clearance": 0.7634377479553223
+        "minimum_clearance": 0.7677297592163086
       },
       {
         "name": "forward",
@@ -41,16 +157,16 @@
         ],
         "steps": 200,
         "mean_velocity": [
-          0.7456939645608266,
-          0.012417475640152892,
-          -0.016362743995462854
+          0.6964277984621003,
+          0.00921219044335885,
+          -0.008516901183757
         ],
         "mean_angular_velocity": [
-          0.00683414857989798,
-          -0.01006417936955889,
-          0.04709507365400593
+          0.004606756759894779,
+          0.03272681983711664,
+          0.015650139725185
         ],
-        "minimum_clearance": 0.750408411026001
+        "minimum_clearance": 0.7548903822898865
       },
       {
         "name": "stop",
@@ -61,16 +177,16 @@
         ],
         "steps": 100,
         "mean_velocity": [
-          7.032238878309726e-05,
-          -0.044996118545532225,
-          -0.0004312233644304797
+          0.14926310537965037,
+          -0.003668895095906919,
+          0.022190587879740632
         ],
         "mean_angular_velocity": [
-          0.016851807702332734,
-          -0.009704903544625268,
-          -0.01014630368037615
+          -0.006716274017671822,
+          -0.0574265117070172,
+          0.03808663476302172
         ],
-        "minimum_clearance": 0.7419811487197876
+        "minimum_clearance": 0.7572397589683533
       },
       {
         "name": "backward",
@@ -81,16 +197,16 @@
         ],
         "steps": 200,
         "mean_velocity": [
-          -0.24913188676039377,
-          0.01645891288217778,
-          0.010028486713029755
+          -0.21040336843580007,
+          -0.007724169566446335,
+          -0.008733901575324126
         ],
         "mean_angular_velocity": [
-          -0.009008243612091368,
-          0.006821161487605423,
-          -0.09655100709603479
+          0.0004944302803778555,
+          0.031223054379806853,
+          -0.00010580697341538325
         ],
-        "minimum_clearance": 0.7505486011505127
+        "minimum_clearance": 0.7647296786308289
       },
       {
         "name": "stop_again",
@@ -101,16 +217,16 @@
         ],
         "steps": 150,
         "mean_velocity": [
-          0.0115838498112862,
-          -0.014439192875870503,
-          -6.14168336687726e-05
+          0.002743324760716253,
+          0.0015693747810989105,
+          0.007294229809728373
         ],
         "mean_angular_velocity": [
-          0.006701890226104297,
-          -0.0075641538140916965,
-          -0.00367575274372939
+          0.0007789096401787295,
+          -0.052260295546924074,
+          -0.006050592722414573
         ],
-        "minimum_clearance": 0.7625443935394287
+        "minimum_clearance": 0.7645442485809326
       },
       {
         "name": "turn",
@@ -121,28 +237,202 @@
         ],
         "steps": 200,
         "mean_velocity": [
-          -0.0008123278159215866,
-          0.0007432849815086228,
-          9.108861410292471e-05
+          -0.0009507603603447024,
+          0.0005579143579234369,
+          -0.005146632327014231
         ],
         "mean_angular_velocity": [
-          -0.00037596483845845794,
-          -0.00019207323821622899,
-          -0.001324546985172977
+          -4.343854889157228e-06,
+          0.03640731450461317,
+          0.23284858675673603
         ],
-        "minimum_clearance": 0.7692255973815918
+        "minimum_clearance": 0.7676688432693481
+      },
+      {
+        "name": "curve",
+        "command": [
+          0.6,
+          0.0,
+          0.4
+        ],
+        "steps": 150,
+        "mean_velocity": [
+          0.505039602505664,
+          0.025014097816310824,
+          0.006190211763605475
+        ],
+        "mean_angular_velocity": [
+          -0.005576231353916228,
+          -0.009327406959297756,
+          0.30947839498519897
+        ],
+        "minimum_clearance": 0.7592114806175232
+      },
+      {
+        "name": "stop_pre_launch",
+        "command": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "steps": 75,
+        "mean_velocity": [
+          0.12604154232494086,
+          0.005400682912732008,
+          0.02055038238099466
+        ],
+        "mean_angular_velocity": [
+          0.017109127691364846,
+          -0.051595566670099895,
+          -0.03184746497621139
+        ],
+        "minimum_clearance": 0.7603300213813782
+      },
+      {
+        "name": "launch_1.5",
+        "command": [
+          1.5,
+          0.0,
+          0.0
+        ],
+        "steps": 150,
+        "mean_velocity": [
+          1.2444222006915757,
+          -0.0015944933817445418,
+          -0.029333181308660035
+        ],
+        "mean_angular_velocity": [
+          -0.013954546347570916,
+          -0.0022833785686331492,
+          0.020598059912833075
+        ],
+        "minimum_clearance": 0.7254674434661865
       }
     ],
     "terminated": false
   },
-  "limitations": [
-    "The full terrain/gait admission suite has not been passed.",
-    "In-place yaw response is weak in the 0.3 rad/s test."
-  ],
+  "rough_height_scan_smoke": {
+    "passed": true,
+    "scene_path": "res://g1_scene.jscn",
+    "terrain_cell": "pyramid_stairs/L3",
+    "steps_completed": 300,
+    "fell": false,
+    "max_height_scan_spatial_std": 0.01927,
+    "max_abs_assembler_vs_env_obs_err": 0.0,
+    "max_abs_onnx_vs_torch_act_err": 3.337860107421875e-06,
+    "solver_ccd": 50
+  },
   "editor_validation": {
     "status": "completed",
     "exit_code": 0,
     "completed_physics_ticks": 502,
-    "error": ""
+    "error": "",
+    "heading_hold_default_enabled": false,
+    "default_scene": "res://g1_velocity_scene.jscn",
+    "training_scene": "res://g1_scene.jscn",
+    "scenes": {
+      "res://g1_velocity_scene.jscn|hh=False": {
+        "passed": true,
+        "ticks": 502,
+        "ccd_iters": 50,
+        "include_height_scan": true,
+        "run_launch_clock_s": 0.4,
+        "heading_hold_enabled": false,
+        "heading_hold_kp": 1.5
+      },
+      "res://g1_velocity_scene.jscn|hh=True": {
+        "passed": true,
+        "ticks": 50,
+        "ccd_iters": 50,
+        "include_height_scan": true,
+        "run_launch_clock_s": 0.4,
+        "heading_hold_enabled": true,
+        "heading_hold_kp": 1.5
+      },
+      "res://g1_scene.jscn|hh=False": {
+        "passed": true,
+        "ticks": 45,
+        "ccd_iters": 50,
+        "include_height_scan": true,
+        "run_launch_clock_s": 0.4,
+        "heading_hold_enabled": false,
+        "heading_hold_kp": 1.5
+      },
+      "res://g1_scene.jscn|hh=True": {
+        "passed": true,
+        "ticks": 50,
+        "ccd_iters": 50,
+        "include_height_scan": true,
+        "run_launch_clock_s": 0.4,
+        "heading_hold_enabled": true,
+        "heading_hold_kp": 1.5
+      }
+    },
+    "legacy_286_rollback_play_passed": true
+  },
+  "record_cli_smoke": {
+    "passed": true,
+    "modes": {
+      "OL": {
+        "passed": true,
+        "frames": 50,
+        "trajectory_steps": 100,
+        "fell": false,
+        "heading_hold": {
+          "enabled": false,
+          "kp": 1.5,
+          "max_yaw_rate": 0.6,
+          "deadband_rad": 0.0,
+          "min_linear_speed": 0.05,
+          "yaw_command_threshold": 0.001,
+          "lock_on_reset": true,
+          "max_stale_steps": 5,
+          "reengage_valid_steps": 1
+        }
+      },
+      "HF_kp1.5": {
+        "passed": true,
+        "frames": 50,
+        "trajectory_steps": 100,
+        "fell": false,
+        "heading_hold": {
+          "enabled": true,
+          "kp": 1.5,
+          "max_yaw_rate": 0.6,
+          "deadband_rad": 0.0,
+          "min_linear_speed": 0.05,
+          "yaw_command_threshold": 0.001,
+          "lock_on_reset": true,
+          "max_stale_steps": 5,
+          "reengage_valid_steps": 1
+        }
+      }
+    }
+  },
+  "limitations": [
+    "Flat curve gate is FAIL \u2014 accepted release exception (6/12 across seeds 107/211/307; opposite-foot cells 0.1013-0.1022 vs 0.1000 rad/s).",
+    "Optional heading-hold outer loop (HeadingHoldCfg, default OFF, recommended sim kp=1.5) uses simulation base quaternion and is NOT real hardware IMU / state estimation; hardware deployment and IMU validation are scoped as a separate follow-up project.",
+    "Open-loop continuous slopes (10-15 deg) exhibit large yaw drift without optional heading hold; open-loop 12-15 cm stairs pass at 93.2% (0 falls).",
+    "RandomRough terrain has 2/480 falls (OL & HF) across 3 held-out seeds; extreme deterministic +/-5..6 cm rough terrain shows 7 falls.",
+    "Training recipe provenance separation: this weight comes from single checkpoint 4C3_ctrl_fork s42 18k; future training runs should use promoted recipe 4C3_s3_yaw030."
+  ],
+  "rollback_targets": {
+    "legacy_286_default_onnx": {
+      "sha256": "7ba38802e0acc1bb0ccf310ff2733908a647814b1321ecea9a432d93f00c8190",
+      "git_ref": "master (910f09b) / pre-step5 commit 9603368",
+      "backup_dir": "/home/wqq/.gemini/antigravity/brain/659b4ca6-e09a-4edb-889b-2e2f87056881/archive_g1_legacy_286_default"
+    },
+    "rough_rollback_R1_s42_18k": {
+      "checkpoint_sha256": "12caa4864c837c15766d597d6fb390698cced53ce20d32e49b98ff29d41a1581",
+      "archive_dir": "/home/wqq/.gemini/antigravity/brain/659b4ca6-e09a-4edb-889b-2e2f87056881/archive_g1_rough_R1_s42_18k"
+    },
+    "flat_precision_alternate_4C3_yaw030_s42_18k": {
+      "checkpoint_sha256": "eff559ba2a122feb01458043b5e450451f98e63ebf63068df2564cb5bd4863bd",
+      "archive_dir": "/home/wqq/.gemini/antigravity/brain/659b4ca6-e09a-4edb-889b-2e2f87056881/archive_g1_rough_4C3_yaw030_s42_18k"
+    },
+    "flat_baseline_A16_s43_18k": {
+      "checkpoint_sha256": "b40751981af3e8b82c1f324e8d56177687514675b462d014ba48a618058f09e7",
+      "archive_dir": "/home/wqq/.gemini/antigravity/brain/659b4ca6-e09a-4edb-889b-2e2f87056881/archive_g1_flat_A16_s43_18k"
+    }
   }
 }

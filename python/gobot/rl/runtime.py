@@ -614,6 +614,12 @@ class NativeLocomotionBatchBackend:
         external_commands: bool = False,
         minimum_forward_velocity: float = .3,
         minimum_moving_velocity: float = .1,
+        rel_turn_in_place_envs: float = 0.0,
+        stand_exit_turn_in_place_prob: float = 0.0,
+        turn_in_place_deadband: float = 0.2,
+        rel_low_speed_straight_envs: float = 0.0,
+        low_speed_straight_speed_min: float = 0.08,
+        low_speed_straight_speed_max: float = 0.25,
     ) -> None:
         self._require_view()
         if not hasattr(self._view, "configure_command"):
@@ -649,6 +655,8 @@ class NativeLocomotionBatchBackend:
             int(seed),
             tuple(mode_probabilities) if mode_probabilities is not None else (0.,)*6,
             bool(external_commands), float(minimum_forward_velocity), float(minimum_moving_velocity),
+            float(rel_turn_in_place_envs), float(stand_exit_turn_in_place_prob), float(turn_in_place_deadband),
+            float(rel_low_speed_straight_envs), float(low_speed_straight_speed_min), float(low_speed_straight_speed_max),
         )
 
     def command_random_state(self) -> list[str]:
@@ -694,6 +702,76 @@ class NativeLocomotionBatchBackend:
             float(run_velocity_x_min),
             float(run_velocity_x_max),
         )
+
+    def set_command_low_speed_straight_sampling(
+        self,
+        *,
+        rel_low_speed_straight_envs: float,
+        low_speed_straight_speed_min: float,
+        low_speed_straight_speed_max: float,
+    ) -> None:
+        self._require_view()
+        setter = getattr(self._view, "set_command_low_speed_straight_sampling", None)
+        if setter is None:
+            raise RuntimeError("Gobot native locomotion batch view has no low-speed straight command sampler")
+        setter(
+            float(rel_low_speed_straight_envs),
+            float(low_speed_straight_speed_min),
+            float(low_speed_straight_speed_max),
+        )
+
+    def set_command_low_speed_sampling(
+        self,
+        *,
+        rel_low_speed_envs: float,
+        mode_probabilities: Sequence[float],
+        straight_range: Sequence[float],
+        straight_backward_prob: float,
+        turn_range: Sequence[float],
+        lateral_range: Sequence[float],
+        mixed_lin_vel_x: Sequence[float],
+        mixed_lin_vel_y: Sequence[float],
+        mixed_ang_vel_z: Sequence[float],
+        min_magnitude: float,
+    ) -> None:
+        self._require_view()
+        setter = getattr(self._view, "set_command_low_speed_sampling", None)
+        if setter is None:
+            raise RuntimeError("Gobot native locomotion batch view has no low-speed mode-split command sampler")
+        setter(
+            float(rel_low_speed_envs),
+            tuple(float(v) for v in mode_probabilities),
+            (float(straight_range[0]), float(straight_range[1])),
+            float(straight_backward_prob),
+            (float(turn_range[0]), float(turn_range[1])),
+            (float(lateral_range[0]), float(lateral_range[1])),
+            (float(mixed_lin_vel_x[0]), float(mixed_lin_vel_x[1])),
+            (float(mixed_lin_vel_y[0]), float(mixed_lin_vel_y[1])),
+            (float(mixed_ang_vel_z[0]), float(mixed_ang_vel_z[1])),
+            float(min_magnitude),
+        )
+
+    def set_command_stand_exit_run_sampling(
+        self,
+        *,
+        stand_exit_run_prob: float,
+        velocity_x_range: Sequence[float],
+    ) -> None:
+        self._require_view()
+        setter = getattr(self._view, "set_command_stand_exit_run_sampling", None)
+        if setter is None:
+            raise RuntimeError("Gobot native locomotion batch view has no stand-exit run command sampler")
+        setter(
+            float(stand_exit_run_prob),
+            (float(velocity_x_range[0]), float(velocity_x_range[1])),
+        )
+
+    def set_stepping_gate_debounce(self, debounce_s: float) -> None:
+        self._require_view()
+        setter = getattr(self._view, "set_stepping_gate_debounce", None)
+        if setter is None:
+            raise RuntimeError("Gobot native locomotion batch view has no stepping gate debounce setter")
+        setter(float(debounce_s))
 
     def reset_commands(self, env_ids: Sequence[int]) -> None:
         self._require_view()

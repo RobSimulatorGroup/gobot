@@ -2,7 +2,7 @@
 import json
 from unittest.mock import patch
 import pytest
-from gobot.rl.locomotion.budget import TrainingBudget, bind_budget_window, effective_cap_hours
+from gobot.rl.locomotion.ops.budget import TrainingBudget, bind_budget_window, effective_cap_hours
 
 
 def test_window_survives_restart_and_larger_cli_limit(tmp_path):
@@ -12,7 +12,7 @@ def test_window_survives_restart_and_larger_cli_limit(tmp_path):
     assert bind_budget_window(ledger, window) == 3
     assert effective_cap_hours(ledger, 24) == 3
     assert effective_cap_hours(ledger, 2.5) == 2.5
-    with patch('gobot.rl.locomotion.budget.time.monotonic', return_value=0.) as clock:
+    with patch('gobot.rl.locomotion.ops.budget.time.monotonic', return_value=0.) as clock:
         with TrainingBudget(ledger, total_hours=24, run_hours=8) as budget:
             assert budget.remaining == 3600
             clock.return_value = 600

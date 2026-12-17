@@ -199,8 +199,16 @@ public:
                 VectorArrayView(batch_runtime_.CommandRuntime().Commands(), {EnvDim(), 3}, owner, true);
         arrays["commands"] =
                 VectorArrayView(batch_runtime_.CommandRuntime().Commands(), {EnvDim(), 3}, owner, true);
+        arrays["target_command"] =
+                VectorArrayView(batch_runtime_.CommandRuntime().TargetCommands(), {EnvDim(), 3}, owner, false);
         arrays["command_world"] =
                 VectorArrayView(batch_runtime_.CommandRuntime().WorldCommands(), {EnvDim(), 3}, owner, false);
+        arrays["command_stop_time"] =
+                VectorArrayView(batch_runtime_.CommandRuntime().StopTime(), {EnvDim()}, owner, false);
+        arrays["command_pre_stop"] =
+                VectorArrayView(batch_runtime_.CommandRuntime().PreStopCommands(), {EnvDim(), 3}, owner, false);
+        arrays["command_pre_stop_mode"] =
+                VectorArrayView(batch_runtime_.CommandRuntime().PreStopModes(), {EnvDim()}, owner, false);
         arrays["command_heading_target"] =
                 VectorArrayView(batch_runtime_.CommandRuntime().HeadingTargets(), {EnvDim()}, owner, false);
         arrays["heading_commands"] =
@@ -222,6 +230,8 @@ public:
                 VectorArrayView(batch_runtime_.CommandRuntime().ForwardEnvironmentMask(), {EnvDim()}, owner, false);
         arrays["command_is_run_env"] =
                 VectorArrayView(batch_runtime_.CommandRuntime().RunEnvironmentMask(), {EnvDim()}, owner, false);
+        arrays["command_is_turn_in_place_env"] =
+                VectorArrayView(batch_runtime_.CommandRuntime().TurnInPlaceEnvironmentMask(), {EnvDim()}, owner, false);
         arrays["command_ranges"] =
                 VectorArrayView(batch_runtime_.CommandRuntime().Ranges(), {CommandRangeDim()}, owner, true);
         arrays["step_profile_ms"] =
@@ -330,6 +340,10 @@ public:
                 VectorArrayView(batch_runtime_.TrunkHeadCollisionCounts(), {EnvDim()}, owner, false);
         arrays["foot_air_time"] =
                 VectorArrayView(batch_runtime_.FootAirTimes(), {EnvDim(), FootDim()}, owner, false);
+        arrays["foot_contact_time"] =
+                VectorArrayView(batch_runtime_.FootContactTimes(), {EnvDim(), FootDim()}, owner, false);
+        arrays["foot_stepping_gate_contact_time"] =
+                VectorArrayView(batch_runtime_.FootSteppingGateContactTimes(), {EnvDim(), FootDim()}, owner, false);
         arrays["foot_peak_height"] =
                 VectorArrayView(batch_runtime_.FootPeakHeights(), {EnvDim(), FootDim()}, owner, false);
         arrays["first_contact"] =
@@ -409,7 +423,13 @@ public:
                           const std::array<double, 6>& mode_probabilities,
                           bool external_commands,
                           double minimum_forward_velocity,
-                          double minimum_moving_velocity) {
+                          double minimum_moving_velocity,
+                          double rel_turn_in_place_envs,
+                          double stand_exit_turn_in_place_prob,
+                          double turn_in_place_deadband,
+                          double rel_low_speed_straight_envs,
+                          double low_speed_straight_speed_min,
+                          double low_speed_straight_speed_max) {
         LocomotionCommandConfig config;
         config.step_dt = step_dt;
         config.resampling_time = {
@@ -442,6 +462,13 @@ public:
         config.external_commands = external_commands;
         config.minimum_forward_velocity = minimum_forward_velocity;
         config.minimum_moving_velocity = minimum_moving_velocity;
+        config.turn_in_place_environment_ratio = rel_turn_in_place_envs;
+        config.stand_exit_turn_in_place_probability = stand_exit_turn_in_place_prob;
+        config.turn_in_place_deadband = turn_in_place_deadband;
+        config.low_speed_straight_environment_ratio = rel_low_speed_straight_envs;
+        config.low_speed_straight_speed_range = {
+                static_cast<RealType>(low_speed_straight_speed_min),
+                static_cast<RealType>(low_speed_straight_speed_max)};
         config.seed = seed;
         batch_runtime_.CommandRuntime().Configure(config);
     }
@@ -465,6 +492,59 @@ public:
                 static_cast<RealType>(rel_run_envs),
                 {static_cast<RealType>(run_velocity_x_min),
                  static_cast<RealType>(run_velocity_x_max)});
+    }
+
+    void SetCommandLowSpeedStraightSampling(double rel_low_speed_straight_envs,
+                                            double low_speed_straight_speed_min,
+                                            double low_speed_straight_speed_max) {
+        batch_runtime_.CommandRuntime().SetLowSpeedStraightSampling(
+                static_cast<RealType>(rel_low_speed_straight_envs),
+                {static_cast<RealType>(low_speed_straight_speed_min),
+                 static_cast<RealType>(low_speed_straight_speed_max)});
+    }
+
+    void SetCommandLowSpeedSampling(double rel_low_speed_envs,
+                                    const std::array<double, 4>& mode_probabilities,
+                                    const std::array<double, 2>& straight_range,
+                                    double straight_backward_prob,
+                                    const std::array<double, 2>& turn_range,
+                                    const std::array<double, 2>& lateral_range,
+                                    const std::array<double, 2>& mixed_lin_vel_x,
+                                    const std::array<double, 2>& mixed_lin_vel_y,
+                                    const std::array<double, 2>& mixed_ang_vel_z,
+                                    double min_magnitude) {
+        batch_runtime_.CommandRuntime().SetLowSpeedSampling(
+                static_cast<RealType>(rel_low_speed_envs),
+                {static_cast<RealType>(mode_probabilities[0]),
+                 static_cast<RealType>(mode_probabilities[1]),
+                 static_cast<RealType>(mode_probabilities[2]),
+                 static_cast<RealType>(mode_probabilities[3])},
+                {static_cast<RealType>(straight_range[0]),
+                 static_cast<RealType>(straight_range[1])},
+                static_cast<RealType>(straight_backward_prob),
+                {static_cast<RealType>(turn_range[0]),
+                 static_cast<RealType>(turn_range[1])},
+                {static_cast<RealType>(lateral_range[0]),
+                 static_cast<RealType>(lateral_range[1])},
+                {static_cast<RealType>(mixed_lin_vel_x[0]),
+                 static_cast<RealType>(mixed_lin_vel_x[1])},
+                {static_cast<RealType>(mixed_lin_vel_y[0]),
+                 static_cast<RealType>(mixed_lin_vel_y[1])},
+                {static_cast<RealType>(mixed_ang_vel_z[0]),
+                 static_cast<RealType>(mixed_ang_vel_z[1])},
+                static_cast<RealType>(min_magnitude));
+    }
+
+    void SetCommandStandExitRunSampling(double stand_exit_run_prob,
+                                        const std::array<double, 2>& velocity_x_range) {
+        batch_runtime_.CommandRuntime().SetStandExitRunSampling(
+                static_cast<RealType>(stand_exit_run_prob),
+                {static_cast<RealType>(velocity_x_range[0]),
+                 static_cast<RealType>(velocity_x_range[1])});
+    }
+
+    void SetSteppingGateDebounce(double debounce_s) {
+        batch_runtime_.SetSteppingGateDebounce(static_cast<RealType>(debounce_s));
     }
 
     void ResetCommands(const std::vector<std::size_t>& env_ids) {
@@ -1224,7 +1304,13 @@ void RegisterManualLocomotionBatchBindings(py::module_& module, PyAppContextClas
                  py::arg("mode_probabilities") = std::array<double, 6>{},
                  py::arg("external_commands") = false,
                  py::arg("minimum_forward_velocity") = 0.3,
-                 py::arg("minimum_moving_velocity") = 0.1)
+                 py::arg("minimum_moving_velocity") = 0.1,
+                 py::arg("rel_turn_in_place_envs") = 0.0,
+                 py::arg("stand_exit_turn_in_place_prob") = 0.0,
+                 py::arg("turn_in_place_deadband") = 0.2,
+                 py::arg("rel_low_speed_straight_envs") = 0.0,
+                 py::arg("low_speed_straight_speed_min") = 0.08,
+                 py::arg("low_speed_straight_speed_max") = 0.25)
             .def("set_command_ranges",
                  &PyLocomotionBatchView::SetCommandRanges,
                  py::arg("lin_vel_x_min"),
@@ -1238,6 +1324,30 @@ void RegisterManualLocomotionBatchBindings(py::module_& module, PyAppContextClas
                  py::arg("rel_run_envs"),
                  py::arg("run_velocity_x_min"),
                  py::arg("run_velocity_x_max"))
+            .def("set_command_low_speed_straight_sampling",
+                 &PyLocomotionBatchView::SetCommandLowSpeedStraightSampling,
+                 py::arg("rel_low_speed_straight_envs"),
+                 py::arg("low_speed_straight_speed_min"),
+                 py::arg("low_speed_straight_speed_max"))
+            .def("set_command_low_speed_sampling",
+                 &PyLocomotionBatchView::SetCommandLowSpeedSampling,
+                 py::arg("rel_low_speed_envs"),
+                 py::arg("mode_probabilities"),
+                 py::arg("straight_range"),
+                 py::arg("straight_backward_prob"),
+                 py::arg("turn_range"),
+                 py::arg("lateral_range"),
+                 py::arg("mixed_lin_vel_x"),
+                 py::arg("mixed_lin_vel_y"),
+                 py::arg("mixed_ang_vel_z"),
+                 py::arg("min_magnitude"))
+            .def("set_command_stand_exit_run_sampling",
+                 &PyLocomotionBatchView::SetCommandStandExitRunSampling,
+                 py::arg("stand_exit_run_prob"),
+                 py::arg("velocity_x_range"))
+            .def("set_stepping_gate_debounce",
+                 &PyLocomotionBatchView::SetSteppingGateDebounce,
+                 py::arg("debounce_s"))
             .def("reset_commands",
                  &PyLocomotionBatchView::ResetCommands,
                  py::arg("env_ids"))

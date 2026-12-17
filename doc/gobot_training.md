@@ -133,18 +133,18 @@ Slurm 模板位于 `scripts/cluster/`。
 `python -m` 调用。机器人配置分别放在 `examples/g1_velocity/train/` 和 `examples/go1/train/`。
 
 ```bash
-python -m gobot.rl.locomotion.assessment \
+python -m gobot.rl.locomotion.eval.assessment \
   --checkpoint logs/g1_velocity_gobot_seed42/model_final.pt \
   --terrain flat --steps 1500 --num-envs 128 --final \
   --output logs/g1_velocity_gobot_seed42/flat.json
-python -m gobot.rl.locomotion.assessment \
+python -m gobot.rl.locomotion.eval.assessment \
   --checkpoint logs/g1_velocity_gobot_seed42/model_final.pt \
   --terrain rough --steps 1000 --final \
   --output logs/g1_velocity_gobot_seed42/rough.json
-python -m gobot.rl.locomotion.record \
+python -m gobot.rl.locomotion.eval.record \
   --checkpoint logs/g1_velocity_gobot_seed42/model_final.pt \
   --output logs/g1_velocity_gobot_seed42/walk.mp4 --continuous
-python -m gobot.rl.locomotion.verify_export \
+python -m gobot.rl.locomotion.eval.verify_export \
   --checkpoint logs/g1_velocity_gobot_seed42/model_final.pt \
   --output logs/g1_velocity_gobot_seed42/policy.onnx
 ```
@@ -161,19 +161,19 @@ python -m gobot.rl.locomotion.verify_export \
 ## 日志与验证
 
 ```bash
-python -m gobot.rl.locomotion.status logs
+python -m gobot.rl.locomotion.ops.status logs
 ```
 
 需要分发源码和训练资产时，用显式源码目录打包；配置、检查点和报告路径相对于该目录：
 
 ```bash
-python -m gobot.rl.locomotion.package --source-root /path/to/gobot \
+python -m gobot.rl.locomotion.ops.package --source-root /path/to/gobot \
   --config examples/g1_velocity/train/velocity.json --output g1-training.tar.gz
 ```
 
 评估和录像的预算文件默认写入当前工作目录下的 `logs/locomotion/gpu_budget.json`，
 也可用 `--budget-file` 指定位置。仅导出 ONNX 可用 `python -m gobot.rl.export`；
-`gobot.rl.locomotion.verify_export` 还会比较真实 rollout 上的 Torch/ONNX 输出。
+`gobot.rl.locomotion.eval.verify_export` 还会比较真实 rollout 上的 Torch/ONNX 输出。
 
 `metrics.jsonl` 每次更新保存一行；rank 0 打印所有卡的统计。
 奖励和 episode 时长按实际结束的回合加权；奖励项为 episode 积分除以最长回合秒数。

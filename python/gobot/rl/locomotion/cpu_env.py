@@ -24,22 +24,48 @@ from gobot.rl.locomotion import (
     LocomotionControlCfg,
     LocomotionNoiseCfg,
     NativeLocomotionBatchBackend,
+    observation_field_slices,
     velocity_actor_observation_schema,
     velocity_critic_observation_schema,
 )
-from gobot.rl.locomotion.math import (
-    find_node_by_name,
-    quaternion_from_yaw,
-)
+from gobot.rl.common.rotations import quaternion_from_yaw
+from gobot.rl.common.scene_utils import find_node_by_name
 
 from .config import VELOCITY_REWARD_TERM_NAMES, VelocityTaskCfg
 from .gait import bound_gait_score_numpy
-from .terms import posture_std, locomotion_failure_mask
-from .curriculum import command_displacement_step, displacement_masks
-from .scene import prepare_velocity_scene
+from .gait_clock import NumpyBipedalGaitClock
+from .terms import (
+    CausalCycleVelocityTracker,
+    StraightHeadingAnchorTracker,
+    TurnInPlaceAnchorTracker,
+    gait_contact_match_reward,
+    heading_from_quat_numpy,
+    locomotion_failure_mask,
+    low_speed_velocity_tracking_kernel,
+    posture_std,
+    stepping_gate_factor,
+    turn_in_place_velocity_tracking_kernel,
+)
+from .curriculum import (
+    apply_command_curriculum,
+    command_displacement_step,
+    displacement_masks,
+    next_terrain_level_scalar,
+    running_terrain_allowed_mask,
+)
+from .scene import (
+    prepare_velocity_scene,
+    terrain_generator_config,
+    terrain_spawn_origins,
+)
+from .terrain_grid import (
+    TerrainGridSpec,
+    validate_terrain_assignments,
+)
 from .training_state import (
-    build_terrain_curriculum_state,
-    restore_terrain_curriculum_assignments,
+    build_env_training_state,
+    env_training_restore_summary,
+    restore_env_training_state,
 )
 
 _TASK_PARAM = {
@@ -126,12 +152,66 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         self._episode_returns = np.zeros(self.num_envs, dtype=np.float32)
         self.common_step_counter = 0
         self.profile_step_counter = 0
-        self._reward_term_names = VELOCITY_REWARD_TERM_NAMES + (
-            ("run_progress", "bound_gait")
-            if self.cfg_obj.training_profile == "run"
-            else ()
+        extra_reward_terms: list[str] = []
+        if self.cfg_obj.training_profile == "run":
+            extra_reward_terms.extend(("run_progress", "bound_gait"))
+        if float(self.cfg_obj.rewards.track_velocity_low_speed) != 0.0:
+            extra_reward_terms.append("track_velocity_low_speed")
+        if float(self.cfg_obj.rewards.gait_contact_match) != 0.0:
+            extra_reward_terms.append("gait_contact_match")
+        if float(self.cfg_obj.rewards.turn_in_place_anchor) != 0.0:
+            extra_reward_terms.append("turn_in_place_anchor")
+        if float(self.cfg_obj.rewards.straight_heading_anchor) != 0.0:
+            extra_reward_terms.append("straight_heading_anchor")
+        if float(self.cfg_obj.rewards.track_turn_in_place) != 0.0:
+            extra_reward_terms.append("track_turn_in_place")
+        if float(self.cfg_obj.rewards.track_velocity_cycle_mean) != 0.0:
+            extra_reward_terms.append("track_velocity_cycle_mean")
+        self._reward_term_names = VELOCITY_REWARD_TERM_NAMES + tuple(extra_reward_terms)
+        self._last_low_speed_kernel: np.ndarray | None = None
+        self._last_stepping_gate_sums: np.ndarray | None = None
+        self._last_low_speed_straight: np.ndarray | None = None
+        self._last_low_speed_straight_signed: np.ndarray | None = None
+        self._applied_low_speed_straight_prob: float | None = None
+        self._last_pure_turn_tracking: np.ndarray | None = None
+        self._last_turn_anchor_sums: np.ndarray | None = None
+        self._last_heading_anchor_sums: np.ndarray | None = None
+        self._last_turn_in_place_sums: np.ndarray | None = None
+        self._last_cycle_mean_sums: np.ndarray | None = None
+        self._last_run_launch_clock_sums: np.ndarray | None = None
+        self._turn_in_place_anchor: TurnInPlaceAnchorTracker | None = (
+            TurnInPlaceAnchorTracker(self.num_envs, backend="numpy")
+            if float(self.cfg_obj.rewards.turn_in_place_anchor) != 0.0
+            else None
+        )
+        self._straight_heading_anchor: StraightHeadingAnchorTracker | None = (
+            StraightHeadingAnchorTracker(self.num_envs, backend="numpy")
+            if float(self.cfg_obj.rewards.straight_heading_anchor) != 0.0
+            else None
+        )
+        self._cycle_velocity_tracker: CausalCycleVelocityTracker | None = (
+            CausalCycleVelocityTracker(
+                self.num_envs,
+                capacity=self.cfg_obj.rewards.cycle_mean_max_steps,
+                backend="numpy",
+            )
+            if float(self.cfg_obj.rewards.track_velocity_cycle_mean) != 0.0
+            else None
         )
         self._advance_task_time = False
+        self._gait_clock: NumpyBipedalGaitClock | None = (
+            NumpyBipedalGaitClock(
+                self.cfg_obj.gait_clock,
+                num_envs=self.num_envs,
+                step_dt=self.step_dt,
+                seed=self.seed,
+            )
+            if self.cfg_obj.gait_clock.enabled
+            else None
+        )
+        self._gait_clock_pre_step_snapshot: dict[str, Any] | None = None
+        self._gait_clock_saved_dt = np.zeros(self.num_envs, dtype=np.float32)
+        self._gait_clock_saved_feet_down = np.ones(self.num_envs, dtype=bool)
 
         self._foot_count = len(self.cfg_obj.foot_names)
         self._gait_foot_indices = self.cfg_obj.gait_foot_indices
@@ -152,11 +232,15 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             self.cfg_obj,
             context=context,
         )
-        self._terrain_config = self._read_terrain_generator_config()
-        self._spawn_origins = self._load_spawn_origins()
-        self._spawn_grid_shape = self._infer_spawn_grid_shape()
+        self._terrain_config = terrain_generator_config(self._runtime_terrain_node)
+        self._spawn_origins = terrain_spawn_origins(self._runtime_terrain_node)
+        self._terrain_grid = TerrainGridSpec.from_terrain_data(
+            self._terrain_config,
+            self._spawn_origins,
+        )
+        self._spawn_grid_shape = (self._terrain_grid.rows, self._terrain_grid.cols)
         self._initialize_spawn_assignments()
-        self._spawn_difficulties = self._spawn_difficulty_scores()
+        self._spawn_difficulties = self._terrain_grid.difficulty_scores()
         max_difficulty = max(float(np.max(self._spawn_difficulties)), 1.0e-6)
         self._spawn_levels = np.clip(self._spawn_difficulties / max_difficulty, 0.0, 1.0).astype(np.float32)
 
@@ -184,6 +268,11 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             [self._batch_link_index[name] for name in self.cfg_obj.foot_link_names],
             dtype=np.int64,
         )
+        if self.cfg_obj.capture_transitions and self.cfg_obj.state_link_names:
+            from .motion import MotionFeatureSpec
+            self._motion_spec = MotionFeatureSpec(self.cfg_obj.joint_names, self.cfg_obj.state_link_names)
+        else:
+            self._motion_spec = None
         sensor_names = [foot.height_sensor for foot in self.cfg_obj.robot.feet]
         sensor_names.extend(foot.contact_sensor for foot in self.cfg_obj.robot.feet)
         if self.cfg_obj.observations.height_scan_sensor is not None:
@@ -212,8 +301,11 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             sensor_names=self._batch_sensor_names,
         )
         self.actor_obs_schema, self.critic_obs_schema = self._make_observation_schemas()
+        self._actor_obs_slices = observation_field_slices(self.actor_obs_schema)
+        self._critic_obs_slices = observation_field_slices(self.critic_obs_schema)
         self.action_spec = self._make_action_spec()
         self.observation_spec = self.actor_obs_schema
+        self.frame_observation_spec = self.actor_obs_schema
         self.critic_observation_spec = self.critic_obs_schema
         self.num_obs = self.actor_obs_schema.dim
         self.num_privileged_obs = self.critic_obs_schema.dim
@@ -349,6 +441,8 @@ class CpuVelocityEnv(LocomotionBatchEnv):
 
     def reset_seed(self, seed: int | None) -> None:
         super().reset_seed(seed)
+        if seed is not None and getattr(self, "_gait_clock", None) is not None:
+            self._gait_clock.reset_seed(int(seed))
         if seed is not None and getattr(self, "backend", None) is not None:
             self._configure_native_command()
 
@@ -397,6 +491,22 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         self._reset_envs(env_ids, np.zeros(env_ids.size, dtype=np.int64))
         self.backend.update_command_frames()
         batch_state = self.backend.state
+        if self._gait_clock is not None:
+            feet_down = np.all(np.asarray(batch_state.foot_contact) > 0.0, axis=1)
+            dt_zero = np.zeros(self.num_envs, dtype=np.float32)
+            if self.cfg_obj.command.source == "external":
+                self._update_gait_clock_external_snapshot(
+                    dt_vec=dt_zero,
+                    feet_down=feet_down,
+                    env_ids=None if full_reset else env_ids,
+                )
+            self._gait_clock.advance(
+                self.command_b,
+                dt_zero,
+                intent=np.asarray(batch_state.target_command, dtype=np.float32),
+                feet_down=feet_down,
+                env_ids=None if full_reset else env_ids,
+            )
         actor, critic = self._build_generic_velocity_observations(batch_state)
         self._copy_obs(batch_state, actor, critic)
         obs = actor.copy()
@@ -437,6 +547,13 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         profile_marks = self._new_profile_marks()
         self.common_step_counter += 1
         self.profile_step_counter += 1
+        self._sync_low_speed_straight_sampling()
+        self._sync_low_speed_sampling()
+        self._sync_stand_exit_run_sampling()
+        motion_before = None
+        if self._motion_spec is not None:
+            from .motion import motion_features
+            motion_before = motion_features(self.locomotion_state(), spec=self._motion_spec, device="cpu")
 
         t0 = self.perf_counter()
         action_np = self._prepare_actions(actions)
@@ -486,7 +603,13 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             }
         training_stats = None
         if self.collect_training_stats:
-            from .training_log import step_statistics
+            from .ops.training_log import (
+                command_band_statistics,
+                command_step_statistics,
+                exact_low_speed_mode_statistics,
+                low_speed_kernel_statistics,
+                step_statistics,
+            )
             training_stats = {
                 "reward_terms": np.asarray(batch_state.reward_terms).copy(),
                 "metrics": step_statistics(
@@ -496,7 +619,39 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                     foot_force=np.asarray(batch_state.foot_contact_force),
                     linear_velocity=_quat_rotate_inv_batch(np.asarray(batch_state.base_linear_velocity), np.asarray(batch_state.base_quaternion)),
                     angular_velocity=_quat_rotate_inv_batch(np.asarray(batch_state.base_angular_velocity), np.asarray(batch_state.base_quaternion)), command=self.command_b),
+                "command_metrics": command_step_statistics(np, command=self.command_b),
+                "command_band_sums": command_band_statistics(np, command=self.command_b),
+                "exact_low_speed_frames": exact_low_speed_mode_statistics(np, command=self.command_b),
             }
+            if self._last_low_speed_kernel is not None:
+                reward_cfg = self.cfg_obj.rewards
+                ls_sums, ls_max = low_speed_kernel_statistics(
+                    np,
+                    command=self.command_b,
+                    kernel=self._last_low_speed_kernel,
+                    min_command=reward_cfg.low_speed_min_command,
+                    max_command=reward_cfg.low_speed_max_command,
+                )
+                training_stats["low_speed_kernel_sums"] = ls_sums
+                training_stats["low_speed_kernel_max"] = ls_max
+            if self._last_stepping_gate_sums is not None:
+                training_stats["stepping_gate_sums"] = self._last_stepping_gate_sums
+            if self._last_low_speed_straight is not None:
+                training_stats["command_low_speed_straight"] = self._last_low_speed_straight
+            if self._last_low_speed_straight_signed is not None:
+                training_stats["command_low_speed_straight_signed"] = self._last_low_speed_straight_signed
+            if self._last_pure_turn_tracking is not None:
+                training_stats["pure_turn_tracking_sums"] = self._last_pure_turn_tracking
+            if self._last_turn_anchor_sums is not None:
+                training_stats["turn_anchor_sums"] = self._last_turn_anchor_sums
+            if self._last_heading_anchor_sums is not None:
+                training_stats["heading_anchor_sums"] = self._last_heading_anchor_sums
+            if self._last_turn_in_place_sums is not None:
+                training_stats["turn_in_place_kernel_sums"] = self._last_turn_in_place_sums
+            if self._last_cycle_mean_sums is not None:
+                training_stats["cycle_mean_kernel_sums"] = self._last_cycle_mean_sums
+            if self._last_run_launch_clock_sums is not None:
+                training_stats["run_launch_clock_sums"] = self._last_run_launch_clock_sums
         self._mark_profile(profile_marks, "reward")
         log_values: dict[str, float] = {}
         if self.collect_step_extras:
@@ -552,8 +707,49 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         self._commanded_displacement += command_displacement_step(
             np.asarray(batch_state.command), np.asarray(batch_state.base_quaternion),
             (~done_envs).astype(np.float32) * self.step_dt, np)
+        time_left_before = (
+            np.asarray(batch_state.command_time_left, dtype=np.float32).copy()
+            if (
+                self._cycle_velocity_tracker is not None
+                or self._straight_heading_anchor is not None
+            )
+            and self.cfg_obj.command.source != "external"
+            else None
+        )
         self.backend.advance_commands(done_envs)
+        if time_left_before is not None:
+            time_left_after = np.asarray(batch_state.command_time_left, dtype=np.float32)
+            resampled = (~done_envs) & (
+                ((time_left_before - np.float32(self.step_dt)) <= np.float32(0.0))
+                | (time_left_after > time_left_before + np.float32(1.0e-6))
+            )
+            resampled_ids = np.flatnonzero(resampled).astype(np.int64)
+            if resampled_ids.size > 0:
+                if self._cycle_velocity_tracker is not None:
+                    self._cycle_velocity_tracker.reset(resampled_ids)
+                if self._straight_heading_anchor is not None:
+                    heading_now = heading_from_quat_numpy(batch_state.base_quaternion)
+                    self._straight_heading_anchor.on_command_change(
+                        resampled_ids,
+                        heading_now[resampled_ids],
+                    )
         self._limit_running_commands()
+        if self._gait_clock is not None:
+            dt_vec = (~done_envs).astype(np.float32) * np.float32(self.step_dt)
+            contact_now = np.asarray(batch_state.foot_contact if cached_contacts is None else cached_contacts[0])
+            feet_down = np.all(contact_now > 0.0, axis=1)
+            if self.cfg_obj.command.source == "external":
+                self._update_gait_clock_external_snapshot(
+                    dt_vec=dt_vec,
+                    feet_down=feet_down,
+                    env_ids=None,
+                )
+            self._gait_clock.advance(
+                self.command_b,
+                dt_vec,
+                intent=np.asarray(batch_state.target_command, dtype=np.float32),
+                feet_down=feet_down,
+            )
         self._mark_profile(profile_marks, "termination_reset")
         reset_done_ms = (self.perf_counter() - t0) * 1000.0
 
@@ -606,6 +802,17 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             self._state.final_observation = transition_obs
             self._state.info.update(transition_observation=transition_obs, transition_state=transition_state,
                                     final_observation=transition_obs, _final_observation=done_envs)
+            if motion_before is not None and transition_state is not None:
+                import torch
+                from .motion import motion_features
+                # For surviving envs, read the post-refresh state so joints, links, and
+                # root twist share the exact same physical timestamp (t + dt).
+                motion_after = motion_features(self.locomotion_state(), spec=self._motion_spec, device="cpu")
+                if bool(done_envs.any()):
+                    done_after = motion_features(transition_state, spec=self._motion_spec, device="cpu")
+                    done_mask = torch.as_tensor(done_envs, dtype=torch.bool).unsqueeze(-1)
+                    motion_after = torch.where(done_mask, done_after, motion_after)
+                self._state.info["motion_pair"] = torch.cat((motion_before, motion_after), dim=1)
         self.step_counter += 1
         timing = self._state.info.setdefault("timing", {})
         timing["env_step_total_ms"] = (self.perf_counter() - step_t0) * 1000.0
@@ -638,25 +845,106 @@ class CpuVelocityEnv(LocomotionBatchEnv):
 
     def _limit_running_commands(self):
         if not self.cfg_obj.running_terrain_types:
+            self._running_allowed_mask = None
             return
-        allowed = np.isin(self._spawn_type_cols, self.cfg_obj.running_terrain_types)
-        allowed &= (self._spawn_type_cols == 0) | (self._spawn_env_levels <= self.cfg_obj.max_running_terrain_level)
+        allowed = running_terrain_allowed_mask(
+            self._spawn_type_cols,
+            self._spawn_env_levels,
+            allowed_types=self.cfg_obj.running_terrain_types,
+            max_running_level=self.cfg_obj.max_running_terrain_level,
+        )
+        self._running_allowed_mask = np.asarray(allowed, dtype=bool)
         self.backend.state.command[~allowed, 0] = np.minimum(self.backend.state.command[~allowed, 0], 1.2)
-        self.backend.state.command_is_run_env[~allowed] = False
+        run_flags = self.backend.state.command_is_run_env
+        if getattr(run_flags, "flags", None) is not None and run_flags.flags.writeable:
+            run_flags[~allowed] = False
+
+    def _effective_run_env_mask(self, state=None) -> np.ndarray:
+        source = self.backend.state if state is None else state
+        mask = np.asarray(
+            getattr(source, "command_is_run_env", np.zeros(self.num_envs, dtype=bool)),
+            dtype=bool,
+        )
+        allowed = getattr(self, "_running_allowed_mask", None)
+        if allowed is not None:
+            return mask & allowed
+        return mask
+
+    def _update_gait_clock_external_snapshot(
+        self,
+        *,
+        dt_vec: np.ndarray,
+        feet_down: np.ndarray,
+        env_ids: np.ndarray | None = None,
+    ) -> None:
+        if self._gait_clock is None:
+            return
+        if env_ids is None or self._gait_clock_pre_step_snapshot is None:
+            self._gait_clock_pre_step_snapshot = self._gait_clock.snapshot()
+            self._gait_clock_saved_dt[...] = dt_vec
+            self._gait_clock_saved_feet_down[...] = feet_down
+            return
+        ids = np.asarray(env_ids, dtype=np.int64).reshape(-1)
+        if ids.size == 0:
+            return
+        current = self._gait_clock.snapshot()
+        for key, value in current.items():
+            if key == "rng_state":
+                self._gait_clock_pre_step_snapshot[key] = value
+            else:
+                self._gait_clock_pre_step_snapshot[key][ids] = value[ids]
+        self._gait_clock_saved_dt[ids] = dt_vec[ids]
+        self._gait_clock_saved_feet_down[ids] = feet_down[ids]
 
     def set_command(self, command):
         value = np.asarray(command, dtype=np.float32)
         if value.shape not in ((3,), (self.num_envs, 3)) or not np.isfinite(value).all():
             raise ValueError("command must be finite with shape (3,) or (num_envs, 3)")
+        prev_command = np.asarray(self.command_b, dtype=np.float32).copy()
+        broadcast = np.broadcast_to(value, (self.num_envs, 3)).copy()
         if self.cfg_obj.command.source == "external":
-            self.backend.set_commands(
-                range(self.num_envs),
-                commands=np.broadcast_to(value, (self.num_envs, 3)).copy(),
-                heading_targets=np.zeros(self.num_envs, dtype=np.float32),
-                time_left=np.zeros(self.num_envs, dtype=np.float32),
-            )
+            heading_targets = np.zeros(self.num_envs, dtype=np.float32)
+            time_left = np.zeros(self.num_envs, dtype=np.float32)
         else:
-            self.backend.state.command[:] = value
+            heading_targets = np.asarray(self.backend.state.command_heading_target, dtype=np.float32).copy()
+            time_left = np.asarray(self.backend.state.command_time_left, dtype=np.float32).copy()
+        self.backend.set_commands(
+            range(self.num_envs),
+            commands=broadcast,
+            heading_targets=heading_targets,
+            time_left=time_left,
+        )
+        new_command = np.asarray(self.command_b, dtype=np.float32)
+        if self._cycle_velocity_tracker is not None or self._straight_heading_anchor is not None:
+            changed_ids = np.flatnonzero(
+                np.linalg.norm(new_command - prev_command, axis=1) > np.float32(1.0e-4)
+            ).astype(np.int64)
+            if changed_ids.size > 0:
+                if self._cycle_velocity_tracker is not None:
+                    self._cycle_velocity_tracker.reset(changed_ids)
+                if self._straight_heading_anchor is not None:
+                    heading_now = heading_from_quat_numpy(self.backend.state.base_quaternion)
+                    self._straight_heading_anchor.on_command_change(
+                        changed_ids,
+                        heading_now[changed_ids],
+                    )
+        if self._gait_clock is not None and not np.array_equal(prev_command, new_command):
+            if self._gait_clock_pre_step_snapshot is not None:
+                self._gait_clock.restore(self._gait_clock_pre_step_snapshot)
+                self._gait_clock.advance(
+                    new_command,
+                    self._gait_clock_saved_dt,
+                    intent=new_command,
+                    feet_down=self._gait_clock_saved_feet_down,
+                )
+            else:
+                feet_down = np.all(np.asarray(self.backend.state.foot_contact) > 0.0, axis=1)
+                self._gait_clock.advance(
+                    new_command,
+                    0.0,
+                    intent=new_command,
+                    feet_down=feet_down,
+                )
         actor, critic = self._build_generic_velocity_observations(self.backend.state)
         self._obs, self._critic_obs = actor.copy(), critic.copy()
         np.copyto(self._state_obs_actor, self._obs)
@@ -670,10 +958,28 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             result[f"base_{key}_velocity_body"] = _quat_rotate_inv_batch(
                 np.asarray(getattr(state, f"base_{key}_velocity")), np.asarray(state.base_quaternion))
         result["base_clearance"] = state.height_scan[:, self._height_scan_dim // 2]
-        result.update(command_mode=np.asarray(state.command_mode), joint_effort=np.asarray(state.torques), foot_force=np.asarray(state.foot_contact_force), command=self.command_b,
-                      terrain_level=self._spawn_env_levels, terrain_type=self._spawn_type_cols)
+        result.update(
+            command_mode=np.asarray(state.command_mode),
+            joint_effort=np.asarray(state.torques),
+            foot_height=np.asarray(state.foot_height),
+            foot_force=np.asarray(state.foot_contact_force),
+            command=self.command_b,
+            target_command=np.asarray(state.target_command),
+            stop_time=np.asarray(state.command_stop_time),
+            pre_stop_command=np.asarray(state.command_pre_stop),
+            pre_stop_mode=np.asarray(state.command_pre_stop_mode),
+            terrain_level=self._spawn_env_levels,
+            terrain_type=self._spawn_type_cols,
+        )
         if self.cfg_obj.state_link_names:
             result["link_position"] = state.link_position[:, [self._batch_link_index[name] for name in self.cfg_obj.state_link_names]]
+        if self._gait_clock is not None:
+            result["gait_clock"] = self._gait_clock.observation()
+            result["gait_phase"] = self._gait_clock.phase.copy()
+            result["gait_weight"] = self._gait_clock.weight.copy()
+            result["gait_active"] = self._gait_clock.active.copy()
+            result["gait_from_run"] = self._gait_clock.from_run.copy()
+            result["gait_run_launch_remaining"] = self._gait_clock.run_launch_remaining.copy()
         return result
 
     @property
@@ -681,13 +987,17 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         return self._spawn_env_levels.copy(), self._spawn_type_cols.copy()
 
     def set_terrain_assignments(self, levels, types, *, fixed=False):
-        levels, types = np.asarray(levels, dtype=np.int64), np.asarray(types, dtype=np.int64)
         rows, cols = self._spawn_grid_shape
-        if levels.shape != (self.num_envs,) or types.shape != levels.shape or np.any((levels < 0) | (levels >= rows)) or np.any((types < 0) | (types >= cols)):
-            raise ValueError("terrain assignments must contain one valid cell per environment")
+        levels_np, types_np = validate_terrain_assignments(
+            levels,
+            types,
+            num_envs=self.num_envs,
+            rows=rows,
+            cols=cols,
+        )
         self._fixed_terrain_assignments = bool(fixed)
-        self._spawn_env_levels[:] = levels
-        self._spawn_type_cols[:] = types
+        self._spawn_env_levels[:] = levels_np
+        self._spawn_type_cols[:] = types_np
 
     def close(self) -> None:
         backend = getattr(self, "backend", None)
@@ -701,53 +1011,50 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         self._apply_command_curriculum()
 
     def training_state_dict(self) -> dict[str, Any]:
-        return {
-            "version": 3,
-            "backend": "mujoco-cpu",
-            "num_envs": self.num_envs,
-            "common_step_counter": int(self.common_step_counter),
-            "training_profile": self.cfg_obj.training_profile,
-            "profile_step_counter": int(self.profile_step_counter),
-            "terrain_curriculum": build_terrain_curriculum_state(
-                self._spawn_env_levels,
-                self._spawn_type_cols,
-                rows=self._spawn_grid_shape[0],
-                cols=self._spawn_grid_shape[1],
-            ),
+        extra: dict[str, Any] = {
             "rng_state": self._rng.bit_generator.state,
             "command_rng_state": self.backend.command_random_state(),
         }
+        if self._gait_clock is not None:
+            extra["gait_clock_state"] = self._gait_clock.state_dict()
+        return build_env_training_state(
+            backend="mujoco-cpu",
+            num_envs=self.num_envs,
+            common_step_counter=self.common_step_counter,
+            training_profile=self.cfg_obj.training_profile,
+            profile_step_counter=self.profile_step_counter,
+            levels=self._spawn_env_levels,
+            terrain_types=self._spawn_type_cols,
+            rows=self._spawn_grid_shape[0],
+            cols=self._spawn_grid_shape[1],
+            extra=extra,
+        )
 
     def load_training_state_dict(self, state: Mapping[str, Any]) -> dict[str, Any]:
-        for key, expected in (("version", 3), ("backend", "mujoco-cpu"),
-                              ("num_envs", self.num_envs), ("training_profile", self.cfg_obj.training_profile)):
-            if state.get(key) != expected:
-                raise RuntimeError(f"checkpoint {key} does not match the environment")
-        self.profile_step_counter = int(state["profile_step_counter"])
-        self.set_training_progress(int(state["common_step_counter"]))
-        terrain_state = state["terrain_curriculum"]
-        if not isinstance(terrain_state, Mapping):
-            raise ValueError("checkpoint requires terrain curriculum state")
-
         rows, cols = self._spawn_grid_shape
-        levels, terrain_types = restore_terrain_curriculum_assignments(
-            terrain_state,
-            self._spawn_env_levels,
-            self._spawn_type_cols,
+        restored = restore_env_training_state(
+            state,
+            backend="mujoco-cpu",
+            num_envs=self.num_envs,
+            training_profile=self.cfg_obj.training_profile,
+            current_levels=self._spawn_env_levels,
+            current_types=self._spawn_type_cols,
             rows=rows,
             cols=cols,
         )
-        np.copyto(self._spawn_env_levels, levels)
-        np.copyto(self._spawn_type_cols, terrain_types)
+        self.profile_step_counter = restored.profile_step_counter
+        self.set_training_progress(restored.common_step_counter)
+        np.copyto(self._spawn_env_levels, restored.levels)
+        np.copyto(self._spawn_type_cols, restored.terrain_types)
         self._rng.bit_generator.state = dict(state["rng_state"])
         self.backend.restore_command_random_state(state["command_rng_state"])
+        if self._gait_clock is not None and "gait_clock_state" in state:
+            self._gait_clock.load_state_dict(state["gait_clock_state"])
         self.reset()
-        return {
-            "common_step_counter": int(self.common_step_counter),
-            "profile_curriculum": "exact",
-            "terrain_curriculum": "exact",
-            "mean_terrain_level": float(np.mean(self._spawn_env_levels)),
-        }
+        return env_training_restore_summary(
+            restored,
+            mean_terrain_level=float(np.mean(self._spawn_env_levels)),
+        )
 
     def _step_log_info(self, batch_state: Any, reset_reason: np.ndarray, log_values: Mapping[str, float]) -> dict[str, np.ndarray]:
         command = np.asarray(batch_state.command, dtype=np.float32)
@@ -778,41 +1085,49 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             "/velocity/command_vy": np.asarray(float(np.mean(command[:, 1])), dtype=np.float32),
             "/velocity/command_yaw": np.asarray(float(np.mean(command[:, 2])), dtype=np.float32),
             "/velocity/run_env_ratio": np.asarray(
-                float(np.mean(self.backend.state.command_is_run_env)), dtype=np.float32
+                float(np.mean(self._effective_run_env_mask())), dtype=np.float32
             ),
         }
 
     def _make_observation_schemas(self) -> tuple[ObservationSpec, ObservationSpec]:
+        obs_cfg = self.cfg_obj.observations
+        actor_height_dim = self._height_scan_dim if obs_cfg.include_height_scan else 0
+        critic_height_dim = (
+            self._height_scan_dim if obs_cfg.resolved_critic_include_height_scan else 0
+        )
+        include_gait_clock = bool(self.cfg_obj.gait_clock.enabled)
         return (
-            velocity_actor_observation_schema(self.num_actions, self._height_scan_dim if self.cfg_obj.observations.include_height_scan else 0),
-            velocity_critic_observation_schema(self.num_actions, self._height_scan_dim if self.cfg_obj.observations.include_height_scan else 0, self._foot_count),
+            velocity_actor_observation_schema(
+                self.num_actions,
+                actor_height_dim,
+                include_base_lin_vel=obs_cfg.include_base_lin_vel,
+                include_gait_clock=include_gait_clock,
+            ),
+            velocity_critic_observation_schema(
+                self.num_actions,
+                critic_height_dim,
+                self._foot_count,
+                include_gait_clock=include_gait_clock,
+            ),
         )
 
     def _apply_actor_obs_noise(self, obs: np.ndarray) -> np.ndarray:
         obs = np.asarray(obs, dtype=np.float32).copy()
-        offset = 0
-        obs[:, offset : offset + 3] = self._obs_noise(obs[:, offset : offset + 3], "base_lin_vel", corrupt=True)
-        offset += 3
-        obs[:, offset : offset + 3] = self._obs_noise(obs[:, offset : offset + 3], "base_ang_vel", corrupt=True)
-        offset += 3
-        obs[:, offset : offset + 3] = self._obs_noise(obs[:, offset : offset + 3], "projected_gravity", corrupt=True)
-        offset += 3
-        obs[:, offset : offset + self.num_actions] = self._obs_noise(
-            obs[:, offset : offset + self.num_actions],
-            "joint_pos",
-            corrupt=True,
-        )
-        offset += self.num_actions
-        obs[:, offset : offset + self.num_actions] = self._obs_noise(
-            obs[:, offset : offset + self.num_actions],
-            "joint_vel",
-            corrupt=True,
-        )
-        offset += self.num_actions * 2 + 3
-        if self._height_scan_dim > 0 and self.cfg_obj.observations.include_height_scan:
+        for field_name, noise_key in (
+            ("base_lin_vel_b", "base_lin_vel"),
+            ("base_ang_vel_b", "base_ang_vel"),
+            ("projected_gravity", "projected_gravity"),
+            ("joint_pos_rel", "joint_pos"),
+            ("joint_vel", "joint_vel"),
+        ):
+            section = self._actor_obs_slices.get(field_name)
+            if section is not None:
+                obs[:, section] = self._obs_noise(obs[:, section], noise_key, corrupt=True)
+        height_section = self._actor_obs_slices.get("height_scan")
+        if height_section is not None:
             scale = max(self.cfg_obj.observations.terrain_scan_max_distance, 1.0e-6)
-            height = obs[:, offset : offset + self._height_scan_dim] * scale
-            obs[:, offset : offset + self._height_scan_dim] = self._obs_noise(
+            height = obs[:, height_section] * scale
+            obs[:, height_section] = self._obs_noise(
                 height,
                 "height_scan",
                 corrupt=True,
@@ -975,6 +1290,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         state.pose_std_walking[:] = 1.0
         state.pose_std_running[:] = 1.0
         reward_cfg = self.cfg_obj.rewards
+        self.backend.set_stepping_gate_debounce(reward_cfg.stepping_gate_debounce_s)
         standing = self._pose_std_array(reward_cfg.pose_std_standing)
         walking = self._pose_std_array(reward_cfg.pose_std_walking)
         running = self._pose_std_array(reward_cfg.pose_std_running)
@@ -1031,54 +1347,109 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             external_commands=command_cfg.source == "external",
             minimum_forward_velocity=command_cfg.minimum_forward_velocity,
             minimum_moving_velocity=command_cfg.minimum_moving_velocity,
+            rel_turn_in_place_envs=command_cfg.rel_turn_in_place_envs,
+            stand_exit_turn_in_place_prob=command_cfg.stand_exit_turn_in_place_prob,
+            turn_in_place_deadband=command_cfg.turn_in_place_deadband,
+            rel_low_speed_straight_envs=self._effective_low_speed_straight_prob(),
+            low_speed_straight_speed_min=command_cfg.low_speed_straight_speed_range[0],
+            low_speed_straight_speed_max=command_cfg.low_speed_straight_speed_range[1],
         )
+        self._applied_low_speed_straight_prob = self._effective_low_speed_straight_prob()
+        self._applied_low_speed_prob = None
+        self._sync_low_speed_sampling(force=True)
+        self._applied_stand_exit_run_prob = None
+        self._sync_stand_exit_run_sampling(force=True)
         self._apply_command_curriculum()
 
-    def _read_terrain_generator_config(self) -> dict[str, Any]:
-        config = self._runtime_terrain_node.generator_config
-        properties = config.get("properties", config)
-        if not isinstance(properties, Mapping):
-            raise RuntimeError("Gobot scene terrain generator metadata is invalid")
-        return dict(properties)
+    def _effective_low_speed_straight_prob(self) -> float:
+        command_cfg = self.cfg_obj.command
+        prob = float(command_cfg.rel_low_speed_straight_envs)
+        if prob <= 0.0:
+            return 0.0
+        if (
+            command_cfg.low_speed_straight_start_step > 0
+            and self.common_step_counter < command_cfg.low_speed_straight_start_step
+        ):
+            return 0.0
+        return prob
 
-    def _load_spawn_origins(self) -> np.ndarray:
-        terrain = self._runtime_terrain_node
-        origins = np.asarray(getattr(terrain, "spawn_origins", []), dtype=np.float64)
-        if origins.ndim != 2 or origins.shape[1] != 3 or origins.shape[0] == 0:
-            return np.zeros((1, 3), dtype=np.float64)
-        return origins
+    def _sync_low_speed_straight_sampling(self, *, force: bool = False) -> None:
+        if not hasattr(self, "backend"):
+            return
+        prob = self._effective_low_speed_straight_prob()
+        if not force and self._applied_low_speed_straight_prob == prob:
+            return
+        speed_lo, speed_hi = self.cfg_obj.command.low_speed_straight_speed_range
+        self.backend.set_command_low_speed_straight_sampling(
+            rel_low_speed_straight_envs=prob,
+            low_speed_straight_speed_min=speed_lo,
+            low_speed_straight_speed_max=speed_hi,
+        )
+        self._applied_low_speed_straight_prob = prob
 
-    def _infer_spawn_grid_shape(self) -> tuple[int, int]:
-        unique_x = np.unique(np.round(self._spawn_origins[:, 0], 6))
-        unique_y = np.unique(np.round(self._spawn_origins[:, 1], 6))
-        if unique_x.size * unique_y.size == self._spawn_origins.shape[0]:
-            return (int(unique_x.size), int(unique_y.size))
-        return (int(self._spawn_origins.shape[0]), 1)
+    def _effective_low_speed_prob(self) -> float:
+        command_cfg = self.cfg_obj.command
+        prob = float(command_cfg.rel_low_speed_envs)
+        if prob <= 0.0:
+            return 0.0
+        if (
+            command_cfg.low_speed_start_step > 0
+            and self.common_step_counter < command_cfg.low_speed_start_step
+        ):
+            return 0.0
+        return prob
 
-    @staticmethod
-    def _proportional_counts(count: int, proportions: Sequence[float]) -> np.ndarray:
-        proportions_np = np.asarray(proportions, dtype=np.float64).reshape(-1)
-        if proportions_np.size == 0:
-            return np.zeros((0,), dtype=np.int64)
-        proportions_np = np.maximum(proportions_np, 0.0)
-        if not np.any(proportions_np > 0.0):
-            proportions_np[:] = 1.0
-        proportions_np /= np.sum(proportions_np)
-        if count >= proportions_np.size:
-            counts = np.ones(proportions_np.size, dtype=np.int64)
-            remaining = int(count) - proportions_np.size
-        else:
-            counts = np.zeros(proportions_np.size, dtype=np.int64)
-            remaining = int(count)
-        if remaining > 0:
-            ideal = proportions_np * remaining
-            floor = np.floor(ideal).astype(np.int64)
-            counts += floor
-            leftover = remaining - int(np.sum(floor))
-            if leftover > 0:
-                order = np.argsort(-(ideal - floor))
-                counts[order[:leftover]] += 1
-        return counts
+    def _sync_low_speed_sampling(self, *, force: bool = False) -> None:
+        if not hasattr(self, "backend"):
+            return
+        prob = self._effective_low_speed_prob()
+        if not force and getattr(self, "_applied_low_speed_prob", None) == prob:
+            return
+        command_cfg = self.cfg_obj.command
+        if prob <= 0.0 and not hasattr(getattr(self.backend, "_view", None), "set_command_low_speed_sampling"):
+            self._applied_low_speed_prob = 0.0
+            return
+        self.backend.set_command_low_speed_sampling(
+            rel_low_speed_envs=prob,
+            mode_probabilities=command_cfg.low_speed_mode_probabilities,
+            straight_range=command_cfg.low_speed_straight_range,
+            straight_backward_prob=command_cfg.low_speed_straight_backward_prob,
+            turn_range=command_cfg.low_speed_turn_range,
+            lateral_range=command_cfg.low_speed_lateral_range,
+            mixed_lin_vel_x=command_cfg.low_speed_mixed_lin_vel_x,
+            mixed_lin_vel_y=command_cfg.low_speed_mixed_lin_vel_y,
+            mixed_ang_vel_z=command_cfg.low_speed_mixed_ang_vel_z,
+            min_magnitude=command_cfg.low_speed_min_magnitude,
+        )
+        self._applied_low_speed_prob = prob
+
+    def _effective_stand_exit_run_prob(self) -> float:
+        command_cfg = self.cfg_obj.command
+        prob = float(command_cfg.stand_exit_run_prob)
+        if prob <= 0.0:
+            return 0.0
+        if (
+            command_cfg.stand_exit_run_start_step > 0
+            and self.common_step_counter < command_cfg.stand_exit_run_start_step
+        ):
+            return 0.0
+        return prob
+
+    def _sync_stand_exit_run_sampling(self, *, force: bool = False) -> None:
+        if not hasattr(self, "backend"):
+            return
+        prob = self._effective_stand_exit_run_prob()
+        if not force and getattr(self, "_applied_stand_exit_run_prob", None) == prob:
+            return
+        command_cfg = self.cfg_obj.command
+        if prob <= 0.0 and not hasattr(getattr(self.backend, "_view", None), "set_command_stand_exit_run_sampling"):
+            self._applied_stand_exit_run_prob = 0.0
+            return
+        self.backend.set_command_stand_exit_run_sampling(
+            stand_exit_run_prob=prob,
+            velocity_x_range=command_cfg.stand_exit_run_velocity_x,
+        )
+        self._applied_stand_exit_run_prob = prob
 
     def _initialize_spawn_assignments(self) -> None:
         rows, cols = self._spawn_grid_shape
@@ -1089,51 +1460,25 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             self._spawn_type_cols[:] = rng.integers(0, cols, size=self.num_envs).astype(np.int64)
             self._spawn_env_levels[:] = rng.integers(0, rows, size=self.num_envs).astype(np.int64)
             return
-        sub_terrains = self._terrain_config.get("sub_terrains", [])
-        proportions = [
-            float(sub_cfg.get("proportion", 1.0))
-            for sub_cfg in sub_terrains[:cols]
-            if isinstance(sub_cfg, Mapping)
-        ]
-        type_counts = self._proportional_counts(
+        self._spawn_type_cols[:] = self._terrain_grid.assign_curriculum_types(
             self.num_envs,
-            proportions if len(proportions) == cols else [1.0] * cols,
+            fallback="proportional",
+            proportions=self.cfg_obj.terrain_type_proportions,
         )
-        types = np.repeat(np.arange(cols, dtype=np.int64), type_counts)
-        if types.size < self.num_envs:
-            types = np.pad(types, (0, self.num_envs - types.size), mode="wrap")
-        self._spawn_type_cols[:] = types[: self.num_envs]
         max_init_level_cfg = self.cfg_obj.max_init_terrain_level
         max_init_level = rows - 1 if max_init_level_cfg is None else min(int(max_init_level_cfg), rows - 1)
         self._spawn_env_levels[:] = rng.integers(0, max_init_level + 1, size=self.num_envs).astype(np.int64)
 
-    def _spawn_difficulty_scores(self) -> np.ndarray:
-        rows, cols = self._spawn_grid_shape
-        if rows > 0 and cols > 0 and rows * cols == self._spawn_origins.shape[0]:
-            return np.repeat(np.arange(rows, dtype=np.float32), cols)
-        return np.zeros(self._spawn_origins.shape[0], dtype=np.float32)
-
-    def _terrain_patch_size(self) -> tuple[float, float]:
-        patch_size = np.asarray(
-            self._terrain_config.get("patch_size", (8.0, 8.0)),
-            dtype=np.float64,
-        ).reshape(-1)
-        if patch_size.size != 2 or not np.all(np.isfinite(patch_size)):
-            raise RuntimeError("Gobot scene terrain generator has an invalid patch_size")
-        return (float(patch_size[0]), float(patch_size[1]))
-
     def _terrain_out_of_bounds(self, state: Any) -> np.ndarray:
         if not self.cfg_obj.terrain_out_of_bounds:
             return np.zeros((self.num_envs,), dtype=bool)
-        buffer = float(self.cfg_obj.terrain_distance_buffer)
         base_pos = np.asarray(state.base_position, dtype=np.float32)
         if base_pos.shape[0] != self.num_envs or base_pos.shape[1] < 2:
             return np.zeros((self.num_envs,), dtype=bool)
-        rows, cols = self._spawn_grid_shape
-        patch_x, patch_y = self._terrain_patch_size()
-        border = float(self._terrain_config.get("border_width", 0.0))
-        limit_x = max(0.0, 0.5 * rows * patch_x + border - buffer)
-        limit_y = max(0.0, 0.5 * cols * patch_y + border - buffer)
+        limit_x, limit_y = self._terrain_grid.bounds_limits(
+            self.cfg_obj.terrain_distance_buffer,
+            require_finite=True,
+        )
         return (np.abs(base_pos[:, 0]) > limit_x) | (np.abs(base_pos[:, 1]) > limit_y)
 
     def _sample_spawn_index(self, env_id: int) -> int:
@@ -1145,29 +1490,15 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         return int(env_id % self._spawn_origins.shape[0])
 
     def _apply_command_curriculum(self) -> None:
-        ranges = self.cfg_obj.command.ranges
-        progress = int(self.common_step_counter)
-        current_stage = 0
-        for index, stage in enumerate(self.cfg_obj.command_curriculum):
-            if progress < stage.step:
-                continue
-            current_stage = index
-            if stage.lin_vel_x is not None:
-                ranges.lin_vel_x = stage.lin_vel_x
-            if stage.lin_vel_y is not None:
-                ranges.lin_vel_y = stage.lin_vel_y
-            if stage.ang_vel_z is not None:
-                ranges.ang_vel_z = stage.ang_vel_z
-        run_stage = 0
-        for index, stage in enumerate(self.cfg_obj.run_command_curriculum):
-            if self.profile_step_counter < int(stage.step):
-                continue
-            run_stage = index
-            if stage.run_velocity_x is not None:
-                self.cfg_obj.command.run_velocity_x = stage.run_velocity_x
-        self._current_command_stage = current_stage
-        self._current_run_command_stage = run_stage
+        self._current_command_stage, self._current_run_command_stage = apply_command_curriculum(
+            self.cfg_obj.command,
+            self.cfg_obj.command_curriculum,
+            self.cfg_obj.run_command_curriculum,
+            common_step_counter=self.common_step_counter,
+            profile_step_counter=self.profile_step_counter,
+        )
         if hasattr(self, "backend"):
+            ranges = self.cfg_obj.command.ranges
             self.backend.set_command_ranges(
                 lin_vel_x=ranges.lin_vel_x,
                 lin_vel_y=ranges.lin_vel_y,
@@ -1178,12 +1509,30 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 run_velocity_x_min=self.cfg_obj.command.run_velocity_x[0],
                 run_velocity_x_max=self.cfg_obj.command.run_velocity_x[1],
             )
+            self._sync_low_speed_straight_sampling()
+            self._sync_low_speed_sampling()
+            self._sync_stand_exit_run_sampling()
 
     def _reset_all(self):
         env_ids = np.arange(self.num_envs, dtype=np.int64)
         self._reset_envs(env_ids, np.zeros(self.num_envs, dtype=np.int64))
         self.backend.update_command_frames()
         batch_state = self.backend.state
+        if self._gait_clock is not None:
+            feet_down = np.all(np.asarray(batch_state.foot_contact) > 0.0, axis=1)
+            dt_zero = np.zeros(self.num_envs, dtype=np.float32)
+            if self.cfg_obj.command.source == "external":
+                self._update_gait_clock_external_snapshot(
+                    dt_vec=dt_zero,
+                    feet_down=feet_down,
+                    env_ids=None,
+                )
+            self._gait_clock.advance(
+                self.command_b,
+                dt_zero,
+                intent=np.asarray(batch_state.target_command, dtype=np.float32),
+                feet_down=feet_down,
+            )
         self._run_task_runtime(advance_time=False)
         obs = np.asarray(batch_state.actor_obs, dtype=np.float32).copy()
         critic = np.asarray(batch_state.critic_obs, dtype=np.float32).copy()
@@ -1212,32 +1561,69 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         last_action = np.asarray(state.last_action, dtype=np.float32)
         command = np.asarray(state.command, dtype=np.float32)
         default_joint_position = np.asarray(state.default_joint_position, dtype=np.float32).reshape(1, -1)
-        actor_parts = [
-            lin_vel,
-            ang_vel,
-            gravity,
-            joint_pos - default_joint_position,
-            joint_vel,
-            last_action,
-            command,
-        ]
+        joint_pos_rel = joint_pos - default_joint_position
         height_scan = np.asarray(state.height_scan, dtype=np.float32)
-        if height_scan.shape[1] > 0 and self.cfg_obj.observations.include_height_scan:
-            actor_parts.append(height_scan * height_scan_scale)
-        actor_obs = np.concatenate(actor_parts, axis=1).astype(np.float32, copy=False)
+        scaled_height = height_scan * height_scan_scale if height_scan.shape[1] > 0 else None
+
+        actor_slices = getattr(self, "_actor_obs_slices", None)
+        critic_slices = getattr(self, "_critic_obs_slices", None)
+        if actor_slices is None or critic_slices is None:
+            obs_cfg = self.cfg_obj.observations
+            h_dim = int(height_scan.shape[1])
+            foot_count = int(np.asarray(state.foot_height).shape[1])
+            actor_schema = velocity_actor_observation_schema(
+                self.num_actions,
+                h_dim if obs_cfg.include_height_scan else 0,
+                include_base_lin_vel=obs_cfg.include_base_lin_vel,
+            )
+            critic_schema = velocity_critic_observation_schema(
+                self.num_actions,
+                h_dim if obs_cfg.resolved_critic_include_height_scan else 0,
+                foot_count,
+            )
+            actor_slices = observation_field_slices(actor_schema)
+            critic_slices = observation_field_slices(critic_schema)
+            actor_dim, critic_dim = actor_schema.dim, critic_schema.dim
+        else:
+            actor_dim, critic_dim = self.num_obs, self.num_privileged_obs
+
+        actor_obs = np.empty((self.num_envs, actor_dim), dtype=np.float32)
+        if "base_lin_vel_b" in actor_slices:
+            actor_obs[:, actor_slices["base_lin_vel_b"]] = lin_vel
+        actor_obs[:, actor_slices["base_ang_vel_b"]] = ang_vel
+        actor_obs[:, actor_slices["projected_gravity"]] = gravity
+        actor_obs[:, actor_slices["joint_pos_rel"]] = (
+            joint_pos_rel + np.asarray(state.encoder_bias, dtype=np.float32)
+        )
+        actor_obs[:, actor_slices["joint_vel"]] = joint_vel
+        actor_obs[:, actor_slices["last_action"]] = last_action
+        actor_obs[:, actor_slices["command"]] = command
+        gait_clock_obs = self._gait_clock.observation() if self._gait_clock is not None else None
+        if "gait_clock" in actor_slices and gait_clock_obs is not None:
+            actor_obs[:, actor_slices["gait_clock"]] = gait_clock_obs
+        if "height_scan" in actor_slices and scaled_height is not None:
+            actor_obs[:, actor_slices["height_scan"]] = scaled_height
+
         contact, force = (state.foot_contact, state.foot_contact_force) if contacts is None else contacts
         contact_force_log = np.sign(force) * np.log1p(np.abs(force))
-        critic_obs = np.concatenate(
-            [
-                actor_obs,
-                np.asarray(state.foot_height, dtype=np.float32),
-                np.asarray(state.foot_air_time, dtype=np.float32),
-                np.asarray(contact, dtype=np.float32),
-                np.asarray(contact_force_log, dtype=np.float32).reshape(self.num_envs, -1),
-            ],
-            axis=1,
-        ).astype(np.float32, copy=False)
-        actor_obs[:, 9:9 + self.num_actions] += np.asarray(state.encoder_bias, dtype=np.float32)
+        critic_obs = np.empty((self.num_envs, critic_dim), dtype=np.float32)
+        critic_obs[:, critic_slices["base_lin_vel_b"]] = lin_vel
+        critic_obs[:, critic_slices["base_ang_vel_b"]] = ang_vel
+        critic_obs[:, critic_slices["projected_gravity"]] = gravity
+        critic_obs[:, critic_slices["joint_pos_rel"]] = joint_pos_rel
+        critic_obs[:, critic_slices["joint_vel"]] = joint_vel
+        critic_obs[:, critic_slices["last_action"]] = last_action
+        critic_obs[:, critic_slices["command"]] = command
+        if "gait_clock" in critic_slices and gait_clock_obs is not None:
+            critic_obs[:, critic_slices["gait_clock"]] = gait_clock_obs
+        if "height_scan" in critic_slices and scaled_height is not None:
+            critic_obs[:, critic_slices["height_scan"]] = scaled_height
+        critic_obs[:, critic_slices["foot_height"]] = np.asarray(state.foot_height, dtype=np.float32)
+        critic_obs[:, critic_slices["foot_air_time"]] = np.asarray(state.foot_air_time, dtype=np.float32)
+        critic_obs[:, critic_slices["foot_contact"]] = np.asarray(contact, dtype=np.float32)
+        critic_obs[:, critic_slices["foot_contact_forces_log"]] = (
+            np.asarray(contact_force_log, dtype=np.float32).reshape(self.num_envs, -1)
+        )
         return actor_obs, critic_obs
 
     def _run_velocity_task_numpy(self) -> None:
@@ -1311,9 +1697,62 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         soft_landing = np.sum(np.asarray(state.landing_force, dtype=np.float32), axis=1)
 
         terms = self._zero_reward_terms(state)
-        linear_tracking,yaw_tracking = np.exp(-lin_error/lin_vel_std2),np.exp(-ang_error/ang_vel_std2)
+        stepping_gate = None
+        self._last_stepping_gate_sums = None
+        if reward_cfg.stepping_gate_time is not None:
+            debounce_active = (
+                reward_cfg.stepping_gate_debounce_s > 0.0
+                and (
+                    reward_cfg.stepping_gate_debounce_start_step <= 0
+                    or self.common_step_counter > reward_cfg.stepping_gate_debounce_start_step
+                )
+            )
+            foot_contact_time = np.asarray(
+                state.foot_stepping_gate_contact_time if debounce_active else state.foot_contact_time,
+                dtype=np.float32,
+            )
+            stepping_gate = stepping_gate_factor(
+                np,
+                command=command,
+                foot_contact_time=foot_contact_time,
+                gate_time=reward_cfg.stepping_gate_time,
+                min_command=reward_cfg.stepping_gate_min_command,
+                max_command=reward_cfg.stepping_gate_max_command,
+            )
+            if self.collect_training_stats:
+                from .ops.training_log import stepping_gate_statistics
+                self._last_stepping_gate_sums = stepping_gate_statistics(
+                    np,
+                    command=command,
+                    foot_contact_time=foot_contact_time,
+                    gate_time=reward_cfg.stepping_gate_time,
+                    min_command=reward_cfg.stepping_gate_min_command,
+                    max_command=reward_cfg.stepping_gate_max_command,
+                    stepping_gate=stepping_gate,
+                )
+        linear_tracking = np.exp(-lin_error / lin_vel_std2)
+        if reward_cfg.yaw_vel_std is None:
+            yaw_tracking = np.exp(-ang_error / ang_vel_std2)
+        else:
+            yaw_vel_std2 = max(float(reward_cfg.yaw_vel_std) ** 2, 1.0e-6)
+            roll_pitch_error = np.sum(np.square(ang_vel[:, :2]), axis=1)
+            yaw_error = np.square(command[:, 2] - ang_vel[:, 2])
+            yaw_tracking = np.exp(-(roll_pitch_error / ang_vel_std2 + yaw_error / yaw_vel_std2))
+        if stepping_gate is not None:
+            linear_tracking = linear_tracking * stepping_gate
+            yaw_tracking = yaw_tracking * stepping_gate
         self._set_reward_term(terms, "track_linear_velocity", weights[0] * linear_tracking)
-        self._set_reward_term(terms, "track_angular_velocity", weights[1] * yaw_tracking)
+        track_ang_reward = weights[1] * yaw_tracking
+        self._set_reward_term(terms, "track_angular_velocity", track_ang_reward)
+        self._last_pure_turn_tracking = None
+        if getattr(self, "collect_training_stats", False):
+            from .ops.training_log import pure_turn_tracking_statistics
+            self._last_pure_turn_tracking = pure_turn_tracking_statistics(
+                np,
+                command=command,
+                angular_velocity_body=ang_vel,
+                track_angular_reward=track_ang_reward,
+            )
         self._set_reward_term(terms, "upright", weights[2] * np.exp(-upright_error / upright_std2))
         self._set_reward_term(terms, "pose", weights[3] * np.exp(-pose_error))
         self._set_reward_term(terms, "body_ang_vel", weights[4] * np.sum(np.square(body_ang_vel[:, :2]), axis=1))
@@ -1335,10 +1774,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             "trunk_head_collision",
             weights[15] * np.asarray(state.trunk_head_collision_count, dtype=np.float32),
         )
-        run_mask = np.asarray(
-            getattr(state, "command_is_run_env", np.zeros(self.num_envs, dtype=bool)),
-            dtype=bool,
-        )
+        run_mask = self._effective_run_env_mask(state)
         if "run_progress" in self._reward_term_names:
             progress_index = self._reward_term_names.index("run_progress")
             run_progress = np.clip(
@@ -1370,6 +1806,244 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 trot_penalty=reward_cfg.bound_gait_trot_penalty,
             )
             self._set_reward_term(terms, "bound_gait", weights[gait_index] * gait_score)
+        self._last_low_speed_kernel = None
+        if "track_velocity_low_speed" in self._reward_term_names:
+            low_speed_index = self._reward_term_names.index("track_velocity_low_speed")
+            low_speed_kernel = low_speed_velocity_tracking_kernel(
+                np,
+                command=command,
+                linear_velocity_body=lin_vel,
+                angular_velocity_body=ang_vel,
+                lin_std=reward_cfg.low_speed_lin_vel_std,
+                yaw_std=reward_cfg.low_speed_ang_vel_std,
+                min_command=reward_cfg.low_speed_min_command,
+                max_command=reward_cfg.low_speed_max_command,
+                combine=reward_cfg.low_speed_combine,
+            )
+            if stepping_gate is not None:
+                low_speed_kernel = low_speed_kernel * stepping_gate
+            self._set_reward_term(
+                terms,
+                "track_velocity_low_speed",
+                weights[low_speed_index] * low_speed_kernel,
+            )
+            self._last_low_speed_kernel = low_speed_kernel
+        self._last_run_launch_clock_sums = None
+        if "gait_contact_match" in self._reward_term_names and self._gait_clock is not None:
+            gait_match_index = self._reward_term_names.index("gait_contact_match")
+            gait_weight, gait_swing, gait_progress = self._gait_clock.schedule()
+            use_debounced = (
+                bool(reward_cfg.gait_contact_use_debounced)
+                and reward_cfg.stepping_gate_debounce_s > 0.0
+                and (
+                    reward_cfg.stepping_gate_debounce_start_step <= 0
+                    or self.common_step_counter > reward_cfg.stepping_gate_debounce_start_step
+                )
+            )
+            match_contact_time = np.asarray(
+                state.foot_stepping_gate_contact_time if use_debounced else state.foot_contact_time,
+                dtype=np.float32,
+            )
+            gait_match = gait_contact_match_reward(
+                np,
+                foot_contact_time=match_contact_time,
+                weight=gait_weight,
+                swing=gait_swing,
+                progress=gait_progress,
+                stance_lift_penalty=reward_cfg.gait_stance_lift_penalty,
+                swing_contact_penalty=reward_cfg.gait_swing_contact_penalty,
+                swing_contact_grace=reward_cfg.gait_swing_contact_grace,
+            )
+            weighted_gait_match = weights[gait_match_index] * gait_match
+            self._set_reward_term(
+                terms,
+                "gait_contact_match",
+                weighted_gait_match,
+            )
+            if self.collect_training_stats:
+                launch_f = (self._gait_clock.run_launch_remaining > np.float32(1.0e-6)).astype(np.float32)
+                run_thr = self.cfg_obj.gait_clock.run_speed
+                vx_gt_run = (
+                    float((self.command_b[:, 0] > np.float32(run_thr)).sum())
+                    if run_thr is not None
+                    else 0.0
+                )
+                self._last_run_launch_clock_sums = np.asarray(
+                    (
+                        float(self.num_envs),
+                        vx_gt_run,
+                        float(launch_f.sum()),
+                        float((weighted_gait_match * launch_f).sum()),
+                        float(weighted_gait_match.sum()),
+                        float((gait_match * launch_f).sum()),
+                    ),
+                    dtype=np.float32,
+                )
+        self._last_turn_anchor_sums = None
+        if (
+            "turn_in_place_anchor" in self._reward_term_names
+            and self._turn_in_place_anchor is not None
+        ):
+            anchor_index = self._reward_term_names.index("turn_in_place_anchor")
+            anchor_active = (
+                reward_cfg.turn_in_place_anchor_start_step <= 0
+                or self.common_step_counter > reward_cfg.turn_in_place_anchor_start_step
+            )
+            if self._advance_task_time:
+                anchor_excess, anchor_stats = self._turn_in_place_anchor.step(
+                    command,
+                    np.asarray(state.base_position, dtype=np.float32)[:, :2],
+                    step_dt=step_dt,
+                    deadband=reward_cfg.turn_in_place_anchor_deadband,
+                    saturation=reward_cfg.turn_in_place_anchor_saturation,
+                    braking_time=reward_cfg.turn_in_place_anchor_braking_time,
+                    min_command=reward_cfg.turn_in_place_anchor_min_command,
+                    collect_stats=bool(getattr(self, "collect_training_stats", False)) and anchor_active,
+                )
+            else:
+                anchor_excess = np.zeros((self.num_envs,), dtype=np.float32)
+                anchor_stats = None
+            if anchor_active:
+                self._set_reward_term(
+                    terms,
+                    "turn_in_place_anchor",
+                    weights[anchor_index] * anchor_excess,
+                )
+                self._last_turn_anchor_sums = anchor_stats
+            else:
+                self._set_reward_term(
+                    terms,
+                    "turn_in_place_anchor",
+                    np.zeros((self.num_envs,), dtype=np.float32),
+                )
+                self._last_turn_anchor_sums = None
+        self._last_heading_anchor_sums = None
+        if (
+            "straight_heading_anchor" in self._reward_term_names
+            and self._straight_heading_anchor is not None
+        ):
+            h_anchor_index = self._reward_term_names.index("straight_heading_anchor")
+            h_anchor_active = (
+                reward_cfg.straight_heading_anchor_start_step <= 0
+                or self.common_step_counter > reward_cfg.straight_heading_anchor_start_step
+            )
+            if self._advance_task_time:
+                is_heading_env = (
+                    np.zeros(self.num_envs, dtype=bool)
+                    if self.cfg_obj.command.source == "external"
+                    else np.asarray(
+                        getattr(state, "command_is_heading_env", np.zeros(self.num_envs, dtype=bool)),
+                        dtype=bool,
+                    )
+                )
+                h_anchor_excess, h_anchor_stats = self._straight_heading_anchor.step(
+                    command,
+                    heading_from_quat_numpy(base_quaternion),
+                    is_heading_env=is_heading_env,
+                    step_dt=step_dt,
+                    deadband=reward_cfg.straight_heading_anchor_deadband,
+                    saturation=reward_cfg.straight_heading_anchor_saturation,
+                    settling_time=reward_cfg.straight_heading_anchor_settling_time,
+                    min_command=reward_cfg.straight_heading_anchor_min_command,
+                    collect_stats=bool(getattr(self, "collect_training_stats", False)) and h_anchor_active,
+                )
+            else:
+                h_anchor_excess = np.zeros((self.num_envs,), dtype=np.float32)
+                h_anchor_stats = None
+            if h_anchor_active:
+                self._set_reward_term(
+                    terms,
+                    "straight_heading_anchor",
+                    weights[h_anchor_index] * h_anchor_excess,
+                )
+                self._last_heading_anchor_sums = h_anchor_stats
+            else:
+                self._set_reward_term(
+                    terms,
+                    "straight_heading_anchor",
+                    np.zeros((self.num_envs,), dtype=np.float32),
+                )
+                self._last_heading_anchor_sums = None
+        self._last_turn_in_place_sums = None
+        if "track_turn_in_place" in self._reward_term_names:
+            turn_index = self._reward_term_names.index("track_turn_in_place")
+            turn_kernel = turn_in_place_velocity_tracking_kernel(
+                np,
+                command=command,
+                linear_velocity_body=lin_vel,
+                angular_velocity_body=ang_vel,
+                lin_std=reward_cfg.turn_in_place_lin_vel_std,
+                yaw_std=reward_cfg.turn_in_place_ang_vel_std,
+                min_command=reward_cfg.turn_in_place_min_command,
+                max_command=reward_cfg.turn_in_place_max_command,
+                combine=reward_cfg.turn_in_place_combine,
+            )
+            if stepping_gate is not None:
+                turn_kernel = turn_kernel * stepping_gate
+            self._set_reward_term(
+                terms,
+                "track_turn_in_place",
+                weights[turn_index] * turn_kernel,
+            )
+            if getattr(self, "collect_training_stats", False):
+                from .ops.training_log import turn_in_place_kernel_statistics
+                self._last_turn_in_place_sums = turn_in_place_kernel_statistics(
+                    np,
+                    command=command,
+                    linear_velocity_body=lin_vel,
+                    kernel=turn_kernel,
+                    min_command=reward_cfg.turn_in_place_min_command,
+                    max_command=reward_cfg.turn_in_place_max_command,
+                )
+        self._last_cycle_mean_sums = None
+        if (
+            "track_velocity_cycle_mean" in self._reward_term_names
+            and self._cycle_velocity_tracker is not None
+        ):
+            cyc_index = self._reward_term_names.index("track_velocity_cycle_mean")
+            if self._advance_task_time:
+                is_heading_env = np.asarray(
+                    getattr(state, "command_is_heading_env", np.zeros(self.num_envs, dtype=bool)),
+                    dtype=bool,
+                )
+                cyc_kernel, cyc_stats = self._cycle_velocity_tracker.step(
+                    command,
+                    lin_vel,
+                    ang_vel,
+                    step_dt=step_dt,
+                    clock_frequency=self._gait_clock.frequency if self._gait_clock is not None else None,
+                    default_period_s=reward_cfg.cycle_mean_default_period_s,
+                    min_steps=reward_cfg.cycle_mean_min_steps,
+                    max_steps=reward_cfg.cycle_mean_max_steps,
+                    lin_std=reward_cfg.cycle_mean_lin_vel_std,
+                    yaw_std=reward_cfg.cycle_mean_ang_vel_std,
+                    min_command=reward_cfg.cycle_mean_min_command,
+                    max_command=reward_cfg.cycle_mean_max_command,
+                    max_vx=reward_cfg.cycle_mean_max_vx,
+                    combine=reward_cfg.cycle_mean_combine,
+                    stepping_gate=stepping_gate,
+                    reset_on_command_change=(self.cfg_obj.command.source == "external"),
+                    is_heading_env=is_heading_env,
+                    collect_stats=bool(getattr(self, "collect_training_stats", False)),
+                )
+            else:
+                cyc_kernel = np.zeros((self.num_envs,), dtype=np.float32)
+                cyc_stats = None
+            self._set_reward_term(
+                terms,
+                "track_velocity_cycle_mean",
+                weights[cyc_index] * cyc_kernel,
+            )
+            self._last_cycle_mean_sums = cyc_stats
+        self._last_low_speed_straight = None
+        self._last_low_speed_straight_signed = None
+        if getattr(self, "collect_training_stats", False):
+            from .ops.training_log import (
+                low_speed_straight_signed_statistics,
+                low_speed_straight_statistics,
+            )
+            self._last_low_speed_straight = low_speed_straight_statistics(np, command=command)
+            self._last_low_speed_straight_signed = low_speed_straight_signed_statistics(np, command=command)
         # Match mjlab's reward manager: sanitize each weighted, dt-scaled term
         # before summation, while keeping the exposed term buffer as a rate.
         terms *= step_dt
@@ -1583,6 +2257,18 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             self._reset_push_timer(env_id)
             self._reset_reasons[env_id] = int(reasons[row])
 
+        if self._gait_clock is not None:
+            self._gait_clock.reset(env_ids)
+        if self._turn_in_place_anchor is not None:
+            self._turn_in_place_anchor.reset(env_ids)
+        if self._straight_heading_anchor is not None:
+            self._straight_heading_anchor.reset(env_ids)
+            self._straight_heading_anchor.seed_heading(
+                heading_from_quat_numpy(base_orientations),
+                env_ids,
+            )
+        if self._cycle_velocity_tracker is not None:
+            self._cycle_velocity_tracker.reset(env_ids)
         if any(self.cfg_obj.spawn_offset_xy):
             if not hasattr(self, "_spawn_placement"):
                 from gobot.sim.providers import CompiledSceneArtifact
@@ -1737,15 +2423,16 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         rows, _ = self._spawn_grid_shape
         remaining = np.asarray(self.cfg_obj.episode_length_s - self._episode_length_np[env_id] * self.step_dt)
         move_up, move_down = displacement_masks(np.asarray(distance), self._commanded_displacement[env_id],
-            self.command_b[env_id], remaining, self._terrain_patch_size()[0])
-        if self.common_step_counter == 0:
-            move_up = move_down = False
-        level = int(self._spawn_env_levels[env_id]) + (1 if move_up else 0) - (1 if move_down else 0)
-        if level >= rows:
-            level = int(self._rng.integers(0, rows))
-        if self.cfg_obj.max_terrain_level is not None:
-            level = min(level, self.cfg_obj.max_terrain_level)
-        self._spawn_env_levels[env_id] = int(np.clip(level, 0, max(rows - 1, 0)))
+            self.command_b[env_id], remaining, self._terrain_grid.patch_size(require_finite=True)[0])
+        self._spawn_env_levels[env_id] = next_terrain_level_scalar(
+            int(self._spawn_env_levels[env_id]),
+            bool(move_up),
+            bool(move_down),
+            rows=rows,
+            max_terrain_level=self.cfg_obj.max_terrain_level,
+            common_step_counter=self.common_step_counter,
+            sample_random_level=lambda: int(self._rng.integers(0, rows)),
+        )
         self._terrain_curriculum_limits[env_id] = float(self._spawn_env_levels[env_id]) / max(float(rows - 1), 1.0)
 
 __all__ = ["CpuVelocityEnv"]

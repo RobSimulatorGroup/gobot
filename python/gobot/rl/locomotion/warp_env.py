@@ -24,6 +24,7 @@ from gobot.sim.providers import (
     MuJoCoWarpRaycastSensorSpec,
 )
 from gobot.rl.locomotion import (
+    observation_field_slices,
     velocity_actor_observation_schema,
     velocity_critic_observation_schema,
 )
@@ -33,13 +34,36 @@ from .scene import (
     terrain_generator_config,
     terrain_spawn_origins,
 )
+from .terrain_grid import (
+    TerrainGridSpec,
+    validate_terrain_assignments,
+)
 from .training_state import (
-    build_terrain_curriculum_state,
-    restore_terrain_curriculum_assignments,
+    build_env_training_state,
+    env_training_restore_summary,
+    restore_env_training_state,
 )
 from .config import VELOCITY_REWARD_TERM_NAMES, VelocityTaskCfg
-from .terms import posture_std, locomotion_failure_mask
-from .curriculum import command_displacement_step, displacement_masks
+from .domain_randomization import apply_warp_startup_domain_randomization
+from .gait_clock import BipedalGaitClock
+from .terms import (
+    CausalCycleVelocityTracker,
+    StraightHeadingAnchorTracker,
+    TurnInPlaceAnchorTracker,
+    gait_contact_match_reward,
+    locomotion_failure_mask,
+    low_speed_velocity_tracking_kernel,
+    posture_std,
+    stepping_gate_factor,
+    turn_in_place_velocity_tracking_kernel,
+)
+from .curriculum import (
+    apply_command_curriculum,
+    command_displacement_step,
+    displacement_masks,
+    next_terrain_levels_batch,
+    running_terrain_allowed_mask,
+)
 from gobot.rl.common.rotations import (
     quat_from_yaw as _quat_from_yaw,
     quat_rotate as _quat_apply,
@@ -309,11 +333,67 @@ class WarpVelocityEnv:
         self._action_scale = torch.as_tensor(
             self.action_scale, dtype=torch.float32, device=self._torch_device
         )
-        self._reward_term_names = VELOCITY_REWARD_TERM_NAMES + (
-            ("run_progress", "bound_gait")
-            if self.cfg_obj.training_profile == "run"
-            else ()
+        extra_reward_terms: list[str] = []
+        if self.cfg_obj.training_profile == "run":
+            extra_reward_terms.extend(("run_progress", "bound_gait"))
+        if float(self.cfg_obj.rewards.track_velocity_low_speed) != 0.0:
+            extra_reward_terms.append("track_velocity_low_speed")
+        if float(self.cfg_obj.rewards.gait_contact_match) != 0.0:
+            extra_reward_terms.append("gait_contact_match")
+        if float(self.cfg_obj.rewards.turn_in_place_anchor) != 0.0:
+            extra_reward_terms.append("turn_in_place_anchor")
+        if float(self.cfg_obj.rewards.straight_heading_anchor) != 0.0:
+            extra_reward_terms.append("straight_heading_anchor")
+        if float(self.cfg_obj.rewards.track_turn_in_place) != 0.0:
+            extra_reward_terms.append("track_turn_in_place")
+        if float(self.cfg_obj.rewards.track_velocity_cycle_mean) != 0.0:
+            extra_reward_terms.append("track_velocity_cycle_mean")
+        self._reward_term_names = VELOCITY_REWARD_TERM_NAMES + tuple(extra_reward_terms)
+        self._training_low_speed_sums: torch.Tensor | None = None
+        self._training_low_speed_max: torch.Tensor | None = None
+        self._training_stepping_gate_sums: torch.Tensor | None = None
+        self._training_low_speed_straight: torch.Tensor | None = None
+        self._training_low_speed_straight_signed: torch.Tensor | None = None
+        self._training_pure_turn_tracking: torch.Tensor | None = None
+        self._training_turn_anchor_sums: torch.Tensor | None = None
+        self._training_heading_anchor_sums: torch.Tensor | None = None
+        self._training_turn_in_place_sums: torch.Tensor | None = None
+        self._training_cycle_mean_sums: torch.Tensor | None = None
+        self._training_run_launch_clock_sums: torch.Tensor | None = None
+        self._turn_in_place_anchor: TurnInPlaceAnchorTracker | None = (
+            TurnInPlaceAnchorTracker(self.num_envs, backend="torch", device=self._torch_device)
+            if float(self.cfg_obj.rewards.turn_in_place_anchor) != 0.0
+            else None
         )
+        self._straight_heading_anchor: StraightHeadingAnchorTracker | None = (
+            StraightHeadingAnchorTracker(self.num_envs, backend="torch", device=self._torch_device)
+            if float(self.cfg_obj.rewards.straight_heading_anchor) != 0.0
+            else None
+        )
+        self._cycle_velocity_tracker: CausalCycleVelocityTracker | None = (
+            CausalCycleVelocityTracker(
+                self.num_envs,
+                capacity=self.cfg_obj.rewards.cycle_mean_max_steps,
+                backend="torch",
+                device=self._torch_device,
+            )
+            if float(self.cfg_obj.rewards.track_velocity_cycle_mean) != 0.0
+            else None
+        )
+        self._gait_clock: BipedalGaitClock | None = (
+            BipedalGaitClock(
+                self.cfg_obj.gait_clock,
+                num_envs=self.num_envs,
+                step_dt=self.step_dt,
+                device=self._torch_device,
+                seed=self.seed,
+            )
+            if self.cfg_obj.gait_clock.enabled
+            else None
+        )
+        self._gait_clock_pre_step_snapshot: dict[str, Any] | None = None
+        self._gait_clock_saved_dt = torch.zeros(self.num_envs, dtype=torch.float32, device=self._torch_device)
+        self._gait_clock_saved_feet_down = torch.ones(self.num_envs, dtype=torch.bool, device=self._torch_device)
         self._foot_count = len(self.cfg_obj.foot_names)
         self._gait_foot_indices = torch.tensor(
             self.cfg_obj.gait_foot_indices,
@@ -330,10 +410,14 @@ class WarpVelocityEnv:
         self.context, self.robot, terrain = prepare_velocity_scene(self.cfg_obj, context=context, load_scene=not reuse_scene)
         self._terrain_config = terrain_generator_config(terrain)
         self._spawn_origins_np = terrain_spawn_origins(terrain)
+        self._terrain_grid = TerrainGridSpec.from_terrain_data(
+            self._terrain_config,
+            self._spawn_origins_np,
+        )
         self._spawn_origins = torch.as_tensor(
             self._spawn_origins_np, dtype=torch.float32, device=self._torch_device
         )
-        self._spawn_rows, self._spawn_cols = self._infer_spawn_grid_shape()
+        self._spawn_rows, self._spawn_cols = self._terrain_grid.rows, self._terrain_grid.cols
         artifact_mapping = self.context.compile_scene_artifact(gobot.PhysicsBackendType.MuJoCoCpu)
         artifact = CompiledSceneArtifact.from_mapping(artifact_mapping)
         prefix = artifact.robot_prefix(self.cfg_obj.robot_name)
@@ -358,6 +442,11 @@ class WarpVelocityEnv:
         )
         self._arrays = self.provider.arrays
         self._state_link_ids = torch.tensor(self.provider.resolve_object_ids("body", tuple(prefix + name for name in cfg.state_link_names)), dtype=torch.long, device=self._torch_device) if cfg.state_link_names else None
+        if self.cfg_obj.capture_transitions and self.cfg_obj.state_link_names:
+            from .motion import MotionFeatureSpec
+            self._motion_spec = MotionFeatureSpec(self.cfg_obj.joint_names, self.cfg_obj.state_link_names)
+        else:
+            self._motion_spec = None
         self._layout = self.provider.resolve_robot_layout(
             self.cfg_obj.robot_name,
             base_link=self.cfg_obj.base_link,
@@ -402,11 +491,28 @@ class WarpVelocityEnv:
             )
         )
 
-        self.actor_obs_schema = velocity_actor_observation_schema(self.num_actions, self._height_scan_dim if self.cfg_obj.observations.include_height_scan else 0)
-        self.critic_obs_schema = velocity_critic_observation_schema(
-            self.num_actions, self._height_scan_dim if self.cfg_obj.observations.include_height_scan else 0, self._foot_count
+        obs_cfg = self.cfg_obj.observations
+        actor_height_dim = self._height_scan_dim if obs_cfg.include_height_scan else 0
+        critic_height_dim = (
+            self._height_scan_dim if obs_cfg.resolved_critic_include_height_scan else 0
         )
+        include_gait_clock = bool(self.cfg_obj.gait_clock.enabled)
+        self.actor_obs_schema = velocity_actor_observation_schema(
+            self.num_actions,
+            actor_height_dim,
+            include_base_lin_vel=obs_cfg.include_base_lin_vel,
+            include_gait_clock=include_gait_clock,
+        )
+        self.critic_obs_schema = velocity_critic_observation_schema(
+            self.num_actions,
+            critic_height_dim,
+            self._foot_count,
+            include_gait_clock=include_gait_clock,
+        )
+        self._actor_obs_slices = observation_field_slices(self.actor_obs_schema)
+        self._critic_obs_slices = observation_field_slices(self.critic_obs_schema)
         self.observation_spec = self.actor_obs_schema
+        self.frame_observation_spec = self.actor_obs_schema
         self.critic_observation_spec = self.critic_obs_schema
         self.num_obs = self.actor_obs_schema.dim
         self.num_privileged_obs = self.critic_obs_schema.dim
@@ -564,7 +670,15 @@ class WarpVelocityEnv:
         self._command = torch.zeros(
             (self.num_envs, 3), dtype=torch.float32, device=self._torch_device
         )
+        self._target_command = torch.zeros_like(self._command)
         self._command_world = torch.zeros_like(self._command)
+        self._stop_time = torch.zeros(
+            self.num_envs, dtype=torch.float32, device=self._torch_device
+        )
+        self._pre_stop_command = torch.zeros_like(self._command)
+        self._pre_stop_mode = torch.full(
+            (self.num_envs,), 2, dtype=torch.long, device=self._torch_device
+        )
         self._heading_target = torch.zeros(
             self.num_envs, dtype=torch.float32, device=self._torch_device
         )
@@ -576,10 +690,20 @@ class WarpVelocityEnv:
         self._is_world_env = torch.zeros_like(self._is_heading_env)
         self._is_forward_env = torch.zeros_like(self._is_heading_env)
         self._is_run_env = torch.zeros_like(self._is_heading_env)
+        self._is_turn_in_place_env = torch.zeros_like(self._is_heading_env)
         self._command_mode = torch.full((self.num_envs,),6,dtype=torch.long,device=self._torch_device)
         self._command_counter = torch.zeros(
             self.num_envs, dtype=torch.long, device=self._torch_device
         )
+        self._step_command_events = torch.zeros(
+            3, dtype=torch.float32, device=self._torch_device
+        )
+        self._step_stand_exit_detail_events = torch.zeros(
+            7, dtype=torch.float32, device=self._torch_device
+        )
+        self._training_command_metrics = None
+        self._training_command_band_sums = None
+        self._training_exact_low_speed = None
         self._current_command_stage = 0
 
         self.episode_length_buf = torch.zeros(
@@ -694,36 +818,6 @@ class WarpVelocityEnv:
     def _pose_std(self, mapping):
         return torch.as_tensor(posture_std(self.joint_names, mapping), device=self._torch_device)
 
-    def _infer_spawn_grid_shape(self) -> tuple[int, int]:
-        unique_x = np.unique(np.round(self._spawn_origins_np[:, 0], 6))
-        unique_y = np.unique(np.round(self._spawn_origins_np[:, 1], 6))
-        if unique_x.size * unique_y.size == self._spawn_origins_np.shape[0]:
-            return int(unique_x.size), int(unique_y.size)
-        return int(self._spawn_origins_np.shape[0]), 1
-
-    @staticmethod
-    def _proportional_counts(count: int, proportions: Sequence[float]) -> np.ndarray:
-        values = np.asarray(proportions, dtype=np.float64).reshape(-1)
-        values = np.maximum(values, 0.0)
-        if values.size == 0:
-            return np.zeros((0,), dtype=np.int64)
-        if not np.any(values > 0.0):
-            values[:] = 1.0
-        values /= values.sum()
-        if count >= values.size:
-            counts = np.ones(values.size, dtype=np.int64)
-            remaining = count - values.size
-        else:
-            counts = np.zeros(values.size, dtype=np.int64)
-            remaining = count
-        ideal = values * remaining
-        floor = np.floor(ideal).astype(np.int64)
-        counts += floor
-        leftover = remaining - int(floor.sum())
-        if leftover > 0:
-            counts[np.argsort(-(ideal - floor))[:leftover]] += 1
-        return counts
-
     def _initialize_terrain_assignments(self) -> None:
         rows, cols = self._spawn_rows, self._spawn_cols
         if rows * cols != self._spawn_origins.shape[0]:
@@ -759,23 +853,11 @@ class WarpVelocityEnv:
             device=self._torch_device,
             generator=self._generator,
         )
-        sub_terrains = self._terrain_config.get("sub_terrains", [])
-        proportions = [
-            float(entry.get("proportion", 1.0))
-            for entry in sub_terrains[:cols]
-            if isinstance(entry, Mapping)
-        ]
-        if len(proportions) == cols:
-            counts = self._proportional_counts(self.num_envs, proportions)
-            types = np.repeat(np.arange(cols, dtype=np.int64), counts)
-        else:
-            types = np.floor(
-                np.arange(self.num_envs, dtype=np.float64) / (self.num_envs / cols)
-            ).astype(np.int64)
-        if types.size != self.num_envs:
-            raise RuntimeError(
-                f"terrain type assignment produced {types.size} entries for {self.num_envs} environments"
-            )
+        types = self._terrain_grid.assign_curriculum_types(
+            self.num_envs,
+            fallback="floor",
+            proportions=self.cfg_obj.terrain_type_proportions,
+        )
         self._terrain_types = torch.as_tensor(
             types, dtype=torch.long, device=self._torch_device
         )
@@ -810,6 +892,7 @@ class WarpVelocityEnv:
         )
         self._last_air_time = torch.zeros_like(self._current_air_time)
         self._current_contact_time = torch.zeros_like(self._current_air_time)
+        self._stepping_gate_contact_time = torch.zeros_like(self._current_air_time)
         self._last_contact_time = torch.zeros_like(self._current_air_time)
         self._contact_histories = {
             name: torch.zeros(
@@ -827,59 +910,19 @@ class WarpVelocityEnv:
         self._contact_history_cursor = 0
 
     def _apply_startup_domain_randomization(self) -> None:
-        dr = self.cfg_obj.domain_randomization
-        unsupported: list[str] = []
-        if dr.randomize_base_mass:
-            unsupported.append("randomize_base_mass")
-        if dr.randomize_kp:
-            unsupported.append("randomize_kp")
-        if dr.randomize_kd:
-            unsupported.append("randomize_kd")
-        if unsupported:
-            raise NotImplementedError(
-                "locomotion MuJoCo Warp backend does not implement disabled-by-default randomizers: "
-                + ", ".join(unsupported)
-            )
-        if not dr.enabled:
-            self._encoder_bias.zero_()
-            return
-
-        fields: list[str] = []
-        if dr.random_com:
-            fields.append("body_ipos")
-        if dr.randomize_foot_friction:
-            fields.append("geom_friction")
-        if fields:
-            self.provider.expand_model_fields(fields)
-
-        for event in dr.startup_order:
-            if event == "foot_friction":
-                if dr.randomize_foot_friction:
-                    friction = self.provider.model_array("geom_friction")
-                    defaults = self.provider.model_constant("geom_friction").to(dtype=friction.dtype)
-                    friction.copy_(defaults.unsqueeze(0).expand_as(friction))
-                    slide = self._sample_uniform((self.num_envs, 1, 1), *dr.foot_friction_slide_range).flatten()
-                    spin = self._log_uniform((self.num_envs,), *dr.foot_friction_spin_range)
-                    roll = self._log_uniform((self.num_envs,), *dr.foot_friction_roll_range)
-                    sampled = torch.stack((slide, spin, roll), dim=-1)
-                    friction[:, self._foot_geom_ids, :] = sampled[:, None, :]
-            elif event == "encoder_bias":
-                self._encoder_bias.copy_(self._sample_uniform(self._encoder_bias.shape, *dr.encoder_bias_range))
-            elif event == "body_com":
-                if dr.random_com:
-                    body_ipos = self.provider.model_array("body_ipos")
-                    defaults = self.provider.model_constant("body_ipos").to(dtype=body_ipos.dtype)
-                    body_ipos.copy_(defaults.unsqueeze(0).expand_as(body_ipos))
-                    offsets = torch.zeros(
-                        (self.num_envs, 3), dtype=body_ipos.dtype, device=self._torch_device
-                    )
-                    offsets[:, 0] = self._sample_uniform((self.num_envs, 1, 1), *dr.com_offset_x).flatten()
-                    if dr.com_offset_y is not None:
-                        offsets[:, 1] = self._sample_uniform((self.num_envs, 1, 1), *dr.com_offset_y).flatten()
-                    if dr.com_offset_z is not None:
-                        offsets[:, 2] = self._sample_uniform((self.num_envs, 1, 1), *dr.com_offset_z).flatten()
-                    body_ipos[:, self._torso_body_id] += offsets
-                    self.provider.recompute_constants("set_const")
+        apply_warp_startup_domain_randomization(
+            dr_cfg=self.cfg_obj.domain_randomization,
+            provider=self.provider,
+            num_envs=self.num_envs,
+            device=self._torch_device,
+            encoder_bias=self._encoder_bias,
+            foot_geom_ids=self._foot_geom_ids,
+            torso_body_id=self._torso_body_id,
+            actuator_ids=self._actuator_ids,
+            actuator_modes=self._layout.actuator_modes,
+            sample_uniform=self._sample_uniform,
+            sample_log_uniform=self._log_uniform,
+        )
 
     def _sample_uniform(self, shape, low, high):
         """Affine sampling used by reset events, perturbations and noise."""
@@ -916,6 +959,8 @@ class WarpVelocityEnv:
         random.seed(self.seed)
         np.random.seed(self.seed)
         torch.manual_seed(self.seed)
+        if getattr(self, "_gait_clock", None) is not None:
+            self._gait_clock.reset_seed(self.seed)
 
     def init_state(self) -> BatchEnvState:
         return self._state
@@ -950,6 +995,10 @@ class WarpVelocityEnv:
         previous = self._state.obs
         self._reset_idx(ids, torch.zeros_like(ids))
         self.provider.forward()
+        if self._straight_heading_anchor is not None and ids.numel() > 0:
+            self._straight_heading_anchor.seed_heading(
+                self._heading().index_select(0, ids), ids
+            )
         self._refresh_foot_contacts()
         self._compute_commands(dt=0.0, env_ids=ids)
         self.provider.sense()
@@ -980,7 +1029,16 @@ class WarpVelocityEnv:
     def step(self, actions: Any) -> BatchEnvState:
         profile_marks: list[tuple[str, torch.cuda.Event]] = []
         self._profile_mark(profile_marks, "start")
+        motion_before = None
+        if self._motion_spec is not None:
+            from .motion import motion_features
+            motion_before = motion_features(
+                self.locomotion_state(), spec=self._motion_spec, device=self._torch_device
+            )
         action = self._prepare_actions(actions)
+        if self.collect_training_stats:
+            self._step_command_events.zero_()
+            self._step_stand_exit_detail_events.zero_()
         self.common_step_counter += 1
         self.profile_step_counter += 1
         self._previous_previous_action.copy_(self._previous_action)
@@ -1043,6 +1101,10 @@ class WarpVelocityEnv:
         # Any scene reset invalidates this cache for the whole batch.
         if reset_ids.numel() > 0:
             self._refresh_foot_contacts()
+            if self._straight_heading_anchor is not None:
+                self._straight_heading_anchor.seed_heading(
+                    self._heading().index_select(0, reset_ids), reset_ids
+                )
         command_dt = (~done).float() * self.step_dt
         self._commanded_displacement.add_(command_displacement_step(
             self._command, self._arrays["xquat"][:, self._base_body_id], command_dt, torch))
@@ -1055,14 +1117,57 @@ class WarpVelocityEnv:
 
         info = self._make_step_info(reset_reason, truncated)
         if self.collect_training_stats:
-            info["training_stats"] = {"reward_terms": self._reward_terms,
-                                      "metrics": self._training_step_metrics,
-                                      "reset_reason": reset_reason}
+            training_stats = {"reward_terms": self._reward_terms,
+                              "metrics": self._training_step_metrics,
+                              "command_metrics": self._training_command_metrics,
+                              "command_events": self._step_command_events.clone(),
+                              "reset_reason": reset_reason}
+            if self._training_command_band_sums is not None:
+                training_stats["command_band_sums"] = self._training_command_band_sums
+            if self._training_exact_low_speed is not None:
+                training_stats["exact_low_speed_frames"] = self._training_exact_low_speed
+            training_stats["stand_exit_detail_events"] = self._step_stand_exit_detail_events.clone()
+            if self._training_low_speed_sums is not None:
+                training_stats["low_speed_kernel_sums"] = self._training_low_speed_sums
+                training_stats["low_speed_kernel_max"] = self._training_low_speed_max
+            if self._training_stepping_gate_sums is not None:
+                training_stats["stepping_gate_sums"] = self._training_stepping_gate_sums
+            if self._training_low_speed_straight is not None:
+                training_stats["command_low_speed_straight"] = self._training_low_speed_straight
+            if self._training_low_speed_straight_signed is not None:
+                training_stats["command_low_speed_straight_signed"] = self._training_low_speed_straight_signed
+            if self._training_pure_turn_tracking is not None:
+                training_stats["pure_turn_tracking_sums"] = self._training_pure_turn_tracking
+            if self._training_turn_anchor_sums is not None:
+                training_stats["turn_anchor_sums"] = self._training_turn_anchor_sums
+            if self._training_heading_anchor_sums is not None:
+                training_stats["heading_anchor_sums"] = self._training_heading_anchor_sums
+            if self._training_turn_in_place_sums is not None:
+                training_stats["turn_in_place_kernel_sums"] = self._training_turn_in_place_sums
+            if self._training_cycle_mean_sums is not None:
+                training_stats["cycle_mean_kernel_sums"] = self._training_cycle_mean_sums
+            if self._training_run_launch_clock_sums is not None:
+                training_stats["run_launch_clock_sums"] = self._training_run_launch_clock_sums
+            info["training_stats"] = training_stats
         if transition_obs is not None:
             info["transition_observation"] = transition_obs
             info["transition_state"] = transition_state
             info["final_observation"] = transition_obs
             info["_final_observation"] = done
+            if motion_before is not None and transition_state is not None:
+                from .motion import motion_features
+                # For surviving envs, read the post-forward/post-sense state so joints,
+                # links, and root twist share the exact same physical timestamp (t + dt)
+                # and align seamlessly with next step's motion_before and 50 Hz mocap.
+                motion_after = motion_features(
+                    self.locomotion_state(), spec=self._motion_spec, device=self._torch_device
+                )
+                if bool(done.any()):
+                    done_after = motion_features(
+                        transition_state, spec=self._motion_spec, device=self._torch_device
+                    )
+                    motion_after = torch.where(done.unsqueeze(-1), done_after, motion_after)
+                info["motion_pair"] = torch.cat((motion_before, motion_after), dim=1)
         self._state.final_observation = transition_obs
         self._state.reward = reward
         self._state.terminated = terminated
@@ -1124,53 +1229,48 @@ class WarpVelocityEnv:
         self._apply_command_curriculum()
 
     def training_state_dict(self) -> dict[str, Any]:
-        return {
-            "version": 3,
-            "backend": "mujoco-warp",
-            "num_envs": self.num_envs,
-            "common_step_counter": int(self.common_step_counter),
-            "training_profile": self.cfg_obj.training_profile,
-            "profile_step_counter": int(self.profile_step_counter),
-            "terrain_curriculum": build_terrain_curriculum_state(
-                self._terrain_levels.detach().cpu().numpy(),
-                self._terrain_types.detach().cpu().numpy(),
-                rows=self._spawn_rows,
-                cols=self._spawn_cols,
-            ),
-            "rng_state": self._generator.get_state().cpu(),
-        }
+        extra: dict[str, Any] = {"rng_state": self._generator.get_state().cpu()}
+        if self._gait_clock is not None:
+            extra["gait_clock_state"] = self._gait_clock.state_dict()
+        return build_env_training_state(
+            backend="mujoco-warp",
+            num_envs=self.num_envs,
+            common_step_counter=self.common_step_counter,
+            training_profile=self.cfg_obj.training_profile,
+            profile_step_counter=self.profile_step_counter,
+            levels=self._terrain_levels.detach().cpu().numpy(),
+            terrain_types=self._terrain_types.detach().cpu().numpy(),
+            rows=self._spawn_rows,
+            cols=self._spawn_cols,
+            extra=extra,
+        )
 
     def load_training_state_dict(self, state: Mapping[str, Any]) -> dict[str, Any]:
-        for key, expected in (("version", 3), ("backend", "mujoco-warp"),
-                              ("num_envs", self.num_envs), ("training_profile", self.cfg_obj.training_profile)):
-            if state.get(key) != expected:
-                raise RuntimeError(f"checkpoint {key} does not match the environment")
-        self.profile_step_counter = int(state["profile_step_counter"])
-        self.set_training_progress(int(state["common_step_counter"]))
-        terrain_state = state["terrain_curriculum"]
-        if not isinstance(terrain_state, Mapping):
-            raise ValueError("checkpoint requires terrain curriculum state")
-
-        levels, terrain_types = restore_terrain_curriculum_assignments(
-            terrain_state,
-            self._terrain_levels.detach().cpu().numpy(),
-            self._terrain_types.detach().cpu().numpy(),
+        restored = restore_env_training_state(
+            state,
+            backend="mujoco-warp",
+            num_envs=self.num_envs,
+            training_profile=self.cfg_obj.training_profile,
+            current_levels=self._terrain_levels.detach().cpu().numpy(),
+            current_types=self._terrain_types.detach().cpu().numpy(),
             rows=self._spawn_rows,
             cols=self._spawn_cols,
         )
-        self._terrain_levels.copy_(torch.as_tensor(levels, device=self._torch_device))
-        self._terrain_types.copy_(torch.as_tensor(terrain_types, device=self._torch_device))
+        self.profile_step_counter = restored.profile_step_counter
+        self.set_training_progress(restored.common_step_counter)
+        self._terrain_levels.copy_(torch.as_tensor(restored.levels, device=self._torch_device))
+        self._terrain_types.copy_(torch.as_tensor(restored.terrain_types, device=self._torch_device))
         self._generator.set_state(torch.as_tensor(state["rng_state"], dtype=torch.uint8, device="cpu"))
+        if self._gait_clock is not None and "gait_clock_state" in state:
+            self._gait_clock.load_state_dict(state["gait_clock_state"])
         self._env_origins.copy_(self._terrain_origin_for(self._all_env_ids))
         # Restoring saved assignments starts fresh episodes; it must not grade
         # whatever transient simulation state happened to precede the restore.
         self._reset_and_observe(self._all_env_ids)
-        return {
-            "common_step_counter": int(self.common_step_counter),
-            "profile_curriculum": "exact",
-            "terrain_curriculum": "exact",
-            "mean_terrain_level": float(self._terrain_levels.float().mean()),
-        }
+        return env_training_restore_summary(
+            restored,
+            mean_terrain_level=float(self._terrain_levels.float().mean()),
+        )
 
     @property
     def terrain_origins(self):
@@ -1184,14 +1284,88 @@ class WarpVelocityEnv:
     def terrain_type_names(self):
         return tuple(entry["name"] for entry in self._terrain_config["sub_terrains"])
 
+    def _update_gait_clock_external_snapshot(
+        self,
+        *,
+        dt_selected: torch.Tensor,
+        feet_down: torch.Tensor,
+        env_ids=None,
+    ) -> None:
+        if self._gait_clock is None:
+            return
+        if env_ids is None or self._gait_clock_pre_step_snapshot is None:
+            self._gait_clock_pre_step_snapshot = self._gait_clock.snapshot()
+            self._gait_clock_saved_dt.copy_(dt_selected)
+            self._gait_clock_saved_feet_down.copy_(feet_down)
+            return
+        ids = torch.as_tensor(env_ids, dtype=torch.long, device=self._torch_device).reshape(-1)
+        if ids.numel() == 0:
+            return
+        current = self._gait_clock.snapshot()
+        for key, value in current.items():
+            if key == "rng_state":
+                self._gait_clock_pre_step_snapshot[key] = value
+            else:
+                self._gait_clock_pre_step_snapshot[key][ids] = value[ids]
+        self._gait_clock_saved_dt[ids] = dt_selected[ids]
+        self._gait_clock_saved_feet_down[ids] = feet_down[ids]
+
     def set_command(self, command):
         value = torch.as_tensor(command, dtype=torch.float32, device=self._torch_device)
         if value.shape not in ((3,), (self.num_envs, 3)) or not bool(torch.isfinite(value).all()):
             raise ValueError("command must be finite with shape (3,) or (num_envs, 3)")
+        prev_command = self._command.clone()
+        prev_standing = self._is_standing_env.clone()
+        prev_target = self._target_command.clone()
+        prev_mode = self._command_mode.clone()
         self._command.copy_(value)
-        if self.cfg_obj.command.source == "external":
-            self._command_world.copy_(self._command)
-            self._is_standing_env.copy_((self._command.abs() <= 1.e-6).all(dim=1))
+        self._target_command.copy_(self._command)
+        self._command_world.copy_(self._command)
+        zero_xy = (self._command[:, :2].abs() <= 1.e-6).all(dim=1)
+        zero_yaw = self._command[:, 2].abs() <= 1.e-6
+        new_standing = zero_xy & zero_yaw
+        self._is_standing_env.copy_(new_standing)
+        self._is_turn_in_place_env.copy_(zero_xy & (~zero_yaw))
+        self._is_world_env.zero_()
+        self._is_forward_env.zero_()
+        self._is_run_env.zero_()
+        self._is_heading_env.fill_(bool(self.cfg_obj.command.heading_command and self.cfg_obj.command.source != "external"))
+        entering_stop = (~prev_standing) & new_standing
+        if bool(entering_stop.any()):
+            self._pre_stop_command[entering_stop] = prev_target[entering_stop]
+            self._pre_stop_mode[entering_stop] = prev_mode[entering_stop]
+            self._stop_time[entering_stop] = 0.0
+        self._stop_time[~new_standing] = 0.0
+        if self._cycle_velocity_tracker is not None or self._straight_heading_anchor is not None:
+            changed_ids = torch.nonzero(
+                torch.linalg.vector_norm(self._command - prev_command, dim=1) > 1.0e-4,
+                as_tuple=False,
+            ).flatten()
+            if changed_ids.numel() > 0:
+                if self._cycle_velocity_tracker is not None:
+                    self._cycle_velocity_tracker.reset(changed_ids)
+                if self._straight_heading_anchor is not None:
+                    self._straight_heading_anchor.on_command_change(
+                        changed_ids,
+                        self._heading().index_select(0, changed_ids),
+                    )
+        if self._gait_clock is not None and not bool(torch.equal(prev_command, self._command)):
+            if self._gait_clock_pre_step_snapshot is not None:
+                self._gait_clock.restore(self._gait_clock_pre_step_snapshot)
+                self._gait_clock.advance(
+                    self._command,
+                    self._gait_clock_saved_dt,
+                    intent=self._target_command,
+                    feet_down=self._gait_clock_saved_feet_down,
+                )
+            else:
+                feet_down = (self._feet_contact["found"] > 0).all(dim=1)
+                self._gait_clock.advance(
+                    self._command,
+                    0.0,
+                    intent=self._target_command,
+                    feet_down=feet_down,
+                )
         self._compute_observations()
 
     def locomotion_state(self):
@@ -1205,15 +1379,27 @@ class WarpVelocityEnv:
                 "foot_velocity": self._foot_velocity_world(),
                 "angular_momentum": self._arrays["sensordata"][:, self._sensor_slices[2]],
                 "foot_position": self._arrays["site_xpos"].index_select(1, self._site_ids),
+                "foot_height": self._foot_height,
                 "foot_force": self._feet_contact["force"],
                 "command_mode": self._command_mode,
                 "joint_effort": self._arrays["qfrc_actuator"].index_select(1, self._joint_dof_ids),
                 "base_clearance": self._terrain_scan_height[:, self._height_scan_dim // 2],
                 "command": self._command,
+                "target_command": self._target_command,
+                "stop_time": self._stop_time,
+                "pre_stop_command": self._pre_stop_command,
+                "pre_stop_mode": self._pre_stop_mode,
                 "terrain_level": self._terrain_levels,
                 "terrain_type": self._terrain_types}
         if self._state_link_ids is not None:
             result["link_position"] = self._arrays["xpos"].index_select(1, self._state_link_ids)
+        if self._gait_clock is not None:
+            result["gait_clock"] = self._gait_clock.observation()
+            result["gait_phase"] = self._gait_clock.phase
+            result["gait_weight"] = self._gait_clock.weight
+            result["gait_active"] = self._gait_clock.active
+            result["gait_from_run"] = self._gait_clock.from_run
+            result["gait_run_launch_remaining"] = self._gait_clock.run_launch_remaining
         return result
 
     @property
@@ -1221,13 +1407,16 @@ class WarpVelocityEnv:
         return self._terrain_levels.clone(), self._terrain_types.clone()
 
     def set_terrain_assignments(self, levels, types, *, fixed=False):
-        levels = torch.as_tensor(levels, device=self._torch_device, dtype=torch.long)
-        types = torch.as_tensor(types, device=self._torch_device, dtype=torch.long)
-        if levels.shape != (self.num_envs,) or types.shape != levels.shape or bool(((levels < 0) | (levels >= self._spawn_rows) | (types < 0) | (types >= self._spawn_cols)).any()):
-            raise ValueError("terrain assignments must contain one valid cell per environment")
+        levels_np, types_np = validate_terrain_assignments(
+            levels,
+            types,
+            num_envs=self.num_envs,
+            rows=self._spawn_rows,
+            cols=self._spawn_cols,
+        )
         self._fixed_terrain_assignments = bool(fixed)
-        self._terrain_levels.copy_(levels)
-        self._terrain_types.copy_(types)
+        self._terrain_levels.copy_(torch.as_tensor(levels_np, device=self._torch_device, dtype=torch.long))
+        self._terrain_types.copy_(torch.as_tensor(types_np, device=self._torch_device, dtype=torch.long))
         self._env_origins.copy_(self._terrain_origin_for(self._all_env_ids))
 
     def close(self) -> None:
@@ -1356,12 +1545,21 @@ class WarpVelocityEnv:
             self._previous_action[reference_ids] = self._action[reference_ids]
         self._foot_peak_height[env_ids] = 0.0
         self._reset_contact_state(env_ids)
+        if self._gait_clock is not None:
+            self._gait_clock.reset(env_ids)
+        if self._turn_in_place_anchor is not None:
+            self._turn_in_place_anchor.reset(env_ids)
+        if self._straight_heading_anchor is not None:
+            self._straight_heading_anchor.reset(env_ids)
+        if self._cycle_velocity_tracker is not None:
+            self._cycle_velocity_tracker.reset(env_ids)
         self._reset_push_timers(env_ids)
 
     def _reset_contact_state(self, env_ids: torch.Tensor) -> None:
         self._current_air_time[env_ids] = 0.0
         self._last_air_time[env_ids] = 0.0
         self._current_contact_time[env_ids] = 0.0
+        self._stepping_gate_contact_time[env_ids] = 0.0
         self._last_contact_time[env_ids] = 0.0
         for history in self._contact_histories.values():
             history[env_ids] = 0.0
@@ -1370,14 +1568,11 @@ class WarpVelocityEnv:
         if self._fixed_terrain_assignments or not self.cfg_obj.terrain_curriculum or env_ids.numel() == 0:
             return
         position = self._arrays["xpos"][env_ids, self._base_body_id, :2]
-        patch_size = self._terrain_patch_size()
+        patch_size = self._terrain_grid.patch_size(require_finite=False)
         distance = (position - self._episode_start_xy[env_ids]).square().sum(-1).sqrt()
         remaining = self.cfg_obj.episode_length_s - self.episode_length_buf[env_ids] * self.step_dt
         move_up, move_down = displacement_masks(distance, self._commanded_displacement[env_ids],
             self._command[env_ids], remaining, patch_size[0])
-        if self.common_step_counter == 0:
-            move_up.zero_(); move_down.zero_()
-        levels = self._terrain_levels[env_ids] + move_up.long() - move_down.long()
         random_levels = torch.randint(
             0,
             self._spawn_rows,
@@ -1386,57 +1581,351 @@ class WarpVelocityEnv:
             device=self._torch_device,
             generator=self._generator,
         )
-        levels = torch.where(levels >= self._spawn_rows, random_levels, levels.clamp(min=0))
-        if self.cfg_obj.max_terrain_level is not None:
-            levels.clamp_(max=self.cfg_obj.max_terrain_level)
+        levels = next_terrain_levels_batch(
+            self._terrain_levels[env_ids],
+            move_up,
+            move_down,
+            random_levels,
+            rows=self._spawn_rows,
+            max_terrain_level=self.cfg_obj.max_terrain_level,
+            common_step_counter=self.common_step_counter,
+        )
         self._terrain_levels[env_ids] = levels
         self._env_origins[env_ids] = self._terrain_origin_for(env_ids)
 
-    def _terrain_patch_size(self) -> tuple[float, float]:
-        value = np.asarray(self._terrain_config.get("patch_size", (8.0, 8.0))).reshape(-1)
-        if value.size != 2:
-            raise RuntimeError("Gobot terrain generator has an invalid patch_size")
-        return float(value[0]), float(value[1])
-
     def _apply_command_curriculum(self) -> None:
-        ranges = self.cfg_obj.command.ranges
-        stage_index = 0
-        for index, stage in enumerate(self.cfg_obj.command_curriculum):
-            if self.common_step_counter < int(stage.step):
-                continue
-            stage_index = index
-            if stage.lin_vel_x is not None:
-                ranges.lin_vel_x = stage.lin_vel_x
-            if stage.lin_vel_y is not None:
-                ranges.lin_vel_y = stage.lin_vel_y
-            if stage.ang_vel_z is not None:
-                ranges.ang_vel_z = stage.ang_vel_z
-        run_stage = 0
-        for index, stage in enumerate(self.cfg_obj.run_command_curriculum):
-            if self.profile_step_counter < int(stage.step):
-                continue
-            run_stage = index
-            if stage.run_velocity_x is not None:
-                self.cfg_obj.command.run_velocity_x = stage.run_velocity_x
-        self._current_command_stage = stage_index
-        self._current_run_command_stage = run_stage
+        self._current_command_stage, self._current_run_command_stage = apply_command_curriculum(
+            self.cfg_obj.command,
+            self.cfg_obj.command_curriculum,
+            self.cfg_obj.run_command_curriculum,
+            common_step_counter=self.common_step_counter,
+            profile_step_counter=self.profile_step_counter,
+        )
 
     def _reset_commands(self, env_ids: torch.Tensor) -> None:
         self._command_counter[env_ids] = 0
-        self._resample_commands(env_ids)
+        self._resample_commands(env_ids, is_reset=True)
 
-    def _resample_commands(self, env_ids: torch.Tensor) -> None:
+    def _sample_turn_in_place(self, turn_ids: torch.Tensor) -> None:
+        if turn_ids.numel() == 0:
+            return
+        cfg = self.cfg_obj.command
+        count = int(turn_ids.numel())
+        w_min, w_max = sorted(float(v) for v in cfg.ranges.ang_vel_z)
+        pos_max = max(0.0, w_max)
+        neg_max = max(0.0, -w_min)
+        self._command[turn_ids, :2] = 0.0
+        if pos_max <= 0.0 and neg_max <= 0.0:
+            self._command[turn_ids, 2] = 0.0
+        else:
+            deadband = max(0.0, float(cfg.turn_in_place_deadband))
+            if pos_max > 0.0 and neg_max > 0.0:
+                sign = torch.where(
+                    self._uniform((count,), 0.0, 1.0) < 0.5,
+                    torch.full((count,), -1.0, device=self._torch_device),
+                    torch.full((count,), 1.0, device=self._torch_device),
+                )
+                max_mag = torch.where(
+                    sign > 0.0,
+                    torch.full((count,), pos_max, device=self._torch_device),
+                    torch.full((count,), neg_max, device=self._torch_device),
+                )
+            elif pos_max > 0.0:
+                sign = torch.ones((count,), device=self._torch_device)
+                max_mag = torch.full((count,), pos_max, device=self._torch_device)
+            else:
+                sign = torch.full((count,), -1.0, device=self._torch_device)
+                max_mag = torch.full((count,), neg_max, device=self._torch_device)
+            min_mag = torch.clamp(max_mag, max=deadband)
+            mag = min_mag + (max_mag - min_mag) * self._uniform((count,), 0.0, 1.0)
+            self._command[turn_ids, 2] = sign * mag
+        self._command_world[turn_ids] = self._command[turn_ids]
+        self._is_heading_env[turn_ids] = False
+        self._is_world_env[turn_ids] = False
+        self._is_forward_env[turn_ids] = False
+        self._is_run_env[turn_ids] = False
+        self._is_turn_in_place_env[turn_ids] = True
+
+    def _effective_stand_exit_run_prob(self) -> float:
+        cfg = self.cfg_obj.command
+        prob = float(cfg.stand_exit_run_prob)
+        if prob <= 0.0:
+            return 0.0
+        if (
+            cfg.stand_exit_run_start_step > 0
+            and self.common_step_counter < cfg.stand_exit_run_start_step
+        ):
+            return 0.0
+        return prob
+
+    def _sample_stand_exit_run(self, run_ids: torch.Tensor) -> None:
+        if run_ids.numel() == 0:
+            return
+        cfg = self.cfg_obj.command
+        _, x_max = sorted(float(v) for v in cfg.ranges.lin_vel_x)
+        lo, hi = sorted(float(v) for v in cfg.stand_exit_run_velocity_x)
+        hi = min(hi, max(0.0, x_max))
+        if hi < lo:
+            return
+        count = int(run_ids.numel())
+        self._command[run_ids, 0] = self._uniform((count,), lo, hi)
+        self._command[run_ids, 1:] = 0.0
+        self._command_world[run_ids] = self._command[run_ids]
+        self._is_heading_env[run_ids] = False
+        self._is_world_env[run_ids] = False
+        self._is_forward_env[run_ids] = False
+        self._is_run_env[run_ids] = True
+        self._is_turn_in_place_env[run_ids] = False
+
+    def _effective_low_speed_straight_prob(self) -> float:
+        cfg = self.cfg_obj.command
+        prob = float(cfg.rel_low_speed_straight_envs)
+        if prob <= 0.0:
+            return 0.0
+        if (
+            cfg.low_speed_straight_start_step > 0
+            and self.common_step_counter < cfg.low_speed_straight_start_step
+        ):
+            return 0.0
+        return prob
+
+    def _sample_low_speed_straight(self, slow_ids: torch.Tensor) -> None:
+        if slow_ids.numel() == 0:
+            return
+        cfg = self.cfg_obj.command
+        count = int(slow_ids.numel())
+        x_min, x_max = sorted(float(v) for v in cfg.ranges.lin_vel_x)
+        pos_max = max(0.0, x_max)
+        neg_max = max(0.0, -x_min)
+        speed_low, speed_high = sorted(float(v) for v in cfg.low_speed_straight_speed_range)
+        speed_low = max(0.0, speed_low)
+        speed_high = max(speed_low, speed_high)
+        self._command[slow_ids, 1:] = 0.0
+        if pos_max <= 0.0 and neg_max <= 0.0:
+            self._command[slow_ids, 0] = 0.0
+        else:
+            if pos_max > 0.0 and neg_max > 0.0:
+                sign = torch.where(
+                    self._uniform((count,), 0.0, 1.0) < 0.5,
+                    torch.full((count,), -1.0, device=self._torch_device),
+                    torch.full((count,), 1.0, device=self._torch_device),
+                )
+                avail_max = torch.where(
+                    sign > 0.0,
+                    torch.full((count,), pos_max, device=self._torch_device),
+                    torch.full((count,), neg_max, device=self._torch_device),
+                )
+            elif pos_max > 0.0:
+                sign = torch.ones((count,), device=self._torch_device)
+                avail_max = torch.full((count,), pos_max, device=self._torch_device)
+            else:
+                sign = torch.full((count,), -1.0, device=self._torch_device)
+                avail_max = torch.full((count,), neg_max, device=self._torch_device)
+            hi = torch.clamp(avail_max, max=speed_high)
+            lo = torch.clamp(hi, max=speed_low)
+            mag = lo + (hi - lo) * self._uniform((count,), 0.0, 1.0)
+            self._command[slow_ids, 0] = sign * mag
+        self._command_world[slow_ids] = self._command[slow_ids]
+        self._is_heading_env[slow_ids] = False
+        self._is_world_env[slow_ids] = False
+        self._is_forward_env[slow_ids] = False
+        self._is_run_env[slow_ids] = False
+        self._is_turn_in_place_env[slow_ids] = False
+
+    def _effective_low_speed_prob(self) -> float:
+        cfg = self.cfg_obj.command
+        prob = float(cfg.rel_low_speed_envs)
+        if prob <= 0.0:
+            return 0.0
+        if (
+            cfg.low_speed_start_step > 0
+            and self.common_step_counter < cfg.low_speed_start_step
+        ):
+            return 0.0
+        return prob
+
+    def _sample_low_speed_modes(self, low_ids: torch.Tensor) -> None:
+        if low_ids.numel() == 0:
+            return
+        cfg = self.cfg_obj.command
+        count = int(low_ids.numel())
+        probs = torch.tensor(
+            cfg.low_speed_mode_probabilities,
+            dtype=torch.float32,
+            device=self._torch_device,
+        )
+        draws = self._uniform((count,), 0.0, 1.0)
+        modes = torch.searchsorted(probs.cumsum(0), draws, right=True).clamp_max(3)
+
+        cmd = torch.zeros((count, 3), dtype=torch.float32, device=self._torch_device)
+
+        def sample_signed_axis(
+            mask: torch.Tensor,
+            axis: int,
+            axis_bounds: tuple[float, float],
+            mag_bounds: tuple[float, float],
+            negative_prob: float,
+        ) -> None:
+            idx = torch.nonzero(mask, as_tuple=False).flatten()
+            if idx.numel() == 0:
+                return
+            n = int(idx.numel())
+            r_min, r_max = sorted(float(v) for v in axis_bounds)
+            pos_max = max(0.0, r_max)
+            neg_max = max(0.0, -r_min)
+            if pos_max <= 0.0 and neg_max <= 0.0:
+                return
+            s_lo, s_hi = sorted(float(v) for v in mag_bounds)
+            s_lo = max(0.0, s_lo)
+            s_hi = max(s_lo, s_hi)
+            if pos_max > 0.0 and neg_max > 0.0:
+                sign = torch.where(
+                    self._uniform((n,), 0.0, 1.0) < float(negative_prob),
+                    torch.full((n,), -1.0, device=self._torch_device),
+                    torch.full((n,), 1.0, device=self._torch_device),
+                )
+                avail_max = torch.where(
+                    sign > 0.0,
+                    torch.full((n,), pos_max, device=self._torch_device),
+                    torch.full((n,), neg_max, device=self._torch_device),
+                )
+            elif pos_max > 0.0:
+                sign = torch.ones((n,), device=self._torch_device)
+                avail_max = torch.full((n,), pos_max, device=self._torch_device)
+            else:
+                sign = torch.full((n,), -1.0, device=self._torch_device)
+                avail_max = torch.full((n,), neg_max, device=self._torch_device)
+            hi = torch.clamp(avail_max, max=s_hi)
+            lo = torch.clamp(hi, max=s_lo)
+            mag = lo + (hi - lo) * self._uniform((n,), 0.0, 1.0)
+            cmd[idx, axis] = sign * mag
+
+        sample_signed_axis(
+            modes == 0,
+            0,
+            cfg.ranges.lin_vel_x,
+            cfg.low_speed_straight_range,
+            float(cfg.low_speed_straight_backward_prob),
+        )
+        sample_signed_axis(
+            modes == 1,
+            2,
+            cfg.ranges.ang_vel_z,
+            cfg.low_speed_turn_range,
+            0.5,
+        )
+        sample_signed_axis(
+            modes == 2,
+            1,
+            cfg.ranges.lin_vel_y,
+            cfg.low_speed_lateral_range,
+            0.5,
+        )
+
+        mixed_idx = torch.nonzero(modes == 3, as_tuple=False).flatten()
+        if mixed_idx.numel() > 0:
+            n = int(mixed_idx.numel())
+            def clamp_box(box: tuple[float, float], active: tuple[float, float]) -> tuple[float, float]:
+                r_min, r_max = sorted(float(v) for v in active)
+                b_min, b_max = sorted(float(v) for v in box)
+                lo = max(r_min, b_min)
+                hi = min(r_max, b_max)
+                if lo > hi:
+                    val = min(max(0.0, r_min), r_max)
+                    return val, val
+                return lo, hi
+
+            x_lo, x_hi = clamp_box(cfg.low_speed_mixed_lin_vel_x, cfg.ranges.lin_vel_x)
+            y_lo, y_hi = clamp_box(cfg.low_speed_mixed_lin_vel_y, cfg.ranges.lin_vel_y)
+            w_lo, w_hi = clamp_box(cfg.low_speed_mixed_ang_vel_z, cfg.ranges.ang_vel_z)
+            vx = self._uniform((n,), x_lo, x_hi)
+            vy = self._uniform((n,), y_lo, y_hi)
+            wz = self._uniform((n,), w_lo, w_hi)
+            floor = float(cfg.low_speed_min_magnitude)
+            if floor > 0.0:
+                mag = torch.hypot(vx, vy) + wz.abs()
+                tiny = mag < 1.0e-6
+                if bool(tiny.any()):
+                    if x_hi > 0.0:
+                        fallback_x = min(floor, x_hi)
+                    elif x_lo < 0.0:
+                        fallback_x = -min(floor, -x_lo)
+                    else:
+                        fallback_x = 0.0
+                    vx = torch.where(tiny, torch.full_like(vx, fallback_x), vx)
+                    mag = torch.where(tiny, torch.full_like(mag, abs(fallback_x) if fallback_x != 0.0 else 1.0), mag)
+                need_scale = (~tiny) & (mag < floor)
+                if bool(need_scale.any()):
+                    scale = torch.where(need_scale, floor / mag.clamp(min=1.0e-6), torch.ones_like(mag))
+                    rx_min, rx_max = sorted(float(v) for v in cfg.ranges.lin_vel_x)
+                    ry_min, ry_max = sorted(float(v) for v in cfg.ranges.lin_vel_y)
+                    rw_min, rw_max = sorted(float(v) for v in cfg.ranges.ang_vel_z)
+                    vx = (vx * scale).clamp(rx_min, rx_max)
+                    vy = (vy * scale).clamp(ry_min, ry_max)
+                    wz = (wz * scale).clamp(rw_min, rw_max)
+            cmd[mixed_idx, 0] = vx
+            cmd[mixed_idx, 1] = vy
+            cmd[mixed_idx, 2] = wz
+
+        self._command[low_ids] = cmd
+        self._command_world[low_ids] = cmd
+        self._is_heading_env[low_ids] = False
+        self._is_world_env[low_ids] = False
+        self._is_forward_env[low_ids] = False
+        self._is_run_env[low_ids] = False
+        self._is_turn_in_place_env[low_ids] = modes == 1
+
+    def _update_command_transition_state(
+        self,
+        env_ids: torch.Tensor,
+        *,
+        is_reset: bool,
+        prev_standing: torch.Tensor,
+        prev_target: torch.Tensor,
+        prev_mode: torch.Tensor,
+    ) -> None:
+        if is_reset:
+            self._stop_time[env_ids] = 0.0
+            self._pre_stop_command[env_ids] = 0.0
+            self._pre_stop_mode[env_ids] = 2
+            return
+        now_standing = self._is_standing_env[env_ids]
+        entering_stop = (~prev_standing) & now_standing
+        if bool(entering_stop.any()):
+            stop_ids = env_ids[entering_stop]
+            self._pre_stop_command[stop_ids] = prev_target[entering_stop]
+            self._pre_stop_mode[stop_ids] = prev_mode[entering_stop]
+            self._stop_time[stop_ids] = 0.0
+        moving = ~now_standing
+        if bool(moving.any()):
+            self._stop_time[env_ids[moving]] = 0.0
+
+    def _resample_commands(self, env_ids: torch.Tensor, *, is_reset: bool = False) -> None:
         if env_ids.numel() == 0:
             return
         cfg = self.cfg_obj.command
         count = int(env_ids.numel())
+        prev_standing = self._is_standing_env[env_ids].clone()
+        prev_target = self._target_command[env_ids].clone()
+        prev_mode = self._command_mode[env_ids].clone()
         if cfg.source == "external":
             self._command_mode[env_ids] = 7
             self._is_heading_env[env_ids] = False
             self._is_world_env[env_ids] = False
             self._is_forward_env[env_ids] = False
             self._is_run_env[env_ids] = False
-            self._is_standing_env[env_ids] = (self._command[env_ids].abs() <= 1.e-6).all(dim=1)
+            zero_xy = (self._command[env_ids, :2].abs() <= 1.e-6).all(dim=1)
+            zero_yaw = self._command[env_ids, 2].abs() <= 1.e-6
+            self._is_standing_env[env_ids] = zero_xy & zero_yaw
+            self._is_turn_in_place_env[env_ids] = zero_xy & (~zero_yaw)
+            self._target_command[env_ids] = self._command[env_ids]
+            self._update_command_transition_state(
+                env_ids,
+                is_reset=is_reset,
+                prev_standing=prev_standing,
+                prev_target=prev_target,
+                prev_mode=prev_mode,
+            )
             return
         self._command_time_left[env_ids] = self._uniform(
             (count,), *cfg.resampling_time_range
@@ -1445,12 +1934,16 @@ class WarpVelocityEnv:
             from .command import sample_categorical_commands
             command,modes=sample_categorical_commands(cfg,count,self._uniform,self._torch_device)
             if self.cfg_obj.running_terrain_types:
-                allowed=torch.zeros(count,dtype=torch.bool,device=self._torch_device)
-                for kind in self.cfg_obj.running_terrain_types:allowed |= self._terrain_types[env_ids]==kind
-                allowed &= (self._terrain_types[env_ids]==0)|(self._terrain_levels[env_ids]<=self.cfg_obj.max_running_terrain_level)
+                allowed = running_terrain_allowed_mask(
+                    self._terrain_types[env_ids],
+                    self._terrain_levels[env_ids],
+                    allowed_types=self.cfg_obj.running_terrain_types,
+                    max_running_level=self.cfg_obj.max_running_terrain_level,
+                )
                 command[:,0]=torch.where(allowed,command[:,0],command[:,0].clamp(max=1.2))
                 modes=torch.where((modes==5)&~allowed,0,modes)
             self._command[env_ids]=command
+            self._target_command[env_ids]=command
             self._command_world[env_ids]=command
             self._command_mode[env_ids]=modes
             self._is_heading_env[env_ids]=False
@@ -1458,9 +1951,25 @@ class WarpVelocityEnv:
             self._is_forward_env[env_ids]=modes==0
             self._is_standing_env[env_ids]=modes==2
             self._is_run_env[env_ids]=modes==5
+            self._is_turn_in_place_env[env_ids]=modes==1
             self._command_counter[env_ids]+=1
+            if self._cycle_velocity_tracker is not None:
+                self._cycle_velocity_tracker.reset(env_ids)
+            if (not is_reset) and self._straight_heading_anchor is not None:
+                self._straight_heading_anchor.on_command_change(
+                    env_ids,
+                    self._heading().index_select(0, env_ids),
+                )
+            self._update_command_transition_state(
+                env_ids,
+                is_reset=is_reset,
+                prev_standing=prev_standing,
+                prev_target=prev_target,
+                prev_mode=prev_mode,
+            )
             return
         self._command_mode[env_ids]=6
+        self._is_turn_in_place_env[env_ids] = False
         self._command[env_ids, 0] = self._uniform((count,), *cfg.ranges.lin_vel_x)
         self._command[env_ids, 1] = self._uniform((count,), *cfg.ranges.lin_vel_y)
         self._command[env_ids, 2] = self._uniform((count,), *cfg.ranges.ang_vel_z)
@@ -1500,24 +2009,162 @@ class WarpVelocityEnv:
             self._command_world[run_ids] = self._command[run_ids]
             self._is_heading_env[run_ids] = False
             self._is_world_env[run_ids] = False
+        running_allowed = None
         if self.cfg_obj.running_terrain_types:
-            allowed = torch.zeros(count, dtype=torch.bool, device=self._torch_device)
-            for kind in self.cfg_obj.running_terrain_types:
-                allowed |= self._terrain_types[env_ids] == kind
-            allowed &= (self._terrain_types[env_ids] == 0) | (self._terrain_levels[env_ids] <= self.cfg_obj.max_running_terrain_level)
-            walking_ids = env_ids[~allowed]
+            running_allowed = running_terrain_allowed_mask(
+                self._terrain_types[env_ids],
+                self._terrain_levels[env_ids],
+                allowed_types=self.cfg_obj.running_terrain_types,
+                max_running_level=self.cfg_obj.max_running_terrain_level,
+            )
+            walking_ids = env_ids[~running_allowed]
             self._command[walking_ids, 0] = self._command[walking_ids, 0].clamp(max=1.2)
             self._is_run_env[walking_ids] = False
+        if cfg.rel_turn_in_place_envs > 0.0:
+            turn_draw = self._uniform((count,), 0.0, 1.0) <= float(cfg.rel_turn_in_place_envs)
+            turn_ids = env_ids[turn_draw & (~self._is_standing_env[env_ids])]
+            if turn_ids.numel() > 0:
+                self._sample_turn_in_place(turn_ids)
+        if not is_reset:
+            eligible_mask = prev_standing & (~self._is_standing_env[env_ids])
+            if self.collect_training_stats:
+                self._step_command_events[0].add_(eligible_mask.sum().to(torch.float32))
+            if cfg.stand_exit_turn_in_place_prob > 0.0:
+                eligible_ids = env_ids[eligible_mask]
+                if eligible_ids.numel() > 0:
+                    draw = self._uniform((int(eligible_ids.numel()),), 0.0, 1.0) <= float(cfg.stand_exit_turn_in_place_prob)
+                    stand_exit_ids = eligible_ids[draw]
+                    if stand_exit_ids.numel() > 0:
+                        self._sample_turn_in_place(stand_exit_ids)
+                        if self.collect_training_stats:
+                            wz = self._command[stand_exit_ids, 2]
+                            self._step_command_events[1].add_((wz > 0.0).sum().to(torch.float32))
+                            self._step_command_events[2].add_((wz < 0.0).sum().to(torch.float32))
+            stand_exit_run_prob = self._effective_stand_exit_run_prob()
+            if stand_exit_run_prob > 0.0:
+                _, x_max = sorted(float(v) for v in cfg.ranges.lin_vel_x)
+                run_lo, _ = sorted(float(v) for v in cfg.stand_exit_run_velocity_x)
+                if max(0.0, x_max) >= run_lo:
+                    run_eligible_mask = eligible_mask & (~self._is_turn_in_place_env[env_ids])
+                    if running_allowed is not None:
+                        run_eligible_mask = run_eligible_mask & running_allowed
+                    run_eligible_ids = env_ids[run_eligible_mask]
+                    if run_eligible_ids.numel() > 0:
+                        draw = self._uniform((int(run_eligible_ids.numel()),), 0.0, 1.0) <= stand_exit_run_prob
+                        stand_exit_run_ids = run_eligible_ids[draw]
+                        if stand_exit_run_ids.numel() > 0:
+                            self._sample_stand_exit_run(stand_exit_run_ids)
+        low_speed_prob = self._effective_low_speed_straight_prob()
+        if low_speed_prob > 0.0:
+            eligible_mask = (
+                (~self._is_standing_env[env_ids])
+                & (~self._is_forward_env[env_ids])
+                & (~self._is_run_env[env_ids])
+                & (~self._is_turn_in_place_env[env_ids])
+            )
+            eligible_ids = env_ids[eligible_mask]
+            if eligible_ids.numel() > 0:
+                draw = self._uniform((int(eligible_ids.numel()),), 0.0, 1.0) <= low_speed_prob
+                slow_ids = eligible_ids[draw]
+                if slow_ids.numel() > 0:
+                    self._sample_low_speed_straight(slow_ids)
+        low_speed_mode_prob = self._effective_low_speed_prob()
+        if low_speed_mode_prob > 0.0:
+            eligible_mask = (
+                (~self._is_standing_env[env_ids])
+                & (~self._is_forward_env[env_ids])
+                & (~self._is_run_env[env_ids])
+                & (~self._is_turn_in_place_env[env_ids])
+            )
+            eligible_ids = env_ids[eligible_mask]
+            if eligible_ids.numel() > 0:
+                draw = self._uniform((int(eligible_ids.numel()),), 0.0, 1.0) <= low_speed_mode_prob
+                low_ids = eligible_ids[draw]
+                if low_ids.numel() > 0:
+                    self._sample_low_speed_modes(low_ids)
+        standing_ids = env_ids[self._is_standing_env[env_ids]]
+        if standing_ids.numel() > 0:
+            self._command[standing_ids] = 0.0
+            self._command_world[standing_ids] = 0.0
+            self._is_run_env[standing_ids] = False
+            self._is_turn_in_place_env[standing_ids] = False
+        if (not is_reset) and self.collect_training_stats:
+            se_ids = env_ids[prev_standing & (~self._is_standing_env[env_ids])]
+            if se_ids.numel() > 0:
+                se_cmd = self._command[se_ids]
+                vx_se = se_cmd[:, 0]
+                vy_se = se_cmd[:, 1]
+                wz_se = se_cmd[:, 2]
+                vx0 = vx_se.abs() <= 1.0e-6
+                vy0 = vy_se.abs() <= 1.0e-6
+                wz0 = wz_se.abs() <= 1.0e-6
+                pure_turn_se = vx0 & vy0 & (~wz0)
+                self._step_stand_exit_detail_events[0].add_(
+                    (pure_turn_se & (wz_se.abs() < 0.45)).sum().to(torch.float32)
+                )
+                self._step_stand_exit_detail_events[1].add_(
+                    (pure_turn_se & (wz_se.abs() >= 0.45)).sum().to(torch.float32)
+                )
+                self._step_stand_exit_detail_events[2].add_(
+                    ((vx_se >= 0.05) & (vx_se <= 0.30) & vy0 & wz0).sum().to(torch.float32)
+                )
+                self._step_stand_exit_detail_events[3].add_(
+                    ((vx_se <= -0.05) & (vx_se >= -0.30) & vy0 & wz0).sum().to(torch.float32)
+                )
+                self._step_stand_exit_detail_events[4].add_(
+                    (vx0 & (vy_se.abs() >= 0.05) & (vy_se.abs() <= 0.30) & wz0).sum().to(torch.float32)
+                )
+                self._step_stand_exit_detail_events[5].add_(
+                    (vx_se > 1.2).sum().to(torch.float32)
+                )
+                self._step_stand_exit_detail_events[6].add_(
+                    ((vx_se > 1.2) & vy0 & wz0).sum().to(torch.float32)
+                )
+        self._target_command[env_ids] = self._command[env_ids]
         self._command_counter[env_ids] += 1
+        if self._cycle_velocity_tracker is not None:
+            self._cycle_velocity_tracker.reset(env_ids)
+        if (not is_reset) and self._straight_heading_anchor is not None:
+            self._straight_heading_anchor.on_command_change(
+                env_ids,
+                self._heading().index_select(0, env_ids),
+            )
+        self._update_command_transition_state(
+            env_ids,
+            is_reset=is_reset,
+            prev_standing=prev_standing,
+            prev_target=prev_target,
+            prev_mode=prev_mode,
+        )
 
     def _compute_commands(self, *, dt: float, env_ids=None) -> None:
-        if self.cfg_obj.command.source == "external": return
         selected = torch.ones_like(self._is_standing_env) if env_ids is None else torch.zeros_like(self._is_standing_env)
         if env_ids is not None:
             selected[env_ids] = True
-        self._command_time_left.sub_(torch.as_tensor(dt, device=self._torch_device) * selected)
+        dt_selected = torch.as_tensor(dt, dtype=torch.float32, device=self._torch_device) * selected.float()
+        standing_selected = selected & self._is_standing_env
+        moving_selected = selected & (~self._is_standing_env)
+        self._stop_time.add_(dt_selected * standing_selected.float())
+        self._stop_time[moving_selected] = 0.0
+        if self.cfg_obj.command.source == "external":
+            if self._gait_clock is not None:
+                feet_down = (self._feet_contact["found"] > 0).all(dim=1)
+                self._update_gait_clock_external_snapshot(
+                    dt_selected=dt_selected,
+                    feet_down=feet_down,
+                    env_ids=env_ids,
+                )
+                self._gait_clock.advance(
+                    self._command,
+                    dt_selected,
+                    intent=self._target_command,
+                    feet_down=feet_down,
+                    env_ids=env_ids,
+                )
+            return
+        self._command_time_left.sub_(dt_selected)
         resample_ids = torch.nonzero((self._command_time_left <= 0.0) & selected, as_tuple=False).flatten()
-        self._resample_commands(resample_ids)
+        self._resample_commands(resample_ids, is_reset=False)
         cfg = self.cfg_obj.command
         if cfg.heading_command:
             heading = self._heading()
@@ -1541,6 +2188,17 @@ class WarpVelocityEnv:
             self._command[standing_ids] = 0.0
             self._command_world[standing_ids] = 0.0
             self._is_run_env[standing_ids] = False
+            self._is_turn_in_place_env[standing_ids] = False
+        self._target_command[selected] = self._command[selected]
+        if self._gait_clock is not None:
+            feet_down = (self._feet_contact["found"] > 0).all(dim=1)
+            self._gait_clock.advance(
+                self._command,
+                dt_selected,
+                intent=self._target_command,
+                feet_down=feet_down,
+                env_ids=env_ids,
+            )
 
     def _heading(self) -> torch.Tensor:
         quaternion = self._arrays["xquat"][:, self._base_body_id]
@@ -1619,6 +2277,19 @@ class WarpVelocityEnv:
                 torch.zeros_like(self._current_contact_time),
             )
         )
+        debounce_s = float(self.cfg_obj.rewards.stepping_gate_debounce_s)
+        if debounce_s > 0.0:
+            keep_contact = in_contact | (
+                (self._stepping_gate_contact_time > 0.0)
+                & (self._current_air_time + 1.0e-6 < debounce_s)
+            )
+            self._stepping_gate_contact_time.copy_(
+                torch.where(
+                    keep_contact,
+                    self._stepping_gate_contact_time + elapsed,
+                    torch.zeros_like(self._stepping_gate_contact_time),
+                )
+            )
         cursor = self._contact_history_cursor
         for name, values in self._collision_contacts.items():
             self._contact_histories[name][:, :, cursor, :].copy_(values["force"])
@@ -1732,11 +2403,10 @@ class WarpVelocityEnv:
 
         if self.cfg_obj.terrain_out_of_bounds:
             position = self._arrays["xpos"][:, self._base_body_id, :2]
-            patch_x, patch_y = self._terrain_patch_size()
-            border = float(self._terrain_config.get("border_width", 0.0))
-            margin = float(self.cfg_obj.terrain_distance_buffer)
-            limit_x = max(0.0, 0.5 * self._spawn_rows * patch_x + border - margin)
-            limit_y = max(0.0, 0.5 * self._spawn_cols * patch_y + border - margin)
+            limit_x, limit_y = self._terrain_grid.bounds_limits(
+                self.cfg_obj.terrain_distance_buffer,
+                require_finite=False,
+            )
             self._terrain_out.copy_(
                 (position[:, 0].abs() > limit_x) | (position[:, 1].abs() > limit_y)
             )
@@ -1812,12 +2482,20 @@ class WarpVelocityEnv:
         ) - 1.0
         swing_height = (swing_error.square() * first_contact.float()).sum(dim=1) * active
         if getattr(self, "collect_training_stats", False):
-            from .training_log import step_statistics
+            from .ops.training_log import (
+                command_band_statistics,
+                command_step_statistics,
+                exact_low_speed_mode_statistics,
+                step_statistics,
+            )
             self._training_step_metrics = step_statistics(
                 torch, momentum=self._arrays["sensordata"][:, self._sensor_slices[2]],
                 foot_velocity=foot_velocity, contact=foot_found, first_contact=first_contact,
                 peak_height=self._foot_peak_height, foot_force=foot_force,
                 linear_velocity=linear_body, angular_velocity=angular_body, command=self._command)
+            self._training_command_metrics = command_step_statistics(torch, command=self._command)
+            self._training_command_band_sums = command_band_statistics(torch, command=self._command)
+            self._training_exact_low_speed = exact_low_speed_mode_statistics(torch, command=self._command)
         self._foot_peak_height.copy_(
             torch.where(first_contact, torch.zeros_like(self._foot_peak_height), self._foot_peak_height)
         )
@@ -1843,10 +2521,61 @@ class WarpVelocityEnv:
 
         terms = self._reward_terms
         terms.zero_()
+        stepping_gate = None
+        self._training_stepping_gate_sums = None
+        if reward_cfg.stepping_gate_time is not None:
+            debounce_active = (
+                reward_cfg.stepping_gate_debounce_s > 0.0
+                and (
+                    reward_cfg.stepping_gate_debounce_start_step <= 0
+                    or self.common_step_counter > reward_cfg.stepping_gate_debounce_start_step
+                )
+            )
+            gate_contact_time = (
+                self._stepping_gate_contact_time if debounce_active else self._current_contact_time
+            )
+            stepping_gate = stepping_gate_factor(
+                torch,
+                command=self._command,
+                foot_contact_time=gate_contact_time,
+                gate_time=reward_cfg.stepping_gate_time,
+                min_command=reward_cfg.stepping_gate_min_command,
+                max_command=reward_cfg.stepping_gate_max_command,
+            )
+            if getattr(self, "collect_training_stats", False):
+                from .ops.training_log import stepping_gate_statistics
+                self._training_stepping_gate_sums = stepping_gate_statistics(
+                    torch,
+                    command=self._command,
+                    foot_contact_time=gate_contact_time,
+                    gate_time=reward_cfg.stepping_gate_time,
+                    min_command=reward_cfg.stepping_gate_min_command,
+                    max_command=reward_cfg.stepping_gate_max_command,
+                    stepping_gate=stepping_gate,
+                )
         linear_tracking = torch.exp(-linear_error / max(float(reward_cfg.lin_vel_std)**2,1.e-6))
-        yaw_tracking = torch.exp(-angular_error / max(float(reward_cfg.ang_vel_std)**2,1.e-6))
+        ang_std2 = max(float(reward_cfg.ang_vel_std) ** 2, 1.0e-6)
+        if reward_cfg.yaw_vel_std is None:
+            yaw_tracking = torch.exp(-angular_error / ang_std2)
+        else:
+            yaw_std2 = max(float(reward_cfg.yaw_vel_std) ** 2, 1.0e-6)
+            roll_pitch_error = angular_body[:, :2].square().sum(dim=1)
+            yaw_error = (self._command[:, 2] - angular_body[:, 2]).square()
+            yaw_tracking = torch.exp(-(roll_pitch_error / ang_std2 + yaw_error / yaw_std2))
+        if stepping_gate is not None:
+            linear_tracking = linear_tracking * stepping_gate
+            yaw_tracking = yaw_tracking * stepping_gate
         terms[:,0] = self._reward_weights[0] * linear_tracking
         terms[:,1] = self._reward_weights[1] * yaw_tracking
+        self._training_pure_turn_tracking = None
+        if getattr(self, "collect_training_stats", False):
+            from .ops.training_log import pure_turn_tracking_statistics
+            self._training_pure_turn_tracking = pure_turn_tracking_statistics(
+                torch,
+                command=self._command,
+                angular_velocity_body=angular_body,
+                track_angular_reward=terms[:, 1],
+            )
         terms[:, 2] = self._reward_weights[2] * torch.exp(
             -upright_error / max(float(reward_cfg.upright_std) ** 2, 1.0e-6)
         )
@@ -1891,6 +2620,202 @@ class WarpVelocityEnv:
                 trot_penalty=reward_cfg.bound_gait_trot_penalty,
             )
             terms[:, gait_index] = self._reward_weights[gait_index] * gait_score
+        if "track_velocity_low_speed" in self._reward_term_names:
+            low_speed_index = self._reward_term_names.index("track_velocity_low_speed")
+            low_speed_kernel = low_speed_velocity_tracking_kernel(
+                torch,
+                command=self._command,
+                linear_velocity_body=linear_body,
+                angular_velocity_body=angular_body,
+                lin_std=reward_cfg.low_speed_lin_vel_std,
+                yaw_std=reward_cfg.low_speed_ang_vel_std,
+                min_command=reward_cfg.low_speed_min_command,
+                max_command=reward_cfg.low_speed_max_command,
+                combine=reward_cfg.low_speed_combine,
+            )
+            if stepping_gate is not None:
+                low_speed_kernel = low_speed_kernel * stepping_gate
+            terms[:, low_speed_index] = (
+                self._reward_weights[low_speed_index] * low_speed_kernel
+            )
+            if getattr(self, "collect_training_stats", False):
+                from .ops.training_log import low_speed_kernel_statistics
+                self._training_low_speed_sums, self._training_low_speed_max = (
+                    low_speed_kernel_statistics(
+                        torch,
+                        command=self._command,
+                        kernel=low_speed_kernel,
+                        min_command=reward_cfg.low_speed_min_command,
+                        max_command=reward_cfg.low_speed_max_command,
+                    )
+                )
+        self._training_run_launch_clock_sums = None
+        if "gait_contact_match" in self._reward_term_names and self._gait_clock is not None:
+            gait_match_index = self._reward_term_names.index("gait_contact_match")
+            gait_weight, gait_swing, gait_progress = self._gait_clock.schedule()
+            use_debounced = (
+                bool(reward_cfg.gait_contact_use_debounced)
+                and reward_cfg.stepping_gate_debounce_s > 0.0
+                and (
+                    reward_cfg.stepping_gate_debounce_start_step <= 0
+                    or self.common_step_counter > reward_cfg.stepping_gate_debounce_start_step
+                )
+            )
+            match_contact_time = (
+                self._stepping_gate_contact_time if use_debounced else self._current_contact_time
+            )
+            gait_match = gait_contact_match_reward(
+                torch,
+                foot_contact_time=match_contact_time,
+                weight=gait_weight,
+                swing=gait_swing,
+                progress=gait_progress,
+                stance_lift_penalty=reward_cfg.gait_stance_lift_penalty,
+                swing_contact_penalty=reward_cfg.gait_swing_contact_penalty,
+                swing_contact_grace=reward_cfg.gait_swing_contact_grace,
+            )
+            weighted_gait_match = self._reward_weights[gait_match_index] * gait_match
+            terms[:, gait_match_index] = weighted_gait_match
+            if getattr(self, "collect_training_stats", False):
+                launch_f = (self._gait_clock.run_launch_remaining > 1.0e-6).to(torch.float32)
+                total_f = torch.as_tensor(
+                    float(self.num_envs), device=self._torch_device, dtype=torch.float32
+                )
+                run_thr = self.cfg_obj.gait_clock.run_speed
+                vx_gt_run = (
+                    (self._command[:, 0] > float(run_thr)).to(torch.float32).sum()
+                    if run_thr is not None
+                    else torch.zeros((), device=self._torch_device, dtype=torch.float32)
+                )
+                self._training_run_launch_clock_sums = torch.stack((
+                    total_f,
+                    vx_gt_run,
+                    launch_f.sum(),
+                    (weighted_gait_match * launch_f).sum(),
+                    weighted_gait_match.sum(),
+                    (gait_match * launch_f).sum(),
+                ))
+        self._training_turn_anchor_sums = None
+        if (
+            "turn_in_place_anchor" in self._reward_term_names
+            and self._turn_in_place_anchor is not None
+        ):
+            anchor_index = self._reward_term_names.index("turn_in_place_anchor")
+            anchor_active = (
+                reward_cfg.turn_in_place_anchor_start_step <= 0
+                or self.common_step_counter > reward_cfg.turn_in_place_anchor_start_step
+            )
+            anchor_excess, anchor_stats = self._turn_in_place_anchor.step(
+                self._command,
+                self._arrays["xpos"][:, self._base_body_id, :2],
+                step_dt=self.step_dt,
+                deadband=reward_cfg.turn_in_place_anchor_deadband,
+                saturation=reward_cfg.turn_in_place_anchor_saturation,
+                braking_time=reward_cfg.turn_in_place_anchor_braking_time,
+                min_command=reward_cfg.turn_in_place_anchor_min_command,
+                collect_stats=bool(getattr(self, "collect_training_stats", False)) and anchor_active,
+            )
+            if anchor_active:
+                terms[:, anchor_index] = self._reward_weights[anchor_index] * anchor_excess
+                self._training_turn_anchor_sums = anchor_stats
+            else:
+                terms[:, anchor_index] = 0.0
+                self._training_turn_anchor_sums = None
+        self._training_heading_anchor_sums = None
+        if (
+            "straight_heading_anchor" in self._reward_term_names
+            and self._straight_heading_anchor is not None
+        ):
+            h_anchor_index = self._reward_term_names.index("straight_heading_anchor")
+            h_anchor_active = (
+                reward_cfg.straight_heading_anchor_start_step <= 0
+                or self.common_step_counter > reward_cfg.straight_heading_anchor_start_step
+            )
+            h_anchor_excess, h_anchor_stats = self._straight_heading_anchor.step(
+                self._command,
+                self._heading(),
+                is_heading_env=self._is_heading_env,
+                step_dt=self.step_dt,
+                deadband=reward_cfg.straight_heading_anchor_deadband,
+                saturation=reward_cfg.straight_heading_anchor_saturation,
+                settling_time=reward_cfg.straight_heading_anchor_settling_time,
+                min_command=reward_cfg.straight_heading_anchor_min_command,
+                collect_stats=bool(getattr(self, "collect_training_stats", False)) and h_anchor_active,
+            )
+            if h_anchor_active:
+                terms[:, h_anchor_index] = self._reward_weights[h_anchor_index] * h_anchor_excess
+                self._training_heading_anchor_sums = h_anchor_stats
+            else:
+                terms[:, h_anchor_index] = 0.0
+                self._training_heading_anchor_sums = None
+        self._training_turn_in_place_sums = None
+        if "track_turn_in_place" in self._reward_term_names:
+            turn_index = self._reward_term_names.index("track_turn_in_place")
+            turn_kernel = turn_in_place_velocity_tracking_kernel(
+                torch,
+                command=self._command,
+                linear_velocity_body=linear_body,
+                angular_velocity_body=angular_body,
+                lin_std=reward_cfg.turn_in_place_lin_vel_std,
+                yaw_std=reward_cfg.turn_in_place_ang_vel_std,
+                min_command=reward_cfg.turn_in_place_min_command,
+                max_command=reward_cfg.turn_in_place_max_command,
+                combine=reward_cfg.turn_in_place_combine,
+            )
+            if stepping_gate is not None:
+                turn_kernel = turn_kernel * stepping_gate
+            terms[:, turn_index] = self._reward_weights[turn_index] * turn_kernel
+            if getattr(self, "collect_training_stats", False):
+                from .ops.training_log import turn_in_place_kernel_statistics
+                self._training_turn_in_place_sums = turn_in_place_kernel_statistics(
+                    torch,
+                    command=self._command,
+                    linear_velocity_body=linear_body,
+                    kernel=turn_kernel,
+                    min_command=reward_cfg.turn_in_place_min_command,
+                    max_command=reward_cfg.turn_in_place_max_command,
+                )
+        self._training_cycle_mean_sums = None
+        if (
+            "track_velocity_cycle_mean" in self._reward_term_names
+            and self._cycle_velocity_tracker is not None
+        ):
+            cyc_index = self._reward_term_names.index("track_velocity_cycle_mean")
+            cyc_kernel, cyc_stats = self._cycle_velocity_tracker.step(
+                self._command,
+                linear_body,
+                angular_body,
+                step_dt=self.step_dt,
+                clock_frequency=self._gait_clock.frequency if self._gait_clock is not None else None,
+                default_period_s=reward_cfg.cycle_mean_default_period_s,
+                min_steps=reward_cfg.cycle_mean_min_steps,
+                max_steps=reward_cfg.cycle_mean_max_steps,
+                lin_std=reward_cfg.cycle_mean_lin_vel_std,
+                yaw_std=reward_cfg.cycle_mean_ang_vel_std,
+                min_command=reward_cfg.cycle_mean_min_command,
+                max_command=reward_cfg.cycle_mean_max_command,
+                max_vx=reward_cfg.cycle_mean_max_vx,
+                combine=reward_cfg.cycle_mean_combine,
+                stepping_gate=stepping_gate,
+                reset_on_command_change=(self.cfg_obj.command.source == "external"),
+                is_heading_env=self._is_heading_env,
+                collect_stats=bool(getattr(self, "collect_training_stats", False)),
+            )
+            terms[:, cyc_index] = self._reward_weights[cyc_index] * cyc_kernel
+            self._training_cycle_mean_sums = cyc_stats
+        self._training_low_speed_straight = None
+        self._training_low_speed_straight_signed = None
+        if getattr(self, "collect_training_stats", False):
+            from .ops.training_log import (
+                low_speed_straight_signed_statistics,
+                low_speed_straight_statistics,
+            )
+            self._training_low_speed_straight = low_speed_straight_statistics(
+                torch, command=self._command
+            )
+            self._training_low_speed_straight_signed = low_speed_straight_signed_statistics(
+                torch, command=self._command
+            )
         # Match mjlab RewardManager: sanitize each weighted, dt-scaled term.
         terms.mul_(self.step_dt)
         torch.nan_to_num(terms, nan=0.0, posinf=0.0, neginf=0.0, out=terms)
@@ -1909,44 +2834,51 @@ class WarpVelocityEnv:
         projected_gravity = _quat_apply_inverse(quaternion, self._gravity_world)
         joint_position = self._arrays["qpos"].index_select(1, self._joint_qpos_ids)
         joint_velocity = self._arrays["qvel"].index_select(1, self._joint_dof_ids)
-        actor = self._actor_obs
-        actor[:, 0:3].copy_(base_linear_velocity)
-        actor[:, 3:6].copy_(base_angular_velocity)
-        actor[:, 6:9].copy_(projected_gravity)
-        actor[:, 9 : 9 + self.num_actions].copy_(
-            joint_position - self._default_joint_pos.unsqueeze(0)
-        )
-        joint_velocity_start = 9 + self.num_actions
-        action_start = joint_velocity_start + self.num_actions
-        command_start = action_start + self.num_actions
-        height_start = command_start + 3
-        actor[:, joint_velocity_start:action_start].copy_(joint_velocity)
-        actor[:, action_start:command_start].copy_(self._action)
-        actor[:, command_start:height_start].copy_(self._command)
-        if self.cfg_obj.observations.include_height_scan:
-            actor[:, height_start:].copy_(
+        joint_pos_rel = joint_position - self._default_joint_pos.unsqueeze(0)
+        scaled_height = None
+        if "height_scan" in self._actor_obs_slices or "height_scan" in self._critic_obs_slices:
+            scaled_height = (
                 self._terrain_scan_height
                 / max(float(self.cfg_obj.observations.terrain_scan_max_distance), 1.0e-6)
             )
 
+        actor = self._actor_obs
+        if "base_lin_vel_b" in self._actor_obs_slices:
+            actor[:, self._actor_obs_slices["base_lin_vel_b"]].copy_(base_linear_velocity)
+        actor[:, self._actor_obs_slices["base_ang_vel_b"]].copy_(base_angular_velocity)
+        actor[:, self._actor_obs_slices["projected_gravity"]].copy_(projected_gravity)
+        actor[:, self._actor_obs_slices["joint_pos_rel"]].copy_(joint_pos_rel)
+        actor[:, self._actor_obs_slices["joint_vel"]].copy_(joint_velocity)
+        actor[:, self._actor_obs_slices["last_action"]].copy_(self._action)
+        actor[:, self._actor_obs_slices["command"]].copy_(self._command)
+        gait_clock_obs = self._gait_clock.observation() if self._gait_clock is not None else None
+        if "gait_clock" in self._actor_obs_slices and gait_clock_obs is not None:
+            actor[:, self._actor_obs_slices["gait_clock"]].copy_(gait_clock_obs)
+        if "height_scan" in self._actor_obs_slices and scaled_height is not None:
+            actor[:, self._actor_obs_slices["height_scan"]].copy_(scaled_height)
+
         critic = self._critic_obs
-        critic[:, : self.num_obs].copy_(actor)
-        critic_offset = self.num_obs
-        critic[:, critic_offset : critic_offset + self._foot_count].copy_(self._foot_height)
-        critic_offset += self._foot_count
-        critic[:, critic_offset : critic_offset + self._foot_count].copy_(
-            self._current_air_time
-        )
-        critic_offset += self._foot_count
-        critic[:, critic_offset : critic_offset + self._foot_count].copy_(
+        critic[:, self._critic_obs_slices["base_lin_vel_b"]].copy_(base_linear_velocity)
+        critic[:, self._critic_obs_slices["base_ang_vel_b"]].copy_(base_angular_velocity)
+        critic[:, self._critic_obs_slices["projected_gravity"]].copy_(projected_gravity)
+        critic[:, self._critic_obs_slices["joint_pos_rel"]].copy_(joint_pos_rel)
+        critic[:, self._critic_obs_slices["joint_vel"]].copy_(joint_velocity)
+        critic[:, self._critic_obs_slices["last_action"]].copy_(self._action)
+        critic[:, self._critic_obs_slices["command"]].copy_(self._command)
+        if "gait_clock" in self._critic_obs_slices and gait_clock_obs is not None:
+            critic[:, self._critic_obs_slices["gait_clock"]].copy_(gait_clock_obs)
+        if "height_scan" in self._critic_obs_slices and scaled_height is not None:
+            critic[:, self._critic_obs_slices["height_scan"]].copy_(scaled_height)
+        critic[:, self._critic_obs_slices["foot_height"]].copy_(self._foot_height)
+        critic[:, self._critic_obs_slices["foot_air_time"]].copy_(self._current_air_time)
+        critic[:, self._critic_obs_slices["foot_contact"]].copy_(
             (self._feet_contact["found"] > 0).float()
         )
-        critic_offset += self._foot_count
         contact_force = self._feet_contact["force"].flatten(start_dim=1)
-        critic[:, critic_offset:].copy_(
+        critic[:, self._critic_obs_slices["foot_contact_forces_log"]].copy_(
             torch.sign(contact_force) * torch.log1p(contact_force.abs())
         )
-        actor[:, 9:9 + self.num_actions].add_(self._encoder_bias)
+        actor[:, self._actor_obs_slices["joint_pos_rel"]].add_(self._encoder_bias)
         if add_noise and self.cfg_obj.observations.actor_noise:
             self._apply_actor_noise()
         if hasattr(self, "_state"):
@@ -1955,24 +2887,26 @@ class WarpVelocityEnv:
     def _apply_actor_noise(self, env_ids=None) -> None:
         rows = slice(None) if env_ids is None else env_ids
         ranges = self.cfg_obj.observations.actor_noise_ranges
-        slices = {
-            "base_lin_vel": slice(0, 3),
-            "base_ang_vel": slice(3, 6),
-            "projected_gravity": slice(6, 9),
-            "joint_pos": slice(9, 9 + self.num_actions),
-            "joint_vel": slice(9 + self.num_actions, 9 + 2 * self.num_actions),
-        }
-        for name, section in slices.items():
-            low, high = ranges[name]
+        for field_name, noise_key in (
+            ("base_lin_vel_b", "base_lin_vel"),
+            ("base_ang_vel_b", "base_ang_vel"),
+            ("projected_gravity", "projected_gravity"),
+            ("joint_pos_rel", "joint_pos"),
+            ("joint_vel", "joint_vel"),
+        ):
+            section = self._actor_obs_slices.get(field_name)
+            if section is None:
+                continue
+            low, high = ranges[noise_key]
             values = self._actor_obs[rows, section]
             self._actor_obs[rows, section] = values + self._sample_uniform(values.shape, low, high)
-        height_start = 9 + 3 * self.num_actions + 3
-        low, high = ranges["height_scan"]
-        scale = max(float(self.cfg_obj.observations.terrain_scan_max_distance), 1.0e-6)
-        if self.cfg_obj.observations.include_height_scan:
+        height_section = self._actor_obs_slices.get("height_scan")
+        if height_section is not None:
+            low, high = ranges["height_scan"]
+            scale = max(float(self.cfg_obj.observations.terrain_scan_max_distance), 1.0e-6)
             # Noise is applied in metres before scaling, as in the sensor term.
-            noise = self._sample_uniform(self._actor_obs[rows, height_start:].shape, low, high)
-            self._actor_obs[rows, height_start:] = (self._terrain_scan_height[rows] + noise) / scale
+            noise = self._sample_uniform(self._actor_obs[rows, height_section].shape, low, high)
+            self._actor_obs[rows, height_section] = (self._terrain_scan_height[rows] + noise) / scale
 
     def _make_step_info(
         self,

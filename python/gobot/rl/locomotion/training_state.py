@@ -1,13 +1,26 @@
-"""Checkpoint helpers for locomotion terrain curriculum assignments."""
+"""Checkpoint helpers for locomotion terrain curriculum and environment training state."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Mapping
 
 import numpy as np
 
 
 TERRAIN_CURRICULUM_STATE_VERSION = 1
+ENV_TRAINING_STATE_VERSION = 3
+
+
+@dataclass(frozen=True)
+class RestoredEnvTrainingState:
+    """Validated environment progress and terrain assignments restored from a checkpoint."""
+
+    common_step_counter: int
+    profile_step_counter: int
+    levels: np.ndarray
+    terrain_types: np.ndarray
+    mean_terrain_level: float
 
 
 def build_terrain_curriculum_state(
@@ -81,8 +94,102 @@ def _validate_assignments(
         raise RuntimeError("terrain curriculum checkpoint contains an out-of-range terrain type")
 
 
+def build_env_training_state(
+    *,
+    backend: str,
+    num_envs: int,
+    common_step_counter: int,
+    training_profile: str,
+    profile_step_counter: int,
+    levels: Any,
+    terrain_types: Any,
+    rows: int,
+    cols: int,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Serialize shared environment training-state header, terrain curriculum, and backend extras."""
+    state: dict[str, Any] = {
+        "version": ENV_TRAINING_STATE_VERSION,
+        "backend": str(backend),
+        "num_envs": int(num_envs),
+        "common_step_counter": int(common_step_counter),
+        "training_profile": str(training_profile),
+        "profile_step_counter": int(profile_step_counter),
+        "terrain_curriculum": build_terrain_curriculum_state(
+            levels,
+            terrain_types,
+            rows=rows,
+            cols=cols,
+        ),
+    }
+    if extra:
+        state.update(extra)
+    return state
+
+
+def restore_env_training_state(
+    state: Mapping[str, Any],
+    *,
+    backend: str,
+    num_envs: int,
+    training_profile: str,
+    current_levels: Any,
+    current_types: Any,
+    rows: int,
+    cols: int,
+) -> RestoredEnvTrainingState:
+    """Validate environment training-state metadata and restore terrain assignments."""
+    for key, expected in (
+        ("version", ENV_TRAINING_STATE_VERSION),
+        ("backend", backend),
+        ("num_envs", num_envs),
+        ("training_profile", training_profile),
+    ):
+        if state.get(key) != expected:
+            raise RuntimeError(f"checkpoint {key} does not match the environment")
+    terrain_state = state["terrain_curriculum"]
+    if not isinstance(terrain_state, Mapping):
+        raise ValueError("checkpoint requires terrain curriculum state")
+
+    levels, terrain_types = restore_terrain_curriculum_assignments(
+        terrain_state,
+        current_levels,
+        current_types,
+        rows=rows,
+        cols=cols,
+    )
+    return RestoredEnvTrainingState(
+        common_step_counter=int(state["common_step_counter"]),
+        profile_step_counter=int(state["profile_step_counter"]),
+        levels=levels,
+        terrain_types=terrain_types,
+        mean_terrain_level=float(np.mean(levels)),
+    )
+
+
+def env_training_restore_summary(
+    restored: RestoredEnvTrainingState,
+    *,
+    mean_terrain_level: float | None = None,
+) -> dict[str, Any]:
+    """Format the standard restore summary dictionary returned by velocity environments."""
+    return {
+        "common_step_counter": int(restored.common_step_counter),
+        "profile_curriculum": "exact",
+        "terrain_curriculum": "exact",
+        "mean_terrain_level": float(
+            restored.mean_terrain_level if mean_terrain_level is None else mean_terrain_level
+        ),
+    }
+
+
 __all__ = [
+    "ENV_TRAINING_STATE_VERSION",
+    "RestoredEnvTrainingState",
     "TERRAIN_CURRICULUM_STATE_VERSION",
+    "build_env_training_state",
     "build_terrain_curriculum_state",
+    "env_training_restore_summary",
+    "restore_env_training_state",
     "restore_terrain_curriculum_assignments",
 ]

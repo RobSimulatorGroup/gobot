@@ -230,15 +230,11 @@ def test_rotation_autograd_gradients_and_torch_compile():
 
 
 def test_xyzw_motion_amp_convention_and_reexports(monkeypatch):
-    from gobot.rl.locomotion import math as loco_math
     from gobot.rl.locomotion import motion as loco_motion
     from gobot.rl.locomotion import scene as loco_scene
     from gobot.rl.locomotion import training as loco_training
     from gobot.rl.motion_amp import rotations as amp_rot
     from gobot.rl.supermimic import evaluate as sm_eval
-    from gobot.rl.supermimic import geometry as sm_geom
-    from gobot.rl.supermimic import rotation_primitives as sm_rp
-    from gobot.rl.supermimic import rotations as sm_rot
     from gobot.rl.supermimic import training as sm_training
 
     # motion_amp uses XYZW; verify exact match with WXYZ matrix_from_quat.
@@ -246,13 +242,7 @@ def test_xyzw_motion_amp_convention_and_reexports(monkeypatch):
     q_xyzw = q_wxyz[..., (1, 2, 3, 0)]
     torch.testing.assert_close(amp_rot.quat_to_matrix(q_xyzw), rot.matrix_from_quat(q_wxyz), atol=1e-6, rtol=1e-6)
 
-    # Compatibility re-export identity and keyword-argument checks.
-    assert sm_rp.matrix_from_quat is rp.matrix_from_quat
-    assert sm_rot.quat_integrate is rot.quat_integrate
-    assert sm_geom.mat_to_quat is rot.mat_to_quat
-    assert loco_math.find_node_by_name is scene_utils.find_node_by_name
-    assert loco_math.quaternion_to_yaw is rot.quaternion_to_yaw
-    assert loco_math.quaternion_from_yaw is rot.quaternion_from_yaw
+    # Shared helper identity and keyword-argument checks.
     assert loco_scene.joint_gain_array is scene_utils.joint_gain_array
     assert loco_training.atomic_json is common_io.atomic_json
 
@@ -354,7 +344,7 @@ def test_python_import_boundary_checker_positive_and_negative():
         ("from ...rl import supermimic", "gobot.rl.supermimic"),
         ("from .. import supermimic", "gobot.rl.supermimic"),
         ("import gobot.rl.supermimic.rotations", "gobot.rl.supermimic.rotations"),
-        ("from gobot.rl.locomotion.training import snapshot_sources", "gobot.rl.locomotion.training"),
+        ("from gobot.rl.locomotion.training import run", "gobot.rl.locomotion.training"),
         ("from ..locomotion import logger", "gobot.rl.locomotion"),
         ("from gobot.rl.training import locomotion", "gobot.rl.training.locomotion"),
         ("from ..training.locomotion import LocomotionTrainConfig", "gobot.rl.training.locomotion"),
@@ -370,7 +360,7 @@ def test_python_import_boundary_checker_positive_and_negative():
     # task adapters (e.g. gobot.rl.training.locomotion), and rsl_rl (except rsl_rl_loop.py),
     # while training/locomotion.py is allowed to import gobot.rl.locomotion.
     training_pkg = ("gobot", "rl", "training")
-    shared_training_forbidden = mod.rl_training_forbidden_prefixes("artifacts.py")
+    shared_training_forbidden = mod.rl_training_forbidden_prefixes("status.py")
     assert (
         mod.check_python_import_boundaries(
             "from gobot.rl.common.io import atomic_json\nfrom .workflow import TrainingSpec\n",
@@ -675,97 +665,12 @@ def test_prepare_robot_scene_and_velocity_adapter():
         prepare_velocity_scene(SimpleNamespace(robot=None), context=ctx)
 
 
-def test_training_artifacts_snapshot_sources(tmp_path):
-    from gobot.rl.locomotion import training as loco_training
-    from gobot.rl.training.artifacts import snapshot_sources
-
-    assert loco_training.snapshot_sources is snapshot_sources
-
-    project_dir = tmp_path / "project"
-    project_dir.mkdir()
-    (project_dir / "world.jscn").write_text('{"__VERSION__": 1}\n')
-    (project_dir / "notes.txt").write_text("ignored non-source file\n")
-    extra = tmp_path / "custom_task.py"
-    extra.write_text("TASK = 'demo'\n")
-
-    # Place output inside project_dir to confirm snapshot_sources excludes its own output dir.
-    out_dir = project_dir / "run_out"
-    digest_a = snapshot_sources(out_dir, project_dir, source_files=(extra,))
-    assert len(digest_a) == 64
-    assert (out_dir / "sources.sha256").read_text().strip() == digest_a
-
-    with tarfile.open(out_dir / "sources.tar.gz", "r:gz") as archive:
-        names = set(archive.getnames())
-
-    assert "python/gobot/rl/training/artifacts.py" in names
-    assert "python/gobot/rl/common/rotations.py" in names
-    assert "project/world.jscn" in names
-    assert "project/notes.txt" not in names
-    assert "task_sources/0/custom_task.py" in names
-    assert not any(name.startswith("project/run_out/") for name in names)
-
-    # Identical inputs produce identical digest; mutating a project file changes the digest.
-    out_dir_b = tmp_path / "run_out_b"
-    digest_b = snapshot_sources(out_dir_b, project_dir, source_files=(extra,))
-    assert digest_b == digest_a
-
-    (project_dir / "world.jscn").write_text('{"__VERSION__": 1, "edited": true}\n')
-    digest_c = snapshot_sources(tmp_path / "run_out_c", project_dir, source_files=(extra,))
-    assert digest_c != digest_a
-
-    with pytest.raises(FileNotFoundError):
-        snapshot_sources(tmp_path / "missing", project_dir, source_files=(tmp_path / "absent.py",))
-
-
-def test_training_artifacts_checkout_source_paths(tmp_path):
-    import importlib.util
-
-    repo_root = Path(__file__).resolve().parents[2]
-    checkout_artifacts_path = repo_root / "python/gobot/rl/training/artifacts.py"
-    spec = importlib.util.spec_from_file_location("_checkout_training_artifacts", checkout_artifacts_path)
-    assert spec is not None and spec.loader is not None
-    checkout_artifacts = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(checkout_artifacts)
-
-    expected_manual_binding_paths = (
-        "src/gobot/python/manual_bindings/manual_binding_app_context.cpp",
-        "src/gobot/python/manual_bindings/manual_binding_app_context_batch.cpp",
-        "src/gobot/python/manual_bindings/manual_binding_external_simulation.cpp",
-        "src/gobot/python/manual_bindings/manual_binding_locomotion_batch.cpp",
-    )
-    for rel_path in expected_manual_binding_paths:
-        assert rel_path in checkout_artifacts._CHECKOUT_SOURCE_PATHS
-        assert (repo_root / rel_path).is_file()
-
-    project_dir = tmp_path / "project"
-    project_dir.mkdir()
-    (project_dir / "world.jscn").write_text('{"__VERSION__": 1}\n')
-    out_dir = tmp_path / "checkout_out"
-    checkout_artifacts.snapshot_sources(out_dir, project_dir)
-
-    with tarfile.open(out_dir / "sources.tar.gz", "r:gz") as archive:
-        names = set(archive.getnames())
-
-    for rel_path in expected_manual_binding_paths:
-        assert rel_path in names
-    optional_untracked_paths = frozenset({"uv.lock"})
-    for rel_path in checkout_artifacts._CHECKOUT_SOURCE_PATHS:
-        if rel_path in optional_untracked_paths:
-            assert (rel_path in names) == (repo_root / rel_path).is_file()
-        else:
-            assert (repo_root / rel_path).is_file()
-            assert rel_path in names
-
-
 def test_training_cpu_logger_bookkeeping():
-    from gobot.rl.locomotion import logger as loco_logger
     from gobot.rl.training.logging import (
         _install_cpu_logger_bookkeeping,
         install_cpu_logger_bookkeeping,
     )
 
-    assert loco_logger.install_cpu_logger_bookkeeping is install_cpu_logger_bookkeeping
-    assert loco_logger._install_cpu_logger_bookkeeping is install_cpu_logger_bookkeeping
     assert _install_cpu_logger_bookkeeping is install_cpu_logger_bookkeeping
 
     logger = SimpleNamespace(
@@ -928,28 +833,20 @@ def test_training_stdlib_modules_avoid_heavy_imports():
     code = (
         "import sys; "
         "import gobot.rl.training.status; "
-        "import gobot.rl.training.artifacts; "
         "assert 'torch' not in sys.modules, 'torch leaked into stdlib training module'; "
         "assert 'rsl_rl' not in sys.modules, 'rsl_rl leaked into stdlib training module'"
     )
-    result = subprocess.run(
-        [sys.executable, *(("-S",) if sys.flags.no_site else ()), "-c", code],
-        capture_output=True,
-        text=True,
-    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
 
 
 def test_common_distributed_primitives_and_env_parsing(monkeypatch):
-    from gobot.rl.locomotion import distributed as loco_dist
     from gobot.rl.supermimic import distributed as sm_dist
     from gobot.rl.tracking import distributed as tracking_dist
     from gobot.rl.training import distributed as training_dist
 
-    # Compatibility re-exports point to canonical implementations.
-    assert loco_dist.DistributedTraining is training_dist.DistributedTraining
+    # Re-exports point to canonical implementations.
     assert tracking_dist.DistributedTraining is training_dist.DistributedTraining
-    assert loco_dist.cpu_state is common_dist.cpu_state
     assert tracking_dist.cpu_state is common_dist.cpu_state
     assert tracking_dist.state_digest is common_dist.state_digest
     assert sm_dist.GradientReducer is common_dist.GradientReducer
@@ -1254,7 +1151,7 @@ assert hasattr(scene_utils, "find_node_by_name")
 assert set(common.__all__) <= set(dir(common))
 """
     result = subprocess.run(
-        [sys.executable, *(("-S",) if sys.flags.no_site else ()), "-c", source],
+        [sys.executable, "-c", source],
         cwd=Path(__file__).resolve().parents[2],
         env=os.environ.copy(),
         text=True,

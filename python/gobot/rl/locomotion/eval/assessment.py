@@ -3,19 +3,26 @@ from __future__ import annotations
 import argparse
 from copy import deepcopy
 from dataclasses import replace
+import hashlib
 import json
 import math
 from pathlib import Path
 import numpy as np
 import torch
 from gobot.rl.locomotion import make_velocity_env
-from gobot.rl.locomotion.gait_metrics import BipedGaitMetrics, QuadrupedGaitMetrics
-from gobot.rl.locomotion.manifest import validate_policy
+from gobot.rl.locomotion.eval.gait_metrics import BipedGaitMetrics, QuadrupedGaitMetrics
+from gobot.rl.locomotion.heading_hold import (
+    HeadingHoldCfg,
+    HeadingHoldController,
+    HeadingPerturbationCfg,
+    HeadingSensorPerturber,
+)
+from gobot.rl.locomotion.manifest import apply_manifest_runtime_overrides, validate_policy
 from gobot.rl.checkpoint_policy import CheckpointPolicy
 from gobot.rl.policy import policy_manifest_from_checkpoint
-from .presets import Experiment, task_config
-from .evaluation_budget import add_budget_arguments, evaluation_budget
-from gobot.rl.locomotion.capabilities import assess_capabilities
+from ..presets import Experiment, task_config
+from ..ops.evaluation_budget import add_budget_arguments, evaluation_budget
+from .capabilities import assess_capabilities
 
 
 def array(value):
@@ -27,7 +34,18 @@ def fixed_commands(cfg):
     cfg.capture_transitions = True
     cfg.command.source = "external"
     cfg.command_curriculum = cfg.run_command_curriculum = ()
-    for key in ('rel_standing_envs','rel_heading_envs','rel_world_envs','rel_forward_envs','rel_run_envs'):
+    for key in (
+        'rel_standing_envs',
+        'rel_heading_envs',
+        'rel_world_envs',
+        'rel_forward_envs',
+        'rel_run_envs',
+        'rel_turn_in_place_envs',
+        'stand_exit_turn_in_place_prob',
+        'stand_exit_run_prob',
+        'rel_low_speed_straight_envs',
+        'rel_low_speed_envs',
+    ):
         setattr(cfg.command,key,0.)
     cfg.command.heading_command = False
     cfg.command.resampling_time_range = (1e9,1e9)
@@ -37,6 +55,108 @@ def fixed_commands(cfg):
     cfg.observations.actor_noise = False
     cfg.push_enabled = cfg.domain_randomization.enabled = False
     cfg.terrain_curriculum = False
+
+
+def describe_scene_terrain_resource(project_path: str | Path, scene_path: str) -> dict[str, str | None]:
+    """Return resolved scene and authored terrain resource paths with SHA-256 digests."""
+    root = Path(project_path).resolve()
+    rel_scene = str(scene_path).removeprefix('res://')
+    scene_file = (root / rel_scene).resolve()
+    if not scene_file.is_file():
+        raise FileNotFoundError(f'evaluation scene not found: {scene_path} ({scene_file})')
+    scene_bytes = scene_file.read_bytes()
+    scene_sha = f'sha256:{hashlib.sha256(scene_bytes).hexdigest()}'
+    scene_json = json.loads(scene_bytes.decode('utf-8'))
+    terrain_paths = [
+        item['__PATH__']
+        for item in scene_json.get('__EXT_RESOURCES__', [])
+        if item.get('__TYPE__') == 'TerrainGeneratorConfig'
+    ]
+    terrain_rel = str(terrain_paths[0]) if len(terrain_paths) == 1 else None
+    terrain_sha = None
+    if terrain_rel is not None:
+        terrain_file = (root / terrain_rel.removeprefix('res://')).resolve()
+        if not terrain_file.is_file():
+            raise FileNotFoundError(
+                f'terrain resource referenced by {scene_path} not found: {terrain_rel} ({terrain_file})'
+            )
+        terrain_sha = f'sha256:{hashlib.sha256(terrain_file.read_bytes()).hexdigest()}'
+    return {
+        'scene_path': str(scene_path),
+        'scene_sha256': scene_sha,
+        'terrain_resource_path': terrain_rel,
+        'terrain_resource_sha256': terrain_sha,
+    }
+
+
+def resolve_evaluation_scene_path(
+    cfg,
+    manifest,
+    *,
+    exp: Experiment,
+    terrain: str,
+    scene_path: str | None = None,
+) -> str:
+    """Resolve the authored scene for evaluation without silent terrain fallback.
+
+    - Explicit ``scene_path`` always binds directly and must exist on disk.
+    - Same-stage evaluation requires the manifest's bound ``scene_path`` to exist on disk
+      (raising ``FileNotFoundError`` if missing rather than silently falling back).
+    - Cross-stage evaluation onto ``flat`` selects the robot's unambiguous flat scene.
+    - Cross-stage evaluation onto ``rough`` (e.g. a flat policy evaluated on rough terrain)
+      requires an explicit ``scene_path`` so the target rough terrain cannot be chosen silently.
+    """
+    if terrain not in {'flat', 'rough'}:
+        raise ValueError(f"evaluation terrain must be 'flat' or 'rough', got {terrain!r}")
+    root = Path(cfg.project_path).resolve()
+    if scene_path is not None:
+        selected = str(scene_path).strip()
+        if not selected:
+            raise ValueError('explicit evaluation scene_path must be non-empty')
+        candidate = root / selected.removeprefix('res://')
+        if not candidate.is_file():
+            raise FileNotFoundError(f'explicit evaluation scene not found: {selected} ({candidate})')
+        return selected
+
+    default_terrain = 'flat' if str(exp.stage).startswith('flat') else 'rough'
+    if terrain == default_terrain:
+        manifest_scene = (
+            str(getattr(manifest, 'scene_path', '') or '').strip() if manifest is not None else ''
+        )
+        if manifest_scene:
+            candidate = root / manifest_scene.removeprefix('res://')
+            if not candidate.is_file():
+                raise FileNotFoundError(
+                    f'same-stage evaluation scene from manifest is missing: {manifest_scene} ({candidate})'
+                )
+            return manifest_scene
+        if manifest is not None:
+            raise ValueError(
+                f'same-stage evaluation on {terrain!r} with an empty manifest scene_path requires '
+                f'an explicit scene_path to avoid silent terrain fallback'
+            )
+        if terrain == 'rough':
+            raise ValueError(
+                'same-stage rough evaluation without a manifest scene_path requires an explicit '
+                'scene_path (e.g. "res://g1_scene.jscn") to avoid silent terrain fallback'
+            )
+        selected = str(task_config(replace(exp, stage=terrain), play=True).scene_path)
+        candidate = root / selected.removeprefix('res://')
+        if not candidate.is_file():
+            raise FileNotFoundError(f'default evaluation scene not found: {selected} ({candidate})')
+        return selected
+
+    if terrain == 'flat':
+        selected = str(task_config(replace(exp, stage='flat'), play=True).scene_path)
+        candidate = root / selected.removeprefix('res://')
+        if not candidate.is_file():
+            raise FileNotFoundError(f'flat evaluation scene not found: {selected} ({candidate})')
+        return selected
+
+    raise ValueError(
+        f'cross-stage evaluation of {exp.stage!r} policy on rough terrain requires an explicit '
+        f'scene_path (e.g. "res://g1_scene.jscn") to avoid silent terrain fallback'
+    )
 
 
 def evaluation_scene(cfg, directory, seed, *, continuous=False, speed=3., seconds=30., slope=0.):
@@ -76,7 +196,9 @@ def heading_angle(quaternion):
 
 
 def rollout(env, policy, *, command, steps, route=False, seed=71, sequence=None, reference=None,
-            route_half_length=3.25, route_half_width=3.5, warmup_s=2.):
+            route_half_length=3.25, route_half_width=3.5, warmup_s=2., step_observer=None,
+            heading_hold: HeadingHoldCfg | None = None,
+            heading_perturbation: HeadingPerturbationCfg | None = None):
     count = env.num_envs
     feet = len(env.cfg_obj.robot.feet)
     gait = (BipedGaitMetrics if feet == 2 else QuadrupedGaitMetrics)(count,env.step_dt)
@@ -84,6 +206,26 @@ def rollout(env, policy, *, command, steps, route=False, seed=71, sequence=None,
     initial_state=env.locomotion_state()
     start=array(initial_state['base_position'])[:,:2].copy()
     previous_heading=heading_angle(array(initial_state['base_quaternion']))
+    hh_controller = (
+        HeadingHoldController(heading_hold, num_envs=count)
+        if heading_hold is not None and heading_hold.enabled
+        else None
+    )
+    hh_perturber = (
+        HeadingSensorPerturber(heading_perturbation, num_envs=count)
+        if hh_controller is not None and heading_perturbation is not None
+        else None
+    )
+    if hh_controller is not None:
+        if hh_perturber is not None:
+            hh_perturber.reset(initial_yaw=previous_heading, seed=seed)
+            hh_controller.reset(initial_yaw=hh_perturber.initial_measured_yaw)
+        else:
+            hh_controller.reset(initial_quaternion=array(initial_state['base_quaternion']))
+    hh_active_steps = np.zeros(count, dtype=np.float64)
+    hh_faulted_steps = np.zeros(count, dtype=np.float64)
+    hh_max_abs_wz = np.zeros(count, dtype=np.float64)
+    hh_applied_yaw_error = np.zeros(count, dtype=np.float64)
     heading_change=np.zeros(count); heading_peak=np.zeros(count); signed_yaw_error=np.zeros(count)
     levels, types = map(array,env.terrain_assignments)
     centers=array(env.terrain_origins)[levels*env.terrain_grid_shape[1]+types,:2]
@@ -102,7 +244,32 @@ def rollout(env, policy, *, command, steps, route=False, seed=71, sequence=None,
             if sequence:
                 for begin, value in sequence:
                     if step*env.step_dt >= begin: current=np.asarray(value,dtype=np.float32)
-            env.set_command(current)
+            applied_command = current
+            if hh_controller is not None:
+                cur_quat = array(env.locomotion_state()['base_quaternion'])
+                if hh_perturber is not None:
+                    meas_yaw, meas_valid, sample_seq = hh_perturber.observe(
+                        heading_angle(cur_quat),
+                        time_s=step * env.step_dt,
+                    )
+                    applied_command, hh_info = hh_controller.apply(
+                        current,
+                        yaw=meas_yaw,
+                        valid=meas_valid,
+                        sample_seq=sample_seq,
+                    )
+                else:
+                    applied_command, hh_info = hh_controller.apply(
+                        current,
+                        quaternion=cur_quat,
+                    )
+                hh_active_steps[alive] += hh_info.active[alive].astype(np.float64)
+                hh_faulted_steps[alive] += hh_info.faulted[alive].astype(np.float64)
+                hh_max_abs_wz[alive] = np.maximum(
+                    hh_max_abs_wz[alive],
+                    np.abs(hh_info.wz_correction)[alive],
+                )
+            env.set_command(applied_command)
             observation = env.get_observations()['actor']
             if not isinstance(observation, torch.Tensor):
                 observation = torch.as_tensor(np.array(observation, copy=True), device=getattr(env, 'device', 'cpu'))
@@ -119,6 +286,11 @@ def rollout(env, policy, *, command, steps, route=False, seed=71, sequence=None,
             yaw_difference=physical['base_angular_velocity_body'][:,2]-current[2]
             yaw[alive]+=np.abs(yaw_difference)[alive]
             signed_yaw_error[alive]+=yaw_difference[alive]
+            if hh_controller is not None:
+                applied_wz = applied_command[:, 2] if applied_command.ndim == 2 else np.full(count, applied_command[2])
+                hh_applied_yaw_error[alive] += np.abs(
+                    physical['base_angular_velocity_body'][:, 2] - applied_wz
+                )[alive]
             heading=heading_angle(physical['base_quaternion'])
             delta=heading-previous_heading
             heading_change[alive]+=np.arctan2(np.sin(delta),np.cos(delta))[alive]
@@ -138,10 +310,27 @@ def rollout(env, policy, *, command, steps, route=False, seed=71, sequence=None,
                 if step*env.step_dt-begin>=2:
                     stop_speed[alive]+=np.linalg.norm(velocity,axis=1)[alive];stop_samples[alive]+=1
             term=array(state.terminated).astype(bool); timeout=array(state.truncated).astype(bool)
-            reasons[alive & (term|timeout)] = array(state.info['reset_reason'])[alive & (term|timeout)]
+            step_reason=array(state.info['reset_reason'])
+            if step_observer is not None:
+                step_observer(
+                    step=step,
+                    time_s=step*env.step_dt,
+                    command=current,
+                    physical=physical,
+                    alive=alive,
+                    terminated=term,
+                    truncated=timeout,
+                    reason=step_reason,
+                )
+            reasons[alive & (term|timeout)] = step_reason[alive & (term|timeout)]
             falls |= alive & term & (reasons==1)
             failed |= alive & (term | (timeout & (reasons!=2)))
             alive &= ~(term|timeout)
+            if hh_controller is not None:
+                done_ids = np.flatnonzero(term | timeout)
+                if done_ids.size > 0:
+                    post_q = array(env.locomotion_state()['base_quaternion'])
+                    hh_controller.reset(done_ids, initial_quaternion=post_q[done_ids])
             if route:
                 relative=physical['base_position'][:,:2]-centers
                 along=relative@direction
@@ -196,7 +385,17 @@ def rollout(env, policy, *, command, steps, route=False, seed=71, sequence=None,
                       'terrain_pass_rate':float((reached & ~failed)[mask].mean()) if route else None,
                       'velocity_error':float(velocity_error[mask].mean())})
     straight=not sequence and abs(command[2])<1.e-6 and np.linalg.norm(command[:2])>.05
+    heading_hold_report = {
+        'enabled': hh_controller is not None,
+        'mode': 'heading_assisted' if hh_controller is not None else 'open_loop',
+        'config': heading_hold.to_dict() if hh_controller is not None else None,
+        'active_fraction': float((hh_active_steps / divisor).mean()) if hh_controller is not None else 0.0,
+        'faulted_fraction': float((hh_faulted_steps / divisor).mean()) if hh_controller is not None else 0.0,
+        'max_abs_wz_rad_s': float(hh_max_abs_wz.max()) if hh_controller is not None else 0.0,
+        'yaw_error_vs_applied_command': float((hh_applied_yaw_error / divisor).mean()) if hh_controller is not None else None,
+    }
     return {'command':command.tolist(),'sequence':sequence,'seed':seed,'steps':steps,'route':route,'admission':float(mobility.mean()),
+            'heading_hold': heading_hold_report,
             'natural_admission':float((mobility&natural).mean()),'survival':float((~failed).mean()),
             'episodes':count,'fall_rate':float(falls.mean()),
             'off_route_rate':float(off_route.mean()),
@@ -236,7 +435,7 @@ def rank_report(report):
     return [float(report.get('stage_passed',report['passed'])),worst,average,-violation,natural,-float(np.mean([r['foot_slip_m2_s2'] for r in results]))]
 
 
-def evaluate(checkpoint, output, *, steps=None, count=None, seed=71, final=False, device='cuda:0', backend='mujoco-warp', terrain=None, slope=0., robust=False, allow_model_change=False, commands=None):
+def evaluate(checkpoint, output, *, steps=None, count=None, seed=71, final=False, device='cuda:0', backend='mujoco-warp', terrain=None, scene_path=None, slope=0., robust=False, allow_model_change=False, commands=None, heading_hold: HeadingHoldCfg | None = None):
     if (steps is not None and steps < 1) or (count is not None and count < 1):
         raise ValueError('evaluation steps and environment count must be positive')
     payload=torch.load(checkpoint,map_location='cpu',weights_only=False)
@@ -244,17 +443,24 @@ def evaluate(checkpoint, output, *, steps=None, count=None, seed=71, final=False
     terrain=terrain or ('flat' if exp.stage.startswith('flat') else 'rough')
     if terrain not in {'flat','rough'}:
         raise ValueError('evaluation terrain must be flat or rough')
-    cfg=task_config(exp,play=True);fixed_commands(cfg)
+    manifest=policy_manifest_from_checkpoint(payload)
+    cfg=task_config(exp,play=True)
+    apply_manifest_runtime_overrides(cfg,manifest,play=True)
+    fixed_commands(cfg)
     cfg.episode_length_s=1e9
     cfg.terrain_out_of_bounds=False
     cfg.spawn_jitter=.1
     if robust:
         cfg.domain_randomization.enabled=True
         cfg.push_enabled=True
-    cfg.scene_path=task_config(replace(exp,stage=terrain),play=True).scene_path
+    cfg.scene_path = resolve_evaluation_scene_path(
+        cfg, manifest, exp=exp, terrain=terrain, scene_path=scene_path
+    )
+    source_scene_meta = describe_scene_terrain_resource(cfg.project_path, cfg.scene_path)
     folder=Path(cfg.project_path)/'assets/evaluation'/Path(output).stem
     seconds=(steps or exp.eval_steps)*.02
     cfg.scene_path=evaluation_scene(cfg,folder,seed,continuous=terrain=='flat',seconds=seconds,slope=slope)
+    eval_scene_meta = describe_scene_terrain_resource(cfg.project_path, cfg.scene_path)
     is_flat=terrain=='flat'
     count=count or exp.eval_envs
     if not is_flat:
@@ -263,7 +469,6 @@ def evaluate(checkpoint, output, *, steps=None, count=None, seed=71, final=False
         count=cells*(10 if final else math.ceil(count/cells))
     env=make_velocity_env(cfg,num_envs=count,backend=backend,device=device,seed=seed,collect_step_extras=False)
     try:
-        manifest=policy_manifest_from_checkpoint(payload)
         validate_policy(manifest,env,cfg,allow_model_change=allow_model_change)
         from gobot.rl.locomotion.robot_model import robot_physics_digest
         runtime_digest=robot_physics_digest(env.compiled_artifact,cfg.robot_name)
@@ -293,20 +498,29 @@ def evaluate(checkpoint, output, *, steps=None, count=None, seed=71, final=False
                 cfg.spawn_offset_xy=tuple(-margin*np.asarray(command[:2])/speed)
             else:cfg.spawn_offset_xy=(0.,0.)
             duration=max(steps or exp.eval_steps, math.ceil((6.5/speed+2)/env.step_dt)) if route else (steps or exp.eval_steps)
-            results.append(rollout(env,policy,command=command,steps=duration,route=route,seed=seed,reference=reference))
+            results.append(rollout(env,policy,command=command,steps=duration,route=route,seed=seed,reference=reference,heading_hold=heading_hold))
         if final and is_flat and slope==0. and not custom_commands:
             top=2.2 if exp.robot=='g1' else 3.
             sequence=[(0,(0,0,0)),(3,(.5,0,0)),(8,(1.2,0,0)),(13,(top,0,0)),(20,(.8,0,0)),(25,(0,0,0))]
             cfg.spawn_offset_xy=(-max(64.,3.*seconds+20.)/2+10.,0.)
-            results.append(rollout(env,policy,command=(.8,0,0),steps=1500,seed=seed,sequence=sequence))
+            results.append(rollout(env,policy,command=(.8,0,0),steps=1500,seed=seed,sequence=sequence,heading_hold=heading_hold))
         threshold=.95 if final else .9
         passed=all(r['admission']>=threshold and min(c['admission'] for c in r['cells'])>=.9 for r in results)
         if exp.recipe!='baseline' and is_flat: passed &= all(r['natural_admission']>=threshold for r in results if r['command'][0]>.2)
         report={'schema_version':1,'robot':exp.robot,'stage':terrain,'training_stage':exp.stage,'checkpoint':str(checkpoint),
                 'checkpoint_iteration':payload.get('iter'),'seed':seed,'backend':backend,
+                'source_scene_path':source_scene_meta['scene_path'],
+                'source_scene_sha256':source_scene_meta['scene_sha256'],
+                'terrain_resource_path':source_scene_meta['terrain_resource_path'],
+                'terrain_resource_sha256':source_scene_meta['terrain_resource_sha256'],
+                'evaluation_scene_path':eval_scene_meta['scene_path'],
+                'evaluation_terrain_resource_path':eval_scene_meta['terrain_resource_path'],
+                'evaluation_terrain_resource_sha256':eval_scene_meta['terrain_resource_sha256'],
                 'checkpoint_robot_digest':manifest.scene_digest,'runtime_robot_digest':runtime_digest,
                 'model_changed':manifest.scene_digest!=runtime_digest,'model_change_allowed':allow_model_change,
-                'protocol':'heldout_admission' if final else 'validation', 'slope_degrees':slope, 'robustness':robust, 'passed':bool(passed),'scenarios':results}
+                'protocol':'heldout_admission' if final else 'validation', 'slope_degrees':slope, 'robustness':robust,
+                'heading_hold': heading_hold.to_dict() if (heading_hold is not None and heading_hold.enabled) else {'enabled': False},
+                'passed':bool(passed),'scenarios':results}
         report.update(assess_capabilities(results, 'flat' if is_flat else 'rough', final=final,
                 natural=exp.recipe!='baseline' and is_flat, run_speed=1.6 if exp.robot=='g1' else 1.9))
         report['score']=rank_report(report)
@@ -323,6 +537,7 @@ def main():
     p.add_argument('--seed',type=int,default=71);p.add_argument('--steps',type=int);p.add_argument('--num-envs',type=int)
     p.add_argument('--final',action='store_true');p.add_argument('--device',default='cuda:0')
     p.add_argument('--terrain',choices=('flat','rough'))
+    p.add_argument('--scene-path',default=None,help='Explicit authored scene path (e.g. res://g1_scene.jscn); required for cross-stage flat->rough evaluation')
     p.add_argument('--allow-model-change',action='store_true',help='Evaluate policy transfer to a different robot model; observations and controls must still match')
     command_args=p.add_mutually_exclusive_group()
     command_args.add_argument('--speeds',type=float,nargs='+',help='Evaluate these forward/backward speeds (m/s)')
@@ -330,11 +545,15 @@ def main():
         help='Repeat for fixed body velocity commands (m/s, m/s, rad/s); no heading feedback is added')
     p.add_argument('--slope',type=float,default=0.)
     p.add_argument('--robust',action='store_true')
+    p.add_argument('--heading-hold',action='store_true',help='Opt-in outer-loop straight heading hold (disabled by default; reported separately from open-loop)')
+    p.add_argument('--heading-hold-kp',type=float,default=1.5)
+    p.add_argument('--heading-hold-max-wz',type=float,default=0.6)
     p.add_argument('--backend',default='mujoco-warp',choices=('mujoco-cpu','mujoco-warp'))
     add_budget_arguments(p)
     a=p.parse_args();torch.set_num_threads(4)
+    hh_cfg = HeadingHoldCfg(enabled=True, kp=a.heading_hold_kp, max_yaw_rate=a.heading_hold_max_wz, lock_on_reset=True) if a.heading_hold else None
     with evaluation_budget(a, stage='assessment'):
-        result=evaluate(a.checkpoint,a.output,steps=a.steps,count=a.num_envs,seed=a.seed,final=a.final,device=a.device,backend=a.backend,terrain=a.terrain,allow_model_change=a.allow_model_change,commands=[(speed,0.,0.) for speed in a.speeds] if a.speeds else a.commands,slope=a.slope,robust=a.robust)
+        result=evaluate(a.checkpoint,a.output,steps=a.steps,count=a.num_envs,seed=a.seed,final=a.final,device=a.device,backend=a.backend,terrain=a.terrain,scene_path=a.scene_path,allow_model_change=a.allow_model_change,commands=[(speed,0.,0.) for speed in a.speeds] if a.speeds else a.commands,slope=a.slope,robust=a.robust,heading_hold=hh_cfg)
     print(json.dumps({k:v for k,v in result.items() if k!='scenarios'}))
 
 if __name__=='__main__':main()

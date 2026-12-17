@@ -1,0 +1,3361 @@
+{
+  "commit": "910f09b",
+  "signatures": {
+    "g1_flat_mujoco-cpu": {
+      "backend": "mujoco-cpu",
+      "robot": "g1",
+      "signature": "0f7fc4c7b4ccc1dafadd9f30f4547a1d377931edde43cc5d16cd8fe7f60aaaac",
+      "signature_data": {
+        "agent": {
+          "actor": {
+            "activation": "elu",
+            "class_name": "rsl_rl.models.MLPModel",
+            "distribution_cfg": {
+              "class_name": "rsl_rl.modules.GaussianDistribution",
+              "init_std": 1.0,
+              "std_type": "scalar"
+            },
+            "hidden_dims": [
+              512,
+              256,
+              128
+            ],
+            "obs_normalization": true
+          },
+          "algorithm": {
+            "class_name": "rsl_rl.algorithms.PPO",
+            "clip_param": 0.2,
+            "desired_kl": 0.01,
+            "entropy_coef": 0.01,
+            "gamma": 0.99,
+            "lam": 0.95,
+            "learning_rate": 0.001,
+            "max_grad_norm": 1.0,
+            "normalize_advantage_per_mini_batch": false,
+            "num_learning_epochs": 5,
+            "num_mini_batches": 4,
+            "optimizer": "adam",
+            "rnd_cfg": null,
+            "schedule": "adaptive",
+            "share_cnn_encoders": false,
+            "symmetry_cfg": null,
+            "use_clipped_value_loss": true,
+            "value_loss_coef": 1.0
+          },
+          "critic": {
+            "activation": "elu",
+            "class_name": "rsl_rl.models.MLPModel",
+            "hidden_dims": [
+              512,
+              256,
+              128
+            ],
+            "obs_normalization": true
+          },
+          "experiment_name": "g1_flat_velocity",
+          "num_steps_per_env": 4,
+          "obs_groups": {
+            "actor": [
+              "actor"
+            ],
+            "critic": [
+              "critic"
+            ]
+          }
+        },
+        "backend": "mujoco-cpu",
+        "contact_timing": "physics_dt",
+        "experiment": {
+          "entropy_coef": 0.01,
+          "initial_action_std": 1.0,
+          "learning_rate": 0.001,
+          "recipe": "baseline",
+          "robot": "g1",
+          "seed": 42,
+          "stage": "flat"
+        },
+        "reset_actuator_targets": "zero",
+        "reward_numerics": "weighted_nonfinite_to_zero",
+        "sampling": "numpy",
+        "state_timing": "mjlab_pre_forward_rewards",
+        "task": {
+          "action_clip": null,
+          "action_scale": {
+            "left_ankle_pitch_joint": 0.43857731389829635,
+            "left_ankle_roll_joint": 0.43857731389829635,
+            "left_elbow_joint": 0.43857731389829635,
+            "left_hip_pitch_joint": 0.5475464629598068,
+            "left_hip_roll_joint": 0.35066146635877904,
+            "left_hip_yaw_joint": 0.5475464629598068,
+            "left_knee_joint": 0.35066146635877904,
+            "left_shoulder_pitch_joint": 0.43857731389829635,
+            "left_shoulder_roll_joint": 0.43857731389829635,
+            "left_shoulder_yaw_joint": 0.43857731389829635,
+            "left_wrist_pitch_joint": 0.07450087032524835,
+            "left_wrist_roll_joint": 0.43857731389829635,
+            "left_wrist_yaw_joint": 0.07450087032524835,
+            "right_ankle_pitch_joint": 0.43857731389829635,
+            "right_ankle_roll_joint": 0.43857731389829635,
+            "right_elbow_joint": 0.43857731389829635,
+            "right_hip_pitch_joint": 0.5475464629598068,
+            "right_hip_roll_joint": 0.35066146635877904,
+            "right_hip_yaw_joint": 0.5475464629598068,
+            "right_knee_joint": 0.35066146635877904,
+            "right_shoulder_pitch_joint": 0.43857731389829635,
+            "right_shoulder_roll_joint": 0.43857731389829635,
+            "right_shoulder_yaw_joint": 0.43857731389829635,
+            "right_wrist_pitch_joint": 0.07450087032524835,
+            "right_wrist_roll_joint": 0.43857731389829635,
+            "right_wrist_yaw_joint": 0.07450087032524835,
+            "waist_pitch_joint": 0.43857731389829635,
+            "waist_roll_joint": 0.43857731389829635,
+            "waist_yaw_joint": 0.5475464629598068
+          },
+          "base_clearance": 0.76,
+          "base_link": "pelvis",
+          "capture_transitions": false,
+          "command": {
+            "heading_command": true,
+            "heading_control_stiffness": 0.5,
+            "minimum_forward_velocity": 0.3,
+            "minimum_moving_velocity": 0.1,
+            "mode_probabilities": null,
+            "ranges": {
+              "ang_vel_z": [
+                -0.5,
+                0.5
+              ],
+              "heading": [
+                -3.141592653589793,
+                3.141592653589793
+              ],
+              "lin_vel_x": [
+                -1.0,
+                1.0
+              ],
+              "lin_vel_y": [
+                -1.0,
+                1.0
+              ]
+            },
+            "rel_forward_envs": 0.2,
+            "rel_heading_envs": 0.3,
+            "rel_run_envs": 0.0,
+            "rel_standing_envs": 0.1,
+            "rel_world_envs": 0.0,
+            "resampling_time_range": [
+              3.0,
+              8.0
+            ],
+            "run_velocity_x": [
+              1.5,
+              2.5
+            ],
+            "source": "sampled",
+            "zero_small_xy_threshold": 0.0
+          },
+          "command_curriculum": [
+            {
+              "ang_vel_z": null,
+              "lin_vel_x": null,
+              "lin_vel_y": null,
+              "run_velocity_x": null,
+              "step": 0
+            },
+            {
+              "ang_vel_z": [
+                -0.7,
+                0.7
+              ],
+              "lin_vel_x": [
+                -1.5,
+                2.0
+              ],
+              "lin_vel_y": null,
+              "run_velocity_x": null,
+              "step": 120000
+            },
+            {
+              "ang_vel_z": null,
+              "lin_vel_x": [
+                -2.0,
+                3.0
+              ],
+              "lin_vel_y": null,
+              "run_velocity_x": null,
+              "step": 240000
+            }
+          ],
+          "decimation": 4,
+          "default_joint_pos": [
+            -0.312,
+            0.0,
+            0.0,
+            0.669,
+            -0.363,
+            0.0,
+            -0.312,
+            0.0,
+            0.0,
+            0.669,
+            -0.363,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.2,
+            0.2,
+            0.0,
+            0.6,
+            0.0,
+            0.0,
+            0.0,
+            0.2,
+            -0.2,
+            0.0,
+            0.6,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "domain_randomization": {
+            "added_mass_range": [
+              -1.5,
+              1.5
+            ],
+            "com_offset_x": [
+              -0.025,
+              0.025
+            ],
+            "com_offset_y": [
+              -0.025,
+              0.025
+            ],
+            "com_offset_z": [
+              -0.03,
+              0.03
+            ],
+            "enabled": true,
+            "encoder_bias_range": [
+              -0.015,
+              0.015
+            ],
+            "foot_friction_roll_range": [
+              0.0001,
+              0.0001
+            ],
+            "foot_friction_slide_range": [
+              0.3,
+              1.2
+            ],
+            "foot_friction_spin_range": [
+              0.005,
+              0.005
+            ],
+            "kd_multiplier_range": [
+              0.9,
+              1.1
+            ],
+            "kp_multiplier_range": [
+              0.9,
+              1.1
+            ],
+            "random_com": true,
+            "randomize_base_mass": false,
+            "randomize_foot_friction": true,
+            "randomize_kd": false,
+            "randomize_kp": false,
+            "startup_order": [
+              "foot_friction",
+              "encoder_bias",
+              "body_com"
+            ]
+          },
+          "episode_length_s": 20.0,
+          "fall_angle": 1.2217304763960306,
+          "foot_link_names": [
+            "left_ankle_roll_link",
+            "right_ankle_roll_link"
+          ],
+          "foot_names": [
+            "left",
+            "right"
+          ],
+          "gait": {
+            "active_threshold": 0.05,
+            "blend_width": 0.2,
+            "duty_factors": [
+              0.7,
+              0.5,
+              0.35
+            ],
+            "enabled": false,
+            "frequencies": [
+              1.3,
+              2.2,
+              2.8
+            ],
+            "phase_offsets": [],
+            "run_speed": 2.0,
+            "walk_speed": 0.8,
+            "weight": 0.5
+          },
+          "gait_foot_indices": [],
+          "gait_joint_indices": [],
+          "illegal_contact": {
+            "enabled": true,
+            "ground_force_threshold": 10.0,
+            "self_collision_force_threshold": 10.0,
+            "shank_shape_patterns": [],
+            "terminate_on_thigh": false,
+            "terminate_on_trunk_contact": false,
+            "thigh_shape_patterns": [],
+            "trunk_head_shape_patterns": []
+          },
+          "joint_names": [
+            "left_hip_pitch_joint",
+            "left_hip_roll_joint",
+            "left_hip_yaw_joint",
+            "left_knee_joint",
+            "left_ankle_pitch_joint",
+            "left_ankle_roll_joint",
+            "right_hip_pitch_joint",
+            "right_hip_roll_joint",
+            "right_hip_yaw_joint",
+            "right_knee_joint",
+            "right_ankle_pitch_joint",
+            "right_ankle_roll_joint",
+            "waist_yaw_joint",
+            "waist_roll_joint",
+            "waist_pitch_joint",
+            "left_shoulder_pitch_joint",
+            "left_shoulder_roll_joint",
+            "left_shoulder_yaw_joint",
+            "left_elbow_joint",
+            "left_wrist_roll_joint",
+            "left_wrist_pitch_joint",
+            "left_wrist_yaw_joint",
+            "right_shoulder_pitch_joint",
+            "right_shoulder_roll_joint",
+            "right_shoulder_yaw_joint",
+            "right_elbow_joint",
+            "right_wrist_roll_joint",
+            "right_wrist_pitch_joint",
+            "right_wrist_yaw_joint"
+          ],
+          "kd": [
+            2.5578897754864847,
+            6.308801853676957,
+            2.5578897754864847,
+            6.308801853676957,
+            1.8144456866367065,
+            1.8144456866367065,
+            2.5578897754864847,
+            6.308801853676957,
+            2.5578897754864847,
+            6.308801853676957,
+            1.8144456866367065,
+            1.8144456866367065,
+            2.5578897754864847,
+            1.8144456866367065,
+            1.8144456866367065,
+            0.9072228433183532,
+            0.9072228433183532,
+            0.9072228433183532,
+            0.9072228433183532,
+            0.9072228433183532,
+            1.0681415022205298,
+            1.0681415022205298,
+            0.9072228433183532,
+            0.9072228433183532,
+            0.9072228433183532,
+            0.9072228433183532,
+            0.9072228433183532,
+            1.0681415022205298,
+            1.0681415022205298
+          ],
+          "kp": [
+            40.17923863680393,
+            99.09842778232598,
+            40.17923863680393,
+            99.09842778232598,
+            28.501246197377824,
+            28.501246197377824,
+            40.17923863680393,
+            99.09842778232598,
+            40.17923863680393,
+            99.09842778232598,
+            28.501246197377824,
+            28.501246197377824,
+            40.17923863680393,
+            28.501246197377824,
+            28.501246197377824,
+            14.250623098688912,
+            14.250623098688912,
+            14.250623098688912,
+            14.250623098688912,
+            14.250623098688912,
+            16.77832748185191,
+            16.77832748185191,
+            14.250623098688912,
+            14.250623098688912,
+            14.250623098688912,
+            14.250623098688912,
+            14.250623098688912,
+            16.77832748185191,
+            16.77832748185191
+          ],
+          "max_init_terrain_level": 5,
+          "max_running_terrain_level": 2,
+          "max_terrain_level": null,
+          "min_base_clearance": null,
+          "mujoco_solver_settings": {
+            "cone": "Pyramidal",
+            "convex_collision_iterations": 50,
+            "impedance_ratio": 1.0,
+            "integrator": "ImplicitFast",
+            "iterations": 10,
+            "line_search_iterations": 20,
+            "solver": "Newton"
+          },
+          "name": "g1_flat_velocity",
+          "nconmax": 70,
+          "njmax": 300,
+          "observations": {
+            "actor_noise": true,
+            "actor_noise_ranges": {
+              "base_ang_vel": [
+                -0.2,
+                0.2
+              ],
+              "base_lin_vel": [
+                -0.5,
+                0.5
+              ],
+              "height_scan": [
+                -0.1,
+                0.1
+              ],
+              "joint_pos": [
+                -0.01,
+                0.01
+              ],
+              "joint_vel": [
+                -1.5,
+                1.5
+              ],
+              "projected_gravity": [
+                -0.05,
+                0.05
+              ]
+            },
+            "height_scan_sensor": "terrain_scan",
+            "history_length": 1,
+            "include_height_scan": false,
+            "terrain_scan_max_distance": 5.0
+          },
+          "physics_dt": 0.005,
+          "push_enabled": true,
+          "push_force_ranges": {
+            "x": [
+              -1.0,
+              1.0
+            ],
+            "y": [
+              -1.0,
+              1.0
+            ],
+            "z": [
+              -0.5,
+              0.5
+            ]
+          },
+          "push_interval_mode": "per_env_random",
+          "push_interval_range_s": [
+            1.0,
+            3.0
+          ],
+          "push_interval_steps": 750,
+          "push_mode": "velocity",
+          "push_velocity_ranges": {
+            "pitch": [
+              -0.52,
+              0.52
+            ],
+            "roll": [
+              -0.52,
+              0.52
+            ],
+            "x": [
+              -0.5,
+              0.5
+            ],
+            "y": [
+              -0.5,
+              0.5
+            ],
+            "yaw": [
+              -0.78,
+              0.78
+            ],
+            "z": [
+              -0.4,
+              0.4
+            ]
+          },
+          "randomize_reset_yaw": true,
+          "reset_z_range": [
+            0.01,
+            0.05
+          ],
+          "rewards": {
+            "action_rate_l2": -0.1,
+            "air_time": 0.0,
+            "ang_vel_std": 0.7071067811865476,
+            "angular_momentum": -0.02,
+            "body_ang_vel": -0.05,
+            "bound_gait": 0.0,
+            "bound_gait_action_std": 0.5,
+            "bound_gait_height_separation_std": 0.05,
+            "bound_gait_height_sync_std": 0.04,
+            "bound_gait_motion_std": 1.0,
+            "bound_gait_trot_penalty": 0.5,
+            "command_threshold": 0.05,
+            "dof_pos_limits": -1.0,
+            "foot_clearance": -2.0,
+            "foot_clearance_target_height": 0.1,
+            "foot_slip": -0.1,
+            "foot_swing_height": -0.25,
+            "lin_vel_std": 0.5,
+            "pose": 1.0,
+            "pose_running_threshold": 1.5,
+            "pose_std_running": {
+              ".*ankle_pitch.*": 0.35,
+              ".*ankle_roll.*": 0.15,
+              ".*elbow.*": 0.35,
+              ".*hip_pitch.*": 0.5,
+              ".*hip_roll.*": 0.2,
+              ".*hip_yaw.*": 0.2,
+              ".*knee.*": 0.6,
+              ".*shoulder_pitch.*": 0.5,
+              ".*shoulder_roll.*": 0.2,
+              ".*shoulder_yaw.*": 0.15,
+              ".*waist_pitch.*": 0.2,
+              ".*waist_roll.*": 0.08,
+              ".*waist_yaw.*": 0.3,
+              ".*wrist.*": 0.3
+            },
+            "pose_std_standing": {
+              ".*": 0.05
+            },
+            "pose_std_walking": {
+              ".*ankle_pitch.*": 0.25,
+              ".*ankle_roll.*": 0.1,
+              ".*elbow.*": 0.15,
+              ".*hip_pitch.*": 0.3,
+              ".*hip_roll.*": 0.15,
+              ".*hip_yaw.*": 0.15,
+              ".*knee.*": 0.35,
+              ".*shoulder_pitch.*": 0.15,
+              ".*shoulder_roll.*": 0.15,
+              ".*shoulder_yaw.*": 0.1,
+              ".*waist_pitch.*": 0.1,
+              ".*waist_roll.*": 0.08,
+              ".*waist_yaw.*": 0.2,
+              ".*wrist.*": 0.3
+            },
+            "pose_walking_threshold": 0.05,
+            "run_progress": 0.0,
+            "self_collisions": -1.0,
+            "shank_collision": 0.0,
+            "soft_joint_pos_limit_factor": 0.9,
+            "soft_landing": -1e-05,
+            "track_angular_velocity": 2.0,
+            "track_linear_velocity": 2.0,
+            "trunk_head_collision": 0.0,
+            "upright": 1.0,
+            "upright_reference": "world",
+            "upright_std": 0.4472135954999579
+          },
+          "robot": {
+            "angular_momentum_sensor": "root_angmom",
+            "armature": [
+              0.01017752004132231,
+              0.025101924999999997,
+              0.01017752004132231,
+              0.025101924999999997,
+              0.00721945,
+              0.00721945,
+              0.01017752004132231,
+              0.025101924999999997,
+              0.01017752004132231,
+              0.025101924999999997,
+              0.00721945,
+              0.00721945,
+              0.01017752004132231,
+              0.00721945,
+              0.00721945,
+              0.003609725,
+              0.003609725,
+              0.003609725,
+              0.003609725,
+              0.003609725,
+              0.00425,
+              0.00425,
+              0.003609725,
+              0.003609725,
+              0.003609725,
+              0.003609725,
+              0.003609725,
+              0.00425,
+              0.00425
+            ],
+            "base_link": "pelvis",
+            "default_joint_pos": [
+              -0.312,
+              0.0,
+              0.0,
+              0.669,
+              -0.363,
+              0.0,
+              -0.312,
+              0.0,
+              0.0,
+              0.669,
+              -0.363,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.2,
+              0.2,
+              0.0,
+              0.6,
+              0.0,
+              0.0,
+              0.0,
+              0.2,
+              -0.2,
+              0.0,
+              0.6,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "effort_limit": [
+              88.0,
+              139.0,
+              88.0,
+              139.0,
+              50.0,
+              50.0,
+              88.0,
+              139.0,
+              88.0,
+              139.0,
+              50.0,
+              50.0,
+              88.0,
+              50.0,
+              50.0,
+              25.0,
+              25.0,
+              25.0,
+              25.0,
+              25.0,
+              5.0,
+              5.0,
+              25.0,
+              25.0,
+              25.0,
+              25.0,
+              25.0,
+              5.0,
+              5.0
+            ],
+            "feet": [
+              {
+                "collision_shapes": [
+                  "left_foot1_collision",
+                  "left_foot2_collision",
+                  "left_foot3_collision",
+                  "left_foot4_collision",
+                  "left_foot5_collision",
+                  "left_foot6_collision",
+                  "left_foot7_collision"
+                ],
+                "contact_sensor": "left_foot_contact",
+                "height_sensor": "left_foot_height_scan",
+                "link": "left_ankle_roll_link",
+                "name": "left",
+                "sample_offsets": [
+                  [
+                    0.0,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.03,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.015000000000000003,
+                    0.025980762113533156,
+                    0.0
+                  ],
+                  [
+                    -0.014999999999999993,
+                    0.02598076211353316,
+                    0.0
+                  ],
+                  [
+                    -0.03,
+                    3.673940397442059e-18,
+                    0.0
+                  ],
+                  [
+                    -0.015000000000000013,
+                    -0.02598076211353315,
+                    0.0
+                  ],
+                  [
+                    0.015000000000000003,
+                    -0.025980762113533156,
+                    0.0
+                  ]
+                ]
+              },
+              {
+                "collision_shapes": [
+                  "right_foot1_collision",
+                  "right_foot2_collision",
+                  "right_foot3_collision",
+                  "right_foot4_collision",
+                  "right_foot5_collision",
+                  "right_foot6_collision",
+                  "right_foot7_collision"
+                ],
+                "contact_sensor": "right_foot_contact",
+                "height_sensor": "right_foot_height_scan",
+                "link": "right_ankle_roll_link",
+                "name": "right",
+                "sample_offsets": [
+                  [
+                    0.0,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.03,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.015000000000000003,
+                    0.025980762113533156,
+                    0.0
+                  ],
+                  [
+                    -0.014999999999999993,
+                    0.02598076211353316,
+                    0.0
+                  ],
+                  [
+                    -0.03,
+                    3.673940397442059e-18,
+                    0.0
+                  ],
+                  [
+                    -0.015000000000000013,
+                    -0.02598076211353315,
+                    0.0
+                  ],
+                  [
+                    0.015000000000000003,
+                    -0.025980762113533156,
+                    0.0
+                  ]
+                ]
+              }
+            ],
+            "imu_sensor": "imu",
+            "joint_names": [
+              "left_hip_pitch_joint",
+              "left_hip_roll_joint",
+              "left_hip_yaw_joint",
+              "left_knee_joint",
+              "left_ankle_pitch_joint",
+              "left_ankle_roll_joint",
+              "right_hip_pitch_joint",
+              "right_hip_roll_joint",
+              "right_hip_yaw_joint",
+              "right_knee_joint",
+              "right_ankle_pitch_joint",
+              "right_ankle_roll_joint",
+              "waist_yaw_joint",
+              "waist_roll_joint",
+              "waist_pitch_joint",
+              "left_shoulder_pitch_joint",
+              "left_shoulder_roll_joint",
+              "left_shoulder_yaw_joint",
+              "left_elbow_joint",
+              "left_wrist_roll_joint",
+              "left_wrist_pitch_joint",
+              "left_wrist_yaw_joint",
+              "right_shoulder_pitch_joint",
+              "right_shoulder_roll_joint",
+              "right_shoulder_yaw_joint",
+              "right_elbow_joint",
+              "right_wrist_roll_joint",
+              "right_wrist_pitch_joint",
+              "right_wrist_yaw_joint"
+            ],
+            "kd": [
+              2.5578897754864847,
+              6.308801853676957,
+              2.5578897754864847,
+              6.308801853676957,
+              1.8144456866367065,
+              1.8144456866367065,
+              2.5578897754864847,
+              6.308801853676957,
+              2.5578897754864847,
+              6.308801853676957,
+              1.8144456866367065,
+              1.8144456866367065,
+              2.5578897754864847,
+              1.8144456866367065,
+              1.8144456866367065,
+              0.9072228433183532,
+              0.9072228433183532,
+              0.9072228433183532,
+              0.9072228433183532,
+              0.9072228433183532,
+              1.0681415022205298,
+              1.0681415022205298,
+              0.9072228433183532,
+              0.9072228433183532,
+              0.9072228433183532,
+              0.9072228433183532,
+              0.9072228433183532,
+              1.0681415022205298,
+              1.0681415022205298
+            ],
+            "kp": [
+              40.17923863680393,
+              99.09842778232598,
+              40.17923863680393,
+              99.09842778232598,
+              28.501246197377824,
+              28.501246197377824,
+              40.17923863680393,
+              99.09842778232598,
+              40.17923863680393,
+              99.09842778232598,
+              28.501246197377824,
+              28.501246197377824,
+              40.17923863680393,
+              28.501246197377824,
+              28.501246197377824,
+              14.250623098688912,
+              14.250623098688912,
+              14.250623098688912,
+              14.250623098688912,
+              14.250623098688912,
+              16.77832748185191,
+              16.77832748185191,
+              14.250623098688912,
+              14.250623098688912,
+              14.250623098688912,
+              14.250623098688912,
+              14.250623098688912,
+              16.77832748185191,
+              16.77832748185191
+            ],
+            "name": "g1",
+            "torso_link": "torso_link",
+            "velocity_limit": [
+              32.0,
+              20.0,
+              32.0,
+              20.0,
+              37.0,
+              37.0,
+              32.0,
+              20.0,
+              32.0,
+              20.0,
+              37.0,
+              37.0,
+              32.0,
+              37.0,
+              37.0,
+              37.0,
+              37.0,
+              37.0,
+              37.0,
+              37.0,
+              22.0,
+              22.0,
+              37.0,
+              37.0,
+              37.0,
+              37.0,
+              37.0,
+              22.0,
+              22.0
+            ]
+          },
+          "robot_name": "g1",
+          "robot_resource_path": "res://g1.jscn",
+          "run_command_curriculum": [],
+          "running_terrain_types": [],
+          "scene_path": "res://g1_flat_scene.jscn",
+          "simulate_action_latency": false,
+          "spawn_jitter": 0.5,
+          "spawn_offset_xy": [
+            0.0,
+            0.0
+          ],
+          "state_link_names": [],
+          "terrain_curriculum": false,
+          "terrain_distance_buffer": 0.3,
+          "terrain_node_path": "terrain_world/terrain",
+          "terrain_out_of_bounds": false,
+          "training_profile": "balanced"
+        },
+        "terrain_sha256": null,
+        "timeout_bootstrap": "rollout_value",
+        "transition_observation_noise": false
+      },
+      "stage": "flat"
+    },
+    "g1_flat_mujoco-warp": {
+      "backend": "mujoco-warp",
+      "robot": "g1",
+      "signature": "7ce72578efa4e62467730bb88ac4fc02a351a3e959a48d7c966eed5ec4b7d0ea",
+      "signature_data": {
+        "agent": {
+          "actor": {
+            "activation": "elu",
+            "class_name": "rsl_rl.models.MLPModel",
+            "distribution_cfg": {
+              "class_name": "rsl_rl.modules.GaussianDistribution",
+              "init_std": 1.0,
+              "std_type": "scalar"
+            },
+            "hidden_dims": [
+              512,
+              256,
+              128
+            ],
+            "obs_normalization": true
+          },
+          "algorithm": {
+            "class_name": "rsl_rl.algorithms.PPO",
+            "clip_param": 0.2,
+            "desired_kl": 0.01,
+            "entropy_coef": 0.01,
+            "gamma": 0.99,
+            "lam": 0.95,
+            "learning_rate": 0.001,
+            "max_grad_norm": 1.0,
+            "normalize_advantage_per_mini_batch": false,
+            "num_learning_epochs": 5,
+            "num_mini_batches": 4,
+            "optimizer": "adam",
+            "rnd_cfg": null,
+            "schedule": "adaptive",
+            "share_cnn_encoders": false,
+            "symmetry_cfg": null,
+            "use_clipped_value_loss": true,
+            "value_loss_coef": 1.0
+          },
+          "critic": {
+            "activation": "elu",
+            "class_name": "rsl_rl.models.MLPModel",
+            "hidden_dims": [
+              512,
+              256,
+              128
+            ],
+            "obs_normalization": true
+          },
+          "experiment_name": "g1_flat_velocity",
+          "num_steps_per_env": 4,
+          "obs_groups": {
+            "actor": [
+              "actor"
+            ],
+            "critic": [
+              "critic"
+            ]
+          }
+        },
+        "backend": "mujoco-warp",
+        "contact_timing": "physics_dt",
+        "experiment": {
+          "entropy_coef": 0.01,
+          "initial_action_std": 1.0,
+          "learning_rate": 0.001,
+          "recipe": "baseline",
+          "robot": "g1",
+          "seed": 42,
+          "stage": "flat"
+        },
+        "reset_actuator_targets": "zero",
+        "reward_numerics": "weighted_nonfinite_to_zero",
+        "sampling": "shared_torch_generator",
+        "state_timing": "mjlab_pre_forward_rewards",
+        "task": {
+          "action_clip": null,
+          "action_scale": {
+            "left_ankle_pitch_joint": 0.43857731389829635,
+            "left_ankle_roll_joint": 0.43857731389829635,
+            "left_elbow_joint": 0.43857731389829635,
+            "left_hip_pitch_joint": 0.5475464629598068,
+            "left_hip_roll_joint": 0.35066146635877904,
+            "left_hip_yaw_joint": 0.5475464629598068,
+            "left_knee_joint": 0.35066146635877904,
+            "left_shoulder_pitch_joint": 0.43857731389829635,
+            "left_shoulder_roll_joint": 0.43857731389829635,
+            "left_shoulder_yaw_joint": 0.43857731389829635,
+            "left_wrist_pitch_joint": 0.07450087032524835,
+            "left_wrist_roll_joint": 0.43857731389829635,
+            "left_wrist_yaw_joint": 0.07450087032524835,
+            "right_ankle_pitch_joint": 0.43857731389829635,
+            "right_ankle_roll_joint": 0.43857731389829635,
+            "right_elbow_joint": 0.43857731389829635,
+            "right_hip_pitch_joint": 0.5475464629598068,
+            "right_hip_roll_joint": 0.35066146635877904,
+            "right_hip_yaw_joint": 0.5475464629598068,
+            "right_knee_joint": 0.35066146635877904,
+            "right_shoulder_pitch_joint": 0.43857731389829635,
+            "right_shoulder_roll_joint": 0.43857731389829635,
+            "right_shoulder_yaw_joint": 0.43857731389829635,
+            "right_wrist_pitch_joint": 0.07450087032524835,
+            "right_wrist_roll_joint": 0.43857731389829635,
+            "right_wrist_yaw_joint": 0.07450087032524835,
+            "waist_pitch_joint": 0.43857731389829635,
+            "waist_roll_joint": 0.43857731389829635,
+            "waist_yaw_joint": 0.5475464629598068
+          },
+          "base_clearance": 0.76,
+          "base_link": "pelvis",
+          "capture_transitions": false,
+          "command": {
+            "heading_command": true,
+            "heading_control_stiffness": 0.5,
+            "minimum_forward_velocity": 0.3,
+            "minimum_moving_velocity": 0.1,
+            "mode_probabilities": null,
+            "ranges": {
+              "ang_vel_z": [
+                -0.5,
+                0.5
+              ],
+              "heading": [
+                -3.141592653589793,
+                3.141592653589793
+              ],
+              "lin_vel_x": [
+                -1.0,
+                1.0
+              ],
+              "lin_vel_y": [
+                -1.0,
+                1.0
+              ]
+            },
+            "rel_forward_envs": 0.2,
+            "rel_heading_envs": 0.3,
+            "rel_run_envs": 0.0,
+            "rel_standing_envs": 0.1,
+            "rel_world_envs": 0.0,
+            "resampling_time_range": [
+              3.0,
+              8.0
+            ],
+            "run_velocity_x": [
+              1.5,
+              2.5
+            ],
+            "source": "sampled",
+            "zero_small_xy_threshold": 0.0
+          },
+          "command_curriculum": [
+            {
+              "ang_vel_z": null,
+              "lin_vel_x": null,
+              "lin_vel_y": null,
+              "run_velocity_x": null,
+              "step": 0
+            },
+            {
+              "ang_vel_z": [
+                -0.7,
+                0.7
+              ],
+              "lin_vel_x": [
+                -1.5,
+                2.0
+              ],
+              "lin_vel_y": null,
+              "run_velocity_x": null,
+              "step": 120000
+            },
+            {
+              "ang_vel_z": null,
+              "lin_vel_x": [
+                -2.0,
+                3.0
+              ],
+              "lin_vel_y": null,
+              "run_velocity_x": null,
+              "step": 240000
+            }
+          ],
+          "decimation": 4,
+          "default_joint_pos": [
+            -0.312,
+            0.0,
+            0.0,
+            0.669,
+            -0.363,
+            0.0,
+            -0.312,
+            0.0,
+            0.0,
+            0.669,
+            -0.363,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.2,
+            0.2,
+            0.0,
+            0.6,
+            0.0,
+            0.0,
+            0.0,
+            0.2,
+            -0.2,
+            0.0,
+            0.6,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "domain_randomization": {
+            "added_mass_range": [
+              -1.5,
+              1.5
+            ],
+            "com_offset_x": [
+              -0.025,
+              0.025
+            ],
+            "com_offset_y": [
+              -0.025,
+              0.025
+            ],
+            "com_offset_z": [
+              -0.03,
+              0.03
+            ],
+            "enabled": true,
+            "encoder_bias_range": [
+              -0.015,
+              0.015
+            ],
+            "foot_friction_roll_range": [
+              0.0001,
+              0.0001
+            ],
+            "foot_friction_slide_range": [
+              0.3,
+              1.2
+            ],
+            "foot_friction_spin_range": [
+              0.005,
+              0.005
+            ],
+            "kd_multiplier_range": [
+              0.9,
+              1.1
+            ],
+            "kp_multiplier_range": [
+              0.9,
+              1.1
+            ],
+            "random_com": true,
+            "randomize_base_mass": false,
+            "randomize_foot_friction": true,
+            "randomize_kd": false,
+            "randomize_kp": false,
+            "startup_order": [
+              "foot_friction",
+              "encoder_bias",
+              "body_com"
+            ]
+          },
+          "episode_length_s": 20.0,
+          "fall_angle": 1.2217304763960306,
+          "foot_link_names": [
+            "left_ankle_roll_link",
+            "right_ankle_roll_link"
+          ],
+          "foot_names": [
+            "left",
+            "right"
+          ],
+          "gait": {
+            "active_threshold": 0.05,
+            "blend_width": 0.2,
+            "duty_factors": [
+              0.7,
+              0.5,
+              0.35
+            ],
+            "enabled": false,
+            "frequencies": [
+              1.3,
+              2.2,
+              2.8
+            ],
+            "phase_offsets": [],
+            "run_speed": 2.0,
+            "walk_speed": 0.8,
+            "weight": 0.5
+          },
+          "gait_foot_indices": [],
+          "gait_joint_indices": [],
+          "illegal_contact": {
+            "enabled": true,
+            "ground_force_threshold": 10.0,
+            "self_collision_force_threshold": 10.0,
+            "shank_shape_patterns": [],
+            "terminate_on_thigh": false,
+            "terminate_on_trunk_contact": false,
+            "thigh_shape_patterns": [],
+            "trunk_head_shape_patterns": []
+          },
+          "joint_names": [
+            "left_hip_pitch_joint",
+            "left_hip_roll_joint",
+            "left_hip_yaw_joint",
+            "left_knee_joint",
+            "left_ankle_pitch_joint",
+            "left_ankle_roll_joint",
+            "right_hip_pitch_joint",
+            "right_hip_roll_joint",
+            "right_hip_yaw_joint",
+            "right_knee_joint",
+            "right_ankle_pitch_joint",
+            "right_ankle_roll_joint",
+            "waist_yaw_joint",
+            "waist_roll_joint",
+            "waist_pitch_joint",
+            "left_shoulder_pitch_joint",
+            "left_shoulder_roll_joint",
+            "left_shoulder_yaw_joint",
+            "left_elbow_joint",
+            "left_wrist_roll_joint",
+            "left_wrist_pitch_joint",
+            "left_wrist_yaw_joint",
+            "right_shoulder_pitch_joint",
+            "right_shoulder_roll_joint",
+            "right_shoulder_yaw_joint",
+            "right_elbow_joint",
+            "right_wrist_roll_joint",
+            "right_wrist_pitch_joint",
+            "right_wrist_yaw_joint"
+          ],
+          "kd": [
+            2.5578897754864847,
+            6.308801853676957,
+            2.5578897754864847,
+            6.308801853676957,
+            1.8144456866367065,
+            1.8144456866367065,
+            2.5578897754864847,
+            6.308801853676957,
+            2.5578897754864847,
+            6.308801853676957,
+            1.8144456866367065,
+            1.8144456866367065,
+            2.5578897754864847,
+            1.8144456866367065,
+            1.8144456866367065,
+            0.9072228433183532,
+            0.9072228433183532,
+            0.9072228433183532,
+            0.9072228433183532,
+            0.9072228433183532,
+            1.0681415022205298,
+            1.0681415022205298,
+            0.9072228433183532,
+            0.9072228433183532,
+            0.9072228433183532,
+            0.9072228433183532,
+            0.9072228433183532,
+            1.0681415022205298,
+            1.0681415022205298
+          ],
+          "kp": [
+            40.17923863680393,
+            99.09842778232598,
+            40.17923863680393,
+            99.09842778232598,
+            28.501246197377824,
+            28.501246197377824,
+            40.17923863680393,
+            99.09842778232598,
+            40.17923863680393,
+            99.09842778232598,
+            28.501246197377824,
+            28.501246197377824,
+            40.17923863680393,
+            28.501246197377824,
+            28.501246197377824,
+            14.250623098688912,
+            14.250623098688912,
+            14.250623098688912,
+            14.250623098688912,
+            14.250623098688912,
+            16.77832748185191,
+            16.77832748185191,
+            14.250623098688912,
+            14.250623098688912,
+            14.250623098688912,
+            14.250623098688912,
+            14.250623098688912,
+            16.77832748185191,
+            16.77832748185191
+          ],
+          "max_init_terrain_level": 5,
+          "max_running_terrain_level": 2,
+          "max_terrain_level": null,
+          "min_base_clearance": null,
+          "mujoco_solver_settings": {
+            "cone": "Pyramidal",
+            "convex_collision_iterations": 50,
+            "impedance_ratio": 1.0,
+            "integrator": "ImplicitFast",
+            "iterations": 10,
+            "line_search_iterations": 20,
+            "solver": "Newton"
+          },
+          "name": "g1_flat_velocity",
+          "nconmax": 70,
+          "njmax": 300,
+          "observations": {
+            "actor_noise": true,
+            "actor_noise_ranges": {
+              "base_ang_vel": [
+                -0.2,
+                0.2
+              ],
+              "base_lin_vel": [
+                -0.5,
+                0.5
+              ],
+              "height_scan": [
+                -0.1,
+                0.1
+              ],
+              "joint_pos": [
+                -0.01,
+                0.01
+              ],
+              "joint_vel": [
+                -1.5,
+                1.5
+              ],
+              "projected_gravity": [
+                -0.05,
+                0.05
+              ]
+            },
+            "height_scan_sensor": "terrain_scan",
+            "history_length": 1,
+            "include_height_scan": false,
+            "terrain_scan_max_distance": 5.0
+          },
+          "physics_dt": 0.005,
+          "push_enabled": true,
+          "push_force_ranges": {
+            "x": [
+              -1.0,
+              1.0
+            ],
+            "y": [
+              -1.0,
+              1.0
+            ],
+            "z": [
+              -0.5,
+              0.5
+            ]
+          },
+          "push_interval_mode": "per_env_random",
+          "push_interval_range_s": [
+            1.0,
+            3.0
+          ],
+          "push_interval_steps": 750,
+          "push_mode": "velocity",
+          "push_velocity_ranges": {
+            "pitch": [
+              -0.52,
+              0.52
+            ],
+            "roll": [
+              -0.52,
+              0.52
+            ],
+            "x": [
+              -0.5,
+              0.5
+            ],
+            "y": [
+              -0.5,
+              0.5
+            ],
+            "yaw": [
+              -0.78,
+              0.78
+            ],
+            "z": [
+              -0.4,
+              0.4
+            ]
+          },
+          "randomize_reset_yaw": true,
+          "reset_z_range": [
+            0.01,
+            0.05
+          ],
+          "rewards": {
+            "action_rate_l2": -0.1,
+            "air_time": 0.0,
+            "ang_vel_std": 0.7071067811865476,
+            "angular_momentum": -0.02,
+            "body_ang_vel": -0.05,
+            "bound_gait": 0.0,
+            "bound_gait_action_std": 0.5,
+            "bound_gait_height_separation_std": 0.05,
+            "bound_gait_height_sync_std": 0.04,
+            "bound_gait_motion_std": 1.0,
+            "bound_gait_trot_penalty": 0.5,
+            "command_threshold": 0.05,
+            "dof_pos_limits": -1.0,
+            "foot_clearance": -2.0,
+            "foot_clearance_target_height": 0.1,
+            "foot_slip": -0.1,
+            "foot_swing_height": -0.25,
+            "lin_vel_std": 0.5,
+            "pose": 1.0,
+            "pose_running_threshold": 1.5,
+            "pose_std_running": {
+              ".*ankle_pitch.*": 0.35,
+              ".*ankle_roll.*": 0.15,
+              ".*elbow.*": 0.35,
+              ".*hip_pitch.*": 0.5,
+              ".*hip_roll.*": 0.2,
+              ".*hip_yaw.*": 0.2,
+              ".*knee.*": 0.6,
+              ".*shoulder_pitch.*": 0.5,
+              ".*shoulder_roll.*": 0.2,
+              ".*shoulder_yaw.*": 0.15,
+              ".*waist_pitch.*": 0.2,
+              ".*waist_roll.*": 0.08,
+              ".*waist_yaw.*": 0.3,
+              ".*wrist.*": 0.3
+            },
+            "pose_std_standing": {
+              ".*": 0.05
+            },
+            "pose_std_walking": {
+              ".*ankle_pitch.*": 0.25,
+              ".*ankle_roll.*": 0.1,
+              ".*elbow.*": 0.15,
+              ".*hip_pitch.*": 0.3,
+              ".*hip_roll.*": 0.15,
+              ".*hip_yaw.*": 0.15,
+              ".*knee.*": 0.35,
+              ".*shoulder_pitch.*": 0.15,
+              ".*shoulder_roll.*": 0.15,
+              ".*shoulder_yaw.*": 0.1,
+              ".*waist_pitch.*": 0.1,
+              ".*waist_roll.*": 0.08,
+              ".*waist_yaw.*": 0.2,
+              ".*wrist.*": 0.3
+            },
+            "pose_walking_threshold": 0.05,
+            "run_progress": 0.0,
+            "self_collisions": -1.0,
+            "shank_collision": 0.0,
+            "soft_joint_pos_limit_factor": 0.9,
+            "soft_landing": -1e-05,
+            "track_angular_velocity": 2.0,
+            "track_linear_velocity": 2.0,
+            "trunk_head_collision": 0.0,
+            "upright": 1.0,
+            "upright_reference": "world",
+            "upright_std": 0.4472135954999579
+          },
+          "robot": {
+            "angular_momentum_sensor": "root_angmom",
+            "armature": [
+              0.01017752004132231,
+              0.025101924999999997,
+              0.01017752004132231,
+              0.025101924999999997,
+              0.00721945,
+              0.00721945,
+              0.01017752004132231,
+              0.025101924999999997,
+              0.01017752004132231,
+              0.025101924999999997,
+              0.00721945,
+              0.00721945,
+              0.01017752004132231,
+              0.00721945,
+              0.00721945,
+              0.003609725,
+              0.003609725,
+              0.003609725,
+              0.003609725,
+              0.003609725,
+              0.00425,
+              0.00425,
+              0.003609725,
+              0.003609725,
+              0.003609725,
+              0.003609725,
+              0.003609725,
+              0.00425,
+              0.00425
+            ],
+            "base_link": "pelvis",
+            "default_joint_pos": [
+              -0.312,
+              0.0,
+              0.0,
+              0.669,
+              -0.363,
+              0.0,
+              -0.312,
+              0.0,
+              0.0,
+              0.669,
+              -0.363,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.2,
+              0.2,
+              0.0,
+              0.6,
+              0.0,
+              0.0,
+              0.0,
+              0.2,
+              -0.2,
+              0.0,
+              0.6,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "effort_limit": [
+              88.0,
+              139.0,
+              88.0,
+              139.0,
+              50.0,
+              50.0,
+              88.0,
+              139.0,
+              88.0,
+              139.0,
+              50.0,
+              50.0,
+              88.0,
+              50.0,
+              50.0,
+              25.0,
+              25.0,
+              25.0,
+              25.0,
+              25.0,
+              5.0,
+              5.0,
+              25.0,
+              25.0,
+              25.0,
+              25.0,
+              25.0,
+              5.0,
+              5.0
+            ],
+            "feet": [
+              {
+                "collision_shapes": [
+                  "left_foot1_collision",
+                  "left_foot2_collision",
+                  "left_foot3_collision",
+                  "left_foot4_collision",
+                  "left_foot5_collision",
+                  "left_foot6_collision",
+                  "left_foot7_collision"
+                ],
+                "contact_sensor": "left_foot_contact",
+                "height_sensor": "left_foot_height_scan",
+                "link": "left_ankle_roll_link",
+                "name": "left",
+                "sample_offsets": [
+                  [
+                    0.0,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.03,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.015000000000000003,
+                    0.025980762113533156,
+                    0.0
+                  ],
+                  [
+                    -0.014999999999999993,
+                    0.02598076211353316,
+                    0.0
+                  ],
+                  [
+                    -0.03,
+                    3.673940397442059e-18,
+                    0.0
+                  ],
+                  [
+                    -0.015000000000000013,
+                    -0.02598076211353315,
+                    0.0
+                  ],
+                  [
+                    0.015000000000000003,
+                    -0.025980762113533156,
+                    0.0
+                  ]
+                ]
+              },
+              {
+                "collision_shapes": [
+                  "right_foot1_collision",
+                  "right_foot2_collision",
+                  "right_foot3_collision",
+                  "right_foot4_collision",
+                  "right_foot5_collision",
+                  "right_foot6_collision",
+                  "right_foot7_collision"
+                ],
+                "contact_sensor": "right_foot_contact",
+                "height_sensor": "right_foot_height_scan",
+                "link": "right_ankle_roll_link",
+                "name": "right",
+                "sample_offsets": [
+                  [
+                    0.0,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.03,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.015000000000000003,
+                    0.025980762113533156,
+                    0.0
+                  ],
+                  [
+                    -0.014999999999999993,
+                    0.02598076211353316,
+                    0.0
+                  ],
+                  [
+                    -0.03,
+                    3.673940397442059e-18,
+                    0.0
+                  ],
+                  [
+                    -0.015000000000000013,
+                    -0.02598076211353315,
+                    0.0
+                  ],
+                  [
+                    0.015000000000000003,
+                    -0.025980762113533156,
+                    0.0
+                  ]
+                ]
+              }
+            ],
+            "imu_sensor": "imu",
+            "joint_names": [
+              "left_hip_pitch_joint",
+              "left_hip_roll_joint",
+              "left_hip_yaw_joint",
+              "left_knee_joint",
+              "left_ankle_pitch_joint",
+              "left_ankle_roll_joint",
+              "right_hip_pitch_joint",
+              "right_hip_roll_joint",
+              "right_hip_yaw_joint",
+              "right_knee_joint",
+              "right_ankle_pitch_joint",
+              "right_ankle_roll_joint",
+              "waist_yaw_joint",
+              "waist_roll_joint",
+              "waist_pitch_joint",
+              "left_shoulder_pitch_joint",
+              "left_shoulder_roll_joint",
+              "left_shoulder_yaw_joint",
+              "left_elbow_joint",
+              "left_wrist_roll_joint",
+              "left_wrist_pitch_joint",
+              "left_wrist_yaw_joint",
+              "right_shoulder_pitch_joint",
+              "right_shoulder_roll_joint",
+              "right_shoulder_yaw_joint",
+              "right_elbow_joint",
+              "right_wrist_roll_joint",
+              "right_wrist_pitch_joint",
+              "right_wrist_yaw_joint"
+            ],
+            "kd": [
+              2.5578897754864847,
+              6.308801853676957,
+              2.5578897754864847,
+              6.308801853676957,
+              1.8144456866367065,
+              1.8144456866367065,
+              2.5578897754864847,
+              6.308801853676957,
+              2.5578897754864847,
+              6.308801853676957,
+              1.8144456866367065,
+              1.8144456866367065,
+              2.5578897754864847,
+              1.8144456866367065,
+              1.8144456866367065,
+              0.9072228433183532,
+              0.9072228433183532,
+              0.9072228433183532,
+              0.9072228433183532,
+              0.9072228433183532,
+              1.0681415022205298,
+              1.0681415022205298,
+              0.9072228433183532,
+              0.9072228433183532,
+              0.9072228433183532,
+              0.9072228433183532,
+              0.9072228433183532,
+              1.0681415022205298,
+              1.0681415022205298
+            ],
+            "kp": [
+              40.17923863680393,
+              99.09842778232598,
+              40.17923863680393,
+              99.09842778232598,
+              28.501246197377824,
+              28.501246197377824,
+              40.17923863680393,
+              99.09842778232598,
+              40.17923863680393,
+              99.09842778232598,
+              28.501246197377824,
+              28.501246197377824,
+              40.17923863680393,
+              28.501246197377824,
+              28.501246197377824,
+              14.250623098688912,
+              14.250623098688912,
+              14.250623098688912,
+              14.250623098688912,
+              14.250623098688912,
+              16.77832748185191,
+              16.77832748185191,
+              14.250623098688912,
+              14.250623098688912,
+              14.250623098688912,
+              14.250623098688912,
+              14.250623098688912,
+              16.77832748185191,
+              16.77832748185191
+            ],
+            "name": "g1",
+            "torso_link": "torso_link",
+            "velocity_limit": [
+              32.0,
+              20.0,
+              32.0,
+              20.0,
+              37.0,
+              37.0,
+              32.0,
+              20.0,
+              32.0,
+              20.0,
+              37.0,
+              37.0,
+              32.0,
+              37.0,
+              37.0,
+              37.0,
+              37.0,
+              37.0,
+              37.0,
+              37.0,
+              22.0,
+              22.0,
+              37.0,
+              37.0,
+              37.0,
+              37.0,
+              37.0,
+              22.0,
+              22.0
+            ]
+          },
+          "robot_name": "g1",
+          "robot_resource_path": "res://g1.jscn",
+          "run_command_curriculum": [],
+          "running_terrain_types": [],
+          "scene_path": "res://g1_flat_scene.jscn",
+          "simulate_action_latency": false,
+          "spawn_jitter": 0.5,
+          "spawn_offset_xy": [
+            0.0,
+            0.0
+          ],
+          "state_link_names": [],
+          "terrain_curriculum": false,
+          "terrain_distance_buffer": 0.3,
+          "terrain_node_path": "terrain_world/terrain",
+          "terrain_out_of_bounds": false,
+          "training_profile": "balanced"
+        },
+        "terrain_sha256": null,
+        "timeout_bootstrap": "rollout_value",
+        "transition_observation_noise": false
+      },
+      "stage": "flat"
+    },
+    "go1_flat_mujoco-cpu": {
+      "backend": "mujoco-cpu",
+      "robot": "go1",
+      "signature": "a49c5a184c5a2e027d949e98af385cc3bf624a7c97e070f8f4dfcf6cec1ce473",
+      "signature_data": {
+        "agent": {
+          "actor": {
+            "activation": "elu",
+            "class_name": "rsl_rl.models.MLPModel",
+            "distribution_cfg": {
+              "class_name": "rsl_rl.modules.GaussianDistribution",
+              "init_std": 1.0,
+              "std_type": "scalar"
+            },
+            "hidden_dims": [
+              512,
+              256,
+              128
+            ],
+            "obs_normalization": true
+          },
+          "algorithm": {
+            "class_name": "rsl_rl.algorithms.PPO",
+            "clip_param": 0.2,
+            "desired_kl": 0.01,
+            "entropy_coef": 0.01,
+            "gamma": 0.99,
+            "lam": 0.95,
+            "learning_rate": 0.001,
+            "max_grad_norm": 1.0,
+            "normalize_advantage_per_mini_batch": false,
+            "num_learning_epochs": 5,
+            "num_mini_batches": 4,
+            "optimizer": "adam",
+            "rnd_cfg": null,
+            "schedule": "adaptive",
+            "share_cnn_encoders": false,
+            "symmetry_cfg": null,
+            "use_clipped_value_loss": true,
+            "value_loss_coef": 1.0
+          },
+          "critic": {
+            "activation": "elu",
+            "class_name": "rsl_rl.models.MLPModel",
+            "hidden_dims": [
+              512,
+              256,
+              128
+            ],
+            "obs_normalization": true
+          },
+          "experiment_name": "go1_flat_velocity",
+          "num_steps_per_env": 4,
+          "obs_groups": {
+            "actor": [
+              "actor"
+            ],
+            "critic": [
+              "critic"
+            ]
+          }
+        },
+        "backend": "mujoco-cpu",
+        "contact_timing": "physics_dt",
+        "experiment": {
+          "entropy_coef": 0.01,
+          "initial_action_std": 1.0,
+          "learning_rate": 0.001,
+          "recipe": "baseline",
+          "robot": "go1",
+          "seed": 42,
+          "stage": "flat"
+        },
+        "reset_actuator_targets": "zero",
+        "reward_numerics": "weighted_nonfinite_to_zero",
+        "sampling": "numpy",
+        "state_timing": "mjlab_pre_forward_rewards",
+        "task": {
+          "action_clip": null,
+          "action_scale": {
+            ".*_(hip|thigh)_joint": 0.3727530386870487,
+            ".*_calf_joint": 0.24850202579136574
+          },
+          "base_clearance": 0.278,
+          "base_link": "trunk",
+          "capture_transitions": false,
+          "command": {
+            "heading_command": true,
+            "heading_control_stiffness": 0.5,
+            "minimum_forward_velocity": 0.3,
+            "minimum_moving_velocity": 0.1,
+            "mode_probabilities": null,
+            "ranges": {
+              "ang_vel_z": [
+                -0.5,
+                0.5
+              ],
+              "heading": [
+                -3.141592653589793,
+                3.141592653589793
+              ],
+              "lin_vel_x": [
+                -1.0,
+                1.0
+              ],
+              "lin_vel_y": [
+                -1.0,
+                1.0
+              ]
+            },
+            "rel_forward_envs": 0.2,
+            "rel_heading_envs": 0.3,
+            "rel_run_envs": 0.0,
+            "rel_standing_envs": 0.1,
+            "rel_world_envs": 0.0,
+            "resampling_time_range": [
+              3.0,
+              8.0
+            ],
+            "run_velocity_x": [
+              1.5,
+              2.5
+            ],
+            "source": "sampled",
+            "zero_small_xy_threshold": 0.0
+          },
+          "command_curriculum": [
+            {
+              "ang_vel_z": null,
+              "lin_vel_x": null,
+              "lin_vel_y": null,
+              "run_velocity_x": null,
+              "step": 0
+            },
+            {
+              "ang_vel_z": [
+                -0.7,
+                0.7
+              ],
+              "lin_vel_x": [
+                -1.5,
+                2.0
+              ],
+              "lin_vel_y": null,
+              "run_velocity_x": null,
+              "step": 120000
+            },
+            {
+              "ang_vel_z": null,
+              "lin_vel_x": [
+                -2.0,
+                3.0
+              ],
+              "lin_vel_y": null,
+              "run_velocity_x": null,
+              "step": 240000
+            }
+          ],
+          "decimation": 4,
+          "default_joint_pos": [
+            0.1,
+            0.9,
+            -1.8,
+            -0.1,
+            0.9,
+            -1.8,
+            0.1,
+            0.9,
+            -1.8,
+            -0.1,
+            0.9,
+            -1.8
+          ],
+          "domain_randomization": {
+            "added_mass_range": [
+              -1.5,
+              1.5
+            ],
+            "com_offset_x": [
+              -0.025,
+              0.025
+            ],
+            "com_offset_y": [
+              -0.025,
+              0.025
+            ],
+            "com_offset_z": [
+              -0.03,
+              0.03
+            ],
+            "enabled": true,
+            "encoder_bias_range": [
+              -0.015,
+              0.015
+            ],
+            "foot_friction_roll_range": [
+              1e-05,
+              0.005
+            ],
+            "foot_friction_slide_range": [
+              0.3,
+              1.5
+            ],
+            "foot_friction_spin_range": [
+              0.0001,
+              0.02
+            ],
+            "kd_multiplier_range": [
+              0.9,
+              1.1
+            ],
+            "kp_multiplier_range": [
+              0.9,
+              1.1
+            ],
+            "random_com": true,
+            "randomize_base_mass": false,
+            "randomize_foot_friction": true,
+            "randomize_kd": false,
+            "randomize_kp": false,
+            "startup_order": [
+              "encoder_bias",
+              "body_com",
+              "foot_friction"
+            ]
+          },
+          "episode_length_s": 20.0,
+          "fall_angle": 1.2217304763960306,
+          "foot_link_names": [
+            "FR_calf",
+            "FL_calf",
+            "RR_calf",
+            "RL_calf"
+          ],
+          "foot_names": [
+            "FR",
+            "FL",
+            "RR",
+            "RL"
+          ],
+          "gait": {
+            "active_threshold": 0.05,
+            "blend_width": 0.2,
+            "duty_factors": [
+              0.7,
+              0.5,
+              0.35
+            ],
+            "enabled": false,
+            "frequencies": [
+              1.3,
+              2.2,
+              2.8
+            ],
+            "phase_offsets": [],
+            "run_speed": 2.0,
+            "walk_speed": 0.8,
+            "weight": 0.5
+          },
+          "gait_foot_indices": [],
+          "gait_joint_indices": [],
+          "illegal_contact": {
+            "enabled": false,
+            "ground_force_threshold": 10.0,
+            "self_collision_force_threshold": 10.0,
+            "shank_shape_patterns": [
+              ".*_calf_collision[12]"
+            ],
+            "terminate_on_thigh": false,
+            "terminate_on_trunk_contact": false,
+            "thigh_shape_patterns": [
+              ".*_thigh_collision[123]"
+            ],
+            "trunk_head_shape_patterns": [
+              "trunk_collision",
+              "head_collision"
+            ]
+          },
+          "joint_names": [
+            "FR_hip_joint",
+            "FR_thigh_joint",
+            "FR_calf_joint",
+            "FL_hip_joint",
+            "FL_thigh_joint",
+            "FL_calf_joint",
+            "RR_hip_joint",
+            "RR_thigh_joint",
+            "RR_calf_joint",
+            "RL_hip_joint",
+            "RL_thigh_joint",
+            "RL_calf_joint"
+          ],
+          "kd": [
+            1.0119225760208341,
+            1.0119225760208341,
+            2.2768257960468765,
+            1.0119225760208341,
+            1.0119225760208341,
+            2.2768257960468765,
+            1.0119225760208341,
+            1.0119225760208341,
+            2.2768257960468765,
+            1.0119225760208341,
+            1.0119225760208341,
+            2.2768257960468765
+          ],
+          "kp": [
+            15.895242654143557,
+            15.895242654143557,
+            35.764295971822996,
+            15.895242654143557,
+            15.895242654143557,
+            35.764295971822996,
+            15.895242654143557,
+            15.895242654143557,
+            35.764295971822996,
+            15.895242654143557,
+            15.895242654143557,
+            35.764295971822996
+          ],
+          "max_init_terrain_level": 5,
+          "max_running_terrain_level": 2,
+          "max_terrain_level": null,
+          "min_base_clearance": null,
+          "mujoco_solver_settings": {
+            "cone": "Elliptic",
+            "convex_collision_iterations": 50,
+            "convex_collision_tolerance": 1e-06,
+            "impedance_ratio": 10.0,
+            "integrator": "ImplicitFast",
+            "iterations": 10,
+            "jacobian": "Auto",
+            "line_search_iterations": 20,
+            "line_search_tolerance": 0.01,
+            "solver": "Newton",
+            "tolerance": 1e-08
+          },
+          "name": "go1_flat_velocity",
+          "nconmax": 35,
+          "njmax": 300,
+          "observations": {
+            "actor_noise": true,
+            "actor_noise_ranges": {
+              "base_ang_vel": [
+                -0.2,
+                0.2
+              ],
+              "base_lin_vel": [
+                -0.5,
+                0.5
+              ],
+              "height_scan": [
+                -0.1,
+                0.1
+              ],
+              "joint_pos": [
+                -0.01,
+                0.01
+              ],
+              "joint_vel": [
+                -1.5,
+                1.5
+              ],
+              "projected_gravity": [
+                -0.05,
+                0.05
+              ]
+            },
+            "height_scan_sensor": "terrain_scan",
+            "history_length": 1,
+            "include_height_scan": false,
+            "terrain_scan_max_distance": 5.0
+          },
+          "physics_dt": 0.005,
+          "push_enabled": true,
+          "push_force_ranges": {
+            "x": [
+              -1.0,
+              1.0
+            ],
+            "y": [
+              -1.0,
+              1.0
+            ],
+            "z": [
+              -0.5,
+              0.5
+            ]
+          },
+          "push_interval_mode": "per_env_random",
+          "push_interval_range_s": [
+            1.0,
+            3.0
+          ],
+          "push_interval_steps": 750,
+          "push_mode": "velocity",
+          "push_velocity_ranges": {
+            "pitch": [
+              -0.52,
+              0.52
+            ],
+            "roll": [
+              -0.52,
+              0.52
+            ],
+            "x": [
+              -0.5,
+              0.5
+            ],
+            "y": [
+              -0.5,
+              0.5
+            ],
+            "yaw": [
+              -0.78,
+              0.78
+            ],
+            "z": [
+              -0.4,
+              0.4
+            ]
+          },
+          "randomize_reset_yaw": true,
+          "reset_z_range": [
+            0.01,
+            0.05
+          ],
+          "rewards": {
+            "action_rate_l2": -0.1,
+            "air_time": 0.0,
+            "ang_vel_std": 0.7071067811865476,
+            "angular_momentum": 0.0,
+            "body_ang_vel": 0.0,
+            "bound_gait": 0.0,
+            "bound_gait_action_std": 0.5,
+            "bound_gait_height_separation_std": 0.05,
+            "bound_gait_height_sync_std": 0.04,
+            "bound_gait_motion_std": 1.0,
+            "bound_gait_trot_penalty": 0.5,
+            "command_threshold": 0.05,
+            "dof_pos_limits": -1.0,
+            "foot_clearance": -2.0,
+            "foot_clearance_target_height": 0.1,
+            "foot_slip": -0.1,
+            "foot_swing_height": -0.25,
+            "lin_vel_std": 0.5,
+            "pose": 1.0,
+            "pose_running_threshold": 1.5,
+            "pose_std_running": {
+              ".*_(hip|thigh)_joint": 0.3,
+              ".*_calf_joint": 0.6
+            },
+            "pose_std_standing": {
+              ".*_(hip|thigh)_joint": 0.05,
+              ".*_calf_joint": 0.1
+            },
+            "pose_std_walking": {
+              ".*_(hip|thigh)_joint": 0.3,
+              ".*_calf_joint": 0.6
+            },
+            "pose_walking_threshold": 0.05,
+            "run_progress": 0.0,
+            "self_collisions": 0.0,
+            "shank_collision": 0.0,
+            "soft_joint_pos_limit_factor": 0.9,
+            "soft_landing": -1e-05,
+            "track_angular_velocity": 2.0,
+            "track_linear_velocity": 2.0,
+            "trunk_head_collision": 0.0,
+            "upright": 1.0,
+            "upright_reference": "world",
+            "upright_std": 0.4472135954999579
+          },
+          "robot": {
+            "angular_momentum_sensor": "root_angmom",
+            "armature": [
+              0.004026312,
+              0.004026312,
+              0.009059202,
+              0.004026312,
+              0.004026312,
+              0.009059202,
+              0.004026312,
+              0.004026312,
+              0.009059202,
+              0.004026312,
+              0.004026312,
+              0.009059202
+            ],
+            "base_link": "trunk",
+            "default_joint_pos": [
+              0.1,
+              0.9,
+              -1.8,
+              -0.1,
+              0.9,
+              -1.8,
+              0.1,
+              0.9,
+              -1.8,
+              -0.1,
+              0.9,
+              -1.8
+            ],
+            "effort_limit": [
+              23.7,
+              23.7,
+              35.55,
+              23.7,
+              23.7,
+              35.55,
+              23.7,
+              23.7,
+              35.55,
+              23.7,
+              23.7,
+              35.55
+            ],
+            "feet": [
+              {
+                "collision_shapes": [
+                  "FR_foot_collision"
+                ],
+                "contact_sensor": "FR_foot_contact",
+                "height_sensor": "FR_foot_height_scan",
+                "link": "FR_calf",
+                "name": "FR",
+                "sample_offsets": [
+                  [
+                    0.0,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.04,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.0,
+                    0.04,
+                    0.0
+                  ],
+                  [
+                    -0.04,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.0,
+                    -0.04,
+                    0.0
+                  ]
+                ]
+              },
+              {
+                "collision_shapes": [
+                  "FL_foot_collision"
+                ],
+                "contact_sensor": "FL_foot_contact",
+                "height_sensor": "FL_foot_height_scan",
+                "link": "FL_calf",
+                "name": "FL",
+                "sample_offsets": [
+                  [
+                    0.0,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.04,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.0,
+                    0.04,
+                    0.0
+                  ],
+                  [
+                    -0.04,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.0,
+                    -0.04,
+                    0.0
+                  ]
+                ]
+              },
+              {
+                "collision_shapes": [
+                  "RR_foot_collision"
+                ],
+                "contact_sensor": "RR_foot_contact",
+                "height_sensor": "RR_foot_height_scan",
+                "link": "RR_calf",
+                "name": "RR",
+                "sample_offsets": [
+                  [
+                    0.0,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.04,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.0,
+                    0.04,
+                    0.0
+                  ],
+                  [
+                    -0.04,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.0,
+                    -0.04,
+                    0.0
+                  ]
+                ]
+              },
+              {
+                "collision_shapes": [
+                  "RL_foot_collision"
+                ],
+                "contact_sensor": "RL_foot_contact",
+                "height_sensor": "RL_foot_height_scan",
+                "link": "RL_calf",
+                "name": "RL",
+                "sample_offsets": [
+                  [
+                    0.0,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.04,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.0,
+                    0.04,
+                    0.0
+                  ],
+                  [
+                    -0.04,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.0,
+                    -0.04,
+                    0.0
+                  ]
+                ]
+              }
+            ],
+            "imu_sensor": "imu",
+            "joint_names": [
+              "FR_hip_joint",
+              "FR_thigh_joint",
+              "FR_calf_joint",
+              "FL_hip_joint",
+              "FL_thigh_joint",
+              "FL_calf_joint",
+              "RR_hip_joint",
+              "RR_thigh_joint",
+              "RR_calf_joint",
+              "RL_hip_joint",
+              "RL_thigh_joint",
+              "RL_calf_joint"
+            ],
+            "kd": [
+              1.0119225760208341,
+              1.0119225760208341,
+              2.2768257960468765,
+              1.0119225760208341,
+              1.0119225760208341,
+              2.2768257960468765,
+              1.0119225760208341,
+              1.0119225760208341,
+              2.2768257960468765,
+              1.0119225760208341,
+              1.0119225760208341,
+              2.2768257960468765
+            ],
+            "kp": [
+              15.895242654143557,
+              15.895242654143557,
+              35.764295971822996,
+              15.895242654143557,
+              15.895242654143557,
+              35.764295971822996,
+              15.895242654143557,
+              15.895242654143557,
+              35.764295971822996,
+              15.895242654143557,
+              15.895242654143557,
+              35.764295971822996
+            ],
+            "name": "go1",
+            "torso_link": "trunk",
+            "velocity_limit": [
+              30.1,
+              30.1,
+              20.06,
+              30.1,
+              30.1,
+              20.06,
+              30.1,
+              30.1,
+              20.06,
+              30.1,
+              30.1,
+              20.06
+            ]
+          },
+          "robot_name": "go1",
+          "robot_resource_path": "res://go1.jscn",
+          "run_command_curriculum": [],
+          "running_terrain_types": [],
+          "scene_path": "res://go1_flat_scene.jscn",
+          "simulate_action_latency": false,
+          "spawn_jitter": 0.5,
+          "spawn_offset_xy": [
+            0.0,
+            0.0
+          ],
+          "state_link_names": [],
+          "terrain_curriculum": false,
+          "terrain_distance_buffer": 0.3,
+          "terrain_node_path": "terrain_world/terrain",
+          "terrain_out_of_bounds": false,
+          "training_profile": "balanced"
+        },
+        "terrain_sha256": null,
+        "timeout_bootstrap": "rollout_value",
+        "transition_observation_noise": false
+      },
+      "stage": "flat"
+    },
+    "go1_flat_mujoco-warp": {
+      "backend": "mujoco-warp",
+      "robot": "go1",
+      "signature": "e0afaf26f97c5a1adf67cd3127e9ed1822cf9969f503bab630fb27dd625da838",
+      "signature_data": {
+        "agent": {
+          "actor": {
+            "activation": "elu",
+            "class_name": "rsl_rl.models.MLPModel",
+            "distribution_cfg": {
+              "class_name": "rsl_rl.modules.GaussianDistribution",
+              "init_std": 1.0,
+              "std_type": "scalar"
+            },
+            "hidden_dims": [
+              512,
+              256,
+              128
+            ],
+            "obs_normalization": true
+          },
+          "algorithm": {
+            "class_name": "rsl_rl.algorithms.PPO",
+            "clip_param": 0.2,
+            "desired_kl": 0.01,
+            "entropy_coef": 0.01,
+            "gamma": 0.99,
+            "lam": 0.95,
+            "learning_rate": 0.001,
+            "max_grad_norm": 1.0,
+            "normalize_advantage_per_mini_batch": false,
+            "num_learning_epochs": 5,
+            "num_mini_batches": 4,
+            "optimizer": "adam",
+            "rnd_cfg": null,
+            "schedule": "adaptive",
+            "share_cnn_encoders": false,
+            "symmetry_cfg": null,
+            "use_clipped_value_loss": true,
+            "value_loss_coef": 1.0
+          },
+          "critic": {
+            "activation": "elu",
+            "class_name": "rsl_rl.models.MLPModel",
+            "hidden_dims": [
+              512,
+              256,
+              128
+            ],
+            "obs_normalization": true
+          },
+          "experiment_name": "go1_flat_velocity",
+          "num_steps_per_env": 4,
+          "obs_groups": {
+            "actor": [
+              "actor"
+            ],
+            "critic": [
+              "critic"
+            ]
+          }
+        },
+        "backend": "mujoco-warp",
+        "contact_timing": "physics_dt",
+        "experiment": {
+          "entropy_coef": 0.01,
+          "initial_action_std": 1.0,
+          "learning_rate": 0.001,
+          "recipe": "baseline",
+          "robot": "go1",
+          "seed": 42,
+          "stage": "flat"
+        },
+        "reset_actuator_targets": "zero",
+        "reward_numerics": "weighted_nonfinite_to_zero",
+        "sampling": "shared_torch_generator",
+        "state_timing": "mjlab_pre_forward_rewards",
+        "task": {
+          "action_clip": null,
+          "action_scale": {
+            ".*_(hip|thigh)_joint": 0.3727530386870487,
+            ".*_calf_joint": 0.24850202579136574
+          },
+          "base_clearance": 0.278,
+          "base_link": "trunk",
+          "capture_transitions": false,
+          "command": {
+            "heading_command": true,
+            "heading_control_stiffness": 0.5,
+            "minimum_forward_velocity": 0.3,
+            "minimum_moving_velocity": 0.1,
+            "mode_probabilities": null,
+            "ranges": {
+              "ang_vel_z": [
+                -0.5,
+                0.5
+              ],
+              "heading": [
+                -3.141592653589793,
+                3.141592653589793
+              ],
+              "lin_vel_x": [
+                -1.0,
+                1.0
+              ],
+              "lin_vel_y": [
+                -1.0,
+                1.0
+              ]
+            },
+            "rel_forward_envs": 0.2,
+            "rel_heading_envs": 0.3,
+            "rel_run_envs": 0.0,
+            "rel_standing_envs": 0.1,
+            "rel_world_envs": 0.0,
+            "resampling_time_range": [
+              3.0,
+              8.0
+            ],
+            "run_velocity_x": [
+              1.5,
+              2.5
+            ],
+            "source": "sampled",
+            "zero_small_xy_threshold": 0.0
+          },
+          "command_curriculum": [
+            {
+              "ang_vel_z": null,
+              "lin_vel_x": null,
+              "lin_vel_y": null,
+              "run_velocity_x": null,
+              "step": 0
+            },
+            {
+              "ang_vel_z": [
+                -0.7,
+                0.7
+              ],
+              "lin_vel_x": [
+                -1.5,
+                2.0
+              ],
+              "lin_vel_y": null,
+              "run_velocity_x": null,
+              "step": 120000
+            },
+            {
+              "ang_vel_z": null,
+              "lin_vel_x": [
+                -2.0,
+                3.0
+              ],
+              "lin_vel_y": null,
+              "run_velocity_x": null,
+              "step": 240000
+            }
+          ],
+          "decimation": 4,
+          "default_joint_pos": [
+            0.1,
+            0.9,
+            -1.8,
+            -0.1,
+            0.9,
+            -1.8,
+            0.1,
+            0.9,
+            -1.8,
+            -0.1,
+            0.9,
+            -1.8
+          ],
+          "domain_randomization": {
+            "added_mass_range": [
+              -1.5,
+              1.5
+            ],
+            "com_offset_x": [
+              -0.025,
+              0.025
+            ],
+            "com_offset_y": [
+              -0.025,
+              0.025
+            ],
+            "com_offset_z": [
+              -0.03,
+              0.03
+            ],
+            "enabled": true,
+            "encoder_bias_range": [
+              -0.015,
+              0.015
+            ],
+            "foot_friction_roll_range": [
+              1e-05,
+              0.005
+            ],
+            "foot_friction_slide_range": [
+              0.3,
+              1.5
+            ],
+            "foot_friction_spin_range": [
+              0.0001,
+              0.02
+            ],
+            "kd_multiplier_range": [
+              0.9,
+              1.1
+            ],
+            "kp_multiplier_range": [
+              0.9,
+              1.1
+            ],
+            "random_com": true,
+            "randomize_base_mass": false,
+            "randomize_foot_friction": true,
+            "randomize_kd": false,
+            "randomize_kp": false,
+            "startup_order": [
+              "encoder_bias",
+              "body_com",
+              "foot_friction"
+            ]
+          },
+          "episode_length_s": 20.0,
+          "fall_angle": 1.2217304763960306,
+          "foot_link_names": [
+            "FR_calf",
+            "FL_calf",
+            "RR_calf",
+            "RL_calf"
+          ],
+          "foot_names": [
+            "FR",
+            "FL",
+            "RR",
+            "RL"
+          ],
+          "gait": {
+            "active_threshold": 0.05,
+            "blend_width": 0.2,
+            "duty_factors": [
+              0.7,
+              0.5,
+              0.35
+            ],
+            "enabled": false,
+            "frequencies": [
+              1.3,
+              2.2,
+              2.8
+            ],
+            "phase_offsets": [],
+            "run_speed": 2.0,
+            "walk_speed": 0.8,
+            "weight": 0.5
+          },
+          "gait_foot_indices": [],
+          "gait_joint_indices": [],
+          "illegal_contact": {
+            "enabled": false,
+            "ground_force_threshold": 10.0,
+            "self_collision_force_threshold": 10.0,
+            "shank_shape_patterns": [
+              ".*_calf_collision[12]"
+            ],
+            "terminate_on_thigh": false,
+            "terminate_on_trunk_contact": false,
+            "thigh_shape_patterns": [
+              ".*_thigh_collision[123]"
+            ],
+            "trunk_head_shape_patterns": [
+              "trunk_collision",
+              "head_collision"
+            ]
+          },
+          "joint_names": [
+            "FR_hip_joint",
+            "FR_thigh_joint",
+            "FR_calf_joint",
+            "FL_hip_joint",
+            "FL_thigh_joint",
+            "FL_calf_joint",
+            "RR_hip_joint",
+            "RR_thigh_joint",
+            "RR_calf_joint",
+            "RL_hip_joint",
+            "RL_thigh_joint",
+            "RL_calf_joint"
+          ],
+          "kd": [
+            1.0119225760208341,
+            1.0119225760208341,
+            2.2768257960468765,
+            1.0119225760208341,
+            1.0119225760208341,
+            2.2768257960468765,
+            1.0119225760208341,
+            1.0119225760208341,
+            2.2768257960468765,
+            1.0119225760208341,
+            1.0119225760208341,
+            2.2768257960468765
+          ],
+          "kp": [
+            15.895242654143557,
+            15.895242654143557,
+            35.764295971822996,
+            15.895242654143557,
+            15.895242654143557,
+            35.764295971822996,
+            15.895242654143557,
+            15.895242654143557,
+            35.764295971822996,
+            15.895242654143557,
+            15.895242654143557,
+            35.764295971822996
+          ],
+          "max_init_terrain_level": 5,
+          "max_running_terrain_level": 2,
+          "max_terrain_level": null,
+          "min_base_clearance": null,
+          "mujoco_solver_settings": {
+            "cone": "Elliptic",
+            "convex_collision_iterations": 50,
+            "convex_collision_tolerance": 1e-06,
+            "impedance_ratio": 10.0,
+            "integrator": "ImplicitFast",
+            "iterations": 10,
+            "jacobian": "Auto",
+            "line_search_iterations": 20,
+            "line_search_tolerance": 0.01,
+            "solver": "Newton",
+            "tolerance": 1e-08
+          },
+          "name": "go1_flat_velocity",
+          "nconmax": 35,
+          "njmax": 300,
+          "observations": {
+            "actor_noise": true,
+            "actor_noise_ranges": {
+              "base_ang_vel": [
+                -0.2,
+                0.2
+              ],
+              "base_lin_vel": [
+                -0.5,
+                0.5
+              ],
+              "height_scan": [
+                -0.1,
+                0.1
+              ],
+              "joint_pos": [
+                -0.01,
+                0.01
+              ],
+              "joint_vel": [
+                -1.5,
+                1.5
+              ],
+              "projected_gravity": [
+                -0.05,
+                0.05
+              ]
+            },
+            "height_scan_sensor": "terrain_scan",
+            "history_length": 1,
+            "include_height_scan": false,
+            "terrain_scan_max_distance": 5.0
+          },
+          "physics_dt": 0.005,
+          "push_enabled": true,
+          "push_force_ranges": {
+            "x": [
+              -1.0,
+              1.0
+            ],
+            "y": [
+              -1.0,
+              1.0
+            ],
+            "z": [
+              -0.5,
+              0.5
+            ]
+          },
+          "push_interval_mode": "per_env_random",
+          "push_interval_range_s": [
+            1.0,
+            3.0
+          ],
+          "push_interval_steps": 750,
+          "push_mode": "velocity",
+          "push_velocity_ranges": {
+            "pitch": [
+              -0.52,
+              0.52
+            ],
+            "roll": [
+              -0.52,
+              0.52
+            ],
+            "x": [
+              -0.5,
+              0.5
+            ],
+            "y": [
+              -0.5,
+              0.5
+            ],
+            "yaw": [
+              -0.78,
+              0.78
+            ],
+            "z": [
+              -0.4,
+              0.4
+            ]
+          },
+          "randomize_reset_yaw": true,
+          "reset_z_range": [
+            0.01,
+            0.05
+          ],
+          "rewards": {
+            "action_rate_l2": -0.1,
+            "air_time": 0.0,
+            "ang_vel_std": 0.7071067811865476,
+            "angular_momentum": 0.0,
+            "body_ang_vel": 0.0,
+            "bound_gait": 0.0,
+            "bound_gait_action_std": 0.5,
+            "bound_gait_height_separation_std": 0.05,
+            "bound_gait_height_sync_std": 0.04,
+            "bound_gait_motion_std": 1.0,
+            "bound_gait_trot_penalty": 0.5,
+            "command_threshold": 0.05,
+            "dof_pos_limits": -1.0,
+            "foot_clearance": -2.0,
+            "foot_clearance_target_height": 0.1,
+            "foot_slip": -0.1,
+            "foot_swing_height": -0.25,
+            "lin_vel_std": 0.5,
+            "pose": 1.0,
+            "pose_running_threshold": 1.5,
+            "pose_std_running": {
+              ".*_(hip|thigh)_joint": 0.3,
+              ".*_calf_joint": 0.6
+            },
+            "pose_std_standing": {
+              ".*_(hip|thigh)_joint": 0.05,
+              ".*_calf_joint": 0.1
+            },
+            "pose_std_walking": {
+              ".*_(hip|thigh)_joint": 0.3,
+              ".*_calf_joint": 0.6
+            },
+            "pose_walking_threshold": 0.05,
+            "run_progress": 0.0,
+            "self_collisions": 0.0,
+            "shank_collision": 0.0,
+            "soft_joint_pos_limit_factor": 0.9,
+            "soft_landing": -1e-05,
+            "track_angular_velocity": 2.0,
+            "track_linear_velocity": 2.0,
+            "trunk_head_collision": 0.0,
+            "upright": 1.0,
+            "upright_reference": "world",
+            "upright_std": 0.4472135954999579
+          },
+          "robot": {
+            "angular_momentum_sensor": "root_angmom",
+            "armature": [
+              0.004026312,
+              0.004026312,
+              0.009059202,
+              0.004026312,
+              0.004026312,
+              0.009059202,
+              0.004026312,
+              0.004026312,
+              0.009059202,
+              0.004026312,
+              0.004026312,
+              0.009059202
+            ],
+            "base_link": "trunk",
+            "default_joint_pos": [
+              0.1,
+              0.9,
+              -1.8,
+              -0.1,
+              0.9,
+              -1.8,
+              0.1,
+              0.9,
+              -1.8,
+              -0.1,
+              0.9,
+              -1.8
+            ],
+            "effort_limit": [
+              23.7,
+              23.7,
+              35.55,
+              23.7,
+              23.7,
+              35.55,
+              23.7,
+              23.7,
+              35.55,
+              23.7,
+              23.7,
+              35.55
+            ],
+            "feet": [
+              {
+                "collision_shapes": [
+                  "FR_foot_collision"
+                ],
+                "contact_sensor": "FR_foot_contact",
+                "height_sensor": "FR_foot_height_scan",
+                "link": "FR_calf",
+                "name": "FR",
+                "sample_offsets": [
+                  [
+                    0.0,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.04,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.0,
+                    0.04,
+                    0.0
+                  ],
+                  [
+                    -0.04,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.0,
+                    -0.04,
+                    0.0
+                  ]
+                ]
+              },
+              {
+                "collision_shapes": [
+                  "FL_foot_collision"
+                ],
+                "contact_sensor": "FL_foot_contact",
+                "height_sensor": "FL_foot_height_scan",
+                "link": "FL_calf",
+                "name": "FL",
+                "sample_offsets": [
+                  [
+                    0.0,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.04,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.0,
+                    0.04,
+                    0.0
+                  ],
+                  [
+                    -0.04,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.0,
+                    -0.04,
+                    0.0
+                  ]
+                ]
+              },
+              {
+                "collision_shapes": [
+                  "RR_foot_collision"
+                ],
+                "contact_sensor": "RR_foot_contact",
+                "height_sensor": "RR_foot_height_scan",
+                "link": "RR_calf",
+                "name": "RR",
+                "sample_offsets": [
+                  [
+                    0.0,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.04,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.0,
+                    0.04,
+                    0.0
+                  ],
+                  [
+                    -0.04,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.0,
+                    -0.04,
+                    0.0
+                  ]
+                ]
+              },
+              {
+                "collision_shapes": [
+                  "RL_foot_collision"
+                ],
+                "contact_sensor": "RL_foot_contact",
+                "height_sensor": "RL_foot_height_scan",
+                "link": "RL_calf",
+                "name": "RL",
+                "sample_offsets": [
+                  [
+                    0.0,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.04,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.0,
+                    0.04,
+                    0.0
+                  ],
+                  [
+                    -0.04,
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.0,
+                    -0.04,
+                    0.0
+                  ]
+                ]
+              }
+            ],
+            "imu_sensor": "imu",
+            "joint_names": [
+              "FR_hip_joint",
+              "FR_thigh_joint",
+              "FR_calf_joint",
+              "FL_hip_joint",
+              "FL_thigh_joint",
+              "FL_calf_joint",
+              "RR_hip_joint",
+              "RR_thigh_joint",
+              "RR_calf_joint",
+              "RL_hip_joint",
+              "RL_thigh_joint",
+              "RL_calf_joint"
+            ],
+            "kd": [
+              1.0119225760208341,
+              1.0119225760208341,
+              2.2768257960468765,
+              1.0119225760208341,
+              1.0119225760208341,
+              2.2768257960468765,
+              1.0119225760208341,
+              1.0119225760208341,
+              2.2768257960468765,
+              1.0119225760208341,
+              1.0119225760208341,
+              2.2768257960468765
+            ],
+            "kp": [
+              15.895242654143557,
+              15.895242654143557,
+              35.764295971822996,
+              15.895242654143557,
+              15.895242654143557,
+              35.764295971822996,
+              15.895242654143557,
+              15.895242654143557,
+              35.764295971822996,
+              15.895242654143557,
+              15.895242654143557,
+              35.764295971822996
+            ],
+            "name": "go1",
+            "torso_link": "trunk",
+            "velocity_limit": [
+              30.1,
+              30.1,
+              20.06,
+              30.1,
+              30.1,
+              20.06,
+              30.1,
+              30.1,
+              20.06,
+              30.1,
+              30.1,
+              20.06
+            ]
+          },
+          "robot_name": "go1",
+          "robot_resource_path": "res://go1.jscn",
+          "run_command_curriculum": [],
+          "running_terrain_types": [],
+          "scene_path": "res://go1_flat_scene.jscn",
+          "simulate_action_latency": false,
+          "spawn_jitter": 0.5,
+          "spawn_offset_xy": [
+            0.0,
+            0.0
+          ],
+          "state_link_names": [],
+          "terrain_curriculum": false,
+          "terrain_distance_buffer": 0.3,
+          "terrain_node_path": "terrain_world/terrain",
+          "terrain_out_of_bounds": false,
+          "training_profile": "balanced"
+        },
+        "terrain_sha256": null,
+        "timeout_bootstrap": "rollout_value",
+        "transition_observation_noise": false
+      },
+      "stage": "flat"
+    }
+  }
+}

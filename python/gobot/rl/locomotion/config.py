@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 from typing import Any, Literal, Mapping
 from .command import UniformVelocityCommandCfg, UniformVelocityCommandRanges, VelocityCommandStage
+from .gait_clock import BipedalGaitClockCfg
 
 @dataclass(frozen=True)
 class FootCfg:
@@ -65,6 +66,8 @@ VELOCITY_REWARD_TERM_NAMES: tuple[str, ...] = (
 @dataclass
 class VelocityObservationCfg:
     include_height_scan: bool = True
+    include_base_lin_vel: bool = True
+    critic_include_height_scan: bool | None = None
     history_length: int = 1
     height_scan_sensor: str = "terrain_scan"
     terrain_scan_max_distance: float = 5.0
@@ -80,12 +83,62 @@ class VelocityObservationCfg:
         }
     )
 
+    @property
+    def resolved_critic_include_height_scan(self) -> bool:
+        if self.critic_include_height_scan is None:
+            return bool(self.include_height_scan)
+        return bool(self.critic_include_height_scan)
+
 
 @dataclass
 class VelocityRewardCfg:
     upright_reference: Literal["world", "terrain"] = "terrain"
     track_linear_velocity: float = 2.0
     track_angular_velocity: float = 2.0
+    track_velocity_low_speed: float = 0.0
+    low_speed_lin_vel_std: float = 0.10
+    low_speed_ang_vel_std: float = 0.15
+    low_speed_min_command: float = 0.04
+    low_speed_max_command: float = 0.8
+    low_speed_combine: Literal["product", "mean"] = "product"
+    stepping_gate_time: float | None = None
+    stepping_gate_min_command: float = 0.05
+    stepping_gate_max_command: float = 0.8
+    stepping_gate_debounce_s: float = 0.0
+    stepping_gate_debounce_start_step: int = 0
+    gait_contact_match: float = 0.0
+    gait_stance_lift_penalty: float = 1.0
+    gait_swing_contact_penalty: float = 0.5
+    gait_swing_contact_grace: float = 0.20
+    gait_contact_use_debounced: bool = False
+    turn_in_place_anchor: float = 0.0
+    turn_in_place_anchor_deadband: float = 0.02
+    turn_in_place_anchor_saturation: float = 0.3
+    turn_in_place_anchor_braking_time: float = 0.8
+    turn_in_place_anchor_min_command: float = 0.04
+    turn_in_place_anchor_start_step: int = 0
+    straight_heading_anchor: float = 0.0
+    straight_heading_anchor_deadband: float = 0.05
+    straight_heading_anchor_saturation: float = 0.80
+    straight_heading_anchor_settling_time: float = 0.5
+    straight_heading_anchor_min_command: float = 0.05
+    straight_heading_anchor_start_step: int = 0
+    track_turn_in_place: float = 0.0
+    turn_in_place_lin_vel_std: float = 0.10
+    turn_in_place_ang_vel_std: float = 0.25
+    turn_in_place_min_command: float = 0.04
+    turn_in_place_max_command: float | None = None
+    turn_in_place_combine: Literal["product", "mean"] = "product"
+    track_velocity_cycle_mean: float = 0.0
+    cycle_mean_lin_vel_std: float = 0.10
+    cycle_mean_ang_vel_std: float = 0.15
+    cycle_mean_min_command: float = 0.04
+    cycle_mean_max_command: float = 0.8
+    cycle_mean_max_vx: float | None = None
+    cycle_mean_combine: Literal["product", "mean"] = "product"
+    cycle_mean_default_period_s: float = 0.65
+    cycle_mean_min_steps: int = 20
+    cycle_mean_max_steps: int = 60
     upright: float = 1.0
     pose: float = 1.0
     body_ang_vel: float = 0.0
@@ -109,6 +162,7 @@ class VelocityRewardCfg:
     bound_gait_trot_penalty: float = 0.5
     lin_vel_std: float = math.sqrt(0.25)
     ang_vel_std: float = math.sqrt(0.5)
+    yaw_vel_std: float | None = None
     upright_std: float = math.sqrt(0.2)
     command_threshold: float = 0.05
     foot_clearance_target_height: float = 0.1
@@ -118,6 +172,183 @@ class VelocityRewardCfg:
     pose_std_standing: Mapping[str, float] = field(default_factory=lambda: {".*": 0.05})
     pose_std_walking: Mapping[str, float] = field(default_factory=lambda: {".*": 0.3})
     pose_std_running: Mapping[str, float] = field(default_factory=lambda: {".*": 0.3})
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.track_velocity_low_speed):
+            raise ValueError("track_velocity_low_speed must be finite")
+        if self.low_speed_combine not in ("product", "mean"):
+            raise ValueError(
+                f"low_speed_combine must be 'product' or 'mean', got {self.low_speed_combine!r}"
+            )
+        if not math.isfinite(self.low_speed_lin_vel_std) or self.low_speed_lin_vel_std <= 0.0:
+            raise ValueError("low_speed_lin_vel_std must be finite and positive")
+        if not math.isfinite(self.low_speed_ang_vel_std) or self.low_speed_ang_vel_std <= 0.0:
+            raise ValueError("low_speed_ang_vel_std must be finite and positive")
+        if not math.isfinite(self.low_speed_min_command) or self.low_speed_min_command < 0.0:
+            raise ValueError("low_speed_min_command must be finite and non-negative")
+        if (
+            not math.isfinite(self.low_speed_max_command)
+            or self.low_speed_max_command <= self.low_speed_min_command
+        ):
+            raise ValueError(
+                "low_speed_max_command must be finite and greater than low_speed_min_command"
+            )
+        if self.stepping_gate_time is not None and (
+            not math.isfinite(self.stepping_gate_time) or self.stepping_gate_time <= 0.0
+        ):
+            raise ValueError("stepping_gate_time must be None or a finite positive value")
+        if (
+            not math.isfinite(self.stepping_gate_min_command)
+            or self.stepping_gate_min_command < 0.0
+        ):
+            raise ValueError("stepping_gate_min_command must be finite and non-negative")
+        if (
+            not math.isfinite(self.stepping_gate_max_command)
+            or self.stepping_gate_max_command <= self.stepping_gate_min_command
+        ):
+            raise ValueError(
+                "stepping_gate_max_command must be finite and greater than stepping_gate_min_command"
+            )
+        if (
+            not math.isfinite(self.stepping_gate_debounce_s)
+            or self.stepping_gate_debounce_s < 0.0
+        ):
+            raise ValueError("stepping_gate_debounce_s must be finite and non-negative")
+        if (
+            isinstance(self.stepping_gate_debounce_start_step, bool)
+            or not isinstance(self.stepping_gate_debounce_start_step, int)
+            or self.stepping_gate_debounce_start_step < 0
+        ):
+            raise ValueError("stepping_gate_debounce_start_step must be a non-negative integer")
+        if not math.isfinite(self.gait_contact_match):
+            raise ValueError("gait_contact_match must be finite")
+        if not math.isfinite(self.gait_stance_lift_penalty) or self.gait_stance_lift_penalty < 0.0:
+            raise ValueError("gait_stance_lift_penalty must be finite and non-negative")
+        if not math.isfinite(self.gait_swing_contact_penalty) or self.gait_swing_contact_penalty < 0.0:
+            raise ValueError("gait_swing_contact_penalty must be finite and non-negative")
+        if not math.isfinite(self.gait_swing_contact_grace) or not (0.0 <= self.gait_swing_contact_grace <= 1.0):
+            raise ValueError("gait_swing_contact_grace must be finite and in [0, 1]")
+        if self.yaw_vel_std is not None and (
+            not math.isfinite(self.yaw_vel_std) or self.yaw_vel_std <= 0.0
+        ):
+            raise ValueError("yaw_vel_std must be None or a finite positive value")
+        if not math.isfinite(self.turn_in_place_anchor):
+            raise ValueError("turn_in_place_anchor must be finite")
+        if (
+            not math.isfinite(self.turn_in_place_anchor_deadband)
+            or self.turn_in_place_anchor_deadband < 0.0
+        ):
+            raise ValueError("turn_in_place_anchor_deadband must be finite and non-negative")
+        if (
+            not math.isfinite(self.turn_in_place_anchor_saturation)
+            or self.turn_in_place_anchor_saturation <= 0.0
+        ):
+            raise ValueError("turn_in_place_anchor_saturation must be finite and positive")
+        if (
+            not math.isfinite(self.turn_in_place_anchor_braking_time)
+            or self.turn_in_place_anchor_braking_time < 0.0
+        ):
+            raise ValueError("turn_in_place_anchor_braking_time must be finite and non-negative")
+        if (
+            not math.isfinite(self.turn_in_place_anchor_min_command)
+            or self.turn_in_place_anchor_min_command < 0.0
+        ):
+            raise ValueError("turn_in_place_anchor_min_command must be finite and non-negative")
+        if (
+            isinstance(self.turn_in_place_anchor_start_step, bool)
+            or not isinstance(self.turn_in_place_anchor_start_step, int)
+            or self.turn_in_place_anchor_start_step < 0
+        ):
+            raise ValueError("turn_in_place_anchor_start_step must be a non-negative integer")
+        if not math.isfinite(self.straight_heading_anchor):
+            raise ValueError("straight_heading_anchor must be finite")
+        if (
+            not math.isfinite(self.straight_heading_anchor_deadband)
+            or self.straight_heading_anchor_deadband < 0.0
+        ):
+            raise ValueError("straight_heading_anchor_deadband must be finite and non-negative")
+        if (
+            not math.isfinite(self.straight_heading_anchor_saturation)
+            or self.straight_heading_anchor_saturation <= 0.0
+        ):
+            raise ValueError("straight_heading_anchor_saturation must be finite and positive")
+        if (
+            not math.isfinite(self.straight_heading_anchor_settling_time)
+            or self.straight_heading_anchor_settling_time < 0.0
+        ):
+            raise ValueError("straight_heading_anchor_settling_time must be finite and non-negative")
+        if (
+            not math.isfinite(self.straight_heading_anchor_min_command)
+            or self.straight_heading_anchor_min_command < 0.0
+        ):
+            raise ValueError("straight_heading_anchor_min_command must be finite and non-negative")
+        if (
+            isinstance(self.straight_heading_anchor_start_step, bool)
+            or not isinstance(self.straight_heading_anchor_start_step, int)
+            or self.straight_heading_anchor_start_step < 0
+        ):
+            raise ValueError("straight_heading_anchor_start_step must be a non-negative integer")
+        if not math.isfinite(self.track_turn_in_place):
+            raise ValueError("track_turn_in_place must be finite")
+        if self.turn_in_place_combine not in ("product", "mean"):
+            raise ValueError(
+                f"turn_in_place_combine must be 'product' or 'mean', got {self.turn_in_place_combine!r}"
+            )
+        if not math.isfinite(self.turn_in_place_lin_vel_std) or self.turn_in_place_lin_vel_std <= 0.0:
+            raise ValueError("turn_in_place_lin_vel_std must be finite and positive")
+        if not math.isfinite(self.turn_in_place_ang_vel_std) or self.turn_in_place_ang_vel_std <= 0.0:
+            raise ValueError("turn_in_place_ang_vel_std must be finite and positive")
+        if not math.isfinite(self.turn_in_place_min_command) or self.turn_in_place_min_command < 0.0:
+            raise ValueError("turn_in_place_min_command must be finite and non-negative")
+        if self.turn_in_place_max_command is not None and (
+            not math.isfinite(self.turn_in_place_max_command)
+            or self.turn_in_place_max_command <= self.turn_in_place_min_command
+        ):
+            raise ValueError(
+                "turn_in_place_max_command must be None or finite and greater than turn_in_place_min_command"
+            )
+        if not math.isfinite(self.track_velocity_cycle_mean):
+            raise ValueError("track_velocity_cycle_mean must be finite")
+        if self.cycle_mean_combine not in ("product", "mean"):
+            raise ValueError(
+                f"cycle_mean_combine must be 'product' or 'mean', got {self.cycle_mean_combine!r}"
+            )
+        if not math.isfinite(self.cycle_mean_lin_vel_std) or self.cycle_mean_lin_vel_std <= 0.0:
+            raise ValueError("cycle_mean_lin_vel_std must be finite and positive")
+        if not math.isfinite(self.cycle_mean_ang_vel_std) or self.cycle_mean_ang_vel_std <= 0.0:
+            raise ValueError("cycle_mean_ang_vel_std must be finite and positive")
+        if not math.isfinite(self.cycle_mean_min_command) or self.cycle_mean_min_command < 0.0:
+            raise ValueError("cycle_mean_min_command must be finite and non-negative")
+        if (
+            not math.isfinite(self.cycle_mean_max_command)
+            or self.cycle_mean_max_command <= self.cycle_mean_min_command
+        ):
+            raise ValueError(
+                "cycle_mean_max_command must be finite and greater than cycle_mean_min_command"
+            )
+        if self.cycle_mean_max_vx is not None and (
+            not math.isfinite(self.cycle_mean_max_vx) or self.cycle_mean_max_vx <= 0.0
+        ):
+            raise ValueError("cycle_mean_max_vx must be None or finite and positive")
+        if (
+            not math.isfinite(self.cycle_mean_default_period_s)
+            or self.cycle_mean_default_period_s <= 0.0
+        ):
+            raise ValueError("cycle_mean_default_period_s must be finite and positive")
+        if (
+            isinstance(self.cycle_mean_min_steps, bool)
+            or not isinstance(self.cycle_mean_min_steps, int)
+            or self.cycle_mean_min_steps < 1
+        ):
+            raise ValueError("cycle_mean_min_steps must be a positive integer")
+        if (
+            isinstance(self.cycle_mean_max_steps, bool)
+            or not isinstance(self.cycle_mean_max_steps, int)
+            or self.cycle_mean_max_steps < self.cycle_mean_min_steps
+        ):
+            raise ValueError(
+                "cycle_mean_max_steps must be an integer >= cycle_mean_min_steps"
+            )
 
 
 @dataclass
@@ -216,6 +447,7 @@ class VelocityTaskCfg:
     robot: LocomotionRobotCfg | None = None
     capture_transitions: bool = True
     gait: NaturalGaitCfg = field(default_factory=NaturalGaitCfg)
+    gait_clock: BipedalGaitClockCfg = field(default_factory=BipedalGaitClockCfg)
     state_link_names: tuple[str, ...] = ()
     robot_resource_path: str | None = None
     max_terrain_level: int | None = None
@@ -255,6 +487,7 @@ class VelocityTaskCfg:
     # Controls spawn-level progression over the authored terrain grid. Geometry
     # is owned by the TerrainGeneratorConfig referenced from the authored scene.
     terrain_curriculum: bool = True
+    terrain_type_proportions: tuple[float, ...] | None = None
     max_init_terrain_level: int | None = 5
     terrain_out_of_bounds: bool = True
     terrain_distance_buffer: float = 0.3
@@ -319,3 +552,28 @@ class VelocityTaskCfg:
             if (not self.capture_transitions or self.robot is None
                     or len(self.gait.phase_offsets[0]) != len(self.robot.feet)):
                 raise ValueError("natural gait requires transition capture and one configured phase per foot")
+        if self.gait_clock.enabled:
+            self.gait_clock.__post_init__()
+            if self.gait.enabled:
+                raise ValueError("gait_clock cannot be combined with NaturalGaitCfg")
+            if self.robot is not None and len(self.robot.feet) != 2:
+                raise ValueError("bipedal gait_clock requires exactly 2 feet")
+            if self.robot is None and self.foot_names and len(self.foot_names) != 2:
+                raise ValueError("bipedal gait_clock requires exactly 2 feet")
+        if float(self.rewards.gait_contact_match) != 0.0 and not self.gait_clock.enabled:
+            raise ValueError("rewards.gait_contact_match requires gait_clock.enabled")
+        if self.terrain_type_proportions is not None:
+            raw = tuple(self.terrain_type_proportions)
+            if not raw:
+                raise ValueError("terrain_type_proportions must be non-empty when set")
+            values: list[float] = []
+            for item in raw:
+                if isinstance(item, bool) or not isinstance(item, (int, float)):
+                    raise ValueError("terrain_type_proportions entries must be finite non-negative numbers")
+                value = float(item)
+                if not math.isfinite(value) or value < 0.0:
+                    raise ValueError("terrain_type_proportions entries must be finite non-negative numbers")
+                values.append(value)
+            if sum(values) <= 0.0:
+                raise ValueError("terrain_type_proportions must contain at least one positive weight")
+            self.terrain_type_proportions = tuple(values)

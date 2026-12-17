@@ -71,7 +71,7 @@ def test_physics_outputs_are_not_thresholded_or_numerically_reset(monkeypatch, b
 @pytest.mark.parametrize('output', ['actor', 'critic', 'reward'])
 def test_rsl_rl_still_rejects_nonfinite_outputs_before_ppo(value, output):
     from gobot.rl.locomotion.training import update_policy
-    from gobot.rl.locomotion.distributed import DistributedTraining
+    from gobot.rl.training.distributed import DistributedTraining
 
     observation = {'actor': torch.zeros(2, 1), 'critic': torch.zeros(2, 1)}
     reward = torch.ones(2)
@@ -94,7 +94,7 @@ def test_rsl_rl_still_rejects_nonfinite_outputs_before_ppo(value, output):
 
 def test_environment_exceptions_still_stop_distributed_rollout():
     from gobot.rl.locomotion.training import update_policy
-    from gobot.rl.locomotion.distributed import DistributedTraining
+    from gobot.rl.training.distributed import DistributedTraining
 
     def fail(action):
         raise RuntimeError('simulation failed')

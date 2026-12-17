@@ -9,7 +9,7 @@ import torch
 
 from gobot.rl.locomotion import make_velocity_env
 from gobot.rl.locomotion.presets import Experiment, task_config
-from gobot.rl.locomotion.training_log import TrainingStatistics
+from gobot.rl.locomotion.ops.training_log import TrainingStatistics
 
 
 def snapshot(value):

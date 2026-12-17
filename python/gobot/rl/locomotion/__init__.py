@@ -14,8 +14,13 @@ from .command import (
     VelocityCommandStage,
 )
 from .observation import (
+    VELOCITY_DEPLOYABLE_OBS_SCHEMA_VERSION,
+    VELOCITY_GAIT_CLOCK_OBS_SCHEMA_VERSION,
     VELOCITY_OBS_SCHEMA_VERSION,
+    VelocityActorObservationAssembler,
     build_velocity_actor_observation,
+    observation_field_slices,
+    proprioception_dim,
     velocity_actor_observation_schema,
     velocity_critic_observation_schema,
 )
@@ -28,14 +33,26 @@ __all__ = [
     "NativeLocomotionBatchBackend",
     "UniformVelocityCommandCfg",
     "UniformVelocityCommandRanges",
+    "VELOCITY_DEPLOYABLE_OBS_SCHEMA_VERSION",
+    "VELOCITY_GAIT_CLOCK_OBS_SCHEMA_VERSION",
     "VELOCITY_OBS_SCHEMA_VERSION",
+    "VelocityActorObservationAssembler",
     "VelocityCommandStage",
     "build_velocity_actor_observation",
+    "observation_field_slices",
+    "proprioception_dim",
     "velocity_actor_observation_schema",
     "velocity_critic_observation_schema",
 ]
 
 from .config import FootCfg, LocomotionRobotCfg, VelocityTaskCfg
+from .heading_hold import (
+    HeadingHoldCfg,
+    HeadingHoldController,
+    HeadingHoldStepInfo,
+    HeadingPerturbationCfg,
+    HeadingSensorPerturber,
+)
 
 def make_velocity_env(cfg, *, backend="mujoco-cpu", num_envs=64, device=None, seed=42, **kwargs):
     """Create a typed velocity environment from an authored scene and robot profile."""
@@ -55,4 +72,14 @@ def make_velocity_env(cfg, *, backend="mujoco-cpu", num_envs=64, device=None, se
         env = NaturalGaitEnv(env)
     return env
 
-__all__ += ["FootCfg", "LocomotionRobotCfg", "VelocityTaskCfg", "make_velocity_env"]
+__all__ += [
+    "FootCfg",
+    "HeadingHoldCfg",
+    "HeadingHoldController",
+    "HeadingHoldStepInfo",
+    "HeadingPerturbationCfg",
+    "HeadingSensorPerturber",
+    "LocomotionRobotCfg",
+    "VelocityTaskCfg",
+    "make_velocity_env",
+]

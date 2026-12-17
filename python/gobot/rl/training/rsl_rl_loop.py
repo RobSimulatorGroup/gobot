@@ -34,7 +34,25 @@ def update_policy(algorithm, environment, observation, steps, record=None, distr
         distributed.check_error(error, phase="rollout")
     elif error is not None:
         raise error
+    explained_variance = None
+    storage = getattr(algorithm, "storage", None)
+    if (
+        storage is not None
+        and hasattr(storage, "returns")
+        and hasattr(storage, "values")
+    ):
+        with torch.no_grad():
+            returns = storage.returns.detach().reshape(-1).float()
+            values = storage.values.detach().reshape(-1).float()
+            if returns.numel() > 1:
+                var_returns = torch.var(returns, unbiased=False)
+                if bool(torch.isfinite(var_returns)) and float(var_returns) > 1.0e-8:
+                    ev = 1.0 - torch.var(returns - values, unbiased=False) / var_returns
+                    if bool(torch.isfinite(ev)):
+                        explained_variance = float(ev.item())
     losses = algorithm.update()
+    if explained_variance is not None and "explained_variance" not in losses:
+        losses = {**losses, "explained_variance": explained_variance}
     if timings is not None:
         timings.update(collection_s=collected - started, learning_s=clock() - collected)
     return observation, losses
