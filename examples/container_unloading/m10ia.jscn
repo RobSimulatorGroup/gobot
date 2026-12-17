@@ -1,5 +1,5 @@
 {
-  "__VERSION__": 3, "__TYPE__": "PackedScene", "__META_TYPE__": "SCENE",
+  "__VERSION__": 1, "__TYPE__": "PackedScene", "__META_TYPE__": "SCENE",
   "__EXT_RESOURCES__": [
     {"__ID__": "base_link", "__TYPE__": "ArrayMesh", "__PATH__": "res://meshes/base_link.stl"},
     {"__ID__": "link_1", "__TYPE__": "ArrayMesh", "__PATH__": "res://meshes/link_1.stl"},

@@ -16,10 +16,11 @@ from zipfile import ZipFile
 HERE = Path(__file__).resolve().parent
 ASSET_URL = (
     "https://github.com/RobSimulatorGroup/gobot-example-assets/releases/download/"
-    "g1-supermimic-assets-v1/g1-supermimic-assets.zip"
+    "g1-supermimic-assets-v2/g1-supermimic-assets.zip"
 )
-ASSET_SHA256 = "c547eafe78a0b34be9c02da86ce208cf3d58f026928ca938cd73bd8416a5a28e"
+ASSET_SHA256 = "5acdb80c52ccac9651a07b8c548d8feb79bb057010a3f44d8bb32de45c5b054c"
 MODEL_PROTOCOL = "gobot_supermimic_official_model_v1"
+SCENE_FORMAT_VERSION = 1
 DEFAULT_OUTPUT = HERE
 DIGEST_FILENAME = "assets/supermimic/.asset_archive_sha256"
 
@@ -86,6 +87,9 @@ def is_installed(target: Path, *, expected_sha256: str | None = None) -> bool:
         return False
     if profile.get("protocol") != MODEL_PROTOCOL or audit.get("passed") is not True:
         return False
+    scene_version = scene.get("__VERSION__")
+    if type(scene_version) is not int or scene_version != SCENE_FORMAT_VERSION:
+        return False
     for resource in scene.get("__EXT_RESOURCES__", ()):
         rel = str(resource.get("__PATH__", ""))
         if rel.startswith("res://"):
@@ -146,26 +150,60 @@ def _install_lock(lock_path: Path):
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _remove_empty_dir(path: Path) -> None:
+    try:
+        path.rmdir()
+    except OSError:
+        pass
+
+
 def _swap_directory(
     source_dir: Path,
     dest_dir: Path,
-    backup_dir: Path,
     *,
     force: bool,
 ) -> None:
-    if dest_dir.exists():
+    if dest_dir.exists() or dest_dir.is_symlink():
         if not force:
             raise FileExistsError(
                 f"Target already exists with different contents: {dest_dir}. "
                 "Pass --force to replace it or choose another --output directory."
             )
-        dest_dir.rename(backup_dir)
+        backup_container = Path(
+            tempfile.mkdtemp(dir=dest_dir.parent, prefix=f".{dest_dir.name}-backup-")
+        )
+        backup_path = backup_container / dest_dir.name
+        try:
+            dest_dir.rename(backup_path)
+        except BaseException as backup_error:
+            if backup_path.exists() or backup_path.is_symlink():
+                raise RuntimeError(
+                    f"Interrupted while backing up '{dest_dir}' ({backup_error!r}). "
+                    f"Previous assets were preserved at '{backup_path}'."
+                ) from backup_error
+            _remove_empty_dir(backup_container)
+            raise
         try:
             source_dir.rename(dest_dir)
-        except BaseException:
-            if not dest_dir.exists() and backup_dir.exists():
-                backup_dir.rename(dest_dir)
-            raise
+        except BaseException as install_error:
+            if not dest_dir.exists() and not dest_dir.is_symlink():
+                try:
+                    backup_path.rename(dest_dir)
+                except BaseException as rollback_error:
+                    if backup_path.exists() or backup_path.is_symlink():
+                        raise RuntimeError(
+                            f"Failed to replace '{dest_dir}' ({install_error!r}) and rollback failed "
+                            f"({rollback_error!r}). Previous assets were preserved at '{backup_path}'."
+                        ) from install_error
+                    _remove_empty_dir(backup_container)
+                    raise
+                _remove_empty_dir(backup_container)
+                raise
+            raise RuntimeError(
+                f"Failed to replace '{dest_dir}' ({install_error!r}) and could not restore backup "
+                f"because '{dest_dir}' already exists. Previous assets were preserved at '{backup_path}'."
+            ) from install_error
+        shutil.rmtree(backup_container)
     else:
         source_dir.rename(dest_dir)
 
@@ -173,7 +211,6 @@ def _swap_directory(
 def _publish_directory(
     unpacked: Path,
     target: Path,
-    stage_root: Path,
     *,
     expected_sha: str,
     force: bool,
@@ -188,7 +225,6 @@ def _publish_directory(
             _swap_directory(
                 unpacked / "assets/supermimic",
                 assets_dest,
-                stage_root / "previous_assets",
                 force=force,
             )
             scene_dest = target / "g1_29dof_flat_scene.jscn"
@@ -200,7 +236,7 @@ def _publish_directory(
     with _install_lock(lock_path):
         if not force and is_installed(target, expected_sha256=expected_sha):
             return
-        _swap_directory(unpacked, target, stage_root / "previous", force=force)
+        _swap_directory(unpacked, target, force=force)
 
 
 def ensure_assets(
@@ -230,7 +266,9 @@ def ensure_assets(
 
     stage_parent = target / "assets" if in_place_project else target.parent
     stage_parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=stage_parent, prefix=".g1-supermimic-") as tmp:
+    with tempfile.TemporaryDirectory(
+        dir=stage_parent, prefix=".g1-supermimic-", ignore_cleanup_errors=True
+    ) as tmp:
         stage_root = Path(tmp)
         if archive is not None:
             archive_path = Path(archive).expanduser().resolve()
@@ -259,7 +297,6 @@ def ensure_assets(
         _publish_directory(
             unpacked,
             target,
-            stage_root,
             expected_sha=expected_sha,
             force=force,
             in_place_project=in_place_project,

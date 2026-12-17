@@ -7,11 +7,16 @@ provides native contact points and force visualization.
 ### Open an installed example
 
 Open **g1_track** in the editor. On first open the project hook requests
-`g1-track-deployment.zip` from the `g1-track-dance2-v1` Release of
+`g1-track-deployment.zip` from the `g1-track-dance2-v2` Release of
 `RobSimulatorGroup/gobot-example-assets` and checks its SHA-256 before
 installing the assets. Subsequent opens use the local copy offline.
 Set `GOBOT_G1_TRACK_URL` to use a mirror, and `GOBOT_G1_TRACK_SHA256` when
-using a different deployment archive.
+using a different deployment archive. If an existing `assets/` directory uses an
+older scene format or archive digest, `prepare.py` preserves it and asks you to
+reinstall explicitly with `--force` (for example
+`python examples/g1_track/prepare.py --force` or
+`python -m gobot.examples.g1_track.prepare --force`) or choose a fresh
+`--output` directory.
 
 For a read-only wheel installation the launcher prepares a writable example
 under `~/.gobot/wheel-examples/`. To create a project elsewhere:

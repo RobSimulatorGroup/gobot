@@ -897,7 +897,7 @@ TEST_F(TestResourceFormatScene, malformed_external_resource_path_fails_without_t
             }
         ],
         "__TYPE__": "PackedScene",
-        "__VERSION__": 3
+        "__VERSION__": 1
     })json";
     output.close();
 
@@ -1282,7 +1282,7 @@ TEST_F(TestResourceFormatScene, array_mesh_round_trips_multiple_surfaces_and_nes
 TEST_F(TestResourceFormatScene, malformed_mesh_container_does_not_publish_or_throw) {
     const std::string path = "res://malformed_container.jscn";
     const gobot::Json document = {
-        {"__VERSION__", 3}, {"__META_TYPE__", "SCENE"}, {"__TYPE__", "PackedScene"},
+        {"__VERSION__", gobot::kSceneDocumentCurrentVersion}, {"__META_TYPE__", "SCENE"}, {"__TYPE__", "PackedScene"},
         {"__NODES__", {{{"type", "Node"}, {"name", "Root"}, {"parent", -1}}}},
         {"__SUB_RESOURCES__", {{{"__TYPE__", "ArrayMesh"}, {"__ID__", "mesh"},
                                 {"surfaces", {{"invalid", 1}}}}}}
@@ -1470,7 +1470,7 @@ TEST_F(TestResourceFormatScene, replace_hot_reload_updates_reused_subresources_a
 TEST_F(TestResourceFormatScene, replace_hot_reload_replaces_subresource_when_id_changes_type) {
     const std::string global_path = gobot::ProjectSettings::GetInstance()->GlobalizePath("res://subres_type_change.jscn");
     const std::string box_scene_json = R"json({
-    "__VERSION__": 3,
+    "__VERSION__": 1,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [],
@@ -1508,7 +1508,7 @@ TEST_F(TestResourceFormatScene, replace_hot_reload_replaces_subresource_when_id_
     ASSERT_TRUE(cached_box.IsValid());
 
     const std::string sphere_scene_json = R"json({
-    "__VERSION__": 3,
+    "__VERSION__": 1,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [],
@@ -1633,7 +1633,7 @@ protected:
         std::ofstream(source / "visual.stl") << triangle;
         std::ofstream(source / "collision.stl") << triangle;
         parent = {
-            {"__VERSION__", 3}, {"__META_TYPE__", "SCENE"}, {"__TYPE__", "PackedScene"},
+            {"__VERSION__", gobot::kSceneDocumentCurrentVersion}, {"__META_TYPE__", "SCENE"}, {"__TYPE__", "PackedScene"},
             {"__EXT_RESOURCES__", {{{"__ID__", "robot"}, {"__TYPE__", "PackedScene"}, {"__PATH__", urdf.string()}}}},
             {"__NODES__", {{{"type", "Robot3D"}, {"parent", -1}, {"name", "Robot"}, {"instance", "ExtResource(robot)"}}}}
         };
@@ -1728,12 +1728,12 @@ TEST_F(TestResourceFormatScene, nested_dependencies_commit_with_the_parent_and_i
         return dynamic_pointer_cast<PackedScene>(ResourceLoader::Load(parent_path, "PackedScene", mode));
     };
     Json child = Json::parse(R"json({
-        "__VERSION__":3, "__META_TYPE__":"SCENE", "__TYPE__":"PackedScene",
+        "__VERSION__":1, "__META_TYPE__":"SCENE", "__TYPE__":"PackedScene",
         "__SUB_RESOURCES__":[{"__TYPE__":"SphereMesh","__ID__":"ball","radius":1}],
         "__NODES__":[{"type":"MeshInstance3D","name":"Old","parent":-1,"properties":{"mesh":"SubResource(ball)"}}]
     })json");
     Json parent = Json::parse(R"json({
-        "__VERSION__":3, "__META_TYPE__":"SCENE", "__TYPE__":"PackedScene",
+        "__VERSION__":1, "__META_TYPE__":"SCENE", "__TYPE__":"PackedScene",
         "__EXT_RESOURCES__":[{"__ID__":"child","__TYPE__":"PackedScene","__PATH__":"res://transaction_child.jscn"}],
         "__NODES__":[{"type":"Node3D","name":"World","parent":-1},
                      {"type":"MeshInstance3D","name":"Instance","parent":0,"instance":"ExtResource(child)"}]
@@ -1795,7 +1795,7 @@ TEST_F(TestResourceFormatScene, scene_loader_validates_the_whole_parent_graph_be
         for (const auto& parent : parents) {
             nodes.push_back({{"name", "node" + std::to_string(nodes.size())}, {"type", "Node3D"}, {"parent", parent}});
         }
-        Json document = {{"__VERSION__", 3}, {"__META_TYPE__", "SCENE"}, {"__TYPE__", "PackedScene"}, {"__NODES__", nodes}};
+        Json document = {{"__VERSION__", kSceneDocumentCurrentVersion}, {"__META_TYPE__", "SCENE"}, {"__TYPE__", "PackedScene"}, {"__NODES__", nodes}};
         std::ofstream(project_settings.GlobalizePath(path)) << document.dump();
         return dynamic_pointer_cast<PackedScene>(ResourceLoader::Load(path, "PackedScene", CacheMode::Replace));
     };
@@ -2000,7 +2000,7 @@ TEST_F(TestResourceFormatScene, deduplicates_external_resources_sharing_type_and
     EXPECT_EQ(saved["__NODES__"][2]["properties"]["mesh"], expected_ref);
 }
 
-TEST_F(TestResourceFormatScene, v3_scene_and_resource_documents_load_without_modifying_disk_files) {
+TEST_F(TestResourceFormatScene, v1_scene_and_resource_documents_load_without_modifying_disk_files) {
     using namespace gobot;
 
     auto read_file_bytes = [](const std::string& disk_path) {
@@ -2009,13 +2009,13 @@ TEST_F(TestResourceFormatScene, v3_scene_and_resource_documents_load_without_mod
                            std::istreambuf_iterator<char>());
     };
 
-    const std::string material_path = "res://p02_v3_material.jres";
-    const std::string scene_path = "res://p02_v3_scene.jscn";
+    const std::string material_path = "res://p02_v1_material.jres";
+    const std::string scene_path = "res://p02_v1_scene.jscn";
     const std::string material_disk_path = project_settings.GlobalizePath(material_path);
     const std::string scene_disk_path = project_settings.GlobalizePath(scene_path);
 
     const std::string raw_material = R"({
-    "__VERSION__": 3,
+    "__VERSION__": 1,
     "__META_TYPE__": "RESOURCE",
     "__TYPE__": "PBRMaterial3D",
     "__EXT_RESOURCES__": [],
@@ -2030,13 +2030,13 @@ TEST_F(TestResourceFormatScene, v3_scene_and_resource_documents_load_without_mod
     }
 
     const std::string raw_scene = R"JSON({
-    "__VERSION__": 3,
+    "__VERSION__": 1,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [
         {
             "__ID__": "1_mat",
-            "__PATH__": "res://p02_v3_material.jres",
+            "__PATH__": "res://p02_v1_material.jres",
             "__TYPE__": "PBRMaterial3D"
         }
     ],
@@ -2089,15 +2089,16 @@ TEST_F(TestResourceFormatScene, v3_scene_and_resource_documents_load_without_mod
     EXPECT_EQ(read_file_bytes(material_disk_path), raw_material);
     EXPECT_EQ(read_file_bytes(scene_disk_path), raw_scene);
 
-    // Saving always writes the current format version (v5) for both .jscn and .jres.
-    const std::string resaved_path = "res://p02_v3_scene_resaved.jscn";
+    // Saving always writes the canonical format version (v1) for both .jscn and .jres.
+    const std::string resaved_path = "res://p02_v1_scene_resaved.jscn";
     ASSERT_TRUE(ResourceSaver::Save(loaded_scene, resaved_path));
     const Json resaved_json = LoadJsonFile(project_settings.GlobalizePath(resaved_path));
     ASSERT_TRUE(resaved_json.contains("__VERSION__"));
     EXPECT_EQ(resaved_json["__VERSION__"], kSceneDocumentCurrentVersion);
-    EXPECT_EQ(kSceneDocumentCurrentVersion, 5);
+    EXPECT_EQ(kSceneDocumentMinSupportedVersion, 1);
+    EXPECT_EQ(kSceneDocumentCurrentVersion, 1);
 
-    const std::string resaved_mat_path = "res://p02_v3_material_resaved.jres";
+    const std::string resaved_mat_path = "res://p02_v1_material_resaved.jres";
     ASSERT_TRUE(ResourceSaver::Save(loaded_mat, resaved_mat_path));
     const Json resaved_mat_json = LoadJsonFile(project_settings.GlobalizePath(resaved_mat_path));
     ASSERT_TRUE(resaved_mat_json.contains("__VERSION__"));
@@ -2115,16 +2116,19 @@ TEST_F(TestResourceFormatScene, rejects_unsupported_legacy_future_and_malformed_
 
     const std::vector<std::string> invalid_version_literals = {
             "",                     // missing __VERSION__
-            "-1",                   // unsupported negative legacy
-            "0",                    // unsupported legacy
-            "1",                    // unsupported legacy
-            "2",                    // unsupported legacy
+            "-1",                   // negative
+            "0",                    // zero
+            "2",                    // unsupported non-v1
+            "3",                    // unsupported pre-v1 dev version
+            "4",                    // unsupported pre-v1 dev version
+            "5",                    // unsupported pre-v1 dev version
             "6",                    // unsupported future
             "99",                   // unsupported future
             "18446744073709551615", // uint64 future overflow
-            "\"3\"",                // string
-            "3.0",                  // float
-            "true",                 // bool
+            "\"1\"",                // string
+            "1.0",                  // float
+            "true",                 // bool true
+            "false",                // bool false
             "null",                 // null
             "[]",                   // array
             "{}"                    // object
@@ -2150,6 +2154,15 @@ TEST_F(TestResourceFormatScene, rejects_unsupported_legacy_future_and_malformed_
             out << scene_payload;
         }
         SCOPED_TRACE("scene version literal: " + (literal.empty() ? "<missing>" : literal));
+        {
+            const Json parsed = Json::parse(scene_payload);
+            std::string header_error;
+            EXPECT_FALSE(ValidateSceneDocumentHeader(parsed, scene_path,
+                                                     kSceneDocumentMinSupportedVersion,
+                                                     kSceneDocumentCurrentVersion,
+                                                     nullptr, nullptr, &header_error));
+            EXPECT_FALSE(header_error.empty());
+        }
         EXPECT_FALSE(ResourceLoader::Load(
                 scene_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse).IsValid());
         EXPECT_FALSE(ResourceCache::GetRef(scene_path).IsValid());
@@ -2227,7 +2240,7 @@ TEST_F(TestResourceFormatScene, version_migration_runs_before_external_resource_
     {
         std::ofstream out(bad_scene_disk_path, std::ios::binary | std::ios::trunc);
         out << R"JSON({
-    "__VERSION__": 6,
+    "__VERSION__": 2,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [
@@ -2246,13 +2259,13 @@ TEST_F(TestResourceFormatScene, version_migration_runs_before_external_resource_
     EXPECT_FALSE(ResourceCache::GetRef(bad_scene_path).IsValid());
     EXPECT_FALSE(ResourceCache::GetRef(dep_path).IsValid());
 
-    // Control check: a valid v3 scene referencing the same external resource invokes the loader.
+    // Control check: a valid v1 scene referencing the same external resource invokes the loader.
     const std::string good_scene_path = "res://p02_good_version_loads_ext.jscn";
     const std::string good_scene_disk_path = project_settings.GlobalizePath(good_scene_path);
     {
         std::ofstream out(good_scene_disk_path, std::ios::binary | std::ios::trunc);
         out << R"JSON({
-    "__VERSION__": 3,
+    "__VERSION__": 1,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [
@@ -2307,7 +2320,7 @@ TEST_F(TestResourceFormatScene, nested_scene_or_resource_version_failure_aborts_
         ASSERT_TRUE(ResourceSaver::Save(world_scene, world_path));
     }
 
-    // Seed cache with valid v3 hierarchy.
+    // Seed cache with valid v1 hierarchy.
     Ref<Resource> initial_world_res = ResourceLoader::Load(
             world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace);
     auto initial_world = dynamic_pointer_cast<PackedScene>(initial_world_res);
@@ -2318,11 +2331,11 @@ TEST_F(TestResourceFormatScene, nested_scene_or_resource_version_failure_aborts_
     ASSERT_TRUE(cached_mat_before.IsValid());
     ASSERT_EQ(initial_world->GetState()->GetNodeCount(), 2u);
 
-    // Corrupt nested child scene to unsupported future version 6; Replace reload must fail cleanly
+    // Corrupt nested child scene to unsupported future version 2; Replace reload must fail cleanly
     // without polluting any cached parent/child/material resources.
     const std::string child_disk_path = project_settings.GlobalizePath(child_path);
     Json child_json = LoadJsonFile(child_disk_path);
-    child_json["__VERSION__"] = 6;
+    child_json["__VERSION__"] = 2;
     const std::string bad_child_text = child_json.dump(4);
     {
         std::ofstream out(child_disk_path, std::ios::binary | std::ios::trunc);
@@ -2339,13 +2352,13 @@ TEST_F(TestResourceFormatScene, nested_scene_or_resource_version_failure_aborts_
     ASSERT_TRUE(cached_mat.IsValid());
     EXPECT_FLOAT_EQ(cached_mat->GetRoughness(), 0.2f);
 
-    // Also test a fresh parent scene referencing an unsupported legacy v2 .jres dependency.
-    const std::string bad_mat_path = "res://p02_nested_legacy_v2_mat.jres";
-    const std::string parent_with_bad_mat_path = "res://p02_parent_with_legacy_v2_mat.jscn";
+    // Also test a fresh parent scene referencing an unsupported non-v1 .jres dependency.
+    const std::string bad_mat_path = "res://p02_nested_legacy_v3_mat.jres";
+    const std::string parent_with_bad_mat_path = "res://p02_parent_with_legacy_v3_mat.jscn";
     {
         std::ofstream out(project_settings.GlobalizePath(bad_mat_path), std::ios::binary | std::ios::trunc);
         out << R"({
-    "__VERSION__": 2,
+    "__VERSION__": 3,
     "__META_TYPE__": "RESOURCE",
     "__TYPE__": "PBRMaterial3D",
     "__EXT_RESOURCES__": [],
@@ -2355,11 +2368,11 @@ TEST_F(TestResourceFormatScene, nested_scene_or_resource_version_failure_aborts_
     {
         std::ofstream out(project_settings.GlobalizePath(parent_with_bad_mat_path), std::ios::binary | std::ios::trunc);
         out << R"JSON({
-    "__VERSION__": 3,
+    "__VERSION__": 1,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [
-        {"__ID__": "1_mat", "__PATH__": "res://p02_nested_legacy_v2_mat.jres", "__TYPE__": "PBRMaterial3D"}
+        {"__ID__": "1_mat", "__PATH__": "res://p02_nested_legacy_v3_mat.jres", "__TYPE__": "PBRMaterial3D"}
     ],
     "__SUB_RESOURCES__": [],
     "__NODES__": [
@@ -2376,69 +2389,84 @@ TEST_F(TestResourceFormatScene, nested_scene_or_resource_version_failure_aborts_
 TEST_F(TestResourceFormatScene, scene_document_migration_pipeline_runs_steps_in_order_and_is_atomic_on_failure) {
     using namespace gobot;
 
+    // Default v1 format has no active migration steps yet.
+    EXPECT_EQ(kSceneDocumentMinSupportedVersion, 1);
+    EXPECT_EQ(kSceneDocumentCurrentVersion, 1);
+    EXPECT_TRUE(GetSceneDocumentMigrationSteps().empty());
+
     std::vector<std::string> execution_log;
     const std::vector<SceneDocumentMigrationStep> steps = {
             {
-                    3,
-                    4,
+                    1,
+                    2,
                     [&execution_log](Json& doc, SceneDocumentKind kind, const std::string&, std::string*) {
-                        execution_log.push_back(kind == SceneDocumentKind::Scene ? "3->4:scene" : "3->4:resource");
-                        doc["migrated_v4"] = true;
+                        execution_log.push_back(kind == SceneDocumentKind::Scene ? "1->2:scene" : "1->2:resource");
+                        doc["migrated_v2"] = true;
                         return true;
                     }
             },
             {
-                    4,
-                    5,
+                    2,
+                    3,
                     [&execution_log](Json& doc, SceneDocumentKind kind, const std::string&, std::string*) {
-                        execution_log.push_back(kind == SceneDocumentKind::Scene ? "4->5:scene" : "4->5:resource");
-                        doc["migrated_v5"] = doc.value("migrated_v4", false);
+                        execution_log.push_back(kind == SceneDocumentKind::Scene ? "2->3:scene" : "2->3:resource");
+                        doc["migrated_v3"] = doc.value("migrated_v2", false);
                         return true;
                     }
             }
     };
 
-    // Multi-step scene migration.
+    // Multi-step scene migration (1 -> 2 -> 3).
     Json scene_doc = {
-            {"__VERSION__", 3},
+            {"__VERSION__", 1},
             {"__META_TYPE__", "SCENE"},
             {"__TYPE__", "PackedScene"},
             {"__NODES__", Json::array()}
     };
     const SceneDocumentMigrationResult scene_result =
-            MigrateSceneDocumentWithSteps(scene_doc, "res://mock.jscn", 3, 5, steps);
+            MigrateSceneDocumentWithSteps(scene_doc, "res://mock.jscn", 1, 3, steps);
     ASSERT_TRUE(scene_result.ok) << scene_result.error;
     EXPECT_TRUE(scene_result.migrated);
-    EXPECT_EQ(scene_result.source_version, 3);
-    EXPECT_EQ(scene_result.target_version, 5);
+    EXPECT_EQ(scene_result.source_version, 1);
+    EXPECT_EQ(scene_result.target_version, 3);
     EXPECT_EQ(scene_result.kind, SceneDocumentKind::Scene);
-    EXPECT_EQ(scene_doc["__VERSION__"], 5);
-    EXPECT_TRUE(scene_doc["migrated_v4"].get<bool>());
-    EXPECT_TRUE(scene_doc["migrated_v5"].get<bool>());
-    EXPECT_EQ(execution_log, (std::vector<std::string>{"3->4:scene", "4->5:scene"}));
+    EXPECT_EQ(scene_doc["__VERSION__"], 3);
+    EXPECT_TRUE(scene_doc["migrated_v2"].get<bool>());
+    EXPECT_TRUE(scene_doc["migrated_v3"].get<bool>());
+    EXPECT_EQ(execution_log, (std::vector<std::string>{"1->2:scene", "2->3:scene"}));
+
+    // Current target version is a no-op (migrated == false).
+    execution_log.clear();
+    const Json already_target_snapshot = scene_doc;
+    const SceneDocumentMigrationResult noop_result =
+            MigrateSceneDocumentWithSteps(scene_doc, "res://mock.jscn", 1, 3, steps);
+    ASSERT_TRUE(noop_result.ok) << noop_result.error;
+    EXPECT_FALSE(noop_result.migrated);
+    EXPECT_EQ(scene_doc, already_target_snapshot);
+    EXPECT_TRUE(execution_log.empty());
 
     // Multi-step resource (.jres) migration.
     execution_log.clear();
     Json resource_doc = {
-            {"__VERSION__", 3},
+            {"__VERSION__", 1},
             {"__META_TYPE__", "RESOURCE"},
             {"__TYPE__", "PBRMaterial3D"},
             {"__RESOURCE__", Json::object()}
     };
     const SceneDocumentMigrationResult res_result =
-            MigrateSceneDocumentWithSteps(resource_doc, "res://mock.jres", 3, 5, steps);
+            MigrateSceneDocumentWithSteps(resource_doc, "res://mock.jres", 1, 3, steps);
     ASSERT_TRUE(res_result.ok) << res_result.error;
     EXPECT_TRUE(res_result.migrated);
     EXPECT_EQ(res_result.kind, SceneDocumentKind::Resource);
-    EXPECT_EQ(resource_doc["__VERSION__"], 5);
-    EXPECT_EQ(execution_log, (std::vector<std::string>{"3->4:resource", "4->5:resource"}));
+    EXPECT_EQ(resource_doc["__VERSION__"], 3);
+    EXPECT_EQ(execution_log, (std::vector<std::string>{"1->2:resource", "2->3:resource"}));
 
-    // Step failure must leave caller's document completely unchanged.
+    // Step failure must leave caller's document completely unchanged (atomic rollback).
     const std::vector<SceneDocumentMigrationStep> failing_steps = {
             steps[0],
             {
-                    4,
-                    5,
+                    2,
+                    3,
                     [](Json& doc, SceneDocumentKind, const std::string&, std::string* error) {
                         doc["partial_mutation"] = true;
                         if (error != nullptr) {
@@ -2449,23 +2477,51 @@ TEST_F(TestResourceFormatScene, scene_document_migration_pipeline_runs_steps_in_
             }
     };
     Json intact_doc = {
-            {"__VERSION__", 3},
+            {"__VERSION__", 1},
             {"__META_TYPE__", "SCENE"},
             {"__TYPE__", "PackedScene"}
     };
     const Json original_snapshot = intact_doc;
     const SceneDocumentMigrationResult failed_result =
-            MigrateSceneDocumentWithSteps(intact_doc, "res://fail.jscn", 3, 5, failing_steps);
+            MigrateSceneDocumentWithSteps(intact_doc, "res://fail.jscn", 1, 3, failing_steps);
     EXPECT_FALSE(failed_result.ok);
     EXPECT_NE(failed_result.error.find("simulated schema error"), std::string::npos);
     EXPECT_EQ(intact_doc, original_snapshot);
 
-    // Missing intermediate step must fail without mutating caller's document.
+    // Missing intermediate step (broken chain) must fail without mutating caller's document.
     const std::vector<SceneDocumentMigrationStep> incomplete_steps = {steps[0]};
     const SceneDocumentMigrationResult missing_step_result =
-            MigrateSceneDocumentWithSteps(intact_doc, "res://missing.jscn", 3, 5, incomplete_steps);
+            MigrateSceneDocumentWithSteps(intact_doc, "res://missing.jscn", 1, 3, incomplete_steps);
     EXPECT_FALSE(missing_step_result.ok);
+    EXPECT_NE(missing_step_result.error.find("Missing scene/resource migration step"), std::string::npos);
     EXPECT_EQ(intact_doc, original_snapshot);
+
+    // Ambiguous steps from the same version must fail cleanly.
+    const std::vector<SceneDocumentMigrationStep> ambiguous_steps = {steps[0], steps[0], steps[1]};
+    const SceneDocumentMigrationResult ambiguous_result =
+            MigrateSceneDocumentWithSteps(intact_doc, "res://ambiguous.jscn", 1, 3, ambiguous_steps);
+    EXPECT_FALSE(ambiguous_result.ok);
+    EXPECT_NE(ambiguous_result.error.find("Ambiguous"), std::string::npos);
+    EXPECT_EQ(intact_doc, original_snapshot);
+
+    // Unsupported future version (> target_version) and legacy version (< min_supported_version) must fail.
+    Json future_doc = intact_doc;
+    future_doc["__VERSION__"] = 4;
+    const Json future_snapshot = future_doc;
+    const SceneDocumentMigrationResult future_result =
+            MigrateSceneDocumentWithSteps(future_doc, "res://future.jscn", 1, 3, steps);
+    EXPECT_FALSE(future_result.ok);
+    EXPECT_NE(future_result.error.find("future"), std::string::npos);
+    EXPECT_EQ(future_doc, future_snapshot);
+
+    Json below_min_doc = intact_doc;
+    below_min_doc["__VERSION__"] = 0;
+    const Json below_min_snapshot = below_min_doc;
+    const SceneDocumentMigrationResult below_min_result =
+            MigrateSceneDocumentWithSteps(below_min_doc, "res://legacy.jscn", 1, 3, steps);
+    EXPECT_FALSE(below_min_result.ok);
+    EXPECT_NE(below_min_result.error.find("legacy"), std::string::npos);
+    EXPECT_EQ(below_min_doc, below_min_snapshot);
 }
 
 TEST_F(TestResourceFormatScene, p12_v4_saver_round_trips_root_and_descendant_overrides_and_expanded_mode) {
@@ -3040,15 +3096,17 @@ TEST_F(TestResourceFormatScene, p12_v4_dangling_overrides_preserve_data_across_d
     Object::Delete(healed_world);
 }
 
-TEST_F(TestResourceFormatScene, p12_v3_conservative_migration_preserves_instance_root_properties_and_skips_mesh_material) {
+TEST_F(TestResourceFormatScene, p12_v1_instance_root_overrides_survive_source_update_and_reject_legacy_v3) {
     using namespace gobot;
 
-    const std::string asset_path = "res://p12_v3_mig_asset.jscn";
-    const std::string world_v3_path = "res://p12_v3_mig_world.jscn";
+    const std::string asset_path = "res://p12_v1_inst_asset.jscn";
+    const std::string world_v3_path = "res://p12_v3_rejected_world.jscn";
+    const std::string world_v1_path = "res://p12_v1_inst_world.jscn";
     const std::string world_v3_disk = project_settings.GlobalizePath(world_v3_path);
+    const std::string world_v1_disk = project_settings.GlobalizePath(world_v1_path);
 
     auto original_mesh = MakeRef<ArrayMesh>();
-    original_mesh->SetPath("res://p12_v3_mig_mesh.stl", true);
+    original_mesh->SetPath("res://p12_v1_inst_mesh.stl", true);
     auto red_mat = MakeRef<PBRMaterial3D>();
     red_mat->SetRoughness(0.9f);
     original_mesh->SetMaterial(red_mat);
@@ -3067,6 +3125,7 @@ TEST_F(TestResourceFormatScene, p12_v3_conservative_migration_preserves_instance
     };
     save_asset(Vector3(0.0, 0.0, 0.0));
 
+    // Legacy v3 document is strictly rejected by the v1 loader without mutating disk bytes.
     const std::string raw_v3_world = R"JSON({
     "__VERSION__": 3,
     "__META_TYPE__": "SCENE",
@@ -3074,17 +3133,42 @@ TEST_F(TestResourceFormatScene, p12_v3_conservative_migration_preserves_instance
     "__EXT_RESOURCES__": [
         {
             "__ID__": "1_asset",
-            "__PATH__": "res://p12_v3_mig_asset.jscn",
+            "__PATH__": "res://p12_v1_inst_asset.jscn",
             "__TYPE__": "PackedScene"
         }
     ],
-    "__SUB_RESOURCES__": [
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {"name": "World", "parent": -1, "properties": {}, "type": "Node3D"},
+        {"instance": "ExtResource(1_asset)", "name": "VisualInst", "parent": 0, "properties": {"visible": false}, "type": "MeshInstance3D"}
+    ]
+}
+)JSON";
+    {
+        std::ofstream out(world_v3_disk, std::ios::binary | std::ios::trunc);
+        out << raw_v3_world;
+    }
+    EXPECT_FALSE(ResourceLoader::Load(
+            world_v3_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore).IsValid());
+    {
+        std::ifstream in(world_v3_disk, std::ios::binary);
+        const std::string disk_bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        EXPECT_EQ(disk_bytes, raw_v3_world);
+    }
+
+    // Canonical v1 document pins root overrides across source updates and protects non-overridable mesh_material.
+    const std::string raw_v1_world = R"JSON({
+    "__VERSION__": 1,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [
         {
-            "__ID__": "PBRMaterial3D_legacy",
-            "__TYPE__": "PBRMaterial3D",
-            "roughness": 0.1
+            "__ID__": "1_asset",
+            "__PATH__": "res://p12_v1_inst_asset.jscn",
+            "__TYPE__": "PackedScene"
         }
     ],
+    "__SUB_RESOURCES__": [],
     "__NODES__": [
         {
             "name": "World",
@@ -3096,16 +3180,17 @@ TEST_F(TestResourceFormatScene, p12_v3_conservative_migration_preserves_instance
             "instance": "ExtResource(1_asset)",
             "name": "VisualInst",
             "parent": 0,
-            "properties": {
-                "position": {
-                    "matrix_data": {
-                        "cols": 1,
-                        "rows": 3,
-                        "storage": [3.0, 4.0, 5.0]
-                    }
-                },
-                "visible": false,
-                "mesh_material": "SubResource(PBRMaterial3D_legacy)"
+            "overrides": {
+                ".": {
+                    "position": {
+                        "matrix_data": {
+                            "cols": 1,
+                            "rows": 3,
+                            "storage": [3.0, 4.0, 5.0]
+                        }
+                    },
+                    "visible": false
+                }
             },
             "type": "MeshInstance3D"
         }
@@ -3113,27 +3198,19 @@ TEST_F(TestResourceFormatScene, p12_v3_conservative_migration_preserves_instance
 }
 )JSON";
     {
-        std::ofstream out(world_v3_disk, std::ios::binary | std::ios::trunc);
-        out << raw_v3_world;
+        std::ofstream out(world_v1_disk, std::ios::binary | std::ios::trunc);
+        out << raw_v1_world;
     }
 
-    auto migrated_scene = dynamic_pointer_cast<PackedScene>(
-            ResourceLoader::Load(world_v3_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
-    ASSERT_TRUE(migrated_scene.IsValid());
+    auto loaded_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_v1_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(loaded_scene.IsValid());
 
-    // Source v3 file on disk must never be overwritten during load.
-    {
-        std::ifstream in(world_v3_disk, std::ios::binary);
-        const std::string disk_bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        EXPECT_EQ(disk_bytes, raw_v3_world);
-    }
-
-    // Update source asset root position after migration; conservative v3 -> v4 migration keeps (3, 4, 5) pinned.
     save_asset(Vector3(99.0, 0.0, 0.0));
-    auto migrated_again = dynamic_pointer_cast<PackedScene>(
-            ResourceLoader::Load(world_v3_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
-    ASSERT_TRUE(migrated_again.IsValid());
-    Node* world = migrated_again->Instantiate();
+    auto reloaded = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(world_v1_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(reloaded.IsValid());
+    Node* world = reloaded->Instantiate();
     ASSERT_NE(world, nullptr);
     auto* inst = Object::PointerCastTo<MeshInstance3D>(world->GetNodeOrNull(NodePath("VisualInst")));
     ASSERT_NE(inst, nullptr);
@@ -3141,7 +3218,6 @@ TEST_F(TestResourceFormatScene, p12_v3_conservative_migration_preserves_instance
     EXPECT_FALSE(inst->IsVisible());
     EXPECT_TRUE(inst->HasPropertyOverride(NodePath("."), "position"));
     EXPECT_TRUE(inst->HasPropertyOverride(NodePath("."), "visible"));
-    // Non-overridable mesh_material is skipped by migration and does not corrupt original_mesh.
     EXPECT_FALSE(inst->HasPropertyOverride(NodePath("."), "mesh_material"));
     auto shared_mat = dynamic_pointer_cast<PBRMaterial3D>(original_mesh->GetMaterial());
     ASSERT_TRUE(shared_mat.IsValid());
@@ -3270,7 +3346,7 @@ TEST_F(TestResourceFormatScene, p12e_dangling_string_resource_syntax_and_rejecte
 
     // Historical v4 scene on disk containing a rejected numeric override (-5.0) loads cleanly as Rejected.
     const std::string raw_rejected_v4 = R"JSON({
-    "__VERSION__": 4,
+    "__VERSION__": 1,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [
@@ -3366,7 +3442,7 @@ TEST_F(TestResourceFormatScene, p12f_dangling_string_colliding_with_real_resourc
     save_robot("Left_v2", "Visual");
     {
         const std::string hand_json = R"JSON({
-    "__VERSION__": 4,
+    "__VERSION__": 1,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [
@@ -3501,17 +3577,18 @@ TEST_F(TestResourceFormatScene, p12f_dangling_string_colliding_with_real_resourc
     EXPECT_EQ(resaved_json["__NODES__"][1]["override_types"]["Left"]["semantic_label"].get<std::string>(), "String");
     EXPECT_EQ(resaved_json["__NODES__"][1]["override_types"]["Visual"]["material"].get<std::string>(), "Resource");
 
-    // 3. Legacy v3 non-instance Motion-mode robot without motion_reference_position does not double-rotate.
+    // 3. Canonical v1 non-instance Motion-mode robot with motion_reference_position does not double-rotate,
+    //    while legacy v3 Motion-mode documents are rejected until offline migration.
     {
-        const std::string legacy_v3 = R"JSON({
-    "__VERSION__": 3,
+        const std::string v1_motion = R"JSON({
+    "__VERSION__": 1,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [],
     "__SUB_RESOURCES__": [],
     "__NODES__": [
         {
-            "name": "LegacyBot",
+            "name": "MotionBot",
             "parent": -1,
             "type": "Robot3D",
             "properties": {
@@ -3527,7 +3604,8 @@ TEST_F(TestResourceFormatScene, p12f_dangling_string_colliding_with_real_resourc
                 "axis": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0.0, 0.0, 1.0]}},
                 "lower_limit": -3.0,
                 "upper_limit": 3.0,
-                "joint_position": 1.0
+                "joint_position": 1.0,
+                "motion_reference_position": 1.0
             }
         },
         {
@@ -3543,77 +3621,40 @@ TEST_F(TestResourceFormatScene, p12f_dangling_string_colliding_with_real_resourc
 )JSON";
         std::ofstream out(project_settings.GlobalizePath(v3_motion_path),
                           std::ios::binary | std::ios::trunc);
-        out << legacy_v3;
+        out << v1_motion;
     }
 
-    auto v3_scene = dynamic_pointer_cast<PackedScene>(
+    auto v1_scene = dynamic_pointer_cast<PackedScene>(
             ResourceLoader::Load(v3_motion_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
-    ASSERT_TRUE(v3_scene.IsValid());
-    Node* v3_root = v3_scene->Instantiate();
-    ASSERT_NE(v3_root, nullptr);
-    auto* v3_joint = Object::PointerCastTo<Joint3D>(v3_root->GetNodeOrNull(NodePath("Hinge")));
-    auto* v3_arm = Object::PointerCastTo<Link3D>(v3_root->GetNodeOrNull(NodePath("Hinge/Arm")));
-    ASSERT_NE(v3_joint, nullptr);
-    ASSERT_NE(v3_arm, nullptr);
-    EXPECT_TRUE(v3_joint->IsMotionModeEnabled());
-    EXPECT_NEAR(v3_joint->GetJointPosition(), 1.0, 1.0e-5);
-    EXPECT_NEAR(v3_joint->GetMotionReferencePosition(), 1.0, 1.0e-5);
-    EXPECT_TRUE(v3_arm->GetPosition().isApprox(Vector3(1.0, 0.0, 0.0), 1.0e-5));
-    Object::Delete(v3_root);
+    ASSERT_TRUE(v1_scene.IsValid());
+    Node* v1_root = v1_scene->Instantiate();
+    ASSERT_NE(v1_root, nullptr);
+    auto* v1_joint = Object::PointerCastTo<Joint3D>(v1_root->GetNodeOrNull(NodePath("Hinge")));
+    auto* v1_arm = Object::PointerCastTo<Link3D>(v1_root->GetNodeOrNull(NodePath("Hinge/Arm")));
+    ASSERT_NE(v1_joint, nullptr);
+    ASSERT_NE(v1_arm, nullptr);
+    EXPECT_TRUE(v1_joint->IsMotionModeEnabled());
+    EXPECT_NEAR(v1_joint->GetJointPosition(), 1.0, 1.0e-5);
+    EXPECT_NEAR(v1_joint->GetMotionReferencePosition(), 1.0, 1.0e-5);
+    EXPECT_TRUE(v1_arm->GetPosition().isApprox(Vector3(1.0, 0.0, 0.0), 1.0e-5));
+    Object::Delete(v1_root);
 
-    // Nested Assembly Robot3D inside a Motion Robot3D in v3 must only backfill joints owned by the
-    // nearest Motion Robot3D (OuterHinge), not joints owned by an inner Assembly Robot3D (InnerHinge).
+    // Unmigrated legacy v3 document is rejected by MigrateSceneDocumentToCurrentVersion.
     {
-        Json nested_v3 = Json::parse(R"JSON({
+        Json legacy_v3 = Json::parse(R"JSON({
     "__VERSION__": 3,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [],
     "__SUB_RESOURCES__": [],
     "__NODES__": [
-        {
-            "name": "OuterMotion",
-            "parent": -1,
-            "type": "Robot3D",
-            "properties": {
-                "mode": "Motion"
-            }
-        },
-        {
-            "name": "OuterHinge",
-            "parent": 0,
-            "type": "Joint3D",
-            "properties": {
-                "joint_position": 1.5
-            }
-        },
-        {
-            "name": "InnerAssembly",
-            "parent": 0,
-            "type": "Robot3D",
-            "properties": {
-                "mode": "Assembly"
-            }
-        },
-        {
-            "name": "InnerHinge",
-            "parent": 2,
-            "type": "Joint3D",
-            "properties": {
-                "joint_position": 1.0
-            }
-        }
+        {"name": "OuterMotion", "parent": -1, "type": "Robot3D", "properties": {"mode": "Motion"}}
     ]
 }
 )JSON");
         const SceneDocumentMigrationResult migration =
-                MigrateSceneDocumentToCurrentVersion(nested_v3, "res://p12f_v3_nested_motion_assembly.jscn");
-        ASSERT_TRUE(migration.ok) << migration.error;
-        ASSERT_TRUE(migration.migrated);
-        EXPECT_EQ(nested_v3["__VERSION__"], kSceneDocumentCurrentVersion);
-        ASSERT_TRUE(nested_v3["__NODES__"][1]["properties"].contains("motion_reference_position"));
-        EXPECT_DOUBLE_EQ(nested_v3["__NODES__"][1]["properties"]["motion_reference_position"].get<double>(), 1.5);
-        EXPECT_FALSE(nested_v3["__NODES__"][3]["properties"].contains("motion_reference_position"));
+                MigrateSceneDocumentToCurrentVersion(legacy_v3, "res://p12f_v3_rejected.jscn");
+        EXPECT_FALSE(migration.ok);
     }
 }
 
@@ -3647,7 +3688,7 @@ TEST_F(TestResourceFormatScene, p13d_v4_overflow_or_incompatible_override_preser
     // override (Color JSON on Vector3 position), and null scalar override (z_far = null).
     {
         const std::string world_json_text = R"JSON({
-    "__VERSION__": 4,
+    "__VERSION__": 1,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [
@@ -3947,7 +3988,7 @@ TEST_F(TestResourceFormatScene, p13d_invalid_matrix_override_payload_preserved_a
 
     {
         const std::string world_json_text = R"JSON({
-    "__VERSION__": 4,
+    "__VERSION__": 1,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [
@@ -4087,7 +4128,7 @@ TEST_F(TestResourceFormatScene, p13d_partial_compound_override_rejected_consiste
     {
         const char* json_text = R"JSON(
 {
-    "__VERSION__": 4,
+    "__VERSION__": 1,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [
@@ -4140,7 +4181,7 @@ TEST_F(TestResourceFormatScene, p13d_partial_compound_override_rejected_consiste
     {
         const char* json_text = R"JSON(
 {
-    "__VERSION__": 4,
+    "__VERSION__": 1,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [
@@ -4189,7 +4230,7 @@ TEST_F(TestResourceFormatScene, p13d_partial_compound_override_rejected_consiste
     {
         const char* json_text = R"JSON(
 {
-    "__VERSION__": 4,
+    "__VERSION__": 1,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [
@@ -4274,7 +4315,7 @@ TEST_F(TestResourceFormatScene, p13d_partial_compound_override_rejected_consiste
 
         const char* json_text = R"JSON(
 {
-    "__VERSION__": 4,
+    "__VERSION__": 1,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [
@@ -4343,7 +4384,7 @@ TEST_F(TestResourceFormatScene, p13d_partial_compound_override_rejected_consiste
     {
         const char* json_text = R"JSON(
 {
-    "__VERSION__": 4,
+    "__VERSION__": 1,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [],
@@ -4501,12 +4542,13 @@ TEST_F(TestResourceFormatScene, p13d_inherited_cache_replays_dependent_joint_pos
     Object::Delete(def_inst);
 }
 
-TEST_F(TestResourceFormatScene, p13d_v4_loader_rejects_instance_with_properties_while_v3_migrates_cleanly) {
+TEST_F(TestResourceFormatScene, p13d_v1_loader_rejects_instance_with_properties_and_resolves_root_overrides) {
     using namespace gobot;
 
-    const std::string base_path = "res://p13d_v4_inst_props_base.jscn";
-    const std::string bad_v4_path = "res://p13d_v4_inst_props_rejected.jscn";
-    const std::string legacy_v3_path = "res://p13d_v3_inst_props_migrated.jscn";
+    const std::string base_path = "res://p13d_v1_inst_props_base.jscn";
+    const std::string bad_v1_path = "res://p13d_v1_inst_props_rejected.jscn";
+    const std::string legacy_v3_path = "res://p13d_v3_inst_props_rejected.jscn";
+    const std::string good_v1_path = "res://p13d_v1_inst_overrides_ok.jscn";
 
     {
         auto* joint = Object::New<Joint3D>();
@@ -4521,18 +4563,18 @@ TEST_F(TestResourceFormatScene, p13d_v4_loader_rejects_instance_with_properties_
         Object::Delete(joint);
     }
 
-    // 1. Hand-authored v4 scene with both "instance" and "properties" must be rejected cleanly.
+    // 1. Hand-authored v1 scene with both "instance" and "properties" must be rejected cleanly.
     {
-        const std::string bad_v4_json = R"JSON(
+        const std::string bad_v1_json = R"JSON(
 {
-    "__VERSION__": 4,
+    "__VERSION__": 1,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [
         {
             "__ID__": "1_base",
             "__TYPE__": "PackedScene",
-            "__PATH__": "res://p13d_v4_inst_props_base.jscn"
+            "__PATH__": "res://p13d_v1_inst_props_base.jscn"
         }
     ],
     "__SUB_RESOURCES__": [],
@@ -4551,17 +4593,16 @@ TEST_F(TestResourceFormatScene, p13d_v4_loader_rejects_instance_with_properties_
     ]
 }
 )JSON";
-        std::ofstream out(project_settings.GlobalizePath(bad_v4_path),
+        std::ofstream out(project_settings.GlobalizePath(bad_v1_path),
                           std::ios::binary | std::ios::trunc);
-        out << bad_v4_json;
+        out << bad_v1_json;
     }
 
-    auto bad_v4 = ResourceLoader::Load(bad_v4_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace);
-    EXPECT_FALSE(bad_v4.IsValid());
-    EXPECT_FALSE(ResourceCache::Has(bad_v4_path));
+    auto bad_v1 = ResourceLoader::Load(bad_v1_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace);
+    EXPECT_FALSE(bad_v1.IsValid());
+    EXPECT_FALSE(ResourceCache::Has(bad_v1_path));
 
-    // 2. Legacy v3 scene with "instance" and "properties" migrates cleanly to overrides["."],
-    //    and Instantiate(), InheritedPropertyCache, and outer Revert all agree on joint_position=5.0.
+    // 2. Unmigrated legacy v3 scene with "instance" and "properties" is rejected by the v1 loader.
     {
         const std::string legacy_v3_json = R"JSON(
 {
@@ -4572,7 +4613,7 @@ TEST_F(TestResourceFormatScene, p13d_v4_loader_rejects_instance_with_properties_
         {
             "__ID__": "1_base",
             "__TYPE__": "PackedScene",
-            "__PATH__": "res://p13d_v4_inst_props_base.jscn"
+            "__PATH__": "res://p13d_v1_inst_props_base.jscn"
         }
     ],
     "__SUB_RESOURCES__": [],
@@ -4595,19 +4636,58 @@ TEST_F(TestResourceFormatScene, p13d_v4_loader_rejects_instance_with_properties_
                           std::ios::binary | std::ios::trunc);
         out << legacy_v3_json;
     }
+    EXPECT_FALSE(ResourceLoader::Load(legacy_v3_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace).IsValid());
 
-    auto migrated = dynamic_pointer_cast<PackedScene>(
-            ResourceLoader::Load(legacy_v3_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
-    ASSERT_TRUE(migrated.IsValid());
-    EXPECT_NEAR(migrated->GetInheritedProperty(NodePath("."), "joint_position").convert<double>(), 5.0, 1.0e-6);
+    // 3. Canonical v1 scene with overrides["."] resolves Instantiate(), InheritedPropertyCache,
+    //    and outer Revert consistently on joint_position=5.0.
+    {
+        const std::string good_v1_json = R"JSON(
+{
+    "__VERSION__": 1,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [
+        {
+            "__ID__": "1_base",
+            "__TYPE__": "PackedScene",
+            "__PATH__": "res://p13d_v1_inst_props_base.jscn"
+        }
+    ],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {
+            "name": "JointInst",
+            "parent": -1,
+            "type": "Joint3D",
+            "instance": "ExtResource(1_base)",
+            "overrides": {
+                ".": {
+                    "joint_type": "Revolute",
+                    "lower_limit": 0.0,
+                    "upper_limit": 10.0
+                }
+            }
+        }
+    ]
+}
+)JSON";
+        std::ofstream out(project_settings.GlobalizePath(good_v1_path),
+                          std::ios::binary | std::ios::trunc);
+        out << good_v1_json;
+    }
 
-    Node* inst = migrated->Instantiate();
+    auto loaded = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(good_v1_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(loaded.IsValid());
+    EXPECT_NEAR(loaded->GetInheritedProperty(NodePath("."), "joint_position").convert<double>(), 5.0, 1.0e-6);
+
+    Node* inst = loaded->Instantiate();
     ASSERT_NE(inst, nullptr);
     auto* joint_inst = Object::PointerCastTo<Joint3D>(inst);
     ASSERT_NE(joint_inst, nullptr);
     EXPECT_NEAR(joint_inst->GetJointPosition(), 5.0, 1.0e-6);
 
-    inst->SetSceneInstance(migrated);
+    inst->SetSceneInstance(loaded);
     ASSERT_TRUE(inst->SetPropertyOverride(NodePath("."), "joint_position", 6.0));
     EXPECT_NEAR(joint_inst->GetJointPosition(), 6.0, 1.0e-6);
     ASSERT_TRUE(inst->ClearPropertyOverride(NodePath("."), "joint_position"));
@@ -4784,8 +4864,8 @@ TEST_F(TestResourceFormatScene, p21a2_v5_write_strict_parent_subpath_and_legacy_
     ASSERT_EQ(overrides_only_json["__NODES__"].size(), 2u);
     EXPECT_FALSE(overrides_only_json["__NODES__"][1].contains("parent_subpath"));
 
-    // 3. Scene with local attachments (under "." and under "Wrist") writes __VERSION__: 5.
-    const std::string v5_world_path = "res://p21a2_v5_local_world.jscn";
+    // 3. Scene with local attachments (under "." and under "Wrist") writes __VERSION__: 1.
+    const std::string v1_world_path = "res://p21a2_v1_local_world.jscn";
     {
         auto* world = Object::New<Node3D>();
         world->SetName("World");
@@ -4808,20 +4888,20 @@ TEST_F(TestResourceFormatScene, p21a2_v5_write_strict_parent_subpath_and_legacy_
         auto packed = MakeRef<PackedScene>();
         ASSERT_TRUE(packed->Pack(world));
         EXPECT_TRUE(packed->GetState()->HasLocalInstanceAttachments());
-        ASSERT_TRUE(ResourceSaver::Save(packed, v5_world_path));
+        ASSERT_TRUE(ResourceSaver::Save(packed, v1_world_path));
         Object::Delete(world);
     }
-    const Json v5_json = LoadJsonFile(project_settings.GlobalizePath(v5_world_path));
-    EXPECT_EQ(v5_json["__VERSION__"], 5);
-    ASSERT_EQ(v5_json["__NODES__"].size(), 4u);
-    EXPECT_EQ(v5_json["__NODES__"][2]["name"], "RGBCamera");
-    EXPECT_EQ(v5_json["__NODES__"][2]["parent"], 1);
-    EXPECT_EQ(v5_json["__NODES__"][2]["parent_subpath"], "Wrist");
-    EXPECT_EQ(v5_json["__NODES__"][3]["name"], "RootMarker");
-    EXPECT_EQ(v5_json["__NODES__"][3]["parent"], 1);
-    EXPECT_EQ(v5_json["__NODES__"][3]["parent_subpath"], ".");
+    const Json v1_json = LoadJsonFile(project_settings.GlobalizePath(v1_world_path));
+    EXPECT_EQ(v1_json["__VERSION__"], kSceneDocumentCurrentVersion);
+    ASSERT_EQ(v1_json["__NODES__"].size(), 4u);
+    EXPECT_EQ(v1_json["__NODES__"][2]["name"], "RGBCamera");
+    EXPECT_EQ(v1_json["__NODES__"][2]["parent"], 1);
+    EXPECT_EQ(v1_json["__NODES__"][2]["parent_subpath"], "Wrist");
+    EXPECT_EQ(v1_json["__NODES__"][3]["name"], "RootMarker");
+    EXPECT_EQ(v1_json["__NODES__"][3]["parent"], 1);
+    EXPECT_EQ(v1_json["__NODES__"][3]["parent_subpath"], ".");
 
-    // 4. Reject malformed v4/v5 documents.
+    // 4. Reject malformed v1 documents and non-v1 versions.
     auto write_and_expect_reject = [&](const std::string& name, const Json& doc) {
         const std::string path = "res://" + name + ".jscn";
         const std::string disk_path = project_settings.GlobalizePath(path);
@@ -4833,21 +4913,21 @@ TEST_F(TestResourceFormatScene, p21a2_v5_write_strict_parent_subpath_and_legacy_
                 path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore).IsValid());
     };
 
-    // 4a. v4 containing explicit parent_subpath must fail migration.
-    {
-        Json bad = v5_json;
-        bad["__VERSION__"] = 4;
-        write_and_expect_reject("p21a2_bad_v4_with_subpath", bad);
+    // 4a. Non-v1 versions (3, 4, 5) are rejected directly.
+    for (int non_v1 : {3, 4, 5}) {
+        Json bad = v1_json;
+        bad["__VERSION__"] = non_v1;
+        write_and_expect_reject("p21a2_bad_non_v1_" + std::to_string(non_v1), bad);
     }
-    // 4b. v5 with parent_subpath on root node.
+    // 4b. v1 with parent_subpath on root node.
     {
-        Json bad = v5_json;
+        Json bad = v1_json;
         bad["__NODES__"][0]["parent_subpath"] = ".";
-        write_and_expect_reject("p21a2_bad_v5_root_subpath", bad);
+        write_and_expect_reject("p21a2_bad_v1_root_subpath", bad);
     }
-    // 4c. v5 with parent_subpath under non-instance parent.
+    // 4c. v1 with parent_subpath under non-instance parent.
     {
-        Json bad = v5_json;
+        Json bad = v1_json;
         bad["__NODES__"].push_back({
                 {"type", "Node3D"},
                 {"name", "BadLocal"},
@@ -4855,55 +4935,24 @@ TEST_F(TestResourceFormatScene, p21a2_v5_write_strict_parent_subpath_and_legacy_
                 {"parent_subpath", "."},
                 {"properties", Json::object()}
         });
-        write_and_expect_reject("p21a2_bad_v5_non_instance_parent", bad);
+        write_and_expect_reject("p21a2_bad_v1_non_instance_parent", bad);
     }
-    // 4d. v5 child parented under instance missing parent_subpath.
+    // 4d. v1 child parented under instance missing parent_subpath.
     {
-        Json bad = v5_json;
+        Json bad = v1_json;
         bad["__NODES__"][3].erase("parent_subpath");
-        write_and_expect_reject("p21a2_bad_v5_missing_subpath", bad);
+        write_and_expect_reject("p21a2_bad_v1_missing_subpath", bad);
     }
-    // 4e. v5 invalid parent_subpath ("Arm/../Wrist" and non-string).
+    // 4e. v1 invalid parent_subpath ("Arm/../Wrist" and non-string).
     {
-        Json bad = v5_json;
+        Json bad = v1_json;
         bad["__NODES__"][3]["parent_subpath"] = "Arm/../Wrist";
-        write_and_expect_reject("p21a2_bad_v5_dotdot_subpath", bad);
+        write_and_expect_reject("p21a2_bad_v1_dotdot_subpath", bad);
     }
     {
-        Json bad = v5_json;
+        Json bad = v1_json;
         bad["__NODES__"][3]["parent_subpath"] = 123;
-        write_and_expect_reject("p21a2_bad_v5_non_string_subpath", bad);
-    }
-
-    // 5. Legacy v3/v4 direct child under instance (accepted by HasValidHierarchy) migrates to ".".
-    for (int legacy_ver : {3, 4}) {
-        Json legacy = {
-                {"__VERSION__", legacy_ver},
-                {"__META_TYPE__", "SCENE"},
-                {"__TYPE__", "PackedScene"},
-                {"__EXT_RESOURCES__", Json::array({{
-                        {"__ID__", "1_robot"},
-                        {"__PATH__", robot_path},
-                        {"__TYPE__", "PackedScene"}
-                }})},
-                {"__SUB_RESOURCES__", Json::array()},
-                {"__NODES__", Json::array({
-                        {{"type", "Node3D"}, {"name", "World"}, {"parent", -1}, {"properties", Json::object()}},
-                        {{"type", "Node3D"}, {"name", "Robot"}, {"parent", 0}, {"instance", "ExtResource(1_robot)"}},
-                        {{"type", "Node3D"}, {"name", "LegacyDirectChild"}, {"parent", 1}, {"properties", Json::object()}}
-                })}
-        };
-        const std::string legacy_path = "res://p21a2_legacy_v" + std::to_string(legacy_ver) + ".jscn";
-        {
-            std::ofstream out(project_settings.GlobalizePath(legacy_path), std::ios::binary | std::ios::trunc);
-            out << legacy.dump(4);
-        }
-        auto loaded = dynamic_pointer_cast<PackedScene>(
-                ResourceLoader::Load(legacy_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
-        ASSERT_TRUE(loaded.IsValid()) << "legacy version " << legacy_ver;
-        ASSERT_EQ(loaded->GetState()->GetNodeCount(), 3u);
-        EXPECT_EQ(loaded->GetState()->GetNodeData(2)->parent, 1);
-        EXPECT_EQ(loaded->GetState()->GetNodeData(2)->parent_subpath, NodePath("."));
+        write_and_expect_reject("p21a2_bad_v1_non_string_subpath", bad);
     }
 }
 
@@ -5046,7 +5095,7 @@ TEST_F(TestResourceFormatScene, p21a2_pack_local_children_nested_instance_and_un
     Object::Delete(world);
 
     const Json saved = LoadJsonFile(project_settings.GlobalizePath(world_path));
-    EXPECT_EQ(saved["__VERSION__"], 5);
+    EXPECT_EQ(saved["__VERSION__"], kSceneDocumentCurrentVersion);
     bool has_gripper_ext = false;
     bool has_mat_ext = false;
     for (const auto& ext : saved["__EXT_RESOURCES__"]) {
@@ -5125,7 +5174,7 @@ TEST_F(TestResourceFormatScene, p21a2_inherited_property_cache_local_attachments
     // - NameConflict with inherited Wrist/BuiltinCam (fov_y = 99 -> must NOT overwrite inherited 40!)
     // - Two duplicate local attachments both targeting Wrist/DupCam (51 then 89 -> first wins via reservation!)
     Json world_doc = {
-            {"__VERSION__", 5},
+            {"__VERSION__", kSceneDocumentCurrentVersion},
             {"__META_TYPE__", "SCENE"},
             {"__TYPE__", "PackedScene"},
             {"__EXT_RESOURCES__", Json::array({
@@ -5448,7 +5497,7 @@ TEST_F(TestResourceFormatScene, p21a3_failed_mounts_never_instantiate_and_paired
     // - 1 NameConflict with inherited BuiltinCam (ConflictProbe)
     // - 2 duplicate local mounts targeting Wrist/DupProbe (first valid, second NameConflict)
     Json world_doc = {
-            {"__VERSION__", 5},
+            {"__VERSION__", kSceneDocumentCurrentVersion},
             {"__META_TYPE__", "SCENE"},
             {"__TYPE__", "PackedScene"},
             {"__EXT_RESOURCES__", Json::array({
@@ -5811,7 +5860,7 @@ TEST_F(TestResourceFormatScene, p21a4_outer_instance_bind_unbind_reversibility_p
     // Write v5 World with Robot[inst] -> Wrist -> local Camera, local nested Gripper[inst],
     // AND an unresolved local attachment Tip under missing path "Gone".
     Json world_doc = {
-            {"__VERSION__", 5},
+            {"__VERSION__", kSceneDocumentCurrentVersion},
             {"__META_TYPE__", "SCENE"},
             {"__TYPE__", "PackedScene"},
             {"__EXT_RESOURCES__", Json::array({
@@ -5899,7 +5948,7 @@ TEST_F(TestResourceFormatScene, p21a4_outer_instance_bind_unbind_reversibility_p
     Object::Delete(root);
 
     const Json saved_json = LoadJsonFile(project_settings.GlobalizePath(unbound_world_path));
-    EXPECT_EQ(saved_json["__VERSION__"], 5);
+    EXPECT_EQ(saved_json["__VERSION__"], kSceneDocumentCurrentVersion);
     ASSERT_EQ(saved_json["__NODES__"].size(), 6u);
 
     auto reloaded_scene = dynamic_pointer_cast<PackedScene>(
@@ -5936,7 +5985,7 @@ TEST_F(TestResourceFormatScene, p21a4_inherited_cache_and_instantiation_share_ca
     // 1. "Cam era" ("first") followed by "Camera" ("second") under Robot/Wrist.
     // Both normalize to "Camera": live tree AND inherited cache MUST pick "first" and preserve "second" as NameConflict.
     Json conflict_doc = {
-            {"__VERSION__", 5},
+            {"__VERSION__", kSceneDocumentCurrentVersion},
             {"__META_TYPE__", "SCENE"},
             {"__TYPE__", "PackedScene"},
             {"__EXT_RESOURCES__", Json::array({
@@ -6065,9 +6114,11 @@ TEST_F(TestResourceFormatScene, p21a4_raii_bulk_restore_on_deferred_failure_pare
         Object::Delete(world_root);
     }
 
-    // 3. Legacy v4 document with an unnamed direct child under an instance migrates cleanly without NameConflict.
+    // 3. Canonical v1 document with synthesized generated name under parent_subpath "." loads cleanly
+    //    without NameConflict, while unmigrated legacy v4 documents are rejected.
     {
         const std::string robot_path = "res://p21a4_legacy_robot.jscn";
+        const std::string v1_named_path = "res://p21a4_v1_generated_name.jscn";
         const std::string legacy_v4_path = "res://p21a4_legacy_unnamed_v4.jscn";
         {
             auto* robot = Object::New<Node3D>();
@@ -6099,9 +6150,31 @@ TEST_F(TestResourceFormatScene, p21a4_raii_bulk_restore_on_deferred_failure_pare
             std::ofstream out(project_settings.GlobalizePath(legacy_v4_path), std::ios::binary | std::ios::trunc);
             out << v4_doc.dump(4);
         }
+        EXPECT_FALSE(ResourceLoader::Load(
+                legacy_v4_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace).IsValid());
+
+        Json v1_doc = {
+                {"__VERSION__", kSceneDocumentCurrentVersion},
+                {"__META_TYPE__", "SCENE"},
+                {"__TYPE__", "PackedScene"},
+                {"__EXT_RESOURCES__", Json::array({
+                        {{"__ID__", "1_robot"}, {"__PATH__", robot_path}, {"__TYPE__", "PackedScene"}}
+                })},
+                {"__SUB_RESOURCES__", Json::array()},
+                {"__NODES__", Json::array({
+                        {{"type", "Node3D"}, {"name", "World"}, {"parent", -1}},
+                        {{"type", "Node3D"}, {"name", "Robot"}, {"parent", 0}, {"instance", "ExtResource(1_robot)"}},
+                        {{"type", "Node3D"}, {"name", "@Node3D@legacy_2"}, {"parent", 1}, {"parent_subpath", "."},
+                         {"properties", {{"semantic_label", "legacy"}}}}
+                })}
+        };
+        {
+            std::ofstream out(project_settings.GlobalizePath(v1_named_path), std::ios::binary | std::ios::trunc);
+            out << v1_doc.dump(4);
+        }
 
         auto loaded = dynamic_pointer_cast<PackedScene>(
-                ResourceLoader::Load(legacy_v4_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+                ResourceLoader::Load(v1_named_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
         ASSERT_TRUE(loaded.IsValid());
         Node* root = loaded->Instantiate();
         ASSERT_NE(root, nullptr);
@@ -6111,6 +6184,7 @@ TEST_F(TestResourceFormatScene, p21a4_raii_bulk_restore_on_deferred_failure_pare
         EXPECT_TRUE(robot->GetUnresolvedInstanceAttachments().empty());
         Node* migrated_child = robot->GetChild(1);
         ASSERT_NE(migrated_child, nullptr);
+        EXPECT_EQ(migrated_child->GetName(), "@Node3D@legacy_2");
         EXPECT_EQ(migrated_child->GetSemanticLabel(), "legacy");
         EXPECT_TRUE(loaded->HasNodePath(NodePath("Robot/" + migrated_child->GetName())));
         Object::Delete(root);
@@ -6224,12 +6298,12 @@ TEST_F(TestResourceFormatScene, p21b0_ordinary_sibling_normalized_name_collision
     Object::Delete(instance_root);
 }
 
-TEST_F(TestResourceFormatScene, p21b0_legacy_v4_colliding_direct_children_migrate_while_v5_stays_strict) {
+TEST_F(TestResourceFormatScene, p21b0_v1_colliding_local_attachments_preserve_name_conflict_and_reject_legacy_v4) {
     using namespace gobot;
 
     const std::string robot_path = "res://p21b0_legacy_robot.jscn";
     const std::string legacy_v4_path = "res://p21b0_legacy_dup_v4.jscn";
-    const std::string strict_v5_path = "res://p21b0_strict_dup_v5.jscn";
+    const std::string strict_v1_path = "res://p21b0_strict_dup_v1.jscn";
     {
         auto* robot = Object::New<Node3D>();
         robot->SetName("Robot");
@@ -6243,7 +6317,7 @@ TEST_F(TestResourceFormatScene, p21b0_legacy_v4_colliding_direct_children_migrat
         Object::Delete(robot);
     }
 
-    // Legacy v4 document: direct child colliding with inherited "Wrist", plus two duplicate "Dup" children.
+    // Legacy v4 document is rejected by the v1 loader.
     Json v4_doc = {
             {"__VERSION__", 4},
             {"__META_TYPE__", "SCENE"},
@@ -6255,48 +6329,19 @@ TEST_F(TestResourceFormatScene, p21b0_legacy_v4_colliding_direct_children_migrat
             {"__NODES__", Json::array({
                     {{"type", "Node3D"}, {"name", "World"}, {"parent", -1}},
                     {{"type", "Node3D"}, {"name", "Robot"}, {"parent", 0}, {"instance", "ExtResource(1_robot)"}},
-                    {{"type", "Node3D"}, {"name", "Wrist"}, {"parent", 1}, {"properties", {{"semantic_label", "legacy_wrist_collision"}}}},
-                    {{"type", "Node3D"}, {"name", "Dup"}, {"parent", 1}, {"properties", {{"semantic_label", "dup_first"}}}},
-                    {{"type", "Node3D"}, {"name", "Dup"}, {"parent", 1}, {"properties", {{"semantic_label", "dup_second"}}}}
+                    {{"type", "Node3D"}, {"name", "Wrist"}, {"parent", 1}, {"properties", {{"semantic_label", "legacy_wrist_collision"}}}}
             })}
     };
     {
         std::ofstream out(project_settings.GlobalizePath(legacy_v4_path), std::ios::binary | std::ios::trunc);
         out << v4_doc.dump(4);
     }
+    EXPECT_FALSE(ResourceLoader::Load(
+            legacy_v4_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace).IsValid());
 
-    auto loaded_v4 = dynamic_pointer_cast<PackedScene>(
-            ResourceLoader::Load(legacy_v4_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
-    ASSERT_TRUE(loaded_v4.IsValid());
-    Node* root_v4 = loaded_v4->Instantiate();
-    ASSERT_NE(root_v4, nullptr);
-    Node* robot_v4 = root_v4->GetNodeOrNull(NodePath("Robot"));
-    ASSERT_NE(robot_v4, nullptr);
-    EXPECT_TRUE(robot_v4->GetUnresolvedInstanceAttachments().empty());
-    ASSERT_EQ(robot_v4->GetChildCount(), 4u);
-    EXPECT_EQ(robot_v4->GetChild(0)->GetName(), "Wrist");
-    EXPECT_EQ(robot_v4->GetChild(0)->GetSemanticLabel(), "inherited_wrist");
-    EXPECT_EQ(robot_v4->GetChild(1)->GetSemanticLabel(), "legacy_wrist_collision");
-    EXPECT_EQ(robot_v4->GetChild(2)->GetName(), "Dup");
-    EXPECT_EQ(robot_v4->GetChild(2)->GetSemanticLabel(), "dup_first");
-    EXPECT_EQ(robot_v4->GetChild(3)->GetSemanticLabel(), "dup_second");
-
-    // InheritedPropertyCache MUST match the disambiguated runtime tree paths for all 4 children.
-    for (int i = 0; i < 4; ++i) {
-        Node* child = robot_v4->GetChild(i);
-        Variant cached_label;
-        const NodePath cache_path("Robot/" + child->GetName());
-        EXPECT_TRUE(loaded_v4->TryGetInheritedProperty(cache_path, "semantic_label", &cached_label))
-                << "Missing cache entry for " << static_cast<std::string>(cache_path);
-        if (cached_label.is_valid()) {
-            EXPECT_EQ(cached_label.get_value<std::string>(), child->GetSemanticLabel());
-        }
-    }
-    Object::Delete(root_v4);
-
-    // Equivalent native v5 document MUST still strictly preserve NameConflict as UnresolvedInstanceAttachment.
-    Json v5_doc = {
-            {"__VERSION__", 5},
+    // Canonical v1 document strictly preserves NameConflict as UnresolvedInstanceAttachment.
+    Json v1_doc = {
+            {"__VERSION__", kSceneDocumentCurrentVersion},
             {"__META_TYPE__", "SCENE"},
             {"__TYPE__", "PackedScene"},
             {"__EXT_RESOURCES__", Json::array({
@@ -6307,25 +6352,25 @@ TEST_F(TestResourceFormatScene, p21b0_legacy_v4_colliding_direct_children_migrat
                     {{"type", "Node3D"}, {"name", "World"}, {"parent", -1}},
                     {{"type", "Node3D"}, {"name", "Robot"}, {"parent", 0}, {"instance", "ExtResource(1_robot)"}},
                     {{"type", "Node3D"}, {"name", "Wrist"}, {"parent", 1}, {"parent_subpath", "."},
-                     {"properties", {{"semantic_label", "v5_conflict"}}}}
+                     {"properties", {{"semantic_label", "v1_conflict"}}}}
             })}
     };
     {
-        std::ofstream out(project_settings.GlobalizePath(strict_v5_path), std::ios::binary | std::ios::trunc);
-        out << v5_doc.dump(4);
+        std::ofstream out(project_settings.GlobalizePath(strict_v1_path), std::ios::binary | std::ios::trunc);
+        out << v1_doc.dump(4);
     }
 
-    auto loaded_v5 = dynamic_pointer_cast<PackedScene>(
-            ResourceLoader::Load(strict_v5_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
-    ASSERT_TRUE(loaded_v5.IsValid());
-    Node* root_v5 = loaded_v5->Instantiate();
-    ASSERT_NE(root_v5, nullptr);
-    Node* robot_v5 = root_v5->GetNodeOrNull(NodePath("Robot"));
-    ASSERT_NE(robot_v5, nullptr);
-    EXPECT_EQ(robot_v5->GetChildCount(), 1u);
-    ASSERT_EQ(robot_v5->GetUnresolvedInstanceAttachments().size(), 1u);
-    EXPECT_EQ(robot_v5->GetUnresolvedInstanceAttachments()[0].reason, UnresolvedAttachmentReason::NameConflict);
-    Object::Delete(root_v5);
+    auto loaded_v1 = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(strict_v1_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(loaded_v1.IsValid());
+    Node* root_v1 = loaded_v1->Instantiate();
+    ASSERT_NE(root_v1, nullptr);
+    Node* robot_v1 = root_v1->GetNodeOrNull(NodePath("Robot"));
+    ASSERT_NE(robot_v1, nullptr);
+    EXPECT_EQ(robot_v1->GetChildCount(), 1u);
+    ASSERT_EQ(robot_v1->GetUnresolvedInstanceAttachments().size(), 1u);
+    EXPECT_EQ(robot_v1->GetUnresolvedInstanceAttachments()[0].reason, UnresolvedAttachmentReason::NameConflict);
+    Object::Delete(root_v1);
 }
 
 TEST_F(TestResourceFormatScene, p21b0_cycle_detection_blocks_transitive_cycles_and_preserves_save_as_target) {
@@ -6537,10 +6582,10 @@ TEST_F(TestResourceFormatScene, p21b4_save_cycle_guard_reads_fresh_on_disk_depen
     Object::Delete(root_a);
 }
 
-TEST_F(TestResourceFormatScene, p21b4_v4_migration_rejects_malformed_non_string_name_on_instance_child) {
+TEST_F(TestResourceFormatScene, p21b4_v1_validation_rejects_malformed_non_string_name_on_instance_child) {
     using namespace gobot;
 
-    const std::string sub_path = "res://p21b4_sub_v4.jscn";
+    const std::string sub_path = "res://p21b4_sub_v1.jscn";
     {
         auto* sub = Object::New<Node3D>();
         sub->SetName("Sub");
@@ -6550,9 +6595,9 @@ TEST_F(TestResourceFormatScene, p21b4_v4_migration_rejects_malformed_non_string_
         Object::Delete(sub);
     }
 
-    auto make_v4_doc = [&](const Json& child_name_value) {
+    auto make_v1_doc = [&](const Json& child_name_value) {
         return Json{
-                {"__VERSION__", 4},
+                {"__VERSION__", kSceneDocumentCurrentVersion},
                 {"__META_TYPE__", "SCENE"},
                 {"__TYPE__", "PackedScene"},
                 {"__EXT_RESOURCES__", Json::array({
@@ -6561,20 +6606,21 @@ TEST_F(TestResourceFormatScene, p21b4_v4_migration_rejects_malformed_non_string_
                 {"__NODES__", Json::array({
                         {{"type", "Node3D"}, {"name", "World"}, {"parent", -1}},
                         {{"type", "Node3D"}, {"name", "SubInst"}, {"parent", 0}, {"instance", "ExtResource(1_sub)"}},
-                        {{"type", "Node3D"}, {"name", child_name_value}, {"parent", 1}}
+                        {{"type", "Node3D"}, {"name", child_name_value}, {"parent", 1}, {"parent_subpath", "."}}
                 })}
         };
     };
 
     for (const Json& bad_name : {Json{{"invalid", 1}}, Json(42), Json::array(), Json(true), Json(nullptr)}) {
-        const std::string bad_path = "res://p21b4_bad_v4_name.jscn";
-        Json doc = make_v4_doc(bad_name);
+        const std::string bad_path = "res://p21b4_bad_v1_name.jscn";
+        Json doc = make_v1_doc(bad_name);
         {
             std::ofstream out(project_settings.GlobalizePath(bad_path));
             out << doc.dump(2);
         }
-        const SceneDocumentMigrationResult migration = MigrateSceneDocumentToCurrentVersion(doc, bad_path);
-        EXPECT_FALSE(migration.ok) << "Expected migration failure for non-string name: " << bad_name.dump();
+        std::string err;
+        EXPECT_FALSE(ValidateSceneDocument(doc, bad_path, nullptr, &err))
+                << "Expected validation failure for non-string name: " << bad_name.dump();
         EXPECT_FALSE(ResourceLoader::Load(bad_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore).IsValid());
     }
 }
@@ -6991,7 +7037,7 @@ TEST_F(TestResourceFormatScene, p22_export_flattened_snapshot_is_self_contained_
         std::ifstream in(project_settings.GlobalizePath(snapshot_path));
         ASSERT_TRUE(in.is_open());
         const Json snap_json = Json::parse(in);
-        EXPECT_EQ(snap_json["__VERSION__"], 5);
+        EXPECT_EQ(snap_json["__VERSION__"], kSceneDocumentCurrentVersion);
         for (const auto& ext : snap_json["__EXT_RESOURCES__"]) {
             EXPECT_NE(ext["__TYPE__"], "PackedScene");
         }
@@ -7384,7 +7430,7 @@ TEST_F(TestResourceFormatScene,
 
         // Simulate an external on-disk edit making B/Hand.jscn reference WorldAB.jscn.
         Json cyclic_hand_doc = {
-                {"__VERSION__", 5},
+                {"__VERSION__", kSceneDocumentCurrentVersion},
                 {"__META_TYPE__", "SCENE"},
                 {"__TYPE__", "PackedScene"},
                 {"__EXT_RESOURCES__", Json::array({
@@ -7419,7 +7465,7 @@ TEST_F(TestResourceFormatScene,
         ASSERT_FALSE(ec);
 
         Json loop_doc = {
-                {"__VERSION__", 5},
+                {"__VERSION__", kSceneDocumentCurrentVersion},
                 {"__META_TYPE__", "SCENE"},
                 {"__TYPE__", "PackedScene"},
                 {"__EXT_RESOURCES__", Json::array({
@@ -7501,7 +7547,7 @@ TEST_F(TestResourceFormatScene,
             });
         }
         Json doc = {
-                {"__VERSION__", 5},
+                {"__VERSION__", kSceneDocumentCurrentVersion},
                 {"__META_TYPE__", "SCENE"},
                 {"__TYPE__", "PackedScene"},
                 {"__EXT_RESOURCES__", ext_resources},

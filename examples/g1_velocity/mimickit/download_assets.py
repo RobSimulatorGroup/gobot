@@ -15,10 +15,11 @@ from zipfile import ZipFile
 
 ASSET_URL = (
     "https://github.com/RobSimulatorGroup/gobot-example-assets/releases/download/"
-    "g1-motion-amp-assets-v1/g1-motion-amp-assets.zip"
+    "g1-motion-amp-assets-v2/g1-motion-amp-assets.zip"
 )
-ASSET_SHA256 = "26e12ff6ab75cf35a23737dc1f1afee5b13e5b47a6ee0993188f46f166df749a"
+ASSET_SHA256 = "42d5d1ee6e5068940760523b2bc55d4488fb60ad654979f100f8d59ec8cc9419"
 PROFILE_SCHEMA = "gobot_motion_amp_export_v1"
+SCENE_FORMAT_VERSION = 1
 DEFAULT_OUTPUT = Path("examples/g1_velocity/assets/mimickit/gobot")
 DIGEST_FILENAME = ".asset_archive_sha256"
 
@@ -78,6 +79,9 @@ def is_installed(target: Path, *, expected_sha256: str | None = None) -> bool:
     except (OSError, json.JSONDecodeError):
         return False
     if profile.get("schema") != PROFILE_SCHEMA:
+        return False
+    scene_version = scene.get("__VERSION__")
+    if type(scene_version) is not int or scene_version != SCENE_FORMAT_VERSION:
         return False
     for resource in scene.get("__EXT_RESOURCES__", ()):
         rel = str(resource.get("__PATH__", ""))
@@ -140,10 +144,16 @@ def _install_lock(target: Path):
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _remove_empty_dir(path: Path) -> None:
+    try:
+        path.rmdir()
+    except OSError:
+        pass
+
+
 def _publish_directory(
     unpacked: Path,
     target: Path,
-    stage_root: Path,
     *,
     expected_sha: str,
     force: bool,
@@ -151,20 +161,47 @@ def _publish_directory(
     with _install_lock(target):
         if not force and is_installed(target, expected_sha256=expected_sha):
             return
-        if target.exists():
+        if target.exists() or target.is_symlink():
             if not force:
                 raise FileExistsError(
                     f"Target already exists with different contents: {target}. "
                     "Pass --force to replace it or choose another --output directory."
                 )
-            backup = stage_root / "previous"
-            target.rename(backup)
+            backup_container = Path(
+                tempfile.mkdtemp(dir=target.parent, prefix=f".{target.name}-backup-")
+            )
+            backup_path = backup_container / target.name
+            try:
+                target.rename(backup_path)
+            except BaseException as backup_error:
+                if backup_path.exists() or backup_path.is_symlink():
+                    raise RuntimeError(
+                        f"Interrupted while backing up '{target}' ({backup_error!r}). "
+                        f"Previous assets were preserved at '{backup_path}'."
+                    ) from backup_error
+                _remove_empty_dir(backup_container)
+                raise
             try:
                 unpacked.rename(target)
-            except BaseException:
-                if not target.exists() and backup.exists():
-                    backup.rename(target)
-                raise
+            except BaseException as install_error:
+                if not target.exists() and not target.is_symlink():
+                    try:
+                        backup_path.rename(target)
+                    except BaseException as rollback_error:
+                        if backup_path.exists() or backup_path.is_symlink():
+                            raise RuntimeError(
+                                f"Failed to replace '{target}' ({install_error!r}) and rollback failed "
+                                f"({rollback_error!r}). Previous assets were preserved at '{backup_path}'."
+                            ) from install_error
+                        _remove_empty_dir(backup_container)
+                        raise
+                    _remove_empty_dir(backup_container)
+                    raise
+                raise RuntimeError(
+                    f"Failed to replace '{target}' ({install_error!r}) and could not restore backup "
+                    f"because '{target}' already exists. Previous assets were preserved at '{backup_path}'."
+                ) from install_error
+            shutil.rmtree(backup_container)
         else:
             unpacked.rename(target)
 
@@ -193,7 +230,9 @@ def ensure_assets(
             )
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".g1-motion-amp-") as tmp:
+    with tempfile.TemporaryDirectory(
+        dir=target.parent, prefix=".g1-motion-amp-", ignore_cleanup_errors=True
+    ) as tmp:
         stage_root = Path(tmp)
         if archive is not None:
             archive_path = Path(archive).expanduser().resolve()
@@ -218,7 +257,7 @@ def ensure_assets(
         if not is_installed(unpacked, expected_sha256=expected_sha):
             raise ValueError("Downloaded motion-AMP archive is missing required project files")
         _publish_directory(
-            unpacked, target, stage_root, expected_sha=expected_sha, force=force
+            unpacked, target, expected_sha=expected_sha, force=force
         )
     return target
 

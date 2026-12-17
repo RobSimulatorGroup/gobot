@@ -519,7 +519,8 @@
         "semantic_label": "",
         "upper_limit": 0.0,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -859,7 +860,8 @@
         "semantic_label": "",
         "upper_limit": 2.8798000812530518,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -1096,7 +1098,8 @@
         "semantic_label": "",
         "upper_limit": 2.967099905014038,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -1383,7 +1386,8 @@
         "semantic_label": "",
         "upper_limit": 2.7576000690460205,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -1670,7 +1674,8 @@
         "semantic_label": "",
         "upper_limit": 2.8798000812530518,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -2007,7 +2012,8 @@
         "semantic_label": "",
         "upper_limit": 0.5235999822616577,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -2244,7 +2250,8 @@
         "semantic_label": "",
         "upper_limit": 0.26179999113082886,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -2831,7 +2838,8 @@
         "semantic_label": "",
         "upper_limit": 2.8798000812530518,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -3068,7 +3076,8 @@
         "semantic_label": "",
         "upper_limit": 0.5235999822616577,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -3355,7 +3364,8 @@
         "semantic_label": "",
         "upper_limit": 2.7576000690460205,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -3642,7 +3652,8 @@
         "semantic_label": "",
         "upper_limit": 2.8798000812530518,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -3979,7 +3990,8 @@
         "semantic_label": "",
         "upper_limit": 0.5235999822616577,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -4216,7 +4228,8 @@
         "semantic_label": "",
         "upper_limit": 0.26179999113082886,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -4803,7 +4816,8 @@
         "semantic_label": "",
         "upper_limit": 2.618000030517578,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -5040,7 +5054,8 @@
         "semantic_label": "",
         "upper_limit": 0.5199999809265137,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -5277,7 +5292,8 @@
         "semantic_label": "",
         "upper_limit": 0.5199999809265137,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -5720,7 +5736,8 @@
         "semantic_label": "",
         "upper_limit": 2.6703999042510986,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -5957,7 +5974,8 @@
         "semantic_label": "",
         "upper_limit": 2.251499891281128,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -6194,7 +6212,8 @@
         "semantic_label": "",
         "upper_limit": 2.618000030517578,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -6481,7 +6500,8 @@
         "semantic_label": "",
         "upper_limit": 2.094399929046631,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -6768,7 +6788,8 @@
         "semantic_label": "",
         "upper_limit": 1.9722199440002441,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -7005,7 +7026,8 @@
         "semantic_label": "",
         "upper_limit": 1.6144299507141113,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -7292,7 +7314,8 @@
         "semantic_label": "",
         "upper_limit": 1.6144299507141113,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -7632,7 +7655,8 @@
         "semantic_label": "",
         "upper_limit": 2.6703999042510986,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -7869,7 +7893,8 @@
         "semantic_label": "",
         "upper_limit": 1.5881999731063843,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -8106,7 +8131,8 @@
         "semantic_label": "",
         "upper_limit": 2.618000030517578,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -8393,7 +8419,8 @@
         "semantic_label": "",
         "upper_limit": 2.094399929046631,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -8680,7 +8707,8 @@
         "semantic_label": "",
         "upper_limit": 1.9722199440002441,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -8917,7 +8945,8 @@
         "semantic_label": "",
         "upper_limit": 1.6144299507141113,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -9204,7 +9233,8 @@
         "semantic_label": "",
         "upper_limit": 1.6144299507141113,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -9840,7 +9870,8 @@
         "semantic_label": "",
         "upper_limit": 0.0,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -10180,7 +10211,8 @@
         "semantic_label": "",
         "upper_limit": 2.8798000812530518,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -10417,7 +10449,8 @@
         "semantic_label": "",
         "upper_limit": 2.967099905014038,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -10704,7 +10737,8 @@
         "semantic_label": "",
         "upper_limit": 2.7576000690460205,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -10991,7 +11025,8 @@
         "semantic_label": "",
         "upper_limit": 2.8798000812530518,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -11328,7 +11363,8 @@
         "semantic_label": "",
         "upper_limit": 0.5235999822616577,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -11565,7 +11601,8 @@
         "semantic_label": "",
         "upper_limit": 0.26179999113082886,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -12152,7 +12189,8 @@
         "semantic_label": "",
         "upper_limit": 2.8798000812530518,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -12389,7 +12427,8 @@
         "semantic_label": "",
         "upper_limit": 0.5235999822616577,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -12676,7 +12715,8 @@
         "semantic_label": "",
         "upper_limit": 2.7576000690460205,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -12963,7 +13003,8 @@
         "semantic_label": "",
         "upper_limit": 2.8798000812530518,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -13300,7 +13341,8 @@
         "semantic_label": "",
         "upper_limit": 0.5235999822616577,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -13537,7 +13579,8 @@
         "semantic_label": "",
         "upper_limit": 0.26179999113082886,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -14124,7 +14167,8 @@
         "semantic_label": "",
         "upper_limit": 2.618000030517578,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -14361,7 +14405,8 @@
         "semantic_label": "",
         "upper_limit": 0.5199999809265137,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -14598,7 +14643,8 @@
         "semantic_label": "",
         "upper_limit": 0.5199999809265137,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -15041,7 +15087,8 @@
         "semantic_label": "",
         "upper_limit": 2.6703999042510986,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -15278,7 +15325,8 @@
         "semantic_label": "",
         "upper_limit": 2.251499891281128,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -15515,7 +15563,8 @@
         "semantic_label": "",
         "upper_limit": 2.618000030517578,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -15802,7 +15851,8 @@
         "semantic_label": "",
         "upper_limit": 2.094399929046631,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -16089,7 +16139,8 @@
         "semantic_label": "",
         "upper_limit": 1.9722199440002441,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -16326,7 +16377,8 @@
         "semantic_label": "",
         "upper_limit": 1.6144299507141113,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -16613,7 +16665,8 @@
         "semantic_label": "",
         "upper_limit": 1.6144299507141113,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -16953,7 +17006,8 @@
         "semantic_label": "",
         "upper_limit": 2.6703999042510986,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -17190,7 +17244,8 @@
         "semantic_label": "",
         "upper_limit": 1.5881999731063843,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -17427,7 +17482,8 @@
         "semantic_label": "",
         "upper_limit": 2.618000030517578,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -17714,7 +17770,8 @@
         "semantic_label": "",
         "upper_limit": 2.094399929046631,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -18001,7 +18058,8 @@
         "semantic_label": "",
         "upper_limit": 1.9722199440002441,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -18238,7 +18296,8 @@
         "semantic_label": "",
         "upper_limit": 1.6144299507141113,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -18525,7 +18584,8 @@
         "semantic_label": "",
         "upper_limit": 1.6144299507141113,
         "velocity_limit": 0.0,
-        "visible": true
+        "visible": true,
+        "motion_reference_position": 0.0
       },
       "type": "Joint3D"
     },
@@ -19916,5 +19976,5 @@
     }
   ],
   "__TYPE__": "PackedScene",
-  "__VERSION__": 3
+  "__VERSION__": 1
 }

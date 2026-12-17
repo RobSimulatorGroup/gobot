@@ -34,7 +34,6 @@ private:
     std::string file_context_;
     std::string local_path_;
     bool is_scene_{false};
-    int source_version_{0};
     std::string res_type_;
     ResourceFormatLoader::CacheMode cache_mode_{ResourceFormatLoader::CacheMode::Reuse};
 

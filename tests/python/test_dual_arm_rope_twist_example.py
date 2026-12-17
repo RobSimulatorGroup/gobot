@@ -871,10 +871,22 @@ def test_authored_task_is_visible_and_runtime_driven() -> None:
     assert "self.context" not in runtime_source
 
 
-def test_legacy_v3_scene_migrates_in_memory_with_identical_artifact() -> None:
+def test_legacy_v3_scene_migrates_offline_to_v1_with_identical_artifact() -> None:
+    import importlib.util
+
+    migrator_path = ROOT / "tools" / "migrate_scene_format_to_v1.py"
+    spec = importlib.util.spec_from_file_location("_gobot_migrate_scene_format_to_v1", migrator_path)
+    assert spec is not None and spec.loader is not None
+    migrator = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = migrator
+    spec.loader.exec_module(migrator)
+
     builder = _builder()
     current_document = json.loads(SCENE.read_text(encoding="utf-8"))
-    assert current_document["__VERSION__"] == 5
+    assert current_document["__VERSION__"] == gobot.SCENE_DOCUMENT_VERSION == 1
+
+    v5_document = json.loads(json.dumps(current_document))
+    v5_document["__VERSION__"] = 5
 
     v4_document = json.loads(json.dumps(current_document))
     v4_document["__VERSION__"] = 4
@@ -891,7 +903,7 @@ def test_legacy_v3_scene_migrates_in_memory_with_identical_artifact() -> None:
     current_artifact = _artifact()
     current_model = mujoco.MjModel.from_xml_string(current_artifact.mujoco.content)
 
-    for label, legacy_document in (("v3", v3_document), ("v4", v4_document)):
+    for label, legacy_document in (("v3", v3_document), ("v4", v4_document), ("v5", v5_document)):
         with tempfile.TemporaryDirectory(prefix=f"gobot-rope-twist-{label}-") as temporary:
             output = Path(temporary)
             builder._stage_project(output)
@@ -899,16 +911,26 @@ def test_legacy_v3_scene_migrates_in_memory_with_identical_artifact() -> None:
             legacy_text = json.dumps(legacy_document, indent=4, ensure_ascii=True) + "\n"
             legacy_path.write_text(legacy_text, encoding="utf-8")
 
+            # Loader strictly rejects non-v1 documents without mutating disk files.
             context = gobot.app.create_context()
             try:
                 context.set_project_path(str(output))
+                try:
+                    context.load_scene("res://" + SCENE.name)
+                    raise AssertionError(f"Expected {label} document to be rejected by v1 loader")
+                except RuntimeError:
+                    pass
+                assert legacy_path.read_text(encoding="utf-8") == legacy_text
+
+                # Offline migration converts v3/v4/v5 to canonical v1 with identical compiled artifact.
+                stats = migrator.migrate_file(legacy_path)
+                assert stats.migrated is True
+                migrated_doc = json.loads(legacy_path.read_text(encoding="utf-8"))
+                assert migrated_doc["__VERSION__"] == gobot.SCENE_DOCUMENT_VERSION
                 context.load_scene("res://" + SCENE.name)
                 legacy_artifact = CompiledMuJoCoIpcArtifact.from_context(context)
             finally:
                 context.clear_scene()
-
-            # In-memory v3/v4 -> v5 migration must never overwrite the legacy file on disk.
-            assert legacy_path.read_text(encoding="utf-8") == legacy_text
 
         assert legacy_artifact.mujoco.dimensions == current_artifact.mujoco.dimensions
         legacy_model = mujoco.MjModel.from_xml_string(legacy_artifact.mujoco.content)
@@ -921,7 +943,7 @@ def test_legacy_v3_scene_migrates_in_memory_with_identical_artifact() -> None:
 
 def main() -> int:
     test_scene_is_reproducible()
-    test_legacy_v3_scene_migrates_in_memory_with_identical_artifact()
+    test_legacy_v3_scene_migrates_offline_to_v1_with_identical_artifact()
     test_scene_compiles_to_friction_grasps_and_attached_soft_strands()
     test_both_facing_robots_stretch_outward_and_counterrotate()
     test_gravity_compensation_does_not_hide_rope_reaction()

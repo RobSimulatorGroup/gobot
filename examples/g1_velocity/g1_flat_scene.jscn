@@ -64,46 +64,48 @@
       "instance": "ExtResource(2_Jr8iE)",
       "name": "g1",
       "parent": 0,
-      "properties": {
-        "mode": "Motion",
-        "position": {
-          "matrix_data": {
-            "cols": 1,
-            "rows": 3,
-            "storage": [
-              0,
-              0,
-              0
-            ]
-          }
-        },
-        "rotation_degrees": {
-          "matrix_data": {
-            "cols": 1,
-            "rows": 3,
-            "storage": [
-              0,
-              0,
-              0
-            ]
-          }
-        },
-        "scale": {
-          "matrix_data": {
-            "cols": 1,
-            "rows": 3,
-            "storage": [
-              1,
-              1,
-              1
-            ]
-          }
-        },
-        "script": null,
-        "source_path": "",
-        "visible": true
-      },
-      "type": "Robot3D"
+      "type": "Robot3D",
+      "overrides": {
+        ".": {
+          "mode": "Motion",
+          "position": {
+            "matrix_data": {
+              "cols": 1,
+              "rows": 3,
+              "storage": [
+                0,
+                0,
+                0
+              ]
+            }
+          },
+          "rotation_degrees": {
+            "matrix_data": {
+              "cols": 1,
+              "rows": 3,
+              "storage": [
+                0,
+                0,
+                0
+              ]
+            }
+          },
+          "scale": {
+            "matrix_data": {
+              "cols": 1,
+              "rows": 3,
+              "storage": [
+                1,
+                1,
+                1
+              ]
+            }
+          },
+          "script": null,
+          "source_path": "",
+          "visible": true
+        }
+      }
     },
     {
       "name": "terrain_world",
@@ -193,6 +195,6 @@
     }
   ],
   "__TYPE__": "PackedScene",
-  "__VERSION__": 3,
+  "__VERSION__": 1,
   "__SUB_RESOURCES__": []
 }

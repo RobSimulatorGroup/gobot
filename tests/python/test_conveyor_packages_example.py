@@ -233,7 +233,7 @@ def test_scene_is_reproducible() -> None:
         assert (output / "assets").is_symlink()
         assert (output / "assets").resolve() == (builder.HERE / "assets").resolve()
         imported = subprocess.run(
-            [sys.executable, "-c",
+            [sys.executable, *(("-S",) if sys.flags.no_site else ()), "-c",
              "from pathlib import Path; import conveyor_packages_play, conveyor_packages_batch, conveyor_config; "
              "assert Path(conveyor_config.__file__).parent == Path.cwd()"],
             cwd=output, capture_output=True, text=True,

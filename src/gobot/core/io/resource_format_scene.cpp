@@ -304,7 +304,6 @@ bool ResourceFormatLoaderSceneInstance::ReadDocument(Transaction& transaction) {
     }
 
     is_scene_ = (validated_summary.kind == SceneDocumentKind::Scene);
-    source_version_ = validated_summary.source_version;
     res_type_ = json["__TYPE__"].get<std::string>();
 
     for (const auto& entry : validated_summary.ext_resources) {
@@ -661,9 +660,6 @@ bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json,
                           node_data.name,
                           local_path_);
                 return false;
-            }
-            if (source_version_ > 0 && source_version_ < 5) {
-                node_data.allow_legacy_name_disambiguation = true;
             }
         }
 

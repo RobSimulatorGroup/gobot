@@ -5,6 +5,7 @@ All codes are invented demonstration markings; there is no recipient data.
 """
 from pathlib import Path
 import json
+import gobot
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
@@ -107,7 +108,7 @@ def _film_maps(kind):
 
 def _store_texture(scene, assets, name, image):
     # Native Image resources keep authoring independent of the editor importer.
-    resource = {'__VERSION__': 3, '__META_TYPE__': 'RESOURCE', '__TYPE__': 'Image',
+    resource = {'__VERSION__': gobot.SCENE_DOCUMENT_VERSION, '__META_TYPE__': 'RESOURCE', '__TYPE__': 'Image',
                 '__SUB_RESOURCES__': [], '__EXT_RESOURCES__': [],
                 '__RESOURCE__': {'storage': {'width': image.width, 'height': image.height,
                 'use_mipmaps': False, 'format': 'RGB8', 'data': list(image.tobytes())}}}

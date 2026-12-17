@@ -52,9 +52,16 @@ def custom_task(project):
         resource['__PATH__'] = ('res://robot.jscn' if resource['__TYPE__'] == 'PackedScene'
                                 else 'res://terrain.jres')
     for node in world['__NODES__']:
-        node['properties']['script'] = None
-        if 'source_path' in node['properties']:
-            node['properties']['source_path'] = ''
+        props = node.get('properties')
+        if isinstance(props, dict):
+            props['script'] = None
+            if 'source_path' in props:
+                props['source_path'] = ''
+        root_overrides = node.get('overrides', {}).get('.')
+        if isinstance(root_overrides, dict):
+            root_overrides['script'] = None
+            if 'source_path' in root_overrides:
+                root_overrides['source_path'] = ''
         if node['type'] == 'Robot3D':
             node['name'] = 'walker'
     world['__NODES__'][0]['name'] = 'world'

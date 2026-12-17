@@ -797,8 +797,12 @@ sys.modules["torch"] = None
 from examples.go1.tools.evaluate_velocity_policy import _group_gait_metrics
 assert callable(_group_gait_metrics)
 """
+    cmd = [sys.executable]
+    if sys.flags.no_site:
+        cmd.append("-S")
+    cmd.extend(["-c", source])
     result = subprocess.run(
-        [sys.executable, "-c", source],
+        cmd,
         cwd=REPO_ROOT,
         env=os.environ.copy(),
         text=True,

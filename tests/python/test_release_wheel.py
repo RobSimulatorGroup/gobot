@@ -88,14 +88,16 @@ class ReleaseWheelTests(unittest.TestCase):
         project.mkdir()
         mesh = "assets/project/assets/link.STL"
         (project / "world.jscn").write_text(json.dumps({
+            "__VERSION__": 1,
             "__EXT_RESOURCES__": [{"__PATH__": "res://" + mesh}]
         }))
         archive = self.root / "deployment.zip"
         with ZipFile(archive, "w") as bundle:
             bundle.writestr("assets/policy/config.json",
                             '{"scene_path": "res://world.jscn", "motion_file": "motion.npz"}')
+            bundle.writestr("assets/project/world.jscn", json.dumps({"__VERSION__": 1}))
             for name in ("assets/policy/policy.pt", "assets/project/motion.npz",
-                         "assets/project/world.jscn", "assets/project/project.gobot"):
+                         "assets/project/project.gobot"):
                 bundle.writestr(name, b"fixture")
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             ensure_assets(project, archive.as_uri(), "0" * 64)

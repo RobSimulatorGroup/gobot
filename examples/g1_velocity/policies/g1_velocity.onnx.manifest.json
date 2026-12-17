@@ -8209,7 +8209,7 @@
     "training_backend": "mujoco_warp_cuda_graph",
     "training_profile": "balanced",
     "training_robot_digest": "5f57342388e5a0393239e4889e6e2f0dac1ee1a077b6bfead4abb371d84546a9",
-    "training_scene_digest": "sha256:093cdbc9027125d1f7e04e30785fce9ae90aba4674c397066be5b70b824e86dd"
+    "training_scene_digest": "sha256:e50fa53e984995045d7d7cf7d61f34c9ca7360297cb25d25ec3f8c2db0627149"
   },
   "format_version": 1,
   "joint_names": [
@@ -8591,7 +8591,7 @@
     "version": "gobot_velocity_v1"
   },
   "scene": {
-    "digest": "sha256:bd2e13711503a0ad5600173e6fc3246b2fe63e66366067c4b20ed3691ecc5efe",
+    "digest": "sha256:50750187968b91a119329c2f49df9d6b92341475ab754982ccf56a418cb3fe2b",
     "path": "res://g1_velocity_scene.jscn"
   },
   "simulation": {

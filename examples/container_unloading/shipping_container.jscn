@@ -1,5 +1,5 @@
 {
-  "__VERSION__": 3, "__TYPE__": "PackedScene", "__META_TYPE__": "SCENE",
+  "__VERSION__": 1, "__TYPE__": "PackedScene", "__META_TYPE__": "SCENE",
   "__EXT_RESOURCES__": [
     {"__ID__": "fold", "__TYPE__": "ArrayMesh", "__PATH__": "res://meshes/corrugated_panel.stl"}
   ],

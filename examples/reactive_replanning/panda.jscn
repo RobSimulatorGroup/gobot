@@ -1,5 +1,5 @@
 {
-  "__VERSION__": 3,
+  "__VERSION__": 1,
   "__TYPE__": "PackedScene",
   "__META_TYPE__": "SCENE",
   "__EXT_RESOURCES__": [
@@ -206,12 +206,33 @@
         "parent_link": "panda_link0",
         "child_link": "panda_link1",
         "joint_type": "Revolute",
-        "axis": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0, 0, 1]}},
-        "position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0.0, 0.0, 0.333]}},
+        "axis": {
+          "matrix_data": {
+            "rows": 3,
+            "cols": 1,
+            "storage": [
+              0,
+              0,
+              1
+            ]
+          }
+        },
+        "position": {
+          "matrix_data": {
+            "rows": 3,
+            "cols": 1,
+            "storage": [
+              0.0,
+              0.0,
+              0.333
+            ]
+          }
+        },
         "effort_limit": 87.0,
         "lower_limit": -2.9671,
         "upper_limit": 2.9671,
-        "velocity_limit": 2.175
+        "velocity_limit": 2.175,
+        "motion_reference_position": -0.90164361
       }
     },
     {
@@ -260,12 +281,33 @@
         "parent_link": "panda_link1",
         "child_link": "panda_link2",
         "joint_type": "Revolute",
-        "axis": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0, 0, 1]}},
-        "rotation_degrees": {"matrix_data": {"rows": 3, "cols": 1, "storage": [-90.0, 0.0, 0.0]}},
+        "axis": {
+          "matrix_data": {
+            "rows": 3,
+            "cols": 1,
+            "storage": [
+              0,
+              0,
+              1
+            ]
+          }
+        },
+        "rotation_degrees": {
+          "matrix_data": {
+            "rows": 3,
+            "cols": 1,
+            "storage": [
+              -90.0,
+              0.0,
+              0.0
+            ]
+          }
+        },
         "effort_limit": 87.0,
         "lower_limit": -1.8326,
         "upper_limit": 1.8326,
-        "velocity_limit": 2.175
+        "velocity_limit": 2.175,
+        "motion_reference_position": 0.54009073
       }
     },
     {
@@ -307,13 +349,44 @@
         "parent_link": "panda_link2",
         "child_link": "panda_link3",
         "joint_type": "Revolute",
-        "axis": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0, 0, 1]}},
-        "position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0.0, -0.316, 0.0]}},
-        "rotation_degrees": {"matrix_data": {"rows": 3, "cols": 1, "storage": [90.0, 0.0, 0.0]}},
+        "axis": {
+          "matrix_data": {
+            "rows": 3,
+            "cols": 1,
+            "storage": [
+              0,
+              0,
+              1
+            ]
+          }
+        },
+        "position": {
+          "matrix_data": {
+            "rows": 3,
+            "cols": 1,
+            "storage": [
+              0.0,
+              -0.316,
+              0.0
+            ]
+          }
+        },
+        "rotation_degrees": {
+          "matrix_data": {
+            "rows": 3,
+            "cols": 1,
+            "storage": [
+              90.0,
+              0.0,
+              0.0
+            ]
+          }
+        },
         "effort_limit": 87.0,
         "lower_limit": -2.9671,
         "upper_limit": 2.9671,
-        "velocity_limit": 2.175
+        "velocity_limit": 2.175,
+        "motion_reference_position": 0.29602719
       }
     },
     {
@@ -375,13 +448,44 @@
         "parent_link": "panda_link3",
         "child_link": "panda_link4",
         "joint_type": "Revolute",
-        "axis": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0, 0, 1]}},
-        "position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0.0825, 0.0, 0.0]}},
-        "rotation_degrees": {"matrix_data": {"rows": 3, "cols": 1, "storage": [90.0, 0.0, 0.0]}},
+        "axis": {
+          "matrix_data": {
+            "rows": 3,
+            "cols": 1,
+            "storage": [
+              0,
+              0,
+              1
+            ]
+          }
+        },
+        "position": {
+          "matrix_data": {
+            "rows": 3,
+            "cols": 1,
+            "storage": [
+              0.0825,
+              0.0,
+              0.0
+            ]
+          }
+        },
+        "rotation_degrees": {
+          "matrix_data": {
+            "rows": 3,
+            "cols": 1,
+            "storage": [
+              90.0,
+              0.0,
+              0.0
+            ]
+          }
+        },
         "effort_limit": 87.0,
         "lower_limit": -3.1416,
         "upper_limit": 0.0,
-        "velocity_limit": 2.175
+        "velocity_limit": 2.175,
+        "motion_reference_position": -1.98308261
       }
     },
     {
@@ -443,13 +547,44 @@
         "parent_link": "panda_link4",
         "child_link": "panda_link5",
         "joint_type": "Revolute",
-        "axis": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0, 0, 1]}},
-        "position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [-0.0825, 0.384, 0.0]}},
-        "rotation_degrees": {"matrix_data": {"rows": 3, "cols": 1, "storage": [-90.0, 0.0, 0.0]}},
+        "axis": {
+          "matrix_data": {
+            "rows": 3,
+            "cols": 1,
+            "storage": [
+              0,
+              0,
+              1
+            ]
+          }
+        },
+        "position": {
+          "matrix_data": {
+            "rows": 3,
+            "cols": 1,
+            "storage": [
+              -0.0825,
+              0.384,
+              0.0
+            ]
+          }
+        },
+        "rotation_degrees": {
+          "matrix_data": {
+            "rows": 3,
+            "cols": 1,
+            "storage": [
+              -90.0,
+              0.0,
+              0.0
+            ]
+          }
+        },
         "effort_limit": 12.0,
         "lower_limit": -2.9671,
         "upper_limit": 2.9671,
-        "velocity_limit": 2.61
+        "velocity_limit": 2.61,
+        "motion_reference_position": -0.24949761
       }
     },
     {
@@ -470,12 +605,33 @@
         "parent_link": "panda_link5",
         "child_link": "panda_link6",
         "joint_type": "Revolute",
-        "axis": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0, 0, 1]}},
-        "rotation_degrees": {"matrix_data": {"rows": 3, "cols": 1, "storage": [90.0, 0.0, 0.0]}},
+        "axis": {
+          "matrix_data": {
+            "rows": 3,
+            "cols": 1,
+            "storage": [
+              0,
+              0,
+              1
+            ]
+          }
+        },
+        "rotation_degrees": {
+          "matrix_data": {
+            "rows": 3,
+            "cols": 1,
+            "storage": [
+              90.0,
+              0.0,
+              0.0
+            ]
+          }
+        },
         "effort_limit": 12.0,
         "lower_limit": -0.0873,
         "upper_limit": 3.8223,
-        "velocity_limit": 2.61
+        "velocity_limit": 2.61,
+        "motion_reference_position": 2.48865601
       }
     },
     {
@@ -537,13 +693,44 @@
         "parent_link": "panda_link6",
         "child_link": "panda_link7",
         "joint_type": "Revolute",
-        "axis": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0, 0, 1]}},
-        "position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0.088, 0.0, 0.0]}},
-        "rotation_degrees": {"matrix_data": {"rows": 3, "cols": 1, "storage": [90.0, 0.0, 0.0]}},
+        "axis": {
+          "matrix_data": {
+            "rows": 3,
+            "cols": 1,
+            "storage": [
+              0,
+              0,
+              1
+            ]
+          }
+        },
+        "position": {
+          "matrix_data": {
+            "rows": 3,
+            "cols": 1,
+            "storage": [
+              0.088,
+              0.0,
+              0.0
+            ]
+          }
+        },
+        "rotation_degrees": {
+          "matrix_data": {
+            "rows": 3,
+            "cols": 1,
+            "storage": [
+              90.0,
+              0.0,
+              0.0
+            ]
+          }
+        },
         "effort_limit": 12.0,
         "lower_limit": -2.9671,
         "upper_limit": 2.9671,
-        "velocity_limit": 2.61
+        "velocity_limit": 2.61,
+        "motion_reference_position": -2.80229686
       }
     },
     {
