@@ -185,7 +185,7 @@
                         "rows": 3,
                         "storage": [
                             0,
-                            -0,
+                            0,
                             0
                         ]
                     }
@@ -204,7 +204,8 @@
                 "script": null,
                 "upper_limit": 2.4000000953674316,
                 "velocity_limit": 20,
-                "visible": true
+                "visible": true,
+                "motion_reference_position": 0
             },
             "type": "Joint3D"
         },
@@ -440,7 +441,7 @@
                         "rows": 3,
                         "storage": [
                             0,
-                            -0,
+                            0,
                             0
                         ]
                     }
@@ -459,7 +460,8 @@
                 "script": null,
                 "upper_limit": 0,
                 "velocity_limit": 20,
-                "visible": true
+                "visible": true,
+                "motion_reference_position": 0
             },
             "type": "Joint3D"
         },
@@ -791,5 +793,5 @@
         }
     ],
     "__TYPE__": "PackedScene",
-    "__VERSION__": 3
+    "__VERSION__": 1
 }

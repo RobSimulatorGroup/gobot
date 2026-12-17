@@ -1,5 +1,5 @@
 {
-  "__VERSION__": 3, "__TYPE__": "PackedScene", "__META_TYPE__": "SCENE",
+  "__VERSION__": 1, "__TYPE__": "PackedScene", "__META_TYPE__": "SCENE",
   "__EXT_RESOURCES__": [
     {"__ID__": "robot", "__TYPE__": "PackedScene", "__PATH__": "res://m10ia.jscn"},
     {"__ID__": "play", "__TYPE__": "PythonScript", "__PATH__": "res://play.py"},
@@ -71,7 +71,7 @@
   ],
   "__NODES__": [
     {"name": "ContainerUnloading", "type": "Node3D", "parent": -1, "properties": {"script": "ExtResource(play)"}},
-    {"name": "M10iA", "type": "Robot3D", "parent": 0, "properties": {}, "instance": "ExtResource(robot)"},
+    {"name": "M10iA", "type": "Robot3D", "parent": 0, "instance": "ExtResource(robot)"},
     {"name": "Port1", "type": "Node3D", "parent": 0, "properties": {"position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [1.25, 0.465, 0.18]}}}},
     {"name": "Carton", "type": "MeshInstance3D", "parent": 2, "properties": {"mesh": "SubResource(Port1Mesh)", "surface_color": {"red": 0.62, "green": 0.4, "blue": 0.22, "alpha": 1}, "position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0, 0, 0]}}, "rotation_degrees": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0, 0, 0]}}}},
     {"name": "Port1_CartonCollider", "type": "CollisionShape3D", "parent": 2, "properties": {"shape": "SubResource(Port1Shape)", "position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0, 0, 0]}}}},
@@ -148,7 +148,7 @@
     {"name": "CartonMark", "type": "MeshInstance3D", "parent": 38, "properties": {"mesh": "SubResource(CartonMarkMesh)", "surface_color": {"red": 0.64, "green": 0.25, "blue": 0.17, "alpha": 1}, "position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [-0.2865, -0.12, 0.032]}}}},
     {"name": "LotStripe", "type": "MeshInstance3D", "parent": 44, "properties": {"mesh": "SubResource(LotStripeMesh)", "surface_color": {"red": 0.28, "green": 0.36, "blue": 0.41, "alpha": 1}, "position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [-0.2865, -0.12, 0.065]}}}},
     {"name": "CartonMark", "type": "MeshInstance3D", "parent": 44, "properties": {"mesh": "SubResource(CartonMarkMesh)", "surface_color": {"red": 0.64, "green": 0.25, "blue": 0.17, "alpha": 1}, "position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [-0.2865, -0.12, 0.032]}}}},
-    {"name": "ShippingContainer", "type": "Node3D", "parent": 0, "properties": {"position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [-1.4, 0.385, -0.027]}}}, "instance": "ExtResource(container)"},
+    {"name": "ShippingContainer", "type": "Node3D", "parent": 0, "instance": "ExtResource(container)", "overrides": {".": {"position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [-1.4, 0.385, -0.027]}}}}},
     {"name": "LoadingApron", "type": "MeshInstance3D", "parent": 0, "properties": {"mesh": "SubResource(LoadingApronMesh)", "surface_color": {"red": 0.29, "green": 0.33, "blue": 0.34, "alpha": 1}, "position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [-3.2, 0.385, -0.157]}}}},
     {"name": "ArmMount", "type": "MeshInstance3D", "parent": 0, "properties": {"mesh": "SubResource(ArmMountMesh)", "surface_color": {"red": 0.23, "green": 0.24, "blue": 0.24, "alpha": 1}, "position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0, 0, -0.0135]}}}},
     {"name": "StackPallet", "type": "MeshInstance3D", "parent": 0, "properties": {"mesh": "SubResource(StackPalletMesh)", "surface_color": {"red": 0.5, "green": 0.36, "blue": 0.21, "alpha": 1}, "position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [1.25, 0, -0.01475]}}}},

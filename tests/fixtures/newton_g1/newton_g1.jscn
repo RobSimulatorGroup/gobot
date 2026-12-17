@@ -59,45 +59,47 @@
             "instance": "ExtResource(2_robot)",
             "name": "g1",
             "parent": 0,
-            "properties": {
-                "mode": "Motion",
-                "position": {
-                    "matrix_data": {
-                        "cols": 1,
-                        "rows": 3,
-                        "storage": [
-                            0,
-                            0,
-                            0.76
-                        ]
-                    }
-                },
-                "rotation_degrees": {
-                    "matrix_data": {
-                        "cols": 1,
-                        "rows": 3,
-                        "storage": [
-                            0,
-                            0,
-                            90
-                        ]
-                    }
-                },
-                "scale": {
-                    "matrix_data": {
-                        "cols": 1,
-                        "rows": 3,
-                        "storage": [
-                            1,
-                            1,
-                            1
-                        ]
-                    }
-                },
-                "script": null,
-                "visible": true
-            },
-            "type": "Robot3D"
+            "type": "Robot3D",
+            "overrides": {
+                ".": {
+                    "mode": "Motion",
+                    "position": {
+                        "matrix_data": {
+                            "cols": 1,
+                            "rows": 3,
+                            "storage": [
+                                0,
+                                0,
+                                0.76
+                            ]
+                        }
+                    },
+                    "rotation_degrees": {
+                        "matrix_data": {
+                            "cols": 1,
+                            "rows": 3,
+                            "storage": [
+                                0,
+                                0,
+                                90
+                            ]
+                        }
+                    },
+                    "scale": {
+                        "matrix_data": {
+                            "cols": 1,
+                            "rows": 3,
+                            "storage": [
+                                1,
+                                1,
+                                1
+                            ]
+                        }
+                    },
+                    "script": null,
+                    "visible": true
+                }
+            }
         },
         {
             "name": "ground_visual",
@@ -246,5 +248,5 @@
         }
     ],
     "__TYPE__": "PackedScene",
-    "__VERSION__": 3
+    "__VERSION__": 1
 }

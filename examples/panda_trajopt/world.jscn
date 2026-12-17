@@ -1,5 +1,5 @@
 {
-  "__VERSION__": 3,
+  "__VERSION__": 1,
   "__TYPE__": "PackedScene",
   "__META_TYPE__": "SCENE",
   "__EXT_RESOURCES__": [
@@ -110,7 +110,6 @@
       "name": "panda",
       "parent": 0,
       "type": "Robot3D",
-      "properties": {},
       "instance": "ExtResource(panda)"
     },
     {
