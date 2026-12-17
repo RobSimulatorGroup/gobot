@@ -327,6 +327,11 @@ private:
         bool operator==(const RepairPlanDisplayCacheKey& other) const = default;
     };
 
+    static RepairPlanDisplayCacheKey BuildRepairPlanDisplayCacheKey(
+            const Node* instance_root,
+            std::uint64_t scene_version,
+            std::size_t unresolved_override_count);
+
     bool open_rebind_popup_{false};
     NodePath rebind_old_target_;
     std::string rebind_old_property_;

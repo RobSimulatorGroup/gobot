@@ -1030,7 +1030,7 @@ OverrideRepairApplyResult EditorInspector::ApplySafeRepairPlan(
     return ApplyPreparedOverrideRepairPlan(instance_root, fresh_plan, context);
 }
 
-const OverrideRepairPlan& EditorInspector::EnsureRepairPlanDisplayCache(
+EditorInspector::RepairPlanDisplayCacheKey EditorInspector::BuildRepairPlanDisplayCacheKey(
         const Node* instance_root,
         std::uint64_t scene_version,
         std::size_t unresolved_override_count) {
@@ -1050,6 +1050,15 @@ const OverrideRepairPlan& EditorInspector::EnsureRepairPlanDisplayCache(
             }
         }
     }
+    return key;
+}
+
+const OverrideRepairPlan& EditorInspector::EnsureRepairPlanDisplayCache(
+        const Node* instance_root,
+        std::uint64_t scene_version,
+        std::size_t unresolved_override_count) {
+    const RepairPlanDisplayCacheKey key =
+            BuildRepairPlanDisplayCacheKey(instance_root, scene_version, unresolved_override_count);
 
     if (!repair_plan_cache_valid_ || repair_plan_cache_key_ != key) {
         repair_plan_cache_ = BuildOverrideRepairPlan(instance_root);
@@ -1076,24 +1085,9 @@ void EditorInspector::OpenApplySafeRepairsModal(
     apply_safe_modal_open_ = true;
 
     // Keep display cache synchronized with the freshly rebuilt modal plan without double-building.
-    RepairPlanDisplayCacheKey key;
-    if (instance_root != nullptr) {
-        key.instance_id = instance_root->GetInstanceId();
-        key.scene_version = scene_version;
-        key.override_count = instance_root->GetPropertyOverrides().size();
-        key.unresolved_override_count = CountNonAppliedOverridesForInspector(instance_root);
-        key.attachment_count = instance_root->GetUnresolvedInstanceAttachments().size();
-        if (const Ref<PackedScene> inst_scene = instance_root->GetSceneInstance(); inst_scene.IsValid()) {
-            key.scene_instance_ptr = inst_scene.Get();
-            key.scene_instance_revision = inst_scene->GetRevision();
-            if (const Ref<SceneState> inst_state = inst_scene->GetState(); inst_state.IsValid()) {
-                key.scene_instance_state_ptr = inst_state.Get();
-                key.scene_instance_state_revision = inst_state->GetRevision();
-            }
-        }
-    }
     repair_plan_cache_ = modal_repair_plan_;
-    repair_plan_cache_key_ = key;
+    repair_plan_cache_key_ = BuildRepairPlanDisplayCacheKey(
+            instance_root, scene_version, CountNonAppliedOverridesForInspector(instance_root));
     repair_plan_cache_valid_ = true;
     ++repair_plan_cache_rebuilds_;
 }
@@ -1114,23 +1108,8 @@ OverrideRepairApplyResult EditorInspector::ConfirmApplySafeRepairsModal(
         // Force-rebuild fresh plan and keep modal open so the user reviews the updated actions.
         modal_repair_plan_ = BuildOverrideRepairPlan(instance_root);
         repair_plan_cache_ = modal_repair_plan_;
-        RepairPlanDisplayCacheKey key;
-        if (instance_root != nullptr) {
-            key.instance_id = instance_root->GetInstanceId();
-            key.scene_version = scene_version;
-            key.override_count = instance_root->GetPropertyOverrides().size();
-            key.unresolved_override_count = CountNonAppliedOverridesForInspector(instance_root);
-            key.attachment_count = instance_root->GetUnresolvedInstanceAttachments().size();
-            if (const Ref<PackedScene> inst_scene = instance_root->GetSceneInstance(); inst_scene.IsValid()) {
-                key.scene_instance_ptr = inst_scene.Get();
-                key.scene_instance_revision = inst_scene->GetRevision();
-                if (const Ref<SceneState> inst_state = inst_scene->GetState(); inst_state.IsValid()) {
-                    key.scene_instance_state_ptr = inst_state.Get();
-                    key.scene_instance_state_revision = inst_state->GetRevision();
-                }
-            }
-        }
-        repair_plan_cache_key_ = key;
+        repair_plan_cache_key_ = BuildRepairPlanDisplayCacheKey(
+                instance_root, scene_version, CountNonAppliedOverridesForInspector(instance_root));
         repair_plan_cache_valid_ = true;
         ++repair_plan_cache_rebuilds_;
         modal_error_notice_.clear();
