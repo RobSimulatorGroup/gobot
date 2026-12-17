@@ -3913,3 +3913,328 @@ TEST(TestEditorInteractions,
     tree->Finalize();
     Object::Delete(tree);
 }
+
+TEST(TestEditorInteractions, scene_tree_badges_and_narrow_row_layout_avoid_overlap) {
+    using namespace gobot;
+
+    // 1. Badge policy: restrained Godot/Unity style — no "Instance" / "Nested Instance" / "Inherited"
+    //    text pills next to node names; compact right-aligned Override (pencil + count), Warning (alert
+    //    icon), and Local (+) indicators with detailed hover summaries.
+    {
+        SceneTreeNodeDisplayInfo inherited_plain;
+        inherited_plain.is_inherited = true;
+        inherited_plain.is_inside_instance = true;
+        inherited_plain.source_scene_path = "res://g1.jscn";
+        EXPECT_TRUE(SceneEditorPanel::BuildNodeBadges(inherited_plain, false).empty());
+
+        SceneTreeNodeDisplayInfo inherited_overridden = inherited_plain;
+        inherited_overridden.direct_override_count = 2;
+        inherited_overridden.direct_rejected_override_count = 1;
+        inherited_overridden.override_summaries = {"drive_stiffness", "drive_damping"};
+        inherited_overridden.warning_summaries = {"lower_limit (rejected)"};
+        const auto overridden_badges = SceneEditorPanel::BuildNodeBadges(inherited_overridden, false);
+        ASSERT_EQ(overridden_badges.size(), 2u);
+        EXPECT_EQ(overridden_badges[0].kind, SceneTreeBadgeKind::Override);
+        EXPECT_FALSE(overridden_badges[0].icon.empty());
+        EXPECT_EQ(overridden_badges[0].text, "2");
+        EXPECT_EQ(overridden_badges[0].tooltip_lines.size(), 2u);
+        EXPECT_EQ(overridden_badges[1].kind, SceneTreeBadgeKind::Warning);
+        EXPECT_FALSE(overridden_badges[1].icon.empty());
+        EXPECT_TRUE(overridden_badges[1].text.empty());  // Single warning renders as clean icon only.
+        EXPECT_FALSE(overridden_badges[1].tooltip_title.empty());
+        EXPECT_EQ(overridden_badges[1].tooltip_lines.size(), 1u);
+
+        // Inherited nested instance without overrides/warnings uses right-side open-scene icon only.
+        SceneTreeNodeDisplayInfo inherited_nested = inherited_plain;
+        inherited_nested.is_instance_root = true;
+        inherited_nested.source_scene_path = "res://hand.jscn";
+        EXPECT_TRUE(SceneEditorPanel::BuildNodeBadges(inherited_nested, false).empty());
+
+        // Plain outermost instance root without overrides/warnings also emits 0 text badges.
+        SceneTreeNodeDisplayInfo plain_outermost_root;
+        plain_outermost_root.is_instance_root = true;
+        plain_outermost_root.is_outermost_instance_root = true;
+        plain_outermost_root.source_scene_path = "res://g1.jscn";
+        EXPECT_TRUE(SceneEditorPanel::BuildNodeBadges(plain_outermost_root, false).empty());
+
+        // Outermost instance root with overrides and multiple warnings emits Override + Warning only.
+        SceneTreeNodeDisplayInfo outermost_root = plain_outermost_root;
+        outermost_root.subtree_override_count = 7;
+        outermost_root.override_summaries = {"position", "rotation"};
+        outermost_root.unresolved_override_count = 1;
+        outermost_root.rejected_override_count = 1;
+        outermost_root.warning_summaries = {"Missing.pos (unresolved)", "Joint.damping (rejected)"};
+        const auto root_badges = SceneEditorPanel::BuildNodeBadges(outermost_root, false);
+        ASSERT_EQ(root_badges.size(), 2u);
+        EXPECT_EQ(root_badges[0].kind, SceneTreeBadgeKind::Override);
+        EXPECT_FALSE(root_badges[0].icon.empty());
+        EXPECT_EQ(root_badges[0].text, "7");
+        ASSERT_EQ(root_badges[0].tooltip_lines.size(), 3u);
+        EXPECT_EQ(root_badges[0].tooltip_lines.back(), "... and 5 more");
+        EXPECT_EQ(root_badges[1].kind, SceneTreeBadgeKind::Warning);
+        EXPECT_FALSE(root_badges[1].icon.empty());
+        EXPECT_EQ(root_badges[1].text, "2");
+        EXPECT_EQ(root_badges[1].tooltip_lines.size(), 2u);
+        EXPECT_TRUE(SceneEditorPanel::BuildNodeBadges(outermost_root, true).empty());
+
+        // Local child inside instance gets a subtle icon-only '+' indicator.
+        SceneTreeNodeDisplayInfo local_child;
+        local_child.is_local_child = true;
+        local_child.is_inside_instance = true;
+        local_child.enclosing_instance_name = "g1";
+        const auto local_badges = SceneEditorPanel::BuildNodeBadges(local_child, false);
+        ASSERT_EQ(local_badges.size(), 1u);
+        EXPECT_EQ(local_badges[0].kind, SceneTreeBadgeKind::Local);
+        EXPECT_FALSE(local_badges[0].icon.empty());
+        EXPECT_TRUE(local_badges[0].text.empty());
+    }
+
+    // 2. Pure row layout math: right-aligned status indicators + fixed right buttons,
+    //    ellipsis truncation, badge priority, zero overlap.
+    {
+        SceneTreeRowLayoutInput narrow_long;
+        narrow_long.name_start_x = 120.0f;
+        narrow_long.row_end_x = 260.0f;
+        narrow_long.full_name_width = 180.0f;
+        narrow_long.min_name_width = 40.0f;
+        narrow_long.item_spacing_x = 8.0f;
+        narrow_long.badge_spacing_x = 4.0f;
+        narrow_long.button_width = 22.0f;
+        narrow_long.button_spacing_x = 4.0f;
+        narrow_long.has_visibility_button = true;
+
+        const SceneTreeRowLayout layout = SceneEditorPanel::ComputeNodeRowLayout(narrow_long);
+        EXPECT_FLOAT_EQ(layout.visibility_button_x, 238.0f);
+        EXPECT_FLOAT_EQ(layout.actions_left_x, 238.0f);
+        EXPECT_FLOAT_EQ(layout.content_max_x, 230.0f);
+        EXPECT_FLOAT_EQ(layout.name_max_x, 230.0f);
+        EXPECT_TRUE(layout.name_truncated);
+        EXPECT_FLOAT_EQ(layout.name_width, 110.0f);
+        EXPECT_LE(layout.content_end_x, layout.name_max_x);
+        EXPECT_LT(layout.content_end_x, layout.actions_left_x);
+
+        // Wide row places status indicators flush right before actions, never glued to short node name.
+        SceneTreeRowLayoutInput wide_with_badges = narrow_long;
+        wide_with_badges.name_start_x = 60.0f;
+        wide_with_badges.row_end_x = 340.0f;
+        wide_with_badges.full_name_width = 24.0f;
+        wide_with_badges.has_open_instance_button = true;
+        wide_with_badges.badge_kinds = {SceneTreeBadgeKind::Override, SceneTreeBadgeKind::Warning};
+        wide_with_badges.badge_widths = {34.0f, 18.0f};
+        // vis=318, open=292, actions_left=292, content_max=284.
+        // badges cluster = 34 + 4 + 18 = 56 => badges_left = 228, xs = [228, 266], name_max = 220.
+        const SceneTreeRowLayout wide_layout = SceneEditorPanel::ComputeNodeRowLayout(wide_with_badges);
+        ASSERT_EQ(wide_layout.visible_badge_indices.size(), 2u);
+        ASSERT_EQ(wide_layout.visible_badge_xs.size(), 2u);
+        EXPECT_FLOAT_EQ(wide_layout.badges_left_x, 228.0f);
+        EXPECT_FLOAT_EQ(wide_layout.visible_badge_xs[0], 228.0f);
+        EXPECT_FLOAT_EQ(wide_layout.visible_badge_xs[1], 266.0f);
+        EXPECT_FLOAT_EQ(wide_layout.visible_badge_xs[1] + 18.0f, wide_layout.content_max_x);
+        EXPECT_FLOAT_EQ(wide_layout.name_max_x, 220.0f);
+        EXPECT_FALSE(wide_layout.name_truncated);
+        EXPECT_FLOAT_EQ(wide_layout.content_end_x, 84.0f);
+        EXPECT_LT(wide_layout.content_end_x, wide_layout.badges_left_x);
+
+        // Tight row with Local + Override + Warning prioritizes Warning over lower-priority badges.
+        SceneTreeRowLayoutInput tight_badges = narrow_long;
+        tight_badges.name_start_x = 80.0f;
+        tight_badges.has_open_instance_button = true;
+        tight_badges.has_script_button = true;
+        tight_badges.badge_kinds = {
+                SceneTreeBadgeKind::Local,
+                SceneTreeBadgeKind::Override,
+                SceneTreeBadgeKind::Warning};
+        tight_badges.badge_widths = {18.0f, 36.0f, 20.0f};
+        // row_end=260, 3 buttons => vis=238, open=212, script=186, content_max=178, avail=98.
+        // badge_budget = 98 - 40 - 8 = 50.
+        // Priority order: Warning (20 <= 50, kept), Override (4 + 36 = 40 -> 60 > 50, skipped),
+        // Local (4 + 18 = 22 -> 42 <= 50, kept). Display order preserved: [0 (Local), 2 (Warning)].
+        const SceneTreeRowLayout tight_layout = SceneEditorPanel::ComputeNodeRowLayout(tight_badges);
+        EXPECT_FLOAT_EQ(tight_layout.visibility_button_x, 238.0f);
+        EXPECT_FLOAT_EQ(tight_layout.open_instance_button_x, 212.0f);
+        EXPECT_FLOAT_EQ(tight_layout.script_button_x, 186.0f);
+        ASSERT_EQ(tight_layout.visible_badge_indices.size(), 2u);
+        EXPECT_EQ(tight_layout.visible_badge_indices[0], 0u);
+        EXPECT_EQ(tight_layout.visible_badge_indices[1], 2u);
+        ASSERT_EQ(tight_layout.visible_badge_xs.size(), 2u);
+        EXPECT_FLOAT_EQ(tight_layout.badges_left_x, 136.0f);
+        EXPECT_FLOAT_EQ(tight_layout.visible_badge_xs[0], 136.0f);
+        EXPECT_FLOAT_EQ(tight_layout.visible_badge_xs[1], 158.0f);
+        EXPECT_FLOAT_EQ(tight_layout.name_max_x, 128.0f);
+        EXPECT_TRUE(tight_layout.name_truncated);
+        EXPECT_LE(tight_layout.content_end_x, tight_layout.name_max_x);
+        EXPECT_LT(tight_layout.content_end_x, tight_layout.badges_left_x);
+
+        // Extreme collapse: name_start_x past content_max_x degrades safely with zero name width and no badges.
+        SceneTreeRowLayoutInput collapsed = tight_badges;
+        collapsed.name_start_x = 210.0f;
+        const SceneTreeRowLayout collapsed_layout = SceneEditorPanel::ComputeNodeRowLayout(collapsed);
+        EXPECT_FLOAT_EQ(collapsed_layout.name_width, 0.0f);
+        EXPECT_TRUE(collapsed_layout.visible_badge_indices.empty());
+        EXPECT_TRUE(collapsed_layout.visible_badge_xs.empty());
+        EXPECT_TRUE(collapsed_layout.name_truncated);
+    }
+
+    // 3. Headless ImGui draw inside a narrow panel (220px) with deeply nested inherited robot nodes.
+    ProjectSettings settings;
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>(false);
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+
+    auto g1_scene = MakeRef<PackedScene>();
+    {
+        auto* g1_src = Object::New<Robot3D>();
+        g1_src->SetName("g1");
+        auto* arm = Object::New<Node3D>();
+        arm->SetName("right_shoulder_yaw_link");
+        g1_src->AddChild(arm);
+        auto* visual = Object::New<Node3D>();
+        visual->SetName("right_shoulder_yaw_link_visual_60");
+        arm->AddChild(visual);
+        auto* wrist = Object::New<Node3D>();
+        wrist->SetName("right_wrist_roll_joint");
+        arm->AddChild(wrist);
+        auto* imu = Object::New<Node3D>();
+        imu->SetName("imu");
+        g1_src->AddChild(imu);
+
+        ASSERT_TRUE(g1_scene->Pack(g1_src));
+        g1_scene->SetPath("res://g1_layout_test.jscn", true);
+        Object::Delete(g1_src);
+    }
+
+    Node* world = editor->GetEditedSceneRoot();
+    ASSERT_NE(world, nullptr);
+    Node* g1_inst = g1_scene->Instantiate();
+    ASSERT_NE(g1_inst, nullptr);
+    g1_inst->SetSceneInstance(g1_scene);
+    world->AddChild(g1_inst);
+
+    Node* visual_node = g1_inst->GetNodeOrNull(NodePath("right_shoulder_yaw_link/right_shoulder_yaw_link_visual_60"));
+    Node* wrist_node = g1_inst->GetNodeOrNull(NodePath("right_shoulder_yaw_link/right_wrist_roll_joint"));
+    Node* imu_node = g1_inst->GetNodeOrNull(NodePath("imu"));
+    ASSERT_NE(visual_node, nullptr);
+    ASSERT_NE(wrist_node, nullptr);
+    ASSERT_NE(imu_node, nullptr);
+
+    // Add a direct override on wrist_node and a local child under g1_inst.
+    g1_inst->SetPropertyOverride(
+            NodePath("right_shoulder_yaw_link/right_wrist_roll_joint"),
+            "position",
+            Variant(Vector3(1.0, 2.0, 3.0)));
+    auto* local_cam = Object::New<Node3D>();
+    local_cam->SetName("local_debug_camera");
+    g1_inst->AddChild(local_cam);
+
+    {
+        auto* panel = Object::New<SceneEditorPanel>();
+        ImGuiIO& io = ImGui::GetIO();
+        io.DisplaySize = ImVec2(800.0f, 600.0f);
+        unsigned char* font_pixels = nullptr;
+        int font_w = 0;
+        int font_h = 0;
+        io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_w, &font_h);
+
+        // Selecting a deep node triggers pending_reveal_node_ so g1_inst expands automatically in OnImGui.
+        editor->SetSelected(visual_node);
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+        ImGui::SetNextWindowSize(ImVec2(220.0f, 500.0f));
+        panel->OnImGui();
+        ImGui::EndFrame();
+
+        SceneTreeRowLayout g1_layout{};
+        SceneTreeRowLayout visual_layout{};
+        SceneTreeRowLayout wrist_layout{};
+        SceneTreeRowLayout imu_layout{};
+        SceneTreeRowLayout local_layout{};
+        ASSERT_TRUE(panel->TryGetLastRenderedNodeRowLayout(g1_inst->GetInstanceId(), &g1_layout));
+        ASSERT_TRUE(panel->TryGetLastRenderedNodeRowLayout(visual_node->GetInstanceId(), &visual_layout));
+        ASSERT_TRUE(panel->TryGetLastRenderedNodeRowLayout(wrist_node->GetInstanceId(), &wrist_layout));
+        ASSERT_TRUE(panel->TryGetLastRenderedNodeRowLayout(imu_node->GetInstanceId(), &imu_layout));
+        ASSERT_TRUE(panel->TryGetLastRenderedNodeRowLayout(local_cam->GetInstanceId(), &local_layout));
+
+        // DescribeNode captures detailed override summaries for hover tooltips.
+        const SceneTreeNodeDisplayInfo g1_info = SceneEditorPanel::DescribeNode(g1_inst, world);
+        ASSERT_EQ(g1_info.override_summaries.size(), 1u);
+        EXPECT_EQ(g1_info.override_summaries[0], "right_shoulder_yaw_link/right_wrist_roll_joint.position");
+        const SceneTreeNodeDisplayInfo wrist_info = SceneEditorPanel::DescribeNode(wrist_node, world);
+        ASSERT_EQ(wrist_info.override_summaries.size(), 1u);
+        EXPECT_EQ(wrist_info.override_summaries[0], "position");
+
+        // Instance root reserves right-aligned override indicator + open-instance + visibility with zero overlap.
+        EXPECT_LT(g1_layout.open_instance_button_x, g1_layout.visibility_button_x);
+        ASSERT_EQ(g1_layout.visible_badge_indices.size(), 1u);
+        ASSERT_EQ(g1_layout.visible_badge_xs.size(), 1u);
+        EXPECT_LT(g1_layout.content_end_x, g1_layout.badges_left_x);
+        EXPECT_LT(g1_layout.badges_left_x, g1_layout.open_instance_button_x);
+        EXPECT_LE(g1_layout.content_end_x, g1_layout.name_max_x + 0.01f);
+
+        // Long inherited node truncates cleanly, shows 0 badges, and stays strictly left of the eye icon.
+        EXPECT_TRUE(visual_layout.name_truncated);
+        EXPECT_TRUE(visual_layout.visible_badge_indices.empty());
+        EXPECT_LE(visual_layout.content_end_x, visual_layout.name_max_x + 0.01f);
+        EXPECT_LT(visual_layout.content_end_x, visual_layout.actions_left_x);
+
+        // Plain short inherited node ("imu") has 0 badges and is not truncated.
+        EXPECT_FALSE(imu_layout.name_truncated);
+        EXPECT_TRUE(imu_layout.visible_badge_indices.empty());
+        EXPECT_LT(imu_layout.content_end_x, imu_layout.actions_left_x);
+
+        // Overridden inherited node stays strictly left of its right-aligned override badge and eye icon.
+        EXPECT_LE(wrist_layout.content_end_x, wrist_layout.name_max_x + 0.01f);
+        EXPECT_LT(wrist_layout.content_end_x, wrist_layout.actions_left_x);
+
+        // Local child stays strictly left of its right-aligned '+' indicator and eye icon.
+        EXPECT_LE(local_layout.content_end_x, local_layout.name_max_x + 0.01f);
+        EXPECT_LT(local_layout.content_end_x, local_layout.actions_left_x);
+
+        // 4. Inline rename stays on the exact same single row as the node (never drops to a 2nd line).
+        auto* sibling = Object::New<Node3D>();
+        sibling->SetName("terrain_world");
+        world->AddChild(sibling);
+
+        editor->SetSelected(g1_inst);
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+        ImGui::SetNextWindowSize(ImVec2(320.0f, 500.0f));
+        panel->OnImGui();
+        ImGui::EndFrame();
+
+        float normal_g1_min_y = 0.0f;
+        float normal_g1_max_y = 0.0f;
+        float normal_sib_min_y = 0.0f;
+        ASSERT_TRUE(panel->TryGetLastRenderedNodeRowRect(
+                g1_inst->GetInstanceId(), nullptr, &normal_g1_min_y, nullptr, &normal_g1_max_y));
+        ASSERT_TRUE(panel->TryGetLastRenderedNodeRowRect(
+                sibling->GetInstanceId(), nullptr, &normal_sib_min_y, nullptr, nullptr));
+
+        panel->BeginInlineRename(g1_inst);
+        EXPECT_EQ(panel->GetInlineRenameNodeId(), g1_inst->GetInstanceId());
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+        ImGui::SetNextWindowSize(ImVec2(320.0f, 500.0f));
+        panel->OnImGui();
+        ImGui::EndFrame();
+
+        float rename_g1_min_y = 0.0f;
+        float rename_g1_max_y = 0.0f;
+        float rename_sib_min_y = 0.0f;
+        ASSERT_TRUE(panel->TryGetLastRenderedNodeRowRect(
+                g1_inst->GetInstanceId(), nullptr, &rename_g1_min_y, nullptr, &rename_g1_max_y));
+        ASSERT_TRUE(panel->TryGetLastRenderedNodeRowRect(
+                sibling->GetInstanceId(), nullptr, &rename_sib_min_y, nullptr, nullptr));
+        EXPECT_NEAR(rename_g1_min_y, normal_g1_min_y, 1.0f);
+        EXPECT_NEAR(rename_g1_max_y, normal_g1_max_y, 2.0f);
+        EXPECT_NEAR(rename_sib_min_y, normal_sib_min_y, 2.0f);
+
+        Object::Delete(panel);
+    }
+
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+}

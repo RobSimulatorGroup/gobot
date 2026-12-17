@@ -267,21 +267,177 @@ bool CreateScriptFileIfNeeded(const std::string& local_path, bool write_template
     return true;
 }
 
-void DrawInlineBadge(const char* text, const ImVec4& text_color, const ImVec4& bg_color) {
-    const ImGuiStyle& style = ImGui::GetStyle();
-    const ImVec2 text_size = ImGui::CalcTextSize(text);
-    const ImVec2 pad{4.0f, 1.0f};
-    const float height = text_size.y + pad.y * 2.0f;
-    const float y_offset = std::max(0.0f, (ImGui::GetFrameHeight() - height) * 0.5f);
-    ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
+constexpr float kStatusPillPadX = 5.0f;
+constexpr float kStatusPillPadY = 1.0f;
+constexpr float kStatusIconOnlyPadX = 2.0f;
+constexpr float kStatusIconTextGap = 3.0f;
+constexpr std::size_t kMaxTooltipSummaryEntries = 8;
+
+struct StatusBadgeVisualStyle {
+    ImVec4 icon_color{};
+    ImVec4 text_color{};
+    ImVec4 bg_color{};
+    ImVec4 border_color{};
+    bool draw_pill{false};
+};
+
+bool IsDarkEditorTheme() {
+    const ImVec4 text = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+    const float luma = 0.299f * text.x + 0.587f * text.y + 0.114f * text.z;
+    return luma >= 0.5f;
+}
+
+StatusBadgeVisualStyle GetStatusBadgeVisualStyle(const SceneTreeBadgeSpec& badge) {
+    const bool dark = IsDarkEditorTheme();
+    StatusBadgeVisualStyle style;
+    switch (badge.kind) {
+        case SceneTreeBadgeKind::Local:
+            style.draw_pill = false;
+            style.icon_color = dark ? ImVec4(0.46f, 0.78f, 0.56f, 0.92f)
+                                    : ImVec4(0.16f, 0.54f, 0.28f, 0.95f);
+            style.text_color = style.icon_color;
+            return style;
+        case SceneTreeBadgeKind::Override:
+            style.draw_pill = true;
+            if (dark) {
+                style.bg_color = ImVec4(0.17f, 0.25f, 0.37f, 0.85f);
+                style.border_color = ImVec4(0.36f, 0.56f, 0.82f, 0.28f);
+                style.icon_color = ImVec4(0.45f, 0.72f, 0.98f, 1.0f);
+                style.text_color = ImVec4(0.76f, 0.85f, 0.96f, 1.0f);
+            } else {
+                style.bg_color = ImVec4(0.84f, 0.90f, 0.98f, 0.92f);
+                style.border_color = ImVec4(0.42f, 0.62f, 0.88f, 0.45f);
+                style.icon_color = ImVec4(0.14f, 0.42f, 0.78f, 1.0f);
+                style.text_color = ImVec4(0.16f, 0.28f, 0.44f, 1.0f);
+            }
+            return style;
+        case SceneTreeBadgeKind::Warning:
+            style.draw_pill = !badge.text.empty();
+            if (dark) {
+                style.bg_color = ImVec4(0.42f, 0.29f, 0.06f, 0.55f);
+                style.border_color = ImVec4(0.95f, 0.72f, 0.20f, 0.35f);
+                style.icon_color = ImVec4(0.96f, 0.75f, 0.22f, 1.0f);
+                style.text_color = ImVec4(0.98f, 0.86f, 0.56f, 1.0f);
+            } else {
+                style.bg_color = ImVec4(0.99f, 0.93f, 0.76f, 0.92f);
+                style.border_color = ImVec4(0.82f, 0.56f, 0.10f, 0.45f);
+                style.icon_color = ImVec4(0.78f, 0.48f, 0.02f, 1.0f);
+                style.text_color = ImVec4(0.56f, 0.34f, 0.02f, 1.0f);
+            }
+            return style;
+    }
+    return style;
+}
+
+float CalcStatusBadgeWidth(const SceneTreeBadgeSpec& badge) {
+    const StatusBadgeVisualStyle style = GetStatusBadgeVisualStyle(badge);
+    const float pad_x = style.draw_pill ? kStatusPillPadX : kStatusIconOnlyPadX;
+    const float icon_w = badge.icon.empty() ? 0.0f : ImGui::CalcTextSize(badge.icon.c_str()).x;
+    const float text_w = badge.text.empty() ? 0.0f : ImGui::CalcTextSize(badge.text.c_str()).x;
+    const float gap = (!badge.icon.empty() && !badge.text.empty()) ? kStatusIconTextGap : 0.0f;
+    return pad_x * 2.0f + icon_w + gap + text_w;
+}
+
+int GetBadgeLayoutPriority(SceneTreeBadgeKind kind) {
+    switch (kind) {
+        case SceneTreeBadgeKind::Warning:
+            return 3;
+        case SceneTreeBadgeKind::Override:
+            return 2;
+        case SceneTreeBadgeKind::Local:
+            return 1;
+    }
+    return 0;
+}
+
+ImVec4 ResolveInheritedNodeTextColor() {
+    const ImVec4 text = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+    const ImVec4 disabled = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+    if (IsDarkEditorTheme()) {
+        return ImVec4(
+                std::clamp(text.x * 0.50f + disabled.x * 0.50f - 0.03f, 0.0f, 1.0f),
+                std::clamp(text.y * 0.54f + disabled.y * 0.46f, 0.0f, 1.0f),
+                std::clamp(text.z * 0.62f + disabled.z * 0.38f + 0.02f, 0.0f, 1.0f),
+                text.w);
+    }
+    return ImVec4(
+            std::clamp(text.x * 0.55f + disabled.x * 0.45f, 0.0f, 1.0f),
+            std::clamp(text.y * 0.60f + disabled.y * 0.40f + 0.04f, 0.0f, 1.0f),
+            std::clamp(text.z * 0.65f + disabled.z * 0.35f + 0.12f, 0.0f, 1.0f),
+            text.w);
+}
+
+void DrawStatusBadge(const SceneTreeBadgeSpec& badge, float slot_x) {
+    const StatusBadgeVisualStyle style = GetStatusBadgeVisualStyle(badge);
+    const float pad_x = style.draw_pill ? kStatusPillPadX : kStatusIconOnlyPadX;
+    const ImVec2 icon_size = badge.icon.empty() ? ImVec2(0.0f, 0.0f) : ImGui::CalcTextSize(badge.icon.c_str());
+    const ImVec2 text_size = badge.text.empty() ? ImVec2(0.0f, 0.0f) : ImGui::CalcTextSize(badge.text.c_str());
+    const float gap = (!badge.icon.empty() && !badge.text.empty()) ? kStatusIconTextGap : 0.0f;
+    const float total_width = pad_x * 2.0f + icon_size.x + gap + text_size.x;
+    const float row_height = ImGui::GetFrameHeight();
+    const float content_height = std::max(icon_size.y, text_size.y);
+    const float pill_height = std::min(row_height, content_height + kStatusPillPadY * 2.0f);
+    const float y_offset = std::max(0.0f, (row_height - pill_height) * 0.5f);
+
+    ImGui::SameLine(std::max(1.0f, slot_x));
     const ImVec2 cursor = ImGui::GetCursorScreenPos();
     const ImVec2 min{cursor.x, cursor.y + y_offset};
-    const ImVec2 max{min.x + text_size.x + pad.x * 2.0f, min.y + height};
-    ImGui::GetWindowDrawList()->AddRectFilled(min, max, ImGui::ColorConvertFloat4ToU32(bg_color), 3.0f);
-    ImGui::GetWindowDrawList()->AddText({min.x + pad.x, min.y + pad.y},
-                                        ImGui::ColorConvertFloat4ToU32(text_color),
-                                        text);
-    ImGui::Dummy({max.x - min.x, ImGui::GetFrameHeight()});
+    const ImVec2 max{min.x + total_width, min.y + pill_height};
+    ImDrawList* draw_list = ImGui::GetWindowDrawList();
+    if (style.draw_pill) {
+        draw_list->AddRectFilled(min, max, ImGui::ColorConvertFloat4ToU32(style.bg_color), 4.0f);
+        if (style.border_color.w > 0.0f) {
+            draw_list->AddRect(min, max, ImGui::ColorConvertFloat4ToU32(style.border_color), 4.0f);
+        }
+    }
+    float draw_x = min.x + pad_x;
+    if (!badge.icon.empty()) {
+        const float icon_y = min.y + std::max(0.0f, (pill_height - icon_size.y) * 0.5f);
+        draw_list->AddText({draw_x, icon_y},
+                           ImGui::ColorConvertFloat4ToU32(style.icon_color),
+                           badge.icon.c_str());
+        draw_x += icon_size.x + gap;
+    }
+    if (!badge.text.empty()) {
+        const float text_y = min.y + std::max(0.0f, (pill_height - text_size.y) * 0.5f);
+        draw_list->AddText({draw_x, text_y},
+                           ImGui::ColorConvertFloat4ToU32(style.text_color),
+                           badge.text.c_str());
+    }
+    ImGui::Dummy({total_width, row_height});
+}
+
+void DrawStatusBadgeTooltip(const SceneTreeBadgeSpec& badge) {
+    if (badge.tooltip_title.empty() && badge.tooltip_lines.empty() && badge.tooltip_footer.empty()) {
+        return;
+    }
+    ImGui::BeginTooltip();
+    if (!badge.tooltip_title.empty()) {
+        ImGui::TextUnformatted(badge.tooltip_title.c_str());
+    }
+    if (!badge.tooltip_lines.empty()) {
+        if (!badge.tooltip_title.empty()) {
+            ImGui::Separator();
+        }
+        for (const auto& line : badge.tooltip_lines) {
+            ImGui::BulletText("%s", line.c_str());
+        }
+    }
+    if (!badge.tooltip_footer.empty()) {
+        if (!badge.tooltip_title.empty() || !badge.tooltip_lines.empty()) {
+            ImGui::Spacing();
+        }
+        ImGui::TextDisabled("%s", badge.tooltip_footer.c_str());
+    }
+    ImGui::EndTooltip();
+}
+
+std::string FormatOverrideSummary(const PropertyOverride& entry, bool include_target) {
+    const std::string target = static_cast<std::string>(entry.target);
+    if (!include_target || target.empty() || target == ".") {
+        return entry.property;
+    }
+    return target + "." + entry.property;
 }
 
 bool NodeAllowsAuxiliaryChild(const Node* node) {
@@ -351,7 +507,20 @@ SceneTreeNodeDisplayInfo SceneEditorPanel::DescribeNode(const Node* node, const 
     info.relative_override_path = static_cast<std::string>(relative_path);
 
     if (info.is_outermost_instance_root) {
-        info.unresolved_attachment_count = owner->GetUnresolvedInstanceAttachments().size();
+        const auto& attachments = owner->GetUnresolvedInstanceAttachments();
+        info.unresolved_attachment_count = attachments.size();
+        for (const auto& attachment : attachments) {
+            if (info.warning_summaries.size() >= kMaxTooltipSummaryEntries) {
+                break;
+            }
+            const std::string parent_str = static_cast<std::string>(attachment.parent_subpath);
+            const char* reason_str = attachment.reason == UnresolvedAttachmentReason::MissingParent
+                    ? "missing parent"
+                    : "name conflict";
+            info.warning_summaries.push_back(
+                    attachment.node_name + " -> " + (parent_str.empty() ? "." : parent_str) +
+                    " (" + reason_str + ")");
+        }
     }
 
     const auto& overrides = owner->GetPropertyOverrides();
@@ -359,22 +528,252 @@ SceneTreeNodeDisplayInfo SceneEditorPanel::DescribeNode(const Node* node, const 
         if (info.is_outermost_instance_root) {
             if (entry.status == PropertyOverrideStatus::Applied) {
                 ++info.subtree_override_count;
+                if (info.override_summaries.size() < kMaxTooltipSummaryEntries) {
+                    info.override_summaries.push_back(FormatOverrideSummary(entry, true));
+                }
             } else if (entry.status == PropertyOverrideStatus::Unresolved) {
                 ++info.unresolved_override_count;
+                if (info.warning_summaries.size() < kMaxTooltipSummaryEntries) {
+                    info.warning_summaries.push_back(FormatOverrideSummary(entry, true) + " (unresolved)");
+                }
             } else if (entry.status == PropertyOverrideStatus::Rejected) {
                 ++info.rejected_override_count;
+                if (info.warning_summaries.size() < kMaxTooltipSummaryEntries) {
+                    info.warning_summaries.push_back(FormatOverrideSummary(entry, true) + " (rejected)");
+                }
             }
         }
         if (entry.target == relative_path) {
             if (entry.status == PropertyOverrideStatus::Applied) {
                 ++info.direct_override_count;
+                if (!info.is_outermost_instance_root &&
+                    info.override_summaries.size() < kMaxTooltipSummaryEntries) {
+                    info.override_summaries.push_back(FormatOverrideSummary(entry, false));
+                }
             } else if (entry.status == PropertyOverrideStatus::Rejected) {
                 ++info.direct_rejected_override_count;
+                if (!info.is_outermost_instance_root &&
+                    info.warning_summaries.size() < kMaxTooltipSummaryEntries) {
+                    info.warning_summaries.push_back(FormatOverrideSummary(entry, false) + " (rejected)");
+                }
             }
         }
     }
 
     return info;
+}
+
+std::vector<SceneTreeBadgeSpec> SceneEditorPanel::BuildNodeBadges(
+        const SceneTreeNodeDisplayInfo& display_info,
+        bool scene_tree_read_only) {
+    std::vector<SceneTreeBadgeSpec> badges;
+    if (scene_tree_read_only) {
+        return badges;
+    }
+
+    if (display_info.is_local_child) {
+        SceneTreeBadgeSpec local_badge;
+        local_badge.kind = SceneTreeBadgeKind::Local;
+        local_badge.icon = ICON_MDI_PLUS_CIRCLE_OUTLINE;
+        local_badge.tooltip_title = display_info.enclosing_instance_name.empty()
+                ? "Local child inside scene instance"
+                : "Local child inside '" + display_info.enclosing_instance_name + "'";
+        local_badge.tooltip_footer = display_info.is_outermost_instance_root
+                ? "Locally mounted nested instance (owns its own overrides)."
+                : "Authored locally; edits apply directly to this node.";
+        badges.push_back(std::move(local_badge));
+    }
+
+    auto append_remaining_line = [](std::vector<std::string>* lines, std::size_t total_count) {
+        if (lines != nullptr && total_count > lines->size()) {
+            lines->push_back("... and " + std::to_string(total_count - lines->size()) + " more");
+        }
+    };
+
+    if (display_info.is_outermost_instance_root) {
+        if (display_info.subtree_override_count > 0) {
+            SceneTreeBadgeSpec override_badge;
+            override_badge.kind = SceneTreeBadgeKind::Override;
+            override_badge.icon = ICON_MDI_PENCIL_OUTLINE;
+            override_badge.text = std::to_string(display_info.subtree_override_count);
+            override_badge.tooltip_title =
+                    std::to_string(display_info.subtree_override_count) +
+                    (display_info.subtree_override_count == 1
+                             ? " local property override in this instance"
+                             : " local property overrides in this instance");
+            override_badge.tooltip_lines = display_info.override_summaries;
+            append_remaining_line(&override_badge.tooltip_lines, display_info.subtree_override_count);
+            override_badge.tooltip_footer = "Select node to inspect overrides in the Inspector.";
+            badges.push_back(std::move(override_badge));
+        }
+
+        const std::size_t problem_count =
+                display_info.unresolved_override_count +
+                display_info.rejected_override_count +
+                display_info.unresolved_attachment_count;
+        if (problem_count > 0) {
+            SceneTreeBadgeSpec warning_badge;
+            warning_badge.kind = SceneTreeBadgeKind::Warning;
+            warning_badge.icon = ICON_MDI_ALERT;
+            if (problem_count > 1) {
+                warning_badge.text = std::to_string(problem_count);
+            }
+            warning_badge.tooltip_title =
+                    std::to_string(problem_count) +
+                    (problem_count == 1 ? " instance warning" : " instance warnings") +
+                    " (" + std::to_string(display_info.unresolved_override_count) + " unresolved, " +
+                    std::to_string(display_info.rejected_override_count) + " rejected, " +
+                    std::to_string(display_info.unresolved_attachment_count) + " unresolved child)";
+            warning_badge.tooltip_lines = display_info.warning_summaries;
+            append_remaining_line(&warning_badge.tooltip_lines, problem_count);
+            warning_badge.tooltip_footer = "Select node to inspect warnings in the Inspector.";
+            badges.push_back(std::move(warning_badge));
+        }
+    } else if (display_info.is_inherited) {
+        if (display_info.direct_override_count > 0) {
+            SceneTreeBadgeSpec override_badge;
+            override_badge.kind = SceneTreeBadgeKind::Override;
+            override_badge.icon = ICON_MDI_PENCIL_OUTLINE;
+            override_badge.text = std::to_string(display_info.direct_override_count);
+            override_badge.tooltip_title =
+                    std::to_string(display_info.direct_override_count) +
+                    (display_info.direct_override_count == 1
+                             ? " local property override on this node"
+                             : " local property overrides on this node");
+            override_badge.tooltip_lines = display_info.override_summaries;
+            append_remaining_line(&override_badge.tooltip_lines, display_info.direct_override_count);
+            override_badge.tooltip_footer = "Overrides values inherited from the source scene.";
+            badges.push_back(std::move(override_badge));
+        }
+
+        if (display_info.direct_rejected_override_count > 0) {
+            SceneTreeBadgeSpec warning_badge;
+            warning_badge.kind = SceneTreeBadgeKind::Warning;
+            warning_badge.icon = ICON_MDI_ALERT;
+            if (display_info.direct_rejected_override_count > 1) {
+                warning_badge.text = std::to_string(display_info.direct_rejected_override_count);
+            }
+            warning_badge.tooltip_title =
+                    std::to_string(display_info.direct_rejected_override_count) +
+                    (display_info.direct_rejected_override_count == 1
+                             ? " rejected property override on this node"
+                             : " rejected property overrides on this node");
+            warning_badge.tooltip_lines = display_info.warning_summaries;
+            append_remaining_line(&warning_badge.tooltip_lines,
+                                  display_info.direct_rejected_override_count);
+            warning_badge.tooltip_footer = "Select node to inspect or revert in the Inspector.";
+            badges.push_back(std::move(warning_badge));
+        }
+    }
+
+    return badges;
+}
+
+SceneTreeRowLayout SceneEditorPanel::ComputeNodeRowLayout(const SceneTreeRowLayoutInput& input) {
+    SceneTreeRowLayout layout;
+    const float row_end_x = std::max(0.0f, input.row_end_x);
+    const float button_width = std::max(0.0f, input.button_width);
+    const float button_spacing = std::max(0.0f, input.button_spacing_x);
+    const float item_spacing = std::max(0.0f, input.item_spacing_x);
+    const float badge_spacing = std::max(0.0f, input.badge_spacing_x);
+    const float full_name_width = std::max(0.0f, input.full_name_width);
+
+    float cursor_right_x = row_end_x;
+    bool placed_right_action = false;
+    auto allocate_right_button = [&]() -> float {
+        if (placed_right_action) {
+            cursor_right_x -= button_spacing;
+        }
+        cursor_right_x -= button_width;
+        placed_right_action = true;
+        return std::max(0.0f, cursor_right_x);
+    };
+
+    if (input.has_visibility_button) {
+        layout.visibility_button_x = allocate_right_button();
+    }
+    if (input.has_open_instance_button) {
+        layout.open_instance_button_x = allocate_right_button();
+    }
+    if (input.has_script_button) {
+        layout.script_button_x = allocate_right_button();
+    }
+
+    layout.actions_left_x = placed_right_action ? std::max(0.0f, cursor_right_x) : row_end_x;
+    layout.content_max_x = placed_right_action
+            ? std::max(0.0f, layout.actions_left_x - item_spacing)
+            : row_end_x;
+
+    const float avail_width = std::max(0.0f, layout.content_max_x - input.name_start_x);
+    const float min_name_width = std::min(full_name_width, std::max(0.0f, input.min_name_width));
+
+    const std::size_t badge_count = std::min(input.badge_kinds.size(), input.badge_widths.size());
+    float total_badges_width = 0.0f;
+    for (std::size_t i = 0; i < badge_count; ++i) {
+        if (i > 0) {
+            total_badges_width += badge_spacing;
+        }
+        total_badges_width += std::max(0.0f, input.badge_widths[i]);
+    }
+
+    float selected_badges_width = 0.0f;
+    if (badge_count > 0 && avail_width > 0.0f) {
+        const float badge_budget = std::max(0.0f, avail_width - min_name_width - item_spacing);
+        if (total_badges_width <= badge_budget) {
+            layout.visible_badge_indices.reserve(badge_count);
+            for (std::size_t i = 0; i < badge_count; ++i) {
+                layout.visible_badge_indices.push_back(i);
+            }
+            selected_badges_width = total_badges_width;
+        } else if (badge_budget > 0.0f) {
+            std::vector<std::size_t> order(badge_count);
+            for (std::size_t i = 0; i < badge_count; ++i) {
+                order[i] = i;
+            }
+            std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+                return GetBadgeLayoutPriority(input.badge_kinds[a]) >
+                       GetBadgeLayoutPriority(input.badge_kinds[b]);
+            });
+            std::vector<bool> kept(badge_count, false);
+            float used = 0.0f;
+            bool has_any = false;
+            for (std::size_t idx : order) {
+                const float w = std::max(0.0f, input.badge_widths[idx]);
+                const float needed = (has_any ? badge_spacing : 0.0f) + w;
+                if (used + needed <= badge_budget) {
+                    kept[idx] = true;
+                    used += needed;
+                    has_any = true;
+                }
+            }
+            for (std::size_t i = 0; i < badge_count; ++i) {
+                if (kept[i]) {
+                    layout.visible_badge_indices.push_back(i);
+                }
+            }
+            selected_badges_width = used;
+        }
+    }
+
+    if (!layout.visible_badge_indices.empty()) {
+        layout.badges_left_x = std::max(0.0f, layout.content_max_x - selected_badges_width);
+        layout.name_max_x = std::max(0.0f, layout.badges_left_x - item_spacing);
+        layout.visible_badge_xs.reserve(layout.visible_badge_indices.size());
+        float bx = layout.badges_left_x;
+        for (std::size_t idx : layout.visible_badge_indices) {
+            layout.visible_badge_xs.push_back(bx);
+            bx += std::max(0.0f, input.badge_widths[idx]) + badge_spacing;
+        }
+    } else {
+        layout.badges_left_x = layout.content_max_x;
+        layout.name_max_x = layout.content_max_x;
+    }
+
+    const float name_budget = std::max(0.0f, layout.name_max_x - input.name_start_x);
+    layout.name_width = std::min(full_name_width, name_budget);
+    layout.name_truncated = layout.name_width + 0.5f < full_name_width;
+    layout.content_end_x = input.name_start_x + layout.name_width;
+    return layout;
 }
 
 bool SceneEditorPanel::CanRenameNode(const Node* node,
@@ -610,7 +1009,7 @@ bool SceneEditorPanel::DeleteNode(Node* node) {
     Node* parent = node->GetParent();
     editor->SetSelected(parent);
     if (double_clicked_id_ == node->GetInstanceId()) {
-        double_clicked_id_ = ObjectID{};
+        ClearInlineRename();
     }
 
     auto* context = editor->GetEngineContext();
@@ -1164,6 +1563,7 @@ bool SceneEditorPanel::DrawNode(Node* node)
         const bool node_visible_in_tree = node_3d == nullptr || node_3d->IsVisibleInTree();
         bool delete_node = false;
         bool script_icon_clicked = false;
+        bool open_instance_clicked = false;
         bool visibility_icon_clicked = false;
 
         if (pending_reveal_node_ != nullptr &&
@@ -1192,13 +1592,9 @@ bool SceneEditorPanel::DrawNode(Node* node)
             if (can_rename) {
                 double_clicked = true;
             } else {
-                double_clicked_id_ = ObjectID{};
+                ClearInlineRename();
             }
         }
-
-        if(double_clicked)
-            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, { 1.0f, 2.0f });
-
 
         ImGui::PushStyleColor(ImGuiCol_Text,
                               node_visible_in_tree
@@ -1213,10 +1609,6 @@ bool SceneEditorPanel::DrawNode(Node* node)
         const bool toggled_open = ImGui::IsItemToggledOpen();
         ImRect node_row_rect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
         node_row_rect.Max.x = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
-        if (double_clicked_id_ == node->GetInstanceId() && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
-            !ImGui::IsItemHovered(ImGuiHoveredFlags_None)) {
-            double_clicked_id_ = ObjectID{};
-        }
         ImGui::PopStyleColor();
         if (CanDragNode(node, edited_scene_root, read_only) &&
             ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
@@ -1239,15 +1631,94 @@ bool SceneEditorPanel::DrawNode(Node* node)
         }
         node_row_rect.Add(ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
         ImGui::SameLine();
-        if(!double_clicked) {
+
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const float button_spacing = style.ItemInnerSpacing.x;
+        const float icon_button_width = std::max({
+                ImGui::GetFrameHeight(),
+                ImGui::CalcTextSize(ICON_MDI_EYE).x + style.FramePadding.x * 2.0f,
+                ImGui::CalcTextSize(ICON_MDI_EYE_OFF).x + style.FramePadding.x * 2.0f,
+                ImGui::CalcTextSize(ICON_MDI_EYE_OUTLINE).x + style.FramePadding.x * 2.0f,
+                ImGui::CalcTextSize(ICON_MDI_OPEN_IN_NEW).x + style.FramePadding.x * 2.0f,
+                ImGui::CalcTextSize(ICON_MDI_LANGUAGE_PYTHON).x + style.FramePadding.x * 2.0f});
+        const float row_end_x = ImGui::GetWindowContentRegionMax().x;
+        const float name_start_x = ImGui::GetCursorPosX();
+        const char* name_begin = name.c_str();
+        const char* name_end = name_begin + name.size();
+        const ImVec2 name_size = ImGui::CalcTextSize(name_begin, name_end, false, 0.0f);
+        const std::vector<SceneTreeBadgeSpec> row_badges = BuildNodeBadges(display_info, read_only);
+
+        SceneTreeRowLayoutInput layout_input;
+        layout_input.name_start_x = name_start_x;
+        layout_input.row_end_x = row_end_x;
+        layout_input.full_name_width = name_size.x;
+        layout_input.min_name_width = std::max(ImGui::GetFontSize() * 3.0f, 36.0f);
+        layout_input.item_spacing_x = style.ItemSpacing.x;
+        layout_input.badge_spacing_x = style.ItemInnerSpacing.x;
+        layout_input.button_width = icon_button_width;
+        layout_input.button_spacing_x = button_spacing;
+        layout_input.has_script_button = has_script;
+        layout_input.has_open_instance_button = is_scene_instance;
+        layout_input.has_visibility_button = has_visibility_toggle;
+        layout_input.badge_kinds.reserve(row_badges.size());
+        layout_input.badge_widths.reserve(row_badges.size());
+        for (const auto& badge : row_badges) {
+            layout_input.badge_kinds.push_back(badge.kind);
+            layout_input.badge_widths.push_back(CalcStatusBadgeWidth(badge));
+        }
+        const SceneTreeRowLayout row_layout = ComputeNodeRowLayout(layout_input);
+        last_row_layouts_[node->GetInstanceId()] = row_layout;
+
+        bool rename_input_active = false;
+        bool rename_input_hovered = false;
+        bool status_badge_hovered = false;
+        if (!double_clicked) {
             const bool tinted_inherited = node_visible_in_tree && display_info.is_inherited;
             if (!node_visible_in_tree) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
             } else if (tinted_inherited) {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.68f, 0.84f, 0.96f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Text, ResolveInheritedNodeTextColor());
             }
-            ImGui::TextUnformatted(name.c_str());
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
+
+            bool name_hovered = false;
+            ::ImGuiWindow* window = ImGui::GetCurrentWindow();
+            if (!window->SkipItems) {
+                const ImVec2 text_pos(window->DC.CursorPos.x,
+                                      window->DC.CursorPos.y + window->DC.CurrLineTextBaseOffset);
+                const ImRect bb(text_pos,
+                                ImVec2(text_pos.x + row_layout.name_width, text_pos.y + name_size.y));
+                ImGui::ItemSize(ImVec2(row_layout.name_width, name_size.y), 0.0f);
+                if (ImGui::ItemAdd(bb, 0) && row_layout.name_width > 0.0f && !name.empty()) {
+                    if (row_layout.name_truncated) {
+                        ImGui::RenderTextEllipsis(window->DrawList,
+                                                  bb.Min,
+                                                  bb.Max,
+                                                  bb.Max.x,
+                                                  name_begin,
+                                                  name_end,
+                                                  &name_size);
+                    } else {
+                        ImGui::RenderTextClippedEx(window->DrawList,
+                                                   bb.Min,
+                                                   ImVec2(bb.Max.x + 1.0f, bb.Max.y),
+                                                   name_begin,
+                                                   name_end,
+                                                   &name_size,
+                                                   ImVec2(0.0f, 0.0f));
+                    }
+                    const ImGuiHoveredFlags hover_flags =
+                            (row_layout.name_truncated ? ImGuiHoveredFlags_DelayShort
+                                                       : ImGuiHoveredFlags_DelayNormal) |
+                            ImGuiHoveredFlags_NoSharedDelay;
+                    name_hovered = ImGui::IsItemHovered(hover_flags);
+                }
+            }
+
+            if (!node_visible_in_tree || tinted_inherited) {
+                ImGui::PopStyleColor();
+            }
+
+            if (name_hovered) {
                 ImGui::BeginTooltip();
                 ImGui::TextUnformatted(name.c_str());
                 ImGui::Separator();
@@ -1256,7 +1727,10 @@ bool SceneEditorPanel::DrawNode(Node* node)
                     ImGui::Text("Parent: %s", node->GetParent()->GetName().c_str());
                 }
                 if (!display_info.source_scene_path.empty()) {
-                    ImGui::Text("Scene: %s", display_info.source_scene_path.c_str());
+                    const char* source_label = display_info.is_inherited
+                            ? (display_info.is_instance_root ? "Nested Instance: %s" : "Inherited from: %s")
+                            : "Source Scene: %s";
+                    ImGui::Text(source_label, display_info.source_scene_path.c_str());
                 }
                 if (!display_info.relative_override_path.empty()) {
                     ImGui::Text("Override Path: %s", display_info.relative_override_path.c_str());
@@ -1288,6 +1762,9 @@ bool SceneEditorPanel::DrawNode(Node* node)
                                 display_info.unresolved_override_count,
                                 display_info.rejected_override_count,
                                 display_info.unresolved_attachment_count);
+                } else if (display_info.is_inherited && display_info.direct_rejected_override_count > 0) {
+                    ImGui::Text("Warnings: %zu rejected override(s)",
+                                display_info.direct_rejected_override_count);
                 }
                 if (has_script && python_script.IsValid() && !python_script->GetPath().empty()) {
                     ImGui::Text("Script: %s", python_script->GetPath().c_str());
@@ -1298,72 +1775,47 @@ bool SceneEditorPanel::DrawNode(Node* node)
                                                : "Click to select. Double-click to focus the 3D view.");
                 ImGui::EndTooltip();
             }
-            if (!node_visible_in_tree || tinted_inherited) {
-                ImGui::PopStyleColor();
-            }
 
-            if (!read_only) {
-                if (display_info.is_local_child) {
-                    DrawInlineBadge("Local",
-                                    ImVec4(0.84f, 0.98f, 0.88f, 1.0f),
-                                    ImVec4(0.16f, 0.42f, 0.28f, 0.78f));
+            for (std::size_t i = 0; i < row_layout.visible_badge_indices.size(); ++i) {
+                const auto& badge = row_badges[row_layout.visible_badge_indices[i]];
+                DrawStatusBadge(badge, row_layout.visible_badge_xs[i]);
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay)) {
+                    status_badge_hovered = true;
+                    DrawStatusBadgeTooltip(badge);
+                } else if (ImGui::IsItemHovered()) {
+                    status_badge_hovered = true;
                 }
-                if (display_info.is_outermost_instance_root) {
-                    DrawInlineBadge("Instance",
-                                    ImVec4(0.82f, 0.92f, 1.0f, 1.0f),
-                                    ImVec4(0.18f, 0.34f, 0.52f, 0.72f));
-                    if (display_info.subtree_override_count > 0) {
-                        const std::string label =
-                                display_info.subtree_override_count == 1
-                                        ? "1 Override"
-                                        : std::to_string(display_info.subtree_override_count) + " Overrides";
-                        DrawInlineBadge(label.c_str(),
-                                        ImVec4(0.90f, 0.96f, 1.0f, 1.0f),
-                                        ImVec4(0.16f, 0.45f, 0.78f, 0.85f));
-                    }
-                    const std::size_t problem_count =
-                            display_info.unresolved_override_count +
-                            display_info.rejected_override_count +
-                            display_info.unresolved_attachment_count;
-                    if (problem_count > 0) {
-                        const std::string warn_label = "!" + std::to_string(problem_count);
-                        DrawInlineBadge(warn_label.c_str(),
-                                        ImVec4(1.0f, 0.94f, 0.78f, 1.0f),
-                                        ImVec4(0.76f, 0.44f, 0.10f, 0.90f));
-                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
-                            ImGui::SetTooltip(
-                                    "Instance has %zu unresolved override(s), %zu rejected override(s), and %zu unresolved local child attachment(s). Select to inspect.",
-                                    display_info.unresolved_override_count,
-                                    display_info.rejected_override_count,
-                                    display_info.unresolved_attachment_count);
-                        }
-                    }
-                } else if (display_info.is_inherited) {
-                    if (display_info.is_instance_root) {
-                        DrawInlineBadge("Nested Instance",
-                                        ImVec4(0.78f, 0.89f, 0.96f, 1.0f),
-                                        ImVec4(0.18f, 0.30f, 0.42f, 0.65f));
-                    } else {
-                        DrawInlineBadge("Inherited",
-                                        ImVec4(0.72f, 0.83f, 0.92f, 0.95f),
-                                        ImVec4(0.20f, 0.28f, 0.36f, 0.50f));
-                    }
-                    if (display_info.direct_override_count > 0) {
-                        const std::string label =
-                                display_info.direct_override_count == 1
-                                        ? "1 Override"
-                                        : std::to_string(display_info.direct_override_count) + " Overrides";
-                        DrawInlineBadge(label.c_str(),
-                                        ImVec4(0.90f, 0.96f, 1.0f, 1.0f),
-                                        ImVec4(0.16f, 0.45f, 0.78f, 0.85f));
-                    }
-                    if (display_info.direct_rejected_override_count > 0) {
-                        const std::string warn_label = "!" + std::to_string(display_info.direct_rejected_override_count);
-                        DrawInlineBadge(warn_label.c_str(),
-                                        ImVec4(1.0f, 0.94f, 0.78f, 1.0f),
-                                        ImVec4(0.76f, 0.44f, 0.10f, 0.90f));
+            }
+        } else {
+            const float rename_width = std::max(1.0f, row_layout.content_max_x - name_start_x);
+            const bool just_focused_rename = rename_focus_pending_;
+            ImGui::SetNextItemWidth(rename_width);
+            if (rename_focus_pending_) {
+                ImGui::SetKeyboardFocusHere();
+                rename_focus_pending_ = false;
+            }
+            const ImGuiInputTextFlags rename_flags =
+                    ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_EnterReturnsTrue;
+            const bool enter_pressed = ImGui::InputText("##Name", &rename_buffer_, rename_flags);
+            rename_input_active = ImGui::IsItemActive();
+            rename_input_hovered = ImGui::IsItemHovered();
+            const bool escape_pressed = ImGui::IsKeyPressed(ImGuiKey_Escape);
+            const bool deactivated_after_edit = ImGui::IsItemDeactivatedAfterEdit();
+            const bool deactivated = ImGui::IsItemDeactivated();
+            if (escape_pressed) {
+                ClearInlineRename();
+            } else if (enter_pressed || deactivated_after_edit) {
+                if (!rename_buffer_.empty() && rename_buffer_ != name) {
+                    if (auto* context = editor->GetEngineContext()) {
+                        context->ExecuteSceneCommand(
+                                std::make_unique<RenameNodeCommand>(node->GetInstanceId(), rename_buffer_));
                     }
                 }
+                ClearInlineRename();
+            } else if (deactivated ||
+                       (!just_focused_rename && !rename_input_active && !rename_input_hovered &&
+                        ImGui::IsMouseClicked(ImGuiMouseButton_Left))) {
+                ClearInlineRename();
             }
         }
         node_row_rect.Add(ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
@@ -1371,37 +1823,21 @@ bool SceneEditorPanel::DrawNode(Node* node)
             AcceptResourceDropOnNode(node);
         }
 
-        const float icon_button_width = ImGui::GetFrameHeight();
-        const float button_spacing = ImGui::GetStyle().ItemInnerSpacing.x;
-        const int visibility_button_count = has_visibility_toggle ? 1 : 0;
-        const float visibility_button_width = icon_button_width * static_cast<float>(visibility_button_count);
-        const float visibility_right_padding = visibility_button_count > 0 ? visibility_button_width + button_spacing : 0.0f;
-        const int scene_instance_button_count = is_scene_instance ? 1 : 0;
-        const float scene_instance_buttons_width =
-                icon_button_width * static_cast<float>(scene_instance_button_count) +
-                button_spacing * static_cast<float>(std::max(0, scene_instance_button_count - 1));
-        const float scene_instance_right_padding = visibility_button_count > 0 ? visibility_right_padding : 0.0f;
-        const float script_icon_right_padding =
-                scene_instance_right_padding +
-                (is_scene_instance && scene_instance_button_count > 0
-                         ? scene_instance_buttons_width + button_spacing
-                         : 0.0f);
-        const float row_end_x = ImGui::GetWindowContentRegionMax().x;
+        auto place_right_action_slot = [&](float slot_x, const char* icon_glyph) {
+            const float actual_w = ImGui::CalcTextSize(icon_glyph).x + style.FramePadding.x * 2.0f;
+            const float centered_x = slot_x + std::max(0.0f, (icon_button_width - actual_w) * 0.5f);
+            ImGui::SameLine(std::max(1.0f, centered_x));
+        };
 
         if (has_script) {
-            const float script_icon_x = row_end_x - script_icon_right_padding - icon_button_width;
-            if (ImGui::GetCursorPosX() + icon_button_width < script_icon_x) {
-                ImGui::SameLine(script_icon_x);
-            } else {
-                ImGui::SameLine();
-            }
+            place_right_action_slot(row_layout.script_button_x, ICON_MDI_LANGUAGE_PYTHON);
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered));
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
             if (ImGui::SmallButton(ICON_MDI_LANGUAGE_PYTHON "##OpenNodeScript")) {
                 if (can_open_script) {
                     script_icon_clicked = true;
-                    double_clicked_id_ = ObjectID{};
+                    ClearInlineRename();
                     Editor::GetInstance()->OpenPythonScriptFromPath(python_script->GetPath());
                 }
             }
@@ -1419,23 +1855,35 @@ bool SceneEditorPanel::DrawNode(Node* node)
         }
 
         if (is_scene_instance) {
-            const float scene_instance_buttons_x = row_end_x - scene_instance_right_padding - scene_instance_buttons_width;
-            if (ImGui::GetCursorPosX() + scene_instance_buttons_width < scene_instance_buttons_x) {
-                ImGui::SameLine(scene_instance_buttons_x);
-            } else {
-                ImGui::SameLine();
-            }
+            place_right_action_slot(row_layout.open_instance_button_x, ICON_MDI_OPEN_IN_NEW);
 
             if (!can_open_scene_instance) {
                 ImGui::BeginDisabled();
             }
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
+            const bool tinted_nested_open = can_open_scene_instance && display_info.is_inherited;
+            if (tinted_nested_open) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ResolveInheritedNodeTextColor());
+            }
             if (ImGui::SmallButton(ICON_MDI_OPEN_IN_NEW "##OpenSceneInstance")) {
+                open_instance_clicked = true;
+                ClearInlineRename();
                 RequestOpenSceneInstance(scene_instance->GetPath());
             }
+            if (tinted_nested_open) {
+                ImGui::PopStyleColor();
+            }
+            ImGui::PopStyleColor(3);
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
                 ImGui::BeginTooltip();
-                ImGui::TextUnformatted(can_open_scene_instance ? "Open the source scene for this instance"
-                                                               : "Scene instance has no resource path");
+                const char* open_label = can_open_scene_instance
+                        ? (display_info.is_inherited
+                                   ? "Open the source scene for this nested instance"
+                                   : "Open the source scene for this instance")
+                        : "Scene instance has no resource path";
+                ImGui::TextUnformatted(open_label);
                 if (can_open_scene_instance) {
                     ImGui::Separator();
                     ImGui::TextUnformatted(scene_instance->GetPath().c_str());
@@ -1445,23 +1893,16 @@ bool SceneEditorPanel::DrawNode(Node* node)
             if (!can_open_scene_instance) {
                 ImGui::EndDisabled();
             }
-
         }
 
         if (has_visibility_toggle) {
-            const float visibility_icon_x = row_end_x - icon_button_width;
-            if (ImGui::GetCursorPosX() + icon_button_width < visibility_icon_x) {
-                ImGui::SameLine(visibility_icon_x);
-            } else {
-                ImGui::SameLine();
-            }
-
             const char* visibility_icon = ICON_MDI_EYE;
             if (!node_visible) {
                 visibility_icon = ICON_MDI_EYE_OFF;
             } else if (!node_visible_in_tree) {
                 visibility_icon = ICON_MDI_EYE_OUTLINE;
             }
+            place_right_action_slot(row_layout.visibility_button_x, visibility_icon);
 
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered));
@@ -1477,7 +1918,7 @@ bool SceneEditorPanel::DrawNode(Node* node)
                             "visible",
                             Variant(!node_visible)));
                 }
-                double_clicked_id_ = ObjectID{};
+                ClearInlineRename();
             }
             if (!node_visible_in_tree && node_visible) {
                 ImGui::PopStyleColor();
@@ -1505,7 +1946,8 @@ bool SceneEditorPanel::DrawNode(Node* node)
                 ImGui::IsMouseHoveringRect(node_row_rect.Min, node_row_rect.Max, false) &&
                 ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
                 (ImGui::GetActiveID() == 0 || ImGui::GetActiveID() == row_tree_id);
-        if (node_row_hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) {
+        if (node_row_hovered && !rename_input_hovered && !rename_input_active &&
+            ImGui::IsMouseReleased(ImGuiMouseButton_Right)) {
             if (editor->IsSelected(node)) {
                 auto current_nodes = editor->GetSelectedNodes();
                 editor->SetSelectedNodes(current_nodes, node);
@@ -1515,19 +1957,6 @@ bool SceneEditorPanel::DrawNode(Node* node)
             }
             pending_plain_release_id_ = ObjectID{};
             ImGui::OpenPopup("NodeContext");
-        }
-
-        if(double_clicked) {
-            auto value = name;
-            ImGui::PushItemWidth(-1);
-            if(!can_rename) {
-                ImGui::TextUnformatted(name.c_str());
-            } else if(ImGui::InputText("##Name", &value)) {
-                if (auto* context = editor->GetEngineContext()) {
-                    context->ExecuteSceneCommand(std::make_unique<RenameNodeCommand>(node->GetInstanceId(), value));
-                }
-            }
-            ImGui::PopStyleVar();
         }
 
         if(ImGui::BeginPopup("NodeContext")) {
@@ -1540,6 +1969,15 @@ bool SceneEditorPanel::DrawNode(Node* node)
                 RequestOpenAddChildDialog(node);
             }
             if (disable_add_child) {
+                ImGui::EndDisabled();
+            }
+            if (!can_rename) {
+                ImGui::BeginDisabled();
+            }
+            if (ImGui::MenuItem("Rename")) {
+                BeginInlineRename(node);
+            }
+            if (!can_rename) {
                 ImGui::EndDisabled();
             }
             if (!can_open_scene_instance) {
@@ -1604,7 +2042,8 @@ bool SceneEditorPanel::DrawNode(Node* node)
             ImGui::EndPopup();
         }
 
-        if (!script_icon_clicked && !visibility_icon_clicked && !toggled_open && !delete_node) {
+        if (!script_icon_clicked && !open_instance_clicked && !visibility_icon_clicked &&
+            !toggled_open && !delete_node && !rename_input_hovered && !rename_input_active) {
             const ImGuiIO& io = ImGui::GetIO();
             const bool toggle_mod = io.KeyCtrl || io.KeySuper;
             const bool range_mod = io.KeyShift;
@@ -1666,13 +2105,19 @@ bool SceneEditorPanel::DrawNode(Node* node)
                 }
                 pending_plain_release_id_ = ObjectID{};
             } else if (double_clicked_id_ == node->GetInstanceId() && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !node_row_hovered) {
-                double_clicked_id_ = ObjectID{};
+                ClearInlineRename();
             }
         }
 
-        if(!script_icon_clicked && !visibility_icon_clicked && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && node_row_hovered) {
-            double_clicked_id_ = can_rename ? node->GetInstanceId() : ObjectID{};
-            editor->FocusSceneViewerPanel();
+        if (!script_icon_clicked && !open_instance_clicked && !visibility_icon_clicked &&
+            !toggled_open && !status_badge_hovered && !rename_input_hovered && !rename_input_active &&
+            ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && node_row_hovered) {
+            if (can_rename) {
+                BeginInlineRename(node);
+            } else {
+                ClearInlineRename();
+                editor->FocusSceneViewerPanel();
+            }
             if (auto* node_3d = Object::PointerCastTo<Node3D>(node)) {
                 Node3DEditor::GetInstance()->FocusNode(node_3d);
             }
@@ -1743,7 +2188,7 @@ void SceneEditorPanel::FlushPendingSceneInstanceOpen() {
 
     std::string path = std::move(pending_open_scene_instance_path_);
     pending_open_scene_instance_path_.clear();
-    double_clicked_id_ = ObjectID{};
+    ClearInlineRename();
     add_child_parent_id_ = ObjectID{};
     attach_script_node_id_ = ObjectID{};
     Editor::GetInstance()->RequestOpenSceneFromPath(path);
@@ -1756,10 +2201,26 @@ void SceneEditorPanel::FlushPendingScriptOpen() {
 
     std::string path = std::move(pending_open_script_path_);
     pending_open_script_path_.clear();
-    double_clicked_id_ = ObjectID{};
+    ClearInlineRename();
     add_child_parent_id_ = ObjectID{};
     attach_script_node_id_ = ObjectID{};
     Editor::GetInstance()->OpenPythonScriptFromPath(path);
+}
+
+void SceneEditorPanel::BeginInlineRename(const Node* node) {
+    if (node == nullptr) {
+        ClearInlineRename();
+        return;
+    }
+    double_clicked_id_ = node->GetInstanceId();
+    rename_buffer_ = node->GetName();
+    rename_focus_pending_ = true;
+}
+
+void SceneEditorPanel::ClearInlineRename() {
+    double_clicked_id_ = ObjectID{};
+    rename_buffer_.clear();
+    rename_focus_pending_ = false;
 }
 
 void SceneEditorPanel::FlushPendingDropAction() {
@@ -1970,23 +2431,25 @@ void SceneEditorPanel::OnImGuiContent()
     }
 
     ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(ICON_MDI_MAGNIFY);
     ImGui::SameLine();
+    const float filter_start_x = ImGui::GetCursorPosX();
 
     {
         ImGuiUtilities::ScopedFont boldFont(ImGui::GetIO().Fonts->Fonts[1]);
         ImGuiUtilities::ScopedStyle frameBorder(ImGuiStyleVar_FrameBorderSize, 0.0f);
         ImGuiUtilities::ScopedColor frameColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
-        filter_->Draw("##HierarchyFilter", ImGui::GetContentRegionAvail().x - ImGui::GetStyle().IndentSpacing);
+        filter_->Draw("##HierarchyFilter", std::max(1.0f, ImGui::GetContentRegionAvail().x));
         ImGuiUtilities::DrawItemActivityOutline(2.0f, false);
     }
 
     if(!filter_->IsActive()) {
         ImGui::SameLine();
         ImGuiUtilities::ScopedFont boldFont(ImGui::GetIO().Fonts->Fonts[1]);
-        ImGui::SetCursorPosX(ImGui::GetFontSize() * 4.0f);
-        ImGuiUtilities::ScopedStyle padding(ImGuiStyleVar_FramePadding, ImVec2(0.0f, ImGui::GetStyle().FramePadding.y));
-        ImGui::TextUnformatted("Search...");
+        ImGui::SetCursorPosX(filter_start_x + ImGui::GetStyle().FramePadding.x);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("Search...");
     }
 
     ImGui::PopStyleColor();
@@ -2008,6 +2471,7 @@ void SceneEditorPanel::OnImGuiContent()
         prev_visible_row_ids_ = std::move(visible_row_ids_);
         visible_row_ids_.clear();
         last_row_rects_.clear();
+        last_row_layouts_.clear();
         node_context_popup_open_ = false;
         if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) && !ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
             pending_plain_release_id_ = ObjectID{};
@@ -2052,6 +2516,18 @@ bool SceneEditorPanel::TryGetLastRenderedNodeRowRect(ObjectID node_id,
     }
     if (out_max_y != nullptr) {
         *out_max_y = it->second.max_y;
+    }
+    return true;
+}
+
+bool SceneEditorPanel::TryGetLastRenderedNodeRowLayout(ObjectID node_id,
+                                                       SceneTreeRowLayout* out_layout) const {
+    const auto it = last_row_layouts_.find(node_id);
+    if (it == last_row_layouts_.end()) {
+        return false;
+    }
+    if (out_layout != nullptr) {
+        *out_layout = it->second;
     }
     return true;
 }
