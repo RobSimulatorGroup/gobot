@@ -1,4 +1,5 @@
 """Contact timers follow physics ticks, independent of the simulator's float clock."""
+from types import SimpleNamespace
 import pytest
 import torch
 
@@ -9,12 +10,14 @@ def contact_env(dt):
     env = WarpVelocityEnv.__new__(WarpVelocityEnv)
     env.physics_dt = dt
     env.step_dt = dt * 4
+    env.cfg_obj = SimpleNamespace(rewards=SimpleNamespace(stepping_gate_debounce_s=0.0))
     env._refresh_foot_contacts = lambda: None
     env._arrays = {'time': torch.tensor([0., 32., 1000., 100000.])}
     env._feet_contact = {'found': torch.ones(4, 2)}
     env._current_air_time = torch.full((4, 2), .1)
     env._last_air_time = torch.zeros(4, 2)
     env._current_contact_time = torch.zeros(4, 2)
+    env._stepping_gate_contact_time = torch.zeros(4, 2)
     env._last_contact_time = torch.zeros(4, 2)
     env._contact_histories = {}
     env._collision_contacts = {}

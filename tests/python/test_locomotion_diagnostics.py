@@ -487,9 +487,14 @@ def test_onnx_diagnostic_policy_loads_shipped_g1_manifest():
         pytest.skip("shipped g1_velocity.onnx not present")
     policy = OnnxDiagnosticPolicy(policy_path)
     assert policy.manifest.task_name == "g1_rough_velocity"
-    assert policy.manifest.observation_spec["dim"] == 286
+    assert policy.manifest.observation_spec["dim"] == 289
+    assert policy.manifest.observation_spec["version"] == "gobot_velocity_v3"
     assert policy.manifest.action_spec["dim"] == 29
-    actions = policy(np.zeros((2, 286), dtype=np.float32))
+    assert policy.manifest.extras["include_height_scan"] is True
+    assert policy.manifest.extras["solver_settings"]["convex_collision_iterations"] == 50
+    assert policy.manifest.extras["bipedal_gait_clock"]["enabled"] is True
+    assert policy.manifest.extras["bipedal_gait_clock"]["run_launch_clock_s"] == pytest.approx(0.40)
+    actions = policy(np.zeros((2, 289), dtype=np.float32))
     assert actions.shape == (2, 29)
     assert np.isfinite(actions).all()
 

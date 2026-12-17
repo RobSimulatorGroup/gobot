@@ -336,7 +336,7 @@ def test_playback_heading_hold_default_off_and_opt_in_with_286_and_289_onnx():
     project = REPO_ROOT / "examples/g1_velocity"
     shipped_onnx = project / "policies/g1_velocity.onnx"
     if not shipped_onnx.is_file():
-        pytest.skip("bundled 286-dim g1_velocity.onnx not present")
+        pytest.skip("bundled g1_velocity.onnx not present")
 
     ctx = gobot.app.context()
     ctx.set_project_path(str(project))
@@ -345,8 +345,13 @@ def test_playback_heading_hold_default_off_and_opt_in_with_286_and_289_onnx():
     cfg.project_path = project
     playback = VelocityPolicyPlayback(ctx, ctx.root, cfg, shipped_onnx, device="cuda:0")
     try:
-        # Default MUST be OFF.
+        # Default MUST be OFF, with bundled 289-dim ccd=50 & 0.40s launch clock restored.
         assert playback.heading_hold_enabled is False
+        assert playback.heading_hold_cfg.kp == pytest.approx(1.5)
+        assert cfg.mujoco_solver_settings["convex_collision_iterations"] == 50
+        assert cfg.observations.include_height_scan is True
+        assert cfg.gait_clock.enabled is True
+        assert cfg.gait_clock.run_launch_clock_s == pytest.approx(0.40)
         playback.command = (0.8, 0.0, 0.0)
         playback.step(nsteps=5)
         assert playback.last_applied_command == (0.8, 0.0, 0.0)

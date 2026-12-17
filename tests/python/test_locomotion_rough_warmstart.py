@@ -698,20 +698,72 @@ def test_editor_play_velocity_policy_playback_accepts_new_and_legacy_onnx(tmp_pa
             ctx.clear_world()
             ctx.clear_scene()
 
-    # Legacy shipped ONNX (ccd=500, 286-dim) MUST continue loading cleanly in Editor Play.
+    # Shipped default ONNX (289-dim, ccd=50, height_scan=True, run_launch_clock_s=0.40) MUST load cleanly
+    # on BOTH default Editor Play scene (g1_velocity_scene.jscn) and training scene (g1_scene.jscn).
     shipped_onnx = project / "policies/g1_velocity.onnx"
     if shipped_onnx.is_file():
-        ctx = gobot.app.context()
-        ctx.set_project_path(str(project))
-        ctx.load_scene("res://g1_velocity_scene.jscn")
-        cfg = task_config(Experiment(robot="g1", recipe="baseline", stage="rough"), play=True)
-        cfg.project_path = project
-        playback = VelocityPolicyPlayback(ctx, ctx.root, cfg, shipped_onnx, device="cuda:0")
-        try:
-            assert cfg.mujoco_solver_settings["convex_collision_iterations"] == 500
-            playback.command = (0.8, 0.0, 0.0)
-            playback.step(nsteps=5)
-        finally:
-            playback.close()
-            ctx.clear_world()
-            ctx.clear_scene()
+        for scene_path in ("res://g1_velocity_scene.jscn", "res://g1_scene.jscn"):
+            ctx = gobot.app.context()
+            ctx.set_project_path(str(project))
+            ctx.load_scene(scene_path)
+            cfg = task_config(Experiment(robot="g1", recipe="baseline", stage="rough"), play=True)
+            cfg.project_path = project
+            playback = VelocityPolicyPlayback(ctx, ctx.root, cfg, shipped_onnx, device="cuda:0")
+            try:
+                assert cfg.mujoco_solver_settings["convex_collision_iterations"] == 50
+                assert cfg.observations.include_height_scan is True
+                assert cfg.gait_clock.enabled is True
+                assert cfg.gait_clock.run_launch_clock_s == pytest.approx(0.40)
+                playback.command = (0.8, 0.0, 0.0)
+                playback.step(nsteps=5)
+            finally:
+                playback.close()
+                ctx.clear_world()
+                ctx.clear_scene()
+
+    # Legacy 286-dim (ccd=500, gait_clock disabled) ONNX MUST continue loading cleanly in Editor Play.
+    legacy_exp = Experiment(
+        robot="g1",
+        recipe="baseline",
+        stage="rough",
+        seed=44,
+        num_envs=2,
+        iterations=1,
+        hours=0.1,
+        save_interval=1,
+    )
+    legacy_cfg = task_config(legacy_exp)
+    legacy_cfg.mujoco_solver_settings["convex_collision_iterations"] = 500
+    legacy_cfg.gait_clock.enabled = False
+    legacy_agent = agent_config(legacy_exp, experiment_name=legacy_cfg.name)
+    legacy_agent["num_steps_per_env"] = 4
+    legacy_agent["actor"]["hidden_dims"] = [64, 32]
+    legacy_agent["critic"]["hidden_dims"] = [64, 32]
+    legacy_dir = tmp_path / "legacy_286_for_playback"
+    run(
+        legacy_exp,
+        legacy_dir,
+        task_cfg=legacy_cfg,
+        agent_cfg=legacy_agent,
+        backend="mujoco-cpu",
+        device="cpu",
+        no_eval=True,
+    )
+    legacy_onnx = tmp_path / "g1_legacy_286_playback.onnx"
+    verify_export(legacy_dir / "model_final.pt", legacy_onnx)
+    ctx = gobot.app.context()
+    ctx.set_project_path(str(project))
+    ctx.load_scene("res://g1_velocity_scene.jscn")
+    cfg = task_config(Experiment(robot="g1", recipe="baseline", stage="rough"), play=True)
+    cfg.project_path = project
+    playback = VelocityPolicyPlayback(ctx, ctx.root, cfg, legacy_onnx, device="cuda:0")
+    try:
+        assert cfg.mujoco_solver_settings["convex_collision_iterations"] == 500
+        assert cfg.observations.include_height_scan is True
+        assert cfg.gait_clock.enabled is False
+        playback.command = (0.8, 0.0, 0.0)
+        playback.step(nsteps=5)
+    finally:
+        playback.close()
+        ctx.clear_world()
+        ctx.clear_scene()
