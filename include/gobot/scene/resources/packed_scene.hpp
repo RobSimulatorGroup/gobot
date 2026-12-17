@@ -82,7 +82,6 @@ public:
         Ref<PackedScene> instance;
         std::vector<PropertyData> properties;
         std::vector<PropertyOverride> overrides;
-        bool allow_legacy_name_disambiguation = false; // Runtime-only flag for migrated v3/v4 direct instance children
     };
 
     std::size_t GetNodeCount() const;

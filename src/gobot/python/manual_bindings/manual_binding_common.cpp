@@ -1,10 +1,12 @@
 #include "manual_bindings_internal.hpp"
+#include "gobot/core/io/scene_document_migration.hpp"
 
 namespace gobot::python {
 
 void RegisterManualCommonBindings(py::module_& module) {
 
     module.attr("__version__") = Engine::GetVersionString();
+    module.attr("SCENE_DOCUMENT_VERSION") = kSceneDocumentCurrentVersion;
     module.def("version", []() {
         return Engine::GetVersionString();
     });

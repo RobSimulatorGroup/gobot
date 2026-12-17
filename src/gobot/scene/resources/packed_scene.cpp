@@ -829,29 +829,14 @@ void PackedScene::InheritedPropertyCache::Build(
                 std::string effective_name = Node::NormalizeSerializedNodeName(child_data->name);
                 auto& sibling_names = instance_child_names_by_parent[attach_parent_path];
                 if (effective_name.empty() || sibling_names.contains(effective_name)) {
-                    if (child_data->allow_legacy_name_disambiguation) {
-                        effective_name = Node::ResolveFastUniqueChildName(
-                                effective_name,
-                                sibling_names,
-                                sibling_names.size());
-                    } else {
-                        // NameConflict with inherited sibling or an earlier local attachment at the same slot.
-                        continue;
-                    }
+                    // NameConflict with inherited sibling or an earlier local attachment at the same slot.
+                    continue;
                 }
                 const std::string child_path = CombineRelativePaths(attach_parent_path, effective_name);
                 if (cache.nodes_by_path.contains(child_path) || reserved_paths.contains(child_path)) {
-                    if (child_data->allow_legacy_name_disambiguation) {
-                        sibling_names.insert(effective_name);
-                        effective_name = Node::ResolveFastUniqueChildName(
-                                effective_name,
-                                sibling_names,
-                                sibling_names.size());
-                    } else {
-                        continue;
-                    }
+                    continue;
                 }
-                const std::string final_child_path = CombineRelativePaths(attach_parent_path, effective_name);
+                const std::string final_child_path = child_path;
                 sibling_names.insert(effective_name);
                 reserved_paths.insert(final_child_path);
                 pending.push({child_idx, final_child_path, effective_name});
@@ -2848,33 +2833,19 @@ struct PackedScene::InstantiationContext {
                         !attach_parent->IsChildNameAvailable(nullptr, effective_name) ||
                         claimed_names.contains(effective_name);
                 if (name_conflict) {
-                    if (mount_data->allow_legacy_name_disambiguation) {
-                        std::unordered_set<std::string> existing_names = claimed_names;
-                        existing_names.reserve(attach_parent->GetChildCount() + claimed_names.size());
-                        for (std::size_t c = 0; c < attach_parent->GetChildCount(); ++c) {
-                            if (const Node* existing_child = attach_parent->GetChild(static_cast<int>(c))) {
-                                existing_names.insert(existing_child->GetName());
-                            }
-                        }
-                        effective_name = Node::ResolveFastUniqueChildName(
-                                effective_name,
-                                existing_names,
-                                attach_parent->GetChildCount() + claimed_names.size());
-                    } else {
-                        LOG_WARN("Preserving unresolved local attachment '{}' (type '{}') under '{}' in scene instance '{}': sibling name conflict.",
-                                 mount_data->name,
-                                 mount_data->type,
-                                 mount_subpath,
-                                 inst_node->GetName());
-                        UnresolvedInstanceAttachment record;
-                        record.parent_subpath = mount_subpath;
-                        record.node_name = mount_data->name;
-                        record.node_type = mount_data->type;
-                        record.reason = UnresolvedAttachmentReason::NameConflict;
-                        record.subtree = PackedScene::SliceSubtreeState(*state_, mount_idx);
-                        inst_node->AddUnresolvedInstanceAttachment(std::move(record));
-                        continue;
-                    }
+                    LOG_WARN("Preserving unresolved local attachment '{}' (type '{}') under '{}' in scene instance '{}': sibling name conflict.",
+                             mount_data->name,
+                             mount_data->type,
+                             mount_subpath,
+                             inst_node->GetName());
+                    UnresolvedInstanceAttachment record;
+                    record.parent_subpath = mount_subpath;
+                    record.node_name = mount_data->name;
+                    record.node_type = mount_data->type;
+                    record.reason = UnresolvedAttachmentReason::NameConflict;
+                    record.subtree = PackedScene::SliceSubtreeState(*state_, mount_idx);
+                    inst_node->AddUnresolvedInstanceAttachment(std::move(record));
+                    continue;
                 }
 
                 claimed_names.insert(effective_name);

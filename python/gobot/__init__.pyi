@@ -38,6 +38,7 @@ from ._core import (
     RigidBody3D as RigidBody3D,
     Robot3D as Robot3D,
     RobotMode as RobotMode,
+    SCENE_DOCUMENT_VERSION as SCENE_DOCUMENT_VERSION,
     Scene as Scene,
     SceneTransaction as SceneTransaction,
     Sensor3D as Sensor3D,

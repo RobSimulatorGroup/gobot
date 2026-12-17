@@ -927,6 +927,8 @@ class _SimulationDataWorker:
     ready: bool
     pending: bool
 
+SCENE_DOCUMENT_VERSION: int
+
 app: ModuleType
 physics: ModuleType
 rl: ModuleType
