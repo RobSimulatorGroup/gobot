@@ -210,6 +210,28 @@ def test_concurrent_publish_preserves_existing_directory_and_rolls_back_on_error
     assert str(backups[0]) in str(exc_info.value)
     assert (backups[0] / "concurrent_marker.txt").read_text(encoding="utf-8") == "winner\n"
 
+    # Case 5: KeyboardInterrupt immediately after backup rename finishes must preserve the backup
+    # (never rmtree) and report its recovery path.
+    interrupt_target = tmp_path / "raced_interrupt"
+    module.ensure_assets(interrupt_target, archive=archive, sha256=digest)
+    (interrupt_target / "interrupt_marker.txt").write_text("survive-sigint\n", encoding="utf-8")
+
+    def interrupt_after_backup_rename(self, dest):
+        result = orig_rename(self, dest)
+        if self == interrupt_target and f".{interrupt_target.name}-backup-" in str(dest):
+            raise KeyboardInterrupt("simulated interrupt right after rename")
+        return result
+
+    monkeypatch.setattr(Path, "rename", interrupt_after_backup_rename)
+    with pytest.raises(RuntimeError, match="Previous assets were preserved at") as sigint_exc:
+        module.ensure_assets(interrupt_target, archive=archive, sha256=digest, force=True)
+    monkeypatch.setattr(Path, "rename", orig_rename)
+    assert isinstance(sigint_exc.value.__cause__, KeyboardInterrupt)
+    int_backups = list(tmp_path.glob(f".{interrupt_target.name}-backup-*/{interrupt_target.name}"))
+    assert len(int_backups) == 1
+    assert str(int_backups[0]) in str(sigint_exc.value)
+    assert (int_backups[0] / "interrupt_marker.txt").read_text(encoding="utf-8") == "survive-sigint\n"
+
 
 def test_supermimic_project_load_hook_installs_in_place_without_touching_project_files(
     tmp_path, monkeypatch, capsys
@@ -486,6 +508,45 @@ def test_g1_track_force_upgrade_preserves_backup_when_install_and_rollback_both_
         finally:
             monkeypatch.setattr(Path, "rename", orig_rename)
             fs_project.chmod(0o755)
+
+    # Case 3: KeyboardInterrupt immediately after backup rename completes must preserve the backup
+    # and report its recovery path (never rmtree a non-empty backup container).
+    int_project = _make_g1_track_project(tmp_path / "interrupt_after_backup")
+    _write_files(int_project, _g1_track_fixture_files(b"solid old\nendsolid old\n", scene_version=3))
+    (int_project / "assets/custom_interrupt_note.txt").write_text("survive-interrupt\n", encoding="utf-8")
+
+    def interrupt_after_backup(self, dest):
+        result = orig_rename(self, dest)
+        if self == int_project / "assets" and ".assets-backup-" in str(dest):
+            raise KeyboardInterrupt("simulated interrupt after rename")
+        return result
+
+    monkeypatch.setattr(Path, "rename", interrupt_after_backup)
+    with pytest.raises(RuntimeError, match="Previous assets were preserved at") as int_exc:
+        g1_track_prepare.ensure_assets(int_project, v2_archive.as_uri(), v2_digest, force=True)
+    monkeypatch.setattr(Path, "rename", orig_rename)
+    assert isinstance(int_exc.value.__cause__, KeyboardInterrupt)
+    int_backups = list(int_project.glob(".assets-backup-*/assets"))
+    assert len(int_backups) == 1
+    assert str(int_backups[0]) in str(int_exc.value)
+    assert (int_backups[0] / "custom_interrupt_note.txt").read_text(encoding="utf-8") == "survive-interrupt\n"
+
+    # Case 4: Failure BEFORE backup rename completes removes only the empty backup container.
+    pre_fail_project = _make_g1_track_project(tmp_path / "fail_before_backup")
+    _write_files(pre_fail_project, _g1_track_fixture_files(b"solid old\nendsolid old\n", scene_version=3))
+    (pre_fail_project / "assets/pre_fail_note.txt").write_text("still-at-origin\n", encoding="utf-8")
+
+    def fail_before_backup(self, dest):
+        if self == pre_fail_project / "assets" and ".assets-backup-" in str(dest):
+            raise PermissionError("simulated pre-backup rename failure")
+        return orig_rename(self, dest)
+
+    monkeypatch.setattr(Path, "rename", fail_before_backup)
+    with pytest.raises(PermissionError, match="simulated pre-backup rename failure"):
+        g1_track_prepare.ensure_assets(pre_fail_project, v2_archive.as_uri(), v2_digest, force=True)
+    monkeypatch.setattr(Path, "rename", orig_rename)
+    assert not list(pre_fail_project.glob(".assets-backup-*"))
+    assert (pre_fail_project / "assets/pre_fail_note.txt").read_text(encoding="utf-8") == "still-at-origin\n"
 
 
 def test_g1_track_rejects_fresh_legacy_archive_and_preserves_custom_v1_install(tmp_path):

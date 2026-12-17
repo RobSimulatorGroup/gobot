@@ -150,6 +150,13 @@ def _install_lock(lock_path: Path):
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _remove_empty_dir(path: Path) -> None:
+    try:
+        path.rmdir()
+    except OSError:
+        pass
+
+
 def _swap_directory(
     source_dir: Path,
     dest_dir: Path,
@@ -168,8 +175,13 @@ def _swap_directory(
         backup_path = backup_container / dest_dir.name
         try:
             dest_dir.rename(backup_path)
-        except BaseException:
-            shutil.rmtree(backup_container, ignore_errors=True)
+        except BaseException as backup_error:
+            if backup_path.exists() or backup_path.is_symlink():
+                raise RuntimeError(
+                    f"Interrupted while backing up '{dest_dir}' ({backup_error!r}). "
+                    f"Previous assets were preserved at '{backup_path}'."
+                ) from backup_error
+            _remove_empty_dir(backup_container)
             raise
         try:
             source_dir.rename(dest_dir)
@@ -178,14 +190,17 @@ def _swap_directory(
                 try:
                     backup_path.rename(dest_dir)
                 except BaseException as rollback_error:
-                    raise RuntimeError(
-                        f"Failed to replace '{dest_dir}' ({install_error}) and rollback failed "
-                        f"({rollback_error}). Previous assets were preserved at '{backup_path}'."
-                    ) from install_error
-                shutil.rmtree(backup_container, ignore_errors=True)
+                    if backup_path.exists() or backup_path.is_symlink():
+                        raise RuntimeError(
+                            f"Failed to replace '{dest_dir}' ({install_error!r}) and rollback failed "
+                            f"({rollback_error!r}). Previous assets were preserved at '{backup_path}'."
+                        ) from install_error
+                    _remove_empty_dir(backup_container)
+                    raise
+                _remove_empty_dir(backup_container)
                 raise
             raise RuntimeError(
-                f"Failed to replace '{dest_dir}' ({install_error}) and could not restore backup "
+                f"Failed to replace '{dest_dir}' ({install_error!r}) and could not restore backup "
                 f"because '{dest_dir}' already exists. Previous assets were preserved at '{backup_path}'."
             ) from install_error
         shutil.rmtree(backup_container)
