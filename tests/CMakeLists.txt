@@ -171,7 +171,8 @@ add_executable(test_editor_interactions
         editor/test_editor_interactions.cpp
         editor/test_editor_play_and_proxy.cpp
         editor/test_editor_inspector_containers.cpp
-        editor/test_editor_inspector_multiselect.cpp)
+        editor/test_editor_inspector_multiselect.cpp
+        editor/test_editor_override_repair.cpp)
 target_compile_options(test_editor_interactions PUBLIC "${GOBOT_COMPILE_OPTIONS}")
 target_include_directories(test_editor_interactions PRIVATE
         ${PROJECT_SOURCE_DIR}/3rdparty/ImGuiColorTextEdit
