@@ -640,6 +640,20 @@ bool ApplyOverrideRepairPlanCommand::DoInitial(Node* instance_root) {
     };
 
     // Stage C - Phase 1: Mount staged attachments (OnSceneInstantiated() STILL deferred).
+    struct Phase1MotionParentTransformCapture {
+        bool captured{false};
+        bool parent_motion_mode_enabled{false};
+        JointType parent_joint_type{JointType::Fixed};
+        Vector3 parent_axis{Vector3::UnitZ()};
+        RealType parent_joint_position{0.0};
+        RealType parent_motion_reference_position{0.0};
+        Variant position;
+        Variant rotation_degrees;
+        Variant scale;
+    };
+    std::vector<Phase1MotionParentTransformCapture> phase1_root_transforms;
+    phase1_root_transforms.reserve(staged_attachments.size());
+
     for (std::size_t i = 0; i < staged_attachments.size(); ++i) {
         auto& staged = staged_attachments[i];
         if (ShouldInjectFailure(detail::OverrideRepairFailurePoint::InitialAttachmentStep, i)) {
@@ -662,6 +676,22 @@ bool ApplyOverrideRepairPlanCommand::DoInitial(Node* instance_root) {
             return rollback_initial(
                     i, 0, "Failed to attach local subtree '" + staged.action.effective_node_name + "'.");
         }
+
+        Phase1MotionParentTransformCapture p1_capture;
+        if (const auto* parent_joint = Object::PointerCastTo<Joint3D>(staged.attach_parent);
+            parent_joint != nullptr &&
+            Object::PointerCastTo<Node3D>(staged.root_node) != nullptr) {
+            p1_capture.captured = true;
+            p1_capture.parent_motion_mode_enabled = parent_joint->IsMotionModeEnabled();
+            p1_capture.parent_joint_type = parent_joint->GetJointType();
+            p1_capture.parent_axis = parent_joint->GetAxis();
+            p1_capture.parent_joint_position = parent_joint->GetJointPosition();
+            p1_capture.parent_motion_reference_position = parent_joint->GetMotionReferencePosition();
+            p1_capture.position = staged.root_node->Get("position");
+            p1_capture.rotation_degrees = staged.root_node->Get("rotation_degrees");
+            p1_capture.scale = staged.root_node->Get("scale");
+        }
+        phase1_root_transforms.push_back(std::move(p1_capture));
 
         ExecutedAttachmentRecord rec;
         rec.attachment_id = staged.action.attachment_id;
@@ -772,6 +802,44 @@ bool ApplyOverrideRepairPlanCommand::DoInitial(Node* instance_root) {
     last_failure_mutated_scene_ = false;
     UpdateResultCounts(instance_root, OverrideRepairApplyStatus::Applied);
     PackedScene::DispatchSceneInstantiated(all_pending_instantiated);
+
+    // Capture post-DoInitial attachment subtree baselines (normalized to pre-Phase-2/3 detached transform
+    // if a Motion-mode Joint3D parent moved during Phase 3) so Redo catches tampering both before and after Undo.
+    for (std::size_t i = 0; i < executed_attachments_.size(); ++i) {
+        auto& att = executed_attachments_[i];
+        Node* mounted = Object::PointerCastTo<Node>(ObjectDB::GetInstance(att.reattached_node_id));
+        if (mounted == nullptr) {
+            continue;
+        }
+        DetachedSubtreeStateSnapshot snap = detail::CaptureDetachedSubtreeStateSnapshot(mounted);
+        if (i < phase1_root_transforms.size() &&
+            phase1_root_transforms[i].captured &&
+            !snap.nodes.empty()) {
+            const auto* parent_joint =
+                    Object::PointerCastTo<Joint3D>(ObjectDB::GetInstance(att.attached_parent_id));
+            const auto& p1 = phase1_root_transforms[i];
+            const bool parent_motion_changed =
+                    parent_joint != nullptr &&
+                    (parent_joint->IsMotionModeEnabled() != p1.parent_motion_mode_enabled ||
+                     parent_joint->GetJointType() != p1.parent_joint_type ||
+                     !parent_joint->GetAxis().isApprox(p1.parent_axis, CMP_EPSILON) ||
+                     std::abs(parent_joint->GetJointPosition() - p1.parent_joint_position) > CMP_EPSILON ||
+                     std::abs(parent_joint->GetMotionReferencePosition() - p1.parent_motion_reference_position) >
+                             CMP_EPSILON);
+            if (parent_motion_changed) {
+                for (auto& [prop_name, prop_val] : snap.nodes[0].storage_properties) {
+                    if (prop_name == "position" && p1.position.is_valid()) {
+                        prop_val = p1.position;
+                    } else if (prop_name == "rotation_degrees" && p1.rotation_degrees.is_valid()) {
+                        prop_val = p1.rotation_degrees;
+                    } else if (prop_name == "scale" && p1.scale.is_valid()) {
+                        prop_val = p1.scale;
+                    }
+                }
+            }
+        }
+        att.initial_detached_subtree_snapshot = std::move(snap);
+    }
     return true;
 }
 
@@ -838,6 +906,16 @@ bool ApplyOverrideRepairPlanCommand::DoRedo(Node* instance_root) {
             node == attach_parent ||
             node->IsAncestorOf(attach_parent)) {
             return reject_stale_redo("Tombstoned attachment subtree is no longer valid for redo.");
+        }
+        const DetachedSubtreeStateSnapshot live_subtree_snap =
+                detail::CaptureDetachedSubtreeStateSnapshot(node);
+        if (live_subtree_snap.Empty() ||
+            !att.initial_detached_subtree_snapshot.has_value() ||
+            live_subtree_snap != *att.initial_detached_subtree_snapshot ||
+            (att.undo_detached_subtree_snapshot.has_value() &&
+             live_subtree_snap != *att.undo_detached_subtree_snapshot)) {
+            return reject_stale_redo(
+                    "Tombstoned attachment subtree state, resources, or topology changed since undo.");
         }
         if (!attach_parent->CanEditChildren(node) ||
             !attach_parent->IsChildNameAvailable(node, att.attached_name)) {
@@ -1245,6 +1323,11 @@ bool ApplyOverrideRepairPlanCommand::Undo() {
                 (attach_parent != nullptr && node != nullptr) ? attach_parent->CanEditChildren(node) : false;
         att.undo_parent_state_snapshot = detail::CaptureTargetNodeStateSnapshot(
                 instance_root, attach_parent, att.new_parent_subpath, {}, parent_edit_ok);
+        if (node != nullptr) {
+            att.undo_detached_subtree_snapshot = detail::CaptureDetachedSubtreeStateSnapshot(node);
+        } else {
+            att.undo_detached_subtree_snapshot.reset();
+        }
     }
     for (auto& ov : executed_overrides_) {
         PropertyOverride live_source;

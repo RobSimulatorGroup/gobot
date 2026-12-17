@@ -128,6 +128,62 @@ struct GOBOT_EXPORT TargetNodeStateSnapshot {
     [[nodiscard]] bool operator==(const TargetNodeStateSnapshot& other) const;
 };
 
+struct GOBOT_EXPORT DetachedSubtreeOverrideSnapshot {
+    NodePath target;
+    std::string property;
+    PropertyOverrideStatus status{PropertyOverrideStatus::Applied};
+    std::optional<Json> raw_json;
+    std::vector<std::pair<std::string, Variant>> scalar_values;
+    std::vector<std::pair<std::string, std::vector<ObjectID>>> resource_ref_slots;
+
+    [[nodiscard]] bool operator==(const DetachedSubtreeOverrideSnapshot& other) const;
+};
+
+struct GOBOT_EXPORT DetachedSubtreeAttachmentSnapshot {
+    std::uint64_t id{0};
+    NodePath parent_subpath;
+    std::string node_name;
+    std::string node_type;
+    UnresolvedAttachmentReason reason{UnresolvedAttachmentReason::MissingParent};
+    ObjectID subtree_id{};
+    const PackedScene* subtree_ptr{nullptr};
+
+    [[nodiscard]] bool operator==(const DetachedSubtreeAttachmentSnapshot& other) const = default;
+};
+
+struct GOBOT_EXPORT DetachedSubtreeNodeSnapshot {
+    ObjectID node_id{};
+    ObjectID parent_id{};
+    std::size_t sibling_index{0};
+    std::size_t child_count{0};
+    std::string name;
+    std::string class_name;
+    bool inherited_from_scene_instance{false};
+    ObjectID scene_instance_id{};
+    const PackedScene* scene_instance_ptr{nullptr};
+    std::vector<std::pair<std::string, Variant>> storage_properties;
+    std::vector<std::pair<std::string, std::vector<ObjectID>>> resource_ref_slots;
+    std::vector<DetachedSubtreeOverrideSnapshot> property_overrides;
+    std::vector<DetachedSubtreeAttachmentSnapshot> unresolved_attachments;
+    std::optional<RealType> joint_motion_reference_position;
+    std::optional<bool> joint_has_authored_motion_reference;
+    std::optional<bool> joint_motion_mode_enabled;
+    std::optional<int> robot_mode;
+
+    [[nodiscard]] bool operator==(const DetachedSubtreeNodeSnapshot& other) const;
+};
+
+struct GOBOT_EXPORT DetachedSubtreeStateSnapshot {
+    std::vector<DetachedSubtreeNodeSnapshot> nodes;
+    std::optional<ResourceValueSnapshot> resource_snapshot;
+
+    [[nodiscard]] bool Empty() const noexcept {
+        return nodes.empty();
+    }
+
+    [[nodiscard]] bool operator==(const DetachedSubtreeStateSnapshot& other) const;
+};
+
 struct OverrideRebindCandidateOptions {
     bool include_different_property_names{false};
     bool include_instance_root{true};
@@ -336,6 +392,8 @@ private:
         std::optional<UnresolvedInstanceAttachment> undo_attachment;
         std::optional<PackedSceneFingerprint> undo_subtree_fingerprint;
         std::optional<TargetNodeStateSnapshot> undo_parent_state_snapshot;
+        std::optional<DetachedSubtreeStateSnapshot> initial_detached_subtree_snapshot;
+        std::optional<DetachedSubtreeStateSnapshot> undo_detached_subtree_snapshot;
         UnresolvedInstanceAttachment removed_attachment;
         std::size_t removed_index{0};
         ObjectID reattached_node_id{};
@@ -413,6 +471,9 @@ namespace detail {
         const NodePath& target_path,
         const std::vector<std::string>& touched_properties,
         bool edit_allowed);
+
+[[nodiscard]] GOBOT_EXPORT DetachedSubtreeStateSnapshot CaptureDetachedSubtreeStateSnapshot(
+        const Node* subtree_root);
 
 enum class OverrideRepairFailurePoint {
     None,

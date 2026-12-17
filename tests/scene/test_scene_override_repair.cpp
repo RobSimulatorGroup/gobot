@@ -98,15 +98,20 @@ std::pair<ScopedNode, Node*> InstantiateHostWithUnresolved(
     const int inst_idx = state->AddNode(inst_data);
 
     for (const auto& [parent_subpath, node_name, subtree] : local_mounts) {
-        const SceneState::NodeData* sub_root = subtree->GetState()->GetNodeData(0);
-        SceneState::NodeData mount_data;
-        mount_data.type = sub_root->type;
-        mount_data.name = node_name;
-        mount_data.parent = inst_idx;
-        mount_data.parent_subpath = NodePath(parent_subpath);
-        mount_data.properties = sub_root->properties;
-        mount_data.instance = sub_root->instance;
-        state->AddNode(mount_data);
+        const Ref<SceneState> sub_state = subtree->GetState();
+        std::vector<int> index_map(sub_state->GetNodeCount(), -1);
+        for (std::size_t i = 0; i < sub_state->GetNodeCount(); ++i) {
+            const SceneState::NodeData* sub_node = sub_state->GetNodeData(i);
+            SceneState::NodeData mount_data = *sub_node;
+            if (i == 0) {
+                mount_data.name = node_name;
+                mount_data.parent = inst_idx;
+                mount_data.parent_subpath = NodePath(parent_subpath);
+            } else {
+                mount_data.parent = index_map[static_cast<std::size_t>(sub_node->parent)];
+            }
+            index_map[i] = state->AddNode(mount_data);
+        }
     }
 
     ScopedNode world(world_packed->Instantiate());
@@ -2536,6 +2541,698 @@ TEST(SceneOverrideRepairTest, p23_2b_packed_scene_fingerprint_tracks_internal_re
         // Break RefCounted cycle cleanly before exiting scope.
         res_a->SetPeer({});
         res_b->SetPeer({});
+    }
+}
+
+TEST(SceneOverrideRepairTest, p23_2c_redo_rejects_tombstoned_root_and_descendant_property_name_and_resource_mutations) {
+    auto build_robot_scene = []() -> Ref<PackedScene> {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("Robot");
+        auto* arm = Object::New<Link3D>();
+        arm->SetName("Arm");
+        auto* mid = Object::New<Link3D>();
+        mid->SetName("Mid");
+        auto* wrist = Object::New<Joint3D>();
+        wrist->SetName("Wrist");
+        wrist->SetDriveStiffness(10.0);
+        mid->AddChild(wrist);
+        arm->AddChild(mid);
+        robot->AddChild(arm);
+        return PackAndDelete(robot);
+    };
+
+    // 1. After Undo: mutating the retained tombstoned root node property (fov_y: 75 -> 90)
+    //    must reject Redo cleanly with StalePlan without mutating scene or cursor, and restoring
+    //    the exact state allows a subsequent Redo retry to succeed.
+    {
+        Ref<PackedScene> scene = build_robot_scene();
+        PropertyOverride ov;
+        ov.target = NodePath("Arm/Wrist");
+        ov.property = "drive_stiffness";
+        ov.value = Variant(static_cast<RealType>(80.0));
+
+        auto* cam75 = Object::New<Camera3D>();
+        cam75->SetName("WristCam");
+        cam75->SetFovy(75.0);
+        Ref<PackedScene> sub_ref = PackAndDelete(cam75);
+
+        auto [world, inst] = InstantiateHostWithUnresolved(
+                scene, "Robot", {ov}, {{"Arm/Wrist", "WristCam", sub_ref}});
+
+        SceneCommandStack stack;
+        const OverrideRepairPlan plan = BuildOverrideRepairPlan(inst);
+        ASSERT_EQ(plan.safe_overrides.size(), 1u);
+        ASSERT_EQ(plan.safe_attachments.size(), 1u);
+        auto shared_result = std::make_shared<OverrideRepairApplyResult>();
+        ASSERT_TRUE(stack.Execute(std::make_unique<ApplyOverrideRepairPlanCommand>(plan, shared_result)));
+        ASSERT_EQ(shared_result->status, OverrideRepairApplyStatus::Applied);
+
+        auto* saved_cam = Object::PointerCastTo<Camera3D>(
+                inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/WristCam")));
+        ASSERT_NE(saved_cam, nullptr);
+        ASSERT_NEAR(saved_cam->GetFovy(), 75.0, 1e-6);
+
+        ASSERT_TRUE(stack.Undo());
+        ASSERT_TRUE(stack.CanRedo());
+        ASSERT_FALSE(stack.IsDirty());
+        ASSERT_TRUE(saved_cam->IsDeletedInUndo());
+        ASSERT_EQ(saved_cam->GetParent(), nullptr);
+
+        saved_cam->SetFovy(90.0);
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_EQ(shared_result->status, OverrideRepairApplyStatus::StalePlan);
+        EXPECT_TRUE(stack.CanRedo());
+        EXPECT_FALSE(stack.CanUndo());
+        EXPECT_FALSE(stack.IsDirty());
+        EXPECT_FALSE(stack.DidLastOperationMutateScene());
+        EXPECT_TRUE(saved_cam->IsDeletedInUndo());
+        EXPECT_EQ(saved_cam->GetParent(), nullptr);
+        auto* live_wrist = Object::PointerCastTo<Joint3D>(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist")));
+        ASSERT_NE(live_wrist, nullptr);
+        EXPECT_EQ(live_wrist->GetChildCount(), 0u);
+        EXPECT_NEAR(live_wrist->GetDriveStiffness(), 10.0, 1e-6);
+        EXPECT_EQ(inst->GetUnresolvedInstanceAttachments().size(), 1u);
+
+        // Root name drift after Undo must also reject Redo.
+        saved_cam->SetFovy(75.0);
+        saved_cam->SetName("TamperedCam");
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_EQ(shared_result->status, OverrideRepairApplyStatus::StalePlan);
+        EXPECT_TRUE(stack.CanRedo());
+        EXPECT_EQ(live_wrist->GetChildCount(), 0u);
+
+        // Restoring the exact pre-tamper state allows Redo to succeed cleanly.
+        saved_cam->SetName("WristCam");
+        EXPECT_TRUE(stack.Redo());
+        EXPECT_EQ(shared_result->status, OverrideRepairApplyStatus::Applied);
+        EXPECT_EQ(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/WristCam")), saved_cam);
+        EXPECT_NEAR(saved_cam->GetFovy(), 75.0, 1e-6);
+        EXPECT_NEAR(live_wrist->GetDriveStiffness(), 80.0, 1e-6);
+    }
+
+    // 2. Before Undo: out-of-band direct C++ mutation on mounted attachment BEFORE Undo
+    //    must also reject Redo via initial_detached_subtree_snapshot.
+    {
+        Ref<PackedScene> scene = build_robot_scene();
+        auto* cam75 = Object::New<Camera3D>();
+        cam75->SetName("WristCam");
+        cam75->SetFovy(75.0);
+        Ref<PackedScene> sub_ref = PackAndDelete(cam75);
+
+        auto [world, inst] = InstantiateHostWithUnresolved(
+                scene, "Robot", {}, {{"Arm/Wrist", "WristCam", sub_ref}});
+
+        SceneCommandStack stack;
+        ASSERT_EQ(ApplySafeOverrideRepairs(inst, &stack).status, OverrideRepairApplyStatus::Applied);
+        auto* saved_cam = Object::PointerCastTo<Camera3D>(
+                inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/WristCam")));
+        ASSERT_NE(saved_cam, nullptr);
+
+        // Mutate directly outside the command stack before Undo.
+        saved_cam->SetFovy(90.0);
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_TRUE(stack.CanRedo());
+        EXPECT_FALSE(stack.CanUndo());
+        EXPECT_FALSE(stack.IsDirty());
+        EXPECT_EQ(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist"))->GetChildCount(), 0u);
+        EXPECT_EQ(inst->GetUnresolvedInstanceAttachments().size(), 1u);
+    }
+
+    // 3. After Undo: descendant property, descendant name, and nested resource in-place mutations
+    //    (Material albedo, deep Image pixel, and non-revision-bumping BoxShape3D::SetSize) must each
+    //    independently reject Redo with StalePlan.
+    {
+        auto make_sensor_rig_scene = []() -> Ref<PackedScene> {
+            Ref<Image> img = MakeRef<Image>(2, 2, false, ImageFormat::RGBA8);
+            img->Fill(Color(1.0f, 0.0f, 0.0f, 1.0f));
+            Ref<Texture2D> tex = MakeRef<Texture2D>();
+            tex->SetImage(img);
+            Ref<PBRMaterial3D> mat = MakeRef<PBRMaterial3D>();
+            mat->SetAlbedo(Color(0.8f, 0.2f, 0.2f, 1.0f));
+            mat->SetAlbedoTexture(tex);
+            Ref<BoxShape3D> box_shape = MakeRef<BoxShape3D>();
+            box_shape->SetSize(Vector3(1.0, 1.0, 1.0));
+
+            auto* rig = Object::New<Node3D>();
+            rig->SetName("SensorRig");
+            auto* mesh_child = Object::New<MeshInstance3D>();
+            mesh_child->SetName("MeshChild");
+            mesh_child->SetCastShadow(true);
+            mesh_child->SetMaterial(mat);
+            auto* collider_child = Object::New<CollisionShape3D>();
+            collider_child->SetName("ColliderChild");
+            collider_child->SetPosition(Vector3(0.1, 0.2, 0.3));
+            collider_child->SetShape(box_shape);
+            rig->AddChild(mesh_child);
+            rig->AddChild(collider_child);
+            return PackAndDelete(rig);
+        };
+
+        // 3a-3c. Descendant scalar property, transform property, and name mutations (reversible).
+        {
+            Ref<PackedScene> scene = build_robot_scene();
+            Ref<PackedScene> rig_scene = make_sensor_rig_scene();
+            auto [world, inst] = InstantiateHostWithUnresolved(
+                    scene, "Robot", {}, {{"Arm/Wrist", "SensorRig", rig_scene}});
+
+            SceneCommandStack stack;
+            const OverrideRepairPlan plan = BuildOverrideRepairPlan(inst);
+            auto shared_result = std::make_shared<OverrideRepairApplyResult>();
+            ASSERT_TRUE(stack.Execute(std::make_unique<ApplyOverrideRepairPlanCommand>(plan, shared_result)));
+            ASSERT_EQ(shared_result->status, OverrideRepairApplyStatus::Applied);
+
+            auto* live_rig = inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/SensorRig"));
+            auto* live_mesh = Object::PointerCastTo<MeshInstance3D>(
+                    inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/SensorRig/MeshChild")));
+            auto* live_collider = Object::PointerCastTo<CollisionShape3D>(
+                    inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/SensorRig/ColliderChild")));
+            ASSERT_NE(live_rig, nullptr);
+            ASSERT_NE(live_mesh, nullptr);
+            ASSERT_NE(live_collider, nullptr);
+
+            ASSERT_TRUE(stack.Undo());
+
+            // 3a. Descendant scalar property mutation.
+            live_mesh->SetCastShadow(false);
+            EXPECT_FALSE(stack.Redo());
+            EXPECT_EQ(shared_result->status, OverrideRepairApplyStatus::StalePlan);
+            live_mesh->SetCastShadow(true);
+
+            // 3b. Descendant transform property mutation.
+            live_collider->SetPosition(Vector3(9.0, 0.2, 0.3));
+            EXPECT_FALSE(stack.Redo());
+            EXPECT_EQ(shared_result->status, OverrideRepairApplyStatus::StalePlan);
+            live_collider->SetPosition(Vector3(0.1, 0.2, 0.3));
+
+            // 3c. Descendant name mutation.
+            live_collider->SetName("RenamedCollider");
+            EXPECT_FALSE(stack.Redo());
+            EXPECT_EQ(shared_result->status, OverrideRepairApplyStatus::StalePlan);
+            live_collider->SetName("ColliderChild");
+
+            // After restoring node properties/names (no resource revision bump), Redo succeeds cleanly.
+            EXPECT_TRUE(stack.Redo());
+            EXPECT_EQ(shared_result->status, OverrideRepairApplyStatus::Applied);
+            EXPECT_EQ(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/SensorRig")), live_rig);
+        }
+
+        // 3d. Descendant nested Material albedo mutation (isolated instance).
+        {
+            Ref<PackedScene> scene = build_robot_scene();
+            Ref<PackedScene> rig_scene = make_sensor_rig_scene();
+            auto [world, inst] = InstantiateHostWithUnresolved(
+                    scene, "Robot", {}, {{"Arm/Wrist", "SensorRig", rig_scene}});
+
+            SceneCommandStack stack;
+            const OverrideRepairPlan plan = BuildOverrideRepairPlan(inst);
+            auto shared_result = std::make_shared<OverrideRepairApplyResult>();
+            ASSERT_TRUE(stack.Execute(std::make_unique<ApplyOverrideRepairPlanCommand>(plan, shared_result)));
+            auto* live_mesh = Object::PointerCastTo<MeshInstance3D>(
+                    inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/SensorRig/MeshChild")));
+            ASSERT_NE(live_mesh, nullptr);
+            Ref<PBRMaterial3D> live_mat = dynamic_pointer_cast<PBRMaterial3D>(live_mesh->GetMaterial());
+            ASSERT_TRUE(live_mat.IsValid());
+
+            ASSERT_TRUE(stack.Undo());
+            live_mat->SetAlbedo(Color(0.1f, 0.9f, 0.1f, 1.0f));
+            EXPECT_FALSE(stack.Redo());
+            EXPECT_EQ(shared_result->status, OverrideRepairApplyStatus::StalePlan);
+            EXPECT_TRUE(stack.CanRedo());
+            EXPECT_EQ(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist"))->GetChildCount(), 0u);
+        }
+
+        // 3e. Descendant deep Image pixel mutation (Material -> Texture2D -> Image, isolated instance).
+        {
+            Ref<PackedScene> scene = build_robot_scene();
+            Ref<PackedScene> rig_scene = make_sensor_rig_scene();
+            auto [world, inst] = InstantiateHostWithUnresolved(
+                    scene, "Robot", {}, {{"Arm/Wrist", "SensorRig", rig_scene}});
+
+            SceneCommandStack stack;
+            const OverrideRepairPlan plan = BuildOverrideRepairPlan(inst);
+            auto shared_result = std::make_shared<OverrideRepairApplyResult>();
+            ASSERT_TRUE(stack.Execute(std::make_unique<ApplyOverrideRepairPlanCommand>(plan, shared_result)));
+            auto* live_mesh = Object::PointerCastTo<MeshInstance3D>(
+                    inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/SensorRig/MeshChild")));
+            ASSERT_NE(live_mesh, nullptr);
+            Ref<PBRMaterial3D> live_mat = dynamic_pointer_cast<PBRMaterial3D>(live_mesh->GetMaterial());
+            ASSERT_TRUE(live_mat.IsValid());
+            ASSERT_TRUE(live_mat->GetAlbedoTexture().IsValid());
+            Ref<Image> live_img = live_mat->GetAlbedoTexture()->GetImage();
+            ASSERT_TRUE(live_img.IsValid());
+
+            ASSERT_TRUE(stack.Undo());
+            live_img->SetPixel(0, 0, Color(0.0f, 0.0f, 1.0f, 1.0f));
+            EXPECT_FALSE(stack.Redo());
+            EXPECT_EQ(shared_result->status, OverrideRepairApplyStatus::StalePlan);
+            EXPECT_TRUE(stack.CanRedo());
+            EXPECT_EQ(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist"))->GetChildCount(), 0u);
+        }
+
+        // 3f. Descendant non-revision-bumping BoxShape3D::SetSize mutation (isolated instance).
+        {
+            Ref<PackedScene> scene = build_robot_scene();
+            Ref<PackedScene> rig_scene = make_sensor_rig_scene();
+            auto [world, inst] = InstantiateHostWithUnresolved(
+                    scene, "Robot", {}, {{"Arm/Wrist", "SensorRig", rig_scene}});
+
+            SceneCommandStack stack;
+            const OverrideRepairPlan plan = BuildOverrideRepairPlan(inst);
+            auto shared_result = std::make_shared<OverrideRepairApplyResult>();
+            ASSERT_TRUE(stack.Execute(std::make_unique<ApplyOverrideRepairPlanCommand>(plan, shared_result)));
+            auto* live_collider = Object::PointerCastTo<CollisionShape3D>(
+                    inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/SensorRig/ColliderChild")));
+            ASSERT_NE(live_collider, nullptr);
+            Ref<BoxShape3D> live_box = dynamic_pointer_cast<BoxShape3D>(live_collider->GetShape());
+            ASSERT_TRUE(live_box.IsValid());
+
+            ASSERT_TRUE(stack.Undo());
+            const std::uint64_t rev_before = live_box->GetRevision();
+            live_box->SetSize(Vector3(2.0, 2.0, 2.0));
+            EXPECT_EQ(live_box->GetRevision(), rev_before);
+            EXPECT_FALSE(stack.Redo());
+            EXPECT_EQ(shared_result->status, OverrideRepairApplyStatus::StalePlan);
+            EXPECT_TRUE(stack.CanRedo());
+            EXPECT_EQ(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist"))->GetChildCount(), 0u);
+        }
+    }
+}
+
+TEST(SceneOverrideRepairTest, p23_2c_redo_rejects_tombstoned_subtree_topology_and_nested_instance_mutations) {
+    auto build_robot_scene = []() -> Ref<PackedScene> {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("Robot");
+        auto* arm = Object::New<Link3D>();
+        arm->SetName("Arm");
+        auto* mid = Object::New<Link3D>();
+        mid->SetName("Mid");
+        auto* wrist = Object::New<Joint3D>();
+        wrist->SetName("Wrist");
+        mid->AddChild(wrist);
+        arm->AddChild(mid);
+        robot->AddChild(arm);
+        return PackAndDelete(robot);
+    };
+
+    auto build_two_child_rig = []() -> Ref<PackedScene> {
+        auto* rig = Object::New<Node3D>();
+        rig->SetName("Rig");
+        auto* a = Object::New<Node3D>();
+        a->SetName("ChildA");
+        a->SetPosition(Vector3(1.0, 0.0, 0.0));
+        auto* b = Object::New<Node3D>();
+        b->SetName("ChildB");
+        b->SetPosition(Vector3(2.0, 0.0, 0.0));
+        rig->AddChild(a);
+        rig->AddChild(b);
+        return PackAndDelete(rig);
+    };
+
+    // 1. Adding a child to the attachment subtree before Undo outside the command stack
+    //    rejects Redo with StalePlan, and CaptureDetachedSubtreeStateSnapshot directly detects
+    //    add/remove/reorder/replace topology diffs as well.
+    {
+        Ref<PackedScene> scene = build_robot_scene();
+        Ref<PackedScene> rig_scene = build_two_child_rig();
+        auto [world, inst] = InstantiateHostWithUnresolved(
+                scene, "Robot", {}, {{"Arm/Wrist", "Rig", rig_scene}});
+
+        SceneCommandStack stack;
+        const OverrideRepairPlan plan = BuildOverrideRepairPlan(inst);
+        auto shared_result = std::make_shared<OverrideRepairApplyResult>();
+        ASSERT_TRUE(stack.Execute(std::make_unique<ApplyOverrideRepairPlanCommand>(plan, shared_result)));
+        Node* live_rig = inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/Rig"));
+        ASSERT_NE(live_rig, nullptr);
+
+        const DetachedSubtreeStateSnapshot snap_clean =
+                detail::CaptureDetachedSubtreeStateSnapshot(live_rig);
+        auto* extra = Object::New<Node3D>();
+        extra->SetName("ExtraChild");
+        live_rig->AddChild(extra);
+        const DetachedSubtreeStateSnapshot snap_added =
+                detail::CaptureDetachedSubtreeStateSnapshot(live_rig);
+        EXPECT_NE(snap_clean, snap_added);
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_EQ(shared_result->status, OverrideRepairApplyStatus::StalePlan);
+        EXPECT_TRUE(stack.CanRedo());
+        EXPECT_EQ(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist"))->GetChildCount(), 0u);
+    }
+
+    // 2. Removing a child from the attachment subtree rejects Redo.
+    {
+        Ref<PackedScene> scene = build_robot_scene();
+        Ref<PackedScene> rig_scene = build_two_child_rig();
+        auto [world, inst] = InstantiateHostWithUnresolved(
+                scene, "Robot", {}, {{"Arm/Wrist", "Rig", rig_scene}});
+
+        SceneCommandStack stack;
+        const OverrideRepairPlan plan = BuildOverrideRepairPlan(inst);
+        auto shared_result = std::make_shared<OverrideRepairApplyResult>();
+        ASSERT_TRUE(stack.Execute(std::make_unique<ApplyOverrideRepairPlanCommand>(plan, shared_result)));
+        Node* live_rig = inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/Rig"));
+        Node* child_b = inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/Rig/ChildB"));
+        ASSERT_NE(live_rig, nullptr);
+        ASSERT_NE(child_b, nullptr);
+
+        live_rig->RemoveChild(child_b);
+        Object::Delete(child_b);
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_EQ(shared_result->status, OverrideRepairApplyStatus::StalePlan);
+        EXPECT_TRUE(stack.CanRedo());
+        EXPECT_EQ(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist"))->GetChildCount(), 0u);
+    }
+
+    // 3. Reordering siblings inside the attachment subtree rejects Redo.
+    {
+        Ref<PackedScene> scene = build_robot_scene();
+        Ref<PackedScene> rig_scene = build_two_child_rig();
+        auto [world, inst] = InstantiateHostWithUnresolved(
+                scene, "Robot", {}, {{"Arm/Wrist", "Rig", rig_scene}});
+
+        SceneCommandStack stack;
+        const OverrideRepairPlan plan = BuildOverrideRepairPlan(inst);
+        auto shared_result = std::make_shared<OverrideRepairApplyResult>();
+        ASSERT_TRUE(stack.Execute(std::make_unique<ApplyOverrideRepairPlanCommand>(plan, shared_result)));
+        Node* live_rig = inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/Rig"));
+        Node* child_b = inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/Rig/ChildB"));
+        ASSERT_NE(live_rig, nullptr);
+        ASSERT_NE(child_b, nullptr);
+
+        live_rig->MoveChild(child_b, 0);
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_EQ(shared_result->status, OverrideRepairApplyStatus::StalePlan);
+        EXPECT_TRUE(stack.CanRedo());
+        EXPECT_EQ(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist"))->GetChildCount(), 0u);
+    }
+
+    // 4. Replacing a descendant with a brand-new node having the exact same name, class, and
+    //    property values (different ObjectID) rejects Redo.
+    {
+        Ref<PackedScene> scene = build_robot_scene();
+        Ref<PackedScene> rig_scene = build_two_child_rig();
+        auto [world, inst] = InstantiateHostWithUnresolved(
+                scene, "Robot", {}, {{"Arm/Wrist", "Rig", rig_scene}});
+
+        SceneCommandStack stack;
+        const OverrideRepairPlan plan = BuildOverrideRepairPlan(inst);
+        auto shared_result = std::make_shared<OverrideRepairApplyResult>();
+        ASSERT_TRUE(stack.Execute(std::make_unique<ApplyOverrideRepairPlanCommand>(plan, shared_result)));
+        Node* live_rig = inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/Rig"));
+        Node* child_a = inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/Rig/ChildA"));
+        ASSERT_NE(live_rig, nullptr);
+        ASSERT_NE(child_a, nullptr);
+
+        live_rig->RemoveChild(child_a);
+        Object::Delete(child_a);
+        auto* clone_a = Object::New<Node3D>();
+        clone_a->SetName("ChildA");
+        clone_a->SetPosition(Vector3(1.0, 0.0, 0.0));
+        live_rig->AddChild(clone_a);
+        live_rig->MoveChild(clone_a, 0);
+        ASSERT_TRUE(stack.Undo());
+
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_EQ(shared_result->status, OverrideRepairApplyStatus::StalePlan);
+        EXPECT_TRUE(stack.CanRedo());
+        EXPECT_EQ(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist"))->GetChildCount(), 0u);
+    }
+
+    // 5. Nested local scene instance inside tombstoned subtree: override change or scene_instance
+    //    detachment after Undo rejects Redo.
+    {
+        Ref<PackedScene> scene = build_robot_scene();
+
+        auto* gripper_root = Object::New<Node3D>();
+        gripper_root->SetName("Gripper");
+        auto* finger = Object::New<Node3D>();
+        finger->SetName("Finger");
+        finger->SetPosition(Vector3(0.0, 0.0, 0.1));
+        gripper_root->AddChild(finger);
+        Ref<PackedScene> gripper_scene = PackAndDelete(gripper_root);
+
+        auto* mount = Object::New<Node3D>();
+        mount->SetName("Mount");
+        Node* nested_gripper = gripper_scene->Instantiate();
+        ASSERT_NE(nested_gripper, nullptr);
+        nested_gripper->SetName("Gripper");
+        nested_gripper->SetSceneInstance(gripper_scene);
+        mount->AddChild(nested_gripper);
+        Ref<PackedScene> mount_scene = PackAndDelete(mount);
+
+        auto [world, inst] = InstantiateHostWithUnresolved(
+                scene, "Robot", {}, {{"Arm/Wrist", "Mount", mount_scene}});
+
+        SceneCommandStack stack;
+        const OverrideRepairPlan plan = BuildOverrideRepairPlan(inst);
+        auto shared_result = std::make_shared<OverrideRepairApplyResult>();
+        ASSERT_TRUE(stack.Execute(std::make_unique<ApplyOverrideRepairPlanCommand>(plan, shared_result)));
+        Node* live_gripper = inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/Mount/Gripper"));
+        ASSERT_NE(live_gripper, nullptr);
+        ASSERT_TRUE(live_gripper->GetSceneInstance().IsValid());
+        ASSERT_TRUE(stack.Undo());
+
+        // 5a. Adding an override on the tombstoned nested scene instance rejects Redo.
+        ASSERT_TRUE(live_gripper->SetPropertyOverride(
+                NodePath("Finger"), "position", Variant(Vector3(0.5, 0.0, 0.1))));
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_EQ(shared_result->status, OverrideRepairApplyStatus::StalePlan);
+        ASSERT_TRUE(live_gripper->ClearPropertyOverride(NodePath("Finger"), "position"));
+
+        // 5b. Detaching scene_instance on the tombstoned nested instance rejects Redo.
+        live_gripper->SetSceneInstance({});
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_EQ(shared_result->status, OverrideRepairApplyStatus::StalePlan);
+        EXPECT_TRUE(stack.CanRedo());
+        EXPECT_EQ(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist"))->GetChildCount(), 0u);
+    }
+}
+
+TEST(SceneOverrideRepairTest, p23_2c_redo_succeeds_after_clean_undo_cycles_and_motion_mode_joint_batch) {
+    // 1. Legitimate subsequent command undone + multiple Undo/Redo cycles succeed cleanly.
+    {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("Robot");
+        auto* arm = Object::New<Link3D>();
+        arm->SetName("Arm");
+        auto* mid = Object::New<Link3D>();
+        mid->SetName("Mid");
+        auto* wrist = Object::New<Joint3D>();
+        wrist->SetName("Wrist");
+        mid->AddChild(wrist);
+        arm->AddChild(mid);
+        robot->AddChild(arm);
+        Ref<PackedScene> scene = PackAndDelete(robot);
+
+        auto* cam75 = Object::New<Camera3D>();
+        cam75->SetName("WristCam");
+        cam75->SetFovy(75.0);
+        Ref<PackedScene> sub_ref = PackAndDelete(cam75);
+
+        auto [world, inst] = InstantiateHostWithUnresolved(
+                scene, "Robot", {}, {{"Arm/Wrist", "WristCam", sub_ref}});
+
+        SceneCommandStack stack;
+        ASSERT_EQ(ApplySafeOverrideRepairs(inst, &stack).status, OverrideRepairApplyStatus::Applied);
+        auto* cam = Object::PointerCastTo<Camera3D>(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/WristCam")));
+        ASSERT_NE(cam, nullptr);
+        const ObjectID cam_id = cam->GetInstanceId();
+
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                cam_id, "fov_y", Variant(static_cast<RealType>(85.0)))));
+        EXPECT_NEAR(cam->GetFovy(), 85.0, 1e-6);
+
+        ASSERT_TRUE(stack.Undo()); // Undoes fov_y = 85 -> back to 75
+        EXPECT_NEAR(cam->GetFovy(), 75.0, 1e-6);
+        ASSERT_TRUE(stack.Undo()); // Undoes repair -> tombstones WristCam
+        ASSERT_TRUE(stack.Redo()); // Redoes repair -> succeeds cleanly
+        EXPECT_EQ(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/WristCam")), cam);
+        EXPECT_EQ(cam->GetInstanceId(), cam_id);
+        ASSERT_TRUE(stack.Undo());
+        ASSERT_TRUE(stack.Redo());
+        EXPECT_EQ(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/WristCam")), cam);
+        EXPECT_NEAR(cam->GetFovy(), 75.0, 1e-6);
+    }
+
+    // 2. Motion-mode robot with simultaneous Joint3D.joint_position override and non-articulated
+    //    attachment on a Link3D above the locked joint: Do -> Undo -> Redo succeeds cleanly, while
+    //    tampering with the tombstoned camera after a second Undo still rejects Redo with StalePlan.
+    {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("Robot");
+        robot->SetMode(RobotMode::Motion);
+        auto* arm = Object::New<Link3D>();
+        arm->SetName("Arm");
+        auto* mid = Object::New<Link3D>();
+        mid->SetName("Mid");
+        auto* mount_link = Object::New<Link3D>();
+        mount_link->SetName("MountLink");
+        auto* wrist = Object::New<Joint3D>();
+        wrist->SetName("Wrist");
+        wrist->SetJointType(JointType::Revolute);
+        wrist->SetAxis(Vector3(0.0, 0.0, 1.0));
+        wrist->SetLowerLimit(-1.5);
+        wrist->SetUpperLimit(1.5);
+        wrist->SetMotionReferencePosition(0.0);
+        wrist->SetJointPosition(0.0);
+        auto* hand_link = Object::New<Link3D>();
+        hand_link->SetName("HandLink");
+        hand_link->SetPosition(Vector3(0.5, 0.0, 0.0));
+        wrist->AddChild(hand_link);
+        mid->AddChild(mount_link);
+        mid->AddChild(wrist);
+        arm->AddChild(mid);
+        robot->AddChild(arm);
+        Ref<PackedScene> scene = PackAndDelete(robot);
+
+        PropertyOverride ov;
+        ov.target = NodePath("Arm/Wrist");
+        ov.property = "joint_position";
+        ov.value = Variant(static_cast<RealType>(0.6));
+
+        auto* cam75 = Object::New<Camera3D>();
+        cam75->SetName("WristCam");
+        cam75->SetFovy(75.0);
+        cam75->SetPosition(Vector3(1.0, 0.0, 0.0));
+        Ref<PackedScene> sub_ref = PackAndDelete(cam75);
+
+        auto [world, inst] = InstantiateHostWithUnresolved(
+                scene, "Robot", {ov}, {{"Arm/MountLink", "WristCam", sub_ref}});
+
+        auto* live_wrist = Object::PointerCastTo<Joint3D>(inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist")));
+        auto* live_mount = Object::PointerCastTo<Link3D>(
+                inst->GetNodeOrNull(NodePath("Arm/Mid/MountLink")));
+        auto* live_hand = Object::PointerCastTo<Link3D>(
+                inst->GetNodeOrNull(NodePath("Arm/Mid/Wrist/HandLink")));
+        ASSERT_NE(live_wrist, nullptr);
+        ASSERT_NE(live_mount, nullptr);
+        ASSERT_NE(live_hand, nullptr);
+        ASSERT_TRUE(live_wrist->IsMotionModeEnabled());
+        ASSERT_NEAR(live_wrist->GetJointPosition(), 0.0, 1e-5);
+
+        SceneCommandStack stack;
+        const OverrideRepairPlan plan = BuildOverrideRepairPlan(inst);
+        ASSERT_EQ(plan.safe_overrides.size(), 1u);
+        ASSERT_EQ(plan.safe_attachments.size(), 1u);
+        auto shared_result = std::make_shared<OverrideRepairApplyResult>();
+        ASSERT_TRUE(stack.Execute(std::make_unique<ApplyOverrideRepairPlanCommand>(plan, shared_result)));
+        ASSERT_EQ(shared_result->status, OverrideRepairApplyStatus::Applied);
+        EXPECT_NEAR(live_wrist->GetJointPosition(), 0.6, 1e-5);
+        EXPECT_GT((live_hand->GetPosition() - Vector3(0.5, 0.0, 0.0)).norm(), 0.1);
+
+        auto* saved_cam = Object::PointerCastTo<Camera3D>(
+                inst->GetNodeOrNull(NodePath("Arm/Mid/MountLink/WristCam")));
+        ASSERT_NE(saved_cam, nullptr);
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_NEAR(live_wrist->GetJointPosition(), 0.0, 1e-5);
+        EXPECT_TRUE(saved_cam->IsDeletedInUndo());
+
+        // Clean Redo must succeed cleanly in Motion mode.
+        ASSERT_TRUE(stack.Redo());
+        EXPECT_EQ(shared_result->status, OverrideRepairApplyStatus::Applied);
+        EXPECT_EQ(inst->GetNodeOrNull(NodePath("Arm/Mid/MountLink/WristCam")), saved_cam);
+        EXPECT_NEAR(live_wrist->GetJointPosition(), 0.6, 1e-5);
+
+        // Second Undo followed by tampering with tombstoned WristCam must reject Redo.
+        ASSERT_TRUE(stack.Undo());
+        saved_cam->SetFovy(90.0);
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_EQ(shared_result->status, OverrideRepairApplyStatus::StalePlan);
+        EXPECT_TRUE(stack.CanRedo());
+        EXPECT_EQ(live_mount->GetChildCount(), 0u);
+        EXPECT_NEAR(live_wrist->GetJointPosition(), 0.0, 1e-5);
+    }
+
+    // 3. Assembly -> Motion transition in the same batch as mounting a non-articulated Camera3D
+    //    directly onto a posed Joint3D: Phase 3 ApplyJointMotion shifts WristCam's runtime transform,
+    //    Undo restores WristCam's assembly transform and detaches it, and Redo must still succeed
+    //    without false-positive transform drift (while post-Undo tampering is still rejected).
+    {
+        auto* root = Object::New<Node3D>();
+        root->SetName("Cell");
+        auto* bay = Object::New<Node3D>();
+        bay->SetName("Bay");
+        auto* sub = Object::New<Node3D>();
+        sub->SetName("Sub");
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("ArmBot");
+        robot->SetMode(RobotMode::Assembly);
+        auto* wrist = Object::New<Joint3D>();
+        wrist->SetName("Wrist");
+        wrist->SetJointType(JointType::Revolute);
+        wrist->SetAxis(Vector3(0.0, 0.0, 1.0));
+        wrist->SetLowerLimit(-1.5);
+        wrist->SetUpperLimit(1.5);
+        wrist->SetMotionReferencePosition(0.0);
+        wrist->SetJointPosition(0.6);
+        robot->AddChild(wrist);
+        sub->AddChild(robot);
+        bay->AddChild(sub);
+        root->AddChild(bay);
+        Ref<PackedScene> scene = PackAndDelete(root);
+
+        PropertyOverride ov;
+        ov.target = NodePath("Bay/ArmBot");
+        ov.property = "mode";
+        ov.value = Variant(RobotMode::Motion);
+
+        auto* cam75 = Object::New<Camera3D>();
+        cam75->SetName("WristCam");
+        cam75->SetFovy(75.0);
+        cam75->SetPosition(Vector3(1.0, 0.0, 0.0));
+        Ref<PackedScene> sub_ref = PackAndDelete(cam75);
+
+        auto [world, inst] = InstantiateHostWithUnresolved(
+                scene, "Cell", {ov}, {{"Bay/ArmBot/Wrist", "WristCam", sub_ref}});
+
+        auto* live_robot = Object::PointerCastTo<Robot3D>(
+                inst->GetNodeOrNull(NodePath("Bay/Sub/ArmBot")));
+        auto* live_wrist = Object::PointerCastTo<Joint3D>(
+                inst->GetNodeOrNull(NodePath("Bay/Sub/ArmBot/Wrist")));
+        ASSERT_NE(live_robot, nullptr);
+        ASSERT_NE(live_wrist, nullptr);
+        ASSERT_EQ(live_robot->GetMode(), RobotMode::Assembly);
+
+        SceneCommandStack stack;
+        const OverrideRepairPlan plan = BuildOverrideRepairPlan(inst);
+        ASSERT_EQ(plan.safe_overrides.size(), 1u);
+        ASSERT_EQ(plan.safe_attachments.size(), 1u);
+        auto shared_result = std::make_shared<OverrideRepairApplyResult>();
+        ASSERT_TRUE(stack.Execute(std::make_unique<ApplyOverrideRepairPlanCommand>(plan, shared_result)));
+        ASSERT_EQ(shared_result->status, OverrideRepairApplyStatus::Applied);
+        EXPECT_EQ(live_robot->GetMode(), RobotMode::Motion);
+
+        auto* saved_cam = Object::PointerCastTo<Camera3D>(
+                inst->GetNodeOrNull(NodePath("Bay/Sub/ArmBot/Wrist/WristCam")));
+        ASSERT_NE(saved_cam, nullptr);
+        // Phase 3 Robot.mode = Motion rotated WristCam away from its authored (1, 0, 0) position.
+        EXPECT_GT((saved_cam->GetPosition() - Vector3(1.0, 0.0, 0.0)).norm(), 0.1);
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_EQ(live_robot->GetMode(), RobotMode::Assembly);
+        EXPECT_TRUE(saved_cam->IsDeletedInUndo());
+        EXPECT_LT((saved_cam->GetPosition() - Vector3(1.0, 0.0, 0.0)).norm(), 1e-5);
+
+        // Clean Redo succeeds cleanly because Phase-1 pre-Motion transform baseline matches post-Undo.
+        ASSERT_TRUE(stack.Redo());
+        EXPECT_EQ(shared_result->status, OverrideRepairApplyStatus::Applied);
+        EXPECT_EQ(inst->GetNodeOrNull(NodePath("Bay/Sub/ArmBot/Wrist/WristCam")), saved_cam);
+        EXPECT_EQ(live_robot->GetMode(), RobotMode::Motion);
+        EXPECT_GT((saved_cam->GetPosition() - Vector3(1.0, 0.0, 0.0)).norm(), 0.1);
+
+        // Second Undo followed by tampering with tombstoned WristCam rejects Redo with StalePlan.
+        ASSERT_TRUE(stack.Undo());
+        saved_cam->SetFovy(90.0);
+        EXPECT_FALSE(stack.Redo());
+        EXPECT_EQ(shared_result->status, OverrideRepairApplyStatus::StalePlan);
+        EXPECT_TRUE(stack.CanRedo());
+        EXPECT_EQ(live_wrist->GetChildCount(), 0u);
+        EXPECT_EQ(live_robot->GetMode(), RobotMode::Assembly);
     }
 }
 

@@ -1186,6 +1186,153 @@ TargetNodeStateSnapshot CaptureTargetNodeStateSnapshotImpl(
     return snapshot;
 }
 
+DetachedSubtreeStateSnapshot CaptureDetachedSubtreeStateSnapshotImpl(const Node* subtree_root) {
+    DetachedSubtreeStateSnapshot snapshot;
+    if (subtree_root == nullptr) {
+        return snapshot;
+    }
+
+    ResourceGraphAccumulator res_acc;
+
+    auto walk = [&](const Node* node,
+                    ObjectID parent_id,
+                    std::size_t sibling_index,
+                    bool is_root,
+                    const auto& self_ref) -> void {
+        if (node == nullptr) {
+            return;
+        }
+
+        DetachedSubtreeNodeSnapshot entry;
+        entry.node_id = node->GetInstanceId();
+        entry.parent_id = parent_id;
+        entry.sibling_index = sibling_index;
+        entry.child_count = node->GetChildCount();
+        entry.name = node->GetName();
+        entry.class_name = node->GetClassStringName();
+        entry.inherited_from_scene_instance = node->IsInheritedFromSceneInstance();
+        if (const Ref<PackedScene> inst_scene = node->GetSceneInstance(); inst_scene.IsValid()) {
+            entry.scene_instance_id = inst_scene->GetInstanceId();
+            entry.scene_instance_ptr = inst_scene.Get();
+            VisitPackedScene(inst_scene, &res_acc);
+        }
+
+        const Type node_type = Object::GetDerivedTypeByInstance(Instance(const_cast<Node*>(node)));
+        if (node_type.is_valid()) {
+            std::set<std::string> seen;
+            std::vector<std::string> storage_props;
+            USING_ENUM_BITWISE_OPERATORS;
+            for (const auto& prop : node_type.get_properties()) {
+                if (!prop.is_valid() || prop.is_readonly()) {
+                    continue;
+                }
+                const std::string prop_name = prop.get_name().to_string();
+                if (prop_name.empty() || prop_name == "name" || !seen.insert(prop_name).second) {
+                    continue;
+                }
+                const PropertyInfo info = GetPropertyInfo(prop);
+                if (static_cast<bool>(info.usage & PropertyUsageFlags::Storage)) {
+                    storage_props.push_back(prop_name);
+                }
+            }
+            std::sort(storage_props.begin(), storage_props.end());
+            for (const auto& prop_name : storage_props) {
+                // For the subtree root itself, read its own property directly instead of delegating to
+                // an external parent's ResolveChildSerializedProperty so attached vs detached baselines match.
+                Variant val = is_root
+                        ? node->Get(prop_name)
+                        : ReadEffectiveAuthoringPropertyValue(node, prop_name);
+                if (val.is_valid()) {
+                    CollectSanitizedPropertyValue(
+                            prop_name,
+                            val,
+                            &entry.storage_properties,
+                            &entry.resource_ref_slots,
+                            &res_acc);
+                }
+            }
+        }
+
+        std::sort(entry.storage_properties.begin(),
+                  entry.storage_properties.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::sort(entry.resource_ref_slots.begin(),
+                  entry.resource_ref_slots.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        const auto& overrides = node->GetPropertyOverrides();
+        entry.property_overrides.reserve(overrides.size());
+        for (const auto& ov : overrides) {
+            DetachedSubtreeOverrideSnapshot ov_snap;
+            ov_snap.target = ov.target;
+            ov_snap.property = ov.property;
+            ov_snap.status = ov.status;
+            ov_snap.raw_json = ov.raw_json;
+            if (ov.value.is_valid()) {
+                CollectSanitizedPropertyValue(
+                        "value",
+                        ov.value,
+                        &ov_snap.scalar_values,
+                        &ov_snap.resource_ref_slots,
+                        &res_acc);
+            }
+            std::sort(ov_snap.scalar_values.begin(),
+                      ov_snap.scalar_values.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            std::sort(ov_snap.resource_ref_slots.begin(),
+                      ov_snap.resource_ref_slots.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            entry.property_overrides.push_back(std::move(ov_snap));
+        }
+
+        const auto& unresolved_atts = node->GetUnresolvedInstanceAttachments();
+        entry.unresolved_attachments.reserve(unresolved_atts.size());
+        for (const auto& att : unresolved_atts) {
+            DetachedSubtreeAttachmentSnapshot att_snap;
+            att_snap.id = att.id;
+            att_snap.parent_subpath = att.parent_subpath;
+            att_snap.node_name = att.node_name;
+            att_snap.node_type = att.node_type;
+            att_snap.reason = att.reason;
+            if (att.subtree.IsValid()) {
+                att_snap.subtree_id = att.subtree->GetInstanceId();
+                att_snap.subtree_ptr = att.subtree.Get();
+                VisitPackedScene(att.subtree, &res_acc);
+            }
+            entry.unresolved_attachments.push_back(std::move(att_snap));
+        }
+
+        if (const auto* joint = Object::PointerCastTo<Joint3D>(node)) {
+            entry.joint_motion_reference_position = joint->GetMotionReferencePosition();
+            entry.joint_has_authored_motion_reference = joint->HasAuthoredMotionReference();
+            entry.joint_motion_mode_enabled = joint->IsMotionModeEnabled();
+        }
+        if (const auto* robot = Object::PointerCastTo<Robot3D>(node)) {
+            entry.robot_mode = static_cast<int>(robot->GetMode());
+        }
+
+        const ObjectID this_id = entry.node_id;
+        snapshot.nodes.push_back(std::move(entry));
+
+        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+            const Node* child = node->GetChild(static_cast<int>(i));
+            self_ref(child, this_id, i, false, self_ref);
+        }
+    };
+
+    walk(subtree_root, ObjectID{}, 0, true, walk);
+
+    if (!res_acc.packed_scenes.empty() || !res_acc.resources.empty()) {
+        res_acc.FinalizeCanonical();
+        ResourceValueSnapshot res_snap;
+        res_snap.packed_scenes = std::move(res_acc.packed_scenes);
+        res_snap.resources = std::move(res_acc.resources);
+        snapshot.resource_snapshot = std::move(res_snap);
+    }
+
+    return snapshot;
+}
+
 struct OverrideCandidateCollectionInternal {
     std::vector<OverrideRebindCandidate> candidates;
     PathClassificationResult classification;
@@ -1814,6 +1961,64 @@ bool TargetNodeStateSnapshot::operator==(const TargetNodeStateSnapshot& other) c
     return true;
 }
 
+bool DetachedSubtreeOverrideSnapshot::operator==(const DetachedSubtreeOverrideSnapshot& other) const {
+    if (target != other.target ||
+        property != other.property ||
+        status != other.status ||
+        raw_json != other.raw_json ||
+        resource_ref_slots != other.resource_ref_slots ||
+        scalar_values.size() != other.scalar_values.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < scalar_values.size(); ++i) {
+        if (scalar_values[i].first != other.scalar_values[i].first ||
+            !Node::ArePropertyValuesEquivalent(scalar_values[i].second, other.scalar_values[i].second)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool DetachedSubtreeNodeSnapshot::operator==(const DetachedSubtreeNodeSnapshot& other) const {
+    if (node_id != other.node_id ||
+        parent_id != other.parent_id ||
+        sibling_index != other.sibling_index ||
+        child_count != other.child_count ||
+        name != other.name ||
+        class_name != other.class_name ||
+        inherited_from_scene_instance != other.inherited_from_scene_instance ||
+        scene_instance_id != other.scene_instance_id ||
+        scene_instance_ptr != other.scene_instance_ptr ||
+        resource_ref_slots != other.resource_ref_slots ||
+        property_overrides != other.property_overrides ||
+        unresolved_attachments != other.unresolved_attachments ||
+        joint_has_authored_motion_reference != other.joint_has_authored_motion_reference ||
+        joint_motion_mode_enabled != other.joint_motion_mode_enabled ||
+        robot_mode != other.robot_mode ||
+        storage_properties.size() != other.storage_properties.size()) {
+        return false;
+    }
+    if (joint_motion_reference_position.has_value() != other.joint_motion_reference_position.has_value()) {
+        return false;
+    }
+    if (joint_motion_reference_position.has_value() &&
+        std::abs(*joint_motion_reference_position - *other.joint_motion_reference_position) > 1e-6) {
+        return false;
+    }
+    for (std::size_t i = 0; i < storage_properties.size(); ++i) {
+        if (storage_properties[i].first != other.storage_properties[i].first ||
+            !Node::ArePropertyValuesEquivalent(
+                    storage_properties[i].second, other.storage_properties[i].second)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool DetachedSubtreeStateSnapshot::operator==(const DetachedSubtreeStateSnapshot& other) const {
+    return nodes == other.nodes && resource_snapshot == other.resource_snapshot;
+}
+
 namespace detail {
 
 bool PropertyOverrideRecordsEqual(const PropertyOverride& a, const PropertyOverride& b) {
@@ -1846,6 +2051,10 @@ TargetNodeStateSnapshot CaptureTargetNodeStateSnapshot(
         bool edit_allowed) {
     return CaptureTargetNodeStateSnapshotImpl(
             instance_root, target_node, target_path, touched_properties, edit_allowed);
+}
+
+DetachedSubtreeStateSnapshot CaptureDetachedSubtreeStateSnapshot(const Node* subtree_root) {
+    return CaptureDetachedSubtreeStateSnapshotImpl(subtree_root);
 }
 
 } // namespace detail
