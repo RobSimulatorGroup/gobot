@@ -28,6 +28,9 @@ def main():
         assert core_path.is_relative_to(Path(expected_build_dir).resolve()), core_path
     assert gobot.__version__ == gobot._core.__version__
     assert gobot.version() == gobot.__version__
+    assert gobot.SCENE_DOCUMENT_VERSION == 1
+    assert gobot.scene.SCENE_DOCUMENT_VERSION == gobot.SCENE_DOCUMENT_VERSION
+    assert gobot._core.SCENE_DOCUMENT_VERSION == gobot.SCENE_DOCUMENT_VERSION
     version_parts = [int(part) for part in gobot.__version__.split(".")[:3]]
     version_info = gobot.version_info()
     assert version_info["major"] == version_parts[0]
@@ -685,7 +688,7 @@ def main():
         assert any(node["name"] == "ground" and node["type"] == "Node3D" for node in world_scene["__NODES__"])
         robot_instance_nodes = [node for node in world_scene["__NODES__"] if node["name"] == "test_bot"]
         assert len(robot_instance_nodes) == 1
-        assert world_scene["__VERSION__"] == 5
+        assert world_scene["__VERSION__"] == gobot.SCENE_DOCUMENT_VERSION
         assert str(robot_instance_nodes[0]["instance"]).startswith("ExtResource(")
         assert "properties" not in robot_instance_nodes[0]
 
@@ -712,7 +715,7 @@ def main():
 
         def _v4_scene(nodes, ext_resources=None):
             return {
-                "__VERSION__": 4,
+                "__VERSION__": gobot.SCENE_DOCUMENT_VERSION,
                 "__META_TYPE__": "SCENE",
                 "__TYPE__": "PackedScene",
                 "__EXT_RESOURCES__": ext_resources or [],
@@ -798,7 +801,7 @@ def main():
         # P1.2g: Joint3D kinematic state consistency (edit order, limit decoupling, Motion edit guards, consecutive Undo, axis refresh).
         def make_motion_world(prefix, initial_q):
             source_doc = {
-                "__VERSION__": 4,
+                "__VERSION__": gobot.SCENE_DOCUMENT_VERSION,
                 "__META_TYPE__": "SCENE",
                 "__TYPE__": "PackedScene",
                 "__EXT_RESOURCES__": [],
@@ -821,7 +824,7 @@ def main():
                 ],
             }
             scene_doc = {
-                "__VERSION__": 4,
+                "__VERSION__": gobot.SCENE_DOCUMENT_VERSION,
                 "__META_TYPE__": "SCENE",
                 "__TYPE__": "PackedScene",
                 "__EXT_RESOURCES__": [
@@ -960,7 +963,7 @@ def main():
             with open(os.path.join(override_project, f"{sub_name}.jscn"), "w", encoding="utf-8") as handle:
                 json.dump(
                     {
-                        "__VERSION__": 4,
+                        "__VERSION__": gobot.SCENE_DOCUMENT_VERSION,
                         "__META_TYPE__": "SCENE",
                         "__TYPE__": "PackedScene",
                         "__EXT_RESOURCES__": [],
@@ -981,7 +984,7 @@ def main():
             with open(os.path.join(override_project, f"{outer_name}.jscn"), "w", encoding="utf-8") as handle:
                 json.dump(
                     {
-                        "__VERSION__": 4,
+                        "__VERSION__": gobot.SCENE_DOCUMENT_VERSION,
                         "__META_TYPE__": "SCENE",
                         "__TYPE__": "PackedScene",
                         "__EXT_RESOURCES__": [
@@ -1020,7 +1023,7 @@ def main():
         with open(os.path.join(override_project, "p12h_plain.jscn"), "w", encoding="utf-8") as handle:
             json.dump(
                 {
-                    "__VERSION__": 4,
+                    "__VERSION__": gobot.SCENE_DOCUMENT_VERSION,
                     "__META_TYPE__": "SCENE",
                     "__TYPE__": "PackedScene",
                     "__EXT_RESOURCES__": [],
@@ -1213,7 +1216,7 @@ def main():
         with open(mjcf_world_src, "w", encoding="utf-8") as handle:
             json.dump(
                 {
-                    "__VERSION__": 4,
+                    "__VERSION__": gobot.SCENE_DOCUMENT_VERSION,
                     "__META_TYPE__": "SCENE",
                     "__TYPE__": "PackedScene",
                     "__EXT_RESOURCES__": [
@@ -1324,7 +1327,7 @@ def main():
         with open(cam_world_path, "w", encoding="utf-8") as handle:
             json.dump(
                 {
-                    "__VERSION__": 4,
+                    "__VERSION__": gobot.SCENE_DOCUMENT_VERSION,
                     "__META_TYPE__": "SCENE",
                     "__TYPE__": "PackedScene",
                     "__EXT_RESOURCES__": [
@@ -1371,7 +1374,7 @@ def main():
         with open(base_asset_path, "w", encoding="utf-8") as handle:
             json.dump(
                 {
-                    "__VERSION__": 4,
+                    "__VERSION__": gobot.SCENE_DOCUMENT_VERSION,
                     "__META_TYPE__": "SCENE",
                     "__TYPE__": "PackedScene",
                     "__EXT_RESOURCES__": [],
@@ -1383,7 +1386,7 @@ def main():
         with open(singular_world_path, "w", encoding="utf-8") as handle:
             json.dump(
                 {
-                    "__VERSION__": 4,
+                    "__VERSION__": gobot.SCENE_DOCUMENT_VERSION,
                     "__META_TYPE__": "SCENE",
                     "__TYPE__": "PackedScene",
                     "__EXT_RESOURCES__": [
@@ -1424,7 +1427,7 @@ def main():
         with open(rotated_singular_world_path, "w", encoding="utf-8") as handle:
             json.dump(
                 {
-                    "__VERSION__": 4,
+                    "__VERSION__": gobot.SCENE_DOCUMENT_VERSION,
                     "__META_TYPE__": "SCENE",
                     "__TYPE__": "PackedScene",
                     "__EXT_RESOURCES__": [
@@ -1780,17 +1783,24 @@ def main():
             pass
         active_ctx.clear_scene()
 
-        # 3) Legacy v4 scene with non-string 'name' on an instance direct child must fail load.
+        # 3) Legacy non-v1 documents and v1 documents with non-string 'name' on an instance child
+        #    must fail load cleanly.
         bad_v4_disk = Path(p21b_project) / "p21b4_bad_v4.jscn"
         bad_doc = _json.loads(a_disk.read_text(encoding="utf-8"))
         bad_doc["__VERSION__"] = 4
-        local_node = bad_doc["__NODES__"][-1]
-        local_node.pop("parent_subpath", None)
-        local_node["name"] = {"invalid": 1}
         bad_v4_disk.write_text(_json.dumps(bad_doc), encoding="utf-8")
         try:
             left_ctx.load_scene("res://p21b4_bad_v4.jscn")
-            raise AssertionError("expected malformed v4 non-string name to fail load")
+            raise AssertionError("expected legacy v4 document to fail load")
+        except RuntimeError:
+            pass
+        bad_name_disk = Path(p21b_project) / "p21b4_bad_v1_name.jscn"
+        bad_name_doc = _json.loads(a_disk.read_text(encoding="utf-8"))
+        bad_name_doc["__NODES__"][-1]["name"] = {"invalid": 1}
+        bad_name_disk.write_text(_json.dumps(bad_name_doc), encoding="utf-8")
+        try:
+            left_ctx.load_scene("res://p21b4_bad_v1_name.jscn")
+            raise AssertionError("expected malformed v1 non-string name to fail load")
         except RuntimeError:
             pass
         left_ctx.clear_scene()
@@ -2031,7 +2041,7 @@ def main():
             assert len(loaded_robot.unresolved_attachments) == 1
 
             snapshot_doc = json.loads((Path(p22_project) / "p22_snapshot.jscn").read_text(encoding="utf-8"))
-            assert snapshot_doc["__VERSION__"] == 5
+            assert snapshot_doc["__VERSION__"] == gobot.SCENE_DOCUMENT_VERSION
             assert all(ext["__TYPE__"] != "PackedScene" for ext in snapshot_doc["__EXT_RESOURCES__"])
             for node_doc in snapshot_doc["__NODES__"]:
                 assert "instance" not in node_doc
@@ -2064,7 +2074,7 @@ def main():
             # 6b. Large (>1 MiB) built-in ArrayMesh: flatten=True MUST skip ExternalizeLargeSceneMeshes
             #     (no .meshes sidecar created; mesh stays embedded in __SUB_RESOURCES__).
             big_mesh_doc = {
-                "__VERSION__": 5,
+                "__VERSION__": gobot.SCENE_DOCUMENT_VERSION,
                 "__META_TYPE__": "SCENE",
                 "__TYPE__": "PackedScene",
                 "__EXT_RESOURCES__": [],
@@ -2481,6 +2491,144 @@ def main():
             default_ctx.clear_scene()
             p23_ctx.clear_scene()
         gobot.set_project_path(p21b_project)
+
+    # Format v1 consolidation: offline migrator converts legacy v3/v4/v5 documents into valid v1
+    # scenes loadable by gobot.load_scene(), while loader strictly rejects non-v1 versions.
+    migrator_path = Path(__file__).resolve().parents[2] / "tools" / "migrate_scene_format_to_v1.py"
+    if migrator_path.is_file():
+        import importlib.util as _importlib_util
+        import sys as _sys
+
+        _spec = _importlib_util.spec_from_file_location("_gobot_migrate_v1_smoke", migrator_path)
+        assert _spec is not None and _spec.loader is not None
+        _migrator = _importlib_util.module_from_spec(_spec)
+        _sys.modules[_spec.name] = _migrator
+        _spec.loader.exec_module(_migrator)
+
+        with TemporaryDirectory() as mig_project:
+            gobot.set_project_path(mig_project)
+            mig_dir = Path(mig_project)
+
+            # Base robot asset (saved as canonical v1)
+            base_robot = gobot.create_node("Robot3D", "Robot")
+            base_wrist = gobot.create_node("Node3D", "Wrist")
+            base_robot.add_child(base_wrist)
+            gobot.save_scene(base_robot, "res://robot.jscn")
+
+            # Legacy v3 world: instance root properties + non-overridable mesh_material + direct child
+            v3_world_path = mig_dir / "legacy_v3_world.jscn"
+            v3_doc = {
+                "__VERSION__": 3,
+                "__META_TYPE__": "SCENE",
+                "__TYPE__": "PackedScene",
+                "__EXT_RESOURCES__": [
+                    {"__ID__": "1_robot", "__TYPE__": "PackedScene", "__PATH__": "res://robot.jscn"}
+                ],
+                "__SUB_RESOURCES__": [],
+                "__NODES__": [
+                    {"type": "Node3D", "name": "World", "parent": -1, "properties": {}},
+                    {
+                        "type": "Robot3D",
+                        "name": "RobotInst",
+                        "parent": 0,
+                        "instance": "ExtResource(1_robot)",
+                        "properties": {
+                            "name": "IgnoredName",
+                            "position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [2.0, 0.0, 0.0]}},
+                        },
+                    },
+                    {"type": "Node3D", "parent": 1, "properties": {"semantic_label": "legacy_unnamed"}},
+                ],
+            }
+            v3_world_path.write_text(json.dumps(v3_doc, indent=2) + "\n", encoding="utf-8")
+
+            # Loader must reject legacy v3 before migration.
+            try:
+                gobot.load_scene("res://legacy_v3_world.jscn")
+                raise AssertionError("expected legacy v3 scene to be rejected by v1 loader")
+            except RuntimeError:
+                pass
+
+            # --check fails before migration; migrating converts cleanly and makes --check pass.
+            assert _migrator.main(["--check", str(v3_world_path)]) == 1
+            stats = _migrator.migrate_file(v3_world_path)
+            assert stats.migrated is True
+            assert stats.instance_roots_converted == 1
+            assert stats.instance_properties_moved == 1
+            assert stats.instance_properties_skipped == 1
+            assert stats.direct_instance_children_migrated == 1
+            assert stats.legacy_names_synthesized == 1
+            assert _migrator.main(["--check", str(v3_world_path)]) == 0
+            # Re-running migration on v1 is a no-op.
+            assert _migrator.migrate_file(v3_world_path).migrated is False
+
+            migrated_doc = json.loads(v3_world_path.read_text(encoding="utf-8"))
+            assert migrated_doc["__VERSION__"] == gobot.SCENE_DOCUMENT_VERSION
+            assert "properties" not in migrated_doc["__NODES__"][1]
+            assert "position" in migrated_doc["__NODES__"][1]["overrides"]["."]
+            assert "name" not in migrated_doc["__NODES__"][1]["overrides"]["."]
+
+            migrated_scene = gobot.load_scene("res://legacy_v3_world.jscn")
+            migrated_robot = migrated_scene.root.find("RobotInst")
+            assert migrated_robot is not None
+            assert abs(float(migrated_robot.position[0]) - 2.0) < 1e-6
+            assert migrated_robot.child_count == 2
+            assert migrated_robot.children[1].semantic_label == "legacy_unnamed"
+
+            # Legacy v3 Motion-mode robot missing motion_reference_position.
+            v3_motion_path = mig_dir / "legacy_v3_motion.jscn"
+            v3_motion_doc = {
+                "__VERSION__": 3,
+                "__META_TYPE__": "SCENE",
+                "__TYPE__": "PackedScene",
+                "__EXT_RESOURCES__": [],
+                "__SUB_RESOURCES__": [],
+                "__NODES__": [
+                    {"type": "Robot3D", "name": "Bot", "parent": -1, "properties": {"mode": "Motion"}},
+                    {
+                        "type": "Joint3D",
+                        "name": "Hinge",
+                        "parent": 0,
+                        "properties": {
+                            "joint_type": "Revolute",
+                            "axis": {"matrix_data": {"rows": 3, "cols": 1, "storage": [0.0, 0.0, 1.0]}},
+                            "lower_limit": -3.0,
+                            "upper_limit": 3.0,
+                            "joint_position": 1.0,
+                        },
+                    },
+                    {
+                        "type": "Link3D",
+                        "name": "Arm",
+                        "parent": 1,
+                        "properties": {
+                            "position": {"matrix_data": {"rows": 3, "cols": 1, "storage": [1.0, 0.0, 0.0]}}
+                        },
+                    },
+                ],
+            }
+            v3_motion_path.write_text(json.dumps(v3_motion_doc, indent=2) + "\n", encoding="utf-8")
+            m_stats = _migrator.migrate_file(v3_motion_path)
+            assert m_stats.motion_references_backfilled == 1
+            motion_scene = gobot.load_scene("res://legacy_v3_motion.jscn")
+            arm = motion_scene.root.find("Hinge/Arm")
+            assert arm is not None
+            assert abs(float(arm.position[0]) - 1.0) < 1e-5
+            assert abs(float(arm.position[1])) < 1e-5
+
+            # Legacy v4 containing parent_subpath is rejected by offline migrator too.
+            try:
+                _migrator.migrate_document_to_v1(
+                    {
+                        "__VERSION__": 4,
+                        "__META_TYPE__": "SCENE",
+                        "__TYPE__": "PackedScene",
+                        "__NODES__": [{"type": "Node3D", "name": "Root", "parent": -1, "parent_subpath": "."}],
+                    }
+                )
+                raise AssertionError("expected v4 with parent_subpath to fail offline migration")
+            except _migrator.MigrationError:
+                pass
 
     assert_stubs_match_runtime()
 

@@ -683,7 +683,7 @@ def test_training_artifacts_snapshot_sources(tmp_path):
 
     project_dir = tmp_path / "project"
     project_dir.mkdir()
-    (project_dir / "world.jscn").write_text('{"__VERSION__": 2}\n')
+    (project_dir / "world.jscn").write_text('{"__VERSION__": 1}\n')
     (project_dir / "notes.txt").write_text("ignored non-source file\n")
     extra = tmp_path / "custom_task.py"
     extra.write_text("TASK = 'demo'\n")
@@ -709,7 +709,7 @@ def test_training_artifacts_snapshot_sources(tmp_path):
     digest_b = snapshot_sources(out_dir_b, project_dir, source_files=(extra,))
     assert digest_b == digest_a
 
-    (project_dir / "world.jscn").write_text('{"__VERSION__": 2, "edited": true}\n')
+    (project_dir / "world.jscn").write_text('{"__VERSION__": 1, "edited": true}\n')
     digest_c = snapshot_sources(tmp_path / "run_out_c", project_dir, source_files=(extra,))
     assert digest_c != digest_a
 
@@ -739,7 +739,7 @@ def test_training_artifacts_checkout_source_paths(tmp_path):
 
     project_dir = tmp_path / "project"
     project_dir.mkdir()
-    (project_dir / "world.jscn").write_text('{"__VERSION__": 2}\n')
+    (project_dir / "world.jscn").write_text('{"__VERSION__": 1}\n')
     out_dir = tmp_path / "checkout_out"
     checkout_artifacts.snapshot_sources(out_dir, project_dir)
 
@@ -932,7 +932,11 @@ def test_training_stdlib_modules_avoid_heavy_imports():
         "assert 'torch' not in sys.modules, 'torch leaked into stdlib training module'; "
         "assert 'rsl_rl' not in sys.modules, 'rsl_rl leaked into stdlib training module'"
     )
-    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    result = subprocess.run(
+        [sys.executable, *(("-S",) if sys.flags.no_site else ()), "-c", code],
+        capture_output=True,
+        text=True,
+    )
     assert result.returncode == 0, result.stderr
 
 
@@ -1250,7 +1254,7 @@ assert hasattr(scene_utils, "find_node_by_name")
 assert set(common.__all__) <= set(dir(common))
 """
     result = subprocess.run(
-        [sys.executable, "-c", source],
+        [sys.executable, *(("-S",) if sys.flags.no_site else ()), "-c", source],
         cwd=Path(__file__).resolve().parents[2],
         env=os.environ.copy(),
         text=True,

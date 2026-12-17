@@ -5,6 +5,7 @@
  */
 
 #include "editor_test_helpers.hpp"
+#include "gobot/core/io/scene_document_migration.hpp"
 
 using gobot::test_editor::ContainsName;
 using gobot::test_editor::FindInspectorPropertyEditor;
@@ -544,7 +545,7 @@ TEST(TestEditorInteractions, MovingUncachedOpenSceneMeshAndActiveScenePathAndRel
     {
         std::ofstream(project_dir / "scenes" / "shared" / "control.py") << "# shared script\n";
         std::ofstream(project_dir / "scenes" / "sub" / "rel_scene.jscn") << R"({
-    "__VERSION__": 2,
+    "__VERSION__": 1,
     "__META_TYPE__": "SCENE",
     "__TYPE__": "PackedScene",
     "__EXT_RESOURCES__": [
@@ -3610,7 +3611,7 @@ TEST(TestEditorInteractions,
             });
         }
         Json doc = {
-                {"__VERSION__", 5},
+                {"__VERSION__", gobot::kSceneDocumentCurrentVersion},
                 {"__META_TYPE__", "SCENE"},
                 {"__TYPE__", "PackedScene"},
                 {"__EXT_RESOURCES__", ext_resources},

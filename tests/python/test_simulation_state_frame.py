@@ -8,7 +8,7 @@ import pytest
 
 def _write_scene(path, name):
     path.write_text(json.dumps({
-        "__VERSION__": 3, "__META_TYPE__": "SCENE", "__TYPE__": "PackedScene",
+        "__VERSION__": gobot.SCENE_DOCUMENT_VERSION, "__META_TYPE__": "SCENE", "__TYPE__": "PackedScene",
         "__EXT_RESOURCES__": [], "__SUB_RESOURCES__": [],
         "__NODES__": [{"type": "Node3D", "name": name, "parent": -1, "properties": {}}],
     }))

@@ -374,7 +374,7 @@ TEST_F(TestSceneCommand, resource_file_rename_updates_scene_external_resource_pa
     "__NODES__": [],
     "__SUB_RESOURCES__": [],
     "__TYPE__": "PackedScene",
-    "__VERSION__": 2
+    "__VERSION__": 1
 })";
     }
 

@@ -33,6 +33,7 @@ def test_project_hook_and_initial_camera_are_valid() -> None:
 
 def test_scene_instances_one_generated_gobot_robot() -> None:
     scene = json.loads((EXAMPLE / "newton_g1.jscn").read_text(encoding="utf-8"))
+    assert scene["__VERSION__"] == 1
     contract = runpy.run_path(str(EXAMPLE / "scripts" / "g1_policy_contract.py"))
     resources = {entry["__ID__"]: entry for entry in scene["__EXT_RESOURCES__"]}
     assert resources["2_robot"]["__PATH__"] == "res://assets/generated/g1_29dof.jscn"
@@ -42,11 +43,13 @@ def test_scene_instances_one_generated_gobot_robot() -> None:
     robot_nodes = [node for node in scene["__NODES__"] if node["type"] == "Robot3D"]
     assert len(robot_nodes) == 1
     assert nodes["g1"]["instance"] == "ExtResource(2_robot)"
-    assert nodes["g1"]["properties"]["visible"] is True
-    assert nodes["g1"]["properties"]["mode"] == "Motion"
-    preview_position = nodes["g1"]["properties"]["position"]["matrix_data"]["storage"]
+    assert "properties" not in nodes["g1"]
+    root_overrides = nodes["g1"]["overrides"]["."]
+    assert root_overrides["visible"] is True
+    assert root_overrides["mode"] == "Motion"
+    preview_position = root_overrides["position"]["matrix_data"]["storage"]
     assert preview_position == list(contract["BASE_POSE_XYZW"][:3])
-    preview_rotation = nodes["g1"]["properties"]["rotation_degrees"]["matrix_data"]["storage"]
+    preview_rotation = root_overrides["rotation_degrees"]["matrix_data"]["storage"]
     assert preview_rotation == [0.0, 0.0, 90.0]
     assert nodes["ground_collision"]["type"] == "CollisionShape3D"
     assert nodes["ground_visual"]["type"] == "MeshInstance3D"

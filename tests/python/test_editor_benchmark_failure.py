@@ -13,7 +13,7 @@ import pytest
 def test_editor_benchmark_failure_is_not_a_successful_capture(tmp_path, mode, stage):
     (tmp_path / "project.gobot").write_text(json.dumps({"main_scene": "res://test.jscn"}))
     if mode != "timeout":
-        scene = {"__VERSION__": 3, "__META_TYPE__": "SCENE", "__TYPE__": "PackedScene",
+        scene = {"__VERSION__": 1, "__META_TYPE__": "SCENE", "__TYPE__": "PackedScene",
                  "__SUB_RESOURCES__": [], "__EXT_RESOURCES__": [
                      {"__ID__": "script", "__PATH__": "res://failure.py", "__TYPE__": "PythonScript"}],
                  "__NODES__": [{"name": "failure", "type": "Node3D", "parent": -1,

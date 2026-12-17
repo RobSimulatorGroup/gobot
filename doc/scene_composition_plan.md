@@ -237,9 +237,8 @@ Node* Node::ResolveOwnedOverrideTarget(const NodePath& target) const;
 ### 4. `.jscn` v5 Format, Strict `parent_subpath`, and Unresolved Attachments
 
 - `SceneState::NodeData` adds an optional `NodePath parent_subpath` (empty for ordinary parents; `"."` or normalized relative path such as `"pelvis/wrist_link"` when attached inside a scene instance).
-- **Uniform v5 write, v3/v4 read**: All newly saved `.jscn` and `.jres` files write `__VERSION__: 5` (`kSceneDocumentCurrentVersion`), omitting `parent_subpath` whenever empty. Older v4-only loaders fail explicitly instead of silently ignoring `parent_subpath` and mis-attaching local children under the instance root; existing v3 and v4 `.jscn`/`.jres` assets continue loading via in-memory `v3 → v4 → v5` migration without mutating files on disk. Historical asset migration is deferred to a separate pass.
+- **Consolidated v1 format (post-P2.3)**: During P0–P2 development, `.jscn` / `.jres` temporarily advanced through `v3 → v4 → v5`. After P2.3 stabilized `overrides`, `parent_subpath`, and shared document validation, the final pre-release schema was formally consolidated as **`__VERSION__: 1`** (`kSceneDocumentMinSupportedVersion = kSceneDocumentCurrentVersion = 1`, exposed to Python as `gobot.SCENE_DOCUMENT_VERSION`), omitting `parent_subpath` whenever empty. Runtime loading strictly accepts integer `1` only; development `v3 → v4 → v5` in-memory steps were removed from the loader while preserving the generic `MigrateSceneDocumentWithSteps` pipeline for future post-v1 releases. External pre-v1 (`v3`/`v4`/`v5`) assets can be converted offline via [`tools/migrate_scene_format_to_v1.py`](../tools/migrate_scene_format_to_v1.py).
 - **Strict path validation**: `parent_subpath` rejects `".."`, empty segments, absolute paths, and subnames **before** path simplification.
-- **Legacy v3/v4 migration**: `MigrateV4ToV5` rejects explicit `parent_subpath` in v4 documents while migrating any legacy v3/v4 node whose `parent` directly points to an instance node to `parent_subpath = "."` (and assigning a deterministic collision-free `@<Type>@legacy_<index>` name when the legacy node had no name).
 - **Canonical name parity**: `Node::NormalizeSerializedNodeName` is shared by `InheritedPropertyCache::Build` and `PackedScene::Instantiate()` (both ordinary children and local mounts, preserving engine-generated `@Name@N` siblings across `Authoring` and `ExpandInstances`).
 - **Unresolved attachments**: When `parent_subpath` fails to resolve (`MissingParent`) or collides with an existing sibling (`NameConflict`), the failed local subtree is **not instantiated**; its `SceneState` slice is preserved on the instance root as an `UnresolvedInstanceAttachment` (semantic lossless preservation across `PackMode::Authoring` saves, excluded from the active tree, `ExpandInstances`, Play Mode, and physics compilation).
 
@@ -379,3 +378,13 @@ Uniqueness is always computed over the **full structural/value-compatible candid
 - [x] **P2.3-2**: Dedicated `ApplyOverrideRepairPlanCommand`, `StalePlan` in-place resource/state validation, deferred `OnSceneInstantiated()`, real-scene Stage C final-state verification, 3-phase Undo/Redo, failure-injection (including live `SceneTree` & zero-history) tests, and save/no-cache-reload/`Instantiate()` end-to-end tests.
 - [x] **P2.3-3**: `EditorInspector` delegation & display cache, confidence-ranked popups & badges, manual `original -> expected` value-change display, batch confirmation modal with `StalePlan` refresh notice, and Editor tests.
 - [x] **P2.3-4**: Edit-mode Python APIs (`inspect_override_repair`, `apply_safe_override_repairs`, `rebind_property_override`, `delete_property_override`), `_core.pyi` stubs, Python regression tests, roadmap completion, and full verification.
+
+---
+
+## Format v1 Consolidation (Post-P2.3)
+
+After P2.3 completed the `.jscn` / `.jres` authoring schema (`overrides`, `parent_subpath`, shared document/dependency validation), the development-era format versions (`v3 → v4 → v5`) were consolidated into a single canonical **`__VERSION__: 1`** release baseline:
+
+- **Core format baseline**: `kSceneDocumentMinSupportedVersion = 1` and `kSceneDocumentCurrentVersion = 1` in [`scene_document_migration.hpp`](../include/gobot/core/io/scene_document_migration.hpp), exposed to Python as `gobot.SCENE_DOCUMENT_VERSION` / `gobot.scene.SCENE_DOCUMENT_VERSION`.
+- **Strict v1 loading**: `ResourceFormatLoaderScene` strictly rejects missing, non-integer, and non-`1` versions while keeping the generic `MigrateSceneDocumentWithSteps` framework intact for future post-v1 schema upgrades.
+- **Offline migration tool**: [`tools/migrate_scene_format_to_v1.py`](../tools/migrate_scene_format_to_v1.py) preserves exact `v3 → v4 → v5 → v1` semantics for converting external pre-v1 user assets on demand.
