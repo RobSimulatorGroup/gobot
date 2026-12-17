@@ -43,6 +43,18 @@ void RegisterManualNodeBindings(PyNodeClass& node_class, PyNode3DClass& node3d_c
                  py::arg("parent_subpath"),
                  py::arg("name") = "")
             .def("flatten_scene_instance", &NodeFlattenSceneInstance)
+            .def("inspect_override_repair", &NodeInspectOverrideRepair)
+            .def("apply_safe_override_repairs", &NodeApplySafeOverrideRepairs)
+            .def("rebind_property_override",
+                 &NodeRebindPropertyOverride,
+                 py::arg("old_target"),
+                 py::arg("old_property"),
+                 py::arg("new_target"),
+                 py::arg("new_property") = "")
+            .def("delete_property_override",
+                 &NodeDeletePropertyOverride,
+                 py::arg("target"),
+                 py::arg("property"))
             .def("remove_child", &NodeRemoveChild, py::arg("child"), py::arg("delete") = false)
             .def("remove", [](PyNodeHandle& handle, bool delete_node) -> py::object {
                 Node* node = handle.Resolve();

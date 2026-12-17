@@ -1891,3 +1891,43 @@ class Script(gobot.NodeScript):
     session.Stop();
     EXPECT_TRUE(runner->GetSemanticLabel().empty());
 }
+
+TEST_F(TestScenePlaySession, p23_4_play_mode_rejects_python_override_repair_mutations_and_inspect_is_safe) {
+    using namespace gobot;
+
+    auto script = MakeScript("scripts/p23_4_reject_play_repair_mutations.py", R"PY(
+import gobot
+
+class Script(gobot.NodeScript):
+    def _ready(self):
+        info = self.node.inspect_override_repair()
+        assert info["valid"] is False
+        assert info["safe_count"] == 0
+        blocked = 0
+        for fn in (
+            lambda: self.node.apply_safe_override_repairs(),
+            lambda: self.node.rebind_property_override("Arm/Wrist", "drive_stiffness", "Arm/Mid/Wrist"),
+            lambda: self.node.delete_property_override("Arm/Wrist", "drive_stiffness"),
+            lambda: self.node.flatten_scene_instance(),
+        ):
+            try:
+                fn()
+            except RuntimeError:
+                blocked += 1
+        self.node.semantic_label = f"repair_blocked_{blocked}"
+)PY");
+
+    auto* runner = Object::New<Node3D>();
+    runner->SetName("RepairRunner");
+    runner->SetScript(script);
+    root->AddChild(runner);
+
+    ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+    Node* runtime_root = session.GetRuntimeRoot();
+    ASSERT_NE(runtime_root, nullptr);
+    Node* runtime_runner = runtime_root->GetNodeOrNull(NodePath("RepairRunner"));
+    ASSERT_NE(runtime_runner, nullptr);
+    EXPECT_EQ(runtime_runner->GetSemanticLabel(), "repair_blocked_4");
+    session.Stop();
+    EXPECT_TRUE(runner->GetSemanticLabel().empty());
+}

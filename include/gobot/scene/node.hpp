@@ -396,6 +396,10 @@ public:
             const Variant& value,
             Variant* out_effective_value = nullptr);
 
+    [[nodiscard]] static bool ArePropertyValuesEquivalent(
+            const Variant& lhs,
+            const Variant& rhs);
+
     virtual void CollectDependentProperties(
             const std::string& property_name,
             std::vector<std::string>* out_dependents) const;
@@ -476,6 +480,9 @@ private:
             PropertyOverrideStatus status = PropertyOverrideStatus::Applied);
 
     bool RestorePropertyOverrideRecord(const PropertyOverride& record);
+    bool InsertPropertyOverrideRecordAt(std::size_t index, const PropertyOverride& record);
+    void ReplacePropertyOverrideRecordsExact(std::vector<PropertyOverride> records);
+    void ReplaceUnresolvedInstanceAttachmentsExact(std::vector<UnresolvedInstanceAttachment> attachments);
 
     void ReplaceSceneInstancePreservingOverrides(const Ref<PackedScene>& scene);
 
@@ -536,6 +543,7 @@ private:
     friend class SetNode3DTransformCommand;
     friend class RenameResourceFileCommand;
     friend class FlattenSceneInstanceCommand;
+    friend class ApplyOverrideRepairPlanCommand;
 
     void SetTree(SceneTree *tree);
 

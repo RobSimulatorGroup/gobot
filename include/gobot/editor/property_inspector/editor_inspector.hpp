@@ -15,6 +15,7 @@
 #include "gobot/editor/property_inspector/editor_property.hpp"
 #include "gobot/scene/imgui_node.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
+#include "gobot/scene/scene_override_repair.hpp"
 #include "gobot/core/ref_counted.hpp"
 
 namespace gobot {
@@ -110,12 +111,18 @@ struct OverrideWarningEntry {
     std::string full_value_text;
 };
 
-struct OverrideRebindCandidate {
+struct InspectorOverrideRebindCandidate {
     NodePath target;
     std::string node_name;
     std::string node_type;
     std::string property;
     bool exact_property_match{false};
+    RepairMatchConfidence confidence{RepairMatchConfidence::Low};
+    RepairMatchReason match_reason{RepairMatchReason::CompatibleFallback};
+    bool slot_occupied{false};
+    bool value_would_change{false};
+    std::string original_value_preview;
+    std::string expected_effective_value_preview;
 };
 
 struct UnresolvedAttachmentWarningEntry {
@@ -127,13 +134,15 @@ struct UnresolvedAttachmentWarningEntry {
     std::size_t subtree_node_count{0};
 };
 
-struct AttachmentReattachCandidate {
+struct InspectorAttachmentReattachCandidate {
     NodePath parent_subpath;
     std::string node_name;
     std::string node_type;
     bool matches_original_parent{false};
     bool has_name_conflict{false};
     std::string suggested_name;
+    RepairMatchConfidence confidence{RepairMatchConfidence::Low};
+    RepairMatchReason match_reason{RepairMatchReason::CompatibleFallback};
 };
 
 class GOBOT_EXPORT EditorInspector : public ImGuiNode {
@@ -185,7 +194,7 @@ public:
             const Node* node,
             const Node* scene_root);
 
-    static std::vector<OverrideRebindCandidate> CollectRebindCandidates(
+    static std::vector<InspectorOverrideRebindCandidate> CollectRebindCandidates(
             const Node* instance_root,
             const PropertyOverride& source_record,
             bool include_different_property_names = false);
@@ -206,7 +215,7 @@ public:
             const Node* node,
             const Node* scene_root);
 
-    static std::vector<AttachmentReattachCandidate> CollectReattachParentCandidates(
+    static std::vector<InspectorAttachmentReattachCandidate> CollectReattachParentCandidates(
             const Node* instance_root,
             const UnresolvedInstanceAttachment& attachment);
 
@@ -219,6 +228,66 @@ public:
                                                     const std::string& new_parent_subpath,
                                                     const std::string& target_name,
                                                     EngineContext* context);
+
+    static OverrideRepairPlan BuildOverrideRepairPlan(const Node* instance_root);
+
+    static OverrideRepairApplyResult ApplyPreparedOverrideRepairPlan(
+            Node* instance_root,
+            const OverrideRepairPlan& plan,
+            EngineContext* context);
+
+    static OverrideRepairApplyResult ApplySafeRepairPlan(
+            Node* instance_root,
+            EngineContext* context);
+
+    const OverrideRepairPlan& EnsureRepairPlanDisplayCache(
+            const Node* instance_root,
+            std::uint64_t scene_version,
+            std::size_t unresolved_override_count);
+
+    void InvalidateRepairPlanDisplayCache();
+
+    [[nodiscard]] std::size_t GetRepairPlanDisplayCacheRebuildCount() const noexcept {
+        return repair_plan_cache_rebuilds_;
+    }
+
+    void OpenApplySafeRepairsModal(const Node* instance_root, std::uint64_t scene_version = 0);
+
+    OverrideRepairApplyResult ConfirmApplySafeRepairsModal(
+            Node* instance_root,
+            EngineContext* context,
+            std::uint64_t scene_version = 0);
+
+    bool ApplyInlineSafeOverrideSuggestion(
+            Node* instance_root,
+            const NodePath& old_target,
+            const std::string& old_property,
+            const NodePath& expected_new_target,
+            const std::string& expected_new_property,
+            EngineContext* context);
+
+    bool ApplyInlineSafeAttachmentSuggestion(
+            Node* instance_root,
+            std::uint64_t attachment_id,
+            const NodePath& expected_new_parent_subpath,
+            const std::string& expected_effective_name,
+            EngineContext* context);
+
+    [[nodiscard]] const OverrideRepairPlan& GetModalRepairPlan() const noexcept {
+        return modal_repair_plan_;
+    }
+
+    [[nodiscard]] const std::string& GetModalStaleNotice() const noexcept {
+        return modal_stale_notice_;
+    }
+
+    [[nodiscard]] const std::string& GetModalErrorNotice() const noexcept {
+        return modal_error_notice_;
+    }
+
+    [[nodiscard]] bool IsApplySafeRepairsModalOpen() const noexcept {
+        return apply_safe_modal_open_;
+    }
 
 private:
     void BuildCommonPropertiesAndEditors();
@@ -244,11 +313,39 @@ private:
     std::unordered_map<std::string, Variant> default_property_values_{};
     std::unordered_map<Type, std::unordered_map<std::string, Variant>> default_values_by_type_{};
     std::string property_filter_;
+    struct RepairPlanDisplayCacheKey {
+        ObjectID instance_id{};
+        std::uint64_t scene_version{0};
+        std::size_t override_count{0};
+        std::size_t unresolved_override_count{0};
+        std::size_t attachment_count{0};
+        const PackedScene* scene_instance_ptr{nullptr};
+        std::uint64_t scene_instance_revision{0};
+        const SceneState* scene_instance_state_ptr{nullptr};
+        std::uint64_t scene_instance_state_revision{0};
+
+        bool operator==(const RepairPlanDisplayCacheKey& other) const = default;
+    };
+
+    static RepairPlanDisplayCacheKey BuildRepairPlanDisplayCacheKey(
+            const Node* instance_root,
+            std::uint64_t scene_version,
+            std::size_t unresolved_override_count);
+
     bool open_rebind_popup_{false};
     NodePath rebind_old_target_;
     std::string rebind_old_property_;
     std::string rebind_filter_;
     bool rebind_show_other_properties_{false};
+    bool rebind_candidates_valid_{false};
+    ObjectID rebind_cached_instance_id_{};
+    NodePath rebind_cached_old_target_;
+    std::string rebind_cached_old_property_;
+    bool rebind_cached_show_other_{false};
+    std::uint64_t rebind_cached_scene_version_{0};
+    std::vector<InspectorOverrideRebindCandidate> rebind_candidates_;
+    std::optional<std::size_t> rebind_pending_confirm_index_;
+
     bool open_reattach_popup_{false};
     std::uint64_t reattach_attachment_id_{0};
     std::string reattach_target_name_;
@@ -257,7 +354,18 @@ private:
     ObjectID reattach_cached_instance_id_{};
     std::uint64_t reattach_cached_attachment_id_{0};
     std::uint64_t reattach_cached_scene_version_{0};
-    std::vector<AttachmentReattachCandidate> reattach_candidates_;
+    std::vector<InspectorAttachmentReattachCandidate> reattach_candidates_;
+
+    bool repair_plan_cache_valid_{false};
+    RepairPlanDisplayCacheKey repair_plan_cache_key_{};
+    OverrideRepairPlan repair_plan_cache_;
+    std::size_t repair_plan_cache_rebuilds_{0};
+
+    bool open_apply_safe_modal_{false};
+    bool apply_safe_modal_open_{false};
+    OverrideRepairPlan modal_repair_plan_;
+    std::string modal_stale_notice_;
+    std::string modal_error_notice_;
 };
 
 

@@ -300,3 +300,82 @@ P2.2 introduces two complementary workflows for turning instanced scenes into st
 - [x] **P2.2-2**: `EditedScene::Pack()` + `Pack(PackMode)` (preserving RTTR parameterless `pack`), `EditedScene`/`Editor::ExportFlattenedSnapshot` with overwrite guards and warning dialog, `SceneEditorPanel` deferred `Flatten Scene Instance` & confirmation popup, and `InspectResourceSharing` cache + undo-stack shared-resource lock.
 - [x] **P2.2-3**: Python `save_scene(..., flatten=False)` (skipping large-mesh externalization on flatten), edit-mode `Node.flatten_scene_instance()`, `_core.pyi` stubs, >1 MiB mesh snapshot & flatten undo/redo smoke tests, and roadmap doc update.
 - [x] **P2.2-4 / P2.2-5 / P2.2-6 / P2.2-7 / P2.2-8 / P2.2-9 / P2.2-10 / P2.2-11 / P2.2-12**: Review hardening for CWD-consistent export target resolution, recursive on-disk dependency union (open scene file + active tree + undo/redo history), logical-path 3-color DFS with prefix-preserving symlink pumping detection and fail-closed bounds/error propagation, and a converged shared document validation layer (`ValidateSceneDocument` / `ValidateMigratedSceneDocument` / `PackedScene::ValidateSerializedDocumentForSave`) shared by Loader, Saver, and on-disk dependency scanning — catching existing normal cycles, missing direct and transitive `.jscn`/`.jres` dependencies, moved/broken symlinks, malformed headers/`__EXT_RESOURCES__`/`__SUB_RESOURCES__`, invalid parent indices/hierarchies/`parent_subpath`/node & sub-resource classes/`MatrixData` dimensions & transform array sizes, incompatible resource reference types across direct external resources, transitive `.jres`/`.jscn` dependencies, diamond cache hits, and sub-resources, read-only properties uniformly rejected across nodes/resources/sub-resources, embedded `SubResource` / `RESOURCE`-kind `PackedScene` rejection with post-save no-cache reload + `Instantiate()` verification, and `CacheMode::Replace` transaction-staged `PackedScene` inspection (including transitive nested instances) preserving cache identity and rollback semantics, while preserving unsaved in-memory root scenes, finite nested `..` directory aliases, standalone Python scene flatten isolation, and case-insensitive `.jscn` save/dialog handling.
+
+---
+
+## P2.3 Architecture: Guided Override & Attachment Mount Repair
+
+P2.3 adds a Scene-layer, edit-mode guided repair service ([`scene_override_repair.hpp`](../include/gobot/scene/scene_override_repair.hpp) / [`scene_override_repair.cpp`](../src/gobot/scene/scene_override_repair.cpp)) that inspects dangling `PropertyOverride` and `UnresolvedInstanceAttachment` records after a source asset re-import restructures its hierarchy, produces conservative confidence-ranked suggestions, and executes only explicitly approved safe repairs under strict value-fidelity and rollback guarantees.
+
+### 1. Design Principles & Non-Goals
+
+- **Explicit action only (never auto-apply on load)**: scene loading continues to preserve every unresolved/rejected override and unresolved attachment non-destructively. Repairs run only on explicit user confirmation (Inspector) or explicit C++/Python API call in edit mode (rejected in Play Mode).
+- **Prefer preserving a warning over mis-binding**: when identity cannot be proved structurally, downgrade to `Medium` / `Low` / `Blocked` for manual confirmation rather than risking applying a joint limit, pose, or sensor mount to the wrong limb.
+- **No `Node::semantic_label` pollution and no format bump**: [`scene_render_items.cpp`](../src/gobot/rendering/scene_render_items.cpp) inherits `Node::semantic_label` down subtrees for `RenderProduct` semantic segmentation masks. URDF/MJCF importers **must not** auto-write link/joint/geom names into `semantic_label`. User-authored `semantic_label` values and `@<base>@<digits>` unwrapped base names are supported strictly as `Medium` manual suggestions. No new `.jscn` schema version or `source_name` field is added in P2.3; full automatic cross-rename identity repair is deferred to a future stable source-identity design.
+- **Strict ownership boundary**: repair planning applies only to owning scene instance roots (`GetSceneInstance().IsValid() && !IsInheritedSceneInstanceNode(root)`). Candidate targets are strictly owned descendants (`FindOwningSceneInstance(cand, root) == root && cand != root`), excluding `'.'`, local children, local nested instances, and inherited nested instances.
+
+### 2. Unresolved Cause Classification (Derived Dynamically)
+
+Without changing `.jscn`, planning classifies every non-`Applied` override dynamically against the live instance tree:
+
+| Record Kind | Derived Cause (`UnresolvedOverrideCause` / `UnresolvedAttachmentReason`) | Eligible for Path Matching / Batch Safe Repair |
+| --- | --- | :---: |
+| Override (`Unresolved`, target node missing or not owned) | `MissingTarget` | ✅ Eligible |
+| Override (`Unresolved`, owned target exists, property missing) | `MissingProperty` | ❌ Manual only |
+| Override (`Unresolved`, owned target exists, property read-only) | `ReadOnlyProperty` | ❌ Manual only |
+| Override (`Unresolved`, owned target exists, non-`Storage` or `!instance_overridable`) | `NotOverridable` | ❌ Manual only |
+| Override (`Rejected`, or value validation fails on existing target) | `RejectedValue` | ❌ Manual only |
+| Attachment (`MissingParent`) | `MissingParent` | ✅ Eligible |
+| Attachment (`NameConflict`) | `NameConflict` | ❌ Manual only (never auto-renamed) |
+
+### 3. Frozen v1 Confidence & Path Matching Rules
+
+Uniqueness is always computed over the **full structural/value-compatible candidate denominator BEFORE applying transient Motion-mode edit locks** (`CanEditProperty` / `CanEditChildren`), so a locked true target can never vanish and make an unrelated unlocked sibling appear falsely unique. If a winning tier has `>= 2` candidates, matching stops immediately (`AmbiguousTie`) without falling through.
+
+| Matching Rule (`RepairMatchReason`) | Condition | Confidence | Auto-Apply in `safe_actions` |
+| --- | --- | :---: | :---: |
+| `UniqueAncestorPreservingPath` | `old_segs.size() >= 2`, exact leaf match, every segment of `old_segs` appears in `cand_segs` in order (e.g., `Base/Arm/Wrist -> Base/Arm/FixedJoint/Wrist`, `Arm/Wrist -> Chassis/Arm/Wrist`), unique across denominator, and **no segment in `old_segs` is an auto-generated `@<base>@<digits>` / `@<base>@legacy_<digits>` name** | **High** | ✅ (if unblocked) |
+| `AutoGeneratedNamePathMatch` | Same ancestor-preserving path match (including exact-name matches such as `Arm/@Sensor@2 -> Arm/FixedJoint/@Sensor@2`), when any segment in `old_segs` is an auto-generated `@...` name | **Medium** | ❌ Manual only |
+| `UniquePathSuffix` | Pure ancestor prefix removal with trailing suffix `k >= 2` and no extra unmatched prefix on `cand_segs` (e.g., `Chassis/Arm/Wrist -> Arm/Wrist`, `LeftArm/Hand/Wrist -> Hand/Wrist`) | **Medium** | ❌ Manual only |
+| `PathSuffixAncestorConflict` | Trailing suffix `k >= 2` where both old and candidate have unmatched ancestor prefixes (e.g., `LeftArm/Hand/Wrist -> RightArm/Hand/Wrist`) | **Medium** | ❌ Manual only |
+| `UniqueLeafName` | Exact leaf name match (e.g., `LeftArm/Wrist -> RightArm/Wrist`, single-segment `Wrist -> Arm/Wrist`) | **Medium** | ❌ Manual only |
+| `UniqueBaseName` | Unwrapped `@<base>@<digits>` logical base name match (at least one side uses `@...@N`) | **Medium** | ❌ Manual only |
+| `UniqueSemanticLabel` | Unique non-empty user-authored `Node::semantic_label == old_leaf` across all owned descendants | **Medium** | ❌ Manual only |
+| `CompatibleFallback` | Any other structurally/value compatible candidate | **Low** | ❌ Manual only |
+| Blocked (`AmbiguousTie`, `TargetSlotOccupied`, `TargetEditLocked`, `BatchTargetCollision`, `ValueWouldChange`, `DependentPropertyConflict`, `RejectedOverride`, `TargetPropertyIncompatible`, `AttachmentNameConflict`, `InvalidSourceOrTarget`) | Any safety gate violated | — | ❌ Blocked |
+
+### 4. Value Fidelity & Cross-Node Verification
+
+1. **Planning-stage single-node shadow simulation (fixed-point pre-screen)**:
+   - Tentative `safe_actions` are grouped by target node and simulated on a temporary detached same-class shadow `Node` copying only the touched properties and their transitive `PropertyInfo::depends_on` / `CollectDependentProperties` closure (avoiding unrelated mesh/material cloning).
+   - If a property's final post-validation/post-setter value differs from its original override value (`!Node::ArePropertyValuesEquivalent`), it is demoted with `ValueWouldChange` and records both `original_value` and `expected_effective_value` for manual UI display.
+   - If modifying a property (e.g., `Joint3D` `lower_limit`/`upper_limit`/`joint_type`, `SpotLight3D` `outer_angle`) alters the effective value of any other existing `Applied` override on that target node, it is blocked with `DependentPropertyConflict`.
+   - Whenever an item is demoted out of the tentative safe set, that target node's simulation re-runs to a fixed point so interdependent batch items (e.g., widening `upper_limit` together with `joint_position`) are evaluated accurately against the final batch subset.
+   - **Conservative cross-node Motion coupling gate**: combinations that cannot be accurately predicted by independent single-node shadow clones—specifically changing `Robot3D.mode` together with descendant `Joint3D` kinematics or `Joint3D` direct-child assembly transforms, or changing a `Joint3D` kinematics property together with its direct `Node3D` child's assembly transform while the owning `Robot3D` is in (or entering) `Motion` mode—are conservatively demoted with `DependentPropertyConflict`.
+2. **Execution-stage real-scene final-state verification (after Stage C, before Stage D)**:
+   - After applying all phases on the live scene tree and **before** dispatching `OnSceneInstantiated()`, the batch command verifies on the real scene that:
+     - Every repaired override exists as `Applied` with stored value equivalent to its original value.
+     - Every repaired override and every existing `Applied` override on touched target nodes (plus descendant `Joint3D`s when a `Robot3D.mode` changed) matches its live **authoring/serialized** value read via `ResolveSerializedProperty()` (distinguishing assembly transforms from Motion display transforms so valid Motion poses do not false-positive).
+     - Affected `Joint3D` `motion_reference_position` values remain finite and consistent, and every reattached local subtree remains mounted under its exact parent and name.
+   - Any mismatch triggers a full Stage C rollback with zero `OnSceneInstantiated()` callbacks dispatched.
+
+### 5. Dedicated Transactional Execution & Staleness Boundaries
+
+- **Dedicated command (`ApplyOverrideRepairPlanCommand`)**: replaces naive `CompoundSceneCommand` composition so attachment `OnSceneInstantiated()` callbacks are deferred until the entire batch succeeds.
+  - **Stage A (Zero-mutation pre-check & staging)**: re-validates plan freshness (`StalePlan`), instantiates all attachment subtrees via `PackedScene::InstantiateDeferred()`, and checks hierarchy/cycle/`CanEditChildren` preconditions. Any failure destroys staged subtrees with zero scene mutations and zero `OnSceneInstantiated()` calls.
+  - **Stage B (Pre-state snapshot)**: captures exact `PropertyOverride` and `UnresolvedInstanceAttachment` vectors (preserving order & IDs), plus per-target authoring property values and `NodePropertyUndoState` snapshots (accounting for `Joint3D::RestorePropertyUndoState` skipping `joint_position`/`initial_position` on instance-owned nodes).
+  - **Stage C (3-phase apply + real-scene final-state check)**: Phase 1 mount staged attachments → Phase 2 non-deferred overrides sorted by `(restore_priority, target, property)` → Phase 3 deferred overrides (`Robot3D.mode` before `Joint3D.joint_position`) → real-scene final-state check. On any failure, rolls back in strict reverse order (restoring overrides via `ClearPropertyOverride` / `RestorePropertyOverrideRecord`, restoring undo states, detaching/deleting newly mounted subtrees, and restoring unresolved attachments in original order). Explicitly distinguishes `FailedRolledBack` (`DidLastFailureMutateScene() == false`) from `FailedPartialChanges` (`DidLastFailureMutateScene() == true`).
+  - **Stage D (Commit)**: dispatches `PackedScene::DispatchSceneInstantiated()` once across all mounted attachments.
+  - **Transaction notification boundary**: attaching/detaching nodes in an active `SceneTree` still emits standard `Node::AddChildNoCheck` / `SetTree` tree notifications (`Parented` / `EnterTree` / `ExitTree` / `Unparented`) during Stage C and rollback; the guaranteed rollback invariant is zero `OnSceneInstantiated()` callbacks plus exact restoration of `SceneTree` registration, parent-child links, edit locks, overrides, unresolved attachment ordering, and resource state.
+  - **Undo / Redo & zero-history safety**: `Undo()` runs strictly in reverse (Phase 3 → Phase 2 → Phase 1, moving attachments to `DetachedNodeOwner` tombstones) and captures a post-Undo baseline (including recursive detached attachment subtree state, nested resources, nested local instances, and topology); `Redo()` validates instance/attachment fingerprints, exact source override/attachment records, nested resource snapshots, tombstoned attachment subtree snapshots, and target/parent node states against both initial and post-Undo baselines (rejecting stale Redo cleanly with `StalePlan` without mutating the scene or cursor) before resurrecting the exact `ObjectID`s without re-firing `OnSceneInstantiated()`. Execution metrics are returned via `std::shared_ptr<OverrideRepairApplyResult>` so `SetSceneCommandHistoryLimit(0)` never touches a destroyed command pointer. `CollectReferencedPackedScenes()` covers tombstoned attachment subtrees.
+- **Plan staleness detection (`StalePlan`)**:
+  - `OverrideRepairPlan` captures `instance_id`, recursive `PackedScene` + `SceneState` + internal `Storage` resource fingerprints (covering `NodeData::instance`, `NodeData::properties`, `NodeData::overrides`, nested `Resource`s, `ArrayMesh` surface materials, `Image` hashes, and cycle-safe shared graphs) for both `instance_root->GetSceneInstance()` and every unresolved attachment's `subtree` (detecting in-place `Pack()`, `SetState()`, `CacheMode::Replace`, and in-place resource edits even when pointers or revisions are unchanged), override resource value snapshots, source override/attachment snapshots, target `ObjectID`s, and target state/edit-lock snapshots.
+  - Before any write, execution recomputes `BuildOverrideRepairPlan(instance_root)` and compares both the resulting `safe_actions` and captured fingerprints/snapshots; any drift returns `StalePlan` with zero mutations.
+  - Inspector caching is strictly a display optimization (force-rebuilt on popup open and on `StalePlan`); Python `apply_safe_override_repairs()` always computes and executes a fresh plan.
+
+### 6. P2.3 Milestones
+
+- [x] **P2.3-1**: Scene-layer read-only candidate collection, frozen v1 confidence/auto-generated-name rules, dynamic `UnresolvedOverrideCause`, fixed-point single-node shadow fidelity & conservative cross-node coupling pre-screen, `OverrideRepairPlan` fingerprints, and read-only C++ unit tests.
+- [x] **P2.3-2**: Dedicated `ApplyOverrideRepairPlanCommand`, `StalePlan` in-place resource/state validation, deferred `OnSceneInstantiated()`, real-scene Stage C final-state verification, 3-phase Undo/Redo, failure-injection (including live `SceneTree` & zero-history) tests, and save/no-cache-reload/`Instantiate()` end-to-end tests.
+- [x] **P2.3-3**: `EditorInspector` delegation & display cache, confidence-ranked popups & badges, manual `original -> expected` value-change display, batch confirmation modal with `StalePlan` refresh notice, and Editor tests.
+- [x] **P2.3-4**: Edit-mode Python APIs (`inspect_override_repair`, `apply_safe_override_repairs`, `rebind_property_override`, `delete_property_override`), `_core.pyi` stubs, Python regression tests, roadmap completion, and full verification.
