@@ -2214,6 +2214,272 @@ def main():
 
             default_ctx.clear_scene()
             p22_ctx.clear_scene()
+
+        # 7. P2.3-4: edit-mode guided override & attachment repair APIs:
+        #    inspect_override_repair(), apply_safe_override_repairs(),
+        #    rebind_property_override(), delete_property_override(),
+        #    Undo/Redo, tombstoned-handle ReferenceError, and standalone scene isolation.
+        with TemporaryDirectory() as p23_project:
+            gobot.set_project_path(p23_project)
+            p23_ctx = gobot.app.create_context()
+            p23_ctx.set_project_path(p23_project)
+
+            # Build Robot v1 (Arm/Wrist, Arm/Elbow, LeftArm/Gripper).
+            robot_v1 = gobot.create_node("Robot3D", "Robot")
+            arm_v1 = gobot.create_node("Link3D", "Arm")
+            wrist_v1 = gobot.create_node("Joint3D", "Wrist")
+            wrist_v1.set("joint_type", gobot.JointType.Revolute)
+            wrist_v1.set("lower_limit", -1.0)
+            wrist_v1.set("upper_limit", 1.0)
+            wrist_v1.set("drive_stiffness", 10.0)
+            elbow_v1 = gobot.create_node("Joint3D", "Elbow")
+            elbow_v1.set("joint_type", gobot.JointType.Revolute)
+            elbow_v1.set("lower_limit", -1.0)
+            elbow_v1.set("upper_limit", 1.0)
+            elbow_v1.set("joint_position", 0.0)
+            arm_v1.add_child(wrist_v1)
+            arm_v1.add_child(elbow_v1)
+            robot_v1.add_child(arm_v1)
+            left_arm_v1 = gobot.create_node("Link3D", "LeftArm")
+            gripper_v1 = gobot.create_node("Node3D", "Gripper")
+            gripper_v1.set("position", (0.0, 0.0, 0.0))
+            left_arm_v1.add_child(gripper_v1)
+            robot_v1.add_child(left_arm_v1)
+            gobot.save_scene(robot_v1, "res://p23_robot.jscn")
+
+            # Build World referencing p23_robot.jscn with 3 overrides + 1 local attachment.
+            world_v1 = gobot.create_node("Node3D", "World")
+            inst_v1 = world_v1.add_scene_instance("res://p23_robot.jscn")
+            inst_v1.find("Arm/Wrist").set("drive_stiffness", 80.0)
+            inst_v1.find("Arm/Elbow").set("joint_position", 0.75)
+            inst_v1.find("LeftArm/Gripper").set("position", (1.0, 2.0, 3.0))
+            cam_local = gobot.create_node("Camera3D", "WristCam")
+            cam_local.set("fov_y", 75.0)
+            inst_v1.find("Arm/Wrist").add_child(cam_local)
+            gobot.save_scene(world_v1, "res://p23_world.jscn")
+
+            # Patch serialized Elbow override value to 2.5 so Robot v2 (upper_limit=1.0) hits ValueWouldChange.
+            world_file = Path(p23_project) / "p23_world.jscn"
+            world_doc = json.loads(world_file.read_text(encoding="utf-8"))
+            patched_elbow = False
+            for nd in world_doc.get("__NODES__", []):
+                ov_map = nd.get("overrides")
+                if isinstance(ov_map, dict) and "Arm/Elbow" in ov_map and "joint_position" in ov_map["Arm/Elbow"]:
+                    ov_map["Arm/Elbow"]["joint_position"] = 2.5
+                    patched_elbow = True
+            assert patched_elbow
+            world_file.write_text(json.dumps(world_doc, indent=2), encoding="utf-8")
+
+            # Overwrite p23_robot.jscn with Robot v2:
+            # - Arm/Mid/Wrist (ancestor-preserving High match for Arm/Wrist override & WristCam attachment)
+            # - Arm/Mid/Elbow (ancestor-preserving path, but 2.5 -> 1.0 ValueWouldChange)
+            # - RightArm/Gripper (UniqueLeafName Medium match for LeftArm/Gripper)
+            robot_v2 = gobot.create_node("Robot3D", "Robot")
+            arm_v2 = gobot.create_node("Link3D", "Arm")
+            mid_v2 = gobot.create_node("Link3D", "Mid")
+            wrist_v2 = gobot.create_node("Joint3D", "Wrist")
+            wrist_v2.set("joint_type", gobot.JointType.Revolute)
+            wrist_v2.set("lower_limit", -1.0)
+            wrist_v2.set("upper_limit", 1.0)
+            wrist_v2.set("drive_stiffness", 10.0)
+            elbow_v2 = gobot.create_node("Joint3D", "Elbow")
+            elbow_v2.set("joint_type", gobot.JointType.Revolute)
+            elbow_v2.set("lower_limit", -1.0)
+            elbow_v2.set("upper_limit", 1.0)
+            elbow_v2.set("joint_position", 0.0)
+            mid_v2.add_child(wrist_v2)
+            mid_v2.add_child(elbow_v2)
+            arm_v2.add_child(mid_v2)
+            robot_v2.add_child(arm_v2)
+            right_arm_v2 = gobot.create_node("Link3D", "RightArm")
+            gripper_v2 = gobot.create_node("Node3D", "Gripper")
+            gripper_v2.set("position", (0.0, 0.0, 0.0))
+            right_arm_v2.add_child(gripper_v2)
+            robot_v2.add_child(right_arm_v2)
+            gobot.save_scene(robot_v2, "res://p23_robot.jscn")
+
+            # Load p23_world.jscn into p23_ctx and inspect repair plan.
+            p23_world_root = p23_ctx.load_scene("res://p23_world.jscn")
+            p23_robot = p23_world_root.find("Robot")
+            assert p23_robot is not None and p23_robot.is_scene_instance
+            p23_ctx.mark_scene_clean()
+
+            # Non-owning nodes report valid=False on inspect and reject mutating repair APIs.
+            inherited_wrist = p23_robot.find("Arm/Mid/Wrist")
+            assert inherited_wrist is not None and inherited_wrist.is_inherited
+            non_owning_report = inherited_wrist.inspect_override_repair()
+            assert non_owning_report["valid"] is False
+            assert non_owning_report["safe_count"] == 0
+            assert non_owning_report["manual_count"] == 0
+            for bad_target in (p23_world_root, inherited_wrist):
+                for bad_call in (
+                    lambda t=bad_target: t.apply_safe_override_repairs(),
+                    lambda t=bad_target: t.rebind_property_override("Arm/Wrist", "drive_stiffness", "Arm/Mid/Wrist"),
+                    lambda t=bad_target: t.delete_property_override("Arm/Wrist", "drive_stiffness"),
+                ):
+                    try:
+                        bad_call()
+                        raise AssertionError(f"expected RuntimeError on non-owning node {bad_target.name}")
+                    except RuntimeError:
+                        pass
+
+            # Verify structured inspect_override_repair() output.
+            report = p23_robot.inspect_override_repair()
+            assert report["valid"] is True
+            assert report["safe_count"] == 2
+            assert report["manual_count"] == 2
+            assert len(report["safe_overrides"]) == 1
+            assert report["safe_overrides"][0]["old_target"] == "Arm/Wrist"
+            assert report["safe_overrides"][0]["new_target"] == "Arm/Mid/Wrist"
+            assert report["safe_overrides"][0]["confidence"] == "high"
+            assert report["safe_overrides"][0]["match_reason"] == "unique_ancestor_preserving_path"
+            assert report["safe_overrides"][0]["value_would_change"] is False
+            assert len(report["safe_attachments"]) == 1
+            assert report["safe_attachments"][0]["old_parent_subpath"] == "Arm/Wrist"
+            assert report["safe_attachments"][0]["new_parent_subpath"] == "Arm/Mid/Wrist"
+            assert report["safe_attachments"][0]["effective_node_name"] == "WristCam"
+            assert report["safe_attachments"][0]["confidence"] == "high"
+
+            manual_by_target = {item["old_target"]: item for item in report["manual_overrides"]}
+            assert manual_by_target["Arm/Elbow"]["block_reason"] == "value_would_change"
+            assert manual_by_target["Arm/Elbow"]["unresolved_cause"] == "missing_target"
+            assert manual_by_target["Arm/Elbow"]["suggested_candidate"]["value_would_change"] is True
+            assert abs(float(manual_by_target["Arm/Elbow"]["suggested_candidate"]["original_value"]) - 2.5) < 1e-6
+            assert abs(float(manual_by_target["Arm/Elbow"]["suggested_candidate"]["expected_effective_value"]) - 1.0) < 1e-6
+            assert manual_by_target["LeftArm/Gripper"]["block_reason"] == "below_high_confidence"
+            assert manual_by_target["LeftArm/Gripper"]["suggested_candidate"]["confidence"] == "medium"
+            assert manual_by_target["LeftArm/Gripper"]["suggested_candidate"]["match_reason"] == "unique_leaf_name"
+
+            # Apply safe repairs in a single undoable step (ValueWouldChange and Medium excluded).
+            apply_res = p23_robot.apply_safe_override_repairs()
+            assert apply_res["status"] == "applied"
+            assert apply_res["changed"] is True
+            assert apply_res["applied_overrides"] == 1
+            assert apply_res["applied_attachments"] == 1
+            assert apply_res["remaining_overrides"] == 2
+            assert apply_res["remaining_attachments"] == 0
+            assert len(apply_res["reattached_node_ids"]) == 1
+            assert apply_res["error"] == ""
+            assert p23_ctx.scene_dirty is True
+
+            mounted_cam = p23_robot.find("Arm/Mid/Wrist/WristCam")
+            assert mounted_cam is not None
+            mounted_cam_id = mounted_cam.id
+            assert mounted_cam_id == apply_res["reattached_node_ids"][0]
+            assert abs(float(inherited_wrist.get("drive_stiffness")) - 80.0) < 1e-6
+            assert abs(float(p23_robot.find("Arm/Mid/Elbow").get("joint_position")) - 0.0) < 1e-6
+
+            # Calling apply_safe_override_repairs() when 0 safe items remain is a clean no-op.
+            p23_ctx.mark_scene_clean()
+            noop_res = p23_robot.apply_safe_override_repairs()
+            assert noop_res["status"] == "nothing_to_apply"
+            assert noop_res["changed"] is False
+            assert noop_res["applied_overrides"] == 0
+            assert noop_res["applied_attachments"] == 0
+            assert noop_res["remaining_overrides"] == 2
+            assert noop_res["remaining_attachments"] == 0
+            assert p23_ctx.scene_dirty is False
+
+            # Single Undo reverts both safe override and safe attachment; tombstoned handle raises ReferenceError.
+            assert p23_ctx.undo() is True
+            assert abs(float(inherited_wrist.get("drive_stiffness")) - 10.0) < 1e-6
+            assert p23_robot.find("Arm/Mid/Wrist/WristCam") is None
+            assert mounted_cam.valid is False
+            try:
+                mounted_cam.inspect_override_repair()
+                raise AssertionError("expected ReferenceError on tombstoned node handle")
+            except ReferenceError:
+                pass
+
+            # Single Redo resurrects exact ObjectID and reapplies drive_stiffness=80.
+            assert p23_ctx.redo() is True
+            redone_cam = p23_robot.find("Arm/Mid/Wrist/WristCam")
+            assert redone_cam is not None and redone_cam.id == mounted_cam_id
+            assert abs(float(inherited_wrist.get("drive_stiffness")) - 80.0) < 1e-6
+
+            # Validation errors on malformed raw paths / empty properties / missing records.
+            for bad_args in (
+                ("Arm//Elbow", "joint_position", "Arm/Mid/Elbow", ""),
+                ("Arm/Elbow", "", "Arm/Mid/Elbow", ""),
+                ("Arm/Elbow", "joint_position", "/Arm/Mid/Elbow", ""),
+                ("Arm/Elbow", "joint_position", "Arm/../Elbow", ""),
+            ):
+                try:
+                    p23_robot.rebind_property_override(*bad_args)
+                    raise AssertionError(f"expected ValueError for {bad_args}")
+                except ValueError:
+                    pass
+            for bad_del in (("Arm//Elbow", "joint_position"), ("Arm/Elbow", "")):
+                try:
+                    p23_robot.delete_property_override(*bad_del)
+                    raise AssertionError(f"expected ValueError for {bad_del}")
+                except ValueError:
+                    pass
+            try:
+                p23_robot.delete_property_override("NoSuch/Node", "position")
+                raise AssertionError("expected RuntimeError deleting nonexistent override")
+            except RuntimeError:
+                pass
+
+            # Manual rebind_property_override + Undo/Redo.
+            p23_robot.rebind_property_override("LeftArm/Gripper", "position", "RightArm/Gripper")
+            rebound_gripper = p23_robot.find("RightArm/Gripper")
+            assert rebound_gripper is not None
+            assert tuple(round(v, 5) for v in rebound_gripper.get("position")) == (1.0, 2.0, 3.0)
+            assert p23_ctx.undo() is True
+            assert tuple(round(v, 5) for v in rebound_gripper.get("position")) == (0.0, 0.0, 0.0)
+            assert p23_ctx.redo() is True
+            assert tuple(round(v, 5) for v in rebound_gripper.get("position")) == (1.0, 2.0, 3.0)
+
+            # Manual delete_property_override + Undo/Redo.
+            p23_robot.delete_property_override("Arm/Elbow", "joint_position")
+            assert p23_robot.inspect_override_repair()["manual_count"] == 0
+            assert p23_ctx.undo() is True
+            assert p23_robot.inspect_override_repair()["manual_count"] == 1
+            assert p23_ctx.redo() is True
+            assert p23_robot.inspect_override_repair()["manual_count"] == 0
+
+            # Save repaired world and reload cleanly from disk with 0 remaining warnings.
+            gobot.save_scene(p23_world_root, "res://p23_world_repaired.jscn")
+            reloaded_p23 = gobot.load_scene("res://p23_world_repaired.jscn")
+            reloaded_p23_robot = reloaded_p23.root.find("Robot")
+            assert reloaded_p23_robot is not None
+            reloaded_report = reloaded_p23_robot.inspect_override_repair()
+            assert reloaded_report["safe_count"] == 0
+            assert reloaded_report["manual_count"] == 0
+            assert abs(float(reloaded_p23_robot.find("Arm/Mid/Wrist").get("drive_stiffness")) - 80.0) < 1e-6
+            assert reloaded_p23_robot.find("Arm/Mid/Wrist/WristCam") is not None
+
+            # Standalone gobot.load_scene() repair APIs must NOT pollute active EngineContext undo stack.
+            import gc as _gc_p23
+
+            default_ctx = gobot.app.context()
+            default_ctx.set_project_path(p23_project)
+            active_p23 = default_ctx.load_scene("res://p23_world_repaired.jscn")
+            active_p23.name = "ActiveP23World"
+            default_ctx.mark_scene_clean()
+            assert not default_ctx.scene_dirty
+            assert default_ctx.undo_name == "Rename Node"
+
+            standalone_p23 = gobot.load_scene("res://p23_world.jscn")
+            standalone_p23_robot = standalone_p23.root.find("Robot")
+            assert standalone_p23_robot is not None
+            sa_res = standalone_p23_robot.apply_safe_override_repairs()
+            assert sa_res["status"] == "applied"
+            standalone_p23_robot.rebind_property_override("LeftArm/Gripper", "position", "RightArm/Gripper")
+            standalone_p23_robot.delete_property_override("Arm/Elbow", "joint_position")
+            assert standalone_p23_robot.inspect_override_repair()["manual_count"] == 0
+            assert not default_ctx.scene_dirty
+            assert default_ctx.undo_name == "Rename Node"
+
+            del standalone_p23_robot
+            del standalone_p23
+            _gc_p23.collect()
+            assert default_ctx.undo() is True
+            assert active_p23.name == "World"
+
+            default_ctx.clear_scene()
+            p23_ctx.clear_scene()
         gobot.set_project_path(p21b_project)
 
     assert_stubs_match_runtime()

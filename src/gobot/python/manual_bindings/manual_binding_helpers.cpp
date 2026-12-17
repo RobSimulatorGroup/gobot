@@ -475,6 +475,346 @@ void NodeFlattenSceneInstance(PyNodeHandle& handle) {
     }
 }
 
+namespace {
+
+py::object SafeRepairVariantToPython(const Variant& value) {
+    if (!value.is_valid()) {
+        return py::none();
+    }
+    try {
+        return VariantToPython(value);
+    } catch (...) {
+        bool ok = false;
+        const std::string text = value.to_string(&ok);
+        return ok ? py::object(py::str(text)) : py::none();
+    }
+}
+
+const char* OverrideStatusToString(PropertyOverrideStatus status) noexcept {
+    switch (status) {
+        case PropertyOverrideStatus::Applied:
+            return "applied";
+        case PropertyOverrideStatus::Unresolved:
+            return "unresolved";
+        case PropertyOverrideStatus::Rejected:
+            return "rejected";
+    }
+    return "unresolved";
+}
+
+const char* AttachmentReasonToString(UnresolvedAttachmentReason reason) noexcept {
+    return reason == UnresolvedAttachmentReason::MissingParent ? "missing_parent" : "name_conflict";
+}
+
+py::dict OverrideCandidateToPython(const OverrideRebindCandidate& cand) {
+    py::dict d;
+    d["node_id"] = static_cast<std::uint64_t>(cand.node_id);
+    d["target"] = static_cast<std::string>(cand.target_path);
+    d["node_name"] = cand.node_name;
+    d["node_type"] = cand.node_type;
+    d["property"] = cand.property;
+    d["semantic_label"] = cand.semantic_label;
+    d["exact_property_match"] = cand.exact_property_match;
+    d["confidence"] = RepairMatchConfidenceToString(cand.confidence);
+    d["match_reason"] = RepairMatchReasonToString(cand.match_reason);
+    d["edit_locked"] = cand.edit_locked;
+    d["edit_lock_reason"] = cand.edit_lock_reason;
+    d["slot_occupied"] = cand.slot_occupied;
+    d["value_would_change"] = cand.value_would_change;
+    d["original_value"] = SafeRepairVariantToPython(cand.original_value);
+    d["expected_effective_value"] = SafeRepairVariantToPython(cand.expected_effective_value);
+    return d;
+}
+
+py::dict AttachmentCandidateToPython(const AttachmentReattachCandidate& cand) {
+    py::dict d;
+    d["node_id"] = static_cast<std::uint64_t>(cand.node_id);
+    d["parent_subpath"] = static_cast<std::string>(cand.parent_subpath);
+    d["node_name"] = cand.node_name;
+    d["node_type"] = cand.node_type;
+    d["semantic_label"] = cand.semantic_label;
+    d["confidence"] = RepairMatchConfidenceToString(cand.confidence);
+    d["match_reason"] = RepairMatchReasonToString(cand.match_reason);
+    d["edit_locked"] = cand.edit_locked;
+    d["edit_lock_reason"] = cand.edit_lock_reason;
+    d["name_occupied"] = cand.name_occupied;
+    return d;
+}
+
+bool ValidateAndNormalizeRawOverrideTarget(const std::string& raw_target, NodePath* out_normalized) {
+    NodePath normalized;
+    if (!PackedScene::NormalizeLocalAttachmentParentSubpath(raw_target, &normalized)) {
+        return false;
+    }
+    return PackedScene::NormalizeOverrideTarget(normalized, out_normalized);
+}
+
+std::size_t CountNonAppliedOverridesForPython(const Node* instance_root) {
+    if (instance_root == nullptr) {
+        return 0;
+    }
+    std::size_t count = 0;
+    for (const auto& entry : instance_root->GetPropertyOverrides()) {
+        if (entry.status != PropertyOverrideStatus::Applied) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool IsRepairPlayModeActive(EngineContext* owner_context) {
+    return IsSceneScriptRuntimeMutation() ||
+           (owner_context != nullptr && owner_context->IsScenePlayActive()) ||
+           (owner_context == nullptr && GetActiveAppContextOrNull() != nullptr &&
+            GetActiveAppContextOrNull()->IsScenePlayActive());
+}
+
+} // namespace
+
+py::dict NodeInspectOverrideRepair(const PyNodeHandle& handle) {
+    const Node* node = handle.Resolve();
+    const Node* scene_root = ResolveOwnershipSceneRoot(handle, node);
+
+    py::dict out;
+    py::list safe_overrides;
+    py::list safe_attachments;
+    py::list manual_overrides;
+    py::list manual_attachments;
+
+    if (!node->GetSceneInstance().IsValid() || Node::IsInheritedSceneInstanceNode(node, scene_root)) {
+        out["valid"] = false;
+        out["instance_id"] = static_cast<std::uint64_t>(node->GetInstanceId());
+        out["safe_count"] = static_cast<std::size_t>(0);
+        out["manual_count"] = static_cast<std::size_t>(0);
+        out["safe_overrides"] = std::move(safe_overrides);
+        out["safe_attachments"] = std::move(safe_attachments);
+        out["manual_overrides"] = std::move(manual_overrides);
+        out["manual_attachments"] = std::move(manual_attachments);
+        return out;
+    }
+
+    const OverrideRepairPlan plan = BuildOverrideRepairPlan(node);
+    for (const auto& action : plan.safe_overrides) {
+        py::dict d;
+        d["old_target"] = static_cast<std::string>(action.source_record.target);
+        d["old_property"] = action.source_record.property;
+        d["new_target"] = static_cast<std::string>(action.new_target_path);
+        d["new_property"] = action.new_property;
+        d["target_node_id"] = static_cast<std::uint64_t>(action.target_node_id);
+        d["target_node_type"] = action.target_node_type;
+        d["confidence"] = RepairMatchConfidenceToString(action.confidence);
+        d["match_reason"] = RepairMatchReasonToString(action.match_reason);
+        d["value_would_change"] = false;
+        d["original_value"] = SafeRepairVariantToPython(action.original_value);
+        d["expected_effective_value"] = SafeRepairVariantToPython(action.expected_effective_value);
+        safe_overrides.append(std::move(d));
+    }
+    for (const auto& action : plan.safe_attachments) {
+        py::dict d;
+        d["attachment_id"] = action.attachment_id;
+        d["old_parent_subpath"] = static_cast<std::string>(action.old_parent_subpath);
+        d["node_name"] = action.node_name;
+        d["node_type"] = action.node_type;
+        d["reason"] = AttachmentReasonToString(action.reason);
+        d["new_parent_node_id"] = static_cast<std::uint64_t>(action.new_parent_node_id);
+        d["new_parent_subpath"] = static_cast<std::string>(action.new_parent_subpath);
+        d["effective_node_name"] = action.effective_node_name;
+        d["confidence"] = RepairMatchConfidenceToString(action.confidence);
+        d["match_reason"] = RepairMatchReasonToString(action.match_reason);
+        safe_attachments.append(std::move(d));
+    }
+    for (const auto& item : plan.manual_overrides) {
+        py::dict d;
+        d["old_target"] = static_cast<std::string>(item.source_record.target);
+        d["old_property"] = item.source_record.property;
+        d["status"] = OverrideStatusToString(item.source_record.status);
+        d["unresolved_cause"] = UnresolvedOverrideCauseToString(item.unresolved_cause);
+        d["block_reason"] = RepairBlockReasonToString(item.block_reason);
+        d["detail"] = item.detail;
+        d["tied_candidate_count"] = item.tied_candidate_count;
+        if (item.suggested_candidate.has_value()) {
+            d["suggested_candidate"] = OverrideCandidateToPython(*item.suggested_candidate);
+        } else {
+            d["suggested_candidate"] = py::none();
+        }
+        py::list cands;
+        for (const auto& c : item.candidates) {
+            cands.append(OverrideCandidateToPython(c));
+        }
+        d["candidates"] = std::move(cands);
+        manual_overrides.append(std::move(d));
+    }
+    for (const auto& item : plan.manual_attachments) {
+        py::dict d;
+        d["attachment_id"] = item.attachment_id;
+        d["old_parent_subpath"] = static_cast<std::string>(item.old_parent_subpath);
+        d["node_name"] = item.node_name;
+        d["node_type"] = item.node_type;
+        d["reason"] = AttachmentReasonToString(item.reason);
+        d["effective_node_name"] = item.effective_node_name;
+        d["block_reason"] = RepairBlockReasonToString(item.block_reason);
+        d["detail"] = item.detail;
+        d["tied_candidate_count"] = item.tied_candidate_count;
+        if (item.suggested_candidate.has_value()) {
+            d["suggested_candidate"] = AttachmentCandidateToPython(*item.suggested_candidate);
+        } else {
+            d["suggested_candidate"] = py::none();
+        }
+        py::list cands;
+        for (const auto& c : item.candidates) {
+            cands.append(AttachmentCandidateToPython(c));
+        }
+        d["candidates"] = std::move(cands);
+        manual_attachments.append(std::move(d));
+    }
+
+    out["valid"] = plan.valid;
+    out["instance_id"] = static_cast<std::uint64_t>(plan.instance_id);
+    out["safe_count"] = plan.SafeActionCount();
+    out["manual_count"] = plan.ManualItemCount();
+    out["safe_overrides"] = std::move(safe_overrides);
+    out["safe_attachments"] = std::move(safe_attachments);
+    out["manual_overrides"] = std::move(manual_overrides);
+    out["manual_attachments"] = std::move(manual_attachments);
+    return out;
+}
+
+py::dict NodeApplySafeOverrideRepairs(PyNodeHandle& handle) {
+    Node* node = handle.Resolve();
+    EngineContext* owner_context = FindAppContextForSceneRoot(node);
+    if (IsRepairPlayModeActive(owner_context)) {
+        throw std::runtime_error("cannot apply override repairs while a scene play session is active");
+    }
+    const Node* scene_root = ResolveOwnershipSceneRoot(handle, node);
+    if (!node->GetSceneInstance().IsValid() || Node::IsInheritedSceneInstanceNode(node, scene_root)) {
+        throw std::runtime_error(
+                "cannot apply override repairs on '" + node->GetName() +
+                "': node is not an owning scene instance root");
+    }
+
+    // Always build a fresh plan immediately before execution.
+    const OverrideRepairPlan plan = BuildOverrideRepairPlan(node);
+    OverrideRepairApplyResult apply_result;
+    apply_result.remaining_overrides = CountNonAppliedOverridesForPython(node);
+    apply_result.remaining_attachments = node->GetUnresolvedInstanceAttachments().size();
+
+    if (!plan.HasSafeActions()) {
+        apply_result.status = OverrideRepairApplyStatus::NothingToApply;
+    } else {
+        auto shared_result = std::make_shared<OverrideRepairApplyResult>();
+        auto command = std::make_unique<ApplyOverrideRepairPlanCommand>(plan, shared_result);
+        if (owner_context != nullptr) {
+            ScopedActiveAppContext scoped_context(owner_context);
+            // Never touch `command` after ExecuteSceneCommand(): zero-history stacks destroy it synchronously.
+            (void)owner_context->ExecuteSceneCommand(std::move(command));
+        } else {
+            (void)command->Do();
+        }
+        apply_result = *shared_result;
+    }
+
+    py::dict out;
+    out["status"] = OverrideRepairApplyStatusToString(apply_result.status);
+    out["applied_overrides"] = apply_result.applied_overrides;
+    out["applied_attachments"] = apply_result.applied_attachments;
+    out["remaining_overrides"] = apply_result.remaining_overrides;
+    out["remaining_attachments"] = apply_result.remaining_attachments;
+    out["changed"] = apply_result.changed;
+    py::list reattached_ids;
+    for (const ObjectID id : apply_result.reattached_node_ids) {
+        reattached_ids.append(static_cast<std::uint64_t>(id));
+    }
+    out["reattached_node_ids"] = std::move(reattached_ids);
+    out["error"] = apply_result.error;
+    return out;
+}
+
+void NodeRebindPropertyOverride(PyNodeHandle& handle,
+                                const std::string& old_target,
+                                const std::string& old_property,
+                                const std::string& new_target,
+                                const std::string& new_property) {
+    Node* node = handle.Resolve();
+    EngineContext* owner_context = FindAppContextForSceneRoot(node);
+    if (IsRepairPlayModeActive(owner_context)) {
+        throw std::runtime_error("cannot rebind property overrides while a scene play session is active");
+    }
+    const Node* scene_root = ResolveOwnershipSceneRoot(handle, node);
+    if (!node->GetSceneInstance().IsValid() || Node::IsInheritedSceneInstanceNode(node, scene_root)) {
+        throw std::runtime_error(
+                "cannot rebind property override on '" + node->GetName() +
+                "': node is not an owning scene instance root");
+    }
+    if (old_property.empty()) {
+        throw py::value_error("old_property must be a non-empty string");
+    }
+    const std::string resolved_new_property = new_property.empty() ? old_property : new_property;
+    NodePath normalized_old;
+    if (!ValidateAndNormalizeRawOverrideTarget(old_target, &normalized_old)) {
+        throw py::value_error("invalid override old_target path '" + old_target + "'");
+    }
+    NodePath normalized_new;
+    if (!ValidateAndNormalizeRawOverrideTarget(new_target, &normalized_new)) {
+        throw py::value_error("invalid override new_target path '" + new_target + "'");
+    }
+
+    auto command = std::make_unique<RebindPropertyOverrideCommand>(
+            node->GetInstanceId(),
+            std::move(normalized_old),
+            old_property,
+            std::move(normalized_new),
+            resolved_new_property);
+    bool ok = false;
+    if (owner_context != nullptr) {
+        ScopedActiveAppContext scoped_context(owner_context);
+        ok = owner_context->ExecuteSceneCommand(std::move(command));
+    } else {
+        ok = command->Do();
+    }
+    if (!ok) {
+        throw std::runtime_error(
+                "failed to rebind property override '" + old_target + "." + old_property +
+                "' to '" + new_target + "." + resolved_new_property + "'");
+    }
+}
+
+void NodeDeletePropertyOverride(PyNodeHandle& handle,
+                                const std::string& target,
+                                const std::string& property) {
+    Node* node = handle.Resolve();
+    EngineContext* owner_context = FindAppContextForSceneRoot(node);
+    if (IsRepairPlayModeActive(owner_context)) {
+        throw std::runtime_error("cannot delete property overrides while a scene play session is active");
+    }
+    const Node* scene_root = ResolveOwnershipSceneRoot(handle, node);
+    if (!node->GetSceneInstance().IsValid() || Node::IsInheritedSceneInstanceNode(node, scene_root)) {
+        throw std::runtime_error(
+                "cannot delete property override on '" + node->GetName() +
+                "': node is not an owning scene instance root");
+    }
+    if (property.empty()) {
+        throw py::value_error("property must be a non-empty string");
+    }
+    NodePath normalized_target;
+    if (!ValidateAndNormalizeRawOverrideTarget(target, &normalized_target)) {
+        throw py::value_error("invalid override target path '" + target + "'");
+    }
+
+    auto command = std::make_unique<ClearPropertyOverrideCommand>(
+            node->GetInstanceId(), std::move(normalized_target), property);
+    bool ok = false;
+    if (owner_context != nullptr) {
+        ScopedActiveAppContext scoped_context(owner_context);
+        ok = owner_context->ExecuteSceneCommand(std::move(command));
+    } else {
+        ok = command->Do();
+    }
+    if (!ok) {
+        throw std::runtime_error(
+                "failed to delete property override '" + target + "." + property + "'");
+    }
+}
+
 py::object NodeReattachUnresolvedAttachment(PyNodeHandle& handle,
                                             std::uint64_t attachment_id,
                                             const std::string& parent_subpath,

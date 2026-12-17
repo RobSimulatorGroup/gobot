@@ -63,6 +63,7 @@
 #include "gobot/scene/robot_3d.hpp"
 #include "gobot/scene/scene_command.hpp"
 #include "gobot/scene/scene_initializer.hpp"
+#include "gobot/scene/scene_override_repair.hpp"
 #include "gobot/scene/sensor_3d.hpp"
 #include "gobot/scene/tactile_sensor_3d.hpp"
 #include "gobot/scene/terrain_3d.hpp"
@@ -494,6 +495,16 @@ bool NodeIsLocalChild(const PyNodeHandle& handle);
 py::list NodeGetUnresolvedAttachments(const PyNodeHandle& handle);
 void NodeDeleteUnresolvedAttachment(PyNodeHandle& handle, std::uint64_t attachment_id);
 void NodeFlattenSceneInstance(PyNodeHandle& handle);
+py::dict NodeInspectOverrideRepair(const PyNodeHandle& handle);
+py::dict NodeApplySafeOverrideRepairs(PyNodeHandle& handle);
+void NodeRebindPropertyOverride(PyNodeHandle& handle,
+                                const std::string& old_target,
+                                const std::string& old_property,
+                                const std::string& new_target,
+                                const std::string& new_property);
+void NodeDeletePropertyOverride(PyNodeHandle& handle,
+                                const std::string& target,
+                                const std::string& property);
 py::object NodeReattachUnresolvedAttachment(PyNodeHandle& handle,
                                             std::uint64_t attachment_id,
                                             const std::string& parent_subpath,
