@@ -356,6 +356,128 @@ class Script(gobot.NodeScript):
     EXPECT_FALSE(simulation_server->HasActiveSession());
 }
 
+TEST_F(TestScenePlaySession, external_sync_provider_publishes_contacts_and_diagnostics_under_play_lock) {
+    auto script = MakeScript("scripts/sync_provider_contacts.py", R"PY(
+from types import SimpleNamespace
+import numpy as np
+import gobot
+from gobot.rl.common.scene_utils import prepare_robot_scene
+
+class InnerProvider:
+    def __init__(self):
+        self.capabilities = SimpleNamespace(name="MuJoCoWarp", device="cuda:0", graph_capture=True)
+        self.num_envs = 1
+        self.capacities = {"nconmax": 128}
+        self.graph_captured = True
+        self.controlled_joint_count = 2
+        self.contacts_enabled = False
+        self.step_count = 0
+
+    def enable_contact_snapshots(self):
+        self.contacts_enabled = True
+
+    def contact_snapshot(self, environments):
+        if not self.contacts_enabled:
+            return None
+        pairs = np.asarray(
+            [[0, 0, 1, 0.2, -0.1, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 250.0, 0.0, 0.0, 0.0, 0.0]]
+            if self.step_count > 0 else [],
+            dtype=np.float64,
+        ).reshape(-1, 16)
+        return {
+            "geometries": [("", "terrain", "ground"), ("G1", "left_ankle", "sole")],
+            "pairs": pairs,
+            "sample_dt": 0.005,
+        }
+
+class PlaybackWrapper:
+    def __init__(self):
+        self.env = SimpleNamespace(provider=InnerProvider())
+
+    def step(self, *, nsteps=1):
+        self.env.provider.step_count += int(nsteps)
+
+    def reset(self):
+        self.env.provider.step_count = 0
+
+class Script(gobot.NodeScript):
+    def _ready(self):
+        # Verify Play Mode locks set_project_path while prepare_robot_scene(..., load_scene=False) succeeds.
+        try:
+            self.context.set_project_path(".")
+            raise AssertionError("set_project_path must be locked during Play")
+        except RuntimeError as err:
+            assert "scene play session is active" in str(err)
+        prepare_robot_scene(
+            project_path=".",
+            scene_path="res://ignored.jscn",
+            robot_name="G1",
+            physics_dt=0.005,
+            joint_names=(),
+            kp=(),
+            kd=(),
+            effort_limit=(),
+            armature=(),
+            velocity_limit=(),
+            context=self.context,
+            load_scene=False,
+        )
+        self.wrapper = PlaybackWrapper()
+        self.session = gobot.sim.ProviderPlaySession(
+            self.context,
+            self.wrapper,
+            fixed_dt=0.02,
+            reset=self.wrapper.reset,
+            sync_scene=lambda: None,
+            close_provider=False,
+        ).start()
+        self.session.set_status("Running")
+        self.session.sync_scene()
+
+    def _exit_tree(self):
+        self.session.close()
+)PY");
+    auto* robot = gobot::Object::New<gobot::Robot3D>();
+    robot->SetName("G1");
+    root->AddChild(robot);
+    root->SetScript(script);
+
+    ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+    ASSERT_TRUE(simulation_server->HasExternalSession());
+    const auto& diag = simulation_server->GetExternalSessionDiagnostics();
+    EXPECT_EQ(diag.provider_name, "MuJoCoWarp");
+    EXPECT_EQ(diag.device, "cuda:0");
+    EXPECT_EQ(diag.environment_count, 1u);
+    EXPECT_EQ(diag.controlled_joint_count, 2u);
+    EXPECT_EQ(diag.capacities, "{\"nconmax\":128}");
+    EXPECT_EQ(diag.graph_status, "Captured");
+    EXPECT_EQ(diag.status, "Running");
+
+    auto initial_frame = simulation_server->CaptureStateFrame();
+    ASSERT_TRUE(initial_frame);
+    EXPECT_TRUE(initial_frame->state.contacts.empty());
+
+    ASSERT_TRUE(simulation_server->StepOnce([&](gobot::RealType fixed_delta) {
+        session.NotifyPhysicsProcess(fixed_delta);
+    })) << simulation_server->GetLastError();
+
+    auto stepped_frame = simulation_server->CaptureStateFrame();
+    ASSERT_TRUE(stepped_frame);
+    ASSERT_EQ(stepped_frame->state.contacts.size(), 1u);
+    EXPECT_EQ(stepped_frame->state.contacts[0].robot_name, "G1");
+    EXPECT_EQ(stepped_frame->state.contacts[0].link_name, "left_ankle");
+    EXPECT_TRUE(stepped_frame->state.contacts[0].force.isApprox(gobot::Vector3(0.0, 0.0, 250.0)));
+
+    ASSERT_TRUE(simulation_server->Reset()) << simulation_server->GetLastError();
+    auto reset_frame = simulation_server->CaptureStateFrame();
+    ASSERT_TRUE(reset_frame);
+    EXPECT_TRUE(reset_frame->state.contacts.empty());
+
+    session.Stop();
+    EXPECT_FALSE(simulation_server->HasActiveSession());
+    EXPECT_FALSE(simulation_server->CaptureStateFrame());
+}
+
 TEST_F(TestScenePlaySession, stop_after_scene_tree_finalize_does_not_touch_deleted_runtime_scene) {
     auto script = MakeScript("scripts/lifecycle.py", R"PY(
 import gobot

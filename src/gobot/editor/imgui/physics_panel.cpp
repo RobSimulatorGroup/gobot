@@ -300,11 +300,16 @@ void PhysicsPanel::OnImGuiContent() {
                 static_cast<double>(gravity.x()),
                 static_cast<double>(gravity.y()),
                 static_cast<double>(gravity.z()));
+    const auto physics_frame = simulation->CaptureStateFrame();
     if (ImGui::CollapsingHeader("Debug Visualization")) {
         DrawDebugVisualizationControls(simulation);
+        const PhysicsWorldSettings& debug_settings = simulation->GetPhysicsWorldSettings();
+        if (simulation->HasExternalSession() && simulation->IsSessionReady() && !physics_frame &&
+            (debug_settings.debug_draw_contacts || debug_settings.debug_draw_contact_forces)) {
+            ImGui::TextDisabled("Active external provider does not publish contact snapshots");
+        }
     }
 
-    const auto physics_frame = simulation->CaptureStateFrame();
     if (physics_frame && ImGui::CollapsingHeader("Contact Forces (N)", ImGuiTreeNodeFlags_DefaultOpen)) {
         struct LinkForce { std::size_t contacts{0}; Vector3 force{Vector3::Zero()}; };
         std::map<std::pair<std::string, std::string>, LinkForce> forces;

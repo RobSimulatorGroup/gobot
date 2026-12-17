@@ -64,11 +64,54 @@ class VelocityPolicyPlayback:
             self.view = self.env.provider.create_robot_view(robot_name=cfg.robot_name, base_link=cfg.base_link,
                 joint_names=cfg.joint_names, link_names=tuple(link.name for link in links),
                 scene_context=context, scene_links=tuple(links))
+            self.enable_contact_snapshots()
             self.session = gobot.sim.ProviderPlaySession(context, self, fixed_dt=self.env.step_dt,
                 reset=self.reset, sync_scene=self.view.sync_scene, close_provider=False).start()
+            self.session.set_status("Running")
+            self.session.sync_scene()
         except Exception:
             self.close()
             raise
+
+    @property
+    def provider(self):
+        return self.env.provider if self.env is not None else None
+
+    @property
+    def capabilities(self):
+        provider = self.provider
+        return provider.capabilities if provider is not None else None
+
+    @property
+    def capacities(self):
+        provider = self.provider
+        return provider.capacities if provider is not None else {}
+
+    @property
+    def num_envs(self) -> int:
+        provider = self.provider
+        return int(provider.num_envs) if provider is not None else 0
+
+    @property
+    def graph_captured(self) -> bool:
+        provider = self.provider
+        return bool(provider.graph_captured) if provider is not None else False
+
+    @property
+    def controlled_joint_count(self) -> int:
+        return len(self.cfg.joint_names)
+
+    def enable_contact_snapshots(self) -> None:
+        provider = self.provider
+        if provider is not None and callable(getattr(provider, "enable_contact_snapshots", None)):
+            provider.enable_contact_snapshots()
+
+    def contact_snapshot(self, environments):
+        provider = self.provider
+        if provider is None:
+            return None
+        capture = getattr(provider, "contact_snapshot", None)
+        return capture(environments) if callable(capture) else None
     def _base_quaternion(self):
         quat = self.env.locomotion_state()['base_quaternion']
         if hasattr(quat, 'detach'):

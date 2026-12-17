@@ -39,6 +39,124 @@ class ProviderCapabilities:
     reset_scope: str = "full"
 
 
+def _iter_provider_chain(root: Any) -> tuple[Any, ...]:
+    """Return ``root`` followed by wrapped simulation providers without duplicates."""
+    chain: list[Any] = []
+    seen: set[int] = set()
+    pending: list[Any] = [root]
+    while pending:
+        candidate = pending.pop()
+        if candidate is None or id(candidate) in seen:
+            continue
+        seen.add(id(candidate))
+        chain.append(candidate)
+        next_candidates: list[Any] = []
+        provider = getattr(candidate, "provider", None)
+        if provider is not None:
+            next_candidates.append(provider)
+        env = getattr(candidate, "env", None)
+        if env is not None:
+            for attr in ("provider", "batch"):
+                nested = getattr(env, attr, None)
+                if nested is not None:
+                    next_candidates.append(nested)
+        for nested in reversed(next_candidates):
+            if id(nested) not in seen:
+                pending.append(nested)
+    return tuple(chain)
+
+
+def _resolve_contact_source(
+    root: Any, *, enable: bool = True
+) -> Callable[[Any], Any] | None:
+    """Resolve ``contact_snapshot(environments)`` across wrapped providers."""
+    chain = _iter_provider_chain(root)
+    capture: Callable[[Any], Any] | None = None
+    for candidate in chain:
+        method = getattr(candidate, "contact_snapshot", None)
+        if callable(method):
+            capture = method
+            break
+    if capture is not None and enable:
+        for candidate in chain:
+            enabler = getattr(candidate, "enable_contact_snapshots", None)
+            if callable(enabler):
+                enabler()
+                break
+    return capture
+
+
+def _resolve_provider_diagnostics(
+    root: Any, *, default_graph_captured_from_enabled: bool
+) -> dict[str, Any]:
+    """Collect backend-neutral provider diagnostics across wrapped Play objects."""
+    chain = _iter_provider_chain(root)
+
+    capabilities = None
+    capabilities_owner = root
+    for candidate in chain:
+        value = getattr(candidate, "capabilities", None)
+        if value is not None:
+            capabilities = value
+            capabilities_owner = candidate
+            break
+
+    capacities_map: dict[str, Any] = {}
+    for candidate in chain:
+        raw = getattr(candidate, "capacities", None)
+        if callable(raw):
+            raw = raw()
+        if raw:
+            capacities_map = dict(raw)
+            break
+
+    environment_count = 0
+    for candidate in chain:
+        raw = getattr(candidate, "num_envs", None)
+        if raw is not None:
+            count = int(raw)
+            if count > 0:
+                environment_count = count
+                break
+
+    controlled_joint_count = 0
+    for candidate in chain:
+        for attr in ("controlled_joint_count", "_last_robot_view_joint_count"):
+            raw = getattr(candidate, attr, None)
+            if raw is not None:
+                count = int(raw)
+                if count > 0:
+                    controlled_joint_count = count
+                    break
+        if controlled_joint_count > 0:
+            break
+
+    graph_enabled = bool(getattr(capabilities, "graph_capture", False))
+    graph_captured: bool | None = None
+    for candidate in (root, capabilities_owner, *chain):
+        if hasattr(candidate, "graph_captured"):
+            graph_captured = bool(getattr(candidate, "graph_captured"))
+            break
+    if graph_captured is None:
+        graph_captured = graph_enabled if default_graph_captured_from_enabled else False
+
+    if graph_captured:
+        graph_status = "Captured"
+    elif graph_enabled:
+        graph_status = "Pending"
+    else:
+        graph_status = "Disabled"
+
+    return {
+        "provider_name": str(getattr(capabilities, "name", type(root).__name__)),
+        "device": str(getattr(capabilities, "device", "")),
+        "environment_count": environment_count,
+        "controlled_joint_count": controlled_joint_count,
+        "capacities": capacities_map,
+        "graph_status": graph_status,
+    }
+
+
 class ProviderPlaySession:
     """Connect a Python physics provider to Gobot's fixed-step Play lifecycle."""
 
@@ -54,6 +172,8 @@ class ProviderPlaySession:
         sync_scene: Callable[..., None] | None = None,
         close_provider: bool = True,
         contact_roots: Any = None,
+        contact_snapshot: Callable[[Any], Any] | None = None,
+        enable_contacts: bool = True,
     ) -> None:
         normalized_fixed_dt = float(fixed_dt)
         if not math.isfinite(normalized_fixed_dt) or normalized_fixed_dt <= 0.0:
@@ -70,6 +190,10 @@ class ProviderPlaySession:
             raise TypeError("provider must define step(...)")
         if self._asynchronous and reset is not None:
             raise TypeError("asynchronous reset belongs to the runtime controller")
+        if self._asynchronous and contact_snapshot is not None:
+            raise TypeError("asynchronous contact snapshots belong to the runtime provider")
+        if contact_snapshot is not None and not callable(contact_snapshot):
+            raise TypeError("contact_snapshot must be callable")
         self.contact_roots = dict(contact_roots or {})
         self.context = context
         self.provider = provider
@@ -79,6 +203,9 @@ class ProviderPlaySession:
         self.reset_callback = reset
         self.sync_callback = sync_scene
         self.close_provider = bool(close_provider)
+        self.enable_contacts = bool(enable_contacts)
+        self._contact_snapshot_callback = contact_snapshot
+        self._resolved_contact_snapshot: Callable[[Any], Any] | None = None
         self._token: int | None = None
         self._closed = False
         self._provider_closed = False
@@ -97,11 +224,25 @@ class ProviderPlaySession:
         begin = getattr(self.context, "_begin_external_simulation", None)
         if not callable(begin):
             raise RuntimeError("this Gobot build does not support external simulation sessions")
-        async_callbacks = {"poll": self._poll, "ready": self._ready} if self._asynchronous else {}
-        if self.contact_roots:
-            if not self._asynchronous:
-                raise ValueError("Contact snapshots require an asynchronous provider")
-            async_callbacks["contact_roots"] = self.contact_roots
+        extra_callbacks: dict[str, Any] = {}
+        if self._asynchronous:
+            extra_callbacks["poll"] = self._poll
+            extra_callbacks["ready"] = self._ready
+            if self.contact_roots:
+                extra_callbacks["contact_roots"] = self.contact_roots
+        else:
+            contact_callback = self._contact_snapshot_callback
+            if contact_callback is None and self.enable_contacts:
+                contact_callback = _resolve_contact_source(self.provider, enable=True)
+            self._resolved_contact_snapshot = contact_callback
+            if self.contact_roots and contact_callback is None:
+                raise ValueError(
+                    "Contact snapshots require an asynchronous provider or a provider with contact_snapshot(...)"
+                )
+            if contact_callback is not None:
+                extra_callbacks["contact_snapshot"] = self._contact_snapshot
+                if self.contact_roots:
+                    extra_callbacks["contact_roots"] = self.contact_roots
         self._token = int(
             begin(
                 self._step,
@@ -110,7 +251,7 @@ class ProviderPlaySession:
                 self._close_from_engine,
                 self.fixed_dt,
                 self.max_sub_steps,
-                **async_callbacks,
+                **extra_callbacks,
             )
         )
         self._publish_diagnostics()
@@ -143,29 +284,20 @@ class ProviderPlaySession:
             }
             publish(self._token, values)
             return
-        capabilities = getattr(self.provider, "capabilities", None)
-        capacities = getattr(self.provider, "capacities", {})
-        if callable(capacities):
-            capacities = capacities()
-        graph_enabled = bool(getattr(capabilities, "graph_capture", False))
-        graph_captured = bool(getattr(self.provider, "graph_captured", graph_enabled))
-        if graph_captured:
-            graph_status = "Captured"
-        elif graph_enabled:
-            graph_status = "Pending"
-        else:
-            graph_status = "Disabled"
+        diagnostics = _resolve_provider_diagnostics(
+            self.provider, default_graph_captured_from_enabled=True
+        )
         publish(
             self._token,
             {
-                "provider_name": str(getattr(capabilities, "name", type(self.provider).__name__)),
-                "device": str(getattr(capabilities, "device", "")),
-                "environment_count": int(getattr(self.provider, "num_envs", 0)),
-                "controlled_joint_count": int(
-                    getattr(self.provider, "_last_robot_view_joint_count", 0)
+                "provider_name": diagnostics["provider_name"],
+                "device": diagnostics["device"],
+                "environment_count": diagnostics["environment_count"],
+                "controlled_joint_count": diagnostics["controlled_joint_count"],
+                "capacities": json.dumps(
+                    diagnostics["capacities"], sort_keys=True, separators=(",", ":")
                 ),
-                "capacities": json.dumps(dict(capacities), sort_keys=True, separators=(",", ":")),
-                "graph_status": graph_status,
+                "graph_status": diagnostics["graph_status"],
                 "status": self._status,
             },
         )
@@ -230,6 +362,11 @@ class ProviderPlaySession:
         if self.sync_callback is not None:
             self.sync_callback()
 
+    def _contact_snapshot(self, environments: Any) -> Any:
+        if self._closed or self._resolved_contact_snapshot is None:
+            return None
+        return self._resolved_contact_snapshot(environments)
+
     def _ready(self) -> bool:
         return self.provider.ready
 
@@ -247,10 +384,12 @@ class ProviderPlaySession:
         if self._provider_closed:
             self._closed = True
             self._token = None
+            self._resolved_contact_snapshot = None
             return
         self._closed = True
         self._token = None
         self._snapshot = None
+        self._resolved_contact_snapshot = None
         if self.close_provider:
             self._provider_closed = True
             self.provider.close()

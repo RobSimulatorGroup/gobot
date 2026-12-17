@@ -8,6 +8,35 @@ from __future__ import annotations
 import numpy as np
 
 
+def _filter_contact_pairs(worldid, geom, pos, normal, wrench, dist, efc_address):
+    """Filter solved MuJoCo Warp contact arrays into validated [N, 16] pairs."""
+    geom_arr = np.asarray(geom)
+    efc_arr = np.asarray(efc_address)
+    normal_arr = np.asarray(normal, dtype=np.float64).copy()
+    wrench_arr = np.asarray(wrench, dtype=np.float64)
+    active = efc_arr[:, 0] >= 0
+    active &= (geom_arr >= 0).all(axis=1)
+
+    # MuJoCo Warp heightfield/CCD narrowphase can emit grazing degenerate
+    # contacts with an all-zero frame and zero solved wrench; skip only those
+    # finite zero-wrench entries while preserving non-finite or non-zero-wrench
+    # anomalies so native validation still catches genuine solver corruption.
+    normal_finite = np.all(np.isfinite(normal_arr), axis=1)
+    wrench_finite = np.all(np.isfinite(wrench_arr), axis=1)
+    normal_norm = np.where(normal_finite, np.linalg.norm(normal_arr, axis=1), np.nan)
+    wrench_norm = np.where(wrench_finite, np.linalg.norm(wrench_arr, axis=1), np.nan)
+    degenerate_zero = normal_finite & wrench_finite & (normal_norm <= 1e-6) & (wrench_norm <= 1e-12)
+    active &= ~degenerate_zero
+
+    near_unit = active & normal_finite & (np.abs(normal_norm - 1.0) < 1e-2)
+    if np.any(near_unit):
+        normal_arr[near_unit] /= normal_norm[near_unit, None]
+
+    return np.column_stack((
+        worldid, geom_arr, pos, normal_arr, wrench_arr, dist,
+    ))[active].astype(np.float64, copy=False)
+
+
 class MuJoCoWarpContactSource:
     def __init__(self, model, wp_model, wp_data, *, bodies, sample_dt, device):
         import warp as wp
@@ -47,16 +76,17 @@ class MuJoCoWarpContactSource:
                 self.clear()
                 return
             # SDK returns force:torque in N and N.m, on geom B, in world frame.
+            self.force.zero_()
             mjw.contact_force(self.wp_model, data, self.ids, True, self.force)
-            wrench = self.force.numpy()[:count]
-            geom = data.contact.geom.numpy()[:count]
-            active = (data.contact.efc_address.numpy()[:count, 0] >= 0)
-            active &= (geom >= 0).all(axis=1)
-            self.pairs = np.column_stack((
-                data.contact.worldid.numpy()[:count], geom,
-                data.contact.pos.numpy()[:count], data.contact.frame.numpy()[:count, 0, :],
-                wrench, data.contact.dist.numpy()[:count],
-            ))[active].astype(np.float64, copy=False)
+            self.pairs = _filter_contact_pairs(
+                data.contact.worldid.numpy()[:count],
+                data.contact.geom.numpy()[:count],
+                data.contact.pos.numpy()[:count],
+                data.contact.frame.numpy()[:count, 0, :],
+                self.force.numpy()[:count],
+                data.contact.dist.numpy()[:count],
+                data.contact.efc_address.numpy()[:count],
+            )
 
     def snapshot(self, environments):
         # Selection and strict validation are performed by the native channel.

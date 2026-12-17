@@ -11,6 +11,15 @@
 #include "gobot/scene/node_3d.hpp"
 #include "gobot/simulation/simulation_server.hpp"
 
+namespace {
+class PythonRuntimeShutdownEnvironment final : public ::testing::Environment {
+public:
+    void TearDown() override { gobot::python::PythonScriptRunner::Shutdown(); }
+};
+const ::testing::Environment* const kPythonRuntimeShutdownEnvironment =
+        ::testing::AddGlobalTestEnvironment(new PythonRuntimeShutdownEnvironment());
+} // namespace
+
 TEST(PythonSimulationRuntime, WorkerRunsBetweenEditorCallsAndClosesBeforeInterpreterFinalization) {
     using Runner = gobot::python::PythonScriptRunner;
     setenv("GOBOT_PYTHON_EXECUTABLE", GOBOT_TEST_PYTHON_EXECUTABLE, 1);
@@ -171,5 +180,132 @@ assert threading.get_ident() not in {owner for _, owner in factory.events}
     }
     context.ClearWorld();
     python::UnregisterExternalAppContext(&context);
-    Runner::Shutdown();
+}
+
+TEST(PythonSimulationRuntime, SynchronousPlayBridgePublishesContactsAndResetsCleanly) {
+    using namespace gobot;
+    using Runner = python::PythonScriptRunner;
+    setenv("GOBOT_PYTHON_EXECUTABLE", GOBOT_TEST_PYTHON_EXECUTABLE, 1);
+    setenv("PYTHONPATH", GOBOT_TEST_PYTHON_PATH, 1);
+    ProjectSettings project(false);
+    SimulationServer server;
+    EngineContext context(&project, &server);
+    python::RegisterExternalAppContext(&context);
+    context.SetSceneRoot(Object::New<Node3D>(), true);
+    const auto install = Runner::ExecuteString(R"PY(
+from types import SimpleNamespace
+import numpy as np
+import gobot
+
+class InnerProvider:
+    def __init__(self):
+        self.capabilities = SimpleNamespace(name='SyncWarp', device='cuda:0', graph_capture=True)
+        self.num_envs = 1
+        self.capacities = {'nconmax': 64}
+        self.graph_captured = True
+        self.controlled_joint_count = 29
+        self.contacts_enabled = False
+        self.tick = 0
+        self.bad_contact = False
+
+    def enable_contact_snapshots(self):
+        self.contacts_enabled = True
+
+    def contact_snapshot(self, environments):
+        if not self.contacts_enabled:
+            return None
+        other = 99 if self.bad_contact else 1
+        pairs = np.asarray(
+            [[0, 0, other, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 0.0]]
+            if self.tick else [],
+            dtype=np.float64,
+        ).reshape(-1, 16)
+        return {
+            'geometries': [('', 'ground', 'floor'), ('robot', 'foot', 'sole')],
+            'pairs': pairs,
+            'sample_dt': 0.005,
+        }
+
+class MinimalSyncWrapper:
+    def __init__(self):
+        self.inner = InnerProvider()
+        self.env = SimpleNamespace(provider=self.inner)
+
+    def step(self, *, nsteps=1):
+        self.inner.tick += int(nsteps)
+
+    def reset(self):
+        self.inner.tick = 0
+
+wrapper = MinimalSyncWrapper()
+display_root = gobot.create_node('Node3D', 'display')
+gobot.app.context().root.add_child(display_root)
+display_root.position = (2.0, 3.0, 0.0)
+play = gobot.sim.ProviderPlaySession(
+    gobot.app.context(),
+    wrapper,
+    fixed_dt=0.02,
+    reset=wrapper.reset,
+    sync_scene=lambda: None,
+    close_provider=False,
+    contact_roots={0: display_root},
+).start()
+play.set_status('Running')
+play.sync_scene()
+assert wrapper.inner.contacts_enabled is True
+)PY", &context);
+    EXPECT_TRUE(install.ok) << install.error;
+    EXPECT_FALSE(server.IsSessionAsynchronous());
+    EXPECT_TRUE(server.IsSessionReady());
+    if (install.ok) {
+        const auto& diag = server.GetExternalSessionDiagnostics();
+        EXPECT_EQ(diag.provider_name, "SyncWarp");
+        EXPECT_EQ(diag.device, "cuda:0");
+        EXPECT_EQ(diag.environment_count, 1u);
+        EXPECT_EQ(diag.controlled_joint_count, 29u);
+        EXPECT_EQ(diag.capacities, "{\"nconmax\":64}");
+        EXPECT_EQ(diag.graph_status, "Captured");
+        EXPECT_EQ(diag.status, "Running");
+
+        ASSERT_TRUE(server.CaptureStateFrame());
+        EXPECT_TRUE(server.CaptureStateFrame()->state.contacts.empty());
+
+        ASSERT_TRUE(server.StepOnce()) << server.GetLastError();
+        EXPECT_EQ(server.GetFrameCount(), 1u);
+        EXPECT_NEAR(server.GetSimulationTime(), 0.02, 1e-8);
+        auto retained = server.CaptureStateFrame();
+        ASSERT_TRUE(retained);
+        EXPECT_EQ(retained->tick, 1u);
+        EXPECT_NEAR(retained->simulation_time, 0.02, 1e-8);
+        ASSERT_EQ(retained->state.contacts.size(), 1u);
+        EXPECT_TRUE(retained->state.contacts[0].position.isApprox(Vector3(3.0, 3.0, 0.0)));
+        EXPECT_TRUE(retained->state.contacts[0].force.isApprox(Vector3(0.0, 0.0, 100.0)));
+
+        const auto state_read = Runner::ExecuteString(R"PY(
+state = gobot.app.context().get_physics_state()
+assert len(state['contacts']) == 1
+view = gobot.app.context().get_physics_state_view()
+assert view['tick'] == 1
+)PY", &context);
+        EXPECT_TRUE(state_read.ok) << state_read.error;
+
+        ASSERT_TRUE(server.Reset()) << server.GetLastError();
+        EXPECT_EQ(server.GetFrameCount(), 0u);
+        ASSERT_TRUE(server.CaptureStateFrame());
+        EXPECT_TRUE(server.CaptureStateFrame()->state.contacts.empty());
+        EXPECT_EQ(retained->state.contacts.size(), 1u);
+
+        const auto inject = Runner::ExecuteString("wrapper.inner.bad_contact = True", &context);
+        EXPECT_TRUE(inject.ok) << inject.error;
+        EXPECT_FALSE(server.StepOnce());
+        EXPECT_FALSE(server.CaptureStateFrame());
+        EXPECT_NE(server.GetLastError().find("geometry index"), std::string::npos);
+
+        const auto close = Runner::ExecuteString("play.close()", &context);
+        EXPECT_TRUE(close.ok) << close.error;
+        EXPECT_FALSE(server.HasActiveSession());
+        EXPECT_FALSE(server.CaptureStateFrame());
+    }
+    context.ClearWorld();
+    python::UnregisterExternalAppContext(&context);
 }

@@ -251,20 +251,20 @@ class _DataProviderExecutor(_ProviderExecutor):
         if isinstance(configured_substeps, bool) or self.substeps <= 0:
             raise ValueError("session_substeps must be a positive integer")
         self.microstep_dt = float(self.provider.fixed_time_step) / self.substeps
+        from . import _resolve_contact_source
+        _resolve_contact_source(self.provider, enable=True)
 
     def describe(self):
-        capabilities = getattr(self.provider, "capabilities", None)
-        capacities = getattr(self.provider, "capacities", {})
-        if callable(capacities):
-            capacities = capacities()
-        enabled = bool(getattr(capabilities, "graph_capture", False))
-        captured = bool(getattr(self.provider, "graph_captured", False))
+        from . import _resolve_provider_diagnostics
+        diagnostics = _resolve_provider_diagnostics(
+            self.provider, default_graph_captured_from_enabled=False
+        )
         return {
-            "provider_name": str(getattr(capabilities, "name", type(self.provider).__name__)),
-            "device": str(getattr(capabilities, "device", "")),
-            "graph_status": "Captured" if captured else "Pending" if enabled else "Disabled",
-            "controlled_joint_count": int(getattr(self.provider, "_last_robot_view_joint_count", 0)),
-            "capacities": dict(capacities),
+            "provider_name": diagnostics["provider_name"],
+            "device": diagnostics["device"],
+            "graph_status": diagnostics["graph_status"],
+            "controlled_joint_count": diagnostics["controlled_joint_count"],
+            "capacities": diagnostics["capacities"],
         }
 
     def apply_commands(self, commands):
@@ -278,7 +278,8 @@ class _DataProviderExecutor(_ProviderExecutor):
             raise ValueError("provider without a controller accepts only the 'actions' command")
 
     def contact_snapshot(self, environments):
-        capture = getattr(self.provider, "contact_snapshot", None)
+        from . import _resolve_contact_source
+        capture = _resolve_contact_source(self.provider, enable=False)
         return capture(environments) if capture is not None else None
 
     def snapshot(self, fields, environments):

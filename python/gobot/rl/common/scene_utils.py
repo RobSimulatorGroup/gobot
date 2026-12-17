@@ -150,8 +150,8 @@ def prepare_robot_scene(
     import gobot
 
     runtime_context = context if context is not None else gobot.app.context()
-    runtime_context.set_project_path(str(Path(project_path).resolve()))
     if load_scene:
+        runtime_context.set_project_path(str(Path(project_path).resolve()))
         runtime_context.load_scene(scene_path)
     robot = find_robot_node(runtime_context.root, robot_name)
     terrain = None

@@ -1,4 +1,8 @@
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstring>
+#include <optional>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -6,6 +10,46 @@
 
 namespace gobot::python {
 namespace py = pybind11;
+
+std::optional<std::vector<SimulationContact>> DecodePythonContactSnapshot(
+        const py::object& value,
+        const std::vector<std::size_t>& environments) {
+    if (value.is_none()) return std::nullopt;
+    const auto mapping = value.cast<py::dict>();
+    std::vector<SimulationContactBody> geometries;
+    for (const auto& item : mapping["geometries"].cast<py::list>()) {
+        const auto body = item.cast<std::array<std::string, 3>>();
+        geometries.push_back({body[0], body[1], body[2]});
+    }
+    auto pairs = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(mapping["pairs"]);
+    if (!pairs || pairs.ndim() != 2 || pairs.shape(1) != 16)
+        throw std::invalid_argument("Contact pairs must have shape [count,16]");
+    const auto indices = [](double number) -> std::size_t {
+        if (!std::isfinite(number) || number < 0 || number > 2147483647. || std::floor(number) != number)
+            throw std::invalid_argument("Contact indices must be non-negative integers");
+        return static_cast<std::size_t>(number);
+    };
+    std::vector<SimulationContactPair> decoded;
+    const auto rows = pairs.unchecked<2>();
+    for (py::ssize_t row = 0; row < rows.shape(0); ++row) {
+        SimulationContactPair pair;
+        pair.environment = indices(rows(row, 0));
+        if (std::find(environments.begin(), environments.end(),
+                      pair.environment) == environments.end()) continue;
+        pair.geometry_a = indices(rows(row, 1));
+        pair.geometry_b = indices(rows(row, 2));
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            pair.position[axis] = rows(row, 3 + axis);
+            pair.normal[axis] = rows(row, 6 + axis);
+            pair.force_on_b[axis] = rows(row, 9 + axis);
+            pair.torque_on_b[axis] = rows(row, 12 + axis);
+        }
+        pair.distance = rows(row, 15);
+        decoded.push_back(std::move(pair));
+    }
+    return MakeSimulationContacts(geometries, decoded, mapping["sample_dt"].cast<double>());
+}
+
 namespace {
 std::vector<SimulationBuffer> CopyBuffers(const py::dict& mapping) {
     std::vector<SimulationBuffer> buffers;
@@ -63,40 +107,9 @@ public:
                          std::vector<SimulationContact>& contacts) override {
         py::gil_scoped_acquire gil;
         py::object value = adapter_.attr("contact_snapshot")(subscription.environments);
-        if (value.is_none()) return;
-        const auto mapping = value.cast<py::dict>();
-        std::vector<SimulationContactBody> geometries;
-        for (const auto& item : mapping["geometries"].cast<py::list>()) {
-            const auto body = item.cast<std::array<std::string, 3>>();
-            geometries.push_back({body[0], body[1], body[2]});
+        if (auto decoded = DecodePythonContactSnapshot(value, subscription.environments)) {
+            contacts = std::move(*decoded);
         }
-        auto pairs = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(mapping["pairs"]);
-        if (!pairs || pairs.ndim() != 2 || pairs.shape(1) != 16)
-            throw std::invalid_argument("Contact pairs must have shape [count,16]");
-        const auto indices = [](double value) -> std::size_t {
-            if (!std::isfinite(value) || value < 0 || value > 2147483647. || std::floor(value) != value)
-                throw std::invalid_argument("Contact indices must be non-negative integers");
-            return static_cast<std::size_t>(value);
-        };
-        std::vector<SimulationContactPair> decoded;
-        const auto rows = pairs.unchecked<2>();
-        for (py::ssize_t row = 0; row < rows.shape(0); ++row) {
-            SimulationContactPair pair;
-            pair.environment = indices(rows(row, 0));
-            if (std::find(subscription.environments.begin(), subscription.environments.end(),
-                          pair.environment) == subscription.environments.end()) continue;
-            pair.geometry_a = indices(rows(row, 1));
-            pair.geometry_b = indices(rows(row, 2));
-            for (std::size_t axis = 0; axis < 3; ++axis) {
-                pair.position[axis] = rows(row, 3 + axis);
-                pair.normal[axis] = rows(row, 6 + axis);
-                pair.force_on_b[axis] = rows(row, 9 + axis);
-                pair.torque_on_b[axis] = rows(row, 12 + axis);
-            }
-            pair.distance = rows(row, 15);
-            decoded.push_back(std::move(pair));
-        }
-        contacts = MakeSimulationContacts(geometries, decoded, mapping["sample_dt"].cast<double>());
     }
 private:
     py::object adapter_; // Created, closed and decref'd on the worker, under the GIL.

@@ -68,6 +68,7 @@
 #include "gobot/scene/tactile_sensor_3d.hpp"
 #include "gobot/scene/terrain_3d.hpp"
 #include "gobot/scene/velocity_command_debug_3d.hpp"
+#include "gobot/simulation/simulation_contacts.hpp"
 #include "gobot/simulation/simulation_scene.hpp"
 #include "gobot/simulation/simulation_server.hpp"
 
@@ -574,6 +575,9 @@ void RegisterManualCommonBindings(py::module_& module);
 void RegisterManualAppContextBindings(py::module_& module);
 void RegisterManualAppContextBatchBindings(PyAppContextClass& app_context_class);
 void RegisterManualExternalSimulationBindings(PyAppContextClass& app_context_class);
+std::optional<std::vector<SimulationContact>> DecodePythonContactSnapshot(
+        const py::object& value,
+        const std::vector<std::size_t>& environments);
 void RegisterManualLocomotionBatchBindings(py::module_& module, PyAppContextClass& app_context_class);
 void RegisterManualNodeBindings(PyNodeClass& node_class, PyNode3DClass& node3d_class);
 void RegisterManualRobotBindings(PyRobot3DClass& robot3d_class,

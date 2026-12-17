@@ -33,7 +33,8 @@ public:
                                py::object close,
                                py::object poll,
                                py::object ready,
-                               std::unordered_map<std::size_t, ObjectID> contact_roots)
+                               std::unordered_map<std::size_t, ObjectID> contact_roots,
+                               py::object contact_snapshot)
         : context_(context),
           scene_root_id_(scene_root_id),
           scene_epoch_(scene_epoch),
@@ -43,7 +44,20 @@ public:
           close_(std::move(close)),
           poll_(std::move(poll)),
           ready_(std::move(ready)),
-          asynchronous_(!poll_.is_none()), contact_roots_(std::move(contact_roots)) {}
+          contact_snapshot_callback_(std::move(contact_snapshot)),
+          asynchronous_(!poll_.is_none()),
+          contact_roots_(std::move(contact_roots)) {
+        if (contact_roots_.empty()) {
+            contact_environments_.push_back(0);
+        } else {
+            contact_environments_.reserve(contact_roots_.size());
+            for (const auto& [environment, id] : contact_roots_) {
+                (void)id;
+                contact_environments_.push_back(environment);
+            }
+            std::sort(contact_environments_.begin(), contact_environments_.end());
+        }
+    }
 
     ~PyExternalSimulationDriver() override {
         if (!Py_IsInitialized()) {
@@ -53,6 +67,7 @@ public:
             close_.release();
             poll_.release();
             ready_.release();
+            contact_snapshot_callback_.release();
             return;
         }
         py::gil_scoped_acquire acquire;
@@ -72,6 +87,7 @@ public:
     bool Reset() override {
         contact_snapshot_.reset();
         contact_frame_.reset();
+        ++sync_contact_epoch_;
         if (asynchronous_) {
             py::gil_scoped_acquire gil;
             py::object result;
@@ -131,23 +147,61 @@ public:
             return false;
         }
         if (!Invoke(sync_scene_)) return false;
-        if (contact_snapshot_) {
-            std::unordered_map<std::size_t, Affine3> transforms;
-            for (const auto& [environment, id] : contact_roots_) {
-                const auto* root = Object::PointerCastTo<Node3D>(ObjectDB::GetInstance(id));
-                if (!root || root->IsDeletedInUndo()) {
+        if (asynchronous_) {
+            if (contact_snapshot_) {
+                std::unordered_map<std::size_t, Affine3> transforms;
+                if (!ResolveContactRootTransforms(transforms)) return false;
+                try { contact_frame_ = CaptureContactStateFrame(*contact_snapshot_, transforms); }
+                catch (const std::exception& error) {
                     contact_frame_.reset();
-                    last_error_ = "Contact presentation root is no longer alive";
+                    last_error_ = error.what();
                     return false;
                 }
-                Affine3 transform = root->GetTransform();
-                for (const Node* parent = root->GetParent(); parent; parent = parent->GetParent())
-                    if (const auto* node = Object::PointerCastTo<Node3D>(parent))
-                        transform = node->GetTransform() * transform;
-                transforms.emplace(environment, std::move(transform));
             }
-            try { contact_frame_ = CaptureContactStateFrame(*contact_snapshot_, transforms); }
-            catch (const std::exception& error) {
+            return true;
+        }
+        if (contact_snapshot_callback_ && !contact_snapshot_callback_.is_none()) {
+            py::gil_scoped_acquire gil;
+            py::object result;
+            if (!InvokeReturning(contact_snapshot_callback_, result, contact_environments_)) {
+                contact_frame_.reset();
+                return false;
+            }
+            if (result.is_none()) {
+                contact_frame_.reset();
+                return true;
+            }
+            std::unordered_map<std::size_t, Affine3> transforms;
+            if (!ResolveContactRootTransforms(transforms)) return false;
+            try {
+                auto decoded = DecodePythonContactSnapshot(result, contact_environments_);
+                if (!decoded) {
+                    contact_frame_.reset();
+                    return true;
+                }
+                SimulationSnapshot snapshot;
+                snapshot.epoch = sync_contact_epoch_;
+                snapshot.environments = contact_environments_;
+                const SimulationServer* simulation =
+                        (context_ != nullptr && IsAppContextLive(context_))
+                                ? context_->GetSimulationServer()
+                                : nullptr;
+                const std::uint64_t tick = simulation != nullptr ? simulation->GetFrameCount() : 0;
+                const double sim_time =
+                        simulation != nullptr ? static_cast<double>(simulation->GetSimulationTime()) : 0.0;
+                snapshot.clocks.reserve(contact_environments_.size());
+                for (std::size_t i = 0; i < contact_environments_.size(); ++i) {
+                    snapshot.clocks.push_back({.tick = tick, .microstep = tick, .time = sim_time});
+                }
+                snapshot.contacts = std::move(*decoded);
+                contact_frame_ = CaptureContactStateFrame(snapshot, transforms);
+            } catch (py::error_already_set& error) {
+                contact_frame_.reset();
+                last_error_ = error.what();
+                error.restore();
+                PyErr_Clear();
+                return false;
+            } catch (const std::exception& error) {
                 contact_frame_.reset();
                 last_error_ = error.what();
                 return false;
@@ -168,6 +222,7 @@ public:
             close_.release();
             poll_.release();
             ready_.release();
+            contact_snapshot_callback_.release();
             return;
         }
         py::gil_scoped_acquire acquire;
@@ -239,6 +294,23 @@ private:
         }
     }
 
+    bool ResolveContactRootTransforms(std::unordered_map<std::size_t, Affine3>& transforms) {
+        for (const auto& [environment, id] : contact_roots_) {
+            const auto* root = Object::PointerCastTo<Node3D>(ObjectDB::GetInstance(id));
+            if (!root || root->IsDeletedInUndo()) {
+                contact_frame_.reset();
+                last_error_ = "Contact presentation root is no longer alive";
+                return false;
+            }
+            Affine3 transform = root->GetTransform();
+            for (const Node* parent = root->GetParent(); parent; parent = parent->GetParent())
+                if (const auto* node = Object::PointerCastTo<Node3D>(parent))
+                    transform = node->GetTransform() * transform;
+            transforms.emplace(environment, std::move(transform));
+        }
+        return true;
+    }
+
     void ReleaseCallbacks() {
         step_ = py::object{};
         reset_ = py::object{};
@@ -246,6 +318,7 @@ private:
         close_ = py::object{};
         poll_ = py::object{};
         ready_ = py::object{};
+        contact_snapshot_callback_ = py::object{};
     }
 
     EngineContext* context_{nullptr};
@@ -258,7 +331,10 @@ private:
     py::object poll_;
     std::string presentation_error_;
     py::object ready_;
+    py::object contact_snapshot_callback_;
     bool asynchronous_{false};
+    std::uint64_t sync_contact_epoch_{1};
+    std::vector<std::size_t> contact_environments_;
     std::unordered_map<std::size_t, ObjectID> contact_roots_;
     std::shared_ptr<const SimulationSnapshot> contact_snapshot_;
     std::shared_ptr<const SimulationStateFrame> contact_frame_;
@@ -276,9 +352,15 @@ void RegisterManualExternalSimulationBindings(PyAppContextClass& app_context_cla
                                                    int max_sub_steps,
                                                    py::object poll,
                                                    py::object ready,
-                                                   py::dict contact_roots) {
+                                                   py::dict contact_roots,
+                                                   py::object contact_snapshot) {
                 if (poll.is_none() != ready.is_none())
                     throw std::invalid_argument("Asynchronous provider requires both poll and ready callbacks");
+                if (!poll.is_none() && !contact_snapshot.is_none())
+                    throw std::invalid_argument(
+                            "Asynchronous provider publishes contacts through poll completions, not contact_snapshot");
+                if (poll.is_none() && !contact_roots.empty() && contact_snapshot.is_none())
+                    throw std::invalid_argument("Synchronous contact_roots requires a contact_snapshot callback");
                 SimulationServer* simulation = context.GetSimulationServer();
                 Node* root = SceneRootForContext(context);
                 if (simulation == nullptr || root == nullptr) {
@@ -301,7 +383,9 @@ void RegisterManualExternalSimulationBindings(PyAppContextClass& app_context_cla
                                                             std::move(sync_scene),
                                                             std::move(close),
                                                             std::move(poll),
-                                                            std::move(ready), std::move(roots));
+                                                            std::move(ready),
+                                                            std::move(roots),
+                                                            std::move(contact_snapshot));
                 const std::uint64_t token = simulation->BeginExternalSession(
                         std::move(driver), root, fixed_time_step, max_sub_steps);
                 if (token == 0) {
@@ -317,7 +401,8 @@ void RegisterManualExternalSimulationBindings(PyAppContextClass& app_context_cla
             py::arg("max_sub_steps") = 8,
             py::arg("poll") = py::none(),
             py::arg("ready") = py::none(),
-            py::arg("contact_roots") = py::dict())
+            py::arg("contact_roots") = py::dict(),
+            py::arg("contact_snapshot") = py::none())
             .def("_end_external_simulation", [](EngineContext& context, std::uint64_t token) {
                 SimulationServer* simulation = context.GetSimulationServer();
                 if (simulation == nullptr) {

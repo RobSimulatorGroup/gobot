@@ -88,6 +88,8 @@ class ProviderPlaySession:
         sync_scene: Callable[..., None] | None = ...,
         close_provider: bool = ...,
         contact_roots: dict[int, Any] | None = ...,
+        contact_snapshot: Callable[[Any], Any] | None = ...,
+        enable_contacts: bool = ...,
     ) -> None: ...
     @property
     def running(self) -> bool: ...

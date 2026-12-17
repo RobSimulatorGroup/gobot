@@ -342,10 +342,69 @@ def test_playback_heading_hold_default_off_and_opt_in_with_286_and_289_onnx():
     ctx = gobot.app.context()
     ctx.set_project_path(str(project))
     ctx.load_scene("res://g1_velocity_scene.jscn")
+
+    class PlayLockedContext:
+        def __init__(self, inner):
+            object.__setattr__(self, "_inner", inner)
+
+        def _reject(self, action: str) -> None:
+            raise RuntimeError(f"cannot {action} while a scene play session is active")
+
+        @property
+        def fixed_time_step(self):
+            return self._inner.fixed_time_step
+
+        @fixed_time_step.setter
+        def fixed_time_step(self, value):
+            self._inner.fixed_time_step = value
+
+        @property
+        def backend_type(self):
+            return self._inner.backend_type
+
+        @backend_type.setter
+        def backend_type(self, _value):
+            self._reject("change physics backend")
+
+        def set_project_path(self, _path):
+            self._reject("change project path")
+
+        def load_scene(self, _path):
+            self._reject("load scene")
+
+        def clear_scene(self):
+            self._reject("clear scene")
+
+        def mark_scene_clean(self):
+            self._reject("mark scene clean")
+
+        def build_world(self, *_args, **_kwargs):
+            self._reject("build physics world")
+
+        def rebuild_world(self, *_args, **_kwargs):
+            self._reject("rebuild physics world")
+
+        def clear_world(self):
+            self._reject("clear physics world")
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    locked_ctx = PlayLockedContext(ctx)
     cfg = task_config(Experiment(robot="g1", recipe="baseline", stage="rough"), play=True)
     cfg.project_path = project
-    playback = VelocityPolicyPlayback(ctx, ctx.root, cfg, shipped_onnx, device="cuda:0")
+    playback = VelocityPolicyPlayback(locked_ctx, ctx.root, cfg, shipped_onnx, device="cuda:0")
     try:
+        # Provider metadata and frame-0 contact state must be published cleanly for the Physics panel.
+        assert playback.capabilities is not None
+        assert playback.capabilities.name == "MuJoCoWarp"
+        assert playback.capabilities.device == "cuda:0"
+        assert playback.num_envs == 1
+        assert playback.controlled_joint_count == len(cfg.joint_names)
+        assert playback.graph_captured is True
+        assert playback.capacities["nconmax"] > 0
+        assert ctx.get_physics_state()["contacts"] == []
+
         # Default MUST be OFF, with bundled 289-dim ccd=50 & 0.40s launch clock restored.
         assert playback.heading_hold_enabled is False
         assert playback.heading_hold_cfg.kp == pytest.approx(1.5)
@@ -353,10 +412,23 @@ def test_playback_heading_hold_default_off_and_opt_in_with_286_and_289_onnx():
         assert cfg.observations.include_height_scan is True
         assert cfg.gait_clock.enabled is True
         assert cfg.gait_clock.run_launch_clock_s == pytest.approx(0.40)
+
+        # Stepping through SimulationServer must populate live contact snapshots for Debug Visualization
+        # and survive rough-terrain grazing contacts across a sustained rollout without failing.
+        playback.command = (0.0, 0.0, 0.0)
+        ctx.step(100)
         playback.command = (0.8, 0.0, 0.0)
-        playback.step(nsteps=5)
+        ctx.step(20)
         assert playback.last_applied_command == (0.8, 0.0, 0.0)
         assert playback.last_heading_hold_info is None
+        stepped_state = ctx.get_physics_state()
+        assert len(stepped_state["contacts"]) > 0
+        assert all(c["robot_name"] == cfg.robot_name for c in stepped_state["contacts"])
+        assert all(
+            all(math.isfinite(v) for v in (*c["position"], *c["normal"], *c["force"]))
+            for c in stepped_state["contacts"]
+        )
+        assert ctx.get_physics_state_view()["tick"] == 120
 
         # Opt-in toggle ON engages heading hold, preserves takeover on non-zero wz, and clears on reset.
         assert playback.set_heading_hold(True) is True
@@ -372,9 +444,11 @@ def test_playback_heading_hold_default_off_and_opt_in_with_286_and_289_onnx():
         assert bool(playback.last_heading_hold_info.takeover[0])
         assert math.isclose(playback.last_applied_command[2], 0.4, abs_tol=1e-6)
 
-        # Reset clears locked state cleanly.
-        playback.reset()
+        # Session reset clears both locked heading-hold state and contact visualization frame.
+        playback.session.reset()
         assert not bool(playback._heading_hold.locked[0])
+        assert ctx.get_physics_state()["contacts"] == []
+        assert ctx.get_physics_state_view()["tick"] == 0
     finally:
         playback.close()
         ctx.clear_world()

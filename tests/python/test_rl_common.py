@@ -624,8 +624,24 @@ def test_prepare_robot_scene_and_velocity_adapter():
     assert joints["knee"].force_lower_limit == pytest.approx(-40.0)
     assert joints["knee"].force_upper_limit == pytest.approx(40.0)
 
-    # load_scene=False and terrain_node_path=None skip scene reload and terrain validation.
+    # load_scene=False and terrain_node_path=None skip project_path mutation, scene reload, and terrain validation.
     calls.clear()
+
+    def _blocked_project_path(_path: str) -> None:
+        raise RuntimeError("cannot change project path while a scene play session is active")
+
+    def _blocked_load_scene(_path: str) -> None:
+        raise RuntimeError("cannot load scene while a scene play session is active")
+
+    play_locked_ctx = SimpleNamespace(
+        root=root,
+        fixed_time_step=0.0,
+        set_project_path=_blocked_project_path,
+        load_scene=_blocked_load_scene,
+        set_default_joint_gains=lambda gains: calls.append(("default_gains", gains)),
+        get_mujoco_solver_settings=lambda: dict(solver_state),
+        set_mujoco_solver_settings=lambda updated: solver_state.update(updated),
+    )
     _, _, no_terrain = scene_utils.prepare_robot_scene(
         project_path=".",
         scene_path="res://world.jscn",
@@ -638,11 +654,12 @@ def test_prepare_robot_scene_and_velocity_adapter():
         armature=(0.01,),
         velocity_limit=(10.0,),
         terrain_node_path=None,
-        context=ctx,
+        context=play_locked_ctx,
         load_scene=False,
     )
     assert no_terrain is None
-    assert not any(tag == "load" for tag, _ in calls)
+    assert not any(tag in {"project", "load"} for tag, _ in calls)
+    assert play_locked_ctx.fixed_time_step == pytest.approx(0.005)
 
     with pytest.raises(RuntimeError, match="missing or invalid terrain"):
         scene_utils.prepare_robot_scene(
