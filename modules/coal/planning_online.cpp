@@ -1,10 +1,81 @@
 #include "planning_online.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <stdexcept>
 
 namespace gobot::planning {
+
+namespace {
+
+using SteadyClock = std::chrono::steady_clock;
+
+inline double elapsed_ms(SteadyClock::time_point t0) noexcept {
+    return std::chrono::duration<double, std::milli>(SteadyClock::now() - t0).count();
+}
+
+struct ScopedElapsedMs {
+    SteadyClock::time_point start = SteadyClock::now();
+    double* target = nullptr;
+    ~ScopedElapsedMs() {
+        if (target != nullptr) {
+            *target = elapsed_ms(start);
+        }
+    }
+};
+
+// Validates sub-interval [ta, tb] of an already-admitted active trajectory on a new WorldSnapshot:
+// 1. Certifies continuous pos/vel/acc/jerk bounds on the original UN-SLICED segments of `traj`
+//    overlapping [ta, tb]. Because [ta, tb] is a subset of those segments, passing bounds on the
+//    un-sliced span strictly implies bounds hold everywhere on [ta, tb] while avoiding 60*ulp/h^3
+//    quintic floating-point cancellation when ta or tb lands microseconds from an interior knot.
+// 2. Certifies collision / strict CCD / ESDF / manifold / sampled joint limits on the exact slice
+//    [ta, tb] against the current snapshot.
+TrajectoryValidationNative validate_active_interval_on_snapshot(
+    const WorldSnapshot& snap,
+    const TrajectoryNative& traj,
+    double ta,
+    double tb,
+    const SolverConfigNative& cfg,
+    const std::vector<PoseConstraintSpec>* manifold_constraints,
+    const std::atomic<bool>* cancel_flag) {
+    const int T = traj.num_waypoints();
+    if (T >= 2) {
+        int k_lo = 0;
+        while (k_lo + 1 < T - 1 && traj.times(k_lo + 1) <= ta) ++k_lo;
+        int k_hi = k_lo + 1;
+        while (k_hi < T - 1 && traj.times(k_hi) < tb) ++k_hi;
+        const int span_len = k_hi - k_lo + 1;
+        TrajectoryNative orig_span;
+        orig_span.spline_order = traj.spline_order;
+        orig_span.has_dt = false;
+        orig_span.dt = 0.0;
+        orig_span.times = traj.times.segment(k_lo, span_len) - Eigen::VectorXd::Constant(span_len, traj.times(k_lo));
+        orig_span.positions = traj.positions.middleRows(k_lo, span_len);
+        orig_span.velocities = traj.velocities.middleRows(k_lo, span_len);
+        orig_span.accelerations = traj.accelerations.middleRows(k_lo, span_len);
+
+        const Eigen::VectorXd vmax = snap.kin.velocity_limit() * cfg.velocity_scale;
+        const Eigen::VectorXd amax = snap.kin.acceleration_limit() * cfg.acceleration_scale;
+        const Eigen::VectorXd jmax = snap.kin.jerk_limit() * cfg.jerk_scale;
+        const auto bchk = check_trajectory_bounds(
+            orig_span, vmax, amax, true, true, 1e-5, &snap.kin.lower(), &snap.kin.upper(),
+            &jmax, orig_span.spline_order == 5);
+        if (!bchk.ok) {
+            TrajectoryValidationNative out;
+            out.ok = false;
+            out.reason = bchk.reason;
+            out.bad_segments = bchk.bad_segments;
+            return out;
+        }
+    }
+    const TrajectoryNative slice = slice_trajectory_interval(traj, ta, tb);
+    return validate_trajectory_on_snapshot(
+        snap, slice, cfg, manifold_constraints, cancel_flag, /*check_bounds=*/false);
+}
+
+}  // namespace
 
 const char* execution_state_name(ExecutionState state) noexcept {
     switch (state) {
@@ -89,11 +160,14 @@ ExecutorStepResult OnlineTrajectoryExecutor::enter_braking_or_estop(
     breq.manifold_constraints = manifold_constraints_;
     breq.config = config_;
 
+    const auto t_b0 = SteadyClock::now();
     const auto bres = planner_.plan_braking_trajectory_with_snapshot(snap, breq, cancel_flag);
+    const double brake_ms = elapsed_ms(t_b0);
     ExecutorStepResult out;
     out.world_version = snap.version;
     out.discard_reason = discard_reason;
     out.prefix_safe = prefix_safe;
+    out.braking_certify_ms = brake_ms;
 
     if (bres.success) {
         state_ = ExecutionState::Braking;
@@ -142,6 +216,7 @@ bool OnlineTrajectoryExecutor::certify_candidate_plan(
     PlanDiscardReason& dr,
     std::string& msg,
     const std::atomic<bool>* cancel_flag) const {
+    ScopedElapsedMs certify_timer{SteadyClock::now(), &out.candidate_certify_ms};
     const int J = snap.kin.num_joints();
     if (candidate.diagnostics.cancelled) {
         dr = PlanDiscardReason::Cancelled;
@@ -274,6 +349,11 @@ bool OnlineTrajectoryExecutor::certify_candidate_plan(
 
 ExecutorStepResult OnlineTrajectoryExecutor::start_trajectory(const PlanResultNative& initial_plan,
                                                               const std::atomic<bool>* cancel_flag) {
+    const auto t0 = SteadyClock::now();
+    auto finalize = [&](ExecutorStepResult res) {
+        res.total_ms = elapsed_ms(t0);
+        return res;
+    };
     auto snap = world_->snapshot();
     ExecutorStepResult out;
     out.world_version = snap->version;
@@ -284,7 +364,7 @@ ExecutorStepResult OnlineTrajectoryExecutor::start_trajectory(const PlanResultNa
         out.discard_reason = PlanDiscardReason::EmergencyStopLatched;
         out.prefix_safe = false;
         out.reason = "executor is latched in emergency_stop; call reset_from_emergency_stop() once safe";
-        return out;
+        return finalize(std::move(out));
     }
 
     if (state_ == ExecutionState::Executing || state_ == ExecutionState::Braking) {
@@ -297,7 +377,7 @@ ExecutorStepResult OnlineTrajectoryExecutor::start_trajectory(const PlanResultNa
         out.discard_reason = PlanDiscardReason::InvalidExecutorState;
         out.reason = msg;
         last_reason_ = msg;
-        return out;
+        return finalize(std::move(out));
     }
 
     const int J = snap->kin.num_joints();
@@ -316,7 +396,7 @@ ExecutorStepResult OnlineTrajectoryExecutor::start_trajectory(const PlanResultNa
         out.discard_reason = dr;
         out.reason = msg;
         last_reason_ = msg;
-        return out;
+        return finalize(std::move(out));
     }
 
     state_ = ExecutionState::Executing;
@@ -329,7 +409,7 @@ ExecutorStepResult OnlineTrajectoryExecutor::start_trajectory(const PlanResultNa
     out.state = state_;
     out.outcome = HandoffOutcome::Committed;
     out.discard_reason = PlanDiscardReason::None;
-    return out;
+    return finalize(std::move(out));
 }
 
 ExecutorStepResult OnlineTrajectoryExecutor::validate_prefix_or_brake(
@@ -340,6 +420,11 @@ ExecutorStepResult OnlineTrajectoryExecutor::validate_prefix_or_brake(
     if (t_handoff < t_now - 1e-12) {
         throw std::invalid_argument("validate_prefix_or_brake requires t_handoff >= t_now");
     }
+    const auto t0 = SteadyClock::now();
+    auto finalize = [&](ExecutorStepResult res) {
+        res.total_ms = elapsed_ms(t0);
+        return res;
+    };
     auto snap = world_->snapshot();
     ExecutorStepResult out;
     out.world_version = snap->version;
@@ -350,28 +435,30 @@ ExecutorStepResult OnlineTrajectoryExecutor::validate_prefix_or_brake(
         out.discard_reason = PlanDiscardReason::EmergencyStopLatched;
         out.prefix_safe = false;
         out.reason = last_reason_;
-        return out;
+        return finalize(std::move(out));
     }
     if ((state_ != ExecutionState::Executing && state_ != ExecutionState::Braking) || !has_active_traj_) {
         out.state = state_;
         out.outcome = (state_ == ExecutionState::Stopped) ? HandoffOutcome::ReachedStopped
                                                           : HandoffOutcome::ContinuedActive;
         out.prefix_safe = true;
-        return out;
+        return finalize(std::move(out));
     }
 
     const auto* mc_ptr = manifold_constraints_.empty() ? nullptr : &manifold_constraints_;
     const double t_end = active_traj_.duration();
     const double ta = std::clamp(t_now, 0.0, t_end);
     const double tb = std::clamp(std::max(t_now, t_handoff), 0.0, t_end);
-    const TrajectoryNative prefix = slice_trajectory_interval(active_traj_, ta, tb);
-    const auto pchk = validate_trajectory_on_snapshot(*snap, prefix, config_, mc_ptr, cancel_flag);
+    const auto t_p0 = SteadyClock::now();
+    const auto pchk = validate_active_interval_on_snapshot(
+        *snap, active_traj_, ta, tb, config_, mc_ptr, cancel_flag);
+    out.prefix_validate_ms = elapsed_ms(t_p0);
     if (pchk.ok) {
         out.state = state_;
         out.outcome = (state_ == ExecutionState::Braking) ? HandoffOutcome::ContinuedBraking
                                                           : HandoffOutcome::ContinuedActive;
         out.prefix_safe = true;
-        return out;
+        return finalize(std::move(out));
     }
 
     const int J = snap->kin.num_joints();
@@ -379,8 +466,10 @@ ExecutorStepResult OnlineTrajectoryExecutor::validate_prefix_or_brake(
     active_traj_.sample_single(ta, q_now, &dq_now, &ddq_now);
     const Eigen::VectorXd* ddq_ptr = (config_.spline_order == 5) ? &ddq_now : nullptr;
     const std::string trig = "execution prefix unsafe: " + pchk.reason;
-    return enter_braking_or_estop(*snap, q_now, dq_now, ddq_ptr,
-                                  PlanDiscardReason::UnsafeExecutionPrefix, false, trig, cancel_flag);
+    auto res = enter_braking_or_estop(*snap, q_now, dq_now, ddq_ptr,
+                                      PlanDiscardReason::UnsafeExecutionPrefix, false, trig, cancel_flag);
+    res.prefix_validate_ms = out.prefix_validate_ms;
+    return finalize(std::move(res));
 }
 
 ExecutorStepResult OnlineTrajectoryExecutor::commit_replan(
@@ -395,6 +484,11 @@ ExecutorStepResult OnlineTrajectoryExecutor::commit_replan(
     if (t_handoff < t_now - 1e-12) {
         throw std::invalid_argument("commit_replan requires t_handoff >= t_now");
     }
+    const auto t0 = SteadyClock::now();
+    auto finalize = [&](ExecutorStepResult res) {
+        res.total_ms = elapsed_ms(t0);
+        return res;
+    };
     auto snap = world_->snapshot();
     ExecutorStepResult out;
     out.world_version = snap->version;
@@ -405,7 +499,7 @@ ExecutorStepResult OnlineTrajectoryExecutor::commit_replan(
         out.discard_reason = PlanDiscardReason::EmergencyStopLatched;
         out.prefix_safe = false;
         out.reason = "executor is latched in emergency_stop; call reset_from_emergency_stop() once safe";
-        return out;
+        return finalize(std::move(out));
     }
 
     const int J = snap->kin.num_joints();
@@ -417,20 +511,24 @@ ExecutorStepResult OnlineTrajectoryExecutor::commit_replan(
             state_ = ExecutionState::Stopped;
             out.state = state_;
             out.outcome = HandoffOutcome::ReachedStopped;
-            return out;
+            return finalize(std::move(out));
         }
         const double dur = active_traj_.duration();
         const double ta = std::clamp(t_now, 0.0, dur);
         const double tb = std::clamp(std::max(t_now, t_handoff), 0.0, dur);
+        const auto t_p0 = SteadyClock::now();
         const TrajectoryNative slice = slice_trajectory_interval(active_traj_, ta, tb);
         const auto vchk = validate_trajectory_on_snapshot(*snap, slice, config_, mc_ptr, cancel_flag);
+        out.prefix_validate_ms = elapsed_ms(t_p0);
         if (!vchk.ok) {
             Eigen::VectorXd q_b(J), dq_b(J), ddq_b(J);
             active_traj_.sample_single(ta, q_b, &dq_b, &ddq_b);
             const Eigen::VectorXd* ddq_ptr = (config_.spline_order == 5) ? &ddq_b : nullptr;
-            return enter_braking_or_estop(*snap, q_b, dq_b, ddq_ptr,
-                                          PlanDiscardReason::UnsafeExecutionPrefix, false,
-                                          "braking slice unsafe: " + vchk.reason, cancel_flag);
+            auto res = enter_braking_or_estop(*snap, q_b, dq_b, ddq_ptr,
+                                              PlanDiscardReason::UnsafeExecutionPrefix, false,
+                                              "braking slice unsafe: " + vchk.reason, cancel_flag);
+            res.prefix_validate_ms = out.prefix_validate_ms;
+            return finalize(std::move(res));
         }
         t_on_active_ = tb;
         if (tb >= dur - 1e-9) {
@@ -439,12 +537,12 @@ ExecutorStepResult OnlineTrajectoryExecutor::commit_replan(
             out.state = state_;
             out.outcome = HandoffOutcome::ReachedStopped;
             out.braking_certified = true;
-            return out;
+            return finalize(std::move(out));
         }
         out.state = state_;
         out.outcome = HandoffOutcome::ContinuedBraking;
         out.braking_certified = true;
-        return out;
+        return finalize(std::move(out));
     }
 
     // While Idle or Stopped: recover to Executing when a certified fresh plan from rest arrives.
@@ -464,7 +562,7 @@ ExecutorStepResult OnlineTrajectoryExecutor::commit_replan(
             out.discard_reason = dr;
             out.reason = msg;
             last_reason_ = msg;
-            return out;
+            return finalize(std::move(out));
         }
         state_ = ExecutionState::Executing;
         has_active_traj_ = true;
@@ -474,7 +572,7 @@ ExecutorStepResult OnlineTrajectoryExecutor::commit_replan(
         last_reason_.clear();
         out.state = state_;
         out.outcome = HandoffOutcome::Committed;
-        return out;
+        return finalize(std::move(out));
     }
 
     // state_ == ExecutionState::Executing:
@@ -482,16 +580,20 @@ ExecutorStepResult OnlineTrajectoryExecutor::commit_replan(
     const double dur = active_traj_.duration();
     const double ta = std::clamp(t_now, 0.0, dur);
     const double tb = std::clamp(std::max(t_now, t_handoff), 0.0, dur);
-    const TrajectoryNative prefix = slice_trajectory_interval(active_traj_, ta, tb);
-    const auto pchk = validate_trajectory_on_snapshot(*snap, prefix, config_, mc_ptr, cancel_flag);
+    const auto t_p0 = SteadyClock::now();
+    const auto pchk = validate_active_interval_on_snapshot(
+        *snap, active_traj_, ta, tb, config_, mc_ptr, cancel_flag);
+    out.prefix_validate_ms = elapsed_ms(t_p0);
     if (!pchk.ok) {
         Eigen::VectorXd q_now(J), dq_now(J), ddq_now(J);
         active_traj_.sample_single(ta, q_now, &dq_now, &ddq_now);
         const Eigen::VectorXd* ddq_ptr = (config_.spline_order == 5) ? &ddq_now : nullptr;
-        return enter_braking_or_estop(*snap, q_now, dq_now, ddq_ptr,
-                                      PlanDiscardReason::UnsafeExecutionPrefix, false,
-                                      "execution prefix unsafe before handoff: " + pchk.reason,
-                                      cancel_flag);
+        auto res = enter_braking_or_estop(*snap, q_now, dq_now, ddq_ptr,
+                                          PlanDiscardReason::UnsafeExecutionPrefix, false,
+                                          "execution prefix unsafe before handoff: " + pchk.reason,
+                                          cancel_flag);
+        res.prefix_validate_ms = out.prefix_validate_ms;
+        return finalize(std::move(res));
     }
 
     // Step 2: Re-certify candidate plan (cancel / timeout / fail / stale world_version / full snapshot certification / continuity).
@@ -509,12 +611,14 @@ ExecutorStepResult OnlineTrajectoryExecutor::commit_replan(
         out.state = ExecutionState::Executing;
         out.outcome = HandoffOutcome::Committed;
         out.discard_reason = PlanDiscardReason::None;
-        return out;
+        return finalize(std::move(out));
     }
 
     // Step 3: Candidate was discarded; verify whether remaining suffix of active_traj_ is still safe.
-    const TrajectoryNative suffix = slice_trajectory_suffix(active_traj_, ta);
-    const auto schk = validate_trajectory_on_snapshot(*snap, suffix, config_, mc_ptr, cancel_flag);
+    const auto t_s0 = SteadyClock::now();
+    const auto schk = validate_active_interval_on_snapshot(
+        *snap, active_traj_, ta, dur, config_, mc_ptr, cancel_flag);
+    out.suffix_validate_ms = elapsed_ms(t_s0);
     if (schk.ok) {
         t_on_active_ = tb;
         last_reason_ = msg;
@@ -522,7 +626,7 @@ ExecutorStepResult OnlineTrajectoryExecutor::commit_replan(
         out.outcome = HandoffOutcome::ContinuedActive;
         out.discard_reason = dr;
         out.reason = msg;
-        return out;
+        return finalize(std::move(out));
     }
 
     // Remaining suffix is unsafe and no valid replacement plan is available -> certified braking!
@@ -531,7 +635,11 @@ ExecutorStepResult OnlineTrajectoryExecutor::commit_replan(
     active_traj_.sample_single(t_brake_start, q_b, &dq_b, &ddq_b);
     const Eigen::VectorXd* ddq_ptr = (config_.spline_order == 5) ? &ddq_b : nullptr;
     const std::string trig = msg + "; remaining active trajectory unsafe: " + schk.reason;
-    return enter_braking_or_estop(*snap, q_b, dq_b, ddq_ptr, dr, true, trig, cancel_flag);
+    auto res = enter_braking_or_estop(*snap, q_b, dq_b, ddq_ptr, dr, true, trig, cancel_flag);
+    res.prefix_validate_ms = out.prefix_validate_ms;
+    res.candidate_certify_ms = out.candidate_certify_ms;
+    res.suffix_validate_ms = out.suffix_validate_ms;
+    return finalize(std::move(res));
 }
 
 ExecutorStepResult OnlineTrajectoryExecutor::advance_braking(double dt_step,
@@ -539,6 +647,11 @@ ExecutorStepResult OnlineTrajectoryExecutor::advance_braking(double dt_step,
     if (!std::isfinite(dt_step) || dt_step < 0.0) {
         throw std::invalid_argument("dt_step must be finite and >= 0");
     }
+    const auto t0 = SteadyClock::now();
+    auto finalize = [&](ExecutorStepResult res) {
+        res.total_ms = elapsed_ms(t0);
+        return res;
+    };
     auto snap = world_->snapshot();
     ExecutorStepResult out;
     out.world_version = snap->version;
@@ -549,34 +662,38 @@ ExecutorStepResult OnlineTrajectoryExecutor::advance_braking(double dt_step,
         out.discard_reason = PlanDiscardReason::EmergencyStopLatched;
         out.prefix_safe = false;
         out.reason = last_reason_;
-        return out;
+        return finalize(std::move(out));
     }
     if (state_ == ExecutionState::Stopped) {
         out.state = state_;
         out.outcome = HandoffOutcome::ReachedStopped;
-        return out;
+        return finalize(std::move(out));
     }
     if (state_ != ExecutionState::Braking || !has_active_traj_) {
         out.state = state_;
         out.outcome = HandoffOutcome::ContinuedActive;
-        return out;
+        return finalize(std::move(out));
     }
 
     const double dur = active_traj_.duration();
     const double ta = std::clamp(t_on_active_, 0.0, dur);
     const double tb = std::clamp(ta + dt_step, 0.0, dur);
     const auto* mc_ptr = manifold_constraints_.empty() ? nullptr : &manifold_constraints_;
-    const TrajectoryNative slice = slice_trajectory_interval(active_traj_, ta, tb);
-    const auto vchk = validate_trajectory_on_snapshot(*snap, slice, config_, mc_ptr, cancel_flag);
+    const auto t_p0 = SteadyClock::now();
+    const auto vchk = validate_active_interval_on_snapshot(
+        *snap, active_traj_, ta, tb, config_, mc_ptr, cancel_flag);
+    out.prefix_validate_ms = elapsed_ms(t_p0);
     if (!vchk.ok) {
         const int J = snap->kin.num_joints();
         Eigen::VectorXd q_b(J), dq_b(J), ddq_b(J);
         active_traj_.sample_single(ta, q_b, &dq_b, &ddq_b);
         const Eigen::VectorXd* ddq_ptr = (config_.spline_order == 5) ? &ddq_b : nullptr;
-        return enter_braking_or_estop(*snap, q_b, dq_b, ddq_ptr,
-                                      PlanDiscardReason::UnsafeExecutionPrefix, false,
-                                      "braking trajectory invalidated by environment change: " + vchk.reason,
-                                      cancel_flag);
+        auto res = enter_braking_or_estop(*snap, q_b, dq_b, ddq_ptr,
+                                          PlanDiscardReason::UnsafeExecutionPrefix, false,
+                                          "braking trajectory invalidated by environment change: " + vchk.reason,
+                                          cancel_flag);
+        res.prefix_validate_ms = out.prefix_validate_ms;
+        return finalize(std::move(res));
     }
 
     t_on_active_ = tb;
@@ -586,12 +703,12 @@ ExecutorStepResult OnlineTrajectoryExecutor::advance_braking(double dt_step,
         out.state = state_;
         out.outcome = HandoffOutcome::ReachedStopped;
         out.braking_certified = true;
-        return out;
+        return finalize(std::move(out));
     }
     out.state = ExecutionState::Braking;
     out.outcome = HandoffOutcome::ContinuedBraking;
     out.braking_certified = true;
-    return out;
+    return finalize(std::move(out));
 }
 
 ExecutorStepResult OnlineTrajectoryExecutor::trigger_braking(
@@ -602,6 +719,11 @@ ExecutorStepResult OnlineTrajectoryExecutor::trigger_braking(
     if (ddq_now != nullptr && config_.spline_order != 5) {
         throw std::invalid_argument("ddq_now (start_acceleration) is only supported for spline_order == 5 (quintic)");
     }
+    const auto t0 = SteadyClock::now();
+    auto finalize = [&](ExecutorStepResult res) {
+        res.total_ms = elapsed_ms(t0);
+        return res;
+    };
     auto snap = world_->snapshot();
     if (state_ == ExecutionState::EmergencyStop) {
         ExecutorStepResult out;
@@ -611,13 +733,19 @@ ExecutorStepResult OnlineTrajectoryExecutor::trigger_braking(
         out.discard_reason = PlanDiscardReason::EmergencyStopLatched;
         out.prefix_safe = false;
         out.reason = last_reason_;
-        return out;
+        return finalize(std::move(out));
     }
-    return enter_braking_or_estop(*snap, q_now, dq_now, ddq_now,
-                                  PlanDiscardReason::None, true, "explicit braking triggered", cancel_flag);
+    return finalize(enter_braking_or_estop(*snap, q_now, dq_now, ddq_now,
+                                           PlanDiscardReason::None, true, "explicit braking triggered",
+                                           cancel_flag));
 }
 
 ExecutorStepResult OnlineTrajectoryExecutor::reset_from_emergency_stop(const Eigen::VectorXd& q_settled) {
+    const auto t0 = SteadyClock::now();
+    auto finalize = [&](ExecutorStepResult res) {
+        res.total_ms = elapsed_ms(t0);
+        return res;
+    };
     auto snap = world_->snapshot();
     const int J = snap->kin.num_joints();
     if (static_cast<int>(q_settled.size()) != J || !q_settled.allFinite()) {
@@ -628,6 +756,7 @@ ExecutorStepResult OnlineTrajectoryExecutor::reset_from_emergency_stop(const Eig
     out.world_version = snap->version;
 
     // Certify q_settled is within joint limits, collision-free, and manifold-valid at rest.
+    const auto t_c0 = SteadyClock::now();
     TrajectoryNative hold;
     hold.spline_order = config_.spline_order;
     hold.times = Eigen::VectorXd::Zero(2);
@@ -639,6 +768,7 @@ ExecutorStepResult OnlineTrajectoryExecutor::reset_from_emergency_stop(const Eig
 
     const auto* mc_ptr = manifold_constraints_.empty() ? nullptr : &manifold_constraints_;
     const auto vchk = validate_trajectory_on_snapshot(*snap, hold, config_, mc_ptr, nullptr);
+    out.candidate_certify_ms = elapsed_ms(t_c0);
     if (!vchk.ok) {
         out.state = state_;
         out.outcome = HandoffOutcome::RejectedInEmergencyStop;
@@ -646,7 +776,7 @@ ExecutorStepResult OnlineTrajectoryExecutor::reset_from_emergency_stop(const Eig
         out.prefix_safe = false;
         out.reason = "cannot reset emergency_stop: settled state is unsafe (" + vchk.reason + ")";
         last_reason_ = out.reason;
-        return out;
+        return finalize(std::move(out));
     }
 
     state_ = ExecutionState::Stopped;
@@ -661,7 +791,7 @@ ExecutorStepResult OnlineTrajectoryExecutor::reset_from_emergency_stop(const Eig
     out.outcome = HandoffOutcome::ReachedStopped;
     out.discard_reason = PlanDiscardReason::None;
     out.prefix_safe = true;
-    return out;
+    return finalize(std::move(out));
 }
 
 }  // namespace gobot::planning

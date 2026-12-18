@@ -28,6 +28,14 @@ namespace gobot::planning {
 #ifdef GOBOT_PLANNING_HAS_TOPPRA
 namespace {
 
+inline bool is_cancelled_flag(const std::atomic<bool>* cancel_flag) noexcept {
+    return cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed);
+}
+
+inline bool is_deadline_exceeded(const std::chrono::steady_clock::time_point* deadline) noexcept {
+    return deadline != nullptr && std::chrono::steady_clock::now() >= *deadline;
+}
+
 struct SubPathResult {
     TrajectoryNative traj;
     std::vector<int> local_dedup_to_row;
@@ -570,7 +578,9 @@ SubPathResult solve_curved_jerk_subpath_or_fallback(
     const Eigen::VectorXd& acceleration_limits,
     const Eigen::VectorXd& safe_jmax,
     double sd_start,
-    SubPathResult&& step1_out) {
+    SubPathResult&& step1_out,
+    const std::chrono::steady_clock::time_point* deadline = nullptr,
+    const std::atomic<bool>* cancel_flag = nullptr) {
     const int m = sub_end - sub_start + 1;
     const int J = static_cast<int>(dedup_q[0].size());
     const int G = static_cast<int>(gridpoints.size());
@@ -784,6 +794,13 @@ SubPathResult solve_curved_jerk_subpath_or_fallback(
     double brake_aggr = 1.0;
 
     for (int refine_iter = 0; refine_iter < kMaxRefineIters; ++refine_iter) {
+        if (is_cancelled_flag(cancel_flag)) {
+            break;
+        }
+        if (is_deadline_exceeded(deadline)) {
+            last_fail_reason = "curved jerk rollout time budget exceeded";
+            break;
+        }
         // Recompute v_cap and conservative per-interval braking margins (a_dec_seg, j_dec_seg).
         double max_v_cap = 0.0;
         for (int g = 0; g < G; ++g) {
@@ -953,6 +970,14 @@ SubPathResult solve_curved_jerk_subpath_or_fallback(
         constexpr int kMaxRolloutSteps = 900;
 
         for (int step = 0; step < kMaxRolloutSteps; ++step) {
+            if ((step & 63) == 63 && (is_cancelled_flag(cancel_flag) || is_deadline_exceeded(deadline))) {
+                rollout_ok = false;
+                fail_s = roll.back().s;
+                last_fail_reason = is_cancelled_flag(cancel_flag)
+                    ? "curved jerk rollout cancelled"
+                    : "curved jerk rollout time budget exceeded";
+                break;
+            }
             const auto& cur = roll.back();
             const double rem = total_s - cur.s;
             if (rem <= 1e-5 * total_s &&
@@ -1521,7 +1546,9 @@ SubPathResult solve_toppra_subpath(
     int spline_order,
     double max_sdot_sq,
     double sd_start = 0.0,
-    const Eigen::VectorXd* start_tangent = nullptr) {
+    const Eigen::VectorXd* start_tangent = nullptr,
+    const std::chrono::steady_clock::time_point* deadline = nullptr,
+    const std::atomic<bool>* cancel_flag = nullptr) {
     if (spline_order == 5 && sd_start <= 0.0 && start_tangent == nullptr) {
         SubPathResult scurve_out;
         if (try_solve_collinear_scurve_subpath(
@@ -1818,7 +1845,9 @@ SubPathResult solve_toppra_subpath(
             *geom_path, s_sub, data.gridpoints, raw_ts,
             velocity_limits, acceleration_limits, safe_jmax,
             eff_sd_start,
-            std::move(out));
+            std::move(out),
+            deadline,
+            cancel_flag);
     }
     return out;
 }
@@ -1979,7 +2008,9 @@ ToppraRetimeOutput retime_candidate_toppra(
     const Eigen::VectorXd* lower_limits,
     const Eigen::VectorXd* upper_limits,
     const Eigen::VectorXd* start_velocity,
-    const Eigen::VectorXd* start_acceleration) {
+    const Eigen::VectorXd* start_acceleration,
+    const std::chrono::steady_clock::time_point* deadline,
+    const std::atomic<bool>* cancel_flag) {
 #ifndef GOBOT_PLANNING_HAS_TOPPRA
     (void)positions;
     (void)velocity_limits;
@@ -1992,6 +2023,8 @@ ToppraRetimeOutput retime_candidate_toppra(
     (void)upper_limits;
     (void)start_velocity;
     (void)start_acceleration;
+    (void)deadline;
+    (void)cancel_flag;
     throw std::runtime_error("TOPP-RA retimer is unavailable (built with GOB_BUILD_TOPPRA=OFF)");
 #else
     const int T = static_cast<int>(positions.rows());
@@ -2209,12 +2242,22 @@ ToppraRetimeOutput retime_candidate_toppra(
         if (tail_splits.size() > 2) {
             trailing_subs.reserve(tail_splits.size() - 2);
             for (size_t s = 1; s + 1 < tail_splits.size(); ++s) {
+                if (is_cancelled_flag(cancel_flag)) {
+                    result.cancelled = true;
+                    result.head_feasible = false;
+                    return result;
+                }
+                if (is_deadline_exceeded(deadline)) {
+                    result.timed_out = true;
+                    result.head_feasible = false;
+                    return result;
+                }
                 trailing_subs.push_back(solve_toppra_subpath(
                     dedup_q, dedup_scale, dedup_seg_to_input_seg,
                     tail_splits[s], tail_splits[s + 1],
                     velocity_limits, acceleration_limits,
                     safe_vmax, safe_amax, safe_jmax,
-                    spline_order, max_sdot_sq, 0.0));
+                    spline_order, max_sdot_sq, 0.0, nullptr, deadline, cancel_flag));
             }
         }
 
@@ -2261,6 +2304,8 @@ ToppraRetimeOutput retime_candidate_toppra(
         double v_nom = 0.0;
         double v_proj = 0.0;
         double v_par = 0.0;
+        const double qp1_norm = qp1.norm();
+        double a_par_est = std::max(safe_amax.minCoeff(), 1.0);
         if (!junction_forced_stop) {
             double v_cap1 = std::numeric_limits<double>::infinity();
             for (int j = 0; j < J; ++j) {
@@ -2277,7 +2322,6 @@ ToppraRetimeOutput retime_candidate_toppra(
             if (!std::isfinite(v_cap1)) v_cap1 = 1e4;
             v_cap1 *= dedup_scale[1];
 
-            const double qp1_norm = qp1.norm();
             const double L0 = (q1 - q0).norm();
             const double L_tail = s_t0(s_t0.size() - 1);
             double v_reach = v_cap1;
@@ -2294,6 +2338,7 @@ ToppraRetimeOutput retime_candidate_toppra(
                     }
                 }
                 if (!std::isfinite(a_par)) a_par = 1e4;
+                a_par_est = std::max(a_par, 1.0);
                 v_tail_stop = std::sqrt(std::max(0.0, 2.0 * a_par * L_tail)) / qp1_norm;
                 if (v_par >= 0.0) {
                     const double align = (v0_norm > 1e-9)
@@ -2335,8 +2380,50 @@ ToppraRetimeOutput retime_candidate_toppra(
         }
         sd_cands.push_back(0.0);
 
+        // Pre-screen all candidate junction speeds (~20 us each) upfront and rank them by estimated
+        // total duration so the first full Tail TOPP-RA solve already targets the best candidate.
+        struct ScreenedSdCand {
+            double sd = 0.0;
+            bool is_zero = false;
+            bool pre_feasible = false;
+            double pre_h0 = std::numeric_limits<double>::infinity();
+            double est_total = std::numeric_limits<double>::infinity();
+        };
+        std::vector<ScreenedSdCand> screened;
+        screened.reserve(sd_cands.size());
+        for (double sd_try : sd_cands) {
+            const bool is_zero = (sd_try <= 0.0);
+            const Eigen::VectorXd v1_est = is_zero ? Eigen::VectorXd::Zero(J) : Eigen::VectorXd(qp1 * sd_try);
+            Eigen::VectorXd a1_est = Eigen::VectorXd::Zero(J);
+            if (!is_zero && spline_order == 5) {
+                for (int j = 0; j < J; ++j) {
+                    a1_est(j) = std::clamp(qpp1(j) * sd_try * sd_try, -safe_amax(j), safe_amax(j));
+                }
+            }
+            const HeadSolveResult pre = solve_head_segment(
+                q0, v0_fixed, a0_fixed, has_a0, q1, v1_est, a1_est,
+                velocity_limits, acceleration_limits, safe_amax, safe_jmax,
+                spline_order, lower_limits, upper_limits);
+            if (!is_zero && !pre.feasible) continue;
+            const double tail_save_est = (qp1_norm > 1e-12) ? (0.5 * sd_try * qp1_norm / a_par_est) : 0.0;
+            screened.push_back({
+                sd_try,
+                is_zero,
+                pre.feasible,
+                pre.feasible ? pre.h0 : std::numeric_limits<double>::infinity(),
+                pre.feasible ? (pre.h0 - tail_save_est) : std::numeric_limits<double>::infinity(),
+            });
+        }
+        std::stable_sort(screened.begin(), screened.end(), [](const ScreenedSdCand& a, const ScreenedSdCand& b) {
+            if (a.pre_feasible != b.pre_feasible) return a.pre_feasible > b.pre_feasible;
+            if (std::abs(a.est_total - b.est_total) > 1e-6) return a.est_total < b.est_total;
+            return a.sd > b.sd;
+        });
+
         bool have_best = false;
         double best_total_dur = std::numeric_limits<double>::infinity();
+        double best_sd = -1.0;
+        int extra_solves_after_best = 0;
         SubPathResult best_tail0;
         HeadSolveResult best_head;
 
@@ -2349,24 +2436,40 @@ ToppraRetimeOutput retime_candidate_toppra(
         const double zero_head_dt_est = std::max(
             0.05, (q1 - q0).norm() / std::max(0.5 * safe_vmax.minCoeff(), 0.25));
 
-        for (size_t ci = 0; ci < sd_cands.size(); ++ci) {
-            const double sd_try = sd_cands[ci];
-            const bool is_zero = (sd_try <= 0.0);
+        for (size_t ci = 0; ci < screened.size(); ++ci) {
+            if (is_cancelled_flag(cancel_flag)) {
+                result.cancelled = true;
+                result.head_feasible = false;
+                return result;
+            }
+            if (is_deadline_exceeded(deadline)) {
+                if (have_best) {
+                    break;
+                }
+                result.timed_out = true;
+                result.head_feasible = false;
+                return result;
+            }
+            const auto& cand = screened[ci];
+            const double sd_try = cand.sd;
+            const bool is_zero = cand.is_zero;
 
-            // Cheap Head pre-screen against analytic tangent entry state before running full Tail solve.
-            if (!is_zero) {
-                const Eigen::VectorXd v1_est = qp1 * sd_try;
-                Eigen::VectorXd a1_est = Eigen::VectorXd::Zero(J);
-                if (spline_order == 5) {
-                    for (int j = 0; j < J; ++j) {
-                        a1_est(j) = std::clamp(qpp1(j) * sd_try * sd_try, -safe_amax(j), safe_amax(j));
+            if (have_best) {
+                if (!cand.pre_feasible || extra_solves_after_best >= 1) {
+                    continue;
+                }
+                if (sd_try < best_sd && cand.pre_h0 >= best_head.h0 - 0.015) {
+                    continue;
+                }
+                if (sd_try > best_sd) {
+                    const double max_tail_save = (qp1_norm > 1e-12)
+                        ? (1.5 * ((sd_try - best_sd) * qp1_norm / a_par_est))
+                        : 0.0;
+                    if (cand.pre_h0 >= best_head.h0 + max_tail_save - 0.015) {
+                        continue;
                     }
                 }
-                const HeadSolveResult pre = solve_head_segment(
-                    q0, v0_fixed, a0_fixed, has_a0, q1, v1_est, a1_est,
-                    velocity_limits, acceleration_limits, safe_amax, safe_jmax,
-                    spline_order, lower_limits, upper_limits);
-                if (!pre.feasible) continue;
+                ++extra_solves_after_best;
             }
 
             // 1. Solve & fully certify Tail T_0 FIRST (including all Tail scaling).
@@ -2376,7 +2479,14 @@ ToppraRetimeOutput retime_candidate_toppra(
                 velocity_limits, acceleration_limits,
                 safe_vmax, safe_amax, safe_jmax,
                 spline_order, max_sdot_sq, sd_try,
-                is_zero ? nullptr : t1_bc_ptr);
+                is_zero ? nullptr : t1_bc_ptr,
+                deadline,
+                cancel_flag);
+            if (is_cancelled_flag(cancel_flag)) {
+                result.cancelled = true;
+                result.head_feasible = false;
+                return result;
+            }
 
             // 2. Extract immutable finalized junction state (q1, v1_actual, a1_actual) from certified Tail.
             const Eigen::VectorXd v1_actual = tail0.traj.velocities.row(0).transpose();
@@ -2401,11 +2511,12 @@ ToppraRetimeOutput retime_candidate_toppra(
                 if (!have_best || total_dur < best_total_dur) {
                     have_best = true;
                     best_total_dur = total_dur;
+                    best_sd = sd_try;
                     best_tail0 = std::move(tail0);
                     best_head = head;
                 }
                 // Accept immediately if Head glided smoothly near physical travel/accel time; if Head
-                // had to loop/stretch far past physical travel time, keep testing lower junction speeds.
+                // had to loop/stretch far past physical travel time, allow at most 1 more ranked candidate.
                 const double v_avg_head = std::max(0.5 * (v0_fixed.norm() + v1_actual.norm()), 0.25);
                 const double dv_head_dt = (v1_actual - v0_fixed).norm() / std::max(safe_amax.minCoeff(), 1.0);
                 const double head_dt_ideal = std::max({0.05, (q1 - q0).norm() / v_avg_head, dv_head_dt});
@@ -2543,12 +2654,22 @@ ToppraRetimeOutput retime_candidate_toppra(
     subs.reserve(split_indices.size() - 1);
     int total_rows = 1;
     for (size_t s = 0; s + 1 < split_indices.size(); ++s) {
+        if (is_cancelled_flag(cancel_flag)) {
+            result.cancelled = true;
+            result.head_feasible = false;
+            return result;
+        }
+        if (is_deadline_exceeded(deadline)) {
+            result.timed_out = true;
+            result.head_feasible = false;
+            return result;
+        }
         auto sub = solve_toppra_subpath(
             dedup_q, dedup_scale, dedup_seg_to_input_seg,
             split_indices[s], split_indices[s + 1],
             velocity_limits, acceleration_limits,
             safe_vmax, safe_amax, safe_jmax,
-            spline_order, max_sdot_sq, 0.0);
+            spline_order, max_sdot_sq, 0.0, nullptr, deadline, cancel_flag);
         total_rows += sub.traj.num_waypoints() - 1;
         subs.push_back(std::move(sub));
     }

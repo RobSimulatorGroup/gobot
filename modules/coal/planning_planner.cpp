@@ -102,7 +102,8 @@ TrajectoryValidationResult validate_trajectory_atomic(
     std::vector<int64_t>& screen_pairs,
     std::vector<int64_t>& viol_rows,
     std::vector<int64_t>& viol_pairs,
-    const std::atomic<bool>* cancel_flag = nullptr) {
+    const std::atomic<bool>* cancel_flag = nullptr,
+    bool check_bounds = true) {
     TrajectoryValidationResult res;
     auto is_cancelled = [&]() -> bool {
         return cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed);
@@ -120,11 +121,13 @@ TrajectoryValidationResult validate_trajectory_atomic(
     }
 
     // 1. Exact/certified continuous position, velocity, acceleration & quintic jerk verification.
-    auto bchk = check_trajectory_bounds(
-        traj, vmax, amax, true, true, 1e-5, &lo, &hi, &jmax, traj.spline_order == 5);
-    if (!bchk.ok) {
-        res.reason = bchk.reason;
-        res.bad_segments.insert(bchk.bad_segments.begin(), bchk.bad_segments.end());
+    if (check_bounds) {
+        auto bchk = check_trajectory_bounds(
+            traj, vmax, amax, true, true, 1e-5, &lo, &hi, &jmax, traj.spline_order == 5);
+        if (!bchk.ok) {
+            res.reason = bchk.reason;
+            res.bad_segments.insert(bchk.bad_segments.begin(), bchk.bad_segments.end());
+        }
     }
 
     // 2. Sample actual spline curve and check discrete & continuous CCD.
@@ -251,7 +254,8 @@ TrajectoryValidationNative validate_trajectory_on_snapshot(
     const TrajectoryNative& traj,
     const SolverConfigNative& cfg,
     const std::vector<PoseConstraintSpec>* manifold_constraints,
-    const std::atomic<bool>* cancel_flag) {
+    const std::atomic<bool>* cancel_flag,
+    bool check_bounds) {
     if (!std::isfinite(cfg.velocity_scale) || cfg.velocity_scale <= 0.0) {
         throw std::invalid_argument("velocity_scale must be finite and positive");
     }
@@ -272,7 +276,7 @@ TrajectoryValidationNative validate_trajectory_on_snapshot(
     auto vres = planner_detail::validate_trajectory_atomic(
         snap, traj, cfg, vmax, amax, jmax, snap.kin.lower(), snap.kin.upper(),
         manifold_constraints, samples, frames, screen_rows, screen_pairs, viol_rows, viol_pairs,
-        cancel_flag);
+        cancel_flag, check_bounds);
     TrajectoryValidationNative out;
     out.strict_ccd = vres.strict_ccd;
     out.ok = vres.ok;
@@ -383,7 +387,18 @@ FinalizeResultNative finalize_trajectory(
                 try {
                     auto toppra_out = retime_candidate_toppra(
                         positions, vmax, amax, cfg.stop_at_endpoints, &knot_scales, &jmax, spline_order, &lo, &hi,
-                        start_velocity, start_acceleration);
+                        start_velocity, start_acceleration, deadline, cancel_flag);
+                    if (toppra_out.cancelled || is_cancelled()) {
+                        out.cancelled = true;
+                        out.retime_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                        out.reason = "planning cancelled";
+                        return out;
+                    }
+                    if (toppra_out.timed_out || (deadline != nullptr && Clock::now() >= *deadline)) {
+                        out.retime_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                        out.reason = "replan time budget exceeded";
+                        return out;
+                    }
                     if (!toppra_out.head_feasible) {
                         last_error = "TOPP-RA moving head infeasible on segment 0";
                         last_bad_segs = {0};
@@ -2309,8 +2324,9 @@ PlanResultNative MotionPlannerNative::plan_braking_on_snapshot(const WorldSnapsh
             return traj;
         };
 
-        // Candidate 1: exact per-joint minimum-time 3rd-order S-curve braking.
-        candidates.emplace_back("certified_brake_order5", build_per_joint_order5(1.0));
+        // Candidate 1: per-joint 3rd-order S-curve braking with 1% numerical headroom so arbitrary
+        // downstream slicing never rides the exact 1.000000x jerk boundary.
+        candidates.emplace_back("certified_brake_order5", build_per_joint_order5(0.99));
         // Candidate 2: 95% jerk/accel margin absorbs any cross-joint knot-merge quintic smoothing.
         candidates.emplace_back("certified_brake_order5", build_per_joint_order5(0.95));
 

@@ -4944,3 +4944,100 @@ def test_toppra_step2b2b_executor_start_guards_and_candidate_recertification(pan
     assert st_stop_ok.state == ExecutionState.EXECUTING
     assert st_stop_ok.outcome == HandoffOutcome.COMMITTED
     assert st_stop_ok.discard_reason == PlanDiscardReason.NONE
+
+
+@pytest.mark.parametrize("order", [3, 5])
+def test_toppra_step2b2c_20hz_benchmark_and_stress_scenarios(panda_snapshot, order):
+    """Step 2b-2c Acceptance: 7-DOF Panda 20 Hz benchmark & 5-scenario stress suite with full certification."""
+    import importlib.util
+    from gobot.planning import has_toppra_retimer
+
+    if not has_toppra_retimer():
+        pytest.skip("Built with GOB_BUILD_TOPPRA=OFF")
+
+    demo_path = Path(__file__).resolve().parents[2] / "examples" / "reactive_replanning" / "demo.py"
+    spec = importlib.util.spec_from_file_location("reactive_replanning_demo_step2b2c", demo_path)
+    assert spec is not None and spec.loader is not None
+    demo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(demo)
+
+    results = demo.run_benchmark_suite(
+        hz=20.0,
+        spline_order=order,
+        retimer="toppra",
+        jerk_limit=(80.0 if order == 5 else None),
+        strict_ccd=True,
+        verbose=False,
+    )
+    assert set(results.keys()) == {
+        "static",
+        "dynamic_coal",
+        "dynamic_esdf",
+        "high_freq_version",
+        "timeout_cancel",
+        "brake_recover",
+    }
+
+    for name, s in results.items():
+        assert s["reached_goal"], f"[{name} order={order}] did not reach goal: {s}"
+        assert s["max_pos_jump"] <= 1e-6, f"[{name}] pos jump {s['max_pos_jump']}"
+        assert s["max_vel_jump"] <= 1e-5, f"[{name}] vel jump {s['max_vel_jump']}"
+        if order == 5:
+            assert s["max_acc_jump"] <= 1e-4, f"[{name}] acc jump {s['max_acc_jump']}"
+
+        # Verify staged timing breakdown is populated & finite (20 Hz 50 ms budget includes full certification).
+        st = s["stages"]
+        for stage_key in ("replan", "prefix_validate", "candidate_certify", "executor_total", "full_tick"):
+            assert st[stage_key]["count"] > 0, f"[{name}] missing timing samples for {stage_key}"
+            for stat_key in ("p50_ms", "p95_ms", "p99_ms", "max_ms"):
+                val = st[stage_key][stat_key]
+                assert np.isfinite(val) and val >= 0.0, f"[{name}] invalid {stage_key}.{stat_key}={val}"
+        assert st["full_tick"]["p95_ms"] <= 50.0, (
+            f"[{name} order={order}] full-tick P95 exceeded 50 ms 20 Hz budget: {st['full_tick']}"
+        )
+        assert s["overrun_rate"] <= 0.05, f"[{name} order={order}] overrun rate too high: {s}"
+
+    # Scenario 1: Static continuous replanning.
+    st_static = results["static"]
+    assert st_static["legs_completed"] == st_static["legs_target"] == 2
+    assert st_static["success_rate"] == pytest.approx(1.0)
+    assert st_static["braking_triggers"] == 0
+    assert st_static["estop_triggers"] == 0
+    assert "reused_prev" in st_static["solve_paths"]
+    assert st_static["fresh_replan_count"] >= 6
+
+    # Scenario 2: Dynamic obstacle intrusion (Coal & ESDF).
+    for dyn_key in ("dynamic_coal", "dynamic_esdf"):
+        sd = results[dyn_key]
+        assert sd["success_rate"] >= 0.90, f"[{dyn_key} order={order}] low success rate: {sd}"
+        assert sd["estop_triggers"] == 0, f"[{dyn_key} order={order}] unexpected E-stop: {sd}"
+        assert "reused_prev" in sd["paths"]
+        assert ("warm_start" in sd["paths"]) or ("global_fallback" in sd["paths"])
+
+    # Scenario 3: High-frequency world_version updates (stale discard integrity).
+    shf = results["high_freq_version"]
+    assert shf["stale_rejection_integrity"] and shf["stale_commits"] == 0
+    assert shf["injected_stale_ticks"] > 0
+    assert shf["stale_discards"] >= shf["injected_stale_ticks"]
+    assert shf["background_version_updates"] > 0
+    assert shf["estop_triggers"] == 0
+
+    # Scenario 4: Forced timeouts & cooperative cancellations (safe continuation + braking fallback).
+    stc = results["timeout_cancel"]
+    assert stc["forced_timeouts"] >= 2
+    assert stc["forced_cancels"] >= 2
+    assert stc["safe_continued_on_fault"] >= 2
+    assert stc["braked_on_blocked_fault"] >= 1
+    assert stc["recoveries"] >= 1
+    assert stc["estop_triggers"] == 0
+    assert stc["discard_reasons"].get("timed_out", 0) >= 2
+    assert stc["discard_reasons"].get("cancelled", 0) >= 2
+    assert stc["stages"]["braking_certify"]["count"] >= 1
+
+    # Scenario 5: Repeated braking -> Stopped -> recovery + E-stop latch/reset long-term stability.
+    sbr = results["brake_recover"]
+    assert sbr["completed_brake_cycles"] >= 5
+    assert sbr["estop_reset_verified"]
+    assert sbr["recoveries"] >= 6
+    assert sbr["braking_triggers"] >= 5
+    assert sbr["stages"]["braking_certify"]["count"] >= 5

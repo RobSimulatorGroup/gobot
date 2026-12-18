@@ -285,6 +285,11 @@ class ExecutorStepResult:
     max_pos_jump: float = 0.0
     max_vel_jump: float = 0.0
     max_acc_jump: float = 0.0
+    prefix_validate_ms: float = 0.0
+    candidate_certify_ms: float = 0.0
+    suffix_validate_ms: float = 0.0
+    braking_certify_ms: float = 0.0
+    total_ms: float = 0.0
     reason: str | None = None
 
 

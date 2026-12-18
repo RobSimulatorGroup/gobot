@@ -2,6 +2,8 @@
 
 #include <Eigen/Core>
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -148,6 +150,8 @@ struct ToppraRetimeOutput {
     ToppraRetimeDiagnostics diagnostics;
     // If false, trajectory is an uncertified candidate for internal analysis only.
     bool head_feasible = true;
+    bool cancelled = false;
+    bool timed_out = false;
 };
 
 ToppraRetimeOutput retime_candidate_toppra(
@@ -161,7 +165,9 @@ ToppraRetimeOutput retime_candidate_toppra(
     const Eigen::VectorXd* lower_limits = nullptr,
     const Eigen::VectorXd* upper_limits = nullptr,
     const Eigen::VectorXd* start_velocity = nullptr,
-    const Eigen::VectorXd* start_acceleration = nullptr);
+    const Eigen::VectorXd* start_acceleration = nullptr,
+    const std::chrono::steady_clock::time_point* deadline = nullptr,
+    const std::atomic<bool>* cancel_flag = nullptr);
 
 // Certifies a TOPP-RA candidate against Head feasibility, exact start-boundary preservation,
 // and continuous full-trajectory bounds (Head, Tail, and junction splice: pos/vel/acc/jerk).

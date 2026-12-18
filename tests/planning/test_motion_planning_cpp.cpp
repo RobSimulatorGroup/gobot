@@ -7,7 +7,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <memory>
 #include <thread>
@@ -5129,6 +5131,286 @@ TEST(MotionPlanningCpp, OnlineExecutorStartGuardsAndCandidateRecertification) {
             EXPECT_EQ(st_es.outcome, gp::HandoffOutcome::TriggeredEmergencyStop);
             EXPECT_FALSE(st_es.braking_certified);
             EXPECT_FALSE(exec.has_active_trajectory());
+        }
+    }
+}
+
+TEST(MotionPlanningCpp, ToppraOnline20HzStagedTimingAndMultiScenarioStress) {
+    if (!gp::gobot_planning_has_toppra()) {
+        GTEST_SKIP() << "Built with GOB_BUILD_TOPPRA=OFF";
+    }
+
+    using SteadyClock = std::chrono::steady_clock;
+    auto elapsed_ms = [](SteadyClock::time_point t0) {
+        return std::chrono::duration<double, std::milli>(SteadyClock::now() - t0).count();
+    };
+    auto percentile = [](std::vector<double> vals, double p) {
+        if (vals.empty()) return 0.0;
+        std::sort(vals.begin(), vals.end());
+        const double idx = (p / 100.0) * static_cast<double>(vals.size() - 1);
+        const size_t lo = static_cast<size_t>(std::floor(idx));
+        const size_t hi = std::min(vals.size() - 1, lo + 1);
+        const double frac = idx - static_cast<double>(lo);
+        return vals[lo] * (1.0 - frac) + vals[hi] * frac;
+    };
+
+    const Eigen::VectorXd start = (Eigen::VectorXd(4) << -0.75, -0.4, 0.8, -0.4).finished();
+    const Eigen::VectorXd goal = (Eigen::VectorXd(4) << 0.75, -0.4, 0.8, -0.4).finished();
+    constexpr double dt_tick = 0.05;  // 20 Hz (50 ms budget)
+
+    for (const int order : {3, 5}) {
+        SCOPED_TRACE("stress_20hz_order=" + std::to_string(order));
+        auto world = make_upright_cup_arm_world();
+        add_box_obstacle(*world, "bg_box", gp::Vec3(0.10, 0.10, 0.10), gp::Vec3(-2.5, -2.5, 0.5));
+        add_box_obstacle(*world, "bg_beacon", gp::Vec3(0.08, 0.08, 0.08), gp::Vec3(-2.6, 2.4, 0.5));
+        gp::MotionPlannerNative planner(world);
+
+        gp::SolverConfigNative cfg;
+        cfg.waypoints = 14;
+        cfg.margin = 0.002;
+        cfg.has_world_margin = true;
+        cfg.world_margin = 0.01;
+        cfg.stop_at_endpoints = true;
+        cfg.strict_ccd = true;
+        cfg.spline_order = order;
+        cfg.retimer = gp::RetimerType::Toppra;
+        cfg.velocity_scale = 0.6;
+        cfg.acceleration_scale = 0.8;
+        cfg.jerk_scale = 0.8;
+
+        gp::MotionPlanRequestNative init_req;
+        init_req.start_q = start;
+        init_req.goal_qs = {goal};
+        init_req.config = cfg;
+        const auto init_res = planner.plan(init_req);
+        ASSERT_TRUE(init_res.success) << init_res.reason;
+
+        // 1. Staged timing invariants + microsecond-sliver quintic braking slice regression:
+        //    advancing a certified braking trajectory right across (knot + 2e-5 s) must never
+        //    fail with spurious 60*ulp/h^3 jerk cancellation!
+        {
+            gp::OnlineTrajectoryExecutor ex_brk(world, cfg);
+            const auto st0 = ex_brk.start_trajectory(init_res);
+            ASSERT_EQ(st0.outcome, gp::HandoffOutcome::Committed);
+            EXPECT_GT(st0.candidate_certify_ms, 0.0);
+            EXPECT_GE(st0.total_ms, st0.candidate_certify_ms - 1e-3);
+
+            Eigen::VectorXd q_m(4), dq_m(4), ddq_m(4);
+            init_res.trajectory.sample_single(0.35 * init_res.trajectory.duration(), q_m, &dq_m, &ddq_m);
+            const auto st_b = ex_brk.trigger_braking(q_m, dq_m, (order == 5) ? &ddq_m : nullptr);
+            ASSERT_EQ(st_b.state, gp::ExecutionState::Braking);
+            ASSERT_TRUE(st_b.braking_certified);
+            EXPECT_GT(st_b.braking_certify_ms, 0.0);
+            EXPECT_GE(st_b.total_ms, st_b.braking_certify_ms - 1e-3);
+
+            const auto& btr = ex_brk.active_trajectory();
+            ASSERT_GE(btr.num_waypoints(), 2);
+            // Force a 20-microsecond sliver right past an interior knot if present, then finish to rest.
+            if (btr.num_waypoints() >= 3 && btr.times(1) + 2e-5 < btr.duration()) {
+                const auto st_sliver = ex_brk.advance_braking(btr.times(1) + 2e-5);
+                EXPECT_NE(st_sliver.state, gp::ExecutionState::EmergencyStop) << st_sliver.reason;
+                EXPECT_EQ(st_sliver.outcome, gp::HandoffOutcome::ContinuedBraking) << st_sliver.reason;
+                EXPECT_GT(st_sliver.prefix_validate_ms, 0.0);
+                EXPECT_EQ(st_sliver.braking_certify_ms, 0.0);
+            }
+            int guard = 0;
+            while (ex_brk.state() == gp::ExecutionState::Braking && guard++ < 60) {
+                const auto st_adv = ex_brk.advance_braking(dt_tick);
+                EXPECT_NE(st_adv.state, gp::ExecutionState::EmergencyStop) << st_adv.reason;
+                EXPECT_TRUE(std::isfinite(st_adv.prefix_validate_ms) && st_adv.prefix_validate_ms >= 0.0);
+                EXPECT_GE(st_adv.total_ms, st_adv.prefix_validate_ms - 1e-3);
+            }
+            EXPECT_EQ(ex_brk.state(), gp::ExecutionState::Stopped);
+        }
+
+        // 2. Scenario 1 (Static continuous replanning) + Scenario 3 (High-frequency concurrent version
+        //    updates) + Scenario 4 (Forced timeouts & cooperative cancellation) + Scenario 5 (Multi-cycle
+        //    brake -> Stopped -> recover + E-stop latch/reset) at 20 Hz with full certification timing.
+        {
+            gp::OnlineTrajectoryExecutor exec(world, cfg);
+            ASSERT_EQ(exec.start_trajectory(init_res).outcome, gp::HandoffOutcome::Committed);
+
+            std::vector<double> full_tick_ms;
+            std::vector<double> prefix_ms_vals;
+            std::vector<double> cert_ms_vals;
+            double max_pj = 0.0, max_vj = 0.0, max_aj = 0.0;
+            int stale_discards = 0;
+            int stale_commits = 0;
+            int timeout_discards = 0;
+            int cancel_discards = 0;
+            int fresh_commits = 0;
+            int reused_commits = 0;
+
+            auto make_pos_frame = [](const gp::Vec3& p) {
+                gp::Frame f = gp::Frame::Zero();
+                f.leftCols<3>() = gp::Mat3::Identity();
+                f.col(3) = p;
+                return f;
+            };
+            // Background mutator bumping world_version at ~200 Hz during the high-freq window.
+            std::atomic<bool> stop_bg{false};
+            std::atomic<int> bg_bumps{0};
+            std::thread bg_thread([&]() {
+                int i = 0;
+                while (!stop_bg.load(std::memory_order_relaxed)) {
+                    const double dy = 0.02 * std::sin(0.15 * static_cast<double>(i++));
+                    world->update_obstacle_pose("bg_beacon", make_pos_frame(gp::Vec3(-2.6, 2.4 + dy, 0.5)));
+                    bg_bumps.fetch_add(1, std::memory_order_relaxed);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            });
+
+            bool reached = false;
+            for (int tick = 0; tick < 120; ++tick) {
+                const auto t_tick0 = SteadyClock::now();
+                const auto& cur = exec.active_trajectory();
+                const double t_now = exec.t_on_active();
+                const double t_sw = std::min(t_now + dt_tick, cur.duration());
+                Eigen::VectorXd q_sw(4), dq_sw(4), ddq_sw(4);
+                cur.sample_single(t_sw, q_sw, &dq_sw, &ddq_sw);
+
+                gp::ReplanRequestNative rreq;
+                rreq.q_now = q_sw;
+                rreq.dq_now = dq_sw;
+                if (order == 5) {
+                    rreq.has_ddq_now = true;
+                    rreq.ddq_now = ddq_sw;
+                }
+                rreq.has_prev_traj = true;
+                rreq.prev_traj = cur;
+                rreq.has_t_on_prev = true;
+                rreq.t_on_prev = t_sw;
+                rreq.has_goal = true;
+                rreq.goal_qs = {goal};
+                rreq.reuse_if_valid = !(tick > 0 && (tick % 5 == 0) && tick <= 25 && (cur.duration() - t_sw) > 0.25);
+                rreq.time_budget_s = (tick == 2 || tick == 10) ? 1e-6 : 0.034;
+                rreq.config = cfg;
+
+                std::atomic<bool> cancel_tok{tick == 4 || tick == 14};
+                const auto rres = planner.replan(rreq, &cancel_tok);
+                if (tick == 6 || tick == 12) {
+                    // Deterministic stale version bump between replan() and commit_replan().
+                    world->update_obstacle_pose("bg_beacon", make_pos_frame(gp::Vec3(-2.58, 2.42, 0.5)));
+                }
+                const auto step = exec.commit_replan(rres, t_now, t_sw);
+                const double tot_ms = elapsed_ms(t_tick0);
+                full_tick_ms.push_back(tot_ms);
+                prefix_ms_vals.push_back(step.prefix_validate_ms);
+                if (step.candidate_certify_ms > 0.0) cert_ms_vals.push_back(step.candidate_certify_ms);
+
+                EXPECT_GE(step.total_ms, step.prefix_validate_ms + step.candidate_certify_ms +
+                                         step.suffix_validate_ms + step.braking_certify_ms - 1e-2);
+                if (rres.success && rres.world_version != step.world_version &&
+                    step.outcome == gp::HandoffOutcome::Committed) {
+                    ++stale_commits;
+                }
+                if (step.discard_reason == gp::PlanDiscardReason::StaleWorldVersion) ++stale_discards;
+                if (step.discard_reason == gp::PlanDiscardReason::TimedOut) ++timeout_discards;
+                if (step.discard_reason == gp::PlanDiscardReason::Cancelled) ++cancel_discards;
+                if (step.outcome == gp::HandoffOutcome::Committed) {
+                    max_pj = std::max(max_pj, step.max_pos_jump);
+                    max_vj = std::max(max_vj, step.max_vel_jump);
+                    if (order == 5) max_aj = std::max(max_aj, step.max_acc_jump);
+                    if (rres.diagnostics.seed_strategy == "reused_prev") ++reused_commits;
+                    else ++fresh_commits;
+                }
+
+                Eigen::VectorXd q_end(4), dq_end(4);
+                exec.active_trajectory().sample_single(exec.t_on_active(), q_end, &dq_end);
+                if ((q_end - goal).norm() < 1e-3 && dq_end.norm() < 1e-3) {
+                    reached = true;
+                    break;
+                }
+            }
+            stop_bg.store(true, std::memory_order_relaxed);
+            bg_thread.join();
+
+            EXPECT_TRUE(reached);
+            EXPECT_EQ(stale_commits, 0);
+            EXPECT_GT(bg_bumps.load(), 0);
+            EXPECT_GE(stale_discards, 2);
+            EXPECT_GE(timeout_discards, 2);
+            EXPECT_GE(cancel_discards, 2);
+            EXPECT_GT(reused_commits + fresh_commits, 0);
+            EXPECT_LE(max_pj, 1e-6);
+            EXPECT_LE(max_vj, 1e-5);
+            if (order == 5) EXPECT_LE(max_aj, 1e-4);
+            EXPECT_LT(percentile(full_tick_ms, 95.0), 50.0);
+            EXPECT_GT(percentile(prefix_ms_vals, 50.0), 0.0);
+        }
+
+        // 3. Multi-cycle Brake -> Stopped -> Recover (3 cycles) + EmergencyStop -> Reset -> Recover.
+        {
+            gp::MotionPlanRequestNative req_ab = init_req;
+            gp::MotionPlanRequestNative req_ba = init_req;
+            req_ba.start_q = goal;
+            req_ba.goal_qs = {start};
+            const auto plan_ab = planner.plan(req_ab);
+            const auto plan_ba = planner.plan(req_ba);
+            ASSERT_TRUE(plan_ab.success && plan_ba.success);
+
+            gp::OnlineTrajectoryExecutor ex_cyc(world, cfg);
+            ASSERT_EQ(ex_cyc.start_trajectory(plan_ab).outcome, gp::HandoffOutcome::Committed);
+            Eigen::VectorXd target = goal;
+            int brake_cycles = 0;
+            int recoveries = 0;
+            for (int c = 0; c < 3; ++c) {
+                const auto& cur = ex_cyc.active_trajectory();
+                const double t_now = std::min(0.15 * cur.duration(), cur.duration());
+                Eigen::VectorXd q_now(4), dq_now(4), ddq_now(4);
+                cur.sample_single(t_now, q_now, &dq_now, &ddq_now);
+                const auto st_b = ex_cyc.trigger_braking(q_now, dq_now, (order == 5) ? &ddq_now : nullptr);
+                ASSERT_EQ(st_b.state, gp::ExecutionState::Braking) << st_b.reason;
+                ASSERT_TRUE(st_b.braking_certified);
+                int guard = 0;
+                while (ex_cyc.state() == gp::ExecutionState::Braking && guard++ < 80) {
+                    const auto st_a = ex_cyc.advance_braking(dt_tick);
+                    ASSERT_NE(st_a.state, gp::ExecutionState::EmergencyStop) << st_a.reason;
+                }
+                ASSERT_EQ(ex_cyc.state(), gp::ExecutionState::Stopped);
+                ++brake_cycles;
+
+                target = ((c % 2) == 0) ? goal : start;
+                gp::MotionPlanRequestNative rec_req = init_req;
+                rec_req.start_q = ex_cyc.stopped_position();
+                rec_req.goal_qs = {target};
+                const auto rec_plan = planner.plan(rec_req);
+                ASSERT_TRUE(rec_plan.success) << rec_plan.reason;
+                const auto st_rec = ex_cyc.commit_replan(rec_plan, 0.0, 0.0);
+                ASSERT_EQ(st_rec.state, gp::ExecutionState::Executing) << st_rec.reason;
+                ASSERT_EQ(st_rec.outcome, gp::HandoffOutcome::Committed);
+                EXPECT_LE(st_rec.max_pos_jump, 1e-6);
+                EXPECT_LE(st_rec.max_vel_jump, 1e-5);
+                if (order == 5) EXPECT_LE(st_rec.max_acc_jump, 1e-4);
+                ++recoveries;
+            }
+            EXPECT_EQ(brake_cycles, 3);
+            EXPECT_EQ(recoveries, 3);
+        }
+
+        // 4. Verify deadline / cancellation propagation directly inside retime_candidate_toppra().
+        {
+            const Eigen::VectorXd vmax = world->snapshot()->kin.velocity_limit() * cfg.velocity_scale;
+            const Eigen::VectorXd amax = world->snapshot()->kin.acceleration_limit() * cfg.acceleration_scale;
+            const Eigen::VectorXd jmax = world->snapshot()->kin.jerk_limit() * cfg.jerk_scale;
+            const Eigen::VectorXd& lo = world->snapshot()->kin.lower();
+            const Eigen::VectorXd& hi = world->snapshot()->kin.upper();
+            Eigen::VectorXd v0(4), a0(4);
+            init_res.trajectory.sample_single(0.2 * init_res.trajectory.duration(), v0, &v0, &a0);
+
+            std::atomic<bool> cancel_now{true};
+            const auto out_c = gp::retime_candidate_toppra(
+                init_res.trajectory.positions, vmax, amax, true, nullptr, &jmax, order, &lo, &hi,
+                &v0, (order == 5) ? &a0 : nullptr, nullptr, &cancel_now);
+            EXPECT_TRUE(out_c.cancelled);
+            EXPECT_FALSE(out_c.head_feasible);
+
+            const auto expired = SteadyClock::now() - std::chrono::milliseconds(1);
+            const auto out_t = gp::retime_candidate_toppra(
+                init_res.trajectory.positions, vmax, amax, true, nullptr, &jmax, order, &lo, &hi,
+                &v0, (order == 5) ? &a0 : nullptr, &expired, nullptr);
+            EXPECT_TRUE(out_t.timed_out);
+            EXPECT_FALSE(out_t.head_feasible);
         }
     }
 }

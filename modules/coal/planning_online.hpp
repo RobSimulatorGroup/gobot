@@ -55,6 +55,11 @@ struct ExecutorStepResult {
     double max_pos_jump = 0.0;
     double max_vel_jump = 0.0;
     double max_acc_jump = 0.0;
+    double prefix_validate_ms = 0.0;
+    double candidate_certify_ms = 0.0;
+    double suffix_validate_ms = 0.0;
+    double braking_certify_ms = 0.0;
+    double total_ms = 0.0;
     std::string reason;
 };
 

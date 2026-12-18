@@ -377,6 +377,11 @@ py::dict executor_step_result_to_dict(const gp::ExecutorStepResult& r) {
     d["max_pos_jump"] = r.max_pos_jump;
     d["max_vel_jump"] = r.max_vel_jump;
     d["max_acc_jump"] = r.max_acc_jump;
+    d["prefix_validate_ms"] = r.prefix_validate_ms;
+    d["candidate_certify_ms"] = r.candidate_certify_ms;
+    d["suffix_validate_ms"] = r.suffix_validate_ms;
+    d["braking_certify_ms"] = r.braking_certify_ms;
+    d["total_ms"] = r.total_ms;
     d["reason"] = r.reason.empty() ? py::none() : py::object(py::str(r.reason));
     return d;
 }

@@ -56,6 +56,11 @@ def _step_result_from_native(d: dict) -> ExecutorStepResult:
         max_pos_jump=float(d["max_pos_jump"]),
         max_vel_jump=float(d["max_vel_jump"]),
         max_acc_jump=float(d["max_acc_jump"]),
+        prefix_validate_ms=float(d["prefix_validate_ms"]),
+        candidate_certify_ms=float(d["candidate_certify_ms"]),
+        suffix_validate_ms=float(d["suffix_validate_ms"]),
+        braking_certify_ms=float(d["braking_certify_ms"]),
+        total_ms=float(d["total_ms"]),
         reason=d["reason"],
     )
 

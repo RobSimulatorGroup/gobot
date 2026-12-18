@@ -243,7 +243,8 @@ TrajectoryValidationNative validate_trajectory_on_snapshot(
     const TrajectoryNative& traj,
     const SolverConfigNative& cfg,
     const std::vector<PoseConstraintSpec>* manifold_constraints = nullptr,
-    const std::atomic<bool>* cancel_flag = nullptr);
+    const std::atomic<bool>* cancel_flag = nullptr,
+    bool check_bounds = true);
 
 // Standalone C++ MotionPlanner operating on thread-safe immutable PlanningWorld snapshots.
 // Can be called directly from C++ (e.g. gobot_editor, C++ tests) or via Python bindings.

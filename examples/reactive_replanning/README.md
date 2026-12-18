@@ -28,11 +28,22 @@ In **Edit** mode (without clicking Play), you can also use the **Motion Planning
 - **Scheduled switch-time continuity**. Each simulated tick validates the exact Hermite interval that the controller will execute up to the next switch. The planner starts the new trajectory at that interval’s endpoint. A result arriving after the switch is discarded.
 - **Snapshot `world_version` consistency**: checks `result.world_version == world.version` before committing (`OnlineTrajectoryExecutor` strictly discards stale `world_version` results when the environment mutates during planning).
 - **Fixed-snapshot capability boundary**: `MotionPlanner.replan(...)` and `OnlineTrajectoryExecutor` plan and certify against immutable `WorldSnapshot` instances pinned at query time. They provide reactive re-validation when obstacles move between snapshots, **not** predictive trajectory forecasting of continuously moving obstacles. Callers must certify the `[t_now, t_handoff]` execution prefix before handoff and fall back to dynamics- and continuous-collision-certified braking (`MotionPlanner.plan_braking_trajectory` / `OnlineTrajectoryExecutor`, latching to `ExecutionState.EMERGENCY_STOP` if braking cannot be certified).
-- **Time budget**. The native planner rejects results completed after its deadline. An in-flight collision query or numerical solve can return control after the budget expires. The demo measures per-path (`reused_prev`, `warm_start`, `global_fallback`) plus full-tick (`perception + replan + handoff`) P50/P95 latency reporting.
+- **Zero-trust online execution & staged timing (`OnlineTrajectoryExecutor`)**: every `start_trajectory()` and `commit_replan()` enforces execution-state guards, certifies the `[t_now, t_handoff]` execution prefix, re-certifies candidate dynamics/collision/CCD/manifold/continuity against the current pinned `WorldSnapshot`, rejects stale `world_version` results, and falls back to certified braking (or latching `EMERGENCY_STOP`). Per-stage timing (`perception`, `replan`, `prefix_validate`, `candidate_certify`, `suffix_validate`, `braking_certify`, `executor_total`, and end-to-end `FULL_TICK`) is reported as **P50 / P95 / P99 / max** alongside 50 ms overrun rate, TOPP-RA fallback rate, and planning success rate.
+- **5-scenario 20 Hz benchmark suite (`--scenario all`)**:
+  1. `static`: static-obstacle continuous replanning (baseline latency & C¹/C² continuity).
+  2. `dynamic_intrusion`: moving obstacle avoidance & braking trigger rate (Coal & ESDF).
+  3. `high_freq_version`: concurrent high-frequency `world_version` mutations & stale-result discard rate.
+  4. `timeout_cancel`: forced budget timeouts & cooperative cancellations with safe continuation / braking fallback.
+  5. `brake_recover`: multi-cycle `Executing -> Braking -> Stopped -> recover Executing` + `EmergencyStop` latch/reset stability.
 
 ## Run Headless Benchmark
 
 ```bash
+# Default dynamic-intrusion demo (Coal + ESDF):
 uv run python examples/reactive_replanning/demo.py --mode both --hz 20 --spline-order 3
 uv run python examples/reactive_replanning/demo.py --mode coal --hz 20 --spline-order 5
+
+# Full 5-scenario 20 Hz TOPP-RA benchmark suite (including full OnlineTrajectoryExecutor certification):
+uv run python examples/reactive_replanning/demo.py --retimer toppra --spline-order 3 --scenario all
+uv run python examples/reactive_replanning/demo.py --retimer toppra --spline-order 5 --jerk-limit 80 --scenario all
 ```
