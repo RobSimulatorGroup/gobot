@@ -4218,3 +4218,61 @@ def test_coal_native_abi_layout_singleton_and_mesh_lifecycle(simple_snapshot):
         dists = world.collision_distances(q0, verify_original=True)
         assert np.isfinite(dists).all()
         world.remove_obstacle(name)
+
+
+@pytest.mark.parametrize("order", [3, 5])
+@pytest.mark.parametrize("points", [[0., 0.], [0., -0.1], [0., -0.1, -0.2]])
+def test_toppra_rejects_infeasible_moving_head(order, points):
+    from gobot import _coal_native as cn
+    from gobot.planning import has_toppra_retimer
+
+    if not has_toppra_retimer():
+        pytest.skip("Built with GOB_BUILD_TOPPRA=OFF")
+    # Stopping requires at least 0.5, but the upper limit leaves only 0.01.
+    with pytest.raises(ValueError, match="moving head infeasible on segment 0"):
+        cn.retime_toppra_with_diagnostics(
+            np.array(points)[:, None], np.array([2.]), np.array([1.]), True, None,
+            np.array([10.]) if order == 5 else None, order, np.array([-1.]),
+            np.array([0.01]), np.array([1.]), None,
+        )
+
+
+@pytest.mark.parametrize(
+    "order,jmax,start_v",
+    [
+        (3, None, None),
+        (3, None, [0.1]),
+        (5, None, [0.1]),    # discrete knots stay <= 1.0, continuous quintic overshoots ~1.077
+        (5, [10.0], None),
+        (5, [10.0], [0.1]),
+    ],
+)
+def test_toppra_diagnostics_and_retime_reject_tail_position_overshoot(order, jmax, start_v):
+    from gobot import _coal_native as cn
+    from gobot.planning import has_toppra_retimer, retime_trajectory
+
+    if not has_toppra_retimer():
+        pytest.skip("Built with GOB_BUILD_TOPPRA=OFF")
+
+    pts = np.array([0.0, 0.2, 0.99, 1.0, 0.2], dtype=np.float64)[:, None]
+    vm = np.array([2.0], dtype=np.float64)
+    am = np.array([1.0], dtype=np.float64)
+    lo = np.array([-1.0], dtype=np.float64)
+    hi = np.array([1.0], dtype=np.float64)
+    jm = None if jmax is None else np.asarray(jmax, dtype=np.float64)
+    v0 = None if start_v is None else np.asarray(start_v, dtype=np.float64)
+
+    with pytest.raises(ValueError, match="joint position limits"):
+        cn.retime_toppra_with_diagnostics(pts, vm, am, True, None, jm, order, lo, hi, v0, None)
+    with pytest.raises(ValueError, match="joint position limits"):
+        retime_trajectory(
+            pts, vm, am, stop_at_endpoints=True, jerk_limits=jm, spline_order=order,
+            start_velocity=v0, lower_limits=lo, upper_limits=hi, retimer="toppra",
+        )
+
+    # Damping the reversal knot recovers a certified trajectory within [-1, 1] while preserving v0.
+    if order == 3 and v0 is not None:
+        ks = np.array([1.0, 1.0, 1.0, 0.0, 1.0], dtype=np.float64)
+        raw = cn.retime_toppra_with_diagnostics(pts, vm, am, True, ks, None, 3, lo, hi, v0, None)
+        assert float(np.max(raw["positions"])) <= 1.0 + 1e-6
+        np.testing.assert_allclose(raw["velocities"][0], v0, atol=1e-12)

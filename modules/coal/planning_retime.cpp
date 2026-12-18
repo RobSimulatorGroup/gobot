@@ -1445,6 +1445,47 @@ BoundsCheckResult check_trajectory_bounds(const TrajectoryNative& traj,
     return out;
 }
 
+void certify_toppra_output(
+    const ToppraRetimeOutput& out,
+    const Eigen::VectorXd& velocity_limits,
+    const Eigen::VectorXd& acceleration_limits,
+    int spline_order,
+    const Eigen::VectorXd* jerk_limits,
+    const Eigen::VectorXd* start_velocity,
+    const Eigen::VectorXd* start_acceleration,
+    const Eigen::VectorXd* lower_limits,
+    const Eigen::VectorXd* upper_limits) {
+    if (!out.head_feasible) {
+        throw std::invalid_argument("TOPP-RA moving head infeasible on segment 0");
+    }
+    const TrajectoryNative& traj = out.trajectory;
+    if (start_velocity != nullptr && start_acceleration != nullptr &&
+        start_velocity->size() == velocity_limits.size() &&
+        start_acceleration->size() == velocity_limits.size()) {
+        for (int j = 0; j < start_velocity->size(); ++j) {
+            const double v = (*start_velocity)(j);
+            if (std::isfinite(velocity_limits(j)) &&
+                std::abs(v) >= velocity_limits(j) * (1.0 - 1e-9) && v * (*start_acceleration)(j) > 1e-9) {
+                throw std::invalid_argument("infeasible start acceleration at velocity limit");
+            }
+        }
+    }
+    if (start_velocity != nullptr &&
+        (traj.velocities.row(0).transpose() - *start_velocity).lpNorm<Eigen::Infinity>() > 1e-8) {
+        throw std::invalid_argument("retimed trajectory failed to preserve start_velocity");
+    }
+    if (start_acceleration != nullptr &&
+        (traj.accelerations.row(0).transpose() - *start_acceleration).lpNorm<Eigen::Infinity>() > 1e-8) {
+        throw std::invalid_argument("retimed trajectory failed to preserve start_acceleration");
+    }
+    const auto bounds = check_trajectory_bounds(
+        traj, velocity_limits, acceleration_limits,
+        true, true, 1e-5, lower_limits, upper_limits, jerk_limits, spline_order == 5);
+    if (!bounds.ok) {
+        throw std::invalid_argument(bounds.reason);
+    }
+}
+
 TrajectoryNative retime_trajectory(const RowMatrixXd& positions,
                                           const Eigen::VectorXd& velocity_limits,
                                           const Eigen::VectorXd& acceleration_limits,
@@ -1486,20 +1527,10 @@ TrajectoryNative retime_trajectory(const RowMatrixXd& positions,
             positions, velocity_limits, acceleration_limits, stop_at_endpoints,
             knot_velocity_scales, jerk_limits, spline_order, lower_limits, upper_limits,
             start_velocity, start_acceleration);
-        traj = std::move(toppra_out.trajectory);
-        if (start_velocity != nullptr &&
-            (traj.velocities.row(0).transpose() - *start_velocity).lpNorm<Eigen::Infinity>() > 1e-8) {
-            throw std::invalid_argument("retimed trajectory failed to preserve start_velocity");
-        }
-        if (start_acceleration != nullptr &&
-            (traj.accelerations.row(0).transpose() - *start_acceleration).lpNorm<Eigen::Infinity>() > 1e-8) {
-            throw std::invalid_argument("retimed trajectory failed to preserve start_acceleration");
-        }
-        const auto bounds = check_trajectory_bounds(
-            traj, velocity_limits, acceleration_limits,
-            true, true, 1e-5, lower_limits, upper_limits, jerk_limits, spline_order == 5);
-        if (!bounds.ok) throw std::invalid_argument(bounds.reason);
-        return traj;
+        certify_toppra_output(
+            toppra_out, velocity_limits, acceleration_limits, spline_order,
+            jerk_limits, start_velocity, start_acceleration, lower_limits, upper_limits);
+        return std::move(toppra_out.trajectory);
     }
 
     traj = retime_detail::retime_candidate(

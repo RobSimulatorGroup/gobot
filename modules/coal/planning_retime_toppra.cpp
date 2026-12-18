@@ -2145,6 +2145,7 @@ ToppraRetimeOutput retime_candidate_toppra(
                 q0, v0_fixed, a0_fixed, has_a0, q1, z, z,
                 velocity_limits, acceleration_limits, safe_amax, safe_jmax,
                 spline_order, lower_limits, upper_limits);
+            result.head_feasible = head.feasible;
             TrajectoryNative traj;
             traj.spline_order = spline_order;
             traj.has_dt = false;
@@ -2436,6 +2437,7 @@ ToppraRetimeOutput retime_candidate_toppra(
                                         velocity_limits, acceleration_limits, safe_amax, safe_jmax,
                                         spline_order, lower_limits, upper_limits));
 
+        result.head_feasible = chosen_head.feasible;
         std::vector<SubPathResult> tail_subs;
         tail_subs.reserve(1 + trailing_subs.size());
         tail_subs.push_back(std::move(chosen_tail0));

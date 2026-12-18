@@ -146,6 +146,8 @@ struct ToppraRetimeOutput {
     std::vector<int> waypoint_indices;      // size = input T: maps input waypoint k -> row in trajectory.positions
     std::vector<int> segment_to_input_seg;  // size = trajectory.num_waypoints() - 1: maps output seg -> input seg
     ToppraRetimeDiagnostics diagnostics;
+    // If false, trajectory is an uncertified candidate for internal analysis only.
+    bool head_feasible = true;
 };
 
 ToppraRetimeOutput retime_candidate_toppra(
@@ -160,6 +162,21 @@ ToppraRetimeOutput retime_candidate_toppra(
     const Eigen::VectorXd* upper_limits = nullptr,
     const Eigen::VectorXd* start_velocity = nullptr,
     const Eigen::VectorXd* start_acceleration = nullptr);
+
+// Certifies a TOPP-RA candidate against Head feasibility, exact start-boundary preservation,
+// and continuous full-trajectory bounds (Head, Tail, and junction splice: pos/vel/acc/jerk).
+// Throws std::invalid_argument on any violation; keeps internal retime_candidate_toppra()
+// non-throwing so MotionPlannerNative::finalize_trajectory can damp/recover candidates.
+void certify_toppra_output(
+    const ToppraRetimeOutput& out,
+    const Eigen::VectorXd& velocity_limits,
+    const Eigen::VectorXd& acceleration_limits,
+    int spline_order,
+    const Eigen::VectorXd* jerk_limits = nullptr,
+    const Eigen::VectorXd* start_velocity = nullptr,
+    const Eigen::VectorXd* start_acceleration = nullptr,
+    const Eigen::VectorXd* lower_limits = nullptr,
+    const Eigen::VectorXd* upper_limits = nullptr);
 
 TrajectoryNative retime_trajectory(const RowMatrixXd& positions,
                                    const Eigen::VectorXd& velocity_limits,

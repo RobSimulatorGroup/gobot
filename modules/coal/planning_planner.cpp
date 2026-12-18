@@ -346,6 +346,12 @@ FinalizeResultNative finalize_trajectory(
                     auto toppra_out = retime_candidate_toppra(
                         positions, vmax, amax, cfg.stop_at_endpoints, &knot_scales, &jmax, spline_order, &lo, &hi,
                         start_velocity, start_acceleration);
+                    if (!toppra_out.head_feasible) {
+                        last_error = "TOPP-RA moving head infeasible on segment 0";
+                        last_bad_segs = {0};
+                        manifold_bad_segs.clear();
+                        break;  // Retry with a braking knot before validating any trajectory.
+                    }
                     traj = std::move(toppra_out.trajectory);
                     toppra_wp_map = std::move(toppra_out.waypoint_indices);
                     toppra_seg_map = std::move(toppra_out.segment_to_input_seg);

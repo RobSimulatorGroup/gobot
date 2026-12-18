@@ -3967,6 +3967,7 @@ TEST(MotionPlanningCpp, ToppraMovingStartHeadBlendOrder3AndOrder5) {
             // Direct candidate preserves exact v0 so bounds check catches segment 0 cleanly.
             const auto raw_wall = gp::retime_candidate_toppra(
                 wp_wall, vmax, am_wall, true, nullptr, j_ptr, order, &lo_wall, &hi, &v0_wall, nullptr);
+            EXPECT_FALSE(raw_wall.head_feasible);
             EXPECT_LT((raw_wall.trajectory.velocities.row(0).transpose() - v0_wall).lpNorm<Eigen::Infinity>(), 1e-12);
             const auto b_wall = gp::check_trajectory_bounds(
                 raw_wall.trajectory, vmax, am_wall, true, true, 1e-5, &lo_wall, &hi, j_ptr, order == 5);
@@ -3978,6 +3979,56 @@ TEST(MotionPlanningCpp, ToppraMovingStartHeadBlendOrder3AndOrder5) {
                                       &v0_wall, nullptr, &lo_wall, &hi, gp::RetimerType::Toppra),
                 std::invalid_argument);
         }
+
+        // 6d. Near-joint-limit reversal spline overshoot (Head feasible, Tail overshoots upper limit):
+        //     - Internal retime_candidate_toppra() returns candidate without throwing so planner can damp.
+        //     - certify_toppra_output() and retime_trajectory() reject both discrete & continuous-only excursions.
+        //     - Damping the reversal knot recovers a certified feasible trajectory (order=3).
+        gp::RowMatrixXd wp_rev(5, 1);
+        wp_rev << 0.0, 0.2, 0.99, 1.0, 0.2;
+        const Eigen::VectorXd vm1 = Eigen::VectorXd::Constant(1, 2.0);
+        const Eigen::VectorXd am1 = Eigen::VectorXd::Constant(1, 1.0);
+        const Eigen::VectorXd jm1 = Eigen::VectorXd::Constant(1, 10.0);
+        const Eigen::VectorXd lo1 = Eigen::VectorXd::Constant(1, -1.0);
+        const Eigen::VectorXd hi1 = Eigen::VectorXd::Constant(1, 1.0);
+        const Eigen::VectorXd v01 = Eigen::VectorXd::Constant(1, 0.1);
+        struct RevCase {
+            int order;
+            bool finite_j;
+            bool moving;
+        };
+        const std::vector<RevCase> rev_cases = {
+            {3, false, false},
+            {3, false, true},
+            {5, false, true},  // discrete knots stay <= 1.0, continuous quintic overshoots ~1.077
+            {5, true, false},
+            {5, true, true},
+        };
+        for (const auto& rc : rev_cases) {
+            const Eigen::VectorXd* jp = rc.finite_j ? &jm1 : nullptr;
+            const Eigen::VectorXd* vp = rc.moving ? &v01 : nullptr;
+            const auto cand = gp::retime_candidate_toppra(
+                wp_rev, vm1, am1, true, nullptr, jp, rc.order, &lo1, &hi1, vp, nullptr);
+            EXPECT_TRUE(cand.head_feasible);
+            const auto b_rev = gp::check_trajectory_bounds(
+                cand.trajectory, vm1, am1, true, true, 1e-5, &lo1, &hi1, jp, rc.order == 5);
+            EXPECT_FALSE(b_rev.ok);
+            EXPECT_THROW(
+                gp::certify_toppra_output(cand, vm1, am1, rc.order, jp, vp, nullptr, &lo1, &hi1),
+                std::invalid_argument);
+            EXPECT_THROW(
+                gp::retime_trajectory(wp_rev, vm1, am1, true, false, 0.0, nullptr, jp, rc.order,
+                                      vp, nullptr, &lo1, &hi1, gp::RetimerType::Toppra),
+                std::invalid_argument);
+        }
+        Eigen::VectorXd ks_rev(5);
+        ks_rev << 1.0, 1.0, 1.0, 0.0, 1.0;
+        const auto damped_ok = gp::retime_candidate_toppra(
+            wp_rev, vm1, am1, true, &ks_rev, nullptr, 3, &lo1, &hi1, &v01, nullptr);
+        EXPECT_NO_THROW(gp::certify_toppra_output(
+            damped_ok, vm1, am1, 3, nullptr, &v01, nullptr, &lo1, &hi1));
+        EXPECT_LE(damped_ok.trajectory.positions.maxCoeff(), 1.0 + 1e-6);
+        EXPECT_NEAR(damped_ok.trajectory.velocities(0, 0), 0.1, 1e-12);
     }
 
     // 7. End-to-end MotionPlannerNative::plan() with RetimerType::Toppra, moving start, braking knot, and junction CCD.

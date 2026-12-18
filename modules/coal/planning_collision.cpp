@@ -1606,6 +1606,8 @@ PYBIND11_MODULE(_coal_native, module) {
             out = gp::retime_candidate_toppra(
                 pos, vmax, amax, stop_at_endpoints, ks_ptr, jmax_ptr, spline_order, lo_ptr, hi_ptr,
                 v0_ptr, a0_ptr);
+            gp::certify_toppra_output(
+                out, vmax, amax, spline_order, jmax_ptr, v0_ptr, a0_ptr, lo_ptr, hi_ptr);
         }
         py::dict diag;
         diag["solve_path"] = gp::toppra_solve_path_name(out.diagnostics.solve_path);
