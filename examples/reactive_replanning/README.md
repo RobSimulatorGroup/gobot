@@ -35,7 +35,7 @@ In **Edit** mode (without clicking Play), you can also use the **Motion Planning
   3. `high_freq_version`: concurrent high-frequency `world_version` mutations & stale-result discard rate.
   4. `timeout_cancel`: forced budget timeouts & cooperative cancellations with safe continuation / braking fallback.
   5. `brake_recover`: multi-cycle `Executing -> Braking -> Stopped -> recover Executing` + `EmergencyStop` latch/reset stability.
-  6. `wallclock_overrun`: **real wall-clock `> 50 ms` overrun & late-handoff verification** (advances active execution time by real elapsed wall-clock `dt_actual > 50 ms`, verifying late-candidate `HANDOFF_DISCONTINUITY` rejection, backdated `INVALID_EXECUTION_TIME` rejection, safe continuation, and blocked-suffix certified braking + recovery).
+  6. `wallclock_overrun`: **real wall-clock `> 50 ms` overrun & late-handoff verification** (advances active execution time by real elapsed wall-clock `dt_actual > 50 ms`, passing live `t_actual` to `commit_replan(...)`, verifying late-candidate `HANDOFF_DISCONTINUITY` rejection, backdated `INVALID_EXECUTION_TIME` rejection with `prefix_safe=False`, safe continuation, and both blocked-suffix and upcoming-prefix-collision certified braking anchored continuously at live `t_actual` + recovery).
 
 ## Run Headless Benchmark
 
@@ -44,7 +44,7 @@ In **Edit** mode (without clicking Play), you can also use the **Motion Planning
 uv run python examples/reactive_replanning/demo.py --mode both --hz 20 --spline-order 3
 uv run python examples/reactive_replanning/demo.py --mode coal --hz 20 --spline-order 5
 
-# Full 5-scenario 20 Hz TOPP-RA benchmark suite (including full OnlineTrajectoryExecutor certification):
+# Full 6-scenario 20 Hz TOPP-RA benchmark suite (including full OnlineTrajectoryExecutor certification):
 uv run python examples/reactive_replanning/demo.py --retimer toppra --spline-order 3 --scenario all
 uv run python examples/reactive_replanning/demo.py --retimer toppra --spline-order 5 --jerk-limit 80 --scenario all
 ```

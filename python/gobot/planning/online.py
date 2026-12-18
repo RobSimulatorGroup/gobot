@@ -169,6 +169,13 @@ class OnlineTrajectoryExecutor:
         *,
         cancel: CancelToken | None = None,
     ) -> ExecutorStepResult:
+        """Certify the upcoming active interval ``[t_now, t_handoff]`` or brake from live ``t_now``.
+
+        Args:
+            t_now: Actual live execution time along ``active_trajectory`` right now (must satisfy
+                ``t_now >= t_on_active - 1e-9``; do not pass a past planning-start timestamp).
+            t_handoff: Scheduled future handoff time (``t_handoff >= t_now``).
+        """
         return _step_result_from_native(
             self._native.validate_prefix_or_brake(float(t_now), float(t_handoff), cancel=cancel)
         )
@@ -182,6 +189,19 @@ class OnlineTrajectoryExecutor:
         brake_at_t_now: bool = True,
         cancel: CancelToken | None = None,
     ) -> ExecutorStepResult:
+        """Safety-gated handoff of a replan candidate onto ``active_trajectory``.
+
+        Time-parameter contract:
+            - ``t_now`` is the robot's **actual live execution time** along ``active_trajectory``
+              right now (must satisfy ``t_now >= t_on_active - 1e-9``; never pass a past
+              planning-start timestamp). Any immediate fallback braking starts from ``t_now``.
+            - ``t_handoff`` (``>= t_now``) is the scheduled or immediate handoff time.
+              For on-time lookahead handoff, pass live ``t_now`` and future ``t_handoff > t_now``.
+              For a late wall-clock arrival where the robot already progressed to ``t_actual``
+              past the originally planned switch time, pass ``t_now = t_actual`` (e.g.
+              ``commit_replan(candidate, t_actual, t_actual)`` or ``(t_actual, t_next)``) so
+              continuity checks and fallback braking anchor strictly at the live state ``t_actual``.
+        """
         return _step_result_from_native(
             self._native.commit_replan(
                 _plan_result_to_native_dict(candidate),

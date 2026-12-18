@@ -51,6 +51,10 @@ struct ExecutorStepResult {
     HandoffOutcome outcome = HandoffOutcome::ContinuedActive;
     PlanDiscardReason discard_reason = PlanDiscardReason::None;
     uint64_t world_version = 0;
+    // True only when no active prefix check was required (Idle/Stopped/admitted) or when the active
+    // execution prefix [t_now, t_handoff] actually passed certification on the current snapshot.
+    // False when prefix validation failed OR when a request was rejected early without certifying
+    // the prefix (e.g. EmergencyStopLatched, InvalidExecutorState, InvalidExecutionTime).
     bool prefix_safe = true;
     bool braking_certified = false;
     double max_pos_jump = 0.0;
@@ -98,20 +102,42 @@ public:
     ExecutorStepResult start_trajectory(const PlanResultNative& initial_plan,
                                         const std::atomic<bool>* cancel_flag = nullptr);
 
-    // Validate the execution prefix [t_now, t_handoff] of the active trajectory against the
-    // current WorldSnapshot BEFORE committing to follow it. If unsafe, immediately triggers
-    // certified braking from t_now (or enters latching EmergencyStop if braking cannot be certified).
+    // Validate the upcoming execution prefix [t_now, t_handoff] of the active trajectory against
+    // the current WorldSnapshot BEFORE committing to follow it.
+    //
+    // Time-parameter contract:
+    // - t_now: actual live execution time along active_trajectory right now (NOT a past
+    //   planning-start timestamp). Must satisfy t_now >= t_on_active() - 1e-9; regressed calls are
+    //   rejected with PlanDiscardReason::InvalidExecutionTime and prefix_safe = false.
+    // - t_handoff: scheduled future handoff time along active_trajectory (t_handoff >= t_now).
+    // If [t_now, t_handoff] is unsafe, immediately triggers certified braking starting from the
+    // live state at t_now (or enters latching EmergencyStop if braking cannot be certified).
     ExecutorStepResult validate_prefix_or_brake(double t_now, double t_handoff,
                                                 const std::atomic<bool>* cancel_flag = nullptr);
 
-    // Safety-gated handoff of a replan candidate scheduled for t_handoff:
+    // Safety-gated handoff of a replan candidate onto active_trajectory:
+    //
+    // Time-parameter contract (do NOT conflate planning-start time with live execution time):
+    // - t_now: actual live execution time along active_trajectory right now (>= t_on_active() - 1e-9).
+    //   Any immediate fallback braking (unsafe prefix, or unsafe suffix with brake_at_t_now=true)
+    //   starts strictly from active_trajectory(t_now).
+    // - t_handoff: scheduled or immediate handoff time along active_trajectory (t_handoff >= t_now):
+    //   * On-time lookahead handoff: pass current live t_now and future scheduled t_handoff > t_now.
+    //   * Late wall-clock arrival (robot already progressed to t_actual > t_scheduled): pass
+    //     t_now = t_actual (e.g. commit_replan(cand, t_actual, t_actual), or (t_actual, t_next)
+    //     to also certify an upcoming window [t_actual, t_next]). Never pass a past planning-start
+    //     timestamp as t_now, or fallback braking would start from a stale past state.
+    //
+    // State transitions:
     // 1. Rejects if latched in EmergencyStop.
-    // 2. While Executing: validates execution prefix [t_now, t_handoff] FIRST (if unsafe, rejects
-    //    candidate and immediately brakes from t_now or enters EmergencyStop).
-    // 3. Rejects cancelled, timed-out, failed, stale world_version, or discontinuous candidates.
-    // 4. If candidate is rejected while Executing and remaining suffix is unsafe on current snapshot,
-    //    triggers certified braking (or EmergencyStop if braking fails).
-    // 5. While Stopped/Idle: accepts a valid fresh plan from rest to recover normal execution.
+    // 2. While Executing/Braking: rejects regressed t_now < t_on_active() - 1e-9 with
+    //    InvalidExecutionTime (prefix_safe = false), leaving state/trajectory/t_on_active unchanged.
+    // 3. While Executing: validates execution prefix [t_now, t_handoff] FIRST (if unsafe, rejects
+    //    candidate and immediately brakes from live state t_now or enters EmergencyStop).
+    // 4. Re-certifies candidate (cancel/timeout/fail/stale world_version/bounds/CCD/continuity at t_handoff).
+    // 5. If candidate is rejected while Executing and remaining suffix is unsafe on current snapshot,
+    //    triggers certified braking from t_now (or t_handoff if brake_at_t_now=false), or EmergencyStop.
+    // 6. While Stopped/Idle: accepts a valid fresh plan from rest to recover normal execution.
     ExecutorStepResult commit_replan(const PlanResultNative& candidate,
                                      double t_now,
                                      double t_handoff,

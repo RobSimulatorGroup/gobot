@@ -5033,14 +5033,15 @@ TEST(MotionPlanningCpp, OnlineExecutorStartGuardsAndCandidateRecertification) {
             EXPECT_EQ(st_restart.state, gp::ExecutionState::Executing);
             EXPECT_EQ(st_restart.outcome, gp::HandoffOutcome::ContinuedActive);
             EXPECT_EQ(st_restart.discard_reason, gp::PlanDiscardReason::InvalidExecutorState);
+            EXPECT_FALSE(st_restart.prefix_safe);
             EXPECT_NEAR(exec.t_on_active(), t_sw, 1e-12);
 
-            // P1 (time monotonicity): commit_replan(clean_init, 0.0, 0.0) and validate_prefix_or_brake(0.0, 0.05)
-            // MUST NOT allow rewinding execution time back to t = 0 or bypassing start_trajectory() guards!
+            // P1 (time monotonicity) + P2 (prefix_safe == false when rejected without prefix certification):
             const auto st_rewind = exec.commit_replan(clean_init, 0.0, 0.0);
             EXPECT_EQ(st_rewind.state, gp::ExecutionState::Executing);
             EXPECT_EQ(st_rewind.outcome, gp::HandoffOutcome::ContinuedActive);
             EXPECT_EQ(st_rewind.discard_reason, gp::PlanDiscardReason::InvalidExecutionTime);
+            EXPECT_FALSE(st_rewind.prefix_safe);
             EXPECT_NEAR(exec.t_on_active(), t_sw, 1e-12);
             EXPECT_EQ(exec.active_trajectory().num_waypoints(), clean_init.trajectory.num_waypoints());
 
@@ -5048,12 +5049,14 @@ TEST(MotionPlanningCpp, OnlineExecutorStartGuardsAndCandidateRecertification) {
             EXPECT_EQ(st_rewind_partial.state, gp::ExecutionState::Executing);
             EXPECT_EQ(st_rewind_partial.outcome, gp::HandoffOutcome::ContinuedActive);
             EXPECT_EQ(st_rewind_partial.discard_reason, gp::PlanDiscardReason::InvalidExecutionTime);
+            EXPECT_FALSE(st_rewind_partial.prefix_safe);
             EXPECT_NEAR(exec.t_on_active(), t_sw, 1e-12);
 
             const auto st_pref_rewind = exec.validate_prefix_or_brake(0.0, 0.05);
             EXPECT_EQ(st_pref_rewind.state, gp::ExecutionState::Executing);
             EXPECT_EQ(st_pref_rewind.outcome, gp::HandoffOutcome::ContinuedActive);
             EXPECT_EQ(st_pref_rewind.discard_reason, gp::PlanDiscardReason::InvalidExecutionTime);
+            EXPECT_FALSE(st_pref_rewind.prefix_safe);
             EXPECT_NEAR(exec.t_on_active(), t_sw, 1e-12);
         }
 
@@ -5128,6 +5131,7 @@ TEST(MotionPlanningCpp, OnlineExecutorStartGuardsAndCandidateRecertification) {
                 EXPECT_EQ(st_brk_rewind.state, gp::ExecutionState::Braking);
                 EXPECT_EQ(st_brk_rewind.outcome, gp::HandoffOutcome::ContinuedBraking);
                 EXPECT_EQ(st_brk_rewind.discard_reason, gp::PlanDiscardReason::InvalidExecutionTime);
+                EXPECT_FALSE(st_brk_rewind.prefix_safe);
                 EXPECT_TRUE(st_brk_rewind.braking_certified);
                 EXPECT_NEAR(exec_tamp.t_on_active(), t_brk_cur, 1e-12);
 
@@ -5135,6 +5139,7 @@ TEST(MotionPlanningCpp, OnlineExecutorStartGuardsAndCandidateRecertification) {
                 EXPECT_EQ(st_brk_pref_rewind.state, gp::ExecutionState::Braking);
                 EXPECT_EQ(st_brk_pref_rewind.outcome, gp::HandoffOutcome::ContinuedBraking);
                 EXPECT_EQ(st_brk_pref_rewind.discard_reason, gp::PlanDiscardReason::InvalidExecutionTime);
+                EXPECT_FALSE(st_brk_pref_rewind.prefix_safe);
                 EXPECT_TRUE(st_brk_pref_rewind.braking_certified);
                 EXPECT_NEAR(exec_tamp.t_on_active(), t_brk_cur, 1e-12);
 
@@ -5475,11 +5480,11 @@ TEST(MotionPlanningCpp, ToppraOnline20HzStagedTimingAndMultiScenarioStress) {
             EXPECT_FALSE(out_t.head_feasible);
         }
 
-        // 5. P2: Real wall-clock > 50 ms computation overrun late-handoff verification.
-        //    Candidate targets scheduled t_sw = t_now + 50 ms, then sleeps 65 ms in real wall-clock
-        //    time so the robot reaches t_actual > t_sw. Executor must reject the late candidate via
-        //    HandoffDiscontinuity, advance cleanly when suffix is safe (and block backdated re-commits
-        //    via InvalidExecutionTime), or enter certified Braking when the suffix became blocked.
+        // 5. P1/P2: Real wall-clock > 50 ms computation overrun late-handoff verification.
+        //    Candidate targets scheduled t_sw = t_plan_start + 50 ms, then sleeps 65 ms in real
+        //    wall-clock time so the robot reaches t_actual > t_sw. Callers MUST pass live t_actual
+        //    as t_now (commit_replan(cand, t_actual, t_actual) or (t_actual, t_next)) so any
+        //    triggered braking starts strictly from the live state at t_actual with zero jump!
         {
             const auto fresh_init = planner.plan(init_req);
             ASSERT_TRUE(fresh_init.success) << fresh_init.reason;
@@ -5488,8 +5493,8 @@ TEST(MotionPlanningCpp, ToppraOnline20HzStagedTimingAndMultiScenarioStress) {
             const double dur = fresh_init.trajectory.duration();
 
             // 5a. Real > 50 ms delay with safe remaining suffix -> HandoffDiscontinuity + ContinuedActive.
-            const double t_now1 = 0.15 * dur;
-            const double t_sw1 = std::min(t_now1 + dt_tick, dur);
+            const double t_plan1 = 0.12 * dur;
+            const double t_sw1 = std::min(t_plan1 + dt_tick, dur);
             Eigen::VectorXd q_sw1(4), dq_sw1(4), ddq_sw1(4);
             fresh_init.trajectory.sample_single(t_sw1, q_sw1, &dq_sw1, &ddq_sw1);
             gp::ReplanRequestNative late_req;
@@ -5511,26 +5516,28 @@ TEST(MotionPlanningCpp, ToppraOnline20HzStagedTimingAndMultiScenarioStress) {
             std::this_thread::sleep_for(std::chrono::milliseconds(65));
             const double dt_actual = std::chrono::duration<double>(SteadyClock::now() - t_wall0).count();
             ASSERT_GT(dt_actual, dt_tick);
-            const double t_actual1 = std::min(t_now1 + dt_actual, dur);
+            const double t_actual1 = std::min(t_plan1 + dt_actual, dur);
             ASSERT_GT(t_actual1, t_sw1 + 1e-3);
 
-            const auto st_late_safe = ex_late.commit_replan(late_cand, t_now1, t_actual1);
+            const auto st_late_safe = ex_late.commit_replan(late_cand, t_actual1, t_actual1);
             EXPECT_EQ(st_late_safe.state, gp::ExecutionState::Executing);
             EXPECT_EQ(st_late_safe.outcome, gp::HandoffOutcome::ContinuedActive);
             EXPECT_EQ(st_late_safe.discard_reason, gp::PlanDiscardReason::HandoffDiscontinuity);
+            EXPECT_TRUE(st_late_safe.prefix_safe);
             EXPECT_GT(st_late_safe.max_pos_jump, 1e-4);
             EXPECT_NEAR(ex_late.t_on_active(), t_actual1, 1e-12);
 
-            // Backdating the same late candidate to (t_now1, t_sw1) after t_on_active moved to t_actual1 is blocked!
-            const auto st_back = ex_late.commit_replan(late_cand, t_now1, t_sw1);
+            // Backdating the same late candidate to (t_plan1, t_sw1) after t_on_active moved to t_actual1 is blocked!
+            const auto st_back = ex_late.commit_replan(late_cand, t_plan1, t_sw1);
             EXPECT_EQ(st_back.state, gp::ExecutionState::Executing);
             EXPECT_EQ(st_back.outcome, gp::HandoffOutcome::ContinuedActive);
             EXPECT_EQ(st_back.discard_reason, gp::PlanDiscardReason::InvalidExecutionTime);
+            EXPECT_FALSE(st_back.prefix_safe);
             EXPECT_NEAR(ex_late.t_on_active(), t_actual1, 1e-12);
 
-            // 5b. Real > 50 ms delay while an obstacle blocks downstream suffix -> HandoffDiscontinuity + Braking!
-            const double t_now2 = ex_late.t_on_active();
-            const double t_sw2 = std::min(t_now2 + dt_tick, dur);
+            // 5b. Real > 50 ms delay while an obstacle blocks downstream suffix -> Braking from live t_actual2!
+            const double t_plan2 = ex_late.t_on_active();
+            const double t_sw2 = std::min(t_plan2 + dt_tick, dur);
             Eigen::VectorXd q_sw2(4), dq_sw2(4), ddq_sw2(4);
             fresh_init.trajectory.sample_single(t_sw2, q_sw2, &dq_sw2, &ddq_sw2);
             late_req.q_now = q_sw2;
@@ -5542,23 +5549,82 @@ TEST(MotionPlanningCpp, ToppraOnline20HzStagedTimingAndMultiScenarioStress) {
             auto late_cand2 = planner.replan(late_req);
             ASSERT_TRUE(late_cand2.success) << late_cand2.reason;
             std::this_thread::sleep_for(std::chrono::milliseconds(65));
-            // Spawn obstacle downstream during the delay and advance world_version so late_cand2's
-            // version check isn't the only reason; verify live wall-clock handoff safely brakes!
             auto snap = world->snapshot();
             Eigen::VectorXd q_down(4);
-            fresh_init.trajectory.sample_single(std::min(0.85 * dur, dur - 0.05), q_down);
+            fresh_init.trajectory.sample_single(std::min(0.88 * dur, dur - 0.04), q_down);
             std::vector<gp::Vec3> bpos(static_cast<size_t>(snap->kin.num_bodies()));
             std::vector<gp::Mat3> brot(static_cast<size_t>(snap->kin.num_bodies()));
             snap->kin.fk_single(q_down.data(), bpos.data(), brot.data());
             add_box_obstacle(*world, "wallclock_late_wall", gp::Vec3(0.14, 0.14, 0.30), bpos.back());
             const double dt_actual2 = std::chrono::duration<double>(SteadyClock::now() - t_wall1).count();
-            const double t_actual2 = std::min(t_now2 + dt_actual2, dur);
+            const double t_actual2 = std::min(t_plan2 + dt_actual2, dur);
 
-            const auto st_late_brk = ex_late.commit_replan(late_cand2, t_now2, t_actual2);
-            EXPECT_EQ(st_late_brk.state, gp::ExecutionState::Braking);
+            Eigen::VectorXd q_live2(4), dq_live2(4), ddq_live2(4);
+            fresh_init.trajectory.sample_single(t_actual2, q_live2, &dq_live2, &ddq_live2);
+            const auto st_late_brk = ex_late.commit_replan(late_cand2, t_actual2, t_actual2);
+            ASSERT_EQ(st_late_brk.state, gp::ExecutionState::Braking) << st_late_brk.reason;
             EXPECT_EQ(st_late_brk.outcome, gp::HandoffOutcome::EnteredBraking);
             EXPECT_TRUE(st_late_brk.braking_certified);
+            {
+                Eigen::VectorXd bp0(4), bv0(4), ba0(4);
+                ex_late.active_trajectory().sample_single(0.0, bp0, &bv0, &ba0);
+                EXPECT_LE((bp0 - q_live2).lpNorm<Eigen::Infinity>(), 1e-8);
+                EXPECT_LE((bv0 - dq_live2).lpNorm<Eigen::Infinity>(), 1e-8);
+                if (order == 5) {
+                    EXPECT_LE((ba0 - ddq_live2).lpNorm<Eigen::Infinity>(), 1e-8);
+                }
+            }
             world->remove_obstacle("wallclock_late_wall");
+
+            // 5c. Real > 50 ms delay + upcoming prefix collision [t_actual3, t_next3] ->
+            //     UnsafeExecutionPrefix certified Braking anchored strictly at live t_actual3!
+            const auto fresh_init3 = planner.plan(init_req);
+            ASSERT_TRUE(fresh_init3.success) << fresh_init3.reason;
+            gp::OnlineTrajectoryExecutor ex_pref(world, cfg);
+            ASSERT_EQ(ex_pref.start_trajectory(fresh_init3).outcome, gp::HandoffOutcome::Committed);
+            const double dur3 = fresh_init3.trajectory.duration();
+            const double t_plan3 = 0.08 * dur3;
+            const double t_sw3 = std::min(t_plan3 + dt_tick, dur3);
+            Eigen::VectorXd q_sw3(4), dq_sw3(4), ddq_sw3(4);
+            fresh_init3.trajectory.sample_single(t_sw3, q_sw3, &dq_sw3, &ddq_sw3);
+            late_req.prev_traj = fresh_init3.trajectory;
+            late_req.q_now = q_sw3;
+            late_req.dq_now = dq_sw3;
+            if (order == 5) late_req.ddq_now = ddq_sw3;
+            late_req.t_on_prev = t_sw3;
+
+            const auto t_wall2 = SteadyClock::now();
+            const auto late_cand3 = planner.replan(late_req);
+            ASSERT_TRUE(late_cand3.success) << late_cand3.reason;
+            std::this_thread::sleep_for(std::chrono::milliseconds(65));
+            const double dt_actual3 = std::chrono::duration<double>(SteadyClock::now() - t_wall2).count();
+            const double t_actual3 = std::min(t_plan3 + dt_actual3, dur3);
+            const double t_probe3 = std::min(t_actual3 + 0.50, dur3 - 0.05);
+            const double t_next3 = std::min(t_probe3 + 0.02, dur3);
+            auto snap3 = world->snapshot();
+            Eigen::VectorXd q_p3(4);
+            fresh_init3.trajectory.sample_single(t_probe3, q_p3);
+            snap3->kin.fk_single(q_p3.data(), bpos.data(), brot.data());
+            add_box_obstacle(*world, "wallclock_prefix_wall", gp::Vec3(0.12, 0.12, 0.24), bpos.back());
+
+            Eigen::VectorXd q_live3(4), dq_live3(4), ddq_live3(4);
+            fresh_init3.trajectory.sample_single(t_actual3, q_live3, &dq_live3, &ddq_live3);
+            const auto st_pref_brk = ex_pref.commit_replan(late_cand3, t_actual3, t_next3);
+            ASSERT_EQ(st_pref_brk.state, gp::ExecutionState::Braking) << st_pref_brk.reason;
+            EXPECT_EQ(st_pref_brk.outcome, gp::HandoffOutcome::EnteredBraking);
+            EXPECT_EQ(st_pref_brk.discard_reason, gp::PlanDiscardReason::UnsafeExecutionPrefix);
+            EXPECT_FALSE(st_pref_brk.prefix_safe);
+            EXPECT_TRUE(st_pref_brk.braking_certified);
+            {
+                Eigen::VectorXd bp0(4), bv0(4), ba0(4);
+                ex_pref.active_trajectory().sample_single(0.0, bp0, &bv0, &ba0);
+                EXPECT_LE((bp0 - q_live3).lpNorm<Eigen::Infinity>(), 1e-8);
+                EXPECT_LE((bv0 - dq_live3).lpNorm<Eigen::Infinity>(), 1e-8);
+                if (order == 5) {
+                    EXPECT_LE((ba0 - ddq_live3).lpNorm<Eigen::Infinity>(), 1e-8);
+                }
+            }
+            world->remove_obstacle("wallclock_prefix_wall");
         }
     }
 }

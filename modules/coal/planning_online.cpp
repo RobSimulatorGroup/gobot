@@ -376,6 +376,7 @@ ExecutorStepResult OnlineTrajectoryExecutor::start_trajectory(const PlanResultNa
         out.outcome = (state_ == ExecutionState::Braking) ? HandoffOutcome::ContinuedBraking
                                                           : HandoffOutcome::ContinuedActive;
         out.discard_reason = PlanDiscardReason::InvalidExecutorState;
+        out.prefix_safe = false;
         out.reason = msg;
         last_reason_ = msg;
         return finalize(std::move(out));
@@ -455,7 +456,7 @@ ExecutorStepResult OnlineTrajectoryExecutor::validate_prefix_or_brake(
         out.outcome = (state_ == ExecutionState::Braking) ? HandoffOutcome::ContinuedBraking
                                                           : HandoffOutcome::ContinuedActive;
         out.discard_reason = PlanDiscardReason::InvalidExecutionTime;
-        out.prefix_safe = true;
+        out.prefix_safe = false;
         out.braking_certified = (state_ == ExecutionState::Braking);
         out.reason = msg;
         last_reason_ = msg;
@@ -538,7 +539,7 @@ ExecutorStepResult OnlineTrajectoryExecutor::commit_replan(
             out.state = state_;
             out.outcome = HandoffOutcome::ContinuedBraking;
             out.discard_reason = PlanDiscardReason::InvalidExecutionTime;
-            out.prefix_safe = true;
+            out.prefix_safe = false;
             out.braking_certified = true;
             out.reason = msg;
             last_reason_ = msg;
@@ -613,6 +614,7 @@ ExecutorStepResult OnlineTrajectoryExecutor::commit_replan(
         out.state = state_;
         out.outcome = HandoffOutcome::ContinuedActive;
         out.discard_reason = PlanDiscardReason::InvalidExecutorState;
+        out.prefix_safe = false;
         out.reason = "executor is in executing state without an active trajectory";
         last_reason_ = out.reason;
         return finalize(std::move(out));
@@ -624,7 +626,7 @@ ExecutorStepResult OnlineTrajectoryExecutor::commit_replan(
         out.state = state_;
         out.outcome = HandoffOutcome::ContinuedActive;
         out.discard_reason = PlanDiscardReason::InvalidExecutionTime;
-        out.prefix_safe = true;
+        out.prefix_safe = false;
         out.reason = msg;
         last_reason_ = msg;
         return finalize(std::move(out));

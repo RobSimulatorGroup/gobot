@@ -1134,15 +1134,23 @@ def run_wallclock_overrun_handoff_scenario(
 
     Unlike scenarios 1-5 (which verify sub-50 ms throughput on a fixed simulated ``dt_tick``),
     this scenario advances the active execution clock by real wall-clock elapsed time
-    ``dt_actual = max(dt_tick, elapsed_s)`` whenever a tick genuinely overruns ``50 ms``:
-      - Overrun #1 (safe suffix): planner targets ``t_sw = t_now + 0.05``, sleeps > 50 ms in real
-        time so the arm reaches ``t_actual > t_sw``. Committing at real state ``t_actual`` rejects
-        the stale/late candidate with ``HANDOFF_DISCONTINUITY``, certifies the remaining suffix, and
-        continues smoothly (``CONTINUED_ACTIVE``). Attempting to backdate commit to ``(t_now, t_sw)``
-        afterward is strictly blocked by ``INVALID_EXECUTION_TIME``.
+    ``dt_actual = max(dt_tick, elapsed_s)`` whenever a tick genuinely overruns ``50 ms``, and
+    always passes the robot's **actual live execution time** ``t_actual`` as ``t_now``:
+      - Overrun #1 (safe suffix): planner targets ``t_sw = t_plan_start + 0.05``, sleeps > 50 ms
+        in real time so the arm reaches ``t_actual > t_sw``. Calling
+        ``commit_replan(res, t_actual, t_actual)`` rejects the late candidate with
+        ``HANDOFF_DISCONTINUITY``, certifies the remaining suffix, and continues smoothly.
+        Attempting to backdate commit to ``(t_plan_start, t_sw)`` afterward is rejected with
+        ``INVALID_EXECUTION_TIME`` and ``prefix_safe == False``.
       - Overrun #2 (blocked suffix): an obstacle blocks the downstream suffix during a second
-        real > 50 ms delay. Rejecting the late candidate triggers certified ``BRAKING``, settles
-        to ``STOPPED``, clears the obstacle, recovers to ``EXECUTING``, and reaches the goal.
+        real > 50 ms delay. Calling ``commit_replan(res, t_actual, t_actual)`` triggers certified
+        ``BRAKING`` starting strictly from live ``t_actual`` (verified continuous in pos/vel[/acc]
+        against ``active.sample(t_actual)``), settles to ``STOPPED``, clears obstacle, and recovers.
+      - Overrun #3 (upcoming prefix collision): after recovery, an obstacle intrudes into the
+        upcoming window ``[t_actual, t_next]`` during a third real > 50 ms delay. Calling
+        ``commit_replan(res, t_actual, t_next)`` triggers ``UNSAFE_EXECUTION_PREFIX`` certified
+        ``BRAKING`` starting strictly from live ``t_actual`` (verified continuous in pos/vel[/acc]),
+        settles to ``STOPPED``, clears obstacle, recovers, and reaches the goal.
     """
     world, start_xyz, goal_xyz, down = _load_panda_world("coal", jerk_limit=jerk_limit)
     mid_xy = 0.5 * (start_xyz[:2] + goal_xyz[:2])
@@ -1162,36 +1170,84 @@ def run_wallclock_overrun_handoff_scenario(
         acceleration_scale=0.75,
         jerk_scale=0.75,
     )
-    init_res = planner.plan(MotionPlanRequest(start=q_start, goal=q_goal, config=cfg))
-    if not init_res.success or init_res.trajectory is None:
-        raise RuntimeError(f"Wallclock overrun init failed: {init_res.reason}")
+    init_ab = planner.plan(MotionPlanRequest(start=q_start, goal=q_goal, config=cfg))
+    init_ba = planner.plan(MotionPlanRequest(start=q_goal, goal=q_start, config=cfg))
+    if not (init_ab.success and init_ab.trajectory is not None and init_ba.success and init_ba.trajectory is not None):
+        raise RuntimeError(f"Wallclock overrun init failed: ab={init_ab.reason}, ba={init_ba.reason}")
 
     executor = OnlineTrajectoryExecutor(world, cfg)
-    if executor.start_trajectory(init_res).outcome != HandoffOutcome.COMMITTED:
+    if executor.start_trajectory(init_ab).outcome != HandoffOutcome.COMMITTED:
         raise RuntimeError("Executor rejected initial plan")
 
     metrics = _MetricsCollector(dt_tick, spline_order)
-    last_exec_traj: Trajectory = init_res.trajectory
+    active_target = q_goal
+    last_exec_traj: Trajectory = init_ab.trajectory
     late_safe_rejected = 0
     backdate_rejected = 0
     late_blocked_braked = 0
+    late_prefix_braked = 0
+    max_brake_pos_jump = 0.0
+    max_brake_vel_jump = 0.0
+    max_brake_acc_jump = 0.0
     wallclock_overrun_ticks = 0
     max_overrun_elapsed_ms = 0.0
-    injected_overrun_block = False
-    cleared_overrun_block = False
+    active_overrun_obs: str | None = None
     overrun1_done = False
     overrun2_done = False
+    overrun3_done = False
+    exec_ticks_since_recovery = 0
     reached_goal = False
 
-    for tick in range(140):
+    def _record_brake_continuity(pre_brake_traj: Trajectory, t_live: float) -> None:
+        nonlocal max_brake_pos_jump, max_brake_vel_jump, max_brake_acc_jump
+        brake_traj = executor.active_trajectory
+        if brake_traj is None:
+            return
+        q_live, dq_live, ddq_live = pre_brake_traj.sample(t_live)
+        bp0, bv0, ba0 = brake_traj.sample(0.0)
+        max_brake_pos_jump = max(max_brake_pos_jump, float(np.max(np.abs(bp0 - q_live))))
+        max_brake_vel_jump = max(max_brake_vel_jump, float(np.max(np.abs(bv0 - dq_live))))
+        if spline_order == 5:
+            max_brake_acc_jump = max(max_brake_acc_jump, float(np.max(np.abs(ba0 - ddq_live))))
+
+    for tick in range(200):
         t_tick0 = perf_counter()
 
         if executor.state == ExecutionState.EXECUTING:
             active = executor.active_trajectory
             assert active is not None
             last_exec_traj = active
-            t_now = executor.t_on_active
-            t_sw = min(t_now + dt_tick, float(active.times[-1]))
+            t_plan_start = executor.t_on_active
+
+            # If we reached rest before running overrun #3, reverse target for a fresh leg.
+            if _reached_rest_goal(executor, active_target):
+                if overrun1_done and overrun2_done and overrun3_done:
+                    reached_goal = True
+                    metrics.record_tick((perf_counter() - t_tick0) * 1000.0, 0.0)
+                    break
+                active_target = q_start if np.allclose(active_target, q_goal) else q_goal
+                seed_traj = init_ba.trajectory if np.allclose(active_target, q_start) else init_ab.trajectory
+                q_cur, _, _ = active.sample(t_plan_start)
+                t_r0 = perf_counter()
+                res = planner.replan(
+                    q_cur,
+                    np.zeros_like(q_cur),
+                    prev_traj=seed_traj,
+                    goal=active_target,
+                    ddq_now=np.zeros_like(q_cur) if spline_order == 5 else None,
+                    reuse_if_valid=False,
+                    time_budget_s=budget_s,
+                    config=cfg,
+                )
+                metrics.record_replan(res, (perf_counter() - t_r0) * 1000.0)
+                step = executor.commit_replan(res, t_plan_start, t_plan_start)
+                metrics.record_executor_step(step)
+                exec_ticks_since_recovery = 0
+                metrics.record_tick((perf_counter() - t_tick0) * 1000.0, 0.0)
+                continue
+
+            exec_ticks_since_recovery += 1
+            t_sw = min(t_plan_start + dt_tick, float(active.times[-1]))
             q_sw, dq_sw, ddq_sw = active.sample(t_sw)
 
             t_r0 = perf_counter()
@@ -1199,7 +1255,7 @@ def run_wallclock_overrun_handoff_scenario(
                 q_sw,
                 dq_sw,
                 prev_traj=active,
-                goal=q_goal,
+                goal=active_target,
                 ddq_now=ddq_sw if spline_order == 5 else None,
                 t_on_prev=t_sw,
                 reuse_if_valid=True,
@@ -1209,48 +1265,44 @@ def run_wallclock_overrun_handoff_scenario(
             r_ms = (perf_counter() - t_r0) * 1000.0
             metrics.record_replan(res, r_ms)
 
-            # Inject real > 50 ms wall-clock delays on two mid-motion ticks.
-            inject_safe_overrun = (not overrun1_done) and (tick == 4) and ((active.duration - t_sw) > 0.35)
+            # Inject real > 50 ms wall-clock delays on three distinct mid-motion situations:
+            #   1) safe suffix -> HANDOFF_DISCONTINUITY + CONTINUED_ACTIVE at t_actual
+            #   2) blocked downstream suffix -> certified BRAKING anchored at live t_actual
+            #   3) intruded upcoming prefix [t_actual, t_next] -> UNSAFE_EXECUTION_PREFIX BRAKING at t_actual
+            inject_safe_overrun = (not overrun1_done) and (tick == 3) and ((active.duration - t_sw) > 0.35)
             inject_blocked_overrun = (
                 overrun1_done
                 and (not overrun2_done)
-                and (tick == 8)
-                and ((active.duration - t_sw) > 0.65)
+                and (tick == 6)
+                and ((active.duration - t_sw) > 0.70)
             )
-            if inject_safe_overrun or inject_blocked_overrun:
-                sleep(overrun_delay_s)
-                if inject_blocked_overrun:
-                    q_late, _, _ = active.sample(min(t_sw + 0.60, active.duration - 0.05))
-                    hand_late, _ = world.link_pose(q_late, ("panda", "panda_hand"))
-                    world.add_box("overrun_block", (0.08, 0.08, 0.24), hand_late)
-                    injected_overrun_block = True
+            inject_prefix_overrun = (
+                overrun1_done
+                and overrun2_done
+                and (not overrun3_done)
+                and (exec_ticks_since_recovery >= 3)
+                and ((active.duration - t_sw) > 0.72)
+            )
 
-            # Real wall-clock arrival time: if planning/delay exceeded dt_tick, robot has progressed
-            # to t_actual > t_sw on active_traj (so a candidate anchored at t_sw is now genuinely late).
+            if inject_safe_overrun or inject_blocked_overrun or inject_prefix_overrun:
+                sleep(overrun_delay_s)
+
+            # Real wall-clock arrival time: once computation/delay exceeded dt_tick, the robot is
+            # already physically at t_actual > t_sw. Always pass t_actual as t_now so neither
+            # continuity checks nor fallback braking ever rewind to past t_plan_start!
             elapsed_before_commit_s = perf_counter() - t_tick0
             if elapsed_before_commit_s > dt_tick:
                 wallclock_overrun_ticks += 1
                 max_overrun_elapsed_ms = max(max_overrun_elapsed_ms, elapsed_before_commit_s * 1000.0)
-                t_actual = min(t_now + elapsed_before_commit_s, float(active.times[-1]))
-                step = executor.commit_replan(res, t_now, t_actual)
-                metrics.record_executor_step(step)
-                if inject_safe_overrun:
-                    overrun1_done = True
-                    if (
-                        step.outcome == HandoffOutcome.CONTINUED_ACTIVE
-                        and step.discard_reason == PlanDiscardReason.HANDOFF_DISCONTINUITY
-                    ):
-                        late_safe_rejected += 1
-                    # Verify P1 backdated commit guard: trying to re-submit with the stale (t_now, t_sw)
-                    # after t_on_active advanced to t_actual MUST fail with INVALID_EXECUTION_TIME.
-                    t_before_backdate = executor.t_on_active
-                    st_back = executor.commit_replan(res, t_now, t_sw)
-                    if (
-                        st_back.discard_reason == PlanDiscardReason.INVALID_EXECUTION_TIME
-                        and np.isclose(executor.t_on_active, t_before_backdate, atol=1e-12)
-                    ):
-                        backdate_rejected += 1
-                elif inject_blocked_overrun:
+                t_actual = min(t_plan_start + elapsed_before_commit_s, float(active.times[-1]))
+
+                if inject_blocked_overrun:
+                    q_late, _, _ = active.sample(min(t_actual + 0.62, active.duration - 0.05))
+                    hand_late, _ = world.link_pose(q_late, ("panda", "panda_hand"))
+                    world.add_box("overrun_block", (0.08, 0.08, 0.24), hand_late)
+                    active_overrun_obs = "overrun_block"
+                    step = executor.commit_replan(res, t_actual, t_actual)
+                    metrics.record_executor_step(step)
                     overrun2_done = True
                     if (
                         step.outcome == HandoffOutcome.ENTERED_BRAKING
@@ -1260,9 +1312,47 @@ def run_wallclock_overrun_handoff_scenario(
                         )
                         and step.braking_certified
                     ):
+                        _record_brake_continuity(active, t_actual)
                         late_blocked_braked += 1
+                elif inject_prefix_overrun:
+                    t_probe = min(t_actual + 0.58, active.duration - 0.06)
+                    t_next = min(t_probe + 0.02, active.duration)
+                    q_probe, _, _ = active.sample(t_probe)
+                    hand_probe, _ = world.link_pose(q_probe, ("panda", "panda_hand"))
+                    world.add_box("overrun_prefix_block", (0.07, 0.07, 0.18), hand_probe)
+                    active_overrun_obs = "overrun_prefix_block"
+                    step = executor.commit_replan(res, t_actual, t_next)
+                    metrics.record_executor_step(step)
+                    overrun3_done = True
+                    if (
+                        step.outcome == HandoffOutcome.ENTERED_BRAKING
+                        and step.discard_reason == PlanDiscardReason.UNSAFE_EXECUTION_PREFIX
+                        and (not step.prefix_safe)
+                        and step.braking_certified
+                    ):
+                        _record_brake_continuity(active, t_actual)
+                        late_prefix_braked += 1
+                else:
+                    step = executor.commit_replan(res, t_actual, t_actual)
+                    metrics.record_executor_step(step)
+                    if inject_safe_overrun:
+                        overrun1_done = True
+                        if (
+                            step.outcome == HandoffOutcome.CONTINUED_ACTIVE
+                            and step.discard_reason == PlanDiscardReason.HANDOFF_DISCONTINUITY
+                        ):
+                            late_safe_rejected += 1
+                        # Verify P1 backdated commit guard + P2 prefix_safe=False when rejected early.
+                        t_before_backdate = executor.t_on_active
+                        st_back = executor.commit_replan(res, t_plan_start, t_sw)
+                        if (
+                            st_back.discard_reason == PlanDiscardReason.INVALID_EXECUTION_TIME
+                            and (not st_back.prefix_safe)
+                            and np.isclose(executor.t_on_active, t_before_backdate, atol=1e-12)
+                        ):
+                            backdate_rejected += 1
             else:
-                step = executor.commit_replan(res, t_now, t_sw)
+                step = executor.commit_replan(res, t_plan_start, t_sw)
                 metrics.record_executor_step(step)
 
         elif executor.state == ExecutionState.BRAKING:
@@ -1270,9 +1360,9 @@ def run_wallclock_overrun_handoff_scenario(
             metrics.record_executor_step(step)
 
         elif executor.state == ExecutionState.STOPPED:
-            if injected_overrun_block and not cleared_overrun_block:
-                world.remove_obstacle("overrun_block")
-                cleared_overrun_block = True
+            if active_overrun_obs is not None:
+                world.remove_obstacle(active_overrun_obs)
+                active_overrun_obs = None
             q_st = executor.stopped_position
             assert q_st is not None
             t_r0 = perf_counter()
@@ -1280,7 +1370,7 @@ def run_wallclock_overrun_handoff_scenario(
                 q_st,
                 np.zeros_like(q_st),
                 prev_traj=last_exec_traj,
-                goal=q_goal,
+                goal=active_target,
                 ddq_now=np.zeros_like(q_st) if spline_order == 5 else None,
                 reuse_if_valid=False,
                 time_budget_s=budget_s,
@@ -1289,17 +1379,18 @@ def run_wallclock_overrun_handoff_scenario(
             metrics.record_replan(res, (perf_counter() - t_r0) * 1000.0)
             step = executor.commit_replan(res, 0.0, 0.0)
             metrics.record_executor_step(step, was_recovery=True)
+            exec_ticks_since_recovery = 0
         else:
             metrics.record_tick((perf_counter() - t_tick0) * 1000.0, 0.0)
             break
 
         metrics.record_tick((perf_counter() - t_tick0) * 1000.0, 0.0)
-        if _reached_rest_goal(executor, q_goal):
+        if overrun1_done and overrun2_done and overrun3_done and _reached_rest_goal(executor, active_target):
             reached_goal = True
             break
 
-    if injected_overrun_block and not cleared_overrun_block:
-        world.remove_obstacle("overrun_block")
+    if active_overrun_obs is not None:
+        world.remove_obstacle(active_overrun_obs)
 
     summary = metrics.to_summary(
         scenario="wallclock_overrun",
@@ -1314,6 +1405,10 @@ def run_wallclock_overrun_handoff_scenario(
             "late_safe_rejected": late_safe_rejected,
             "backdate_rejected": backdate_rejected,
             "late_blocked_braked": late_blocked_braked,
+            "late_prefix_braked": late_prefix_braked,
+            "max_brake_pos_jump": max_brake_pos_jump,
+            "max_brake_vel_jump": max_brake_vel_jump,
+            "max_brake_acc_jump": max_brake_acc_jump,
         },
     )
     if verbose:
