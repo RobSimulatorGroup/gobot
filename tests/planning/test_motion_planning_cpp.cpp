@@ -3131,8 +3131,9 @@ TEST(MotionPlanningCpp, ToppraRetimerBackendAndPlanIntegration) {
         EXPECT_THROW(planner.plan(bad_req), std::invalid_argument);
 
         bad_req.config.has_dt = false;
-        bad_req.has_start_velocity = true;
-        bad_req.start_velocity = Eigen::Vector2d(0.1, 0.0);
+        bad_req.config.spline_order = 3;
+        bad_req.has_start_acceleration = true;
+        bad_req.start_acceleration = Eigen::Vector2d(0.5, 0.0);
         EXPECT_THROW(planner.plan(bad_req), std::invalid_argument);
 
         gp::ReplanRequestNative rep_req;
@@ -3732,6 +3733,366 @@ TEST(MotionPlanningCpp, ToppraCurvedJerkStressDampedScalableAndFallback) {
         assert_diag_consistent(out_zig.diagnostics, "pathological_zigzag");
         if (!out_zig.diagnostics.used_fallback) {
             EXPECT_EQ(out_zig.diagnostics.solve_path, gp::ToppraSolvePath::CurvedJerkOrder5);
+        }
+    }
+}
+
+TEST(MotionPlanningCpp, ToppraMovingStartHeadBlendOrder3AndOrder5) {
+    if (!gp::gobot_planning_has_toppra()) {
+        GTEST_SKIP() << "Built with GOB_BUILD_TOPPRA=OFF";
+    }
+
+    const Eigen::VectorXd vmax = (Eigen::VectorXd(2) << 2.0, 2.0).finished();
+    const Eigen::VectorXd amax = (Eigen::VectorXd(2) << 6.0, 6.0).finished();
+    const Eigen::VectorXd jmax = (Eigen::VectorXd(2) << 40.0, 40.0).finished();
+    const Eigen::VectorXd lo = (Eigen::VectorXd(2) << -3.0, -3.0).finished();
+    const Eigen::VectorXd hi = (Eigen::VectorXd(2) << 3.0, 3.0).finished();
+
+    auto assert_diag_consistent = [](const gp::ToppraRetimeDiagnostics& d, const char* tag) {
+        const bool is_fb = (d.solve_path == gp::ToppraSolvePath::Step1FallbackOrder5);
+        EXPECT_EQ(is_fb, d.used_fallback) << tag;
+        EXPECT_EQ(d.used_fallback, !d.fallback_reason.empty()) << tag;
+    };
+
+    auto verify_moving_start = [&](const gp::ToppraRetimeOutput& out,
+                                   const gp::RowMatrixXd& wp,
+                                   int order,
+                                   const Eigen::VectorXd* v0_exp,
+                                   const Eigen::VectorXd* a0_exp,
+                                   const Eigen::VectorXd& vm,
+                                   const Eigen::VectorXd& am,
+                                   const Eigen::VectorXd* jm,
+                                   const Eigen::VectorXd* lo_p,
+                                   const Eigen::VectorXd* hi_p,
+                                   const char* tag) {
+        const auto& traj = out.trajectory;
+        ASSERT_GE(traj.num_waypoints(), 2) << tag;
+        ASSERT_EQ(static_cast<int>(out.waypoint_indices.size()), wp.rows()) << tag;
+        ASSERT_EQ(static_cast<int>(out.segment_to_input_seg.size()), traj.num_waypoints() - 1) << tag;
+        assert_diag_consistent(out.diagnostics, tag);
+
+        // Exact waypoint mapping and start/end boundary preservation.
+        for (int k = 0; k < wp.rows(); ++k) {
+            const int row = out.waypoint_indices[static_cast<size_t>(k)];
+            ASSERT_GE(row, 0) << tag;
+            ASSERT_LT(row, traj.num_waypoints()) << tag;
+            EXPECT_LT((traj.positions.row(row) - wp.row(k)).lpNorm<Eigen::Infinity>(), 1e-11) << tag << " k=" << k;
+        }
+        Eigen::VectorXd p0(2), v0_eval(2), a0_eval(2);
+        traj.sample_single(0.0, p0, &v0_eval, &a0_eval);
+        EXPECT_LT((p0 - wp.row(0).transpose()).lpNorm<Eigen::Infinity>(), 1e-12) << tag;
+        if (v0_exp != nullptr) {
+            EXPECT_LT((v0_eval - *v0_exp).lpNorm<Eigen::Infinity>(), 1e-12) << tag;
+            EXPECT_LT((traj.velocities.row(0).transpose() - *v0_exp).lpNorm<Eigen::Infinity>(), 1e-12) << tag;
+        } else {
+            EXPECT_LT(v0_eval.lpNorm<Eigen::Infinity>(), 1e-12) << tag;
+        }
+        if (a0_exp != nullptr) {
+            EXPECT_LT((a0_eval - *a0_exp).lpNorm<Eigen::Infinity>(), 1e-12) << tag;
+            EXPECT_LT((traj.accelerations.row(0).transpose() - *a0_exp).lpNorm<Eigen::Infinity>(), 1e-12) << tag;
+        }
+        // Stationary goal (stop_at_endpoints == true).
+        const int last = traj.num_waypoints() - 1;
+        EXPECT_LT(traj.velocities.row(last).lpNorm<Eigen::Infinity>(), 1e-12) << tag;
+        if (order == 5) {
+            EXPECT_LT(traj.accelerations.row(last).lpNorm<Eigen::Infinity>(), 1e-12) << tag;
+        }
+
+        // Continuity across Head-Tail junction knot (order 3: C^1 pos/vel; order 5: C^2 pos/vel/acc).
+        if (traj.num_waypoints() >= 3) {
+            const double t_junc = traj.times(1);
+            const double eps = std::min({1e-7, 0.25 * t_junc, 0.25 * (traj.times(2) - t_junc)});
+            ASSERT_GT(eps, 0.0) << tag;
+            Eigen::VectorXd pl(2), vl(2), al(2), pr(2), vr(2), ar(2);
+            traj.sample_single(t_junc - eps, pl, &vl, &al);
+            traj.sample_single(t_junc + eps, pr, &vr, &ar);
+            EXPECT_LT((pl - pr).lpNorm<Eigen::Infinity>(), 1e-5) << tag;
+            EXPECT_LT((vl - vr).lpNorm<Eigen::Infinity>(), 1e-4) << tag;
+            if (order == 5) {
+                EXPECT_LT((al - ar).lpNorm<Eigen::Infinity>(), 1e-3) << tag;
+            }
+        }
+
+        const auto chk = gp::check_trajectory_bounds(
+            traj, vm, am, true, true, 1e-5, lo_p, hi_p, jm, order == 5 && jm != nullptr);
+        EXPECT_TRUE(chk.ok) << tag << " reason=" << chk.reason;
+    };
+
+    gp::RowMatrixXd wp_curved(6, 2);
+    wp_curved << 0.00, 0.00,
+                 0.35, 0.15,
+                 0.75, 0.50,
+                 1.15, 0.65,
+                 1.50, 0.35,
+                 1.80, 0.05;
+
+    // 1. Aligned, 90-deg transverse, and 180-deg reversing start velocities for order 3 (C^1) and order 5 (C^2).
+    {
+        const auto stat3 = gp::retime_candidate_toppra(wp_curved, vmax, amax, true, nullptr, nullptr, 3, &lo, &hi);
+        const auto stat5 = gp::retime_candidate_toppra(wp_curved, vmax, amax, true, nullptr, &jmax, 5, &lo, &hi);
+
+        struct MoveCase {
+            const char* name;
+            Eigen::Vector2d v0;
+            bool has_a0;
+            Eigen::Vector2d a0;
+        };
+        const std::vector<MoveCase> cases = {
+            {"aligned_v0_only", Eigen::Vector2d(1.3, 0.55), false, Eigen::Vector2d::Zero()},
+            {"aligned_v0_a0", Eigen::Vector2d(1.1, 0.45), true, Eigen::Vector2d(1.2, 0.6)},
+            {"transverse_90deg", Eigen::Vector2d(-0.4, 1.0), true, Eigen::Vector2d(0.8, -1.2)},
+            {"reversing_180deg", Eigen::Vector2d(-1.2, -0.5), true, Eigen::Vector2d(-1.0, -0.4)},
+        };
+        for (const auto& tc : cases) {
+            Eigen::VectorXd v0 = tc.v0;
+            Eigen::VectorXd a0 = tc.a0;
+
+            const auto out3 = gp::retime_candidate_toppra(
+                wp_curved, vmax, amax, true, nullptr, nullptr, 3, &lo, &hi, &v0, nullptr);
+            EXPECT_EQ(out3.diagnostics.solve_path, gp::ToppraSolvePath::StandardOrder3);
+            verify_moving_start(out3, wp_curved, 3, &v0, nullptr, vmax, amax, nullptr, &lo, &hi, tc.name);
+
+            const auto out5 = gp::retime_candidate_toppra(
+                wp_curved, vmax, amax, true, nullptr, &jmax, 5, &lo, &hi, &v0, tc.has_a0 ? &a0 : nullptr);
+            verify_moving_start(
+                out5, wp_curved, 5, &v0, tc.has_a0 ? &a0 : nullptr, vmax, amax, &jmax, &lo, &hi, tc.name);
+
+            if (std::string(tc.name) == "aligned_v0_only") {
+                EXPECT_LT(out3.trajectory.duration(), stat3.trajectory.duration());
+                EXPECT_LT(out5.trajectory.duration(), stat5.trajectory.duration());
+                EXPECT_EQ(out5.diagnostics.solve_path, gp::ToppraSolvePath::CurvedJerkOrder5);
+            }
+        }
+    }
+
+    // 2. Zero velocity + non-zero acceleration (v0 = 0, a0 != 0) on order 5 (both v0=nullptr and v0=0).
+    {
+        Eigen::VectorXd v0_zero = Eigen::VectorXd::Zero(2);
+        Eigen::VectorXd a0 = (Eigen::VectorXd(2) << 1.8, -1.2).finished();
+
+        const auto out_null_v = gp::retime_candidate_toppra(
+            wp_curved, vmax, amax, true, nullptr, &jmax, 5, &lo, &hi, nullptr, &a0);
+        verify_moving_start(out_null_v, wp_curved, 5, nullptr, &a0, vmax, amax, &jmax, &lo, &hi, "v0_null_a0_nonzero");
+
+        const auto out_zero_v = gp::retime_candidate_toppra(
+            wp_curved, vmax, amax, true, nullptr, &jmax, 5, &lo, &hi, &v0_zero, &a0);
+        verify_moving_start(out_zero_v, wp_curved, 5, &v0_zero, &a0, vmax, amax, &jmax, &lo, &hi, "v0_zero_a0_nonzero");
+    }
+
+    // 3. Short first cruise segment under tight jerk (exercises velocity-matched v_proj entry candidate).
+    {
+        gp::RowMatrixXd wp_short(5, 2);
+        wp_short << 0.00, 0.00,
+                    0.08, 0.00,
+                    0.50, 0.05,
+                    1.00, 0.20,
+                    1.40, 0.25;
+        Eigen::VectorXd v0 = (Eigen::VectorXd(2) << 1.5, 0.0).finished();
+        Eigen::VectorXd a0 = Eigen::VectorXd::Zero(2);
+        const Eigen::VectorXd j_tight = Eigen::VectorXd::Constant(2, 25.0);
+        const auto out_sc = gp::retime_candidate_toppra(
+            wp_short, vmax, amax, true, nullptr, &j_tight, 5, &lo, &hi, &v0, &a0);
+        verify_moving_start(out_sc, wp_short, 5, &v0, &a0, vmax, amax, &j_tight, &lo, &hi, "short_cruise_seg0");
+    }
+
+    // 4. Tail-scaling invariance: even when Tail triggers alpha > 1.0 scaling, knot-0 (v0, a0) MUST NOT change.
+    {
+        Eigen::VectorXd v0 = (Eigen::VectorXd(2) << 0.9, 0.3).finished();
+        Eigen::VectorXd a0 = (Eigen::VectorXd(2) << 1.4, -0.8).finished();
+        const Eigen::VectorXd j_huge = Eigen::VectorXd::Constant(2, 1e6);
+        const auto out_ts = gp::retime_candidate_toppra(
+            wp_curved, vmax, amax, true, nullptr, &j_huge, 5, &lo, &hi, &v0, &a0);
+        verify_moving_start(out_ts, wp_curved, 5, &v0, &a0, vmax, amax, &j_huge, &lo, &hi, "tail_scale_knot0_invariant");
+    }
+
+    // 5. Head-only topologies: M==2 (2 waypoints), duplicate leading waypoint [q0, q0, q1], and M==1 stationary return.
+    {
+        Eigen::VectorXd v0 = (Eigen::VectorXd(2) << 0.8, -0.4).finished();
+        Eigen::VectorXd a0 = (Eigen::VectorXd(2) << 1.0, -0.6).finished();
+
+        gp::RowMatrixXd wp2(2, 2);
+        wp2 << 0.0, 0.0,
+               0.6, 0.4;
+        gp::RowMatrixXd wp_dup(3, 2);
+        wp_dup << 0.0, 0.0,
+                  0.0, 0.0,
+                  0.6, 0.4;
+        gp::RowMatrixXd wp_same(2, 2);
+        wp_same << 0.0, 0.0,
+                   0.0, 0.0;
+
+        for (int order : {3, 5}) {
+            const Eigen::VectorXd* a_ptr = (order == 5) ? &a0 : nullptr;
+            const Eigen::VectorXd* j_ptr = (order == 5) ? &jmax : nullptr;
+            const auto o2 = gp::retime_candidate_toppra(wp2, vmax, amax, true, nullptr, j_ptr, order, &lo, &hi, &v0, a_ptr);
+            verify_moving_start(o2, wp2, order, &v0, a_ptr, vmax, amax, j_ptr, &lo, &hi, "two_wp_moving");
+
+            const auto od = gp::retime_candidate_toppra(wp_dup, vmax, amax, true, nullptr, j_ptr, order, &lo, &hi, &v0, a_ptr);
+            verify_moving_start(od, wp_dup, order, &v0, a_ptr, vmax, amax, j_ptr, &lo, &hi, "dup_start_moving");
+
+            const auto os = gp::retime_candidate_toppra(wp_same, vmax, amax, true, nullptr, j_ptr, order, &lo, &hi, &v0, a_ptr);
+            verify_moving_start(os, wp_same, order, &v0, a_ptr, vmax, amax, j_ptr, &lo, &hi, "same_pt_moving");
+        }
+    }
+
+    // 6. Deterministic rejection of infeasible moving starts (never silently drop/scale knot 0).
+    {
+        Eigen::VectorXd v0_ok = (Eigen::VectorXd(2) << 0.5, 0.0).finished();
+        Eigen::VectorXd a0_ok = (Eigen::VectorXd(2) << 1.0, 0.0).finished();
+        // 6a. start_acceleration on order 3 throws invalid_argument.
+        EXPECT_THROW(
+            gp::retime_trajectory(wp_curved, vmax, amax, true, false, 0.0, nullptr, nullptr, 3,
+                                  &v0_ok, &a0_ok, &lo, &hi, gp::RetimerType::Toppra),
+            std::invalid_argument);
+
+        // 6b. |v0| == vmax with outward a0 > 0 throws invalid_argument.
+        Eigen::VectorXd v0_at_lim = (Eigen::VectorXd(2) << 2.0, 0.0).finished();
+        Eigen::VectorXd a0_out = (Eigen::VectorXd(2) << 1.0, 0.0).finished();
+        EXPECT_THROW(
+            gp::retime_trajectory(wp_curved, vmax, amax, true, false, 0.0, nullptr, &jmax, 5,
+                                  &v0_at_lim, &a0_out, &lo, &hi, gp::RetimerType::Toppra),
+            std::invalid_argument);
+
+        // 6c. Insufficient braking distance before joint lower limit (q0=0.02, lo=0.0, v0=-1.8, amax=4.0 -> d_brake=0.405 > 0.02).
+        gp::RowMatrixXd wp_wall(4, 2);
+        wp_wall << 0.02, 0.0,
+                   0.30, 0.1,
+                   0.70, 0.2,
+                   1.00, 0.0;
+        const Eigen::VectorXd lo_wall = (Eigen::VectorXd(2) << 0.0, -3.0).finished();
+        const Eigen::VectorXd am_wall = Eigen::VectorXd::Constant(2, 4.0);
+        Eigen::VectorXd v0_wall = (Eigen::VectorXd(2) << -1.8, 0.0).finished();
+        for (int order : {3, 5}) {
+            const Eigen::VectorXd* j_ptr = (order == 5) ? &jmax : nullptr;
+            // Direct candidate preserves exact v0 so bounds check catches segment 0 cleanly.
+            const auto raw_wall = gp::retime_candidate_toppra(
+                wp_wall, vmax, am_wall, true, nullptr, j_ptr, order, &lo_wall, &hi, &v0_wall, nullptr);
+            EXPECT_LT((raw_wall.trajectory.velocities.row(0).transpose() - v0_wall).lpNorm<Eigen::Infinity>(), 1e-12);
+            const auto b_wall = gp::check_trajectory_bounds(
+                raw_wall.trajectory, vmax, am_wall, true, true, 1e-5, &lo_wall, &hi, j_ptr, order == 5);
+            EXPECT_FALSE(b_wall.ok);
+            ASSERT_FALSE(b_wall.bad_segments.empty());
+            EXPECT_EQ(b_wall.bad_segments.front(), 0);
+            EXPECT_THROW(
+                gp::retime_trajectory(wp_wall, vmax, am_wall, true, false, 0.0, nullptr, j_ptr, order,
+                                      &v0_wall, nullptr, &lo_wall, &hi, gp::RetimerType::Toppra),
+                std::invalid_argument);
+        }
+    }
+
+    // 7. End-to-end MotionPlannerNative::plan() with RetimerType::Toppra, moving start, braking knot, and junction CCD.
+    {
+        const auto world = make_planar_arm_world();
+        // Obstacle near the upper-right workspace so moving-start paths & junction splines require real CCD checking.
+        auto obs_shape = std::make_shared<gp::CollisionShape>();
+        obs_shape->label = "junction_obs";
+        obs_shape->kind = 1;
+        obs_shape->box_half_size = gp::Vec3(0.06, 0.06, 0.06);
+        obs_shape->convex = std::make_shared<coal::Box>(gp::Vec3(0.12, 0.12, 0.12));
+        obs_shape->finalize_bounds();
+        gp::WorldShape ws;
+        ws.name = "obs/junction_box";
+        ws.link_key = "obs::junction_box";
+        ws.body_id = -1;
+        ws.local_frame.setZero();
+        ws.local_frame.leftCols<3>() = gp::Mat3::Identity();
+        ws.local_frame.col(3) = gp::Vec3(0.65, 0.42, 0.0);
+        ws.shape = obs_shape;
+        world->add_shape(ws);
+
+        gp::MotionPlannerNative planner(world);
+        const Eigen::Vector2d q_start(0.05, 0.15);
+        const Eigen::Vector2d q_goal(0.95, 0.25);
+
+        for (int order : {3, 5}) {
+            // 7a. Aligned moving start + obstacle avoidance + strict CCD.
+            gp::MotionPlanRequestNative req;
+            req.start_q = q_start;
+            req.goal_qs = {q_goal};
+            req.has_start_velocity = true;
+            req.start_velocity = Eigen::Vector2d(0.8, 0.2);
+            if (order == 5) {
+                req.has_start_acceleration = true;
+                req.start_acceleration = Eigen::Vector2d(0.6, -0.4);
+            }
+            req.config.waypoints = 12;
+            req.config.stop_at_endpoints = true;
+            req.config.strict_ccd = true;
+            req.config.spline_order = order;
+            req.config.retimer = gp::RetimerType::Toppra;
+
+            const auto res = planner.plan(req);
+            ASSERT_TRUE(res.success) << "aligned order=" << order << " reason=" << res.reason;
+            EXPECT_EQ(res.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+            EXPECT_LT((res.trajectory.velocities.row(0).transpose() - req.start_velocity).lpNorm<Eigen::Infinity>(), 1e-8);
+            if (order == 5) {
+                EXPECT_LT((res.trajectory.accelerations.row(0).transpose() - req.start_acceleration).lpNorm<Eigen::Infinity>(), 1e-8);
+            }
+            // Verify junction continuity on planned trajectory.
+            const double t1 = res.trajectory.times(1);
+            const double eps = std::min({1e-7, 0.25 * t1, 0.25 * (res.trajectory.times(2) - t1)});
+            Eigen::VectorXd pl(2), vl(2), al(2), pr(2), vr(2), ar(2);
+            res.trajectory.sample_single(t1 - eps, pl, &vl, &al);
+            res.trajectory.sample_single(t1 + eps, pr, &vr, &ar);
+            EXPECT_LT((pl - pr).lpNorm<Eigen::Infinity>(), 1e-5);
+            EXPECT_LT((vl - vr).lpNorm<Eigen::Infinity>(), 1e-4);
+            if (order == 5) {
+                EXPECT_LT((al - ar).lpNorm<Eigen::Infinity>(), 1e-3);
+            }
+
+            // 7b. Reversing start velocity (moving away from goal, requiring smooth reversal / braking knot).
+            gp::MotionPlanRequestNative rev_req = req;
+            rev_req.start_velocity = Eigen::Vector2d(-0.9, -0.3);
+            if (order == 5) {
+                rev_req.start_acceleration = Eigen::Vector2d(-0.5, 0.2);
+            }
+            const auto rev_res = planner.plan(rev_req);
+            ASSERT_TRUE(rev_res.success) << "reversing order=" << order << " reason=" << rev_res.reason;
+            EXPECT_EQ(rev_res.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+            EXPECT_LT((rev_res.trajectory.velocities.row(0).transpose() - rev_req.start_velocity).lpNorm<Eigen::Infinity>(), 1e-8);
+            if (order == 5) {
+                EXPECT_LT((rev_res.trajectory.accelerations.row(0).transpose() - rev_req.start_acceleration).lpNorm<Eigen::Infinity>(), 1e-8);
+            }
+        }
+
+        // 7c. Braking-collision counterexample: place obstacle immediately along the negative braking path
+        //     behind q_start so any continuous braking excursion collides; planner must reject (never drop v0).
+        auto block_shape = std::make_shared<gp::CollisionShape>();
+        block_shape->label = "brake_blocker";
+        block_shape->kind = 1;
+        block_shape->box_half_size = gp::Vec3(0.12, 0.12, 0.12);
+        block_shape->convex = std::make_shared<coal::Box>(gp::Vec3(0.24, 0.24, 0.24));
+        block_shape->finalize_bounds();
+        gp::WorldShape ws_block;
+        ws_block.name = "obs/brake_blocker";
+        ws_block.link_key = "obs::brake_blocker";
+        ws_block.body_id = -1;
+        ws_block.local_frame.setZero();
+        ws_block.local_frame.leftCols<3>() = gp::Mat3::Identity();
+        // At q=(-0.15, 0.0), link2 tip sits near (0.85, -0.15); place blocker right behind q_start=(0.05, 0.15)
+        // in the negative joint-1 sweep while keeping q_start itself collision-free.
+        ws_block.local_frame.col(3) = gp::Vec3(0.80, -0.22, 0.0);
+        ws_block.shape = block_shape;
+        world->add_shape(ws_block);
+
+        gp::MotionPlanRequestNative blk_req;
+        blk_req.start_q = q_start;
+        blk_req.goal_qs = {q_goal};
+        blk_req.has_start_velocity = true;
+        blk_req.start_velocity = Eigen::Vector2d(-2.5, -1.5);
+        blk_req.config.waypoints = 10;
+        blk_req.config.stop_at_endpoints = true;
+        blk_req.config.strict_ccd = true;
+        blk_req.config.spline_order = 5;
+        blk_req.config.retimer = gp::RetimerType::Toppra;
+        blk_req.config.acceleration_scale = 0.4;  // long braking distance right into blocker
+        const auto blk_res = planner.plan(blk_req);
+        if (blk_res.success) {
+            // If a trajectory is ever returned, it MUST preserve exact start velocity AND pass strict CCD.
+            EXPECT_EQ(blk_res.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+            EXPECT_LT((blk_res.trajectory.velocities.row(0).transpose() - blk_req.start_velocity).lpNorm<Eigen::Infinity>(), 1e-8);
+        } else {
+            EXPECT_FALSE(blk_res.reason.empty());
         }
     }
 }

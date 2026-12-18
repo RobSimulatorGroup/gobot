@@ -3694,7 +3694,7 @@ def test_toppra_retimer_analytic_bounds_and_step1_guards(simple_snapshot):
     np.testing.assert_allclose(t5.accelerations[0], 0.0, atol=1e-12)
     np.testing.assert_allclose(t5.accelerations[-1], 0.0, atol=1e-12)
 
-    # 4. Step-1 guards reject invalid retimer names, fixed dt, free endpoints, moving start, and replan().
+    # 4. Guards reject invalid retimer names, fixed dt, free endpoints, order-3 start_acceleration, and replan() (Step 2b-2).
     with pytest.raises(ValueError, match="retimer"):
         SolverConfig(retimer="unknown")
     with pytest.raises(ValueError, match="stop_at_endpoints"):
@@ -3705,8 +3705,8 @@ def test_toppra_retimer_analytic_bounds_and_step1_guards(simple_snapshot):
         SolverConfig(retimer="toppra", stop_at_endpoints=True, retime=False)
 
     cfg_toppra = SolverConfig(waypoints=8, stop_at_endpoints=True, strict_ccd=True, retimer="toppra")
-    with pytest.raises(ValueError, match="stationary start"):
-        MotionPlanRequest([0.0, 0.0, 0.0], [0.1, 0.0, 0.0], start_velocity=[0.1, 0.0, 0.0], config=cfg_toppra)
+    with pytest.raises(ValueError, match="start_acceleration"):
+        MotionPlanRequest([0.0, 0.0, 0.0], [0.1, 0.0, 0.0], start_acceleration=[0.1, 0.0, 0.0], config=cfg_toppra)
 
     world = PlanningWorld.from_snapshot(simple_snapshot, {"planning": "base"})
     planner = MotionPlanner(world, backend="coal")
@@ -4016,6 +4016,164 @@ def test_toppra_step2a2_curved_dense_damped_and_diagnostics(panda_snapshot):
     assert raw_fb["diagnostics"]["used_fallback"] is True
     assert bool(raw_fb["diagnostics"]["fallback_reason"])
     _assert_diag_consistent(raw_fb["diagnostics"])
+
+
+def test_toppra_step2b1_moving_start_head_blend_and_junction_ccd(panda_snapshot):
+    from gobot import _coal_native as cn
+    from gobot.planning import has_toppra_retimer, retime_trajectory
+    from gobot.planning.retime import check_trajectory_bounds
+
+    if not has_toppra_retimer():
+        pytest.skip("Built with GOB_BUILD_TOPPRA=OFF")
+
+    snapshot, (start_xyz, goal_xyz, _) = panda_snapshot
+    ignored = [
+        (("panda", a), ("panda", b))
+        for a, b in (("panda_link0", "panda_link2"), ("panda_link4", "panda_link6"), ("panda_link7", "panda_hand"))
+    ]
+    world = PlanningWorld.from_snapshot(snapshot, {"panda": "panda_link0"}, ignored_link_pairs=ignored)
+    world.set_jerk_limits(np.minimum(world.jerk_limits, 150.0))
+    planner = MotionPlanner(world, backend="coal")
+
+    down = np.diag([-1.0, 1.0, -1.0]).astype(np.float64)
+    seed = np.array([0.0, -0.5, 0.0, -2.0, 0.0, 1.5, -2.3], dtype=np.float64)
+    ik_s = planner.solve_ik(
+        [PoseConstraint(("panda", "panda_hand"), start_xyz, down, 1e-4, 1e-2)],
+        seed=world.initial_positions, num_seeds=4, margin=0.002, world_margin=0.002,
+    )
+    ik_g = planner.solve_ik(
+        [PoseConstraint(("panda", "panda_hand"), goal_xyz, down, 1e-4, 1e-2)],
+        seed=seed, num_seeds=4, margin=0.002, world_margin=0.002,
+    )
+    assert ik_s.success and ik_g.success
+
+    # Obtain a real collision-free curved 7-DOF Panda path.
+    base_res = planner.plan(
+        MotionPlanRequest(
+            ik_s.positions, ik_g.positions,
+            config=SolverConfig(
+                waypoints=14, margin=0.002, world_margin=0.002,
+                stop_at_endpoints=True, first_feasible=False, strict_ccd=True,
+                spline_order=5, retimer="builtin",
+            ),
+        )
+    )
+    assert base_res.success, base_res.reason
+    wp = base_res.trajectory.positions
+    dedup = [wp[0]]
+    for row in wp[1:]:
+        if np.linalg.norm(row - dedup[-1]) > 1e-12:
+            dedup.append(row)
+    wp_clean = np.asarray(dedup, dtype=np.float64)
+    d0 = wp_clean[1] - wp_clean[0]
+    u0 = d0 / np.linalg.norm(d0)
+    # Build an orthogonal 7-DOF direction for transverse testing.
+    ortho = np.zeros(7, dtype=np.float64)
+    ortho[np.argmin(np.abs(u0))] = 1.0
+    ortho = ortho - np.dot(ortho, u0) * u0
+    ortho /= np.linalg.norm(ortho)
+
+    vm = world.velocity_limits * 0.75
+    am = world.acceleration_limits * 0.75
+    jm = world.jerk_limits * 0.75
+    lo = world.lower_limits
+    hi = world.upper_limits
+
+    # 1. Direct retiming with aligned, transverse, reversing v0 and non-zero a0 (order 3 & order 5).
+    cases = [
+        ("aligned", 0.6 * u0, 0.8 * u0),
+        ("transverse", 0.4 * ortho, -0.6 * ortho),
+        ("reversing", -0.5 * u0, -0.5 * u0),
+        ("zero_v_nonzero_a", np.zeros(7, dtype=np.float64), 1.0 * u0),
+    ]
+    for name, v0, a0 in cases:
+        for order in (3, 5):
+            a_arg = a0 if order == 5 else None
+            if name == "zero_v_nonzero_a" and order == 3:
+                continue
+            raw = cn.retime_toppra_with_diagnostics(
+                wp_clean, vm, am, True, None, jm if order == 5 else None, order, lo, hi, v0, a_arg
+            )
+            diag = raw["diagnostics"]
+            assert (diag["solve_path"] == "step1_fallback_order5") == diag["used_fallback"] == bool(diag["fallback_reason"])
+
+            traj = retime_trajectory(
+                wp_clean, vm, am, stop_at_endpoints=True,
+                jerk_limits=jm if order == 5 else None,
+                spline_order=order, start_velocity=v0, start_acceleration=a_arg,
+                lower_limits=lo, upper_limits=hi, retimer="toppra",
+            )
+            np.testing.assert_allclose(traj.positions[0], wp_clean[0], atol=1e-11)
+            np.testing.assert_allclose(traj.velocities[0], v0, atol=1e-11)
+            np.testing.assert_allclose(traj.velocities[-1], 0.0, atol=1e-11)
+            if order == 5:
+                np.testing.assert_allclose(traj.accelerations[0], a0, atol=1e-11)
+                np.testing.assert_allclose(traj.accelerations[-1], 0.0, atol=1e-11)
+
+            # Junction continuity check at knot 1 (C^1 for order=3, C^2 for order=5).
+            t1 = float(traj.times[1])
+            eps = min(1e-7, 0.25 * t1, 0.25 * float(traj.times[2] - t1))
+            pl, vl, al = traj.sample(t1 - eps)
+            pr, vr, ar = traj.sample(t1 + eps)
+            np.testing.assert_allclose(pl, pr, atol=1e-5, err_msg=f"{name} order={order} pos jump")
+            np.testing.assert_allclose(vl, vr, atol=1e-4, err_msg=f"{name} order={order} vel jump")
+            if order == 5:
+                np.testing.assert_allclose(al, ar, atol=1e-3, err_msg=f"{name} order={order} acc jump")
+
+            ok_b, err_b, _ = check_trajectory_bounds(
+                traj, vm, am, lower_limits=lo, upper_limits=hi, jerk_limits=jm, check_jerk=(order == 5)
+            )
+            assert ok_b, f"{name} order={order}: {err_b}"
+
+    # 2. Infeasible moving starts raise ValueError deterministically.
+    v_at_max = np.zeros(7, dtype=np.float64)
+    v_at_max[0] = vm[0]
+    a_out = np.zeros(7, dtype=np.float64)
+    a_out[0] = 1.0
+    with pytest.raises(ValueError):
+        retime_trajectory(
+            wp_clean, vm, am, stop_at_endpoints=True, jerk_limits=jm, spline_order=5,
+            start_velocity=v_at_max, start_acceleration=a_out, lower_limits=lo, upper_limits=hi, retimer="toppra",
+        )
+    # Insufficient braking distance before joint limit.
+    wp_wall = wp_clean.copy()
+    wp_wall[0, 0] = lo[0] + 0.01
+    v_into_wall = np.zeros(7, dtype=np.float64)
+    v_into_wall[0] = -1.5
+    with pytest.raises(ValueError):
+        retime_trajectory(
+            wp_wall, vm, am, stop_at_endpoints=True, jerk_limits=jm, spline_order=5,
+            start_velocity=v_into_wall, lower_limits=lo, upper_limits=hi, retimer="toppra",
+        )
+
+    # 3. End-to-end 7-DOF Panda MotionPlanner.plan() with moving start, obstacle, and strict CCD.
+    for order in (3, 5):
+        v_start = 0.5 * u0
+        a_start = (0.6 * u0) if order == 5 else None
+        req = MotionPlanRequest(
+            ik_s.positions, ik_g.positions,
+            start_velocity=v_start,
+            start_acceleration=a_start,
+            config=SolverConfig(
+                waypoints=14, margin=0.002, world_margin=0.002,
+                stop_at_endpoints=True, first_feasible=False, strict_ccd=True,
+                spline_order=order, retimer="toppra",
+            ),
+        )
+        res = planner.plan(req)
+        assert res.success, f"Panda moving plan order={order}: {res.reason}"
+        np.testing.assert_allclose(res.trajectory.velocities[0], v_start, atol=1e-8)
+        if order == 5:
+            np.testing.assert_allclose(res.trajectory.accelerations[0], a_start, atol=1e-8)
+        ok_b, err_b, _ = check_trajectory_bounds(
+            res.trajectory, world.velocity_limits, world.acceleration_limits,
+            lower_limits=lo, upper_limits=hi, jerk_limits=world.jerk_limits, check_jerk=(order == 5),
+        )
+        assert ok_b, f"Panda moving bounds order={order}: {err_b}"
+        ok_c, err_c = world.validate_trajectory(
+            res.trajectory, margin=0.002, world_margin=0.002, strict_ccd=True, verify_original=True
+        )
+        assert ok_c, f"Panda moving CCD order={order}: {err_c}"
 
 
 def test_coal_native_abi_layout_singleton_and_mesh_lifecycle(simple_snapshot):

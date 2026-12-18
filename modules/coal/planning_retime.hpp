@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -54,6 +55,21 @@ namespace retime_detail {
 
 void hermite_segment_peaks(const double* d, const double* v0, const double* v1,
                            int J, double h, double* max_v, double* max_a);
+
+// Certified feasible cubic Hermite segment duration search (returns nullopt if infeasible).
+std::optional<double> find_feasible_hermite_dt(
+    const double* d, const double* v0, const double* v1,
+    int J, const Eigen::VectorXd& vmax, const Eigen::VectorXd& amax,
+    const double* p0 = nullptr, const double* p1 = nullptr,
+    const Eigen::VectorXd* lower_limits = nullptr, const Eigen::VectorXd* upper_limits = nullptr);
+
+// Certified feasible quintic Hermite segment duration search (handles non-zero fixed v0, a0).
+std::optional<double> find_feasible_quintic_dt(
+    const double* p0, const double* v0, const double* a0,
+    const double* p1, const double* v1, const double* a1,
+    int J, const Eigen::VectorXd& vmax, const Eigen::VectorXd& amax, const Eigen::VectorXd& jmax,
+    double h_hint,
+    const Eigen::VectorXd* lower_limits = nullptr, const Eigen::VectorXd* upper_limits = nullptr);
 
 TrajectoryNative retime_candidate(const RowMatrixXd& positions,
                                   const Eigen::VectorXd& velocity_limits,
@@ -141,7 +157,9 @@ ToppraRetimeOutput retime_candidate_toppra(
     const Eigen::VectorXd* jerk_limits = nullptr,
     int spline_order = 3,
     const Eigen::VectorXd* lower_limits = nullptr,
-    const Eigen::VectorXd* upper_limits = nullptr);
+    const Eigen::VectorXd* upper_limits = nullptr,
+    const Eigen::VectorXd* start_velocity = nullptr,
+    const Eigen::VectorXd* start_acceleration = nullptr);
 
 TrajectoryNative retime_trajectory(const RowMatrixXd& positions,
                                    const Eigen::VectorXd& velocity_limits,

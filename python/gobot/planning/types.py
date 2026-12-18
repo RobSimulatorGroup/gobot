@@ -102,7 +102,7 @@ class SolverConfig:
                 raise ValueError("retimer='toppra' requires free timing (dt=None, retime=True)")
             if not self.stop_at_endpoints:
                 raise ValueError(
-                    "retimer='toppra' requires stop_at_endpoints=True in Step 1 (stationary start and end)"
+                    "retimer='toppra' requires stop_at_endpoints=True (stationary goal; explicit moving start is supported)"
                 )
 
     @property
@@ -161,13 +161,6 @@ class MotionPlanRequest:
             _validate_manifold_constraints(self.manifold_constraints)
         if self.start_acceleration is not None and self.config.spline_order != 5:
             raise ValueError("start_acceleration is only supported when config.spline_order == 5")
-        if self.config.retimer == "toppra" and (
-            self.start_velocity is not None or self.start_acceleration is not None
-        ):
-            raise ValueError(
-                "retimer='toppra' supports stationary start only in Step 1 "
-                "(start_velocity=None, start_acceleration=None)"
-            )
 
 
 @dataclass(frozen=True)

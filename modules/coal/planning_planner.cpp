@@ -1,4 +1,5 @@
 #include "planning_planner.hpp"
+#include "planning_scurve.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -8,7 +9,7 @@
 
 namespace gobot::planning {
 
-void validate_toppra_config(const SolverConfigNative& cfg, bool has_start_bc) {
+void validate_toppra_config(const SolverConfigNative& cfg, bool /*has_start_bc*/) {
     if (cfg.retimer != RetimerType::Toppra) return;
     if (!gobot_planning_has_toppra()) {
         throw std::runtime_error("TOPP-RA retimer is unavailable (built with GOB_BUILD_TOPPRA=OFF)");
@@ -18,11 +19,7 @@ void validate_toppra_config(const SolverConfigNative& cfg, bool has_start_bc) {
     }
     if (!cfg.stop_at_endpoints) {
         throw std::invalid_argument(
-            "retimer='toppra' requires stop_at_endpoints=True in Step 1 (stationary start and end)");
-    }
-    if (has_start_bc) {
-        throw std::invalid_argument(
-            "retimer='toppra' supports stationary start only in Step 1 (start_velocity=None, start_acceleration=None)");
+            "retimer='toppra' requires stop_at_endpoints=True (stationary goal; explicit moving start is supported)");
     }
 }
 
@@ -347,7 +344,8 @@ FinalizeResultNative finalize_trajectory(
             if (cfg.retimer == RetimerType::Toppra) {
                 try {
                     auto toppra_out = retime_candidate_toppra(
-                        positions, vmax, amax, cfg.stop_at_endpoints, &knot_scales, &jmax, spline_order, &lo, &hi);
+                        positions, vmax, amax, cfg.stop_at_endpoints, &knot_scales, &jmax, spline_order, &lo, &hi,
+                        start_velocity, start_acceleration);
                     traj = std::move(toppra_out.trajectory);
                     toppra_wp_map = std::move(toppra_out.waypoint_indices);
                     toppra_seg_map = std::move(toppra_out.segment_to_input_seg);
@@ -471,23 +469,49 @@ FinalizeResultNative finalize_trajectory(
             }
         }
 
-        // If segment 0 failed under a fixed non-zero start_velocity due to Hermite overshoot,
-        // try inserting a minimum-distance constant-deceleration braking knot right after q0
-        // (optionally blended laterally toward q1) so segment 0 stops cleanly and segment 1 turns from v=0.
+        // If segment 0 failed under a fixed non-zero start_velocity/start_acceleration due to Hermite overshoot,
+        // try inserting a minimum-distance braking knot right after q0 (optionally blended laterally toward q1)
+        // so segment 0 stops cleanly and segment 1 turns from v=0. Uses 3rd-order S-curve braking distance for
+        // spline_order == 5 when finite jerk limits are active.
+        const bool has_moving_start_bc =
+            (start_velocity != nullptr && start_velocity->squaredNorm() > 1e-12) ||
+            (start_acceleration != nullptr && start_acceleration->squaredNorm() > 1e-12);
         if (lock_knot0 && !tried_seg0_brake && !has_dt && !has_manifold &&
-            start_velocity != nullptr && start_velocity->squaredNorm() > 1e-12 &&
+            has_moving_start_bc &&
             last_bad_segs.count(0) > 0 && T < 512 && refine < max_refine_rounds) {
             tried_seg0_brake = true;
             double t_brake = 0.0;
-            for (int j = 0; j < J; ++j) {
-                if (std::isfinite(amax(j)) && amax(j) > 1e-9) {
-                    t_brake = std::max(t_brake, std::abs((*start_velocity)(j)) / amax(j));
+            Eigen::VectorXd d_brake = Eigen::VectorXd::Zero(J);
+            if (spline_order == 5) {
+                for (int j = 0; j < J; ++j) {
+                    const double vj = (start_velocity != nullptr) ? (*start_velocity)(j) : 0.0;
+                    const double aj = (start_acceleration != nullptr) ? (*start_acceleration)(j) : 0.0;
+                    if (std::abs(vj) <= 1e-12 && std::abs(aj) <= 1e-12) continue;
+                    const double sgn = (std::abs(vj) > 1e-12) ? ((vj > 0.0) ? 1.0 : -1.0)
+                                                              : ((aj > 0.0) ? 1.0 : -1.0);
+                    if (std::isfinite(amax(j)) && amax(j) > 1e-9 &&
+                        std::isfinite(jmax(j)) && jmax(j) > 1e-9) {
+                        const auto br = compute_braking_distance_scurve(
+                            std::abs(vj), sgn * aj, 0.0, amax(j), jmax(j));
+                        d_brake(j) = sgn * br.distance;
+                        t_brake = std::max(t_brake, br.duration);
+                    } else if (std::isfinite(amax(j)) && amax(j) > 1e-9) {
+                        const double tj = std::abs(vj) / amax(j);
+                        d_brake(j) = 0.5 * tj * vj;
+                        t_brake = std::max(t_brake, tj);
+                    }
                 }
+            } else if (start_velocity != nullptr) {
+                for (int j = 0; j < J; ++j) {
+                    if (std::isfinite(amax(j)) && amax(j) > 1e-9) {
+                        t_brake = std::max(t_brake, std::abs((*start_velocity)(j)) / amax(j));
+                    }
+                }
+                d_brake = 0.5 * t_brake * (*start_velocity);
             }
             if (t_brake > 1e-4) {
                 const Eigen::VectorXd q0 = positions.row(0).transpose();
                 const Eigen::VectorXd q1 = positions.row(1).transpose();
-                const Eigen::VectorXd d_brake = 0.5 * t_brake * (*start_velocity);
                 const double betas[4] = {0.25, 0.5, 0.0, 0.75};
                 for (double beta : betas) {
                     Eigen::VectorXd q_mid = q0 + d_brake + beta * (q1 - q0);

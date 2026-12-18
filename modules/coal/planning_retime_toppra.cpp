@@ -569,6 +569,7 @@ SubPathResult solve_curved_jerk_subpath_or_fallback(
     const Eigen::VectorXd& velocity_limits,
     const Eigen::VectorXd& acceleration_limits,
     const Eigen::VectorXd& safe_jmax,
+    double sd_start,
     SubPathResult&& step1_out) {
     const int m = sub_end - sub_start + 1;
     const int J = static_cast<int>(dedup_q[0].size());
@@ -780,6 +781,7 @@ SubPathResult solve_curved_jerk_subpath_or_fallback(
     const double t_est = std::max(raw_ts(G - 1), 1e-4);
     const double dt_nom = std::clamp(t_est / 140.0, 0.0015, 0.015);
     constexpr int kMaxRefineIters = 4;
+    double brake_aggr = 1.0;
 
     for (int refine_iter = 0; refine_iter < kMaxRefineIters; ++refine_iter) {
         // Recompute v_cap and conservative per-interval braking margins (a_dec_seg, j_dec_seg).
@@ -795,7 +797,7 @@ SubPathResult solve_curved_jerk_subpath_or_fallback(
             if (vc > 0.0 && compute_acc_bounds(sg, vc, hint, true, av_lo, av_hi)) {
                 ad = std::min(ad, std::max(1e-6, -av_lo));
             }
-            ad *= 0.94;
+            ad *= 0.94 * brake_aggr;
 
             auto eval_j_margin = [&](double a_try) -> double {
                 double jm = j_static[static_cast<size_t>(g)];
@@ -832,7 +834,8 @@ SubPathResult solve_curved_jerk_subpath_or_fallback(
                 jd = eval_j_margin(ad);
             }
             a_dec_pt[static_cast<size_t>(g)] = std::max(1e-6, ad);
-            j_dec_pt[static_cast<size_t>(g)] = std::max(0.05 * j_static[static_cast<size_t>(g)], 0.92 * jd);
+            j_dec_pt[static_cast<size_t>(g)] =
+                std::max(0.05 * j_static[static_cast<size_t>(g)], 0.92 * brake_aggr * jd);
         }
         if (max_v_cap <= 1e-9) {
             last_fail_reason = "velocity ceiling collapsed during local refinement";
@@ -864,21 +867,24 @@ SubPathResult solve_curved_jerk_subpath_or_fallback(
         // Uses exact local stopping early-exit: once (v1, a1) can stop cleanly to (0, 0) within
         // [s1, grid[gm]] using ONLY the braking bounds on [g1..gm-1], distant corners beyond gm
         // cannot constrain (v1, a1).
-        auto is_state_braking_safe = [&](double s1, double v1, double a1, int g1) -> bool {
+        auto is_state_braking_safe = [&](double s1, double v1, double a1, int g1,
+                                         double j_local_cap = std::numeric_limits<double>::infinity()) -> bool {
             if (v1 < 0.0) return false;
+            const double j_init = std::min(j_dec_seg[static_cast<size_t>(g1)], j_local_cap);
+            if (j_init <= 1e-9) return false;
             const auto br0 = compute_braking_distance_scurve(
-                v1, a1, 0.0, a_dec_seg[static_cast<size_t>(g1)], j_dec_seg[static_cast<size_t>(g1)]);
+                v1, a1, 0.0, a_dec_seg[static_cast<size_t>(g1)], j_init);
             if (!br0.feasible) return false;
             const double d_zero_lb = br0.distance;
 
             double s_ramp = 0.0;
             if (a1 > 0.0) {
-                const double t0 = a1 / std::max(j_dec_seg[static_cast<size_t>(g1)], 1e-9);
+                const double t0 = a1 / std::max(j_init, 1e-9);
                 s_ramp = v1 * t0 + (1.0 / 3.0) * a1 * t0 * t0;
             }
 
             double a_run = a_dec_seg[static_cast<size_t>(g1)];
-            double j_run = j_dec_seg[static_cast<size_t>(g1)];
+            double j_run = j_init;
             for (int gm = g1 + 1; gm < G; ++gm) {
                 a_run = std::min(a_run, a_dec_seg[static_cast<size_t>(gm - 1)]);
                 j_run = std::min(j_run, j_dec_seg[static_cast<size_t>(gm - 1)]);
@@ -920,9 +926,25 @@ SubPathResult solve_curved_jerk_subpath_or_fallback(
         };
 
         // Stage 2b: Forward state-aware (v_s, a_s) rollout with bracket-then-bisect jerk search.
+        // For moving-start tails (sd_start > 0), clamp/bisect initial speed v_init so (s=0, v_init, a=0)
+        // is guaranteed braking-safe against every ahead corner and the terminal stop at s = total_s.
+        double v_init = 0.0;
+        if (sd_start > 0.0) {
+            v_init = std::min(sd_start, v_cap[0]);
+            if (v_init > 0.0 && !is_state_braking_safe(0.0, v_init, 0.0, 0)) {
+                double lo_v = 0.0;
+                double hi_v = v_init;
+                for (int it = 0; it < 16; ++it) {
+                    const double mid = 0.5 * (lo_v + hi_v);
+                    if (is_state_braking_safe(0.0, mid, 0.0, 0)) lo_v = mid;
+                    else hi_v = mid;
+                }
+                v_init = 0.99 * lo_v;
+            }
+        }
         std::vector<RolloutPoint> roll;
         roll.reserve(320);
-        roll.push_back({0.0, 0.0, 0.0, 0.0, 0.0});
+        roll.push_back({0.0, 0.0, v_init, 0.0, 0.0});
 
         int g_cur = 0;
         int stall_steps = 0;
@@ -982,7 +1004,11 @@ SubPathResult solve_curved_jerk_subpath_or_fallback(
                     v1 = std::max(0.0, v1);
                     const double s1_clamped = std::min(s1, total_s);
                     const int g1 = locate_grid(s1_clamped, g_cur);
-                    if (s1_clamped < total_s - 1e-12 && v1 > interp_v_cap(s1_clamped, g1) * (1.0 + 1e-6)) {
+                    // On falling v_cap intervals (v_cap[g+1] < v_cap[g]), allow the concave C^2 braking
+                    // curve up to v_cap[g] inside [s_g, s_{g+1}] while is_state_braking_safe enforces
+                    // reaching <= v_cap[g+1] by s_{g+1} and exact acc/jerk bounds are checked at s1.
+                    const double v_cell_cap1 = std::max(v_cap[static_cast<size_t>(g1)], interp_v_cap(s1_clamped, g1));
+                    if (s1_clamped < total_s - 1e-12 && v1 > v_cell_cap1 * (1.0 + 1e-6)) {
                         return false;
                     }
                     double al1 = 0.0, ah1 = 0.0, jl1 = 0.0, jh1 = 0.0;
@@ -990,11 +1016,18 @@ SubPathResult solve_curved_jerk_subpath_or_fallback(
                     if (a1 < al1 - 1e-9 || a1 > ah1 + 1e-9) return false;
                     if (!compute_jerk_bounds(s1_clamped, v1, a1, hint, jl1, jh1)) return false;
                     if (j_cand < jl1 - 1e-6 || j_cand > jh1 + 1e-6) return false;
-                    // Recursive-feasibility invariant: preserve at least j_dec_seg[g1] ramp-down/up
-                    // authority so the braking maneuver checked in is_state_braking_safe stays realizable.
+                    // Recursive-feasibility check: measure actual available recovery jerk (-jl1 for a1>0,
+                    // jh1 for a1<0) and pass it directly into is_state_braking_safe so braking stays
+                    // conservatively certified without falsely rejecting safe interior deceleration.
                     const double j_req = j_dec_seg[static_cast<size_t>(g1)];
-                    if (a1 > 1e-9 && -jl1 < j_req * (1.0 - 1e-6)) return false;
-                    if (a1 < -1e-9 && jh1 < j_req * (1.0 - 1e-6)) return false;
+                    double j_local_cap = j_req;
+                    if (a1 > 1e-9) {
+                        if (-jl1 < 0.15 * j_req) return false;
+                        j_local_cap = std::min(j_req, -jl1);
+                    } else if (a1 < -1e-9) {
+                        if (jh1 < 0.15 * j_req) return false;
+                        j_local_cap = std::min(j_req, jh1);
+                    }
 
                     // Midpoint continuous guard (prevents intra-step acc/jerk spikes on tight bends).
                     double sm = 0.0, vm = 0.0, am = 0.0;
@@ -1003,7 +1036,8 @@ SubPathResult solve_curved_jerk_subpath_or_fallback(
                     vm = std::max(0.0, vm);
                     const double sm_clamped = std::min(sm, total_s);
                     const int gm = locate_grid(sm_clamped, g_cur);
-                    if (sm_clamped < total_s - 1e-12 && vm > interp_v_cap(sm_clamped, gm) * (1.0 + 1e-5)) {
+                    const double v_cell_capm = std::max(v_cap[static_cast<size_t>(gm)], interp_v_cap(sm_clamped, gm));
+                    if (sm_clamped < total_s - 1e-12 && vm > v_cell_capm * (1.0 + 1e-5)) {
                         return false;
                     }
                     double alm = 0.0, ahm = 0.0, jlm = 0.0, jhm = 0.0;
@@ -1012,7 +1046,7 @@ SubPathResult solve_curved_jerk_subpath_or_fallback(
                     if (!compute_jerk_bounds(sm_clamped, vm, am, hint, jlm, jhm)) return false;
                     if (j_cand < jlm - 1e-6 || j_cand > jhm + 1e-6) return false;
 
-                    return is_state_braking_safe(s1_clamped, v1, a1, g1);
+                    return is_state_braking_safe(s1_clamped, v1, a1, g1, j_local_cap);
                 };
 
                 // Critically damped ceiling tracking: when cruising near v_cap(s) with small |a|,
@@ -1202,9 +1236,14 @@ SubPathResult solve_curved_jerk_subpath_or_fallback(
 
         if (!rollout_ok) {
             if (refine_iter + 1 < kMaxRefineIters) {
+                // Back off braking aggressiveness so look-ahead brakes earlier and gentler into
+                // tight corners, plus widen upstream ceiling tightening around fail_s.
+                brake_aggr *= 0.78;
                 const int gf = locate_grid(fail_s, 0);
-                for (int g = std::max(1, gf - 4); g <= std::min(G - 2, gf + 4); ++g) {
-                    v_mult[static_cast<size_t>(g)] *= 0.78;
+                const int g_lo_tight = std::max(0, gf - 12);
+                const int g_hi_tight = std::min(G - 2, gf + 4);
+                for (int g = g_lo_tight; g <= g_hi_tight; ++g) {
+                    v_mult[static_cast<size_t>(g)] *= 0.88;
                 }
                 continue;
             }
@@ -1227,7 +1266,7 @@ SubPathResult solve_curved_jerk_subpath_or_fallback(
         for (int i = 0; i < m; ++i) {
             SCurveState st;
             if (i == 0) {
-                st = {0.0, 0.0, 0.0, 0.0};
+                st = {0.0, 0.0, v_init, 0.0};
             } else if (i == m - 1) {
                 st = {roll.back().t, total_s, 0.0, 0.0};
             } else {
@@ -1321,9 +1360,11 @@ SubPathResult solve_curved_jerk_subpath_or_fallback(
             }
             if (i + 1 < K) seg_map[static_cast<size_t>(i)] = kn.input_seg;
         }
-        traj.velocities.row(0).setZero();
+        if (v_init <= 1e-12) {
+            traj.velocities.row(0).setZero();
+            traj.accelerations.row(0).setZero();
+        }
         traj.velocities.row(K - 1).setZero();
-        traj.accelerations.row(0).setZero();
         traj.accelerations.row(K - 1).setZero();
 
         // Continuous Bernstein peak certification on every emitted quintic segment.
@@ -1406,6 +1447,66 @@ SubPathResult solve_curved_jerk_subpath_or_fallback(
     return std::move(step1_out);
 }
 
+toppra::GeometricPathPtr build_subpath_geom_path(
+    const std::vector<Eigen::VectorXd>& dedup_q,
+    const std::vector<double>& dedup_scale,
+    int sub_start,
+    int sub_end,
+    toppra::Vectors& q_sub,
+    toppra::Vector& s_sub,
+    bool& has_interior_damping,
+    const Eigen::VectorXd* start_tangent = nullptr) {
+    const int m = sub_end - sub_start + 1;
+    q_sub.resize(static_cast<size_t>(m));
+    s_sub.resize(m);
+    s_sub(0) = 0.0;
+    q_sub[0] = dedup_q[static_cast<size_t>(sub_start)];
+    for (int i = 1; i < m; ++i) {
+        q_sub[static_cast<size_t>(i)] = dedup_q[static_cast<size_t>(sub_start + i)];
+        const double ds = (q_sub[static_cast<size_t>(i)] - q_sub[static_cast<size_t>(i - 1)]).norm();
+        s_sub(i) = s_sub(i - 1) + std::max(ds, 1e-12);
+    }
+
+    has_interior_damping = false;
+    for (int i = 1; i < m - 1; ++i) {
+        if (dedup_scale[static_cast<size_t>(sub_start + i)] < 1.0 - 1e-12) {
+            has_interior_damping = true;
+            break;
+        }
+    }
+
+    if (!has_interior_damping) {
+        toppra::BoundaryCond bc0 = (start_tangent != nullptr)
+            ? toppra::BoundaryCond(1, *start_tangent)
+            : toppra::BoundaryCond("natural");
+        toppra::BoundaryCondFull bc{bc0, toppra::BoundaryCond("natural")};
+        return std::make_shared<toppra::PiecewisePolyPath>(
+            toppra::PiecewisePolyPath::CubicSpline(q_sub, s_sub, bc));
+    }
+
+    // Shape-preserving / chord-weighted tangents scaled by knot_velocity_scales to pull
+    // overshooting curves back toward collision-free straight chords.
+    toppra::Vectors t_sub(static_cast<size_t>(m));
+    std::vector<double> bp(static_cast<size_t>(m));
+    for (int i = 0; i < m; ++i) bp[static_cast<size_t>(i)] = s_sub(i);
+
+    t_sub[0] = (q_sub[1] - q_sub[0]) / (s_sub(1) - s_sub(0));
+    t_sub[static_cast<size_t>(m - 1)] =
+        (q_sub[static_cast<size_t>(m - 1)] - q_sub[static_cast<size_t>(m - 2)]) /
+        (s_sub(m - 1) - s_sub(m - 2));
+    for (int i = 1; i < m - 1; ++i) {
+        const double ds_prev = s_sub(i) - s_sub(i - 1);
+        const double ds_next = s_sub(i + 1) - s_sub(i);
+        const Eigen::VectorXd d_prev = (q_sub[static_cast<size_t>(i)] - q_sub[static_cast<size_t>(i - 1)]) / ds_prev;
+        const Eigen::VectorXd d_next = (q_sub[static_cast<size_t>(i + 1)] - q_sub[static_cast<size_t>(i)]) / ds_next;
+        Eigen::VectorXd tang = (ds_next * d_prev + ds_prev * d_next) / (ds_prev + ds_next);
+        tang *= dedup_scale[static_cast<size_t>(sub_start + i)];
+        t_sub[static_cast<size_t>(i)] = std::move(tang);
+    }
+    return std::make_shared<toppra::PiecewisePolyPath>(
+        toppra::PiecewisePolyPath::CubicHermiteSpline(q_sub, t_sub, bp));
+}
+
 SubPathResult solve_toppra_subpath(
     const std::vector<Eigen::VectorXd>& dedup_q,
     const std::vector<double>& dedup_scale,
@@ -1418,8 +1519,10 @@ SubPathResult solve_toppra_subpath(
     const Eigen::VectorXd& safe_amax,
     const Eigen::VectorXd& safe_jmax,
     int spline_order,
-    double max_sdot_sq) {
-    if (spline_order == 5) {
+    double max_sdot_sq,
+    double sd_start = 0.0,
+    const Eigen::VectorXd* start_tangent = nullptr) {
+    if (spline_order == 5 && sd_start <= 0.0 && start_tangent == nullptr) {
         SubPathResult scurve_out;
         if (try_solve_collinear_scurve_subpath(
                 dedup_q, dedup_scale, dedup_seg_to_input_seg, sub_start, sub_end,
@@ -1430,54 +1533,12 @@ SubPathResult solve_toppra_subpath(
     const int m = sub_end - sub_start + 1;
     const int J = static_cast<int>(dedup_q[0].size());
 
-    toppra::Vectors q_sub(static_cast<size_t>(m));
-    toppra::Vector s_sub(m);
-    s_sub(0) = 0.0;
-    q_sub[0] = dedup_q[static_cast<size_t>(sub_start)];
-    for (int i = 1; i < m; ++i) {
-        q_sub[static_cast<size_t>(i)] = dedup_q[static_cast<size_t>(sub_start + i)];
-        const double ds = (q_sub[static_cast<size_t>(i)] - q_sub[static_cast<size_t>(i - 1)]).norm();
-        s_sub(i) = s_sub(i - 1) + std::max(ds, 1e-12);
-    }
-    const double total_s = s_sub(m - 1);
-
-    // Check if any interior knot in this sub-path has damping applied by finalize_trajectory.
+    toppra::Vectors q_sub;
+    toppra::Vector s_sub;
     bool has_interior_damping = false;
-    for (int i = 1; i < m - 1; ++i) {
-        if (dedup_scale[static_cast<size_t>(sub_start + i)] < 1.0 - 1e-12) {
-            has_interior_damping = true;
-            break;
-        }
-    }
-
-    toppra::GeometricPathPtr geom_path;
-    if (!has_interior_damping) {
-        toppra::BoundaryCondFull bc{toppra::BoundaryCond("natural"), toppra::BoundaryCond("natural")};
-        geom_path = std::make_shared<toppra::PiecewisePolyPath>(
-            toppra::PiecewisePolyPath::CubicSpline(q_sub, s_sub, bc));
-    } else {
-        // Shape-preserving / chord-weighted tangents scaled by knot_velocity_scales to pull
-        // overshooting curves back toward collision-free straight chords.
-        toppra::Vectors t_sub(static_cast<size_t>(m));
-        std::vector<double> bp(static_cast<size_t>(m));
-        for (int i = 0; i < m; ++i) bp[static_cast<size_t>(i)] = s_sub(i);
-
-        t_sub[0] = (q_sub[1] - q_sub[0]) / (s_sub(1) - s_sub(0));
-        t_sub[static_cast<size_t>(m - 1)] =
-            (q_sub[static_cast<size_t>(m - 1)] - q_sub[static_cast<size_t>(m - 2)]) /
-            (s_sub(m - 1) - s_sub(m - 2));
-        for (int i = 1; i < m - 1; ++i) {
-            const double ds_prev = s_sub(i) - s_sub(i - 1);
-            const double ds_next = s_sub(i + 1) - s_sub(i);
-            const Eigen::VectorXd d_prev = (q_sub[static_cast<size_t>(i)] - q_sub[static_cast<size_t>(i - 1)]) / ds_prev;
-            const Eigen::VectorXd d_next = (q_sub[static_cast<size_t>(i + 1)] - q_sub[static_cast<size_t>(i)]) / ds_next;
-            Eigen::VectorXd tang = (ds_next * d_prev + ds_prev * d_next) / (ds_prev + ds_next);
-            tang *= dedup_scale[static_cast<size_t>(sub_start + i)];
-            t_sub[static_cast<size_t>(i)] = std::move(tang);
-        }
-        geom_path = std::make_shared<toppra::PiecewisePolyPath>(
-            toppra::PiecewisePolyPath::CubicHermiteSpline(q_sub, t_sub, bp));
-    }
+    toppra::GeometricPathPtr geom_path = build_subpath_geom_path(
+        dedup_q, dedup_scale, sub_start, sub_end, q_sub, s_sub, has_interior_damping, start_tangent);
+    const double total_s = s_sub(m - 1);
 
     // Construct a scalable waypoint-aligned grid so every original waypoint lands on an exact
     // gridpoint even when m > 160 (Review P2).
@@ -1521,7 +1582,19 @@ SubPathResult solve_toppra_subpath(
     algo.setInitialXBounds(toppra::Bound{0.0, max_sdot_sq});
     algo.setGridpoints(gridpoints);
 
-    const toppra::ReturnCode rc = algo.computePathParametrization(0.0, 0.0);
+    double eff_sd_start = std::max(0.0, sd_start);
+    toppra::ReturnCode rc = algo.computePathParametrization(eff_sd_start, 0.0);
+    if (rc != toppra::ReturnCode::OK && eff_sd_start > 0.0) {
+        const auto& cs = algo.getParameterizationData().controllable_sets;
+        if (cs.rows() > 0 && cs.cols() == 2 && std::isfinite(cs(0, 1)) && cs(0, 1) > 0.0) {
+            eff_sd_start = std::min(eff_sd_start, 0.995 * std::sqrt(cs(0, 1)));
+            rc = algo.computePathParametrization(eff_sd_start, 0.0);
+        }
+        if (rc != toppra::ReturnCode::OK) {
+            eff_sd_start = 0.0;
+            rc = algo.computePathParametrization(0.0, 0.0);
+        }
+    }
     if (rc != toppra::ReturnCode::OK) {
         throw std::runtime_error("TOPP-RA failed (code " + std::to_string(static_cast<int>(rc)) +
                                  "): " + algo.getErrorMessage());
@@ -1614,14 +1687,17 @@ SubPathResult solve_toppra_subpath(
         traj.velocities.row(i) = (qp_i * v_i).transpose();
     }
 
-    // Preserve exact endpoint positions and zero endpoint velocities (stationary start/end).
+    // Preserve exact endpoint positions; preserve moving tail entry velocity/acceleration when eff_sd_start > 0.
     traj.positions.row(0) = q_sub[0].transpose();
     traj.positions.row(K - 1) = q_sub[static_cast<size_t>(m - 1)].transpose();
-    traj.velocities.row(0).setZero();
+    const double v0_solved = std::sqrt(std::max(0.0, data.parametrization(0)));
+    if (eff_sd_start <= 0.0 || v0_solved <= 1e-12) {
+        traj.velocities.row(0).setZero();
+    }
     traj.velocities.row(K - 1).setZero();
 
     if (spline_order == 5) {
-        // Derive smooth C^2 interior knot accelerations across the emitted knots (zero at stationary endpoints).
+        // Derive smooth C^2 interior knot accelerations across the emitted knots.
         for (int i = 1; i < K - 1; ++i) {
             const double h_sum = std::max(traj.times(i + 1) - traj.times(i - 1), 1e-12);
             const Eigen::RowVectorXd a_i = (traj.velocities.row(i + 1) - traj.velocities.row(i - 1)) / h_sum;
@@ -1629,7 +1705,14 @@ SubPathResult solve_toppra_subpath(
                 traj.accelerations(i, j) = std::clamp(a_i(j), -safe_amax(j), safe_amax(j));
             }
         }
-        traj.accelerations.row(0).setZero();
+        if (eff_sd_start <= 0.0 || v0_solved <= 1e-12) {
+            traj.accelerations.row(0).setZero();
+        } else {
+            const Eigen::VectorXd qpp0 = geom_path->eval_single(s_sub(0), 2);
+            for (int j = 0; j < J; ++j) {
+                traj.accelerations(0, j) = std::clamp(qpp0(j) * v0_solved * v0_solved, -safe_amax(j), safe_amax(j));
+            }
+        }
         traj.accelerations.row(K - 1).setZero();
     } else {
         // Store averaged cubic Hermite segment-endpoint accelerations for diagnostic inspection.
@@ -1734,9 +1817,152 @@ SubPathResult solve_toppra_subpath(
             dedup_q, dedup_seg_to_input_seg, sub_start, sub_end,
             *geom_path, s_sub, data.gridpoints, raw_ts,
             velocity_limits, acceleration_limits, safe_jmax,
+            eff_sd_start,
             std::move(out));
     }
     return out;
+}
+
+struct HeadSolveResult {
+    bool feasible = false;
+    double h0 = 0.05;
+    Eigen::VectorXd a0_used;
+};
+
+// Solve the Head Hermite/quintic blend connecting fixed (q0, v0, a0) to finalized Tail entry (q1, v1, a1).
+// NEVER scales knot 0; strictly preserves user-supplied start_velocity and start_acceleration.
+HeadSolveResult solve_head_segment(
+    const Eigen::VectorXd& q0,
+    const Eigen::VectorXd& v0,
+    const Eigen::VectorXd& a0_fixed,
+    bool has_a0,
+    const Eigen::VectorXd& q1,
+    const Eigen::VectorXd& v1,
+    const Eigen::VectorXd& a1,
+    const Eigen::VectorXd& velocity_limits,
+    const Eigen::VectorXd& acceleration_limits,
+    const Eigen::VectorXd& safe_amax,
+    const Eigen::VectorXd& safe_jmax,
+    int spline_order,
+    const Eigen::VectorXd* lower_limits,
+    const Eigen::VectorXd* upper_limits) {
+    const int J = static_cast<int>(q0.size());
+    const Eigen::VectorXd dq0 = q1 - q0;
+    const double d0_norm = dq0.norm();
+    HeadSolveResult res;
+    res.a0_used = has_a0 ? a0_fixed : Eigen::VectorXd::Zero(J);
+
+    const double v_scale = std::max(0.5 * (v0.norm() + v1.norm()), 0.25);
+    const double min_a = std::max(safe_amax.minCoeff(), 1.0);
+    double h_hint = (d0_norm > 1e-9)
+        ? std::max(0.01, d0_norm / v_scale)
+        : std::max(0.05, 4.0 * std::max(v0.norm(), 0.1) / min_a);
+    res.h0 = h_hint;
+
+    if (spline_order == 3) {
+        auto h_opt = retime_detail::find_feasible_hermite_dt(
+            dq0.data(), v0.data(), v1.data(), J,
+            velocity_limits, acceleration_limits,
+            q0.data(), q1.data(), lower_limits, upper_limits);
+        if (h_opt.has_value()) {
+            res.feasible = true;
+            res.h0 = *h_opt;
+        }
+        return res;
+    }
+
+    // spline_order == 5 (C^2 quintic): if start_acceleration is fixed, ONLY test a0_fixed;
+    // otherwise include the exact minimum-jerk free-a0 formula a0*(h) = (20*d - (12*v0 + 8*v1)*h + a1*h^2)/(3*h^2)
+    // (which sets c3 = 0 and minimizes integral(j^2 dt)) alongside chord hints and zero.
+    std::vector<Eigen::VectorXd> a0_cands;
+    if (has_a0) {
+        a0_cands.push_back(a0_fixed);
+    } else {
+        auto clamp_a0 = [&](Eigen::VectorXd a) -> Eigen::VectorXd {
+            for (int j = 0; j < J; ++j) {
+                const double cap = 0.95 * safe_amax(j);
+                a(j) = std::clamp(a(j), -cap, cap);
+                if (std::isfinite(velocity_limits(j)) &&
+                    std::abs(v0(j)) >= velocity_limits(j) * (1.0 - 1e-6) &&
+                    v0(j) * a(j) > 0.0) {
+                    a(j) = 0.0;
+                }
+            }
+            return a;
+        };
+        auto min_jerk_a0 = [&](double h_eval) -> Eigen::VectorXd {
+            const double hh = std::max(h_eval, 0.02);
+            Eigen::VectorXd a = (20.0 * dq0 - (12.0 * v0 + 8.0 * v1) * hh + a1 * (hh * hh)) / (3.0 * hh * hh);
+            return clamp_a0(std::move(a));
+        };
+        a0_cands.push_back(min_jerk_a0(h_hint));
+        a0_cands.push_back(min_jerk_a0(1.25 * h_hint));
+        Eigen::VectorXd a0_chord = clamp_a0((v1 - v0) / std::max(h_hint, 0.05));
+        a0_cands.push_back(a0_chord);
+        a0_cands.push_back(Eigen::VectorXd::Zero(J));
+    }
+
+    double best_h = std::numeric_limits<double>::infinity();
+    for (const auto& a0_try : a0_cands) {
+        auto h_opt = retime_detail::find_feasible_quintic_dt(
+            q0.data(), v0.data(), a0_try.data(),
+            q1.data(), v1.data(), a1.data(),
+            J, velocity_limits, acceleration_limits, safe_jmax,
+            h_hint, lower_limits, upper_limits);
+        if (h_opt.has_value() && *h_opt < best_h) {
+            best_h = *h_opt;
+            res.feasible = true;
+            res.h0 = *h_opt;
+            res.a0_used = a0_try;
+        }
+    }
+    return res;
+}
+
+ToppraRetimeDiagnostics aggregate_subpath_diagnostics(const std::vector<SubPathResult>& subs, int spline_order) {
+    ToppraRetimeDiagnostics agg_diag;
+    agg_diag.solve_path = (spline_order == 5)
+        ? ToppraSolvePath::StandardOrder5
+        : ToppraSolvePath::StandardOrder3;
+    agg_diag.final_alpha = 1.0;
+    bool any_curved = false;
+    bool any_collinear = false;
+    bool any_fallback = false;
+    for (const auto& sub : subs) {
+        agg_diag.local_refine_iters += sub.diag.local_refine_iters;
+        agg_diag.final_alpha = std::max(agg_diag.final_alpha, sub.diag.final_alpha);
+        if (sub.diag.used_fallback || sub.diag.solve_path == ToppraSolvePath::Step1FallbackOrder5) {
+            any_fallback = true;
+            if (agg_diag.fallback_reason.empty()) {
+                agg_diag.fallback_reason = sub.diag.fallback_reason.empty()
+                    ? "Step 1 fallback"
+                    : sub.diag.fallback_reason;
+            }
+        } else if (sub.diag.solve_path == ToppraSolvePath::CurvedJerkOrder5) {
+            any_curved = true;
+        } else if (sub.diag.solve_path == ToppraSolvePath::CollinearSCurveOrder5) {
+            any_collinear = true;
+        }
+    }
+    if (spline_order == 5) {
+        if (any_fallback) {
+            agg_diag.solve_path = ToppraSolvePath::Step1FallbackOrder5;
+            agg_diag.used_fallback = true;
+        } else if (any_curved) {
+            agg_diag.solve_path = ToppraSolvePath::CurvedJerkOrder5;
+            agg_diag.used_fallback = false;
+            agg_diag.fallback_reason.clear();
+        } else if (any_collinear) {
+            agg_diag.solve_path = ToppraSolvePath::CollinearSCurveOrder5;
+            agg_diag.used_fallback = false;
+            agg_diag.fallback_reason.clear();
+        } else {
+            agg_diag.solve_path = ToppraSolvePath::StandardOrder5;
+            agg_diag.used_fallback = false;
+            agg_diag.fallback_reason.clear();
+        }
+    }
+    return agg_diag;
 }
 
 }  // namespace
@@ -1750,8 +1976,10 @@ ToppraRetimeOutput retime_candidate_toppra(
     const Eigen::VectorXd* knot_velocity_scales,
     const Eigen::VectorXd* jerk_limits,
     int spline_order,
-    const Eigen::VectorXd* /*lower_limits*/,
-    const Eigen::VectorXd* /*upper_limits*/) {
+    const Eigen::VectorXd* lower_limits,
+    const Eigen::VectorXd* upper_limits,
+    const Eigen::VectorXd* start_velocity,
+    const Eigen::VectorXd* start_acceleration) {
 #ifndef GOBOT_PLANNING_HAS_TOPPRA
     (void)positions;
     (void)velocity_limits;
@@ -1760,6 +1988,10 @@ ToppraRetimeOutput retime_candidate_toppra(
     (void)knot_velocity_scales;
     (void)jerk_limits;
     (void)spline_order;
+    (void)lower_limits;
+    (void)upper_limits;
+    (void)start_velocity;
+    (void)start_acceleration;
     throw std::runtime_error("TOPP-RA retimer is unavailable (built with GOB_BUILD_TOPPRA=OFF)");
 #else
     const int T = static_cast<int>(positions.rows());
@@ -1775,7 +2007,8 @@ ToppraRetimeOutput retime_candidate_toppra(
         throw std::invalid_argument("spline_order must be 3 (cubic) or 5 (quintic)");
     }
     if (!stop_at_endpoints) {
-        throw std::invalid_argument("retimer='toppra' requires stop_at_endpoints=True in Step 1");
+        throw std::invalid_argument(
+            "retimer='toppra' requires stop_at_endpoints=True (stationary goal; explicit moving start is supported)");
     }
     if (knot_velocity_scales != nullptr) {
         if (knot_velocity_scales->size() != T) {
@@ -1788,6 +2021,31 @@ ToppraRetimeOutput retime_candidate_toppra(
     if (jerk_limits != nullptr && jerk_limits->size() != J) {
         throw std::invalid_argument("jerk_limits dimension must match joint count");
     }
+    if (lower_limits != nullptr && lower_limits->size() != J) {
+        throw std::invalid_argument("lower_limits dimension must match joint count");
+    }
+    if (upper_limits != nullptr && upper_limits->size() != J) {
+        throw std::invalid_argument("upper_limits dimension must match joint count");
+    }
+    if (start_velocity != nullptr && (start_velocity->size() != J || !start_velocity->allFinite())) {
+        throw std::invalid_argument("start_velocity must be a finite vector of length num_joints");
+    }
+    if (start_acceleration != nullptr) {
+        if (spline_order != 5) {
+            throw std::invalid_argument("start_acceleration is only supported for quintic (spline_order=5) trajectories");
+        }
+        if (start_acceleration->size() != J || !start_acceleration->allFinite()) {
+            throw std::invalid_argument("start_acceleration must be a finite vector of length num_joints");
+        }
+    }
+
+    const bool has_v0 = (start_velocity != nullptr);
+    const bool has_a0 = (start_acceleration != nullptr);
+    const Eigen::VectorXd v0_fixed = has_v0 ? *start_velocity : Eigen::VectorXd::Zero(J);
+    const Eigen::VectorXd a0_fixed = has_a0 ? *start_acceleration : Eigen::VectorXd::Zero(J);
+    const bool moving_start =
+        (has_v0 && v0_fixed.cwiseAbs().maxCoeff() > 0.0) ||
+        (has_a0 && a0_fixed.cwiseAbs().maxCoeff() > 0.0);
 
     Eigen::VectorXd safe_vmax(J), safe_amax(J), safe_jmax(J);
     double vmax_sq_sum = 0.0;
@@ -1848,7 +2106,7 @@ ToppraRetimeOutput retime_candidate_toppra(
     ToppraRetimeOutput result;
     result.waypoint_indices.resize(static_cast<size_t>(T), 0);
 
-    if (M == 1) {
+    if (M == 1 && !moving_start) {
         TrajectoryNative traj;
         traj.spline_order = spline_order;
         traj.has_dt = false;
@@ -1870,6 +2128,392 @@ ToppraRetimeOutput retime_candidate_toppra(
         result.diagnostics.final_alpha = 1.0;
         result.diagnostics.used_fallback = false;
         result.diagnostics.fallback_reason.clear();
+        return result;
+    }
+
+    // Moving-start Head-Blend + Tail-TOPP-RA (Step 2b-1):
+    // Strictly solves & certifies Tail FIRST (including any Tail time scaling), then solves Head
+    // against Tail's immutable finalized entry state (q1, v1, a1). NEVER scales or alters knot 0.
+    if (moving_start) {
+        const Eigen::VectorXd& q0 = dedup_q[0];
+
+        // Head-only case (M == 1 stationary return-to-q0, or M == 2 direct q0 -> q1 to rest).
+        if (M <= 2) {
+            const Eigen::VectorXd& q1 = dedup_q[static_cast<size_t>(M - 1)];
+            const Eigen::VectorXd z = Eigen::VectorXd::Zero(J);
+            const HeadSolveResult head = solve_head_segment(
+                q0, v0_fixed, a0_fixed, has_a0, q1, z, z,
+                velocity_limits, acceleration_limits, safe_amax, safe_jmax,
+                spline_order, lower_limits, upper_limits);
+            TrajectoryNative traj;
+            traj.spline_order = spline_order;
+            traj.has_dt = false;
+            traj.dt = 0.0;
+            traj.times = Eigen::VectorXd(2);
+            traj.times << 0.0, head.h0;
+            traj.positions = RowMatrixXd(2, J);
+            traj.positions.row(0) = q0.transpose();
+            traj.positions.row(1) = q1.transpose();
+            traj.velocities = RowMatrixXd::Zero(2, J);
+            traj.velocities.row(0) = v0_fixed.transpose();
+            traj.accelerations = RowMatrixXd::Zero(2, J);
+            if (spline_order == 5) {
+                traj.accelerations.row(0) = head.a0_used.transpose();
+            } else {
+                const double h = head.h0;
+                for (int j = 0; j < J; ++j) {
+                    const double d = q1(j) - q0(j);
+                    traj.accelerations(0, j) = (6.0 * d / h - 4.0 * v0_fixed(j)) / h;
+                    traj.accelerations(1, j) = (-6.0 * d / h + 2.0 * v0_fixed(j)) / h;
+                }
+            }
+            result.trajectory = std::move(traj);
+            if (M == 1) {
+                result.waypoint_indices[static_cast<size_t>(T - 1)] = 1;
+                result.segment_to_input_seg = {0};
+            } else {
+                for (int k = 0; k < T; ++k) {
+                    result.waypoint_indices[static_cast<size_t>(k)] = orig_to_dedup[static_cast<size_t>(k)];
+                }
+                result.segment_to_input_seg = {dedup_seg_to_input_seg[0]};
+            }
+            result.diagnostics.solve_path = (spline_order == 5)
+                ? ToppraSolvePath::StandardOrder5
+                : ToppraSolvePath::StandardOrder3;
+            result.diagnostics.local_refine_iters = 0;
+            result.diagnostics.final_alpha = 1.0;
+            result.diagnostics.used_fallback = false;
+            result.diagnostics.fallback_reason.clear();
+            return result;
+        }
+
+        // General moving start (M >= 3): Head connects q0 -> q1, Tail covers dedup_q[1 .. M-1].
+        std::vector<int> tail_splits;
+        tail_splits.push_back(1);
+        for (int d = 2; d < M - 1; ++d) {
+            if (dedup_has_duplicate[static_cast<size_t>(d)]) {
+                dedup_scale[static_cast<size_t>(d)] = 0.0;
+            }
+            const bool should_split = (spline_order == 5)
+                ? (dedup_scale[static_cast<size_t>(d)] < 1.0 - 1e-12)
+                : (dedup_scale[static_cast<size_t>(d)] <= 1e-6);
+            if (should_split) {
+                tail_splits.push_back(d);
+            }
+        }
+        tail_splits.push_back(M - 1);
+
+        // Solve stationary trailing Tail sub-paths (s >= 1) once upfront; they do not depend on Head.
+        std::vector<SubPathResult> trailing_subs;
+        if (tail_splits.size() > 2) {
+            trailing_subs.reserve(tail_splits.size() - 2);
+            for (size_t s = 1; s + 1 < tail_splits.size(); ++s) {
+                trailing_subs.push_back(solve_toppra_subpath(
+                    dedup_q, dedup_scale, dedup_seg_to_input_seg,
+                    tail_splits[s], tail_splits[s + 1],
+                    velocity_limits, acceleration_limits,
+                    safe_vmax, safe_amax, safe_jmax,
+                    spline_order, max_sdot_sq, 0.0));
+            }
+        }
+
+        const int t0_end = tail_splits[1];
+        const Eigen::VectorXd& q1 = dedup_q[1];
+        const bool junction_forced_stop = (dedup_has_duplicate[1] != 0) || (dedup_scale[1] <= 1e-6);
+
+        // Derive a smooth, chord-consistent entry tangent at q1 from the full sub-path [0..t0_end]
+        // when q0 -> q1 -> q2 continues forward smoothly (avoids artificial severed-end tangent jump
+        // from building a natural spline starting at q1 alone). Keep natural BC on sharp hairpins
+        // (e.g. braking-knot reversals) or forced stops at q1.
+        Eigen::VectorXd smooth_t1;
+        const Eigen::VectorXd* t1_bc_ptr = nullptr;
+        if (!junction_forced_stop && t0_end >= 2) {
+            const Eigen::VectorXd d01 = q1 - q0;
+            const Eigen::VectorXd d12 = dedup_q[2] - q1;
+            const double n01 = d01.norm();
+            const double n12 = d12.norm();
+            if (n01 > 1e-12 && n12 > 1e-12 && (d01.dot(d12) / (n01 * n12)) > 0.2) {
+                toppra::Vectors q_full;
+                toppra::Vector s_full;
+                bool full_damped = false;
+                auto full_geom = build_subpath_geom_path(
+                    dedup_q, dedup_scale, 0, t0_end, q_full, s_full, full_damped, nullptr);
+                if (!full_damped) {
+                    smooth_t1 = full_geom->eval_single(s_full(1), 1);
+                    if (smooth_t1.allFinite() && smooth_t1.norm() > 1e-9) {
+                        t1_bc_ptr = &smooth_t1;
+                    }
+                }
+            }
+        }
+
+        // Compute exact entry tangent/curvature of first Tail sub-path T_0 to estimate nominal entry speed
+        // and run cheap (~20 us) Head pre-screening before invoking full Tail solves.
+        toppra::Vectors q_t0;
+        toppra::Vector s_t0;
+        bool t0_damped = false;
+        toppra::GeometricPathPtr t0_geom = build_subpath_geom_path(
+            dedup_q, dedup_scale, 1, t0_end, q_t0, s_t0, t0_damped, t1_bc_ptr);
+        const Eigen::VectorXd qp1 = t0_geom->eval_single(0.0, 1);
+        const Eigen::VectorXd qpp1 = t0_geom->eval_single(0.0, 2);
+
+        double v_nom = 0.0;
+        double v_proj = 0.0;
+        double v_par = 0.0;
+        if (!junction_forced_stop) {
+            double v_cap1 = std::numeric_limits<double>::infinity();
+            for (int j = 0; j < J; ++j) {
+                const double q1j = std::abs(qp1(j));
+                const double q2j = std::abs(qpp1(j));
+                if (q1j > 1e-12 && std::isfinite(velocity_limits(j))) {
+                    v_cap1 = std::min(v_cap1, velocity_limits(j) / q1j);
+                }
+                if (q2j > 1e-12 && std::isfinite(acceleration_limits(j))) {
+                    const double c_scale = (spline_order == 5) ? 0.75 : 0.95;
+                    v_cap1 = std::min(v_cap1, std::sqrt((c_scale * acceleration_limits(j)) / q2j));
+                }
+            }
+            if (!std::isfinite(v_cap1)) v_cap1 = 1e4;
+            v_cap1 *= dedup_scale[1];
+
+            const double qp1_norm = qp1.norm();
+            const double L0 = (q1 - q0).norm();
+            const double L_tail = s_t0(s_t0.size() - 1);
+            double v_reach = v_cap1;
+            double v_tail_stop = v_cap1;
+            if (qp1_norm > 1e-12) {
+                const Eigen::VectorXd t1_hat = qp1 / qp1_norm;
+                v_par = v0_fixed.dot(t1_hat);
+                const double v0_norm = v0_fixed.norm();
+                const double v_perp = (v0_fixed - v_par * t1_hat).norm();
+                double a_par = std::numeric_limits<double>::infinity();
+                for (int j = 0; j < J; ++j) {
+                    if (std::abs(t1_hat(j)) > 1e-12) {
+                        a_par = std::min(a_par, safe_amax(j) / std::abs(t1_hat(j)));
+                    }
+                }
+                if (!std::isfinite(a_par)) a_par = 1e4;
+                v_tail_stop = std::sqrt(std::max(0.0, 2.0 * a_par * L_tail)) / qp1_norm;
+                if (v_par >= 0.0) {
+                    const double align = (v0_norm > 1e-9)
+                        ? std::clamp(1.0 - 0.45 * (v_perp / v0_norm), 0.45, 1.0)
+                        : 1.0;
+                    v_reach = align * std::sqrt(v_par * v_par + 1.5 * a_par * L0) / qp1_norm;
+                    v_proj = std::clamp(v_par / qp1_norm, 0.0, std::min(v_cap1, v_tail_stop));
+                } else {
+                    v_reach = 0.65 * std::sqrt(std::max(0.0, a_par * L0)) / qp1_norm;
+                }
+            }
+            v_nom = std::max(0.0, std::min({v_cap1, v_tail_stop, v_reach}));
+        }
+
+        // Build deduplicated descending candidate entry speeds, always including exact velocity-matched
+        // v_proj (for zero-jerk short cruise segments) and 0.0 (stationary junction).
+        std::vector<double> sd_cands;
+        auto push_cand = [&](double val) {
+            if (val <= 1e-6) return;
+            for (double existing : sd_cands) {
+                if (std::abs(existing - val) <= 0.03 * std::max(existing, val)) return;
+            }
+            sd_cands.push_back(val);
+        };
+        if (!junction_forced_stop) {
+            const double L0 = (q1 - q0).norm();
+            // When already moving along the path on a short first segment (typical of online replanning),
+            // try velocity-matched v_proj first so Head succeeds with minimal jerk on a single Tail solve.
+            if (v_proj > 1e-6 && (L0 <= 0.25 || v_proj >= 0.65 * v_nom)) {
+                push_cand(v_proj);
+                push_cand(v_nom);
+            } else {
+                push_cand(v_nom);
+                if (v_proj > 1e-6) push_cand(v_proj);
+            }
+            push_cand(0.75 * v_nom);
+            push_cand(0.50 * v_nom);
+            push_cand(0.25 * v_nom);
+        }
+        sd_cands.push_back(0.0);
+
+        bool have_best = false;
+        double best_total_dur = std::numeric_limits<double>::infinity();
+        SubPathResult best_tail0;
+        HeadSolveResult best_head;
+
+        // Also retain the sd=0 stationary-junction Tail+Head fallback if all candidates fail Head,
+        // ensuring knot 0 is strictly preserved for downstream rejection / braking-knot insertion.
+        bool have_zero_fallback = false;
+        SubPathResult zero_tail0;
+        HeadSolveResult zero_head;
+
+        const double zero_head_dt_est = std::max(
+            0.05, (q1 - q0).norm() / std::max(0.5 * safe_vmax.minCoeff(), 0.25));
+
+        for (size_t ci = 0; ci < sd_cands.size(); ++ci) {
+            const double sd_try = sd_cands[ci];
+            const bool is_zero = (sd_try <= 0.0);
+
+            // Cheap Head pre-screen against analytic tangent entry state before running full Tail solve.
+            if (!is_zero) {
+                const Eigen::VectorXd v1_est = qp1 * sd_try;
+                Eigen::VectorXd a1_est = Eigen::VectorXd::Zero(J);
+                if (spline_order == 5) {
+                    for (int j = 0; j < J; ++j) {
+                        a1_est(j) = std::clamp(qpp1(j) * sd_try * sd_try, -safe_amax(j), safe_amax(j));
+                    }
+                }
+                const HeadSolveResult pre = solve_head_segment(
+                    q0, v0_fixed, a0_fixed, has_a0, q1, v1_est, a1_est,
+                    velocity_limits, acceleration_limits, safe_amax, safe_jmax,
+                    spline_order, lower_limits, upper_limits);
+                if (!pre.feasible) continue;
+            }
+
+            // 1. Solve & fully certify Tail T_0 FIRST (including all Tail scaling).
+            SubPathResult tail0 = solve_toppra_subpath(
+                dedup_q, dedup_scale, dedup_seg_to_input_seg,
+                1, t0_end,
+                velocity_limits, acceleration_limits,
+                safe_vmax, safe_amax, safe_jmax,
+                spline_order, max_sdot_sq, sd_try,
+                is_zero ? nullptr : t1_bc_ptr);
+
+            // 2. Extract immutable finalized junction state (q1, v1_actual, a1_actual) from certified Tail.
+            const Eigen::VectorXd v1_actual = tail0.traj.velocities.row(0).transpose();
+            const Eigen::VectorXd a1_actual = (spline_order == 5)
+                ? Eigen::VectorXd(tail0.traj.accelerations.row(0).transpose())
+                : Eigen::VectorXd::Zero(J);
+
+            // 3. Solve Head segment connecting fixed (q0, v0, a0) to finalized (q1, v1_actual, a1_actual).
+            const HeadSolveResult head = solve_head_segment(
+                q0, v0_fixed, a0_fixed, has_a0, q1, v1_actual, a1_actual,
+                velocity_limits, acceleration_limits, safe_amax, safe_jmax,
+                spline_order, lower_limits, upper_limits);
+
+            if (is_zero) {
+                have_zero_fallback = true;
+                zero_tail0 = tail0;
+                zero_head = head;
+            }
+
+            if (head.feasible) {
+                const double total_dur = head.h0 + tail0.traj.duration();
+                if (!have_best || total_dur < best_total_dur) {
+                    have_best = true;
+                    best_total_dur = total_dur;
+                    best_tail0 = std::move(tail0);
+                    best_head = head;
+                }
+                // Accept immediately if Head glided smoothly near physical travel/accel time; if Head
+                // had to loop/stretch far past physical travel time, keep testing lower junction speeds.
+                const double v_avg_head = std::max(0.5 * (v0_fixed.norm() + v1_actual.norm()), 0.25);
+                const double dv_head_dt = (v1_actual - v0_fixed).norm() / std::max(safe_amax.minCoeff(), 1.0);
+                const double head_dt_ideal = std::max({0.05, (q1 - q0).norm() / v_avg_head, dv_head_dt});
+                if (is_zero || (v_par >= 0.0 && head.h0 <= 1.85 * head_dt_ideal)) {
+                    break;
+                }
+                if (v_par < 0.0 && head.h0 <= 1.5 * zero_head_dt_est) {
+                    break;
+                }
+            }
+        }
+
+        SubPathResult chosen_tail0 = have_best ? std::move(best_tail0)
+            : (have_zero_fallback ? std::move(zero_tail0)
+                                  : solve_toppra_subpath(
+                                        dedup_q, dedup_scale, dedup_seg_to_input_seg,
+                                        1, t0_end,
+                                        velocity_limits, acceleration_limits,
+                                        safe_vmax, safe_amax, safe_jmax,
+                                        spline_order, max_sdot_sq, 0.0));
+        HeadSolveResult chosen_head = have_best ? best_head
+            : (have_zero_fallback ? zero_head
+                                  : solve_head_segment(
+                                        q0, v0_fixed, a0_fixed, has_a0,
+                                        q1, chosen_tail0.traj.velocities.row(0).transpose(),
+                                        (spline_order == 5)
+                                            ? Eigen::VectorXd(chosen_tail0.traj.accelerations.row(0).transpose())
+                                            : Eigen::VectorXd::Zero(J),
+                                        velocity_limits, acceleration_limits, safe_amax, safe_jmax,
+                                        spline_order, lower_limits, upper_limits));
+
+        std::vector<SubPathResult> tail_subs;
+        tail_subs.reserve(1 + trailing_subs.size());
+        tail_subs.push_back(std::move(chosen_tail0));
+        for (auto& ts : trailing_subs) tail_subs.push_back(std::move(ts));
+
+        int tail_rows = 1;
+        for (const auto& sub : tail_subs) tail_rows += sub.traj.num_waypoints() - 1;
+        const int total_rows = 1 + tail_rows;  // row 0 = q0; row 1 = shared junction q1; rows 2.. = rest of Tail
+
+        TrajectoryNative combined;
+        combined.spline_order = spline_order;
+        combined.has_dt = false;
+        combined.dt = 0.0;
+        combined.times = Eigen::VectorXd(total_rows);
+        combined.positions = RowMatrixXd(total_rows, J);
+        combined.velocities = RowMatrixXd(total_rows, J);
+        combined.accelerations = RowMatrixXd(total_rows, J);
+
+        combined.times(0) = 0.0;
+        combined.positions.row(0) = q0.transpose();
+        combined.velocities.row(0) = v0_fixed.transpose();
+        if (spline_order == 5) {
+            combined.accelerations.row(0) = chosen_head.a0_used.transpose();
+        } else {
+            const double h = chosen_head.h0;
+            const Eigen::RowVectorXd v1_row = tail_subs[0].traj.velocities.row(0);
+            for (int j = 0; j < J; ++j) {
+                const double d = q1(j) - q0(j);
+                combined.accelerations(0, j) = (6.0 * d / h - 4.0 * v0_fixed(j) - 2.0 * v1_row(j)) / h;
+            }
+        }
+
+        std::vector<int> dedup_to_row(static_cast<size_t>(M), 0);
+        dedup_to_row[0] = 0;
+        result.segment_to_input_seg.reserve(static_cast<size_t>(total_rows - 1));
+        result.segment_to_input_seg.push_back(dedup_seg_to_input_seg[0]);
+
+        int row_cursor = 1;
+        double t_offset = chosen_head.h0;
+        for (size_t s = 0; s < tail_subs.size(); ++s) {
+            const auto& sub = tail_subs[s];
+            const int K = sub.traj.num_waypoints();
+            const int a = tail_splits[s];
+            const int b = tail_splits[s + 1];
+            const int start_i = (s == 0) ? 0 : 1;
+            const int base_row = row_cursor;
+            for (int i = start_i; i < K; ++i) {
+                const int dst = base_row + i;
+                combined.times(dst) = t_offset + sub.traj.times(i);
+                combined.positions.row(dst) = sub.traj.positions.row(i);
+                combined.velocities.row(dst) = sub.traj.velocities.row(i);
+                combined.accelerations.row(dst) = sub.traj.accelerations.row(i);
+            }
+            if (s == 0 && spline_order == 3) {
+                const double h = chosen_head.h0;
+                const Eigen::RowVectorXd v1_row = sub.traj.velocities.row(0);
+                for (int j = 0; j < J; ++j) {
+                    const double d = q1(j) - q0(j);
+                    const double a1_head = (-6.0 * d / h + 2.0 * v0_fixed(j) + 4.0 * v1_row(j)) / h;
+                    combined.accelerations(1, j) = 0.5 * (a1_head + sub.traj.accelerations(0, j));
+                }
+            }
+            for (int i = 0; i <= b - a; ++i) {
+                dedup_to_row[static_cast<size_t>(a + i)] = base_row + sub.local_dedup_to_row[static_cast<size_t>(i)];
+            }
+            for (int seg_idx : sub.seg_to_input_seg) {
+                result.segment_to_input_seg.push_back(seg_idx);
+            }
+            t_offset += sub.traj.times(K - 1);
+            row_cursor += (K - 1);
+        }
+
+        for (int k = 0; k < T; ++k) {
+            result.waypoint_indices[static_cast<size_t>(k)] =
+                dedup_to_row[static_cast<size_t>(orig_to_dedup[static_cast<size_t>(k)])];
+        }
+        result.diagnostics = aggregate_subpath_diagnostics(tail_subs, spline_order);
+        result.trajectory = std::move(combined);
         return result;
     }
 
@@ -1896,57 +2540,17 @@ ToppraRetimeOutput retime_candidate_toppra(
     std::vector<SubPathResult> subs;
     subs.reserve(split_indices.size() - 1);
     int total_rows = 1;
-    ToppraRetimeDiagnostics agg_diag;
-    agg_diag.solve_path = (spline_order == 5)
-        ? ToppraSolvePath::StandardOrder5
-        : ToppraSolvePath::StandardOrder3;
-    agg_diag.final_alpha = 1.0;
-    bool any_curved = false;
-    bool any_collinear = false;
-    bool any_fallback = false;
     for (size_t s = 0; s + 1 < split_indices.size(); ++s) {
         auto sub = solve_toppra_subpath(
             dedup_q, dedup_scale, dedup_seg_to_input_seg,
             split_indices[s], split_indices[s + 1],
             velocity_limits, acceleration_limits,
             safe_vmax, safe_amax, safe_jmax,
-            spline_order, max_sdot_sq);
+            spline_order, max_sdot_sq, 0.0);
         total_rows += sub.traj.num_waypoints() - 1;
-        agg_diag.local_refine_iters += sub.diag.local_refine_iters;
-        agg_diag.final_alpha = std::max(agg_diag.final_alpha, sub.diag.final_alpha);
-        if (sub.diag.used_fallback || sub.diag.solve_path == ToppraSolvePath::Step1FallbackOrder5) {
-            any_fallback = true;
-            if (agg_diag.fallback_reason.empty()) {
-                agg_diag.fallback_reason = sub.diag.fallback_reason.empty()
-                    ? "Step 1 fallback"
-                    : sub.diag.fallback_reason;
-            }
-        } else if (sub.diag.solve_path == ToppraSolvePath::CurvedJerkOrder5) {
-            any_curved = true;
-        } else if (sub.diag.solve_path == ToppraSolvePath::CollinearSCurveOrder5) {
-            any_collinear = true;
-        }
         subs.push_back(std::move(sub));
     }
-    if (spline_order == 5) {
-        if (any_fallback) {
-            agg_diag.solve_path = ToppraSolvePath::Step1FallbackOrder5;
-            agg_diag.used_fallback = true;
-        } else if (any_curved) {
-            agg_diag.solve_path = ToppraSolvePath::CurvedJerkOrder5;
-            agg_diag.used_fallback = false;
-            agg_diag.fallback_reason.clear();
-        } else if (any_collinear) {
-            agg_diag.solve_path = ToppraSolvePath::CollinearSCurveOrder5;
-            agg_diag.used_fallback = false;
-            agg_diag.fallback_reason.clear();
-        } else {
-            agg_diag.solve_path = ToppraSolvePath::StandardOrder5;
-            agg_diag.used_fallback = false;
-            agg_diag.fallback_reason.clear();
-        }
-    }
-    result.diagnostics = std::move(agg_diag);
+    result.diagnostics = aggregate_subpath_diagnostics(subs, spline_order);
 
     TrajectoryNative combined;
     combined.spline_order = spline_order;
