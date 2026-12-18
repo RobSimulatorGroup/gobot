@@ -4706,12 +4706,14 @@ TEST(MotionPlanningCpp, ToppraOnlineSafetyTimeoutCancelStalePrefixBrakeEstopAndR
 
         // 1a. Timeout discarded cleanly; remaining active trajectory still safe -> ContinuedActive.
         {
+            gp::OnlineTrajectoryExecutor ex1a(world, cfg);
+            ASSERT_EQ(ex1a.start_trajectory(init_res).outcome, gp::HandoffOutcome::Committed);
             gp::ReplanRequestNative to_req = base_rep;
             to_req.time_budget_s = 1e-6;
             const auto to_res = planner.replan(to_req);
             EXPECT_FALSE(to_res.success);
             EXPECT_TRUE(to_res.diagnostics.timed_out);
-            const auto step = exec.commit_replan(to_res, t_now, t_handoff);
+            const auto step = ex1a.commit_replan(to_res, t_now, t_handoff);
             EXPECT_EQ(step.state, gp::ExecutionState::Executing);
             EXPECT_EQ(step.outcome, gp::HandoffOutcome::ContinuedActive);
             EXPECT_EQ(step.discard_reason, gp::PlanDiscardReason::TimedOut);
@@ -4719,11 +4721,13 @@ TEST(MotionPlanningCpp, ToppraOnlineSafetyTimeoutCancelStalePrefixBrakeEstopAndR
 
         // 1b. Cancelled plan discarded cleanly -> ContinuedActive.
         {
+            gp::OnlineTrajectoryExecutor ex1b(world, cfg);
+            ASSERT_EQ(ex1b.start_trajectory(init_res).outcome, gp::HandoffOutcome::Committed);
             std::atomic<bool> cancel_flag{true};
             const auto c_res = planner.replan(base_rep, &cancel_flag);
             EXPECT_FALSE(c_res.success);
             EXPECT_TRUE(c_res.diagnostics.cancelled);
-            const auto step = exec.commit_replan(c_res, t_now, t_handoff);
+            const auto step = ex1b.commit_replan(c_res, t_now, t_handoff);
             EXPECT_EQ(step.state, gp::ExecutionState::Executing);
             EXPECT_EQ(step.outcome, gp::HandoffOutcome::ContinuedActive);
             EXPECT_EQ(step.discard_reason, gp::PlanDiscardReason::Cancelled);
@@ -4731,6 +4735,8 @@ TEST(MotionPlanningCpp, ToppraOnlineSafetyTimeoutCancelStalePrefixBrakeEstopAndR
 
         // 1c. Stale world_version (world mutates while planning on older snapshot) -> strictly rejected!
         {
+            gp::OnlineTrajectoryExecutor ex1c(world, cfg);
+            ASSERT_EQ(ex1c.start_trajectory(init_res).outcome, gp::HandoffOutcome::Committed);
             auto old_snap = world->snapshot();
             add_box_obstacle(*world, "far_update", gp::Vec3(0.10, 0.10, 0.10), gp::Vec3(-2.6, 2.5, 0.5));
             const auto stale_res = planner.replan_with_snapshot(*old_snap, base_rep);
@@ -4738,7 +4744,7 @@ TEST(MotionPlanningCpp, ToppraOnlineSafetyTimeoutCancelStalePrefixBrakeEstopAndR
             EXPECT_EQ(stale_res.world_version, old_snap->version);
             EXPECT_NE(stale_res.world_version, world->version());
 
-            const auto step = exec.commit_replan(stale_res, t_now, t_handoff);
+            const auto step = ex1c.commit_replan(stale_res, t_now, t_handoff);
             EXPECT_EQ(step.state, gp::ExecutionState::Executing);
             EXPECT_EQ(step.outcome, gp::HandoffOutcome::ContinuedActive);
             EXPECT_EQ(step.discard_reason, gp::PlanDiscardReason::StaleWorldVersion);
@@ -5028,13 +5034,37 @@ TEST(MotionPlanningCpp, OnlineExecutorStartGuardsAndCandidateRecertification) {
             EXPECT_EQ(st_restart.outcome, gp::HandoffOutcome::ContinuedActive);
             EXPECT_EQ(st_restart.discard_reason, gp::PlanDiscardReason::InvalidExecutorState);
             EXPECT_NEAR(exec.t_on_active(), t_sw, 1e-12);
+
+            // P1 (time monotonicity): commit_replan(clean_init, 0.0, 0.0) and validate_prefix_or_brake(0.0, 0.05)
+            // MUST NOT allow rewinding execution time back to t = 0 or bypassing start_trajectory() guards!
+            const auto st_rewind = exec.commit_replan(clean_init, 0.0, 0.0);
+            EXPECT_EQ(st_rewind.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(st_rewind.outcome, gp::HandoffOutcome::ContinuedActive);
+            EXPECT_EQ(st_rewind.discard_reason, gp::PlanDiscardReason::InvalidExecutionTime);
+            EXPECT_NEAR(exec.t_on_active(), t_sw, 1e-12);
+            EXPECT_EQ(exec.active_trajectory().num_waypoints(), clean_init.trajectory.num_waypoints());
+
+            const auto st_rewind_partial = exec.commit_replan(clean_init, 0.30 * cdur, t_sw);
+            EXPECT_EQ(st_rewind_partial.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(st_rewind_partial.outcome, gp::HandoffOutcome::ContinuedActive);
+            EXPECT_EQ(st_rewind_partial.discard_reason, gp::PlanDiscardReason::InvalidExecutionTime);
+            EXPECT_NEAR(exec.t_on_active(), t_sw, 1e-12);
+
+            const auto st_pref_rewind = exec.validate_prefix_or_brake(0.0, 0.05);
+            EXPECT_EQ(st_pref_rewind.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(st_pref_rewind.outcome, gp::HandoffOutcome::ContinuedActive);
+            EXPECT_EQ(st_pref_rewind.discard_reason, gp::PlanDiscardReason::InvalidExecutionTime);
+            EXPECT_NEAR(exec.t_on_active(), t_sw, 1e-12);
         }
 
         // P1-2b: Tampered candidate in commit_replan() rejected (ContinuedActive when old suffix safe,
         //        EnteredBraking when old suffix is blocked, TriggeredEmergencyStop when braking fails).
+        gp::OnlineTrajectoryExecutor exec_tamp(world, cfg);
+        ASSERT_EQ(exec_tamp.start_trajectory(clean_init).outcome, gp::HandoffOutcome::Committed);
         {
             const double t_a = 0.06 * cdur;
-            const double t_b = 0.35 * cdur;
+            const double t_b = 0.22 * cdur;
+            const double t_c = 0.38 * cdur;
             Eigen::VectorXd qb(4), dqb(4), ddqb(4);
             clean_init.trajectory.sample_single(t_b, qb, &dqb, &ddqb);
 
@@ -5055,12 +5085,12 @@ TEST(MotionPlanningCpp, OnlineExecutorStartGuardsAndCandidateRecertification) {
 
             gp::PlanResultNative bad_rep = valid_rep;
             bad_rep.trajectory.positions(2, 0) = 100.0;
-            const auto st_bad_safe = exec.commit_replan(bad_rep, t_a, t_b);
+            const auto st_bad_safe = exec_tamp.commit_replan(bad_rep, t_a, t_b);
             EXPECT_EQ(st_bad_safe.state, gp::ExecutionState::Executing);
             EXPECT_EQ(st_bad_safe.outcome, gp::HandoffOutcome::ContinuedActive);
             EXPECT_EQ(st_bad_safe.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
 
-            // Now block remaining suffix beyond t_b while keeping [t_a, t_b] prefix safe ->
+            // Now block remaining suffix beyond t_c while keeping [t_b, t_c] prefix safe ->
             // tampered candidate rejected AND executor immediately transitions to certified Braking!
             auto snap = world->snapshot();
             Eigen::VectorXd q_late(4);
@@ -5071,7 +5101,7 @@ TEST(MotionPlanningCpp, OnlineExecutorStartGuardsAndCandidateRecertification) {
             add_box_obstacle(*world, "tamper_suffix_wall", gp::Vec3(0.14, 0.14, 0.30), bpos.back());
 
             bad_rep.world_version = world->version();
-            const auto st_bad_brake = exec.commit_replan(bad_rep, t_a, t_b);
+            const auto st_bad_brake = exec_tamp.commit_replan(bad_rep, t_b, t_c);
             EXPECT_TRUE(st_bad_brake.prefix_safe);
             EXPECT_EQ(st_bad_brake.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
             EXPECT_EQ(st_bad_brake.state, gp::ExecutionState::Braking);
@@ -5079,33 +5109,65 @@ TEST(MotionPlanningCpp, OnlineExecutorStartGuardsAndCandidateRecertification) {
             EXPECT_TRUE(st_bad_brake.braking_certified);
 
             // P1-1: Calling start_trajectory() while Braking MUST be rejected!
-            const auto st_brk_restart = exec.start_trajectory(clean_init);
+            const auto st_brk_restart = exec_tamp.start_trajectory(clean_init);
             EXPECT_EQ(st_brk_restart.state, gp::ExecutionState::Braking);
             EXPECT_EQ(st_brk_restart.outcome, gp::HandoffOutcome::ContinuedBraking);
             EXPECT_EQ(st_brk_restart.discard_reason, gp::PlanDiscardReason::InvalidExecutorState);
 
+            // P1 (braking time monotonicity): advance braking once, then verify stale/regressed
+            // commit_replan() and validate_prefix_or_brake() are BOTH rejected with InvalidExecutionTime!
+            const double bdur = exec_tamp.active_trajectory().duration();
+            if (bdur > 0.04) {
+                const double step_b = std::min(0.03, 0.4 * bdur);
+                const auto st_adv = exec_tamp.advance_braking(step_b);
+                ASSERT_EQ(st_adv.state, gp::ExecutionState::Braking);
+                const double t_brk_cur = exec_tamp.t_on_active();
+                ASSERT_GT(t_brk_cur, 0.0);
+
+                const auto st_brk_rewind = exec_tamp.commit_replan(clean_init, 0.0, 0.5 * t_brk_cur);
+                EXPECT_EQ(st_brk_rewind.state, gp::ExecutionState::Braking);
+                EXPECT_EQ(st_brk_rewind.outcome, gp::HandoffOutcome::ContinuedBraking);
+                EXPECT_EQ(st_brk_rewind.discard_reason, gp::PlanDiscardReason::InvalidExecutionTime);
+                EXPECT_TRUE(st_brk_rewind.braking_certified);
+                EXPECT_NEAR(exec_tamp.t_on_active(), t_brk_cur, 1e-12);
+
+                const auto st_brk_pref_rewind = exec_tamp.validate_prefix_or_brake(0.0, 0.5 * t_brk_cur);
+                EXPECT_EQ(st_brk_pref_rewind.state, gp::ExecutionState::Braking);
+                EXPECT_EQ(st_brk_pref_rewind.outcome, gp::HandoffOutcome::ContinuedBraking);
+                EXPECT_EQ(st_brk_pref_rewind.discard_reason, gp::PlanDiscardReason::InvalidExecutionTime);
+                EXPECT_TRUE(st_brk_pref_rewind.braking_certified);
+                EXPECT_NEAR(exec_tamp.t_on_active(), t_brk_cur, 1e-12);
+
+                // Monotonic commit_replan() while Braking advances cleanly without error.
+                const double next_tb = std::min(t_brk_cur + 0.02, bdur);
+                const auto st_brk_fwd = exec_tamp.commit_replan(clean_init, t_brk_cur, next_tb);
+                EXPECT_NE(st_brk_fwd.state, gp::ExecutionState::EmergencyStop);
+                EXPECT_EQ(st_brk_fwd.discard_reason, gp::PlanDiscardReason::None);
+                EXPECT_NEAR(exec_tamp.t_on_active(), next_tb, 1e-12);
+            }
+
             // Finish braking to Stopped.
             int guard = 0;
-            while (exec.state() == gp::ExecutionState::Braking && guard++ < 60) {
-                ASSERT_NE(exec.advance_braking(0.05).state, gp::ExecutionState::EmergencyStop);
+            while (exec_tamp.state() == gp::ExecutionState::Braking && guard++ < 60) {
+                ASSERT_NE(exec_tamp.advance_braking(0.05).state, gp::ExecutionState::EmergencyStop);
             }
-            ASSERT_EQ(exec.state(), gp::ExecutionState::Stopped);
+            ASSERT_EQ(exec_tamp.state(), gp::ExecutionState::Stopped);
             world->remove_obstacle("tamper_suffix_wall");
 
             // P1-1: Calling start_trajectory() from Stopped with a discontinuous start_q MUST be rejected!
             const auto fresh_from_start = planner.plan(init_req);
             ASSERT_TRUE(fresh_from_start.success);
-            const auto st_disc = exec.start_trajectory(fresh_from_start);
+            const auto st_disc = exec_tamp.start_trajectory(fresh_from_start);
             EXPECT_EQ(st_disc.state, gp::ExecutionState::Stopped);
             EXPECT_EQ(st_disc.discard_reason, gp::PlanDiscardReason::HandoffDiscontinuity);
             EXPECT_GT(st_disc.max_pos_jump, 1e-3);
 
             // Calling start_trajectory() from Stopped with a certified plan from (q_stopped, 0[, 0]) succeeds!
             gp::MotionPlanRequestNative from_stop_req = init_req;
-            from_stop_req.start_q = exec.stopped_position();
+            from_stop_req.start_q = exec_tamp.stopped_position();
             const auto from_stop_plan = planner.plan(from_stop_req);
             ASSERT_TRUE(from_stop_plan.success) << from_stop_plan.reason;
-            const auto st_ok_start = exec.start_trajectory(from_stop_plan);
+            const auto st_ok_start = exec_tamp.start_trajectory(from_stop_plan);
             EXPECT_EQ(st_ok_start.state, gp::ExecutionState::Executing);
             EXPECT_EQ(st_ok_start.outcome, gp::HandoffOutcome::Committed);
             EXPECT_EQ(st_ok_start.discard_reason, gp::PlanDiscardReason::None);
@@ -5113,7 +5175,7 @@ TEST(MotionPlanningCpp, OnlineExecutorStartGuardsAndCandidateRecertification) {
 
         // P1-2c: Tampered candidate when old suffix is blocked AND braking fails -> EmergencyStop!
         {
-            const auto& cur = exec.active_trajectory();
+            const auto& cur = exec_tamp.active_trajectory();
             const double t_fast = 0.25 * cur.duration();
             Eigen::VectorXd q_fast(4);
             cur.sample_single(t_fast, q_fast);
@@ -5126,11 +5188,11 @@ TEST(MotionPlanningCpp, OnlineExecutorStartGuardsAndCandidateRecertification) {
             gp::PlanResultNative bad_cand = clean_init;
             bad_cand.world_version = world->version();
             bad_cand.trajectory.positions(2, 0) = 100.0;
-            const auto st_es = exec.commit_replan(bad_cand, t_fast, std::min(t_fast + 0.05, cur.duration()));
+            const auto st_es = exec_tamp.commit_replan(bad_cand, t_fast, std::min(t_fast + 0.05, cur.duration()));
             EXPECT_EQ(st_es.state, gp::ExecutionState::EmergencyStop);
             EXPECT_EQ(st_es.outcome, gp::HandoffOutcome::TriggeredEmergencyStop);
             EXPECT_FALSE(st_es.braking_certified);
-            EXPECT_FALSE(exec.has_active_trajectory());
+            EXPECT_FALSE(exec_tamp.has_active_trajectory());
         }
     }
 }
@@ -5411,6 +5473,92 @@ TEST(MotionPlanningCpp, ToppraOnline20HzStagedTimingAndMultiScenarioStress) {
                 &v0, (order == 5) ? &a0 : nullptr, &expired, nullptr);
             EXPECT_TRUE(out_t.timed_out);
             EXPECT_FALSE(out_t.head_feasible);
+        }
+
+        // 5. P2: Real wall-clock > 50 ms computation overrun late-handoff verification.
+        //    Candidate targets scheduled t_sw = t_now + 50 ms, then sleeps 65 ms in real wall-clock
+        //    time so the robot reaches t_actual > t_sw. Executor must reject the late candidate via
+        //    HandoffDiscontinuity, advance cleanly when suffix is safe (and block backdated re-commits
+        //    via InvalidExecutionTime), or enter certified Braking when the suffix became blocked.
+        {
+            const auto fresh_init = planner.plan(init_req);
+            ASSERT_TRUE(fresh_init.success) << fresh_init.reason;
+            gp::OnlineTrajectoryExecutor ex_late(world, cfg);
+            ASSERT_EQ(ex_late.start_trajectory(fresh_init).outcome, gp::HandoffOutcome::Committed);
+            const double dur = fresh_init.trajectory.duration();
+
+            // 5a. Real > 50 ms delay with safe remaining suffix -> HandoffDiscontinuity + ContinuedActive.
+            const double t_now1 = 0.15 * dur;
+            const double t_sw1 = std::min(t_now1 + dt_tick, dur);
+            Eigen::VectorXd q_sw1(4), dq_sw1(4), ddq_sw1(4);
+            fresh_init.trajectory.sample_single(t_sw1, q_sw1, &dq_sw1, &ddq_sw1);
+            gp::ReplanRequestNative late_req;
+            late_req.q_now = q_sw1;
+            late_req.dq_now = dq_sw1;
+            if (order == 5) {
+                late_req.has_ddq_now = true;
+                late_req.ddq_now = ddq_sw1;
+            }
+            late_req.has_prev_traj = true;
+            late_req.prev_traj = fresh_init.trajectory;
+            late_req.has_t_on_prev = true;
+            late_req.t_on_prev = t_sw1;
+            late_req.config = cfg;
+
+            const auto t_wall0 = SteadyClock::now();
+            const auto late_cand = planner.replan(late_req);
+            ASSERT_TRUE(late_cand.success) << late_cand.reason;
+            std::this_thread::sleep_for(std::chrono::milliseconds(65));
+            const double dt_actual = std::chrono::duration<double>(SteadyClock::now() - t_wall0).count();
+            ASSERT_GT(dt_actual, dt_tick);
+            const double t_actual1 = std::min(t_now1 + dt_actual, dur);
+            ASSERT_GT(t_actual1, t_sw1 + 1e-3);
+
+            const auto st_late_safe = ex_late.commit_replan(late_cand, t_now1, t_actual1);
+            EXPECT_EQ(st_late_safe.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(st_late_safe.outcome, gp::HandoffOutcome::ContinuedActive);
+            EXPECT_EQ(st_late_safe.discard_reason, gp::PlanDiscardReason::HandoffDiscontinuity);
+            EXPECT_GT(st_late_safe.max_pos_jump, 1e-4);
+            EXPECT_NEAR(ex_late.t_on_active(), t_actual1, 1e-12);
+
+            // Backdating the same late candidate to (t_now1, t_sw1) after t_on_active moved to t_actual1 is blocked!
+            const auto st_back = ex_late.commit_replan(late_cand, t_now1, t_sw1);
+            EXPECT_EQ(st_back.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(st_back.outcome, gp::HandoffOutcome::ContinuedActive);
+            EXPECT_EQ(st_back.discard_reason, gp::PlanDiscardReason::InvalidExecutionTime);
+            EXPECT_NEAR(ex_late.t_on_active(), t_actual1, 1e-12);
+
+            // 5b. Real > 50 ms delay while an obstacle blocks downstream suffix -> HandoffDiscontinuity + Braking!
+            const double t_now2 = ex_late.t_on_active();
+            const double t_sw2 = std::min(t_now2 + dt_tick, dur);
+            Eigen::VectorXd q_sw2(4), dq_sw2(4), ddq_sw2(4);
+            fresh_init.trajectory.sample_single(t_sw2, q_sw2, &dq_sw2, &ddq_sw2);
+            late_req.q_now = q_sw2;
+            late_req.dq_now = dq_sw2;
+            if (order == 5) late_req.ddq_now = ddq_sw2;
+            late_req.t_on_prev = t_sw2;
+
+            const auto t_wall1 = SteadyClock::now();
+            auto late_cand2 = planner.replan(late_req);
+            ASSERT_TRUE(late_cand2.success) << late_cand2.reason;
+            std::this_thread::sleep_for(std::chrono::milliseconds(65));
+            // Spawn obstacle downstream during the delay and advance world_version so late_cand2's
+            // version check isn't the only reason; verify live wall-clock handoff safely brakes!
+            auto snap = world->snapshot();
+            Eigen::VectorXd q_down(4);
+            fresh_init.trajectory.sample_single(std::min(0.85 * dur, dur - 0.05), q_down);
+            std::vector<gp::Vec3> bpos(static_cast<size_t>(snap->kin.num_bodies()));
+            std::vector<gp::Mat3> brot(static_cast<size_t>(snap->kin.num_bodies()));
+            snap->kin.fk_single(q_down.data(), bpos.data(), brot.data());
+            add_box_obstacle(*world, "wallclock_late_wall", gp::Vec3(0.14, 0.14, 0.30), bpos.back());
+            const double dt_actual2 = std::chrono::duration<double>(SteadyClock::now() - t_wall1).count();
+            const double t_actual2 = std::min(t_now2 + dt_actual2, dur);
+
+            const auto st_late_brk = ex_late.commit_replan(late_cand2, t_now2, t_actual2);
+            EXPECT_EQ(st_late_brk.state, gp::ExecutionState::Braking);
+            EXPECT_EQ(st_late_brk.outcome, gp::HandoffOutcome::EnteredBraking);
+            EXPECT_TRUE(st_late_brk.braking_certified);
+            world->remove_obstacle("wallclock_late_wall");
         }
     }
 }

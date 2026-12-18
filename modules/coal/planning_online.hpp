@@ -38,6 +38,7 @@ enum class PlanDiscardReason {
     HandoffDiscontinuity,
     EmergencyStopLatched,
     InvalidExecutorState,
+    InvalidExecutionTime,
     CandidateUncertified,
 };
 

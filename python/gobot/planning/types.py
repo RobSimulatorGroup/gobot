@@ -269,6 +269,7 @@ class PlanDiscardReason(str, Enum):
     HANDOFF_DISCONTINUITY = "handoff_discontinuity"
     EMERGENCY_STOP_LATCHED = "emergency_stop_latched"
     INVALID_EXECUTOR_STATE = "invalid_executor_state"
+    INVALID_EXECUTION_TIME = "invalid_execution_time"
     CANDIDATE_UNCERTIFIED = "candidate_uncertified"
 
 

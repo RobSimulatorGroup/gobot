@@ -112,6 +112,7 @@ const char* plan_discard_reason_name(PlanDiscardReason reason) noexcept {
         case PlanDiscardReason::HandoffDiscontinuity: return "handoff_discontinuity";
         case PlanDiscardReason::EmergencyStopLatched: return "emergency_stop_latched";
         case PlanDiscardReason::InvalidExecutorState: return "invalid_executor_state";
+        case PlanDiscardReason::InvalidExecutionTime: return "invalid_execution_time";
         case PlanDiscardReason::CandidateUncertified: return "candidate_uncertified";
     }
     return "unknown";
@@ -445,10 +446,26 @@ ExecutorStepResult OnlineTrajectoryExecutor::validate_prefix_or_brake(
         return finalize(std::move(out));
     }
 
+    constexpr double kExecTimeTol = 1e-9;
+    if (t_now < t_on_active_ - kExecTimeTol) {
+        const std::string msg =
+            "execution time regression in validate_prefix_or_brake: t_now (" + std::to_string(t_now) +
+            ") precedes active execution time t_on_active (" + std::to_string(t_on_active_) + ")";
+        out.state = state_;
+        out.outcome = (state_ == ExecutionState::Braking) ? HandoffOutcome::ContinuedBraking
+                                                          : HandoffOutcome::ContinuedActive;
+        out.discard_reason = PlanDiscardReason::InvalidExecutionTime;
+        out.prefix_safe = true;
+        out.braking_certified = (state_ == ExecutionState::Braking);
+        out.reason = msg;
+        last_reason_ = msg;
+        return finalize(std::move(out));
+    }
+
     const auto* mc_ptr = manifold_constraints_.empty() ? nullptr : &manifold_constraints_;
     const double t_end = active_traj_.duration();
-    const double ta = std::clamp(t_now, 0.0, t_end);
-    const double tb = std::clamp(std::max(t_now, t_handoff), 0.0, t_end);
+    const double ta = std::clamp(std::max(t_now, t_on_active_), 0.0, t_end);
+    const double tb = std::clamp(std::max(ta, t_handoff), 0.0, t_end);
     const auto t_p0 = SteadyClock::now();
     const auto pchk = validate_active_interval_on_snapshot(
         *snap, active_traj_, ta, tb, config_, mc_ptr, cancel_flag);
@@ -506,6 +523,7 @@ ExecutorStepResult OnlineTrajectoryExecutor::commit_replan(
     const auto* mc_ptr = manifold_constraints_.empty() ? nullptr : &manifold_constraints_;
 
     // While Braking: validate and advance the certified braking trajectory until safely Stopped.
+    constexpr double kExecTimeTol = 1e-9;
     if (state_ == ExecutionState::Braking) {
         if (!has_active_traj_) {
             state_ = ExecutionState::Stopped;
@@ -513,12 +531,25 @@ ExecutorStepResult OnlineTrajectoryExecutor::commit_replan(
             out.outcome = HandoffOutcome::ReachedStopped;
             return finalize(std::move(out));
         }
+        if (t_now < t_on_active_ - kExecTimeTol) {
+            const std::string msg =
+                "execution time regression while braking: t_now (" + std::to_string(t_now) +
+                ") precedes active braking time t_on_active (" + std::to_string(t_on_active_) + ")";
+            out.state = state_;
+            out.outcome = HandoffOutcome::ContinuedBraking;
+            out.discard_reason = PlanDiscardReason::InvalidExecutionTime;
+            out.prefix_safe = true;
+            out.braking_certified = true;
+            out.reason = msg;
+            last_reason_ = msg;
+            return finalize(std::move(out));
+        }
         const double dur = active_traj_.duration();
-        const double ta = std::clamp(t_now, 0.0, dur);
-        const double tb = std::clamp(std::max(t_now, t_handoff), 0.0, dur);
+        const double ta = std::clamp(std::max(t_now, t_on_active_), 0.0, dur);
+        const double tb = std::clamp(std::max(ta, t_handoff), 0.0, dur);
         const auto t_p0 = SteadyClock::now();
-        const TrajectoryNative slice = slice_trajectory_interval(active_traj_, ta, tb);
-        const auto vchk = validate_trajectory_on_snapshot(*snap, slice, config_, mc_ptr, cancel_flag);
+        const auto vchk = validate_active_interval_on_snapshot(
+            *snap, active_traj_, ta, tb, config_, mc_ptr, cancel_flag);
         out.prefix_validate_ms = elapsed_ms(t_p0);
         if (!vchk.ok) {
             Eigen::VectorXd q_b(J), dq_b(J), ddq_b(J);
@@ -576,10 +607,33 @@ ExecutorStepResult OnlineTrajectoryExecutor::commit_replan(
     }
 
     // state_ == ExecutionState::Executing:
+    // Step 0 (P1): Enforce monotonic execution clock (prevent stale/regressed t_now from re-anchoring
+    //              or bypassing start_trajectory state guards via commit_replan).
+    if (!has_active_traj_) {
+        out.state = state_;
+        out.outcome = HandoffOutcome::ContinuedActive;
+        out.discard_reason = PlanDiscardReason::InvalidExecutorState;
+        out.reason = "executor is in executing state without an active trajectory";
+        last_reason_ = out.reason;
+        return finalize(std::move(out));
+    }
+    if (t_now < t_on_active_ - kExecTimeTol) {
+        const std::string msg =
+            "execution time regression: t_now (" + std::to_string(t_now) +
+            ") precedes active execution time t_on_active (" + std::to_string(t_on_active_) + ")";
+        out.state = state_;
+        out.outcome = HandoffOutcome::ContinuedActive;
+        out.discard_reason = PlanDiscardReason::InvalidExecutionTime;
+        out.prefix_safe = true;
+        out.reason = msg;
+        last_reason_ = msg;
+        return finalize(std::move(out));
+    }
+
     // Step 1 (P1): Certify execution prefix [t_now, t_handoff] on the CURRENT snapshot BEFORE handoff.
     const double dur = active_traj_.duration();
-    const double ta = std::clamp(t_now, 0.0, dur);
-    const double tb = std::clamp(std::max(t_now, t_handoff), 0.0, dur);
+    const double ta = std::clamp(std::max(t_now, t_on_active_), 0.0, dur);
+    const double tb = std::clamp(std::max(ta, t_handoff), 0.0, dur);
     const auto t_p0 = SteadyClock::now();
     const auto pchk = validate_active_interval_on_snapshot(
         *snap, active_traj_, ta, tb, config_, mc_ptr, cancel_flag);

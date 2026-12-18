@@ -29,12 +29,13 @@ In **Edit** mode (without clicking Play), you can also use the **Motion Planning
 - **Snapshot `world_version` consistency**: checks `result.world_version == world.version` before committing (`OnlineTrajectoryExecutor` strictly discards stale `world_version` results when the environment mutates during planning).
 - **Fixed-snapshot capability boundary**: `MotionPlanner.replan(...)` and `OnlineTrajectoryExecutor` plan and certify against immutable `WorldSnapshot` instances pinned at query time. They provide reactive re-validation when obstacles move between snapshots, **not** predictive trajectory forecasting of continuously moving obstacles. Callers must certify the `[t_now, t_handoff]` execution prefix before handoff and fall back to dynamics- and continuous-collision-certified braking (`MotionPlanner.plan_braking_trajectory` / `OnlineTrajectoryExecutor`, latching to `ExecutionState.EMERGENCY_STOP` if braking cannot be certified).
 - **Zero-trust online execution & staged timing (`OnlineTrajectoryExecutor`)**: every `start_trajectory()` and `commit_replan()` enforces execution-state guards, certifies the `[t_now, t_handoff]` execution prefix, re-certifies candidate dynamics/collision/CCD/manifold/continuity against the current pinned `WorldSnapshot`, rejects stale `world_version` results, and falls back to certified braking (or latching `EMERGENCY_STOP`). Per-stage timing (`perception`, `replan`, `prefix_validate`, `candidate_certify`, `suffix_validate`, `braking_certify`, `executor_total`, and end-to-end `FULL_TICK`) is reported as **P50 / P95 / P99 / max** alongside 50 ms overrun rate, TOPP-RA fallback rate, and planning success rate.
-- **5-scenario 20 Hz benchmark suite (`--scenario all`)**:
-  1. `static`: static-obstacle continuous replanning (baseline latency & C¹/C² continuity).
-  2. `dynamic_intrusion`: moving obstacle avoidance & braking trigger rate (Coal & ESDF).
+- **6-scenario 20 Hz benchmark suite (`--scenario all`)**:
+  1. `static`: static-obstacle continuous replanning on fixed simulated `dt_tick` (baseline latency & C¹/C² continuity).
+  2. `dynamic_intrusion`: moving obstacle avoidance & braking trigger rate on fixed simulated `dt_tick` (Coal & ESDF).
   3. `high_freq_version`: concurrent high-frequency `world_version` mutations & stale-result discard rate.
   4. `timeout_cancel`: forced budget timeouts & cooperative cancellations with safe continuation / braking fallback.
   5. `brake_recover`: multi-cycle `Executing -> Braking -> Stopped -> recover Executing` + `EmergencyStop` latch/reset stability.
+  6. `wallclock_overrun`: **real wall-clock `> 50 ms` overrun & late-handoff verification** (advances active execution time by real elapsed wall-clock `dt_actual > 50 ms`, verifying late-candidate `HANDOFF_DISCONTINUITY` rejection, backdated `INVALID_EXECUTION_TIME` rejection, safe continuation, and blocked-suffix certified braking + recovery).
 
 ## Run Headless Benchmark
 

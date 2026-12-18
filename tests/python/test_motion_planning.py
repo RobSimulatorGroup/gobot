@@ -4561,17 +4561,21 @@ def test_toppra_step2b2b_online_safety_braking_prefix_stale_cancel_estop_and_rec
     q_sw, dq_sw, ddq_sw = init.trajectory.sample(t_handoff)
 
     # 1a. Timeout rejection -> discarded cleanly, continues safe active trajectory.
+    ex_1a = OnlineTrajectoryExecutor(world, cfg)
+    assert ex_1a.start_trajectory(init).outcome == HandoffOutcome.COMMITTED
     to_res = planner.replan(
         q_sw, dq_sw, prev_traj=init.trajectory, ddq_now=(ddq_sw if order == 5 else None),
         t_on_prev=t_handoff, time_budget_s=1e-6, config=cfg,
     )
     assert not to_res.success and to_res.diagnostics.timed_out
-    st_to = executor.commit_replan(to_res, t_now, t_handoff)
+    st_to = ex_1a.commit_replan(to_res, t_now, t_handoff)
     assert st_to.state == ExecutionState.EXECUTING
     assert st_to.outcome == HandoffOutcome.CONTINUED_ACTIVE
     assert st_to.discard_reason == PlanDiscardReason.TIMED_OUT
 
     # 1b. Cancellation via CancelToken -> discarded cleanly.
+    ex_1b = OnlineTrajectoryExecutor(world, cfg)
+    assert ex_1b.start_trajectory(init).outcome == HandoffOutcome.COMMITTED
     tok = CancelToken()
     tok.cancel()
     assert tok.is_cancelled
@@ -4580,12 +4584,14 @@ def test_toppra_step2b2b_online_safety_braking_prefix_stale_cancel_estop_and_rec
         t_on_prev=t_handoff, config=cfg, cancel=tok,
     )
     assert not c_res.success and c_res.diagnostics.cancelled
-    st_c = executor.commit_replan(c_res, t_now, t_handoff)
+    st_c = ex_1b.commit_replan(c_res, t_now, t_handoff)
     assert st_c.state == ExecutionState.EXECUTING
     assert st_c.outcome == HandoffOutcome.CONTINUED_ACTIVE
     assert st_c.discard_reason == PlanDiscardReason.CANCELLED
 
     # 1c. Stale world_version rejection when world updates while planning on older pinned snapshot (P2).
+    ex_1c = OnlineTrajectoryExecutor(world, cfg)
+    assert ex_1c.start_trajectory(init).outcome == HandoffOutcome.COMMITTED
     old_snap = world.snapshot()
     world.update_obstacle_pose("far_bg", np.array([mid_xy[0] + 0.58, mid_xy[1] + 0.58, 0.42]))
     stale_res = planner.replan(
@@ -4593,7 +4599,7 @@ def test_toppra_step2b2b_online_safety_braking_prefix_stale_cancel_estop_and_rec
         t_on_prev=t_handoff, config=cfg, snapshot=old_snap,
     )
     assert stale_res.success and stale_res.world_version != world.version
-    st_stale = executor.commit_replan(stale_res, t_now, t_handoff)
+    st_stale = ex_1c.commit_replan(stale_res, t_now, t_handoff)
     assert st_stale.state == ExecutionState.EXECUTING
     assert st_stale.outcome == HandoffOutcome.CONTINUED_ACTIVE
     assert st_stale.discard_reason == PlanDiscardReason.STALE_WORLD_VERSION
@@ -4860,9 +4866,35 @@ def test_toppra_step2b2b_executor_start_guards_and_candidate_recertification(pan
     assert st_restart.discard_reason == PlanDiscardReason.INVALID_EXECUTOR_STATE
     assert np.isclose(executor.t_on_active, t_sw, atol=1e-12)
 
+    # P1 (time monotonicity): Exact reviewer repro — at 65% progress, commit_replan(init, 0.0, 0.0)
+    # and validate_prefix_or_brake(0.0, 0.05) MUST be rejected with INVALID_EXECUTION_TIME, keeping
+    # t_on_active, state, and active_trajectory completely unchanged!
+    st_rewind = executor.commit_replan(init, 0.0, 0.0)
+    assert st_rewind.state == ExecutionState.EXECUTING
+    assert st_rewind.outcome == HandoffOutcome.CONTINUED_ACTIVE
+    assert st_rewind.discard_reason == PlanDiscardReason.INVALID_EXECUTION_TIME
+    assert np.isclose(executor.t_on_active, t_sw, atol=1e-12)
+    assert executor.active_trajectory is not None
+    assert np.isclose(executor.active_trajectory.duration, dur, atol=1e-12)
+
+    st_rewind_mid = executor.commit_replan(init, 0.30 * dur, t_sw)
+    assert st_rewind_mid.state == ExecutionState.EXECUTING
+    assert st_rewind_mid.outcome == HandoffOutcome.CONTINUED_ACTIVE
+    assert st_rewind_mid.discard_reason == PlanDiscardReason.INVALID_EXECUTION_TIME
+    assert np.isclose(executor.t_on_active, t_sw, atol=1e-12)
+
+    st_pref_rewind = executor.validate_prefix_or_brake(0.0, 0.05)
+    assert st_pref_rewind.state == ExecutionState.EXECUTING
+    assert st_pref_rewind.outcome == HandoffOutcome.CONTINUED_ACTIVE
+    assert st_pref_rewind.discard_reason == PlanDiscardReason.INVALID_EXECUTION_TIME
+    assert np.isclose(executor.t_on_active, t_sw, atol=1e-12)
+
     # P1-2 in commit_replan(): tampered candidate rejected; when old suffix is blocked, triggers certified Braking!
-    t_a = 0.05 * dur
-    t_b = 0.35 * dur
+    executor = OnlineTrajectoryExecutor(world, cfg)
+    assert executor.start_trajectory(init).outcome == HandoffOutcome.COMMITTED
+    t_a = 0.03 * dur
+    t_b = 0.08 * dur
+    t_c = 0.35 * dur
     qb, dqb, ddqb = init.trajectory.sample(t_b)
     valid_rep = planner.replan(
         qb, dqb, prev_traj=init.trajectory, ddq_now=(ddqb if order == 5 else None),
@@ -4893,8 +4925,8 @@ def test_toppra_step2b2b_executor_start_guards_and_candidate_recertification(pan
     assert st_tamp_safe.outcome == HandoffOutcome.CONTINUED_ACTIVE
     assert st_tamp_safe.discard_reason == PlanDiscardReason.CANDIDATE_UNCERTIFIED
 
-    # Block remaining suffix beyond t_b while keeping [t_a, t_b] prefix safe -> tampered candidate forces Braking!
-    q_late, _, _ = init.trajectory.sample(0.80 * dur)
+    # Block remaining suffix beyond t_c while keeping [t_b, t_c] prefix safe -> tampered candidate forces Braking!
+    q_late, _, _ = init.trajectory.sample(0.88 * dur)
     hand_late, _ = world.link_pose(q_late, ("panda", "panda_hand"))
     world.add_box("tamper_late_wall", (0.08, 0.08, 0.24), hand_late)
     tampered_rep_cur = PlanResult(
@@ -4906,7 +4938,7 @@ def test_toppra_step2b2b_executor_start_guards_and_candidate_recertification(pan
         world_version=world.version,
         waypoint_indices=tampered_rep.waypoint_indices,
     )
-    st_tamp_brk = executor.commit_replan(tampered_rep_cur, t_a, t_b)
+    st_tamp_brk = executor.commit_replan(tampered_rep_cur, t_b, t_c)
     assert st_tamp_brk.prefix_safe
     assert st_tamp_brk.discard_reason == PlanDiscardReason.CANDIDATE_UNCERTIFIED
     assert st_tamp_brk.state == ExecutionState.BRAKING
@@ -4918,6 +4950,37 @@ def test_toppra_step2b2b_executor_start_guards_and_candidate_recertification(pan
     assert st_brk_start.state == ExecutionState.BRAKING
     assert st_brk_start.outcome == HandoffOutcome.CONTINUED_BRAKING
     assert st_brk_start.discard_reason == PlanDiscardReason.INVALID_EXECUTOR_STATE
+
+    # P1 (braking time monotonicity): advance braking, then verify stale/regressed commit_replan()
+    # and validate_prefix_or_brake() are BOTH rejected with INVALID_EXECUTION_TIME!
+    assert executor.active_trajectory is not None
+    bdur = executor.active_trajectory.duration
+    assert bdur > 0.04
+    st_brk_step = executor.advance_braking(min(0.05, 0.4 * bdur))
+    assert st_brk_step.state == ExecutionState.BRAKING
+    t_brk_cur = executor.t_on_active
+    assert t_brk_cur > 0.0
+
+    st_brk_rewind = executor.commit_replan(init, 0.0, 0.5 * t_brk_cur)
+    assert st_brk_rewind.state == ExecutionState.BRAKING
+    assert st_brk_rewind.outcome == HandoffOutcome.CONTINUED_BRAKING
+    assert st_brk_rewind.discard_reason == PlanDiscardReason.INVALID_EXECUTION_TIME
+    assert st_brk_rewind.braking_certified
+    assert np.isclose(executor.t_on_active, t_brk_cur, atol=1e-12)
+
+    st_brk_pref_rewind = executor.validate_prefix_or_brake(0.0, 0.5 * t_brk_cur)
+    assert st_brk_pref_rewind.state == ExecutionState.BRAKING
+    assert st_brk_pref_rewind.outcome == HandoffOutcome.CONTINUED_BRAKING
+    assert st_brk_pref_rewind.discard_reason == PlanDiscardReason.INVALID_EXECUTION_TIME
+    assert st_brk_pref_rewind.braking_certified
+    assert np.isclose(executor.t_on_active, t_brk_cur, atol=1e-12)
+
+    # Monotonic commit_replan() while BRAKING advances cleanly without error.
+    next_tb = min(t_brk_cur + 0.02, bdur)
+    st_brk_fwd = executor.commit_replan(init, t_brk_cur, next_tb)
+    assert st_brk_fwd.state != ExecutionState.EMERGENCY_STOP
+    assert st_brk_fwd.discard_reason == PlanDiscardReason.NONE
+    assert np.isclose(executor.t_on_active, next_tb, atol=1e-12)
 
     # Finish braking to STOPPED, clear obstacle, verify start_trajectory() from STOPPED enforces continuity!
     for _ in range(60):
@@ -4976,6 +5039,7 @@ def test_toppra_step2b2c_20hz_benchmark_and_stress_scenarios(panda_snapshot, ord
         "high_freq_version",
         "timeout_cancel",
         "brake_recover",
+        "wallclock_overrun",
     }
 
     for name, s in results.items():
@@ -4992,10 +5056,11 @@ def test_toppra_step2b2c_20hz_benchmark_and_stress_scenarios(panda_snapshot, ord
             for stat_key in ("p50_ms", "p95_ms", "p99_ms", "max_ms"):
                 val = st[stage_key][stat_key]
                 assert np.isfinite(val) and val >= 0.0, f"[{name}] invalid {stage_key}.{stat_key}={val}"
-        assert st["full_tick"]["p95_ms"] <= 50.0, (
-            f"[{name} order={order}] full-tick P95 exceeded 50 ms 20 Hz budget: {st['full_tick']}"
-        )
-        assert s["overrun_rate"] <= 0.05, f"[{name} order={order}] overrun rate too high: {s}"
+        if name != "wallclock_overrun":
+            assert st["full_tick"]["p95_ms"] <= 50.0, (
+                f"[{name} order={order}] full-tick P95 exceeded 50 ms 20 Hz budget: {st['full_tick']}"
+            )
+            assert s["overrun_rate"] <= 0.05, f"[{name} order={order}] overrun rate too high: {s}"
 
     # Scenario 1: Static continuous replanning.
     st_static = results["static"]
@@ -5041,3 +5106,15 @@ def test_toppra_step2b2c_20hz_benchmark_and_stress_scenarios(panda_snapshot, ord
     assert sbr["recoveries"] >= 6
     assert sbr["braking_triggers"] >= 5
     assert sbr["stages"]["braking_certify"]["count"] >= 5
+
+    # Scenario 6 (P2): Real wall-clock > 50 ms overrun & late-handoff verification.
+    swo = results["wallclock_overrun"]
+    assert swo["wallclock_overrun_ticks"] == 2
+    assert swo["overrun_count"] == 2  # only the 2 artificially delayed > 65 ms ticks overran 50 ms
+    assert swo["max_overrun_elapsed_ms"] >= 50.0
+    assert swo["late_safe_rejected"] == 1
+    assert swo["backdate_rejected"] == 1
+    assert swo["late_blocked_braked"] == 1
+    assert swo["recoveries"] >= 1
+    assert swo["estop_triggers"] == 0
+    assert swo["stages"]["braking_certify"]["count"] >= 1
