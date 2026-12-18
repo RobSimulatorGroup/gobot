@@ -581,10 +581,16 @@ SubPathResult solve_curved_jerk_subpath_or_fallback(
             max_finite_jmax = std::max(max_finite_jmax, safe_jmax(j));
         }
     }
-    if (max_finite_jmax <= 0.0 || G < 2 || total_s <= 1e-12) {
-        step1_out.diag.solve_path = ToppraSolvePath::Step1FallbackOrder5;
+    if (max_finite_jmax <= 0.0) {
+        step1_out.diag.solve_path = ToppraSolvePath::StandardOrder5;
         step1_out.diag.used_fallback = false;
-        step1_out.diag.fallback_reason = "no finite jerk limits";
+        step1_out.diag.fallback_reason.clear();
+        return std::move(step1_out);
+    }
+    if (G < 2 || total_s <= 1e-12) {
+        step1_out.diag.solve_path = ToppraSolvePath::Step1FallbackOrder5;
+        step1_out.diag.used_fallback = true;
+        step1_out.diag.fallback_reason = "degenerate curved grid or zero arc length";
         return std::move(step1_out);
     }
     const double j_unbounded_cap = 1e4 * max_finite_jmax;
@@ -1701,12 +1707,29 @@ SubPathResult solve_toppra_subpath(
         out.seg_to_input_seg[static_cast<size_t>(k)] = grid_seg_input[static_cast<size_t>(g0)];
     }
     out.diag.solve_path = (spline_order == 5)
-        ? ToppraSolvePath::Step1FallbackOrder5
+        ? ToppraSolvePath::StandardOrder5
         : ToppraSolvePath::StandardOrder3;
     out.diag.final_alpha = alpha;
     out.diag.used_fallback = false;
+    out.diag.fallback_reason.clear();
 
     if (spline_order == 5) {
+        // Without finite jerk limits on any joint that actually moves along this sub-path,
+        // 2nd-order TOPP-RA + C^2 quintic output is the intended StandardOrder5 path (not a fallback).
+        bool has_active_finite_jerk = false;
+        for (int j = 0; j < J && !has_active_finite_jerk; ++j) {
+            if (!std::isfinite(safe_jmax(j))) continue;
+            const double q0j = dedup_q[static_cast<size_t>(sub_start)](j);
+            for (int i = 1; i < m; ++i) {
+                if (std::abs(dedup_q[static_cast<size_t>(sub_start + i)](j) - q0j) > 1e-12) {
+                    has_active_finite_jerk = true;
+                    break;
+                }
+            }
+        }
+        if (!has_active_finite_jerk) {
+            return out;
+        }
         return solve_curved_jerk_subpath_or_fallback(
             dedup_q, dedup_seg_to_input_seg, sub_start, sub_end,
             *geom_path, s_sub, data.gridpoints, raw_ts,
@@ -1840,6 +1863,13 @@ ToppraRetimeOutput retime_candidate_toppra(
         result.trajectory = std::move(traj);
         result.waypoint_indices[static_cast<size_t>(T - 1)] = 1;
         result.segment_to_input_seg = {0};
+        result.diagnostics.solve_path = (spline_order == 5)
+            ? ToppraSolvePath::StandardOrder5
+            : ToppraSolvePath::StandardOrder3;
+        result.diagnostics.local_refine_iters = 0;
+        result.diagnostics.final_alpha = 1.0;
+        result.diagnostics.used_fallback = false;
+        result.diagnostics.fallback_reason.clear();
         return result;
     }
 
@@ -1868,10 +1898,11 @@ ToppraRetimeOutput retime_candidate_toppra(
     int total_rows = 1;
     ToppraRetimeDiagnostics agg_diag;
     agg_diag.solve_path = (spline_order == 5)
-        ? ToppraSolvePath::CollinearSCurveOrder5
+        ? ToppraSolvePath::StandardOrder5
         : ToppraSolvePath::StandardOrder3;
     agg_diag.final_alpha = 1.0;
     bool any_curved = false;
+    bool any_collinear = false;
     bool any_fallback = false;
     for (size_t s = 0; s + 1 < split_indices.size(); ++s) {
         auto sub = solve_toppra_subpath(
@@ -1883,18 +1914,17 @@ ToppraRetimeOutput retime_candidate_toppra(
         total_rows += sub.traj.num_waypoints() - 1;
         agg_diag.local_refine_iters += sub.diag.local_refine_iters;
         agg_diag.final_alpha = std::max(agg_diag.final_alpha, sub.diag.final_alpha);
-        if (sub.diag.used_fallback) {
+        if (sub.diag.used_fallback || sub.diag.solve_path == ToppraSolvePath::Step1FallbackOrder5) {
             any_fallback = true;
             if (agg_diag.fallback_reason.empty()) {
-                agg_diag.fallback_reason = sub.diag.fallback_reason;
+                agg_diag.fallback_reason = sub.diag.fallback_reason.empty()
+                    ? "Step 1 fallback"
+                    : sub.diag.fallback_reason;
             }
-        }
-        if (sub.diag.solve_path == ToppraSolvePath::CurvedJerkOrder5) {
+        } else if (sub.diag.solve_path == ToppraSolvePath::CurvedJerkOrder5) {
             any_curved = true;
-        } else if (sub.diag.solve_path == ToppraSolvePath::Step1FallbackOrder5 && !any_fallback) {
-            if (agg_diag.fallback_reason.empty()) {
-                agg_diag.fallback_reason = sub.diag.fallback_reason;
-            }
+        } else if (sub.diag.solve_path == ToppraSolvePath::CollinearSCurveOrder5) {
+            any_collinear = true;
         }
         subs.push_back(std::move(sub));
     }
@@ -1904,10 +1934,16 @@ ToppraRetimeOutput retime_candidate_toppra(
             agg_diag.used_fallback = true;
         } else if (any_curved) {
             agg_diag.solve_path = ToppraSolvePath::CurvedJerkOrder5;
-        } else if (!agg_diag.fallback_reason.empty()) {
-            agg_diag.solve_path = ToppraSolvePath::Step1FallbackOrder5;
-        } else {
+            agg_diag.used_fallback = false;
+            agg_diag.fallback_reason.clear();
+        } else if (any_collinear) {
             agg_diag.solve_path = ToppraSolvePath::CollinearSCurveOrder5;
+            agg_diag.used_fallback = false;
+            agg_diag.fallback_reason.clear();
+        } else {
+            agg_diag.solve_path = ToppraSolvePath::StandardOrder5;
+            agg_diag.used_fallback = false;
+            agg_diag.fallback_reason.clear();
         }
     }
     result.diagnostics = std::move(agg_diag);

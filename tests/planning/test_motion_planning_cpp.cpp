@@ -3637,8 +3637,19 @@ TEST(MotionPlanningCpp, ToppraCurvedJerkStressDampedScalableAndFallback) {
         EXPECT_LT(out_single.trajectory.duration(), out_all_stops.trajectory.duration() * 0.70);
     }
 
-    // 6. Diagnostics observability & explicit Step-1 fallback contract (Review P2).
+    // 6. Diagnostics observability & strict fallback consistency contract (Review P2).
+    //    Invariant: (solve_path == Step1FallbackOrder5) == used_fallback == !fallback_reason.empty().
     {
+        auto assert_diag_consistent = [](const gp::ToppraRetimeDiagnostics& d, const char* tag) {
+            const bool is_fb_path = (d.solve_path == gp::ToppraSolvePath::Step1FallbackOrder5);
+            EXPECT_EQ(is_fb_path, d.used_fallback)
+                << tag << " solve_path=" << gp::toppra_solve_path_name(d.solve_path)
+                << " used_fallback=" << d.used_fallback;
+            EXPECT_EQ(d.used_fallback, !d.fallback_reason.empty())
+                << tag << " used_fallback=" << d.used_fallback
+                << " fallback_reason='" << d.fallback_reason << "'";
+        };
+
         // 6a. Order-3 diagnostics report StandardOrder3, no fallback.
         gp::RowMatrixXd wp_c(4, 2);
         wp_c << 0.0, 0.0,
@@ -3650,12 +3661,50 @@ TEST(MotionPlanningCpp, ToppraCurvedJerkStressDampedScalableAndFallback) {
         const auto out3 = gp::retime_candidate_toppra(wp_c, vmax, amax, true, nullptr, nullptr, 3);
         EXPECT_EQ(out3.diagnostics.solve_path, gp::ToppraSolvePath::StandardOrder3);
         EXPECT_FALSE(out3.diagnostics.used_fallback);
+        assert_diag_consistent(out3.diagnostics, "order3");
 
-        // 6b. Order-5 without finite jerk limits reports Step1FallbackOrder5 with used_fallback == false.
-        const auto out5_noj = gp::retime_candidate_toppra(wp_c, vmax, amax, true, nullptr, nullptr, 5);
-        EXPECT_EQ(out5_noj.diagnostics.solve_path, gp::ToppraSolvePath::Step1FallbackOrder5);
-        EXPECT_FALSE(out5_noj.diagnostics.used_fallback);
-        EXPECT_FALSE(out5_noj.diagnostics.fallback_reason.empty());
+        // 6b. Order-5 without finite jerk limits (nullptr or +inf, curved or collinear, or stationary M==1,
+        //     or finite jerk only on stationary joints) is an intended StandardOrder5 path, NOT a fallback.
+        const auto out5_null_curved = gp::retime_candidate_toppra(wp_c, vmax, amax, true, nullptr, nullptr, 5);
+        EXPECT_EQ(out5_null_curved.diagnostics.solve_path, gp::ToppraSolvePath::StandardOrder5);
+        EXPECT_FALSE(out5_null_curved.diagnostics.used_fallback);
+        assert_diag_consistent(out5_null_curved.diagnostics, "order5_null_curved");
+        EXPECT_TRUE(gp::check_trajectory_bounds(
+            out5_null_curved.trajectory, vmax, amax, true, true, 1e-5, nullptr, nullptr, nullptr, false).ok);
+
+        const Eigen::VectorXd j_inf = Eigen::VectorXd::Constant(2, std::numeric_limits<double>::infinity());
+        const auto out5_inf_curved = gp::retime_candidate_toppra(wp_c, vmax, amax, true, nullptr, &j_inf, 5);
+        EXPECT_EQ(out5_inf_curved.diagnostics.solve_path, gp::ToppraSolvePath::StandardOrder5);
+        EXPECT_FALSE(out5_inf_curved.diagnostics.used_fallback);
+        assert_diag_consistent(out5_inf_curved.diagnostics, "order5_inf_curved");
+        EXPECT_TRUE(gp::check_trajectory_bounds(
+            out5_inf_curved.trajectory, vmax, amax, true, true, 1e-5, nullptr, nullptr, &j_inf, true).ok);
+
+        gp::RowMatrixXd wp_line(3, 2);
+        wp_line << 0.0, 0.0,
+                   0.5, 0.0,
+                   1.0, 0.0;
+        const auto out5_null_line = gp::retime_candidate_toppra(wp_line, vmax, amax, true, nullptr, nullptr, 5);
+        EXPECT_EQ(out5_null_line.diagnostics.solve_path, gp::ToppraSolvePath::StandardOrder5);
+        assert_diag_consistent(out5_null_line.diagnostics, "order5_null_line");
+
+        const auto out5_inf_line = gp::retime_candidate_toppra(wp_line, vmax, amax, true, nullptr, &j_inf, 5);
+        EXPECT_EQ(out5_inf_line.diagnostics.solve_path, gp::ToppraSolvePath::StandardOrder5);
+        assert_diag_consistent(out5_inf_line.diagnostics, "order5_inf_line");
+
+        Eigen::VectorXd j_partial_inf(2);
+        j_partial_inf << std::numeric_limits<double>::infinity(), 40.0;  // joint 0 moves (+inf), joint 1 stationary
+        const auto out5_partial_inf = gp::retime_candidate_toppra(
+            wp_line, vmax, amax, true, nullptr, &j_partial_inf, 5);
+        EXPECT_EQ(out5_partial_inf.diagnostics.solve_path, gp::ToppraSolvePath::StandardOrder5);
+        assert_diag_consistent(out5_partial_inf.diagnostics, "order5_partial_inf");
+
+        gp::RowMatrixXd wp_dwell(2, 2);
+        wp_dwell << 0.2, -0.3,
+                    0.2, -0.3;
+        const auto out5_dwell = gp::retime_candidate_toppra(wp_dwell, vmax, amax, true, nullptr, nullptr, 5);
+        EXPECT_EQ(out5_dwell.diagnostics.solve_path, gp::ToppraSolvePath::StandardOrder5);
+        assert_diag_consistent(out5_dwell.diagnostics, "order5_dwell");
 
         // 6c. Deterministic fallback trigger: essentially unbounded finite jerk (jmax=1e6) where Step-1
         //     2nd-order TOPP-RA already hits minimal duration, proving fallback path is exercised & certified.
@@ -3663,7 +3712,7 @@ TEST(MotionPlanningCpp, ToppraCurvedJerkStressDampedScalableAndFallback) {
         const auto out_fb = gp::retime_candidate_toppra(wp_c, vmax, amax, true, nullptr, &j_huge, 5);
         EXPECT_EQ(out_fb.diagnostics.solve_path, gp::ToppraSolvePath::Step1FallbackOrder5);
         EXPECT_TRUE(out_fb.diagnostics.used_fallback);
-        EXPECT_FALSE(out_fb.diagnostics.fallback_reason.empty());
+        assert_diag_consistent(out_fb.diagnostics, "deterministic_step1_fallback");
         verify_c2_and_bounds(out_fb.trajectory, vmax, amax, j_huge, "deterministic_step1_fallback");
 
         // 6d. Pathological zigzag micro-oscillation under tight jerk stays certified and never throws.
@@ -3680,10 +3729,8 @@ TEST(MotionPlanningCpp, ToppraCurvedJerkStressDampedScalableAndFallback) {
         const Eigen::VectorXd j_tight = Eigen::VectorXd::Constant(2, 2.0);
         const auto out_zig = gp::retime_candidate_toppra(wp_zig, vmax, amax, true, nullptr, &j_tight, 5);
         verify_c2_and_bounds(out_zig.trajectory, vmax, amax, j_tight, "pathological_zigzag");
-        if (out_zig.diagnostics.used_fallback) {
-            EXPECT_EQ(out_zig.diagnostics.solve_path, gp::ToppraSolvePath::Step1FallbackOrder5);
-            EXPECT_FALSE(out_zig.diagnostics.fallback_reason.empty());
-        } else {
+        assert_diag_consistent(out_zig.diagnostics, "pathological_zigzag");
+        if (!out_zig.diagnostics.used_fallback) {
             EXPECT_EQ(out_zig.diagnostics.solve_path, gp::ToppraSolvePath::CurvedJerkOrder5);
         }
     }

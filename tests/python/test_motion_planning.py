@@ -3987,6 +3987,36 @@ def test_toppra_step2a2_curved_dense_damped_and_diagnostics(panda_snapshot):
             interior_stops += 1
     assert interior_stops == 1, f"Expected exactly 1 damped stop, got {interior_stops}"
 
+    # Diagnostic consistency contract: (solve_path == "step1_fallback_order5") == used_fallback == bool(fallback_reason).
+    def _assert_diag_consistent(d: dict) -> None:
+        is_fb = d["solve_path"] == "step1_fallback_order5"
+        assert is_fb == d["used_fallback"], f"Inconsistent fallback flag: {d}"
+        assert d["used_fallback"] == bool(d["fallback_reason"]), f"Inconsistent fallback_reason: {d}"
+
+    _assert_diag_consistent(raw_d["diagnostics"])
+
+    raw_no_j = cn.retime_toppra_with_diagnostics(wp14, vm, am, True, None, None, 5, None, None)
+    assert raw_no_j["diagnostics"]["solve_path"] == "standard_order5"
+    assert raw_no_j["diagnostics"]["used_fallback"] is False
+    assert raw_no_j["diagnostics"]["fallback_reason"] == ""
+    _assert_diag_consistent(raw_no_j["diagnostics"])
+
+    raw_inf_j = cn.retime_toppra_with_diagnostics(
+        wp14, vm, am, True, None, np.full_like(jm, np.inf), 5, None, None
+    )
+    assert raw_inf_j["diagnostics"]["solve_path"] == "standard_order5"
+    assert raw_inf_j["diagnostics"]["used_fallback"] is False
+    assert raw_inf_j["diagnostics"]["fallback_reason"] == ""
+    _assert_diag_consistent(raw_inf_j["diagnostics"])
+
+    raw_fb = cn.retime_toppra_with_diagnostics(
+        wp14, vm, am, True, None, np.full_like(jm, 1e6), 5, None, None
+    )
+    assert raw_fb["diagnostics"]["solve_path"] == "step1_fallback_order5"
+    assert raw_fb["diagnostics"]["used_fallback"] is True
+    assert bool(raw_fb["diagnostics"]["fallback_reason"])
+    _assert_diag_consistent(raw_fb["diagnostics"])
+
 
 def test_coal_native_abi_layout_singleton_and_mesh_lifecycle(simple_snapshot):
     """Verify ABI layout parity, single ThreadPool across hidden-visibility _coal_native, and mesh lifecycle."""

@@ -98,6 +98,7 @@ bool gobot_planning_has_toppra() noexcept;
 
 enum class ToppraSolvePath {
     StandardOrder3,
+    StandardOrder5,
     CollinearSCurveOrder5,
     CurvedJerkOrder5,
     Step1FallbackOrder5,
@@ -106,6 +107,7 @@ enum class ToppraSolvePath {
 inline std::string toppra_solve_path_name(ToppraSolvePath path) {
     switch (path) {
         case ToppraSolvePath::StandardOrder3: return "standard_order3";
+        case ToppraSolvePath::StandardOrder5: return "standard_order5";
         case ToppraSolvePath::CollinearSCurveOrder5: return "collinear_scurve_order5";
         case ToppraSolvePath::CurvedJerkOrder5: return "curved_jerk_order5";
         case ToppraSolvePath::Step1FallbackOrder5: return "step1_fallback_order5";
@@ -113,6 +115,8 @@ inline std::string toppra_solve_path_name(ToppraSolvePath path) {
     return "unknown";
 }
 
+// Contract invariant:
+//   (solve_path == ToppraSolvePath::Step1FallbackOrder5) == used_fallback == !fallback_reason.empty()
 struct ToppraRetimeDiagnostics {
     ToppraSolvePath solve_path = ToppraSolvePath::StandardOrder3;
     int local_refine_iters = 0;
