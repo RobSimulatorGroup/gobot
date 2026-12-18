@@ -8,8 +8,6 @@
 #include "gobot/rendering/render_server.hpp"
 #include "gobot/core/profile.hpp"
 #include "gobot/scene/node.hpp"
-#include "gobot/scene/scene_tree.hpp"
-#include "gobot/scene/window.hpp"
 #include "gobot/error_macros.hpp"
 #include "gobot/rendering/rendering_server_globals.hpp"
 #include "gobot/rendering/renderer_compositor.hpp"
@@ -68,11 +66,6 @@ RenderServer* RenderServer::GetInstance() {
 
 bool RenderServer::HasInstance() {
     return s_singleton != nullptr;
-}
-
-void RenderServer::Draw() {
-    GOBOT_PROFILE_ZONE("RenderServer::Draw");
-    SceneTree::GetInstance()->GetRoot()->GetWindow()->SwapBuffers();
 }
 
 void RenderServer::Free(const RID& p_rid) {

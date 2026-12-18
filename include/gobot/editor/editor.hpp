@@ -33,12 +33,13 @@ class PlanningSceneBridge;
 class InteractiveIKGhostSession;
 class MotionPlanningSession;
 class Robot3D;
+class WindowInterface;
 struct FlattenedExportReport;
 
 class GOBOT_EXPORT Editor : public ImGuiNode {
     GOBCLASS(Editor, Node)
 public:
-    Editor();
+    explicit Editor(WindowInterface* host_window = nullptr);
 
     ~Editor() override;
 

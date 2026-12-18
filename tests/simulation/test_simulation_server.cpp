@@ -16,7 +16,6 @@
 #include <gobot/scene/resources/physics_material_3d.hpp>
 #include <gobot/scene/scene_command.hpp>
 #include <gobot/scene/scene_tree.hpp>
-#include <gobot/scene/window.hpp>
 #include <gobot/physics/backends/mujoco_physics_world.hpp>
 #include <gobot/simulation/simulation_server.hpp>
 
@@ -381,7 +380,7 @@ TEST(TestSimulationServer, step_invokes_fixed_callback_before_each_world_step) {
 }
 
 TEST(TestSimulationServer, scene_tree_physics_notifications_follow_fixed_substeps_when_world_runs) {
-    gobot::SceneTree tree(false);
+    gobot::SceneTree tree;
     tree.Initialize();
 
     auto* counter = gobot::Object::New<gobot::CountingPhysicsNode>();
@@ -422,7 +421,7 @@ TEST(TestSimulationServer, scene_tree_without_driver_never_steps_another_context
     auto* robot = CreateRobotScene();
     ASSERT_TRUE(server.BuildWorldFromScene(robot));
     server.SetPaused(false);
-    gobot::SceneTree tree(false);
+    gobot::SceneTree tree;
     tree.Initialize();
     auto* counter = gobot::Object::New<gobot::CountingPhysicsNode>();
     tree.GetRoot()->AddChild(counter);
@@ -436,7 +435,7 @@ TEST(TestSimulationServer, scene_tree_without_driver_never_steps_another_context
 }
 
 TEST(TestSimulationServer, scene_tree_driver_can_be_replaced_during_dispatch) {
-    gobot::SceneTree tree(false);
+    gobot::SceneTree tree;
     tree.Initialize();
     auto* counter = gobot::Object::New<gobot::CountingPhysicsNode>();
     tree.GetRoot()->AddChild(counter);
@@ -683,7 +682,7 @@ TEST(TestSimulationServer, syncs_floating_joint_transform_to_motion_mode_robot) 
 
 TEST(TestSimulationServer, syncs_backend_link_pose_to_non_base_link_scene_transform) {
     gobot::SimulationServer simulation_server;
-    auto* tree = gobot::SceneTree::New<gobot::SceneTree>(false);
+    auto* tree = gobot::SceneTree::New<gobot::SceneTree>();
     tree->Initialize();
 
     gobot::Robot3D* robot = CreateTwoJointRobotScene();

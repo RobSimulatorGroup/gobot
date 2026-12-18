@@ -182,11 +182,11 @@ void SelectEditorPlayBackend(SimulationServer* simulation) {
 
 Editor* Editor::s_singleton = nullptr;
 
-Editor::Editor() {
+Editor::Editor(WindowInterface* host_window) {
     s_singleton = this;
     SetName("Editor");
 
-    imgui_manager_ = Object::New<ImGuiManager>();
+    imgui_manager_ = Object::New<ImGuiManager>(host_window);
 
     edited_scene_ = Object::New<EditedScene>();
     AddChild(edited_scene_, true);
@@ -1842,7 +1842,9 @@ void Editor::DrawUnsavedSceneDialog() {
         } else if (SaveCurrentScene()) {
             if (pending_quit_request_) {
                 pending_quit_request_ = false;
-                SceneTree::GetInstance()->ConfirmQuit();
+                if (SceneTree* scene_tree = GetTreeOrNull(); scene_tree != nullptr) {
+                    scene_tree->ConfirmQuit();
+                }
             } else {
                 ContinuePendingSceneSwitch();
             }
@@ -1855,7 +1857,9 @@ void Editor::DrawUnsavedSceneDialog() {
         if (pending_quit_request_) {
             pending_quit_request_ = false;
             SaveCurrentSceneViewState();
-            SceneTree::GetInstance()->ConfirmQuit();
+            if (SceneTree* scene_tree = GetTreeOrNull(); scene_tree != nullptr) {
+                scene_tree->ConfirmQuit();
+            }
         } else {
             ContinuePendingSceneSwitch();
         }
@@ -1866,7 +1870,9 @@ void Editor::DrawUnsavedSceneDialog() {
         pending_scene_switch_action_ = nullptr;
         if (pending_quit_request_) {
             pending_quit_request_ = false;
-            SceneTree::GetInstance()->CancelQuit();
+            if (SceneTree* scene_tree = GetTreeOrNull(); scene_tree != nullptr) {
+                scene_tree->CancelQuit();
+            }
         }
         ImGui::CloseCurrentPopup();
     }
@@ -2001,7 +2007,7 @@ void Editor::DrawProjectLoadDialog() {
 }
 
 void Editor::HandleQuitRequest() {
-    SceneTree* scene_tree = SceneTree::GetInstance();
+    SceneTree* scene_tree = GetTreeOrNull();
     if (scene_tree == nullptr || !scene_tree->IsQuitRequested() || pending_quit_request_) {
         return;
     }
@@ -2125,7 +2131,9 @@ void Editor::HandleSceneFileDialogSelection() {
             LOG_INFO("Saved scene: {}", current_scene_path_);
             if (pending_quit_request_) {
                 pending_quit_request_ = false;
-                SceneTree::GetInstance()->ConfirmQuit();
+                if (SceneTree* scene_tree = GetTreeOrNull(); scene_tree != nullptr) {
+                    scene_tree->ConfirmQuit();
+                }
             } else {
                 ContinuePendingSceneSwitch();
             }

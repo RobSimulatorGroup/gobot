@@ -3,12 +3,11 @@
 #include <limits>
 #include "gobot/scene/deformable_body_3d.hpp"
 #include "gobot/scene/scene_tree.hpp"
-#include "gobot/scene/window.hpp"
 #include "gobot/simulation/simulation_scene_sync.hpp"
 
 namespace gobot {
 TEST(SimulationSceneSync, LocalVerticesIgnoreDisplayTransformsAndWorldVerticesAreConverted) {
-    SceneTree tree(false);
+    SceneTree tree;
     tree.Initialize();
     auto* body = Object::New<DeformableBody3D>();
     auto mesh = MakeRef<TetrahedralMesh>();
@@ -32,7 +31,7 @@ TEST(SimulationSceneSync, LocalVerticesIgnoreDisplayTransformsAndWorldVerticesAr
 }
 
 TEST(SimulationSceneSync, InvalidLaterBodyDoesNotApplyEarlierVertices) {
-    SceneTree tree(false);
+    SceneTree tree;
     tree.Initialize();
     auto mesh = MakeRef<TetrahedralMesh>();
     mesh->SetVertices({{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}});

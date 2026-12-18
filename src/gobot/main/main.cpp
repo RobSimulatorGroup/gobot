@@ -22,14 +22,16 @@
 #include "gobot/drivers/sdl/sdl_window.hpp"
 #include "gobot/physics/physics_server.hpp"
 #include "gobot/simulation/simulation_server.hpp"
+#include "gobot/core/events/event.hpp"
 #include "gobot/core/os/os.hpp"
+#include "gobot/core/os/window.hpp"
 #include "gobot/python/python_script_runner.hpp"
-#include "gobot/scene/window.hpp"
 #include "gobot/core/math/geometry.hpp"
 #include "cxxopts.hpp"
 #include "imgui.h"
 
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <thread>
 #include <vector>
@@ -42,6 +44,8 @@ static Input* s_input = nullptr;
 static RenderServer* s_render_server = nullptr;
 static PhysicsServer* s_physics_server = nullptr;
 static SimulationServer* s_simulation_server = nullptr;
+static std::unique_ptr<WindowInterface> s_window;
+static Event::Connection s_window_close_connection;
 
 namespace {
 using BenchmarkClock = std::chrono::steady_clock;
@@ -262,9 +266,6 @@ Copyright(c) 2021-2026, RobSimulatorGroup)");
 }
 
 bool Main::Setup2() {
-    Window::SetWindowFactory([]() -> std::unique_ptr<WindowInterface> {
-        return std::make_unique<SDLWindow>();
-    });
     opengl::GLRasterizer::MakeCurrent();
     s_render_server = Object::New<RenderServer>();
 
@@ -274,7 +275,15 @@ bool Main::Setup2() {
 }
 
 bool Main::Start() {
+    s_window = std::make_unique<SDLWindow>();
+    s_window->Maximize();
+
     auto* main_loop = Object::New<SceneTree>();
+    s_window_close_connection = Event::SubscribeScoped(EventType::WindowClose, [main_loop](const Event&) {
+        if (main_loop != nullptr) {
+            main_loop->RequestQuit();
+        }
+    });
     main_loop->SetPhysicsProcessDriver([](double delta, const SceneTree::PhysicsNotification& notify) {
         if (s_simulation_server->HasActiveSession()) {
             s_simulation_server->AdvanceRealtime(static_cast<RealType>(delta), notify);
@@ -282,24 +291,30 @@ bool Main::Start() {
             notify(delta);
         }
     });
-    if (s_worker_scheduling && !main_loop->GetRoot()->GetWindow()->SetVSyncEnabled(false)) {
+    if (s_worker_scheduling && !s_window->SetVSyncEnabled(false)) {
         LOG_WARN("Could not disable blocking presentation; physics callback cadence may be limited by display refresh.");
     }
     if (!s_benchmark.output.empty()) {
-        main_loop->GetRoot()->GetWindow()->Restore();
-        main_loop->GetRoot()->GetWindow()->SetWindowSize(1920, 1080);
-        s_benchmark.window_size = main_loop->GetRoot()->GetWindow()->GetWindowSize();
+        s_window->Restore();
+        s_window->SetWindowSize(1920, 1080);
+        s_benchmark.window_size = s_window->GetWindowSize();
     }
 
     USING_ENUM_BITWISE_OPERATORS;
 
-    auto* editor = Object::New<Editor>();
+    auto* editor = Object::New<Editor>(s_window.get());
     main_loop->GetRoot()->AddChild(editor);
 
     OS::GetInstance()->SetMainLoop(main_loop);
     s_previous_render = s_next_render = BenchmarkClock::now();
 
     return true;
+}
+
+void Main::PullEvents() {
+    if (s_window != nullptr) {
+        s_window->ProcessEvents();
+    }
 }
 
 
@@ -316,8 +331,9 @@ bool Main::Iteration()
     if (!s_benchmark.output.empty() && !s_benchmark.started) {
         auto* editor = Editor::GetInstanceOrNull();
         if (editor != nullptr && editor->HasCurrentScenePath()) {
-            auto* tree = static_cast<SceneTree*>(OS::GetInstance()->GetMainLoop());
-            s_benchmark.window_size = tree->GetRoot()->GetWindow()->GetWindowSize();
+            if (s_window != nullptr) {
+                s_benchmark.window_size = s_window->GetWindowSize();
+            }
             const auto ready = BenchmarkClock::now();
             s_benchmark.scene_ready_ms = Milliseconds(s_benchmark.launch, ready);
             s_benchmark.play_requested = ready;
@@ -398,7 +414,9 @@ bool Main::Iteration()
 
     {
         GOBOT_PROFILE_ZONE("Main::Draw");
-        RS::GetInstance()->Draw();
+        if (s_window != nullptr) {
+            s_window->SwapBuffers();
+        }
     }
 
     if (s_benchmark.started && (!s_benchmark.play || s_benchmark.world_ready_ms)) {
@@ -421,6 +439,7 @@ bool Main::Iteration()
 
 void Main::Cleanup() {
     WriteEditorBenchmark();
+    s_window_close_connection.Disconnect();
     OS::GetInstance()->DeleteMainLoop();
     python::PythonScriptRunner::Shutdown();
 
@@ -430,6 +449,7 @@ void Main::Cleanup() {
     Object::Delete(s_project_settings);
 
     SceneInitializer::Destroy();
+    s_window.reset();
 }
 
 int Main::GetExitCode() {

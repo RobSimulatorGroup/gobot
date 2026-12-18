@@ -9,24 +9,17 @@
 
 #include "gobot/scene/scene_tree.hpp"
 #include "gobot/core/profile.hpp"
-#include "gobot/scene/window.hpp"
 #include "gobot/error_macros.hpp"
-#include "gobot/core/events/event.hpp"
 
 namespace gobot {
-
-SceneTree *SceneTree::s_singleton = nullptr;
 
 void SceneTree::Initialize()
 {
     ERR_FAIL_COND(!root_);
-    root_->SetTree(this);
+    if (root_->GetTreeOrNull() != this) {
+        root_->SetTree(this);
+    }
     MainLoop::Initialize();
-}
-
-SceneTree* SceneTree::GetInstance() {
-    ERR_FAIL_COND_V_MSG(s_singleton == nullptr, nullptr, "Must call this after initialize SceneTree");
-    return s_singleton;
 }
 
 void SceneTree::Finalize()
@@ -45,23 +38,9 @@ int SceneTree::GetNodeCount() const {
     return node_count_;
 }
 
-SceneTree::SceneTree(bool p_init_window) {
-    if (s_singleton == nullptr) {
-        s_singleton = this;
-    }
-
-    root_ = Node::New<Window>(p_init_window);
+SceneTree::SceneTree() {
+    root_ = Node::New<Node>();
     root_->SetName("root");
-
-    if (p_init_window) {
-        window_close_connection_ = Event::SubscribeScoped(EventType::WindowClose, [this](const Event&) {
-            RequestQuit();
-        });
-    }
-}
-
-void SceneTree::OnWindowClose() {
-    RequestQuit();
 }
 
 void SceneTree::RequestQuit() {
@@ -100,7 +79,7 @@ bool SceneTree::Process(double time) {
     MainLoop::Process(time);
 
     // TODO(wqq): Do we need group
-    {
+    if (root_ != nullptr) {
         GOBOT_PROFILE_ZONE("SceneTree::ProcessCallbacks");
         root_->PropagateNotification(NotificationType::Process);
     }
@@ -108,29 +87,20 @@ bool SceneTree::Process(double time) {
     return quit_;
 }
 
-
-void SceneTree::PullEvent() {
-    root_->PullEvent();
-}
-
 void SceneTree::NotifyPhysicsProcess(double time) {
     GOBOT_PROFILE_ZONE("SceneTree::NotifyPhysicsProcess");
     physics_process_time_ = time;
-    root_->PropagateNotification(NotificationType::PhysicsProcess);
+    if (root_ != nullptr) {
+        root_->PropagateNotification(NotificationType::PhysicsProcess);
+    }
 }
 
-
 SceneTree::~SceneTree() {
-    window_close_connection_.Disconnect();
     if (root_) {
         root_->SetTree(nullptr);
         root_->PropagateAfterExitTree();
         Node::Delete(root_);
         root_ = nullptr;
-    }
-
-    if (s_singleton == this) {
-        s_singleton = nullptr;
     }
 }
 

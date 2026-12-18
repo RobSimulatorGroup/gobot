@@ -6,7 +6,6 @@
  */
 
 #include "gobot/platform/linux/os_linux.hpp"
-#include "gobot/scene/window.hpp"
 #include "gobot/main/main.hpp"
 #include "gobot/log.hpp"
 
@@ -36,6 +35,7 @@ void LinuxOS::Run()
     main_loop_->Initialize();
 
     while (!g_interrupt_requested) {
+        Main::PullEvents();
         OS::GetInstance()->GetMainLoop()->PullEvent();
         if (Main::Iteration()) {
             break;

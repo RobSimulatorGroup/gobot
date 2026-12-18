@@ -25,7 +25,6 @@ namespace gobot {
 
 class Camera3D;
 class Node;
-class SceneTree;
 class PhysicsWorld;
 struct PhysicsSceneState;
 struct PhysicsWorldSettings;
@@ -191,8 +190,6 @@ public:
                                          const DebugPrimitivesData& primitives);
 
     void Free(const RID& rid);
-
-    void Draw();
 
 private:
     static RenderServer* s_singleton;

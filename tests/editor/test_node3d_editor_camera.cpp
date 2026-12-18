@@ -18,7 +18,6 @@
 #include <gobot/scene/mesh_instance_3d.hpp>
 #include <gobot/scene/resources/primitive_mesh.hpp>
 #include <gobot/scene/scene_tree.hpp>
-#include <gobot/scene/window.hpp>
 
 namespace {
 
@@ -210,7 +209,7 @@ TEST_F(TestNode3DEditorCamera, GizmoModeTogglesBetweenLocalAndWorld) {
 }
 
 TEST_F(TestNode3DEditorCamera, FocusNodeFramesOffsetBoundsInNarrowViewport) {
-    auto* tree = gobot::Object::New<gobot::SceneTree>(false);
+    auto* tree = gobot::Object::New<gobot::SceneTree>();
     tree->Initialize();
 
     auto* parent = gobot::Object::New<gobot::Node3D>();

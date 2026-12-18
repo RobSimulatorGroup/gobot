@@ -21,6 +21,8 @@ public:
 
     static bool Start();
 
+    static void PullEvents();
+
     static bool Iteration();
 
     static void Cleanup();

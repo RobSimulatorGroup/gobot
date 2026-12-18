@@ -14,7 +14,6 @@
 #include <gobot/scene/light_3d.hpp>
 #include <gobot/scene/scene_tree.hpp>
 #include <gobot/scene/terrain_3d.hpp>
-#include <gobot/scene/window.hpp>
 #include <gobot/scene/mesh_instance_3d.hpp>
 #include <gobot/scene/resources/box_shape_3d.hpp>
 #include <gobot/scene/resources/array_mesh.hpp>
@@ -72,7 +71,7 @@ TEST(TestMeshInstance3D, stores_mesh_resource_and_transform) {
 
 TEST(TestMeshInstance3D, render_snapshot_captures_visible_meshes_and_camera) {
     auto render_server = std::make_unique<gobot::RenderServer>();
-    auto* tree = gobot::Object::New<gobot::SceneTree>(false);
+    auto* tree = gobot::Object::New<gobot::SceneTree>();
     tree->Initialize();
 
     auto* mesh_instance = gobot::Object::New<gobot::MeshInstance3D>();
@@ -108,7 +107,7 @@ TEST(TestMeshInstance3D, render_snapshot_captures_visible_meshes_and_camera) {
 
 TEST(TestMeshInstance3D, render_snapshot_captures_authored_environment_and_lights) {
     auto render_server = std::make_unique<gobot::RenderServer>();
-    auto* tree = gobot::Object::New<gobot::SceneTree>(false);
+    auto* tree = gobot::Object::New<gobot::SceneTree>();
     tree->Initialize();
 
     auto* environment = gobot::Object::New<gobot::Environment3D>();
@@ -154,7 +153,7 @@ TEST(TestMeshInstance3D, render_snapshot_captures_authored_environment_and_light
 
 TEST(TestMeshInstance3D, render_snapshot_fingerprints_isolate_scene_changes) {
     auto render_server = std::make_unique<gobot::RenderServer>();
-    auto* tree = gobot::Object::New<gobot::SceneTree>(false);
+    auto* tree = gobot::Object::New<gobot::SceneTree>();
     tree->Initialize();
 
     auto material = gobot::MakeRef<gobot::PBRMaterial3D>();
@@ -248,7 +247,7 @@ TEST(TestMeshInstance3D, render_scene_snapshot_assigns_stable_instance_and_inher
 
 TEST(TestMeshInstance3D, is_visible_by_default_when_inside_tree) {
     auto render_server = std::make_unique<gobot::RenderServer>();
-    auto* tree = gobot::Object::New<gobot::SceneTree>(false);
+    auto* tree = gobot::Object::New<gobot::SceneTree>();
     tree->Initialize();
 
     auto* mesh_instance = gobot::Object::New<gobot::MeshInstance3D>();
@@ -263,7 +262,7 @@ TEST(TestMeshInstance3D, is_visible_by_default_when_inside_tree) {
 
 TEST(TestMeshInstance3D, hidden_parent_excludes_visible_child_mesh_from_render_items) {
     auto render_server = std::make_unique<gobot::RenderServer>();
-    auto* tree = gobot::Object::New<gobot::SceneTree>(false);
+    auto* tree = gobot::Object::New<gobot::SceneTree>();
     tree->Initialize();
 
     auto* parent = gobot::Object::New<gobot::Node3D>();
@@ -292,7 +291,7 @@ TEST(TestMeshInstance3D, hidden_parent_excludes_visible_child_mesh_from_render_i
 
 TEST(TestMeshInstance3D, hidden_collision_shapes_are_excluded_from_debug_rendering) {
     auto render_server = std::make_unique<gobot::RenderServer>();
-    auto* tree = gobot::Object::New<gobot::SceneTree>(false);
+    auto* tree = gobot::Object::New<gobot::SceneTree>();
     tree->Initialize();
 
     auto* collision_shape = gobot::Object::New<gobot::CollisionShape3D>();
@@ -308,7 +307,7 @@ TEST(TestMeshInstance3D, hidden_collision_shapes_are_excluded_from_debug_renderi
 
 TEST(TestMeshInstance3D, terrain_vertex_colors_are_not_tinted_by_surface_color) {
     auto render_server = std::make_unique<gobot::RenderServer>();
-    auto* tree = gobot::Object::New<gobot::SceneTree>(false);
+    auto* tree = gobot::Object::New<gobot::SceneTree>();
     tree->Initialize();
 
     auto* terrain = gobot::Object::New<gobot::Terrain3D>();

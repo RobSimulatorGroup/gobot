@@ -439,7 +439,6 @@ SceneView3DPanel::SceneView3DPanel()
     SetImGuiWindowFlag(ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     SetImGuiStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
 
-    current_scene_ = nullptr;
     viewport_renderer_ = std::make_unique<EditorViewportRenderer>();
 
     view_port_ = RS::GetInstance()->ViewportCreate();

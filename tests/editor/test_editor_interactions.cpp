@@ -97,7 +97,7 @@ GOBOT_REGISTRATION {
 
 TEST(TestEditorInteractions, ViewportPickingSupportsPlaneMeshAndMultiSurfaceArrayMesh) {
     auto render_server = std::make_unique<gobot::RenderServer>();
-    auto* tree = gobot::Object::New<gobot::SceneTree>(false);
+    auto* tree = gobot::Object::New<gobot::SceneTree>();
     tree->Initialize();
     gobot::EditorViewportRenderer renderer;
 
@@ -699,7 +699,7 @@ TEST(TestEditorInteractions, moving_open_script_syncs_python_panel_path_across_s
 
     auto render_server = std::make_unique<gobot::RenderServer>();
     gobot::SimulationServer simulation;
-    auto* tree = gobot::Object::New<gobot::SceneTree>(false);
+    auto* tree = gobot::Object::New<gobot::SceneTree>();
     tree->Initialize();
     auto* editor = gobot::Object::New<gobot::Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -820,7 +820,7 @@ TEST(TestEditorInteractions, p12_property_data_model_equal_to_source_authors_ove
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -918,7 +918,7 @@ TEST(TestEditorInteractions, p12g_inspector_locks_joint_and_driven_child_transfo
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -1018,7 +1018,7 @@ TEST(TestEditorInteractions, p13a_scene_tree_instance_expansion_selection_badges
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -1204,7 +1204,7 @@ TEST(TestEditorInteractions, p13b_inspector_property_provenance_revert_to_source
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -1372,7 +1372,7 @@ TEST(TestEditorInteractions, p13c_resource_make_unique_and_shared_subfield_lock)
     auto scene_saver = MakeRef<ResourceFormatSaverScene>();
     ResourceLoader::AddResourceFormatLoader(scene_loader, true);
     ResourceSaver::AddResourceFormatSaver(scene_saver, true);
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -1735,7 +1735,7 @@ TEST(TestEditorInteractions, p13c_play_inspector_locks_shadowed_source_texture_r
     auto scene_saver = MakeRef<ResourceFormatSaverScene>();
     ResourceLoader::AddResourceFormatLoader(scene_loader, true);
     ResourceSaver::AddResourceFormatSaver(scene_saver, true);
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -1894,7 +1894,7 @@ TEST(TestEditorInteractions, p13d_inspector_override_warnings_delete_and_rebind)
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -2000,7 +2000,7 @@ TEST(TestEditorInteractions, p13c_play_start_and_reset_remap_or_clear_selection_
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -2129,7 +2129,7 @@ TEST(TestEditorInteractions, p13c_play_blocks_add_ground_and_add_scene_without_m
 
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -2211,7 +2211,7 @@ TEST(TestEditorInteractions, p13c_inspector_locks_texture_shared_across_slots_of
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -2394,7 +2394,7 @@ TEST(TestEditorInteractions, p21b2_six_category_describe_node_reparent_drop_moun
         Object::Delete(gripper);
     }
 
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -2564,7 +2564,7 @@ TEST(TestEditorInteractions, p21b2_inspector_rebind_pruning_unresolved_attachmen
 
     ProjectSettings settings;
     RenderServer render_server;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -2845,7 +2845,7 @@ TEST(TestEditorInteractions, p22_editor_export_flattened_snapshot_overwrite_guar
     const std::string robot_bytes_before = read_bytes(robot_path);
     const std::string hand_bytes_before = read_bytes(hand_path);
 
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -2981,7 +2981,7 @@ TEST(TestEditorInteractions, p22_flatten_single_and_sibling_instances_protect_ca
         Object::Delete(world);
     }
 
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -3217,7 +3217,7 @@ TEST(TestEditorInteractions, p22_4_editor_export_guard_relative_path_disk_deps_a
     const std::string new_hand_bytes_before = read_bytes(new_hand_path);
     const std::string tip_bytes_before = read_bytes(tip_path);
 
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -3469,7 +3469,7 @@ TEST(TestEditorInteractions,
     const std::string hand_b_bytes_before = read_bytes(hand_b_path);
     const std::string shared_bytes_before = read_bytes(shared_path);
 
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -3641,7 +3641,7 @@ TEST(TestEditorInteractions,
     const std::string next_bytes_before = read_bytes(next_robot_path);
     const std::string shared_bytes_before = read_bytes(shared_robot_path);
 
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -3771,7 +3771,7 @@ TEST(TestEditorInteractions,
     const std::string hand_bytes_before = read_bytes(hand_path);
     const std::string robot_bytes_before = read_bytes(robot_path);
 
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -4079,7 +4079,7 @@ TEST(TestEditorInteractions, scene_tree_badges_and_narrow_row_layout_avoid_overl
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;

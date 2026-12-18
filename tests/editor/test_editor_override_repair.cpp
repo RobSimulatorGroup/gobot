@@ -134,7 +134,7 @@ TEST(TestEditorInteractions, p23_3_inspector_candidate_ranking_value_change_prev
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -284,7 +284,7 @@ TEST(TestEditorInteractions, p23_3_inspector_display_cache_invalidation_and_moda
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -421,7 +421,7 @@ TEST(TestEditorInteractions, p23_3_inspector_play_mode_blocks_batch_repair_and_h
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;

@@ -9,8 +9,6 @@
 #include "gobot/core/profile.hpp"
 #include "gobot/editor/imgui/imgui_utilities.hpp"
 #include "gobot/drivers/sdl/sdl_window.hpp"
-#include "gobot/scene/scene_tree.hpp"
-#include "gobot/scene/window.hpp"
 #include "gobot/platfom.hpp"
 #include "gobot/error_macros.hpp"
 #include "gobot/log.hpp"
@@ -56,7 +54,8 @@ const char* GetImGuiIniPath() {
 
 ImGuiManager* ImGuiManager::s_singleton = nullptr;
 
-ImGuiManager::ImGuiManager()
+ImGuiManager::ImGuiManager(WindowInterface* host_window)
+    : host_window_(host_window)
 {
     ImGui::CreateContext();
     ImGui::GetIO().IniFilename = GetImGuiIniPath();
@@ -75,15 +74,19 @@ ImGuiManager::ImGuiManager()
     //io.ConfigViewportsNoAutoMerge = true;
     //io.ConfigViewportsNoTaskBarIcon = true;
 
-    if (RS::GetInstance()->GetRendererType() == RendererType::OpenGL46) {
-        imgui_renderer_ = std::make_unique<opengl::ImGuiGLRenderer>();
-    } else {
-        // TODO(wqq)
-    }
+    if (host_window_ != nullptr) {
+        auto* window = dynamic_cast<SDLWindow*>(host_window_);
+        ERR_FAIL_COND_MSG(window == nullptr, "ImGuiManager requires an SDL window.");
 
-    auto* window = dynamic_cast<SDLWindow*>(SceneTree::GetInstance()->GetRoot()->GetWindow());
-    ERR_FAIL_COND_MSG(window == nullptr, "ImGuiManager requires an SDL window.");
-    imgui_renderer_->Init(window->GetSDL2Window());
+        if (RS::GetInstance()->GetRendererType() == RendererType::OpenGL46) {
+            imgui_renderer_ = std::make_unique<opengl::ImGuiGLRenderer>();
+        } else {
+            // TODO(wqq)
+        }
+        if (imgui_renderer_ != nullptr) {
+            imgui_renderer_->Init(window->GetSDL2Window());
+        }
+    }
 
     LOG_INFO("ImGui Version : {0}, UI scale: {1}, font size: {2}", IMGUI_VERSION, ui_scale_, font_size_);
 }
@@ -103,14 +106,18 @@ ImGuiManager* ImGuiManager::GetInstance()
 
 void ImGuiManager::BeginFrame() {
     GOBOT_PROFILE_ZONE("ImGui::BeginFrame");
-    imgui_renderer_->NewFrame();
+    if (imgui_renderer_ != nullptr) {
+        imgui_renderer_->NewFrame();
+    }
     ImGui::NewFrame();
     ImGuizmo::BeginFrame();
 }
 
 void ImGuiManager::EndFrame() {
     GOBOT_PROFILE_ZONE("ImGui::EndFrame");
-    imgui_renderer_->Render();
+    if (imgui_renderer_ != nullptr) {
+        imgui_renderer_->Render();
+    }
 }
 
 void ImGuiManager::SetImGuiStyle() {
@@ -210,7 +217,7 @@ float ImGuiManager::DetectUIScale() const {
         }
     }
 
-    auto* window = dynamic_cast<SDLWindow*>(SceneTree::GetInstance()->GetRoot()->GetWindow());
+    auto* window = dynamic_cast<SDLWindow*>(host_window_);
     SDL_Window* sdl_window = window != nullptr ? window->GetSDL2Window() : nullptr;
     if (!sdl_window) {
         return 1.0f;

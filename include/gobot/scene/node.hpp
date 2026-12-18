@@ -222,6 +222,10 @@ public:
         return tree_;
     }
 
+    [[nodiscard]] FORCE_INLINE SceneTree* GetTreeOrNull() const {
+        return tree_;
+    }
+
     /**
      * @brief The node is inside a tree that is notified EnterTree (See SetTree), and outside the tree that is
      *  notified ExitTree.

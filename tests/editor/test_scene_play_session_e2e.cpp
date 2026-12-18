@@ -24,7 +24,6 @@
 #include <gobot/scene/robot_3d.hpp>
 #include <gobot/scene/scene_initializer.hpp>
 #include <gobot/scene/scene_tree.hpp>
-#include <gobot/scene/window.hpp>
 #include <gobot/simulation/simulation_server.hpp>
 
 namespace {
@@ -222,7 +221,7 @@ protected:
         std::filesystem::remove_all(temp_project_path);
         std::filesystem::create_directories(temp_project_path);
         ASSERT_TRUE(project_settings->SetProjectPath(temp_project_path.string()));
-        tree = gobot::SceneTree::New<gobot::SceneTree>(false);
+        tree = gobot::SceneTree::New<gobot::SceneTree>();
         tree->Initialize();
         gobot::SceneInitializer::Init();
     }
