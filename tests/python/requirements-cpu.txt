@@ -2,6 +2,8 @@
 # Keep MuJoCo aligned with GOB_MUJOCO_GIT_TAG and pyproject.toml.
 mujoco==3.17.0
 numpy>=2,<3
+onnx>=1.16
+onnxruntime>=1.19
 osqp>=1,<2
 packaging>=23.2
 pillow>=10.1

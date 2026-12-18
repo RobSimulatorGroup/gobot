@@ -1565,6 +1565,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         height_scan = np.asarray(state.height_scan, dtype=np.float32)
         scaled_height = height_scan * height_scan_scale if height_scan.shape[1] > 0 else None
 
+        gait_clock = getattr(self, "_gait_clock", None)
         actor_slices = getattr(self, "_actor_obs_slices", None)
         critic_slices = getattr(self, "_critic_obs_slices", None)
         if actor_slices is None or critic_slices is None:
@@ -1575,11 +1576,13 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 self.num_actions,
                 h_dim if obs_cfg.include_height_scan else 0,
                 include_base_lin_vel=obs_cfg.include_base_lin_vel,
+                include_gait_clock=gait_clock is not None,
             )
             critic_schema = velocity_critic_observation_schema(
                 self.num_actions,
                 h_dim if obs_cfg.resolved_critic_include_height_scan else 0,
                 foot_count,
+                include_gait_clock=gait_clock is not None,
             )
             actor_slices = observation_field_slices(actor_schema)
             critic_slices = observation_field_slices(critic_schema)
@@ -1598,7 +1601,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
         actor_obs[:, actor_slices["joint_vel"]] = joint_vel
         actor_obs[:, actor_slices["last_action"]] = last_action
         actor_obs[:, actor_slices["command"]] = command
-        gait_clock_obs = self._gait_clock.observation() if self._gait_clock is not None else None
+        gait_clock_obs = gait_clock.observation() if gait_clock is not None else None
         if "gait_clock" in actor_slices and gait_clock_obs is not None:
             actor_obs[:, actor_slices["gait_clock"]] = gait_clock_obs
         if "height_scan" in actor_slices and scaled_height is not None:
@@ -1719,7 +1722,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 min_command=reward_cfg.stepping_gate_min_command,
                 max_command=reward_cfg.stepping_gate_max_command,
             )
-            if self.collect_training_stats:
+            if getattr(self, "collect_training_stats", False):
                 from .ops.training_log import stepping_gate_statistics
                 self._last_stepping_gate_sums = stepping_gate_statistics(
                     np,
@@ -1829,9 +1832,10 @@ class CpuVelocityEnv(LocomotionBatchEnv):
             )
             self._last_low_speed_kernel = low_speed_kernel
         self._last_run_launch_clock_sums = None
-        if "gait_contact_match" in self._reward_term_names and self._gait_clock is not None:
+        gait_clock = getattr(self, "_gait_clock", None)
+        if "gait_contact_match" in self._reward_term_names and gait_clock is not None:
             gait_match_index = self._reward_term_names.index("gait_contact_match")
-            gait_weight, gait_swing, gait_progress = self._gait_clock.schedule()
+            gait_weight, gait_swing, gait_progress = gait_clock.schedule()
             use_debounced = (
                 bool(reward_cfg.gait_contact_use_debounced)
                 and reward_cfg.stepping_gate_debounce_s > 0.0
@@ -1860,8 +1864,8 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 "gait_contact_match",
                 weighted_gait_match,
             )
-            if self.collect_training_stats:
-                launch_f = (self._gait_clock.run_launch_remaining > np.float32(1.0e-6)).astype(np.float32)
+            if getattr(self, "collect_training_stats", False):
+                launch_f = (gait_clock.run_launch_remaining > np.float32(1.0e-6)).astype(np.float32)
                 run_thr = self.cfg_obj.gait_clock.run_speed
                 vx_gt_run = (
                     float((self.command_b[:, 0] > np.float32(run_thr)).sum())
@@ -1880,9 +1884,10 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                     dtype=np.float32,
                 )
         self._last_turn_anchor_sums = None
+        turn_in_place_anchor = getattr(self, "_turn_in_place_anchor", None)
         if (
             "turn_in_place_anchor" in self._reward_term_names
-            and self._turn_in_place_anchor is not None
+            and turn_in_place_anchor is not None
         ):
             anchor_index = self._reward_term_names.index("turn_in_place_anchor")
             anchor_active = (
@@ -1890,7 +1895,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 or self.common_step_counter > reward_cfg.turn_in_place_anchor_start_step
             )
             if self._advance_task_time:
-                anchor_excess, anchor_stats = self._turn_in_place_anchor.step(
+                anchor_excess, anchor_stats = turn_in_place_anchor.step(
                     command,
                     np.asarray(state.base_position, dtype=np.float32)[:, :2],
                     step_dt=step_dt,
@@ -1918,9 +1923,10 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                 )
                 self._last_turn_anchor_sums = None
         self._last_heading_anchor_sums = None
+        straight_heading_anchor = getattr(self, "_straight_heading_anchor", None)
         if (
             "straight_heading_anchor" in self._reward_term_names
-            and self._straight_heading_anchor is not None
+            and straight_heading_anchor is not None
         ):
             h_anchor_index = self._reward_term_names.index("straight_heading_anchor")
             h_anchor_active = (
@@ -1936,7 +1942,7 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                         dtype=bool,
                     )
                 )
-                h_anchor_excess, h_anchor_stats = self._straight_heading_anchor.step(
+                h_anchor_excess, h_anchor_stats = straight_heading_anchor.step(
                     command,
                     heading_from_quat_numpy(base_quaternion),
                     is_heading_env=is_heading_env,
@@ -1996,9 +2002,10 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                     max_command=reward_cfg.turn_in_place_max_command,
                 )
         self._last_cycle_mean_sums = None
+        cycle_velocity_tracker = getattr(self, "_cycle_velocity_tracker", None)
         if (
             "track_velocity_cycle_mean" in self._reward_term_names
-            and self._cycle_velocity_tracker is not None
+            and cycle_velocity_tracker is not None
         ):
             cyc_index = self._reward_term_names.index("track_velocity_cycle_mean")
             if self._advance_task_time:
@@ -2006,12 +2013,12 @@ class CpuVelocityEnv(LocomotionBatchEnv):
                     getattr(state, "command_is_heading_env", np.zeros(self.num_envs, dtype=bool)),
                     dtype=bool,
                 )
-                cyc_kernel, cyc_stats = self._cycle_velocity_tracker.step(
+                cyc_kernel, cyc_stats = cycle_velocity_tracker.step(
                     command,
                     lin_vel,
                     ang_vel,
                     step_dt=step_dt,
-                    clock_frequency=self._gait_clock.frequency if self._gait_clock is not None else None,
+                    clock_frequency=gait_clock.frequency if gait_clock is not None else None,
                     default_period_s=reward_cfg.cycle_mean_default_period_s,
                     min_steps=reward_cfg.cycle_mean_min_steps,
                     max_steps=reward_cfg.cycle_mean_max_steps,
