@@ -3875,6 +3875,119 @@ def test_toppra_curved_panda_obstacle_avoidance_and_strict_ccd(panda_snapshot):
         )
 
 
+def test_toppra_step2a2_curved_dense_damped_and_diagnostics(panda_snapshot):
+    from scipy.interpolate import CubicSpline
+    from gobot import _coal_native as cn
+    from gobot.planning import has_toppra_retimer, retime_trajectory
+    from gobot.planning.retime import check_trajectory_bounds
+
+    if not has_toppra_retimer():
+        pytest.skip("Built with GOB_BUILD_TOPPRA=OFF")
+
+    snapshot, (start_xyz, goal_xyz, _) = panda_snapshot
+    ignored = [
+        (("panda", a), ("panda", b))
+        for a, b in (("panda_link0", "panda_link2"), ("panda_link4", "panda_link6"), ("panda_link7", "panda_hand"))
+    ]
+    world = PlanningWorld.from_snapshot(snapshot, {"panda": "panda_link0"}, ignored_link_pairs=ignored)
+    world.set_jerk_limits(np.minimum(world.jerk_limits, 150.0))
+    for name in list(world._native.shape_names()):
+        if "pillar" in name.lower() or "obstacle" in name.lower():
+            world.remove_obstacle(name)
+    mid_xy = 0.5 * (start_xyz[:2] + goal_xyz[:2])
+    world.add_box("moving_obs", (0.08, 0.08, 0.44), np.array([mid_xy[0], mid_xy[1], 0.42], dtype=np.float64))
+    planner = MotionPlanner(world, backend="coal")
+
+    down = np.diag([-1.0, 1.0, -1.0]).astype(np.float64)
+    seed = np.array([0.0, -0.5, 0.0, -2.0, 0.0, 1.5, -2.3], dtype=np.float64)
+    ik_s = planner.solve_ik(
+        [PoseConstraint(("panda", "panda_hand"), start_xyz, down, 1e-4, 1e-2)],
+        seed=seed, num_seeds=4, margin=0.002, world_margin=0.01,
+    )
+    ik_g = planner.solve_ik(
+        [PoseConstraint(("panda", "panda_hand"), goal_xyz, down, 1e-4, 1e-2)],
+        seed=seed, num_seeds=4, margin=0.002, world_margin=0.01,
+    )
+    assert ik_s.success and ik_g.success
+
+    rb = planner.plan(
+        MotionPlanRequest(
+            ik_s.positions, ik_g.positions,
+            config=SolverConfig(
+                waypoints=14, margin=0.002, world_margin=0.01,
+                stop_at_endpoints=True, first_feasible=False, strict_ccd=True,
+                velocity_scale=0.65, acceleration_scale=0.65, jerk_scale=0.65,
+                spline_order=5, retimer="builtin",
+            ),
+        )
+    )
+    assert rb.success, rb.reason
+
+    wp14 = rb.trajectory.positions
+    dedup = [wp14[0]]
+    for row in wp14[1:]:
+        if np.linalg.norm(row - dedup[-1]) > 1e-12:
+            dedup.append(row)
+    q14 = np.asarray(dedup, dtype=np.float64)
+    s14 = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(q14, axis=0), axis=1))]
+    cs = CubicSpline(s14, q14, bc_type="natural")
+    wp65 = cs(np.linspace(0.0, s14[-1], 65))
+    wp200 = cs(np.linspace(0.0, s14[-1], 200))
+
+    vm = world.velocity_limits * 0.65
+    am = world.acceleration_limits * 0.65
+    jm = world.jerk_limits * 0.65
+
+    durs = {}
+    for n_wp, wp, max_dur in ((14, wp14, 1.55), (65, wp65, 1.80), (200, wp200, 1.90)):
+        raw = cn.retime_toppra_with_diagnostics(wp, vm, am, True, None, jm, 5, None, None)
+        diag = raw["diagnostics"]
+        assert diag["solve_path"] == "curved_jerk_order5", f"n={n_wp}: unexpected diag={diag}"
+        assert diag["used_fallback"] is False, f"n={n_wp}: unexpected fallback={diag}"
+        wp_idx = raw["waypoint_indices"]
+        assert len(wp_idx) == len(wp)
+        np.testing.assert_allclose(raw["positions"][wp_idx], wp, atol=1e-11)
+
+        tt = retime_trajectory(
+            wp, vm, am, stop_at_endpoints=True, jerk_limits=jm, spline_order=5, retimer="toppra"
+        )
+        ok_b, err_b, _ = check_trajectory_bounds(tt, vm, am, jerk_limits=jm, check_jerk=True)
+        assert ok_b, f"n={n_wp}: {err_b}"
+        ok_c, err_c = world.validate_trajectory(
+            tt, margin=0.002, world_margin=0.01, strict_ccd=True, verify_original=True
+        )
+        assert ok_c, f"n={n_wp}: {err_c}"
+        assert tt.duration <= max_dur, f"n={n_wp}: duration {tt.duration:.4f}s > {max_dur:.2f}s"
+        durs[n_wp] = tt.duration
+
+    assert durs[65] <= durs[14] * 1.15
+    assert durs[200] <= durs[14] * 1.25
+
+    # Selective single-knot damping on curved path: only 1 interior stop, no stop-at-every-knot degeneration.
+    ks = np.ones(len(wp14), dtype=np.float64)
+    ks[len(wp14) // 2] = 0.5
+    raw_d = cn.retime_toppra_with_diagnostics(wp14, vm, am, True, ks, jm, 5, None, None)
+    assert raw_d["diagnostics"]["used_fallback"] is False
+    tt_d = retime_trajectory(
+        wp14, vm, am, stop_at_endpoints=True, knot_velocity_scales=ks,
+        jerk_limits=jm, spline_order=5, retimer="toppra",
+    )
+    ok_d, err_d, _ = check_trajectory_bounds(tt_d, vm, am, jerk_limits=jm, check_jerk=True)
+    assert ok_d, err_d
+    idx_d = raw_d["waypoint_indices"]
+    # Count unique interior dedup waypoints with zero speed.
+    seen_rows = {idx_d[0], idx_d[-1]}
+    interior_stops = 0
+    for k in range(1, len(wp14) - 1):
+        r = idx_d[k]
+        if r in seen_rows:
+            continue
+        seen_rows.add(r)
+        if np.linalg.norm(raw_d["velocities"][r]) < 1e-6:
+            interior_stops += 1
+    assert interior_stops == 1, f"Expected exactly 1 damped stop, got {interior_stops}"
+
+
 def test_coal_native_abi_layout_singleton_and_mesh_lifecycle(simple_snapshot):
     """Verify ABI layout parity, single ThreadPool across hidden-visibility _coal_native, and mesh lifecycle."""
     from gobot import _coal_native as cn

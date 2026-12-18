@@ -1570,6 +1570,52 @@ PYBIND11_MODULE(_coal_native, module) {
        py::arg("lower_limits") = py::none(), py::arg("upper_limits") = py::none(),
        py::arg("retimer") = "builtin");
 
+    module.def("retime_toppra_with_diagnostics", [](const Input& pos_in,
+                                                    const Eigen::VectorXd& vmax,
+                                                    const Eigen::VectorXd& amax,
+                                                    bool stop_at_endpoints,
+                                                    py::object knot_scales_obj,
+                                                    py::object jmax_obj,
+                                                    int spline_order,
+                                                    py::object lo_obj,
+                                                    py::object hi_obj) {
+        if (pos_in.ndim() != 2 || pos_in.shape(0) < 2)
+            throw std::invalid_argument("positions must have shape [T>=2, J]");
+        const int T = static_cast<int>(pos_in.shape(0));
+        const int J = static_cast<int>(pos_in.shape(1));
+        gp::RowMatrixXd pos(T, J);
+        std::copy(pos_in.data(), pos_in.data() + T * J, pos.data());
+        Eigen::VectorXd ks, jmax, lo, hi;
+        const Eigen::VectorXd* ks_ptr = nullptr;
+        const Eigen::VectorXd* jmax_ptr = nullptr;
+        const Eigen::VectorXd* lo_ptr = nullptr;
+        const Eigen::VectorXd* hi_ptr = nullptr;
+        if (!knot_scales_obj.is_none()) { ks = knot_scales_obj.cast<Eigen::VectorXd>(); ks_ptr = &ks; }
+        if (!jmax_obj.is_none()) { jmax = jmax_obj.cast<Eigen::VectorXd>(); jmax_ptr = &jmax; }
+        if (!lo_obj.is_none()) { lo = lo_obj.cast<Eigen::VectorXd>(); lo_ptr = &lo; }
+        if (!hi_obj.is_none()) { hi = hi_obj.cast<Eigen::VectorXd>(); hi_ptr = &hi; }
+        gp::ToppraRetimeOutput out;
+        {
+            py::gil_scoped_release release;
+            out = gp::retime_candidate_toppra(
+                pos, vmax, amax, stop_at_endpoints, ks_ptr, jmax_ptr, spline_order, lo_ptr, hi_ptr);
+        }
+        py::dict diag;
+        diag["solve_path"] = gp::toppra_solve_path_name(out.diagnostics.solve_path);
+        diag["local_refine_iters"] = out.diagnostics.local_refine_iters;
+        diag["final_alpha"] = out.diagnostics.final_alpha;
+        diag["used_fallback"] = out.diagnostics.used_fallback;
+        diag["fallback_reason"] = out.diagnostics.fallback_reason;
+        py::dict res = trajectory_to_dict(out.trajectory);
+        res["waypoint_indices"] = out.waypoint_indices;
+        res["diagnostics"] = diag;
+        return res;
+    }, py::arg("positions"), py::arg("velocity_limits"), py::arg("acceleration_limits"),
+       py::arg("stop_at_endpoints") = true,
+       py::arg("knot_velocity_scales") = py::none(), py::arg("jerk_limits") = py::none(),
+       py::arg("spline_order") = 5,
+       py::arg("lower_limits") = py::none(), py::arg("upper_limits") = py::none());
+
     module.def("slice_trajectory_suffix", [](const Input& times_in, const Input& pos_in,
                                              const Input& vel_in, const Input& acc_in,
                                              double t_anchor, int spline_order, py::object dt_obj) {

@@ -96,10 +96,36 @@ inline std::string retimer_type_name(RetimerType retimer) {
 
 bool gobot_planning_has_toppra() noexcept;
 
+enum class ToppraSolvePath {
+    StandardOrder3,
+    CollinearSCurveOrder5,
+    CurvedJerkOrder5,
+    Step1FallbackOrder5,
+};
+
+inline std::string toppra_solve_path_name(ToppraSolvePath path) {
+    switch (path) {
+        case ToppraSolvePath::StandardOrder3: return "standard_order3";
+        case ToppraSolvePath::CollinearSCurveOrder5: return "collinear_scurve_order5";
+        case ToppraSolvePath::CurvedJerkOrder5: return "curved_jerk_order5";
+        case ToppraSolvePath::Step1FallbackOrder5: return "step1_fallback_order5";
+    }
+    return "unknown";
+}
+
+struct ToppraRetimeDiagnostics {
+    ToppraSolvePath solve_path = ToppraSolvePath::StandardOrder3;
+    int local_refine_iters = 0;
+    double final_alpha = 1.0;
+    bool used_fallback = false;
+    std::string fallback_reason;
+};
+
 struct ToppraRetimeOutput {
     TrajectoryNative trajectory;
     std::vector<int> waypoint_indices;      // size = input T: maps input waypoint k -> row in trajectory.positions
     std::vector<int> segment_to_input_seg;  // size = trajectory.num_waypoints() - 1: maps output seg -> input seg
+    ToppraRetimeDiagnostics diagnostics;
 };
 
 ToppraRetimeOutput retime_candidate_toppra(

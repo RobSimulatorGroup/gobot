@@ -77,4 +77,13 @@ SCurveBrakingResult compute_braking_distance_scurve(
     double amax_dec,
     double jmax_dec);
 
+// Find the largest zero-acceleration entry speed v in [0, v_cap] from which (v, a0=0) can
+// brake feasibly to (v_target, a_final=0) within arc-length distance `ds` under (amax_dec, jmax_dec).
+double solve_max_safe_entry_speed_scurve(
+    double ds,
+    double v_target,
+    double v_cap,
+    double amax_dec,
+    double jmax_dec);
+
 }  // namespace gobot::planning

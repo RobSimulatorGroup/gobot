@@ -422,4 +422,39 @@ SCurveBrakingResult compute_braking_distance_scurve(
     return out;
 }
 
+double solve_max_safe_entry_speed_scurve(
+    double ds,
+    double v_target,
+    double v_cap,
+    double amax_dec,
+    double jmax_dec) {
+    if (!std::isfinite(ds) || ds < 0.0) {
+        throw std::invalid_argument("solve_max_safe_entry_speed_scurve ds must be finite and >= 0");
+    }
+    if (!std::isfinite(v_target) || v_target < 0.0 || !std::isfinite(v_cap) || v_cap < 0.0) {
+        throw std::invalid_argument("solve_max_safe_entry_speed_scurve velocities must be finite and >= 0");
+    }
+    if (v_cap <= v_target) return v_cap;
+    if (ds <= 0.0) return std::min(v_cap, v_target);
+
+    const auto br_cap = compute_braking_distance_scurve(v_cap, 0.0, v_target, amax_dec, jmax_dec);
+    if (br_cap.feasible && br_cap.distance <= ds) {
+        return v_cap;
+    }
+
+    double lo = v_target;
+    double hi = v_cap;
+    for (int iter = 0; iter < 28; ++iter) {
+        const double mid = 0.5 * (lo + hi);
+        const auto br = compute_braking_distance_scurve(mid, 0.0, v_target, amax_dec, jmax_dec);
+        if (br.feasible && br.distance <= ds) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        if (hi - lo <= 1e-12 * std::max(1.0, v_cap)) break;
+    }
+    return lo;
+}
+
 }  // namespace gobot::planning

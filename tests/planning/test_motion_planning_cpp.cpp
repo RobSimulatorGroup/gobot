@@ -3454,9 +3454,238 @@ TEST(MotionPlanningCpp, ToppraCollinearStraightPathExactSCurveOrder5) {
         gp::RowMatrixXd q_rev(3, 1);
         q_rev << 0.0, 0.6, 0.0;
         const auto out_rev = gp::retime_candidate_toppra(q_rev, vmax, amax, true, nullptr, &jmax, 5);
+        EXPECT_NE(out_rev.diagnostics.solve_path, gp::ToppraSolvePath::CollinearSCurveOrder5);
         const auto chk_rev = gp::check_trajectory_bounds(
             out_rev.trajectory, vmax, amax, true, true, 1e-5, nullptr, nullptr, &jmax, true);
         EXPECT_TRUE(chk_rev.ok) << chk_rev.reason;
+    }
+}
+
+TEST(MotionPlanningCpp, ToppraCurvedJerkStressDampedScalableAndFallback) {
+    if (!gp::gobot_planning_has_toppra()) {
+        GTEST_SKIP() << "Built with GOB_BUILD_TOPPRA=OFF";
+    }
+
+    // 1. solve_max_safe_entry_speed_scurve exactness.
+    {
+        const double v_ok = gp::solve_max_safe_entry_speed_scurve(0.25, 0.0, 3.0, 4.0, 20.0);
+        EXPECT_GT(v_ok, 0.0);
+        EXPECT_LT(v_ok, 3.0);
+        const auto br_ok = gp::compute_braking_distance_scurve(v_ok, 0.0, 0.0, 4.0, 20.0);
+        EXPECT_TRUE(br_ok.feasible);
+        EXPECT_LE(br_ok.distance, 0.25 + 1e-11);
+        const auto br_over = gp::compute_braking_distance_scurve(v_ok + 1e-3, 0.0, 0.0, 4.0, 20.0);
+        EXPECT_GT(br_over.distance, 0.25);
+        EXPECT_DOUBLE_EQ(gp::solve_max_safe_entry_speed_scurve(5.0, 0.0, 1.0, 4.0, 20.0), 1.0);
+    }
+
+    // Helper: verify C^2 continuity across interior knots and strict continuous bounds.
+    auto verify_c2_and_bounds = [](const gp::TrajectoryNative& traj,
+                                   const Eigen::VectorXd& vmax,
+                                   const Eigen::VectorXd& amax,
+                                   const Eigen::VectorXd& jmax,
+                                   const char* label) {
+        ASSERT_EQ(traj.spline_order, 5) << label;
+        const auto chk = gp::check_trajectory_bounds(
+            traj, vmax, amax, true, true, 1e-5, nullptr, nullptr, &jmax, true);
+        EXPECT_TRUE(chk.ok) << label << ": " << chk.reason;
+        EXPECT_NEAR(traj.velocities.row(0).norm(), 0.0, 1e-12) << label;
+        EXPECT_NEAR(traj.velocities.row(traj.num_waypoints() - 1).norm(), 0.0, 1e-12) << label;
+        EXPECT_NEAR(traj.accelerations.row(0).norm(), 0.0, 1e-12) << label;
+        EXPECT_NEAR(traj.accelerations.row(traj.num_waypoints() - 1).norm(), 0.0, 1e-12) << label;
+
+        const double eps = 1e-7;
+        for (int k = 1; k + 1 < traj.num_waypoints(); ++k) {
+            const double tk = traj.times(k);
+            if (tk - traj.times(k - 1) <= 1e-5 || traj.times(k + 1) - tk <= 1e-5) continue;
+            Eigen::VectorXd pl, vl, al, jl, pr, vr, ar, jr;
+            traj.sample_single(tk - eps, pl, &vl, &al, &jl);
+            traj.sample_single(tk + eps, pr, &vr, &ar, &jr);
+            EXPECT_NEAR((pr - pl).norm(), 0.0, 1e-4) << label << " k=" << k;
+            EXPECT_NEAR((vr - vl).norm(), 0.0, 1e-4) << label << " k=" << k;
+            EXPECT_NEAR((ar - al).norm(), 0.0, 1e-3) << label << " k=" << k;
+        }
+    };
+
+    // 2. Stress: Positive acceleration entering a sharp 90-degree deceleration bend + short stop.
+    {
+        gp::RowMatrixXd wp(10, 2);
+        wp << 0.00, 0.00,
+              0.30, 0.00,
+              0.60, 0.00,
+              0.90, 0.02,
+              1.15, 0.12,
+              1.28, 0.32,
+              1.32, 0.56,
+              1.33, 0.78,
+              1.33, 0.94,
+              1.33, 1.05;
+        const Eigen::VectorXd vmax = Eigen::VectorXd::Constant(2, 2.0);
+        const Eigen::VectorXd amax = Eigen::VectorXd::Constant(2, 6.0);
+        const Eigen::VectorXd jmax = Eigen::VectorXd::Constant(2, 40.0);
+
+        const auto out = gp::retime_candidate_toppra(wp, vmax, amax, true, nullptr, &jmax, 5);
+        EXPECT_EQ(out.diagnostics.solve_path, gp::ToppraSolvePath::CurvedJerkOrder5);
+        EXPECT_FALSE(out.diagnostics.used_fallback) << out.diagnostics.fallback_reason;
+        verify_c2_and_bounds(out.trajectory, vmax, amax, jmax, "pos_acc_into_bend");
+        ASSERT_EQ(out.waypoint_indices.size(), 10u);
+        for (int i = 0; i < 10; ++i) {
+            EXPECT_NEAR((out.trajectory.positions.row(out.waypoint_indices[static_cast<size_t>(i)]) - wp.row(i)).norm(),
+                        0.0, 1e-12);
+        }
+        const auto builtin = gp::retime_trajectory(wp, vmax, amax, true, false, 0.0, nullptr, &jmax, 5);
+        EXPECT_LT(out.trajectory.duration(), builtin.duration());
+    }
+
+    // 3. Stress: Consecutive tight S-curves with multi-joint reversals (q'_j crossing 0).
+    {
+        constexpr int N = 16;
+        gp::RowMatrixXd wp(N, 3);
+        for (int i = 0; i < N; ++i) {
+            const double u = static_cast<double>(i) / static_cast<double>(N - 1);
+            wp(i, 0) = 1.6 * u + 0.25 * std::sin(2.0 * M_PI * u);
+            wp(i, 1) = 0.55 * std::sin(2.0 * M_PI * u);
+            wp(i, 2) = 0.35 * (1.0 - std::cos(2.0 * M_PI * u));
+        }
+        const Eigen::VectorXd vmax = Eigen::VectorXd::Constant(3, 1.8);
+        const Eigen::VectorXd amax = Eigen::VectorXd::Constant(3, 6.5);
+        const Eigen::VectorXd jmax = Eigen::VectorXd::Constant(3, 60.0);
+
+        const auto out = gp::retime_candidate_toppra(wp, vmax, amax, true, nullptr, &jmax, 5);
+        EXPECT_EQ(out.diagnostics.solve_path, gp::ToppraSolvePath::CurvedJerkOrder5);
+        EXPECT_FALSE(out.diagnostics.used_fallback) << out.diagnostics.fallback_reason;
+        verify_c2_and_bounds(out.trajectory, vmax, amax, jmax, "consecutive_s_curves");
+        const auto builtin = gp::retime_trajectory(wp, vmax, amax, true, false, 0.0, nullptr, &jmax, 5);
+        EXPECT_LT(out.trajectory.duration(), builtin.duration());
+    }
+
+    // 4. Scalable grid (m > 160) & dense curved waypoint invariance: m = 14, 65, and 200.
+    {
+        const Eigen::VectorXd vmax = Eigen::VectorXd::Constant(3, 1.8);
+        const Eigen::VectorXd amax = Eigen::VectorXd::Constant(3, 6.5);
+        const Eigen::VectorXd jmax = Eigen::VectorXd::Constant(3, 65.0);
+
+        double dur_14 = 0.0;
+        for (int m : {14, 65, 200}) {
+            gp::RowMatrixXd wp(m, 3);
+            for (int i = 0; i < m; ++i) {
+                const double u = static_cast<double>(i) / static_cast<double>(m - 1);
+                wp(i, 0) = 2.0 * u;
+                wp(i, 1) = 0.45 * std::sin(M_PI * u);
+                wp(i, 2) = -0.35 * std::sin(2.0 * M_PI * u);
+            }
+            const auto out = gp::retime_candidate_toppra(wp, vmax, amax, true, nullptr, &jmax, 5);
+            EXPECT_EQ(out.diagnostics.solve_path, gp::ToppraSolvePath::CurvedJerkOrder5) << "m=" << m;
+            EXPECT_FALSE(out.diagnostics.used_fallback) << "m=" << m << " reason=" << out.diagnostics.fallback_reason;
+            verify_c2_and_bounds(out.trajectory, vmax, amax, jmax, "scalable_dense_curve");
+
+            ASSERT_EQ(out.waypoint_indices.size(), static_cast<size_t>(m));
+            for (int i = 0; i < m; ++i) {
+                EXPECT_NEAR((out.trajectory.positions.row(out.waypoint_indices[static_cast<size_t>(i)]) - wp.row(i)).norm(),
+                            0.0, 1e-12)
+                    << "m=" << m << " i=" << i;
+            }
+            if (m == 14) {
+                dur_14 = out.trajectory.duration();
+            } else {
+                EXPECT_LE(out.trajectory.duration(), dur_14 * 1.15) << "m=" << m;
+            }
+            const auto builtin = gp::retime_trajectory(wp, vmax, amax, true, false, 0.0, nullptr, &jmax, 5);
+            EXPECT_LT(out.trajectory.duration(), builtin.duration()) << "m=" << m;
+        }
+    }
+
+    // 5. Selective damped-knot handling (Review P1): 1 damped interior knot must NOT degenerate into
+    //    stop-at-every-knot across the remaining undamped interior knots.
+    {
+        constexpr int N = 10;
+        gp::RowMatrixXd wp(N, 2);
+        for (int i = 0; i < N; ++i) {
+            const double u = static_cast<double>(i) / static_cast<double>(N - 1);
+            wp(i, 0) = 2.2 * u;
+            wp(i, 1) = 0.45 * std::sin(M_PI * u);
+        }
+        const Eigen::VectorXd vmax = Eigen::VectorXd::Constant(2, 2.0);
+        const Eigen::VectorXd amax = Eigen::VectorXd::Constant(2, 6.0);
+        const Eigen::VectorXd jmax = Eigen::VectorXd::Constant(2, 50.0);
+
+        Eigen::VectorXd ks_single = Eigen::VectorXd::Ones(N);
+        ks_single(4) = 0.5;  // Single damped knot in the middle
+        const auto out_single = gp::retime_candidate_toppra(wp, vmax, amax, true, &ks_single, &jmax, 5);
+        verify_c2_and_bounds(out_single.trajectory, vmax, amax, jmax, "single_damped_knot");
+        EXPECT_FALSE(out_single.diagnostics.used_fallback) << out_single.diagnostics.fallback_reason;
+
+        int interior_stops = 0;
+        for (int i = 1; i < N - 1; ++i) {
+            const int row = out_single.waypoint_indices[static_cast<size_t>(i)];
+            const double spd = out_single.trajectory.velocities.row(row).norm();
+            if (spd < 1e-6) {
+                ++interior_stops;
+                EXPECT_EQ(i, 4) << "Unexpected stop at undamped interior knot " << i;
+                EXPECT_NEAR(out_single.trajectory.accelerations.row(row).norm(), 0.0, 1e-12);
+            } else {
+                EXPECT_GT(spd, 0.1) << "Undamped interior knot " << i << " nearly stalled";
+            }
+        }
+        EXPECT_EQ(interior_stops, 1);
+
+        // Compare against stopping at every interior knot to prove no stop-at-every-knot degeneration.
+        Eigen::VectorXd ks_all_zero = Eigen::VectorXd::Zero(N);
+        ks_all_zero(0) = 1.0;
+        ks_all_zero(N - 1) = 1.0;
+        const auto out_all_stops = gp::retime_candidate_toppra(wp, vmax, amax, true, &ks_all_zero, &jmax, 5);
+        EXPECT_LT(out_single.trajectory.duration(), out_all_stops.trajectory.duration() * 0.70);
+    }
+
+    // 6. Diagnostics observability & explicit Step-1 fallback contract (Review P2).
+    {
+        // 6a. Order-3 diagnostics report StandardOrder3, no fallback.
+        gp::RowMatrixXd wp_c(4, 2);
+        wp_c << 0.0, 0.0,
+                0.3, 0.2,
+                0.7, 0.1,
+                1.0, 0.0;
+        const Eigen::VectorXd vmax = Eigen::VectorXd::Constant(2, 2.0);
+        const Eigen::VectorXd amax = Eigen::VectorXd::Constant(2, 6.0);
+        const auto out3 = gp::retime_candidate_toppra(wp_c, vmax, amax, true, nullptr, nullptr, 3);
+        EXPECT_EQ(out3.diagnostics.solve_path, gp::ToppraSolvePath::StandardOrder3);
+        EXPECT_FALSE(out3.diagnostics.used_fallback);
+
+        // 6b. Order-5 without finite jerk limits reports Step1FallbackOrder5 with used_fallback == false.
+        const auto out5_noj = gp::retime_candidate_toppra(wp_c, vmax, amax, true, nullptr, nullptr, 5);
+        EXPECT_EQ(out5_noj.diagnostics.solve_path, gp::ToppraSolvePath::Step1FallbackOrder5);
+        EXPECT_FALSE(out5_noj.diagnostics.used_fallback);
+        EXPECT_FALSE(out5_noj.diagnostics.fallback_reason.empty());
+
+        // 6c. Deterministic fallback trigger: essentially unbounded finite jerk (jmax=1e6) where Step-1
+        //     2nd-order TOPP-RA already hits minimal duration, proving fallback path is exercised & certified.
+        const Eigen::VectorXd j_huge = Eigen::VectorXd::Constant(2, 1e6);
+        const auto out_fb = gp::retime_candidate_toppra(wp_c, vmax, amax, true, nullptr, &j_huge, 5);
+        EXPECT_EQ(out_fb.diagnostics.solve_path, gp::ToppraSolvePath::Step1FallbackOrder5);
+        EXPECT_TRUE(out_fb.diagnostics.used_fallback);
+        EXPECT_FALSE(out_fb.diagnostics.fallback_reason.empty());
+        verify_c2_and_bounds(out_fb.trajectory, vmax, amax, j_huge, "deterministic_step1_fallback");
+
+        // 6d. Pathological zigzag micro-oscillation under tight jerk stays certified and never throws.
+        gp::RowMatrixXd wp_zig(9, 2);
+        wp_zig << 0.00,  0.00,
+                  0.05,  0.20,
+                  0.10, -0.20,
+                  0.15,  0.20,
+                  0.20, -0.20,
+                  0.25,  0.20,
+                  0.30, -0.20,
+                  0.35,  0.20,
+                  0.40,  0.00;
+        const Eigen::VectorXd j_tight = Eigen::VectorXd::Constant(2, 2.0);
+        const auto out_zig = gp::retime_candidate_toppra(wp_zig, vmax, amax, true, nullptr, &j_tight, 5);
+        verify_c2_and_bounds(out_zig.trajectory, vmax, amax, j_tight, "pathological_zigzag");
+        if (out_zig.diagnostics.used_fallback) {
+            EXPECT_EQ(out_zig.diagnostics.solve_path, gp::ToppraSolvePath::Step1FallbackOrder5);
+            EXPECT_FALSE(out_zig.diagnostics.fallback_reason.empty());
+        } else {
+            EXPECT_EQ(out_zig.diagnostics.solve_path, gp::ToppraSolvePath::CurvedJerkOrder5);
+        }
     }
 }
 
