@@ -53,7 +53,7 @@ TEST(EventConnection, MoveAssignmentDisconnectsPreviousSubscription) {
 
 TEST(EventConnection, HeadlessTreesDoNotReceiveWindowEvents) {
     for (int i = 0; i < 100; ++i) {
-        auto* tree = Object::New<SceneTree>(false);
+        auto* tree = Object::New<SceneTree>();
         Event::Fire(WindowCloseEvent{});
         EXPECT_FALSE(tree->IsQuitRequested());
         Object::Delete(tree);

@@ -73,7 +73,6 @@
 #include <gobot/scene/resources/texture.hpp>
 #include <gobot/scene/scene_command.hpp>
 #include <gobot/scene/scene_tree.hpp>
-#include <gobot/scene/window.hpp>
 #include "imgui.h"
 #include "imgui_extension/icon_fonts/icons_material_design_icons.h"
 

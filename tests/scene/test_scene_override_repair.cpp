@@ -37,7 +37,6 @@
 #include "gobot/scene/scene_command.hpp"
 #include "gobot/scene/scene_override_repair.hpp"
 #include "gobot/scene/scene_tree.hpp"
-#include "gobot/scene/window.hpp"
 
 namespace gobot {
 namespace {
@@ -1368,7 +1367,7 @@ TEST(SceneOverrideRepairTest, p23_2_failure_injection_in_live_scene_tree_rolls_b
              {"Arm/Wrist", "ProbeB", MakeProbeSubtree("ProbeB")}});
 
     // Mount into a real headless SceneTree to verify live EnterTree/ExitTree rollback state.
-    SceneTree* tree = SceneTree::New<SceneTree>(false);
+    SceneTree* tree = SceneTree::New<SceneTree>();
     tree->Initialize();
     struct TreeCleanup {
         SceneTree* tree{nullptr};

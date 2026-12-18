@@ -20,7 +20,6 @@
 #include <gobot/scene/resources/packed_scene.hpp>
 #include <gobot/scene/robot_3d.hpp>
 #include <gobot/scene/scene_tree.hpp>
-#include <gobot/scene/window.hpp>
 
 namespace {
 
@@ -678,7 +677,7 @@ TEST(TestResourceFormatURDF, external_robot_link_global_transforms_follow_urdf_j
 
     ScopedProjectSettings project_settings;
     auto render_server = std::make_unique<gobot::RenderServer>();
-    auto* tree = gobot::Object::New<gobot::SceneTree>(false);
+    auto* tree = gobot::Object::New<gobot::SceneTree>();
     tree->Initialize();
 
     gobot::Ref<gobot::ResourceFormatLoaderURDF> loader = gobot::MakeRef<gobot::ResourceFormatLoaderURDF>();

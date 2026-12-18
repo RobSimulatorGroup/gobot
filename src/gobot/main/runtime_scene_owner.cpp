@@ -3,7 +3,6 @@
 #include "gobot/core/object.hpp"
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/scene_tree.hpp"
-#include "gobot/scene/window.hpp"
 
 namespace gobot {
 
@@ -17,7 +16,7 @@ void RuntimeSceneOwner::Attach(Node* scene_root) {
     }
 
     Clear();
-    runtime_tree_ = Object::New<SceneTree>(false);
+    runtime_tree_ = Object::New<SceneTree>();
     scene_root_ = scene_root;
     runtime_tree_->Initialize();
     runtime_tree_->GetRoot()->AddChild(scene_root_, false);

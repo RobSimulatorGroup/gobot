@@ -8,7 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <gobot/scene/node.hpp>
-#include <gobot/scene/window.hpp>
+#include <gobot/scene/scene_tree.hpp>
 #include <gobot/rendering/render_server.hpp>
 
 namespace gobot {
@@ -38,7 +38,7 @@ protected:
     void SetUp() override {
         render_server = std::make_unique<gobot::RenderServer>();
 
-        tree = gobot::SceneTree::New<gobot::SceneTree>(false);
+        tree = gobot::SceneTree::New<gobot::SceneTree>();
         tree->Initialize();
         node = gobot::Node::New<gobot::Node>();
     }
@@ -57,8 +57,8 @@ protected:
 // TODO: ValidateChildName
 
 TEST_F(TestNode, add_child) {
-    ASSERT_EQ(gobot::SceneTree::GetInstance()->GetRoot()->GetChildCount(), 0);
-    ASSERT_EQ(gobot::SceneTree::GetInstance()->GetNodeCount(), 1);
+    ASSERT_EQ(tree->GetRoot()->GetChildCount(), 0);
+    ASSERT_EQ(tree->GetNodeCount(), 1);
 
     // Check initial node setup
     ASSERT_TRUE(node->GetName().empty());
@@ -69,63 +69,63 @@ LOG_OFF;
 LOG_ON;
     ASSERT_EQ(node->GetChildCount(), 0);
 
-    gobot::SceneTree::GetInstance()->GetRoot()->AddChild(node);
+    tree->GetRoot()->AddChild(node);
 
-    ASSERT_EQ(gobot::SceneTree::GetInstance()->GetRoot()->GetChildCount(), 1);
-    ASSERT_EQ(gobot::SceneTree::GetInstance()->GetNodeCount(), 2);
+    ASSERT_EQ(tree->GetRoot()->GetChildCount(), 1);
+    ASSERT_EQ(tree->GetNodeCount(), 2);
 
     ASSERT_TRUE(!node->GetName().empty());
     ASSERT_TRUE(node->IsInsideTree());
-    ASSERT_EQ(gobot::SceneTree::GetInstance()->GetRoot(), node->GetParent());
+    ASSERT_EQ(tree->GetRoot(), node->GetParent());
     ASSERT_FALSE(node->GetPath().IsEmpty());
     ASSERT_EQ(node->GetChildCount(), 0);
 
-    gobot::Node *child = gobot::SceneTree::GetInstance()->GetRoot()->GetChild(0);
+    gobot::Node *child = tree->GetRoot()->GetChild(0);
     ASSERT_EQ(child, node);
 }
 
 TEST_F(TestNode, get_node_by_path) {
-    gobot::SceneTree::GetInstance()->GetRoot()->AddChild(node);
+    tree->GetRoot()->AddChild(node);
 
-    gobot::Node *child_by_path = gobot::SceneTree::GetInstance()->GetRoot()->GetNodeOrNull(node->GetPath());
+    gobot::Node *child_by_path = tree->GetRoot()->GetNodeOrNull(node->GetPath());
     ASSERT_EQ(child_by_path, node);
 
-    child_by_path = gobot::SceneTree::GetInstance()->GetRoot()->GetNodeOrNull(gobot::NodePath("Node"));
+    child_by_path = tree->GetRoot()->GetNodeOrNull(gobot::NodePath("Node"));
     ASSERT_EQ(child_by_path, nullptr);
 
-    child_by_path = gobot::SceneTree::GetInstance()->GetRoot()->GetNodeOrNull(gobot::NodePath("/root/Node"));
+    child_by_path = tree->GetRoot()->GetNodeOrNull(gobot::NodePath("/root/Node"));
     ASSERT_EQ(child_by_path, nullptr);
 
     node->SetName("Node");
 
-    child_by_path = gobot::SceneTree::GetInstance()->GetRoot()->GetNodeOrNull(node->GetPath());
+    child_by_path = tree->GetRoot()->GetNodeOrNull(node->GetPath());
     ASSERT_EQ(child_by_path, node);
 
-    child_by_path = gobot::SceneTree::GetInstance()->GetRoot()->GetNodeOrNull(gobot::NodePath("Node"));
+    child_by_path = tree->GetRoot()->GetNodeOrNull(gobot::NodePath("Node"));
     ASSERT_EQ(child_by_path, node);
 
-    child_by_path = gobot::SceneTree::GetInstance()->GetRoot()->GetNodeOrNull(gobot::NodePath("/root/Node"));
+    child_by_path = tree->GetRoot()->GetNodeOrNull(gobot::NodePath("/root/Node"));
     ASSERT_EQ(child_by_path, node);
 
-    bool has_node = gobot::SceneTree::GetInstance()->GetRoot()->HasNode(gobot::NodePath("/root/Node"));
+    bool has_node = tree->GetRoot()->HasNode(gobot::NodePath("/root/Node"));
     ASSERT_TRUE(has_node);
 
-    child_by_path = gobot::SceneTree::GetInstance()->GetRoot()->GetNode(gobot::NodePath("/root/Node"));
+    child_by_path = tree->GetRoot()->GetNode(gobot::NodePath("/root/Node"));
     ASSERT_EQ(child_by_path, node);
 
-    ASSERT_EQ(gobot::SceneTree::GetInstance()->GetRoot(),
-              child_by_path->FindCommonParentWith(gobot::SceneTree::GetInstance()->GetRoot()));
+    ASSERT_EQ(tree->GetRoot(),
+              child_by_path->FindCommonParentWith(tree->GetRoot()));
 
-    gobot::NodePath path_to_root = child_by_path->GetPathTo(gobot::SceneTree::GetInstance()->GetRoot());
+    gobot::NodePath path_to_root = child_by_path->GetPathTo(tree->GetRoot());
     ASSERT_EQ(path_to_root, gobot::NodePath("../"));
 }
 
 TEST_F(TestNode, remove_node) {
-    gobot::SceneTree::GetInstance()->GetRoot()->AddChild(node);
+    tree->GetRoot()->AddChild(node);
 
-    gobot::SceneTree::GetInstance()->GetRoot()->RemoveChild(node);
-    ASSERT_EQ(gobot::SceneTree::GetInstance()->GetRoot()->GetChildCount(), 0);
-    ASSERT_EQ(gobot::SceneTree::GetInstance()->GetNodeCount(), 1);
+    tree->GetRoot()->RemoveChild(node);
+    ASSERT_EQ(tree->GetRoot()->GetChildCount(), 0);
+    ASSERT_EQ(tree->GetNodeCount(), 1);
 
     ASSERT_FALSE(node->IsInsideTree());
     ASSERT_EQ(node->GetParent(), nullptr);
@@ -154,10 +154,10 @@ TEST(TestNodeLifecycle, delete_root_recursively_deletes_children) {
 }
 
 TEST_F(TestNode, reparent_node) {
-    gobot::SceneTree::GetInstance()->GetRoot()->AddChild(node);
-    node->Reparent(gobot::SceneTree::GetInstance()->GetRoot());
+    tree->GetRoot()->AddChild(node);
+    node->Reparent(tree->GetRoot());
 
-    gobot::Node *child = gobot::SceneTree::GetInstance()->GetRoot()->GetChild(0);
+    gobot::Node *child = tree->GetRoot()->GetChild(0);
     ASSERT_EQ(child, node);
     ASSERT_TRUE(node->IsInsideTree());
 }
@@ -165,7 +165,7 @@ TEST_F(TestNode, reparent_node) {
 TEST_F(TestNode, physics_process_notification_runs_separately_from_process_notification) {
     std::vector<gobot::NotificationType> notifications;
     auto* recorder = gobot::Node::New<gobot::NotificationRecorderNode>(&notifications);
-    gobot::SceneTree::GetInstance()->GetRoot()->AddChild(recorder);
+    tree->GetRoot()->AddChild(recorder);
 
     tree->PhysicsProcess(0.01);
     ASSERT_EQ(notifications.size(), 1);
@@ -184,7 +184,7 @@ TEST_F(TestNode, get_node_resolves_dot_and_dotdot_and_rejects_missing_intermedia
     auto* sibling = gobot::Node::New<gobot::Node>();
     sibling->SetName("Sibling");
 
-    gobot::SceneTree::GetInstance()->GetRoot()->AddChild(parent);
+    tree->GetRoot()->AddChild(parent);
     parent->AddChild(first);
     parent->AddChild(sibling);
 
@@ -208,8 +208,8 @@ TEST_F(TestNode, add_child_and_reparent_reject_already_parented_and_cycles) {
     auto* grandchild = gobot::Node::New<gobot::Node>();
     grandchild->SetName("Grandchild");
 
-    gobot::SceneTree::GetInstance()->GetRoot()->AddChild(parent_a);
-    gobot::SceneTree::GetInstance()->GetRoot()->AddChild(parent_b);
+    tree->GetRoot()->AddChild(parent_a);
+    tree->GetRoot()->AddChild(parent_b);
     parent_a->AddChild(child);
     child->AddChild(grandchild);
 
@@ -221,13 +221,13 @@ TEST_F(TestNode, add_child_and_reparent_reject_already_parented_and_cycles) {
 
     // Ancestor cycle via AddChild or Reparent must be rejected.
     grandchild->AddChild(parent_a);
-    EXPECT_EQ(parent_a->GetParent(), gobot::SceneTree::GetInstance()->GetRoot());
+    EXPECT_EQ(parent_a->GetParent(), tree->GetRoot());
 
     parent_a->Reparent(parent_a);
-    EXPECT_EQ(parent_a->GetParent(), gobot::SceneTree::GetInstance()->GetRoot());
+    EXPECT_EQ(parent_a->GetParent(), tree->GetRoot());
 
     parent_a->Reparent(grandchild);
-    EXPECT_EQ(parent_a->GetParent(), gobot::SceneTree::GetInstance()->GetRoot());
+    EXPECT_EQ(parent_a->GetParent(), tree->GetRoot());
     EXPECT_EQ(grandchild->GetChildCount(), 0);
     LOG_ON;
 }

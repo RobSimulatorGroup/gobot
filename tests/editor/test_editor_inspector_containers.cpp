@@ -140,7 +140,7 @@ TEST(TestEditorInteractions, P14aInspectorMetadataGroupingConditionalVisibilityA
     // 3. Headless ImGui frame render inside SceneTree exercises every Section/Group/Property Begin/End.
     joint->SetJointType(JointType::Revolute);
     joint->SetDriveMode(JointDriveMode::Position);
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     tree->GetRoot()->AddChild(inspector);
     tree->GetRoot()->AddChild(link_inspector);
@@ -273,7 +273,7 @@ TEST(TestEditorInteractions, P14aNestedResourceInspectorMetadataGroupingAndCondi
     mesh_node->SetName("MatHolder");
     mesh_node->SetMaterial(mat);
 
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     Variant mesh_var(mesh_node);
     auto* inspector = Object::New<EditorInspector>(mesh_var);
@@ -341,7 +341,7 @@ TEST(TestEditorInteractions, P14bSequenceContainerLimitImpedanceFixedConstraints
         Object::Delete(src_root);
     }
 
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     tree->GetRoot()->AddChild(editor);
@@ -528,7 +528,7 @@ TEST(TestEditorInteractions, P14bAssociativeFixedArrayResourceVectorAndLargePagi
     auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
     EditorInspector::AddInspectorPlugin(default_plugin);
 
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     tree->GetRoot()->AddChild(editor);
@@ -680,7 +680,7 @@ TEST(TestEditorInteractions, p14_container_imgui_add_button_stable_open_state_an
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -846,7 +846,7 @@ TEST(TestEditorInteractions,
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -1136,7 +1136,7 @@ TEST(TestEditorInteractions,
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -1624,7 +1624,7 @@ TEST(TestEditorInteractions, p14_review_r4_assoc_exact_key_order_nan_heap_and_lo
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -1716,7 +1716,7 @@ TEST(TestEditorInteractions, p14_review_r5_multimap_duplicate_key_mutations_bloc
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
 
     auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
@@ -1935,7 +1935,7 @@ TEST(TestEditorInteractions, p14_review_r5_inspector_signed_unsigned_integer_key
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
 
     auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();

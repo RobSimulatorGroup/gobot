@@ -30,7 +30,6 @@
 #include <gobot/scene/scene_tree.hpp>
 #include <gobot/scene/tactile_sensor_3d.hpp>
 #include <gobot/scene/terrain_3d.hpp>
-#include <gobot/scene/window.hpp>
 
 namespace {
 
@@ -82,7 +81,7 @@ TEST(TestIpcSceneCompiler, sha256_matches_standard_vectors) {
 }
 
 TEST(TestIpcSceneCompiler, compiles_deterministic_content_addressed_artifact) {
-    gobot::SceneTree tree(false);
+    gobot::SceneTree tree;
     tree.Initialize();
     auto* root = gobot::Object::New<gobot::Node3D>();
     root->SetName("ipc_world");
@@ -160,7 +159,7 @@ TEST(TestIpcSceneCompiler, compiles_deterministic_content_addressed_artifact) {
 }
 
 TEST(TestIpcSceneCompiler, compiles_thin_shell_deformable) {
-    gobot::SceneTree tree(false);
+    gobot::SceneTree tree;
     tree.Initialize();
     auto* body = gobot::Object::New<gobot::DeformableBody3D>();
     body->SetName("film");
@@ -195,7 +194,7 @@ TEST(TestIpcSceneCompiler, compiles_thin_shell_deformable) {
 }
 
 TEST(TestIpcSceneCompiler, compiles_loose_static_box_and_mesh_colliders) {
-    gobot::SceneTree tree(false);
+    gobot::SceneTree tree;
     tree.Initialize();
     auto* root = gobot::Object::New<gobot::Node3D>();
     root->SetName("static_world");
@@ -242,7 +241,7 @@ TEST(TestIpcSceneCompiler, compiles_loose_static_box_and_mesh_colliders) {
 }
 
 TEST(TestIpcSceneCompiler, reports_terrain_as_unsupported) {
-    gobot::SceneTree tree(false);
+    gobot::SceneTree tree;
     tree.Initialize();
     auto* terrain = gobot::Object::New<gobot::Terrain3D>();
     terrain->SetName("terrain");
@@ -256,7 +255,7 @@ TEST(TestIpcSceneCompiler, reports_terrain_as_unsupported) {
 }
 
 TEST(TestIpcSceneCompiler, rejects_invalid_deformable_mesh) {
-    gobot::SceneTree tree(false);
+    gobot::SceneTree tree;
     tree.Initialize();
     auto* body = gobot::Object::New<gobot::DeformableBody3D>();
     body->SetName("invalid");
@@ -273,7 +272,7 @@ TEST(TestIpcSceneCompiler, rejects_invalid_deformable_mesh) {
 }
 
 TEST(TestIpcSceneCompiler, accepts_small_uniform_scale_and_rejects_invalid_surface) {
-    gobot::SceneTree tree(false);
+    gobot::SceneTree tree;
     tree.Initialize();
     auto* body = gobot::Object::New<gobot::DeformableBody3D>();
     body->SetName("small_body");
@@ -317,7 +316,7 @@ TEST(TestIpcSceneCompiler, accepts_small_uniform_scale_and_rejects_invalid_surfa
 }
 
 TEST(TestIpcSceneCompiler, records_robot_fk_and_inertial_topology) {
-    gobot::SceneTree tree(false);
+    gobot::SceneTree tree;
     tree.Initialize();
     auto* robot = gobot::Object::New<gobot::Robot3D>();
     robot->SetName("hand");
@@ -425,7 +424,7 @@ TEST(TestIpcSceneCompiler, records_robot_fk_and_inertial_topology) {
 }
 
 TEST(TestIpcSceneCompiler, compiles_explicit_couplings_in_canonical_order) {
-    gobot::SceneTree tree(false);
+    gobot::SceneTree tree;
     tree.Initialize();
     auto* root = gobot::Object::New<gobot::Node3D>();
     root->SetName("coupled_world");
@@ -491,7 +490,7 @@ TEST(TestIpcSceneCompiler, compiles_explicit_couplings_in_canonical_order) {
 }
 
 TEST(TestIpcSceneCompiler, compiles_standalone_rigid_body_coupling) {
-    gobot::SceneTree tree(false);
+    gobot::SceneTree tree;
     tree.Initialize();
     auto* root = gobot::Object::New<gobot::Node3D>();
     root->SetName("rigid_world");
@@ -531,7 +530,7 @@ TEST(TestIpcSceneCompiler, compiles_standalone_rigid_body_coupling) {
 }
 
 TEST(TestIpcSceneCompiler, rejects_invalid_or_duplicate_couplings) {
-    gobot::SceneTree tree(false);
+    gobot::SceneTree tree;
     tree.Initialize();
     auto* root = gobot::Object::New<gobot::Node3D>();
     root->SetName("coupled_world");
@@ -577,7 +576,7 @@ TEST(TestIpcSceneCompiler, rejects_invalid_or_duplicate_couplings) {
 }
 
 TEST(TestIpcSceneCompiler, treats_coupled_floating_base_as_external_proxy) {
-    gobot::SceneTree tree(false);
+    gobot::SceneTree tree;
     tree.Initialize();
     auto* root = gobot::Object::New<gobot::Node3D>();
     root->SetName("floating_world");
@@ -624,7 +623,7 @@ TEST(TestIpcSceneCompiler, treats_coupled_floating_base_as_external_proxy) {
 }
 
 TEST(TestIpcSceneCompiler, compiles_and_validates_deformable_attachments) {
-    gobot::SceneTree tree(false);
+    gobot::SceneTree tree;
     tree.Initialize();
     auto* root = gobot::Object::New<gobot::Node3D>();
     root->SetName("attachment_world");

@@ -31,7 +31,6 @@
 #include <gobot/scene/resources/triangle_mesh_shape_3d.hpp>
 #include <gobot/scene/scene_initializer.hpp>
 #include <gobot/scene/scene_tree.hpp>
-#include <gobot/scene/window.hpp>
 #include <gobot/simulation/simulation_server.hpp>
 
 class TestScenePlaySession : public testing::Test {
@@ -60,7 +59,7 @@ protected:
                (project_path / "scripts" / "root_lookup.txt").string().c_str(),
                1);
         ASSERT_TRUE(project_settings->SetProjectPath(project_path.string()));
-        tree = gobot::SceneTree::New<gobot::SceneTree>(false);
+        tree = gobot::SceneTree::New<gobot::SceneTree>();
         tree->Initialize();
         root = gobot::Object::New<gobot::Node3D>();
         root->SetName("EditedRoot");

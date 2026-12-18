@@ -6,6 +6,7 @@
 
 #include "editor_test_helpers.hpp"
 
+#include "gobot/core/os/input.hpp"
 #include "gobot/editor/drag_transaction_controller.hpp"
 
 using gobot::test_editor::ContainsName;
@@ -17,7 +18,7 @@ TEST(TestEditorInteractions, p13c_play_selection_tracks_object_id_and_clears_whe
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -77,7 +78,7 @@ TEST(TestEditorInteractions, p13c_inspector_sharing_scan_skips_non_resource_cont
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -146,7 +147,7 @@ TEST(TestEditorInteractions, p13c_editor_pause_and_resume_preserves_declared_pla
     ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -241,7 +242,7 @@ TEST(TestEditorInteractions, p13c_physics_panel_draw_preserves_stop_backend_rest
     ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
 
@@ -519,7 +520,7 @@ TEST(TestEditorInteractions, p13c_runtime_inspector_blocks_shared_proxy_slot_wri
     ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -757,7 +758,7 @@ TEST(TestEditorInteractions, p20_deleted_in_undo_node_hidden_from_editor_selecti
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -1313,4 +1314,47 @@ TEST(TestEditorInteractions, drag_controller_abandon_recovers_from_unreachable_o
     EXPECT_TRUE(replacement_stack.CanUndo());
 
     Object::Delete(root);
+}
+
+TEST(TestEditorInteractions, p31a_editor_headless_construct_and_per_tree_quit_routing) {
+    using namespace gobot;
+
+    ProjectSettings settings;
+    Input input;
+    RenderServer render_server;
+    SimulationServer simulation;
+
+    // Editor can be constructed headlessly with no SceneTree in existence at all.
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+
+    // Headless ImGuiManager must complete full multi-frame BeginFrame/EndFrame cycles
+    // cleanly across consecutive SceneTree::Process ticks without manual ImGui setup.
+    auto* tree_a = Object::New<SceneTree>();
+    tree_a->Initialize();
+    auto* tree_b = Object::New<SceneTree>();
+    tree_b->Initialize();
+    tree_b->GetRoot()->AddChild(editor);
+    ASSERT_EQ(editor->GetTree(), tree_b);
+
+    // Run 3 consecutive headless frames through SceneTree::Process before any quit request.
+    for (int frame = 0; frame < 3; ++frame) {
+        EXPECT_FALSE(tree_b->Process(1.0 / 60.0));
+    }
+
+    // Quit requests on both trees: Editor must only confirm quit on its own owning tree_b.
+    tree_a->RequestQuit();
+    tree_b->RequestQuit();
+
+    EXPECT_TRUE(tree_b->Process(1.0 / 60.0));
+    EXPECT_FALSE(tree_b->IsQuitRequested());
+
+    // Sibling tree_a remains untouched.
+    EXPECT_TRUE(tree_a->IsQuitRequested());
+    EXPECT_FALSE(tree_a->Process(1.0 / 60.0));
+
+    tree_b->Finalize();
+    Object::Delete(tree_b);
+    tree_a->Finalize();
+    Object::Delete(tree_a);
 }

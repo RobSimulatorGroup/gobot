@@ -18,7 +18,6 @@
 #include "gobot/core/os/os.hpp"
 #include "gobot/scene/scene_tree.hpp"
 #include "gobot/scene/scene_command.hpp"
-#include "gobot/scene/window.hpp"
 #include "gobot/scene/joint_3d.hpp"
 #include "gobot/scene/node_3d.hpp"
 #include "gobot/scene/robot_3d.hpp"

@@ -311,7 +311,23 @@ def main() -> int:
             )
 
     separated_services = {
-        "src/gobot/scene/scene_tree.cpp": ("gobot/simulation/",),
+        "include/gobot/scene/scene_tree.hpp": (
+            "gobot/scene/window.hpp", "gobot/core/os/window.hpp", "gobot/core/events/",
+            "gobot/simulation/", "gobot/drivers/", "gobot/editor/",
+        ),
+        "src/gobot/scene/scene_tree.cpp": (
+            "gobot/scene/window.hpp", "gobot/core/os/window.hpp", "gobot/core/events/",
+            "gobot/simulation/", "gobot/drivers/", "gobot/editor/",
+        ),
+        "include/gobot/rendering/render_server.hpp": (
+            "gobot/scene/scene_tree.hpp", "gobot/scene/window.hpp", "gobot/core/os/window.hpp",
+        ),
+        "src/gobot/rendering/render_server.cpp": (
+            "gobot/scene/scene_tree.hpp", "gobot/scene/window.hpp", "gobot/core/os/window.hpp",
+        ),
+        "src/gobot/editor/imgui/imgui_manager.cpp": (
+            "gobot/scene/scene_tree.hpp", "gobot/scene/window.hpp",
+        ),
         "src/gobot/main/engine_context.cpp": ("gobot/python/",),
         "src/gobot/drivers/opengl/debug_draw_gl.cpp": (
             "gobot/scene/", "gobot/simulation/", "gobot/physics/backends/",
@@ -325,6 +341,29 @@ def main() -> int:
             match = INCLUDE_RE.match(line)
             if match and match.group(1).startswith(forbidden):
                 violations.append(f"{relative}:{line_number}: service boundary includes {match.group(1)!r}")
+
+    for relative in (
+        "include/gobot/scene/scene_tree.hpp",
+        "src/gobot/scene/scene_tree.cpp",
+    ):
+        text = (ROOT / relative).read_text(encoding="utf-8")
+        for token in ("s_singleton", "GetInstance"):
+            if token in text:
+                violations.append(
+                    f"{relative}: SceneTree must remain singleton-free (found {token!r})"
+                )
+
+    for relative in (
+        "include/gobot/rendering/render_server.hpp",
+        "src/gobot/rendering/render_server.cpp",
+        "src/gobot/editor/editor.cpp",
+        "src/gobot/editor/imgui/imgui_manager.cpp",
+    ):
+        text = (ROOT / relative).read_text(encoding="utf-8")
+        if "SceneTree::GetInstance" in text:
+            violations.append(
+                f"{relative}: must not access removed global SceneTree::GetInstance()"
+            )
 
     for root in (ROOT / "include/gobot", ROOT / "src/gobot"):
         for path in source_files(root, {".cpp", ".cc", ".hpp", ".h"}):

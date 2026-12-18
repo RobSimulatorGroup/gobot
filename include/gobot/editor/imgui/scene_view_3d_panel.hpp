@@ -17,7 +17,6 @@
 
 namespace gobot {
 
-class SceneTree;
 class EditorViewportRenderer;
 class Joint3D;
 class Link3D;
@@ -46,7 +45,6 @@ public:
                               bool mouse_inside_rect,
                               bool viewport_input_blocked);
 
-    SceneTree* current_scene_ = nullptr;
     std::uint32_t width_{0};
     std::uint32_t height_{0};
 

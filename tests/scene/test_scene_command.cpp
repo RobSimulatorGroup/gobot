@@ -27,7 +27,6 @@
 #include "gobot/scene/resources/primitive_mesh.hpp"
 #include "gobot/scene/scene_command.hpp"
 #include "gobot/scene/scene_tree.hpp"
-#include "gobot/scene/window.hpp"
 #include "gobot/simulation/simulation_server.hpp"
 
 namespace gobot {
@@ -3029,7 +3028,7 @@ TEST_F(TestSceneCommand, p13d_rebind_property_override_command_scalar_resource_r
 TEST_F(TestSceneCommand, p13d_transform_command_validates_target_local_and_rolls_back_on_failure) {
     using namespace gobot;
 
-    SceneTree* tree = SceneTree::New<SceneTree>(false);
+    SceneTree* tree = SceneTree::New<SceneTree>();
     tree->Initialize();
 
     // 1. Singular parent scale (0, 1, 1) makes parent global transform non-invertible.
@@ -3146,7 +3145,7 @@ TEST_F(TestSceneCommand, p13d_rotated_singular_ancestor_rejects_global_transform
         }
     } cleanup{scene_saver, scene_loader, project_dir};
 
-    SceneTree* tree = SceneTree::New<SceneTree>(false);
+    SceneTree* tree = SceneTree::New<SceneTree>();
     tree->Initialize();
 
     auto* base_src = Object::New<Node3D>();
@@ -3233,7 +3232,7 @@ TEST_F(TestSceneCommand, p13d_rotated_singular_ancestor_rejects_global_transform
 TEST_F(TestSceneCommand, p13d_global_transform_matches_rotated_large_offset_parent_without_spurious_override) {
     using namespace gobot;
 
-    SceneTree* tree = SceneTree::New<SceneTree>(false);
+    SceneTree* tree = SceneTree::New<SceneTree>();
     tree->Initialize();
 
     auto* parent = Object::New<Node3D>();
@@ -3281,7 +3280,7 @@ TEST_F(TestSceneCommand, p13d_global_transform_matches_rotated_large_offset_pare
 TEST_F(TestSceneCommand, p13d_global_rotate_around_existing_pivot_preserves_local_position_override) {
     using namespace gobot;
 
-    SceneTree* tree = SceneTree::New<SceneTree>(false);
+    SceneTree* tree = SceneTree::New<SceneTree>();
     tree->Initialize();
 
     auto* parent = Object::New<Node3D>();
@@ -3373,7 +3372,7 @@ TEST_F(TestSceneCommand, p13d_global_rotate_around_existing_pivot_preserves_loca
 TEST_F(TestSceneCommand, p13d_translating_mirrored_node_preserves_rotation_and_scale_inheritance) {
     using namespace gobot;
 
-    SceneTree* tree = SceneTree::New<SceneTree>(false);
+    SceneTree* tree = SceneTree::New<SceneTree>();
     tree->Initialize();
 
     auto* parent = Object::New<Node3D>();
@@ -3492,7 +3491,7 @@ TEST_F(TestSceneCommand, p13d_translating_mirrored_node_preserves_rotation_and_s
 TEST_F(TestSceneCommand, p13d_rotating_or_scaling_mirrored_instance_preserves_other_inherited_properties) {
     using namespace gobot;
 
-    auto* tree = SceneTree::New<SceneTree>(false);
+    auto* tree = SceneTree::New<SceneTree>();
     tree->Initialize();
     auto* parent = Object::New<Node3D>();
     parent->SetPosition(Vector3(10.0, -20.0, 30.0));

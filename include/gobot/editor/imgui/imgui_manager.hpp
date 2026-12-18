@@ -12,10 +12,12 @@
 
 namespace gobot {
 
+class WindowInterface;
+
 class GOBOT_EXPORT ImGuiManager : public Object {
     GOBCLASS(ImGuiManager, Object)
 public:
-    ImGuiManager();
+    explicit ImGuiManager(WindowInterface* host_window = nullptr);
 
     ~ImGuiManager();
 
@@ -35,6 +37,7 @@ private:
 private:
     static ImGuiManager* s_singleton;
 
+    WindowInterface* host_window_{nullptr};
     std::unique_ptr<ImGuiRenderer> imgui_renderer_{nullptr};
 
     float font_size_;

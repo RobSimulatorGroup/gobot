@@ -15,7 +15,6 @@
 #include "gobot/scene/resources/texture.hpp"
 #include "gobot/scene/node_3d.hpp"
 #include "gobot/scene/scene_tree.hpp"
-#include "gobot/scene/window.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -414,7 +413,7 @@ TEST(LuisaRendererGpu, RendersProgressiveFramesAndResetsAccumulation) {
         }
     };
     std::unique_ptr<SceneTree, decltype(delete_tree)> tree(
-            Object::New<SceneTree>(false), delete_tree);
+            Object::New<SceneTree>(), delete_tree);
     tree->Initialize();
 
     auto material = MakeRef<PBRMaterial3D>();
@@ -494,7 +493,7 @@ TEST(LuisaRendererGpu, RendersProgressiveFramesAndResetsAccumulation) {
     EXPECT_EQ(consecutive_stats.accumulated_samples, 2u);
 
     std::unique_ptr<SceneTree, decltype(delete_tree)> empty_tree(
-            Object::New<SceneTree>(false), delete_tree);
+            Object::New<SceneTree>(), delete_tree);
     empty_tree->Initialize();
     render_server->RenderSceneToViewport(viewport, empty_tree->GetRoot(), &camera);
     const SceneRendererStats fallback_stats = render_server->GetSceneRendererStats();

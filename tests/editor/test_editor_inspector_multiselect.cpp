@@ -29,7 +29,7 @@ TEST(TestEditorInteractions, p14c_multi_object_inspector_partial_readonly_undo_r
     ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -278,7 +278,7 @@ TEST(TestEditorInteractions, p14c_heterogeneous_selection_vector_axis_unit_confl
     ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -455,7 +455,7 @@ TEST(TestEditorInteractions, p14c_multi_target_containers_per_target_edit_and_le
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -609,7 +609,7 @@ TEST(TestEditorInteractions, p14c_scene_tree_imgui_multi_select_input_and_play_s
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -826,7 +826,7 @@ TEST(TestEditorInteractions, p14_batch_write_in_outer_tx_is_atomic_and_physics_m
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;
@@ -939,7 +939,7 @@ TEST(TestEditorInteractions, p14_viewport_ctrl_click_toggles_selection_and_neste
     ProjectSettings settings;
     RenderServer render_server;
     SimulationServer simulation;
-    auto* tree = Object::New<SceneTree>(false);
+    auto* tree = Object::New<SceneTree>();
     tree->Initialize();
     auto* editor = Object::New<Editor>();
     ImGui::GetIO().IniFilename = nullptr;

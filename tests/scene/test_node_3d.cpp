@@ -9,7 +9,7 @@
 #include <magic_enum.hpp>
 
 #include <gobot/scene/node_3d.hpp>
-#include <gobot/scene/window.hpp>
+#include <gobot/scene/scene_tree.hpp>
 #include <gobot/rendering/render_server.hpp>
 
 class TestNode3D : public testing::Test {
@@ -17,7 +17,7 @@ protected:
     void SetUp() override {
         render_server = std::make_unique<gobot::RenderServer>();
 
-        tree = gobot::SceneTree::New<gobot::SceneTree>(false);
+        tree = gobot::SceneTree::New<gobot::SceneTree>();
         tree->Initialize();
         node1 = gobot::Node3D::New<gobot::Node3D>();
         node1_1 = gobot::Node3D::New<gobot::Node3D>();
@@ -37,7 +37,7 @@ protected:
 TEST_F(TestNode3D, simple_operations) {
     using namespace gobot;
 
-    SceneTree::GetInstance()->GetRoot()->AddChild(node1);
+    tree->GetRoot()->AddChild(node1);
 
     Vector3 p = {1.0, 1.0, 1.0};
     node1->SetPosition(p);
@@ -77,7 +77,7 @@ TEST_F(TestNode3D, simple_operations) {
     node1->GetGlobalTransform();
     ASSERT_TRUE(node1->GetGlobalTransform().isApprox(Affine3::Identity(), CMP_EPSILON));
 
-    ASSERT_EQ(SceneTree::GetInstance()->GetRoot()->GetChild(0), node1);
+    ASSERT_EQ(tree->GetRoot()->GetChild(0), node1);
 
     node1->SetGlobalPosition(p * 2);
     ASSERT_TRUE(node1->GetGlobalPosition().isApprox(p * 2, CMP_EPSILON));
@@ -86,7 +86,7 @@ TEST_F(TestNode3D, simple_operations) {
 TEST_F(TestNode3D, complex_operations) {
     using namespace gobot;
 
-    SceneTree::GetInstance()->GetRoot()->AddChild(node1);
+    tree->GetRoot()->AddChild(node1);
     node1->SetName("base");
 
     node1->SetTransform(Affine3::Identity());
@@ -121,7 +121,7 @@ TEST_F(TestNode3D, complex_operations) {
 TEST_F(TestNode3D, child_global_transform_follows_parent_local_transform) {
     using namespace gobot;
 
-    SceneTree::GetInstance()->GetRoot()->AddChild(node1);
+    tree->GetRoot()->AddChild(node1);
     node1->SetName("parent");
 
     node1_1->SetName("child");
@@ -139,7 +139,7 @@ TEST_F(TestNode3D, child_global_transform_follows_parent_local_transform) {
 TEST_F(TestNode3D, child_visibility_in_tree_follows_parent_without_changing_local_visibility) {
     using namespace gobot;
 
-    SceneTree::GetInstance()->GetRoot()->AddChild(node1);
+    tree->GetRoot()->AddChild(node1);
     node1->SetName("parent");
     node1_1->SetName("child");
     node1->AddChild(node1_1);
@@ -168,7 +168,7 @@ TEST_F(TestNode3D, child_visibility_in_tree_follows_parent_without_changing_loca
 TEST_F(TestNode3D, to_global_to_local_and_translate_respect_parent_transform) {
     using namespace gobot;
 
-    SceneTree::GetInstance()->GetRoot()->AddChild(node1);
+    tree->GetRoot()->AddChild(node1);
     node1->SetName("Parent");
     node1_1->SetName("Child");
     node1->AddChild(node1_1);
@@ -189,7 +189,7 @@ TEST_F(TestNode3D, to_global_to_local_and_translate_respect_parent_transform) {
 TEST_F(TestNode3D, incremental_translate_and_scale_on_rotated_scaled_child_keep_axes_and_origin) {
     using namespace gobot;
 
-    SceneTree::GetInstance()->GetRoot()->AddChild(node1);
+    tree->GetRoot()->AddChild(node1);
     node1->SetName("Parent");
     node1_1->SetName("Child");
     node1->AddChild(node1_1);
@@ -226,8 +226,8 @@ TEST_F(TestNode3D, get_relative_transform_returns_identity_for_self_and_non_ance
 
     auto* grandchild = Node3D::New<Node3D>();
     auto* unrelated = Node3D::New<Node3D>();
-    SceneTree::GetInstance()->GetRoot()->AddChild(node1);
-    SceneTree::GetInstance()->GetRoot()->AddChild(unrelated);
+    tree->GetRoot()->AddChild(node1);
+    tree->GetRoot()->AddChild(unrelated);
     node1->SetName("Parent");
     node1_1->SetName("Child");
     grandchild->SetName("Grandchild");
@@ -243,7 +243,7 @@ TEST_F(TestNode3D, get_relative_transform_returns_identity_for_self_and_non_ance
     EXPECT_TRUE(grandchild->GetRelativeTransform(grandchild).isApprox(Affine3::Identity(), CMP_EPSILON));
     EXPECT_TRUE(grandchild->GetRelativeTransform(node1_1).translation().isApprox(Vector3(0.0f, 0.0f, 2.0f), CMP_EPSILON));
     EXPECT_TRUE(grandchild->GetRelativeTransform(node1).translation().isApprox(Vector3(0.0f, 5.0f, 2.0f), CMP_EPSILON));
-    EXPECT_TRUE(grandchild->GetRelativeTransform(SceneTree::GetInstance()->GetRoot()).translation().isApprox(
+    EXPECT_TRUE(grandchild->GetRelativeTransform(tree->GetRoot()).translation().isApprox(
             Vector3(10.0f, 5.0f, 2.0f), CMP_EPSILON));
 
     LOG_OFF;
