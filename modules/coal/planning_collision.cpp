@@ -2685,16 +2685,18 @@ PYBIND11_MODULE(_coal_native, module) {
             return std::move(arr);
         })
         .def_property_readonly("last_reason", &gp::OnlineTrajectoryExecutor::last_reason)
-        .def("start_trajectory", [](gp::OnlineTrajectoryExecutor& ex, const py::dict& plan_dict) {
+        .def("start_trajectory", [](gp::OnlineTrajectoryExecutor& ex, const py::dict& plan_dict,
+                                    const py::object& cancel_obj) {
             const int J = ex.world()->num_joints();
             const auto plan = parse_plan_result_dict(plan_dict, J);
+            const auto cancel_ptr = extract_cancel_flag(cancel_obj);
             gp::ExecutorStepResult res;
             {
                 py::gil_scoped_release release;
-                res = ex.start_trajectory(plan);
+                res = ex.start_trajectory(plan, cancel_ptr.get());
             }
             return executor_step_result_to_dict(res);
-        }, py::arg("initial_plan"))
+        }, py::arg("initial_plan"), py::arg("cancel") = py::none())
         .def("validate_prefix_or_brake", [](gp::OnlineTrajectoryExecutor& ex, double t_now, double t_handoff,
                                             const py::object& cancel_obj) {
             const auto cancel_ptr = extract_cancel_flag(cancel_obj);

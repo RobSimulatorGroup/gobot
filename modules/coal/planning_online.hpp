@@ -37,6 +37,8 @@ enum class PlanDiscardReason {
     UnsafeExecutionPrefix,
     HandoffDiscontinuity,
     EmergencyStopLatched,
+    InvalidExecutorState,
+    CandidateUncertified,
 };
 
 const char* execution_state_name(ExecutionState state) noexcept;
@@ -84,8 +86,11 @@ public:
     const Eigen::VectorXd& stopped_position() const { return q_stopped_; }
     const std::string& last_reason() const { return last_reason_; }
 
-    // Begin executing an initial plan after checking failure/timeout/cancel/world_version.
-    ExecutorStepResult start_trajectory(const PlanResultNative& initial_plan);
+    // Begin executing an initial plan from Idle (or recover from Stopped with boundary continuity).
+    // Rejects calls while Executing, Braking, or EmergencyStop, and re-certifies the candidate
+    // trajectory on the current pinned WorldSnapshot before accepting it.
+    ExecutorStepResult start_trajectory(const PlanResultNative& initial_plan,
+                                        const std::atomic<bool>* cancel_flag = nullptr);
 
     // Validate the execution prefix [t_now, t_handoff] of the active trajectory against the
     // current WorldSnapshot BEFORE committing to follow it. If unsafe, immediately triggers
@@ -124,6 +129,16 @@ public:
     ExecutorStepResult reset_from_emergency_stop(const Eigen::VectorXd& q_settled);
 
 private:
+    bool certify_candidate_plan(const WorldSnapshot& snap,
+                                const PlanResultNative& candidate,
+                                const Eigen::VectorXd* expected_q,
+                                const Eigen::VectorXd* expected_dq,
+                                const Eigen::VectorXd* expected_ddq,
+                                ExecutorStepResult& out,
+                                PlanDiscardReason& dr,
+                                std::string& msg,
+                                const std::atomic<bool>* cancel_flag) const;
+
     ExecutorStepResult enter_braking_or_estop(const WorldSnapshot& snap,
                                               const Eigen::VectorXd& q_now,
                                               const Eigen::VectorXd& dq_now,

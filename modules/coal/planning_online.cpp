@@ -40,6 +40,8 @@ const char* plan_discard_reason_name(PlanDiscardReason reason) noexcept {
         case PlanDiscardReason::UnsafeExecutionPrefix: return "unsafe_execution_prefix";
         case PlanDiscardReason::HandoffDiscontinuity: return "handoff_discontinuity";
         case PlanDiscardReason::EmergencyStopLatched: return "emergency_stop_latched";
+        case PlanDiscardReason::InvalidExecutorState: return "invalid_executor_state";
+        case PlanDiscardReason::CandidateUncertified: return "candidate_uncertified";
     }
     return "unknown";
 }
@@ -130,7 +132,148 @@ ExecutorStepResult OnlineTrajectoryExecutor::enter_braking_or_estop(
     return out;
 }
 
-ExecutorStepResult OnlineTrajectoryExecutor::start_trajectory(const PlanResultNative& initial_plan) {
+bool OnlineTrajectoryExecutor::certify_candidate_plan(
+    const WorldSnapshot& snap,
+    const PlanResultNative& candidate,
+    const Eigen::VectorXd* expected_q,
+    const Eigen::VectorXd* expected_dq,
+    const Eigen::VectorXd* expected_ddq,
+    ExecutorStepResult& out,
+    PlanDiscardReason& dr,
+    std::string& msg,
+    const std::atomic<bool>* cancel_flag) const {
+    const int J = snap.kin.num_joints();
+    if (candidate.diagnostics.cancelled) {
+        dr = PlanDiscardReason::Cancelled;
+        msg = "candidate plan was cancelled";
+        return false;
+    }
+    if (candidate.diagnostics.timed_out) {
+        dr = PlanDiscardReason::TimedOut;
+        msg = "candidate plan timed out";
+        return false;
+    }
+    if (!candidate.success) {
+        dr = PlanDiscardReason::PlanFailed;
+        msg = candidate.reason.empty() ? "candidate plan failed" : candidate.reason;
+        return false;
+    }
+    if (candidate.world_version != snap.version) {
+        dr = PlanDiscardReason::StaleWorldVersion;
+        msg = "candidate plan world_version (" + std::to_string(candidate.world_version) +
+              ") is stale relative to current WorldSnapshot (" + std::to_string(snap.version) + ")";
+        return false;
+    }
+
+    const auto& traj = candidate.trajectory;
+    const int T = traj.num_waypoints();
+    if (T < 2 || traj.num_joints() != J || traj.times.size() != T ||
+        traj.velocities.rows() != T || traj.velocities.cols() != J ||
+        traj.accelerations.rows() != T || traj.accelerations.cols() != J) {
+        dr = PlanDiscardReason::CandidateUncertified;
+        msg = "candidate trajectory has invalid shape or joint count";
+        return false;
+    }
+    if (traj.spline_order != config_.spline_order) {
+        dr = PlanDiscardReason::CandidateUncertified;
+        msg = "candidate trajectory spline_order (" + std::to_string(traj.spline_order) +
+              ") does not match executor config (" + std::to_string(config_.spline_order) + ")";
+        return false;
+    }
+    if (!traj.times.allFinite() || !traj.positions.allFinite() ||
+        !traj.velocities.allFinite() || !traj.accelerations.allFinite()) {
+        dr = PlanDiscardReason::CandidateUncertified;
+        msg = "candidate trajectory contains non-finite values";
+        return false;
+    }
+    if (std::abs(traj.times(0)) > 1e-12) {
+        dr = PlanDiscardReason::CandidateUncertified;
+        msg = "candidate trajectory must start at t = 0";
+        return false;
+    }
+    for (int k = 0; k + 1 < T; ++k) {
+        const double h = traj.times(k + 1) - traj.times(k);
+        if (h < 0.0) {
+            dr = PlanDiscardReason::CandidateUncertified;
+            msg = "candidate trajectory timestamps are non-monotonic on segment " + std::to_string(k);
+            return false;
+        }
+        if (h == 0.0) {
+            const bool pos_eq = (traj.positions.row(k + 1) - traj.positions.row(k)).lpNorm<Eigen::Infinity>() == 0.0;
+            const bool vel_eq = (traj.velocities.row(k + 1) - traj.velocities.row(k)).lpNorm<Eigen::Infinity>() <= 1e-9;
+            const bool acc_eq = (traj.spline_order != 5) ||
+                ((traj.accelerations.row(k + 1) - traj.accelerations.row(k)).lpNorm<Eigen::Infinity>() <= 1e-9);
+            if (!pos_eq || !vel_eq || !acc_eq) {
+                dr = PlanDiscardReason::CandidateUncertified;
+                msg = "candidate trajectory has discontinuous zero-duration segment " + std::to_string(k);
+                return false;
+            }
+        }
+    }
+
+    if (static_cast<int>(active_mask_.size()) == J) {
+        for (int j = 0; j < J; ++j) {
+            if (active_mask_[static_cast<size_t>(j)]) continue;
+            const double ref_q = (expected_q != nullptr) ? (*expected_q)(j) : traj.positions(0, j);
+            if ((traj.positions.col(j).array() - ref_q).abs().maxCoeff() > 1e-9 ||
+                traj.velocities.col(j).lpNorm<Eigen::Infinity>() > 1e-9 ||
+                (traj.spline_order == 5 && traj.accelerations.col(j).lpNorm<Eigen::Infinity>() > 1e-9)) {
+                dr = PlanDiscardReason::CandidateUncertified;
+                msg = "candidate trajectory moved a locked joint";
+                return false;
+            }
+        }
+    }
+
+    if (config_.stop_at_endpoints) {
+        if (traj.velocities.bottomRows<1>().lpNorm<Eigen::Infinity>() > 1e-6 ||
+            (traj.spline_order == 5 &&
+             traj.accelerations.bottomRows<1>().lpNorm<Eigen::Infinity>() > 1e-5)) {
+            dr = PlanDiscardReason::CandidateUncertified;
+            msg = "candidate trajectory failed stop_at_endpoints terminal rest check";
+            return false;
+        }
+    }
+
+    // Re-certify continuous dynamics bounds, joint limits, collision/strict_ccd, and manifold on current snapshot.
+    const auto* mc_ptr = manifold_constraints_.empty() ? nullptr : &manifold_constraints_;
+    const auto vchk = validate_trajectory_on_snapshot(snap, traj, config_, mc_ptr, cancel_flag);
+    if (vchk.cancelled) {
+        dr = PlanDiscardReason::Cancelled;
+        msg = "candidate trajectory certification was cancelled";
+        return false;
+    }
+    if (!vchk.ok) {
+        dr = PlanDiscardReason::CandidateUncertified;
+        msg = "candidate trajectory failed certification: " + vchk.reason;
+        return false;
+    }
+
+    if (expected_q != nullptr && expected_dq != nullptr) {
+        Eigen::VectorXd p0(J), v0(J), a0(J);
+        traj.sample_single(0.0, p0, &v0, &a0);
+        out.max_pos_jump = (p0 - *expected_q).lpNorm<Eigen::Infinity>();
+        out.max_vel_jump = (v0 - *expected_dq).lpNorm<Eigen::Infinity>();
+        if (expected_ddq != nullptr && traj.spline_order == 5) {
+            out.max_acc_jump = (a0 - *expected_ddq).lpNorm<Eigen::Infinity>();
+        }
+        const bool acc_bad =
+            (expected_ddq != nullptr && check_acc_continuity_ &&
+             traj.spline_order == 5 && out.max_acc_jump > acc_tol_);
+        if (out.max_pos_jump > pos_tol_ || out.max_vel_jump > vel_tol_ || acc_bad) {
+            dr = PlanDiscardReason::HandoffDiscontinuity;
+            msg = "candidate plan handoff discontinuity exceeds continuity tolerances";
+            return false;
+        }
+    }
+
+    dr = PlanDiscardReason::None;
+    msg.clear();
+    return true;
+}
+
+ExecutorStepResult OnlineTrajectoryExecutor::start_trajectory(const PlanResultNative& initial_plan,
+                                                              const std::atomic<bool>* cancel_flag) {
     auto snap = world_->snapshot();
     ExecutorStepResult out;
     out.world_version = snap->version;
@@ -139,35 +282,41 @@ ExecutorStepResult OnlineTrajectoryExecutor::start_trajectory(const PlanResultNa
         out.state = state_;
         out.outcome = HandoffOutcome::RejectedInEmergencyStop;
         out.discard_reason = PlanDiscardReason::EmergencyStopLatched;
+        out.prefix_safe = false;
         out.reason = "executor is latched in emergency_stop; call reset_from_emergency_stop() once safe";
         return out;
     }
 
-    auto reject = [&](PlanDiscardReason dr, const std::string& msg) {
+    if (state_ == ExecutionState::Executing || state_ == ExecutionState::Braking) {
+        const std::string msg = (state_ == ExecutionState::Executing)
+            ? "cannot call start_trajectory while executing; use commit_replan() for continuous online handoff"
+            : "cannot call start_trajectory while braking; wait until stopped before restarting";
         out.state = state_;
-        out.outcome = HandoffOutcome::ContinuedActive;
+        out.outcome = (state_ == ExecutionState::Braking) ? HandoffOutcome::ContinuedBraking
+                                                          : HandoffOutcome::ContinuedActive;
+        out.discard_reason = PlanDiscardReason::InvalidExecutorState;
+        out.reason = msg;
+        last_reason_ = msg;
+        return out;
+    }
+
+    const int J = snap->kin.num_joints();
+    const Eigen::VectorXd zero_vec = Eigen::VectorXd::Zero(J);
+    const bool have_stop_q = (state_ == ExecutionState::Stopped && q_stopped_.size() == J);
+    PlanDiscardReason dr = PlanDiscardReason::None;
+    std::string msg;
+    if (!certify_candidate_plan(*snap, initial_plan,
+                                have_stop_q ? &q_stopped_ : nullptr,
+                                have_stop_q ? &zero_vec : nullptr,
+                                (have_stop_q && config_.spline_order == 5) ? &zero_vec : nullptr,
+                                out, dr, msg, cancel_flag)) {
+        out.state = state_;
+        out.outcome = (state_ == ExecutionState::Stopped) ? HandoffOutcome::ReachedStopped
+                                                          : HandoffOutcome::ContinuedActive;
         out.discard_reason = dr;
         out.reason = msg;
         last_reason_ = msg;
         return out;
-    };
-
-    if (initial_plan.diagnostics.cancelled) {
-        return reject(PlanDiscardReason::Cancelled, "initial plan was cancelled");
-    }
-    if (initial_plan.diagnostics.timed_out) {
-        return reject(PlanDiscardReason::TimedOut, "initial plan timed out");
-    }
-    if (!initial_plan.success || initial_plan.trajectory.num_waypoints() < 2) {
-        return reject(PlanDiscardReason::PlanFailed,
-                      initial_plan.reason.empty() ? "initial plan failed" : initial_plan.reason);
-    }
-    if (initial_plan.world_version != snap->version) {
-        return reject(PlanDiscardReason::StaleWorldVersion,
-                      "initial plan world_version does not match current WorldSnapshot");
-    }
-    if (initial_plan.trajectory.num_joints() != snap->kin.num_joints()) {
-        return reject(PlanDiscardReason::PlanFailed, "initial plan joint count mismatch");
     }
 
     state_ = ExecutionState::Executing;
@@ -298,66 +447,17 @@ ExecutorStepResult OnlineTrajectoryExecutor::commit_replan(
         return out;
     }
 
-    // Helper to classify candidate rejection reasons (without mutating executor state).
-    auto classify_candidate = [&](const Eigen::VectorXd* expected_q,
-                                  const Eigen::VectorXd* expected_dq,
-                                  const Eigen::VectorXd* expected_ddq,
-                                  PlanDiscardReason& dr,
-                                  std::string& msg) -> bool {
-        if (candidate.diagnostics.cancelled) {
-            dr = PlanDiscardReason::Cancelled;
-            msg = "candidate plan was cancelled";
-            return false;
-        }
-        if (candidate.diagnostics.timed_out) {
-            dr = PlanDiscardReason::TimedOut;
-            msg = "candidate plan timed out";
-            return false;
-        }
-        if (!candidate.success || candidate.trajectory.num_waypoints() < 2 ||
-            candidate.trajectory.num_joints() != J) {
-            dr = PlanDiscardReason::PlanFailed;
-            msg = candidate.reason.empty() ? "candidate plan failed" : candidate.reason;
-            return false;
-        }
-        if (candidate.world_version != snap->version) {
-            dr = PlanDiscardReason::StaleWorldVersion;
-            msg = "candidate plan world_version (" + std::to_string(candidate.world_version) +
-                  ") is stale relative to current WorldSnapshot (" + std::to_string(snap->version) + ")";
-            return false;
-        }
-        if (expected_q != nullptr && expected_dq != nullptr) {
-            Eigen::VectorXd p0(J), v0(J), a0(J);
-            candidate.trajectory.sample_single(0.0, p0, &v0, &a0);
-            out.max_pos_jump = (p0 - *expected_q).lpNorm<Eigen::Infinity>();
-            out.max_vel_jump = (v0 - *expected_dq).lpNorm<Eigen::Infinity>();
-            if (expected_ddq != nullptr && candidate.trajectory.spline_order == 5) {
-                out.max_acc_jump = (a0 - *expected_ddq).lpNorm<Eigen::Infinity>();
-            }
-            const bool acc_bad =
-                (expected_ddq != nullptr && check_acc_continuity_ &&
-                 candidate.trajectory.spline_order == 5 && out.max_acc_jump > acc_tol_);
-            if (out.max_pos_jump > pos_tol_ || out.max_vel_jump > vel_tol_ || acc_bad) {
-                dr = PlanDiscardReason::HandoffDiscontinuity;
-                msg = "candidate plan handoff discontinuity exceeds continuity tolerances";
-                return false;
-            }
-        }
-        dr = PlanDiscardReason::None;
-        msg.clear();
-        return true;
-    };
-
-    // While Idle or Stopped: recover to Executing when a fresh valid plan from rest arrives.
+    // While Idle or Stopped: recover to Executing when a certified fresh plan from rest arrives.
     if (state_ == ExecutionState::Idle || state_ == ExecutionState::Stopped) {
         const Eigen::VectorXd zero_vec = Eigen::VectorXd::Zero(J);
         const bool have_stop_q = (state_ == ExecutionState::Stopped && q_stopped_.size() == J);
         PlanDiscardReason dr = PlanDiscardReason::None;
         std::string msg;
-        if (!classify_candidate(have_stop_q ? &q_stopped_ : nullptr,
-                                have_stop_q ? &zero_vec : nullptr,
-                                (have_stop_q && config_.spline_order == 5) ? &zero_vec : nullptr,
-                                dr, msg)) {
+        if (!certify_candidate_plan(*snap, candidate,
+                                    have_stop_q ? &q_stopped_ : nullptr,
+                                    have_stop_q ? &zero_vec : nullptr,
+                                    (have_stop_q && config_.spline_order == 5) ? &zero_vec : nullptr,
+                                    out, dr, msg, cancel_flag)) {
             out.state = state_;
             out.outcome = (state_ == ExecutionState::Stopped) ? HandoffOutcome::ReachedStopped
                                                               : HandoffOutcome::ContinuedActive;
@@ -394,14 +494,14 @@ ExecutorStepResult OnlineTrajectoryExecutor::commit_replan(
                                       cancel_flag);
     }
 
-    // Step 2: Validate candidate plan (cancel / timeout / fail / stale world_version / continuity).
+    // Step 2: Re-certify candidate plan (cancel / timeout / fail / stale world_version / full snapshot certification / continuity).
     Eigen::VectorXd q_sw(J), dq_sw(J), ddq_sw(J);
     active_traj_.sample_single(tb, q_sw, &dq_sw, &ddq_sw);
     PlanDiscardReason dr = PlanDiscardReason::None;
     std::string msg;
     const Eigen::VectorXd* exp_ddq =
         (active_traj_.spline_order == 5 && config_.spline_order == 5) ? &ddq_sw : nullptr;
-    if (classify_candidate(&q_sw, &dq_sw, exp_ddq, dr, msg)) {
+    if (certify_candidate_plan(*snap, candidate, &q_sw, &dq_sw, exp_ddq, out, dr, msg, cancel_flag)) {
         active_traj_ = candidate.trajectory;
         active_world_version_ = candidate.world_version;
         t_on_active_ = 0.0;

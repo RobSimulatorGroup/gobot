@@ -268,6 +268,8 @@ class PlanDiscardReason(str, Enum):
     UNSAFE_EXECUTION_PREFIX = "unsafe_execution_prefix"
     HANDOFF_DISCONTINUITY = "handoff_discontinuity"
     EMERGENCY_STOP_LATCHED = "emergency_stop_latched"
+    INVALID_EXECUTOR_STATE = "invalid_executor_state"
+    CANDIDATE_UNCERTIFIED = "candidate_uncertified"
 
 
 @dataclass(frozen=True)

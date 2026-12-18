@@ -147,8 +147,15 @@ class OnlineTrajectoryExecutor:
     def last_reason(self) -> str:
         return str(self._native.last_reason)
 
-    def start_trajectory(self, initial_plan: PlanResult) -> ExecutorStepResult:
-        return _step_result_from_native(self._native.start_trajectory(_plan_result_to_native_dict(initial_plan)))
+    def start_trajectory(
+        self,
+        initial_plan: PlanResult,
+        *,
+        cancel: CancelToken | None = None,
+    ) -> ExecutorStepResult:
+        return _step_result_from_native(
+            self._native.start_trajectory(_plan_result_to_native_dict(initial_plan), cancel=cancel)
+        )
 
     def validate_prefix_or_brake(
         self,

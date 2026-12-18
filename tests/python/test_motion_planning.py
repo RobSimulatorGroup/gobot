@@ -4714,3 +4714,233 @@ def test_toppra_step2b2b_online_safety_braking_prefix_stale_cancel_estop_and_rec
     st_post = executor.commit_replan(post_plan, 0.0, 0.0)
     assert st_post.state == ExecutionState.EXECUTING
     assert st_post.outcome == HandoffOutcome.COMMITTED
+
+
+@pytest.mark.parametrize("order", [3, 5])
+def test_toppra_step2b2b_executor_start_guards_and_candidate_recertification(panda_snapshot, order):
+    from gobot.planning import (
+        ExecutionState,
+        HandoffOutcome,
+        OnlineTrajectoryExecutor,
+        PlanDiscardReason,
+        PlanResult,
+        Trajectory,
+        has_toppra_retimer,
+    )
+
+    if not has_toppra_retimer():
+        pytest.skip("Built with GOB_BUILD_TOPPRA=OFF")
+
+    snapshot, (start_xyz, goal_xyz, _) = panda_snapshot
+    ignored = [
+        (("panda", a), ("panda", b))
+        for a, b in (("panda_link0", "panda_link2"), ("panda_link4", "panda_link6"), ("panda_link7", "panda_hand"))
+    ]
+    world = PlanningWorld.from_snapshot(snapshot, {"panda": "panda_link0"}, ignored_link_pairs=ignored)
+    for name in list(world._native.shape_names()):
+        if "pillar" in name.lower() or "obstacle" in name.lower():
+            world.remove_obstacle(name)
+    world.set_jerk_limits(np.minimum(world.jerk_limits, 150.0))
+    planner = MotionPlanner(world, backend="coal")
+
+    down = np.diag([-1.0, 1.0, -1.0]).astype(np.float64)
+    seed = np.array([0.0, -0.5, 0.0, -2.0, 0.0, 1.5, -2.3], dtype=np.float64)
+    ik_s = planner.solve_ik(
+        [PoseConstraint(("panda", "panda_hand"), start_xyz, down, 1e-4, 1e-2)],
+        seed=seed, num_seeds=4, margin=0.002, world_margin=0.01,
+    )
+    ik_g = planner.solve_ik(
+        [PoseConstraint(("panda", "panda_hand"), goal_xyz, down, 1e-4, 1e-2)],
+        seed=seed, num_seeds=4, margin=0.002, world_margin=0.01,
+    )
+    assert ik_s.success and ik_g.success
+    q_start, q_goal = ik_s.positions, ik_g.positions
+
+    mid_xy = 0.5 * (start_xyz[:2] + goal_xyz[:2])
+    world.add_box("far_bg", (0.08, 0.08, 0.20), np.array([mid_xy[0] + 0.55, mid_xy[1] + 0.55, 0.42]))
+
+    cfg = SolverConfig(
+        waypoints=14,
+        margin=0.002,
+        world_margin=0.01,
+        stop_at_endpoints=True,
+        strict_ccd=True,
+        spline_order=order,
+        retimer="toppra",
+        velocity_scale=0.55,
+        acceleration_scale=0.80,
+        jerk_scale=0.80,
+    )
+    init = planner.plan(MotionPlanRequest(q_start, q_goal, config=cfg))
+    assert init.success and init.trajectory is not None, init.reason
+    dur = init.trajectory.duration
+
+    # P1-2: Mutated trajectory in Python (same world_version!) MUST be rejected by start_trajectory().
+    bad_pos = init.trajectory.positions.copy()
+    bad_pos[2, 0] = 100.0
+    tampered_init = PlanResult(
+        trajectory=Trajectory(
+            times=init.trajectory.times.copy(),
+            positions=bad_pos,
+            velocities=init.trajectory.velocities.copy(),
+            accelerations=init.trajectory.accelerations.copy(),
+            dt=init.trajectory.dt,
+            spline_order=init.trajectory.spline_order,
+        ),
+        initial_positions=init.initial_positions,
+        goal_index=init.goal_index,
+        reason=init.reason,
+        diagnostics=init.diagnostics,
+        world_version=init.world_version,
+        waypoint_indices=init.waypoint_indices,
+    )
+    ex_fresh = OnlineTrajectoryExecutor(world, cfg)
+    st_tamp = ex_fresh.start_trajectory(tampered_init)
+    assert st_tamp.state == ExecutionState.IDLE
+    assert st_tamp.discard_reason == PlanDiscardReason.CANDIDATE_UNCERTIFIED
+    assert not ex_fresh.has_active_trajectory
+
+    # Mismatched spline_order and non-monotonic timestamps also rejected.
+    wrong_order = PlanResult(
+        trajectory=Trajectory(
+            times=init.trajectory.times.copy(),
+            positions=init.trajectory.positions.copy(),
+            velocities=init.trajectory.velocities.copy(),
+            accelerations=init.trajectory.accelerations.copy(),
+            dt=init.trajectory.dt,
+            spline_order=(3 if order == 5 else 5),
+        ),
+        initial_positions=init.initial_positions,
+        goal_index=init.goal_index,
+        reason=None,
+        diagnostics=init.diagnostics,
+        world_version=init.world_version,
+        waypoint_indices=init.waypoint_indices,
+    )
+    assert ex_fresh.start_trajectory(wrong_order).discard_reason == PlanDiscardReason.CANDIDATE_UNCERTIFIED
+
+    bad_times = init.trajectory.times.copy()
+    bad_times[2] = bad_times[1] - 0.01
+    nonmono = PlanResult(
+        trajectory=Trajectory(
+            times=bad_times,
+            positions=init.trajectory.positions.copy(),
+            velocities=init.trajectory.velocities.copy(),
+            accelerations=init.trajectory.accelerations.copy(),
+            dt=None,
+            spline_order=order,
+        ),
+        initial_positions=init.initial_positions,
+        goal_index=init.goal_index,
+        reason=None,
+        diagnostics=init.diagnostics,
+        world_version=init.world_version,
+        waypoint_indices=init.waypoint_indices,
+    )
+    assert ex_fresh.start_trajectory(nonmono).discard_reason == PlanDiscardReason.CANDIDATE_UNCERTIFIED
+
+    # P1-1: Start cleanly from IDLE, advance via timeout at 65%, then verify start_trajectory() is BLOCKED!
+    executor = OnlineTrajectoryExecutor(world, cfg)
+    assert executor.start_trajectory(init).outcome == HandoffOutcome.COMMITTED
+
+    t_now = 0.05 * dur
+    t_sw = 0.65 * dur
+    q_sw, dq_sw, ddq_sw = init.trajectory.sample(t_sw)
+    to_res = planner.replan(
+        q_sw, dq_sw, prev_traj=init.trajectory, ddq_now=(ddq_sw if order == 5 else None),
+        t_on_prev=t_sw, time_budget_s=1e-6, config=cfg,
+    )
+    st_to = executor.commit_replan(to_res, t_now, t_sw)
+    assert st_to.outcome == HandoffOutcome.CONTINUED_ACTIVE
+    assert np.isclose(executor.t_on_active, t_sw, atol=1e-12)
+
+    st_restart = executor.start_trajectory(init)
+    assert st_restart.state == ExecutionState.EXECUTING
+    assert st_restart.outcome == HandoffOutcome.CONTINUED_ACTIVE
+    assert st_restart.discard_reason == PlanDiscardReason.INVALID_EXECUTOR_STATE
+    assert np.isclose(executor.t_on_active, t_sw, atol=1e-12)
+
+    # P1-2 in commit_replan(): tampered candidate rejected; when old suffix is blocked, triggers certified Braking!
+    t_a = 0.05 * dur
+    t_b = 0.35 * dur
+    qb, dqb, ddqb = init.trajectory.sample(t_b)
+    valid_rep = planner.replan(
+        qb, dqb, prev_traj=init.trajectory, ddq_now=(ddqb if order == 5 else None),
+        t_on_prev=t_b, config=cfg, time_budget_s=1.5,
+    )
+    assert valid_rep.success and valid_rep.trajectory is not None
+
+    bad_rep_pos = valid_rep.trajectory.positions.copy()
+    bad_rep_pos[2, 0] = 100.0
+    tampered_rep = PlanResult(
+        trajectory=Trajectory(
+            times=valid_rep.trajectory.times.copy(),
+            positions=bad_rep_pos,
+            velocities=valid_rep.trajectory.velocities.copy(),
+            accelerations=valid_rep.trajectory.accelerations.copy(),
+            dt=valid_rep.trajectory.dt,
+            spline_order=order,
+        ),
+        initial_positions=valid_rep.initial_positions,
+        goal_index=valid_rep.goal_index,
+        reason=None,
+        diagnostics=valid_rep.diagnostics,
+        world_version=valid_rep.world_version,
+        waypoint_indices=valid_rep.waypoint_indices,
+    )
+    st_tamp_safe = executor.commit_replan(tampered_rep, t_a, t_b)
+    assert st_tamp_safe.state == ExecutionState.EXECUTING
+    assert st_tamp_safe.outcome == HandoffOutcome.CONTINUED_ACTIVE
+    assert st_tamp_safe.discard_reason == PlanDiscardReason.CANDIDATE_UNCERTIFIED
+
+    # Block remaining suffix beyond t_b while keeping [t_a, t_b] prefix safe -> tampered candidate forces Braking!
+    q_late, _, _ = init.trajectory.sample(0.80 * dur)
+    hand_late, _ = world.link_pose(q_late, ("panda", "panda_hand"))
+    world.add_box("tamper_late_wall", (0.08, 0.08, 0.24), hand_late)
+    tampered_rep_cur = PlanResult(
+        trajectory=tampered_rep.trajectory,
+        initial_positions=tampered_rep.initial_positions,
+        goal_index=tampered_rep.goal_index,
+        reason=None,
+        diagnostics=tampered_rep.diagnostics,
+        world_version=world.version,
+        waypoint_indices=tampered_rep.waypoint_indices,
+    )
+    st_tamp_brk = executor.commit_replan(tampered_rep_cur, t_a, t_b)
+    assert st_tamp_brk.prefix_safe
+    assert st_tamp_brk.discard_reason == PlanDiscardReason.CANDIDATE_UNCERTIFIED
+    assert st_tamp_brk.state == ExecutionState.BRAKING
+    assert st_tamp_brk.outcome == HandoffOutcome.ENTERED_BRAKING
+    assert st_tamp_brk.braking_certified
+
+    # P1-1: start_trajectory() MUST be rejected while BRAKING!
+    st_brk_start = executor.start_trajectory(init)
+    assert st_brk_start.state == ExecutionState.BRAKING
+    assert st_brk_start.outcome == HandoffOutcome.CONTINUED_BRAKING
+    assert st_brk_start.discard_reason == PlanDiscardReason.INVALID_EXECUTOR_STATE
+
+    # Finish braking to STOPPED, clear obstacle, verify start_trajectory() from STOPPED enforces continuity!
+    for _ in range(60):
+        if executor.state != ExecutionState.BRAKING:
+            break
+        assert executor.advance_braking(0.05).state != ExecutionState.EMERGENCY_STOP
+    assert executor.state == ExecutionState.STOPPED
+    q_stopped = executor.stopped_position
+    assert q_stopped is not None
+    world.remove_obstacle("tamper_late_wall")
+
+    # Plan starting at q_start != q_stopped must be rejected with HANDOFF_DISCONTINUITY!
+    plan_from_orig = planner.plan(MotionPlanRequest(q_start, q_goal, config=cfg))
+    assert plan_from_orig.success
+    st_stop_disc = executor.start_trajectory(plan_from_orig)
+    assert st_stop_disc.state == ExecutionState.STOPPED
+    assert st_stop_disc.discard_reason == PlanDiscardReason.HANDOFF_DISCONTINUITY
+    assert st_stop_disc.max_pos_jump > 1e-3
+
+    # Plan starting cleanly at (q_stopped, 0[, 0]) is certified and recovers to EXECUTING!
+    plan_from_stop = planner.plan(MotionPlanRequest(q_stopped, q_goal, config=cfg))
+    assert plan_from_stop.success
+    st_stop_ok = executor.start_trajectory(plan_from_stop)
+    assert st_stop_ok.state == ExecutionState.EXECUTING
+    assert st_stop_ok.outcome == HandoffOutcome.COMMITTED
+    assert st_stop_ok.discard_reason == PlanDiscardReason.NONE

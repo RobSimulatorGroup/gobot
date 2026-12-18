@@ -4745,18 +4745,19 @@ TEST(MotionPlanningCpp, ToppraOnlineSafetyTimeoutCancelStalePrefixBrakeEstopAndR
         // 1d. Timeout when remaining suffix beyond t_handoff is blocked (prefix [t_now, t_handoff] still clear)
         //     -> MUST NOT continue doomed active trajectory; immediately enters certified Braking!
         {
+            // Start executor BEFORE spawning the late obstacle so initial trajectory is genuinely certified.
+            const auto clean_init = planner.plan(init_req);
+            ASSERT_TRUE(clean_init.success) << clean_init.reason;
+            gp::OnlineTrajectoryExecutor exec_late(world, cfg);
+            ASSERT_EQ(exec_late.start_trajectory(clean_init).outcome, gp::HandoffOutcome::Committed);
+
             auto snap = world->snapshot();
             Eigen::VectorXd q_late(4);
-            init_res.trajectory.sample_single(0.75 * dur, q_late);
+            clean_init.trajectory.sample_single(0.75 * clean_init.trajectory.duration(), q_late);
             std::vector<gp::Vec3> bpos(static_cast<size_t>(snap->kin.num_bodies()));
             std::vector<gp::Mat3> brot(static_cast<size_t>(snap->kin.num_bodies()));
             snap->kin.fk_single(q_late.data(), bpos.data(), brot.data());
             add_box_obstacle(*world, "late_suffix_wall", gp::Vec3(0.14, 0.14, 0.30), bpos.back());
-
-            gp::OnlineTrajectoryExecutor exec_late(world, cfg);
-            gp::PlanResultNative fresh_init = init_res;
-            fresh_init.world_version = world->version();
-            ASSERT_EQ(exec_late.start_trajectory(fresh_init).outcome, gp::HandoffOutcome::Committed);
 
             gp::ReplanRequestNative to_req = base_rep;
             to_req.time_budget_s = 1e-6;
@@ -4897,6 +4898,237 @@ TEST(MotionPlanningCpp, ToppraOnlineSafetyTimeoutCancelStalePrefixBrakeEstopAndR
             const auto post_step = exec.commit_replan(post_plan, 0.0, 0.0);
             EXPECT_EQ(post_step.state, gp::ExecutionState::Executing);
             EXPECT_EQ(post_step.outcome, gp::HandoffOutcome::Committed);
+        }
+    }
+}
+
+TEST(MotionPlanningCpp, OnlineExecutorStartGuardsAndCandidateRecertification) {
+    if (!gp::gobot_planning_has_toppra()) {
+        GTEST_SKIP() << "Built with GOB_BUILD_TOPPRA=OFF";
+    }
+
+    const Eigen::VectorXd start = (Eigen::VectorXd(4) << -0.75, -0.4, 0.8, -0.4).finished();
+    const Eigen::VectorXd goal = (Eigen::VectorXd(4) << 0.75, -0.4, 0.8, -0.4).finished();
+
+    for (const int order : {3, 5}) {
+        SCOPED_TRACE("recert_order=" + std::to_string(order));
+        auto world = make_upright_cup_arm_world();
+        add_box_obstacle(*world, "bg_box", gp::Vec3(0.10, 0.10, 0.10), gp::Vec3(-2.5, -2.5, 0.5));
+        gp::MotionPlannerNative planner(world);
+
+        gp::SolverConfigNative cfg;
+        cfg.waypoints = 14;
+        cfg.margin = 0.002;
+        cfg.has_world_margin = true;
+        cfg.world_margin = 0.01;
+        cfg.stop_at_endpoints = true;
+        cfg.strict_ccd = true;
+        cfg.spline_order = order;
+        cfg.retimer = gp::RetimerType::Toppra;
+        cfg.velocity_scale = 0.6;
+        cfg.acceleration_scale = 0.8;
+        cfg.jerk_scale = 0.8;
+
+        gp::MotionPlanRequestNative init_req;
+        init_req.start_q = start;
+        init_req.goal_qs = {goal};
+        init_req.config = cfg;
+        const auto init_res = planner.plan(init_req);
+        ASSERT_TRUE(init_res.success) << init_res.reason;
+        const double dur = init_res.trajectory.duration();
+
+        // P1-2a: Tampered initial trajectory rejected by start_trajectory() from Idle!
+        {
+            gp::OnlineTrajectoryExecutor fresh_exec(world, cfg);
+
+            // Out-of-limits tampered position (same world_version!).
+            gp::PlanResultNative bad_pos = init_res;
+            bad_pos.trajectory.positions(2, 0) = 100.0;
+            const auto r_pos = fresh_exec.start_trajectory(bad_pos);
+            EXPECT_EQ(r_pos.state, gp::ExecutionState::Idle);
+            EXPECT_EQ(r_pos.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
+            EXPECT_FALSE(fresh_exec.has_active_trajectory());
+
+            // Mismatched spline_order.
+            gp::PlanResultNative bad_ord = init_res;
+            bad_ord.trajectory.spline_order = (order == 5) ? 3 : 5;
+            const auto r_ord = fresh_exec.start_trajectory(bad_ord);
+            EXPECT_EQ(r_ord.state, gp::ExecutionState::Idle);
+            EXPECT_EQ(r_ord.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
+
+            // Non-monotonic timestamps.
+            gp::PlanResultNative bad_t = init_res;
+            bad_t.trajectory.times(2) = bad_t.trajectory.times(1) - 0.01;
+            const auto r_t = fresh_exec.start_trajectory(bad_t);
+            EXPECT_EQ(r_t.state, gp::ExecutionState::Idle);
+            EXPECT_EQ(r_t.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
+
+            // Non-finite velocity.
+            gp::PlanResultNative bad_nan = init_res;
+            bad_nan.trajectory.velocities(1, 0) = std::numeric_limits<double>::quiet_NaN();
+            const auto r_nan = fresh_exec.start_trajectory(bad_nan);
+            EXPECT_EQ(r_nan.state, gp::ExecutionState::Idle);
+            EXPECT_EQ(r_nan.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
+
+            // Spoofed world_version on colliding trajectory.
+            auto snap = world->snapshot();
+            Eigen::VectorXd q_mid(4);
+            init_res.trajectory.sample_single(0.5 * dur, q_mid);
+            std::vector<gp::Vec3> bpos(static_cast<size_t>(snap->kin.num_bodies()));
+            std::vector<gp::Mat3> brot(static_cast<size_t>(snap->kin.num_bodies()));
+            snap->kin.fk_single(q_mid.data(), bpos.data(), brot.data());
+            add_box_obstacle(*world, "spoof_wall", gp::Vec3(0.18, 0.18, 0.30), bpos.back());
+
+            gp::PlanResultNative spoofed = init_res;
+            spoofed.world_version = world->version();
+            const auto r_col = fresh_exec.start_trajectory(spoofed);
+            EXPECT_EQ(r_col.state, gp::ExecutionState::Idle);
+            EXPECT_EQ(r_col.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
+            EXPECT_FALSE(fresh_exec.has_active_trajectory());
+
+            world->remove_obstacle("spoof_wall");
+        }
+
+        // Re-plan cleanly after removing spoof_wall so world_version matches.
+        const auto clean_init = planner.plan(init_req);
+        ASSERT_TRUE(clean_init.success) << clean_init.reason;
+        const double cdur = clean_init.trajectory.duration();
+
+        gp::OnlineTrajectoryExecutor exec(world, cfg);
+        ASSERT_EQ(exec.start_trajectory(clean_init).outcome, gp::HandoffOutcome::Committed);
+
+        // P1-1: Calling start_trajectory() while Executing MUST be rejected (cannot teleport back to t=0)!
+        const double t_now = 0.06 * cdur;
+        const double t_sw = 0.65 * cdur;
+        Eigen::VectorXd q_sw(4), dq_sw(4), ddq_sw(4);
+        clean_init.trajectory.sample_single(t_sw, q_sw, &dq_sw, &ddq_sw);
+        {
+            gp::ReplanRequestNative to_req;
+            to_req.q_now = q_sw;
+            to_req.dq_now = dq_sw;
+            if (order == 5) {
+                to_req.has_ddq_now = true;
+                to_req.ddq_now = ddq_sw;
+            }
+            to_req.has_prev_traj = true;
+            to_req.prev_traj = clean_init.trajectory;
+            to_req.has_t_on_prev = true;
+            to_req.t_on_prev = t_sw;
+            to_req.config = cfg;
+            to_req.time_budget_s = 1e-6;
+            const auto to_res = planner.replan(to_req);
+            const auto st_to = exec.commit_replan(to_res, t_now, t_sw);
+            ASSERT_EQ(st_to.outcome, gp::HandoffOutcome::ContinuedActive);
+            ASSERT_NEAR(exec.t_on_active(), t_sw, 1e-12);
+
+            const auto st_restart = exec.start_trajectory(clean_init);
+            EXPECT_EQ(st_restart.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(st_restart.outcome, gp::HandoffOutcome::ContinuedActive);
+            EXPECT_EQ(st_restart.discard_reason, gp::PlanDiscardReason::InvalidExecutorState);
+            EXPECT_NEAR(exec.t_on_active(), t_sw, 1e-12);
+        }
+
+        // P1-2b: Tampered candidate in commit_replan() rejected (ContinuedActive when old suffix safe,
+        //        EnteredBraking when old suffix is blocked, TriggeredEmergencyStop when braking fails).
+        {
+            const double t_a = 0.06 * cdur;
+            const double t_b = 0.35 * cdur;
+            Eigen::VectorXd qb(4), dqb(4), ddqb(4);
+            clean_init.trajectory.sample_single(t_b, qb, &dqb, &ddqb);
+
+            gp::ReplanRequestNative rreq;
+            rreq.q_now = qb;
+            rreq.dq_now = dqb;
+            if (order == 5) {
+                rreq.has_ddq_now = true;
+                rreq.ddq_now = ddqb;
+            }
+            rreq.has_prev_traj = true;
+            rreq.prev_traj = clean_init.trajectory;
+            rreq.has_t_on_prev = true;
+            rreq.t_on_prev = t_b;
+            rreq.config = cfg;
+            const auto valid_rep = planner.replan(rreq);
+            ASSERT_TRUE(valid_rep.success) << valid_rep.reason;
+
+            gp::PlanResultNative bad_rep = valid_rep;
+            bad_rep.trajectory.positions(2, 0) = 100.0;
+            const auto st_bad_safe = exec.commit_replan(bad_rep, t_a, t_b);
+            EXPECT_EQ(st_bad_safe.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(st_bad_safe.outcome, gp::HandoffOutcome::ContinuedActive);
+            EXPECT_EQ(st_bad_safe.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
+
+            // Now block remaining suffix beyond t_b while keeping [t_a, t_b] prefix safe ->
+            // tampered candidate rejected AND executor immediately transitions to certified Braking!
+            auto snap = world->snapshot();
+            Eigen::VectorXd q_late(4);
+            clean_init.trajectory.sample_single(0.80 * cdur, q_late);
+            std::vector<gp::Vec3> bpos(static_cast<size_t>(snap->kin.num_bodies()));
+            std::vector<gp::Mat3> brot(static_cast<size_t>(snap->kin.num_bodies()));
+            snap->kin.fk_single(q_late.data(), bpos.data(), brot.data());
+            add_box_obstacle(*world, "tamper_suffix_wall", gp::Vec3(0.14, 0.14, 0.30), bpos.back());
+
+            bad_rep.world_version = world->version();
+            const auto st_bad_brake = exec.commit_replan(bad_rep, t_a, t_b);
+            EXPECT_TRUE(st_bad_brake.prefix_safe);
+            EXPECT_EQ(st_bad_brake.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
+            EXPECT_EQ(st_bad_brake.state, gp::ExecutionState::Braking);
+            EXPECT_EQ(st_bad_brake.outcome, gp::HandoffOutcome::EnteredBraking);
+            EXPECT_TRUE(st_bad_brake.braking_certified);
+
+            // P1-1: Calling start_trajectory() while Braking MUST be rejected!
+            const auto st_brk_restart = exec.start_trajectory(clean_init);
+            EXPECT_EQ(st_brk_restart.state, gp::ExecutionState::Braking);
+            EXPECT_EQ(st_brk_restart.outcome, gp::HandoffOutcome::ContinuedBraking);
+            EXPECT_EQ(st_brk_restart.discard_reason, gp::PlanDiscardReason::InvalidExecutorState);
+
+            // Finish braking to Stopped.
+            int guard = 0;
+            while (exec.state() == gp::ExecutionState::Braking && guard++ < 60) {
+                ASSERT_NE(exec.advance_braking(0.05).state, gp::ExecutionState::EmergencyStop);
+            }
+            ASSERT_EQ(exec.state(), gp::ExecutionState::Stopped);
+            world->remove_obstacle("tamper_suffix_wall");
+
+            // P1-1: Calling start_trajectory() from Stopped with a discontinuous start_q MUST be rejected!
+            const auto fresh_from_start = planner.plan(init_req);
+            ASSERT_TRUE(fresh_from_start.success);
+            const auto st_disc = exec.start_trajectory(fresh_from_start);
+            EXPECT_EQ(st_disc.state, gp::ExecutionState::Stopped);
+            EXPECT_EQ(st_disc.discard_reason, gp::PlanDiscardReason::HandoffDiscontinuity);
+            EXPECT_GT(st_disc.max_pos_jump, 1e-3);
+
+            // Calling start_trajectory() from Stopped with a certified plan from (q_stopped, 0[, 0]) succeeds!
+            gp::MotionPlanRequestNative from_stop_req = init_req;
+            from_stop_req.start_q = exec.stopped_position();
+            const auto from_stop_plan = planner.plan(from_stop_req);
+            ASSERT_TRUE(from_stop_plan.success) << from_stop_plan.reason;
+            const auto st_ok_start = exec.start_trajectory(from_stop_plan);
+            EXPECT_EQ(st_ok_start.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(st_ok_start.outcome, gp::HandoffOutcome::Committed);
+            EXPECT_EQ(st_ok_start.discard_reason, gp::PlanDiscardReason::None);
+        }
+
+        // P1-2c: Tampered candidate when old suffix is blocked AND braking fails -> EmergencyStop!
+        {
+            const auto& cur = exec.active_trajectory();
+            const double t_fast = 0.25 * cur.duration();
+            Eigen::VectorXd q_fast(4);
+            cur.sample_single(t_fast, q_fast);
+            auto snap = world->snapshot();
+            std::vector<gp::Vec3> bpos(static_cast<size_t>(snap->kin.num_bodies()));
+            std::vector<gp::Mat3> brot(static_cast<size_t>(snap->kin.num_bodies()));
+            snap->kin.fk_single(q_fast.data(), bpos.data(), brot.data());
+            add_box_obstacle(*world, "tamper_estop_wall", gp::Vec3(0.28, 0.28, 0.28), bpos.back());
+
+            gp::PlanResultNative bad_cand = clean_init;
+            bad_cand.world_version = world->version();
+            bad_cand.trajectory.positions(2, 0) = 100.0;
+            const auto st_es = exec.commit_replan(bad_cand, t_fast, std::min(t_fast + 0.05, cur.duration()));
+            EXPECT_EQ(st_es.state, gp::ExecutionState::EmergencyStop);
+            EXPECT_EQ(st_es.outcome, gp::HandoffOutcome::TriggeredEmergencyStop);
+            EXPECT_FALSE(st_es.braking_certified);
+            EXPECT_FALSE(exec.has_active_trajectory());
         }
     }
 }
