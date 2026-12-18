@@ -1326,14 +1326,10 @@ TEST(TestEditorInteractions, p31a_editor_headless_construct_and_per_tree_quit_ro
 
     // Editor can be constructed headlessly with no SceneTree in existence at all.
     auto* editor = Object::New<Editor>();
-    ImGuiIO& io = ImGui::GetIO();
-    io.IniFilename = nullptr;
-    io.DisplaySize = ImVec2(1280.0f, 720.0f);
-    io.DeltaTime = 1.0f / 60.0f;
-    io.Fonts->Build();
+    ImGui::GetIO().IniFilename = nullptr;
 
-    // Create two independent trees; mount Editor into the second tree (tree_b) so any legacy
-    // first-tree singleton lookup would target the wrong tree (tree_a).
+    // Headless ImGuiManager must complete full multi-frame BeginFrame/EndFrame cycles
+    // cleanly across consecutive SceneTree::Process ticks without manual ImGui setup.
     auto* tree_a = Object::New<SceneTree>();
     tree_a->Initialize();
     auto* tree_b = Object::New<SceneTree>();
@@ -1341,20 +1337,21 @@ TEST(TestEditorInteractions, p31a_editor_headless_construct_and_per_tree_quit_ro
     tree_b->GetRoot()->AddChild(editor);
     ASSERT_EQ(editor->GetTree(), tree_b);
 
+    // Run 3 consecutive headless frames through SceneTree::Process before any quit request.
+    for (int frame = 0; frame < 3; ++frame) {
+        EXPECT_FALSE(tree_b->Process(1.0 / 60.0));
+    }
+
     // Quit requests on both trees: Editor must only confirm quit on its own owning tree_b.
     tree_a->RequestQuit();
     tree_b->RequestQuit();
 
-    ImGui::NewFrame();
-    editor->OnImGuiContent();
-    ImGui::EndFrame();
-
+    EXPECT_TRUE(tree_b->Process(1.0 / 60.0));
     EXPECT_FALSE(tree_b->IsQuitRequested());
-    EXPECT_TRUE(tree_b->Process(0.016));
 
     // Sibling tree_a remains untouched.
     EXPECT_TRUE(tree_a->IsQuitRequested());
-    EXPECT_FALSE(tree_a->Process(0.016));
+    EXPECT_FALSE(tree_a->Process(1.0 / 60.0));
 
     tree_b->Finalize();
     Object::Delete(tree_b);

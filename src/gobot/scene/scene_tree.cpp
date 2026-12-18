@@ -25,6 +25,7 @@ void SceneTree::Initialize()
 void SceneTree::Finalize()
 {
     MainLoop::Finalize();
+    physics_process_driver_ = nullptr;
 
     if (root_) {
         root_->SetTree(nullptr);
@@ -58,6 +59,9 @@ void SceneTree::CancelQuit() {
 
 bool SceneTree::PhysicsProcess(double time) {
     GOBOT_PROFILE_ZONE("SceneTree::PhysicsProcess");
+    if (root_ == nullptr) {
+        return quit_;
+    }
     // Keep the current driver alive if a notification replaces it reentrantly.
     const PhysicsProcessDriver driver = physics_process_driver_;
     if (driver) {
@@ -74,12 +78,15 @@ void SceneTree::SetPhysicsProcessDriver(PhysicsProcessDriver driver) {
 
 bool SceneTree::Process(double time) {
     GOBOT_PROFILE_ZONE("SceneTree::Process");
+    if (root_ == nullptr) {
+        return quit_;
+    }
     process_time_ = time;
 
     MainLoop::Process(time);
 
     // TODO(wqq): Do we need group
-    if (root_ != nullptr) {
+    {
         GOBOT_PROFILE_ZONE("SceneTree::ProcessCallbacks");
         root_->PropagateNotification(NotificationType::Process);
     }
@@ -96,6 +103,7 @@ void SceneTree::NotifyPhysicsProcess(double time) {
 }
 
 SceneTree::~SceneTree() {
+    physics_process_driver_ = nullptr;
     if (root_) {
         root_->SetTree(nullptr);
         root_->PropagateAfterExitTree();

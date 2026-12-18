@@ -70,11 +70,11 @@ ImGuiManager::ImGuiManager(WindowInterface* host_window)
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;       // Enable Keyboard Controls
     //io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;      // Enable Gamepad Controls
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;           // Enable Docking
-    io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;         // Enable Multi-Viewport / Platform Windows
-    //io.ConfigViewportsNoAutoMerge = true;
-    //io.ConfigViewportsNoTaskBarIcon = true;
-
     if (host_window_ != nullptr) {
+        io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;     // Enable Multi-Viewport / Platform Windows
+        //io.ConfigViewportsNoAutoMerge = true;
+        //io.ConfigViewportsNoTaskBarIcon = true;
+
         auto* window = dynamic_cast<SDLWindow*>(host_window_);
         ERR_FAIL_COND_MSG(window == nullptr, "ImGuiManager requires an SDL window.");
 
@@ -108,6 +108,17 @@ void ImGuiManager::BeginFrame() {
     GOBOT_PROFILE_ZONE("ImGui::BeginFrame");
     if (imgui_renderer_ != nullptr) {
         imgui_renderer_->NewFrame();
+    } else {
+        ImGuiIO& io = ImGui::GetIO();
+        if (io.DisplaySize.x <= 0.0f || io.DisplaySize.y <= 0.0f) {
+            io.DisplaySize = ImVec2(1280.0f, 720.0f);
+        }
+        if (io.DeltaTime <= 0.0f) {
+            io.DeltaTime = 1.0f / 60.0f;
+        }
+        if (!io.Fonts->IsBuilt()) {
+            io.Fonts->Build();
+        }
     }
     ImGui::NewFrame();
     ImGuizmo::BeginFrame();
@@ -117,6 +128,8 @@ void ImGuiManager::EndFrame() {
     GOBOT_PROFILE_ZONE("ImGui::EndFrame");
     if (imgui_renderer_ != nullptr) {
         imgui_renderer_->Render();
+    } else {
+        ImGui::EndFrame();
     }
 }
 

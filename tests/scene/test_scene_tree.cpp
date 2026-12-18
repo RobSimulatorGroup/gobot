@@ -12,6 +12,7 @@
 #include <gobot/scene/node.hpp>
 #include <gobot/scene/scene_tree.hpp>
 
+#include <memory>
 #include <type_traits>
 #include <vector>
 
@@ -70,6 +71,20 @@ TEST(TestSceneTree, RootIsPlainNodeWithoutWindowDependency) {
     EXPECT_EQ(probe->enter_tree_count, 1);
     EXPECT_EQ(tree->GetNodeCount(), 2);
 
+    int driver_calls = 0;
+    auto captured = std::make_shared<int>(42);
+    std::weak_ptr<int> weak_captured = captured;
+    tree->SetPhysicsProcessDriver([&driver_calls, captured = std::move(captured)](
+                                          double dt, const SceneTree::PhysicsNotification& notify) {
+        (void)captured;
+        ++driver_calls;
+        notify(dt);
+    });
+    EXPECT_FALSE(weak_captured.expired());
+    EXPECT_FALSE(tree->PhysicsProcess(0.016));
+    EXPECT_EQ(driver_calls, 1);
+    EXPECT_EQ(probe->physics_process_count, 1);
+
     tree->Initialize();
     EXPECT_EQ(probe->enter_tree_count, 1);
     EXPECT_EQ(probe->exit_tree_count, 0);
@@ -78,11 +93,19 @@ TEST(TestSceneTree, RootIsPlainNodeWithoutWindowDependency) {
     tree->Finalize();
     EXPECT_EQ(tree->GetRoot(), nullptr);
     EXPECT_EQ(tree->GetNodeCount(), 0);
+    EXPECT_TRUE(weak_captured.expired());
 
-    // Repeated Finalize() and post-Finalize ticks are safe no-ops.
+    // Repeated Finalize() and post-Finalize ticks are safe no-ops (even if a new driver is set after Finalize).
     tree->Finalize();
+    int post_finalize_driver_calls = 0;
+    tree->SetPhysicsProcessDriver([&post_finalize_driver_calls](double dt, const SceneTree::PhysicsNotification& notify) {
+        ++post_finalize_driver_calls;
+        notify(dt);
+    });
     EXPECT_FALSE(tree->Process(0.016));
     EXPECT_FALSE(tree->PhysicsProcess(0.016));
+    EXPECT_EQ(driver_calls, 1);
+    EXPECT_EQ(post_finalize_driver_calls, 0);
 
     Object::Delete(tree);
 }
