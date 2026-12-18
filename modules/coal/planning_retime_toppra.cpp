@@ -2,6 +2,7 @@
 // Compiled into gobot_planning so TOPP-RA headers stay strictly private to libgobot_planning.so.
 
 #include "planning_retime.hpp"
+#include "planning_scurve.hpp"
 #include "planning_spline.hpp"
 
 #include <algorithm>
@@ -33,6 +34,227 @@ struct SubPathResult {
     std::vector<int> seg_to_input_seg;
 };
 
+// Exact analytic 7-phase S-curve fast path for monotone collinear sub-paths when spline_order == 5
+// and at least one active joint carries a finite jerk limit. Because each phase has constant jerk
+// (degree 3), emitting phase switch points alongside original waypoints yields zero approximation
+// error inside TrajectoryNative(spline_order=5) (c4 == c5 == 0) and exact Bernstein certification.
+bool try_solve_collinear_scurve_subpath(
+    const std::vector<Eigen::VectorXd>& dedup_q,
+    const std::vector<double>& dedup_scale,
+    const std::vector<int>& dedup_seg_to_input_seg,
+    int sub_start,
+    int sub_end,
+    const Eigen::VectorXd& velocity_limits,
+    const Eigen::VectorXd& acceleration_limits,
+    const Eigen::VectorXd& safe_jmax,
+    SubPathResult& out) {
+    const int m = sub_end - sub_start + 1;
+    if (m < 2) return false;
+    const int J = static_cast<int>(dedup_q[0].size());
+
+    // Never bypass explicit partial interior velocity damping.
+    for (int i = 1; i < m - 1; ++i) {
+        if (dedup_scale[static_cast<size_t>(sub_start + i)] < 1.0 - 1e-12) {
+            return false;
+        }
+    }
+
+    const Eigen::VectorXd& q0 = dedup_q[static_cast<size_t>(sub_start)];
+    const Eigen::VectorXd& q_end = dedup_q[static_cast<size_t>(sub_end)];
+    const Eigen::VectorXd delta = q_end - q0;
+    const double total_dist = delta.norm();
+    if (!std::isfinite(total_dist) || total_dist <= 1e-12) {
+        return false;
+    }
+    const Eigen::VectorXd dir = delta / total_dist;
+
+    // Verify all interior waypoints lie on the line segment [q0, q_end] in strictly monotone order.
+    const double col_tol = 1e-11 * std::max(1.0, total_dist);
+    std::vector<double> wp_s(static_cast<size_t>(m), 0.0);
+    wp_s[0] = 0.0;
+    wp_s[static_cast<size_t>(m - 1)] = total_dist;
+    for (int i = 1; i < m - 1; ++i) {
+        const Eigen::VectorXd diff = dedup_q[static_cast<size_t>(sub_start + i)] - q0;
+        const double s_i = diff.dot(dir);
+        if (s_i <= wp_s[static_cast<size_t>(i - 1)] + 1e-12 || s_i >= total_dist - 1e-12) {
+            return false;
+        }
+        const Eigen::VectorXd perp = diff - s_i * dir;
+        if (perp.lpNorm<Eigen::Infinity>() > col_tol) {
+            return false;
+        }
+        wp_s[static_cast<size_t>(i)] = s_i;
+    }
+
+    // Compute exact effective scalar path limits along unit direction `dir`.
+    double v_eff = std::numeric_limits<double>::infinity();
+    double a_eff = std::numeric_limits<double>::infinity();
+    double j_eff = std::numeric_limits<double>::infinity();
+    for (int j = 0; j < J; ++j) {
+        const double uj = std::abs(dir(j));
+        if (uj <= 1e-12) continue;
+        if (std::isfinite(velocity_limits(j))) v_eff = std::min(v_eff, velocity_limits(j) / uj);
+        if (std::isfinite(acceleration_limits(j))) a_eff = std::min(a_eff, acceleration_limits(j) / uj);
+        if (std::isfinite(safe_jmax(j))) j_eff = std::min(j_eff, safe_jmax(j) / uj);
+    }
+    if (!std::isfinite(j_eff) || j_eff <= 0.0) {
+        // No active joint has a finite jerk limit; fall back to standard 2nd-order TOPP-RA.
+        return false;
+    }
+
+    const SCurveProfile prof = solve_scalar_scurve_rest_to_rest(total_dist, v_eff, a_eff, j_eff);
+    if (prof.num_phases <= 0 || !std::isfinite(prof.total_duration) || prof.total_duration <= 0.0) {
+        return false;
+    }
+
+    struct MergedKnot {
+        double t = 0.0;
+        double s = 0.0;
+        double v = 0.0;
+        double a = 0.0;
+        int dedup_idx = -1;  // 0..m-1 if this knot corresponds to an original waypoint
+        int local_seg = 0;   // local dedup sub-segment k owning [s, next_s]
+        int input_seg = 0;   // input segment owning [s, next_s]
+    };
+
+    std::vector<MergedKnot> knots;
+    knots.reserve(static_cast<size_t>(m + prof.num_phases + 2));
+
+    // Add all original deduplicated waypoints first so waypoint_indices stays exact.
+    std::vector<double> wp_t(static_cast<size_t>(m), 0.0);
+    for (int i = 0; i < m; ++i) {
+        SCurveState st;
+        if (i == 0) {
+            st = {0.0, 0.0, 0.0, 0.0};
+        } else if (i == m - 1) {
+            st = {prof.total_duration, total_dist, 0.0, 0.0};
+        } else {
+            st = prof.eval_at_s(wp_s[static_cast<size_t>(i)]);
+        }
+        wp_t[static_cast<size_t>(i)] = st.t;
+        const int seg_k = (i < m - 1) ? i : (m - 2);
+        knots.push_back({
+            st.t, st.s, st.v, st.a, i, seg_k,
+            dedup_seg_to_input_seg[static_cast<size_t>(sub_start + seg_k)],
+        });
+    }
+
+    // Add interior phase-switch knots not nearly coincident with an existing waypoint knot.
+    // The merge tolerance balances 1-ULP quintic jerk cancellation (~eps*pos_scale/(j*dt^3)) against
+    // the small perturbation of spanning a switch within a much wider waypoint segment (~dt/H).
+    const double pos_scale = std::max({1.0, q0.lpNorm<Eigen::Infinity>(), q_end.lpNorm<Eigen::Infinity>()});
+    const double s_merge_tol = 1e-12 * std::max(1.0, total_dist);
+    for (int p = 0; p + 1 < prof.num_phases; ++p) {
+        const auto& ph = prof.phases[static_cast<size_t>(p)];
+        const double t_sw = ph.t0 + ph.dt;
+        const double s_sw = ph.s1;
+        // Locate owning original sub-segment k where wp_s[k] <= s_sw < wp_s[k+1].
+        int seg_k = 0;
+        for (int k = 0; k < m - 1; ++k) {
+            if (s_sw < wp_s[static_cast<size_t>(k + 1)] || k == m - 2) {
+                seg_k = k;
+                break;
+            }
+        }
+        const double seg_dt = std::max(wp_t[static_cast<size_t>(seg_k + 1)] - wp_t[static_cast<size_t>(seg_k)], 1e-12);
+        const double t_merge_tol = std::clamp(
+            std::pow(std::numeric_limits<double>::epsilon() * pos_scale * seg_dt / j_eff, 0.25),
+            1e-9 * std::max(1.0, prof.total_duration),
+            0.1 * seg_dt);
+        if (t_sw <= t_merge_tol || t_sw >= prof.total_duration - t_merge_tol) continue;
+        bool too_close = false;
+        for (int i = 0; i < m; ++i) {
+            if (std::abs(t_sw - wp_t[static_cast<size_t>(i)]) <= t_merge_tol ||
+                std::abs(s_sw - wp_s[static_cast<size_t>(i)]) <= s_merge_tol) {
+                too_close = true;
+                break;
+            }
+        }
+        if (too_close) continue;
+        const SCurveState st = prof.eval_at_t(t_sw);
+        knots.push_back({
+            st.t, st.s, st.v, st.a, -1, seg_k,
+            dedup_seg_to_input_seg[static_cast<size_t>(sub_start + seg_k)],
+        });
+    }
+
+    std::sort(knots.begin(), knots.end(), [](const MergedKnot& a, const MergedKnot& b) {
+        if (a.s != b.s) return a.s < b.s;
+        return a.t < b.t;
+    });
+
+    const int K = static_cast<int>(knots.size());
+    if (K < 2) return false;
+
+    TrajectoryNative traj;
+    traj.spline_order = 5;
+    traj.has_dt = false;
+    traj.dt = 0.0;
+    traj.times = Eigen::VectorXd(K);
+    traj.positions = RowMatrixXd(K, J);
+    traj.velocities = RowMatrixXd(K, J);
+    traj.accelerations = RowMatrixXd(K, J);
+
+    out.local_dedup_to_row.assign(static_cast<size_t>(m), 0);
+    out.seg_to_input_seg.resize(static_cast<size_t>(K - 1), 0);
+
+    for (int i = 0; i < K; ++i) {
+        const auto& kn = knots[static_cast<size_t>(i)];
+        traj.times(i) = (i == 0) ? 0.0 : kn.t;
+        if (kn.dedup_idx >= 0) {
+            traj.positions.row(i) = dedup_q[static_cast<size_t>(sub_start + kn.dedup_idx)].transpose();
+            out.local_dedup_to_row[static_cast<size_t>(kn.dedup_idx)] = i;
+        } else {
+            const int k0 = kn.local_seg;
+            const double ds_seg = std::max(wp_s[static_cast<size_t>(k0 + 1)] - wp_s[static_cast<size_t>(k0)], 1e-18);
+            const double frac = std::clamp((kn.s - wp_s[static_cast<size_t>(k0)]) / ds_seg, 0.0, 1.0);
+            const Eigen::VectorXd& qa = dedup_q[static_cast<size_t>(sub_start + k0)];
+            const Eigen::VectorXd& qb = dedup_q[static_cast<size_t>(sub_start + k0 + 1)];
+            traj.positions.row(i) = ((1.0 - frac) * qa + frac * qb).transpose();
+        }
+        traj.velocities.row(i) = (kn.v * dir).transpose();
+        traj.accelerations.row(i) = (kn.a * dir).transpose();
+        if (i + 1 < K) {
+            out.seg_to_input_seg[static_cast<size_t>(i)] = kn.input_seg;
+        }
+    }
+    traj.velocities.row(0).setZero();
+    traj.velocities.row(K - 1).setZero();
+    traj.accelerations.row(0).setZero();
+    traj.accelerations.row(K - 1).setZero();
+
+    // Certified continuous bound check on the emitted quintic Hermite segments.
+    // For exact S-curve phases (c4 == c5 == 0), alpha stays ~1.0 (tiny safety nudge only on FP roundoff).
+    double r_v = 0.0;
+    double r_a = 0.0;
+    double r_j = 0.0;
+    for (int k = 0; k < K - 1; ++k) {
+        const double h = traj.times(k + 1) - traj.times(k);
+        if (h <= 0.0) return false;
+        for (int j = 0; j < J; ++j) {
+            const auto pk = quintic_hermite_scalar_peaks(
+                traj.positions(k, j), traj.velocities(k, j), traj.accelerations(k, j),
+                traj.positions(k + 1, j), traj.velocities(k + 1, j), traj.accelerations(k + 1, j),
+                h);
+            if (std::isfinite(velocity_limits(j))) r_v = std::max(r_v, pk.max_vel / velocity_limits(j));
+            if (std::isfinite(acceleration_limits(j))) r_a = std::max(r_a, pk.max_acc / acceleration_limits(j));
+            if (std::isfinite(safe_jmax(j))) r_j = std::max(r_j, pk.max_jerk / safe_jmax(j));
+        }
+    }
+    double alpha = std::max({1.0, r_v, std::sqrt(r_a), std::cbrt(r_j)});
+    if (alpha > 1.0) {
+        alpha *= (1.0 + 1e-7);
+        const double inv_alpha = 1.0 / alpha;
+        const double inv_alpha2 = inv_alpha * inv_alpha;
+        traj.times *= alpha;
+        traj.velocities *= inv_alpha;
+        traj.accelerations *= inv_alpha2;
+    }
+
+    out.traj = std::move(traj);
+    return true;
+}
+
 SubPathResult solve_toppra_subpath(
     const std::vector<Eigen::VectorXd>& dedup_q,
     const std::vector<double>& dedup_scale,
@@ -46,6 +268,14 @@ SubPathResult solve_toppra_subpath(
     const Eigen::VectorXd& safe_jmax,
     int spline_order,
     double max_sdot_sq) {
+    if (spline_order == 5) {
+        SubPathResult scurve_out;
+        if (try_solve_collinear_scurve_subpath(
+                dedup_q, dedup_scale, dedup_seg_to_input_seg, sub_start, sub_end,
+                velocity_limits, acceleration_limits, safe_jmax, scurve_out)) {
+            return scurve_out;
+        }
+    }
     const int m = sub_end - sub_start + 1;
     const int J = static_cast<int>(dedup_q[0].size());
 

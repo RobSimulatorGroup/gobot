@@ -29,6 +29,7 @@ add_library(gobot_planning SHARED
     planning_qp.cpp
     planning_retime.cpp
     planning_retime_toppra.cpp
+    planning_scurve.cpp
     planning_world.cpp
     planning_world_algorithms.cpp
     planning_sqp.cpp

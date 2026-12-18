@@ -1,5 +1,6 @@
 #include "planning_planner.hpp"
 #include "planning_qp.hpp"
+#include "planning_scurve.hpp"
 #include "planning_shapes.hpp"
 #include "planning_spline.hpp"
 
@@ -3142,6 +3143,320 @@ TEST(MotionPlanningCpp, ToppraRetimerBackendAndPlanIntegration) {
         rep_req.config.stop_at_endpoints = true;
         rep_req.config.retimer = gp::RetimerType::Toppra;
         EXPECT_THROW(planner.replan(rep_req), std::invalid_argument);
+    }
+}
+
+TEST(MotionPlanningCpp, ScalarSCurveRegimesEvalAndStateAwareBraking) {
+    // 1. All 4 closed-form rest-to-rest S-curve regimes.
+    struct RegimeCase {
+        const char* name;
+        double dist, vmax, amax, jmax;
+        int expected_phases;
+        double expected_duration;
+        double expected_peak_v;
+        double expected_peak_a;
+    };
+    const double b1_tj = 4.0 / 20.0;
+    const double b1_ta = 0.5 * (-3.0 * b1_tj + std::sqrt(b1_tj * b1_tj + 4.0 * 1.0 / 4.0));
+    const double b2_tj = std::cbrt(0.1 / (2.0 * 20.0));
+    const std::vector<RegimeCase> cases = {
+        {"A1_trap_cruise", 5.0, 2.0, 4.0, 20.0, 7, 3.2, 2.0, 4.0},
+        {"A2_tri_cruise", 5.0, 1.0, 10.0, 4.0, 5, 6.0, 1.0, 2.0},
+        {"B1_trap_nocruise", 1.0, 5.0, 4.0, 20.0, 6, 4.0 * b1_tj + 2.0 * b1_ta, 4.0 * (b1_tj + b1_ta), 4.0},
+        {"B2_tri_nocruise", 0.1, 5.0, 4.0, 20.0, 4, 4.0 * b2_tj, 20.0 * b2_tj * b2_tj, 20.0 * b2_tj},
+    };
+
+    for (const auto& c : cases) {
+        const auto prof = gp::solve_scalar_scurve_rest_to_rest(c.dist, c.vmax, c.amax, c.jmax);
+        EXPECT_EQ(prof.num_phases, c.expected_phases) << c.name;
+        EXPECT_NEAR(prof.total_duration, c.expected_duration, 1e-12) << c.name;
+        EXPECT_NEAR(prof.peak_velocity, c.expected_peak_v, 1e-12) << c.name;
+        EXPECT_NEAR(prof.peak_acceleration, c.expected_peak_a, 1e-12) << c.name;
+
+        const auto st0 = prof.eval_at_t(0.0);
+        EXPECT_DOUBLE_EQ(st0.s, 0.0) << c.name;
+        EXPECT_DOUBLE_EQ(st0.v, 0.0) << c.name;
+        EXPECT_DOUBLE_EQ(st0.a, 0.0) << c.name;
+
+        const auto st1 = prof.eval_at_t(prof.total_duration);
+        EXPECT_NEAR(st1.s, c.dist, 1e-12) << c.name;
+        EXPECT_NEAR(st1.v, 0.0, 1e-12) << c.name;
+        EXPECT_NEAR(st1.a, 0.0, 1e-12) << c.name;
+
+        double prev_s = -1.0;
+        for (int i = 0; i <= 100; ++i) {
+            const double t = prof.total_duration * (static_cast<double>(i) / 100.0);
+            const auto st = prof.eval_at_t(t);
+            EXPECT_GE(st.s, prev_s - 1e-14) << c.name;
+            prev_s = st.s;
+            EXPECT_GE(st.v, -1e-13) << c.name;
+            EXPECT_LE(st.v, c.vmax + 1e-12) << c.name;
+            EXPECT_LE(std::abs(st.a), c.amax + 1e-12) << c.name;
+
+            const auto inv = prof.eval_at_s(st.s);
+            EXPECT_NEAR(inv.t, st.t, 1e-10) << c.name << " i=" << i;
+            EXPECT_NEAR(inv.v, st.v, 1e-10) << c.name << " i=" << i;
+            EXPECT_NEAR(inv.a, st.a, 1e-9) << c.name << " i=" << i;
+        }
+    }
+
+    // 2. Degenerate distances & infinite velocity/acceleration limits.
+    {
+        const auto p0 = gp::solve_scalar_scurve_rest_to_rest(0.0, 2.0, 6.0, 30.0);
+        EXPECT_EQ(p0.num_phases, 0);
+        EXPECT_DOUBLE_EQ(p0.total_duration, 0.0);
+        EXPECT_DOUBLE_EQ(p0.eval_at_t(0.0).s, 0.0);
+        EXPECT_DOUBLE_EQ(p0.eval_at_s(0.0).t, 0.0);
+
+        const double d_tiny = 1e-8;
+        const auto p_tiny = gp::solve_scalar_scurve_rest_to_rest(d_tiny, 2.0, 6.0, 30.0);
+        EXPECT_EQ(p_tiny.num_phases, 4);
+        EXPECT_NEAR(p_tiny.total_duration, 4.0 * std::cbrt(d_tiny / 60.0), 1e-14);
+        const auto st_mid = p_tiny.eval_at_s(0.5 * d_tiny);
+        EXPECT_NEAR(st_mid.t, 0.5 * p_tiny.total_duration, 1e-11);
+
+        const double inf = std::numeric_limits<double>::infinity();
+        const auto p_inf_va = gp::solve_scalar_scurve_rest_to_rest(2.0, inf, inf, 10.0);
+        EXPECT_EQ(p_inf_va.num_phases, 4);
+        EXPECT_NEAR(p_inf_va.total_duration, 4.0 * std::cbrt(2.0 / 20.0), 1e-12);
+
+        const auto p_inf_a = gp::solve_scalar_scurve_rest_to_rest(5.0, 1.0, inf, 4.0);
+        EXPECT_EQ(p_inf_a.num_phases, 5);
+        EXPECT_NEAR(p_inf_a.total_duration, 6.0, 1e-12);
+
+        EXPECT_THROW(gp::solve_scalar_scurve_rest_to_rest(-0.1, 1.0, 1.0, 1.0), std::invalid_argument);
+        EXPECT_THROW(gp::solve_scalar_scurve_rest_to_rest(1.0, 1.0, 1.0, inf), std::invalid_argument);
+        EXPECT_THROW(gp::solve_scalar_scurve_rest_to_rest(1.0, 0.0, 1.0, 1.0), std::invalid_argument);
+    }
+
+    // 3. State-aware (v0, a0) 3rd-order braking distance.
+    {
+        const double amax = 4.0;
+        const double jmax = 20.0;
+
+        // 3a. a0 == 0: triangular (dv=0.5 <= 16/20=0.8) and trapezoidal (dv=2.0 > 0.8).
+        const auto b_tri = gp::compute_braking_distance_scurve(0.5, 0.0, 0.0, amax, jmax);
+        const double t_tri = 2.0 * std::sqrt(0.5 / jmax);
+        EXPECT_TRUE(b_tri.feasible);
+        EXPECT_NEAR(b_tri.duration, t_tri, 1e-12);
+        EXPECT_NEAR(b_tri.distance, 0.5 * 0.5 * t_tri, 1e-12);
+        EXPECT_NEAR(b_tri.final_velocity, 0.0, 1e-12);
+        EXPECT_NEAR(b_tri.final_acceleration, 0.0, 1e-12);
+        EXPECT_FALSE(b_tri.overshoot_below_target);
+
+        const auto b_trap = gp::compute_braking_distance_scurve(2.0, 0.0, 0.0, amax, jmax);
+        const double t_trap = 2.0 / amax + amax / jmax;  // 0.5 + 0.2 = 0.7 s
+        EXPECT_TRUE(b_trap.feasible);
+        EXPECT_NEAR(b_trap.duration, t_trap, 1e-12);
+        EXPECT_NEAR(b_trap.distance, 0.5 * 2.0 * t_trap, 1e-12);
+        EXPECT_NEAR(b_trap.final_velocity, 0.0, 1e-12);
+        EXPECT_NEAR(b_trap.final_acceleration, 0.0, 1e-12);
+
+        // 3b. Critical P1 case: positive acceleration a0 > 0 entering deceleration zone!
+        // Ramping a0=+3.0 -> 0 takes t0=0.15s, increases speed to v_mid=1.0 + 0.225 = 1.225 m/s,
+        // and covers s0 = 1.0*0.15 + (1/3)*3.0*0.0225 = 0.1725 m BEFORE deceleration even starts!
+        const auto b_zero = gp::compute_braking_distance_scurve(1.0, 0.0, 0.0, amax, jmax);
+        const auto b_pos = gp::compute_braking_distance_scurve(1.0, 3.0, 0.0, amax, jmax);
+        const double t0 = 3.0 / jmax;
+        const double v_mid = 1.0 + 0.5 * 3.0 * t0;
+        const double s0 = 1.0 * t0 + (1.0 / 3.0) * 3.0 * t0 * t0;
+        const double t_dec_mid = v_mid / amax + amax / jmax;
+        EXPECT_NEAR(b_pos.peak_velocity, v_mid, 1e-12);
+        EXPECT_NEAR(b_pos.duration, t0 + t_dec_mid, 1e-12);
+        EXPECT_NEAR(b_pos.distance, s0 + 0.5 * v_mid * t_dec_mid, 1e-12);
+        EXPECT_GT(b_pos.distance, 2.0 * b_zero.distance);
+
+        // Positive a0 starting BELOW v_target whose velocity excursion crosses ABOVE v_target.
+        const auto b_cross = gp::compute_braking_distance_scurve(0.9, 3.0, 1.0, amax, jmax);
+        EXPECT_GT(b_cross.peak_velocity, 1.0);
+        EXPECT_NEAR(b_cross.final_velocity, 1.0, 1e-12);
+        EXPECT_GT(b_cross.distance, 0.0);
+
+        // 3c. Negative a0 < 0 (already decelerating): shorter stopping distance than a0 == 0.
+        const auto b_neg_trap = gp::compute_braking_distance_scurve(2.0, -2.0, 0.0, amax, jmax);
+        EXPECT_LT(b_neg_trap.distance, b_trap.distance);
+        EXPECT_NEAR(b_neg_trap.final_velocity, 0.0, 1e-12);
+        EXPECT_FALSE(b_neg_trap.overshoot_below_target);
+
+        const auto b_neg_tri = gp::compute_braking_distance_scurve(0.5, -2.0, 0.0, amax, jmax);
+        EXPECT_LT(b_neg_tri.distance, b_tri.distance);
+        EXPECT_NEAR(b_neg_tri.final_velocity, 0.0, 1e-12);
+        EXPECT_FALSE(b_neg_tri.overshoot_below_target);
+
+        // 3d. Negative a0 overshooting v_target (but staying > 0) vs overshooting below zero.
+        const auto b_under_tgt = gp::compute_braking_distance_scurve(1.0, -4.0, 0.8, amax, jmax);
+        // dv_min = 0.5 * 16 / 20 = 0.4 -> v_after_zero = 0.6 < 0.8.
+        EXPECT_TRUE(b_under_tgt.feasible);
+        EXPECT_TRUE(b_under_tgt.overshoot_below_target);
+        EXPECT_FALSE(b_under_tgt.overshoot_below_zero);
+        EXPECT_NEAR(b_under_tgt.final_velocity, 0.6, 1e-12);
+        EXPECT_NEAR(b_under_tgt.final_acceleration, 0.0, 1e-12);
+
+        const auto b_under_zero = gp::compute_braking_distance_scurve(0.2, -4.0, 0.0, amax, jmax);
+        // dv_min = 0.4 > v0 = 0.2 -> velocity crosses zero before a returns to 0 (infeasible).
+        EXPECT_FALSE(b_under_zero.feasible);
+        EXPECT_TRUE(b_under_zero.overshoot_below_target);
+        EXPECT_TRUE(b_under_zero.overshoot_below_zero);
+        EXPECT_DOUBLE_EQ(b_under_zero.final_velocity, 0.0);
+        EXPECT_LT(b_under_zero.final_acceleration, -1.0);
+        EXPECT_GT(b_under_zero.distance, 0.0);
+        EXPECT_LT(b_under_zero.duration, 4.0 / jmax);
+
+        // P2 regression: (v0=0.1, a0=-1.0, jmax=1.0) -> t_stop = 1 - sqrt(0.8), a_final = -sqrt(0.8) < 0.
+        const auto b_p2 = gp::compute_braking_distance_scurve(0.1, -1.0, 0.0, 2.0, 1.0);
+        EXPECT_FALSE(b_p2.feasible);
+        EXPECT_TRUE(b_p2.overshoot_below_zero);
+        EXPECT_DOUBLE_EQ(b_p2.final_velocity, 0.0);
+        EXPECT_NEAR(b_p2.duration, 1.0 - std::sqrt(0.8), 1e-12);
+        EXPECT_NEAR(b_p2.final_acceleration, -std::sqrt(0.8), 1e-12);
+
+        // P3 regression: tiny v0=1e-18 under a0=-1.0, jmax=1.0 must not suffer catastrophic cancellation.
+        const auto b_p3 = gp::compute_braking_distance_scurve(1e-18, -1.0, 0.0, 2.0, 1.0);
+        EXPECT_FALSE(b_p3.feasible);
+        EXPECT_TRUE(b_p3.overshoot_below_zero);
+        EXPECT_NEAR(b_p3.duration, 1e-18, 1e-30);
+        EXPECT_NEAR(b_p3.distance, 5e-37, 1e-48);
+        EXPECT_NEAR(b_p3.final_acceleration, -1.0, 1e-12);
+
+        // 3e. Over-limit negative deceleration (a0 = -6.0 < -amax = -4.0) recovers smoothly.
+        const auto b_over = gp::compute_braking_distance_scurve(3.0, -6.0, 0.0, amax, jmax);
+        EXPECT_TRUE(b_over.feasible);
+        EXPECT_FALSE(b_over.overshoot_below_target);
+        EXPECT_NEAR(b_over.final_velocity, 0.0, 1e-12);
+        EXPECT_NEAR(b_over.final_acceleration, 0.0, 1e-12);
+        EXPECT_GT(b_over.distance, 0.0);
+        EXPECT_LT(b_over.distance, gp::compute_braking_distance_scurve(3.0, 0.0, 0.0, amax, jmax).distance);
+    }
+}
+
+TEST(MotionPlanningCpp, ToppraCollinearStraightPathExactSCurveOrder5) {
+    if (!gp::gobot_planning_has_toppra()) {
+        GTEST_SKIP() << "Built with GOB_BUILD_TOPPRA=OFF";
+    }
+
+    // 1. 1-DOF exact S-curve duration & exact degree-3 (c4==0, c5==0) segments across all 4 regimes.
+    const std::array<std::array<double, 4>, 4> regimes = {{
+        {5.0, 2.0, 4.0, 20.0},
+        {5.0, 1.0, 10.0, 4.0},
+        {1.0, 5.0, 4.0, 20.0},
+        {0.1, 5.0, 4.0, 20.0},
+    }};
+    for (const auto& r : regimes) {
+        gp::RowMatrixXd q(2, 1);
+        q << 0.0, r[0];
+        const Eigen::VectorXd vmax = Eigen::VectorXd::Constant(1, r[1]);
+        const Eigen::VectorXd amax = Eigen::VectorXd::Constant(1, r[2]);
+        const Eigen::VectorXd jmax = Eigen::VectorXd::Constant(1, r[3]);
+        const auto ref = gp::solve_scalar_scurve_rest_to_rest(r[0], r[1], r[2], r[3]);
+        const auto out = gp::retime_candidate_toppra(q, vmax, amax, true, nullptr, &jmax, 5);
+        EXPECT_NEAR(out.trajectory.duration(), ref.total_duration, 1e-5);
+        ASSERT_EQ(out.waypoint_indices.size(), 2u);
+        EXPECT_EQ(out.waypoint_indices[0], 0);
+        EXPECT_EQ(out.waypoint_indices[1], out.trajectory.num_waypoints() - 1);
+
+        const auto chk = gp::check_trajectory_bounds(
+            out.trajectory, vmax, amax, true, true, 1e-5, nullptr, nullptr, &jmax, true);
+        EXPECT_TRUE(chk.ok) << chk.reason;
+
+        // Every emitted quintic segment must be exact degree-3 (c4 == 0, c5 == 0).
+        for (int k = 0; k + 1 < out.trajectory.num_waypoints(); ++k) {
+            const double h = out.trajectory.times(k + 1) - out.trajectory.times(k);
+            const auto poly = gp::QuinticPoly::from_endpoints(
+                out.trajectory.positions(k, 0), out.trajectory.velocities(k, 0), out.trajectory.accelerations(k, 0),
+                out.trajectory.positions(k + 1, 0), out.trajectory.velocities(k + 1, 0), out.trajectory.accelerations(k + 1, 0),
+                h);
+            EXPECT_NEAR(poly.c4, 0.0, 1e-9);
+            EXPECT_NEAR(poly.c5, 0.0, 1e-9);
+        }
+    }
+
+    // 2. Multi-DOF straight path (7-DOF Panda-like limits): duration invariant to waypoint density (2, 14, 65).
+    {
+        Eigen::VectorXd q0(7), q1(7), vmax(7), amax(7), jmax(7);
+        q0 << 0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785;
+        q1 << 1.2, 0.35, -0.6, -1.1, 0.8, 2.2, -0.5;
+        vmax << 1.41, 1.41, 1.41, 1.41, 1.70, 1.70, 1.70;
+        amax << 9.75, 4.875, 6.5, 8.125, 9.75, 13.0, 13.0;
+        jmax = Eigen::VectorXd::Constant(7, 97.5);
+
+        const Eigen::VectorXd delta = q1 - q0;
+        const double dist = delta.norm();
+        const Eigen::VectorXd dir = delta / dist;
+        double v_eff = std::numeric_limits<double>::infinity();
+        double a_eff = std::numeric_limits<double>::infinity();
+        double j_eff = std::numeric_limits<double>::infinity();
+        for (int j = 0; j < 7; ++j) {
+            const double uj = std::abs(dir(j));
+            if (uj > 1e-12) {
+                v_eff = std::min(v_eff, vmax(j) / uj);
+                a_eff = std::min(a_eff, amax(j) / uj);
+                j_eff = std::min(j_eff, jmax(j) / uj);
+            }
+        }
+        const double expected_T = gp::solve_scalar_scurve_rest_to_rest(dist, v_eff, a_eff, j_eff).total_duration;
+
+        for (int n_wp : {2, 14, 65}) {
+            gp::RowMatrixXd wp(n_wp, 7);
+            for (int i = 0; i < n_wp; ++i) {
+                const double u = static_cast<double>(i) / static_cast<double>(n_wp - 1);
+                wp.row(i) = ((1.0 - u) * q0 + u * q1).transpose();
+            }
+            const auto out = gp::retime_candidate_toppra(wp, vmax, amax, true, nullptr, &jmax, 5);
+            EXPECT_NEAR(out.trajectory.duration(), expected_T, 1e-3) << "n_wp=" << n_wp;
+            ASSERT_EQ(out.waypoint_indices.size(), static_cast<size_t>(n_wp));
+            for (int i = 0; i < n_wp; ++i) {
+                EXPECT_NEAR((out.trajectory.positions.row(out.waypoint_indices[static_cast<size_t>(i)]) - wp.row(i)).norm(),
+                            0.0, 1e-12)
+                    << "n_wp=" << n_wp << " i=" << i;
+            }
+            ASSERT_EQ(out.segment_to_input_seg.size(), static_cast<size_t>(out.trajectory.num_waypoints() - 1));
+            for (size_t s = 0; s < out.segment_to_input_seg.size(); ++s) {
+                EXPECT_GE(out.segment_to_input_seg[s], 0);
+                EXPECT_LT(out.segment_to_input_seg[s], n_wp - 1);
+                if (s > 0) EXPECT_GE(out.segment_to_input_seg[s], out.segment_to_input_seg[s - 1]);
+            }
+            const auto chk = gp::check_trajectory_bounds(
+                out.trajectory, vmax, amax, true, true, 1e-5, nullptr, nullptr, &jmax, true);
+            EXPECT_TRUE(chk.ok) << "n_wp=" << n_wp << " reason=" << chk.reason;
+        }
+    }
+
+    // 3. Sub-micron move, interior stop-split, reversal, and interior damping all behave cleanly.
+    {
+        const Eigen::VectorXd vmax = Eigen::VectorXd::Constant(1, 2.0);
+        const Eigen::VectorXd amax = Eigen::VectorXd::Constant(1, 6.0);
+        const Eigen::VectorXd jmax = Eigen::VectorXd::Constant(1, 30.0);
+
+        // Sub-micron 1e-8 rad starting at offset 1.0 (stresses ULP cancellation).
+        gp::RowMatrixXd q_tiny(2, 1);
+        q_tiny << 1.0, 1.0 + 1e-8;
+        const auto out_tiny = gp::retime_candidate_toppra(q_tiny, vmax, amax, true, nullptr, &jmax, 5);
+        const auto ref_tiny = gp::solve_scalar_scurve_rest_to_rest(1e-8, 2.0, 6.0, 30.0);
+        EXPECT_NEAR(out_tiny.trajectory.duration(), ref_tiny.total_duration, 1e-5);
+        const auto chk_tiny = gp::check_trajectory_bounds(
+            out_tiny.trajectory, vmax, amax, true, true, 1e-5, nullptr, nullptr, &jmax, true);
+        EXPECT_TRUE(chk_tiny.ok) << chk_tiny.reason;
+
+        // Interior duplicate waypoint -> exact 2 * T_half with zero velocity & acceleration at midpoint.
+        gp::RowMatrixXd q_stop(4, 1);
+        q_stop << 0.0, 0.5, 0.5, 1.0;
+        const auto out_stop = gp::retime_candidate_toppra(q_stop, vmax, amax, true, nullptr, &jmax, 5);
+        const double t_half = gp::solve_scalar_scurve_rest_to_rest(0.5, 2.0, 6.0, 30.0).total_duration;
+        EXPECT_NEAR(out_stop.trajectory.duration(), 2.0 * t_half, 1e-5);
+        EXPECT_EQ(out_stop.waypoint_indices[1], out_stop.waypoint_indices[2]);
+        EXPECT_NEAR(out_stop.trajectory.velocities(out_stop.waypoint_indices[1], 0), 0.0, 1e-12);
+        EXPECT_NEAR(out_stop.trajectory.accelerations(out_stop.waypoint_indices[1], 0), 0.0, 1e-12);
+        const auto chk_stop = gp::check_trajectory_bounds(
+            out_stop.trajectory, vmax, amax, true, true, 1e-5, nullptr, nullptr, &jmax, true);
+        EXPECT_TRUE(chk_stop.ok) << chk_stop.reason;
+
+        // Reversal path (non-monotone) bypasses collinear S-curve and stays valid.
+        gp::RowMatrixXd q_rev(3, 1);
+        q_rev << 0.0, 0.6, 0.0;
+        const auto out_rev = gp::retime_candidate_toppra(q_rev, vmax, amax, true, nullptr, &jmax, 5);
+        const auto chk_rev = gp::check_trajectory_bounds(
+            out_rev.trajectory, vmax, amax, true, true, 1e-5, nullptr, nullptr, &jmax, true);
+        EXPECT_TRUE(chk_rev.ok) << chk_rev.reason;
     }
 }
 

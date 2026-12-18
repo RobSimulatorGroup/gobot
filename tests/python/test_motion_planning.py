@@ -3714,6 +3714,65 @@ def test_toppra_retimer_analytic_bounds_and_step1_guards(simple_snapshot):
         planner.replan([-0.65, 0.35, 0.0], [0.0, 0.0, 0.0], goal=[-0.4, 0.35, 0.0], config=cfg_toppra)
 
 
+def test_toppra_step2a1_collinear_scurve_exact_and_dense_invariance():
+    from gobot.planning import has_toppra_retimer, retime_trajectory
+    from gobot.planning.retime import check_trajectory_bounds
+
+    if not has_toppra_retimer():
+        pytest.skip("Built with GOB_BUILD_TOPPRA=OFF")
+
+    # 1. All 4 closed-form 1-DOF rest-to-rest S-curve regimes match exact analytic durations.
+    b1_tj = 4.0 / 20.0
+    b1_ta = 0.5 * (-3.0 * b1_tj + np.sqrt(b1_tj * b1_tj + 4.0 * 1.0 / 4.0))
+    b2_tj = np.cbrt(0.1 / (2.0 * 20.0))
+    regimes = [
+        (5.0, 2.0, 4.0, 20.0, 3.2),
+        (5.0, 1.0, 10.0, 4.0, 6.0),
+        (1.0, 5.0, 4.0, 20.0, 4.0 * b1_tj + 2.0 * b1_ta),
+        (0.1, 5.0, 4.0, 20.0, 4.0 * b2_tj),
+    ]
+    for dist, vm, am, jm, expected_t in regimes:
+        vmax = np.array([vm], dtype=np.float64)
+        amax = np.array([am], dtype=np.float64)
+        jmax = np.array([jm], dtype=np.float64)
+        traj = retime_trajectory(
+            np.array([[0.0], [dist]], dtype=np.float64),
+            vmax, amax, stop_at_endpoints=True, jerk_limits=jmax, spline_order=5, retimer="toppra",
+        )
+        assert traj.duration == pytest.approx(expected_t, abs=1e-4)
+        ok, reason, _ = check_trajectory_bounds(traj, vmax, amax, jerk_limits=jmax, check_jerk=True)
+        assert ok, reason
+
+    # 2. 7-DOF straight path: duration stays invariant across 2, 14, and 65 waypoints and beats builtin.
+    q0 = np.array([0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785], dtype=np.float64)
+    q1 = np.array([1.2, 0.35, -0.6, -1.1, 0.8, 2.2, -0.5], dtype=np.float64)
+    vmax = np.array([1.41, 1.41, 1.41, 1.41, 1.70, 1.70, 1.70], dtype=np.float64)
+    amax = np.array([9.75, 4.875, 6.5, 8.125, 9.75, 13.0, 13.0], dtype=np.float64)
+    jmax = np.full(7, 97.5, dtype=np.float64)
+
+    durations = []
+    for n_wp in (2, 14, 65):
+        wp = np.linspace(q0, q1, n_wp)
+        t_toppra = retime_trajectory(
+            wp, vmax, amax, stop_at_endpoints=True, jerk_limits=jmax, spline_order=5, retimer="toppra"
+        )
+        ok, reason, _ = check_trajectory_bounds(t_toppra, vmax, amax, jerk_limits=jmax, check_jerk=True)
+        assert ok, reason
+        durations.append(t_toppra.duration)
+
+    assert durations[1] == pytest.approx(durations[0], rel=1e-3)
+    assert durations[2] == pytest.approx(durations[0], rel=1e-3)
+
+    t_builtin_14 = retime_trajectory(
+        np.linspace(q0, q1, 14), vmax, amax, stop_at_endpoints=True, jerk_limits=jmax, spline_order=5, retimer="builtin"
+    )
+    t_builtin_65 = retime_trajectory(
+        np.linspace(q0, q1, 65), vmax, amax, stop_at_endpoints=True, jerk_limits=jmax, spline_order=5, retimer="builtin"
+    )
+    assert durations[1] < t_builtin_14.duration * 0.75
+    assert durations[2] < t_builtin_65.duration * 0.25
+
+
 def test_gpu_mujoco_warp_toppra_waypoint_indices(simple_snapshot):
     from gobot.planning import has_toppra_retimer
 
