@@ -1639,6 +1639,80 @@ TrajectoryNative slice_trajectory_suffix(const TrajectoryNative& traj, double t_
     return out;
 }
 
+TrajectoryNative slice_trajectory_interval(const TrajectoryNative& traj, double t_start, double t_end) {
+    const int T = traj.num_waypoints();
+    const int J = traj.num_joints();
+    validate_slice_input(traj);
+    if (!std::isfinite(t_start) || !std::isfinite(t_end)) {
+        throw std::invalid_argument("slice_trajectory_interval timestamps must be finite");
+    }
+    if (t_end < t_start - 1e-12) {
+        throw std::invalid_argument("slice_trajectory_interval requires t_end >= t_start");
+    }
+    const double t0 = traj.times(0);
+    const double t_last = traj.times(T - 1);
+    const double ta = std::clamp(t_start, t0, t_last);
+    const double tb = std::clamp(std::max(t_start, t_end), t0, t_last);
+
+    Eigen::VectorXd p_a(J), v_a(J), a_a(J);
+    traj.sample_single(ta, p_a, &v_a, &a_a);
+
+    TrajectoryNative out;
+    out.spline_order = traj.spline_order;
+    out.has_dt = false;
+    out.dt = 0.0;
+
+    if (tb - ta <= 1e-12) {
+        out.times = Eigen::VectorXd::Zero(2);
+        out.positions.resize(2, J);
+        out.velocities.resize(2, J);
+        out.accelerations.resize(2, J);
+        out.positions.row(0) = p_a.transpose();
+        out.positions.row(1) = p_a.transpose();
+        out.velocities.row(0) = v_a.transpose();
+        out.velocities.row(1) = v_a.transpose();
+        out.accelerations.row(0) = a_a.transpose();
+        out.accelerations.row(1) = a_a.transpose();
+        return out;
+    }
+
+    Eigen::VectorXd p_b(J), v_b(J), a_b(J);
+    traj.sample_single(tb, p_b, &v_b, &a_b);
+
+    std::vector<int> interior;
+    for (int i = 0; i < T; ++i) {
+        if (traj.times(i) > ta + 1e-12 && traj.times(i) < tb - 1e-12) {
+            interior.push_back(i);
+        }
+    }
+
+    const int M = 2 + static_cast<int>(interior.size());
+    out.times.resize(M);
+    out.positions.resize(M, J);
+    out.velocities.resize(M, J);
+    out.accelerations.resize(M, J);
+
+    out.times(0) = 0.0;
+    out.positions.row(0) = p_a.transpose();
+    out.velocities.row(0) = v_a.transpose();
+    out.accelerations.row(0) = a_a.transpose();
+
+    for (size_t idx = 0; idx < interior.size(); ++idx) {
+        const int src = interior[idx];
+        const int dst = 1 + static_cast<int>(idx);
+        out.times(dst) = traj.times(src) - ta;
+        out.positions.row(dst) = traj.positions.row(src);
+        out.velocities.row(dst) = traj.velocities.row(src);
+        out.accelerations.row(dst) = traj.accelerations.row(src);
+    }
+
+    out.times(M - 1) = tb - ta;
+    out.positions.row(M - 1) = p_b.transpose();
+    out.velocities.row(M - 1) = v_b.transpose();
+    out.accelerations.row(M - 1) = a_b.transpose();
+    return out;
+}
+
 TrajectoryAnchorMatch find_anchor_on_trajectory(
     const TrajectoryNative& traj, const Eigen::VectorXd& q_now, const Eigen::VectorXd& dq_now) {
     std::vector<double> times{traj.times(0)};

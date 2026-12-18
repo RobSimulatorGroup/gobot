@@ -49,6 +49,18 @@ struct SCurveBrakingResult {
     bool overshoot_below_zero = false;
 };
 
+struct SCurveBrakeProfile {
+    double total_duration = 0.0;
+    double final_displacement = 0.0;     // Signed displacement q(T) - q(0)
+    double peak_abs_velocity = 0.0;
+    double peak_abs_acceleration = 0.0;
+    int num_phases = 0;
+    std::array<SCurvePhase, 5> phases{};
+
+    // Evaluate exact signed (t, s, v, a) at query time t in [0, total_duration].
+    SCurveState eval_at_t(double t) const;
+};
+
 // Exact closed-form analytic minimum-time 1D rest-to-rest 7-phase S-curve solver.
 // Handles all 4 regimes (trapezoidal+cruise, triangular+cruise, trapezoidal+no-cruise,
 // double-triangular short distance) as well as zero and sub-micron distances.
@@ -85,5 +97,16 @@ double solve_max_safe_entry_speed_scurve(
     double v_cap,
     double amax_dec,
     double jmax_dec);
+
+// Exact minimum-time 3rd-order jerk-limited braking profile from arbitrary signed scalar state
+// (v0, a0) to rest (v_final = 0, a_final = 0) under symmetric acceleration limit amax > 0 and
+// finite jerk limit jmax > 0. Handles all sign combinations including strong opposing acceleration
+// (v0 * a0 < 0 with |v0| < a0^2 / (2 * jmax)) by ramping acceleration to 0 and braking the small
+// reversal back to exact rest. Every phase is an exact degree-3 constant-jerk polynomial.
+SCurveBrakeProfile solve_scalar_scurve_brake_to_rest(
+    double v0,
+    double a0,
+    double amax,
+    double jmax);
 
 }  // namespace gobot::planning

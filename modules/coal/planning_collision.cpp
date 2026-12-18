@@ -1,3 +1,4 @@
+#include "planning_online.hpp"
 #include "planning_planner.hpp"
 #include "planning_qp.hpp"
 #include "planning_retime.hpp"
@@ -303,6 +304,83 @@ gp::ReplanRequestNative parse_replan_request(const py::dict& d, int J) {
     return req;
 }
 
+struct PyCancelToken {
+    std::shared_ptr<std::atomic<bool>> flag = std::make_shared<std::atomic<bool>>(false);
+    void cancel() { flag->store(true, std::memory_order_relaxed); }
+    void reset() { flag->store(false, std::memory_order_relaxed); }
+    bool is_cancelled() const { return flag->load(std::memory_order_relaxed); }
+};
+
+std::shared_ptr<std::atomic<bool>> extract_cancel_flag(const py::object& obj) {
+    if (obj.is_none()) return nullptr;
+    return obj.cast<PyCancelToken&>().flag;
+}
+
+gp::BrakingRequestNative parse_braking_request(const py::dict& d, int J) {
+    gp::BrakingRequestNative req;
+    req.config = parse_solver_config(d["config"].cast<py::dict>());
+    req.q_now = d["q_now"].cast<Eigen::VectorXd>();
+    req.dq_now = d["dq_now"].cast<Eigen::VectorXd>();
+    if (d.contains("ddq_now") && !d["ddq_now"].is_none()) {
+        req.has_ddq_now = true;
+        req.ddq_now = d["ddq_now"].cast<Eigen::VectorXd>();
+    }
+    if (d.contains("time_budget_s") && !d["time_budget_s"].is_none()) {
+        req.time_budget_s = d["time_budget_s"].cast<double>();
+    }
+    if (d.contains("manifold_constraints") && !d["manifold_constraints"].is_none()) {
+        req.manifold_constraints = d["manifold_constraints"].cast<std::vector<gp::PoseConstraintSpec>>();
+    }
+    if (d.contains("active_mask") && !d["active_mask"].is_none()) {
+        const MaskInput m_in = d["active_mask"].cast<MaskInput>();
+        req.active_mask.assign(static_cast<size_t>(J), 1);
+        if (m_in.size() == J) {
+            for (int j = 0; j < J; ++j) req.active_mask[static_cast<size_t>(j)] = m_in.data()[j] ? 1 : 0;
+        }
+    }
+    return req;
+}
+
+gp::PlanResultNative parse_plan_result_dict(const py::dict& d, int J) {
+    gp::PlanResultNative res;
+    res.success = d.contains("success") ? d["success"].cast<bool>() : false;
+    res.world_version = d.contains("world_version") ? d["world_version"].cast<uint64_t>() : 0;
+    if (d.contains("reason") && !d["reason"].is_none()) {
+        res.reason = d["reason"].cast<std::string>();
+    }
+    if (d.contains("trajectory") && !d["trajectory"].is_none()) {
+        res.trajectory = trajectory_from_dict(d["trajectory"].cast<py::dict>(), J);
+    }
+    if (d.contains("diagnostics") && !d["diagnostics"].is_none()) {
+        const py::dict diag = d["diagnostics"].cast<py::dict>();
+        if (diag.contains("timed_out") && !diag["timed_out"].is_none()) {
+            res.diagnostics.timed_out = diag["timed_out"].cast<bool>();
+        }
+        if (diag.contains("cancelled") && !diag["cancelled"].is_none()) {
+            res.diagnostics.cancelled = diag["cancelled"].cast<bool>();
+        }
+        if (diag.contains("seed_strategy") && !diag["seed_strategy"].is_none()) {
+            res.diagnostics.seed_strategy = diag["seed_strategy"].cast<std::string>();
+        }
+    }
+    return res;
+}
+
+py::dict executor_step_result_to_dict(const gp::ExecutorStepResult& r) {
+    py::dict d;
+    d["state"] = gp::execution_state_name(r.state);
+    d["outcome"] = gp::handoff_outcome_name(r.outcome);
+    d["discard_reason"] = gp::plan_discard_reason_name(r.discard_reason);
+    d["world_version"] = r.world_version;
+    d["prefix_safe"] = r.prefix_safe;
+    d["braking_certified"] = r.braking_certified;
+    d["max_pos_jump"] = r.max_pos_jump;
+    d["max_vel_jump"] = r.max_vel_jump;
+    d["max_acc_jump"] = r.max_acc_jump;
+    d["reason"] = r.reason.empty() ? py::none() : py::object(py::str(r.reason));
+    return d;
+}
+
 py::dict trajectory_to_dict(const gp::TrajectoryNative& traj) {
     const py::ssize_t T = traj.num_waypoints();
     const py::ssize_t J = traj.num_joints();
@@ -356,6 +434,7 @@ py::dict plan_result_to_dict(const gp::PlanResultNative& r) {
     diag["qp_calls"] = r.diagnostics.qp_calls;
     diag["sqp_iterations"] = r.diagnostics.sqp_iterations;
     diag["timed_out"] = r.diagnostics.timed_out;
+    diag["cancelled"] = r.diagnostics.cancelled;
     diag["seed_strategy"] = r.diagnostics.seed_strategy;
     diag["retimer_solve_path"] = r.diagnostics.retimer_solve_path;
     diag["retimer_used_fallback"] = r.diagnostics.retimer_used_fallback;
@@ -1646,6 +1725,19 @@ PYBIND11_MODULE(_coal_native, module) {
     }, py::arg("times"), py::arg("positions"), py::arg("velocities"), py::arg("accelerations"),
        py::arg("t_anchor"), py::arg("spline_order") = 3, py::arg("dt") = py::none());
 
+    module.def("slice_trajectory_interval", [](const Input& times_in, const Input& pos_in,
+                                               const Input& vel_in, const Input& acc_in,
+                                               double t_start, double t_end, int spline_order) {
+        const auto traj = trajectory_from_arrays(times_in, pos_in, vel_in, acc_in, spline_order);
+        gp::TrajectoryNative interval;
+        {
+            py::gil_scoped_release release;
+            interval = gp::slice_trajectory_interval(traj, t_start, t_end);
+        }
+        return trajectory_to_dict(interval);
+    }, py::arg("times"), py::arg("positions"), py::arg("velocities"), py::arg("accelerations"),
+       py::arg("t_start"), py::arg("t_end"), py::arg("spline_order") = 3);
+
     module.def("check_trajectory_bounds", [](const Input& times_in, const Input& pos_in,
                                              const Input& vel_in, const Input& acc_in,
                                              const Eigen::VectorXd& vmax,
@@ -2374,48 +2466,88 @@ PYBIND11_MODULE(_coal_native, module) {
             return out_list;
         }, py::arg("jobs"), py::arg("race") = false);
 
+    py::class_<PyCancelToken>(module, "CancelToken")
+        .def(py::init<>())
+        .def("cancel", &PyCancelToken::cancel)
+        .def("reset", &PyCancelToken::reset)
+        .def_property_readonly("is_cancelled", &PyCancelToken::is_cancelled);
+
     py::class_<gp::MotionPlannerNative>(module, "MotionPlanner")
         .def(py::init<std::shared_ptr<gp::PlanningWorld>>())
-        .def("plan", [](const gp::MotionPlannerNative& planner, const py::dict& req_dict) {
+        .def("plan", [](const gp::MotionPlannerNative& planner, const py::dict& req_dict,
+                        const py::object& cancel_obj) {
             const int J = planner.world()->num_joints();
             const auto req = parse_plan_request(req_dict, J);
+            const auto cancel_ptr = extract_cancel_flag(cancel_obj);
             gp::PlanResultNative res;
             {
                 py::gil_scoped_release release;
-                res = planner.plan(req);
+                res = planner.plan(req, cancel_ptr.get());
             }
             return plan_result_to_dict(res);
-        })
-        .def("plan_with_snapshot", [](const gp::MotionPlannerNative& planner, const PyWorldSnapshot& snap, const py::dict& req_dict) {
+        }, py::arg("request"), py::arg("cancel") = py::none())
+        .def("plan_with_snapshot", [](const gp::MotionPlannerNative& planner, const PyWorldSnapshot& snap,
+                                      const py::dict& req_dict, const py::object& cancel_obj) {
             const int J = snap.ptr->kin.num_joints();
             const auto req = parse_plan_request(req_dict, J);
+            const auto cancel_ptr = extract_cancel_flag(cancel_obj);
             gp::PlanResultNative res;
             {
                 py::gil_scoped_release release;
-                res = planner.plan_with_snapshot(*snap.ptr, req);
+                res = planner.plan_with_snapshot(*snap.ptr, req, nullptr, cancel_ptr.get());
             }
             return plan_result_to_dict(res);
-        })
-        .def("replan", [](const gp::MotionPlannerNative& planner, const py::dict& req_dict) {
+        }, py::arg("snapshot"), py::arg("request"), py::arg("cancel") = py::none())
+        .def("replan", [](const gp::MotionPlannerNative& planner, const py::dict& req_dict,
+                          const py::object& cancel_obj) {
             const int J = planner.world()->num_joints();
             const auto req = parse_replan_request(req_dict, J);
+            const auto cancel_ptr = extract_cancel_flag(cancel_obj);
             gp::PlanResultNative res;
             {
                 py::gil_scoped_release release;
-                res = planner.replan(req);
+                res = planner.replan(req, cancel_ptr.get());
             }
             return plan_result_to_dict(res);
-        })
-        .def("replan_with_snapshot", [](const gp::MotionPlannerNative& planner, const PyWorldSnapshot& snap, const py::dict& req_dict) {
+        }, py::arg("request"), py::arg("cancel") = py::none())
+        .def("replan_with_snapshot", [](const gp::MotionPlannerNative& planner, const PyWorldSnapshot& snap,
+                                        const py::dict& req_dict, const py::object& cancel_obj) {
             const int J = snap.ptr->kin.num_joints();
             const auto req = parse_replan_request(req_dict, J);
+            const auto cancel_ptr = extract_cancel_flag(cancel_obj);
             gp::PlanResultNative res;
             {
                 py::gil_scoped_release release;
-                res = planner.replan_with_snapshot(*snap.ptr, req);
+                res = planner.replan_with_snapshot(*snap.ptr, req, cancel_ptr.get());
             }
             return plan_result_to_dict(res);
-        })
+        }, py::arg("snapshot"), py::arg("request"), py::arg("cancel") = py::none())
+        .def("plan_braking_trajectory", [](const gp::MotionPlannerNative& planner, const py::dict& req_dict,
+                                           const py::object& cancel_obj) {
+            const int J = planner.world()->num_joints();
+            const auto req = parse_braking_request(req_dict, J);
+            const auto cancel_ptr = extract_cancel_flag(cancel_obj);
+            gp::PlanResultNative res;
+            {
+                py::gil_scoped_release release;
+                res = planner.plan_braking_trajectory(req, cancel_ptr.get());
+            }
+            return plan_result_to_dict(res);
+        }, py::arg("request"), py::arg("cancel") = py::none())
+        .def("plan_braking_trajectory_with_snapshot", [](const gp::MotionPlannerNative& planner,
+                                                         const PyWorldSnapshot& snap,
+                                                         const py::dict& req_dict,
+                                                         const py::object& cancel_obj) {
+            const int J = snap.ptr->kin.num_joints();
+            const auto req = parse_braking_request(req_dict, J);
+            const auto cancel_ptr = extract_cancel_flag(cancel_obj);
+            gp::PlanResultNative res;
+            {
+                py::gil_scoped_release release;
+                res = planner.plan_braking_trajectory_with_snapshot(*snap.ptr, req, cancel_ptr.get());
+            }
+            return plan_result_to_dict(res);
+        }, py::arg("snapshot"), py::arg("request"), py::arg("cancel") = py::none())
         .def("plan_batch", [](const gp::MotionPlannerNative& planner, const py::list& req_list, int chunk_size) {
             const int J = planner.world()->num_joints();
             std::vector<gp::MotionPlanRequestNative> reqs;
@@ -2516,4 +2648,113 @@ PYBIND11_MODULE(_coal_native, module) {
             }
             return cartesian_result_to_dict(res);
         }, py::arg("request"));
+
+    py::class_<gp::OnlineTrajectoryExecutor>(module, "OnlineTrajectoryExecutor")
+        .def(py::init([](std::shared_ptr<gp::PlanningWorld> world, const py::dict& cfg_dict) {
+            return gp::OnlineTrajectoryExecutor(std::move(world), parse_solver_config(cfg_dict));
+        }), py::arg("world"), py::arg("config"))
+        .def("set_config", [](gp::OnlineTrajectoryExecutor& ex, const py::dict& cfg_dict) {
+            ex.set_config(parse_solver_config(cfg_dict));
+        }, py::arg("config"))
+        .def("set_active_mask", [](gp::OnlineTrajectoryExecutor& ex, const MaskInput& m_in) {
+            std::vector<uint8_t> mask(static_cast<size_t>(m_in.size()), 1);
+            for (py::ssize_t j = 0; j < m_in.size(); ++j) mask[static_cast<size_t>(j)] = m_in.data()[j] ? 1 : 0;
+            ex.set_active_mask(std::move(mask));
+        }, py::arg("active_mask"))
+        .def("set_manifold_constraints", [](gp::OnlineTrajectoryExecutor& ex,
+                                            const std::vector<gp::PoseConstraintSpec>& specs) {
+            ex.set_manifold_constraints(specs);
+        }, py::arg("manifold_constraints"))
+        .def("set_continuity_tolerances", &gp::OnlineTrajectoryExecutor::set_continuity_tolerances,
+             py::arg("pos_tol"), py::arg("vel_tol"), py::arg("acc_tol"), py::arg("check_acc") = true)
+        .def_property_readonly("state", [](const gp::OnlineTrajectoryExecutor& ex) {
+            return std::string(gp::execution_state_name(ex.state()));
+        })
+        .def_property_readonly("has_active_trajectory", &gp::OnlineTrajectoryExecutor::has_active_trajectory)
+        .def_property_readonly("active_trajectory", [](const gp::OnlineTrajectoryExecutor& ex) -> py::object {
+            if (!ex.has_active_trajectory()) return py::none();
+            return trajectory_to_dict(ex.active_trajectory());
+        })
+        .def_property_readonly("t_on_active", &gp::OnlineTrajectoryExecutor::t_on_active)
+        .def_property_readonly("active_world_version", &gp::OnlineTrajectoryExecutor::active_world_version)
+        .def_property_readonly("stopped_position", [](const gp::OnlineTrajectoryExecutor& ex) -> py::object {
+            const auto& q = ex.stopped_position();
+            if (q.size() == 0) return py::none();
+            py::array_t<double> arr(q.size());
+            std::copy(q.data(), q.data() + q.size(), arr.mutable_data());
+            return std::move(arr);
+        })
+        .def_property_readonly("last_reason", &gp::OnlineTrajectoryExecutor::last_reason)
+        .def("start_trajectory", [](gp::OnlineTrajectoryExecutor& ex, const py::dict& plan_dict) {
+            const int J = ex.world()->num_joints();
+            const auto plan = parse_plan_result_dict(plan_dict, J);
+            gp::ExecutorStepResult res;
+            {
+                py::gil_scoped_release release;
+                res = ex.start_trajectory(plan);
+            }
+            return executor_step_result_to_dict(res);
+        }, py::arg("initial_plan"))
+        .def("validate_prefix_or_brake", [](gp::OnlineTrajectoryExecutor& ex, double t_now, double t_handoff,
+                                            const py::object& cancel_obj) {
+            const auto cancel_ptr = extract_cancel_flag(cancel_obj);
+            gp::ExecutorStepResult res;
+            {
+                py::gil_scoped_release release;
+                res = ex.validate_prefix_or_brake(t_now, t_handoff, cancel_ptr.get());
+            }
+            return executor_step_result_to_dict(res);
+        }, py::arg("t_now"), py::arg("t_handoff"), py::arg("cancel") = py::none())
+        .def("commit_replan", [](gp::OnlineTrajectoryExecutor& ex, const py::dict& plan_dict,
+                                 double t_now, double t_handoff, bool brake_at_t_now,
+                                 const py::object& cancel_obj) {
+            const int J = ex.world()->num_joints();
+            const auto plan = parse_plan_result_dict(plan_dict, J);
+            const auto cancel_ptr = extract_cancel_flag(cancel_obj);
+            gp::ExecutorStepResult res;
+            {
+                py::gil_scoped_release release;
+                res = ex.commit_replan(plan, t_now, t_handoff, brake_at_t_now, cancel_ptr.get());
+            }
+            return executor_step_result_to_dict(res);
+        }, py::arg("candidate"), py::arg("t_now"), py::arg("t_handoff"),
+           py::arg("brake_at_t_now") = true, py::arg("cancel") = py::none())
+        .def("advance_braking", [](gp::OnlineTrajectoryExecutor& ex, double dt_step,
+                                   const py::object& cancel_obj) {
+            const auto cancel_ptr = extract_cancel_flag(cancel_obj);
+            gp::ExecutorStepResult res;
+            {
+                py::gil_scoped_release release;
+                res = ex.advance_braking(dt_step, cancel_ptr.get());
+            }
+            return executor_step_result_to_dict(res);
+        }, py::arg("dt_step"), py::arg("cancel") = py::none())
+        .def("trigger_braking", [](gp::OnlineTrajectoryExecutor& ex,
+                                   const Eigen::VectorXd& q_now,
+                                   const Eigen::VectorXd& dq_now,
+                                   const py::object& ddq_obj,
+                                   const py::object& cancel_obj) {
+            Eigen::VectorXd ddq_vec;
+            const Eigen::VectorXd* ddq_ptr = nullptr;
+            if (!ddq_obj.is_none()) {
+                ddq_vec = ddq_obj.cast<Eigen::VectorXd>();
+                ddq_ptr = &ddq_vec;
+            }
+            const auto cancel_ptr = extract_cancel_flag(cancel_obj);
+            gp::ExecutorStepResult res;
+            {
+                py::gil_scoped_release release;
+                res = ex.trigger_braking(q_now, dq_now, ddq_ptr, cancel_ptr.get());
+            }
+            return executor_step_result_to_dict(res);
+        }, py::arg("q_now"), py::arg("dq_now"), py::arg("ddq_now") = py::none(),
+           py::arg("cancel") = py::none())
+        .def("reset_from_emergency_stop", [](gp::OnlineTrajectoryExecutor& ex, const Eigen::VectorXd& q_settled) {
+            gp::ExecutorStepResult res;
+            {
+                py::gil_scoped_release release;
+                res = ex.reset_from_emergency_stop(q_settled);
+            }
+            return executor_step_result_to_dict(res);
+        }, py::arg("q_settled"));
 }

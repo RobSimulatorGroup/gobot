@@ -1355,6 +1355,7 @@ class GpuBatchBackend:
                             seed_strategy=d.seed_strategy,
                             witnesses=d.witnesses,
                             timed_out=d.timed_out,
+                            cancelled=d.cancelled,
                             retimer_solve_path=d.retimer_solve_path,
                             retimer_used_fallback=d.retimer_used_fallback,
                             retimer_fallback_reason=d.retimer_fallback_reason,

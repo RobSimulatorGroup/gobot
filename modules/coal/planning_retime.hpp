@@ -201,6 +201,12 @@ void validate_slice_input(const TrajectoryNative& traj);
 // Returned trajectory always starts at times[0] == 0.0 and has >= 2 knots.
 TrajectoryNative slice_trajectory_suffix(const TrajectoryNative& traj, double t_anchor);
 
+// Exact Hermite interval slicing on [t_start, t_end] within [times[0], times[T-1]].
+// Retains exact endpoint (p, v, a) at t_start and t_end plus all interior knots strictly inside
+// (t_start, t_end), shifted so out.times[0] == 0.0. Returns a 2-knot zero-duration slice when
+// t_end <= t_start + 1e-12. Used to validate execution prefixes before scheduled handoff.
+TrajectoryNative slice_trajectory_interval(const TrajectoryNative& traj, double t_start, double t_end);
+
 struct TrajectoryAnchorMatch {
     double t_anchor = 0.0;
     double pos_err = 0.0;

@@ -4479,3 +4479,238 @@ def test_toppra_step2b2a_online_replan_handoff_and_dynamic_obstacles(panda_snaps
         r3.trajectory, margin=0.002, world_margin=0.01, strict_ccd=True, verify_original=True,
     )
     assert ok_c3, err_c3
+
+
+@pytest.mark.parametrize("order", [3, 5])
+def test_toppra_step2b2b_online_safety_braking_prefix_stale_cancel_estop_and_recovery(panda_snapshot, order):
+    from gobot.planning import (
+        CancelToken,
+        ExecutionState,
+        HandoffOutcome,
+        OnlineTrajectoryExecutor,
+        PlanDiscardReason,
+        has_toppra_retimer,
+        slice_trajectory_interval,
+    )
+    from gobot.planning.retime import check_trajectory_bounds
+
+    if not has_toppra_retimer():
+        pytest.skip("Built with GOB_BUILD_TOPPRA=OFF")
+
+    snapshot, (start_xyz, goal_xyz, _) = panda_snapshot
+    ignored = [
+        (("panda", a), ("panda", b))
+        for a, b in (("panda_link0", "panda_link2"), ("panda_link4", "panda_link6"), ("panda_link7", "panda_hand"))
+    ]
+    world = PlanningWorld.from_snapshot(snapshot, {"panda": "panda_link0"}, ignored_link_pairs=ignored)
+    for name in list(world._native.shape_names()):
+        if "pillar" in name.lower() or "obstacle" in name.lower():
+            world.remove_obstacle(name)
+    world.set_jerk_limits(np.minimum(world.jerk_limits, 150.0))
+    planner = MotionPlanner(world, backend="coal")
+
+    down = np.diag([-1.0, 1.0, -1.0]).astype(np.float64)
+    seed = np.array([0.0, -0.5, 0.0, -2.0, 0.0, 1.5, -2.3], dtype=np.float64)
+    ik_s = planner.solve_ik(
+        [PoseConstraint(("panda", "panda_hand"), start_xyz, down, 1e-4, 1e-2)],
+        seed=seed, num_seeds=4, margin=0.002, world_margin=0.01,
+    )
+    ik_g = planner.solve_ik(
+        [PoseConstraint(("panda", "panda_hand"), goal_xyz, down, 1e-4, 1e-2)],
+        seed=seed, num_seeds=4, margin=0.002, world_margin=0.01,
+    )
+    assert ik_s.success and ik_g.success
+    q_start, q_goal = ik_s.positions, ik_g.positions
+
+    mid_xy = 0.5 * (start_xyz[:2] + goal_xyz[:2])
+    world.add_box("far_bg", (0.08, 0.08, 0.20), np.array([mid_xy[0] + 0.55, mid_xy[1] + 0.55, 0.42]))
+
+    cfg = SolverConfig(
+        waypoints=14,
+        margin=0.002,
+        world_margin=0.01,
+        stop_at_endpoints=True,
+        strict_ccd=True,
+        spline_order=order,
+        retimer="toppra",
+        velocity_scale=0.55,
+        acceleration_scale=0.80,
+        jerk_scale=0.80,
+    )
+    init = planner.plan(MotionPlanRequest(q_start, q_goal, config=cfg))
+    assert init.success and init.trajectory is not None, init.reason
+
+    # Verify slice_trajectory_interval exactness in Python.
+    dur = init.trajectory.duration
+    sub = slice_trajectory_interval(init.trajectory, 0.10 * dur, 0.35 * dur)
+    np.testing.assert_allclose(sub.duration, 0.25 * dur, atol=1e-11)
+    p_orig, v_orig, a_orig = init.trajectory.sample(0.22 * dur)
+    p_sub, v_sub, a_sub = sub.sample(0.12 * dur)
+    np.testing.assert_allclose(p_sub, p_orig, atol=1e-11)
+    np.testing.assert_allclose(v_sub, v_orig, atol=1e-10)
+    if order == 5:
+        np.testing.assert_allclose(a_sub, a_orig, atol=1e-9)
+
+    executor = OnlineTrajectoryExecutor(world, cfg)
+    st0 = executor.start_trajectory(init)
+    assert st0.state == ExecutionState.EXECUTING
+    assert st0.outcome == HandoffOutcome.COMMITTED
+
+    t_now = 0.05 * dur
+    t_handoff = 0.65 * dur
+    q_sw, dq_sw, ddq_sw = init.trajectory.sample(t_handoff)
+
+    # 1a. Timeout rejection -> discarded cleanly, continues safe active trajectory.
+    to_res = planner.replan(
+        q_sw, dq_sw, prev_traj=init.trajectory, ddq_now=(ddq_sw if order == 5 else None),
+        t_on_prev=t_handoff, time_budget_s=1e-6, config=cfg,
+    )
+    assert not to_res.success and to_res.diagnostics.timed_out
+    st_to = executor.commit_replan(to_res, t_now, t_handoff)
+    assert st_to.state == ExecutionState.EXECUTING
+    assert st_to.outcome == HandoffOutcome.CONTINUED_ACTIVE
+    assert st_to.discard_reason == PlanDiscardReason.TIMED_OUT
+
+    # 1b. Cancellation via CancelToken -> discarded cleanly.
+    tok = CancelToken()
+    tok.cancel()
+    assert tok.is_cancelled
+    c_res = planner.replan(
+        q_sw, dq_sw, prev_traj=init.trajectory, ddq_now=(ddq_sw if order == 5 else None),
+        t_on_prev=t_handoff, config=cfg, cancel=tok,
+    )
+    assert not c_res.success and c_res.diagnostics.cancelled
+    st_c = executor.commit_replan(c_res, t_now, t_handoff)
+    assert st_c.state == ExecutionState.EXECUTING
+    assert st_c.outcome == HandoffOutcome.CONTINUED_ACTIVE
+    assert st_c.discard_reason == PlanDiscardReason.CANCELLED
+
+    # 1c. Stale world_version rejection when world updates while planning on older pinned snapshot (P2).
+    old_snap = world.snapshot()
+    world.update_obstacle_pose("far_bg", np.array([mid_xy[0] + 0.58, mid_xy[1] + 0.58, 0.42]))
+    stale_res = planner.replan(
+        q_sw, dq_sw, prev_traj=init.trajectory, ddq_now=(ddq_sw if order == 5 else None),
+        t_on_prev=t_handoff, config=cfg, snapshot=old_snap,
+    )
+    assert stale_res.success and stale_res.world_version != world.version
+    st_stale = executor.commit_replan(stale_res, t_now, t_handoff)
+    assert st_stale.state == ExecutionState.EXECUTING
+    assert st_stale.outcome == HandoffOutcome.CONTINUED_ACTIVE
+    assert st_stale.discard_reason == PlanDiscardReason.STALE_WORLD_VERSION
+
+    # 2. P1: Obstacle intrudes into [t_now, t_handoff] prefix while [t_handoff, T] stays clear.
+    #    Replan targeting t_handoff succeeds, but executor rejects handoff and enters certified Braking!
+    q_now, dq_now, ddq_now = init.trajectory.sample(t_now)
+    q_intrude, _, _ = init.trajectory.sample(0.32 * dur)
+    hand_intrude, _ = world.link_pose(q_intrude, ("panda", "panda_hand"))
+    world.add_box("prefix_intruder", (0.05, 0.05, 0.16), np.array([hand_intrude[0], hand_intrude[1], hand_intrude[2]]))
+    assert world.collision_distances(q_now).min() > 0.02
+    assert world.collision_distances(q_sw).min() > 0.02
+
+    ok_suffix_plan = planner.replan(
+        q_sw, dq_sw, prev_traj=init.trajectory, ddq_now=(ddq_sw if order == 5 else None),
+        t_on_prev=t_handoff, config=cfg, time_budget_s=1.5,
+    )
+    assert ok_suffix_plan.success and ok_suffix_plan.world_version == world.version, ok_suffix_plan.reason
+
+    st_brk = executor.commit_replan(ok_suffix_plan, t_now, t_handoff)
+    assert not st_brk.prefix_safe
+    assert st_brk.discard_reason == PlanDiscardReason.UNSAFE_EXECUTION_PREFIX
+    assert st_brk.state == ExecutionState.BRAKING
+    assert st_brk.outcome == HandoffOutcome.ENTERED_BRAKING
+    assert st_brk.braking_certified
+    brake_traj = executor.active_trajectory
+    assert brake_traj is not None
+
+    bp0, bv0, ba0 = brake_traj.sample(0.0)
+    np.testing.assert_allclose(bp0, q_now, atol=1e-8)
+    np.testing.assert_allclose(bv0, dq_now, atol=1e-8)
+    if order == 5:
+        np.testing.assert_allclose(ba0, ddq_now, atol=1e-8)
+    np.testing.assert_allclose(brake_traj.velocities[-1], 0.0, atol=1e-6)
+    if order == 5:
+        np.testing.assert_allclose(brake_traj.accelerations[-1], 0.0, atol=1e-5)
+
+    ok_b, err_b, _ = check_trajectory_bounds(
+        brake_traj,
+        world.velocity_limits * cfg.velocity_scale,
+        world.acceleration_limits * cfg.acceleration_scale,
+        lower_limits=world.lower_limits,
+        upper_limits=world.upper_limits,
+        jerk_limits=(world.jerk_limits * cfg.jerk_scale if order == 5 else None),
+        check_jerk=(order == 5),
+    )
+    assert ok_b, err_b
+    ok_c, err_c = world.validate_trajectory(
+        brake_traj, margin=cfg.margin, world_margin=cfg.effective_world_margin,
+        strict_ccd=True, verify_original=True,
+    )
+    assert ok_c, err_c
+
+    # 3 & 5. Advance braking to STOPPED, clear intruder, replan with TOPP-RA and recover to EXECUTING.
+    for _ in range(60):
+        if executor.state != ExecutionState.BRAKING:
+            break
+        bstep = executor.advance_braking(0.05)
+        assert bstep.state != ExecutionState.EMERGENCY_STOP, bstep.reason
+    assert executor.state == ExecutionState.STOPPED
+    q_stopped = executor.stopped_position
+    assert q_stopped is not None
+
+    world.remove_obstacle("prefix_intruder")
+    rec_plan = planner.replan(
+        q_stopped, np.zeros(7, dtype=np.float64),
+        ddq_now=(np.zeros(7, dtype=np.float64) if order == 5 else None),
+        goal=q_goal, config=cfg, time_budget_s=1.5,
+    )
+    assert rec_plan.success and rec_plan.trajectory is not None, rec_plan.reason
+    st_rec = executor.commit_replan(rec_plan, 0.0, 0.0)
+    assert st_rec.state == ExecutionState.EXECUTING
+    assert st_rec.outcome == HandoffOutcome.COMMITTED
+    assert executor.active_trajectory is not None
+    np.testing.assert_allclose(executor.active_trajectory.positions[-1], q_goal, atol=1e-6)
+
+    # 4. Uncertifiable braking -> independent latching EMERGENCY_STOP -> safe reset -> recovery.
+    active = executor.active_trajectory
+    t_mid = 0.25 * active.duration
+    q_m, dq_m, ddq_m = active.sample(t_mid)
+    hand_m, _ = world.link_pose(q_m, ("panda", "panda_hand"))
+    world.add_box("estop_blocker", (0.24, 0.24, 0.24), hand_m)
+
+    # Direct plan_braking_trajectory must refuse to return an uncertified braking trajectory.
+    fail_brk = planner.plan_braking_trajectory(
+        q_m, dq_m, ddq_now=(ddq_m if order == 5 else None), config=cfg,
+    )
+    assert not fail_brk.success and fail_brk.trajectory is None and fail_brk.reason
+
+    st_estop = executor.validate_prefix_or_brake(t_mid, min(t_mid + 0.05, active.duration))
+    assert st_estop.state == ExecutionState.EMERGENCY_STOP
+    assert st_estop.outcome == HandoffOutcome.TRIGGERED_EMERGENCY_STOP
+    assert not st_estop.braking_certified
+    assert not executor.has_active_trajectory
+
+    # Latched: normal commit and colliding reset are rejected.
+    st_latched = executor.commit_replan(rec_plan, 0.0, 0.0)
+    assert st_latched.state == ExecutionState.EMERGENCY_STOP
+    assert st_latched.outcome == HandoffOutcome.REJECTED_IN_EMERGENCY_STOP
+    assert st_latched.discard_reason == PlanDiscardReason.EMERGENCY_STOP_LATCHED
+
+    st_bad_rst = executor.reset_from_emergency_stop(q_m)
+    assert st_bad_rst.state == ExecutionState.EMERGENCY_STOP
+    assert st_bad_rst.outcome == HandoffOutcome.REJECTED_IN_EMERGENCY_STOP
+
+    # Clear blocker -> explicit safe reset unlocks STOPPED -> fresh TOPP-RA plan recovers EXECUTING.
+    world.remove_obstacle("estop_blocker")
+    st_ok_rst = executor.reset_from_emergency_stop(q_m)
+    assert st_ok_rst.state == ExecutionState.STOPPED
+    assert st_ok_rst.outcome == HandoffOutcome.REACHED_STOPPED
+
+    post_plan = planner.replan(
+        q_m, np.zeros(7, dtype=np.float64),
+        ddq_now=(np.zeros(7, dtype=np.float64) if order == 5 else None),
+        goal=q_goal, config=cfg, time_budget_s=1.5,
+    )
+    assert post_plan.success and post_plan.trajectory is not None, post_plan.reason
+    st_post = executor.commit_replan(post_plan, 0.0, 0.0)
+    assert st_post.state == ExecutionState.EXECUTING
+    assert st_post.outcome == HandoffOutcome.COMMITTED

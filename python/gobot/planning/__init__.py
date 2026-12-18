@@ -2,14 +2,23 @@
 
 from .backends import CoalBackend, CollisionBackend, MuJoCoWarpBackend, make_backend
 from .gpu_batch import GpuBatchBackend, GpuBatchConfig, GpuBatchOptimizer, GpuBatchStats
-from .planner import MotionPlanner
-from .retime import has_toppra_retimer, retime_trajectory, slice_trajectory_suffix
+from .online import OnlineTrajectoryExecutor
+from .planner import CancelToken, MotionPlanner
+from .retime import (
+    has_toppra_retimer,
+    retime_trajectory,
+    slice_trajectory_interval,
+    slice_trajectory_suffix,
+)
 from .types import (
     BatchIKResult,
     BatchPlanResult,
     CartesianPlanConfig,
     CartesianPlanResult,
     CartesianWaypoint,
+    ExecutionState,
+    ExecutorStepResult,
+    HandoffOutcome,
     IKResult,
     JointName,
     Link,
@@ -17,6 +26,7 @@ from .types import (
     MotionPlanRequest,
     PathConstraint,
     PlanDiagnostics,
+    PlanDiscardReason,
     PlanningGroup,
     PlanResult,
     PoseConstraint,
@@ -29,15 +39,19 @@ from .world import PlanningWorld
 __all__ = [
     "BatchIKResult",
     "BatchPlanResult",
+    "CancelToken",
     "CartesianPlanConfig",
     "CartesianPlanResult",
     "CartesianWaypoint",
     "CoalBackend",
     "CollisionBackend",
+    "ExecutionState",
+    "ExecutorStepResult",
     "GpuBatchBackend",
     "GpuBatchConfig",
     "GpuBatchOptimizer",
     "GpuBatchStats",
+    "HandoffOutcome",
     "IKResult",
     "JointName",
     "Link",
@@ -45,11 +59,12 @@ __all__ = [
     "MotionPlanner",
     "MotionPlanRequest",
     "MuJoCoWarpBackend",
+    "OnlineTrajectoryExecutor",
     "PathConstraint",
     "PlanDiagnostics",
-    "PlanResult",
+    "PlanDiscardReason",
     "PlanningGroup",
-    "PlanningWorld",
+    "PlanResult",
     "PoseConstraint",
     "SolverConfig",
     "SyncResult",
@@ -57,5 +72,6 @@ __all__ = [
     "has_toppra_retimer",
     "make_backend",
     "retime_trajectory",
+    "slice_trajectory_interval",
     "slice_trajectory_suffix",
 ]
