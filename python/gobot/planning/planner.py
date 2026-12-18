@@ -9,6 +9,8 @@ import numpy as np
 
 from gobot import _coal_native
 
+CancelToken = _coal_native.CancelToken
+
 from .backends import CollisionBackend, make_backend
 from .sqp import SQPJobSpec, run_sqp_batch
 from .types import (
@@ -155,6 +157,10 @@ def _plan_result_from_native(d: dict) -> PlanResult:
         seed_strategy=str(diag_d["seed_strategy"]),
         witnesses=diag_d["witnesses"],
         timed_out=bool(diag_d.get("timed_out", False)),
+        cancelled=bool(diag_d.get("cancelled", False)),
+        retimer_solve_path=str(diag_d.get("retimer_solve_path", "")),
+        retimer_used_fallback=bool(diag_d.get("retimer_used_fallback", False)),
+        retimer_fallback_reason=str(diag_d.get("retimer_fallback_reason", "")),
     )
     return PlanResult(
         trajectory=_trajectory_from_native(d["trajectory"]),
@@ -322,10 +328,10 @@ class MotionPlanner:
         wp_indices = None if traj_dict is None else traj_dict.get("waypoint_indices")
         return _trajectory_from_native(traj_dict), wp_indices, float(retime_ms), err
 
-    def plan(self, request: MotionPlanRequest) -> PlanResult:
+    def plan(self, request: MotionPlanRequest, *, cancel: CancelToken | None = None) -> PlanResult:
         """Plan a trajectory for a single declarative MotionPlanRequest."""
         if self.backend.name == "coal":
-            raw = self._native_planner.plan(_request_to_native_dict(self.world, request))
+            raw = self._native_planner.plan(_request_to_native_dict(self.world, request), cancel=cancel)
             return _plan_result_from_native(raw)
         if self.backend.name == "gpu_batch":
             return self.backend.plan_single(self._native_planner, request)
@@ -348,6 +354,8 @@ class MotionPlanner:
         goal_seed: JointConfig | None = None,
         group: str | PlanningGroup | Sequence[tuple[str, str]] | None = None,
         config: SolverConfig | None = None,
+        cancel: CancelToken | None = None,
+        snapshot=None,
     ) -> PlanResult:
         """Reactively replan from a live moving state ``(q_now, dq_now[, ddq_now])``.
 
@@ -356,6 +364,13 @@ class MotionPlanner:
            when goal, constraints, timing, spline order, and measured state all match and atomic validation passes.
         2. Shifted warm-start SQP seeded from ``prev_traj`` with exact start-boundary enforcement.
         3. Time-budgeted global BiRRT/CBiRRT fallback preserving the exact start boundary.
+
+        Capability boundary:
+            Replanning operates against a single immutable ``WorldSnapshot`` pinned when ``replan()``
+            starts (or the explicit ``snapshot`` argument). It provides reactive re-validation when
+            obstacles update between snapshots, not predictive trajectory forecasting of continuously
+            moving obstacles. Callers (or ``OnlineTrajectoryExecutor``) must verify ``result.world_version``
+            and certify the execution prefix ``[t_now, t_handoff]`` before committing a handoff.
 
         When ``goal is None``, the goal defaults to ``prev_traj.positions[-1]``.
         """
@@ -411,7 +426,53 @@ class MotionPlanner:
                 req_dict["goal_is_pose"] = False
                 req_dict["goal_qs"] = [self.world.configuration(goal)]
 
-        raw = self._native_planner.replan(req_dict)
+        if snapshot is None:
+            raw = self._native_planner.replan(req_dict, cancel=cancel)
+        else:
+            raw = self._native_planner.replan_with_snapshot(snapshot, req_dict, cancel=cancel)
+        return _plan_result_from_native(raw)
+
+    def plan_braking_trajectory(
+        self,
+        q_now: JointConfig,
+        dq_now: JointConfig,
+        *,
+        ddq_now: JointConfig | None = None,
+        time_budget_s: float | None = None,
+        manifold_constraints: Sequence[PoseConstraint] = (),
+        group: str | PlanningGroup | Sequence[tuple[str, str]] | None = None,
+        config: SolverConfig | None = None,
+        cancel: CancelToken | None = None,
+        snapshot=None,
+    ) -> PlanResult:
+        """Generate a dynamics- and continuous-collision-certified braking trajectory to stationary rest.
+
+        Preserves exact ``(q_now, dq_now[, ddq_now])`` at ``t = 0``, finishes at stationary rest
+        ``(q_stop, 0[, 0])``, and certifies continuous position/velocity/acceleration/(quintic jerk)
+        bounds, joint limits, convex/original mesh/ESDF clearance, ``strict_ccd``, and manifold
+        constraints on a pinned ``WorldSnapshot``. Returns ``success=False`` with an explicit reason
+        if no certified braking trajectory exists (never returns an uncertified trajectory).
+        """
+        cfg = SolverConfig() if config is None else config
+        if ddq_now is not None and cfg.spline_order != 5:
+            raise ValueError("ddq_now (start_acceleration) is only supported when config.spline_order == 5")
+        if manifold_constraints:
+            _validate_manifold_constraints(manifold_constraints)
+        mask = self.world.group_mask(group)
+        compiled_manifold = [self.world.compile_pose_constraint(c) for c in manifold_constraints]
+        req_dict: dict = {
+            "config": _config_to_native_dict(cfg),
+            "q_now": self.world.configuration(q_now),
+            "dq_now": _joint_vector(self.world, dq_now, "dq_now"),
+            "ddq_now": None if ddq_now is None else _joint_vector(self.world, ddq_now, "ddq_now"),
+            "time_budget_s": 0.0 if time_budget_s is None else float(time_budget_s),
+            "manifold_constraints": compiled_manifold,
+            "active_mask": np.ascontiguousarray(mask, dtype=np.bool_),
+        }
+        if snapshot is None:
+            raw = self._native_planner.plan_braking_trajectory(req_dict, cancel=cancel)
+        else:
+            raw = self._native_planner.plan_braking_trajectory_with_snapshot(snapshot, req_dict, cancel=cancel)
         return _plan_result_from_native(raw)
 
     def plan_batch(self, requests: Sequence[MotionPlanRequest], *, chunk_size: int = 64) -> BatchPlanResult:

@@ -1,3 +1,4 @@
+#include "planning_online.hpp"
 #include "planning_planner.hpp"
 #include "planning_qp.hpp"
 #include "planning_scurve.hpp"
@@ -6,7 +7,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <memory>
 #include <thread>
@@ -3131,8 +3134,9 @@ TEST(MotionPlanningCpp, ToppraRetimerBackendAndPlanIntegration) {
         EXPECT_THROW(planner.plan(bad_req), std::invalid_argument);
 
         bad_req.config.has_dt = false;
-        bad_req.has_start_velocity = true;
-        bad_req.start_velocity = Eigen::Vector2d(0.1, 0.0);
+        bad_req.config.spline_order = 3;
+        bad_req.has_start_acceleration = true;
+        bad_req.start_acceleration = Eigen::Vector2d(0.5, 0.0);
         EXPECT_THROW(planner.plan(bad_req), std::invalid_argument);
 
         gp::ReplanRequestNative rep_req;
@@ -3140,9 +3144,30 @@ TEST(MotionPlanningCpp, ToppraRetimerBackendAndPlanIntegration) {
         rep_req.dq_now = Eigen::Vector2d::Zero();
         rep_req.has_goal = true;
         rep_req.goal_qs = {q_goal};
-        rep_req.config.stop_at_endpoints = true;
         rep_req.config.retimer = gp::RetimerType::Toppra;
+        rep_req.config.stop_at_endpoints = false;
         EXPECT_THROW(planner.replan(rep_req), std::invalid_argument);
+
+        rep_req.config.stop_at_endpoints = true;
+        rep_req.config.has_dt = true;
+        rep_req.config.dt = 0.1;
+        EXPECT_THROW(planner.replan(rep_req), std::invalid_argument);
+
+        rep_req.config.has_dt = false;
+        rep_req.config.spline_order = 3;
+        rep_req.has_ddq_now = true;
+        rep_req.ddq_now = Eigen::Vector2d(0.2, 0.0);
+        EXPECT_THROW(planner.replan(rep_req), std::invalid_argument);
+
+        rep_req.has_ddq_now = false;
+        const auto rep_ok = planner.replan(rep_req);
+        ASSERT_TRUE(rep_ok.success) << rep_ok.reason;
+        EXPECT_FALSE(rep_ok.diagnostics.retimer_solve_path.empty());
+        EXPECT_NE(rep_ok.diagnostics.retimer_solve_path, "builtin");
+        EXPECT_EQ(rep_ok.diagnostics.retimer_solve_path == "step1_fallback_order5",
+                  rep_ok.diagnostics.retimer_used_fallback);
+        EXPECT_EQ(rep_ok.diagnostics.retimer_used_fallback,
+                  !rep_ok.diagnostics.retimer_fallback_reason.empty());
     }
 }
 
@@ -3732,6 +3757,1874 @@ TEST(MotionPlanningCpp, ToppraCurvedJerkStressDampedScalableAndFallback) {
         assert_diag_consistent(out_zig.diagnostics, "pathological_zigzag");
         if (!out_zig.diagnostics.used_fallback) {
             EXPECT_EQ(out_zig.diagnostics.solve_path, gp::ToppraSolvePath::CurvedJerkOrder5);
+        }
+    }
+}
+
+TEST(MotionPlanningCpp, ToppraMovingStartHeadBlendOrder3AndOrder5) {
+    if (!gp::gobot_planning_has_toppra()) {
+        GTEST_SKIP() << "Built with GOB_BUILD_TOPPRA=OFF";
+    }
+
+    const Eigen::VectorXd vmax = (Eigen::VectorXd(2) << 2.0, 2.0).finished();
+    const Eigen::VectorXd amax = (Eigen::VectorXd(2) << 6.0, 6.0).finished();
+    const Eigen::VectorXd jmax = (Eigen::VectorXd(2) << 40.0, 40.0).finished();
+    const Eigen::VectorXd lo = (Eigen::VectorXd(2) << -3.0, -3.0).finished();
+    const Eigen::VectorXd hi = (Eigen::VectorXd(2) << 3.0, 3.0).finished();
+
+    auto assert_diag_consistent = [](const gp::ToppraRetimeDiagnostics& d, const char* tag) {
+        const bool is_fb = (d.solve_path == gp::ToppraSolvePath::Step1FallbackOrder5);
+        EXPECT_EQ(is_fb, d.used_fallback) << tag;
+        EXPECT_EQ(d.used_fallback, !d.fallback_reason.empty()) << tag;
+    };
+
+    auto verify_moving_start = [&](const gp::ToppraRetimeOutput& out,
+                                   const gp::RowMatrixXd& wp,
+                                   int order,
+                                   const Eigen::VectorXd* v0_exp,
+                                   const Eigen::VectorXd* a0_exp,
+                                   const Eigen::VectorXd& vm,
+                                   const Eigen::VectorXd& am,
+                                   const Eigen::VectorXd* jm,
+                                   const Eigen::VectorXd* lo_p,
+                                   const Eigen::VectorXd* hi_p,
+                                   const char* tag) {
+        const auto& traj = out.trajectory;
+        ASSERT_GE(traj.num_waypoints(), 2) << tag;
+        ASSERT_EQ(static_cast<int>(out.waypoint_indices.size()), wp.rows()) << tag;
+        ASSERT_EQ(static_cast<int>(out.segment_to_input_seg.size()), traj.num_waypoints() - 1) << tag;
+        assert_diag_consistent(out.diagnostics, tag);
+
+        // Exact waypoint mapping and start/end boundary preservation.
+        for (int k = 0; k < wp.rows(); ++k) {
+            const int row = out.waypoint_indices[static_cast<size_t>(k)];
+            ASSERT_GE(row, 0) << tag;
+            ASSERT_LT(row, traj.num_waypoints()) << tag;
+            EXPECT_LT((traj.positions.row(row) - wp.row(k)).lpNorm<Eigen::Infinity>(), 1e-11) << tag << " k=" << k;
+        }
+        Eigen::VectorXd p0(2), v0_eval(2), a0_eval(2);
+        traj.sample_single(0.0, p0, &v0_eval, &a0_eval);
+        EXPECT_LT((p0 - wp.row(0).transpose()).lpNorm<Eigen::Infinity>(), 1e-12) << tag;
+        if (v0_exp != nullptr) {
+            EXPECT_LT((v0_eval - *v0_exp).lpNorm<Eigen::Infinity>(), 1e-12) << tag;
+            EXPECT_LT((traj.velocities.row(0).transpose() - *v0_exp).lpNorm<Eigen::Infinity>(), 1e-12) << tag;
+        } else {
+            EXPECT_LT(v0_eval.lpNorm<Eigen::Infinity>(), 1e-12) << tag;
+        }
+        if (a0_exp != nullptr) {
+            EXPECT_LT((a0_eval - *a0_exp).lpNorm<Eigen::Infinity>(), 1e-12) << tag;
+            EXPECT_LT((traj.accelerations.row(0).transpose() - *a0_exp).lpNorm<Eigen::Infinity>(), 1e-12) << tag;
+        }
+        // Stationary goal (stop_at_endpoints == true).
+        const int last = traj.num_waypoints() - 1;
+        EXPECT_LT(traj.velocities.row(last).lpNorm<Eigen::Infinity>(), 1e-12) << tag;
+        if (order == 5) {
+            EXPECT_LT(traj.accelerations.row(last).lpNorm<Eigen::Infinity>(), 1e-12) << tag;
+        }
+
+        // Continuity across Head-Tail junction knot (order 3: C^1 pos/vel; order 5: C^2 pos/vel/acc).
+        if (traj.num_waypoints() >= 3) {
+            const double t_junc = traj.times(1);
+            const double eps = std::min({1e-7, 0.25 * t_junc, 0.25 * (traj.times(2) - t_junc)});
+            ASSERT_GT(eps, 0.0) << tag;
+            Eigen::VectorXd pl(2), vl(2), al(2), pr(2), vr(2), ar(2);
+            traj.sample_single(t_junc - eps, pl, &vl, &al);
+            traj.sample_single(t_junc + eps, pr, &vr, &ar);
+            EXPECT_LT((pl - pr).lpNorm<Eigen::Infinity>(), 1e-5) << tag;
+            EXPECT_LT((vl - vr).lpNorm<Eigen::Infinity>(), 1e-4) << tag;
+            if (order == 5) {
+                EXPECT_LT((al - ar).lpNorm<Eigen::Infinity>(), 1e-3) << tag;
+            }
+        }
+
+        const auto chk = gp::check_trajectory_bounds(
+            traj, vm, am, true, true, 1e-5, lo_p, hi_p, jm, order == 5 && jm != nullptr);
+        EXPECT_TRUE(chk.ok) << tag << " reason=" << chk.reason;
+    };
+
+    gp::RowMatrixXd wp_curved(6, 2);
+    wp_curved << 0.00, 0.00,
+                 0.35, 0.15,
+                 0.75, 0.50,
+                 1.15, 0.65,
+                 1.50, 0.35,
+                 1.80, 0.05;
+
+    // 1. Aligned, 90-deg transverse, and 180-deg reversing start velocities for order 3 (C^1) and order 5 (C^2).
+    {
+        const auto stat3 = gp::retime_candidate_toppra(wp_curved, vmax, amax, true, nullptr, nullptr, 3, &lo, &hi);
+        const auto stat5 = gp::retime_candidate_toppra(wp_curved, vmax, amax, true, nullptr, &jmax, 5, &lo, &hi);
+
+        struct MoveCase {
+            const char* name;
+            Eigen::Vector2d v0;
+            bool has_a0;
+            Eigen::Vector2d a0;
+        };
+        const std::vector<MoveCase> cases = {
+            {"aligned_v0_only", Eigen::Vector2d(1.3, 0.55), false, Eigen::Vector2d::Zero()},
+            {"aligned_v0_a0", Eigen::Vector2d(1.1, 0.45), true, Eigen::Vector2d(1.2, 0.6)},
+            {"transverse_90deg", Eigen::Vector2d(-0.4, 1.0), true, Eigen::Vector2d(0.8, -1.2)},
+            {"reversing_180deg", Eigen::Vector2d(-1.2, -0.5), true, Eigen::Vector2d(-1.0, -0.4)},
+        };
+        for (const auto& tc : cases) {
+            Eigen::VectorXd v0 = tc.v0;
+            Eigen::VectorXd a0 = tc.a0;
+
+            const auto out3 = gp::retime_candidate_toppra(
+                wp_curved, vmax, amax, true, nullptr, nullptr, 3, &lo, &hi, &v0, nullptr);
+            EXPECT_EQ(out3.diagnostics.solve_path, gp::ToppraSolvePath::StandardOrder3);
+            verify_moving_start(out3, wp_curved, 3, &v0, nullptr, vmax, amax, nullptr, &lo, &hi, tc.name);
+
+            const auto out5 = gp::retime_candidate_toppra(
+                wp_curved, vmax, amax, true, nullptr, &jmax, 5, &lo, &hi, &v0, tc.has_a0 ? &a0 : nullptr);
+            verify_moving_start(
+                out5, wp_curved, 5, &v0, tc.has_a0 ? &a0 : nullptr, vmax, amax, &jmax, &lo, &hi, tc.name);
+
+            if (std::string(tc.name) == "aligned_v0_only") {
+                EXPECT_LT(out3.trajectory.duration(), stat3.trajectory.duration());
+                EXPECT_LT(out5.trajectory.duration(), stat5.trajectory.duration());
+                EXPECT_EQ(out5.diagnostics.solve_path, gp::ToppraSolvePath::CurvedJerkOrder5);
+            }
+        }
+    }
+
+    // 2. Zero velocity + non-zero acceleration (v0 = 0, a0 != 0) on order 5 (both v0=nullptr and v0=0).
+    {
+        Eigen::VectorXd v0_zero = Eigen::VectorXd::Zero(2);
+        Eigen::VectorXd a0 = (Eigen::VectorXd(2) << 1.8, -1.2).finished();
+
+        const auto out_null_v = gp::retime_candidate_toppra(
+            wp_curved, vmax, amax, true, nullptr, &jmax, 5, &lo, &hi, nullptr, &a0);
+        verify_moving_start(out_null_v, wp_curved, 5, nullptr, &a0, vmax, amax, &jmax, &lo, &hi, "v0_null_a0_nonzero");
+
+        const auto out_zero_v = gp::retime_candidate_toppra(
+            wp_curved, vmax, amax, true, nullptr, &jmax, 5, &lo, &hi, &v0_zero, &a0);
+        verify_moving_start(out_zero_v, wp_curved, 5, &v0_zero, &a0, vmax, amax, &jmax, &lo, &hi, "v0_zero_a0_nonzero");
+    }
+
+    // 3. Short first cruise segment under tight jerk (exercises velocity-matched v_proj entry candidate).
+    {
+        gp::RowMatrixXd wp_short(5, 2);
+        wp_short << 0.00, 0.00,
+                    0.08, 0.00,
+                    0.50, 0.05,
+                    1.00, 0.20,
+                    1.40, 0.25;
+        Eigen::VectorXd v0 = (Eigen::VectorXd(2) << 1.5, 0.0).finished();
+        Eigen::VectorXd a0 = Eigen::VectorXd::Zero(2);
+        const Eigen::VectorXd j_tight = Eigen::VectorXd::Constant(2, 25.0);
+        const auto out_sc = gp::retime_candidate_toppra(
+            wp_short, vmax, amax, true, nullptr, &j_tight, 5, &lo, &hi, &v0, &a0);
+        verify_moving_start(out_sc, wp_short, 5, &v0, &a0, vmax, amax, &j_tight, &lo, &hi, "short_cruise_seg0");
+    }
+
+    // 4. Tail-scaling invariance: even when Tail triggers alpha > 1.0 scaling, knot-0 (v0, a0) MUST NOT change.
+    {
+        Eigen::VectorXd v0 = (Eigen::VectorXd(2) << 0.9, 0.3).finished();
+        Eigen::VectorXd a0 = (Eigen::VectorXd(2) << 1.4, -0.8).finished();
+        const Eigen::VectorXd j_huge = Eigen::VectorXd::Constant(2, 1e6);
+        const auto out_ts = gp::retime_candidate_toppra(
+            wp_curved, vmax, amax, true, nullptr, &j_huge, 5, &lo, &hi, &v0, &a0);
+        verify_moving_start(out_ts, wp_curved, 5, &v0, &a0, vmax, amax, &j_huge, &lo, &hi, "tail_scale_knot0_invariant");
+    }
+
+    // 5. Head-only topologies: M==2 (2 waypoints), duplicate leading waypoint [q0, q0, q1], and M==1 stationary return.
+    {
+        Eigen::VectorXd v0 = (Eigen::VectorXd(2) << 0.8, -0.4).finished();
+        Eigen::VectorXd a0 = (Eigen::VectorXd(2) << 1.0, -0.6).finished();
+
+        gp::RowMatrixXd wp2(2, 2);
+        wp2 << 0.0, 0.0,
+               0.6, 0.4;
+        gp::RowMatrixXd wp_dup(3, 2);
+        wp_dup << 0.0, 0.0,
+                  0.0, 0.0,
+                  0.6, 0.4;
+        gp::RowMatrixXd wp_same(2, 2);
+        wp_same << 0.0, 0.0,
+                   0.0, 0.0;
+
+        for (int order : {3, 5}) {
+            const Eigen::VectorXd* a_ptr = (order == 5) ? &a0 : nullptr;
+            const Eigen::VectorXd* j_ptr = (order == 5) ? &jmax : nullptr;
+            const auto o2 = gp::retime_candidate_toppra(wp2, vmax, amax, true, nullptr, j_ptr, order, &lo, &hi, &v0, a_ptr);
+            verify_moving_start(o2, wp2, order, &v0, a_ptr, vmax, amax, j_ptr, &lo, &hi, "two_wp_moving");
+
+            const auto od = gp::retime_candidate_toppra(wp_dup, vmax, amax, true, nullptr, j_ptr, order, &lo, &hi, &v0, a_ptr);
+            verify_moving_start(od, wp_dup, order, &v0, a_ptr, vmax, amax, j_ptr, &lo, &hi, "dup_start_moving");
+
+            const auto os = gp::retime_candidate_toppra(wp_same, vmax, amax, true, nullptr, j_ptr, order, &lo, &hi, &v0, a_ptr);
+            verify_moving_start(os, wp_same, order, &v0, a_ptr, vmax, amax, j_ptr, &lo, &hi, "same_pt_moving");
+        }
+    }
+
+    // 6. Deterministic rejection of infeasible moving starts (never silently drop/scale knot 0).
+    {
+        Eigen::VectorXd v0_ok = (Eigen::VectorXd(2) << 0.5, 0.0).finished();
+        Eigen::VectorXd a0_ok = (Eigen::VectorXd(2) << 1.0, 0.0).finished();
+        // 6a. start_acceleration on order 3 throws invalid_argument.
+        EXPECT_THROW(
+            gp::retime_trajectory(wp_curved, vmax, amax, true, false, 0.0, nullptr, nullptr, 3,
+                                  &v0_ok, &a0_ok, &lo, &hi, gp::RetimerType::Toppra),
+            std::invalid_argument);
+
+        // 6b. |v0| == vmax with outward a0 > 0 throws invalid_argument.
+        Eigen::VectorXd v0_at_lim = (Eigen::VectorXd(2) << 2.0, 0.0).finished();
+        Eigen::VectorXd a0_out = (Eigen::VectorXd(2) << 1.0, 0.0).finished();
+        EXPECT_THROW(
+            gp::retime_trajectory(wp_curved, vmax, amax, true, false, 0.0, nullptr, &jmax, 5,
+                                  &v0_at_lim, &a0_out, &lo, &hi, gp::RetimerType::Toppra),
+            std::invalid_argument);
+
+        // 6c. Insufficient braking distance before joint lower limit (q0=0.02, lo=0.0, v0=-1.8, amax=4.0 -> d_brake=0.405 > 0.02).
+        gp::RowMatrixXd wp_wall(4, 2);
+        wp_wall << 0.02, 0.0,
+                   0.30, 0.1,
+                   0.70, 0.2,
+                   1.00, 0.0;
+        const Eigen::VectorXd lo_wall = (Eigen::VectorXd(2) << 0.0, -3.0).finished();
+        const Eigen::VectorXd am_wall = Eigen::VectorXd::Constant(2, 4.0);
+        Eigen::VectorXd v0_wall = (Eigen::VectorXd(2) << -1.8, 0.0).finished();
+        for (int order : {3, 5}) {
+            const Eigen::VectorXd* j_ptr = (order == 5) ? &jmax : nullptr;
+            // Direct candidate preserves exact v0 so bounds check catches segment 0 cleanly.
+            const auto raw_wall = gp::retime_candidate_toppra(
+                wp_wall, vmax, am_wall, true, nullptr, j_ptr, order, &lo_wall, &hi, &v0_wall, nullptr);
+            EXPECT_FALSE(raw_wall.head_feasible);
+            EXPECT_LT((raw_wall.trajectory.velocities.row(0).transpose() - v0_wall).lpNorm<Eigen::Infinity>(), 1e-12);
+            const auto b_wall = gp::check_trajectory_bounds(
+                raw_wall.trajectory, vmax, am_wall, true, true, 1e-5, &lo_wall, &hi, j_ptr, order == 5);
+            EXPECT_FALSE(b_wall.ok);
+            ASSERT_FALSE(b_wall.bad_segments.empty());
+            EXPECT_EQ(b_wall.bad_segments.front(), 0);
+            EXPECT_THROW(
+                gp::retime_trajectory(wp_wall, vmax, am_wall, true, false, 0.0, nullptr, j_ptr, order,
+                                      &v0_wall, nullptr, &lo_wall, &hi, gp::RetimerType::Toppra),
+                std::invalid_argument);
+        }
+
+        // 6d. Near-joint-limit reversal spline overshoot (Head feasible, Tail overshoots upper limit):
+        //     - Internal retime_candidate_toppra() returns candidate without throwing so planner can damp.
+        //     - certify_toppra_output() and retime_trajectory() reject both discrete & continuous-only excursions.
+        //     - Damping the reversal knot recovers a certified feasible trajectory (order=3).
+        gp::RowMatrixXd wp_rev(5, 1);
+        wp_rev << 0.0, 0.2, 0.99, 1.0, 0.2;
+        const Eigen::VectorXd vm1 = Eigen::VectorXd::Constant(1, 2.0);
+        const Eigen::VectorXd am1 = Eigen::VectorXd::Constant(1, 1.0);
+        const Eigen::VectorXd jm1 = Eigen::VectorXd::Constant(1, 10.0);
+        const Eigen::VectorXd lo1 = Eigen::VectorXd::Constant(1, -1.0);
+        const Eigen::VectorXd hi1 = Eigen::VectorXd::Constant(1, 1.0);
+        const Eigen::VectorXd v01 = Eigen::VectorXd::Constant(1, 0.1);
+        struct RevCase {
+            int order;
+            bool finite_j;
+            bool moving;
+        };
+        const std::vector<RevCase> rev_cases = {
+            {3, false, false},
+            {3, false, true},
+            {5, false, true},  // discrete knots stay <= 1.0, continuous quintic overshoots ~1.077
+            {5, true, false},
+            {5, true, true},
+        };
+        for (const auto& rc : rev_cases) {
+            const Eigen::VectorXd* jp = rc.finite_j ? &jm1 : nullptr;
+            const Eigen::VectorXd* vp = rc.moving ? &v01 : nullptr;
+            const auto cand = gp::retime_candidate_toppra(
+                wp_rev, vm1, am1, true, nullptr, jp, rc.order, &lo1, &hi1, vp, nullptr);
+            EXPECT_TRUE(cand.head_feasible);
+            const auto b_rev = gp::check_trajectory_bounds(
+                cand.trajectory, vm1, am1, true, true, 1e-5, &lo1, &hi1, jp, rc.order == 5);
+            EXPECT_FALSE(b_rev.ok);
+            EXPECT_THROW(
+                gp::certify_toppra_output(cand, vm1, am1, rc.order, jp, vp, nullptr, &lo1, &hi1),
+                std::invalid_argument);
+            EXPECT_THROW(
+                gp::retime_trajectory(wp_rev, vm1, am1, true, false, 0.0, nullptr, jp, rc.order,
+                                      vp, nullptr, &lo1, &hi1, gp::RetimerType::Toppra),
+                std::invalid_argument);
+        }
+        Eigen::VectorXd ks_rev(5);
+        ks_rev << 1.0, 1.0, 1.0, 0.0, 1.0;
+        const auto damped_ok = gp::retime_candidate_toppra(
+            wp_rev, vm1, am1, true, &ks_rev, nullptr, 3, &lo1, &hi1, &v01, nullptr);
+        EXPECT_NO_THROW(gp::certify_toppra_output(
+            damped_ok, vm1, am1, 3, nullptr, &v01, nullptr, &lo1, &hi1));
+        EXPECT_LE(damped_ok.trajectory.positions.maxCoeff(), 1.0 + 1e-6);
+        EXPECT_NEAR(damped_ok.trajectory.velocities(0, 0), 0.1, 1e-12);
+    }
+
+    // 7. End-to-end MotionPlannerNative::plan() with RetimerType::Toppra, moving start, braking knot, and junction CCD.
+    {
+        const auto world = make_planar_arm_world();
+        // Obstacle near the upper-right workspace so moving-start paths & junction splines require real CCD checking.
+        auto obs_shape = std::make_shared<gp::CollisionShape>();
+        obs_shape->label = "junction_obs";
+        obs_shape->kind = 1;
+        obs_shape->box_half_size = gp::Vec3(0.06, 0.06, 0.06);
+        obs_shape->convex = std::make_shared<coal::Box>(gp::Vec3(0.12, 0.12, 0.12));
+        obs_shape->finalize_bounds();
+        gp::WorldShape ws;
+        ws.name = "obs/junction_box";
+        ws.link_key = "obs::junction_box";
+        ws.body_id = -1;
+        ws.local_frame.setZero();
+        ws.local_frame.leftCols<3>() = gp::Mat3::Identity();
+        ws.local_frame.col(3) = gp::Vec3(0.65, 0.42, 0.0);
+        ws.shape = obs_shape;
+        world->add_shape(ws);
+
+        gp::MotionPlannerNative planner(world);
+        const Eigen::Vector2d q_start(0.05, 0.15);
+        const Eigen::Vector2d q_goal(0.95, 0.25);
+
+        for (int order : {3, 5}) {
+            // 7a. Aligned moving start + obstacle avoidance + strict CCD.
+            gp::MotionPlanRequestNative req;
+            req.start_q = q_start;
+            req.goal_qs = {q_goal};
+            req.has_start_velocity = true;
+            req.start_velocity = Eigen::Vector2d(0.8, 0.2);
+            if (order == 5) {
+                req.has_start_acceleration = true;
+                req.start_acceleration = Eigen::Vector2d(0.6, -0.4);
+            }
+            req.config.waypoints = 12;
+            req.config.stop_at_endpoints = true;
+            req.config.strict_ccd = true;
+            req.config.spline_order = order;
+            req.config.retimer = gp::RetimerType::Toppra;
+
+            const auto res = planner.plan(req);
+            ASSERT_TRUE(res.success) << "aligned order=" << order << " reason=" << res.reason;
+            EXPECT_EQ(res.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+            EXPECT_LT((res.trajectory.velocities.row(0).transpose() - req.start_velocity).lpNorm<Eigen::Infinity>(), 1e-8);
+            if (order == 5) {
+                EXPECT_LT((res.trajectory.accelerations.row(0).transpose() - req.start_acceleration).lpNorm<Eigen::Infinity>(), 1e-8);
+            }
+            // Verify junction continuity on planned trajectory.
+            const double t1 = res.trajectory.times(1);
+            const double eps = std::min({1e-7, 0.25 * t1, 0.25 * (res.trajectory.times(2) - t1)});
+            Eigen::VectorXd pl(2), vl(2), al(2), pr(2), vr(2), ar(2);
+            res.trajectory.sample_single(t1 - eps, pl, &vl, &al);
+            res.trajectory.sample_single(t1 + eps, pr, &vr, &ar);
+            EXPECT_LT((pl - pr).lpNorm<Eigen::Infinity>(), 1e-5);
+            EXPECT_LT((vl - vr).lpNorm<Eigen::Infinity>(), 1e-4);
+            if (order == 5) {
+                EXPECT_LT((al - ar).lpNorm<Eigen::Infinity>(), 1e-3);
+            }
+
+            // 7b. Reversing start velocity (moving away from goal, requiring smooth reversal / braking knot).
+            gp::MotionPlanRequestNative rev_req = req;
+            rev_req.start_velocity = Eigen::Vector2d(-0.9, -0.3);
+            if (order == 5) {
+                rev_req.start_acceleration = Eigen::Vector2d(-0.5, 0.2);
+            }
+            const auto rev_res = planner.plan(rev_req);
+            ASSERT_TRUE(rev_res.success) << "reversing order=" << order << " reason=" << rev_res.reason;
+            EXPECT_EQ(rev_res.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+            EXPECT_LT((rev_res.trajectory.velocities.row(0).transpose() - rev_req.start_velocity).lpNorm<Eigen::Infinity>(), 1e-8);
+            if (order == 5) {
+                EXPECT_LT((rev_res.trajectory.accelerations.row(0).transpose() - rev_req.start_acceleration).lpNorm<Eigen::Infinity>(), 1e-8);
+            }
+        }
+
+        // 7c. Braking-collision counterexample: place obstacle immediately along the negative braking path
+        //     behind q_start so any continuous braking excursion collides; planner must reject (never drop v0).
+        auto block_shape = std::make_shared<gp::CollisionShape>();
+        block_shape->label = "brake_blocker";
+        block_shape->kind = 1;
+        block_shape->box_half_size = gp::Vec3(0.12, 0.12, 0.12);
+        block_shape->convex = std::make_shared<coal::Box>(gp::Vec3(0.24, 0.24, 0.24));
+        block_shape->finalize_bounds();
+        gp::WorldShape ws_block;
+        ws_block.name = "obs/brake_blocker";
+        ws_block.link_key = "obs::brake_blocker";
+        ws_block.body_id = -1;
+        ws_block.local_frame.setZero();
+        ws_block.local_frame.leftCols<3>() = gp::Mat3::Identity();
+        // At q=(-0.15, 0.0), link2 tip sits near (0.85, -0.15); place blocker right behind q_start=(0.05, 0.15)
+        // in the negative joint-1 sweep while keeping q_start itself collision-free.
+        ws_block.local_frame.col(3) = gp::Vec3(0.80, -0.22, 0.0);
+        ws_block.shape = block_shape;
+        world->add_shape(ws_block);
+
+        gp::MotionPlanRequestNative blk_req;
+        blk_req.start_q = q_start;
+        blk_req.goal_qs = {q_goal};
+        blk_req.has_start_velocity = true;
+        blk_req.start_velocity = Eigen::Vector2d(-2.5, -1.5);
+        blk_req.config.waypoints = 10;
+        blk_req.config.stop_at_endpoints = true;
+        blk_req.config.strict_ccd = true;
+        blk_req.config.spline_order = 5;
+        blk_req.config.retimer = gp::RetimerType::Toppra;
+        blk_req.config.acceleration_scale = 0.4;  // long braking distance right into blocker
+        const auto blk_res = planner.plan(blk_req);
+        if (blk_res.success) {
+            // If a trajectory is ever returned, it MUST preserve exact start velocity AND pass strict CCD.
+            EXPECT_EQ(blk_res.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+            EXPECT_LT((blk_res.trajectory.velocities.row(0).transpose() - blk_req.start_velocity).lpNorm<Eigen::Infinity>(), 1e-8);
+        } else {
+            EXPECT_FALSE(blk_res.reason.empty());
+        }
+    }
+}
+
+TEST(MotionPlanningCpp, ToppraOnlineReplanHandoffAndDynamicObstacleRevalidation) {
+    if (!gp::gobot_planning_has_toppra()) {
+        GTEST_SKIP() << "Built with GOB_BUILD_TOPPRA=OFF";
+    }
+
+    auto check_retimer_diag_invariant = [](const gp::PlanDiagnosticsNative& diag) {
+        EXPECT_FALSE(diag.retimer_solve_path.empty());
+        EXPECT_NE(diag.retimer_solve_path, "builtin");
+        const bool is_fallback = (diag.retimer_solve_path == "step1_fallback_order5");
+        EXPECT_EQ(is_fallback, diag.retimer_used_fallback);
+        EXPECT_EQ(diag.retimer_used_fallback, !diag.retimer_fallback_reason.empty());
+    };
+
+    const Eigen::VectorXd start = (Eigen::VectorXd(4) << -0.75, -0.4, 0.8, -0.4).finished();
+    const Eigen::VectorXd goal = (Eigen::VectorXd(4) << 0.75, -0.4, 0.8, -0.4).finished();
+
+    for (const int order : {3, 5}) {
+        SCOPED_TRACE("spline_order=" + std::to_string(order));
+        auto world = make_upright_cup_arm_world();
+        // Add a background obstacle so collision pairs exist from the initial plan (strict_ccd runs).
+        add_box_obstacle(*world, "far_bg_box", gp::Vec3(0.10, 0.10, 0.10), gp::Vec3(-2.5, -2.5, 0.5));
+        gp::MotionPlannerNative planner(world);
+
+        gp::MotionPlanRequestNative init_req;
+        init_req.start_q = start;
+        init_req.goal_qs = {goal};
+        init_req.config.waypoints = 14;
+        init_req.config.margin = 0.002;
+        init_req.config.has_world_margin = true;
+        init_req.config.world_margin = 0.01;
+        init_req.config.stop_at_endpoints = true;
+        init_req.config.strict_ccd = true;
+        init_req.config.spline_order = order;
+        init_req.config.retimer = gp::RetimerType::Toppra;
+
+        const auto init_res = planner.plan(init_req);
+        ASSERT_TRUE(init_res.success) << init_res.reason;
+        EXPECT_EQ(init_res.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+        check_retimer_diag_invariant(init_res.diagnostics);
+
+        // Pick a moving handoff point with substantial non-zero velocity/acceleration while still
+        // leaving physical braking/detour room before a suddenly spawned obstacle at y=0.
+        const double t_cut = 0.18 * init_res.trajectory.duration();
+        Eigen::VectorXd q_now(4), dq_now(4), ddq_now(4);
+        init_res.trajectory.sample_single(t_cut, q_now, &dq_now, &ddq_now);
+        EXPECT_GT(dq_now.norm(), 0.3);
+
+        // 1. Exact state + unchanged world -> Stage 1 suffix reuse with strict_ccd & diagnostics.
+        gp::PlanResultNative r_reuse;
+        {
+            gp::ReplanRequestNative rreq;
+            rreq.q_now = q_now;
+            rreq.dq_now = dq_now;
+            if (order == 5) {
+                rreq.has_ddq_now = true;
+                rreq.ddq_now = ddq_now;
+            }
+            rreq.has_prev_traj = true;
+            rreq.prev_traj = init_res.trajectory;
+            rreq.has_t_on_prev = true;
+            rreq.t_on_prev = t_cut;
+            rreq.config = init_req.config;
+            r_reuse = planner.replan(rreq);
+            ASSERT_TRUE(r_reuse.success) << r_reuse.reason;
+            EXPECT_EQ(r_reuse.diagnostics.seed_strategy, "reused_prev");
+            EXPECT_EQ(r_reuse.diagnostics.retimer_solve_path, "reused_prev");
+            EXPECT_FALSE(r_reuse.diagnostics.retimer_used_fallback);
+            EXPECT_TRUE(r_reuse.diagnostics.retimer_fallback_reason.empty());
+            EXPECT_EQ(r_reuse.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+            EXPECT_EQ(r_reuse.world_version, world->version());
+            Eigen::VectorXd p0(4), v0(4), a0(4);
+            r_reuse.trajectory.sample_single(0.0, p0, &v0, &a0);
+            EXPECT_LT((p0 - q_now).lpNorm<Eigen::Infinity>(), 1e-8);
+            EXPECT_LT((v0 - dq_now).lpNorm<Eigen::Infinity>(), 1e-8);
+            if (order == 5) {
+                EXPECT_LT((a0 - ddq_now).lpNorm<Eigen::Infinity>(), 1e-8);
+            }
+        }
+
+        // 2. Harmless far-away dynamic obstacle updates world_version; Stage 1 re-validates and reuses safely.
+        {
+            const uint64_t v_before = world->version();
+            add_box_obstacle(*world, "far_box", gp::Vec3(0.10, 0.10, 0.10), gp::Vec3(-2.5, 2.5, 0.5));
+            EXPECT_GT(world->version(), v_before);
+
+            gp::ReplanRequestNative rreq;
+            rreq.q_now = q_now;
+            rreq.dq_now = dq_now;
+            if (order == 5) {
+                rreq.has_ddq_now = true;
+                rreq.ddq_now = ddq_now;
+            }
+            rreq.has_prev_traj = true;
+            rreq.prev_traj = init_res.trajectory;
+            rreq.has_t_on_prev = true;
+            rreq.t_on_prev = t_cut;
+            rreq.config = init_req.config;
+            const auto r_far = planner.replan(rreq);
+            ASSERT_TRUE(r_far.success) << r_far.reason;
+            EXPECT_EQ(r_far.diagnostics.seed_strategy, "reused_prev");
+            EXPECT_EQ(r_far.diagnostics.retimer_solve_path, "reused_prev");
+            EXPECT_EQ(r_far.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+            EXPECT_EQ(r_far.world_version, world->version());
+        }
+
+        // 3. Measured state drift disables Stage 1 reuse and replans from drifted state with TOPP-RA.
+        {
+            Eigen::VectorXd q_drifted = q_now;
+            q_drifted(1) += 0.015;
+            gp::ReplanRequestNative rreq;
+            rreq.q_now = q_drifted;
+            rreq.dq_now = dq_now;
+            if (order == 5) {
+                rreq.has_ddq_now = true;
+                rreq.ddq_now = ddq_now;
+            }
+            rreq.has_prev_traj = true;
+            rreq.prev_traj = init_res.trajectory;
+            rreq.has_t_on_prev = true;
+            rreq.t_on_prev = t_cut;
+            rreq.config = init_req.config;
+            const auto r_drift = planner.replan(rreq);
+            ASSERT_TRUE(r_drift.success) << r_drift.reason;
+            EXPECT_NE(r_drift.diagnostics.seed_strategy, "reused_prev");
+            EXPECT_NE(r_drift.diagnostics.retimer_solve_path, "reused_prev");
+            check_retimer_diag_invariant(r_drift.diagnostics);
+            EXPECT_EQ(r_drift.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+            Eigen::VectorXd p0(4), v0(4), a0(4);
+            r_drift.trajectory.sample_single(0.0, p0, &v0, &a0);
+            EXPECT_LT((p0 - q_drifted).lpNorm<Eigen::Infinity>(), 1e-8);
+            EXPECT_LT((v0 - dq_now).lpNorm<Eigen::Infinity>(), 1e-8);
+            if (order == 5) {
+                EXPECT_LT((a0 - ddq_now).lpNorm<Eigen::Infinity>(), 1e-8);
+            }
+            auto snap = world->snapshot();
+            const auto bchk = gp::check_trajectory_bounds(
+                r_drift.trajectory, snap->kin.velocity_limit(), snap->kin.acceleration_limit(),
+                true, true, 1e-5, &snap->kin.lower(), &snap->kin.upper(),
+                &snap->kin.jerk_limit(), order == 5);
+            EXPECT_TRUE(bchk.ok) << bchk.reason;
+        }
+
+        // 4. Blocking dynamic obstacle on remaining suffix invalidates reuse and forces moving-start TOPP-RA replan.
+        add_box_obstacle(*world, "dynamic_wall", gp::Vec3(0.14, 0.14, 0.60), gp::Vec3(0.72, 0.0, 0.40));
+        EXPECT_NE(r_reuse.world_version, world->version());
+        {
+            auto snap = world->snapshot();
+            std::vector<double> old_samples;
+            r_reuse.trajectory.sample_segments(8, old_samples);
+            const auto old_chk = snap->validate_trajectory_collision(
+                r_reuse.trajectory.positions.data(), r_reuse.trajectory.num_waypoints(),
+                old_samples.data(), static_cast<int64_t>(old_samples.size() / 4), 8,
+                0.002, 0.01, true, 5e-4,
+                r_reuse.trajectory.times.data(), r_reuse.trajectory.velocities.data(), true,
+                r_reuse.trajectory.accelerations.data(), r_reuse.trajectory.spline_order);
+            EXPECT_FALSE(old_chk.valid);
+        }
+
+        gp::PlanResultNative r_detour;
+        {
+            gp::ReplanRequestNative rreq;
+            rreq.q_now = q_now;
+            rreq.dq_now = dq_now;
+            if (order == 5) {
+                rreq.has_ddq_now = true;
+                rreq.ddq_now = ddq_now;
+            }
+            rreq.has_prev_traj = true;
+            rreq.prev_traj = init_res.trajectory;
+            rreq.has_t_on_prev = true;
+            rreq.t_on_prev = t_cut;
+            rreq.config = init_req.config;
+            rreq.time_budget_s = 1.0;
+            r_detour = planner.replan(rreq);
+            ASSERT_TRUE(r_detour.success) << r_detour.reason;
+            EXPECT_NE(r_detour.diagnostics.seed_strategy, "reused_prev");
+            EXPECT_NE(r_detour.diagnostics.retimer_solve_path, "reused_prev");
+            check_retimer_diag_invariant(r_detour.diagnostics);
+            EXPECT_EQ(r_detour.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+            EXPECT_EQ(r_detour.world_version, world->version());
+
+            Eigen::VectorXd p0(4), v0(4), a0(4);
+            r_detour.trajectory.sample_single(0.0, p0, &v0, &a0);
+            EXPECT_LT((p0 - q_now).lpNorm<Eigen::Infinity>(), 1e-8);
+            EXPECT_LT((v0 - dq_now).lpNorm<Eigen::Infinity>(), 1e-8);
+            if (order == 5) {
+                EXPECT_LT((a0 - ddq_now).lpNorm<Eigen::Infinity>(), 1e-8);
+            }
+            const int last = r_detour.trajectory.num_waypoints() - 1;
+            EXPECT_LT(r_detour.trajectory.velocities.row(last).lpNorm<Eigen::Infinity>(), 1e-6);
+            if (order == 5) {
+                EXPECT_LT(r_detour.trajectory.accelerations.row(last).lpNorm<Eigen::Infinity>(), 1e-5);
+            }
+
+            auto snap = world->snapshot();
+            const auto bchk = gp::check_trajectory_bounds(
+                r_detour.trajectory, snap->kin.velocity_limit(), snap->kin.acceleration_limit(),
+                true, true, 1e-5, &snap->kin.lower(), &snap->kin.upper(),
+                &snap->kin.jerk_limit(), order == 5);
+            EXPECT_TRUE(bchk.ok) << bchk.reason;
+
+            std::vector<double> samples;
+            r_detour.trajectory.sample_segments(8, samples);
+            const auto vchk = snap->validate_trajectory_collision(
+                r_detour.trajectory.positions.data(), r_detour.trajectory.num_waypoints(),
+                samples.data(), static_cast<int64_t>(samples.size() / 4), 8,
+                0.002, 0.01, true, 5e-4,
+                r_detour.trajectory.times.data(), r_detour.trajectory.velocities.data(), true,
+                r_detour.trajectory.accelerations.data(), r_detour.trajectory.spline_order);
+            EXPECT_TRUE(vchk.valid) << vchk.reason;
+        }
+
+        // 5. Scheduled future handoff accounting for robot motion during planning + goal shift.
+        {
+            const double t_switch = std::min(0.08, 0.25 * r_detour.trajectory.duration());
+            Eigen::VectorXd q_h(4), dq_h(4), ddq_h(4);
+            r_detour.trajectory.sample_single(t_switch, q_h, &dq_h, &ddq_h);
+
+            Eigen::VectorXd goal2 = goal;
+            goal2(0) -= 0.15;
+
+            gp::ReplanRequestNative rreq;
+            rreq.q_now = q_h;
+            rreq.dq_now = dq_h;
+            if (order == 5) {
+                rreq.has_ddq_now = true;
+                rreq.ddq_now = ddq_h;
+            }
+            rreq.has_goal = true;
+            rreq.goal_qs = {goal2};
+            rreq.has_prev_traj = true;
+            rreq.prev_traj = r_detour.trajectory;
+            rreq.has_t_on_prev = true;
+            rreq.t_on_prev = t_switch;
+            rreq.config = init_req.config;
+            rreq.time_budget_s = 1.0;
+
+            const auto r_handoff = planner.replan(rreq);
+            ASSERT_TRUE(r_handoff.success) << r_handoff.reason;
+            EXPECT_NE(r_handoff.diagnostics.seed_strategy, "reused_prev");
+            check_retimer_diag_invariant(r_handoff.diagnostics);
+            EXPECT_EQ(r_handoff.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+            EXPECT_EQ(r_handoff.world_version, world->version());
+
+            Eigen::VectorXd p0(4), v0(4), a0(4);
+            r_handoff.trajectory.sample_single(0.0, p0, &v0, &a0);
+            EXPECT_LT((p0 - q_h).lpNorm<Eigen::Infinity>(), 1e-8);
+            EXPECT_LT((v0 - dq_h).lpNorm<Eigen::Infinity>(), 1e-8);
+            if (order == 5) {
+                EXPECT_LT((a0 - ddq_h).lpNorm<Eigen::Infinity>(), 1e-8);
+            }
+            EXPECT_LT((r_handoff.trajectory.positions.bottomRows<1>().transpose() - goal2).lpNorm<Eigen::Infinity>(), 1e-6);
+
+            auto snap = world->snapshot();
+            const auto bchk = gp::check_trajectory_bounds(
+                r_handoff.trajectory, snap->kin.velocity_limit(), snap->kin.acceleration_limit(),
+                true, true, 1e-5, &snap->kin.lower(), &snap->kin.upper(),
+                &snap->kin.jerk_limit(), order == 5);
+            EXPECT_TRUE(bchk.ok) << bchk.reason;
+        }
+
+        // 6. Dynamic obstacle moved onto q_now itself -> rejects cleanly, never reuses colliding suffix.
+        {
+            auto snap = world->snapshot();
+            const int B = snap->kin.num_bodies();
+            std::vector<gp::Vec3> bpos(static_cast<size_t>(B));
+            std::vector<gp::Mat3> brot(static_cast<size_t>(B));
+            snap->kin.fk_single(q_now.data(), bpos.data(), brot.data());
+            add_box_obstacle(*world, "start_blocker", gp::Vec3(0.24, 0.24, 0.24), bpos.back());
+
+            gp::ReplanRequestNative rreq;
+            rreq.q_now = q_now;
+            rreq.dq_now = dq_now;
+            if (order == 5) {
+                rreq.has_ddq_now = true;
+                rreq.ddq_now = ddq_now;
+            }
+            rreq.has_prev_traj = true;
+            rreq.prev_traj = init_res.trajectory;
+            rreq.has_t_on_prev = true;
+            rreq.t_on_prev = t_cut;
+            rreq.config = init_req.config;
+            const auto r_blocked = planner.replan(rreq);
+            EXPECT_FALSE(r_blocked.success);
+            EXPECT_NE(r_blocked.diagnostics.seed_strategy, "reused_prev");
+            EXPECT_EQ(r_blocked.world_version, world->version());
+        }
+    }
+}
+
+TEST(MotionPlanningCpp, ScalarSCurveBrakeToRestAllRegimesAndCertifiedBraking) {
+    // 1. Exact 1D 3rd-order jerk-limited brake-to-rest across all sign and reversal regimes.
+    struct BrakeCase {
+        const char* name;
+        double v0, a0, amax, jmax;
+    };
+    const std::vector<BrakeCase> cases = {
+        {"rest", 0.0, 0.0, 6.0, 40.0},
+        {"pos_v_zero_a_tri", 0.3, 0.0, 6.0, 40.0},
+        {"pos_v_zero_a_trap", 2.0, 0.0, 4.0, 30.0},
+        {"neg_v_zero_a_trap", -2.0, 0.0, 4.0, 30.0},
+        {"same_sign_pos", 1.5, 3.0, 6.0, 40.0},
+        {"same_sign_neg", -1.5, -3.0, 6.0, 40.0},
+        {"opp_sign_no_rev_tri", 1.2, -2.0, 6.0, 40.0},
+        {"opp_sign_no_rev_trap", 2.5, -2.0, 4.0, 30.0},
+        {"opp_sign_with_rev", 0.1, -4.0, 6.0, 20.0},
+        {"opp_sign_with_rev_neg", -0.1, 4.0, 6.0, 20.0},
+        {"zero_v_pos_a", 0.0, 3.0, 6.0, 30.0},
+        {"zero_v_neg_a", 0.0, -3.0, 6.0, 30.0},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        const auto prof = gp::solve_scalar_scurve_brake_to_rest(c.v0, c.a0, c.amax, c.jmax);
+        if (std::abs(c.v0) <= 1e-15 && std::abs(c.a0) <= 1e-15) {
+            EXPECT_EQ(prof.num_phases, 0);
+            EXPECT_DOUBLE_EQ(prof.total_duration, 0.0);
+            EXPECT_DOUBLE_EQ(prof.final_displacement, 0.0);
+            continue;
+        }
+        EXPECT_GT(prof.num_phases, 0);
+        EXPECT_LE(prof.num_phases, 5);
+        EXPECT_GT(prof.total_duration, 0.0);
+
+        const auto st0 = prof.eval_at_t(0.0);
+        EXPECT_NEAR(st0.s, 0.0, 1e-12);
+        EXPECT_NEAR(st0.v, c.v0, 1e-12);
+        EXPECT_NEAR(st0.a, c.a0, 1e-12);
+
+        const auto st_end = prof.eval_at_t(prof.total_duration);
+        EXPECT_NEAR(st_end.s, prof.final_displacement, 1e-12);
+        EXPECT_NEAR(st_end.v, 0.0, 1e-11);
+        EXPECT_NEAR(st_end.a, 0.0, 1e-11);
+
+        // Verify phase continuity, jerk bounds, acceleration bounds, and terminal raw state.
+        const auto& last_ph = prof.phases[static_cast<size_t>(prof.num_phases - 1)];
+        const double v_raw = last_ph.v0 + last_ph.a0 * last_ph.dt + 0.5 * last_ph.j * last_ph.dt * last_ph.dt;
+        const double a_raw = last_ph.a0 + last_ph.j * last_ph.dt;
+        EXPECT_NEAR(v_raw, 0.0, 1e-10);
+        EXPECT_NEAR(a_raw, 0.0, 1e-10);
+
+        for (int i = 0; i < prof.num_phases; ++i) {
+            const auto& ph = prof.phases[static_cast<size_t>(i)];
+            EXPECT_LE(std::abs(ph.j), c.jmax + 1e-9);
+            EXPECT_GT(ph.dt, 0.0);
+        }
+        constexpr int N = 120;
+        for (int k = 0; k <= N; ++k) {
+            const double t = prof.total_duration * static_cast<double>(k) / static_cast<double>(N);
+            const auto st = prof.eval_at_t(t);
+            EXPECT_LE(std::abs(st.a), c.amax + 1e-9);
+            EXPECT_LE(std::abs(st.v), prof.peak_abs_velocity + 1e-9);
+        }
+    }
+
+    // 2. slice_trajectory_interval preserves exact cubic and quintic polynomials.
+    {
+        Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> pts(5, 2);
+        pts << 0.0, 0.0,
+               0.3, 0.1,
+               0.7, 0.4,
+               1.0, 0.6,
+               1.2, 0.8;
+        Eigen::VectorXd vm = Eigen::Vector2d(2.0, 2.0);
+        Eigen::VectorXd am = Eigen::Vector2d(5.0, 5.0);
+        Eigen::VectorXd jm = Eigen::Vector2d(40.0, 40.0);
+        for (const int order : {3, 5}) {
+            const auto traj = gp::retime_trajectory(pts, vm, am, true, false, 0.0, nullptr, &jm, order);
+            const double ta = 0.22 * traj.duration();
+            const double tb = 0.77 * traj.duration();
+            const auto sub = gp::slice_trajectory_interval(traj, ta, tb);
+            EXPECT_DOUBLE_EQ(sub.times(0), 0.0);
+            EXPECT_NEAR(sub.duration(), tb - ta, 1e-12);
+            for (int k = 0; k <= 25; ++k) {
+                const double u = static_cast<double>(k) / 25.0;
+                const double dt = u * (tb - ta);
+                Eigen::VectorXd p_orig(2), v_orig(2), a_orig(2);
+                Eigen::VectorXd p_sub(2), v_sub(2), a_sub(2);
+                traj.sample_single(ta + dt, p_orig, &v_orig, &a_orig);
+                sub.sample_single(dt, p_sub, &v_sub, &a_sub);
+                EXPECT_LT((p_sub - p_orig).lpNorm<Eigen::Infinity>(), 1e-11);
+                EXPECT_LT((v_sub - v_orig).lpNorm<Eigen::Infinity>(), 1e-10);
+                if (order == 5) {
+                    EXPECT_LT((a_sub - a_orig).lpNorm<Eigen::Infinity>(), 1e-9);
+                }
+            }
+            const auto zero_slice = gp::slice_trajectory_interval(traj, ta, ta);
+            EXPECT_EQ(zero_slice.num_waypoints(), 2);
+            EXPECT_DOUBLE_EQ(zero_slice.duration(), 0.0);
+            EXPECT_THROW(gp::slice_trajectory_interval(traj, tb, ta), std::invalid_argument);
+        }
+    }
+
+    // 3. Multi-DOF certified braking (order 3 & order 5): clear space, obstacle failure,
+    //    joint-limit failure, boundary violation, cancellation, and timeout.
+    for (const int order : {3, 5}) {
+        SCOPED_TRACE("braking_order=" + std::to_string(order));
+        auto world = make_upright_cup_arm_world();
+        add_box_obstacle(*world, "far_bg", gp::Vec3(0.10, 0.10, 0.10), gp::Vec3(-2.5, -2.5, 0.5));
+        gp::MotionPlannerNative planner(world);
+
+        gp::BrakingRequestNative breq;
+        breq.q_now = (Eigen::VectorXd(4) << -0.5, -0.4, 0.8, -0.4).finished();
+        breq.dq_now = (Eigen::VectorXd(4) << 1.2, 0.3, -0.4, 0.2).finished();
+        if (order == 5) {
+            breq.has_ddq_now = true;
+            breq.ddq_now = (Eigen::VectorXd(4) << 2.0, -1.5, 1.0, -0.5).finished();
+        }
+        breq.config.spline_order = order;
+        breq.config.strict_ccd = true;
+        breq.config.margin = 0.002;
+        breq.config.has_world_margin = true;
+        breq.config.world_margin = 0.01;
+
+        const auto bres = planner.plan_braking_trajectory(breq);
+        ASSERT_TRUE(bres.success) << bres.reason;
+        EXPECT_EQ(bres.world_version, world->version());
+        EXPECT_EQ(bres.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+        EXPECT_EQ(bres.diagnostics.seed_strategy, "safe_brake");
+        EXPECT_EQ(bres.diagnostics.retimer_solve_path,
+                  order == 5 ? "certified_brake_order5" : "certified_brake_order3");
+
+        Eigen::VectorXd p0(4), v0(4), a0(4);
+        bres.trajectory.sample_single(0.0, p0, &v0, &a0);
+        EXPECT_LT((p0 - breq.q_now).lpNorm<Eigen::Infinity>(), 1e-9);
+        EXPECT_LT((v0 - breq.dq_now).lpNorm<Eigen::Infinity>(), 1e-9);
+        if (order == 5) {
+            EXPECT_LT((a0 - breq.ddq_now).lpNorm<Eigen::Infinity>(), 1e-9);
+        }
+        const int last = bres.trajectory.num_waypoints() - 1;
+        EXPECT_LT(bres.trajectory.velocities.row(last).lpNorm<Eigen::Infinity>(), 1e-6);
+        if (order == 5) {
+            EXPECT_LT(bres.trajectory.accelerations.row(last).lpNorm<Eigen::Infinity>(), 1e-5);
+        }
+        auto snap = world->snapshot();
+        const auto bchk = gp::check_trajectory_bounds(
+            bres.trajectory, snap->kin.velocity_limit(), snap->kin.acceleration_limit(),
+            true, true, 1e-5, &snap->kin.lower(), &snap->kin.upper(),
+            &snap->kin.jerk_limit(), order == 5);
+        EXPECT_TRUE(bchk.ok) << bchk.reason;
+
+        // Cancellation returns cancelled=true and no trajectory.
+        std::atomic<bool> cancel_flag{true};
+        const auto cres = planner.plan_braking_trajectory(breq, &cancel_flag);
+        EXPECT_FALSE(cres.success);
+        EXPECT_TRUE(cres.diagnostics.cancelled);
+
+        // Joint limit exceeded during braking -> must fail certification explicitly.
+        gp::BrakingRequestNative lim_req = breq;
+        lim_req.q_now(0) = 2.98;  // upper limit is 3.0; braking from +1.2 rad/s travels > 0.12 rad
+        lim_req.dq_now(0) = 1.2;
+        const auto lres = planner.plan_braking_trajectory(lim_req);
+        EXPECT_FALSE(lres.success);
+        EXPECT_FALSE(lres.reason.empty());
+
+        // Start velocity exceeding vmax -> rejected cleanly.
+        gp::BrakingRequestNative bad_v = breq;
+        bad_v.dq_now(0) = 5.0;  // vmax(0) == 2.0
+        const auto vres = planner.plan_braking_trajectory(bad_v);
+        EXPECT_FALSE(vres.success);
+        EXPECT_FALSE(vres.reason.empty());
+
+        // Obstacle placed directly on the braking trajectory midpoint -> must fail certification!
+        Eigen::VectorXd q_mid(4);
+        bres.trajectory.sample_single(0.5 * bres.trajectory.duration(), q_mid);
+        std::vector<gp::Vec3> bpos(static_cast<size_t>(snap->kin.num_bodies()));
+        std::vector<gp::Mat3> brot(static_cast<size_t>(snap->kin.num_bodies()));
+        snap->kin.fk_single(q_mid.data(), bpos.data(), brot.data());
+        add_box_obstacle(*world, "brake_obs", gp::Vec3(0.24, 0.24, 0.24), bpos.back());
+        const auto ores = planner.plan_braking_trajectory(breq);
+        EXPECT_FALSE(ores.success);
+        EXPECT_FALSE(ores.reason.empty());
+    }
+}
+
+TEST(MotionPlanningCpp, ToppraOnlineSafetyTimeoutCancelStalePrefixBrakeEstopAndRecovery) {
+    if (!gp::gobot_planning_has_toppra()) {
+        GTEST_SKIP() << "Built with GOB_BUILD_TOPPRA=OFF";
+    }
+
+    const Eigen::VectorXd start = (Eigen::VectorXd(4) << -0.75, -0.4, 0.8, -0.4).finished();
+    const Eigen::VectorXd goal = (Eigen::VectorXd(4) << 0.75, -0.4, 0.8, -0.4).finished();
+
+    for (const int order : {3, 5}) {
+        SCOPED_TRACE("online_safety_order=" + std::to_string(order));
+        auto world = make_upright_cup_arm_world();
+        add_box_obstacle(*world, "bg_box", gp::Vec3(0.10, 0.10, 0.10), gp::Vec3(-2.5, -2.5, 0.5));
+        gp::MotionPlannerNative planner(world);
+
+        gp::SolverConfigNative cfg;
+        cfg.waypoints = 14;
+        cfg.margin = 0.002;
+        cfg.has_world_margin = true;
+        cfg.world_margin = 0.01;
+        cfg.stop_at_endpoints = true;
+        cfg.strict_ccd = true;
+        cfg.spline_order = order;
+        cfg.retimer = gp::RetimerType::Toppra;
+        cfg.velocity_scale = 0.6;
+        cfg.acceleration_scale = 0.8;
+        cfg.jerk_scale = 0.8;
+
+        gp::MotionPlanRequestNative init_req;
+        init_req.start_q = start;
+        init_req.goal_qs = {goal};
+        init_req.config = cfg;
+        const auto init_res = planner.plan(init_req);
+        ASSERT_TRUE(init_res.success) << init_res.reason;
+
+        gp::OnlineTrajectoryExecutor exec(world, cfg);
+        const auto st_start = exec.start_trajectory(init_res);
+        ASSERT_EQ(st_start.state, gp::ExecutionState::Executing);
+        ASSERT_EQ(st_start.outcome, gp::HandoffOutcome::Committed);
+
+        const double dur = init_res.trajectory.duration();
+        const double t_now = 0.06 * dur;
+        const double t_handoff = 0.42 * dur;
+        Eigen::VectorXd q_sw(4), dq_sw(4), ddq_sw(4);
+        init_res.trajectory.sample_single(t_handoff, q_sw, &dq_sw, &ddq_sw);
+
+        gp::ReplanRequestNative base_rep;
+        base_rep.q_now = q_sw;
+        base_rep.dq_now = dq_sw;
+        if (order == 5) {
+            base_rep.has_ddq_now = true;
+            base_rep.ddq_now = ddq_sw;
+        }
+        base_rep.has_prev_traj = true;
+        base_rep.prev_traj = init_res.trajectory;
+        base_rep.has_t_on_prev = true;
+        base_rep.t_on_prev = t_handoff;
+        base_rep.config = cfg;
+
+        // 1a. Timeout discarded cleanly; remaining active trajectory still safe -> ContinuedActive.
+        {
+            gp::OnlineTrajectoryExecutor ex1a(world, cfg);
+            ASSERT_EQ(ex1a.start_trajectory(init_res).outcome, gp::HandoffOutcome::Committed);
+            gp::ReplanRequestNative to_req = base_rep;
+            to_req.time_budget_s = 1e-6;
+            const auto to_res = planner.replan(to_req);
+            EXPECT_FALSE(to_res.success);
+            EXPECT_TRUE(to_res.diagnostics.timed_out);
+            const auto step = ex1a.commit_replan(to_res, t_now, t_handoff);
+            EXPECT_EQ(step.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(step.outcome, gp::HandoffOutcome::ContinuedActive);
+            EXPECT_EQ(step.discard_reason, gp::PlanDiscardReason::TimedOut);
+        }
+
+        // 1b. Cancelled plan discarded cleanly -> ContinuedActive.
+        {
+            gp::OnlineTrajectoryExecutor ex1b(world, cfg);
+            ASSERT_EQ(ex1b.start_trajectory(init_res).outcome, gp::HandoffOutcome::Committed);
+            std::atomic<bool> cancel_flag{true};
+            const auto c_res = planner.replan(base_rep, &cancel_flag);
+            EXPECT_FALSE(c_res.success);
+            EXPECT_TRUE(c_res.diagnostics.cancelled);
+            const auto step = ex1b.commit_replan(c_res, t_now, t_handoff);
+            EXPECT_EQ(step.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(step.outcome, gp::HandoffOutcome::ContinuedActive);
+            EXPECT_EQ(step.discard_reason, gp::PlanDiscardReason::Cancelled);
+        }
+
+        // 1c. Stale world_version (world mutates while planning on older snapshot) -> strictly rejected!
+        {
+            gp::OnlineTrajectoryExecutor ex1c(world, cfg);
+            ASSERT_EQ(ex1c.start_trajectory(init_res).outcome, gp::HandoffOutcome::Committed);
+            auto old_snap = world->snapshot();
+            add_box_obstacle(*world, "far_update", gp::Vec3(0.10, 0.10, 0.10), gp::Vec3(-2.6, 2.5, 0.5));
+            const auto stale_res = planner.replan_with_snapshot(*old_snap, base_rep);
+            ASSERT_TRUE(stale_res.success) << stale_res.reason;
+            EXPECT_EQ(stale_res.world_version, old_snap->version);
+            EXPECT_NE(stale_res.world_version, world->version());
+
+            const auto step = ex1c.commit_replan(stale_res, t_now, t_handoff);
+            EXPECT_EQ(step.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(step.outcome, gp::HandoffOutcome::ContinuedActive);
+            EXPECT_EQ(step.discard_reason, gp::PlanDiscardReason::StaleWorldVersion);
+        }
+
+        // 1d. Timeout when remaining suffix beyond t_handoff is blocked (prefix [t_now, t_handoff] still clear)
+        //     -> MUST NOT continue doomed active trajectory; immediately enters certified Braking!
+        {
+            // Start executor BEFORE spawning the late obstacle so initial trajectory is genuinely certified.
+            const auto clean_init = planner.plan(init_req);
+            ASSERT_TRUE(clean_init.success) << clean_init.reason;
+            gp::OnlineTrajectoryExecutor exec_late(world, cfg);
+            ASSERT_EQ(exec_late.start_trajectory(clean_init).outcome, gp::HandoffOutcome::Committed);
+
+            auto snap = world->snapshot();
+            Eigen::VectorXd q_late(4);
+            clean_init.trajectory.sample_single(0.75 * clean_init.trajectory.duration(), q_late);
+            std::vector<gp::Vec3> bpos(static_cast<size_t>(snap->kin.num_bodies()));
+            std::vector<gp::Mat3> brot(static_cast<size_t>(snap->kin.num_bodies()));
+            snap->kin.fk_single(q_late.data(), bpos.data(), brot.data());
+            add_box_obstacle(*world, "late_suffix_wall", gp::Vec3(0.14, 0.14, 0.30), bpos.back());
+
+            gp::ReplanRequestNative to_req = base_rep;
+            to_req.time_budget_s = 1e-6;
+            const auto to_res = planner.replan(to_req);
+            EXPECT_TRUE(to_res.diagnostics.timed_out);
+            const auto step = exec_late.commit_replan(to_res, t_now, t_handoff);
+            EXPECT_TRUE(step.prefix_safe);
+            EXPECT_EQ(step.discard_reason, gp::PlanDiscardReason::TimedOut);
+            EXPECT_EQ(step.state, gp::ExecutionState::Braking);
+            EXPECT_EQ(step.outcome, gp::HandoffOutcome::EnteredBraking);
+            EXPECT_TRUE(step.braking_certified);
+
+            world->remove_obstacle("late_suffix_wall");
+        }
+
+        // 2. P1: Obstacle intrudes into [t_now, t_handoff] prefix while [t_handoff, T] stays CLEAR!
+        //    Replan from t_handoff SUCCEEDS, yet executor MUST reject handoff and enter certified Braking!
+        {
+            auto snap = world->snapshot();
+            const double t_intrude = 0.24 * dur;
+            Eigen::VectorXd q_intrude(4);
+            init_res.trajectory.sample_single(t_intrude, q_intrude);
+            std::vector<gp::Vec3> bpos(static_cast<size_t>(snap->kin.num_bodies()));
+            std::vector<gp::Mat3> brot(static_cast<size_t>(snap->kin.num_bodies()));
+            snap->kin.fk_single(q_intrude.data(), bpos.data(), brot.data());
+            add_box_obstacle(*world, "prefix_intruder", gp::Vec3(0.12, 0.12, 0.24), bpos.back());
+
+            const auto good_suffix_plan = planner.replan(base_rep);
+            ASSERT_TRUE(good_suffix_plan.success) << good_suffix_plan.reason;
+            EXPECT_EQ(good_suffix_plan.world_version, world->version());
+
+            const auto step = exec.commit_replan(good_suffix_plan, t_now, t_handoff);
+            EXPECT_FALSE(step.prefix_safe);
+            EXPECT_EQ(step.discard_reason, gp::PlanDiscardReason::UnsafeExecutionPrefix);
+            EXPECT_EQ(step.state, gp::ExecutionState::Braking);
+            EXPECT_EQ(step.outcome, gp::HandoffOutcome::EnteredBraking);
+            EXPECT_TRUE(step.braking_certified);
+            ASSERT_TRUE(exec.has_active_trajectory());
+
+            // Verify certified braking trajectory continuity, bounds, and strict_ccd!
+            Eigen::VectorXd q_at_now(4), dq_at_now(4), ddq_at_now(4);
+            init_res.trajectory.sample_single(t_now, q_at_now, &dq_at_now, &ddq_at_now);
+            const auto& brake_traj = exec.active_trajectory();
+            Eigen::VectorXd bp0(4), bv0(4), ba0(4);
+            brake_traj.sample_single(0.0, bp0, &bv0, &ba0);
+            EXPECT_LT((bp0 - q_at_now).lpNorm<Eigen::Infinity>(), 1e-8);
+            EXPECT_LT((bv0 - dq_at_now).lpNorm<Eigen::Infinity>(), 1e-8);
+            if (order == 5) {
+                EXPECT_LT((ba0 - ddq_at_now).lpNorm<Eigen::Infinity>(), 1e-8);
+            }
+            const auto vchk = gp::validate_trajectory_on_snapshot(*world->snapshot(), brake_traj, cfg);
+            EXPECT_TRUE(vchk.ok) << vchk.reason;
+            EXPECT_EQ(vchk.strict_ccd, gp::StrictCCDResult::Passed);
+        }
+
+        // 3 & 5. Advance certified braking to Stopped, clear obstacle, replan with TOPP-RA and recover!
+        {
+            int guard = 0;
+            while (exec.state() == gp::ExecutionState::Braking && guard++ < 50) {
+                const auto bstep = exec.advance_braking(0.05);
+                EXPECT_NE(bstep.state, gp::ExecutionState::EmergencyStop) << bstep.reason;
+            }
+            ASSERT_EQ(exec.state(), gp::ExecutionState::Stopped);
+            const Eigen::VectorXd q_stopped = exec.stopped_position();
+            ASSERT_EQ(q_stopped.size(), 4);
+
+            // Clear the prefix intruder and recover toward goal with TOPP-RA.
+            world->remove_obstacle("prefix_intruder");
+            gp::ReplanRequestNative rec_req;
+            rec_req.q_now = q_stopped;
+            rec_req.dq_now = Eigen::VectorXd::Zero(4);
+            if (order == 5) {
+                rec_req.has_ddq_now = true;
+                rec_req.ddq_now = Eigen::VectorXd::Zero(4);
+            }
+            rec_req.has_goal = true;
+            rec_req.goal_qs = {goal};
+            rec_req.config = cfg;
+            const auto rec_plan = planner.replan(rec_req);
+            ASSERT_TRUE(rec_plan.success) << rec_plan.reason;
+            EXPECT_EQ(rec_plan.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+
+            const auto rec_step = exec.commit_replan(rec_plan, 0.0, 0.0);
+            EXPECT_EQ(rec_step.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(rec_step.outcome, gp::HandoffOutcome::Committed);
+            EXPECT_EQ(rec_step.discard_reason, gp::PlanDiscardReason::None);
+            EXPECT_LT((exec.active_trajectory().positions.bottomRows<1>().transpose() - goal).lpNorm<Eigen::Infinity>(), 1e-6);
+        }
+
+        // 4. Uncertifiable braking -> independent latching EmergencyStop -> safe reset -> recovery!
+        {
+            const auto& active = exec.active_trajectory();
+            const double t_fast = 0.25 * active.duration();
+            Eigen::VectorXd q_fast(4), dq_fast(4), ddq_fast(4);
+            active.sample_single(t_fast, q_fast, &dq_fast, &ddq_fast);
+            auto snap = world->snapshot();
+            std::vector<gp::Vec3> bpos(static_cast<size_t>(snap->kin.num_bodies()));
+            std::vector<gp::Mat3> brot(static_cast<size_t>(snap->kin.num_bodies()));
+            snap->kin.fk_single(q_fast.data(), bpos.data(), brot.data());
+            add_box_obstacle(*world, "estop_blocker", gp::Vec3(0.28, 0.28, 0.28), bpos.back());
+
+            const auto estop_step = exec.validate_prefix_or_brake(
+                t_fast, std::min(t_fast + 0.05, active.duration()));
+            EXPECT_EQ(estop_step.state, gp::ExecutionState::EmergencyStop);
+            EXPECT_EQ(estop_step.outcome, gp::HandoffOutcome::TriggeredEmergencyStop);
+            EXPECT_FALSE(estop_step.braking_certified);
+            EXPECT_FALSE(exec.has_active_trajectory());
+            EXPECT_FALSE(estop_step.reason.empty());
+
+            // Latching check: cannot silently commit a plan or reset while settled pose is colliding.
+            const auto latch_chk = exec.commit_replan(init_res, 0.0, 0.0);
+            EXPECT_EQ(latch_chk.state, gp::ExecutionState::EmergencyStop);
+            EXPECT_EQ(latch_chk.outcome, gp::HandoffOutcome::RejectedInEmergencyStop);
+            EXPECT_EQ(latch_chk.discard_reason, gp::PlanDiscardReason::EmergencyStopLatched);
+
+            const auto bad_reset = exec.reset_from_emergency_stop(q_fast);
+            EXPECT_EQ(bad_reset.state, gp::ExecutionState::EmergencyStop);
+            EXPECT_EQ(bad_reset.outcome, gp::HandoffOutcome::RejectedInEmergencyStop);
+
+            // Clear obstacle -> explicit safe reset unlocks Stopped -> fresh plan recovers Executing!
+            world->remove_obstacle("estop_blocker");
+            const auto good_reset = exec.reset_from_emergency_stop(q_fast);
+            EXPECT_EQ(good_reset.state, gp::ExecutionState::Stopped);
+            EXPECT_EQ(good_reset.outcome, gp::HandoffOutcome::ReachedStopped);
+
+            gp::ReplanRequestNative post_req;
+            post_req.q_now = q_fast;
+            post_req.dq_now = Eigen::VectorXd::Zero(4);
+            if (order == 5) {
+                post_req.has_ddq_now = true;
+                post_req.ddq_now = Eigen::VectorXd::Zero(4);
+            }
+            post_req.has_goal = true;
+            post_req.goal_qs = {goal};
+            post_req.config = cfg;
+            const auto post_plan = planner.replan(post_req);
+            ASSERT_TRUE(post_plan.success) << post_plan.reason;
+            const auto post_step = exec.commit_replan(post_plan, 0.0, 0.0);
+            EXPECT_EQ(post_step.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(post_step.outcome, gp::HandoffOutcome::Committed);
+        }
+    }
+}
+
+TEST(MotionPlanningCpp, OnlineExecutorStartGuardsAndCandidateRecertification) {
+    if (!gp::gobot_planning_has_toppra()) {
+        GTEST_SKIP() << "Built with GOB_BUILD_TOPPRA=OFF";
+    }
+
+    const Eigen::VectorXd start = (Eigen::VectorXd(4) << -0.75, -0.4, 0.8, -0.4).finished();
+    const Eigen::VectorXd goal = (Eigen::VectorXd(4) << 0.75, -0.4, 0.8, -0.4).finished();
+
+    for (const int order : {3, 5}) {
+        SCOPED_TRACE("recert_order=" + std::to_string(order));
+        auto world = make_upright_cup_arm_world();
+        add_box_obstacle(*world, "bg_box", gp::Vec3(0.10, 0.10, 0.10), gp::Vec3(-2.5, -2.5, 0.5));
+        gp::MotionPlannerNative planner(world);
+
+        gp::SolverConfigNative cfg;
+        cfg.waypoints = 14;
+        cfg.margin = 0.002;
+        cfg.has_world_margin = true;
+        cfg.world_margin = 0.01;
+        cfg.stop_at_endpoints = true;
+        cfg.strict_ccd = true;
+        cfg.spline_order = order;
+        cfg.retimer = gp::RetimerType::Toppra;
+        cfg.velocity_scale = 0.6;
+        cfg.acceleration_scale = 0.8;
+        cfg.jerk_scale = 0.8;
+
+        gp::MotionPlanRequestNative init_req;
+        init_req.start_q = start;
+        init_req.goal_qs = {goal};
+        init_req.config = cfg;
+        const auto init_res = planner.plan(init_req);
+        ASSERT_TRUE(init_res.success) << init_res.reason;
+        const double dur = init_res.trajectory.duration();
+
+        // P1-2a: Tampered initial trajectory rejected by start_trajectory() from Idle!
+        {
+            gp::OnlineTrajectoryExecutor fresh_exec(world, cfg);
+
+            // Out-of-limits tampered position (same world_version!).
+            gp::PlanResultNative bad_pos = init_res;
+            bad_pos.trajectory.positions(2, 0) = 100.0;
+            const auto r_pos = fresh_exec.start_trajectory(bad_pos);
+            EXPECT_EQ(r_pos.state, gp::ExecutionState::Idle);
+            EXPECT_EQ(r_pos.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
+            EXPECT_FALSE(fresh_exec.has_active_trajectory());
+
+            // Mismatched spline_order.
+            gp::PlanResultNative bad_ord = init_res;
+            bad_ord.trajectory.spline_order = (order == 5) ? 3 : 5;
+            const auto r_ord = fresh_exec.start_trajectory(bad_ord);
+            EXPECT_EQ(r_ord.state, gp::ExecutionState::Idle);
+            EXPECT_EQ(r_ord.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
+
+            // Non-monotonic timestamps.
+            gp::PlanResultNative bad_t = init_res;
+            bad_t.trajectory.times(2) = bad_t.trajectory.times(1) - 0.01;
+            const auto r_t = fresh_exec.start_trajectory(bad_t);
+            EXPECT_EQ(r_t.state, gp::ExecutionState::Idle);
+            EXPECT_EQ(r_t.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
+
+            // Non-finite velocity.
+            gp::PlanResultNative bad_nan = init_res;
+            bad_nan.trajectory.velocities(1, 0) = std::numeric_limits<double>::quiet_NaN();
+            const auto r_nan = fresh_exec.start_trajectory(bad_nan);
+            EXPECT_EQ(r_nan.state, gp::ExecutionState::Idle);
+            EXPECT_EQ(r_nan.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
+
+            // Spoofed world_version on colliding trajectory.
+            auto snap = world->snapshot();
+            Eigen::VectorXd q_mid(4);
+            init_res.trajectory.sample_single(0.5 * dur, q_mid);
+            std::vector<gp::Vec3> bpos(static_cast<size_t>(snap->kin.num_bodies()));
+            std::vector<gp::Mat3> brot(static_cast<size_t>(snap->kin.num_bodies()));
+            snap->kin.fk_single(q_mid.data(), bpos.data(), brot.data());
+            add_box_obstacle(*world, "spoof_wall", gp::Vec3(0.18, 0.18, 0.30), bpos.back());
+
+            gp::PlanResultNative spoofed = init_res;
+            spoofed.world_version = world->version();
+            const auto r_col = fresh_exec.start_trajectory(spoofed);
+            EXPECT_EQ(r_col.state, gp::ExecutionState::Idle);
+            EXPECT_EQ(r_col.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
+            EXPECT_FALSE(fresh_exec.has_active_trajectory());
+
+            world->remove_obstacle("spoof_wall");
+        }
+
+        // Re-plan cleanly after removing spoof_wall so world_version matches.
+        const auto clean_init = planner.plan(init_req);
+        ASSERT_TRUE(clean_init.success) << clean_init.reason;
+        const double cdur = clean_init.trajectory.duration();
+
+        gp::OnlineTrajectoryExecutor exec(world, cfg);
+        ASSERT_EQ(exec.start_trajectory(clean_init).outcome, gp::HandoffOutcome::Committed);
+
+        // P1-1: Calling start_trajectory() while Executing MUST be rejected (cannot teleport back to t=0)!
+        const double t_now = 0.06 * cdur;
+        const double t_sw = 0.65 * cdur;
+        Eigen::VectorXd q_sw(4), dq_sw(4), ddq_sw(4);
+        clean_init.trajectory.sample_single(t_sw, q_sw, &dq_sw, &ddq_sw);
+        {
+            gp::ReplanRequestNative to_req;
+            to_req.q_now = q_sw;
+            to_req.dq_now = dq_sw;
+            if (order == 5) {
+                to_req.has_ddq_now = true;
+                to_req.ddq_now = ddq_sw;
+            }
+            to_req.has_prev_traj = true;
+            to_req.prev_traj = clean_init.trajectory;
+            to_req.has_t_on_prev = true;
+            to_req.t_on_prev = t_sw;
+            to_req.config = cfg;
+            to_req.time_budget_s = 1e-6;
+            const auto to_res = planner.replan(to_req);
+            const auto st_to = exec.commit_replan(to_res, t_now, t_sw);
+            ASSERT_EQ(st_to.outcome, gp::HandoffOutcome::ContinuedActive);
+            ASSERT_NEAR(exec.t_on_active(), t_sw, 1e-12);
+
+            const auto st_restart = exec.start_trajectory(clean_init);
+            EXPECT_EQ(st_restart.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(st_restart.outcome, gp::HandoffOutcome::ContinuedActive);
+            EXPECT_EQ(st_restart.discard_reason, gp::PlanDiscardReason::InvalidExecutorState);
+            EXPECT_FALSE(st_restart.prefix_safe);
+            EXPECT_NEAR(exec.t_on_active(), t_sw, 1e-12);
+
+            // P1 (time monotonicity) + P2 (prefix_safe == false when rejected without prefix certification):
+            const auto st_rewind = exec.commit_replan(clean_init, 0.0, 0.0);
+            EXPECT_EQ(st_rewind.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(st_rewind.outcome, gp::HandoffOutcome::ContinuedActive);
+            EXPECT_EQ(st_rewind.discard_reason, gp::PlanDiscardReason::InvalidExecutionTime);
+            EXPECT_FALSE(st_rewind.prefix_safe);
+            EXPECT_NEAR(exec.t_on_active(), t_sw, 1e-12);
+            EXPECT_EQ(exec.active_trajectory().num_waypoints(), clean_init.trajectory.num_waypoints());
+
+            const auto st_rewind_partial = exec.commit_replan(clean_init, 0.30 * cdur, t_sw);
+            EXPECT_EQ(st_rewind_partial.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(st_rewind_partial.outcome, gp::HandoffOutcome::ContinuedActive);
+            EXPECT_EQ(st_rewind_partial.discard_reason, gp::PlanDiscardReason::InvalidExecutionTime);
+            EXPECT_FALSE(st_rewind_partial.prefix_safe);
+            EXPECT_NEAR(exec.t_on_active(), t_sw, 1e-12);
+
+            const auto st_pref_rewind = exec.validate_prefix_or_brake(0.0, 0.05);
+            EXPECT_EQ(st_pref_rewind.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(st_pref_rewind.outcome, gp::HandoffOutcome::ContinuedActive);
+            EXPECT_EQ(st_pref_rewind.discard_reason, gp::PlanDiscardReason::InvalidExecutionTime);
+            EXPECT_FALSE(st_pref_rewind.prefix_safe);
+            EXPECT_NEAR(exec.t_on_active(), t_sw, 1e-12);
+        }
+
+        // P1-2b: Tampered candidate in commit_replan() rejected (ContinuedActive when old suffix safe,
+        //        EnteredBraking when old suffix is blocked, TriggeredEmergencyStop when braking fails).
+        gp::OnlineTrajectoryExecutor exec_tamp(world, cfg);
+        ASSERT_EQ(exec_tamp.start_trajectory(clean_init).outcome, gp::HandoffOutcome::Committed);
+        {
+            const double t_a = 0.06 * cdur;
+            const double t_b = 0.22 * cdur;
+            const double t_c = 0.38 * cdur;
+            Eigen::VectorXd qb(4), dqb(4), ddqb(4);
+            clean_init.trajectory.sample_single(t_b, qb, &dqb, &ddqb);
+
+            gp::ReplanRequestNative rreq;
+            rreq.q_now = qb;
+            rreq.dq_now = dqb;
+            if (order == 5) {
+                rreq.has_ddq_now = true;
+                rreq.ddq_now = ddqb;
+            }
+            rreq.has_prev_traj = true;
+            rreq.prev_traj = clean_init.trajectory;
+            rreq.has_t_on_prev = true;
+            rreq.t_on_prev = t_b;
+            rreq.config = cfg;
+            const auto valid_rep = planner.replan(rreq);
+            ASSERT_TRUE(valid_rep.success) << valid_rep.reason;
+
+            gp::PlanResultNative bad_rep = valid_rep;
+            bad_rep.trajectory.positions(2, 0) = 100.0;
+            const auto st_bad_safe = exec_tamp.commit_replan(bad_rep, t_a, t_b);
+            EXPECT_EQ(st_bad_safe.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(st_bad_safe.outcome, gp::HandoffOutcome::ContinuedActive);
+            EXPECT_EQ(st_bad_safe.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
+
+            // Now block remaining suffix beyond t_c while keeping [t_b, t_c] prefix safe ->
+            // tampered candidate rejected AND executor immediately transitions to certified Braking!
+            auto snap = world->snapshot();
+            Eigen::VectorXd q_late(4);
+            clean_init.trajectory.sample_single(0.80 * cdur, q_late);
+            std::vector<gp::Vec3> bpos(static_cast<size_t>(snap->kin.num_bodies()));
+            std::vector<gp::Mat3> brot(static_cast<size_t>(snap->kin.num_bodies()));
+            snap->kin.fk_single(q_late.data(), bpos.data(), brot.data());
+            add_box_obstacle(*world, "tamper_suffix_wall", gp::Vec3(0.14, 0.14, 0.30), bpos.back());
+
+            bad_rep.world_version = world->version();
+            const auto st_bad_brake = exec_tamp.commit_replan(bad_rep, t_b, t_c);
+            EXPECT_TRUE(st_bad_brake.prefix_safe);
+            EXPECT_EQ(st_bad_brake.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
+            EXPECT_EQ(st_bad_brake.state, gp::ExecutionState::Braking);
+            EXPECT_EQ(st_bad_brake.outcome, gp::HandoffOutcome::EnteredBraking);
+            EXPECT_TRUE(st_bad_brake.braking_certified);
+
+            // P1-1: Calling start_trajectory() while Braking MUST be rejected!
+            const auto st_brk_restart = exec_tamp.start_trajectory(clean_init);
+            EXPECT_EQ(st_brk_restart.state, gp::ExecutionState::Braking);
+            EXPECT_EQ(st_brk_restart.outcome, gp::HandoffOutcome::ContinuedBraking);
+            EXPECT_EQ(st_brk_restart.discard_reason, gp::PlanDiscardReason::InvalidExecutorState);
+
+            // P1 (braking time monotonicity): advance braking once, then verify stale/regressed
+            // commit_replan() and validate_prefix_or_brake() are BOTH rejected with InvalidExecutionTime!
+            const double bdur = exec_tamp.active_trajectory().duration();
+            if (bdur > 0.04) {
+                const double step_b = std::min(0.03, 0.4 * bdur);
+                const auto st_adv = exec_tamp.advance_braking(step_b);
+                ASSERT_EQ(st_adv.state, gp::ExecutionState::Braking);
+                const double t_brk_cur = exec_tamp.t_on_active();
+                ASSERT_GT(t_brk_cur, 0.0);
+
+                const auto st_brk_rewind = exec_tamp.commit_replan(clean_init, 0.0, 0.5 * t_brk_cur);
+                EXPECT_EQ(st_brk_rewind.state, gp::ExecutionState::Braking);
+                EXPECT_EQ(st_brk_rewind.outcome, gp::HandoffOutcome::ContinuedBraking);
+                EXPECT_EQ(st_brk_rewind.discard_reason, gp::PlanDiscardReason::InvalidExecutionTime);
+                EXPECT_FALSE(st_brk_rewind.prefix_safe);
+                EXPECT_TRUE(st_brk_rewind.braking_certified);
+                EXPECT_NEAR(exec_tamp.t_on_active(), t_brk_cur, 1e-12);
+
+                const auto st_brk_pref_rewind = exec_tamp.validate_prefix_or_brake(0.0, 0.5 * t_brk_cur);
+                EXPECT_EQ(st_brk_pref_rewind.state, gp::ExecutionState::Braking);
+                EXPECT_EQ(st_brk_pref_rewind.outcome, gp::HandoffOutcome::ContinuedBraking);
+                EXPECT_EQ(st_brk_pref_rewind.discard_reason, gp::PlanDiscardReason::InvalidExecutionTime);
+                EXPECT_FALSE(st_brk_pref_rewind.prefix_safe);
+                EXPECT_TRUE(st_brk_pref_rewind.braking_certified);
+                EXPECT_NEAR(exec_tamp.t_on_active(), t_brk_cur, 1e-12);
+
+                // Monotonic commit_replan() while Braking advances cleanly without error.
+                const double next_tb = std::min(t_brk_cur + 0.02, bdur);
+                const auto st_brk_fwd = exec_tamp.commit_replan(clean_init, t_brk_cur, next_tb);
+                EXPECT_NE(st_brk_fwd.state, gp::ExecutionState::EmergencyStop);
+                EXPECT_EQ(st_brk_fwd.discard_reason, gp::PlanDiscardReason::None);
+                EXPECT_NEAR(exec_tamp.t_on_active(), next_tb, 1e-12);
+            }
+
+            // Finish braking to Stopped.
+            int guard = 0;
+            while (exec_tamp.state() == gp::ExecutionState::Braking && guard++ < 60) {
+                ASSERT_NE(exec_tamp.advance_braking(0.05).state, gp::ExecutionState::EmergencyStop);
+            }
+            ASSERT_EQ(exec_tamp.state(), gp::ExecutionState::Stopped);
+            world->remove_obstacle("tamper_suffix_wall");
+
+            // P1-1: Calling start_trajectory() from Stopped with a discontinuous start_q MUST be rejected!
+            const auto fresh_from_start = planner.plan(init_req);
+            ASSERT_TRUE(fresh_from_start.success);
+            const auto st_disc = exec_tamp.start_trajectory(fresh_from_start);
+            EXPECT_EQ(st_disc.state, gp::ExecutionState::Stopped);
+            EXPECT_EQ(st_disc.discard_reason, gp::PlanDiscardReason::HandoffDiscontinuity);
+            EXPECT_GT(st_disc.max_pos_jump, 1e-3);
+
+            // Calling start_trajectory() from Stopped with a certified plan from (q_stopped, 0[, 0]) succeeds!
+            gp::MotionPlanRequestNative from_stop_req = init_req;
+            from_stop_req.start_q = exec_tamp.stopped_position();
+            const auto from_stop_plan = planner.plan(from_stop_req);
+            ASSERT_TRUE(from_stop_plan.success) << from_stop_plan.reason;
+            const auto st_ok_start = exec_tamp.start_trajectory(from_stop_plan);
+            EXPECT_EQ(st_ok_start.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(st_ok_start.outcome, gp::HandoffOutcome::Committed);
+            EXPECT_EQ(st_ok_start.discard_reason, gp::PlanDiscardReason::None);
+        }
+
+        // P1-2c: Tampered candidate when old suffix is blocked AND braking fails -> EmergencyStop!
+        {
+            const auto& cur = exec_tamp.active_trajectory();
+            const double t_fast = 0.25 * cur.duration();
+            Eigen::VectorXd q_fast(4);
+            cur.sample_single(t_fast, q_fast);
+            auto snap = world->snapshot();
+            std::vector<gp::Vec3> bpos(static_cast<size_t>(snap->kin.num_bodies()));
+            std::vector<gp::Mat3> brot(static_cast<size_t>(snap->kin.num_bodies()));
+            snap->kin.fk_single(q_fast.data(), bpos.data(), brot.data());
+            add_box_obstacle(*world, "tamper_estop_wall", gp::Vec3(0.28, 0.28, 0.28), bpos.back());
+
+            gp::PlanResultNative bad_cand = clean_init;
+            bad_cand.world_version = world->version();
+            bad_cand.trajectory.positions(2, 0) = 100.0;
+            const auto st_es = exec_tamp.commit_replan(bad_cand, t_fast, std::min(t_fast + 0.05, cur.duration()));
+            EXPECT_EQ(st_es.state, gp::ExecutionState::EmergencyStop);
+            EXPECT_EQ(st_es.outcome, gp::HandoffOutcome::TriggeredEmergencyStop);
+            EXPECT_FALSE(st_es.braking_certified);
+            EXPECT_FALSE(exec_tamp.has_active_trajectory());
+        }
+    }
+}
+
+TEST(MotionPlanningCpp, ToppraOnline20HzStagedTimingAndMultiScenarioStress) {
+    if (!gp::gobot_planning_has_toppra()) {
+        GTEST_SKIP() << "Built with GOB_BUILD_TOPPRA=OFF";
+    }
+
+    using SteadyClock = std::chrono::steady_clock;
+    auto elapsed_ms = [](SteadyClock::time_point t0) {
+        return std::chrono::duration<double, std::milli>(SteadyClock::now() - t0).count();
+    };
+    auto percentile = [](std::vector<double> vals, double p) {
+        if (vals.empty()) return 0.0;
+        std::sort(vals.begin(), vals.end());
+        const double idx = (p / 100.0) * static_cast<double>(vals.size() - 1);
+        const size_t lo = static_cast<size_t>(std::floor(idx));
+        const size_t hi = std::min(vals.size() - 1, lo + 1);
+        const double frac = idx - static_cast<double>(lo);
+        return vals[lo] * (1.0 - frac) + vals[hi] * frac;
+    };
+
+    const Eigen::VectorXd start = (Eigen::VectorXd(4) << -0.75, -0.4, 0.8, -0.4).finished();
+    const Eigen::VectorXd goal = (Eigen::VectorXd(4) << 0.75, -0.4, 0.8, -0.4).finished();
+    constexpr double dt_tick = 0.05;  // 20 Hz (50 ms budget)
+
+    for (const int order : {3, 5}) {
+        SCOPED_TRACE("stress_20hz_order=" + std::to_string(order));
+        auto world = make_upright_cup_arm_world();
+        add_box_obstacle(*world, "bg_box", gp::Vec3(0.10, 0.10, 0.10), gp::Vec3(-2.5, -2.5, 0.5));
+        add_box_obstacle(*world, "bg_beacon", gp::Vec3(0.08, 0.08, 0.08), gp::Vec3(-2.6, 2.4, 0.5));
+        gp::MotionPlannerNative planner(world);
+
+        gp::SolverConfigNative cfg;
+        cfg.waypoints = 14;
+        cfg.margin = 0.002;
+        cfg.has_world_margin = true;
+        cfg.world_margin = 0.01;
+        cfg.stop_at_endpoints = true;
+        cfg.strict_ccd = true;
+        cfg.spline_order = order;
+        cfg.retimer = gp::RetimerType::Toppra;
+        cfg.velocity_scale = 0.6;
+        cfg.acceleration_scale = 0.8;
+        cfg.jerk_scale = 0.8;
+
+        gp::MotionPlanRequestNative init_req;
+        init_req.start_q = start;
+        init_req.goal_qs = {goal};
+        init_req.config = cfg;
+        const auto init_res = planner.plan(init_req);
+        ASSERT_TRUE(init_res.success) << init_res.reason;
+
+        // 1. Staged timing invariants + microsecond-sliver quintic braking slice regression:
+        //    advancing a certified braking trajectory right across (knot + 2e-5 s) must never
+        //    fail with spurious 60*ulp/h^3 jerk cancellation!
+        {
+            gp::OnlineTrajectoryExecutor ex_brk(world, cfg);
+            const auto st0 = ex_brk.start_trajectory(init_res);
+            ASSERT_EQ(st0.outcome, gp::HandoffOutcome::Committed);
+            EXPECT_GT(st0.candidate_certify_ms, 0.0);
+            EXPECT_GE(st0.total_ms, st0.candidate_certify_ms - 1e-3);
+
+            Eigen::VectorXd q_m(4), dq_m(4), ddq_m(4);
+            init_res.trajectory.sample_single(0.35 * init_res.trajectory.duration(), q_m, &dq_m, &ddq_m);
+            const auto st_b = ex_brk.trigger_braking(q_m, dq_m, (order == 5) ? &ddq_m : nullptr);
+            ASSERT_EQ(st_b.state, gp::ExecutionState::Braking);
+            ASSERT_TRUE(st_b.braking_certified);
+            EXPECT_GT(st_b.braking_certify_ms, 0.0);
+            EXPECT_GE(st_b.total_ms, st_b.braking_certify_ms - 1e-3);
+
+            const auto& btr = ex_brk.active_trajectory();
+            ASSERT_GE(btr.num_waypoints(), 2);
+            // Force a 20-microsecond sliver right past an interior knot if present, then finish to rest.
+            if (btr.num_waypoints() >= 3 && btr.times(1) + 2e-5 < btr.duration()) {
+                const auto st_sliver = ex_brk.advance_braking(btr.times(1) + 2e-5);
+                EXPECT_NE(st_sliver.state, gp::ExecutionState::EmergencyStop) << st_sliver.reason;
+                EXPECT_EQ(st_sliver.outcome, gp::HandoffOutcome::ContinuedBraking) << st_sliver.reason;
+                EXPECT_GT(st_sliver.prefix_validate_ms, 0.0);
+                EXPECT_EQ(st_sliver.braking_certify_ms, 0.0);
+            }
+            int guard = 0;
+            while (ex_brk.state() == gp::ExecutionState::Braking && guard++ < 60) {
+                const auto st_adv = ex_brk.advance_braking(dt_tick);
+                EXPECT_NE(st_adv.state, gp::ExecutionState::EmergencyStop) << st_adv.reason;
+                EXPECT_TRUE(std::isfinite(st_adv.prefix_validate_ms) && st_adv.prefix_validate_ms >= 0.0);
+                EXPECT_GE(st_adv.total_ms, st_adv.prefix_validate_ms - 1e-3);
+            }
+            EXPECT_EQ(ex_brk.state(), gp::ExecutionState::Stopped);
+        }
+
+        // 2. Scenario 1 (Static continuous replanning) + Scenario 3 (High-frequency concurrent version
+        //    updates) + Scenario 4 (Forced timeouts & cooperative cancellation) + Scenario 5 (Multi-cycle
+        //    brake -> Stopped -> recover + E-stop latch/reset) at 20 Hz with full certification timing.
+        {
+            gp::OnlineTrajectoryExecutor exec(world, cfg);
+            ASSERT_EQ(exec.start_trajectory(init_res).outcome, gp::HandoffOutcome::Committed);
+
+            std::vector<double> full_tick_ms;
+            std::vector<double> prefix_ms_vals;
+            std::vector<double> cert_ms_vals;
+            double max_pj = 0.0, max_vj = 0.0, max_aj = 0.0;
+            int stale_discards = 0;
+            int stale_commits = 0;
+            int timeout_discards = 0;
+            int cancel_discards = 0;
+            int fresh_commits = 0;
+            int reused_commits = 0;
+
+            auto make_pos_frame = [](const gp::Vec3& p) {
+                gp::Frame f = gp::Frame::Zero();
+                f.leftCols<3>() = gp::Mat3::Identity();
+                f.col(3) = p;
+                return f;
+            };
+            // Background mutator bumping world_version at ~200 Hz during the high-freq window.
+            std::atomic<bool> stop_bg{false};
+            std::atomic<int> bg_bumps{0};
+            std::thread bg_thread([&]() {
+                int i = 0;
+                while (!stop_bg.load(std::memory_order_relaxed)) {
+                    const double dy = 0.02 * std::sin(0.15 * static_cast<double>(i++));
+                    world->update_obstacle_pose("bg_beacon", make_pos_frame(gp::Vec3(-2.6, 2.4 + dy, 0.5)));
+                    bg_bumps.fetch_add(1, std::memory_order_relaxed);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            });
+
+            bool reached = false;
+            for (int tick = 0; tick < 120; ++tick) {
+                const auto t_tick0 = SteadyClock::now();
+                const auto& cur = exec.active_trajectory();
+                const double t_now = exec.t_on_active();
+                const double t_sw = std::min(t_now + dt_tick, cur.duration());
+                Eigen::VectorXd q_sw(4), dq_sw(4), ddq_sw(4);
+                cur.sample_single(t_sw, q_sw, &dq_sw, &ddq_sw);
+
+                gp::ReplanRequestNative rreq;
+                rreq.q_now = q_sw;
+                rreq.dq_now = dq_sw;
+                if (order == 5) {
+                    rreq.has_ddq_now = true;
+                    rreq.ddq_now = ddq_sw;
+                }
+                rreq.has_prev_traj = true;
+                rreq.prev_traj = cur;
+                rreq.has_t_on_prev = true;
+                rreq.t_on_prev = t_sw;
+                rreq.has_goal = true;
+                rreq.goal_qs = {goal};
+                rreq.reuse_if_valid = !(tick > 0 && (tick % 5 == 0) && tick <= 25 && (cur.duration() - t_sw) > 0.25);
+                rreq.time_budget_s = (tick == 2 || tick == 10) ? 1e-6 : 0.034;
+                rreq.config = cfg;
+
+                std::atomic<bool> cancel_tok{tick == 4 || tick == 14};
+                const auto rres = planner.replan(rreq, &cancel_tok);
+                if (tick == 6 || tick == 12) {
+                    // Deterministic stale version bump between replan() and commit_replan().
+                    world->update_obstacle_pose("bg_beacon", make_pos_frame(gp::Vec3(-2.58, 2.42, 0.5)));
+                }
+                const auto step = exec.commit_replan(rres, t_now, t_sw);
+                const double tot_ms = elapsed_ms(t_tick0);
+                full_tick_ms.push_back(tot_ms);
+                prefix_ms_vals.push_back(step.prefix_validate_ms);
+                if (step.candidate_certify_ms > 0.0) cert_ms_vals.push_back(step.candidate_certify_ms);
+
+                EXPECT_GE(step.total_ms, step.prefix_validate_ms + step.candidate_certify_ms +
+                                         step.suffix_validate_ms + step.braking_certify_ms - 1e-2);
+                if (rres.success && rres.world_version != step.world_version &&
+                    step.outcome == gp::HandoffOutcome::Committed) {
+                    ++stale_commits;
+                }
+                if (step.discard_reason == gp::PlanDiscardReason::StaleWorldVersion) ++stale_discards;
+                if (step.discard_reason == gp::PlanDiscardReason::TimedOut) ++timeout_discards;
+                if (step.discard_reason == gp::PlanDiscardReason::Cancelled) ++cancel_discards;
+                if (step.outcome == gp::HandoffOutcome::Committed) {
+                    max_pj = std::max(max_pj, step.max_pos_jump);
+                    max_vj = std::max(max_vj, step.max_vel_jump);
+                    if (order == 5) max_aj = std::max(max_aj, step.max_acc_jump);
+                    if (rres.diagnostics.seed_strategy == "reused_prev") ++reused_commits;
+                    else ++fresh_commits;
+                }
+
+                Eigen::VectorXd q_end(4), dq_end(4);
+                exec.active_trajectory().sample_single(exec.t_on_active(), q_end, &dq_end);
+                if ((q_end - goal).norm() < 1e-3 && dq_end.norm() < 1e-3) {
+                    reached = true;
+                    break;
+                }
+            }
+            stop_bg.store(true, std::memory_order_relaxed);
+            bg_thread.join();
+
+            EXPECT_TRUE(reached);
+            EXPECT_EQ(stale_commits, 0);
+            EXPECT_GT(bg_bumps.load(), 0);
+            EXPECT_GE(stale_discards, 2);
+            EXPECT_GE(timeout_discards, 2);
+            EXPECT_GE(cancel_discards, 2);
+            EXPECT_GT(reused_commits + fresh_commits, 0);
+            EXPECT_LE(max_pj, 1e-6);
+            EXPECT_LE(max_vj, 1e-5);
+            if (order == 5) EXPECT_LE(max_aj, 1e-4);
+            EXPECT_LT(percentile(full_tick_ms, 95.0), 50.0);
+            EXPECT_GT(percentile(prefix_ms_vals, 50.0), 0.0);
+        }
+
+        // 3. Multi-cycle Brake -> Stopped -> Recover (3 cycles) + EmergencyStop -> Reset -> Recover.
+        {
+            gp::MotionPlanRequestNative req_ab = init_req;
+            gp::MotionPlanRequestNative req_ba = init_req;
+            req_ba.start_q = goal;
+            req_ba.goal_qs = {start};
+            const auto plan_ab = planner.plan(req_ab);
+            const auto plan_ba = planner.plan(req_ba);
+            ASSERT_TRUE(plan_ab.success && plan_ba.success);
+
+            gp::OnlineTrajectoryExecutor ex_cyc(world, cfg);
+            ASSERT_EQ(ex_cyc.start_trajectory(plan_ab).outcome, gp::HandoffOutcome::Committed);
+            Eigen::VectorXd target = goal;
+            int brake_cycles = 0;
+            int recoveries = 0;
+            for (int c = 0; c < 3; ++c) {
+                const auto& cur = ex_cyc.active_trajectory();
+                const double t_now = std::min(0.15 * cur.duration(), cur.duration());
+                Eigen::VectorXd q_now(4), dq_now(4), ddq_now(4);
+                cur.sample_single(t_now, q_now, &dq_now, &ddq_now);
+                const auto st_b = ex_cyc.trigger_braking(q_now, dq_now, (order == 5) ? &ddq_now : nullptr);
+                ASSERT_EQ(st_b.state, gp::ExecutionState::Braking) << st_b.reason;
+                ASSERT_TRUE(st_b.braking_certified);
+                int guard = 0;
+                while (ex_cyc.state() == gp::ExecutionState::Braking && guard++ < 80) {
+                    const auto st_a = ex_cyc.advance_braking(dt_tick);
+                    ASSERT_NE(st_a.state, gp::ExecutionState::EmergencyStop) << st_a.reason;
+                }
+                ASSERT_EQ(ex_cyc.state(), gp::ExecutionState::Stopped);
+                ++brake_cycles;
+
+                target = ((c % 2) == 0) ? goal : start;
+                gp::MotionPlanRequestNative rec_req = init_req;
+                rec_req.start_q = ex_cyc.stopped_position();
+                rec_req.goal_qs = {target};
+                const auto rec_plan = planner.plan(rec_req);
+                ASSERT_TRUE(rec_plan.success) << rec_plan.reason;
+                const auto st_rec = ex_cyc.commit_replan(rec_plan, 0.0, 0.0);
+                ASSERT_EQ(st_rec.state, gp::ExecutionState::Executing) << st_rec.reason;
+                ASSERT_EQ(st_rec.outcome, gp::HandoffOutcome::Committed);
+                EXPECT_LE(st_rec.max_pos_jump, 1e-6);
+                EXPECT_LE(st_rec.max_vel_jump, 1e-5);
+                if (order == 5) EXPECT_LE(st_rec.max_acc_jump, 1e-4);
+                ++recoveries;
+            }
+            EXPECT_EQ(brake_cycles, 3);
+            EXPECT_EQ(recoveries, 3);
+        }
+
+        // 4. Verify deadline / cancellation propagation directly inside retime_candidate_toppra().
+        {
+            const Eigen::VectorXd vmax = world->snapshot()->kin.velocity_limit() * cfg.velocity_scale;
+            const Eigen::VectorXd amax = world->snapshot()->kin.acceleration_limit() * cfg.acceleration_scale;
+            const Eigen::VectorXd jmax = world->snapshot()->kin.jerk_limit() * cfg.jerk_scale;
+            const Eigen::VectorXd& lo = world->snapshot()->kin.lower();
+            const Eigen::VectorXd& hi = world->snapshot()->kin.upper();
+            Eigen::VectorXd v0(4), a0(4);
+            init_res.trajectory.sample_single(0.2 * init_res.trajectory.duration(), v0, &v0, &a0);
+
+            std::atomic<bool> cancel_now{true};
+            const auto out_c = gp::retime_candidate_toppra(
+                init_res.trajectory.positions, vmax, amax, true, nullptr, &jmax, order, &lo, &hi,
+                &v0, (order == 5) ? &a0 : nullptr, nullptr, &cancel_now);
+            EXPECT_TRUE(out_c.cancelled);
+            EXPECT_FALSE(out_c.head_feasible);
+
+            const auto expired = SteadyClock::now() - std::chrono::milliseconds(1);
+            const auto out_t = gp::retime_candidate_toppra(
+                init_res.trajectory.positions, vmax, amax, true, nullptr, &jmax, order, &lo, &hi,
+                &v0, (order == 5) ? &a0 : nullptr, &expired, nullptr);
+            EXPECT_TRUE(out_t.timed_out);
+            EXPECT_FALSE(out_t.head_feasible);
+        }
+
+        // 5. P1/P2: Real wall-clock > 50 ms computation overrun late-handoff verification.
+        //    Candidate targets scheduled t_sw = t_plan_start + 50 ms, then sleeps 65 ms in real
+        //    wall-clock time so the robot reaches t_actual > t_sw. Callers MUST pass live t_actual
+        //    as t_now (commit_replan(cand, t_actual, t_actual) or (t_actual, t_next)) so any
+        //    triggered braking starts strictly from the live state at t_actual with zero jump!
+        {
+            const auto fresh_init = planner.plan(init_req);
+            ASSERT_TRUE(fresh_init.success) << fresh_init.reason;
+            gp::OnlineTrajectoryExecutor ex_late(world, cfg);
+            ASSERT_EQ(ex_late.start_trajectory(fresh_init).outcome, gp::HandoffOutcome::Committed);
+            const double dur = fresh_init.trajectory.duration();
+
+            // 5a. Real > 50 ms delay with safe remaining suffix -> HandoffDiscontinuity + ContinuedActive.
+            const double t_plan1 = 0.12 * dur;
+            const double t_sw1 = std::min(t_plan1 + dt_tick, dur);
+            Eigen::VectorXd q_sw1(4), dq_sw1(4), ddq_sw1(4);
+            fresh_init.trajectory.sample_single(t_sw1, q_sw1, &dq_sw1, &ddq_sw1);
+            gp::ReplanRequestNative late_req;
+            late_req.q_now = q_sw1;
+            late_req.dq_now = dq_sw1;
+            if (order == 5) {
+                late_req.has_ddq_now = true;
+                late_req.ddq_now = ddq_sw1;
+            }
+            late_req.has_prev_traj = true;
+            late_req.prev_traj = fresh_init.trajectory;
+            late_req.has_t_on_prev = true;
+            late_req.t_on_prev = t_sw1;
+            late_req.config = cfg;
+
+            const auto t_wall0 = SteadyClock::now();
+            const auto late_cand = planner.replan(late_req);
+            ASSERT_TRUE(late_cand.success) << late_cand.reason;
+            std::this_thread::sleep_for(std::chrono::milliseconds(65));
+            const double dt_actual = std::chrono::duration<double>(SteadyClock::now() - t_wall0).count();
+            ASSERT_GT(dt_actual, dt_tick);
+            const double t_actual1 = std::min(t_plan1 + dt_actual, dur);
+            ASSERT_GT(t_actual1, t_sw1 + 1e-3);
+
+            const auto st_late_safe = ex_late.commit_replan(late_cand, t_actual1, t_actual1);
+            EXPECT_EQ(st_late_safe.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(st_late_safe.outcome, gp::HandoffOutcome::ContinuedActive);
+            EXPECT_EQ(st_late_safe.discard_reason, gp::PlanDiscardReason::HandoffDiscontinuity);
+            EXPECT_TRUE(st_late_safe.prefix_safe);
+            EXPECT_GT(st_late_safe.max_pos_jump, 1e-4);
+            EXPECT_NEAR(ex_late.t_on_active(), t_actual1, 1e-12);
+
+            // Backdating the same late candidate to (t_plan1, t_sw1) after t_on_active moved to t_actual1 is blocked!
+            const auto st_back = ex_late.commit_replan(late_cand, t_plan1, t_sw1);
+            EXPECT_EQ(st_back.state, gp::ExecutionState::Executing);
+            EXPECT_EQ(st_back.outcome, gp::HandoffOutcome::ContinuedActive);
+            EXPECT_EQ(st_back.discard_reason, gp::PlanDiscardReason::InvalidExecutionTime);
+            EXPECT_FALSE(st_back.prefix_safe);
+            EXPECT_NEAR(ex_late.t_on_active(), t_actual1, 1e-12);
+
+            // 5b. Real > 50 ms delay while an obstacle blocks downstream suffix -> Braking from live t_actual2!
+            const double t_plan2 = ex_late.t_on_active();
+            const double t_sw2 = std::min(t_plan2 + dt_tick, dur);
+            Eigen::VectorXd q_sw2(4), dq_sw2(4), ddq_sw2(4);
+            fresh_init.trajectory.sample_single(t_sw2, q_sw2, &dq_sw2, &ddq_sw2);
+            late_req.q_now = q_sw2;
+            late_req.dq_now = dq_sw2;
+            if (order == 5) late_req.ddq_now = ddq_sw2;
+            late_req.t_on_prev = t_sw2;
+
+            const auto t_wall1 = SteadyClock::now();
+            auto late_cand2 = planner.replan(late_req);
+            ASSERT_TRUE(late_cand2.success) << late_cand2.reason;
+            std::this_thread::sleep_for(std::chrono::milliseconds(65));
+            auto snap = world->snapshot();
+            Eigen::VectorXd q_down(4);
+            fresh_init.trajectory.sample_single(std::min(0.88 * dur, dur - 0.04), q_down);
+            std::vector<gp::Vec3> bpos(static_cast<size_t>(snap->kin.num_bodies()));
+            std::vector<gp::Mat3> brot(static_cast<size_t>(snap->kin.num_bodies()));
+            snap->kin.fk_single(q_down.data(), bpos.data(), brot.data());
+            add_box_obstacle(*world, "wallclock_late_wall", gp::Vec3(0.14, 0.14, 0.30), bpos.back());
+            const double dt_actual2 = std::chrono::duration<double>(SteadyClock::now() - t_wall1).count();
+            const double t_actual2 = std::min(t_plan2 + dt_actual2, dur);
+
+            Eigen::VectorXd q_live2(4), dq_live2(4), ddq_live2(4);
+            fresh_init.trajectory.sample_single(t_actual2, q_live2, &dq_live2, &ddq_live2);
+            const auto st_late_brk = ex_late.commit_replan(late_cand2, t_actual2, t_actual2);
+            ASSERT_EQ(st_late_brk.state, gp::ExecutionState::Braking) << st_late_brk.reason;
+            EXPECT_EQ(st_late_brk.outcome, gp::HandoffOutcome::EnteredBraking);
+            EXPECT_TRUE(st_late_brk.braking_certified);
+            {
+                Eigen::VectorXd bp0(4), bv0(4), ba0(4);
+                ex_late.active_trajectory().sample_single(0.0, bp0, &bv0, &ba0);
+                EXPECT_LE((bp0 - q_live2).lpNorm<Eigen::Infinity>(), 1e-8);
+                EXPECT_LE((bv0 - dq_live2).lpNorm<Eigen::Infinity>(), 1e-8);
+                if (order == 5) {
+                    EXPECT_LE((ba0 - ddq_live2).lpNorm<Eigen::Infinity>(), 1e-8);
+                }
+            }
+            world->remove_obstacle("wallclock_late_wall");
+
+            // 5c. Real > 50 ms delay + upcoming prefix collision [t_actual3, t_next3] ->
+            //     UnsafeExecutionPrefix certified Braking anchored strictly at live t_actual3!
+            const auto fresh_init3 = planner.plan(init_req);
+            ASSERT_TRUE(fresh_init3.success) << fresh_init3.reason;
+            gp::OnlineTrajectoryExecutor ex_pref(world, cfg);
+            ASSERT_EQ(ex_pref.start_trajectory(fresh_init3).outcome, gp::HandoffOutcome::Committed);
+            const double dur3 = fresh_init3.trajectory.duration();
+            const double t_plan3 = 0.08 * dur3;
+            const double t_sw3 = std::min(t_plan3 + dt_tick, dur3);
+            Eigen::VectorXd q_sw3(4), dq_sw3(4), ddq_sw3(4);
+            fresh_init3.trajectory.sample_single(t_sw3, q_sw3, &dq_sw3, &ddq_sw3);
+            late_req.prev_traj = fresh_init3.trajectory;
+            late_req.q_now = q_sw3;
+            late_req.dq_now = dq_sw3;
+            if (order == 5) late_req.ddq_now = ddq_sw3;
+            late_req.t_on_prev = t_sw3;
+
+            const auto t_wall2 = SteadyClock::now();
+            const auto late_cand3 = planner.replan(late_req);
+            ASSERT_TRUE(late_cand3.success) << late_cand3.reason;
+            std::this_thread::sleep_for(std::chrono::milliseconds(65));
+            const double dt_actual3 = std::chrono::duration<double>(SteadyClock::now() - t_wall2).count();
+            const double t_actual3 = std::min(t_plan3 + dt_actual3, dur3);
+            const double t_probe3 = std::min(t_actual3 + 0.50, dur3 - 0.05);
+            const double t_next3 = std::min(t_probe3 + 0.02, dur3);
+            auto snap3 = world->snapshot();
+            Eigen::VectorXd q_p3(4);
+            fresh_init3.trajectory.sample_single(t_probe3, q_p3);
+            snap3->kin.fk_single(q_p3.data(), bpos.data(), brot.data());
+            add_box_obstacle(*world, "wallclock_prefix_wall", gp::Vec3(0.12, 0.12, 0.24), bpos.back());
+
+            Eigen::VectorXd q_live3(4), dq_live3(4), ddq_live3(4);
+            fresh_init3.trajectory.sample_single(t_actual3, q_live3, &dq_live3, &ddq_live3);
+            const auto st_pref_brk = ex_pref.commit_replan(late_cand3, t_actual3, t_next3);
+            ASSERT_EQ(st_pref_brk.state, gp::ExecutionState::Braking) << st_pref_brk.reason;
+            EXPECT_EQ(st_pref_brk.outcome, gp::HandoffOutcome::EnteredBraking);
+            EXPECT_EQ(st_pref_brk.discard_reason, gp::PlanDiscardReason::UnsafeExecutionPrefix);
+            EXPECT_FALSE(st_pref_brk.prefix_safe);
+            EXPECT_TRUE(st_pref_brk.braking_certified);
+            {
+                Eigen::VectorXd bp0(4), bv0(4), ba0(4);
+                ex_pref.active_trajectory().sample_single(0.0, bp0, &bv0, &ba0);
+                EXPECT_LE((bp0 - q_live3).lpNorm<Eigen::Infinity>(), 1e-8);
+                EXPECT_LE((bv0 - dq_live3).lpNorm<Eigen::Infinity>(), 1e-8);
+                if (order == 5) {
+                    EXPECT_LE((ba0 - ddq_live3).lpNorm<Eigen::Infinity>(), 1e-8);
+                }
+            }
+            world->remove_obstacle("wallclock_prefix_wall");
         }
     }
 }

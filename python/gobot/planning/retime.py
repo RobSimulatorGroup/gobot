@@ -129,3 +129,24 @@ def slice_trajectory_suffix(traj: Trajectory, t_anchor: float) -> Trajectory:
         dt=d["dt"],
         spline_order=int(d["spline_order"]),
     )
+
+
+def slice_trajectory_interval(traj: Trajectory, t_start: float, t_end: float) -> Trajectory:
+    """Slice an exact Hermite interval of ``traj`` on ``[t_start, t_end]`` (rebased to ``times[0] == 0.0``)."""
+    d = _native.slice_trajectory_interval(
+        np.ascontiguousarray(traj.times, dtype=np.float64),
+        np.ascontiguousarray(traj.positions, dtype=np.float64),
+        np.ascontiguousarray(traj.velocities, dtype=np.float64),
+        np.ascontiguousarray(traj.accelerations, dtype=np.float64),
+        float(t_start),
+        float(t_end),
+        int(traj.spline_order),
+    )
+    return Trajectory(
+        times=d["times"],
+        positions=d["positions"],
+        velocities=d["velocities"],
+        accelerations=d["accelerations"],
+        dt=d["dt"],
+        spline_order=int(d["spline_order"]),
+    )

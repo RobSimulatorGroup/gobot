@@ -1,4 +1,5 @@
 #include "planning_planner.hpp"
+#include "planning_scurve.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -8,7 +9,7 @@
 
 namespace gobot::planning {
 
-void validate_toppra_config(const SolverConfigNative& cfg, bool has_start_bc) {
+void validate_toppra_config(const SolverConfigNative& cfg, bool /*has_start_bc*/) {
     if (cfg.retimer != RetimerType::Toppra) return;
     if (!gobot_planning_has_toppra()) {
         throw std::runtime_error("TOPP-RA retimer is unavailable (built with GOB_BUILD_TOPPRA=OFF)");
@@ -18,11 +19,7 @@ void validate_toppra_config(const SolverConfigNative& cfg, bool has_start_bc) {
     }
     if (!cfg.stop_at_endpoints) {
         throw std::invalid_argument(
-            "retimer='toppra' requires stop_at_endpoints=True in Step 1 (stationary start and end)");
-    }
-    if (has_start_bc) {
-        throw std::invalid_argument(
-            "retimer='toppra' supports stationary start only in Step 1 (start_velocity=None, start_acceleration=None)");
+            "retimer='toppra' requires stop_at_endpoints=True (stationary goal; explicit moving start is supported)");
     }
 }
 
@@ -105,7 +102,8 @@ TrajectoryValidationResult validate_trajectory_atomic(
     std::vector<int64_t>& screen_pairs,
     std::vector<int64_t>& viol_rows,
     std::vector<int64_t>& viol_pairs,
-    const std::atomic<bool>* cancel_flag = nullptr) {
+    const std::atomic<bool>* cancel_flag = nullptr,
+    bool check_bounds = true) {
     TrajectoryValidationResult res;
     auto is_cancelled = [&]() -> bool {
         return cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed);
@@ -123,11 +121,13 @@ TrajectoryValidationResult validate_trajectory_atomic(
     }
 
     // 1. Exact/certified continuous position, velocity, acceleration & quintic jerk verification.
-    auto bchk = check_trajectory_bounds(
-        traj, vmax, amax, true, true, 1e-5, &lo, &hi, &jmax, traj.spline_order == 5);
-    if (!bchk.ok) {
-        res.reason = bchk.reason;
-        res.bad_segments.insert(bchk.bad_segments.begin(), bchk.bad_segments.end());
+    if (check_bounds) {
+        auto bchk = check_trajectory_bounds(
+            traj, vmax, amax, true, true, 1e-5, &lo, &hi, &jmax, traj.spline_order == 5);
+        if (!bchk.ok) {
+            res.reason = bchk.reason;
+            res.bad_segments.insert(bchk.bad_segments.begin(), bchk.bad_segments.end());
+        }
     }
 
     // 2. Sample actual spline curve and check discrete & continuous CCD.
@@ -249,6 +249,44 @@ TrajectoryValidationResult validate_trajectory_atomic(
 
 }  // namespace planner_detail
 
+TrajectoryValidationNative validate_trajectory_on_snapshot(
+    const WorldSnapshot& snap,
+    const TrajectoryNative& traj,
+    const SolverConfigNative& cfg,
+    const std::vector<PoseConstraintSpec>* manifold_constraints,
+    const std::atomic<bool>* cancel_flag,
+    bool check_bounds) {
+    if (!std::isfinite(cfg.velocity_scale) || cfg.velocity_scale <= 0.0) {
+        throw std::invalid_argument("velocity_scale must be finite and positive");
+    }
+    if (!std::isfinite(cfg.acceleration_scale) || cfg.acceleration_scale <= 0.0) {
+        throw std::invalid_argument("acceleration_scale must be finite and positive");
+    }
+    if (!std::isfinite(cfg.jerk_scale) || cfg.jerk_scale <= 0.0) {
+        throw std::invalid_argument("jerk_scale must be finite and positive");
+    }
+    if (manifold_constraints != nullptr && !manifold_constraints->empty()) {
+        manifold_detail::validate_manifold_specs(snap, *manifold_constraints);
+    }
+    const Eigen::VectorXd vmax = snap.kin.velocity_limit() * cfg.velocity_scale;
+    const Eigen::VectorXd amax = snap.kin.acceleration_limit() * cfg.acceleration_scale;
+    const Eigen::VectorXd jmax = snap.kin.jerk_limit() * cfg.jerk_scale;
+    std::vector<double> samples, frames;
+    std::vector<int64_t> screen_rows, screen_pairs, viol_rows, viol_pairs;
+    auto vres = planner_detail::validate_trajectory_atomic(
+        snap, traj, cfg, vmax, amax, jmax, snap.kin.lower(), snap.kin.upper(),
+        manifold_constraints, samples, frames, screen_rows, screen_pairs, viol_rows, viol_pairs,
+        cancel_flag, check_bounds);
+    TrajectoryValidationNative out;
+    out.strict_ccd = vres.strict_ccd;
+    out.ok = vres.ok;
+    out.cancelled = vres.cancelled;
+    out.reason = std::move(vres.reason);
+    out.bad_segments.assign(vres.bad_segments.begin(), vres.bad_segments.end());
+    out.manifold_bad_segments.assign(vres.manifold_bad_segments.begin(), vres.manifold_bad_segments.end());
+    return out;
+}
+
 FinalizeResultNative finalize_trajectory(
     const WorldSnapshot& snap,
     const RowMatrixXd& positions_in,
@@ -344,13 +382,33 @@ FinalizeResultNative finalize_trajectory(
             TrajectoryNative traj;
             std::vector<int> toppra_wp_map;
             std::vector<int> toppra_seg_map;
+            ToppraRetimeDiagnostics toppra_diag;
             if (cfg.retimer == RetimerType::Toppra) {
                 try {
                     auto toppra_out = retime_candidate_toppra(
-                        positions, vmax, amax, cfg.stop_at_endpoints, &knot_scales, &jmax, spline_order, &lo, &hi);
+                        positions, vmax, amax, cfg.stop_at_endpoints, &knot_scales, &jmax, spline_order, &lo, &hi,
+                        start_velocity, start_acceleration, deadline, cancel_flag);
+                    if (toppra_out.cancelled || is_cancelled()) {
+                        out.cancelled = true;
+                        out.retime_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                        out.reason = "planning cancelled";
+                        return out;
+                    }
+                    if (toppra_out.timed_out || (deadline != nullptr && Clock::now() >= *deadline)) {
+                        out.retime_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                        out.reason = "replan time budget exceeded";
+                        return out;
+                    }
+                    if (!toppra_out.head_feasible) {
+                        last_error = "TOPP-RA moving head infeasible on segment 0";
+                        last_bad_segs = {0};
+                        manifold_bad_segs.clear();
+                        break;  // Retry with a braking knot before validating any trajectory.
+                    }
                     traj = std::move(toppra_out.trajectory);
                     toppra_wp_map = std::move(toppra_out.waypoint_indices);
                     toppra_seg_map = std::move(toppra_out.segment_to_input_seg);
+                    toppra_diag = std::move(toppra_out.diagnostics);
                 } catch (const std::invalid_argument&) {
                     throw;
                 } catch (const std::runtime_error& err) {
@@ -405,6 +463,15 @@ FinalizeResultNative finalize_trajectory(
                     }
                 }
                 out.waypoint_indices = std::move(wp_indices);
+                if (cfg.retimer == RetimerType::Toppra) {
+                    out.retimer_solve_path = toppra_solve_path_name(toppra_diag.solve_path);
+                    out.retimer_used_fallback = toppra_diag.used_fallback;
+                    out.retimer_fallback_reason = toppra_diag.fallback_reason;
+                } else {
+                    out.retimer_solve_path = "builtin";
+                    out.retimer_used_fallback = false;
+                    out.retimer_fallback_reason.clear();
+                }
                 out.retime_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 return out;
             }
@@ -471,23 +538,49 @@ FinalizeResultNative finalize_trajectory(
             }
         }
 
-        // If segment 0 failed under a fixed non-zero start_velocity due to Hermite overshoot,
-        // try inserting a minimum-distance constant-deceleration braking knot right after q0
-        // (optionally blended laterally toward q1) so segment 0 stops cleanly and segment 1 turns from v=0.
+        // If segment 0 failed under a fixed non-zero start_velocity/start_acceleration due to Hermite overshoot,
+        // try inserting a minimum-distance braking knot right after q0 (optionally blended laterally toward q1)
+        // so segment 0 stops cleanly and segment 1 turns from v=0. Uses 3rd-order S-curve braking distance for
+        // spline_order == 5 when finite jerk limits are active.
+        const bool has_moving_start_bc =
+            (start_velocity != nullptr && start_velocity->squaredNorm() > 1e-12) ||
+            (start_acceleration != nullptr && start_acceleration->squaredNorm() > 1e-12);
         if (lock_knot0 && !tried_seg0_brake && !has_dt && !has_manifold &&
-            start_velocity != nullptr && start_velocity->squaredNorm() > 1e-12 &&
+            has_moving_start_bc &&
             last_bad_segs.count(0) > 0 && T < 512 && refine < max_refine_rounds) {
             tried_seg0_brake = true;
             double t_brake = 0.0;
-            for (int j = 0; j < J; ++j) {
-                if (std::isfinite(amax(j)) && amax(j) > 1e-9) {
-                    t_brake = std::max(t_brake, std::abs((*start_velocity)(j)) / amax(j));
+            Eigen::VectorXd d_brake = Eigen::VectorXd::Zero(J);
+            if (spline_order == 5) {
+                for (int j = 0; j < J; ++j) {
+                    const double vj = (start_velocity != nullptr) ? (*start_velocity)(j) : 0.0;
+                    const double aj = (start_acceleration != nullptr) ? (*start_acceleration)(j) : 0.0;
+                    if (std::abs(vj) <= 1e-12 && std::abs(aj) <= 1e-12) continue;
+                    const double sgn = (std::abs(vj) > 1e-12) ? ((vj > 0.0) ? 1.0 : -1.0)
+                                                              : ((aj > 0.0) ? 1.0 : -1.0);
+                    if (std::isfinite(amax(j)) && amax(j) > 1e-9 &&
+                        std::isfinite(jmax(j)) && jmax(j) > 1e-9) {
+                        const auto br = compute_braking_distance_scurve(
+                            std::abs(vj), sgn * aj, 0.0, amax(j), jmax(j));
+                        d_brake(j) = sgn * br.distance;
+                        t_brake = std::max(t_brake, br.duration);
+                    } else if (std::isfinite(amax(j)) && amax(j) > 1e-9) {
+                        const double tj = std::abs(vj) / amax(j);
+                        d_brake(j) = 0.5 * tj * vj;
+                        t_brake = std::max(t_brake, tj);
+                    }
                 }
+            } else if (start_velocity != nullptr) {
+                for (int j = 0; j < J; ++j) {
+                    if (std::isfinite(amax(j)) && amax(j) > 1e-9) {
+                        t_brake = std::max(t_brake, std::abs((*start_velocity)(j)) / amax(j));
+                    }
+                }
+                d_brake = 0.5 * t_brake * (*start_velocity);
             }
             if (t_brake > 1e-4) {
                 const Eigen::VectorXd q0 = positions.row(0).transpose();
                 const Eigen::VectorXd q1 = positions.row(1).transpose();
-                const Eigen::VectorXd d_brake = 0.5 * t_brake * (*start_velocity);
                 const double betas[4] = {0.25, 0.5, 0.0, 0.75};
                 for (double beta : betas) {
                     Eigen::VectorXd q_mid = q0 + d_brake + beta * (q1 - q0);
@@ -710,6 +803,19 @@ PlanResultNative MotionPlannerNative::replan_with_snapshot(const WorldSnapshot& 
                                       const ReplanRequestNative& req,
                                       const std::atomic<bool>* cancel_flag) const {
     return replan_on_snapshot(snap, req, cancel_flag);
+}
+
+PlanResultNative MotionPlannerNative::plan_braking_trajectory(const BrakingRequestNative& req,
+                                                              const std::atomic<bool>* cancel_flag) const {
+    auto snap = world_->snapshot();
+    return plan_braking_on_snapshot(*snap, req, cancel_flag);
+}
+
+PlanResultNative MotionPlannerNative::plan_braking_trajectory_with_snapshot(
+    const WorldSnapshot& snap,
+    const BrakingRequestNative& req,
+    const std::atomic<bool>* cancel_flag) const {
+    return plan_braking_on_snapshot(snap, req, cancel_flag);
 }
 
 CartesianPlanResultNative MotionPlannerNative::plan_cartesian_path(const CartesianPlanRequestNative& req) const {
@@ -1378,6 +1484,9 @@ PlanResultNative MotionPlannerNative::plan_on_snapshot(
                     res.diagnostics.seed_ms = seed_ms;
                     res.diagnostics.strict_ccd = fin_rrt.strict_ccd;
                     res.diagnostics.retime_ms = fin_rrt.retime_ms;
+                    res.diagnostics.retimer_solve_path = fin_rrt.retimer_solve_path;
+                    res.diagnostics.retimer_used_fallback = fin_rrt.retimer_used_fallback;
+                    res.diagnostics.retimer_fallback_reason = fin_rrt.retimer_fallback_reason;
                     res.diagnostics.seed_strategy = fb_strat;
                     res.success = true;
                     res.trajectory = std::move(fin_rrt.trajectory);
@@ -1400,6 +1509,9 @@ PlanResultNative MotionPlannerNative::plan_on_snapshot(
                 res.diagnostics.seed_ms = seed_ms;
                 res.diagnostics.strict_ccd = fin_rrt.strict_ccd;
                 res.diagnostics.retime_ms = fin_rrt.retime_ms;
+                res.diagnostics.retimer_solve_path = fin_rrt.retimer_solve_path;
+                res.diagnostics.retimer_used_fallback = fin_rrt.retimer_used_fallback;
+                res.diagnostics.retimer_fallback_reason = fin_rrt.retimer_fallback_reason;
                 res.diagnostics.seed_strategy = sp.seed_strategy;
                 res.success = true;
                 res.trajectory = std::move(fin_rrt.trajectory);
@@ -1534,6 +1646,9 @@ PlanResultNative MotionPlannerNative::plan_on_snapshot(
                             res.diagnostics.validate_ms = rrt_res[i].validate_ms;
                             res.diagnostics.strict_ccd = fin2.strict_ccd;
                             res.diagnostics.retime_ms = fin2.retime_ms;
+                            res.diagnostics.retimer_solve_path = fin2.retimer_solve_path;
+                            res.diagnostics.retimer_used_fallback = fin2.retimer_used_fallback;
+                            res.diagnostics.retimer_fallback_reason = fin2.retimer_fallback_reason;
                             res.diagnostics.qp_calls = rrt_res[i].qp_calls;
                             res.diagnostics.sqp_iterations = rrt_res[i].sqp_iterations;
                             res.diagnostics.seed_strategy = rrt_res[i].seed_strategy;
@@ -1568,6 +1683,9 @@ PlanResultNative MotionPlannerNative::plan_on_snapshot(
     res.diagnostics.validate_ms = win.validate_ms;
     res.diagnostics.strict_ccd = fin.strict_ccd;
     res.diagnostics.retime_ms = fin.retime_ms;
+    res.diagnostics.retimer_solve_path = fin.retimer_solve_path;
+    res.diagnostics.retimer_used_fallback = fin.retimer_used_fallback;
+    res.diagnostics.retimer_fallback_reason = fin.retimer_fallback_reason;
     res.diagnostics.qp_calls = win.qp_calls;
     res.diagnostics.sqp_iterations = win.sqp_iterations;
     res.diagnostics.seed_strategy = win.seed_strategy;
@@ -1590,10 +1708,7 @@ PlanResultNative MotionPlannerNative::replan_on_snapshot(const WorldSnapshot& sn
     const auto t_start = Clock::now();
     if (!std::isfinite(req.time_budget_s) || req.time_budget_s < 0.0)
         throw std::invalid_argument("time_budget_s must be finite and >= 0");
-    if (req.config.retimer == RetimerType::Toppra) {
-        throw std::invalid_argument(
-            "retimer='toppra' is not supported in replan() in Step 1; use retimer='builtin'");
-    }
+    validate_toppra_config(req.config, true);
     const auto max_budget = std::chrono::duration<double>(Clock::time_point::max() - t_start).count();
     const bool limited = req.time_budget_s > 0.0 && req.time_budget_s < max_budget;
     const auto deadline = limited
@@ -1761,8 +1876,17 @@ PlanResultNative MotionPlannerNative::replan_impl(const WorldSnapshot& snap, con
                         std::vector<int64_t> screen_rows, screen_pairs, viol_rows, viol_pairs;
                         auto vres = planner_detail::validate_trajectory_atomic(
                             snap, suffix, cfg, vmax, amax, jmax, snap.kin.lower(), snap.kin.upper(),
-                            mc_ptr, samples, frames, screen_rows, screen_pairs, viol_rows, viol_pairs);
+                            mc_ptr, samples, frames, screen_rows, screen_pairs, viol_rows, viol_pairs,
+                            cancel_flag);
                         const double val_ms = std::chrono::duration<double, std::milli>(Clock::now() - tv0).count();
+                        if (vres.cancelled) {
+                            res.diagnostics.cancelled = true;
+                            res.diagnostics.validate_ms = val_ms;
+                            res.diagnostics.total_ms =
+                                std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+                            res.reason = "planning cancelled";
+                            return res;
+                        }
                         if (vres.ok) {
                             res.success = true;
                             res.world_version = snap.version;
@@ -1775,7 +1899,11 @@ PlanResultNative MotionPlannerNative::replan_impl(const WorldSnapshot& snap, con
                                     res.waypoint_indices);
                             }
                             res.trajectory = std::move(suffix);
+                            res.diagnostics.strict_ccd = vres.strict_ccd;
                             res.diagnostics.seed_strategy = "reused_prev";
+                            res.diagnostics.retimer_solve_path = "reused_prev";
+                            res.diagnostics.retimer_used_fallback = false;
+                            res.diagnostics.retimer_fallback_reason.clear();
                             res.diagnostics.validate_ms = val_ms;
                             res.diagnostics.total_ms =
                                 std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
@@ -1926,6 +2054,407 @@ PlanResultNative MotionPlannerNative::replan_impl(const WorldSnapshot& snap, con
 
     last_res.diagnostics.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
     return last_res;
+}
+
+PlanResultNative MotionPlannerNative::plan_braking_on_snapshot(const WorldSnapshot& snap,
+                                                               const BrakingRequestNative& req,
+                                                               const std::atomic<bool>* cancel_flag) {
+    using Clock = std::chrono::steady_clock;
+    const auto t_start = Clock::now();
+    PlanResultNative res;
+    res.world_version = snap.version;
+    res.diagnostics.seed_strategy = "safe_brake";
+
+    if (!std::isfinite(req.time_budget_s) || req.time_budget_s < 0.0) {
+        throw std::invalid_argument("time_budget_s must be finite and >= 0");
+    }
+    const auto& cfg = req.config;
+    const int J = snap.kin.num_joints();
+    if (cfg.spline_order != 3 && cfg.spline_order != 5) {
+        throw std::invalid_argument("spline_order must be 3 (cubic) or 5 (quintic)");
+    }
+    if (!std::isfinite(cfg.velocity_scale) || cfg.velocity_scale <= 0.0) {
+        throw std::invalid_argument("velocity_scale must be finite and positive");
+    }
+    if (!std::isfinite(cfg.acceleration_scale) || cfg.acceleration_scale <= 0.0) {
+        throw std::invalid_argument("acceleration_scale must be finite and positive");
+    }
+    if (!std::isfinite(cfg.jerk_scale) || cfg.jerk_scale <= 0.0) {
+        throw std::invalid_argument("jerk_scale must be finite and positive");
+    }
+    if (static_cast<int>(req.q_now.size()) != J || !req.q_now.allFinite()) {
+        throw std::invalid_argument("q_now must be finite and match num_joints");
+    }
+    if (static_cast<int>(req.dq_now.size()) != J || !req.dq_now.allFinite()) {
+        throw std::invalid_argument("dq_now must be finite and match num_joints");
+    }
+    if (req.has_ddq_now) {
+        if (cfg.spline_order != 5) {
+            throw std::invalid_argument("ddq_now (start_acceleration) is only supported for spline_order == 5 (quintic)");
+        }
+        if (static_cast<int>(req.ddq_now.size()) != J || !req.ddq_now.allFinite()) {
+            throw std::invalid_argument("ddq_now must be finite and match num_joints");
+        }
+    }
+    if (!req.manifold_constraints.empty()) {
+        manifold_detail::validate_manifold_specs(snap, req.manifold_constraints);
+    }
+
+    auto is_cancelled = [&]() -> bool {
+        return cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed);
+    };
+    const auto max_budget = std::chrono::duration<double>(Clock::time_point::max() - t_start).count();
+    const bool limited = req.time_budget_s > 0.0 && req.time_budget_s < max_budget;
+    const auto deadline = limited
+        ? t_start + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(req.time_budget_s))
+        : Clock::time_point::max();
+    auto deadline_exceeded = [&]() -> bool {
+        return limited && Clock::now() >= deadline;
+    };
+
+    auto finish_cancelled = [&]() -> PlanResultNative {
+        res.success = false;
+        res.trajectory = {};
+        res.waypoint_indices.clear();
+        res.diagnostics.cancelled = true;
+        res.diagnostics.timed_out = false;
+        res.diagnostics.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+        res.reason = "planning cancelled";
+        return res;
+    };
+    auto finish_timeout = [&]() -> PlanResultNative {
+        res.success = false;
+        res.trajectory = {};
+        res.waypoint_indices.clear();
+        res.diagnostics.timed_out = true;
+        res.diagnostics.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+        res.reason = "braking time budget exceeded";
+        return res;
+    };
+
+    if (is_cancelled()) return finish_cancelled();
+    if (deadline_exceeded()) return finish_timeout();
+
+    const auto mask = resolve_mask(snap, req.active_mask.empty() ? nullptr : &req.active_mask);
+    const Eigen::VectorXd* v0_ptr = &req.dq_now;
+    const Eigen::VectorXd* a0_ptr = req.has_ddq_now ? &req.ddq_now : nullptr;
+    const std::string bc_err = validate_start_boundary(snap, cfg, mask, v0_ptr, a0_ptr);
+    if (!bc_err.empty()) {
+        res.reason = "safe braking start boundary invalid: " + bc_err;
+        res.diagnostics.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+        return res;
+    }
+
+    const Eigen::VectorXd vmax = snap.kin.velocity_limit() * cfg.velocity_scale;
+    const Eigen::VectorXd amax = snap.kin.acceleration_limit() * cfg.acceleration_scale;
+    const Eigen::VectorXd jmax = snap.kin.jerk_limit() * cfg.jerk_scale;
+    const Eigen::VectorXd& lo = snap.kin.lower();
+    const Eigen::VectorXd& hi = snap.kin.upper();
+    const std::vector<PoseConstraintSpec>* mc_ptr =
+        req.manifold_constraints.empty() ? nullptr : &req.manifold_constraints;
+
+    const Eigen::VectorXd a0_vec = req.has_ddq_now ? req.ddq_now : Eigen::VectorXd::Zero(J);
+    const bool already_stationary =
+        req.dq_now.lpNorm<Eigen::Infinity>() <= 1e-12 &&
+        (cfg.spline_order != 5 || a0_vec.lpNorm<Eigen::Infinity>() <= 1e-12);
+
+    std::vector<std::pair<std::string, TrajectoryNative>> candidates;
+    const auto t_gen0 = Clock::now();
+
+    auto dedup_times = [](std::vector<double>& raw, double t_max) -> std::vector<double> {
+        std::sort(raw.begin(), raw.end());
+        const double eps_t = std::min(5e-4, 0.1 * std::max(t_max, 1e-6));
+        std::vector<double> out;
+        out.push_back(0.0);
+        for (double t : raw) {
+            if (t <= eps_t || t >= t_max - eps_t) continue;
+            if (t - out.back() >= eps_t) {
+                out.push_back(t);
+            }
+        }
+        if (t_max > 0.0) {
+            out.push_back(t_max);
+        } else {
+            out.push_back(0.0);
+        }
+        return out;
+    };
+
+    if (already_stationary) {
+        TrajectoryNative traj;
+        traj.spline_order = cfg.spline_order;
+        traj.times = Eigen::VectorXd::Zero(2);
+        traj.positions.resize(2, J);
+        traj.velocities = RowMatrixXd::Zero(2, J);
+        traj.accelerations = RowMatrixXd::Zero(2, J);
+        traj.positions.row(0) = req.q_now.transpose();
+        traj.positions.row(1) = req.q_now.transpose();
+        candidates.emplace_back("certified_brake_stationary", std::move(traj));
+    } else if (cfg.spline_order == 3) {
+        Eigen::VectorXd a_eff(J);
+        Eigen::VectorXd t_stop(J);
+        double t_max = 0.0;
+        std::vector<double> knot_times;
+        for (int j = 0; j < J; ++j) {
+            const double vj = std::abs(req.dq_now(j));
+            a_eff(j) = std::isfinite(amax(j)) ? amax(j) : std::max(100.0 * std::max(1.0, vj), 100.0);
+            t_stop(j) = (mask[static_cast<size_t>(j)] && vj > 1e-12) ? (vj / a_eff(j)) : 0.0;
+            t_max = std::max(t_max, t_stop(j));
+            if (t_stop(j) > 0.0) knot_times.push_back(t_stop(j));
+        }
+
+        // Candidate 1: per-joint minimum-excursion piecewise quadratic (exact cubic Hermite).
+        {
+            const auto ts = dedup_times(knot_times, t_max);
+            const int M = static_cast<int>(ts.size());
+            TrajectoryNative traj;
+            traj.spline_order = 3;
+            traj.times.resize(M);
+            traj.positions.resize(M, J);
+            traj.velocities = RowMatrixXd::Zero(M, J);
+            traj.accelerations = RowMatrixXd::Zero(M, J);
+            for (int k = 0; k < M; ++k) {
+                const double tk = ts[static_cast<size_t>(k)];
+                traj.times(k) = tk;
+                for (int j = 0; j < J; ++j) {
+                    const double tj = t_stop(j);
+                    const double vj = req.dq_now(j);
+                    if (tj <= 0.0) {
+                        traj.positions(k, j) = req.q_now(j);
+                        traj.velocities(k, j) = 0.0;
+                    } else if (tk >= tj) {
+                        traj.positions(k, j) = req.q_now(j) + 0.5 * vj * tj;
+                        traj.velocities(k, j) = 0.0;
+                    } else {
+                        const double aj = -vj / tj;
+                        traj.positions(k, j) = req.q_now(j) + vj * tk + 0.5 * aj * tk * tk;
+                        traj.velocities(k, j) = vj + aj * tk;
+                        traj.accelerations(k, j) = aj;
+                    }
+                }
+            }
+            traj.positions.row(0) = req.q_now.transpose();
+            traj.velocities.row(0) = req.dq_now.transpose();
+            traj.velocities.row(M - 1).setZero();
+            candidates.emplace_back("certified_brake_order3", std::move(traj));
+        }
+
+        // Candidate 2: synchronized straight-line braking along dq_now.
+        if (t_max > 0.0) {
+            TrajectoryNative traj;
+            traj.spline_order = 3;
+            traj.times.resize(2);
+            traj.times << 0.0, t_max;
+            traj.positions.resize(2, J);
+            traj.velocities = RowMatrixXd::Zero(2, J);
+            traj.accelerations = RowMatrixXd::Zero(2, J);
+            traj.positions.row(0) = req.q_now.transpose();
+            traj.positions.row(1) = (req.q_now + 0.5 * t_max * req.dq_now).transpose();
+            traj.velocities.row(0) = req.dq_now.transpose();
+            traj.velocities.row(1).setZero();
+            traj.accelerations.row(0) = (-req.dq_now / t_max).transpose();
+            traj.accelerations.row(1) = (-req.dq_now / t_max).transpose();
+            candidates.emplace_back("certified_brake_order3", std::move(traj));
+        }
+    } else {
+        // spline_order == 5: exact 3rd-order jerk-limited S-curve braking.
+        auto build_per_joint_order5 = [&](double limit_scale) -> TrajectoryNative {
+            std::vector<SCurveBrakeProfile> profs(static_cast<size_t>(J));
+            std::vector<double> knot_times;
+            double t_max = 0.0;
+            for (int j = 0; j < J; ++j) {
+                if (!mask[static_cast<size_t>(j)]) continue;
+                const double vj = req.dq_now(j);
+                const double aj = a0_vec(j);
+                if (std::abs(vj) <= 1e-12 && std::abs(aj) <= 1e-12) continue;
+                const double a_base = std::isfinite(amax(j)) ? amax(j) : std::max(100.0 * std::max(1.0, std::abs(vj)), 100.0);
+                const double j_base = std::isfinite(jmax(j)) ? jmax(j) : std::max(100.0 * a_base, 1000.0);
+                const double a_lim = std::max(std::abs(aj), a_base * limit_scale);
+                double j_lim = j_base * limit_scale;
+                SCurveBrakeProfile p = solve_scalar_scurve_brake_to_rest(vj, aj, a_lim, j_lim);
+                // Soften jerk for sub-millisecond near-rest residuals so quintic 1/h^3 stays well-conditioned.
+                if (p.total_duration > 0.0 && p.total_duration < 4e-3 &&
+                    std::abs(vj) < 1e-3 && std::abs(aj) < 1e-2) {
+                    const double ratio = p.total_duration / 4e-3;
+                    const double j_soft = std::max(
+                        1e-6, (std::abs(aj) <= 1e-12) ? (j_lim * ratio * ratio) : (j_lim * ratio));
+                    const auto p_soft = solve_scalar_scurve_brake_to_rest(vj, aj, a_lim, j_soft);
+                    if (!std::isfinite(vmax(j)) || p_soft.peak_abs_velocity <= vmax(j) * (1.0 + 1e-6)) {
+                        p = p_soft;
+                    }
+                }
+                profs[static_cast<size_t>(j)] = p;
+                t_max = std::max(t_max, p.total_duration);
+                for (int pi = 0; pi < p.num_phases; ++pi) {
+                    knot_times.push_back(p.phases[static_cast<size_t>(pi)].t0 +
+                                         p.phases[static_cast<size_t>(pi)].dt);
+                }
+            }
+
+            const auto ts = dedup_times(knot_times, t_max);
+            const int M = static_cast<int>(ts.size());
+            TrajectoryNative traj;
+            traj.spline_order = 5;
+            traj.times.resize(M);
+            traj.positions.resize(M, J);
+            traj.velocities = RowMatrixXd::Zero(M, J);
+            traj.accelerations = RowMatrixXd::Zero(M, J);
+            for (int k = 0; k < M; ++k) {
+                const double tk = ts[static_cast<size_t>(k)];
+                traj.times(k) = tk;
+                for (int j = 0; j < J; ++j) {
+                    const auto& p = profs[static_cast<size_t>(j)];
+                    if (p.num_phases <= 0) {
+                        traj.positions(k, j) = req.q_now(j);
+                        traj.velocities(k, j) = 0.0;
+                        traj.accelerations(k, j) = 0.0;
+                    } else {
+                        const auto st = p.eval_at_t(tk);
+                        traj.positions(k, j) = req.q_now(j) + st.s;
+                        traj.velocities(k, j) = st.v;
+                        traj.accelerations(k, j) = st.a;
+                    }
+                }
+            }
+            traj.positions.row(0) = req.q_now.transpose();
+            traj.velocities.row(0) = req.dq_now.transpose();
+            traj.accelerations.row(0) = a0_vec.transpose();
+            traj.velocities.row(M - 1).setZero();
+            traj.accelerations.row(M - 1).setZero();
+            return traj;
+        };
+
+        // Candidate 1: per-joint 3rd-order S-curve braking with 1% numerical headroom so arbitrary
+        // downstream slicing never rides the exact 1.000000x jerk boundary.
+        candidates.emplace_back("certified_brake_order5", build_per_joint_order5(0.99));
+        // Candidate 2: 95% jerk/accel margin absorbs any cross-joint knot-merge quintic smoothing.
+        candidates.emplace_back("certified_brake_order5", build_per_joint_order5(0.95));
+
+        // Candidate 3: synchronized straight-line 3rd-order S-curve along dq_now when a0 is collinear.
+        const double v_norm = req.dq_now.norm();
+        if (v_norm > 1e-12) {
+            const Eigen::VectorXd u = req.dq_now / v_norm;
+            const double a_proj = a0_vec.dot(u);
+            const Eigen::VectorXd a_perp = a0_vec - a_proj * u;
+            if (a_perp.lpNorm<Eigen::Infinity>() <= 1e-8) {
+                double a_s_max = std::numeric_limits<double>::infinity();
+                double j_s_max = std::numeric_limits<double>::infinity();
+                for (int j = 0; j < J; ++j) {
+                    const double uj = std::abs(u(j));
+                    if (uj <= 1e-12) continue;
+                    if (std::isfinite(amax(j))) a_s_max = std::min(a_s_max, amax(j) / uj);
+                    if (std::isfinite(jmax(j))) j_s_max = std::min(j_s_max, jmax(j) / uj);
+                }
+                if (!std::isfinite(a_s_max)) a_s_max = std::max(100.0 * std::max(1.0, v_norm), 100.0);
+                if (!std::isfinite(j_s_max)) j_s_max = std::max(100.0 * a_s_max, 1000.0);
+                const double a_lim = std::max(std::abs(a_proj), a_s_max);
+                const auto p_sync = solve_scalar_scurve_brake_to_rest(v_norm, a_proj, a_lim, j_s_max);
+                if (p_sync.num_phases > 0 && p_sync.total_duration > 0.0) {
+                    std::vector<double> kt;
+                    for (int pi = 0; pi < p_sync.num_phases; ++pi) {
+                        kt.push_back(p_sync.phases[static_cast<size_t>(pi)].t0 +
+                                     p_sync.phases[static_cast<size_t>(pi)].dt);
+                    }
+                    const auto ts = dedup_times(kt, p_sync.total_duration);
+                    const int M = static_cast<int>(ts.size());
+                    TrajectoryNative traj;
+                    traj.spline_order = 5;
+                    traj.times.resize(M);
+                    traj.positions.resize(M, J);
+                    traj.velocities = RowMatrixXd::Zero(M, J);
+                    traj.accelerations = RowMatrixXd::Zero(M, J);
+                    for (int k = 0; k < M; ++k) {
+                        const double tk = ts[static_cast<size_t>(k)];
+                        traj.times(k) = tk;
+                        const auto st = p_sync.eval_at_t(tk);
+                        traj.positions.row(k) = (req.q_now + st.s * u).transpose();
+                        traj.velocities.row(k) = (st.v * u).transpose();
+                        traj.accelerations.row(k) = (st.a * u).transpose();
+                    }
+                    traj.positions.row(0) = req.q_now.transpose();
+                    traj.velocities.row(0) = req.dq_now.transpose();
+                    traj.accelerations.row(0) = a0_vec.transpose();
+                    traj.velocities.row(M - 1).setZero();
+                    traj.accelerations.row(M - 1).setZero();
+                    candidates.emplace_back("certified_brake_order5", std::move(traj));
+                }
+            }
+        }
+    }
+
+    res.diagnostics.retime_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_gen0).count();
+
+    std::vector<double> samples, frames;
+    std::vector<int64_t> screen_rows, screen_pairs, viol_rows, viol_pairs;
+    std::string last_reason;
+    double accum_val_ms = 0.0;
+
+    for (auto& [label, cand] : candidates) {
+        if (is_cancelled()) return finish_cancelled();
+        if (deadline_exceeded()) return finish_timeout();
+
+        const auto tv0 = Clock::now();
+        auto vres = planner_detail::validate_trajectory_atomic(
+            snap, cand, cfg, vmax, amax, jmax, lo, hi, mc_ptr,
+            samples, frames, screen_rows, screen_pairs, viol_rows, viol_pairs, cancel_flag);
+        accum_val_ms += std::chrono::duration<double, std::milli>(Clock::now() - tv0).count();
+        res.diagnostics.strict_ccd = vres.strict_ccd;
+        if (vres.cancelled || is_cancelled()) return finish_cancelled();
+        if (deadline_exceeded()) return finish_timeout();
+
+        if (vres.ok) {
+            if ((cand.positions.row(0).transpose() - req.q_now).lpNorm<Eigen::Infinity>() > 1e-8 ||
+                (cand.velocities.row(0).transpose() - req.dq_now).lpNorm<Eigen::Infinity>() > 1e-8 ||
+                (req.has_ddq_now &&
+                 (cand.accelerations.row(0).transpose() - req.ddq_now).lpNorm<Eigen::Infinity>() > 1e-8)) {
+                vres.ok = false;
+                vres.reason = "braking trajectory failed to preserve start boundary";
+            }
+        }
+        if (vres.ok) {
+            const int last = cand.num_waypoints() - 1;
+            if (cand.velocities.row(last).lpNorm<Eigen::Infinity>() > 1e-6 ||
+                (cfg.spline_order == 5 &&
+                 cand.accelerations.row(last).lpNorm<Eigen::Infinity>() > 1e-5)) {
+                vres.ok = false;
+                vres.reason = "braking trajectory failed to reach stationary rest";
+            }
+        }
+        if (vres.ok) {
+            for (int j = 0; j < J && vres.ok; ++j) {
+                if (mask[static_cast<size_t>(j)]) continue;
+                if ((cand.positions.col(j).array() - req.q_now(j)).abs().maxCoeff() > 1e-9 ||
+                    cand.velocities.col(j).lpNorm<Eigen::Infinity>() > 1e-9 ||
+                    (cfg.spline_order == 5 && cand.accelerations.col(j).lpNorm<Eigen::Infinity>() > 1e-9)) {
+                    vres.ok = false;
+                    vres.reason = "braking trajectory moved a locked joint";
+                }
+            }
+        }
+
+        if (vres.ok) {
+            res.success = true;
+            const int M = cand.num_waypoints();
+            res.waypoint_indices.resize(static_cast<size_t>(M));
+            for (int k = 0; k < M; ++k) res.waypoint_indices[static_cast<size_t>(k)] = k;
+            res.trajectory = std::move(cand);
+            res.diagnostics.validate_ms = accum_val_ms;
+            res.diagnostics.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+            res.diagnostics.retimer_solve_path = label;
+            res.diagnostics.retimer_used_fallback = false;
+            res.diagnostics.retimer_fallback_reason.clear();
+            return res;
+        }
+        last_reason = vres.reason;
+    }
+
+    res.success = false;
+    res.diagnostics.validate_ms = accum_val_ms;
+    res.diagnostics.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+    res.reason = last_reason.empty()
+        ? "safe braking certification failed"
+        : ("safe braking certification failed: " + last_reason);
+    return res;
 }
 
 CandidateBatchResultNative MotionPlannerNative::verify_and_finalize_item(
@@ -2183,6 +2712,10 @@ CandidateBatchResultNative MotionPlannerNative::verify_and_finalize_item(
         }
         out.plan.diagnostics.retime_ms = accum_retime_ms;
         out.plan.diagnostics.validate_ms = std::max(0.0, out.verify_ms - accum_retime_ms);
+        out.plan.diagnostics.strict_ccd = fin.strict_ccd;
+        out.plan.diagnostics.retimer_solve_path = fin.retimer_solve_path;
+        out.plan.diagnostics.retimer_used_fallback = fin.retimer_used_fallback;
+        out.plan.diagnostics.retimer_fallback_reason = fin.retimer_fallback_reason;
         out.plan.diagnostics.total_ms = out.verify_ms;
         out.plan.diagnostics.seed_strategy = cand.seed_strategy.empty() ? "gpu_lbfgs" : cand.seed_strategy;
         return out;

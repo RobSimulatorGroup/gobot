@@ -279,120 +279,6 @@ double min_feasible_hermite_dt(const double* d, const double* v0, const double* 
     return h_hi;
 }
 
-// Certified feasible cubic Hermite segment duration search (returns nullopt if infeasible).
-std::optional<double> find_feasible_hermite_dt(
-    const double* d, const double* v0, const double* v1,
-    int J, const Eigen::VectorXd& vmax, const Eigen::VectorXd& amax,
-    const double* p0 = nullptr, const double* p1 = nullptr,
-    const Eigen::VectorXd* lower_limits = nullptr, const Eigen::VectorXd* upper_limits = nullptr) {
-    for (int j = 0; j < J; ++j) {
-        if (std::isfinite(vmax(j)) &&
-            (std::abs(v0[j]) > vmax(j) * (1.0 + 1e-6) || std::abs(v1[j]) > vmax(j) * (1.0 + 1e-6))) {
-            return std::nullopt;
-        }
-    }
-    auto check_h = [&](double h) -> bool {
-        if (!std::isfinite(h) || h <= 0.0) return false;
-        if (!hermite_segment_feasible(d, v0, v1, J, h, vmax, amax, 1e-6)) return false;
-        if (p0 != nullptr && p1 != nullptr && (lower_limits != nullptr || upper_limits != nullptr)) {
-            for (int j = 0; j < J; ++j) {
-                const auto [lo_p, hi_p] = cubic_hermite_scalar_range(p0[j], p1[j], v0[j], v1[j], h);
-                if (lower_limits != nullptr && std::isfinite((*lower_limits)(j)) && lo_p < (*lower_limits)(j) - 1e-6)
-                    return false;
-                if (upper_limits != nullptr && std::isfinite((*upper_limits)(j)) && hi_p > (*upper_limits)(j) + 1e-6)
-                    return false;
-            }
-        }
-        return true;
-    };
-    const double h_cand = min_feasible_hermite_dt(d, v0, v1, J, vmax, amax);
-    if (check_h(h_cand)) return h_cand;
-    // Fallback log scan in case position limits constrain large h differently from acceleration limits.
-    const double h_lo = 1e-4;
-    const double h_hi = std::max(20.0, std::min(1e4, h_cand * 8.0));
-    const double log_lo = std::log(h_lo), log_hi = std::log(h_hi);
-    constexpr int kSamples = 64;
-    for (int i = 0; i <= kSamples; ++i) {
-        const double h = std::exp(log_lo + (log_hi - log_lo) * (static_cast<double>(i) / static_cast<double>(kSamples)));
-        if (check_h(h)) return h;
-    }
-    return std::nullopt;
-}
-
-// Certified feasible quintic Hermite segment duration search (handles non-zero fixed v0, a0).
-// Checks velocity, acceleration, jerk, and optional joint position limits using exact/certified bounds.
-std::optional<double> find_feasible_quintic_dt(
-    const double* p0, const double* v0, const double* a0,
-    const double* p1, const double* v1, const double* a1,
-    int J, const Eigen::VectorXd& vmax, const Eigen::VectorXd& amax, const Eigen::VectorXd& jmax,
-    double h_hint,
-    const Eigen::VectorXd* lower_limits = nullptr, const Eigen::VectorXd* upper_limits = nullptr) {
-    constexpr double kTol = 1e-6;
-    const double scale = 1.0 + kTol;
-    for (int j = 0; j < J; ++j) {
-        if (std::isfinite(vmax(j))) {
-            if (std::abs(v0[j]) > vmax(j) * scale || std::abs(v1[j]) > vmax(j) * scale) return std::nullopt;
-            // Immediate right-derivative overshoot check at t = 0+ when |v0| == vmax and a0 pushes outward.
-            if (std::abs(v0[j]) >= vmax(j) * (1.0 - 1e-9) && v0[j] * a0[j] > 1e-9) return std::nullopt;
-        }
-        if (std::isfinite(amax(j))) {
-            if (std::abs(a0[j]) > amax(j) * scale || std::abs(a1[j]) > amax(j) * scale) return std::nullopt;
-        }
-    }
-
-    auto check_h = [&](double h) -> bool {
-        if (!std::isfinite(h) || h <= 0.0) return false;
-        for (int j = 0; j < J; ++j) {
-            const auto pk = quintic_hermite_scalar_peaks(p0[j], v0[j], a0[j], p1[j], v1[j], a1[j], h);
-            if (std::isfinite(vmax(j)) && (!std::isfinite(pk.max_vel) || pk.max_vel > vmax(j) * scale)) return false;
-            if (std::isfinite(amax(j)) && (!std::isfinite(pk.max_acc) || pk.max_acc > amax(j) * scale)) return false;
-            if (std::isfinite(jmax(j)) && (!std::isfinite(pk.max_jerk) || pk.max_jerk > jmax(j) * scale)) return false;
-            if (lower_limits != nullptr || upper_limits != nullptr) {
-                const auto [lo_p, hi_p] = quintic_hermite_scalar_pos_range(p0[j], v0[j], a0[j], p1[j], v1[j], a1[j], h);
-                if (lower_limits != nullptr && std::isfinite((*lower_limits)(j)) && lo_p < (*lower_limits)(j) - 1e-6)
-                    return false;
-                if (upper_limits != nullptr && std::isfinite((*upper_limits)(j)) && hi_p > (*upper_limits)(j) + 1e-6)
-                    return false;
-            }
-        }
-        return true;
-    };
-
-    const double base_h = (std::isfinite(h_hint) && h_hint > 1e-4) ? h_hint : 0.1;
-    // Scan log-spaced window [1e-4, max(32.0, base_h * 64.0)] to find any feasible window even when a0 != 0.
-    const double h_min = 1e-4;
-    const double h_max = std::max(32.0, std::min(1e3, base_h * 64.0));
-    const double log_min = std::log(h_min);
-    const double log_max = std::log(h_max);
-    constexpr int kGrid = 72;
-
-    double best_h = -1.0;
-    double prev_bad = h_min;
-    if (check_h(base_h)) {
-        best_h = base_h;
-    }
-    for (int i = 0; i <= kGrid; ++i) {
-        const double h = std::exp(log_min + (log_max - log_min) * (static_cast<double>(i) / static_cast<double>(kGrid)));
-        if (best_h > 0.0 && h >= best_h) break;
-        if (check_h(h)) {
-            best_h = h;
-            break;
-        }
-        prev_bad = h;
-    }
-    if (best_h <= 0.0) return std::nullopt;
-
-    // Refine downward toward the minimum feasible h in [prev_bad, best_h].
-    double lo = (prev_bad < best_h) ? prev_bad : (0.5 * best_h);
-    double hi = best_h;
-    for (int it = 0; it < 10; ++it) {
-        const double mid = 0.5 * (lo + hi);
-        if (check_h(mid)) hi = mid;
-        else lo = mid;
-    }
-    return hi;
-}
-
 // The squared distance in (q, w*dq) is a polynomial on each Hermite segment.
 // Its stationary points and the knots include every possible closest time.
 constexpr double anchor_velocity_weight = 0.1;
@@ -477,6 +363,134 @@ inline void append_anchor_extrema(const std::array<double, N>& derivative,
 }  // namespace
 
 namespace retime_detail {
+
+std::optional<double> find_feasible_hermite_dt(
+    const double* d, const double* v0, const double* v1,
+    int J, const Eigen::VectorXd& vmax, const Eigen::VectorXd& amax,
+    const double* p0, const double* p1,
+    const Eigen::VectorXd* lower_limits, const Eigen::VectorXd* upper_limits) {
+    Eigen::VectorXd safe_v(J), safe_a(J);
+    for (int j = 0; j < J; ++j) {
+        if (std::isfinite(vmax(j)) &&
+            (std::abs(v0[j]) > vmax(j) * (1.0 + 1e-6) || std::abs(v1[j]) > vmax(j) * (1.0 + 1e-6))) {
+            return std::nullopt;
+        }
+        safe_v(j) = std::isfinite(vmax(j)) ? vmax(j) : 1e6;
+        safe_a(j) = std::isfinite(amax(j)) ? amax(j) : 1e6;
+    }
+    auto check_h = [&](double h) -> bool {
+        if (!std::isfinite(h) || h <= 0.0) return false;
+        if (!hermite_segment_feasible(d, v0, v1, J, h, vmax, amax, 1e-6)) return false;
+        if (p0 != nullptr && p1 != nullptr && (lower_limits != nullptr || upper_limits != nullptr)) {
+            for (int j = 0; j < J; ++j) {
+                const auto [lo_p, hi_p] = cubic_hermite_scalar_range(p0[j], p1[j], v0[j], v1[j], h);
+                if (lower_limits != nullptr && std::isfinite((*lower_limits)(j)) && lo_p < (*lower_limits)(j) - 1e-6)
+                    return false;
+                if (upper_limits != nullptr && std::isfinite((*upper_limits)(j)) && hi_p > (*upper_limits)(j) + 1e-6)
+                    return false;
+            }
+        }
+        return true;
+    };
+    const double h_cand = min_feasible_hermite_dt(d, v0, v1, J, safe_v, safe_a);
+    if (check_h(h_cand)) return h_cand;
+    // Fallback log scan in case position limits constrain large h differently from acceleration limits.
+    const double h_lo = 1e-4;
+    const double h_hi = std::max(20.0, std::min(1e4, h_cand * 8.0));
+    const double log_lo = std::log(h_lo), log_hi = std::log(h_hi);
+    constexpr int kSamples = 80;
+    double best_h = -1.0;
+    double prev_bad = h_lo;
+    for (int i = 0; i <= kSamples; ++i) {
+        const double h = std::exp(log_lo + (log_hi - log_lo) * (static_cast<double>(i) / static_cast<double>(kSamples)));
+        if (check_h(h)) {
+            best_h = h;
+            break;
+        }
+        prev_bad = h;
+    }
+    if (best_h <= 0.0) return std::nullopt;
+    double lo = (prev_bad < best_h) ? prev_bad : (0.5 * best_h);
+    double hi = best_h;
+    for (int it = 0; it < 10; ++it) {
+        const double mid = 0.5 * (lo + hi);
+        if (check_h(mid)) hi = mid;
+        else lo = mid;
+    }
+    return hi;
+}
+
+std::optional<double> find_feasible_quintic_dt(
+    const double* p0, const double* v0, const double* a0,
+    const double* p1, const double* v1, const double* a1,
+    int J, const Eigen::VectorXd& vmax, const Eigen::VectorXd& amax, const Eigen::VectorXd& jmax,
+    double h_hint,
+    const Eigen::VectorXd* lower_limits, const Eigen::VectorXd* upper_limits) {
+    constexpr double kTol = 1e-6;
+    const double scale = 1.0 + kTol;
+    for (int j = 0; j < J; ++j) {
+        if (std::isfinite(vmax(j))) {
+            if (std::abs(v0[j]) > vmax(j) * scale || std::abs(v1[j]) > vmax(j) * scale) return std::nullopt;
+            // Immediate right-derivative overshoot check at t = 0+ when |v0| == vmax and a0 pushes outward.
+            if (std::abs(v0[j]) >= vmax(j) * (1.0 - 1e-9) && v0[j] * a0[j] > 1e-9) return std::nullopt;
+        }
+        if (std::isfinite(amax(j))) {
+            if (std::abs(a0[j]) > amax(j) * scale || std::abs(a1[j]) > amax(j) * scale) return std::nullopt;
+        }
+    }
+
+    auto check_h = [&](double h) -> bool {
+        if (!std::isfinite(h) || h <= 0.0) return false;
+        for (int j = 0; j < J; ++j) {
+            const auto pk = quintic_hermite_scalar_peaks(p0[j], v0[j], a0[j], p1[j], v1[j], a1[j], h);
+            if (std::isfinite(vmax(j)) && (!std::isfinite(pk.max_vel) || pk.max_vel > vmax(j) * scale)) return false;
+            if (std::isfinite(amax(j)) && (!std::isfinite(pk.max_acc) || pk.max_acc > amax(j) * scale)) return false;
+            if (std::isfinite(jmax(j)) && (!std::isfinite(pk.max_jerk) || pk.max_jerk > jmax(j) * scale)) return false;
+            if (lower_limits != nullptr || upper_limits != nullptr) {
+                const auto [lo_p, hi_p] = quintic_hermite_scalar_pos_range(p0[j], v0[j], a0[j], p1[j], v1[j], a1[j], h);
+                if (lower_limits != nullptr && std::isfinite((*lower_limits)(j)) && lo_p < (*lower_limits)(j) - 1e-6)
+                    return false;
+                if (upper_limits != nullptr && std::isfinite((*upper_limits)(j)) && hi_p > (*upper_limits)(j) + 1e-6)
+                    return false;
+            }
+        }
+        return true;
+    };
+
+    const double base_h = (std::isfinite(h_hint) && h_hint > 1e-4) ? h_hint : 0.1;
+    // Scan log-spaced window [1e-4, max(32.0, base_h * 64.0)] to find any feasible window even when a0 != 0.
+    const double h_min = 1e-4;
+    const double h_max = std::max(32.0, std::min(1e3, base_h * 64.0));
+    const double log_min = std::log(h_min);
+    const double log_max = std::log(h_max);
+    constexpr int kGrid = 96;
+
+    double best_h = -1.0;
+    double prev_bad = h_min;
+    if (check_h(base_h)) {
+        best_h = base_h;
+    }
+    for (int i = 0; i <= kGrid; ++i) {
+        const double h = std::exp(log_min + (log_max - log_min) * (static_cast<double>(i) / static_cast<double>(kGrid)));
+        if (best_h > 0.0 && h >= best_h) break;
+        if (check_h(h)) {
+            best_h = h;
+            break;
+        }
+        prev_bad = h;
+    }
+    if (best_h <= 0.0) return std::nullopt;
+
+    // Refine downward toward the minimum feasible h in [prev_bad, best_h].
+    double lo = (prev_bad < best_h) ? prev_bad : (0.5 * best_h);
+    double hi = best_h;
+    for (int it = 0; it < 10; ++it) {
+        const double mid = 0.5 * (lo + hi);
+        if (check_h(mid)) hi = mid;
+        else lo = mid;
+    }
+    return hi;
+}
 
 void hermite_segment_peaks(const double* d, const double* v0, const double* v1,
                                   int J, double h, double* max_v, double* max_a) {
@@ -1431,6 +1445,47 @@ BoundsCheckResult check_trajectory_bounds(const TrajectoryNative& traj,
     return out;
 }
 
+void certify_toppra_output(
+    const ToppraRetimeOutput& out,
+    const Eigen::VectorXd& velocity_limits,
+    const Eigen::VectorXd& acceleration_limits,
+    int spline_order,
+    const Eigen::VectorXd* jerk_limits,
+    const Eigen::VectorXd* start_velocity,
+    const Eigen::VectorXd* start_acceleration,
+    const Eigen::VectorXd* lower_limits,
+    const Eigen::VectorXd* upper_limits) {
+    if (!out.head_feasible) {
+        throw std::invalid_argument("TOPP-RA moving head infeasible on segment 0");
+    }
+    const TrajectoryNative& traj = out.trajectory;
+    if (start_velocity != nullptr && start_acceleration != nullptr &&
+        start_velocity->size() == velocity_limits.size() &&
+        start_acceleration->size() == velocity_limits.size()) {
+        for (int j = 0; j < start_velocity->size(); ++j) {
+            const double v = (*start_velocity)(j);
+            if (std::isfinite(velocity_limits(j)) &&
+                std::abs(v) >= velocity_limits(j) * (1.0 - 1e-9) && v * (*start_acceleration)(j) > 1e-9) {
+                throw std::invalid_argument("infeasible start acceleration at velocity limit");
+            }
+        }
+    }
+    if (start_velocity != nullptr &&
+        (traj.velocities.row(0).transpose() - *start_velocity).lpNorm<Eigen::Infinity>() > 1e-8) {
+        throw std::invalid_argument("retimed trajectory failed to preserve start_velocity");
+    }
+    if (start_acceleration != nullptr &&
+        (traj.accelerations.row(0).transpose() - *start_acceleration).lpNorm<Eigen::Infinity>() > 1e-8) {
+        throw std::invalid_argument("retimed trajectory failed to preserve start_acceleration");
+    }
+    const auto bounds = check_trajectory_bounds(
+        traj, velocity_limits, acceleration_limits,
+        true, true, 1e-5, lower_limits, upper_limits, jerk_limits, spline_order == 5);
+    if (!bounds.ok) {
+        throw std::invalid_argument(bounds.reason);
+    }
+}
+
 TrajectoryNative retime_trajectory(const RowMatrixXd& positions,
                                           const Eigen::VectorXd& velocity_limits,
                                           const Eigen::VectorXd& acceleration_limits,
@@ -1450,23 +1505,32 @@ TrajectoryNative retime_trajectory(const RowMatrixXd& positions,
         if (has_dt) {
             throw std::invalid_argument("retimer='toppra' requires free timing (dt=None)");
         }
-        if (start_velocity != nullptr || start_acceleration != nullptr) {
-            throw std::invalid_argument(
-                "retimer='toppra' supports stationary start only in Step 1 (start_velocity=None, start_acceleration=None)");
-        }
         if (!stop_at_endpoints) {
             throw std::invalid_argument(
-                "retimer='toppra' requires stop_at_endpoints=True in Step 1 (stationary start and end)");
+                "retimer='toppra' requires stop_at_endpoints=True (stationary goal; explicit moving start is supported)");
+        }
+        if (start_acceleration != nullptr && spline_order != 5) {
+            throw std::invalid_argument("start_acceleration is only supported for quintic (spline_order=5) trajectories");
+        }
+        if (start_velocity != nullptr && start_acceleration != nullptr &&
+            start_velocity->size() == velocity_limits.size() &&
+            start_acceleration->size() == velocity_limits.size()) {
+            for (int j = 0; j < start_velocity->size(); ++j) {
+                const double v = (*start_velocity)(j);
+                if (std::isfinite(velocity_limits(j)) &&
+                    std::abs(v) >= velocity_limits(j) * (1.0 - 1e-9) && v * (*start_acceleration)(j) > 1e-9) {
+                    throw std::invalid_argument("infeasible start acceleration at velocity limit");
+                }
+            }
         }
         auto toppra_out = retime_candidate_toppra(
             positions, velocity_limits, acceleration_limits, stop_at_endpoints,
-            knot_velocity_scales, jerk_limits, spline_order, lower_limits, upper_limits);
-        traj = std::move(toppra_out.trajectory);
-        const auto bounds = check_trajectory_bounds(
-            traj, velocity_limits, acceleration_limits,
-            true, true, 1e-5, lower_limits, upper_limits, jerk_limits, spline_order == 5);
-        if (!bounds.ok) throw std::invalid_argument(bounds.reason);
-        return traj;
+            knot_velocity_scales, jerk_limits, spline_order, lower_limits, upper_limits,
+            start_velocity, start_acceleration);
+        certify_toppra_output(
+            toppra_out, velocity_limits, acceleration_limits, spline_order,
+            jerk_limits, start_velocity, start_acceleration, lower_limits, upper_limits);
+        return std::move(toppra_out.trajectory);
     }
 
     traj = retime_detail::retime_candidate(
@@ -1572,6 +1636,80 @@ TrajectoryNative slice_trajectory_suffix(const TrajectoryNative& traj, double t_
             out.dt = traj.dt;
         }
     }
+    return out;
+}
+
+TrajectoryNative slice_trajectory_interval(const TrajectoryNative& traj, double t_start, double t_end) {
+    const int T = traj.num_waypoints();
+    const int J = traj.num_joints();
+    validate_slice_input(traj);
+    if (!std::isfinite(t_start) || !std::isfinite(t_end)) {
+        throw std::invalid_argument("slice_trajectory_interval timestamps must be finite");
+    }
+    if (t_end < t_start - 1e-12) {
+        throw std::invalid_argument("slice_trajectory_interval requires t_end >= t_start");
+    }
+    const double t0 = traj.times(0);
+    const double t_last = traj.times(T - 1);
+    const double ta = std::clamp(t_start, t0, t_last);
+    const double tb = std::clamp(std::max(t_start, t_end), t0, t_last);
+
+    Eigen::VectorXd p_a(J), v_a(J), a_a(J);
+    traj.sample_single(ta, p_a, &v_a, &a_a);
+
+    TrajectoryNative out;
+    out.spline_order = traj.spline_order;
+    out.has_dt = false;
+    out.dt = 0.0;
+
+    if (tb - ta <= 1e-12) {
+        out.times = Eigen::VectorXd::Zero(2);
+        out.positions.resize(2, J);
+        out.velocities.resize(2, J);
+        out.accelerations.resize(2, J);
+        out.positions.row(0) = p_a.transpose();
+        out.positions.row(1) = p_a.transpose();
+        out.velocities.row(0) = v_a.transpose();
+        out.velocities.row(1) = v_a.transpose();
+        out.accelerations.row(0) = a_a.transpose();
+        out.accelerations.row(1) = a_a.transpose();
+        return out;
+    }
+
+    Eigen::VectorXd p_b(J), v_b(J), a_b(J);
+    traj.sample_single(tb, p_b, &v_b, &a_b);
+
+    std::vector<int> interior;
+    for (int i = 0; i < T; ++i) {
+        if (traj.times(i) > ta + 1e-12 && traj.times(i) < tb - 1e-12) {
+            interior.push_back(i);
+        }
+    }
+
+    const int M = 2 + static_cast<int>(interior.size());
+    out.times.resize(M);
+    out.positions.resize(M, J);
+    out.velocities.resize(M, J);
+    out.accelerations.resize(M, J);
+
+    out.times(0) = 0.0;
+    out.positions.row(0) = p_a.transpose();
+    out.velocities.row(0) = v_a.transpose();
+    out.accelerations.row(0) = a_a.transpose();
+
+    for (size_t idx = 0; idx < interior.size(); ++idx) {
+        const int src = interior[idx];
+        const int dst = 1 + static_cast<int>(idx);
+        out.times(dst) = traj.times(src) - ta;
+        out.positions.row(dst) = traj.positions.row(src);
+        out.velocities.row(dst) = traj.velocities.row(src);
+        out.accelerations.row(dst) = traj.accelerations.row(src);
+    }
+
+    out.times(M - 1) = tb - ta;
+    out.positions.row(M - 1) = p_b.transpose();
+    out.velocities.row(M - 1) = v_b.transpose();
+    out.accelerations.row(M - 1) = a_b.transpose();
     return out;
 }
 

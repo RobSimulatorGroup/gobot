@@ -769,6 +769,10 @@ class PlanningWorld:
     def version(self) -> int:
         return int(self._native.version)
 
+    def snapshot(self):
+        """Return an immutable C++ WorldSnapshot pinned to the current world version."""
+        return self._native.snapshot()
+
     @property
     def topology_version(self) -> int:
         return int(self._native.topology_version)

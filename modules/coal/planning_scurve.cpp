@@ -457,4 +457,182 @@ double solve_max_safe_entry_speed_scurve(
     return lo;
 }
 
+SCurveState SCurveBrakeProfile::eval_at_t(double t) const {
+    SCurveState st;
+    if (num_phases <= 0 || total_duration <= 0.0) {
+        st.s = final_displacement;
+        return st;
+    }
+    if (t <= 0.0) {
+        st.t = 0.0;
+        st.s = phases[0].s0;
+        st.v = phases[0].v0;
+        st.a = phases[0].a0;
+        return st;
+    }
+    if (t >= total_duration) {
+        st.t = total_duration;
+        st.s = final_displacement;
+        st.v = 0.0;
+        st.a = 0.0;
+        return st;
+    }
+    int idx = num_phases - 1;
+    for (int i = 0; i < num_phases; ++i) {
+        const auto& p = phases[static_cast<size_t>(i)];
+        if (t <= p.t0 + p.dt || i == num_phases - 1) {
+            idx = i;
+            break;
+        }
+    }
+    const auto& p = phases[static_cast<size_t>(idx)];
+    const double tau = std::clamp(t - p.t0, 0.0, p.dt);
+    st.t = p.t0 + tau;
+    advance_cubic_phase(p.s0, p.v0, p.a0, p.j, tau, st.s, st.v, st.a);
+    return st;
+}
+
+SCurveBrakeProfile solve_scalar_scurve_brake_to_rest(
+    double v0,
+    double a0,
+    double amax,
+    double jmax) {
+    if (!std::isfinite(v0) || !std::isfinite(a0)) {
+        throw std::invalid_argument("solve_scalar_scurve_brake_to_rest state must be finite");
+    }
+    if (!std::isfinite(amax) || amax <= 0.0) {
+        throw std::invalid_argument("solve_scalar_scurve_brake_to_rest amax must be finite and > 0");
+    }
+    if (!std::isfinite(jmax) || jmax <= 0.0) {
+        throw std::invalid_argument("solve_scalar_scurve_brake_to_rest jmax must be finite and > 0");
+    }
+
+    SCurveBrakeProfile prof;
+    if (std::abs(v0) <= 1e-15 && std::abs(a0) <= 1e-15) {
+        return prof;
+    }
+
+    const double sgn = (v0 > 1e-15 || (std::abs(v0) <= 1e-15 && a0 >= 0.0)) ? 1.0 : -1.0;
+    const double v_in = sgn * v0;
+    const double a_in = sgn * a0;
+
+    double t_cur = 0.0;
+    double s_cur = 0.0;
+    double v_cur = v_in;
+    double a_cur = a_in;
+    double peak_v = std::abs(v_cur);
+    double peak_a = std::abs(a_cur);
+
+    auto append_phase = [&](double dt, double j) {
+        if (dt <= 1e-14) return;
+        if (prof.num_phases > 0) {
+            auto& prev = prof.phases[static_cast<size_t>(prof.num_phases - 1)];
+            if (std::abs(prev.j - j) <= 1e-12 * std::max(1.0, jmax)) {
+                prev.dt += dt;
+                advance_cubic_phase(prev.s0, prev.v0, prev.a0, prev.j, prev.dt, s_cur, v_cur, a_cur);
+                prev.s1 = s_cur;
+                t_cur = prev.t0 + prev.dt;
+                peak_v = std::max(peak_v, std::abs(v_cur));
+                peak_a = std::max(peak_a, std::abs(a_cur));
+                return;
+            }
+        }
+        SCurvePhase ph;
+        ph.t0 = t_cur;
+        ph.dt = dt;
+        ph.s0 = s_cur;
+        ph.v0 = v_cur;
+        ph.a0 = a_cur;
+        ph.j = j;
+        advance_cubic_phase(ph.s0, ph.v0, ph.a0, ph.j, ph.dt, s_cur, v_cur, a_cur);
+        ph.s1 = s_cur;
+        t_cur += dt;
+        peak_v = std::max(peak_v, std::abs(v_cur));
+        peak_a = std::max(peak_a, std::abs(a_cur));
+        prof.phases[static_cast<size_t>(prof.num_phases++)] = ph;
+    };
+
+    auto brake_from_zero_accel = [&](double v_rem) {
+        const double vmag = std::abs(v_rem);
+        if (vmag <= 1e-15) return;
+        const double sv = (v_rem >= 0.0) ? 1.0 : -1.0;
+        const double a_crit = std::sqrt(vmag * jmax);
+        if (a_crit <= amax) {
+            const double dt = a_crit / jmax;
+            append_phase(dt, -sv * jmax);
+            append_phase(dt, sv * jmax);
+        } else {
+            const double dt_j = amax / jmax;
+            const double dt_c = std::max(0.0, (vmag - (amax * amax) / jmax) / amax);
+            append_phase(dt_j, -sv * jmax);
+            append_phase(dt_c, 0.0);
+            append_phase(dt_j, sv * jmax);
+        }
+    };
+
+    if (a_in >= 0.0) {
+        // Phase 1: ramp positive acceleration to 0 at -jmax, then brake peak velocity v1 to rest.
+        if (a_in > 0.0) {
+            append_phase(a_in / jmax, -jmax);
+        }
+        brake_from_zero_accel(v_cur);
+    } else {
+        const double a_mag = -a_in;
+        const double v_min_ramp = v_in - 0.5 * a_mag * a_mag / jmax;
+        if (v_min_ramp >= 0.0 && a_mag <= amax) {
+            // Can brake monotonically to rest without reversing.
+            const double a_p = std::sqrt(std::max(0.0, v_in * jmax + 0.5 * a_mag * a_mag));
+            if (a_p <= amax) {
+                const double dt1 = std::max(0.0, (a_p - a_mag) / jmax);
+                const double dt2 = a_p / jmax;
+                append_phase(dt1, -jmax);
+                append_phase(dt2, jmax);
+            } else {
+                const double dt1 = std::max(0.0, (amax - a_mag) / jmax);
+                append_phase(dt1, -jmax);
+                const double v_drop3 = 0.5 * amax * amax / jmax;
+                const double dt2 = std::max(0.0, (v_cur - v_drop3) / amax);
+                append_phase(dt2, 0.0);
+                append_phase(amax / jmax, jmax);
+            }
+        } else {
+            // Immediately ramp negative acceleration to 0 at +jmax, then brake residual velocity to rest.
+            append_phase(a_mag / jmax, jmax);
+            brake_from_zero_accel(v_cur);
+        }
+    }
+
+    // Check interior velocity extrema inside any phase where acceleration crosses zero.
+    for (int i = 0; i < prof.num_phases; ++i) {
+        const auto& ph = prof.phases[static_cast<size_t>(i)];
+        if (std::abs(ph.j) > 1e-15) {
+            const double tau_star = -ph.a0 / ph.j;
+            if (tau_star > 0.0 && tau_star < ph.dt) {
+                double s_ex = 0.0, v_ex = 0.0, a_ex = 0.0;
+                advance_cubic_phase(ph.s0, ph.v0, ph.a0, ph.j, tau_star, s_ex, v_ex, a_ex);
+                peak_v = std::max(peak_v, std::abs(v_ex));
+            }
+        }
+    }
+
+    // Restore original sign.
+    if (sgn < 0.0) {
+        for (int i = 0; i < prof.num_phases; ++i) {
+            auto& ph = prof.phases[static_cast<size_t>(i)];
+            ph.s0 = -ph.s0;
+            ph.s1 = -ph.s1;
+            ph.v0 = -ph.v0;
+            ph.a0 = -ph.a0;
+            ph.j = -ph.j;
+        }
+        s_cur = -s_cur;
+    }
+
+    prof.total_duration = t_cur;
+    prof.final_displacement = s_cur;
+    prof.peak_abs_velocity = peak_v;
+    prof.peak_abs_acceleration = peak_a;
+    return prof;
+}
+
 }  // namespace gobot::planning

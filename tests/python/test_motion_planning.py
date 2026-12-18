@@ -3694,7 +3694,7 @@ def test_toppra_retimer_analytic_bounds_and_step1_guards(simple_snapshot):
     np.testing.assert_allclose(t5.accelerations[0], 0.0, atol=1e-12)
     np.testing.assert_allclose(t5.accelerations[-1], 0.0, atol=1e-12)
 
-    # 4. Step-1 guards reject invalid retimer names, fixed dt, free endpoints, moving start, and replan().
+    # 4. Guards reject invalid retimer names, fixed dt, free endpoints, and order-3 start_acceleration / ddq_now.
     with pytest.raises(ValueError, match="retimer"):
         SolverConfig(retimer="unknown")
     with pytest.raises(ValueError, match="stop_at_endpoints"):
@@ -3705,13 +3705,24 @@ def test_toppra_retimer_analytic_bounds_and_step1_guards(simple_snapshot):
         SolverConfig(retimer="toppra", stop_at_endpoints=True, retime=False)
 
     cfg_toppra = SolverConfig(waypoints=8, stop_at_endpoints=True, strict_ccd=True, retimer="toppra")
-    with pytest.raises(ValueError, match="stationary start"):
-        MotionPlanRequest([0.0, 0.0, 0.0], [0.1, 0.0, 0.0], start_velocity=[0.1, 0.0, 0.0], config=cfg_toppra)
+    with pytest.raises(ValueError, match="start_acceleration"):
+        MotionPlanRequest([0.0, 0.0, 0.0], [0.1, 0.0, 0.0], start_acceleration=[0.1, 0.0, 0.0], config=cfg_toppra)
 
     world = PlanningWorld.from_snapshot(simple_snapshot, {"planning": "base"})
     planner = MotionPlanner(world, backend="coal")
-    with pytest.raises(ValueError, match="replan"):
-        planner.replan([-0.65, 0.35, 0.0], [0.0, 0.0, 0.0], goal=[-0.4, 0.35, 0.0], config=cfg_toppra)
+    with pytest.raises(ValueError, match="ddq_now"):
+        planner.replan(
+            [-0.65, 0.35, 0.0], [0.0, 0.0, 0.0], ddq_now=[0.1, 0.0, 0.0],
+            goal=[-0.4, 0.35, 0.0], config=cfg_toppra,
+        )
+    rep_ok = planner.replan([-0.65, 0.35, 0.0], [0.0, 0.0, 0.0], goal=[-0.4, 0.35, 0.0], config=cfg_toppra)
+    assert rep_ok.success and rep_ok.trajectory is not None, rep_ok.reason
+    assert rep_ok.diagnostics.retimer_solve_path not in ("", "builtin")
+    assert (
+        (rep_ok.diagnostics.retimer_solve_path == "step1_fallback_order5")
+        == rep_ok.diagnostics.retimer_used_fallback
+        == bool(rep_ok.diagnostics.retimer_fallback_reason)
+    )
 
 
 def test_toppra_step2a1_collinear_scurve_exact_and_dense_invariance():
@@ -4018,6 +4029,164 @@ def test_toppra_step2a2_curved_dense_damped_and_diagnostics(panda_snapshot):
     _assert_diag_consistent(raw_fb["diagnostics"])
 
 
+def test_toppra_step2b1_moving_start_head_blend_and_junction_ccd(panda_snapshot):
+    from gobot import _coal_native as cn
+    from gobot.planning import has_toppra_retimer, retime_trajectory
+    from gobot.planning.retime import check_trajectory_bounds
+
+    if not has_toppra_retimer():
+        pytest.skip("Built with GOB_BUILD_TOPPRA=OFF")
+
+    snapshot, (start_xyz, goal_xyz, _) = panda_snapshot
+    ignored = [
+        (("panda", a), ("panda", b))
+        for a, b in (("panda_link0", "panda_link2"), ("panda_link4", "panda_link6"), ("panda_link7", "panda_hand"))
+    ]
+    world = PlanningWorld.from_snapshot(snapshot, {"panda": "panda_link0"}, ignored_link_pairs=ignored)
+    world.set_jerk_limits(np.minimum(world.jerk_limits, 150.0))
+    planner = MotionPlanner(world, backend="coal")
+
+    down = np.diag([-1.0, 1.0, -1.0]).astype(np.float64)
+    seed = np.array([0.0, -0.5, 0.0, -2.0, 0.0, 1.5, -2.3], dtype=np.float64)
+    ik_s = planner.solve_ik(
+        [PoseConstraint(("panda", "panda_hand"), start_xyz, down, 1e-4, 1e-2)],
+        seed=world.initial_positions, num_seeds=4, margin=0.002, world_margin=0.002,
+    )
+    ik_g = planner.solve_ik(
+        [PoseConstraint(("panda", "panda_hand"), goal_xyz, down, 1e-4, 1e-2)],
+        seed=seed, num_seeds=4, margin=0.002, world_margin=0.002,
+    )
+    assert ik_s.success and ik_g.success
+
+    # Obtain a real collision-free curved 7-DOF Panda path.
+    base_res = planner.plan(
+        MotionPlanRequest(
+            ik_s.positions, ik_g.positions,
+            config=SolverConfig(
+                waypoints=14, margin=0.002, world_margin=0.002,
+                stop_at_endpoints=True, first_feasible=False, strict_ccd=True,
+                spline_order=5, retimer="builtin",
+            ),
+        )
+    )
+    assert base_res.success, base_res.reason
+    wp = base_res.trajectory.positions
+    dedup = [wp[0]]
+    for row in wp[1:]:
+        if np.linalg.norm(row - dedup[-1]) > 1e-12:
+            dedup.append(row)
+    wp_clean = np.asarray(dedup, dtype=np.float64)
+    d0 = wp_clean[1] - wp_clean[0]
+    u0 = d0 / np.linalg.norm(d0)
+    # Build an orthogonal 7-DOF direction for transverse testing.
+    ortho = np.zeros(7, dtype=np.float64)
+    ortho[np.argmin(np.abs(u0))] = 1.0
+    ortho = ortho - np.dot(ortho, u0) * u0
+    ortho /= np.linalg.norm(ortho)
+
+    vm = world.velocity_limits * 0.75
+    am = world.acceleration_limits * 0.75
+    jm = world.jerk_limits * 0.75
+    lo = world.lower_limits
+    hi = world.upper_limits
+
+    # 1. Direct retiming with aligned, transverse, reversing v0 and non-zero a0 (order 3 & order 5).
+    cases = [
+        ("aligned", 0.6 * u0, 0.8 * u0),
+        ("transverse", 0.4 * ortho, -0.6 * ortho),
+        ("reversing", -0.5 * u0, -0.5 * u0),
+        ("zero_v_nonzero_a", np.zeros(7, dtype=np.float64), 1.0 * u0),
+    ]
+    for name, v0, a0 in cases:
+        for order in (3, 5):
+            a_arg = a0 if order == 5 else None
+            if name == "zero_v_nonzero_a" and order == 3:
+                continue
+            raw = cn.retime_toppra_with_diagnostics(
+                wp_clean, vm, am, True, None, jm if order == 5 else None, order, lo, hi, v0, a_arg
+            )
+            diag = raw["diagnostics"]
+            assert (diag["solve_path"] == "step1_fallback_order5") == diag["used_fallback"] == bool(diag["fallback_reason"])
+
+            traj = retime_trajectory(
+                wp_clean, vm, am, stop_at_endpoints=True,
+                jerk_limits=jm if order == 5 else None,
+                spline_order=order, start_velocity=v0, start_acceleration=a_arg,
+                lower_limits=lo, upper_limits=hi, retimer="toppra",
+            )
+            np.testing.assert_allclose(traj.positions[0], wp_clean[0], atol=1e-11)
+            np.testing.assert_allclose(traj.velocities[0], v0, atol=1e-11)
+            np.testing.assert_allclose(traj.velocities[-1], 0.0, atol=1e-11)
+            if order == 5:
+                np.testing.assert_allclose(traj.accelerations[0], a0, atol=1e-11)
+                np.testing.assert_allclose(traj.accelerations[-1], 0.0, atol=1e-11)
+
+            # Junction continuity check at knot 1 (C^1 for order=3, C^2 for order=5).
+            t1 = float(traj.times[1])
+            eps = min(1e-7, 0.25 * t1, 0.25 * float(traj.times[2] - t1))
+            pl, vl, al = traj.sample(t1 - eps)
+            pr, vr, ar = traj.sample(t1 + eps)
+            np.testing.assert_allclose(pl, pr, atol=1e-5, err_msg=f"{name} order={order} pos jump")
+            np.testing.assert_allclose(vl, vr, atol=1e-4, err_msg=f"{name} order={order} vel jump")
+            if order == 5:
+                np.testing.assert_allclose(al, ar, atol=1e-3, err_msg=f"{name} order={order} acc jump")
+
+            ok_b, err_b, _ = check_trajectory_bounds(
+                traj, vm, am, lower_limits=lo, upper_limits=hi, jerk_limits=jm, check_jerk=(order == 5)
+            )
+            assert ok_b, f"{name} order={order}: {err_b}"
+
+    # 2. Infeasible moving starts raise ValueError deterministically.
+    v_at_max = np.zeros(7, dtype=np.float64)
+    v_at_max[0] = vm[0]
+    a_out = np.zeros(7, dtype=np.float64)
+    a_out[0] = 1.0
+    with pytest.raises(ValueError):
+        retime_trajectory(
+            wp_clean, vm, am, stop_at_endpoints=True, jerk_limits=jm, spline_order=5,
+            start_velocity=v_at_max, start_acceleration=a_out, lower_limits=lo, upper_limits=hi, retimer="toppra",
+        )
+    # Insufficient braking distance before joint limit.
+    wp_wall = wp_clean.copy()
+    wp_wall[0, 0] = lo[0] + 0.01
+    v_into_wall = np.zeros(7, dtype=np.float64)
+    v_into_wall[0] = -1.5
+    with pytest.raises(ValueError):
+        retime_trajectory(
+            wp_wall, vm, am, stop_at_endpoints=True, jerk_limits=jm, spline_order=5,
+            start_velocity=v_into_wall, lower_limits=lo, upper_limits=hi, retimer="toppra",
+        )
+
+    # 3. End-to-end 7-DOF Panda MotionPlanner.plan() with moving start, obstacle, and strict CCD.
+    for order in (3, 5):
+        v_start = 0.5 * u0
+        a_start = (0.6 * u0) if order == 5 else None
+        req = MotionPlanRequest(
+            ik_s.positions, ik_g.positions,
+            start_velocity=v_start,
+            start_acceleration=a_start,
+            config=SolverConfig(
+                waypoints=14, margin=0.002, world_margin=0.002,
+                stop_at_endpoints=True, first_feasible=False, strict_ccd=True,
+                spline_order=order, retimer="toppra",
+            ),
+        )
+        res = planner.plan(req)
+        assert res.success, f"Panda moving plan order={order}: {res.reason}"
+        np.testing.assert_allclose(res.trajectory.velocities[0], v_start, atol=1e-8)
+        if order == 5:
+            np.testing.assert_allclose(res.trajectory.accelerations[0], a_start, atol=1e-8)
+        ok_b, err_b, _ = check_trajectory_bounds(
+            res.trajectory, world.velocity_limits, world.acceleration_limits,
+            lower_limits=lo, upper_limits=hi, jerk_limits=world.jerk_limits, check_jerk=(order == 5),
+        )
+        assert ok_b, f"Panda moving bounds order={order}: {err_b}"
+        ok_c, err_c = world.validate_trajectory(
+            res.trajectory, margin=0.002, world_margin=0.002, strict_ccd=True, verify_original=True
+        )
+        assert ok_c, f"Panda moving CCD order={order}: {err_c}"
+
+
 def test_coal_native_abi_layout_singleton_and_mesh_lifecycle(simple_snapshot):
     """Verify ABI layout parity, single ThreadPool across hidden-visibility _coal_native, and mesh lifecycle."""
     from gobot import _coal_native as cn
@@ -4060,3 +4229,901 @@ def test_coal_native_abi_layout_singleton_and_mesh_lifecycle(simple_snapshot):
         dists = world.collision_distances(q0, verify_original=True)
         assert np.isfinite(dists).all()
         world.remove_obstacle(name)
+
+
+@pytest.mark.parametrize("order", [3, 5])
+@pytest.mark.parametrize("points", [[0., 0.], [0., -0.1], [0., -0.1, -0.2]])
+def test_toppra_rejects_infeasible_moving_head(order, points):
+    from gobot import _coal_native as cn
+    from gobot.planning import has_toppra_retimer
+
+    if not has_toppra_retimer():
+        pytest.skip("Built with GOB_BUILD_TOPPRA=OFF")
+    # Stopping requires at least 0.5, but the upper limit leaves only 0.01.
+    with pytest.raises(ValueError, match="moving head infeasible on segment 0"):
+        cn.retime_toppra_with_diagnostics(
+            np.array(points)[:, None], np.array([2.]), np.array([1.]), True, None,
+            np.array([10.]) if order == 5 else None, order, np.array([-1.]),
+            np.array([0.01]), np.array([1.]), None,
+        )
+
+
+@pytest.mark.parametrize(
+    "order,jmax,start_v",
+    [
+        (3, None, None),
+        (3, None, [0.1]),
+        (5, None, [0.1]),    # discrete knots stay <= 1.0, continuous quintic overshoots ~1.077
+        (5, [10.0], None),
+        (5, [10.0], [0.1]),
+    ],
+)
+def test_toppra_diagnostics_and_retime_reject_tail_position_overshoot(order, jmax, start_v):
+    from gobot import _coal_native as cn
+    from gobot.planning import has_toppra_retimer, retime_trajectory
+
+    if not has_toppra_retimer():
+        pytest.skip("Built with GOB_BUILD_TOPPRA=OFF")
+
+    pts = np.array([0.0, 0.2, 0.99, 1.0, 0.2], dtype=np.float64)[:, None]
+    vm = np.array([2.0], dtype=np.float64)
+    am = np.array([1.0], dtype=np.float64)
+    lo = np.array([-1.0], dtype=np.float64)
+    hi = np.array([1.0], dtype=np.float64)
+    jm = None if jmax is None else np.asarray(jmax, dtype=np.float64)
+    v0 = None if start_v is None else np.asarray(start_v, dtype=np.float64)
+
+    with pytest.raises(ValueError, match="joint position limits"):
+        cn.retime_toppra_with_diagnostics(pts, vm, am, True, None, jm, order, lo, hi, v0, None)
+    with pytest.raises(ValueError, match="joint position limits"):
+        retime_trajectory(
+            pts, vm, am, stop_at_endpoints=True, jerk_limits=jm, spline_order=order,
+            start_velocity=v0, lower_limits=lo, upper_limits=hi, retimer="toppra",
+        )
+
+    # Damping the reversal knot recovers a certified trajectory within [-1, 1] while preserving v0.
+    if order == 3 and v0 is not None:
+        ks = np.array([1.0, 1.0, 1.0, 0.0, 1.0], dtype=np.float64)
+        raw = cn.retime_toppra_with_diagnostics(pts, vm, am, True, ks, None, 3, lo, hi, v0, None)
+        assert float(np.max(raw["positions"])) <= 1.0 + 1e-6
+        np.testing.assert_allclose(raw["velocities"][0], v0, atol=1e-12)
+
+
+@pytest.mark.parametrize("order", [3, 5])
+def test_toppra_step2b2a_online_replan_handoff_and_dynamic_obstacles(panda_snapshot, order):
+    from gobot.planning import has_toppra_retimer
+    from gobot.planning.retime import check_trajectory_bounds
+
+    if not has_toppra_retimer():
+        pytest.skip("Built with GOB_BUILD_TOPPRA=OFF")
+
+    def assert_retimer_diag_invariant(diag, *, allow_reused: bool = False):
+        assert diag.retimer_solve_path not in ("", "builtin")
+        if not allow_reused:
+            assert diag.retimer_solve_path != "reused_prev"
+        is_fb = diag.retimer_solve_path == "step1_fallback_order5"
+        assert is_fb == diag.retimer_used_fallback == bool(diag.retimer_fallback_reason)
+
+    snapshot, (start_xyz, goal_xyz, _) = panda_snapshot
+    ignored = [
+        (("panda", a), ("panda", b))
+        for a, b in (("panda_link0", "panda_link2"), ("panda_link4", "panda_link6"), ("panda_link7", "panda_hand"))
+    ]
+    world = PlanningWorld.from_snapshot(snapshot, {"panda": "panda_link0"}, ignored_link_pairs=ignored)
+    for name in list(world._native.shape_names()):
+        if "pillar" in name.lower() or "obstacle" in name.lower():
+            world.remove_obstacle(name)
+    world.set_jerk_limits(np.minimum(world.jerk_limits, 150.0))
+    planner = MotionPlanner(world, backend="coal")
+
+    down = np.diag([-1.0, 1.0, -1.0]).astype(np.float64)
+    seed = np.array([0.0, -0.5, 0.0, -2.0, 0.0, 1.5, -2.3], dtype=np.float64)
+    ik_s = planner.solve_ik(
+        [PoseConstraint(("panda", "panda_hand"), start_xyz, down, 1e-4, 1e-2)],
+        seed=seed, num_seeds=4, margin=0.002, world_margin=0.01,
+    )
+    ik_g = planner.solve_ik(
+        [PoseConstraint(("panda", "panda_hand"), goal_xyz, down, 1e-4, 1e-2)],
+        seed=seed, num_seeds=4, margin=0.002, world_margin=0.01,
+    )
+    assert ik_s.success and ik_g.success
+    q_start = ik_s.positions
+    q_goal = ik_g.positions
+
+    mid_xy = 0.5 * (start_xyz[:2] + goal_xyz[:2])
+    obs_size = (0.08, 0.08, 0.44)
+    obs_clear = np.array([mid_xy[0] + 0.35, mid_xy[1] + 0.30, 0.42], dtype=np.float64)
+    world.add_box("moving_pillar", obs_size, obs_clear)
+
+    cfg = SolverConfig(
+        waypoints=14,
+        margin=0.002,
+        world_margin=0.01,
+        stop_at_endpoints=True,
+        strict_ccd=True,
+        spline_order=order,
+        retimer="toppra",
+        velocity_scale=0.8,
+        acceleration_scale=0.8,
+        jerk_scale=0.8,
+    )
+    init = planner.plan(MotionPlanRequest(q_start, q_goal, config=cfg))
+    assert init.success and init.trajectory is not None, init.reason
+    assert init.world_version == world.version
+    assert_retimer_diag_invariant(init.diagnostics)
+    ok_init, err_init = world.validate_trajectory(
+        init.trajectory, margin=0.002, world_margin=0.01, strict_ccd=True, verify_original=True,
+    )
+    assert ok_init, err_init
+
+    # Tick 1: Harmless obstacle motion + scheduled future handoff -> Stage 1 re-validates & reuses suffix.
+    v_before = world.version
+    world.update_obstacle_pose("moving_pillar", obs_clear + np.array([0.02, 0.02, 0.0]))
+    assert world.version > v_before
+
+    t_sw1 = min(0.15, 0.25 * init.trajectory.duration)
+    q_h1, dq_h1, ddq_h1 = init.trajectory.sample(t_sw1)
+    r1 = planner.replan(
+        q_h1,
+        dq_h1,
+        ddq_now=(ddq_h1 if order == 5 else None),
+        prev_traj=init.trajectory,
+        t_on_prev=t_sw1,
+        config=cfg,
+        time_budget_s=1.0,
+    )
+    assert r1.success and r1.trajectory is not None, r1.reason
+    assert r1.world_version == world.version
+    assert r1.diagnostics.seed_strategy == "reused_prev"
+    assert r1.diagnostics.retimer_solve_path == "reused_prev"
+    assert not r1.diagnostics.retimer_used_fallback
+    assert r1.diagnostics.retimer_fallback_reason == ""
+    ok_r1, err_r1 = world.validate_trajectory(
+        r1.trajectory, margin=0.002, world_margin=0.01, strict_ccd=True, verify_original=True,
+    )
+    assert ok_r1, err_r1
+    p1, v1, a1 = r1.trajectory.sample(0.0)
+    np.testing.assert_allclose(p1, q_h1, atol=1e-8)
+    np.testing.assert_allclose(v1, dq_h1, atol=1e-8)
+    if order == 5:
+        np.testing.assert_allclose(a1, ddq_h1, atol=1e-8)
+
+    # Tick 2: Dynamic obstacle sweeps into the remaining corridor -> stale reuse rejected, moving-start TOPP-RA detours.
+    t_sw2 = min(0.05, 0.15 * r1.trajectory.duration)
+    q_h2, dq_h2, ddq_h2 = r1.trajectory.sample(t_sw2)
+    q_mid, _, _ = r1.trajectory.sample(0.55 * r1.trajectory.duration)
+    mid_hand_pos, _ = world.link_pose(q_mid, ("panda", "panda_hand"))
+    world.update_obstacle_pose("moving_pillar", np.array([mid_hand_pos[0], mid_hand_pos[1], 0.42], dtype=np.float64))
+    assert r1.world_version != world.version
+    ok_old, _ = world.validate_trajectory(r1.trajectory, margin=0.002, world_margin=0.01, strict_ccd=True)
+    assert not ok_old
+
+    r2 = planner.replan(
+        q_h2,
+        dq_h2,
+        ddq_now=(ddq_h2 if order == 5 else None),
+        prev_traj=r1.trajectory,
+        t_on_prev=t_sw2,
+        config=cfg,
+        time_budget_s=1.5,
+    )
+    assert r2.success and r2.trajectory is not None, r2.reason
+    assert r2.world_version == world.version
+    assert r2.diagnostics.seed_strategy != "reused_prev"
+    assert_retimer_diag_invariant(r2.diagnostics)
+
+    p2, v2, a2 = r2.trajectory.sample(0.0)
+    np.testing.assert_allclose(p2, q_h2, atol=1e-8)
+    np.testing.assert_allclose(v2, dq_h2, atol=1e-8)
+    if order == 5:
+        np.testing.assert_allclose(a2, ddq_h2, atol=1e-8)
+    np.testing.assert_allclose(r2.trajectory.velocities[-1], 0.0, atol=1e-6)
+    if order == 5:
+        np.testing.assert_allclose(r2.trajectory.accelerations[-1], 0.0, atol=1e-5)
+
+    ok_b2, err_b2, _ = check_trajectory_bounds(
+        r2.trajectory,
+        world.velocity_limits * cfg.velocity_scale,
+        world.acceleration_limits * cfg.acceleration_scale,
+        lower_limits=world.lower_limits,
+        upper_limits=world.upper_limits,
+        jerk_limits=(world.jerk_limits * cfg.jerk_scale if order == 5 else None),
+        check_jerk=(order == 5),
+    )
+    assert ok_b2, err_b2
+    ok_c2, err_c2 = world.validate_trajectory(
+        r2.trajectory, margin=0.002, world_margin=0.01, strict_ccd=True, verify_original=True,
+    )
+    assert ok_c2, err_c2
+
+    # Tick 3: Scheduled future handoff + mid-motion goal shift -> C^1 / C^2 smooth redirection.
+    t_sw3 = min(0.08, 0.25 * r2.trajectory.duration)
+    q_h3, dq_h3, ddq_h3 = r2.trajectory.sample(t_sw3)
+    q_goal_alt = q_goal.copy()
+    q_goal_alt[6] = np.clip(q_goal_alt[6] + 0.35, world.lower_limits[6] + 0.05, world.upper_limits[6] - 0.05)
+    q_goal_alt[5] = np.clip(q_goal_alt[5] + 0.10, world.lower_limits[5] + 0.05, world.upper_limits[5] - 0.05)
+    assert world.collision_distances(q_goal_alt).min() > 0.015
+
+    r3 = planner.replan(
+        q_h3,
+        dq_h3,
+        ddq_now=(ddq_h3 if order == 5 else None),
+        goal=q_goal_alt,
+        prev_traj=r2.trajectory,
+        t_on_prev=t_sw3,
+        config=cfg,
+        time_budget_s=1.5,
+    )
+    assert r3.success and r3.trajectory is not None, r3.reason
+    assert r3.world_version == world.version
+    assert r3.diagnostics.seed_strategy != "reused_prev"
+    assert_retimer_diag_invariant(r3.diagnostics)
+
+    p3, v3, a3 = r3.trajectory.sample(0.0)
+    np.testing.assert_allclose(p3, q_h3, atol=1e-8)
+    np.testing.assert_allclose(v3, dq_h3, atol=1e-8)
+    if order == 5:
+        np.testing.assert_allclose(a3, ddq_h3, atol=1e-8)
+    np.testing.assert_allclose(r3.trajectory.positions[-1], q_goal_alt, atol=1e-6)
+    ok_b3, err_b3, _ = check_trajectory_bounds(
+        r3.trajectory,
+        world.velocity_limits * cfg.velocity_scale,
+        world.acceleration_limits * cfg.acceleration_scale,
+        lower_limits=world.lower_limits,
+        upper_limits=world.upper_limits,
+        jerk_limits=(world.jerk_limits * cfg.jerk_scale if order == 5 else None),
+        check_jerk=(order == 5),
+    )
+    assert ok_b3, err_b3
+    ok_c3, err_c3 = world.validate_trajectory(
+        r3.trajectory, margin=0.002, world_margin=0.01, strict_ccd=True, verify_original=True,
+    )
+    assert ok_c3, err_c3
+
+
+@pytest.mark.parametrize("order", [3, 5])
+def test_toppra_step2b2b_online_safety_braking_prefix_stale_cancel_estop_and_recovery(panda_snapshot, order):
+    from gobot.planning import (
+        CancelToken,
+        ExecutionState,
+        HandoffOutcome,
+        OnlineTrajectoryExecutor,
+        PlanDiscardReason,
+        has_toppra_retimer,
+        slice_trajectory_interval,
+    )
+    from gobot.planning.retime import check_trajectory_bounds
+
+    if not has_toppra_retimer():
+        pytest.skip("Built with GOB_BUILD_TOPPRA=OFF")
+
+    snapshot, (start_xyz, goal_xyz, _) = panda_snapshot
+    ignored = [
+        (("panda", a), ("panda", b))
+        for a, b in (("panda_link0", "panda_link2"), ("panda_link4", "panda_link6"), ("panda_link7", "panda_hand"))
+    ]
+    world = PlanningWorld.from_snapshot(snapshot, {"panda": "panda_link0"}, ignored_link_pairs=ignored)
+    for name in list(world._native.shape_names()):
+        if "pillar" in name.lower() or "obstacle" in name.lower():
+            world.remove_obstacle(name)
+    world.set_jerk_limits(np.minimum(world.jerk_limits, 150.0))
+    planner = MotionPlanner(world, backend="coal")
+
+    down = np.diag([-1.0, 1.0, -1.0]).astype(np.float64)
+    seed = np.array([0.0, -0.5, 0.0, -2.0, 0.0, 1.5, -2.3], dtype=np.float64)
+    ik_s = planner.solve_ik(
+        [PoseConstraint(("panda", "panda_hand"), start_xyz, down, 1e-4, 1e-2)],
+        seed=seed, num_seeds=4, margin=0.002, world_margin=0.01,
+    )
+    ik_g = planner.solve_ik(
+        [PoseConstraint(("panda", "panda_hand"), goal_xyz, down, 1e-4, 1e-2)],
+        seed=seed, num_seeds=4, margin=0.002, world_margin=0.01,
+    )
+    assert ik_s.success and ik_g.success
+    q_start, q_goal = ik_s.positions, ik_g.positions
+
+    mid_xy = 0.5 * (start_xyz[:2] + goal_xyz[:2])
+    world.add_box("far_bg", (0.08, 0.08, 0.20), np.array([mid_xy[0] + 0.55, mid_xy[1] + 0.55, 0.42]))
+
+    cfg = SolverConfig(
+        waypoints=14,
+        margin=0.002,
+        world_margin=0.01,
+        stop_at_endpoints=True,
+        strict_ccd=True,
+        spline_order=order,
+        retimer="toppra",
+        velocity_scale=0.55,
+        acceleration_scale=0.80,
+        jerk_scale=0.80,
+    )
+    init = planner.plan(MotionPlanRequest(q_start, q_goal, config=cfg))
+    assert init.success and init.trajectory is not None, init.reason
+
+    # Verify slice_trajectory_interval exactness in Python.
+    dur = init.trajectory.duration
+    sub = slice_trajectory_interval(init.trajectory, 0.10 * dur, 0.35 * dur)
+    np.testing.assert_allclose(sub.duration, 0.25 * dur, atol=1e-11)
+    p_orig, v_orig, a_orig = init.trajectory.sample(0.22 * dur)
+    p_sub, v_sub, a_sub = sub.sample(0.12 * dur)
+    np.testing.assert_allclose(p_sub, p_orig, atol=1e-11)
+    np.testing.assert_allclose(v_sub, v_orig, atol=1e-10)
+    if order == 5:
+        np.testing.assert_allclose(a_sub, a_orig, atol=1e-9)
+
+    executor = OnlineTrajectoryExecutor(world, cfg)
+    st0 = executor.start_trajectory(init)
+    assert st0.state == ExecutionState.EXECUTING
+    assert st0.outcome == HandoffOutcome.COMMITTED
+
+    t_now = 0.05 * dur
+    t_handoff = 0.65 * dur
+    q_sw, dq_sw, ddq_sw = init.trajectory.sample(t_handoff)
+
+    # 1a. Timeout rejection -> discarded cleanly, continues safe active trajectory.
+    ex_1a = OnlineTrajectoryExecutor(world, cfg)
+    assert ex_1a.start_trajectory(init).outcome == HandoffOutcome.COMMITTED
+    to_res = planner.replan(
+        q_sw, dq_sw, prev_traj=init.trajectory, ddq_now=(ddq_sw if order == 5 else None),
+        t_on_prev=t_handoff, time_budget_s=1e-6, config=cfg,
+    )
+    assert not to_res.success and to_res.diagnostics.timed_out
+    st_to = ex_1a.commit_replan(to_res, t_now, t_handoff)
+    assert st_to.state == ExecutionState.EXECUTING
+    assert st_to.outcome == HandoffOutcome.CONTINUED_ACTIVE
+    assert st_to.discard_reason == PlanDiscardReason.TIMED_OUT
+
+    # 1b. Cancellation via CancelToken -> discarded cleanly.
+    ex_1b = OnlineTrajectoryExecutor(world, cfg)
+    assert ex_1b.start_trajectory(init).outcome == HandoffOutcome.COMMITTED
+    tok = CancelToken()
+    tok.cancel()
+    assert tok.is_cancelled
+    c_res = planner.replan(
+        q_sw, dq_sw, prev_traj=init.trajectory, ddq_now=(ddq_sw if order == 5 else None),
+        t_on_prev=t_handoff, config=cfg, cancel=tok,
+    )
+    assert not c_res.success and c_res.diagnostics.cancelled
+    st_c = ex_1b.commit_replan(c_res, t_now, t_handoff)
+    assert st_c.state == ExecutionState.EXECUTING
+    assert st_c.outcome == HandoffOutcome.CONTINUED_ACTIVE
+    assert st_c.discard_reason == PlanDiscardReason.CANCELLED
+
+    # 1c. Stale world_version rejection when world updates while planning on older pinned snapshot (P2).
+    ex_1c = OnlineTrajectoryExecutor(world, cfg)
+    assert ex_1c.start_trajectory(init).outcome == HandoffOutcome.COMMITTED
+    old_snap = world.snapshot()
+    world.update_obstacle_pose("far_bg", np.array([mid_xy[0] + 0.58, mid_xy[1] + 0.58, 0.42]))
+    stale_res = planner.replan(
+        q_sw, dq_sw, prev_traj=init.trajectory, ddq_now=(ddq_sw if order == 5 else None),
+        t_on_prev=t_handoff, config=cfg, snapshot=old_snap,
+    )
+    assert stale_res.success and stale_res.world_version != world.version
+    st_stale = ex_1c.commit_replan(stale_res, t_now, t_handoff)
+    assert st_stale.state == ExecutionState.EXECUTING
+    assert st_stale.outcome == HandoffOutcome.CONTINUED_ACTIVE
+    assert st_stale.discard_reason == PlanDiscardReason.STALE_WORLD_VERSION
+
+    # 2. P1: Obstacle intrudes into [t_now, t_handoff] prefix while [t_handoff, T] stays clear.
+    #    Replan targeting t_handoff succeeds, but executor rejects handoff and enters certified Braking!
+    q_now, dq_now, ddq_now = init.trajectory.sample(t_now)
+    q_intrude, _, _ = init.trajectory.sample(0.32 * dur)
+    hand_intrude, _ = world.link_pose(q_intrude, ("panda", "panda_hand"))
+    world.add_box("prefix_intruder", (0.05, 0.05, 0.16), np.array([hand_intrude[0], hand_intrude[1], hand_intrude[2]]))
+    assert world.collision_distances(q_now).min() > 0.02
+    assert world.collision_distances(q_sw).min() > 0.02
+
+    ok_suffix_plan = planner.replan(
+        q_sw, dq_sw, prev_traj=init.trajectory, ddq_now=(ddq_sw if order == 5 else None),
+        t_on_prev=t_handoff, config=cfg, time_budget_s=1.5,
+    )
+    assert ok_suffix_plan.success and ok_suffix_plan.world_version == world.version, ok_suffix_plan.reason
+
+    st_brk = executor.commit_replan(ok_suffix_plan, t_now, t_handoff)
+    assert not st_brk.prefix_safe
+    assert st_brk.discard_reason == PlanDiscardReason.UNSAFE_EXECUTION_PREFIX
+    assert st_brk.state == ExecutionState.BRAKING
+    assert st_brk.outcome == HandoffOutcome.ENTERED_BRAKING
+    assert st_brk.braking_certified
+    brake_traj = executor.active_trajectory
+    assert brake_traj is not None
+
+    bp0, bv0, ba0 = brake_traj.sample(0.0)
+    np.testing.assert_allclose(bp0, q_now, atol=1e-8)
+    np.testing.assert_allclose(bv0, dq_now, atol=1e-8)
+    if order == 5:
+        np.testing.assert_allclose(ba0, ddq_now, atol=1e-8)
+    np.testing.assert_allclose(brake_traj.velocities[-1], 0.0, atol=1e-6)
+    if order == 5:
+        np.testing.assert_allclose(brake_traj.accelerations[-1], 0.0, atol=1e-5)
+
+    ok_b, err_b, _ = check_trajectory_bounds(
+        brake_traj,
+        world.velocity_limits * cfg.velocity_scale,
+        world.acceleration_limits * cfg.acceleration_scale,
+        lower_limits=world.lower_limits,
+        upper_limits=world.upper_limits,
+        jerk_limits=(world.jerk_limits * cfg.jerk_scale if order == 5 else None),
+        check_jerk=(order == 5),
+    )
+    assert ok_b, err_b
+    ok_c, err_c = world.validate_trajectory(
+        brake_traj, margin=cfg.margin, world_margin=cfg.effective_world_margin,
+        strict_ccd=True, verify_original=True,
+    )
+    assert ok_c, err_c
+
+    # 3 & 5. Advance braking to STOPPED, clear intruder, replan with TOPP-RA and recover to EXECUTING.
+    for _ in range(60):
+        if executor.state != ExecutionState.BRAKING:
+            break
+        bstep = executor.advance_braking(0.05)
+        assert bstep.state != ExecutionState.EMERGENCY_STOP, bstep.reason
+    assert executor.state == ExecutionState.STOPPED
+    q_stopped = executor.stopped_position
+    assert q_stopped is not None
+
+    world.remove_obstacle("prefix_intruder")
+    rec_plan = planner.replan(
+        q_stopped, np.zeros(7, dtype=np.float64),
+        ddq_now=(np.zeros(7, dtype=np.float64) if order == 5 else None),
+        goal=q_goal, config=cfg, time_budget_s=1.5,
+    )
+    assert rec_plan.success and rec_plan.trajectory is not None, rec_plan.reason
+    st_rec = executor.commit_replan(rec_plan, 0.0, 0.0)
+    assert st_rec.state == ExecutionState.EXECUTING
+    assert st_rec.outcome == HandoffOutcome.COMMITTED
+    assert executor.active_trajectory is not None
+    np.testing.assert_allclose(executor.active_trajectory.positions[-1], q_goal, atol=1e-6)
+
+    # 4. Uncertifiable braking -> independent latching EMERGENCY_STOP -> safe reset -> recovery.
+    active = executor.active_trajectory
+    t_mid = 0.25 * active.duration
+    q_m, dq_m, ddq_m = active.sample(t_mid)
+    hand_m, _ = world.link_pose(q_m, ("panda", "panda_hand"))
+    world.add_box("estop_blocker", (0.24, 0.24, 0.24), hand_m)
+
+    # Direct plan_braking_trajectory must refuse to return an uncertified braking trajectory.
+    fail_brk = planner.plan_braking_trajectory(
+        q_m, dq_m, ddq_now=(ddq_m if order == 5 else None), config=cfg,
+    )
+    assert not fail_brk.success and fail_brk.trajectory is None and fail_brk.reason
+
+    st_estop = executor.validate_prefix_or_brake(t_mid, min(t_mid + 0.05, active.duration))
+    assert st_estop.state == ExecutionState.EMERGENCY_STOP
+    assert st_estop.outcome == HandoffOutcome.TRIGGERED_EMERGENCY_STOP
+    assert not st_estop.braking_certified
+    assert not executor.has_active_trajectory
+
+    # Latched: normal commit and colliding reset are rejected.
+    st_latched = executor.commit_replan(rec_plan, 0.0, 0.0)
+    assert st_latched.state == ExecutionState.EMERGENCY_STOP
+    assert st_latched.outcome == HandoffOutcome.REJECTED_IN_EMERGENCY_STOP
+    assert st_latched.discard_reason == PlanDiscardReason.EMERGENCY_STOP_LATCHED
+
+    st_bad_rst = executor.reset_from_emergency_stop(q_m)
+    assert st_bad_rst.state == ExecutionState.EMERGENCY_STOP
+    assert st_bad_rst.outcome == HandoffOutcome.REJECTED_IN_EMERGENCY_STOP
+
+    # Clear blocker -> explicit safe reset unlocks STOPPED -> fresh TOPP-RA plan recovers EXECUTING.
+    world.remove_obstacle("estop_blocker")
+    st_ok_rst = executor.reset_from_emergency_stop(q_m)
+    assert st_ok_rst.state == ExecutionState.STOPPED
+    assert st_ok_rst.outcome == HandoffOutcome.REACHED_STOPPED
+
+    post_plan = planner.replan(
+        q_m, np.zeros(7, dtype=np.float64),
+        ddq_now=(np.zeros(7, dtype=np.float64) if order == 5 else None),
+        goal=q_goal, config=cfg, time_budget_s=1.5,
+    )
+    assert post_plan.success and post_plan.trajectory is not None, post_plan.reason
+    st_post = executor.commit_replan(post_plan, 0.0, 0.0)
+    assert st_post.state == ExecutionState.EXECUTING
+    assert st_post.outcome == HandoffOutcome.COMMITTED
+
+
+@pytest.mark.parametrize("order", [3, 5])
+def test_toppra_step2b2b_executor_start_guards_and_candidate_recertification(panda_snapshot, order):
+    from gobot.planning import (
+        ExecutionState,
+        HandoffOutcome,
+        OnlineTrajectoryExecutor,
+        PlanDiscardReason,
+        PlanResult,
+        Trajectory,
+        has_toppra_retimer,
+    )
+
+    if not has_toppra_retimer():
+        pytest.skip("Built with GOB_BUILD_TOPPRA=OFF")
+
+    snapshot, (start_xyz, goal_xyz, _) = panda_snapshot
+    ignored = [
+        (("panda", a), ("panda", b))
+        for a, b in (("panda_link0", "panda_link2"), ("panda_link4", "panda_link6"), ("panda_link7", "panda_hand"))
+    ]
+    world = PlanningWorld.from_snapshot(snapshot, {"panda": "panda_link0"}, ignored_link_pairs=ignored)
+    for name in list(world._native.shape_names()):
+        if "pillar" in name.lower() or "obstacle" in name.lower():
+            world.remove_obstacle(name)
+    world.set_jerk_limits(np.minimum(world.jerk_limits, 150.0))
+    planner = MotionPlanner(world, backend="coal")
+
+    down = np.diag([-1.0, 1.0, -1.0]).astype(np.float64)
+    seed = np.array([0.0, -0.5, 0.0, -2.0, 0.0, 1.5, -2.3], dtype=np.float64)
+    ik_s = planner.solve_ik(
+        [PoseConstraint(("panda", "panda_hand"), start_xyz, down, 1e-4, 1e-2)],
+        seed=seed, num_seeds=4, margin=0.002, world_margin=0.01,
+    )
+    ik_g = planner.solve_ik(
+        [PoseConstraint(("panda", "panda_hand"), goal_xyz, down, 1e-4, 1e-2)],
+        seed=seed, num_seeds=4, margin=0.002, world_margin=0.01,
+    )
+    assert ik_s.success and ik_g.success
+    q_start, q_goal = ik_s.positions, ik_g.positions
+
+    mid_xy = 0.5 * (start_xyz[:2] + goal_xyz[:2])
+    world.add_box("far_bg", (0.08, 0.08, 0.20), np.array([mid_xy[0] + 0.55, mid_xy[1] + 0.55, 0.42]))
+
+    cfg = SolverConfig(
+        waypoints=14,
+        margin=0.002,
+        world_margin=0.01,
+        stop_at_endpoints=True,
+        strict_ccd=True,
+        spline_order=order,
+        retimer="toppra",
+        velocity_scale=0.55,
+        acceleration_scale=0.80,
+        jerk_scale=0.80,
+    )
+    init = planner.plan(MotionPlanRequest(q_start, q_goal, config=cfg))
+    assert init.success and init.trajectory is not None, init.reason
+    dur = init.trajectory.duration
+
+    # P1-2: Mutated trajectory in Python (same world_version!) MUST be rejected by start_trajectory().
+    bad_pos = init.trajectory.positions.copy()
+    bad_pos[2, 0] = 100.0
+    tampered_init = PlanResult(
+        trajectory=Trajectory(
+            times=init.trajectory.times.copy(),
+            positions=bad_pos,
+            velocities=init.trajectory.velocities.copy(),
+            accelerations=init.trajectory.accelerations.copy(),
+            dt=init.trajectory.dt,
+            spline_order=init.trajectory.spline_order,
+        ),
+        initial_positions=init.initial_positions,
+        goal_index=init.goal_index,
+        reason=init.reason,
+        diagnostics=init.diagnostics,
+        world_version=init.world_version,
+        waypoint_indices=init.waypoint_indices,
+    )
+    ex_fresh = OnlineTrajectoryExecutor(world, cfg)
+    st_tamp = ex_fresh.start_trajectory(tampered_init)
+    assert st_tamp.state == ExecutionState.IDLE
+    assert st_tamp.discard_reason == PlanDiscardReason.CANDIDATE_UNCERTIFIED
+    assert not ex_fresh.has_active_trajectory
+
+    # Mismatched spline_order and non-monotonic timestamps also rejected.
+    wrong_order = PlanResult(
+        trajectory=Trajectory(
+            times=init.trajectory.times.copy(),
+            positions=init.trajectory.positions.copy(),
+            velocities=init.trajectory.velocities.copy(),
+            accelerations=init.trajectory.accelerations.copy(),
+            dt=init.trajectory.dt,
+            spline_order=(3 if order == 5 else 5),
+        ),
+        initial_positions=init.initial_positions,
+        goal_index=init.goal_index,
+        reason=None,
+        diagnostics=init.diagnostics,
+        world_version=init.world_version,
+        waypoint_indices=init.waypoint_indices,
+    )
+    assert ex_fresh.start_trajectory(wrong_order).discard_reason == PlanDiscardReason.CANDIDATE_UNCERTIFIED
+
+    bad_times = init.trajectory.times.copy()
+    bad_times[2] = bad_times[1] - 0.01
+    nonmono = PlanResult(
+        trajectory=Trajectory(
+            times=bad_times,
+            positions=init.trajectory.positions.copy(),
+            velocities=init.trajectory.velocities.copy(),
+            accelerations=init.trajectory.accelerations.copy(),
+            dt=None,
+            spline_order=order,
+        ),
+        initial_positions=init.initial_positions,
+        goal_index=init.goal_index,
+        reason=None,
+        diagnostics=init.diagnostics,
+        world_version=init.world_version,
+        waypoint_indices=init.waypoint_indices,
+    )
+    assert ex_fresh.start_trajectory(nonmono).discard_reason == PlanDiscardReason.CANDIDATE_UNCERTIFIED
+
+    # P1-1: Start cleanly from IDLE, advance via timeout at 65%, then verify start_trajectory() is BLOCKED!
+    executor = OnlineTrajectoryExecutor(world, cfg)
+    assert executor.start_trajectory(init).outcome == HandoffOutcome.COMMITTED
+
+    t_now = 0.05 * dur
+    t_sw = 0.65 * dur
+    q_sw, dq_sw, ddq_sw = init.trajectory.sample(t_sw)
+    to_res = planner.replan(
+        q_sw, dq_sw, prev_traj=init.trajectory, ddq_now=(ddq_sw if order == 5 else None),
+        t_on_prev=t_sw, time_budget_s=1e-6, config=cfg,
+    )
+    st_to = executor.commit_replan(to_res, t_now, t_sw)
+    assert st_to.outcome == HandoffOutcome.CONTINUED_ACTIVE
+    assert np.isclose(executor.t_on_active, t_sw, atol=1e-12)
+
+    st_restart = executor.start_trajectory(init)
+    assert st_restart.state == ExecutionState.EXECUTING
+    assert st_restart.outcome == HandoffOutcome.CONTINUED_ACTIVE
+    assert st_restart.discard_reason == PlanDiscardReason.INVALID_EXECUTOR_STATE
+    assert not st_restart.prefix_safe
+    assert np.isclose(executor.t_on_active, t_sw, atol=1e-12)
+
+    # P1 (time monotonicity) + P2 (prefix_safe=False when rejected without certifying current prefix):
+    st_rewind = executor.commit_replan(init, 0.0, 0.0)
+    assert st_rewind.state == ExecutionState.EXECUTING
+    assert st_rewind.outcome == HandoffOutcome.CONTINUED_ACTIVE
+    assert st_rewind.discard_reason == PlanDiscardReason.INVALID_EXECUTION_TIME
+    assert not st_rewind.prefix_safe
+    assert np.isclose(executor.t_on_active, t_sw, atol=1e-12)
+    assert executor.active_trajectory is not None
+    assert np.isclose(executor.active_trajectory.duration, dur, atol=1e-12)
+
+    st_rewind_mid = executor.commit_replan(init, 0.30 * dur, t_sw)
+    assert st_rewind_mid.state == ExecutionState.EXECUTING
+    assert st_rewind_mid.outcome == HandoffOutcome.CONTINUED_ACTIVE
+    assert st_rewind_mid.discard_reason == PlanDiscardReason.INVALID_EXECUTION_TIME
+    assert not st_rewind_mid.prefix_safe
+    assert np.isclose(executor.t_on_active, t_sw, atol=1e-12)
+
+    st_pref_rewind = executor.validate_prefix_or_brake(0.0, 0.05)
+    assert st_pref_rewind.state == ExecutionState.EXECUTING
+    assert st_pref_rewind.outcome == HandoffOutcome.CONTINUED_ACTIVE
+    assert st_pref_rewind.discard_reason == PlanDiscardReason.INVALID_EXECUTION_TIME
+    assert not st_pref_rewind.prefix_safe
+    assert np.isclose(executor.t_on_active, t_sw, atol=1e-12)
+
+    # P1-2 in commit_replan(): tampered candidate rejected; when old suffix is blocked, triggers certified Braking!
+    executor = OnlineTrajectoryExecutor(world, cfg)
+    assert executor.start_trajectory(init).outcome == HandoffOutcome.COMMITTED
+    t_a = 0.03 * dur
+    t_b = 0.08 * dur
+    t_c = 0.35 * dur
+    qb, dqb, ddqb = init.trajectory.sample(t_b)
+    valid_rep = planner.replan(
+        qb, dqb, prev_traj=init.trajectory, ddq_now=(ddqb if order == 5 else None),
+        t_on_prev=t_b, config=cfg, time_budget_s=1.5,
+    )
+    assert valid_rep.success and valid_rep.trajectory is not None
+
+    bad_rep_pos = valid_rep.trajectory.positions.copy()
+    bad_rep_pos[2, 0] = 100.0
+    tampered_rep = PlanResult(
+        trajectory=Trajectory(
+            times=valid_rep.trajectory.times.copy(),
+            positions=bad_rep_pos,
+            velocities=valid_rep.trajectory.velocities.copy(),
+            accelerations=valid_rep.trajectory.accelerations.copy(),
+            dt=valid_rep.trajectory.dt,
+            spline_order=order,
+        ),
+        initial_positions=valid_rep.initial_positions,
+        goal_index=valid_rep.goal_index,
+        reason=None,
+        diagnostics=valid_rep.diagnostics,
+        world_version=valid_rep.world_version,
+        waypoint_indices=valid_rep.waypoint_indices,
+    )
+    st_tamp_safe = executor.commit_replan(tampered_rep, t_a, t_b)
+    assert st_tamp_safe.state == ExecutionState.EXECUTING
+    assert st_tamp_safe.outcome == HandoffOutcome.CONTINUED_ACTIVE
+    assert st_tamp_safe.discard_reason == PlanDiscardReason.CANDIDATE_UNCERTIFIED
+
+    # Block remaining suffix beyond t_c while keeping [t_b, t_c] prefix safe -> tampered candidate forces Braking!
+    q_late, _, _ = init.trajectory.sample(0.88 * dur)
+    hand_late, _ = world.link_pose(q_late, ("panda", "panda_hand"))
+    world.add_box("tamper_late_wall", (0.08, 0.08, 0.24), hand_late)
+    tampered_rep_cur = PlanResult(
+        trajectory=tampered_rep.trajectory,
+        initial_positions=tampered_rep.initial_positions,
+        goal_index=tampered_rep.goal_index,
+        reason=None,
+        diagnostics=tampered_rep.diagnostics,
+        world_version=world.version,
+        waypoint_indices=tampered_rep.waypoint_indices,
+    )
+    st_tamp_brk = executor.commit_replan(tampered_rep_cur, t_b, t_c)
+    assert st_tamp_brk.prefix_safe
+    assert st_tamp_brk.discard_reason == PlanDiscardReason.CANDIDATE_UNCERTIFIED
+    assert st_tamp_brk.state == ExecutionState.BRAKING
+    assert st_tamp_brk.outcome == HandoffOutcome.ENTERED_BRAKING
+    assert st_tamp_brk.braking_certified
+
+    # P1-1: start_trajectory() MUST be rejected while BRAKING!
+    st_brk_start = executor.start_trajectory(init)
+    assert st_brk_start.state == ExecutionState.BRAKING
+    assert st_brk_start.outcome == HandoffOutcome.CONTINUED_BRAKING
+    assert st_brk_start.discard_reason == PlanDiscardReason.INVALID_EXECUTOR_STATE
+
+    # P1 (braking time monotonicity): advance braking, then verify stale/regressed commit_replan()
+    # and validate_prefix_or_brake() are BOTH rejected with INVALID_EXECUTION_TIME!
+    assert executor.active_trajectory is not None
+    bdur = executor.active_trajectory.duration
+    assert bdur > 0.04
+    st_brk_step = executor.advance_braking(min(0.05, 0.4 * bdur))
+    assert st_brk_step.state == ExecutionState.BRAKING
+    t_brk_cur = executor.t_on_active
+    assert t_brk_cur > 0.0
+
+    st_brk_rewind = executor.commit_replan(init, 0.0, 0.5 * t_brk_cur)
+    assert st_brk_rewind.state == ExecutionState.BRAKING
+    assert st_brk_rewind.outcome == HandoffOutcome.CONTINUED_BRAKING
+    assert st_brk_rewind.discard_reason == PlanDiscardReason.INVALID_EXECUTION_TIME
+    assert not st_brk_rewind.prefix_safe
+    assert st_brk_rewind.braking_certified
+    assert np.isclose(executor.t_on_active, t_brk_cur, atol=1e-12)
+
+    st_brk_pref_rewind = executor.validate_prefix_or_brake(0.0, 0.5 * t_brk_cur)
+    assert st_brk_pref_rewind.state == ExecutionState.BRAKING
+    assert st_brk_pref_rewind.outcome == HandoffOutcome.CONTINUED_BRAKING
+    assert st_brk_pref_rewind.discard_reason == PlanDiscardReason.INVALID_EXECUTION_TIME
+    assert not st_brk_pref_rewind.prefix_safe
+    assert st_brk_pref_rewind.braking_certified
+    assert np.isclose(executor.t_on_active, t_brk_cur, atol=1e-12)
+
+    # Monotonic commit_replan() while BRAKING advances cleanly without error.
+    next_tb = min(t_brk_cur + 0.02, bdur)
+    st_brk_fwd = executor.commit_replan(init, t_brk_cur, next_tb)
+    assert st_brk_fwd.state != ExecutionState.EMERGENCY_STOP
+    assert st_brk_fwd.discard_reason == PlanDiscardReason.NONE
+    assert np.isclose(executor.t_on_active, next_tb, atol=1e-12)
+
+    # Finish braking to STOPPED, clear obstacle, verify start_trajectory() from STOPPED enforces continuity!
+    for _ in range(60):
+        if executor.state != ExecutionState.BRAKING:
+            break
+        assert executor.advance_braking(0.05).state != ExecutionState.EMERGENCY_STOP
+    assert executor.state == ExecutionState.STOPPED
+    q_stopped = executor.stopped_position
+    assert q_stopped is not None
+    world.remove_obstacle("tamper_late_wall")
+
+    # Plan starting at q_start != q_stopped must be rejected with HANDOFF_DISCONTINUITY!
+    plan_from_orig = planner.plan(MotionPlanRequest(q_start, q_goal, config=cfg))
+    assert plan_from_orig.success
+    st_stop_disc = executor.start_trajectory(plan_from_orig)
+    assert st_stop_disc.state == ExecutionState.STOPPED
+    assert st_stop_disc.discard_reason == PlanDiscardReason.HANDOFF_DISCONTINUITY
+    assert st_stop_disc.max_pos_jump > 1e-3
+
+    # Plan starting cleanly at (q_stopped, 0[, 0]) is certified and recovers to EXECUTING!
+    plan_from_stop = planner.plan(MotionPlanRequest(q_stopped, q_goal, config=cfg))
+    assert plan_from_stop.success
+    st_stop_ok = executor.start_trajectory(plan_from_stop)
+    assert st_stop_ok.state == ExecutionState.EXECUTING
+    assert st_stop_ok.outcome == HandoffOutcome.COMMITTED
+    assert st_stop_ok.discard_reason == PlanDiscardReason.NONE
+
+
+@pytest.mark.parametrize("order", [3, 5])
+def test_toppra_step2b2c_20hz_benchmark_and_stress_scenarios(panda_snapshot, order):
+    """Step 2b-2c Acceptance: 7-DOF Panda 20 Hz benchmark & 5-scenario stress suite with full certification."""
+    import importlib.util
+    from gobot.planning import has_toppra_retimer
+
+    if not has_toppra_retimer():
+        pytest.skip("Built with GOB_BUILD_TOPPRA=OFF")
+
+    demo_path = Path(__file__).resolve().parents[2] / "examples" / "reactive_replanning" / "demo.py"
+    spec = importlib.util.spec_from_file_location("reactive_replanning_demo_step2b2c", demo_path)
+    assert spec is not None and spec.loader is not None
+    demo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(demo)
+
+    results = demo.run_benchmark_suite(
+        hz=20.0,
+        spline_order=order,
+        retimer="toppra",
+        jerk_limit=(80.0 if order == 5 else None),
+        strict_ccd=True,
+        verbose=False,
+    )
+    assert set(results.keys()) == {
+        "static",
+        "dynamic_coal",
+        "dynamic_esdf",
+        "high_freq_version",
+        "timeout_cancel",
+        "brake_recover",
+        "wallclock_overrun",
+    }
+
+    for name, s in results.items():
+        assert s["reached_goal"], f"[{name} order={order}] did not reach goal: {s}"
+        assert s["max_pos_jump"] <= 1e-6, f"[{name}] pos jump {s['max_pos_jump']}"
+        assert s["max_vel_jump"] <= 1e-5, f"[{name}] vel jump {s['max_vel_jump']}"
+        if order == 5:
+            assert s["max_acc_jump"] <= 1e-4, f"[{name}] acc jump {s['max_acc_jump']}"
+
+        # Verify staged timing breakdown is populated & finite (20 Hz 50 ms budget includes full certification).
+        st = s["stages"]
+        for stage_key in ("replan", "prefix_validate", "candidate_certify", "executor_total", "full_tick"):
+            assert st[stage_key]["count"] > 0, f"[{name}] missing timing samples for {stage_key}"
+            for stat_key in ("p50_ms", "p95_ms", "p99_ms", "max_ms"):
+                val = st[stage_key][stat_key]
+                assert np.isfinite(val) and val >= 0.0, f"[{name}] invalid {stage_key}.{stat_key}={val}"
+        if name != "wallclock_overrun":
+            assert st["full_tick"]["p95_ms"] <= 50.0, (
+                f"[{name} order={order}] full-tick P95 exceeded 50 ms 20 Hz budget: {st['full_tick']}"
+            )
+            assert s["overrun_rate"] <= 0.05, f"[{name} order={order}] overrun rate too high: {s}"
+
+    # Scenario 1: Static continuous replanning.
+    st_static = results["static"]
+    assert st_static["legs_completed"] == st_static["legs_target"] == 2
+    assert st_static["success_rate"] == pytest.approx(1.0)
+    assert st_static["braking_triggers"] == 0
+    assert st_static["estop_triggers"] == 0
+    assert "reused_prev" in st_static["solve_paths"]
+    assert st_static["fresh_replan_count"] >= 6
+
+    # Scenario 2: Dynamic obstacle intrusion (Coal & ESDF).
+    for dyn_key in ("dynamic_coal", "dynamic_esdf"):
+        sd = results[dyn_key]
+        assert sd["success_rate"] >= 0.90, f"[{dyn_key} order={order}] low success rate: {sd}"
+        assert sd["estop_triggers"] == 0, f"[{dyn_key} order={order}] unexpected E-stop: {sd}"
+        assert "reused_prev" in sd["paths"]
+        assert ("warm_start" in sd["paths"]) or ("global_fallback" in sd["paths"])
+
+    # Scenario 3: High-frequency world_version updates (stale discard integrity).
+    shf = results["high_freq_version"]
+    assert shf["stale_rejection_integrity"] and shf["stale_commits"] == 0
+    assert shf["injected_stale_ticks"] > 0
+    assert shf["stale_discards"] >= shf["injected_stale_ticks"]
+    assert shf["background_version_updates"] > 0
+    assert shf["estop_triggers"] == 0
+
+    # Scenario 4: Forced timeouts & cooperative cancellations (safe continuation + braking fallback).
+    stc = results["timeout_cancel"]
+    assert stc["forced_timeouts"] >= 2
+    assert stc["forced_cancels"] >= 2
+    assert stc["safe_continued_on_fault"] >= 2
+    assert stc["braked_on_blocked_fault"] >= 1
+    assert stc["recoveries"] >= 1
+    assert stc["estop_triggers"] == 0
+    assert stc["discard_reasons"].get("timed_out", 0) >= 2
+    assert stc["discard_reasons"].get("cancelled", 0) >= 2
+    assert stc["stages"]["braking_certify"]["count"] >= 1
+
+    # Scenario 5: Repeated braking -> Stopped -> recovery + E-stop latch/reset long-term stability.
+    sbr = results["brake_recover"]
+    assert sbr["completed_brake_cycles"] >= 5
+    assert sbr["estop_reset_verified"]
+    assert sbr["recoveries"] >= 6
+    assert sbr["braking_triggers"] >= 5
+    assert sbr["stages"]["braking_certify"]["count"] >= 5
+
+    # Scenario 6 (P1/P2): Real wall-clock > 50 ms overrun & late-handoff braking continuity verification.
+    swo = results["wallclock_overrun"]
+    assert swo["wallclock_overrun_ticks"] == 3
+    assert swo["overrun_count"] == 3  # only the 3 artificially delayed > 65 ms ticks overran 50 ms
+    assert swo["max_overrun_elapsed_ms"] >= 50.0
+    assert swo["late_safe_rejected"] == 1
+    assert swo["backdate_rejected"] == 1
+    assert swo["late_blocked_braked"] == 1
+    assert swo["late_prefix_braked"] == 1
+    assert swo["max_brake_pos_jump"] <= 1e-8, f"late brake pos jump {swo['max_brake_pos_jump']}"
+    assert swo["max_brake_vel_jump"] <= 1e-8, f"late brake vel jump {swo['max_brake_vel_jump']}"
+    if order == 5:
+        assert swo["max_brake_acc_jump"] <= 1e-8, f"late brake acc jump {swo['max_brake_acc_jump']}"
+    assert swo["recoveries"] >= 2
+    assert swo["estop_triggers"] == 0
+    assert swo["stages"]["braking_certify"]["count"] >= 2

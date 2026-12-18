@@ -35,7 +35,8 @@ add_library(gobot_planning SHARED
     planning_sqp.cpp
     planning_manifold.cpp
     planning_cartesian.cpp
-    planning_planner.cpp)
+    planning_planner.cpp
+    planning_online.cpp)
 add_dependencies(gobot_planning gobot_coal_sdk)
 target_include_directories(gobot_planning PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_include_directories(gobot_planning SYSTEM PUBLIC "${coal_source}/include" "${coal_build}/include")

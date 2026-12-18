@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 import math
 
 import numpy as np
@@ -102,7 +103,7 @@ class SolverConfig:
                 raise ValueError("retimer='toppra' requires free timing (dt=None, retime=True)")
             if not self.stop_at_endpoints:
                 raise ValueError(
-                    "retimer='toppra' requires stop_at_endpoints=True in Step 1 (stationary start and end)"
+                    "retimer='toppra' requires stop_at_endpoints=True (stationary goal; explicit moving start is supported)"
                 )
 
     @property
@@ -161,13 +162,6 @@ class MotionPlanRequest:
             _validate_manifold_constraints(self.manifold_constraints)
         if self.start_acceleration is not None and self.config.spline_order != 5:
             raise ValueError("start_acceleration is only supported when config.spline_order == 5")
-        if self.config.retimer == "toppra" and (
-            self.start_velocity is not None or self.start_acceleration is not None
-        ):
-            raise ValueError(
-                "retimer='toppra' supports stationary start only in Step 1 "
-                "(start_velocity=None, start_acceleration=None)"
-            )
 
 
 @dataclass(frozen=True)
@@ -235,6 +229,69 @@ class PlanDiagnostics:
     seed_strategy: str = "straight"
     witnesses: np.ndarray | None = None
     timed_out: bool = False
+    cancelled: bool = False
+    retimer_solve_path: str = ""
+    retimer_used_fallback: bool = False
+    retimer_fallback_reason: str = ""
+
+
+class ExecutionState(str, Enum):
+    """State of the online safety-guarded trajectory executor."""
+
+    IDLE = "idle"
+    EXECUTING = "executing"
+    BRAKING = "braking"
+    STOPPED = "stopped"
+    EMERGENCY_STOP = "emergency_stop"
+
+
+class HandoffOutcome(str, Enum):
+    """Outcome of a single online executor handoff / safety-gate step."""
+
+    COMMITTED = "committed"
+    CONTINUED_ACTIVE = "continued_active"
+    ENTERED_BRAKING = "entered_braking"
+    CONTINUED_BRAKING = "continued_braking"
+    REACHED_STOPPED = "reached_stopped"
+    TRIGGERED_EMERGENCY_STOP = "triggered_emergency_stop"
+    REJECTED_IN_EMERGENCY_STOP = "rejected_in_emergency_stop"
+
+
+class PlanDiscardReason(str, Enum):
+    """Why a candidate plan was rejected by the online executor."""
+
+    NONE = "none"
+    CANCELLED = "cancelled"
+    TIMED_OUT = "timed_out"
+    PLAN_FAILED = "plan_failed"
+    STALE_WORLD_VERSION = "stale_world_version"
+    UNSAFE_EXECUTION_PREFIX = "unsafe_execution_prefix"
+    HANDOFF_DISCONTINUITY = "handoff_discontinuity"
+    EMERGENCY_STOP_LATCHED = "emergency_stop_latched"
+    INVALID_EXECUTOR_STATE = "invalid_executor_state"
+    INVALID_EXECUTION_TIME = "invalid_execution_time"
+    CANDIDATE_UNCERTIFIED = "candidate_uncertified"
+
+
+@dataclass(frozen=True)
+class ExecutorStepResult:
+    """Result returned by OnlineTrajectoryExecutor safety-gate transitions."""
+
+    state: ExecutionState
+    outcome: HandoffOutcome
+    discard_reason: PlanDiscardReason = PlanDiscardReason.NONE
+    world_version: int = 0
+    prefix_safe: bool = True
+    braking_certified: bool = False
+    max_pos_jump: float = 0.0
+    max_vel_jump: float = 0.0
+    max_acc_jump: float = 0.0
+    prefix_validate_ms: float = 0.0
+    candidate_certify_ms: float = 0.0
+    suffix_validate_ms: float = 0.0
+    braking_certify_ms: float = 0.0
+    total_ms: float = 0.0
+    reason: str | None = None
 
 
 @dataclass(frozen=True)

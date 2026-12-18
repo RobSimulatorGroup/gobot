@@ -115,7 +115,27 @@ struct ReplanRequestNative {
     double time_budget_s = 0.0;  // <= 0 disables total deadline
 };
 
+struct BrakingRequestNative {
+    Eigen::VectorXd q_now;
+    Eigen::VectorXd dq_now;
+    bool has_ddq_now = false;
+    Eigen::VectorXd ddq_now;
+    std::vector<uint8_t> active_mask;  // empty => all joints active
+    std::vector<PoseConstraintSpec> manifold_constraints;
+    SolverConfigNative config;
+    double time_budget_s = 0.0;  // <= 0 disables total deadline
+};
+
 enum class StrictCCDResult { NotRun, Passed, Failed };
+
+struct TrajectoryValidationNative {
+    StrictCCDResult strict_ccd = StrictCCDResult::NotRun;
+    bool ok = false;
+    bool cancelled = false;
+    std::string reason;
+    std::vector<int> bad_segments;
+    std::vector<int> manifold_bad_segments;
+};
 
 struct PlanDiagnosticsNative {
     StrictCCDResult strict_ccd = StrictCCDResult::NotRun;
@@ -130,6 +150,9 @@ struct PlanDiagnosticsNative {
     bool timed_out = false;
     bool cancelled = false;
     std::string seed_strategy = "straight";
+    std::string retimer_solve_path;
+    bool retimer_used_fallback = false;
+    std::string retimer_fallback_reason;
     std::vector<double> witnesses;  // flat [K * 6]
 };
 
@@ -174,6 +197,9 @@ struct FinalizeResultNative {
     std::vector<int> waypoint_indices;  // maps original positions_in row k -> row index in trajectory.positions
     double retime_ms = 0.0;
     std::string reason;
+    std::string retimer_solve_path;
+    bool retimer_used_fallback = false;
+    std::string retimer_fallback_reason;
 };
 
 struct TrajectorySampledClearanceNative {
@@ -209,6 +235,17 @@ TrajectorySampledClearanceNative evaluate_trajectory_sampled_clearance(
     bool verify_original = true,
     const std::atomic<bool>* cancel_flag = nullptr);
 
+// Full continuous certification of an arbitrary cubic/quintic trajectory on a pinned WorldSnapshot:
+// checks continuous position/velocity/acceleration/(quintic jerk) bounds, dense joint limits,
+// convex + original triangle mesh + ESDF clearance, continuous strict_ccd, and manifold constraints.
+TrajectoryValidationNative validate_trajectory_on_snapshot(
+    const WorldSnapshot& snap,
+    const TrajectoryNative& traj,
+    const SolverConfigNative& cfg,
+    const std::vector<PoseConstraintSpec>* manifold_constraints = nullptr,
+    const std::atomic<bool>* cancel_flag = nullptr,
+    bool check_bounds = true);
+
 // Standalone C++ MotionPlanner operating on thread-safe immutable PlanningWorld snapshots.
 // Can be called directly from C++ (e.g. gobot_editor, C++ tests) or via Python bindings.
 class MotionPlannerNative {
@@ -241,6 +278,17 @@ public:
     PlanResultNative replan_with_snapshot(const WorldSnapshot& snap,
                                           const ReplanRequestNative& req,
                                           const std::atomic<bool>* cancel_flag = nullptr) const;
+
+    // Generate a dynamics- and continuous-collision-certified safe braking trajectory from
+    // (q_now, dq_now[, ddq_now]) to a complete stationary rest (v_end = 0[, a_end = 0]) on a
+    // pinned WorldSnapshot. Returns success=false with an explicit reason if no certified
+    // braking trajectory exists (never returns an uncertified trajectory).
+    PlanResultNative plan_braking_trajectory(const BrakingRequestNative& req,
+                                             const std::atomic<bool>* cancel_flag = nullptr) const;
+
+    PlanResultNative plan_braking_trajectory_with_snapshot(const WorldSnapshot& snap,
+                                                           const BrakingRequestNative& req,
+                                                           const std::atomic<bool>* cancel_flag = nullptr) const;
 
     CartesianPlanResultNative plan_cartesian_path(const CartesianPlanRequestNative& req) const;
 
@@ -308,6 +356,10 @@ private:
                                         std::chrono::steady_clock::time_point t_start,
                                         const std::chrono::steady_clock::time_point* deadline_ptr,
                                         const std::atomic<bool>* cancel_flag = nullptr);
+
+    static PlanResultNative plan_braking_on_snapshot(const WorldSnapshot& snap,
+                                                     const BrakingRequestNative& req,
+                                                     const std::atomic<bool>* cancel_flag = nullptr);
 
     static CandidateBatchResultNative verify_and_finalize_item(
         const WorldSnapshot& snap,

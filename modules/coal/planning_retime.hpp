@@ -2,8 +2,11 @@
 
 #include <Eigen/Core>
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -54,6 +57,21 @@ namespace retime_detail {
 
 void hermite_segment_peaks(const double* d, const double* v0, const double* v1,
                            int J, double h, double* max_v, double* max_a);
+
+// Certified feasible cubic Hermite segment duration search (returns nullopt if infeasible).
+std::optional<double> find_feasible_hermite_dt(
+    const double* d, const double* v0, const double* v1,
+    int J, const Eigen::VectorXd& vmax, const Eigen::VectorXd& amax,
+    const double* p0 = nullptr, const double* p1 = nullptr,
+    const Eigen::VectorXd* lower_limits = nullptr, const Eigen::VectorXd* upper_limits = nullptr);
+
+// Certified feasible quintic Hermite segment duration search (handles non-zero fixed v0, a0).
+std::optional<double> find_feasible_quintic_dt(
+    const double* p0, const double* v0, const double* a0,
+    const double* p1, const double* v1, const double* a1,
+    int J, const Eigen::VectorXd& vmax, const Eigen::VectorXd& amax, const Eigen::VectorXd& jmax,
+    double h_hint,
+    const Eigen::VectorXd* lower_limits = nullptr, const Eigen::VectorXd* upper_limits = nullptr);
 
 TrajectoryNative retime_candidate(const RowMatrixXd& positions,
                                   const Eigen::VectorXd& velocity_limits,
@@ -130,6 +148,10 @@ struct ToppraRetimeOutput {
     std::vector<int> waypoint_indices;      // size = input T: maps input waypoint k -> row in trajectory.positions
     std::vector<int> segment_to_input_seg;  // size = trajectory.num_waypoints() - 1: maps output seg -> input seg
     ToppraRetimeDiagnostics diagnostics;
+    // If false, trajectory is an uncertified candidate for internal analysis only.
+    bool head_feasible = true;
+    bool cancelled = false;
+    bool timed_out = false;
 };
 
 ToppraRetimeOutput retime_candidate_toppra(
@@ -140,6 +162,25 @@ ToppraRetimeOutput retime_candidate_toppra(
     const Eigen::VectorXd* knot_velocity_scales = nullptr,
     const Eigen::VectorXd* jerk_limits = nullptr,
     int spline_order = 3,
+    const Eigen::VectorXd* lower_limits = nullptr,
+    const Eigen::VectorXd* upper_limits = nullptr,
+    const Eigen::VectorXd* start_velocity = nullptr,
+    const Eigen::VectorXd* start_acceleration = nullptr,
+    const std::chrono::steady_clock::time_point* deadline = nullptr,
+    const std::atomic<bool>* cancel_flag = nullptr);
+
+// Certifies a TOPP-RA candidate against Head feasibility, exact start-boundary preservation,
+// and continuous full-trajectory bounds (Head, Tail, and junction splice: pos/vel/acc/jerk).
+// Throws std::invalid_argument on any violation; keeps internal retime_candidate_toppra()
+// non-throwing so MotionPlannerNative::finalize_trajectory can damp/recover candidates.
+void certify_toppra_output(
+    const ToppraRetimeOutput& out,
+    const Eigen::VectorXd& velocity_limits,
+    const Eigen::VectorXd& acceleration_limits,
+    int spline_order,
+    const Eigen::VectorXd* jerk_limits = nullptr,
+    const Eigen::VectorXd* start_velocity = nullptr,
+    const Eigen::VectorXd* start_acceleration = nullptr,
     const Eigen::VectorXd* lower_limits = nullptr,
     const Eigen::VectorXd* upper_limits = nullptr);
 
@@ -165,6 +206,12 @@ void validate_slice_input(const TrajectoryNative& traj);
 // is mathematically identical to the Hermite segment with endpoints sampled at t_anchor and times[k+1].
 // Returned trajectory always starts at times[0] == 0.0 and has >= 2 knots.
 TrajectoryNative slice_trajectory_suffix(const TrajectoryNative& traj, double t_anchor);
+
+// Exact Hermite interval slicing on [t_start, t_end] within [times[0], times[T-1]].
+// Retains exact endpoint (p, v, a) at t_start and t_end plus all interior knots strictly inside
+// (t_start, t_end), shifted so out.times[0] == 0.0. Returns a 2-knot zero-duration slice when
+// t_end <= t_start + 1e-12. Used to validate execution prefixes before scheduled handoff.
+TrajectoryNative slice_trajectory_interval(const TrajectoryNative& traj, double t_start, double t_end);
 
 struct TrajectoryAnchorMatch {
     double t_anchor = 0.0;
