@@ -130,6 +130,9 @@ struct PlanDiagnosticsNative {
     bool timed_out = false;
     bool cancelled = false;
     std::string seed_strategy = "straight";
+    std::string retimer_solve_path;
+    bool retimer_used_fallback = false;
+    std::string retimer_fallback_reason;
     std::vector<double> witnesses;  // flat [K * 6]
 };
 
@@ -174,6 +177,9 @@ struct FinalizeResultNative {
     std::vector<int> waypoint_indices;  // maps original positions_in row k -> row index in trajectory.positions
     double retime_ms = 0.0;
     std::string reason;
+    std::string retimer_solve_path;
+    bool retimer_used_fallback = false;
+    std::string retimer_fallback_reason;
 };
 
 struct TrajectorySampledClearanceNative {

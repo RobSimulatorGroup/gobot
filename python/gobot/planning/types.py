@@ -228,6 +228,9 @@ class PlanDiagnostics:
     seed_strategy: str = "straight"
     witnesses: np.ndarray | None = None
     timed_out: bool = False
+    retimer_solve_path: str = ""
+    retimer_used_fallback: bool = False
+    retimer_fallback_reason: str = ""
 
 
 @dataclass(frozen=True)

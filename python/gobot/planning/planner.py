@@ -155,6 +155,9 @@ def _plan_result_from_native(d: dict) -> PlanResult:
         seed_strategy=str(diag_d["seed_strategy"]),
         witnesses=diag_d["witnesses"],
         timed_out=bool(diag_d.get("timed_out", False)),
+        retimer_solve_path=str(diag_d.get("retimer_solve_path", "")),
+        retimer_used_fallback=bool(diag_d.get("retimer_used_fallback", False)),
+        retimer_fallback_reason=str(diag_d.get("retimer_fallback_reason", "")),
     )
     return PlanResult(
         trajectory=_trajectory_from_native(d["trajectory"]),

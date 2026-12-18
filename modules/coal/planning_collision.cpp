@@ -357,6 +357,9 @@ py::dict plan_result_to_dict(const gp::PlanResultNative& r) {
     diag["sqp_iterations"] = r.diagnostics.sqp_iterations;
     diag["timed_out"] = r.diagnostics.timed_out;
     diag["seed_strategy"] = r.diagnostics.seed_strategy;
+    diag["retimer_solve_path"] = r.diagnostics.retimer_solve_path;
+    diag["retimer_used_fallback"] = r.diagnostics.retimer_used_fallback;
+    diag["retimer_fallback_reason"] = r.diagnostics.retimer_fallback_reason;
     if (!r.diagnostics.witnesses.empty()) {
         const py::ssize_t K = static_cast<py::ssize_t>(r.diagnostics.witnesses.size() / 6);
         py::array_t<double> wit_arr({K, py::ssize_t(6)});

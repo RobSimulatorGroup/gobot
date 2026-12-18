@@ -3141,9 +3141,30 @@ TEST(MotionPlanningCpp, ToppraRetimerBackendAndPlanIntegration) {
         rep_req.dq_now = Eigen::Vector2d::Zero();
         rep_req.has_goal = true;
         rep_req.goal_qs = {q_goal};
-        rep_req.config.stop_at_endpoints = true;
         rep_req.config.retimer = gp::RetimerType::Toppra;
+        rep_req.config.stop_at_endpoints = false;
         EXPECT_THROW(planner.replan(rep_req), std::invalid_argument);
+
+        rep_req.config.stop_at_endpoints = true;
+        rep_req.config.has_dt = true;
+        rep_req.config.dt = 0.1;
+        EXPECT_THROW(planner.replan(rep_req), std::invalid_argument);
+
+        rep_req.config.has_dt = false;
+        rep_req.config.spline_order = 3;
+        rep_req.has_ddq_now = true;
+        rep_req.ddq_now = Eigen::Vector2d(0.2, 0.0);
+        EXPECT_THROW(planner.replan(rep_req), std::invalid_argument);
+
+        rep_req.has_ddq_now = false;
+        const auto rep_ok = planner.replan(rep_req);
+        ASSERT_TRUE(rep_ok.success) << rep_ok.reason;
+        EXPECT_FALSE(rep_ok.diagnostics.retimer_solve_path.empty());
+        EXPECT_NE(rep_ok.diagnostics.retimer_solve_path, "builtin");
+        EXPECT_EQ(rep_ok.diagnostics.retimer_solve_path == "step1_fallback_order5",
+                  rep_ok.diagnostics.retimer_used_fallback);
+        EXPECT_EQ(rep_ok.diagnostics.retimer_used_fallback,
+                  !rep_ok.diagnostics.retimer_fallback_reason.empty());
     }
 }
 
@@ -4144,6 +4165,296 @@ TEST(MotionPlanningCpp, ToppraMovingStartHeadBlendOrder3AndOrder5) {
             EXPECT_LT((blk_res.trajectory.velocities.row(0).transpose() - blk_req.start_velocity).lpNorm<Eigen::Infinity>(), 1e-8);
         } else {
             EXPECT_FALSE(blk_res.reason.empty());
+        }
+    }
+}
+
+TEST(MotionPlanningCpp, ToppraOnlineReplanHandoffAndDynamicObstacleRevalidation) {
+    if (!gp::gobot_planning_has_toppra()) {
+        GTEST_SKIP() << "Built with GOB_BUILD_TOPPRA=OFF";
+    }
+
+    auto check_retimer_diag_invariant = [](const gp::PlanDiagnosticsNative& diag) {
+        EXPECT_FALSE(diag.retimer_solve_path.empty());
+        EXPECT_NE(diag.retimer_solve_path, "builtin");
+        const bool is_fallback = (diag.retimer_solve_path == "step1_fallback_order5");
+        EXPECT_EQ(is_fallback, diag.retimer_used_fallback);
+        EXPECT_EQ(diag.retimer_used_fallback, !diag.retimer_fallback_reason.empty());
+    };
+
+    const Eigen::VectorXd start = (Eigen::VectorXd(4) << -0.75, -0.4, 0.8, -0.4).finished();
+    const Eigen::VectorXd goal = (Eigen::VectorXd(4) << 0.75, -0.4, 0.8, -0.4).finished();
+
+    for (const int order : {3, 5}) {
+        SCOPED_TRACE("spline_order=" + std::to_string(order));
+        auto world = make_upright_cup_arm_world();
+        // Add a background obstacle so collision pairs exist from the initial plan (strict_ccd runs).
+        add_box_obstacle(*world, "far_bg_box", gp::Vec3(0.10, 0.10, 0.10), gp::Vec3(-2.5, -2.5, 0.5));
+        gp::MotionPlannerNative planner(world);
+
+        gp::MotionPlanRequestNative init_req;
+        init_req.start_q = start;
+        init_req.goal_qs = {goal};
+        init_req.config.waypoints = 14;
+        init_req.config.margin = 0.002;
+        init_req.config.has_world_margin = true;
+        init_req.config.world_margin = 0.01;
+        init_req.config.stop_at_endpoints = true;
+        init_req.config.strict_ccd = true;
+        init_req.config.spline_order = order;
+        init_req.config.retimer = gp::RetimerType::Toppra;
+
+        const auto init_res = planner.plan(init_req);
+        ASSERT_TRUE(init_res.success) << init_res.reason;
+        EXPECT_EQ(init_res.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+        check_retimer_diag_invariant(init_res.diagnostics);
+
+        // Pick a moving handoff point with substantial non-zero velocity/acceleration while still
+        // leaving physical braking/detour room before a suddenly spawned obstacle at y=0.
+        const double t_cut = 0.18 * init_res.trajectory.duration();
+        Eigen::VectorXd q_now(4), dq_now(4), ddq_now(4);
+        init_res.trajectory.sample_single(t_cut, q_now, &dq_now, &ddq_now);
+        EXPECT_GT(dq_now.norm(), 0.3);
+
+        // 1. Exact state + unchanged world -> Stage 1 suffix reuse with strict_ccd & diagnostics.
+        gp::PlanResultNative r_reuse;
+        {
+            gp::ReplanRequestNative rreq;
+            rreq.q_now = q_now;
+            rreq.dq_now = dq_now;
+            if (order == 5) {
+                rreq.has_ddq_now = true;
+                rreq.ddq_now = ddq_now;
+            }
+            rreq.has_prev_traj = true;
+            rreq.prev_traj = init_res.trajectory;
+            rreq.has_t_on_prev = true;
+            rreq.t_on_prev = t_cut;
+            rreq.config = init_req.config;
+            r_reuse = planner.replan(rreq);
+            ASSERT_TRUE(r_reuse.success) << r_reuse.reason;
+            EXPECT_EQ(r_reuse.diagnostics.seed_strategy, "reused_prev");
+            EXPECT_EQ(r_reuse.diagnostics.retimer_solve_path, "reused_prev");
+            EXPECT_FALSE(r_reuse.diagnostics.retimer_used_fallback);
+            EXPECT_TRUE(r_reuse.diagnostics.retimer_fallback_reason.empty());
+            EXPECT_EQ(r_reuse.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+            EXPECT_EQ(r_reuse.world_version, world->version());
+            Eigen::VectorXd p0(4), v0(4), a0(4);
+            r_reuse.trajectory.sample_single(0.0, p0, &v0, &a0);
+            EXPECT_LT((p0 - q_now).lpNorm<Eigen::Infinity>(), 1e-8);
+            EXPECT_LT((v0 - dq_now).lpNorm<Eigen::Infinity>(), 1e-8);
+            if (order == 5) {
+                EXPECT_LT((a0 - ddq_now).lpNorm<Eigen::Infinity>(), 1e-8);
+            }
+        }
+
+        // 2. Harmless far-away dynamic obstacle updates world_version; Stage 1 re-validates and reuses safely.
+        {
+            const uint64_t v_before = world->version();
+            add_box_obstacle(*world, "far_box", gp::Vec3(0.10, 0.10, 0.10), gp::Vec3(-2.5, 2.5, 0.5));
+            EXPECT_GT(world->version(), v_before);
+
+            gp::ReplanRequestNative rreq;
+            rreq.q_now = q_now;
+            rreq.dq_now = dq_now;
+            if (order == 5) {
+                rreq.has_ddq_now = true;
+                rreq.ddq_now = ddq_now;
+            }
+            rreq.has_prev_traj = true;
+            rreq.prev_traj = init_res.trajectory;
+            rreq.has_t_on_prev = true;
+            rreq.t_on_prev = t_cut;
+            rreq.config = init_req.config;
+            const auto r_far = planner.replan(rreq);
+            ASSERT_TRUE(r_far.success) << r_far.reason;
+            EXPECT_EQ(r_far.diagnostics.seed_strategy, "reused_prev");
+            EXPECT_EQ(r_far.diagnostics.retimer_solve_path, "reused_prev");
+            EXPECT_EQ(r_far.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+            EXPECT_EQ(r_far.world_version, world->version());
+        }
+
+        // 3. Measured state drift disables Stage 1 reuse and replans from drifted state with TOPP-RA.
+        {
+            Eigen::VectorXd q_drifted = q_now;
+            q_drifted(1) += 0.015;
+            gp::ReplanRequestNative rreq;
+            rreq.q_now = q_drifted;
+            rreq.dq_now = dq_now;
+            if (order == 5) {
+                rreq.has_ddq_now = true;
+                rreq.ddq_now = ddq_now;
+            }
+            rreq.has_prev_traj = true;
+            rreq.prev_traj = init_res.trajectory;
+            rreq.has_t_on_prev = true;
+            rreq.t_on_prev = t_cut;
+            rreq.config = init_req.config;
+            const auto r_drift = planner.replan(rreq);
+            ASSERT_TRUE(r_drift.success) << r_drift.reason;
+            EXPECT_NE(r_drift.diagnostics.seed_strategy, "reused_prev");
+            EXPECT_NE(r_drift.diagnostics.retimer_solve_path, "reused_prev");
+            check_retimer_diag_invariant(r_drift.diagnostics);
+            EXPECT_EQ(r_drift.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+            Eigen::VectorXd p0(4), v0(4), a0(4);
+            r_drift.trajectory.sample_single(0.0, p0, &v0, &a0);
+            EXPECT_LT((p0 - q_drifted).lpNorm<Eigen::Infinity>(), 1e-8);
+            EXPECT_LT((v0 - dq_now).lpNorm<Eigen::Infinity>(), 1e-8);
+            if (order == 5) {
+                EXPECT_LT((a0 - ddq_now).lpNorm<Eigen::Infinity>(), 1e-8);
+            }
+            auto snap = world->snapshot();
+            const auto bchk = gp::check_trajectory_bounds(
+                r_drift.trajectory, snap->kin.velocity_limit(), snap->kin.acceleration_limit(),
+                true, true, 1e-5, &snap->kin.lower(), &snap->kin.upper(),
+                &snap->kin.jerk_limit(), order == 5);
+            EXPECT_TRUE(bchk.ok) << bchk.reason;
+        }
+
+        // 4. Blocking dynamic obstacle on remaining suffix invalidates reuse and forces moving-start TOPP-RA replan.
+        add_box_obstacle(*world, "dynamic_wall", gp::Vec3(0.14, 0.14, 0.60), gp::Vec3(0.72, 0.0, 0.40));
+        EXPECT_NE(r_reuse.world_version, world->version());
+        {
+            auto snap = world->snapshot();
+            std::vector<double> old_samples;
+            r_reuse.trajectory.sample_segments(8, old_samples);
+            const auto old_chk = snap->validate_trajectory_collision(
+                r_reuse.trajectory.positions.data(), r_reuse.trajectory.num_waypoints(),
+                old_samples.data(), static_cast<int64_t>(old_samples.size() / 4), 8,
+                0.002, 0.01, true, 5e-4,
+                r_reuse.trajectory.times.data(), r_reuse.trajectory.velocities.data(), true,
+                r_reuse.trajectory.accelerations.data(), r_reuse.trajectory.spline_order);
+            EXPECT_FALSE(old_chk.valid);
+        }
+
+        gp::PlanResultNative r_detour;
+        {
+            gp::ReplanRequestNative rreq;
+            rreq.q_now = q_now;
+            rreq.dq_now = dq_now;
+            if (order == 5) {
+                rreq.has_ddq_now = true;
+                rreq.ddq_now = ddq_now;
+            }
+            rreq.has_prev_traj = true;
+            rreq.prev_traj = init_res.trajectory;
+            rreq.has_t_on_prev = true;
+            rreq.t_on_prev = t_cut;
+            rreq.config = init_req.config;
+            rreq.time_budget_s = 1.0;
+            r_detour = planner.replan(rreq);
+            ASSERT_TRUE(r_detour.success) << r_detour.reason;
+            EXPECT_NE(r_detour.diagnostics.seed_strategy, "reused_prev");
+            EXPECT_NE(r_detour.diagnostics.retimer_solve_path, "reused_prev");
+            check_retimer_diag_invariant(r_detour.diagnostics);
+            EXPECT_EQ(r_detour.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+            EXPECT_EQ(r_detour.world_version, world->version());
+
+            Eigen::VectorXd p0(4), v0(4), a0(4);
+            r_detour.trajectory.sample_single(0.0, p0, &v0, &a0);
+            EXPECT_LT((p0 - q_now).lpNorm<Eigen::Infinity>(), 1e-8);
+            EXPECT_LT((v0 - dq_now).lpNorm<Eigen::Infinity>(), 1e-8);
+            if (order == 5) {
+                EXPECT_LT((a0 - ddq_now).lpNorm<Eigen::Infinity>(), 1e-8);
+            }
+            const int last = r_detour.trajectory.num_waypoints() - 1;
+            EXPECT_LT(r_detour.trajectory.velocities.row(last).lpNorm<Eigen::Infinity>(), 1e-6);
+            if (order == 5) {
+                EXPECT_LT(r_detour.trajectory.accelerations.row(last).lpNorm<Eigen::Infinity>(), 1e-5);
+            }
+
+            auto snap = world->snapshot();
+            const auto bchk = gp::check_trajectory_bounds(
+                r_detour.trajectory, snap->kin.velocity_limit(), snap->kin.acceleration_limit(),
+                true, true, 1e-5, &snap->kin.lower(), &snap->kin.upper(),
+                &snap->kin.jerk_limit(), order == 5);
+            EXPECT_TRUE(bchk.ok) << bchk.reason;
+
+            std::vector<double> samples;
+            r_detour.trajectory.sample_segments(8, samples);
+            const auto vchk = snap->validate_trajectory_collision(
+                r_detour.trajectory.positions.data(), r_detour.trajectory.num_waypoints(),
+                samples.data(), static_cast<int64_t>(samples.size() / 4), 8,
+                0.002, 0.01, true, 5e-4,
+                r_detour.trajectory.times.data(), r_detour.trajectory.velocities.data(), true,
+                r_detour.trajectory.accelerations.data(), r_detour.trajectory.spline_order);
+            EXPECT_TRUE(vchk.valid) << vchk.reason;
+        }
+
+        // 5. Scheduled future handoff accounting for robot motion during planning + goal shift.
+        {
+            const double t_switch = std::min(0.08, 0.25 * r_detour.trajectory.duration());
+            Eigen::VectorXd q_h(4), dq_h(4), ddq_h(4);
+            r_detour.trajectory.sample_single(t_switch, q_h, &dq_h, &ddq_h);
+
+            Eigen::VectorXd goal2 = goal;
+            goal2(0) -= 0.15;
+
+            gp::ReplanRequestNative rreq;
+            rreq.q_now = q_h;
+            rreq.dq_now = dq_h;
+            if (order == 5) {
+                rreq.has_ddq_now = true;
+                rreq.ddq_now = ddq_h;
+            }
+            rreq.has_goal = true;
+            rreq.goal_qs = {goal2};
+            rreq.has_prev_traj = true;
+            rreq.prev_traj = r_detour.trajectory;
+            rreq.has_t_on_prev = true;
+            rreq.t_on_prev = t_switch;
+            rreq.config = init_req.config;
+            rreq.time_budget_s = 1.0;
+
+            const auto r_handoff = planner.replan(rreq);
+            ASSERT_TRUE(r_handoff.success) << r_handoff.reason;
+            EXPECT_NE(r_handoff.diagnostics.seed_strategy, "reused_prev");
+            check_retimer_diag_invariant(r_handoff.diagnostics);
+            EXPECT_EQ(r_handoff.diagnostics.strict_ccd, gp::StrictCCDResult::Passed);
+            EXPECT_EQ(r_handoff.world_version, world->version());
+
+            Eigen::VectorXd p0(4), v0(4), a0(4);
+            r_handoff.trajectory.sample_single(0.0, p0, &v0, &a0);
+            EXPECT_LT((p0 - q_h).lpNorm<Eigen::Infinity>(), 1e-8);
+            EXPECT_LT((v0 - dq_h).lpNorm<Eigen::Infinity>(), 1e-8);
+            if (order == 5) {
+                EXPECT_LT((a0 - ddq_h).lpNorm<Eigen::Infinity>(), 1e-8);
+            }
+            EXPECT_LT((r_handoff.trajectory.positions.bottomRows<1>().transpose() - goal2).lpNorm<Eigen::Infinity>(), 1e-6);
+
+            auto snap = world->snapshot();
+            const auto bchk = gp::check_trajectory_bounds(
+                r_handoff.trajectory, snap->kin.velocity_limit(), snap->kin.acceleration_limit(),
+                true, true, 1e-5, &snap->kin.lower(), &snap->kin.upper(),
+                &snap->kin.jerk_limit(), order == 5);
+            EXPECT_TRUE(bchk.ok) << bchk.reason;
+        }
+
+        // 6. Dynamic obstacle moved onto q_now itself -> rejects cleanly, never reuses colliding suffix.
+        {
+            auto snap = world->snapshot();
+            const int B = snap->kin.num_bodies();
+            std::vector<gp::Vec3> bpos(static_cast<size_t>(B));
+            std::vector<gp::Mat3> brot(static_cast<size_t>(B));
+            snap->kin.fk_single(q_now.data(), bpos.data(), brot.data());
+            add_box_obstacle(*world, "start_blocker", gp::Vec3(0.24, 0.24, 0.24), bpos.back());
+
+            gp::ReplanRequestNative rreq;
+            rreq.q_now = q_now;
+            rreq.dq_now = dq_now;
+            if (order == 5) {
+                rreq.has_ddq_now = true;
+                rreq.ddq_now = ddq_now;
+            }
+            rreq.has_prev_traj = true;
+            rreq.prev_traj = init_res.trajectory;
+            rreq.has_t_on_prev = true;
+            rreq.t_on_prev = t_cut;
+            rreq.config = init_req.config;
+            const auto r_blocked = planner.replan(rreq);
+            EXPECT_FALSE(r_blocked.success);
+            EXPECT_NE(r_blocked.diagnostics.seed_strategy, "reused_prev");
+            EXPECT_EQ(r_blocked.world_version, world->version());
         }
     }
 }

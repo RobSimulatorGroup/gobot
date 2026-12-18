@@ -341,6 +341,7 @@ FinalizeResultNative finalize_trajectory(
             TrajectoryNative traj;
             std::vector<int> toppra_wp_map;
             std::vector<int> toppra_seg_map;
+            ToppraRetimeDiagnostics toppra_diag;
             if (cfg.retimer == RetimerType::Toppra) {
                 try {
                     auto toppra_out = retime_candidate_toppra(
@@ -355,6 +356,7 @@ FinalizeResultNative finalize_trajectory(
                     traj = std::move(toppra_out.trajectory);
                     toppra_wp_map = std::move(toppra_out.waypoint_indices);
                     toppra_seg_map = std::move(toppra_out.segment_to_input_seg);
+                    toppra_diag = std::move(toppra_out.diagnostics);
                 } catch (const std::invalid_argument&) {
                     throw;
                 } catch (const std::runtime_error& err) {
@@ -409,6 +411,15 @@ FinalizeResultNative finalize_trajectory(
                     }
                 }
                 out.waypoint_indices = std::move(wp_indices);
+                if (cfg.retimer == RetimerType::Toppra) {
+                    out.retimer_solve_path = toppra_solve_path_name(toppra_diag.solve_path);
+                    out.retimer_used_fallback = toppra_diag.used_fallback;
+                    out.retimer_fallback_reason = toppra_diag.fallback_reason;
+                } else {
+                    out.retimer_solve_path = "builtin";
+                    out.retimer_used_fallback = false;
+                    out.retimer_fallback_reason.clear();
+                }
                 out.retime_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 return out;
             }
@@ -1408,6 +1419,9 @@ PlanResultNative MotionPlannerNative::plan_on_snapshot(
                     res.diagnostics.seed_ms = seed_ms;
                     res.diagnostics.strict_ccd = fin_rrt.strict_ccd;
                     res.diagnostics.retime_ms = fin_rrt.retime_ms;
+                    res.diagnostics.retimer_solve_path = fin_rrt.retimer_solve_path;
+                    res.diagnostics.retimer_used_fallback = fin_rrt.retimer_used_fallback;
+                    res.diagnostics.retimer_fallback_reason = fin_rrt.retimer_fallback_reason;
                     res.diagnostics.seed_strategy = fb_strat;
                     res.success = true;
                     res.trajectory = std::move(fin_rrt.trajectory);
@@ -1430,6 +1444,9 @@ PlanResultNative MotionPlannerNative::plan_on_snapshot(
                 res.diagnostics.seed_ms = seed_ms;
                 res.diagnostics.strict_ccd = fin_rrt.strict_ccd;
                 res.diagnostics.retime_ms = fin_rrt.retime_ms;
+                res.diagnostics.retimer_solve_path = fin_rrt.retimer_solve_path;
+                res.diagnostics.retimer_used_fallback = fin_rrt.retimer_used_fallback;
+                res.diagnostics.retimer_fallback_reason = fin_rrt.retimer_fallback_reason;
                 res.diagnostics.seed_strategy = sp.seed_strategy;
                 res.success = true;
                 res.trajectory = std::move(fin_rrt.trajectory);
@@ -1564,6 +1581,9 @@ PlanResultNative MotionPlannerNative::plan_on_snapshot(
                             res.diagnostics.validate_ms = rrt_res[i].validate_ms;
                             res.diagnostics.strict_ccd = fin2.strict_ccd;
                             res.diagnostics.retime_ms = fin2.retime_ms;
+                            res.diagnostics.retimer_solve_path = fin2.retimer_solve_path;
+                            res.diagnostics.retimer_used_fallback = fin2.retimer_used_fallback;
+                            res.diagnostics.retimer_fallback_reason = fin2.retimer_fallback_reason;
                             res.diagnostics.qp_calls = rrt_res[i].qp_calls;
                             res.diagnostics.sqp_iterations = rrt_res[i].sqp_iterations;
                             res.diagnostics.seed_strategy = rrt_res[i].seed_strategy;
@@ -1598,6 +1618,9 @@ PlanResultNative MotionPlannerNative::plan_on_snapshot(
     res.diagnostics.validate_ms = win.validate_ms;
     res.diagnostics.strict_ccd = fin.strict_ccd;
     res.diagnostics.retime_ms = fin.retime_ms;
+    res.diagnostics.retimer_solve_path = fin.retimer_solve_path;
+    res.diagnostics.retimer_used_fallback = fin.retimer_used_fallback;
+    res.diagnostics.retimer_fallback_reason = fin.retimer_fallback_reason;
     res.diagnostics.qp_calls = win.qp_calls;
     res.diagnostics.sqp_iterations = win.sqp_iterations;
     res.diagnostics.seed_strategy = win.seed_strategy;
@@ -1620,10 +1643,7 @@ PlanResultNative MotionPlannerNative::replan_on_snapshot(const WorldSnapshot& sn
     const auto t_start = Clock::now();
     if (!std::isfinite(req.time_budget_s) || req.time_budget_s < 0.0)
         throw std::invalid_argument("time_budget_s must be finite and >= 0");
-    if (req.config.retimer == RetimerType::Toppra) {
-        throw std::invalid_argument(
-            "retimer='toppra' is not supported in replan() in Step 1; use retimer='builtin'");
-    }
+    validate_toppra_config(req.config, true);
     const auto max_budget = std::chrono::duration<double>(Clock::time_point::max() - t_start).count();
     const bool limited = req.time_budget_s > 0.0 && req.time_budget_s < max_budget;
     const auto deadline = limited
@@ -1791,8 +1811,17 @@ PlanResultNative MotionPlannerNative::replan_impl(const WorldSnapshot& snap, con
                         std::vector<int64_t> screen_rows, screen_pairs, viol_rows, viol_pairs;
                         auto vres = planner_detail::validate_trajectory_atomic(
                             snap, suffix, cfg, vmax, amax, jmax, snap.kin.lower(), snap.kin.upper(),
-                            mc_ptr, samples, frames, screen_rows, screen_pairs, viol_rows, viol_pairs);
+                            mc_ptr, samples, frames, screen_rows, screen_pairs, viol_rows, viol_pairs,
+                            cancel_flag);
                         const double val_ms = std::chrono::duration<double, std::milli>(Clock::now() - tv0).count();
+                        if (vres.cancelled) {
+                            res.diagnostics.cancelled = true;
+                            res.diagnostics.validate_ms = val_ms;
+                            res.diagnostics.total_ms =
+                                std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+                            res.reason = "planning cancelled";
+                            return res;
+                        }
                         if (vres.ok) {
                             res.success = true;
                             res.world_version = snap.version;
@@ -1805,7 +1834,11 @@ PlanResultNative MotionPlannerNative::replan_impl(const WorldSnapshot& snap, con
                                     res.waypoint_indices);
                             }
                             res.trajectory = std::move(suffix);
+                            res.diagnostics.strict_ccd = vres.strict_ccd;
                             res.diagnostics.seed_strategy = "reused_prev";
+                            res.diagnostics.retimer_solve_path = "reused_prev";
+                            res.diagnostics.retimer_used_fallback = false;
+                            res.diagnostics.retimer_fallback_reason.clear();
                             res.diagnostics.validate_ms = val_ms;
                             res.diagnostics.total_ms =
                                 std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
@@ -2213,6 +2246,10 @@ CandidateBatchResultNative MotionPlannerNative::verify_and_finalize_item(
         }
         out.plan.diagnostics.retime_ms = accum_retime_ms;
         out.plan.diagnostics.validate_ms = std::max(0.0, out.verify_ms - accum_retime_ms);
+        out.plan.diagnostics.strict_ccd = fin.strict_ccd;
+        out.plan.diagnostics.retimer_solve_path = fin.retimer_solve_path;
+        out.plan.diagnostics.retimer_used_fallback = fin.retimer_used_fallback;
+        out.plan.diagnostics.retimer_fallback_reason = fin.retimer_fallback_reason;
         out.plan.diagnostics.total_ms = out.verify_ms;
         out.plan.diagnostics.seed_strategy = cand.seed_strategy.empty() ? "gpu_lbfgs" : cand.seed_strategy;
         return out;
