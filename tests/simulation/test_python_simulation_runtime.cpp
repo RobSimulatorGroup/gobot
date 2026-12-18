@@ -9,6 +9,7 @@
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/main/engine_context.hpp"
 #include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/scene_initializer.hpp"
 #include "gobot/simulation/simulation_server.hpp"
 
 namespace {
@@ -308,4 +309,140 @@ assert view['tick'] == 1
     }
     context.ClearWorld();
     python::UnregisterExternalAppContext(&context);
+}
+
+TEST(PythonSimulationRuntime, OwnedAppContextWorkersAndHostTeardownAreUafSafe) {
+    using namespace gobot;
+    using Runner = python::PythonScriptRunner;
+    setenv("GOBOT_PYTHON_EXECUTABLE", GOBOT_TEST_PYTHON_EXECUTABLE, 1);
+    setenv("PYTHONPATH", GOBOT_TEST_PYTHON_PATH, 1);
+
+    // Repeat full host singleton creation -> concurrent worker create_context() +
+    // host app.context() access -> worker shutdown -> host singleton destruction
+    // across multiple cycles to catch any borrowed GobotRuntime use-after-free or
+    // unguarded AppContexts / SceneInitializer thread races.
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        SCOPED_TRACE(cycle);
+        SceneInitializer::Init();
+        auto* host_project = Object::New<ProjectSettings>(true);
+        auto* host_server = Object::New<SimulationServer>(PhysicsBackendType::Null, true);
+        auto host_context = std::make_unique<EngineContext>(host_project, host_server);
+        python::RegisterExternalAppContext(host_context.get());
+        host_context->SetSceneRoot(Object::New<Node3D>(), true);
+
+        const auto run = Runner::ExecuteString(R"PY(
+import os, sys, tempfile, time, types
+from pathlib import Path
+import gobot
+from gobot.sim import AsyncSimulationSession, SimulationRuntimeSpec
+
+_MOD = '_gobot_runtime_lifecycle_uaf_factory'
+if _MOD not in sys.modules:
+    mod = types.ModuleType(_MOD)
+    sys.modules[_MOD] = mod
+    exec('''
+import gobot
+
+class ContextWorkerProvider:
+    num_envs = 1
+    fixed_time_step = 0.02
+
+    def __init__(self, worker_id, project_dir):
+        self.worker_id = int(worker_id)
+        self.ctx = gobot.app.create_context()
+        self.ctx.set_project_path(project_dir)
+        loaded = self.ctx.load_scene('res://worker.jscn')
+        assert loaded is not None and loaded.name == 'WorkerRoot'
+        snapshot = self.ctx.compile_physics_scene_snapshot()
+        assert snapshot is not None
+        self.tick = 0
+
+    def step(self, actions=None, *, nsteps=1):
+        self.tick += int(nsteps)
+
+    def reset(self, mask):
+        self.tick = 0
+
+    def close(self):
+        if self.ctx is not None:
+            self.ctx.clear_world()
+            self.ctx.clear_scene()
+            self.ctx = None
+
+def create(worker_id, project_dir):
+    return ContextWorkerProvider(worker_id, project_dir)
+''', mod.__dict__)
+
+# Exercise GobotRuntime lazily borrowing host singletons when no active thread-local context is set.
+global_ctx = gobot.app.context()
+assert global_ctx is not None
+
+with tempfile.TemporaryDirectory(prefix='gobot_uaf_worker_') as tmp_dir:
+    scene_file = Path(tmp_dir) / 'worker.jscn'
+    gobot.save_scene(gobot.create_node('Node3D', 'WorkerRoot'), str(scene_file))
+
+    # Spawn two concurrent worker sessions that construct/load/destroy independent OwnedAppContext instances.
+    sessions = [
+        AsyncSimulationSession(
+            SimulationRuntimeSpec(f'{_MOD}:create', {'worker_id': idx, 'project_dir': tmp_dir}),
+            fields=(),
+            environments=(0,),
+        )
+        for idx in range(2)
+    ]
+    deadline = time.monotonic() + 10.0
+    ready_count = 0
+    while ready_count < len(sessions) and time.monotonic() < deadline:
+        ready_count = 0
+        for session in sessions:
+            completion = session.poll()
+            if completion is not None and completion.error:
+                raise RuntimeError(completion.error)
+            if session.ready:
+                ready_count += 1
+        if ready_count < len(sessions):
+            time.sleep(0.005)
+    assert ready_count == len(sessions), 'Timed out waiting for worker contexts'
+
+    for session in sessions:
+        assert session.submit()
+    deadline = time.monotonic() + 10.0
+    done = [False] * len(sessions)
+    while not all(done) and time.monotonic() < deadline:
+        for idx, session in enumerate(sessions):
+            if done[idx]:
+                continue
+            completion = session.poll()
+            if completion is not None:
+                assert not completion.error, completion.error
+                done[idx] = True
+        if not all(done):
+            time.sleep(0.005)
+    assert all(done), 'Timed out waiting for worker steps'
+
+    # Exercise concurrent main-thread OwnedAppContext creation alongside active workers.
+    main_owned = gobot.app.create_context()
+    main_owned.set_project_path(tmp_dir)
+    assert main_owned.load_scene('res://worker.jscn').name == 'WorkerRoot'
+    main_owned.clear_scene()
+    del main_owned
+
+    for session in sessions:
+        session.shutdown()
+    sessions.clear()
+del global_ctx
+)PY");
+        EXPECT_TRUE(run.ok) << run.error;
+
+        // Destroy the host context and its singletons BEFORE process exit.
+        // Without the UnregisterExternalAppContext / CreateAppContext decoupling fix,
+        // ~GobotRuntime() later dereferences freed host_project / host_server.
+        host_context->ClearWorld();
+        host_context->ClearScene();
+        python::UnregisterExternalAppContext(host_context.get());
+        host_context.reset();
+        Object::Delete(host_server);
+        Object::Delete(host_project);
+        SceneInitializer::Destroy();
+    }
 }

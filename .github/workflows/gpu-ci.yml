@@ -30,6 +30,7 @@ jobs:
         run: |
           git submodule sync --recursive
           git -c protocol.version=2 submodule update --init --force --depth=1 \
+            3rdparty/assimp \
             3rdparty/gli \
             3rdparty/googletest \
             3rdparty/imgui \
@@ -85,22 +86,22 @@ jobs:
           uv run --no-sync python -c 'from gobot import _coal_native; import warp as wp; assert wp.get_cuda_devices(), "Warp requires a CUDA device for GPU planning tests"'
           uv run --no-sync python -m pytest -q tests/python/test_motion_planning.py -k 'test_gpu_'
 
-      - name: Configure Luisa renderer integration test
+      - name: Configure Luisa renderer and Play E2E C++ tests
         run: |
           PYTHON_EXECUTABLE="$(uv run --no-sync python -c 'import sys; print(sys.executable)')"
           cmake -S . -B build_gpu_renderer -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DGOB_BUILD_TESTS=ON \
-            -DGOB_BUILD_ASSIMP=OFF \
+            -DGOB_BUILD_ASSIMP=ON \
             -DGOB_BUILD_COAL=OFF \
-            -DGOB_BUILD_MUJOCO=OFF \
+            -DGOB_BUILD_MUJOCO=ON \
             -DGOB_BUILD_LUISA_RENDERER=ON \
             -DGOB_BUILD_LIBUIPC=OFF \
             -DGOB_LUISA_COMPUTE_ROOT="$PWD/build/luisa_compute/install" \
             -DGOB_GSPLAT_INFERENCE_ROOT="$PWD/build/gsplat_inference/install" \
             -DPython3_EXECUTABLE="${PYTHON_EXECUTABLE}"
           cmake --build build_gpu_renderer \
-            --target test_luisa_renderer_module \
+            --target test_luisa_renderer_module test_scene_play_session_e2e test_python_simulation_runtime \
             --parallel "$(nproc)"
 
       - name: Test Luisa CUDA/OpenGL frame rendering
@@ -123,6 +124,16 @@ jobs:
 
       - name: Test MuJoCo Warp provider
         run: uv run --no-sync python tests/python/test_mujoco_warp_provider.py
+
+      - name: Test real ScenePlaySession E2E on CUDA (g1_velocity, go1, async)
+        env:
+          GOBOT_REQUIRE_CUDA_PLAY_E2E: "1"
+        run: |
+          build_gpu_renderer/tests/test_scene_play_session_e2e \
+            --gtest_filter='*go1*:*async_provider*:*g1_velocity*' \
+            --gtest_color=yes
+          build_gpu_renderer/tests/test_python_simulation_runtime \
+            --gtest_color=yes
 
       - name: Test Newton provider
         env:

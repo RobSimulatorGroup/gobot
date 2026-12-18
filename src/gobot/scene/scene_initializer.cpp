@@ -6,6 +6,7 @@
  */
 
 #include "gobot/scene/scene_initializer.hpp"
+#include <mutex>
 #include "gobot/core/io/resource_format_mesh.hpp"
 #include "gobot/core/io/resource_format_gaussian_splat.hpp"
 #include "gobot/core/io/resource_format_mjcf.hpp"
@@ -30,9 +31,11 @@ static Ref<ResourceFormatLoaderPythonScript> s_resource_loader_python_script = n
 
 
 // Editor and embedded Python share the same format registry.
+static std::mutex s_initializer_mutex;
 static std::size_t s_initializer_users = 0;
 
 void SceneInitializer::Init() {
+    std::lock_guard<std::mutex> lock(s_initializer_mutex);
     if (s_initializer_users++ != 0) return;
     s_resource_saver_scene = MakeRef<ResourceFormatSaverScene>();
     ResourceSaver::AddResourceFormatSaver(s_resource_saver_scene, true);
@@ -66,6 +69,7 @@ void SceneInitializer::Init() {
 }
 
 void SceneInitializer::Destroy() {
+    std::lock_guard<std::mutex> lock(s_initializer_mutex);
     if (s_initializer_users == 0 || --s_initializer_users != 0) return;
     ResourceSaver::RemoveResourceFormatSaver(s_resource_saver_ply);
     s_resource_saver_ply.Reset();

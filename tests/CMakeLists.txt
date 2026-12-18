@@ -303,6 +303,27 @@ gtest_discover_tests(test_scene_play_session
         EXTRA_ARGS --gtest_color=yes
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 set_target_properties(test_scene_play_session PROPERTIES FOLDER tests)
+add_executable(test_scene_play_session_e2e
+        editor/test_scene_play_session_e2e.cpp
+        ${PROJECT_SOURCE_DIR}/src/gobot/editor/scene_play_session.cpp)
+target_compile_options(test_scene_play_session_e2e PUBLIC "${GOBOT_COMPILE_OPTIONS}")
+target_compile_definitions(test_scene_play_session_e2e
+        PRIVATE
+            GOBOT_ROOT_DIR="${PROJECT_SOURCE_DIR}"
+            GOBOT_TEST_BUILD_PYTHON_DIR="${CMAKE_BINARY_DIR}/python"
+            GOBOT_TEST_PYTHON_PATH="${GOBOT_TEST_EMBEDDED_PYTHON_PATH}"
+            GOBOT_TEST_PYTHON_EXECUTABLE="${GOBOT_TEST_BASE_PYTHON_EXECUTABLE}")
+target_link_libraries(test_scene_play_session_e2e gtest gmock)
+if (MSVC)
+    target_link_libraries(test_scene_play_session_e2e -Wl,--whole-archive gobot_test_support)
+else ()
+    target_link_libraries(test_scene_play_session_e2e -Wl,--no-as-needed gobot_test_support)
+endif ()
+add_dependencies(test_scene_play_session_e2e gobot_python)
+gtest_discover_tests(test_scene_play_session_e2e
+        EXTRA_ARGS --gtest_color=yes
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+set_target_properties(test_scene_play_session_e2e PROPERTIES FOLDER tests)
 package_add_test(test_python_simulation_runtime simulation/test_python_simulation_runtime.cpp)
 target_compile_definitions(test_python_simulation_runtime PRIVATE
         GOBOT_TEST_PYTHON_PATH="${GOBOT_TEST_EMBEDDED_PYTHON_PATH}"
@@ -933,7 +954,6 @@ if(GOB_BUILD_MUJOCO)
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_mujoco_spawn.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_contact_timing.py
-                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_example_asset_downloads.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_g1_amp.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_mjlab_training_statistics.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_natural_locomotion.py
@@ -947,6 +967,15 @@ if(GOB_BUILD_MUJOCO)
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_locomotion_terrain_grid.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_training_terrain.py)
     set_tests_properties(test_python_mujoco_and_rl_cpu PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+    add_test(NAME test_python_example_asset_downloads_cpu
+            COMMAND ${Python3_EXECUTABLE} -S
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_example_asset_downloads.py
+                    -k "not (test_real_release_archive and not resolver)")
+    set_tests_properties(test_python_example_asset_downloads_cpu PROPERTIES
             ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 

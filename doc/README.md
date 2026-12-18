@@ -30,6 +30,7 @@ These documents preserve design decisions and measurements from specific
 revisions. Use the guides above for current setup and API boundaries.
 
 - [Architecture design notes](architecture_design_notes.md)
+- [Play Mode architecture review](play_mode_architecture_review.md)
 - [Physics runtime migration](physics_runtime_migration.md) and [follow-up](physics_runtime_followup.md)
 - [Physics dependency updates](physics_dependency_updates.md)
 - [Runtime performance work](runtime_performance_work.md)

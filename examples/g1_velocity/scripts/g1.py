@@ -30,7 +30,10 @@ class Script(gobot.NodeScript):
             self.context, self.get_root(), cfg, policy, heading_hold=heading_hold
         )
     def _physics_process(self, delta):
-        inputs = self.context.input
+        inputs = getattr(self.context, 'input', None)
+        if inputs is None:
+            self.playback.command = (0., 0., 0.)
+            return
         if inputs.is_key_pressed('R'):
             self.playback.session.reset()
         if inputs.is_key_pressed('T'):

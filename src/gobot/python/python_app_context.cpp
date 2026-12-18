@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include "gobot/core/config/project_setting.hpp"
@@ -16,6 +17,10 @@ namespace gobot::python {
 namespace {
 
 thread_local EngineContext* s_active_app_context = nullptr;
+std::mutex& AppContextsMutex() {
+    static auto* mutex = new std::mutex();
+    return *mutex;
+}
 std::vector<EngineContext*>& AppContexts() {
     static auto* contexts = new std::vector<EngineContext*>();
     return *contexts;
@@ -25,9 +30,16 @@ void RegisterAppContext(EngineContext* context) {
     if (context == nullptr) {
         return;
     }
-    auto& contexts = AppContexts();
-    if (std::find(contexts.begin(), contexts.end(), context) == contexts.end()) {
-        contexts.push_back(context);
+    bool added = false;
+    {
+        std::lock_guard<std::mutex> lock(AppContextsMutex());
+        auto& contexts = AppContexts();
+        if (std::find(contexts.begin(), contexts.end(), context) == contexts.end()) {
+            contexts.push_back(context);
+            added = true;
+        }
+    }
+    if (added) {
         context->SetSceneBindingCallback([context](Node* root, std::uint64_t epoch) {
             if (root != nullptr) {
                 PythonScriptRunner::SetSceneScriptContext(context);
@@ -47,6 +59,7 @@ void UnregisterAppContext(EngineContext* context) {
     if (s_active_app_context == context) {
         s_active_app_context = nullptr;
     }
+    std::lock_guard<std::mutex> lock(AppContextsMutex());
     auto& contexts = AppContexts();
     contexts.erase(std::remove(contexts.begin(), contexts.end(), context), contexts.end());
 }
@@ -65,6 +78,7 @@ struct OwnedAppContext {
     std::unique_ptr<EngineContext> context;
 
     OwnedAppContext() {
+        SceneInitializer::Init();
         project_settings = Object::New<ProjectSettings>(false);
         simulation_server = Object::New<SimulationServer>(PhysicsBackendType::Null, false);
         context = std::make_unique<EngineContext>(project_settings, simulation_server);
@@ -82,6 +96,7 @@ struct OwnedAppContext {
             simulation_server = nullptr;
         }
         Object::Delete(project_settings);
+        SceneInitializer::Destroy();
     }
 };
 
@@ -148,12 +163,18 @@ struct GobotRuntime {
     }
 };
 
+std::mutex& RuntimeMutex() {
+    static auto* mutex = new std::mutex();
+    return *mutex;
+}
+
 std::unique_ptr<GobotRuntime>& RuntimeStorage() {
     static std::unique_ptr<GobotRuntime> runtime;
     return runtime;
 }
 
 GobotRuntime& Runtime() {
+    std::lock_guard<std::mutex> lock(RuntimeMutex());
     auto& runtime = RuntimeStorage();
     if (!runtime) runtime = std::make_unique<GobotRuntime>();
     return *runtime;
@@ -170,6 +191,21 @@ void RegisterExternalAppContext(EngineContext* context) {
 }
 
 void UnregisterExternalAppContext(EngineContext* context) {
+    if (context != nullptr) {
+        std::unique_ptr<GobotRuntime> release_runtime;
+        {
+            std::lock_guard<std::mutex> lock(RuntimeMutex());
+            auto& runtime = RuntimeStorage();
+            if (runtime &&
+                ((!runtime->owns_project_settings &&
+                  runtime->project_settings == context->GetProjectSettings()) ||
+                 (!runtime->owns_simulation_server &&
+                  runtime->app_simulation_server == context->GetSimulationServer()))) {
+                release_runtime = std::move(runtime);
+            }
+        }
+        release_runtime.reset();
+    }
     UnregisterAppContext(context);
 }
 
@@ -185,8 +221,12 @@ EngineContext* GetActiveAppContextOrNull() {
 }
 
 bool IsAppContextLive(const EngineContext* context) {
+    if (context == nullptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(AppContextsMutex());
     const auto& contexts = AppContexts();
-    return context != nullptr && std::find(contexts.begin(), contexts.end(), context) != contexts.end();
+    return std::find(contexts.begin(), contexts.end(), context) != contexts.end();
 }
 
 EngineContext* FindAppContextForSceneRoot(const Node* scene_node) {
@@ -195,6 +235,7 @@ EngineContext* FindAppContextForSceneRoot(const Node* scene_node) {
         return nullptr;
     }
 
+    std::lock_guard<std::mutex> lock(AppContextsMutex());
     for (EngineContext* context : AppContexts()) {
         if (context != nullptr && RootForNode(context->GetSceneRoot()) == root) {
             return context;
@@ -204,7 +245,6 @@ EngineContext* FindAppContextForSceneRoot(const Node* scene_node) {
 }
 
 std::shared_ptr<EngineContext> CreateAppContext() {
-    Runtime();
     auto owner = std::make_shared<OwnedAppContext>();
     return std::shared_ptr<EngineContext>(owner, owner->context.get());
 }
@@ -214,11 +254,20 @@ HeadlessRenderContext& EnsureHeadlessRenderContext() {
 }
 
 void ShutdownHeadlessRenderContext() {
-    Runtime().ShutdownHeadlessRenderContext();
+    std::lock_guard<std::mutex> lock(RuntimeMutex());
+    auto& runtime = RuntimeStorage();
+    if (runtime) {
+        runtime->ShutdownHeadlessRenderContext();
+    }
 }
 
 void ShutdownAppRuntime() {
-    RuntimeStorage().reset();
+    std::unique_ptr<GobotRuntime> release_runtime;
+    {
+        std::lock_guard<std::mutex> lock(RuntimeMutex());
+        release_runtime = std::move(RuntimeStorage());
+    }
+    release_runtime.reset();
 }
 
 } // namespace gobot::python

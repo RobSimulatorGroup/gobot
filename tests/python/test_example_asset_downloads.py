@@ -333,6 +333,19 @@ def test_bundled_g1_velocity_onnx_manifest_matches_v1_scenes():
         env.close()
 
 
+def test_bundled_go1_velocity_onnx_manifest_matches_v1_scenes():
+    import onnxruntime as ort
+    from gobot.rl.policy import policy_manifest_from_onnx_metadata, scene_bundle_digest
+
+    project = ROOT / "examples/go1"
+    onnx_path = project / "policies/go1_velocity.onnx"
+    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    manifest = policy_manifest_from_onnx_metadata(session.get_modelmeta().custom_metadata_map)
+    assert manifest is not None
+    assert manifest.scene_path == "res://go1_scene.jscn"
+    assert manifest.scene_digest == scene_bundle_digest(project, manifest.scene_path)
+
+
 def _g1_track_fixture_files(
     mesh_bytes: bytes = b"solid pelvis\nendsolid pelvis\n",
     *,
