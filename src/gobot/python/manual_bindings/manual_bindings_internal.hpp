@@ -522,6 +522,8 @@ py::dict ResourceToPythonDict(const Ref<Resource>& resource);
 Ref<PhysicsMaterial3D> PhysicsMaterialFromPython(const py::handle& value);
 Ref<JointActuatorConfig> JointActuatorConfigFromPython(const py::handle& value);
 Ref<SensorNoiseModel> SensorNoiseModelFromPython(const py::handle& value);
+JointControllerGains JointControllerGainsFromPython(const py::handle& value);
+JointControllerCommand JointControllerCommandFromPython(const py::handle& value);
 py::dict TransformToPythonDict(const Affine3& transform);
 
 Quaternion PythonToQuaternionWxyz(const py::handle& object);

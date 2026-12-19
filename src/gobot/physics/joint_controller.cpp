@@ -103,12 +103,12 @@ JointControllerCommand JointController::ProcessCommand(
     if (delayed_commands_.size() <= actuator_model_.command_delay_steps) {
         telemetry_.delayed = true;
         processed.mode = command.mode;
-        if (command.mode == PhysicsJointControlMode::Position) {
-            processed.target_position = state.position;
-        } else if (command.mode == PhysicsJointControlMode::Velocity) {
+        processed.target_position = state.position;
+        processed.target_velocity = 0.0;
+        processed.target_effort = 0.0;
+        processed.compensate_bias = false;
+        if (command.mode == PhysicsJointControlMode::Velocity) {
             processed.target_velocity = state.velocity;
-        } else if (command.mode == PhysicsJointControlMode::Effort) {
-            processed.target_effort = 0.0;
         }
     } else {
         processed = delayed_commands_.front();
@@ -206,16 +206,24 @@ void JointController::RestoreIntegralError(RealType integral_error) {
 RealType JointController::ComputeEffort(const JointControllerState& state,
                                         const JointControllerCommand& command,
                                         const JointControllerLimits& limits,
-                                        RealType delta_time) {
+                                        RealType delta_time,
+                                        RealType bias_compensation_effort) {
     const JointControllerCommand processed = ProcessCommand(state, command, delta_time);
+    const RealType bias_term =
+            (processed.compensate_bias && std::isfinite(bias_compensation_effort))
+                    ? bias_compensation_effort
+                    : RealType{0.0};
     switch (processed.mode) {
         case PhysicsJointControlMode::Passive:
             return 0.0;
         case PhysicsJointControlMode::Effort:
-            return ApplyEffortEnvelope(processed.target_effort, state, limits);
+            return ApplyEffortEnvelope(processed.target_effort + bias_term, state, limits);
         case PhysicsJointControlMode::Velocity: {
             const RealType velocity_error = processed.target_velocity - state.velocity;
-            return ApplyEffortEnvelope(gains_.velocity_damping * velocity_error, state, limits);
+            const RealType effort = gains_.velocity_damping * velocity_error +
+                                    processed.target_effort +
+                                    bias_term;
+            return ApplyEffortEnvelope(effort, state, limits);
         }
         case PhysicsJointControlMode::Position:
             break;
@@ -223,6 +231,7 @@ RealType JointController::ComputeEffort(const JointControllerState& state,
 
     const RealType target_position = ClampTargetPosition(processed.target_position, limits);
     const RealType position_error = target_position - state.position;
+    const RealType velocity_error = processed.target_velocity - state.velocity;
 
     if (delta_time > 0.0 && gains_.integral_gain != 0.0) {
         integral_error_ += position_error * delta_time;
@@ -232,9 +241,11 @@ RealType JointController::ComputeEffort(const JointControllerState& state,
     }
 
     const RealType effort =
-            gains_.position_stiffness * position_error -
-            gains_.velocity_damping * state.velocity +
-            gains_.integral_gain * integral_error_;
+            gains_.position_stiffness * position_error +
+            gains_.velocity_damping * velocity_error +
+            gains_.integral_gain * integral_error_ +
+            processed.target_effort +
+            bias_term;
     return ApplyEffortEnvelope(effort, state, limits);
 }
 
@@ -269,6 +280,59 @@ RealType JointController::MapNormalizedActionToTargetPosition(RealType normalize
     return fallback_center + action * range;
 }
 
+bool ValidateJointControllerCommand(const JointControllerCommand& command,
+                                    std::string* error) {
+    const bool valid_mode =
+            command.mode == PhysicsJointControlMode::Passive ||
+            command.mode == PhysicsJointControlMode::Position ||
+            command.mode == PhysicsJointControlMode::Velocity ||
+            command.mode == PhysicsJointControlMode::Effort;
+    if (!valid_mode) {
+        if (error != nullptr) {
+            *error = "Joint command has an invalid control mode.";
+        }
+        return false;
+    }
+    if (!std::isfinite(command.target_position) ||
+        !std::isfinite(command.target_velocity) ||
+        !std::isfinite(command.target_effort)) {
+        if (error != nullptr) {
+            *error = "Joint command targets must be finite.";
+        }
+        return false;
+    }
+    if (error != nullptr) {
+        error->clear();
+    }
+    return true;
+}
+
+bool ValidateJointControllerGains(const JointControllerGains& gains,
+                                  std::string* error) {
+    if (!std::isfinite(gains.position_stiffness) ||
+        !std::isfinite(gains.velocity_damping) ||
+        !std::isfinite(gains.integral_gain) ||
+        !std::isfinite(gains.integral_limit)) {
+        if (error != nullptr) {
+            *error = "Joint controller gains must be finite.";
+        }
+        return false;
+    }
+    if (gains.position_stiffness < 0.0 ||
+        gains.velocity_damping < 0.0 ||
+        gains.integral_gain < 0.0 ||
+        gains.integral_limit < 0.0) {
+        if (error != nullptr) {
+            *error = "Joint controller gains must be non-negative.";
+        }
+        return false;
+    }
+    if (error != nullptr) {
+        error->clear();
+    }
+    return true;
+}
+
 JointControllerLimits MakeJointControllerLimits(const PhysicsJointSnapshot& joint_snapshot) {
     JointControllerLimits limits;
     limits.lower_position_limit = joint_snapshot.lower_limit;
@@ -291,6 +355,7 @@ JointControllerCommand MakeJointControllerCommand(const PhysicsJointState& joint
     command.target_position = joint_state.target_position;
     command.target_velocity = joint_state.target_velocity;
     command.target_effort = joint_state.target_effort;
+    command.compensate_bias = joint_state.compensate_bias;
     return command;
 }
 
@@ -304,5 +369,13 @@ GOBOT_REGISTRATION {
             .property("velocity_damping", &JointControllerGains::velocity_damping)
             .property("integral_gain", &JointControllerGains::integral_gain)
             .property("integral_limit", &JointControllerGains::integral_limit);
+
+    Class_<JointControllerCommand>("JointControllerCommand")
+            .constructor()
+            .property("mode", &JointControllerCommand::mode)
+            .property("target_position", &JointControllerCommand::target_position)
+            .property("target_velocity", &JointControllerCommand::target_velocity)
+            .property("target_effort", &JointControllerCommand::target_effort)
+            .property("compensate_bias", &JointControllerCommand::compensate_bias);
 
 };

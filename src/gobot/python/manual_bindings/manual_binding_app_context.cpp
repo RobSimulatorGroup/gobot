@@ -444,12 +444,12 @@ void RegisterManualAppContextBindings(py::module_& module) {
                 }
                 world->ClearExternalForces();
             })
-            .def("set_default_joint_gains", [](EngineContext& context, py::dict gains) {
+            .def("set_default_joint_gains", [](EngineContext& context, const py::handle& gains) {
                 SimulationServer* simulation = context.GetSimulationServer();
                 if (simulation == nullptr) {
                     throw std::runtime_error("active Gobot app context has no SimulationServer");
                 }
-                simulation->SetDefaultJointGains(DictToReflected<JointControllerGains>(gains));
+                simulation->SetDefaultJointGains(JointControllerGainsFromPython(gains));
             }, py::arg("gains"))
             .def("get_default_joint_gains", [](EngineContext& context) {
                 SimulationServer* simulation = context.GetSimulationServer();

@@ -439,6 +439,36 @@ void RegisterManualRobotBindings(PyRobot3DClass& robot3d_class,
                          throw std::runtime_error(runtime_scene->GetLastError());
                      }
                  })
+            .def("set_command",
+                 [](PyJoint3DHandle& handle, const py::handle& command) {
+                     Joint3D* joint = handle.ResolveAs<Joint3D>();
+                     SimulationScene* runtime_scene = RuntimeSceneForNodeHandle(handle);
+                     if (!runtime_scene->SetJointCommand(RuntimeRobotNameForHandle(handle),
+                                                         joint->GetName(),
+                                                         JointControllerCommandFromPython(command))) {
+                         throw std::runtime_error(runtime_scene->GetLastError());
+                     }
+                 },
+                 py::arg("command"))
+            .def("set_gains",
+                 [](PyJoint3DHandle& handle, const py::handle& gains) {
+                     Joint3D* joint = handle.ResolveAs<Joint3D>();
+                     SimulationScene* runtime_scene = RuntimeSceneForNodeHandle(handle);
+                     if (!runtime_scene->SetJointGains(RuntimeRobotNameForHandle(handle),
+                                                       joint->GetName(),
+                                                       JointControllerGainsFromPython(gains))) {
+                         throw std::runtime_error(runtime_scene->GetLastError());
+                     }
+                 },
+                 py::arg("gains"))
+            .def("clear_gains",
+                 [](PyJoint3DHandle& handle) {
+                     Joint3D* joint = handle.ResolveAs<Joint3D>();
+                     SimulationScene* runtime_scene = RuntimeSceneForNodeHandle(handle);
+                     if (!runtime_scene->ClearJointGains(RuntimeRobotNameForHandle(handle), joint->GetName())) {
+                         throw std::runtime_error(runtime_scene->GetLastError());
+                     }
+                 })
             .def("reset_runtime_state",
                  [](PyJoint3DHandle& handle, RealType position, RealType velocity) {
                      Joint3D* joint = handle.ResolveAs<Joint3D>();

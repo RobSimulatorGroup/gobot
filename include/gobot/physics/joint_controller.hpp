@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <string>
 #include <vector>
 
 #include "gobot/core/math/geometry.hpp"
@@ -40,6 +41,7 @@ struct JointControllerCommand {
     RealType target_position{0.0};
     RealType target_velocity{0.0};
     RealType target_effort{0.0};
+    bool compensate_bias{false};
 };
 
 struct JointControllerState {
@@ -118,7 +120,8 @@ public:
     RealType ComputeEffort(const JointControllerState& state,
                            const JointControllerCommand& command,
                            const JointControllerLimits& limits,
-                           RealType delta_time);
+                           RealType delta_time,
+                           RealType bias_compensation_effort = 0.0);
 
     static RealType ClampTargetPosition(RealType target_position, const JointControllerLimits& limits);
 
@@ -139,6 +142,12 @@ private:
     RealType previous_target_{0.0};
     bool has_previous_target_{false};
 };
+
+GOBOT_EXPORT bool ValidateJointControllerCommand(const JointControllerCommand& command,
+                                                 std::string* error = nullptr);
+
+GOBOT_EXPORT bool ValidateJointControllerGains(const JointControllerGains& gains,
+                                               std::string* error = nullptr);
 
 JointControllerLimits MakeJointControllerLimits(const PhysicsJointSnapshot& joint_snapshot);
 

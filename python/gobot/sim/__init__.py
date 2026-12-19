@@ -11,7 +11,8 @@ import importlib
 from typing import Any
 
 from .._core import (
-    JointControllerGains, SimulationCompletion, SimulationEnvironmentClock,
+    JointControllerCommand, JointControllerGains, PhysicsJointControlMode,
+    SimulationCompletion, SimulationEnvironmentClock,
     SimulationEnvironmentProgress, SimulationMicrostepResult, SimulationRuntimeInfo,
     SimulationSnapshot, SimulationStepResult,
 )
@@ -396,7 +397,9 @@ class ProviderPlaySession:
 
 
 __all__ = [
+    "JointControllerCommand",
     "JointControllerGains",
+    "PhysicsJointControlMode",
     "ProviderCapabilities",
     "ProviderPlaySession",
     "ProviderUnavailableError",

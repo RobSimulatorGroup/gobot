@@ -465,5 +465,95 @@ TEST_P(NativeSimulationWorkerTest, BuildStepCheckpointResetAndRetireOnOwningThre
 
 INSTANTIATE_TEST_SUITE_P(NativeBackends, NativeSimulationWorkerTest,
         testing::Values(PhysicsBackendType::MuJoCoCpu));
+
+TEST_F(SimulationWorkerTest, CompositeJointCommandAndGainsQueueParityAcrossSyncAndAsync) {
+    // Compare async QueuedPhysicsWorld + SimulationWorker + SimulationScene + RobotController
+    // against a synchronous Null/WorkerTestWorld for identical FIFO command replay and validation.
+    auto sync_probe = std::make_shared<Probe>();
+    auto sync_world = MakeRef<WorkerTestWorld>(sync_probe);
+    ASSERT_TRUE(sync_world->Build(server_.GetWorld()->GetSceneSnapshot()));
+
+    SimulationScene* async_scene = server_.GetRuntimeScene();
+    ASSERT_NE(async_scene, nullptr);
+    RobotController async_ctrl = async_scene->GetRobotController("robot");
+    ASSERT_TRUE(async_ctrl.IsValid());
+
+    // Owner-thread immediate validation on QueuedPhysicsWorld rejects invalid commands, gains, env_id, missing joint.
+    JointControllerCommand bad_cmd;
+    bad_cmd.mode = PhysicsJointControlMode::Position;
+    bad_cmd.target_position = std::numeric_limits<RealType>::quiet_NaN();
+    EXPECT_FALSE(async_ctrl.SetJointCommand("joint", bad_cmd));
+    EXPECT_FALSE(async_ctrl.GetLastError().empty());
+
+    JointControllerGains bad_gains{100.0, -5.0, 0.0, 0.0};
+    EXPECT_FALSE(async_ctrl.SetJointGains("joint", bad_gains));
+    EXPECT_FALSE(async_ctrl.SetEnvironmentJointGains(1, "joint", {100.0, 10.0, 0.0, 0.0}));
+    EXPECT_FALSE(async_ctrl.SetEnvironmentJointCommand(1, "joint", {}));
+    EXPECT_FALSE(async_ctrl.SetJointGains("missing_joint", {100.0, 10.0, 0.0, 0.0}));
+    EXPECT_FALSE(async_ctrl.ClearJointGains("missing_joint"));
+
+    // Step 1: SetJointGains + SetJointCommand (composite Position with vel/effort/compensate_bias).
+    const JointControllerGains gains{180.0, 14.0, 0.5, 2.0};
+    JointControllerCommand cmd;
+    cmd.mode = PhysicsJointControlMode::Position;
+    cmd.target_position = 0.75;
+    cmd.target_velocity = -0.35;
+    cmd.target_effort = 4.0;
+    cmd.compensate_bias = true;
+
+    ASSERT_TRUE(server_.RequestStep([&](RealType) {
+        ASSERT_TRUE(async_scene->SetJointGains("robot", "joint", gains)) << async_scene->GetLastError();
+        ASSERT_TRUE(async_scene->SetJointCommand("robot", "joint", cmd)) << async_scene->GetLastError();
+    }));
+    ASSERT_TRUE(PumpUntil([&] { return !server_.IsAsyncOperationPending(); }));
+    ASSERT_FALSE(server_.IsFaulted()) << server_.GetLastError();
+
+    ASSERT_TRUE(sync_world->SetJointGains("robot", "joint", gains));
+    ASSERT_TRUE(sync_world->SetJointCommand("robot", "joint", cmd));
+    ASSERT_TRUE(sync_world->Step(0.002).completed);
+
+    {
+        const PhysicsJointState& a = server_.GetWorld()->GetSceneState().robots[0].joints[0];
+        const PhysicsJointState& s = sync_world->GetSceneState().robots[0].joints[0];
+        EXPECT_EQ(a.control_mode, s.control_mode);
+        EXPECT_NEAR(a.position, s.position, CMP_EPSILON);
+        EXPECT_NEAR(a.target_position, 0.75, CMP_EPSILON);
+        EXPECT_NEAR(a.target_velocity, -0.35, CMP_EPSILON);
+        EXPECT_NEAR(a.target_effort, 4.0, CMP_EPSILON);
+        EXPECT_TRUE(a.compensate_bias);
+        EXPECT_EQ(a.compensate_bias, s.compensate_bias);
+        ASSERT_TRUE(a.joint_gains_override.has_value());
+        ASSERT_TRUE(s.joint_gains_override.has_value());
+        EXPECT_NEAR(a.joint_gains_override->position_stiffness, s.joint_gains_override->position_stiffness, CMP_EPSILON);
+        EXPECT_NEAR(a.joint_gains_override->velocity_damping, s.joint_gains_override->velocity_damping, CMP_EPSILON);
+        EXPECT_NEAR(a.joint_gains_override->integral_gain, s.joint_gains_override->integral_gain, CMP_EPSILON);
+        EXPECT_NEAR(a.joint_gains_override->integral_limit, s.joint_gains_override->integral_limit, CMP_EPSILON);
+    }
+
+    // Step 2: ClearJointGains + legacy SetJointControl clears stale composite fields identically on async & sync.
+    ASSERT_TRUE(server_.RequestStep([&](RealType) {
+        ASSERT_TRUE(async_ctrl.ClearJointGains("joint")) << async_ctrl.GetLastError();
+        ASSERT_TRUE(async_ctrl.SetJointPositionTarget("joint", 0.25)) << async_ctrl.GetLastError();
+    }));
+    ASSERT_TRUE(PumpUntil([&] { return !server_.IsAsyncOperationPending(); }));
+    ASSERT_FALSE(server_.IsFaulted()) << server_.GetLastError();
+
+    ASSERT_TRUE(sync_world->ClearJointGains("robot", "joint"));
+    ASSERT_TRUE(sync_world->SetJointControl("robot", "joint", PhysicsJointControlMode::Position, 0.25));
+    ASSERT_TRUE(sync_world->Step(0.002).completed);
+
+    {
+        const PhysicsJointState& a = server_.GetWorld()->GetSceneState().robots[0].joints[0];
+        const PhysicsJointState& s = sync_world->GetSceneState().robots[0].joints[0];
+        EXPECT_EQ(a.control_mode, PhysicsJointControlMode::Position);
+        EXPECT_DOUBLE_EQ(a.position, s.position);
+        EXPECT_DOUBLE_EQ(a.target_position, 0.25);
+        EXPECT_DOUBLE_EQ(a.target_velocity, 0.0);
+        EXPECT_DOUBLE_EQ(a.target_effort, 0.0);
+        EXPECT_FALSE(a.compensate_bias);
+        EXPECT_FALSE(a.joint_gains_override.has_value());
+        EXPECT_FALSE(s.joint_gains_override.has_value());
+    }
+}
 } // namespace
 } // namespace gobot

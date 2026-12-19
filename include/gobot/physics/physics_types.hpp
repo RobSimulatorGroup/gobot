@@ -613,6 +613,8 @@ struct PhysicsJointState {
     RealType target_position{0.0};
     RealType target_velocity{0.0};
     RealType target_effort{0.0};
+    bool compensate_bias{false};
+    std::optional<JointControllerGains> joint_gains_override;
     RealType commanded_target{0.0};
     RealType applied_target{0.0};
     RealType tracking_error{0.0};

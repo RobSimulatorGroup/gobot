@@ -109,6 +109,31 @@ public:
                                             PhysicsJointControlMode control_mode,
                                             RealType target);
 
+    virtual bool SetJointCommand(const std::string& robot_name,
+                                 const std::string& joint_name,
+                                 const JointControllerCommand& command);
+
+    virtual bool SetEnvironmentJointCommand(std::size_t environment_index,
+                                            const std::string& robot_name,
+                                            const std::string& joint_name,
+                                            const JointControllerCommand& command);
+
+    virtual bool SetJointGains(const std::string& robot_name,
+                               const std::string& joint_name,
+                               const JointControllerGains& gains);
+
+    virtual bool SetEnvironmentJointGains(std::size_t environment_index,
+                                          const std::string& robot_name,
+                                          const std::string& joint_name,
+                                          const JointControllerGains& gains);
+
+    virtual bool ClearJointGains(const std::string& robot_name,
+                                 const std::string& joint_name);
+
+    virtual bool ClearEnvironmentJointGains(std::size_t environment_index,
+                                            const std::string& robot_name,
+                                            const std::string& joint_name);
+
     virtual bool SetEnvironmentJointControls(const std::string& robot_name,
                                              const std::vector<std::string>& joint_names,
                                              PhysicsJointControlMode control_mode,
@@ -206,6 +231,20 @@ protected:
                            const std::string& joint_name,
                            PhysicsJointControlMode control_mode,
                            RealType target);
+
+    bool SetJointCommandIn(PhysicsSceneState& scene_state,
+                           const std::string& robot_name,
+                           const std::string& joint_name,
+                           const JointControllerCommand& command);
+
+    bool SetJointGainsIn(PhysicsSceneState& scene_state,
+                         const std::string& robot_name,
+                         const std::string& joint_name,
+                         const JointControllerGains& gains);
+
+    bool ClearJointGainsIn(PhysicsSceneState& scene_state,
+                           const std::string& robot_name,
+                           const std::string& joint_name);
 
     PhysicsSceneState MakeSceneStateFromSnapshot() const;
 

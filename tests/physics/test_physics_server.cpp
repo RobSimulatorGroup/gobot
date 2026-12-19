@@ -3112,3 +3112,114 @@ TEST(TestPhysicsServer, p21a3_local_attachments_and_nested_robot_instance_physic
 
     Object::Delete(reloaded_world);
 }
+
+TEST(TestPhysicsServer, composite_joint_command_gains_legacy_clearing_and_checkpoint_roundtrip) {
+    using namespace gobot;
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("robot");
+    auto* base = Object::New<Link3D>();
+    base->SetName("base");
+    auto* arm = Object::New<Link3D>();
+    arm->SetName("arm");
+    auto* joint = Object::New<Joint3D>();
+    joint->SetName("joint1");
+    joint->SetJointType(JointType::Revolute);
+    joint->SetParentLink("base");
+    joint->SetChildLink("arm");
+    robot->AddChild(base);
+    robot->AddChild(arm);
+    robot->AddChild(joint);
+
+    PhysicsServer physics_server;
+    Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::Null);
+    ASSERT_TRUE(BuildWorldFromScene(world, robot));
+
+    // 1. Set composite command & per-joint gains override.
+    JointControllerCommand cmd;
+    cmd.mode = PhysicsJointControlMode::Position;
+    cmd.target_position = 0.6;
+    cmd.target_velocity = -0.4;
+    cmd.target_effort = 1.75;
+    cmd.compensate_bias = true;
+    ASSERT_TRUE(world->SetJointCommand("robot", "joint1", cmd)) << world->GetLastError();
+
+    JointControllerGains gains{250.0, 22.0, 1.5, 4.0};
+    ASSERT_TRUE(world->SetJointGains("robot", "joint1", gains)) << world->GetLastError();
+
+    {
+        const PhysicsJointState& js = world->GetSceneState().robots[0].joints[0];
+        EXPECT_EQ(js.control_mode, PhysicsJointControlMode::Position);
+        EXPECT_NEAR(js.target_position, 0.6, CMP_EPSILON);
+        EXPECT_NEAR(js.target_velocity, -0.4, CMP_EPSILON);
+        EXPECT_NEAR(js.target_effort, 1.75, CMP_EPSILON);
+        EXPECT_TRUE(js.compensate_bias);
+        ASSERT_TRUE(js.joint_gains_override.has_value());
+        EXPECT_NEAR(js.joint_gains_override->position_stiffness, 250.0, CMP_EPSILON);
+        EXPECT_NEAR(js.joint_gains_override->velocity_damping, 22.0, CMP_EPSILON);
+        EXPECT_NEAR(js.joint_gains_override->integral_gain, 1.5, CMP_EPSILON);
+        EXPECT_NEAR(js.joint_gains_override->integral_limit, 4.0, CMP_EPSILON);
+    }
+
+    // 2. Invalid commands / gains must fail atomically without mutating prior state.
+    JointControllerCommand bad_cmd = cmd;
+    bad_cmd.target_velocity = std::numeric_limits<RealType>::quiet_NaN();
+    EXPECT_FALSE(world->SetJointCommand("robot", "joint1", bad_cmd));
+    EXPECT_FALSE(world->GetLastError().empty());
+
+    JointControllerGains bad_gains = gains;
+    bad_gains.velocity_damping = -1.0;
+    EXPECT_FALSE(world->SetJointGains("robot", "joint1", bad_gains));
+    EXPECT_FALSE(world->SetEnvironmentJointGains(1, "robot", "joint1", gains));
+    EXPECT_FALSE(world->SetEnvironmentJointCommand(1, "robot", "joint1", cmd));
+    EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].target_velocity, -0.4, CMP_EPSILON);
+    EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].joint_gains_override->velocity_damping, 22.0, CMP_EPSILON);
+
+    // 3. Checkpoint capture + mutate/clear + RestoreCheckpoint must restore composite command and gains.
+    const Ref<PhysicsRuntimeCheckpoint> cp = world->CaptureCheckpoint();
+    ASSERT_TRUE(cp.IsValid());
+
+    // 4. Legacy SetJointControl must zero stale velocity/effort/compensate_bias for 100% backward compatibility.
+    ASSERT_TRUE(world->SetJointControl("robot", "joint1", PhysicsJointControlMode::Position, 0.2));
+    {
+        const PhysicsJointState& js = world->GetSceneState().robots[0].joints[0];
+        EXPECT_EQ(js.control_mode, PhysicsJointControlMode::Position);
+        EXPECT_NEAR(js.target_position, 0.2, CMP_EPSILON);
+        EXPECT_DOUBLE_EQ(js.target_velocity, 0.0);
+        EXPECT_DOUBLE_EQ(js.target_effort, 0.0);
+        EXPECT_FALSE(js.compensate_bias);
+        EXPECT_TRUE(js.joint_gains_override.has_value());
+    }
+    ASSERT_TRUE(world->ClearJointGains("robot", "joint1"));
+    EXPECT_FALSE(world->GetSceneState().robots[0].joints[0].joint_gains_override.has_value());
+
+    // 5. RestoreCheckpoint restores composite command & gains override identically.
+    ASSERT_TRUE(world->RestoreCheckpoint(cp)) << world->GetLastError();
+    {
+        const PhysicsJointState& js = world->GetSceneState().robots[0].joints[0];
+        EXPECT_EQ(js.control_mode, PhysicsJointControlMode::Position);
+        EXPECT_NEAR(js.target_position, 0.6, CMP_EPSILON);
+        EXPECT_NEAR(js.target_velocity, -0.4, CMP_EPSILON);
+        EXPECT_NEAR(js.target_effort, 1.75, CMP_EPSILON);
+        EXPECT_TRUE(js.compensate_bias);
+        ASSERT_TRUE(js.joint_gains_override.has_value());
+        EXPECT_NEAR(js.joint_gains_override->position_stiffness, 250.0, CMP_EPSILON);
+    }
+
+    // 6. RestoreCompatibleState preserves compensate_bias and joint_gains_override across compatible rebuild.
+    const PhysicsSceneState saved = world->GetSceneState();
+    world->Reset();
+    EXPECT_FALSE(world->GetSceneState().robots[0].joints[0].compensate_bias);
+    EXPECT_FALSE(world->GetSceneState().robots[0].joints[0].joint_gains_override.has_value());
+    ASSERT_TRUE(world->RestoreCompatibleState(saved));
+    {
+        const PhysicsJointState& js = world->GetSceneState().robots[0].joints[0];
+        EXPECT_NEAR(js.target_position, 0.6, CMP_EPSILON);
+        EXPECT_NEAR(js.target_velocity, -0.4, CMP_EPSILON);
+        EXPECT_NEAR(js.target_effort, 1.75, CMP_EPSILON);
+        EXPECT_TRUE(js.compensate_bias);
+        ASSERT_TRUE(js.joint_gains_override.has_value());
+        EXPECT_NEAR(js.joint_gains_override->position_stiffness, 250.0, CMP_EPSILON);
+    }
+
+    Object::Delete(robot);
+}

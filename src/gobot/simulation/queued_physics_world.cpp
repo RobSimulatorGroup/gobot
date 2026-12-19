@@ -117,6 +117,34 @@ bool QueuedPhysicsWorld::SetEnvironmentJointControl(std::size_t environment, con
     return QueueCommands({command});
 }
 
+bool QueuedPhysicsWorld::SetEnvironmentJointCommand(std::size_t environment, const std::string& robot,
+        const std::string& joint, const JointControllerCommand& command) {
+    PhysicsJointCompositeCommand queued;
+    if (environment != 0) return RejectSynchronousOperation();
+    if (!Resolve(robot, joint, true, &queued.robot, &queued.joint)) return false;
+    queued.command = command;
+    return QueueCommands({queued});
+}
+
+bool QueuedPhysicsWorld::SetEnvironmentJointGains(std::size_t environment, const std::string& robot,
+        const std::string& joint, const JointControllerGains& gains) {
+    PhysicsJointGainsCommand queued;
+    if (environment != 0) return RejectSynchronousOperation();
+    if (!Resolve(robot, joint, true, &queued.robot, &queued.joint)) return false;
+    queued.clear = false;
+    queued.gains = gains;
+    return QueueCommands({queued});
+}
+
+bool QueuedPhysicsWorld::ClearEnvironmentJointGains(std::size_t environment, const std::string& robot,
+        const std::string& joint) {
+    PhysicsJointGainsCommand queued;
+    if (environment != 0) return RejectSynchronousOperation();
+    if (!Resolve(robot, joint, true, &queued.robot, &queued.joint)) return false;
+    queued.clear = true;
+    return QueueCommands({queued});
+}
+
 bool QueuedPhysicsWorld::ResetJointState(const std::string& robot, const std::string& joint,
         RealType position, RealType velocity) {
     PhysicsJointResetCommand command;
