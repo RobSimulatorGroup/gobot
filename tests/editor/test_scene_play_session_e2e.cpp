@@ -291,6 +291,14 @@ protected:
         ASSERT_TRUE(context->IsScenePlayActive());
         ASSERT_NE(session.GetRuntimeRoot(), nullptr);
         ASSERT_NE(session.GetRuntimeRoot(), edited_root);
+        ASSERT_NE(session.GetRuntimeTree(), nullptr);
+        ASSERT_NE(session.GetRuntimeTree(), tree);
+        EXPECT_EQ(session.GetRuntimeRoot()->GetTreeOrNull(), session.GetRuntimeTree());
+        EXPECT_EQ(session.GetRuntimeRoot()->GetParent(), session.GetRuntimeTree()->GetRoot());
+        EXPECT_EQ(static_cast<std::string>(session.GetRuntimeRoot()->GetPath()),
+                  "/root/" + edited_root->GetName());
+        last_runtime_tree_id = session.GetRuntimeTree()->GetInstanceId();
+        last_runtime_root_id = session.GetRuntimeRoot()->GetInstanceId();
 
         // Play lock must block context-level mutations while active.
         EXPECT_FALSE(context->SetProjectPath(temp_project_path.string()));
@@ -320,6 +328,16 @@ protected:
         simulation_server->ClearWorld();
         session.Stop();
         EXPECT_FALSE(session.IsRunning());
+        EXPECT_EQ(session.GetRuntimeTree(), nullptr);
+        EXPECT_EQ(session.GetRuntimeRoot(), nullptr);
+        if (last_runtime_tree_id.IsValid()) {
+            EXPECT_EQ(gobot::ObjectDB::GetInstance(last_runtime_tree_id), nullptr);
+            last_runtime_tree_id = gobot::ObjectID{};
+        }
+        if (last_runtime_root_id.IsValid()) {
+            EXPECT_EQ(gobot::ObjectDB::GetInstance(last_runtime_root_id), nullptr);
+            last_runtime_root_id = gobot::ObjectID{};
+        }
         EXPECT_FALSE(context->IsScenePlayActive());
         EXPECT_FALSE(simulation_server->HasActiveSession());
         EXPECT_FALSE(simulation_server->CaptureStateFrame());
@@ -337,11 +355,25 @@ protected:
 
     // Mirrors Editor::ResetScenePlaySession() full-session reset.
     void ResetFullPlaySession(gobot::Node* edited_root) {
+        const gobot::ObjectID prev_tree_id = last_runtime_tree_id;
+        const gobot::ObjectID prev_root_id = last_runtime_root_id;
         ASSERT_TRUE(session.Reset(edited_root, context.get())) << session.GetLastError();
         ASSERT_TRUE(session.IsRunning());
         ASSERT_TRUE(session.GetLastError().empty()) << session.GetLastError();
+        if (prev_tree_id.IsValid()) {
+            EXPECT_EQ(gobot::ObjectDB::GetInstance(prev_tree_id), nullptr);
+        }
+        if (prev_root_id.IsValid()) {
+            EXPECT_EQ(gobot::ObjectDB::GetInstance(prev_root_id), nullptr);
+        }
         gobot::Node* play_root = session.GetRuntimeRoot();
         ASSERT_NE(play_root, nullptr);
+        ASSERT_NE(session.GetRuntimeTree(), nullptr);
+        ASSERT_NE(session.GetRuntimeTree(), tree);
+        EXPECT_NE(session.GetRuntimeTree()->GetInstanceId(), prev_tree_id);
+        EXPECT_EQ(play_root->GetTreeOrNull(), session.GetRuntimeTree());
+        last_runtime_tree_id = session.GetRuntimeTree()->GetInstanceId();
+        last_runtime_root_id = play_root->GetInstanceId();
         if (simulation_server->HasExternalSession()) {
             ASSERT_EQ(simulation_server->GetSceneRoot(), play_root);
             simulation_server->SetSyncSceneOnFixedStep(false);
@@ -457,6 +489,8 @@ protected:
     std::unique_ptr<gobot::EngineContext> context;
     gobot::SceneTree* tree{nullptr};
     gobot::ScenePlaySession session;
+    gobot::ObjectID last_runtime_tree_id{};
+    gobot::ObjectID last_runtime_root_id{};
     std::filesystem::path temp_project_path;
 };
 

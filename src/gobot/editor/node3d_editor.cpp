@@ -152,13 +152,21 @@ Node3DEditor* Node3DEditor::GetInstance() {
 
 void Node3DEditor::NotificationCallBack(NotificationType notification) {
     switch (notification) {
+        case NotificationType::PreDelete: {
+            scene_view3d_panel_ = nullptr;
+            camera3d_ = nullptr;
+            break;
+        }
         case NotificationType::Process: {
             auto delta = GetProcessDeltaTime();
 
             if (update_camera_) {
                 UpdateCamera(delta);
             }
+            break;
         }
+        default:
+            break;
     }
 }
 
@@ -180,6 +188,23 @@ void Node3DEditor::SetBlockCameraInput(bool block_camera_input) {
 void Node3DEditor::SetViewportZoomPivot(const Vector3& pivot, bool valid) {
     zoom_pivot_ = pivot;
     zoom_pivot_valid_ = valid && IsFiniteVector(pivot);
+}
+
+void Node3DEditor::ClearInteractionState(EngineContext* context) {
+    editing_ = false;
+    block_camera_input_ = false;
+    zoom_pivot_ = Vector3::Zero();
+    zoom_pivot_valid_ = false;
+    if (gizmo_drag_tx_.IsTransactionActive() || gizmo_drag_tx_.IsGestureCancelled()) {
+        if (context != nullptr && !context->IsScenePlayActive()) {
+            gizmo_drag_tx_.CommitAndReset(context);
+        } else {
+            gizmo_drag_tx_.Abandon();
+        }
+    }
+    if (scene_view3d_panel_ != nullptr) {
+        scene_view3d_panel_->ClearInteractionState();
+    }
 }
 
 void Node3DEditor::FocusNode(const Node3D* node) {
@@ -460,6 +485,9 @@ void Node3DEditor::OnImGuizmo() {
     const ImVec2 view_manipulate_size{128, 128};
 
     if (Editor::GetInstance()->IsScenePlaySessionRunning()) {
+        if (gizmo_drag_tx_.IsTransactionActive() || gizmo_drag_tx_.IsGestureCancelled()) {
+            gizmo_drag_tx_.Abandon();
+        }
         editing_ = false;
         auto* editor=Editor::GetInstance();
         auto* context=editor->GetEngineContext();

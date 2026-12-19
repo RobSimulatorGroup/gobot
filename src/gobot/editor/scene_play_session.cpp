@@ -313,6 +313,9 @@ void ScenePlaySession::TeardownSession(bool call_exit_tree) {
 
     ReleaseContextPlayLock();
     RestoreDeclaredPlayBackend();
+    if (before_runtime_destroy_callback_) {
+        before_runtime_destroy_callback_();
+    }
     DestroyRuntimeScene();
     edited_scene_root_ = nullptr;
     context_ = nullptr;

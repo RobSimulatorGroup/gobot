@@ -41,11 +41,17 @@ public:
 
     static Node3DEditor* GetInstance();
 
+    static Node3DEditor* GetInstanceOrNull() { return s_singleton; }
+
     void UpdateCamera(double interp_delta);
 
     void OnImGuizmo();
 
     FORCE_INLINE Camera3D* GetCamera3D() { return camera3d_; }
+
+    FORCE_INLINE SceneView3DPanel* GetSceneView3DPanel() const { return scene_view3d_panel_; }
+
+    void ClearInteractionState(EngineContext* context);
 
     FORCE_INLINE static uint32_t InvalidGuizmoOperation() { return UINT32_MAX; }
 

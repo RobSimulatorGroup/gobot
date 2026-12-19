@@ -25,8 +25,10 @@ class ImGuiManager;
 class Node3D;
 class EditedScene;
 class EngineContext;
+class InspectorPanel;
 class ResourcePanel;
 class PythonPanel;
+class SceneEditorPanel;
 class ProjectHookRunner;
 class ScenePlaySession;
 class SceneTree;
@@ -52,6 +54,10 @@ public:
 
     FORCE_INLINE Node3DEditor* GetNode3dEditor() { return node3d_editor_; }
 
+    FORCE_INLINE InspectorPanel* GetInspectorPanel() const { return inspector_panel_; }
+
+    FORCE_INLINE SceneEditorPanel* GetSceneEditorPanel() const { return scene_editor_panel_; }
+
     FORCE_INLINE ImGui::FileBrowser* GetFileBrowser() { return file_browser_; }
 
     bool Begin() override;
@@ -63,6 +69,8 @@ public:
     Node* GetSelected() const;
 
     std::vector<Node*> GetSelectedNodes() const;
+
+    [[nodiscard]] const std::vector<ObjectID>& GetSelectedIds() const { return selected_ids_; }
 
     [[nodiscard]] std::size_t GetSelectionCount() const;
 
@@ -247,6 +255,14 @@ private:
 
     void NotifyScenePlaySessionPhysicsProcess(double fixed_delta);
 
+    void ClearPanelNodeReferences();
+
+    void HandleRuntimeSceneWillDestroy();
+
+    void SanitizeSelectionForEditedScene();
+
+    void SyncSelectionAfterCallbackLifecycleChange(ObjectID before_runtime_root_id);
+
     void RequestSceneSwitch(std::function<void()> action);
 
     void ContinuePendingSceneSwitch();
@@ -279,6 +295,8 @@ private:
     ImGui::FileBrowser* file_browser_{nullptr};
     EditedScene* edited_scene_{nullptr};
     EngineContext* engine_context_{nullptr};
+    SceneEditorPanel* scene_editor_panel_{nullptr};
+    InspectorPanel* inspector_panel_{nullptr};
     ResourcePanel* resource_panel_{nullptr};
     PythonPanel* python_panel_{nullptr};
     std::unique_ptr<ScenePlaySession> scene_play_session_;
@@ -302,6 +320,7 @@ private:
     bool project_load_completion_handled_{false};
     bool project_load_succeeded_{false};
     bool project_hook_start_pending_{false};
+    bool handling_play_transition_{false};
     bool pending_quit_request_{false};
     bool request_scene_viewer_focus_{true};
     bool request_python_panel_focus_{false};

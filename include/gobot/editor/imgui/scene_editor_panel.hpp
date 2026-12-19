@@ -112,6 +112,10 @@ public:
 
     void ClearInlineRename();
 
+    void ClearTransientNodeReferences();
+
+    [[nodiscard]] bool HasTransientNodeReferences() const;
+
     static bool NodeOrDescendantMatchesFilter(const Node* node, std::string_view filter_query);
 
     static SceneTreeNodeDisplayInfo DescribeNode(const Node* node, const Node* scene_root);

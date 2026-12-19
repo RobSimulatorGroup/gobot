@@ -25,6 +25,7 @@ public:
     using ScriptOutputCallback = std::function<void(const std::string& message,
                                                     bool is_stderr,
                                                     const std::string& source)>;
+    using BeforeRuntimeDestroyCallback = std::function<void()>;
 
     ScenePlaySession() = default;
 
@@ -58,6 +59,10 @@ public:
 
     void SetScriptOutputCallback(ScriptOutputCallback callback) {
         script_output_callback_ = std::move(callback);
+    }
+
+    void SetBeforeRuntimeDestroyCallback(BeforeRuntimeDestroyCallback callback) {
+        before_runtime_destroy_callback_ = std::move(callback);
     }
 
 private:
@@ -111,6 +116,7 @@ private:
     std::vector<ObjectID> script_nodes_;
     std::string last_error_;
     ScriptOutputCallback script_output_callback_;
+    BeforeRuntimeDestroyCallback before_runtime_destroy_callback_;
 };
 
 } // namespace gobot

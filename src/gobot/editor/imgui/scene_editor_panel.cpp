@@ -2223,6 +2223,49 @@ void SceneEditorPanel::ClearInlineRename() {
     rename_focus_pending_ = false;
 }
 
+void SceneEditorPanel::ClearTransientNodeReferences() {
+    ClearInlineRename();
+    pending_drop_action_ = {};
+    pending_flatten_node_id_ = ObjectID{};
+    confirm_flatten_node_id_ = ObjectID{};
+    confirm_flatten_preview_ = {};
+    open_flatten_confirm_dialog_ = false;
+    current_ = nullptr;
+    add_child_parent_id_ = ObjectID{};
+    open_add_child_dialog_ = false;
+    attach_script_node_id_ = ObjectID{};
+    open_attach_script_dialog_ = false;
+    last_revealed_selected_id_ = ObjectID{};
+    pending_reveal_node_ = nullptr;
+    selection_anchor_id_ = ObjectID{};
+    pending_plain_release_id_ = ObjectID{};
+    prev_visible_row_ids_.clear();
+    visible_row_ids_.clear();
+    last_row_rects_.clear();
+    last_row_layouts_.clear();
+    node_context_popup_open_ = false;
+}
+
+bool SceneEditorPanel::HasTransientNodeReferences() const {
+    return double_clicked_id_.IsValid() ||
+           pending_drop_action_.kind != PendingDropAction::Kind::None ||
+           pending_drop_action_.target_node_id.IsValid() ||
+           pending_drop_action_.source_node_id.IsValid() ||
+           pending_flatten_node_id_.IsValid() ||
+           confirm_flatten_node_id_.IsValid() ||
+           current_ != nullptr ||
+           add_child_parent_id_.IsValid() ||
+           attach_script_node_id_.IsValid() ||
+           last_revealed_selected_id_.IsValid() ||
+           pending_reveal_node_ != nullptr ||
+           selection_anchor_id_.IsValid() ||
+           pending_plain_release_id_.IsValid() ||
+           !prev_visible_row_ids_.empty() ||
+           !visible_row_ids_.empty() ||
+           !last_row_rects_.empty() ||
+           !last_row_layouts_.empty();
+}
+
 void SceneEditorPanel::FlushPendingDropAction() {
     if (pending_drop_action_.kind == PendingDropAction::Kind::None) {
         return;

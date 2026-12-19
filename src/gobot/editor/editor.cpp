@@ -213,6 +213,9 @@ Editor::Editor(WindowInterface* host_window) {
         }
     });
     scene_play_session_ = std::make_unique<ScenePlaySession>();
+    scene_play_session_->SetBeforeRuntimeDestroyCallback([this]() {
+        HandleRuntimeSceneWillDestroy();
+    });
     planning_scene_bridge_ = std::make_unique<PlanningSceneBridge>();
     ik_ghost_session_ = std::make_unique<InteractiveIKGhostSession>(planning_scene_bridge_.get());
     motion_planning_session_ = std::make_unique<MotionPlanningSession>(planning_scene_bridge_.get());
@@ -233,8 +236,10 @@ Editor::Editor(WindowInterface* host_window) {
     AddChild(Object::New<ConsolePanel>());
     python_panel_ = Object::New<PythonPanel>();
     AddChild(python_panel_);
-    AddChild(Object::New<SceneEditorPanel>());
-    AddChild(Object::New<InspectorPanel>());
+    scene_editor_panel_ = Object::New<SceneEditorPanel>();
+    AddChild(scene_editor_panel_);
+    inspector_panel_ = Object::New<InspectorPanel>();
+    AddChild(inspector_panel_);
     AddChild(Object::New<PhysicsPanel>());
     AddChild(Object::New<TactilePanel>());
     AddChild(Object::New<MotionPlanningPanel>());
@@ -254,8 +259,8 @@ Editor::~Editor() {
     motion_planning_session_.reset();
     ik_ghost_session_.reset();
     planning_scene_bridge_.reset();
-    SaveCurrentSceneViewState();
     if (scene_play_session_ != nullptr) {
+        scene_play_session_->SetBeforeRuntimeDestroyCallback(nullptr);
         scene_play_session_->Stop();
     }
     python::PythonScriptRunner::ShutdownSimulationWorkers();
@@ -719,6 +724,7 @@ bool Editor::SaveCurrentScene() {
 
 bool Editor::LoadEditedScene(const std::string& path) {
     StopScenePlaySession();
+    ClearPanelNodeReferences();
     const std::string extension = ToLower(std::filesystem::path(path).extension().string());
     const bool default_robot_motion_mode = extension == ".urdf" || extension == ".xml";
     if (edited_scene_ == nullptr || !edited_scene_->LoadFromPath(path, default_robot_motion_mode)) {
@@ -753,6 +759,7 @@ void Editor::RequestOpenSceneFromPath(const std::string& path) {
 
 bool Editor::NewEditedScene() {
     StopScenePlaySession();
+    ClearPanelNodeReferences();
     if (edited_scene_ == nullptr || !edited_scene_->NewScene()) {
         LOG_ERROR("Failed to create a new scene.");
         return false;
@@ -1237,6 +1244,135 @@ bool Editor::SelectRuntimePoseControl() {
     return false;
 }
 
+void Editor::ClearPanelNodeReferences() {
+    if (inspector_panel_ != nullptr) {
+        inspector_panel_->ClearInspectedNodes();
+    }
+    if (node3d_editor_ != nullptr) {
+        node3d_editor_->ClearInteractionState(engine_context_);
+    }
+    if (scene_editor_panel_ != nullptr) {
+        scene_editor_panel_->ClearTransientNodeReferences();
+    }
+    if (motion_planning_session_ != nullptr) {
+        const ObjectID pinned = motion_planning_session_->GetPinnedRobotId();
+        if (pinned.IsValid()) {
+            Node* edited_root = GetEditedSceneRoot();
+            auto* pinned_robot = Object::PointerCastTo<Robot3D>(ObjectDB::GetInstance(pinned));
+            const bool belongs_to_edited =
+                    pinned_robot != nullptr &&
+                    !pinned_robot->IsDeletedInUndo() &&
+                    edited_root != nullptr &&
+                    (pinned_robot == edited_root || edited_root->IsAncestorOf(pinned_robot));
+            if (!belongs_to_edited) {
+                motion_planning_session_->SetPinnedRobotId(ObjectID{});
+            }
+        }
+    }
+    if (auto* input = Input::GetInstanceOrNull()) {
+        input->SetControlFocus(false);
+    }
+}
+
+void Editor::SanitizeSelectionForEditedScene() {
+    Node* edited_root = GetEditedSceneRoot();
+    std::vector<ObjectID> sanitized;
+    sanitized.reserve(selected_ids_.size());
+    std::unordered_set<ObjectID> seen;
+    for (const ObjectID id : selected_ids_) {
+        if (id.IsNull() || !seen.insert(id).second) {
+            continue;
+        }
+        auto* node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(id));
+        if (node == nullptr || node->IsDeletedInUndo()) {
+            continue;
+        }
+        if (edited_root != nullptr && node != edited_root && !edited_root->IsAncestorOf(node)) {
+            continue;
+        }
+        sanitized.push_back(id);
+    }
+    selected_ids_ = std::move(sanitized);
+}
+
+void Editor::HandleRuntimeSceneWillDestroy() {
+    ClearPanelNodeReferences();
+    if (handling_play_transition_) {
+        return;
+    }
+
+    Node* edited_root = GetEditedSceneRoot();
+    Node* runtime_root = scene_play_session_ != nullptr ? scene_play_session_->GetRuntimeRoot() : nullptr;
+    std::vector<Node*> mapped_edited_nodes;
+    bool saw_non_edited_selection = false;
+    for (const ObjectID id : selected_ids_) {
+        auto* node = id.IsValid() ? Object::PointerCastTo<Node>(ObjectDB::GetInstance(id)) : nullptr;
+        if (node != nullptr && runtime_root != nullptr &&
+            (node == runtime_root || runtime_root->IsAncestorOf(node))) {
+            saw_non_edited_selection = true;
+            if (Node* mapped = MapNodeBetweenTrees(runtime_root, node, edited_root)) {
+                mapped_edited_nodes.push_back(mapped);
+            }
+        } else if (node == nullptr || node->IsDeletedInUndo() ||
+                   (edited_root != nullptr && node != edited_root && !edited_root->IsAncestorOf(node))) {
+            saw_non_edited_selection = true;
+        } else {
+            mapped_edited_nodes.push_back(node);
+        }
+    }
+
+    if (saw_non_edited_selection) {
+        if (mapped_edited_nodes.empty() && edited_root != nullptr) {
+            mapped_edited_nodes.push_back(edited_root);
+        }
+        SetSelectedNodes(mapped_edited_nodes,
+                         mapped_edited_nodes.empty() ? nullptr : mapped_edited_nodes.back());
+    }
+    SanitizeSelectionForEditedScene();
+}
+
+void Editor::SyncSelectionAfterCallbackLifecycleChange(ObjectID before_runtime_root_id) {
+    if (scene_play_session_ == nullptr) {
+        return;
+    }
+    if (!scene_play_session_->IsRunning()) {
+        if (SimulationServer::HasInstance()) {
+            SimulationServer* simulation = SimulationServer::GetInstance();
+            if (!simulation->HasActiveSession() ||
+                (before_runtime_root_id.IsValid() &&
+                 simulation->GetSceneRoot() != nullptr &&
+                 simulation->GetSceneRoot()->GetInstanceId() == before_runtime_root_id)) {
+                simulation->SetPaused(true);
+                simulation->SetSyncSceneOnFixedStep(true);
+            }
+        }
+        ClearPanelNodeReferences();
+        SanitizeSelectionForEditedScene();
+        return;
+    }
+
+    Node* after_runtime_root = scene_play_session_->GetRuntimeRoot();
+    const ObjectID after_runtime_root_id =
+            after_runtime_root != nullptr ? after_runtime_root->GetInstanceId() : ObjectID{};
+    if (after_runtime_root != nullptr && after_runtime_root_id != before_runtime_root_id) {
+        ClearPanelNodeReferences();
+        Node* edited_root = GetEditedSceneRoot();
+        std::vector<Node*> mapped_nodes;
+        for (const ObjectID id : selected_ids_) {
+            auto* node = id.IsValid() ? Object::PointerCastTo<Node>(ObjectDB::GetInstance(id)) : nullptr;
+            if (node == nullptr || node->IsDeletedInUndo()) {
+                continue;
+            }
+            if (node == after_runtime_root || after_runtime_root->IsAncestorOf(node)) {
+                mapped_nodes.push_back(node);
+            } else if (Node* mapped = MapNodeBetweenTrees(edited_root, node, after_runtime_root)) {
+                mapped_nodes.push_back(mapped);
+            }
+        }
+        SetSelectedNodes(mapped_nodes, mapped_nodes.empty() ? nullptr : mapped_nodes.back());
+    }
+}
+
 bool Editor::StartScenePlaySession() {
     if (scene_play_session_ == nullptr) {
         RequestPlayError("Scene Play Session is unavailable.");
@@ -1244,17 +1380,54 @@ bool Editor::StartScenePlaySession() {
     }
     Node* edited_root = GetEditedSceneRoot();
     const std::vector<Node*> previous_selected_nodes = GetSelectedNodes();
-    if (!scene_play_session_->Start(edited_root, engine_context_)) {
+    std::vector<ObjectID> previous_selected_ids;
+    previous_selected_ids.reserve(previous_selected_nodes.size());
+    for (Node* prev_node : previous_selected_nodes) {
+        if (prev_node != nullptr && !prev_node->IsDeletedInUndo()) {
+            previous_selected_ids.push_back(prev_node->GetInstanceId());
+        }
+    }
+
+    ClearPanelNodeReferences();
+    bool started = false;
+    {
+        struct TransitionGuard {
+            bool& flag;
+            bool previous;
+            explicit TransitionGuard(bool& f) : flag(f), previous(f) { flag = true; }
+            ~TransitionGuard() { flag = previous; }
+        } guard(handling_play_transition_);
+        started = scene_play_session_->Start(edited_root, engine_context_);
+    }
+    if (!started) {
+        ClearPanelNodeReferences();
+        std::vector<Node*> restored_nodes;
+        restored_nodes.reserve(previous_selected_ids.size());
+        for (const ObjectID id : previous_selected_ids) {
+            if (auto* node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(id));
+                node != nullptr && !node->IsDeletedInUndo() && edited_root != nullptr &&
+                (node == edited_root || edited_root->IsAncestorOf(node))) {
+                restored_nodes.push_back(node);
+            }
+        }
+        if (restored_nodes.empty() && !previous_selected_ids.empty() && edited_root != nullptr) {
+            restored_nodes.push_back(edited_root);
+        }
+        SetSelectedNodes(restored_nodes, restored_nodes.empty() ? nullptr : restored_nodes.back());
+        SanitizeSelectionForEditedScene();
         RequestPlayError(scene_play_session_->GetLastError());
         return false;
     }
     if (!SelectRuntimePoseControl()) {
         std::vector<Node*> mapped_nodes;
-        mapped_nodes.reserve(previous_selected_nodes.size());
-        for (Node* prev_node : previous_selected_nodes) {
-            if (Node* mapped = MapNodeBetweenTrees(
-                        edited_root, prev_node, scene_play_session_->GetRuntimeRoot())) {
-                mapped_nodes.push_back(mapped);
+        mapped_nodes.reserve(previous_selected_ids.size());
+        for (const ObjectID id : previous_selected_ids) {
+            if (auto* prev_node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(id));
+                prev_node != nullptr && !prev_node->IsDeletedInUndo()) {
+                if (Node* mapped = MapNodeBetweenTrees(
+                            edited_root, prev_node, scene_play_session_->GetRuntimeRoot())) {
+                    mapped_nodes.push_back(mapped);
+                }
             }
         }
         SetSelectedNodes(mapped_nodes, mapped_nodes.empty() ? nullptr : mapped_nodes.back());
@@ -1288,6 +1461,7 @@ bool Editor::PlayScene() {
 
     Node* play_root = GetActiveSceneRoot();
     if (play_root == nullptr) {
+        StopScenePlaySession();
         simulation->SetPaused(true);
         RequestPlayError("Scene Play Session did not produce a runtime scene.");
         return false;
@@ -1394,27 +1568,44 @@ void Editor::StopScenePlaySession() {
         }
     }
     if (scene_play_session_ != nullptr) {
+        Node* edited_root = GetEditedSceneRoot();
         Node* runtime_root = scene_play_session_->GetRuntimeRoot();
         const std::vector<Node*> current_selected_nodes = GetSelectedNodes();
         std::vector<Node*> mapped_edited_nodes;
         bool saw_runtime_selection = current_selected_nodes.empty();
-        for (Node* current_selected : current_selected_nodes) {
-            if (runtime_root != nullptr &&
-                (current_selected == runtime_root || runtime_root->IsAncestorOf(current_selected))) {
+        for (const ObjectID id : selected_ids_) {
+            auto* node = id.IsValid() ? Object::PointerCastTo<Node>(ObjectDB::GetInstance(id)) : nullptr;
+            if (node != nullptr && runtime_root != nullptr &&
+                (node == runtime_root || runtime_root->IsAncestorOf(node))) {
                 saw_runtime_selection = true;
-                if (Node* mapped = MapNodeBetweenTrees(runtime_root, current_selected, GetEditedSceneRoot())) {
+                if (Node* mapped = MapNodeBetweenTrees(runtime_root, node, edited_root)) {
                     mapped_edited_nodes.push_back(mapped);
                 }
+            } else if (node == nullptr || node->IsDeletedInUndo() ||
+                       (edited_root != nullptr && node != edited_root && !edited_root->IsAncestorOf(node))) {
+                saw_runtime_selection = true;
+            } else {
+                mapped_edited_nodes.push_back(node);
             }
         }
-        scene_play_session_->Stop();
+        ClearPanelNodeReferences();
+        {
+            struct TransitionGuard {
+                bool& flag;
+                bool previous;
+                explicit TransitionGuard(bool& f) : flag(f), previous(f) { flag = true; }
+                ~TransitionGuard() { flag = previous; }
+            } guard(handling_play_transition_);
+            scene_play_session_->Stop();
+        }
         if (saw_runtime_selection) {
-            if (mapped_edited_nodes.empty() && GetEditedSceneRoot() != nullptr) {
-                mapped_edited_nodes.push_back(GetEditedSceneRoot());
+            if (mapped_edited_nodes.empty() && edited_root != nullptr) {
+                mapped_edited_nodes.push_back(edited_root);
             }
             SetSelectedNodes(mapped_edited_nodes,
                              mapped_edited_nodes.empty() ? nullptr : mapped_edited_nodes.back());
         }
+        SanitizeSelectionForEditedScene();
     }
 }
 
@@ -1437,10 +1628,26 @@ bool Editor::ResetScenePlaySession() {
         }
     }
 
-    // Reset replaces the runtime clone; never retain selected IDs into it.
+    // Reset replaces the runtime clone; never retain selected IDs or panel refs into it.
     selected_ids_.clear();
-    const bool running = scene_play_session_->Reset(edited_root, engine_context_);
+    ClearPanelNodeReferences();
+    bool running = false;
+    {
+        struct TransitionGuard {
+            bool& flag;
+            bool previous;
+            explicit TransitionGuard(bool& f) : flag(f), previous(f) { flag = true; }
+            ~TransitionGuard() { flag = previous; }
+        } guard(handling_play_transition_);
+        running = scene_play_session_->Reset(edited_root, engine_context_);
+    }
     if (!running) {
+        if (SimulationServer::HasInstance()) {
+            SimulationServer* simulation = SimulationServer::GetInstance();
+            simulation->SetPaused(true);
+            simulation->SetSyncSceneOnFixedStep(true);
+        }
+        ClearPanelNodeReferences();
         std::vector<Node*> restored_nodes;
         for (const auto& rel : previous_relative_paths) {
             if (Node* fallback = ResolveRelativeNode(edited_root, rel)) {
@@ -1451,6 +1658,7 @@ bool Editor::ResetScenePlaySession() {
             restored_nodes.push_back(edited_root);
         }
         SetSelectedNodes(restored_nodes, restored_nodes.empty() ? nullptr : restored_nodes.back());
+        SanitizeSelectionForEditedScene();
         return false;
     }
 
@@ -1472,6 +1680,7 @@ bool Editor::ResetScenePlaySession() {
             simulation->SetSyncSceneOnFixedStep(false);
             if (!simulation->BuildWorldFromScene(scene_play_session_->GetRuntimeRoot())) {
                 StopScenePlaySession();
+                simulation->SetPaused(true);
                 return false;
             }
         }
@@ -1501,8 +1710,11 @@ void Editor::NotifyScenePlaySessionProcess() {
     if (SimulationServer::HasInstance() && SimulationServer::GetInstance()->IsPaused()) {
         return;
     }
+    Node* before_root = scene_play_session_->GetRuntimeRoot();
+    const ObjectID before_root_id = before_root != nullptr ? before_root->GetInstanceId() : ObjectID{};
     SyncRuntimeSceneFromSimulation();
     scene_play_session_->NotifyProcess(GetProcessDeltaTime());
+    SyncSelectionAfterCallbackLifecycleChange(before_root_id);
 }
 
 void Editor::NotifyScenePlaySessionPhysicsProcess(double fixed_delta) {
@@ -1512,12 +1724,26 @@ void Editor::NotifyScenePlaySessionPhysicsProcess(double fixed_delta) {
     if (engine_context_ != nullptr) {
         python::PythonScriptRunner::SetSceneScriptContext(engine_context_);
     }
+    Node* before_root = scene_play_session_->GetRuntimeRoot();
+    const ObjectID before_root_id = before_root != nullptr ? before_root->GetInstanceId() : ObjectID{};
     scene_play_session_->NotifyPhysicsProcess(fixed_delta);
+    SyncSelectionAfterCallbackLifecycleChange(before_root_id);
 }
 
 void Editor::NotificationCallBack(NotificationType notification) {
     if (notification == NotificationType::PreDelete) {
+        SaveCurrentSceneViewState();
         StopScene();
+        if (scene_play_session_ != nullptr) {
+            scene_play_session_->SetBeforeRuntimeDestroyCallback(nullptr);
+        }
+        ClearPanelNodeReferences();
+        node3d_editor_ = nullptr;
+        scene_editor_panel_ = nullptr;
+        inspector_panel_ = nullptr;
+        resource_panel_ = nullptr;
+        python_panel_ = nullptr;
+        edited_scene_ = nullptr;
         return;
     }
 
