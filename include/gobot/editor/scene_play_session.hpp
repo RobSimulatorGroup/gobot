@@ -20,6 +20,12 @@ class PythonScript;
 class Resource;
 class SceneTree;
 
+enum class ScenePlayResetResult {
+    Failed = 0,
+    Completed = 1,
+    Deferred = 2,
+};
+
 class GOBOT_EXPORT ScenePlaySession {
 public:
     using ScriptOutputCallback = std::function<void(const std::string& message,
@@ -32,6 +38,12 @@ public:
     ~ScenePlaySession();
 
     [[nodiscard]] bool IsRunning() const { return running_; }
+
+    [[nodiscard]] bool IsStarting() const { return starting_; }
+
+    [[nodiscard]] bool IsStopping() const { return stopping_; }
+
+    [[nodiscard]] bool IsDispatching() const { return dispatch_depth_ > 0; }
 
     [[nodiscard]] std::size_t GetActiveScriptCount() const { return script_nodes_.size(); }
 
@@ -50,6 +62,8 @@ public:
     bool Start(Node* edited_scene_root, EngineContext* context);
 
     void Stop();
+
+    ScenePlayResetResult ResetWithStatus(Node* edited_scene_root, EngineContext* context);
 
     bool Reset(Node* edited_scene_root, EngineContext* context);
 

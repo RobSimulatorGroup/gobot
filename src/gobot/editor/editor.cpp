@@ -1297,7 +1297,7 @@ void Editor::SanitizeSelectionForEditedScene() {
 
 void Editor::HandleRuntimeSceneWillDestroy() {
     ClearPanelNodeReferences();
-    if (handling_play_transition_) {
+    if (handling_play_transition_ || pending_deferred_play_reset_) {
         return;
     }
 
@@ -1333,6 +1333,10 @@ void Editor::HandleRuntimeSceneWillDestroy() {
 
 void Editor::SyncSelectionAfterCallbackLifecycleChange(ObjectID before_runtime_root_id) {
     if (scene_play_session_ == nullptr) {
+        return;
+    }
+    if (pending_deferred_play_reset_) {
+        ClearPanelNodeReferences();
         return;
     }
     if (!scene_play_session_->IsRunning()) {
@@ -1371,6 +1375,114 @@ void Editor::SyncSelectionAfterCallbackLifecycleChange(ObjectID before_runtime_r
         }
         SetSelectedNodes(mapped_nodes, mapped_nodes.empty() ? nullptr : mapped_nodes.back());
     }
+}
+
+void Editor::RestoreSelectionAfterResetFailure(
+        const std::vector<std::optional<NodePath>>& previous_relative_paths) {
+    if (SimulationServer::HasInstance()) {
+        SimulationServer* simulation = SimulationServer::GetInstance();
+        simulation->SetPaused(true);
+        simulation->SetSyncSceneOnFixedStep(true);
+    }
+    ClearPanelNodeReferences();
+    Node* edited_root = GetEditedSceneRoot();
+    std::vector<Node*> restored_nodes;
+    for (const auto& rel : previous_relative_paths) {
+        if (Node* fallback = ResolveRelativeNode(edited_root, rel)) {
+            restored_nodes.push_back(fallback);
+        }
+    }
+    if (restored_nodes.empty() && edited_root != nullptr) {
+        restored_nodes.push_back(edited_root);
+    }
+    SetSelectedNodes(restored_nodes, restored_nodes.empty() ? nullptr : restored_nodes.back());
+    SanitizeSelectionForEditedScene();
+}
+
+bool Editor::CompletePostResetSetup(
+        const std::vector<std::optional<NodePath>>& previous_relative_paths,
+        bool restore_paused) {
+    Node* runtime_root = scene_play_session_ != nullptr ? scene_play_session_->GetRuntimeRoot() : nullptr;
+    if (runtime_root == nullptr) {
+        RestoreSelectionAfterResetFailure(previous_relative_paths);
+        return false;
+    }
+    if (!SelectRuntimePoseControl()) {
+        std::vector<Node*> mapped_nodes;
+        for (const auto& rel : previous_relative_paths) {
+            if (Node* resolved = ResolveRelativeNode(runtime_root, rel)) {
+                mapped_nodes.push_back(resolved);
+            }
+        }
+        SetSelectedNodes(mapped_nodes, mapped_nodes.empty() ? nullptr : mapped_nodes.back());
+    }
+    if (SimulationServer::HasInstance()) {
+        SimulationServer* simulation = SimulationServer::GetInstance();
+        if (simulation->HasExternalSession()) {
+            if (simulation->GetSceneRoot() != runtime_root) {
+                StopScenePlaySession();
+                simulation->SetPaused(true);
+                RequestPlayError("External simulation session registered a different runtime scene.");
+                return false;
+            }
+            simulation->SetSyncSceneOnFixedStep(false);
+        } else {
+            simulation->ClearWorld();
+            simulation->SetSyncSceneOnFixedStep(false);
+            if (!simulation->BuildWorldFromScene(runtime_root)) {
+                const std::string error = simulation->GetLastError();
+                StopScenePlaySession();
+                simulation->SetPaused(true);
+                RequestPlayError(error.empty() ? "Failed to build the runtime physics world." : error);
+                return false;
+            }
+        }
+        simulation->SetPaused(restore_paused);
+        if ((!simulation->HasExternalSession() || !simulation->IsSessionAsynchronous()) &&
+            !SyncRuntimeSceneFromSimulation()) {
+            return false;
+        }
+    }
+    if (auto* input = Input::GetInstanceOrNull()) {
+        input->SetControlFocus(true);
+    }
+    return true;
+}
+
+bool Editor::FlushPendingPlayReset() {
+    if (!pending_deferred_play_reset_ ||
+        physics_dispatch_depth_ > 0 ||
+        scene_play_session_ == nullptr ||
+        scene_play_session_->IsDispatching() ||
+        scene_play_session_->IsStarting() ||
+        scene_play_session_->IsStopping()) {
+        return false;
+    }
+
+    pending_deferred_play_reset_ = false;
+    std::vector<std::optional<NodePath>> saved_paths = std::move(pending_reset_selection_paths_);
+    pending_reset_selection_paths_.clear();
+    const bool restore_paused = pending_reset_was_paused_;
+    pending_reset_was_paused_ = false;
+
+    Node* edited_root = GetEditedSceneRoot();
+    ClearPanelNodeReferences();
+    bool started = false;
+    {
+        struct TransitionGuard {
+            bool& flag;
+            bool previous;
+            explicit TransitionGuard(bool& f) : flag(f), previous(f) { flag = true; }
+            ~TransitionGuard() { flag = previous; }
+        } guard(handling_play_transition_);
+        started = scene_play_session_->Start(edited_root, engine_context_);
+    }
+    if (!started) {
+        RestoreSelectionAfterResetFailure(saved_paths);
+        RequestPlayError(scene_play_session_->GetLastError());
+        return false;
+    }
+    return CompletePostResetSetup(saved_paths, restore_paused);
 }
 
 bool Editor::StartScenePlaySession() {
@@ -1524,9 +1636,21 @@ bool Editor::StepScene() {
     }
     simulation->SetPaused(true);
     simulation->SetSyncSceneOnFixedStep(true);
-    return simulation->RequestStep([this](RealType fixed_delta) {
-        NotifyScenePlaySessionPhysicsProcess(static_cast<double>(fixed_delta));
-    });
+    bool stepped = false;
+    {
+        struct PhysicsDispatchGuard {
+            int& depth;
+            explicit PhysicsDispatchGuard(int& d) : depth(d) { ++depth; }
+            ~PhysicsDispatchGuard() { --depth; }
+        } guard(physics_dispatch_depth_);
+        stepped = simulation->RequestStep([this](RealType fixed_delta) {
+            NotifyScenePlaySessionPhysicsProcess(static_cast<double>(fixed_delta));
+        });
+    }
+    if (pending_deferred_play_reset_) {
+        return FlushPendingPlayReset();
+    }
+    return stepped;
 }
 
 int Editor::AdvancePlayPhysics(double delta_time) {
@@ -1534,31 +1658,42 @@ int Editor::AdvancePlayPhysics(double delta_time) {
                                            ? SimulationServer::GetInstance()
                                            : nullptr;
     const bool play_running = IsScenePlaySessionRunning();
+    int steps = 0;
     if (simulation != nullptr && simulation->HasActiveSession()) {
+        struct PhysicsDispatchGuard {
+            int& depth;
+            explicit PhysicsDispatchGuard(int& d) : depth(d) { ++depth; }
+            ~PhysicsDispatchGuard() { --depth; }
+        } guard(physics_dispatch_depth_);
         if (play_running) {
-            return simulation->AdvanceRealtime(
+            steps = simulation->AdvanceRealtime(
                     static_cast<RealType>(delta_time),
                     [this](RealType fixed_delta) {
                         NotifyScenePlaySessionPhysicsProcess(static_cast<double>(fixed_delta));
                     });
+        } else {
+            steps = simulation->AdvanceRealtime(static_cast<RealType>(delta_time));
         }
-        return simulation->AdvanceRealtime(static_cast<RealType>(delta_time));
+    } else if (play_running &&
+               (simulation == nullptr || !simulation->IsPaused()) &&
+               std::isfinite(delta_time) && delta_time > 0.0) {
+        NotifyScenePlaySessionPhysicsProcess(delta_time);
+        steps = 1;
     }
 
-    if (!play_running) {
-        return 0;
+    if (pending_deferred_play_reset_) {
+        (void)FlushPendingPlayReset();
     }
-    if (simulation != nullptr && simulation->IsPaused()) {
-        return 0;
-    }
-    if (!std::isfinite(delta_time) || delta_time <= 0.0) {
-        return 0;
-    }
-    NotifyScenePlaySessionPhysicsProcess(delta_time);
-    return 1;
+    return steps;
 }
 
 void Editor::StopScenePlaySession() {
+    const bool had_pending_deferred_reset = pending_deferred_play_reset_;
+    std::vector<std::optional<NodePath>> saved_pending_reset_paths =
+            std::move(pending_reset_selection_paths_);
+    pending_deferred_play_reset_ = false;
+    pending_reset_selection_paths_.clear();
+    pending_reset_was_paused_ = false;
     if (scene_play_session_ != nullptr && SimulationServer::HasInstance()) {
         SimulationServer* simulation = SimulationServer::GetInstance();
         if (simulation->GetSceneRoot() == scene_play_session_->GetRuntimeRoot()) {
@@ -1572,7 +1707,7 @@ void Editor::StopScenePlaySession() {
         Node* runtime_root = scene_play_session_->GetRuntimeRoot();
         const std::vector<Node*> current_selected_nodes = GetSelectedNodes();
         std::vector<Node*> mapped_edited_nodes;
-        bool saw_runtime_selection = current_selected_nodes.empty();
+        bool saw_runtime_selection = current_selected_nodes.empty() || had_pending_deferred_reset;
         for (const ObjectID id : selected_ids_) {
             auto* node = id.IsValid() ? Object::PointerCastTo<Node>(ObjectDB::GetInstance(id)) : nullptr;
             if (node != nullptr && runtime_root != nullptr &&
@@ -1586,6 +1721,13 @@ void Editor::StopScenePlaySession() {
                 saw_runtime_selection = true;
             } else {
                 mapped_edited_nodes.push_back(node);
+            }
+        }
+        if (had_pending_deferred_reset && mapped_edited_nodes.empty()) {
+            for (const auto& rel : saved_pending_reset_paths) {
+                if (Node* restored = ResolveRelativeNode(edited_root, rel)) {
+                    mapped_edited_nodes.push_back(restored);
+                }
             }
         }
         ClearPanelNodeReferences();
@@ -1609,11 +1751,19 @@ void Editor::StopScenePlaySession() {
     }
 }
 
-bool Editor::ResetScenePlaySession() {
+ScenePlayResetResult Editor::ResetScenePlaySessionWithStatus() {
     if (scene_play_session_ == nullptr) {
-        return false;
+        return ScenePlayResetResult::Failed;
     }
     Node* edited_root = GetEditedSceneRoot();
+    if (scene_play_session_->IsStarting() || scene_play_session_->IsStopping()) {
+        (void)scene_play_session_->ResetWithStatus(edited_root, engine_context_);
+        return ScenePlayResetResult::Failed;
+    }
+    if (pending_deferred_play_reset_) {
+        return ScenePlayResetResult::Deferred;
+    }
+
     Node* old_runtime_root = scene_play_session_->GetRuntimeRoot();
     const std::vector<Node*> current_selected_nodes = GetSelectedNodes();
     std::vector<std::optional<NodePath>> previous_relative_paths;
@@ -1627,11 +1777,31 @@ bool Editor::ResetScenePlaySession() {
             previous_relative_paths.push_back(std::move(rel));
         }
     }
+    const bool was_paused = SimulationServer::HasInstance()
+                                    ? SimulationServer::GetInstance()->IsPaused()
+                                    : false;
 
     // Reset replaces the runtime clone; never retain selected IDs or panel refs into it.
     selected_ids_.clear();
     ClearPanelNodeReferences();
-    bool running = false;
+
+    // Defer teardown completion & physics-world rebuild until both script/tree dispatch and
+    // any active SimulationServer fixed-step callback have fully exited.
+    if (physics_dispatch_depth_ > 0 || scene_play_session_->IsDispatching()) {
+        pending_deferred_play_reset_ = true;
+        pending_reset_selection_paths_ = std::move(previous_relative_paths);
+        pending_reset_was_paused_ = was_paused;
+        struct TransitionGuard {
+            bool& flag;
+            bool previous;
+            explicit TransitionGuard(bool& f) : flag(f), previous(f) { flag = true; }
+            ~TransitionGuard() { flag = previous; }
+        } guard(handling_play_transition_);
+        scene_play_session_->Stop();
+        return ScenePlayResetResult::Deferred;
+    }
+
+    ScenePlayResetResult reset_status = ScenePlayResetResult::Failed;
     {
         struct TransitionGuard {
             bool& flag;
@@ -1639,56 +1809,26 @@ bool Editor::ResetScenePlaySession() {
             explicit TransitionGuard(bool& f) : flag(f), previous(f) { flag = true; }
             ~TransitionGuard() { flag = previous; }
         } guard(handling_play_transition_);
-        running = scene_play_session_->Reset(edited_root, engine_context_);
+        reset_status = scene_play_session_->ResetWithStatus(edited_root, engine_context_);
     }
-    if (!running) {
-        if (SimulationServer::HasInstance()) {
-            SimulationServer* simulation = SimulationServer::GetInstance();
-            simulation->SetPaused(true);
-            simulation->SetSyncSceneOnFixedStep(true);
-        }
-        ClearPanelNodeReferences();
-        std::vector<Node*> restored_nodes;
-        for (const auto& rel : previous_relative_paths) {
-            if (Node* fallback = ResolveRelativeNode(edited_root, rel)) {
-                restored_nodes.push_back(fallback);
-            }
-        }
-        if (restored_nodes.empty() && edited_root != nullptr) {
-            restored_nodes.push_back(edited_root);
-        }
-        SetSelectedNodes(restored_nodes, restored_nodes.empty() ? nullptr : restored_nodes.back());
-        SanitizeSelectionForEditedScene();
-        return false;
+    if (reset_status == ScenePlayResetResult::Deferred) {
+        pending_deferred_play_reset_ = true;
+        pending_reset_selection_paths_ = std::move(previous_relative_paths);
+        pending_reset_was_paused_ = was_paused;
+        return ScenePlayResetResult::Deferred;
+    }
+    if (reset_status != ScenePlayResetResult::Completed) {
+        RestoreSelectionAfterResetFailure(previous_relative_paths);
+        return ScenePlayResetResult::Failed;
     }
 
-    if (!SelectRuntimePoseControl()) {
-        std::vector<Node*> mapped_nodes;
-        for (const auto& rel : previous_relative_paths) {
-            if (Node* resolved = ResolveRelativeNode(scene_play_session_->GetRuntimeRoot(), rel)) {
-                mapped_nodes.push_back(resolved);
-            }
-        }
-        SetSelectedNodes(mapped_nodes, mapped_nodes.empty() ? nullptr : mapped_nodes.back());
-    }
-    if (SimulationServer::HasInstance()) {
-        SimulationServer* simulation = SimulationServer::GetInstance();
-        if (simulation->HasExternalSession()) {
-            simulation->SetSyncSceneOnFixedStep(false);
-        } else {
-            simulation->ClearWorld();
-            simulation->SetSyncSceneOnFixedStep(false);
-            if (!simulation->BuildWorldFromScene(scene_play_session_->GetRuntimeRoot())) {
-                StopScenePlaySession();
-                simulation->SetPaused(true);
-                return false;
-            }
-        }
-        if (!SyncRuntimeSceneFromSimulation()) {
-            return false;
-        }
-    }
-    return true;
+    return CompletePostResetSetup(previous_relative_paths, was_paused)
+                   ? ScenePlayResetResult::Completed
+                   : ScenePlayResetResult::Failed;
+}
+
+bool Editor::ResetScenePlaySession() {
+    return ResetScenePlaySessionWithStatus() != ScenePlayResetResult::Failed;
 }
 
 bool Editor::IsScenePlaySessionRunning() const {
@@ -1714,7 +1854,11 @@ void Editor::NotifyScenePlaySessionProcess() {
     const ObjectID before_root_id = before_root != nullptr ? before_root->GetInstanceId() : ObjectID{};
     SyncRuntimeSceneFromSimulation();
     scene_play_session_->NotifyProcess(GetProcessDeltaTime());
-    SyncSelectionAfterCallbackLifecycleChange(before_root_id);
+    if (pending_deferred_play_reset_) {
+        (void)FlushPendingPlayReset();
+    } else {
+        SyncSelectionAfterCallbackLifecycleChange(before_root_id);
+    }
 }
 
 void Editor::NotifyScenePlaySessionPhysicsProcess(double fixed_delta) {

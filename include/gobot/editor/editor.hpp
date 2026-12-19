@@ -9,9 +9,11 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "gobot/scene/node.hpp"
+#include "gobot/scene/node_path.hpp"
 #include "gobot/scene/imgui_node.hpp"
 
 namespace ImGui {
@@ -31,6 +33,7 @@ class PythonPanel;
 class SceneEditorPanel;
 class ProjectHookRunner;
 class ScenePlaySession;
+enum class ScenePlayResetResult;
 class SceneTree;
 class PlanningSceneBridge;
 class InteractiveIKGhostSession;
@@ -193,7 +196,11 @@ public:
 
     void StopScenePlaySession();
 
+    ScenePlayResetResult ResetScenePlaySessionWithStatus();
+
     bool ResetScenePlaySession();
+
+    [[nodiscard]] bool HasPendingDeferredPlayReset() const { return pending_deferred_play_reset_; }
 
     [[nodiscard]] bool IsScenePlaySessionRunning() const;
 
@@ -263,6 +270,14 @@ private:
 
     void SyncSelectionAfterCallbackLifecycleChange(ObjectID before_runtime_root_id);
 
+    bool FlushPendingPlayReset();
+
+    bool CompletePostResetSetup(const std::vector<std::optional<NodePath>>& previous_relative_paths,
+                                bool restore_paused);
+
+    void RestoreSelectionAfterResetFailure(
+            const std::vector<std::optional<NodePath>>& previous_relative_paths);
+
     void RequestSceneSwitch(std::function<void()> action);
 
     void ContinuePendingSceneSwitch();
@@ -321,6 +336,10 @@ private:
     bool project_load_succeeded_{false};
     bool project_hook_start_pending_{false};
     bool handling_play_transition_{false};
+    int physics_dispatch_depth_{0};
+    bool pending_deferred_play_reset_{false};
+    bool pending_reset_was_paused_{false};
+    std::vector<std::optional<NodePath>> pending_reset_selection_paths_;
     bool pending_quit_request_{false};
     bool request_scene_viewer_focus_{true};
     bool request_python_panel_focus_{false};

@@ -252,11 +252,11 @@ void ScenePlaySession::Stop() {
     }
 }
 
-bool ScenePlaySession::Reset(Node* edited_scene_root, EngineContext* context) {
+ScenePlayResetResult ScenePlaySession::ResetWithStatus(Node* edited_scene_root, EngineContext* context) {
     if (stopping_) {
         last_error_ = "Cannot reset scene play session while stopping.";
         LOG_ERROR("{}", last_error_);
-        return false;
+        return ScenePlayResetResult::Failed;
     }
     if (starting_) {
         pending_reset_ = true;
@@ -264,7 +264,7 @@ bool ScenePlaySession::Reset(Node* edited_scene_root, EngineContext* context) {
         pending_reset_edited_root_id_ = ObjectID{};
         pending_reset_context_ = nullptr;
         running_ = false;
-        return false;
+        return ScenePlayResetResult::Failed;
     }
     if (dispatch_depth_ > 0) {
         pending_reset_ = true;
@@ -273,10 +273,16 @@ bool ScenePlaySession::Reset(Node* edited_scene_root, EngineContext* context) {
                 edited_scene_root != nullptr ? edited_scene_root->GetInstanceId() : ObjectID{};
         pending_reset_context_ = context;
         running_ = false;
-        return true;
+        return ScenePlayResetResult::Deferred;
     }
     Stop();
-    return Start(edited_scene_root, context);
+    return Start(edited_scene_root, context)
+                   ? ScenePlayResetResult::Completed
+                   : ScenePlayResetResult::Failed;
+}
+
+bool ScenePlaySession::Reset(Node* edited_scene_root, EngineContext* context) {
+    return ResetWithStatus(edited_scene_root, context) != ScenePlayResetResult::Failed;
 }
 
 void ScenePlaySession::TeardownSession(bool call_exit_tree) {

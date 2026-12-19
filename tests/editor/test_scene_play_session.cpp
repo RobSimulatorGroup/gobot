@@ -2413,7 +2413,7 @@ class Script(gobot.NodeScript):
     session.SetScriptOutputCallback([&](const std::string& msg, bool, const std::string&) {
         if (!reset_triggered && msg.find("DO_REENTRANT_RESET") != std::string::npos) {
             reset_triggered = true;
-            EXPECT_TRUE(session.Reset(root, context.get()));
+            EXPECT_EQ(session.ResetWithStatus(root, context.get()), ScenePlayResetResult::Deferred);
         }
     });
 
