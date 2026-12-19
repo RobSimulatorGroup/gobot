@@ -205,7 +205,10 @@ struct FinalizeResultNative {
 struct ConfigurationClearanceNative {
     bool valid = false;
     bool mesh_intersection = false;
+    bool is_self = false;
+    bool margin_violation = false;
     double min_distance = std::numeric_limits<double>::infinity();
+    double required_margin = 0.0;
     std::string shape_pair;
     // World-space witnesses for the reported minimum clearance, valid only when has_witness is true.
     bool has_witness = false;
@@ -216,7 +219,10 @@ struct ConfigurationClearanceNative {
 struct TrajectorySampledClearanceNative {
     bool valid = false;
     bool mesh_intersection = false;
+    bool is_self = false;
+    bool margin_violation = false;
     double min_distance = std::numeric_limits<double>::infinity();
+    double required_margin = 0.0;
     double worst_time = 0.0;
     std::string shape_pair;
     // World-space witnesses for the reported sampled minimum clearance, valid only when has_witness is true.
@@ -227,7 +233,10 @@ struct TrajectorySampledClearanceNative {
     // Per-sample clearance profile recorded during the trajectory sweep (length == samples_checked when valid).
     std::vector<double> sample_times;
     std::vector<double> sample_min_distances;
+    std::vector<double> sample_required_margins;
+    std::vector<uint8_t> sample_is_self;
     std::vector<uint8_t> sample_mesh_intersection;
+    std::vector<uint8_t> sample_margin_violation;
 };
 
 FinalizeResultNative finalize_trajectory(

@@ -166,7 +166,7 @@ void DrawTimelineScrubber(MotionPlanningSession* session,
         if (dbg.has_sampled_clearance) {
             const float wf = static_cast<float>(std::clamp((dbg.sampled_worst_time - t0) / duration, 0.0, 1.0));
             const float wx = track_x0 + wf * track_w;
-            const ImU32 wcol = dbg.sampled_mesh_intersection || (dbg.sampled_min_distance < profile.self_margin)
+            const ImU32 wcol = (dbg.sampled_mesh_intersection || dbg.sampled_margin_violation)
                     ? IM_COL32(250, 70, 62, 245)
                     : IM_COL32(255, 204, 56, 235);
             dl->AddTriangleFilled(ImVec2(wx, p0.y + 2.0f),
@@ -368,10 +368,16 @@ void DrawTrajectoryCurvesPlot(MotionPlanningSession* session,
 
     if (is_clearance) {
         draw_series(profile.clearance_min_distances, IM_COL32(76, 224, 168, 240), 2.0f);
-        for (std::size_t i = 0; i < S; i += stride) {
-            if (i < profile.clearance_mesh_intersection.size() && profile.clearance_mesh_intersection[i] != 0) {
+        for (std::size_t i = 0; i < S; ++i) {
+            const bool inter = (i < profile.clearance_mesh_intersection.size() &&
+                                profile.clearance_mesh_intersection[i] != 0);
+            const bool viol = (i < profile.clearance_margin_violation.size() &&
+                               profile.clearance_margin_violation[i] != 0);
+            if ((inter || viol) && std::isfinite(profile.clearance_min_distances[i])) {
                 const float x = to_x(times[i]);
-                dl->AddCircleFilled(ImVec2(x, to_y(profile.clearance_min_distances[i])), 3.0f, IM_COL32(250, 62, 62, 255));
+                dl->AddCircleFilled(ImVec2(x, to_y(profile.clearance_min_distances[i])),
+                                    inter ? 3.5f : 2.8f,
+                                    IM_COL32(250, 62, 62, 255));
             }
         }
     } else {
@@ -410,12 +416,30 @@ void DrawTrajectoryCurvesPlot(MotionPlanningSession* session,
         if (is_clearance) {
             const bool inter = si < profile.clearance_mesh_intersection.size() &&
                                profile.clearance_mesh_intersection[si] != 0;
+            const bool viol = si < profile.clearance_margin_violation.size() &&
+                              profile.clearance_margin_violation[si] != 0;
+            const bool is_self = si < profile.clearance_is_self.size() &&
+                                 profile.clearance_is_self[si] != 0;
+            const double req_m = si < profile.clearance_required_margins.size()
+                    ? profile.clearance_required_margins[si]
+                    : (is_self ? profile.self_margin : profile.world_margin);
+            const char* kind = is_self ? "self" : "world";
             if (inter) {
-                ImGui::TextColored(ImVec4(0.98f, 0.30f, 0.30f, 1.0f), "Mesh intersection (depth unknown)");
+                ImGui::TextColored(ImVec4(0.98f, 0.30f, 0.30f, 1.0f),
+                                   "Mesh intersection (%s; depth unknown)", kind);
+            } else if (viol) {
+                ImGui::TextColored(ImVec4(0.98f, 0.30f, 0.30f, 1.0f),
+                                   "Clearance: %.4f m (%.1f mm < %.1f mm %s margin)",
+                                   profile.clearance_min_distances[si],
+                                   profile.clearance_min_distances[si] * 1000.0,
+                                   req_m * 1000.0,
+                                   kind);
             } else {
-                ImGui::Text("Min clearance: %.4f m (%.1f mm)",
+                ImGui::Text("Clearance: %.4f m (%.1f mm, req %.1f mm %s)",
                             profile.clearance_min_distances[si],
-                            profile.clearance_min_distances[si] * 1000.0);
+                            profile.clearance_min_distances[si] * 1000.0,
+                            req_m * 1000.0,
+                            kind);
             }
         } else {
             for (int j = j_begin; j < j_end; ++j) {
@@ -804,19 +828,30 @@ void MotionPlanningPanel::OnImGuiContent() {
 
             const CurrentTimeClearanceData& cur_clr = session->GetCurrentTimeClearance();
             if (session->IsPreviewActive() && cur_clr.valid) {
+                const char* kind = cur_clr.is_self ? "self" : "world";
+                const char* snap_tag = (is_stale && cur_clr.uses_live_snapshot) ? " [live scene]" : "";
                 if (cur_clr.mesh_intersection) {
                     ImGui::TextColored(ImVec4(0.95f, 0.30f, 0.30f, 1.0f),
-                                       "Cursor Clearance: mesh intersection (%s)",
+                                       "Cursor Clearance%s: mesh intersection (%s; %s)",
+                                       snap_tag,
+                                       kind,
                                        cur_clr.shape_pair.c_str());
                 } else {
-                    const ImVec4 ccol = (cur_clr.min_distance < cfg.margin)
+                    const ImVec4 ccol = cur_clr.margin_violation
                             ? ImVec4(0.95f, 0.30f, 0.30f, 1.0f)
                             : ImVec4(0.74f, 0.88f, 0.96f, 1.0f);
                     ImGui::TextColored(ccol,
-                                       "Cursor Clearance: %.1f mm (%s)",
+                                       "Cursor Clearance%s: %.1f mm / %.1f mm %s (%s)",
+                                       snap_tag,
                                        cur_clr.min_distance * 1000.0,
+                                       cur_clr.required_margin * 1000.0,
+                                       kind,
                                        cur_clr.shape_pair.c_str());
                 }
+            } else if (session->IsPreviewActive() && (cur_clr.query_failed || !cur_clr.error_message.empty())) {
+                ImGui::TextColored(ImVec4(0.98f, 0.62f, 0.16f, 1.0f),
+                                   "Cursor Clearance: unavailable (%s)",
+                                   cur_clr.error_message.empty() ? "query error" : cur_clr.error_message.c_str());
             } else if (!session->IsPreviewActive()) {
                 ImGui::TextDisabled("Scrub or click Play to inspect cursor pose and live clearance.");
             }
@@ -1010,13 +1045,24 @@ void MotionPlanningPanel::OnImGuiContent() {
         ImGui::TextColored(StrictCCDColor(diag.strict_ccd_status), "%s", StrictCCDLabel(diag.strict_ccd_status));
 
         if (diag.has_sampled_clearance) {
+            const char* kind = diag.sampled_is_self ? "self" : "world";
             if (diag.sampled_mesh_intersection) {
                 ImGui::TextColored(ImVec4(0.95f, 0.30f, 0.30f, 1.0f),
-                                   "Sampled Min Clearance: mesh intersection (depth unknown) @ t=%.3fs",
+                                   "Sampled Min Clearance: mesh intersection (%s; depth unknown) @ t=%.3fs",
+                                   kind,
+                                   diag.sampled_worst_time);
+            } else if (diag.sampled_margin_violation) {
+                ImGui::TextColored(ImVec4(0.95f, 0.30f, 0.30f, 1.0f),
+                                   "Sampled Min Clearance: %.4f m (< %.4f m %s) @ t=%.3fs",
+                                   diag.sampled_min_distance,
+                                   diag.sampled_required_margin,
+                                   kind,
                                    diag.sampled_worst_time);
             } else {
-                ImGui::Text("Sampled Min Clearance: %.4f m @ t=%.3fs",
+                ImGui::Text("Sampled Min Clearance: %.4f m (req %.4f m %s) @ t=%.3fs",
                             diag.sampled_min_distance,
+                            diag.sampled_required_margin,
+                            kind,
                             diag.sampled_worst_time);
             }
             if (!diag.sampled_shape_pair.empty()) {

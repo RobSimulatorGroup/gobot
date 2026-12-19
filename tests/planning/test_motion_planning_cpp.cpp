@@ -5942,20 +5942,40 @@ TEST(MotionPlanningCpp, ConfigurationClearanceAndTrajectoryProfileMatchesSweep) 
     ASSERT_TRUE(sweep.valid);
     ASSERT_EQ(static_cast<int>(sweep.sample_times.size()), sweep.samples_checked);
     ASSERT_EQ(static_cast<int>(sweep.sample_min_distances.size()), sweep.samples_checked);
+    ASSERT_EQ(static_cast<int>(sweep.sample_required_margins.size()), sweep.samples_checked);
+    ASSERT_EQ(static_cast<int>(sweep.sample_is_self.size()), sweep.samples_checked);
     ASSERT_EQ(static_cast<int>(sweep.sample_mesh_intersection.size()), sweep.samples_checked);
+    ASSERT_EQ(static_cast<int>(sweep.sample_margin_violation.size()), sweep.samples_checked);
     EXPECT_DOUBLE_EQ(sweep.sample_times.front(), res.trajectory.times(0));
     EXPECT_DOUBLE_EQ(sweep.sample_times.back(), res.trajectory.times(res.trajectory.num_waypoints() - 1));
+    EXPECT_FALSE(sweep.margin_violation);
 
-    const double profile_min = *std::min_element(
-        sweep.sample_min_distances.begin(), sweep.sample_min_distances.end());
-    EXPECT_NEAR(profile_min, sweep.min_distance, 1e-9);
+    // Find worst sample by margin-aware ranking and confirm it matches sweep summary.
+    size_t worst_idx = 0;
+    auto sample_rank = [&](size_t i) {
+        return std::make_tuple(
+            sweep.sample_mesh_intersection[i] == 0,
+            sweep.sample_margin_violation[i] == 0,
+            sweep.sample_min_distances[i] - sweep.sample_required_margins[i],
+            sweep.sample_min_distances[i]);
+    };
+    for (size_t i = 1; i < sweep.sample_times.size(); ++i) {
+        if (sample_rank(i) < sample_rank(worst_idx)) worst_idx = i;
+    }
+    EXPECT_NEAR(sweep.sample_min_distances[worst_idx], sweep.min_distance, 1e-9);
+    EXPECT_DOUBLE_EQ(sweep.sample_required_margins[worst_idx], sweep.required_margin);
+    EXPECT_EQ(sweep.sample_is_self[worst_idx] != 0, sweep.is_self);
+    EXPECT_EQ(sweep.sample_margin_violation[worst_idx] != 0, sweep.margin_violation);
 
-    // Single-configuration query at worst_time must match the sweep minimum distance and witness.
+    // Single-configuration query at worst_time must match the sweep minimum distance, margin metadata, and witness.
     Eigen::VectorXd q_worst(4);
     res.trajectory.sample_single(sweep.worst_time, q_worst);
     const auto single = gp::evaluate_configuration_clearance(*snap, q_worst, 0.002, 0.01, true);
     ASSERT_TRUE(single.valid);
     EXPECT_NEAR(single.min_distance, sweep.min_distance, 1e-9);
+    EXPECT_EQ(single.is_self, sweep.is_self);
+    EXPECT_DOUBLE_EQ(single.required_margin, sweep.required_margin);
+    EXPECT_EQ(single.margin_violation, sweep.margin_violation);
     EXPECT_EQ(single.shape_pair, sweep.shape_pair);
     EXPECT_EQ(single.has_witness, sweep.has_witness);
     if (single.has_witness) {
@@ -5968,4 +5988,93 @@ TEST(MotionPlanningCpp, ConfigurationClearanceAndTrajectoryProfileMatchesSweep) 
     Eigen::VectorXd q_nan = q_worst;
     q_nan(0) = std::numeric_limits<double>::quiet_NaN();
     EXPECT_FALSE(gp::evaluate_configuration_clearance(*snap, q_nan, 0.002, 0.01, true).valid);
+}
+
+TEST(MotionPlanningCpp, ClearanceDistinguishesSelfAndWorldMarginViolations) {
+    auto world = make_planar_arm_world();
+    // At q = [0, 0], arm::tip sphere (r = 0.04) is centered at (1.0, 0, 0).
+    // Add a non-adjacent mobile shape on arm::base (r = 0.04) at (0.916, 0, 0) -> 4 mm self clearance.
+    auto base_sphere = std::make_shared<gp::CollisionShape>();
+    base_sphere->label = "base_probe";
+    base_sphere->kind = 2;
+    base_sphere->radius = 0.04;
+    base_sphere->convex = std::make_shared<coal::Sphere>(0.04);
+    base_sphere->finalize_bounds();
+    gp::WorldShape base_ws;
+    base_ws.name = "arm/base/probe";
+    base_ws.link_key = "arm::base";
+    base_ws.body_id = 0;
+    base_ws.local_frame.setZero();
+    base_ws.local_frame.leftCols<3>() = gp::Mat3::Identity();
+    base_ws.local_frame.col(3) = gp::Vec3(0.916, 0.0, 0.0);
+    base_ws.shape = base_sphere;
+    world->add_shape(base_ws);
+
+    // Add world box (half-size 0.05) at x = 1.095 -> left face at 1.045, tip right face at 1.040 -> 5 mm world gap.
+    add_box_obstacle(*world, "close_box", gp::Vec3(0.10, 0.10, 0.10), gp::Vec3(1.095, 0.0, 0.0));
+
+    const Eigen::Vector2d q0(0.0, 0.0);
+    const auto snap_5mm = world->snapshot();
+
+    // Self margin = 2 mm (4 mm self gap is SAFE), World margin = 10 mm (5 mm world gap is VIOLATING).
+    // World violation must win over the physically closer but safe self pair.
+    const auto clr_viol = gp::evaluate_configuration_clearance(*snap_5mm, q0, 0.002, 0.010, true);
+    ASSERT_TRUE(clr_viol.valid);
+    EXPECT_FALSE(clr_viol.mesh_intersection);
+    EXPECT_FALSE(clr_viol.is_self);
+    EXPECT_DOUBLE_EQ(clr_viol.required_margin, 0.010);
+    EXPECT_TRUE(clr_viol.margin_violation);
+    EXPECT_NEAR(clr_viol.min_distance, 0.005, 1e-4);
+
+    // Trajectory sweep across q0 must report identical world-margin violation and per-sample flags.
+    gp::TrajectoryNative traj;
+    traj.times = (Eigen::VectorXd(2) << 0.0, 1.0).finished();
+    traj.positions.resize(2, 2);
+    traj.positions << 0.0, 0.0, 0.0, 0.0;
+    traj.velocities = gp::RowMatrixXd::Zero(2, 2);
+    traj.accelerations = gp::RowMatrixXd::Zero(2, 2);
+    traj.spline_order = 3;
+    const auto sweep_viol = gp::evaluate_trajectory_sampled_clearance(
+        *snap_5mm, traj, 0.002, 0.010, 2, true, nullptr);
+    ASSERT_TRUE(sweep_viol.valid);
+    EXPECT_FALSE(sweep_viol.is_self);
+    EXPECT_DOUBLE_EQ(sweep_viol.required_margin, 0.010);
+    EXPECT_TRUE(sweep_viol.margin_violation);
+    EXPECT_NEAR(sweep_viol.min_distance, 0.005, 1e-4);
+    ASSERT_FALSE(sweep_viol.sample_margin_violation.empty());
+    EXPECT_EQ(sweep_viol.sample_margin_violation[0], 1u);
+    EXPECT_EQ(sweep_viol.sample_is_self[0], 0u);
+    EXPECT_DOUBLE_EQ(sweep_viol.sample_required_margins[0], 0.010);
+
+    // Negative world_margin falls back to self margin (2 mm) -> both 4 mm and 5 mm are safe; 4 mm self pair wins.
+    const auto clr_fallback = gp::evaluate_configuration_clearance(*snap_5mm, q0, 0.002, -1.0, true);
+    ASSERT_TRUE(clr_fallback.valid);
+    EXPECT_TRUE(clr_fallback.is_self);
+    EXPECT_DOUBLE_EQ(clr_fallback.required_margin, 0.002);
+    EXPECT_FALSE(clr_fallback.margin_violation);
+    EXPECT_NEAR(clr_fallback.min_distance, 0.004, 1e-4);
+
+    // Move world box out to 11 mm gap (1.101) -> both safe, world headroom +1 mm < self headroom +2 mm.
+    gp::Frame box_11mm = gp::Frame::Zero();
+    box_11mm.leftCols<3>() = gp::Mat3::Identity();
+    box_11mm.col(3) = gp::Vec3(1.101, 0.0, 0.0);
+    world->update_obstacle_pose("close_box", box_11mm);
+    const auto clr_safe_world = gp::evaluate_configuration_clearance(*world->snapshot(), q0, 0.002, 0.010, true);
+    ASSERT_TRUE(clr_safe_world.valid);
+    EXPECT_FALSE(clr_safe_world.is_self);
+    EXPECT_DOUBLE_EQ(clr_safe_world.required_margin, 0.010);
+    EXPECT_FALSE(clr_safe_world.margin_violation);
+    EXPECT_NEAR(clr_safe_world.min_distance, 0.011, 1e-4);
+
+    // Move world box far away (30 mm gap -> headroom +20 mm > self headroom +2 mm) -> safe self pair wins.
+    gp::Frame box_30mm = gp::Frame::Zero();
+    box_30mm.leftCols<3>() = gp::Mat3::Identity();
+    box_30mm.col(3) = gp::Vec3(1.120, 0.0, 0.0);
+    world->update_obstacle_pose("close_box", box_30mm);
+    const auto clr_safe_self = gp::evaluate_configuration_clearance(*world->snapshot(), q0, 0.002, 0.010, true);
+    ASSERT_TRUE(clr_safe_self.valid);
+    EXPECT_TRUE(clr_safe_self.is_self);
+    EXPECT_DOUBLE_EQ(clr_safe_self.required_margin, 0.002);
+    EXPECT_FALSE(clr_safe_self.margin_violation);
+    EXPECT_NEAR(clr_safe_self.min_distance, 0.004, 1e-4);
 }

@@ -108,13 +108,19 @@ struct TrajectoryTimelineState {
 
 struct CurrentTimeClearanceData {
     bool valid = false;
+    bool query_failed = false;
+    bool uses_live_snapshot = false;
     double query_time_s = 0.0;
     bool mesh_intersection = false;
+    bool is_self = false;
+    bool margin_violation = false;
     double min_distance = std::numeric_limits<double>::infinity();
+    double required_margin = 0.0;
     std::string shape_pair;
     bool has_witness_points = false;
     Vector3 witness_a = Vector3::Zero();
     Vector3 witness_b = Vector3::Zero();
+    std::string error_message;
 };
 
 struct TrajectoryJointProfile {
@@ -144,11 +150,14 @@ struct TrajectoryProfileCache {
     std::vector<double> sample_times;
     std::vector<TrajectoryJointProfile> joints;
 
-    // Clearance time profile populated asynchronously by the sampled clearance sweep.
+    // Clearance time profile populated asynchronously by the sampled clearance sweep on the planned snapshot.
     bool has_clearance_profile = false;
     std::vector<double> clearance_times;
     std::vector<double> clearance_min_distances;
+    std::vector<double> clearance_required_margins;
+    std::vector<std::uint8_t> clearance_is_self;
     std::vector<std::uint8_t> clearance_mesh_intersection;
+    std::vector<std::uint8_t> clearance_margin_violation;
     double self_margin = 0.0;
     double world_margin = 0.0;
 };
@@ -161,7 +170,10 @@ struct TrajectoryDebugOverlayData {
     // Sampled minimum clearance along the final retimed spline on the planned snapshot.
     bool has_sampled_clearance = false;
     bool sampled_mesh_intersection = false;
+    bool sampled_is_self = false;
+    bool sampled_margin_violation = false;
     double sampled_min_distance = std::numeric_limits<double>::infinity();
+    double sampled_required_margin = 0.0;
     double sampled_worst_time = 0.0;
     std::string sampled_shape_pair;
     bool has_witness_points = false;
@@ -194,7 +206,10 @@ struct MotionPlanningDiagnostics {
     // Sampled minimum clearance along the final retimed spline (separate from strict_ccd_status).
     bool has_sampled_clearance = false;
     bool sampled_mesh_intersection = false;
+    bool sampled_is_self = false;
+    bool sampled_margin_violation = false;
     double sampled_min_distance = std::numeric_limits<double>::infinity();
+    double sampled_required_margin = 0.0;
     double sampled_worst_time = 0.0;
     std::string sampled_shape_pair;
     bool has_witness_points = false;
@@ -203,6 +218,7 @@ struct MotionPlanningDiagnostics {
 class GOBOT_EXPORT MotionPlanningSession {
 public:
     using WorkerHook = std::function<void(std::uint64_t request_seq, const std::atomic<bool>& cancel_flag)>;
+    using ClearanceQueryHook = std::function<void(double query_time_s)>;
 
     MotionPlanningSession();
     explicit MotionPlanningSession(PlanningSceneBridge* shared_bridge);
@@ -311,6 +327,7 @@ public:
 
     // Deterministic test hooks & idle wait.
     void SetTestWorkerHooks(WorkerHook before_plan, WorkerHook after_plan);
+    void SetTestClearanceQueryHook(ClearanceQueryHook hook);
     bool WaitForIdle(std::chrono::milliseconds timeout = std::chrono::milliseconds(10000));
 
 private:
@@ -362,6 +379,7 @@ private:
     void ClearTrajectoryAndPreview();
     void InvalidateActiveRequest();
     void RebuildPreviewOverlayAtCurrentTime();
+    void ResetCurrentTimeClearanceCache();
     void UpdateCurrentTimeClearance(bool force);
     void AdvanceTimeline(double dt_seconds);
     [[nodiscard]] int ResolveEndEffectorLinkId() const;
@@ -409,6 +427,10 @@ private:
     TrajectoryDebugOverlayData debug_overlay_;
     CurrentTimeClearanceData current_time_clearance_;
     double last_clearance_query_time_ = std::numeric_limits<double>::quiet_NaN();
+    PlanningSnapshotIdentity last_clearance_snapshot_id_;
+    double last_clearance_self_margin_ = std::numeric_limits<double>::quiet_NaN();
+    double last_clearance_world_margin_ = std::numeric_limits<double>::quiet_NaN();
+    ClearanceQueryHook clearance_query_hook_;
     TrajectoryProfileCache profile_cache_;
 
 #if defined(GOBOT_HAS_PLANNING)

@@ -550,7 +550,7 @@ void SceneView3DPanel::OnImGuiContent()
         };
         if (pcfg.show_collision_witnesses) {
             if (dbg.valid && dbg.has_witness_points) {
-                const Color wcol = (dbg.sampled_min_distance < pcfg.margin)
+                const Color wcol = (dbg.sampled_mesh_intersection || dbg.sampled_margin_violation)
                         ? Color(0.98f, 0.24f, 0.20f, 0.98f)
                         : Color(1.0f, 0.84f, 0.16f, 0.95f);
                 append_witness_marker(dbg.witness_a, dbg.witness_b, wcol);
@@ -558,8 +558,8 @@ void SceneView3DPanel::OnImGuiContent()
             if (planning_session->IsPreviewActive()) {
                 const CurrentTimeClearanceData& cur_clr = planning_session->GetCurrentTimeClearance();
                 if (cur_clr.valid && cur_clr.has_witness_points) {
-                    const Color ccol = (cur_clr.min_distance < pcfg.margin)
-                            ? Color(1.0f, 0.18f, 0.68f, 0.98f)
+                    const Color ccol = (cur_clr.mesh_intersection || cur_clr.margin_violation)
+                            ? Color(1.0f, 0.18f, 0.42f, 0.98f)
                             : Color(0.86f, 0.42f, 1.0f, 0.95f);
                     append_witness_marker(cur_clr.witness_a, cur_clr.witness_b, ccol);
                 }

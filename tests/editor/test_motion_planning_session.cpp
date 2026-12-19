@@ -1164,6 +1164,210 @@ TEST(MotionPlanningSession, PlayModeSuspendsPlanWithoutDiscardingAndCancelsInFli
     Object::Delete(root);
 }
 
+TEST(MotionPlanningSession, LiveClearanceUsesLatestSnapshotAcrossObstacleMoveUndoRedo) {
+    ProjectSettings settings;
+    Node* root = LoadPandaWorld(&settings);
+    ASSERT_NE(root, nullptr);
+    Robot3D* panda = FindFirstRobot(root);
+    ASSERT_NE(panda, nullptr);
+
+    // Add a movable box obstacle initially far from the arm.
+    auto* obstacle = Object::New<Node3D>();
+    obstacle->SetName("LiveClearanceObstacle");
+    obstacle->SetPosition({1.35, 0.0, 0.45});
+    auto* col = Object::New<CollisionShape3D>();
+    col->SetName("ObstacleShape");
+    auto box = MakeRef<BoxShape3D>();
+    box->SetSize({0.16, 0.16, 0.16});
+    col->SetShape(box);
+    obstacle->AddChild(col);
+    root->AddChild(obstacle);
+
+    PlanningSceneBridge bridge;
+    MotionPlanningSession planner(&bridge);
+    SceneCommandStack cmd_stack;
+    planner.Update(root, panda, /*scene_epoch=*/1, cmd_stack.GetVersion(), /*is_play_mode=*/false, 0.0);
+    ASSERT_TRUE(bridge.IsReady());
+
+    const Eigen::VectorXd q_start = MakeSafePandaStart(bridge);
+    Eigen::VectorXd q_goal = q_start;
+    q_goal(0) += 0.40;
+    planner.SetStartJointPositions(q_start);
+    planner.SetGoalJointPositions(q_goal);
+
+    MotionPlanningConfig cfg = planner.GetConfig();
+    cfg.waypoints = 10;
+    cfg.timeout_s = 10.0;
+    planner.SetConfig(cfg);
+
+    ASSERT_TRUE(planner.StartPlan());
+    ASSERT_TRUE(planner.WaitForIdle(std::chrono::milliseconds(10000)));
+    planner.Update(root, panda, 1, cmd_stack.GetVersion(), false, 0.0);
+    ASSERT_EQ(planner.GetStatus(), MotionPlanningStatus::Ready) << planner.GetDiagnostics().status_message;
+
+    // Pause cursor at t = 0 and verify initial safe live clearance.
+    ASSERT_TRUE(planner.SeekPreviewTime(0.0));
+    const CurrentTimeClearanceData init_clr = planner.GetCurrentTimeClearance();
+    ASSERT_TRUE(init_clr.valid);
+    EXPECT_TRUE(init_clr.uses_live_snapshot);
+    EXPECT_FALSE(init_clr.query_failed);
+    EXPECT_FALSE(init_clr.mesh_intersection);
+    EXPECT_FALSE(init_clr.margin_violation);
+    EXPECT_GT(init_clr.min_distance, 0.0);
+
+    const TrajectoryDebugOverlayData orig_dbg = planner.GetDebugOverlayData();
+    ASSERT_TRUE(orig_dbg.has_sampled_clearance);
+    EXPECT_FALSE(orig_dbg.sampled_mesh_intersection);
+
+    // Move obstacle right into Panda's links at q(0) while preview cursor stays PAUSED at t = 0.
+    Affine3 collide_tf = obstacle->GetTransform();
+    collide_tf.translation() = Vector3(0.01, 0.0, 0.30);
+    ASSERT_TRUE(cmd_stack.Execute(
+            std::make_unique<SetNode3DTransformCommand>(obstacle->GetInstanceId(), collide_tf, false)));
+    planner.Update(root, panda, 1, cmd_stack.GetVersion(), false, 0.0);
+
+    // Trajectory becomes Stale; historical whole-trajectory profile remains on planned_snapshot_,
+    // while paused cursor live clearance MUST automatically reflect the moved obstacle!
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Stale);
+    EXPECT_FALSE(planner.GetDebugOverlayData().sampled_mesh_intersection);
+    EXPECT_NEAR(planner.GetDebugOverlayData().sampled_min_distance, orig_dbg.sampled_min_distance, 1e-9);
+
+    const auto live_snap_colliding = bridge.CaptureSnapshot();
+    ASSERT_NE(live_snap_colliding, nullptr);
+    const auto direct_colliding = planning::evaluate_configuration_clearance(
+            *live_snap_colliding, q_start, cfg.margin, cfg.world_margin, true);
+    ASSERT_TRUE(direct_colliding.valid);
+    ASSERT_TRUE(direct_colliding.mesh_intersection || direct_colliding.margin_violation)
+            << "Test obstacle at (0.01, 0, 0.30) should collide with Panda at q_start";
+
+    const CurrentTimeClearanceData moved_clr = planner.GetCurrentTimeClearance();
+    ASSERT_TRUE(moved_clr.valid);
+    EXPECT_TRUE(moved_clr.uses_live_snapshot);
+    EXPECT_EQ(moved_clr.mesh_intersection, direct_colliding.mesh_intersection);
+    EXPECT_EQ(moved_clr.margin_violation, direct_colliding.margin_violation);
+    EXPECT_EQ(moved_clr.is_self, direct_colliding.is_self);
+    EXPECT_DOUBLE_EQ(moved_clr.required_margin, direct_colliding.required_margin);
+    EXPECT_EQ(moved_clr.shape_pair, direct_colliding.shape_pair);
+    EXPECT_TRUE(moved_clr.mesh_intersection || moved_clr.margin_violation);
+
+    // Undo restores the obstacle -> paused cursor live clearance automatically recovers to initial clearance,
+    // while trajectory remains Stale (Re-Plan still required).
+    ASSERT_TRUE(cmd_stack.Undo());
+    planner.Update(root, panda, 1, cmd_stack.GetVersion(), false, 0.0);
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Stale);
+    const CurrentTimeClearanceData undo_clr = planner.GetCurrentTimeClearance();
+    ASSERT_TRUE(undo_clr.valid);
+    EXPECT_FALSE(undo_clr.mesh_intersection);
+    EXPECT_FALSE(undo_clr.margin_violation);
+    EXPECT_NEAR(undo_clr.min_distance, init_clr.min_distance, 1e-6);
+
+    // Redo re-applies the obstacle move -> paused cursor live clearance automatically detects collision again.
+    ASSERT_TRUE(cmd_stack.Redo());
+    planner.Update(root, panda, 1, cmd_stack.GetVersion(), false, 0.0);
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Stale);
+    const CurrentTimeClearanceData redo_clr = planner.GetCurrentTimeClearance();
+    ASSERT_TRUE(redo_clr.valid);
+    EXPECT_TRUE(redo_clr.mesh_intersection || redo_clr.margin_violation);
+    EXPECT_EQ(redo_clr.mesh_intersection, moved_clr.mesh_intersection);
+
+    // Undo again, then raise margins above current distance -> cache invalidates immediately and flags violation.
+    ASSERT_TRUE(cmd_stack.Undo());
+    planner.Update(root, panda, 1, cmd_stack.GetVersion(), false, 0.0);
+    ASSERT_FALSE(planner.GetCurrentTimeClearance().margin_violation);
+    MotionPlanningConfig tight_cfg = planner.GetConfig();
+    tight_cfg.margin = undo_clr.min_distance + 0.015;
+    tight_cfg.world_margin = undo_clr.min_distance + 0.015;
+    planner.SetConfig(tight_cfg);
+    EXPECT_TRUE(planner.GetCurrentTimeClearance().valid);
+    EXPECT_TRUE(planner.GetCurrentTimeClearance().margin_violation);
+
+    // Toggling show_collision_witnesses off/on immediately clears and restores live clearance cache.
+    tight_cfg.show_collision_witnesses = false;
+    planner.SetConfig(tight_cfg);
+    EXPECT_FALSE(planner.GetCurrentTimeClearance().valid);
+    tight_cfg.show_collision_witnesses = true;
+    planner.SetConfig(tight_cfg);
+    EXPECT_TRUE(planner.GetCurrentTimeClearance().valid);
+    EXPECT_TRUE(planner.GetCurrentTimeClearance().margin_violation);
+
+    Object::Delete(root);
+}
+
+TEST(MotionPlanningSession, LiveClearanceIsolatesQueryExceptionsAndKeepsTimelineOperable) {
+    ProjectSettings settings;
+    Node* root = LoadPandaWorld(&settings);
+    ASSERT_NE(root, nullptr);
+    Robot3D* panda = FindFirstRobot(root);
+    ASSERT_NE(panda, nullptr);
+
+    PlanningSceneBridge bridge;
+    MotionPlanningSession planner(&bridge);
+    planner.Update(root, panda, 1, 1, false, 0.0);
+    ASSERT_TRUE(bridge.IsReady());
+
+    const Eigen::VectorXd q_start = MakeSafePandaStart(bridge);
+    Eigen::VectorXd q_goal = q_start;
+    q_goal(0) += 0.35;
+    planner.SetStartJointPositions(q_start);
+    planner.SetGoalJointPositions(q_goal);
+
+    MotionPlanningConfig cfg = planner.GetConfig();
+    cfg.waypoints = 10;
+    cfg.timeout_s = 10.0;
+    planner.SetConfig(cfg);
+
+    ASSERT_TRUE(planner.StartPlan());
+    ASSERT_TRUE(planner.WaitForIdle(std::chrono::milliseconds(10000)));
+    planner.Update(root, panda, 1, 1, false, 0.0);
+    ASSERT_EQ(planner.GetStatus(), MotionPlanningStatus::Ready) << planner.GetDiagnostics().status_message;
+
+    ASSERT_TRUE(planner.SeekPreviewTime(0.0));
+    ASSERT_TRUE(planner.GetCurrentTimeClearance().valid);
+
+    // 1. std::exception from Coal clearance query is isolated; witnesses cleared; timeline stays operable.
+    planner.SetTestClearanceQueryHook([](double) {
+        throw std::runtime_error("invalid witnesses or separation normal");
+    });
+    const double t1 = std::min(0.05, planner.GetTrajectoryDuration() * 0.5);
+    ASSERT_NO_THROW(EXPECT_TRUE(planner.SeekPreviewTime(t1)));
+    {
+        const CurrentTimeClearanceData& clr = planner.GetCurrentTimeClearance();
+        EXPECT_FALSE(clr.valid);
+        EXPECT_TRUE(clr.query_failed);
+        EXPECT_FALSE(clr.has_witness_points);
+        EXPECT_NE(clr.error_message.find("invalid witnesses or separation normal"), std::string::npos);
+        EXPECT_TRUE(planner.IsPreviewActive());
+        EXPECT_NEAR(planner.GetPreviewTime(), t1, 1e-9);
+        EXPECT_FALSE(planner.GetPreviewOverlayMeshes().empty());
+    }
+
+    // 2. Non-std::exception is also isolated without crashing editor main thread.
+    planner.SetTestClearanceQueryHook([](double) {
+        throw 42;
+    });
+    ASSERT_NO_THROW(EXPECT_TRUE(planner.StepPreview(1)));
+    {
+        const CurrentTimeClearanceData& clr = planner.GetCurrentTimeClearance();
+        EXPECT_FALSE(clr.valid);
+        EXPECT_TRUE(clr.query_failed);
+        EXPECT_FALSE(clr.has_witness_points);
+        EXPECT_FALSE(clr.error_message.empty());
+        EXPECT_GT(planner.GetPreviewTime(), t1);
+    }
+
+    // 3. Clearing the fault allows subsequent cursor movement to recover valid live clearance cleanly.
+    planner.SetTestClearanceQueryHook(nullptr);
+    ASSERT_NO_THROW(EXPECT_TRUE(planner.StepPreview(1)));
+    {
+        const CurrentTimeClearanceData& clr = planner.GetCurrentTimeClearance();
+        EXPECT_TRUE(clr.valid);
+        EXPECT_FALSE(clr.query_failed);
+        EXPECT_TRUE(clr.error_message.empty());
+    }
+
+    Object::Delete(root);
+}
+
 #endif
 
 } // namespace gobot

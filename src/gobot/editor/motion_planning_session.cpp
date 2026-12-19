@@ -10,6 +10,7 @@
 #include "planning_qp.hpp"
 #endif
 
+#include "gobot/log.hpp"
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/robot_3d.hpp"
 
@@ -291,8 +292,7 @@ void MotionPlanningSession::ClearTrajectoryAndPreview() {
     trajectory_waypoints_ = 0;
     preview_overlay_meshes_.clear();
     debug_overlay_ = TrajectoryDebugOverlayData{};
-    current_time_clearance_ = CurrentTimeClearanceData{};
-    last_clearance_query_time_ = std::numeric_limits<double>::quiet_NaN();
+    ResetCurrentTimeClearanceCache();
     profile_cache_ = TrajectoryProfileCache{};
     last_retimer_name_.clear();
     last_retimer_solve_path_.clear();
@@ -334,7 +334,7 @@ void MotionPlanningSession::SetPinnedRobotId(ObjectID robot_id) {
 
 void MotionPlanningSession::SetConfig(const MotionPlanningConfig& config) {
     const bool solver_changed = SolverConfigChanged(config_, config);
-    const bool witness_enabled_now = !config_.show_collision_witnesses && config.show_collision_witnesses;
+    const bool witness_toggled = (config_.show_collision_witnesses != config.show_collision_witnesses);
     config_ = config;
     if (config_.spline_order != 3 && config_.spline_order != 5) {
         config_.spline_order = 3;
@@ -354,8 +354,8 @@ void MotionPlanningSession::SetConfig(const MotionPlanningConfig& config) {
                                         config_.default_jerk_limit);
     if (solver_changed) {
         MarkConfigMutated();
-    } else if (witness_enabled_now && timeline_.visible && has_trajectory_) {
-        UpdateCurrentTimeClearance(/*force=*/true);
+    } else if (witness_toggled && timeline_.visible && has_trajectory_) {
+        UpdateCurrentTimeClearance(/*force=*/config_.show_collision_witnesses);
     }
 }
 
@@ -614,8 +614,7 @@ void MotionPlanningSession::StopPreview() {
     timeline_.current_time_s = 0.0;
     timeline_.ping_pong_direction = 1;
     preview_overlay_meshes_.clear();
-    current_time_clearance_ = CurrentTimeClearanceData{};
-    last_clearance_query_time_ = std::numeric_limits<double>::quiet_NaN();
+    ResetCurrentTimeClearanceCache();
 }
 
 bool MotionPlanningSession::SeekPreviewTime(double time_seconds) {
@@ -725,43 +724,106 @@ void MotionPlanningSession::AdvanceTimeline(double dt_seconds) {
     RebuildPreviewOverlayAtCurrentTime();
 }
 
+void MotionPlanningSession::ResetCurrentTimeClearanceCache() {
+    current_time_clearance_ = CurrentTimeClearanceData{};
+    last_clearance_query_time_ = std::numeric_limits<double>::quiet_NaN();
+    last_clearance_snapshot_id_ = PlanningSnapshotIdentity{};
+    last_clearance_self_margin_ = std::numeric_limits<double>::quiet_NaN();
+    last_clearance_world_margin_ = std::numeric_limits<double>::quiet_NaN();
+}
+
 void MotionPlanningSession::UpdateCurrentTimeClearance(bool force) {
 #if defined(GOBOT_HAS_PLANNING)
-    if (!timeline_.visible || !has_trajectory_ || !planned_snapshot_ ||
+    if (suspended_for_play_mode_ || !timeline_.visible || !has_trajectory_ || !planned_snapshot_ ||
         trajectory_.num_waypoints() < 2 || !config_.show_collision_witnesses) {
-        current_time_clearance_ = CurrentTimeClearanceData{};
-        last_clearance_query_time_ = std::numeric_limits<double>::quiet_NaN();
+        ResetCurrentTimeClearanceCache();
         return;
     }
+
+    const PlanningSceneBridge& bridge = GetBridge();
+    const PlanningSnapshotIdentity cur_id = bridge.GetCurrentSnapshotIdentity();
+    const auto live_snap = bridge.IsReady() ? bridge.CaptureSnapshot() : nullptr;
+
     const double t0 = trajectory_.times.size() > 0 ? static_cast<double>(trajectory_.times(0)) : 0.0;
     const double query_t = t0 + timeline_.current_time_s;
-    if (!force && std::isfinite(last_clearance_query_time_) &&
-        std::abs(query_t - last_clearance_query_time_) <= 1e-6 &&
-        current_time_clearance_.valid) {
-        return;
-    }
     const int J = trajectory_.num_joints();
-    if (J <= 0 || J != planned_snapshot_->kin.num_joints()) {
-        current_time_clearance_ = CurrentTimeClearanceData{};
+
+    if (!live_snap || !cur_id.IsValid()) {
+        ResetCurrentTimeClearanceCache();
+        current_time_clearance_.query_time_s = query_t;
+        current_time_clearance_.error_message = "Live planning snapshot unavailable.";
         return;
     }
-    Eigen::VectorXd q(J);
-    trajectory_.sample_single(query_t, q, nullptr, nullptr);
-    const planning::ConfigurationClearanceNative clr = planning::evaluate_configuration_clearance(
-            *planned_snapshot_, q, config_.margin, config_.world_margin, /*verify_original=*/true);
+
+    const bool topology_compatible =
+            (J > 0) &&
+            (live_snap->kin.num_joints() == J) &&
+            (!planned_snapshot_id_.IsValid() || cur_id.SameTopology(planned_snapshot_id_));
+    if (!topology_compatible) {
+        ResetCurrentTimeClearanceCache();
+        current_time_clearance_.query_time_s = query_t;
+        current_time_clearance_.error_message = "Current scene robot topology is incompatible with trajectory.";
+        return;
+    }
+
+    const bool same_time = std::isfinite(last_clearance_query_time_) &&
+                           std::abs(query_t - last_clearance_query_time_) <= 1e-6;
+    const bool same_snap = cur_id.MatchesSnapshot(last_clearance_snapshot_id_);
+    const bool same_margins = std::isfinite(last_clearance_self_margin_) &&
+                              std::isfinite(last_clearance_world_margin_) &&
+                              !DoubleDiffers(config_.margin, last_clearance_self_margin_) &&
+                              !DoubleDiffers(config_.world_margin, last_clearance_world_margin_);
+    if (!force && same_time && same_snap && same_margins &&
+        (current_time_clearance_.valid || current_time_clearance_.query_failed)) {
+        return;
+    }
+
     last_clearance_query_time_ = query_t;
+    last_clearance_snapshot_id_ = cur_id;
+    last_clearance_self_margin_ = config_.margin;
+    last_clearance_world_margin_ = config_.world_margin;
     current_time_clearance_ = CurrentTimeClearanceData{};
-    current_time_clearance_.valid = clr.valid;
     current_time_clearance_.query_time_s = query_t;
-    current_time_clearance_.mesh_intersection = clr.mesh_intersection;
-    current_time_clearance_.min_distance = clr.min_distance;
-    current_time_clearance_.shape_pair = clr.shape_pair;
-    current_time_clearance_.has_witness_points = clr.has_witness;
-    current_time_clearance_.witness_a = clr.witness_a.template cast<RealType>();
-    current_time_clearance_.witness_b = clr.witness_b.template cast<RealType>();
+    current_time_clearance_.uses_live_snapshot = true;
+
+    try {
+        if (clearance_query_hook_) {
+            clearance_query_hook_(query_t);
+        }
+        Eigen::VectorXd q(J);
+        trajectory_.sample_single(query_t, q, nullptr, nullptr);
+        const planning::ConfigurationClearanceNative clr = planning::evaluate_configuration_clearance(
+                *live_snap, q, config_.margin, config_.world_margin, /*verify_original=*/true);
+        current_time_clearance_.valid = clr.valid;
+        current_time_clearance_.mesh_intersection = clr.mesh_intersection;
+        current_time_clearance_.is_self = clr.is_self;
+        current_time_clearance_.margin_violation = clr.margin_violation;
+        current_time_clearance_.min_distance = clr.min_distance;
+        current_time_clearance_.required_margin = clr.required_margin;
+        current_time_clearance_.shape_pair = clr.shape_pair;
+        current_time_clearance_.has_witness_points = clr.has_witness;
+        current_time_clearance_.witness_a = clr.witness_a.template cast<RealType>();
+        current_time_clearance_.witness_b = clr.witness_b.template cast<RealType>();
+    } catch (const std::exception& ex) {
+        current_time_clearance_ = CurrentTimeClearanceData{};
+        current_time_clearance_.query_time_s = query_t;
+        current_time_clearance_.query_failed = true;
+        current_time_clearance_.uses_live_snapshot = true;
+        current_time_clearance_.error_message = ex.what();
+        LOG_ERROR("MotionPlanningSession live clearance query failed at t={:.3f}s: {}",
+                  query_t, ex.what());
+    } catch (...) {
+        current_time_clearance_ = CurrentTimeClearanceData{};
+        current_time_clearance_.query_time_s = query_t;
+        current_time_clearance_.query_failed = true;
+        current_time_clearance_.uses_live_snapshot = true;
+        current_time_clearance_.error_message = "Unknown error during live clearance query.";
+        LOG_ERROR("MotionPlanningSession live clearance query failed at t={:.3f}s with unknown exception.",
+                  query_t);
+    }
 #else
     (void)force;
-    current_time_clearance_ = CurrentTimeClearanceData{};
+    ResetCurrentTimeClearanceCache();
 #endif
 }
 
@@ -845,6 +907,7 @@ void MotionPlanningSession::Update(const Node* scene_root,
         suspended_for_play_mode_ = true;
         timeline_.playing = false;
         preview_overlay_meshes_.clear();
+        ResetCurrentTimeClearanceCache();
         return;
     }
 
@@ -968,8 +1031,7 @@ void MotionPlanningSession::Update(const Node* scene_root,
         planned_request_revision_ = res.request_revision;
         debug_overlay_ = std::move(res.debug_overlay);
         profile_cache_ = std::move(res.profile_cache);
-        current_time_clearance_ = CurrentTimeClearanceData{};
-        last_clearance_query_time_ = std::numeric_limits<double>::quiet_NaN();
+        ResetCurrentTimeClearanceCache();
         has_trajectory_ = (trajectory_.num_waypoints() >= 2);
         trajectory_waypoints_ = trajectory_.num_waypoints();
         trajectory_spline_order_ = trajectory_.spline_order;
@@ -1000,7 +1062,10 @@ void MotionPlanningSession::Update(const Node* scene_root,
         const auto& clearance = sampled->clearance;
         debug_overlay_.has_sampled_clearance = clearance.valid;
         debug_overlay_.sampled_mesh_intersection = clearance.mesh_intersection;
+        debug_overlay_.sampled_is_self = clearance.is_self;
+        debug_overlay_.sampled_margin_violation = clearance.margin_violation;
         debug_overlay_.sampled_min_distance = clearance.min_distance;
+        debug_overlay_.sampled_required_margin = clearance.required_margin;
         debug_overlay_.sampled_worst_time = clearance.worst_time;
         debug_overlay_.sampled_shape_pair = std::move(sampled->clearance.shape_pair);
         debug_overlay_.has_witness_points = clearance.has_witness;
@@ -1008,12 +1073,18 @@ void MotionPlanningSession::Update(const Node* scene_root,
         debug_overlay_.witness_b = clearance.witness_b.template cast<RealType>();
         if (clearance.valid &&
             clearance.sample_times.size() == clearance.sample_min_distances.size() &&
+            clearance.sample_times.size() == clearance.sample_required_margins.size() &&
+            clearance.sample_times.size() == clearance.sample_is_self.size() &&
             clearance.sample_times.size() == clearance.sample_mesh_intersection.size() &&
+            clearance.sample_times.size() == clearance.sample_margin_violation.size() &&
             !clearance.sample_times.empty()) {
             profile_cache_.has_clearance_profile = true;
             profile_cache_.clearance_times = std::move(sampled->clearance.sample_times);
             profile_cache_.clearance_min_distances = std::move(sampled->clearance.sample_min_distances);
+            profile_cache_.clearance_required_margins = std::move(sampled->clearance.sample_required_margins);
+            profile_cache_.clearance_is_self = std::move(sampled->clearance.sample_is_self);
             profile_cache_.clearance_mesh_intersection = std::move(sampled->clearance.sample_mesh_intersection);
+            profile_cache_.clearance_margin_violation = std::move(sampled->clearance.sample_margin_violation);
         }
     }
 
@@ -1202,6 +1273,10 @@ void MotionPlanningSession::SetTestWorkerHooks(WorkerHook before_plan, WorkerHoo
     after_plan_hook_ = std::move(after_plan);
 }
 
+void MotionPlanningSession::SetTestClearanceQueryHook(ClearanceQueryHook hook) {
+    clearance_query_hook_ = std::move(hook);
+}
+
 bool MotionPlanningSession::WaitForIdle(std::chrono::milliseconds timeout) {
 #if !defined(GOBOT_HAS_PLANNING)
     (void)timeout;
@@ -1235,7 +1310,10 @@ MotionPlanningDiagnostics MotionPlanningSession::GetDiagnostics() const {
     d.status_message = last_status_message_;
     d.has_sampled_clearance = debug_overlay_.has_sampled_clearance;
     d.sampled_mesh_intersection = debug_overlay_.sampled_mesh_intersection;
+    d.sampled_is_self = debug_overlay_.sampled_is_self;
+    d.sampled_margin_violation = debug_overlay_.sampled_margin_violation;
     d.sampled_min_distance = debug_overlay_.sampled_min_distance;
+    d.sampled_required_margin = debug_overlay_.sampled_required_margin;
     d.sampled_worst_time = debug_overlay_.sampled_worst_time;
     d.sampled_shape_pair = debug_overlay_.sampled_shape_pair;
     d.has_witness_points = debug_overlay_.has_witness_points;

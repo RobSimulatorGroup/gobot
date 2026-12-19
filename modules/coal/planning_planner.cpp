@@ -6,6 +6,7 @@
 #include <random>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 
 namespace gobot::planning {
 
@@ -657,8 +658,6 @@ ConfigurationClearanceNative evaluate_configuration_clearance(
     double margin,
     double world_margin,
     bool verify_original) {
-    (void)margin;
-    (void)world_margin;
     ConfigurationClearanceNative out;
     const int J = snap.kin.num_joints();
     if (J <= 0 || q.size() != J || !q.allFinite()) {
@@ -670,15 +669,31 @@ ConfigurationClearanceNative evaluate_configuration_clearance(
         return out;
     }
 
-    std::pair<bool, double> best_rank{true, std::numeric_limits<double>::infinity()};
-    auto consider = [&](int64_t pair_id, double distance,
+    const double eff_self_m = (std::isfinite(margin) && margin > 0.0) ? margin : 0.0;
+    const double eff_world_m = (std::isfinite(world_margin) && world_margin >= 0.0) ? world_margin : eff_self_m;
+    constexpr double kMarginTol = 1e-6;
+    auto is_margin_violated = [](double distance, double req_margin, bool mesh_intersection) -> bool {
+        if (mesh_intersection) return true;
+        const double threshold = (req_margin > 0.0) ? std::max(0.0, req_margin - kMarginTol) : 0.0;
+        return distance < threshold;
+    };
+
+    using ClearanceRank = std::tuple<bool, bool, double, double>;
+    ClearanceRank best_rank{true, true, std::numeric_limits<double>::infinity(),
+                            std::numeric_limits<double>::infinity()};
+    auto consider = [&](int64_t pair_id, double distance, bool is_self, double req_margin,
                         bool mesh_intersection, double ranking_distance) -> bool {
-        const std::pair<bool, double> rank{!mesh_intersection, ranking_distance};
+        const bool violation = is_margin_violated(distance, req_margin, mesh_intersection);
+        const double headroom = ranking_distance - req_margin;
+        const ClearanceRank rank{!mesh_intersection, !violation, headroom, ranking_distance};
         if (rank >= best_rank) return false;
         best_rank = rank;
         out.valid = true;
         out.mesh_intersection = mesh_intersection;
+        out.is_self = is_self;
+        out.margin_violation = violation;
         out.min_distance = distance;
+        out.required_margin = req_margin;
         out.shape_pair = snap.pair_display_name(pair_id);
         out.has_witness = false;
         out.witness_a.setZero();
@@ -706,7 +721,9 @@ ConfigurationClearanceNative evaluate_configuration_clearance(
             const double distance = std::min(original, convex[0]);
             const bool intersection = (original == -unlimited);
             const double rank_dist = intersection ? convex[0] : distance;
-            if (consider(p, distance, intersection, rank_dist) && !intersection && distance == convex[0]) {
+            const double req_margin = pair.is_self ? eff_self_m : eff_world_m;
+            if (consider(p, distance, pair.is_self, req_margin, intersection, rank_dist) &&
+                !intersection && distance == convex[0]) {
                 out.witness_a = transform_from(fa).transform(Eigen::Map<const Vec3>(convex + 1));
                 out.witness_b = transform_from(fb).transform(Eigen::Map<const Vec3>(convex + 4));
                 out.has_witness = true;
@@ -723,7 +740,8 @@ ConfigurationClearanceNative evaluate_configuration_clearance(
                                 bpos[static_cast<size_t>(sphere.body_id)];
             const double distance = snap.esdf->collision_distance(center) - sphere.radius;
             if (std::isfinite(distance)) {
-                consider(-static_cast<int64_t>(si + 1), distance, false, distance);
+                consider(-static_cast<int64_t>(si + 1), distance, /*is_self=*/false,
+                         eff_world_m, /*mesh_intersection=*/false, distance);
             }
         }
     }
@@ -755,8 +773,15 @@ TrajectorySampledClearanceNative evaluate_trajectory_sampled_clearance(
     if (P == 0 && !use_esdf) {
         return out;
     }
-    const double eff_wm = (world_margin >= 0.0) ? world_margin : margin;
-    const Eigen::VectorXd margins = (P > 0) ? snap.pair_margins(margin, eff_wm) : Eigen::VectorXd();
+    const double eff_self_m = (std::isfinite(margin) && margin > 0.0) ? margin : 0.0;
+    const double eff_world_m = (std::isfinite(world_margin) && world_margin >= 0.0) ? world_margin : eff_self_m;
+    constexpr double kMarginTol = 1e-6;
+    auto is_margin_violated = [](double distance, double req_margin, bool mesh_intersection) -> bool {
+        if (mesh_intersection) return true;
+        const double threshold = (req_margin > 0.0) ? std::max(0.0, req_margin - kMarginTol) : 0.0;
+        return distance < threshold;
+    };
+
     const int N_shapes = static_cast<int>(snap.shapes.size());
     std::vector<double> frames(static_cast<size_t>(S * N_shapes * 12));
     snap.compute_frames(samples.data(), S, frames.data());
@@ -770,31 +795,45 @@ TrajectorySampledClearanceNative evaluate_trajectory_sampled_clearance(
         return traj.times(seg) + u * (traj.times(seg + 1) - traj.times(seg));
     };
 
+    using ClearanceRank = std::tuple<bool, bool, double, double>;
+    const ClearanceRank kWorstInit{true, true, std::numeric_limits<double>::infinity(),
+                                   std::numeric_limits<double>::infinity()};
+
     out.sample_times.resize(static_cast<size_t>(S));
     out.sample_min_distances.assign(static_cast<size_t>(S), std::numeric_limits<double>::infinity());
+    out.sample_required_margins.assign(static_cast<size_t>(S), 0.0);
+    out.sample_is_self.assign(static_cast<size_t>(S), 0);
     out.sample_mesh_intersection.assign(static_cast<size_t>(S), 0);
-    std::vector<std::pair<bool, double>> sample_best_rank(
-        static_cast<size_t>(S), {true, std::numeric_limits<double>::infinity()});
+    out.sample_margin_violation.assign(static_cast<size_t>(S), 0);
+    std::vector<ClearanceRank> sample_best_rank(static_cast<size_t>(S), kWorstInit);
     for (int64_t s = 0; s < S; ++s) {
         out.sample_times[static_cast<size_t>(s)] = sample_time_at(s);
     }
 
-    // Rank confirmed mesh intersections first, then smallest distance (tie-broken by convex margin violation).
-    std::pair<bool, double> best_rank{true, std::numeric_limits<double>::infinity()};
-    auto consider = [&](int64_t sample_idx, int64_t pair_id, double distance,
+    // Rank confirmed mesh intersections first, then margin violations, then smallest margin headroom.
+    ClearanceRank best_rank = kWorstInit;
+    auto consider = [&](int64_t sample_idx, int64_t pair_id, double distance, bool is_self, double req_margin,
                         bool mesh_intersection, double ranking_distance) -> bool {
-        const std::pair<bool, double> rank{!mesh_intersection, ranking_distance};
+        const bool violation = is_margin_violated(distance, req_margin, mesh_intersection);
+        const double headroom = ranking_distance - req_margin;
+        const ClearanceRank rank{!mesh_intersection, !violation, headroom, ranking_distance};
         const size_t su = static_cast<size_t>(sample_idx);
         if (rank < sample_best_rank[su]) {
             sample_best_rank[su] = rank;
             out.sample_min_distances[su] = mesh_intersection ? ranking_distance : distance;
+            out.sample_required_margins[su] = req_margin;
+            out.sample_is_self[su] = is_self ? 1 : 0;
             out.sample_mesh_intersection[su] = mesh_intersection ? 1 : 0;
+            out.sample_margin_violation[su] = violation ? 1 : 0;
         }
         if (rank >= best_rank) return false;
         best_rank = rank;
         out.valid = true;
         out.mesh_intersection = mesh_intersection;
+        out.is_self = is_self;
+        out.margin_violation = violation;
         out.min_distance = distance;
+        out.required_margin = req_margin;
         out.worst_time = out.sample_times[su];
         out.shape_pair = snap.pair_display_name(pair_id);
         out.has_witness = false;
@@ -826,7 +865,9 @@ TrajectorySampledClearanceNative evaluate_trajectory_sampled_clearance(
                 const double distance = std::min(original, convex[0]);
                 const bool intersection = (original == -unlimited);
                 const double rank_dist = intersection ? convex[0] : distance;
-                if (consider(s, p, distance, intersection, rank_dist) && !intersection && distance == convex[0]) {
+                const double req_margin = pair.is_self ? eff_self_m : eff_world_m;
+                if (consider(s, p, distance, pair.is_self, req_margin, intersection, rank_dist) &&
+                    !intersection && distance == convex[0]) {
                     out.witness_a = transform_from(fa).transform(Eigen::Map<const Vec3>(convex + 1));
                     out.witness_b = transform_from(fb).transform(Eigen::Map<const Vec3>(convex + 4));
                     out.has_witness = true;
@@ -848,7 +889,8 @@ TrajectorySampledClearanceNative evaluate_trajectory_sampled_clearance(
                                     bpos[static_cast<size_t>(sphere.body_id)];
                 const double distance = snap.esdf->collision_distance(center) - sphere.radius;
                 if (std::isfinite(distance)) {
-                    consider(s, -static_cast<int64_t>(si + 1), distance, false, distance);
+                    consider(s, -static_cast<int64_t>(si + 1), distance, /*is_self=*/false,
+                             eff_world_m, /*mesh_intersection=*/false, distance);
                 }
             }
         }
@@ -856,7 +898,10 @@ TrajectorySampledClearanceNative evaluate_trajectory_sampled_clearance(
     if (!out.valid) {
         out.sample_times.clear();
         out.sample_min_distances.clear();
+        out.sample_required_margins.clear();
+        out.sample_is_self.clear();
         out.sample_mesh_intersection.clear();
+        out.sample_margin_violation.clear();
     }
     return out;
 }
