@@ -542,6 +542,15 @@ def main():
     assert slider.get_runtime_state()["joint_gains_override"] is None
     slider.set_gains({"position_stiffness": 50.0, "velocity_damping": 5.0})
     assert math.isclose(slider.get_runtime_state()["joint_gains_override"]["position_stiffness"], 50.0, abs_tol=1e-6)
+    # Single-joint reset clears active command and compensate_bias while preserving gain override.
+    slider.set_command({"mode": "position", "target_position": 0.2, "target_effort": 1.0, "compensate_bias": True})
+    slider.reset_runtime_state(0.0, 0.0)
+    reset_state = slider.get_runtime_state()
+    assert reset_state["control_mode"] == "passive"
+    assert reset_state["target_velocity"] == 0.0
+    assert reset_state["target_effort"] == 0.0
+    assert reset_state["compensate_bias"] is False
+    assert math.isclose(reset_state["joint_gains_override"]["position_stiffness"], 50.0, abs_tol=1e-6)
     slider.clear_gains()
     assert slider.get_runtime_state()["joint_gains_override"] is None
 

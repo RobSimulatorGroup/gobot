@@ -1005,6 +1005,7 @@ bool PhysicsWorld::ResetJointStateIn(PhysicsSceneState& scene_state,
     joint_state->target_position = position;
     joint_state->target_velocity = 0.0;
     joint_state->target_effort = 0.0;
+    joint_state->compensate_bias = false;
     last_error_.clear();
     return true;
 }

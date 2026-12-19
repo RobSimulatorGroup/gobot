@@ -174,18 +174,28 @@ RealType JointController::ApplyEffortEnvelope(
         const JointControllerLimits& limits) {
     const RealType scaled_effort = effort *
                                    std::max<RealType>(0.0, actuator_model_.strength_scale);
-    RealType effort_limit = std::max<RealType>(0.0, limits.effort_limit);
-    if (actuator_model_.motor_stall_effort > 0.0) {
-        const RealType motor_limit = actuator_model_.motor_stall_effort *
-                                     (actuator_model_.motor_velocity_limit > 0.0
-                                              ? std::max<RealType>(
-                                                        0.0,
-                                                        1.0 - std::abs(state.velocity) /
-                                                                      actuator_model_.motor_velocity_limit)
-                                              : 1.0);
-        effort_limit = effort_limit > 0.0 ? std::min(effort_limit, motor_limit) : motor_limit;
+    bool has_effort_limit = std::isfinite(limits.effort_limit) && limits.effort_limit > RealType{0.0};
+    RealType effort_limit = has_effort_limit ? limits.effort_limit : RealType{0.0};
+    if (std::isfinite(actuator_model_.motor_stall_effort) &&
+        actuator_model_.motor_stall_effort > RealType{0.0}) {
+        const RealType velocity_factor =
+                (std::isfinite(actuator_model_.motor_velocity_limit) &&
+                 actuator_model_.motor_velocity_limit > RealType{0.0})
+                        ? std::max<RealType>(
+                                  RealType{0.0},
+                                  RealType{1.0} - std::abs(state.velocity) /
+                                                          actuator_model_.motor_velocity_limit)
+                        : RealType{1.0};
+        const RealType motor_limit = actuator_model_.motor_stall_effort * velocity_factor;
+        effort_limit = has_effort_limit ? std::min(effort_limit, motor_limit) : motor_limit;
+        has_effort_limit = true;
     }
-    const RealType result = ClampEffort(scaled_effort, effort_limit);
+    RealType result = scaled_effort;
+    if (has_effort_limit) {
+        result = effort_limit <= RealType{0.0}
+                         ? RealType{0.0}
+                         : ClampValue(scaled_effort, -effort_limit, effort_limit);
+    }
     telemetry_.applied_effort = result;
     telemetry_.effort_saturated = result != scaled_effort;
     return result;

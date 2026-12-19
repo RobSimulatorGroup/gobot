@@ -331,3 +331,76 @@ TEST(TestJointController, validation_rejects_non_finite_and_negative_inputs) {
     gains.position_stiffness = std::numeric_limits<gobot::RealType>::quiet_NaN();
     EXPECT_FALSE(gobot::ValidateJointControllerGains(gains, &error));
 }
+
+TEST(TestJointController, effort_envelope_clamps_to_zero_at_and_above_motor_velocity_limit) {
+    gobot::JointController controller({0.0, 0.0, 0.0, 0.0});
+    gobot::JointActuatorModel model;
+    model.motor_stall_effort = 10.0;
+    model.motor_velocity_limit = 5.0;
+    controller.SetActuatorModel(model);
+
+    gobot::JointControllerLimits limits;
+    limits.effort_limit = 3.0;
+
+    gobot::JointControllerCommand pos_cmd;
+    pos_cmd.mode = gobot::PhysicsJointControlMode::Position;
+    pos_cmd.target_effort = 10.0;
+    pos_cmd.compensate_bias = true;
+
+    // Below motor velocity limit (|v| = 4.9 -> motor_limit = 0.2 < effort_limit = 3.0), both signs.
+    for (gobot::RealType v : {gobot::RealType{4.9}, gobot::RealType{-4.9}}) {
+        gobot::JointControllerState state{0.0, v};
+        EXPECT_NEAR(controller.ComputeEffort(state, pos_cmd, limits, 0.01, 4.0), 0.2, 1e-5);
+        EXPECT_TRUE(controller.GetTelemetry().effort_saturated);
+        EXPECT_NEAR(controller.GetTelemetry().applied_effort, 0.2, 1e-5);
+
+        gobot::JointControllerCommand neg_cmd = pos_cmd;
+        neg_cmd.target_effort = -10.0;
+        EXPECT_NEAR(controller.ComputeEffort(state, neg_cmd, limits, 0.01, -4.0), -0.2, 1e-5);
+        EXPECT_TRUE(controller.GetTelemetry().effort_saturated);
+        EXPECT_NEAR(controller.GetTelemetry().applied_effort, -0.2, 1e-5);
+    }
+
+    // At and above motor velocity limit (|v| >= 5.0 -> dynamic motor_limit == 0.0):
+    // must clamp strictly to 0.0 instead of falling back to unclamped effort (14.0).
+    for (gobot::RealType v : {gobot::RealType{5.0}, gobot::RealType{-5.0},
+                              gobot::RealType{6.0}, gobot::RealType{-6.0}}) {
+        gobot::JointControllerState state{0.0, v};
+        EXPECT_DOUBLE_EQ(controller.ComputeEffort(state, pos_cmd, limits, 0.01, 4.0), 0.0);
+        EXPECT_TRUE(controller.GetTelemetry().effort_saturated);
+        EXPECT_DOUBLE_EQ(controller.GetTelemetry().applied_effort, 0.0);
+
+        gobot::JointControllerCommand neg_cmd = pos_cmd;
+        neg_cmd.target_effort = -10.0;
+        EXPECT_DOUBLE_EQ(controller.ComputeEffort(state, neg_cmd, limits, 0.01, -4.0), 0.0);
+        EXPECT_TRUE(controller.GetTelemetry().effort_saturated);
+        EXPECT_DOUBLE_EQ(controller.GetTelemetry().applied_effort, 0.0);
+
+        // Zero requested effort at zero dynamic envelope is not saturated.
+        gobot::JointControllerCommand zero_cmd = pos_cmd;
+        zero_cmd.target_effort = 0.0;
+        EXPECT_DOUBLE_EQ(controller.ComputeEffort(state, zero_cmd, limits, 0.01, 0.0), 0.0);
+        EXPECT_FALSE(controller.GetTelemetry().effort_saturated);
+        EXPECT_DOUBLE_EQ(controller.GetTelemetry().applied_effort, 0.0);
+    }
+
+    // Motor stall limit alone (limits.effort_limit == 0) still enforces zero limit at |v| >= v_max.
+    gobot::JointControllerLimits no_static_limit;
+    EXPECT_DOUBLE_EQ(controller.ComputeEffort({0.0, 5.0}, pos_cmd, no_static_limit, 0.01, 4.0), 0.0);
+    EXPECT_TRUE(controller.GetTelemetry().effort_saturated);
+    EXPECT_DOUBLE_EQ(controller.ComputeEffort({0.0, -6.0}, pos_cmd, no_static_limit, 0.01, 4.0), 0.0);
+    EXPECT_TRUE(controller.GetTelemetry().effort_saturated);
+
+    // Tighter static effort_limit still wins below motor velocity limit.
+    gobot::JointControllerLimits tight_limit;
+    tight_limit.effort_limit = 0.1;
+    EXPECT_NEAR(controller.ComputeEffort({0.0, 4.9}, pos_cmd, tight_limit, 0.01, 4.0), 0.1, CMP_EPSILON);
+    EXPECT_TRUE(controller.GetTelemetry().effort_saturated);
+
+    // Unconfigured limits (both effort_limit == 0 and motor_stall_effort == 0) remain unlimited.
+    gobot::JointController unlimited_controller({0.0, 0.0, 0.0, 0.0});
+    EXPECT_NEAR(unlimited_controller.ComputeEffort({0.0, 6.0}, pos_cmd, no_static_limit, 0.01, 4.0),
+                14.0,
+                CMP_EPSILON);
+    EXPECT_FALSE(unlimited_controller.GetTelemetry().effort_saturated);
+}

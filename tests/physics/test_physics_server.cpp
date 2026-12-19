@@ -3205,7 +3205,25 @@ TEST(TestPhysicsServer, composite_joint_command_gains_legacy_clearing_and_checkp
         EXPECT_NEAR(js.joint_gains_override->position_stiffness, 250.0, CMP_EPSILON);
     }
 
-    // 6. RestoreCompatibleState preserves compensate_bias and joint_gains_override across compatible rebuild.
+    // 6. Single-joint ResetJointState clears active command & compensate_bias while preserving gains override.
+    ASSERT_TRUE(world->ResetJointState("robot", "joint1", 0.15, -0.25)) << world->GetLastError();
+    {
+        const PhysicsJointState& js = world->GetSceneState().robots[0].joints[0];
+        EXPECT_NEAR(js.position, 0.15, CMP_EPSILON);
+        EXPECT_NEAR(js.velocity, -0.25, CMP_EPSILON);
+        EXPECT_EQ(js.control_mode, PhysicsJointControlMode::Passive);
+        EXPECT_NEAR(js.target_position, 0.15, CMP_EPSILON);
+        EXPECT_DOUBLE_EQ(js.target_velocity, 0.0);
+        EXPECT_DOUBLE_EQ(js.target_effort, 0.0);
+        EXPECT_FALSE(js.compensate_bias);
+        ASSERT_TRUE(js.joint_gains_override.has_value());
+        EXPECT_NEAR(js.joint_gains_override->position_stiffness, 250.0, CMP_EPSILON);
+    }
+
+    // Re-restore checkpoint before checking full Reset() + RestoreCompatibleState().
+    ASSERT_TRUE(world->RestoreCheckpoint(cp)) << world->GetLastError();
+
+    // 7. RestoreCompatibleState preserves compensate_bias and joint_gains_override across compatible rebuild.
     const PhysicsSceneState saved = world->GetSceneState();
     world->Reset();
     EXPECT_FALSE(world->GetSceneState().robots[0].joints[0].compensate_bias);
