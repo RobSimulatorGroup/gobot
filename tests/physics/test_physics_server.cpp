@@ -4389,3 +4389,205 @@ TEST(TestPhysicsServer, mujoco_checkpoint_restores_integral_error_after_integral
 
     Object::Delete(robot);
 }
+
+TEST(TestPhysicsServer, mujoco_reset_joint_state_clears_immediate_effort_and_preserves_siblings_and_envs) {
+    using namespace gobot;
+    PhysicsServer physics_server;
+    if (!physics_server.IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    auto make_single_joint_robot = [](const std::string& name,
+                                      JointDriveMode drive_mode,
+                                      RealType initial_position) {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName(name);
+        auto* base = Object::New<Link3D>();
+        base->SetName("base");
+        robot->AddChild(base);
+
+        auto* joint = Object::New<Joint3D>();
+        joint->SetName("hinge");
+        joint->SetJointType(JointType::Revolute);
+        joint->SetParentLink("base");
+        joint->SetChildLink("arm");
+        joint->SetAxis({0.0, 1.0, 0.0});
+        joint->SetLowerLimit(-3.14);
+        joint->SetUpperLimit(3.14);
+        joint->SetJointPosition(initial_position);
+        joint->SetEffortLimit(3.0);
+        joint->SetDriveMode(drive_mode);
+        if (drive_mode == JointDriveMode::Position) {
+            joint->SetDriveStiffness(200.0);
+            joint->SetDriveDamping(15.0);
+        }
+        base->AddChild(joint);
+
+        auto* arm = Object::New<Link3D>();
+        arm->SetName("arm");
+        arm->SetPosition({0.5, 0.0, 0.0});
+        arm->SetHasInertial(true);
+        arm->SetMass(1.5);
+        arm->SetInertiaDiagonal({0.06, 0.06, 0.06});
+        joint->AddChild(arm);
+        return robot;
+    };
+
+    PhysicsWorldSettings zero_g;
+    zero_g.fixed_time_step = 0.002;
+    zero_g.gravity = Vector3::Zero();
+    zero_g.default_joint_gains = {0.0, 0.0, 0.0, 0.0};
+
+    // Part A: Passive, Motor, and Position topologies must NOT leak stale pre-reset effort immediately after ResetJointState.
+    for (JointDriveMode drive_mode :
+         {JointDriveMode::Passive, JointDriveMode::Motor, JointDriveMode::Position}) {
+        auto* robot = make_single_joint_robot("reset_effort_bot", drive_mode, 0.6);
+        Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, zero_g);
+        ASSERT_TRUE(BuildWorldFromScene(world, robot));
+        const RealType fresh_effort_at_06 = world->GetSceneState().robots[0].joints[0].effort;
+
+        if (drive_mode == JointDriveMode::Position) {
+            EXPECT_NEAR(fresh_effort_at_06, -3.0, 1e-4);
+        } else {
+            EXPECT_NEAR(fresh_effort_at_06, 0.0, 1e-6);
+        }
+
+        // Apply +2.0 feedforward effort in unified torque mode and verify it actually takes effect.
+        JointControllerCommand ff_cmd;
+        ff_cmd.mode = PhysicsJointControlMode::Position;
+        ff_cmd.target_position = 0.6;
+        ff_cmd.target_effort = 2.0;
+        ASSERT_TRUE(world->SetJointCommand("reset_effort_bot", "hinge", ff_cmd))
+                << world->GetLastError();
+        ASSERT_TRUE(world->Step(0.002).completed);
+        EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].effort, 2.0, 1e-4);
+        EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].applied_effort, 2.0, 1e-4);
+
+        // Immediately after ResetJointState (BEFORE any subsequent Step):
+        // effort & applied_effort must match a freshly built/reset joint in Passive mode (NO stale 2.0!).
+        ASSERT_TRUE(world->ResetJointState("reset_effort_bot", "hinge", 0.6, 0.0))
+                << world->GetLastError();
+        {
+            const PhysicsJointState& immediate = world->GetSceneState().robots[0].joints[0];
+            EXPECT_EQ(immediate.control_mode, PhysicsJointControlMode::Passive);
+            EXPECT_NEAR(immediate.position, 0.6, 1e-6);
+            EXPECT_NEAR(immediate.velocity, 0.0, 1e-6);
+            EXPECT_NEAR(immediate.effort, fresh_effort_at_06, 1e-4);
+            EXPECT_NEAR(immediate.applied_effort, fresh_effort_at_06, 1e-4);
+        }
+
+        // Next Step in Passive mode matches the immediate post-reset effort consistently.
+        ASSERT_TRUE(world->Step(0.002).completed);
+        EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].effort, fresh_effort_at_06, 1e-4);
+        EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].applied_effort, fresh_effort_at_06, 1e-4);
+
+        // Position topology history-independence: legacy Position (unmuted) -> ResetJointState(0.6, 0.0)
+        // produces the exact same immediate effort (-3.0), and ResetJointState(0.0, 0.0) produces 0.0.
+        if (drive_mode == JointDriveMode::Position) {
+            ASSERT_TRUE(world->SetJointControl(
+                    "reset_effort_bot", "hinge", PhysicsJointControlMode::Position, 1.0));
+            ASSERT_TRUE(world->Step(0.002).completed);
+            EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].effort, 3.0, 1e-4);
+
+            ASSERT_TRUE(world->ResetJointState("reset_effort_bot", "hinge", 0.6, 0.0));
+            EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].effort, -3.0, 1e-4);
+            EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].applied_effort, -3.0, 1e-4);
+
+            ASSERT_TRUE(world->ResetJointState("reset_effort_bot", "hinge", 0.0, 0.0));
+            EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].effort, 0.0, 1e-6);
+            EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].applied_effort, 0.0, 1e-6);
+        }
+
+        Object::Delete(robot);
+    }
+
+    // Part B: Sibling joint isolation — resetting j1 clears ONLY j1's effort, leaving j2's effort intact.
+    {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("two_joint_bot");
+        auto* base = Object::New<Link3D>();
+        base->SetName("base");
+        robot->AddChild(base);
+
+        auto* j1 = Object::New<Joint3D>();
+        j1->SetName("j1");
+        j1->SetJointType(JointType::Revolute);
+        j1->SetParentLink("base");
+        j1->SetChildLink("arm1");
+        j1->SetAxis({0.0, 1.0, 0.0});
+        j1->SetLowerLimit(-3.14);
+        j1->SetUpperLimit(3.14);
+        j1->SetEffortLimit(5.0);
+        j1->SetDriveMode(JointDriveMode::Motor);
+        base->AddChild(j1);
+
+        auto* arm1 = Object::New<Link3D>();
+        arm1->SetName("arm1");
+        arm1->SetPosition({0.3, 0.0, 0.0});
+        arm1->SetHasInertial(true);
+        arm1->SetMass(1.0);
+        arm1->SetInertiaDiagonal({0.04, 0.04, 0.04});
+        j1->AddChild(arm1);
+
+        auto* j2 = Object::New<Joint3D>();
+        j2->SetName("j2");
+        j2->SetJointType(JointType::Revolute);
+        j2->SetParentLink("base");
+        j2->SetChildLink("arm2");
+        j2->SetAxis({0.0, 1.0, 0.0});
+        j2->SetLowerLimit(-3.14);
+        j2->SetUpperLimit(3.14);
+        j2->SetEffortLimit(5.0);
+        j2->SetDriveMode(JointDriveMode::Motor);
+        base->AddChild(j2);
+
+        auto* arm2 = Object::New<Link3D>();
+        arm2->SetName("arm2");
+        arm2->SetPosition({-0.3, 0.0, 0.0});
+        arm2->SetHasInertial(true);
+        arm2->SetMass(1.0);
+        arm2->SetInertiaDiagonal({0.04, 0.04, 0.04});
+        j2->AddChild(arm2);
+
+        Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, zero_g);
+        ASSERT_TRUE(BuildWorldFromScene(world, robot));
+        ASSERT_TRUE(world->SetJointControl("two_joint_bot", "j1", PhysicsJointControlMode::Effort, 2.0));
+        ASSERT_TRUE(world->SetJointControl("two_joint_bot", "j2", PhysicsJointControlMode::Effort, 1.5));
+        ASSERT_TRUE(world->Step(0.002).completed);
+        EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].effort, 2.0, 1e-4);
+        EXPECT_NEAR(world->GetSceneState().robots[0].joints[1].effort, 1.5, 1e-4);
+
+        ASSERT_TRUE(world->ResetJointState("two_joint_bot", "j1", 0.4, 0.0));
+        EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].effort, 0.0, 1e-6);
+        EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].applied_effort, 0.0, 1e-6);
+        EXPECT_NEAR(world->GetSceneState().robots[0].joints[1].effort, 1.5, 1e-4);
+        EXPECT_NEAR(world->GetSceneState().robots[0].joints[1].applied_effort, 1.5, 1e-4);
+
+        Object::Delete(robot);
+    }
+
+    // Part C: Multi-env isolation — ResetEnvironmentJointState(1, ...) clears ONLY env 1 immediately;
+    // env 0 retains its pre-reset effort untouched.
+    {
+        auto* robot = make_single_joint_robot("batch_reset_effort_bot", JointDriveMode::Motor, 0.6);
+        Ref<PhysicsWorld> batch = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, zero_g);
+        ASSERT_TRUE(BuildWorldFromScene(batch, robot));
+        ASSERT_TRUE(batch->ConfigureEnvironmentBatch(2));
+
+        ASSERT_TRUE(batch->SetEnvironmentJointControl(
+                0, "batch_reset_effort_bot", "hinge", PhysicsJointControlMode::Effort, 2.0));
+        ASSERT_TRUE(batch->SetEnvironmentJointControl(
+                1, "batch_reset_effort_bot", "hinge", PhysicsJointControlMode::Effort, 2.0));
+        ASSERT_TRUE(batch->StepEnvironmentBatch(0.002, 1, 2));
+        EXPECT_NEAR(batch->GetEnvironmentState(0)->robots[0].joints[0].effort, 2.0, 1e-4);
+        EXPECT_NEAR(batch->GetEnvironmentState(1)->robots[0].joints[0].effort, 2.0, 1e-4);
+
+        ASSERT_TRUE(batch->ResetEnvironmentJointState(1, "batch_reset_effort_bot", "hinge", 0.6, 0.0));
+        EXPECT_NEAR(batch->GetEnvironmentState(1)->robots[0].joints[0].effort, 0.0, 1e-6);
+        EXPECT_NEAR(batch->GetEnvironmentState(1)->robots[0].joints[0].applied_effort, 0.0, 1e-6);
+        EXPECT_NEAR(batch->GetEnvironmentState(0)->robots[0].joints[0].effort, 2.0, 1e-4);
+        EXPECT_NEAR(batch->GetEnvironmentState(0)->robots[0].joints[0].applied_effort, 2.0, 1e-4);
+
+        Object::Delete(robot);
+    }
+}

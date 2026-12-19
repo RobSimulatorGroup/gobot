@@ -1496,6 +1496,12 @@ JointControllerGains MuJoCoPhysicsWorld::ResolveEffectiveJointGains(
 void MuJoCoPhysicsWorld::ResetJointControllerState(std::size_t environment_index,
                                                    const std::string& robot_name,
                                                    const std::string& joint_name) {
+    mujoco_detail::MuJoCoBatch::Lease runtime_access(
+            batch_runtime_.get(), static_cast<int>(environment_index));
+    const auto* baseline_model = static_cast<const mjModel*>(model_);
+    auto* model = static_cast<mjModel*>(ModelForEnvironment(environment_index));
+    auto* data = static_cast<mjData*>(DataForEnvironment(environment_index));
+
     for (MuJoCoJointBinding& binding : joint_bindings_) {
         if (binding.robot_index >= scene_state_.robots.size()) {
             continue;
@@ -1507,6 +1513,28 @@ void MuJoCoPhysicsWorld::ResetJointControllerState(std::size_t environment_index
         if (robot.joints[binding.joint_index].joint_name == joint_name) {
             if (environment_index < binding.controllers.size()) {
                 binding.controllers[environment_index].Reset();
+            }
+            if (model != nullptr && data != nullptr) {
+                if (binding.joint_type != mjJNT_FREE &&
+                    binding.joint_type != mjJNT_BALL &&
+                    binding.dof_address >= 0 &&
+                    binding.dof_address < model->nv) {
+                    data->qfrc_applied[binding.dof_address] = 0.0;
+                }
+                for (int actuator_id : binding.all_actuator_ids) {
+                    if (actuator_id < 0 || actuator_id >= model->nu) {
+                        continue;
+                    }
+                    if (baseline_model != nullptr) {
+                        RestoreActuatorFromBaseline(baseline_model, model, actuator_id);
+                    }
+                    data->ctrl[actuator_id] = 0.0;
+                    const int act_adr = model->actuator_actadr[actuator_id];
+                    const int act_num = model->actuator_actnum[actuator_id];
+                    if (act_adr >= 0 && act_num > 0 && act_adr + act_num <= model->na) {
+                        mju_zero(data->act + act_adr, act_num);
+                    }
+                }
             }
             return;
         }

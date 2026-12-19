@@ -15,6 +15,13 @@
 
 namespace gobot {
 
+// Joint control mode requested by Gobot controllers.
+// Passive means no Gobot controller override: backends restore native baseline
+// actuator parameters with zero control input (ctrl = 0, qfrc_applied = 0).
+// On MuJoCo worlds with authored native <position> actuators, baseline ctrl = 0
+// still pulls non-zero joint positions toward 0 (matching freshly built/reset
+// worlds). Command Position(target_position = q) to hold a non-zero pose, or
+// Effort(0) to explicitly mute native position actuators and apply zero torque.
 enum class PhysicsJointControlMode {
     Passive,
     Position,

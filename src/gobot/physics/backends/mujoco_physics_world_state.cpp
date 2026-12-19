@@ -51,8 +51,8 @@ bool MuJoCoPhysicsWorld::ResetJointState(const std::string& robot_name,
     }
 
 #ifdef GOBOT_HAS_MUJOCO
-    ResetJointControllerState(0, robot_name, joint_name);
     mujoco_detail::MuJoCoBatch::Lease runtime_access(batch_runtime_.get(), 0);
+    ResetJointControllerState(0, robot_name, joint_name);
     if (ModelForEnvironment(0) && DataForEnvironment(0)) {
         if (!environment_states_.empty()) {
             environment_states_[0] = scene_state_;
@@ -80,12 +80,12 @@ bool MuJoCoPhysicsWorld::ResetEnvironmentJointState(std::size_t environment_inde
     if (!ResetJointStateIn(state, robot_name, joint_name, position, velocity)) {
         return false;
     }
-    ResetJointControllerState(environment_index, robot_name, joint_name);
 
-#ifdef GOBOT_HAS_MUJOCO
+    mujoco_detail::MuJoCoBatch::Lease runtime_access(
+            batch_runtime_.get(), static_cast<int>(environment_index));
+    ResetJointControllerState(environment_index, robot_name, joint_name);
     SyncStateToMuJoCo(environment_index);
     SyncStateFromMuJoCo(environment_index);
-#endif
     last_error_.clear();
     return true;
 #else

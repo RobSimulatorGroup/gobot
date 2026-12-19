@@ -63,9 +63,13 @@ public:
 
     virtual std::size_t ResolveEnvironmentBatchWorkerCount(std::size_t worker_count) const;
 
-    // Resets runtime joint motion and active command state (mode=Passive,
-    // target_position=position, target_velocity=0, target_effort=0,
-    // compensate_bias=false) while preserving per-joint gain overrides until cleared or world reset.
+    // Resets runtime joint motion, active command, controller state, and backend
+    // actuation for this single joint (mode=Passive, target_position=position,
+    // target_velocity=0, target_effort=0, compensate_bias=false; clearing stale
+    // applied forces / actuator controls and restoring baseline actuator gains)
+    // while preserving per-joint gain overrides until cleared or world reset.
+    // Immediate post-reset effort/applied_effort match a freshly built/reset joint
+    // in Passive mode at (position, velocity).
     virtual bool ResetJointState(const std::string& robot_name,
                                  const std::string& joint_name,
                                  RealType position,
