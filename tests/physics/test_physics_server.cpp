@@ -4,10 +4,13 @@
 #include <array>
 #include <cstdint>
 #include <cmath>
+#include <filesystem>
 #include <limits>
 #include <string_view>
 #include <utility>
 
+#include <gobot/core/config/project_setting.hpp>
+#include <gobot/core/io/resource_loader.hpp>
 #include <gobot/physics/physics_server.hpp>
 #include <gobot/physics/physics_scene_compiler.hpp>
 #include <gobot/physics/backends/mujoco_scene_compiler.hpp>
@@ -26,6 +29,7 @@
 #include <gobot/scene/resources/sensor_noise_model.hpp>
 #include <gobot/scene/rigid_body_3d.hpp>
 #include <gobot/scene/robot_3d.hpp>
+#include <gobot/scene/scene_initializer.hpp>
 #include <gobot/scene/sensor_3d.hpp>
 #include <gobot/scene/terrain_3d.hpp>
 
@@ -3238,6 +3242,760 @@ TEST(TestPhysicsServer, composite_joint_command_gains_legacy_clearing_and_checkp
         ASSERT_TRUE(js.joint_gains_override.has_value());
         EXPECT_NEAR(js.joint_gains_override->position_stiffness, 250.0, CMP_EPSILON);
     }
+
+    Object::Delete(robot);
+}
+
+TEST(TestPhysicsServer, mujoco_multi_env_composite_command_gains_isolation_and_checkpoint_roundtrip) {
+    using namespace gobot;
+    PhysicsServer physics_server;
+    if (!physics_server.IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    auto make_pendulum = [](const char* robot_name) {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName(robot_name);
+        auto* base = Object::New<Link3D>();
+        base->SetName("base");
+        robot->AddChild(base);
+
+        auto* joint = Object::New<Joint3D>();
+        joint->SetName("hinge");
+        joint->SetJointType(JointType::Revolute);
+        joint->SetParentLink("base");
+        joint->SetChildLink("arm");
+        joint->SetAxis({0.0, 1.0, 0.0});
+        joint->SetLowerLimit(-3.14);
+        joint->SetUpperLimit(3.14);
+        joint->SetEffortLimit(5.0);
+        joint->SetDriveMode(JointDriveMode::Position);
+        joint->SetDriveStiffness(40.0);
+        joint->SetDriveDamping(4.0);
+        base->AddChild(joint);
+
+        auto* arm = Object::New<Link3D>();
+        arm->SetName("arm");
+        arm->SetPosition({0.45, 0.0, 0.0});
+        arm->SetHasInertial(true);
+        arm->SetMass(1.2);
+        arm->SetInertiaDiagonal({0.05, 0.05, 0.05});
+        joint->AddChild(arm);
+        return robot;
+    };
+
+    PhysicsWorldSettings settings;
+    settings.fixed_time_step = 0.002;
+    settings.gravity = {0.0, 0.0, -9.81};
+    settings.default_joint_gains = {40.0, 4.0, 0.0, 0.0};
+
+    auto* batch_robot = make_pendulum("pendulum");
+    auto* legacy_ref_robot = make_pendulum("pendulum");
+
+    Ref<PhysicsWorld> batch_world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, settings);
+    Ref<PhysicsWorld> legacy_ref = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, settings);
+    ASSERT_TRUE(BuildWorldFromScene(batch_world, batch_robot)) << batch_world->GetLastError();
+    ASSERT_TRUE(BuildWorldFromScene(legacy_ref, legacy_ref_robot)) << legacy_ref->GetLastError();
+    ASSERT_TRUE(batch_world->ConfigureEnvironmentBatch(2)) << batch_world->GetLastError();
+
+    // Env 0 stays in pure legacy single-scalar mode; env 1 runs composite command + per-joint gains + bias compensation.
+    ASSERT_TRUE(batch_world->SetEnvironmentJointControl(0, "pendulum", "hinge", PhysicsJointControlMode::Position, 0.4))
+            << batch_world->GetLastError();
+    ASSERT_TRUE(legacy_ref->SetJointControl("pendulum", "hinge", PhysicsJointControlMode::Position, 0.4))
+            << legacy_ref->GetLastError();
+
+    JointControllerGains env1_gains{160.0, 14.0, 0.0, 0.0};
+    JointControllerCommand env1_cmd;
+    env1_cmd.mode = PhysicsJointControlMode::Position;
+    env1_cmd.target_position = -0.35;
+    env1_cmd.target_velocity = -0.5;
+    env1_cmd.target_effort = 0.75;
+    env1_cmd.compensate_bias = true;
+    ASSERT_TRUE(batch_world->SetEnvironmentJointGains(1, "pendulum", "hinge", env1_gains))
+            << batch_world->GetLastError();
+    ASSERT_TRUE(batch_world->SetEnvironmentJointCommand(1, "pendulum", "hinge", env1_cmd))
+            << batch_world->GetLastError();
+    EXPECT_FALSE(batch_world->SetEnvironmentJointCommand(2, "pendulum", "hinge", env1_cmd));
+    EXPECT_FALSE(batch_world->SetEnvironmentJointGains(2, "pendulum", "hinge", env1_gains));
+    EXPECT_FALSE(batch_world->ClearEnvironmentJointGains(2, "pendulum", "hinge"));
+
+    ASSERT_TRUE(batch_world->StepEnvironmentBatch(0.002, 10, 2)) << batch_world->GetLastError();
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_TRUE(legacy_ref->Step(0.002).completed) << legacy_ref->GetLastError();
+    }
+
+    // Env 0 must remain bit-for-bit identical to the isolated legacy reference world (no cross-env actuator muting).
+    {
+        const PhysicsJointState& env0 = batch_world->GetEnvironmentState(0)->robots[0].joints[0];
+        const PhysicsJointState& ref0 = legacy_ref->GetSceneState().robots[0].joints[0];
+        const PhysicsJointState& env1 = batch_world->GetEnvironmentState(1)->robots[0].joints[0];
+        EXPECT_FLOAT_EQ(env0.position, ref0.position);
+        EXPECT_FLOAT_EQ(env0.velocity, ref0.velocity);
+        EXPECT_FLOAT_EQ(env0.effort, ref0.effort);
+        EXPECT_FALSE(env0.compensate_bias);
+        EXPECT_FALSE(env0.joint_gains_override.has_value());
+
+        EXPECT_TRUE(env1.compensate_bias);
+        ASSERT_TRUE(env1.joint_gains_override.has_value());
+        EXPECT_NEAR(env1.joint_gains_override->position_stiffness, 160.0, CMP_EPSILON);
+        EXPECT_LE(std::abs(env1.effort), 5.0 + 1e-5);
+        EXPECT_GT(std::abs(env1.position - env0.position), 1e-3);
+    }
+
+    // Capture checkpoint, advance to get expected post-checkpoint rollout, mutate both envs,
+    // then test partial RestoreCheckpoint({1}) preserves env 0 while restoring env 1 bit-exactly.
+    const Ref<PhysicsRuntimeCheckpoint> cp = batch_world->CaptureCheckpoint();
+    ASSERT_TRUE(cp.IsValid());
+
+    ASSERT_TRUE(batch_world->StepEnvironmentBatch(0.002, 5, 2)) << batch_world->GetLastError();
+    const PhysicsJointState expected_env1_after_5 = batch_world->GetEnvironmentState(1)->robots[0].joints[0];
+
+    // Mutate both env 0 (new command) and env 1 (clear gains + legacy mode + step).
+    ASSERT_TRUE(batch_world->SetEnvironmentJointControl(0, "pendulum", "hinge", PhysicsJointControlMode::Position, -0.8));
+    ASSERT_TRUE(batch_world->ClearEnvironmentJointGains(1, "pendulum", "hinge"));
+    ASSERT_TRUE(batch_world->SetEnvironmentJointControl(1, "pendulum", "hinge", PhysicsJointControlMode::Position, 0.9));
+    ASSERT_TRUE(batch_world->StepEnvironment(1, 0.002));
+
+    ASSERT_TRUE(batch_world->RestoreCheckpoint(cp, {1})) << batch_world->GetLastError();
+    // Env 0's post-checkpoint target (-0.8) must NOT be clobbered by partial restore of env 1.
+    EXPECT_NEAR(batch_world->GetEnvironmentState(0)->robots[0].joints[0].target_position, -0.8, CMP_EPSILON);
+    // Env 1's gains override & compensate_bias must be restored and replay bit-exact over 5 steps.
+    ASSERT_TRUE(batch_world->GetEnvironmentState(1)->robots[0].joints[0].joint_gains_override.has_value());
+    EXPECT_TRUE(batch_world->GetEnvironmentState(1)->robots[0].joints[0].compensate_bias);
+    for (int i = 0; i < 5; ++i) {
+        ASSERT_TRUE(batch_world->StepEnvironment(1, 0.002)) << batch_world->GetLastError();
+    }
+    {
+        const PhysicsJointState& replayed_env1 = batch_world->GetEnvironmentState(1)->robots[0].joints[0];
+        EXPECT_FLOAT_EQ(replayed_env1.position, expected_env1_after_5.position);
+        EXPECT_FLOAT_EQ(replayed_env1.velocity, expected_env1_after_5.velocity);
+        EXPECT_FLOAT_EQ(replayed_env1.effort, expected_env1_after_5.effort);
+    }
+
+    // ResetEnvironment(1) clears env 1 composite state & restores native actuator gains without affecting env 0.
+    ASSERT_TRUE(batch_world->ResetEnvironment(1)) << batch_world->GetLastError();
+    EXPECT_FALSE(batch_world->GetEnvironmentState(1)->robots[0].joints[0].compensate_bias);
+    EXPECT_FALSE(batch_world->GetEnvironmentState(1)->robots[0].joints[0].joint_gains_override.has_value());
+    EXPECT_NEAR(batch_world->GetEnvironmentState(0)->robots[0].joints[0].target_position, -0.8, CMP_EPSILON);
+
+    Object::Delete(batch_robot);
+    Object::Delete(legacy_ref_robot);
+}
+
+TEST(TestPhysicsServer, mujoco_unified_torque_clamping_across_actuator_topologies_and_motor_envelope) {
+    using namespace gobot;
+    PhysicsServer physics_server;
+    if (!physics_server.IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    auto build_single_joint_robot = [](JointDriveMode drive_mode,
+                                       RealType effort_limit,
+                                       RealType drive_stiffness,
+                                       RealType drive_damping,
+                                       RealType ctrl_limit = 0.0,
+                                       RealType motor_stall = 0.0,
+                                       RealType motor_vel_limit = 0.0) {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("clamp_bot");
+        auto* base = Object::New<Link3D>();
+        base->SetName("base");
+        robot->AddChild(base);
+
+        auto* joint = Object::New<Joint3D>();
+        joint->SetName("hinge");
+        joint->SetJointType(JointType::Revolute);
+        joint->SetParentLink("base");
+        joint->SetChildLink("arm");
+        joint->SetAxis({0.0, 1.0, 0.0});
+        joint->SetLowerLimit(-3.14);
+        joint->SetUpperLimit(3.14);
+        joint->SetEffortLimit(effort_limit);
+        joint->SetDriveMode(drive_mode);
+        joint->SetDriveStiffness(drive_stiffness);
+        joint->SetDriveDamping(drive_damping);
+        if (ctrl_limit > 0.0) {
+            joint->SetControlLowerLimit(-ctrl_limit);
+            joint->SetControlUpperLimit(ctrl_limit);
+        }
+        if (motor_stall > 0.0 || motor_vel_limit > 0.0) {
+            auto config = MakeRef<JointActuatorConfig>();
+            config->SetMotorStallEffort(motor_stall);
+            config->SetMotorVelocityLimit(motor_vel_limit);
+            joint->SetActuatorConfig(config);
+        }
+        base->AddChild(joint);
+
+        auto* arm = Object::New<Link3D>();
+        arm->SetName("arm");
+        arm->SetPosition({0.5, 0.0, 0.0});
+        arm->SetHasInertial(true);
+        arm->SetMass(1.5);
+        arm->SetInertiaDiagonal({0.06, 0.06, 0.06});
+        joint->AddChild(arm);
+        return robot;
+    };
+
+    PhysicsWorldSettings settings;
+    settings.fixed_time_step = 0.002;
+    settings.gravity = {0.0, 0.0, -9.81};
+    settings.default_joint_gains = {50.0, 5.0, 0.0, 0.0};
+
+    // Part 1: Verify actual generalized control force (|qfrc_actuator + qfrc_applied| <= effort_limit)
+    // across Passive, Motor, Motor+tight ctrl_range, Position (high native kp+kd), and Velocity (high native kd).
+    struct TopologyCase {
+        const char* label;
+        JointDriveMode mode;
+        RealType effort_limit;
+        RealType kp;
+        RealType kd;
+        RealType ctrl_limit;
+        RealType expected_cap;
+    };
+    const std::array<TopologyCase, 5> cases{{
+            {"passive", JointDriveMode::Passive, 3.0, 0.0, 0.0, 0.0, 3.0},
+            {"motor", JointDriveMode::Motor, 3.0, 0.0, 0.0, 0.0, 3.0},
+            {"motor_tight_ctrl", JointDriveMode::Motor, 5.0, 0.0, 0.0, 2.0, 2.0},
+            {"position_with_damping", JointDriveMode::Position, 3.0, 200.0, 15.0, 0.0, 3.0},
+            {"velocity", JointDriveMode::Velocity, 3.0, 0.0, 60.0, 0.0, 3.0},
+    }};
+
+    for (const TopologyCase& tc : cases) {
+        SCOPED_TRACE(tc.label);
+        auto* robot = build_single_joint_robot(tc.mode, tc.effort_limit, tc.kp, tc.kd, tc.ctrl_limit);
+        Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, settings);
+        ASSERT_TRUE(BuildWorldFromScene(world, robot)) << world->GetLastError();
+
+        // Start off-zero so an unmuted native Position/Velocity actuator would inject huge extra torque.
+        ASSERT_TRUE(world->ResetJointState("clamp_bot", "hinge", -0.6, -2.0));
+        ASSERT_TRUE(world->SetJointGains("clamp_bot", "hinge", {400.0, 30.0, 0.0, 0.0})) << world->GetLastError();
+
+        JointControllerCommand pos_cmd;
+        pos_cmd.mode = PhysicsJointControlMode::Position;
+        pos_cmd.target_position = 1.5;
+        pos_cmd.target_velocity = 8.0;
+        pos_cmd.target_effort = 20.0;
+        pos_cmd.compensate_bias = true;
+        ASSERT_TRUE(world->SetJointCommand("clamp_bot", "hinge", pos_cmd)) << world->GetLastError();
+
+        for (int step = 0; step < 5; ++step) {
+            ASSERT_TRUE(world->Step(0.002).completed) << world->GetLastError();
+            const PhysicsJointState& js = world->GetSceneState().robots[0].joints[0];
+            EXPECT_NEAR(js.effort, tc.expected_cap, 1e-4);
+            EXPECT_FLOAT_EQ(js.applied_effort, js.effort);
+            EXPECT_TRUE(js.effort_saturated);
+        }
+
+        // Also check negative saturation.
+        pos_cmd.target_position = -2.0;
+        pos_cmd.target_velocity = -8.0;
+        pos_cmd.target_effort = -20.0;
+        ASSERT_TRUE(world->SetJointCommand("clamp_bot", "hinge", pos_cmd)) << world->GetLastError();
+        ASSERT_TRUE(world->Step(0.002).completed) << world->GetLastError();
+        {
+            const PhysicsJointState& js = world->GetSceneState().robots[0].joints[0];
+            EXPECT_NEAR(js.effort, -tc.expected_cap, 1e-4);
+            EXPECT_FLOAT_EQ(js.applied_effort, js.effort);
+            EXPECT_TRUE(js.effort_saturated);
+        }
+
+        // Cross-mode plain Effort (without gains override or compensate_bias) must also mute
+        // native Position/Velocity actuators so actual effort never doubles past effort_limit.
+        ASSERT_TRUE(world->ClearJointGains("clamp_bot", "hinge"));
+        ASSERT_TRUE(world->ResetJointState("clamp_bot", "hinge", -0.6, -2.0));
+        ASSERT_TRUE(world->SetJointControl("clamp_bot", "hinge", PhysicsJointControlMode::Effort, 20.0));
+        ASSERT_TRUE(world->Step(0.002).completed) << world->GetLastError();
+        {
+            const PhysicsJointState& js = world->GetSceneState().robots[0].joints[0];
+            EXPECT_NEAR(js.effort, tc.expected_cap, 1e-4);
+            EXPECT_FLOAT_EQ(js.applied_effort, js.effort);
+        }
+
+        Object::Delete(robot);
+    }
+
+    // Part 2: Dynamic motor speed-torque envelope inside MuJoCo (v = 4.5 -> 1.0 N*m, v = 5.0/6.0 -> 0.0 N*m)
+    // on a Position-authored joint with native spring/damper explicitly muted.
+    {
+        auto* robot = build_single_joint_robot(
+                JointDriveMode::Position, 5.0, 120.0, 10.0, 0.0, 10.0, 5.0);
+        Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, settings);
+        ASSERT_TRUE(BuildWorldFromScene(world, robot)) << world->GetLastError();
+
+        ASSERT_TRUE(world->SetJointGains("clamp_bot", "hinge", {0.0, 0.0, 0.0, 0.0}));
+        JointControllerCommand cmd;
+        cmd.mode = PhysicsJointControlMode::Position;
+        cmd.target_position = 1.0;
+        cmd.target_effort = 10.0;
+        cmd.compensate_bias = true;
+
+        // v = 4.5 -> motor_limit = 10 * (1 - 4.5/5) = 1.0 < effort_limit = 5.0
+        ASSERT_TRUE(world->ResetJointState("clamp_bot", "hinge", 0.5, 4.5));
+        ASSERT_TRUE(world->SetJointCommand("clamp_bot", "hinge", cmd));
+        ASSERT_TRUE(world->Step(0.002).completed);
+        {
+            const PhysicsJointState& js = world->GetSceneState().robots[0].joints[0];
+            EXPECT_NEAR(js.effort, 1.0, 1e-4);
+            EXPECT_TRUE(js.effort_saturated);
+        }
+
+        // v = 5.0 and v = 6.0 -> motor_limit = 0.0 -> actual generalized control torque must be strictly 0.0!
+        for (RealType v : {RealType{5.0}, RealType{6.0}, RealType{-6.0}}) {
+            ASSERT_TRUE(world->ResetJointState("clamp_bot", "hinge", 0.5, v));
+            ASSERT_TRUE(world->SetJointCommand("clamp_bot", "hinge", cmd));
+            ASSERT_TRUE(world->Step(0.002).completed);
+            const PhysicsJointState& js = world->GetSceneState().robots[0].joints[0];
+            EXPECT_NEAR(js.effort, 0.0, 1e-6);
+            EXPECT_FLOAT_EQ(js.applied_effort, js.effort);
+            EXPECT_TRUE(js.effort_saturated);
+        }
+        Object::Delete(robot);
+    }
+
+    // Part 3: Entering unified mode (muting native Position actuator) then clearing gains & returning
+    // to legacy SetJointControl must restore native actuator baseline gains bit-for-bit.
+    {
+        auto* r_switched = build_single_joint_robot(JointDriveMode::Position, 20.0, 80.0, 6.0);
+        auto* r_fresh = build_single_joint_robot(JointDriveMode::Position, 20.0, 80.0, 6.0);
+        Ref<PhysicsWorld> w_switched = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, settings);
+        Ref<PhysicsWorld> w_fresh = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, settings);
+        ASSERT_TRUE(BuildWorldFromScene(w_switched, r_switched));
+        ASSERT_TRUE(BuildWorldFromScene(w_fresh, r_fresh));
+
+        // Drive w_switched in unified mode (muting native Position actuator).
+        ASSERT_TRUE(w_switched->SetJointGains("clamp_bot", "hinge", {250.0, 20.0, 0.0, 0.0}));
+        JointControllerCommand comp_cmd;
+        comp_cmd.mode = PhysicsJointControlMode::Position;
+        comp_cmd.target_position = 0.8;
+        comp_cmd.target_velocity = 0.5;
+        comp_cmd.compensate_bias = true;
+        ASSERT_TRUE(w_switched->SetJointCommand("clamp_bot", "hinge", comp_cmd));
+        for (int i = 0; i < 5; ++i) {
+            ASSERT_TRUE(w_switched->Step(0.002).completed);
+        }
+
+        // Now exit unified mode WITHOUT calling full world Reset(): clear gains + reset single joint + legacy control.
+        ASSERT_TRUE(w_switched->ClearJointGains("clamp_bot", "hinge"));
+        ASSERT_TRUE(w_switched->ResetJointState("clamp_bot", "hinge", 0.0, 0.0));
+        ASSERT_TRUE(w_switched->SetJointControl("clamp_bot", "hinge", PhysicsJointControlMode::Position, 0.45));
+        ASSERT_TRUE(w_fresh->SetJointControl("clamp_bot", "hinge", PhysicsJointControlMode::Position, 0.45));
+
+        for (int i = 0; i < 20; ++i) {
+            ASSERT_TRUE(w_switched->Step(0.002).completed);
+            ASSERT_TRUE(w_fresh->Step(0.002).completed);
+        }
+        const PhysicsJointState& js_s = w_switched->GetSceneState().robots[0].joints[0];
+        const PhysicsJointState& js_f = w_fresh->GetSceneState().robots[0].joints[0];
+        EXPECT_NEAR(js_s.position, js_f.position, 1e-6);
+        EXPECT_NEAR(js_s.velocity, js_f.velocity, 1e-6);
+        EXPECT_NEAR(js_s.effort, js_f.effort, 1e-5);
+
+        Object::Delete(r_switched);
+        Object::Delete(r_fresh);
+    }
+}
+
+TEST(TestPhysicsServer, mujoco_composite_control_rejects_unsupported_actuator_topologies) {
+    using namespace gobot;
+    PhysicsServer physics_server;
+    if (!physics_server.IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    auto make_robot_with_joint = [](std::function<void(Joint3D*)> configure_joint) {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("bad_topo_bot");
+        auto* base = Object::New<Link3D>();
+        base->SetName("base");
+        robot->AddChild(base);
+
+        auto* joint = Object::New<Joint3D>();
+        joint->SetName("hinge");
+        joint->SetJointType(JointType::Revolute);
+        joint->SetParentLink("base");
+        joint->SetChildLink("arm");
+        joint->SetAxis({0.0, 1.0, 0.0});
+        joint->SetEffortLimit(10.0);
+        configure_joint(joint);
+        base->AddChild(joint);
+
+        auto* arm = Object::New<Link3D>();
+        arm->SetName("arm");
+        arm->SetPosition({0.3, 0.0, 0.0});
+        arm->SetHasInertial(true);
+        arm->SetMass(1.0);
+        arm->SetInertiaDiagonal({0.02, 0.02, 0.02});
+        joint->AddChild(arm);
+        return robot;
+    };
+
+    const std::array<std::pair<const char*, std::function<void(Joint3D*)>>, 5> bad_cases{{
+            {"pure_affine",
+             [](Joint3D* j) {
+                 j->SetDriveMode(JointDriveMode::Passive);
+                 j->SetAffineActuatorEnabled(true);
+                 j->SetAffineActuatorControlGain(15.0);
+                 j->SetAffineActuatorForceOffset(2.0);
+                 j->SetAffineActuatorPositionGain(-10.0);
+                 j->SetAffineActuatorVelocityGain(-1.0);
+             }},
+            {"position_plus_affine",
+             [](Joint3D* j) {
+                 j->SetDriveMode(JointDriveMode::Position);
+                 j->SetDriveStiffness(30.0);
+                 j->SetAffineActuatorEnabled(true);
+                 j->SetAffineActuatorControlGain(10.0);
+                 j->SetAffineActuatorPositionGain(-10.0);
+             }},
+            {"geared_position",
+             [](Joint3D* j) {
+                 j->SetDriveMode(JointDriveMode::Position);
+                 j->SetDriveStiffness(40.0);
+                 j->SetGear({2.0, 0.0, 0.0, 0.0, 0.0, 0.0});
+             }},
+            {"geared_motor",
+             [](Joint3D* j) {
+                 j->SetDriveMode(JointDriveMode::Motor);
+                 j->SetGear({3.0, 0.0, 0.0, 0.0, 0.0, 0.0});
+             }},
+            {"asymmetric_force_range",
+             [](Joint3D* j) {
+                 j->SetDriveMode(JointDriveMode::Position);
+                 j->SetDriveStiffness(40.0);
+                 j->SetForceLowerLimit(-5.0);
+                 j->SetForceUpperLimit(15.0);
+             }},
+    }};
+
+    JointControllerCommand comp_cmd;
+    comp_cmd.mode = PhysicsJointControlMode::Position;
+    comp_cmd.target_position = 0.5;
+    comp_cmd.target_velocity = 0.2;
+    comp_cmd.compensate_bias = true;
+
+    JointControllerCommand bias_only_cmd;
+    bias_only_cmd.mode = PhysicsJointControlMode::Position;
+    bias_only_cmd.target_position = 0.5;
+    bias_only_cmd.compensate_bias = true;
+
+    JointControllerGains override_gains{120.0, 12.0, 0.0, 0.0};
+
+    for (const auto& [label, configure] : bad_cases) {
+        SCOPED_TRACE(label);
+        auto* robot = make_robot_with_joint(configure);
+        Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu);
+        ASSERT_TRUE(BuildWorldFromScene(world, robot)) << world->GetLastError();
+
+        // Legacy scalar control remains allowed on affine/geared topologies.
+        ASSERT_TRUE(world->SetJointControl("bad_topo_bot", "hinge", PhysicsJointControlMode::Position, 0.25))
+                << world->GetLastError();
+
+        // Composite command, bias compensation, and per-joint gain override must all fail without mutating state.
+        EXPECT_FALSE(world->SetJointCommand("bad_topo_bot", "hinge", comp_cmd));
+        EXPECT_FALSE(world->GetLastError().empty());
+        EXPECT_FALSE(world->SetJointCommand("bad_topo_bot", "hinge", bias_only_cmd));
+        EXPECT_FALSE(world->GetLastError().empty());
+        EXPECT_FALSE(world->SetJointGains("bad_topo_bot", "hinge", override_gains));
+        EXPECT_FALSE(world->GetLastError().empty());
+
+        const PhysicsJointState& js = world->GetSceneState().robots[0].joints[0];
+        EXPECT_EQ(js.control_mode, PhysicsJointControlMode::Position);
+        EXPECT_NEAR(js.target_position, 0.25, CMP_EPSILON);
+        EXPECT_DOUBLE_EQ(js.target_velocity, 0.0);
+        EXPECT_DOUBLE_EQ(js.target_effort, 0.0);
+        EXPECT_FALSE(js.compensate_bias);
+        EXPECT_FALSE(js.joint_gains_override.has_value());
+
+        // Legacy-equivalent SetJointCommand (no velocity/effort/bias) stays permitted.
+        JointControllerCommand scalar_cmd;
+        scalar_cmd.mode = PhysicsJointControlMode::Position;
+        scalar_cmd.target_position = 0.3;
+        EXPECT_TRUE(world->SetJointCommand("bad_topo_bot", "hinge", scalar_cmd)) << world->GetLastError();
+
+        Object::Delete(robot);
+    }
+}
+
+TEST(TestPhysicsServer, mujoco_bias_compensation_static_panda_gravity_hold_and_moving_coriolis) {
+    using namespace gobot;
+    PhysicsServer physics_server;
+    if (!physics_server.IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    // Part A: Real 7-DOF Panda static gravity hold using examples/panda_trajopt/panda.jscn.
+    {
+        struct ScopedSceneInit {
+            ScopedSceneInit() { SceneInitializer::Init(); }
+            ~ScopedSceneInit() { SceneInitializer::Destroy(); }
+        } scene_init_guard;
+
+        const std::filesystem::path panda_dir =
+                std::filesystem::path(GOBOT_ROOT_DIR) / "examples" / "panda_trajopt";
+        ASSERT_TRUE(std::filesystem::exists(panda_dir / "panda.jscn"));
+
+        ProjectSettings settings;
+        ASSERT_TRUE(settings.SetProjectPath(panda_dir.string()));
+        ProjectSettings::Scope scope(&settings);
+
+        Ref<Resource> res = ResourceLoader::Load(
+                "res://panda.jscn", "PackedScene", ResourceFormatLoader::CacheMode::Ignore);
+        Ref<PackedScene> packed = dynamic_pointer_cast<PackedScene>(res);
+        ASSERT_TRUE(packed.IsValid());
+        Node* panda_root = packed->Instantiate();
+        ASSERT_NE(panda_root, nullptr);
+
+        PhysicsWorldSettings world_settings;
+        world_settings.fixed_time_step = 0.002;
+        world_settings.gravity = {0.0, 0.0, -9.81};
+        world_settings.default_joint_gains = {0.0, 0.0, 0.0, 0.0};
+
+        Ref<PhysicsWorld> w_comp = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, world_settings);
+        Ref<PhysicsWorld> w_nocomp = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, world_settings);
+        ASSERT_TRUE(BuildWorldFromScene(w_comp, panda_root)) << w_comp->GetLastError();
+        ASSERT_TRUE(BuildWorldFromScene(w_nocomp, panda_root)) << w_nocomp->GetLastError();
+
+        const std::string robot_name = w_comp->GetSceneState().robots[0].name;
+        const std::array<std::string, 7> joint_names{{
+                "panda_joint1", "panda_joint2", "panda_joint3", "panda_joint4",
+                "panda_joint5", "panda_joint6", "panda_joint7",
+        }};
+        // Outstretched non-singular pose with large gravitational torque on joints 2, 4, and 6.
+        const std::array<RealType, 7> hold_q{{0.0, -0.5, 0.0, -2.0, 0.0, 1.5, 0.785}};
+        const std::array<RealType, 7> effort_limits{{87.0, 87.0, 87.0, 87.0, 12.0, 12.0, 12.0}};
+        const JointControllerGains soft_gains{40.0, 8.0, 0.0, 0.0};
+
+        for (std::size_t i = 0; i < joint_names.size(); ++i) {
+            ASSERT_TRUE(w_comp->ResetJointState(robot_name, joint_names[i], hold_q[i], 0.0));
+            ASSERT_TRUE(w_nocomp->ResetJointState(robot_name, joint_names[i], hold_q[i], 0.0));
+            ASSERT_TRUE(w_comp->SetJointGains(robot_name, joint_names[i], soft_gains))
+                    << w_comp->GetLastError();
+            ASSERT_TRUE(w_nocomp->SetJointGains(robot_name, joint_names[i], soft_gains))
+                    << w_nocomp->GetLastError();
+
+            JointControllerCommand cmd;
+            cmd.mode = PhysicsJointControlMode::Position;
+            cmd.target_position = hold_q[i];
+            cmd.compensate_bias = true;
+            ASSERT_TRUE(w_comp->SetJointCommand(robot_name, joint_names[i], cmd))
+                    << w_comp->GetLastError();
+            cmd.compensate_bias = false;
+            ASSERT_TRUE(w_nocomp->SetJointCommand(robot_name, joint_names[i], cmd))
+                    << w_nocomp->GetLastError();
+        }
+
+        // Hold for 0.5 s (250 steps at 500 Hz).
+        for (int step = 0; step < 250; ++step) {
+            ASSERT_TRUE(w_comp->Step(0.002).completed) << w_comp->GetLastError();
+            ASSERT_TRUE(w_nocomp->Step(0.002).completed) << w_nocomp->GetLastError();
+            for (std::size_t i = 0; i < joint_names.size(); ++i) {
+                const PhysicsJointState* js = nullptr;
+                for (const auto& j : w_comp->GetSceneState().robots[0].joints) {
+                    if (j.joint_name == joint_names[i]) {
+                        js = &j;
+                        break;
+                    }
+                }
+                ASSERT_NE(js, nullptr);
+                EXPECT_LE(std::abs(js->effort), effort_limits[i] + 1e-4);
+            }
+        }
+
+        RealType max_droop_comp = 0.0;
+        RealType max_droop_nocomp = 0.0;
+        for (std::size_t i = 0; i < joint_names.size(); ++i) {
+            for (const auto& j : w_comp->GetSceneState().robots[0].joints) {
+                if (j.joint_name == joint_names[i]) {
+                    max_droop_comp = std::max(max_droop_comp, std::abs(j.position - hold_q[i]));
+                }
+            }
+            for (const auto& j : w_nocomp->GetSceneState().robots[0].joints) {
+                if (j.joint_name == joint_names[i]) {
+                    max_droop_nocomp = std::max(max_droop_nocomp, std::abs(j.position - hold_q[i]));
+                }
+            }
+        }
+        EXPECT_LT(max_droop_comp, 0.005) << "Panda static hold droop with compensate_bias exceeded 0.005 rad";
+        EXPECT_GT(max_droop_nocomp, 0.05) << "Expected substantial gravity droop without compensate_bias";
+
+        Object::Delete(panda_root);
+    }
+
+    // Part B: Moving-state Coriolis/centrifugal mj_rne compensation (zero gravity, 2-link planar arm).
+    // Verifies mj_rne preserves qvel and cancels centrifugal coupling torque when joint1 spins.
+    {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("planar2");
+        auto* base = Object::New<Link3D>();
+        base->SetName("base");
+        robot->AddChild(base);
+
+        auto* j1 = Object::New<Joint3D>();
+        j1->SetName("j1");
+        j1->SetJointType(JointType::Revolute);
+        j1->SetParentLink("base");
+        j1->SetChildLink("link1");
+        j1->SetAxis({0.0, 0.0, 1.0});
+        j1->SetEffortLimit(100.0);
+        base->AddChild(j1);
+
+        auto* link1 = Object::New<Link3D>();
+        link1->SetName("link1");
+        link1->SetPosition({0.5, 0.0, 0.0});
+        link1->SetHasInertial(true);
+        link1->SetMass(1.0);
+        link1->SetInertiaDiagonal({0.02, 0.02, 0.02});
+        j1->AddChild(link1);
+
+        auto* j2 = Object::New<Joint3D>();
+        j2->SetName("j2");
+        j2->SetJointType(JointType::Revolute);
+        j2->SetParentLink("link1");
+        j2->SetChildLink("link2");
+        j2->SetPosition({0.5, 0.0, 0.0});
+        j2->SetAxis({0.0, 0.0, 1.0});
+        j2->SetEffortLimit(100.0);
+        link1->AddChild(j2);
+
+        auto* link2 = Object::New<Link3D>();
+        link2->SetName("link2");
+        link2->SetPosition({0.5, 0.0, 0.0});
+        link2->SetHasInertial(true);
+        link2->SetMass(2.0);
+        link2->SetInertiaDiagonal({0.02, 0.02, 0.02});
+        j2->AddChild(link2);
+
+        PhysicsWorldSettings zero_g;
+        zero_g.fixed_time_step = 0.002;
+        zero_g.gravity = Vector3::Zero();
+        zero_g.default_joint_gains = {0.0, 0.0, 0.0, 0.0};
+
+        Ref<PhysicsWorld> w_comp = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, zero_g);
+        Ref<PhysicsWorld> w_nocomp = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, zero_g);
+        ASSERT_TRUE(BuildWorldFromScene(w_comp, robot));
+        ASSERT_TRUE(BuildWorldFromScene(w_nocomp, robot));
+
+        // First confirm bias effort at rest (qvel == 0) in zero gravity is strictly 0.
+        ASSERT_TRUE(w_comp->ResetJointState("planar2", "j1", 0.0, 0.0));
+        ASSERT_TRUE(w_comp->ResetJointState("planar2", "j2", 1.5707963, 0.0));
+        JointControllerCommand zero_effort_bias;
+        zero_effort_bias.mode = PhysicsJointControlMode::Effort;
+        zero_effort_bias.target_effort = 0.0;
+        zero_effort_bias.compensate_bias = true;
+        ASSERT_TRUE(w_comp->SetJointCommand("planar2", "j1", zero_effort_bias));
+        ASSERT_TRUE(w_comp->SetJointCommand("planar2", "j2", zero_effort_bias));
+        ASSERT_TRUE(w_comp->Step(0.002).completed);
+        EXPECT_NEAR(w_comp->GetSceneState().robots[0].joints[1].effort, 0.0, 1e-6);
+
+        // Now spin j1 at 4.0 rad/s with j2 bent at pi/2: centrifugal bias torque on j2 is non-zero!
+        ASSERT_TRUE(w_comp->ResetJointState("planar2", "j1", 0.0, 4.0));
+        ASSERT_TRUE(w_comp->ResetJointState("planar2", "j2", 1.5707963, 0.0));
+        ASSERT_TRUE(w_nocomp->ResetJointState("planar2", "j1", 0.0, 4.0));
+        ASSERT_TRUE(w_nocomp->ResetJointState("planar2", "j2", 1.5707963, 0.0));
+
+        ASSERT_TRUE(w_comp->SetJointCommand("planar2", "j1", zero_effort_bias));
+        ASSERT_TRUE(w_comp->SetJointCommand("planar2", "j2", zero_effort_bias));
+        JointControllerCommand zero_effort_nobias = zero_effort_bias;
+        zero_effort_nobias.compensate_bias = false;
+        ASSERT_TRUE(w_nocomp->SetJointCommand("planar2", "j1", zero_effort_nobias));
+        ASSERT_TRUE(w_nocomp->SetJointCommand("planar2", "j2", zero_effort_nobias));
+
+        for (int step = 0; step < 15; ++step) {
+            ASSERT_TRUE(w_comp->Step(0.002).completed);
+            ASSERT_TRUE(w_nocomp->Step(0.002).completed);
+        }
+
+        const PhysicsJointState& j1_comp = w_comp->GetSceneState().robots[0].joints[0];
+        const PhysicsJointState& j2_comp = w_comp->GetSceneState().robots[0].joints[1];
+        const PhysicsJointState& j2_nocomp = w_nocomp->GetSceneState().robots[0].joints[1];
+
+        // Spinning velocity qvel on j1 is preserved (not zeroed by mj_rne), j2 receives non-zero
+        // centrifugal bias compensation torque, and j2 stays at pi/2 instead of flinging outward!
+        EXPECT_NEAR(j1_comp.velocity, 4.0, 1e-3);
+        EXPECT_GT(std::abs(j2_comp.effort), 1.0);
+        EXPECT_NEAR(j2_nocomp.effort, 0.0, 1e-6);
+        EXPECT_LT(std::abs(j2_comp.position - 1.5707963), 1e-3);
+        EXPECT_GT(std::abs(j2_nocomp.position - 1.5707963), 0.01);
+
+        Object::Delete(robot);
+    }
+}
+
+TEST(TestPhysicsServer, mujoco_velocity_and_torque_feedforward_improve_tracking) {
+    using namespace gobot;
+    PhysicsServer physics_server;
+    if (!physics_server.IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("ff_bot");
+    auto* base = Object::New<Link3D>();
+    base->SetName("base");
+    robot->AddChild(base);
+
+    auto* joint = Object::New<Joint3D>();
+    joint->SetName("hinge");
+    joint->SetJointType(JointType::Revolute);
+    joint->SetParentLink("base");
+    joint->SetChildLink("arm");
+    joint->SetAxis({0.0, 1.0, 0.0});
+    joint->SetEffortLimit(50.0);
+    joint->SetDriveMode(JointDriveMode::Position);
+    joint->SetDriveStiffness(60.0);
+    joint->SetDriveDamping(12.0);
+    base->AddChild(joint);
+
+    auto* arm = Object::New<Link3D>();
+    arm->SetName("arm");
+    arm->SetPosition({0.35, 0.0, 0.0});
+    arm->SetHasInertial(true);
+    arm->SetMass(1.0);
+    arm->SetInertiaDiagonal({0.03, 0.03, 0.03});
+    joint->AddChild(arm);
+
+    PhysicsWorldSettings settings;
+    settings.fixed_time_step = 0.002;
+    settings.gravity = {0.0, 0.0, -9.81};
+
+    Ref<PhysicsWorld> w_pd = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, settings);
+    Ref<PhysicsWorld> w_ff = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, settings);
+    ASSERT_TRUE(BuildWorldFromScene(w_pd, robot));
+    ASSERT_TRUE(BuildWorldFromScene(w_ff, robot));
+
+    const JointControllerGains gains{60.0, 12.0, 0.0, 0.0};
+    ASSERT_TRUE(w_pd->SetJointGains("ff_bot", "hinge", gains));
+    ASSERT_TRUE(w_ff->SetJointGains("ff_bot", "hinge", gains));
+
+    // Track a smooth sinusoidal trajectory q_d(t) = 0.5 * (1 - cos(w*t)), qd_d(t) = 0.5 * w * sin(w*t).
+    constexpr RealType dt = 0.002;
+    constexpr RealType omega = 3.0;
+    RealType peak_err_pd = 0.0;
+    RealType peak_err_ff = 0.0;
+    for (int step = 0; step < 250; ++step) {
+        const RealType t = static_cast<RealType>(step) * dt;
+        const RealType q_d = 0.5 * (1.0 - std::cos(omega * t));
+        const RealType qd_d = 0.5 * omega * std::sin(omega * t);
+
+        JointControllerCommand pd_cmd;
+        pd_cmd.mode = PhysicsJointControlMode::Position;
+        pd_cmd.target_position = q_d;
+        pd_cmd.compensate_bias = true;
+        ASSERT_TRUE(w_pd->SetJointCommand("ff_bot", "hinge", pd_cmd));
+
+        JointControllerCommand ff_cmd = pd_cmd;
+        ff_cmd.target_velocity = qd_d;
+        ASSERT_TRUE(w_ff->SetJointCommand("ff_bot", "hinge", ff_cmd));
+
+        ASSERT_TRUE(w_pd->Step(dt).completed);
+        ASSERT_TRUE(w_ff->Step(dt).completed);
+
+        const RealType q_next = 0.5 * (1.0 - std::cos(omega * (t + dt)));
+        peak_err_pd = std::max(peak_err_pd, std::abs(w_pd->GetSceneState().robots[0].joints[0].position - q_next));
+        peak_err_ff = std::max(peak_err_ff, std::abs(w_ff->GetSceneState().robots[0].joints[0].position - q_next));
+    }
+    // Velocity feedforward eliminates the kd*qd_d drag lag, cutting peak tracking error by >3x.
+    EXPECT_LT(peak_err_ff, peak_err_pd * 0.35);
 
     Object::Delete(robot);
 }

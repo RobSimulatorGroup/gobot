@@ -336,6 +336,8 @@ target_compile_definitions(test_python_script_runner PRIVATE
         GOBOT_TEST_PYTHON_EXECUTABLE="${GOBOT_TEST_BASE_PYTHON_EXECUTABLE}")
 add_dependencies(test_python_script_runner gobot_python)
 package_add_test(test_physics_server physics/test_physics_server.cpp)
+target_compile_definitions(test_physics_server PRIVATE
+        GOBOT_ROOT_DIR="${PROJECT_SOURCE_DIR}")
 package_add_test(test_joint_controller physics/test_joint_controller.cpp)
 package_add_test(test_ipc_scene_compiler physics/test_ipc_scene_compiler.cpp)
 

@@ -130,6 +130,90 @@ bool LooksLikeCustomAffineActuator(const mjModel* model, int actuator_id) {
            !LooksLikeVelocityActuator(model, actuator_id);
 }
 
+bool HasUnitGearVector(const std::vector<RealType>& gear) {
+    if (gear.empty()) {
+        return true;
+    }
+    if (!std::isfinite(gear[0]) || std::abs(gear[0] - RealType{1.0}) > RealType{1.0e-6}) {
+        return false;
+    }
+    for (std::size_t i = 1; i < std::min<std::size_t>(gear.size(), 6); ++i) {
+        if (!std::isfinite(gear[i]) || std::abs(gear[i]) > RealType{1.0e-6}) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool HasUnitMuJoCoActuatorGear(const mjModel* model, int actuator_id) {
+    const mjtNum* gear = model->actuator_gear + 6 * actuator_id;
+    return std::isfinite(gear[0]) && std::abs(gear[0] - 1.0) <= 1.0e-6 &&
+           std::isfinite(gear[1]) && std::abs(gear[1]) <= 1.0e-6 &&
+           std::isfinite(gear[2]) && std::abs(gear[2]) <= 1.0e-6 &&
+           std::isfinite(gear[3]) && std::abs(gear[3]) <= 1.0e-6 &&
+           std::isfinite(gear[4]) && std::abs(gear[4]) <= 1.0e-6 &&
+           std::isfinite(gear[5]) && std::abs(gear[5]) <= 1.0e-6;
+}
+
+bool IsSymmetricPositiveRange(mjtNum lower, mjtNum upper) {
+    return std::isfinite(lower) && std::isfinite(upper) &&
+           upper > lower &&
+           upper > 0.0 &&
+           std::abs(lower + upper) <= std::max<mjtNum>(1.0, upper) * 1.0e-6;
+}
+
+bool HasZeroHigherParams(const mjtNum* params, int start, int count) {
+    for (int i = start; i < count; ++i) {
+        if (!std::isfinite(params[i]) || std::abs(params[i]) > kMuJoCoActuatorEpsilon) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsStandardUnitMotorActuator(const mjModel* model, int actuator_id) {
+    const mjtNum* gain = model->actuator_gainprm + mjNGAIN * actuator_id;
+    return !EndsWith(GetMuJoCoName(model, mjOBJ_ACTUATOR, actuator_id), "_affine") &&
+           model->actuator_dyntype[actuator_id] == mjDYN_NONE &&
+           model->actuator_gaintype[actuator_id] == mjGAIN_FIXED &&
+           model->actuator_biastype[actuator_id] == mjBIAS_NONE &&
+           std::isfinite(gain[0]) &&
+           std::abs(gain[0] - 1.0) <= 1.0e-6 &&
+           HasZeroHigherParams(gain, 1, mjNGAIN);
+}
+
+bool IsStandardMutablePositionActuator(const mjModel* model, int actuator_id) {
+    const mjtNum* gain = model->actuator_gainprm + mjNGAIN * actuator_id;
+    const mjtNum* bias = model->actuator_biasprm + mjNBIAS * actuator_id;
+    return !EndsWith(GetMuJoCoName(model, mjOBJ_ACTUATOR, actuator_id), "_affine") &&
+           model->actuator_dyntype[actuator_id] == mjDYN_NONE &&
+           model->actuator_gaintype[actuator_id] == mjGAIN_FIXED &&
+           model->actuator_biastype[actuator_id] == mjBIAS_AFFINE &&
+           std::isfinite(gain[0]) && gain[0] >= -kMuJoCoActuatorEpsilon &&
+           std::isfinite(bias[0]) && std::abs(bias[0]) <= kMuJoCoActuatorEpsilon &&
+           std::isfinite(bias[1]) &&
+           std::abs(gain[0] + bias[1]) <= std::max<mjtNum>(1.0, std::abs(gain[0])) * 1.0e-6 &&
+           std::isfinite(bias[2]) && bias[2] <= kMuJoCoActuatorEpsilon &&
+           HasZeroHigherParams(gain, 1, mjNGAIN) &&
+           HasZeroHigherParams(bias, 3, mjNBIAS);
+}
+
+bool IsStandardMutableVelocityActuator(const mjModel* model, int actuator_id) {
+    const mjtNum* gain = model->actuator_gainprm + mjNGAIN * actuator_id;
+    const mjtNum* bias = model->actuator_biasprm + mjNBIAS * actuator_id;
+    return !EndsWith(GetMuJoCoName(model, mjOBJ_ACTUATOR, actuator_id), "_affine") &&
+           model->actuator_dyntype[actuator_id] == mjDYN_NONE &&
+           model->actuator_gaintype[actuator_id] == mjGAIN_FIXED &&
+           model->actuator_biastype[actuator_id] == mjBIAS_AFFINE &&
+           std::isfinite(gain[0]) && gain[0] >= -kMuJoCoActuatorEpsilon &&
+           std::isfinite(bias[0]) && std::abs(bias[0]) <= kMuJoCoActuatorEpsilon &&
+           std::isfinite(bias[1]) && std::abs(bias[1]) <= kMuJoCoActuatorEpsilon &&
+           std::isfinite(bias[2]) &&
+           std::abs(gain[0] + bias[2]) <= std::max<mjtNum>(1.0, std::abs(gain[0])) * 1.0e-6 &&
+           HasZeroHigherParams(gain, 1, mjNGAIN) &&
+           HasZeroHigherParams(bias, 3, mjNBIAS);
+}
+
 MuJoCoJointActuatorIds FindActuatorsForJoint(const mjModel* model, int joint_id, const std::string& joint_name) {
     MuJoCoJointActuatorIds ids;
     if (!model || joint_id < 0) {
@@ -439,6 +523,28 @@ bool MuJoCoPhysicsWorld::RestoreCompatibleState(const PhysicsSceneState& previou
     }
 
 #ifdef GOBOT_HAS_MUJOCO
+    for (const MuJoCoJointBinding& binding : joint_bindings_) {
+        if (binding.supports_unified_torque_control ||
+            binding.robot_index >= scene_state_.robots.size()) {
+            continue;
+        }
+        PhysicsRobotState& robot_state = scene_state_.robots[binding.robot_index];
+        if (binding.joint_index >= robot_state.joints.size()) {
+            continue;
+        }
+        PhysicsJointState& joint_state = robot_state.joints[binding.joint_index];
+        if (RequiresUnifiedTorqueControl(joint_state)) {
+            joint_state.compensate_bias = false;
+            joint_state.joint_gains_override.reset();
+            if (joint_state.control_mode == PhysicsJointControlMode::Position) {
+                joint_state.target_velocity = 0.0;
+                joint_state.target_effort = 0.0;
+            } else if (joint_state.control_mode == PhysicsJointControlMode::Velocity) {
+                joint_state.target_effort = 0.0;
+            }
+        }
+    }
+
     mujoco_detail::MuJoCoBatch::Lease runtime_access(batch_runtime_.get(), 0);
     if (ModelForEnvironment(0) && DataForEnvironment(0)) {
         if (!environment_states_.empty()) {
@@ -624,7 +730,9 @@ bool MuJoCoPhysicsWorld::RestoreCheckpoint(
     if (resolved_indices.size() == environment_count) {
         external_forces_ = checkpoint->external_forces_;
     }
-    if (!environment_states_.empty()) {
+    if (!environment_states_.empty() &&
+        std::find(resolved_indices.begin(), resolved_indices.end(), std::size_t{0}) !=
+                resolved_indices.end()) {
         scene_state_ = environment_states_.front();
     }
     last_error_.clear();
@@ -1073,6 +1181,11 @@ void MuJoCoPhysicsWorld::BuildJointBindings() {
             binding.robot_index = robot_index;
             binding.joint_index = joint_index;
             binding.mujoco_joint_id = joint_id;
+            for (int actuator_id = 0; actuator_id < model->nu; ++actuator_id) {
+                if (IsActuatorForJoint(model, actuator_id, joint_id)) {
+                    binding.all_actuator_ids.push_back(actuator_id);
+                }
+            }
             const MuJoCoJointActuatorIds actuator_ids = FindActuatorsForJoint(model, joint_id, joint_name);
             binding.motor_actuator_id = actuator_ids.motor;
             binding.position_actuator_id = actuator_ids.position;
@@ -1102,7 +1215,90 @@ void MuJoCoPhysicsWorld::BuildJointBindings() {
             if (binding.dof_address >= 0 && binding.dof_address < model->nv) {
                 binding.passive_damping = static_cast<RealType>(model->dof_damping[binding.dof_address]);
             }
-            joint_bindings_.emplace_back(binding);
+
+            // Classify actuator topology compatibility for unified composite torque control.
+            binding.supports_unified_torque_control = true;
+            const auto reject_unified = [&](const std::string& reason) {
+                binding.supports_unified_torque_control = false;
+                if (binding.unified_torque_control_error.empty()) {
+                    binding.unified_torque_control_error = fmt::format(
+                            "Joint '{}::{}' does not support unified composite torque control: {}",
+                            robot_state.name,
+                            joint_state.joint_name,
+                            reason);
+                }
+            };
+            if (binding.joint_type != mjJNT_HINGE && binding.joint_type != mjJNT_SLIDE) {
+                reject_unified("only 1-DOF revolute and prismatic joints are supported.");
+            } else if (binding.dof_address < 0 || binding.dof_address >= model->nv ||
+                       binding.qpos_address < 0 || binding.qpos_address >= model->nq) {
+                reject_unified("joint has no valid 1-DOF generalized coordinate.");
+            }
+            const PhysicsJointSnapshot* joint_snapshot =
+                    (robot_index < scene_snapshot_.robots.size() &&
+                     joint_index < scene_snapshot_.robots[robot_index].joints.size())
+                            ? &scene_snapshot_.robots[robot_index].joints[joint_index]
+                            : nullptr;
+            if (joint_snapshot != nullptr) {
+                if (joint_snapshot->affine_actuator_enabled) {
+                    reject_unified("affine native actuators are not supported.");
+                }
+                if (!HasUnitGearVector(joint_snapshot->gear)) {
+                    reject_unified("non-unit actuator gear is not supported.");
+                }
+                if (joint_snapshot->force_upper_limit > joint_snapshot->force_lower_limit &&
+                    !IsSymmetricPositiveRange(joint_snapshot->force_lower_limit,
+                                              joint_snapshot->force_upper_limit)) {
+                    reject_unified("asymmetric joint force limits are not supported.");
+                }
+            }
+            if (model->jnt_actfrclimited[joint_id] &&
+                !IsSymmetricPositiveRange(model->jnt_actfrcrange[2 * joint_id + 0],
+                                          model->jnt_actfrcrange[2 * joint_id + 1])) {
+                reject_unified("asymmetric joint actuator force limits are not supported.");
+            }
+            for (int actuator_id : binding.all_actuator_ids) {
+                if (model->actuator_trntype[actuator_id] != mjTRN_JOINT) {
+                    reject_unified("non-joint actuator transmission is not supported.");
+                    break;
+                }
+                if (model->actuator_dyntype[actuator_id] != mjDYN_NONE) {
+                    reject_unified("stateful actuator dynamics are not supported.");
+                    break;
+                }
+                if (!HasUnitMuJoCoActuatorGear(model, actuator_id)) {
+                    reject_unified("non-unit native actuator gear is not supported.");
+                    break;
+                }
+                const bool is_std_motor =
+                        actuator_id == binding.motor_actuator_id &&
+                        IsStandardUnitMotorActuator(model, actuator_id);
+                const bool is_std_position =
+                        actuator_id == binding.position_actuator_id &&
+                        IsStandardMutablePositionActuator(model, actuator_id);
+                const bool is_std_velocity =
+                        actuator_id == binding.velocity_actuator_id &&
+                        IsStandardMutableVelocityActuator(model, actuator_id);
+                if (!is_std_motor && !is_std_position && !is_std_velocity) {
+                    reject_unified("non-standard or affine native actuator topology is not supported.");
+                    break;
+                }
+                if (is_std_motor) {
+                    if (model->actuator_forcelimited[actuator_id] &&
+                        !IsSymmetricPositiveRange(model->actuator_forcerange[2 * actuator_id + 0],
+                                                  model->actuator_forcerange[2 * actuator_id + 1])) {
+                        reject_unified("asymmetric motor actuator force limits are not supported.");
+                        break;
+                    }
+                    if (model->actuator_ctrllimited[actuator_id] &&
+                        !IsSymmetricPositiveRange(model->actuator_ctrlrange[2 * actuator_id + 0],
+                                                  model->actuator_ctrlrange[2 * actuator_id + 1])) {
+                        reject_unified("asymmetric motor actuator control limits are not supported.");
+                        break;
+                    }
+                }
+            }
+            joint_bindings_.emplace_back(std::move(binding));
         }
     }
 
@@ -1204,6 +1400,53 @@ std::string MuJoCoPhysicsWorld::GetRobotPrefix(std::size_t robot_index) const {
     }
 
     return {};
+}
+
+const MuJoCoPhysicsWorld::MuJoCoJointBinding* MuJoCoPhysicsWorld::FindJointBinding(
+        const std::string& robot_name,
+        const std::string& joint_name) const {
+    for (const MuJoCoJointBinding& binding : joint_bindings_) {
+        if (binding.robot_index >= scene_state_.robots.size()) {
+            continue;
+        }
+        const PhysicsRobotState& robot = scene_state_.robots[binding.robot_index];
+        if (robot.name != robot_name || binding.joint_index >= robot.joints.size()) {
+            continue;
+        }
+        if (robot.joints[binding.joint_index].joint_name == joint_name) {
+            return &binding;
+        }
+    }
+    return nullptr;
+}
+
+bool MuJoCoPhysicsWorld::ValidateUnifiedTorqueControlTopology(const std::string& robot_name,
+                                                              const std::string& joint_name,
+                                                              std::string* error) const {
+    const MuJoCoJointBinding* binding = FindJointBinding(robot_name, joint_name);
+    if (binding == nullptr) {
+        if (error != nullptr) {
+            *error = fmt::format(
+                    "Joint '{}::{}' has no controllable 1-DOF MuJoCo binding for unified composite torque control.",
+                    robot_name,
+                    joint_name);
+        }
+        return false;
+    }
+    if (!binding->supports_unified_torque_control) {
+        if (error != nullptr) {
+            *error = binding->unified_torque_control_error.empty()
+                             ? fmt::format("Joint '{}::{}' does not support unified composite torque control.",
+                                           robot_name,
+                                           joint_name)
+                             : binding->unified_torque_control_error;
+        }
+        return false;
+    }
+    if (error != nullptr) {
+        error->clear();
+    }
+    return true;
 }
 
 bool MuJoCoPhysicsWorld::IsEnvironmentIndexValid(std::size_t environment_index) const {

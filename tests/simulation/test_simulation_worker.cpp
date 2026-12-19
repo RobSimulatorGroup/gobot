@@ -463,6 +463,131 @@ TEST_P(NativeSimulationWorkerTest, BuildStepCheckpointResetAndRetireOnOwningThre
     ASSERT_TRUE(wait([&] { return !server.IsWorkerRetiring(); }));
 }
 
+TEST_P(NativeSimulationWorkerTest, CompositeBiasAndGainsSyncAsyncParityAndUnsupportedRejection) {
+    const PhysicsBackendType backend = GetParam();
+    if (!PhysicsServer::IsBackendAvailable(backend)) GTEST_SKIP();
+
+    auto make_pendulum = [](bool affine) {
+        std::unique_ptr<Robot3D, void(*)(Node*)> robot(Object::New<Robot3D>(), &Object::Delete);
+        robot->SetName("pendulum");
+        auto* base = Object::New<Link3D>();
+        base->SetName("base");
+        robot->AddChild(base);
+
+        auto* joint = Object::New<Joint3D>();
+        joint->SetName("hinge");
+        joint->SetJointType(JointType::Revolute);
+        joint->SetParentLink("base");
+        joint->SetChildLink("arm");
+        joint->SetAxis({0.0, 1.0, 0.0});
+        joint->SetEffortLimit(8.0);
+        joint->SetDriveMode(JointDriveMode::Position);
+        joint->SetDriveStiffness(50.0);
+        joint->SetDriveDamping(5.0);
+        if (affine) {
+            joint->SetAffineActuatorEnabled(true);
+            joint->SetAffineActuatorControlGain(15.0);
+            joint->SetAffineActuatorPositionGain(-10.0);
+        }
+        base->AddChild(joint);
+
+        auto* arm = Object::New<Link3D>();
+        arm->SetName("arm");
+        arm->SetPosition({0.4, 0.0, 0.0});
+        arm->SetHasInertial(true);
+        arm->SetMass(1.2);
+        arm->SetInertiaDiagonal({0.04, 0.04, 0.04});
+        joint->AddChild(arm);
+        return robot;
+    };
+
+    auto wait = [](SimulationServer& server, auto predicate) {
+        const auto deadline = Clock::now() + std::chrono::seconds(10);
+        do {
+            server.AdvanceRealtime(0);
+            if (predicate()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (Clock::now() < deadline);
+        return false;
+    };
+
+    // Part 1: Sync vs Async parity on MuJoCoCpu with SetJointGains + composite SetJointCommand (compensate_bias=true).
+    {
+        auto robot = make_pendulum(false);
+        SimulationServer server(backend, false);
+        server.SetFixedTimeStep(0.002);
+        ASSERT_TRUE(server.SetAsyncSteppingEnabled(true));
+        ASSERT_TRUE(server.BuildWorldFromScene(robot.get()));
+        ASSERT_TRUE(wait(server, [&] { return !server.IsAsyncOperationPending(); }));
+        ASSERT_TRUE(server.IsWorldReady()) << server.GetLastError();
+
+        auto sync = PhysicsServer::CreateWorld(backend, server.GetPhysicsWorldSettings());
+        ASSERT_TRUE(sync->Build(server.GetWorld()->GetSceneSnapshot())) << sync->GetLastError();
+
+        const JointControllerGains gains{140.0, 14.0, 0.0, 0.0};
+        JointControllerCommand cmd;
+        cmd.mode = PhysicsJointControlMode::Position;
+        cmd.target_position = 0.35;
+        cmd.target_velocity = 0.25;
+        cmd.target_effort = 1.25;
+        cmd.compensate_bias = true;
+
+        ASSERT_TRUE(sync->SetJointGains("pendulum", "hinge", gains)) << sync->GetLastError();
+        ASSERT_TRUE(sync->SetJointCommand("pendulum", "hinge", cmd)) << sync->GetLastError();
+
+        for (int step = 0; step < 10; ++step) {
+            ASSERT_TRUE(server.RequestStep([&](RealType) {
+                if (step == 0) {
+                    ASSERT_TRUE(server.GetRuntimeScene()->SetJointGains("pendulum", "hinge", gains))
+                            << server.GetRuntimeScene()->GetLastError();
+                    ASSERT_TRUE(server.GetRuntimeScene()->SetJointCommand("pendulum", "hinge", cmd))
+                            << server.GetRuntimeScene()->GetLastError();
+                }
+            }));
+            ASSERT_TRUE(wait(server, [&] { return !server.IsAsyncOperationPending(); }));
+            ASSERT_FALSE(server.IsFaulted()) << server.GetLastError();
+            ASSERT_TRUE(sync->Step(0.002).completed) << sync->GetLastError();
+
+            const PhysicsJointState& a = server.CaptureStateFrame()->state.robots[0].joints[0];
+            const PhysicsJointState& s = sync->GetSceneState().robots[0].joints[0];
+            EXPECT_FLOAT_EQ(a.position, s.position);
+            EXPECT_FLOAT_EQ(a.velocity, s.velocity);
+            EXPECT_FLOAT_EQ(a.effort, s.effort);
+            EXPECT_FLOAT_EQ(a.applied_effort, s.applied_effort);
+            EXPECT_EQ(a.effort_saturated, s.effort_saturated);
+            EXPECT_LE(std::abs(a.effort), 8.0 + 1e-5);
+        }
+
+        server.ClearWorld();
+        ASSERT_TRUE(wait(server, [&] { return !server.IsWorkerRetiring(); }));
+    }
+
+    // Part 2: Unsupported affine actuator topology cleanly faults on the async MuJoCo worker.
+    {
+        auto affine_robot = make_pendulum(true);
+        SimulationServer server(backend, false);
+        server.SetFixedTimeStep(0.002);
+        ASSERT_TRUE(server.SetAsyncSteppingEnabled(true));
+        ASSERT_TRUE(server.BuildWorldFromScene(affine_robot.get()));
+        ASSERT_TRUE(wait(server, [&] { return !server.IsAsyncOperationPending(); }));
+        ASSERT_TRUE(server.IsWorldReady()) << server.GetLastError();
+
+        JointControllerCommand cmd;
+        cmd.mode = PhysicsJointControlMode::Position;
+        cmd.target_position = 0.2;
+        cmd.compensate_bias = true;
+        ASSERT_TRUE(server.RequestStep([&](RealType) {
+            ASSERT_TRUE(server.GetRuntimeScene()->SetJointCommand("pendulum", "hinge", cmd));
+        }));
+        ASSERT_TRUE(wait(server, [&] { return !server.IsAsyncOperationPending(); }));
+        EXPECT_TRUE(server.IsFaulted());
+        EXPECT_FALSE(server.GetLastError().empty());
+
+        server.ClearWorld();
+        ASSERT_TRUE(wait(server, [&] { return !server.IsWorkerRetiring(); }));
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(NativeBackends, NativeSimulationWorkerTest,
         testing::Values(PhysicsBackendType::MuJoCoCpu));
 

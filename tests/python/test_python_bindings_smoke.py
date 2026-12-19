@@ -588,6 +588,39 @@ def main():
     assert eval_child.name == "rail"
     eval_context.build_world(gobot.PhysicsBackendType.Null)
     assert eval_context.has_world is True
+    if mujoco_available:
+        eval_context.build_world(gobot.PhysicsBackendType.MuJoCoCpu)
+        eval_context.configure_batch_world(2)
+        eval_context.set_batch_joint_position_target(0, "eval_cartpole", "slider", -0.25)
+        eval_context.set_batch_joint_gains(
+            1, "eval_cartpole", "slider", {"position_stiffness": 80.0, "velocity_damping": 8.0}
+        )
+        eval_context.set_batch_joint_command(
+            1,
+            "eval_cartpole",
+            "slider",
+            {
+                "mode": "position",
+                "target_position": 0.45,
+                "target_velocity": 0.2,
+                "target_effort": 1.0,
+                "compensate_bias": True,
+            },
+        )
+        eval_context.step_batch(10)
+        batch_cart = eval_context.get_batch_robot_state(
+            "eval_cartpole", "cart", ["slider"], ["cart"], []
+        )
+        assert batch_cart["env_count"] == 2
+        assert float(batch_cart["joint_position"][0, 0]) < 0.0
+        assert float(batch_cart["joint_position"][1, 0]) > 0.0
+        eval_context.clear_batch_joint_gains(1, "eval_cartpole", "slider")
+        try:
+            eval_context.set_batch_joint_command(2, "eval_cartpole", "slider", cmd)
+            raise AssertionError("expected out-of-range env 2 batch command to fail")
+        except RuntimeError:
+            pass
+        eval_context.build_world(gobot.PhysicsBackendType.Null)
     assert context.has_world is True
     stale_eval_root = eval_context.root
     eval_context.clear_scene()
