@@ -18,6 +18,7 @@ class EngineContext;
 class Node;
 class PythonScript;
 class Resource;
+class SceneTree;
 
 class GOBOT_EXPORT ScenePlaySession {
 public:
@@ -36,6 +37,8 @@ public:
     [[nodiscard]] const std::string& GetLastError() const { return last_error_; }
 
     [[nodiscard]] Node* GetRuntimeRoot() const;
+
+    [[nodiscard]] SceneTree* GetRuntimeTree() const;
 
     [[nodiscard]] bool OwnsRuntimeResource(const Resource* resource) const;
 
@@ -60,9 +63,13 @@ public:
 private:
     bool CreateRuntimeScene(Node* edited_scene_root);
 
-    bool AttachRuntimeSceneToTree(Node* edited_scene_root);
+    bool AttachRuntimeSceneToTree();
 
     void DestroyRuntimeScene();
+
+    void TeardownSession(bool call_exit_tree);
+
+    void FlushPendingLifecycleAction();
 
     bool AttachNodeScript(Node* node);
 
@@ -82,13 +89,22 @@ private:
 
 private:
     bool running_{false};
+    bool starting_{false};
+    bool stopping_{false};
+    int dispatch_depth_{0};
+    bool pending_stop_{false};
+    bool pending_reset_{false};
+    ObjectID pending_reset_edited_root_id_{};
+    EngineContext* pending_reset_context_{nullptr};
+    std::uint64_t session_generation_{0};
     bool context_play_locked_{false};
     std::optional<PhysicsBackendType> restored_backend_type_;
     Node* edited_scene_root_{nullptr};
     Node* runtime_root_{nullptr};
-    Node* runtime_holder_{nullptr};
+    SceneTree* runtime_tree_{nullptr};
     ObjectID runtime_root_id_{};
-    ObjectID runtime_holder_id_{};
+    ObjectID runtime_tree_id_{};
+    std::vector<ObjectID> owned_runtime_node_ids_;
     EngineContext* context_{nullptr};
     std::uint64_t runtime_scene_epoch_{0};
     std::unordered_set<ObjectID> runtime_resource_ids_;

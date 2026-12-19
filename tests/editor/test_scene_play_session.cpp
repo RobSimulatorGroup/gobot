@@ -491,13 +491,24 @@ class Script(gobot.NodeScript):
     root->SetScript(script);
 
     ASSERT_TRUE(session.Start(root, context.get()));
+    ASSERT_NE(session.GetRuntimeTree(), nullptr);
     ASSERT_NE(session.GetRuntimeRoot(), nullptr);
+    const gobot::ObjectID runtime_tree_id = session.GetRuntimeTree()->GetInstanceId();
+    const gobot::ObjectID runtime_root_id = session.GetRuntimeRoot()->GetInstanceId();
 
+    // Finalizing the editor SceneTree must leave the independent runtime SceneTree intact,
+    // and stopping the session afterward must cleanly destroy the runtime tree without
+    // touching the already-deleted edited scene.
     tree->Finalize();
-    EXPECT_EQ(session.GetRuntimeRoot(), nullptr);
+    EXPECT_NE(session.GetRuntimeTree(), nullptr);
+    EXPECT_NE(session.GetRuntimeRoot(), nullptr);
 
     session.Stop();
     EXPECT_FALSE(session.IsRunning());
+    EXPECT_EQ(session.GetRuntimeTree(), nullptr);
+    EXPECT_EQ(session.GetRuntimeRoot(), nullptr);
+    EXPECT_EQ(gobot::ObjectDB::GetInstance(runtime_tree_id), nullptr);
+    EXPECT_EQ(gobot::ObjectDB::GetInstance(runtime_root_id), nullptr);
 
     gobot::SceneTree::Delete(tree);
     tree = nullptr;
@@ -1471,6 +1482,10 @@ class Script(gobot.NodeScript):
 TEST_F(TestScenePlaySession, p13c_play_script_cannot_escape_runtime_tree_or_build_edited_world) {
     using namespace gobot;
 
+    auto* editor_only = Object::New<Node3D>();
+    editor_only->SetName("EditorOnly");
+    tree->GetRoot()->AddChild(editor_only);
+
     auto* target = Object::New<Node3D>();
     target->SetName("Target");
     target->SetPosition({5.0, 0.0, 0.0});
@@ -1482,10 +1497,12 @@ TEST_F(TestScenePlaySession, p13c_play_script_cannot_escape_runtime_tree_or_buil
     root->AddChild(sibling);
 
     const std::uint64_t edited_target_id = static_cast<std::uint64_t>(target->GetInstanceId());
+    const std::uint64_t editor_only_id = static_cast<std::uint64_t>(editor_only->GetInstanceId());
     const std::string script_source =
             "import gobot\n"
             "\n"
             "EDITED_TARGET_ID = " + std::to_string(edited_target_id) + "\n"
+            "EDITOR_ONLY_ID = " + std::to_string(editor_only_id) + "\n"
             "\n"
             "class Script(gobot.NodeScript):\n"
             "    def _assert_sealed(self):\n"
@@ -1493,20 +1510,28 @@ TEST_F(TestScenePlaySession, p13c_play_script_cannot_escape_runtime_tree_or_buil
             "        for bad_path in (\n"
             "            '../..',\n"
             "            '../../..',\n"
-            "            '../../../EditedRoot/Target',\n"
-            "            '/root/EditedRoot/Target',\n"
+            "            '../../EditorOnly',\n"
+            "            '/root/EditorOnly',\n"
             "            '/root',\n"
             "        ):\n"
             "            assert self.node.find(bad_path) is None, bad_path\n"
             "        for bad_root_path in (\n"
             "            '..',\n"
             "            '../..',\n"
-            "            '../../EditedRoot/Target',\n"
-            "            '/root/EditedRoot/Target',\n"
+            "            '../EditorOnly',\n"
+            "            '/root/EditorOnly',\n"
+            "            '/root',\n"
             "        ):\n"
             "            assert self.get_root().find(bad_root_path) is None, bad_root_path\n"
-            "        assert self.get_node('/../../EditedRoot/Target') is None\n"
+            "        # Absolute path /root/EditedRoot/Target now resolves strictly inside the isolated\n"
+            "        # runtime SceneTree (never to the edited scene's Target).\n"
+            "        rt_abs = self.node.find('/root/EditedRoot/Target')\n"
+            "        assert rt_abs is not None and rt_abs.id != EDITED_TARGET_ID\n"
+            "        rt_root_abs = self.get_root().find('/root/EditedRoot/Target')\n"
+            "        assert rt_root_abs is not None and rt_root_abs.id == rt_abs.id\n"
+            "        assert self.get_node('/../../EditorOnly') is None\n"
             "        assert gobot._node_from_id(EDITED_TARGET_ID) is None\n"
+            "        assert gobot._node_from_id(EDITOR_ONLY_ID) is None\n"
             "        removed_root = False\n"
             "        try:\n"
             "            self.get_root().remove(delete=True)\n"
@@ -2051,4 +2076,515 @@ class Script(gobot.NodeScript):
     EXPECT_EQ(runtime_runner->GetSemanticLabel(), "repair_blocked_4");
     session.Stop();
     EXPECT_TRUE(runner->GetSemanticLabel().empty());
+}
+
+namespace gobot {
+namespace {
+
+class RuntimeNotificationProbeNode : public Node {
+    GOBCLASS(RuntimeNotificationProbeNode, Node)
+public:
+    int process_count{0};
+    int physics_count{0};
+    int exit_tree_count{0};
+    double last_process_dt{0.0};
+    double last_physics_dt{0.0};
+    std::function<void()> on_process;
+    std::function<void()> on_physics;
+
+    void NotificationCallBack(NotificationType notification) {
+        if (notification == NotificationType::Process) {
+            ++process_count;
+            last_process_dt = GetProcessDeltaTime();
+            if (on_process) {
+                auto cb = on_process;
+                cb();
+            }
+        } else if (notification == NotificationType::PhysicsProcess) {
+            ++physics_count;
+            last_physics_dt = GetPhysicsProcessDeltaTime();
+            if (on_physics) {
+                auto cb = on_physics;
+                cb();
+            }
+        } else if (notification == NotificationType::ExitTree) {
+            ++exit_tree_count;
+        }
+    }
+};
+
+} // namespace
+} // namespace gobot
+
+TEST_F(TestScenePlaySession, p31b1_independent_runtime_tree_ownership_path_isolation_and_detached_start) {
+    using namespace gobot;
+
+    auto* edited_child = Object::New<Node3D>();
+    edited_child->SetName("Child");
+    root->AddChild(edited_child);
+
+    auto* edited_probe = Object::New<RuntimeNotificationProbeNode>();
+    edited_probe->SetName("EditedProbe");
+    tree->GetRoot()->AddChild(edited_probe);
+
+    const std::size_t editor_root_children_before = tree->GetRoot()->GetChildCount();
+    const int editor_node_count_before = tree->GetNodeCount();
+
+    ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+    ASSERT_TRUE(session.IsRunning());
+
+    SceneTree* runtime_tree = session.GetRuntimeTree();
+    Node* runtime_root = session.GetRuntimeRoot();
+    ASSERT_NE(runtime_tree, nullptr);
+    ASSERT_NE(runtime_root, nullptr);
+    EXPECT_NE(runtime_tree, tree);
+    EXPECT_NE(runtime_root, root);
+    EXPECT_TRUE(runtime_root->IsInsideTree());
+    EXPECT_EQ(runtime_root->GetTreeOrNull(), runtime_tree);
+    EXPECT_EQ(runtime_root->GetParent(), runtime_tree->GetRoot());
+    EXPECT_EQ(static_cast<std::string>(runtime_root->GetPath()), "/root/EditedRoot");
+
+    Node* runtime_child = runtime_root->GetNodeOrNull(NodePath("Child"));
+    ASSERT_NE(runtime_child, nullptr);
+    EXPECT_EQ(runtime_child->GetTreeOrNull(), runtime_tree);
+    EXPECT_EQ(static_cast<std::string>(runtime_child->GetPath()), "/root/EditedRoot/Child");
+    EXPECT_EQ(runtime_root->GetNodeOrNull(NodePath("/root/EditedRoot/Child")), runtime_child);
+
+    // Editor SceneTree hierarchy & node count must be completely untouched by Play Mode.
+    EXPECT_EQ(tree->GetRoot()->GetChildCount(), editor_root_children_before);
+    EXPECT_EQ(tree->GetNodeCount(), editor_node_count_before);
+    EXPECT_EQ(root->GetTreeOrNull(), tree);
+
+    // Attach a C++ probe directly to runtime_root to verify Process / PhysicsProcess tree isolation.
+    auto* runtime_probe = Object::New<RuntimeNotificationProbeNode>();
+    runtime_probe->SetName("RuntimeProbe");
+    runtime_root->AddChild(runtime_probe);
+
+    // Driving editor tree must NEVER notify runtime_tree nodes.
+    tree->Process(0.016);
+    tree->PhysicsProcess(0.008);
+    EXPECT_EQ(edited_probe->process_count, 1);
+    EXPECT_EQ(edited_probe->physics_count, 1);
+    EXPECT_EQ(runtime_probe->process_count, 0);
+    EXPECT_EQ(runtime_probe->physics_count, 0);
+
+    // Driving session notifications must notify runtime_tree nodes ONCE without touching edited tree.
+    session.NotifyProcess(0.025);
+    session.NotifyPhysicsProcess(0.005);
+    EXPECT_EQ(runtime_probe->process_count, 1);
+    EXPECT_DOUBLE_EQ(runtime_probe->last_process_dt, 0.025);
+    EXPECT_EQ(runtime_probe->physics_count, 1);
+    EXPECT_DOUBLE_EQ(runtime_probe->last_physics_dt, 0.005);
+    EXPECT_EQ(edited_probe->process_count, 1);
+    EXPECT_EQ(edited_probe->physics_count, 1);
+
+    const ObjectID tree1_id = runtime_tree->GetInstanceId();
+    const ObjectID root1_id = runtime_root->GetInstanceId();
+    const ObjectID child1_id = runtime_child->GetInstanceId();
+    const ObjectID probe1_id = runtime_probe->GetInstanceId();
+    const std::uint64_t epoch1 = session.GetRuntimeSceneEpoch();
+
+    // Reset must completely destroy the old runtime tree & nodes and create a fresh independent tree.
+    ASSERT_TRUE(session.Reset(root, context.get())) << session.GetLastError();
+    EXPECT_EQ(ObjectDB::GetInstance(tree1_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(root1_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(child1_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(probe1_id), nullptr);
+    EXPECT_EQ(tree->GetRoot()->GetChildCount(), editor_root_children_before);
+    EXPECT_EQ(tree->GetNodeCount(), editor_node_count_before);
+
+    SceneTree* runtime_tree2 = session.GetRuntimeTree();
+    Node* runtime_root2 = session.GetRuntimeRoot();
+    ASSERT_NE(runtime_tree2, nullptr);
+    ASSERT_NE(runtime_root2, nullptr);
+    EXPECT_NE(runtime_tree2, tree);
+    EXPECT_GT(session.GetRuntimeSceneEpoch(), epoch1);
+    EXPECT_EQ(static_cast<std::string>(runtime_root2->GetPath()), "/root/EditedRoot");
+    const ObjectID tree2_id = runtime_tree2->GetInstanceId();
+    const ObjectID root2_id = runtime_root2->GetInstanceId();
+
+    session.Stop();
+    EXPECT_FALSE(session.IsRunning());
+    EXPECT_EQ(session.GetRuntimeTree(), nullptr);
+    EXPECT_EQ(session.GetRuntimeRoot(), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(tree2_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(root2_id), nullptr);
+    EXPECT_EQ(tree->GetRoot()->GetChildCount(), editor_root_children_before);
+    EXPECT_EQ(tree->GetNodeCount(), editor_node_count_before);
+
+    // Detached edited root (not inside any SceneTree) must still get an initialized runtime SceneTree.
+    auto* detached_root = Object::New<Node>();
+    detached_root->SetName("DetachedRoot");
+    auto* detached_child = Object::New<Node>();
+    detached_child->SetName("DetachedChild");
+    detached_root->AddChild(detached_child);
+
+    ASSERT_TRUE(session.Start(detached_root, context.get())) << session.GetLastError();
+    ASSERT_NE(session.GetRuntimeTree(), nullptr);
+    ASSERT_NE(session.GetRuntimeRoot(), nullptr);
+    EXPECT_TRUE(session.GetRuntimeRoot()->IsInsideTree());
+    EXPECT_EQ(session.GetRuntimeRoot()->GetTreeOrNull(), session.GetRuntimeTree());
+    EXPECT_EQ(static_cast<std::string>(session.GetRuntimeRoot()->GetPath()), "/root/DetachedRoot");
+    EXPECT_NE(session.GetRuntimeRoot()->GetNodeOrNull(NodePath("/root/DetachedRoot/DetachedChild")), nullptr);
+    EXPECT_FALSE(detached_root->IsInsideTree());
+
+    const ObjectID det_tree_id = session.GetRuntimeTree()->GetInstanceId();
+    const ObjectID det_root_id = session.GetRuntimeRoot()->GetInstanceId();
+    session.Stop();
+    EXPECT_EQ(ObjectDB::GetInstance(det_tree_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(det_root_id), nullptr);
+    Object::Delete(detached_root);
+}
+
+TEST_F(TestScenePlaySession, p31b1_start_failure_rollback_destroys_runtime_tree_completely) {
+    using namespace gobot;
+
+    const int editor_node_count_before = tree->GetNodeCount();
+
+    // 1. Script attach failure rolls back runtime SceneTree and play lock.
+    auto bad_syntax = MakeScript("scripts/p31b1_syntax_err.py", "def broken(:\n");
+    root->SetScript(bad_syntax);
+    EXPECT_FALSE(session.Start(root, context.get()));
+    EXPECT_FALSE(session.IsRunning());
+    EXPECT_EQ(session.GetRuntimeTree(), nullptr);
+    EXPECT_EQ(session.GetRuntimeRoot(), nullptr);
+    EXPECT_FALSE(context->IsScenePlayActive());
+    EXPECT_EQ(tree->GetNodeCount(), editor_node_count_before);
+
+    // 2. Failing _ready() rolls back runtime SceneTree, runs _exit_tree, and releases play lock.
+    auto bad_ready = MakeScript("scripts/p31b1_ready_err.py", R"PY(
+import pathlib
+import gobot
+
+class Script(gobot.NodeScript):
+    def _ready(self):
+        (pathlib.Path(self.context.project_path) / "scripts" / "ready_err.txt").write_text("ready")
+        raise RuntimeError("ready boom")
+
+    def _exit_tree(self):
+        p = pathlib.Path(self.context.project_path) / "scripts" / "ready_err.txt"
+        p.write_text(p.read_text() + ",exit")
+)PY");
+    root->SetScript(bad_ready);
+    EXPECT_FALSE(session.Start(root, context.get()));
+    EXPECT_FALSE(session.IsRunning());
+    EXPECT_EQ(session.GetRuntimeTree(), nullptr);
+    EXPECT_EQ(session.GetRuntimeRoot(), nullptr);
+    EXPECT_FALSE(context->IsScenePlayActive());
+    EXPECT_EQ(ReadText("scripts/ready_err.txt"), "ready,exit");
+
+    // 3. Reentrant Stop() invoked during _ready() defers safely and rolls back Start() cleanly.
+    ObjectID seen_tree_id{};
+    ObjectID seen_root_id{};
+    auto stop_in_ready = MakeScript("scripts/p31b1_stop_in_ready.py", R"PY(
+import pathlib
+import gobot
+
+class Script(gobot.NodeScript):
+    def _ready(self):
+        print("TRIGGER_STOP_IN_READY", flush=True)
+        (pathlib.Path(self.context.project_path) / "scripts" / "stop_ready.txt").write_text("ready")
+
+    def _exit_tree(self):
+        p = pathlib.Path(self.context.project_path) / "scripts" / "stop_ready.txt"
+        p.write_text(p.read_text() + ",exit")
+)PY");
+    root->SetScript(stop_in_ready);
+    session.SetScriptOutputCallback([&](const std::string& msg, bool, const std::string&) {
+        if (msg.find("TRIGGER_STOP_IN_READY") != std::string::npos) {
+            if (session.GetRuntimeTree() != nullptr) {
+                seen_tree_id = session.GetRuntimeTree()->GetInstanceId();
+            }
+            if (session.GetRuntimeRoot() != nullptr) {
+                seen_root_id = session.GetRuntimeRoot()->GetInstanceId();
+            }
+            session.Stop();
+        }
+    });
+
+    EXPECT_FALSE(session.Start(root, context.get()));
+    EXPECT_FALSE(session.IsRunning());
+    EXPECT_EQ(session.GetRuntimeTree(), nullptr);
+    EXPECT_EQ(session.GetRuntimeRoot(), nullptr);
+    EXPECT_FALSE(context->IsScenePlayActive());
+    EXPECT_NE(seen_tree_id, ObjectID{});
+    EXPECT_NE(seen_root_id, ObjectID{});
+    EXPECT_EQ(ObjectDB::GetInstance(seen_tree_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(seen_root_id), nullptr);
+    EXPECT_EQ(ReadText("scripts/stop_ready.txt"), "ready,exit");
+    session.SetScriptOutputCallback({});
+}
+
+TEST_F(TestScenePlaySession, p31b1_reentrant_stop_reset_and_node_detach_during_callbacks_are_safe) {
+    using namespace gobot;
+
+    // 1. C++ node calling session.Stop() during runtime_tree_->Process() and PhysicsProcess().
+    for (const bool stop_in_physics : {false, true}) {
+        ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+        Node* runtime_root = session.GetRuntimeRoot();
+        SceneTree* runtime_tree = session.GetRuntimeTree();
+        ASSERT_NE(runtime_root, nullptr);
+        ASSERT_NE(runtime_tree, nullptr);
+        const ObjectID tree_id = runtime_tree->GetInstanceId();
+        const ObjectID root_id = runtime_root->GetInstanceId();
+
+        auto* probe = Object::New<RuntimeNotificationProbeNode>();
+        probe->SetName("StopProbe");
+        const ObjectID probe_id = probe->GetInstanceId();
+        if (stop_in_physics) {
+            probe->on_physics = [&]() { session.Stop(); };
+        } else {
+            probe->on_process = [&]() { session.Stop(); };
+        }
+        runtime_root->AddChild(probe);
+
+        if (stop_in_physics) {
+            session.NotifyPhysicsProcess(0.005);
+        } else {
+            session.NotifyProcess(0.016);
+        }
+        EXPECT_FALSE(session.IsRunning());
+        EXPECT_EQ(session.GetRuntimeTree(), nullptr);
+        EXPECT_EQ(session.GetRuntimeRoot(), nullptr);
+        EXPECT_EQ(ObjectDB::GetInstance(tree_id), nullptr);
+        EXPECT_EQ(ObjectDB::GetInstance(root_id), nullptr);
+        EXPECT_EQ(ObjectDB::GetInstance(probe_id), nullptr);
+    }
+
+    // 2. Python script triggering Stop() during _process() and reentrant Stop() inside _exit_tree().
+    auto reentrant_stop_script = MakeScript("scripts/p31b1_reentrant_stop.py", R"PY(
+import pathlib
+import gobot
+
+class Script(gobot.NodeScript):
+    def _file(self):
+        return pathlib.Path(self.context.project_path) / "scripts" / "reentrant_stop.txt"
+
+    def _ready(self):
+        self._file().write_text("ready")
+
+    def _process(self, delta):
+        del delta
+        self._file().write_text(self._file().read_text() + ",process")
+        print("DO_REENTRANT_STOP", flush=True)
+
+    def _exit_tree(self):
+        self._file().write_text(self._file().read_text() + ",exit")
+        print("DO_STOP_IN_EXIT", flush=True)
+)PY");
+    root->SetScript(reentrant_stop_script);
+    session.SetScriptOutputCallback([&](const std::string& msg, bool, const std::string&) {
+        if (msg.find("DO_REENTRANT_STOP") != std::string::npos ||
+            msg.find("DO_STOP_IN_EXIT") != std::string::npos) {
+            session.Stop();
+        }
+    });
+
+    ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+    const ObjectID stop_tree_id = session.GetRuntimeTree()->GetInstanceId();
+    const ObjectID stop_root_id = session.GetRuntimeRoot()->GetInstanceId();
+    session.NotifyProcess(0.016);
+    EXPECT_FALSE(session.IsRunning());
+    EXPECT_EQ(session.GetRuntimeTree(), nullptr);
+    EXPECT_EQ(session.GetRuntimeRoot(), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(stop_tree_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(stop_root_id), nullptr);
+    EXPECT_EQ(ReadText("scripts/reentrant_stop.txt"), "ready,process,exit");
+
+    // 3. Python script triggering Reset() during _physics_process() replaces runtime tree cleanly.
+    auto reentrant_reset_script = MakeScript("scripts/p31b1_reentrant_reset.py", R"PY(
+import pathlib
+import gobot
+
+class Script(gobot.NodeScript):
+    def _file(self):
+        return pathlib.Path(self.context.project_path) / "scripts" / "reentrant_reset.txt"
+
+    def _ready(self):
+        p = self._file()
+        prev = p.read_text() if p.exists() else ""
+        p.write_text((prev + "," if prev else "") + "ready")
+
+    def _physics_process(self, delta):
+        del delta
+        p = self._file()
+        p.write_text(p.read_text() + ",phys")
+        print("DO_REENTRANT_RESET", flush=True)
+
+    def _exit_tree(self):
+        p = self._file()
+        p.write_text(p.read_text() + ",exit")
+)PY");
+    root->SetScript(reentrant_reset_script);
+    bool reset_triggered = false;
+    session.SetScriptOutputCallback([&](const std::string& msg, bool, const std::string&) {
+        if (!reset_triggered && msg.find("DO_REENTRANT_RESET") != std::string::npos) {
+            reset_triggered = true;
+            EXPECT_TRUE(session.Reset(root, context.get()));
+        }
+    });
+
+    ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+    const ObjectID old_tree_id = session.GetRuntimeTree()->GetInstanceId();
+    const ObjectID old_root_id = session.GetRuntimeRoot()->GetInstanceId();
+    const std::uint64_t old_epoch = session.GetRuntimeSceneEpoch();
+
+    session.NotifyPhysicsProcess(0.005);
+    EXPECT_TRUE(reset_triggered);
+    EXPECT_TRUE(session.IsRunning());
+    EXPECT_EQ(ObjectDB::GetInstance(old_tree_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(old_root_id), nullptr);
+    ASSERT_NE(session.GetRuntimeTree(), nullptr);
+    ASSERT_NE(session.GetRuntimeRoot(), nullptr);
+    EXPECT_GT(session.GetRuntimeSceneEpoch(), old_epoch);
+    EXPECT_EQ(ReadText("scripts/reentrant_reset.txt"), "ready,phys,exit,ready");
+
+    session.SetScriptOutputCallback({});
+    session.Stop();
+    EXPECT_EQ(ReadText("scripts/reentrant_reset.txt"), "ready,phys,exit,ready,exit");
+
+    // 4. Detaching scripted nodes from runtime_tree_ during _process():
+    //    (a) Kept detached sibling exits cleanly once, stops ticking, and leaks nothing on Stop().
+    //    (b) Immediately dropped sibling (deleted mid-loop) is detached safely without crashing.
+    //    (c) Self-detached script exits cleanly once and stops ticking.
+    //    (d) Pure C++ detached clone node (no Python handle ownership) is reclaimed by DestroyRuntimeScene().
+    root->SetScript(Ref<PythonScript>());
+    auto sibling_script = MakeScript("scripts/p31b1_detach_sibling.py", R"PY(
+import pathlib
+import gobot
+
+class Script(gobot.NodeScript):
+    def _file(self):
+        return pathlib.Path(self.context.project_path) / "scripts" / "detach_sibling.txt"
+
+    def _ready(self):
+        self._file().write_text("ready")
+
+    def _process(self, delta):
+        del delta
+        p = self._file()
+        p.write_text(p.read_text() + ",proc")
+
+    def _exit_tree(self):
+        p = self._file()
+        p.write_text(p.read_text() + ",exit")
+)PY");
+    auto deleted_sibling_script = MakeScript("scripts/p31b1_deleted_sibling.py", R"PY(
+import pathlib
+import gobot
+
+class Script(gobot.NodeScript):
+    def _file(self):
+        return pathlib.Path(self.context.project_path) / "scripts" / "deleted_sibling.txt"
+
+    def _ready(self):
+        self._file().write_text("ready")
+
+    def _process(self, delta):
+        del delta
+        p = self._file()
+        p.write_text(p.read_text() + ",proc")
+)PY");
+    auto detacher_script = MakeScript("scripts/p31b1_detacher.py", R"PY(
+import pathlib
+import gobot
+
+_KEPT_DETACHED = []
+
+class Script(gobot.NodeScript):
+    def _file(self):
+        return pathlib.Path(self.context.project_path) / "scripts" / "detacher.txt"
+
+    def _ready(self):
+        self._file().write_text("ready")
+
+    def _process(self, delta):
+        del delta
+        p = self._file()
+        p.write_text(p.read_text() + ",proc")
+        parent = self.node.parent
+        sibling = parent.find("Sibling")
+        if sibling is not None:
+            # Keep handle alive across the loop so Sibling stays alive while detached from runtime_tree_.
+            _KEPT_DETACHED.append(parent.remove_child(sibling))
+        doomed = parent.find("DoomedSibling")
+        if doomed is not None:
+            # Drop return handle immediately so DoomedSibling is deleted mid-loop before its turn.
+            parent.remove_child(doomed, delete=True)
+        parent.remove_child(self.node)
+
+    def _exit_tree(self):
+        p = self._file()
+        p.write_text(p.read_text() + ",exit")
+)PY");
+
+    auto* detacher = Object::New<Node>();
+    detacher->SetName("Detacher");
+    detacher->SetScript(detacher_script);
+    root->AddChild(detacher);
+
+    auto* sibling = Object::New<Node>();
+    sibling->SetName("Sibling");
+    sibling->SetScript(sibling_script);
+    root->AddChild(sibling);
+
+    auto* doomed_sibling = Object::New<Node>();
+    doomed_sibling->SetName("DoomedSibling");
+    doomed_sibling->SetScript(deleted_sibling_script);
+    root->AddChild(doomed_sibling);
+
+    auto* cpp_orphan_src = Object::New<Node>();
+    cpp_orphan_src->SetName("CppOrphan");
+    root->AddChild(cpp_orphan_src);
+
+    ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+    Node* rt_root = session.GetRuntimeRoot();
+    ASSERT_NE(rt_root, nullptr);
+    Node* rt_detacher = rt_root->GetNodeOrNull(NodePath("Detacher"));
+    Node* rt_sibling = rt_root->GetNodeOrNull(NodePath("Sibling"));
+    Node* rt_doomed = rt_root->GetNodeOrNull(NodePath("DoomedSibling"));
+    Node* rt_cpp_orphan = rt_root->GetNodeOrNull(NodePath("CppOrphan"));
+    ASSERT_NE(rt_detacher, nullptr);
+    ASSERT_NE(rt_sibling, nullptr);
+    ASSERT_NE(rt_doomed, nullptr);
+    ASSERT_NE(rt_cpp_orphan, nullptr);
+    const ObjectID rt_detacher_id = rt_detacher->GetInstanceId();
+    const ObjectID rt_sibling_id = rt_sibling->GetInstanceId();
+    const ObjectID rt_doomed_id = rt_doomed->GetInstanceId();
+    const ObjectID rt_cpp_orphan_id = rt_cpp_orphan->GetInstanceId();
+
+    // Detach CppOrphan purely in C++ without deleting it; DestroyRuntimeScene() must reclaim it on Stop().
+    rt_root->RemoveChild(rt_cpp_orphan);
+    EXPECT_FALSE(rt_cpp_orphan->IsInsideTree());
+
+    session.NotifyProcess(0.016);
+    EXPECT_EQ(session.GetActiveScriptCount(), 0u);
+    EXPECT_EQ(ReadText("scripts/detacher.txt"), "ready,proc,exit");
+    EXPECT_EQ(ReadText("scripts/detach_sibling.txt"), "ready,exit");
+    EXPECT_EQ(ReadText("scripts/deleted_sibling.txt"), "ready");
+    EXPECT_EQ(ObjectDB::GetInstance(rt_doomed_id), nullptr);
+
+    // Subsequent ticks must not deliver callbacks to detached nodes.
+    session.NotifyProcess(0.016);
+    session.NotifyPhysicsProcess(0.005);
+    EXPECT_EQ(ReadText("scripts/detacher.txt"), "ready,proc,exit");
+    EXPECT_EQ(ReadText("scripts/detach_sibling.txt"), "ready,exit");
+    EXPECT_EQ(ReadText("scripts/deleted_sibling.txt"), "ready");
+
+    // Stop() must reclaim all detached cloned nodes (including both Python-kept and pure C++ orphans).
+    session.Stop();
+    EXPECT_EQ(ObjectDB::GetInstance(rt_detacher_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_sibling_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_cpp_orphan_id), nullptr);
+
+    // 5. External runtime_tree->Finalize() before Stop() remains safe.
+    ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+    ASSERT_NE(session.GetRuntimeTree(), nullptr);
+    const ObjectID ext_tree_id = session.GetRuntimeTree()->GetInstanceId();
+    session.GetRuntimeTree()->Finalize();
+    EXPECT_EQ(session.GetRuntimeRoot(), nullptr);
+    session.Stop();
+    EXPECT_FALSE(session.IsRunning());
+    EXPECT_EQ(session.GetRuntimeTree(), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(ext_tree_id), nullptr);
 }
