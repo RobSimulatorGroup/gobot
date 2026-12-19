@@ -516,7 +516,9 @@ void SceneView3DPanel::OnImGuiContent()
     const std::vector<DebugArrow>& debug_arrows = engine_context != nullptr
                                                           ? engine_context->GetDebugArrows()
                                                           : empty_debug_arrows;
-    const bool show_plan_preview = (planning_session != nullptr && planning_session->IsPreviewActive());
+    const bool show_plan_preview = (planning_session != nullptr &&
+                                    !editor->IsScenePlaySessionRunning() &&
+                                    planning_session->IsPreviewActive());
     const std::vector<VisualMeshRenderItem>& overlay_meshes =
             show_plan_preview
                     ? planning_session->GetPreviewOverlayMeshes()
@@ -552,6 +554,15 @@ void SceneView3DPanel::OnImGuiContent()
                         ? Color(0.98f, 0.24f, 0.20f, 0.98f)
                         : Color(1.0f, 0.84f, 0.16f, 0.95f);
                 append_witness_marker(dbg.witness_a, dbg.witness_b, wcol);
+            }
+            if (planning_session->IsPreviewActive()) {
+                const CurrentTimeClearanceData& cur_clr = planning_session->GetCurrentTimeClearance();
+                if (cur_clr.valid && cur_clr.has_witness_points) {
+                    const Color ccol = (cur_clr.min_distance < pcfg.margin)
+                            ? Color(1.0f, 0.18f, 0.68f, 0.98f)
+                            : Color(0.86f, 0.42f, 1.0f, 0.95f);
+                    append_witness_marker(cur_clr.witness_a, cur_clr.witness_b, ccol);
+                }
             }
             if (ik_session != nullptr && ik_session->IsEnabled()) {
                 const IKGhostDiagnostics ik_diag = ik_session->GetDiagnostics();

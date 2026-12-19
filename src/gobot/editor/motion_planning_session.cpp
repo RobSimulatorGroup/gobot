@@ -56,6 +56,122 @@ bool MotionPlanningSession::IsAvailable() noexcept {
     return PlanningSceneBridge::IsPlanningAvailable();
 }
 
+bool MotionPlanningSession::IsToppraAvailable() noexcept {
+#if defined(GOBOT_HAS_PLANNING)
+    return planning::gobot_planning_has_toppra();
+#else
+    return false;
+#endif
+}
+
+#if defined(GOBOT_HAS_PLANNING)
+TrajectoryProfileCache MotionPlanningSession::BuildProfileCacheForTrajectory(
+        const planning::TrajectoryNative& trajectory,
+        const planning::WorldSnapshot& snapshot,
+        const MotionPlanningConfig& config,
+        const std::vector<std::string>& joint_names) {
+    TrajectoryProfileCache cache;
+    const int T = trajectory.num_waypoints();
+    const int J = trajectory.num_joints();
+    if (T < 2 || J <= 0 || trajectory.times.size() != T) {
+        return cache;
+    }
+
+    cache.valid = true;
+    cache.spline_order = trajectory.spline_order;
+    cache.duration_s = std::max(0.0, static_cast<double>(trajectory.times(T - 1) - trajectory.times(0)));
+    cache.self_margin = config.margin;
+    cache.world_margin = config.world_margin;
+    cache.waypoint_times.resize(static_cast<std::size_t>(T));
+    for (int k = 0; k < T; ++k) {
+        cache.waypoint_times[static_cast<std::size_t>(k)] = static_cast<double>(trajectory.times(k));
+    }
+
+    // Always preserve all T original knots. Subdivide segments only while total samples <= kTargetMaxSamples.
+    constexpr int kTargetMaxSamples = 512;
+    int substeps = 1;
+    if (T < kTargetMaxSamples) {
+        substeps = std::clamp((kTargetMaxSamples - 1) / (T - 1), 1, 8);
+    }
+    const std::size_t S = static_cast<std::size_t>((T - 1) * substeps + 1);
+    cache.sample_times.resize(S);
+    std::size_t idx = 0;
+    for (int seg = 0; seg < T - 1; ++seg) {
+        const double t0 = static_cast<double>(trajectory.times(seg));
+        const double t1 = static_cast<double>(trajectory.times(seg + 1));
+        for (int s = 0; s < substeps; ++s) {
+            const double u = static_cast<double>(s) / static_cast<double>(substeps);
+            cache.sample_times[idx++] = t0 + u * (t1 - t0);
+        }
+    }
+    cache.sample_times[idx++] = static_cast<double>(trajectory.times(T - 1));
+
+    const std::size_t total_elems = S * static_cast<std::size_t>(J);
+    std::vector<double> flat_pos(total_elems, 0.0);
+    std::vector<double> flat_vel(total_elems, 0.0);
+    std::vector<double> flat_acc(total_elems, 0.0);
+    std::vector<double> flat_jerk(total_elems, 0.0);
+    trajectory.sample_batch(cache.sample_times.data(),
+                            static_cast<std::int64_t>(S),
+                            flat_pos.data(),
+                            flat_vel.data(),
+                            flat_acc.data(),
+                            flat_jerk.data());
+
+    const bool has_kin_limits = (snapshot.kin.num_joints() == J);
+    cache.joints.resize(static_cast<std::size_t>(J));
+    for (int j = 0; j < J; ++j) {
+        TrajectoryJointProfile& jp = cache.joints[static_cast<std::size_t>(j)];
+        if (static_cast<std::size_t>(j) < joint_names.size()) {
+            jp.joint_name = joint_names[static_cast<std::size_t>(j)];
+        } else {
+            jp.joint_name = "joint_" + std::to_string(j);
+        }
+        if (has_kin_limits) {
+            jp.lower_limit = static_cast<double>(snapshot.kin.lower()(j));
+            jp.upper_limit = static_cast<double>(snapshot.kin.upper()(j));
+            const double vlim = static_cast<double>(snapshot.kin.velocity_limit()(j));
+            const double alim = static_cast<double>(snapshot.kin.acceleration_limit()(j));
+            const double jlim = static_cast<double>(snapshot.kin.jerk_limit()(j));
+            jp.velocity_limit = std::isfinite(vlim) ? vlim * config.velocity_scale : vlim;
+            jp.acceleration_limit = std::isfinite(alim) ? alim * config.acceleration_scale : alim;
+            jp.jerk_limit = std::isfinite(jlim) ? jlim * config.jerk_scale : jlim;
+        }
+        jp.positions.resize(S);
+        jp.velocities.resize(S);
+        jp.accelerations.resize(S);
+        jp.jerks.resize(S);
+        double min_p = std::numeric_limits<double>::infinity();
+        double max_p = -std::numeric_limits<double>::infinity();
+        double peak_v = 0.0;
+        double peak_a = 0.0;
+        double peak_j = 0.0;
+        for (std::size_t s = 0; s < S; ++s) {
+            const std::size_t off = s * static_cast<std::size_t>(J) + static_cast<std::size_t>(j);
+            const double p = flat_pos[off];
+            const double v = flat_vel[off];
+            const double a = flat_acc[off];
+            const double jk = flat_jerk[off];
+            jp.positions[s] = p;
+            jp.velocities[s] = v;
+            jp.accelerations[s] = a;
+            jp.jerks[s] = jk;
+            min_p = std::min(min_p, p);
+            max_p = std::max(max_p, p);
+            peak_v = std::max(peak_v, std::abs(v));
+            peak_a = std::max(peak_a, std::abs(a));
+            peak_j = std::max(peak_j, std::abs(jk));
+        }
+        jp.sampled_min_position = std::isfinite(min_p) ? min_p : 0.0;
+        jp.sampled_max_position = std::isfinite(max_p) ? max_p : 0.0;
+        jp.sampled_peak_velocity = peak_v;
+        jp.sampled_peak_acceleration = peak_a;
+        jp.sampled_peak_jerk = peak_j;
+    }
+    return cache;
+}
+#endif
+
 #if defined(GOBOT_HAS_PLANNING)
 planning::PlanningAbiInfo MotionPlanningSession::GetEditorRuntimePlanningAbiInfo() noexcept {
     return planning::current_tu_planning_abi_info();
@@ -134,7 +250,12 @@ bool MotionPlanningSession::SolverConfigChanged(const MotionPlanningConfig& a,
            DoubleDiffers(a.velocity_scale, b.velocity_scale) ||
            DoubleDiffers(a.acceleration_scale, b.acceleration_scale) ||
            DoubleDiffers(a.jerk_scale, b.jerk_scale) ||
+           DoubleDiffers(a.default_acceleration_limit, b.default_acceleration_limit) ||
+           a.use_default_jerk_limit != b.use_default_jerk_limit ||
+           (a.use_default_jerk_limit && DoubleDiffers(a.default_jerk_limit, b.default_jerk_limit)) ||
            a.spline_order != b.spline_order ||
+           a.retimer != b.retimer ||
+           a.stop_at_endpoints != b.stop_at_endpoints ||
            a.strict_ccd != b.strict_ccd ||
            a.use_global_seeding != b.use_global_seeding ||
            a.waypoints != b.waypoints ||
@@ -154,7 +275,7 @@ void MotionPlanningSession::MarkTrajectoryStale() {
             last_status_message_ = "Scene or parameters changed; Re-Plan required.";
         }
         debug_overlay_.is_stale = true;
-        if (preview_active_) {
+        if (timeline_.visible) {
             RebuildPreviewOverlayAtCurrentTime();
         }
     }
@@ -162,12 +283,21 @@ void MotionPlanningSession::MarkTrajectoryStale() {
 
 void MotionPlanningSession::ClearTrajectoryAndPreview() {
     has_trajectory_ = false;
-    preview_active_ = false;
-    preview_time_ = 0.0;
+    timeline_.visible = false;
+    timeline_.playing = false;
+    timeline_.current_time_s = 0.0;
+    timeline_.ping_pong_direction = 1;
     trajectory_duration_s_ = 0.0;
     trajectory_waypoints_ = 0;
     preview_overlay_meshes_.clear();
     debug_overlay_ = TrajectoryDebugOverlayData{};
+    current_time_clearance_ = CurrentTimeClearanceData{};
+    last_clearance_query_time_ = std::numeric_limits<double>::quiet_NaN();
+    profile_cache_ = TrajectoryProfileCache{};
+    last_retimer_name_.clear();
+    last_retimer_solve_path_.clear();
+    last_retimer_used_fallback_ = false;
+    last_retimer_fallback_reason_.clear();
     planned_snapshot_id_ = PlanningSnapshotIdentity{};
     planned_request_revision_ = 0;
     strict_ccd_status_ = StrictCCDStatus::Disabled;
@@ -204,6 +334,7 @@ void MotionPlanningSession::SetPinnedRobotId(ObjectID robot_id) {
 
 void MotionPlanningSession::SetConfig(const MotionPlanningConfig& config) {
     const bool solver_changed = SolverConfigChanged(config_, config);
+    const bool witness_enabled_now = !config_.show_collision_witnesses && config.show_collision_witnesses;
     config_ = config;
     if (config_.spline_order != 3 && config_.spline_order != 5) {
         config_.spline_order = 3;
@@ -213,11 +344,18 @@ void MotionPlanningSession::SetConfig(const MotionPlanningConfig& config) {
     config_.velocity_scale = std::clamp(config_.velocity_scale, 0.05, 1.0);
     config_.acceleration_scale = std::clamp(config_.acceleration_scale, 0.05, 1.0);
     config_.jerk_scale = std::clamp(config_.jerk_scale, 0.05, 1.0);
+    config_.default_acceleration_limit = std::clamp(config_.default_acceleration_limit, 0.1, 1000.0);
+    config_.default_jerk_limit = std::clamp(config_.default_jerk_limit, 0.5, 10000.0);
     config_.margin = std::max(0.0, config_.margin);
     config_.world_margin = std::max(0.0, config_.world_margin);
     config_.timeout_s = std::max(0.1, config_.timeout_s);
+    GetBridge().SetDefaultDynamicLimits(config_.default_acceleration_limit,
+                                        config_.use_default_jerk_limit,
+                                        config_.default_jerk_limit);
     if (solver_changed) {
         MarkConfigMutated();
+    } else if (witness_enabled_now && timeline_.visible && has_trajectory_) {
+        UpdateCurrentTimeClearance(/*force=*/true);
     }
 }
 
@@ -348,6 +486,24 @@ bool MotionPlanningSession::StartPlan() {
     last_status_message_ = "Motion planning requires GOB_BUILD_COAL=ON.";
     return false;
 #else
+    if (suspended_for_play_mode_) {
+        last_status_message_ = "Planning is suspended during Play Mode.";
+        return false;
+    }
+    if (config_.retimer == MotionPlanningRetimer::Toppra && !IsToppraAvailable()) {
+        status_ = MotionPlanningStatus::Failed;
+        last_status_message_ = "TOPP-RA retimer is unavailable (built with GOB_BUILD_TOPPRA=OFF).";
+        return false;
+    }
+    if (config_.retimer == MotionPlanningRetimer::Toppra && !config_.stop_at_endpoints) {
+        status_ = MotionPlanningStatus::Failed;
+        last_status_message_ = "TOPP-RA retimer requires Stop at Endpoints.";
+        return false;
+    }
+
+    GetBridge().SetDefaultDynamicLimits(config_.default_acceleration_limit,
+                                        config_.use_default_jerk_limit,
+                                        config_.default_jerk_limit);
     const PlanningSceneBridge& bridge = GetBridge();
     if (!bridge.IsReady()) {
         status_ = bridge.HasSyncError() ? MotionPlanningStatus::SyncError : MotionPlanningStatus::Unavailable;
@@ -391,6 +547,7 @@ bool MotionPlanningSession::StartPlan() {
     req.ee_link_id = ResolveEndEffectorLinkId();
     req.start_q = start_q_;
     req.goal_q = goal_q_;
+    req.joint_names = bridge.GetJointNames();
     req.config = config_;
     req.snapshot = snap;
 
@@ -427,20 +584,190 @@ bool MotionPlanningSession::StartPreview() {
     if (!has_trajectory_) {
         return false;
     }
-    preview_active_ = true;
-    preview_time_ = 0.0;
+    if (!timeline_.visible) {
+        timeline_.current_time_s = 0.0;
+        timeline_.ping_pong_direction = 1;
+    } else if (timeline_.loop_mode == TrajectoryLoopMode::Once &&
+               timeline_.current_time_s >= trajectory_duration_s_ - 1e-6) {
+        timeline_.current_time_s = 0.0;
+    }
+    timeline_.visible = true;
+    timeline_.playing = true;
     RebuildPreviewOverlayAtCurrentTime();
     return true;
 }
 
+void MotionPlanningSession::PausePreview() {
+    if (!has_trajectory_) {
+        timeline_.playing = false;
+        return;
+    }
+    timeline_.playing = false;
+    if (timeline_.visible) {
+        RebuildPreviewOverlayAtCurrentTime();
+    }
+}
+
 void MotionPlanningSession::StopPreview() {
-    preview_active_ = false;
+    timeline_.visible = false;
+    timeline_.playing = false;
+    timeline_.current_time_s = 0.0;
+    timeline_.ping_pong_direction = 1;
     preview_overlay_meshes_.clear();
+    current_time_clearance_ = CurrentTimeClearanceData{};
+    last_clearance_query_time_ = std::numeric_limits<double>::quiet_NaN();
+}
+
+bool MotionPlanningSession::SeekPreviewTime(double time_seconds) {
+    if (!has_trajectory_ || !std::isfinite(time_seconds)) {
+        return false;
+    }
+    timeline_.visible = true;
+    timeline_.playing = false;
+    timeline_.current_time_s = std::clamp(time_seconds, 0.0, trajectory_duration_s_);
+    RebuildPreviewOverlayAtCurrentTime();
+    return true;
+}
+
+bool MotionPlanningSession::StepPreview(int steps) {
+    if (!has_trajectory_) {
+        return false;
+    }
+    const double base_t = timeline_.visible ? timeline_.current_time_s : 0.0;
+    const double dt = std::max(1e-4, timeline_.step_dt_s);
+    return SeekPreviewTime(base_t + static_cast<double>(steps) * dt);
+}
+
+bool MotionPlanningSession::JumpToWaypoint(int waypoint_index) {
+    if (!has_trajectory_ || profile_cache_.waypoint_times.empty()) {
+        return false;
+    }
+    const int clamped = std::clamp(waypoint_index, 0, static_cast<int>(profile_cache_.waypoint_times.size()) - 1);
+    const double t0 = profile_cache_.waypoint_times.front();
+    return SeekPreviewTime(profile_cache_.waypoint_times[static_cast<std::size_t>(clamped)] - t0);
+}
+
+bool MotionPlanningSession::JumpToWorstClearance() {
+    if (!has_trajectory_ || !debug_overlay_.has_sampled_clearance) {
+        return false;
+    }
+    const double t0 = profile_cache_.waypoint_times.empty() ? 0.0 : profile_cache_.waypoint_times.front();
+    return SeekPreviewTime(debug_overlay_.sampled_worst_time - t0);
+}
+
+void MotionPlanningSession::SetPreviewPlaybackSpeed(double speed) {
+    if (!std::isfinite(speed)) return;
+    timeline_.playback_speed = std::clamp(speed, 0.1, 2.0);
+}
+
+void MotionPlanningSession::SetPreviewLoopMode(TrajectoryLoopMode mode) {
+    timeline_.loop_mode = mode;
+    if (mode != TrajectoryLoopMode::PingPong) {
+        timeline_.ping_pong_direction = 1;
+    }
+}
+
+void MotionPlanningSession::SetPreviewStepDt(double step_dt_s) {
+    if (!std::isfinite(step_dt_s)) return;
+    timeline_.step_dt_s = std::clamp(step_dt_s, 1e-4, 1.0);
+}
+
+void MotionPlanningSession::RefreshCurrentTimeClearance(bool force) {
+    UpdateCurrentTimeClearance(force);
+}
+
+void MotionPlanningSession::AdvanceTimeline(double dt_seconds) {
+    if (!timeline_.visible || !timeline_.playing || !has_trajectory_ ||
+        !std::isfinite(dt_seconds) || dt_seconds <= 0.0) {
+        return;
+    }
+    if (trajectory_duration_s_ <= 1e-9) {
+        timeline_.current_time_s = 0.0;
+        timeline_.playing = false;
+        RebuildPreviewOverlayAtCurrentTime();
+        return;
+    }
+    const double step = dt_seconds * timeline_.playback_speed;
+    switch (timeline_.loop_mode) {
+        case TrajectoryLoopMode::Once: {
+            const double next_t = timeline_.current_time_s + step;
+            if (next_t >= trajectory_duration_s_) {
+                timeline_.current_time_s = trajectory_duration_s_;
+                timeline_.playing = false;
+            } else {
+                timeline_.current_time_s = next_t;
+            }
+            break;
+        }
+        case TrajectoryLoopMode::Loop: {
+            double next_t = std::fmod(timeline_.current_time_s + step, trajectory_duration_s_);
+            if (next_t < 0.0) next_t += trajectory_duration_s_;
+            timeline_.current_time_s = std::clamp(next_t, 0.0, trajectory_duration_s_);
+            break;
+        }
+        case TrajectoryLoopMode::PingPong: {
+            const double period = 2.0 * trajectory_duration_s_;
+            const double phase_cur = (timeline_.ping_pong_direction >= 0)
+                    ? timeline_.current_time_s
+                    : (period - timeline_.current_time_s);
+            double phase = std::fmod(phase_cur + step, period);
+            if (phase < 0.0) phase += period;
+            if (phase < trajectory_duration_s_) {
+                timeline_.current_time_s = std::clamp(phase, 0.0, trajectory_duration_s_);
+                timeline_.ping_pong_direction = 1;
+            } else {
+                timeline_.current_time_s = std::clamp(period - phase, 0.0, trajectory_duration_s_);
+                timeline_.ping_pong_direction = -1;
+            }
+            break;
+        }
+    }
+    RebuildPreviewOverlayAtCurrentTime();
+}
+
+void MotionPlanningSession::UpdateCurrentTimeClearance(bool force) {
+#if defined(GOBOT_HAS_PLANNING)
+    if (!timeline_.visible || !has_trajectory_ || !planned_snapshot_ ||
+        trajectory_.num_waypoints() < 2 || !config_.show_collision_witnesses) {
+        current_time_clearance_ = CurrentTimeClearanceData{};
+        last_clearance_query_time_ = std::numeric_limits<double>::quiet_NaN();
+        return;
+    }
+    const double t0 = trajectory_.times.size() > 0 ? static_cast<double>(trajectory_.times(0)) : 0.0;
+    const double query_t = t0 + timeline_.current_time_s;
+    if (!force && std::isfinite(last_clearance_query_time_) &&
+        std::abs(query_t - last_clearance_query_time_) <= 1e-6 &&
+        current_time_clearance_.valid) {
+        return;
+    }
+    const int J = trajectory_.num_joints();
+    if (J <= 0 || J != planned_snapshot_->kin.num_joints()) {
+        current_time_clearance_ = CurrentTimeClearanceData{};
+        return;
+    }
+    Eigen::VectorXd q(J);
+    trajectory_.sample_single(query_t, q, nullptr, nullptr);
+    const planning::ConfigurationClearanceNative clr = planning::evaluate_configuration_clearance(
+            *planned_snapshot_, q, config_.margin, config_.world_margin, /*verify_original=*/true);
+    last_clearance_query_time_ = query_t;
+    current_time_clearance_ = CurrentTimeClearanceData{};
+    current_time_clearance_.valid = clr.valid;
+    current_time_clearance_.query_time_s = query_t;
+    current_time_clearance_.mesh_intersection = clr.mesh_intersection;
+    current_time_clearance_.min_distance = clr.min_distance;
+    current_time_clearance_.shape_pair = clr.shape_pair;
+    current_time_clearance_.has_witness_points = clr.has_witness;
+    current_time_clearance_.witness_a = clr.witness_a.template cast<RealType>();
+    current_time_clearance_.witness_b = clr.witness_b.template cast<RealType>();
+#else
+    (void)force;
+    current_time_clearance_ = CurrentTimeClearanceData{};
+#endif
 }
 
 void MotionPlanningSession::RebuildPreviewOverlayAtCurrentTime() {
 #if defined(GOBOT_HAS_PLANNING)
-    if (!preview_active_ || !has_trajectory_ || !planned_snapshot_) {
+    if (!timeline_.visible || !has_trajectory_ || !planned_snapshot_) {
         preview_overlay_meshes_.clear();
         return;
     }
@@ -449,13 +776,15 @@ void MotionPlanningSession::RebuildPreviewOverlayAtCurrentTime() {
         preview_overlay_meshes_.clear();
         return;
     }
+    const double t0 = trajectory_.times.size() > 0 ? static_cast<double>(trajectory_.times(0)) : 0.0;
     Eigen::VectorXd q(J);
-    trajectory_.sample_single(preview_time_, q, nullptr, nullptr);
+    trajectory_.sample_single(t0 + timeline_.current_time_s, q, nullptr, nullptr);
     Color albedo;
     Color emissive;
     const bool is_stale = (status_ == MotionPlanningStatus::Stale) || debug_overlay_.is_stale;
     ColorsForPlanPreview(is_stale, &albedo, &emissive);
     preview_overlay_meshes_ = GetBridge().BuildGhostOverlayMeshes(*planned_snapshot_, q, albedo, emissive);
+    UpdateCurrentTimeClearance(/*force=*/false);
 #else
     preview_overlay_meshes_.clear();
 #endif
@@ -467,9 +796,10 @@ std::vector<LinkSphereOverlay> MotionPlanningSession::CollectCurrentLinkSpheres(
         return {};
     }
 #if defined(GOBOT_HAS_PLANNING)
-    if (preview_active_ && has_trajectory_ && planned_snapshot_ && trajectory_.num_waypoints() >= 2) {
+    if (timeline_.visible && has_trajectory_ && planned_snapshot_ && trajectory_.num_waypoints() >= 2) {
+        const double t0 = trajectory_.times.size() > 0 ? static_cast<double>(trajectory_.times(0)) : 0.0;
         Eigen::VectorXd q(trajectory_.num_joints());
-        trajectory_.sample_single(preview_time_, q, nullptr, nullptr);
+        trajectory_.sample_single(t0 + timeline_.current_time_s, q, nullptr, nullptr);
         return bridge.CollectLinkSpheres(*planned_snapshot_, q);
     }
 #endif
@@ -494,7 +824,34 @@ void MotionPlanningSession::Update(const Node* scene_root,
     ClearTrajectoryAndPreview();
     return;
 #else
-    if (is_play_mode || scene_root == nullptr || active_robot == nullptr) {
+    if (is_play_mode) {
+        const bool was_planning = (status_ == MotionPlanningStatus::Planning) || (active_request_seq_ != 0);
+        if (was_planning) {
+            InvalidateActiveRequest();
+            if (has_trajectory_) {
+                const bool exact_match = planned_snapshot_id_.MatchesSnapshot(bound_snapshot_id_) &&
+                                         planned_request_revision_ == request_revision_;
+                status_ = exact_match ? MotionPlanningStatus::Ready : MotionPlanningStatus::Stale;
+                debug_overlay_.is_stale = !exact_match;
+                last_status_message_ = exact_match
+                        ? "Ready"
+                        : "Scene or parameters changed; Re-Plan required.";
+            } else {
+                status_ = MotionPlanningStatus::Cancelled;
+                last_status_message_ = "Planning cancelled upon entering Play Mode.";
+            }
+        }
+        // Suspend planning without discarding cached start/goal/trajectory; restore on Play stop.
+        suspended_for_play_mode_ = true;
+        timeline_.playing = false;
+        preview_overlay_meshes_.clear();
+        return;
+    }
+
+    const bool resumed_from_play = suspended_for_play_mode_;
+    suspended_for_play_mode_ = false;
+
+    if (scene_root == nullptr || active_robot == nullptr) {
         InvalidateActiveRequest();
         ClearTrajectoryAndPreview();
         bound_snapshot_id_ = PlanningSnapshotIdentity{};
@@ -503,11 +860,14 @@ void MotionPlanningSession::Update(const Node* scene_root,
         start_q_.resize(0);
         goal_q_.resize(0);
         status_ = MotionPlanningStatus::Unavailable;
-        last_status_message_ = is_play_mode ? "Planning disabled during Play Mode." : "No active robot in scene.";
+        last_status_message_ = "No active robot in scene.";
         return;
     }
 
     PlanningSceneBridge& bridge = GetBridge();
+    bridge.SetDefaultDynamicLimits(config_.default_acceleration_limit,
+                                   config_.use_default_jerk_limit,
+                                   config_.default_jerk_limit);
     if (!bridge.EnsureSynced(scene_root, active_robot, scene_epoch, scene_change_version)) {
         InvalidateActiveRequest();
         ClearTrajectoryAndPreview();
@@ -548,6 +908,9 @@ void MotionPlanningSession::Update(const Node* scene_root,
         status_ = MotionPlanningStatus::Idle;
         last_status_message_.clear();
     }
+    if (resumed_from_play && timeline_.visible && has_trajectory_) {
+        RebuildPreviewOverlayAtCurrentTime();
+    }
 
     // Drain completed results from worker thread.
     std::deque<CompletedPlanResult> ready_results;
@@ -569,6 +932,10 @@ void MotionPlanningSession::Update(const Node* scene_root,
         last_completed_request_seq_ = res.request_seq;
         last_total_ms_ = res.total_ms;
         last_seed_strategy_ = res.seed_strategy;
+        last_retimer_name_ = res.retimer_name;
+        last_retimer_solve_path_ = res.retimer_solve_path;
+        last_retimer_used_fallback_ = res.retimer_used_fallback;
+        last_retimer_fallback_reason_ = res.retimer_fallback_reason;
 
         if (res.cancelled) {
             status_ = MotionPlanningStatus::Cancelled;
@@ -600,6 +967,9 @@ void MotionPlanningSession::Update(const Node* scene_root,
         planned_snapshot_id_ = res.snapshot_id;
         planned_request_revision_ = res.request_revision;
         debug_overlay_ = std::move(res.debug_overlay);
+        profile_cache_ = std::move(res.profile_cache);
+        current_time_clearance_ = CurrentTimeClearanceData{};
+        last_clearance_query_time_ = std::numeric_limits<double>::quiet_NaN();
         has_trajectory_ = (trajectory_.num_waypoints() >= 2);
         trajectory_waypoints_ = trajectory_.num_waypoints();
         trajectory_spline_order_ = trajectory_.spline_order;
@@ -619,8 +989,9 @@ void MotionPlanningSession::Update(const Node* scene_root,
             debug_overlay_.is_stale = true;
             last_status_message_ = "Scene or parameters changed during planning; Re-Plan required.";
         }
-        if (preview_active_) {
-            preview_time_ = 0.0;
+        if (timeline_.visible) {
+            timeline_.current_time_s = 0.0;
+            timeline_.ping_pong_direction = 1;
             RebuildPreviewOverlayAtCurrentTime();
         }
     }
@@ -635,18 +1006,19 @@ void MotionPlanningSession::Update(const Node* scene_root,
         debug_overlay_.has_witness_points = clearance.has_witness;
         debug_overlay_.witness_a = clearance.witness_a.template cast<RealType>();
         debug_overlay_.witness_b = clearance.witness_b.template cast<RealType>();
+        if (clearance.valid &&
+            clearance.sample_times.size() == clearance.sample_min_distances.size() &&
+            clearance.sample_times.size() == clearance.sample_mesh_intersection.size() &&
+            !clearance.sample_times.empty()) {
+            profile_cache_.has_clearance_profile = true;
+            profile_cache_.clearance_times = std::move(sampled->clearance.sample_times);
+            profile_cache_.clearance_min_distances = std::move(sampled->clearance.sample_min_distances);
+            profile_cache_.clearance_mesh_intersection = std::move(sampled->clearance.sample_mesh_intersection);
+        }
     }
 
-    // Advance read-only preview playback if active.
-    if (preview_active_ && has_trajectory_ && dt_seconds > 0.0) {
-        if (trajectory_duration_s_ > 1e-6) {
-            preview_time_ = std::fmod(preview_time_ + dt_seconds, trajectory_duration_s_);
-            if (preview_time_ < 0.0) preview_time_ = 0.0;
-        } else {
-            preview_time_ = 0.0;
-        }
-        RebuildPreviewOverlayAtCurrentTime();
-    }
+    // Advance read-only timeline playback if playing.
+    AdvanceTimeline(dt_seconds);
 #endif
 }
 
@@ -709,6 +1081,10 @@ void MotionPlanningSession::WorkerLoop() {
                 native_req.config.acceleration_scale = req.config.acceleration_scale;
                 native_req.config.jerk_scale = req.config.jerk_scale;
                 native_req.config.spline_order = req.config.spline_order;
+                native_req.config.retimer = (req.config.retimer == MotionPlanningRetimer::Toppra)
+                        ? planning::RetimerType::Toppra
+                        : planning::RetimerType::Builtin;
+                native_req.config.stop_at_endpoints = req.config.stop_at_endpoints;
                 native_req.config.strict_ccd = req.config.strict_ccd;
                 native_req.config.use_global_seeding = req.config.use_global_seeding;
                 native_req.config.num_seeds = req.config.num_seeds;
@@ -729,11 +1105,17 @@ void MotionPlanningSession::WorkerLoop() {
                     out.strict_ccd = StrictCCDStatus::Failed;
                 }
                 out.seed_strategy = res.diagnostics.seed_strategy;
+                out.retimer_name = planning::retimer_type_name(native_req.config.retimer);
+                out.retimer_solve_path = res.diagnostics.retimer_solve_path;
+                out.retimer_used_fallback = res.diagnostics.retimer_used_fallback;
+                out.retimer_fallback_reason = res.diagnostics.retimer_fallback_reason;
                 out.reason = res.reason;
 
                 if (res.success && !out.cancelled &&
                     !(cancel_ptr != nullptr && cancel_ptr->load(std::memory_order_relaxed))) {
                     out.trajectory = std::move(res.trajectory);
+                    out.profile_cache = BuildProfileCacheForTrajectory(
+                            out.trajectory, *req.snapshot, req.config, req.joint_names);
 
                     // Compute debug overlay data from the FINAL retimed spline + planned snapshot.
                     TrajectoryDebugOverlayData dbg;
@@ -845,6 +1227,11 @@ MotionPlanningDiagnostics MotionPlanningSession::GetDiagnostics() const {
     d.num_waypoints = trajectory_waypoints_;
     d.spline_order = trajectory_spline_order_;
     d.seed_strategy = last_seed_strategy_;
+    d.retimer_name = last_retimer_name_;
+    d.retimer_solve_path = last_retimer_solve_path_;
+    d.retimer_used_fallback = last_retimer_used_fallback_;
+    d.retimer_fallback_reason = last_retimer_fallback_reason_;
+    d.suspended_for_play_mode = suspended_for_play_mode_;
     d.status_message = last_status_message_;
     d.has_sampled_clearance = debug_overlay_.has_sampled_clearance;
     d.sampled_mesh_intersection = debug_overlay_.sampled_mesh_intersection;

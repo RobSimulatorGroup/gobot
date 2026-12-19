@@ -374,6 +374,36 @@ void PlanningSceneBridge::SetExtraIgnoredPairs(std::vector<std::pair<std::string
     has_sync_cache_ = false;
 }
 
+void PlanningSceneBridge::SetDefaultDynamicLimits(double acceleration_limit,
+                                                  bool use_default_jerk_limit,
+                                                  double jerk_limit) {
+    const double clamped_acc = std::clamp(acceleration_limit, 0.1, 1000.0);
+    const double clamped_jerk = std::clamp(jerk_limit, 0.5, 10000.0);
+    const bool acc_changed = std::abs(clamped_acc - default_acceleration_limit_) > 1e-12;
+    const bool jerk_changed = (use_default_jerk_limit != use_default_jerk_limit_) ||
+                              (use_default_jerk_limit && std::abs(clamped_jerk - default_jerk_limit_) > 1e-12);
+    default_acceleration_limit_ = clamped_acc;
+    use_default_jerk_limit_ = use_default_jerk_limit;
+    default_jerk_limit_ = clamped_jerk;
+#if defined(GOBOT_HAS_PLANNING)
+    if (world_ != nullptr && !joint_names_.empty()) {
+        const Eigen::Index J = static_cast<Eigen::Index>(joint_names_.size());
+        if (acc_changed) {
+            world_->set_acceleration_limits(Eigen::VectorXd::Constant(J, default_acceleration_limit_));
+        }
+        if (jerk_changed) {
+            const double jval = use_default_jerk_limit_
+                    ? default_jerk_limit_
+                    : std::numeric_limits<double>::infinity();
+            world_->set_jerk_limits(Eigen::VectorXd::Constant(J, jval));
+        }
+    }
+#else
+    (void)acc_changed;
+    (void)jerk_changed;
+#endif
+}
+
 PlanningSnapshotIdentity PlanningSceneBridge::GetCurrentSnapshotIdentity() const noexcept {
     PlanningSnapshotIdentity id;
 #if defined(GOBOT_HAS_PLANNING)
@@ -1046,6 +1076,10 @@ bool PlanningSceneBridge::SyncFromScene(
                                        std::move(axes), std::move(branches),
                                        body_names, joint_names_canon,
                                        lo_vec, hi_vec, vel_vec, acc_vec, init_vec, link_index_str);
+            if (use_default_jerk_limit_) {
+                new_world->set_jerk_limits(Eigen::VectorXd::Constant(
+                        static_cast<Eigen::Index>(joint_names_canon.size()), default_jerk_limit_));
+            }
 
             for (const auto& [la, lb] : adjacent_link_pairs) {
                 new_world->set_auto_collision_disabled(la, lb);

@@ -787,6 +787,383 @@ TEST(MotionPlanningSession, PlanningAbiSingletonAndCrossDsoLifecycle) {
     EXPECT_TRUE(grad.allFinite());
 }
 
+TEST(MotionPlanningSession, TimelineStateMachineModesScrubAndLiveWitness) {
+    ProjectSettings settings;
+    Node* root = LoadPandaWorld(&settings);
+    ASSERT_NE(root, nullptr);
+    Robot3D* panda = FindFirstRobot(root);
+    ASSERT_NE(panda, nullptr);
+
+    PlanningSceneBridge bridge;
+    MotionPlanningSession planner(&bridge);
+    planner.Update(root, panda, /*scene_epoch=*/1, /*scene_change_version=*/1, /*is_play_mode=*/false, 0.0);
+    ASSERT_TRUE(bridge.IsReady());
+
+    const Eigen::VectorXd q_start = MakeSafePandaStart(bridge);
+    Eigen::VectorXd q_goal = q_start;
+    q_goal(0) += 0.45;
+    q_goal(3) += 0.25;
+    planner.SetStartJointPositions(q_start);
+    planner.SetGoalJointPositions(q_goal);
+
+    MotionPlanningConfig cfg = planner.GetConfig();
+    cfg.waypoints = 10;
+    cfg.timeout_s = 10.0;
+    planner.SetConfig(cfg);
+
+    ASSERT_TRUE(planner.StartPlan());
+    ASSERT_TRUE(planner.WaitForIdle(std::chrono::milliseconds(10000)));
+    planner.Update(root, panda, 1, 1, false, 0.0);
+
+    ASSERT_EQ(planner.GetStatus(), MotionPlanningStatus::Ready) << planner.GetDiagnostics().status_message;
+    ASSERT_TRUE(planner.HasTrajectory());
+    const double dur = planner.GetTrajectoryDuration();
+    ASSERT_GT(dur, 0.05);
+
+    // Profile cache and async clearance profile must both be populated after WaitForIdle.
+    const TrajectoryProfileCache& prof = planner.GetTrajectoryProfile();
+    ASSERT_TRUE(prof.valid);
+    EXPECT_EQ(static_cast<int>(prof.waypoint_times.size()), planner.GetDiagnostics().num_waypoints);
+    EXPECT_GE(prof.sample_times.size(), prof.waypoint_times.size());
+    EXPECT_EQ(prof.joints.size(), bridge.GetJointNames().size());
+    ASSERT_TRUE(prof.has_clearance_profile);
+    EXPECT_EQ(prof.clearance_times.size(), prof.clearance_min_distances.size());
+    EXPECT_GT(prof.clearance_times.size(), 1u);
+
+    // Once mode: advances to duration and auto-pauses while keeping Ghost visible.
+    planner.SetPreviewLoopMode(TrajectoryLoopMode::Once);
+    planner.SetPreviewPlaybackSpeed(2.0);
+    ASSERT_TRUE(planner.StartPreview());
+    EXPECT_TRUE(planner.IsPreviewActive());
+    EXPECT_TRUE(planner.IsPreviewPlaying());
+    planner.Update(root, panda, 1, 1, false, dur);  // 2.0x speed -> exceeds duration
+    EXPECT_DOUBLE_EQ(planner.GetPreviewTime(), dur);
+    EXPECT_TRUE(planner.IsPreviewActive());
+    EXPECT_FALSE(planner.IsPreviewPlaying());
+    EXPECT_FALSE(planner.GetPreviewOverlayMeshes().empty());
+
+    // Calling StartPreview() while parked at end in Once mode rewinds to 0 and resumes.
+    ASSERT_TRUE(planner.StartPreview());
+    EXPECT_DOUBLE_EQ(planner.GetPreviewTime(), 0.0);
+    EXPECT_TRUE(planner.IsPreviewPlaying());
+
+    // Pause keeps ghost visible and stops advancing.
+    planner.Update(root, panda, 1, 1, false, 0.02);
+    const double t_before_pause = planner.GetPreviewTime();
+    EXPECT_GT(t_before_pause, 0.0);
+    planner.PausePreview();
+    EXPECT_TRUE(planner.IsPreviewActive());
+    EXPECT_FALSE(planner.IsPreviewPlaying());
+    planner.Update(root, panda, 1, 1, false, 0.10);
+    EXPECT_DOUBLE_EQ(planner.GetPreviewTime(), t_before_pause);
+
+    // PingPong mode reverses cleanly at end and start.
+    planner.SetPreviewLoopMode(TrajectoryLoopMode::PingPong);
+    planner.SetPreviewPlaybackSpeed(1.0);
+    ASSERT_TRUE(planner.SeekPreviewTime(dur * 0.8));
+    ASSERT_TRUE(planner.StartPreview());
+    planner.Update(root, panda, 1, 1, false, dur * 0.4);  // goes 0.8 -> 1.0 -> 0.8
+    EXPECT_NEAR(planner.GetPreviewTime(), dur * 0.8, 1e-6);
+    EXPECT_EQ(planner.GetTimelineState().ping_pong_direction, -1);
+    planner.Update(root, panda, 1, 1, false, dur * 1.0);  // goes 0.8 -> 0.0 -> 0.2
+    EXPECT_NEAR(planner.GetPreviewTime(), dur * 0.2, 1e-6);
+    EXPECT_EQ(planner.GetTimelineState().ping_pong_direction, 1);
+
+    // Loop mode wraps cleanly.
+    planner.SetPreviewLoopMode(TrajectoryLoopMode::Loop);
+    ASSERT_TRUE(planner.SeekPreviewTime(dur * 0.75));
+    ASSERT_TRUE(planner.StartPreview());
+    planner.Update(root, panda, 1, 1, false, dur * 0.5);
+    EXPECT_NEAR(planner.GetPreviewTime(), dur * 0.25, 1e-6);
+
+    // StepPreview and JumpToWaypoint / JumpToWorstClearance + live cursor witness parity.
+    planner.SetPreviewStepDt(0.02);
+    ASSERT_TRUE(planner.JumpToWaypoint(0));
+    EXPECT_DOUBLE_EQ(planner.GetPreviewTime(), 0.0);
+    EXPECT_FALSE(planner.IsPreviewPlaying());
+    ASSERT_TRUE(planner.StepPreview(2));
+    EXPECT_NEAR(planner.GetPreviewTime(), std::min(dur, 0.04), 1e-9);
+    ASSERT_TRUE(planner.StepPreview(-1));
+    EXPECT_NEAR(planner.GetPreviewTime(), std::min(dur, 0.02), 1e-9);
+
+    ASSERT_TRUE(planner.JumpToWorstClearance());
+    const TrajectoryDebugOverlayData& dbg = planner.GetDebugOverlayData();
+    const CurrentTimeClearanceData& cur_clr = planner.GetCurrentTimeClearance();
+    ASSERT_TRUE(cur_clr.valid);
+    EXPECT_NEAR(cur_clr.min_distance, dbg.sampled_min_distance, 1e-6);
+    EXPECT_EQ(cur_clr.shape_pair, dbg.sampled_shape_pair);
+    EXPECT_EQ(cur_clr.has_witness_points, dbg.has_witness_points);
+
+    // StopPreview clears overlay meshes and cursor clearance.
+    planner.StopPreview();
+    EXPECT_FALSE(planner.IsPreviewActive());
+    EXPECT_TRUE(planner.GetPreviewOverlayMeshes().empty());
+    EXPECT_FALSE(planner.GetCurrentTimeClearance().valid);
+
+    Object::Delete(root);
+}
+
+TEST(MotionPlanningSession, ProfileCachePreservesAllKnotsAbove512SampleCap) {
+    ProjectSettings settings;
+    Node* root = LoadPandaWorld(&settings);
+    ASSERT_NE(root, nullptr);
+    Robot3D* panda = FindFirstRobot(root);
+    ASSERT_NE(panda, nullptr);
+
+    PlanningSceneBridge bridge;
+    ASSERT_TRUE(bridge.EnsureSynced(root, panda, 1, 1));
+    const auto snap = bridge.CaptureSnapshot();
+    ASSERT_NE(snap, nullptr);
+    const int J = snap->kin.num_joints();
+
+    // 600-knot trajectory (> 512 sample cap) MUST preserve all 600 knots without dropping any.
+    constexpr int kDenseKnots = 600;
+    planning::TrajectoryNative dense;
+    dense.times = Eigen::VectorXd::LinSpaced(kDenseKnots, 0.0, 5.99);
+    dense.positions = planning::RowMatrixXd::Zero(kDenseKnots, J);
+    dense.velocities = planning::RowMatrixXd::Zero(kDenseKnots, J);
+    dense.accelerations = planning::RowMatrixXd::Zero(kDenseKnots, J);
+    dense.spline_order = 3;
+    for (int k = 0; k < kDenseKnots; ++k) {
+        dense.positions(k, 0) = 0.001 * static_cast<double>(k);
+    }
+
+    MotionPlanningConfig cfg;
+    const TrajectoryProfileCache cache = MotionPlanningSession::BuildProfileCacheForTrajectory(
+            dense, *snap, cfg, bridge.GetJointNames());
+    ASSERT_TRUE(cache.valid);
+    EXPECT_EQ(cache.waypoint_times.size(), static_cast<std::size_t>(kDenseKnots));
+    EXPECT_EQ(cache.sample_times.size(), static_cast<std::size_t>(kDenseKnots));
+    EXPECT_DOUBLE_EQ(cache.sample_times.front(), 0.0);
+    EXPECT_DOUBLE_EQ(cache.sample_times.back(), 5.99);
+    EXPECT_NEAR(cache.joints[0].sampled_max_position, 0.599, 1e-9);
+
+    // 16-knot trajectory (< 512 cap) subdivides smoothly (substeps=8 -> 121 samples) preserving every knot.
+    constexpr int kCoarseKnots = 16;
+    planning::TrajectoryNative coarse;
+    coarse.times = Eigen::VectorXd::LinSpaced(kCoarseKnots, 0.0, 1.5);
+    coarse.positions = planning::RowMatrixXd::Zero(kCoarseKnots, J);
+    coarse.velocities = planning::RowMatrixXd::Zero(kCoarseKnots, J);
+    coarse.accelerations = planning::RowMatrixXd::Zero(kCoarseKnots, J);
+    coarse.spline_order = 3;
+    const TrajectoryProfileCache coarse_cache = MotionPlanningSession::BuildProfileCacheForTrajectory(
+            coarse, *snap, cfg, bridge.GetJointNames());
+    ASSERT_TRUE(coarse_cache.valid);
+    EXPECT_EQ(coarse_cache.sample_times.size(), static_cast<std::size_t>((kCoarseKnots - 1) * 8 + 1));
+
+    Object::Delete(root);
+}
+
+TEST(MotionPlanningSession, ToppraRetimerOrder3AndOrder5WithOptInDefaultJerkLimit) {
+    if (!MotionPlanningSession::IsToppraAvailable()) {
+        GTEST_SKIP() << "Built with GOB_BUILD_TOPPRA=OFF";
+    }
+    ProjectSettings settings;
+    Node* root = LoadPandaWorld(&settings);
+    ASSERT_NE(root, nullptr);
+    Robot3D* panda = FindFirstRobot(root);
+    ASSERT_NE(panda, nullptr);
+
+    PlanningSceneBridge bridge;
+    MotionPlanningSession planner(&bridge);
+    planner.Update(root, panda, 1, 1, false, 0.0);
+    ASSERT_TRUE(bridge.IsReady());
+
+    // Default jerk limit MUST stay opt-in (disabled by default -> +inf in snapshot).
+    EXPECT_FALSE(planner.GetConfig().use_default_jerk_limit);
+    EXPECT_TRUE(std::isinf(bridge.CaptureSnapshot()->kin.jerk_limit()(0)));
+
+    const Eigen::VectorXd q_start = MakeSafePandaStart(bridge);
+    Eigen::VectorXd q_goal = q_start;
+    q_goal(0) += 0.45;
+    q_goal(2) -= 0.20;
+    q_goal(3) += 0.25;
+    planner.SetStartJointPositions(q_start);
+    planner.SetGoalJointPositions(q_goal);
+
+    // 1. TOPP-RA order=3
+    MotionPlanningConfig cfg = planner.GetConfig();
+    cfg.retimer = MotionPlanningRetimer::Toppra;
+    cfg.spline_order = 3;
+    cfg.stop_at_endpoints = true;
+    cfg.waypoints = 10;
+    cfg.timeout_s = 10.0;
+    planner.SetConfig(cfg);
+    ASSERT_TRUE(planner.StartPlan());
+    ASSERT_TRUE(planner.WaitForIdle(std::chrono::milliseconds(10000)));
+    planner.Update(root, panda, 1, 1, false, 0.0);
+    {
+        const MotionPlanningDiagnostics d = planner.GetDiagnostics();
+        ASSERT_EQ(d.status, MotionPlanningStatus::Ready) << d.status_message;
+        EXPECT_EQ(d.retimer_name, "toppra");
+        EXPECT_EQ(d.retimer_solve_path, "standard_order3");
+        EXPECT_FALSE(d.retimer_used_fallback);
+    }
+
+    // 2. TOPP-RA order=5 with default jerk limit OFF -> standard_order5, no fallback.
+    cfg.spline_order = 5;
+    cfg.use_default_jerk_limit = false;
+    planner.SetConfig(cfg);
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Stale);
+    ASSERT_TRUE(planner.StartPlan());
+    ASSERT_TRUE(planner.WaitForIdle(std::chrono::milliseconds(10000)));
+    planner.Update(root, panda, 1, 1, false, 0.0);
+    {
+        const MotionPlanningDiagnostics d = planner.GetDiagnostics();
+        ASSERT_EQ(d.status, MotionPlanningStatus::Ready) << d.status_message;
+        EXPECT_EQ(d.retimer_name, "toppra");
+        EXPECT_EQ(d.retimer_solve_path, "standard_order5");
+        EXPECT_FALSE(d.retimer_used_fallback);
+    }
+
+    // 3. TOPP-RA order=5 with default jerk limit ON -> finite jerk limits in snapshot & 3rd-order jerk path.
+    cfg.use_default_jerk_limit = true;
+    cfg.default_jerk_limit = 80.0;
+    planner.SetConfig(cfg);
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Stale);
+    EXPECT_NEAR(bridge.CaptureSnapshot()->kin.jerk_limit()(0), 80.0, 1e-9);
+    ASSERT_TRUE(planner.StartPlan());
+    ASSERT_TRUE(planner.WaitForIdle(std::chrono::milliseconds(10000)));
+    planner.Update(root, panda, 1, 1, false, 0.0);
+    {
+        const MotionPlanningDiagnostics d = planner.GetDiagnostics();
+        ASSERT_EQ(d.status, MotionPlanningStatus::Ready) << d.status_message;
+        EXPECT_EQ(d.retimer_name, "toppra");
+        EXPECT_NE(d.retimer_solve_path, "standard_order5");
+        EXPECT_TRUE(std::isfinite(planner.GetTrajectoryProfile().joints[0].jerk_limit));
+    }
+
+    Object::Delete(root);
+}
+
+TEST(MotionPlanningSession, PlayModeSuspendsPlanWithoutDiscardingAndCancelsInFlightPlanning) {
+    ProjectSettings settings;
+    Node* root = LoadPandaWorld(&settings);
+    ASSERT_NE(root, nullptr);
+    Robot3D* panda = FindFirstRobot(root);
+    ASSERT_NE(panda, nullptr);
+
+    PlanningSceneBridge bridge;
+    MotionPlanningSession planner(&bridge);
+    planner.Update(root, panda, 1, 1, false, 0.0);
+    ASSERT_TRUE(bridge.IsReady());
+
+    const Eigen::VectorXd q_start = MakeSafePandaStart(bridge);
+    Eigen::VectorXd q_goal = q_start;
+    q_goal(0) += 0.4;
+    planner.SetStartJointPositions(q_start);
+    planner.SetGoalJointPositions(q_goal);
+
+    MotionPlanningConfig cfg = planner.GetConfig();
+    cfg.waypoints = 10;
+    cfg.timeout_s = 10.0;
+    planner.SetConfig(cfg);
+
+    // 1. Plan to Ready, scrub to mid-trajectory, enter Play Mode, then exit Play Mode.
+    ASSERT_TRUE(planner.StartPlan());
+    ASSERT_TRUE(planner.WaitForIdle(std::chrono::milliseconds(10000)));
+    planner.Update(root, panda, 1, 1, false, 0.0);
+    ASSERT_EQ(planner.GetStatus(), MotionPlanningStatus::Ready);
+
+    const double mid_t = planner.GetTrajectoryDuration() * 0.5;
+    ASSERT_TRUE(planner.SeekPreviewTime(mid_t));
+    EXPECT_FALSE(planner.GetPreviewOverlayMeshes().empty());
+
+    // Enter Play Mode: hides overlay meshes, suspends, preserves start/goal/trajectory.
+    planner.Update(root, panda, 1, 1, /*is_play_mode=*/true, 0.016);
+    EXPECT_TRUE(planner.IsSuspendedForPlayMode());
+    EXPECT_TRUE(planner.HasTrajectory());
+    EXPECT_TRUE(planner.HasStartJointPositions());
+    EXPECT_TRUE(planner.HasGoalJointPositions());
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Ready);
+    EXPECT_TRUE(planner.GetPreviewOverlayMeshes().empty());
+    // Submitting a new plan while suspended for Play Mode must be refused without losing Ready state.
+    EXPECT_FALSE(planner.StartPlan());
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Ready);
+
+    // Exit Play Mode without editing scene -> seamlessly restores Ready and ghost overlay at mid_t.
+    planner.Update(root, panda, 1, 1, /*is_play_mode=*/false, 0.0);
+    EXPECT_FALSE(planner.IsSuspendedForPlayMode());
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Ready);
+    EXPECT_NEAR(planner.GetPreviewTime(), mid_t, 1e-9);
+    EXPECT_FALSE(planner.GetPreviewOverlayMeshes().empty());
+
+    // 2. Entering Play Mode while Planning MUST cancel the in-flight request and NOT leave status stuck in Planning.
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool entered_hook = false;
+    bool release_hook = false;
+    planner.SetTestWorkerHooks(
+            [&](std::uint64_t, const std::atomic<bool>&) {
+                std::unique_lock<std::mutex> lock(gate_mu);
+                entered_hook = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lock, [&] { return release_hook; });
+            },
+            nullptr);
+
+    ASSERT_TRUE(planner.StartPlan());
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Planning);
+    {
+        std::unique_lock<std::mutex> lock(gate_mu);
+        ASSERT_TRUE(gate_cv.wait_for(lock, std::chrono::milliseconds(5000), [&] { return entered_hook; }));
+    }
+
+    // Enter Play Mode while worker is blocked -> must leave Planning immediately and restore Ready (cached trajectory).
+    planner.Update(root, panda, 1, 1, /*is_play_mode=*/true, 0.016);
+    EXPECT_NE(planner.GetStatus(), MotionPlanningStatus::Planning);
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Ready);
+    EXPECT_TRUE(planner.HasTrajectory());
+
+    {
+        std::lock_guard<std::mutex> lock(gate_mu);
+        release_hook = true;
+    }
+    gate_cv.notify_all();
+    ASSERT_TRUE(planner.WaitForIdle(std::chrono::milliseconds(10000)));
+    planner.SetTestWorkerHooks(nullptr, nullptr);
+
+    // Exit Play Mode -> remains Ready, never stuck in Planning or overwritten by cancelled worker.
+    planner.Update(root, panda, 1, 1, /*is_play_mode=*/false, 0.0);
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Ready);
+    EXPECT_FALSE(planner.IsSuspendedForPlayMode());
+
+    // 3. Entering Play Mode while Planning with NO previous trajectory -> transitions to Cancelled (not stuck in Planning).
+    MotionPlanningSession fresh_planner(&bridge);
+    fresh_planner.Update(root, panda, 1, 1, false, 0.0);
+    fresh_planner.SetStartJointPositions(q_start);
+    fresh_planner.SetGoalJointPositions(q_goal);
+    fresh_planner.SetConfig(cfg);
+    entered_hook = false;
+    release_hook = false;
+    fresh_planner.SetTestWorkerHooks(
+            [&](std::uint64_t, const std::atomic<bool>&) {
+                std::unique_lock<std::mutex> lock(gate_mu);
+                entered_hook = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lock, [&] { return release_hook; });
+            },
+            nullptr);
+    ASSERT_TRUE(fresh_planner.StartPlan());
+    {
+        std::unique_lock<std::mutex> lock(gate_mu);
+        ASSERT_TRUE(gate_cv.wait_for(lock, std::chrono::milliseconds(5000), [&] { return entered_hook; }));
+    }
+    fresh_planner.Update(root, panda, 1, 1, /*is_play_mode=*/true, 0.016);
+    EXPECT_EQ(fresh_planner.GetStatus(), MotionPlanningStatus::Cancelled);
+    {
+        std::lock_guard<std::mutex> lock(gate_mu);
+        release_hook = true;
+    }
+    gate_cv.notify_all();
+    ASSERT_TRUE(fresh_planner.WaitForIdle(std::chrono::milliseconds(10000)));
+    fresh_planner.SetTestWorkerHooks(nullptr, nullptr);
+    fresh_planner.Update(root, panda, 1, 1, /*is_play_mode=*/false, 0.0);
+    EXPECT_EQ(fresh_planner.GetStatus(), MotionPlanningStatus::Cancelled);
+
+    Object::Delete(root);
+}
+
 #endif
 
 } // namespace gobot

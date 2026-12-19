@@ -651,6 +651,85 @@ FinalizeResultNative finalize_trajectory(
 }
 
 
+ConfigurationClearanceNative evaluate_configuration_clearance(
+    const WorldSnapshot& snap,
+    const Eigen::VectorXd& q,
+    double margin,
+    double world_margin,
+    bool verify_original) {
+    (void)margin;
+    (void)world_margin;
+    ConfigurationClearanceNative out;
+    const int J = snap.kin.num_joints();
+    if (J <= 0 || q.size() != J || !q.allFinite()) {
+        return out;
+    }
+    const int P = static_cast<int>(snap.pairs.size());
+    const bool use_esdf = snap.has_esdf();
+    if (P == 0 && !use_esdf) {
+        return out;
+    }
+
+    std::pair<bool, double> best_rank{true, std::numeric_limits<double>::infinity()};
+    auto consider = [&](int64_t pair_id, double distance,
+                        bool mesh_intersection, double ranking_distance) -> bool {
+        const std::pair<bool, double> rank{!mesh_intersection, ranking_distance};
+        if (rank >= best_rank) return false;
+        best_rank = rank;
+        out.valid = true;
+        out.mesh_intersection = mesh_intersection;
+        out.min_distance = distance;
+        out.shape_pair = snap.pair_display_name(pair_id);
+        out.has_witness = false;
+        out.witness_a.setZero();
+        out.witness_b.setZero();
+        return true;
+    };
+
+    const double unlimited = std::numeric_limits<double>::infinity();
+    if (P > 0) {
+        const int N_shapes = static_cast<int>(snap.shapes.size());
+        std::vector<double> frames(static_cast<size_t>(N_shapes * 12));
+        snap.compute_frames(q.data(), 1, frames.data());
+        for (int64_t p = 0; p < P; ++p) {
+            const auto& pair = snap.pairs[static_cast<size_t>(p)];
+            const auto& a = *snap.shapes[static_cast<size_t>(pair.shape_a)].shape;
+            const auto& b = *snap.shapes[static_cast<size_t>(pair.shape_b)].shape;
+            const double* fa = frames.data() + pair.shape_a * 12;
+            const double* fb = frames.data() + pair.shape_b * 12;
+            double convex[10];
+            eval_coal_distance(a, b, fa, fb, false, unlimited, convex);
+            double original = unlimited;
+            if (verify_original && (a.original != a.convex || b.original != b.convex)) {
+                eval_coal_distance(a, b, fa, fb, true, unlimited, &original);
+            }
+            const double distance = std::min(original, convex[0]);
+            const bool intersection = (original == -unlimited);
+            const double rank_dist = intersection ? convex[0] : distance;
+            if (consider(p, distance, intersection, rank_dist) && !intersection && distance == convex[0]) {
+                out.witness_a = transform_from(fa).transform(Eigen::Map<const Vec3>(convex + 1));
+                out.witness_b = transform_from(fb).transform(Eigen::Map<const Vec3>(convex + 4));
+                out.has_witness = true;
+            }
+        }
+    }
+    if (use_esdf) {
+        std::vector<Vec3> bpos(static_cast<size_t>(snap.kin.num_bodies()));
+        std::vector<Mat3> brot(static_cast<size_t>(snap.kin.num_bodies()));
+        snap.kin.fk_single(q.data(), bpos.data(), brot.data());
+        for (size_t si = 0; si < snap.esdf_spheres.size(); ++si) {
+            const auto& sphere = snap.esdf_spheres[si];
+            const Vec3 center = brot[static_cast<size_t>(sphere.body_id)] * sphere.local_center +
+                                bpos[static_cast<size_t>(sphere.body_id)];
+            const double distance = snap.esdf->collision_distance(center) - sphere.radius;
+            if (std::isfinite(distance)) {
+                consider(-static_cast<int64_t>(si + 1), distance, false, distance);
+            }
+        }
+    }
+    return out;
+}
+
 TrajectorySampledClearanceNative evaluate_trajectory_sampled_clearance(
     const WorldSnapshot& snap,
     const TrajectoryNative& traj,
@@ -691,17 +770,32 @@ TrajectorySampledClearanceNative evaluate_trajectory_sampled_clearance(
         return traj.times(seg) + u * (traj.times(seg + 1) - traj.times(seg));
     };
 
+    out.sample_times.resize(static_cast<size_t>(S));
+    out.sample_min_distances.assign(static_cast<size_t>(S), std::numeric_limits<double>::infinity());
+    out.sample_mesh_intersection.assign(static_cast<size_t>(S), 0);
+    std::vector<std::pair<bool, double>> sample_best_rank(
+        static_cast<size_t>(S), {true, std::numeric_limits<double>::infinity()});
+    for (int64_t s = 0; s < S; ++s) {
+        out.sample_times[static_cast<size_t>(s)] = sample_time_at(s);
+    }
+
     // Rank confirmed mesh intersections first, then smallest distance (tie-broken by convex margin violation).
     std::pair<bool, double> best_rank{true, std::numeric_limits<double>::infinity()};
     auto consider = [&](int64_t sample_idx, int64_t pair_id, double distance,
                         bool mesh_intersection, double ranking_distance) -> bool {
         const std::pair<bool, double> rank{!mesh_intersection, ranking_distance};
+        const size_t su = static_cast<size_t>(sample_idx);
+        if (rank < sample_best_rank[su]) {
+            sample_best_rank[su] = rank;
+            out.sample_min_distances[su] = mesh_intersection ? ranking_distance : distance;
+            out.sample_mesh_intersection[su] = mesh_intersection ? 1 : 0;
+        }
         if (rank >= best_rank) return false;
         best_rank = rank;
         out.valid = true;
         out.mesh_intersection = mesh_intersection;
         out.min_distance = distance;
-        out.worst_time = sample_time_at(sample_idx);
+        out.worst_time = out.sample_times[su];
         out.shape_pair = snap.pair_display_name(pair_id);
         out.has_witness = false;
         out.witness_a.setZero();
@@ -758,6 +852,11 @@ TrajectorySampledClearanceNative evaluate_trajectory_sampled_clearance(
                 }
             }
         }
+    }
+    if (!out.valid) {
+        out.sample_times.clear();
+        out.sample_min_distances.clear();
+        out.sample_mesh_intersection.clear();
     }
     return out;
 }

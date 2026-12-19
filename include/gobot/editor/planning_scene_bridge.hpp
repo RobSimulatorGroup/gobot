@@ -112,6 +112,12 @@ public:
                       std::uint64_t scene_change_version);
 
     void SetExtraIgnoredPairs(std::vector<std::pair<std::string, std::string>> pairs);
+    void SetDefaultDynamicLimits(double acceleration_limit,
+                                 bool use_default_jerk_limit,
+                                 double jerk_limit);
+    [[nodiscard]] double GetDefaultAccelerationLimit() const noexcept { return default_acceleration_limit_; }
+    [[nodiscard]] bool UseDefaultJerkLimit() const noexcept { return use_default_jerk_limit_; }
+    [[nodiscard]] double GetDefaultJerkLimit() const noexcept { return default_jerk_limit_; }
 
     [[nodiscard]] bool IsReady() const noexcept;
     [[nodiscard]] bool HasSyncError() const noexcept { return !last_sync_error_.empty(); }
@@ -201,6 +207,8 @@ private:
     std::vector<LinkVisualTemplate> visual_templates_;
     PlanningSceneSyncStats last_sync_stats_;
     double default_acceleration_limit_ = 10.0;
+    bool use_default_jerk_limit_ = false;
+    double default_jerk_limit_ = 100.0;
     std::uint64_t world_generation_ = 0;
     std::uint64_t sync_count_ = 0;
     bool has_sync_cache_ = false;

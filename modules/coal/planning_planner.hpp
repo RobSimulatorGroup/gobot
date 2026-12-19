@@ -202,6 +202,17 @@ struct FinalizeResultNative {
     std::string retimer_fallback_reason;
 };
 
+struct ConfigurationClearanceNative {
+    bool valid = false;
+    bool mesh_intersection = false;
+    double min_distance = std::numeric_limits<double>::infinity();
+    std::string shape_pair;
+    // World-space witnesses for the reported minimum clearance, valid only when has_witness is true.
+    bool has_witness = false;
+    Vec3 witness_a = Vec3::Zero();
+    Vec3 witness_b = Vec3::Zero();
+};
+
 struct TrajectorySampledClearanceNative {
     bool valid = false;
     bool mesh_intersection = false;
@@ -213,6 +224,10 @@ struct TrajectorySampledClearanceNative {
     Vec3 witness_a = Vec3::Zero();
     Vec3 witness_b = Vec3::Zero();
     int samples_checked = 0;
+    // Per-sample clearance profile recorded during the trajectory sweep (length == samples_checked when valid).
+    std::vector<double> sample_times;
+    std::vector<double> sample_min_distances;
+    std::vector<uint8_t> sample_mesh_intersection;
 };
 
 FinalizeResultNative finalize_trajectory(
@@ -225,6 +240,13 @@ FinalizeResultNative finalize_trajectory(
     const Eigen::VectorXd* start_acceleration = nullptr,
     const std::chrono::steady_clock::time_point* deadline = nullptr,
     const std::atomic<bool>* cancel_flag = nullptr);
+
+ConfigurationClearanceNative evaluate_configuration_clearance(
+    const WorldSnapshot& snap,
+    const Eigen::VectorXd& q,
+    double margin,
+    double world_margin,
+    bool verify_original = true);
 
 TrajectorySampledClearanceNative evaluate_trajectory_sampled_clearance(
     const WorldSnapshot& snap,

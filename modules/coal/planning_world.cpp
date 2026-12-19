@@ -1880,6 +1880,14 @@ void PlanningWorld::set_robot_base_pose(int branch_idx, const Vec3& pos, const M
     state_ = std::move(next);
 }
 
+void PlanningWorld::set_acceleration_limits(const Eigen::VectorXd& acceleration_limits) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    auto next = std::make_shared<WorldSnapshot>(*state_);
+    next->kin.set_acceleration_limits(acceleration_limits);
+    ++next->version;
+    state_ = std::move(next);
+}
+
 void PlanningWorld::set_jerk_limits(const Eigen::VectorXd& jerk_limits) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     auto next = std::make_shared<WorldSnapshot>(*state_);

@@ -57,6 +57,17 @@ enum class StrictCCDStatus {
     NotRun = 3,
 };
 
+enum class MotionPlanningRetimer {
+    Builtin = 0,
+    Toppra = 1,
+};
+
+enum class TrajectoryLoopMode {
+    Once = 0,
+    Loop = 1,
+    PingPong = 2,
+};
+
 struct MotionPlanningConfig {
     std::string end_effector_link;
     bool use_all_joints = true;
@@ -67,7 +78,12 @@ struct MotionPlanningConfig {
     double velocity_scale = 1.0;
     double acceleration_scale = 1.0;
     double jerk_scale = 1.0;
+    double default_acceleration_limit = 10.0;
+    bool use_default_jerk_limit = false;
+    double default_jerk_limit = 100.0;
     int spline_order = 3;
+    MotionPlanningRetimer retimer = MotionPlanningRetimer::Builtin;
+    bool stop_at_endpoints = true;
     bool strict_ccd = false;
     bool use_global_seeding = true;
     int waypoints = 16;
@@ -78,6 +94,63 @@ struct MotionPlanningConfig {
     bool show_ee_path = true;
     bool show_collision_witnesses = true;
     bool show_link_spheres = false;
+};
+
+struct TrajectoryTimelineState {
+    bool visible = false;
+    bool playing = false;
+    double current_time_s = 0.0;
+    double playback_speed = 1.0;
+    TrajectoryLoopMode loop_mode = TrajectoryLoopMode::Loop;
+    int ping_pong_direction = 1;
+    double step_dt_s = 1.0 / 60.0;
+};
+
+struct CurrentTimeClearanceData {
+    bool valid = false;
+    double query_time_s = 0.0;
+    bool mesh_intersection = false;
+    double min_distance = std::numeric_limits<double>::infinity();
+    std::string shape_pair;
+    bool has_witness_points = false;
+    Vector3 witness_a = Vector3::Zero();
+    Vector3 witness_b = Vector3::Zero();
+};
+
+struct TrajectoryJointProfile {
+    std::string joint_name;
+    std::vector<double> positions;
+    std::vector<double> velocities;
+    std::vector<double> accelerations;
+    std::vector<double> jerks;
+    double lower_limit = -std::numeric_limits<double>::infinity();
+    double upper_limit = std::numeric_limits<double>::infinity();
+    double velocity_limit = std::numeric_limits<double>::infinity();
+    double acceleration_limit = std::numeric_limits<double>::infinity();
+    double jerk_limit = std::numeric_limits<double>::infinity();
+    // Discrete sampled extrema across sample_times (distinct from continuous spline bounds).
+    double sampled_min_position = 0.0;
+    double sampled_max_position = 0.0;
+    double sampled_peak_velocity = 0.0;
+    double sampled_peak_acceleration = 0.0;
+    double sampled_peak_jerk = 0.0;
+};
+
+struct TrajectoryProfileCache {
+    bool valid = false;
+    int spline_order = 3;
+    double duration_s = 0.0;
+    std::vector<double> waypoint_times;
+    std::vector<double> sample_times;
+    std::vector<TrajectoryJointProfile> joints;
+
+    // Clearance time profile populated asynchronously by the sampled clearance sweep.
+    bool has_clearance_profile = false;
+    std::vector<double> clearance_times;
+    std::vector<double> clearance_min_distances;
+    std::vector<std::uint8_t> clearance_mesh_intersection;
+    double self_margin = 0.0;
+    double world_margin = 0.0;
 };
 
 struct TrajectoryDebugOverlayData {
@@ -111,6 +184,11 @@ struct MotionPlanningDiagnostics {
     int num_waypoints = 0;
     int spline_order = 3;
     std::string seed_strategy;
+    std::string retimer_name;
+    std::string retimer_solve_path;
+    bool retimer_used_fallback = false;
+    std::string retimer_fallback_reason;
+    bool suspended_for_play_mode = false;
     std::string status_message;
 
     // Sampled minimum clearance along the final retimed spline (separate from strict_ccd_status).
@@ -134,7 +212,13 @@ public:
     MotionPlanningSession& operator=(const MotionPlanningSession&) = delete;
 
     [[nodiscard]] static bool IsAvailable() noexcept;
+    [[nodiscard]] static bool IsToppraAvailable() noexcept;
 #if defined(GOBOT_HAS_PLANNING)
+    [[nodiscard]] static TrajectoryProfileCache BuildProfileCacheForTrajectory(
+            const planning::TrajectoryNative& trajectory,
+            const planning::WorldSnapshot& snapshot,
+            const MotionPlanningConfig& config,
+            const std::vector<std::string>& joint_names);
     [[nodiscard]] static planning::PlanningAbiInfo GetEditorRuntimePlanningAbiInfo() noexcept;
     [[nodiscard]] static std::pair<std::size_t, std::size_t> GetEditorRuntimeVoxelEsdfLayout() noexcept;
     [[nodiscard]] static std::pair<std::size_t, std::size_t> GetEditorRuntimeWorldSnapshotLayout() noexcept;
@@ -181,19 +265,38 @@ public:
     bool RePlan();
     void Stop();
 
-    // Read-only trajectory overlay preview (zero SceneTree mutations).
+    // Read-only trajectory timeline & overlay preview (zero SceneTree mutations).
     bool StartPreview();
+    void PausePreview();
     void StopPreview();
-    [[nodiscard]] bool IsPreviewActive() const noexcept { return preview_active_ && has_trajectory_; }
-    [[nodiscard]] double GetPreviewTime() const noexcept { return preview_time_; }
+    bool SeekPreviewTime(double time_seconds);
+    bool StepPreview(int steps);
+    bool JumpToWaypoint(int waypoint_index);
+    bool JumpToWorstClearance();
+    void SetPreviewPlaybackSpeed(double speed);
+    void SetPreviewLoopMode(TrajectoryLoopMode mode);
+    void SetPreviewStepDt(double step_dt_s);
+    void RefreshCurrentTimeClearance(bool force = false);
+
+    [[nodiscard]] bool IsPreviewActive() const noexcept { return timeline_.visible && has_trajectory_; }
+    [[nodiscard]] bool IsPreviewPlaying() const noexcept { return timeline_.visible && timeline_.playing && has_trajectory_; }
+    [[nodiscard]] double GetPreviewTime() const noexcept { return timeline_.current_time_s; }
+    [[nodiscard]] const TrajectoryTimelineState& GetTimelineState() const noexcept { return timeline_; }
     [[nodiscard]] double GetTrajectoryDuration() const noexcept { return trajectory_duration_s_; }
     [[nodiscard]] bool HasTrajectory() const noexcept { return has_trajectory_; }
+    [[nodiscard]] bool IsSuspendedForPlayMode() const noexcept { return suspended_for_play_mode_; }
 
     [[nodiscard]] const std::vector<VisualMeshRenderItem>& GetPreviewOverlayMeshes() const noexcept {
         return preview_overlay_meshes_;
     }
     [[nodiscard]] const TrajectoryDebugOverlayData& GetDebugOverlayData() const noexcept {
         return debug_overlay_;
+    }
+    [[nodiscard]] const CurrentTimeClearanceData& GetCurrentTimeClearance() const noexcept {
+        return current_time_clearance_;
+    }
+    [[nodiscard]] const TrajectoryProfileCache& GetTrajectoryProfile() const noexcept {
+        return profile_cache_;
     }
     [[nodiscard]] std::vector<LinkSphereOverlay> CollectCurrentLinkSpheres() const;
 
@@ -221,6 +324,7 @@ private:
         Eigen::VectorXd start_q;
         Eigen::VectorXd goal_q;
         std::vector<std::uint8_t> active_mask;
+        std::vector<std::string> joint_names;
         MotionPlanningConfig config;
 #if defined(GOBOT_HAS_PLANNING)
         std::shared_ptr<const planning::WorldSnapshot> snapshot;
@@ -237,8 +341,13 @@ private:
         StrictCCDStatus strict_ccd = StrictCCDStatus::Disabled;
         double total_ms = 0.0;
         std::string seed_strategy;
+        std::string retimer_name;
+        std::string retimer_solve_path;
+        bool retimer_used_fallback = false;
+        std::string retimer_fallback_reason;
         std::string reason;
         TrajectoryDebugOverlayData debug_overlay;
+        TrajectoryProfileCache profile_cache;
 #if defined(GOBOT_HAS_PLANNING)
         planning::TrajectoryNative trajectory;
         std::shared_ptr<const planning::WorldSnapshot> snapshot;
@@ -253,6 +362,8 @@ private:
     void ClearTrajectoryAndPreview();
     void InvalidateActiveRequest();
     void RebuildPreviewOverlayAtCurrentTime();
+    void UpdateCurrentTimeClearance(bool force);
+    void AdvanceTimeline(double dt_seconds);
     [[nodiscard]] int ResolveEndEffectorLinkId() const;
     [[nodiscard]] std::vector<std::uint8_t> BuildActiveMask(const PlanningSceneBridge& bridge) const;
     static bool SolverConfigChanged(const MotionPlanningConfig& a, const MotionPlanningConfig& b) noexcept;
@@ -285,13 +396,20 @@ private:
     int trajectory_waypoints_ = 0;
     int trajectory_spline_order_ = 3;
     std::string last_seed_strategy_;
+    std::string last_retimer_name_;
+    std::string last_retimer_solve_path_;
+    bool last_retimer_used_fallback_ = false;
+    std::string last_retimer_fallback_reason_;
     std::string last_status_message_;
 
     bool has_trajectory_ = false;
-    bool preview_active_ = false;
-    double preview_time_ = 0.0;
+    bool suspended_for_play_mode_ = false;
+    TrajectoryTimelineState timeline_;
     std::vector<VisualMeshRenderItem> preview_overlay_meshes_;
     TrajectoryDebugOverlayData debug_overlay_;
+    CurrentTimeClearanceData current_time_clearance_;
+    double last_clearance_query_time_ = std::numeric_limits<double>::quiet_NaN();
+    TrajectoryProfileCache profile_cache_;
 
 #if defined(GOBOT_HAS_PLANNING)
     planning::TrajectoryNative trajectory_;

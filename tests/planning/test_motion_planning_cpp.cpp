@@ -5908,3 +5908,64 @@ TEST(MotionPlanningCpp, ThreadPoolNestedConcurrentAndExceptionRecovery) {
     });
     EXPECT_EQ(recovered.load(), 256LL * 255LL / 2LL);
 }
+
+TEST(MotionPlanningCpp, ConfigurationClearanceAndTrajectoryProfileMatchesSweep) {
+    auto world = make_upright_cup_arm_world();
+    add_box_obstacle(*world, "side_pillar", gp::Vec3(0.18, 0.18, 0.50), gp::Vec3(0.55, 0.22, 0.35));
+
+    // Verify set_acceleration_limits validation and CoW snapshot version bump.
+    const uint64_t ver_before = world->version();
+    Eigen::VectorXd new_acc = Eigen::VectorXd::Constant(4, 6.5);
+    world->set_acceleration_limits(new_acc);
+    EXPECT_EQ(world->version(), ver_before + 1);
+    EXPECT_TRUE(world->snapshot()->kin.acceleration_limit().isApprox(new_acc, 1e-12));
+    EXPECT_THROW(world->set_acceleration_limits(Eigen::VectorXd::Constant(3, 5.0)), std::invalid_argument);
+    EXPECT_THROW(world->set_acceleration_limits(Eigen::VectorXd::Constant(4, -1.0)), std::invalid_argument);
+
+    gp::MotionPlannerNative planner(world);
+    gp::MotionPlanRequestNative req;
+    req.start_q = (Eigen::VectorXd(4) << -0.5, 0.35, -0.55, 0.2).finished();
+    req.goal_qs = {(Eigen::VectorXd(4) << 0.5, 0.35, -0.55, 0.2).finished()};
+    req.config.waypoints = 12;
+    req.config.margin = 0.002;
+    req.config.has_world_margin = true;
+    req.config.world_margin = 0.01;
+    req.config.stop_at_endpoints = true;
+    req.config.retime = true;
+
+    const auto res = planner.plan(req);
+    ASSERT_TRUE(res.success) << res.reason;
+
+    const auto snap = world->snapshot();
+    const auto sweep = gp::evaluate_trajectory_sampled_clearance(
+        *snap, res.trajectory, 0.002, 0.01, 4, true, nullptr);
+    ASSERT_TRUE(sweep.valid);
+    ASSERT_EQ(static_cast<int>(sweep.sample_times.size()), sweep.samples_checked);
+    ASSERT_EQ(static_cast<int>(sweep.sample_min_distances.size()), sweep.samples_checked);
+    ASSERT_EQ(static_cast<int>(sweep.sample_mesh_intersection.size()), sweep.samples_checked);
+    EXPECT_DOUBLE_EQ(sweep.sample_times.front(), res.trajectory.times(0));
+    EXPECT_DOUBLE_EQ(sweep.sample_times.back(), res.trajectory.times(res.trajectory.num_waypoints() - 1));
+
+    const double profile_min = *std::min_element(
+        sweep.sample_min_distances.begin(), sweep.sample_min_distances.end());
+    EXPECT_NEAR(profile_min, sweep.min_distance, 1e-9);
+
+    // Single-configuration query at worst_time must match the sweep minimum distance and witness.
+    Eigen::VectorXd q_worst(4);
+    res.trajectory.sample_single(sweep.worst_time, q_worst);
+    const auto single = gp::evaluate_configuration_clearance(*snap, q_worst, 0.002, 0.01, true);
+    ASSERT_TRUE(single.valid);
+    EXPECT_NEAR(single.min_distance, sweep.min_distance, 1e-9);
+    EXPECT_EQ(single.shape_pair, sweep.shape_pair);
+    EXPECT_EQ(single.has_witness, sweep.has_witness);
+    if (single.has_witness) {
+        EXPECT_LT((single.witness_a - sweep.witness_a).norm(), 1e-9);
+        EXPECT_LT((single.witness_b - sweep.witness_b).norm(), 1e-9);
+    }
+
+    // Invalid configuration size or NaN must safely return invalid without throwing.
+    EXPECT_FALSE(gp::evaluate_configuration_clearance(*snap, Eigen::VectorXd::Zero(2), 0.002, 0.01, true).valid);
+    Eigen::VectorXd q_nan = q_worst;
+    q_nan(0) = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(gp::evaluate_configuration_clearance(*snap, q_nan, 0.002, 0.01, true).valid);
+}

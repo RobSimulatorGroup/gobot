@@ -396,6 +396,7 @@ public:
     void set_auto_collision_disabled(const std::string& link_a, const std::string& link_b);
     void set_collision_enabled(const std::string& link_a, const std::string& link_b, bool enabled);
     void set_robot_base_pose(int branch_idx, const Vec3& pos, const Mat3& rot);
+    void set_acceleration_limits(const Eigen::VectorXd& acceleration_limits);
     void set_jerk_limits(const Eigen::VectorXd& jerk_limits);
     void set_occupancy_grid(const uint8_t* occupied, int nx, int ny, int nz,
                             const Vec3& origin, double resolution,

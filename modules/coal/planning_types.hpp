@@ -291,6 +291,7 @@ public:
     const Eigen::VectorXd& jerk_limit() const { return jerk_limit_; }
     const Eigen::VectorXd& initial_q() const { return initial_q_; }
 
+    void set_acceleration_limits(const Eigen::VectorXd& alim);
     void set_jerk_limits(const Eigen::VectorXd& jlim);
 
     const std::vector<uint8_t>& body_ancestor() const { return body_ancestor_; }

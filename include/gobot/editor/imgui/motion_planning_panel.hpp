@@ -21,6 +21,8 @@ public:
 
 private:
     std::string last_action_note_;
+    int curve_channel_ = 0;          // 0=Pos, 1=Vel, 2=Acc, 3=Jerk, 4=Clearance
+    int selected_joint_filter_ = -1; // -1=All, >=0 single joint index
 };
 
 } // namespace gobot
