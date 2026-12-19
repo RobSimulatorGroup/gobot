@@ -6,6 +6,9 @@
 
 #include "editor_test_helpers.hpp"
 
+#include <chrono>
+#include <thread>
+
 #include "gobot/core/os/input.hpp"
 #include "gobot/editor/drag_transaction_controller.hpp"
 
@@ -1357,4 +1360,348 @@ TEST(TestEditorInteractions, p31a_editor_headless_construct_and_per_tree_quit_ro
     Object::Delete(tree_b);
     tree_a->Finalize();
     Object::Delete(tree_a);
+}
+
+namespace gobot {
+namespace {
+
+class P31B2PhysicsProbeNode : public Node {
+    GOBCLASS(P31B2PhysicsProbeNode, Node)
+public:
+    int process_count{0};
+    int physics_count{0};
+    double last_process_dt{0.0};
+    double last_physics_dt{0.0};
+
+    void NotificationCallBack(NotificationType notification) {
+        if (notification == NotificationType::Process) {
+            ++process_count;
+            last_process_dt = GetProcessDeltaTime();
+        } else if (notification == NotificationType::PhysicsProcess) {
+            ++physics_count;
+            last_physics_dt = GetPhysicsProcessDeltaTime();
+        }
+    }
+};
+
+} // namespace
+} // namespace gobot
+
+TEST(TestEditorInteractions, p31b2_advance_play_physics_single_dispatch_pause_freeze_and_explicit_step) {
+    using namespace gobot;
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_p31b2_sync_play_physics";
+    std::filesystem::remove_all(project_dir);
+    std::filesystem::create_directories(project_dir);
+
+    setenv("PYTHONNOUSERSITE", "1", 1);
+    setenv("GOBOT_PYTHON_EXECUTABLE", GOBOT_TEST_PYTHON_EXECUTABLE, 1);
+    setenv("PYTHONPATH", GOBOT_TEST_PYTHON_PATH, 1);
+    setenv("HOME", "/tmp/gobot-test-home", 1);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    Input input;
+    RenderServer render_server;
+    SimulationServer simulation;
+    simulation.SetFixedTimeStep(static_cast<RealType>(0.02));
+    simulation.SetMaxSubSteps(4);
+
+    auto* editor_tree = Object::New<SceneTree>();
+    editor_tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    editor_tree->GetRoot()->AddChild(editor);
+
+    auto* editor_probe = Object::New<P31B2PhysicsProbeNode>();
+    editor_probe->SetName("EditorTreeProbe");
+    editor_tree->GetRoot()->AddChild(editor_probe);
+
+    Node3D* edited_root = editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+
+    const std::string script_source = R"PY(
+import pathlib
+import gobot
+
+class Script(gobot.NodeScript):
+    play_backend = gobot.PhysicsBackendType.Null
+
+    def _path(self):
+        return pathlib.Path(self.context.project_path) / "counts.txt"
+
+    def _read(self):
+        p = self._path()
+        if not p.exists():
+            return [0, 0, 0, 0]
+        return [int(x) for x in p.read_text().strip().split(",")]
+
+    def _write(self, vals):
+        self._path().write_text(",".join(str(x) for x in vals))
+
+    def _ready(self):
+        v = self._read()
+        v[0] += 1
+        self._write(v)
+
+    def _process(self, delta):
+        del delta
+        v = self._read()
+        v[1] += 1
+        self._write(v)
+
+    def _physics_process(self, delta):
+        del delta
+        v = self._read()
+        v[2] += 1
+        self._write(v)
+
+    def _exit_tree(self):
+        v = self._read()
+        v[3] += 1
+        self._write(v)
+)PY";
+    {
+        std::ofstream out(project_dir / "counter.py");
+        ASSERT_TRUE(out.good());
+        out << script_source;
+    }
+    auto script = MakeRef<PythonScript>();
+    script->SetPath("res://counter.py", false);
+    script->SetSourceCode(script_source);
+    edited_root->SetScript(script);
+
+    auto read_counts = [&]() -> std::string {
+        std::ifstream in(project_dir / "counts.txt");
+        return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    };
+
+    ASSERT_TRUE(editor->PlayScene()) << editor->GetScenePlaySessionLastError();
+    ASSERT_TRUE(editor->IsScenePlaySessionRunning());
+    ASSERT_NE(editor->GetRuntimeSceneTree(), nullptr);
+    EXPECT_NE(editor->GetRuntimeSceneTree(), editor_tree);
+    EXPECT_EQ(read_counts(), "1,0,0,0");
+
+    auto* runtime_probe = Object::New<P31B2PhysicsProbeNode>();
+    runtime_probe->SetName("RuntimePhysicsProbe");
+    editor->GetActiveSceneRoot()->AddChild(runtime_probe);
+
+    // 1. Editor SceneTree::PhysicsProcess must NEVER drive Play physics (single-dispatch guarantee).
+    editor_tree->PhysicsProcess(0.06);
+    EXPECT_EQ(simulation.GetFrameCount(), 0u);
+    EXPECT_EQ(runtime_probe->physics_count, 0);
+    EXPECT_EQ(read_counts(), "1,0,0,0");
+    const int editor_probe_phys_after_tree_tick = editor_probe->physics_count;
+
+    // 2. Editor::AdvancePlayPhysics drives SimulationServer::AdvanceRealtime -> exact 1x C++ & Python per fixed step.
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.06), 3);
+    EXPECT_EQ(simulation.GetFrameCount(), 3u);
+    EXPECT_EQ(runtime_probe->physics_count, 3);
+    EXPECT_NEAR(runtime_probe->last_physics_dt, 0.02, 1.0e-6);
+    EXPECT_EQ(runtime_probe->process_count, 0);
+    EXPECT_EQ(read_counts(), "1,0,3,0");
+    EXPECT_EQ(editor_probe->physics_count, editor_probe_phys_after_tree_tick);
+
+    // 3. Editor SceneTree::Process drives runtime Process ONCE without advancing physics.
+    EXPECT_FALSE(editor_tree->Process(1.0 / 60.0));
+    EXPECT_EQ(runtime_probe->process_count, 1);
+    EXPECT_EQ(runtime_probe->physics_count, 3);
+    EXPECT_EQ(simulation.GetFrameCount(), 3u);
+    EXPECT_EQ(read_counts(), "1,1,3,0");
+
+    // 4. Pause freezes normal realtime physics AND runtime Process.
+    ASSERT_TRUE(editor->PauseScene());
+    EXPECT_TRUE(simulation.IsPaused());
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.10), 0);
+    EXPECT_FALSE(editor_tree->Process(1.0 / 60.0));
+    editor_tree->PhysicsProcess(0.10);
+    EXPECT_EQ(simulation.GetFrameCount(), 3u);
+    EXPECT_EQ(runtime_probe->physics_count, 3);
+    EXPECT_EQ(runtime_probe->process_count, 1);
+    EXPECT_EQ(read_counts(), "1,1,3,0");
+
+    // 5. Explicit single-step while paused fires C++ & Python PhysicsProcess exactly once.
+    ASSERT_TRUE(editor->StepScene());
+    EXPECT_TRUE(simulation.IsPaused());
+    EXPECT_EQ(simulation.GetFrameCount(), 4u);
+    EXPECT_EQ(runtime_probe->physics_count, 4);
+    EXPECT_NEAR(runtime_probe->last_physics_dt, 0.02, 1.0e-6);
+    EXPECT_EQ(runtime_probe->process_count, 1);
+    EXPECT_EQ(read_counts(), "1,1,4,0");
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.10), 0);
+    EXPECT_EQ(simulation.GetFrameCount(), 4u);
+    EXPECT_EQ(runtime_probe->physics_count, 4);
+
+    // 6. Resume -> advance -> Stop cleans up runtime tree and runs _exit_tree once.
+    ASSERT_TRUE(editor->PlayScene()) << editor->GetScenePlaySessionLastError();
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.04), 2);
+    EXPECT_EQ(simulation.GetFrameCount(), 6u);
+    EXPECT_EQ(runtime_probe->physics_count, 6);
+    EXPECT_EQ(read_counts(), "1,1,6,0");
+
+    ASSERT_TRUE(editor->StopScene());
+    EXPECT_FALSE(editor->IsScenePlaySessionRunning());
+    EXPECT_EQ(editor->GetRuntimeSceneTree(), nullptr);
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.10), 0);
+    EXPECT_EQ(read_counts(), "1,1,6,1");
+
+    editor_tree->Finalize();
+    Object::Delete(editor_tree);
+    std::filesystem::remove_all(project_dir);
+}
+
+TEST(TestEditorInteractions, p31b2_async_play_physics_decoupled_from_render_pause_and_single_step) {
+    using namespace gobot;
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_p31b2_async_play_physics";
+    std::filesystem::remove_all(project_dir);
+    std::filesystem::create_directories(project_dir);
+
+    setenv("PYTHONNOUSERSITE", "1", 1);
+    setenv("GOBOT_PYTHON_EXECUTABLE", GOBOT_TEST_PYTHON_EXECUTABLE, 1);
+    setenv("PYTHONPATH", GOBOT_TEST_PYTHON_PATH, 1);
+    setenv("HOME", "/tmp/gobot-test-home", 1);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    Input input;
+    RenderServer render_server;
+    SimulationServer simulation;
+    ASSERT_TRUE(simulation.SetAsyncSteppingEnabled(true));
+    simulation.SetFixedTimeStep(static_cast<RealType>(0.02));
+    simulation.SetMaxSubSteps(4);
+
+    auto* editor_tree = Object::New<SceneTree>();
+    editor_tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    editor_tree->GetRoot()->AddChild(editor);
+
+    Node3D* edited_root = editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+
+    const std::string script_source = R"PY(
+import pathlib
+import gobot
+
+class Script(gobot.NodeScript):
+    play_backend = gobot.PhysicsBackendType.Null
+
+    def _path(self):
+        return pathlib.Path(self.context.project_path) / "async_counts.txt"
+
+    def _read(self):
+        p = self._path()
+        if not p.exists():
+            return [0, 0, 0, 0]
+        return [int(x) for x in p.read_text().strip().split(",")]
+
+    def _write(self, vals):
+        self._path().write_text(",".join(str(x) for x in vals))
+
+    def _ready(self):
+        v = self._read()
+        v[0] += 1
+        self._write(v)
+
+    def _process(self, delta):
+        del delta
+        v = self._read()
+        v[1] += 1
+        self._write(v)
+
+    def _physics_process(self, delta):
+        del delta
+        v = self._read()
+        v[2] += 1
+        self._write(v)
+
+    def _exit_tree(self):
+        v = self._read()
+        v[3] += 1
+        self._write(v)
+)PY";
+    {
+        std::ofstream out(project_dir / "async_counter.py");
+        ASSERT_TRUE(out.good());
+        out << script_source;
+    }
+    auto script = MakeRef<PythonScript>();
+    script->SetPath("res://async_counter.py", false);
+    script->SetSourceCode(script_source);
+    edited_root->SetScript(script);
+
+    auto read_counts = [&]() -> std::string {
+        std::ifstream in(project_dir / "async_counts.txt");
+        return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    };
+
+    ASSERT_TRUE(editor->PlayScene()) << editor->GetScenePlaySessionLastError();
+    ASSERT_TRUE(simulation.IsSessionAsynchronous());
+
+    auto* runtime_probe = Object::New<P31B2PhysicsProbeNode>();
+    runtime_probe->SetName("AsyncRuntimeProbe");
+    editor->GetActiveSceneRoot()->AddChild(runtime_probe);
+
+    auto wait_until = [&](auto&& predicate) -> bool {
+        for (int attempt = 0; attempt < 500; ++attempt) {
+            if (predicate()) {
+                return true;
+            }
+            editor->AdvancePlayPhysics(0.0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return predicate();
+    };
+
+    ASSERT_TRUE(wait_until([&]() { return simulation.IsSessionReady(); }));
+
+    // 1. Advance 3 async physics steps completely decoupled from editor_tree->Process (0 render frames).
+    for (std::uint64_t expected = 1; expected <= 3; ++expected) {
+        editor->AdvancePlayPhysics(0.02);
+        ASSERT_TRUE(wait_until([&]() { return simulation.GetFrameCount() >= expected; }));
+    }
+    EXPECT_EQ(simulation.GetFrameCount(), 3u);
+    EXPECT_EQ(runtime_probe->physics_count, 3);
+    EXPECT_EQ(runtime_probe->process_count, 0);
+    EXPECT_EQ(read_counts(), "1,0,3,0");
+
+    // 2. One render tick drives runtime Process once without triggering extra physics steps.
+    EXPECT_FALSE(editor_tree->Process(1.0 / 60.0));
+    EXPECT_EQ(runtime_probe->process_count, 1);
+    EXPECT_EQ(runtime_probe->physics_count, 3);
+    EXPECT_EQ(read_counts(), "1,1,3,0");
+
+    // 3. Pause freezes normal async realtime advancement while preserving explicit single-step polling.
+    ASSERT_TRUE(editor->PauseScene());
+    for (int i = 0; i < 5; ++i) {
+        editor->AdvancePlayPhysics(0.05);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(simulation.GetFrameCount(), 3u);
+    EXPECT_EQ(runtime_probe->physics_count, 3);
+    EXPECT_EQ(read_counts(), "1,1,3,0");
+
+    ASSERT_TRUE(editor->StepScene());
+    EXPECT_EQ(runtime_probe->physics_count, 4);
+    EXPECT_EQ(read_counts(), "1,1,4,0");
+    ASSERT_TRUE(wait_until([&]() { return simulation.GetFrameCount() >= 4u; }));
+    EXPECT_EQ(simulation.GetFrameCount(), 4u);
+    for (int i = 0; i < 5; ++i) {
+        editor->AdvancePlayPhysics(0.05);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(simulation.GetFrameCount(), 4u);
+    EXPECT_EQ(runtime_probe->physics_count, 4);
+    EXPECT_EQ(read_counts(), "1,1,4,0");
+
+    ASSERT_TRUE(editor->StopScene());
+    EXPECT_EQ(read_counts(), "1,1,4,1");
+    wait_until([&]() { return !simulation.IsWorkerRetiring(); });
+
+    editor_tree->Finalize();
+    Object::Delete(editor_tree);
+    std::filesystem::remove_all(project_dir);
 }

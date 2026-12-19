@@ -29,6 +29,7 @@ class ResourcePanel;
 class PythonPanel;
 class ProjectHookRunner;
 class ScenePlaySession;
+class SceneTree;
 class PlanningSceneBridge;
 class InteractiveIKGhostSession;
 class MotionPlanningSession;
@@ -178,6 +179,10 @@ public:
 
     bool StepScene();
 
+    int AdvancePlayPhysics(double delta_time);
+
+    [[nodiscard]] SceneTree* GetRuntimeSceneTree() const;
+
     void StopScenePlaySession();
 
     bool ResetScenePlaySession();
@@ -240,7 +245,7 @@ private:
 
     void NotifyScenePlaySessionProcess();
 
-    void NotifyScenePlaySessionPhysicsProcess();
+    void NotifyScenePlaySessionPhysicsProcess(double fixed_delta);
 
     void RequestSceneSwitch(std::function<void()> action);
 

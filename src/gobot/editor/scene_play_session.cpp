@@ -545,6 +545,9 @@ bool ScenePlaySession::AttachNodeScriptsRecursive(Node* node) {
 bool ScenePlaySession::NotifyScripts(NotificationType notification, double delta_time) {
     runtime_root_ = GetRuntimeRoot();
     runtime_tree_ = GetRuntimeTree();
+    if (context_ != nullptr) {
+        python::PythonScriptRunner::SetSceneScriptContext(context_);
+    }
     python::PythonScriptRunner::SetSceneScriptRoot(runtime_root_, runtime_scene_epoch_);
 
     const std::uint64_t start_gen = session_generation_;
@@ -672,6 +675,9 @@ bool ScenePlaySession::NotifyScripts(NotificationType notification, double delta
 
 void ScenePlaySession::ClearAttachedScripts(bool call_exit_tree) {
     runtime_root_ = GetRuntimeRoot();
+    if (context_ != nullptr) {
+        python::PythonScriptRunner::SetSceneScriptContext(context_);
+    }
     python::PythonScriptRunner::SetSceneScriptRoot(runtime_root_, runtime_scene_epoch_);
     std::vector<ObjectID> nodes = std::move(script_nodes_);
     script_nodes_.clear();

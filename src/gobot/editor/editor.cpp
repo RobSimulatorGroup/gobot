@@ -288,6 +288,13 @@ Node* Editor::GetActiveSceneRoot() const {
     return GetEditedSceneRoot();
 }
 
+SceneTree* Editor::GetRuntimeSceneTree() const {
+    if (scene_play_session_ != nullptr && scene_play_session_->IsRunning()) {
+        return scene_play_session_->GetRuntimeTree();
+    }
+    return nullptr;
+}
+
 Node* Editor::GetSceneTreeRoot() const {
     return GetActiveSceneRoot();
 }
@@ -1344,10 +1351,37 @@ bool Editor::StepScene() {
     simulation->SetPaused(true);
     simulation->SetSyncSceneOnFixedStep(true);
     return simulation->RequestStep([this](RealType fixed_delta) {
-        if (scene_play_session_ != nullptr && scene_play_session_->IsRunning()) {
-            scene_play_session_->NotifyPhysicsProcess(static_cast<double>(fixed_delta));
-        }
+        NotifyScenePlaySessionPhysicsProcess(static_cast<double>(fixed_delta));
     });
+}
+
+int Editor::AdvancePlayPhysics(double delta_time) {
+    SimulationServer* simulation = SimulationServer::HasInstance()
+                                           ? SimulationServer::GetInstance()
+                                           : nullptr;
+    const bool play_running = IsScenePlaySessionRunning();
+    if (simulation != nullptr && simulation->HasActiveSession()) {
+        if (play_running) {
+            return simulation->AdvanceRealtime(
+                    static_cast<RealType>(delta_time),
+                    [this](RealType fixed_delta) {
+                        NotifyScenePlaySessionPhysicsProcess(static_cast<double>(fixed_delta));
+                    });
+        }
+        return simulation->AdvanceRealtime(static_cast<RealType>(delta_time));
+    }
+
+    if (!play_running) {
+        return 0;
+    }
+    if (simulation != nullptr && simulation->IsPaused()) {
+        return 0;
+    }
+    if (!std::isfinite(delta_time) || delta_time <= 0.0) {
+        return 0;
+    }
+    NotifyScenePlaySessionPhysicsProcess(delta_time);
+    return 1;
 }
 
 void Editor::StopScenePlaySession() {
@@ -1471,11 +1505,14 @@ void Editor::NotifyScenePlaySessionProcess() {
     scene_play_session_->NotifyProcess(GetProcessDeltaTime());
 }
 
-void Editor::NotifyScenePlaySessionPhysicsProcess() {
+void Editor::NotifyScenePlaySessionPhysicsProcess(double fixed_delta) {
     if (scene_play_session_ == nullptr || !scene_play_session_->IsRunning()) {
         return;
     }
-    scene_play_session_->NotifyPhysicsProcess(GetPhysicsProcessDeltaTime());
+    if (engine_context_ != nullptr) {
+        python::PythonScriptRunner::SetSceneScriptContext(engine_context_);
+    }
+    scene_play_session_->NotifyPhysicsProcess(fixed_delta);
 }
 
 void Editor::NotificationCallBack(NotificationType notification) {
@@ -1490,17 +1527,13 @@ void Editor::NotificationCallBack(NotificationType notification) {
     }
 
     switch (notification) {
-        case NotificationType::PhysicsProcess: {
-            if (SimulationServer::HasInstance() && !SimulationServer::GetInstance()->IsPaused()) {
-                NotifyScenePlaySessionPhysicsProcess();
-            }
-            break;
-        }
         case NotificationType::Process: {
             NotifyScenePlaySessionProcess();
             OnImGui();
             break;
         }
+        default:
+            break;
     }
 }
 
