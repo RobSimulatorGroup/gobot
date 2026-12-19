@@ -5127,3 +5127,86 @@ def test_toppra_step2b2c_20hz_benchmark_and_stress_scenarios(panda_snapshot, ord
     assert swo["recoveries"] >= 2
     assert swo["estop_triggers"] == 0
     assert swo["stages"]["braking_certify"]["count"] >= 2
+
+
+def test_order5_braking_knot_separation_along_panda_trajectory_and_adversarial_states(panda_snapshot):
+    """Regression: order-5 multi-joint S-curve braking must separate near-colliding knots without jerk overshoot."""
+    import importlib.util
+    from gobot.planning import MotionPlanRequest, MotionPlanner, has_toppra_retimer
+
+    if not has_toppra_retimer():
+        pytest.skip("Built with GOB_BUILD_TOPPRA=OFF")
+
+    demo_path = Path(__file__).resolve().parents[2] / "examples" / "reactive_replanning" / "demo.py"
+    spec = importlib.util.spec_from_file_location("reactive_replanning_demo_brake_reg", demo_path)
+    assert spec is not None and spec.loader is not None
+    demo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(demo)
+
+    world, start_xyz, goal_xyz, down = demo._load_panda_world("coal", jerk_limit=80.0)
+    planner = MotionPlanner(world, backend="coal")
+    q_start, q_goal = demo._solve_start_goal_ik(planner, start_xyz, goal_xyz, down, world_margin=0.01)
+    cfg = demo._default_solver_config(
+        mode="coal",
+        spline_order=5,
+        strict_ccd=True,
+        retimer="toppra",
+        velocity_scale=0.55,
+        acceleration_scale=0.75,
+        jerk_scale=0.75,
+    )
+    init = planner.plan(MotionPlanRequest(start=q_start, goal=q_goal, config=cfg))
+    assert init.success and init.trajectory is not None
+    traj = init.trajectory
+
+    # 1) Dense sweep across the entire Panda order-5 trajectory must certify 100% of braking states.
+    for t in np.linspace(0.0, traj.duration, 150):
+        q, dq, ddq = traj.sample(float(t))
+        b = planner.plan_braking_trajectory(q, dq, ddq_now=ddq, config=cfg)
+        assert b.success and b.trajectory is not None, f"braking failed at t={t:.4f}: {b.reason}"
+        bp0, bv0, ba0 = b.trajectory.sample(0.0)
+        assert np.max(np.abs(bp0 - q)) <= 1e-8
+        assert np.max(np.abs(bv0 - dq)) <= 1e-8
+        assert np.max(np.abs(ba0 - ddq)) <= 1e-8
+
+    # 2) Captured CI/wallclock-overrun & adversarial multi-joint knot-collision states in open pose.
+    q_open = np.array([-1.5, -0.3, 0.0, -1.8, 0.0, 1.5, 0.5])
+    b_ident = planner.plan_braking_trajectory(
+        q_open, np.full(7, 0.3), ddq_now=np.full(7, -1.5), config=cfg
+    )
+    assert b_ident.success and b_ident.trajectory is not None
+
+    adversarial = [
+        ("captured_overrun_state",
+         np.array([-0.33611, 0.13276, 0.0839, -2.06898, 0.00399, 2.44613, -2.3745]),
+         np.array([0.23569, -0.19155, 0.13555, -0.08653, -0.02175, -0.07022, 0.19725]),
+         np.array([1.31414, -1.01264, 0.73356, -0.43365, -0.12536, -0.35387, 1.19452]),
+         None),
+        ("near_identical_7dof_1e-9",
+         q_open,
+         np.array([0.3 + i * 1e-9 for i in range(7)]),
+         np.array([-1.5 + i * 1e-9 for i in range(7)]),
+         1.25 * b_ident.trajectory.duration),
+        ("near_single_phase_boundary",
+         q_open,
+         np.array([0.07191, 0.12214, 0.00554, 0.02487, -0.04617, 0.01596, 0.09203]),
+         np.array([-2.1592, -3.67995, -0.16356, -0.74882, 1.3895, -0.48076, -2.7648]),
+         None),
+        ("near_amax_saturation",
+         q_open,
+         np.full(7, 0.5),
+         np.array([-7.5 + e for e in [0.0, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 0.1]]),
+         None),
+        ("mixed_near_rest_residuals",
+         q_open,
+         np.array([0.4, 1e-6, 1e-5, 1e-4, 1e-3, 5e-3, 0.0]),
+         np.array([1.2, 0.0, 1e-5, -1e-4, 1e-3, -0.02, 1e-5]),
+         None),
+    ]
+    for label, q, dq, ddq, max_dur in adversarial:
+        b = planner.plan_braking_trajectory(q, dq, ddq_now=ddq, config=cfg)
+        assert b.success and b.trajectory is not None, f"[{label}] failed: {b.reason}"
+        if max_dur is not None:
+            assert b.trajectory.duration <= max_dur, (
+                f"[{label}] duration {b.trajectory.duration:.4f}s exceeded bound {max_dur:.4f}s"
+            )

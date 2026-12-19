@@ -4646,6 +4646,121 @@ TEST(MotionPlanningCpp, ScalarSCurveBrakeToRestAllRegimesAndCertifiedBraking) {
     }
 }
 
+TEST(MotionPlanningCpp, Order5BrakingMultiJointKnotSeparationAndStress) {
+    if (!gp::gobot_planning_has_toppra()) {
+        GTEST_SKIP() << "Built with GOB_BUILD_TOPPRA=OFF";
+    }
+
+    auto world = make_upright_cup_arm_world();
+    add_box_obstacle(*world, "far_box", gp::Vec3(0.10, 0.10, 0.10), gp::Vec3(-2.5, -2.5, 0.5));
+    gp::MotionPlannerNative planner(world);
+    auto snap = world->snapshot();
+
+    gp::SolverConfigNative cfg;
+    cfg.waypoints = 14;
+    cfg.margin = 0.002;
+    cfg.has_world_margin = true;
+    cfg.world_margin = 0.01;
+    cfg.stop_at_endpoints = true;
+    cfg.strict_ccd = true;
+    cfg.spline_order = 5;
+    cfg.retimer = gp::RetimerType::Toppra;
+    cfg.velocity_scale = 0.6;
+    cfg.acceleration_scale = 0.75;
+    cfg.jerk_scale = 0.75;
+
+    const Eigen::VectorXd vmax = snap->kin.velocity_limit() * cfg.velocity_scale;
+    const Eigen::VectorXd amax = snap->kin.acceleration_limit() * cfg.acceleration_scale;
+    const Eigen::VectorXd jmax = snap->kin.jerk_limit() * cfg.jerk_scale;
+
+    auto verify_brake = [&](const Eigen::VectorXd& q, const Eigen::VectorXd& dq,
+                            const Eigen::VectorXd& ddq, const std::string& label) -> double {
+        gp::BrakingRequestNative req;
+        req.q_now = q;
+        req.dq_now = dq;
+        req.has_ddq_now = true;
+        req.ddq_now = ddq;
+        req.config = cfg;
+        const auto res = planner.plan_braking_trajectory(req);
+        EXPECT_TRUE(res.success) << label << ": " << res.reason;
+        if (!res.success) return -1.0;
+
+        Eigen::VectorXd p0(4), v0(4), a0(4);
+        res.trajectory.sample_single(0.0, p0, &v0, &a0);
+        EXPECT_LT((p0 - q).lpNorm<Eigen::Infinity>(), 1e-8) << label;
+        EXPECT_LT((v0 - dq).lpNorm<Eigen::Infinity>(), 1e-8) << label;
+        EXPECT_LT((a0 - ddq).lpNorm<Eigen::Infinity>(), 1e-8) << label;
+        const int last = res.trajectory.num_waypoints() - 1;
+        EXPECT_LT(res.trajectory.velocities.row(last).lpNorm<Eigen::Infinity>(), 1e-6) << label;
+        EXPECT_LT(res.trajectory.accelerations.row(last).lpNorm<Eigen::Infinity>(), 1e-5) << label;
+
+        const auto bchk = gp::check_trajectory_bounds(
+            res.trajectory, vmax, amax, true, true, 1e-5,
+            &snap->kin.lower(), &snap->kin.upper(), &jmax, true);
+        EXPECT_TRUE(bchk.ok) << label << ": " << bchk.reason;
+        return res.trajectory.duration();
+    };
+
+    const Eigen::VectorXd q_open = (Eigen::VectorXd(4) << 0.0, -0.4, 0.8, -0.4).finished();
+
+    // 1) Identical vs near-identical multi-joint states (must separate knots without 3x slowdown).
+    const double dur_ident = verify_brake(
+        q_open,
+        (Eigen::VectorXd(4) << 0.4, 0.4, 0.4, 0.4).finished(),
+        (Eigen::VectorXd(4) << -1.5, -1.5, -1.5, -1.5).finished(),
+        "identical_4dof");
+    ASSERT_GT(dur_ident, 0.0);
+
+    for (const double eps : {1e-9, 1e-6, 1e-5, 2e-4}) {
+        Eigen::VectorXd dq(4), ddq(4);
+        for (int j = 0; j < 4; ++j) {
+            dq(j) = 0.4 + j * eps;
+            ddq(j) = -1.5 + j * eps;
+        }
+        const double dur = verify_brake(q_open, dq, ddq, "near_identical_eps=" + std::to_string(eps));
+        EXPECT_GT(dur, 0.0);
+        EXPECT_LE(dur, 1.25 * dur_ident) << "excessive braking slowdown for eps=" << eps;
+    }
+
+    // 2) Near single-phase deceleration boundary v ≈ 0.5 * a^2 / j across all joints.
+    {
+        const double a_dec = 0.5 * amax(0);
+        const double v_crit = 0.5 * a_dec * a_dec / jmax(0);
+        verify_brake(
+            q_open,
+            (Eigen::VectorXd(4) << v_crit + 1e-6, v_crit + 5e-5, v_crit + 3e-4, v_crit - 5e-5).finished(),
+            Eigen::VectorXd::Constant(4, -a_dec),
+            "near_single_phase_boundary");
+    }
+
+    // 3) Near acceleration saturation |a0| ≈ amax and mixed near-rest residuals.
+    verify_brake(
+        q_open,
+        (Eigen::VectorXd(4) << 0.5, 0.5, 0.5, 0.5).finished(),
+        (Eigen::VectorXd(4) << -amax(0), -amax(1) + 1e-5, -amax(2) + 5e-4, -amax(3) + 1e-2).finished(),
+        "near_amax_saturation");
+    verify_brake(
+        q_open,
+        (Eigen::VectorXd(4) << 0.6, 1e-6, 1e-4, 2e-3).finished(),
+        (Eigen::VectorXd(4) << 1.5, 0.0, -1e-4, -0.02).finished(),
+        "mixed_near_rest_residuals");
+
+    // 4) Dense 200-point sweep along a real curved order-5 trajectory (0/200 dynamics failures).
+    gp::MotionPlanRequestNative init_req;
+    init_req.start_q = (Eigen::VectorXd(4) << -0.75, -0.4, 0.8, -0.4).finished();
+    init_req.goal_qs = {(Eigen::VectorXd(4) << 0.75, -0.2, 0.5, -0.3).finished()};
+    init_req.config = cfg;
+    const auto init_res = planner.plan(init_req);
+    ASSERT_TRUE(init_res.success) << init_res.reason;
+    const double dur = init_res.trajectory.duration();
+    for (int i = 0; i <= 200; ++i) {
+        const double t = dur * (static_cast<double>(i) / 200.0);
+        Eigen::VectorXd q(4), dq(4), ddq(4);
+        init_res.trajectory.sample_single(t, q, &dq, &ddq);
+        verify_brake(q, dq, ddq, "traj_sweep_i=" + std::to_string(i));
+    }
+}
+
 TEST(MotionPlanningCpp, ToppraOnlineSafetyTimeoutCancelStalePrefixBrakeEstopAndRecovery) {
     if (!gp::gobot_planning_has_toppra()) {
         GTEST_SKIP() << "Built with GOB_BUILD_TOPPRA=OFF";

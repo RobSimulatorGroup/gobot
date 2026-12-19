@@ -2161,9 +2161,10 @@ PlanResultNative MotionPlannerNative::plan_braking_on_snapshot(const WorldSnapsh
     std::vector<std::pair<std::string, TrajectoryNative>> candidates;
     const auto t_gen0 = Clock::now();
 
-    auto dedup_times = [](std::vector<double>& raw, double t_max) -> std::vector<double> {
+    auto dedup_times = [](std::vector<double>& raw, double t_max, double eps_override = -1.0) -> std::vector<double> {
         std::sort(raw.begin(), raw.end());
-        const double eps_t = std::min(5e-4, 0.1 * std::max(t_max, 1e-6));
+        const double base_eps = (eps_override > 0.0) ? eps_override : 5e-4;
+        const double eps_t = std::min(base_eps, 0.1 * std::max(t_max, 1e-6));
         std::vector<double> out;
         out.push_back(0.0);
         for (double t : raw) {
@@ -2258,40 +2259,225 @@ PlanResultNative MotionPlannerNative::plan_braking_on_snapshot(const WorldSnapsh
         }
     } else {
         // spline_order == 5: exact 3rd-order jerk-limited S-curve braking.
+        // Note on multi-joint quintic knot conditioning:
+        //   Each joint's scalar S-curve is exact piecewise-cubic between its own phase-switch times.
+        //   When multiple joints' phase knots are merged onto a shared trajectory timeline, two
+        //   hazards exist:
+        //     (1) Dropping a joint's jerk-reversal knot inside a segment causes quintic Hermite
+        //         Gibbs overshoot (up to ~1.7x j_lim) across the step discontinuity.
+        //     (2) Keeping two distinct knots closer than h_min causes ~60*ulp(|q|)/h^3 floating-
+        //         point cancellation in QuinticPoly::jerk_bernstein.
+        //   To prevent both without distorting the trajectory, we compute an adaptive safe spacing
+        //   h_min and proactively separate near-colliding knots (and sub-h_min internal phases) by
+        //   conservatively reducing the colliding joint's jerk/accel limit while preserving exact
+        //   start/end boundaries and joint position/velocity/acceleration limits.
         auto build_per_joint_order5 = [&](double limit_scale) -> TrajectoryNative {
-            std::vector<SCurveBrakeProfile> profs(static_cast<size_t>(J));
-            std::vector<double> knot_times;
-            double t_max = 0.0;
+            double h_min = 6e-5;
             for (int j = 0; j < J; ++j) {
                 if (!mask[static_cast<size_t>(j)]) continue;
-                const double vj = req.dq_now(j);
-                const double aj = a0_vec(j);
-                if (std::abs(vj) <= 1e-12 && std::abs(aj) <= 1e-12) continue;
-                const double a_base = std::isfinite(amax(j)) ? amax(j) : std::max(100.0 * std::max(1.0, std::abs(vj)), 100.0);
-                const double j_base = std::isfinite(jmax(j)) ? jmax(j) : std::max(100.0 * a_base, 1000.0);
-                const double a_lim = std::max(std::abs(aj), a_base * limit_scale);
-                double j_lim = j_base * limit_scale;
-                SCurveBrakeProfile p = solve_scalar_scurve_brake_to_rest(vj, aj, a_lim, j_lim);
-                // Soften jerk for sub-millisecond near-rest residuals so quintic 1/h^3 stays well-conditioned.
-                if (p.total_duration > 0.0 && p.total_duration < 4e-3 &&
-                    std::abs(vj) < 1e-3 && std::abs(aj) < 1e-2) {
-                    const double ratio = p.total_duration / 4e-3;
-                    const double j_soft = std::max(
-                        1e-6, (std::abs(aj) <= 1e-12) ? (j_lim * ratio * ratio) : (j_lim * ratio));
-                    const auto p_soft = solve_scalar_scurve_brake_to_rest(vj, aj, a_lim, j_soft);
-                    if (!std::isfinite(vmax(j)) || p_soft.peak_abs_velocity <= vmax(j) * (1.0 + 1e-6)) {
-                        p = p_soft;
+                const double j_b = std::isfinite(jmax(j)) ? jmax(j) : 1000.0;
+                const double q_scale = std::max(1.0, std::abs(req.q_now(j)) + 1.0);
+                const double hj = std::cbrt(2.0e-11 * q_scale / std::max(1e-3, j_b * limit_scale));
+                h_min = std::max(h_min, hj);
+            }
+            h_min = std::clamp(h_min, 6e-5, 3e-4);
+
+            auto within_joint_limits = [&](int j, const SCurveBrakeProfile& p, double a_cap) -> bool {
+                if (!std::isfinite(p.total_duration) || p.total_duration < 0.0) return false;
+                if (std::isfinite(vmax(j)) && p.peak_abs_velocity > vmax(j) * (1.0 + 1e-6)) return false;
+                if (std::isfinite(a_cap) && p.peak_abs_acceleration > a_cap * (1.0 + 1e-6)) return false;
+                const double q0 = req.q_now(j);
+                const double lo_j = lo(j) - 1e-9;
+                const double hi_j = hi(j) + 1e-9;
+                auto pos_ok = [&](double s_val) -> bool {
+                    const double q_val = q0 + s_val;
+                    return q_val >= lo_j && q_val <= hi_j;
+                };
+                for (int pi = 0; pi < p.num_phases; ++pi) {
+                    const auto& ph = p.phases[static_cast<size_t>(pi)];
+                    if (!pos_ok(ph.s0) || !pos_ok(ph.s1)) return false;
+                    // Check interior velocity roots v0 + a0*tau + 0.5*j*tau^2 = 0 for position extrema.
+                    if (std::abs(ph.j) <= 1e-15) {
+                        if (std::abs(ph.a0) > 1e-15) {
+                            const double tau = -ph.v0 / ph.a0;
+                            if (tau > 0.0 && tau < ph.dt) {
+                                const double s_ex = ph.s0 + ph.v0 * tau + 0.5 * ph.a0 * tau * tau;
+                                if (!pos_ok(s_ex)) return false;
+                            }
+                        }
+                    } else {
+                        const double disc = ph.a0 * ph.a0 - 2.0 * ph.j * ph.v0;
+                        if (disc >= 0.0) {
+                            const double r = std::sqrt(disc);
+                            for (const double sgn_r : {-1.0, 1.0}) {
+                                const double tau = (-ph.a0 + sgn_r * r) / ph.j;
+                                if (tau > 0.0 && tau < ph.dt) {
+                                    const double s_ex = ph.s0 + tau * (ph.v0 + tau * (0.5 * ph.a0 + (ph.j / 6.0) * tau));
+                                    if (!pos_ok(s_ex)) return false;
+                                }
+                            }
+                        }
                     }
                 }
-                profs[static_cast<size_t>(j)] = p;
-                t_max = std::max(t_max, p.total_duration);
+                return true;
+            };
+
+            auto min_knot_gap = [](const SCurveBrakeProfile& p,
+                                   const std::vector<double>& existing) -> double {
+                double gap = std::numeric_limits<double>::infinity();
                 for (int pi = 0; pi < p.num_phases; ++pi) {
-                    knot_times.push_back(p.phases[static_cast<size_t>(pi)].t0 +
-                                         p.phases[static_cast<size_t>(pi)].dt);
+                    const auto& ph = p.phases[static_cast<size_t>(pi)];
+                    gap = std::min(gap, ph.dt);
+                    const double te = ph.t0 + ph.dt;
+                    for (double ex : existing) {
+                        const double d = std::abs(te - ex);
+                        // Exact ties (<= 1e-12, e.g. identical symmetric joints) share one knot cleanly.
+                        if (d > 1e-12) {
+                            gap = std::min(gap, d);
+                        }
+                    }
+                }
+                return gap;
+            };
+
+            // Prioritize joints with tight velocity headroom while accelerating (v*a > 0) so
+            // joints with abundant headroom absorb any slight jerk reduction needed for knot separation.
+            std::vector<int> active_joints;
+            active_joints.reserve(static_cast<size_t>(J));
+            for (int j = 0; j < J; ++j) {
+                if (!mask[static_cast<size_t>(j)]) continue;
+                if (std::abs(req.dq_now(j)) <= 1e-12 && std::abs(a0_vec(j)) <= 1e-12) continue;
+                active_joints.push_back(j);
+            }
+            std::sort(active_joints.begin(), active_joints.end(), [&](int a, int b) {
+                auto headroom = [&](int idx) -> double {
+                    const double vj = req.dq_now(idx);
+                    const double aj = a0_vec(idx);
+                    const double vm = std::isfinite(vmax(idx)) ? std::max(1e-6, vmax(idx)) : 1e6;
+                    const double frac = std::max(0.0, (vm - std::abs(vj)) / vm);
+                    return (vj * aj > 0.0) ? frac : (2.0 + frac);
+                };
+                return headroom(a) < headroom(b);
+            });
+
+            std::vector<SCurveBrakeProfile> profs(static_cast<size_t>(J));
+            std::vector<double> accepted_knots;
+            accepted_knots.reserve(static_cast<size_t>(4 * J + 1));
+            accepted_knots.push_back(0.0);
+            std::vector<double> knot_times;
+            double t_max = 0.0;
+
+            static constexpr double kScaleFactors[] = {
+                0.985, 0.97, 0.955, 0.94, 0.92, 0.90, 0.875, 0.85,
+                0.82, 0.78, 0.74, 0.70, 0.65, 0.60, 0.55, 0.50,
+                0.44, 0.38, 0.32, 0.25, 0.18, 0.12
+            };
+
+            for (const int j : active_joints) {
+                const double vj = req.dq_now(j);
+                const double aj = a0_vec(j);
+                const double a_base = std::isfinite(amax(j)) ? amax(j) : std::max(100.0 * std::max(1.0, std::abs(vj)), 100.0);
+                const double j_base = std::isfinite(jmax(j)) ? jmax(j) : std::max(100.0 * a_base, 1000.0);
+                double a_lim = std::max(std::abs(aj), a_base * limit_scale);
+                double j_lim = j_base * limit_scale;
+
+                SCurveBrakeProfile p_best = solve_scalar_scurve_brake_to_rest(vj, aj, a_lim, j_lim);
+                bool best_ok = within_joint_limits(j, p_best, a_base);
+                if (!best_ok && limit_scale < 1.0) {
+                    const double a_full = std::max(std::abs(aj), a_base);
+                    const auto p_full = solve_scalar_scurve_brake_to_rest(vj, aj, a_full, j_base);
+                    if (within_joint_limits(j, p_full, a_base)) {
+                        a_lim = a_full;
+                        j_lim = j_base;
+                        p_best = p_full;
+                        best_ok = true;
+                    }
+                }
+                double best_gap = min_knot_gap(p_best, accepted_knots);
+
+                auto consider = [&](double a_try, double j_try) -> bool {
+                    if (!std::isfinite(a_try) || !std::isfinite(j_try) ||
+                        a_try <= 0.0 || j_try <= 0.0 || j_try > j_base * (1.0 + 1e-12)) {
+                        return false;
+                    }
+                    const double a_eff_try = std::max(std::abs(aj), std::min(a_try, a_base));
+                    const auto p_try = solve_scalar_scurve_brake_to_rest(vj, aj, a_eff_try, j_try);
+                    if (!within_joint_limits(j, p_try, a_base)) return false;
+                    const double g = min_knot_gap(p_try, accepted_knots);
+                    if (!best_ok || g > best_gap) {
+                        p_best = p_try;
+                        best_gap = g;
+                        best_ok = true;
+                    }
+                    return g >= h_min;
+                };
+
+                // Soften jerk for sub-millisecond near-rest residuals so quintic 1/h^3 stays well-conditioned.
+                const double t_soft_target = std::max(4e-3, 6.0 * h_min);
+                if (p_best.total_duration > 0.0 && p_best.total_duration < t_soft_target &&
+                    std::abs(vj) < 1e-2 && std::abs(aj) < 5e-2) {
+                    const double ratio = p_best.total_duration / t_soft_target;
+                    const double j_soft_base = std::max(
+                        1e-6, (std::abs(aj) <= 1e-12) ? (j_lim * ratio * ratio) : (j_lim * ratio));
+                    for (const double m : {1.0, 0.7, 0.45, 0.25, 0.1}) {
+                        if (consider(a_lim, j_soft_base * m)) break;
+                    }
+                }
+
+                if (!best_ok || best_gap < h_min) {
+                    bool resolved = false;
+                    double internal_min_dt = std::numeric_limits<double>::infinity();
+                    for (int pi = 0; pi < p_best.num_phases; ++pi) {
+                        internal_min_dt = std::min(internal_min_dt, p_best.phases[static_cast<size_t>(pi)].dt);
+                    }
+                    // 1) Internal tiny-phase fixes (only when this joint itself has a sub-h_min phase):
+                    //    - Exact single-phase deceleration near v = 0.5 * a^2 / j.
+                    //    - Clip a_lim to |a0| when |a0| sits right below a_lim.
+                    if (internal_min_dt < h_min) {
+                        if (vj * aj < 0.0 && std::abs(vj) > 1e-12) {
+                            const double j_exact = 0.5 * aj * aj / std::abs(vj);
+                            if (j_exact > 1e-9 && j_exact <= j_lim * (1.0 - 1e-12)) {
+                                resolved = consider(a_lim, j_exact);
+                            }
+                        }
+                        if (!resolved && std::abs(aj) > 1e-9 && std::abs(aj) < a_lim &&
+                            (a_lim - std::abs(aj)) / std::max(1e-9, j_lim) < 2.0 * h_min) {
+                            resolved = consider(std::abs(aj), j_lim);
+                        }
+                    }
+                    // 2) Conservatively scale jerk down first (minimal stopping-time impact) to separate
+                    //    phase knots >= h_min while preserving full acceleration capability.
+                    if (!resolved) {
+                        for (const double f : kScaleFactors) {
+                            if (consider(a_lim, j_lim * f)) {
+                                resolved = true;
+                                break;
+                            }
+                        }
+                    }
+                    // 3) Fallback: also scale a_lim if an acceleration-saturation plateau caused the conflict.
+                    if (!resolved && std::abs(aj) < a_lim) {
+                        for (const double f : kScaleFactors) {
+                            if (consider(a_lim * f, j_lim * f)) {
+                                resolved = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                profs[static_cast<size_t>(j)] = p_best;
+                t_max = std::max(t_max, p_best.total_duration);
+                for (int pi = 0; pi < p_best.num_phases; ++pi) {
+                    const double te = p_best.phases[static_cast<size_t>(pi)].t0 +
+                                      p_best.phases[static_cast<size_t>(pi)].dt;
+                    accepted_knots.push_back(te);
+                    knot_times.push_back(te);
                 }
             }
 
-            const auto ts = dedup_times(knot_times, t_max);
+            const double eps_merge = std::min(3e-5, 0.5 * h_min);
+            const auto ts = dedup_times(knot_times, t_max, eps_merge);
             const int M = static_cast<int>(ts.size());
             TrajectoryNative traj;
             traj.spline_order = 5;
@@ -2324,13 +2510,14 @@ PlanResultNative MotionPlannerNative::plan_braking_on_snapshot(const WorldSnapsh
             return traj;
         };
 
-        // Candidate 1: per-joint 3rd-order S-curve braking with 1% numerical headroom so arbitrary
-        // downstream slicing never rides the exact 1.000000x jerk boundary.
+        // Candidate 1: near-minimum-time knot-separated 3rd-order S-curve braking with 1% headroom.
         candidates.emplace_back("certified_brake_order5", build_per_joint_order5(0.99));
-        // Candidate 2: 95% jerk/accel margin absorbs any cross-joint knot-merge quintic smoothing.
-        candidates.emplace_back("certified_brake_order5", build_per_joint_order5(0.95));
+        // Candidate 2: gentler 90% margin for alternative clearance / tighter conditioning.
+        candidates.emplace_back("certified_brake_order5", build_per_joint_order5(0.90));
+        // Candidate 3: conservative 65% safety net so even any un-separable merged knot stays within jmax.
+        candidates.emplace_back("certified_brake_order5", build_per_joint_order5(0.65));
 
-        // Candidate 3: synchronized straight-line 3rd-order S-curve along dq_now when a0 is collinear.
+        // Candidate 4: synchronized straight-line 3rd-order S-curve along dq_now when a0 is collinear.
         const double v_norm = req.dq_now.norm();
         if (v_norm > 1e-12) {
             const Eigen::VectorXd u = req.dq_now / v_norm;
@@ -2347,15 +2534,15 @@ PlanResultNative MotionPlannerNative::plan_braking_on_snapshot(const WorldSnapsh
                 }
                 if (!std::isfinite(a_s_max)) a_s_max = std::max(100.0 * std::max(1.0, v_norm), 100.0);
                 if (!std::isfinite(j_s_max)) j_s_max = std::max(100.0 * a_s_max, 1000.0);
-                const double a_lim = std::max(std::abs(a_proj), a_s_max);
-                const auto p_sync = solve_scalar_scurve_brake_to_rest(v_norm, a_proj, a_lim, j_s_max);
+                const double a_lim = std::max(std::abs(a_proj), a_s_max * 0.99);
+                const auto p_sync = solve_scalar_scurve_brake_to_rest(v_norm, a_proj, a_lim, j_s_max * 0.99);
                 if (p_sync.num_phases > 0 && p_sync.total_duration > 0.0) {
                     std::vector<double> kt;
                     for (int pi = 0; pi < p_sync.num_phases; ++pi) {
                         kt.push_back(p_sync.phases[static_cast<size_t>(pi)].t0 +
                                      p_sync.phases[static_cast<size_t>(pi)].dt);
                     }
-                    const auto ts = dedup_times(kt, p_sync.total_duration);
+                    const auto ts = dedup_times(kt, p_sync.total_duration, 3e-5);
                     const int M = static_cast<int>(ts.size());
                     TrajectoryNative traj;
                     traj.spline_order = 5;
