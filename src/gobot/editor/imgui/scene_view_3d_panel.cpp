@@ -76,10 +76,15 @@ Robot3D* FindFirstRobot(Node* node) {
     return nullptr;
 }
 
-Node* ResolveHoveredNode(Node* root, ObjectID id) {
+template <typename T>
+T* ResolveLiveSceneNode(Node* root, ObjectID id) {
     if (!root || id.IsNull()) return nullptr;
-    auto* node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(id));
+    auto* node = Object::PointerCastTo<T>(ObjectDB::GetInstance(id));
     return node && !node->IsDeletedInUndo() && (node == root || root->IsAncestorOf(node)) ? node : nullptr;
+}
+
+Node* ResolveHoveredNode(Node* root, ObjectID id) {
+    return ResolveLiveSceneNode<Node>(root, id);
 }
 
 Robot3D* FindActiveRobot(Node* scene_root, Node* hovered_node) {
@@ -622,25 +627,34 @@ void SceneView3DPanel::OnImGuiContent()
 
     ProcessViewportInput(scene_root, scene_view_position, scene_view_size, mouse_inside_rect,
                          imgui_blocks_viewport_input);
-    node3d_editor->SetNeedUpdateCamera(mouse_inside_rect && !dragged_joint_ && !drag_force_active_ &&
+    Joint3D* dragged_joint = ResolveLiveSceneNode<Joint3D>(scene_root, dragged_joint_id_);
+    if (dragged_joint == nullptr) {
+        dragged_joint_id_ = ObjectID{};
+    }
+    Joint3D* motion_target_joint = ResolveLiveSceneNode<Joint3D>(scene_root, motion_target_joint_id_);
+    if (motion_target_joint == nullptr) {
+        motion_target_joint_id_ = ObjectID{};
+    }
+    node3d_editor->SetNeedUpdateCamera(mouse_inside_rect && !dragged_joint && !drag_force_active_ &&
                                        !ImGuizmo::IsUsing() && !ImGuizmo::IsOver());
 
-    auto* selected_motion_joint = IsSceneRuntimePlaying()
+    const bool play_session_active = editor->IsScenePlaySessionRunning();
+    auto* selected_motion_joint = play_session_active
             ? nullptr
-            : FindMotionJointForViewportTarget(Editor::GetInstance()->GetSelected());
-    auto* active_motion_joint = IsSceneRuntimePlaying()
+            : FindMotionJointForViewportTarget(editor->GetSelected());
+    auto* active_motion_joint = play_session_active
             ? nullptr
-            : (dragged_joint_ ? dragged_joint_
-                              : (motion_target_joint_ ? motion_target_joint_ : selected_motion_joint));
+            : (dragged_joint ? dragged_joint
+                             : (motion_target_joint ? motion_target_joint : selected_motion_joint));
     viewport_renderer_->RenderOverlay(scene_root, camera_3d, scene_view_position, scene_view_size,
                                       ImGui::GetWindowDrawList(), ResolveHoveredNode(scene_root, hovered_node_id_), active_motion_joint,
-                                      !IsSceneRuntimePlaying());
+                                      !play_session_active);
     DrawJointMotionHint(active_motion_joint,
                         camera_3d,
                         scene_view_position,
                         scene_view_size,
                         ImGui::GetWindowDrawList(),
-                        dragged_joint_ != nullptr);
+                        dragged_joint != nullptr);
     if (ik_session != nullptr && ik_session->IsEnabled()) {
         const IKGhostDiagnostics diag = ik_session->GetDiagnostics();
         auto* draw_list = ImGui::GetWindowDrawList();
@@ -751,30 +765,38 @@ void SceneView3DPanel::OnImGuiContent()
         }
     }
     if (drag_force_active_) {
-        ImVec2 start;
-        ImVec2 end;
-        const Vector3 force_start = dragged_force_link_ != nullptr
-                ? dragged_force_link_->GetGlobalTransform() * drag_force_local_point_
-                : drag_force_point_;
-        if (ProjectWorldPoint(camera_3d, scene_view_position, scene_view_size, force_start, start) &&
-            ProjectWorldPoint(camera_3d, scene_view_position, scene_view_size,
-                              drag_force_target_point_, end)) {
-            auto* draw_list = ImGui::GetWindowDrawList();
-            const ImU32 color = IM_COL32(255, 196, 64, 255);
-            draw_list->AddCircleFilled(start, 5.0f, color, 16);
-            draw_list->AddLine(start, end, color, 3.0f);
-            const ImVec2 direction{end.x - start.x, end.y - start.y};
-            const float length = std::sqrt(direction.x * direction.x + direction.y * direction.y);
-            if (length > 1.0f) {
-                const ImVec2 unit{direction.x / length, direction.y / length};
-                const ImVec2 normal{-unit.y, unit.x};
-                const ImVec2 tip = end;
-                draw_list->AddTriangleFilled(tip,
-                                             {tip.x - unit.x * 12.0f + normal.x * 5.0f,
-                                              tip.y - unit.y * 12.0f + normal.y * 5.0f},
-                                             {tip.x - unit.x * 12.0f - normal.x * 5.0f,
-                                              tip.y - unit.y * 12.0f - normal.y * 5.0f},
-                                             color);
+        Link3D* dragged_force_link = ResolveLiveSceneNode<Link3D>(scene_root, dragged_force_link_id_);
+        if (dragged_force_link == nullptr || !IsSceneRuntimePlaying()) {
+            ClearRuntimeExternalForce();
+            dragged_force_link_id_ = ObjectID{};
+            drag_force_joint_id_ = ObjectID{};
+            drag_force_active_ = false;
+            drag_force_point_locked_ = false;
+        } else {
+            ImVec2 start;
+            ImVec2 end;
+            const Vector3 force_start =
+                    dragged_force_link->GetGlobalTransform() * drag_force_local_point_;
+            if (ProjectWorldPoint(camera_3d, scene_view_position, scene_view_size, force_start, start) &&
+                ProjectWorldPoint(camera_3d, scene_view_position, scene_view_size,
+                                  drag_force_target_point_, end)) {
+                auto* draw_list = ImGui::GetWindowDrawList();
+                const ImU32 color = IM_COL32(255, 196, 64, 255);
+                draw_list->AddCircleFilled(start, 5.0f, color, 16);
+                draw_list->AddLine(start, end, color, 3.0f);
+                const ImVec2 direction{end.x - start.x, end.y - start.y};
+                const float length = std::sqrt(direction.x * direction.x + direction.y * direction.y);
+                if (length > 1.0f) {
+                    const ImVec2 unit{direction.x / length, direction.y / length};
+                    const ImVec2 normal{-unit.y, unit.x};
+                    const ImVec2 tip = end;
+                    draw_list->AddTriangleFilled(tip,
+                                                 {tip.x - unit.x * 12.0f + normal.x * 5.0f,
+                                                  tip.y - unit.y * 12.0f + normal.y * 5.0f},
+                                                 {tip.x - unit.x * 12.0f - normal.x * 5.0f,
+                                                  tip.y - unit.y * 12.0f - normal.y * 5.0f},
+                                                 color);
+                }
             }
         }
     }
@@ -785,13 +807,55 @@ void SceneView3DPanel::OnImGuiContent()
 
 }
 
+void SceneView3DPanel::ClearInteractionState() {
+    hovered_node_id_ = ObjectID{};
+    motion_target_joint_id_ = ObjectID{};
+    pressed_joint_id_ = ObjectID{};
+    dragged_joint_id_ = ObjectID{};
+    if (drag_force_active_) {
+        ClearRuntimeExternalForce();
+    }
+    dragged_force_link_id_ = ObjectID{};
+    drag_force_joint_id_ = ObjectID{};
+    drag_force_active_ = false;
+    drag_force_point_locked_ = false;
+    drag_force_point_ = Vector3::Zero();
+    drag_force_local_point_ = Vector3::Zero();
+    drag_force_target_point_ = Vector3::Zero();
+    drag_force_vector_ = Vector3::Zero();
+    drag_force_world_axis_ = Vector3::UnitX();
+    drag_force_scale_ = 1.0;
+    drag_force_axis_valid_ = false;
+    drag_joint_screen_center_valid_ = false;
+    drag_joint_screen_axis_valid_ = false;
+    drag_last_angle_valid_ = false;
+    drag_joint_rotation_sign_ = 1.0f;
+    pending_ctrl_click_active_ = false;
+    pending_ctrl_click_runtime_ = false;
+    pending_ctrl_click_hovered_id_ = ObjectID{};
+    if (joint_drag_tx_.IsTransactionActive() || joint_drag_tx_.IsGestureCancelled()) {
+        auto* editor = Editor::GetInstanceOrNull();
+        auto* context = editor != nullptr ? editor->GetEngineContext() : nullptr;
+        if (context != nullptr && !context->IsScenePlayActive()) {
+            joint_drag_tx_.CommitAndReset(context);
+        } else {
+            joint_drag_tx_.Abandon();
+        }
+    }
+    if (auto* node3d_editor = Node3DEditor::GetInstanceOrNull()) {
+        node3d_editor->SetBlockCameraInput(false);
+    }
+}
+
 void SceneView3DPanel::ProcessViewportInput(Node* scene_root,
                                             const ImVec2& viewport_position,
                                             const ImVec2& viewport_size,
                                             bool mouse_inside_rect,
                                             bool viewport_input_blocked) {
     auto* node3d_editor = Node3DEditor::GetInstance();
+    auto* editor = Editor::GetInstance();
     const bool gizmo_captures_mouse = ImGuizmo::IsUsing() || ImGuizmo::IsOver();
+    const bool play_session_active = editor != nullptr && editor->IsScenePlaySessionRunning();
     const bool runtime_playing = IsSceneRuntimePlaying();
     const ImGuiIO& io = ImGui::GetIO();
     const bool left_down = ImGui::IsMouseDown(ImGuiMouseButton_Left);
@@ -809,7 +873,7 @@ void SceneView3DPanel::ProcessViewportInput(Node* scene_root,
     Node* hovered = nullptr;
     if (!scene_root || !mouse_inside_rect || gizmo_captures_mouse) {
         hovered_node_id_ = ObjectID{};
-        motion_target_joint_ = nullptr;
+        motion_target_joint_id_ = ObjectID{};
         node3d_editor->SetViewportZoomPivot(Vector3::Zero(), false);
     } else if (should_pick) {
         Vector3 hit_point = Vector3::Zero();
@@ -823,11 +887,14 @@ void SceneView3DPanel::ProcessViewportInput(Node* scene_root,
         }
     } else if (runtime_playing) {
         hovered = ResolveHoveredNode(scene_root, hovered_node_id_);
-        motion_target_joint_ = nullptr;
+        if (hovered == nullptr) {
+            hovered_node_id_ = ObjectID{};
+        }
+        motion_target_joint_id_ = ObjectID{};
     }
 
-    auto* motion_joint = runtime_playing ? nullptr : FindMotionJointForViewportTarget(hovered);
-    motion_target_joint_ = motion_joint;
+    auto* motion_joint = play_session_active ? nullptr : FindMotionJointForViewportTarget(hovered);
+    motion_target_joint_id_ = motion_joint != nullptr ? motion_joint->GetInstanceId() : ObjectID{};
 
     auto ctrl_click_exceeded_drag = [&]() -> bool {
         if (node3d_editor != nullptr &&
@@ -859,7 +926,6 @@ void SceneView3DPanel::ProcessViewportInput(Node* scene_root,
             pending_ctrl_click_hovered_id_ = ObjectID{};
             if (should_commit_ctrl_click && clicked_id.IsValid()) {
                 if (Node* picked = ResolveHoveredNode(scene_root, clicked_id); picked != nullptr) {
-                    Editor* editor = Editor::GetInstance();
                     Node* target = runtime_playing
                             ? picked
                             : Editor::ResolveViewportToggleSelection(
@@ -872,17 +938,22 @@ void SceneView3DPanel::ProcessViewportInput(Node* scene_root,
             }
         }
         if (joint_drag_tx_.IsTransactionActive() || joint_drag_tx_.IsGestureCancelled()) {
-            joint_drag_tx_.CommitAndReset(Editor::GetInstance()->GetEngineContext());
+            auto* context = editor != nullptr ? editor->GetEngineContext() : nullptr;
+            if (context != nullptr && !context->IsScenePlayActive()) {
+                joint_drag_tx_.CommitAndReset(context);
+            } else {
+                joint_drag_tx_.Abandon();
+            }
         }
-        pressed_joint_ = nullptr;
-        dragged_joint_ = nullptr;
+        pressed_joint_id_ = ObjectID{};
+        dragged_joint_id_ = ObjectID{};
         if (drag_force_active_) {
             ClearRuntimeExternalForce();
         }
-        dragged_force_link_ = nullptr;
+        dragged_force_link_id_ = ObjectID{};
         drag_force_active_ = false;
         drag_force_point_locked_ = false;
-        drag_force_joint_ = nullptr;
+        drag_force_joint_id_ = ObjectID{};
         drag_force_point_ = Vector3::Zero();
         drag_force_local_point_ = Vector3::Zero();
         drag_force_target_point_ = Vector3::Zero();
@@ -919,85 +990,115 @@ void SceneView3DPanel::ProcessViewportInput(Node* scene_root,
                         ? hovered
                         : Editor::ResolveViewportPickSelection(
                                   hovered,
-                                  Editor::GetInstance()->GetSelected(),
+                                  editor->GetSelected(),
                                   scene_root);
-                Editor::GetInstance()->SetSelected(target);
+                editor->SetSelected(target);
             } else {
-                Editor::GetInstance()->SetSelected(nullptr);
+                editor->SetSelected(nullptr);
             }
         }
 
         if (!toggle_mod && motion_joint) {
-            pressed_joint_ = motion_joint;
-            dragged_joint_ = motion_joint;
+            pressed_joint_id_ = motion_joint->GetInstanceId();
+            dragged_joint_id_ = motion_joint->GetInstanceId();
             drag_last_mouse_ = ImGui::GetIO().MouseClickedPos[ImGuiMouseButton_Left];
             drag_joint_screen_center_valid_ = ProjectWorldPoint(node3d_editor->GetCamera3D(),
                                                                 viewport_position,
                                                                 viewport_size,
-                                                                GetJointInteractionPosition(dragged_joint_),
+                                                                GetJointInteractionPosition(motion_joint),
                                                                 drag_joint_screen_center_);
-            drag_joint_screen_axis_valid_ = GetJointScreenAxis(dragged_joint_, node3d_editor->GetCamera3D(),
+            drag_joint_screen_axis_valid_ = GetJointScreenAxis(motion_joint, node3d_editor->GetCamera3D(),
                                                                viewport_position, viewport_size,
                                                                drag_joint_screen_axis_);
-            drag_joint_rotation_sign_ = GetJointScreenRotationSign(dragged_joint_, node3d_editor->GetCamera3D());
+            drag_joint_rotation_sign_ = GetJointScreenRotationSign(motion_joint, node3d_editor->GetCamera3D());
             drag_last_angle_valid_ = drag_joint_screen_center_valid_;
             if (drag_last_angle_valid_) {
                 drag_last_angle_ = AngleAroundScreenPoint(drag_joint_screen_center_, drag_last_mouse_);
             }
         } else if (!toggle_mod && runtime_playing) {
             if (auto* link = FindNearestAncestorLink(hovered);
-                link && !Editor::GetInstance()->GetEngineContext()->HasRuntimePoseTarget(link->GetInstanceId())) {
-                dragged_force_link_ = link;
-                drag_force_joint_ = FindNearestAncestorJoint(link);
+                link && !editor->GetEngineContext()->HasRuntimePoseTarget(link->GetInstanceId())) {
+                dragged_force_link_id_ = link->GetInstanceId();
+                Joint3D* force_joint = FindNearestAncestorJoint(link);
                 drag_force_local_point_ = LinkLocalPoint(link, drag_force_point_);
                 drag_force_target_point_ = drag_force_point_;
                 drag_force_scale_ = MouseDepthScale(node3d_editor->GetCamera3D(), drag_force_point_, viewport_size);
                 drag_force_axis_valid_ = false;
-                if (drag_force_joint_ != nullptr &&
-                    drag_force_joint_->GetJointType() == JointType::Prismatic &&
-                    drag_force_joint_->GetAxis().squaredNorm() > CMP_EPSILON2) {
-                    drag_force_world_axis_ = (drag_force_joint_->GetGlobalTransform().linear() *
-                                             drag_force_joint_->GetAxis().normalized()).normalized();
+                if (force_joint != nullptr &&
+                    force_joint->GetJointType() == JointType::Prismatic &&
+                    force_joint->GetAxis().squaredNorm() > CMP_EPSILON2) {
+                    drag_force_joint_id_ = force_joint->GetInstanceId();
+                    drag_force_world_axis_ = (force_joint->GetGlobalTransform().linear() *
+                                             force_joint->GetAxis().normalized()).normalized();
                     drag_force_axis_valid_ = true;
                 } else {
-                    drag_force_joint_ = nullptr;
+                    drag_force_joint_id_ = ObjectID{};
                     drag_force_world_axis_ = Vector3::UnitX();
                 }
                 drag_last_mouse_ = ImGui::GetIO().MouseClickedPos[ImGuiMouseButton_Left];
                 drag_force_vector_ = Vector3::Zero();
-                drag_force_active_ = ApplyRuntimeSpringForce(dragged_force_link_,
+                drag_force_active_ = ApplyRuntimeSpringForce(link,
                                                              drag_force_local_point_,
                                                              drag_force_target_point_,
                                                              drag_force_vector_);
+                if (!drag_force_active_) {
+                    dragged_force_link_id_ = ObjectID{};
+                    drag_force_joint_id_ = ObjectID{};
+                }
                 drag_force_point_locked_ = drag_force_active_;
             }
         }
     }
 
-    const bool can_capture_joint = mouse_inside_rect && IsJointMotionEditable(pressed_joint_) &&
-                                   !camera_modifier_down && !toggle_mod &&
-                                   !gizmo_captures_mouse && !runtime_playing;
+    Joint3D* pressed_joint = play_session_active
+            ? nullptr
+            : ResolveLiveSceneNode<Joint3D>(scene_root, pressed_joint_id_);
+    if (pressed_joint == nullptr) {
+        pressed_joint_id_ = ObjectID{};
+    }
+    Joint3D* dragged_joint = play_session_active
+            ? nullptr
+            : ResolveLiveSceneNode<Joint3D>(scene_root, dragged_joint_id_);
+    if (dragged_joint == nullptr) {
+        dragged_joint_id_ = ObjectID{};
+    }
 
-    if (!dragged_joint_ && can_capture_joint && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 1.0f)) {
-        dragged_joint_ = pressed_joint_;
+    const bool can_capture_joint = mouse_inside_rect && IsJointMotionEditable(pressed_joint) &&
+                                   !camera_modifier_down && !toggle_mod &&
+                                   !gizmo_captures_mouse && !play_session_active;
+
+    if (!dragged_joint && can_capture_joint && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 1.0f)) {
+        dragged_joint = pressed_joint;
+        dragged_joint_id_ = dragged_joint->GetInstanceId();
         drag_last_mouse_ = ImGui::GetIO().MouseClickedPos[ImGuiMouseButton_Left];
         drag_joint_screen_center_valid_ = ProjectWorldPoint(node3d_editor->GetCamera3D(),
                                                             viewport_position,
                                                             viewport_size,
-                                                            GetJointInteractionPosition(dragged_joint_),
+                                                            GetJointInteractionPosition(dragged_joint),
                                                             drag_joint_screen_center_);
-        drag_joint_screen_axis_valid_ = GetJointScreenAxis(dragged_joint_, node3d_editor->GetCamera3D(),
+        drag_joint_screen_axis_valid_ = GetJointScreenAxis(dragged_joint, node3d_editor->GetCamera3D(),
                                                            viewport_position, viewport_size,
                                                            drag_joint_screen_axis_);
-        drag_joint_rotation_sign_ = GetJointScreenRotationSign(dragged_joint_, node3d_editor->GetCamera3D());
+        drag_joint_rotation_sign_ = GetJointScreenRotationSign(dragged_joint, node3d_editor->GetCamera3D());
         drag_last_angle_valid_ = drag_joint_screen_center_valid_;
         if (drag_last_angle_valid_) {
             drag_last_angle_ = AngleAroundScreenPoint(drag_joint_screen_center_, drag_last_mouse_);
         }
     }
 
-    if (dragged_joint_) {
-        auto* context = Editor::GetInstance()->GetEngineContext();
+    Link3D* dragged_force_link = runtime_playing
+            ? ResolveLiveSceneNode<Link3D>(scene_root, dragged_force_link_id_)
+            : nullptr;
+    if (drag_force_active_ && dragged_force_link == nullptr) {
+        ClearRuntimeExternalForce();
+        dragged_force_link_id_ = ObjectID{};
+        drag_force_joint_id_ = ObjectID{};
+        drag_force_active_ = false;
+        drag_force_point_locked_ = false;
+    }
+
+    if (dragged_joint) {
+        auto* context = editor->GetEngineContext();
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && joint_drag_tx_.IsTransactionActive()) {
             joint_drag_tx_.CancelOnEscape(context);
         }
@@ -1009,8 +1110,8 @@ void SceneView3DPanel::ProcessViewportInput(Node* scene_root,
         const ImVec2 mouse_position = ImGui::GetMousePos();
         const ImVec2 mouse_delta{mouse_position.x - drag_last_mouse_.x,
                                  mouse_position.y - drag_last_mouse_.y};
-        const JointType joint_type = dragged_joint_->GetJointType();
-        const RealType old_joint_position = dragged_joint_->GetJointPosition();
+        const JointType joint_type = dragged_joint->GetJointType();
+        const RealType old_joint_position = dragged_joint->GetJointPosition();
         if ((joint_type == JointType::Revolute || joint_type == JointType::Continuous) &&
             drag_joint_screen_center_valid_ && drag_last_angle_valid_) {
             const float current_angle = AngleAroundScreenPoint(drag_joint_screen_center_, mouse_position);
@@ -1022,7 +1123,7 @@ void SceneView3DPanel::ProcessViewportInput(Node* scene_root,
                             context,
                             "Move Joint",
                             std::make_unique<SetNodePropertyCommand>(
-                                    dragged_joint_->GetInstanceId(),
+                                    dragged_joint->GetInstanceId(),
                                     "joint_position",
                                     Variant(new_joint_position)));
                 }
@@ -1039,14 +1140,14 @@ void SceneView3DPanel::ProcessViewportInput(Node* scene_root,
                             context,
                             "Move Joint",
                             std::make_unique<SetNodePropertyCommand>(
-                                    dragged_joint_->GetInstanceId(),
+                                    dragged_joint->GetInstanceId(),
                                     "joint_position",
                                     Variant(new_joint_position)));
                 }
             }
         }
         drag_last_mouse_ = mouse_position;
-    } else if (drag_force_active_ && dragged_force_link_ != nullptr) {
+    } else if (drag_force_active_ && dragged_force_link != nullptr) {
         const ImVec2 mouse_position = ImGui::GetMousePos();
         const ImVec2 mouse_delta{mouse_position.x - drag_last_mouse_.x,
                                  mouse_position.y - drag_last_mouse_.y};
@@ -1058,12 +1159,16 @@ void SceneView3DPanel::ProcessViewportInput(Node* scene_root,
         } else {
             drag_force_target_point_ += world_delta;
         }
-        drag_force_point_ = dragged_force_link_->GetGlobalTransform() * drag_force_local_point_;
+        drag_force_point_ = dragged_force_link->GetGlobalTransform() * drag_force_local_point_;
         drag_force_vector_ = drag_force_target_point_ - drag_force_point_;
-        drag_force_active_ = ApplyRuntimeSpringForce(dragged_force_link_,
+        drag_force_active_ = ApplyRuntimeSpringForce(dragged_force_link,
                                                      drag_force_local_point_,
                                                      drag_force_target_point_,
                                                      drag_force_axis_valid_ ? drag_force_world_axis_ : Vector3::Zero());
+        if (!drag_force_active_) {
+            dragged_force_link_id_ = ObjectID{};
+            drag_force_joint_id_ = ObjectID{};
+        }
         drag_force_point_locked_ = drag_force_active_;
         drag_last_mouse_ = mouse_position;
     }
@@ -1078,7 +1183,7 @@ void SceneView3DPanel::ProcessViewportInput(Node* scene_root,
     }
 
     node3d_editor->SetBlockCameraInput(
-            can_capture_joint || dragged_joint_ || drag_force_active_);
+            can_capture_joint || dragged_joint != nullptr || drag_force_active_);
 }
 
 void DrawJointMotionHint(Joint3D* joint,

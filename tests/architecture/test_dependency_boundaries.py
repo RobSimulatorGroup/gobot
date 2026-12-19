@@ -365,6 +365,55 @@ def main() -> int:
                 f"{relative}: must not access removed global SceneTree::GetInstance()"
             )
 
+    # P3-1b architecture guards:
+    # 1. Play Mode runtime scene must own an independent SceneTree and never mount back onto Editor SceneTree.
+    for root in (ROOT / "include/gobot", ROOT / "src/gobot"):
+        for path in source_files(root, {".cpp", ".cc", ".hpp", ".h"}):
+            text = path.read_text(encoding="utf-8")
+            for forbidden_token in ("__ScenePlaySessionRuntime", "runtime_holder_", "runtime_holder_id_"):
+                if forbidden_token in text:
+                    violations.append(
+                        f"{path.relative_to(ROOT)}: Play runtime scene must use an independent SceneTree "
+                        f"(forbidden legacy token {forbidden_token!r})"
+                    )
+
+    # 2. Play physics must be driven directly via Editor::AdvancePlayPhysics, never via Editor SceneTree broadcast.
+    main_cpp_text = (ROOT / "src/gobot/main/main.cpp").read_text(encoding="utf-8")
+    if "SetPhysicsProcessDriver" in main_cpp_text:
+        violations.append(
+            "src/gobot/main/main.cpp: must not bind SetPhysicsProcessDriver onto the Editor SceneTree"
+        )
+    if "AdvancePlayPhysics(" not in main_cpp_text:
+        violations.append(
+            "src/gobot/main/main.cpp: Main::Iteration must route Play physics through Editor::AdvancePlayPhysics()"
+        )
+
+    editor_cpp_text = (ROOT / "src/gobot/editor/editor.cpp").read_text(encoding="utf-8")
+    notif_match = re.search(
+        r"void\s+Editor::NotificationCallBack\s*\([^)]*\)\s*\{(.*?)\n\}",
+        editor_cpp_text,
+        re.DOTALL,
+    )
+    if notif_match is None:
+        violations.append("src/gobot/editor/editor.cpp: unable to locate Editor::NotificationCallBack()")
+    elif "NotificationType::PhysicsProcess" in notif_match.group(1):
+        violations.append(
+            "src/gobot/editor/editor.cpp: Editor::NotificationCallBack must not handle NotificationType::PhysicsProcess "
+            "(Play physics must only be driven through Editor::AdvancePlayPhysics)"
+        )
+
+    # 3. Viewport interaction state must track scene nodes by ObjectID rather than raw pointers.
+    viewport_hdr_text = (ROOT / "include/gobot/editor/imgui/scene_view_3d_panel.hpp").read_text(encoding="utf-8")
+    private_idx = viewport_hdr_text.find("private:")
+    if private_idx != -1:
+        private_block = viewport_hdr_text[private_idx:]
+        for raw_member in ("Joint3D*", "Link3D*", "Node*", "Node3D*", "Robot3D*"):
+            if raw_member in private_block:
+                violations.append(
+                    f"include/gobot/editor/imgui/scene_view_3d_panel.hpp: private interaction state must use "
+                    f"ObjectID instead of raw pointer {raw_member!r}"
+                )
+
     for root in (ROOT / "include/gobot", ROOT / "src/gobot"):
         for path in source_files(root, {".cpp", ".cc", ".hpp", ".h"}):
             for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):

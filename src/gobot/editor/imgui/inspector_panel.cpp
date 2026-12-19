@@ -40,13 +40,29 @@ InspectorPanel::~InspectorPanel() {
     delete filter_;
 }
 
+void InspectorPanel::ClearInspectedNodes() {
+    if (editor_inspector_ != nullptr) {
+        Object::Delete(editor_inspector_);
+        editor_inspector_ = nullptr;
+    }
+    inspected_node_ids_.clear();
+    inspected_node_types_.clear();
+}
+
+void InspectorPanel::SyncSelection(const std::vector<Node*>& selected_nodes) {
+    RebuildInspector(selected_nodes);
+}
+
 void InspectorPanel::RebuildInspector(const std::vector<Node*>& selected_nodes) {
+    std::vector<Node*> live_nodes;
     std::vector<ObjectID> next_ids;
     std::vector<Type> next_types;
+    live_nodes.reserve(selected_nodes.size());
     next_ids.reserve(selected_nodes.size());
     next_types.reserve(selected_nodes.size());
     for (Node* node : selected_nodes) {
-        if (node != nullptr) {
+        if (node != nullptr && !node->IsDeletedInUndo()) {
+            live_nodes.push_back(node);
             next_ids.push_back(node->GetInstanceId());
             next_types.push_back(node->GetType());
         }
@@ -56,10 +72,7 @@ void InspectorPanel::RebuildInspector(const std::vector<Node*>& selected_nodes) 
         return;
     }
 
-    if (editor_inspector_) {
-        Object::Delete(editor_inspector_);
-        editor_inspector_ = nullptr;
-    }
+    ClearInspectedNodes();
 
     inspected_node_ids_ = std::move(next_ids);
     inspected_node_types_ = std::move(next_types);
@@ -67,16 +80,14 @@ void InspectorPanel::RebuildInspector(const std::vector<Node*>& selected_nodes) 
         return;
     }
 
-    if (selected_nodes.size() == 1) {
-        Variant variant(selected_nodes.front());
+    if (live_nodes.size() == 1) {
+        Variant variant(live_nodes.front());
         editor_inspector_ = Object::New<EditorInspector>(variant);
     } else {
         std::vector<Variant> variants;
-        variants.reserve(selected_nodes.size());
-        for (Node* node : selected_nodes) {
-            if (node != nullptr) {
-                variants.emplace_back(node);
-            }
+        variants.reserve(live_nodes.size());
+        for (Node* node : live_nodes) {
+            variants.emplace_back(node);
         }
         editor_inspector_ = Object::New<EditorInspector>(std::move(variants));
     }

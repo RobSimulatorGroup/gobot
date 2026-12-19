@@ -18,12 +18,20 @@ class EngineContext;
 class Node;
 class PythonScript;
 class Resource;
+class SceneTree;
+
+enum class ScenePlayResetResult {
+    Failed = 0,
+    Completed = 1,
+    Deferred = 2,
+};
 
 class GOBOT_EXPORT ScenePlaySession {
 public:
     using ScriptOutputCallback = std::function<void(const std::string& message,
                                                     bool is_stderr,
                                                     const std::string& source)>;
+    using BeforeRuntimeDestroyCallback = std::function<void()>;
 
     ScenePlaySession() = default;
 
@@ -31,11 +39,19 @@ public:
 
     [[nodiscard]] bool IsRunning() const { return running_; }
 
+    [[nodiscard]] bool IsStarting() const { return starting_; }
+
+    [[nodiscard]] bool IsStopping() const { return stopping_; }
+
+    [[nodiscard]] bool IsDispatching() const { return dispatch_depth_ > 0; }
+
     [[nodiscard]] std::size_t GetActiveScriptCount() const { return script_nodes_.size(); }
 
     [[nodiscard]] const std::string& GetLastError() const { return last_error_; }
 
     [[nodiscard]] Node* GetRuntimeRoot() const;
+
+    [[nodiscard]] SceneTree* GetRuntimeTree() const;
 
     [[nodiscard]] bool OwnsRuntimeResource(const Resource* resource) const;
 
@@ -47,6 +63,8 @@ public:
 
     void Stop();
 
+    ScenePlayResetResult ResetWithStatus(Node* edited_scene_root, EngineContext* context);
+
     bool Reset(Node* edited_scene_root, EngineContext* context);
 
     void NotifyProcess(double delta_time);
@@ -57,12 +75,20 @@ public:
         script_output_callback_ = std::move(callback);
     }
 
+    void SetBeforeRuntimeDestroyCallback(BeforeRuntimeDestroyCallback callback) {
+        before_runtime_destroy_callback_ = std::move(callback);
+    }
+
 private:
     bool CreateRuntimeScene(Node* edited_scene_root);
 
-    bool AttachRuntimeSceneToTree(Node* edited_scene_root);
+    bool AttachRuntimeSceneToTree();
 
     void DestroyRuntimeScene();
+
+    void TeardownSession(bool call_exit_tree);
+
+    void FlushPendingLifecycleAction();
 
     bool AttachNodeScript(Node* node);
 
@@ -82,19 +108,29 @@ private:
 
 private:
     bool running_{false};
+    bool starting_{false};
+    bool stopping_{false};
+    int dispatch_depth_{0};
+    bool pending_stop_{false};
+    bool pending_reset_{false};
+    ObjectID pending_reset_edited_root_id_{};
+    EngineContext* pending_reset_context_{nullptr};
+    std::uint64_t session_generation_{0};
     bool context_play_locked_{false};
     std::optional<PhysicsBackendType> restored_backend_type_;
     Node* edited_scene_root_{nullptr};
     Node* runtime_root_{nullptr};
-    Node* runtime_holder_{nullptr};
+    SceneTree* runtime_tree_{nullptr};
     ObjectID runtime_root_id_{};
-    ObjectID runtime_holder_id_{};
+    ObjectID runtime_tree_id_{};
+    std::vector<ObjectID> owned_runtime_node_ids_;
     EngineContext* context_{nullptr};
     std::uint64_t runtime_scene_epoch_{0};
     std::unordered_set<ObjectID> runtime_resource_ids_;
     std::vector<ObjectID> script_nodes_;
     std::string last_error_;
     ScriptOutputCallback script_output_callback_;
+    BeforeRuntimeDestroyCallback before_runtime_destroy_callback_;
 };
 
 } // namespace gobot

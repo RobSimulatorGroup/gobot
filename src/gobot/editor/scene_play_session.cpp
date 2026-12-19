@@ -14,6 +14,7 @@
 #include "gobot/physics/physics_server.hpp"
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
+#include "gobot/scene/scene_tree.hpp"
 #include "gobot/simulation/simulation_server.hpp"
 
 namespace gobot {
@@ -27,6 +28,13 @@ Node* ScenePlaySession::GetRuntimeRoot() const {
         return nullptr;
     }
     return Object::PointerCastTo<Node>(ObjectDB::GetInstance(runtime_root_id_));
+}
+
+SceneTree* ScenePlaySession::GetRuntimeTree() const {
+    if (runtime_tree_id_ == ObjectID{}) {
+        return nullptr;
+    }
+    return Object::PointerCastTo<SceneTree>(ObjectDB::GetInstance(runtime_tree_id_));
 }
 
 bool ScenePlaySession::OwnsRuntimeResource(const Resource* resource) const {
@@ -126,13 +134,41 @@ void IsolateRuntimeMutableResources(Node* node, std::unordered_set<ObjectID>& ru
     }
 }
 
+void CollectSubtreeObjectIds(const Node* node, std::vector<ObjectID>& out_ids) {
+    if (node == nullptr) {
+        return;
+    }
+    out_ids.push_back(node->GetInstanceId());
+    for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+        CollectSubtreeObjectIds(node->GetChild(static_cast<int>(i)), out_ids);
+    }
+}
+
+struct BoolResetGuard {
+    bool& flag;
+    ~BoolResetGuard() { flag = false; }
+};
+
 } // namespace
 
 bool ScenePlaySession::Start(Node* edited_scene_root, EngineContext* context) {
     if (running_) {
         return true;
     }
+    if (starting_ || stopping_ || dispatch_depth_ > 0) {
+        last_error_ = "Cannot start scene play session while another play lifecycle operation is active.";
+        LOG_ERROR("{}", last_error_);
+        return false;
+    }
 
+    starting_ = true;
+    BoolResetGuard starting_guard{starting_};
+
+    ++session_generation_;
+    pending_stop_ = false;
+    pending_reset_ = false;
+    pending_reset_edited_root_id_ = ObjectID{};
+    pending_reset_context_ = nullptr;
     last_error_.clear();
     edited_scene_root_ = edited_scene_root;
     context_ = context;
@@ -140,6 +176,7 @@ bool ScenePlaySession::Start(Node* edited_scene_root, EngineContext* context) {
     if (edited_scene_root_ == nullptr) {
         last_error_ = "Cannot start scene play session: scene root is null.";
         LOG_ERROR("{}", last_error_);
+        context_ = nullptr;
         return false;
     }
 
@@ -148,114 +185,220 @@ bool ScenePlaySession::Start(Node* edited_scene_root, EngineContext* context) {
         context_ = nullptr;
         return false;
     }
+    if (pending_stop_ || pending_reset_) {
+        TeardownSession(false);
+        return false;
+    }
 
     AcquireContextPlayLock();
     python::PythonScriptRunner::SetSceneScriptContext(context_);
     python::PythonScriptRunner::SetSceneScriptRoot(runtime_root_, runtime_scene_epoch_);
 
-    if (!AttachNodeScriptsRecursive(runtime_root_)) {
-        ClearAttachedScripts(false);
-        if (context_ != nullptr && context_->GetSimulationServer() != nullptr &&
-            runtime_root_ != nullptr &&
-            context_->GetSimulationServer()->GetSceneRoot() == runtime_root_) {
-            context_->GetSimulationServer()->ClearWorld();
+    if (!AttachNodeScriptsRecursive(runtime_root_) || pending_stop_ || pending_reset_) {
+        if (pending_reset_ && last_error_.empty()) {
+            last_error_ = "Cannot reset scene play session while starting.";
+            LOG_ERROR("{}", last_error_);
         }
-        ReleaseContextPlayLock();
-        RestoreDeclaredPlayBackend();
-        DestroyRuntimeScene();
-        runtime_scene_epoch_ = 0;
-        edited_scene_root_ = nullptr;
-        context_ = nullptr;
+        TeardownSession(false);
         return false;
     }
 
-    if (!ApplyDeclaredPlayBackend()) {
-        ClearAttachedScripts(false);
-        if (context_ != nullptr && context_->GetSimulationServer() != nullptr &&
-            runtime_root_ != nullptr &&
-            context_->GetSimulationServer()->GetSceneRoot() == runtime_root_) {
-            context_->GetSimulationServer()->ClearWorld();
+    if (!ApplyDeclaredPlayBackend() || pending_stop_ || pending_reset_) {
+        if (pending_reset_ && last_error_.empty()) {
+            last_error_ = "Cannot reset scene play session while starting.";
+            LOG_ERROR("{}", last_error_);
         }
-        ReleaseContextPlayLock();
-        RestoreDeclaredPlayBackend();
-        DestroyRuntimeScene();
-        runtime_scene_epoch_ = 0;
-        edited_scene_root_ = nullptr;
-        context_ = nullptr;
+        TeardownSession(false);
         return false;
     }
 
-    if (!NotifyScripts(NotificationType::Ready, 0.0)) {
-        ClearAttachedScripts(true);
-        if (context_ != nullptr && context_->GetSimulationServer() != nullptr &&
-            runtime_root_ != nullptr &&
-            context_->GetSimulationServer()->GetSceneRoot() == runtime_root_) {
-            context_->GetSimulationServer()->ClearWorld();
+    bool ready_ok = false;
+    {
+        ++dispatch_depth_;
+        ready_ok = NotifyScripts(NotificationType::Ready, 0.0);
+        --dispatch_depth_;
+    }
+    if (!ready_ok || pending_stop_ || pending_reset_) {
+        if (pending_reset_ && last_error_.empty()) {
+            last_error_ = "Cannot reset scene play session while starting.";
+            LOG_ERROR("{}", last_error_);
         }
-        ReleaseContextPlayLock();
-        RestoreDeclaredPlayBackend();
-        DestroyRuntimeScene();
-        runtime_scene_epoch_ = 0;
-        edited_scene_root_ = nullptr;
-        context_ = nullptr;
+        TeardownSession(true);
         return false;
     }
+
     running_ = true;
     LOG_INFO("Scene play session started with {} active script(s).", script_nodes_.size());
     return true;
 }
 
 void ScenePlaySession::Stop() {
-    runtime_root_ = GetRuntimeRoot();
-    runtime_holder_ = runtime_holder_id_ == ObjectID{}
-                              ? nullptr
-                              : Object::PointerCastTo<Node>(ObjectDB::GetInstance(runtime_holder_id_));
-
-    if (!running_ && script_nodes_.empty()) {
-        if (context_ != nullptr && context_->GetSimulationServer() != nullptr &&
-            runtime_root_ != nullptr &&
-            context_->GetSimulationServer()->GetSceneRoot() == runtime_root_) {
-            context_->GetSimulationServer()->ClearWorld();
-        }
-        ReleaseContextPlayLock();
-        RestoreDeclaredPlayBackend();
-        DestroyRuntimeScene();
-        edited_scene_root_ = nullptr;
-        context_ = nullptr;
-        runtime_scene_epoch_ = 0;
+    if (stopping_) {
+        return;
+    }
+    if (dispatch_depth_ > 0 || starting_) {
+        pending_stop_ = true;
+        pending_reset_ = false;
+        pending_reset_edited_root_id_ = ObjectID{};
+        pending_reset_context_ = nullptr;
+        running_ = false;
         return;
     }
 
-    ClearAttachedScripts(true);
+    const bool had_active_state = running_ || !script_nodes_.empty();
+    TeardownSession(had_active_state);
+    if (had_active_state) {
+        LOG_INFO("Scene play session stopped.");
+    }
+}
+
+ScenePlayResetResult ScenePlaySession::ResetWithStatus(Node* edited_scene_root, EngineContext* context) {
+    if (stopping_) {
+        last_error_ = "Cannot reset scene play session while stopping.";
+        LOG_ERROR("{}", last_error_);
+        return ScenePlayResetResult::Failed;
+    }
+    if (starting_) {
+        pending_reset_ = true;
+        pending_stop_ = false;
+        pending_reset_edited_root_id_ = ObjectID{};
+        pending_reset_context_ = nullptr;
+        running_ = false;
+        return ScenePlayResetResult::Failed;
+    }
+    if (dispatch_depth_ > 0) {
+        pending_reset_ = true;
+        pending_stop_ = false;
+        pending_reset_edited_root_id_ =
+                edited_scene_root != nullptr ? edited_scene_root->GetInstanceId() : ObjectID{};
+        pending_reset_context_ = context;
+        running_ = false;
+        return ScenePlayResetResult::Deferred;
+    }
+    Stop();
+    return Start(edited_scene_root, context)
+                   ? ScenePlayResetResult::Completed
+                   : ScenePlayResetResult::Failed;
+}
+
+bool ScenePlaySession::Reset(Node* edited_scene_root, EngineContext* context) {
+    return ResetWithStatus(edited_scene_root, context) != ScenePlayResetResult::Failed;
+}
+
+void ScenePlaySession::TeardownSession(bool call_exit_tree) {
+    if (stopping_) {
+        return;
+    }
+    stopping_ = true;
+    BoolResetGuard stopping_guard{stopping_};
+
+    ++session_generation_;
+    running_ = false;
+    pending_stop_ = false;
+    pending_reset_ = false;
+    pending_reset_edited_root_id_ = ObjectID{};
+    pending_reset_context_ = nullptr;
+
+    runtime_root_ = GetRuntimeRoot();
+    runtime_tree_ = GetRuntimeTree();
+
+    ClearAttachedScripts(call_exit_tree);
+    runtime_root_ = GetRuntimeRoot();
+
     if (context_ != nullptr && context_->GetSimulationServer() != nullptr &&
         runtime_root_ != nullptr &&
         context_->GetSimulationServer()->GetSceneRoot() == runtime_root_) {
         context_->GetSimulationServer()->ClearWorld();
     }
-    running_ = false;
+
+    if (context_ != nullptr) {
+        python::PythonScriptRunner::SetSceneScriptRoot(context_->GetSceneRoot(), context_->GetSceneEpoch());
+    } else {
+        python::PythonScriptRunner::SetSceneScriptRoot(nullptr, 0);
+    }
+
     ReleaseContextPlayLock();
     RestoreDeclaredPlayBackend();
+    if (before_runtime_destroy_callback_) {
+        before_runtime_destroy_callback_();
+    }
     DestroyRuntimeScene();
     edited_scene_root_ = nullptr;
     context_ = nullptr;
     runtime_scene_epoch_ = 0;
-    LOG_INFO("Scene play session stopped.");
 }
 
-bool ScenePlaySession::Reset(Node* edited_scene_root, EngineContext* context) {
-    Stop();
-    return Start(edited_scene_root, context);
+void ScenePlaySession::FlushPendingLifecycleAction() {
+    if (dispatch_depth_ > 0 || starting_ || stopping_) {
+        return;
+    }
+    if (pending_reset_) {
+        const ObjectID target_root_id = pending_reset_edited_root_id_;
+        EngineContext* target_context = pending_reset_context_;
+        pending_reset_ = false;
+        pending_stop_ = false;
+        pending_reset_edited_root_id_ = ObjectID{};
+        pending_reset_context_ = nullptr;
+
+        TeardownSession(true);
+        Node* target_root = target_root_id == ObjectID{}
+                                    ? nullptr
+                                    : Object::PointerCastTo<Node>(ObjectDB::GetInstance(target_root_id));
+        Start(target_root, target_context);
+        return;
+    }
+    if (pending_stop_) {
+        pending_stop_ = false;
+        TeardownSession(true);
+        LOG_INFO("Scene play session stopped.");
+    }
 }
 
 void ScenePlaySession::NotifyProcess(double delta_time) {
-    if (!running_) {
+    if (!running_ || pending_stop_ || pending_reset_ || stopping_) {
+        return;
+    }
+
+    struct DispatchScope {
+        ScenePlaySession& session;
+        DispatchScope(ScenePlaySession& s) : session(s) { ++session.dispatch_depth_; }
+        ~DispatchScope() {
+            --session.dispatch_depth_;
+            session.FlushPendingLifecycleAction();
+        }
+    };
+    DispatchScope scope(*this);
+    const std::uint64_t start_gen = session_generation_;
+
+    if (SceneTree* runtime_tree = GetRuntimeTree(); runtime_tree != nullptr) {
+        runtime_tree->Process(delta_time);
+    }
+    if (!running_ || pending_stop_ || pending_reset_ || session_generation_ != start_gen) {
         return;
     }
     NotifyScripts(NotificationType::Process, delta_time);
 }
 
 void ScenePlaySession::NotifyPhysicsProcess(double delta_time) {
-    if (!running_) {
+    if (!running_ || pending_stop_ || pending_reset_ || stopping_) {
+        return;
+    }
+
+    struct DispatchScope {
+        ScenePlaySession& session;
+        DispatchScope(ScenePlaySession& s) : session(s) { ++session.dispatch_depth_; }
+        ~DispatchScope() {
+            --session.dispatch_depth_;
+            session.FlushPendingLifecycleAction();
+        }
+    };
+    DispatchScope scope(*this);
+    const std::uint64_t start_gen = session_generation_;
+
+    if (SceneTree* runtime_tree = GetRuntimeTree(); runtime_tree != nullptr) {
+        runtime_tree->PhysicsProcess(delta_time);
+    }
+    if (!running_ || pending_stop_ || pending_reset_ || session_generation_ != start_gen) {
         return;
     }
     NotifyScripts(NotificationType::PhysicsProcess, delta_time);
@@ -278,8 +421,10 @@ bool ScenePlaySession::CreateRuntimeScene(Node* edited_scene_root) {
     runtime_resource_ids_.clear();
     IsolateRuntimeMutableResources(runtime_root_, runtime_resource_ids_);
     runtime_root_id_ = runtime_root_->GetInstanceId();
+    owned_runtime_node_ids_.clear();
+    CollectSubtreeObjectIds(runtime_root_, owned_runtime_node_ids_);
 
-    if (!AttachRuntimeSceneToTree(edited_scene_root)) {
+    if (!AttachRuntimeSceneToTree()) {
         DestroyRuntimeScene();
         return false;
     }
@@ -288,57 +433,81 @@ bool ScenePlaySession::CreateRuntimeScene(Node* edited_scene_root) {
     return true;
 }
 
-bool ScenePlaySession::AttachRuntimeSceneToTree(Node* edited_scene_root) {
+bool ScenePlaySession::AttachRuntimeSceneToTree() {
     if (runtime_root_ == nullptr) {
         last_error_ = "Cannot start scene play session: runtime scene is null.";
         LOG_ERROR("{}", last_error_);
         return false;
     }
 
-    if (edited_scene_root == nullptr || edited_scene_root->GetParent() == nullptr) {
-        return true;
+    runtime_tree_ = Object::New<SceneTree>();
+    if (runtime_tree_ == nullptr) {
+        last_error_ = "Cannot start scene play session: failed to create runtime SceneTree.";
+        LOG_ERROR("{}", last_error_);
+        return false;
+    }
+    runtime_tree_id_ = runtime_tree_->GetInstanceId();
+    runtime_tree_->Initialize();
+
+    Node* tree_root = runtime_tree_->GetRoot();
+    if (tree_root == nullptr) {
+        last_error_ = "Cannot start scene play session: runtime SceneTree root is null.";
+        LOG_ERROR("{}", last_error_);
+        return false;
     }
 
-    runtime_holder_ = Object::New<Node>();
-    runtime_holder_id_ = runtime_holder_->GetInstanceId();
-    runtime_holder_->SetName("__ScenePlaySessionRuntime");
-    edited_scene_root->GetParent()->AddChild(runtime_holder_, false);
-    runtime_holder_->AddChild(runtime_root_, false);
-    return runtime_root_->IsInsideTree();
+    tree_root->AddChild(runtime_root_, false);
+    if (!runtime_root_->IsInsideTree() || runtime_root_->GetTreeOrNull() != runtime_tree_) {
+        last_error_ = "Cannot start scene play session: failed to attach runtime scene to runtime SceneTree.";
+        LOG_ERROR("{}", last_error_);
+        return false;
+    }
+    return true;
 }
 
 void ScenePlaySession::DestroyRuntimeScene() {
     runtime_resource_ids_.clear();
     if (context_) context_->ClearRuntimePoseTargets();
-    runtime_holder_ = runtime_holder_id_ == ObjectID{}
-                              ? nullptr
-                              : Object::PointerCastTo<Node>(ObjectDB::GetInstance(runtime_holder_id_));
-    runtime_root_ = runtime_root_id_ == ObjectID{}
-                            ? nullptr
-                            : Object::PointerCastTo<Node>(ObjectDB::GetInstance(runtime_root_id_));
 
-    if (runtime_holder_ != nullptr) {
-        if (runtime_holder_->GetParent() != nullptr) {
-            runtime_holder_->GetParent()->RemoveChild(runtime_holder_);
-        }
-        Object::Delete(runtime_holder_);
-        runtime_holder_ = nullptr;
-        runtime_holder_id_ = ObjectID{};
-        runtime_root_ = nullptr;
-        runtime_root_id_ = ObjectID{};
-        return;
+    runtime_tree_ = GetRuntimeTree();
+    if (runtime_tree_ != nullptr) {
+        runtime_tree_->Finalize();
+        Object::Delete(runtime_tree_);
     }
 
-    if (runtime_root_ != nullptr) {
-        if (runtime_root_->GetParent() != nullptr) {
-            runtime_root_->GetParent()->RemoveChild(runtime_root_);
+    // Reclaim any cloned runtime nodes detached from runtime_tree_ before teardown.
+    auto collect_remaining = [&]() {
+        if (runtime_root_id_ != ObjectID{}) {
+            if (auto* root_orphan = Object::PointerCastTo<Node>(ObjectDB::GetInstance(runtime_root_id_))) {
+                if (root_orphan->GetParent() != nullptr) {
+                    root_orphan->GetParent()->RemoveChild(root_orphan);
+                }
+                Object::Delete(root_orphan);
+            }
         }
-        Object::Delete(runtime_root_);
-    }
+        for (ObjectID id : owned_runtime_node_ids_) {
+            if (auto* orphan = Object::PointerCastTo<Node>(ObjectDB::GetInstance(id))) {
+                if (orphan->GetParent() == nullptr) {
+                    Object::Delete(orphan);
+                }
+            }
+        }
+        for (ObjectID id : owned_runtime_node_ids_) {
+            if (auto* orphan = Object::PointerCastTo<Node>(ObjectDB::GetInstance(id))) {
+                if (orphan->GetParent() != nullptr) {
+                    orphan->GetParent()->RemoveChild(orphan);
+                }
+                Object::Delete(orphan);
+            }
+        }
+    };
+    collect_remaining();
+
+    owned_runtime_node_ids_.clear();
     runtime_root_ = nullptr;
-    runtime_holder_ = nullptr;
+    runtime_tree_ = nullptr;
     runtime_root_id_ = ObjectID{};
-    runtime_holder_id_ = ObjectID{};
+    runtime_tree_id_ = ObjectID{};
 }
 
 bool ScenePlaySession::AttachNodeScript(Node* node) {
@@ -384,13 +553,23 @@ bool ScenePlaySession::AttachNodeScriptsRecursive(Node* node) {
 
 bool ScenePlaySession::NotifyScripts(NotificationType notification, double delta_time) {
     runtime_root_ = GetRuntimeRoot();
+    runtime_tree_ = GetRuntimeTree();
+    if (context_ != nullptr) {
+        python::PythonScriptRunner::SetSceneScriptContext(context_);
+    }
     python::PythonScriptRunner::SetSceneScriptRoot(runtime_root_, runtime_scene_epoch_);
 
+    const std::uint64_t start_gen = session_generation_;
+    const std::vector<ObjectID> snapshot = script_nodes_;
     std::vector<ObjectID> remaining_nodes;
-    remaining_nodes.reserve(script_nodes_.size());
+    remaining_nodes.reserve(snapshot.size());
     bool ok = true;
 
-    for (ObjectID node_id : script_nodes_) {
+    for (ObjectID node_id : snapshot) {
+        if (pending_stop_ || pending_reset_ || session_generation_ != start_gen) {
+            break;
+        }
+
         Node* node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(node_id));
         if (node == nullptr) {
             python::PythonScriptRunner::DetachSceneScript(node_id);
@@ -398,51 +577,128 @@ bool ScenePlaySession::NotifyScripts(NotificationType notification, double delta
             continue;
         }
 
-        python::PythonExecutionResult result =
-                python::PythonScriptRunner::NotifySceneScript(
-                        node,
-                        notification,
-                        delta_time,
-                        MakeScriptOutputCallback("notification", *node, script_output_callback_));
-        if (!result.ok) {
-            last_error_ = "Python node script failed on '" + node->GetName() + "': " + result.error;
-            LOG_ERROR("{}", last_error_);
-            if (notification != NotificationType::ExitTree) {
+        SceneTree* active_runtime_tree = GetRuntimeTree();
+        if (active_runtime_tree == nullptr || !node->IsInsideTree() ||
+            node->GetTreeOrNull() != active_runtime_tree) {
+            if (notification != NotificationType::Ready && notification != NotificationType::ExitTree) {
                 python::PythonExecutionResult exit_result =
                         python::PythonScriptRunner::NotifySceneScript(
                                 node,
                                 NotificationType::ExitTree,
                                 0.0,
                                 MakeScriptOutputCallback(
-                                        "exit after failure", *node, script_output_callback_));
+                                        "exit after detach", *node, script_output_callback_));
                 if (!exit_result.ok) {
-                    LOG_ERROR("Python node script cleanup failed on '{}': {}",
-                              node->GetName(),
+                    Node* post_exit_node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(node_id));
+                    LOG_ERROR("Python node script detach cleanup failed on '{}': {}",
+                              post_exit_node != nullptr ? post_exit_node->GetName() : "<deleted>",
                               exit_result.error);
                 }
             }
-            python::PythonScriptRunner::DetachSceneScript(node);
+            python::PythonScriptRunner::DetachSceneScript(node_id);
+            if (pending_stop_ || pending_reset_ || session_generation_ != start_gen) {
+                break;
+            }
+            continue;
+        }
+
+        const std::string node_name = node->GetName();
+        python::PythonExecutionResult result =
+                python::PythonScriptRunner::NotifySceneScript(
+                        node,
+                        notification,
+                        delta_time,
+                        MakeScriptOutputCallback("notification", *node, script_output_callback_));
+
+        if (!result.ok) {
+            Node* post_node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(node_id));
+            const std::string& safe_name = post_node != nullptr ? post_node->GetName() : node_name;
+            last_error_ = "Python node script failed on '" + safe_name + "': " + result.error;
+            LOG_ERROR("{}", last_error_);
             ok = false;
+            if (pending_stop_ || pending_reset_ || session_generation_ != start_gen) {
+                break;
+            }
+            if (post_node != nullptr && notification != NotificationType::ExitTree) {
+                python::PythonExecutionResult exit_result =
+                        python::PythonScriptRunner::NotifySceneScript(
+                                post_node,
+                                NotificationType::ExitTree,
+                                0.0,
+                                MakeScriptOutputCallback(
+                                        "exit after failure", *post_node, script_output_callback_));
+                if (!exit_result.ok) {
+                    Node* post_exit_node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(node_id));
+                    LOG_ERROR("Python node script cleanup failed on '{}': {}",
+                              post_exit_node != nullptr ? post_exit_node->GetName() : safe_name,
+                              exit_result.error);
+                }
+            }
+            python::PythonScriptRunner::DetachSceneScript(node_id);
+            continue;
+        }
+
+        if (pending_stop_ || pending_reset_ || session_generation_ != start_gen) {
+            break;
+        }
+
+        Node* post_node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(node_id));
+        if (post_node == nullptr) {
+            python::PythonScriptRunner::DetachSceneScript(node_id);
+            continue;
+        }
+
+        active_runtime_tree = GetRuntimeTree();
+        if (active_runtime_tree == nullptr || !post_node->IsInsideTree() ||
+            post_node->GetTreeOrNull() != active_runtime_tree) {
+            if (notification != NotificationType::ExitTree) {
+                python::PythonExecutionResult exit_result =
+                        python::PythonScriptRunner::NotifySceneScript(
+                                post_node,
+                                NotificationType::ExitTree,
+                                0.0,
+                                MakeScriptOutputCallback(
+                                        "exit after detach", *post_node, script_output_callback_));
+                if (!exit_result.ok) {
+                    Node* post_exit_node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(node_id));
+                    LOG_ERROR("Python node script detach cleanup failed on '{}': {}",
+                              post_exit_node != nullptr ? post_exit_node->GetName() : node_name,
+                              exit_result.error);
+                }
+            }
+            python::PythonScriptRunner::DetachSceneScript(node_id);
+            if (pending_stop_ || pending_reset_ || session_generation_ != start_gen) {
+                break;
+            }
             continue;
         }
 
         remaining_nodes.push_back(node_id);
     }
 
-    script_nodes_ = std::move(remaining_nodes);
+    if (!pending_stop_ && !pending_reset_ && session_generation_ == start_gen) {
+        script_nodes_ = std::move(remaining_nodes);
+    }
     return ok;
 }
 
 void ScenePlaySession::ClearAttachedScripts(bool call_exit_tree) {
     runtime_root_ = GetRuntimeRoot();
+    if (context_ != nullptr) {
+        python::PythonScriptRunner::SetSceneScriptContext(context_);
+    }
     python::PythonScriptRunner::SetSceneScriptRoot(runtime_root_, runtime_scene_epoch_);
-    for (ObjectID node_id : script_nodes_) {
+    std::vector<ObjectID> nodes = std::move(script_nodes_);
+    script_nodes_.clear();
+
+    for (ObjectID node_id : nodes) {
         Node* node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(node_id));
         if (node == nullptr) {
             python::PythonScriptRunner::DetachSceneScript(node_id);
             continue;
         }
 
+        const std::string node_name = node->GetName();
         if (call_exit_tree) {
             python::PythonExecutionResult result =
                     python::PythonScriptRunner::NotifySceneScript(
@@ -451,12 +707,14 @@ void ScenePlaySession::ClearAttachedScripts(bool call_exit_tree) {
                             0.0,
                             MakeScriptOutputCallback("exit", *node, script_output_callback_));
             if (!result.ok) {
-                LOG_ERROR("Python node script exit failed on '{}': {}", node->GetName(), result.error);
+                Node* post_node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(node_id));
+                LOG_ERROR("Python node script exit failed on '{}': {}",
+                          post_node != nullptr ? post_node->GetName() : node_name,
+                          result.error);
             }
         }
-        python::PythonScriptRunner::DetachSceneScript(node);
+        python::PythonScriptRunner::DetachSceneScript(node_id);
     }
-    script_nodes_.clear();
 }
 
 void ScenePlaySession::AcquireContextPlayLock() {

@@ -284,13 +284,6 @@ bool Main::Start() {
             main_loop->RequestQuit();
         }
     });
-    main_loop->SetPhysicsProcessDriver([](double delta, const SceneTree::PhysicsNotification& notify) {
-        if (s_simulation_server->HasActiveSession()) {
-            s_simulation_server->AdvanceRealtime(static_cast<RealType>(delta), notify);
-        } else {
-            notify(delta);
-        }
-    });
     if (s_worker_scheduling && !s_window->SetVSyncEnabled(false)) {
         LOG_WARN("Could not disable blocking presentation; physics callback cadence may be limited by display refresh.");
     }
@@ -362,9 +355,13 @@ bool Main::Iteration()
     {
         GOBOT_PROFILE_ZONE("Main::PhysicsProcess");
         const bool runtime_worker = s_simulation_server->IsSessionAsynchronous();
-        if ((runtime_worker || render_due) &&
-            OS::GetInstance()->GetMainLoop()->PhysicsProcess(runtime_worker ? duration : render_delta)) {
-            exit = true;
+        if (runtime_worker || render_due) {
+            const double physics_delta = runtime_worker ? duration : render_delta;
+            if (auto* editor = Editor::GetInstanceOrNull(); editor != nullptr) {
+                editor->AdvancePlayPhysics(physics_delta);
+            } else if (s_simulation_server->HasActiveSession()) {
+                s_simulation_server->AdvanceRealtime(static_cast<RealType>(physics_delta));
+            }
         }
     }
 

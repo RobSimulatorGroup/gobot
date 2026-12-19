@@ -6,8 +6,13 @@
 
 #include "editor_test_helpers.hpp"
 
+#include <chrono>
+#include <thread>
+
 #include "gobot/core/os/input.hpp"
 #include "gobot/editor/drag_transaction_controller.hpp"
+#include "gobot/editor/motion_planning_session.hpp"
+#include "gobot/editor/scene_play_session.hpp"
 
 using gobot::test_editor::ContainsName;
 using gobot::test_editor::FindInspectorPropertyEditor;
@@ -1357,4 +1362,1484 @@ TEST(TestEditorInteractions, p31a_editor_headless_construct_and_per_tree_quit_ro
     Object::Delete(tree_b);
     tree_a->Finalize();
     Object::Delete(tree_a);
+}
+
+namespace gobot {
+namespace {
+
+class P31B2PhysicsProbeNode : public Node {
+    GOBCLASS(P31B2PhysicsProbeNode, Node)
+public:
+    int process_count{0};
+    int physics_count{0};
+    double last_process_dt{0.0};
+    double last_physics_dt{0.0};
+
+    void NotificationCallBack(NotificationType notification) {
+        if (notification == NotificationType::Process) {
+            ++process_count;
+            last_process_dt = GetProcessDeltaTime();
+        } else if (notification == NotificationType::PhysicsProcess) {
+            ++physics_count;
+            last_physics_dt = GetPhysicsProcessDeltaTime();
+        }
+    }
+};
+
+} // namespace
+} // namespace gobot
+
+TEST(TestEditorInteractions, p31b2_advance_play_physics_single_dispatch_pause_freeze_and_explicit_step) {
+    using namespace gobot;
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_p31b2_sync_play_physics";
+    std::filesystem::remove_all(project_dir);
+    std::filesystem::create_directories(project_dir);
+
+    setenv("PYTHONNOUSERSITE", "1", 1);
+    setenv("GOBOT_PYTHON_EXECUTABLE", GOBOT_TEST_PYTHON_EXECUTABLE, 1);
+    setenv("PYTHONPATH", GOBOT_TEST_PYTHON_PATH, 1);
+    setenv("HOME", "/tmp/gobot-test-home", 1);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    Input input;
+    RenderServer render_server;
+    SimulationServer simulation;
+    simulation.SetFixedTimeStep(static_cast<RealType>(0.02));
+    simulation.SetMaxSubSteps(4);
+
+    auto* editor_tree = Object::New<SceneTree>();
+    editor_tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    editor_tree->GetRoot()->AddChild(editor);
+
+    auto* editor_probe = Object::New<P31B2PhysicsProbeNode>();
+    editor_probe->SetName("EditorTreeProbe");
+    editor_tree->GetRoot()->AddChild(editor_probe);
+
+    Node3D* edited_root = editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+
+    const std::string script_source = R"PY(
+import pathlib
+import gobot
+
+class Script(gobot.NodeScript):
+    play_backend = gobot.PhysicsBackendType.Null
+
+    def _path(self):
+        return pathlib.Path(self.context.project_path) / "counts.txt"
+
+    def _read(self):
+        p = self._path()
+        if not p.exists():
+            return [0, 0, 0, 0]
+        return [int(x) for x in p.read_text().strip().split(",")]
+
+    def _write(self, vals):
+        self._path().write_text(",".join(str(x) for x in vals))
+
+    def _ready(self):
+        v = self._read()
+        v[0] += 1
+        self._write(v)
+
+    def _process(self, delta):
+        del delta
+        v = self._read()
+        v[1] += 1
+        self._write(v)
+
+    def _physics_process(self, delta):
+        del delta
+        v = self._read()
+        v[2] += 1
+        self._write(v)
+
+    def _exit_tree(self):
+        v = self._read()
+        v[3] += 1
+        self._write(v)
+)PY";
+    {
+        std::ofstream out(project_dir / "counter.py");
+        ASSERT_TRUE(out.good());
+        out << script_source;
+    }
+    auto script = MakeRef<PythonScript>();
+    script->SetPath("res://counter.py", false);
+    script->SetSourceCode(script_source);
+    edited_root->SetScript(script);
+
+    auto read_counts = [&]() -> std::string {
+        std::ifstream in(project_dir / "counts.txt");
+        return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    };
+
+    ASSERT_TRUE(editor->PlayScene()) << editor->GetScenePlaySessionLastError();
+    ASSERT_TRUE(editor->IsScenePlaySessionRunning());
+    ASSERT_NE(editor->GetRuntimeSceneTree(), nullptr);
+    EXPECT_NE(editor->GetRuntimeSceneTree(), editor_tree);
+    EXPECT_EQ(read_counts(), "1,0,0,0");
+
+    auto* runtime_probe = Object::New<P31B2PhysicsProbeNode>();
+    runtime_probe->SetName("RuntimePhysicsProbe");
+    editor->GetActiveSceneRoot()->AddChild(runtime_probe);
+
+    // 1. Editor SceneTree::PhysicsProcess must NEVER drive Play physics (single-dispatch guarantee).
+    editor_tree->PhysicsProcess(0.06);
+    EXPECT_EQ(simulation.GetFrameCount(), 0u);
+    EXPECT_EQ(runtime_probe->physics_count, 0);
+    EXPECT_EQ(read_counts(), "1,0,0,0");
+    const int editor_probe_phys_after_tree_tick = editor_probe->physics_count;
+
+    // 2. Editor::AdvancePlayPhysics drives SimulationServer::AdvanceRealtime -> exact 1x C++ & Python per fixed step.
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.06), 3);
+    EXPECT_EQ(simulation.GetFrameCount(), 3u);
+    EXPECT_EQ(runtime_probe->physics_count, 3);
+    EXPECT_NEAR(runtime_probe->last_physics_dt, 0.02, 1.0e-6);
+    EXPECT_EQ(runtime_probe->process_count, 0);
+    EXPECT_EQ(read_counts(), "1,0,3,0");
+    EXPECT_EQ(editor_probe->physics_count, editor_probe_phys_after_tree_tick);
+
+    // 3. Editor SceneTree::Process drives runtime Process ONCE without advancing physics.
+    EXPECT_FALSE(editor_tree->Process(1.0 / 60.0));
+    EXPECT_EQ(runtime_probe->process_count, 1);
+    EXPECT_EQ(runtime_probe->physics_count, 3);
+    EXPECT_EQ(simulation.GetFrameCount(), 3u);
+    EXPECT_EQ(read_counts(), "1,1,3,0");
+
+    // 4. Pause freezes normal realtime physics AND runtime Process.
+    ASSERT_TRUE(editor->PauseScene());
+    EXPECT_TRUE(simulation.IsPaused());
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.10), 0);
+    EXPECT_FALSE(editor_tree->Process(1.0 / 60.0));
+    editor_tree->PhysicsProcess(0.10);
+    EXPECT_EQ(simulation.GetFrameCount(), 3u);
+    EXPECT_EQ(runtime_probe->physics_count, 3);
+    EXPECT_EQ(runtime_probe->process_count, 1);
+    EXPECT_EQ(read_counts(), "1,1,3,0");
+
+    // 5. Explicit single-step while paused fires C++ & Python PhysicsProcess exactly once.
+    ASSERT_TRUE(editor->StepScene());
+    EXPECT_TRUE(simulation.IsPaused());
+    EXPECT_EQ(simulation.GetFrameCount(), 4u);
+    EXPECT_EQ(runtime_probe->physics_count, 4);
+    EXPECT_NEAR(runtime_probe->last_physics_dt, 0.02, 1.0e-6);
+    EXPECT_EQ(runtime_probe->process_count, 1);
+    EXPECT_EQ(read_counts(), "1,1,4,0");
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.10), 0);
+    EXPECT_EQ(simulation.GetFrameCount(), 4u);
+    EXPECT_EQ(runtime_probe->physics_count, 4);
+
+    // 6. Resume -> advance -> Stop cleans up runtime tree and runs _exit_tree once.
+    ASSERT_TRUE(editor->PlayScene()) << editor->GetScenePlaySessionLastError();
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.04), 2);
+    EXPECT_EQ(simulation.GetFrameCount(), 6u);
+    EXPECT_EQ(runtime_probe->physics_count, 6);
+    EXPECT_EQ(read_counts(), "1,1,6,0");
+
+    ASSERT_TRUE(editor->StopScene());
+    EXPECT_FALSE(editor->IsScenePlaySessionRunning());
+    EXPECT_EQ(editor->GetRuntimeSceneTree(), nullptr);
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.10), 0);
+    EXPECT_EQ(read_counts(), "1,1,6,1");
+
+    editor_tree->Finalize();
+    Object::Delete(editor_tree);
+    std::filesystem::remove_all(project_dir);
+}
+
+TEST(TestEditorInteractions, p31b2_async_play_physics_decoupled_from_render_pause_and_single_step) {
+    using namespace gobot;
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_p31b2_async_play_physics";
+    std::filesystem::remove_all(project_dir);
+    std::filesystem::create_directories(project_dir);
+
+    setenv("PYTHONNOUSERSITE", "1", 1);
+    setenv("GOBOT_PYTHON_EXECUTABLE", GOBOT_TEST_PYTHON_EXECUTABLE, 1);
+    setenv("PYTHONPATH", GOBOT_TEST_PYTHON_PATH, 1);
+    setenv("HOME", "/tmp/gobot-test-home", 1);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    Input input;
+    RenderServer render_server;
+    SimulationServer simulation;
+    ASSERT_TRUE(simulation.SetAsyncSteppingEnabled(true));
+    simulation.SetFixedTimeStep(static_cast<RealType>(0.02));
+    simulation.SetMaxSubSteps(4);
+
+    auto* editor_tree = Object::New<SceneTree>();
+    editor_tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    editor_tree->GetRoot()->AddChild(editor);
+
+    Node3D* edited_root = editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+
+    const std::string script_source = R"PY(
+import pathlib
+import gobot
+
+class Script(gobot.NodeScript):
+    play_backend = gobot.PhysicsBackendType.Null
+
+    def _path(self):
+        return pathlib.Path(self.context.project_path) / "async_counts.txt"
+
+    def _read(self):
+        p = self._path()
+        if not p.exists():
+            return [0, 0, 0, 0]
+        return [int(x) for x in p.read_text().strip().split(",")]
+
+    def _write(self, vals):
+        self._path().write_text(",".join(str(x) for x in vals))
+
+    def _ready(self):
+        v = self._read()
+        v[0] += 1
+        self._write(v)
+
+    def _process(self, delta):
+        del delta
+        v = self._read()
+        v[1] += 1
+        self._write(v)
+
+    def _physics_process(self, delta):
+        del delta
+        v = self._read()
+        v[2] += 1
+        self._write(v)
+
+    def _exit_tree(self):
+        v = self._read()
+        v[3] += 1
+        self._write(v)
+)PY";
+    {
+        std::ofstream out(project_dir / "async_counter.py");
+        ASSERT_TRUE(out.good());
+        out << script_source;
+    }
+    auto script = MakeRef<PythonScript>();
+    script->SetPath("res://async_counter.py", false);
+    script->SetSourceCode(script_source);
+    edited_root->SetScript(script);
+
+    auto read_counts = [&]() -> std::string {
+        std::ifstream in(project_dir / "async_counts.txt");
+        return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    };
+
+    ASSERT_TRUE(editor->PlayScene()) << editor->GetScenePlaySessionLastError();
+    ASSERT_TRUE(simulation.IsSessionAsynchronous());
+
+    auto* runtime_probe = Object::New<P31B2PhysicsProbeNode>();
+    runtime_probe->SetName("AsyncRuntimeProbe");
+    editor->GetActiveSceneRoot()->AddChild(runtime_probe);
+
+    auto wait_until = [&](auto&& predicate) -> bool {
+        for (int attempt = 0; attempt < 500; ++attempt) {
+            if (predicate()) {
+                return true;
+            }
+            editor->AdvancePlayPhysics(0.0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return predicate();
+    };
+
+    ASSERT_TRUE(wait_until([&]() { return simulation.IsSessionReady(); }));
+
+    // 1. Advance 3 async physics steps completely decoupled from editor_tree->Process (0 render frames).
+    for (std::uint64_t expected = 1; expected <= 3; ++expected) {
+        editor->AdvancePlayPhysics(0.02);
+        ASSERT_TRUE(wait_until([&]() { return simulation.GetFrameCount() >= expected; }));
+    }
+    EXPECT_EQ(simulation.GetFrameCount(), 3u);
+    EXPECT_EQ(runtime_probe->physics_count, 3);
+    EXPECT_EQ(runtime_probe->process_count, 0);
+    EXPECT_EQ(read_counts(), "1,0,3,0");
+
+    // 2. One render tick drives runtime Process once without triggering extra physics steps.
+    EXPECT_FALSE(editor_tree->Process(1.0 / 60.0));
+    EXPECT_EQ(runtime_probe->process_count, 1);
+    EXPECT_EQ(runtime_probe->physics_count, 3);
+    EXPECT_EQ(read_counts(), "1,1,3,0");
+
+    // 3. Pause freezes normal async realtime advancement while preserving explicit single-step polling.
+    ASSERT_TRUE(editor->PauseScene());
+    for (int i = 0; i < 5; ++i) {
+        editor->AdvancePlayPhysics(0.05);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(simulation.GetFrameCount(), 3u);
+    EXPECT_EQ(runtime_probe->physics_count, 3);
+    EXPECT_EQ(read_counts(), "1,1,3,0");
+
+    ASSERT_TRUE(editor->StepScene());
+    EXPECT_EQ(runtime_probe->physics_count, 4);
+    EXPECT_EQ(read_counts(), "1,1,4,0");
+    ASSERT_TRUE(wait_until([&]() { return simulation.GetFrameCount() >= 4u; }));
+    EXPECT_EQ(simulation.GetFrameCount(), 4u);
+    for (int i = 0; i < 5; ++i) {
+        editor->AdvancePlayPhysics(0.05);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(simulation.GetFrameCount(), 4u);
+    EXPECT_EQ(runtime_probe->physics_count, 4);
+    EXPECT_EQ(read_counts(), "1,1,4,0");
+
+    ASSERT_TRUE(editor->StopScene());
+    EXPECT_EQ(read_counts(), "1,1,4,1");
+    wait_until([&]() { return !simulation.IsWorkerRetiring(); });
+
+    editor_tree->Finalize();
+    Object::Delete(editor_tree);
+    std::filesystem::remove_all(project_dir);
+}
+
+namespace gobot {
+namespace {
+
+class P31B3ReentrantStopProbeNode : public Node {
+    GOBCLASS(P31B3ReentrantStopProbeNode, Node)
+public:
+    Editor* editor_to_stop{nullptr};
+    bool trigger_stop{false};
+    int physics_calls{0};
+
+    void NotificationCallBack(NotificationType notification) {
+        if (notification == NotificationType::PhysicsProcess) {
+            ++physics_calls;
+            if (trigger_stop && editor_to_stop != nullptr) {
+                trigger_stop = false;
+                editor_to_stop->StopScenePlaySession();
+            }
+        }
+    }
+};
+
+} // namespace
+} // namespace gobot
+
+TEST(TestEditorInteractions, p31b3_play_lifecycle_restores_selection_inspector_viewport_and_clears_runtime_refs) {
+    using namespace gobot;
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_p31b3_editor_ref_lifecycle";
+    std::filesystem::remove_all(project_dir);
+    std::filesystem::create_directories(project_dir);
+
+    setenv("PYTHONNOUSERSITE", "1", 1);
+    setenv("GOBOT_PYTHON_EXECUTABLE", GOBOT_TEST_PYTHON_EXECUTABLE, 1);
+    setenv("PYTHONPATH", GOBOT_TEST_PYTHON_PATH, 1);
+    setenv("HOME", "/tmp/gobot-test-home", 1);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    Input input;
+    RenderServer render_server;
+    SimulationServer simulation;
+    simulation.SetFixedTimeStep(static_cast<RealType>(0.02));
+
+    auto* editor_tree = Object::New<SceneTree>();
+    editor_tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    editor_tree->GetRoot()->AddChild(editor);
+
+    Node3D* edited_root = editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+    auto* context = editor->GetEngineContext();
+    ASSERT_NE(context, nullptr);
+
+    auto* edited_mesh = Object::New<MeshInstance3D>();
+    edited_mesh->SetName("TargetBox");
+    auto box_mesh = MakeRef<BoxMesh>();
+    box_mesh->SetSize({1.2, 1.2, 1.2});
+    edited_mesh->SetMesh(box_mesh);
+    edited_mesh->SetPosition({0.0, 0.0, 0.0});
+    edited_root->AddChild(edited_mesh);
+
+    auto* edited_robot = Object::New<Robot3D>();
+    edited_robot->SetName("TestBot");
+    auto* edited_link = Object::New<Link3D>();
+    edited_link->SetName("base_link");
+    edited_robot->AddChild(edited_link);
+    edited_root->AddChild(edited_robot);
+
+    const ObjectID edited_mesh_id = edited_mesh->GetInstanceId();
+    const ObjectID edited_robot_id = edited_robot->GetInstanceId();
+
+    const std::string script_source = R"PY(
+import pathlib
+import gobot
+
+class Script(gobot.NodeScript):
+    play_backend = gobot.PhysicsBackendType.Null
+
+    def _ready(self):
+        project = pathlib.Path(self.context.project_path)
+        target = self.node.find("TargetBox")
+        target_id = target.id if target is not None else 0
+        (project / "last_runtime_ids.txt").write_text(f"{self.node.id},{target_id}")
+        if (project / "fail_ready.flag").exists():
+            raise RuntimeError("injected _ready failure for P3-1b-3 test")
+)PY";
+    {
+        std::ofstream out(project_dir / "lifecycle.py");
+        ASSERT_TRUE(out.good());
+        out << script_source;
+    }
+    auto script = MakeRef<PythonScript>();
+    script->SetPath("res://lifecycle.py", false);
+    script->SetSourceCode(script_source);
+    edited_root->SetScript(script);
+
+    auto read_recorded_runtime_ids = [&]() -> std::pair<ObjectID, ObjectID> {
+        std::ifstream in(project_dir / "last_runtime_ids.txt");
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const std::size_t comma = text.find(',');
+        if (comma == std::string::npos) {
+            return {ObjectID{}, ObjectID{}};
+        }
+        return {ObjectID(static_cast<std::uint64_t>(std::stoull(text.substr(0, comma)))),
+                ObjectID(static_cast<std::uint64_t>(std::stoull(text.substr(comma + 1))))};
+    };
+
+    auto* inspector_panel = editor->GetInspectorPanel();
+    auto* scene_panel = editor->GetSceneEditorPanel();
+    auto* node3d_editor = editor->GetNode3dEditor();
+    ASSERT_NE(inspector_panel, nullptr);
+    ASSERT_NE(scene_panel, nullptr);
+    ASSERT_NE(node3d_editor, nullptr);
+    auto* viewport_panel = node3d_editor->GetSceneView3DPanel();
+    ASSERT_NE(viewport_panel, nullptr);
+
+    node3d_editor->ApplySceneViewState({
+            .eye = Vector3(0.0, -4.0, 0.0),
+            .at = Vector3(0.0, 0.0, 0.0),
+            .up = Vector3::UnitZ(),
+            .fov_y = 50.0,
+    });
+    Camera3D* camera = node3d_editor->GetCamera3D();
+    ASSERT_NE(camera, nullptr);
+    const ImVec2 vp_pos{0.0f, 0.0f};
+    const ImVec2 vp_size{800.0f, 600.0f};
+    camera->SetAspect(static_cast<RealType>(vp_size.x / vp_size.y));
+
+    auto project_world = [&](const Vector3& world_pt) -> ImVec2 {
+        const Matrix4 vp = camera->GetProjectionMatrix() * camera->GetViewMatrix();
+        const Vector4 clip = vp * Vector4(world_pt.x(), world_pt.y(), world_pt.z(), 1.0);
+        const double ndc_x = clip.x() / clip.w();
+        const double ndc_y = clip.y() / clip.w();
+        return ImVec2(
+                vp_pos.x + static_cast<float>((ndc_x * 0.5 + 0.5) * vp_size.x),
+                vp_pos.y + static_cast<float>((0.5 - ndc_y * 0.5) * vp_size.y));
+    };
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(900.0f, 700.0f);
+    while (io.Fonts->Fonts.Size < 2) {
+        io.Fonts->AddFontDefault();
+    }
+    unsigned char* font_pixels = nullptr;
+    int font_w = 0;
+    int font_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_w, &font_h);
+
+    auto touch_panels_on_active_scene = [&](const Vector3& hover_world_pt) {
+        const ImVec2 screen_pt = project_world(hover_world_pt);
+        io.AddMousePosEvent(screen_pt.x, screen_pt.y);
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(400.0f, 600.0f), ImGuiCond_Always);
+        ImGui::Begin("P31B3SceneTree");
+        scene_panel->OnImGuiContent();
+        ImGui::End();
+
+        ImGui::SetNextWindowPos(ImVec2(420.0f, 0.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(400.0f, 600.0f), ImGuiCond_Always);
+        ImGui::Begin("P31B3Inspector");
+        inspector_panel->OnImGuiContent();
+        ImGui::End();
+
+        viewport_panel->ProcessViewportInput(editor->GetActiveSceneRoot(), vp_pos, vp_size, true, false);
+        ImGui::EndFrame();
+    };
+
+    // 1. Start failure rollback must destroy runtime tree and leave zero runtime refs in Selection/Inspector/Viewport.
+    editor->SetSelected(edited_mesh);
+    touch_panels_on_active_scene(edited_mesh->GetGlobalTransform().translation());
+    ASSERT_EQ(inspector_panel->GetInspectedNodeIds(), std::vector<ObjectID>({edited_mesh_id}));
+    {
+        std::ofstream flag(project_dir / "fail_ready.flag");
+        flag << "fail";
+    }
+    EXPECT_FALSE(editor->PlayScene());
+    EXPECT_FALSE(editor->IsScenePlaySessionRunning());
+    EXPECT_EQ(editor->GetRuntimeSceneTree(), nullptr);
+    EXPECT_FALSE(context->IsScenePlayActive());
+    EXPECT_TRUE(simulation.IsPaused());
+    EXPECT_FALSE(simulation.HasWorld());
+    {
+        const auto [failed_root_id, failed_target_id] = read_recorded_runtime_ids();
+        ASSERT_TRUE(failed_root_id.IsValid());
+        ASSERT_TRUE(failed_target_id.IsValid());
+        EXPECT_EQ(ObjectDB::GetInstance(failed_root_id), nullptr);
+        EXPECT_EQ(ObjectDB::GetInstance(failed_target_id), nullptr);
+    }
+    EXPECT_EQ(editor->GetSelected(), edited_mesh);
+    EXPECT_EQ(editor->GetSelectedIds(), std::vector<ObjectID>({edited_mesh_id}));
+    EXPECT_EQ(inspector_panel->GetEditorInspector(), nullptr);
+    EXPECT_TRUE(inspector_panel->GetInspectedNodeIds().empty());
+    EXPECT_FALSE(viewport_panel->HasActiveInteractionNodeReference());
+    EXPECT_FALSE(scene_panel->HasTransientNodeReferences());
+    std::filesystem::remove(project_dir / "fail_ready.flag");
+
+    // 2. Start Play -> populate Selection, Inspector, SceneTree, Viewport hover, and MotionPlanning pin with runtime IDs.
+    ASSERT_TRUE(editor->PlayScene()) << editor->GetScenePlaySessionLastError();
+    ASSERT_TRUE(editor->IsScenePlaySessionRunning());
+    SceneTree* rt_tree_1 = editor->GetRuntimeSceneTree();
+    Node* rt_root_1 = editor->GetActiveSceneRoot();
+    Node* rt_mesh_1 = editor->GetSelected();
+    auto* rt_robot_1 = Object::PointerCastTo<Robot3D>(rt_root_1->GetNodeOrNull(NodePath("TestBot")));
+    ASSERT_NE(rt_tree_1, nullptr);
+    ASSERT_NE(rt_root_1, nullptr);
+    ASSERT_NE(rt_mesh_1, nullptr);
+    ASSERT_NE(rt_robot_1, nullptr);
+    ASSERT_TRUE(editor->IsRuntimeNode(rt_mesh_1));
+    const ObjectID rt_tree_1_id = rt_tree_1->GetInstanceId();
+    const ObjectID rt_root_1_id = rt_root_1->GetInstanceId();
+    const ObjectID rt_mesh_1_id = rt_mesh_1->GetInstanceId();
+    const ObjectID rt_robot_1_id = rt_robot_1->GetInstanceId();
+
+    // Pause briefly so viewport PickNode populates hover on runtime TargetBox cleanly.
+    ASSERT_TRUE(editor->PauseScene());
+    touch_panels_on_active_scene(Object::PointerCastTo<Node3D>(rt_mesh_1)->GetGlobalTransform().translation());
+    editor->GetMotionPlanningSession()->SetPinnedRobotId(rt_robot_1_id);
+    ASSERT_EQ(inspector_panel->GetInspectedNodeIds(), std::vector<ObjectID>({rt_mesh_1_id}));
+    ASSERT_NE(inspector_panel->GetEditorInspector(), nullptr);
+    ASSERT_EQ(viewport_panel->GetHoveredNodeId(), rt_mesh_1_id);
+    ASSERT_TRUE(viewport_panel->HasActiveInteractionNodeReference());
+    ASSERT_TRUE(scene_panel->HasTransientNodeReferences());
+    ASSERT_EQ(editor->GetMotionPlanningSession()->GetPinnedRobotId(), rt_robot_1_id);
+
+    // 3. ResetScenePlaySession must immediately purge ALL old runtime references (even without drawing another frame).
+    ASSERT_TRUE(editor->ResetScenePlaySession()) << editor->GetScenePlaySessionLastError();
+    EXPECT_EQ(ObjectDB::GetInstance(rt_tree_1_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_root_1_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_mesh_1_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_robot_1_id), nullptr);
+
+    SceneTree* rt_tree_2 = editor->GetRuntimeSceneTree();
+    Node* rt_root_2 = editor->GetActiveSceneRoot();
+    Node* rt_mesh_2 = editor->GetSelected();
+    ASSERT_NE(rt_tree_2, nullptr);
+    ASSERT_NE(rt_root_2, nullptr);
+    ASSERT_NE(rt_mesh_2, nullptr);
+    EXPECT_NE(rt_tree_2->GetInstanceId(), rt_tree_1_id);
+    EXPECT_NE(rt_mesh_2->GetInstanceId(), rt_mesh_1_id);
+    EXPECT_EQ(editor->GetSelectedIds(), std::vector<ObjectID>({rt_mesh_2->GetInstanceId()}));
+    EXPECT_EQ(inspector_panel->GetEditorInspector(), nullptr);
+    EXPECT_TRUE(inspector_panel->GetInspectedNodeIds().empty());
+    EXPECT_FALSE(viewport_panel->HasActiveInteractionNodeReference());
+    EXPECT_FALSE(scene_panel->HasTransientNodeReferences());
+    EXPECT_TRUE(editor->GetMotionPlanningSession()->GetPinnedRobotId().IsNull());
+
+    // 4. Touch panels on runtime tree #2, then fail Reset -> must restore edited selection and purge all runtime refs.
+    const ObjectID rt_tree_2_id = rt_tree_2->GetInstanceId();
+    const ObjectID rt_root_2_id = rt_root_2->GetInstanceId();
+    const ObjectID rt_mesh_2_id = rt_mesh_2->GetInstanceId();
+    ASSERT_TRUE(editor->PauseScene());
+    touch_panels_on_active_scene(Object::PointerCastTo<Node3D>(rt_mesh_2)->GetGlobalTransform().translation());
+    ASSERT_EQ(inspector_panel->GetInspectedNodeIds(), std::vector<ObjectID>({rt_mesh_2_id}));
+    ASSERT_EQ(viewport_panel->GetHoveredNodeId(), rt_mesh_2_id);
+    {
+        std::ofstream flag(project_dir / "fail_ready.flag");
+        flag << "fail";
+    }
+    EXPECT_FALSE(editor->ResetScenePlaySession());
+    EXPECT_FALSE(editor->IsScenePlaySessionRunning());
+    EXPECT_EQ(editor->GetRuntimeSceneTree(), nullptr);
+    EXPECT_TRUE(simulation.IsPaused());
+    EXPECT_EQ(ObjectDB::GetInstance(rt_tree_2_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_root_2_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_mesh_2_id), nullptr);
+    EXPECT_EQ(editor->GetSelected(), edited_mesh);
+    EXPECT_EQ(editor->GetSelectedIds(), std::vector<ObjectID>({edited_mesh_id}));
+    EXPECT_EQ(inspector_panel->GetEditorInspector(), nullptr);
+    EXPECT_TRUE(inspector_panel->GetInspectedNodeIds().empty());
+    EXPECT_FALSE(viewport_panel->HasActiveInteractionNodeReference());
+    EXPECT_FALSE(scene_panel->HasTransientNodeReferences());
+    std::filesystem::remove(project_dir / "fail_ready.flag");
+
+    // 5. Next frame after failure cleanly binds Inspector, SceneTree, and Viewport back to the edited node.
+    touch_panels_on_active_scene(edited_mesh->GetGlobalTransform().translation());
+    EXPECT_EQ(inspector_panel->GetInspectedNodeIds(), std::vector<ObjectID>({edited_mesh_id}));
+    EXPECT_NE(inspector_panel->GetEditorInspector(), nullptr);
+    EXPECT_EQ(viewport_panel->GetHoveredNodeId(), edited_mesh_id);
+
+    // 6. Edited robot pin is preserved across Play -> Stop, while runtime stop inside PhysicsProcess callback cleans all refs.
+    editor->GetMotionPlanningSession()->SetPinnedRobotId(edited_robot_id);
+    ASSERT_TRUE(editor->PlayScene()) << editor->GetScenePlaySessionLastError();
+    SceneTree* rt_tree_3 = editor->GetRuntimeSceneTree();
+    Node* rt_root_3 = editor->GetActiveSceneRoot();
+    Node* rt_mesh_3 = editor->GetSelected();
+    ASSERT_NE(rt_tree_3, nullptr);
+    ASSERT_NE(rt_root_3, nullptr);
+    ASSERT_NE(rt_mesh_3, nullptr);
+    const ObjectID rt_tree_3_id = rt_tree_3->GetInstanceId();
+    const ObjectID rt_root_3_id = rt_root_3->GetInstanceId();
+    const ObjectID rt_mesh_3_id = rt_mesh_3->GetInstanceId();
+
+    auto* stop_probe = Object::New<P31B3ReentrantStopProbeNode>();
+    stop_probe->SetName("ReentrantStopProbe");
+    stop_probe->editor_to_stop = editor;
+    stop_probe->trigger_stop = true;
+    rt_root_3->AddChild(stop_probe);
+
+    ASSERT_TRUE(editor->PauseScene());
+    touch_panels_on_active_scene(Object::PointerCastTo<Node3D>(rt_mesh_3)->GetGlobalTransform().translation());
+    ASSERT_EQ(inspector_panel->GetInspectedNodeIds(), std::vector<ObjectID>({rt_mesh_3_id}));
+    ASSERT_EQ(viewport_panel->GetHoveredNodeId(), rt_mesh_3_id);
+
+    // Trigger reentrant StopScenePlaySession during fixed-step PhysicsProcess callback.
+    // StepScene returns false because the callback stops Play and clears the physics world mid-step.
+    EXPECT_FALSE(editor->StepScene());
+    EXPECT_FALSE(editor->IsScenePlaySessionRunning());
+    EXPECT_EQ(editor->GetRuntimeSceneTree(), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_tree_3_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_root_3_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_mesh_3_id), nullptr);
+    EXPECT_EQ(editor->GetSelected(), edited_mesh);
+    EXPECT_EQ(editor->GetSelectedIds(), std::vector<ObjectID>({edited_mesh_id}));
+    EXPECT_EQ(inspector_panel->GetEditorInspector(), nullptr);
+    EXPECT_TRUE(inspector_panel->GetInspectedNodeIds().empty());
+    EXPECT_FALSE(viewport_panel->HasActiveInteractionNodeReference());
+    EXPECT_FALSE(scene_panel->HasTransientNodeReferences());
+    EXPECT_EQ(editor->GetMotionPlanningSession()->GetPinnedRobotId(), edited_robot_id);
+
+    editor_tree->Finalize();
+    Object::Delete(editor_tree);
+    std::filesystem::remove_all(project_dir);
+}
+
+TEST(TestEditorInteractions, p31b3_play_runtime_mutations_never_pollute_edited_scene_dirty_or_undo_redo) {
+    using namespace gobot;
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_p31b3_authoring_isolation";
+    std::filesystem::remove_all(project_dir);
+    std::filesystem::create_directories(project_dir);
+
+    setenv("PYTHONNOUSERSITE", "1", 1);
+    setenv("GOBOT_PYTHON_EXECUTABLE", GOBOT_TEST_PYTHON_EXECUTABLE, 1);
+    setenv("PYTHONPATH", GOBOT_TEST_PYTHON_PATH, 1);
+    setenv("HOME", "/tmp/gobot-test-home", 1);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    Input input;
+    RenderServer render_server;
+    SimulationServer simulation;
+    simulation.SetFixedTimeStep(static_cast<RealType>(0.02));
+
+    auto* editor_tree = Object::New<SceneTree>();
+    editor_tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    editor_tree->GetRoot()->AddChild(editor);
+
+    Node3D* edited_root = editor->GetEditedSceneRoot();
+    auto* context = editor->GetEngineContext();
+    ASSERT_NE(edited_root, nullptr);
+    ASSERT_NE(context, nullptr);
+
+    auto mat = MakeRef<PBRMaterial3D>();
+    mat->SetAlbedo(Color(0.2f, 0.4f, 0.6f, 1.0f));
+    auto* edited_mesh = Object::New<MeshInstance3D>();
+    edited_mesh->SetName("HeroMesh");
+    edited_mesh->SetMesh(MakeRef<BoxMesh>());
+    edited_mesh->SetMaterial(mat);
+    edited_mesh->SetPosition({1.0, 2.0, 3.0});
+    edited_root->AddChild(edited_mesh);
+
+    const std::string script_source = R"PY(
+import gobot
+
+class Script(gobot.NodeScript):
+    play_backend = gobot.PhysicsBackendType.Null
+
+    def _ready(self):
+        hero = self.node.find("HeroMesh")
+        assert hero is not None
+        hero.position = [9.0, 8.0, 7.0]
+        extra = gobot.create_node("Node3D", "RuntimeSpawned")
+        self.node.add_child(extra)
+
+    def _physics_process(self, delta):
+        hero = self.node.find("HeroMesh")
+        if hero is not None:
+            pos = hero.position
+            hero.position = [pos[0] + delta, pos[1] - delta, pos[2] + 0.5]
+
+    def _process(self, delta):
+        del delta
+        extra = self.node.find("RuntimeSpawned")
+        if extra is not None:
+            extra.name = "RuntimeRenamed"
+)PY";
+    {
+        std::ofstream out(project_dir / "mutate_runtime.py");
+        ASSERT_TRUE(out.good());
+        out << script_source;
+    }
+    auto script = MakeRef<PythonScript>();
+    script->SetPath("res://mutate_runtime.py", false);
+    script->SetSourceCode(script_source);
+    edited_root->SetScript(script);
+
+    // Establish clean baseline, then execute 2 authoring commands and undo the 2nd so both Undo and Redo are active.
+    editor->ClearSceneDirty();
+    ASSERT_FALSE(editor->IsSceneDirty());
+
+    ASSERT_TRUE(context->ExecuteSceneCommand(std::make_unique<SetNodePropertyCommand>(
+            edited_mesh->GetInstanceId(), "position", Variant(Vector3(4.0, 5.0, 6.0)))));
+    auto* authored_child = Object::New<Node3D>();
+    authored_child->SetName("AuthoredChild");
+    const ObjectID authored_child_id = authored_child->GetInstanceId();
+    ASSERT_TRUE(context->ExecuteSceneCommand(std::make_unique<AddChildNodeCommand>(
+            edited_root->GetInstanceId(), authored_child_id, true)));
+    ASSERT_TRUE(context->UndoSceneCommand());
+
+    ASSERT_TRUE(editor->IsSceneDirty());
+    ASSERT_TRUE(context->CanUndoSceneCommand());
+    ASSERT_TRUE(context->CanRedoSceneCommand());
+    const std::uint64_t version_before = editor->GetSceneChangeVersion();
+    const std::string undo_name_before = context->GetUndoSceneCommandName();
+    const std::string redo_name_before = context->GetRedoSceneCommandName();
+    const std::size_t edited_child_count_before = edited_root->GetChildCount();
+    const ObjectID edited_mesh_id = edited_mesh->GetInstanceId();
+
+    // Start Play and aggressively mutate runtime nodes + runtime Inspector property + attempt blocked authoring commands.
+    editor->SetSelected(edited_mesh);
+    ASSERT_TRUE(editor->PlayScene()) << editor->GetScenePlaySessionLastError();
+    Node* runtime_mesh_node = editor->GetSelected();
+    ASSERT_NE(runtime_mesh_node, nullptr);
+    ASSERT_TRUE(editor->IsRuntimeNode(runtime_mesh_node));
+    auto* runtime_mesh = Object::PointerCastTo<MeshInstance3D>(runtime_mesh_node);
+    ASSERT_NE(runtime_mesh, nullptr);
+
+    // Runtime Inspector write modifies only the runtime clone and never touches command stack / dirty flag.
+    editor->GetInspectorPanel()->SyncSelection({runtime_mesh});
+    EditorInspector* rt_inspector = editor->GetInspectorPanel()->GetEditorInspector();
+    ASSERT_NE(rt_inspector, nullptr);
+    EXPECT_NE(FindInspectorPropertyEditor(rt_inspector, "position"), nullptr);
+    {
+        Variant rt_var(runtime_mesh);
+        VariantCache rt_cache(rt_var);
+        PropertyDataModel rt_pos_model(rt_cache, runtime_mesh->GetType().get_property("position"));
+        EXPECT_TRUE(rt_pos_model.IsRuntimeTarget());
+        EXPECT_TRUE(rt_pos_model.SetValue(Variant(Vector3(12.0, 13.0, 14.0)), false));
+    }
+    if (auto rt_mat = dynamic_pointer_cast<PBRMaterial3D>(runtime_mesh->GetMaterial()); rt_mat.IsValid()) {
+        rt_mat->SetAlbedo(Color(0.9f, 0.1f, 0.1f, 1.0f));
+    }
+
+    // Authoring mutations, Undo, Redo, and scene transactions must all be rejected while Play is active.
+    EXPECT_FALSE(context->CanUndoSceneCommand());
+    EXPECT_FALSE(context->CanRedoSceneCommand());
+    EXPECT_FALSE(context->UndoSceneCommand());
+    EXPECT_FALSE(context->RedoSceneCommand());
+    EXPECT_FALSE(context->BeginSceneTransaction("BlockedPlayTx"));
+    EXPECT_FALSE(context->ExecuteSceneCommand(std::make_unique<SetNodePropertyCommand>(
+            edited_mesh_id, "position", Variant(Vector3(-99.0, -99.0, -99.0)))));
+    EXPECT_FALSE(editor->AddGroundToEditedScene());
+
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.06), 3);
+    EXPECT_FALSE(editor_tree->Process(1.0 / 60.0));
+    ASSERT_TRUE(editor->PauseScene());
+    ASSERT_TRUE(editor->StepScene());
+    ASSERT_TRUE(editor->ResetScenePlaySession()) << editor->GetScenePlaySessionLastError();
+    ASSERT_TRUE(editor->PlayScene()) << editor->GetScenePlaySessionLastError();
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.04), 2);
+    ASSERT_TRUE(editor->StopScene());
+
+    // After Stop: edited scene, material, Dirty flag, change version, and Undo/Redo stack are bit-for-bit preserved.
+    EXPECT_TRUE(editor->IsSceneDirty());
+    EXPECT_EQ(editor->GetSceneChangeVersion(), version_before);
+    EXPECT_TRUE(context->CanUndoSceneCommand());
+    EXPECT_TRUE(context->CanRedoSceneCommand());
+    EXPECT_EQ(context->GetUndoSceneCommandName(), undo_name_before);
+    EXPECT_EQ(context->GetRedoSceneCommandName(), redo_name_before);
+    EXPECT_EQ(edited_root->GetChildCount(), edited_child_count_before);
+    EXPECT_EQ(edited_root->GetNodeOrNull(NodePath("RuntimeSpawned")), nullptr);
+    EXPECT_EQ(edited_root->GetNodeOrNull(NodePath("RuntimeRenamed")), nullptr);
+    EXPECT_TRUE(edited_mesh->GetPosition().isApprox(Vector3(4.0, 5.0, 6.0), 1.0e-5));
+    EXPECT_NEAR(mat->GetAlbedo().red(), 0.2f, 1.0e-5f);
+    EXPECT_NEAR(mat->GetAlbedo().green(), 0.4f, 1.0e-5f);
+    EXPECT_NEAR(mat->GetAlbedo().blue(), 0.6f, 1.0e-5f);
+
+    // Authoring Redo and Undo still function cleanly after Stop.
+    ASSERT_TRUE(context->RedoSceneCommand());
+    EXPECT_EQ(edited_root->GetNodeOrNull(NodePath("AuthoredChild")), ObjectDB::GetInstance(authored_child_id));
+    ASSERT_TRUE(context->UndoSceneCommand());
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_TRUE(edited_mesh->GetPosition().isApprox(Vector3(1.0, 2.0, 3.0), 1.0e-5));
+    EXPECT_FALSE(editor->IsSceneDirty());
+
+    // Clean scene round-trip: Play -> mutations -> Stop must keep IsSceneDirty() == false.
+    const std::uint64_t clean_version = editor->GetSceneChangeVersion();
+    ASSERT_TRUE(editor->PlayScene()) << editor->GetScenePlaySessionLastError();
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.04), 2);
+    ASSERT_TRUE(editor->StopScene());
+    EXPECT_FALSE(editor->IsSceneDirty());
+    EXPECT_EQ(editor->GetSceneChangeVersion(), clean_version);
+
+    editor_tree->Finalize();
+    Object::Delete(editor_tree);
+    std::filesystem::remove_all(project_dir);
+}
+
+TEST(TestEditorInteractions, p31b3_multi_round_play_pause_step_reset_stop_stress_cleans_objectdb_scripts_and_physics) {
+    using namespace gobot;
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_p31b3_lifecycle_stress";
+    std::filesystem::remove_all(project_dir);
+    std::filesystem::create_directories(project_dir);
+
+    setenv("PYTHONNOUSERSITE", "1", 1);
+    setenv("GOBOT_PYTHON_EXECUTABLE", GOBOT_TEST_PYTHON_EXECUTABLE, 1);
+    setenv("PYTHONPATH", GOBOT_TEST_PYTHON_PATH, 1);
+    setenv("HOME", "/tmp/gobot-test-home", 1);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    Input input;
+    RenderServer render_server;
+    SimulationServer simulation;
+    simulation.SetFixedTimeStep(static_cast<RealType>(0.02));
+    simulation.SetMaxSubSteps(4);
+
+    auto* editor_tree = Object::New<SceneTree>();
+    editor_tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    editor_tree->GetRoot()->AddChild(editor);
+
+    Node3D* edited_root = editor->GetEditedSceneRoot();
+    auto* context = editor->GetEngineContext();
+    ASSERT_NE(edited_root, nullptr);
+    ASSERT_NE(context, nullptr);
+
+    auto* child = Object::New<Node3D>();
+    child->SetName("StressChild");
+    edited_root->AddChild(child);
+
+    const std::string script_source = R"PY(
+import pathlib
+import gobot
+
+class Script(gobot.NodeScript):
+    play_backend = gobot.PhysicsBackendType.Null
+
+    def _stats_path(self):
+        return pathlib.Path(self.context.project_path) / "stress_stats.txt"
+
+    def _read(self):
+        p = self._stats_path()
+        if not p.exists():
+            return [0, 0, 0, 0]
+        return [int(x) for x in p.read_text().strip().split(",")]
+
+    def _write(self, vals):
+        self._stats_path().write_text(",".join(str(x) for x in vals))
+
+    def _ready(self):
+        extra = gobot.create_node("Node3D", "DynamicStressNode")
+        self.node.add_child(extra)
+        (pathlib.Path(self.context.project_path) / "last_dynamic_id.txt").write_text(str(extra.id))
+        v = self._read()
+        v[0] += 1
+        self._write(v)
+
+    def _process(self, delta):
+        del delta
+        v = self._read()
+        v[1] += 1
+        self._write(v)
+
+    def _physics_process(self, delta):
+        del delta
+        v = self._read()
+        v[2] += 1
+        self._write(v)
+
+    def _exit_tree(self):
+        v = self._read()
+        v[3] += 1
+        self._write(v)
+)PY";
+    {
+        std::ofstream out(project_dir / "stress.py");
+        ASSERT_TRUE(out.good());
+        out << script_source;
+    }
+    auto script = MakeRef<PythonScript>();
+    script->SetPath("res://stress.py", false);
+    script->SetSourceCode(script_source);
+    edited_root->SetScript(script);
+
+    editor->ClearSceneDirty();
+    const std::uint64_t baseline_version = editor->GetSceneChangeVersion();
+    editor->SetSelected(child);
+
+    auto read_dynamic_id = [&]() -> ObjectID {
+        std::ifstream in(project_dir / "last_dynamic_id.txt");
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        return text.empty() ? ObjectID{} : ObjectID(static_cast<std::uint64_t>(std::stoull(text)));
+    };
+    auto read_stats = [&]() -> std::vector<int> {
+        std::ifstream in(project_dir / "stress_stats.txt");
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::vector<int> out;
+        std::size_t pos = 0;
+        while (pos < text.size()) {
+            const std::size_t comma = text.find(',', pos);
+            const std::string part = text.substr(pos, comma == std::string::npos ? comma : comma - pos);
+            out.push_back(std::stoi(part));
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+        return out;
+    };
+
+    constexpr int kRounds = 5;
+    std::vector<ObjectID> all_destroyed_runtime_ids;
+
+    for (int round = 0; round < kRounds; ++round) {
+        ASSERT_TRUE(editor->PlayScene()) << "round " << round << ": " << editor->GetScenePlaySessionLastError();
+        ASSERT_EQ(editor->GetActiveSceneScriptCount(), 1u);
+        SceneTree* tree_a = editor->GetRuntimeSceneTree();
+        Node* root_a = editor->GetActiveSceneRoot();
+        Node* child_a = editor->GetSelected();
+        ASSERT_NE(tree_a, nullptr);
+        ASSERT_NE(root_a, nullptr);
+        ASSERT_NE(child_a, nullptr);
+        EXPECT_NE(tree_a, editor_tree);
+        const ObjectID tree_a_id = tree_a->GetInstanceId();
+        const ObjectID root_a_id = root_a->GetInstanceId();
+        const ObjectID child_a_id = child_a->GetInstanceId();
+        const ObjectID dyn_a_id = read_dynamic_id();
+        ASSERT_TRUE(dyn_a_id.IsValid());
+        ASSERT_NE(ObjectDB::GetInstance(dyn_a_id), nullptr);
+
+        // Sync Inspector on runtime node to verify cleanup every round.
+        editor->GetInspectorPanel()->SyncSelection({child_a});
+        ASSERT_EQ(editor->GetInspectorPanel()->GetInspectedNodeIds(), std::vector<ObjectID>({child_a_id}));
+
+        // Play (2 steps) -> Process (1 frame) -> Pause (frozen) -> Step (+1).
+        EXPECT_EQ(editor->AdvancePlayPhysics(0.04), 2);
+        EXPECT_FALSE(editor_tree->Process(1.0 / 60.0));
+        ASSERT_TRUE(editor->PauseScene());
+        EXPECT_EQ(editor->AdvancePlayPhysics(0.06), 0);
+        ASSERT_TRUE(editor->StepScene());
+
+        // Reset -> old runtime tree & dynamic node destroyed immediately.
+        ASSERT_TRUE(editor->ResetScenePlaySession()) << "round " << round << ": " << editor->GetScenePlaySessionLastError();
+        EXPECT_EQ(ObjectDB::GetInstance(tree_a_id), nullptr);
+        EXPECT_EQ(ObjectDB::GetInstance(root_a_id), nullptr);
+        EXPECT_EQ(ObjectDB::GetInstance(child_a_id), nullptr);
+        EXPECT_EQ(ObjectDB::GetInstance(dyn_a_id), nullptr);
+        EXPECT_EQ(editor->GetInspectorPanel()->GetEditorInspector(), nullptr);
+        all_destroyed_runtime_ids.insert(
+                all_destroyed_runtime_ids.end(), {tree_a_id, root_a_id, child_a_id, dyn_a_id});
+
+        SceneTree* tree_b = editor->GetRuntimeSceneTree();
+        Node* root_b = editor->GetActiveSceneRoot();
+        Node* child_b = editor->GetSelected();
+        ASSERT_NE(tree_b, nullptr);
+        ASSERT_NE(root_b, nullptr);
+        ASSERT_NE(child_b, nullptr);
+        const ObjectID tree_b_id = tree_b->GetInstanceId();
+        const ObjectID root_b_id = root_b->GetInstanceId();
+        const ObjectID child_b_id = child_b->GetInstanceId();
+        const ObjectID dyn_b_id = read_dynamic_id();
+        ASSERT_TRUE(dyn_b_id.IsValid());
+        editor->GetInspectorPanel()->SyncSelection({child_b});
+
+        // Play (resume after pause) -> 2 steps -> Pause -> Step (+1) -> Stop.
+        ASSERT_TRUE(editor->PlayScene()) << "round " << round;
+        EXPECT_EQ(editor->AdvancePlayPhysics(0.04), 2);
+        ASSERT_TRUE(editor->PauseScene());
+        ASSERT_TRUE(editor->StepScene());
+
+        ASSERT_TRUE(editor->StopScene());
+        EXPECT_FALSE(editor->IsScenePlaySessionRunning());
+        EXPECT_EQ(editor->GetRuntimeSceneTree(), nullptr);
+        EXPECT_EQ(editor->GetActiveSceneScriptCount(), 0u);
+        EXPECT_FALSE(context->IsScenePlayActive());
+        EXPECT_FALSE(simulation.HasActiveSession());
+        EXPECT_FALSE(simulation.HasWorld());
+        EXPECT_TRUE(simulation.IsPaused());
+        EXPECT_FALSE(simulation.CaptureStateFrame());
+        EXPECT_EQ(ObjectDB::GetInstance(tree_b_id), nullptr);
+        EXPECT_EQ(ObjectDB::GetInstance(root_b_id), nullptr);
+        EXPECT_EQ(ObjectDB::GetInstance(child_b_id), nullptr);
+        EXPECT_EQ(ObjectDB::GetInstance(dyn_b_id), nullptr);
+        EXPECT_EQ(editor->GetSelected(), child);
+        EXPECT_EQ(editor->GetSelectedIds(), std::vector<ObjectID>({child->GetInstanceId()}));
+        EXPECT_EQ(editor->GetInspectorPanel()->GetEditorInspector(), nullptr);
+        EXPECT_TRUE(editor->GetInspectorPanel()->GetInspectedNodeIds().empty());
+        EXPECT_FALSE(editor->GetNode3dEditor()->GetSceneView3DPanel()->HasActiveInteractionNodeReference());
+        EXPECT_FALSE(editor->GetSceneEditorPanel()->HasTransientNodeReferences());
+        EXPECT_FALSE(editor->IsSceneDirty());
+        EXPECT_EQ(editor->GetSceneChangeVersion(), baseline_version);
+        all_destroyed_runtime_ids.insert(
+                all_destroyed_runtime_ids.end(), {tree_b_id, root_b_id, child_b_id, dyn_b_id});
+    }
+
+    // Verify all 10 runtime lifecycles (5 rounds x 2 trees) ran exact script counts and leaked zero ObjectDB entries.
+    const std::vector<int> stats = read_stats();
+    ASSERT_EQ(stats.size(), 4u);
+    EXPECT_EQ(stats[0], kRounds * 2);  // _ready
+    EXPECT_EQ(stats[1], kRounds * 1);  // _process
+    EXPECT_EQ(stats[2], kRounds * 6);  // _physics_process (2+1 pre-reset, 2+1 post-reset)
+    EXPECT_EQ(stats[3], kRounds * 2);  // _exit_tree
+    for (const ObjectID id : all_destroyed_runtime_ids) {
+        EXPECT_EQ(ObjectDB::GetInstance(id), nullptr);
+    }
+
+    editor_tree->Finalize();
+    Object::Delete(editor_tree);
+    std::filesystem::remove_all(project_dir);
+}
+
+namespace gobot {
+namespace {
+
+class P31B3ReentrantResetProbeNode : public Node {
+    GOBCLASS(P31B3ReentrantResetProbeNode, Node)
+public:
+    struct ObservedState {
+        int physics_calls{0};
+        int process_calls{0};
+        ScenePlayResetResult first_reset_status{ScenePlayResetResult::Failed};
+        ScenePlayResetResult second_reset_status{ScenePlayResetResult::Failed};
+        const Node* sim_root_before_reset{nullptr};
+        const Node* sim_root_immediately_after_reset{nullptr};
+        bool pending_flag_immediately_after_reset{false};
+    };
+
+    Editor* editor{nullptr};
+    SimulationServer* simulation{nullptr};
+    ObservedState* observed{nullptr};
+    bool trigger_reset_on_physics{false};
+    bool trigger_reset_on_process{false};
+    bool duplicate_reset_call{false};
+    bool override_with_stop{false};
+
+    void TriggerReset() {
+        if (editor == nullptr) {
+            return;
+        }
+        if (observed != nullptr && simulation != nullptr) {
+            observed->sim_root_before_reset = simulation->GetSceneRoot();
+        }
+        const ScenePlayResetResult first = editor->ResetScenePlaySessionWithStatus();
+        if (observed != nullptr) {
+            observed->first_reset_status = first;
+            observed->pending_flag_immediately_after_reset = editor->HasPendingDeferredPlayReset();
+            if (simulation != nullptr) {
+                observed->sim_root_immediately_after_reset = simulation->GetSceneRoot();
+            }
+        }
+        if (duplicate_reset_call) {
+            const ScenePlayResetResult second = editor->ResetScenePlaySessionWithStatus();
+            if (observed != nullptr) {
+                observed->second_reset_status = second;
+            }
+        }
+        if (override_with_stop) {
+            editor->StopScenePlaySession();
+        }
+    }
+
+    void NotificationCallBack(NotificationType notification) {
+        if (notification == NotificationType::PhysicsProcess) {
+            if (observed != nullptr) {
+                ++observed->physics_calls;
+            }
+            if (trigger_reset_on_physics) {
+                trigger_reset_on_physics = false;
+                TriggerReset();
+            }
+        } else if (notification == NotificationType::Process) {
+            if (observed != nullptr) {
+                ++observed->process_calls;
+            }
+            if (trigger_reset_on_process) {
+                trigger_reset_on_process = false;
+                TriggerReset();
+            }
+        }
+    }
+};
+
+} // namespace
+} // namespace gobot
+
+TEST(TestEditorInteractions, p31b3_reentrant_reset_in_callbacks_rebuilds_physics_world_and_restores_state) {
+    using namespace gobot;
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_p31b3_reentrant_reset";
+    std::filesystem::remove_all(project_dir);
+    std::filesystem::create_directories(project_dir);
+
+    setenv("PYTHONNOUSERSITE", "1", 1);
+    setenv("GOBOT_PYTHON_EXECUTABLE", GOBOT_TEST_PYTHON_EXECUTABLE, 1);
+    setenv("PYTHONPATH", GOBOT_TEST_PYTHON_PATH, 1);
+    setenv("HOME", "/tmp/gobot-test-home", 1);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    Input input;
+    RenderServer render_server;
+    SimulationServer simulation;
+    simulation.SetFixedTimeStep(static_cast<RealType>(0.02));
+    simulation.SetMaxSubSteps(4);
+
+    auto* editor_tree = Object::New<SceneTree>();
+    editor_tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    editor_tree->GetRoot()->AddChild(editor);
+
+    Node3D* edited_root = editor->GetEditedSceneRoot();
+    auto* context = editor->GetEngineContext();
+    ASSERT_NE(edited_root, nullptr);
+    ASSERT_NE(context, nullptr);
+
+    auto* edited_child = Object::New<Node3D>();
+    edited_child->SetName("ResetTargetChild");
+    edited_root->AddChild(edited_child);
+    const ObjectID edited_child_id = edited_child->GetInstanceId();
+
+    const std::string script_source = R"PY(
+import pathlib
+import gobot
+
+class Script(gobot.NodeScript):
+    play_backend = gobot.PhysicsBackendType.Null
+
+    def _stats_path(self):
+        return pathlib.Path(self.context.project_path) / "reset_stats.txt"
+
+    def _read(self):
+        p = self._stats_path()
+        if not p.exists():
+            return [0, 0, 0, 0]
+        return [int(x) for x in p.read_text().strip().split(",")]
+
+    def _write(self, vals):
+        self._stats_path().write_text(",".join(str(x) for x in vals))
+
+    def _ready(self):
+        project = pathlib.Path(self.context.project_path)
+        (project / "last_ready_root_id.txt").write_text(str(self.node.id))
+        v = self._read()
+        v[0] += 1
+        self._write(v)
+        if (project / "fail_ready.flag").exists():
+            raise RuntimeError("injected deferred reset failure")
+
+    def _process(self, delta):
+        del delta
+        v = self._read()
+        v[1] += 1
+        self._write(v)
+
+    def _physics_process(self, delta):
+        del delta
+        v = self._read()
+        v[2] += 1
+        self._write(v)
+
+    def _exit_tree(self):
+        v = self._read()
+        v[3] += 1
+        self._write(v)
+)PY";
+    {
+        std::ofstream out(project_dir / "reentrant_reset.py");
+        ASSERT_TRUE(out.good());
+        out << script_source;
+    }
+    auto script = MakeRef<PythonScript>();
+    script->SetPath("res://reentrant_reset.py", false);
+    script->SetSourceCode(script_source);
+    edited_root->SetScript(script);
+
+    auto read_stats = [&]() -> std::vector<int> {
+        std::ifstream in(project_dir / "reset_stats.txt");
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::vector<int> out;
+        std::size_t pos = 0;
+        while (pos < text.size()) {
+            const std::size_t comma = text.find(',', pos);
+            const std::string part = text.substr(pos, comma == std::string::npos ? comma : comma - pos);
+            out.push_back(std::stoi(part));
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+        return out;
+    };
+    auto read_last_ready_root_id = [&]() -> ObjectID {
+        std::ifstream in(project_dir / "last_ready_root_id.txt");
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        return text.empty() ? ObjectID{} : ObjectID(static_cast<std::uint64_t>(std::stoull(text)));
+    };
+
+    auto* inspector_panel = editor->GetInspectorPanel();
+    auto* viewport_panel = editor->GetNode3dEditor()->GetSceneView3DPanel();
+    auto* scene_panel = editor->GetSceneEditorPanel();
+    ASSERT_NE(inspector_panel, nullptr);
+    ASSERT_NE(viewport_panel, nullptr);
+    ASSERT_NE(scene_panel, nullptr);
+
+    // 1. Reentrant Reset inside PhysicsProcess during AdvancePlayPhysics (running, non-external session).
+    editor->SetSelected(edited_child);
+    ASSERT_TRUE(editor->PlayScene()) << editor->GetScenePlaySessionLastError();
+    ASSERT_FALSE(simulation.HasExternalSession());
+    ASSERT_TRUE(simulation.HasActiveSession());
+    ASSERT_FALSE(simulation.IsPaused());
+
+    SceneTree* rt_tree_1 = editor->GetRuntimeSceneTree();
+    Node* rt_root_1 = editor->GetActiveSceneRoot();
+    Node* rt_child_1 = editor->GetSelected();
+    ASSERT_NE(rt_tree_1, nullptr);
+    ASSERT_NE(rt_root_1, nullptr);
+    ASSERT_NE(rt_child_1, nullptr);
+    ASSERT_EQ(simulation.GetSceneRoot(), rt_root_1);
+    const ObjectID rt_tree_1_id = rt_tree_1->GetInstanceId();
+    const ObjectID rt_root_1_id = rt_root_1->GetInstanceId();
+    const ObjectID rt_child_1_id = rt_child_1->GetInstanceId();
+
+    inspector_panel->SyncSelection({rt_child_1});
+    ASSERT_EQ(inspector_panel->GetInspectedNodeIds(), std::vector<ObjectID>({rt_child_1_id}));
+
+    P31B3ReentrantResetProbeNode::ObservedState obs_phys;
+    auto* probe_1 = Object::New<P31B3ReentrantResetProbeNode>();
+    probe_1->SetName("ReentrantResetProbe1");
+    probe_1->editor = editor;
+    probe_1->simulation = &simulation;
+    probe_1->observed = &obs_phys;
+    probe_1->trigger_reset_on_physics = true;
+    probe_1->duplicate_reset_call = true;
+    rt_root_1->AddChild(probe_1);
+    const ObjectID probe_1_id = probe_1->GetInstanceId();
+
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.06), 0);
+    // Reset was deferred inside PhysicsProcess (world NOT rebuilt mid-callback), then completed once callback exited.
+    EXPECT_EQ(obs_phys.physics_calls, 1);
+    EXPECT_EQ(obs_phys.first_reset_status, ScenePlayResetResult::Deferred);
+    EXPECT_EQ(obs_phys.second_reset_status, ScenePlayResetResult::Deferred);
+    EXPECT_TRUE(obs_phys.pending_flag_immediately_after_reset);
+    EXPECT_EQ(obs_phys.sim_root_before_reset, rt_root_1);
+    EXPECT_EQ(obs_phys.sim_root_immediately_after_reset, rt_root_1);
+    EXPECT_FALSE(editor->HasPendingDeferredPlayReset());
+
+    // Old runtime tree and all its nodes are completely destroyed in ObjectDB.
+    EXPECT_EQ(ObjectDB::GetInstance(rt_tree_1_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_root_1_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_child_1_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(probe_1_id), nullptr);
+
+    // New runtime tree & freshly rebuilt physics world are live and aligned.
+    ASSERT_TRUE(editor->IsScenePlaySessionRunning());
+    SceneTree* rt_tree_2 = editor->GetRuntimeSceneTree();
+    Node* rt_root_2 = editor->GetActiveSceneRoot();
+    Node* rt_child_2 = editor->GetSelected();
+    ASSERT_NE(rt_tree_2, nullptr);
+    ASSERT_NE(rt_root_2, nullptr);
+    ASSERT_NE(rt_child_2, nullptr);
+    EXPECT_NE(rt_tree_2, editor_tree);
+    EXPECT_NE(rt_tree_2->GetInstanceId(), rt_tree_1_id);
+    EXPECT_NE(rt_root_2->GetInstanceId(), rt_root_1_id);
+    EXPECT_NE(rt_child_2->GetInstanceId(), rt_child_1_id);
+    EXPECT_TRUE(simulation.HasActiveSession());
+    EXPECT_TRUE(simulation.HasWorld());
+    EXPECT_EQ(simulation.GetSceneRoot(), rt_root_2);
+    EXPECT_TRUE(simulation.GetLastError().empty()) << simulation.GetLastError();
+    EXPECT_FALSE(simulation.IsPaused());
+    EXPECT_EQ(simulation.GetFrameCount(), 0u);
+    EXPECT_EQ(editor->GetSelectedIds(), std::vector<ObjectID>({rt_child_2->GetInstanceId()}));
+    EXPECT_EQ(inspector_panel->GetEditorInspector(), nullptr);
+    EXPECT_TRUE(inspector_panel->GetInspectedNodeIds().empty());
+    EXPECT_FALSE(viewport_panel->HasActiveInteractionNodeReference());
+    EXPECT_FALSE(scene_panel->HasTransientNodeReferences());
+
+    // Verify subsequent single step executes exact 1x C++ and 1x Python callback on the new runtime tree & world.
+    P31B3ReentrantResetProbeNode::ObservedState obs_after_1;
+    auto* probe_2 = Object::New<P31B3ReentrantResetProbeNode>();
+    probe_2->SetName("PostResetProbe2");
+    probe_2->observed = &obs_after_1;
+    rt_root_2->AddChild(probe_2);
+    const int py_phys_before_step2 = read_stats()[2];
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.02), 1);
+    EXPECT_EQ(simulation.GetFrameCount(), 1u);
+    EXPECT_EQ(obs_after_1.physics_calls, 1);
+    EXPECT_EQ(read_stats()[2], py_phys_before_step2 + 1);
+    inspector_panel->SyncSelection(editor->GetSelectedNodes());
+    EXPECT_EQ(inspector_panel->GetInspectedNodeIds(), std::vector<ObjectID>({rt_child_2->GetInstanceId()}));
+    EXPECT_NE(inspector_panel->GetEditorInspector(), nullptr);
+
+    // 2. Reentrant Reset inside PhysicsProcess during paused StepScene() preserves paused state & rebuilds world.
+    const ObjectID rt_tree_2_id = rt_tree_2->GetInstanceId();
+    const ObjectID rt_root_2_id = rt_root_2->GetInstanceId();
+    const ObjectID rt_child_2_id = rt_child_2->GetInstanceId();
+    P31B3ReentrantResetProbeNode::ObservedState obs_step;
+    probe_2->editor = editor;
+    probe_2->simulation = &simulation;
+    probe_2->observed = &obs_step;
+    probe_2->trigger_reset_on_physics = true;
+
+    ASSERT_TRUE(editor->PauseScene());
+    ASSERT_TRUE(editor->StepScene());
+    EXPECT_EQ(obs_step.first_reset_status, ScenePlayResetResult::Deferred);
+    EXPECT_FALSE(editor->HasPendingDeferredPlayReset());
+    EXPECT_EQ(ObjectDB::GetInstance(rt_tree_2_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_root_2_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_child_2_id), nullptr);
+
+    SceneTree* rt_tree_3 = editor->GetRuntimeSceneTree();
+    Node* rt_root_3 = editor->GetActiveSceneRoot();
+    Node* rt_child_3 = editor->GetSelected();
+    ASSERT_NE(rt_tree_3, nullptr);
+    ASSERT_NE(rt_root_3, nullptr);
+    ASSERT_NE(rt_child_3, nullptr);
+    EXPECT_NE(rt_tree_3->GetInstanceId(), rt_tree_2_id);
+    EXPECT_TRUE(simulation.HasActiveSession());
+    EXPECT_EQ(simulation.GetSceneRoot(), rt_root_3);
+    EXPECT_TRUE(simulation.IsPaused());
+    EXPECT_EQ(simulation.GetFrameCount(), 0u);
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.10), 0);  // Remains frozen while paused.
+
+    P31B3ReentrantResetProbeNode::ObservedState obs_after_2;
+    auto* probe_3 = Object::New<P31B3ReentrantResetProbeNode>();
+    probe_3->SetName("PostResetProbe3");
+    probe_3->observed = &obs_after_2;
+    rt_root_3->AddChild(probe_3);
+    const int py_phys_before_step3 = read_stats()[2];
+    ASSERT_TRUE(editor->StepScene());
+    EXPECT_EQ(simulation.GetFrameCount(), 1u);
+    EXPECT_EQ(obs_after_2.physics_calls, 1);
+    EXPECT_EQ(read_stats()[2], py_phys_before_step3 + 1);
+
+    // 3. Reentrant Reset inside Process callback (editor_tree->Process) rebuilds world & restores state.
+    ASSERT_TRUE(editor->PlayScene()) << editor->GetScenePlaySessionLastError();
+    const ObjectID rt_tree_3_id = rt_tree_3->GetInstanceId();
+    const ObjectID rt_root_3_id = rt_root_3->GetInstanceId();
+    P31B3ReentrantResetProbeNode::ObservedState obs_proc;
+    probe_3->editor = editor;
+    probe_3->simulation = &simulation;
+    probe_3->observed = &obs_proc;
+    probe_3->trigger_reset_on_process = true;
+
+    EXPECT_FALSE(editor_tree->Process(1.0 / 60.0));
+    EXPECT_EQ(obs_proc.process_calls, 1);
+    EXPECT_EQ(obs_proc.first_reset_status, ScenePlayResetResult::Deferred);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_tree_3_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_root_3_id), nullptr);
+    ASSERT_TRUE(editor->IsScenePlaySessionRunning());
+    Node* rt_root_4 = editor->GetActiveSceneRoot();
+    ASSERT_NE(rt_root_4, nullptr);
+    EXPECT_NE(rt_root_4->GetInstanceId(), rt_root_3_id);
+    EXPECT_TRUE(simulation.HasActiveSession());
+    EXPECT_EQ(simulation.GetSceneRoot(), rt_root_4);
+    EXPECT_FALSE(simulation.IsPaused());
+
+    // 4. Non-reentrant ResetScenePlaySessionWithStatus() returns Completed.
+    EXPECT_EQ(editor->ResetScenePlaySessionWithStatus(), ScenePlayResetResult::Completed);
+    Node* rt_root_5 = editor->GetActiveSceneRoot();
+    ASSERT_NE(rt_root_5, nullptr);
+    EXPECT_EQ(simulation.GetSceneRoot(), rt_root_5);
+
+    // 5. Deferred Reset failure rollback (injected _ready failure) restores edited selection & cleans all runtime IDs.
+    const ObjectID rt_tree_5_id = editor->GetRuntimeSceneTree()->GetInstanceId();
+    const ObjectID rt_root_5_id = rt_root_5->GetInstanceId();
+    P31B3ReentrantResetProbeNode::ObservedState obs_fail;
+    auto* probe_5 = Object::New<P31B3ReentrantResetProbeNode>();
+    probe_5->SetName("FailResetProbe5");
+    probe_5->editor = editor;
+    probe_5->simulation = &simulation;
+    probe_5->observed = &obs_fail;
+    probe_5->trigger_reset_on_physics = true;
+    rt_root_5->AddChild(probe_5);
+    {
+        std::ofstream flag(project_dir / "fail_ready.flag");
+        flag << "fail";
+    }
+    EXPECT_FALSE(editor->StepScene());
+    EXPECT_EQ(obs_fail.first_reset_status, ScenePlayResetResult::Deferred);
+    EXPECT_FALSE(editor->IsScenePlaySessionRunning());
+    EXPECT_FALSE(editor->HasPendingDeferredPlayReset());
+    EXPECT_EQ(editor->GetRuntimeSceneTree(), nullptr);
+    EXPECT_FALSE(simulation.HasActiveSession());
+    EXPECT_TRUE(simulation.IsPaused());
+    EXPECT_EQ(ObjectDB::GetInstance(rt_tree_5_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_root_5_id), nullptr);
+    const ObjectID failed_new_root_id = read_last_ready_root_id();
+    ASSERT_TRUE(failed_new_root_id.IsValid());
+    EXPECT_EQ(ObjectDB::GetInstance(failed_new_root_id), nullptr);
+    EXPECT_EQ(editor->GetSelected(), edited_child);
+    EXPECT_EQ(editor->GetSelectedIds(), std::vector<ObjectID>({edited_child_id}));
+    EXPECT_EQ(inspector_panel->GetEditorInspector(), nullptr);
+    EXPECT_TRUE(inspector_panel->GetInspectedNodeIds().empty());
+    std::filesystem::remove(project_dir / "fail_ready.flag");
+
+    // 6. Reentrant Reset followed by Stop in the SAME callback: Stop wins and cancels the pending reset.
+    ASSERT_TRUE(editor->PlayScene()) << editor->GetScenePlaySessionLastError();
+    Node* rt_root_6 = editor->GetActiveSceneRoot();
+    ASSERT_NE(rt_root_6, nullptr);
+    const ObjectID rt_tree_6_id = editor->GetRuntimeSceneTree()->GetInstanceId();
+    const ObjectID rt_root_6_id = rt_root_6->GetInstanceId();
+    P31B3ReentrantResetProbeNode::ObservedState obs_override;
+    auto* probe_6 = Object::New<P31B3ReentrantResetProbeNode>();
+    probe_6->SetName("ResetThenStopProbe6");
+    probe_6->editor = editor;
+    probe_6->simulation = &simulation;
+    probe_6->observed = &obs_override;
+    probe_6->trigger_reset_on_physics = true;
+    probe_6->override_with_stop = true;
+    rt_root_6->AddChild(probe_6);
+
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.02), 0);
+    EXPECT_EQ(obs_override.first_reset_status, ScenePlayResetResult::Deferred);
+    EXPECT_FALSE(editor->HasPendingDeferredPlayReset());
+    EXPECT_FALSE(editor->IsScenePlaySessionRunning());
+    EXPECT_EQ(editor->GetRuntimeSceneTree(), nullptr);
+    EXPECT_FALSE(simulation.HasActiveSession());
+    EXPECT_EQ(ObjectDB::GetInstance(rt_tree_6_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_root_6_id), nullptr);
+    EXPECT_EQ(editor->GetSelected(), edited_child);
+    EXPECT_EQ(editor->GetSelectedIds(), std::vector<ObjectID>({edited_child_id}));
+
+    editor_tree->Finalize();
+    Object::Delete(editor_tree);
+    std::filesystem::remove_all(project_dir);
 }

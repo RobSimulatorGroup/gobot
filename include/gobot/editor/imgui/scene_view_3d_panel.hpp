@@ -45,6 +45,27 @@ public:
                               bool mouse_inside_rect,
                               bool viewport_input_blocked);
 
+    void ClearInteractionState();
+
+    [[nodiscard]] ObjectID GetHoveredNodeId() const { return hovered_node_id_; }
+    [[nodiscard]] ObjectID GetMotionTargetJointId() const { return motion_target_joint_id_; }
+    [[nodiscard]] ObjectID GetPressedJointId() const { return pressed_joint_id_; }
+    [[nodiscard]] ObjectID GetDraggedJointId() const { return dragged_joint_id_; }
+    [[nodiscard]] ObjectID GetDraggedForceLinkId() const { return dragged_force_link_id_; }
+    [[nodiscard]] ObjectID GetDragForceJointId() const { return drag_force_joint_id_; }
+    [[nodiscard]] ObjectID GetPendingCtrlClickHoveredId() const { return pending_ctrl_click_hovered_id_; }
+    [[nodiscard]] bool HasActiveInteractionNodeReference() const {
+        return hovered_node_id_.IsValid() ||
+               motion_target_joint_id_.IsValid() ||
+               pressed_joint_id_.IsValid() ||
+               dragged_joint_id_.IsValid() ||
+               dragged_force_link_id_.IsValid() ||
+               drag_force_joint_id_.IsValid() ||
+               pending_ctrl_click_hovered_id_.IsValid() ||
+               drag_force_active_ ||
+               pending_ctrl_click_active_;
+    }
+
     std::uint32_t width_{0};
     std::uint32_t height_{0};
 
@@ -52,12 +73,12 @@ public:
 
 private:
     std::unique_ptr<EditorViewportRenderer> viewport_renderer_;
-    ObjectID hovered_node_id_;
-    Joint3D* motion_target_joint_{nullptr};
-    Joint3D* pressed_joint_{nullptr};
-    Joint3D* dragged_joint_{nullptr};
-    Link3D* dragged_force_link_{nullptr};
-    Joint3D* drag_force_joint_{nullptr};
+    ObjectID hovered_node_id_{};
+    ObjectID motion_target_joint_id_{};
+    ObjectID pressed_joint_id_{};
+    ObjectID dragged_joint_id_{};
+    ObjectID dragged_force_link_id_{};
+    ObjectID drag_force_joint_id_{};
     Vector3 drag_force_point_{Vector3::Zero()};
     Vector3 drag_force_local_point_{Vector3::Zero()};
     Vector3 drag_force_target_point_{Vector3::Zero()};

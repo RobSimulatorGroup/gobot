@@ -28,6 +28,14 @@ public:
 
     void OnImGuiContent() override;
 
+    void ClearInspectedNodes();
+
+    void SyncSelection(const std::vector<Node*>& selected_nodes);
+
+    [[nodiscard]] const std::vector<ObjectID>& GetInspectedNodeIds() const { return inspected_node_ids_; }
+
+    [[nodiscard]] EditorInspector* GetEditorInspector() const { return editor_inspector_; }
+
 private:
     void RebuildInspector(const std::vector<Node*>& selected_nodes);
 
