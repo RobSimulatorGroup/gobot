@@ -288,6 +288,172 @@ TrajectoryValidationNative validate_trajectory_on_snapshot(
     return out;
 }
 
+TrajectoryCertificationNative certify_trajectory_on_snapshot(
+    const WorldSnapshot& snap,
+    const TrajectoryNative& traj,
+    const SolverConfigNative& cfg,
+    const std::vector<uint8_t>* active_mask,
+    const Eigen::VectorXd* expected_locked_q,
+    const std::vector<PoseConstraintSpec>* manifold_constraints,
+    const TrajectoryCertificationOptions& opts,
+    const std::atomic<bool>* cancel_flag) {
+    TrajectoryCertificationNative out;
+    out.strict_ccd = cfg.strict_ccd ? StrictCCDResult::NotRun : StrictCCDResult::NotRun;
+    auto set_first_reason = [&](const std::string& r) {
+        if (out.reason.empty()) {
+            out.reason = r;
+        }
+    };
+
+    const int T = traj.num_waypoints();
+    const int J = snap.kin.num_joints();
+    if (T < 2 || J <= 0 || traj.num_joints() != J || traj.times.size() != T ||
+        traj.velocities.rows() != T || traj.velocities.cols() != J ||
+        traj.accelerations.rows() != T || traj.accelerations.cols() != J) {
+        out.reason = "trajectory has invalid shape or joint count";
+        return out;
+    }
+    if (traj.spline_order != 3 && traj.spline_order != 5) {
+        out.reason = "trajectory spline_order must be 3 or 5";
+        return out;
+    }
+    if (opts.require_matching_spline_order && traj.spline_order != cfg.spline_order) {
+        out.reason = "trajectory spline_order (" + std::to_string(traj.spline_order) +
+                     ") does not match config (" + std::to_string(cfg.spline_order) + ")";
+        return out;
+    }
+    if (!traj.times.allFinite() || !traj.positions.allFinite() ||
+        !traj.velocities.allFinite() || !traj.accelerations.allFinite()) {
+        out.reason = "trajectory contains non-finite values";
+        return out;
+    }
+
+    for (int k = 0; k + 1 < T; ++k) {
+        const double h = traj.times(k + 1) - traj.times(k);
+        if (h < 0.0) {
+            out.reason = "trajectory timestamps are non-monotonic on segment " + std::to_string(k);
+            return out;
+        }
+        if (h == 0.0) {
+            if (!opts.allow_zero_duration_segments) {
+                out.reason = "trajectory timestamps must be strictly increasing (segment " +
+                             std::to_string(k) + ")";
+                return out;
+            }
+            const bool pos_eq = (traj.positions.row(k + 1) - traj.positions.row(k)).lpNorm<Eigen::Infinity>() == 0.0;
+            const bool vel_eq = (traj.velocities.row(k + 1) - traj.velocities.row(k)).lpNorm<Eigen::Infinity>() <= 1e-9;
+            const bool acc_eq = (traj.spline_order != 5) ||
+                ((traj.accelerations.row(k + 1) - traj.accelerations.row(k)).lpNorm<Eigen::Infinity>() <= 1e-9);
+            if (!pos_eq || !vel_eq || !acc_eq) {
+                out.reason = "trajectory has discontinuous zero-duration segment " + std::to_string(k);
+                return out;
+            }
+        }
+    }
+
+    out.structurally_valid = true;
+
+    // Gate 2: Strict time origin |times[0]| <= 1e-12.
+    if (std::abs(traj.times(0)) <= TrajectoryCertificationTolerances::kTimeOriginTol) {
+        out.timing_valid = true;
+    } else {
+        out.timing_valid = false;
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      "trajectory must start at t = 0 (found times[0] = %.6g s)",
+                      traj.times(0));
+        set_first_reason(buf);
+    }
+
+    // Gate 4: Continuous locked/inactive joint invariance across every spline segment.
+    if (active_mask != nullptr && !active_mask->empty()) {
+        const LockedJointCheckResult lchk = check_locked_joints_continuous(
+            traj, *active_mask, expected_locked_q, &snap.kin.joint_names());
+        out.inactive_joints_locked = lchk.ok;
+        if (!lchk.ok) {
+            set_first_reason(lchk.reason);
+        }
+    } else {
+        out.inactive_joints_locked = true;
+    }
+
+    // Gate 5: Stationary start (|v(0)| <= 1e-6, quintic |a(0)| <= 1e-5).
+    {
+        const double v0 = traj.velocities.row(0).lpNorm<Eigen::Infinity>();
+        const double a0 = (traj.spline_order == 5)
+            ? traj.accelerations.row(0).lpNorm<Eigen::Infinity>()
+            : 0.0;
+        out.stationary_start =
+            (v0 <= TrajectoryCertificationTolerances::kEndpointVelTol) &&
+            (a0 <= TrajectoryCertificationTolerances::kEndpointAccTol);
+        if (opts.require_stationary_start && !out.stationary_start) {
+            char buf[220];
+            std::snprintf(
+                buf, sizeof(buf),
+                "moving-start trajectory (max |v(0)|=%.2e, |a(0)|=%.2e) failed stationary start check",
+                v0, a0);
+            set_first_reason(buf);
+        }
+    }
+
+    // Gate 6: Stationary goal (|v(T)| <= 1e-6, quintic |a(T)| <= 1e-5).
+    const bool check_goal_rest = opts.require_stationary_goal || cfg.stop_at_endpoints;
+    {
+        const double vT = traj.velocities.row(T - 1).lpNorm<Eigen::Infinity>();
+        const double aT = (traj.spline_order == 5)
+            ? traj.accelerations.row(T - 1).lpNorm<Eigen::Infinity>()
+            : 0.0;
+        out.stationary_goal =
+            (vT <= TrajectoryCertificationTolerances::kEndpointVelTol) &&
+            (aT <= TrajectoryCertificationTolerances::kEndpointAccTol);
+        if (check_goal_rest && !out.stationary_goal) {
+            char buf[220];
+            std::snprintf(
+                buf, sizeof(buf),
+                "non-stationary goal (max |v(T)|=%.2e, |a(T)|=%.2e) failed terminal rest check",
+                vT, aT);
+            set_first_reason(buf);
+        }
+    }
+
+    const bool cheap_gates_ok =
+        out.timing_valid &&
+        out.inactive_joints_locked &&
+        (!opts.require_stationary_start || out.stationary_start) &&
+        (!check_goal_rest || out.stationary_goal);
+    if (opts.fail_fast && !cheap_gates_ok) {
+        out.ok = false;
+        return out;
+    }
+
+    // Gate 1: Full continuous dynamics bounds, joint limits, collision, strict CCD, and manifold.
+    SolverConfigNative eff_cfg = cfg;
+    eff_cfg.spline_order = traj.spline_order;
+    const TrajectoryValidationNative vchk = validate_trajectory_on_snapshot(
+        snap, traj, eff_cfg, manifold_constraints, cancel_flag, /*check_bounds=*/true);
+    out.strict_ccd = vchk.strict_ccd;
+    out.cancelled = vchk.cancelled;
+    out.dynamics_and_collision_ok = vchk.ok;
+    out.bad_segments = vchk.bad_segments;
+    out.manifold_bad_segments = vchk.manifold_bad_segments;
+    if (vchk.cancelled) {
+        out.reason = "trajectory certification was cancelled";
+        out.ok = false;
+        return out;
+    }
+    if (!vchk.ok) {
+        set_first_reason(vchk.reason.empty()
+                             ? "trajectory failed dynamics or collision certification"
+                             : vchk.reason);
+    }
+
+    out.ok = cheap_gates_ok && out.dynamics_and_collision_ok;
+    if (out.ok) {
+        out.reason.clear();
+    }
+    return out;
+}
+
 FinalizeResultNative finalize_trajectory(
     const WorldSnapshot& snap,
     const RowMatrixXd& positions_in,
@@ -2769,14 +2935,11 @@ PlanResultNative MotionPlannerNative::plan_braking_on_snapshot(const WorldSnapsh
             }
         }
         if (vres.ok) {
-            for (int j = 0; j < J && vres.ok; ++j) {
-                if (mask[static_cast<size_t>(j)]) continue;
-                if ((cand.positions.col(j).array() - req.q_now(j)).abs().maxCoeff() > 1e-9 ||
-                    cand.velocities.col(j).lpNorm<Eigen::Infinity>() > 1e-9 ||
-                    (cfg.spline_order == 5 && cand.accelerations.col(j).lpNorm<Eigen::Infinity>() > 1e-9)) {
-                    vres.ok = false;
-                    vres.reason = "braking trajectory moved a locked joint";
-                }
+            const LockedJointCheckResult lchk = check_locked_joints_continuous(
+                cand, mask, &req.q_now, &snap.kin.joint_names());
+            if (!lchk.ok) {
+                vres.ok = false;
+                vres.reason = "braking trajectory failed: " + lchk.reason;
             }
         }
 

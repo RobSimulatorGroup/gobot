@@ -6078,3 +6078,150 @@ TEST(MotionPlanningCpp, ClearanceDistinguishesSelfAndWorldMarginViolations) {
     EXPECT_FALSE(clr_safe_self.margin_violation);
     EXPECT_NEAR(clr_safe_self.min_distance, 0.004, 1e-4);
 }
+
+TEST(MotionPlanningCpp, ContinuousLockedJointCertificationAndUnifiedTolerances) {
+    auto world = make_planar_arm_world();
+    world->set_jerk_limits(Eigen::Vector2d(100.0, 100.0));
+    const auto snap = world->snapshot();
+    const std::vector<uint8_t> lock_j0 = {0u, 1u};
+
+    auto make_two_knot = [&](int order, double dur,
+                             double p0, double p1,
+                             double v0, double v1,
+                             double a0 = 0.0, double a1 = 0.0) {
+        gp::TrajectoryNative t;
+        t.spline_order = order;
+        t.times = (Eigen::VectorXd(2) << 0.0, dur).finished();
+        t.positions = gp::RowMatrixXd::Zero(2, 2);
+        t.velocities = gp::RowMatrixXd::Zero(2, 2);
+        t.accelerations = gp::RowMatrixXd::Zero(2, 2);
+        t.positions(0, 0) = p0;
+        t.positions(1, 0) = p1;
+        t.velocities(0, 0) = v0;
+        t.velocities(1, 0) = v1;
+        t.accelerations(0, 0) = a0;
+        t.accelerations(1, 0) = a1;
+        return t;
+    };
+
+    auto run_all_layers = [&](const gp::TrajectoryNative& t, int order,
+                              const std::vector<uint8_t>* mask,
+                              bool req_start_rest, bool req_goal_rest) {
+        gp::SolverConfigNative cfg;
+        cfg.spline_order = order;
+        cfg.stop_at_endpoints = req_goal_rest;
+        cfg.strict_ccd = false;
+
+        gp::TrajectoryCertificationOptions opts;
+        opts.allow_zero_duration_segments = false;
+        opts.require_matching_spline_order = true;
+        opts.require_stationary_start = req_start_rest;
+        opts.require_stationary_goal = req_goal_rest;
+        opts.fail_fast = false;
+        const auto cert = gp::certify_trajectory_on_snapshot(
+            *snap, t, cfg, mask, nullptr, nullptr, opts, nullptr);
+
+        gp::OnlineTrajectoryExecutor ex(world, cfg);
+        if (mask != nullptr) ex.set_active_mask(*mask);
+        gp::PlanResultNative pr;
+        pr.success = true;
+        pr.world_version = snap->version;
+        pr.trajectory = t;
+        const auto step = ex.start_trajectory(pr);
+        return std::make_pair(cert, step);
+    };
+
+    // 1. P1 quintic locked-joint continuous drift counterexamples (waypoints all <= 9e-7 or 9e-10!).
+    //    (a) T = 1000 s, a0 = a1 = 9e-7 -> interior midpoint excursion = 0.028125 rad
+    //    (b) T = 40000 s, a0 = a1 = 9e-10 -> interior midpoint excursion = 0.045 rad (2.58 deg!)
+    //    (c) T = 40000 s, a0 = +9e-10, a1 = -9e-10 (midpoint is 0, interior peaks at u ~= 0.276/0.724)
+    //    (d) T = 0.01 s, v0 = 9e-10, v1 = -9e-10, a0 = a1 = 0 -> interior acc spike ~1.8e-7 > 1e-9
+    for (const auto& [label, traj] : std::vector<std::pair<std::string, gp::TrajectoryNative>>{
+             {"o5_1000s_9e-7", make_two_knot(5, 1000.0, 0.0, 0.0, 0.0, 0.0, 9e-7, 9e-7)},
+             {"o5_40000s_9e-10", make_two_knot(5, 40000.0, 0.0, 0.0, 0.0, 0.0, 9e-10, 9e-10)},
+             {"o5_40000s_antisym", make_two_knot(5, 40000.0, 0.0, 0.0, 0.0, 0.0, 9e-10, -9e-10)},
+             {"o5_short_acc_spike", make_two_knot(5, 0.01, 0.0, 0.0, 9e-10, -9e-10, 0.0, 0.0)},
+         }) {
+        const auto lchk = gp::check_locked_joints_continuous(traj, lock_j0, nullptr, &snap->kin.joint_names());
+        EXPECT_FALSE(lchk.ok) << label;
+        EXPECT_EQ(lchk.bad_joint, 0) << label;
+        EXPECT_EQ(lchk.bad_segment, 0) << label;
+
+        const auto [cert, step] = run_all_layers(traj, 5, &lock_j0, true, true);
+        EXPECT_FALSE(cert.inactive_joints_locked) << label;
+        EXPECT_FALSE(cert.ok) << label;
+        EXPECT_NE(step.outcome, gp::HandoffOutcome::Committed) << label;
+        EXPECT_EQ(step.discard_reason, gp::PlanDiscardReason::CandidateUncertified) << label;
+    }
+
+    // 2. P1 cubic (order=3) locked-joint continuous drift counterexamples:
+    //    (a) T = 40000 s, v0 = 9e-10, v1 = -9e-10 -> interior midpoint excursion = 9e-6 rad > 1e-9
+    //    (b) T = 0.01 s, p0 = 0, p1 = 5e-10, v0 = v1 = 0 -> interior vel peak = 7.5e-8 rad/s > 1e-9
+    for (const auto& [label, traj] : std::vector<std::pair<std::string, gp::TrajectoryNative>>{
+             {"o3_40000s_9e-10", make_two_knot(3, 40000.0, 0.0, 0.0, 9e-10, -9e-10)},
+             {"o3_short_vel_spike", make_two_knot(3, 0.01, 0.0, 5e-10, 0.0, 0.0)},
+         }) {
+        const auto lchk = gp::check_locked_joints_continuous(traj, lock_j0, nullptr, &snap->kin.joint_names());
+        EXPECT_FALSE(lchk.ok) << label;
+        EXPECT_EQ(lchk.bad_joint, 0) << label;
+
+        const auto [cert, step] = run_all_layers(traj, 3, &lock_j0, true, true);
+        EXPECT_FALSE(cert.inactive_joints_locked) << label;
+        EXPECT_FALSE(cert.ok) << label;
+        EXPECT_NE(step.outcome, gp::HandoffOutcome::Committed) << label;
+        EXPECT_EQ(step.discard_reason, gp::PlanDiscardReason::CandidateUncertified) << label;
+    }
+
+    // Sub-tolerance genuinely locked cubic and quintic trajectories MUST still pass cleanly.
+    for (int order : {3, 5}) {
+        const auto ok_traj = make_two_knot(order, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        const auto [cert, step] = run_all_layers(ok_traj, order, &lock_j0, true, true);
+        EXPECT_TRUE(cert.ok) << "order=" << order << " reason=" << cert.reason;
+        EXPECT_EQ(step.outcome, gp::HandoffOutcome::Committed) << "order=" << order << " reason=" << step.reason;
+    }
+    {
+        // Quintic with truly sub-tolerance continuous excursion: a = 1e-14 on T = 1000 s -> peak = 3.125e-10 <= 1e-9.
+        const auto tiny_o5 = make_two_knot(5, 1000.0, 0.0, 0.0, 0.0, 0.0, 1e-14, 1e-14);
+        const auto lchk = gp::check_locked_joints_continuous(tiny_o5, lock_j0);
+        EXPECT_TRUE(lchk.ok) << lchk.reason;
+        EXPECT_LT(lchk.max_pos_err, 5e-10);
+    }
+
+    // 3. P2-1 unified tolerances parity between certify_trajectory_on_snapshot and OnlineTrajectoryExecutor:
+    //    - Time origin: 5e-10 (> 1e-12, < old 1e-9) -> rejected by BOTH.
+    //    - Goal velocity: 5e-5 (> 1e-6, < old 1e-4) -> rejected by BOTH (order 3 & 5).
+    //    - Quintic goal acceleration: 5e-5 (> 1e-5, < old 1e-4) -> rejected by BOTH.
+    //    - Start velocity 5e-5 & quintic start acceleration 5e-5 -> rejected by stationary_start.
+    for (int order : {3, 5}) {
+        auto t_shift = make_two_knot(order, 1.0, 0.0, 0.0, 0.0, 0.0);
+        t_shift.times(0) = 5e-10;
+        t_shift.times(1) = 1.0 + 5e-10;
+        const auto [c_shift, s_shift] = run_all_layers(t_shift, order, nullptr, true, true);
+        EXPECT_FALSE(c_shift.timing_valid);
+        EXPECT_FALSE(c_shift.ok);
+        EXPECT_EQ(s_shift.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
+
+        auto t_vgoal = make_two_knot(order, 1.0, 0.0, 0.0, 0.0, 5e-5);
+        const auto [c_vg, s_vg] = run_all_layers(t_vgoal, order, nullptr, true, true);
+        EXPECT_FALSE(c_vg.stationary_goal);
+        EXPECT_FALSE(c_vg.ok);
+        EXPECT_EQ(s_vg.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
+
+        auto t_vstart = make_two_knot(order, 1.0, 0.0, 0.0, 5e-5, 0.0);
+        const auto [c_vs, _] = run_all_layers(t_vstart, order, nullptr, true, true);
+        EXPECT_FALSE(c_vs.stationary_start);
+        EXPECT_FALSE(c_vs.ok);
+    }
+    {
+        auto t_agoal = make_two_knot(5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5e-5);
+        const auto [c_ag, s_ag] = run_all_layers(t_agoal, 5, nullptr, true, true);
+        EXPECT_FALSE(c_ag.stationary_goal);
+        EXPECT_FALSE(c_ag.ok);
+        EXPECT_EQ(s_ag.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
+
+        auto t_astart = make_two_knot(5, 1.0, 0.0, 0.0, 0.0, 0.0, 5e-5, 0.0);
+        const auto [c_as, _] = run_all_layers(t_astart, 5, nullptr, true, true);
+        EXPECT_FALSE(c_as.stationary_start);
+        EXPECT_FALSE(c_as.ok);
+    }
+}

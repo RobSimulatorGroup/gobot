@@ -1711,74 +1711,58 @@ class PlanningWorld:
         if aligned is None:
             return _fail(map_err or "trajectory joint mapping failed")
 
-        # Gate 2: Finite arrays, time origin t0 == 0, strictly increasing timestamps.
-        if (
-            not np.isfinite(aligned.times).all()
-            or not np.isfinite(aligned.positions).all()
-            or not np.isfinite(aligned.velocities).all()
-            or not np.isfinite(aligned.accelerations).all()
-        ):
-            return _fail("trajectory contains non-finite values")
-        if abs(float(aligned.times[0])) > 1e-9:
-            return _fail(f"trajectory must start at t = 0 (found times[0] = {float(aligned.times[0]):.6g} s)")
-        if not np.all(np.diff(aligned.times) > 0.0):
-            return _fail("trajectory timestamps must be strictly increasing")
-
-        # Gate 4: Inactive/locked joints must remain constant with zero velocity and (quintic) acceleration.
-        mask = self.group_mask(group)
-        if not bool(np.all(mask)):
-            ref_locked = None if expected_locked_q is None else self.configuration(expected_locked_q)
-            for j in range(self.num_joints):
-                if mask[j]:
-                    continue
-                ref_val = float(aligned.positions[0, j]) if ref_locked is None else float(ref_locked[j])
-                pos_err = float(np.max(np.abs(aligned.positions[:, j] - ref_val)))
-                vel_err = float(np.max(np.abs(aligned.velocities[:, j])))
-                acc_err = float(np.max(np.abs(aligned.accelerations[:, j]))) if aligned.spline_order == 5 else 0.0
-                if pos_err > 1e-6 or vel_err > 1e-6 or acc_err > 1e-6:
-                    rname, jname = self.joint_names[j]
-                    return _fail(
-                        f"inactive/locked joint '{rname}::{jname}' drifts along trajectory "
-                        f"(pos={pos_err:.2e}, vel={vel_err:.2e}, acc={acc_err:.2e})"
-                    )
-
-        # Gate 5: Stationary start (Phase B execution gate).
-        if require_stationary_start:
-            v0 = float(np.max(np.abs(aligned.velocities[0])))
-            a0 = float(np.max(np.abs(aligned.accelerations[0]))) if aligned.spline_order == 5 else 0.0
-            if v0 > 1e-4 or a0 > 1e-4:
-                return _fail(
-                    f"moving-start trajectory (max |v(0)|={v0:.2e}, |a(0)|={a0:.2e}) failed stationary start gate"
-                )
-
-        # Gate 6: Stationary goal (HoldingGoal handoff gate).
-        if require_stationary_goal or cfg.stop_at_endpoints:
-            vT = float(np.max(np.abs(aligned.velocities[-1])))
-            aT = float(np.max(np.abs(aligned.accelerations[-1]))) if aligned.spline_order == 5 else 0.0
-            if vT > 1e-4 or aT > 1e-4:
-                return _fail(
-                    f"non-stationary goal (max |v(T)|={vT:.2e}, |a(T)|={aT:.2e}) failed stationary goal gate"
-                )
-
-        # Gate 1: Full continuous dynamics bounds, joint limits, collision, strict CCD, and manifold check on pinned snap.
-        ok, err = self._validate_trajectory_on_snapshot(
-            snap,
-            aligned,
-            margin=cfg.margin,
-            world_margin=cfg.world_margin,
-            collision_substeps=max(2 * int(cfg.collision_substeps), 4),
-            max_segment_length=cfg.max_segment_length,
-            verify_original=True,
-            velocity_scale=cfg.velocity_scale,
-            acceleration_scale=cfg.acceleration_scale,
-            jerk_scale=cfg.jerk_scale,
-            check_acceleration=True,
-            check_jerk=(aligned.spline_order == 5),
-            strict_ccd=cfg.strict_ccd,
-            manifold_constraints=manifold_constraints,
+        # Delegate Gates 1, 2, 4, 5, 6 directly to the shared C++ certify_trajectory_on_snapshot()
+        # so Editor, Python, and OnlineTrajectoryExecutor enforce identical continuous invariants
+        # and tolerances (|t0| <= 1e-12, continuous locked joints <= 1e-9, endpoint rest <= 1e-6/1e-5).
+        mask = np.ascontiguousarray(self.group_mask(group), dtype=np.bool_)
+        ref_locked = None if expected_locked_q is None else self.configuration(expected_locked_q)
+        compiled_mc = [self.compile_pose_constraint(c) for c in manifold_constraints] if manifold_constraints else []
+        traj_dict = {
+            "times": np.ascontiguousarray(aligned.times, dtype=np.float64),
+            "positions": np.ascontiguousarray(aligned.positions, dtype=np.float64),
+            "velocities": np.ascontiguousarray(aligned.velocities, dtype=np.float64),
+            "accelerations": np.ascontiguousarray(aligned.accelerations, dtype=np.float64),
+            "dt": aligned.dt,
+            "spline_order": int(aligned.spline_order),
+        }
+        cfg_dict = {
+            "waypoints": int(cfg.waypoints),
+            "margin": float(cfg.margin),
+            "world_margin": None if cfg.world_margin is None else float(cfg.world_margin),
+            "collision_substeps": int(cfg.collision_substeps),
+            "max_segment_length": None if cfg.max_segment_length is None else float(cfg.max_segment_length),
+            "iterations": int(cfg.iterations),
+            "stop_at_endpoints": bool(cfg.stop_at_endpoints),
+            "first_feasible": bool(cfg.first_feasible),
+            "use_global_seeding": bool(cfg.use_global_seeding),
+            "num_seeds": int(cfg.num_seeds),
+            "rrt_timeout_s": float(cfg.rrt_timeout_s),
+            "rrt_step_size": float(cfg.rrt_step_size),
+            "rrt_max_iterations": int(cfg.rrt_max_iterations),
+            "rrt_shortcut_iters": int(cfg.rrt_shortcut_iters),
+            "velocity_scale": float(cfg.velocity_scale),
+            "acceleration_scale": float(cfg.acceleration_scale),
+            "jerk_scale": float(cfg.jerk_scale),
+            "spline_order": int(cfg.spline_order),
+            "strict_ccd": bool(cfg.strict_ccd),
+            "dt": None if cfg.dt is None else float(cfg.dt),
+            "retime": bool(cfg.retime),
+            "retimer": str(cfg.retimer),
+        }
+        cert = snap.certify_trajectory(
+            traj_dict,
+            cfg_dict,
+            active_mask=mask,
+            expected_locked_q=ref_locked,
+            manifold_constraints=compiled_mc,
+            allow_zero_duration_segments=False,
+            require_matching_spline_order=True,
+            require_stationary_start=bool(require_stationary_start),
+            require_stationary_goal=bool(require_stationary_goal),
+            fail_fast=True,
         )
-        if not ok:
-            return _fail(err or "trajectory failed dynamics or collision certification")
+        if not bool(cert["ok"]):
+            return _fail(cert["reason"] or "trajectory failed execution certification")
 
         return PlanResult(
             trajectory=aligned,

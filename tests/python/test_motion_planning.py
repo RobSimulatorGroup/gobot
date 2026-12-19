@@ -5311,9 +5311,11 @@ def test_trajectory_json_v1_roundtrip_and_online_executor_certification(panda_sn
     # 4. Strict JSON parser rejections (corrupt schema, NaN/Inf, bool-as-int, non-monotonic, duplicates, ragged).
     for label, mutate in [
         ("bad_schema", lambda d: d.__setitem__("schema_version", 2)),
+        ("overflow_schema", lambda d: d.__setitem__("schema_version", 4294967297)),
         ("bool_schema", lambda d: d.__setitem__("schema_version", True)),
         ("bad_format", lambda d: d.__setitem__("format", "other")),
         ("bad_order", lambda d: d.__setitem__("spline_order", 4)),
+        ("overflow_order", lambda d: d.__setitem__("spline_order", 4294967301)),
         ("bad_dt", lambda d: d.__setitem__("dt", 0.0)),
         ("dup_time", lambda d: d["times"].__setitem__(1, d["times"][0])),
         ("dup_joint", lambda d: d["joint_names"].__setitem__(1, d["joint_names"][0])),
@@ -5347,16 +5349,55 @@ def test_trajectory_json_v1_roundtrip_and_online_executor_certification(panda_sn
     other_order_cfg = SolverConfig(spline_order=(5 if order == 3 else 3), stop_at_endpoints=True)
     assert not world.certify_trajectory_as_plan_result(loaded, other_order_cfg).success
 
-    # Gate 2: non-zero time origin.
-    t_shift = Trajectory(
-        times=loaded.times + 0.25,
-        positions=loaded.positions,
-        velocities=loaded.velocities,
-        accelerations=loaded.accelerations,
-        spline_order=order,
-        joint_names=loaded.joint_names,
-    )
-    assert not world.certify_trajectory_as_plan_result(t_shift, cfg).success
+    # Gate 2: non-zero time origin (both 0.25 s and 5e-10 s > 1e-12 unified contract).
+    for shift_s in (0.25, 5e-10):
+        t_shift = Trajectory(
+            times=loaded.times + shift_s,
+            positions=loaded.positions,
+            velocities=loaded.velocities,
+            accelerations=loaded.accelerations,
+            spline_order=order,
+            joint_names=loaded.joint_names,
+        )
+        assert not world.certify_trajectory_as_plan_result(t_shift, cfg).success
+
+    # P2-1: Unified endpoint rest tolerances (|v| <= 1e-6, quintic |a| <= 1e-5) match OnlineTrajectoryExecutor.
+    def _make_two_knot(dur: float, *, v0: float = 0.0, v1: float = 0.0, a0: float = 0.0, a1: float = 0.0, p1_delta: float = 0.0) -> Trajectory:
+        pos = np.vstack([q_start, q_start])
+        pos[1, 0] += p1_delta
+        vel = np.zeros_like(pos)
+        acc = np.zeros_like(pos)
+        vel[0, 0] = v0
+        vel[1, 0] = v1
+        acc[0, 0] = a0
+        acc[1, 0] = a1
+        return Trajectory(
+            times=np.array([0.0, dur], dtype=np.float64),
+            positions=pos,
+            velocities=vel,
+            accelerations=acc,
+            spline_order=order,
+            joint_names=loaded.joint_names,
+        )
+
+    # 1 s trajectory with v_goal = 5e-5 rad/s (> 1e-6, < old 1e-4) must be rejected by BOTH certifier and executor.
+    t_vgoal_small = _make_two_knot(1.0, v1=5e-5)
+    assert not world.certify_trajectory_as_plan_result(t_vgoal_small, cfg).success
+    from gobot.planning.types import PlanDiagnostics, PlanResult
+    raw_vgoal = PlanResult(trajectory=t_vgoal_small, diagnostics=PlanDiagnostics(), world_version=world.version)
+    assert OnlineTrajectoryExecutor(world, cfg).start_trajectory(raw_vgoal).discard_reason == PlanDiscardReason.CANDIDATE_UNCERTIFIED
+
+    t_vstart_small = _make_two_knot(1.0, v0=5e-5)
+    assert not world.certify_trajectory_as_plan_result(t_vstart_small, cfg, require_stationary_start=True).success
+
+    if order == 5:
+        t_agoal_small = _make_two_knot(1.0, a1=5e-5)
+        assert not world.certify_trajectory_as_plan_result(t_agoal_small, cfg).success
+        raw_agoal = PlanResult(trajectory=t_agoal_small, diagnostics=PlanDiagnostics(), world_version=world.version)
+        assert OnlineTrajectoryExecutor(world, cfg).start_trajectory(raw_agoal).discard_reason == PlanDiscardReason.CANDIDATE_UNCERTIFIED
+
+        t_astart_small = _make_two_knot(1.0, a0=5e-5)
+        assert not world.certify_trajectory_as_plan_result(t_astart_small, cfg, require_stationary_start=True).success
 
     # Gate 5: moving start (velocity, plus quintic acceleration).
     v_move = loaded.velocities.copy()
@@ -5396,9 +5437,37 @@ def test_trajectory_json_v1_roundtrip_and_online_executor_certification(panda_sn
     )
     assert not world.certify_trajectory_as_plan_result(t_bad_goal, cfg).success
 
-    # Gate 4: locked/inactive joint drift.
-    sub_group = world.joint_names[1:]  # lock panda_joint1 which moves by +0.35 rad
+    # Gate 4: locked/inactive joint drift (both discrete waypoint drift AND continuous interior spline drift).
+    sub_group = world.joint_names[1:]  # lock panda_joint1
     assert not world.certify_trajectory_as_plan_result(loaded, cfg, group=sub_group).success
+
+    if order == 5:
+        drift_cases = [
+            ("o5_1000s_9e-7", _make_two_knot(1000.0, a0=9e-7, a1=9e-7)),
+            ("o5_40000s_9e-10", _make_two_knot(40000.0, a0=9e-10, a1=9e-10)),
+            ("o5_40000s_antisym", _make_two_knot(40000.0, a0=9e-10, a1=-9e-10)),
+            ("o5_short_acc_spike", _make_two_knot(0.01, v0=9e-10, v1=-9e-10)),
+        ]
+    else:
+        drift_cases = [
+            ("o3_40000s_9e-10", _make_two_knot(40000.0, v0=9e-10, v1=-9e-10)),
+            ("o3_short_vel_spike", _make_two_knot(0.01, p1_delta=5e-10)),
+        ]
+    for label, drift_traj in drift_cases:
+        c_drift = world.certify_trajectory_as_plan_result(drift_traj, cfg, group=sub_group)
+        assert not c_drift.success, f"[{label}] certifier unexpectedly accepted interior locked-joint drift"
+        ex_drift = OnlineTrajectoryExecutor(world, cfg, group=sub_group)
+        pr_drift = PlanResult(trajectory=drift_traj, diagnostics=PlanDiagnostics(), world_version=world.version)
+        st_drift = ex_drift.start_trajectory(pr_drift)
+        assert st_drift.outcome != HandoffOutcome.COMMITTED, f"[{label}] executor unexpectedly committed locked-joint drift"
+        assert st_drift.discard_reason == PlanDiscardReason.CANDIDATE_UNCERTIFIED, f"[{label}] unexpected discard: {st_drift}"
+
+    # Verify a genuinely locked trajectory with exact zero drift passes both certifier and executor.
+    locked_ok_traj = _make_two_knot(1.0)
+    c_lok = world.certify_trajectory_as_plan_result(locked_ok_traj, cfg, group=sub_group)
+    assert c_lok.success, f"genuinely locked trajectory rejected: {c_lok.reason}"
+    ex_lok = OnlineTrajectoryExecutor(world, cfg, group=sub_group)
+    assert ex_lok.start_trajectory(c_lok).outcome == HandoffOutcome.COMMITTED
 
     # Gate 1: out-of-limits position and world obstacle collision.
     p_oob = loaded.positions.copy()

@@ -52,11 +52,11 @@ struct TrajectoryExecutionEligibility {
     bool executable_in_mujoco = false;      // Passed ALL 6 MuJoCo execution gates on matching snapshot
     bool snapshot_matches = false;          // Evaluated against current live snapshot (Ready vs Stale)
     bool dynamics_and_collision_ok = false; // Gate 1: validate_trajectory_on_snapshot()
-    bool timing_valid = false;              // Gate 2: |times[0]| <= 1e-9, strictly increasing, T >= 2, finite
+    bool timing_valid = false;              // Gate 2: |times[0]| <= 1e-12, strictly increasing, T >= 2, finite
     bool joint_mapping_ok = false;          // Gate 3: unique bijective mapping to current robot joints
-    bool inactive_joints_locked = false;    // Gate 4: locked joints constant & zero vel/(quintic) acc
-    bool stationary_start = false;          // Gate 5: max|v(0)| <= 1e-4 (and quintic max|a(0)| <= 1e-4)
-    bool stationary_goal = false;           // Gate 6: max|v(T)| <= 1e-4 (and quintic max|a(T)| <= 1e-4)
+    bool inactive_joints_locked = false;    // Gate 4: locked joints continuously invariant <= 1e-9 on every segment
+    bool stationary_start = false;          // Gate 5: max|v(0)| <= 1e-6 (and quintic max|a(0)| <= 1e-5)
+    bool stationary_goal = false;           // Gate 6: max|v(T)| <= 1e-6 (and quintic max|a(T)| <= 1e-5)
     StrictCCDStatus strict_ccd_status = StrictCCDStatus::Disabled;
     std::string reason;
 };

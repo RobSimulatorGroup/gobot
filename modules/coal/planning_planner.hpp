@@ -266,6 +266,29 @@ TrajectorySampledClearanceNative evaluate_trajectory_sampled_clearance(
     bool verify_original = true,
     const std::atomic<bool>* cancel_flag = nullptr);
 
+struct TrajectoryCertificationOptions {
+    bool allow_zero_duration_segments = false;
+    bool require_matching_spline_order = true;
+    bool require_stationary_start = false;
+    bool require_stationary_goal = false;
+    bool fail_fast = false;
+};
+
+struct TrajectoryCertificationNative {
+    bool ok = false;
+    bool structurally_valid = false;
+    bool cancelled = false;
+    bool timing_valid = false;
+    bool inactive_joints_locked = false;
+    bool stationary_start = false;
+    bool stationary_goal = false;
+    bool dynamics_and_collision_ok = false;
+    StrictCCDResult strict_ccd = StrictCCDResult::NotRun;
+    std::string reason;
+    std::vector<int> bad_segments;
+    std::vector<int> manifold_bad_segments;
+};
+
 // Full continuous certification of an arbitrary cubic/quintic trajectory on a pinned WorldSnapshot:
 // checks continuous position/velocity/acceleration/(quintic jerk) bounds, dense joint limits,
 // convex + original triangle mesh + ESDF clearance, continuous strict_ccd, and manifold constraints.
@@ -276,6 +299,21 @@ TrajectoryValidationNative validate_trajectory_on_snapshot(
     const std::vector<PoseConstraintSpec>* manifold_constraints = nullptr,
     const std::atomic<bool>* cancel_flag = nullptr,
     bool check_bounds = true);
+
+// Unified execution-grade certification shared by OnlineTrajectoryExecutor, Editor eligibility
+// checks, and Python PlanningWorld.certify_trajectory_as_plan_result(). Enforces strict time origin
+// (|t0| <= 1e-12), continuous locked-joint invariance (<= 1e-9 across all spline segments),
+// stationary start/goal tolerances (|v| <= 1e-6, quintic |a| <= 1e-5), and full continuous
+// dynamics/limits/collision/CCD/manifold verification via validate_trajectory_on_snapshot().
+TrajectoryCertificationNative certify_trajectory_on_snapshot(
+    const WorldSnapshot& snap,
+    const TrajectoryNative& traj,
+    const SolverConfigNative& cfg,
+    const std::vector<uint8_t>* active_mask = nullptr,
+    const Eigen::VectorXd* expected_locked_q = nullptr,
+    const std::vector<PoseConstraintSpec>* manifold_constraints = nullptr,
+    const TrajectoryCertificationOptions& opts = {},
+    const std::atomic<bool>* cancel_flag = nullptr);
 
 // Standalone C++ MotionPlanner operating on thread-safe immutable PlanningWorld snapshots.
 // Can be called directly from C++ (e.g. gobot_editor, C++ tests) or via Python bindings.

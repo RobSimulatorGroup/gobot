@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -50,7 +51,21 @@ bool IsExactJsonInt(const Json& v, int* out) {
     if (v.is_boolean() || !v.is_number_integer()) {
         return false;
     }
+    if (v.is_number_unsigned()) {
+        const auto uv = v.get<std::uint64_t>();
+        if (uv > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+            return false;
+        }
+        if (out != nullptr) {
+            *out = static_cast<int>(uv);
+        }
+        return true;
+    }
     const auto iv = v.get<std::int64_t>();
+    if (iv < static_cast<std::int64_t>(std::numeric_limits<int>::min()) ||
+        iv > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
+        return false;
+    }
     if (out != nullptr) {
         *out = static_cast<int>(iv);
     }
@@ -552,146 +567,52 @@ TrajectoryExecutionEligibility EvaluateTrajectoryExecutionEligibility(
         }
     };
 
-    const int T = trajectory.num_waypoints();
-    const int J = snapshot.kin.num_joints();
-    if (T < 2 || J <= 0 || trajectory.num_joints() != J || trajectory.times.size() != T ||
-        trajectory.velocities.rows() != T || trajectory.velocities.cols() != J ||
-        trajectory.accelerations.rows() != T || trajectory.accelerations.cols() != J) {
-        out.reason = "Trajectory has invalid waypoint or joint dimensions.";
-        return out;
-    }
-    if (trajectory.spline_order != 3 && trajectory.spline_order != 5) {
-        out.reason = "Trajectory spline_order must be 3 or 5.";
-        return out;
-    }
-    if (!trajectory.times.allFinite() || !trajectory.positions.allFinite() ||
-        !trajectory.velocities.allFinite() || !trajectory.accelerations.allFinite()) {
-        out.reason = "Trajectory contains non-finite values.";
-        return out;
-    }
-
-    bool strictly_increasing = true;
-    for (int k = 0; k + 1 < T; ++k) {
-        if (!(trajectory.times(k + 1) > trajectory.times(k))) {
-            strictly_increasing = false;
-            set_first_reason("Trajectory timestamps must be strictly increasing (segment " +
-                             std::to_string(k) + ").");
-            break;
-        }
-    }
-    if (!strictly_increasing) {
-        return out;
-    }
-
-    // Structurally valid and inspectable on the timeline.
-    out.valid = true;
-
-    // Gate 2: Time origin |times[0]| <= 1e-9 (monotonicity & finiteness verified above).
-    if (std::abs(trajectory.times(0)) <= 1e-9) {
-        out.timing_valid = true;
-    } else {
-        out.timing_valid = false;
-        char buf[160];
-        std::snprintf(buf, sizeof(buf),
-                      "Trajectory must start at t = 0 (found times[0] = %.6g s).",
-                      trajectory.times(0));
-        set_first_reason(buf);
-    }
-
-    // Gate 3: Joint mapping flag.
-    if (!joint_mapping_ok) {
-        set_first_reason("Trajectory joint mapping does not match the current robot.");
-    }
-
-    // Gate 4: Inactive/locked joint invariance.
-    out.inactive_joints_locked = true;
-    if (static_cast<int>(active_mask.size()) == J) {
-        constexpr double kLockedTol = 1e-6;
-        for (int j = 0; j < J; ++j) {
-            if (active_mask[static_cast<std::size_t>(j)] != 0) {
-                continue;
-            }
-            const double ref_q = (expected_locked_q != nullptr && expected_locked_q->size() == J)
-                    ? (*expected_locked_q)(j)
-                    : trajectory.positions(0, j);
-            const double pos_err = (trajectory.positions.col(j).array() - ref_q).abs().maxCoeff();
-            const double vel_err = trajectory.velocities.col(j).lpNorm<Eigen::Infinity>();
-            const double acc_err = (trajectory.spline_order == 5)
-                    ? trajectory.accelerations.col(j).lpNorm<Eigen::Infinity>()
-                    : 0.0;
-            if (pos_err > kLockedTol || vel_err > kLockedTol || acc_err > kLockedTol) {
-                out.inactive_joints_locked = false;
-                const std::string jlabel = (static_cast<std::size_t>(j) < snapshot.kin.joint_names().size())
-                        ? snapshot.kin.joint_names()[static_cast<std::size_t>(j)]
-                        : ("joint_" + std::to_string(j));
-                char buf[220];
-                std::snprintf(buf, sizeof(buf),
-                              "Inactive/locked joint '%s' drifts along trajectory (pos=%.2e, vel=%.2e, acc=%.2e).",
-                              jlabel.c_str(), pos_err, vel_err, acc_err);
-                set_first_reason(buf);
-                break;
-            }
-        }
-    }
-
-    // Gate 5: Stationary start (Phase B execution gate; moving-start trajectories remain inspectable).
-    constexpr double kEndpointRestTol = 1e-4;
-    {
-        const double v0 = trajectory.velocities.row(0).lpNorm<Eigen::Infinity>();
-        const double a0 = (trajectory.spline_order == 5)
-                ? trajectory.accelerations.row(0).lpNorm<Eigen::Infinity>()
-                : 0.0;
-        out.stationary_start = (v0 <= kEndpointRestTol) && (a0 <= kEndpointRestTol);
-        if (!out.stationary_start) {
-            char buf[220];
-            std::snprintf(buf, sizeof(buf),
-                          "Moving-start trajectory (max |v(0)|=%.2e, |a(0)|=%.2e) can be inspected on the timeline "
-                          "but cannot be directly executed in MuJoCo.",
-                          v0, a0);
-            set_first_reason(buf);
-        }
-    }
-
-    // Gate 6: Stationary goal (required for HoldingGoal handoff).
-    {
-        const double vT = trajectory.velocities.row(T - 1).lpNorm<Eigen::Infinity>();
-        const double aT = (trajectory.spline_order == 5)
-                ? trajectory.accelerations.row(T - 1).lpNorm<Eigen::Infinity>()
-                : 0.0;
-        out.stationary_goal = (vT <= kEndpointRestTol) && (aT <= kEndpointRestTol);
-        if (!out.stationary_goal) {
-            char buf[220];
-            std::snprintf(buf, sizeof(buf),
-                          "Non-stationary goal (max |v(T)|=%.2e, |a(T)|=%.2e) fails HoldingGoal rest requirement.",
-                          vT, aT);
-            set_first_reason(buf);
-        }
-    }
-
-    // Gate 1: Full continuous dynamics bounds, joint limits, collision, and strict CCD on current snapshot.
     try {
-        planning::SolverConfigNative eff_cfg = solver_cfg;
-        eff_cfg.spline_order = trajectory.spline_order;
-        const planning::TrajectoryValidationNative vres = planning::validate_trajectory_on_snapshot(
-                snapshot, trajectory, eff_cfg, nullptr, nullptr, /*check_bounds=*/true);
-        if (vres.strict_ccd == planning::StrictCCDResult::Passed) {
-            out.strict_ccd_status = StrictCCDStatus::Passed;
-        } else if (vres.strict_ccd == planning::StrictCCDResult::Failed) {
-            out.strict_ccd_status = StrictCCDStatus::Failed;
+        planning::TrajectoryCertificationOptions cert_opts;
+        cert_opts.allow_zero_duration_segments = false;
+        cert_opts.require_matching_spline_order = false;
+        cert_opts.require_stationary_start = true;
+        cert_opts.require_stationary_goal = true;
+        cert_opts.fail_fast = false;
+
+        const auto* mask_ptr = active_mask.empty() ? nullptr : &active_mask;
+        const planning::TrajectoryCertificationNative cert = planning::certify_trajectory_on_snapshot(
+                snapshot, trajectory, solver_cfg, mask_ptr, expected_locked_q, nullptr, cert_opts, nullptr);
+
+        out.valid = cert.structurally_valid;
+        if (!cert.structurally_valid) {
+            out.reason = cert.reason.empty() ? "Trajectory is structurally invalid." : cert.reason;
+            return out;
         }
-        out.dynamics_and_collision_ok = vres.ok;
-        if (!vres.ok) {
-            set_first_reason(vres.reason.empty()
-                                     ? "Trajectory failed dynamics or collision certification on current scene."
-                                     : vres.reason);
+
+        out.timing_valid = cert.timing_valid;
+        out.inactive_joints_locked = cert.inactive_joints_locked;
+        out.stationary_start = cert.stationary_start;
+        out.stationary_goal = cert.stationary_goal;
+        out.dynamics_and_collision_ok = cert.dynamics_and_collision_ok;
+
+        if (!solver_cfg.strict_ccd) {
+            out.strict_ccd_status = StrictCCDStatus::Disabled;
+        } else if (cert.strict_ccd == planning::StrictCCDResult::Passed) {
+            out.strict_ccd_status = StrictCCDStatus::Passed;
+        } else if (cert.strict_ccd == planning::StrictCCDResult::Failed) {
+            out.strict_ccd_status = StrictCCDStatus::Failed;
+        } else {
+            out.strict_ccd_status = StrictCCDStatus::NotRun;
+        }
+
+        if (!cert.reason.empty()) {
+            set_first_reason(cert.reason);
+        }
+        if (!joint_mapping_ok) {
+            set_first_reason("Trajectory joint mapping does not match the current robot.");
+        }
+        if (!snapshot_matches) {
+            set_first_reason("Scene or parameters changed; Re-Plan or re-certify required before execution.");
         }
     } catch (const std::exception& ex) {
         out.dynamics_and_collision_ok = false;
         set_first_reason(std::string("Trajectory certification failed: ") + ex.what());
-    }
-
-    if (!snapshot_matches) {
-        set_first_reason("Scene or parameters changed; Re-Plan or re-certify required before execution.");
     }
 
     out.executable_in_mujoco = out.valid &&

@@ -1530,6 +1530,32 @@ TEST(MotionPlanningSession, TrajectoryJsonRoundTripJointPermutationAndEligibilit
         expect_hard_reject("bool_schema_version", write_json_file("bool_ver.gtraj.json", j));
     }
     {
+        // P2-2: 64-bit integers that wrap to 1 / 3 / 5 under unchecked 32-bit int narrowing MUST be rejected.
+        Json j = exported_json;
+        j["schema_version"] = static_cast<std::int64_t>(4294967297LL);
+        expect_hard_reject("overflow_schema_version_pos", write_json_file("ovf_ver_pos.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["schema_version"] = static_cast<std::int64_t>(-4294967295LL);
+        expect_hard_reject("overflow_schema_version_neg", write_json_file("ovf_ver_neg.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["schema_version"] = std::numeric_limits<std::uint64_t>::max();
+        expect_hard_reject("overflow_schema_version_u64max", write_json_file("ovf_ver_u64.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["spline_order"] = static_cast<std::int64_t>(4294967301LL);
+        expect_hard_reject("overflow_spline_order_5", write_json_file("ovf_order_5.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["spline_order"] = static_cast<std::int64_t>(4294967299LL);
+        expect_hard_reject("overflow_spline_order_3", write_json_file("ovf_order_3.gtraj.json", j));
+    }
+    {
         Json j = exported_json;
         j["format"] = "other.format";
         expect_hard_reject("bad_format", write_json_file("bad_fmt.gtraj.json", j));
@@ -1585,15 +1611,70 @@ TEST(MotionPlanningSession, TrajectoryJsonRoundTripJointPermutationAndEligibilit
     importer.Update(root, panda, 1, cmd_stack.GetVersion(), /*is_play_mode=*/false, 0.0);
 
     // 5. Soft eligibility gates: inspectable on timeline, strictly blocked from MuJoCo execution.
-    // Gate 2: Non-zero time origin times[0] = 0.25 s.
-    {
+    // Gate 2: Non-zero time origin (both large 0.25 s and sub-nanosecond-tight 5e-10 s > 1e-12 unified contract).
+    for (const double shift_s : {0.25, 5e-10}) {
         Json j = exported_json;
-        for (auto& tv : j["times"]) tv = tv.get<double>() + 0.25;
-        ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(write_json_file("t0_shift.gtraj.json", j).string(), &io_err))
+        for (auto& tv : j["times"]) tv = tv.get<double>() + shift_s;
+        ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(
+                write_json_file("t0_shift_" + std::to_string(shift_s) + ".gtraj.json", j).string(), &io_err))
                 << io_err;
-        EXPECT_FALSE(importer.IsTrajectoryExecutable());
-        EXPECT_FALSE(importer.GetExecutionEligibility().timing_valid);
-        EXPECT_TRUE(importer.GetExecutionEligibility().valid);
+        EXPECT_FALSE(importer.IsTrajectoryExecutable()) << "shift=" << shift_s;
+        EXPECT_FALSE(importer.GetExecutionEligibility().timing_valid) << "shift=" << shift_s;
+        EXPECT_TRUE(importer.GetExecutionEligibility().valid) << "shift=" << shift_s;
+    }
+
+    // P2-1: Unified endpoint rest tolerances (|v| <= 1e-6, quintic |a| <= 1e-5) match OnlineTrajectoryExecutor.
+    {
+        const auto canon_names = planner.GetPlannedSnapshot()->kin.joint_names();
+        const int J = static_cast<int>(canon_names.size());
+        auto make_rest_traj = [&](int order, double v0, double v1, double a0, double a1) {
+            planning::TrajectoryNative tr;
+            tr.spline_order = order;
+            tr.times = (Eigen::VectorXd(2) << 0.0, 1.0).finished();
+            tr.positions.resize(2, J);
+            tr.positions.row(0) = q_start.transpose();
+            tr.positions.row(1) = q_start.transpose();
+            tr.velocities = planning::RowMatrixXd::Zero(2, J);
+            tr.accelerations = planning::RowMatrixXd::Zero(2, J);
+            tr.velocities(0, 0) = v0;
+            tr.velocities(1, 0) = v1;
+            tr.accelerations(0, 0) = a0;
+            tr.accelerations(1, 0) = a1;
+            return tr;
+        };
+        // Goal velocity 5e-5 rad/s (> 1e-6, < old 1e-4) must fail stationary_goal on both order 3 and 5.
+        for (int order : {3, 5}) {
+            const auto p_vg = tmp_dir / ("tol_vgoal_o" + std::to_string(order) + ".gtraj.json");
+            ASSERT_TRUE(WriteTrajectoryJsonFile(p_vg.string(), make_rest_traj(order, 0.0, 5e-5, 0.0, 0.0),
+                                                bridge.GetRobotName(), canon_names, {}, &io_err)) << io_err;
+            ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(p_vg.string(), &io_err)) << io_err;
+            EXPECT_TRUE(importer.GetExecutionEligibility().dynamics_and_collision_ok) << "order=" << order;
+            EXPECT_FALSE(importer.GetExecutionEligibility().stationary_goal) << "order=" << order;
+            EXPECT_FALSE(importer.IsTrajectoryExecutable()) << "order=" << order;
+
+            const auto p_vs = tmp_dir / ("tol_vstart_o" + std::to_string(order) + ".gtraj.json");
+            ASSERT_TRUE(WriteTrajectoryJsonFile(p_vs.string(), make_rest_traj(order, 5e-5, 0.0, 0.0, 0.0),
+                                                bridge.GetRobotName(), canon_names, {}, &io_err)) << io_err;
+            ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(p_vs.string(), &io_err)) << io_err;
+            EXPECT_FALSE(importer.GetExecutionEligibility().stationary_start) << "order=" << order;
+            EXPECT_FALSE(importer.IsTrajectoryExecutable()) << "order=" << order;
+        }
+        // Order-5 goal/start acceleration 5e-5 rad/s^2 (> 1e-5, < old 1e-4) must fail stationary_goal/start.
+        {
+            const auto p_ag = tmp_dir / "tol_agoal_o5.gtraj.json";
+            ASSERT_TRUE(WriteTrajectoryJsonFile(p_ag.string(), make_rest_traj(5, 0.0, 0.0, 0.0, 5e-5),
+                                                bridge.GetRobotName(), canon_names, {}, &io_err)) << io_err;
+            ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(p_ag.string(), &io_err)) << io_err;
+            EXPECT_FALSE(importer.GetExecutionEligibility().stationary_goal);
+            EXPECT_FALSE(importer.IsTrajectoryExecutable());
+
+            const auto p_as = tmp_dir / "tol_astart_o5.gtraj.json";
+            ASSERT_TRUE(WriteTrajectoryJsonFile(p_as.string(), make_rest_traj(5, 0.0, 0.0, 5e-5, 0.0),
+                                                bridge.GetRobotName(), canon_names, {}, &io_err)) << io_err;
+            ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(p_as.string(), &io_err)) << io_err;
+            EXPECT_FALSE(importer.GetExecutionEligibility().stationary_start);
+            EXPECT_FALSE(importer.IsTrajectoryExecutable());
+        }
     }
 
     // Gate 5: Dynamically-feasible moving-start trajectory (exact suffix slice at 25% of duration) ->
@@ -1660,6 +1741,43 @@ TEST(MotionPlanningSession, TrajectoryJsonRoundTripJointPermutationAndEligibilit
         ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(exported_path.string(), &io_err)) << io_err;
         EXPECT_FALSE(importer.GetExecutionEligibility().inactive_joints_locked);
         EXPECT_FALSE(importer.IsTrajectoryExecutable());
+
+        // P1: Continuous locked-joint drift on long segments even when endpoint derivatives are <= 9e-10!
+        // Lock joint 0 (panda_joint1) and inject interior quintic & cubic Hermite excursions.
+        {
+            const auto canon_names = planner.GetPlannedSnapshot()->kin.joint_names();
+            const int J = static_cast<int>(canon_names.size());
+            auto make_drift = [&](int order, double dur, double v0, double v1, double a0, double a1) {
+                planning::TrajectoryNative tr;
+                tr.spline_order = order;
+                tr.times = (Eigen::VectorXd(2) << 0.0, dur).finished();
+                tr.positions.resize(2, J);
+                tr.positions.row(0) = q_start.transpose();
+                tr.positions.row(1) = q_start.transpose();
+                tr.velocities = planning::RowMatrixXd::Zero(2, J);
+                tr.accelerations = planning::RowMatrixXd::Zero(2, J);
+                tr.velocities(0, 0) = v0;
+                tr.velocities(1, 0) = v1;
+                tr.accelerations(0, 0) = a0;
+                tr.accelerations(1, 0) = a1;
+                return tr;
+            };
+            const auto p_o5 = tmp_dir / "locked_drift_o5_40000s.gtraj.json";
+            ASSERT_TRUE(WriteTrajectoryJsonFile(
+                    p_o5.string(), make_drift(5, 40000.0, 0.0, 0.0, 9e-10, 9e-10),
+                    bridge.GetRobotName(), canon_names, {}, &io_err)) << io_err;
+            ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(p_o5.string(), &io_err)) << io_err;
+            EXPECT_FALSE(importer.GetExecutionEligibility().inactive_joints_locked);
+            EXPECT_FALSE(importer.IsTrajectoryExecutable());
+
+            const auto p_o3 = tmp_dir / "locked_drift_o3_40000s.gtraj.json";
+            ASSERT_TRUE(WriteTrajectoryJsonFile(
+                    p_o3.string(), make_drift(3, 40000.0, 9e-10, -9e-10, 0.0, 0.0),
+                    bridge.GetRobotName(), canon_names, {}, &io_err)) << io_err;
+            ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(p_o3.string(), &io_err)) << io_err;
+            EXPECT_FALSE(importer.GetExecutionEligibility().inactive_joints_locked);
+            EXPECT_FALSE(importer.IsTrajectoryExecutable());
+        }
 
         // Locking joint 6 (which stays stationary in a straight move? Check via RevalidateExecutionEligibility
         // with mismatched expected_locked_q on a truly constant joint).
