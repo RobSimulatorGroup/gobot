@@ -52,12 +52,6 @@ protected:
         std::filesystem::create_directories(project_path);
         std::ofstream(project_path / "gobot.py")
                 << "raise RuntimeError('project gobot.py must not shadow the engine package')\n";
-        setenv("GOBOT_SCENE_PLAY_SESSION_COUNTS",
-               (project_path / "scripts" / "counts.txt").string().c_str(),
-               1);
-        setenv("GOBOT_SCENE_PLAY_SESSION_ROOT_LOOKUP",
-               (project_path / "scripts" / "root_lookup.txt").string().c_str(),
-               1);
         ASSERT_TRUE(project_settings->SetProjectPath(project_path.string()));
         tree = gobot::SceneTree::New<gobot::SceneTree>();
         tree->Initialize();
@@ -130,39 +124,40 @@ class Script(gobot.NodeScript):
 TEST_F(TestScenePlaySession, node_scripts_run_only_inside_play_session) {
     auto script = MakeScript("scripts/session_counter.py", R"PY(
 import gobot
-import os
 import pathlib
 
-COUNTS = pathlib.Path(os.environ["GOBOT_SCENE_PLAY_SESSION_COUNTS"])
-
-def _read():
-    if not COUNTS.exists():
-        return [0, 0, 0, 0]
-    return [int(item) for item in COUNTS.read_text().strip().split(",")]
-
-def _write(values):
-    COUNTS.write_text(",".join(str(item) for item in values))
-
 class Script(gobot.NodeScript):
+    def _counts_path(self):
+        return pathlib.Path(self.context.project_path) / "scripts" / "counts.txt"
+
+    def _read(self):
+        path = self._counts_path()
+        if not path.exists():
+            return [0, 0, 0, 0]
+        return [int(item) for item in path.read_text().strip().split(",")]
+
+    def _write(self, values):
+        self._counts_path().write_text(",".join(str(item) for item in values))
+
     def _ready(self):
-        values = _read()
+        values = self._read()
         values[0] += 1
-        _write(values)
+        self._write(values)
 
     def _process(self, delta):
-        values = _read()
+        values = self._read()
         values[1] += 1
-        _write(values)
+        self._write(values)
 
     def _physics_process(self, delta):
-        values = _read()
+        values = self._read()
         values[2] += 1
-        _write(values)
+        self._write(values)
 
     def _exit_tree(self):
-        values = _read()
+        values = self._read()
         values[3] += 1
-        _write(values)
+        self._write(values)
 )PY");
 
     auto* child = gobot::Object::New<gobot::Node>();
@@ -593,16 +588,14 @@ class Script(gobot.NodeScript):
 TEST_F(TestScenePlaySession, node_script_root_handle_uses_live_external_context) {
     auto script = MakeScript("scripts/root_lookup.py", R"PY(
 import gobot
-import os
 import pathlib
-
-RESULT = pathlib.Path(os.environ["GOBOT_SCENE_PLAY_SESSION_ROOT_LOOKUP"])
 
 class Script(gobot.NodeScript):
     def _ready(self):
         root = self.get_root()
         robot = root.find("robot")
-        RESULT.write_text(f"{root.name}:{robot.name}")
+        result = pathlib.Path(self.context.project_path) / "scripts" / "root_lookup.txt"
+        result.write_text(f"{root.name}:{robot.name}")
 )PY");
 
     auto* robot = gobot::Object::New<gobot::Node>();
