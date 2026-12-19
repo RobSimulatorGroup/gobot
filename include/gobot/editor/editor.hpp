@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 
+#include "gobot/editor/scene_play_session.hpp"
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/node_path.hpp"
 #include "gobot/scene/imgui_node.hpp"
@@ -32,8 +33,6 @@ class ResourcePanel;
 class PythonPanel;
 class SceneEditorPanel;
 class ProjectHookRunner;
-class ScenePlaySession;
-enum class ScenePlayResetResult;
 class SceneTree;
 class PlanningSceneBridge;
 class InteractiveIKGhostSession;
@@ -180,9 +179,13 @@ public:
 
     [[nodiscard]] std::string GetSceneViewTitle() const;
 
-    bool StartScenePlaySession();
+    bool StartScenePlaySession(ScenePlayStartOptions options = {});
 
-    bool PlayScene();
+    bool PlayScene(ScenePlayStartOptions options = {});
+
+    [[nodiscard]] const ScenePlayStartOptions& GetActivePlayStartOptions() const {
+        return active_play_start_options_;
+    }
 
     bool PauseScene();
 
@@ -346,6 +349,8 @@ private:
     bool pending_deferred_play_reset_{false};
     bool pending_reset_was_paused_{false};
     std::vector<std::optional<NodePath>> pending_reset_selection_paths_;
+    ScenePlayStartOptions active_play_start_options_{};
+    ScenePlayStartOptions pending_reset_start_options_{};
     bool pending_quit_request_{false};
     bool request_scene_viewer_focus_{true};
     bool request_python_panel_focus_{false};

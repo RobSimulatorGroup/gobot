@@ -20,6 +20,8 @@ inline std::shared_ptr<const SimulationStateFrame> CaptureContactStateFrame(
     }
     auto frame = std::make_shared<SimulationStateFrame>();
     frame->epoch = snapshot.epoch;
+    frame->has_full_physics_state = false;
+    frame->has_contact_state = true;
     if (!snapshot.clocks.empty()) {
         frame->tick = snapshot.clocks.front().tick;
         frame->simulation_time = snapshot.clocks.front().time;

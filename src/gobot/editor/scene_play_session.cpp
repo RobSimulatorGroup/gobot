@@ -151,7 +151,9 @@ struct BoolResetGuard {
 
 } // namespace
 
-bool ScenePlaySession::Start(Node* edited_scene_root, EngineContext* context) {
+bool ScenePlaySession::Start(Node* edited_scene_root,
+                             EngineContext* context,
+                             ScenePlayStartOptions options) {
     if (running_) {
         return true;
     }
@@ -169,6 +171,8 @@ bool ScenePlaySession::Start(Node* edited_scene_root, EngineContext* context) {
     pending_reset_ = false;
     pending_reset_edited_root_id_ = ObjectID{};
     pending_reset_context_ = nullptr;
+    pending_reset_options_ = {};
+    active_start_options_ = options;
     last_error_.clear();
     edited_scene_root_ = edited_scene_root;
     context_ = context;
@@ -177,12 +181,14 @@ bool ScenePlaySession::Start(Node* edited_scene_root, EngineContext* context) {
         last_error_ = "Cannot start scene play session: scene root is null.";
         LOG_ERROR("{}", last_error_);
         context_ = nullptr;
+        active_start_options_ = {};
         return false;
     }
 
     if (!CreateRuntimeScene(edited_scene_root_)) {
         edited_scene_root_ = nullptr;
         context_ = nullptr;
+        active_start_options_ = {};
         return false;
     }
     if (pending_stop_ || pending_reset_) {
@@ -194,13 +200,15 @@ bool ScenePlaySession::Start(Node* edited_scene_root, EngineContext* context) {
     python::PythonScriptRunner::SetSceneScriptContext(context_);
     python::PythonScriptRunner::SetSceneScriptRoot(runtime_root_, runtime_scene_epoch_);
 
-    if (!AttachNodeScriptsRecursive(runtime_root_) || pending_stop_ || pending_reset_) {
-        if (pending_reset_ && last_error_.empty()) {
-            last_error_ = "Cannot reset scene play session while starting.";
-            LOG_ERROR("{}", last_error_);
+    if (active_start_options_.run_node_scripts) {
+        if (!AttachNodeScriptsRecursive(runtime_root_) || pending_stop_ || pending_reset_) {
+            if (pending_reset_ && last_error_.empty()) {
+                last_error_ = "Cannot reset scene play session while starting.";
+                LOG_ERROR("{}", last_error_);
+            }
+            TeardownSession(false);
+            return false;
         }
-        TeardownSession(false);
-        return false;
     }
 
     if (!ApplyDeclaredPlayBackend() || pending_stop_ || pending_reset_) {
@@ -212,8 +220,8 @@ bool ScenePlaySession::Start(Node* edited_scene_root, EngineContext* context) {
         return false;
     }
 
-    bool ready_ok = false;
-    {
+    bool ready_ok = true;
+    if (active_start_options_.run_node_scripts) {
         ++dispatch_depth_;
         ready_ok = NotifyScripts(NotificationType::Ready, 0.0);
         --dispatch_depth_;
@@ -241,6 +249,7 @@ void ScenePlaySession::Stop() {
         pending_reset_ = false;
         pending_reset_edited_root_id_ = ObjectID{};
         pending_reset_context_ = nullptr;
+        pending_reset_options_ = {};
         running_ = false;
         return;
     }
@@ -263,6 +272,7 @@ ScenePlayResetResult ScenePlaySession::ResetWithStatus(Node* edited_scene_root, 
         pending_stop_ = false;
         pending_reset_edited_root_id_ = ObjectID{};
         pending_reset_context_ = nullptr;
+        pending_reset_options_ = {};
         running_ = false;
         return ScenePlayResetResult::Failed;
     }
@@ -272,11 +282,13 @@ ScenePlayResetResult ScenePlaySession::ResetWithStatus(Node* edited_scene_root, 
         pending_reset_edited_root_id_ =
                 edited_scene_root != nullptr ? edited_scene_root->GetInstanceId() : ObjectID{};
         pending_reset_context_ = context;
+        pending_reset_options_ = active_start_options_;
         running_ = false;
         return ScenePlayResetResult::Deferred;
     }
+    const ScenePlayStartOptions saved_options = active_start_options_;
     Stop();
-    return Start(edited_scene_root, context)
+    return Start(edited_scene_root, context, saved_options)
                    ? ScenePlayResetResult::Completed
                    : ScenePlayResetResult::Failed;
 }
@@ -298,6 +310,7 @@ void ScenePlaySession::TeardownSession(bool call_exit_tree) {
     pending_reset_ = false;
     pending_reset_edited_root_id_ = ObjectID{};
     pending_reset_context_ = nullptr;
+    pending_reset_options_ = {};
 
     runtime_root_ = GetRuntimeRoot();
     runtime_tree_ = GetRuntimeTree();
@@ -326,6 +339,7 @@ void ScenePlaySession::TeardownSession(bool call_exit_tree) {
     edited_scene_root_ = nullptr;
     context_ = nullptr;
     runtime_scene_epoch_ = 0;
+    active_start_options_ = {};
 }
 
 void ScenePlaySession::FlushPendingLifecycleAction() {
@@ -335,16 +349,18 @@ void ScenePlaySession::FlushPendingLifecycleAction() {
     if (pending_reset_) {
         const ObjectID target_root_id = pending_reset_edited_root_id_;
         EngineContext* target_context = pending_reset_context_;
+        const ScenePlayStartOptions target_options = pending_reset_options_;
         pending_reset_ = false;
         pending_stop_ = false;
         pending_reset_edited_root_id_ = ObjectID{};
         pending_reset_context_ = nullptr;
+        pending_reset_options_ = {};
 
         TeardownSession(true);
         Node* target_root = target_root_id == ObjectID{}
                                     ? nullptr
                                     : Object::PointerCastTo<Node>(ObjectDB::GetInstance(target_root_id));
-        Start(target_root, target_context);
+        Start(target_root, target_context, target_options);
         return;
     }
     if (pending_stop_) {
@@ -376,7 +392,9 @@ void ScenePlaySession::NotifyProcess(double delta_time) {
     if (!running_ || pending_stop_ || pending_reset_ || session_generation_ != start_gen) {
         return;
     }
-    NotifyScripts(NotificationType::Process, delta_time);
+    if (active_start_options_.run_node_scripts) {
+        NotifyScripts(NotificationType::Process, delta_time);
+    }
 }
 
 void ScenePlaySession::NotifyPhysicsProcess(double delta_time) {
@@ -401,7 +419,9 @@ void ScenePlaySession::NotifyPhysicsProcess(double delta_time) {
     if (!running_ || pending_stop_ || pending_reset_ || session_generation_ != start_gen) {
         return;
     }
-    NotifyScripts(NotificationType::PhysicsProcess, delta_time);
+    if (active_start_options_.run_node_scripts) {
+        NotifyScripts(NotificationType::PhysicsProcess, delta_time);
+    }
 }
 
 bool ScenePlaySession::CreateRuntimeScene(Node* edited_scene_root) {
@@ -735,33 +755,38 @@ bool ScenePlaySession::ApplyDeclaredPlayBackend() {
     restored_backend_type_.reset();
     std::optional<PhysicsBackendType> declared_backend;
     std::string declared_node_name;
+    const bool from_start_options = active_start_options_.override_backend.has_value();
 
-    for (ObjectID node_id : script_nodes_) {
-        Node* node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(node_id));
-        if (node == nullptr) {
-            continue;
-        }
-        std::optional<PhysicsBackendType> node_backend;
-        python::PythonExecutionResult result =
-                python::PythonScriptRunner::GetSceneScriptPlayBackend(node, &node_backend);
-        if (!result.ok) {
-            last_error_ = "Python node script play_backend query failed on '" + node->GetName() +
-                          "': " + result.error;
-            LOG_ERROR("{}", last_error_);
-            return false;
-        }
-        if (!node_backend.has_value()) {
-            continue;
-        }
-        if (declared_backend.has_value() && *declared_backend != *node_backend) {
-            last_error_ = "Conflicting script play_backend declarations between '" +
-                          declared_node_name + "' and '" + node->GetName() + "'.";
-            LOG_ERROR("{}", last_error_);
-            return false;
-        }
-        if (!declared_backend.has_value()) {
-            declared_backend = node_backend;
-            declared_node_name = node->GetName();
+    if (from_start_options) {
+        declared_backend = active_start_options_.override_backend;
+    } else if (active_start_options_.run_node_scripts) {
+        for (ObjectID node_id : script_nodes_) {
+            Node* node = Object::PointerCastTo<Node>(ObjectDB::GetInstance(node_id));
+            if (node == nullptr) {
+                continue;
+            }
+            std::optional<PhysicsBackendType> node_backend;
+            python::PythonExecutionResult result =
+                    python::PythonScriptRunner::GetSceneScriptPlayBackend(node, &node_backend);
+            if (!result.ok) {
+                last_error_ = "Python node script play_backend query failed on '" + node->GetName() +
+                              "': " + result.error;
+                LOG_ERROR("{}", last_error_);
+                return false;
+            }
+            if (!node_backend.has_value()) {
+                continue;
+            }
+            if (declared_backend.has_value() && *declared_backend != *node_backend) {
+                last_error_ = "Conflicting script play_backend declarations between '" +
+                              declared_node_name + "' and '" + node->GetName() + "'.";
+                LOG_ERROR("{}", last_error_);
+                return false;
+            }
+            if (!declared_backend.has_value()) {
+                declared_backend = node_backend;
+                declared_node_name = node->GetName();
+            }
         }
     }
 
@@ -771,8 +796,10 @@ bool ScenePlaySession::ApplyDeclaredPlayBackend() {
     }
 
     if (!PhysicsServer::IsBackendAvailable(*declared_backend)) {
-        last_error_ = "Declared script play_backend on '" + declared_node_name +
-                      "' is not available.";
+        last_error_ = from_start_options
+                              ? "Requested play override_backend is not available."
+                              : "Declared script play_backend on '" + declared_node_name +
+                                        "' is not available.";
         LOG_ERROR("{}", last_error_);
         return false;
     }
@@ -782,7 +809,9 @@ bool ScenePlaySession::ApplyDeclaredPlayBackend() {
         return true;
     }
     if (simulation->IsWorkerRetiring()) {
-        last_error_ = "Cannot switch to declared script play_backend while previous physics worker is still stopping.";
+        last_error_ = from_start_options
+                              ? "Cannot switch to play override_backend while previous physics worker is still stopping."
+                              : "Cannot switch to declared script play_backend while previous physics worker is still stopping.";
         LOG_ERROR("{}", last_error_);
         return false;
     }

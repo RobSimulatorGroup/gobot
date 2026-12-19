@@ -424,6 +424,155 @@ bool SimulationServer::IsPaused() const {
 
 void SimulationServer::SetPaused(bool paused) {
     paused_ = paused;
+    if (paused_) {
+        accumulator_ = 0.0;
+    }
+}
+
+SimulationServer::FixedStepCompletedCallbackId SimulationServer::SetFixedStepCompletedCallback(
+        FixedStepCompletedCallback callback,
+        bool bind_to_current_epoch) {
+    if (!callback) {
+        ClearFixedStepCompletedCallback();
+        return 0;
+    }
+    FixedStepCompletedCallbackId id = next_fixed_step_completed_callback_id_++;
+    if (id == 0) {
+        id = next_fixed_step_completed_callback_id_++;
+    }
+    fixed_step_completed_callback_ = std::move(callback);
+    fixed_step_completed_callback_id_ = id;
+    if (bind_to_current_epoch) {
+        fixed_step_completed_bound_epoch_ = session_clock_epoch_;
+    } else {
+        fixed_step_completed_bound_epoch_.reset();
+    }
+    return id;
+}
+
+bool SimulationServer::ClearFixedStepCompletedCallback(FixedStepCompletedCallbackId callback_id) {
+    if (callback_id == 0 || fixed_step_completed_callback_id_ != callback_id) {
+        return false;
+    }
+    ClearFixedStepCompletedCallback();
+    return true;
+}
+
+void SimulationServer::ClearFixedStepCompletedCallback() {
+    fixed_step_completed_callback_ = nullptr;
+    fixed_step_completed_callback_id_ = 0;
+    fixed_step_completed_bound_epoch_.reset();
+}
+
+bool SimulationServer::HasActiveFixedStepCompletedCallback() const {
+    if (!fixed_step_completed_callback_) {
+        return false;
+    }
+    if (fixed_step_completed_bound_epoch_.has_value() &&
+        *fixed_step_completed_bound_epoch_ != session_clock_epoch_) {
+        return false;
+    }
+    return true;
+}
+
+std::shared_ptr<const SimulationStateFrame> SimulationServer::CaptureCompletedExternalStateFrame(
+        const Ref<ExternalSimulationDriver>& driver,
+        std::uint64_t expected_epoch,
+        std::uint64_t expected_tick,
+        RealType expected_time,
+        const PhysicsStepResult& step_result) const {
+    std::shared_ptr<const SimulationStateFrame> driver_frame;
+    if (driver.IsValid()) {
+        try {
+            driver_frame = driver->CaptureStateFrame();
+        } catch (const std::exception& error) {
+            LOG_WARN("External driver CaptureStateFrame threw after completed step: {}", error.what());
+        } catch (...) {
+            LOG_WARN("External driver CaptureStateFrame threw an unknown exception after completed step.");
+        }
+    }
+
+    auto make_clock_only_frame = [&]() {
+        auto frame = std::make_shared<SimulationStateFrame>();
+        frame->epoch = expected_epoch;
+        frame->tick = expected_tick;
+        frame->simulation_time = expected_time;
+        frame->step = step_result;
+        frame->has_full_physics_state = false;
+        frame->has_contact_state = false;
+        return std::shared_ptr<const SimulationStateFrame>(std::move(frame));
+    };
+
+    if (!driver_frame) {
+        return make_clock_only_frame();
+    }
+
+    // Reject state frames whose explicit epoch or tick disagrees with the completed step.
+    if ((driver_frame->epoch != 0 && driver_frame->epoch != expected_epoch) ||
+        (driver_frame->tick != 0 && driver_frame->tick != expected_tick)) {
+        return make_clock_only_frame();
+    }
+
+    if (driver_frame->epoch == expected_epoch &&
+        driver_frame->tick == expected_tick &&
+        driver_frame->simulation_time == expected_time &&
+        driver_frame->step.completed == step_result.completed &&
+        driver_frame->step.state_valid == step_result.state_valid) {
+        return driver_frame;
+    }
+
+    auto normalized = std::make_shared<SimulationStateFrame>();
+    normalized->epoch = expected_epoch;
+    normalized->tick = expected_tick;
+    normalized->simulation_time = expected_time;
+    normalized->step = step_result;
+    normalized->state = driver_frame->state;
+    normalized->has_full_physics_state = driver_frame->has_full_physics_state;
+    normalized->has_contact_state = driver_frame->has_contact_state;
+    return normalized;
+}
+
+void SimulationServer::NotifyFixedStepCompleted(
+        const std::shared_ptr<const SimulationStateFrame>& frame) {
+    if (!fixed_step_completed_callback_) {
+        return;
+    }
+    if (fixed_step_completed_bound_epoch_.has_value() &&
+        *fixed_step_completed_bound_epoch_ != session_clock_epoch_) {
+        ClearFixedStepCompletedCallback();
+        return;
+    }
+    if (!frame || frame->epoch != session_clock_epoch_) {
+        return;
+    }
+
+    const std::uint64_t callback_epoch = session_clock_epoch_;
+    const FixedStepCompletedCallback callback = fixed_step_completed_callback_;
+
+    struct CompletedDispatchGuard {
+        int& depth;
+        explicit CompletedDispatchGuard(int& d) : depth(d) { ++depth; }
+        ~CompletedDispatchGuard() { --depth; }
+    } guard(completed_callback_dispatch_depth_);
+
+    try {
+        GOBOT_PROFILE_ZONE("SimulationServer::FixedStepCompletedCallback");
+        callback(frame);
+    } catch (const std::exception& error) {
+        if (session_clock_epoch_ == callback_epoch) {
+            SetLastError(error.what());
+            LatchFailure("fixed step completed callback");
+        } else {
+            LOG_ERROR("FixedStepCompleted callback threw after switching simulation session: {}", error.what());
+        }
+    } catch (...) {
+        if (session_clock_epoch_ == callback_epoch) {
+            SetLastError("Simulation fixed step completed callback threw an unknown exception.");
+            LatchFailure("fixed step completed callback");
+        } else {
+            LOG_ERROR("FixedStepCompleted callback threw an unknown exception after switching simulation session.");
+        }
+    }
 }
 
 bool SimulationServer::IsFaulted() const {
@@ -826,6 +975,10 @@ bool SimulationServer::StepOnce() {
 }
 
 bool SimulationServer::StepOnce(const FixedStepCallback& fixed_step_callback) {
+    if (completed_callback_dispatch_depth_ > 0) {
+        SetLastError("Cannot recursively step simulation from inside a fixed-step completed callback.");
+        return false;
+    }
     if (dynamic_pointer_cast<QueuedPhysicsWorld>(world_).IsValid() ||
         (external_driver_.IsValid() && external_driver_->IsAsynchronous())) {
         SetLastError("Use RequestStep for asynchronous playback; StepOnce remains a synchronous headless API.");
@@ -838,6 +991,9 @@ bool SimulationServer::StepOnce(const FixedStepCallback& fixed_step_callback) {
     const std::uint64_t step_epoch = session_clock_epoch_;
     const FixedStepResult result = StepFixed(
             fixed_step_callback ? &fixed_step_callback : nullptr);
+    if (result.post_step_session_changed) {
+        return true;
+    }
     if (result.session_changed || session_clock_epoch_ != step_epoch) {
         if (session_clock_epoch_ == step_epoch) {
             ResetClock();
@@ -865,6 +1021,10 @@ int SimulationServer::Step(RealType delta_time) {
 }
 
 int SimulationServer::Step(RealType delta_time, const FixedStepCallback& fixed_step_callback) {
+    if (completed_callback_dispatch_depth_ > 0) {
+        SetLastError("Cannot recursively step simulation from inside a fixed-step completed callback.");
+        return 0;
+    }
     if (dynamic_pointer_cast<QueuedPhysicsWorld>(world_).IsValid() ||
         (external_driver_.IsValid() && external_driver_->IsAsynchronous())) {
         return AdvanceRealtime(delta_time, fixed_step_callback);
@@ -883,6 +1043,7 @@ int SimulationServer::Step(RealType delta_time, const FixedStepCallback& fixed_s
 
     if (faulted_) {
         paused_ = true;
+        accumulator_ = 0.0;
         last_step_count_ = 0;
         return 0;
     }
@@ -897,10 +1058,18 @@ int SimulationServer::Step(RealType delta_time, const FixedStepCallback& fixed_s
     accumulator_ += delta_time * time_scale_;
 
     int steps = 0;
-    while (accumulator_ + CMP_EPSILON >= physics_world_settings_.fixed_time_step && steps < max_sub_steps_) {
+    while (!paused_ && !faulted_ &&
+           accumulator_ + CMP_EPSILON >= physics_world_settings_.fixed_time_step &&
+           steps < max_sub_steps_) {
         const RealType fixed_delta = physics_world_settings_.fixed_time_step;
         const FixedStepResult result = StepFixed(
                 fixed_step_callback ? &fixed_step_callback : nullptr);
+        if (result.post_step_session_changed) {
+            if (result.advanced) {
+                ++steps;
+            }
+            return steps;
+        }
         if (result.session_changed || session_clock_epoch_ != step_epoch) {
             if (session_clock_epoch_ == step_epoch) {
                 ResetClock();
@@ -908,7 +1077,7 @@ int SimulationServer::Step(RealType delta_time, const FixedStepCallback& fixed_s
             return 0;
         }
         if (result.advanced) {
-            accumulator_ -= fixed_delta;
+            accumulator_ = std::max<RealType>(0.0, accumulator_ - fixed_delta);
             ++steps;
         }
         if (!result.succeeded) {
@@ -918,11 +1087,13 @@ int SimulationServer::Step(RealType delta_time, const FixedStepCallback& fixed_s
         }
     }
 
-    if (steps == max_sub_steps_ && accumulator_ >= physics_world_settings_.fixed_time_step) {
+    if (paused_ || faulted_) {
+        accumulator_ = 0.0;
+    } else if (steps == max_sub_steps_ && accumulator_ >= physics_world_settings_.fixed_time_step) {
         accumulator_ = 0.0;
     }
 
-    if (steps > 0) {
+    if (steps > 0 && !faulted_) {
         last_error_.clear();
     }
 
@@ -992,6 +1163,10 @@ bool SimulationServer::AttachWorker() {
 }
 
 int SimulationServer::PollWorker() {
+    if (completed_callback_dispatch_depth_ > 0) {
+        SetLastError("Cannot recursively poll simulation worker from inside a fixed-step completed callback.");
+        return 0;
+    }
     if (external_driver_.IsValid() && external_driver_->IsAsynchronous()) return PollExternalWorker();
     if (!worker_) return 0;
     auto completion = worker_->Poll();
@@ -1040,10 +1215,17 @@ int SimulationServer::PollWorker() {
     if (completion->operation == SimulationWorker::Operation::CaptureCheckpoint) {
         completed_checkpoint_ = std::move(completion->checkpoint);
     }
+    if (advanced > 0 && HasActiveFixedStepCompletedCallback()) {
+        NotifyFixedStepCompleted(frame);
+    }
     return advanced;
 }
 
 int SimulationServer::PollExternalWorker() {
+    if (completed_callback_dispatch_depth_ > 0) {
+        SetLastError("Cannot recursively poll external simulation worker from inside a fixed-step completed callback.");
+        return 0;
+    }
     const auto driver = external_driver_;
     const auto token = external_session_token_;
     const auto epoch = session_clock_epoch_;
@@ -1111,16 +1293,27 @@ int SimulationServer::PollExternalWorker() {
     if (!step.completed || !step.state_valid) {
         SetLastError(step.error.empty() ? "Asynchronous provider failed." : step.error);
         LatchFailure("asynchronous provider");
+        return advanced;
+    }
+    if (advanced > 0 && HasActiveFixedStepCompletedCallback()) {
+        const auto completed_frame = CaptureCompletedExternalStateFrame(
+                driver, epoch, frame_count_, simulation_time_, last_physics_step_result_);
+        NotifyFixedStepCompleted(completed_frame);
     }
     return advanced;
 }
 
 int SimulationServer::AdvanceRealtime(RealType delta_time, const FixedStepCallback& callback) {
+    if (completed_callback_dispatch_depth_ > 0) {
+        SetLastError("Cannot recursively advance simulation from inside a fixed-step completed callback.");
+        return 0;
+    }
     const bool external_async = external_driver_.IsValid() && external_driver_->IsAsynchronous();
     if (!dynamic_pointer_cast<QueuedPhysicsWorld>(world_).IsValid() && !external_async) return Step(delta_time, callback);
     const auto epoch = session_clock_epoch_;
-    last_step_count_ = PollWorker();
-    if (epoch != session_clock_epoch_) return last_step_count_;
+    const int polled = PollWorker();
+    if (epoch != session_clock_epoch_) return polled;
+    last_step_count_ = polled;
     if (!std::isfinite(delta_time)) {
         SetLastError("Simulation frame delta must be finite.");
         LatchFailure("frame step");
@@ -1137,6 +1330,10 @@ int SimulationServer::AdvanceRealtime(RealType delta_time, const FixedStepCallba
 }
 
 bool SimulationServer::RequestStep(const FixedStepCallback& callback) {
+    if (completed_callback_dispatch_depth_ > 0) {
+        SetLastError("Cannot recursively request a simulation step from inside a fixed-step completed callback.");
+        return false;
+    }
     if (external_driver_.IsValid() && external_driver_->IsAsynchronous()) {
         const auto driver = external_driver_;
         const auto token = external_session_token_;
@@ -1590,6 +1787,24 @@ SimulationServer::FixedStepResult SimulationServer::StepFixed(
             }
         }
     }
+    if (HasActiveFixedStepCompletedCallback()) {
+        std::shared_ptr<const SimulationStateFrame> completed_frame =
+                active_external_driver.IsValid()
+                        ? CaptureCompletedExternalStateFrame(
+                                  active_external_driver,
+                                  active_epoch,
+                                  frame_count_,
+                                  simulation_time_,
+                                  last_physics_step_result_)
+                        : CaptureStateFrame();
+        NotifyFixedStepCompleted(completed_frame);
+        if (!session_is_current()) {
+            return {.succeeded = true, .advanced = true, .post_step_session_changed = true};
+        }
+        if (faulted_) {
+            return {.succeeded = false, .advanced = true};
+        }
+    }
     return {.succeeded = true, .advanced = true};
 }
 
@@ -1715,6 +1930,10 @@ void SimulationServer::ResetClock() {
     if (session_clock_epoch_ == 0) {
         ++session_clock_epoch_;
     }
+    if (fixed_step_completed_bound_epoch_.has_value() &&
+        *fixed_step_completed_bound_epoch_ != session_clock_epoch_) {
+        ClearFixedStepCompletedCallback();
+    }
     accumulator_ = 0.0;
     simulation_time_ = 0.0;
     frame_count_ = 0;
@@ -1733,6 +1952,7 @@ void SimulationServer::LatchFailure(const char* operation) {
     }
     faulted_ = true;
     paused_ = true;
+    accumulator_ = 0.0;
 }
 
 void SimulationServer::SetLastError(std::string error) {

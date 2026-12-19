@@ -1459,11 +1459,22 @@ bool Editor::FlushPendingPlayReset() {
         return false;
     }
 
+    if (SimulationServer::HasInstance()) {
+        SimulationServer* simulation = SimulationServer::GetInstance();
+        if (simulation->IsWorkerRetiring()) {
+            // Keep pending_deferred_play_reset_, options, selection, and pause state intact
+            // until the retiring async worker finishes destroying the previous world.
+            return false;
+        }
+    }
+
     pending_deferred_play_reset_ = false;
     std::vector<std::optional<NodePath>> saved_paths = std::move(pending_reset_selection_paths_);
     pending_reset_selection_paths_.clear();
     const bool restore_paused = pending_reset_was_paused_;
     pending_reset_was_paused_ = false;
+    const ScenePlayStartOptions saved_options = pending_reset_start_options_;
+    pending_reset_start_options_ = {};
 
     Node* edited_root = GetEditedSceneRoot();
     ClearPanelNodeReferences();
@@ -1475,17 +1486,19 @@ bool Editor::FlushPendingPlayReset() {
             explicit TransitionGuard(bool& f) : flag(f), previous(f) { flag = true; }
             ~TransitionGuard() { flag = previous; }
         } guard(handling_play_transition_);
-        started = scene_play_session_->Start(edited_root, engine_context_);
+        started = scene_play_session_->Start(edited_root, engine_context_, saved_options);
     }
     if (!started) {
+        active_play_start_options_ = {};
         RestoreSelectionAfterResetFailure(saved_paths);
         RequestPlayError(scene_play_session_->GetLastError());
         return false;
     }
+    active_play_start_options_ = saved_options;
     return CompletePostResetSetup(saved_paths, restore_paused);
 }
 
-bool Editor::StartScenePlaySession() {
+bool Editor::StartScenePlaySession(ScenePlayStartOptions options) {
     if (scene_play_session_ == nullptr) {
         RequestPlayError("Scene Play Session is unavailable.");
         return false;
@@ -1509,9 +1522,10 @@ bool Editor::StartScenePlaySession() {
             explicit TransitionGuard(bool& f) : flag(f), previous(f) { flag = true; }
             ~TransitionGuard() { flag = previous; }
         } guard(handling_play_transition_);
-        started = scene_play_session_->Start(edited_root, engine_context_);
+        started = scene_play_session_->Start(edited_root, engine_context_, options);
     }
     if (!started) {
+        active_play_start_options_ = {};
         ClearPanelNodeReferences();
         std::vector<Node*> restored_nodes;
         restored_nodes.reserve(previous_selected_ids.size());
@@ -1530,6 +1544,7 @@ bool Editor::StartScenePlaySession() {
         RequestPlayError(scene_play_session_->GetLastError());
         return false;
     }
+    active_play_start_options_ = options;
     if (!SelectRuntimePoseControl()) {
         std::vector<Node*> mapped_nodes;
         mapped_nodes.reserve(previous_selected_ids.size());
@@ -1550,7 +1565,7 @@ bool Editor::StartScenePlaySession() {
     return true;
 }
 
-bool Editor::PlayScene() {
+bool Editor::PlayScene(ScenePlayStartOptions options) {
     SimulationServer* simulation = SimulationServer::HasInstance()
                                            ? SimulationServer::GetInstance()
                                            : nullptr;
@@ -1558,14 +1573,24 @@ bool Editor::PlayScene() {
         RequestPlayError("Cannot play without an edited scene and Simulation Server.");
         return false;
     }
+    if (pending_deferred_play_reset_) {
+        if (!FlushPendingPlayReset()) {
+            if (pending_deferred_play_reset_) {
+                RequestPlayError("The previous physics world is still resetting. Play is available after its current step finishes.");
+            }
+            return false;
+        }
+    }
     if (simulation->IsWorkerRetiring()) {
         RequestPlayError("The previous physics world is still stopping. Play is available after its current step finishes.");
         return false;
     }
 
     if (!IsScenePlaySessionRunning()) {
-        SelectEditorPlayBackend(simulation);
-        if (!StartScenePlaySession()) {
+        if (!options.override_backend.has_value()) {
+            SelectEditorPlayBackend(simulation);
+        }
+        if (!StartScenePlaySession(options)) {
             simulation->SetPaused(true);
             return false;
         }
@@ -1631,6 +1656,10 @@ bool Editor::StepScene() {
     if (simulation == nullptr) {
         return false;
     }
+    if (pending_deferred_play_reset_) {
+        (void)FlushPendingPlayReset();
+        return false;
+    }
     if (!IsScenePlaySessionRunning() && !PlayScene()) {
         return false;
     }
@@ -1654,6 +1683,10 @@ bool Editor::StepScene() {
 }
 
 int Editor::AdvancePlayPhysics(double delta_time) {
+    if (pending_deferred_play_reset_) {
+        (void)FlushPendingPlayReset();
+        return 0;
+    }
     SimulationServer* simulation = SimulationServer::HasInstance()
                                            ? SimulationServer::GetInstance()
                                            : nullptr;
@@ -1694,6 +1727,8 @@ void Editor::StopScenePlaySession() {
     pending_deferred_play_reset_ = false;
     pending_reset_selection_paths_.clear();
     pending_reset_was_paused_ = false;
+    pending_reset_start_options_ = {};
+    active_play_start_options_ = {};
     if (scene_play_session_ != nullptr && SimulationServer::HasInstance()) {
         SimulationServer* simulation = SimulationServer::GetInstance();
         if (simulation->GetSceneRoot() == scene_play_session_->GetRuntimeRoot()) {
@@ -1781,6 +1816,8 @@ ScenePlayResetResult Editor::ResetScenePlaySessionWithStatus() {
                                     ? SimulationServer::GetInstance()->IsPaused()
                                     : false;
 
+    const ScenePlayStartOptions saved_start_options = active_play_start_options_;
+
     // Reset replaces the runtime clone; never retain selected IDs or panel refs into it.
     selected_ids_.clear();
     ClearPanelNodeReferences();
@@ -1791,6 +1828,7 @@ ScenePlayResetResult Editor::ResetScenePlaySessionWithStatus() {
         pending_deferred_play_reset_ = true;
         pending_reset_selection_paths_ = std::move(previous_relative_paths);
         pending_reset_was_paused_ = was_paused;
+        pending_reset_start_options_ = saved_start_options;
         struct TransitionGuard {
             bool& flag;
             bool previous;
@@ -1799,6 +1837,36 @@ ScenePlayResetResult Editor::ResetScenePlaySessionWithStatus() {
         } guard(handling_play_transition_);
         scene_play_session_->Stop();
         return ScenePlayResetResult::Deferred;
+    }
+
+    // In asynchronous mode (or while a previous async worker is still retiring), teardown
+    // initiates asynchronous worker retirement; wait non-blockingly via FlushPendingPlayReset()
+    // instead of racing BuildWorldFromScene() against IsWorkerRetiring().
+    if (SimulationServer::HasInstance()) {
+        SimulationServer* simulation = SimulationServer::GetInstance();
+        if (simulation->IsSessionAsynchronous() || simulation->IsWorkerRetiring()) {
+            pending_deferred_play_reset_ = true;
+            pending_reset_selection_paths_ = std::move(previous_relative_paths);
+            pending_reset_was_paused_ = was_paused;
+            pending_reset_start_options_ = saved_start_options;
+            {
+                struct TransitionGuard {
+                    bool& flag;
+                    bool previous;
+                    explicit TransitionGuard(bool& f) : flag(f), previous(f) { flag = true; }
+                    ~TransitionGuard() { flag = previous; }
+                } guard(handling_play_transition_);
+                scene_play_session_->Stop();
+            }
+            if (simulation->HasActiveSession() && simulation->IsSessionAsynchronous()) {
+                simulation->ClearWorld();
+            }
+            if (FlushPendingPlayReset()) {
+                return ScenePlayResetResult::Completed;
+            }
+            return pending_deferred_play_reset_ ? ScenePlayResetResult::Deferred
+                                                : ScenePlayResetResult::Failed;
+        }
     }
 
     ScenePlayResetResult reset_status = ScenePlayResetResult::Failed;
@@ -1815,13 +1883,16 @@ ScenePlayResetResult Editor::ResetScenePlaySessionWithStatus() {
         pending_deferred_play_reset_ = true;
         pending_reset_selection_paths_ = std::move(previous_relative_paths);
         pending_reset_was_paused_ = was_paused;
+        pending_reset_start_options_ = saved_start_options;
         return ScenePlayResetResult::Deferred;
     }
     if (reset_status != ScenePlayResetResult::Completed) {
+        active_play_start_options_ = {};
         RestoreSelectionAfterResetFailure(previous_relative_paths);
         return ScenePlayResetResult::Failed;
     }
 
+    active_play_start_options_ = saved_start_options;
     return CompletePostResetSetup(previous_relative_paths, was_paused)
                    ? ScenePlayResetResult::Completed
                    : ScenePlayResetResult::Failed;
@@ -1844,6 +1915,10 @@ std::string Editor::GetScenePlaySessionLastError() const {
 }
 
 void Editor::NotifyScenePlaySessionProcess() {
+    if (pending_deferred_play_reset_) {
+        (void)FlushPendingPlayReset();
+        return;
+    }
     if (scene_play_session_ == nullptr || !scene_play_session_->IsRunning()) {
         return;
     }
