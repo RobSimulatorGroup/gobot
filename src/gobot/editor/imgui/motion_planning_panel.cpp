@@ -757,6 +757,45 @@ void MotionPlanningPanel::OnImGuiContent() {
     }
     ImGui::EndDisabled();
 
+    ImGui::BeginDisabled(!session->HasTrajectory());
+    if (ImGui::SmallButton("Export .gtraj.json...")) {
+        editor->OpenExportTrajectoryDialog();
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(is_planning);
+    if (ImGui::SmallButton("Import .gtraj.json...")) {
+        editor->OpenImportTrajectoryDialog();
+    }
+    ImGui::EndDisabled();
+
+    if (session->HasTrajectory()) {
+        const TrajectoryExecutionEligibility& elig = diag.execution_eligibility;
+        if (session->IsTrajectoryExecutable()) {
+            ImGui::TextColored(ImVec4(0.22f, 0.88f, 0.44f, 1.0f),
+                               "MuJoCo Execution: Eligible");
+        } else {
+            ImGui::TextColored(ImVec4(0.98f, 0.62f, 0.16f, 1.0f),
+                               "MuJoCo Execution: Blocked (Inspection Only)");
+            if (!elig.reason.empty()) {
+                ImGui::TextWrapped("%s", elig.reason.c_str());
+            }
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                    "Snapshot match: %s\nTiming (t0=0, monotonic): %s\nJoint mapping: %s\n"
+                    "Dynamics & collision: %s\nInactive joints locked: %s\n"
+                    "Stationary start: %s\nStationary goal: %s",
+                    elig.snapshot_matches ? "OK" : "FAIL",
+                    elig.timing_valid ? "OK" : "FAIL",
+                    elig.joint_mapping_ok ? "OK" : "FAIL",
+                    elig.dynamics_and_collision_ok ? "OK" : "FAIL",
+                    elig.inactive_joints_locked ? "OK" : "FAIL",
+                    elig.stationary_start ? "OK" : "FAIL",
+                    elig.stationary_goal ? "OK" : "FAIL");
+        }
+    }
+
     // Timeline Scrubber & Curves (shown whenever a planned trajectory is present)
     if (session->HasTrajectory()) {
         ImGui::Separator();
@@ -1048,18 +1087,18 @@ void MotionPlanningPanel::OnImGuiContent() {
             const char* kind = diag.sampled_is_self ? "self" : "world";
             if (diag.sampled_mesh_intersection) {
                 ImGui::TextColored(ImVec4(0.95f, 0.30f, 0.30f, 1.0f),
-                                   "Sampled Min Clearance: mesh intersection (%s; depth unknown) @ t=%.3fs",
+                                   "Worst Sampled Clearance: mesh intersection (%s; depth unknown) @ t=%.3fs",
                                    kind,
                                    diag.sampled_worst_time);
             } else if (diag.sampled_margin_violation) {
                 ImGui::TextColored(ImVec4(0.95f, 0.30f, 0.30f, 1.0f),
-                                   "Sampled Min Clearance: %.4f m (< %.4f m %s) @ t=%.3fs",
+                                   "Worst Sampled Clearance: %.4f m (< %.4f m %s) @ t=%.3fs",
                                    diag.sampled_min_distance,
                                    diag.sampled_required_margin,
                                    kind,
                                    diag.sampled_worst_time);
             } else {
-                ImGui::Text("Sampled Min Clearance: %.4f m (req %.4f m %s) @ t=%.3fs",
+                ImGui::Text("Worst Sampled Clearance: %.4f m (req %.4f m %s) @ t=%.3fs",
                             diag.sampled_min_distance,
                             diag.sampled_required_margin,
                             kind,
@@ -1072,7 +1111,7 @@ void MotionPlanningPanel::OnImGuiContent() {
                 ImGui::TextDisabled("(no witness points available for this pair)");
             }
         } else {
-            ImGui::TextDisabled("Sampled Min Clearance: n/a");
+            ImGui::TextDisabled("Worst Sampled Clearance: n/a");
         }
     }
 }

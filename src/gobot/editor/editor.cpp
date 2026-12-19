@@ -2452,19 +2452,31 @@ void Editor::ContinuePendingSceneSwitch() {
     action();
 }
 
+void Editor::OpenExportTrajectoryDialog() {
+    OpenSceneFileDialog(SceneFileDialogMode::ExportTrajectory);
+}
+
+void Editor::OpenImportTrajectoryDialog() {
+    OpenSceneFileDialog(SceneFileDialogMode::ImportTrajectory);
+}
+
 void Editor::OpenSceneFileDialog(SceneFileDialogMode mode) {
     if (file_browser_ == nullptr) {
         return;
     }
-    if ((mode == SceneFileDialogMode::AddScene || mode == SceneFileDialogMode::ExportFlattened) &&
+    if ((mode == SceneFileDialogMode::AddScene ||
+         mode == SceneFileDialogMode::ExportFlattened ||
+         mode == SceneFileDialogMode::ExportTrajectory ||
+         mode == SceneFileDialogMode::ImportTrajectory) &&
         IsScenePlaySessionRunning()) {
-        LOG_WARN("Cannot open {} dialog while Scene Play is active.",
-                 mode == SceneFileDialogMode::ExportFlattened ? "Export Flattened Snapshot" : "Add Scene");
+        LOG_WARN("Cannot open dialog while Scene Play is active.");
         return;
     }
 
     scene_file_dialog_mode_ = mode;
-    if (mode == SceneFileDialogMode::SaveAs || mode == SceneFileDialogMode::ExportFlattened) {
+    if (mode == SceneFileDialogMode::SaveAs ||
+        mode == SceneFileDialogMode::ExportFlattened ||
+        mode == SceneFileDialogMode::ExportTrajectory) {
         file_browser_->SetFlags(ImGuiFileBrowserFlags_EnterNewFilename);
     } else {
         file_browser_->SetFlags(0);
@@ -2478,6 +2490,14 @@ void Editor::OpenSceneFileDialog(SceneFileDialogMode mode) {
         file_browser_->SetTitle("Export Flattened Snapshot");
         file_browser_->SetOkText("Export");
         file_browser_->SetFileFilters({".jscn"});
+    } else if (mode == SceneFileDialogMode::ExportTrajectory) {
+        file_browser_->SetTitle("Export Trajectory (.gtraj.json)");
+        file_browser_->SetOkText("Export");
+        file_browser_->SetFileFilters({".gtraj.json", ".json"});
+    } else if (mode == SceneFileDialogMode::ImportTrajectory) {
+        file_browser_->SetTitle("Import Trajectory (.gtraj.json)");
+        file_browser_->SetOkText("Import");
+        file_browser_->SetFileFilters({".gtraj.json", ".json"});
     } else if (mode == SceneFileDialogMode::AddScene) {
         file_browser_->SetTitle("Add Scene");
         file_browser_->SetOkText("Add");
@@ -2520,6 +2540,14 @@ void Editor::HandleSceneFileDialogSelection() {
          scene_file_dialog_mode_ == SceneFileDialogMode::ExportFlattened) &&
         ToLower(selected_path.extension().string()) != ".jscn") {
         selected_path += ".jscn";
+    } else if (scene_file_dialog_mode_ == SceneFileDialogMode::ExportTrajectory) {
+        const std::string lower_name = ToLower(selected_path.filename().string());
+        const bool has_gtraj = lower_name.size() >= 11 &&
+                               lower_name.compare(lower_name.size() - 11, 11, ".gtraj.json") == 0;
+        const bool has_json = ToLower(selected_path.extension().string()) == ".json";
+        if (!has_gtraj && !has_json) {
+            selected_path += ".gtraj.json";
+        }
     }
 
     const std::string scene_path = ProjectSettings::GetInstance()->LocalizePath(selected_path.string());
@@ -2545,6 +2573,26 @@ void Editor::HandleSceneFileDialogSelection() {
         }
     } else if (scene_file_dialog_mode_ == SceneFileDialogMode::ExportFlattened) {
         ExportFlattenedSnapshot(scene_path);
+    } else if (scene_file_dialog_mode_ == SceneFileDialogMode::ExportTrajectory) {
+        std::string err;
+        if (motion_planning_session_ != nullptr &&
+            motion_planning_session_->ExportTrajectoryToJsonFile(selected_path.string(), &err)) {
+            LOG_INFO("Exported trajectory: {}", selected_path.string());
+        } else {
+            const std::string msg = err.empty() ? "Failed to export trajectory." : err;
+            LOG_ERROR("Failed to export trajectory '{}': {}", selected_path.string(), msg);
+            RequestExportNotice("Export Trajectory Failed", msg);
+        }
+    } else if (scene_file_dialog_mode_ == SceneFileDialogMode::ImportTrajectory) {
+        std::string err;
+        if (motion_planning_session_ != nullptr &&
+            motion_planning_session_->ImportTrajectoryFromJsonFile(selected_path.string(), &err)) {
+            LOG_INFO("Imported trajectory: {}", selected_path.string());
+        } else {
+            const std::string msg = err.empty() ? "Failed to import trajectory." : err;
+            LOG_ERROR("Failed to import trajectory '{}': {}", selected_path.string(), msg);
+            RequestExportNotice("Import Trajectory Failed", msg);
+        }
     } else if (scene_file_dialog_mode_ == SceneFileDialogMode::Load) {
         if (IsNativeScenePath(scene_path)) {
             RequestOpenSceneFromPath(scene_path);

@@ -10,6 +10,7 @@
 #include "gobot/core/object_id.hpp"
 #include "gobot/editor/ik_ghost_session.hpp"
 #include "gobot/editor/planning_scene_bridge.hpp"
+#include "gobot/editor/trajectory_json_io.hpp"
 #include "gobot/rendering/scene_render_items.hpp"
 #include "gobot_export.h"
 
@@ -48,13 +49,6 @@ enum class MotionPlanningStatus {
     Failed = 6,
     SyncError = 7,
     Unavailable = 8,
-};
-
-enum class StrictCCDStatus {
-    Disabled = 0,
-    Passed = 1,
-    Failed = 2,
-    NotRun = 3,
 };
 
 enum class MotionPlanningRetimer {
@@ -213,6 +207,7 @@ struct MotionPlanningDiagnostics {
     double sampled_worst_time = 0.0;
     std::string sampled_shape_pair;
     bool has_witness_points = false;
+    TrajectoryExecutionEligibility execution_eligibility;
 };
 
 class GOBOT_EXPORT MotionPlanningSession {
@@ -280,6 +275,25 @@ public:
     bool StartPlan();
     bool RePlan();
     void Stop();
+
+    // .gtraj.json Schema v1 export/import and 6-gate MuJoCo execution eligibility certification.
+    bool ExportTrajectoryToJsonFile(const std::string& path, std::string* out_error = nullptr) const;
+    bool ImportTrajectoryFromJsonFile(const std::string& path, std::string* out_error = nullptr);
+    [[nodiscard]] const TrajectoryExecutionEligibility& GetExecutionEligibility() const noexcept {
+        return execution_eligibility_;
+    }
+    [[nodiscard]] bool IsTrajectoryExecutable() const noexcept;
+    TrajectoryExecutionEligibility RevalidateExecutionEligibility(
+            const Eigen::VectorXd* expected_locked_q = nullptr);
+
+#if defined(GOBOT_HAS_PLANNING)
+    [[nodiscard]] const planning::TrajectoryNative* GetTrajectoryNative() const noexcept {
+        return has_trajectory_ ? &trajectory_ : nullptr;
+    }
+    [[nodiscard]] std::shared_ptr<const planning::WorldSnapshot> GetPlannedSnapshot() const noexcept {
+        return planned_snapshot_;
+    }
+#endif
 
     // Read-only trajectory timeline & overlay preview (zero SceneTree mutations).
     bool StartPreview();
@@ -365,6 +379,7 @@ private:
         std::string reason;
         TrajectoryDebugOverlayData debug_overlay;
         TrajectoryProfileCache profile_cache;
+        TrajectoryExecutionEligibility execution_eligibility;
 #if defined(GOBOT_HAS_PLANNING)
         planning::TrajectoryNative trajectory;
         std::shared_ptr<const planning::WorldSnapshot> snapshot;
@@ -432,6 +447,7 @@ private:
     double last_clearance_world_margin_ = std::numeric_limits<double>::quiet_NaN();
     ClearanceQueryHook clearance_query_hook_;
     TrajectoryProfileCache profile_cache_;
+    TrajectoryExecutionEligibility execution_eligibility_;
 
 #if defined(GOBOT_HAS_PLANNING)
     planning::TrajectoryNative trajectory_;

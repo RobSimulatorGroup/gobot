@@ -5210,3 +5210,212 @@ def test_order5_braking_knot_separation_along_panda_trajectory_and_adversarial_s
             assert b.trajectory.duration <= max_dur, (
                 f"[{label}] duration {b.trajectory.duration:.4f}s exceeded bound {max_dur:.4f}s"
             )
+
+
+@pytest.mark.parametrize("order", [3, 5])
+def test_trajectory_json_v1_roundtrip_and_online_executor_certification(panda_snapshot, tmp_path, order):
+    """Step B-1b: .gtraj.json Schema v1 round-trip, strict validation, permutation, and OnlineTrajectoryExecutor handoff."""
+    import json
+    from gobot.planning import (
+        ExecutionState,
+        HandoffOutcome,
+        MotionPlanRequest,
+        MotionPlanner,
+        OnlineTrajectoryExecutor,
+        PlanDiscardReason,
+        PlanningWorld,
+        SolverConfig,
+        Trajectory,
+        has_toppra_retimer,
+    )
+
+    snapshot, _ = panda_snapshot
+    ignored = [
+        (("panda", a), ("panda", b))
+        for a, b in (("panda_link0", "panda_link2"), ("panda_link4", "panda_link6"), ("panda_link7", "panda_hand"))
+    ]
+    world = PlanningWorld.from_snapshot(snapshot, {"panda": "panda_link0"}, ignored_link_pairs=ignored)
+    if order == 5:
+        world.set_jerk_limits(np.full(world.num_joints, 100.0))
+
+    q_start = np.array([0.0, -0.5, 0.0, -1.8, 0.0, 1.5, 0.785], dtype=np.float64)
+    q_goal = q_start.copy()
+    q_goal[0] += 0.35
+    q_goal[3] += 0.20
+
+    cfg = SolverConfig(
+        waypoints=12,
+        margin=0.002,
+        world_margin=0.01,
+        spline_order=order,
+        retimer=("toppra" if has_toppra_retimer() else "builtin"),
+        stop_at_endpoints=True,
+        strict_ccd=True,
+    )
+    planner = MotionPlanner(world, backend="coal")
+    plan = planner.plan(MotionPlanRequest(start=q_start, goal=q_goal, config=cfg))
+    assert plan.success and plan.trajectory is not None, f"plan failed: {plan.reason}"
+    traj = plan.trajectory
+
+    # 1. Save & load .gtraj.json Schema v1 with canonical joint names and metadata.
+    out_file = tmp_path / f"panda_order{order}.gtraj.json"
+    traj.save_json(
+        out_file,
+        joint_names=world.joint_names,
+        robot_name="panda",
+        metadata={"retimer": cfg.retimer, "strict_ccd": True},
+    )
+    raw = json.loads(out_file.read_text(encoding="utf-8"))
+    assert raw["schema_version"] == 1
+    assert raw["format"] == "gobot.trajectory"
+    assert raw["robot_name"] == "panda"
+    assert raw["spline_order"] == order
+    assert raw["dt"] is None
+    assert raw["joint_names"] == [f"{r}::{j}" for r, j in world.joint_names]
+
+    loaded = Trajectory.load_json(out_file)
+    assert loaded.spline_order == order
+    assert loaded.robot_name == "panda"
+    assert loaded.joint_names == tuple(f"{r}::{j}" for r, j in world.joint_names)
+    assert loaded.metadata == {"retimer": cfg.retimer, "strict_ccd": True}
+    assert np.allclose(loaded.times, traj.times, atol=1e-12)
+    assert np.allclose(loaded.positions, traj.positions, atol=1e-12)
+    assert np.allclose(loaded.velocities, traj.velocities, atol=1e-12)
+    assert np.allclose(loaded.accelerations, traj.accelerations, atol=1e-12)
+
+    # 2. Certify imported trajectory and start OnlineTrajectoryExecutor without weakening its checks.
+    certified = world.certify_trajectory_as_plan_result(loaded, cfg)
+    assert certified.success and certified.trajectory is not None, f"certify failed: {certified.reason}"
+    assert certified.world_version == world.version
+
+    executor = OnlineTrajectoryExecutor(world, cfg)
+    step = executor.start_trajectory(certified)
+    assert step.outcome == HandoffOutcome.COMMITTED, f"executor rejected certified trajectory: {step}"
+    assert step.state == ExecutionState.EXECUTING
+
+    # 3. Reversed short-name permutation reorders cleanly and passes OnlineTrajectoryExecutor.
+    perm_raw = json.loads(out_file.read_text(encoding="utf-8"))
+    perm_raw["joint_names"] = [j for _, j in reversed(world.joint_names)]
+    for key in ("positions", "velocities", "accelerations"):
+        perm_raw[key] = [list(reversed(row)) for row in perm_raw[key]]
+    perm_file = tmp_path / f"panda_perm_order{order}.gtraj.json"
+    perm_file.write_text(json.dumps(perm_raw, indent=2), encoding="utf-8")
+
+    perm_loaded = Trajectory.load_json(perm_file)
+    perm_cert = world.certify_trajectory_as_plan_result(perm_loaded, cfg)
+    assert perm_cert.success and perm_cert.trajectory is not None, f"perm certify failed: {perm_cert.reason}"
+    assert np.allclose(perm_cert.trajectory.positions, traj.positions, atol=1e-12)
+    exec_perm = OnlineTrajectoryExecutor(world, cfg)
+    assert exec_perm.start_trajectory(perm_cert).outcome == HandoffOutcome.COMMITTED
+
+    # 4. Strict JSON parser rejections (corrupt schema, NaN/Inf, bool-as-int, non-monotonic, duplicates, ragged).
+    for label, mutate in [
+        ("bad_schema", lambda d: d.__setitem__("schema_version", 2)),
+        ("bool_schema", lambda d: d.__setitem__("schema_version", True)),
+        ("bad_format", lambda d: d.__setitem__("format", "other")),
+        ("bad_order", lambda d: d.__setitem__("spline_order", 4)),
+        ("bad_dt", lambda d: d.__setitem__("dt", 0.0)),
+        ("dup_time", lambda d: d["times"].__setitem__(1, d["times"][0])),
+        ("dup_joint", lambda d: d["joint_names"].__setitem__(1, d["joint_names"][0])),
+        ("ragged_row", lambda d: d["positions"][0].pop()),
+    ]:
+        bad = json.loads(out_file.read_text(encoding="utf-8"))
+        mutate(bad)
+        with pytest.raises(ValueError, match="."):
+            Trajectory.from_dict(bad)
+
+    nan_file = tmp_path / "nan_const.gtraj.json"
+    nan_file.write_text(
+        out_file.read_text(encoding="utf-8").replace("0.0,", "NaN,", 1),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Non-standard JSON"):
+        Trajectory.load_json(nan_file)
+
+    # 5. All 6 execution eligibility gates reject bad trajectories with clear reasons.
+    # Gate 3: missing joint, unknown joint, spline_order mismatch.
+    missing_raw = json.loads(out_file.read_text(encoding="utf-8"))
+    missing_raw["joint_names"].pop()
+    for key in ("positions", "velocities", "accelerations"):
+        missing_raw[key] = [row[:-1] for row in missing_raw[key]]
+    assert not world.certify_trajectory_as_plan_result(Trajectory.from_dict(missing_raw), cfg).success
+
+    wrong_robot_raw = json.loads(out_file.read_text(encoding="utf-8"))
+    wrong_robot_raw["joint_names"][0] = "other::panda_joint1"
+    assert not world.certify_trajectory_as_plan_result(Trajectory.from_dict(wrong_robot_raw), cfg).success
+
+    other_order_cfg = SolverConfig(spline_order=(5 if order == 3 else 3), stop_at_endpoints=True)
+    assert not world.certify_trajectory_as_plan_result(loaded, other_order_cfg).success
+
+    # Gate 2: non-zero time origin.
+    t_shift = Trajectory(
+        times=loaded.times + 0.25,
+        positions=loaded.positions,
+        velocities=loaded.velocities,
+        accelerations=loaded.accelerations,
+        spline_order=order,
+        joint_names=loaded.joint_names,
+    )
+    assert not world.certify_trajectory_as_plan_result(t_shift, cfg).success
+
+    # Gate 5: moving start (velocity, plus quintic acceleration).
+    v_move = loaded.velocities.copy()
+    v_move[0, 0] = 0.05
+    t_move_start = Trajectory(
+        times=loaded.times,
+        positions=loaded.positions,
+        velocities=v_move,
+        accelerations=loaded.accelerations,
+        spline_order=order,
+        joint_names=loaded.joint_names,
+    )
+    assert not world.certify_trajectory_as_plan_result(t_move_start, cfg).success
+    if order == 5:
+        a_move = loaded.accelerations.copy()
+        a_move[0, 0] = 0.05
+        t_move_acc = Trajectory(
+            times=loaded.times,
+            positions=loaded.positions,
+            velocities=loaded.velocities,
+            accelerations=a_move,
+            spline_order=order,
+            joint_names=loaded.joint_names,
+        )
+        assert not world.certify_trajectory_as_plan_result(t_move_acc, cfg).success
+
+    # Gate 6: non-stationary goal.
+    v_goal = loaded.velocities.copy()
+    v_goal[-1, 0] = 0.05
+    t_bad_goal = Trajectory(
+        times=loaded.times,
+        positions=loaded.positions,
+        velocities=v_goal,
+        accelerations=loaded.accelerations,
+        spline_order=order,
+        joint_names=loaded.joint_names,
+    )
+    assert not world.certify_trajectory_as_plan_result(t_bad_goal, cfg).success
+
+    # Gate 4: locked/inactive joint drift.
+    sub_group = world.joint_names[1:]  # lock panda_joint1 which moves by +0.35 rad
+    assert not world.certify_trajectory_as_plan_result(loaded, cfg, group=sub_group).success
+
+    # Gate 1: out-of-limits position and world obstacle collision.
+    p_oob = loaded.positions.copy()
+    p_oob[1, 0] = 100.0
+    t_oob = Trajectory(
+        times=loaded.times,
+        positions=p_oob,
+        velocities=loaded.velocities,
+        accelerations=loaded.accelerations,
+        spline_order=order,
+        joint_names=loaded.joint_names,
+    )
+    assert not world.certify_trajectory_as_plan_result(t_oob, cfg).success
+
+    # Mutating world after certifying must STILL be rejected as STALE_WORLD_VERSION by OnlineTrajectoryExecutor!
+    world.add_box("blocking_box", (0.20, 0.20, 0.20), np.array([0.01, 0.0, 0.30]))
+    exec_stale = OnlineTrajectoryExecutor(world, cfg)
+    stale_step = exec_stale.start_trajectory(certified)
+    assert stale_step.discard_reason == PlanDiscardReason.STALE_WORLD_VERSION
+    assert not world.certify_trajectory_as_plan_result(loaded, cfg).success

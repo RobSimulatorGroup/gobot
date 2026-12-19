@@ -2,6 +2,7 @@
 
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/io/resource_loader.hpp"
+#include "gobot/core/types.hpp"
 #include "gobot/editor/drag_transaction_controller.hpp"
 #include "gobot/editor/ik_ghost_session.hpp"
 #include "gobot/editor/motion_planning_session.hpp"
@@ -25,8 +26,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <mutex>
+#include <sstream>
 #include <string>
 
 namespace gobot {
@@ -1365,6 +1368,358 @@ TEST(MotionPlanningSession, LiveClearanceIsolatesQueryExceptionsAndKeepsTimeline
         EXPECT_TRUE(clr.error_message.empty());
     }
 
+    Object::Delete(root);
+}
+
+TEST(MotionPlanningSession, TrajectoryJsonRoundTripJointPermutationAndEligibilityGates) {
+    ProjectSettings settings;
+    Node* root = LoadPandaWorld(&settings);
+    ASSERT_NE(root, nullptr);
+    Robot3D* panda = FindFirstRobot(root);
+    ASSERT_NE(panda, nullptr);
+
+    auto* obstacle = Object::New<Node3D>();
+    obstacle->SetName("IoEligibilityObstacle");
+    obstacle->SetPosition({1.35, 0.0, 0.45});
+    auto* col = Object::New<CollisionShape3D>();
+    col->SetName("ObstacleShape");
+    auto box = MakeRef<BoxShape3D>();
+    box->SetSize({0.16, 0.16, 0.16});
+    col->SetShape(box);
+    obstacle->AddChild(col);
+    root->AddChild(obstacle);
+
+    const std::filesystem::path tmp_dir =
+            std::filesystem::temp_directory_path() / "gobot_b1b_trajectory_io_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    PlanningSceneBridge bridge;
+    MotionPlanningSession planner(&bridge);
+    SceneCommandStack cmd_stack;
+    planner.Update(root, panda, /*scene_epoch=*/1, cmd_stack.GetVersion(), false, 0.0);
+    ASSERT_TRUE(bridge.IsReady());
+
+    const Eigen::VectorXd q_start = MakeSafePandaStart(bridge);
+    Eigen::VectorXd q_goal = q_start;
+    q_goal(0) += 0.35;
+    q_goal(3) += 0.20;
+    planner.SetStartJointPositions(q_start);
+    planner.SetGoalJointPositions(q_goal);
+
+    MotionPlanningConfig cfg = planner.GetConfig();
+    cfg.waypoints = 10;
+    cfg.spline_order = 5;
+    cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+            ? MotionPlanningRetimer::Toppra
+            : MotionPlanningRetimer::Builtin;
+    cfg.stop_at_endpoints = true;
+    cfg.use_default_jerk_limit = true;
+    cfg.default_jerk_limit = 100.0;
+    cfg.strict_ccd = true;
+    cfg.timeout_s = 10.0;
+    planner.SetConfig(cfg);
+
+    ASSERT_TRUE(planner.StartPlan());
+    ASSERT_TRUE(planner.WaitForIdle(std::chrono::milliseconds(10000)));
+    planner.Update(root, panda, 1, cmd_stack.GetVersion(), false, 0.0);
+    ASSERT_EQ(planner.GetStatus(), MotionPlanningStatus::Ready) << planner.GetDiagnostics().status_message;
+    ASSERT_TRUE(planner.IsTrajectoryExecutable()) << planner.GetExecutionEligibility().reason;
+    const auto* orig_traj = planner.GetTrajectoryNative();
+    ASSERT_NE(orig_traj, nullptr);
+
+    // 1. Export to .gtraj.json Schema v1 and verify JSON fields.
+    const std::filesystem::path exported_path = tmp_dir / "panda_order5.gtraj.json";
+    std::string io_err;
+    ASSERT_TRUE(planner.ExportTrajectoryToJsonFile(exported_path.string(), &io_err)) << io_err;
+    std::ifstream ifs(exported_path);
+    ASSERT_TRUE(ifs.is_open());
+    const Json exported_json = Json::parse(ifs);
+    EXPECT_EQ(exported_json.at("schema_version").get<int>(), 1);
+    EXPECT_EQ(exported_json.at("format").get<std::string>(), "gobot.trajectory");
+    EXPECT_EQ(exported_json.at("robot_name").get<std::string>(), bridge.GetRobotName());
+    EXPECT_EQ(exported_json.at("spline_order").get<int>(), 5);
+    EXPECT_TRUE(exported_json.at("dt").is_null());
+    ASSERT_EQ(exported_json.at("joint_names").size(), static_cast<std::size_t>(orig_traj->num_joints()));
+    EXPECT_NE(exported_json.at("joint_names")[0].get<std::string>().find("::"), std::string::npos);
+
+    // 2. Import into a fresh session -> Ready, executable, full profile + clearance + witness, exact numbers.
+    MotionPlanningSession importer(&bridge);
+    importer.Update(root, panda, 1, cmd_stack.GetVersion(), false, 0.0);
+    importer.SetConfig(cfg);
+    ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(exported_path.string(), &io_err)) << io_err;
+    EXPECT_EQ(importer.GetStatus(), MotionPlanningStatus::Ready);
+    EXPECT_TRUE(importer.IsTrajectoryExecutable()) << importer.GetExecutionEligibility().reason;
+    const TrajectoryExecutionEligibility e_ok = importer.GetExecutionEligibility();
+    EXPECT_TRUE(e_ok.valid);
+    EXPECT_TRUE(e_ok.snapshot_matches);
+    EXPECT_TRUE(e_ok.joint_mapping_ok);
+    EXPECT_TRUE(e_ok.timing_valid);
+    EXPECT_TRUE(e_ok.dynamics_and_collision_ok);
+    EXPECT_TRUE(e_ok.inactive_joints_locked);
+    EXPECT_TRUE(e_ok.stationary_start);
+    EXPECT_TRUE(e_ok.stationary_goal);
+    EXPECT_EQ(e_ok.strict_ccd_status, StrictCCDStatus::Passed);
+    EXPECT_TRUE(importer.GetTrajectoryProfile().valid);
+    EXPECT_TRUE(importer.GetTrajectoryProfile().has_clearance_profile);
+    EXPECT_TRUE(importer.GetDebugOverlayData().has_sampled_clearance);
+    EXPECT_TRUE(importer.GetCurrentTimeClearance().valid);
+
+    const auto* roundtrip_traj = importer.GetTrajectoryNative();
+    ASSERT_NE(roundtrip_traj, nullptr);
+    EXPECT_TRUE(roundtrip_traj->times.isApprox(orig_traj->times, 1e-12));
+    EXPECT_TRUE(roundtrip_traj->positions.isApprox(orig_traj->positions, 1e-12));
+    EXPECT_TRUE(roundtrip_traj->velocities.isApprox(orig_traj->velocities, 1e-12));
+    EXPECT_TRUE(roundtrip_traj->accelerations.isApprox(orig_traj->accelerations, 1e-12));
+
+    auto write_json_file = [&](const std::string& filename, const Json& j) -> std::filesystem::path {
+        const std::filesystem::path p = tmp_dir / filename;
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs << j.dump(2) << "\n";
+        return p;
+    };
+
+    // 3. Reversed joint permutation using short (unqualified) joint names -> auto-reorders to exact match.
+    {
+        Json perm = exported_json;
+        const std::size_t J = bridge.GetJointNames().size();
+        Json rev_names = Json::array();
+        for (std::size_t i = 0; i < J; ++i) {
+            rev_names.push_back(bridge.GetJointNames()[J - 1 - i]);
+        }
+        perm["joint_names"] = rev_names;
+        for (const char* key : {"positions", "velocities", "accelerations"}) {
+            for (auto& row : perm[key]) {
+                std::reverse(row.begin(), row.end());
+            }
+        }
+        const auto perm_path = write_json_file("permuted_short.gtraj.json", perm);
+        ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(perm_path.string(), &io_err)) << io_err;
+        EXPECT_TRUE(importer.IsTrajectoryExecutable()) << importer.GetExecutionEligibility().reason;
+        ASSERT_NE(importer.GetTrajectoryNative(), nullptr);
+        EXPECT_TRUE(importer.GetTrajectoryNative()->positions.isApprox(orig_traj->positions, 1e-12));
+        EXPECT_TRUE(importer.GetTrajectoryNative()->velocities.isApprox(orig_traj->velocities, 1e-12));
+        EXPECT_TRUE(importer.GetTrajectoryNative()->accelerations.isApprox(orig_traj->accelerations, 1e-12));
+    }
+
+    // 4. Hard rejections must return false and preserve previously loaded trajectory intact.
+    const double saved_dur = importer.GetTrajectoryDuration();
+    auto expect_hard_reject = [&](const std::string& label, const std::filesystem::path& path) {
+        std::string err;
+        EXPECT_FALSE(importer.ImportTrajectoryFromJsonFile(path.string(), &err)) << label;
+        EXPECT_FALSE(err.empty()) << label;
+        EXPECT_TRUE(importer.HasTrajectory()) << label;
+        EXPECT_DOUBLE_EQ(importer.GetTrajectoryDuration(), saved_dur) << label;
+    };
+    {
+        const auto bad_syntax = tmp_dir / "corrupt.gtraj.json";
+        std::ofstream ofs(bad_syntax);
+        ofs << "{ not valid json";
+        ofs.close();
+        expect_hard_reject("corrupt_json", bad_syntax);
+    }
+    {
+        Json j = exported_json;
+        j["schema_version"] = 2;
+        expect_hard_reject("bad_schema_version", write_json_file("bad_ver.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["schema_version"] = true;
+        expect_hard_reject("bool_schema_version", write_json_file("bool_ver.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["format"] = "other.format";
+        expect_hard_reject("bad_format", write_json_file("bad_fmt.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["spline_order"] = 4;
+        expect_hard_reject("bad_order", write_json_file("bad_order.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["dt"] = -0.01;
+        expect_hard_reject("bad_dt", write_json_file("bad_dt.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["times"][1] = j["times"][0];
+        expect_hard_reject("duplicate_timestamp", write_json_file("dup_time.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["positions"][0][0] = "NaN";
+        expect_hard_reject("non_numeric_nan", write_json_file("nan_pos.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["joint_names"][1] = j["joint_names"][0];
+        expect_hard_reject("duplicate_joint_name", write_json_file("dup_joint.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["joint_names"][0] = bridge.GetJointNames()[0];
+        j["joint_names"][1] = bridge.GetRobotName() + "::" + bridge.GetJointNames()[0];
+        expect_hard_reject("alias_duplicate_joint", write_json_file("alias_dup_joint.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["joint_names"][0] = "other_robot::" + bridge.GetJointNames()[0];
+        expect_hard_reject("unknown_robot_prefix", write_json_file("wrong_robot.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["joint_names"].erase(j["joint_names"].end() - 1);
+        for (const char* key : {"positions", "velocities", "accelerations"}) {
+            for (auto& row : j[key]) row.erase(row.end() - 1);
+        }
+        expect_hard_reject("missing_joint", write_json_file("missing_joint.gtraj.json", j));
+    }
+
+    // Play Mode blocks import cleanly.
+    importer.Update(root, panda, 1, cmd_stack.GetVersion(), /*is_play_mode=*/true, 0.016);
+    expect_hard_reject("blocked_during_play", exported_path);
+    importer.Update(root, panda, 1, cmd_stack.GetVersion(), /*is_play_mode=*/false, 0.0);
+
+    // 5. Soft eligibility gates: inspectable on timeline, strictly blocked from MuJoCo execution.
+    // Gate 2: Non-zero time origin times[0] = 0.25 s.
+    {
+        Json j = exported_json;
+        for (auto& tv : j["times"]) tv = tv.get<double>() + 0.25;
+        ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(write_json_file("t0_shift.gtraj.json", j).string(), &io_err))
+                << io_err;
+        EXPECT_FALSE(importer.IsTrajectoryExecutable());
+        EXPECT_FALSE(importer.GetExecutionEligibility().timing_valid);
+        EXPECT_TRUE(importer.GetExecutionEligibility().valid);
+    }
+
+    // Gate 5: Dynamically-feasible moving-start trajectory (exact suffix slice at 25% of duration) ->
+    // passes Gate 1 (Ready for timeline inspection!) while strictly failing Gate 5 (blocked from MuJoCo).
+    {
+        const double t_cut = 0.25 * planner.GetTrajectoryDuration();
+        const planning::TrajectoryNative moving_suffix = planning::slice_trajectory_suffix(*orig_traj, t_cut);
+        const auto canon_names = planner.GetPlannedSnapshot()->kin.joint_names();
+        const auto moving_path = tmp_dir / "moving_start_feasible.gtraj.json";
+        ASSERT_TRUE(WriteTrajectoryJsonFile(moving_path.string(), moving_suffix, bridge.GetRobotName(),
+                                            canon_names, TrajectoryJsonMetadata{}, &io_err)) << io_err;
+        ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(moving_path.string(), &io_err)) << io_err;
+        EXPECT_EQ(importer.GetStatus(), MotionPlanningStatus::Ready);
+        EXPECT_TRUE(importer.GetExecutionEligibility().dynamics_and_collision_ok)
+                << importer.GetExecutionEligibility().reason;
+        EXPECT_TRUE(importer.GetExecutionEligibility().stationary_goal);
+        EXPECT_FALSE(importer.GetExecutionEligibility().stationary_start);
+        EXPECT_FALSE(importer.IsTrajectoryExecutable());
+        EXPECT_TRUE(importer.SeekPreviewTime(0.05));
+    }
+    {
+        Json j = exported_json;
+        j["accelerations"][0][0] = 0.05;  // quintic non-zero start acceleration with zero start velocity
+        ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(
+                write_json_file("moving_start_acc.gtraj.json", j).string(), &io_err)) << io_err;
+        EXPECT_FALSE(importer.GetExecutionEligibility().stationary_start);
+        EXPECT_FALSE(importer.IsTrajectoryExecutable());
+    }
+
+    // Gate 6: Dynamically-feasible non-stationary goal (exact prefix slice [0, 75%]) ->
+    // passes Gate 1 & Gate 5 while failing Gate 6 (HoldingGoal rest check).
+    {
+        const double t_end = 0.75 * planner.GetTrajectoryDuration();
+        const planning::TrajectoryNative open_prefix = planning::slice_trajectory_interval(*orig_traj, 0.0, t_end);
+        const auto canon_names = planner.GetPlannedSnapshot()->kin.joint_names();
+        const auto prefix_path = tmp_dir / "non_stationary_goal_feasible.gtraj.json";
+        ASSERT_TRUE(WriteTrajectoryJsonFile(prefix_path.string(), open_prefix, bridge.GetRobotName(),
+                                            canon_names, TrajectoryJsonMetadata{}, &io_err)) << io_err;
+        ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(prefix_path.string(), &io_err)) << io_err;
+        EXPECT_EQ(importer.GetStatus(), MotionPlanningStatus::Ready);
+        EXPECT_TRUE(importer.GetExecutionEligibility().dynamics_and_collision_ok)
+                << importer.GetExecutionEligibility().reason;
+        EXPECT_TRUE(importer.GetExecutionEligibility().stationary_start);
+        EXPECT_FALSE(importer.GetExecutionEligibility().stationary_goal);
+        EXPECT_FALSE(importer.IsTrajectoryExecutable());
+    }
+    {
+        Json j = exported_json;
+        const std::size_t last = j["accelerations"].size() - 1;
+        j["accelerations"][last][0] = 0.05;  // quintic non-zero goal acceleration
+        ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(
+                write_json_file("non_stationary_goal_acc.gtraj.json", j).string(), &io_err)) << io_err;
+        EXPECT_FALSE(importer.GetExecutionEligibility().stationary_goal);
+        EXPECT_FALSE(importer.IsTrajectoryExecutable());
+    }
+
+    // Gate 4: Inactive/locked joint drift when planning group is a subset.
+    {
+        MotionPlanningConfig sub_cfg = cfg;
+        sub_cfg.use_all_joints = false;
+        // Lock joint 0 (which actually moves in exported_json from q_start(0) to q_start(0)+0.35!).
+        sub_cfg.selected_joint_names.assign(bridge.GetJointNames().begin() + 1, bridge.GetJointNames().end());
+        importer.SetConfig(sub_cfg);
+        ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(exported_path.string(), &io_err)) << io_err;
+        EXPECT_FALSE(importer.GetExecutionEligibility().inactive_joints_locked);
+        EXPECT_FALSE(importer.IsTrajectoryExecutable());
+
+        // Locking joint 6 (which stays stationary in a straight move? Check via RevalidateExecutionEligibility
+        // with mismatched expected_locked_q on a truly constant joint).
+        sub_cfg.selected_joint_names.assign(bridge.GetJointNames().begin(), bridge.GetJointNames().end() - 1);
+        importer.SetConfig(sub_cfg);
+        // Create a JSON where joint 6 is strictly constant, then revalidate against a mismatched expected_locked_q.
+        Json const_j6 = exported_json;
+        const double j6_val = const_j6["positions"][0][6].get<double>();
+        for (std::size_t k = 0; k < const_j6["times"].size(); ++k) {
+            const_j6["positions"][k][6] = j6_val;
+            const_j6["velocities"][k][6] = 0.0;
+            const_j6["accelerations"][k][6] = 0.0;
+        }
+        ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(
+                write_json_file("const_j6.gtraj.json", const_j6).string(), &io_err)) << io_err;
+        EXPECT_TRUE(importer.GetExecutionEligibility().inactive_joints_locked);
+        EXPECT_TRUE(importer.IsTrajectoryExecutable());
+        Eigen::VectorXd mismatched_q = q_start;
+        mismatched_q(6) = j6_val + 0.1;
+        const auto reval = importer.RevalidateExecutionEligibility(&mismatched_q);
+        EXPECT_FALSE(reval.inactive_joints_locked);
+        EXPECT_FALSE(reval.executable_in_mujoco);
+
+        // Restore all joints active.
+        importer.SetConfig(cfg);
+    }
+
+    // Gate 1: Out-of-bounds position -> imports as Stale (inspectable, not executable).
+    {
+        Json j = exported_json;
+        j["positions"][1][0] = 100.0;
+        ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(
+                write_json_file("oob_pos.gtraj.json", j).string(), &io_err)) << io_err;
+        EXPECT_EQ(importer.GetStatus(), MotionPlanningStatus::Stale);
+        EXPECT_FALSE(importer.GetExecutionEligibility().dynamics_and_collision_ok);
+        EXPECT_FALSE(importer.IsTrajectoryExecutable());
+    }
+
+    // Gate 1 + Snapshot staleness: Move obstacle into trajectory path -> previously valid trajectory
+    // becomes non-executable on Revalidate AND fails Gate 1 when freshly imported onto colliding scene!
+    ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(exported_path.string(), &io_err)) << io_err;
+    ASSERT_TRUE(importer.IsTrajectoryExecutable());
+    Affine3 collide_tf = obstacle->GetTransform();
+    collide_tf.translation() = Vector3(0.01, 0.0, 0.30);
+    ASSERT_TRUE(cmd_stack.Execute(
+            std::make_unique<SetNode3DTransformCommand>(obstacle->GetInstanceId(), collide_tf, false)));
+    importer.Update(root, panda, 1, cmd_stack.GetVersion(), false, 0.0);
+    EXPECT_EQ(importer.GetStatus(), MotionPlanningStatus::Stale);
+    EXPECT_FALSE(importer.IsTrajectoryExecutable());
+    const auto stale_reval = importer.RevalidateExecutionEligibility();
+    EXPECT_FALSE(stale_reval.snapshot_matches);
+    EXPECT_FALSE(stale_reval.dynamics_and_collision_ok);
+    EXPECT_FALSE(stale_reval.executable_in_mujoco);
+
+    ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(exported_path.string(), &io_err)) << io_err;
+    EXPECT_EQ(importer.GetStatus(), MotionPlanningStatus::Stale);
+    EXPECT_FALSE(importer.GetExecutionEligibility().dynamics_and_collision_ok);
+    EXPECT_FALSE(importer.IsTrajectoryExecutable());
+
+    std::filesystem::remove_all(tmp_dir, ec);
     Object::Delete(root);
 }
 

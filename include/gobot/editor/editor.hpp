@@ -208,6 +208,10 @@ public:
 
     [[nodiscard]] std::string GetScenePlaySessionLastError() const;
 
+    void OpenExportTrajectoryDialog();
+
+    void OpenImportTrajectoryDialog();
+
     static Node* ResolveSelectionAfterCommand(Node* edited_scene_root, ObjectID previous_selected_id);
 
 private:
@@ -218,6 +222,8 @@ private:
         AddScene,
         SaveAs,
         ExportFlattened,
+        ExportTrajectory,
+        ImportTrajectory,
     };
 
     void DrawMenuBar();

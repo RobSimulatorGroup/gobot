@@ -37,6 +37,86 @@ bool DoubleDiffers(double a, double b) noexcept {
     return std::abs(a - b) > 1e-12;
 }
 
+#if defined(GOBOT_HAS_PLANNING)
+planning::SolverConfigNative BuildSolverConfigNative(const MotionPlanningConfig& cfg,
+                                                     int spline_order_override = 0) {
+    planning::SolverConfigNative native_cfg;
+    native_cfg.waypoints = cfg.waypoints;
+    native_cfg.margin = cfg.margin;
+    native_cfg.has_world_margin = true;
+    native_cfg.world_margin = cfg.world_margin;
+    native_cfg.velocity_scale = cfg.velocity_scale;
+    native_cfg.acceleration_scale = cfg.acceleration_scale;
+    native_cfg.jerk_scale = cfg.jerk_scale;
+    native_cfg.spline_order = (spline_order_override == 3 || spline_order_override == 5)
+            ? spline_order_override
+            : cfg.spline_order;
+    native_cfg.retimer = (cfg.retimer == MotionPlanningRetimer::Toppra)
+            ? planning::RetimerType::Toppra
+            : planning::RetimerType::Builtin;
+    native_cfg.stop_at_endpoints = cfg.stop_at_endpoints;
+    native_cfg.strict_ccd = cfg.strict_ccd;
+    native_cfg.use_global_seeding = cfg.use_global_seeding;
+    native_cfg.num_seeds = cfg.num_seeds;
+    native_cfg.retime = true;
+    return native_cfg;
+}
+
+std::vector<Vector3> BuildEndEffectorPathPoints(const planning::TrajectoryNative& traj,
+                                                const planning::WorldSnapshot& snap,
+                                                int ee_link_id,
+                                                const std::atomic<bool>* cancel_flag,
+                                                bool* out_cancelled) {
+    if (out_cancelled != nullptr) {
+        *out_cancelled = false;
+    }
+    std::vector<Vector3> pts;
+    const int T = traj.num_waypoints();
+    const int J = traj.num_joints();
+    const int ee_id = (ee_link_id >= 0 && ee_link_id < snap.kin.num_bodies())
+            ? ee_link_id
+            : (snap.kin.num_bodies() - 1);
+    const int ee_substeps = 8;
+    if (T < 2 || J != snap.kin.num_joints() || ee_id < 0) {
+        return pts;
+    }
+    std::vector<double> samples;
+    traj.sample_segments(ee_substeps, samples);
+    const int64_t S = static_cast<int64_t>((T - 1) * ee_substeps + 1);
+    std::vector<planning::Vec3> bpos(static_cast<std::size_t>(snap.kin.num_bodies()));
+    std::vector<planning::Mat3> brot(static_cast<std::size_t>(snap.kin.num_bodies()));
+    pts.reserve(static_cast<std::size_t>(S));
+    for (int64_t s = 0; s < S; ++s) {
+        if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
+            if (out_cancelled != nullptr) {
+                *out_cancelled = true;
+            }
+            pts.clear();
+            return pts;
+        }
+        snap.kin.fk_single(samples.data() + s * J, bpos.data(), brot.data());
+        pts.push_back(bpos[static_cast<std::size_t>(ee_id)].template cast<RealType>());
+    }
+    return pts;
+}
+
+std::vector<std::string> ResolveCanonicalJointNames(const PlanningSceneBridge& bridge,
+                                                    const planning::WorldSnapshot& snap) {
+    const int J = snap.kin.num_joints();
+    if (static_cast<int>(snap.kin.joint_names().size()) == J) {
+        return snap.kin.joint_names();
+    }
+    const auto& short_names = bridge.GetJointNames();
+    const std::string& robot_name = bridge.GetRobotName();
+    std::vector<std::string> names;
+    names.reserve(short_names.size());
+    for (const std::string& jn : short_names) {
+        names.push_back(robot_name.empty() ? jn : (robot_name + "::" + jn));
+    }
+    return names;
+}
+#endif
+
 } // namespace
 
 MotionPlanningSession::MotionPlanningSession()
@@ -276,6 +356,11 @@ void MotionPlanningSession::MarkTrajectoryStale() {
             last_status_message_ = "Scene or parameters changed; Re-Plan required.";
         }
         debug_overlay_.is_stale = true;
+        execution_eligibility_.snapshot_matches = false;
+        execution_eligibility_.executable_in_mujoco = false;
+        if (execution_eligibility_.reason.empty()) {
+            execution_eligibility_.reason = "Scene or parameters changed; Re-Plan required.";
+        }
         if (timeline_.visible) {
             RebuildPreviewOverlayAtCurrentTime();
         }
@@ -294,6 +379,7 @@ void MotionPlanningSession::ClearTrajectoryAndPreview() {
     debug_overlay_ = TrajectoryDebugOverlayData{};
     ResetCurrentTimeClearanceCache();
     profile_cache_ = TrajectoryProfileCache{};
+    execution_eligibility_ = TrajectoryExecutionEligibility{};
     last_retimer_name_.clear();
     last_retimer_solve_path_.clear();
     last_retimer_used_fallback_ = false;
@@ -578,6 +664,265 @@ void MotionPlanningSession::Stop() {
         status_ = MotionPlanningStatus::Cancelled;
         last_status_message_ = "Planning stopped by user.";
     }
+}
+
+bool MotionPlanningSession::IsTrajectoryExecutable() const noexcept {
+    return has_trajectory_ &&
+           !suspended_for_play_mode_ &&
+           status_ == MotionPlanningStatus::Ready &&
+           execution_eligibility_.executable_in_mujoco &&
+           planned_snapshot_id_.MatchesSnapshot(bound_snapshot_id_) &&
+           planned_request_revision_ == request_revision_;
+}
+
+TrajectoryExecutionEligibility MotionPlanningSession::RevalidateExecutionEligibility(
+        const Eigen::VectorXd* expected_locked_q) {
+#if !defined(GOBOT_HAS_PLANNING)
+    (void)expected_locked_q;
+    TrajectoryExecutionEligibility out;
+    out.reason = "Motion planning requires GOB_BUILD_COAL=ON.";
+    execution_eligibility_ = out;
+    return out;
+#else
+    TrajectoryExecutionEligibility out;
+    if (!has_trajectory_ || trajectory_.num_waypoints() < 2) {
+        out.reason = "No planned or imported trajectory available.";
+        execution_eligibility_ = out;
+        return out;
+    }
+    const PlanningSceneBridge& bridge = GetBridge();
+    if (!bridge.IsReady()) {
+        out.reason = bridge.HasSyncError() ? bridge.GetLastSyncError() : "Planning scene is not synchronized.";
+        execution_eligibility_ = out;
+        return out;
+    }
+    const auto live_snap = bridge.CaptureSnapshot();
+    const PlanningSnapshotIdentity cur_id = bridge.GetCurrentSnapshotIdentity();
+    if (!live_snap || !cur_id.IsValid()) {
+        out.reason = "Current planning snapshot unavailable.";
+        execution_eligibility_ = out;
+        return out;
+    }
+    if (planned_snapshot_id_.IsValid() && !cur_id.SameTopology(planned_snapshot_id_)) {
+        out.reason = "Current scene robot topology does not match trajectory.";
+        execution_eligibility_ = out;
+        return out;
+    }
+    const bool snapshot_matches = planned_snapshot_id_.MatchesSnapshot(cur_id) &&
+                                  planned_request_revision_ == request_revision_;
+    const planning::SolverConfigNative scfg = BuildSolverConfigNative(config_, trajectory_.spline_order);
+    const std::vector<std::uint8_t> active_mask = BuildActiveMask(bridge);
+    out = EvaluateTrajectoryExecutionEligibility(
+            *live_snap, trajectory_, scfg, active_mask, snapshot_matches,
+            /*joint_mapping_ok=*/true, expected_locked_q);
+    execution_eligibility_ = out;
+    return out;
+#endif
+}
+
+bool MotionPlanningSession::ExportTrajectoryToJsonFile(const std::string& path,
+                                                       std::string* out_error) const {
+#if !defined(GOBOT_HAS_PLANNING)
+    (void)path;
+    if (out_error != nullptr) {
+        *out_error = "Motion planning requires GOB_BUILD_COAL=ON.";
+    }
+    return false;
+#else
+    if (!has_trajectory_ || !planned_snapshot_ || trajectory_.num_waypoints() < 2) {
+        if (out_error != nullptr) {
+            *out_error = "No trajectory available to export.";
+        }
+        return false;
+    }
+    const PlanningSceneBridge& bridge = GetBridge();
+    const std::vector<std::string> canon_names = ResolveCanonicalJointNames(bridge, *planned_snapshot_);
+    if (static_cast<int>(canon_names.size()) != trajectory_.num_joints()) {
+        if (out_error != nullptr) {
+            *out_error = "Robot joint names do not match trajectory dimension.";
+        }
+        return false;
+    }
+
+    TrajectoryJsonMetadata meta;
+    meta.retimer = last_retimer_name_;
+    meta.retimer_solve_path = last_retimer_solve_path_;
+    meta.seed_strategy = last_seed_strategy_;
+    meta.strict_ccd = config_.strict_ccd;
+    meta.has_margin = true;
+    meta.margin = config_.margin;
+    meta.has_world_margin = true;
+    meta.world_margin = config_.world_margin;
+    meta.has_velocity_scale = true;
+    meta.velocity_scale = config_.velocity_scale;
+    meta.has_acceleration_scale = true;
+    meta.acceleration_scale = config_.acceleration_scale;
+    meta.has_jerk_scale = true;
+    meta.jerk_scale = config_.jerk_scale;
+    meta.has_stop_at_endpoints = true;
+    meta.stop_at_endpoints = config_.stop_at_endpoints;
+    const std::vector<std::uint8_t> active_mask = BuildActiveMask(bridge);
+    if (active_mask.size() == canon_names.size()) {
+        for (std::size_t j = 0; j < canon_names.size(); ++j) {
+            if (active_mask[j] != 0) {
+                meta.active_joints.push_back(canon_names[j]);
+            }
+        }
+    }
+
+    return WriteTrajectoryJsonFile(path, trajectory_, bridge.GetRobotName(), canon_names, meta, out_error);
+#endif
+}
+
+bool MotionPlanningSession::ImportTrajectoryFromJsonFile(const std::string& path,
+                                                         std::string* out_error) {
+#if !defined(GOBOT_HAS_PLANNING)
+    (void)path;
+    if (out_error != nullptr) {
+        *out_error = "Motion planning requires GOB_BUILD_COAL=ON.";
+    }
+    return false;
+#else
+    if (suspended_for_play_mode_) {
+        if (out_error != nullptr) {
+            *out_error = "Cannot import trajectory while Play Mode is active.";
+        }
+        return false;
+    }
+    PlanningSceneBridge& bridge = GetBridge();
+    bridge.SetDefaultDynamicLimits(config_.default_acceleration_limit,
+                                   config_.use_default_jerk_limit,
+                                   config_.default_jerk_limit);
+    if (!bridge.IsReady()) {
+        if (out_error != nullptr) {
+            *out_error = bridge.HasSyncError() ? bridge.GetLastSyncError()
+                                               : "No active robot synchronized for trajectory import.";
+        }
+        return false;
+    }
+    const auto live_snap = bridge.CaptureSnapshot();
+    const PlanningSnapshotIdentity cur_id = bridge.GetCurrentSnapshotIdentity();
+    if (!live_snap || !cur_id.IsValid()) {
+        if (out_error != nullptr) {
+            *out_error = "Current planning snapshot unavailable.";
+        }
+        return false;
+    }
+
+    ImportedTrajectoryDocument doc;
+    if (!ReadTrajectoryJsonFile(path, &doc, out_error)) {
+        return false;
+    }
+
+    const std::vector<std::string> canon_names = ResolveCanonicalJointNames(bridge, *live_snap);
+    planning::TrajectoryNative reordered;
+    if (!RemapTrajectoryJointsToRobot(doc, bridge.GetRobotName(), bridge.GetJointNames(),
+                                      canon_names, &reordered, out_error)) {
+        return false;
+    }
+
+    const planning::SolverConfigNative scfg = BuildSolverConfigNative(config_, reordered.spline_order);
+    const std::vector<std::uint8_t> active_mask = BuildActiveMask(bridge);
+    const TrajectoryExecutionEligibility elig = EvaluateTrajectoryExecutionEligibility(
+            *live_snap, reordered, scfg, active_mask,
+            /*snapshot_matches=*/true, /*joint_mapping_ok=*/true);
+    if (!elig.valid) {
+        if (out_error != nullptr) {
+            *out_error = elig.reason.empty() ? "Imported trajectory is structurally invalid." : elig.reason;
+        }
+        return false;
+    }
+
+    // Commit imported trajectory cleanly and disqualify any in-flight planning request.
+    InvalidateActiveRequest();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        completed_clearance_.reset();
+    }
+
+    const int T = reordered.num_waypoints();
+    trajectory_ = std::move(reordered);
+    planned_snapshot_ = live_snap;
+    planned_snapshot_id_ = cur_id;
+    bound_snapshot_id_ = cur_id;
+    planned_request_revision_ = request_revision_;
+    has_trajectory_ = true;
+    trajectory_waypoints_ = T;
+    trajectory_spline_order_ = trajectory_.spline_order;
+    trajectory_duration_s_ = std::max(0.0, static_cast<double>(trajectory_.times(T - 1) - trajectory_.times(0)));
+    start_q_ = trajectory_.positions.row(0).transpose();
+    goal_q_ = trajectory_.positions.row(T - 1).transpose();
+    has_start_q_ = true;
+    has_goal_q_ = true;
+
+    execution_eligibility_ = elig;
+    strict_ccd_status_ = elig.strict_ccd_status;
+    last_total_ms_ = 0.0;
+    last_seed_strategy_ = doc.metadata.seed_strategy.empty() ? "imported" : doc.metadata.seed_strategy;
+    last_retimer_name_ = doc.metadata.retimer;
+    last_retimer_solve_path_ = doc.metadata.retimer_solve_path;
+    last_retimer_used_fallback_ = false;
+    last_retimer_fallback_reason_.clear();
+
+    profile_cache_ = BuildProfileCacheForTrajectory(trajectory_, *live_snap, config_, bridge.GetJointNames());
+
+    TrajectoryDebugOverlayData dbg;
+    dbg.valid = true;
+    dbg.is_stale = !elig.dynamics_and_collision_ok;
+    dbg.ee_path_points = BuildEndEffectorPathPoints(trajectory_, *live_snap, ResolveEndEffectorLinkId(), nullptr, nullptr);
+    try {
+        auto clearance = planning::evaluate_trajectory_sampled_clearance(
+                *live_snap, trajectory_, config_.margin, config_.world_margin, 8, true, nullptr);
+        if (clearance.valid) {
+            dbg.has_sampled_clearance = true;
+            dbg.sampled_mesh_intersection = clearance.mesh_intersection;
+            dbg.sampled_is_self = clearance.is_self;
+            dbg.sampled_margin_violation = clearance.margin_violation;
+            dbg.sampled_min_distance = clearance.min_distance;
+            dbg.sampled_required_margin = clearance.required_margin;
+            dbg.sampled_worst_time = clearance.worst_time;
+            dbg.sampled_shape_pair = std::move(clearance.shape_pair);
+            dbg.has_witness_points = clearance.has_witness;
+            dbg.witness_a = clearance.witness_a.template cast<RealType>();
+            dbg.witness_b = clearance.witness_b.template cast<RealType>();
+            if (clearance.sample_times.size() == clearance.sample_min_distances.size() &&
+                clearance.sample_times.size() == clearance.sample_required_margins.size() &&
+                clearance.sample_times.size() == clearance.sample_is_self.size() &&
+                clearance.sample_times.size() == clearance.sample_mesh_intersection.size() &&
+                clearance.sample_times.size() == clearance.sample_margin_violation.size() &&
+                !clearance.sample_times.empty()) {
+                profile_cache_.has_clearance_profile = true;
+                profile_cache_.clearance_times = std::move(clearance.sample_times);
+                profile_cache_.clearance_min_distances = std::move(clearance.sample_min_distances);
+                profile_cache_.clearance_required_margins = std::move(clearance.sample_required_margins);
+                profile_cache_.clearance_is_self = std::move(clearance.sample_is_self);
+                profile_cache_.clearance_mesh_intersection = std::move(clearance.sample_mesh_intersection);
+                profile_cache_.clearance_margin_violation = std::move(clearance.sample_margin_violation);
+            }
+        }
+    } catch (const std::exception& ex) {
+        LOG_ERROR("MotionPlanningSession sampled clearance failed during import: {}", ex.what());
+    }
+    debug_overlay_ = std::move(dbg);
+
+    if (elig.dynamics_and_collision_ok) {
+        status_ = MotionPlanningStatus::Ready;
+        last_status_message_ = elig.executable_in_mujoco
+                ? "Imported (Ready)"
+                : ("Imported (Inspection only): " + elig.reason);
+    } else {
+        status_ = MotionPlanningStatus::Stale;
+        last_status_message_ = "Imported trajectory failed current-scene validation: " + elig.reason;
+    }
+
+    timeline_.visible = true;
+    timeline_.playing = false;
+    timeline_.current_time_s = 0.0;
+    timeline_.ping_pong_direction = 1;
+    ResetCurrentTimeClearanceCache();
+    RebuildPreviewOverlayAtCurrentTime();
+    return true;
+#endif
 }
 
 bool MotionPlanningSession::StartPreview() {
@@ -1031,6 +1376,7 @@ void MotionPlanningSession::Update(const Node* scene_root,
         planned_request_revision_ = res.request_revision;
         debug_overlay_ = std::move(res.debug_overlay);
         profile_cache_ = std::move(res.profile_cache);
+        execution_eligibility_ = std::move(res.execution_eligibility);
         ResetCurrentTimeClearanceCache();
         has_trajectory_ = (trajectory_.num_waypoints() >= 2);
         trajectory_waypoints_ = trajectory_.num_waypoints();
@@ -1049,6 +1395,11 @@ void MotionPlanningSession::Update(const Node* scene_root,
         } else {
             status_ = MotionPlanningStatus::Stale;
             debug_overlay_.is_stale = true;
+            execution_eligibility_.snapshot_matches = false;
+            execution_eligibility_.executable_in_mujoco = false;
+            if (execution_eligibility_.reason.empty()) {
+                execution_eligibility_.reason = "Scene or parameters changed during planning; Re-Plan required.";
+            }
             last_status_message_ = "Scene or parameters changed during planning; Re-Plan required.";
         }
         if (timeline_.visible) {
@@ -1144,22 +1495,7 @@ void MotionPlanningSession::WorkerLoop() {
                 native_req.goal_is_pose = false;
                 native_req.goal_qs = {req.goal_q};
                 native_req.active_mask = req.active_mask;
-                native_req.config.waypoints = req.config.waypoints;
-                native_req.config.margin = req.config.margin;
-                native_req.config.has_world_margin = true;
-                native_req.config.world_margin = req.config.world_margin;
-                native_req.config.velocity_scale = req.config.velocity_scale;
-                native_req.config.acceleration_scale = req.config.acceleration_scale;
-                native_req.config.jerk_scale = req.config.jerk_scale;
-                native_req.config.spline_order = req.config.spline_order;
-                native_req.config.retimer = (req.config.retimer == MotionPlanningRetimer::Toppra)
-                        ? planning::RetimerType::Toppra
-                        : planning::RetimerType::Builtin;
-                native_req.config.stop_at_endpoints = req.config.stop_at_endpoints;
-                native_req.config.strict_ccd = req.config.strict_ccd;
-                native_req.config.use_global_seeding = req.config.use_global_seeding;
-                native_req.config.num_seeds = req.config.num_seeds;
-                native_req.config.retime = true;
+                native_req.config = BuildSolverConfigNative(req.config);
 
                 // Plan directly against the immutable snapshot (no PlanningWorld mutation needed).
                 auto dummy_world = std::make_shared<planning::PlanningWorld>();
@@ -1193,33 +1529,20 @@ void MotionPlanningSession::WorkerLoop() {
                     dbg.valid = true;
                     dbg.is_stale = false;
 
-                    const int T = out.trajectory.num_waypoints();
-                    const int J = out.trajectory.num_joints();
-                    const int ee_id = (req.ee_link_id >= 0 && req.ee_link_id < req.snapshot->kin.num_bodies())
-                            ? req.ee_link_id
-                            : (req.snapshot->kin.num_bodies() - 1);
-                    const int ee_substeps = 8;
-                    if (T >= 2 && J == req.snapshot->kin.num_joints() && ee_id >= 0) {
-                        std::vector<double> samples;
-                        out.trajectory.sample_segments(ee_substeps, samples);
-                        const int64_t S = static_cast<int64_t>((T - 1) * ee_substeps + 1);
-                        std::vector<planning::Vec3> bpos(static_cast<std::size_t>(req.snapshot->kin.num_bodies()));
-                        std::vector<planning::Mat3> brot(static_cast<std::size_t>(req.snapshot->kin.num_bodies()));
-                        dbg.ee_path_points.reserve(static_cast<std::size_t>(S));
-                        for (int64_t s = 0; s < S; ++s) {
-                            if (cancel_ptr != nullptr && cancel_ptr->load(std::memory_order_relaxed)) {
-                                out.cancelled = true;
-                                out.success = false;
-                                out.reason = "planning cancelled";
-                                break;
-                            }
-                            req.snapshot->kin.fk_single(samples.data() + s * J, bpos.data(), brot.data());
-                            dbg.ee_path_points.push_back(bpos[static_cast<std::size_t>(ee_id)].template cast<RealType>());
-                        }
+                    bool ee_cancelled = false;
+                    dbg.ee_path_points = BuildEndEffectorPathPoints(
+                            out.trajectory, *req.snapshot, req.ee_link_id, cancel_ptr, &ee_cancelled);
+                    if (ee_cancelled) {
+                        out.cancelled = true;
+                        out.success = false;
+                        out.reason = "planning cancelled";
                     }
 
                     if (out.success && !out.cancelled) {
                         out.debug_overlay = std::move(dbg);
+                        out.execution_eligibility = EvaluateTrajectoryExecutionEligibility(
+                                *req.snapshot, out.trajectory, native_req.config, req.active_mask,
+                                /*snapshot_matches=*/true, /*joint_mapping_ok=*/true);
                     }
                 }
             } catch (const std::exception& ex) {
@@ -1317,6 +1640,7 @@ MotionPlanningDiagnostics MotionPlanningSession::GetDiagnostics() const {
     d.sampled_worst_time = debug_overlay_.sampled_worst_time;
     d.sampled_shape_pair = debug_overlay_.sampled_shape_pair;
     d.has_witness_points = debug_overlay_.has_witness_points;
+    d.execution_eligibility = execution_eligibility_;
     return d;
 }
 
