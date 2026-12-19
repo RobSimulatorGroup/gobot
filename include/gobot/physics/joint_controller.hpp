@@ -123,6 +123,12 @@ public:
                            RealType delta_time,
                            RealType bias_compensation_effort = 0.0);
 
+    RealType ComputeEffortFromProcessedCommand(const JointControllerState& state,
+                                               const JointControllerCommand& processed_command,
+                                               const JointControllerLimits& limits,
+                                               RealType delta_time,
+                                               RealType bias_compensation_effort = 0.0);
+
     static RealType ClampTargetPosition(RealType target_position, const JointControllerLimits& limits);
 
     static RealType ClampEffort(RealType effort, RealType effort_limit);

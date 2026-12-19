@@ -268,6 +268,14 @@ private:
                                               const std::string& joint_name,
                                               std::string* error) const;
 
+    JointControllerGains ResolveEffectiveJointGains(const MuJoCoJointBinding& binding,
+                                                    const PhysicsJointState& joint_state,
+                                                    PhysicsJointControlMode effective_mode) const;
+
+    void ResetJointControllerState(std::size_t environment_index,
+                                   const std::string& robot_name,
+                                   const std::string& joint_name);
+
     struct MuJoCoLinkBinding {
         std::size_t robot_index{0};
         std::size_t link_index{0};

@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <limits>
 
 #include <gobot/physics/joint_controller.hpp>
@@ -403,4 +404,37 @@ TEST(TestJointController, effort_envelope_clamps_to_zero_at_and_above_motor_velo
                 14.0,
                 CMP_EPSILON);
     EXPECT_FALSE(unlimited_controller.GetTelemetry().effort_saturated);
+}
+
+TEST(TestJointController, process_command_and_compute_effort_from_processed_match_compute_effort) {
+    gobot::JointController split_ctrl({20.0, 3.0, 5.0, 0.5});
+    gobot::JointController direct_ctrl({20.0, 3.0, 5.0, 0.5});
+
+    gobot::JointActuatorModel model;
+    model.command_delay_steps = 2;
+    model.command_slew_rate = 10.0;
+    split_ctrl.SetActuatorModel(model);
+    direct_ctrl.SetActuatorModel(model);
+
+    gobot::JointControllerLimits limits;
+    limits.effort_limit = 15.0;
+
+    const std::array<gobot::JointControllerCommand, 4> sequence{{
+            {gobot::PhysicsJointControlMode::Position, 0.5, 0.2, 2.0, true},
+            {gobot::PhysicsJointControlMode::Position, 0.5, 0.0, 0.0, false},
+            {gobot::PhysicsJointControlMode::Effort, 0.0, 0.0, 4.0, true},
+            {gobot::PhysicsJointControlMode::Passive, 0.0, 0.0, 0.0, false},
+    }};
+    const gobot::JointControllerState state{0.1, -0.2};
+    for (const auto& cmd : sequence) {
+        const gobot::JointControllerCommand processed = split_ctrl.ProcessCommand(state, cmd, 0.01);
+        const gobot::RealType split_effort =
+                split_ctrl.ComputeEffortFromProcessedCommand(state, processed, limits, 0.01, 3.5);
+        const gobot::RealType direct_effort =
+                direct_ctrl.ComputeEffort(state, cmd, limits, 0.01, 3.5);
+        EXPECT_FLOAT_EQ(split_effort, direct_effort);
+        EXPECT_FLOAT_EQ(split_ctrl.GetIntegralError(), direct_ctrl.GetIntegralError());
+        EXPECT_EQ(split_ctrl.GetTelemetry().delayed, direct_ctrl.GetTelemetry().delayed);
+        EXPECT_EQ(split_ctrl.GetTelemetry().effort_saturated, direct_ctrl.GetTelemetry().effort_saturated);
+    }
 }

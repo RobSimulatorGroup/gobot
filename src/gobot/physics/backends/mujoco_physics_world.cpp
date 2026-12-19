@@ -718,10 +718,22 @@ bool MuJoCoPhysicsWorld::RestoreCheckpoint(
             return false;
         }
         mujoco_detail::MuJoCoBatch::Lease runtime_access(batch_runtime_.get(), static_cast<int>(environment_index));
-        EnvironmentState(environment_index) = checkpoint->scene_states_[environment_index];
+        PhysicsSceneState& restored_state = EnvironmentState(environment_index);
+        restored_state = checkpoint->scene_states_[environment_index];
         for (std::size_t binding_index = 0; binding_index < joint_bindings_.size();
              ++binding_index) {
-            joint_bindings_[binding_index].controllers[environment_index].RestoreRuntimeState(
+            MuJoCoJointBinding& binding = joint_bindings_[binding_index];
+            JointController& controller = binding.controllers[environment_index];
+            if (binding.robot_index < restored_state.robots.size() &&
+                binding.joint_index < restored_state.robots[binding.robot_index].joints.size()) {
+                const PhysicsJointState& restored_joint =
+                        restored_state.robots[binding.robot_index].joints[binding.joint_index];
+                controller.SetGains(ResolveEffectiveJointGains(
+                        binding, restored_joint, restored_joint.control_mode));
+            } else {
+                controller.SetGains(settings_.default_joint_gains);
+            }
+            controller.RestoreRuntimeState(
                     checkpoint->controller_states_[binding_index * environment_count +
                                                    environment_index]);
         }
@@ -1447,6 +1459,58 @@ bool MuJoCoPhysicsWorld::ValidateUnifiedTorqueControlTopology(const std::string&
         error->clear();
     }
     return true;
+}
+
+JointControllerGains MuJoCoPhysicsWorld::ResolveEffectiveJointGains(
+        const MuJoCoJointBinding& binding,
+        const PhysicsJointState& joint_state,
+        PhysicsJointControlMode effective_mode) const {
+    if (joint_state.joint_gains_override.has_value()) {
+        return *joint_state.joint_gains_override;
+    }
+
+    JointControllerGains effective_gains = settings_.default_joint_gains;
+    if (binding.position_stiffness > 0.0) {
+        effective_gains.position_stiffness = binding.position_stiffness;
+    }
+    if (effective_mode == PhysicsJointControlMode::Position) {
+        if (binding.position_damping > 0.0) {
+            effective_gains.velocity_damping = binding.position_damping;
+        } else if (binding.velocity_actuator_id >= 0 &&
+                   settings_.default_joint_gains.velocity_damping > 0.0) {
+            effective_gains.velocity_damping =
+                    binding.velocity_damping > 0.0
+                            ? binding.velocity_damping
+                            : settings_.default_joint_gains.velocity_damping;
+        } else if (binding.position_actuator_id >= 0 &&
+                   binding.passive_damping > 0.0) {
+            effective_gains.velocity_damping = 0.0;
+        }
+    } else if (effective_mode == PhysicsJointControlMode::Velocity &&
+               binding.velocity_damping > 0.0) {
+        effective_gains.velocity_damping = binding.velocity_damping;
+    }
+    return effective_gains;
+}
+
+void MuJoCoPhysicsWorld::ResetJointControllerState(std::size_t environment_index,
+                                                   const std::string& robot_name,
+                                                   const std::string& joint_name) {
+    for (MuJoCoJointBinding& binding : joint_bindings_) {
+        if (binding.robot_index >= scene_state_.robots.size()) {
+            continue;
+        }
+        const PhysicsRobotState& robot = scene_state_.robots[binding.robot_index];
+        if (robot.name != robot_name || binding.joint_index >= robot.joints.size()) {
+            continue;
+        }
+        if (robot.joints[binding.joint_index].joint_name == joint_name) {
+            if (environment_index < binding.controllers.size()) {
+                binding.controllers[environment_index].Reset();
+            }
+            return;
+        }
+    }
 }
 
 bool MuJoCoPhysicsWorld::IsEnvironmentIndexValid(std::size_t environment_index) const {

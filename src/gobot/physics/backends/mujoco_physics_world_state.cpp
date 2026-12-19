@@ -51,6 +51,7 @@ bool MuJoCoPhysicsWorld::ResetJointState(const std::string& robot_name,
     }
 
 #ifdef GOBOT_HAS_MUJOCO
+    ResetJointControllerState(0, robot_name, joint_name);
     mujoco_detail::MuJoCoBatch::Lease runtime_access(batch_runtime_.get(), 0);
     if (ModelForEnvironment(0) && DataForEnvironment(0)) {
         if (!environment_states_.empty()) {
@@ -79,6 +80,7 @@ bool MuJoCoPhysicsWorld::ResetEnvironmentJointState(std::size_t environment_inde
     if (!ResetJointStateIn(state, robot_name, joint_name, position, velocity)) {
         return false;
     }
+    ResetJointControllerState(environment_index, robot_name, joint_name);
 
 #ifdef GOBOT_HAS_MUJOCO
     SyncStateToMuJoCo(environment_index);
@@ -576,40 +578,25 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
         data->qfrc_applied[velocity_index] = 0.0;
     }
 
-    // Compute zero-acceleration inverse-dynamics bias C(q, qdot)*qdot + g(q) on demand
-    // without mutating qpos, qvel, or qacc.
+    // Phase 1: Consume each controllable joint's command delay/filter queue exactly ONCE
+    // and determine control-path routing and bias-compensation demand from the effective
+    // command that actually takes effect on this physics step.
+    struct PreparedJointControl {
+        std::size_t binding_index{0};
+        PhysicsJointState* joint_state{nullptr};
+        const PhysicsJointSnapshot* joint_snapshot{nullptr};
+        JointController* controller{nullptr};
+        JointControllerState controller_state;
+        JointControllerCommand effective_command;
+        JointControllerLimits limits;
+        bool use_unified_torque_control{false};
+    };
+    std::vector<PreparedJointControl> prepared_joints;
+    prepared_joints.reserve(joint_bindings_.size());
+
     bool need_bias_forces = false;
-    for (const MuJoCoJointBinding& binding : joint_bindings_) {
-        if (binding.robot_index >= state.robots.size()) {
-            continue;
-        }
-        const PhysicsRobotState& robot_state = state.robots[binding.robot_index];
-        if (binding.joint_index >= robot_state.joints.size()) {
-            continue;
-        }
-        const PhysicsJointState& joint_state = robot_state.joints[binding.joint_index];
-        if (binding.joint_type == mjJNT_FREE || binding.joint_type == mjJNT_BALL ||
-            binding.dof_address < 0 || binding.dof_address >= model->nv ||
-            !binding.supports_unified_torque_control) {
-            continue;
-        }
-        if (joint_state.control_mode != PhysicsJointControlMode::Passive &&
-            joint_state.compensate_bias) {
-            need_bias_forces = true;
-            break;
-        }
-    }
-
-    std::vector<mjtNum> bias_forces;
-    if (need_bias_forces) {
-        mj_kinematics(model, data);
-        mj_comPos(model, data);
-        mj_comVel(model, data);
-        bias_forces.resize(static_cast<std::size_t>(model->nv), 0.0);
-        mj_rne(model, data, 0, bias_forces.data());
-    }
-
-    for (MuJoCoJointBinding& binding : joint_bindings_) {
+    for (std::size_t binding_index = 0; binding_index < joint_bindings_.size(); ++binding_index) {
+        MuJoCoJointBinding& binding = joint_bindings_[binding_index];
         if (binding.robot_index >= state.robots.size()) {
             continue;
         }
@@ -623,7 +610,6 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
         if (binding.joint_type == mjJNT_FREE || binding.joint_type == mjJNT_BALL) {
             continue;
         }
-
         if (binding.dof_address < 0 || binding.dof_address >= model->nv) {
             continue;
         }
@@ -638,11 +624,6 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
             binding.controllers.resize(environment_index + 1, JointController(settings_.default_joint_gains));
         }
         JointController& controller = binding.controllers[environment_index];
-        controller.SetGains(settings_.default_joint_gains);
-        SetActuatorControl(model, data, binding.motor_actuator_id, 0.0);
-        SetActuatorControl(model, data, binding.position_actuator_id, 0.0);
-        SetActuatorControl(model, data, binding.velocity_actuator_id, 0.0);
-
         const PhysicsJointSnapshot* joint_snapshot = nullptr;
         JointControllerLimits limits;
         if (binding.robot_index < scene_snapshot_.robots.size() &&
@@ -651,6 +632,58 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
             limits = MakeJointControllerLimits(*joint_snapshot);
             controller.SetActuatorModel(joint_snapshot->actuator_model);
         }
+
+        const JointControllerCommand effective_command = controller.ProcessCommand(
+                controller_state, MakeJointControllerCommand(joint_state), delta_time);
+
+        const bool use_unified_torque_control =
+                binding.supports_unified_torque_control &&
+                effective_command.mode != PhysicsJointControlMode::Passive &&
+                (joint_state.joint_gains_override.has_value() ||
+                 RequiresUnifiedTorqueControl(effective_command));
+
+        if (use_unified_torque_control && effective_command.compensate_bias) {
+            need_bias_forces = true;
+        }
+
+        prepared_joints.push_back({
+                binding_index,
+                &joint_state,
+                joint_snapshot,
+                &controller,
+                controller_state,
+                effective_command,
+                limits,
+                use_unified_torque_control,
+        });
+    }
+
+    // Phase 1.5: Compute zero-acceleration inverse-dynamics bias C(q, qdot)*qdot + g(q)
+    // on demand without mutating qpos, qvel, or qacc.
+    std::vector<mjtNum> bias_forces;
+    if (need_bias_forces) {
+        mj_kinematics(model, data);
+        mj_comPos(model, data);
+        mj_comVel(model, data);
+        bias_forces.resize(static_cast<std::size_t>(model->nv), 0.0);
+        mj_rne(model, data, 0, bias_forces.data());
+    }
+
+    // Phase 2: Dispatch unified torque control or legacy actuator control strictly
+    // from each joint's effective command.
+    for (PreparedJointControl& prepared : prepared_joints) {
+        const MuJoCoJointBinding& binding = joint_bindings_[prepared.binding_index];
+        PhysicsJointState& joint_state = *prepared.joint_state;
+        const PhysicsJointSnapshot* joint_snapshot = prepared.joint_snapshot;
+        JointController& controller = *prepared.controller;
+        const JointControllerState& controller_state = prepared.controller_state;
+        const JointControllerCommand& effective_command = prepared.effective_command;
+        JointControllerLimits limits = prepared.limits;
+
+        controller.SetGains(settings_.default_joint_gains);
+        SetActuatorControl(model, data, binding.motor_actuator_id, 0.0);
+        SetActuatorControl(model, data, binding.position_actuator_id, 0.0);
+        SetActuatorControl(model, data, binding.velocity_actuator_id, 0.0);
 
         const auto publish_telemetry = [&joint_state, &controller]() {
             const JointControllerTelemetry& telemetry = controller.GetTelemetry();
@@ -664,11 +697,7 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
             joint_state.effort_saturated = telemetry.effort_saturated;
         };
 
-        const bool use_unified_torque_control =
-                binding.supports_unified_torque_control &&
-                RequiresUnifiedTorqueControl(joint_state);
-
-        if (use_unified_torque_control) {
+        if (prepared.use_unified_torque_control) {
             for (int actuator_id : binding.all_actuator_ids) {
                 if (actuator_id == binding.motor_actuator_id) {
                     RestoreActuatorFromBaseline(baseline_model, model, actuator_id);
@@ -677,32 +706,8 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
                 }
             }
 
-            JointControllerGains effective_gains = settings_.default_joint_gains;
-            if (joint_state.joint_gains_override.has_value()) {
-                effective_gains = *joint_state.joint_gains_override;
-            } else {
-                if (binding.position_stiffness > 0.0) {
-                    effective_gains.position_stiffness = binding.position_stiffness;
-                }
-                if (joint_state.control_mode == PhysicsJointControlMode::Position) {
-                    if (binding.position_damping > 0.0) {
-                        effective_gains.velocity_damping = binding.position_damping;
-                    } else if (binding.velocity_actuator_id >= 0 &&
-                               settings_.default_joint_gains.velocity_damping > 0.0) {
-                        effective_gains.velocity_damping =
-                                binding.velocity_damping > 0.0
-                                        ? binding.velocity_damping
-                                        : settings_.default_joint_gains.velocity_damping;
-                    } else if (binding.position_actuator_id >= 0 &&
-                               binding.passive_damping > 0.0) {
-                        effective_gains.velocity_damping = 0.0;
-                    }
-                } else if (joint_state.control_mode == PhysicsJointControlMode::Velocity &&
-                           binding.velocity_damping > 0.0) {
-                    effective_gains.velocity_damping = binding.velocity_damping;
-                }
-            }
-            controller.SetGains(effective_gains);
+            controller.SetGains(ResolveEffectiveJointGains(
+                    binding, joint_state, effective_command.mode));
 
             const auto tighten_limit = [&limits](RealType bound) {
                 if (std::isfinite(bound) && bound > RealType{0.0}) {
@@ -727,13 +732,13 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
             }
 
             const RealType bias_effort =
-                    (joint_state.compensate_bias &&
+                    (effective_command.compensate_bias &&
                      binding.dof_address < static_cast<int>(bias_forces.size()))
                             ? static_cast<RealType>(bias_forces[binding.dof_address])
                             : RealType{0.0};
-            const RealType effort = controller.ComputeEffort(
+            const RealType effort = controller.ComputeEffortFromProcessedCommand(
                     controller_state,
-                    MakeJointControllerCommand(joint_state),
+                    effective_command,
                     limits,
                     delta_time,
                     bias_effort);
@@ -758,10 +763,8 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
                 binding.velocity_actuator_id >= 0;
 
         if (has_native_actuator) {
-            switch (joint_state.control_mode) {
+            switch (effective_command.mode) {
                 case PhysicsJointControlMode::Passive:
-                    controller.ProcessCommand(
-                            controller_state, MakeJointControllerCommand(joint_state), delta_time);
                     break;
                 case PhysicsJointControlMode::Effort:
                     {
@@ -772,10 +775,8 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
                             }
                         }
                     }
-                    const JointControllerCommand command = controller.ProcessCommand(
-                            controller_state, MakeJointControllerCommand(joint_state), delta_time);
                     const RealType effort = controller.ApplyEffortEnvelope(
-                            command.target_effort, controller_state, limits);
+                            effective_command.target_effort, controller_state, limits);
                     if (binding.motor_actuator_id >= 0) {
                         SetMotorActuator(model, data, binding.motor_actuator_id, effort);
                     } else {
@@ -785,8 +786,6 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
                     }
                 case PhysicsJointControlMode::Position:
                     if (binding.position_actuator_id >= 0) {
-                        const JointControllerCommand command = controller.ProcessCommand(
-                                controller_state, MakeJointControllerCommand(joint_state), delta_time);
                         const RealType strength_scale =
                                 controller.GetStrengthScaleAtVelocity(controller_state.velocity);
                         const RealType stiffness = binding.position_stiffness > 0.0
@@ -795,7 +794,7 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
                         SetPositionActuator(model,
                                             data,
                                             binding.position_actuator_id,
-                                            command.target_position,
+                                            effective_command.target_position,
                                             stiffness * strength_scale,
                                             binding.position_actuator_is_standard,
                                             binding.position_damping > 0.0
@@ -808,7 +807,7 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
                             SetVelocityActuator(model,
                                                 data,
                                                 binding.velocity_actuator_id,
-                                                command.target_velocity,
+                                                effective_command.target_velocity,
                                                 damping * strength_scale,
                                                 binding.velocity_actuator_is_standard);
                         } else if (binding.position_damping <= 0.0 &&
@@ -825,10 +824,8 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
                                 }
                             }
                         }
-                        const RealType effort = controller.ComputeEffort(controller_state,
-                                                                         MakeJointControllerCommand(joint_state),
-                                                                         limits,
-                                                                         delta_time);
+                        const RealType effort = controller.ComputeEffortFromProcessedCommand(
+                                controller_state, effective_command, limits, delta_time);
                         if (binding.motor_actuator_id >= 0) {
                             SetMotorActuator(model, data, binding.motor_actuator_id, effort);
                         } else {
@@ -838,15 +835,13 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
                     break;
                 case PhysicsJointControlMode::Velocity:
                     if (binding.velocity_actuator_id >= 0) {
-                        const JointControllerCommand command = controller.ProcessCommand(
-                                controller_state, MakeJointControllerCommand(joint_state), delta_time);
                         const RealType damping = binding.velocity_damping > 0.0
                                                          ? binding.velocity_damping
                                                          : settings_.default_joint_gains.velocity_damping;
                         SetVelocityActuator(model,
                                             data,
                                             binding.velocity_actuator_id,
-                                            command.target_velocity,
+                                            effective_command.target_velocity,
                                             damping * controller.GetStrengthScaleAtVelocity(
                                                               controller_state.velocity),
                                             binding.velocity_actuator_is_standard);
@@ -858,10 +853,8 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
                                 }
                             }
                         }
-                        const RealType effort = controller.ComputeEffort(controller_state,
-                                                                         MakeJointControllerCommand(joint_state),
-                                                                         limits,
-                                                                         delta_time);
+                        const RealType effort = controller.ComputeEffortFromProcessedCommand(
+                                controller_state, effective_command, limits, delta_time);
                         if (binding.motor_actuator_id >= 0) {
                             SetMotorActuator(model, data, binding.motor_actuator_id, effort);
                         } else {
@@ -874,10 +867,8 @@ void MuJoCoPhysicsWorld::ApplyControlsToMuJoCo(std::size_t environment_index, Re
             continue;
         }
 
-        const RealType effort = controller.ComputeEffort(controller_state,
-                                                         MakeJointControllerCommand(joint_state),
-                                                         limits,
-                                                         delta_time);
+        const RealType effort = controller.ComputeEffortFromProcessedCommand(
+                controller_state, effective_command, limits, delta_time);
         data->qfrc_applied[binding.dof_address] = effort;
         publish_telemetry();
     }

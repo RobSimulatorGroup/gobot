@@ -219,6 +219,16 @@ RealType JointController::ComputeEffort(const JointControllerState& state,
                                         RealType delta_time,
                                         RealType bias_compensation_effort) {
     const JointControllerCommand processed = ProcessCommand(state, command, delta_time);
+    return ComputeEffortFromProcessedCommand(
+            state, processed, limits, delta_time, bias_compensation_effort);
+}
+
+RealType JointController::ComputeEffortFromProcessedCommand(
+        const JointControllerState& state,
+        const JointControllerCommand& processed,
+        const JointControllerLimits& limits,
+        RealType delta_time,
+        RealType bias_compensation_effort) {
     const RealType bias_term =
             (processed.compensate_bias && std::isfinite(bias_compensation_effort))
                     ? bias_compensation_effort

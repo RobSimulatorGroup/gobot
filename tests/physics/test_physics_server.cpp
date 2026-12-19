@@ -3999,3 +3999,393 @@ TEST(TestPhysicsServer, mujoco_velocity_and_torque_feedforward_improve_tracking)
 
     Object::Delete(robot);
 }
+
+TEST(TestPhysicsServer, mujoco_delayed_command_routing_preserves_feedforward_bias_and_mode_switches) {
+    using namespace gobot;
+    PhysicsServer physics_server;
+    if (!physics_server.IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    auto make_delayed_arm = [](std::uint32_t delay_steps) {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("delay_bot");
+        auto* base = Object::New<Link3D>();
+        base->SetName("base");
+        robot->AddChild(base);
+
+        auto* joint = Object::New<Joint3D>();
+        joint->SetName("hinge");
+        joint->SetJointType(JointType::Revolute);
+        joint->SetParentLink("base");
+        joint->SetChildLink("arm");
+        joint->SetAxis({0.0, 1.0, 0.0});
+        joint->SetLowerLimit(-3.14);
+        joint->SetUpperLimit(3.14);
+        joint->SetEffortLimit(3.0);
+        joint->SetDriveMode(JointDriveMode::Position);
+        joint->SetDriveStiffness(200.0);
+        joint->SetDriveDamping(15.0);
+        auto cfg = MakeRef<JointActuatorConfig>();
+        cfg->SetCommandDelaySteps(delay_steps);
+        joint->SetActuatorConfig(cfg);
+        base->AddChild(joint);
+
+        auto* arm = Object::New<Link3D>();
+        arm->SetName("arm");
+        arm->SetPosition({0.5, 0.0, 0.0});
+        arm->SetHasInertial(true);
+        arm->SetMass(1.5);
+        arm->SetInertiaDiagonal({0.06, 0.06, 0.06});
+        joint->AddChild(arm);
+        return robot;
+    };
+
+    // Part A: Feedforward zeroing on step 1/2 must NOT alter the emerging delayed command's applied torque
+    // for both command_delay_steps=1 and command_delay_steps=2 (zero gravity, native Position actuator).
+    for (std::uint32_t delay_steps : {1U, 2U}) {
+        SCOPED_TRACE(delay_steps);
+        PhysicsWorldSettings zero_g;
+        zero_g.fixed_time_step = 0.002;
+        zero_g.gravity = Vector3::Zero();
+
+        auto* r_zero = make_delayed_arm(delay_steps);
+        auto* r_nonzero = make_delayed_arm(delay_steps);
+        Ref<PhysicsWorld> w_zero = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, zero_g);
+        Ref<PhysicsWorld> w_nonzero = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, zero_g);
+        ASSERT_TRUE(BuildWorldFromScene(w_zero, r_zero));
+        ASSERT_TRUE(BuildWorldFromScene(w_nonzero, r_nonzero));
+
+        JointControllerCommand first_cmd;
+        first_cmd.mode = PhysicsJointControlMode::Position;
+        first_cmd.target_position = 0.0;
+        first_cmd.target_effort = 2.0;
+
+        ASSERT_TRUE(w_zero->SetJointCommand("delay_bot", "hinge", first_cmd));
+        ASSERT_TRUE(w_nonzero->SetJointCommand("delay_bot", "hinge", first_cmd));
+        // Step 0: inside delay warm-up -> zero effort.
+        ASSERT_TRUE(w_zero->Step(0.002).completed);
+        ASSERT_TRUE(w_nonzero->Step(0.002).completed);
+        EXPECT_NEAR(w_zero->GetSceneState().robots[0].joints[0].effort, 0.0, 1e-6);
+
+        // Next steps submit different future feedforward (0.0 vs 1.0): neither can affect step `delay_steps`!
+        JointControllerCommand zero_ff = first_cmd;
+        zero_ff.target_effort = 0.0;
+        JointControllerCommand one_ff = first_cmd;
+        one_ff.target_effort = 1.0;
+        ASSERT_TRUE(w_zero->SetJointCommand("delay_bot", "hinge", zero_ff));
+        ASSERT_TRUE(w_nonzero->SetJointCommand("delay_bot", "hinge", one_ff));
+
+        for (std::uint32_t s = 1; s < delay_steps; ++s) {
+            ASSERT_TRUE(w_zero->Step(0.002).completed);
+            ASSERT_TRUE(w_nonzero->Step(0.002).completed);
+            EXPECT_NEAR(w_zero->GetSceneState().robots[0].joints[0].effort, 0.0, 1e-6);
+        }
+
+        // At step == delay_steps, first_cmd (target_effort=2.0) emerges identically in both worlds!
+        ASSERT_TRUE(w_zero->Step(0.002).completed);
+        ASSERT_TRUE(w_nonzero->Step(0.002).completed);
+        EXPECT_NEAR(w_zero->GetSceneState().robots[0].joints[0].effort, 2.0, 1e-4);
+        EXPECT_FLOAT_EQ(w_zero->GetSceneState().robots[0].joints[0].effort,
+                        w_nonzero->GetSceneState().robots[0].joints[0].effort);
+
+        // Next step pops zero_ff vs one_ff: they now diverge cleanly.
+        ASSERT_TRUE(w_zero->Step(0.002).completed);
+        ASSERT_TRUE(w_nonzero->Step(0.002).completed);
+        EXPECT_GT(w_nonzero->GetSceneState().robots[0].joints[0].effort -
+                          w_zero->GetSceneState().robots[0].joints[0].effort,
+                  0.5);
+
+        Object::Delete(r_zero);
+        Object::Delete(r_nonzero);
+    }
+
+    // Part B: Turning compensate_bias OFF while an earlier compensate_bias=true command is still
+    // in the delay queue must still run mj_rne and apply bias compensation when that command emerges.
+    {
+        PhysicsWorldSettings with_g;
+        with_g.fixed_time_step = 0.002;
+        with_g.gravity = {0.0, 0.0, -9.81};
+
+        auto* r_toggle = make_delayed_arm(1);
+        auto* r_hold = make_delayed_arm(1);
+        Ref<PhysicsWorld> w_toggle = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, with_g);
+        Ref<PhysicsWorld> w_hold = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, with_g);
+        ASSERT_TRUE(BuildWorldFromScene(w_toggle, r_toggle));
+        ASSERT_TRUE(BuildWorldFromScene(w_hold, r_hold));
+
+        ASSERT_TRUE(w_toggle->SetJointGains("delay_bot", "hinge", {0.0, 0.0, 0.0, 0.0}));
+        ASSERT_TRUE(w_hold->SetJointGains("delay_bot", "hinge", {0.0, 0.0, 0.0, 0.0}));
+
+        JointControllerCommand bias_on;
+        bias_on.mode = PhysicsJointControlMode::Position;
+        bias_on.target_position = 0.0;
+        bias_on.compensate_bias = true;
+        ASSERT_TRUE(w_toggle->SetJointCommand("delay_bot", "hinge", bias_on));
+        ASSERT_TRUE(w_hold->SetJointCommand("delay_bot", "hinge", bias_on));
+        ASSERT_TRUE(w_toggle->Step(0.002).completed);
+        ASSERT_TRUE(w_hold->Step(0.002).completed);
+
+        // Now turn compensate_bias OFF in w_toggle while keeping it ON in w_hold.
+        JointControllerCommand bias_off = bias_on;
+        bias_off.compensate_bias = false;
+        ASSERT_TRUE(w_toggle->SetJointCommand("delay_bot", "hinge", bias_off));
+        ASSERT_TRUE(w_toggle->Step(0.002).completed);
+        ASSERT_TRUE(w_hold->Step(0.002).completed);
+
+        // Step 1 executes step 0's bias_on command -> both must apply identical non-zero gravity bias torque!
+        EXPECT_GT(std::abs(w_toggle->GetSceneState().robots[0].joints[0].effort), 1.0);
+        EXPECT_FLOAT_EQ(w_toggle->GetSceneState().robots[0].joints[0].effort,
+                        w_hold->GetSceneState().robots[0].joints[0].effort);
+
+        // Step 2 executes step 1's bias_off command -> w_toggle drops to 0.0 while w_hold keeps compensating.
+        ASSERT_TRUE(w_toggle->Step(0.002).completed);
+        ASSERT_TRUE(w_hold->Step(0.002).completed);
+        EXPECT_NEAR(w_toggle->GetSceneState().robots[0].joints[0].effort, 0.0, 1e-6);
+        EXPECT_GT(std::abs(w_hold->GetSceneState().robots[0].joints[0].effort), 1.0);
+
+        Object::Delete(r_toggle);
+        Object::Delete(r_hold);
+    }
+
+    // Part C: Cross-mode switch (Effort -> Position) across command_delay_steps=1 executes Effort on step 1
+    // (with native Position actuator muted) and switches to Position on step 2.
+    {
+        PhysicsWorldSettings zero_g;
+        zero_g.fixed_time_step = 0.002;
+        zero_g.gravity = Vector3::Zero();
+
+        auto* robot = make_delayed_arm(1);
+        Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, zero_g);
+        ASSERT_TRUE(BuildWorldFromScene(world, robot));
+        ASSERT_TRUE(world->ResetJointState("delay_bot", "hinge", -0.5, 0.0));
+
+        JointControllerCommand eff_cmd;
+        eff_cmd.mode = PhysicsJointControlMode::Effort;
+        eff_cmd.target_effort = 2.0;
+        ASSERT_TRUE(world->SetJointCommand("delay_bot", "hinge", eff_cmd));
+        ASSERT_TRUE(world->Step(0.002).completed);  // warm-up -> 0 effort
+        EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].effort, 0.0, 1e-6);
+
+        // Submit Position(-0.5) on step 1; step 1 must STILL execute step 0's Effort(2.0), NOT Position!
+        ASSERT_TRUE(world->SetJointControl("delay_bot", "hinge", PhysicsJointControlMode::Position, -0.5));
+        ASSERT_TRUE(world->Step(0.002).completed);
+        EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].effort, 2.0, 1e-4);
+
+        // Step 2 now executes Position(-0.5) with native Position actuator restored (pulls back toward -0.5).
+        ASSERT_TRUE(world->Step(0.002).completed);
+        EXPECT_LT(world->GetSceneState().robots[0].joints[0].effort, 0.0);
+
+        Object::Delete(robot);
+    }
+}
+
+TEST(TestPhysicsServer, mujoco_single_joint_reset_clears_controller_delay_queue_and_integral_per_env) {
+    using namespace gobot;
+    PhysicsServer physics_server;
+    if (!physics_server.IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("reset_bot");
+    auto* base = Object::New<Link3D>();
+    base->SetName("base");
+    robot->AddChild(base);
+
+    auto* joint = Object::New<Joint3D>();
+    joint->SetName("hinge");
+    joint->SetJointType(JointType::Revolute);
+    joint->SetParentLink("base");
+    joint->SetChildLink("arm");
+    joint->SetAxis({0.0, 1.0, 0.0});
+    joint->SetLowerLimit(-3.14);
+    joint->SetUpperLimit(3.14);
+    joint->SetEffortLimit(10.0);
+    joint->SetDriveMode(JointDriveMode::Position);
+    joint->SetDriveStiffness(200.0);
+    joint->SetDriveDamping(15.0);
+    auto cfg = MakeRef<JointActuatorConfig>();
+    cfg->SetCommandDelaySteps(1);
+    joint->SetActuatorConfig(cfg);
+    base->AddChild(joint);
+
+    auto* arm = Object::New<Link3D>();
+    arm->SetName("arm");
+    arm->SetPosition({0.5, 0.0, 0.0});
+    arm->SetHasInertial(true);
+    arm->SetMass(1.5);
+    arm->SetInertiaDiagonal({0.06, 0.06, 0.06});
+    joint->AddChild(arm);
+
+    PhysicsWorldSettings zero_g;
+    zero_g.fixed_time_step = 0.002;
+    zero_g.gravity = Vector3::Zero();
+
+    // Part A: Single-env ResetJointState clears queued delayed command & integral while preserving gains override.
+    {
+        Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, zero_g);
+        ASSERT_TRUE(BuildWorldFromScene(world, robot));
+        ASSERT_TRUE(world->SetJointGains("reset_bot", "hinge", {0.0, 0.0, 50.0, 2.0}));
+
+        JointControllerCommand cmd1;
+        cmd1.mode = PhysicsJointControlMode::Position;
+        cmd1.target_position = 1.0;
+        cmd1.target_effort = 2.0;
+        ASSERT_TRUE(world->SetJointCommand("reset_bot", "hinge", cmd1));
+        ASSERT_TRUE(world->Step(0.002).completed);  // warm-up queues cmd1
+
+        ASSERT_TRUE(world->ResetJointState("reset_bot", "hinge", 0.0, 0.0));
+        // Gains override is preserved, telemetry & active command are cleared.
+        ASSERT_TRUE(world->GetSceneState().robots[0].joints[0].joint_gains_override.has_value());
+        EXPECT_FALSE(world->GetSceneState().robots[0].joints[0].command_delayed);
+
+        // Submit new command cmd2 (target_effort=1.0): first step post-reset MUST be warm-up (effort == 0, v == 0),
+        // NOT stale cmd1 (effort == 2.0)!
+        JointControllerCommand cmd2;
+        cmd2.mode = PhysicsJointControlMode::Position;
+        cmd2.target_position = 0.0;
+        cmd2.target_effort = 1.0;
+        ASSERT_TRUE(world->SetJointCommand("reset_bot", "hinge", cmd2));
+        ASSERT_TRUE(world->Step(0.002).completed);
+        EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].effort, 0.0, 1e-6);
+        EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].velocity, 0.0, 1e-6);
+
+        // Second step post-reset applies cmd2 (1.0), not cmd1 (2.0).
+        ASSERT_TRUE(world->Step(0.002).completed);
+        EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].effort, 1.0, 1e-4);
+    }
+
+    // Part B: Multi-env ResetEnvironmentJointState(1, ...) clears ONLY env 1's delay queue; env 0 still pops cmd1!
+    {
+        Ref<PhysicsWorld> batch = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, zero_g);
+        ASSERT_TRUE(BuildWorldFromScene(batch, robot));
+        ASSERT_TRUE(batch->ConfigureEnvironmentBatch(2));
+
+        JointControllerCommand cmd1;
+        cmd1.mode = PhysicsJointControlMode::Position;
+        cmd1.target_position = 0.0;
+        cmd1.target_effort = 2.0;
+        ASSERT_TRUE(batch->SetEnvironmentJointCommand(0, "reset_bot", "hinge", cmd1));
+        ASSERT_TRUE(batch->SetEnvironmentJointCommand(1, "reset_bot", "hinge", cmd1));
+        ASSERT_TRUE(batch->StepEnvironmentBatch(0.002, 1, 2));  // warm-up on both envs
+
+        ASSERT_TRUE(batch->ResetEnvironmentJointState(1, "reset_bot", "hinge", 0.0, 0.0));
+        JointControllerCommand cmd2 = cmd1;
+        cmd2.target_effort = 1.0;
+        ASSERT_TRUE(batch->SetEnvironmentJointCommand(1, "reset_bot", "hinge", cmd2));
+
+        ASSERT_TRUE(batch->StepEnvironmentBatch(0.002, 1, 2));
+        EXPECT_NEAR(batch->GetEnvironmentState(0)->robots[0].joints[0].effort, 2.0, 1e-4);
+        EXPECT_NEAR(batch->GetEnvironmentState(1)->robots[0].joints[0].effort, 0.0, 1e-6);
+        EXPECT_NEAR(batch->GetEnvironmentState(1)->robots[0].joints[0].velocity, 0.0, 1e-6);
+
+        ASSERT_TRUE(batch->StepEnvironmentBatch(0.002, 1, 2));
+        EXPECT_NEAR(batch->GetEnvironmentState(1)->robots[0].joints[0].effort, 1.0, 1e-4);
+    }
+
+    Object::Delete(robot);
+}
+
+TEST(TestPhysicsServer, mujoco_checkpoint_restores_integral_error_after_integral_limit_reduction) {
+    using namespace gobot;
+    PhysicsServer physics_server;
+    if (!physics_server.IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("pid_bot");
+    auto* base = Object::New<Link3D>();
+    base->SetName("base");
+    robot->AddChild(base);
+
+    auto* joint = Object::New<Joint3D>();
+    joint->SetName("hinge");
+    joint->SetJointType(JointType::Revolute);
+    joint->SetParentLink("base");
+    joint->SetChildLink("arm");
+    joint->SetAxis({0.0, 1.0, 0.0});
+    joint->SetLowerLimit(-3.14);
+    joint->SetUpperLimit(3.14);
+    joint->SetEffortLimit(50.0);
+    joint->SetDriveMode(JointDriveMode::Position);
+    joint->SetDriveStiffness(0.0);
+    joint->SetDriveDamping(0.0);
+    base->AddChild(joint);
+
+    auto* arm = Object::New<Link3D>();
+    arm->SetName("arm");
+    arm->SetPosition({0.5, 0.0, 0.0});
+    arm->SetHasInertial(true);
+    arm->SetMass(1.5);
+    arm->SetInertiaDiagonal({0.06, 0.06, 0.06});
+    joint->AddChild(arm);
+
+    PhysicsWorldSettings zero_g;
+    zero_g.fixed_time_step = 0.002;
+    zero_g.gravity = Vector3::Zero();
+
+    Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, zero_g);
+    ASSERT_TRUE(BuildWorldFromScene(world, robot));
+    ASSERT_TRUE(world->ConfigureEnvironmentBatch(2));
+
+    const JointControllerGains wide_pid{0.0, 0.0, 100.0, 1.0};
+    const JointControllerGains tiny_pid{0.0, 0.0, 100.0, 0.0001};
+    JointControllerCommand cmd;
+    cmd.mode = PhysicsJointControlMode::Position;
+    cmd.target_position = 1.0;
+
+    for (std::size_t env : {std::size_t{0}, std::size_t{1}}) {
+        ASSERT_TRUE(world->SetEnvironmentJointGains(env, "pid_bot", "hinge", wide_pid));
+        ASSERT_TRUE(world->SetEnvironmentJointCommand(env, "pid_bot", "hinge", cmd));
+    }
+    ASSERT_TRUE(world->StepEnvironmentBatch(0.002, 2, 2));
+
+    const Ref<PhysicsRuntimeCheckpoint> cp = world->CaptureCheckpoint();
+    ASSERT_TRUE(cp.IsValid());
+
+    // Reference continuous rollout: step 3 without mutating integral_limit.
+    ASSERT_TRUE(world->StepEnvironmentBatch(0.002, 1, 2));
+    const PhysicsJointState expected_env0 = world->GetEnvironmentState(0)->robots[0].joints[0];
+    const PhysicsJointState expected_env1 = world->GetEnvironmentState(1)->robots[0].joints[0];
+    EXPECT_GT(expected_env0.effort, 0.5);
+
+    // Mutate BOTH envs to tiny integral_limit=0.0001 and step so controller.gains_.integral_limit shrinks!
+    for (std::size_t env : {std::size_t{0}, std::size_t{1}}) {
+        ASSERT_TRUE(world->SetEnvironmentJointGains(env, "pid_bot", "hinge", tiny_pid));
+    }
+    ASSERT_TRUE(world->StepEnvironmentBatch(0.002, 1, 2));
+    EXPECT_LT(world->GetEnvironmentState(0)->robots[0].joints[0].effort, 0.05);
+    EXPECT_LT(world->GetEnvironmentState(1)->robots[0].joints[0].effort, 0.05);
+
+    // Partial restore of env 1 only: env 1 must replay expected_env1 bit-exact (no integral truncation!),
+    // while env 0 keeps its tiny_pid override intact.
+    ASSERT_TRUE(world->RestoreCheckpoint(cp, {1})) << world->GetLastError();
+    EXPECT_NEAR(world->GetEnvironmentState(0)->robots[0].joints[0].joint_gains_override->integral_limit,
+                0.0001,
+                1e-6);
+    ASSERT_TRUE(world->StepEnvironment(1, 0.002));
+    {
+        const PhysicsJointState& replayed1 = world->GetEnvironmentState(1)->robots[0].joints[0];
+        EXPECT_FLOAT_EQ(replayed1.effort, expected_env1.effort);
+        EXPECT_FLOAT_EQ(replayed1.position, expected_env1.position);
+        EXPECT_FLOAT_EQ(replayed1.velocity, expected_env1.velocity);
+    }
+
+    // Full restore of both envs after another tiny_pid mutation on env 1 -> both replay bit-exact!
+    ASSERT_TRUE(world->SetEnvironmentJointGains(1, "pid_bot", "hinge", tiny_pid));
+    ASSERT_TRUE(world->StepEnvironment(1, 0.002));
+    ASSERT_TRUE(world->RestoreCheckpoint(cp)) << world->GetLastError();
+    ASSERT_TRUE(world->StepEnvironmentBatch(0.002, 1, 2));
+    {
+        const PhysicsJointState& replayed0 = world->GetEnvironmentState(0)->robots[0].joints[0];
+        const PhysicsJointState& replayed1 = world->GetEnvironmentState(1)->robots[0].joints[0];
+        EXPECT_FLOAT_EQ(replayed0.effort, expected_env0.effort);
+        EXPECT_FLOAT_EQ(replayed0.position, expected_env0.position);
+        EXPECT_FLOAT_EQ(replayed1.effort, expected_env1.effort);
+        EXPECT_FLOAT_EQ(replayed1.position, expected_env1.position);
+    }
+
+    Object::Delete(robot);
+}

@@ -1006,6 +1006,14 @@ bool PhysicsWorld::ResetJointStateIn(PhysicsSceneState& scene_state,
     joint_state->target_velocity = 0.0;
     joint_state->target_effort = 0.0;
     joint_state->compensate_bias = false;
+    joint_state->commanded_target = 0.0;
+    joint_state->applied_target = 0.0;
+    joint_state->tracking_error = 0.0;
+    joint_state->applied_effort = 0.0;
+    joint_state->command_delayed = false;
+    joint_state->command_deadband_applied = false;
+    joint_state->command_rate_limited = false;
+    joint_state->effort_saturated = false;
     last_error_.clear();
     return true;
 }
