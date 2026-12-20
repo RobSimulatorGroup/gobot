@@ -338,11 +338,20 @@ public:
             if (exit_tree_calls != nullptr) {
                 ++(*exit_tree_calls);
             }
+            if (!observed_group.empty() && count_before_finalize != nullptr) {
+                *count_before_finalize = GetTree()->GetGroupNodeCount(observed_group);
+            }
             GetTreeOrNull()->Finalize();
+            if (!observed_group.empty() && count_after_finalize != nullptr) {
+                *count_after_finalize = GetTree()->GetGroupNodeCount(observed_group);
+            }
         }
     }
 
     int* exit_tree_calls{nullptr};
+    std::string observed_group;
+    std::size_t* count_before_finalize{nullptr};
+    std::size_t* count_after_finalize{nullptr};
 };
 
 template <typename TreeT>
@@ -1100,18 +1109,67 @@ TEST(TestSceneTree, DirectRootDeletionBeforeAndAfterInitializeIsSafe) {
         auto* reentrant_tree = Object::New<SceneTree>();
         reentrant_tree->Initialize();
         int exit_tree_calls = 0;
+        std::size_t count_before = 0;
+        std::size_t count_after = 0;
         auto* probe = Object::New<ReentrantFinalizeProbe>();
         probe->SetName("ReentrantProbe");
         probe->exit_tree_calls = &exit_tree_calls;
+        probe->observed_group = "reentrant";
+        probe->count_before_finalize = &count_before;
+        probe->count_after_finalize = &count_after;
         probe->AddToGroup("reentrant", true);
         reentrant_tree->GetRoot()->AddChild(probe);
 
         reentrant_tree->Finalize();
         EXPECT_EQ(exit_tree_calls, 1);
+        EXPECT_EQ(count_before, 1u);
+        EXPECT_EQ(count_after, 1u);
         EXPECT_EQ(reentrant_tree->GetRoot(), nullptr);
         EXPECT_EQ(reentrant_tree->GetNodeCount(), 0);
         EXPECT_FALSE(reentrant_tree->HasGroup("reentrant"));
+        reentrant_tree->Finalize();
         Object::Delete(reentrant_tree);
+    }
+
+    // 5. Direct Object::Delete(root) combined with reentrant Finalize() inside ExitTree.
+    {
+        auto* direct_reentrant_tree = Object::New<SceneTree>();
+        direct_reentrant_tree->Initialize();
+        auto* root = direct_reentrant_tree->GetRoot();
+        ASSERT_NE(root, nullptr);
+        const ObjectID root_id = root->GetInstanceId();
+        root->AddToGroup("root", true);
+
+        int exit_tree_calls = 0;
+        std::size_t count_before = 0;
+        std::size_t count_after = 0;
+        auto* probe = Object::New<ReentrantFinalizeProbe>();
+        probe->SetName("DirectReentrantProbe");
+        probe->exit_tree_calls = &exit_tree_calls;
+        probe->observed_group = "reentrant_direct";
+        probe->count_before_finalize = &count_before;
+        probe->count_after_finalize = &count_after;
+        probe->AddToGroup("reentrant_direct", true);
+        const ObjectID probe_id = probe->GetInstanceId();
+        root->AddChild(probe);
+
+        Object::Delete(root);
+
+        EXPECT_EQ(exit_tree_calls, 1);
+        EXPECT_EQ(count_before, 1u);
+        EXPECT_EQ(count_after, 1u);
+        EXPECT_EQ(ObjectDB::GetInstance(root_id), nullptr);
+        EXPECT_EQ(ObjectDB::GetInstance(probe_id), nullptr);
+        EXPECT_EQ(direct_reentrant_tree->GetRoot(), nullptr);
+        EXPECT_EQ(direct_reentrant_tree->GetNodeCount(), 0);
+        EXPECT_FALSE(direct_reentrant_tree->HasGroup("root"));
+        EXPECT_FALSE(direct_reentrant_tree->HasGroup("reentrant_direct"));
+        EXPECT_TRUE(direct_reentrant_tree->GetGroupNames().empty());
+        EXPECT_TRUE(direct_reentrant_tree->GetNodesByType<Node>().empty());
+
+        direct_reentrant_tree->Finalize();
+        direct_reentrant_tree->Finalize();
+        Object::Delete(direct_reentrant_tree);
     }
 
     // Sibling tree remained intact throughout all scenarios.

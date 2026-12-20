@@ -429,16 +429,14 @@ void Node::NotificationCallBack(NotificationType notification) {
 
         case NotificationType::PreDelete: {
             deleted_in_undo_ = false;
-            if (parent_) {
-                parent_->RemoveChildInternal(this, true);
-            } else if (tree_ != nullptr) {
-                SetTree(nullptr);
-            }
-
             if (root_owner_tree_ != nullptr) {
                 SceneTree* owner_tree = root_owner_tree_;
                 root_owner_tree_ = nullptr;
-                owner_tree->OnRootNodeDeleted(this);
+                owner_tree->OnRootNodePreDelete(this);
+            } else if (parent_) {
+                parent_->RemoveChildInternal(this, true);
+            } else if (tree_ != nullptr) {
+                SetTree(nullptr);
             }
 
             // Kill children as cleanly as possible
@@ -1167,7 +1165,7 @@ Node::~Node() {
     if (root_owner_tree_ != nullptr) {
         SceneTree* owner_tree = root_owner_tree_;
         root_owner_tree_ = nullptr;
-        owner_tree->OnRootNodeDeleted(this);
+        owner_tree->OnRootNodeDestroyed(this);
     }
     ERR_FAIL_COND(parent_);
     ERR_FAIL_COND(!children_.empty());

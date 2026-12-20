@@ -131,8 +131,9 @@ private:
     };
 
     void NotifyPhysicsProcess(double time);
-    void DetachAndDeleteRoot();
-    void OnRootNodeDeleted(Node* node);
+    void TeardownRoot(bool delete_root);
+    void OnRootNodePreDelete(Node* node);
+    void OnRootNodeDestroyed(Node* node);
 
     void RegisterNodeInTree(Node* node);
     void UnregisterNodeFromTree(Node* node);

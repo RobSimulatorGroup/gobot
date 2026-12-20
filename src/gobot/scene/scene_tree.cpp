@@ -18,7 +18,7 @@ namespace gobot {
 
 void SceneTree::Initialize()
 {
-    ERR_FAIL_COND(!root_);
+    ERR_FAIL_COND(!root_ || tearing_down_root_);
     if (root_->GetTreeOrNull() != this) {
         root_->SetTree(this);
     }
@@ -29,7 +29,7 @@ void SceneTree::Finalize()
 {
     MainLoop::Finalize();
     physics_process_driver_ = nullptr;
-    DetachAndDeleteRoot();
+    TeardownRoot(/*delete_root=*/true);
 }
 
 int SceneTree::GetNodeCount() const {
@@ -57,7 +57,7 @@ void SceneTree::CancelQuit() {
 
 bool SceneTree::PhysicsProcess(double time) {
     GOBOT_PROFILE_ZONE("SceneTree::PhysicsProcess");
-    if (root_ == nullptr) {
+    if (root_ == nullptr || tearing_down_root_) {
         return quit_;
     }
     // Keep the current driver alive if a notification replaces it reentrantly.
@@ -76,7 +76,7 @@ void SceneTree::SetPhysicsProcessDriver(PhysicsProcessDriver driver) {
 
 bool SceneTree::Process(double time) {
     GOBOT_PROFILE_ZONE("SceneTree::Process");
-    if (root_ == nullptr) {
+    if (root_ == nullptr || tearing_down_root_) {
         return quit_;
     }
     process_time_ = time;
@@ -94,23 +94,27 @@ bool SceneTree::Process(double time) {
 void SceneTree::NotifyPhysicsProcess(double time) {
     GOBOT_PROFILE_ZONE("SceneTree::NotifyPhysicsProcess");
     physics_process_time_ = time;
-    if (root_ != nullptr) {
+    if (root_ != nullptr && !tearing_down_root_) {
         root_->PropagateNotification(NotificationType::PhysicsProcess);
     }
 }
 
-void SceneTree::DetachAndDeleteRoot() {
+void SceneTree::TeardownRoot(bool delete_root) {
     if (root_ == nullptr || tearing_down_root_) {
         return;
     }
     tearing_down_root_ = true;
     Node* old_root = root_;
-    old_root->SetTree(nullptr);
-    if (root_ == old_root) {
-        old_root->PropagateAfterExitTree();
+    if (old_root->GetTreeOrNull() == this) {
+        old_root->SetTree(nullptr);
         if (root_ == old_root) {
-            root_ = nullptr;
-            old_root->root_owner_tree_ = nullptr;
+            old_root->PropagateAfterExitTree();
+        }
+    }
+    if (root_ == old_root) {
+        root_ = nullptr;
+        old_root->root_owner_tree_ = nullptr;
+        if (delete_root) {
             Node::Delete(old_root);
         }
     }
@@ -121,7 +125,21 @@ void SceneTree::DetachAndDeleteRoot() {
     ++tree_structure_epoch_;
 }
 
-void SceneTree::OnRootNodeDeleted(Node* node) {
+void SceneTree::OnRootNodePreDelete(Node* node) {
+    if (root_ != node) {
+        if (node != nullptr && node->GetTreeOrNull() == this) {
+            node->SetTree(nullptr);
+        }
+        return;
+    }
+    if (tearing_down_root_) {
+        root_ = nullptr;
+        return;
+    }
+    TeardownRoot(/*delete_root=*/false);
+}
+
+void SceneTree::OnRootNodeDestroyed(Node* node) {
     if (root_ != node) {
         return;
     }
@@ -557,7 +575,7 @@ std::vector<Node*> SceneTree::GetNodesByType(
 
 SceneTree::~SceneTree() {
     physics_process_driver_ = nullptr;
-    DetachAndDeleteRoot();
+    TeardownRoot(/*delete_root=*/true);
 }
 
 } // End of namespace gobot
