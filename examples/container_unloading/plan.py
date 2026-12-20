@@ -60,7 +60,7 @@ def solve(
     retime: bool = True,
 ) -> dict:
     """Plan a loaded pick -> drop transfer declaratively with C++ IK, SQP, and TOPP retiming."""
-    world = PlanningWorld.from_snapshot(snapshot, {ROBOT: "base_link"})
+    world = PlanningWorld.from_snapshot(snapshot, {ROBOT: "base_link"}, default_acceleration_limit=10.0)
     planner = MotionPlanner(world, backend=backend)
 
     pick_pos, pick_deg = pick

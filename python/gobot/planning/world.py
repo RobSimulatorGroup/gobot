@@ -658,7 +658,7 @@ class PlanningWorld:
         robots: Mapping[str, str | Sequence[str]],
         *,
         ignored_link_pairs: Sequence[tuple[Link, Link]] = (),
-        default_acceleration_limit: float = 10.0,
+        default_acceleration_limit: float | None = None,
     ) -> PlanningWorld:
         """Build a PlanningWorld from a live Gobot EngineContext/Scene snapshot."""
         snapshot = _export_scene_snapshot(scene_or_context)
@@ -676,17 +676,20 @@ class PlanningWorld:
         robots: Mapping[str, str | Sequence[str]],
         *,
         ignored_link_pairs: Sequence[tuple[Link, Link]] = (),
-        default_acceleration_limit: float = 10.0,
+        default_acceleration_limit: float | None = None,
     ) -> PlanningWorld:
+        eff_default_acc = 10.0 if default_acceleration_limit is None else float(default_acceleration_limit)
+        if not math.isfinite(eff_default_acc) or eff_default_acc <= 0.0:
+            raise ValueError("default_acceleration_limit must be finite and positive")
         robots_spec = {
             rname: ((bases,) if isinstance(bases, str) else tuple(bases))
             for rname, bases in robots.items()
         }
-        model = _extract_robot_model(snapshot, robots_spec, default_acceleration_limit)
-        if model["defaulted_acc_joints"]:
+        model = _extract_robot_model(snapshot, robots_spec, eff_default_acc)
+        if default_acceleration_limit is None and model["defaulted_acc_joints"]:
             warnings.warn(
                 f"Joints missing acceleration_limit ({len(model['defaulted_acc_joints'])} joints, e.g. "
-                f"{model['defaulted_acc_joints'][0]}): defaulting to {float(default_acceleration_limit):.1f} rad/s^2",
+                f"{model['defaulted_acc_joints'][0]}): defaulting to {eff_default_acc:.1f} rad/s^2",
                 UserWarning,
                 stacklevel=2,
             )
@@ -766,7 +769,7 @@ class PlanningWorld:
             robot_topology_sig=model["topo_sig"],
             branch_poses=model["branch_poses"],
             synced_obstacles=synced_obstacles,
-            default_acceleration_limit=default_acceleration_limit,
+            default_acceleration_limit=eff_default_acc,
         )
 
     @property
