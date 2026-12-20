@@ -19,6 +19,7 @@
 #include "gobot/editor/planning_scene_bridge.hpp"
 #include "gobot/editor/trajectory_execution_session.hpp"
 #include "gobot/main/engine_context.hpp"
+#include "gobot/physics/backends/null_physics_world.hpp"
 #include "gobot/physics/physics_server.hpp"
 #include "gobot/rendering/render_server.hpp"
 #include "gobot/rendering/renderer_debug_draw.hpp"
@@ -39,10 +40,12 @@
 
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1812,6 +1815,671 @@ TEST(TestTrajectoryExecutionSession, PanelUiStatesTelemetryPlotsAnd3DOverlaysAcr
         ASSERT_TRUE(SceneView3DPanel::BuildTrajectoryExecutionHudBadge(exec, &hud_text, &hud_col));
         EXPECT_NE(hud_text.find("FAULTED"), std::string::npos);
         EXPECT_EQ(hud_text.find("###"), std::string::npos);
+
+        ASSERT_TRUE(exec->Stop());
+        Object::Delete(panel);
+    }
+}
+
+TEST(TestTrajectoryExecutionSession, AsyncRestartHandlesWorkerRetirementAcrossStatesAndStopCancellation) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    auto init_imgui_fonts = []() {
+        auto& io = ImGui::GetIO();
+        io.DisplaySize = ImVec2(1024.0f, 768.0f);
+        unsigned char* pixels = nullptr;
+        int width = 0;
+        int height = 0;
+        io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+    };
+
+    // Part A: Deterministic gated worker-retirement wait, continuous edit lock,
+    // UI/HUD state, completion into real async MuJoCo execution, and Stop cancellation.
+    {
+        struct RetireGate {
+            std::mutex mutex;
+            std::condition_variable cv;
+            bool hold_retire{false};
+            int entered_retire_count{0};
+            int exited_retire_count{0};
+        };
+
+        class ControlledRetireWorld final : public NullPhysicsWorld {
+        public:
+            explicit ControlledRetireWorld(std::shared_ptr<RetireGate> gate) : gate_(std::move(gate)) {}
+            ~ControlledRetireWorld() override {
+                if (!gate_) return;
+                std::unique_lock<std::mutex> lock(gate_->mutex);
+                if (!gate_->hold_retire) return;
+                ++gate_->entered_retire_count;
+                gate_->cv.notify_all();
+                gate_->cv.wait(lock, [&]() { return !gate_->hold_retire; });
+                ++gate_->exited_retire_count;
+                gate_->cv.notify_all();
+            }
+
+        private:
+            std::shared_ptr<RetireGate> gate_;
+        };
+
+        auto gate = std::make_shared<RetireGate>();
+        const PhysicsBackendInfo original_null_info = PhysicsServer::GetBackendInfo(PhysicsBackendType::Null);
+        struct BackendRestoreGuard {
+            PhysicsBackendInfo info;
+            std::shared_ptr<RetireGate> gate;
+            ~BackendRestoreGuard() {
+                if (gate) {
+                    std::lock_guard<std::mutex> lock(gate->mutex);
+                    gate->hold_retire = false;
+                    gate->cv.notify_all();
+                }
+                PhysicsServer::RegisterBackend(info, []() -> Ref<PhysicsWorld> {
+                    return MakeRef<NullPhysicsWorld>();
+                });
+            }
+        } backend_guard{original_null_info, gate};
+
+        PhysicsServer::RegisterBackend(original_null_info, [gate]() -> Ref<PhysicsWorld> {
+            return MakeRef<ControlledRetireWorld>(gate);
+        });
+
+        HeadlessEditorHarness h(/*async_stepping=*/true);
+        init_imgui_fonts();
+        Node3D* edited_root = h.editor->GetEditedSceneRoot();
+        Robot3D* arm = BuildTwoDofArm("GatedRestartArm", JointDriveMode::Passive);
+        edited_root->AddChild(arm);
+        auto* tag_node = Object::New<Node3D>();
+        tag_node->SetName("EditLockProbe");
+        edited_root->AddChild(tag_node);
+        const ObjectID tag_node_id = tag_node->GetInstanceId();
+        h.editor->ClearSceneDirty();
+
+        auto* mp_panel = Object::New<MotionPlanningPanel>();
+        auto* phys_panel = Object::New<PhysicsPanel>();
+        auto draw_panels = [&]() {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowSize(ImVec2(420.0f, 700.0f), ImGuiCond_Always);
+            ImGui::Begin("GatedRestartMP");
+            mp_panel->OnImGuiContent();
+            ImGui::End();
+            ImGui::Begin("GatedRestartPhys");
+            phys_panel->OnImGuiContent();
+            ImGui::End();
+            ImGui::EndFrame();
+        };
+
+        MotionPlanningSession* planning = h.editor->GetMotionPlanningSession();
+        TrajectoryExecutionSession* exec = h.editor->GetTrajectoryExecutionSession();
+        ASSERT_NE(planning, nullptr);
+        ASSERT_NE(exec, nullptr);
+
+        MotionPlanningConfig plan_cfg = planning->GetConfig();
+        plan_cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+                                   ? MotionPlanningRetimer::Toppra
+                                   : MotionPlanningRetimer::Builtin;
+        plan_cfg.spline_order = 3;
+        plan_cfg.waypoints = 8;
+        Eigen::VectorXd q_start(2);
+        q_start << 0.1, -0.2;
+        Eigen::VectorXd q_goal(2);
+        q_goal << -0.3, 0.35;
+        ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg))
+                << planning->GetDiagnostics().status_message;
+
+        TrajectoryExecutionConfig exec_cfg;
+        exec_cfg.fixed_time_step = 0.002;
+        exec_cfg.reset_robot_to_start = true;
+        exec_cfg.compensate_bias = true;
+        exec->SetConfig(exec_cfg);
+
+        auto trigger_gated_retirement = [&](int expected_retire_entry) {
+            ScenePlayStartOptions null_opts;
+            null_opts.run_node_scripts = false;
+            null_opts.override_backend = PhysicsBackendType::Null;
+            h.simulation.SetBackendType(PhysicsBackendType::Null);
+            ASSERT_TRUE(h.editor->PlayScene(null_opts));
+            const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while ((!h.simulation.IsWorldReady() || h.simulation.IsAsyncOperationPending()) &&
+                   std::chrono::steady_clock::now() < ready_deadline) {
+                h.editor->AdvancePlayPhysics(0.0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            ASSERT_TRUE(h.simulation.IsWorldReady());
+            {
+                std::lock_guard<std::mutex> lock(gate->mutex);
+                gate->hold_retire = true;
+            }
+            ASSERT_TRUE(exec->Restart(h.editor, planning)) << exec->GetLastError();
+            {
+                std::unique_lock<std::mutex> lock(gate->mutex);
+                ASSERT_TRUE(gate->cv.wait_for(lock, std::chrono::seconds(5), [&]() {
+                    return gate->entered_retire_count >= expected_retire_entry;
+                }));
+            }
+        };
+
+        // Sub-case A1: Gated Restart holds edit lock & UI/HUD, then auto-starts real MuJoCo execution.
+        trigger_gated_retirement(/*expected_retire_entry=*/1);
+        EXPECT_TRUE(h.simulation.IsWorkerRetiring());
+        EXPECT_TRUE(exec->IsActive());
+        EXPECT_TRUE(exec->IsInitializing());
+        EXPECT_TRUE(exec->IsRestartPending());
+        EXPECT_TRUE(exec->GetDiagnostics().restart_pending);
+        EXPECT_TRUE(exec->GetLastError().empty());
+        EXPECT_TRUE(h.editor->IsPlayActiveOrResetPending());
+        EXPECT_TRUE(h.editor->IsTrajectoryExecutionRestartPending());
+        EXPECT_TRUE(h.editor->GetEngineContext()->IsScenePlayActive());
+        // Scene mutations must remain locked throughout worker retirement wait.
+        EXPECT_FALSE(h.editor->GetEngineContext()->ExecuteSceneCommand(
+                std::make_unique<RenameNodeCommand>(tag_node_id, "MutatedDuringRestartWait")));
+        EXPECT_EQ(tag_node->GetName(), "EditLockProbe");
+        // Non-blocking ticks return 0 while worker is retiring.
+        EXPECT_EQ(h.editor->AdvancePlayPhysics(0.016), 0);
+        EXPECT_FALSE(h.editor->PlayScene());
+        EXPECT_FALSE(h.editor->StepScene());
+        EXPECT_TRUE(exec->IsRestartPending());
+
+        const Editor::PlayToolbarState tb_wait = h.editor->GetPlayToolbarState();
+        EXPECT_FALSE(tb_wait.can_play);
+        EXPECT_FALSE(tb_wait.can_pause);
+        EXPECT_FALSE(tb_wait.can_step);
+        EXPECT_TRUE(tb_wait.can_stop);
+
+        draw_panels();
+        EXPECT_TRUE(mp_panel->GetExecutionUiState().showing_active_execution);
+        EXPECT_TRUE(mp_panel->GetExecutionUiState().restart_pending);
+        EXPECT_TRUE(mp_panel->GetExecutionUiState().can_stop);
+        EXPECT_FALSE(mp_panel->GetExecutionUiState().can_restart);
+        EXPECT_FALSE(mp_panel->GetExecutionUiState().can_execute);
+        EXPECT_TRUE(phys_panel->IsFixedTimeStepLocked());
+
+        std::string hud_text;
+        ImU32 hud_col = 0;
+        ASSERT_TRUE(SceneView3DPanel::BuildTrajectoryExecutionHudBadge(exec, &hud_text, &hud_col));
+        EXPECT_NE(hud_text.find("Restarting"), std::string::npos);
+        EXPECT_EQ(hud_text.find("###"), std::string::npos);
+        std::vector<VisualMeshRenderItem> wait_meshes;
+        DebugPrimitivesData wait_prims;
+        SceneView3DPanel::CollectPlanningAndExecutionOverlays(h.editor, &wait_meshes, &wait_prims);
+        EXPECT_TRUE(wait_meshes.empty());
+        EXPECT_TRUE(wait_prims.Empty());
+
+        // Release retirement gate: AdvancePlayPhysics completes re-certification and starts MuJoCo!
+        {
+            std::lock_guard<std::mutex> lock(gate->mutex);
+            gate->hold_retire = false;
+            gate->cv.notify_all();
+        }
+        const auto start_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while ((exec->IsRestartPending() || exec->IsInitializing()) &&
+               std::chrono::steady_clock::now() < start_deadline) {
+            h.editor->AdvancePlayPhysics(0.0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_FALSE(exec->IsRestartPending());
+        ASSERT_EQ(exec->GetState(), TrajectoryExecutionState::Executing) << exec->GetLastError();
+        EXPECT_EQ(h.simulation.GetBackendType(), PhysicsBackendType::MuJoCoCpu);
+        for (int f = 0; f < 8; ++f) {
+            h.editor->AdvancePlayPhysics(0.016);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_GT(exec->GetStats().executed_steps, 0u);
+        ASSERT_TRUE(exec->Stop());
+        WaitForWorkerRetire(h.simulation);
+        EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+        EXPECT_FALSE(h.editor->IsPlayActiveOrResetPending());
+
+        // Sub-case A2: Stop cancellation during retirement wait (via both exec->Stop() and editor->StopScene()).
+        for (int cancel_mode = 0; cancel_mode < 2; ++cancel_mode) {
+            SCOPED_TRACE(cancel_mode == 0 ? "cancel_via_exec_stop" : "cancel_via_editor_stop");
+            trigger_gated_retirement(/*expected_retire_entry=*/2 + cancel_mode);
+            ASSERT_TRUE(exec->IsRestartPending());
+            ASSERT_TRUE(h.editor->IsPlayActiveOrResetPending());
+
+            if (cancel_mode == 0) {
+                ASSERT_TRUE(exec->Stop());
+            } else {
+                ASSERT_TRUE(h.editor->StopScene());
+            }
+            EXPECT_FALSE(exec->IsRestartPending());
+            EXPECT_FALSE(exec->IsActive());
+            EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+            EXPECT_FALSE(h.editor->IsPlayActiveOrResetPending());
+            EXPECT_FALSE(h.editor->GetEngineContext()->IsScenePlayActive());
+
+            // Release gate and pump: cancelled restart MUST NOT resurrect.
+            {
+                std::lock_guard<std::mutex> lock(gate->mutex);
+                gate->hold_retire = false;
+                gate->cv.notify_all();
+            }
+            WaitForWorkerRetire(h.simulation);
+            for (int i = 0; i < 8; ++i) {
+                EXPECT_EQ(h.editor->AdvancePlayPhysics(0.016), 0);
+            }
+            EXPECT_FALSE(exec->IsRestartPending());
+            EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+            EXPECT_FALSE(h.simulation.HasWorld());
+        }
+
+        // Verify edit lock is cleanly released after cancellation.
+        EXPECT_TRUE(h.editor->GetEngineContext()->ExecuteSceneCommand(
+                std::make_unique<RenameNodeCommand>(tag_node_id, "UnlockedAfterCancel")));
+        EXPECT_EQ(tag_node->GetName(), "UnlockedAfterCancel");
+        EXPECT_NEAR(h.simulation.GetFixedTimeStep(), 1.0 / 60.0, 1e-9);
+
+        Object::Delete(mp_panel);
+        Object::Delete(phys_panel);
+    }
+
+    // Part B: Real Panda 7-DOF asynchronous Restart across Initializing, Executing, and HoldingGoal.
+    const std::filesystem::path panda_dir =
+            std::filesystem::path(GOBOT_ROOT_DIR) / "examples" / "panda_trajopt";
+    if (!std::filesystem::exists(panda_dir / "world.jscn")) {
+        GTEST_SKIP() << "Panda example scene missing";
+    }
+    {
+        HeadlessEditorHarness h(/*async_stepping=*/true);
+        ASSERT_TRUE(h.LoadProjectScene(panda_dir, "res://world.jscn"));
+
+        MotionPlanningSession* planning = h.editor->GetMotionPlanningSession();
+        TrajectoryExecutionSession* exec = h.editor->GetTrajectoryExecutionSession();
+        ASSERT_NE(planning, nullptr);
+        ASSERT_NE(exec, nullptr);
+
+        h.editor->UpdatePlanningSessions(0.0);
+        ASSERT_TRUE(planning->GetBridge().IsReady());
+
+        Eigen::VectorXd q_start(7);
+        q_start << 0.0, -0.5, 0.0, -1.8, 0.0, 1.5, 0.785;
+        Eigen::VectorXd q_goal(7);
+        q_goal << 0.55, -0.35, -0.20, -1.65, 0.15, 1.70, 0.45;
+
+        MotionPlanningConfig plan_cfg = planning->GetConfig();
+        plan_cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+                                   ? MotionPlanningRetimer::Toppra
+                                   : MotionPlanningRetimer::Builtin;
+        plan_cfg.spline_order = 5;
+        plan_cfg.use_default_jerk_limit = true;
+        plan_cfg.default_jerk_limit = 80.0;
+        plan_cfg.waypoints = 14;
+        ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg))
+                << planning->GetDiagnostics().status_message;
+
+        TrajectoryExecutionConfig exec_cfg;
+        exec_cfg.fixed_time_step = 0.002;
+        exec_cfg.reset_robot_to_start = true;
+        exec_cfg.compensate_bias = true;
+        exec_cfg.abort_on_unexpected_contact = true;
+        exec->SetConfig(exec_cfg);
+
+        auto pump_until_executing = [&]() {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while ((exec->IsRestartPending() || exec->IsInitializing()) &&
+                   std::chrono::steady_clock::now() < deadline) {
+                h.editor->AdvancePlayPhysics(0.0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            ASSERT_EQ(exec->GetState(), TrajectoryExecutionState::Executing)
+                    << "status=" << exec->GetStatusMessage() << " err=" << exec->GetLastError();
+            ASSERT_FALSE(exec->IsRestartPending());
+        };
+
+        auto pump_to_holding_goal = [&]() {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+            while (exec->GetState() == TrajectoryExecutionState::Executing &&
+                   std::chrono::steady_clock::now() < deadline) {
+                h.editor->AdvancePlayPhysics(0.016);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            ASSERT_EQ(exec->GetState(), TrajectoryExecutionState::HoldingGoal)
+                    << "status=" << exec->GetStatusMessage() << " err=" << exec->GetLastError();
+        };
+
+        // 1. Restart immediately during async Initializing (reproduces exact Panda async probe).
+        ASSERT_TRUE(exec->Start(h.editor, planning)) << exec->GetLastError();
+        ASSERT_TRUE(exec->Restart(h.editor, planning)) << exec->GetLastError();
+        EXPECT_TRUE(exec->IsActive());
+        EXPECT_TRUE(exec->GetLastError().empty());
+        pump_until_executing();
+        const std::uint64_t epoch_after_init_restart = exec->GetDiagnostics().bound_session_epoch;
+        EXPECT_GT(epoch_after_init_restart, 0u);
+
+        // 2. Restart mid-trajectory during async Executing.
+        const auto exec_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (exec->GetStats().executed_steps < 20u &&
+               std::chrono::steady_clock::now() < exec_deadline) {
+            h.editor->AdvancePlayPhysics(0.016);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_GE(exec->GetStats().executed_steps, 20u);
+        ASSERT_EQ(exec->GetState(), TrajectoryExecutionState::Executing);
+        ASSERT_TRUE(exec->Restart(h.editor, planning)) << exec->GetLastError();
+        EXPECT_TRUE(exec->IsActive());
+        EXPECT_TRUE(exec->GetLastError().empty());
+        pump_until_executing();
+        const std::uint64_t epoch_after_exec_restart = exec->GetDiagnostics().bound_session_epoch;
+        EXPECT_NE(epoch_after_exec_restart, epoch_after_init_restart);
+        EXPECT_EQ(exec->GetStats().executed_steps, 0u);
+
+        // 3. Advance to HoldingGoal, then Restart during async HoldingGoal.
+        pump_to_holding_goal();
+        ASSERT_TRUE(exec->GetStats().goal_reached);
+        ASSERT_TRUE(exec->Restart(h.editor, planning)) << exec->GetLastError();
+        EXPECT_TRUE(exec->IsActive());
+        EXPECT_TRUE(exec->GetLastError().empty());
+        pump_until_executing();
+        const std::uint64_t epoch_after_hold_restart = exec->GetDiagnostics().bound_session_epoch;
+        EXPECT_NE(epoch_after_hold_restart, epoch_after_exec_restart);
+        EXPECT_FALSE(exec->GetStats().goal_reached);
+
+        // Confirm the restarted run completes cleanly to HoldingGoal again.
+        pump_to_holding_goal();
+        EXPECT_TRUE(exec->GetStats().goal_reached);
+        EXPECT_LT(exec->GetStats().peak_ee_error_m, 0.03);
+
+        ASSERT_TRUE(exec->Stop());
+        WaitForWorkerRetire(h.simulation);
+        EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+        EXPECT_FALSE(h.editor->IsSceneDirty());
+        EXPECT_NEAR(h.simulation.GetFixedTimeStep(), 1.0 / 60.0, 1e-9);
+    }
+}
+
+TEST(TestTrajectoryExecutionSession, TelemetryCapturesSingleStepEventsAndRendersMarkersUnderLongRingBuffer) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    auto init_imgui_fonts = []() {
+        auto& io = ImGui::GetIO();
+        io.DisplaySize = ImVec2(1024.0f, 768.0f);
+        unsigned char* pixels = nullptr;
+        int width = 0;
+        int height = 0;
+        io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+    };
+
+    // Part A: Single-physics-step saturation & brief unexpected contact (abort_on_unexpected_contact=false)
+    // captured immediately inside a wide 50 ms telemetry_sample_interval_s window.
+    {
+        HeadlessEditorHarness h(/*async_stepping=*/false);
+        init_imgui_fonts();
+        Node3D* edited_root = h.editor->GetEditedSceneRoot();
+        Robot3D* arm = BuildTwoDofArm("SingleStepEventArm", JointDriveMode::Passive, /*effort_limit=*/18.0);
+        edited_root->AddChild(arm);
+
+        auto* blocker = Object::New<Node3D>();
+        blocker->SetName("Bench");
+        blocker->SetPosition({0.55, 0.0, -0.055});
+        auto* bcol = Object::New<CollisionShape3D>();
+        bcol->SetName("BenchShape");
+        auto bbox = MakeRef<BoxShape3D>();
+        bbox->SetSize({0.50, 0.60, 0.06});
+        bcol->SetShape(bbox);
+        blocker->AddChild(bcol);
+        edited_root->AddChild(blocker);
+        h.editor->ClearSceneDirty();
+
+        auto* panel = Object::New<MotionPlanningPanel>();
+        auto draw_panel = [&](float win_w) {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowSize(ImVec2(win_w, 700.0f), ImGuiCond_Always);
+            ImGui::Begin("SingleStepTelemetryTest");
+            panel->OnImGuiContent();
+            ImGui::End();
+            ImGui::EndFrame();
+        };
+
+        MotionPlanningSession* planning = h.editor->GetMotionPlanningSession();
+        TrajectoryExecutionSession* exec = h.editor->GetTrajectoryExecutionSession();
+
+        MotionPlanningConfig plan_cfg = planning->GetConfig();
+        plan_cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+                                   ? MotionPlanningRetimer::Toppra
+                                   : MotionPlanningRetimer::Builtin;
+        plan_cfg.spline_order = 3;
+        plan_cfg.waypoints = 10;
+        Eigen::VectorXd q_start(2);
+        q_start << 0.0, 0.0;
+        Eigen::VectorXd q_goal(2);
+        q_goal << -0.25, 0.0;
+        ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg))
+                << planning->GetDiagnostics().status_message;
+
+        TrajectoryExecutionConfig exec_cfg;
+        exec_cfg.fixed_time_step = 0.002;
+        exec_cfg.reset_robot_to_start = true;
+        exec_cfg.gain_preset = TrajectoryGainPreset::Soft;
+        exec_cfg.compensate_bias = true;
+        exec_cfg.abort_on_unexpected_contact = false;  // Brief contact must be recorded, not abort.
+        exec_cfg.unexpected_contact_force_threshold_n = 1.0;
+        exec_cfg.max_joint_error_abort_rad = 0.0;
+        exec_cfg.telemetry_sample_interval_s = 0.05;   // 25 physics ticks per periodic sample!
+        exec_cfg.max_telemetry_samples = 2000;
+        exec->SetConfig(exec_cfg);
+
+        ASSERT_TRUE(exec->Start(h.editor, planning)) << exec->GetLastError();
+
+        // Advance past peak startup error so subsequent ticks are clean and off the 50 ms periodic grid.
+        for (int s = 0; s < 10; ++s) {
+            ASSERT_EQ(h.editor->AdvancePlayPhysics(0.002), 1);
+        }
+        ASSERT_EQ(exec->GetStats().effort_saturation_steps, 0u);
+        ASSERT_EQ(exec->GetStats().unexpected_contact_steps, 0u);
+
+        // Apply downward wrench on link2 and step one 2 ms physics tick at a time.
+        SimulationScene* rt_scene = h.simulation.GetRuntimeScene();
+        ASSERT_NE(rt_scene, nullptr);
+        ASSERT_TRUE(rt_scene->SetLinkExternalForce(
+                "SingleStepEventArm", "link2", {0.55, 0.0, 0.05}, {0.0, 0.0, -350.0}));
+
+        bool saw_immediate_sat = false;
+        bool saw_immediate_contact = false;
+        for (int s = 0; s < 150 && !(saw_immediate_sat && saw_immediate_contact); ++s) {
+            const std::uint64_t prev_sat = exec->GetStats().effort_saturation_steps;
+            const std::uint64_t prev_contact = exec->GetStats().unexpected_contact_steps;
+            ASSERT_EQ(h.editor->AdvancePlayPhysics(0.002), 1);
+            ASSERT_EQ(exec->GetState(), TrajectoryExecutionState::Executing);
+
+            if (!saw_immediate_sat && exec->GetStats().effort_saturation_steps > prev_sat) {
+                ASSERT_FALSE(exec->GetTelemetrySamples().empty());
+                EXPECT_TRUE(exec->GetTelemetrySamples().back().any_effort_saturated);
+                EXPECT_NEAR(exec->GetTelemetrySamples().back().time_s,
+                            exec->GetStats().current_time_s,
+                            1e-9);
+                saw_immediate_sat = true;
+            }
+            if (!saw_immediate_contact && exec->GetStats().unexpected_contact_steps > prev_contact) {
+                ASSERT_FALSE(exec->GetTelemetrySamples().empty());
+                EXPECT_TRUE(exec->GetTelemetrySamples().back().unexpected_contact);
+                EXPECT_NEAR(exec->GetTelemetrySamples().back().time_s,
+                            exec->GetStats().current_time_s,
+                            1e-9);
+                saw_immediate_contact = true;
+                // Immediately remove external disturbance so the contact episode is strictly brief.
+                ASSERT_TRUE(rt_scene->SetLinkExternalForce(
+                        "SingleStepEventArm", "link2", {0.55, 0.0, 0.05}, {0.0, 0.0, 0.0}));
+            }
+        }
+        EXPECT_TRUE(saw_immediate_sat);
+        EXPECT_TRUE(saw_immediate_contact);
+
+        panel->SetExecutionTelemetryChannel(3);
+        panel->SetExecutionTelemetryJointIndex(0);
+        draw_panel(420.0f);
+        EXPECT_TRUE(panel->GetExecutionUiState().showing_telemetry_plot);
+        EXPECT_GE(panel->GetExecutionUiState().telemetry_saturation_sample_count, 1u);
+        EXPECT_GE(panel->GetExecutionUiState().telemetry_contact_sample_count, 1u);
+        EXPECT_GE(panel->GetExecutionUiState().telemetry_drawn_saturation_markers, 1u);
+        EXPECT_GE(panel->GetExecutionUiState().telemetry_drawn_contact_markers, 1u);
+
+        ASSERT_TRUE(exec->Stop());
+        Object::Delete(panel);
+    }
+
+    // Part B: Long ring-buffer run (S == max_telemetry_samples, plot_stride > 1) where single-burst
+    // saturation & contact events sit at non-stride-aligned indices and MUST still be drawn on all plots.
+    {
+        HeadlessEditorHarness h(/*async_stepping=*/false);
+        init_imgui_fonts();
+        Node3D* edited_root = h.editor->GetEditedSceneRoot();
+        Robot3D* arm = BuildTwoDofArm("RingBufEventArm", JointDriveMode::Passive, /*effort_limit=*/55.0);
+        edited_root->AddChild(arm);
+
+        auto* blocker = Object::New<Node3D>();
+        blocker->SetName("Bench");
+        blocker->SetPosition({0.55, 0.0, -0.055});
+        auto* bcol = Object::New<CollisionShape3D>();
+        bcol->SetName("BenchShape");
+        auto bbox = MakeRef<BoxShape3D>();
+        bbox->SetSize({0.50, 0.60, 0.06});
+        bcol->SetShape(bbox);
+        blocker->AddChild(bcol);
+        edited_root->AddChild(blocker);
+        h.editor->ClearSceneDirty();
+
+        auto* panel = Object::New<MotionPlanningPanel>();
+        auto draw_panel = [&](float win_w) {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowSize(ImVec2(win_w, 700.0f), ImGuiCond_Always);
+            ImGui::Begin("RingBufTelemetryTest");
+            panel->OnImGuiContent();
+            ImGui::End();
+            ImGui::EndFrame();
+        };
+
+        MotionPlanningSession* planning = h.editor->GetMotionPlanningSession();
+        TrajectoryExecutionSession* exec = h.editor->GetTrajectoryExecutionSession();
+
+        MotionPlanningConfig plan_cfg = planning->GetConfig();
+        plan_cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+                                   ? MotionPlanningRetimer::Toppra
+                                   : MotionPlanningRetimer::Builtin;
+        plan_cfg.spline_order = 3;
+        plan_cfg.waypoints = 8;
+        Eigen::VectorXd q_start(2);
+        q_start << 0.0, 0.0;
+        Eigen::VectorXd q_goal(2);
+        q_goal << -0.20, 0.0;
+        ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg))
+                << planning->GetDiagnostics().status_message;
+
+        constexpr std::size_t kRingCap = 2000;
+        TrajectoryExecutionConfig exec_cfg;
+        exec_cfg.fixed_time_step = 0.002;
+        exec_cfg.reset_robot_to_start = true;
+        exec_cfg.gain_preset = TrajectoryGainPreset::Stiff;
+        exec_cfg.compensate_bias = true;
+        exec_cfg.abort_on_unexpected_contact = false;
+        exec_cfg.unexpected_contact_force_threshold_n = 1.0;
+        exec_cfg.max_joint_error_abort_rad = 0.0;
+        exec_cfg.telemetry_sample_interval_s = 0.01;  // Default 10 ms (5 physics steps/sample)
+        exec_cfg.max_telemetry_samples = kRingCap;
+        exec->SetConfig(exec_cfg);
+
+        ASSERT_TRUE(exec->Start(h.editor, planning)) << exec->GetLastError();
+
+        // Advance well past kRingCap * 5 steps so the 2000-sample 10 ms ring buffer wraps in HoldingGoal.
+        for (int f = 0; f < 1300; ++f) {
+            ASSERT_EQ(h.editor->AdvancePlayPhysics(0.016), 8);
+        }
+        ASSERT_EQ(exec->GetState(), TrajectoryExecutionState::HoldingGoal);
+        ASSERT_EQ(exec->GetTelemetrySamples().size(), kRingCap);
+        ASSERT_EQ(exec->GetStats().effort_saturation_steps, 0u);
+        ASSERT_EQ(exec->GetStats().unexpected_contact_steps, 0u);
+
+        // Inject a controlled downward tap until both saturation and a brief contact occur,
+        // then immediately clear external forces so the stiff controller rebounds cleanly in ~1-2 samples.
+        SimulationScene* rt_scene = h.simulation.GetRuntimeScene();
+        ASSERT_NE(rt_scene, nullptr);
+        ASSERT_TRUE(rt_scene->SetLinkExternalForce(
+                "RingBufEventArm", "link2", {0.55, 0.0, 0.05}, {0.0, 0.0, -220.0}));
+        bool got_sat = false;
+        bool got_contact = false;
+        for (int s = 0; s < 300 && !(got_sat && got_contact); ++s) {
+            ASSERT_EQ(h.editor->AdvancePlayPhysics(0.002), 1);
+            got_sat = got_sat || (exec->GetStats().effort_saturation_steps > 0u);
+            got_contact = got_contact || (exec->GetStats().unexpected_contact_steps > 0u);
+        }
+        ASSERT_TRUE(got_sat);
+        ASSERT_TRUE(got_contact);
+        rt_scene->ClearExternalForces();
+
+        // Advance clean recovery steps so the event burst shifts inside the full ring buffer and
+        // the arm settles back cleanly without further events.
+        for (int s = 0; s < 350; ++s) {
+            ASSERT_EQ(h.editor->AdvancePlayPhysics(0.002), 1);
+        }
+        ASSERT_EQ(exec->GetTelemetrySamples().size(), kRingCap);
+
+        // Draw on a narrow 160 px panel so plot_stride = 1200 / ~140 >= 8.
+        panel->SetExecutionTelemetryChannel(3);
+        panel->SetExecutionTelemetryJointIndex(0);
+        draw_panel(160.0f);
+        const std::size_t stride = panel->GetExecutionUiState().telemetry_plot_stride;
+        ASSERT_GE(stride, 6u);
+
+        // Shift ring buffer by 0..(stride-1) clean periodic samples (5 ticks each) so that EVERY
+        // contact sample in the brief burst lands strictly off-stride (on_stride_contact == 0),
+        // proving the old `i += stride` marker loop would draw 0 markers while full-scan draws >= 1.
+        auto count_event_alignment = [&](std::size_t* out_sat_off,
+                                         std::size_t* out_contact_on,
+                                         std::size_t* out_contact_off) {
+            const auto& samps = exec->GetTelemetrySamples();
+            *out_sat_off = 0;
+            *out_contact_on = 0;
+            *out_contact_off = 0;
+            for (std::size_t i = 0; i < samps.size(); ++i) {
+                const bool on_stride = (i % stride) == 0;
+                if (samps[i].any_effort_saturated && !on_stride) {
+                    ++(*out_sat_off);
+                }
+                if (samps[i].unexpected_contact) {
+                    if (on_stride) {
+                        ++(*out_contact_on);
+                    } else {
+                        ++(*out_contact_off);
+                    }
+                }
+            }
+        };
+        std::size_t sat_off = 0;
+        std::size_t contact_on = 0;
+        std::size_t contact_off = 0;
+        count_event_alignment(&sat_off, &contact_on, &contact_off);
+        for (std::size_t shift = 0; shift < stride && !(contact_on == 0u && contact_off > 0u && sat_off > 0u); ++shift) {
+            const double prev_back_t = exec->GetTelemetrySamples().back().time_s;
+            for (int t = 0; t < 10 && exec->GetTelemetrySamples().back().time_s == prev_back_t; ++t) {
+                ASSERT_EQ(h.editor->AdvancePlayPhysics(0.002), 1);
+            }
+            count_event_alignment(&sat_off, &contact_on, &contact_off);
+        }
+        EXPECT_GT(sat_off, 0u);
+        EXPECT_EQ(contact_on, 0u);
+        EXPECT_GT(contact_off, 0u);
+
+        // Verify Effort channel renders both saturation & contact markers even with stride >= 6
+        // and ZERO on-stride contact samples!
+        panel->SetExecutionTelemetryChannel(3);
+        draw_panel(160.0f);
+        EXPECT_EQ(panel->GetExecutionUiState().telemetry_sample_count, kRingCap);
+        EXPECT_GE(panel->GetExecutionUiState().telemetry_plot_stride, 6u);
+        EXPECT_GE(panel->GetExecutionUiState().telemetry_saturation_sample_count, 1u);
+        EXPECT_GE(panel->GetExecutionUiState().telemetry_contact_sample_count, 1u);
+        EXPECT_GE(panel->GetExecutionUiState().telemetry_drawn_saturation_markers, 1u);
+        EXPECT_GE(panel->GetExecutionUiState().telemetry_drawn_contact_markers, 1u);
+
+        // Verify unexpected contact markers also render across Joint Err, EE Err, and Joint Track channels.
+        for (int ch = 0; ch < 3; ++ch) {
+            panel->SetExecutionTelemetryChannel(ch);
+            draw_panel(160.0f);
+            EXPECT_EQ(panel->GetExecutionUiState().telemetry_sample_count, kRingCap);
+            EXPECT_GE(panel->GetExecutionUiState().telemetry_plot_stride, 6u);
+            EXPECT_GE(panel->GetExecutionUiState().telemetry_drawn_contact_markers, 1u);
+        }
 
         ASSERT_TRUE(exec->Stop());
         Object::Delete(panel);

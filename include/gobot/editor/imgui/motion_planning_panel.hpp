@@ -18,8 +18,15 @@ struct MotionPlanningPanelExecutionUiState {
     bool can_execute = false;
     bool can_stop = false;
     bool can_restart = false;
+    bool restart_pending = false;
     bool showing_active_execution = false;
     bool showing_telemetry_plot = false;
+    std::size_t telemetry_sample_count = 0;
+    std::size_t telemetry_plot_stride = 1;
+    std::size_t telemetry_saturation_sample_count = 0;
+    std::size_t telemetry_contact_sample_count = 0;
+    std::size_t telemetry_drawn_saturation_markers = 0;
+    std::size_t telemetry_drawn_contact_markers = 0;
     TrajectoryExecutionState observed_state = TrajectoryExecutionState::Idle;
     std::string disabled_execute_reason;
 };

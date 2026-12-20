@@ -36,6 +36,7 @@
 namespace gobot {
 
 class Editor;
+class EngineContext;
 class MotionPlanningSession;
 class Node;
 class Robot3D;
@@ -153,6 +154,7 @@ struct TrajectoryExecutionDiagnostics {
     std::string status_message;
     std::string last_error;
     bool is_asynchronous = false;
+    bool restart_pending = false;
     std::uint64_t bound_session_epoch = 0;
     TrajectoryExecutionStats stats;
 };
@@ -185,10 +187,15 @@ public:
     bool Stop();
 
     // Stops (if active) and re-starts execution from the current ready MotionPlanningSession.
+    // In asynchronous mode, if stopping triggers background worker retirement, retains a pending
+    // restart request (holding Edit Mode locked and allowing Stop() to cancel) and completes
+    // re-certification + startup non-blockingly via PollInitialization()/PollPendingRestart().
     bool Restart(Editor* editor, MotionPlanningSession* planning_session);
 
     // Owner-thread hooks invoked by Editor during Play Mode lifecycle & physics stepping.
-    // PollInitialization() advances async Initializing -> Executing once IsWorldReady() & q(0) verify.
+    // PollPendingRestart() advances a deferred async Restart once worker retirement finishes.
+    // PollInitialization() advances pending restart or async Initializing -> Executing.
+    bool PollPendingRestart();
     bool PollInitialization();
     // Verifies world/epoch/callback ownership/fixed_dt invariants before submitting any physics step.
     // Transitions immediately to Faulted and pauses simulation if any invariant was violated externally.
@@ -208,6 +215,9 @@ public:
     }
     [[nodiscard]] bool IsInitializing() const noexcept {
         return state_ == TrajectoryExecutionState::Initializing;
+    }
+    [[nodiscard]] bool IsRestartPending() const noexcept {
+        return pending_restart_;
     }
     [[nodiscard]] bool IsRunningControl() const noexcept {
         return state_ == TrajectoryExecutionState::Executing ||
@@ -261,6 +271,9 @@ private:
     void ResetRunData();
     void DetachCompletedCallback(SimulationServer* simulation);
     void RestoreSavedFixedTimeStep(SimulationServer* simulation);
+    void AcquirePendingRestartPlayLock(EngineContext* context);
+    void ReleasePendingRestartPlayLock();
+    void CancelPendingRestart(bool clear_status_to_cancelled);
     void CleanupFailedStart(Editor* editor, SimulationServer* simulation, std::string error);
 
     bool VerifyStartAlignmentAndCollectExtraJoints(
@@ -329,8 +342,16 @@ private:
     double commanded_time_s_ = 0.0;
     double holding_goal_enter_time_s_ = 0.0;
     double last_telemetry_sample_time_s_ = -std::numeric_limits<double>::infinity();
+    bool prev_step_effort_saturated_ = false;
+    bool prev_step_unexpected_contact_ = false;
+    bool telemetry_window_any_saturated_ = false;
+    bool telemetry_window_unexpected_contact_ = false;
     bool start_paused_after_init_ = false;
     bool is_asynchronous_ = false;
+    bool pending_restart_ = false;
+    Editor* pending_restart_editor_ = nullptr;
+    MotionPlanningSession* pending_restart_planning_session_ = nullptr;
+    EngineContext* pending_restart_lock_context_ = nullptr;
 
     double sum_sq_joint_err_ = 0.0;
     std::uint64_t total_joint_samples_ = 0;

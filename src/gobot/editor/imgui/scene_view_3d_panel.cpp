@@ -795,6 +795,9 @@ void SceneView3DPanel::CollectPlanningAndExecutionOverlays(
     const bool play_active = editor->IsPlayActiveOrResetPending();
 
     if (exec_session != nullptr && exec_session->IsActive()) {
+        if (exec_session->IsRestartPending()) {
+            return;
+        }
         const TrajectoryExecutionConfig& ecfg = exec_session->GetActiveConfig();
         const TrajectoryExecutionState estate = exec_session->GetState();
         const bool fault_or_abort = (estate == TrajectoryExecutionState::Aborted ||
@@ -927,7 +930,9 @@ bool SceneView3DPanel::BuildTrajectoryExecutionHudBadge(
     switch (diag.state) {
         case TrajectoryExecutionState::Initializing:
             col = IM_COL32(82, 184, 250, 255);
-            text = "MuJoCo Tracking: Initializing...";
+            text = diag.restart_pending
+                           ? "MuJoCo Tracking: Restarting (waiting for worker)..."
+                           : "MuJoCo Tracking: Initializing...";
             break;
         case TrajectoryExecutionState::Executing:
             col = IM_COL32(52, 224, 112, 255);

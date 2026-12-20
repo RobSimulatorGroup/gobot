@@ -213,7 +213,9 @@ void PhysicsPanel::OnImGuiContent() {
     const bool has_active_session = simulation->HasActiveSession();
     const bool external_session = simulation->HasExternalSession();
     Editor* editor = Editor::GetInstanceOrNull();
-    const bool reset_pending = editor != nullptr && editor->HasPendingDeferredPlayReset();
+    const bool reset_pending =
+            editor != nullptr &&
+            (editor->HasPendingDeferredPlayReset() || editor->IsTrajectoryExecutionRestartPending());
     const bool script_session_running = editor != nullptr && editor->IsPlayActiveOrResetPending();
     const TrajectoryExecutionSession* trajectory_execution =
             editor != nullptr ? editor->GetTrajectoryExecutionSession() : nullptr;

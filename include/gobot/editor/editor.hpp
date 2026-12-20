@@ -219,14 +219,18 @@ public:
 
     [[nodiscard]] bool HasPendingDeferredPlayReset() const { return pending_deferred_play_reset_; }
 
+    [[nodiscard]] bool IsTrajectoryExecutionRestartPending() const;
+
     // True strictly when a live Play Mode runtime SceneTree exists right now.
     [[nodiscard]] bool IsScenePlaySessionRunning() const;
 
-    // True throughout the entire Play lifecycle, including while an asynchronous Reset is
-    // waiting for a retiring physics worker to finish before recreating the runtime tree.
+    // True throughout the entire Play lifecycle, including while an asynchronous Reset or
+    // TrajectoryExecutionSession Restart is waiting for a retiring physics worker to finish
+    // before recreating the runtime tree.
     // Use this for edit locks, planning suspension, and UI Stop/mutation guards.
     [[nodiscard]] bool IsPlayActiveOrResetPending() const {
-        return IsScenePlaySessionRunning() || pending_deferred_play_reset_;
+        return IsScenePlaySessionRunning() || pending_deferred_play_reset_ ||
+               IsTrajectoryExecutionRestartPending();
     }
 
     [[nodiscard]] PlayToolbarState GetPlayToolbarState() const;

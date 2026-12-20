@@ -290,6 +290,7 @@ const PhysicsRobotSnapshot* FindRobotSnapshot(const PhysicsSceneSnapshot& scene_
 } // namespace
 
 TrajectoryExecutionSession::~TrajectoryExecutionSession() {
+    CancelPendingRestart(/*clear_status_to_cancelled=*/false);
     if (SimulationServer::HasInstance()) {
         SimulationServer* simulation = SimulationServer::GetInstance();
         DetachCompletedCallback(simulation);
@@ -445,6 +446,10 @@ void TrajectoryExecutionSession::ResetRunData() {
     commanded_time_s_ = 0.0;
     holding_goal_enter_time_s_ = 0.0;
     last_telemetry_sample_time_s_ = -std::numeric_limits<double>::infinity();
+    prev_step_effort_saturated_ = false;
+    prev_step_unexpected_contact_ = false;
+    telemetry_window_any_saturated_ = false;
+    telemetry_window_unexpected_contact_ = false;
     start_paused_after_init_ = false;
     is_asynchronous_ = false;
     sum_sq_joint_err_ = 0.0;
@@ -480,6 +485,42 @@ void TrajectoryExecutionSession::RestoreSavedFixedTimeStep(SimulationServer* sim
         saved_fixed_time_step_.reset();
         if (simulation != nullptr && !simulation->HasExternalSession()) {
             simulation->SetFixedTimeStep(saved_dt);
+        }
+    }
+}
+
+void TrajectoryExecutionSession::AcquirePendingRestartPlayLock(EngineContext* context) {
+    if (context == nullptr) {
+        return;
+    }
+    if (pending_restart_lock_context_ == context) {
+        return;
+    }
+    ReleasePendingRestartPlayLock();
+    context->AcquireScenePlayLock();
+    pending_restart_lock_context_ = context;
+}
+
+void TrajectoryExecutionSession::ReleasePendingRestartPlayLock() {
+    if (pending_restart_lock_context_ != nullptr) {
+        pending_restart_lock_context_->ReleaseScenePlayLock();
+        pending_restart_lock_context_ = nullptr;
+    }
+}
+
+void TrajectoryExecutionSession::CancelPendingRestart(bool clear_status_to_cancelled) {
+    const bool was_pending = pending_restart_;
+    pending_restart_ = false;
+    pending_restart_editor_ = nullptr;
+    pending_restart_planning_session_ = nullptr;
+    ReleasePendingRestartPlayLock();
+    if (was_pending) {
+        if (state_ == TrajectoryExecutionState::Initializing) {
+            state_ = TrajectoryExecutionState::Idle;
+        }
+        if (clear_status_to_cancelled) {
+            last_error_.clear();
+            status_message_ = "Trajectory execution restart cancelled.";
         }
     }
 }
@@ -885,12 +926,13 @@ bool TrajectoryExecutionSession::Start(Editor* editor, MotionPlanningSession* pl
 }
 
 bool TrajectoryExecutionSession::Stop() {
-    Editor* active_editor = editor_;
+    Editor* active_editor = editor_ != nullptr ? editor_ : pending_restart_editor_;
     SimulationServer* simulation = SimulationServer::HasInstance()
                                            ? SimulationServer::GetInstance()
                                            : nullptr;
     if (active_editor != nullptr && active_editor->IsPlayActiveOrResetPending()) {
-        // Editor::StopScene() invokes OnPlaySessionStopped() before tearing down the world.
+        // Editor::StopScene() invokes OnPlaySessionStopped() (cancelling any pending restart
+        // and releasing its bridge play lock) before tearing down the world/play session.
         return active_editor->StopScene();
     }
     OnPlaySessionStopped();
@@ -901,15 +943,130 @@ bool TrajectoryExecutionSession::Stop() {
 }
 
 bool TrajectoryExecutionSession::Restart(Editor* editor, MotionPlanningSession* planning_session) {
-    if (IsActive() || (editor != nullptr && editor->IsPlayActiveOrResetPending())) {
-        (void)Stop();
-    }
-    if (SimulationServer::HasInstance() && SimulationServer::GetInstance()->IsWorkerRetiring()) {
-        last_error_ = "Previous physics worker is still stopping; wait before restarting trajectory execution.";
+#if !defined(GOBOT_HAS_PLANNING)
+    (void)editor;
+    (void)planning_session;
+    last_error_ = "Trajectory execution requires GOB_BUILD_COAL=ON.";
+    status_message_ = last_error_;
+    return false;
+#else
+    if (editor == nullptr || planning_session == nullptr) {
+        last_error_ = "Trajectory execution requires valid Editor and MotionPlanningSession.";
         status_message_ = last_error_;
         return false;
     }
+    if (pending_restart_) {
+        pending_restart_editor_ = editor;
+        pending_restart_planning_session_ = planning_session;
+        AcquirePendingRestartPlayLock(editor->GetEngineContext());
+        (void)PollPendingRestart();
+        return IsActive();
+    }
+
+    // Hold EngineContext's ref-counted scene play lock continuously across Stop() -> pending-wait
+    // or immediate Start() so the edited scene cannot be mutated during the restart handoff.
+    EngineContext* context = editor->GetEngineContext();
+    struct ScopedPlayLock {
+        EngineContext* ctx = nullptr;
+        explicit ScopedPlayLock(EngineContext* c) : ctx(c) {
+            if (ctx != nullptr) {
+                ctx->AcquireScenePlayLock();
+            }
+        }
+        ~ScopedPlayLock() {
+            if (ctx != nullptr) {
+                ctx->ReleaseScenePlayLock();
+            }
+        }
+    } handoff_lock(context);
+
+    if (IsActive()) {
+        (void)Stop();
+    }
+    if (editor->IsPlayActiveOrResetPending()) {
+        (void)editor->StopScene();
+    }
+
+    SimulationServer* simulation = SimulationServer::HasInstance()
+                                           ? SimulationServer::GetInstance()
+                                           : nullptr;
+    const bool must_wait_for_retire =
+            (simulation != nullptr && simulation->IsWorkerRetiring()) ||
+            editor->IsScenePlaySessionRunning() ||
+            editor->HasPendingDeferredPlayReset();
+    if (must_wait_for_retire) {
+        pending_restart_ = true;
+        pending_restart_editor_ = editor;
+        pending_restart_planning_session_ = planning_session;
+        AcquirePendingRestartPlayLock(context);
+        state_ = TrajectoryExecutionState::Initializing;
+        abort_reason_ = TrajectoryExecutionAbortReason::None;
+        is_asynchronous_ = simulation != nullptr && simulation->IsAsyncSteppingEnabled();
+        last_error_.clear();
+        status_message_ = "Waiting for previous physics worker to stop before restarting...";
+        editor->UpdatePlanningSessions(0.0);
+        // Opportunistically advance immediately if retirement already completed.
+        (void)PollPendingRestart();
+        return IsActive();
+    }
+
     return Start(editor, planning_session);
+#endif
+}
+
+bool TrajectoryExecutionSession::PollPendingRestart() {
+#if !defined(GOBOT_HAS_PLANNING)
+    CancelPendingRestart(/*clear_status_to_cancelled=*/false);
+    return false;
+#else
+    if (!pending_restart_) {
+        return false;
+    }
+    Editor* target_editor = pending_restart_editor_;
+    MotionPlanningSession* target_planning = pending_restart_planning_session_;
+    if (target_editor == nullptr || target_planning == nullptr) {
+        CancelPendingRestart(/*clear_status_to_cancelled=*/false);
+        last_error_ = "Trajectory execution restart target became unavailable.";
+        status_message_ = last_error_;
+        return false;
+    }
+    SimulationServer* simulation = SimulationServer::HasInstance()
+                                           ? SimulationServer::GetInstance()
+                                           : nullptr;
+    if ((simulation != nullptr && simulation->IsWorkerRetiring()) ||
+        target_editor->IsScenePlaySessionRunning() ||
+        target_editor->HasPendingDeferredPlayReset()) {
+        return false;
+    }
+
+    // Transfer bridge play lock into a local RAII guard so IsScenePlayActive() stays continuously
+    // true across Start() -> StartScenePlaySession(), and releases cleanly on any failure path.
+    EngineContext* lock_context = pending_restart_lock_context_;
+    pending_restart_lock_context_ = nullptr;
+    struct PendingRestartLockReleaseGuard {
+        EngineContext* ctx = nullptr;
+        void Release() {
+            if (ctx != nullptr) {
+                ctx->ReleaseScenePlayLock();
+                ctx = nullptr;
+            }
+        }
+        ~PendingRestartLockReleaseGuard() { Release(); }
+    } bridge_lock_release{lock_context};
+
+    pending_restart_ = false;
+    pending_restart_editor_ = nullptr;
+    pending_restart_planning_session_ = nullptr;
+    state_ = TrajectoryExecutionState::Idle;
+
+    const bool started = Start(target_editor, target_planning);
+    if (!started) {
+        bridge_lock_release.Release();
+        target_editor->UpdatePlanningSessions(0.0);
+        return false;
+    }
+    return state_ == TrajectoryExecutionState::Executing;
+#endif
 }
 
 bool TrajectoryExecutionSession::HasRegisteredCompletedCallback() const {
@@ -920,7 +1077,7 @@ bool TrajectoryExecutionSession::HasRegisteredCompletedCallback() const {
 }
 
 bool TrajectoryExecutionSession::ValidateRuntimeIntegrity() {
-    if (state_ == TrajectoryExecutionState::Idle) {
+    if (state_ == TrajectoryExecutionState::Idle || pending_restart_) {
         return true;
     }
     if (state_ == TrajectoryExecutionState::Aborted ||
@@ -937,7 +1094,7 @@ bool TrajectoryExecutionSession::ValidateRuntimeIntegrity() {
 }
 
 bool TrajectoryExecutionSession::ValidateRuntimeIntegrity(SimulationServer* simulation) {
-    if (state_ == TrajectoryExecutionState::Idle) {
+    if (state_ == TrajectoryExecutionState::Idle || pending_restart_) {
         return true;
     }
     if (state_ == TrajectoryExecutionState::Aborted ||
@@ -992,6 +1149,9 @@ bool TrajectoryExecutionSession::PollInitialization() {
 #if !defined(GOBOT_HAS_PLANNING)
     return false;
 #else
+    if (pending_restart_) {
+        return PollPendingRestart();
+    }
     if (state_ != TrajectoryExecutionState::Initializing) {
         return false;
     }
@@ -1640,24 +1800,45 @@ void TrajectoryExecutionSession::OnFixedStepCompleted(
     const bool abort_contact = active_config_.abort_on_unexpected_contact && step_unexpected_contact;
     const bool abort_error = (active_config_.max_joint_error_abort_rad > 0.0) &&
                              (step_max_joint_err > active_config_.max_joint_error_abort_rad);
+    const bool step_any_saturated = (step_saturated_joints > 0);
+    const bool saturation_rising_edge = step_any_saturated && !prev_step_effort_saturated_;
+    const bool contact_rising_edge = step_unexpected_contact && !prev_step_unexpected_contact_;
+    prev_step_effort_saturated_ = step_any_saturated;
+    prev_step_unexpected_contact_ = step_unexpected_contact;
+
+    telemetry_window_any_saturated_ = telemetry_window_any_saturated_ || step_any_saturated;
+    telemetry_window_unexpected_contact_ =
+            telemetry_window_unexpected_contact_ || step_unexpected_contact;
+
     const bool force_sample = (stats_.executed_steps == 1) || peak_updated || just_reached_goal ||
                               abort_contact || abort_error;
+    const bool force_telemetry_sample =
+            force_sample || saturation_rising_edge || contact_rising_edge;
 
     if (has_meas_ee) {
         RecordActualEePoint(ee_meas_pos, force_sample);
     }
 
-    // Downsampled telemetry ring buffer.
+    // Downsampled telemetry ring buffer with lossless event capture:
+    // - Rising edges of saturation / unexpected contact force an immediate sample so even a single
+    //   2 ms physics tick event (or pause right after it) is recorded at its exact timestamp/effort.
+    // - Sustained multi-tick events aggregate into window flags across the periodic sample interval
+    //   so long saturated runs still preserve the full ring-buffer time horizon.
+    const double sample_tol = std::max(
+            1e-6,
+            8.0 * static_cast<double>(std::numeric_limits<RealType>::epsilon()) *
+                    std::max(1.0, sim_time));
     if (active_config_.max_telemetry_samples > 0 &&
-        (force_sample ||
-         (sim_time - last_telemetry_sample_time_s_) >= active_config_.telemetry_sample_interval_s - 1e-9)) {
+        (force_telemetry_sample ||
+         (sim_time - last_telemetry_sample_time_s_) >=
+                 active_config_.telemetry_sample_interval_s - sample_tol)) {
         TrajectoryExecutionTelemetrySample sample;
         sample.time_s = sim_time;
         sample.max_joint_error_rad = step_max_joint_err;
         sample.ee_error_m = step_ee_err_m;
         sample.max_abs_effort = step_max_abs_effort;
-        sample.any_effort_saturated = (step_saturated_joints > 0);
-        sample.unexpected_contact = step_unexpected_contact;
+        sample.any_effort_saturated = telemetry_window_any_saturated_;
+        sample.unexpected_contact = telemetry_window_unexpected_contact_;
         sample.q_ref = q_ref;
         sample.q_meas = q_meas;
         sample.effort_meas = effort_meas;
@@ -1666,6 +1847,8 @@ void TrajectoryExecutionSession::OnFixedStepCompleted(
         }
         telemetry_samples_.push_back(std::move(sample));
         last_telemetry_sample_time_s_ = sim_time;
+        telemetry_window_any_saturated_ = false;
+        telemetry_window_unexpected_contact_ = false;
     }
 
     if (abort_contact) {
@@ -1753,6 +1936,7 @@ void TrajectoryExecutionSession::SyncPostTickState() {
 }
 
 void TrajectoryExecutionSession::OnPlaySessionStopped() {
+    CancelPendingRestart(/*clear_status_to_cancelled=*/true);
     SimulationServer* simulation = SimulationServer::HasInstance()
                                            ? SimulationServer::GetInstance()
                                            : nullptr;
@@ -1857,6 +2041,7 @@ TrajectoryExecutionDiagnostics TrajectoryExecutionSession::GetDiagnostics() cons
     diag.status_message = status_message_;
     diag.last_error = last_error_;
     diag.is_asynchronous = is_asynchronous_;
+    diag.restart_pending = pending_restart_;
     diag.bound_session_epoch = bound_session_epoch_;
     diag.stats = stats_;
     return diag;
@@ -1872,7 +2057,7 @@ std::vector<VisualMeshRenderItem> TrajectoryExecutionSession::BuildReferenceGhos
     (void)emissive_color;
     return {};
 #else
-    if (!IsActive() || planning_session == nullptr || !planned_snapshot_ ||
+    if (!IsActive() || pending_restart_ || planning_session == nullptr || !planned_snapshot_ ||
         last_reference_q_.size() != planned_snapshot_->kin.num_joints()) {
         return {};
     }

@@ -1609,7 +1609,9 @@ bool Editor::PlayScene(ScenePlayStartOptions options) {
     }
     if (trajectory_execution_session_ != nullptr && trajectory_execution_session_->IsActive()) {
         if (trajectory_execution_session_->IsInitializing()) {
-            (void)simulation->AdvanceRealtime(0.0);
+            if (simulation->HasActiveSession()) {
+                (void)simulation->AdvanceRealtime(0.0);
+            }
             (void)trajectory_execution_session_->PollInitialization();
             return false;
         }
@@ -1715,7 +1717,9 @@ bool Editor::StepScene() {
     }
     if (trajectory_execution_session_ != nullptr && trajectory_execution_session_->IsActive()) {
         if (trajectory_execution_session_->IsInitializing()) {
-            (void)simulation->AdvanceRealtime(0.0);
+            if (simulation->HasActiveSession()) {
+                (void)simulation->AdvanceRealtime(0.0);
+            }
             (void)trajectory_execution_session_->PollInitialization();
             return false;
         }
@@ -1772,7 +1776,8 @@ int Editor::AdvancePlayPhysics(double delta_time) {
                 (void)simulation->AdvanceRealtime(0.0);
             }
             (void)trajectory_execution_session_->PollInitialization();
-            if (trajectory_execution_session_->IsInitializing()) {
+            if (!trajectory_execution_session_->IsActive() ||
+                trajectory_execution_session_->IsInitializing()) {
                 return 0;
             }
         }
@@ -1908,6 +1913,9 @@ ScenePlayResetResult Editor::ResetScenePlaySessionWithStatus() {
     if (pending_deferred_play_reset_) {
         return ScenePlayResetResult::Deferred;
     }
+    if (IsTrajectoryExecutionRestartPending()) {
+        return ScenePlayResetResult::Failed;
+    }
     if (trajectory_execution_session_ != nullptr && trajectory_execution_session_->IsActive()) {
         trajectory_execution_session_->OnPlaySessionStopped();
     }
@@ -2018,6 +2026,11 @@ bool Editor::ResetScenePlaySession() {
     return ResetScenePlaySessionWithStatus() != ScenePlayResetResult::Failed;
 }
 
+bool Editor::IsTrajectoryExecutionRestartPending() const {
+    return trajectory_execution_session_ != nullptr &&
+           trajectory_execution_session_->IsRestartPending();
+}
+
 bool Editor::IsScenePlaySessionRunning() const {
     return scene_play_session_ != nullptr && scene_play_session_->IsRunning();
 }
@@ -2033,6 +2046,11 @@ std::string Editor::GetScenePlaySessionLastError() const {
 void Editor::NotifyScenePlaySessionProcess() {
     if (pending_deferred_play_reset_) {
         (void)FlushPendingPlayReset();
+        return;
+    }
+    if (trajectory_execution_session_ != nullptr &&
+        trajectory_execution_session_->IsRestartPending()) {
+        (void)trajectory_execution_session_->PollInitialization();
         return;
     }
     if (scene_play_session_ == nullptr || !scene_play_session_->IsRunning()) {
@@ -2264,6 +2282,7 @@ Editor::PlayToolbarState Editor::GetPlayToolbarState() const {
 void Editor::DrawPlayToolbar() {
     const PlayToolbarState toolbar = GetPlayToolbarState();
     const bool reset_pending = HasPendingDeferredPlayReset();
+    const bool restart_pending = IsTrajectoryExecutionRestartPending();
 
     const ImGuiStyle& style = ImGui::GetStyle();
     const float button_width = ImGui::GetFrameHeight();
@@ -2293,7 +2312,8 @@ void Editor::DrawPlayToolbar() {
 
     draw_button("play_scene",
                 ICON_MDI_PLAY,
-                reset_pending ? "Resetting scene..." : "Play scene",
+                restart_pending ? "Restarting trajectory execution..."
+                                : (reset_pending ? "Resetting scene..." : "Play scene"),
                 toolbar.can_play,
                 [this]() { PlayScene(); });
     draw_button("pause_scene", ICON_MDI_PAUSE, "Pause scene", toolbar.can_pause, [this]() {
@@ -2301,7 +2321,8 @@ void Editor::DrawPlayToolbar() {
     });
     draw_button("stop_scene",
                 ICON_MDI_STOP,
-                reset_pending ? "Cancel reset and stop scene" : "Stop scene",
+                restart_pending ? "Cancel restart and stop execution"
+                                : (reset_pending ? "Cancel reset and stop scene" : "Stop scene"),
                 toolbar.can_stop,
                 [this]() { StopScene(); });
     draw_button("step_scene", ICON_MDI_STEP_FORWARD, "Step one physics tick", toolbar.can_step, [this]() {

@@ -608,9 +608,22 @@ void DrawExecutionStatsSummary(const TrajectoryExecutionStats& stats,
     }
 }
 
+struct TelemetryPlotDrawStats {
+    std::size_t sample_count = 0;
+    std::size_t plot_stride = 1;
+    std::size_t saturation_sample_count = 0;
+    std::size_t contact_sample_count = 0;
+    std::size_t drawn_saturation_markers = 0;
+    std::size_t drawn_contact_markers = 0;
+};
+
 bool DrawExecutionTelemetryPlot(const TrajectoryExecutionSession* exec,
                                 int& channel,
-                                int& selected_joint_idx) {
+                                int& selected_joint_idx,
+                                TelemetryPlotDrawStats* out_stats = nullptr) {
+    if (out_stats != nullptr) {
+        *out_stats = {};
+    }
     if (exec == nullptr) {
         return false;
     }
@@ -808,20 +821,57 @@ bool DrawExecutionTelemetryPlot(const TrajectoryExecutionSession* exec,
         draw_fn_series(sample_primary, line_col, 2.0f);
     }
 
-    // Highlight unexpected contact / saturation events on the timeline.
-    for (std::size_t i = 0; i < S; i += stride) {
+    // Highlight ALL unexpected contact / saturation events independently of curve stride so
+    // brief single-step events are never dropped when S > max_draw_pts (coalesced per horizontal pixel).
+    std::size_t sat_samples = 0;
+    std::size_t contact_samples = 0;
+    std::size_t drawn_sat_markers = 0;
+    std::size_t drawn_contact_markers = 0;
+    int last_sat_px = std::numeric_limits<int>::min();
+    int last_contact_px = std::numeric_limits<int>::min();
+    for (std::size_t i = 0; i < S; ++i) {
         const auto& s = samples[i];
+        if (s.any_effort_saturated) {
+            ++sat_samples;
+        }
+        if (s.unexpected_contact) {
+            ++contact_samples;
+        }
+        if (channel == 3 && s.any_effort_saturated) {
+            const double v = sample_primary(i);
+            if (std::isfinite(v)) {
+                const float x = to_x(s.time_s);
+                const int px = static_cast<int>(std::floor(x - plot_x0));
+                if (px != last_sat_px) {
+                    dl->AddCircleFilled(ImVec2(x, to_y(v)), 2.8f, IM_COL32(252, 168, 48, 255));
+                    last_sat_px = px;
+                    ++drawn_sat_markers;
+                }
+            }
+        }
         if (s.unexpected_contact) {
             const double v = sample_primary(i);
             if (std::isfinite(v)) {
-                dl->AddCircleFilled(ImVec2(to_x(s.time_s), to_y(v)), 3.2f, IM_COL32(250, 62, 62, 255));
-            }
-        } else if (channel == 3 && s.any_effort_saturated) {
-            const double v = sample_primary(i);
-            if (std::isfinite(v)) {
-                dl->AddCircleFilled(ImVec2(to_x(s.time_s), to_y(v)), 2.8f, IM_COL32(252, 168, 48, 255));
+                const float x = to_x(s.time_s);
+                const int px = static_cast<int>(std::floor(x - plot_x0));
+                if (px != last_contact_px) {
+                    if (channel == 3 && s.any_effort_saturated) {
+                        dl->AddCircle(ImVec2(x, to_y(v)), 4.4f, IM_COL32(252, 168, 48, 255), 0, 1.5f);
+                    }
+                    dl->AddCircleFilled(ImVec2(x, to_y(v)), 3.2f, IM_COL32(250, 62, 62, 255));
+                    last_contact_px = px;
+                    ++drawn_contact_markers;
+                }
             }
         }
+    }
+    if (out_stats != nullptr) {
+        out_stats->sample_count = S;
+        out_stats->plot_stride = stride;
+        out_stats->saturation_sample_count = sat_samples;
+        out_stats->contact_sample_count = contact_samples;
+        out_stats->drawn_saturation_markers = drawn_sat_markers;
+        out_stats->drawn_contact_markers = drawn_contact_markers;
     }
 
     char max_buf[32];
@@ -832,17 +882,29 @@ bool DrawExecutionTelemetryPlot(const TrajectoryExecutionSession* exec,
     dl->AddText(ImVec2(p0.x + 4.0f, p1.y - 13.0f), IM_COL32(170, 180, 195, 200), min_buf);
 
     if (hovered) {
+        const float mouse_x = ImGui::GetIO().MousePos.x;
         const double frac = std::clamp(
-                static_cast<double>((ImGui::GetIO().MousePos.x - plot_x0) / plot_w), 0.0, 1.0);
+                static_cast<double>((mouse_x - plot_x0) / plot_w), 0.0, 1.0);
         const double hover_t = t_start + frac * t_span;
         std::size_t si = 0;
         double best_dt = std::abs(samples[0].time_s - hover_t);
-        for (std::size_t i = 1; i < S; ++i) {
+        std::size_t event_si = S;
+        double best_event_dt = std::numeric_limits<double>::infinity();
+        for (std::size_t i = 0; i < S; ++i) {
             const double dt = std::abs(samples[i].time_s - hover_t);
             if (dt < best_dt) {
                 best_dt = dt;
                 si = i;
             }
+            const bool is_event = samples[i].unexpected_contact ||
+                                  (channel == 3 && samples[i].any_effort_saturated);
+            if (is_event && std::abs(to_x(samples[i].time_s) - mouse_x) <= 1.5f && dt < best_event_dt) {
+                best_event_dt = dt;
+                event_si = i;
+            }
+        }
+        if (event_si < S) {
+            si = event_si;
         }
         const auto& s = samples[si];
         ImGui::BeginTooltip();
@@ -932,9 +994,11 @@ void MotionPlanningPanel::OnImGuiContent() {
     }
     if (is_play_mode) {
         if (exec_session != nullptr && exec_session->IsActive()) {
+            const bool restart_pending = exec_session->IsRestartPending();
             execution_ui_state_.showing_active_execution = true;
+            execution_ui_state_.restart_pending = restart_pending;
             execution_ui_state_.can_stop = true;
-            execution_ui_state_.can_restart = !worker_retiring;
+            execution_ui_state_.can_restart = !restart_pending;
             execution_ui_state_.disabled_execute_reason =
                     "Trajectory execution is already active; stop or restart it below.";
 
@@ -942,7 +1006,7 @@ void MotionPlanningPanel::OnImGuiContent() {
             ImGui::Separator();
             ImGui::TextColored(ExecutionStateColor(ediag.state),
                                "MuJoCo Execution: %s",
-                               ExecutionStateLabel(ediag.state));
+                               restart_pending ? "Restarting" : ExecutionStateLabel(ediag.state));
             ImGui::SameLine();
             ImGui::TextDisabled("(%s%s)",
                                 ediag.is_asynchronous ? "Async" : "Sync",
@@ -962,8 +1026,8 @@ void MotionPlanningPanel::OnImGuiContent() {
                 exec_session->Stop();
             }
             ImGui::SameLine();
-            ImGui::BeginDisabled(worker_retiring);
-            if (ImGui::Button("Restart##exec_restart")) {
+            ImGui::BeginDisabled(!execution_ui_state_.can_restart);
+            if (ImGui::Button(restart_pending ? "Restarting...##exec_restart" : "Restart##exec_restart")) {
                 if (!exec_session->Restart(editor, session)) {
                     last_action_note_ = exec_session->GetLastError();
                 } else {
@@ -971,8 +1035,9 @@ void MotionPlanningPanel::OnImGuiContent() {
                 }
             }
             ImGui::EndDisabled();
-            if (worker_retiring && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                ImGui::SetTooltip("Waiting for previous physics worker to stop.");
+            if (!execution_ui_state_.can_restart &&
+                ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("Waiting for previous physics worker to stop before restarting.");
             }
 
             // Live 3D execution overlay toggles (safe to flip during active execution).
@@ -995,8 +1060,15 @@ void MotionPlanningPanel::OnImGuiContent() {
                 DrawExecutionStatsSummary(ediag.stats, ediag);
             }
             if (ImGui::CollapsingHeader("Real-Time Telemetry", ImGuiTreeNodeFlags_DefaultOpen)) {
+                TelemetryPlotDrawStats plot_stats;
                 execution_ui_state_.showing_telemetry_plot = DrawExecutionTelemetryPlot(
-                        exec_session, exec_telemetry_channel_, exec_telemetry_joint_idx_);
+                        exec_session, exec_telemetry_channel_, exec_telemetry_joint_idx_, &plot_stats);
+                execution_ui_state_.telemetry_sample_count = plot_stats.sample_count;
+                execution_ui_state_.telemetry_plot_stride = plot_stats.plot_stride;
+                execution_ui_state_.telemetry_saturation_sample_count = plot_stats.saturation_sample_count;
+                execution_ui_state_.telemetry_contact_sample_count = plot_stats.contact_sample_count;
+                execution_ui_state_.telemetry_drawn_saturation_markers = plot_stats.drawn_saturation_markers;
+                execution_ui_state_.telemetry_drawn_contact_markers = plot_stats.drawn_contact_markers;
             }
         } else {
             execution_ui_state_.disabled_execute_reason =
@@ -1433,8 +1505,15 @@ void MotionPlanningPanel::OnImGuiContent() {
                 ImGui::TreeNode("Last Run Telemetry")) {
                 const TrajectoryExecutionDiagnostics last_diag = exec_session->GetDiagnostics();
                 DrawExecutionStatsSummary(last_diag.stats, last_diag);
+                TelemetryPlotDrawStats plot_stats;
                 execution_ui_state_.showing_telemetry_plot = DrawExecutionTelemetryPlot(
-                        exec_session, exec_telemetry_channel_, exec_telemetry_joint_idx_);
+                        exec_session, exec_telemetry_channel_, exec_telemetry_joint_idx_, &plot_stats);
+                execution_ui_state_.telemetry_sample_count = plot_stats.sample_count;
+                execution_ui_state_.telemetry_plot_stride = plot_stats.plot_stride;
+                execution_ui_state_.telemetry_saturation_sample_count = plot_stats.saturation_sample_count;
+                execution_ui_state_.telemetry_contact_sample_count = plot_stats.contact_sample_count;
+                execution_ui_state_.telemetry_drawn_saturation_markers = plot_stats.drawn_saturation_markers;
+                execution_ui_state_.telemetry_drawn_contact_markers = plot_stats.drawn_contact_markers;
                 ImGui::TreePop();
             }
         }
