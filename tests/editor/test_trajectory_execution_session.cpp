@@ -12,6 +12,7 @@
 #include "gobot/core/os/input.hpp"
 #include "gobot/core/types.hpp"
 #include "gobot/editor/editor.hpp"
+#include "gobot/editor/imgui/physics_panel.hpp"
 #include "gobot/editor/motion_planning_session.hpp"
 #include "gobot/editor/planning_scene_bridge.hpp"
 #include "gobot/editor/trajectory_execution_session.hpp"
@@ -487,6 +488,7 @@ TEST(TestTrajectoryExecutionSession, Panda7DofSyncAndAsyncClosedLoopTrackingOrde
     };
     const std::vector<CaseSpec> cases = {
             {3, false},
+            {3, true},
             {5, false},
             {5, true},
     };
@@ -930,6 +932,293 @@ TEST(TestTrajectoryExecutionSession, LifecycleStopDuringInitializingExternalRese
     EXPECT_EQ(h.simulation.GetBackendType(), PhysicsBackendType::Null);
     EXPECT_NEAR(h.simulation.GetFixedTimeStep(), 1.0 / 60.0, 1e-9);
     EXPECT_FALSE(h.editor->IsSceneDirty());
+}
+
+TEST(TestTrajectoryExecutionSession, CallbackOwnershipLossFaultsWithZeroUncontrolledSteps) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    for (const bool async_mode : {false, true}) {
+        for (const bool clear_instead_of_replace : {false, true}) {
+            SCOPED_TRACE(fmt::format("async={}, clear={}", async_mode, clear_instead_of_replace));
+            HeadlessEditorHarness h(async_mode);
+            Node3D* edited_root = h.editor->GetEditedSceneRoot();
+            Robot3D* arm = BuildTwoDofArm("CallbackGuardArm", JointDriveMode::Passive);
+            edited_root->AddChild(arm);
+            h.editor->ClearSceneDirty();
+
+            MotionPlanningSession* planning = h.editor->GetMotionPlanningSession();
+            TrajectoryExecutionSession* exec = h.editor->GetTrajectoryExecutionSession();
+
+            MotionPlanningConfig plan_cfg = planning->GetConfig();
+            plan_cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+                                       ? MotionPlanningRetimer::Toppra
+                                       : MotionPlanningRetimer::Builtin;
+            plan_cfg.spline_order = 3;
+            plan_cfg.waypoints = 8;
+
+            Eigen::VectorXd q_start(2);
+            q_start << 0.15, -0.25;
+            Eigen::VectorXd q_goal(2);
+            q_goal << -0.35, 0.45;
+            ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg))
+                    << planning->GetDiagnostics().status_message;
+
+            TrajectoryExecutionConfig exec_cfg;
+            exec_cfg.fixed_time_step = 0.002;
+            exec_cfg.reset_robot_to_start = true;
+            exec_cfg.compensate_bias = true;
+            exec->SetConfig(exec_cfg);
+
+            ASSERT_TRUE(exec->Start(h.editor, planning)) << exec->GetLastError();
+            if (async_mode) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (exec->IsInitializing() && std::chrono::steady_clock::now() < deadline) {
+                    h.editor->AdvancePlayPhysics(0.0);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                ASSERT_EQ(exec->GetState(), TrajectoryExecutionState::Executing) << exec->GetStatusMessage();
+                // Wait for worker idle before injecting callback overwrite so exact zero-step check is deterministic.
+                while (h.simulation.IsAsyncOperationPending() && std::chrono::steady_clock::now() < deadline) {
+                    h.editor->AdvancePlayPhysics(0.0);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            } else {
+                ASSERT_EQ(exec->GetState(), TrajectoryExecutionState::Executing);
+            }
+            EXPECT_TRUE(exec->HasRegisteredCompletedCallback());
+
+            // Inject external callback theft or clearing (mirrors reviewer probe).
+            int external_cb_calls = 0;
+            if (clear_instead_of_replace) {
+                h.simulation.ClearFixedStepCompletedCallback();
+            } else {
+                h.simulation.SetFixedStepCompletedCallback(
+                        [&](const std::shared_ptr<const SimulationStateFrame>&) { ++external_cb_calls; });
+            }
+            EXPECT_FALSE(exec->HasRegisteredCompletedCallback());
+
+            const std::uint64_t frames_before = h.simulation.GetFrameCount();
+            const std::uint64_t steps_before = exec->GetStats().executed_steps;
+
+            // AdvancePlayPhysics, StepScene, and PlayScene must all reject with 0 additional physics steps.
+            for (int f = 0; f < 10; ++f) {
+                EXPECT_EQ(h.editor->AdvancePlayPhysics(0.016), 0);
+            }
+            EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Faulted);
+            EXPECT_EQ(exec->GetAbortReason(), TrajectoryExecutionAbortReason::ExternalSessionInterrupted);
+            EXPECT_TRUE(h.simulation.IsPaused());
+            EXPECT_FALSE(exec->HasRegisteredCompletedCallback());
+            EXPECT_FALSE(h.editor->StepScene());
+            EXPECT_FALSE(h.editor->PlayScene());
+            EXPECT_EQ(h.simulation.GetFrameCount(), frames_before);
+            EXPECT_EQ(exec->GetStats().executed_steps, steps_before);
+            EXPECT_EQ(external_cb_calls, 0);
+
+            ASSERT_TRUE(exec->Stop());
+            WaitForWorkerRetire(h.simulation);
+            EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+            EXPECT_NEAR(h.simulation.GetFixedTimeStep(), 1.0 / 60.0, 1e-9);
+        }
+    }
+
+    // Async Initializing: replacing the safety callback before Install finishes faults cleanly with 0 steps.
+    {
+        HeadlessEditorHarness h(/*async_stepping=*/true);
+        Node3D* edited_root = h.editor->GetEditedSceneRoot();
+        Robot3D* arm = BuildTwoDofArm("InitCallbackArm", JointDriveMode::Passive);
+        edited_root->AddChild(arm);
+        h.editor->ClearSceneDirty();
+
+        MotionPlanningSession* planning = h.editor->GetMotionPlanningSession();
+        TrajectoryExecutionSession* exec = h.editor->GetTrajectoryExecutionSession();
+        MotionPlanningConfig plan_cfg = planning->GetConfig();
+        plan_cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+                                   ? MotionPlanningRetimer::Toppra
+                                   : MotionPlanningRetimer::Builtin;
+        plan_cfg.spline_order = 3;
+        plan_cfg.waypoints = 8;
+        Eigen::VectorXd q_start(2);
+        q_start << 0.1, -0.1;
+        Eigen::VectorXd q_goal(2);
+        q_goal << -0.2, 0.2;
+        ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg));
+
+        TrajectoryExecutionConfig exec_cfg;
+        exec_cfg.fixed_time_step = 0.002;
+        exec->SetConfig(exec_cfg);
+        ASSERT_TRUE(exec->Start(h.editor, planning)) << exec->GetLastError();
+
+        h.simulation.SetFixedStepCompletedCallback([](const std::shared_ptr<const SimulationStateFrame>&) {});
+        EXPECT_FALSE(exec->HasRegisteredCompletedCallback());
+
+        EXPECT_EQ(h.editor->AdvancePlayPhysics(0.016), 0);
+        EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Faulted);
+        EXPECT_EQ(exec->GetAbortReason(), TrajectoryExecutionAbortReason::ExternalSessionInterrupted);
+        EXPECT_TRUE(h.simulation.IsPaused());
+        EXPECT_EQ(h.simulation.GetFrameCount(), 0u);
+        EXPECT_EQ(exec->GetStats().executed_steps, 0u);
+
+        ASSERT_TRUE(exec->Stop());
+        WaitForWorkerRetire(h.simulation);
+        EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+    }
+}
+
+TEST(TestTrajectoryExecutionSession, ExternalResetAndFixedTimeStepChangeFaultBeforeNextStep) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    // Part A: Direct SimulationServer::Reset() during Executing must fault with strictly 0 steps after Reset.
+    for (const bool async_mode : {false, true}) {
+        SCOPED_TRACE(fmt::format("external_reset async={}", async_mode));
+        HeadlessEditorHarness h(async_mode);
+        Node3D* edited_root = h.editor->GetEditedSceneRoot();
+        Robot3D* arm = BuildTwoDofArm("ExternalResetArm", JointDriveMode::Passive);
+        edited_root->AddChild(arm);
+        h.editor->ClearSceneDirty();
+
+        MotionPlanningSession* planning = h.editor->GetMotionPlanningSession();
+        TrajectoryExecutionSession* exec = h.editor->GetTrajectoryExecutionSession();
+        MotionPlanningConfig plan_cfg = planning->GetConfig();
+        plan_cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+                                   ? MotionPlanningRetimer::Toppra
+                                   : MotionPlanningRetimer::Builtin;
+        plan_cfg.spline_order = 3;
+        plan_cfg.waypoints = 8;
+        Eigen::VectorXd q_start(2);
+        q_start << 0.15, -0.25;
+        Eigen::VectorXd q_goal(2);
+        q_goal << -0.35, 0.45;
+        ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg));
+
+        TrajectoryExecutionConfig exec_cfg;
+        exec_cfg.fixed_time_step = 0.002;
+        exec->SetConfig(exec_cfg);
+        ASSERT_TRUE(exec->Start(h.editor, planning)) << exec->GetLastError();
+
+        if (async_mode) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (exec->IsInitializing() && std::chrono::steady_clock::now() < deadline) {
+                h.editor->AdvancePlayPhysics(0.0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            ASSERT_EQ(exec->GetState(), TrajectoryExecutionState::Executing);
+            while (exec->GetStats().executed_steps < 2u && std::chrono::steady_clock::now() < deadline) {
+                h.editor->AdvancePlayPhysics(0.002);
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+            while (h.simulation.IsAsyncOperationPending() && std::chrono::steady_clock::now() < deadline) {
+                h.editor->AdvancePlayPhysics(0.0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        } else {
+            EXPECT_GT(h.editor->AdvancePlayPhysics(0.016), 0);
+        }
+        ASSERT_GT(exec->GetStats().executed_steps, 0u);
+        const std::uint64_t exec_steps_before_reset = exec->GetStats().executed_steps;
+
+        ASSERT_TRUE(h.simulation.Reset());
+        EXPECT_EQ(h.simulation.GetFrameCount(), 0u);
+
+        // Zero uncontrolled steps allowed after external Reset.
+        EXPECT_EQ(h.editor->AdvancePlayPhysics(0.016), 0);
+        EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Faulted);
+        EXPECT_EQ(exec->GetAbortReason(), TrajectoryExecutionAbortReason::ExternalSessionInterrupted);
+        EXPECT_TRUE(h.simulation.IsPaused());
+        EXPECT_FALSE(h.editor->StepScene());
+        EXPECT_FALSE(h.editor->PlayScene());
+        EXPECT_EQ(h.simulation.GetFrameCount(), 0u);
+        EXPECT_EQ(exec->GetStats().executed_steps, exec_steps_before_reset);
+
+        ASSERT_TRUE(exec->Stop());
+        WaitForWorkerRetire(h.simulation);
+        EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+        EXPECT_NEAR(h.simulation.GetFixedTimeStep(), 1.0 / 60.0, 1e-9);
+    }
+
+    // Part B: PhysicsPanel locks fixed dt during trajectory execution, and external SetFixedTimeStep()
+    // faults immediately before submitting the next physics step (0 unstable steps).
+    {
+        HeadlessEditorHarness h(/*async_stepping=*/false);
+        auto& io = ImGui::GetIO();
+        io.DisplaySize = ImVec2(800.0f, 600.0f);
+        unsigned char* pixels = nullptr;
+        int width = 0;
+        int height = 0;
+        io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+
+        Node3D* edited_root = h.editor->GetEditedSceneRoot();
+        Robot3D* arm = BuildTwoDofArm("FixedDtLockArm", JointDriveMode::Position);
+        edited_root->AddChild(arm);
+        h.editor->ClearSceneDirty();
+
+        auto* physics_panel = Object::New<PhysicsPanel>();
+        auto draw_physics_panel = [&]() {
+            ImGui::NewFrame();
+            ImGui::Begin("PhysicsPanelFixedDtLockTest");
+            physics_panel->OnImGuiContent();
+            ImGui::End();
+            ImGui::EndFrame();
+        };
+
+        draw_physics_panel();
+        EXPECT_FALSE(physics_panel->IsFixedTimeStepLocked());
+
+        MotionPlanningSession* planning = h.editor->GetMotionPlanningSession();
+        TrajectoryExecutionSession* exec = h.editor->GetTrajectoryExecutionSession();
+        MotionPlanningConfig plan_cfg = planning->GetConfig();
+        plan_cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+                                   ? MotionPlanningRetimer::Toppra
+                                   : MotionPlanningRetimer::Builtin;
+        plan_cfg.spline_order = 5;
+        plan_cfg.use_default_jerk_limit = true;
+        plan_cfg.default_jerk_limit = 60.0;
+        plan_cfg.waypoints = 10;
+
+        Eigen::VectorXd q_start(2);
+        q_start << 0.65, -0.45;
+        Eigen::VectorXd q_goal(2);
+        q_goal << -0.55, -0.45;
+        ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg));
+
+        TrajectoryExecutionConfig exec_cfg;
+        exec_cfg.fixed_time_step = 0.002;
+        exec_cfg.reset_robot_to_start = true;
+        exec_cfg.compensate_bias = true;
+        exec->SetConfig(exec_cfg);
+        ASSERT_TRUE(exec->Start(h.editor, planning)) << exec->GetLastError();
+
+        draw_physics_panel();
+        EXPECT_TRUE(physics_panel->IsFixedTimeStepLocked());
+
+        EXPECT_EQ(h.editor->AdvancePlayPhysics(0.004), 2);
+        const std::uint64_t frames_before = h.simulation.GetFrameCount();
+        const std::uint64_t steps_before = exec->GetStats().executed_steps;
+
+        // Externally mutate fixed dt 10x (0.002 -> 0.020): must fault with 0 extra steps.
+        h.simulation.SetFixedTimeStep(0.020);
+        EXPECT_EQ(h.editor->AdvancePlayPhysics(0.040), 0);
+        EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Faulted);
+        EXPECT_EQ(exec->GetAbortReason(), TrajectoryExecutionAbortReason::ExternalSessionInterrupted);
+        EXPECT_TRUE(h.simulation.IsPaused());
+        EXPECT_FALSE(h.editor->StepScene());
+        EXPECT_FALSE(h.editor->PlayScene());
+        EXPECT_EQ(h.simulation.GetFrameCount(), frames_before);
+        EXPECT_EQ(exec->GetStats().executed_steps, steps_before);
+        EXPECT_LT(exec->GetStats().peak_joint_error_rad, 0.05);
+
+        ASSERT_TRUE(exec->Stop());
+        EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+        EXPECT_NEAR(h.simulation.GetFixedTimeStep(), 1.0 / 60.0, 1e-9);
+
+        draw_physics_panel();
+        EXPECT_FALSE(physics_panel->IsFixedTimeStepLocked());
+
+        Object::Delete(physics_panel);
+    }
 }
 
 #endif // defined(GOBOT_HAS_PLANNING)

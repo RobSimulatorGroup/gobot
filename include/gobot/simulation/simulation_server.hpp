@@ -148,6 +148,7 @@ public:
     FixedStepCompletedCallbackId SetFixedStepCompletedCallback(
             FixedStepCompletedCallback callback,
             bool bind_to_current_epoch = false);
+    [[nodiscard]] bool IsFixedStepCompletedCallbackActive(FixedStepCompletedCallbackId callback_id) const;
     bool ClearFixedStepCompletedCallback(FixedStepCompletedCallbackId callback_id);
     void ClearFixedStepCompletedCallback();
     [[nodiscard]] std::uint64_t GetSessionClockEpoch() const { return session_clock_epoch_; }

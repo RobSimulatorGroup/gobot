@@ -433,6 +433,7 @@ void TrajectoryExecutionSession::ResetRunData() {
     total_joint_samples_ = 0;
     sum_sq_ee_err_ = 0.0;
     total_ee_samples_ = 0;
+    bound_fixed_time_step_ = 0.0;
     bound_session_epoch_ = 0;
 
     stats_ = {};
@@ -477,7 +478,9 @@ void TrajectoryExecutionSession::CleanupFailedStart(Editor* editor,
     }
     RestoreSavedFixedTimeStep(simulation);
     state_ = TrajectoryExecutionState::Idle;
+    bound_fixed_time_step_ = 0.0;
     bound_session_epoch_ = 0;
+    editor_ = nullptr;
     last_error_ = std::move(error);
     status_message_ = last_error_;
 }
@@ -688,6 +691,14 @@ bool TrajectoryExecutionSession::Start(Editor* editor, MotionPlanningSession* pl
     //    the runtime clone's joints BEFORE BuildWorldFromScene(runtime_root).
     saved_fixed_time_step_ = simulation->GetFixedTimeStep();
     simulation->SetFixedTimeStep(static_cast<RealType>(config_.fixed_time_step));
+    bound_fixed_time_step_ = simulation->GetFixedTimeStep();
+    const double applied_dt_tol = std::max(1e-9, 1e-6 * config_.fixed_time_step);
+    if (!std::isfinite(static_cast<double>(bound_fixed_time_step_)) ||
+        std::abs(static_cast<double>(bound_fixed_time_step_) - config_.fixed_time_step) > applied_dt_tol) {
+        CleanupFailedStart(editor, simulation,
+                           "Failed to apply configured fixed time step to SimulationServer.");
+        return false;
+    }
 
     ScenePlayStartOptions play_opts;
     play_opts.run_node_scripts = false;
@@ -800,6 +811,12 @@ bool TrajectoryExecutionSession::Start(Editor* editor, MotionPlanningSession* pl
                 OnFixedStepCompleted(frame);
             },
             /*bind_to_current_epoch=*/true);
+    if (completed_callback_id_ == 0 ||
+        !simulation->IsFixedStepCompletedCallbackActive(completed_callback_id_)) {
+        CleanupFailedStart(editor, simulation,
+                           "Failed to register FixedStepCompleted safety monitor callback.");
+        return false;
+    }
 
     if (is_asynchronous_) {
         // Stay paused in Initializing until SimulationWorker completes Operation::Install
@@ -876,6 +893,82 @@ bool TrajectoryExecutionSession::Restart(Editor* editor, MotionPlanningSession* 
     return Start(editor, planning_session);
 }
 
+bool TrajectoryExecutionSession::HasRegisteredCompletedCallback() const {
+    if (completed_callback_id_ == 0 || !SimulationServer::HasInstance()) {
+        return false;
+    }
+    return SimulationServer::GetInstance()->IsFixedStepCompletedCallbackActive(completed_callback_id_);
+}
+
+bool TrajectoryExecutionSession::ValidateRuntimeIntegrity() {
+    if (state_ == TrajectoryExecutionState::Idle) {
+        return true;
+    }
+    if (state_ == TrajectoryExecutionState::Aborted ||
+        state_ == TrajectoryExecutionState::Faulted) {
+        return false;
+    }
+    if (!SimulationServer::HasInstance()) {
+        TransitionToFaulted(nullptr,
+                            TrajectoryExecutionAbortReason::ExternalSessionInterrupted,
+                            "SimulationServer became unavailable during trajectory execution.");
+        return false;
+    }
+    return ValidateRuntimeIntegrity(SimulationServer::GetInstance());
+}
+
+bool TrajectoryExecutionSession::ValidateRuntimeIntegrity(SimulationServer* simulation) {
+    if (state_ == TrajectoryExecutionState::Idle) {
+        return true;
+    }
+    if (state_ == TrajectoryExecutionState::Aborted ||
+        state_ == TrajectoryExecutionState::Faulted) {
+        return false;
+    }
+    if (simulation == nullptr) {
+        TransitionToFaulted(nullptr,
+                            TrajectoryExecutionAbortReason::ExternalSessionInterrupted,
+                            "SimulationServer became unavailable during trajectory execution.");
+        return false;
+    }
+    if (simulation->IsFaulted()) {
+        const std::string err = simulation->GetLastError();
+        TransitionToFaulted(simulation,
+                            TrajectoryExecutionAbortReason::SimulationFaulted,
+                            err.empty() ? "SimulationServer faulted during trajectory execution." : err);
+        return false;
+    }
+    if (!simulation->HasWorld() || simulation->GetSessionClockEpoch() != bound_session_epoch_) {
+        TransitionToFaulted(
+                simulation,
+                TrajectoryExecutionAbortReason::ExternalSessionInterrupted,
+                "Simulation world was reset, replaced, or cleared externally during trajectory execution.");
+        return false;
+    }
+    if (completed_callback_id_ == 0 ||
+        !simulation->IsFixedStepCompletedCallbackActive(completed_callback_id_)) {
+        TransitionToFaulted(
+                simulation,
+                TrajectoryExecutionAbortReason::ExternalSessionInterrupted,
+                "Trajectory execution safety monitor callback was replaced or cleared externally.");
+        return false;
+    }
+    const double expected_dt = static_cast<double>(bound_fixed_time_step_);
+    const double actual_dt = static_cast<double>(simulation->GetFixedTimeStep());
+    const double dt_tol = std::max(1e-9, 1e-6 * std::max(expected_dt, 1e-6));
+    if (!std::isfinite(actual_dt) || actual_dt <= 0.0 ||
+        std::abs(actual_dt - expected_dt) > dt_tol) {
+        TransitionToFaulted(
+                simulation,
+                TrajectoryExecutionAbortReason::ExternalSessionInterrupted,
+                fmt::format("Simulation fixed time step changed externally from {:.6f} s to {:.6f} s during trajectory execution.",
+                            expected_dt,
+                            actual_dt));
+        return false;
+    }
+    return true;
+}
+
 bool TrajectoryExecutionSession::PollInitialization() {
 #if !defined(GOBOT_HAS_PLANNING)
     return false;
@@ -883,26 +976,10 @@ bool TrajectoryExecutionSession::PollInitialization() {
     if (state_ != TrajectoryExecutionState::Initializing) {
         return false;
     }
-    if (!SimulationServer::HasInstance()) {
-        TransitionToFaulted(nullptr,
-                            TrajectoryExecutionAbortReason::ExternalSessionInterrupted,
-                            "SimulationServer disappeared during asynchronous initialization.");
+    if (!ValidateRuntimeIntegrity()) {
         return false;
     }
     SimulationServer* simulation = SimulationServer::GetInstance();
-    if (simulation->GetSessionClockEpoch() != bound_session_epoch_ || !simulation->HasWorld()) {
-        TransitionToFaulted(simulation,
-                            TrajectoryExecutionAbortReason::ExternalSessionInterrupted,
-                            "Simulation world changed before asynchronous initialization completed.");
-        return false;
-    }
-    if (simulation->IsFaulted()) {
-        const std::string err = simulation->GetLastError();
-        TransitionToFaulted(simulation,
-                            TrajectoryExecutionAbortReason::SimulationFaulted,
-                            err.empty() ? "Asynchronous MuJoCo world installation failed." : err);
-        return false;
-    }
     if (!simulation->IsWorldReady() || simulation->IsAsyncOperationPending()) {
         return false;
     }
@@ -1222,14 +1299,30 @@ void TrajectoryExecutionSession::OnFixedStepPre(double fixed_delta) {
         return;
     }
     SimulationServer* simulation = SimulationServer::GetInstance();
-    if (simulation->GetSessionClockEpoch() != bound_session_epoch_) {
-        return;
-    }
-
     if (state_ == TrajectoryExecutionState::Aborted) {
+        if (simulation->GetSessionClockEpoch() != bound_session_epoch_) {
+            return;
+        }
         // Defensively keep holding the latched safe pose if the user steps while Aborted.
         std::string hold_err;
         (void)SubmitSafeHoldCommands(simulation, abort_hold_q_, &hold_err);
+        return;
+    }
+
+    if (!ValidateRuntimeIntegrity(simulation)) {
+        return;
+    }
+
+    const double expected_dt = static_cast<double>(bound_fixed_time_step_);
+    const double dt_tol = std::max(1e-9, 1e-6 * std::max(expected_dt, 1e-6));
+    if (std::isfinite(fixed_delta) && fixed_delta > 0.0 &&
+        std::abs(fixed_delta - expected_dt) > dt_tol) {
+        TransitionToFaulted(
+                simulation,
+                TrajectoryExecutionAbortReason::ExternalSessionInterrupted,
+                fmt::format("Physics step delta {:.6f} s mismatched trajectory execution fixed time step {:.6f} s.",
+                            fixed_delta,
+                            expected_dt));
         return;
     }
 
@@ -1639,19 +1732,7 @@ void TrajectoryExecutionSession::SyncPostTickState() {
         OnPlaySessionStopped();
         return;
     }
-    SimulationServer* simulation = SimulationServer::GetInstance();
-    if (simulation->IsFaulted()) {
-        const std::string err = simulation->GetLastError();
-        TransitionToFaulted(simulation,
-                            TrajectoryExecutionAbortReason::SimulationFaulted,
-                            err.empty() ? "SimulationServer faulted during trajectory execution." : err);
-        return;
-    }
-    if (!simulation->HasWorld() || simulation->GetSessionClockEpoch() != bound_session_epoch_) {
-        TransitionToFaulted(simulation,
-                            TrajectoryExecutionAbortReason::ExternalSessionInterrupted,
-                            "Simulation world was replaced or cleared externally during trajectory execution.");
-    }
+    (void)ValidateRuntimeIntegrity(SimulationServer::GetInstance());
 }
 
 void TrajectoryExecutionSession::OnPlaySessionStopped() {
@@ -1661,6 +1742,7 @@ void TrajectoryExecutionSession::OnPlaySessionStopped() {
     DetachCompletedCallback(simulation);
     RestoreSavedFixedTimeStep(simulation);
     state_ = TrajectoryExecutionState::Idle;
+    bound_fixed_time_step_ = 0.0;
     bound_session_epoch_ = 0;
     editor_ = nullptr;
 }

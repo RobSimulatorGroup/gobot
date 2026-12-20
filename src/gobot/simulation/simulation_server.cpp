@@ -451,6 +451,14 @@ SimulationServer::FixedStepCompletedCallbackId SimulationServer::SetFixedStepCom
     return id;
 }
 
+bool SimulationServer::IsFixedStepCompletedCallbackActive(
+        FixedStepCompletedCallbackId callback_id) const {
+    if (callback_id == 0 || fixed_step_completed_callback_id_ != callback_id) {
+        return false;
+    }
+    return HasActiveFixedStepCompletedCallback();
+}
+
 bool SimulationServer::ClearFixedStepCompletedCallback(FixedStepCompletedCallbackId callback_id) {
     if (callback_id == 0 || fixed_step_completed_callback_id_ != callback_id) {
         return false;
@@ -1402,6 +1410,7 @@ bool SimulationServer::RequestStep(const FixedStepCallback& callback) {
         return false;
     }
     const auto epoch = session_clock_epoch_;
+    const bool was_paused = paused_;
     if (callback) {
         try {
             callback(physics_world_settings_.fixed_time_step);
@@ -1416,6 +1425,10 @@ bool SimulationServer::RequestStep(const FixedStepCallback& callback) {
         }
     }
     if (session_clock_epoch_ != epoch || world_.Get() != queued.Get() || faulted_) return false;
+    if (!was_paused && paused_) {
+        queued->DiscardCommands();
+        return false;
+    }
     if (!EnsureWorldReady() || (sync_scene_on_fixed_step_ && !EnsureCompiledSceneRootLive())) {
         queued->DiscardCommands();
         return false;
@@ -1726,11 +1739,15 @@ SimulationServer::FixedStepResult SimulationServer::StepFixed(
         return true;
     };
 
+    const bool was_paused = paused_;
     if (fixed_step_callback != nullptr) {
         GOBOT_PROFILE_ZONE("SimulationServer::FixedStepCallback");
         (*fixed_step_callback)(fixed_delta);
         if (fail_if_session_changed()) {
             return {.session_changed = true};
+        }
+        if (!was_paused && paused_) {
+            return {.succeeded = true, .advanced = false};
         }
         if (!EnsureActiveSessionReady() || !scene_sync_ready()) {
             return {};

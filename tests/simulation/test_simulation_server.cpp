@@ -3022,3 +3022,63 @@ TEST(TestSimulationServer, b3a_p1_external_freshness_epoch_contract_and_p2_state
 
     Object::Delete(root);
 }
+
+TEST(TestSimulationServer, fixed_step_completed_callback_ownership_query_and_pre_step_pause) {
+    using namespace gobot;
+    Robot3D* robot = CreateRobotScene();
+
+    SimulationServer server(PhysicsBackendType::Null, false);
+    server.SetFixedTimeStep(0.002);
+    server.SetMaxSubSteps(8);
+    ASSERT_TRUE(server.BuildWorldFromScene(robot));
+
+    EXPECT_FALSE(server.IsFixedStepCompletedCallbackActive(0));
+    EXPECT_FALSE(server.IsFixedStepCompletedCallbackActive(1));
+
+    const auto id1 = server.SetFixedStepCompletedCallback(
+            [](const std::shared_ptr<const SimulationStateFrame>&) {},
+            /*bind_to_current_epoch=*/true);
+    ASSERT_NE(id1, 0u);
+    EXPECT_TRUE(server.IsFixedStepCompletedCallbackActive(id1));
+
+    // Overwriting with another callback invalidates id1 immediately.
+    const auto id2 = server.SetFixedStepCompletedCallback(
+            [](const std::shared_ptr<const SimulationStateFrame>&) {},
+            /*bind_to_current_epoch=*/true);
+    ASSERT_NE(id2, 0u);
+    ASSERT_NE(id2, id1);
+    EXPECT_FALSE(server.IsFixedStepCompletedCallbackActive(id1));
+    EXPECT_TRUE(server.IsFixedStepCompletedCallbackActive(id2));
+
+    // Epoch advance invalidates epoch-bound callback even before Clear.
+    ASSERT_TRUE(server.Reset());
+    EXPECT_FALSE(server.IsFixedStepCompletedCallbackActive(id2));
+
+    // Unbound callback remains active across Reset until cleared.
+    const auto id3 = server.SetFixedStepCompletedCallback(
+            [](const std::shared_ptr<const SimulationStateFrame>&) {},
+            /*bind_to_current_epoch=*/false);
+    EXPECT_TRUE(server.IsFixedStepCompletedCallbackActive(id3));
+    ASSERT_TRUE(server.Reset());
+    EXPECT_TRUE(server.IsFixedStepCompletedCallbackActive(id3));
+    EXPECT_TRUE(server.ClearFixedStepCompletedCallback(id3));
+    EXPECT_FALSE(server.IsFixedStepCompletedCallbackActive(id3));
+
+    // Pausing from inside the pre-step callback halts BEFORE advancing that substep.
+    server.SetPaused(false);
+    int pre_calls = 0;
+    const int steps = server.Step(0.016, [&](RealType) {
+        ++pre_calls;
+        if (pre_calls == 2) {
+            server.SetPaused(true);
+        }
+    });
+    EXPECT_EQ(pre_calls, 2);
+    EXPECT_EQ(steps, 1);
+    EXPECT_EQ(server.GetFrameCount(), 1u);
+    EXPECT_TRUE(server.IsPaused());
+    EXPECT_FALSE(server.IsFaulted());
+
+    server.ClearWorld();
+    Object::Delete(robot);
+}

@@ -1607,10 +1607,14 @@ bool Editor::PlayScene(ScenePlayStartOptions options) {
         RequestPlayError("Cannot play without an edited scene and Simulation Server.");
         return false;
     }
-    if (trajectory_execution_session_ != nullptr) {
+    if (trajectory_execution_session_ != nullptr && trajectory_execution_session_->IsActive()) {
         if (trajectory_execution_session_->IsInitializing()) {
             (void)simulation->AdvanceRealtime(0.0);
             (void)trajectory_execution_session_->PollInitialization();
+            return false;
+        }
+        if (trajectory_execution_session_->IsRunningControl() &&
+            !trajectory_execution_session_->ValidateRuntimeIntegrity()) {
             return false;
         }
         const TrajectoryExecutionState exec_state = trajectory_execution_session_->GetState();
@@ -1709,10 +1713,14 @@ bool Editor::StepScene() {
         (void)FlushPendingPlayReset();
         return false;
     }
-    if (trajectory_execution_session_ != nullptr) {
+    if (trajectory_execution_session_ != nullptr && trajectory_execution_session_->IsActive()) {
         if (trajectory_execution_session_->IsInitializing()) {
             (void)simulation->AdvanceRealtime(0.0);
             (void)trajectory_execution_session_->PollInitialization();
+            return false;
+        }
+        if (trajectory_execution_session_->IsRunningControl() &&
+            !trajectory_execution_session_->ValidateRuntimeIntegrity()) {
             return false;
         }
         const TrajectoryExecutionState exec_state = trajectory_execution_session_->GetState();
@@ -1757,7 +1765,7 @@ int Editor::AdvancePlayPhysics(double delta_time) {
     SimulationServer* simulation = SimulationServer::HasInstance()
                                            ? SimulationServer::GetInstance()
                                            : nullptr;
-    if (trajectory_execution_session_ != nullptr) {
+    if (trajectory_execution_session_ != nullptr && trajectory_execution_session_->IsActive()) {
         if (trajectory_execution_session_->IsInitializing()) {
             if (simulation != nullptr && simulation->HasActiveSession()) {
                 (void)simulation->AdvanceRealtime(0.0);
@@ -1766,16 +1774,18 @@ int Editor::AdvancePlayPhysics(double delta_time) {
             if (trajectory_execution_session_->IsInitializing()) {
                 return 0;
             }
-        } else {
-            const TrajectoryExecutionState exec_state = trajectory_execution_session_->GetState();
-            if (exec_state == TrajectoryExecutionState::Aborted ||
-                exec_state == TrajectoryExecutionState::Faulted) {
-                if (simulation != nullptr && simulation->HasActiveSession()) {
-                    simulation->SetPaused(true);
-                    (void)simulation->AdvanceRealtime(0.0);
-                }
-                return 0;
+        }
+        if (trajectory_execution_session_->IsRunningControl()) {
+            (void)trajectory_execution_session_->ValidateRuntimeIntegrity();
+        }
+        const TrajectoryExecutionState exec_state = trajectory_execution_session_->GetState();
+        if (exec_state == TrajectoryExecutionState::Aborted ||
+            exec_state == TrajectoryExecutionState::Faulted) {
+            if (simulation != nullptr && simulation->HasActiveSession()) {
+                simulation->SetPaused(true);
+                (void)simulation->AdvanceRealtime(0.0);
             }
+            return 0;
         }
     }
     const bool play_running = IsScenePlaySessionRunning();

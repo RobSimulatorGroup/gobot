@@ -180,6 +180,9 @@ public:
     // Owner-thread hooks invoked by Editor during Play Mode lifecycle & physics stepping.
     // PollInitialization() advances async Initializing -> Executing once IsWorldReady() & q(0) verify.
     bool PollInitialization();
+    // Verifies world/epoch/callback ownership/fixed_dt invariants before submitting any physics step.
+    // Transitions immediately to Faulted and pauses simulation if any invariant was violated externally.
+    bool ValidateRuntimeIntegrity();
     void OnFixedStepPre(double fixed_delta);
     void SyncPostTickState();
     void OnPlaySessionStopped();
@@ -200,9 +203,7 @@ public:
         return state_ == TrajectoryExecutionState::Executing ||
                state_ == TrajectoryExecutionState::HoldingGoal;
     }
-    [[nodiscard]] bool HasRegisteredCompletedCallback() const noexcept {
-        return completed_callback_id_ != 0;
-    }
+    [[nodiscard]] bool HasRegisteredCompletedCallback() const;
 
     [[nodiscard]] const std::string& GetLastError() const noexcept { return last_error_; }
     [[nodiscard]] const std::string& GetStatusMessage() const noexcept { return status_message_; }
@@ -246,6 +247,7 @@ private:
     };
 
     bool ValidateConfig(std::string* out_error) const;
+    bool ValidateRuntimeIntegrity(SimulationServer* simulation);
     void ResetRunData();
     void DetachCompletedCallback(SimulationServer* simulation);
     void RestoreSavedFixedTimeStep(SimulationServer* simulation);
@@ -325,6 +327,7 @@ private:
     std::uint64_t total_ee_samples_ = 0;
 
     std::optional<RealType> saved_fixed_time_step_;
+    RealType bound_fixed_time_step_ = 0.0;
     SimulationServer::FixedStepCompletedCallbackId completed_callback_id_ = 0;
     std::uint64_t bound_session_epoch_ = 0;
 

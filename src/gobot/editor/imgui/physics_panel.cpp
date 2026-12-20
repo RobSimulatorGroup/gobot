@@ -14,6 +14,7 @@
 
 #include "gobot/core/registration.hpp"
 #include "gobot/editor/editor.hpp"
+#include "gobot/editor/trajectory_execution_session.hpp"
 #include "gobot/physics/physics_server.hpp"
 #include "gobot/scene/node_3d.hpp"
 #include "gobot/simulation/simulation_server.hpp"
@@ -53,8 +54,11 @@ void DrawStatusText(bool ok, const char* available_text, const char* unavailable
     ImGui::TextColored(color, "%s", ok ? available_text : unavailable_text);
 }
 
-void DrawTimingControls(SimulationServer* simulation, bool lock_provider_timing) {
-    if (lock_provider_timing) {
+void DrawTimingControls(SimulationServer* simulation,
+                        bool lock_provider_timing,
+                        bool lock_trajectory_fixed_dt) {
+    const bool lock_fixed_dt = lock_provider_timing || lock_trajectory_fixed_dt;
+    if (lock_fixed_dt) {
         ImGui::BeginDisabled();
     }
     const RealType fixed_time_step = simulation->GetFixedTimeStep();
@@ -68,7 +72,9 @@ void DrawTimingControls(SimulationServer* simulation, bool lock_provider_timing)
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         ImGui::SetTooltip(lock_provider_timing
                                   ? "Physics Hz is owned by the active external provider"
-                                  : "Fixed physics tick rate. Higher values run more simulation ticks per second.");
+                                  : (lock_trajectory_fixed_dt
+                                             ? "Physics Hz is locked while trajectory execution is active"
+                                             : "Fixed physics tick rate. Higher values run more simulation ticks per second."));
     }
 
     double fixed_dt = static_cast<double>(simulation->GetFixedTimeStep());
@@ -80,9 +86,11 @@ void DrawTimingControls(SimulationServer* simulation, bool lock_provider_timing)
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         ImGui::SetTooltip(lock_provider_timing
                                   ? "Fixed dt is owned by the active external provider"
-                                  : "Seconds per physics tick. This is the inverse of Physics Hz.");
+                                  : (lock_trajectory_fixed_dt
+                                             ? "Fixed dt is locked while trajectory execution is active"
+                                             : "Seconds per physics tick. This is the inverse of Physics Hz."));
     }
-    if (lock_provider_timing) {
+    if (lock_fixed_dt) {
         ImGui::EndDisabled();
     }
 
@@ -207,6 +215,11 @@ void PhysicsPanel::OnImGuiContent() {
     Editor* editor = Editor::GetInstanceOrNull();
     const bool reset_pending = editor != nullptr && editor->HasPendingDeferredPlayReset();
     const bool script_session_running = editor != nullptr && editor->IsPlayActiveOrResetPending();
+    const TrajectoryExecutionSession* trajectory_execution =
+            editor != nullptr ? editor->GetTrajectoryExecutionSession() : nullptr;
+    const bool trajectory_execution_active =
+            trajectory_execution != nullptr && trajectory_execution->IsActive();
+    fixed_time_step_locked_ = external_session || trajectory_execution_active;
     const PhysicsBackendType active_backend = simulation->GetBackendType();
     if (!has_active_session && !script_session_running) {
         // Keep the idle UI selection aligned read-only with SimulationServer; passive redraws
@@ -294,7 +307,7 @@ void PhysicsPanel::OnImGuiContent() {
     ImGui::Text("Time: %.6f", static_cast<double>(simulation->GetSimulationTime()));
     ImGui::Text("Frame: %llu", static_cast<unsigned long long>(simulation->GetFrameCount()));
     if (ImGui::CollapsingHeader("Timing", ImGuiTreeNodeFlags_DefaultOpen)) {
-        DrawTimingControls(simulation, simulation->HasExternalSession());
+        DrawTimingControls(simulation, external_session, trajectory_execution_active);
     }
     const Vector3& gravity = simulation->GetPhysicsWorldSettings().gravity;
     ImGui::Text("Gravity: %.3f, %.3f, %.3f m/s^2",
@@ -354,11 +367,16 @@ void PhysicsPanel::OnImGuiContent() {
     }
 
     ImGui::SameLine();
+    const bool traj_blocks_play =
+            trajectory_execution_active &&
+            (trajectory_execution->IsInitializing() ||
+             trajectory_execution->GetState() == TrajectoryExecutionState::Aborted ||
+             trajectory_execution->GetState() == TrajectoryExecutionState::Faulted);
     const bool show_play_button = simulation->IsPaused() && !reset_pending;
     const bool can_play_or_stop =
             reset_pending ||
             (scene_root != nullptr && !simulation->IsFaulted() &&
-             (!show_play_button || !simulation->IsWorkerRetiring()) &&
+             (!show_play_button || (!simulation->IsWorkerRetiring() && !traj_blocks_play)) &&
              (editor != nullptr || has_active_session || selected_info.available));
     if (!can_play_or_stop) {
         ImGui::BeginDisabled();
@@ -438,7 +456,9 @@ void PhysicsPanel::OnImGuiContent() {
                        reset_pending ? "Scene session resetting" : "Scene session running",
                        "Scene session stopped");
         ImGui::Text("Active scripts: %zu", editor->GetActiveSceneScriptCount());
-        if (script_session_running) {
+        if (trajectory_execution_active) {
+            ImGui::TextWrapped("Backend, world build, and fixed time step controls are locked while trajectory execution is active.");
+        } else if (script_session_running) {
             ImGui::TextWrapped("Backend and world build controls are locked while scripts are driving the runtime scene.");
         }
         const std::string session_error = editor->GetScenePlaySessionLastError();
