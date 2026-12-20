@@ -29,16 +29,7 @@ void SceneTree::Finalize()
 {
     MainLoop::Finalize();
     physics_process_driver_ = nullptr;
-
-    if (root_) {
-        root_->SetTree(nullptr);
-        root_->PropagateAfterExitTree();
-        Node::Delete(root_);
-        root_ = nullptr;
-    }
-    groups_.clear();
-    types_.clear();
-    cached_order_epoch_ = 0;
+    DetachAndDeleteRoot();
 }
 
 int SceneTree::GetNodeCount() const {
@@ -48,6 +39,7 @@ int SceneTree::GetNodeCount() const {
 SceneTree::SceneTree() {
     root_ = Node::New<Node>();
     root_->SetName("root");
+    root_->root_owner_tree_ = this;
 }
 
 void SceneTree::RequestQuit() {
@@ -105,6 +97,39 @@ void SceneTree::NotifyPhysicsProcess(double time) {
     if (root_ != nullptr) {
         root_->PropagateNotification(NotificationType::PhysicsProcess);
     }
+}
+
+void SceneTree::DetachAndDeleteRoot() {
+    if (root_ == nullptr || tearing_down_root_) {
+        return;
+    }
+    tearing_down_root_ = true;
+    Node* old_root = root_;
+    old_root->SetTree(nullptr);
+    if (root_ == old_root) {
+        old_root->PropagateAfterExitTree();
+        if (root_ == old_root) {
+            root_ = nullptr;
+            old_root->root_owner_tree_ = nullptr;
+            Node::Delete(old_root);
+        }
+    }
+    tearing_down_root_ = false;
+    groups_.clear();
+    types_.clear();
+    cached_order_epoch_ = 0;
+    ++tree_structure_epoch_;
+}
+
+void SceneTree::OnRootNodeDeleted(Node* node) {
+    if (root_ != node) {
+        return;
+    }
+    root_ = nullptr;
+    groups_.clear();
+    types_.clear();
+    cached_order_epoch_ = 0;
+    ++tree_structure_epoch_;
 }
 
 void SceneTree::InsertIntoBucket(NodeBucket& bucket, Node* node) {
@@ -532,15 +557,7 @@ std::vector<Node*> SceneTree::GetNodesByType(
 
 SceneTree::~SceneTree() {
     physics_process_driver_ = nullptr;
-    if (root_) {
-        root_->SetTree(nullptr);
-        root_->PropagateAfterExitTree();
-        Node::Delete(root_);
-        root_ = nullptr;
-    }
-    groups_.clear();
-    types_.clear();
-    cached_order_epoch_ = 0;
+    DetachAndDeleteRoot();
 }
 
 } // End of namespace gobot

@@ -8,6 +8,7 @@
 
 #include <gobot/core/events/event.hpp>
 #include <gobot/core/events/window_event.hpp>
+#include <gobot/core/types.hpp>
 #include <gobot/main/runtime_scene_owner.hpp>
 #include <gobot/scene/joint_3d.hpp>
 #include <gobot/scene/light_3d.hpp>
@@ -328,6 +329,22 @@ public:
     std::vector<LifecycleQueryProbe*> typed_during_exit;
 };
 
+class ReentrantFinalizeProbe : public Node {
+    GOBCLASS(ReentrantFinalizeProbe, Node)
+
+public:
+    void NotificationCallBack(NotificationType notification) {
+        if (notification == NotificationType::ExitTree && GetTreeOrNull() != nullptr) {
+            if (exit_tree_calls != nullptr) {
+                ++(*exit_tree_calls);
+            }
+            GetTreeOrNull()->Finalize();
+        }
+    }
+
+    int* exit_tree_calls{nullptr};
+};
+
 template <typename TreeT>
 constexpr bool kStringOverloadAcceptsBool = requires(const TreeT& tree) {
     tree.GetNodesByType(std::string_view("Node"), true);
@@ -460,6 +477,101 @@ TEST(TestSceneTree, NodeGroupValidationAndOrthogonalPersistentRuntimeMembership)
     EXPECT_FALSE(node->IsInPersistentGroup("robots"));
     EXPECT_FALSE(node->IsInRuntimeGroup("robots"));
     EXPECT_FALSE(tree->HasGroup("robots"));
+
+    tree->Finalize();
+    Object::Delete(tree);
+}
+
+TEST(TestSceneTree, StrictUtf8GroupNameValidationAndJsonCompatibility) {
+    // Valid multi-byte UTF-8 including exact RFC 3629 code-point boundaries.
+    const std::vector<std::string> valid_names = {
+            "正常",
+            "机器人_01",
+            "\xC2\x80",                 // U+0080 (2-byte min)
+            "\xC3\xA9",                 // U+00E9 ('é')
+            "\xDF\xBF",                 // U+07FF (2-byte max)
+            "\xE0\xA0\x80",             // U+0800 (3-byte min)
+            "\xED\x9F\xBF",             // U+D7FF (last scalar before surrogates)
+            "\xEE\x80\x80",             // U+E000 (first scalar after surrogates)
+            "\xEF\xBF\xBF",             // U+FFFF (3-byte max)
+            "\xF0\x90\x80\x80",         // U+10000 (4-byte min)
+            "\xF0\x9F\xA4\x96",         // U+1F916 ('🤖')
+            "\xF4\x8F\xBF\xBF",         // U+10FFFF (max Unicode scalar)
+    };
+    for (const std::string& name : valid_names) {
+        EXPECT_TRUE(Node::IsValidGroupName(name));
+    }
+
+    // Invalid UTF-8 byte sequences (lone continuations, overlongs, truncations, surrogates, > U+10FFFF).
+    const std::vector<std::string> invalid_names = {
+            std::string("\x00", 1),
+            "\x80",                     // lone continuation
+            "\xBF",                     // lone continuation
+            "\xC0\x80",                 // overlong NUL
+            "\xC1\xBF",                 // overlong DEL
+            "\xC2",                     // truncated 2-byte
+            "\xC2\x7F",                 // invalid 2-byte continuation
+            "\xC2\xC0",                 // invalid 2-byte continuation
+            "\xE0\x9F\xBF",             // overlong 3-byte (U+07FF)
+            "\xE4\xB8",                 // truncated 3-byte
+            "\xED\xA0\x80",             // UTF-16 surrogate U+D800
+            "\xED\xBF\xBF",             // UTF-16 surrogate U+DFFF
+            "\xF0\x8F\xBF\xBF",         // overlong 4-byte (U+FFFF)
+            "\xF0\x9F\xA4",             // truncated 4-byte
+            "\xF4\x90\x80\x80",         // > U+10FFFF (U+110000)
+            "\xF5\x80\x80\x80",         // invalid 4-byte lead
+            "\xFE",                     // invalid byte
+            "\xFF",                     // invalid byte
+            "ok_\xFF_tail",             // invalid byte embedded in ASCII
+            "正常\xE4\xB8",              // valid UTF-8 followed by truncated sequence
+    };
+    for (const std::string& bad : invalid_names) {
+        EXPECT_FALSE(Node::IsValidGroupName(bad));
+    }
+
+    auto* tree = Object::New<SceneTree>();
+    tree->Initialize();
+    auto* node = Object::New<Node>();
+    node->SetName("Utf8Unit");
+    tree->GetRoot()->AddChild(node);
+
+    // Seed both persistent and runtime groups before probing invalid inputs.
+    ASSERT_TRUE(node->SetPersistentGroups(valid_names));
+    ASSERT_TRUE(node->AddToGroup("runtime_tag", false));
+
+    const std::vector<std::string> expected_persistent = node->GetPersistentGroups();
+    const std::vector<std::string> expected_all = node->GetGroups();
+    const std::vector<std::string> expected_tree_groups = tree->GetGroupNames();
+    EXPECT_EQ(expected_persistent.size(), valid_names.size());
+    EXPECT_EQ(expected_all.size(), valid_names.size() + 1u);
+
+    // All accepted persistent groups must serialize cleanly with nlohmann::json.
+    EXPECT_NO_THROW({
+        const std::string dumped = Json(expected_persistent).dump(4);
+        EXPECT_FALSE(dumped.empty());
+    });
+
+    // Rejecting invalid UTF-8 must leave membership, persistent set, and SceneTree index untouched.
+    LOG_OFF;
+    for (const std::string& bad : invalid_names) {
+        EXPECT_FALSE(node->AddToGroup(bad, false));
+        EXPECT_FALSE(node->AddToGroup(bad, true));
+        EXPECT_FALSE(node->SetPersistentGroups({"正常", bad}));
+        std::vector<std::string> canonical = {"sentinel"};
+        std::string error;
+        EXPECT_FALSE(Node::CanonicalizeGroupNames({"正常", bad}, &canonical, &error));
+        EXPECT_EQ(canonical, (std::vector<std::string>{"sentinel"}));
+        EXPECT_FALSE(error.empty());
+        EXPECT_FALSE(node->IsInGroup(bad));
+        EXPECT_FALSE(tree->HasGroup(bad));
+    }
+    LOG_ON;
+
+    EXPECT_EQ(node->GetPersistentGroups(), expected_persistent);
+    EXPECT_EQ(node->GetGroups(), expected_all);
+    EXPECT_EQ(tree->GetGroupNames(), expected_tree_groups);
+    EXPECT_TRUE(node->IsInRuntimeGroup("runtime_tag"));
+    EXPECT_EQ(tree->GetNodesInGroup("正常"), (std::vector<Node*>{node}));
 
     tree->Finalize();
     Object::Delete(tree);
@@ -866,6 +978,150 @@ TEST(TestSceneTree, CrossTreeReparentAndMutationDuringQueryIterationAreSafe) {
     tree_b->Finalize();
     Object::Delete(tree_a);
     Object::Delete(tree_b);
+}
+
+TEST(TestSceneTree, DirectRootDeletionBeforeAndAfterInitializeIsSafe) {
+    // Sibling tree must remain completely unaffected throughout root-deletion edge cases.
+    auto* sibling_tree = Object::New<SceneTree>();
+    sibling_tree->Initialize();
+    auto* sibling_child = Object::New<Node3D>();
+    sibling_child->SetName("SiblingSurvivor");
+    sibling_child->AddToGroup("root", true);
+    sibling_tree->GetRoot()->AddChild(sibling_child);
+
+    // 1. Direct Object::Delete(root) AFTER Initialize().
+    {
+        auto* tree = Object::New<SceneTree>();
+        tree->Initialize();
+
+        int driver_calls = 0;
+        tree->SetPhysicsProcessDriver([&driver_calls](double dt, const SceneTree::PhysicsNotification& notify) {
+            ++driver_calls;
+            notify(dt);
+        });
+
+        auto* root = tree->GetRoot();
+        ASSERT_NE(root, nullptr);
+        const ObjectID root_id = root->GetInstanceId();
+        root->AddToGroup("root", true);
+
+        auto* child = Object::New<Node3D>();
+        child->SetName("Child");
+        child->AddToGroup("agents", false);
+        const ObjectID child_id = child->GetInstanceId();
+        root->AddChild(child);
+
+        EXPECT_EQ(tree->GetNodeCount(), 2);
+        EXPECT_TRUE(tree->HasGroup("root"));
+        EXPECT_TRUE(tree->HasGroup("agents"));
+
+        Object::Delete(root);
+
+        EXPECT_EQ(ObjectDB::GetInstance(root_id), nullptr);
+        EXPECT_EQ(ObjectDB::GetInstance(child_id), nullptr);
+        EXPECT_EQ(tree->GetRoot(), nullptr);
+        EXPECT_EQ(tree->GetNodeCount(), 0);
+        EXPECT_FALSE(tree->HasGroup("root"));
+        EXPECT_FALSE(tree->HasGroup("agents"));
+        EXPECT_TRUE(tree->GetGroupNames().empty());
+        EXPECT_TRUE(tree->GetNodesInGroup("root").empty());
+        EXPECT_TRUE(tree->GetNodesByType<Node>().empty());
+        EXPECT_TRUE(tree->GetNodesByType<Node3D>().empty());
+
+        // Subsequent ticks, repeated Finalize(), Initialize(), and destructor must all be safe.
+        EXPECT_FALSE(tree->Process(0.016));
+        EXPECT_FALSE(tree->PhysicsProcess(0.016));
+        EXPECT_EQ(driver_calls, 0);
+
+        tree->Finalize();
+        tree->Finalize();
+
+        LOG_OFF;
+        tree->Initialize();
+        LOG_ON;
+        EXPECT_EQ(tree->GetRoot(), nullptr);
+        EXPECT_EQ(tree->GetNodeCount(), 0);
+
+        Object::Delete(tree);
+    }
+
+    // 2. Direct Object::Delete(root) BEFORE Initialize() (root->tree_ is still nullptr).
+    {
+        auto* uninit_tree = Object::New<SceneTree>();
+        auto* root = uninit_tree->GetRoot();
+        ASSERT_NE(root, nullptr);
+        EXPECT_FALSE(root->IsInsideTree());
+        const ObjectID root_id = root->GetInstanceId();
+        root->AddToGroup("pre_init_root", true);
+
+        auto* child = Object::New<Node>();
+        child->SetName("PreInitChild");
+        child->AddToGroup("pre_init_child", false);
+        const ObjectID child_id = child->GetInstanceId();
+        root->AddChild(child);
+
+        Object::Delete(root);
+
+        EXPECT_EQ(ObjectDB::GetInstance(root_id), nullptr);
+        EXPECT_EQ(ObjectDB::GetInstance(child_id), nullptr);
+        EXPECT_EQ(uninit_tree->GetRoot(), nullptr);
+        EXPECT_EQ(uninit_tree->GetNodeCount(), 0);
+        EXPECT_FALSE(uninit_tree->HasGroup("pre_init_root"));
+        EXPECT_TRUE(uninit_tree->GetGroupNames().empty());
+        EXPECT_TRUE(uninit_tree->GetNodesByType<Node>().empty());
+
+        LOG_OFF;
+        uninit_tree->Initialize();
+        LOG_ON;
+        EXPECT_EQ(uninit_tree->GetRoot(), nullptr);
+        EXPECT_FALSE(uninit_tree->Process(0.016));
+        EXPECT_FALSE(uninit_tree->PhysicsProcess(0.016));
+
+        uninit_tree->Finalize();
+        uninit_tree->Finalize();
+        Object::Delete(uninit_tree);
+    }
+
+    // 3. Attaching a SceneTree's root as a child of another node is rejected.
+    {
+        auto* third_tree = Object::New<SceneTree>();
+        LOG_OFF;
+        sibling_tree->GetRoot()->AddChild(third_tree->GetRoot());
+        LOG_ON;
+        EXPECT_EQ(third_tree->GetRoot()->GetParent(), nullptr);
+        third_tree->Initialize();
+        EXPECT_EQ(third_tree->GetNodeCount(), 1);
+        third_tree->Finalize();
+        Object::Delete(third_tree);
+    }
+
+    // 4. Reentrant Finalize() triggered from an ExitTree callback is idempotent.
+    {
+        auto* reentrant_tree = Object::New<SceneTree>();
+        reentrant_tree->Initialize();
+        int exit_tree_calls = 0;
+        auto* probe = Object::New<ReentrantFinalizeProbe>();
+        probe->SetName("ReentrantProbe");
+        probe->exit_tree_calls = &exit_tree_calls;
+        probe->AddToGroup("reentrant", true);
+        reentrant_tree->GetRoot()->AddChild(probe);
+
+        reentrant_tree->Finalize();
+        EXPECT_EQ(exit_tree_calls, 1);
+        EXPECT_EQ(reentrant_tree->GetRoot(), nullptr);
+        EXPECT_EQ(reentrant_tree->GetNodeCount(), 0);
+        EXPECT_FALSE(reentrant_tree->HasGroup("reentrant"));
+        Object::Delete(reentrant_tree);
+    }
+
+    // Sibling tree remained intact throughout all scenarios.
+    ASSERT_NE(sibling_tree->GetRoot(), nullptr);
+    EXPECT_EQ(sibling_tree->GetNodeCount(), 2);
+    EXPECT_EQ(sibling_tree->GetNodesInGroup("root"), (std::vector<Node*>{sibling_child}));
+    EXPECT_EQ(sibling_tree->GetNodesByType<Node3D>(), (std::vector<Node3D*>{sibling_child}));
+
+    sibling_tree->Finalize();
+    Object::Delete(sibling_tree);
 }
 
 TEST(TestSceneTree, ThreeTopologyPerformanceMicrobenchmark) {

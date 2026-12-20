@@ -26,6 +26,77 @@
 namespace gobot {
 namespace {
 
+bool IsValidUtf8(std::string_view text) {
+    const auto is_continuation = [](unsigned char c) {
+        return (c & 0xC0u) == 0x80u;
+    };
+    const std::size_t size = text.size();
+    std::size_t i = 0;
+    while (i < size) {
+        const auto b0 = static_cast<unsigned char>(text[i]);
+        if (b0 <= 0x7Fu) {
+            ++i;
+            continue;
+        }
+        if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1 >= size || !is_continuation(static_cast<unsigned char>(text[i + 1]))) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 2 >= size) {
+                return false;
+            }
+            const auto b1 = static_cast<unsigned char>(text[i + 1]);
+            const auto b2 = static_cast<unsigned char>(text[i + 2]);
+            if (!is_continuation(b2)) {
+                return false;
+            }
+            if (b0 == 0xE0u) {
+                if (b1 < 0xA0u || b1 > 0xBFu) {
+                    return false;
+                }
+            } else if (b0 == 0xEDu) {
+                if (b1 < 0x80u || b1 > 0x9Fu) {
+                    return false;
+                }
+            } else if (!is_continuation(b1)) {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 3 >= size) {
+                return false;
+            }
+            const auto b1 = static_cast<unsigned char>(text[i + 1]);
+            const auto b2 = static_cast<unsigned char>(text[i + 2]);
+            const auto b3 = static_cast<unsigned char>(text[i + 3]);
+            if (!is_continuation(b2) || !is_continuation(b3)) {
+                return false;
+            }
+            if (b0 == 0xF0u) {
+                if (b1 < 0x90u || b1 > 0xBFu) {
+                    return false;
+                }
+            } else if (b0 == 0xF4u) {
+                if (b1 < 0x80u || b1 > 0x8Fu) {
+                    return false;
+                }
+            } else if (!is_continuation(b1)) {
+                return false;
+            }
+            i += 4;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
 bool FloatingPointEquivalent(double lhs, double rhs, double tolerance) {
     if (std::isnan(lhs) || std::isnan(rhs)) {
         return false;
@@ -364,6 +435,12 @@ void Node::NotificationCallBack(NotificationType notification) {
                 SetTree(nullptr);
             }
 
+            if (root_owner_tree_ != nullptr) {
+                SceneTree* owner_tree = root_owner_tree_;
+                root_owner_tree_ = nullptr;
+                owner_tree->OnRootNodeDeleted(this);
+            }
+
             // Kill children as cleanly as possible
             while (children_.size()) {
                 auto* child = children_.back(); // begin from the end because its faster and more consistent with creation
@@ -616,6 +693,9 @@ bool Node::AttachChild(Node* child, bool force_readable_name, const std::string&
     ERR_FAIL_COND_V_MSG(child->parent_ != nullptr, false,
                       fmt::format("Can't add child '{}' to '{}', already has a parent '{}'.",
                                   child->GetName(), GetName(), child->parent_->GetName()));
+    ERR_FAIL_COND_V_MSG(child->root_owner_tree_ != nullptr, false,
+                      fmt::format("Can't add SceneTree root '{}' as a child of '{}'.",
+                                  child->GetName(), GetName()));
     ERR_FAIL_COND_V_MSG(child->IsAncestorOf(this), false,
                       fmt::format("Can't add ancestor '{}' as child of '{}'.",
                                   child->GetName(), GetName()));
@@ -1084,6 +1164,11 @@ int Node::GetIndex() const {
 }
 
 Node::~Node() {
+    if (root_owner_tree_ != nullptr) {
+        SceneTree* owner_tree = root_owner_tree_;
+        root_owner_tree_ = nullptr;
+        owner_tree->OnRootNodeDeleted(this);
+    }
     ERR_FAIL_COND(parent_);
     ERR_FAIL_COND(!children_.empty());
     ERR_FAIL_COND(indexed_in_tree_);
@@ -1106,7 +1191,7 @@ bool Node::IsValidGroupName(std::string_view group) {
             return false;
         }
     }
-    return true;
+    return IsValidUtf8(group);
 }
 
 bool Node::CanonicalizeGroupNames(

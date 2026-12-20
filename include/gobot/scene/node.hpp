@@ -515,6 +515,7 @@ private:
     std::string name_;
     std::string semantic_label_;
     SceneTree *tree_ = nullptr;
+    SceneTree *root_owner_tree_ = nullptr;
     bool inside_tree_ = false;
     bool detached_owned_by_caller_ = false;
     bool deleted_in_undo_ = false;

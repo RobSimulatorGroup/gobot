@@ -131,6 +131,8 @@ private:
     };
 
     void NotifyPhysicsProcess(double time);
+    void DetachAndDeleteRoot();
+    void OnRootNodeDeleted(Node* node);
 
     void RegisterNodeInTree(Node* node);
     void UnregisterNodeFromTree(Node* node);
@@ -152,6 +154,7 @@ private:
 
     bool quit_ = false;
     bool quit_requested_ = false;
+    bool tearing_down_root_ = false;
 
     Node* root_ = nullptr;
     int node_count_ = 0;
