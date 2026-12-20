@@ -77,6 +77,83 @@ bool ShouldHidePropertyInInspector(const Type& owner_type, const Property& prope
     return false;
 }
 
+void PushRawStringID(std::string_view key) {
+    ImGuiWindow* window = ImGui::GetCurrentWindow();
+    const ImGuiID seed = window->IDStack.back();
+    const char* data = key.empty() ? "" : key.data();
+    const ImGuiID id = ImHashData(data, key.size(), seed);
+    ImGui::PushOverrideID(id);
+}
+
+bool LiteralTextButtonEx(const char* widget_id,
+                         std::string_view label,
+                         ImGuiButtonFlags flags) {
+    ImGuiWindow* window = ImGui::GetCurrentWindow();
+    if (window->SkipItems) {
+        return false;
+    }
+
+    ImGuiContext& g = *GImGui;
+    const ImGuiStyle& style = g.Style;
+    const ImGuiID id = window->GetID(widget_id);
+    const char* text_begin = label.empty() ? "" : label.data();
+    const char* text_end = text_begin + label.size();
+    const ImVec2 label_size = ImGui::CalcTextSize(text_begin, text_end, false);
+
+    ImVec2 pos = window->DC.CursorPos;
+    if ((flags & ImGuiButtonFlags_AlignTextBaseLine) &&
+        style.FramePadding.y < window->DC.CurrLineTextBaseOffset) {
+        pos.y += window->DC.CurrLineTextBaseOffset - style.FramePadding.y;
+    }
+    const ImVec2 size = ImGui::CalcItemSize(
+            ImVec2(0.0f, 0.0f),
+            label_size.x + style.FramePadding.x * 2.0f,
+            label_size.y + style.FramePadding.y * 2.0f);
+
+    const ImRect bb(pos, ImVec2(pos.x + size.x, pos.y + size.y));
+    ImGui::ItemSize(size, style.FramePadding.y);
+    if (!ImGui::ItemAdd(bb, id)) {
+        return false;
+    }
+
+    bool hovered = false;
+    bool held = false;
+    const bool pressed = ImGui::ButtonBehavior(bb, id, &hovered, &held, flags);
+
+    const ImU32 col = ImGui::GetColorU32(
+            (held && hovered) ? ImGuiCol_ButtonActive
+                              : (hovered ? ImGuiCol_ButtonHovered : ImGuiCol_Button));
+    ImGui::RenderNavCursor(bb, id);
+    ImGui::RenderFrame(bb.Min, bb.Max, col, true, style.FrameRounding);
+
+    if (!label.empty()) {
+        const ImVec2 text_min(bb.Min.x + style.FramePadding.x, bb.Min.y + style.FramePadding.y);
+        const ImVec2 text_max(bb.Max.x - style.FramePadding.x, bb.Max.y - style.FramePadding.y);
+        if (g.LogEnabled) {
+            ImGui::LogSetNextTextDecoration("[", "]");
+            ImGui::LogRenderedText(&text_min, text_begin, text_end);
+        }
+        ImGui::RenderTextClippedEx(window->DrawList,
+                                   text_min,
+                                   text_max,
+                                   text_begin,
+                                   text_end,
+                                   &label_size,
+                                   style.ButtonTextAlign,
+                                   &bb);
+    }
+    return pressed;
+}
+
+bool SmallLiteralTextButton(const char* widget_id, std::string_view label) {
+    ImGuiContext& g = *GImGui;
+    const float backup_padding_y = g.Style.FramePadding.y;
+    g.Style.FramePadding.y = 0.0f;
+    const bool pressed = LiteralTextButtonEx(widget_id, label, ImGuiButtonFlags_AlignTextBaseLine);
+    g.Style.FramePadding.y = backup_padding_y;
+    return pressed;
+}
+
 void DrawInspectorTypeHeader(const Type& type, const ImVec2& min, const ImVec2& max) {
     const auto name_view = type.get_name();
     const std::string type_name(name_view.data(), name_view.size());
@@ -2278,7 +2355,7 @@ void EditorInspector::DrawGroupsSection() {
 
     if (summary.can_revert_to_source) {
         ImGui::SameLine();
-        if (ImGui::SmallButton("Revert")) {
+        if (SmallLiteralTextButton("GroupsRevert", "Revert")) {
             RevertGroupsToSource();
         }
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
@@ -2293,7 +2370,7 @@ void EditorInspector::DrawGroupsSection() {
             summary.can_revert_to_source) {
             ImGui::SameLine();
         }
-        if (ImGui::SmallButton("Clear")) {
+        if (SmallLiteralTextButton("GroupsClear", "Clear")) {
             ClearPersistentGroupsOnTargets();
         }
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
@@ -2310,9 +2387,12 @@ void EditorInspector::DrawGroupsSection() {
         std::string pending_remove;
         const float wrap_x = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
         const ImGuiStyle& style = ImGui::GetStyle();
+        const float remove_btn_width =
+                ImGui::CalcTextSize("x", nullptr, false).x + style.FramePadding.x * 2.0f + 2.0f;
+        ImGui::PushID("GroupChips");
         for (std::size_t idx = 0; idx < summary.chips.size(); ++idx) {
             const InspectorGroupChip& chip = summary.chips[idx];
-            ImGui::PushID(static_cast<int>(idx));
+            PushRawStringID(chip.name);
 
             std::string chip_label = chip.name;
             if (chip.has_runtime) {
@@ -2324,10 +2404,10 @@ void EditorInspector::DrawGroupsSection() {
 
             const bool removable = !summary.read_only && chip.has_persistent;
             const float chip_width =
-                    ImGui::CalcTextSize(chip_label.c_str()).x + style.FramePadding.x * 2.0f +
-                    (removable ? (ImGui::CalcTextSize("x").x + style.FramePadding.x * 2.0f + style.ItemInnerSpacing.x)
-                               : 0.0f);
-            if (idx > 0 && ImGui::GetCursorScreenPos().x + chip_width < wrap_x) {
+                    ImGui::CalcTextSize(chip_label.data(), chip_label.data() + chip_label.size(), false).x +
+                    style.FramePadding.x * 2.0f +
+                    (removable ? remove_btn_width : 0.0f);
+            if (idx > 0 && ImGui::GetItemRectMax().x + style.ItemSpacing.x + chip_width < wrap_x) {
                 ImGui::SameLine(0.0f, style.ItemSpacing.x);
             }
 
@@ -2335,13 +2415,13 @@ void EditorInspector::DrawGroupsSection() {
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.28f, 0.34f, 0.42f, 0.65f));
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.34f, 0.42f, 0.65f));
                 ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.28f, 0.34f, 0.42f, 0.65f));
-                ImGui::SmallButton(chip_label.c_str());
+                SmallLiteralTextButton("GroupChip", chip_label);
                 ImGui::PopStyleColor(3);
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
                     ImGui::SetTooltip("Runtime-only group (not saved to .jscn; read-only in Inspector)");
                 }
             } else {
-                ImGui::SmallButton(chip_label.c_str());
+                SmallLiteralTextButton("GroupChip", chip_label);
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
                     if (chip.has_runtime) {
                         ImGui::SetTooltip("Persistent + Runtime group. Removing here clears persistent membership and preserves runtime membership.");
@@ -2353,7 +2433,7 @@ void EditorInspector::DrawGroupsSection() {
                 }
                 if (removable) {
                     ImGui::SameLine(0.0f, 2.0f);
-                    if (ImGui::SmallButton("x")) {
+                    if (SmallLiteralTextButton("GroupRemove", "x")) {
                         pending_remove = chip.name;
                     }
                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
@@ -2363,6 +2443,7 @@ void EditorInspector::DrawGroupsSection() {
             }
             ImGui::PopID();
         }
+        ImGui::PopID();
         if (!pending_remove.empty()) {
             RemovePersistentGroupFromTargets(pending_remove);
         }
@@ -2399,16 +2480,27 @@ void EditorInspector::DrawGroupsSection() {
                 }
             }
             if (!filtered_suggestions.empty()) {
+                std::string pending_add;
+                const float wrap_x = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+                const ImGuiStyle& style = ImGui::GetStyle();
                 ImGui::TextDisabled("Existing:");
-                for (std::size_t s_idx = 0; s_idx < filtered_suggestions.size(); ++s_idx) {
-                    ImGui::SameLine();
-                    ImGui::PushID(static_cast<int>(s_idx));
-                    if (ImGui::SmallButton(filtered_suggestions[s_idx].c_str())) {
-                        if (AddPersistentGroupToTargets(filtered_suggestions[s_idx])) {
-                            groups_add_input_.clear();
-                        }
+                ImGui::PushID("GroupSuggestions");
+                for (const std::string& suggestion : filtered_suggestions) {
+                    const float suggestion_width =
+                            ImGui::CalcTextSize(suggestion.data(), suggestion.data() + suggestion.size(), false).x +
+                            style.FramePadding.x * 2.0f;
+                    if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + suggestion_width < wrap_x) {
+                        ImGui::SameLine(0.0f, style.ItemSpacing.x);
+                    }
+                    PushRawStringID(suggestion);
+                    if (SmallLiteralTextButton("GroupSuggestion", suggestion)) {
+                        pending_add = suggestion;
                     }
                     ImGui::PopID();
+                }
+                ImGui::PopID();
+                if (!pending_add.empty() && AddPersistentGroupToTargets(pending_add)) {
+                    groups_add_input_.clear();
                 }
             }
         }
