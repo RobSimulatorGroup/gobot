@@ -87,7 +87,7 @@ public:
     bool Reset() override {
         contact_snapshot_.reset();
         contact_frame_.reset();
-        ++sync_contact_epoch_;
+        contact_snapshot_server_epoch_ = 0;
         if (asynchronous_) {
             py::gil_scoped_acquire gil;
             py::object result;
@@ -95,6 +95,13 @@ public:
             return py::cast<bool>(result);
         }
         return Invoke(reset_);
+    }
+
+    void OnSessionClockEpochChanged(std::uint64_t session_clock_epoch) override {
+        server_clock_epoch_ = session_clock_epoch;
+        contact_snapshot_.reset();
+        contact_frame_.reset();
+        contact_snapshot_server_epoch_ = 0;
     }
 
     bool IsAsynchronous() const override { return asynchronous_; }
@@ -134,8 +141,10 @@ public:
         if (!output.step.state_valid || !presentation_error_.empty()) {
             contact_snapshot_.reset();
             contact_frame_.reset();
+            contact_snapshot_server_epoch_ = 0;
         } else if (completion.snapshot) {
             contact_snapshot_ = completion.snapshot;
+            contact_snapshot_server_epoch_ = server_clock_epoch_;
         }
         output.step.diagnostics.total_step_time_seconds = completion.elapsed_seconds;
         return output;
@@ -151,8 +160,14 @@ public:
             if (contact_snapshot_) {
                 std::unordered_map<std::size_t, Affine3> transforms;
                 if (!ResolveContactRootTransforms(transforms)) return false;
-                try { contact_frame_ = CaptureContactStateFrame(*contact_snapshot_, transforms); }
-                catch (const std::exception& error) {
+                const std::optional<std::uint64_t> epoch_override =
+                        contact_snapshot_server_epoch_ != 0
+                                ? std::optional<std::uint64_t>(contact_snapshot_server_epoch_)
+                                : std::nullopt;
+                try {
+                    contact_frame_ = CaptureContactStateFrame(
+                            *contact_snapshot_, transforms, epoch_override);
+                } catch (const std::exception& error) {
                     contact_frame_.reset();
                     last_error_ = error.what();
                     return false;
@@ -179,13 +194,17 @@ public:
                     contact_frame_.reset();
                     return true;
                 }
-                SimulationSnapshot snapshot;
-                snapshot.epoch = sync_contact_epoch_;
-                snapshot.environments = contact_environments_;
                 const SimulationServer* simulation =
                         (context_ != nullptr && IsAppContextLive(context_))
                                 ? context_->GetSimulationServer()
                                 : nullptr;
+                const std::uint64_t epoch =
+                        server_clock_epoch_ != 0
+                                ? server_clock_epoch_
+                                : (simulation != nullptr ? simulation->GetSessionClockEpoch() : 0);
+                SimulationSnapshot snapshot;
+                snapshot.epoch = epoch;
+                snapshot.environments = contact_environments_;
                 const std::uint64_t tick = simulation != nullptr ? simulation->GetFrameCount() : 0;
                 const double sim_time =
                         simulation != nullptr ? static_cast<double>(simulation->GetSimulationTime()) : 0.0;
@@ -215,6 +234,8 @@ public:
     void Close() override {
         contact_snapshot_.reset();
         contact_frame_.reset();
+        contact_snapshot_server_epoch_ = 0;
+        server_clock_epoch_ = 0;
         if (!Py_IsInitialized()) {
             step_.release();
             reset_.release();
@@ -333,7 +354,8 @@ private:
     py::object ready_;
     py::object contact_snapshot_callback_;
     bool asynchronous_{false};
-    std::uint64_t sync_contact_epoch_{1};
+    std::uint64_t server_clock_epoch_{0};
+    std::uint64_t contact_snapshot_server_epoch_{0};
     std::vector<std::size_t> contact_environments_;
     std::unordered_map<std::size_t, ObjectID> contact_roots_;
     std::shared_ptr<const SimulationSnapshot> contact_snapshot_;

@@ -203,9 +203,26 @@ public:
 
     bool ResetScenePlaySession();
 
+    struct PlayToolbarState {
+        bool can_play{false};
+        bool can_pause{false};
+        bool can_stop{false};
+        bool can_step{false};
+    };
+
     [[nodiscard]] bool HasPendingDeferredPlayReset() const { return pending_deferred_play_reset_; }
 
+    // True strictly when a live Play Mode runtime SceneTree exists right now.
     [[nodiscard]] bool IsScenePlaySessionRunning() const;
+
+    // True throughout the entire Play lifecycle, including while an asynchronous Reset is
+    // waiting for a retiring physics worker to finish before recreating the runtime tree.
+    // Use this for edit locks, planning suspension, and UI Stop/mutation guards.
+    [[nodiscard]] bool IsPlayActiveOrResetPending() const {
+        return IsScenePlaySessionRunning() || pending_deferred_play_reset_;
+    }
+
+    [[nodiscard]] PlayToolbarState GetPlayToolbarState() const;
 
     [[nodiscard]] std::size_t GetActiveSceneScriptCount() const;
 
@@ -287,6 +304,10 @@ private:
     void RestoreSelectionAfterResetFailure(
             const std::vector<std::optional<NodePath>>& previous_relative_paths);
 
+    void AcquirePendingResetPlayLock();
+
+    void ReleasePendingResetPlayLock();
+
     void RequestSceneSwitch(std::function<void()> action);
 
     void ContinuePendingSceneSwitch();
@@ -347,6 +368,7 @@ private:
     bool handling_play_transition_{false};
     int physics_dispatch_depth_{0};
     bool pending_deferred_play_reset_{false};
+    bool pending_reset_play_lock_{false};
     bool pending_reset_was_paused_{false};
     std::vector<std::optional<NodePath>> pending_reset_selection_paths_;
     ScenePlayStartOptions active_play_start_options_{};

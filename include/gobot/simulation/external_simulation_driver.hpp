@@ -43,6 +43,15 @@ public:
 
     virtual bool Reset() = 0;
 
+    // Notifies the driver whenever SimulationServer starts or resets the active
+    // external session clock epoch (>= 1). Drivers publishing SimulationStateFrame
+    // snapshots from CaptureStateFrame() must stamp frames with the latest notified
+    // server clock epoch and the exact completed step tick (>= 1) so
+    // SimulationServer can verify state freshness before FixedStepCompleted.
+    virtual void OnSessionClockEpochChanged(std::uint64_t session_clock_epoch) {
+        (void)session_clock_epoch;
+    }
+
     // Asynchronous drivers only submit/poll on the scene owner thread. SDK
     // execution belongs to their runtime worker. No result means still busy.
     virtual bool IsAsynchronous() const { return false; }

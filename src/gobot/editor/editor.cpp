@@ -263,6 +263,7 @@ Editor::~Editor() {
         scene_play_session_->SetBeforeRuntimeDestroyCallback(nullptr);
         scene_play_session_->Stop();
     }
+    ReleasePendingResetPlayLock();
     python::PythonScriptRunner::ShutdownSimulationWorkers();
     python::PythonScriptRunner::ClearSceneScriptContext(engine_context_);
     if (python::GetActiveAppContextOrNull() == engine_context_) {
@@ -336,7 +337,7 @@ void Editor::RegisterRuntimeResource(const Resource* resource) {
 }
 
 bool Editor::IsSceneTreeReadOnly() const {
-    return IsScenePlaySessionRunning();
+    return IsPlayActiveOrResetPending();
 }
 
 void Editor::BindEngineContextToEditedScene() {
@@ -563,7 +564,7 @@ bool Editor::SaveEditedScene(const std::string& path) const {
 }
 
 bool Editor::ExportFlattenedSnapshot(const std::string& path, FlattenedExportReport* out_report) {
-    if (IsScenePlaySessionRunning()) {
+    if (IsPlayActiveOrResetPending()) {
         LOG_WARN("Cannot export flattened snapshot '{}' while Scene Play is active.", path);
         return false;
     }
@@ -798,7 +799,7 @@ void Editor::RequestImportSceneFromPath(const std::string& path) {
 }
 
 bool Editor::AddSceneToEditedScene(const std::string& path, Node* parent) {
-    if (IsScenePlaySessionRunning()) {
+    if (IsPlayActiveOrResetPending()) {
         LOG_WARN("Cannot add scene '{}' while Scene Play is active.", path);
         return false;
     }
@@ -857,7 +858,7 @@ bool Editor::AddSceneToEditedScene(const std::string& path, Node* parent) {
 }
 
 bool Editor::AddGroundToEditedScene() {
-    if (IsScenePlaySessionRunning()) {
+    if (IsPlayActiveOrResetPending()) {
         LOG_WARN("Cannot add ground while Scene Play is active.");
         return false;
     }
@@ -1449,6 +1450,20 @@ bool Editor::CompletePostResetSetup(
     return true;
 }
 
+void Editor::AcquirePendingResetPlayLock() {
+    if (engine_context_ != nullptr && !pending_reset_play_lock_) {
+        engine_context_->AcquireScenePlayLock();
+        pending_reset_play_lock_ = true;
+    }
+}
+
+void Editor::ReleasePendingResetPlayLock() {
+    if (engine_context_ != nullptr && pending_reset_play_lock_) {
+        engine_context_->ReleaseScenePlayLock();
+        pending_reset_play_lock_ = false;
+    }
+}
+
 bool Editor::FlushPendingPlayReset() {
     if (!pending_deferred_play_reset_ ||
         physics_dispatch_depth_ > 0 ||
@@ -1462,13 +1477,18 @@ bool Editor::FlushPendingPlayReset() {
     if (SimulationServer::HasInstance()) {
         SimulationServer* simulation = SimulationServer::GetInstance();
         if (simulation->IsWorkerRetiring()) {
-            // Keep pending_deferred_play_reset_, options, selection, and pause state intact
-            // until the retiring async worker finishes destroying the previous world.
+            // Keep pending_deferred_play_reset_, play lock, options, selection, and pause
+            // state intact until the retiring async worker finishes destroying the previous world.
             return false;
         }
     }
 
     pending_deferred_play_reset_ = false;
+    struct PendingResetLockReleaseGuard {
+        Editor* self;
+        ~PendingResetLockReleaseGuard() { self->ReleasePendingResetPlayLock(); }
+    } pending_lock_release{this};
+
     std::vector<std::optional<NodePath>> saved_paths = std::move(pending_reset_selection_paths_);
     pending_reset_selection_paths_.clear();
     const bool restore_paused = pending_reset_was_paused_;
@@ -1489,11 +1509,15 @@ bool Editor::FlushPendingPlayReset() {
         started = scene_play_session_->Start(edited_root, engine_context_, saved_options);
     }
     if (!started) {
+        ReleasePendingResetPlayLock();
         active_play_start_options_ = {};
         RestoreSelectionAfterResetFailure(saved_paths);
         RequestPlayError(scene_play_session_->GetLastError());
         return false;
     }
+    // ScenePlaySession::Start() now holds its own context play lock; release our bridge lock
+    // cleanly while keeping IsScenePlayActive() continuously true across the reset.
+    ReleasePendingResetPlayLock();
     active_play_start_options_ = saved_options;
     return CompletePostResetSetup(saved_paths, restore_paused);
 }
@@ -1729,6 +1753,7 @@ void Editor::StopScenePlaySession() {
     pending_reset_was_paused_ = false;
     pending_reset_start_options_ = {};
     active_play_start_options_ = {};
+    ReleasePendingResetPlayLock();
     if (scene_play_session_ != nullptr && SimulationServer::HasInstance()) {
         SimulationServer* simulation = SimulationServer::GetInstance();
         if (simulation->GetSceneRoot() == scene_play_session_->GetRuntimeRoot()) {
@@ -1826,6 +1851,7 @@ ScenePlayResetResult Editor::ResetScenePlaySessionWithStatus() {
     // any active SimulationServer fixed-step callback have fully exited.
     if (physics_dispatch_depth_ > 0 || scene_play_session_->IsDispatching()) {
         pending_deferred_play_reset_ = true;
+        AcquirePendingResetPlayLock();
         pending_reset_selection_paths_ = std::move(previous_relative_paths);
         pending_reset_was_paused_ = was_paused;
         pending_reset_start_options_ = saved_start_options;
@@ -1846,6 +1872,7 @@ ScenePlayResetResult Editor::ResetScenePlaySessionWithStatus() {
         SimulationServer* simulation = SimulationServer::GetInstance();
         if (simulation->IsSessionAsynchronous() || simulation->IsWorkerRetiring()) {
             pending_deferred_play_reset_ = true;
+            AcquirePendingResetPlayLock();
             pending_reset_selection_paths_ = std::move(previous_relative_paths);
             pending_reset_was_paused_ = was_paused;
             pending_reset_start_options_ = saved_start_options;
@@ -1881,6 +1908,7 @@ ScenePlayResetResult Editor::ResetScenePlaySessionWithStatus() {
     }
     if (reset_status == ScenePlayResetResult::Deferred) {
         pending_deferred_play_reset_ = true;
+        AcquirePendingResetPlayLock();
         pending_reset_selection_paths_ = std::move(previous_relative_paths);
         pending_reset_was_paused_ = was_paused;
         pending_reset_start_options_ = saved_start_options;
@@ -2043,7 +2071,7 @@ void Editor::UpdatePlanningSessions(double dt_seconds) {
         return;
     }
     Node* scene_root = GetActiveSceneRoot();
-    const bool is_play_mode = IsScenePlaySessionRunning();
+    const bool is_play_mode = IsPlayActiveOrResetPending();
     Robot3D* active_robot = is_play_mode ? nullptr : ResolvePlanningRobot(scene_root);
     const std::uint64_t scene_epoch = engine_context_->GetSceneEpoch();
     const std::uint64_t change_ver = GetSceneChangeVersion();
@@ -2070,7 +2098,7 @@ void Editor::OnImGuiContent() {
 
 void Editor::DrawMenuBar() {
     if (ImGui::BeginMainMenuBar()) {
-        const bool play_running = IsScenePlaySessionRunning();
+        const bool play_running = IsPlayActiveOrResetPending();
         if (ImGui::BeginMenu("File")) {
             if (ImGui::MenuItem("New Scene")) {
                 RequestNewEditedScene();
@@ -2122,13 +2150,27 @@ void Editor::DrawMenuBar() {
     }
 }
 
-void Editor::DrawPlayToolbar() {
+Editor::PlayToolbarState Editor::GetPlayToolbarState() const {
     SimulationServer* simulation = SimulationServer::HasInstance()
                                            ? SimulationServer::GetInstance()
                                            : nullptr;
     const bool has_scene = GetEditedSceneRoot() != nullptr;
+    const bool reset_pending = HasPendingDeferredPlayReset();
+    const bool worker_retiring = simulation != nullptr && simulation->IsWorkerRetiring();
+    const bool play_active = IsPlayActiveOrResetPending();
     const bool playing = simulation != nullptr && !simulation->IsPaused();
-    const bool session_running = IsScenePlaySessionRunning();
+
+    PlayToolbarState state;
+    state.can_play = has_scene && !playing && !reset_pending && !worker_retiring;
+    state.can_pause = playing && !reset_pending && !worker_retiring;
+    state.can_stop = play_active;
+    state.can_step = has_scene && !reset_pending && !worker_retiring;
+    return state;
+}
+
+void Editor::DrawPlayToolbar() {
+    const PlayToolbarState toolbar = GetPlayToolbarState();
+    const bool reset_pending = HasPendingDeferredPlayReset();
 
     const ImGuiStyle& style = ImGui::GetStyle();
     const float button_width = ImGui::GetFrameHeight();
@@ -2156,16 +2198,20 @@ void Editor::DrawPlayToolbar() {
         ImGui::SameLine();
     };
 
-    draw_button("play_scene", ICON_MDI_PLAY, "Play scene", has_scene && !playing, [this]() {
-        PlayScene();
-    });
-    draw_button("pause_scene", ICON_MDI_PAUSE, "Pause scene", playing, [this]() {
+    draw_button("play_scene",
+                ICON_MDI_PLAY,
+                reset_pending ? "Resetting scene..." : "Play scene",
+                toolbar.can_play,
+                [this]() { PlayScene(); });
+    draw_button("pause_scene", ICON_MDI_PAUSE, "Pause scene", toolbar.can_pause, [this]() {
         PauseScene();
     });
-    draw_button("stop_scene", ICON_MDI_STOP, "Stop scene", session_running, [this]() {
-        StopScene();
-    });
-    draw_button("step_scene", ICON_MDI_STEP_FORWARD, "Step one physics tick", has_scene, [this]() {
+    draw_button("stop_scene",
+                ICON_MDI_STOP,
+                reset_pending ? "Cancel reset and stop scene" : "Stop scene",
+                toolbar.can_stop,
+                [this]() { StopScene(); });
+    draw_button("step_scene", ICON_MDI_STEP_FORWARD, "Step one physics tick", toolbar.can_step, [this]() {
         StepScene();
     });
     ImGui::Dummy(ImVec2(1.0f, 1.0f));
@@ -2250,7 +2296,7 @@ Node* Editor::ResolveSelectionAfterCommand(Node* edited_scene_root, ObjectID pre
 }
 
 void Editor::UndoSceneCommand() {
-    if (IsScenePlaySessionRunning()) {
+    if (IsPlayActiveOrResetPending()) {
         return;
     }
     const std::vector<ObjectID> previous_selected_ids = selected_ids_;
@@ -2275,7 +2321,7 @@ void Editor::UndoSceneCommand() {
 }
 
 void Editor::RedoSceneCommand() {
-    if (IsScenePlaySessionRunning()) {
+    if (IsPlayActiveOrResetPending()) {
         return;
     }
     const std::vector<ObjectID> previous_selected_ids = selected_ids_;
@@ -2543,7 +2589,7 @@ void Editor::OpenSceneFileDialog(SceneFileDialogMode mode) {
          mode == SceneFileDialogMode::ExportFlattened ||
          mode == SceneFileDialogMode::ExportTrajectory ||
          mode == SceneFileDialogMode::ImportTrajectory) &&
-        IsScenePlaySessionRunning()) {
+        IsPlayActiveOrResetPending()) {
         LOG_WARN("Cannot open dialog while Scene Play is active.");
         return;
     }

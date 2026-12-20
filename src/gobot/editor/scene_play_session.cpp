@@ -828,7 +828,7 @@ void ScenePlaySession::RestoreDeclaredPlayBackend() {
     const PhysicsBackendType previous_backend = *restored_backend_type_;
     restored_backend_type_.reset();
     if (context_ != nullptr && context_->GetSimulationServer() != nullptr &&
-        !context_->IsScenePlayActive()) {
+        (!context_->IsScenePlayActive() || !context_->GetSimulationServer()->HasActiveSession())) {
         context_->GetSimulationServer()->SetBackendType(previous_backend);
     }
 }

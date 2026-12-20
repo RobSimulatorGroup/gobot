@@ -3192,10 +3192,37 @@ class Script(gobot.NodeScript):
         }));
     }
 
-    // While worker is retiring: pending reset stays intact, no UI blocking, zero physics steps submitted.
+    // While worker is retiring: pending reset stays intact, no UI blocking, zero physics steps
+    // submitted, AND edit locks / planning suspension / toolbar Stop availability stay active.
     EXPECT_TRUE(simulation.IsWorkerRetiring());
     EXPECT_TRUE(editor->HasPendingDeferredPlayReset());
     EXPECT_FALSE(editor->IsScenePlaySessionRunning());
+    EXPECT_TRUE(editor->IsPlayActiveOrResetPending());
+    EXPECT_TRUE(editor->IsSceneTreeReadOnly());
+    ASSERT_NE(editor->GetEngineContext(), nullptr);
+    EXPECT_TRUE(editor->GetEngineContext()->IsScenePlayActive());
+    {
+        const Editor::PlayToolbarState tb = editor->GetPlayToolbarState();
+        EXPECT_FALSE(tb.can_play);
+        EXPECT_FALSE(tb.can_pause);
+        EXPECT_TRUE(tb.can_stop);
+        EXPECT_FALSE(tb.can_step);
+    }
+    EXPECT_FALSE(editor->AddGroundToEditedScene());
+    EXPECT_FALSE(editor->GetEngineContext()->ExecuteSceneCommand(
+            std::make_unique<RenameNodeCommand>(edited_child_id, "MutatedDuringRetire")));
+    EXPECT_EQ(edited_child->GetName(), "AsyncTarget");
+    {
+        Variant edited_var(edited_child);
+        VariantCache edited_cache(edited_var);
+        PropertyDataModel pos_model(edited_cache, edited_child->GetType().get_property("position"));
+        std::string ro_reason;
+        EXPECT_TRUE(pos_model.IsTargetReadOnly(0, &ro_reason));
+        EXPECT_FALSE(ro_reason.empty());
+    }
+    editor->UpdatePlanningSessions(1.0 / 60.0);
+    ASSERT_NE(editor->GetMotionPlanningSession(), nullptr);
+    EXPECT_TRUE(editor->GetMotionPlanningSession()->GetDiagnostics().suspended_for_play_mode);
     EXPECT_EQ(editor->AdvancePlayPhysics(0.016), 0);
     EXPECT_FALSE(editor_tree->Process(1.0 / 60.0));
     EXPECT_FALSE(editor->StepScene());
@@ -3243,8 +3270,19 @@ class Script(gobot.NodeScript):
     ASSERT_TRUE(editor->StopScene());
     EXPECT_FALSE(editor->HasPendingDeferredPlayReset());
     EXPECT_FALSE(editor->IsScenePlaySessionRunning());
+    EXPECT_FALSE(editor->IsPlayActiveOrResetPending());
+    EXPECT_FALSE(editor->IsSceneTreeReadOnly());
+    EXPECT_FALSE(editor->GetEngineContext()->IsScenePlayActive());
     EXPECT_EQ(editor->GetSelected(), edited_child);
     EXPECT_EQ(editor->GetSelectedIds(), std::vector<ObjectID>({edited_child_id}));
+    {
+        // While stopped but worker still retiring, Stop is off and Play/Step stay disabled.
+        const Editor::PlayToolbarState tb = editor->GetPlayToolbarState();
+        EXPECT_FALSE(tb.can_play);
+        EXPECT_FALSE(tb.can_pause);
+        EXPECT_FALSE(tb.can_stop);
+        EXPECT_FALSE(tb.can_step);
+    }
 
     // Release gate and tick several frames: must stay stopped and NOT auto-restart.
     {
@@ -3259,7 +3297,25 @@ class Script(gobot.NodeScript):
     }
     EXPECT_FALSE(editor->IsScenePlaySessionRunning());
     EXPECT_FALSE(editor->HasPendingDeferredPlayReset());
+    EXPECT_FALSE(editor->IsPlayActiveOrResetPending());
+    EXPECT_FALSE(editor->IsSceneTreeReadOnly());
+    EXPECT_FALSE(editor->GetEngineContext()->IsScenePlayActive());
     EXPECT_FALSE(simulation.HasActiveSession());
+    {
+        const Editor::PlayToolbarState tb = editor->GetPlayToolbarState();
+        EXPECT_TRUE(tb.can_play);
+        EXPECT_FALSE(tb.can_pause);
+        EXPECT_FALSE(tb.can_stop);
+        EXPECT_TRUE(tb.can_step);
+    }
+    {
+        Variant edited_var(edited_child);
+        VariantCache edited_cache(edited_var);
+        PropertyDataModel pos_model(edited_cache, edited_child->GetType().get_property("position"));
+        EXPECT_FALSE(pos_model.IsTargetReadOnly(0));
+    }
+    editor->UpdatePlanningSessions(1.0 / 60.0);
+    EXPECT_FALSE(editor->GetMotionPlanningSession()->GetDiagnostics().suspended_for_play_mode);
 
     // Part C: 10 consecutive async Resets preserve ScenePlayStartOptions, backend, selection, and ObjectDB cleanliness.
     const bool has_mujoco = PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include "gobot/simulation/simulation_data_runtime.hpp"
 #include "gobot/simulation/simulation_state_frame.hpp"
@@ -10,7 +11,8 @@ namespace gobot {
 // transforms never modify solver data; only proper rigid transforms are valid.
 inline std::shared_ptr<const SimulationStateFrame> CaptureContactStateFrame(
         const SimulationSnapshot& snapshot,
-        const std::unordered_map<std::size_t, Affine3>& display_transforms = {}) {
+        const std::unordered_map<std::size_t, Affine3>& display_transforms = {},
+        std::optional<std::uint64_t> epoch_override = std::nullopt) {
     for (const auto& [environment, transform] : display_transforms) {
         if (!transform.matrix().allFinite() ||
             !(transform.linear().transpose() * transform.linear()).isApprox(
@@ -19,7 +21,7 @@ inline std::shared_ptr<const SimulationStateFrame> CaptureContactStateFrame(
             throw std::invalid_argument("Contact presentation root must use a rigid transform");
     }
     auto frame = std::make_shared<SimulationStateFrame>();
-    frame->epoch = snapshot.epoch;
+    frame->epoch = epoch_override.value_or(snapshot.epoch);
     frame->has_full_physics_state = false;
     frame->has_contact_state = true;
     if (!snapshot.clocks.empty()) {

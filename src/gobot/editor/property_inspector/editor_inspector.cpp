@@ -1224,7 +1224,7 @@ void EditorInspector::DrawOverrideWarningsSection() {
 
     EngineContext* context = editor != nullptr ? editor->GetEngineContext() : nullptr;
     const bool play_active =
-            (editor != nullptr && editor->IsScenePlaySessionRunning()) ||
+            (editor != nullptr && editor->IsPlayActiveOrResetPending()) ||
             (context != nullptr && context->IsScenePlayActive());
     const std::uint64_t scene_version =
             editor != nullptr

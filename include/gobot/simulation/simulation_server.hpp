@@ -285,7 +285,7 @@ private:
     SimulationCheckpoint completed_checkpoint_;
     std::weak_ptr<const SimulationStateFrame> last_applied_frame_;
     bool deferred_scene_sync_pending_{false};
-    FixedStepCompletedCallback fixed_step_completed_callback_;
+    std::shared_ptr<FixedStepCompletedCallback> fixed_step_completed_callback_;
     FixedStepCompletedCallbackId fixed_step_completed_callback_id_{0};
     FixedStepCompletedCallbackId next_fixed_step_completed_callback_id_{1};
     std::optional<std::uint64_t> fixed_step_completed_bound_epoch_;

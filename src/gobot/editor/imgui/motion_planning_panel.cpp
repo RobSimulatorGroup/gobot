@@ -523,7 +523,7 @@ void MotionPlanningPanel::OnImGuiContent() {
         return;
     }
 
-    const bool is_play_mode = editor->IsScenePlaySessionRunning();
+    const bool is_play_mode = editor->IsPlayActiveOrResetPending();
     const MotionPlanningDiagnostics diag = session->GetDiagnostics();
 
     // Status Banner

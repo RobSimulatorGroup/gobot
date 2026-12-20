@@ -205,7 +205,8 @@ void PhysicsPanel::OnImGuiContent() {
     const bool has_active_session = simulation->HasActiveSession();
     const bool external_session = simulation->HasExternalSession();
     Editor* editor = Editor::GetInstanceOrNull();
-    const bool script_session_running = editor != nullptr && editor->IsScenePlaySessionRunning();
+    const bool reset_pending = editor != nullptr && editor->HasPendingDeferredPlayReset();
+    const bool script_session_running = editor != nullptr && editor->IsPlayActiveOrResetPending();
     const PhysicsBackendType active_backend = simulation->GetBackendType();
     if (!has_active_session && !script_session_running) {
         // Keep the idle UI selection aligned read-only with SimulationServer; passive redraws
@@ -353,15 +354,19 @@ void PhysicsPanel::OnImGuiContent() {
     }
 
     ImGui::SameLine();
-    const bool can_play = scene_root != nullptr && !simulation->IsFaulted() &&
-                          (editor != nullptr || has_active_session || selected_info.available);
-    if (!can_play) {
+    const bool show_play_button = simulation->IsPaused() && !reset_pending;
+    const bool can_play_or_stop =
+            reset_pending ||
+            (scene_root != nullptr && !simulation->IsFaulted() &&
+             (!show_play_button || !simulation->IsWorkerRetiring()) &&
+             (editor != nullptr || has_active_session || selected_info.available));
+    if (!can_play_or_stop) {
         ImGui::BeginDisabled();
     }
-    if (simulation->IsPaused()) {
+    if (show_play_button) {
         if (ImGui::Button(ICON_MDI_PLAY " Play")) {
             if (!simulation->HasActiveSession() &&
-                (editor == nullptr || !editor->IsScenePlaySessionRunning())) {
+                (editor == nullptr || !editor->IsPlayActiveOrResetPending())) {
                 simulation->SetBackendType(selected_backend_);
             }
             if (editor != nullptr) {
@@ -382,16 +387,17 @@ void PhysicsPanel::OnImGuiContent() {
             }
         }
     }
-    if (!can_play) {
+    if (!can_play_or_stop) {
         ImGui::EndDisabled();
     }
 
     ImGui::SameLine();
-    if (!has_active_session) {
+    const bool can_reset = has_active_session && !reset_pending;
+    if (!can_reset) {
         ImGui::BeginDisabled();
     }
     if (ImGui::Button(ICON_MDI_RESTART " Reset")) {
-        if (editor != nullptr && editor->IsScenePlaySessionRunning()) {
+        if (editor != nullptr && editor->IsPlayActiveOrResetPending()) {
             editor->ResetScenePlaySession();
         } else {
             simulation->Reset();
@@ -400,7 +406,14 @@ void PhysicsPanel::OnImGuiContent() {
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         ImGui::SetTooltip("Reset the current physics world or scene playback session");
     }
+    if (!can_reset) {
+        ImGui::EndDisabled();
+    }
     ImGui::SameLine();
+    const bool can_clear = has_active_session || script_session_running;
+    if (!can_clear) {
+        ImGui::BeginDisabled();
+    }
     if (ImGui::Button(ICON_MDI_DELETE " Clear")) {
         if (editor != nullptr) {
             editor->StopScene();
@@ -411,7 +424,7 @@ void PhysicsPanel::OnImGuiContent() {
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         ImGui::SetTooltip("Stop playback and remove the current physics world");
     }
-    if (!has_active_session) {
+    if (!can_clear) {
         ImGui::EndDisabled();
     }
 
@@ -421,9 +434,11 @@ void PhysicsPanel::OnImGuiContent() {
 
     if (editor != nullptr) {
         ImGui::Separator();
-        DrawStatusText(editor->IsScenePlaySessionRunning(), "Scene session running", "Scene session stopped");
+        DrawStatusText(script_session_running,
+                       reset_pending ? "Scene session resetting" : "Scene session running",
+                       "Scene session stopped");
         ImGui::Text("Active scripts: %zu", editor->GetActiveSceneScriptCount());
-        if (editor->IsScenePlaySessionRunning()) {
+        if (script_session_running) {
             ImGui::TextWrapped("Backend and world build controls are locked while scripts are driving the runtime scene.");
         }
         const std::string session_error = editor->GetScenePlaySessionLastError();

@@ -440,7 +440,8 @@ SimulationServer::FixedStepCompletedCallbackId SimulationServer::SetFixedStepCom
     if (id == 0) {
         id = next_fixed_step_completed_callback_id_++;
     }
-    fixed_step_completed_callback_ = std::move(callback);
+    fixed_step_completed_callback_ =
+            std::make_shared<FixedStepCompletedCallback>(std::move(callback));
     fixed_step_completed_callback_id_ = id;
     if (bind_to_current_epoch) {
         fixed_step_completed_bound_epoch_ = session_clock_epoch_;
@@ -459,13 +460,13 @@ bool SimulationServer::ClearFixedStepCompletedCallback(FixedStepCompletedCallbac
 }
 
 void SimulationServer::ClearFixedStepCompletedCallback() {
-    fixed_step_completed_callback_ = nullptr;
+    fixed_step_completed_callback_.reset();
     fixed_step_completed_callback_id_ = 0;
     fixed_step_completed_bound_epoch_.reset();
 }
 
 bool SimulationServer::HasActiveFixedStepCompletedCallback() const {
-    if (!fixed_step_completed_callback_) {
+    if (!fixed_step_completed_callback_ || !(*fixed_step_completed_callback_)) {
         return false;
     }
     if (fixed_step_completed_bound_epoch_.has_value() &&
@@ -507,9 +508,13 @@ std::shared_ptr<const SimulationStateFrame> SimulationServer::CaptureCompletedEx
         return make_clock_only_frame();
     }
 
-    // Reject state frames whose explicit epoch or tick disagrees with the completed step.
-    if ((driver_frame->epoch != 0 && driver_frame->epoch != expected_epoch) ||
-        (driver_frame->tick != 0 && driver_frame->tick != expected_tick)) {
+    // Require strict proof that the external state frame matches both the current server
+    // session clock epoch (>= 1) and the just-completed step tick (>= 1). Never allow
+    // epoch==0 or tick==0 (e.g., initialization/reset/default frames) or unmapped provider
+    // epochs to impersonate freshly captured state for a completed step.
+    if (driver_frame->epoch != expected_epoch ||
+        driver_frame->tick != expected_tick ||
+        (!driver_frame->has_full_physics_state && !driver_frame->has_contact_state)) {
         return make_clock_only_frame();
     }
 
@@ -534,7 +539,7 @@ std::shared_ptr<const SimulationStateFrame> SimulationServer::CaptureCompletedEx
 
 void SimulationServer::NotifyFixedStepCompleted(
         const std::shared_ptr<const SimulationStateFrame>& frame) {
-    if (!fixed_step_completed_callback_) {
+    if (!fixed_step_completed_callback_ || !(*fixed_step_completed_callback_)) {
         return;
     }
     if (fixed_step_completed_bound_epoch_.has_value() &&
@@ -547,7 +552,7 @@ void SimulationServer::NotifyFixedStepCompleted(
     }
 
     const std::uint64_t callback_epoch = session_clock_epoch_;
-    const FixedStepCompletedCallback callback = fixed_step_completed_callback_;
+    const std::shared_ptr<FixedStepCompletedCallback> callback = fixed_step_completed_callback_;
 
     struct CompletedDispatchGuard {
         int& depth;
@@ -557,7 +562,7 @@ void SimulationServer::NotifyFixedStepCompleted(
 
     try {
         GOBOT_PROFILE_ZONE("SimulationServer::FixedStepCompletedCallback");
-        callback(frame);
+        (*callback)(frame);
     } catch (const std::exception& error) {
         if (session_clock_epoch_ == callback_epoch) {
             SetLastError(error.what());
@@ -816,9 +821,22 @@ std::uint64_t SimulationServer::BeginExternalSession(Ref<ExternalSimulationDrive
     if (external_session_token_ == 0) {
         external_session_token_ = next_session_token_++;
     }
+    const Ref<ExternalSimulationDriver> active_driver = external_driver_;
+    const std::uint64_t active_token = external_session_token_;
     ResetClock();
+    try {
+        active_driver->OnSessionClockEpochChanged(session_clock_epoch_);
+    } catch (const std::exception& error) {
+        LOG_WARN("External driver OnSessionClockEpochChanged threw on session start: {}", error.what());
+    } catch (...) {
+        LOG_WARN("External driver OnSessionClockEpochChanged threw an unknown exception on session start.");
+    }
+    if (!IsExternalSessionCurrent(active_driver, active_token)) {
+        SetLastError("Simulation session changed during external clock epoch notification.");
+        return 0;
+    }
     last_error_.clear();
-    return external_session_token_;
+    return active_token;
 }
 
 bool SimulationServer::EndExternalSession(std::uint64_t session_token) {
@@ -852,6 +870,17 @@ bool SimulationServer::ResetExternalSession(std::uint64_t session_token) {
         return false;
     }
     ResetClock();
+    try {
+        driver->OnSessionClockEpochChanged(session_clock_epoch_);
+    } catch (const std::exception& error) {
+        LOG_WARN("External driver OnSessionClockEpochChanged threw on reset: {}", error.what());
+    } catch (...) {
+        LOG_WARN("External driver OnSessionClockEpochChanged threw an unknown exception on reset.");
+    }
+    if (!IsExternalSessionCurrent(driver, session_token)) {
+        SetLastError("Simulation session changed during an external clock epoch notification.");
+        return false;
+    }
     if (driver->IsAsynchronous()) {
         external_session_ready_ = false;
         last_error_.clear();

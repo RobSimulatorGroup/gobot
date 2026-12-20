@@ -484,7 +484,7 @@ void Node3DEditor::OnImGuizmo() {
     const ImVec2 view_manipulate_position{view_manipulate_right - 128, view_manipulate_top + 50};
     const ImVec2 view_manipulate_size{128, 128};
 
-    if (Editor::GetInstance()->IsScenePlaySessionRunning()) {
+    if (Editor::GetInstance()->IsPlayActiveOrResetPending()) {
         if (gizmo_drag_tx_.IsTransactionActive() || gizmo_drag_tx_.IsGestureCancelled()) {
             gizmo_drag_tx_.Abandon();
         }

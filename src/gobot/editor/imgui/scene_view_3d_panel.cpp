@@ -517,7 +517,7 @@ void SceneView3DPanel::OnImGuiContent()
                                                           ? engine_context->GetDebugArrows()
                                                           : empty_debug_arrows;
     const bool show_plan_preview = (planning_session != nullptr &&
-                                    !editor->IsScenePlaySessionRunning() &&
+                                    !editor->IsPlayActiveOrResetPending() &&
                                     planning_session->IsPreviewActive());
     const std::vector<VisualMeshRenderItem>& overlay_meshes =
             show_plan_preview
@@ -527,7 +527,7 @@ void SceneView3DPanel::OnImGuiContent()
                                : empty_overlay_meshes);
 
     DebugPrimitivesData debug_primitives;
-    if (planning_session != nullptr && !editor->IsScenePlaySessionRunning()) {
+    if (planning_session != nullptr && !editor->IsPlayActiveOrResetPending()) {
         const MotionPlanningConfig& pcfg = planning_session->GetConfig();
         const TrajectoryDebugOverlayData& dbg = planning_session->GetDebugOverlayData();
         if (pcfg.show_ee_path && dbg.valid && dbg.ee_path_points.size() >= 2) {
@@ -649,7 +649,7 @@ void SceneView3DPanel::OnImGuiContent()
     node3d_editor->SetNeedUpdateCamera(mouse_inside_rect && !dragged_joint && !drag_force_active_ &&
                                        !ImGuizmo::IsUsing() && !ImGuizmo::IsOver());
 
-    const bool play_session_active = editor->IsScenePlaySessionRunning();
+    const bool play_session_active = editor->IsPlayActiveOrResetPending();
     auto* selected_motion_joint = play_session_active
             ? nullptr
             : FindMotionJointForViewportTarget(editor->GetSelected());
@@ -738,7 +738,7 @@ void SceneView3DPanel::OnImGuiContent()
                            IM_COL32(242, 245, 248, 255),
                            badge_text.c_str());
     }
-    if (planning_session != nullptr && !editor->IsScenePlaySessionRunning()) {
+    if (planning_session != nullptr && !editor->IsPlayActiveOrResetPending()) {
         const MotionPlanningDiagnostics pdiag = planning_session->GetDiagnostics();
         const bool show_plan_hud = (pdiag.status == MotionPlanningStatus::Planning ||
                                     pdiag.status == MotionPlanningStatus::Stale ||
@@ -866,7 +866,7 @@ void SceneView3DPanel::ProcessViewportInput(Node* scene_root,
     auto* node3d_editor = Node3DEditor::GetInstance();
     auto* editor = Editor::GetInstance();
     const bool gizmo_captures_mouse = ImGuizmo::IsUsing() || ImGuizmo::IsOver();
-    const bool play_session_active = editor != nullptr && editor->IsScenePlaySessionRunning();
+    const bool play_session_active = editor != nullptr && editor->IsPlayActiveOrResetPending();
     const bool runtime_playing = IsSceneRuntimePlaying();
     const ImGuiIO& io = ImGui::GetIO();
     const bool left_down = ImGui::IsMouseDown(ImGuiMouseButton_Left);
@@ -1467,7 +1467,7 @@ void SceneView3DPanel::ToolBar(const ImVec2& screen_position)
     };
 
     auto draw_operation_button = [&](const char* id, const char* icon, const char* tooltip, uint32_t operation) {
-        const bool enabled=!Editor::GetInstance()->IsScenePlaySessionRunning() ||
+        const bool enabled=!Editor::GetInstance()->IsPlayActiveOrResetPending() ||
                 operation==Node3DEditor::InvalidGuizmoOperation() || operation==ImGuizmo::TRANSLATE;
         draw_toolbar_button(id, icon, tooltip, node3d_editor->GetImGuizmoOperation() == operation, enabled, [&]() {
             node3d_editor->SetImGuizmoOperation(operation);
@@ -1532,7 +1532,7 @@ void SceneView3DPanel::ToolBar(const ImVec2& screen_position)
         });
         auto* ik_session = Editor::GetInstance()->GetIKGhostSession();
         const bool ik_available = ik_session != nullptr && InteractiveIKGhostSession::IsAvailable() &&
-                                  robot_available && !Editor::GetInstance()->IsScenePlaySessionRunning();
+                                  robot_available && !Editor::GetInstance()->IsPlayActiveOrResetPending();
         const bool ik_selected = ik_session != nullptr && ik_session->IsEnabled();
         const char* ik_tooltip = InteractiveIKGhostSession::IsAvailable()
                                          ? "Interactive IK Goal mode: drag TCP ghost with live collision preview"

@@ -132,15 +132,30 @@ play = gobot.sim.ProviderPlaySession(gobot.app.context(), runtime, fixed_dt=.002
         return condition();
     };
     if (install.ok) {
+        std::vector<std::shared_ptr<const SimulationStateFrame>> completed_frames;
+        server.SetFixedStepCompletedCallback(
+                [&](const std::shared_ptr<const SimulationStateFrame>& frame) {
+                    completed_frames.push_back(frame);
+                },
+                false);
         EXPECT_TRUE(poll_until([&] { return !server.IsAsyncOperationPending(); }));
         EXPECT_EQ(server.GetFrameCount(), 0);
         EXPECT_TRUE(server.IsSessionReady());
+        EXPECT_TRUE(completed_frames.empty());
+        const std::uint64_t epoch_before_reset = server.GetSessionClockEpoch();
         EXPECT_TRUE(server.RequestStep());
         EXPECT_EQ(server.GetFrameCount(), 0);
         EXPECT_TRUE(poll_until([&] { return server.GetFrameCount() == 1; })) << server.GetLastError();
         EXPECT_NEAR(server.GetSimulationTime(), .002, 1e-8);
+        ASSERT_EQ(completed_frames.size(), 1u);
+        EXPECT_EQ(completed_frames[0]->epoch, epoch_before_reset);
+        EXPECT_EQ(completed_frames[0]->tick, 1u);
+        EXPECT_FALSE(completed_frames[0]->has_full_physics_state);
+        EXPECT_TRUE(completed_frames[0]->has_contact_state);
+        ASSERT_EQ(completed_frames[0]->state.contacts.size(), 1u);
         auto retained_contact_frame = server.CaptureStateFrame();
         ASSERT_TRUE(retained_contact_frame);
+        EXPECT_EQ(retained_contact_frame->epoch, epoch_before_reset);
         ASSERT_EQ(retained_contact_frame->state.contacts.size(), 1);
         EXPECT_TRUE(retained_contact_frame->state.contacts[0].position.isApprox(Vector3(3, 3, 0)));
         EXPECT_TRUE(retained_contact_frame->state.contacts[0].force.isApprox(Vector3(0, 0, 100)));
@@ -157,9 +172,26 @@ assert view['tick'] == 1
         EXPECT_TRUE(poll_until([&] { return !server.IsAsyncOperationPending(); }));
         EXPECT_EQ(server.GetFrameCount(), 0);
         EXPECT_EQ(server.GetSimulationTime(), 0);
+        const std::uint64_t epoch_after_reset = server.GetSessionClockEpoch();
+        EXPECT_GT(epoch_after_reset, epoch_before_reset);
         ASSERT_TRUE(server.CaptureStateFrame());
+        EXPECT_EQ(server.CaptureStateFrame()->epoch, epoch_after_reset);
         EXPECT_TRUE(server.CaptureStateFrame()->state.contacts.empty());
         EXPECT_EQ(retained_contact_frame->state.contacts.size(), 1);
+        EXPECT_EQ(completed_frames.size(), 1u);
+
+        // Post-reset step 1 delivers fresh contacts mapped to the new server clock epoch.
+        EXPECT_TRUE(server.RequestStep());
+        EXPECT_TRUE(poll_until([&] { return server.GetFrameCount() == 1; })) << server.GetLastError();
+        ASSERT_EQ(completed_frames.size(), 2u);
+        EXPECT_EQ(completed_frames[1]->epoch, epoch_after_reset);
+        EXPECT_EQ(completed_frames[1]->tick, 1u);
+        EXPECT_FALSE(completed_frames[1]->has_full_physics_state);
+        EXPECT_TRUE(completed_frames[1]->has_contact_state);
+        ASSERT_EQ(completed_frames[1]->state.contacts.size(), 1u);
+
+        EXPECT_TRUE(server.Reset()) << server.GetLastError();
+        EXPECT_TRUE(poll_until([&] { return !server.IsAsyncOperationPending(); }));
         const auto inject = Runner::ExecuteString("factory.fail_snapshot = True", &context);
         EXPECT_TRUE(inject.ok) << inject.error;
         EXPECT_TRUE(server.RequestStep());
@@ -168,6 +200,7 @@ assert view['tick'] == 1
         EXPECT_TRUE(server.IsPaused());
         EXPECT_EQ(server.GetLastStepCount(), 1);
         EXPECT_NE(server.GetLastError().find("injected snapshot failure"), std::string::npos);
+        server.ClearFixedStepCompletedCallback();
         const auto close = Runner::ExecuteString(R"PY(
 play.close()
 runtime.shutdown()
@@ -259,6 +292,12 @@ assert wrapper.inner.contacts_enabled is True
     EXPECT_FALSE(server.IsSessionAsynchronous());
     EXPECT_TRUE(server.IsSessionReady());
     if (install.ok) {
+        std::vector<std::shared_ptr<const SimulationStateFrame>> completed_frames;
+        server.SetFixedStepCompletedCallback(
+                [&](const std::shared_ptr<const SimulationStateFrame>& frame) {
+                    completed_frames.push_back(frame);
+                },
+                false);
         const auto& diag = server.GetExternalSessionDiagnostics();
         EXPECT_EQ(diag.provider_name, "SyncWarp");
         EXPECT_EQ(diag.device, "cuda:0");
@@ -268,14 +307,23 @@ assert wrapper.inner.contacts_enabled is True
         EXPECT_EQ(diag.graph_status, "Captured");
         EXPECT_EQ(diag.status, "Running");
 
+        const std::uint64_t epoch_before_reset = server.GetSessionClockEpoch();
         ASSERT_TRUE(server.CaptureStateFrame());
+        EXPECT_EQ(server.CaptureStateFrame()->epoch, epoch_before_reset);
         EXPECT_TRUE(server.CaptureStateFrame()->state.contacts.empty());
 
         ASSERT_TRUE(server.StepOnce()) << server.GetLastError();
         EXPECT_EQ(server.GetFrameCount(), 1u);
         EXPECT_NEAR(server.GetSimulationTime(), 0.02, 1e-8);
+        ASSERT_EQ(completed_frames.size(), 1u);
+        EXPECT_EQ(completed_frames[0]->epoch, epoch_before_reset);
+        EXPECT_EQ(completed_frames[0]->tick, 1u);
+        EXPECT_FALSE(completed_frames[0]->has_full_physics_state);
+        EXPECT_TRUE(completed_frames[0]->has_contact_state);
+        ASSERT_EQ(completed_frames[0]->state.contacts.size(), 1u);
         auto retained = server.CaptureStateFrame();
         ASSERT_TRUE(retained);
+        EXPECT_EQ(retained->epoch, epoch_before_reset);
         EXPECT_EQ(retained->tick, 1u);
         EXPECT_NEAR(retained->simulation_time, 0.02, 1e-8);
         ASSERT_EQ(retained->state.contacts.size(), 1u);
@@ -292,15 +340,29 @@ assert view['tick'] == 1
 
         ASSERT_TRUE(server.Reset()) << server.GetLastError();
         EXPECT_EQ(server.GetFrameCount(), 0u);
+        const std::uint64_t epoch_after_reset = server.GetSessionClockEpoch();
+        EXPECT_GT(epoch_after_reset, epoch_before_reset);
         ASSERT_TRUE(server.CaptureStateFrame());
+        EXPECT_EQ(server.CaptureStateFrame()->epoch, epoch_after_reset);
         EXPECT_TRUE(server.CaptureStateFrame()->state.contacts.empty());
         EXPECT_EQ(retained->state.contacts.size(), 1u);
 
+        // Post-reset step 1 delivers fresh contacts stamped with the post-reset server clock epoch.
+        ASSERT_TRUE(server.StepOnce()) << server.GetLastError();
+        ASSERT_EQ(completed_frames.size(), 2u);
+        EXPECT_EQ(completed_frames[1]->epoch, epoch_after_reset);
+        EXPECT_EQ(completed_frames[1]->tick, 1u);
+        EXPECT_FALSE(completed_frames[1]->has_full_physics_state);
+        EXPECT_TRUE(completed_frames[1]->has_contact_state);
+        ASSERT_EQ(completed_frames[1]->state.contacts.size(), 1u);
+
+        ASSERT_TRUE(server.Reset()) << server.GetLastError();
         const auto inject = Runner::ExecuteString("wrapper.inner.bad_contact = True", &context);
         EXPECT_TRUE(inject.ok) << inject.error;
         EXPECT_FALSE(server.StepOnce());
         EXPECT_FALSE(server.CaptureStateFrame());
         EXPECT_NE(server.GetLastError().find("geometry index"), std::string::npos);
+        server.ClearFixedStepCompletedCallback();
 
         const auto close = Runner::ExecuteString("play.close()", &context);
         EXPECT_TRUE(close.ok) << close.error;

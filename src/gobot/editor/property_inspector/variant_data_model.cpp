@@ -598,6 +598,14 @@ bool PropertyDataModel::IsTargetReadOnly(std::size_t index, std::string* out_rea
         return IsRuntimePropertyBlockedForTarget(index, out_reason);
     }
 
+    Editor* editor = Editor::GetInstanceOrNull();
+    if (editor != nullptr && editor->HasPendingDeferredPlayReset()) {
+        if (out_reason != nullptr) {
+            *out_reason = "Scene properties are read-only while Play Mode is resetting.";
+        }
+        return true;
+    }
+
     const Object* object = targets_[index].cache->object;
     const Node* node = object != nullptr ? Object::PointerCastTo<Node>(object) : nullptr;
     if (node == nullptr) {
@@ -610,8 +618,14 @@ bool PropertyDataModel::IsTargetReadOnly(std::size_t index, std::string* out_rea
         return true;
     }
 
-    Editor* editor = Editor::GetInstanceOrNull();
     const Node* scene_root = editor != nullptr ? editor->GetEditedSceneRoot() : nullptr;
+    if (editor != nullptr && editor->IsPlayActiveOrResetPending() &&
+        scene_root != nullptr && (node == scene_root || scene_root->IsAncestorOf(node))) {
+        if (out_reason != nullptr) {
+            *out_reason = "Edited scene properties are read-only while Play Mode is active or resetting.";
+        }
+        return true;
+    }
     if (property_cache_.property_name == "name" &&
         Node::IsInheritedSceneInstanceNode(node, scene_root)) {
         if (out_reason != nullptr) {
