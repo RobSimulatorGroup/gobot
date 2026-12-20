@@ -71,12 +71,44 @@ def test_engine_snapshot_owns_geometry_and_preserves_authored_transforms(monkeyp
 def test_config_and_collision_filter_contract():
     for values in ({'substeps': 0}, {'iterations': True}, {'particle_radius': float('nan')},
                    {'fixed_time_step': -.1}, {'soft_friction': -1.},
-                   {'soft_contact_stiffness': 0.}, {'soft_contact_damping': -1.},
-                   {'rigid_soft_contact_damping': -1.}, {'joint_linear_damping': -1.}):
+                   {'soft_contact_stiffness': 0.}, {'soft_contact_stiffness': True},
+                   {'soft_contact_damping': -1.}, {'rigid_soft_contact_damping': -1.},
+                   {'rigid_soft_contact_damping': True},
+                   {'rigid_soft_contact_stiffness': 0.}, {'rigid_soft_contact_stiffness': -10.},
+                   {'rigid_soft_contact_stiffness': float('nan')},
+                   {'rigid_soft_contact_stiffness': float('inf')},
+                   {'rigid_soft_contact_stiffness': True},
+                   {'joint_linear_damping': -1.}):
         with pytest.raises(ValueError):
             NewtonVBDConfig(**values)
+    # Legacy positional arguments up through rigid_soft_dat must retain exact field binding.
+    positional = NewtonVBDConfig(
+        'cpu', .004, 6, 12, .0015, .003, 1.5e5, 20., 800., .2, 1.5, .01, .75, .88,
+        5.e4, 10., 1., 1024, 2048, 512, False, False, True,
+    )
+    assert positional.device == 'cpu'
+    assert positional.fixed_time_step == pytest.approx(.004)
+    assert positional.substeps == 6
+    assert positional.iterations == 12
+    assert positional.rigid_soft_contact_damping == pytest.approx(1.5)
+    assert positional.strain_relaxation_time == pytest.approx(.01)
+    assert positional.self_contact is False
+    assert positional.capture_graph is False
+    assert positional.rigid_soft_dat is True
+    assert positional.rigid_soft_contact_stiffness is None
+    assert NewtonVBDConfig(rigid_soft_contact_stiffness=2500.).rigid_soft_contact_stiffness == pytest.approx(2500.)
     assert interacts(dict(collision_layer=1, collision_mask=2), dict(collision_layer=2, collision_mask=0))
     assert not interacts(dict(collision_layer=1, collision_mask=0), dict(collision_layer=2, collision_mask=0))
+    # Dependency-free check: finalize_self_contact_filters must never silently skip missing detectors.
+    from types import SimpleNamespace
+    from gobot.sim.providers._newton_vbd_model import ModelCompiler
+    stub = SimpleNamespace(model=SimpleNamespace(tri_count=2, edge_count=4))
+    with pytest.raises(RuntimeError, match='collision detector'):
+        ModelCompiler.finalize_self_contact_filters(stub, None)
+    with pytest.raises(RuntimeError, match='edge_filtering_list'):
+        ModelCompiler.finalize_self_contact_filters(
+            stub, SimpleNamespace(edge_filtering_list=None, edge_filtering_list_offsets=None)
+        )
 
 
 def test_authored_mailer_seams_clear_self_contact_margin(monkeypatch):
@@ -208,6 +240,31 @@ def test_folded_film_internal_contacts_have_equal_and_opposite_reactions():
     forces = solver.particle_forces.numpy()
     assert np.linalg.norm(forces, axis=1).sum() > 1.
     np.testing.assert_allclose(forces.sum(axis=0), 0., atol=1.e-4)
+
+
+def test_finalize_self_contact_filters_rejects_missing_detector_or_edge_list():
+    from types import SimpleNamespace
+    import newton
+    import warp as wp
+    from gobot.sim.providers._newton_vbd_model import ModelCompiler
+
+    snapshot = _small_snapshot()
+    snapshot['robots'] = []
+    snapshot['deformables'][0].update(
+        model=1,
+        vertices=[[0., 0., 0.], [.1, 0., 0.], [0., .1, 0.], [.1, .1, .01]],
+        triangles=[0, 1, 2, 2, 1, 3],
+        tetrahedra=[],
+        thickness=.00012,
+        bending_stiffness=.001,
+    )
+    compiler = ModelCompiler(snapshot, NewtonVBDConfig(device='cpu'), newton, wp)
+    compiler.compile()
+    assert compiler.model.edge_count > 0
+    with pytest.raises(RuntimeError, match='collision detector'):
+        compiler.finalize_self_contact_filters(None)
+    with pytest.raises(RuntimeError, match='edge_filtering_list'):
+        compiler.finalize_self_contact_filters(SimpleNamespace(edge_filtering_list=None, edge_filtering_list_offsets=None))
 
 
 @pytest.mark.skipif(os.environ.get('GOBOT_RUN_NEWTON_GPU_TEST') != '1', reason='explicit CUDA opt-in')
@@ -512,3 +569,321 @@ def test_cuda_conveyor_articulation_and_async_scene_lifecycle(monkeypatch):
     finally:
         script._exit_tree()
         context.clear_scene()
+
+
+def _articulated_and_soft_snapshot():
+    """Small fixed-support soft block + 1-DOF position-driven revolute arm for lifecycle tests."""
+    snapshot = _small_snapshot()
+    snapshot['robots'].append({
+        'name': 'arm',
+        'standalone_rigid_body': False,
+        'links': [
+            {
+                'name': 'base',
+                'global_transform': {'matrix': np.eye(4).tolist()},
+                'mass': 0.0,
+                'center_of_mass': [0.0, 0.0, 0.0],
+                'inertia_diagonal': [0.0, 0.0, 0.0],
+                'inertia_off_diagonal': [0.0, 0.0, 0.0],
+                'inertia_orientation': [1.0, 0.0, 0.0, 0.0],
+                'shapes': [],
+            },
+            {
+                'name': 'tip',
+                'global_transform': {'matrix': [[1., 0., 0., 0.3],
+                                                [0., 1., 0., 0.0],
+                                                [0., 0., 1., 0.2],
+                                                [0., 0., 0., 1.0]]},
+                'mass': 0.5,
+                'center_of_mass': [0.0, 0.0, 0.0],
+                'inertia_diagonal': [0.005, 0.005, 0.005],
+                'inertia_off_diagonal': [0.0, 0.0, 0.0],
+                'inertia_orientation': [1.0, 0.0, 0.0, 0.0],
+                'shapes': [],
+            },
+        ],
+        'joints': [
+            {
+                'name': 'hinge',
+                'parent_link': 'base',
+                'child_link': 'tip',
+                'type': 1,
+                'axis': [0.0, 1.0, 0.0],
+                'global_transform': {'matrix': [[1., 0., 0., 0.25],
+                                                [0., 1., 0., 0.0],
+                                                [0., 0., 1., 0.2],
+                                                [0., 0., 0., 1.0]]},
+                'joint_position': 0.0,
+                'lower_limit': -1.5,
+                'upper_limit': 1.5,
+                'drive_mode': 2,
+                'drive_stiffness': 120.0,
+                'drive_damping': 6.0,
+                'damping': 0.5,
+                'effort_limit': 1.0,
+                'force_lower_limit': 0.0,
+                'force_upper_limit': 0.0,
+                'velocity_limit': 10.0,
+            },
+        ],
+    })
+    return snapshot
+
+
+@pytest.mark.skipif(os.environ.get('GOBOT_RUN_NEWTON_GPU_TEST') != '1', reason='explicit CUDA opt-in')
+def test_cuda_rigid_soft_stiffness_override_and_dat_self_contact_lifecycle():
+    from scipy.sparse import csr_matrix
+
+    # 1. Verify rigid_soft_contact_stiffness overrides BOTH penalty_k and material_ke
+    #    (while None retains Newton's arithmetic mean of shape ke=2e5 and soft ke=1e3).
+    snap = _small_snapshot()
+    for override, expected_ke in ((None, 100500.0), (2000.0, 2000.0)):
+        cfg = NewtonVBDConfig(
+            substeps=4,
+            rigid_soft_contact_stiffness=override,
+            rigid_soft_contact_damping=2.0,
+            self_contact=False,
+            rigid_contact_capacity=128,
+            soft_contact_capacity=4096,
+            body_particle_contact_capacity=4096,
+        )
+        provider = NewtonVBDProvider(snap, config=cfg)
+        try:
+            provider.step(nsteps=100)
+            state = provider.read_state()
+            count = state['soft_contact_count']
+            assert count > 0
+            np.testing.assert_array_equal(provider.solver.body_particle_contact_penalty_k.numpy()[:count], expected_ke)
+            np.testing.assert_array_equal(provider.solver.body_particle_contact_material_ke.numpy()[:count], expected_ke)
+            np.testing.assert_array_equal(provider.solver.body_particle_contact_material_kd.numpy()[:count], 2.0)
+        finally:
+            provider.close()
+
+    # 2. Verify rigid_soft_dat=True with self_contact=True resolves pipeline detector,
+    #    symmetrizes edge_filtering_list, uses contacts.soft_self_contact_data, steps under
+    #    CUDA graph capture, and resets cleanly.
+    film_snap = _small_snapshot()
+    nx, ny = 6, 5
+    vertices = [[.01 * x - .025, .01 * y - .02, .015 + .001 * ((x + y) % 2)]
+                for y in range(ny) for x in range(nx)]
+    triangles = []
+    for y in range(ny - 1):
+        for x in range(nx - 1):
+            a = y * nx + x
+            triangles.extend((a, a + 1, a + nx, a + 1, a + nx + 1, a + nx))
+    film_snap['deformables'][0].update(
+        model=1,
+        vertices=vertices,
+        triangles=triangles,
+        tetrahedra=[],
+        thickness=.0002,
+        bending_stiffness=.0005,
+        self_collision_enabled=True,
+    )
+    dat_cfg = NewtonVBDConfig(
+        substeps=4,
+        rigid_soft_dat=True,
+        rigid_soft_contact_stiffness=2000.0,
+        rigid_soft_contact_damping=2.0,
+        self_contact=True,
+        capture_graph=True,
+        rigid_contact_capacity=128,
+        soft_contact_capacity=4096,
+        body_particle_contact_capacity=4096,
+    )
+    dat_provider = NewtonVBDProvider(film_snap, config=dat_cfg)
+    try:
+        assert dat_provider.graph_captured
+        detector = dat_provider._self_contact_detector()
+        assert detector is dat_provider.pipeline._soft_self_contact_detector
+        assert dat_provider._self_contact_info() is dat_provider.contacts.soft_self_contact_data
+        # Edge-edge exclusion matrix must be strictly reciprocal on the DAT path as well.
+        indices = detector.edge_filtering_list.numpy()
+        offsets = detector.edge_filtering_list_offsets.numpy()
+        mat = csr_matrix((np.ones(len(indices), dtype=np.int8), indices, offsets),
+                         shape=(dat_provider.model.edge_count, dat_provider.model.edge_count))
+        assert (mat - mat.T).nnz == 0
+
+        initial = dat_provider.snapshot_arrays(dat_provider.scene_fields, (0,))
+        dat_provider.step(nsteps=140)
+        state = dat_provider.read_state()
+        dat_count = state['soft_contact_count']
+        assert dat_count > 0
+        assert state['max_soft_penetration'] < .002
+        np.testing.assert_array_equal(dat_provider.solver.body_particle_contact_penalty_k.numpy()[:dat_count], 2000.0)
+        np.testing.assert_array_equal(dat_provider.solver.body_particle_contact_material_ke.numpy()[:dat_count], 2000.0)
+        np.testing.assert_array_equal(dat_provider.solver.body_particle_contact_material_kd.numpy()[:dat_count], 2.0)
+        usage = dat_provider.capacity_usage()
+        assert usage['soft_contacts']['peak'] >= usage['soft_contacts']['current'] > 0
+        assert usage['soft_contacts']['overflowed'] is False
+        assert usage['vertex_colliding_triangles']['capacity'] > 0
+        assert usage['edge_colliding_edges']['capacity'] > 0
+
+        # Transient self-contact overflow latched on GPU must surface even when current counts are zero.
+        dat_info = dat_provider._self_contact_info()
+        dat_info.vertex_colliding_triangles_count.zero_()
+        dat_provider.self_contact_overflow.assign(np.array([1, 0, 0], dtype=np.int32))
+        assert dat_provider.capacity_usage()['vertex_colliding_triangles']['overflowed'] is True
+        with pytest.raises(RuntimeError, match='vertex_colliding_triangles capacity exhausted'):
+            dat_provider.read_state()
+
+        dat_provider.reset()
+        restored = dat_provider.snapshot_arrays(dat_provider.scene_fields, (0,))
+        for field in initial:
+            np.testing.assert_array_equal(initial[field], restored[field])
+        usage_after_reset = dat_provider.capacity_usage()
+        assert usage_after_reset['soft_contacts']['current'] == 0
+        assert usage_after_reset['soft_contacts']['peak'] == 0
+        assert usage_after_reset['vertex_colliding_triangles']['overflowed'] is False
+    finally:
+        dat_provider.close()
+
+
+@pytest.mark.skipif(os.environ.get('GOBOT_RUN_NEWTON_GPU_TEST') != '1', reason='explicit CUDA opt-in')
+def test_cuda_reset_graph_parity_joint_gains_capacity_peaks_and_close_cleanup():
+    snapshot = _articulated_and_soft_snapshot()
+    dt_micro = 0.002 / 4
+
+    # 1. Fixed-support graph vs non-graph reset parity across immediate read, first microstep,
+    #    odd microsteps, even microsteps, double reset, and joint-gain restoration.
+    ref_positions_by_mode = []
+    for capture_graph in (False, True):
+        cfg = NewtonVBDConfig(
+            substeps=4,
+            capture_graph=capture_graph,
+            self_contact=False,
+            rigid_soft_contact_stiffness=2000.0,
+            rigid_soft_contact_damping=2.0,
+            rigid_contact_capacity=128,
+            soft_contact_capacity=4096,
+            body_particle_contact_capacity=4096,
+        )
+        provider = NewtonVBDProvider(snapshot, config=cfg)
+        try:
+            # Immediate read after reset & clean zeroed capacity usage.
+            provider.reset()
+            st0 = provider.read_state()
+            assert st0['time'] == 0.0
+            assert provider.state is provider._initial_states[0]
+            assert provider.next_state is provider._initial_states[1]
+            u0 = provider.capacity_usage()
+            assert u0['soft_contacts']['current'] == 0 and u0['soft_contacts']['peak'] == 0
+            assert u0['rigid_contacts']['current'] == 0 and u0['rigid_contacts']['peak'] == 0
+
+            # First microstep after reset + baseline 25-step trajectory.
+            provider.advance_microstep(dt_micro)
+            assert provider.microsteps == 1
+            first_micro_q = provider.read_state()['deformables']['soft']['positions']
+            provider.reset()
+            provider.step(nsteps=25)
+            ref_q = provider.read_state()['deformables']['soft']['positions']
+            ref_positions_by_mode.append(ref_q)
+
+            # Drive joint hard enough to trigger effort-limit gain scaling, then reset and verify
+            # baseline joint_target_ke / joint_target_kd are immediately restored before stepping.
+            baseline_ke = provider.model.joint_target_ke.numpy().copy()
+            baseline_kd = provider.model.joint_target_kd.numpy().copy()
+            provider.set_joint_position_targets('arm', ['hinge'], [1.4])
+            provider.step(nsteps=5)
+            assert float(provider.model.joint_target_ke.numpy()[0]) < float(baseline_ke[0])
+
+            # Odd microsteps (1, 3) + even microsteps (2) + double reset must restore exact parity.
+            for odd_or_even in (1, 3, 2):
+                for _ in range(odd_or_even):
+                    provider.advance_microstep(dt_micro)
+                provider.reset()
+                assert provider.state is provider._initial_states[0]
+                assert provider.next_state is provider._initial_states[1]
+                np.testing.assert_allclose(provider.model.joint_target_ke.numpy(), baseline_ke, atol=1.e-6)
+                np.testing.assert_allclose(provider.model.joint_target_kd.numpy(), baseline_kd, atol=1.e-6)
+                provider.advance_microstep(dt_micro)
+                np.testing.assert_allclose(
+                    provider.read_state()['deformables']['soft']['positions'], first_micro_q, atol=2.e-6,
+                )
+                provider.reset()
+                provider.reset()  # Consecutive double reset
+                provider.step(nsteps=25)
+                np.testing.assert_allclose(
+                    provider.read_state()['deformables']['soft']['positions'], ref_q, atol=2.e-6,
+                )
+
+            # Device-side peak tracking catches transient contact peaks and overflows even if current == 0.
+            provider.reset()
+            provider.step(nsteps=80)
+            usage_mid = provider.capacity_usage()
+            assert usage_mid['soft_contacts']['peak'] > 0
+            provider.step(nsteps=70)
+            usage = provider.capacity_usage()
+            assert usage['soft_contacts']['peak'] >= usage['soft_contacts']['current'] > 0
+            assert usage['soft_contacts']['overflowed'] is False
+            # Simulate a transient overflow latched in device-side peak accumulator while current == 0.
+            provider.contacts.soft_contact_count.zero_()
+            provider.peak_contact_counts.assign(
+                np.array([0, cfg.soft_contact_capacity, 0, 0], dtype=np.int32)
+            )
+            assert provider.capacity_usage()['soft_contacts']['overflowed'] is True
+            with pytest.raises(RuntimeError, match='soft contact capacity exhausted'):
+                provider.read_state()
+            provider.peak_contact_counts.assign(
+                np.array([0, 0, int(provider.solver.body_body_contact_buffer_pre_alloc) + 1, 0], dtype=np.int32)
+            )
+            assert provider.capacity_usage()['body_body_contacts']['overflowed'] is True
+            with pytest.raises(RuntimeError, match='per-body rigid contact capacity exhausted'):
+                provider.read_state()
+            provider.peak_contact_counts.assign(
+                np.array([0, 0, 0, cfg.body_particle_contact_capacity + 1], dtype=np.int32)
+            )
+            assert provider.capacity_usage()['body_particle_contacts']['overflowed'] is True
+            with pytest.raises(RuntimeError, match='per-body soft contact capacity exhausted'):
+                provider.read_state()
+            provider.reset()
+            assert provider.capacity_usage()['soft_contacts']['overflowed'] is False
+            assert provider.capacity_usage()['body_body_contacts']['overflowed'] is False
+            assert provider.capacity_usage()['body_particle_contacts']['overflowed'] is False
+        finally:
+            provider.close()
+            # Idempotent second close and full heavy GPU reference release.
+            provider.close()
+            assert provider.closed is True
+            assert provider.graphs == []
+            assert provider.graph_states == []
+            assert provider._initial_states is None
+            assert provider.solver is None
+            assert provider.pipeline is None
+            assert provider.model is None
+            assert provider.compiler.model is None
+            assert provider.compiler.meshes == {}
+            with pytest.raises(RuntimeError, match='closed'):
+                provider.capacity_usage()
+
+    np.testing.assert_allclose(*ref_positions_by_mode, atol=2.e-6)
+
+    # 2. Repeated create -> step -> close cycles must not leak GPU memory monotonically.
+    import gc
+    import warp as wp
+    dev = wp.get_device('cuda:0')
+    pool_after_cycles = []
+    used_after_cycles = []
+    for _ in range(4):
+        p = NewtonVBDProvider(
+            snapshot,
+            config=NewtonVBDConfig(
+                substeps=4,
+                self_contact=False,
+                rigid_soft_contact_stiffness=2000.0,
+                rigid_soft_contact_damping=2.0,
+                rigid_contact_capacity=128,
+                soft_contact_capacity=4096,
+                body_particle_contact_capacity=4096,
+            ),
+        )
+        p.step(nsteps=10)
+        p.close()
+        del p
+        gc.collect()
+        wp.synchronize_device('cuda:0')
+        pool_after_cycles.append(int(wp.get_mempool_used_mem_current('cuda:0')))
+        used_after_cycles.append(int(dev.total_memory - dev.free_memory))
+    # After warm-up on cycle 0, Warp's live mempool usage and device usage must stay flat.
+    assert max(pool_after_cycles[1:]) - min(pool_after_cycles[1:]) < 8 * 1024 * 1024
+    assert max(used_after_cycles[1:]) - min(used_after_cycles[1:]) < 64 * 1024 * 1024

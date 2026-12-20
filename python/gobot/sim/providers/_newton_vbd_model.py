@@ -287,8 +287,12 @@ class ModelCompiler:
         authored exclusion and excluding the reverse pair as well. Vertex-face
         contacts already apply all four reactions in one evaluation.
         """
-        if detector is None or detector.edge_filtering_list is None:
+        if detector is None:
+            raise RuntimeError("Newton VBD self-contact filter finalization requires a collision detector")
+        if self.model.tri_count == 0 or self.model.edge_count == 0:
             return
+        if detector.edge_filtering_list is None or detector.edge_filtering_list_offsets is None:
+            raise RuntimeError("Newton VBD self-contact detector is missing edge_filtering_list")
         from scipy.sparse import csr_matrix
         indices = detector.edge_filtering_list.numpy()
         offsets = detector.edge_filtering_list_offsets.numpy()

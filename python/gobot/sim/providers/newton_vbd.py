@@ -44,18 +44,31 @@ class NewtonVBDConfig:
     self_contact: bool = True
     capture_graph: bool = True
     rigid_soft_dat: bool = False
+    # Appended after existing fields to preserve positional-argument compatibility.
+    # Optional separate stiffness for gram-scale film contacting rigid shapes.
+    # None retains Newton's arithmetic mean of particle and shape stiffness.
+    rigid_soft_contact_stiffness: float | None = None
 
     def __post_init__(self):
         for name in ("fixed_time_step", "particle_radius", "contact_gap", "contact_stiffness", "soft_contact_stiffness", "joint_limit_stiffness"):
-            if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
+            value = getattr(self, name)
+            if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive")
         for name in ("contact_damping", "soft_contact_damping", "strain_relaxation_time", "soft_friction", "belt_friction",
                      "joint_linear_damping", "joint_angular_damping"):
-            if not math.isfinite(getattr(self, name)) or getattr(self, name) < 0:
+            value = getattr(self, name)
+            if isinstance(value, bool) or not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
         if self.rigid_soft_contact_damping is not None and (
-                not math.isfinite(self.rigid_soft_contact_damping) or self.rigid_soft_contact_damping < 0):
+                isinstance(self.rigid_soft_contact_damping, bool)
+                or not math.isfinite(self.rigid_soft_contact_damping)
+                or self.rigid_soft_contact_damping < 0):
             raise ValueError("rigid_soft_contact_damping must be finite and nonnegative")
+        if self.rigid_soft_contact_stiffness is not None and (
+                isinstance(self.rigid_soft_contact_stiffness, bool)
+                or not math.isfinite(self.rigid_soft_contact_stiffness)
+                or self.rigid_soft_contact_stiffness <= 0):
+            raise ValueError("rigid_soft_contact_stiffness must be finite and positive")
         for name in ("substeps", "iterations", "rigid_contact_capacity", "soft_contact_capacity", "body_particle_contact_capacity"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -101,7 +114,14 @@ class NewtonVBDProvider:
                     soft_contact_gap=self.config.contact_gap,
                     enable_rigid_soft_full_surface_contact=True)
             self.compiler.filter_contacts(self.pipeline)
-            self.contacts = self.pipeline.contacts()
+            self.contacts = None if self.config.rigid_soft_dat else self.pipeline.contacts()
+            # Device-side peak and overflow accumulators updated on every refresh/microstep
+            # inside CUDA graphs so transient overflows between read_state() calls are caught.
+            # Slots: [0]=rigid_contacts, [1]=soft_contacts, [2]=body_body_max, [3]=body_particle_max.
+            self.peak_contact_counts = wp.zeros(4, dtype=int)
+            # Slots: [0]=vertex_colliding_triangles, [1]=triangle_colliding_vertices, [2]=edge_colliding_edges.
+            self.peak_self_contact_counts = wp.zeros(3, dtype=int)
+            self.self_contact_overflow = wp.zeros(3, dtype=int)
             vf, ee = self.compiler.self_contact_filters() if self.config.self_contact else ({}, {})
             dat_options = {}
             if self.config.rigid_soft_dat:
@@ -112,23 +132,71 @@ class NewtonVBDProvider:
                                    rigid_soft_contact_use_log_barrier=True)
             solver_type = newton.solvers.SolverVBD
             owner = self
-            rigid_soft_damping = self.config.rigid_soft_contact_damping
+            override_ke = 1 if self.config.rigid_soft_contact_stiffness is not None else 0
+            rigid_soft_stiffness = float(self.config.rigid_soft_contact_stiffness or 0.0)
+            override_kd = 1 if self.config.rigid_soft_contact_damping is not None else 0
+            rigid_soft_damping = float(self.config.rigid_soft_contact_damping or 0.0)
 
             class SurfaceContactVBD(solver_type):
-                # Keep Newton-specific contact material and surface-velocity
-                # handling below the provider boundary, inside captured steps.
+                # Keep Newton-specific contact material, surface-velocity, and
+                # per-refresh capacity tracking below the provider boundary, inside captured steps.
+                def _refresh_rigid_contact_state(self, contacts, refresh, *, restore_history=False):
+                    super()._refresh_rigid_contact_state(contacts, refresh, restore_history=restore_history)
+                    if owner.peak_contact_counts is not None and contacts is not None:
+                        wp.launch(kernels.track_scalar_peak, 1,
+                                  [contacts.rigid_contact_count, owner.peak_contact_counts, 0], device=self.device)
+                        if self._integrates_rigid_bodies and self.model.body_count:
+                            if getattr(self, "body_body_contact_overflow_max", None) is not None:
+                                wp.launch(kernels.track_scalar_peak, 1,
+                                          [self.body_body_contact_overflow_max, owner.peak_contact_counts, 2],
+                                          device=self.device)
+                            if getattr(self, "body_body_contact_counts", None) is not None:
+                                wp.launch(kernels.track_array_peak, self.model.body_count,
+                                          [self.body_body_contact_counts, owner.peak_contact_counts, 2],
+                                          device=self.device)
+
                 def _refresh_body_particle_contact_state(self, contacts, refresh):
+                    did_refresh = bool(
+                        self.model.particle_count
+                        and contacts is not None
+                        and contacts.soft_contact_max
+                        and (
+                            refresh
+                            or self.body_particle_contact_penalty_k.shape[0] < contacts.soft_contact_max
+                            or not self._particle_contact_adjacency_initialized
+                        )
+                    )
                     super()._refresh_body_particle_contact_state(contacts, refresh)
                     if self.model.particle_count and contacts is not None and contacts.soft_contact_max:
-                        if rigid_soft_damping is not None:
-                            wp.launch(kernels.set_rigid_soft_damping, contacts.soft_contact_max,
-                                      [contacts.soft_contact_count, self.body_particle_contact_material_kd,
-                                       rigid_soft_damping], device=self.device)
+                        if did_refresh and (override_ke or override_kd):
+                            wp.launch(kernels.set_rigid_soft_material, contacts.soft_contact_max,
+                                      [contacts.soft_contact_count,
+                                       self.body_particle_contact_penalty_k,
+                                       self.body_particle_contact_material_ke,
+                                       self.body_particle_contact_material_kd,
+                                       override_ke, rigid_soft_stiffness,
+                                       override_kd, rigid_soft_damping], device=self.device)
                         wp.launch(kernels.set_soft_surface_velocity, contacts.soft_contact_max,
                                   [contacts.soft_contact_count, contacts.soft_contact_shape, owner.surface_active,
                                    owner.surface_velocity, self.model.shape_body, owner.state.body_q,
                                    contacts.soft_contact_normal, contacts.soft_contact_body_vel,
                                    self.body_particle_contact_material_mu, owner.config.belt_friction], device=self.device)
+                        if owner.peak_contact_counts is not None:
+                            wp.launch(kernels.track_scalar_peak, 1,
+                                      [contacts.soft_contact_count, owner.peak_contact_counts, 1], device=self.device)
+                            if self._integrates_rigid_bodies and self.model.body_count:
+                                if getattr(self, "body_particle_contact_overflow_max", None) is not None:
+                                    wp.launch(kernels.track_scalar_peak, 1,
+                                              [self.body_particle_contact_overflow_max, owner.peak_contact_counts, 3],
+                                              device=self.device)
+                                if getattr(self, "body_particle_contact_counts", None) is not None:
+                                    wp.launch(kernels.track_array_peak, self.model.body_count,
+                                              [self.body_particle_contact_counts, owner.peak_contact_counts, 3],
+                                              device=self.device)
+
+                def _collision_detection_penetration_free(self, current_state, *, reset_reference=True):
+                    super()._collision_detection_penetration_free(current_state, reset_reference=reset_reference)
+                    owner._record_self_contact_peaks()
 
             solver_type = SurfaceContactVBD
             self.solver = solver_type(self.model,
@@ -144,12 +212,15 @@ class NewtonVBDProvider:
                     rigid_body_particle_contact_buffer_size=self.config.body_particle_contact_capacity,
                     particle_vertex_contact_buffer_size=64, particle_edge_contact_buffer_size=128,
                     **dat_options)
-            if self.solver.particle_enable_self_contact:
-                self.compiler.finalize_self_contact_filters(self.solver.trimesh_collision_detector)
             if self.config.rigid_soft_dat:
                 self.contacts = self.solver.contacts
+            if self.solver.particle_enable_self_contact:
+                self.compiler.finalize_self_contact_filters(self._self_contact_detector())
             self.state = self.model.state()
             self.next_state = self.model.state()
+            # Record graph-0 (state_in, state_out) before any warmup/capture swap so
+            # reset() always restores exact ping-pong parity regardless of odd microsteps.
+            self._initial_states = (self.state, self.next_state)
             self.control = self.model.control()
             self.body_previous = (wp.clone(self.model.body_q) if self.model.body_count
                                   else wp.empty(0, dtype=wp.transform))
@@ -213,6 +284,45 @@ class NewtonVBDProvider:
     def _require_open(self):
         if self.closed:
             raise RuntimeError("Newton VBD provider is closed")
+
+    def _self_contact_detector(self):
+        if not self.solver.particle_enable_self_contact:
+            return None
+        if self.config.rigid_soft_dat:
+            detector = getattr(self.pipeline, "_soft_self_contact_detector", None)
+        else:
+            detector = getattr(self.solver, "trimesh_collision_detector", None)
+        if detector is None:
+            raise RuntimeError("Newton VBD self-contact is enabled without a tri-mesh collision detector")
+        return detector
+
+    def _self_contact_info(self):
+        if not self.solver.particle_enable_self_contact:
+            return None
+        if self.config.rigid_soft_dat:
+            info = getattr(self.contacts, "soft_self_contact_data", None)
+            if info is None:
+                info = getattr(self._self_contact_detector(), "collision_info", None)
+        else:
+            info = getattr(self._self_contact_detector(), "collision_info", None)
+        if info is None:
+            raise RuntimeError("Newton VBD self-contact is enabled without collision_info storage")
+        return info
+
+    def _record_self_contact_peaks(self):
+        if self.peak_self_contact_counts is None or not self.solver.particle_enable_self_contact:
+            return
+        info = self._self_contact_info()
+        wp, k, dev = self.wp, self.kernels, self.model.device
+        for slot, kind in ((0, "vertex_colliding_triangles"),
+                           (1, "triangle_colliding_vertices"),
+                           (2, "edge_colliding_edges")):
+            counts = getattr(info, kind + "_count", None)
+            caps = getattr(info, kind + "_buffer_sizes", None)
+            if counts is not None and caps is not None and counts.size > 0:
+                wp.launch(k.track_self_contact_peaks, counts.size,
+                          [counts, caps, self.peak_self_contact_counts, self.self_contact_overflow, slot],
+                          device=dev)
 
     def set_joint_position_targets(self, robot_name, joint_names, values):
         self._require_open()
@@ -289,6 +399,11 @@ class NewtonVBDProvider:
                      c.rigid_contact_normal, force, self.surface_velocity, self.surface_active, self.state.body_q,
                      self.state.body_qd, m.body_com, m.body_mass, self.config.belt_friction,
                      self.body_drive], device=m.device)
+        if self.peak_contact_counts is not None:
+            wp.launch(k.track_scalar_peak, 1, [c.rigid_contact_count, self.peak_contact_counts, 0], device=m.device)
+            wp.launch(k.track_scalar_peak, 1, [c.soft_contact_count, self.peak_contact_counts, 1], device=m.device)
+        if s.particle_enable_self_contact:
+            self._record_self_contact_peaks()
 
     def advance_microstep(self, dt, actions=None):
         from ..._core import SimulationMicrostepResult
@@ -324,8 +439,15 @@ class NewtonVBDProvider:
         if reset_mask is not None and not bool(np.asarray(reset_mask).reshape(-1)[0]):
             return
         wp = self.wp
+        # Restore graph-0 (state_in, state_out) parity before resetting both states so
+        # subsequent microstep 0 always reads from self.state and writes to self.next_state.
+        self.state, self.next_state = self._initial_states
         self.solver.reset(self.state)
         self.solver.reset(self.next_state)
+        if hasattr(self.pipeline, "reset_contact_matching"):
+            self.pipeline.reset_contact_matching()
+        if self.solver.particle_enable_self_contact and self.model.tri_count > 0:
+            self.solver.rebuild_bvh(self.state)
         self.microsteps = self.tick = 0
         self._targets.fill(0.)
         self.requested_targets.assign(self._targets)
@@ -333,10 +455,26 @@ class NewtonVBDProvider:
         self.control.joint_target_qd.zero_()
         self.control.joint_f.zero_()
         self.limited_targets.zero_()
+        if self.compiler.joints:
+            wp.launch(self.kernels.restore_joint_drive_gains, len(self.compiler.joints),
+                      [self.joint_dofs, self.joint_gains, self.model.joint_target_ke, self.model.joint_target_kd],
+                      device=self.model.device)
         for value in (self.nodal_force, self.soft_drive,
                       self.particle_external, self.body_external, self.body_drive, self.surface_velocity, self.surface_active,
-                      self.contact_force, self.contact_position):
+                      self.contact_force, self.contact_position,
+                      self.peak_contact_counts, self.peak_self_contact_counts, self.self_contact_overflow):
             value.zero_()
+        for attr in ("body_body_contact_counts", "body_body_contact_overflow_max",
+                     "body_particle_contact_counts", "body_particle_contact_overflow_max"):
+            arr = getattr(self.solver, attr, None)
+            if arr is not None:
+                arr.zero_()
+        if self.solver.particle_enable_self_contact:
+            info = self._self_contact_info()
+            for kind in ("vertex_colliding_triangles", "triangle_colliding_vertices", "edge_colliding_edges"):
+                counts = getattr(info, kind + "_count", None)
+                if counts is not None:
+                    counts.zero_()
         self.contacts.soft_contact_count.zero_()
         self.contacts.rigid_contact_count.zero_()
         self.minimum_tet_volume.fill_(1.)
@@ -380,27 +518,136 @@ class NewtonVBDProvider:
             raise RuntimeError("Newton VBD tetrahedron inversion; reset required")
         return output
 
+    def capacity_usage(self) -> dict[str, dict[str, int | bool]]:
+        """Return current and since-reset peak contact buffer usage and overflow flags."""
+        self._require_open()
+        peaks = self.peak_contact_counts.numpy()
+        cur_rigid = int(self.contacts.rigid_contact_count.numpy()[0])
+        peak_rigid = max(cur_rigid, int(peaks[0]))
+        cur_soft = int(self.contacts.soft_contact_count.numpy()[0])
+        peak_soft = max(cur_soft, int(peaks[1]))
+
+        bb_cap = int(getattr(self.solver, "body_body_contact_buffer_pre_alloc", 0)) if self.model.body_count else 0
+        cur_bb = 0
+        if bb_cap > 0:
+            bb_counts = getattr(self.solver, "body_body_contact_counts", None)
+            bb_ovf = getattr(self.solver, "body_body_contact_overflow_max", None)
+            if bb_counts is not None and bb_counts.size:
+                cur_bb = max(cur_bb, int(bb_counts.numpy().max()))
+            if bb_ovf is not None:
+                cur_bb = max(cur_bb, int(bb_ovf.numpy()[0]))
+        peak_bb = max(cur_bb, int(peaks[2])) if bb_cap > 0 else 0
+
+        bp_cap = self.config.body_particle_contact_capacity if (self.model.body_count and self.model.particle_count) else 0
+        cur_bp = 0
+        if bp_cap > 0:
+            bp_counts = getattr(self.solver, "body_particle_contact_counts", None)
+            bp_ovf = getattr(self.solver, "body_particle_contact_overflow_max", None)
+            if bp_counts is not None and bp_counts.size:
+                cur_bp = max(cur_bp, int(bp_counts.numpy().max()))
+            if bp_ovf is not None:
+                cur_bp = max(cur_bp, int(bp_ovf.numpy()[0]))
+        peak_bp = max(cur_bp, int(peaks[3])) if bp_cap > 0 else 0
+
+        usage: dict[str, dict[str, int | bool]] = {
+            "rigid_contacts": {
+                "current": cur_rigid,
+                "peak": peak_rigid,
+                "capacity": self.config.rigid_contact_capacity,
+                "overflowed": peak_rigid >= self.config.rigid_contact_capacity,
+            },
+            "soft_contacts": {
+                "current": cur_soft,
+                "peak": peak_soft,
+                "capacity": self.config.soft_contact_capacity,
+                "overflowed": peak_soft >= self.config.soft_contact_capacity,
+            },
+            "body_body_contacts": {
+                "current_max": cur_bb,
+                "peak_max": peak_bb,
+                "capacity": bb_cap,
+                "overflowed": bb_cap > 0 and peak_bb > bb_cap,
+            },
+            "body_particle_contacts": {
+                "current_max": cur_bp,
+                "peak_max": peak_bp,
+                "capacity": bp_cap,
+                "overflowed": bp_cap > 0 and peak_bp > bp_cap,
+            },
+        }
+
+        self_peaks = self.peak_self_contact_counts.numpy()
+        self_ovf = self.self_contact_overflow.numpy()
+        info = self._self_contact_info() if self.solver.particle_enable_self_contact else None
+        for slot, kind in ((0, "vertex_colliding_triangles"),
+                           (1, "triangle_colliding_vertices"),
+                           (2, "edge_colliding_edges")):
+            counts_arr = getattr(info, kind + "_count", None) if info is not None else None
+            caps_arr = getattr(info, kind + "_buffer_sizes", None) if info is not None else None
+            if counts_arr is None or caps_arr is None or counts_arr.size == 0:
+                usage[kind] = {"current_max": 0, "peak_max": 0, "capacity": 0, "overflowed": False}
+                continue
+            counts_np = counts_arr.numpy()
+            caps_np = caps_arr.numpy()
+            cur_max = int(counts_np.max())
+            peak_max = max(cur_max, int(self_peaks[slot]))
+            cap_max = int(caps_np.max())
+            overflowed = bool(int(self_ovf[slot]) > 0 or np.any(counts_np > caps_np))
+            usage[kind] = {
+                "current_max": cur_max,
+                "peak_max": peak_max,
+                "capacity": cap_max,
+                "overflowed": overflowed,
+            }
+        return usage
+
     def _check_capacity(self):
-        for name, array, capacity in (("soft", self.contacts.soft_contact_count, self.config.soft_contact_capacity),
-                                      ("rigid", self.contacts.rigid_contact_count, self.config.rigid_contact_capacity)):
-            if int(array.numpy()[0]) >= capacity:
-                raise RuntimeError(f"Newton VBD {name} contact capacity exhausted ({capacity}); increase capacity")
+        peaks = self.peak_contact_counts.numpy()
+        cur_soft = int(self.contacts.soft_contact_count.numpy()[0])
+        if max(cur_soft, int(peaks[1])) >= self.config.soft_contact_capacity:
+            raise RuntimeError(
+                f"Newton VBD soft contact capacity exhausted ({self.config.soft_contact_capacity}); increase capacity"
+            )
+        cur_rigid = int(self.contacts.rigid_contact_count.numpy()[0])
+        if max(cur_rigid, int(peaks[0])) >= self.config.rigid_contact_capacity:
+            raise RuntimeError(
+                f"Newton VBD rigid contact capacity exhausted ({self.config.rigid_contact_capacity}); increase capacity"
+            )
+        if self.model.body_count:
+            bb_cap = int(getattr(self.solver, "body_body_contact_buffer_pre_alloc", 0))
+            if bb_cap > 0:
+                bb_ovf = getattr(self.solver, "body_body_contact_overflow_max", None)
+                bb_counts = getattr(self.solver, "body_body_contact_counts", None)
+                cur_bb = max(
+                    int(bb_ovf.numpy()[0]) if bb_ovf is not None else 0,
+                    int(bb_counts.numpy().max()) if (bb_counts is not None and bb_counts.size) else 0,
+                )
+                if max(cur_bb, int(peaks[2])) > bb_cap:
+                    raise RuntimeError("Newton VBD per-body rigid contact capacity exhausted")
         if self.model.body_count and self.model.particle_count:
-            counts = self.solver.body_particle_contact_counts.numpy()
-            if counts.size and counts.max() > self.config.body_particle_contact_capacity:
-                raise RuntimeError("Newton VBD per-body soft contact capacity exhausted; increase body_particle_contact_capacity")
-        if self.config.self_contact and self.model.particle_count:
-            if self.config.rigid_soft_dat:
-                info = self.pipeline._soft_self_contact_detector.collision_info
-            else:
-                info = self.solver.trimesh_collision_detector.collision_info
-            for kind in ("vertex_colliding_triangles", "triangle_colliding_vertices", "edge_colliding_edges"):
-                counts = getattr(info, kind + "_count")
-                if counts is None:
+            bp_ovf = getattr(self.solver, "body_particle_contact_overflow_max", None)
+            bp_counts = getattr(self.solver, "body_particle_contact_counts", None)
+            cur_bp = max(
+                int(bp_ovf.numpy()[0]) if bp_ovf is not None else 0,
+                int(bp_counts.numpy().max()) if (bp_counts is not None and bp_counts.size) else 0,
+            )
+            if max(cur_bp, int(peaks[3])) > self.config.body_particle_contact_capacity:
+                raise RuntimeError(
+                    "Newton VBD per-body soft contact capacity exhausted; increase body_particle_contact_capacity"
+                )
+        if self.solver.particle_enable_self_contact:
+            self_ovf = self.self_contact_overflow.numpy()
+            info = self._self_contact_info()
+            for slot, kind in ((0, "vertex_colliding_triangles"),
+                               (1, "triangle_colliding_vertices"),
+                               (2, "edge_colliding_edges")):
+                if int(self_ovf[slot]) > 0:
+                    raise RuntimeError(f"Newton VBD {kind} capacity exhausted; rebuild with larger self-contact buffers")
+                counts = getattr(info, kind + "_count", None)
+                caps = getattr(info, kind + "_buffer_sizes", None)
+                if counts is None or caps is None:
                     continue  # This SDK solve path does not allocate the inverse adjacency.
-                count = counts.numpy()
-                capacity = getattr(info, kind + "_buffer_sizes").numpy()
-                if np.any(count > capacity):
+                if counts.size > 0 and np.any(counts.numpy() > caps.numpy()):
                     raise RuntimeError(f"Newton VBD {kind} capacity exhausted; rebuild with larger self-contact buffers")
 
     @property
@@ -470,5 +717,22 @@ class NewtonVBDProvider:
     def close(self):
         if self.closed:
             return
-        self.wp.synchronize_device(self.model.device)
+        if self.model is not None:
+            self.wp.synchronize_device(self.model.device)
         self.closed = True
+        self.graphs.clear()
+        self.graph_states.clear()
+        self._initial_states = None
+        if self.compiler is not None:
+            self.compiler.meshes.clear()
+            self.compiler.model = None
+            self.compiler.builder = None
+        for attr in ("solver", "pipeline", "contacts", "state", "next_state", "control", "model",
+                     "body_previous", "contact_force", "contact_position", "nodal_force",
+                     "minimum_tet_volume", "maximum_soft_penetration", "soft_drive",
+                     "particle_external", "body_external", "body_drive",
+                     "surface_velocity", "surface_active", "damping",
+                     "requested_targets", "joint_q_indices", "joint_dofs", "joint_kinds",
+                     "joint_gains", "joint_limits", "limited_targets", "rigid_contact_output",
+                     "peak_contact_counts", "peak_self_contact_counts", "self_contact_overflow"):
+            setattr(self, attr, None)
