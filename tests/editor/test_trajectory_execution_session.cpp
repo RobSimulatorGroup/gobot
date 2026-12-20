@@ -1247,6 +1247,7 @@ TEST(TestTrajectoryExecutionSession, RuntimePhysicsProcessMutationsCancelCurrent
         ClearCallback,
         ReplaceCallback,
         ChangeFixedDt,
+        ClearCancelAndRecursiveStep,
     };
     struct ProbeCase {
         ProbeMutation mutation;
@@ -1266,6 +1267,10 @@ TEST(TestTrajectoryExecutionSession, RuntimePhysicsProcessMutationsCancelCurrent
             {ProbeMutation::ChangeFixedDt, true, false, "change_dt_async_realtime"},
             {ProbeMutation::ChangeFixedDt, false, true, "change_dt_sync_single_step"},
             {ProbeMutation::ChangeFixedDt, true, true, "change_dt_async_single_step"},
+            {ProbeMutation::ClearCancelAndRecursiveStep, false, false, "recursive_step_sync_realtime"},
+            {ProbeMutation::ClearCancelAndRecursiveStep, true, false, "recursive_step_async_realtime"},
+            {ProbeMutation::ClearCancelAndRecursiveStep, false, true, "recursive_step_sync_single_step"},
+            {ProbeMutation::ClearCancelAndRecursiveStep, true, true, "recursive_step_async_single_step"},
     };
 
     for (const ProbeCase& tc : cases) {
@@ -1322,6 +1327,8 @@ TEST(TestTrajectoryExecutionSession, RuntimePhysicsProcessMutationsCancelCurrent
         probe->SetName("RuntimeMutationProbe");
         probe->SetPhysicsProcess(true);
         int external_cb_calls = 0;
+        bool recursive_step_accepted = false;
+        int recursive_advance_steps = 0;
         probe->on_physics_process = [&]() {
             if (auto* rt_scene = h.simulation.GetRuntimeScene(); rt_scene != nullptr && rt_scene->IsValid()) {
                 // Queue a rogue command before mutating to ensure async DiscardCommands drops it cleanly.
@@ -1337,6 +1344,12 @@ TEST(TestTrajectoryExecutionSession, RuntimePhysicsProcessMutationsCancelCurrent
                     break;
                 case ProbeMutation::ChangeFixedDt:
                     h.simulation.SetFixedTimeStep(0.020);
+                    break;
+                case ProbeMutation::ClearCancelAndRecursiveStep:
+                    h.simulation.ClearFixedStepCompletedCallback();
+                    h.simulation.CancelCurrentFixedStep();
+                    recursive_step_accepted = h.simulation.RequestStep([](RealType) {});
+                    recursive_advance_steps = h.simulation.AdvanceRealtime(0.016, [](RealType) {});
                     break;
             }
         };
@@ -1360,6 +1373,8 @@ TEST(TestTrajectoryExecutionSession, RuntimePhysicsProcessMutationsCancelCurrent
         }
 
         EXPECT_EQ(probe->physics_calls, 1);
+        EXPECT_FALSE(recursive_step_accepted);
+        EXPECT_EQ(recursive_advance_steps, 0);
         EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Faulted);
         EXPECT_EQ(exec->GetAbortReason(), TrajectoryExecutionAbortReason::ExternalSessionInterrupted);
         EXPECT_TRUE(h.simulation.IsPaused());

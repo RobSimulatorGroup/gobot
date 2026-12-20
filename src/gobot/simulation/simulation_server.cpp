@@ -27,6 +27,29 @@
 namespace gobot {
 namespace {
 
+struct PreStepDispatchGuard {
+    int& depth;
+    bool& cancelled;
+    bool previous_cancelled{false};
+
+    PreStepDispatchGuard(int& d, bool& c)
+        : depth(d), cancelled(c), previous_cancelled(c) {
+        ++depth;
+        if (depth == 1) {
+            cancelled = false;
+        }
+    }
+
+    ~PreStepDispatchGuard() {
+        --depth;
+        if (depth == 0) {
+            cancelled = false;
+        } else {
+            cancelled = previous_cancelled || cancelled;
+        }
+    }
+};
+
 const PhysicsRobotSnapshot* FindRobotSnapshot(const PhysicsSceneSnapshot& snapshot,
                                               std::size_t robot_index,
                                               const std::string& robot_name) {
@@ -1022,6 +1045,10 @@ bool SimulationServer::StepOnce(const FixedStepCallback& fixed_step_callback) {
         SetLastError("Cannot recursively step simulation from inside a fixed-step completed callback.");
         return false;
     }
+    if (pre_step_callback_dispatch_depth_ > 0) {
+        SetLastError("Cannot recursively step simulation from inside a pre-step fixed-step callback.");
+        return false;
+    }
     if (dynamic_pointer_cast<QueuedPhysicsWorld>(world_).IsValid() ||
         (external_driver_.IsValid() && external_driver_->IsAsynchronous())) {
         SetLastError("Use RequestStep for asynchronous playback; StepOnce remains a synchronous headless API.");
@@ -1070,6 +1097,10 @@ int SimulationServer::Step(RealType delta_time) {
 int SimulationServer::Step(RealType delta_time, const FixedStepCallback& fixed_step_callback) {
     if (completed_callback_dispatch_depth_ > 0) {
         SetLastError("Cannot recursively step simulation from inside a fixed-step completed callback.");
+        return 0;
+    }
+    if (pre_step_callback_dispatch_depth_ > 0) {
+        SetLastError("Cannot recursively step simulation from inside a pre-step fixed-step callback.");
         return 0;
     }
     if (dynamic_pointer_cast<QueuedPhysicsWorld>(world_).IsValid() ||
@@ -1217,6 +1248,10 @@ int SimulationServer::PollWorker() {
         SetLastError("Cannot recursively poll simulation worker from inside a fixed-step completed callback.");
         return 0;
     }
+    if (pre_step_callback_dispatch_depth_ > 0) {
+        SetLastError("Cannot recursively poll simulation worker from inside a pre-step fixed-step callback.");
+        return 0;
+    }
     if (external_driver_.IsValid() && external_driver_->IsAsynchronous()) return PollExternalWorker();
     if (!worker_) return 0;
     auto completion = worker_->Poll();
@@ -1274,6 +1309,10 @@ int SimulationServer::PollWorker() {
 int SimulationServer::PollExternalWorker() {
     if (completed_callback_dispatch_depth_ > 0) {
         SetLastError("Cannot recursively poll external simulation worker from inside a fixed-step completed callback.");
+        return 0;
+    }
+    if (pre_step_callback_dispatch_depth_ > 0) {
+        SetLastError("Cannot recursively poll external simulation worker from inside a pre-step fixed-step callback.");
         return 0;
     }
     const auto driver = external_driver_;
@@ -1358,6 +1397,10 @@ int SimulationServer::AdvanceRealtime(RealType delta_time, const FixedStepCallba
         SetLastError("Cannot recursively advance simulation from inside a fixed-step completed callback.");
         return 0;
     }
+    if (pre_step_callback_dispatch_depth_ > 0) {
+        SetLastError("Cannot recursively advance simulation from inside a pre-step fixed-step callback.");
+        return 0;
+    }
     const bool external_async = external_driver_.IsValid() && external_driver_->IsAsynchronous();
     if (!dynamic_pointer_cast<QueuedPhysicsWorld>(world_).IsValid() && !external_async) return Step(delta_time, callback);
     const auto epoch = session_clock_epoch_;
@@ -1384,20 +1427,10 @@ bool SimulationServer::RequestStep(const FixedStepCallback& callback) {
         SetLastError("Cannot recursively request a simulation step from inside a fixed-step completed callback.");
         return false;
     }
-    struct PreStepDispatchGuard {
-        int& depth;
-        bool& cancelled;
-        PreStepDispatchGuard(int& d, bool& c) : depth(d), cancelled(c) {
-            ++depth;
-            cancelled = false;
-        }
-        ~PreStepDispatchGuard() {
-            --depth;
-            if (depth == 0) {
-                cancelled = false;
-            }
-        }
-    };
+    if (pre_step_callback_dispatch_depth_ > 0) {
+        SetLastError("Cannot recursively request a simulation step from inside a pre-step fixed-step callback.");
+        return false;
+    }
     if (external_driver_.IsValid() && external_driver_->IsAsynchronous()) {
         const auto driver = external_driver_;
         const auto token = external_session_token_;
@@ -1780,20 +1813,7 @@ SimulationServer::FixedStepResult SimulationServer::StepFixed(
         GOBOT_PROFILE_ZONE("SimulationServer::FixedStepCallback");
         bool step_cancelled = false;
         {
-            struct PreStepDispatchGuard {
-                int& depth;
-                bool& cancelled;
-                PreStepDispatchGuard(int& d, bool& c) : depth(d), cancelled(c) {
-                    ++depth;
-                    cancelled = false;
-                }
-                ~PreStepDispatchGuard() {
-                    --depth;
-                    if (depth == 0) {
-                        cancelled = false;
-                    }
-                }
-            } pre_guard(pre_step_callback_dispatch_depth_, cancel_pending_fixed_step_);
+            PreStepDispatchGuard pre_guard(pre_step_callback_dispatch_depth_, cancel_pending_fixed_step_);
             (*fixed_step_callback)(fixed_delta);
             step_cancelled = cancel_pending_fixed_step_;
         }
