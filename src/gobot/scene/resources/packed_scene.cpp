@@ -189,21 +189,7 @@ bool ApplyNodeProperties(
             continue;
         }
 
-        Variant value_to_apply = property.value;
-        if (property.name == "groups") {
-            Variant accepted_groups;
-            if (!node->ValidatePropertyValue(property.name, property.value, &accepted_groups)) {
-                if (failed_property_name != nullptr) {
-                    *failed_property_name = property.name;
-                }
-                return false;
-            }
-            if (accepted_groups.is_valid()) {
-                value_to_apply = std::move(accepted_groups);
-            }
-        }
-
-        if (!node->Set(property.name, value_to_apply)) {
+        if (!node->Set(property.name, property.value)) {
             if (failed_property_name != nullptr) {
                 *failed_property_name = property.name;
             }

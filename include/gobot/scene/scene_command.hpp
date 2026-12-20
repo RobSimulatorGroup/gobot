@@ -477,6 +477,39 @@ private:
     std::vector<Node::FlattenNodeSnapshot> snapshots_;
 };
 
+class GOBOT_EXPORT ModifyNodeGroupCommand : public SceneCommand {
+public:
+    enum class Operation {
+        Add,
+        Remove,
+    };
+
+    ModifyNodeGroupCommand(ObjectID node_id,
+                           Operation operation,
+                           std::string group,
+                           std::string display_name = {});
+    ~ModifyNodeGroupCommand() override;
+
+    bool Do() override;
+    bool Undo() override;
+    bool Rollback() override;
+    std::string GetName() const override;
+    [[nodiscard]] bool CanMergeWith(const SceneCommand& next) const override;
+    bool MergeWith(const SceneCommand& next) override;
+    bool AffectsSceneDirtyState() const override;
+    [[nodiscard]] bool DidLastFailureMutateScene() const override;
+    void CollectReferencedPackedScenes(std::vector<Ref<PackedScene>>* out_scenes) const override;
+
+private:
+    ObjectID node_id_;
+    Operation operation_{Operation::Add};
+    std::string group_;
+    std::string display_name_;
+    bool executed_{false};
+    bool is_noop_{false};
+    std::unique_ptr<SetNodePropertyCommand> inner_command_;
+};
+
 GOBOT_EXPORT std::unique_ptr<SceneCommand> MakeAddNodeToGroupCommand(
         const Node* node,
         std::string_view group);

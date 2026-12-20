@@ -5958,3 +5958,165 @@ TEST_F(TestSceneCommand, p3_2b_group_commands_undo_redo_runtime_preservation_fla
     tree->Finalize();
     Object::Delete(tree);
 }
+
+TEST_F(TestSceneCommand, p3_2b_compound_group_commands_read_live_state_and_preserve_undo_redo) {
+    using namespace gobot;
+    auto* tree = Object::New<SceneTree>();
+    tree->Initialize();
+    auto* world = Object::New<Node3D>();
+    world->SetName("World");
+    tree->GetRoot()->AddChild(world);
+
+    // 1. Sequential adds on the same node pre-created into a CompoundSceneCommand must accumulate.
+    auto* unit = Object::New<Node3D>();
+    unit->SetName("Unit");
+    world->AddChild(unit);
+    ASSERT_TRUE(unit->AddToGroup("original", true));
+    ASSERT_TRUE(unit->AddToGroup("a", false)); // runtime membership promoted during compound
+
+    SceneCommandStack stack;
+    stack.MarkClean();
+    {
+        std::vector<std::unique_ptr<SceneCommand>> commands;
+        commands.push_back(MakeAddNodeToGroupCommand(unit, "a"));
+        commands.push_back(MakeAddNodeToGroupCommand(unit, "b"));
+        ASSERT_NE(commands[0], nullptr);
+        ASSERT_NE(commands[1], nullptr);
+        ASSERT_TRUE(stack.Execute(std::make_unique<CompoundSceneCommand>("Add Groups", std::move(commands))));
+    }
+    EXPECT_EQ(unit->GetPersistentGroups(), (std::vector<std::string>{"a", "b", "original"}));
+    EXPECT_TRUE(tree->HasGroup("a"));
+    EXPECT_TRUE(tree->HasGroup("b"));
+    EXPECT_TRUE(tree->HasGroup("original"));
+    EXPECT_TRUE(unit->IsInPersistentGroup("a"));
+    EXPECT_TRUE(unit->IsInRuntimeGroup("a"));
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(unit->GetPersistentGroups(), (std::vector<std::string>{"original"}));
+    EXPECT_FALSE(unit->IsInPersistentGroup("a"));
+    EXPECT_TRUE(unit->IsInRuntimeGroup("a"));
+    EXPECT_TRUE(tree->HasGroup("a")); // preserved via runtime bit
+    EXPECT_FALSE(tree->HasGroup("b"));
+
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_EQ(unit->GetPersistentGroups(), (std::vector<std::string>{"a", "b", "original"}));
+    EXPECT_TRUE(unit->IsInPersistentGroup("a"));
+    EXPECT_TRUE(unit->IsInRuntimeGroup("a"));
+    EXPECT_TRUE(tree->HasGroup("b"));
+
+    // 2. Sequential removes on the same node in a CompoundSceneCommand must both take effect.
+    {
+        std::vector<std::unique_ptr<SceneCommand>> commands;
+        commands.push_back(MakeRemoveNodeFromGroupCommand(unit, "a"));
+        commands.push_back(MakeRemoveNodeFromGroupCommand(unit, "b"));
+        ASSERT_TRUE(stack.Execute(std::make_unique<CompoundSceneCommand>("Remove Groups", std::move(commands))));
+    }
+    EXPECT_EQ(unit->GetPersistentGroups(), (std::vector<std::string>{"original"}));
+    EXPECT_FALSE(unit->IsInPersistentGroup("a"));
+    EXPECT_TRUE(unit->IsInRuntimeGroup("a"));
+    EXPECT_FALSE(tree->HasGroup("b"));
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(unit->GetPersistentGroups(), (std::vector<std::string>{"a", "b", "original"}));
+    EXPECT_TRUE(unit->IsInRuntimeGroup("a"));
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_EQ(unit->GetPersistentGroups(), (std::vector<std::string>{"original"}));
+
+    // 3. Mixed add/remove (including duplicate no-ops & add-then-remove) on the same node in a compound.
+    {
+        std::vector<std::unique_ptr<SceneCommand>> commands;
+        commands.push_back(MakeRemoveNodeFromGroupCommand(unit, "original"));
+        commands.push_back(MakeAddNodeToGroupCommand(unit, "c"));
+        commands.push_back(MakeAddNodeToGroupCommand(unit, "c")); // duplicate becomes deterministic no-op
+        commands.push_back(std::make_unique<ModifyNodeGroupCommand>(
+                unit->GetInstanceId(), ModifyNodeGroupCommand::Operation::Add, "transient"));
+        commands.push_back(std::make_unique<ModifyNodeGroupCommand>(
+                unit->GetInstanceId(), ModifyNodeGroupCommand::Operation::Remove, "transient"));
+        commands.push_back(MakeAddNodeToGroupCommand(unit, "d"));
+        ASSERT_TRUE(stack.Execute(std::make_unique<CompoundSceneCommand>("Mixed Groups", std::move(commands))));
+    }
+    EXPECT_EQ(unit->GetPersistentGroups(), (std::vector<std::string>{"c", "d"}));
+    EXPECT_FALSE(tree->HasGroup("original"));
+    EXPECT_FALSE(tree->HasGroup("transient"));
+    EXPECT_TRUE(tree->HasGroup("c"));
+    EXPECT_TRUE(tree->HasGroup("d"));
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(unit->GetPersistentGroups(), (std::vector<std::string>{"original"}));
+    EXPECT_TRUE(tree->HasGroup("original"));
+    EXPECT_FALSE(tree->HasGroup("c"));
+    EXPECT_FALSE(tree->HasGroup("d"));
+
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_EQ(unit->GetPersistentGroups(), (std::vector<std::string>{"c", "d"}));
+
+    // 4. External mutation between command creation and first Do() is preserved, not overwritten.
+    auto deferred_add = MakeAddNodeToGroupCommand(unit, "late");
+    ASSERT_NE(deferred_add, nullptr);
+    ASSERT_TRUE(unit->AddToGroup("external", true));
+    ASSERT_TRUE(stack.Execute(std::move(deferred_add)));
+    EXPECT_EQ(unit->GetPersistentGroups(), (std::vector<std::string>{"c", "d", "external", "late"}));
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(unit->GetPersistentGroups(), (std::vector<std::string>{"c", "d", "external"}));
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_EQ(unit->GetPersistentGroups(), (std::vector<std::string>{"c", "d", "external", "late"}));
+
+    // 5. Failed sub-command inside CompoundSceneCommand rolls back earlier ModifyNodeGroupCommand cleanly.
+    {
+        std::vector<std::unique_ptr<SceneCommand>> commands;
+        commands.push_back(MakeAddNodeToGroupCommand(unit, "rolled_back"));
+        commands.push_back(std::make_unique<ModifyNodeGroupCommand>(
+                unit->GetInstanceId(), ModifyNodeGroupCommand::Operation::Add, " invalid"));
+        LOG_OFF;
+        EXPECT_FALSE(stack.Execute(std::make_unique<CompoundSceneCommand>("Fail Compound", std::move(commands))));
+        LOG_ON;
+    }
+    EXPECT_EQ(unit->GetPersistentGroups(), (std::vector<std::string>{"c", "d", "external", "late"}));
+    EXPECT_FALSE(tree->HasGroup("rolled_back"));
+
+    // 6. Scene instance node: compound removes & adds author clean overrides, Undo restores inheritance,
+    //    and Redo deterministically restores the exact override state.
+    auto* prefab_src = Object::New<Node3D>();
+    prefab_src->SetName("Prefab");
+    ASSERT_TRUE(prefab_src->AddToGroup("src_a", true));
+    ASSERT_TRUE(prefab_src->AddToGroup("src_b", true));
+    auto prefab = MakeRef<PackedScene>();
+    ASSERT_TRUE(prefab->Pack(prefab_src));
+    Object::Delete(prefab_src);
+
+    auto* inst = Object::PointerCastTo<Node3D>(prefab->Instantiate());
+    ASSERT_NE(inst, nullptr);
+    inst->SetName("Inst");
+    inst->SetSceneInstance(prefab);
+    world->AddChild(inst);
+    ASSERT_TRUE(inst->AddToGroup("src_a", false)); // overlapping runtime flag
+
+    {
+        std::vector<std::unique_ptr<SceneCommand>> commands;
+        commands.push_back(MakeRemoveNodeFromGroupCommand(inst, "src_a"));
+        commands.push_back(MakeRemoveNodeFromGroupCommand(inst, "src_b"));
+        commands.push_back(MakeAddNodeToGroupCommand(inst, "inst_x"));
+        commands.push_back(MakeAddNodeToGroupCommand(inst, "inst_y"));
+        ASSERT_TRUE(stack.Execute(std::make_unique<CompoundSceneCommand>("Instance Groups", std::move(commands))));
+    }
+    EXPECT_TRUE(inst->HasPropertyOverride(NodePath("."), "groups"));
+    EXPECT_EQ(inst->GetPersistentGroups(), (std::vector<std::string>{"inst_x", "inst_y"}));
+    EXPECT_TRUE(inst->IsInRuntimeGroup("src_a"));
+    EXPECT_FALSE(inst->IsInPersistentGroup("src_a"));
+    EXPECT_FALSE(tree->HasGroup("src_b"));
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_FALSE(inst->HasPropertyOverride(NodePath("."), "groups"));
+    EXPECT_EQ(inst->GetPersistentGroups(), (std::vector<std::string>{"src_a", "src_b"}));
+    EXPECT_TRUE(inst->IsInRuntimeGroup("src_a"));
+    EXPECT_TRUE(tree->HasGroup("src_b"));
+
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_TRUE(inst->HasPropertyOverride(NodePath("."), "groups"));
+    EXPECT_EQ(inst->GetPersistentGroups(), (std::vector<std::string>{"inst_x", "inst_y"}));
+    EXPECT_TRUE(inst->IsInRuntimeGroup("src_a"));
+    EXPECT_FALSE(tree->HasGroup("src_b"));
+
+    tree->Finalize();
+    Object::Delete(tree);
+}
