@@ -37,6 +37,7 @@ class SceneTree;
 class PlanningSceneBridge;
 class InteractiveIKGhostSession;
 class MotionPlanningSession;
+class TrajectoryExecutionSession;
 class Robot3D;
 class WindowInterface;
 struct FlattenedExportReport;
@@ -124,6 +125,12 @@ public:
     InteractiveIKGhostSession* GetIKGhostSession() const { return ik_ghost_session_.get(); }
 
     MotionPlanningSession* GetMotionPlanningSession() const { return motion_planning_session_.get(); }
+
+    TrajectoryExecutionSession* GetTrajectoryExecutionSession() const {
+        return trajectory_execution_session_.get();
+    }
+
+    bool StartTrajectoryExecution();
 
     Robot3D* ResolvePlanningRobot(Node* scene_root) const;
 
@@ -348,6 +355,7 @@ private:
     std::unique_ptr<PlanningSceneBridge> planning_scene_bridge_;
     std::unique_ptr<InteractiveIKGhostSession> ik_ghost_session_;
     std::unique_ptr<MotionPlanningSession> motion_planning_session_;
+    std::unique_ptr<TrajectoryExecutionSession> trajectory_execution_session_;
     std::unique_ptr<ProjectHookRunner> project_hook_runner_;
 
     SceneFileDialogMode scene_file_dialog_mode_{SceneFileDialogMode::None};

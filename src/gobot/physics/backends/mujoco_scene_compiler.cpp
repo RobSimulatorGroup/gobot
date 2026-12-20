@@ -1019,6 +1019,7 @@ bool ModelBuilder::AddAuthoredRobotToSpec(void* parent_spec_ptr,
 
     std::unordered_map<std::string, mjsBody*> bodies;
     std::unordered_map<std::string, Affine3> body_global_transforms;
+    std::set<std::string> world_welded_links;
     for (const PhysicsLinkSnapshot& link : robot.links) {
         if (link.name.empty() || link.role == PhysicsLinkRole::VirtualRoot) {
             continue;
@@ -1062,6 +1063,15 @@ bool ModelBuilder::AddAuthoredRobotToSpec(void* parent_spec_ptr,
             AddJointToBody(body, *parent_joint, link.global_transform, prefix + parent_joint->name);
         }
 
+        const bool welded_to_world =
+                !robot.standalone_rigid_body &&
+                (parent_joint == nullptr ||
+                 (IsFixedMuJoCoJoint(*parent_joint) &&
+                  (parent_body == world || world_welded_links.contains(parent_joint->parent_link))));
+        if (welded_to_world) {
+            world_welded_links.insert(link.name);
+        }
+
         for (std::size_t shape_index = 0; shape_index < link.collision_shapes.size(); ++shape_index) {
             const PhysicsShapeSnapshot& shape = link.collision_shapes[shape_index];
             if (!shape.disabled && shape.type == PhysicsShapeType::Mesh && !shape.convex) {
@@ -1092,6 +1102,7 @@ bool ModelBuilder::AddAuthoredRobotToSpec(void* parent_spec_ptr,
         AddJointActuators(parent_spec, joint, prefix + joint.name);
     }
 
+    std::set<std::pair<std::string, std::string>> excluded_pairs;
     for (const auto& pair : robot.collision_exclusions) {
         if (pair[0] == pair[1] || !bodies.contains(pair[0]) || !bodies.contains(pair[1])) {
             SetLastError(fmt::format("Invalid collision exclusion in robot '{}': '{}' / '{}'.",
@@ -1105,6 +1116,37 @@ bool ModelBuilder::AddAuthoredRobotToSpec(void* parent_spec_ptr,
         }
         mjs_setString(exclusion->bodyname1, (prefix + pair[0]).c_str());
         mjs_setString(exclusion->bodyname2, (prefix + pair[1]).c_str());
+        excluded_pairs.insert(pair[0] < pair[1] ? std::make_pair(pair[0], pair[1])
+                                                : std::make_pair(pair[1], pair[0]));
+    }
+
+    // MuJoCo's built-in filterparent skips parent-child exclusion when the parent is welded to world
+    // (weldid == 0), causing fixed-base robots (e.g. Panda link0/link1) to self-collide at joint 1.
+    // Emit explicit body_id excludes ONLY for movable joints whose parent is welded to world so
+    // floating-base robots keep bit-for-bit identical MJCF artifacts and world obstacle contacts stay intact.
+    if (!world_welded_links.empty()) {
+        for (const PhysicsJointSnapshot& joint : robot.joints) {
+            if (IsFixedMuJoCoJoint(joint) ||
+                joint.parent_link.empty() || joint.child_link.empty() ||
+                joint.parent_link == joint.child_link ||
+                !world_welded_links.contains(joint.parent_link) ||
+                !bodies.contains(joint.child_link)) {
+                continue;
+            }
+            const auto canonical = joint.parent_link < joint.child_link
+                                           ? std::make_pair(joint.parent_link, joint.child_link)
+                                           : std::make_pair(joint.child_link, joint.parent_link);
+            if (!excluded_pairs.insert(canonical).second) {
+                continue;
+            }
+            mjsExclude* exclusion = mjs_addExclude(parent_spec);
+            if (!exclusion) {
+                SetLastError("MuJoCo failed to allocate a collision exclusion.");
+                return false;
+            }
+            mjs_setString(exclusion->bodyname1, (prefix + joint.parent_link).c_str());
+            mjs_setString(exclusion->bodyname2, (prefix + joint.child_link).c_str());
+        }
     }
 
     LOG_INFO("Added authored Gobot {} '{}' to MuJoCo spec with prefix '{}'.",

@@ -44,6 +44,7 @@
 #include "gobot/editor/motion_planning_session.hpp"
 #include "gobot/editor/planning_scene_bridge.hpp"
 #include "gobot/editor/scene_play_session.hpp"
+#include "gobot/editor/trajectory_execution_session.hpp"
 #include "gobot/scene/robot_3d.hpp"
 #include "gobot/main/engine_context.hpp"
 #include "gobot/main/main.hpp"
@@ -219,6 +220,7 @@ Editor::Editor(WindowInterface* host_window) {
     planning_scene_bridge_ = std::make_unique<PlanningSceneBridge>();
     ik_ghost_session_ = std::make_unique<InteractiveIKGhostSession>(planning_scene_bridge_.get());
     motion_planning_session_ = std::make_unique<MotionPlanningSession>(planning_scene_bridge_.get());
+    trajectory_execution_session_ = std::make_unique<TrajectoryExecutionSession>();
     BindEngineContextToEditedScene();
     python::SetActiveAppContext(engine_context_);
     python::PythonScriptRunner::SetSceneScriptContext(engine_context_);
@@ -256,6 +258,7 @@ Editor::Editor(WindowInterface* host_window) {
 
 Editor::~Editor() {
     project_hook_runner_.reset();
+    trajectory_execution_session_.reset();
     motion_planning_session_.reset();
     ik_ghost_session_.reset();
     planning_scene_bridge_.reset();
@@ -1589,6 +1592,13 @@ bool Editor::StartScenePlaySession(ScenePlayStartOptions options) {
     return true;
 }
 
+bool Editor::StartTrajectoryExecution() {
+    if (trajectory_execution_session_ == nullptr || motion_planning_session_ == nullptr) {
+        return false;
+    }
+    return trajectory_execution_session_->Start(this, motion_planning_session_.get());
+}
+
 bool Editor::PlayScene(ScenePlayStartOptions options) {
     SimulationServer* simulation = SimulationServer::HasInstance()
                                            ? SimulationServer::GetInstance()
@@ -1596,6 +1606,18 @@ bool Editor::PlayScene(ScenePlayStartOptions options) {
     if (simulation == nullptr || GetEditedSceneRoot() == nullptr) {
         RequestPlayError("Cannot play without an edited scene and Simulation Server.");
         return false;
+    }
+    if (trajectory_execution_session_ != nullptr) {
+        if (trajectory_execution_session_->IsInitializing()) {
+            (void)simulation->AdvanceRealtime(0.0);
+            (void)trajectory_execution_session_->PollInitialization();
+            return false;
+        }
+        const TrajectoryExecutionState exec_state = trajectory_execution_session_->GetState();
+        if (exec_state == TrajectoryExecutionState::Aborted ||
+            exec_state == TrajectoryExecutionState::Faulted) {
+            return false;
+        }
     }
     if (pending_deferred_play_reset_) {
         if (!FlushPendingPlayReset()) {
@@ -1664,6 +1686,9 @@ bool Editor::PauseScene() {
 }
 
 bool Editor::StopScene() {
+    if (trajectory_execution_session_ != nullptr) {
+        trajectory_execution_session_->OnPlaySessionStopped();
+    }
     if (SimulationServer::HasInstance()) {
         SimulationServer::GetInstance()->SetPaused(true);
         SimulationServer::GetInstance()->SetSyncSceneOnFixedStep(true);
@@ -1684,6 +1709,18 @@ bool Editor::StepScene() {
         (void)FlushPendingPlayReset();
         return false;
     }
+    if (trajectory_execution_session_ != nullptr) {
+        if (trajectory_execution_session_->IsInitializing()) {
+            (void)simulation->AdvanceRealtime(0.0);
+            (void)trajectory_execution_session_->PollInitialization();
+            return false;
+        }
+        const TrajectoryExecutionState exec_state = trajectory_execution_session_->GetState();
+        if (exec_state == TrajectoryExecutionState::Aborted ||
+            exec_state == TrajectoryExecutionState::Faulted) {
+            return false;
+        }
+    }
     if (!IsScenePlaySessionRunning() && !PlayScene()) {
         return false;
     }
@@ -1697,8 +1734,14 @@ bool Editor::StepScene() {
             ~PhysicsDispatchGuard() { --depth; }
         } guard(physics_dispatch_depth_);
         stepped = simulation->RequestStep([this](RealType fixed_delta) {
+            if (trajectory_execution_session_ != nullptr) {
+                trajectory_execution_session_->OnFixedStepPre(static_cast<double>(fixed_delta));
+            }
             NotifyScenePlaySessionPhysicsProcess(static_cast<double>(fixed_delta));
         });
+    }
+    if (trajectory_execution_session_ != nullptr) {
+        trajectory_execution_session_->SyncPostTickState();
     }
     if (pending_deferred_play_reset_) {
         return FlushPendingPlayReset();
@@ -1714,6 +1757,27 @@ int Editor::AdvancePlayPhysics(double delta_time) {
     SimulationServer* simulation = SimulationServer::HasInstance()
                                            ? SimulationServer::GetInstance()
                                            : nullptr;
+    if (trajectory_execution_session_ != nullptr) {
+        if (trajectory_execution_session_->IsInitializing()) {
+            if (simulation != nullptr && simulation->HasActiveSession()) {
+                (void)simulation->AdvanceRealtime(0.0);
+            }
+            (void)trajectory_execution_session_->PollInitialization();
+            if (trajectory_execution_session_->IsInitializing()) {
+                return 0;
+            }
+        } else {
+            const TrajectoryExecutionState exec_state = trajectory_execution_session_->GetState();
+            if (exec_state == TrajectoryExecutionState::Aborted ||
+                exec_state == TrajectoryExecutionState::Faulted) {
+                if (simulation != nullptr && simulation->HasActiveSession()) {
+                    simulation->SetPaused(true);
+                    (void)simulation->AdvanceRealtime(0.0);
+                }
+                return 0;
+            }
+        }
+    }
     const bool play_running = IsScenePlaySessionRunning();
     int steps = 0;
     if (simulation != nullptr && simulation->HasActiveSession()) {
@@ -1726,6 +1790,9 @@ int Editor::AdvancePlayPhysics(double delta_time) {
             steps = simulation->AdvanceRealtime(
                     static_cast<RealType>(delta_time),
                     [this](RealType fixed_delta) {
+                        if (trajectory_execution_session_ != nullptr) {
+                            trajectory_execution_session_->OnFixedStepPre(static_cast<double>(fixed_delta));
+                        }
                         NotifyScenePlaySessionPhysicsProcess(static_cast<double>(fixed_delta));
                     });
         } else {
@@ -1738,6 +1805,9 @@ int Editor::AdvancePlayPhysics(double delta_time) {
         steps = 1;
     }
 
+    if (trajectory_execution_session_ != nullptr) {
+        trajectory_execution_session_->SyncPostTickState();
+    }
     if (pending_deferred_play_reset_) {
         (void)FlushPendingPlayReset();
     }
@@ -1745,6 +1815,9 @@ int Editor::AdvancePlayPhysics(double delta_time) {
 }
 
 void Editor::StopScenePlaySession() {
+    if (trajectory_execution_session_ != nullptr) {
+        trajectory_execution_session_->OnPlaySessionStopped();
+    }
     const bool had_pending_deferred_reset = pending_deferred_play_reset_;
     std::vector<std::optional<NodePath>> saved_pending_reset_paths =
             std::move(pending_reset_selection_paths_);
@@ -1822,6 +1895,9 @@ ScenePlayResetResult Editor::ResetScenePlaySessionWithStatus() {
     }
     if (pending_deferred_play_reset_) {
         return ScenePlayResetResult::Deferred;
+    }
+    if (trajectory_execution_session_ != nullptr && trajectory_execution_session_->IsActive()) {
+        trajectory_execution_session_->OnPlaySessionStopped();
     }
 
     Node* old_runtime_root = scene_play_session_->GetRuntimeRoot();
@@ -2157,14 +2233,19 @@ Editor::PlayToolbarState Editor::GetPlayToolbarState() const {
     const bool has_scene = GetEditedSceneRoot() != nullptr;
     const bool reset_pending = HasPendingDeferredPlayReset();
     const bool worker_retiring = simulation != nullptr && simulation->IsWorkerRetiring();
+    const bool traj_blocks_stepping =
+            trajectory_execution_session_ != nullptr &&
+            (trajectory_execution_session_->IsInitializing() ||
+             trajectory_execution_session_->GetState() == TrajectoryExecutionState::Aborted ||
+             trajectory_execution_session_->GetState() == TrajectoryExecutionState::Faulted);
     const bool play_active = IsPlayActiveOrResetPending();
     const bool playing = simulation != nullptr && !simulation->IsPaused();
 
     PlayToolbarState state;
-    state.can_play = has_scene && !playing && !reset_pending && !worker_retiring;
-    state.can_pause = playing && !reset_pending && !worker_retiring;
+    state.can_play = has_scene && !playing && !reset_pending && !worker_retiring && !traj_blocks_stepping;
+    state.can_pause = playing && !reset_pending && !worker_retiring && !traj_blocks_stepping;
     state.can_stop = play_active;
-    state.can_step = has_scene && !reset_pending && !worker_retiring;
+    state.can_step = has_scene && !reset_pending && !worker_retiring && !traj_blocks_stepping;
     return state;
 }
 

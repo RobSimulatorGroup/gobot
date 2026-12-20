@@ -110,6 +110,7 @@ public:
                       const Robot3D* target_robot,
                       std::uint64_t scene_epoch,
                       std::uint64_t scene_change_version);
+    void InvalidateSyncCache() noexcept { has_sync_cache_ = false; }
 
     void SetExtraIgnoredPairs(std::vector<std::pair<std::string, std::string>> pairs);
     void SetDefaultDynamicLimits(double acceleration_limit,

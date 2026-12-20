@@ -1,0 +1,937 @@
+/*
+ * The gobot is a robot simulation platform.
+ * Copyright(c) 2021-2026, RobSimulatorGroup, Qiqi Wu<1258552199@qq.com>.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <gtest/gtest.h>
+
+#include "gobot/core/config/project_setting.hpp"
+#include "gobot/core/io/resource_loader.hpp"
+#include "gobot/core/object.hpp"
+#include "gobot/core/os/input.hpp"
+#include "gobot/core/types.hpp"
+#include "gobot/editor/editor.hpp"
+#include "gobot/editor/motion_planning_session.hpp"
+#include "gobot/editor/planning_scene_bridge.hpp"
+#include "gobot/editor/trajectory_execution_session.hpp"
+#include "gobot/main/engine_context.hpp"
+#include "gobot/physics/physics_server.hpp"
+#include "gobot/rendering/render_server.hpp"
+#include "gobot/scene/collision_shape_3d.hpp"
+#include "gobot/scene/joint_3d.hpp"
+#include "gobot/scene/link_3d.hpp"
+#include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/resources/box_shape_3d.hpp"
+#include "gobot/scene/resources/packed_scene.hpp"
+#include "gobot/scene/robot_3d.hpp"
+#include "gobot/scene/scene_command.hpp"
+#include "gobot/scene/scene_initializer.hpp"
+#include "gobot/scene/scene_tree.hpp"
+#include "gobot/simulation/simulation_scene.hpp"
+#include "gobot/simulation/simulation_server.hpp"
+#include "imgui.h"
+
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace gobot {
+namespace {
+
+void EnsureSceneInitialized() {
+    static const bool initialized = [] {
+        SceneInitializer::Init();
+        return true;
+    }();
+    (void)initialized;
+}
+
+Robot3D* FindFirstRobot(Node* node) {
+    if (node == nullptr) return nullptr;
+    if (auto* robot = Object::PointerCastTo<Robot3D>(node)) return robot;
+    for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+        if (auto* found = FindFirstRobot(node->GetChild(static_cast<int>(i)))) return found;
+    }
+    return nullptr;
+}
+
+Joint3D* FindJointByName(Node* node, const std::string& name) {
+    if (node == nullptr) return nullptr;
+    if (auto* joint = Object::PointerCastTo<Joint3D>(node); joint != nullptr && joint->GetName() == name) {
+        return joint;
+    }
+    for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+        if (auto* found = FindJointByName(node->GetChild(static_cast<int>(i)), name)) return found;
+    }
+    return nullptr;
+}
+
+void WaitForWorkerRetire(SimulationServer& simulation) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (simulation.IsWorkerRetiring() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+struct HeadlessEditorHarness {
+    ProjectSettings settings;
+    Input input;
+    RenderServer render_server;
+    SimulationServer simulation;
+    SceneTree* tree{nullptr};
+    Editor* editor{nullptr};
+
+    explicit HeadlessEditorHarness(bool async_stepping = false)
+        : simulation(PhysicsBackendType::Null, true) {
+        EnsureSceneInitialized();
+        setenv("PYTHONNOUSERSITE", "1", 1);
+        setenv("HOME", "/tmp/gobot-test-home", 1);
+        simulation.SetFixedTimeStep(1.0 / 60.0);
+        simulation.SetMaxSubSteps(8);
+        if (async_stepping) {
+            EXPECT_TRUE(simulation.SetAsyncSteppingEnabled(true));
+        }
+        tree = Object::New<SceneTree>();
+        tree->Initialize();
+        editor = Object::New<Editor>();
+        ImGui::GetIO().IniFilename = nullptr;
+        tree->GetRoot()->AddChild(editor);
+    }
+
+    ~HeadlessEditorHarness() {
+        if (editor != nullptr) {
+            editor->StopScene();
+        }
+        WaitForWorkerRetire(simulation);
+        if (tree != nullptr) {
+            tree->Finalize();
+            Object::Delete(tree);
+            tree = nullptr;
+            editor = nullptr;
+        }
+    }
+
+    bool LoadProjectScene(const std::filesystem::path& project_dir, const std::string& scene_res_path) {
+        if (!settings.SetProjectPath(project_dir.string())) {
+            return false;
+        }
+        if (!editor->OpenSceneFromPath(scene_res_path)) {
+            return false;
+        }
+        editor->ClearSceneDirty();
+        return editor->GetEditedSceneRoot() != nullptr;
+    }
+};
+
+Robot3D* BuildTwoDofArm(const std::string& name, JointDriveMode drive_mode, RealType effort_limit = 50.0) {
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName(name);
+
+    auto* base = Object::New<Link3D>();
+    base->SetName("base_link");
+    auto* base_col = Object::New<CollisionShape3D>();
+    base_col->SetName("base_col");
+    auto base_box = MakeRef<BoxShape3D>();
+    base_box->SetSize({0.14, 0.14, 0.08});
+    base_col->SetShape(base_box);
+    base->AddChild(base_col);
+    robot->AddChild(base);
+
+    auto* j1 = Object::New<Joint3D>();
+    j1->SetName("joint1");
+    j1->SetJointType(JointType::Revolute);
+    j1->SetParentLink("base_link");
+    j1->SetChildLink("link1");
+    j1->SetPosition({0.0, 0.0, 0.10});
+    j1->SetAxis({0.0, 1.0, 0.0});
+    j1->SetLowerLimit(-2.5);
+    j1->SetUpperLimit(2.5);
+    j1->SetVelocityLimit(3.0);
+    j1->SetEffortLimit(effort_limit);
+    j1->SetDriveMode(drive_mode);
+    if (drive_mode == JointDriveMode::Position) {
+        j1->SetDriveStiffness(200.0);
+        j1->SetDriveDamping(15.0);
+    }
+    base->AddChild(j1);
+
+    auto* link1 = Object::New<Link3D>();
+    link1->SetName("link1");
+    link1->SetHasInertial(true);
+    link1->SetMass(1.5);
+    link1->SetCenterOfMass({0.20, 0.0, 0.0});
+    link1->SetInertiaDiagonal({0.02, 0.05, 0.05});
+    auto* l1_col = Object::New<CollisionShape3D>();
+    l1_col->SetName("link1_col");
+    l1_col->SetPosition({0.20, 0.0, 0.0});
+    auto l1_box = MakeRef<BoxShape3D>();
+    l1_box->SetSize({0.36, 0.06, 0.06});
+    l1_col->SetShape(l1_box);
+    link1->AddChild(l1_col);
+    j1->AddChild(link1);
+
+    auto* j2 = Object::New<Joint3D>();
+    j2->SetName("joint2");
+    j2->SetJointType(JointType::Revolute);
+    j2->SetParentLink("link1");
+    j2->SetChildLink("link2");
+    j2->SetPosition({0.40, 0.0, 0.0});
+    j2->SetAxis({0.0, 1.0, 0.0});
+    j2->SetLowerLimit(-2.5);
+    j2->SetUpperLimit(2.5);
+    j2->SetVelocityLimit(3.0);
+    j2->SetEffortLimit(effort_limit);
+    j2->SetDriveMode(drive_mode);
+    if (drive_mode == JointDriveMode::Position) {
+        j2->SetDriveStiffness(200.0);
+        j2->SetDriveDamping(15.0);
+    }
+    link1->AddChild(j2);
+
+    auto* link2 = Object::New<Link3D>();
+    link2->SetName("link2");
+    link2->SetHasInertial(true);
+    link2->SetMass(1.0);
+    link2->SetCenterOfMass({0.18, 0.0, 0.0});
+    link2->SetInertiaDiagonal({0.015, 0.035, 0.035});
+    auto* l2_col = Object::New<CollisionShape3D>();
+    l2_col->SetName("link2_col");
+    l2_col->SetPosition({0.18, 0.0, 0.0});
+    auto l2_box = MakeRef<BoxShape3D>();
+    l2_box->SetSize({0.32, 0.05, 0.05});
+    l2_col->SetShape(l2_box);
+    link2->AddChild(l2_col);
+    j2->AddChild(link2);
+
+    return robot;
+}
+
+bool PlanSynchronously(Editor* editor,
+                       MotionPlanningSession* planning,
+                       const Eigen::VectorXd& q_start,
+                       const Eigen::VectorXd& q_goal,
+                       const MotionPlanningConfig& cfg) {
+    planning->SetConfig(cfg);
+    editor->UpdatePlanningSessions(0.0);
+    planning->SetStartJointPositions(q_start);
+    planning->SetGoalJointPositions(q_goal);
+    if (!planning->StartPlan()) {
+        return false;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (planning->GetStatus() == MotionPlanningStatus::Planning &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        editor->UpdatePlanningSessions(0.0);
+    }
+    return planning->GetStatus() == MotionPlanningStatus::Ready && planning->IsTrajectoryExecutable();
+}
+
+} // namespace
+
+TEST(TestTrajectoryExecutionSession, ReportsAvailabilityMatchingBuildConfig) {
+#if defined(GOBOT_HAS_PLANNING)
+    EXPECT_TRUE(TrajectoryExecutionSession::IsAvailable());
+#else
+    EXPECT_FALSE(TrajectoryExecutionSession::IsAvailable());
+    TrajectoryExecutionSession session;
+    EXPECT_FALSE(session.Start(nullptr, nullptr));
+    EXPECT_EQ(session.GetState(), TrajectoryExecutionState::Idle);
+#endif
+}
+
+#if defined(GOBOT_HAS_PLANNING)
+
+TEST(TestTrajectoryExecutionSession, PreExecutionGatesRejectStaleMovingStartMisalignedAndUnsupportedActuator) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    HeadlessEditorHarness h(/*async_stepping=*/false);
+    const std::filesystem::path tmp_dir =
+            std::filesystem::temp_directory_path() / "gobot_b3b_pre_exec_gates";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    ASSERT_TRUE(h.settings.SetProjectPath(tmp_dir.string()));
+
+    Node3D* edited_root = h.editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+    Robot3D* arm = BuildTwoDofArm("GateArm", JointDriveMode::Position);
+    edited_root->AddChild(arm);
+
+    auto* obstacle = Object::New<Node3D>();
+    obstacle->SetName("MovableBox");
+    obstacle->SetPosition({2.0, 0.0, 0.5});
+    auto* obs_col = Object::New<CollisionShape3D>();
+    obs_col->SetName("ObsShape");
+    auto obs_box = MakeRef<BoxShape3D>();
+    obs_box->SetSize({0.15, 0.15, 0.15});
+    obs_col->SetShape(obs_box);
+    obstacle->AddChild(obs_col);
+    edited_root->AddChild(obstacle);
+    h.editor->ClearSceneDirty();
+
+    MotionPlanningSession* planning = h.editor->GetMotionPlanningSession();
+    TrajectoryExecutionSession* exec = h.editor->GetTrajectoryExecutionSession();
+    ASSERT_NE(planning, nullptr);
+    ASSERT_NE(exec, nullptr);
+
+    MotionPlanningConfig plan_cfg = planning->GetConfig();
+    plan_cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+                               ? MotionPlanningRetimer::Toppra
+                               : MotionPlanningRetimer::Builtin;
+    plan_cfg.spline_order = 5;
+    plan_cfg.use_default_jerk_limit = true;
+    plan_cfg.default_jerk_limit = 60.0;
+    plan_cfg.waypoints = 10;
+
+    Eigen::VectorXd q_start(2);
+    q_start << 0.4, -0.3;
+    Eigen::VectorXd q_goal(2);
+    q_goal << -0.4, 0.3;
+    ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg))
+            << planning->GetDiagnostics().status_message;
+
+    // 1. reset_robot_to_start=false with misaligned robot (at 0,0 vs start 0.4,-0.3) -> rejected.
+    TrajectoryExecutionConfig cfg;
+    cfg.reset_robot_to_start = false;
+    cfg.start_alignment_tolerance_rad = 0.05;
+    exec->SetConfig(cfg);
+    EXPECT_FALSE(exec->Start(h.editor, planning));
+    EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+    EXPECT_FALSE(h.editor->IsPlayActiveOrResetPending());
+    EXPECT_NE(exec->GetLastError().find("deviates from trajectory start"), std::string::npos);
+
+    // 2. Stale trajectory after out-of-band obstacle movement -> rejected before entering Play.
+    cfg.reset_robot_to_start = true;
+    exec->SetConfig(cfg);
+    obstacle->SetPosition({1.8, 0.2, 0.5});
+    EXPECT_FALSE(exec->Start(h.editor, planning));
+    EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+    EXPECT_EQ(planning->GetStatus(), MotionPlanningStatus::Stale);
+    EXPECT_FALSE(h.editor->IsPlayActiveOrResetPending());
+    EXPECT_EQ(h.simulation.GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_NEAR(h.simulation.GetFixedTimeStep(), 1.0 / 60.0, 1e-9);
+
+    // Re-plan cleanly on updated obstacle pose.
+    ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg));
+
+    // 3. Moving-start imported trajectory (v(0) != 0) -> rejected cleanly.
+    const std::filesystem::path moving_path = tmp_dir / "moving_start.gtraj.json";
+    {
+        std::ofstream out(moving_path);
+        ASSERT_TRUE(out.good());
+        out << R"JSON({
+          "schema_version": 1,
+          "format": "gobot.trajectory",
+          "robot_name": "GateArm",
+          "joint_names": ["joint1", "joint2"],
+          "spline_order": 3,
+          "dt": null,
+          "times": [0.0, 0.5, 1.0],
+          "positions": [[0.4, -0.3], [0.0, 0.0], [-0.4, 0.3]],
+          "velocities": [[0.5, 0.0], [-0.8, 0.6], [0.0, 0.0]],
+          "accelerations": [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],
+          "metadata": {}
+        })JSON";
+    }
+    std::string import_err;
+    ASSERT_TRUE(planning->ImportTrajectoryFromJsonFile(moving_path.string(), &import_err)) << import_err;
+    EXPECT_FALSE(planning->IsTrajectoryExecutable());
+    EXPECT_FALSE(exec->Start(h.editor, planning));
+    EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+    EXPECT_FALSE(h.editor->IsPlayActiveOrResetPending());
+
+    // 4. Unsupported actuator topologies (non-unit gear & affine actuator) -> rejected with clean rollback.
+    ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg));
+    Joint3D* j1 = FindJointByName(arm, "joint1");
+    ASSERT_NE(j1, nullptr);
+
+    j1->SetGear({2.0, 0.0, 0.0, 0.0, 0.0, 0.0});
+    EXPECT_FALSE(exec->Start(h.editor, planning));
+    EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+    EXPECT_FALSE(h.editor->IsPlayActiveOrResetPending());
+    EXPECT_FALSE(exec->HasRegisteredCompletedCallback());
+    EXPECT_EQ(h.simulation.GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_NEAR(h.simulation.GetFixedTimeStep(), 1.0 / 60.0, 1e-9);
+    EXPECT_NE(exec->GetLastError().find("non-unit gear"), std::string::npos);
+    j1->SetGear({1.0, 0.0, 0.0, 0.0, 0.0, 0.0});
+
+    j1->SetAffineActuatorEnabled(true);
+    EXPECT_FALSE(exec->Start(h.editor, planning));
+    EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+    EXPECT_FALSE(h.editor->IsPlayActiveOrResetPending());
+    EXPECT_FALSE(exec->HasRegisteredCompletedCallback());
+    EXPECT_EQ(h.simulation.GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_NEAR(h.simulation.GetFixedTimeStep(), 1.0 / 60.0, 1e-9);
+    EXPECT_NE(exec->GetLastError().find("affine actuator"), std::string::npos);
+
+    std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(TestTrajectoryExecutionSession, ZeroShockNonZeroStartOnPositionActuatorAndInactiveJointLock) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    HeadlessEditorHarness h(/*async_stepping=*/false);
+    Node3D* edited_root = h.editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+    Robot3D* arm = BuildTwoDofArm("PosLockArm", JointDriveMode::Position);
+    edited_root->AddChild(arm);
+
+    // Move joint2 in the edited scene to a non-zero locked pose (-0.45 rad) while joint1 stays at 0.0.
+    arm->SetMode(RobotMode::Motion);
+    Joint3D* j1_edited = FindJointByName(arm, "joint1");
+    Joint3D* j2_edited = FindJointByName(arm, "joint2");
+    ASSERT_NE(j1_edited, nullptr);
+    ASSERT_NE(j2_edited, nullptr);
+    j2_edited->SetJointPosition(-0.45);
+    const RealType j2_edited_before = j2_edited->GetJointPosition();
+    h.editor->ClearSceneDirty();
+    const std::uint64_t undo_ver_before = h.editor->GetSceneChangeVersion();
+
+    MotionPlanningSession* planning = h.editor->GetMotionPlanningSession();
+    TrajectoryExecutionSession* exec = h.editor->GetTrajectoryExecutionSession();
+
+    // Plan ONLY joint1 active; joint2 must stay locked at -0.45 rad under gravity!
+    MotionPlanningConfig plan_cfg = planning->GetConfig();
+    plan_cfg.use_all_joints = false;
+    plan_cfg.selected_joint_names = {"joint1"};
+    plan_cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+                               ? MotionPlanningRetimer::Toppra
+                               : MotionPlanningRetimer::Builtin;
+    plan_cfg.spline_order = 5;
+    plan_cfg.use_default_jerk_limit = true;
+    plan_cfg.default_jerk_limit = 50.0;
+    plan_cfg.velocity_scale = 0.6;
+    plan_cfg.acceleration_scale = 0.5;
+    plan_cfg.waypoints = 12;
+
+    Eigen::VectorXd q_start(2);
+    q_start << 0.60, -0.45;
+    Eigen::VectorXd q_goal(2);
+    q_goal << -0.50, -0.45;
+    ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg))
+            << planning->GetDiagnostics().status_message;
+
+    TrajectoryExecutionConfig exec_cfg;
+    exec_cfg.fixed_time_step = 0.002;
+    exec_cfg.reset_robot_to_start = true;
+    exec_cfg.compensate_bias = true;
+    exec_cfg.settling_window_s = 0.2;
+    exec->SetConfig(exec_cfg);
+
+    ASSERT_TRUE(exec->Start(h.editor, planning)) << exec->GetLastError();
+    EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Executing);
+    EXPECT_LT(exec->GetStats().start_position_error_rad, 1e-4);
+    EXPECT_TRUE(exec->HasRegisteredCompletedCallback());
+
+    // Step through full trajectory + 0.25 s goal hold.
+    const double total_sim_s = planning->GetTrajectoryDuration() + 0.25;
+    const int frames = static_cast<int>(std::ceil(total_sim_s / 0.016)) + 5;
+    for (int f = 0; f < frames; ++f) {
+        h.editor->AdvancePlayPhysics(0.016);
+        ASSERT_NE(exec->GetState(), TrajectoryExecutionState::Aborted) << exec->GetStatusMessage();
+        ASSERT_NE(exec->GetState(), TrajectoryExecutionState::Faulted) << exec->GetStatusMessage();
+    }
+
+    EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::HoldingGoal);
+    const TrajectoryExecutionStats& stats = exec->GetStats();
+    EXPECT_TRUE(stats.goal_reached);
+    EXPECT_TRUE(stats.settling_window_completed);
+    EXPECT_LT(stats.start_position_error_rad, 1e-4);
+    EXPECT_LT(stats.peak_joint_error_rad, 0.03);
+    EXPECT_LT(stats.rms_joint_error_rad, 0.01);
+    EXPECT_LT(stats.settling_joint_error_rad, 0.01);
+    // Locked inactive joint2 stayed pinned near -0.45 rad with zero gravity droop.
+    ASSERT_EQ(stats.per_joint_peak_error_rad.size(), 2u);
+    EXPECT_LT(stats.per_joint_peak_error_rad[1], 0.015);
+    EXPECT_EQ(stats.unexpected_contact_count, 0u);
+
+    const ObjectID rt_tree_id = h.editor->GetRuntimeSceneTree()->GetInstanceId();
+    const ObjectID rt_root_id = h.editor->GetActiveSceneRoot()->GetInstanceId();
+    ASSERT_TRUE(exec->Stop());
+    EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+    EXPECT_FALSE(exec->HasRegisteredCompletedCallback());
+    EXPECT_EQ(ObjectDB::GetInstance(rt_tree_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_root_id), nullptr);
+    EXPECT_EQ(h.simulation.GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_NEAR(h.simulation.GetFixedTimeStep(), 1.0 / 60.0, 1e-9);
+    // Edited scene completely untouched (joint1 still 0.0, joint2 unchanged bit-for-bit, Dirty=false).
+    EXPECT_DOUBLE_EQ(j1_edited->GetJointPosition(), 0.0);
+    EXPECT_DOUBLE_EQ(j2_edited->GetJointPosition(), j2_edited_before);
+    EXPECT_FALSE(h.editor->IsSceneDirty());
+    EXPECT_EQ(h.editor->GetSceneChangeVersion(), undo_ver_before);
+}
+
+TEST(TestTrajectoryExecutionSession, Panda7DofSyncAndAsyncClosedLoopTrackingOrder3AndOrder5) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+    const std::filesystem::path panda_dir =
+            std::filesystem::path(GOBOT_ROOT_DIR) / "examples" / "panda_trajopt";
+    if (!std::filesystem::exists(panda_dir / "world.jscn")) {
+        GTEST_SKIP() << "Panda example scene missing";
+    }
+
+    struct CaseSpec {
+        int spline_order;
+        bool async_mode;
+    };
+    const std::vector<CaseSpec> cases = {
+            {3, false},
+            {5, false},
+            {5, true},
+    };
+
+    for (const CaseSpec& tc : cases) {
+        SCOPED_TRACE(fmt::format("order={}, async={}", tc.spline_order, tc.async_mode));
+        HeadlessEditorHarness h(tc.async_mode);
+        ASSERT_TRUE(h.LoadProjectScene(panda_dir, "res://world.jscn"));
+
+        MotionPlanningSession* planning = h.editor->GetMotionPlanningSession();
+        TrajectoryExecutionSession* exec = h.editor->GetTrajectoryExecutionSession();
+        ASSERT_NE(planning, nullptr);
+        ASSERT_NE(exec, nullptr);
+
+        h.editor->UpdatePlanningSessions(0.0);
+        ASSERT_TRUE(planning->GetBridge().IsReady());
+
+        Eigen::VectorXd q_start(7);
+        q_start << 0.0, -0.5, 0.0, -1.8, 0.0, 1.5, 0.785;
+        Eigen::VectorXd q_goal(7);
+        q_goal << 0.65, -0.35, -0.25, -1.6, 0.2, 1.75, 0.35;
+
+        MotionPlanningConfig plan_cfg = planning->GetConfig();
+        plan_cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+                                   ? MotionPlanningRetimer::Toppra
+                                   : MotionPlanningRetimer::Builtin;
+        plan_cfg.spline_order = tc.spline_order;
+        plan_cfg.use_default_jerk_limit = (tc.spline_order == 5);
+        plan_cfg.default_jerk_limit = 80.0;
+        plan_cfg.velocity_scale = 0.7;
+        plan_cfg.acceleration_scale = 0.6;
+        plan_cfg.waypoints = 14;
+        ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg))
+                << planning->GetDiagnostics().status_message;
+
+        const std::uint64_t scene_ver_before = h.editor->GetSceneChangeVersion();
+
+        TrajectoryExecutionConfig exec_cfg;
+        exec_cfg.fixed_time_step = 0.002;
+        exec_cfg.reset_robot_to_start = true;
+        exec_cfg.compensate_bias = true;
+        exec_cfg.settling_window_s = 0.2;
+        exec->SetConfig(exec_cfg);
+
+        ASSERT_TRUE(exec->Start(h.editor, planning)) << exec->GetLastError();
+        // NodeScript res://scripts/play.py must be isolated!
+        EXPECT_EQ(h.editor->GetActiveSceneScriptCount(), 0u);
+        EXPECT_TRUE(planning->IsSuspendedForPlayMode());
+        EXPECT_TRUE(exec->HasRegisteredCompletedCallback());
+
+        const ObjectID rt_tree_id = h.editor->GetRuntimeSceneTree()->GetInstanceId();
+        const ObjectID rt_root_id = h.editor->GetActiveSceneRoot()->GetInstanceId();
+
+        if (tc.async_mode) {
+            // While Initializing, toolbar blocks Play/Step and clock must not advance prematurely.
+            if (exec->IsInitializing()) {
+                EXPECT_EQ(exec->GetStats().executed_steps, 0u);
+                EXPECT_DOUBLE_EQ(exec->GetStats().commanded_time_s, 0.0);
+                const Editor::PlayToolbarState tb = h.editor->GetPlayToolbarState();
+                EXPECT_FALSE(tb.can_play);
+                EXPECT_FALSE(tb.can_step);
+                EXPECT_TRUE(tb.can_stop);
+            }
+            const auto init_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (exec->IsInitializing() && std::chrono::steady_clock::now() < init_deadline) {
+                h.editor->AdvancePlayPhysics(0.0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            ASSERT_EQ(exec->GetState(), TrajectoryExecutionState::Executing) << exec->GetStatusMessage();
+        } else {
+            EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Executing);
+        }
+
+        const double target_sim_s = planning->GetTrajectoryDuration() + 0.24;
+        if (tc.async_mode) {
+            const auto run_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (exec->GetStats().current_time_s < target_sim_s &&
+                   std::chrono::steady_clock::now() < run_deadline) {
+                h.editor->AdvancePlayPhysics(0.002);
+                ASSERT_NE(exec->GetState(), TrajectoryExecutionState::Aborted) << exec->GetStatusMessage();
+                ASSERT_NE(exec->GetState(), TrajectoryExecutionState::Faulted) << exec->GetStatusMessage();
+                if (h.simulation.IsAsyncOperationPending()) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                }
+            }
+        } else {
+            const int frames = static_cast<int>(std::ceil(target_sim_s / 0.016)) + 5;
+            for (int f = 0; f < frames; ++f) {
+                h.editor->AdvancePlayPhysics(0.016);
+                ASSERT_NE(exec->GetState(), TrajectoryExecutionState::Aborted) << exec->GetStatusMessage();
+                ASSERT_NE(exec->GetState(), TrajectoryExecutionState::Faulted) << exec->GetStatusMessage();
+            }
+        }
+
+        EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::HoldingGoal);
+        const TrajectoryExecutionStats& stats = exec->GetStats();
+        EXPECT_TRUE(stats.goal_reached);
+        EXPECT_TRUE(stats.settling_window_completed);
+        EXPECT_LT(stats.start_position_error_rad, 1e-4);
+        EXPECT_LT(stats.peak_joint_error_rad, 0.03);
+        EXPECT_LT(stats.rms_joint_error_rad, 0.01);
+        EXPECT_LT(stats.peak_ee_error_m, 0.015);
+        EXPECT_LT(stats.settling_ee_error_m, 0.005);
+        EXPECT_EQ(stats.unexpected_contact_count, 0u);
+        EXPECT_FALSE(exec->GetTelemetrySamples().empty());
+        EXPECT_GT(exec->GetActualEndEffectorPathPoints().size(), 2u);
+        EXPECT_FALSE(exec->BuildReferenceGhostOverlayMeshes(planning).empty());
+
+        ASSERT_TRUE(exec->Stop());
+        WaitForWorkerRetire(h.simulation);
+        EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+        EXPECT_FALSE(exec->HasRegisteredCompletedCallback());
+        EXPECT_EQ(ObjectDB::GetInstance(rt_tree_id), nullptr);
+        EXPECT_EQ(ObjectDB::GetInstance(rt_root_id), nullptr);
+        EXPECT_EQ(h.simulation.GetBackendType(), PhysicsBackendType::Null);
+        EXPECT_NEAR(h.simulation.GetFixedTimeStep(), 1.0 / 60.0, 1e-9);
+        EXPECT_FALSE(h.editor->IsSceneDirty());
+        EXPECT_EQ(h.editor->GetSceneChangeVersion(), scene_ver_before);
+
+        // MotionPlanningSession restores cleanly to Ready with cached trajectory preserved.
+        h.editor->UpdatePlanningSessions(0.0);
+        EXPECT_FALSE(planning->IsSuspendedForPlayMode());
+        EXPECT_EQ(planning->GetStatus(), MotionPlanningStatus::Ready);
+        EXPECT_TRUE(planning->HasTrajectory());
+    }
+}
+
+TEST(TestTrajectoryExecutionSession, M10iA6DofClosedLoopTracking) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+    const std::filesystem::path m10ia_dir =
+            std::filesystem::path(GOBOT_ROOT_DIR) / "examples" / "container_unloading";
+    if (!std::filesystem::exists(m10ia_dir / "world.jscn")) {
+        GTEST_SKIP() << "M10iA container_unloading scene missing";
+    }
+
+    HeadlessEditorHarness h(/*async_stepping=*/false);
+    ASSERT_TRUE(h.LoadProjectScene(m10ia_dir, "res://world.jscn"));
+
+    MotionPlanningSession* planning = h.editor->GetMotionPlanningSession();
+    TrajectoryExecutionSession* exec = h.editor->GetTrajectoryExecutionSession();
+    ASSERT_NE(planning, nullptr);
+    ASSERT_NE(exec, nullptr);
+
+    h.editor->UpdatePlanningSessions(0.0);
+    ASSERT_TRUE(planning->GetBridge().IsReady());
+
+    // Real container-unloading transfer poses for M10iA carrying Parcel to the conveyor Drop pose.
+    Eigen::VectorXd q_start(6);
+    q_start << 0.130074, -1.002434, -0.881597, 0.009504, 0.222687, -0.03727;
+    Eigen::VectorXd q_goal(6);
+    q_goal << 1.381995, 0.129141, -0.722912, 0.248618, 0.867475, -0.16274;
+
+    MotionPlanningConfig plan_cfg = planning->GetConfig();
+    plan_cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+                               ? MotionPlanningRetimer::Toppra
+                               : MotionPlanningRetimer::Builtin;
+    plan_cfg.spline_order = 5;
+    plan_cfg.use_default_jerk_limit = true;
+    plan_cfg.default_jerk_limit = 60.0;
+    plan_cfg.velocity_scale = 0.5;
+    plan_cfg.acceleration_scale = 0.45;
+    plan_cfg.margin = 0.001;
+    plan_cfg.world_margin = 0.014;
+    plan_cfg.waypoints = 14;
+    plan_cfg.num_seeds = 1;
+    ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg))
+            << planning->GetDiagnostics().status_message;
+
+    TrajectoryExecutionConfig exec_cfg;
+    exec_cfg.fixed_time_step = 0.002;
+    exec_cfg.reset_robot_to_start = true;
+    exec_cfg.compensate_bias = true;
+    exec_cfg.settling_window_s = 0.2;
+    exec->SetConfig(exec_cfg);
+
+    ASSERT_TRUE(exec->Start(h.editor, planning)) << exec->GetLastError();
+    EXPECT_EQ(h.editor->GetActiveSceneScriptCount(), 0u);
+
+    const double target_sim_s = planning->GetTrajectoryDuration() + 0.25;
+    const int frames = static_cast<int>(std::ceil(target_sim_s / 0.016)) + 5;
+    for (int f = 0; f < frames; ++f) {
+        h.editor->AdvancePlayPhysics(0.016);
+        ASSERT_NE(exec->GetState(), TrajectoryExecutionState::Aborted) << exec->GetStatusMessage();
+        ASSERT_NE(exec->GetState(), TrajectoryExecutionState::Faulted) << exec->GetStatusMessage();
+    }
+
+    EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::HoldingGoal);
+    const TrajectoryExecutionStats& stats = exec->GetStats();
+    EXPECT_TRUE(stats.goal_reached);
+    EXPECT_TRUE(stats.settling_window_completed);
+    EXPECT_LT(stats.start_position_error_rad, 1e-4);
+    EXPECT_LT(stats.peak_joint_error_rad, 0.03);
+    EXPECT_LT(stats.rms_joint_error_rad, 0.01);
+    EXPECT_LT(stats.peak_ee_error_m, 0.02);
+    EXPECT_LT(stats.settling_ee_error_m, 0.005);
+    EXPECT_EQ(stats.unexpected_contact_count, 0u);
+
+    ASSERT_TRUE(exec->Stop());
+    EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+    EXPECT_FALSE(h.editor->IsSceneDirty());
+}
+
+TEST(TestTrajectoryExecutionSession, SafetyAbortMidSubstepOnUnexpectedContactAndTrackingError) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    // Part A: Unexpected movable-link contact mid-substep immediately aborts and halts remaining substeps.
+    {
+        HeadlessEditorHarness h(/*async_stepping=*/false);
+        Node3D* edited_root = h.editor->GetEditedSceneRoot();
+        Robot3D* arm = BuildTwoDofArm("ContactArm", JointDriveMode::Passive);
+        edited_root->AddChild(arm);
+
+        // Add a floor slab below the arm; plan a downward swing in free space (starting above floor),
+        // then start execution with the floor right under the downward sweep in the runtime world.
+        auto* blocker = Object::New<Node3D>();
+        blocker->SetName("Blocker");
+        // Place blocker well clear during planning at z=-2.0, then we'll add a runtime-only disturbance
+        // or place blocker right beneath the arm's swing BEFORE Start? Wait: planning rejects collision,
+        // so instead we place a small box inside the runtime scene? No — cleaner: place blocker in the
+        // edited scene with margin=0.002 so planning clears it by ~2mm, OR lower effort/gains so sag hits it,
+        // OR better: build a scene with a dynamic obstacle right in front of link2 AFTER planning? No,
+        // Start() re-validates edited scene! Instead, we disable collision on blocker during planning? No!
+        // Simplest 100% realistic test: plan a clean trajectory above a bench at z=-0.05 (so link0 rests
+        // legally on bench at z=-0.04, 0 unexpected contacts!), then apply a downward external wrench on
+        // link2 during execution so link2 hits the bench -> unexpected movable-link contact > 1.0 N!
+        blocker->SetPosition({0.55, 0.0, -0.055});
+        auto* bcol = Object::New<CollisionShape3D>();
+        bcol->SetName("BenchShape");
+        auto bbox = MakeRef<BoxShape3D>();
+        bbox->SetSize({0.50, 0.60, 0.06});
+        bcol->SetShape(bbox);
+        blocker->AddChild(bcol);
+        edited_root->AddChild(blocker);
+        h.editor->ClearSceneDirty();
+
+        MotionPlanningSession* planning = h.editor->GetMotionPlanningSession();
+        TrajectoryExecutionSession* exec = h.editor->GetTrajectoryExecutionSession();
+
+        MotionPlanningConfig plan_cfg = planning->GetConfig();
+        plan_cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+                                   ? MotionPlanningRetimer::Toppra
+                                   : MotionPlanningRetimer::Builtin;
+        plan_cfg.spline_order = 3;
+        plan_cfg.waypoints = 10;
+
+        Eigen::VectorXd q_start(2);
+        q_start << 0.0, 0.0;  // Horizontal at z=0.10, well above bench top at z=-0.04.
+        Eigen::VectorXd q_goal(2);
+        q_goal << -0.3, 0.0;  // Sweeps upward (z > 0.10).
+        ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg))
+                << planning->GetDiagnostics().status_message;
+
+        TrajectoryExecutionConfig exec_cfg;
+        exec_cfg.fixed_time_step = 0.002;
+        exec_cfg.reset_robot_to_start = true;
+        exec_cfg.gain_preset = TrajectoryGainPreset::Soft;
+        exec_cfg.compensate_bias = true;
+        exec_cfg.abort_on_unexpected_contact = true;
+        exec_cfg.unexpected_contact_force_threshold_n = 1.0;
+        exec_cfg.max_joint_error_abort_rad = 0.0;  // Isolate contact abort exclusively.
+        exec->SetConfig(exec_cfg);
+
+        ASSERT_TRUE(exec->Start(h.editor, planning)) << exec->GetLastError();
+
+        // First verify base_link resting on bench does NOT trigger false unexpected contact.
+        EXPECT_EQ(h.editor->AdvancePlayPhysics(0.004), 2);
+        EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Executing);
+        EXPECT_EQ(exec->GetStats().unexpected_contact_count, 0u);
+
+        // Apply strong downward force on link2 so it is driven into the bench mid-frame (dt=0.016 = 8 substeps).
+        SimulationScene* rt_scene = h.simulation.GetRuntimeScene();
+        ASSERT_NE(rt_scene, nullptr);
+        ASSERT_TRUE(rt_scene->SetLinkExternalForce("ContactArm", "link2", {0.55, 0.0, 0.05}, {0.0, 0.0, -350.0}));
+
+        int abort_frame_steps = 0;
+        for (int f = 0; f < 40 && exec->GetState() == TrajectoryExecutionState::Executing; ++f) {
+            abort_frame_steps = h.editor->AdvancePlayPhysics(0.016);
+        }
+        ASSERT_EQ(exec->GetState(), TrajectoryExecutionState::Aborted);
+        EXPECT_EQ(exec->GetAbortReason(), TrajectoryExecutionAbortReason::UnexpectedContact);
+        EXPECT_GT(exec->GetStats().unexpected_contact_count, 0u);
+        EXPECT_GT(exec->GetStats().peak_unexpected_contact_force_n, 1.0);
+        EXPECT_TRUE(h.simulation.IsPaused());
+        EXPECT_NEAR(h.simulation.GetAccumulator(), 0.0, 1e-12);
+        // Once aborted, further AdvancePlayPhysics (even after external SetPaused(false)) and
+        // PlayScene/StepScene are strictly blocked until Stop.
+        const std::uint64_t steps_at_abort = exec->GetStats().executed_steps;
+        EXPECT_FALSE(exec->HasRegisteredCompletedCallback());
+        h.simulation.SetPaused(false);
+        EXPECT_EQ(h.editor->AdvancePlayPhysics(0.016), 0);
+        EXPECT_TRUE(h.simulation.IsPaused());
+        EXPECT_EQ(exec->GetStats().executed_steps, steps_at_abort);
+        EXPECT_FALSE(h.editor->PlayScene());
+        EXPECT_FALSE(h.editor->StepScene());
+        const Editor::PlayToolbarState tb = h.editor->GetPlayToolbarState();
+        EXPECT_FALSE(tb.can_play);
+        EXPECT_FALSE(tb.can_step);
+        EXPECT_TRUE(tb.can_stop);
+        EXPECT_GE(abort_frame_steps, 1);
+        EXPECT_LT(abort_frame_steps, 8);  // Halted remaining substeps within the 8-substep frame!
+
+        ASSERT_TRUE(exec->Stop());
+        EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+        EXPECT_FALSE(exec->HasRegisteredCompletedCallback());
+    }
+
+    // Part B: Tracking error abort + effort saturation telemetry under tight effort limit & disturbance.
+    {
+        HeadlessEditorHarness h(/*async_stepping=*/false);
+        Node3D* edited_root = h.editor->GetEditedSceneRoot();
+        Robot3D* arm = BuildTwoDofArm("ErrorAbortArm", JointDriveMode::Passive, /*effort_limit=*/2.0);
+        edited_root->AddChild(arm);
+        h.editor->ClearSceneDirty();
+
+        MotionPlanningSession* planning = h.editor->GetMotionPlanningSession();
+        TrajectoryExecutionSession* exec = h.editor->GetTrajectoryExecutionSession();
+
+        MotionPlanningConfig plan_cfg = planning->GetConfig();
+        plan_cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+                                   ? MotionPlanningRetimer::Toppra
+                                   : MotionPlanningRetimer::Builtin;
+        plan_cfg.spline_order = 3;
+        plan_cfg.waypoints = 10;
+
+        Eigen::VectorXd q_start(2);
+        q_start << 0.0, 0.0;
+        Eigen::VectorXd q_goal(2);
+        q_goal << 0.8, 0.5;
+        ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg))
+                << planning->GetDiagnostics().status_message;
+
+        TrajectoryExecutionConfig exec_cfg;
+        exec_cfg.fixed_time_step = 0.002;
+        exec_cfg.reset_robot_to_start = true;
+        exec_cfg.compensate_bias = false;  // Low effort_limit=2 Nm + gravity -> guaranteed saturation & lag.
+        exec_cfg.abort_on_unexpected_contact = false;
+        exec_cfg.max_joint_error_abort_rad = 0.045;
+        exec->SetConfig(exec_cfg);
+
+        ASSERT_TRUE(exec->Start(h.editor, planning)) << exec->GetLastError();
+
+        int abort_steps = 0;
+        for (int f = 0; f < 40 && exec->GetState() == TrajectoryExecutionState::Executing; ++f) {
+            abort_steps = h.editor->AdvancePlayPhysics(0.016);
+        }
+        ASSERT_EQ(exec->GetState(), TrajectoryExecutionState::Aborted);
+        EXPECT_EQ(exec->GetAbortReason(), TrajectoryExecutionAbortReason::JointTrackingErrorExceeded);
+        EXPECT_GT(exec->GetStats().peak_joint_error_rad, 0.045);
+        EXPECT_GT(exec->GetStats().effort_saturation_steps, 0u);
+        EXPECT_TRUE(h.simulation.IsPaused());
+        EXPECT_LT(abort_steps, 8);  // Halted mid-substep inside the 8-substep frame!
+        const std::uint64_t steps_at_abort = exec->GetStats().executed_steps;
+        EXPECT_EQ(h.editor->AdvancePlayPhysics(0.016), 0);
+        EXPECT_EQ(exec->GetStats().executed_steps, steps_at_abort);
+
+        ASSERT_TRUE(exec->Stop());
+        EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+        EXPECT_FALSE(exec->HasRegisteredCompletedCallback());
+    }
+}
+
+TEST(TestTrajectoryExecutionSession, LifecycleStopDuringInitializingExternalResetAndNoResidualCallback) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    HeadlessEditorHarness h(/*async_stepping=*/true);
+    Node3D* edited_root = h.editor->GetEditedSceneRoot();
+    Robot3D* arm = BuildTwoDofArm("LifecycleArm", JointDriveMode::Passive);
+    edited_root->AddChild(arm);
+    h.editor->ClearSceneDirty();
+
+    MotionPlanningSession* planning = h.editor->GetMotionPlanningSession();
+    TrajectoryExecutionSession* exec = h.editor->GetTrajectoryExecutionSession();
+
+    MotionPlanningConfig plan_cfg = planning->GetConfig();
+    plan_cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+                               ? MotionPlanningRetimer::Toppra
+                               : MotionPlanningRetimer::Builtin;
+    plan_cfg.spline_order = 3;
+    plan_cfg.waypoints = 8;
+
+    Eigen::VectorXd q_start(2);
+    q_start << 0.2, -0.2;
+    Eigen::VectorXd q_goal(2);
+    q_goal << -0.3, 0.3;
+    ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg));
+
+    // 1. Stop immediately after Start (during async Initializing) -> clean Idle & restored settings.
+    TrajectoryExecutionConfig exec_cfg;
+    exec_cfg.fixed_time_step = 0.002;
+    exec->SetConfig(exec_cfg);
+    ASSERT_TRUE(exec->Start(h.editor, planning)) << exec->GetLastError();
+    ASSERT_TRUE(exec->Stop());
+    WaitForWorkerRetire(h.simulation);
+    EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+    EXPECT_FALSE(exec->HasRegisteredCompletedCallback());
+    EXPECT_EQ(h.simulation.GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_NEAR(h.simulation.GetFixedTimeStep(), 1.0 / 60.0, 1e-9);
+
+    // 2. External Play Reset while Executing cleanly detaches TrajectoryExecutionSession.
+    ASSERT_TRUE(exec->Start(h.editor, planning)) << exec->GetLastError();
+    const auto init_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (exec->IsInitializing() && std::chrono::steady_clock::now() < init_deadline) {
+        h.editor->AdvancePlayPhysics(0.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(exec->GetState(), TrajectoryExecutionState::Executing);
+    const std::uint64_t steps_before_reset = exec->GetStats().executed_steps;
+
+    const ScenePlayResetResult reset_res = h.editor->ResetScenePlaySessionWithStatus();
+    EXPECT_NE(reset_res, ScenePlayResetResult::Failed);
+    EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+    EXPECT_FALSE(exec->HasRegisteredCompletedCallback());
+
+    // Wait for async reset to complete and step normal Play: old execution session must receive 0 steps!
+    const auto reset_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (h.editor->HasPendingDeferredPlayReset() && std::chrono::steady_clock::now() < reset_deadline) {
+        h.editor->AdvancePlayPhysics(0.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while ((!h.simulation.IsWorldReady() || h.simulation.IsAsyncOperationPending()) &&
+           std::chrono::steady_clock::now() < ready_deadline) {
+        h.editor->AdvancePlayPhysics(0.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    for (int i = 0; i < 10; ++i) {
+        h.editor->AdvancePlayPhysics(0.016);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+    EXPECT_EQ(exec->GetStats().executed_steps, steps_before_reset);
+
+    ASSERT_TRUE(h.editor->StopScene());
+    WaitForWorkerRetire(h.simulation);
+    EXPECT_EQ(h.simulation.GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_NEAR(h.simulation.GetFixedTimeStep(), 1.0 / 60.0, 1e-9);
+    EXPECT_FALSE(h.editor->IsSceneDirty());
+}
+
+#endif // defined(GOBOT_HAS_PLANNING)
+
+} // namespace gobot

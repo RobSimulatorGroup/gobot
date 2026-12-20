@@ -4591,3 +4591,87 @@ TEST(TestPhysicsServer, mujoco_reset_joint_state_clears_immediate_effort_and_pre
         Object::Delete(robot);
     }
 }
+
+TEST(TestPhysicsServer, mujoco_fixed_base_excludes_adjacent_parent_child_but_keeps_world_obstacle_contacts) {
+    using namespace gobot;
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    auto* scene_root = Object::New<Node3D>();
+    scene_root->SetName("Scene");
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("FixedBaseBot");
+    scene_root->AddChild(robot);
+
+    auto* base = Object::New<Link3D>();
+    base->SetName("base_link");
+    auto* base_col = Object::New<CollisionShape3D>();
+    base_col->SetName("base_col");
+    base_col->SetPosition({0.0, 0.0, 0.20});
+    auto base_box = MakeRef<BoxShape3D>();
+    base_box->SetSize({0.40, 0.40, 0.40});
+    base_col->SetShape(base_box);
+    base->AddChild(base_col);
+    robot->AddChild(base);
+
+    auto* j1 = Object::New<Joint3D>();
+    j1->SetName("joint1");
+    j1->SetJointType(JointType::Revolute);
+    j1->SetParentLink("base_link");
+    j1->SetChildLink("link1");
+    j1->SetPosition({0.0, 0.0, 0.30});
+    j1->SetAxis({0.0, 0.0, 1.0});
+    base->AddChild(j1);
+
+    // link1 box overlaps base_link box vertically across joint1 AND touches a loose world wall.
+    auto* link1 = Object::New<Link3D>();
+    link1->SetName("link1");
+    auto* l1_col = Object::New<CollisionShape3D>();
+    l1_col->SetName("link1_col");
+    auto l1_box = MakeRef<BoxShape3D>();
+    l1_box->SetSize({0.40, 0.40, 0.40});
+    l1_col->SetShape(l1_box);
+    link1->AddChild(l1_col);
+    j1->AddChild(link1);
+
+    auto* wall = Object::New<Node3D>();
+    wall->SetName("WorldWall");
+    wall->SetPosition({0.35, 0.0, 0.30});
+    auto* wall_col = Object::New<CollisionShape3D>();
+    wall_col->SetName("WallShape");
+    auto wall_box = MakeRef<BoxShape3D>();
+    wall_box->SetSize({0.40, 0.40, 0.40});
+    wall_col->SetShape(wall_box);
+    wall->AddChild(wall_col);
+    scene_root->AddChild(wall);
+
+    PhysicsServer physics_server;
+    PhysicsWorldSettings settings;
+    settings.gravity = Vector3::Zero();
+    settings.fixed_time_step = 0.002;
+    Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, settings);
+    ASSERT_TRUE(BuildWorldFromScene(world, scene_root));
+
+    ASSERT_TRUE(world->Step(0.002).completed);
+    const PhysicsSceneState& state = world->GetSceneState();
+    bool saw_parent_child_contact = false;
+    bool saw_wall_contact = false;
+    for (const PhysicsContactState& c : state.contacts) {
+        const bool is_parent_child =
+                (c.robot_name == "FixedBaseBot" && c.other_robot_name == "FixedBaseBot") &&
+                ((c.link_name == "base_link" && c.other_link_name == "link1") ||
+                 (c.link_name == "link1" && c.other_link_name == "base_link"));
+        if (is_parent_child) {
+            saw_parent_child_contact = true;
+        }
+        if (c.robot_name == "FixedBaseBot" && c.link_name == "link1" && c.other_robot_name.empty()) {
+            saw_wall_contact = true;
+        }
+    }
+    EXPECT_FALSE(saw_parent_child_contact);
+    EXPECT_TRUE(saw_wall_contact);
+
+    Object::Delete(scene_root);
+}

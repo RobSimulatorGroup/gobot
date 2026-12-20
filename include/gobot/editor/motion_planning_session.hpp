@@ -285,6 +285,8 @@ public:
     [[nodiscard]] bool IsTrajectoryExecutable() const noexcept;
     TrajectoryExecutionEligibility RevalidateExecutionEligibility(
             const Eigen::VectorXd* expected_locked_q = nullptr);
+    [[nodiscard]] int GetResolvedEndEffectorLinkId() const { return ResolveEndEffectorLinkId(); }
+    [[nodiscard]] std::vector<std::uint8_t> GetActiveJointMask() const { return BuildActiveMask(GetBridge()); }
 
 #if defined(GOBOT_HAS_PLANNING)
     [[nodiscard]] const planning::TrajectoryNative* GetTrajectoryNative() const noexcept {
