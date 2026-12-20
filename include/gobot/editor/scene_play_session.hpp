@@ -26,6 +26,11 @@ enum class ScenePlayResetResult {
     Deferred = 2,
 };
 
+struct ScenePlayStartOptions {
+    bool run_node_scripts{true};
+    std::optional<PhysicsBackendType> override_backend{std::nullopt};
+};
+
 class GOBOT_EXPORT ScenePlaySession {
 public:
     using ScriptOutputCallback = std::function<void(const std::string& message,
@@ -59,7 +64,11 @@ public:
 
     [[nodiscard]] std::uint64_t GetRuntimeSceneEpoch() const { return runtime_scene_epoch_; }
 
-    bool Start(Node* edited_scene_root, EngineContext* context);
+    [[nodiscard]] const ScenePlayStartOptions& GetStartOptions() const { return active_start_options_; }
+
+    bool Start(Node* edited_scene_root,
+               EngineContext* context,
+               ScenePlayStartOptions options = {});
 
     void Stop();
 
@@ -115,6 +124,8 @@ private:
     bool pending_reset_{false};
     ObjectID pending_reset_edited_root_id_{};
     EngineContext* pending_reset_context_{nullptr};
+    ScenePlayStartOptions active_start_options_{};
+    ScenePlayStartOptions pending_reset_options_{};
     std::uint64_t session_generation_{0};
     bool context_play_locked_{false};
     std::optional<PhysicsBackendType> restored_backend_type_;

@@ -2,6 +2,7 @@
 
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/io/resource_loader.hpp"
+#include "gobot/core/types.hpp"
 #include "gobot/editor/drag_transaction_controller.hpp"
 #include "gobot/editor/ik_ghost_session.hpp"
 #include "gobot/editor/motion_planning_session.hpp"
@@ -25,8 +26,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <mutex>
+#include <sstream>
 #include <string>
 
 namespace gobot {
@@ -785,6 +788,1057 @@ TEST(MotionPlanningSession, PlanningAbiSingletonAndCrossDsoLifecycle) {
     planning::Vec3 grad = planning::Vec3::Zero();
     EXPECT_TRUE(std::isfinite(esdf->query(planning::Vec3(0.2, 0.2, 0.2), &grad)));
     EXPECT_TRUE(grad.allFinite());
+}
+
+TEST(MotionPlanningSession, TimelineStateMachineModesScrubAndLiveWitness) {
+    ProjectSettings settings;
+    Node* root = LoadPandaWorld(&settings);
+    ASSERT_NE(root, nullptr);
+    Robot3D* panda = FindFirstRobot(root);
+    ASSERT_NE(panda, nullptr);
+
+    PlanningSceneBridge bridge;
+    MotionPlanningSession planner(&bridge);
+    planner.Update(root, panda, /*scene_epoch=*/1, /*scene_change_version=*/1, /*is_play_mode=*/false, 0.0);
+    ASSERT_TRUE(bridge.IsReady());
+
+    const Eigen::VectorXd q_start = MakeSafePandaStart(bridge);
+    Eigen::VectorXd q_goal = q_start;
+    q_goal(0) += 0.45;
+    q_goal(3) += 0.25;
+    planner.SetStartJointPositions(q_start);
+    planner.SetGoalJointPositions(q_goal);
+
+    MotionPlanningConfig cfg = planner.GetConfig();
+    cfg.waypoints = 10;
+    cfg.timeout_s = 10.0;
+    planner.SetConfig(cfg);
+
+    ASSERT_TRUE(planner.StartPlan());
+    ASSERT_TRUE(planner.WaitForIdle(std::chrono::milliseconds(10000)));
+    planner.Update(root, panda, 1, 1, false, 0.0);
+
+    ASSERT_EQ(planner.GetStatus(), MotionPlanningStatus::Ready) << planner.GetDiagnostics().status_message;
+    ASSERT_TRUE(planner.HasTrajectory());
+    const double dur = planner.GetTrajectoryDuration();
+    ASSERT_GT(dur, 0.05);
+
+    // Profile cache and async clearance profile must both be populated after WaitForIdle.
+    const TrajectoryProfileCache& prof = planner.GetTrajectoryProfile();
+    ASSERT_TRUE(prof.valid);
+    EXPECT_EQ(static_cast<int>(prof.waypoint_times.size()), planner.GetDiagnostics().num_waypoints);
+    EXPECT_GE(prof.sample_times.size(), prof.waypoint_times.size());
+    EXPECT_EQ(prof.joints.size(), bridge.GetJointNames().size());
+    ASSERT_TRUE(prof.has_clearance_profile);
+    EXPECT_EQ(prof.clearance_times.size(), prof.clearance_min_distances.size());
+    EXPECT_GT(prof.clearance_times.size(), 1u);
+
+    // Once mode: advances to duration and auto-pauses while keeping Ghost visible.
+    planner.SetPreviewLoopMode(TrajectoryLoopMode::Once);
+    planner.SetPreviewPlaybackSpeed(2.0);
+    ASSERT_TRUE(planner.StartPreview());
+    EXPECT_TRUE(planner.IsPreviewActive());
+    EXPECT_TRUE(planner.IsPreviewPlaying());
+    planner.Update(root, panda, 1, 1, false, dur);  // 2.0x speed -> exceeds duration
+    EXPECT_DOUBLE_EQ(planner.GetPreviewTime(), dur);
+    EXPECT_TRUE(planner.IsPreviewActive());
+    EXPECT_FALSE(planner.IsPreviewPlaying());
+    EXPECT_FALSE(planner.GetPreviewOverlayMeshes().empty());
+
+    // Calling StartPreview() while parked at end in Once mode rewinds to 0 and resumes.
+    ASSERT_TRUE(planner.StartPreview());
+    EXPECT_DOUBLE_EQ(planner.GetPreviewTime(), 0.0);
+    EXPECT_TRUE(planner.IsPreviewPlaying());
+
+    // Pause keeps ghost visible and stops advancing.
+    planner.Update(root, panda, 1, 1, false, 0.02);
+    const double t_before_pause = planner.GetPreviewTime();
+    EXPECT_GT(t_before_pause, 0.0);
+    planner.PausePreview();
+    EXPECT_TRUE(planner.IsPreviewActive());
+    EXPECT_FALSE(planner.IsPreviewPlaying());
+    planner.Update(root, panda, 1, 1, false, 0.10);
+    EXPECT_DOUBLE_EQ(planner.GetPreviewTime(), t_before_pause);
+
+    // PingPong mode reverses cleanly at end and start.
+    planner.SetPreviewLoopMode(TrajectoryLoopMode::PingPong);
+    planner.SetPreviewPlaybackSpeed(1.0);
+    ASSERT_TRUE(planner.SeekPreviewTime(dur * 0.8));
+    ASSERT_TRUE(planner.StartPreview());
+    planner.Update(root, panda, 1, 1, false, dur * 0.4);  // goes 0.8 -> 1.0 -> 0.8
+    EXPECT_NEAR(planner.GetPreviewTime(), dur * 0.8, 1e-6);
+    EXPECT_EQ(planner.GetTimelineState().ping_pong_direction, -1);
+    planner.Update(root, panda, 1, 1, false, dur * 1.0);  // goes 0.8 -> 0.0 -> 0.2
+    EXPECT_NEAR(planner.GetPreviewTime(), dur * 0.2, 1e-6);
+    EXPECT_EQ(planner.GetTimelineState().ping_pong_direction, 1);
+
+    // Loop mode wraps cleanly.
+    planner.SetPreviewLoopMode(TrajectoryLoopMode::Loop);
+    ASSERT_TRUE(planner.SeekPreviewTime(dur * 0.75));
+    ASSERT_TRUE(planner.StartPreview());
+    planner.Update(root, panda, 1, 1, false, dur * 0.5);
+    EXPECT_NEAR(planner.GetPreviewTime(), dur * 0.25, 1e-6);
+
+    // StepPreview and JumpToWaypoint / JumpToWorstClearance + live cursor witness parity.
+    planner.SetPreviewStepDt(0.02);
+    ASSERT_TRUE(planner.JumpToWaypoint(0));
+    EXPECT_DOUBLE_EQ(planner.GetPreviewTime(), 0.0);
+    EXPECT_FALSE(planner.IsPreviewPlaying());
+    ASSERT_TRUE(planner.StepPreview(2));
+    EXPECT_NEAR(planner.GetPreviewTime(), std::min(dur, 0.04), 1e-9);
+    ASSERT_TRUE(planner.StepPreview(-1));
+    EXPECT_NEAR(planner.GetPreviewTime(), std::min(dur, 0.02), 1e-9);
+
+    ASSERT_TRUE(planner.JumpToWorstClearance());
+    const TrajectoryDebugOverlayData& dbg = planner.GetDebugOverlayData();
+    const CurrentTimeClearanceData& cur_clr = planner.GetCurrentTimeClearance();
+    ASSERT_TRUE(cur_clr.valid);
+    EXPECT_NEAR(cur_clr.min_distance, dbg.sampled_min_distance, 1e-6);
+    EXPECT_EQ(cur_clr.shape_pair, dbg.sampled_shape_pair);
+    EXPECT_EQ(cur_clr.has_witness_points, dbg.has_witness_points);
+
+    // StopPreview clears overlay meshes and cursor clearance.
+    planner.StopPreview();
+    EXPECT_FALSE(planner.IsPreviewActive());
+    EXPECT_TRUE(planner.GetPreviewOverlayMeshes().empty());
+    EXPECT_FALSE(planner.GetCurrentTimeClearance().valid);
+
+    Object::Delete(root);
+}
+
+TEST(MotionPlanningSession, ProfileCachePreservesAllKnotsAbove512SampleCap) {
+    ProjectSettings settings;
+    Node* root = LoadPandaWorld(&settings);
+    ASSERT_NE(root, nullptr);
+    Robot3D* panda = FindFirstRobot(root);
+    ASSERT_NE(panda, nullptr);
+
+    PlanningSceneBridge bridge;
+    ASSERT_TRUE(bridge.EnsureSynced(root, panda, 1, 1));
+    const auto snap = bridge.CaptureSnapshot();
+    ASSERT_NE(snap, nullptr);
+    const int J = snap->kin.num_joints();
+
+    // 600-knot trajectory (> 512 sample cap) MUST preserve all 600 knots without dropping any.
+    constexpr int kDenseKnots = 600;
+    planning::TrajectoryNative dense;
+    dense.times = Eigen::VectorXd::LinSpaced(kDenseKnots, 0.0, 5.99);
+    dense.positions = planning::RowMatrixXd::Zero(kDenseKnots, J);
+    dense.velocities = planning::RowMatrixXd::Zero(kDenseKnots, J);
+    dense.accelerations = planning::RowMatrixXd::Zero(kDenseKnots, J);
+    dense.spline_order = 3;
+    for (int k = 0; k < kDenseKnots; ++k) {
+        dense.positions(k, 0) = 0.001 * static_cast<double>(k);
+    }
+
+    MotionPlanningConfig cfg;
+    const TrajectoryProfileCache cache = MotionPlanningSession::BuildProfileCacheForTrajectory(
+            dense, *snap, cfg, bridge.GetJointNames());
+    ASSERT_TRUE(cache.valid);
+    EXPECT_EQ(cache.waypoint_times.size(), static_cast<std::size_t>(kDenseKnots));
+    EXPECT_EQ(cache.sample_times.size(), static_cast<std::size_t>(kDenseKnots));
+    EXPECT_DOUBLE_EQ(cache.sample_times.front(), 0.0);
+    EXPECT_DOUBLE_EQ(cache.sample_times.back(), 5.99);
+    EXPECT_NEAR(cache.joints[0].sampled_max_position, 0.599, 1e-9);
+
+    // 16-knot trajectory (< 512 cap) subdivides smoothly (substeps=8 -> 121 samples) preserving every knot.
+    constexpr int kCoarseKnots = 16;
+    planning::TrajectoryNative coarse;
+    coarse.times = Eigen::VectorXd::LinSpaced(kCoarseKnots, 0.0, 1.5);
+    coarse.positions = planning::RowMatrixXd::Zero(kCoarseKnots, J);
+    coarse.velocities = planning::RowMatrixXd::Zero(kCoarseKnots, J);
+    coarse.accelerations = planning::RowMatrixXd::Zero(kCoarseKnots, J);
+    coarse.spline_order = 3;
+    const TrajectoryProfileCache coarse_cache = MotionPlanningSession::BuildProfileCacheForTrajectory(
+            coarse, *snap, cfg, bridge.GetJointNames());
+    ASSERT_TRUE(coarse_cache.valid);
+    EXPECT_EQ(coarse_cache.sample_times.size(), static_cast<std::size_t>((kCoarseKnots - 1) * 8 + 1));
+
+    Object::Delete(root);
+}
+
+TEST(MotionPlanningSession, ToppraRetimerOrder3AndOrder5WithOptInDefaultJerkLimit) {
+    if (!MotionPlanningSession::IsToppraAvailable()) {
+        GTEST_SKIP() << "Built with GOB_BUILD_TOPPRA=OFF";
+    }
+    ProjectSettings settings;
+    Node* root = LoadPandaWorld(&settings);
+    ASSERT_NE(root, nullptr);
+    Robot3D* panda = FindFirstRobot(root);
+    ASSERT_NE(panda, nullptr);
+
+    PlanningSceneBridge bridge;
+    MotionPlanningSession planner(&bridge);
+    planner.Update(root, panda, 1, 1, false, 0.0);
+    ASSERT_TRUE(bridge.IsReady());
+
+    // Default jerk limit MUST stay opt-in (disabled by default -> +inf in snapshot).
+    EXPECT_FALSE(planner.GetConfig().use_default_jerk_limit);
+    EXPECT_TRUE(std::isinf(bridge.CaptureSnapshot()->kin.jerk_limit()(0)));
+
+    const Eigen::VectorXd q_start = MakeSafePandaStart(bridge);
+    Eigen::VectorXd q_goal = q_start;
+    q_goal(0) += 0.45;
+    q_goal(2) -= 0.20;
+    q_goal(3) += 0.25;
+    planner.SetStartJointPositions(q_start);
+    planner.SetGoalJointPositions(q_goal);
+
+    // 1. TOPP-RA order=3
+    MotionPlanningConfig cfg = planner.GetConfig();
+    cfg.retimer = MotionPlanningRetimer::Toppra;
+    cfg.spline_order = 3;
+    cfg.stop_at_endpoints = true;
+    cfg.waypoints = 10;
+    cfg.timeout_s = 10.0;
+    planner.SetConfig(cfg);
+    ASSERT_TRUE(planner.StartPlan());
+    ASSERT_TRUE(planner.WaitForIdle(std::chrono::milliseconds(10000)));
+    planner.Update(root, panda, 1, 1, false, 0.0);
+    {
+        const MotionPlanningDiagnostics d = planner.GetDiagnostics();
+        ASSERT_EQ(d.status, MotionPlanningStatus::Ready) << d.status_message;
+        EXPECT_EQ(d.retimer_name, "toppra");
+        EXPECT_EQ(d.retimer_solve_path, "standard_order3");
+        EXPECT_FALSE(d.retimer_used_fallback);
+    }
+
+    // 2. TOPP-RA order=5 with default jerk limit OFF -> standard_order5, no fallback.
+    cfg.spline_order = 5;
+    cfg.use_default_jerk_limit = false;
+    planner.SetConfig(cfg);
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Stale);
+    ASSERT_TRUE(planner.StartPlan());
+    ASSERT_TRUE(planner.WaitForIdle(std::chrono::milliseconds(10000)));
+    planner.Update(root, panda, 1, 1, false, 0.0);
+    {
+        const MotionPlanningDiagnostics d = planner.GetDiagnostics();
+        ASSERT_EQ(d.status, MotionPlanningStatus::Ready) << d.status_message;
+        EXPECT_EQ(d.retimer_name, "toppra");
+        EXPECT_EQ(d.retimer_solve_path, "standard_order5");
+        EXPECT_FALSE(d.retimer_used_fallback);
+    }
+
+    // 3. TOPP-RA order=5 with default jerk limit ON -> finite jerk limits in snapshot & 3rd-order jerk path.
+    cfg.use_default_jerk_limit = true;
+    cfg.default_jerk_limit = 80.0;
+    planner.SetConfig(cfg);
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Stale);
+    EXPECT_NEAR(bridge.CaptureSnapshot()->kin.jerk_limit()(0), 80.0, 1e-9);
+    ASSERT_TRUE(planner.StartPlan());
+    ASSERT_TRUE(planner.WaitForIdle(std::chrono::milliseconds(10000)));
+    planner.Update(root, panda, 1, 1, false, 0.0);
+    {
+        const MotionPlanningDiagnostics d = planner.GetDiagnostics();
+        ASSERT_EQ(d.status, MotionPlanningStatus::Ready) << d.status_message;
+        EXPECT_EQ(d.retimer_name, "toppra");
+        EXPECT_NE(d.retimer_solve_path, "standard_order5");
+        EXPECT_TRUE(std::isfinite(planner.GetTrajectoryProfile().joints[0].jerk_limit));
+    }
+
+    Object::Delete(root);
+}
+
+TEST(MotionPlanningSession, PlayModeSuspendsPlanWithoutDiscardingAndCancelsInFlightPlanning) {
+    ProjectSettings settings;
+    Node* root = LoadPandaWorld(&settings);
+    ASSERT_NE(root, nullptr);
+    Robot3D* panda = FindFirstRobot(root);
+    ASSERT_NE(panda, nullptr);
+
+    PlanningSceneBridge bridge;
+    MotionPlanningSession planner(&bridge);
+    planner.Update(root, panda, 1, 1, false, 0.0);
+    ASSERT_TRUE(bridge.IsReady());
+
+    const Eigen::VectorXd q_start = MakeSafePandaStart(bridge);
+    Eigen::VectorXd q_goal = q_start;
+    q_goal(0) += 0.4;
+    planner.SetStartJointPositions(q_start);
+    planner.SetGoalJointPositions(q_goal);
+
+    MotionPlanningConfig cfg = planner.GetConfig();
+    cfg.waypoints = 10;
+    cfg.timeout_s = 10.0;
+    planner.SetConfig(cfg);
+
+    // 1. Plan to Ready, scrub to mid-trajectory, enter Play Mode, then exit Play Mode.
+    ASSERT_TRUE(planner.StartPlan());
+    ASSERT_TRUE(planner.WaitForIdle(std::chrono::milliseconds(10000)));
+    planner.Update(root, panda, 1, 1, false, 0.0);
+    ASSERT_EQ(planner.GetStatus(), MotionPlanningStatus::Ready);
+
+    const double mid_t = planner.GetTrajectoryDuration() * 0.5;
+    ASSERT_TRUE(planner.SeekPreviewTime(mid_t));
+    EXPECT_FALSE(planner.GetPreviewOverlayMeshes().empty());
+
+    // Enter Play Mode: hides overlay meshes, suspends, preserves start/goal/trajectory.
+    planner.Update(root, panda, 1, 1, /*is_play_mode=*/true, 0.016);
+    EXPECT_TRUE(planner.IsSuspendedForPlayMode());
+    EXPECT_TRUE(planner.HasTrajectory());
+    EXPECT_TRUE(planner.HasStartJointPositions());
+    EXPECT_TRUE(planner.HasGoalJointPositions());
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Ready);
+    EXPECT_TRUE(planner.GetPreviewOverlayMeshes().empty());
+    // Submitting a new plan while suspended for Play Mode must be refused without losing Ready state.
+    EXPECT_FALSE(planner.StartPlan());
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Ready);
+
+    // Exit Play Mode without editing scene -> seamlessly restores Ready and ghost overlay at mid_t.
+    planner.Update(root, panda, 1, 1, /*is_play_mode=*/false, 0.0);
+    EXPECT_FALSE(planner.IsSuspendedForPlayMode());
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Ready);
+    EXPECT_NEAR(planner.GetPreviewTime(), mid_t, 1e-9);
+    EXPECT_FALSE(planner.GetPreviewOverlayMeshes().empty());
+
+    // 2. Entering Play Mode while Planning MUST cancel the in-flight request and NOT leave status stuck in Planning.
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool entered_hook = false;
+    bool release_hook = false;
+    planner.SetTestWorkerHooks(
+            [&](std::uint64_t, const std::atomic<bool>&) {
+                std::unique_lock<std::mutex> lock(gate_mu);
+                entered_hook = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lock, [&] { return release_hook; });
+            },
+            nullptr);
+
+    ASSERT_TRUE(planner.StartPlan());
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Planning);
+    {
+        std::unique_lock<std::mutex> lock(gate_mu);
+        ASSERT_TRUE(gate_cv.wait_for(lock, std::chrono::milliseconds(5000), [&] { return entered_hook; }));
+    }
+
+    // Enter Play Mode while worker is blocked -> must leave Planning immediately and restore Ready (cached trajectory).
+    planner.Update(root, panda, 1, 1, /*is_play_mode=*/true, 0.016);
+    EXPECT_NE(planner.GetStatus(), MotionPlanningStatus::Planning);
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Ready);
+    EXPECT_TRUE(planner.HasTrajectory());
+
+    {
+        std::lock_guard<std::mutex> lock(gate_mu);
+        release_hook = true;
+    }
+    gate_cv.notify_all();
+    ASSERT_TRUE(planner.WaitForIdle(std::chrono::milliseconds(10000)));
+    planner.SetTestWorkerHooks(nullptr, nullptr);
+
+    // Exit Play Mode -> remains Ready, never stuck in Planning or overwritten by cancelled worker.
+    planner.Update(root, panda, 1, 1, /*is_play_mode=*/false, 0.0);
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Ready);
+    EXPECT_FALSE(planner.IsSuspendedForPlayMode());
+
+    // 3. Entering Play Mode while Planning with NO previous trajectory -> transitions to Cancelled (not stuck in Planning).
+    MotionPlanningSession fresh_planner(&bridge);
+    fresh_planner.Update(root, panda, 1, 1, false, 0.0);
+    fresh_planner.SetStartJointPositions(q_start);
+    fresh_planner.SetGoalJointPositions(q_goal);
+    fresh_planner.SetConfig(cfg);
+    entered_hook = false;
+    release_hook = false;
+    fresh_planner.SetTestWorkerHooks(
+            [&](std::uint64_t, const std::atomic<bool>&) {
+                std::unique_lock<std::mutex> lock(gate_mu);
+                entered_hook = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lock, [&] { return release_hook; });
+            },
+            nullptr);
+    ASSERT_TRUE(fresh_planner.StartPlan());
+    {
+        std::unique_lock<std::mutex> lock(gate_mu);
+        ASSERT_TRUE(gate_cv.wait_for(lock, std::chrono::milliseconds(5000), [&] { return entered_hook; }));
+    }
+    fresh_planner.Update(root, panda, 1, 1, /*is_play_mode=*/true, 0.016);
+    EXPECT_EQ(fresh_planner.GetStatus(), MotionPlanningStatus::Cancelled);
+    {
+        std::lock_guard<std::mutex> lock(gate_mu);
+        release_hook = true;
+    }
+    gate_cv.notify_all();
+    ASSERT_TRUE(fresh_planner.WaitForIdle(std::chrono::milliseconds(10000)));
+    fresh_planner.SetTestWorkerHooks(nullptr, nullptr);
+    fresh_planner.Update(root, panda, 1, 1, /*is_play_mode=*/false, 0.0);
+    EXPECT_EQ(fresh_planner.GetStatus(), MotionPlanningStatus::Cancelled);
+
+    Object::Delete(root);
+}
+
+TEST(MotionPlanningSession, LiveClearanceUsesLatestSnapshotAcrossObstacleMoveUndoRedo) {
+    ProjectSettings settings;
+    Node* root = LoadPandaWorld(&settings);
+    ASSERT_NE(root, nullptr);
+    Robot3D* panda = FindFirstRobot(root);
+    ASSERT_NE(panda, nullptr);
+
+    // Add a movable box obstacle initially far from the arm.
+    auto* obstacle = Object::New<Node3D>();
+    obstacle->SetName("LiveClearanceObstacle");
+    obstacle->SetPosition({1.35, 0.0, 0.45});
+    auto* col = Object::New<CollisionShape3D>();
+    col->SetName("ObstacleShape");
+    auto box = MakeRef<BoxShape3D>();
+    box->SetSize({0.16, 0.16, 0.16});
+    col->SetShape(box);
+    obstacle->AddChild(col);
+    root->AddChild(obstacle);
+
+    PlanningSceneBridge bridge;
+    MotionPlanningSession planner(&bridge);
+    SceneCommandStack cmd_stack;
+    planner.Update(root, panda, /*scene_epoch=*/1, cmd_stack.GetVersion(), /*is_play_mode=*/false, 0.0);
+    ASSERT_TRUE(bridge.IsReady());
+
+    const Eigen::VectorXd q_start = MakeSafePandaStart(bridge);
+    Eigen::VectorXd q_goal = q_start;
+    q_goal(0) += 0.40;
+    planner.SetStartJointPositions(q_start);
+    planner.SetGoalJointPositions(q_goal);
+
+    MotionPlanningConfig cfg = planner.GetConfig();
+    cfg.waypoints = 10;
+    cfg.timeout_s = 10.0;
+    planner.SetConfig(cfg);
+
+    ASSERT_TRUE(planner.StartPlan());
+    ASSERT_TRUE(planner.WaitForIdle(std::chrono::milliseconds(10000)));
+    planner.Update(root, panda, 1, cmd_stack.GetVersion(), false, 0.0);
+    ASSERT_EQ(planner.GetStatus(), MotionPlanningStatus::Ready) << planner.GetDiagnostics().status_message;
+
+    // Pause cursor at t = 0 and verify initial safe live clearance.
+    ASSERT_TRUE(planner.SeekPreviewTime(0.0));
+    const CurrentTimeClearanceData init_clr = planner.GetCurrentTimeClearance();
+    ASSERT_TRUE(init_clr.valid);
+    EXPECT_TRUE(init_clr.uses_live_snapshot);
+    EXPECT_FALSE(init_clr.query_failed);
+    EXPECT_FALSE(init_clr.mesh_intersection);
+    EXPECT_FALSE(init_clr.margin_violation);
+    EXPECT_GT(init_clr.min_distance, 0.0);
+
+    const TrajectoryDebugOverlayData orig_dbg = planner.GetDebugOverlayData();
+    ASSERT_TRUE(orig_dbg.has_sampled_clearance);
+    EXPECT_FALSE(orig_dbg.sampled_mesh_intersection);
+
+    // Move obstacle right into Panda's links at q(0) while preview cursor stays PAUSED at t = 0.
+    Affine3 collide_tf = obstacle->GetTransform();
+    collide_tf.translation() = Vector3(0.01, 0.0, 0.30);
+    ASSERT_TRUE(cmd_stack.Execute(
+            std::make_unique<SetNode3DTransformCommand>(obstacle->GetInstanceId(), collide_tf, false)));
+    planner.Update(root, panda, 1, cmd_stack.GetVersion(), false, 0.0);
+
+    // Trajectory becomes Stale; historical whole-trajectory profile remains on planned_snapshot_,
+    // while paused cursor live clearance MUST automatically reflect the moved obstacle!
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Stale);
+    EXPECT_FALSE(planner.GetDebugOverlayData().sampled_mesh_intersection);
+    EXPECT_NEAR(planner.GetDebugOverlayData().sampled_min_distance, orig_dbg.sampled_min_distance, 1e-9);
+
+    const auto live_snap_colliding = bridge.CaptureSnapshot();
+    ASSERT_NE(live_snap_colliding, nullptr);
+    const auto direct_colliding = planning::evaluate_configuration_clearance(
+            *live_snap_colliding, q_start, cfg.margin, cfg.world_margin, true);
+    ASSERT_TRUE(direct_colliding.valid);
+    ASSERT_TRUE(direct_colliding.mesh_intersection || direct_colliding.margin_violation)
+            << "Test obstacle at (0.01, 0, 0.30) should collide with Panda at q_start";
+
+    const CurrentTimeClearanceData moved_clr = planner.GetCurrentTimeClearance();
+    ASSERT_TRUE(moved_clr.valid);
+    EXPECT_TRUE(moved_clr.uses_live_snapshot);
+    EXPECT_EQ(moved_clr.mesh_intersection, direct_colliding.mesh_intersection);
+    EXPECT_EQ(moved_clr.margin_violation, direct_colliding.margin_violation);
+    EXPECT_EQ(moved_clr.is_self, direct_colliding.is_self);
+    EXPECT_DOUBLE_EQ(moved_clr.required_margin, direct_colliding.required_margin);
+    EXPECT_EQ(moved_clr.shape_pair, direct_colliding.shape_pair);
+    EXPECT_TRUE(moved_clr.mesh_intersection || moved_clr.margin_violation);
+
+    // Undo restores the obstacle -> paused cursor live clearance automatically recovers to initial clearance,
+    // while trajectory remains Stale (Re-Plan still required).
+    ASSERT_TRUE(cmd_stack.Undo());
+    planner.Update(root, panda, 1, cmd_stack.GetVersion(), false, 0.0);
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Stale);
+    const CurrentTimeClearanceData undo_clr = planner.GetCurrentTimeClearance();
+    ASSERT_TRUE(undo_clr.valid);
+    EXPECT_FALSE(undo_clr.mesh_intersection);
+    EXPECT_FALSE(undo_clr.margin_violation);
+    EXPECT_NEAR(undo_clr.min_distance, init_clr.min_distance, 1e-6);
+
+    // Redo re-applies the obstacle move -> paused cursor live clearance automatically detects collision again.
+    ASSERT_TRUE(cmd_stack.Redo());
+    planner.Update(root, panda, 1, cmd_stack.GetVersion(), false, 0.0);
+    EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Stale);
+    const CurrentTimeClearanceData redo_clr = planner.GetCurrentTimeClearance();
+    ASSERT_TRUE(redo_clr.valid);
+    EXPECT_TRUE(redo_clr.mesh_intersection || redo_clr.margin_violation);
+    EXPECT_EQ(redo_clr.mesh_intersection, moved_clr.mesh_intersection);
+
+    // Undo again, then raise margins above current distance -> cache invalidates immediately and flags violation.
+    ASSERT_TRUE(cmd_stack.Undo());
+    planner.Update(root, panda, 1, cmd_stack.GetVersion(), false, 0.0);
+    ASSERT_FALSE(planner.GetCurrentTimeClearance().margin_violation);
+    MotionPlanningConfig tight_cfg = planner.GetConfig();
+    tight_cfg.margin = undo_clr.min_distance + 0.015;
+    tight_cfg.world_margin = undo_clr.min_distance + 0.015;
+    planner.SetConfig(tight_cfg);
+    EXPECT_TRUE(planner.GetCurrentTimeClearance().valid);
+    EXPECT_TRUE(planner.GetCurrentTimeClearance().margin_violation);
+
+    // Toggling show_collision_witnesses off/on immediately clears and restores live clearance cache.
+    tight_cfg.show_collision_witnesses = false;
+    planner.SetConfig(tight_cfg);
+    EXPECT_FALSE(planner.GetCurrentTimeClearance().valid);
+    tight_cfg.show_collision_witnesses = true;
+    planner.SetConfig(tight_cfg);
+    EXPECT_TRUE(planner.GetCurrentTimeClearance().valid);
+    EXPECT_TRUE(planner.GetCurrentTimeClearance().margin_violation);
+
+    Object::Delete(root);
+}
+
+TEST(MotionPlanningSession, LiveClearanceIsolatesQueryExceptionsAndKeepsTimelineOperable) {
+    ProjectSettings settings;
+    Node* root = LoadPandaWorld(&settings);
+    ASSERT_NE(root, nullptr);
+    Robot3D* panda = FindFirstRobot(root);
+    ASSERT_NE(panda, nullptr);
+
+    PlanningSceneBridge bridge;
+    MotionPlanningSession planner(&bridge);
+    planner.Update(root, panda, 1, 1, false, 0.0);
+    ASSERT_TRUE(bridge.IsReady());
+
+    const Eigen::VectorXd q_start = MakeSafePandaStart(bridge);
+    Eigen::VectorXd q_goal = q_start;
+    q_goal(0) += 0.35;
+    planner.SetStartJointPositions(q_start);
+    planner.SetGoalJointPositions(q_goal);
+
+    MotionPlanningConfig cfg = planner.GetConfig();
+    cfg.waypoints = 10;
+    cfg.timeout_s = 10.0;
+    planner.SetConfig(cfg);
+
+    ASSERT_TRUE(planner.StartPlan());
+    ASSERT_TRUE(planner.WaitForIdle(std::chrono::milliseconds(10000)));
+    planner.Update(root, panda, 1, 1, false, 0.0);
+    ASSERT_EQ(planner.GetStatus(), MotionPlanningStatus::Ready) << planner.GetDiagnostics().status_message;
+
+    ASSERT_TRUE(planner.SeekPreviewTime(0.0));
+    ASSERT_TRUE(planner.GetCurrentTimeClearance().valid);
+
+    // 1. std::exception from Coal clearance query is isolated; witnesses cleared; timeline stays operable.
+    planner.SetTestClearanceQueryHook([](double) {
+        throw std::runtime_error("invalid witnesses or separation normal");
+    });
+    const double t1 = std::min(0.05, planner.GetTrajectoryDuration() * 0.5);
+    ASSERT_NO_THROW(EXPECT_TRUE(planner.SeekPreviewTime(t1)));
+    {
+        const CurrentTimeClearanceData& clr = planner.GetCurrentTimeClearance();
+        EXPECT_FALSE(clr.valid);
+        EXPECT_TRUE(clr.query_failed);
+        EXPECT_FALSE(clr.has_witness_points);
+        EXPECT_NE(clr.error_message.find("invalid witnesses or separation normal"), std::string::npos);
+        EXPECT_TRUE(planner.IsPreviewActive());
+        EXPECT_NEAR(planner.GetPreviewTime(), t1, 1e-9);
+        EXPECT_FALSE(planner.GetPreviewOverlayMeshes().empty());
+    }
+
+    // 2. Non-std::exception is also isolated without crashing editor main thread.
+    planner.SetTestClearanceQueryHook([](double) {
+        throw 42;
+    });
+    ASSERT_NO_THROW(EXPECT_TRUE(planner.StepPreview(1)));
+    {
+        const CurrentTimeClearanceData& clr = planner.GetCurrentTimeClearance();
+        EXPECT_FALSE(clr.valid);
+        EXPECT_TRUE(clr.query_failed);
+        EXPECT_FALSE(clr.has_witness_points);
+        EXPECT_FALSE(clr.error_message.empty());
+        EXPECT_GT(planner.GetPreviewTime(), t1);
+    }
+
+    // 3. Clearing the fault allows subsequent cursor movement to recover valid live clearance cleanly.
+    planner.SetTestClearanceQueryHook(nullptr);
+    ASSERT_NO_THROW(EXPECT_TRUE(planner.StepPreview(1)));
+    {
+        const CurrentTimeClearanceData& clr = planner.GetCurrentTimeClearance();
+        EXPECT_TRUE(clr.valid);
+        EXPECT_FALSE(clr.query_failed);
+        EXPECT_TRUE(clr.error_message.empty());
+    }
+
+    Object::Delete(root);
+}
+
+TEST(MotionPlanningSession, TrajectoryJsonRoundTripJointPermutationAndEligibilityGates) {
+    ProjectSettings settings;
+    Node* root = LoadPandaWorld(&settings);
+    ASSERT_NE(root, nullptr);
+    Robot3D* panda = FindFirstRobot(root);
+    ASSERT_NE(panda, nullptr);
+
+    auto* obstacle = Object::New<Node3D>();
+    obstacle->SetName("IoEligibilityObstacle");
+    obstacle->SetPosition({1.35, 0.0, 0.45});
+    auto* col = Object::New<CollisionShape3D>();
+    col->SetName("ObstacleShape");
+    auto box = MakeRef<BoxShape3D>();
+    box->SetSize({0.16, 0.16, 0.16});
+    col->SetShape(box);
+    obstacle->AddChild(col);
+    root->AddChild(obstacle);
+
+    const std::filesystem::path tmp_dir =
+            std::filesystem::temp_directory_path() / "gobot_b1b_trajectory_io_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    PlanningSceneBridge bridge;
+    MotionPlanningSession planner(&bridge);
+    SceneCommandStack cmd_stack;
+    planner.Update(root, panda, /*scene_epoch=*/1, cmd_stack.GetVersion(), false, 0.0);
+    ASSERT_TRUE(bridge.IsReady());
+
+    const Eigen::VectorXd q_start = MakeSafePandaStart(bridge);
+    Eigen::VectorXd q_goal = q_start;
+    q_goal(0) += 0.35;
+    q_goal(3) += 0.20;
+    planner.SetStartJointPositions(q_start);
+    planner.SetGoalJointPositions(q_goal);
+
+    MotionPlanningConfig cfg = planner.GetConfig();
+    cfg.waypoints = 10;
+    cfg.spline_order = 5;
+    cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+            ? MotionPlanningRetimer::Toppra
+            : MotionPlanningRetimer::Builtin;
+    cfg.stop_at_endpoints = true;
+    cfg.use_default_jerk_limit = true;
+    cfg.default_jerk_limit = 100.0;
+    cfg.strict_ccd = true;
+    cfg.timeout_s = 10.0;
+    planner.SetConfig(cfg);
+
+    ASSERT_TRUE(planner.StartPlan());
+    ASSERT_TRUE(planner.WaitForIdle(std::chrono::milliseconds(10000)));
+    planner.Update(root, panda, 1, cmd_stack.GetVersion(), false, 0.0);
+    ASSERT_EQ(planner.GetStatus(), MotionPlanningStatus::Ready) << planner.GetDiagnostics().status_message;
+    ASSERT_TRUE(planner.IsTrajectoryExecutable()) << planner.GetExecutionEligibility().reason;
+    const auto* orig_traj = planner.GetTrajectoryNative();
+    ASSERT_NE(orig_traj, nullptr);
+
+    // 1. Export to .gtraj.json Schema v1 and verify JSON fields.
+    const std::filesystem::path exported_path = tmp_dir / "panda_order5.gtraj.json";
+    std::string io_err;
+    ASSERT_TRUE(planner.ExportTrajectoryToJsonFile(exported_path.string(), &io_err)) << io_err;
+    std::ifstream ifs(exported_path);
+    ASSERT_TRUE(ifs.is_open());
+    const Json exported_json = Json::parse(ifs);
+    EXPECT_EQ(exported_json.at("schema_version").get<int>(), 1);
+    EXPECT_EQ(exported_json.at("format").get<std::string>(), "gobot.trajectory");
+    EXPECT_EQ(exported_json.at("robot_name").get<std::string>(), bridge.GetRobotName());
+    EXPECT_EQ(exported_json.at("spline_order").get<int>(), 5);
+    EXPECT_TRUE(exported_json.at("dt").is_null());
+    ASSERT_EQ(exported_json.at("joint_names").size(), static_cast<std::size_t>(orig_traj->num_joints()));
+    EXPECT_NE(exported_json.at("joint_names")[0].get<std::string>().find("::"), std::string::npos);
+
+    // 2. Import into a fresh session -> Ready, executable, full profile + clearance + witness, exact numbers.
+    MotionPlanningSession importer(&bridge);
+    importer.Update(root, panda, 1, cmd_stack.GetVersion(), false, 0.0);
+    importer.SetConfig(cfg);
+    ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(exported_path.string(), &io_err)) << io_err;
+    EXPECT_EQ(importer.GetStatus(), MotionPlanningStatus::Ready);
+    EXPECT_TRUE(importer.IsTrajectoryExecutable()) << importer.GetExecutionEligibility().reason;
+    const TrajectoryExecutionEligibility e_ok = importer.GetExecutionEligibility();
+    EXPECT_TRUE(e_ok.valid);
+    EXPECT_TRUE(e_ok.snapshot_matches);
+    EXPECT_TRUE(e_ok.joint_mapping_ok);
+    EXPECT_TRUE(e_ok.timing_valid);
+    EXPECT_TRUE(e_ok.dynamics_and_collision_ok);
+    EXPECT_TRUE(e_ok.inactive_joints_locked);
+    EXPECT_TRUE(e_ok.stationary_start);
+    EXPECT_TRUE(e_ok.stationary_goal);
+    EXPECT_EQ(e_ok.strict_ccd_status, StrictCCDStatus::Passed);
+    EXPECT_TRUE(importer.GetTrajectoryProfile().valid);
+    EXPECT_TRUE(importer.GetTrajectoryProfile().has_clearance_profile);
+    EXPECT_TRUE(importer.GetDebugOverlayData().has_sampled_clearance);
+    EXPECT_TRUE(importer.GetCurrentTimeClearance().valid);
+
+    const auto* roundtrip_traj = importer.GetTrajectoryNative();
+    ASSERT_NE(roundtrip_traj, nullptr);
+    EXPECT_TRUE(roundtrip_traj->times.isApprox(orig_traj->times, 1e-12));
+    EXPECT_TRUE(roundtrip_traj->positions.isApprox(orig_traj->positions, 1e-12));
+    EXPECT_TRUE(roundtrip_traj->velocities.isApprox(orig_traj->velocities, 1e-12));
+    EXPECT_TRUE(roundtrip_traj->accelerations.isApprox(orig_traj->accelerations, 1e-12));
+
+    auto write_json_file = [&](const std::string& filename, const Json& j) -> std::filesystem::path {
+        const std::filesystem::path p = tmp_dir / filename;
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs << j.dump(2) << "\n";
+        return p;
+    };
+
+    // 3. Reversed joint permutation using short (unqualified) joint names -> auto-reorders to exact match.
+    {
+        Json perm = exported_json;
+        const std::size_t J = bridge.GetJointNames().size();
+        Json rev_names = Json::array();
+        for (std::size_t i = 0; i < J; ++i) {
+            rev_names.push_back(bridge.GetJointNames()[J - 1 - i]);
+        }
+        perm["joint_names"] = rev_names;
+        for (const char* key : {"positions", "velocities", "accelerations"}) {
+            for (auto& row : perm[key]) {
+                std::reverse(row.begin(), row.end());
+            }
+        }
+        const auto perm_path = write_json_file("permuted_short.gtraj.json", perm);
+        ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(perm_path.string(), &io_err)) << io_err;
+        EXPECT_TRUE(importer.IsTrajectoryExecutable()) << importer.GetExecutionEligibility().reason;
+        ASSERT_NE(importer.GetTrajectoryNative(), nullptr);
+        EXPECT_TRUE(importer.GetTrajectoryNative()->positions.isApprox(orig_traj->positions, 1e-12));
+        EXPECT_TRUE(importer.GetTrajectoryNative()->velocities.isApprox(orig_traj->velocities, 1e-12));
+        EXPECT_TRUE(importer.GetTrajectoryNative()->accelerations.isApprox(orig_traj->accelerations, 1e-12));
+    }
+
+    // 4. Hard rejections must return false and preserve previously loaded trajectory intact.
+    const double saved_dur = importer.GetTrajectoryDuration();
+    auto expect_hard_reject = [&](const std::string& label, const std::filesystem::path& path) {
+        std::string err;
+        EXPECT_FALSE(importer.ImportTrajectoryFromJsonFile(path.string(), &err)) << label;
+        EXPECT_FALSE(err.empty()) << label;
+        EXPECT_TRUE(importer.HasTrajectory()) << label;
+        EXPECT_DOUBLE_EQ(importer.GetTrajectoryDuration(), saved_dur) << label;
+    };
+    {
+        const auto bad_syntax = tmp_dir / "corrupt.gtraj.json";
+        std::ofstream ofs(bad_syntax);
+        ofs << "{ not valid json";
+        ofs.close();
+        expect_hard_reject("corrupt_json", bad_syntax);
+    }
+    {
+        Json j = exported_json;
+        j["schema_version"] = 2;
+        expect_hard_reject("bad_schema_version", write_json_file("bad_ver.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["schema_version"] = true;
+        expect_hard_reject("bool_schema_version", write_json_file("bool_ver.gtraj.json", j));
+    }
+    {
+        // P2-2: 64-bit integers that wrap to 1 / 3 / 5 under unchecked 32-bit int narrowing MUST be rejected.
+        Json j = exported_json;
+        j["schema_version"] = static_cast<std::int64_t>(4294967297LL);
+        expect_hard_reject("overflow_schema_version_pos", write_json_file("ovf_ver_pos.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["schema_version"] = static_cast<std::int64_t>(-4294967295LL);
+        expect_hard_reject("overflow_schema_version_neg", write_json_file("ovf_ver_neg.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["schema_version"] = std::numeric_limits<std::uint64_t>::max();
+        expect_hard_reject("overflow_schema_version_u64max", write_json_file("ovf_ver_u64.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["spline_order"] = static_cast<std::int64_t>(4294967301LL);
+        expect_hard_reject("overflow_spline_order_5", write_json_file("ovf_order_5.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["spline_order"] = static_cast<std::int64_t>(4294967299LL);
+        expect_hard_reject("overflow_spline_order_3", write_json_file("ovf_order_3.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["format"] = "other.format";
+        expect_hard_reject("bad_format", write_json_file("bad_fmt.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["spline_order"] = 4;
+        expect_hard_reject("bad_order", write_json_file("bad_order.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["dt"] = -0.01;
+        expect_hard_reject("bad_dt", write_json_file("bad_dt.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["times"][1] = j["times"][0];
+        expect_hard_reject("duplicate_timestamp", write_json_file("dup_time.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["positions"][0][0] = "NaN";
+        expect_hard_reject("non_numeric_nan", write_json_file("nan_pos.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["joint_names"][1] = j["joint_names"][0];
+        expect_hard_reject("duplicate_joint_name", write_json_file("dup_joint.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["joint_names"][0] = bridge.GetJointNames()[0];
+        j["joint_names"][1] = bridge.GetRobotName() + "::" + bridge.GetJointNames()[0];
+        expect_hard_reject("alias_duplicate_joint", write_json_file("alias_dup_joint.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["joint_names"][0] = "other_robot::" + bridge.GetJointNames()[0];
+        expect_hard_reject("unknown_robot_prefix", write_json_file("wrong_robot.gtraj.json", j));
+    }
+    {
+        Json j = exported_json;
+        j["joint_names"].erase(j["joint_names"].end() - 1);
+        for (const char* key : {"positions", "velocities", "accelerations"}) {
+            for (auto& row : j[key]) row.erase(row.end() - 1);
+        }
+        expect_hard_reject("missing_joint", write_json_file("missing_joint.gtraj.json", j));
+    }
+
+    // Play Mode blocks import cleanly.
+    importer.Update(root, panda, 1, cmd_stack.GetVersion(), /*is_play_mode=*/true, 0.016);
+    expect_hard_reject("blocked_during_play", exported_path);
+    importer.Update(root, panda, 1, cmd_stack.GetVersion(), /*is_play_mode=*/false, 0.0);
+
+    // 5. Soft eligibility gates: inspectable on timeline, strictly blocked from MuJoCo execution.
+    // Gate 2: Non-zero time origin (both large 0.25 s and sub-nanosecond-tight 5e-10 s > 1e-12 unified contract).
+    for (const double shift_s : {0.25, 5e-10}) {
+        Json j = exported_json;
+        for (auto& tv : j["times"]) tv = tv.get<double>() + shift_s;
+        ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(
+                write_json_file("t0_shift_" + std::to_string(shift_s) + ".gtraj.json", j).string(), &io_err))
+                << io_err;
+        EXPECT_FALSE(importer.IsTrajectoryExecutable()) << "shift=" << shift_s;
+        EXPECT_FALSE(importer.GetExecutionEligibility().timing_valid) << "shift=" << shift_s;
+        EXPECT_TRUE(importer.GetExecutionEligibility().valid) << "shift=" << shift_s;
+    }
+
+    // P2-1: Unified endpoint rest tolerances (|v| <= 1e-6, quintic |a| <= 1e-5) match OnlineTrajectoryExecutor.
+    {
+        const auto canon_names = planner.GetPlannedSnapshot()->kin.joint_names();
+        const int J = static_cast<int>(canon_names.size());
+        auto make_rest_traj = [&](int order, double v0, double v1, double a0, double a1) {
+            planning::TrajectoryNative tr;
+            tr.spline_order = order;
+            tr.times = (Eigen::VectorXd(2) << 0.0, 1.0).finished();
+            tr.positions.resize(2, J);
+            tr.positions.row(0) = q_start.transpose();
+            tr.positions.row(1) = q_start.transpose();
+            tr.velocities = planning::RowMatrixXd::Zero(2, J);
+            tr.accelerations = planning::RowMatrixXd::Zero(2, J);
+            tr.velocities(0, 0) = v0;
+            tr.velocities(1, 0) = v1;
+            tr.accelerations(0, 0) = a0;
+            tr.accelerations(1, 0) = a1;
+            return tr;
+        };
+        // Goal velocity 5e-5 rad/s (> 1e-6, < old 1e-4) must fail stationary_goal on both order 3 and 5.
+        for (int order : {3, 5}) {
+            const auto p_vg = tmp_dir / ("tol_vgoal_o" + std::to_string(order) + ".gtraj.json");
+            ASSERT_TRUE(WriteTrajectoryJsonFile(p_vg.string(), make_rest_traj(order, 0.0, 5e-5, 0.0, 0.0),
+                                                bridge.GetRobotName(), canon_names, {}, &io_err)) << io_err;
+            ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(p_vg.string(), &io_err)) << io_err;
+            EXPECT_TRUE(importer.GetExecutionEligibility().dynamics_and_collision_ok) << "order=" << order;
+            EXPECT_FALSE(importer.GetExecutionEligibility().stationary_goal) << "order=" << order;
+            EXPECT_FALSE(importer.IsTrajectoryExecutable()) << "order=" << order;
+
+            const auto p_vs = tmp_dir / ("tol_vstart_o" + std::to_string(order) + ".gtraj.json");
+            ASSERT_TRUE(WriteTrajectoryJsonFile(p_vs.string(), make_rest_traj(order, 5e-5, 0.0, 0.0, 0.0),
+                                                bridge.GetRobotName(), canon_names, {}, &io_err)) << io_err;
+            ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(p_vs.string(), &io_err)) << io_err;
+            EXPECT_FALSE(importer.GetExecutionEligibility().stationary_start) << "order=" << order;
+            EXPECT_FALSE(importer.IsTrajectoryExecutable()) << "order=" << order;
+        }
+        // Order-5 goal/start acceleration 5e-5 rad/s^2 (> 1e-5, < old 1e-4) must fail stationary_goal/start.
+        {
+            const auto p_ag = tmp_dir / "tol_agoal_o5.gtraj.json";
+            ASSERT_TRUE(WriteTrajectoryJsonFile(p_ag.string(), make_rest_traj(5, 0.0, 0.0, 0.0, 5e-5),
+                                                bridge.GetRobotName(), canon_names, {}, &io_err)) << io_err;
+            ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(p_ag.string(), &io_err)) << io_err;
+            EXPECT_FALSE(importer.GetExecutionEligibility().stationary_goal);
+            EXPECT_FALSE(importer.IsTrajectoryExecutable());
+
+            const auto p_as = tmp_dir / "tol_astart_o5.gtraj.json";
+            ASSERT_TRUE(WriteTrajectoryJsonFile(p_as.string(), make_rest_traj(5, 0.0, 0.0, 5e-5, 0.0),
+                                                bridge.GetRobotName(), canon_names, {}, &io_err)) << io_err;
+            ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(p_as.string(), &io_err)) << io_err;
+            EXPECT_FALSE(importer.GetExecutionEligibility().stationary_start);
+            EXPECT_FALSE(importer.IsTrajectoryExecutable());
+        }
+    }
+
+    // Gate 5: Dynamically-feasible moving-start trajectory (exact suffix slice at 25% of duration) ->
+    // passes Gate 1 (Ready for timeline inspection!) while strictly failing Gate 5 (blocked from MuJoCo).
+    {
+        const double t_cut = 0.25 * planner.GetTrajectoryDuration();
+        const planning::TrajectoryNative moving_suffix = planning::slice_trajectory_suffix(*orig_traj, t_cut);
+        const auto canon_names = planner.GetPlannedSnapshot()->kin.joint_names();
+        const auto moving_path = tmp_dir / "moving_start_feasible.gtraj.json";
+        ASSERT_TRUE(WriteTrajectoryJsonFile(moving_path.string(), moving_suffix, bridge.GetRobotName(),
+                                            canon_names, TrajectoryJsonMetadata{}, &io_err)) << io_err;
+        ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(moving_path.string(), &io_err)) << io_err;
+        EXPECT_EQ(importer.GetStatus(), MotionPlanningStatus::Ready);
+        EXPECT_TRUE(importer.GetExecutionEligibility().dynamics_and_collision_ok)
+                << importer.GetExecutionEligibility().reason;
+        EXPECT_TRUE(importer.GetExecutionEligibility().stationary_goal);
+        EXPECT_FALSE(importer.GetExecutionEligibility().stationary_start);
+        EXPECT_FALSE(importer.IsTrajectoryExecutable());
+        EXPECT_TRUE(importer.SeekPreviewTime(0.05));
+    }
+    {
+        Json j = exported_json;
+        j["accelerations"][0][0] = 0.05;  // quintic non-zero start acceleration with zero start velocity
+        ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(
+                write_json_file("moving_start_acc.gtraj.json", j).string(), &io_err)) << io_err;
+        EXPECT_FALSE(importer.GetExecutionEligibility().stationary_start);
+        EXPECT_FALSE(importer.IsTrajectoryExecutable());
+    }
+
+    // Gate 6: Dynamically-feasible non-stationary goal (exact prefix slice [0, 75%]) ->
+    // passes Gate 1 & Gate 5 while failing Gate 6 (HoldingGoal rest check).
+    {
+        const double t_end = 0.75 * planner.GetTrajectoryDuration();
+        const planning::TrajectoryNative open_prefix = planning::slice_trajectory_interval(*orig_traj, 0.0, t_end);
+        const auto canon_names = planner.GetPlannedSnapshot()->kin.joint_names();
+        const auto prefix_path = tmp_dir / "non_stationary_goal_feasible.gtraj.json";
+        ASSERT_TRUE(WriteTrajectoryJsonFile(prefix_path.string(), open_prefix, bridge.GetRobotName(),
+                                            canon_names, TrajectoryJsonMetadata{}, &io_err)) << io_err;
+        ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(prefix_path.string(), &io_err)) << io_err;
+        EXPECT_EQ(importer.GetStatus(), MotionPlanningStatus::Ready);
+        EXPECT_TRUE(importer.GetExecutionEligibility().dynamics_and_collision_ok)
+                << importer.GetExecutionEligibility().reason;
+        EXPECT_TRUE(importer.GetExecutionEligibility().stationary_start);
+        EXPECT_FALSE(importer.GetExecutionEligibility().stationary_goal);
+        EXPECT_FALSE(importer.IsTrajectoryExecutable());
+    }
+    {
+        Json j = exported_json;
+        const std::size_t last = j["accelerations"].size() - 1;
+        j["accelerations"][last][0] = 0.05;  // quintic non-zero goal acceleration
+        ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(
+                write_json_file("non_stationary_goal_acc.gtraj.json", j).string(), &io_err)) << io_err;
+        EXPECT_FALSE(importer.GetExecutionEligibility().stationary_goal);
+        EXPECT_FALSE(importer.IsTrajectoryExecutable());
+    }
+
+    // Gate 4: Inactive/locked joint drift when planning group is a subset.
+    {
+        MotionPlanningConfig sub_cfg = cfg;
+        sub_cfg.use_all_joints = false;
+        // Lock joint 0 (which actually moves in exported_json from q_start(0) to q_start(0)+0.35!).
+        sub_cfg.selected_joint_names.assign(bridge.GetJointNames().begin() + 1, bridge.GetJointNames().end());
+        importer.SetConfig(sub_cfg);
+        ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(exported_path.string(), &io_err)) << io_err;
+        EXPECT_FALSE(importer.GetExecutionEligibility().inactive_joints_locked);
+        EXPECT_FALSE(importer.IsTrajectoryExecutable());
+
+        // P1: Continuous locked-joint drift on long segments even when endpoint derivatives are <= 9e-10!
+        // Lock joint 0 (panda_joint1) and inject interior quintic & cubic Hermite excursions.
+        {
+            const auto canon_names = planner.GetPlannedSnapshot()->kin.joint_names();
+            const int J = static_cast<int>(canon_names.size());
+            auto make_drift = [&](int order, double dur, double v0, double v1, double a0, double a1) {
+                planning::TrajectoryNative tr;
+                tr.spline_order = order;
+                tr.times = (Eigen::VectorXd(2) << 0.0, dur).finished();
+                tr.positions.resize(2, J);
+                tr.positions.row(0) = q_start.transpose();
+                tr.positions.row(1) = q_start.transpose();
+                tr.velocities = planning::RowMatrixXd::Zero(2, J);
+                tr.accelerations = planning::RowMatrixXd::Zero(2, J);
+                tr.velocities(0, 0) = v0;
+                tr.velocities(1, 0) = v1;
+                tr.accelerations(0, 0) = a0;
+                tr.accelerations(1, 0) = a1;
+                return tr;
+            };
+            const auto p_o5 = tmp_dir / "locked_drift_o5_40000s.gtraj.json";
+            ASSERT_TRUE(WriteTrajectoryJsonFile(
+                    p_o5.string(), make_drift(5, 40000.0, 0.0, 0.0, 9e-10, 9e-10),
+                    bridge.GetRobotName(), canon_names, {}, &io_err)) << io_err;
+            ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(p_o5.string(), &io_err)) << io_err;
+            EXPECT_FALSE(importer.GetExecutionEligibility().inactive_joints_locked);
+            EXPECT_FALSE(importer.IsTrajectoryExecutable());
+
+            const auto p_o3 = tmp_dir / "locked_drift_o3_40000s.gtraj.json";
+            ASSERT_TRUE(WriteTrajectoryJsonFile(
+                    p_o3.string(), make_drift(3, 40000.0, 9e-10, -9e-10, 0.0, 0.0),
+                    bridge.GetRobotName(), canon_names, {}, &io_err)) << io_err;
+            ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(p_o3.string(), &io_err)) << io_err;
+            EXPECT_FALSE(importer.GetExecutionEligibility().inactive_joints_locked);
+            EXPECT_FALSE(importer.IsTrajectoryExecutable());
+        }
+
+        // Locking joint 6 (which stays stationary in a straight move? Check via RevalidateExecutionEligibility
+        // with mismatched expected_locked_q on a truly constant joint).
+        sub_cfg.selected_joint_names.assign(bridge.GetJointNames().begin(), bridge.GetJointNames().end() - 1);
+        importer.SetConfig(sub_cfg);
+        // Create a JSON where joint 6 is strictly constant, then revalidate against a mismatched expected_locked_q.
+        Json const_j6 = exported_json;
+        const double j6_val = const_j6["positions"][0][6].get<double>();
+        for (std::size_t k = 0; k < const_j6["times"].size(); ++k) {
+            const_j6["positions"][k][6] = j6_val;
+            const_j6["velocities"][k][6] = 0.0;
+            const_j6["accelerations"][k][6] = 0.0;
+        }
+        ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(
+                write_json_file("const_j6.gtraj.json", const_j6).string(), &io_err)) << io_err;
+        EXPECT_TRUE(importer.GetExecutionEligibility().inactive_joints_locked);
+        EXPECT_TRUE(importer.IsTrajectoryExecutable());
+        Eigen::VectorXd mismatched_q = q_start;
+        mismatched_q(6) = j6_val + 0.1;
+        const auto reval = importer.RevalidateExecutionEligibility(&mismatched_q);
+        EXPECT_FALSE(reval.inactive_joints_locked);
+        EXPECT_FALSE(reval.executable_in_mujoco);
+
+        // Restore all joints active.
+        importer.SetConfig(cfg);
+    }
+
+    // Gate 1: Out-of-bounds position -> imports as Stale (inspectable, not executable).
+    {
+        Json j = exported_json;
+        j["positions"][1][0] = 100.0;
+        ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(
+                write_json_file("oob_pos.gtraj.json", j).string(), &io_err)) << io_err;
+        EXPECT_EQ(importer.GetStatus(), MotionPlanningStatus::Stale);
+        EXPECT_FALSE(importer.GetExecutionEligibility().dynamics_and_collision_ok);
+        EXPECT_FALSE(importer.IsTrajectoryExecutable());
+    }
+
+    // Gate 1 + Snapshot staleness: Move obstacle into trajectory path -> previously valid trajectory
+    // becomes non-executable on Revalidate AND fails Gate 1 when freshly imported onto colliding scene!
+    ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(exported_path.string(), &io_err)) << io_err;
+    ASSERT_TRUE(importer.IsTrajectoryExecutable());
+    Affine3 collide_tf = obstacle->GetTransform();
+    collide_tf.translation() = Vector3(0.01, 0.0, 0.30);
+    ASSERT_TRUE(cmd_stack.Execute(
+            std::make_unique<SetNode3DTransformCommand>(obstacle->GetInstanceId(), collide_tf, false)));
+    importer.Update(root, panda, 1, cmd_stack.GetVersion(), false, 0.0);
+    EXPECT_EQ(importer.GetStatus(), MotionPlanningStatus::Stale);
+    EXPECT_FALSE(importer.IsTrajectoryExecutable());
+    const auto stale_reval = importer.RevalidateExecutionEligibility();
+    EXPECT_FALSE(stale_reval.snapshot_matches);
+    EXPECT_FALSE(stale_reval.dynamics_and_collision_ok);
+    EXPECT_FALSE(stale_reval.executable_in_mujoco);
+
+    ASSERT_TRUE(importer.ImportTrajectoryFromJsonFile(exported_path.string(), &io_err)) << io_err;
+    EXPECT_EQ(importer.GetStatus(), MotionPlanningStatus::Stale);
+    EXPECT_FALSE(importer.GetExecutionEligibility().dynamics_and_collision_ok);
+    EXPECT_FALSE(importer.IsTrajectoryExecutable());
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    Object::Delete(root);
 }
 
 #endif

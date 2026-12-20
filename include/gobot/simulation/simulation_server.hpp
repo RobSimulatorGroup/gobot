@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,9 @@ class GOBOT_EXPORT SimulationServer : public Object {
 
 public:
     using FixedStepCallback = std::function<void(RealType fixed_delta)>;
+    using FixedStepCompletedCallback =
+            std::function<void(const std::shared_ptr<const SimulationStateFrame>& frame)>;
+    using FixedStepCompletedCallbackId = std::uint64_t;
 
     explicit SimulationServer(PhysicsBackendType backend_type = PhysicsBackendType::Null,
                               bool register_singleton = true);
@@ -135,6 +139,25 @@ public:
 
     bool StepOnce(const FixedStepCallback& fixed_step_callback);
 
+    // Cancels the in-progress fixed step when invoked from inside a pre-step FixedStepCallback
+    // (sync StepOnce/Step or async RequestStep/AdvanceRealtime), including paused single-step calls.
+    // Has no effect when called outside a pre-step callback.
+    void CancelCurrentFixedStep();
+
+    // Owner-thread post-step notification invoked once after every completed physics
+    // fixed step (sync StepOnce/Step, async PollWorker/PollExternalWorker) after the
+    // state frame is published and before any next step is submitted.
+    // Returns a non-zero registration ID (or 0 when clearing with an empty callback).
+    // When bind_to_current_epoch is true, the registration automatically expires and
+    // is released once session_clock_epoch_ advances (ClearWorld/Reset/Build/Rebuild).
+    FixedStepCompletedCallbackId SetFixedStepCompletedCallback(
+            FixedStepCompletedCallback callback,
+            bool bind_to_current_epoch = false);
+    [[nodiscard]] bool IsFixedStepCompletedCallbackActive(FixedStepCompletedCallbackId callback_id) const;
+    bool ClearFixedStepCompletedCallback(FixedStepCompletedCallbackId callback_id);
+    void ClearFixedStepCompletedCallback();
+    [[nodiscard]] std::uint64_t GetSessionClockEpoch() const { return session_clock_epoch_; }
+
     // Editor scheduling. All calls and callbacks stay on the owner thread.
     bool SetAsyncSteppingEnabled(bool enabled);
     bool IsAsyncSteppingEnabled() const { return async_stepping_enabled_; }
@@ -182,7 +205,9 @@ private:
     struct FixedStepResult {
         bool succeeded{false};
         bool advanced{false};
+        bool cancelled{false};
         bool session_changed{false};
+        bool post_step_session_changed{false};
     };
 
     bool EnsureWorldReady();
@@ -203,6 +228,17 @@ private:
     void ClearExternalSession();
 
     FixedStepResult StepFixed(const FixedStepCallback* fixed_step_callback = nullptr);
+
+    bool HasActiveFixedStepCompletedCallback() const;
+
+    void NotifyFixedStepCompleted(const std::shared_ptr<const SimulationStateFrame>& frame);
+
+    std::shared_ptr<const SimulationStateFrame> CaptureCompletedExternalStateFrame(
+            const Ref<ExternalSimulationDriver>& driver,
+            std::uint64_t expected_epoch,
+            std::uint64_t expected_tick,
+            RealType expected_time,
+            const PhysicsStepResult& step_result) const;
 
     bool ApplyWorldStateToScene();
 
@@ -256,6 +292,13 @@ private:
     SimulationCheckpoint completed_checkpoint_;
     std::weak_ptr<const SimulationStateFrame> last_applied_frame_;
     bool deferred_scene_sync_pending_{false};
+    std::shared_ptr<FixedStepCompletedCallback> fixed_step_completed_callback_;
+    FixedStepCompletedCallbackId fixed_step_completed_callback_id_{0};
+    FixedStepCompletedCallbackId next_fixed_step_completed_callback_id_{1};
+    std::optional<std::uint64_t> fixed_step_completed_bound_epoch_;
+    int pre_step_callback_dispatch_depth_{0};
+    bool cancel_pending_fixed_step_{false};
+    int completed_callback_dispatch_depth_{0};
 };
 
 } // namespace gobot

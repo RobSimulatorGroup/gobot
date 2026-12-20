@@ -40,6 +40,23 @@ public:
             PhysicsJointControlMode mode, RealType target) override {
         return SetEnvironmentJointControl(0, robot, joint, mode, target);
     }
+    bool SetEnvironmentJointCommand(std::size_t environment, const std::string& robot,
+            const std::string& joint, const JointControllerCommand& command) override;
+    bool SetJointCommand(const std::string& robot, const std::string& joint,
+            const JointControllerCommand& command) override {
+        return SetEnvironmentJointCommand(0, robot, joint, command);
+    }
+    bool SetEnvironmentJointGains(std::size_t environment, const std::string& robot,
+            const std::string& joint, const JointControllerGains& gains) override;
+    bool SetJointGains(const std::string& robot, const std::string& joint,
+            const JointControllerGains& gains) override {
+        return SetEnvironmentJointGains(0, robot, joint, gains);
+    }
+    bool ClearEnvironmentJointGains(std::size_t environment, const std::string& robot,
+            const std::string& joint) override;
+    bool ClearJointGains(const std::string& robot, const std::string& joint) override {
+        return ClearEnvironmentJointGains(0, robot, joint);
+    }
     bool ResetJointState(const std::string& robot, const std::string& joint,
             RealType position, RealType velocity) override;
     bool ResetEnvironmentJointState(std::size_t environment, const std::string& robot,

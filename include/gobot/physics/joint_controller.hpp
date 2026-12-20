@@ -8,12 +8,20 @@
 
 #include <cstdint>
 #include <deque>
+#include <string>
 #include <vector>
 
 #include "gobot/core/math/geometry.hpp"
 
 namespace gobot {
 
+// Joint control mode requested by Gobot controllers.
+// Passive means no Gobot controller override: backends restore native baseline
+// actuator parameters with zero control input (ctrl = 0, qfrc_applied = 0).
+// On MuJoCo worlds with authored native <position> actuators, baseline ctrl = 0
+// still pulls non-zero joint positions toward 0 (matching freshly built/reset
+// worlds). Command Position(target_position = q) to hold a non-zero pose, or
+// Effort(0) to explicitly mute native position actuators and apply zero torque.
 enum class PhysicsJointControlMode {
     Passive,
     Position,
@@ -40,6 +48,7 @@ struct JointControllerCommand {
     RealType target_position{0.0};
     RealType target_velocity{0.0};
     RealType target_effort{0.0};
+    bool compensate_bias{false};
 };
 
 struct JointControllerState {
@@ -118,7 +127,14 @@ public:
     RealType ComputeEffort(const JointControllerState& state,
                            const JointControllerCommand& command,
                            const JointControllerLimits& limits,
-                           RealType delta_time);
+                           RealType delta_time,
+                           RealType bias_compensation_effort = 0.0);
+
+    RealType ComputeEffortFromProcessedCommand(const JointControllerState& state,
+                                               const JointControllerCommand& processed_command,
+                                               const JointControllerLimits& limits,
+                                               RealType delta_time,
+                                               RealType bias_compensation_effort = 0.0);
 
     static RealType ClampTargetPosition(RealType target_position, const JointControllerLimits& limits);
 
@@ -139,6 +155,12 @@ private:
     RealType previous_target_{0.0};
     bool has_previous_target_{false};
 };
+
+GOBOT_EXPORT bool ValidateJointControllerCommand(const JointControllerCommand& command,
+                                                 std::string* error = nullptr);
+
+GOBOT_EXPORT bool ValidateJointControllerGains(const JointControllerGains& gains,
+                                               std::string* error = nullptr);
 
 JointControllerLimits MakeJointControllerLimits(const PhysicsJointSnapshot& joint_snapshot);
 

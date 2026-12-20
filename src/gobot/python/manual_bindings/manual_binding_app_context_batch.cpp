@@ -115,6 +115,58 @@ void RegisterManualAppContextBatchBindings(PyAppContextClass& app_context_class)
                     throw std::runtime_error(runtime_scene->GetLastError());
                 }
             }, py::arg("env_id"), py::arg("robot"), py::arg("joint"), py::arg("target_position"))
+            .def("set_batch_joint_command", [](EngineContext& context,
+                                               std::size_t env_id,
+                                               const std::string& robot,
+                                               const std::string& joint,
+                                               const py::handle& command) {
+                SimulationServer* simulation = context.GetSimulationServer();
+                if (simulation == nullptr) {
+                    throw std::runtime_error("active Gobot app context has no SimulationServer");
+                }
+                SimulationScene* runtime_scene = simulation->GetRuntimeScene();
+                if (runtime_scene == nullptr) {
+                    throw std::runtime_error("simulation runtime scene has not been built");
+                }
+                const JointControllerCommand parsed = JointControllerCommandFromPython(command);
+                if (!runtime_scene->SetEnvironmentJointCommand(env_id, robot, joint, parsed)) {
+                    throw std::runtime_error(runtime_scene->GetLastError());
+                }
+            }, py::arg("env_id"), py::arg("robot"), py::arg("joint"), py::arg("command"))
+            .def("set_batch_joint_gains", [](EngineContext& context,
+                                             std::size_t env_id,
+                                             const std::string& robot,
+                                             const std::string& joint,
+                                             const py::handle& gains) {
+                SimulationServer* simulation = context.GetSimulationServer();
+                if (simulation == nullptr) {
+                    throw std::runtime_error("active Gobot app context has no SimulationServer");
+                }
+                SimulationScene* runtime_scene = simulation->GetRuntimeScene();
+                if (runtime_scene == nullptr) {
+                    throw std::runtime_error("simulation runtime scene has not been built");
+                }
+                const JointControllerGains parsed = JointControllerGainsFromPython(gains);
+                if (!runtime_scene->SetEnvironmentJointGains(env_id, robot, joint, parsed)) {
+                    throw std::runtime_error(runtime_scene->GetLastError());
+                }
+            }, py::arg("env_id"), py::arg("robot"), py::arg("joint"), py::arg("gains"))
+            .def("clear_batch_joint_gains", [](EngineContext& context,
+                                               std::size_t env_id,
+                                               const std::string& robot,
+                                               const std::string& joint) {
+                SimulationServer* simulation = context.GetSimulationServer();
+                if (simulation == nullptr) {
+                    throw std::runtime_error("active Gobot app context has no SimulationServer");
+                }
+                SimulationScene* runtime_scene = simulation->GetRuntimeScene();
+                if (runtime_scene == nullptr) {
+                    throw std::runtime_error("simulation runtime scene has not been built");
+                }
+                if (!runtime_scene->ClearEnvironmentJointGains(env_id, robot, joint)) {
+                    throw std::runtime_error(runtime_scene->GetLastError());
+                }
+            }, py::arg("env_id"), py::arg("robot"), py::arg("joint"))
             .def("set_batch_joint_position_targets", BatchJointTargets(PhysicsJointControlMode::Position),
                  py::arg("robot"), py::arg("joint_names"), py::arg("target_positions"))
             .def("set_batch_joint_effort_targets", BatchJointTargets(PhysicsJointControlMode::Effort),

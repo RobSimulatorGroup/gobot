@@ -38,6 +38,22 @@ public:
 
     bool SetJointPassive(const std::string& joint_name);
 
+    bool SetJointCommand(const std::string& joint_name, const JointControllerCommand& command);
+
+    bool SetEnvironmentJointCommand(std::size_t environment_index,
+                                    const std::string& joint_name,
+                                    const JointControllerCommand& command);
+
+    bool SetJointGains(const std::string& joint_name, const JointControllerGains& gains);
+
+    bool SetEnvironmentJointGains(std::size_t environment_index,
+                                  const std::string& joint_name,
+                                  const JointControllerGains& gains);
+
+    bool ClearJointGains(const std::string& joint_name);
+
+    bool ClearEnvironmentJointGains(std::size_t environment_index, const std::string& joint_name);
+
     bool ResetJointState(const std::string& joint_name, RealType position, RealType velocity = 0.0);
 
     bool ResetEnvironmentJointState(std::size_t environment_index,

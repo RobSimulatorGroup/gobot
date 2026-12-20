@@ -17,11 +17,15 @@ from scipy.spatial.transform import Rotation
 
 from .retime import check_trajectory_bounds
 from .types import (
+    JointConfig,
     JointName,
     Link,
     LinkSphere,
+    PlanDiagnostics,
     PlanningGroup,
+    PlanResult,
     PoseConstraint,
+    SolverConfig,
     SyncResult,
     Trajectory,
     _normalize_tol,
@@ -654,7 +658,7 @@ class PlanningWorld:
         robots: Mapping[str, str | Sequence[str]],
         *,
         ignored_link_pairs: Sequence[tuple[Link, Link]] = (),
-        default_acceleration_limit: float = 10.0,
+        default_acceleration_limit: float | None = None,
     ) -> PlanningWorld:
         """Build a PlanningWorld from a live Gobot EngineContext/Scene snapshot."""
         snapshot = _export_scene_snapshot(scene_or_context)
@@ -672,17 +676,20 @@ class PlanningWorld:
         robots: Mapping[str, str | Sequence[str]],
         *,
         ignored_link_pairs: Sequence[tuple[Link, Link]] = (),
-        default_acceleration_limit: float = 10.0,
+        default_acceleration_limit: float | None = None,
     ) -> PlanningWorld:
+        eff_default_acc = 10.0 if default_acceleration_limit is None else float(default_acceleration_limit)
+        if not math.isfinite(eff_default_acc) or eff_default_acc <= 0.0:
+            raise ValueError("default_acceleration_limit must be finite and positive")
         robots_spec = {
             rname: ((bases,) if isinstance(bases, str) else tuple(bases))
             for rname, bases in robots.items()
         }
-        model = _extract_robot_model(snapshot, robots_spec, default_acceleration_limit)
-        if model["defaulted_acc_joints"]:
+        model = _extract_robot_model(snapshot, robots_spec, eff_default_acc)
+        if default_acceleration_limit is None and model["defaulted_acc_joints"]:
             warnings.warn(
                 f"Joints missing acceleration_limit ({len(model['defaulted_acc_joints'])} joints, e.g. "
-                f"{model['defaulted_acc_joints'][0]}): defaulting to {float(default_acceleration_limit):.1f} rad/s^2",
+                f"{model['defaulted_acc_joints'][0]}): defaulting to {eff_default_acc:.1f} rad/s^2",
                 UserWarning,
                 stacklevel=2,
             )
@@ -762,7 +769,7 @@ class PlanningWorld:
             robot_topology_sig=model["topo_sig"],
             branch_poses=model["branch_poses"],
             synced_obstacles=synced_obstacles,
-            default_acceleration_limit=default_acceleration_limit,
+            default_acceleration_limit=eff_default_acc,
         )
 
     @property
@@ -1459,8 +1466,9 @@ class PlanningWorld:
             spec.rot_tol = _normalize_tol(c.rotation_tolerance)
         return spec
 
-    def validate_trajectory(
+    def _validate_trajectory_on_snapshot(
         self,
+        snap,
         positions_or_trajectory: np.ndarray | Trajectory,
         *,
         dt: float | None = None,
@@ -1478,27 +1486,6 @@ class PlanningWorld:
         strict_ccd: bool = False,
         manifold_constraints: Sequence[PoseConstraint] = (),
     ) -> tuple[bool, str | None]:
-        """Validate either a waypoint polyline ``[T, J]`` or a continuous ``Trajectory`` curve.
-
-        All collision checks (FK, AABB screening, discrete distance, and continuous CCD for convex
-        and original triangle meshes) execute atomically against a single immutable C++ WorldSnapshot.
-        Any ``manifold_constraints`` must specify strictly positive tolerances (``> 0`` or ``inf``);
-        zero tolerances are rejected with ``ValueError``.
-        """
-        if dt is not None and (not math.isfinite(dt) or dt <= 0.0):
-            raise ValueError("dt must be finite and positive")
-        if not math.isfinite(velocity_scale) or velocity_scale <= 0.0:
-            raise ValueError("velocity_scale must be finite and positive")
-        if not math.isfinite(acceleration_scale) or acceleration_scale <= 0.0:
-            raise ValueError("acceleration_scale must be finite and positive")
-        if not math.isfinite(jerk_scale) or jerk_scale <= 0.0:
-            raise ValueError("jerk_scale must be finite and positive")
-        if manifold_constraints:
-            _validate_manifold_constraints(manifold_constraints)
-
-        # Pin ONE immutable C++ WorldSnapshot so joint/velocity/acc/jerk bounds and all collision checks
-        # evaluate atomically against the exact same world version.
-        snap = self._native.snapshot()
         lo_lim = np.asarray(snap.lower_limits, dtype=np.float64)
         hi_lim = np.asarray(snap.upper_limits, dtype=np.float64)
         v_lim = np.asarray(snap.velocity_limits, dtype=np.float64) * velocity_scale
@@ -1593,3 +1580,255 @@ class PlanningWorld:
             if not ok_m:
                 return False, err_m
         return True, None
+
+    def _remap_trajectory_to_world(self, trajectory: Trajectory) -> tuple[Trajectory | None, str | None]:
+        times = np.asarray(trajectory.times, dtype=np.float64)
+        positions = np.asarray(trajectory.positions, dtype=np.float64)
+        velocities = np.asarray(trajectory.velocities, dtype=np.float64)
+        accelerations = np.asarray(trajectory.accelerations, dtype=np.float64)
+        if times.ndim != 1 or times.shape[0] < 2 or positions.ndim != 2 or positions.shape[0] != times.shape[0]:
+            return None, "trajectory must have valid [T>=2, J] shape"
+        T, J_in = int(positions.shape[0]), int(positions.shape[1])
+        if velocities.shape != (T, J_in) or accelerations.shape != (T, J_in):
+            return None, "trajectory velocities and accelerations must match positions shape"
+
+        canonical_target = tuple(f"{r}::{j}" for r, j in self.joint_names)
+        if trajectory.joint_names is None:
+            if J_in != self.num_joints:
+                return None, f"trajectory joint count ({J_in}) does not match world ({self.num_joints})"
+            return (
+                Trajectory(
+                    times=np.ascontiguousarray(times, dtype=np.float64),
+                    positions=np.ascontiguousarray(positions, dtype=np.float64),
+                    velocities=np.ascontiguousarray(velocities, dtype=np.float64),
+                    accelerations=np.ascontiguousarray(accelerations, dtype=np.float64),
+                    dt=trajectory.dt,
+                    spline_order=int(trajectory.spline_order),
+                    joint_names=canonical_target,
+                    robot_name=trajectory.robot_name,
+                    metadata=trajectory.metadata,
+                ),
+                None,
+            )
+
+        if len(trajectory.joint_names) != J_in:
+            return None, "trajectory joint_names length does not match column count"
+
+        canon_to_dst = {name: i for i, name in enumerate(canonical_target)}
+        short_to_dst: dict[str, int] = {}
+        ambiguous_short: set[str] = set()
+        for i, (_, short_name) in enumerate(self.joint_names):
+            if short_name in short_to_dst:
+                ambiguous_short.add(short_name)
+            else:
+                short_to_dst[short_name] = i
+
+        seen_in: set[str] = set()
+        dst_to_src: list[int | None] = [None] * self.num_joints
+        for src, name in enumerate(trajectory.joint_names):
+            if not isinstance(name, str) or not name:
+                return None, "trajectory joint_names contains an empty or non-string entry"
+            if name in seen_in:
+                return None, f"trajectory joint_names contains duplicate entry '{name}'"
+            seen_in.add(name)
+            if "::" in name:
+                dst = canon_to_dst.get(name)
+                if dst is None:
+                    return None, f"unknown trajectory joint '{name}' for current PlanningWorld"
+            else:
+                if name in ambiguous_short:
+                    return None, f"unqualified trajectory joint '{name}' is ambiguous across multiple robots"
+                dst = short_to_dst.get(name)
+                if dst is None:
+                    return None, f"unknown trajectory joint '{name}' for current PlanningWorld"
+            if dst_to_src[dst] is not None:
+                return None, f"multiple trajectory columns map to joint '{canonical_target[dst]}'"
+            dst_to_src[dst] = src
+
+        for dst, src in enumerate(dst_to_src):
+            if src is None:
+                return None, f"trajectory is missing required joint '{canonical_target[dst]}'"
+
+        order_idx = [int(src) for src in dst_to_src]
+        return (
+            Trajectory(
+                times=np.ascontiguousarray(times, dtype=np.float64),
+                positions=np.ascontiguousarray(positions[:, order_idx], dtype=np.float64),
+                velocities=np.ascontiguousarray(velocities[:, order_idx], dtype=np.float64),
+                accelerations=np.ascontiguousarray(accelerations[:, order_idx], dtype=np.float64),
+                dt=trajectory.dt,
+                spline_order=int(trajectory.spline_order),
+                joint_names=canonical_target,
+                robot_name=trajectory.robot_name,
+                metadata=trajectory.metadata,
+            ),
+            None,
+        )
+
+    def certify_trajectory_as_plan_result(
+        self,
+        trajectory: Trajectory,
+        config: SolverConfig | None = None,
+        *,
+        group: str | PlanningGroup | Sequence[JointName] | None = None,
+        manifold_constraints: Sequence[PoseConstraint] = (),
+        require_stationary_start: bool = True,
+        require_stationary_goal: bool = True,
+        expected_locked_q: JointConfig | None = None,
+    ) -> PlanResult:
+        """Certify an external/imported ``Trajectory`` against an atomic snapshot and wrap it as a ``PlanResult``.
+
+        Checks all 6 Phase B execution eligibility gates (joint bijection/reordering, timing origin &
+        monotonicity, locked-joint invariance, stationary start, stationary goal, and full continuous
+        dynamics/collision/manifold verification) and stamps ``world_version`` from the exact validated
+        snapshot so the result can be passed directly to ``OnlineTrajectoryExecutor.start_trajectory()``.
+        """
+        if not isinstance(trajectory, Trajectory):
+            raise TypeError("trajectory must be a Trajectory instance")
+        if manifold_constraints:
+            _validate_manifold_constraints(manifold_constraints)
+
+        snap = self._native.snapshot()
+        ver = int(snap.version)
+
+        def _fail(reason: str) -> PlanResult:
+            return PlanResult(
+                trajectory=None,
+                reason=reason,
+                diagnostics=PlanDiagnostics(seed_strategy="imported"),
+                world_version=ver,
+            )
+
+        cfg = (
+            SolverConfig(spline_order=trajectory.spline_order, stop_at_endpoints=require_stationary_goal)
+            if config is None
+            else config
+        )
+        if int(trajectory.spline_order) != int(cfg.spline_order):
+            return _fail(
+                f"trajectory spline_order ({trajectory.spline_order}) does not match config ({cfg.spline_order})"
+            )
+
+        # Gate 3: Bijective joint mapping and column reordering.
+        aligned, map_err = self._remap_trajectory_to_world(trajectory)
+        if aligned is None:
+            return _fail(map_err or "trajectory joint mapping failed")
+
+        # Delegate Gates 1, 2, 4, 5, 6 directly to the shared C++ certify_trajectory_on_snapshot()
+        # so Editor, Python, and OnlineTrajectoryExecutor enforce identical continuous invariants
+        # and tolerances (|t0| <= 1e-12, continuous locked joints <= 1e-9, endpoint rest <= 1e-6/1e-5).
+        mask = np.ascontiguousarray(self.group_mask(group), dtype=np.bool_)
+        ref_locked = None if expected_locked_q is None else self.configuration(expected_locked_q)
+        compiled_mc = [self.compile_pose_constraint(c) for c in manifold_constraints] if manifold_constraints else []
+        traj_dict = {
+            "times": np.ascontiguousarray(aligned.times, dtype=np.float64),
+            "positions": np.ascontiguousarray(aligned.positions, dtype=np.float64),
+            "velocities": np.ascontiguousarray(aligned.velocities, dtype=np.float64),
+            "accelerations": np.ascontiguousarray(aligned.accelerations, dtype=np.float64),
+            "dt": aligned.dt,
+            "spline_order": int(aligned.spline_order),
+        }
+        cfg_dict = {
+            "waypoints": int(cfg.waypoints),
+            "margin": float(cfg.margin),
+            "world_margin": None if cfg.world_margin is None else float(cfg.world_margin),
+            "collision_substeps": int(cfg.collision_substeps),
+            "max_segment_length": None if cfg.max_segment_length is None else float(cfg.max_segment_length),
+            "iterations": int(cfg.iterations),
+            "stop_at_endpoints": bool(cfg.stop_at_endpoints),
+            "first_feasible": bool(cfg.first_feasible),
+            "use_global_seeding": bool(cfg.use_global_seeding),
+            "num_seeds": int(cfg.num_seeds),
+            "rrt_timeout_s": float(cfg.rrt_timeout_s),
+            "rrt_step_size": float(cfg.rrt_step_size),
+            "rrt_max_iterations": int(cfg.rrt_max_iterations),
+            "rrt_shortcut_iters": int(cfg.rrt_shortcut_iters),
+            "velocity_scale": float(cfg.velocity_scale),
+            "acceleration_scale": float(cfg.acceleration_scale),
+            "jerk_scale": float(cfg.jerk_scale),
+            "spline_order": int(cfg.spline_order),
+            "strict_ccd": bool(cfg.strict_ccd),
+            "dt": None if cfg.dt is None else float(cfg.dt),
+            "retime": bool(cfg.retime),
+            "retimer": str(cfg.retimer),
+        }
+        cert = snap.certify_trajectory(
+            traj_dict,
+            cfg_dict,
+            active_mask=mask,
+            expected_locked_q=ref_locked,
+            manifold_constraints=compiled_mc,
+            allow_zero_duration_segments=False,
+            require_matching_spline_order=True,
+            require_stationary_start=bool(require_stationary_start),
+            require_stationary_goal=bool(require_stationary_goal),
+            fail_fast=True,
+        )
+        if not bool(cert["ok"]):
+            return _fail(cert["reason"] or "trajectory failed execution certification")
+
+        return PlanResult(
+            trajectory=aligned,
+            waypoint_indices=np.arange(aligned.num_waypoints, dtype=np.int64),
+            diagnostics=PlanDiagnostics(seed_strategy="imported"),
+            world_version=ver,
+        )
+
+    def validate_trajectory(
+        self,
+        positions_or_trajectory: np.ndarray | Trajectory,
+        *,
+        dt: float | None = None,
+        margin: float = 0.002,
+        world_margin: float | None = None,
+        collision_substeps: int = 16,
+        max_segment_length: float | None = None,
+        verify_original: bool = True,
+        velocity_scale: float = 1.0,
+        acceleration_scale: float = 1.0,
+        jerk_scale: float = 1.0,
+        check_acceleration: bool = True,
+        check_jerk: bool = True,
+        disp_tol: float = 5e-4,
+        strict_ccd: bool = False,
+        manifold_constraints: Sequence[PoseConstraint] = (),
+    ) -> tuple[bool, str | None]:
+        """Validate either a waypoint polyline ``[T, J]`` or a continuous ``Trajectory`` curve.
+
+        All collision checks (FK, AABB screening, discrete distance, and continuous CCD for convex
+        and original triangle meshes) execute atomically against a single immutable C++ WorldSnapshot.
+        Any ``manifold_constraints`` must specify strictly positive tolerances (``> 0`` or ``inf``);
+        zero tolerances are rejected with ``ValueError``.
+        """
+        if dt is not None and (not math.isfinite(dt) or dt <= 0.0):
+            raise ValueError("dt must be finite and positive")
+        if not math.isfinite(velocity_scale) or velocity_scale <= 0.0:
+            raise ValueError("velocity_scale must be finite and positive")
+        if not math.isfinite(acceleration_scale) or acceleration_scale <= 0.0:
+            raise ValueError("acceleration_scale must be finite and positive")
+        if not math.isfinite(jerk_scale) or jerk_scale <= 0.0:
+            raise ValueError("jerk_scale must be finite and positive")
+        if manifold_constraints:
+            _validate_manifold_constraints(manifold_constraints)
+
+        # Pin ONE immutable C++ WorldSnapshot so joint/velocity/acc/jerk bounds and all collision checks
+        # evaluate atomically against the exact same world version.
+        snap = self._native.snapshot()
+        return self._validate_trajectory_on_snapshot(
+            snap,
+            positions_or_trajectory,
+            dt=dt,
+            margin=margin,
+            world_margin=world_margin,
+            collision_substeps=collision_substeps,
+            max_segment_length=max_segment_length,
+            verify_original=verify_original,
+            velocity_scale=velocity_scale,
+            acceleration_scale=acceleration_scale,
+            jerk_scale=jerk_scale,
+            check_acceleration=check_acceleration,
+            check_jerk=check_jerk,
+            disp_tol=disp_tol,
+            strict_ccd=strict_ccd,
+            manifold_constraints=manifold_constraints,
+        )

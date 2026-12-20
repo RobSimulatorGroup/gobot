@@ -5908,3 +5908,320 @@ TEST(MotionPlanningCpp, ThreadPoolNestedConcurrentAndExceptionRecovery) {
     });
     EXPECT_EQ(recovered.load(), 256LL * 255LL / 2LL);
 }
+
+TEST(MotionPlanningCpp, ConfigurationClearanceAndTrajectoryProfileMatchesSweep) {
+    auto world = make_upright_cup_arm_world();
+    add_box_obstacle(*world, "side_pillar", gp::Vec3(0.18, 0.18, 0.50), gp::Vec3(0.55, 0.22, 0.35));
+
+    // Verify set_acceleration_limits validation and CoW snapshot version bump.
+    const uint64_t ver_before = world->version();
+    Eigen::VectorXd new_acc = Eigen::VectorXd::Constant(4, 6.5);
+    world->set_acceleration_limits(new_acc);
+    EXPECT_EQ(world->version(), ver_before + 1);
+    EXPECT_TRUE(world->snapshot()->kin.acceleration_limit().isApprox(new_acc, 1e-12));
+    EXPECT_THROW(world->set_acceleration_limits(Eigen::VectorXd::Constant(3, 5.0)), std::invalid_argument);
+    EXPECT_THROW(world->set_acceleration_limits(Eigen::VectorXd::Constant(4, -1.0)), std::invalid_argument);
+
+    gp::MotionPlannerNative planner(world);
+    gp::MotionPlanRequestNative req;
+    req.start_q = (Eigen::VectorXd(4) << -0.5, 0.35, -0.55, 0.2).finished();
+    req.goal_qs = {(Eigen::VectorXd(4) << 0.5, 0.35, -0.55, 0.2).finished()};
+    req.config.waypoints = 12;
+    req.config.margin = 0.002;
+    req.config.has_world_margin = true;
+    req.config.world_margin = 0.01;
+    req.config.stop_at_endpoints = true;
+    req.config.retime = true;
+
+    const auto res = planner.plan(req);
+    ASSERT_TRUE(res.success) << res.reason;
+
+    const auto snap = world->snapshot();
+    const auto sweep = gp::evaluate_trajectory_sampled_clearance(
+        *snap, res.trajectory, 0.002, 0.01, 4, true, nullptr);
+    ASSERT_TRUE(sweep.valid);
+    ASSERT_EQ(static_cast<int>(sweep.sample_times.size()), sweep.samples_checked);
+    ASSERT_EQ(static_cast<int>(sweep.sample_min_distances.size()), sweep.samples_checked);
+    ASSERT_EQ(static_cast<int>(sweep.sample_required_margins.size()), sweep.samples_checked);
+    ASSERT_EQ(static_cast<int>(sweep.sample_is_self.size()), sweep.samples_checked);
+    ASSERT_EQ(static_cast<int>(sweep.sample_mesh_intersection.size()), sweep.samples_checked);
+    ASSERT_EQ(static_cast<int>(sweep.sample_margin_violation.size()), sweep.samples_checked);
+    EXPECT_DOUBLE_EQ(sweep.sample_times.front(), res.trajectory.times(0));
+    EXPECT_DOUBLE_EQ(sweep.sample_times.back(), res.trajectory.times(res.trajectory.num_waypoints() - 1));
+    EXPECT_FALSE(sweep.margin_violation);
+
+    // Find worst sample by margin-aware ranking and confirm it matches sweep summary.
+    size_t worst_idx = 0;
+    auto sample_rank = [&](size_t i) {
+        return std::make_tuple(
+            sweep.sample_mesh_intersection[i] == 0,
+            sweep.sample_margin_violation[i] == 0,
+            sweep.sample_min_distances[i] - sweep.sample_required_margins[i],
+            sweep.sample_min_distances[i]);
+    };
+    for (size_t i = 1; i < sweep.sample_times.size(); ++i) {
+        if (sample_rank(i) < sample_rank(worst_idx)) worst_idx = i;
+    }
+    EXPECT_NEAR(sweep.sample_min_distances[worst_idx], sweep.min_distance, 1e-9);
+    EXPECT_DOUBLE_EQ(sweep.sample_required_margins[worst_idx], sweep.required_margin);
+    EXPECT_EQ(sweep.sample_is_self[worst_idx] != 0, sweep.is_self);
+    EXPECT_EQ(sweep.sample_margin_violation[worst_idx] != 0, sweep.margin_violation);
+
+    // Single-configuration query at worst_time must match the sweep minimum distance, margin metadata, and witness.
+    Eigen::VectorXd q_worst(4);
+    res.trajectory.sample_single(sweep.worst_time, q_worst);
+    const auto single = gp::evaluate_configuration_clearance(*snap, q_worst, 0.002, 0.01, true);
+    ASSERT_TRUE(single.valid);
+    EXPECT_NEAR(single.min_distance, sweep.min_distance, 1e-9);
+    EXPECT_EQ(single.is_self, sweep.is_self);
+    EXPECT_DOUBLE_EQ(single.required_margin, sweep.required_margin);
+    EXPECT_EQ(single.margin_violation, sweep.margin_violation);
+    EXPECT_EQ(single.shape_pair, sweep.shape_pair);
+    EXPECT_EQ(single.has_witness, sweep.has_witness);
+    if (single.has_witness) {
+        EXPECT_LT((single.witness_a - sweep.witness_a).norm(), 1e-9);
+        EXPECT_LT((single.witness_b - sweep.witness_b).norm(), 1e-9);
+    }
+
+    // Invalid configuration size or NaN must safely return invalid without throwing.
+    EXPECT_FALSE(gp::evaluate_configuration_clearance(*snap, Eigen::VectorXd::Zero(2), 0.002, 0.01, true).valid);
+    Eigen::VectorXd q_nan = q_worst;
+    q_nan(0) = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(gp::evaluate_configuration_clearance(*snap, q_nan, 0.002, 0.01, true).valid);
+}
+
+TEST(MotionPlanningCpp, ClearanceDistinguishesSelfAndWorldMarginViolations) {
+    auto world = make_planar_arm_world();
+    // At q = [0, 0], arm::tip sphere (r = 0.04) is centered at (1.0, 0, 0).
+    // Add a non-adjacent mobile shape on arm::base (r = 0.04) at (0.916, 0, 0) -> 4 mm self clearance.
+    auto base_sphere = std::make_shared<gp::CollisionShape>();
+    base_sphere->label = "base_probe";
+    base_sphere->kind = 2;
+    base_sphere->radius = 0.04;
+    base_sphere->convex = std::make_shared<coal::Sphere>(0.04);
+    base_sphere->finalize_bounds();
+    gp::WorldShape base_ws;
+    base_ws.name = "arm/base/probe";
+    base_ws.link_key = "arm::base";
+    base_ws.body_id = 0;
+    base_ws.local_frame.setZero();
+    base_ws.local_frame.leftCols<3>() = gp::Mat3::Identity();
+    base_ws.local_frame.col(3) = gp::Vec3(0.916, 0.0, 0.0);
+    base_ws.shape = base_sphere;
+    world->add_shape(base_ws);
+
+    // Add world box (half-size 0.05) at x = 1.095 -> left face at 1.045, tip right face at 1.040 -> 5 mm world gap.
+    add_box_obstacle(*world, "close_box", gp::Vec3(0.10, 0.10, 0.10), gp::Vec3(1.095, 0.0, 0.0));
+
+    const Eigen::Vector2d q0(0.0, 0.0);
+    const auto snap_5mm = world->snapshot();
+
+    // Self margin = 2 mm (4 mm self gap is SAFE), World margin = 10 mm (5 mm world gap is VIOLATING).
+    // World violation must win over the physically closer but safe self pair.
+    const auto clr_viol = gp::evaluate_configuration_clearance(*snap_5mm, q0, 0.002, 0.010, true);
+    ASSERT_TRUE(clr_viol.valid);
+    EXPECT_FALSE(clr_viol.mesh_intersection);
+    EXPECT_FALSE(clr_viol.is_self);
+    EXPECT_DOUBLE_EQ(clr_viol.required_margin, 0.010);
+    EXPECT_TRUE(clr_viol.margin_violation);
+    EXPECT_NEAR(clr_viol.min_distance, 0.005, 1e-4);
+
+    // Trajectory sweep across q0 must report identical world-margin violation and per-sample flags.
+    gp::TrajectoryNative traj;
+    traj.times = (Eigen::VectorXd(2) << 0.0, 1.0).finished();
+    traj.positions.resize(2, 2);
+    traj.positions << 0.0, 0.0, 0.0, 0.0;
+    traj.velocities = gp::RowMatrixXd::Zero(2, 2);
+    traj.accelerations = gp::RowMatrixXd::Zero(2, 2);
+    traj.spline_order = 3;
+    const auto sweep_viol = gp::evaluate_trajectory_sampled_clearance(
+        *snap_5mm, traj, 0.002, 0.010, 2, true, nullptr);
+    ASSERT_TRUE(sweep_viol.valid);
+    EXPECT_FALSE(sweep_viol.is_self);
+    EXPECT_DOUBLE_EQ(sweep_viol.required_margin, 0.010);
+    EXPECT_TRUE(sweep_viol.margin_violation);
+    EXPECT_NEAR(sweep_viol.min_distance, 0.005, 1e-4);
+    ASSERT_FALSE(sweep_viol.sample_margin_violation.empty());
+    EXPECT_EQ(sweep_viol.sample_margin_violation[0], 1u);
+    EXPECT_EQ(sweep_viol.sample_is_self[0], 0u);
+    EXPECT_DOUBLE_EQ(sweep_viol.sample_required_margins[0], 0.010);
+
+    // Negative world_margin falls back to self margin (2 mm) -> both 4 mm and 5 mm are safe; 4 mm self pair wins.
+    const auto clr_fallback = gp::evaluate_configuration_clearance(*snap_5mm, q0, 0.002, -1.0, true);
+    ASSERT_TRUE(clr_fallback.valid);
+    EXPECT_TRUE(clr_fallback.is_self);
+    EXPECT_DOUBLE_EQ(clr_fallback.required_margin, 0.002);
+    EXPECT_FALSE(clr_fallback.margin_violation);
+    EXPECT_NEAR(clr_fallback.min_distance, 0.004, 1e-4);
+
+    // Move world box out to 11 mm gap (1.101) -> both safe, world headroom +1 mm < self headroom +2 mm.
+    gp::Frame box_11mm = gp::Frame::Zero();
+    box_11mm.leftCols<3>() = gp::Mat3::Identity();
+    box_11mm.col(3) = gp::Vec3(1.101, 0.0, 0.0);
+    world->update_obstacle_pose("close_box", box_11mm);
+    const auto clr_safe_world = gp::evaluate_configuration_clearance(*world->snapshot(), q0, 0.002, 0.010, true);
+    ASSERT_TRUE(clr_safe_world.valid);
+    EXPECT_FALSE(clr_safe_world.is_self);
+    EXPECT_DOUBLE_EQ(clr_safe_world.required_margin, 0.010);
+    EXPECT_FALSE(clr_safe_world.margin_violation);
+    EXPECT_NEAR(clr_safe_world.min_distance, 0.011, 1e-4);
+
+    // Move world box far away (30 mm gap -> headroom +20 mm > self headroom +2 mm) -> safe self pair wins.
+    gp::Frame box_30mm = gp::Frame::Zero();
+    box_30mm.leftCols<3>() = gp::Mat3::Identity();
+    box_30mm.col(3) = gp::Vec3(1.120, 0.0, 0.0);
+    world->update_obstacle_pose("close_box", box_30mm);
+    const auto clr_safe_self = gp::evaluate_configuration_clearance(*world->snapshot(), q0, 0.002, 0.010, true);
+    ASSERT_TRUE(clr_safe_self.valid);
+    EXPECT_TRUE(clr_safe_self.is_self);
+    EXPECT_DOUBLE_EQ(clr_safe_self.required_margin, 0.002);
+    EXPECT_FALSE(clr_safe_self.margin_violation);
+    EXPECT_NEAR(clr_safe_self.min_distance, 0.004, 1e-4);
+}
+
+TEST(MotionPlanningCpp, ContinuousLockedJointCertificationAndUnifiedTolerances) {
+    auto world = make_planar_arm_world();
+    world->set_jerk_limits(Eigen::Vector2d(100.0, 100.0));
+    const auto snap = world->snapshot();
+    const std::vector<uint8_t> lock_j0 = {0u, 1u};
+
+    auto make_two_knot = [&](int order, double dur,
+                             double p0, double p1,
+                             double v0, double v1,
+                             double a0 = 0.0, double a1 = 0.0) {
+        gp::TrajectoryNative t;
+        t.spline_order = order;
+        t.times = (Eigen::VectorXd(2) << 0.0, dur).finished();
+        t.positions = gp::RowMatrixXd::Zero(2, 2);
+        t.velocities = gp::RowMatrixXd::Zero(2, 2);
+        t.accelerations = gp::RowMatrixXd::Zero(2, 2);
+        t.positions(0, 0) = p0;
+        t.positions(1, 0) = p1;
+        t.velocities(0, 0) = v0;
+        t.velocities(1, 0) = v1;
+        t.accelerations(0, 0) = a0;
+        t.accelerations(1, 0) = a1;
+        return t;
+    };
+
+    auto run_all_layers = [&](const gp::TrajectoryNative& t, int order,
+                              const std::vector<uint8_t>* mask,
+                              bool req_start_rest, bool req_goal_rest) {
+        gp::SolverConfigNative cfg;
+        cfg.spline_order = order;
+        cfg.stop_at_endpoints = req_goal_rest;
+        cfg.strict_ccd = false;
+
+        gp::TrajectoryCertificationOptions opts;
+        opts.allow_zero_duration_segments = false;
+        opts.require_matching_spline_order = true;
+        opts.require_stationary_start = req_start_rest;
+        opts.require_stationary_goal = req_goal_rest;
+        opts.fail_fast = false;
+        const auto cert = gp::certify_trajectory_on_snapshot(
+            *snap, t, cfg, mask, nullptr, nullptr, opts, nullptr);
+
+        gp::OnlineTrajectoryExecutor ex(world, cfg);
+        if (mask != nullptr) ex.set_active_mask(*mask);
+        gp::PlanResultNative pr;
+        pr.success = true;
+        pr.world_version = snap->version;
+        pr.trajectory = t;
+        const auto step = ex.start_trajectory(pr);
+        return std::make_pair(cert, step);
+    };
+
+    // 1. P1 quintic locked-joint continuous drift counterexamples (waypoints all <= 9e-7 or 9e-10!).
+    //    (a) T = 1000 s, a0 = a1 = 9e-7 -> interior midpoint excursion = 0.028125 rad
+    //    (b) T = 40000 s, a0 = a1 = 9e-10 -> interior midpoint excursion = 0.045 rad (2.58 deg!)
+    //    (c) T = 40000 s, a0 = +9e-10, a1 = -9e-10 (midpoint is 0, interior peaks at u ~= 0.276/0.724)
+    //    (d) T = 0.01 s, v0 = 9e-10, v1 = -9e-10, a0 = a1 = 0 -> interior acc spike ~1.8e-7 > 1e-9
+    for (const auto& [label, traj] : std::vector<std::pair<std::string, gp::TrajectoryNative>>{
+             {"o5_1000s_9e-7", make_two_knot(5, 1000.0, 0.0, 0.0, 0.0, 0.0, 9e-7, 9e-7)},
+             {"o5_40000s_9e-10", make_two_knot(5, 40000.0, 0.0, 0.0, 0.0, 0.0, 9e-10, 9e-10)},
+             {"o5_40000s_antisym", make_two_knot(5, 40000.0, 0.0, 0.0, 0.0, 0.0, 9e-10, -9e-10)},
+             {"o5_short_acc_spike", make_two_knot(5, 0.01, 0.0, 0.0, 9e-10, -9e-10, 0.0, 0.0)},
+         }) {
+        const auto lchk = gp::check_locked_joints_continuous(traj, lock_j0, nullptr, &snap->kin.joint_names());
+        EXPECT_FALSE(lchk.ok) << label;
+        EXPECT_EQ(lchk.bad_joint, 0) << label;
+        EXPECT_EQ(lchk.bad_segment, 0) << label;
+
+        const auto [cert, step] = run_all_layers(traj, 5, &lock_j0, true, true);
+        EXPECT_FALSE(cert.inactive_joints_locked) << label;
+        EXPECT_FALSE(cert.ok) << label;
+        EXPECT_NE(step.outcome, gp::HandoffOutcome::Committed) << label;
+        EXPECT_EQ(step.discard_reason, gp::PlanDiscardReason::CandidateUncertified) << label;
+    }
+
+    // 2. P1 cubic (order=3) locked-joint continuous drift counterexamples:
+    //    (a) T = 40000 s, v0 = 9e-10, v1 = -9e-10 -> interior midpoint excursion = 9e-6 rad > 1e-9
+    //    (b) T = 0.01 s, p0 = 0, p1 = 5e-10, v0 = v1 = 0 -> interior vel peak = 7.5e-8 rad/s > 1e-9
+    for (const auto& [label, traj] : std::vector<std::pair<std::string, gp::TrajectoryNative>>{
+             {"o3_40000s_9e-10", make_two_knot(3, 40000.0, 0.0, 0.0, 9e-10, -9e-10)},
+             {"o3_short_vel_spike", make_two_knot(3, 0.01, 0.0, 5e-10, 0.0, 0.0)},
+         }) {
+        const auto lchk = gp::check_locked_joints_continuous(traj, lock_j0, nullptr, &snap->kin.joint_names());
+        EXPECT_FALSE(lchk.ok) << label;
+        EXPECT_EQ(lchk.bad_joint, 0) << label;
+
+        const auto [cert, step] = run_all_layers(traj, 3, &lock_j0, true, true);
+        EXPECT_FALSE(cert.inactive_joints_locked) << label;
+        EXPECT_FALSE(cert.ok) << label;
+        EXPECT_NE(step.outcome, gp::HandoffOutcome::Committed) << label;
+        EXPECT_EQ(step.discard_reason, gp::PlanDiscardReason::CandidateUncertified) << label;
+    }
+
+    // Sub-tolerance genuinely locked cubic and quintic trajectories MUST still pass cleanly.
+    for (int order : {3, 5}) {
+        const auto ok_traj = make_two_knot(order, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        const auto [cert, step] = run_all_layers(ok_traj, order, &lock_j0, true, true);
+        EXPECT_TRUE(cert.ok) << "order=" << order << " reason=" << cert.reason;
+        EXPECT_EQ(step.outcome, gp::HandoffOutcome::Committed) << "order=" << order << " reason=" << step.reason;
+    }
+    {
+        // Quintic with truly sub-tolerance continuous excursion: a = 1e-14 on T = 1000 s -> peak = 3.125e-10 <= 1e-9.
+        const auto tiny_o5 = make_two_knot(5, 1000.0, 0.0, 0.0, 0.0, 0.0, 1e-14, 1e-14);
+        const auto lchk = gp::check_locked_joints_continuous(tiny_o5, lock_j0);
+        EXPECT_TRUE(lchk.ok) << lchk.reason;
+        EXPECT_LT(lchk.max_pos_err, 5e-10);
+    }
+
+    // 3. P2-1 unified tolerances parity between certify_trajectory_on_snapshot and OnlineTrajectoryExecutor:
+    //    - Time origin: 5e-10 (> 1e-12, < old 1e-9) -> rejected by BOTH.
+    //    - Goal velocity: 5e-5 (> 1e-6, < old 1e-4) -> rejected by BOTH (order 3 & 5).
+    //    - Quintic goal acceleration: 5e-5 (> 1e-5, < old 1e-4) -> rejected by BOTH.
+    //    - Start velocity 5e-5 & quintic start acceleration 5e-5 -> rejected by stationary_start.
+    for (int order : {3, 5}) {
+        auto t_shift = make_two_knot(order, 1.0, 0.0, 0.0, 0.0, 0.0);
+        t_shift.times(0) = 5e-10;
+        t_shift.times(1) = 1.0 + 5e-10;
+        const auto [c_shift, s_shift] = run_all_layers(t_shift, order, nullptr, true, true);
+        EXPECT_FALSE(c_shift.timing_valid);
+        EXPECT_FALSE(c_shift.ok);
+        EXPECT_EQ(s_shift.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
+
+        auto t_vgoal = make_two_knot(order, 1.0, 0.0, 0.0, 0.0, 5e-5);
+        const auto [c_vg, s_vg] = run_all_layers(t_vgoal, order, nullptr, true, true);
+        EXPECT_FALSE(c_vg.stationary_goal);
+        EXPECT_FALSE(c_vg.ok);
+        EXPECT_EQ(s_vg.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
+
+        auto t_vstart = make_two_knot(order, 1.0, 0.0, 0.0, 5e-5, 0.0);
+        const auto [c_vs, _] = run_all_layers(t_vstart, order, nullptr, true, true);
+        EXPECT_FALSE(c_vs.stationary_start);
+        EXPECT_FALSE(c_vs.ok);
+    }
+    {
+        auto t_agoal = make_two_knot(5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5e-5);
+        const auto [c_ag, s_ag] = run_all_layers(t_agoal, 5, nullptr, true, true);
+        EXPECT_FALSE(c_ag.stationary_goal);
+        EXPECT_FALSE(c_ag.ok);
+        EXPECT_EQ(s_ag.discard_reason, gp::PlanDiscardReason::CandidateUncertified);
+
+        auto t_astart = make_two_knot(5, 1.0, 0.0, 0.0, 0.0, 0.0, 5e-5, 0.0);
+        const auto [c_as, _] = run_all_layers(t_astart, 5, nullptr, true, true);
+        EXPECT_FALSE(c_as.stationary_start);
+        EXPECT_FALSE(c_as.ok);
+    }
+}

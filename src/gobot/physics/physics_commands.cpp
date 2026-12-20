@@ -83,6 +83,12 @@ bool ValidatePhysicsCommands(const PhysicsSceneSnapshot& snapshot,
                              value.mode == PhysicsJointControlMode::Position ||
                              value.mode == PhysicsJointControlMode::Velocity ||
                              value.mode == PhysicsJointControlMode::Effort);
+                } else if constexpr (std::is_same_v<T, PhysicsJointCompositeCommand>) {
+                    return value.joint < robot.joints.size() &&
+                            ValidateJointControllerCommand(value.command, error);
+                } else if constexpr (std::is_same_v<T, PhysicsJointGainsCommand>) {
+                    return value.joint < robot.joints.size() &&
+                            (value.clear || ValidateJointControllerGains(value.gains, error));
                 } else if constexpr (std::is_same_v<T, PhysicsJointResetCommand>) {
                     return value.joint < robot.joints.size() && std::isfinite(value.position) &&
                             std::isfinite(value.velocity);
@@ -123,6 +129,12 @@ bool ApplyPhysicsCommands(PhysicsWorld& world, const PhysicsCommands& commands, 
                 const auto& robot = world.GetSceneSnapshot().robots[value.robot];
                 if constexpr (std::is_same_v<T, PhysicsJointCommand>) {
                     return world.SetJointControl(robot.name, robot.joints[value.joint].name, value.mode, value.target);
+                } else if constexpr (std::is_same_v<T, PhysicsJointCompositeCommand>) {
+                    return world.SetJointCommand(robot.name, robot.joints[value.joint].name, value.command);
+                } else if constexpr (std::is_same_v<T, PhysicsJointGainsCommand>) {
+                    return value.clear
+                            ? world.ClearJointGains(robot.name, robot.joints[value.joint].name)
+                            : world.SetJointGains(robot.name, robot.joints[value.joint].name, value.gains);
                 } else if constexpr (std::is_same_v<T, PhysicsJointResetCommand>) {
                     return world.ResetJointState(robot.name, robot.joints[value.joint].name, value.position, value.velocity);
                 } else if constexpr (std::is_same_v<T, PhysicsLinkResetCommand>) {

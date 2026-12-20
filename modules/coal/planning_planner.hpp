@@ -202,10 +202,27 @@ struct FinalizeResultNative {
     std::string retimer_fallback_reason;
 };
 
+struct ConfigurationClearanceNative {
+    bool valid = false;
+    bool mesh_intersection = false;
+    bool is_self = false;
+    bool margin_violation = false;
+    double min_distance = std::numeric_limits<double>::infinity();
+    double required_margin = 0.0;
+    std::string shape_pair;
+    // World-space witnesses for the reported minimum clearance, valid only when has_witness is true.
+    bool has_witness = false;
+    Vec3 witness_a = Vec3::Zero();
+    Vec3 witness_b = Vec3::Zero();
+};
+
 struct TrajectorySampledClearanceNative {
     bool valid = false;
     bool mesh_intersection = false;
+    bool is_self = false;
+    bool margin_violation = false;
     double min_distance = std::numeric_limits<double>::infinity();
+    double required_margin = 0.0;
     double worst_time = 0.0;
     std::string shape_pair;
     // World-space witnesses for the reported sampled minimum clearance, valid only when has_witness is true.
@@ -213,6 +230,13 @@ struct TrajectorySampledClearanceNative {
     Vec3 witness_a = Vec3::Zero();
     Vec3 witness_b = Vec3::Zero();
     int samples_checked = 0;
+    // Per-sample clearance profile recorded during the trajectory sweep (length == samples_checked when valid).
+    std::vector<double> sample_times;
+    std::vector<double> sample_min_distances;
+    std::vector<double> sample_required_margins;
+    std::vector<uint8_t> sample_is_self;
+    std::vector<uint8_t> sample_mesh_intersection;
+    std::vector<uint8_t> sample_margin_violation;
 };
 
 FinalizeResultNative finalize_trajectory(
@@ -226,6 +250,13 @@ FinalizeResultNative finalize_trajectory(
     const std::chrono::steady_clock::time_point* deadline = nullptr,
     const std::atomic<bool>* cancel_flag = nullptr);
 
+ConfigurationClearanceNative evaluate_configuration_clearance(
+    const WorldSnapshot& snap,
+    const Eigen::VectorXd& q,
+    double margin,
+    double world_margin,
+    bool verify_original = true);
+
 TrajectorySampledClearanceNative evaluate_trajectory_sampled_clearance(
     const WorldSnapshot& snap,
     const TrajectoryNative& traj,
@@ -234,6 +265,29 @@ TrajectorySampledClearanceNative evaluate_trajectory_sampled_clearance(
     int substeps_per_segment = 8,
     bool verify_original = true,
     const std::atomic<bool>* cancel_flag = nullptr);
+
+struct TrajectoryCertificationOptions {
+    bool allow_zero_duration_segments = false;
+    bool require_matching_spline_order = true;
+    bool require_stationary_start = false;
+    bool require_stationary_goal = false;
+    bool fail_fast = false;
+};
+
+struct TrajectoryCertificationNative {
+    bool ok = false;
+    bool structurally_valid = false;
+    bool cancelled = false;
+    bool timing_valid = false;
+    bool inactive_joints_locked = false;
+    bool stationary_start = false;
+    bool stationary_goal = false;
+    bool dynamics_and_collision_ok = false;
+    StrictCCDResult strict_ccd = StrictCCDResult::NotRun;
+    std::string reason;
+    std::vector<int> bad_segments;
+    std::vector<int> manifold_bad_segments;
+};
 
 // Full continuous certification of an arbitrary cubic/quintic trajectory on a pinned WorldSnapshot:
 // checks continuous position/velocity/acceleration/(quintic jerk) bounds, dense joint limits,
@@ -245,6 +299,21 @@ TrajectoryValidationNative validate_trajectory_on_snapshot(
     const std::vector<PoseConstraintSpec>* manifold_constraints = nullptr,
     const std::atomic<bool>* cancel_flag = nullptr,
     bool check_bounds = true);
+
+// Unified execution-grade certification shared by OnlineTrajectoryExecutor, Editor eligibility
+// checks, and Python PlanningWorld.certify_trajectory_as_plan_result(). Enforces strict time origin
+// (|t0| <= 1e-12), continuous locked-joint invariance (<= 1e-9 across all spline segments),
+// stationary start/goal tolerances (|v| <= 1e-6, quintic |a| <= 1e-5), and full continuous
+// dynamics/limits/collision/CCD/manifold verification via validate_trajectory_on_snapshot().
+TrajectoryCertificationNative certify_trajectory_on_snapshot(
+    const WorldSnapshot& snap,
+    const TrajectoryNative& traj,
+    const SolverConfigNative& cfg,
+    const std::vector<uint8_t>* active_mask = nullptr,
+    const Eigen::VectorXd* expected_locked_q = nullptr,
+    const std::vector<PoseConstraintSpec>* manifold_constraints = nullptr,
+    const TrajectoryCertificationOptions& opts = {},
+    const std::atomic<bool>* cancel_flag = nullptr);
 
 // Standalone C++ MotionPlanner operating on thread-safe immutable PlanningWorld snapshots.
 // Can be called directly from C++ (e.g. gobot_editor, C++ tests) or via Python bindings.

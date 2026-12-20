@@ -23,33 +23,28 @@ inline void eval_cubic_hermite_scalar(double p0, double v0, double p1, double v1
                                       double* acc = nullptr, double* jerk = nullptr) {
     const double u2 = u * u;
     const double u3 = u2 * u;
+    const double d = p1 - p0;
     if (pos) {
-        const double h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
         const double h10 = (u3 - 2.0 * u2 + u) * h;
-        const double h01 = -2.0 * u3 + 3.0 * u2;
         const double h11 = (u3 - u2) * h;
-        *pos = h00 * p0 + h10 * v0 + h01 * p1 + h11 * v1;
+        *pos = p0 + (3.0 * u2 - 2.0 * u3) * d + h10 * v0 + h11 * v1;
     }
     const double inv_h = 1.0 / ((h > 0.0) ? h : 1e-12);
     if (vel) {
-        const double dh00 = (6.0 * u2 - 6.0 * u) * inv_h;
         const double dh10 = 3.0 * u2 - 4.0 * u + 1.0;
-        const double dh01 = (-6.0 * u2 + 6.0 * u) * inv_h;
         const double dh11 = 3.0 * u2 - 2.0 * u;
-        *vel = dh00 * p0 + dh10 * v0 + dh01 * p1 + dh11 * v1;
+        *vel = (6.0 * u - 6.0 * u2) * (d * inv_h) + dh10 * v0 + dh11 * v1;
     }
     if (acc) {
         const double inv_h2 = inv_h * inv_h;
-        const double ddh00 = (12.0 * u - 6.0) * inv_h2;
         const double ddh10 = (6.0 * u - 4.0) * inv_h;
-        const double ddh01 = (-12.0 * u + 6.0) * inv_h2;
         const double ddh11 = (6.0 * u - 2.0) * inv_h;
-        *acc = ddh00 * p0 + ddh10 * v0 + ddh01 * p1 + ddh11 * v1;
+        *acc = (6.0 - 12.0 * u) * (d * inv_h2) + ddh10 * v0 + ddh11 * v1;
     }
     if (jerk) {
         const double inv_h2 = inv_h * inv_h;
         const double inv_h3 = inv_h2 * inv_h;
-        *jerk = (12.0 * (p0 - p1)) * inv_h3 + (6.0 * (v0 + v1)) * inv_h2;
+        *jerk = (-12.0 * d) * inv_h3 + (6.0 * (v0 + v1)) * inv_h2;
     }
 }
 
@@ -332,6 +327,43 @@ inline std::pair<double, double> certified_range(const std::array<double, N>& b0
 
 }  // namespace bernstein_detail
 
+// Certified conservative range [cert_min, cert_max] of cubic position p(u) on u in [0, 1]
+// via degree-3 Bernstein branch-and-bound. Guaranteed: cert_min <= p(u) <= cert_max, tight to ~tol.
+inline std::pair<double, double> cubic_hermite_scalar_pos_range_certified(
+    double p0, double v0, double p1, double v1, double h, double tol = 1e-12) {
+    if (h <= 0.0) return {std::min(p0, p1), std::max(p0, p1)};
+    const std::array<double, 4> b = {
+        p0,
+        p0 + (h / 3.0) * v0,
+        p1 - (h / 3.0) * v1,
+        p1,
+    };
+    for (double c : b) {
+        if (!std::isfinite(c)) {
+            return {-std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
+        }
+    }
+    return bernstein_detail::certified_range(b, tol);
+}
+
+// Certified conservative range [cert_min, cert_max] of cubic velocity dp/dt on u in [0, 1]
+// via degree-2 Bernstein branch-and-bound. Guaranteed: cert_min <= v(u) <= cert_max, tight to ~tol.
+inline std::pair<double, double> cubic_hermite_scalar_vel_range_certified(
+    double p0, double v0, double p1, double v1, double h, double tol = 1e-12) {
+    if (h <= 0.0) return {std::min(v0, v1), std::max(v0, v1)};
+    const std::array<double, 3> w = {
+        v0,
+        3.0 * (p1 - p0) / h - v0 - v1,
+        v1,
+    };
+    for (double c : w) {
+        if (!std::isfinite(c)) {
+            return {-std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
+        }
+    }
+    return bernstein_detail::certified_range(w, tol);
+}
+
 // Certified conservative range [cert_min, cert_max] of quintic position p(u) on u in [0, 1].
 // Guaranteed: cert_min <= p(u) <= cert_max for all u in [0, 1], tight to ~tol.
 inline std::pair<double, double> quintic_hermite_scalar_pos_range(
@@ -340,6 +372,11 @@ inline std::pair<double, double> quintic_hermite_scalar_pos_range(
     if (h <= 0.0) return {std::min(p0, p1), std::max(p0, p1)};
     const QuinticPoly qp = QuinticPoly::from_endpoints(p0, v0, a0, p1, v1, a1, h);
     const auto b = qp.pos_bernstein(p0, v0, a0, p1, v1, a1);
+    for (double c : b) {
+        if (!std::isfinite(c)) {
+            return {-std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
+        }
+    }
     return bernstein_detail::certified_range(b, tol);
 }
 
@@ -370,29 +407,53 @@ inline QuinticSegmentPeaks quintic_hermite_scalar_peaks(
 
     // 1. Velocity (degree 4) via certified Bernstein branch-and-bound.
     const auto w = qp.vel_bernstein(p0, v0, a0, p1, v1, a1);
-    const auto [v_lo, v_hi] = bernstein_detail::certified_range(w, tol);
-    out.max_vel = std::max(std::abs(v_lo), std::abs(v_hi));
+    bool w_finite = true;
+    for (double c : w) {
+        if (!std::isfinite(c)) { w_finite = false; break; }
+    }
+    if (!w_finite) {
+        out.max_vel = std::numeric_limits<double>::infinity();
+    } else {
+        const auto [v_lo, v_hi] = bernstein_detail::certified_range(w, tol);
+        out.max_vel = std::max(std::abs(v_lo), std::abs(v_hi));
+    }
 
     // 2. Acceleration (degree 3): combine cancellation-free Citardauq stationary points AND
     //    certified degree-3 Bernstein branch-and-bound so near-zero c5 never underestimates peaks.
     const auto ab = qp.acc_bernstein(p0, v0, a0, p1, v1, a1);
-    const auto [a_lo, a_hi] = bernstein_detail::certified_range(ab, tol);
-    out.max_acc = std::max({std::abs(a0), std::abs(a1), std::abs(a_lo), std::abs(a_hi)});
-    double acc_roots[2];
-    const int n_acc_roots = solve_quadratic_in_interval(10.0 * qp.c5, 4.0 * qp.c4, qp.c3, 0.0, 1.0, acc_roots);
-    for (int i = 0; i < n_acc_roots; ++i) {
-        out.max_acc = std::max(out.max_acc, std::abs(qp.eval_acc(acc_roots[i])));
+    bool ab_finite = true;
+    for (double c : ab) {
+        if (!std::isfinite(c)) { ab_finite = false; break; }
+    }
+    if (!ab_finite) {
+        out.max_acc = std::numeric_limits<double>::infinity();
+    } else {
+        const auto [a_lo, a_hi] = bernstein_detail::certified_range(ab, tol);
+        out.max_acc = std::max({std::abs(a0), std::abs(a1), std::abs(a_lo), std::abs(a_hi)});
+        double acc_roots[2];
+        const int n_acc_roots = solve_quadratic_in_interval(10.0 * qp.c5, 4.0 * qp.c4, qp.c3, 0.0, 1.0, acc_roots);
+        for (int i = 0; i < n_acc_roots; ++i) {
+            out.max_acc = std::max(out.max_acc, std::abs(qp.eval_acc(acc_roots[i])));
+        }
     }
 
     // 3. Jerk (degree 2): endpoints (both knot sides), interior vertex, AND degree-2 Bernstein envelope.
     const auto jb = qp.jerk_bernstein(p0, v0, a0, p1, v1, a1);
-    const auto [j_lo, j_hi] = bernstein_detail::certified_range(jb, tol);
-    out.max_jerk = std::max({std::abs(qp.eval_jerk(0.0)), std::abs(qp.eval_jerk(1.0)),
-                             std::abs(j_lo), std::abs(j_hi)});
-    if (std::abs(qp.c5) > 1e-12 * std::max(1.0, std::abs(qp.c4))) {
-        const double u_star = -qp.c4 / (5.0 * qp.c5);
-        if (u_star > 0.0 && u_star < 1.0) {
-            out.max_jerk = std::max(out.max_jerk, std::abs(qp.eval_jerk(u_star)));
+    bool jb_finite = true;
+    for (double c : jb) {
+        if (!std::isfinite(c)) { jb_finite = false; break; }
+    }
+    if (!jb_finite) {
+        out.max_jerk = std::numeric_limits<double>::infinity();
+    } else {
+        const auto [j_lo, j_hi] = bernstein_detail::certified_range(jb, tol);
+        out.max_jerk = std::max({std::abs(qp.eval_jerk(0.0)), std::abs(qp.eval_jerk(1.0)),
+                                 std::abs(j_lo), std::abs(j_hi)});
+        if (std::abs(qp.c5) > 1e-12 * std::max(1.0, std::abs(qp.c4))) {
+            const double u_star = -qp.c4 / (5.0 * qp.c5);
+            if (u_star > 0.0 && u_star < 1.0) {
+                out.max_jerk = std::max(out.max_jerk, std::abs(qp.eval_jerk(u_star)));
+            }
         }
     }
 

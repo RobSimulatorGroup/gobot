@@ -141,6 +141,31 @@ public:
                                     PhysicsJointControlMode control_mode,
                                     RealType target) override;
 
+    bool SetJointCommand(const std::string& robot_name,
+                         const std::string& joint_name,
+                         const JointControllerCommand& command) override;
+
+    bool SetEnvironmentJointCommand(std::size_t environment_index,
+                                    const std::string& robot_name,
+                                    const std::string& joint_name,
+                                    const JointControllerCommand& command) override;
+
+    bool SetJointGains(const std::string& robot_name,
+                       const std::string& joint_name,
+                       const JointControllerGains& gains) override;
+
+    bool SetEnvironmentJointGains(std::size_t environment_index,
+                                  const std::string& robot_name,
+                                  const std::string& joint_name,
+                                  const JointControllerGains& gains) override;
+
+    bool ClearJointGains(const std::string& robot_name,
+                         const std::string& joint_name) override;
+
+    bool ClearEnvironmentJointGains(std::size_t environment_index,
+                                    const std::string& robot_name,
+                                    const std::string& joint_name) override;
+
     bool SetEnvironmentJointControls(const std::string& robot_name,
                                      const std::vector<std::string>& joint_names,
                                      PhysicsJointControlMode control_mode,
@@ -221,8 +246,11 @@ private:
         int motor_actuator_id{-1};
         int position_actuator_id{-1};
         int velocity_actuator_id{-1};
+        std::vector<int> all_actuator_ids;
         bool position_actuator_is_standard{false};
         bool velocity_actuator_is_standard{false};
+        bool supports_unified_torque_control{false};
+        std::string unified_torque_control_error;
         RealType position_stiffness{0.0};
         RealType position_damping{0.0};
         RealType velocity_damping{0.0};
@@ -232,6 +260,21 @@ private:
         int joint_type{-1};
         std::vector<JointController> controllers;
     };
+
+    const MuJoCoJointBinding* FindJointBinding(const std::string& robot_name,
+                                               const std::string& joint_name) const;
+
+    bool ValidateUnifiedTorqueControlTopology(const std::string& robot_name,
+                                              const std::string& joint_name,
+                                              std::string* error) const;
+
+    JointControllerGains ResolveEffectiveJointGains(const MuJoCoJointBinding& binding,
+                                                    const PhysicsJointState& joint_state,
+                                                    PhysicsJointControlMode effective_mode) const;
+
+    void ResetJointControllerState(std::size_t environment_index,
+                                   const std::string& robot_name,
+                                   const std::string& joint_name);
 
     struct MuJoCoLinkBinding {
         std::size_t robot_index{0};

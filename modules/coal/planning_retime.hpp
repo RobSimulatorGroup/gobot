@@ -53,6 +53,42 @@ struct BoundsCheckResult {
     std::vector<int> bad_segments;
 };
 
+// Unified trajectory execution certification tolerances shared across:
+// - OnlineTrajectoryExecutor::certify_candidate_plan()
+// - Editor EvaluateTrajectoryExecutionEligibility()
+// - Python PlanningWorld.certify_trajectory_as_plan_result()
+struct TrajectoryCertificationTolerances {
+    static constexpr double kTimeOriginTol = 1e-12;
+    static constexpr double kLockedPosTol = 1e-9;
+    static constexpr double kLockedVelTol = 1e-9;
+    static constexpr double kLockedAccTol = 1e-9;
+    static constexpr double kEndpointVelTol = 1e-6;
+    static constexpr double kEndpointAccTol = 1e-5;
+};
+
+struct LockedJointCheckResult {
+    bool ok = true;
+    int bad_joint = -1;
+    int bad_segment = -1;
+    double max_pos_err = 0.0;
+    double max_vel_err = 0.0;
+    double max_acc_err = 0.0;
+    std::string reason;
+};
+
+// Certifies that every locked joint (active_mask[j] == 0) remains continuously invariant across
+// every cubic/quintic spline segment (not just at discrete waypoints), verifying continuous
+// position deviation relative to expected_locked_q (or positions(0, j) when null), continuous
+// velocity peak, and (for order-5 quintic trajectories) continuous acceleration peak.
+LockedJointCheckResult check_locked_joints_continuous(
+    const TrajectoryNative& traj,
+    const std::vector<uint8_t>& active_mask,
+    const Eigen::VectorXd* expected_locked_q = nullptr,
+    const std::vector<std::string>* joint_names = nullptr,
+    double pos_tol = TrajectoryCertificationTolerances::kLockedPosTol,
+    double vel_tol = TrajectoryCertificationTolerances::kLockedVelTol,
+    double acc_tol = TrajectoryCertificationTolerances::kLockedAccTol);
+
 namespace retime_detail {
 
 void hermite_segment_peaks(const double* d, const double* v0, const double* v1,

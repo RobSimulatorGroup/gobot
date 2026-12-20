@@ -17,6 +17,7 @@
 #include <gobot/scene/scene_command.hpp>
 #include <gobot/scene/scene_tree.hpp>
 #include <gobot/physics/backends/mujoco_physics_world.hpp>
+#include <gobot/simulation/simulation_contact_state.hpp>
 #include <gobot/simulation/simulation_server.hpp>
 
 namespace gobot {
@@ -60,6 +61,14 @@ public:
         return true;
     }
 
+    void OnSessionClockEpochChanged(std::uint64_t session_clock_epoch) override {
+        notified_clock_epoch = session_clock_epoch;
+        ++epoch_notification_count;
+        if (epoch_changed_callback) {
+            epoch_changed_callback(session_clock_epoch);
+        }
+    }
+
     bool SyncScene() override {
         ++sync_count;
         if (sync_callback) {
@@ -79,8 +88,14 @@ public:
         return last_error;
     }
 
-    std::shared_ptr<const SimulationStateFrame> CaptureStateFrame() const override { return frame; }
+    std::shared_ptr<const SimulationStateFrame> CaptureStateFrame() const override {
+        if (throw_in_capture_frame) {
+            throw std::runtime_error("injected CaptureStateFrame failure");
+        }
+        return frame;
+    }
     std::shared_ptr<const SimulationStateFrame> frame;
+    bool throw_in_capture_frame{false};
 
     bool IsAsynchronous() const override { return asynchronous; }
     bool CanRequestStep() override { return ready; }
@@ -99,6 +114,8 @@ public:
     int reset_count{0};
     int sync_count{0};
     int close_count{0};
+    std::uint64_t notified_clock_epoch{0};
+    int epoch_notification_count{0};
     RealType last_fixed_delta{0.0};
     std::string last_error;
     bool step_result{true};
@@ -106,6 +123,7 @@ public:
     std::function<void()> reset_callback;
     std::function<void()> sync_callback;
     std::function<void()> close_callback;
+    std::function<void(std::uint64_t)> epoch_changed_callback;
 };
 
 } // namespace gobot
@@ -2260,4 +2278,1056 @@ TEST(TestSimulationServer, async_inflight_completion_defers_sync_while_scene_roo
         server.ClearWorld();
         Object::Delete(world);
     }
+}
+
+TEST(TestSimulationServer, b3a_sync_fixed_step_completed_fires_per_substep_and_pause_abort_clears_accumulator) {
+    using namespace gobot;
+    SimulationServer server(PhysicsBackendType::Null, false);
+    server.SetFixedTimeStep(0.002);
+    server.SetMaxSubSteps(8);
+    server.SetPaused(false);
+
+    Robot3D* robot = CreateRobotScene();
+    ASSERT_TRUE(server.BuildWorldFromScene(robot)) << server.GetLastError();
+
+    std::vector<std::uint64_t> ticks;
+    std::vector<RealType> times;
+    const auto epoch = server.GetSessionClockEpoch();
+    const auto cb_id = server.SetFixedStepCompletedCallback(
+            [&](const std::shared_ptr<const SimulationStateFrame>& frame) {
+                ASSERT_NE(frame, nullptr);
+                EXPECT_EQ(frame->epoch, epoch);
+                EXPECT_TRUE(frame->has_full_physics_state);
+                EXPECT_TRUE(frame->has_contact_state);
+                EXPECT_TRUE(frame->step.completed);
+                EXPECT_TRUE(frame->step.state_valid);
+                EXPECT_EQ(frame->state.robots.size(), 1u);
+                ticks.push_back(frame->tick);
+                times.push_back(frame->simulation_time);
+                if (frame->tick == 3) {
+                    // Abort mid-frame on substep 2 of an 8-substep budget.
+                    server.SetPaused(true);
+                }
+            },
+            true);
+    ASSERT_NE(cb_id, 0u);
+
+    // 1. Single synchronous step triggers exactly once.
+    ASSERT_TRUE(server.StepOnce());
+    ASSERT_EQ(ticks.size(), 1u);
+    EXPECT_EQ(ticks.back(), 1u);
+    EXPECT_NEAR(times.back(), 0.002, CMP_EPSILON);
+
+    // 2. Multi-substep budget (8 substeps = 0.016 s) must halt immediately on tick 3 (2 substeps).
+    EXPECT_EQ(server.Step(0.016), 2);
+    EXPECT_EQ(server.GetFrameCount(), 3u);
+    EXPECT_EQ(server.GetLastStepCount(), 2);
+    EXPECT_TRUE(server.IsPaused());
+    EXPECT_FALSE(server.IsFaulted());
+    EXPECT_DOUBLE_EQ(server.GetAccumulator(), 0.0);
+    ASSERT_EQ(ticks.size(), 3u);
+    EXPECT_EQ(ticks, (std::vector<std::uint64_t>{1u, 2u, 3u}));
+
+    // 3. Resuming after abort must NOT catch up the 6 cancelled substeps.
+    server.SetPaused(false);
+    EXPECT_EQ(server.Step(0.002), 1);
+    EXPECT_EQ(server.GetFrameCount(), 4u);
+    EXPECT_EQ(server.GetLastStepCount(), 1);
+    EXPECT_EQ(ticks.size(), 4u);
+    EXPECT_EQ(ticks.back(), 4u);
+
+    EXPECT_TRUE(server.ClearFixedStepCompletedCallback(cb_id));
+    server.ClearWorld();
+    Object::Delete(robot);
+}
+
+TEST(TestSimulationServer, b3a_completed_callback_rejects_recursive_stepping_and_preserves_counts_and_frame) {
+    using namespace gobot;
+    Robot3D* robot = CreateRobotScene();
+
+    // 1. Synchronous recursive stepping rejection.
+    {
+        SimulationServer server(PhysicsBackendType::Null, false);
+        server.SetFixedTimeStep(0.002);
+        server.SetPaused(false);
+        ASSERT_TRUE(server.BuildWorldFromScene(robot)) << server.GetLastError();
+
+        int calls = 0;
+        std::shared_ptr<const SimulationStateFrame> observed_frame;
+        server.SetFixedStepCompletedCallback(
+                [&](const std::shared_ptr<const SimulationStateFrame>& frame) {
+                    ++calls;
+                    observed_frame = frame;
+                    EXPECT_FALSE(server.StepOnce());
+                    EXPECT_FALSE(server.GetLastError().empty());
+                    EXPECT_EQ(server.Step(0.002), 0);
+                    EXPECT_EQ(server.AdvanceRealtime(0.002), 0);
+                    EXPECT_FALSE(server.RequestStep());
+                    EXPECT_EQ(server.GetFrameCount(), 1u);
+                });
+
+        ASSERT_TRUE(server.StepOnce());
+        EXPECT_EQ(calls, 1);
+        EXPECT_EQ(server.GetFrameCount(), 1u);
+        EXPECT_EQ(server.GetLastStepCount(), 1);
+        EXPECT_FALSE(server.IsFaulted());
+        ASSERT_NE(observed_frame, nullptr);
+        EXPECT_EQ(observed_frame->tick, 1u);
+        server.ClearWorld();
+    }
+
+    // 2. Asynchronous recursive RequestStep / AdvanceRealtime rejection.
+    {
+        SimulationServer server(PhysicsBackendType::Null, false);
+        server.SetFixedTimeStep(0.002);
+        ASSERT_TRUE(server.SetAsyncSteppingEnabled(true));
+        ASSERT_TRUE(server.BuildWorldFromScene(robot)) << server.GetLastError();
+
+        auto drain = [](SimulationServer& sim) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (std::chrono::steady_clock::now() < deadline) {
+                sim.AdvanceRealtime(0.0);
+                if (!sim.IsAsyncOperationPending() && sim.IsWorldReady()) {
+                    return true;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return false;
+        };
+        ASSERT_TRUE(drain(server));
+
+        int calls = 0;
+        server.SetFixedStepCompletedCallback(
+                [&](const std::shared_ptr<const SimulationStateFrame>& frame) {
+                    ++calls;
+                    EXPECT_EQ(frame->tick, 1u);
+                    EXPECT_FALSE(server.RequestStep());
+                    EXPECT_FALSE(server.GetLastError().empty());
+                    EXPECT_EQ(server.AdvanceRealtime(0.002), 0);
+                    EXPECT_FALSE(server.StepOnce());
+                    server.SetPaused(true);
+                });
+
+        ASSERT_TRUE(server.RequestStep());
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (calls == 0 && std::chrono::steady_clock::now() < deadline) {
+            server.AdvanceRealtime(0.002);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_EQ(calls, 1);
+        EXPECT_EQ(server.GetFrameCount(), 1u);
+        EXPECT_FALSE(server.IsAsyncOperationPending());
+        EXPECT_FALSE(server.IsFaulted());
+        server.ClearWorld();
+    }
+
+    Object::Delete(robot);
+}
+
+TEST(TestSimulationServer, b3a_completed_callback_exception_preserves_error_and_stops_remaining_substeps) {
+    using namespace gobot;
+    Robot3D* robot = CreateRobotScene();
+
+    // 1. Sync multi-substep: throw on substep 2 halts remaining 6 substeps and preserves exact error.
+    {
+        SimulationServer server(PhysicsBackendType::Null, false);
+        server.SetFixedTimeStep(0.002);
+        server.SetMaxSubSteps(8);
+        server.SetPaused(false);
+        ASSERT_TRUE(server.BuildWorldFromScene(robot)) << server.GetLastError();
+
+        server.SetFixedStepCompletedCallback(
+                [](const std::shared_ptr<const SimulationStateFrame>& frame) {
+                    if (frame->tick == 2) {
+                        throw std::runtime_error("unexpected contact threshold exceeded");
+                    }
+                });
+
+        EXPECT_EQ(server.Step(0.016), 2);
+        EXPECT_EQ(server.GetFrameCount(), 2u);
+        EXPECT_EQ(server.GetLastStepCount(), 2);
+        EXPECT_TRUE(server.IsFaulted());
+        EXPECT_TRUE(server.IsPaused());
+        EXPECT_DOUBLE_EQ(server.GetAccumulator(), 0.0);
+        EXPECT_EQ(server.GetLastError(), "unexpected contact threshold exceeded");
+        server.ClearWorld();
+    }
+
+    // 2. Sync StepOnce exception preserves error, faulted flag, and completed count.
+    {
+        SimulationServer server(PhysicsBackendType::Null, false);
+        server.SetFixedTimeStep(0.002);
+        ASSERT_TRUE(server.BuildWorldFromScene(robot)) << server.GetLastError();
+        server.SetFixedStepCompletedCallback(
+                [](const std::shared_ptr<const SimulationStateFrame>&) {
+                    throw std::runtime_error("step_once_abort");
+                });
+
+        EXPECT_FALSE(server.StepOnce());
+        EXPECT_EQ(server.GetFrameCount(), 1u);
+        EXPECT_EQ(server.GetLastStepCount(), 1);
+        EXPECT_TRUE(server.IsFaulted());
+        EXPECT_TRUE(server.IsPaused());
+        EXPECT_EQ(server.GetLastError(), "step_once_abort");
+        server.ClearWorld();
+    }
+
+    // 3. Callback resets/changes epoch before throwing: new session must NOT be faulted or polluted.
+    {
+        SimulationServer server(PhysicsBackendType::Null, false);
+        server.SetFixedTimeStep(0.002);
+        server.SetPaused(false);
+        ASSERT_TRUE(server.BuildWorldFromScene(robot)) << server.GetLastError();
+        server.SetFixedStepCompletedCallback(
+                [&](const std::shared_ptr<const SimulationStateFrame>&) {
+                    ASSERT_TRUE(server.Reset());
+                    throw std::runtime_error("old_epoch_error");
+                },
+                true);
+
+        EXPECT_EQ(server.Step(0.008), 1);
+        EXPECT_FALSE(server.IsFaulted());
+        EXPECT_TRUE(server.GetLastError().empty()) << server.GetLastError();
+        EXPECT_EQ(server.GetFrameCount(), 0u);
+        EXPECT_EQ(server.GetLastStepCount(), 0);
+        server.ClearWorld();
+    }
+
+    // 4. Async worker completion callback exception latches failure and blocks next submission.
+    {
+        SimulationServer server(PhysicsBackendType::Null, false);
+        server.SetFixedTimeStep(0.002);
+        ASSERT_TRUE(server.SetAsyncSteppingEnabled(true));
+        ASSERT_TRUE(server.BuildWorldFromScene(robot)) << server.GetLastError();
+
+        const auto deadline_init = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (std::chrono::steady_clock::now() < deadline_init) {
+            server.AdvanceRealtime(0.0);
+            if (!server.IsAsyncOperationPending() && server.IsWorldReady()) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_TRUE(server.IsWorldReady());
+
+        server.SetFixedStepCompletedCallback(
+                [](const std::shared_ptr<const SimulationStateFrame>&) {
+                    throw std::runtime_error("async_safety_abort");
+                });
+        server.SetPaused(false);
+        ASSERT_EQ(server.AdvanceRealtime(0.016), 0);
+        ASSERT_TRUE(server.IsAsyncOperationPending());
+
+        int polled_total = 0;
+        const auto deadline_step = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (polled_total == 0 && std::chrono::steady_clock::now() < deadline_step) {
+            polled_total += server.AdvanceRealtime(0.016);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_EQ(polled_total, 1);
+        EXPECT_EQ(server.GetFrameCount(), 1u);
+        EXPECT_TRUE(server.IsFaulted());
+        EXPECT_TRUE(server.IsPaused());
+        EXPECT_FALSE(server.IsAsyncOperationPending());
+        EXPECT_EQ(server.GetLastError(), "async_safety_abort");
+        server.ClearWorld();
+    }
+
+    Object::Delete(robot);
+}
+
+TEST(TestSimulationServer, b3a_async_fixed_step_completed_order_pause_abort_and_non_step_filtering) {
+    using namespace gobot;
+    Robot3D* robot = CreateRobotScene();
+    SimulationServer server(PhysicsBackendType::Null, false);
+    server.SetFixedTimeStep(0.002);
+    server.SetMaxSubSteps(8);
+    ASSERT_TRUE(server.SetAsyncSteppingEnabled(true));
+
+    std::vector<std::uint64_t> ticks;
+    bool pause_on_tick_2 = false;
+    server.SetFixedStepCompletedCallback(
+            [&](const std::shared_ptr<const SimulationStateFrame>& frame) {
+                ASSERT_NE(frame, nullptr);
+                EXPECT_TRUE(frame->has_full_physics_state);
+                EXPECT_TRUE(frame->has_contact_state);
+                // Frame must already be published before callback runs, and next step not submitted yet.
+                auto published = server.CaptureStateFrame();
+                ASSERT_NE(published, nullptr);
+                EXPECT_EQ(published->tick, frame->tick);
+                EXPECT_FALSE(server.IsAsyncOperationPending());
+                ticks.push_back(frame->tick);
+                if (pause_on_tick_2 && frame->tick == 2) {
+                    server.SetPaused(true);
+                }
+            });
+
+    auto drain_paused = [&]() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (std::chrono::steady_clock::now() < deadline) {
+            server.AdvanceRealtime(0.0);
+            if (!server.IsAsyncOperationPending() && server.IsWorldReady()) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+
+    // 1. Install, CaptureCheckpoint, RestoreCheckpoint, Reset must NOT fire FixedStepCompleted.
+    ASSERT_TRUE(server.BuildWorldFromScene(robot)) << server.GetLastError();
+    ASSERT_TRUE(drain_paused());
+    EXPECT_TRUE(ticks.empty());
+
+    ASSERT_TRUE(server.RequestCheckpoint()) << server.GetLastError();
+    ASSERT_TRUE(drain_paused());
+    const SimulationCheckpoint cp = server.GetCompletedCheckpoint();
+    ASSERT_TRUE(cp.physics.IsValid());
+    EXPECT_TRUE(ticks.empty());
+
+    ASSERT_TRUE(server.RequestRestoreCheckpoint(cp)) << server.GetLastError();
+    ASSERT_TRUE(drain_paused());
+    EXPECT_TRUE(ticks.empty());
+
+    ASSERT_TRUE(server.Reset()) << server.GetLastError();
+    ASSERT_TRUE(drain_paused());
+    EXPECT_TRUE(ticks.empty());
+
+    // 2. Single step while paused fires exactly once.
+    ASSERT_TRUE(server.IsPaused());
+    ASSERT_TRUE(server.RequestStep());
+    ASSERT_TRUE(drain_paused());
+    EXPECT_EQ(ticks, (std::vector<std::uint64_t>{1u}));
+
+    // 3. Realtime AdvanceRealtime: pause on tick 2 completion blocks next RequestStep and clears accumulator.
+    pause_on_tick_2 = true;
+    server.SetPaused(false);
+    ASSERT_EQ(server.AdvanceRealtime(0.016), 0);
+    ASSERT_TRUE(server.IsAsyncOperationPending());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (ticks.size() < 2u && std::chrono::steady_clock::now() < deadline) {
+        server.AdvanceRealtime(0.016);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(ticks, (std::vector<std::uint64_t>{1u, 2u}));
+    EXPECT_TRUE(server.IsPaused());
+    EXPECT_FALSE(server.IsAsyncOperationPending());
+    EXPECT_DOUBLE_EQ(server.GetAccumulator(), 0.0);
+
+    // 4. Unpausing with dt=0.002 submits only 1 step (no cancelled debt catch-up).
+    pause_on_tick_2 = false;
+    server.SetPaused(false);
+    ASSERT_EQ(server.AdvanceRealtime(0.002), 0);
+    EXPECT_DOUBLE_EQ(server.GetAccumulator(), 0.0);
+    ASSERT_TRUE(server.IsAsyncOperationPending());
+    server.SetPaused(true);
+    ASSERT_TRUE(drain_paused());
+    EXPECT_EQ(ticks, (std::vector<std::uint64_t>{1u, 2u, 3u}));
+
+    server.ClearWorld();
+    Object::Delete(robot);
+}
+
+TEST(TestSimulationServer, b3a_completed_callback_ownership_ids_epoch_expiry_and_reentrant_session_changes) {
+    using namespace gobot;
+    Robot3D* robot = CreateRobotScene();
+    SimulationServer server(PhysicsBackendType::Null, false);
+    server.SetFixedTimeStep(0.002);
+    server.SetMaxSubSteps(8);
+    server.SetPaused(false);
+    ASSERT_TRUE(server.BuildWorldFromScene(robot)) << server.GetLastError();
+
+    // 1. Same-epoch ownership IDs prevent old registrant from clearing replacement.
+    int count_a = 0;
+    int count_b = 0;
+    const auto id_a = server.SetFixedStepCompletedCallback(
+            [&](const std::shared_ptr<const SimulationStateFrame>&) { ++count_a; }, true);
+    const auto id_b = server.SetFixedStepCompletedCallback(
+            [&](const std::shared_ptr<const SimulationStateFrame>&) { ++count_b; }, true);
+    EXPECT_NE(id_a, 0u);
+    EXPECT_NE(id_b, 0u);
+    EXPECT_NE(id_a, id_b);
+    EXPECT_FALSE(server.ClearFixedStepCompletedCallback(id_a));
+    ASSERT_TRUE(server.StepOnce());
+    EXPECT_EQ(count_a, 0);
+    EXPECT_EQ(count_b, 1);
+
+    // 2. Epoch-bound callback automatically expires across Reset / ClearWorld / BuildWorldFromScene.
+    ASSERT_TRUE(server.Reset());
+    EXPECT_FALSE(server.ClearFixedStepCompletedCallback(id_b));
+    ASSERT_TRUE(server.StepOnce());
+    EXPECT_EQ(count_b, 1);
+
+    // 3. Reentrant BuildWorldFromScene + installing a new epoch-bound callback inside FixedStepCompleted.
+    int old_epoch_calls = 0;
+    int new_epoch_calls = 0;
+    server.SetFixedStepCompletedCallback(
+            [&](const std::shared_ptr<const SimulationStateFrame>& frame) {
+                ++old_epoch_calls;
+                if (frame->tick == 2) {
+                    ASSERT_TRUE(server.BuildWorldFromScene(robot)) << server.GetLastError();
+                    server.SetFixedStepCompletedCallback(
+                            [&](const std::shared_ptr<const SimulationStateFrame>&) {
+                                ++new_epoch_calls;
+                            },
+                            true);
+                }
+            },
+            true);
+
+    // Step(0.016) starts at tick 1 -> tick 2 rebuilds world -> remaining substeps stop immediately!
+    EXPECT_EQ(server.Step(0.016), 1);
+    EXPECT_EQ(old_epoch_calls, 1);
+    EXPECT_EQ(new_epoch_calls, 0);
+    EXPECT_EQ(server.GetFrameCount(), 0u);
+    EXPECT_EQ(server.GetLastStepCount(), 0);
+    EXPECT_TRUE(server.GetLastError().empty()) << server.GetLastError();
+
+    // Next step uses the replacement callback cleanly.
+    ASSERT_TRUE(server.StepOnce());
+    EXPECT_EQ(old_epoch_calls, 1);
+    EXPECT_EQ(new_epoch_calls, 1);
+
+    // 4. Reentrant ClearWorld inside StepOnce leaves cleared server clean with no bogus error.
+    server.SetFixedStepCompletedCallback(
+            [&](const std::shared_ptr<const SimulationStateFrame>&) {
+                server.ClearWorld();
+            },
+            true);
+    EXPECT_TRUE(server.StepOnce());
+    EXPECT_FALSE(server.HasWorld());
+    EXPECT_EQ(server.GetFrameCount(), 0u);
+    EXPECT_EQ(server.GetLastStepCount(), 0);
+    EXPECT_TRUE(server.GetLastError().empty()) << server.GetLastError();
+
+    Object::Delete(robot);
+}
+
+TEST(TestSimulationServer, b3a_external_driver_missing_throwing_stale_and_contact_only_state_frames) {
+    using namespace gobot;
+    auto* root = Object::New<Node>();
+
+    // 1. Sync external driver: nullptr frame, throwing CaptureStateFrame, and stale tick frame.
+    {
+        SimulationServer server(PhysicsBackendType::Null, false);
+        auto driver = MakeRef<TestExternalSimulationDriver>();
+        ASSERT_NE(server.BeginExternalSession(driver, root, 0.002, 4), 0u);
+        server.SetPaused(false);
+
+        std::vector<std::shared_ptr<const SimulationStateFrame>> frames;
+        server.SetFixedStepCompletedCallback(
+                [&](const std::shared_ptr<const SimulationStateFrame>& frame) {
+                    frames.push_back(frame);
+                },
+                true);
+
+        // (a) Missing frame -> valid clock, explicit has_full_physics_state=false, has_contact_state=false.
+        driver->frame.reset();
+        ASSERT_TRUE(server.StepOnce());
+        ASSERT_EQ(frames.size(), 1u);
+        EXPECT_EQ(frames[0]->tick, 1u);
+        EXPECT_NEAR(frames[0]->simulation_time, 0.002, 1e-6);
+        EXPECT_FALSE(frames[0]->has_full_physics_state);
+        EXPECT_FALSE(frames[0]->has_contact_state);
+        EXPECT_TRUE(frames[0]->state.robots.empty());
+
+        // (b) CaptureStateFrame throws -> isolated cleanly, still notifies clock-only frame without faulting.
+        driver->throw_in_capture_frame = true;
+        ASSERT_TRUE(server.StepOnce());
+        EXPECT_FALSE(server.IsFaulted());
+        ASSERT_EQ(frames.size(), 2u);
+        EXPECT_EQ(frames[1]->tick, 2u);
+        EXPECT_FALSE(frames[1]->has_full_physics_state);
+        EXPECT_FALSE(frames[1]->has_contact_state);
+        driver->throw_in_capture_frame = false;
+
+        // (c) Stale tick frame (tick=1 when current tick=3) -> state discarded, clock-only frame delivered.
+        auto stale = std::make_shared<SimulationStateFrame>();
+        stale->epoch = server.GetSessionClockEpoch();
+        stale->tick = 1u;
+        stale->state.robots.push_back(PhysicsRobotState{.name = "stale_bot"});
+        driver->frame = stale;
+        ASSERT_TRUE(server.StepOnce());
+        ASSERT_EQ(frames.size(), 3u);
+        EXPECT_EQ(frames[2]->tick, 3u);
+        EXPECT_FALSE(frames[2]->has_full_physics_state);
+        EXPECT_FALSE(frames[2]->has_contact_state);
+        EXPECT_TRUE(frames[2]->state.robots.empty());
+
+        server.ClearWorld();
+    }
+
+    // 2. Async external driver: contact-only snapshot preserves has_contact_state=true & has_full_physics_state=false,
+    //    non-physics completion fires 0x, and callback pause blocks next RequestStep.
+    {
+        SimulationServer server(PhysicsBackendType::Null, false);
+        auto driver = MakeRef<TestExternalSimulationDriver>();
+        driver->asynchronous = true;
+        ASSERT_NE(server.BeginExternalSession(driver, root, 0.002, 4), 0u);
+        server.SetPaused(false);
+
+        std::vector<std::shared_ptr<const SimulationStateFrame>> frames;
+        server.SetFixedStepCompletedCallback(
+                [&](const std::shared_ptr<const SimulationStateFrame>& frame) {
+                    frames.push_back(frame);
+                    server.SetPaused(true);
+                },
+                true);
+
+        // Non-physics completion (init/reset ready) must NOT fire callback.
+        driver->completion = ExternalSimulationCompletion{.step = {.completed = true}, .physics_step = false};
+        EXPECT_EQ(server.AdvanceRealtime(0.002), 0);
+        EXPECT_TRUE(frames.empty());
+        EXPECT_EQ(driver->step_count, 1);
+
+        // Physics completion with CaptureContactStateFrame (contact-only, matching tick=1).
+        SimulationSnapshot snap;
+        snap.epoch = server.GetSessionClockEpoch();
+        snap.clocks.push_back({.tick = 1u, .microstep = 1u, .time = 0.002});
+        SimulationContact contact;
+        contact.body.robot_name = "bot";
+        contact.body.link_name = "foot";
+        contact.normal = {0.0, 0.0, 1.0};
+        contact.force = {0.0, 0.0, 12.0};
+        snap.contacts.push_back(contact);
+        driver->frame = CaptureContactStateFrame(snap);
+        driver->completion = ExternalSimulationCompletion{
+                .step = {.completed = true, .advanced_time = 0.002},
+                .tick = 1u,
+                .simulation_time = 0.002,
+                .physics_step = true};
+
+        EXPECT_EQ(server.AdvanceRealtime(0.016), 1);
+        ASSERT_EQ(frames.size(), 1u);
+        EXPECT_EQ(frames[0]->tick, 1u);
+        EXPECT_FALSE(frames[0]->has_full_physics_state);
+        EXPECT_TRUE(frames[0]->has_contact_state);
+        EXPECT_EQ(frames[0]->state.contacts.size(), 1u);
+        EXPECT_TRUE(server.IsPaused());
+        EXPECT_EQ(driver->step_count, 1);  // Callback pause prevented submitting step 2.
+
+        server.ClearWorld();
+    }
+
+    Object::Delete(root);
+}
+
+TEST(TestSimulationServer, b3a_p1_external_freshness_epoch_contract_and_p2_stateful_callback) {
+    using namespace gobot;
+    auto* root = Object::New<Node>();
+
+    // 1. P1: Repeated initialization frame (same epoch, tick=0) must NEVER impersonate tick 1 or 2.
+    {
+        SimulationServer server(PhysicsBackendType::Null, false);
+        auto driver = MakeRef<TestExternalSimulationDriver>();
+        ASSERT_NE(server.BeginExternalSession(driver, root, 0.002, 4), 0u);
+        ASSERT_EQ(driver->epoch_notification_count, 1);
+        ASSERT_EQ(driver->notified_clock_epoch, server.GetSessionClockEpoch());
+        server.SetPaused(false);
+
+        auto init_frame = std::make_shared<SimulationStateFrame>();
+        init_frame->epoch = driver->notified_clock_epoch;
+        init_frame->tick = 0u;
+        init_frame->has_full_physics_state = true;
+        init_frame->has_contact_state = true;
+        init_frame->state.robots.push_back(PhysicsRobotState{.name = "init_bot"});
+        driver->frame = init_frame;
+
+        std::vector<std::shared_ptr<const SimulationStateFrame>> frames;
+        server.SetFixedStepCompletedCallback(
+                [&](const std::shared_ptr<const SimulationStateFrame>& frame) {
+                    frames.push_back(frame);
+                },
+                false);
+
+        ASSERT_TRUE(server.StepOnce());
+        ASSERT_TRUE(server.StepOnce());
+        ASSERT_EQ(frames.size(), 2u);
+        for (std::size_t i = 0; i < 2; ++i) {
+            EXPECT_EQ(frames[i]->epoch, server.GetSessionClockEpoch());
+            EXPECT_EQ(frames[i]->tick, i + 1u);
+            EXPECT_FALSE(frames[i]->has_full_physics_state);
+            EXPECT_FALSE(frames[i]->has_contact_state);
+            EXPECT_TRUE(frames[i]->state.robots.empty());
+            EXPECT_TRUE(frames[i]->state.contacts.empty());
+        }
+
+        // 2. P1: Unmapped private provider epoch (epoch=1 while server epoch >= 3) with matching tick
+        //    cannot prove session freshness and must downgrade to clock-only; honoring
+        //    OnSessionClockEpochChanged preserves contacts before and after Reset(), while a stale
+        //    pre-reset (old_epoch, tick=1) frame is rejected on post-reset step 1.
+        ASSERT_GE(server.GetSessionClockEpoch(), 3u);
+        SimulationSnapshot private_epoch_snap;
+        private_epoch_snap.epoch = 1u;  // Private provider counter != server_clock_epoch_.
+        private_epoch_snap.clocks.push_back({.tick = 3u, .microstep = 3u, .time = 0.006});
+        SimulationContact contact;
+        contact.body.robot_name = "bot";
+        contact.body.link_name = "foot";
+        contact.normal = {0.0, 0.0, 1.0};
+        contact.force = {0.0, 0.0, 25.0};
+        private_epoch_snap.contacts.push_back(contact);
+        driver->frame = CaptureContactStateFrame(private_epoch_snap);
+
+        ASSERT_TRUE(server.StepOnce());
+        ASSERT_EQ(frames.size(), 3u);
+        EXPECT_EQ(frames[2]->tick, 3u);
+        EXPECT_FALSE(frames[2]->has_full_physics_state);
+        EXPECT_FALSE(frames[2]->has_contact_state);
+        EXPECT_TRUE(frames[2]->state.contacts.empty());
+
+        // Driver maps snapshot to server's notified_clock_epoch -> contacts preserved on tick 4.
+        const std::uint64_t pre_reset_epoch = driver->notified_clock_epoch;
+        SimulationSnapshot mapped_snap = private_epoch_snap;
+        mapped_snap.epoch = pre_reset_epoch;
+        mapped_snap.clocks[0] = {.tick = 4u, .microstep = 4u, .time = 0.008};
+        driver->frame = CaptureContactStateFrame(mapped_snap);
+
+        ASSERT_TRUE(server.StepOnce());
+        ASSERT_EQ(frames.size(), 4u);
+        EXPECT_EQ(frames[3]->epoch, pre_reset_epoch);
+        EXPECT_EQ(frames[3]->tick, 4u);
+        EXPECT_FALSE(frames[3]->has_full_physics_state);
+        EXPECT_TRUE(frames[3]->has_contact_state);
+        ASSERT_EQ(frames[3]->state.contacts.size(), 1u);
+
+        // Reset advances server clock epoch and notifies driver BEFORE post-reset SyncScene().
+        std::uint64_t epoch_seen_in_sync_after_reset = 0;
+        driver->sync_callback = [&]() {
+            epoch_seen_in_sync_after_reset = driver->notified_clock_epoch;
+        };
+        ASSERT_TRUE(server.Reset());
+        driver->sync_callback = {};
+        const std::uint64_t post_reset_epoch = server.GetSessionClockEpoch();
+        EXPECT_GT(post_reset_epoch, pre_reset_epoch);
+        EXPECT_EQ(driver->notified_clock_epoch, post_reset_epoch);
+        EXPECT_EQ(epoch_seen_in_sync_after_reset, post_reset_epoch);
+
+        // Pre-reset stale frame (pre_reset_epoch, tick=1) must be rejected on post-reset tick 1.
+        SimulationSnapshot stale_pre_reset_tick1 = private_epoch_snap;
+        stale_pre_reset_tick1.epoch = pre_reset_epoch;
+        stale_pre_reset_tick1.clocks[0] = {.tick = 1u, .microstep = 1u, .time = 0.002};
+        driver->frame = CaptureContactStateFrame(stale_pre_reset_tick1);
+        ASSERT_TRUE(server.StepOnce());
+        ASSERT_EQ(frames.size(), 5u);
+        EXPECT_EQ(frames[4]->epoch, post_reset_epoch);
+        EXPECT_EQ(frames[4]->tick, 1u);
+        EXPECT_FALSE(frames[4]->has_full_physics_state);
+        EXPECT_FALSE(frames[4]->has_contact_state);
+        EXPECT_TRUE(frames[4]->state.contacts.empty());
+
+        // Reset again and stamp fresh post-reset tick=1 with notified epoch -> accepted.
+        ASSERT_TRUE(server.Reset());
+        const std::uint64_t post_reset_epoch2 = server.GetSessionClockEpoch();
+        EXPECT_EQ(driver->notified_clock_epoch, post_reset_epoch2);
+        SimulationSnapshot fresh_post_reset_tick1 = private_epoch_snap;
+        fresh_post_reset_tick1.epoch = driver->notified_clock_epoch;
+        fresh_post_reset_tick1.clocks[0] = {.tick = 1u, .microstep = 1u, .time = 0.002};
+        driver->frame = CaptureContactStateFrame(fresh_post_reset_tick1);
+        ASSERT_TRUE(server.StepOnce());
+        ASSERT_EQ(frames.size(), 6u);
+        EXPECT_EQ(frames[5]->epoch, post_reset_epoch2);
+        EXPECT_EQ(frames[5]->tick, 1u);
+        EXPECT_FALSE(frames[5]->has_full_physics_state);
+        EXPECT_TRUE(frames[5]->has_contact_state);
+        ASSERT_EQ(frames[5]->state.contacts.size(), 1u);
+
+        server.ClearWorld();
+    }
+
+    // 3. P2-1: Stateful mutable lambda preserves internal state across sync substeps,
+    //    async completions, and self-clearing without UAF.
+    {
+        auto* robot = CreateRobotScene();
+        SimulationServer server(PhysicsBackendType::Null, false);
+        server.SetFixedTimeStep(0.002);
+        server.SetMaxSubSteps(8);
+        ASSERT_TRUE(server.BuildWorldFromScene(robot));
+        server.SetPaused(false);
+
+        std::vector<int> observed_counts;
+        server.SetFixedStepCompletedCallback(
+                [n = 0, &server, &observed_counts](const std::shared_ptr<const SimulationStateFrame>&) mutable {
+                    observed_counts.push_back(++n);
+                    if (n == 2) {
+                        server.SetPaused(true);
+                    }
+                },
+                true);
+
+        EXPECT_EQ(server.Step(0.010), 2);
+        EXPECT_TRUE(server.IsPaused());
+        EXPECT_EQ(server.GetFrameCount(), 2u);
+        EXPECT_NEAR(server.GetAccumulator(), 0.0, 1e-12);
+        EXPECT_EQ(observed_counts, (std::vector<int>{1, 2}));
+
+        // Self-clearing stateful callback on 2nd call survives safely and stops firing.
+        server.SetPaused(false);
+        std::vector<int> self_clear_counts;
+        SimulationServer::FixedStepCompletedCallbackId self_id = 0;
+        self_id = server.SetFixedStepCompletedCallback(
+                [n = 0, &server, &self_id, &self_clear_counts](
+                        const std::shared_ptr<const SimulationStateFrame>&) mutable {
+                    self_clear_counts.push_back(++n);
+                    if (n == 2) {
+                        EXPECT_TRUE(server.ClearFixedStepCompletedCallback(self_id));
+                    }
+                },
+                true);
+        EXPECT_EQ(server.Step(0.008), 4);
+        EXPECT_EQ(self_clear_counts, (std::vector<int>{1, 2}));
+
+        server.ClearWorld();
+
+        // Async worker path also preserves mutable lambda state across completions.
+        ASSERT_TRUE(server.SetAsyncSteppingEnabled(true));
+        ASSERT_TRUE(server.BuildWorldFromScene(robot));
+        const auto wait_ready = [&]() {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (std::chrono::steady_clock::now() < deadline) {
+                server.AdvanceRealtime(0.0);
+                if (server.IsWorldReady() && !server.IsAsyncOperationPending()) return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return false;
+        };
+        ASSERT_TRUE(wait_ready());
+
+        std::vector<int> async_counts;
+        server.SetFixedStepCompletedCallback(
+                [n = 0, &server, &async_counts](const std::shared_ptr<const SimulationStateFrame>&) mutable {
+                    async_counts.push_back(++n);
+                    if (n == 2) {
+                        server.SetPaused(true);
+                    }
+                },
+                true);
+        server.SetPaused(false);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!server.IsPaused() && std::chrono::steady_clock::now() < deadline) {
+            server.AdvanceRealtime(0.002);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_TRUE(server.IsPaused());
+        EXPECT_EQ(server.GetFrameCount(), 2u);
+        EXPECT_EQ(async_counts, (std::vector<int>{1, 2}));
+        EXPECT_FALSE(server.IsAsyncOperationPending());
+
+        server.ClearWorld();
+        const auto retire_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (server.IsWorkerRetiring() && std::chrono::steady_clock::now() < retire_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Object::Delete(robot);
+    }
+
+    Object::Delete(root);
+}
+
+TEST(TestSimulationServer, fixed_step_completed_callback_ownership_query_and_pre_step_pause) {
+    using namespace gobot;
+    Robot3D* robot = CreateRobotScene();
+
+    SimulationServer server(PhysicsBackendType::Null, false);
+    server.SetFixedTimeStep(0.002);
+    server.SetMaxSubSteps(8);
+    ASSERT_TRUE(server.BuildWorldFromScene(robot));
+
+    EXPECT_FALSE(server.IsFixedStepCompletedCallbackActive(0));
+    EXPECT_FALSE(server.IsFixedStepCompletedCallbackActive(1));
+
+    const auto id1 = server.SetFixedStepCompletedCallback(
+            [](const std::shared_ptr<const SimulationStateFrame>&) {},
+            /*bind_to_current_epoch=*/true);
+    ASSERT_NE(id1, 0u);
+    EXPECT_TRUE(server.IsFixedStepCompletedCallbackActive(id1));
+
+    // Overwriting with another callback invalidates id1 immediately.
+    const auto id2 = server.SetFixedStepCompletedCallback(
+            [](const std::shared_ptr<const SimulationStateFrame>&) {},
+            /*bind_to_current_epoch=*/true);
+    ASSERT_NE(id2, 0u);
+    ASSERT_NE(id2, id1);
+    EXPECT_FALSE(server.IsFixedStepCompletedCallbackActive(id1));
+    EXPECT_TRUE(server.IsFixedStepCompletedCallbackActive(id2));
+
+    // Epoch advance invalidates epoch-bound callback even before Clear.
+    ASSERT_TRUE(server.Reset());
+    EXPECT_FALSE(server.IsFixedStepCompletedCallbackActive(id2));
+
+    // Unbound callback remains active across Reset until cleared.
+    const auto id3 = server.SetFixedStepCompletedCallback(
+            [](const std::shared_ptr<const SimulationStateFrame>&) {},
+            /*bind_to_current_epoch=*/false);
+    EXPECT_TRUE(server.IsFixedStepCompletedCallbackActive(id3));
+    ASSERT_TRUE(server.Reset());
+    EXPECT_TRUE(server.IsFixedStepCompletedCallbackActive(id3));
+    EXPECT_TRUE(server.ClearFixedStepCompletedCallback(id3));
+    EXPECT_FALSE(server.IsFixedStepCompletedCallbackActive(id3));
+
+    // Pausing from inside the pre-step callback halts BEFORE advancing that substep.
+    server.SetPaused(false);
+    int pre_calls = 0;
+    const int steps = server.Step(0.016, [&](RealType) {
+        ++pre_calls;
+        if (pre_calls == 2) {
+            server.SetPaused(true);
+        }
+    });
+    EXPECT_EQ(pre_calls, 2);
+    EXPECT_EQ(steps, 1);
+    EXPECT_EQ(server.GetFrameCount(), 1u);
+    EXPECT_TRUE(server.IsPaused());
+    EXPECT_FALSE(server.IsFaulted());
+
+    // Explicit CancelCurrentFixedStep() cancels paused StepOnce() cleanly (returns false, 0 steps)
+    // and cancels Step() without infinite looping even when not pausing.
+    EXPECT_TRUE(server.IsPaused());
+    EXPECT_FALSE(server.StepOnce([&](RealType) { server.CancelCurrentFixedStep(); }));
+    EXPECT_EQ(server.GetFrameCount(), 1u);
+    EXPECT_EQ(server.GetLastStepCount(), 0);
+    EXPECT_FALSE(server.IsFaulted());
+
+    // Normal paused StepOnce() without cancellation still advances 1 step and returns true.
+    EXPECT_TRUE(server.StepOnce([&](RealType) {}));
+    EXPECT_EQ(server.GetFrameCount(), 2u);
+    EXPECT_EQ(server.GetLastStepCount(), 1);
+
+    // Calling CancelCurrentFixedStep() without SetPaused(true) in Step() exits cleanly with 0 steps.
+    server.SetPaused(false);
+    int cancel_calls = 0;
+    EXPECT_EQ(server.Step(0.016, [&](RealType) {
+        ++cancel_calls;
+        server.CancelCurrentFixedStep();
+    }), 0);
+    EXPECT_EQ(cancel_calls, 1);
+    EXPECT_EQ(server.GetFrameCount(), 2u);
+    EXPECT_FALSE(server.IsFaulted());
+
+    server.ClearWorld();
+
+    // Async paused RequestStep(): CancelCurrentFixedStep() cancels submission AND discards queued commands.
+    server.SetPaused(true);
+    ASSERT_TRUE(server.SetAsyncSteppingEnabled(true));
+    ASSERT_TRUE(server.BuildWorldFromScene(robot));
+    const auto wait_async_idle = [&]() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (std::chrono::steady_clock::now() < deadline) {
+            server.AdvanceRealtime(0.0);
+            if (server.IsWorldReady() && !server.IsAsyncOperationPending()) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+    ASSERT_TRUE(wait_async_idle());
+    EXPECT_TRUE(server.IsPaused());
+
+    ASSERT_NE(server.GetRuntimeScene(), nullptr);
+    EXPECT_FALSE(server.RequestStep([&](RealType) {
+        EXPECT_TRUE(server.GetRuntimeScene()->SetJointPositionTarget("robot", "joint", 0.77));
+        server.CancelCurrentFixedStep();
+    }));
+    EXPECT_FALSE(server.IsAsyncOperationPending());
+    EXPECT_EQ(server.GetFrameCount(), 0u);
+    EXPECT_FALSE(server.IsFaulted());
+
+    // Next normal paused RequestStep() succeeds and must NOT see the discarded 0.77 position target.
+    EXPECT_TRUE(server.RequestStep([&](RealType) {}));
+    ASSERT_TRUE(wait_async_idle());
+    EXPECT_EQ(server.GetFrameCount(), 1u);
+    const auto frame_after = server.CaptureStateFrame();
+    ASSERT_NE(frame_after, nullptr);
+    ASSERT_EQ(frame_after->state.robots.size(), 1u);
+    ASSERT_EQ(frame_after->state.robots[0].joints.size(), 1u);
+    EXPECT_EQ(frame_after->state.robots[0].joints[0].control_mode, PhysicsJointControlMode::Passive);
+    EXPECT_NEAR(frame_after->state.robots[0].joints[0].target_position, 0.25, 1e-6);
+
+    server.ClearWorld();
+    const auto retire_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (server.IsWorkerRetiring() && std::chrono::steady_clock::now() < retire_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Object::Delete(robot);
+}
+
+TEST(TestSimulationServer, pre_step_callback_rejects_recursive_stepping_and_preserves_cancellation) {
+    using namespace gobot;
+    Robot3D* robot = CreateRobotScene();
+
+    // 1. Synchronous paused StepOnce() + realtime Step(): recursive stepping is rejected,
+    //    cancellation flag is preserved, 0 physics ticks run, and no fault is latched.
+    {
+        SimulationServer server(PhysicsBackendType::Null, false);
+        server.SetFixedTimeStep(0.002);
+        server.SetMaxSubSteps(8);
+        ASSERT_TRUE(server.BuildWorldFromScene(robot));
+        server.SetPaused(true);
+
+        bool inner_request = true;
+        bool inner_step_once = true;
+        int inner_step = 99;
+        int inner_advance = 99;
+        const bool outer_paused = server.StepOnce([&](RealType) {
+            server.CancelCurrentFixedStep();
+            inner_request = server.RequestStep([](RealType) {});
+            inner_step_once = server.StepOnce([](RealType) {});
+            inner_step = server.Step(0.016, [](RealType) {});
+            inner_advance = server.AdvanceRealtime(0.016, [](RealType) {});
+        });
+        EXPECT_FALSE(outer_paused);
+        EXPECT_FALSE(inner_request);
+        EXPECT_FALSE(inner_step_once);
+        EXPECT_EQ(inner_step, 0);
+        EXPECT_EQ(inner_advance, 0);
+        EXPECT_EQ(server.GetFrameCount(), 0u);
+        EXPECT_FALSE(server.IsFaulted());
+        EXPECT_FALSE(server.GetLastError().empty());
+
+        // Realtime Step() with CancelCurrentFixedStep() + recursive calls also runs 0 ticks.
+        server.SetPaused(false);
+        inner_request = true;
+        inner_step_once = true;
+        inner_step = 99;
+        inner_advance = 99;
+        const int outer_rt = server.Step(0.016, [&](RealType) {
+            server.CancelCurrentFixedStep();
+            inner_request = server.RequestStep([](RealType) {});
+            inner_step_once = server.StepOnce([](RealType) {});
+            inner_step = server.Step(0.016, [](RealType) {});
+            inner_advance = server.AdvanceRealtime(0.016, [](RealType) {});
+        });
+        EXPECT_EQ(outer_rt, 0);
+        EXPECT_FALSE(inner_request);
+        EXPECT_FALSE(inner_step_once);
+        EXPECT_EQ(inner_step, 0);
+        EXPECT_EQ(inner_advance, 0);
+        EXPECT_EQ(server.GetFrameCount(), 0u);
+        EXPECT_FALSE(server.IsFaulted());
+
+        // Without CancelCurrentFixedStep(), recursive calls are still rejected while outer tick succeeds.
+        server.SetPaused(true);
+        inner_request = true;
+        EXPECT_TRUE(server.StepOnce([&](RealType) {
+            inner_request = server.RequestStep([](RealType) {});
+        }));
+        EXPECT_FALSE(inner_request);
+        EXPECT_EQ(server.GetFrameCount(), 1u);
+        EXPECT_FALSE(server.IsFaulted());
+
+        server.ClearWorld();
+    }
+
+    // 2. Asynchronous paused RequestStep() + realtime AdvanceRealtime(): recursive stepping and
+    //    polling are rejected, cancellation survives, queued commands are discarded, 0 ticks run.
+    {
+        SimulationServer server(PhysicsBackendType::Null, false);
+        server.SetFixedTimeStep(0.002);
+        server.SetMaxSubSteps(8);
+        server.SetPaused(true);
+        ASSERT_TRUE(server.SetAsyncSteppingEnabled(true));
+        ASSERT_TRUE(server.BuildWorldFromScene(robot));
+
+        const auto wait_async_idle = [&]() {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (std::chrono::steady_clock::now() < deadline) {
+                server.AdvanceRealtime(0.0);
+                if (server.IsWorldReady() && !server.IsAsyncOperationPending()) {
+                    return true;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return false;
+        };
+        ASSERT_TRUE(wait_async_idle());
+
+        bool inner_request = true;
+        bool inner_step_once = true;
+        int inner_step = 99;
+        int inner_advance_zero = 99;
+        int inner_advance = 99;
+        const bool outer_paused = server.RequestStep([&](RealType) {
+            EXPECT_TRUE(server.GetRuntimeScene()->SetJointPositionTarget("robot", "joint", 0.66));
+            server.CancelCurrentFixedStep();
+            inner_request = server.RequestStep([](RealType) {});
+            inner_step_once = server.StepOnce([](RealType) {});
+            inner_step = server.Step(0.016, [](RealType) {});
+            inner_advance_zero = server.AdvanceRealtime(0.0);
+            inner_advance = server.AdvanceRealtime(0.016, [](RealType) {});
+        });
+        EXPECT_FALSE(outer_paused);
+        EXPECT_FALSE(inner_request);
+        EXPECT_FALSE(inner_step_once);
+        EXPECT_EQ(inner_step, 0);
+        EXPECT_EQ(inner_advance_zero, 0);
+        EXPECT_EQ(inner_advance, 0);
+        EXPECT_FALSE(server.IsAsyncOperationPending());
+        EXPECT_EQ(server.GetFrameCount(), 0u);
+        EXPECT_FALSE(server.IsFaulted());
+
+        // Async realtime AdvanceRealtime() with CancelCurrentFixedStep() + recursion also submits 0 ticks.
+        server.SetPaused(false);
+        inner_request = true;
+        inner_advance = 99;
+        EXPECT_EQ(server.AdvanceRealtime(0.016, [&](RealType) {
+            server.CancelCurrentFixedStep();
+            inner_request = server.RequestStep([](RealType) {});
+            inner_advance = server.AdvanceRealtime(0.016, [](RealType) {});
+        }), 0);
+        EXPECT_FALSE(inner_request);
+        EXPECT_EQ(inner_advance, 0);
+        EXPECT_FALSE(server.IsAsyncOperationPending());
+        EXPECT_EQ(server.GetFrameCount(), 0u);
+        EXPECT_FALSE(server.IsFaulted());
+
+        // Next valid paused RequestStep() advances 1 tick and must not observe discarded 0.66 target.
+        server.SetPaused(true);
+        EXPECT_TRUE(server.RequestStep([](RealType) {}));
+        ASSERT_TRUE(wait_async_idle());
+        EXPECT_EQ(server.GetFrameCount(), 1u);
+        const auto frame = server.CaptureStateFrame();
+        ASSERT_NE(frame, nullptr);
+        ASSERT_EQ(frame->state.robots.size(), 1u);
+        ASSERT_EQ(frame->state.robots[0].joints.size(), 1u);
+        EXPECT_EQ(frame->state.robots[0].joints[0].control_mode, PhysicsJointControlMode::Passive);
+        EXPECT_NEAR(frame->state.robots[0].joints[0].target_position, 0.25, 1e-6);
+
+        server.ClearWorld();
+        const auto retire_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (server.IsWorkerRetiring() && std::chrono::steady_clock::now() < retire_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    // 3. Asynchronous external driver: recursive RequestStep/AdvanceRealtime/PollExternalWorker rejected.
+    {
+        SimulationServer server(PhysicsBackendType::Null, false);
+        auto* root = Object::New<Node3D>();
+        auto driver = MakeRef<TestExternalSimulationDriver>();
+        driver->asynchronous = true;
+        driver->ready = true;
+        ASSERT_NE(server.BeginExternalSession(driver, root, 0.002, 4), 0u);
+        server.SetPaused(true);
+
+        bool callback_ran = false;
+        bool inner_request = true;
+        int inner_advance = 99;
+        const bool outer = server.RequestStep([&](RealType) {
+            callback_ran = true;
+            server.CancelCurrentFixedStep();
+            inner_request = server.RequestStep([](RealType) {});
+            inner_advance = server.AdvanceRealtime(0.0);
+        });
+        EXPECT_TRUE(callback_ran);
+        EXPECT_FALSE(outer);
+        EXPECT_FALSE(inner_request);
+        EXPECT_EQ(inner_advance, 0);
+        EXPECT_EQ(driver->step_count, 0);
+        EXPECT_FALSE(server.IsFaulted());
+
+        server.ClearWorld();
+        Object::Delete(root);
+    }
+
+    Object::Delete(robot);
 }

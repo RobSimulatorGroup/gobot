@@ -36,6 +36,7 @@ def build_world(snapshot: dict) -> PlanningWorld:
         snapshot,
         {ROBOT: "panda_link0"},
         ignored_link_pairs=[((ROBOT, a), (ROBOT, b)) for a, b in IGNORED_MOUNTS],
+        default_acceleration_limit=10.0,
     )
 
 

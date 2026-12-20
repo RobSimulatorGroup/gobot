@@ -224,6 +224,12 @@ py::dict JointStateToPythonDict(const PhysicsJointState& joint) {
     result["target_position"] = joint.target_position;
     result["target_velocity"] = joint.target_velocity;
     result["target_effort"] = joint.target_effort;
+    result["compensate_bias"] = joint.compensate_bias;
+    if (joint.joint_gains_override.has_value()) {
+        result["joint_gains_override"] = ReflectedToPythonDict(*joint.joint_gains_override);
+    } else {
+        result["joint_gains_override"] = py::none();
+    }
     result["commanded_target"] = joint.commanded_target;
     result["applied_target"] = joint.applied_target;
     result["tracking_error"] = joint.tracking_error;

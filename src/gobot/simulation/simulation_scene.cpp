@@ -197,6 +197,96 @@ bool SimulationScene::SetJointPassive(const std::string& robot_name, const std::
     return true;
 }
 
+bool SimulationScene::SetJointCommand(const std::string& robot_name,
+                                      const std::string& joint_name,
+                                      const JointControllerCommand& command) {
+    RobotController controller = GetRequiredRobotController(robot_name);
+    if (!controller.IsValid()) {
+        return false;
+    }
+    if (!controller.SetJointCommand(joint_name, command)) {
+        SetLastError(controller.GetLastError());
+        return false;
+    }
+    last_error_.clear();
+    return true;
+}
+
+bool SimulationScene::SetEnvironmentJointCommand(std::size_t environment_index,
+                                                 const std::string& robot_name,
+                                                 const std::string& joint_name,
+                                                 const JointControllerCommand& command) {
+    RobotController controller = GetRequiredRobotController(robot_name);
+    if (!controller.IsValid()) {
+        return false;
+    }
+    if (!controller.SetEnvironmentJointCommand(environment_index, joint_name, command)) {
+        SetLastError(controller.GetLastError());
+        return false;
+    }
+    last_error_.clear();
+    return true;
+}
+
+bool SimulationScene::SetJointGains(const std::string& robot_name,
+                                    const std::string& joint_name,
+                                    const JointControllerGains& gains) {
+    RobotController controller = GetRequiredRobotController(robot_name);
+    if (!controller.IsValid()) {
+        return false;
+    }
+    if (!controller.SetJointGains(joint_name, gains)) {
+        SetLastError(controller.GetLastError());
+        return false;
+    }
+    last_error_.clear();
+    return true;
+}
+
+bool SimulationScene::SetEnvironmentJointGains(std::size_t environment_index,
+                                               const std::string& robot_name,
+                                               const std::string& joint_name,
+                                               const JointControllerGains& gains) {
+    RobotController controller = GetRequiredRobotController(robot_name);
+    if (!controller.IsValid()) {
+        return false;
+    }
+    if (!controller.SetEnvironmentJointGains(environment_index, joint_name, gains)) {
+        SetLastError(controller.GetLastError());
+        return false;
+    }
+    last_error_.clear();
+    return true;
+}
+
+bool SimulationScene::ClearJointGains(const std::string& robot_name, const std::string& joint_name) {
+    RobotController controller = GetRequiredRobotController(robot_name);
+    if (!controller.IsValid()) {
+        return false;
+    }
+    if (!controller.ClearJointGains(joint_name)) {
+        SetLastError(controller.GetLastError());
+        return false;
+    }
+    last_error_.clear();
+    return true;
+}
+
+bool SimulationScene::ClearEnvironmentJointGains(std::size_t environment_index,
+                                                 const std::string& robot_name,
+                                                 const std::string& joint_name) {
+    RobotController controller = GetRequiredRobotController(robot_name);
+    if (!controller.IsValid()) {
+        return false;
+    }
+    if (!controller.ClearEnvironmentJointGains(environment_index, joint_name)) {
+        SetLastError(controller.GetLastError());
+        return false;
+    }
+    last_error_.clear();
+    return true;
+}
+
 bool SimulationScene::ResetJointState(const std::string& robot_name,
                                       const std::string& joint_name,
                                       RealType position,

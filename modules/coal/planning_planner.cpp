@@ -6,6 +6,7 @@
 #include <random>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 
 namespace gobot::planning {
 
@@ -284,6 +285,172 @@ TrajectoryValidationNative validate_trajectory_on_snapshot(
     out.reason = std::move(vres.reason);
     out.bad_segments.assign(vres.bad_segments.begin(), vres.bad_segments.end());
     out.manifold_bad_segments.assign(vres.manifold_bad_segments.begin(), vres.manifold_bad_segments.end());
+    return out;
+}
+
+TrajectoryCertificationNative certify_trajectory_on_snapshot(
+    const WorldSnapshot& snap,
+    const TrajectoryNative& traj,
+    const SolverConfigNative& cfg,
+    const std::vector<uint8_t>* active_mask,
+    const Eigen::VectorXd* expected_locked_q,
+    const std::vector<PoseConstraintSpec>* manifold_constraints,
+    const TrajectoryCertificationOptions& opts,
+    const std::atomic<bool>* cancel_flag) {
+    TrajectoryCertificationNative out;
+    out.strict_ccd = cfg.strict_ccd ? StrictCCDResult::NotRun : StrictCCDResult::NotRun;
+    auto set_first_reason = [&](const std::string& r) {
+        if (out.reason.empty()) {
+            out.reason = r;
+        }
+    };
+
+    const int T = traj.num_waypoints();
+    const int J = snap.kin.num_joints();
+    if (T < 2 || J <= 0 || traj.num_joints() != J || traj.times.size() != T ||
+        traj.velocities.rows() != T || traj.velocities.cols() != J ||
+        traj.accelerations.rows() != T || traj.accelerations.cols() != J) {
+        out.reason = "trajectory has invalid shape or joint count";
+        return out;
+    }
+    if (traj.spline_order != 3 && traj.spline_order != 5) {
+        out.reason = "trajectory spline_order must be 3 or 5";
+        return out;
+    }
+    if (opts.require_matching_spline_order && traj.spline_order != cfg.spline_order) {
+        out.reason = "trajectory spline_order (" + std::to_string(traj.spline_order) +
+                     ") does not match config (" + std::to_string(cfg.spline_order) + ")";
+        return out;
+    }
+    if (!traj.times.allFinite() || !traj.positions.allFinite() ||
+        !traj.velocities.allFinite() || !traj.accelerations.allFinite()) {
+        out.reason = "trajectory contains non-finite values";
+        return out;
+    }
+
+    for (int k = 0; k + 1 < T; ++k) {
+        const double h = traj.times(k + 1) - traj.times(k);
+        if (h < 0.0) {
+            out.reason = "trajectory timestamps are non-monotonic on segment " + std::to_string(k);
+            return out;
+        }
+        if (h == 0.0) {
+            if (!opts.allow_zero_duration_segments) {
+                out.reason = "trajectory timestamps must be strictly increasing (segment " +
+                             std::to_string(k) + ")";
+                return out;
+            }
+            const bool pos_eq = (traj.positions.row(k + 1) - traj.positions.row(k)).lpNorm<Eigen::Infinity>() == 0.0;
+            const bool vel_eq = (traj.velocities.row(k + 1) - traj.velocities.row(k)).lpNorm<Eigen::Infinity>() <= 1e-9;
+            const bool acc_eq = (traj.spline_order != 5) ||
+                ((traj.accelerations.row(k + 1) - traj.accelerations.row(k)).lpNorm<Eigen::Infinity>() <= 1e-9);
+            if (!pos_eq || !vel_eq || !acc_eq) {
+                out.reason = "trajectory has discontinuous zero-duration segment " + std::to_string(k);
+                return out;
+            }
+        }
+    }
+
+    out.structurally_valid = true;
+
+    // Gate 2: Strict time origin |times[0]| <= 1e-12.
+    if (std::abs(traj.times(0)) <= TrajectoryCertificationTolerances::kTimeOriginTol) {
+        out.timing_valid = true;
+    } else {
+        out.timing_valid = false;
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      "trajectory must start at t = 0 (found times[0] = %.6g s)",
+                      traj.times(0));
+        set_first_reason(buf);
+    }
+
+    // Gate 4: Continuous locked/inactive joint invariance across every spline segment.
+    if (active_mask != nullptr && !active_mask->empty()) {
+        const LockedJointCheckResult lchk = check_locked_joints_continuous(
+            traj, *active_mask, expected_locked_q, &snap.kin.joint_names());
+        out.inactive_joints_locked = lchk.ok;
+        if (!lchk.ok) {
+            set_first_reason(lchk.reason);
+        }
+    } else {
+        out.inactive_joints_locked = true;
+    }
+
+    // Gate 5: Stationary start (|v(0)| <= 1e-6, quintic |a(0)| <= 1e-5).
+    {
+        const double v0 = traj.velocities.row(0).lpNorm<Eigen::Infinity>();
+        const double a0 = (traj.spline_order == 5)
+            ? traj.accelerations.row(0).lpNorm<Eigen::Infinity>()
+            : 0.0;
+        out.stationary_start =
+            (v0 <= TrajectoryCertificationTolerances::kEndpointVelTol) &&
+            (a0 <= TrajectoryCertificationTolerances::kEndpointAccTol);
+        if (opts.require_stationary_start && !out.stationary_start) {
+            char buf[220];
+            std::snprintf(
+                buf, sizeof(buf),
+                "moving-start trajectory (max |v(0)|=%.2e, |a(0)|=%.2e) failed stationary start check",
+                v0, a0);
+            set_first_reason(buf);
+        }
+    }
+
+    // Gate 6: Stationary goal (|v(T)| <= 1e-6, quintic |a(T)| <= 1e-5).
+    const bool check_goal_rest = opts.require_stationary_goal || cfg.stop_at_endpoints;
+    {
+        const double vT = traj.velocities.row(T - 1).lpNorm<Eigen::Infinity>();
+        const double aT = (traj.spline_order == 5)
+            ? traj.accelerations.row(T - 1).lpNorm<Eigen::Infinity>()
+            : 0.0;
+        out.stationary_goal =
+            (vT <= TrajectoryCertificationTolerances::kEndpointVelTol) &&
+            (aT <= TrajectoryCertificationTolerances::kEndpointAccTol);
+        if (check_goal_rest && !out.stationary_goal) {
+            char buf[220];
+            std::snprintf(
+                buf, sizeof(buf),
+                "non-stationary goal (max |v(T)|=%.2e, |a(T)|=%.2e) failed terminal rest check",
+                vT, aT);
+            set_first_reason(buf);
+        }
+    }
+
+    const bool cheap_gates_ok =
+        out.timing_valid &&
+        out.inactive_joints_locked &&
+        (!opts.require_stationary_start || out.stationary_start) &&
+        (!check_goal_rest || out.stationary_goal);
+    if (opts.fail_fast && !cheap_gates_ok) {
+        out.ok = false;
+        return out;
+    }
+
+    // Gate 1: Full continuous dynamics bounds, joint limits, collision, strict CCD, and manifold.
+    SolverConfigNative eff_cfg = cfg;
+    eff_cfg.spline_order = traj.spline_order;
+    const TrajectoryValidationNative vchk = validate_trajectory_on_snapshot(
+        snap, traj, eff_cfg, manifold_constraints, cancel_flag, /*check_bounds=*/true);
+    out.strict_ccd = vchk.strict_ccd;
+    out.cancelled = vchk.cancelled;
+    out.dynamics_and_collision_ok = vchk.ok;
+    out.bad_segments = vchk.bad_segments;
+    out.manifold_bad_segments = vchk.manifold_bad_segments;
+    if (vchk.cancelled) {
+        out.reason = "trajectory certification was cancelled";
+        out.ok = false;
+        return out;
+    }
+    if (!vchk.ok) {
+        set_first_reason(vchk.reason.empty()
+                             ? "trajectory failed dynamics or collision certification"
+                             : vchk.reason);
+    }
+
+    out.ok = cheap_gates_ok && out.dynamics_and_collision_ok;
+    if (out.ok) {
+        out.reason.clear();
+    }
     return out;
 }
 
@@ -651,6 +818,128 @@ FinalizeResultNative finalize_trajectory(
 }
 
 
+namespace clearance_detail {
+
+constexpr double kMarginTol = 1e-6;
+
+using ClearanceRank = std::tuple<bool, bool, double, double>;
+
+struct ClearanceEvalResult {
+    bool violation = false;
+    ClearanceRank rank{true, true, std::numeric_limits<double>::infinity(),
+                       std::numeric_limits<double>::infinity()};
+};
+
+inline double sanitize_self_margin(double margin) noexcept {
+    return (std::isfinite(margin) && margin > 0.0) ? margin : 0.0;
+}
+
+inline double sanitize_world_margin(double world_margin, double eff_self_m) noexcept {
+    return (std::isfinite(world_margin) && world_margin >= 0.0) ? world_margin : eff_self_m;
+}
+
+inline ClearanceEvalResult evaluate_rank(double distance,
+                                         double req_margin,
+                                         bool mesh_intersection,
+                                         double ranking_distance) noexcept {
+    const double threshold = (req_margin > 0.0) ? std::max(0.0, req_margin - kMarginTol) : 0.0;
+    const bool violation = mesh_intersection || (distance < threshold);
+    const double headroom = ranking_distance - req_margin;
+    return ClearanceEvalResult{
+        violation,
+        ClearanceRank{!mesh_intersection, !violation, headroom, ranking_distance},
+    };
+}
+
+}  // namespace clearance_detail
+
+ConfigurationClearanceNative evaluate_configuration_clearance(
+    const WorldSnapshot& snap,
+    const Eigen::VectorXd& q,
+    double margin,
+    double world_margin,
+    bool verify_original) {
+    ConfigurationClearanceNative out;
+    const int J = snap.kin.num_joints();
+    if (J <= 0 || q.size() != J || !q.allFinite()) {
+        return out;
+    }
+    const int P = static_cast<int>(snap.pairs.size());
+    const bool use_esdf = snap.has_esdf();
+    if (P == 0 && !use_esdf) {
+        return out;
+    }
+
+    const double eff_self_m = clearance_detail::sanitize_self_margin(margin);
+    const double eff_world_m = clearance_detail::sanitize_world_margin(world_margin, eff_self_m);
+
+    clearance_detail::ClearanceRank best_rank{true, true, std::numeric_limits<double>::infinity(),
+                                              std::numeric_limits<double>::infinity()};
+    auto consider = [&](int64_t pair_id, double distance, bool is_self, double req_margin,
+                        bool mesh_intersection, double ranking_distance) -> bool {
+        const auto eval = clearance_detail::evaluate_rank(distance, req_margin, mesh_intersection, ranking_distance);
+        if (eval.rank >= best_rank) return false;
+        best_rank = eval.rank;
+        out.valid = true;
+        out.mesh_intersection = mesh_intersection;
+        out.is_self = is_self;
+        out.margin_violation = eval.violation;
+        out.min_distance = distance;
+        out.required_margin = req_margin;
+        out.shape_pair = snap.pair_display_name(pair_id);
+        out.has_witness = false;
+        out.witness_a.setZero();
+        out.witness_b.setZero();
+        return true;
+    };
+
+    const double unlimited = std::numeric_limits<double>::infinity();
+    if (P > 0) {
+        const int N_shapes = static_cast<int>(snap.shapes.size());
+        std::vector<double> frames(static_cast<size_t>(N_shapes * 12));
+        snap.compute_frames(q.data(), 1, frames.data());
+        for (int64_t p = 0; p < P; ++p) {
+            const auto& pair = snap.pairs[static_cast<size_t>(p)];
+            const auto& a = *snap.shapes[static_cast<size_t>(pair.shape_a)].shape;
+            const auto& b = *snap.shapes[static_cast<size_t>(pair.shape_b)].shape;
+            const double* fa = frames.data() + pair.shape_a * 12;
+            const double* fb = frames.data() + pair.shape_b * 12;
+            double convex[10];
+            eval_coal_distance(a, b, fa, fb, false, unlimited, convex);
+            double original = unlimited;
+            if (verify_original && (a.original != a.convex || b.original != b.convex)) {
+                eval_coal_distance(a, b, fa, fb, true, unlimited, &original);
+            }
+            const double distance = std::min(original, convex[0]);
+            const bool intersection = (original == -unlimited);
+            const double rank_dist = intersection ? convex[0] : distance;
+            const double req_margin = pair.is_self ? eff_self_m : eff_world_m;
+            if (consider(p, distance, pair.is_self, req_margin, intersection, rank_dist) &&
+                !intersection && distance == convex[0]) {
+                out.witness_a = transform_from(fa).transform(Eigen::Map<const Vec3>(convex + 1));
+                out.witness_b = transform_from(fb).transform(Eigen::Map<const Vec3>(convex + 4));
+                out.has_witness = true;
+            }
+        }
+    }
+    if (use_esdf) {
+        std::vector<Vec3> bpos(static_cast<size_t>(snap.kin.num_bodies()));
+        std::vector<Mat3> brot(static_cast<size_t>(snap.kin.num_bodies()));
+        snap.kin.fk_single(q.data(), bpos.data(), brot.data());
+        for (size_t si = 0; si < snap.esdf_spheres.size(); ++si) {
+            const auto& sphere = snap.esdf_spheres[si];
+            const Vec3 center = brot[static_cast<size_t>(sphere.body_id)] * sphere.local_center +
+                                bpos[static_cast<size_t>(sphere.body_id)];
+            const double distance = snap.esdf->collision_distance(center) - sphere.radius;
+            if (std::isfinite(distance)) {
+                consider(-static_cast<int64_t>(si + 1), distance, /*is_self=*/false,
+                         eff_world_m, /*mesh_intersection=*/false, distance);
+            }
+        }
+    }
+    return out;
+}
+
 TrajectorySampledClearanceNative evaluate_trajectory_sampled_clearance(
     const WorldSnapshot& snap,
     const TrajectoryNative& traj,
@@ -676,8 +965,9 @@ TrajectorySampledClearanceNative evaluate_trajectory_sampled_clearance(
     if (P == 0 && !use_esdf) {
         return out;
     }
-    const double eff_wm = (world_margin >= 0.0) ? world_margin : margin;
-    const Eigen::VectorXd margins = (P > 0) ? snap.pair_margins(margin, eff_wm) : Eigen::VectorXd();
+    const double eff_self_m = clearance_detail::sanitize_self_margin(margin);
+    const double eff_world_m = clearance_detail::sanitize_world_margin(world_margin, eff_self_m);
+
     const int N_shapes = static_cast<int>(snap.shapes.size());
     std::vector<double> frames(static_cast<size_t>(S * N_shapes * 12));
     snap.compute_frames(samples.data(), S, frames.data());
@@ -691,17 +981,43 @@ TrajectorySampledClearanceNative evaluate_trajectory_sampled_clearance(
         return traj.times(seg) + u * (traj.times(seg + 1) - traj.times(seg));
     };
 
-    // Rank confirmed mesh intersections first, then smallest distance (tie-broken by convex margin violation).
-    std::pair<bool, double> best_rank{true, std::numeric_limits<double>::infinity()};
-    auto consider = [&](int64_t sample_idx, int64_t pair_id, double distance,
+    const clearance_detail::ClearanceRank kWorstInit{true, true, std::numeric_limits<double>::infinity(),
+                                                     std::numeric_limits<double>::infinity()};
+
+    out.sample_times.resize(static_cast<size_t>(S));
+    out.sample_min_distances.assign(static_cast<size_t>(S), std::numeric_limits<double>::infinity());
+    out.sample_required_margins.assign(static_cast<size_t>(S), 0.0);
+    out.sample_is_self.assign(static_cast<size_t>(S), 0);
+    out.sample_mesh_intersection.assign(static_cast<size_t>(S), 0);
+    out.sample_margin_violation.assign(static_cast<size_t>(S), 0);
+    std::vector<clearance_detail::ClearanceRank> sample_best_rank(static_cast<size_t>(S), kWorstInit);
+    for (int64_t s = 0; s < S; ++s) {
+        out.sample_times[static_cast<size_t>(s)] = sample_time_at(s);
+    }
+
+    // Rank confirmed mesh intersections first, then margin violations, then smallest margin headroom.
+    clearance_detail::ClearanceRank best_rank = kWorstInit;
+    auto consider = [&](int64_t sample_idx, int64_t pair_id, double distance, bool is_self, double req_margin,
                         bool mesh_intersection, double ranking_distance) -> bool {
-        const std::pair<bool, double> rank{!mesh_intersection, ranking_distance};
-        if (rank >= best_rank) return false;
-        best_rank = rank;
+        const auto eval = clearance_detail::evaluate_rank(distance, req_margin, mesh_intersection, ranking_distance);
+        const size_t su = static_cast<size_t>(sample_idx);
+        if (eval.rank < sample_best_rank[su]) {
+            sample_best_rank[su] = eval.rank;
+            out.sample_min_distances[su] = mesh_intersection ? ranking_distance : distance;
+            out.sample_required_margins[su] = req_margin;
+            out.sample_is_self[su] = is_self ? 1 : 0;
+            out.sample_mesh_intersection[su] = mesh_intersection ? 1 : 0;
+            out.sample_margin_violation[su] = eval.violation ? 1 : 0;
+        }
+        if (eval.rank >= best_rank) return false;
+        best_rank = eval.rank;
         out.valid = true;
         out.mesh_intersection = mesh_intersection;
+        out.is_self = is_self;
+        out.margin_violation = eval.violation;
         out.min_distance = distance;
-        out.worst_time = sample_time_at(sample_idx);
+        out.required_margin = req_margin;
+        out.worst_time = out.sample_times[su];
         out.shape_pair = snap.pair_display_name(pair_id);
         out.has_witness = false;
         out.witness_a.setZero();
@@ -732,7 +1048,9 @@ TrajectorySampledClearanceNative evaluate_trajectory_sampled_clearance(
                 const double distance = std::min(original, convex[0]);
                 const bool intersection = (original == -unlimited);
                 const double rank_dist = intersection ? convex[0] : distance;
-                if (consider(s, p, distance, intersection, rank_dist) && !intersection && distance == convex[0]) {
+                const double req_margin = pair.is_self ? eff_self_m : eff_world_m;
+                if (consider(s, p, distance, pair.is_self, req_margin, intersection, rank_dist) &&
+                    !intersection && distance == convex[0]) {
                     out.witness_a = transform_from(fa).transform(Eigen::Map<const Vec3>(convex + 1));
                     out.witness_b = transform_from(fb).transform(Eigen::Map<const Vec3>(convex + 4));
                     out.has_witness = true;
@@ -754,10 +1072,19 @@ TrajectorySampledClearanceNative evaluate_trajectory_sampled_clearance(
                                     bpos[static_cast<size_t>(sphere.body_id)];
                 const double distance = snap.esdf->collision_distance(center) - sphere.radius;
                 if (std::isfinite(distance)) {
-                    consider(s, -static_cast<int64_t>(si + 1), distance, false, distance);
+                    consider(s, -static_cast<int64_t>(si + 1), distance, /*is_self=*/false,
+                             eff_world_m, /*mesh_intersection=*/false, distance);
                 }
             }
         }
+    }
+    if (!out.valid) {
+        out.sample_times.clear();
+        out.sample_min_distances.clear();
+        out.sample_required_margins.clear();
+        out.sample_is_self.clear();
+        out.sample_mesh_intersection.clear();
+        out.sample_margin_violation.clear();
     }
     return out;
 }
@@ -2608,14 +2935,11 @@ PlanResultNative MotionPlannerNative::plan_braking_on_snapshot(const WorldSnapsh
             }
         }
         if (vres.ok) {
-            for (int j = 0; j < J && vres.ok; ++j) {
-                if (mask[static_cast<size_t>(j)]) continue;
-                if ((cand.positions.col(j).array() - req.q_now(j)).abs().maxCoeff() > 1e-9 ||
-                    cand.velocities.col(j).lpNorm<Eigen::Infinity>() > 1e-9 ||
-                    (cfg.spline_order == 5 && cand.accelerations.col(j).lpNorm<Eigen::Infinity>() > 1e-9)) {
-                    vres.ok = false;
-                    vres.reason = "braking trajectory moved a locked joint";
-                }
+            const LockedJointCheckResult lchk = check_locked_joints_continuous(
+                cand, mask, &req.q_now, &snap.kin.joint_names());
+            if (!lchk.ok) {
+                vres.ok = false;
+                vres.reason = "braking trajectory failed: " + lchk.reason;
             }
         }
 

@@ -1986,7 +1986,74 @@ PYBIND11_MODULE(_coal_native, module) {
         }, py::arg("q_waypoints"), py::arg("samples"), py::arg("substeps"),
            py::arg("margin"), py::arg("world_margin"), py::arg("verify_original") = true,
            py::arg("disp_tol") = 5e-4, py::arg("times") = py::none(), py::arg("velocities") = py::none(),
-           py::arg("strict_ccd") = false, py::arg("accelerations") = py::none(), py::arg("spline_order") = 3);
+           py::arg("strict_ccd") = false, py::arg("accelerations") = py::none(), py::arg("spline_order") = 3)
+        .def("certify_trajectory", [](const PyWorldSnapshot& s,
+                                      const py::dict& traj_dict,
+                                      const py::dict& cfg_dict,
+                                      py::object active_mask_obj,
+                                      py::object expected_locked_q_obj,
+                                      const std::vector<gp::PoseConstraintSpec>& manifold_specs,
+                                      bool allow_zero_duration_segments,
+                                      bool require_matching_spline_order,
+                                      bool require_stationary_start,
+                                      bool require_stationary_goal,
+                                      bool fail_fast) {
+            const int J = s.ptr->kin.num_joints();
+            const gp::TrajectoryNative traj = trajectory_from_dict(traj_dict, J);
+            const gp::SolverConfigNative cfg = parse_solver_config(cfg_dict);
+            std::vector<uint8_t> mask;
+            const std::vector<uint8_t>* mask_ptr = nullptr;
+            if (!active_mask_obj.is_none()) {
+                const MaskInput m_in = active_mask_obj.cast<MaskInput>();
+                mask.resize(static_cast<size_t>(m_in.size()), 1);
+                for (py::ssize_t j = 0; j < m_in.size(); ++j) {
+                    mask[static_cast<size_t>(j)] = m_in.data()[j] ? 1 : 0;
+                }
+                mask_ptr = &mask;
+            }
+            Eigen::VectorXd locked_q;
+            const Eigen::VectorXd* locked_q_ptr = nullptr;
+            if (!expected_locked_q_obj.is_none()) {
+                locked_q = expected_locked_q_obj.cast<Eigen::VectorXd>();
+                locked_q_ptr = &locked_q;
+            }
+            const auto* mc_ptr = manifold_specs.empty() ? nullptr : &manifold_specs;
+            gp::TrajectoryCertificationOptions opts;
+            opts.allow_zero_duration_segments = allow_zero_duration_segments;
+            opts.require_matching_spline_order = require_matching_spline_order;
+            opts.require_stationary_start = require_stationary_start;
+            opts.require_stationary_goal = require_stationary_goal;
+            opts.fail_fast = fail_fast;
+            gp::TrajectoryCertificationNative res;
+            {
+                py::gil_scoped_release release;
+                res = gp::certify_trajectory_on_snapshot(
+                    *s.ptr, traj, cfg, mask_ptr, locked_q_ptr, mc_ptr, opts, nullptr);
+            }
+            py::dict out;
+            out["ok"] = res.ok;
+            out["structurally_valid"] = res.structurally_valid;
+            out["cancelled"] = res.cancelled;
+            out["timing_valid"] = res.timing_valid;
+            out["inactive_joints_locked"] = res.inactive_joints_locked;
+            out["stationary_start"] = res.stationary_start;
+            out["stationary_goal"] = res.stationary_goal;
+            out["dynamics_and_collision_ok"] = res.dynamics_and_collision_ok;
+            const char* ccd_str = "not_run";
+            if (res.strict_ccd == gp::StrictCCDResult::Passed) ccd_str = "passed";
+            else if (res.strict_ccd == gp::StrictCCDResult::Failed) ccd_str = "failed";
+            out["strict_ccd"] = ccd_str;
+            out["reason"] = res.reason.empty() ? py::none() : py::object(py::str(res.reason));
+            return out;
+        }, py::arg("trajectory"), py::arg("config"),
+           py::arg("active_mask") = py::none(),
+           py::arg("expected_locked_q") = py::none(),
+           py::arg("manifold_constraints") = std::vector<gp::PoseConstraintSpec>{},
+           py::arg("allow_zero_duration_segments") = false,
+           py::arg("require_matching_spline_order") = true,
+           py::arg("require_stationary_start") = true,
+           py::arg("require_stationary_goal") = true,
+           py::arg("fail_fast") = true);
 
     py::class_<gp::PlanningWorld, std::shared_ptr<gp::PlanningWorld>>(module, "PlanningWorld")
         .def(py::init<>())

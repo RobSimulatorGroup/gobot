@@ -2581,3 +2581,124 @@ class Script(gobot.NodeScript):
     EXPECT_EQ(session.GetRuntimeTree(), nullptr);
     EXPECT_EQ(ObjectDB::GetInstance(ext_tree_id), nullptr);
 }
+
+TEST_F(TestScenePlaySession, b3a_start_options_isolate_scripts_override_backend_and_persist_across_resets) {
+    using namespace gobot;
+
+    auto script = MakeScript("scripts/b3a_play_options_marker.py", R"PY(
+import pathlib
+import gobot
+
+class Script(gobot.NodeScript):
+    def _file(self):
+        return pathlib.Path(self.context.project_path) / "scripts" / "b3a_marker.txt"
+
+    def _ready(self):
+        p = self._file()
+        prev = p.read_text() if p.exists() else ""
+        p.write_text((prev + "," if prev else "") + "ready")
+
+    def _process(self, delta):
+        del delta
+        p = self._file()
+        p.write_text(p.read_text() + ",proc")
+
+    def _physics_process(self, delta):
+        del delta
+        p = self._file()
+        p.write_text(p.read_text() + ",phys")
+
+    def _exit_tree(self):
+        p = self._file()
+        p.write_text(p.read_text() + ",exit")
+)PY");
+    root->SetScript(script);
+
+    const auto marker_path = project_path / "scripts" / "b3a_marker.txt";
+    ASSERT_FALSE(std::filesystem::exists(marker_path));
+
+    // 1. run_node_scripts=false prevents script attach/ready/process/physics/exit while preserving
+    //    independent runtime tree and C++ notifications.
+    ScenePlayStartOptions options;
+    options.run_node_scripts = false;
+    const bool has_mujoco = PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu);
+    const PhysicsBackendType initial_backend = context->GetSimulationServer()->GetBackendType();
+    if (has_mujoco && initial_backend != PhysicsBackendType::MuJoCoCpu) {
+        options.override_backend = PhysicsBackendType::MuJoCoCpu;
+    }
+
+    ASSERT_TRUE(session.Start(root, context.get(), options)) << session.GetLastError();
+    EXPECT_EQ(session.GetActiveScriptCount(), 0u);
+    EXPECT_FALSE(session.GetStartOptions().run_node_scripts);
+    EXPECT_EQ(session.GetStartOptions().override_backend, options.override_backend);
+    if (options.override_backend.has_value()) {
+        EXPECT_EQ(context->GetSimulationServer()->GetBackendType(), *options.override_backend);
+    }
+    EXPECT_FALSE(std::filesystem::exists(marker_path));
+
+    int cpp_proc_count = 0;
+    int cpp_phys_count = 0;
+    auto* probe1 = Object::New<RuntimeNotificationProbeNode>();
+    probe1->SetName("CppProbe1");
+    probe1->on_process = [&]() { ++cpp_proc_count; };
+    probe1->on_physics = [&]() { ++cpp_phys_count; };
+    session.GetRuntimeRoot()->AddChild(probe1);
+
+    session.NotifyProcess(0.016);
+    session.NotifyPhysicsProcess(0.005);
+    EXPECT_EQ(cpp_proc_count, 1);
+    EXPECT_EQ(cpp_phys_count, 1);
+    EXPECT_FALSE(std::filesystem::exists(marker_path));
+
+    // 2. Ordinary ResetWithStatus preserves run_node_scripts=false and override_backend.
+    EXPECT_EQ(session.ResetWithStatus(root, context.get()), ScenePlayResetResult::Completed);
+    EXPECT_TRUE(session.IsRunning());
+    EXPECT_EQ(session.GetActiveScriptCount(), 0u);
+    EXPECT_FALSE(session.GetStartOptions().run_node_scripts);
+    EXPECT_EQ(session.GetStartOptions().override_backend, options.override_backend);
+    if (options.override_backend.has_value()) {
+        EXPECT_EQ(context->GetSimulationServer()->GetBackendType(), *options.override_backend);
+    }
+    session.NotifyProcess(0.016);
+    session.NotifyPhysicsProcess(0.005);
+    EXPECT_FALSE(std::filesystem::exists(marker_path));
+
+    // 3. Deferred ResetWithStatus inside C++ PhysicsProcess preserves ScenePlayStartOptions.
+    const ObjectID before_deferred_root_id = session.GetRuntimeRoot()->GetInstanceId();
+    bool deferred_triggered = false;
+    auto* probe2 = Object::New<RuntimeNotificationProbeNode>();
+    probe2->SetName("DeferredResetProbe");
+    probe2->on_physics = [&]() {
+        deferred_triggered = true;
+        EXPECT_EQ(session.ResetWithStatus(root, context.get()), ScenePlayResetResult::Deferred);
+    };
+    session.GetRuntimeRoot()->AddChild(probe2);
+
+    session.NotifyPhysicsProcess(0.005);
+    EXPECT_TRUE(deferred_triggered);
+    EXPECT_TRUE(session.IsRunning());
+    EXPECT_EQ(ObjectDB::GetInstance(before_deferred_root_id), nullptr);
+    EXPECT_EQ(session.GetActiveScriptCount(), 0u);
+    EXPECT_FALSE(session.GetStartOptions().run_node_scripts);
+    EXPECT_EQ(session.GetStartOptions().override_backend, options.override_backend);
+    if (options.override_backend.has_value()) {
+        EXPECT_EQ(context->GetSimulationServer()->GetBackendType(), *options.override_backend);
+    }
+    EXPECT_FALSE(std::filesystem::exists(marker_path));
+
+    // 4. Stop() restores the original backend and clears active_start_options_.
+    session.Stop();
+    EXPECT_FALSE(session.IsRunning());
+    EXPECT_EQ(context->GetSimulationServer()->GetBackendType(), initial_backend);
+    EXPECT_TRUE(session.GetStartOptions().run_node_scripts);
+    EXPECT_FALSE(session.GetStartOptions().override_backend.has_value());
+    EXPECT_FALSE(std::filesystem::exists(marker_path));
+
+    // 5. Ordinary Play (default options) still attaches and executes the Python script as before.
+    ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+    EXPECT_EQ(session.GetActiveScriptCount(), 1u);
+    session.NotifyProcess(0.016);
+    session.NotifyPhysicsProcess(0.005);
+    session.Stop();
+    EXPECT_EQ(ReadText("scripts/b3a_marker.txt"), "ready,proc,phys,exit");
+}

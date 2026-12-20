@@ -14,6 +14,19 @@ struct PhysicsJointCommand {
     RealType target = 0;
 };
 
+struct PhysicsJointCompositeCommand {
+    std::size_t robot = 0;
+    std::size_t joint = 0;
+    JointControllerCommand command;
+};
+
+struct PhysicsJointGainsCommand {
+    std::size_t robot = 0;
+    std::size_t joint = 0;
+    bool clear = false;
+    JointControllerGains gains;
+};
+
 struct PhysicsJointResetCommand {
     std::size_t robot = 0;
     std::size_t joint = 0;
@@ -48,7 +61,8 @@ struct PhysicsClearForcesCommand {
     bool deformables_only = false;
 };
 
-using PhysicsCommand = std::variant<PhysicsJointCommand, PhysicsJointResetCommand,
+using PhysicsCommand = std::variant<PhysicsJointCommand, PhysicsJointCompositeCommand,
+        PhysicsJointGainsCommand, PhysicsJointResetCommand,
         PhysicsLinkResetCommand, PhysicsLinkForceCommand, PhysicsDeformableForceCommand,
         PhysicsClearForcesCommand>;
 using PhysicsCommands = std::vector<PhysicsCommand>;

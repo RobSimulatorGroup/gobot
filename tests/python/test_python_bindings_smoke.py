@@ -4,6 +4,7 @@ import gc
 import importlib
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -482,6 +483,93 @@ def main():
     slider.set_passive()
     slider.reset_runtime_state(0.0, 0.0)
 
+    # Step B-2a: Backend-neutral composite joint command, per-joint gains override, and Python bindings.
+    assert gobot.PhysicsJointControlMode.Position == gobot.sim.PhysicsJointControlMode.Position
+    cmd = gobot.JointControllerCommand()
+    cmd.mode = gobot.PhysicsJointControlMode.Position
+    cmd.target_position = 0.4
+    cmd.target_velocity = -0.2
+    cmd.target_effort = 1.5
+    cmd.compensate_bias = True
+    cmd_rt = gobot.sim.JointControllerCommand.from_dict(cmd.to_dict())
+    assert cmd_rt.mode == gobot.PhysicsJointControlMode.Position
+    assert math.isclose(cmd_rt.target_position, 0.4, abs_tol=1e-6)
+    assert math.isclose(cmd_rt.target_velocity, -0.2, abs_tol=1e-6)
+    assert math.isclose(cmd_rt.target_effort, 1.5, abs_tol=1e-6)
+    assert cmd_rt.compensate_bias is True
+
+    gains_obj = gobot.JointControllerGains()
+    gains_obj.position_stiffness = 120.0
+    gains_obj.velocity_damping = 14.0
+    gains_obj.integral_gain = 0.5
+    gains_obj.integral_limit = 2.0
+    slider.set_gains(gains_obj)
+    slider.set_command(cmd)
+    comp_state = slider.get_runtime_state()
+    assert comp_state["control_mode"] == "position"
+    assert math.isclose(comp_state["target_position"], 0.4, abs_tol=1e-6)
+    assert math.isclose(comp_state["target_velocity"], -0.2, abs_tol=1e-6)
+    assert math.isclose(comp_state["target_effort"], 1.5, abs_tol=1e-6)
+    assert comp_state["compensate_bias"] is True
+    assert math.isclose(comp_state["joint_gains_override"]["position_stiffness"], 120.0, abs_tol=1e-6)
+    assert math.isclose(comp_state["joint_gains_override"]["velocity_damping"], 14.0, abs_tol=1e-6)
+
+    # Dict-based command (case-insensitive mode string) and batch API parity on env 0.
+    context.set_batch_joint_gains(0, "cartpole", "slider", {"position_stiffness": 90.0, "velocity_damping": 9.0})
+    context.set_batch_joint_command(
+        0,
+        "cartpole",
+        "slider",
+        {"mode": "velocity", "target_velocity": 0.75, "target_effort": 0.5, "compensate_bias": True},
+    )
+    batch_comp = slider.get_runtime_state()
+    assert batch_comp["control_mode"] == "velocity"
+    assert math.isclose(batch_comp["target_velocity"], 0.75, abs_tol=1e-6)
+    assert math.isclose(batch_comp["target_effort"], 0.5, abs_tol=1e-6)
+    assert batch_comp["compensate_bias"] is True
+    assert math.isclose(batch_comp["joint_gains_override"]["position_stiffness"], 90.0, abs_tol=1e-6)
+
+    # Legacy set_position_target clears stale composite velocity/effort/compensate_bias; clear_gains clears override.
+    slider.set_position_target(0.1)
+    legacy_state = slider.get_runtime_state()
+    assert legacy_state["control_mode"] == "position"
+    assert math.isclose(legacy_state["target_position"], 0.1, abs_tol=1e-6)
+    assert legacy_state["target_velocity"] == 0.0
+    assert legacy_state["target_effort"] == 0.0
+    assert legacy_state["compensate_bias"] is False
+    assert legacy_state["joint_gains_override"] is not None
+    context.clear_batch_joint_gains(0, "cartpole", "slider")
+    assert slider.get_runtime_state()["joint_gains_override"] is None
+    slider.set_gains({"position_stiffness": 50.0, "velocity_damping": 5.0})
+    assert math.isclose(slider.get_runtime_state()["joint_gains_override"]["position_stiffness"], 50.0, abs_tol=1e-6)
+    # Single-joint reset clears active command and compensate_bias while preserving gain override.
+    slider.set_command({"mode": "position", "target_position": 0.2, "target_effort": 1.0, "compensate_bias": True})
+    slider.reset_runtime_state(0.0, 0.0)
+    reset_state = slider.get_runtime_state()
+    assert reset_state["control_mode"] == "passive"
+    assert reset_state["target_velocity"] == 0.0
+    assert reset_state["target_effort"] == 0.0
+    assert reset_state["compensate_bias"] is False
+    assert math.isclose(reset_state["joint_gains_override"]["position_stiffness"], 50.0, abs_tol=1e-6)
+    slider.clear_gains()
+    assert slider.get_runtime_state()["joint_gains_override"] is None
+
+    # Invalid command/gains rejections (unknown key, negative gains, non-finite target, bool-as-float).
+    for bad_call in [
+        lambda: slider.set_command({"mode": "position", "unknown_field": 1.0}),
+        lambda: slider.set_command({"mode": "position", "target_velocity": float("nan")}),
+        lambda: slider.set_command({"mode": "position", "compensate_bias": 1}),
+        lambda: slider.set_gains({"position_stiffness": -1.0}),
+        lambda: context.set_batch_joint_command(1, "cartpole", "slider", cmd),
+    ]:
+        try:
+            bad_call()
+            raise AssertionError("expected invalid composite command or gains call to raise")
+        except (ValueError, RuntimeError, TypeError):
+            pass
+    slider.set_passive()
+    slider.reset_runtime_state(0.0, 0.0)
+
     eval_context = gobot.app.create_context()
     assert eval_context is not context
     eval_context.set_project_path("/tmp")
@@ -500,6 +588,39 @@ def main():
     assert eval_child.name == "rail"
     eval_context.build_world(gobot.PhysicsBackendType.Null)
     assert eval_context.has_world is True
+    if mujoco_available:
+        eval_context.build_world(gobot.PhysicsBackendType.MuJoCoCpu)
+        eval_context.configure_batch_world(2)
+        eval_context.set_batch_joint_position_target(0, "eval_cartpole", "slider", -0.25)
+        eval_context.set_batch_joint_gains(
+            1, "eval_cartpole", "slider", {"position_stiffness": 80.0, "velocity_damping": 8.0}
+        )
+        eval_context.set_batch_joint_command(
+            1,
+            "eval_cartpole",
+            "slider",
+            {
+                "mode": "position",
+                "target_position": 0.45,
+                "target_velocity": 0.2,
+                "target_effort": 1.0,
+                "compensate_bias": True,
+            },
+        )
+        eval_context.step_batch(10)
+        batch_cart = eval_context.get_batch_robot_state(
+            "eval_cartpole", "cart", ["slider"], ["cart"], []
+        )
+        assert batch_cart["env_count"] == 2
+        assert float(batch_cart["joint_position"][0, 0]) < 0.0
+        assert float(batch_cart["joint_position"][1, 0]) > 0.0
+        eval_context.clear_batch_joint_gains(1, "eval_cartpole", "slider")
+        try:
+            eval_context.set_batch_joint_command(2, "eval_cartpole", "slider", cmd)
+            raise AssertionError("expected out-of-range env 2 batch command to fail")
+        except RuntimeError:
+            pass
+        eval_context.build_world(gobot.PhysicsBackendType.Null)
     assert context.has_world is True
     stale_eval_root = eval_context.root
     eval_context.clear_scene()

@@ -194,7 +194,10 @@ class Script(gobot.NodeScript):
                 ignored = [((ROBOT, a), (ROBOT, b)) for a, b in IGNORED_MOUNTS]
                 # Worker-owned planning world (used exclusively on the single worker thread).
                 world = PlanningWorld.from_snapshot(
-                    snapshot, {ROBOT: "panda_link0"}, ignored_link_pairs=ignored
+                    snapshot,
+                    {ROBOT: "panda_link0"},
+                    ignored_link_pairs=ignored,
+                    default_acceleration_limit=10.0,
                 )
                 world.update_obstacle_pose(self.obs_shape, self.obs_pos)
                 world.set_jerk_limits(np.minimum(world.jerk_limits, JOINT_JERK_LIMIT))
@@ -203,7 +206,10 @@ class Script(gobot.NodeScript):
 
                 # Main-thread-owned observer world (FK, ghost hit checks, hold clearance checks).
                 observer_world = PlanningWorld.from_snapshot(
-                    snapshot, {ROBOT: "panda_link0"}, ignored_link_pairs=ignored
+                    snapshot,
+                    {ROBOT: "panda_link0"},
+                    ignored_link_pairs=ignored,
+                    default_acceleration_limit=10.0,
                 )
                 observer_world.update_obstacle_pose(self.obs_shape, self.obs_pos)
                 observer_world.set_jerk_limits(np.minimum(observer_world.jerk_limits, JOINT_JERK_LIMIT))

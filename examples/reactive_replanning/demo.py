@@ -69,6 +69,7 @@ def _load_panda_world(
         snap,
         {"panda": "panda_link0"},
         ignored_link_pairs=[(("panda", a), ("panda", b)) for a, b in mounts],
+        default_acceleration_limit=10.0,
     )
     # Remove static central pillar so each scenario controls its own obstacles deterministically.
     for name in list(world._native.shape_names()):
@@ -690,6 +691,7 @@ def run_high_freq_version_scenario(
 
     th = threading.Thread(target=_bg_mutator, daemon=True)
     th.start()
+    forced_fresh = 0
     try:
         for tick in range(90):
             t_tick0 = perf_counter()
@@ -699,6 +701,15 @@ def run_high_freq_version_scenario(
             t_sw = min(t_now + dt_tick, float(active.times[-1]))
             q_sw, dq_sw, ddq_sw = active.sample(t_sw)
 
+            force_fresh = (
+                (tick > 0)
+                and (tick % 4 == 0)
+                and (forced_fresh < 6)
+                and ((active.duration - t_sw) > 0.30)
+            )
+            if force_fresh:
+                forced_fresh += 1
+
             t_r0 = perf_counter()
             res = planner.replan(
                 q_sw,
@@ -707,7 +718,7 @@ def run_high_freq_version_scenario(
                 goal=q_goal,
                 ddq_now=ddq_sw if spline_order == 5 else None,
                 t_on_prev=t_sw,
-                reuse_if_valid=(tick % 4 != 0),
+                reuse_if_valid=not force_fresh,
                 time_budget_s=budget_s,
                 config=cfg,
             )

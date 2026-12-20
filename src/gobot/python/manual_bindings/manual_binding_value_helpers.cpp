@@ -2,6 +2,7 @@
 #include "gobot/core/constraint_impedance.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -361,6 +362,75 @@ py::array_t<std::uint8_t> CaptureRgb(const py::handle& root_handle,
     }
     std::copy(pixels.begin(), pixels.end(), static_cast<std::uint8_t*>(info.ptr));
     return array;
+}
+
+JointControllerGains JointControllerGainsFromPython(const py::handle& value) {
+    if (py::isinstance<JointControllerGains>(value)) {
+        return py::cast<JointControllerGains>(value);
+    }
+    if (py::isinstance<py::dict>(value)) {
+        return DictToReflected<JointControllerGains>(py::reinterpret_borrow<py::dict>(value));
+    }
+    throw py::type_error("joint gains must be a JointControllerGains or dict");
+}
+
+JointControllerCommand JointControllerCommandFromPython(const py::handle& value) {
+    if (py::isinstance<JointControllerCommand>(value)) {
+        return py::cast<JointControllerCommand>(value);
+    }
+    if (!py::isinstance<py::dict>(value)) {
+        throw py::type_error("joint command must be a JointControllerCommand or dict");
+    }
+
+    py::dict source = py::reinterpret_borrow<py::dict>(value);
+    JointControllerCommand command;
+    const auto cast_real = [](const py::handle& field_val, const char* field_name) -> RealType {
+        if (py::isinstance<py::bool_>(field_val)) {
+            throw py::value_error(std::string("joint command field '") + field_name + "' must be numeric");
+        }
+        return py::cast<RealType>(field_val);
+    };
+
+    for (const auto& item : source) {
+        const std::string key = py::cast<std::string>(item.first);
+        const py::handle field = item.second;
+        if (key == "mode") {
+            if (py::isinstance<PhysicsJointControlMode>(field)) {
+                command.mode = py::cast<PhysicsJointControlMode>(field);
+            } else if (py::isinstance<py::str>(field)) {
+                std::string mode_str = py::cast<std::string>(field);
+                std::transform(mode_str.begin(), mode_str.end(), mode_str.begin(),
+                               [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                if (mode_str == "passive") {
+                    command.mode = PhysicsJointControlMode::Passive;
+                } else if (mode_str == "position") {
+                    command.mode = PhysicsJointControlMode::Position;
+                } else if (mode_str == "velocity") {
+                    command.mode = PhysicsJointControlMode::Velocity;
+                } else if (mode_str == "effort") {
+                    command.mode = PhysicsJointControlMode::Effort;
+                } else {
+                    throw py::value_error("unknown joint control mode '" + py::cast<std::string>(field) + "'");
+                }
+            } else {
+                throw py::value_error("joint command field 'mode' must be a PhysicsJointControlMode or str");
+            }
+        } else if (key == "target_position") {
+            command.target_position = cast_real(field, "target_position");
+        } else if (key == "target_velocity") {
+            command.target_velocity = cast_real(field, "target_velocity");
+        } else if (key == "target_effort") {
+            command.target_effort = cast_real(field, "target_effort");
+        } else if (key == "compensate_bias") {
+            if (!py::isinstance<py::bool_>(field)) {
+                throw py::value_error("joint command field 'compensate_bias' must be a bool");
+            }
+            command.compensate_bias = py::cast<bool>(field);
+        } else {
+            throw py::value_error("unknown property '" + key + "' for JointControllerCommand");
+        }
+    }
+    return command;
 }
 
 } // namespace gobot::python

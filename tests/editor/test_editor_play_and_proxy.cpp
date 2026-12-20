@@ -6,13 +6,17 @@
 
 #include "editor_test_helpers.hpp"
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 
 #include "gobot/core/os/input.hpp"
 #include "gobot/editor/drag_transaction_controller.hpp"
 #include "gobot/editor/motion_planning_session.hpp"
 #include "gobot/editor/scene_play_session.hpp"
+#include "gobot/physics/backends/null_physics_world.hpp"
 
 using gobot::test_editor::ContainsName;
 using gobot::test_editor::FindInspectorPropertyEditor;
@@ -2838,6 +2842,519 @@ class Script(gobot.NodeScript):
     EXPECT_EQ(ObjectDB::GetInstance(rt_root_6_id), nullptr);
     EXPECT_EQ(editor->GetSelected(), edited_child);
     EXPECT_EQ(editor->GetSelectedIds(), std::vector<ObjectID>({edited_child_id}));
+
+    editor_tree->Finalize();
+    Object::Delete(editor_tree);
+    std::filesystem::remove_all(project_dir);
+}
+
+TEST(TestEditorInteractions, b3a_editor_play_start_options_and_reentrant_completed_callback_reset_and_stop) {
+    using namespace gobot;
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_b3a_editor_options_reentrant";
+    std::filesystem::remove_all(project_dir);
+    std::filesystem::create_directories(project_dir);
+    setenv("PYTHONNOUSERSITE", "1", 1);
+    setenv("GOBOT_PYTHON_EXECUTABLE", GOBOT_TEST_PYTHON_EXECUTABLE, 1);
+    setenv("PYTHONPATH", GOBOT_TEST_PYTHON_PATH, 1);
+    setenv("HOME", "/tmp/gobot-test-home", 1);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    Input input;
+    RenderServer render_server;
+    SimulationServer simulation(PhysicsBackendType::Null, true);
+    simulation.SetFixedTimeStep(0.002);
+    simulation.SetMaxSubSteps(8);
+
+    auto* editor_tree = Object::New<SceneTree>();
+    editor_tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    editor_tree->GetRoot()->AddChild(editor);
+
+    Node* edited_root = editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("TestBot");
+    auto* base_link = Object::New<Link3D>();
+    base_link->SetName("base");
+    robot->AddChild(base_link);
+    auto* joint = Object::New<Joint3D>();
+    joint->SetName("hinge");
+    joint->SetJointType(JointType::Revolute);
+    joint->SetParentLink("base");
+    joint->SetChildLink("arm");
+    joint->SetAxis({0.0, 1.0, 0.0});
+    base_link->AddChild(joint);
+    auto* arm_link = Object::New<Link3D>();
+    arm_link->SetName("arm");
+    arm_link->SetHasInertial(true);
+    arm_link->SetMass(1.0);
+    arm_link->SetInertiaDiagonal({0.05, 0.05, 0.05});
+    joint->AddChild(arm_link);
+    edited_root->AddChild(robot);
+
+    auto* edited_child = Object::New<Node3D>();
+    edited_child->SetName("TrackedTarget");
+    edited_root->AddChild(edited_child);
+    const ObjectID edited_child_id = edited_child->GetInstanceId();
+
+    const std::filesystem::path marker_file = project_dir / "b3a_script_ran.txt";
+    const std::string script_source = R"PY(
+import pathlib
+import gobot
+
+class Script(gobot.NodeScript):
+    def _ready(self):
+        p = pathlib.Path(self.context.project_path) / "b3a_script_ran.txt"
+        p.write_text("ran")
+)PY";
+    {
+        std::ofstream out(project_dir / "blocked_script.py");
+        ASSERT_TRUE(out.good());
+        out << script_source;
+    }
+    auto script = MakeRef<PythonScript>();
+    script->SetPath("res://blocked_script.py", false);
+    script->SetSourceCode(script_source);
+    edited_root->SetScript(script);
+
+    const bool has_mujoco = PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu);
+    ScenePlayStartOptions opts;
+    opts.run_node_scripts = false;
+    if (has_mujoco) {
+        opts.override_backend = PhysicsBackendType::MuJoCoCpu;
+    }
+
+    editor->SetSelected(edited_child);
+    ASSERT_EQ(simulation.GetBackendType(), PhysicsBackendType::Null);
+    ASSERT_TRUE(editor->PlayScene(opts)) << editor->GetScenePlaySessionLastError();
+    EXPECT_EQ(editor->GetActiveSceneScriptCount(), 0u);
+    EXPECT_FALSE(editor->GetActivePlayStartOptions().run_node_scripts);
+    EXPECT_EQ(editor->GetActivePlayStartOptions().override_backend, opts.override_backend);
+    if (has_mujoco) {
+        EXPECT_EQ(simulation.GetBackendType(), PhysicsBackendType::MuJoCoCpu);
+    }
+    EXPECT_FALSE(std::filesystem::exists(marker_file));
+
+    // 1. Ordinary Reset preserves ScenePlayStartOptions and keeps script isolated.
+    const ObjectID rt_tree_1_id = editor->GetRuntimeSceneTree()->GetInstanceId();
+    const ObjectID rt_root_1_id = editor->GetActiveSceneRoot()->GetInstanceId();
+    EXPECT_EQ(editor->ResetScenePlaySessionWithStatus(), ScenePlayResetResult::Completed);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_tree_1_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_root_1_id), nullptr);
+    EXPECT_TRUE(editor->IsScenePlaySessionRunning());
+    EXPECT_EQ(editor->GetActiveSceneScriptCount(), 0u);
+    EXPECT_FALSE(editor->GetActivePlayStartOptions().run_node_scripts);
+    EXPECT_EQ(editor->GetActivePlayStartOptions().override_backend, opts.override_backend);
+    if (has_mujoco) {
+        EXPECT_EQ(simulation.GetBackendType(), PhysicsBackendType::MuJoCoCpu);
+    }
+    EXPECT_FALSE(std::filesystem::exists(marker_file));
+
+    // 2. Reentrant Editor::ResetScenePlaySessionWithStatus() from FixedStepCompleted on substep 2
+    //    must halt remaining substeps, flush cleanly, rebuild runtime tree & world, and preserve options.
+    const ObjectID rt_tree_2_id = editor->GetRuntimeSceneTree()->GetInstanceId();
+    const ObjectID rt_root_2_id = editor->GetActiveSceneRoot()->GetInstanceId();
+    int cb_calls = 0;
+    ScenePlayResetResult reentrant_status = ScenePlayResetResult::Failed;
+    simulation.SetFixedStepCompletedCallback(
+            [&](const std::shared_ptr<const SimulationStateFrame>& frame) {
+                ++cb_calls;
+                if (frame->tick == 2) {
+                    reentrant_status = editor->ResetScenePlaySessionWithStatus();
+                }
+            },
+            true);
+
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.016), 2);
+    EXPECT_EQ(cb_calls, 2);
+    EXPECT_EQ(reentrant_status, ScenePlayResetResult::Deferred);
+    EXPECT_FALSE(editor->HasPendingDeferredPlayReset());
+    EXPECT_EQ(ObjectDB::GetInstance(rt_tree_2_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_root_2_id), nullptr);
+    ASSERT_TRUE(editor->IsScenePlaySessionRunning());
+    ASSERT_NE(editor->GetActiveSceneRoot(), nullptr);
+    EXPECT_EQ(simulation.GetSceneRoot(), editor->GetActiveSceneRoot());
+    EXPECT_EQ(simulation.GetFrameCount(), 0u);
+    EXPECT_EQ(editor->GetActiveSceneScriptCount(), 0u);
+    EXPECT_FALSE(editor->GetActivePlayStartOptions().run_node_scripts);
+    EXPECT_EQ(editor->GetActivePlayStartOptions().override_backend, opts.override_backend);
+    if (has_mujoco) {
+        EXPECT_EQ(simulation.GetBackendType(), PhysicsBackendType::MuJoCoCpu);
+    }
+    ASSERT_NE(editor->GetSelected(), nullptr);
+    EXPECT_EQ(editor->GetSelected()->GetName(), "TrackedTarget");
+    EXPECT_FALSE(std::filesystem::exists(marker_file));
+
+    // 3. Reentrant Editor::StopScene() from FixedStepCompleted exits cleanly and restores original backend.
+    const ObjectID rt_tree_3_id = editor->GetRuntimeSceneTree()->GetInstanceId();
+    const ObjectID rt_root_3_id = editor->GetActiveSceneRoot()->GetInstanceId();
+    int stop_cb_calls = 0;
+    simulation.SetFixedStepCompletedCallback(
+            [&](const std::shared_ptr<const SimulationStateFrame>&) {
+                ++stop_cb_calls;
+                editor->StopScene();
+            },
+            true);
+
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.016), 1);
+    EXPECT_EQ(stop_cb_calls, 1);
+    EXPECT_FALSE(editor->IsScenePlaySessionRunning());
+    EXPECT_FALSE(editor->HasPendingDeferredPlayReset());
+    EXPECT_FALSE(simulation.HasActiveSession());
+    EXPECT_EQ(ObjectDB::GetInstance(rt_tree_3_id), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_root_3_id), nullptr);
+    EXPECT_EQ(simulation.GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_TRUE(editor->GetActivePlayStartOptions().run_node_scripts);
+    EXPECT_FALSE(editor->GetActivePlayStartOptions().override_backend.has_value());
+    EXPECT_EQ(editor->GetSelected(), edited_child);
+    EXPECT_EQ(editor->GetSelectedIds(), std::vector<ObjectID>({edited_child_id}));
+    EXPECT_FALSE(editor->IsSceneDirty());
+    EXPECT_FALSE(std::filesystem::exists(marker_file));
+
+    editor_tree->Finalize();
+    Object::Delete(editor_tree);
+    std::filesystem::remove_all(project_dir);
+}
+
+TEST(TestEditorInteractions, b3a_async_reset_waits_for_controlled_worker_retire_stop_cancel_and_10x_stress) {
+    using namespace gobot;
+
+    struct RetireGate {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool hold_retire{false};
+        int entered_retire_count{0};
+        int exited_retire_count{0};
+    };
+
+    class ControlledRetireWorld final : public NullPhysicsWorld {
+    public:
+        explicit ControlledRetireWorld(std::shared_ptr<RetireGate> gate) : gate_(std::move(gate)) {}
+        ~ControlledRetireWorld() override {
+            if (!gate_) return;
+            std::unique_lock<std::mutex> lock(gate_->mutex);
+            if (!gate_->hold_retire) return;
+            ++gate_->entered_retire_count;
+            gate_->cv.notify_all();
+            gate_->cv.wait(lock, [&]() { return !gate_->hold_retire; });
+            ++gate_->exited_retire_count;
+            gate_->cv.notify_all();
+        }
+    private:
+        std::shared_ptr<RetireGate> gate_;
+    };
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_b3a_async_retire_stress";
+    std::filesystem::remove_all(project_dir);
+    std::filesystem::create_directories(project_dir);
+    setenv("PYTHONNOUSERSITE", "1", 1);
+    setenv("GOBOT_PYTHON_EXECUTABLE", GOBOT_TEST_PYTHON_EXECUTABLE, 1);
+    setenv("PYTHONPATH", GOBOT_TEST_PYTHON_PATH, 1);
+    setenv("HOME", "/tmp/gobot-test-home", 1);
+
+    auto gate = std::make_shared<RetireGate>();
+    const PhysicsBackendInfo original_null_info = PhysicsServer::GetBackendInfo(PhysicsBackendType::Null);
+    struct BackendRestoreGuard {
+        PhysicsBackendInfo info;
+        std::shared_ptr<RetireGate> gate;
+        ~BackendRestoreGuard() {
+            if (gate) {
+                std::lock_guard<std::mutex> lock(gate->mutex);
+                gate->hold_retire = false;
+                gate->cv.notify_all();
+            }
+            PhysicsServer::RegisterBackend(info, []() -> Ref<PhysicsWorld> {
+                return MakeRef<NullPhysicsWorld>();
+            });
+        }
+    } backend_guard{original_null_info, gate};
+
+    PhysicsServer::RegisterBackend(original_null_info, [gate]() -> Ref<PhysicsWorld> {
+        return MakeRef<ControlledRetireWorld>(gate);
+    });
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    Input input;
+    RenderServer render_server;
+    SimulationServer simulation(PhysicsBackendType::Null, true);
+    simulation.SetFixedTimeStep(0.002);
+    simulation.SetMaxSubSteps(8);
+    ASSERT_TRUE(simulation.SetAsyncSteppingEnabled(true));
+
+    auto* editor_tree = Object::New<SceneTree>();
+    editor_tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    editor_tree->GetRoot()->AddChild(editor);
+
+    Node* edited_root = editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("AsyncBot");
+    auto* base_link = Object::New<Link3D>();
+    base_link->SetName("base");
+    robot->AddChild(base_link);
+    auto* joint = Object::New<Joint3D>();
+    joint->SetName("hinge");
+    joint->SetJointType(JointType::Revolute);
+    joint->SetParentLink("base");
+    joint->SetChildLink("arm");
+    joint->SetAxis({0.0, 1.0, 0.0});
+    base_link->AddChild(joint);
+    auto* arm_link = Object::New<Link3D>();
+    arm_link->SetName("arm");
+    arm_link->SetHasInertial(true);
+    arm_link->SetMass(1.0);
+    arm_link->SetInertiaDiagonal({0.05, 0.05, 0.05});
+    joint->AddChild(arm_link);
+    edited_root->AddChild(robot);
+
+    auto* edited_child = Object::New<Node3D>();
+    edited_child->SetName("AsyncTarget");
+    edited_root->AddChild(edited_child);
+    const ObjectID edited_child_id = edited_child->GetInstanceId();
+
+    const std::filesystem::path marker_file = project_dir / "async_script_ran.txt";
+    const std::string script_source = R"PY(
+import pathlib
+import gobot
+
+class Script(gobot.NodeScript):
+    def _ready(self):
+        (pathlib.Path(self.context.project_path) / "async_script_ran.txt").write_text("ran")
+)PY";
+    {
+        std::ofstream out(project_dir / "async_blocked.py");
+        ASSERT_TRUE(out.good());
+        out << script_source;
+    }
+    auto script = MakeRef<PythonScript>();
+    script->SetPath("res://async_blocked.py", false);
+    script->SetSourceCode(script_source);
+    edited_root->SetScript(script);
+
+    auto pump_until = [&](auto predicate) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            editor->AdvancePlayPhysics(0.0);
+            if (predicate()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+
+    // Part A: Controlled delayed worker retirement during deferred Reset triggered from FixedStepCompleted.
+    ScenePlayStartOptions null_opts;
+    null_opts.run_node_scripts = false;
+    null_opts.override_backend = PhysicsBackendType::Null;
+    editor->SetSelected(edited_child);
+    ASSERT_TRUE(editor->PlayScene(null_opts)) << editor->GetScenePlaySessionLastError();
+    ASSERT_TRUE(pump_until([&]() { return simulation.IsWorldReady() && !simulation.IsAsyncOperationPending(); }));
+
+    const ObjectID rt_tree_a1 = editor->GetRuntimeSceneTree()->GetInstanceId();
+    const ObjectID rt_root_a1 = editor->GetActiveSceneRoot()->GetInstanceId();
+
+    bool reset_called = false;
+    ScenePlayResetResult cb_reset_result = ScenePlayResetResult::Failed;
+    simulation.SetFixedStepCompletedCallback(
+            [&](const std::shared_ptr<const SimulationStateFrame>&) {
+                if (!reset_called) {
+                    reset_called = true;
+                    {
+                        std::lock_guard<std::mutex> lock(gate->mutex);
+                        gate->hold_retire = true;
+                    }
+                    cb_reset_result = editor->ResetScenePlaySessionWithStatus();
+                }
+            },
+            true);
+
+    // Trigger one async step and poll until callback triggers deferred Reset.
+    const auto step_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!reset_called && std::chrono::steady_clock::now() < step_deadline) {
+        editor->AdvancePlayPhysics(0.002);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(reset_called);
+    EXPECT_EQ(cb_reset_result, ScenePlayResetResult::Deferred);
+
+    // Deterministically wait until the worker thread is paused inside ~ControlledRetireWorld().
+    {
+        std::unique_lock<std::mutex> lock(gate->mutex);
+        ASSERT_TRUE(gate->cv.wait_for(lock, std::chrono::seconds(5), [&]() {
+            return gate->entered_retire_count >= 1;
+        }));
+    }
+
+    // While worker is retiring: pending reset stays intact, no UI blocking, zero physics steps
+    // submitted, AND edit locks / planning suspension / toolbar Stop availability stay active.
+    EXPECT_TRUE(simulation.IsWorkerRetiring());
+    EXPECT_TRUE(editor->HasPendingDeferredPlayReset());
+    EXPECT_FALSE(editor->IsScenePlaySessionRunning());
+    EXPECT_TRUE(editor->IsPlayActiveOrResetPending());
+    EXPECT_TRUE(editor->IsSceneTreeReadOnly());
+    ASSERT_NE(editor->GetEngineContext(), nullptr);
+    EXPECT_TRUE(editor->GetEngineContext()->IsScenePlayActive());
+    {
+        const Editor::PlayToolbarState tb = editor->GetPlayToolbarState();
+        EXPECT_FALSE(tb.can_play);
+        EXPECT_FALSE(tb.can_pause);
+        EXPECT_TRUE(tb.can_stop);
+        EXPECT_FALSE(tb.can_step);
+    }
+    EXPECT_FALSE(editor->AddGroundToEditedScene());
+    EXPECT_FALSE(editor->GetEngineContext()->ExecuteSceneCommand(
+            std::make_unique<RenameNodeCommand>(edited_child_id, "MutatedDuringRetire")));
+    EXPECT_EQ(edited_child->GetName(), "AsyncTarget");
+    {
+        Variant edited_var(edited_child);
+        VariantCache edited_cache(edited_var);
+        PropertyDataModel pos_model(edited_cache, edited_child->GetType().get_property("position"));
+        std::string ro_reason;
+        EXPECT_TRUE(pos_model.IsTargetReadOnly(0, &ro_reason));
+        EXPECT_FALSE(ro_reason.empty());
+    }
+    editor->UpdatePlanningSessions(1.0 / 60.0);
+    ASSERT_NE(editor->GetMotionPlanningSession(), nullptr);
+    EXPECT_TRUE(editor->GetMotionPlanningSession()->GetDiagnostics().suspended_for_play_mode);
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.016), 0);
+    EXPECT_FALSE(editor_tree->Process(1.0 / 60.0));
+    EXPECT_FALSE(editor->StepScene());
+    EXPECT_TRUE(editor->HasPendingDeferredPlayReset());
+    EXPECT_TRUE(simulation.IsWorkerRetiring());
+    EXPECT_FALSE(simulation.HasActiveSession());
+
+    // Release retirement gate -> next tick completes deferred Reset cleanly with preserved options & selection!
+    {
+        std::lock_guard<std::mutex> lock(gate->mutex);
+        gate->hold_retire = false;
+        gate->cv.notify_all();
+    }
+    ASSERT_TRUE(pump_until([&]() {
+        return !editor->HasPendingDeferredPlayReset() &&
+               editor->IsScenePlaySessionRunning() &&
+               simulation.IsWorldReady() &&
+               !simulation.IsAsyncOperationPending();
+    }));
+    EXPECT_EQ(ObjectDB::GetInstance(rt_tree_a1), nullptr);
+    EXPECT_EQ(ObjectDB::GetInstance(rt_root_a1), nullptr);
+    EXPECT_EQ(editor->GetActiveSceneScriptCount(), 0u);
+    EXPECT_FALSE(editor->GetActivePlayStartOptions().run_node_scripts);
+    EXPECT_EQ(editor->GetActivePlayStartOptions().override_backend, PhysicsBackendType::Null);
+    EXPECT_EQ(simulation.GetSceneRoot(), editor->GetActiveSceneRoot());
+    ASSERT_NE(editor->GetSelected(), nullptr);
+    EXPECT_EQ(editor->GetSelected()->GetName(), "AsyncTarget");
+    EXPECT_FALSE(std::filesystem::exists(marker_file));
+
+    // Part B: StopScene() while worker is retiring cancels pending Reset and never auto-restarts.
+    {
+        std::lock_guard<std::mutex> lock(gate->mutex);
+        gate->hold_retire = true;
+    }
+    EXPECT_EQ(editor->ResetScenePlaySessionWithStatus(), ScenePlayResetResult::Deferred);
+    {
+        std::unique_lock<std::mutex> lock(gate->mutex);
+        ASSERT_TRUE(gate->cv.wait_for(lock, std::chrono::seconds(5), [&]() {
+            return gate->entered_retire_count >= 2;
+        }));
+    }
+    EXPECT_TRUE(editor->HasPendingDeferredPlayReset());
+    EXPECT_TRUE(simulation.IsWorkerRetiring());
+
+    ASSERT_TRUE(editor->StopScene());
+    EXPECT_FALSE(editor->HasPendingDeferredPlayReset());
+    EXPECT_FALSE(editor->IsScenePlaySessionRunning());
+    EXPECT_FALSE(editor->IsPlayActiveOrResetPending());
+    EXPECT_FALSE(editor->IsSceneTreeReadOnly());
+    EXPECT_FALSE(editor->GetEngineContext()->IsScenePlayActive());
+    EXPECT_EQ(editor->GetSelected(), edited_child);
+    EXPECT_EQ(editor->GetSelectedIds(), std::vector<ObjectID>({edited_child_id}));
+    {
+        // While stopped but worker still retiring, Stop is off and Play/Step stay disabled.
+        const Editor::PlayToolbarState tb = editor->GetPlayToolbarState();
+        EXPECT_FALSE(tb.can_play);
+        EXPECT_FALSE(tb.can_pause);
+        EXPECT_FALSE(tb.can_stop);
+        EXPECT_FALSE(tb.can_step);
+    }
+
+    // Release gate and tick several frames: must stay stopped and NOT auto-restart.
+    {
+        std::lock_guard<std::mutex> lock(gate->mutex);
+        gate->hold_retire = false;
+        gate->cv.notify_all();
+    }
+    ASSERT_TRUE(pump_until([&]() { return !simulation.IsWorkerRetiring(); }));
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(editor->AdvancePlayPhysics(0.016), 0);
+        EXPECT_FALSE(editor_tree->Process(1.0 / 60.0));
+    }
+    EXPECT_FALSE(editor->IsScenePlaySessionRunning());
+    EXPECT_FALSE(editor->HasPendingDeferredPlayReset());
+    EXPECT_FALSE(editor->IsPlayActiveOrResetPending());
+    EXPECT_FALSE(editor->IsSceneTreeReadOnly());
+    EXPECT_FALSE(editor->GetEngineContext()->IsScenePlayActive());
+    EXPECT_FALSE(simulation.HasActiveSession());
+    {
+        const Editor::PlayToolbarState tb = editor->GetPlayToolbarState();
+        EXPECT_TRUE(tb.can_play);
+        EXPECT_FALSE(tb.can_pause);
+        EXPECT_FALSE(tb.can_stop);
+        EXPECT_TRUE(tb.can_step);
+    }
+    {
+        Variant edited_var(edited_child);
+        VariantCache edited_cache(edited_var);
+        PropertyDataModel pos_model(edited_cache, edited_child->GetType().get_property("position"));
+        EXPECT_FALSE(pos_model.IsTargetReadOnly(0));
+    }
+    editor->UpdatePlanningSessions(1.0 / 60.0);
+    EXPECT_FALSE(editor->GetMotionPlanningSession()->GetDiagnostics().suspended_for_play_mode);
+
+    // Part C: 10 consecutive async Resets preserve ScenePlayStartOptions, backend, selection, and ObjectDB cleanliness.
+    const bool has_mujoco = PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu);
+    ScenePlayStartOptions stress_opts;
+    stress_opts.run_node_scripts = false;
+    stress_opts.override_backend = has_mujoco ? PhysicsBackendType::MuJoCoCpu : PhysicsBackendType::Null;
+
+    editor->SetSelected(edited_child);
+    ASSERT_TRUE(editor->PlayScene(stress_opts)) << editor->GetScenePlaySessionLastError();
+    ASSERT_TRUE(pump_until([&]() { return simulation.IsWorldReady() && !simulation.IsAsyncOperationPending(); }));
+
+    for (int round = 0; round < 10; ++round) {
+        const ObjectID prev_tree = editor->GetRuntimeSceneTree()->GetInstanceId();
+        const ObjectID prev_root = editor->GetActiveSceneRoot()->GetInstanceId();
+        const ScenePlayResetResult res = editor->ResetScenePlaySessionWithStatus();
+        ASSERT_NE(res, ScenePlayResetResult::Failed) << "Failed on async reset round " << round;
+        ASSERT_TRUE(pump_until([&]() {
+            return !editor->HasPendingDeferredPlayReset() &&
+                   editor->IsScenePlaySessionRunning() &&
+                   simulation.IsWorldReady() &&
+                   !simulation.IsAsyncOperationPending();
+        })) << "Timed out waiting for async reset round " << round;
+        EXPECT_EQ(ObjectDB::GetInstance(prev_tree), nullptr);
+        EXPECT_EQ(ObjectDB::GetInstance(prev_root), nullptr);
+        EXPECT_EQ(editor->GetActiveSceneScriptCount(), 0u);
+        EXPECT_FALSE(editor->GetActivePlayStartOptions().run_node_scripts);
+        EXPECT_EQ(editor->GetActivePlayStartOptions().override_backend, stress_opts.override_backend);
+        EXPECT_EQ(simulation.GetBackendType(), *stress_opts.override_backend);
+        EXPECT_EQ(simulation.GetSceneRoot(), editor->GetActiveSceneRoot());
+        ASSERT_NE(editor->GetSelected(), nullptr);
+        EXPECT_EQ(editor->GetSelected()->GetName(), "AsyncTarget");
+        EXPECT_FALSE(std::filesystem::exists(marker_file));
+    }
+
+    ASSERT_TRUE(editor->StopScene());
+    ASSERT_TRUE(pump_until([&]() { return !simulation.IsWorkerRetiring(); }));
+    EXPECT_EQ(simulation.GetBackendType(), PhysicsBackendType::Null);
+    EXPECT_EQ(editor->GetSelected(), edited_child);
+    EXPECT_FALSE(editor->IsSceneDirty());
 
     editor_tree->Finalize();
     Object::Delete(editor_tree);

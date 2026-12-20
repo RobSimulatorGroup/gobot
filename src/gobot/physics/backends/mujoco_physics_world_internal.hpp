@@ -83,6 +83,57 @@ inline void RestoreBaselineActuatorGains(const mjModel* baseline, mjModel* env_m
                 env_model->actuator_biasprm);
 }
 
+inline void MuteActuator(mjModel* model, mjData* data, int actuator_id) {
+    if (!model || !data || actuator_id < 0 || actuator_id >= model->nu) {
+        return;
+    }
+    data->ctrl[actuator_id] = 0.0;
+    std::fill_n(model->actuator_gainprm + mjNGAIN * actuator_id, mjNGAIN, 0.0);
+    std::fill_n(model->actuator_biasprm + mjNBIAS * actuator_id, mjNBIAS, 0.0);
+}
+
+inline void RestoreActuatorFromBaseline(const mjModel* baseline,
+                                        mjModel* env_model,
+                                        int actuator_id) {
+    if (!baseline || !env_model || actuator_id < 0 ||
+        actuator_id >= baseline->nu || actuator_id >= env_model->nu) {
+        return;
+    }
+    std::copy_n(baseline->actuator_gainprm + mjNGAIN * actuator_id,
+                mjNGAIN,
+                env_model->actuator_gainprm + mjNGAIN * actuator_id);
+    std::copy_n(baseline->actuator_biasprm + mjNBIAS * actuator_id,
+                mjNBIAS,
+                env_model->actuator_biasprm + mjNBIAS * actuator_id);
+}
+
+inline bool RequiresUnifiedTorqueControl(const JointControllerCommand& command) {
+    if (command.mode == PhysicsJointControlMode::Passive) {
+        return false;
+    }
+    if (command.compensate_bias) {
+        return true;
+    }
+    if (command.mode == PhysicsJointControlMode::Position) {
+        return command.target_velocity != RealType{0.0} ||
+               command.target_effort != RealType{0.0};
+    }
+    if (command.mode == PhysicsJointControlMode::Velocity) {
+        return command.target_effort != RealType{0.0};
+    }
+    return false;
+}
+
+inline bool RequiresUnifiedTorqueControl(const PhysicsJointState& joint_state) {
+    if (joint_state.control_mode == PhysicsJointControlMode::Passive) {
+        return false;
+    }
+    if (joint_state.joint_gains_override.has_value()) {
+        return true;
+    }
+    return RequiresUnifiedTorqueControl(MakeJointControllerCommand(joint_state));
+}
+
 inline Vector3 ComputeMuJoCoSubtreeCom(const mjModel* model, const mjData* data, int body_id) {
     const int root_body_id = model->body_rootid[body_id];
     return Vector3(static_cast<RealType>(data->subtree_com[3 * root_body_id + 0]),

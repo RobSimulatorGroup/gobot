@@ -102,6 +102,83 @@ bool RobotController::SetJointPassive(const std::string& joint_name) {
     return SetJointControl(joint_name, PhysicsJointControlMode::Passive, 0.0);
 }
 
+bool RobotController::SetJointCommand(const std::string& joint_name, const JointControllerCommand& command) {
+    if (!EnsureReady()) {
+        return false;
+    }
+    if (!world_->SetJointCommand(entity_name_, joint_name, command)) {
+        SetLastError(world_->GetLastError());
+        return false;
+    }
+    last_error_.clear();
+    return true;
+}
+
+bool RobotController::SetEnvironmentJointCommand(std::size_t environment_index,
+                                                 const std::string& joint_name,
+                                                 const JointControllerCommand& command) {
+    if (!EnsureReady()) {
+        return false;
+    }
+    if (!world_->SetEnvironmentJointCommand(environment_index, entity_name_, joint_name, command)) {
+        SetLastError(world_->GetLastError());
+        return false;
+    }
+    last_error_.clear();
+    return true;
+}
+
+bool RobotController::SetJointGains(const std::string& joint_name, const JointControllerGains& gains) {
+    if (!EnsureReady()) {
+        return false;
+    }
+    if (!world_->SetJointGains(entity_name_, joint_name, gains)) {
+        SetLastError(world_->GetLastError());
+        return false;
+    }
+    last_error_.clear();
+    return true;
+}
+
+bool RobotController::SetEnvironmentJointGains(std::size_t environment_index,
+                                               const std::string& joint_name,
+                                               const JointControllerGains& gains) {
+    if (!EnsureReady()) {
+        return false;
+    }
+    if (!world_->SetEnvironmentJointGains(environment_index, entity_name_, joint_name, gains)) {
+        SetLastError(world_->GetLastError());
+        return false;
+    }
+    last_error_.clear();
+    return true;
+}
+
+bool RobotController::ClearJointGains(const std::string& joint_name) {
+    if (!EnsureReady()) {
+        return false;
+    }
+    if (!world_->ClearJointGains(entity_name_, joint_name)) {
+        SetLastError(world_->GetLastError());
+        return false;
+    }
+    last_error_.clear();
+    return true;
+}
+
+bool RobotController::ClearEnvironmentJointGains(std::size_t environment_index,
+                                                 const std::string& joint_name) {
+    if (!EnsureReady()) {
+        return false;
+    }
+    if (!world_->ClearEnvironmentJointGains(environment_index, entity_name_, joint_name)) {
+        SetLastError(world_->GetLastError());
+        return false;
+    }
+    last_error_.clear();
+    return true;
+}
+
 bool RobotController::ResetJointState(const std::string& joint_name, RealType position, RealType velocity) {
     if (!EnsureReady()) {
         return false;

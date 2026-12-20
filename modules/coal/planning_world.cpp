@@ -983,7 +983,23 @@ std::optional<ContinuousViolation> WorldSnapshot::first_violation_continuous(
         std::vector<Vec3> bpos(static_cast<size_t>(B_links));
         std::vector<Mat3> brot(static_cast<size_t>(B_links));
         std::vector<double> q_mid(static_cast<size_t>(J));
+        std::vector<double> sub_dq_tv(static_cast<size_t>(J), 0.0);
+        // Reuse exact convex Coal and ESDF sample distances across adjacent substeps (s -> s + 1)
+        // within this worker's contiguous range; bitwise identical to recomputing d0 at sample s.
+        std::vector<double> prev_pair_d1(!verify_original ? static_cast<size_t>(P) : 0, 0.0);
+        std::vector<int64_t> prev_pair_s(!verify_original ? static_cast<size_t>(P) : 0, -1);
+        std::vector<double> prev_esdf_d(check_esdf ? static_cast<size_t>(NS) : 0, 0.0);
+        int64_t prev_esdf_s = -1;
         double dist_buf[10];
+
+        auto dot_sub_dq_tv = [&](const double* wa, const double* wb) -> double {
+            double total = 0.0;
+            for (int j = 0; j < J; ++j) {
+                const double w = (wa ? wa[j] : 0.0) + (wb ? wb[j] : 0.0);
+                if (w > 0.0) total += w * sub_dq_tv[static_cast<size_t>(j)];
+            }
+            return total;
+        };
 
         auto eval_pair_frame = [&](int sid, Frame& out_f) {
             const auto& ws = shapes[static_cast<size_t>(sid)];
@@ -1009,12 +1025,53 @@ std::optional<ContinuousViolation> WorldSnapshot::first_violation_continuous(
             const double u_start = static_cast<double>(sub_k) * inv_sub;
             const double u_end = static_cast<double>(sub_k + 1) * inv_sub;
 
+            // Precompute per-joint total-variation displacement upper bound for (seg, u_start, u_end) ONCE
+            // instead of recomputing it P + NS times across every Coal pair and ESDF sphere.
+            {
+                const double* qa = q_waypoints + seg * J;
+                const double* qb = q_waypoints + (seg + 1) * J;
+                if (is_quintic) {
+                    const double h = times[seg + 1] - times[seg];
+                    if (h <= 0.0) {
+                        for (int j = 0; j < J; ++j) sub_dq_tv[static_cast<size_t>(j)] = std::abs(qb[j] - qa[j]);
+                    } else {
+                        const double* va = velocities + seg * J;
+                        const double* vb = velocities + (seg + 1) * J;
+                        const double* aa = accelerations + seg * J;
+                        const double* ab = accelerations + (seg + 1) * J;
+                        for (int j = 0; j < J; ++j) {
+                            sub_dq_tv[static_cast<size_t>(j)] = quintic_hermite_scalar_total_variation_bound(
+                                qa[j], va[j], aa[j], qb[j], vb[j], ab[j], h, u_start, u_end);
+                        }
+                    }
+                } else if (is_hermite) {
+                    const double h = times[seg + 1] - times[seg];
+                    if (h <= 0.0) {
+                        for (int j = 0; j < J; ++j) sub_dq_tv[static_cast<size_t>(j)] = std::abs(qb[j] - qa[j]);
+                    } else {
+                        const double* va = velocities + seg * J;
+                        const double* vb = velocities + (seg + 1) * J;
+                        for (int j = 0; j < J; ++j) {
+                            sub_dq_tv[static_cast<size_t>(j)] = hermite_scalar_total_variation(
+                                qb[j] - qa[j], va[j], vb[j], h, u_start, u_end);
+                        }
+                    }
+                } else {
+                    const double du = u_end - u_start;
+                    for (int j = 0; j < J; ++j) {
+                        sub_dq_tv[static_cast<size_t>(j)] = std::abs(qb[j] - qa[j]) * du;
+                    }
+                }
+            }
+
             for (int64_t p = 0; p < P; ++p) {
                 if (is_cancelled() || s >= earliest_s.load(std::memory_order_relaxed)) break;
                 const auto& pr = pairs[static_cast<size_t>(p)];
                 const int sa = shape_move_slot[static_cast<size_t>(pr.shape_a)];
                 const int sb = shape_move_slot[static_cast<size_t>(pr.shape_b)];
-                const double delta_ab = pair_disp_bound(seg, u_start, u_end, sa, sb);
+                const double* wa = (sa >= 0) ? (lip_weights.data() + sa * J) : nullptr;
+                const double* wb = (sb >= 0) ? (lip_weights.data() + sb * J) : nullptr;
+                const double delta_ab = dot_sub_dq_tv(wa, wb);
                 const double req = std::max(0.0, margins[p] - 1e-6);
 
                 if (!pr.is_plane) {
@@ -1069,8 +1126,13 @@ std::optional<ContinuousViolation> WorldSnapshot::first_violation_continuous(
                     }
                 }
 
-                eval_coal_distance(sh_a, sh_b, fa0_ptr, fb0_ptr, verify_original, req + delta_ab, dist_buf);
-                const double d0 = dist_buf[0];
+                double d0 = 0.0;
+                if (!verify_original && prev_pair_s[static_cast<size_t>(p)] == s) {
+                    d0 = prev_pair_d1[static_cast<size_t>(p)];
+                } else {
+                    eval_coal_distance(sh_a, sh_b, fa0_ptr, fb0_ptr, verify_original, req + delta_ab, dist_buf);
+                    d0 = dist_buf[0];
+                }
                 if (!std::isfinite(d0) || d0 < req) {
                     std::lock_guard<std::mutex> lk(hit_mutex);
                     if (s < earliest_s.load(std::memory_order_relaxed)) {
@@ -1081,6 +1143,10 @@ std::optional<ContinuousViolation> WorldSnapshot::first_violation_continuous(
                 }
                 eval_coal_distance(sh_a, sh_b, fa1_ptr, fb1_ptr, verify_original, req + delta_ab, dist_buf);
                 const double d1 = dist_buf[0];
+                if (!verify_original) {
+                    prev_pair_d1[static_cast<size_t>(p)] = d1;
+                    prev_pair_s[static_cast<size_t>(p)] = s + 1;
+                }
                 if (!std::isfinite(d1) || d1 < req) {
                     std::lock_guard<std::mutex> lk(hit_mutex);
                     if (s < earliest_s.load(std::memory_order_relaxed)) {
@@ -1163,31 +1229,40 @@ std::optional<ContinuousViolation> WorldSnapshot::first_violation_continuous(
 
             // Sound Conservative Advancement continuous check for ESDF link spheres.
             if (check_esdf && !is_cancelled()) {
+                bool esdf_completed = true;
                 for (int64_t si = 0; si < NS; ++si) {
-                    if (is_cancelled() || s >= earliest_s.load(std::memory_order_relaxed)) break;
+                    if (is_cancelled() || s >= earliest_s.load(std::memory_order_relaxed)) {
+                        esdf_completed = false;
+                        break;
+                    }
                     const auto& sp = esdf_spheres[static_cast<size_t>(si)];
                     const int64_t pid = -(si + 1);
                     const Vec3& p0 = esdf_centers[static_cast<size_t>(s * NS + si)];
                     const Vec3& p1 = esdf_centers[static_cast<size_t>((s + 1) * NS + si)];
-                    const double d0 = esdf->collision_distance(p0) - sp.radius;
+                    const double d0 = (prev_esdf_s == s)
+                        ? prev_esdf_d[static_cast<size_t>(si)]
+                        : (esdf->collision_distance(p0) - sp.radius);
                     if (!std::isfinite(d0) || d0 < esdf_req) {
                         std::lock_guard<std::mutex> lk(hit_mutex);
                         if (s < earliest_s.load(std::memory_order_relaxed)) {
                             earliest_s.store(s, std::memory_order_relaxed);
                             best_hit = ContinuousViolation{seg, u_start, pid, d0};
                         }
+                        esdf_completed = false;
                         break;
                     }
                     const double d1 = esdf->collision_distance(p1) - sp.radius;
+                    prev_esdf_d[static_cast<size_t>(si)] = d1;
                     if (!std::isfinite(d1) || d1 < esdf_req) {
                         std::lock_guard<std::mutex> lk(hit_mutex);
                         if (s < earliest_s.load(std::memory_order_relaxed)) {
                             earliest_s.store(s, std::memory_order_relaxed);
                             best_hit = ContinuousViolation{seg, u_end, pid, d1};
                         }
+                        esdf_completed = false;
                         break;
                     }
-                    const double delta_d = esdf_lip * sphere_disp_bound(seg, u_start, u_end, si);
+                    const double delta_d = esdf_lip * dot_sub_dq_tv(esdf_lip_weights.data() + si * J, nullptr);
                     if ((d0 - esdf_req) + (d1 - esdf_req) > delta_d) continue;
                     if (delta_d <= disp_tol) {
                         if (strict) {
@@ -1197,6 +1272,7 @@ std::optional<ContinuousViolation> WorldSnapshot::first_violation_continuous(
                                 best_hit = ContinuousViolation{seg, 0.5 * (u_start + u_end), pid,
                                                                0.5 * (d0 + d1 - delta_d)};
                             }
+                            esdf_completed = false;
                             break;
                         }
                         continue;
@@ -1220,6 +1296,7 @@ std::optional<ContinuousViolation> WorldSnapshot::first_violation_continuous(
                                 best_hit = ContinuousViolation{seg, um, pid, dm};
                             }
                             stack.clear();
+                            esdf_completed = false;
                             break;
                         }
                         const double dL = esdf_lip * sphere_disp_bound(seg, cur.u0, um, si);
@@ -1234,6 +1311,7 @@ std::optional<ContinuousViolation> WorldSnapshot::first_violation_continuous(
                                                                    0.5 * (cur.d0 + dm - dL)};
                                 }
                                 stack.clear();
+                                esdf_completed = false;
                                 break;
                             }
                         }
@@ -1249,10 +1327,14 @@ std::optional<ContinuousViolation> WorldSnapshot::first_violation_continuous(
                                                                    0.5 * (dm + cur.d1 - dR)};
                                 }
                                 stack.clear();
+                                esdf_completed = false;
                                 break;
                             }
                         }
                     }
+                }
+                if (esdf_completed) {
+                    prev_esdf_s = s + 1;
                 }
             }
         }
@@ -1876,6 +1958,14 @@ void PlanningWorld::set_robot_base_pose(int branch_idx, const Vec3& pos, const M
     std::lock_guard<std::mutex> lock(state_mutex_);
     auto next = std::make_shared<WorldSnapshot>(*state_);
     next->kin.set_branch_pose(branch_idx, pos, rot);
+    ++next->version;
+    state_ = std::move(next);
+}
+
+void PlanningWorld::set_acceleration_limits(const Eigen::VectorXd& acceleration_limits) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    auto next = std::make_shared<WorldSnapshot>(*state_);
+    next->kin.set_acceleration_limits(acceleration_limits);
     ++next->version;
     state_ = std::move(next);
 }

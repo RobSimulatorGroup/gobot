@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 
+#include "gobot/editor/scene_play_session.hpp"
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/node_path.hpp"
 #include "gobot/scene/imgui_node.hpp"
@@ -32,12 +33,11 @@ class ResourcePanel;
 class PythonPanel;
 class SceneEditorPanel;
 class ProjectHookRunner;
-class ScenePlaySession;
-enum class ScenePlayResetResult;
 class SceneTree;
 class PlanningSceneBridge;
 class InteractiveIKGhostSession;
 class MotionPlanningSession;
+class TrajectoryExecutionSession;
 class Robot3D;
 class WindowInterface;
 struct FlattenedExportReport;
@@ -126,6 +126,12 @@ public:
 
     MotionPlanningSession* GetMotionPlanningSession() const { return motion_planning_session_.get(); }
 
+    TrajectoryExecutionSession* GetTrajectoryExecutionSession() const {
+        return trajectory_execution_session_.get();
+    }
+
+    bool StartTrajectoryExecution();
+
     Robot3D* ResolvePlanningRobot(Node* scene_root) const;
 
     void UpdatePlanningSessions(double dt_seconds);
@@ -180,9 +186,13 @@ public:
 
     [[nodiscard]] std::string GetSceneViewTitle() const;
 
-    bool StartScenePlaySession();
+    bool StartScenePlaySession(ScenePlayStartOptions options = {});
 
-    bool PlayScene();
+    bool PlayScene(ScenePlayStartOptions options = {});
+
+    [[nodiscard]] const ScenePlayStartOptions& GetActivePlayStartOptions() const {
+        return active_play_start_options_;
+    }
 
     bool PauseScene();
 
@@ -200,13 +210,38 @@ public:
 
     bool ResetScenePlaySession();
 
+    struct PlayToolbarState {
+        bool can_play{false};
+        bool can_pause{false};
+        bool can_stop{false};
+        bool can_step{false};
+    };
+
     [[nodiscard]] bool HasPendingDeferredPlayReset() const { return pending_deferred_play_reset_; }
 
+    [[nodiscard]] bool IsTrajectoryExecutionRestartPending() const;
+
+    // True strictly when a live Play Mode runtime SceneTree exists right now.
     [[nodiscard]] bool IsScenePlaySessionRunning() const;
+
+    // True throughout the entire Play lifecycle, including while an asynchronous Reset or
+    // TrajectoryExecutionSession Restart is waiting for a retiring physics worker to finish
+    // before recreating the runtime tree.
+    // Use this for edit locks, planning suspension, and UI Stop/mutation guards.
+    [[nodiscard]] bool IsPlayActiveOrResetPending() const {
+        return IsScenePlaySessionRunning() || pending_deferred_play_reset_ ||
+               IsTrajectoryExecutionRestartPending();
+    }
+
+    [[nodiscard]] PlayToolbarState GetPlayToolbarState() const;
 
     [[nodiscard]] std::size_t GetActiveSceneScriptCount() const;
 
     [[nodiscard]] std::string GetScenePlaySessionLastError() const;
+
+    void OpenExportTrajectoryDialog();
+
+    void OpenImportTrajectoryDialog();
 
     static Node* ResolveSelectionAfterCommand(Node* edited_scene_root, ObjectID previous_selected_id);
 
@@ -218,6 +253,8 @@ private:
         AddScene,
         SaveAs,
         ExportFlattened,
+        ExportTrajectory,
+        ImportTrajectory,
     };
 
     void DrawMenuBar();
@@ -278,6 +315,10 @@ private:
     void RestoreSelectionAfterResetFailure(
             const std::vector<std::optional<NodePath>>& previous_relative_paths);
 
+    void AcquirePendingResetPlayLock();
+
+    void ReleasePendingResetPlayLock();
+
     void RequestSceneSwitch(std::function<void()> action);
 
     void ContinuePendingSceneSwitch();
@@ -318,6 +359,7 @@ private:
     std::unique_ptr<PlanningSceneBridge> planning_scene_bridge_;
     std::unique_ptr<InteractiveIKGhostSession> ik_ghost_session_;
     std::unique_ptr<MotionPlanningSession> motion_planning_session_;
+    std::unique_ptr<TrajectoryExecutionSession> trajectory_execution_session_;
     std::unique_ptr<ProjectHookRunner> project_hook_runner_;
 
     SceneFileDialogMode scene_file_dialog_mode_{SceneFileDialogMode::None};
@@ -338,8 +380,11 @@ private:
     bool handling_play_transition_{false};
     int physics_dispatch_depth_{0};
     bool pending_deferred_play_reset_{false};
+    bool pending_reset_play_lock_{false};
     bool pending_reset_was_paused_{false};
     std::vector<std::optional<NodePath>> pending_reset_selection_paths_;
+    ScenePlayStartOptions active_play_start_options_{};
+    ScenePlayStartOptions pending_reset_start_options_{};
     bool pending_quit_request_{false};
     bool request_scene_viewer_focus_{true};
     bool request_python_panel_focus_{false};

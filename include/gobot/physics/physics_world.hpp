@@ -63,6 +63,13 @@ public:
 
     virtual std::size_t ResolveEnvironmentBatchWorkerCount(std::size_t worker_count) const;
 
+    // Resets runtime joint motion, active command, controller state, and backend
+    // actuation for this single joint (mode=Passive, target_position=position,
+    // target_velocity=0, target_effort=0, compensate_bias=false; clearing stale
+    // applied forces / actuator controls and restoring baseline actuator gains)
+    // while preserving per-joint gain overrides until cleared or world reset.
+    // Immediate post-reset effort/applied_effort match a freshly built/reset joint
+    // in Passive mode at (position, velocity).
     virtual bool ResetJointState(const std::string& robot_name,
                                  const std::string& joint_name,
                                  RealType position,
@@ -108,6 +115,31 @@ public:
                                             const std::string& joint_name,
                                             PhysicsJointControlMode control_mode,
                                             RealType target);
+
+    virtual bool SetJointCommand(const std::string& robot_name,
+                                 const std::string& joint_name,
+                                 const JointControllerCommand& command);
+
+    virtual bool SetEnvironmentJointCommand(std::size_t environment_index,
+                                            const std::string& robot_name,
+                                            const std::string& joint_name,
+                                            const JointControllerCommand& command);
+
+    virtual bool SetJointGains(const std::string& robot_name,
+                               const std::string& joint_name,
+                               const JointControllerGains& gains);
+
+    virtual bool SetEnvironmentJointGains(std::size_t environment_index,
+                                          const std::string& robot_name,
+                                          const std::string& joint_name,
+                                          const JointControllerGains& gains);
+
+    virtual bool ClearJointGains(const std::string& robot_name,
+                                 const std::string& joint_name);
+
+    virtual bool ClearEnvironmentJointGains(std::size_t environment_index,
+                                            const std::string& robot_name,
+                                            const std::string& joint_name);
 
     virtual bool SetEnvironmentJointControls(const std::string& robot_name,
                                              const std::vector<std::string>& joint_names,
@@ -206,6 +238,20 @@ protected:
                            const std::string& joint_name,
                            PhysicsJointControlMode control_mode,
                            RealType target);
+
+    bool SetJointCommandIn(PhysicsSceneState& scene_state,
+                           const std::string& robot_name,
+                           const std::string& joint_name,
+                           const JointControllerCommand& command);
+
+    bool SetJointGainsIn(PhysicsSceneState& scene_state,
+                         const std::string& robot_name,
+                         const std::string& joint_name,
+                         const JointControllerGains& gains);
+
+    bool ClearJointGainsIn(PhysicsSceneState& scene_state,
+                           const std::string& robot_name,
+                           const std::string& joint_name);
 
     PhysicsSceneState MakeSceneStateFromSnapshot() const;
 

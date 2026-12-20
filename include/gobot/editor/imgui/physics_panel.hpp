@@ -23,10 +23,12 @@ public:
 
     [[nodiscard]] PhysicsBackendType GetSelectedBackend() const noexcept { return selected_backend_; }
     [[nodiscard]] PhysicsBackendType GetDisplayedBackend() const noexcept { return displayed_backend_; }
+    [[nodiscard]] bool IsFixedTimeStepLocked() const noexcept { return fixed_time_step_locked_; }
 
 private:
     PhysicsBackendType selected_backend_{PhysicsBackendType::MuJoCoCpu};
     PhysicsBackendType displayed_backend_{PhysicsBackendType::MuJoCoCpu};
+    bool fixed_time_step_locked_{false};
 };
 
 } // namespace gobot

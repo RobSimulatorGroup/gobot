@@ -2,7 +2,9 @@ from collections.abc import Callable
 from typing import Any
 
 from .._core import (
+    JointControllerCommand as JointControllerCommand,
     JointControllerGains as JointControllerGains,
+    PhysicsJointControlMode as PhysicsJointControlMode,
     SimulationCompletion as SimulationCompletion,
     SimulationEnvironmentClock as SimulationEnvironmentClock,
     SimulationEnvironmentProgress as SimulationEnvironmentProgress,

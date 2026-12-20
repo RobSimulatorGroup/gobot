@@ -1101,6 +1101,128 @@ TrajectoryNative retime_candidate(const RowMatrixXd& positions,
 
 }  // namespace retime_detail
 
+LockedJointCheckResult check_locked_joints_continuous(
+    const TrajectoryNative& traj,
+    const std::vector<uint8_t>& active_mask,
+    const Eigen::VectorXd* expected_locked_q,
+    const std::vector<std::string>* joint_names,
+    double pos_tol,
+    double vel_tol,
+    double acc_tol) {
+    LockedJointCheckResult out;
+    const int T = traj.num_waypoints();
+    const int J = traj.num_joints();
+    if (T < 2 || J <= 0 || traj.times.size() != T ||
+        traj.velocities.rows() != T || traj.velocities.cols() != J ||
+        traj.accelerations.rows() != T || traj.accelerations.cols() != J) {
+        out.ok = false;
+        out.reason = "trajectory has invalid shape for locked joint check";
+        return out;
+    }
+    if (traj.spline_order != 3 && traj.spline_order != 5) {
+        out.ok = false;
+        out.reason = "trajectory spline_order must be 3 or 5";
+        return out;
+    }
+    if (active_mask.empty()) {
+        return out;
+    }
+    if (static_cast<int>(active_mask.size()) != J) {
+        out.ok = false;
+        out.reason = "active_mask length does not match trajectory joint count";
+        return out;
+    }
+    if (expected_locked_q != nullptr && expected_locked_q->size() != J) {
+        out.ok = false;
+        out.reason = "expected_locked_q length does not match trajectory joint count";
+        return out;
+    }
+
+    constexpr double kRangeTol = 1e-12;
+    for (int j = 0; j < J; ++j) {
+        if (active_mask[static_cast<size_t>(j)] != 0) {
+            continue;
+        }
+        const std::string jlabel =
+            (joint_names != nullptr && static_cast<size_t>(j) < joint_names->size())
+                ? (*joint_names)[static_cast<size_t>(j)]
+                : ("joint_" + std::to_string(j));
+        const double ref_q = (expected_locked_q != nullptr) ? (*expected_locked_q)(j) : traj.positions(0, j);
+        if (!std::isfinite(ref_q)) {
+            out.ok = false;
+            out.bad_joint = j;
+            out.bad_segment = 0;
+            out.reason = "locked joint '" + jlabel + "' has non-finite reference position";
+            return out;
+        }
+
+        for (int k = 0; k < T - 1; ++k) {
+            const double h = traj.times(k + 1) - traj.times(k);
+            const double p0 = traj.positions(k, j);
+            const double p1 = traj.positions(k + 1, j);
+            const double v0 = traj.velocities(k, j);
+            const double v1 = traj.velocities(k + 1, j);
+            const double a0 = (traj.spline_order == 5) ? traj.accelerations(k, j) : 0.0;
+            const double a1 = (traj.spline_order == 5) ? traj.accelerations(k + 1, j) : 0.0;
+            if (!std::isfinite(h) || h < 0.0 ||
+                !std::isfinite(p0) || !std::isfinite(p1) ||
+                !std::isfinite(v0) || !std::isfinite(v1) ||
+                !std::isfinite(a0) || !std::isfinite(a1)) {
+                out.ok = false;
+                out.bad_joint = j;
+                out.bad_segment = k;
+                out.reason = "locked joint '" + jlabel + "' has non-finite or non-monotonic state on segment " +
+                             std::to_string(k);
+                return out;
+            }
+
+            const double dp0 = p0 - ref_q;
+            const double dp1 = p1 - ref_q;
+            double seg_pos = std::max(std::abs(dp0), std::abs(dp1));
+            double seg_vel = std::max(std::abs(v0), std::abs(v1));
+            double seg_acc = (traj.spline_order == 5) ? std::max(std::abs(a0), std::abs(a1)) : 0.0;
+
+            if (h > 0.0) {
+                if (traj.spline_order == 5) {
+                    const auto [plo, phi] = quintic_hermite_scalar_pos_range(
+                        dp0, v0, a0, dp1, v1, a1, h, kRangeTol);
+                    const auto pk = quintic_hermite_scalar_peaks(
+                        dp0, v0, a0, dp1, v1, a1, h, kRangeTol);
+                    seg_pos = std::max({seg_pos, std::abs(plo), std::abs(phi)});
+                    seg_vel = std::max(seg_vel, pk.max_vel);
+                    seg_acc = std::max(seg_acc, pk.max_acc);
+                } else {
+                    const auto [plo, phi] = cubic_hermite_scalar_pos_range_certified(
+                        dp0, v0, dp1, v1, h, kRangeTol);
+                    const auto [vlo, vhi] = cubic_hermite_scalar_vel_range_certified(
+                        dp0, v0, dp1, v1, h, kRangeTol);
+                    seg_pos = std::max({seg_pos, std::abs(plo), std::abs(phi)});
+                    seg_vel = std::max({seg_vel, std::abs(vlo), std::abs(vhi)});
+                }
+            }
+
+            out.max_pos_err = std::max(out.max_pos_err, seg_pos);
+            out.max_vel_err = std::max(out.max_vel_err, seg_vel);
+            out.max_acc_err = std::max(out.max_acc_err, seg_acc);
+
+            if (!std::isfinite(seg_pos) || !std::isfinite(seg_vel) || !std::isfinite(seg_acc) ||
+                seg_pos > pos_tol || seg_vel > vel_tol || (traj.spline_order == 5 && seg_acc > acc_tol)) {
+                out.ok = false;
+                out.bad_joint = j;
+                out.bad_segment = k;
+                char buf[256];
+                std::snprintf(
+                    buf, sizeof(buf),
+                    "locked joint '%s' drifts continuously on segment %d (pos=%.2e, vel=%.2e, acc=%.2e)",
+                    jlabel.c_str(), k, seg_pos, seg_vel, seg_acc);
+                out.reason = buf;
+                return out;
+            }
+        }
+    }
+    return out;
+}
+
 BoundsCheckResult check_trajectory_bounds(const TrajectoryNative& traj,
                                                  const Eigen::VectorXd& velocity_limits,
                                                  const Eigen::VectorXd& acceleration_limits,

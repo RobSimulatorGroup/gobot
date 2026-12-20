@@ -158,6 +158,8 @@ bool PhysicsWorld::RestoreCompatibleState(const PhysicsSceneState& previous_stat
             joint_state.target_position = previous_joint_state->target_position;
             joint_state.target_velocity = previous_joint_state->target_velocity;
             joint_state.target_effort = previous_joint_state->target_effort;
+            joint_state.compensate_bias = previous_joint_state->compensate_bias;
+            joint_state.joint_gains_override = previous_joint_state->joint_gains_override;
         }
 
         for (PhysicsSensorState& sensor_state : robot_state.sensors) {
@@ -699,6 +701,58 @@ bool PhysicsWorld::SetEnvironmentJointControl(std::size_t environment_index,
     return SetJointControl(robot_name, joint_name, control_mode, target);
 }
 
+bool PhysicsWorld::SetJointCommand(const std::string& robot_name,
+                                   const std::string& joint_name,
+                                   const JointControllerCommand& command) {
+    return SetJointCommandIn(scene_state_, robot_name, joint_name, command);
+}
+
+bool PhysicsWorld::SetEnvironmentJointCommand(std::size_t environment_index,
+                                              const std::string& robot_name,
+                                              const std::string& joint_name,
+                                              const JointControllerCommand& command) {
+    if (environment_index != 0) {
+        SetLastError(fmt::format("Environment index {} is out of range.", environment_index));
+        return false;
+    }
+
+    return SetJointCommand(robot_name, joint_name, command);
+}
+
+bool PhysicsWorld::SetJointGains(const std::string& robot_name,
+                                 const std::string& joint_name,
+                                 const JointControllerGains& gains) {
+    return SetJointGainsIn(scene_state_, robot_name, joint_name, gains);
+}
+
+bool PhysicsWorld::SetEnvironmentJointGains(std::size_t environment_index,
+                                            const std::string& robot_name,
+                                            const std::string& joint_name,
+                                            const JointControllerGains& gains) {
+    if (environment_index != 0) {
+        SetLastError(fmt::format("Environment index {} is out of range.", environment_index));
+        return false;
+    }
+
+    return SetJointGains(robot_name, joint_name, gains);
+}
+
+bool PhysicsWorld::ClearJointGains(const std::string& robot_name,
+                                   const std::string& joint_name) {
+    return ClearJointGainsIn(scene_state_, robot_name, joint_name);
+}
+
+bool PhysicsWorld::ClearEnvironmentJointGains(std::size_t environment_index,
+                                              const std::string& robot_name,
+                                              const std::string& joint_name) {
+    if (environment_index != 0) {
+        SetLastError(fmt::format("Environment index {} is out of range.", environment_index));
+        return false;
+    }
+
+    return ClearJointGains(robot_name, joint_name);
+}
+
 bool PhysicsWorld::SetEnvironmentJointControls(const std::string& robot_name,
                                                const std::vector<std::string>& joint_names,
                                                PhysicsJointControlMode control_mode,
@@ -951,6 +1005,15 @@ bool PhysicsWorld::ResetJointStateIn(PhysicsSceneState& scene_state,
     joint_state->target_position = position;
     joint_state->target_velocity = 0.0;
     joint_state->target_effort = 0.0;
+    joint_state->compensate_bias = false;
+    joint_state->commanded_target = 0.0;
+    joint_state->applied_target = 0.0;
+    joint_state->tracking_error = 0.0;
+    joint_state->applied_effort = 0.0;
+    joint_state->command_delayed = false;
+    joint_state->command_deadband_applied = false;
+    joint_state->command_rate_limited = false;
+    joint_state->effort_saturated = false;
     last_error_.clear();
     return true;
 }
@@ -993,8 +1056,27 @@ bool PhysicsWorld::SetJointControlIn(PhysicsSceneState& scene_state,
         SetLastError(fmt::format("Cannot set control for missing joint '{}::{}'.", robot_name, joint_name));
         return false;
     }
+    if (!std::isfinite(target)) {
+        SetLastError(fmt::format("Cannot set non-finite control target for joint '{}::{}'.",
+                                 robot_name,
+                                 joint_name));
+        return false;
+    }
+
+    const bool valid_mode =
+            control_mode == PhysicsJointControlMode::Passive ||
+            control_mode == PhysicsJointControlMode::Position ||
+            control_mode == PhysicsJointControlMode::Velocity ||
+            control_mode == PhysicsJointControlMode::Effort;
+    if (!valid_mode) {
+        SetLastError(fmt::format("Cannot set invalid control mode for joint '{}::{}'.",
+                                 robot_name,
+                                 joint_name));
+        return false;
+    }
 
     joint_state->control_mode = control_mode;
+    joint_state->compensate_bias = false;
     switch (control_mode) {
         case PhysicsJointControlMode::Passive:
             joint_state->target_position = joint_state->position;
@@ -1003,15 +1085,102 @@ bool PhysicsWorld::SetJointControlIn(PhysicsSceneState& scene_state,
             break;
         case PhysicsJointControlMode::Position:
             joint_state->target_position = target;
+            joint_state->target_velocity = 0.0;
+            joint_state->target_effort = 0.0;
             break;
         case PhysicsJointControlMode::Velocity:
+            joint_state->target_position = joint_state->position;
             joint_state->target_velocity = target;
+            joint_state->target_effort = 0.0;
             break;
         case PhysicsJointControlMode::Effort:
+            joint_state->target_position = joint_state->position;
+            joint_state->target_velocity = 0.0;
             joint_state->target_effort = target;
             break;
     }
 
+    last_error_.clear();
+    return true;
+}
+
+bool PhysicsWorld::SetJointCommandIn(PhysicsSceneState& scene_state,
+                                     const std::string& robot_name,
+                                     const std::string& joint_name,
+                                     const JointControllerCommand& command) {
+    std::string error;
+    if (!ValidateJointControllerCommand(command, &error)) {
+        SetLastError(std::move(error));
+        return false;
+    }
+    PhysicsJointState* joint_state = FindJointStateIn(scene_state, robot_name, joint_name);
+    if (!joint_state) {
+        SetLastError(fmt::format("Cannot set command for missing joint '{}::{}'.", robot_name, joint_name));
+        return false;
+    }
+
+    joint_state->control_mode = command.mode;
+    switch (command.mode) {
+        case PhysicsJointControlMode::Passive:
+            joint_state->target_position = joint_state->position;
+            joint_state->target_velocity = 0.0;
+            joint_state->target_effort = 0.0;
+            joint_state->compensate_bias = false;
+            break;
+        case PhysicsJointControlMode::Position:
+            joint_state->target_position = command.target_position;
+            joint_state->target_velocity = command.target_velocity;
+            joint_state->target_effort = command.target_effort;
+            joint_state->compensate_bias = command.compensate_bias;
+            break;
+        case PhysicsJointControlMode::Velocity:
+            joint_state->target_position = joint_state->position;
+            joint_state->target_velocity = command.target_velocity;
+            joint_state->target_effort = command.target_effort;
+            joint_state->compensate_bias = command.compensate_bias;
+            break;
+        case PhysicsJointControlMode::Effort:
+            joint_state->target_position = joint_state->position;
+            joint_state->target_velocity = 0.0;
+            joint_state->target_effort = command.target_effort;
+            joint_state->compensate_bias = command.compensate_bias;
+            break;
+    }
+
+    last_error_.clear();
+    return true;
+}
+
+bool PhysicsWorld::SetJointGainsIn(PhysicsSceneState& scene_state,
+                                   const std::string& robot_name,
+                                   const std::string& joint_name,
+                                   const JointControllerGains& gains) {
+    std::string error;
+    if (!ValidateJointControllerGains(gains, &error)) {
+        SetLastError(std::move(error));
+        return false;
+    }
+    PhysicsJointState* joint_state = FindJointStateIn(scene_state, robot_name, joint_name);
+    if (!joint_state) {
+        SetLastError(fmt::format("Cannot set gains for missing joint '{}::{}'.", robot_name, joint_name));
+        return false;
+    }
+
+    joint_state->joint_gains_override = gains;
+    last_error_.clear();
+    return true;
+}
+
+bool PhysicsWorld::ClearJointGainsIn(PhysicsSceneState& scene_state,
+                                     const std::string& robot_name,
+                                     const std::string& joint_name) {
+    PhysicsJointState* joint_state = FindJointStateIn(scene_state, robot_name, joint_name);
+    if (!joint_state) {
+        SetLastError(fmt::format("Cannot clear gains for missing joint '{}::{}'.", robot_name, joint_name));
+        return false;
+    }
+
+    joint_state->joint_gains_override.reset();
     last_error_.clear();
     return true;
 }
@@ -1204,7 +1373,10 @@ GOBOT_REGISTRATION {
             .method("reset", &PhysicsWorld::Reset)
             .method("step", &PhysicsWorld::Step)
             .method("reset_link_state", &PhysicsWorld::ResetLinkState)
-            .method("set_joint_control", &PhysicsWorld::SetJointControl);
+            .method("set_joint_control", &PhysicsWorld::SetJointControl)
+            .method("set_joint_command", &PhysicsWorld::SetJointCommand)
+            .method("set_joint_gains", &PhysicsWorld::SetJointGains)
+            .method("clear_joint_gains", &PhysicsWorld::ClearJointGains);
 
     gobot::Type::register_wrapper_converter_for_base_classes<Ref<PhysicsWorld>, Ref<RefCounted>>();
 

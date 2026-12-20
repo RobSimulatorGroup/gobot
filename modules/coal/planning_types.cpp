@@ -483,9 +483,26 @@ bool KinematicsModel::eval_pose_constraint(const PoseConstraintSpec& c,
     return ok;
 }
 
+void KinematicsModel::set_acceleration_limits(const Eigen::VectorXd& alim) {
+    if (alim.size() != num_joints()) {
+        throw std::invalid_argument("acceleration_limits length must match num_joints");
+    }
+    for (Eigen::Index j = 0; j < alim.size(); ++j) {
+        if (std::isnan(alim(j)) || alim(j) <= 0.0) {
+            throw std::invalid_argument("acceleration_limits entries must be positive and non-NaN");
+        }
+    }
+    acceleration_limit_ = alim;
+}
+
 void KinematicsModel::set_jerk_limits(const Eigen::VectorXd& jlim) {
     if (jlim.size() != num_joints()) {
         throw std::invalid_argument("jerk_limits length must match num_joints");
+    }
+    for (Eigen::Index j = 0; j < jlim.size(); ++j) {
+        if (std::isnan(jlim(j)) || jlim(j) <= 0.0) {
+            throw std::invalid_argument("jerk_limits entries must be positive and non-NaN");
+        }
     }
     jerk_limit_ = jlim;
 }

@@ -5,12 +5,61 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
+import json
 import math
+import os
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 Link = tuple[str, str]
 JointName = tuple[str, str]
+
+TRAJECTORY_SCHEMA_VERSION = 1
+TRAJECTORY_FORMAT = "gobot.trajectory"
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON numeric constant '{token}' is not allowed in .gtraj.json")
+
+
+def _normalize_joint_name_str(item: str | JointName) -> str:
+    if isinstance(item, str):
+        if not item:
+            raise ValueError("joint_names must not contain empty strings")
+        return item
+    if (
+        isinstance(item, tuple)
+        and len(item) == 2
+        and isinstance(item[0], str)
+        and isinstance(item[1], str)
+        and item[0]
+        and item[1]
+    ):
+        return f"{item[0]}::{item[1]}"
+    raise ValueError(f"Invalid joint name entry {item!r}; expected non-empty str or (robot, joint) tuple")
+
+
+def _parse_json_float(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError(f"Field '{label}' must contain finite numbers")
+    f = float(value)
+    if not math.isfinite(f):
+        raise ValueError(f"Field '{label}' contains non-finite value")
+    return f
+
+
+def _parse_json_matrix(raw: Any, rows: int, cols: int, label: str) -> np.ndarray:
+    if not isinstance(raw, list) or len(raw) != rows:
+        raise ValueError(f"Field '{label}' must be a 2D list of shape [{rows}, {cols}]")
+    out = np.empty((rows, cols), dtype=np.float64)
+    for r, row in enumerate(raw):
+        if not isinstance(row, list) or len(row) != cols:
+            raise ValueError(f"Field '{label}' row {r} must be a list of length {cols}")
+        for c, val in enumerate(row):
+            out[r, c] = _parse_json_float(val, f"{label}[{r}][{c}]")
+    return out
 
 
 def _normalize_tol(value: float | Sequence[float]) -> np.ndarray:
@@ -174,6 +223,9 @@ class Trajectory:
     accelerations: np.ndarray
     dt: float | None = None
     spline_order: int = 3
+    joint_names: tuple[str, ...] | None = None
+    robot_name: str | None = None
+    metadata: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.spline_order not in (3, 5):
@@ -212,6 +264,178 @@ class Trajectory:
     def sample_with_jerk(self, t: float | np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Evaluate (position, velocity, acceleration, jerk) at time(s) t via the shared C++ spline evaluator."""
         return self._eval(t, return_jerk=True)
+
+    def to_dict(
+        self,
+        *,
+        joint_names: Sequence[str | JointName] | None = None,
+        robot_name: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Serialize to Gobot `.gtraj.json` Schema v1 dictionary."""
+        times = np.asarray(self.times, dtype=np.float64)
+        positions = np.asarray(self.positions, dtype=np.float64)
+        velocities = np.asarray(self.velocities, dtype=np.float64)
+        accelerations = np.asarray(self.accelerations, dtype=np.float64)
+        if times.ndim != 1 or times.shape[0] < 2:
+            raise ValueError("Trajectory times must be a 1D array of length >= 2")
+        T = int(times.shape[0])
+        if positions.ndim != 2 or positions.shape[0] != T or positions.shape[1] < 1:
+            raise ValueError("Trajectory positions must have shape [T>=2, J>=1]")
+        J = int(positions.shape[1])
+        if velocities.shape != (T, J) or accelerations.shape != (T, J):
+            raise ValueError("Trajectory velocities and accelerations must match positions shape")
+        if (
+            not np.isfinite(times).all()
+            or not np.isfinite(positions).all()
+            or not np.isfinite(velocities).all()
+            or not np.isfinite(accelerations).all()
+        ):
+            raise ValueError("Trajectory arrays must be finite")
+        if not np.all(np.diff(times) > 0.0):
+            raise ValueError("Trajectory timestamps must be strictly increasing")
+        if self.dt is not None and (isinstance(self.dt, bool) or not math.isfinite(self.dt) or self.dt <= 0.0):
+            raise ValueError("Trajectory dt must be None or a finite positive number")
+
+        raw_names = self.joint_names if joint_names is None else joint_names
+        if raw_names is None:
+            raise ValueError("joint_names must be provided when exporting a Trajectory without embedded joint_names")
+        resolved_names = [_normalize_joint_name_str(item) for item in raw_names]
+        if len(resolved_names) != J:
+            raise ValueError(f"joint_names length ({len(resolved_names)}) must match trajectory joint count ({J})")
+        if len(set(resolved_names)) != J:
+            raise ValueError("joint_names must not contain duplicate entries")
+
+        resolved_robot = self.robot_name if robot_name is None else robot_name
+        if resolved_robot is None:
+            prefixes = {n.split("::", 1)[0] for n in resolved_names if "::" in n}
+            resolved_robot = next(iter(prefixes)) if len(prefixes) == 1 else ""
+        if not isinstance(resolved_robot, str):
+            raise ValueError("robot_name must be a string")
+
+        raw_meta = self.metadata if metadata is None else metadata
+        if raw_meta is None:
+            resolved_meta: dict[str, Any] = {}
+        elif isinstance(raw_meta, Mapping):
+            resolved_meta = dict(raw_meta)
+        else:
+            raise ValueError("metadata must be a mapping or None")
+
+        return {
+            "schema_version": TRAJECTORY_SCHEMA_VERSION,
+            "format": TRAJECTORY_FORMAT,
+            "robot_name": resolved_robot,
+            "joint_names": resolved_names,
+            "spline_order": int(self.spline_order),
+            "dt": None if self.dt is None else float(self.dt),
+            "times": [float(t) for t in times.tolist()],
+            "positions": positions.tolist(),
+            "velocities": velocities.tolist(),
+            "accelerations": accelerations.tolist(),
+            "metadata": resolved_meta,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Trajectory:
+        """Deserialize and strictly validate a Gobot `.gtraj.json` Schema v1 dictionary."""
+        if not isinstance(data, Mapping):
+            raise ValueError("Trajectory JSON root must be an object")
+
+        schema_version = data.get("schema_version")
+        if isinstance(schema_version, bool) or not isinstance(schema_version, int) or schema_version != TRAJECTORY_SCHEMA_VERSION:
+            raise ValueError(f"Unsupported or missing schema_version (expected integer {TRAJECTORY_SCHEMA_VERSION})")
+        if data.get("format") != TRAJECTORY_FORMAT:
+            raise ValueError(f"Unsupported or missing format (expected '{TRAJECTORY_FORMAT}')")
+
+        robot_name = data.get("robot_name")
+        if not isinstance(robot_name, str):
+            raise ValueError("Missing or invalid string field 'robot_name'")
+
+        raw_jnames = data.get("joint_names")
+        if not isinstance(raw_jnames, list) or len(raw_jnames) == 0:
+            raise ValueError("Missing or empty list field 'joint_names'")
+        jnames: list[str] = []
+        seen: set[str] = set()
+        for idx, entry in enumerate(raw_jnames):
+            if not isinstance(entry, str) or not entry:
+                raise ValueError(f"joint_names[{idx}] must be a non-empty string")
+            if entry in seen:
+                raise ValueError(f"joint_names contains duplicate entry '{entry}'")
+            seen.add(entry)
+            jnames.append(entry)
+        J = len(jnames)
+
+        spline_order = data.get("spline_order")
+        if isinstance(spline_order, bool) or not isinstance(spline_order, int) or spline_order not in (3, 5):
+            raise ValueError("Field 'spline_order' must be integer 3 or 5")
+
+        if "dt" not in data:
+            raise ValueError("Missing required field 'dt' (number or null)")
+        raw_dt = data["dt"]
+        dt_val: float | None
+        if raw_dt is None:
+            dt_val = None
+        else:
+            dt_val = _parse_json_float(raw_dt, "dt")
+            if dt_val <= 0.0:
+                raise ValueError("Field 'dt' must be null or a finite positive number")
+
+        raw_times = data.get("times")
+        if not isinstance(raw_times, list) or len(raw_times) < 2:
+            raise ValueError("Field 'times' must be a list of at least 2 timestamps")
+        times = np.array([_parse_json_float(v, f"times[{i}]") for i, v in enumerate(raw_times)], dtype=np.float64)
+        if not np.all(np.diff(times) > 0.0):
+            raise ValueError("Field 'times' must be strictly increasing")
+        T = int(times.shape[0])
+
+        positions = _parse_json_matrix(data.get("positions"), T, J, "positions")
+        velocities = _parse_json_matrix(data.get("velocities"), T, J, "velocities")
+        accelerations = _parse_json_matrix(data.get("accelerations"), T, J, "accelerations")
+
+        raw_meta = data.get("metadata")
+        if raw_meta is None:
+            meta: dict[str, Any] = {}
+        elif isinstance(raw_meta, Mapping):
+            meta = dict(raw_meta)
+        else:
+            raise ValueError("Field 'metadata' must be a JSON object or null")
+
+        return cls(
+            times=times,
+            positions=positions,
+            velocities=velocities,
+            accelerations=accelerations,
+            dt=dt_val,
+            spline_order=spline_order,
+            joint_names=tuple(jnames),
+            robot_name=robot_name,
+            metadata=meta,
+        )
+
+    def save_json(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        joint_names: Sequence[str | JointName] | None = None,
+        robot_name: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        indent: int = 2,
+    ) -> Path:
+        """Write this trajectory to a `.gtraj.json` Schema v1 UTF-8 file."""
+        payload = self.to_dict(joint_names=joint_names, robot_name=robot_name, metadata=metadata)
+        text = json.dumps(payload, indent=indent, allow_nan=False) + "\n"
+        out_path = Path(path)
+        if out_path.parent and not out_path.parent.exists():
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text, encoding="utf-8")
+        return out_path
+
+    @classmethod
+    def load_json(cls, path: str | os.PathLike[str]) -> Trajectory:
+        """Read and validate a `.gtraj.json` Schema v1 UTF-8 file."""
+        text = Path(path).read_text(encoding="utf-8")
+        data = json.loads(text, parse_constant=_reject_json_constant)
+        return cls.from_dict(data)
 
 
 @dataclass(frozen=True)

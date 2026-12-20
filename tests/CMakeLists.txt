@@ -220,6 +220,23 @@ gtest_discover_tests(test_motion_planning_session
         EXTRA_ARGS --gtest_color=yes
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 set_target_properties(test_motion_planning_session PROPERTIES FOLDER tests)
+add_executable(test_trajectory_execution_session
+        editor/test_trajectory_execution_session.cpp)
+target_compile_options(test_trajectory_execution_session PUBLIC "${GOBOT_COMPILE_OPTIONS}")
+target_compile_definitions(test_trajectory_execution_session PRIVATE
+        GOBOT_ROOT_DIR="${PROJECT_SOURCE_DIR}")
+target_include_directories(test_trajectory_execution_session PRIVATE
+        ${PROJECT_SOURCE_DIR}/3rdparty/imgui)
+target_link_libraries(test_trajectory_execution_session gtest gmock gobot_editor_runtime imgui)
+if (MSVC)
+    target_link_libraries(test_trajectory_execution_session -Wl,--whole-archive gobot_test_support)
+else ()
+    target_link_libraries(test_trajectory_execution_session -Wl,--no-as-needed gobot_test_support)
+endif ()
+gtest_discover_tests(test_trajectory_execution_session
+        EXTRA_ARGS --gtest_color=yes
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+set_target_properties(test_trajectory_execution_session PROPERTIES FOLDER tests)
 add_executable(test_project_hook_runner
         editor/test_project_hook_runner.cpp)
 target_compile_options(test_project_hook_runner PUBLIC "${GOBOT_COMPILE_OPTIONS}")
@@ -336,6 +353,8 @@ target_compile_definitions(test_python_script_runner PRIVATE
         GOBOT_TEST_PYTHON_EXECUTABLE="${GOBOT_TEST_BASE_PYTHON_EXECUTABLE}")
 add_dependencies(test_python_script_runner gobot_python)
 package_add_test(test_physics_server physics/test_physics_server.cpp)
+target_compile_definitions(test_physics_server PRIVATE
+        GOBOT_ROOT_DIR="${PROJECT_SOURCE_DIR}")
 package_add_test(test_joint_controller physics/test_joint_controller.cpp)
 package_add_test(test_ipc_scene_compiler physics/test_ipc_scene_compiler.cpp)
 

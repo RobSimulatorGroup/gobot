@@ -241,89 +241,28 @@ bool OnlineTrajectoryExecutor::certify_candidate_plan(
         return false;
     }
 
-    const auto& traj = candidate.trajectory;
-    const int T = traj.num_waypoints();
-    if (T < 2 || traj.num_joints() != J || traj.times.size() != T ||
-        traj.velocities.rows() != T || traj.velocities.cols() != J ||
-        traj.accelerations.rows() != T || traj.accelerations.cols() != J) {
-        dr = PlanDiscardReason::CandidateUncertified;
-        msg = "candidate trajectory has invalid shape or joint count";
-        return false;
-    }
-    if (traj.spline_order != config_.spline_order) {
-        dr = PlanDiscardReason::CandidateUncertified;
-        msg = "candidate trajectory spline_order (" + std::to_string(traj.spline_order) +
-              ") does not match executor config (" + std::to_string(config_.spline_order) + ")";
-        return false;
-    }
-    if (!traj.times.allFinite() || !traj.positions.allFinite() ||
-        !traj.velocities.allFinite() || !traj.accelerations.allFinite()) {
-        dr = PlanDiscardReason::CandidateUncertified;
-        msg = "candidate trajectory contains non-finite values";
-        return false;
-    }
-    if (std::abs(traj.times(0)) > 1e-12) {
-        dr = PlanDiscardReason::CandidateUncertified;
-        msg = "candidate trajectory must start at t = 0";
-        return false;
-    }
-    for (int k = 0; k + 1 < T; ++k) {
-        const double h = traj.times(k + 1) - traj.times(k);
-        if (h < 0.0) {
-            dr = PlanDiscardReason::CandidateUncertified;
-            msg = "candidate trajectory timestamps are non-monotonic on segment " + std::to_string(k);
-            return false;
-        }
-        if (h == 0.0) {
-            const bool pos_eq = (traj.positions.row(k + 1) - traj.positions.row(k)).lpNorm<Eigen::Infinity>() == 0.0;
-            const bool vel_eq = (traj.velocities.row(k + 1) - traj.velocities.row(k)).lpNorm<Eigen::Infinity>() <= 1e-9;
-            const bool acc_eq = (traj.spline_order != 5) ||
-                ((traj.accelerations.row(k + 1) - traj.accelerations.row(k)).lpNorm<Eigen::Infinity>() <= 1e-9);
-            if (!pos_eq || !vel_eq || !acc_eq) {
-                dr = PlanDiscardReason::CandidateUncertified;
-                msg = "candidate trajectory has discontinuous zero-duration segment " + std::to_string(k);
-                return false;
-            }
-        }
-    }
+    TrajectoryCertificationOptions cert_opts;
+    cert_opts.allow_zero_duration_segments = true;
+    cert_opts.require_matching_spline_order = true;
+    cert_opts.require_stationary_start = false;
+    cert_opts.require_stationary_goal = config_.stop_at_endpoints;
+    cert_opts.fail_fast = true;
 
-    if (static_cast<int>(active_mask_.size()) == J) {
-        for (int j = 0; j < J; ++j) {
-            if (active_mask_[static_cast<size_t>(j)]) continue;
-            const double ref_q = (expected_q != nullptr) ? (*expected_q)(j) : traj.positions(0, j);
-            if ((traj.positions.col(j).array() - ref_q).abs().maxCoeff() > 1e-9 ||
-                traj.velocities.col(j).lpNorm<Eigen::Infinity>() > 1e-9 ||
-                (traj.spline_order == 5 && traj.accelerations.col(j).lpNorm<Eigen::Infinity>() > 1e-9)) {
-                dr = PlanDiscardReason::CandidateUncertified;
-                msg = "candidate trajectory moved a locked joint";
-                return false;
-            }
-        }
-    }
-
-    if (config_.stop_at_endpoints) {
-        if (traj.velocities.bottomRows<1>().lpNorm<Eigen::Infinity>() > 1e-6 ||
-            (traj.spline_order == 5 &&
-             traj.accelerations.bottomRows<1>().lpNorm<Eigen::Infinity>() > 1e-5)) {
-            dr = PlanDiscardReason::CandidateUncertified;
-            msg = "candidate trajectory failed stop_at_endpoints terminal rest check";
-            return false;
-        }
-    }
-
-    // Re-certify continuous dynamics bounds, joint limits, collision/strict_ccd, and manifold on current snapshot.
+    const auto* mask_ptr = active_mask_.empty() ? nullptr : &active_mask_;
     const auto* mc_ptr = manifold_constraints_.empty() ? nullptr : &manifold_constraints_;
-    const auto vchk = validate_trajectory_on_snapshot(snap, traj, config_, mc_ptr, cancel_flag);
-    if (vchk.cancelled) {
+    const auto cert = certify_trajectory_on_snapshot(
+        snap, candidate.trajectory, config_, mask_ptr, expected_q, mc_ptr, cert_opts, cancel_flag);
+    if (cert.cancelled) {
         dr = PlanDiscardReason::Cancelled;
         msg = "candidate trajectory certification was cancelled";
         return false;
     }
-    if (!vchk.ok) {
+    if (!cert.ok) {
         dr = PlanDiscardReason::CandidateUncertified;
-        msg = "candidate trajectory failed certification: " + vchk.reason;
+        msg = cert.reason.empty() ? "candidate trajectory failed certification" : cert.reason;
         return false;
     }
+    const auto& traj = candidate.trajectory;
 
     if (expected_q != nullptr && expected_dq != nullptr) {
         Eigen::VectorXd p0(J), v0(J), a0(J);
