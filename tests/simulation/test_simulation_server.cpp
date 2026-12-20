@@ -3079,6 +3079,74 @@ TEST(TestSimulationServer, fixed_step_completed_callback_ownership_query_and_pre
     EXPECT_TRUE(server.IsPaused());
     EXPECT_FALSE(server.IsFaulted());
 
+    // Explicit CancelCurrentFixedStep() cancels paused StepOnce() cleanly (returns false, 0 steps)
+    // and cancels Step() without infinite looping even when not pausing.
+    EXPECT_TRUE(server.IsPaused());
+    EXPECT_FALSE(server.StepOnce([&](RealType) { server.CancelCurrentFixedStep(); }));
+    EXPECT_EQ(server.GetFrameCount(), 1u);
+    EXPECT_EQ(server.GetLastStepCount(), 0);
+    EXPECT_FALSE(server.IsFaulted());
+
+    // Normal paused StepOnce() without cancellation still advances 1 step and returns true.
+    EXPECT_TRUE(server.StepOnce([&](RealType) {}));
+    EXPECT_EQ(server.GetFrameCount(), 2u);
+    EXPECT_EQ(server.GetLastStepCount(), 1);
+
+    // Calling CancelCurrentFixedStep() without SetPaused(true) in Step() exits cleanly with 0 steps.
+    server.SetPaused(false);
+    int cancel_calls = 0;
+    EXPECT_EQ(server.Step(0.016, [&](RealType) {
+        ++cancel_calls;
+        server.CancelCurrentFixedStep();
+    }), 0);
+    EXPECT_EQ(cancel_calls, 1);
+    EXPECT_EQ(server.GetFrameCount(), 2u);
+    EXPECT_FALSE(server.IsFaulted());
+
     server.ClearWorld();
+
+    // Async paused RequestStep(): CancelCurrentFixedStep() cancels submission AND discards queued commands.
+    server.SetPaused(true);
+    ASSERT_TRUE(server.SetAsyncSteppingEnabled(true));
+    ASSERT_TRUE(server.BuildWorldFromScene(robot));
+    const auto wait_async_idle = [&]() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (std::chrono::steady_clock::now() < deadline) {
+            server.AdvanceRealtime(0.0);
+            if (server.IsWorldReady() && !server.IsAsyncOperationPending()) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+    ASSERT_TRUE(wait_async_idle());
+    EXPECT_TRUE(server.IsPaused());
+
+    ASSERT_NE(server.GetRuntimeScene(), nullptr);
+    EXPECT_FALSE(server.RequestStep([&](RealType) {
+        EXPECT_TRUE(server.GetRuntimeScene()->SetJointPositionTarget("robot", "joint", 0.77));
+        server.CancelCurrentFixedStep();
+    }));
+    EXPECT_FALSE(server.IsAsyncOperationPending());
+    EXPECT_EQ(server.GetFrameCount(), 0u);
+    EXPECT_FALSE(server.IsFaulted());
+
+    // Next normal paused RequestStep() succeeds and must NOT see the discarded 0.77 position target.
+    EXPECT_TRUE(server.RequestStep([&](RealType) {}));
+    ASSERT_TRUE(wait_async_idle());
+    EXPECT_EQ(server.GetFrameCount(), 1u);
+    const auto frame_after = server.CaptureStateFrame();
+    ASSERT_NE(frame_after, nullptr);
+    ASSERT_EQ(frame_after->state.robots.size(), 1u);
+    ASSERT_EQ(frame_after->state.robots[0].joints.size(), 1u);
+    EXPECT_EQ(frame_after->state.robots[0].joints[0].control_mode, PhysicsJointControlMode::Passive);
+    EXPECT_NEAR(frame_after->state.robots[0].joints[0].target_position, 0.25, 1e-6);
+
+    server.ClearWorld();
+    const auto retire_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (server.IsWorkerRetiring() && std::chrono::steady_clock::now() < retire_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     Object::Delete(robot);
 }

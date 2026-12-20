@@ -1290,22 +1290,18 @@ void TrajectoryExecutionSession::OnFixedStepPre(double fixed_delta) {
     (void)fixed_delta;
     return;
 #else
-    if (state_ != TrajectoryExecutionState::Executing &&
-        state_ != TrajectoryExecutionState::HoldingGoal &&
-        state_ != TrajectoryExecutionState::Aborted) {
+    if (state_ == TrajectoryExecutionState::Idle) {
         return;
     }
     if (!SimulationServer::HasInstance()) {
         return;
     }
     SimulationServer* simulation = SimulationServer::GetInstance();
-    if (state_ == TrajectoryExecutionState::Aborted) {
-        if (simulation->GetSessionClockEpoch() != bound_session_epoch_) {
-            return;
-        }
-        // Defensively keep holding the latched safe pose if the user steps while Aborted.
-        std::string hold_err;
-        (void)SubmitSafeHoldCommands(simulation, abort_hold_q_, &hold_err);
+    if (state_ == TrajectoryExecutionState::Initializing ||
+        state_ == TrajectoryExecutionState::Aborted ||
+        state_ == TrajectoryExecutionState::Faulted) {
+        simulation->CancelCurrentFixedStep();
+        simulation->SetPaused(true);
         return;
     }
 
@@ -1699,6 +1695,7 @@ void TrajectoryExecutionSession::TriggerSafetyAbort(SimulationServer* simulation
         std::string hold_err;
         (void)SubmitSafeHoldCommands(simulation, abort_hold_q_, &hold_err);
         // Immediately halt remaining sync substeps in this frame and prevent next async submission.
+        simulation->CancelCurrentFixedStep();
         simulation->SetPaused(true);
     }
     LOG_WARN("TrajectoryExecutionSession aborted: {}", status_message_);
@@ -1713,6 +1710,7 @@ void TrajectoryExecutionSession::TransitionToFaulted(SimulationServer* simulatio
     status_message_ = std::move(message);
     DetachCompletedCallback(simulation);
     if (simulation != nullptr) {
+        simulation->CancelCurrentFixedStep();
         simulation->SetPaused(true);
     }
     LOG_ERROR("TrajectoryExecutionSession faulted: {}", status_message_);

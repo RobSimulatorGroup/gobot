@@ -1742,10 +1742,11 @@ bool Editor::StepScene() {
             ~PhysicsDispatchGuard() { --depth; }
         } guard(physics_dispatch_depth_);
         stepped = simulation->RequestStep([this](RealType fixed_delta) {
-            if (trajectory_execution_session_ != nullptr) {
+            NotifyScenePlaySessionPhysicsProcess(static_cast<double>(fixed_delta));
+            if (trajectory_execution_session_ != nullptr &&
+                trajectory_execution_session_->IsActive()) {
                 trajectory_execution_session_->OnFixedStepPre(static_cast<double>(fixed_delta));
             }
-            NotifyScenePlaySessionPhysicsProcess(static_cast<double>(fixed_delta));
         });
     }
     if (trajectory_execution_session_ != nullptr) {
@@ -1800,10 +1801,11 @@ int Editor::AdvancePlayPhysics(double delta_time) {
             steps = simulation->AdvanceRealtime(
                     static_cast<RealType>(delta_time),
                     [this](RealType fixed_delta) {
-                        if (trajectory_execution_session_ != nullptr) {
+                        NotifyScenePlaySessionPhysicsProcess(static_cast<double>(fixed_delta));
+                        if (trajectory_execution_session_ != nullptr &&
+                            trajectory_execution_session_->IsActive()) {
                             trajectory_execution_session_->OnFixedStepPre(static_cast<double>(fixed_delta));
                         }
-                        NotifyScenePlaySessionPhysicsProcess(static_cast<double>(fixed_delta));
                     });
         } else {
             steps = simulation->AdvanceRealtime(static_cast<RealType>(delta_time));

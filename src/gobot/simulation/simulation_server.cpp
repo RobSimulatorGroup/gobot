@@ -1007,6 +1007,12 @@ bool SimulationServer::Reset() {
     return true;
 }
 
+void SimulationServer::CancelCurrentFixedStep() {
+    if (pre_step_callback_dispatch_depth_ > 0) {
+        cancel_pending_fixed_step_ = true;
+    }
+}
+
 bool SimulationServer::StepOnce() {
     return StepOnce(FixedStepCallback{});
 }
@@ -1035,6 +1041,10 @@ bool SimulationServer::StepOnce(const FixedStepCallback& fixed_step_callback) {
         if (session_clock_epoch_ == step_epoch) {
             ResetClock();
         }
+        return false;
+    }
+    if (result.cancelled) {
+        last_step_count_ = 0;
         return false;
     }
 
@@ -1112,6 +1122,9 @@ int SimulationServer::Step(RealType delta_time, const FixedStepCallback& fixed_s
                 ResetClock();
             }
             return 0;
+        }
+        if (result.cancelled) {
+            break;
         }
         if (result.advanced) {
             accumulator_ = std::max<RealType>(0.0, accumulator_ - fixed_delta);
@@ -1371,15 +1384,35 @@ bool SimulationServer::RequestStep(const FixedStepCallback& callback) {
         SetLastError("Cannot recursively request a simulation step from inside a fixed-step completed callback.");
         return false;
     }
+    struct PreStepDispatchGuard {
+        int& depth;
+        bool& cancelled;
+        PreStepDispatchGuard(int& d, bool& c) : depth(d), cancelled(c) {
+            ++depth;
+            cancelled = false;
+        }
+        ~PreStepDispatchGuard() {
+            --depth;
+            if (depth == 0) {
+                cancelled = false;
+            }
+        }
+    };
     if (external_driver_.IsValid() && external_driver_->IsAsynchronous()) {
         const auto driver = external_driver_;
         const auto token = external_session_token_;
         const auto epoch = session_clock_epoch_;
+        const bool was_paused = paused_;
         try {
             if (faulted_ || !driver->CanRequestStep() || !EnsureActiveSessionReady()) return false;
-            if (callback) callback(physics_world_settings_.fixed_time_step);
+            bool step_cancelled = false;
+            if (callback) {
+                PreStepDispatchGuard pre_guard(pre_step_callback_dispatch_depth_, cancel_pending_fixed_step_);
+                callback(physics_world_settings_.fixed_time_step);
+                step_cancelled = cancel_pending_fixed_step_;
+            }
             if (!IsExternalSessionCurrent(driver, token) || session_clock_epoch_ != epoch ||
-                faulted_ || !EnsureActiveSessionReady()) {
+                faulted_ || step_cancelled || (!was_paused && paused_) || !EnsureActiveSessionReady()) {
                 return false;
             }
             const bool accepted = driver->Step(physics_world_settings_.fixed_time_step);
@@ -1411,9 +1444,12 @@ bool SimulationServer::RequestStep(const FixedStepCallback& callback) {
     }
     const auto epoch = session_clock_epoch_;
     const bool was_paused = paused_;
+    bool step_cancelled = false;
     if (callback) {
         try {
+            PreStepDispatchGuard pre_guard(pre_step_callback_dispatch_depth_, cancel_pending_fixed_step_);
             callback(physics_world_settings_.fixed_time_step);
+            step_cancelled = cancel_pending_fixed_step_;
         } catch (const std::exception& error) {
             SetLastError(error.what());
             LatchFailure("control callback");
@@ -1425,7 +1461,7 @@ bool SimulationServer::RequestStep(const FixedStepCallback& callback) {
         }
     }
     if (session_clock_epoch_ != epoch || world_.Get() != queued.Get() || faulted_) return false;
-    if (!was_paused && paused_) {
+    if (step_cancelled || (!was_paused && paused_)) {
         queued->DiscardCommands();
         return false;
     }
@@ -1742,12 +1778,30 @@ SimulationServer::FixedStepResult SimulationServer::StepFixed(
     const bool was_paused = paused_;
     if (fixed_step_callback != nullptr) {
         GOBOT_PROFILE_ZONE("SimulationServer::FixedStepCallback");
-        (*fixed_step_callback)(fixed_delta);
+        bool step_cancelled = false;
+        {
+            struct PreStepDispatchGuard {
+                int& depth;
+                bool& cancelled;
+                PreStepDispatchGuard(int& d, bool& c) : depth(d), cancelled(c) {
+                    ++depth;
+                    cancelled = false;
+                }
+                ~PreStepDispatchGuard() {
+                    --depth;
+                    if (depth == 0) {
+                        cancelled = false;
+                    }
+                }
+            } pre_guard(pre_step_callback_dispatch_depth_, cancel_pending_fixed_step_);
+            (*fixed_step_callback)(fixed_delta);
+            step_cancelled = cancel_pending_fixed_step_;
+        }
         if (fail_if_session_changed()) {
             return {.session_changed = true};
         }
-        if (!was_paused && paused_) {
-            return {.succeeded = true, .advanced = false};
+        if (step_cancelled || (!was_paused && paused_)) {
+            return {.succeeded = true, .advanced = false, .cancelled = true};
         }
         if (!EnsureActiveSessionReady() || !scene_sync_ready()) {
             return {};

@@ -139,6 +139,11 @@ public:
 
     bool StepOnce(const FixedStepCallback& fixed_step_callback);
 
+    // Cancels the in-progress fixed step when invoked from inside a pre-step FixedStepCallback
+    // (sync StepOnce/Step or async RequestStep/AdvanceRealtime), including paused single-step calls.
+    // Has no effect when called outside a pre-step callback.
+    void CancelCurrentFixedStep();
+
     // Owner-thread post-step notification invoked once after every completed physics
     // fixed step (sync StepOnce/Step, async PollWorker/PollExternalWorker) after the
     // state frame is published and before any next step is submitted.
@@ -200,6 +205,7 @@ private:
     struct FixedStepResult {
         bool succeeded{false};
         bool advanced{false};
+        bool cancelled{false};
         bool session_changed{false};
         bool post_step_session_changed{false};
     };
@@ -290,6 +296,8 @@ private:
     FixedStepCompletedCallbackId fixed_step_completed_callback_id_{0};
     FixedStepCompletedCallbackId next_fixed_step_completed_callback_id_{1};
     std::optional<std::uint64_t> fixed_step_completed_bound_epoch_;
+    int pre_step_callback_dispatch_depth_{0};
+    bool cancel_pending_fixed_step_{false};
     int completed_callback_dispatch_depth_{0};
 };
 

@@ -38,12 +38,29 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace gobot {
 namespace {
+
+class TrajectoryPhysicsProcessProbeNode : public Node {
+    GOBCLASS(TrajectoryPhysicsProcessProbeNode, Node)
+public:
+    int physics_calls{0};
+    std::function<void()> on_physics_process;
+
+    void NotificationCallBack(NotificationType notification) {
+        if (notification == NotificationType::PhysicsProcess) {
+            ++physics_calls;
+            if (on_physics_process) {
+                on_physics_process();
+            }
+        }
+    }
+};
 
 void EnsureSceneInitialized() {
     static const bool initialized = [] {
@@ -1218,6 +1235,214 @@ TEST(TestTrajectoryExecutionSession, ExternalResetAndFixedTimeStepChangeFaultBef
         EXPECT_FALSE(physics_panel->IsFixedTimeStepLocked());
 
         Object::Delete(physics_panel);
+    }
+}
+
+TEST(TestTrajectoryExecutionSession, RuntimePhysicsProcessMutationsCancelCurrentStepWithZeroLeak) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    enum class ProbeMutation {
+        ClearCallback,
+        ReplaceCallback,
+        ChangeFixedDt,
+    };
+    struct ProbeCase {
+        ProbeMutation mutation;
+        bool async_mode;
+        bool single_step;
+        const char* label;
+    };
+
+    const std::vector<ProbeCase> cases = {
+            {ProbeMutation::ClearCallback, false, false, "clear_cb_sync_realtime"},
+            {ProbeMutation::ClearCallback, true, false, "clear_cb_async_realtime"},
+            {ProbeMutation::ClearCallback, false, true, "clear_cb_sync_single_step"},
+            {ProbeMutation::ClearCallback, true, true, "clear_cb_async_single_step"},
+            {ProbeMutation::ReplaceCallback, false, true, "replace_cb_sync_single_step"},
+            {ProbeMutation::ReplaceCallback, true, true, "replace_cb_async_single_step"},
+            {ProbeMutation::ChangeFixedDt, false, false, "change_dt_sync_realtime"},
+            {ProbeMutation::ChangeFixedDt, true, false, "change_dt_async_realtime"},
+            {ProbeMutation::ChangeFixedDt, false, true, "change_dt_sync_single_step"},
+            {ProbeMutation::ChangeFixedDt, true, true, "change_dt_async_single_step"},
+    };
+
+    for (const ProbeCase& tc : cases) {
+        SCOPED_TRACE(tc.label);
+        HeadlessEditorHarness h(tc.async_mode);
+        Node3D* edited_root = h.editor->GetEditedSceneRoot();
+        Robot3D* arm = BuildTwoDofArm("ProbeArm", JointDriveMode::Passive);
+        edited_root->AddChild(arm);
+        h.editor->ClearSceneDirty();
+
+        MotionPlanningSession* planning = h.editor->GetMotionPlanningSession();
+        TrajectoryExecutionSession* exec = h.editor->GetTrajectoryExecutionSession();
+
+        MotionPlanningConfig plan_cfg = planning->GetConfig();
+        plan_cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+                                   ? MotionPlanningRetimer::Toppra
+                                   : MotionPlanningRetimer::Builtin;
+        plan_cfg.spline_order = 3;
+        plan_cfg.waypoints = 8;
+
+        Eigen::VectorXd q_start(2);
+        q_start << 0.15, -0.25;
+        Eigen::VectorXd q_goal(2);
+        q_goal << -0.35, 0.45;
+        ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg))
+                << planning->GetDiagnostics().status_message;
+
+        TrajectoryExecutionConfig exec_cfg;
+        exec_cfg.fixed_time_step = 0.002;
+        exec_cfg.reset_robot_to_start = true;
+        exec_cfg.start_paused = tc.single_step;
+        exec_cfg.compensate_bias = true;
+        exec->SetConfig(exec_cfg);
+
+        ASSERT_TRUE(exec->Start(h.editor, planning)) << exec->GetLastError();
+        if (tc.async_mode) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (exec->IsInitializing() && std::chrono::steady_clock::now() < deadline) {
+                h.editor->AdvancePlayPhysics(0.0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            ASSERT_EQ(exec->GetState(), TrajectoryExecutionState::Executing) << exec->GetStatusMessage();
+            while (h.simulation.IsAsyncOperationPending() && std::chrono::steady_clock::now() < deadline) {
+                h.editor->AdvancePlayPhysics(0.0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        } else {
+            ASSERT_EQ(exec->GetState(), TrajectoryExecutionState::Executing);
+        }
+
+        Node* runtime_root = h.editor->GetActiveSceneRoot();
+        ASSERT_NE(runtime_root, nullptr);
+        auto* probe = Object::New<TrajectoryPhysicsProcessProbeNode>();
+        probe->SetName("RuntimeMutationProbe");
+        probe->SetPhysicsProcess(true);
+        int external_cb_calls = 0;
+        probe->on_physics_process = [&]() {
+            if (auto* rt_scene = h.simulation.GetRuntimeScene(); rt_scene != nullptr && rt_scene->IsValid()) {
+                // Queue a rogue command before mutating to ensure async DiscardCommands drops it cleanly.
+                (void)rt_scene->SetJointPositionTarget("ProbeArm", "joint1", 1.23);
+            }
+            switch (tc.mutation) {
+                case ProbeMutation::ClearCallback:
+                    h.simulation.ClearFixedStepCompletedCallback();
+                    break;
+                case ProbeMutation::ReplaceCallback:
+                    h.simulation.SetFixedStepCompletedCallback(
+                            [&](const std::shared_ptr<const SimulationStateFrame>&) { ++external_cb_calls; });
+                    break;
+                case ProbeMutation::ChangeFixedDt:
+                    h.simulation.SetFixedTimeStep(0.020);
+                    break;
+            }
+        };
+        runtime_root->AddChild(probe);
+
+        const std::uint64_t frames_before = h.simulation.GetFrameCount();
+        const std::uint64_t exec_steps_before = exec->GetStats().executed_steps;
+
+        if (tc.single_step) {
+            EXPECT_FALSE(h.editor->StepScene());
+        } else {
+            EXPECT_EQ(h.editor->AdvancePlayPhysics(0.016), 0);
+        }
+        // Drain any accidental background work in async mode to prove 0 steps were submitted.
+        if (tc.async_mode) {
+            for (int i = 0; i < 10; ++i) {
+                EXPECT_EQ(h.editor->AdvancePlayPhysics(0.0), 0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            EXPECT_FALSE(h.simulation.IsAsyncOperationPending());
+        }
+
+        EXPECT_EQ(probe->physics_calls, 1);
+        EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Faulted);
+        EXPECT_EQ(exec->GetAbortReason(), TrajectoryExecutionAbortReason::ExternalSessionInterrupted);
+        EXPECT_TRUE(h.simulation.IsPaused());
+        EXPECT_FALSE(h.simulation.IsFaulted());
+        EXPECT_EQ(h.simulation.GetFrameCount(), frames_before);
+        EXPECT_EQ(exec->GetStats().executed_steps, exec_steps_before);
+        EXPECT_DOUBLE_EQ(exec->GetStats().commanded_time_s, 0.0);
+        EXPECT_EQ(external_cb_calls, 0);
+
+        ASSERT_TRUE(exec->Stop());
+        WaitForWorkerRetire(h.simulation);
+        EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+        EXPECT_NEAR(h.simulation.GetFixedTimeStep(), 1.0 / 60.0, 1e-9);
+    }
+
+    // Verify normal paused single-step with a benign runtime PhysicsProcess node still advances 1 step.
+    for (const bool async_mode : {false, true}) {
+        SCOPED_TRACE(fmt::format("benign_paused_single_step async={}", async_mode));
+        HeadlessEditorHarness h(async_mode);
+        Node3D* edited_root = h.editor->GetEditedSceneRoot();
+        Robot3D* arm = BuildTwoDofArm("BenignStepArm", JointDriveMode::Passive);
+        edited_root->AddChild(arm);
+        h.editor->ClearSceneDirty();
+
+        MotionPlanningSession* planning = h.editor->GetMotionPlanningSession();
+        TrajectoryExecutionSession* exec = h.editor->GetTrajectoryExecutionSession();
+
+        MotionPlanningConfig plan_cfg = planning->GetConfig();
+        plan_cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+                                   ? MotionPlanningRetimer::Toppra
+                                   : MotionPlanningRetimer::Builtin;
+        plan_cfg.spline_order = 3;
+        plan_cfg.waypoints = 8;
+
+        Eigen::VectorXd q_start(2);
+        q_start << 0.15, -0.25;
+        Eigen::VectorXd q_goal(2);
+        q_goal << -0.35, 0.45;
+        ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg));
+
+        TrajectoryExecutionConfig exec_cfg;
+        exec_cfg.fixed_time_step = 0.002;
+        exec_cfg.reset_robot_to_start = true;
+        exec_cfg.start_paused = true;
+        exec_cfg.compensate_bias = true;
+        exec->SetConfig(exec_cfg);
+
+        ASSERT_TRUE(exec->Start(h.editor, planning)) << exec->GetLastError();
+        if (async_mode) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (exec->IsInitializing() && std::chrono::steady_clock::now() < deadline) {
+                h.editor->AdvancePlayPhysics(0.0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            ASSERT_EQ(exec->GetState(), TrajectoryExecutionState::Executing);
+        }
+
+        Node* runtime_root = h.editor->GetActiveSceneRoot();
+        ASSERT_NE(runtime_root, nullptr);
+        auto* probe = Object::New<TrajectoryPhysicsProcessProbeNode>();
+        probe->SetName("BenignProbe");
+        probe->SetPhysicsProcess(true);
+        runtime_root->AddChild(probe);
+
+        EXPECT_TRUE(h.simulation.IsPaused());
+        EXPECT_TRUE(h.editor->StepScene());
+        if (async_mode) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while ((h.simulation.IsAsyncOperationPending() || exec->GetStats().executed_steps < 1u) &&
+                   std::chrono::steady_clock::now() < deadline) {
+                h.editor->AdvancePlayPhysics(0.0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        EXPECT_EQ(probe->physics_calls, 1);
+        EXPECT_EQ(h.simulation.GetFrameCount(), 1u);
+        EXPECT_EQ(exec->GetStats().executed_steps, 1u);
+        EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Executing);
+        EXPECT_TRUE(h.simulation.IsPaused());
+
+        ASSERT_TRUE(exec->Stop());
+        WaitForWorkerRetire(h.simulation);
+        EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
     }
 }
 
