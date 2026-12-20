@@ -114,6 +114,85 @@ void RegisterManualAppContextBindings(py::module_& module) {
                                            &context,
                                            SceneEpochForContext(&context));
             })
+            .def("groups", [](EngineContext& context) -> std::vector<std::string> {
+                Node* root = SceneRootForContext(context);
+                if (root == nullptr) {
+                    return {};
+                }
+                if (const SceneTree* tree = root->GetTree(); tree != nullptr) {
+                    return tree->GetGroupNames(root);
+                }
+                std::vector<std::string> names;
+                std::vector<const Node*> stack;
+                stack.push_back(root);
+                while (!stack.empty()) {
+                    const Node* cursor = stack.back();
+                    stack.pop_back();
+                    if (cursor == nullptr) {
+                        continue;
+                    }
+                    for (const std::string& group : cursor->GetGroups()) {
+                        names.push_back(group);
+                    }
+                    const std::size_t child_count = cursor->GetChildCount();
+                    for (std::size_t i = child_count; i > 0; --i) {
+                        stack.push_back(cursor->GetChild(static_cast<int>(i - 1)));
+                    }
+                }
+                std::sort(names.begin(), names.end());
+                names.erase(std::unique(names.begin(), names.end()), names.end());
+                return names;
+            })
+            .def("has_group", [](EngineContext& context, const py::str& group_obj) -> bool {
+                Node* root = SceneRootForContext(context);
+                if (root == nullptr) {
+                    return false;
+                }
+                const std::string group = py::cast<std::string>(group_obj);
+                if (const SceneTree* tree = root->GetTree(); tree != nullptr) {
+                    return tree->HasGroup(group, root);
+                }
+                return !root->FindNodesInGroup(group).empty();
+            }, py::arg("group"))
+            .def("nodes_in_group", [](EngineContext& context, const py::str& group_obj) -> py::list {
+                py::list results;
+                Node* root = SceneRootForContext(context);
+                if (root == nullptr) {
+                    return results;
+                }
+                const std::string group = py::cast<std::string>(group_obj);
+                const std::vector<Node*> matched =
+                        root->GetTree() != nullptr
+                                ? root->GetTree()->GetNodesInGroup(group, root)
+                                : root->FindNodesInGroup(group);
+                const std::uint64_t epoch = SceneEpochForContext(&context);
+                for (Node* node : matched) {
+                    results.append(MakeTypedNodeObject(node, PyNodeOwnership::Borrowed, &context, epoch));
+                }
+                return results;
+            }, py::arg("group"))
+            .def("nodes_by_type",
+                 [](EngineContext& context, const py::str& type_name_obj, bool include_derived) -> py::list {
+                     py::list results;
+                     Node* root = SceneRootForContext(context);
+                     if (root == nullptr) {
+                         return results;
+                     }
+                     const std::string type_name = py::cast<std::string>(type_name_obj);
+                     const NodeTypeMatchMode match_mode =
+                             include_derived ? NodeTypeMatchMode::IncludeDerived : NodeTypeMatchMode::ExactOnly;
+                     const std::vector<Node*> matched =
+                             root->GetTree() != nullptr
+                                     ? root->GetTree()->GetNodesByType(type_name, root, match_mode)
+                                     : root->FindNodesByType(type_name, match_mode);
+                     const std::uint64_t epoch = SceneEpochForContext(&context);
+                     for (Node* node : matched) {
+                         results.append(MakeTypedNodeObject(node, PyNodeOwnership::Borrowed, &context, epoch));
+                     }
+                     return results;
+                 },
+                 py::arg("type_name"),
+                 py::arg("include_derived") = true)
             .def_property_readonly("input", [](EngineContext&) -> Input* {
                 return Input::GetInstanceOrNull();
             }, py::return_value_policy::reference)

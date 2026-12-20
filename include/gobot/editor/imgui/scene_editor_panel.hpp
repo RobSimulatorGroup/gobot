@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "gobot/core/object_id.hpp"
@@ -70,6 +71,18 @@ struct SceneTreeRowLayoutInput {
     std::vector<float> badge_widths;
 };
 
+struct SceneTreeFilterPlan {
+    enum class Mode {
+        All,
+        NameSubstring,
+        Group,
+        Type,
+    };
+
+    Mode mode{Mode::All};
+    std::string argument;
+};
+
 struct SceneTreeRowLayout {
     float script_button_x{0.0f};
     float open_instance_button_x{0.0f};
@@ -116,7 +129,14 @@ public:
 
     [[nodiscard]] bool HasTransientNodeReferences() const;
 
-    static bool NodeOrDescendantMatchesFilter(const Node* node, std::string_view filter_query);
+    static SceneTreeFilterPlan ParseFilterQuery(std::string_view filter_query);
+
+    static std::vector<Node*> CollectDirectFilterMatches(const Node* scene_root,
+                                                         std::string_view filter_query);
+
+    static bool NodeOrDescendantMatchesFilter(const Node* node,
+                                              std::string_view filter_query,
+                                              const Node* scope_root = nullptr);
 
     static SceneTreeNodeDisplayInfo DescribeNode(const Node* node, const Node* scene_root);
 
@@ -241,6 +261,9 @@ private:
     std::vector<ObjectID> visible_row_ids_;
     std::unordered_map<ObjectID, RowRect> last_row_rects_;
     std::unordered_map<ObjectID, SceneTreeRowLayout> last_row_layouts_;
+    SceneTreeFilterPlan active_filter_plan_{};
+    std::unordered_set<ObjectID> active_filter_direct_match_ids_;
+    std::unordered_set<ObjectID> active_filter_visible_ids_;
     bool node_context_popup_open_{false};
 
 };

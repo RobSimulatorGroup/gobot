@@ -23,6 +23,7 @@
 #include <gobot/scene/joint_3d.hpp>
 #include <gobot/scene/light_3d.hpp>
 #include <gobot/scene/scene_command.hpp>
+#include <gobot/scene/scene_tree.hpp>
 #include <gobot/scene/resources/cylinder_shape_3d.hpp>
 #include <gobot/scene/resources/joint_actuator_config.hpp>
 #include <gobot/scene/resources/physics_material_3d.hpp>
@@ -9177,5 +9178,597 @@ TEST_F(TestResourceFormatScene, p22_12_replace_validates_staged_instance_state_a
         EXPECT_TRUE(tip->GetPosition().isApprox(Vector3(4.0, 5.0, 6.0), CMP_EPSILON));
         EXPECT_TRUE(sensor->GetPosition().isApprox(Vector3(7.0, 8.0, 9.0), CMP_EPSILON));
         Object::Delete(inst);
+    }
+}
+
+TEST_F(TestResourceFormatScene, p3_2b_groups_persistence_backward_compat_and_byte_identical_empty) {
+    using namespace gobot;
+
+    // 1. RTTR default construction for std::vector<std::string> succeeds cleanly.
+    const Variant constructed = Type::get<std::vector<std::string>>().create();
+    ASSERT_TRUE(constructed.is_valid());
+    EXPECT_TRUE(constructed.is_sequential_container());
+    EXPECT_TRUE(constructed.is_type<std::vector<std::string>>());
+
+    // 2. Legacy v1 .jscn without any "groups" field loads cleanly with empty groups.
+    const std::string legacy_path = "res://p3_2b_legacy_no_groups.jscn";
+    {
+        const std::string legacy_text = R"JSON({
+    "__VERSION__": 1,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {
+            "type": "Node3D",
+            "name": "LegacyRoot",
+            "parent": -1,
+            "properties": {}
+        },
+        {
+            "type": "Node3D",
+            "name": "LegacyChild",
+            "parent": 0,
+            "properties": {}
+        }
+    ]
+})JSON";
+        std::ofstream out(project_settings.GlobalizePath(legacy_path), std::ios::binary | std::ios::trunc);
+        out << legacy_text;
+    }
+    {
+        auto loaded = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(legacy_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(loaded.IsValid());
+        Node* inst = loaded->Instantiate();
+        ASSERT_NE(inst, nullptr);
+        EXPECT_TRUE(inst->GetGroups().empty());
+        EXPECT_TRUE(inst->GetPersistentGroups().empty());
+        Node* child = inst->GetNodeOrNull(NodePath("LegacyChild"));
+        ASSERT_NE(child, nullptr);
+        EXPECT_TRUE(child->GetGroups().empty());
+        Object::Delete(inst);
+    }
+
+    // 3. Groupless scene and runtime-group-only scene produce byte-identical .jscn with no "groups" key.
+    const std::string empty_a_path = "res://p3_2b_empty_a.jscn";
+    const std::string empty_b_path = "res://p3_2b_empty_b.jscn";
+    auto read_bytes = [&](const std::string& res_path) -> std::string {
+        std::ifstream in(project_settings.GlobalizePath(res_path), std::ios::binary);
+        return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    };
+    {
+        auto* root = Object::New<Node3D>();
+        root->SetName("PlainWorld");
+        auto* child = Object::New<Node3D>();
+        child->SetName("Actor");
+        root->AddChild(child);
+
+        auto packed_a = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_a->Pack(root));
+        ASSERT_TRUE(ResourceSaver::Save(packed_a, empty_a_path));
+
+        // Add ONLY runtime groups; disk serialization must remain byte-identical with no "groups" key.
+        root->AddToGroup("runtime_root", false);
+        child->AddToGroup("runtime_actor", false);
+        auto packed_b = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_b->Pack(root));
+        ASSERT_TRUE(ResourceSaver::Save(packed_b, empty_b_path));
+        Object::Delete(root);
+
+        const std::string bytes_a = read_bytes(empty_a_path);
+        const std::string bytes_b = read_bytes(empty_b_path);
+        EXPECT_EQ(bytes_a, bytes_b);
+        const Json parsed_b = Json::parse(bytes_b);
+        EXPECT_FALSE(parsed_b["__NODES__"][0]["properties"].contains("groups"));
+        EXPECT_FALSE(parsed_b["__NODES__"][1]["properties"].contains("groups"));
+    }
+
+    // 4. Persistent groups round-trip sorted/deduped with UTF-8; runtime groups are never serialized.
+    const std::string grouped_path = "res://p3_2b_grouped.jscn";
+    {
+        auto* root = Object::New<Node3D>();
+        root->SetName("World");
+        auto* actor = Object::New<Node3D>();
+        actor->SetName("Actor");
+        ASSERT_TRUE(actor->AddToGroup("zeta", true));
+        ASSERT_TRUE(actor->AddToGroup("正常", true));
+        ASSERT_TRUE(actor->AddToGroup("alpha", true));
+        ASSERT_TRUE(actor->AddToGroup("alpha", false));      // dual flag: persists once
+        ASSERT_TRUE(actor->AddToGroup("transient_rt", false)); // runtime-only: must not save
+        root->AddChild(actor);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        ASSERT_TRUE(ResourceSaver::Save(packed, grouped_path));
+        Object::Delete(root);
+
+        const Json saved = LoadJsonFile(project_settings.GlobalizePath(grouped_path));
+        EXPECT_FALSE(saved["__NODES__"][0]["properties"].contains("groups"));
+        ASSERT_TRUE(saved["__NODES__"][1]["properties"].contains("groups"));
+        EXPECT_EQ(saved["__NODES__"][1]["properties"]["groups"],
+                  Json::array({"alpha", "zeta", "正常"}));
+
+        auto reloaded = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(grouped_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(reloaded.IsValid());
+        auto* tree = Object::New<SceneTree>();
+        tree->Initialize();
+        Node* inst = reloaded->Instantiate();
+        ASSERT_NE(inst, nullptr);
+        tree->GetRoot()->AddChild(inst);
+
+        Node* inst_actor = inst->GetNodeOrNull(NodePath("Actor"));
+        ASSERT_NE(inst_actor, nullptr);
+        EXPECT_EQ(inst_actor->GetPersistentGroups(), (std::vector<std::string>{"alpha", "zeta", "正常"}));
+        EXPECT_EQ(inst_actor->GetGroups(), (std::vector<std::string>{"alpha", "zeta", "正常"}));
+        EXPECT_FALSE(inst_actor->IsInRuntimeGroup("alpha"));
+        EXPECT_FALSE(inst_actor->IsInGroup("transient_rt"));
+        EXPECT_EQ(tree->GetNodesInGroup("正常"), (std::vector<Node*>{inst_actor}));
+
+        tree->Finalize();
+        Object::Delete(tree);
+    }
+
+    // 5. Hand-edited .jscn with unsorted/duplicate groups canonicalizes on load.
+    const std::string uncanon_path = "res://p3_2b_uncanonicalized.jscn";
+    {
+        const std::string uncanon_text = R"JSON({
+    "__VERSION__": 1,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {
+            "type": "Node3D",
+            "name": "UncanonRoot",
+            "parent": -1,
+            "properties": {
+                "groups": ["zeta", "alpha", "zeta", "mid"]
+            }
+        }
+    ]
+})JSON";
+        std::ofstream out(project_settings.GlobalizePath(uncanon_path), std::ios::binary | std::ios::trunc);
+        out << uncanon_text;
+    }
+    {
+        auto loaded = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(uncanon_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(loaded.IsValid());
+        const SceneState::NodeData* root_data = loaded->GetState()->GetNodeData(0);
+        ASSERT_NE(root_data, nullptr);
+        bool found_groups = false;
+        for (const auto& prop : root_data->properties) {
+            if (prop.name == "groups") {
+                found_groups = true;
+                EXPECT_EQ(prop.value.get_value<std::vector<std::string>>(),
+                          (std::vector<std::string>{"alpha", "mid", "zeta"}));
+            }
+        }
+        EXPECT_TRUE(found_groups);
+        Node* inst = loaded->Instantiate();
+        ASSERT_NE(inst, nullptr);
+        EXPECT_EQ(inst->GetPersistentGroups(), (std::vector<std::string>{"alpha", "mid", "zeta"}));
+        Object::Delete(inst);
+    }
+}
+
+TEST_F(TestResourceFormatScene, p3_2b_groups_validation_rejects_malformed_json_and_preserves_atomicity) {
+    using namespace gobot;
+
+    // 1. Seed a valid cached PackedScene so we can verify atomic reload failure.
+    const std::string scene_path = "res://p3_2b_valid_atomic.jscn";
+    {
+        auto* root = Object::New<Node3D>();
+        root->SetName("ValidRoot");
+        ASSERT_TRUE(root->AddToGroup("baseline", true));
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        ASSERT_TRUE(ResourceSaver::Save(packed, scene_path));
+        Object::Delete(root);
+    }
+    auto cached_valid = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(cached_valid.IsValid());
+    const SceneState* state_before = cached_valid->GetState().Get();
+
+    const std::vector<Json> invalid_group_payloads = {
+            Json("robots"),
+            Json(nullptr),
+            Json(42),
+            Json::object(),
+            Json::array({123}),
+            Json::array({"ok", nullptr}),
+            Json::array({"ok", true}),
+            Json::array({"ok", ""}),
+            Json::array({"ok", " leading"}),
+            Json::array({"ok", "trailing "}),
+            Json::array({"ok", "bad\nname"}),
+            Json::array({"ok", "bad\x7fname"}),
+            Json::array({"ok", std::string(Node::kMaxGroupNameLength + 1, 'a')}),
+    };
+
+    LOG_OFF;
+    for (const Json& bad_payload : invalid_group_payloads) {
+        Json doc = {
+                {"__VERSION__", 1},
+                {"__META_TYPE__", "SCENE"},
+                {"__TYPE__", "PackedScene"},
+                {"__EXT_RESOURCES__", Json::array()},
+                {"__SUB_RESOURCES__", Json::array()},
+                {"__NODES__",
+                 Json::array({
+                         {
+                                 {"type", "Node3D"},
+                                 {"name", "BadRoot"},
+                                 {"parent", -1},
+                                 {"properties", {{"groups", bad_payload}}},
+                         },
+                 })},
+        };
+
+        std::string validation_error;
+        EXPECT_FALSE(ValidateSceneDocument(doc, scene_path, nullptr, &validation_error))
+                << "Expected validation failure for payload: " << bad_payload.dump();
+        EXPECT_FALSE(validation_error.empty());
+
+        std::ofstream out(project_settings.GlobalizePath(scene_path), std::ios::binary | std::ios::trunc);
+        out << doc.dump(2);
+        out.close();
+
+        auto failed_reload = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(scene_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+        EXPECT_FALSE(failed_reload.IsValid())
+                << "Expected ResourceLoader::Load failure for payload: " << bad_payload.dump();
+        // Atomic CacheMode::Replace: cached scene remains untouched!
+        EXPECT_EQ(cached_valid->GetState().Get(), state_before);
+        EXPECT_EQ(cached_valid->GetState()->GetNodeData(0)->name, "ValidRoot");
+    }
+
+    // Raw invalid UTF-8 bytes in JSON file must also be rejected atomically.
+    {
+        std::ofstream out(project_settings.GlobalizePath(scene_path), std::ios::binary | std::ios::trunc);
+        out << "{\"__VERSION__\":1,\"__META_TYPE__\":\"SCENE\",\"__TYPE__\":\"PackedScene\","
+               "\"__EXT_RESOURCES__\":[],\"__SUB_RESOURCES__\":[],"
+               "\"__NODES__\":[{\"type\":\"Node3D\",\"name\":\"Utf8Bad\",\"parent\":-1,"
+               "\"properties\":{\"groups\":[\"\xFF\"]}}]}";
+        out.close();
+        EXPECT_FALSE(ResourceLoader::Load(scene_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace).IsValid());
+        EXPECT_EQ(cached_valid->GetState().Get(), state_before);
+    }
+
+    // 2. Programmatically invalid SceneState: atomic Save refuses to clobber existing file, Instantiate fails cleanly.
+    const std::string atomic_save_path = "res://p3_2b_atomic_save_target.jscn";
+    {
+        auto* good = Object::New<Node3D>();
+        good->SetName("GoodOnDisk");
+        ASSERT_TRUE(good->AddToGroup("safe", true));
+        auto good_packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(good_packed->Pack(good));
+        ASSERT_TRUE(ResourceSaver::Save(good_packed, atomic_save_path));
+        Object::Delete(good);
+
+        std::ifstream in_before(project_settings.GlobalizePath(atomic_save_path), std::ios::binary);
+        const std::string bytes_before((std::istreambuf_iterator<char>(in_before)), std::istreambuf_iterator<char>());
+
+        auto bad_state = Ref<SceneState>(Object::New<SceneState>());
+        SceneState::NodeData bad_node;
+        bad_node.type = "Node3D";
+        bad_node.name = "BadProgrammatic";
+        bad_node.parent = -1;
+        bad_node.properties.push_back({"groups", Variant(std::vector<std::string>{"ok", " bad"})});
+        bad_state->AddNode(bad_node);
+
+        auto bad_packed = MakeRef<PackedScene>();
+        bad_packed->SetState(bad_state);
+        EXPECT_FALSE(ResourceSaver::Save(bad_packed, atomic_save_path));
+        EXPECT_EQ(bad_packed->Instantiate(), nullptr);
+
+        std::ifstream in_after(project_settings.GlobalizePath(atomic_save_path), std::ios::binary);
+        const std::string bytes_after((std::istreambuf_iterator<char>(in_after)), std::istreambuf_iterator<char>());
+        EXPECT_EQ(bytes_before, bytes_after);
+    }
+
+    // 3. Invalid "groups" inside scene instance "overrides" is marked Rejected without mutating inherited groups.
+    const std::string prefab_path = "res://p3_2b_rejected_override_prefab.jscn";
+    const std::string host_path = "res://p3_2b_rejected_override_host.jscn";
+    {
+        auto* prefab = Object::New<Node3D>();
+        prefab->SetName("Bot");
+        auto* arm = Object::New<Node3D>();
+        arm->SetName("Arm");
+        ASSERT_TRUE(arm->AddToGroup("manipulator", true));
+        auto* hand = Object::New<Node3D>();
+        hand->SetName("Hand");
+        ASSERT_TRUE(hand->AddToGroup("end_effector", true));
+        prefab->AddChild(arm);
+        prefab->AddChild(hand);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(prefab));
+        ASSERT_TRUE(ResourceSaver::Save(packed, prefab_path));
+        Object::Delete(prefab);
+    }
+    {
+        const std::string host_text = R"JSON({
+    "__VERSION__": 1,
+    "__META_TYPE__": "SCENE",
+    "__TYPE__": "PackedScene",
+    "__EXT_RESOURCES__": [
+        {"__ID__": "1_bot", "__PATH__": "res://p3_2b_rejected_override_prefab.jscn", "__TYPE__": "PackedScene"}
+    ],
+    "__SUB_RESOURCES__": [],
+    "__NODES__": [
+        {"type": "Node3D", "name": "World", "parent": -1, "properties": {}},
+        {
+            "type": "Node3D",
+            "name": "BotInst",
+            "parent": 0,
+            "instance": "ExtResource(1_bot)",
+            "overrides": {
+                "Arm": {"groups": [123]},
+                "Hand": {"groups": ["ok", " bad"]}
+            }
+        }
+    ]
+})JSON";
+        std::ofstream out(project_settings.GlobalizePath(host_path), std::ios::binary | std::ios::trunc);
+        out << host_text;
+    }
+    auto host_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(host_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    LOG_ON;
+    ASSERT_TRUE(host_scene.IsValid());
+    Node* world = host_scene->Instantiate();
+    ASSERT_NE(world, nullptr);
+    Node* bot_inst = world->GetNodeOrNull(NodePath("BotInst"));
+    Node* arm = world->GetNodeOrNull(NodePath("BotInst/Arm"));
+    Node* hand = world->GetNodeOrNull(NodePath("BotInst/Hand"));
+    ASSERT_NE(bot_inst, nullptr);
+    ASSERT_NE(arm, nullptr);
+    ASSERT_NE(hand, nullptr);
+
+    // Inherited groups remain completely intact (atomic: "ok" was NOT partially applied to Hand!).
+    EXPECT_EQ(arm->GetPersistentGroups(), (std::vector<std::string>{"manipulator"}));
+    EXPECT_EQ(hand->GetPersistentGroups(), (std::vector<std::string>{"end_effector"}));
+
+    PropertyOverride arm_rec;
+    ASSERT_TRUE(bot_inst->TryGetPropertyOverrideRecord(NodePath("Arm"), "groups", &arm_rec));
+    EXPECT_EQ(arm_rec.status, PropertyOverrideStatus::Rejected);
+    ASSERT_TRUE(arm_rec.raw_json.has_value());
+    EXPECT_EQ(*arm_rec.raw_json, Json::array({123}));
+
+    PropertyOverride hand_rec;
+    ASSERT_TRUE(bot_inst->TryGetPropertyOverrideRecord(NodePath("Hand"), "groups", &hand_rec));
+    EXPECT_EQ(hand_rec.status, PropertyOverrideStatus::Rejected);
+    Object::Delete(world);
+}
+
+TEST_F(TestResourceFormatScene, p3_2b_groups_instance_inheritance_overrides_explicit_empty_and_source_propagation) {
+    using namespace gobot;
+
+    const std::string robot_path = "res://p3_2b_robot.jscn";
+    const std::string squad_path = "res://p3_2b_squad.jscn";
+    const std::string world_path = "res://p3_2b_world.jscn";
+    const std::string flattened_path = "res://p3_2b_world_flattened.jscn";
+
+    // 1. Author source prefab robot.jscn.
+    {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("Robot");
+        ASSERT_TRUE(robot->AddToGroup("robots", true));
+        auto* arm = Object::New<Link3D>();
+        arm->SetName("Arm");
+        ASSERT_TRUE(arm->AddToGroup("manipulator", true));
+        ASSERT_TRUE(arm->AddToGroup("robots", true));
+        auto* sensor = Object::New<Sensor3D>();
+        sensor->SetName("Sensor");
+        robot->AddChild(arm);
+        robot->AddChild(sensor);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+
+    auto robot_asset = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(robot_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(robot_asset.IsValid());
+
+    // 2. Author nested prefab squad.jscn that instances robot.jscn and overrides Arm -> [] explicitly.
+    {
+        auto* squad = Object::New<Node3D>();
+        squad->SetName("Squad");
+        Node* member = robot_asset->Instantiate();
+        ASSERT_NE(member, nullptr);
+        member->SetName("Member");
+        member->SetSceneInstance(robot_asset);
+        squad->AddChild(member);
+        ASSERT_TRUE(member->SetPropertyOverride(NodePath("Arm"), "groups", Variant(std::vector<std::string>{})));
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(squad));
+        ASSERT_TRUE(ResourceSaver::Save(packed, squad_path));
+        Object::Delete(squad);
+    }
+
+    auto squad_asset = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(squad_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(squad_asset.IsValid());
+
+    // 3. Author world.jscn with RobotA (inherited), RobotB (root/Arm=[]/Sensor overrides), SquadInst (nested).
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+
+        Node* robot_a = robot_asset->Instantiate();
+        robot_a->SetName("RobotA");
+        robot_a->SetSceneInstance(robot_asset);
+        world->AddChild(robot_a);
+
+        Node* robot_b = robot_asset->Instantiate();
+        robot_b->SetName("RobotB");
+        robot_b->SetSceneInstance(robot_asset);
+        world->AddChild(robot_b);
+        // Uncanonicalized input must be canonicalized in override record and on disk.
+        ASSERT_TRUE(robot_b->SetPropertyOverride(
+                NodePath("."), "groups", Variant(std::vector<std::string>{"team_b", "agents", "team_b"})));
+        // Explicit empty override clears inherited ["manipulator", "robots"].
+        ASSERT_TRUE(robot_b->SetPropertyOverride(
+                NodePath("Arm"), "groups", Variant(std::vector<std::string>{})));
+        ASSERT_TRUE(robot_b->SetPropertyOverride(
+                NodePath("Sensor"), "groups", Variant(std::vector<std::string>{"foot_sensors"})));
+
+        Node* squad_inst = squad_asset->Instantiate();
+        squad_inst->SetName("SquadInst");
+        squad_inst->SetSceneInstance(squad_asset);
+        world->AddChild(squad_inst);
+
+        auto packed_world = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_world->Pack(world));
+        ASSERT_TRUE(ResourceSaver::Save(packed_world, world_path));
+        Object::Delete(world);
+    }
+
+    // Check serialized JSON distinguishes absent (RobotA) vs explicit groups: [] (RobotB/Arm).
+    {
+        const Json world_json = LoadJsonFile(project_settings.GlobalizePath(world_path));
+        EXPECT_FALSE(world_json["__NODES__"][1].contains("overrides"));
+        ASSERT_TRUE(world_json["__NODES__"][2].contains("overrides"));
+        const Json& ov_b = world_json["__NODES__"][2]["overrides"];
+        EXPECT_EQ(ov_b["."]["groups"], Json::array({"agents", "team_b"}));
+        ASSERT_TRUE(ov_b.contains("Arm") && ov_b["Arm"].contains("groups"));
+        EXPECT_EQ(ov_b["Arm"]["groups"], Json::array());
+        EXPECT_EQ(ov_b["Sensor"]["groups"], Json::array({"foot_sensors"}));
+    }
+
+    // 4. Reload world.jscn into a SceneTree and verify inheritance, overrides, inherited queries, and indices.
+    {
+        auto reloaded_world = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+        ASSERT_TRUE(reloaded_world.IsValid());
+
+        auto* tree = Object::New<SceneTree>();
+        tree->Initialize();
+        Node* world = reloaded_world->Instantiate();
+        ASSERT_NE(world, nullptr);
+        tree->GetRoot()->AddChild(world);
+
+        Node* robot_a = world->GetNodeOrNull(NodePath("RobotA"));
+        Node* arm_a = world->GetNodeOrNull(NodePath("RobotA/Arm"));
+        Node* sensor_a = world->GetNodeOrNull(NodePath("RobotA/Sensor"));
+        Node* robot_b = world->GetNodeOrNull(NodePath("RobotB"));
+        Node* arm_b = world->GetNodeOrNull(NodePath("RobotB/Arm"));
+        Node* sensor_b = world->GetNodeOrNull(NodePath("RobotB/Sensor"));
+        Node* nested_arm = world->GetNodeOrNull(NodePath("SquadInst/Member/Arm"));
+        ASSERT_NE(robot_a, nullptr);
+        ASSERT_NE(arm_a, nullptr);
+        ASSERT_NE(sensor_a, nullptr);
+        ASSERT_NE(robot_b, nullptr);
+        ASSERT_NE(arm_b, nullptr);
+        ASSERT_NE(sensor_b, nullptr);
+        ASSERT_NE(nested_arm, nullptr);
+
+        EXPECT_EQ(robot_a->GetPersistentGroups(), (std::vector<std::string>{"robots"}));
+        EXPECT_EQ(arm_a->GetPersistentGroups(), (std::vector<std::string>{"manipulator", "robots"}));
+        EXPECT_TRUE(sensor_a->GetPersistentGroups().empty());
+
+        EXPECT_EQ(robot_b->GetPersistentGroups(), (std::vector<std::string>{"agents", "team_b"}));
+        EXPECT_TRUE(arm_b->GetPersistentGroups().empty());
+        EXPECT_TRUE(robot_b->HasPropertyOverride(NodePath("Arm"), "groups"));
+        EXPECT_EQ(sensor_b->GetPersistentGroups(), (std::vector<std::string>{"foot_sensors"}));
+        EXPECT_TRUE(nested_arm->GetPersistentGroups().empty());
+
+        EXPECT_EQ(robot_b->GetInheritedProperty(NodePath("Arm"), "groups").get_value<std::vector<std::string>>(),
+                  (std::vector<std::string>{"manipulator", "robots"}));
+        EXPECT_TRUE(robot_b->GetInheritedProperty(NodePath("Sensor"), "groups")
+                            .get_value<std::vector<std::string>>()
+                            .empty());
+        EXPECT_TRUE(reloaded_world->GetInheritedProperty(NodePath("SquadInst/Member/Arm"), "groups")
+                            .get_value<std::vector<std::string>>()
+                            .empty());
+
+        EXPECT_EQ(tree->GetNodesInGroup("manipulator"), (std::vector<Node*>{arm_a}));
+        EXPECT_EQ(tree->GetNodesInGroup("foot_sensors"), (std::vector<Node*>{sensor_b}));
+        EXPECT_EQ(tree->GetNodesInGroup("agents"), (std::vector<Node*>{robot_b}));
+
+        tree->Finalize();
+        Object::Delete(tree);
+    }
+
+    // 5. Source asset propagation: update robot.jscn Arm -> ["manipulator", "robots", "v2_tag"].
+    {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("Robot");
+        ASSERT_TRUE(robot->AddToGroup("robots", true));
+        auto* arm = Object::New<Link3D>();
+        arm->SetName("Arm");
+        ASSERT_TRUE(arm->AddToGroup("manipulator", true));
+        ASSERT_TRUE(arm->AddToGroup("robots", true));
+        ASSERT_TRUE(arm->AddToGroup("v2_tag", true));
+        auto* sensor = Object::New<Sensor3D>();
+        sensor->SetName("Sensor");
+        robot->AddChild(arm);
+        robot->AddChild(sensor);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, robot_path));
+        Object::Delete(robot);
+    }
+    {
+        auto reloaded_world = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+        ASSERT_TRUE(reloaded_world.IsValid());
+        Node* world = reloaded_world->Instantiate();
+        ASSERT_NE(world, nullptr);
+
+        Node* arm_a = world->GetNodeOrNull(NodePath("RobotA/Arm"));
+        Node* arm_b = world->GetNodeOrNull(NodePath("RobotB/Arm"));
+        Node* sensor_b = world->GetNodeOrNull(NodePath("RobotB/Sensor"));
+        Node* nested_arm = world->GetNodeOrNull(NodePath("SquadInst/Member/Arm"));
+        ASSERT_NE(arm_a, nullptr);
+        ASSERT_NE(arm_b, nullptr);
+        ASSERT_NE(sensor_b, nullptr);
+        ASSERT_NE(nested_arm, nullptr);
+
+        // Unoverridden RobotA/Arm propagates source update; explicit [] overrides on RobotB/Arm & SquadInst stay empty.
+        EXPECT_EQ(arm_a->GetPersistentGroups(), (std::vector<std::string>{"manipulator", "robots", "v2_tag"}));
+        EXPECT_TRUE(arm_b->GetPersistentGroups().empty());
+        EXPECT_TRUE(nested_arm->GetPersistentGroups().empty());
+
+        // 6. ExportFlattenedSnapshot bakes effective persistent groups only (omits empty & runtime groups).
+        ASSERT_TRUE(arm_a->AddToGroup("runtime_not_exported", false));
+        FlattenedExportReport report;
+        ASSERT_TRUE(PackedScene::ExportFlattenedSnapshot(world, flattened_path, &report));
+        EXPECT_GT(report.flattened_instance_count, 0u);
+
+        const Json flat_json = LoadJsonFile(project_settings.GlobalizePath(flattened_path));
+        for (const Json& node_json : flat_json["__NODES__"]) {
+            EXPECT_FALSE(node_json.contains("instance"));
+            EXPECT_FALSE(node_json.contains("overrides"));
+            if (node_json["properties"].contains("groups")) {
+                EXPECT_FALSE(node_json["properties"]["groups"].empty());
+            }
+        }
+
+        auto flat_scene = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(flattened_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(flat_scene.IsValid());
+        Node* flat_world = flat_scene->Instantiate();
+        ASSERT_NE(flat_world, nullptr);
+        EXPECT_EQ(flat_world->GetNodeOrNull(NodePath("RobotA/Arm"))->GetPersistentGroups(),
+                  (std::vector<std::string>{"manipulator", "robots", "v2_tag"}));
+        EXPECT_FALSE(flat_world->GetNodeOrNull(NodePath("RobotA/Arm"))->IsInGroup("runtime_not_exported"));
+        EXPECT_TRUE(flat_world->GetNodeOrNull(NodePath("RobotB/Arm"))->GetPersistentGroups().empty());
+        EXPECT_EQ(flat_world->GetNodeOrNull(NodePath("RobotB/Sensor"))->GetPersistentGroups(),
+                  (std::vector<std::string>{"foot_sensors"}));
+        EXPECT_TRUE(flat_world->GetNodeOrNull(NodePath("SquadInst/Member/Arm"))->GetPersistentGroups().empty());
+
+        Object::Delete(flat_world);
+        Object::Delete(world);
     }
 }

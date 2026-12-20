@@ -32,6 +32,7 @@
 #include "gobot/scene/node_creation_registry.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
 #include "gobot/scene/scene_command.hpp"
+#include "gobot/scene/scene_tree.hpp"
 #include "imgui_extension/icon_fonts/icons_material_design_icons.h"
 #include "imgui_stdlib.h"
 #include "imgui.h"
@@ -40,6 +41,34 @@
 namespace gobot {
 
 namespace {
+
+std::string_view TrimAsciiWhitespace(std::string_view text) {
+    while (!text.empty() &&
+           (text.front() == ' ' || text.front() == '\t' ||
+            text.front() == '\r' || text.front() == '\n')) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() &&
+           (text.back() == ' ' || text.back() == '\t' ||
+            text.back() == '\r' || text.back() == '\n')) {
+        text.remove_suffix(1);
+    }
+    return text;
+}
+
+bool StartsWithCaseInsensitive(std::string_view text, std::string_view prefix) {
+    if (text.size() < prefix.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        const unsigned char lhs = static_cast<unsigned char>(text[i]);
+        const unsigned char rhs = static_cast<unsigned char>(prefix[i]);
+        if (std::tolower(lhs) != std::tolower(rhs)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 bool ContainsCaseInsensitive(const std::string& text, const std::string& query) {
     if (query.empty()) {
@@ -1507,19 +1536,104 @@ void SceneEditorPanel::DrawAttachScriptDialog() {
     ImGui::EndPopup();
 }
 
-bool SceneEditorPanel::NodeOrDescendantMatchesFilter(const Node* node, std::string_view filter_query) {
+SceneTreeFilterPlan SceneEditorPanel::ParseFilterQuery(std::string_view filter_query) {
+    const std::string_view trimmed = TrimAsciiWhitespace(filter_query);
+    if (trimmed.empty()) {
+        return {};
+    }
+    if (StartsWithCaseInsensitive(trimmed, "group:")) {
+        return {SceneTreeFilterPlan::Mode::Group,
+                std::string(TrimAsciiWhitespace(trimmed.substr(6)))};
+    }
+    if (StartsWithCaseInsensitive(trimmed, "g:")) {
+        return {SceneTreeFilterPlan::Mode::Group,
+                std::string(TrimAsciiWhitespace(trimmed.substr(2)))};
+    }
+    if (StartsWithCaseInsensitive(trimmed, "type:")) {
+        return {SceneTreeFilterPlan::Mode::Type,
+                std::string(TrimAsciiWhitespace(trimmed.substr(5)))};
+    }
+    if (StartsWithCaseInsensitive(trimmed, "t:")) {
+        return {SceneTreeFilterPlan::Mode::Type,
+                std::string(TrimAsciiWhitespace(trimmed.substr(2)))};
+    }
+    return {SceneTreeFilterPlan::Mode::NameSubstring, std::string(trimmed)};
+}
+
+std::vector<Node*> SceneEditorPanel::CollectDirectFilterMatches(
+        const Node* scene_root,
+        std::string_view filter_query) {
+    if (scene_root == nullptr) {
+        return {};
+    }
+
+    const SceneTreeFilterPlan plan = ParseFilterQuery(filter_query);
+    if (plan.mode == SceneTreeFilterPlan::Mode::Group) {
+        if (plan.argument.empty()) {
+            return {};
+        }
+        if (const SceneTree* tree = scene_root->GetTree(); tree != nullptr) {
+            return tree->GetNodesInGroup(plan.argument, scene_root);
+        }
+        return scene_root->FindNodesInGroup(plan.argument);
+    }
+
+    if (plan.mode == SceneTreeFilterPlan::Mode::Type) {
+        if (plan.argument.empty()) {
+            return {};
+        }
+        if (const SceneTree* tree = scene_root->GetTree(); tree != nullptr) {
+            return tree->GetNodesByType(plan.argument, scene_root, NodeTypeMatchMode::IncludeDerived);
+        }
+        return scene_root->FindNodesByType(plan.argument, NodeTypeMatchMode::IncludeDerived);
+    }
+
+    std::vector<Node*> matches;
+    std::vector<const Node*> stack;
+    stack.push_back(scene_root);
+    while (!stack.empty()) {
+        const Node* current = stack.back();
+        stack.pop_back();
+        if (current == nullptr) {
+            continue;
+        }
+        if (plan.mode == SceneTreeFilterPlan::Mode::All ||
+            ContainsCaseInsensitive(current->GetName(), plan.argument)) {
+            matches.push_back(const_cast<Node*>(current));
+        }
+        const std::size_t child_count = current->GetChildCount();
+        for (std::size_t i = child_count; i > 0; --i) {
+            stack.push_back(current->GetChild(static_cast<int>(i - 1)));
+        }
+    }
+    return matches;
+}
+
+bool SceneEditorPanel::NodeOrDescendantMatchesFilter(
+        const Node* node,
+        std::string_view filter_query,
+        const Node* scope_root) {
     if (node == nullptr) {
         return false;
     }
-    if (filter_query.empty()) {
+    if (scope_root != nullptr && node != scope_root && !scope_root->IsAncestorOf(node)) {
+        return false;
+    }
+
+    const SceneTreeFilterPlan plan = ParseFilterQuery(filter_query);
+    if (plan.mode == SceneTreeFilterPlan::Mode::All) {
         return true;
     }
-    const std::string query(filter_query);
-    if (ContainsCaseInsensitive(node->GetName(), query)) {
+    if (plan.mode == SceneTreeFilterPlan::Mode::Group ||
+        plan.mode == SceneTreeFilterPlan::Mode::Type) {
+        return !CollectDirectFilterMatches(node, filter_query).empty();
+    }
+
+    if (ContainsCaseInsensitive(node->GetName(), plan.argument)) {
         return true;
     }
     for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
-        if (NodeOrDescendantMatchesFilter(node->GetChild(static_cast<int>(i)), filter_query)) {
+        if (NodeOrDescendantMatchesFilter(node->GetChild(static_cast<int>(i)), filter_query, scope_root)) {
             return true;
         }
     }
@@ -1537,10 +1651,20 @@ bool SceneEditorPanel::DrawNode(Node* node)
 
     std::string name = node->GetName();
 
-    if(filter_->IsActive()) {
-        show = NodeOrDescendantMatchesFilter(node, filter_->InputBuf);
-        if (show && !ContainsCaseInsensitive(name, filter_->InputBuf)) {
-            ImGui::SetNextItemOpen(true);
+    if (filter_->IsActive()) {
+        if (active_filter_plan_.mode == SceneTreeFilterPlan::Mode::Group ||
+            active_filter_plan_.mode == SceneTreeFilterPlan::Mode::Type) {
+            const ObjectID node_id = node->GetInstanceId();
+            show = active_filter_visible_ids_.contains(node_id);
+            if (show && !active_filter_direct_match_ids_.contains(node_id)) {
+                ImGui::SetNextItemOpen(true);
+            }
+        } else if (active_filter_plan_.mode == SceneTreeFilterPlan::Mode::NameSubstring) {
+            show = NodeOrDescendantMatchesFilter(
+                    node, active_filter_plan_.argument, editor->GetSceneTreeRoot());
+            if (show && !ContainsCaseInsensitive(name, active_filter_plan_.argument)) {
+                ImGui::SetNextItemOpen(true);
+            }
         }
     }
 
@@ -2243,6 +2367,9 @@ void SceneEditorPanel::ClearTransientNodeReferences() {
     visible_row_ids_.clear();
     last_row_rects_.clear();
     last_row_layouts_.clear();
+    active_filter_plan_ = {};
+    active_filter_direct_match_ids_.clear();
+    active_filter_visible_ids_.clear();
     node_context_popup_open_ = false;
 }
 
@@ -2484,6 +2611,7 @@ void SceneEditorPanel::OnImGuiContent()
         ImGuiUtilities::ScopedStyle frameBorder(ImGuiStyleVar_FrameBorderSize, 0.0f);
         ImGuiUtilities::ScopedColor frameColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
         filter_->Draw("##HierarchyFilter", std::max(1.0f, ImGui::GetContentRegionAvail().x));
+        DrawHoverTooltip("Filter nodes by name, group:<name> (g:), or type:<TypeName> (t:)");
         ImGuiUtilities::DrawItemActivityOutline(2.0f, false);
     }
 
@@ -2520,7 +2648,32 @@ void SceneEditorPanel::OnImGuiContent()
             pending_plain_release_id_ = ObjectID{};
         }
         ImGui::Indent();
+        active_filter_plan_ = {};
+        active_filter_direct_match_ids_.clear();
+        active_filter_visible_ids_.clear();
+        if (filter_->IsActive()) {
+            active_filter_plan_ = ParseFilterQuery(filter_->InputBuf);
+            if (active_filter_plan_.mode == SceneTreeFilterPlan::Mode::Group ||
+                active_filter_plan_.mode == SceneTreeFilterPlan::Mode::Type) {
+                const std::vector<Node*> matches = CollectDirectFilterMatches(scene_root, filter_->InputBuf);
+                for (Node* match : matches) {
+                    if (match == nullptr) {
+                        continue;
+                    }
+                    active_filter_direct_match_ids_.insert(match->GetInstanceId());
+                    for (const Node* cursor = match; cursor != nullptr; cursor = cursor->GetParent()) {
+                        active_filter_visible_ids_.insert(cursor->GetInstanceId());
+                        if (cursor == scene_root) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         DrawNode(scene_root);
+        active_filter_plan_ = {};
+        active_filter_direct_match_ids_.clear();
+        active_filter_visible_ids_.clear();
         pending_reveal_node_ = nullptr;
     }
 

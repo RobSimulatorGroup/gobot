@@ -120,8 +120,10 @@ bool Link3D::ValidatePropertyValue(
             return false;
         }
         if (out_accepted_value != nullptr) {
-            *out_accepted_value = Variant(
-                    quat.norm() <= CMP_EPSILON ? Quaternion::Identity() : quat.normalized());
+            const Quaternion normalized =
+                    quat.norm() <= CMP_EPSILON ? Quaternion(Quaternion::Identity())
+                                               : Quaternion(quat.normalized());
+            *out_accepted_value = Variant(normalized);
         }
         return true;
     }

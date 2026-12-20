@@ -6,6 +6,7 @@
 
 #include "editor_test_helpers.hpp"
 #include "gobot/core/io/scene_document_migration.hpp"
+#include "imgui_internal.h"
 
 using gobot::test_editor::ContainsName;
 using gobot::test_editor::FindInspectorPropertyEditor;
@@ -4237,4 +4238,748 @@ TEST(TestEditorInteractions, scene_tree_badges_and_narrow_row_layout_avoid_overl
     Object::Delete(editor);
     tree->Finalize();
     Object::Delete(tree);
+}
+
+TEST(TestEditorInteractions, p3_2c_inspector_groups_editing_provenance_multiselect_undo_and_play_readonly) {
+    using namespace gobot;
+
+    const std::filesystem::path temp_dir =
+            std::filesystem::temp_directory_path() / "gobot_p3_2c_inspector_groups";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+    ASSERT_FALSE(ec);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(temp_dir.string()));
+    SimulationServer simulation_server;
+    RenderServer render_server;
+    auto* tree = Object::New<SceneTree>();
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    tree->GetRoot()->AddChild(editor);
+
+    // Tag an Editor UI node outside the user scene to prove Inspector autocomplete never leaks Editor UI groups.
+    ASSERT_TRUE(editor->AddToGroup("editor_internal_only", true));
+
+    Node* edited_root = editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+    EngineContext* context = editor->GetEngineContext();
+    ASSERT_NE(context, nullptr);
+
+    // Mount edited scene inside tree (matching live editor topology).
+    auto* edited_parent = edited_root->GetParent();
+    ASSERT_NE(edited_parent, nullptr);
+    editor->RemoveChild(edited_parent);
+    tree->GetRoot()->AddChild(edited_parent);
+
+    // 1. Plain node: add/remove/clear via SceneCommandStack, runtime preservation, autocomplete isolation.
+    auto* node_a = Object::New<Node3D>();
+    node_a->SetName("NodeA");
+    edited_root->AddChild(node_a);
+
+    auto* node_b = Object::New<Node3D>();
+    node_b->SetName("NodeB");
+    ASSERT_TRUE(node_b->AddToGroup("scene_peer_group", true));
+    edited_root->AddChild(node_b);
+
+    context->MarkSceneClean();
+
+    Variant var_a(node_a);
+    auto* inspector_a = Object::New<EditorInspector>(var_a);
+
+    InspectorGroupsSummary summary = inspector_a->InspectGroups();
+    EXPECT_TRUE(summary.visible);
+    EXPECT_FALSE(summary.read_only);
+    EXPECT_FALSE(summary.is_multi_target);
+    EXPECT_EQ(summary.provenance, PropertyProvenance::ClassDefault);
+    EXPECT_TRUE(summary.chips.empty());
+    EXPECT_EQ(summary.autocomplete_suggestions, (std::vector<std::string>{"scene_peer_group"}));
+
+    // Invalid group names are rejected with an error notice and zero dirtying.
+    EXPECT_FALSE(inspector_a->AddPersistentGroupToTargets(" bad"));
+    EXPECT_FALSE(inspector_a->GetGroupsErrorNotice().empty());
+    EXPECT_FALSE(inspector_a->AddPersistentGroupToTargets(""));
+    EXPECT_FALSE(inspector_a->AddPersistentGroupToTargets("\xFF"));
+    EXPECT_FALSE(context->IsSceneDirty());
+
+    // Valid add goes through SceneCommandStack.
+    ASSERT_TRUE(inspector_a->AddPersistentGroupToTargets("robots"));
+    EXPECT_TRUE(context->IsSceneDirty());
+    EXPECT_EQ(context->GetUndoSceneCommandName(), "Add Group 'robots'");
+    EXPECT_EQ(node_a->GetPersistentGroups(), (std::vector<std::string>{"robots"}));
+    // Duplicate add is a no-op.
+    EXPECT_FALSE(inspector_a->AddPersistentGroupToTargets("robots"));
+
+    // Runtime-only group displays with runtime_only=true and cannot be removed via Inspector persistent remove.
+    ASSERT_TRUE(node_a->AddToGroup("rt_live", false));
+    summary = inspector_a->InspectGroups();
+    EXPECT_EQ(summary.provenance, PropertyProvenance::ModifiedFromDefault);
+    ASSERT_EQ(summary.chips.size(), 2u);
+    EXPECT_EQ(summary.chips[0].name, "robots");
+    EXPECT_TRUE(summary.chips[0].has_persistent);
+    EXPECT_FALSE(summary.chips[0].has_runtime);
+    EXPECT_EQ(summary.chips[1].name, "rt_live");
+    EXPECT_TRUE(summary.chips[1].runtime_only);
+    EXPECT_FALSE(inspector_a->RemovePersistentGroupFromTargets("rt_live"));
+    EXPECT_TRUE(node_a->IsInRuntimeGroup("rt_live"));
+
+    // Promoting runtime-only -> dual-flag and removing persistent keeps runtime membership intact.
+    ASSERT_TRUE(inspector_a->AddPersistentGroupToTargets("rt_live"));
+    EXPECT_TRUE(node_a->IsInPersistentGroup("rt_live"));
+    EXPECT_TRUE(node_a->IsInRuntimeGroup("rt_live"));
+    ASSERT_TRUE(inspector_a->RemovePersistentGroupFromTargets("rt_live"));
+    EXPECT_FALSE(node_a->IsInPersistentGroup("rt_live"));
+    EXPECT_TRUE(node_a->IsInRuntimeGroup("rt_live"));
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_TRUE(node_a->IsInPersistentGroup("rt_live"));
+    EXPECT_TRUE(node_a->IsInRuntimeGroup("rt_live"));
+
+    // Clear persistent groups keeps runtime group intact and is undoable.
+    ASSERT_TRUE(inspector_a->ClearPersistentGroupsOnTargets());
+    EXPECT_TRUE(node_a->GetPersistentGroups().empty());
+    EXPECT_TRUE(node_a->IsInRuntimeGroup("rt_live"));
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_EQ(node_a->GetPersistentGroups(), (std::vector<std::string>{"robots", "rt_live"}));
+
+    // 2. Scene instance node: Inherited -> Override -> Explicit Empty Override -> Revert to Source + Undo.
+    auto* prefab_src = Object::New<Robot3D>();
+    prefab_src->SetName("PrefabBot");
+    ASSERT_TRUE(prefab_src->AddToGroup("src_robots", true));
+    auto* prefab_arm = Object::New<Link3D>();
+    prefab_arm->SetName("Arm");
+    ASSERT_TRUE(prefab_arm->AddToGroup("src_arms", true));
+    prefab_src->AddChild(prefab_arm);
+    auto prefab = MakeRef<PackedScene>();
+    ASSERT_TRUE(prefab->Pack(prefab_src));
+    Object::Delete(prefab_src);
+
+    auto* bot_inst = Object::PointerCastTo<Robot3D>(prefab->Instantiate());
+    ASSERT_NE(bot_inst, nullptr);
+    bot_inst->SetName("BotInst");
+    bot_inst->SetSceneInstance(prefab);
+    edited_root->AddChild(bot_inst);
+
+    Variant var_inst(bot_inst);
+    auto* inspector_inst = Object::New<EditorInspector>(var_inst);
+    summary = inspector_inst->InspectGroups();
+    EXPECT_TRUE(summary.is_scene_instance_property);
+    EXPECT_EQ(summary.provenance, PropertyProvenance::InheritedValue);
+    EXPECT_FALSE(summary.can_revert_to_source);
+    EXPECT_TRUE(summary.can_clear_all);
+
+    ASSERT_TRUE(inspector_inst->AddPersistentGroupToTargets("team_alpha"));
+    summary = inspector_inst->InspectGroups();
+    EXPECT_EQ(summary.provenance, PropertyProvenance::AuthoredOverride);
+    EXPECT_TRUE(summary.can_revert_to_source);
+    EXPECT_FALSE(summary.has_explicit_empty_override);
+    EXPECT_TRUE(bot_inst->HasPropertyOverride(NodePath("."), "groups"));
+
+    ASSERT_TRUE(inspector_inst->ClearPersistentGroupsOnTargets());
+    summary = inspector_inst->InspectGroups();
+    EXPECT_EQ(summary.provenance, PropertyProvenance::AuthoredOverride);
+    EXPECT_TRUE(summary.has_explicit_empty_override);
+    EXPECT_TRUE(summary.can_revert_to_source);
+    EXPECT_FALSE(summary.can_clear_all);
+    EXPECT_TRUE(bot_inst->GetPersistentGroups().empty());
+
+    ASSERT_TRUE(inspector_inst->RevertGroupsToSource());
+    summary = inspector_inst->InspectGroups();
+    EXPECT_EQ(summary.provenance, PropertyProvenance::InheritedValue);
+    EXPECT_FALSE(summary.can_revert_to_source);
+    EXPECT_FALSE(bot_inst->HasPropertyOverride(NodePath("."), "groups"));
+    EXPECT_EQ(bot_inst->GetPersistentGroups(), (std::vector<std::string>{"src_robots"}));
+
+    // Undo Revert restores the explicit empty override.
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_TRUE(bot_inst->HasPropertyOverride(NodePath("."), "groups"));
+    EXPECT_TRUE(bot_inst->GetPersistentGroups().empty());
+    ASSERT_TRUE(context->RedoSceneCommand());
+    EXPECT_EQ(bot_inst->GetPersistentGroups(), (std::vector<std::string>{"src_robots"}));
+
+    // 3. Multi-select editing wraps into a single CompoundSceneCommand with partial membership metadata.
+    std::vector<Variant> multi_targets{Variant(node_a), Variant(node_b)};
+    auto* inspector_multi = Object::New<EditorInspector>(std::move(multi_targets));
+    summary = inspector_multi->InspectGroups();
+    EXPECT_TRUE(summary.is_multi_target);
+    EXPECT_EQ(summary.target_count, 2u);
+    EXPECT_NE(std::find(summary.autocomplete_suggestions.begin(),
+                        summary.autocomplete_suggestions.end(),
+                        "scene_peer_group"),
+              summary.autocomplete_suggestions.end());
+
+    ASSERT_TRUE(inspector_multi->AddPersistentGroupToTargets("shared_batch"));
+    EXPECT_EQ(context->GetUndoSceneCommandName(), "Add Group 'shared_batch' (2 nodes)");
+    EXPECT_TRUE(node_a->IsInPersistentGroup("shared_batch"));
+    EXPECT_TRUE(node_b->IsInPersistentGroup("shared_batch"));
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_FALSE(node_a->IsInPersistentGroup("shared_batch"));
+    EXPECT_FALSE(node_b->IsInPersistentGroup("shared_batch"));
+    ASSERT_TRUE(context->RedoSceneCommand());
+    EXPECT_TRUE(node_a->IsInPersistentGroup("shared_batch"));
+    EXPECT_TRUE(node_b->IsInPersistentGroup("shared_batch"));
+
+    ASSERT_TRUE(inspector_multi->RemovePersistentGroupFromTargets("shared_batch"));
+    EXPECT_EQ(context->GetUndoSceneCommandName(), "Remove Group 'shared_batch' (2 nodes)");
+    EXPECT_FALSE(node_a->IsInPersistentGroup("shared_batch"));
+    EXPECT_FALSE(node_b->IsInPersistentGroup("shared_batch"));
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_TRUE(node_a->IsInPersistentGroup("shared_batch"));
+    EXPECT_TRUE(node_b->IsInPersistentGroup("shared_batch"));
+
+    // Smoke-render DrawGroupsSection in headless ImGui (Edit Mode).
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(900.0f, 700.0f);
+    while (io.Fonts->Fonts.Size < 2) {
+        io.Fonts->AddFontDefault();
+    }
+    unsigned char* font_pixels = nullptr;
+    int font_w = 0;
+    int font_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_w, &font_h);
+    io.DeltaTime = 1.0f / 60.0f;
+    ImGui::NewFrame();
+    ImGui::Begin("InspectorGroupsEditSmoke");
+    inspector_a->OnImGuiContent();
+    inspector_inst->OnImGuiContent();
+    inspector_multi->OnImGuiContent();
+    ImGui::End();
+    ImGui::EndFrame();
+
+    // 4. Play Mode: runtime node inspector is read-only and distinguishes persistent vs [Runtime] groups.
+    ASSERT_TRUE(editor->StartScenePlaySession());
+    Node* runtime_root = editor->GetActiveSceneRoot();
+    ASSERT_NE(runtime_root, nullptr);
+    Node* rt_node_a = runtime_root->GetNodeOrNull(NodePath("NodeA"));
+    ASSERT_NE(rt_node_a, nullptr);
+    ASSERT_TRUE(rt_node_a->AddToGroup("play_runtime_only", false));
+
+    Variant var_rt(rt_node_a);
+    auto* inspector_rt = Object::New<EditorInspector>(var_rt);
+    summary = inspector_rt->InspectGroups();
+    EXPECT_TRUE(summary.visible);
+    EXPECT_TRUE(summary.read_only);
+    EXPECT_FALSE(summary.can_revert_to_source);
+    EXPECT_FALSE(summary.can_clear_all);
+    bool found_rt_chip = false;
+    bool found_persist_chip = false;
+    for (const auto& chip : summary.chips) {
+        if (chip.name == "play_runtime_only") {
+            found_rt_chip = true;
+            EXPECT_TRUE(chip.runtime_only);
+            EXPECT_TRUE(chip.has_runtime);
+            EXPECT_FALSE(chip.has_persistent);
+        }
+        if (chip.name == "robots") {
+            found_persist_chip = true;
+            EXPECT_TRUE(chip.has_persistent);
+            EXPECT_FALSE(chip.has_runtime);
+        }
+        EXPECT_NE(chip.name, "editor_internal_only");
+    }
+    EXPECT_TRUE(found_rt_chip);
+    EXPECT_TRUE(found_persist_chip);
+
+    EXPECT_FALSE(inspector_rt->AddPersistentGroupToTargets("blocked_in_play"));
+    EXPECT_FALSE(inspector_rt->RemovePersistentGroupFromTargets("robots"));
+    EXPECT_FALSE(inspector_rt->ClearPersistentGroupsOnTargets());
+    EXPECT_FALSE(inspector_rt->RevertGroupsToSource());
+    EXPECT_TRUE(inspector_a->InspectGroups().read_only);
+    EXPECT_FALSE(inspector_a->AddPersistentGroupToTargets("blocked_edit_in_play"));
+
+    ImGui::NewFrame();
+    ImGui::Begin("InspectorGroupsPlaySmoke");
+    inspector_rt->OnImGuiContent();
+    ImGui::End();
+    ImGui::EndFrame();
+
+    Object::Delete(inspector_rt);
+    editor->StopScenePlaySession();
+    EXPECT_FALSE(node_a->IsInGroup("play_runtime_only"));
+
+    Object::Delete(inspector_multi);
+    Object::Delete(inspector_inst);
+    Object::Delete(inspector_a);
+
+    tree->GetRoot()->RemoveChild(edited_parent);
+    editor->AddChild(edited_parent);
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+    std::filesystem::remove_all(temp_dir, ec);
+}
+
+TEST(TestEditorInteractions, p3_2c_scene_editor_panel_group_and_type_filter_strictly_scoped_to_scene_root) {
+    using namespace gobot;
+
+    // 1. Filter query parser coverage.
+    EXPECT_EQ(SceneEditorPanel::ParseFilterQuery("").mode, SceneTreeFilterPlan::Mode::All);
+    EXPECT_EQ(SceneEditorPanel::ParseFilterQuery("   ").mode, SceneTreeFilterPlan::Mode::All);
+    {
+        const auto plan = SceneEditorPanel::ParseFilterQuery("Arm");
+        EXPECT_EQ(plan.mode, SceneTreeFilterPlan::Mode::NameSubstring);
+        EXPECT_EQ(plan.argument, "Arm");
+    }
+    {
+        const auto plan = SceneEditorPanel::ParseFilterQuery("group:robots");
+        EXPECT_EQ(plan.mode, SceneTreeFilterPlan::Mode::Group);
+        EXPECT_EQ(plan.argument, "robots");
+    }
+    {
+        const auto plan = SceneEditorPanel::ParseFilterQuery("  G: foot_sensors  ");
+        EXPECT_EQ(plan.mode, SceneTreeFilterPlan::Mode::Group);
+        EXPECT_EQ(plan.argument, "foot_sensors");
+    }
+    {
+        const auto plan = SceneEditorPanel::ParseFilterQuery("TYPE: Joint3D");
+        EXPECT_EQ(plan.mode, SceneTreeFilterPlan::Mode::Type);
+        EXPECT_EQ(plan.argument, "Joint3D");
+    }
+    {
+        const auto plan = SceneEditorPanel::ParseFilterQuery("t:Light3D");
+        EXPECT_EQ(plan.mode, SceneTreeFilterPlan::Mode::Type);
+        EXPECT_EQ(plan.argument, "Light3D");
+    }
+
+    // 2. Null scene_root MUST return empty matches (never fall back to whole-tree queries).
+    EXPECT_TRUE(SceneEditorPanel::CollectDirectFilterMatches(nullptr, "group:robots").empty());
+    EXPECT_TRUE(SceneEditorPanel::CollectDirectFilterMatches(nullptr, "type:Node3D").empty());
+    EXPECT_TRUE(SceneEditorPanel::CollectDirectFilterMatches(nullptr, "type:ImGuiNode").empty());
+    EXPECT_TRUE(SceneEditorPanel::CollectDirectFilterMatches(nullptr, "Robot").empty());
+
+    const std::filesystem::path temp_dir =
+            std::filesystem::temp_directory_path() / "gobot_p3_2c_scene_panel_filter";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+    ASSERT_FALSE(ec);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(temp_dir.string()));
+    SimulationServer simulation_server;
+    RenderServer render_server;
+    auto* tree = Object::New<SceneTree>();
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    tree->GetRoot()->AddChild(editor);
+
+    // Attach a sibling Editor-side node outside edited_root tagged with the SAME group and types.
+    auto* editor_leak_probe = Object::New<Joint3D>();
+    editor_leak_probe->SetName("EditorLeakJoint");
+    ASSERT_TRUE(editor_leak_probe->AddToGroup("robots", true));
+    ASSERT_TRUE(editor_leak_probe->AddToGroup("editor_only", true));
+    editor->AddChild(editor_leak_probe);
+
+    Node* edited_root = editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+    auto* edited_parent = edited_root->GetParent();
+    ASSERT_NE(edited_parent, nullptr);
+    editor->RemoveChild(edited_parent);
+    tree->GetRoot()->AddChild(edited_parent);
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("HeroBot");
+    ASSERT_TRUE(robot->AddToGroup("robots", true));
+    edited_root->AddChild(robot);
+
+    auto* joint = Object::New<Joint3D>();
+    joint->SetName("ElbowJoint");
+    ASSERT_TRUE(joint->AddToGroup("actuated", true));
+    robot->AddChild(joint);
+
+    auto* light = Object::New<PointLight3D>();
+    light->SetName("KeyLight");
+    edited_root->AddChild(light);
+
+    auto* cam = Object::New<Camera3D>();
+    cam->SetName("MainCam");
+    ASSERT_TRUE(cam->AddToGroup("cameras", false));
+    edited_root->AddChild(cam);
+
+    // 3. Direct filter matches strictly scoped to edited_root (zero Editor UI leakage).
+    EXPECT_EQ(SceneEditorPanel::CollectDirectFilterMatches(edited_root, "group:robots"),
+              (std::vector<Node*>{robot}));
+    EXPECT_EQ(SceneEditorPanel::CollectDirectFilterMatches(edited_root, "g:cameras"),
+              (std::vector<Node*>{cam}));
+    EXPECT_TRUE(SceneEditorPanel::CollectDirectFilterMatches(edited_root, "group:editor_only").empty());
+    EXPECT_TRUE(SceneEditorPanel::CollectDirectFilterMatches(edited_root, "group:").empty());
+    EXPECT_TRUE(SceneEditorPanel::CollectDirectFilterMatches(edited_root, "type:").empty());
+    EXPECT_TRUE(SceneEditorPanel::CollectDirectFilterMatches(edited_root, "type:ImGuiNode").empty());
+    EXPECT_EQ(SceneEditorPanel::CollectDirectFilterMatches(edited_root, "type:Joint3D"),
+              (std::vector<Node*>{joint}));
+    EXPECT_EQ(SceneEditorPanel::CollectDirectFilterMatches(edited_root, "t:Light3D"),
+              (std::vector<Node*>{light}));
+
+    // 4. Ancestor/descendant matching + out-of-scope rejection.
+    EXPECT_TRUE(SceneEditorPanel::NodeOrDescendantMatchesFilter(robot, "group:actuated", edited_root));
+    EXPECT_FALSE(SceneEditorPanel::NodeOrDescendantMatchesFilter(light, "group:actuated", edited_root));
+    EXPECT_TRUE(SceneEditorPanel::NodeOrDescendantMatchesFilter(edited_root, "t:PointLight3D", edited_root));
+    EXPECT_FALSE(SceneEditorPanel::NodeOrDescendantMatchesFilter(editor_leak_probe, "group:robots", edited_root));
+    EXPECT_FALSE(SceneEditorPanel::NodeOrDescendantMatchesFilter(editor_leak_probe, "type:Joint3D", edited_root));
+
+    tree->GetRoot()->RemoveChild(edited_parent);
+    editor->AddChild(edited_parent);
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+    std::filesystem::remove_all(temp_dir, ec);
+}
+
+TEST(TestEditorInteractions, p3_2c_inspector_groups_special_names_have_unique_ids_and_literal_labels) {
+    using namespace gobot;
+
+    const std::filesystem::path temp_dir =
+            std::filesystem::temp_directory_path() / "gobot_p3_2c_inspector_groups_special_names";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+
+    ProjectSettings project_settings;
+    ASSERT_TRUE(project_settings.SetProjectPath(temp_dir.string()));
+    SimulationServer simulation_server;
+    RenderServer render_server;
+
+    auto* tree = Object::New<SceneTree>();
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    tree->GetRoot()->AddChild(editor);
+
+    EngineContext* context = editor->GetEngineContext();
+    ASSERT_NE(context, nullptr);
+    Node* edited_root = editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+
+    auto* edited_parent = edited_root->GetParent();
+    ASSERT_NE(edited_parent, nullptr);
+    editor->RemoveChild(edited_parent);
+    tree->GetRoot()->AddChild(edited_parent);
+
+    // Valid special group names that trigger ImGui ID collision or '##'/'###' truncation if passed raw.
+    const std::vector<std::string> target_groups = {
+            "a###same",
+            "arm##left",
+            "arm##right",
+            "b###same",
+            "x",
+    };
+    const std::vector<std::string> peer_only_groups = {
+            "peer##left",
+            "peer##right",
+    };
+
+    auto* node_a = Object::New<Node3D>();
+    node_a->SetName("NodeA");
+    for (const std::string& g : target_groups) {
+        ASSERT_TRUE(Node::IsValidGroupName(g));
+        ASSERT_TRUE(node_a->AddToGroup(g, true));
+    }
+    ASSERT_TRUE(node_a->AddToGroup("rt##only", false));
+    edited_root->AddChild(node_a);
+
+    auto* node_b = Object::New<Node3D>();
+    node_b->SetName("NodeB");
+    for (const std::string& g : target_groups) {
+        ASSERT_TRUE(node_b->AddToGroup(g, true));
+    }
+    for (const std::string& g : peer_only_groups) {
+        ASSERT_TRUE(Node::IsValidGroupName(g));
+        ASSERT_TRUE(node_b->AddToGroup(g, true));
+    }
+    edited_root->AddChild(node_b);
+    context->MarkSceneClean();
+
+    Variant var_a(node_a);
+    auto* inspector_a = Object::New<EditorInspector>(var_a);
+
+    ImGuiIO& io = ImGui::GetIO();
+    const bool prev_highlight_conflicts = io.ConfigDebugHighlightIdConflicts;
+    io.ConfigDebugHighlightIdConflicts = true;
+    io.DisplaySize = ImVec2(1440.0f, 700.0f);
+    while (io.Fonts->Fonts.Size < 2) {
+        io.Fonts->AddFontDefault();
+    }
+    unsigned char* font_pixels = nullptr;
+    int font_w = 0;
+    int font_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_w, &font_h);
+
+    ImVec2 section_origin{};
+    float frame_h = 0.0f;
+    float text_h = 0.0f;
+    ImVec2 frame_pad{};
+    ImVec2 item_spacing{};
+
+    auto render_frame = [&](bool capture_log = false, std::string* out_log = nullptr) {
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(1400.0f, 600.0f), ImGuiCond_Always);
+        ImGui::Begin("InspectorGroupsSpecialNamesUI",
+                     nullptr,
+                     ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse);
+        section_origin = ImGui::GetCursorScreenPos();
+        frame_h = ImGui::GetFrameHeight();
+        text_h = ImGui::GetTextLineHeight();
+        frame_pad = ImGui::GetStyle().FramePadding;
+        item_spacing = ImGui::GetStyle().ItemSpacing;
+        if (capture_log) {
+            ImGui::LogToBuffer();
+        }
+        inspector_a->OnImGuiContent();
+        if (capture_log) {
+            if (out_log != nullptr) {
+                *out_log = GImGui->LogBuffer.c_str();
+            }
+            ImGui::LogFinish();
+        }
+        ImGui::End();
+        ImGui::EndFrame();
+    };
+
+    // Warm up layout and capture exact rendered button labels.
+    render_frame();
+    std::string rendered_log;
+    render_frame(/*capture_log=*/true, &rendered_log);
+
+    // 1. Literal label verification: '##' and '###' must NOT be stripped or truncated.
+    EXPECT_NE(rendered_log.find("[ a###same ]"), std::string::npos) << rendered_log;
+    EXPECT_NE(rendered_log.find("[ arm##left ]"), std::string::npos) << rendered_log;
+    EXPECT_NE(rendered_log.find("[ arm##right ]"), std::string::npos) << rendered_log;
+    EXPECT_NE(rendered_log.find("[ b###same ]"), std::string::npos) << rendered_log;
+    EXPECT_NE(rendered_log.find("[ rt##only [Runtime] ]"), std::string::npos) << rendered_log;
+    EXPECT_NE(rendered_log.find("[ x ] [ x ]"), std::string::npos) << rendered_log;
+    EXPECT_NE(rendered_log.find("[ peer##left ]"), std::string::npos) << rendered_log;
+    EXPECT_NE(rendered_log.find("[ peer##right ]"), std::string::npos) << rendered_log;
+    EXPECT_NE(rendered_log.find("[ rt##only ]"), std::string::npos) << rendered_log;
+    EXPECT_EQ(rendered_log.find("[ arm ]"), std::string::npos) << rendered_log;
+    EXPECT_EQ(rendered_log.find("[ a ]"), std::string::npos) << rendered_log;
+    EXPECT_EQ(rendered_log.find("[ b ]"), std::string::npos) << rendered_log;
+    EXPECT_EQ(rendered_log.find("[ peer ]"), std::string::npos) << rendered_log;
+    EXPECT_EQ(rendered_log.find("[ rt ]"), std::string::npos) << rendered_log;
+
+    // Helper to compute current chip / remove / suggestion button X spans on their single wide rows.
+    struct ButtonSpan {
+        std::string name;
+        float x_min{0.0f};
+        float x_max{0.0f};
+        float y_mid{0.0f};
+        bool removable{false};
+        float remove_x_min{0.0f};
+        float remove_x_max{0.0f};
+    };
+
+    auto compute_chip_spans = [&]() {
+        const InspectorGroupsSummary summary = inspector_a->InspectGroups();
+        const float chips_y =
+                section_origin.y + frame_h + item_spacing.y +
+                (summary.can_clear_all ? (text_h + item_spacing.y) : 0.0f);
+        const float y_mid = chips_y + text_h * 0.5f;
+        const float remove_w = ImGui::CalcTextSize("x", nullptr, false).x + frame_pad.x * 2.0f;
+
+        std::vector<ButtonSpan> spans;
+        float x = section_origin.x;
+        for (const auto& chip : summary.chips) {
+            std::string label = chip.name;
+            if (chip.has_runtime) {
+                label += " [Runtime]";
+            }
+            const float chip_w =
+                    ImGui::CalcTextSize(label.data(), label.data() + label.size(), false).x +
+                    frame_pad.x * 2.0f;
+            ButtonSpan span;
+            span.name = chip.name;
+            span.x_min = x;
+            span.x_max = x + chip_w;
+            span.y_mid = y_mid;
+            span.removable = !summary.read_only && chip.has_persistent;
+            x += chip_w;
+            if (span.removable) {
+                x += 2.0f;
+                span.remove_x_min = x;
+                span.remove_x_max = x + remove_w;
+                x += remove_w;
+            }
+            x += item_spacing.x;
+            spans.push_back(std::move(span));
+        }
+        return spans;
+    };
+
+    auto compute_suggestion_spans = [&]() {
+        const InspectorGroupsSummary summary = inspector_a->InspectGroups();
+        const float chips_y =
+                section_origin.y + frame_h + item_spacing.y +
+                (summary.can_clear_all ? (text_h + item_spacing.y) : 0.0f);
+        const float input_y = chips_y + text_h + item_spacing.y;
+        const float sugg_y = input_y + frame_h + item_spacing.y;
+        const float y_mid = sugg_y + text_h * 0.5f;
+
+        std::vector<ButtonSpan> spans;
+        float x = section_origin.x +
+                  ImGui::CalcTextSize("Existing:", nullptr, false).x +
+                  item_spacing.x;
+        const std::size_t count = std::min<std::size_t>(summary.autocomplete_suggestions.size(), 6u);
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::string& sugg = summary.autocomplete_suggestions[i];
+            const float w =
+                    ImGui::CalcTextSize(sugg.data(), sugg.data() + sugg.size(), false).x +
+                    frame_pad.x * 2.0f;
+            ButtonSpan span;
+            span.name = sugg;
+            span.x_min = x;
+            span.x_max = x + w;
+            span.y_mid = y_mid;
+            x += w + item_spacing.x;
+            spans.push_back(std::move(span));
+        }
+        return spans;
+    };
+
+    auto hover_and_verify_unique_id = [&](float x, float y) -> ImGuiID {
+        io.AddMousePosEvent(x, y);
+        render_frame();
+        render_frame();
+        EXPECT_NE(GImGui->HoveredId, 0u);
+        EXPECT_EQ(GImGui->HoveredIdPreviousFrameItemCount, 1);
+        EXPECT_EQ(GImGui->DebugDrawIdConflictsId, 0u);
+        return GImGui->HoveredId;
+    };
+
+    auto click_at = [&](float x, float y) {
+        io.AddMousePosEvent(x, y);
+        render_frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        render_frame();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        render_frame();
+    };
+
+    // 2. Every chip, delete button, and autocomplete button has a globally unique non-colliding ImGui ID,
+    //    and '##'/'###' chips occupy their full literal text width (not truncated at '##').
+    const std::vector<ButtonSpan> initial_chips = compute_chip_spans();
+    ASSERT_EQ(initial_chips.size(), 6u);
+    const std::vector<ButtonSpan> initial_suggs = compute_suggestion_spans();
+    ASSERT_EQ(initial_suggs.size(), 3u);  // peer##left, peer##right, rt##only (runtime-only can be promoted)
+
+    std::set<ImGuiID> observed_ids;
+    std::map<std::string, ImGuiID> chip_ids;
+    std::map<std::string, ImGuiID> remove_ids;
+    for (const auto& span : initial_chips) {
+        const ImGuiID chip_id =
+                hover_and_verify_unique_id((span.x_min + span.x_max) * 0.5f, span.y_mid);
+        EXPECT_TRUE(observed_ids.insert(chip_id).second) << "Duplicate chip ID for " << span.name;
+        chip_ids[span.name] = chip_id;
+
+        // Probe near the right end of '##'/'###' labels (strictly beyond where ImGui truncation would end).
+        if (span.name.find("##") != std::string::npos) {
+            const ImGuiID suffix_id =
+                    hover_and_verify_unique_id(span.x_max - frame_pad.x - 2.0f, span.y_mid);
+            EXPECT_EQ(suffix_id, chip_id) << "Truncated clickable width for " << span.name;
+        }
+
+        if (span.removable) {
+            const ImGuiID rem_id = hover_and_verify_unique_id(
+                    (span.remove_x_min + span.remove_x_max) * 0.5f, span.y_mid);
+            EXPECT_TRUE(observed_ids.insert(rem_id).second) << "Duplicate remove ID for " << span.name;
+            remove_ids[span.name] = rem_id;
+        }
+    }
+    for (const auto& span : initial_suggs) {
+        const ImGuiID sugg_id =
+                hover_and_verify_unique_id((span.x_min + span.x_max) * 0.5f, span.y_mid);
+        EXPECT_TRUE(observed_ids.insert(sugg_id).second) << "Duplicate suggestion ID for " << span.name;
+        const ImGuiID suffix_id =
+                hover_and_verify_unique_id(span.x_max - frame_pad.x - 2.0f, span.y_mid);
+        EXPECT_EQ(suffix_id, sugg_id) << "Truncated clickable width for suggestion " << span.name;
+    }
+
+    EXPECT_EQ(observed_ids.size(), 14u);  // 6 chips + 5 remove buttons + 3 suggestions
+    EXPECT_NE(chip_ids["x"], remove_ids["x"]);
+    EXPECT_NE(chip_ids["arm##left"], chip_ids["arm##right"]);
+    EXPECT_NE(chip_ids["a###same"], chip_ids["b###same"]);
+
+    auto find_span = [](const std::vector<ButtonSpan>& spans, const std::string& name) -> const ButtonSpan& {
+        for (const auto& s : spans) {
+            if (s.name == name) {
+                return s;
+            }
+        }
+        ADD_FAILURE() << "Missing span for " << name;
+        return spans.front();
+    };
+
+    // 3. Clicking the 'x' chip button MUST NOT trigger the 'x' remove button.
+    {
+        const auto& x_span = find_span(initial_chips, "x");
+        click_at((x_span.x_min + x_span.x_max) * 0.5f, x_span.y_mid);
+        EXPECT_TRUE(node_a->IsInPersistentGroup("x"));
+        EXPECT_FALSE(context->IsSceneDirty());
+
+        // Clicking the 'x' remove button removes ONLY 'x' via SceneCommandStack.
+        click_at((x_span.remove_x_min + x_span.remove_x_max) * 0.5f, x_span.y_mid);
+        EXPECT_FALSE(node_a->IsInPersistentGroup("x"));
+        EXPECT_TRUE(node_a->IsInPersistentGroup("arm##left"));
+        EXPECT_TRUE(node_a->IsInPersistentGroup("arm##right"));
+        EXPECT_TRUE(context->IsSceneDirty());
+        EXPECT_EQ(context->GetUndoSceneCommandName(), "Remove Group 'x'");
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_TRUE(node_a->IsInPersistentGroup("x"));
+        ASSERT_TRUE(context->RedoSceneCommand());
+        EXPECT_FALSE(node_a->IsInPersistentGroup("x"));
+    }
+
+    // 4. Removing 'arm##right' leaves 'arm##left' intact; removing 'a###same' leaves 'b###same' intact.
+    {
+        render_frame();
+        const auto chips_after_x = compute_chip_spans();
+        const auto& arm_right = find_span(chips_after_x, "arm##right");
+        click_at((arm_right.remove_x_min + arm_right.remove_x_max) * 0.5f, arm_right.y_mid);
+        EXPECT_FALSE(node_a->IsInPersistentGroup("arm##right"));
+        EXPECT_TRUE(node_a->IsInPersistentGroup("arm##left"));
+
+        render_frame();
+        const auto chips_after_arm = compute_chip_spans();
+        const auto& a_triple = find_span(chips_after_arm, "a###same");
+        click_at((a_triple.remove_x_min + a_triple.remove_x_max) * 0.5f, a_triple.y_mid);
+        EXPECT_FALSE(node_a->IsInPersistentGroup("a###same"));
+        EXPECT_TRUE(node_a->IsInPersistentGroup("b###same"));
+    }
+
+    // 5. Clicking autocomplete suggestions with '##'/'###' adds the exact full literal group name.
+    {
+        render_frame();
+        const auto suggs = compute_suggestion_spans();
+        const auto& peer_right = find_span(suggs, "peer##right");
+        click_at((peer_right.x_min + peer_right.x_max) * 0.5f, peer_right.y_mid);
+        EXPECT_TRUE(node_a->IsInPersistentGroup("peer##right"));
+        EXPECT_FALSE(node_a->IsInPersistentGroup("peer##left"));
+        EXPECT_FALSE(node_a->IsInPersistentGroup("peer"));
+
+        render_frame();
+        const auto suggs2 = compute_suggestion_spans();
+        const auto& arm_right_sugg = find_span(suggs2, "arm##right");
+        click_at((arm_right_sugg.x_min + arm_right_sugg.x_max) * 0.5f, arm_right_sugg.y_mid);
+        EXPECT_TRUE(node_a->IsInPersistentGroup("arm##right"));
+        EXPECT_FALSE(node_a->IsInPersistentGroup("arm"));
+
+        render_frame();
+        const auto suggs3 = compute_suggestion_spans();
+        const auto& a_triple_sugg = find_span(suggs3, "a###same");
+        click_at((a_triple_sugg.x_min + a_triple_sugg.x_max) * 0.5f, a_triple_sugg.y_mid);
+        EXPECT_TRUE(node_a->IsInPersistentGroup("a###same"));
+        EXPECT_FALSE(node_a->IsInPersistentGroup("a"));
+    }
+
+    // Restore mouse and debug config cleanly.
+    io.AddMousePosEvent(-1.0f, -1.0f);
+    render_frame();
+    io.ConfigDebugHighlightIdConflicts = prev_highlight_conflicts;
+
+    Object::Delete(inspector_a);
+    tree->GetRoot()->RemoveChild(edited_parent);
+    editor->AddChild(edited_parent);
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+    std::filesystem::remove_all(temp_dir, ec);
 }

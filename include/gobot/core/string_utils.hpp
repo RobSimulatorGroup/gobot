@@ -9,6 +9,7 @@
 
 #include <gobot_export.h>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace gobot {
@@ -49,5 +50,7 @@ std::string GOBOT_EXPORT ResolveAbsoluteResourcePath(const std::string& path);
 std::string GOBOT_EXPORT GetBaseDir(std::string_view path);
 
 std::string GOBOT_EXPORT PathJoin(std::string_view base, std::string_view file);
+
+bool GOBOT_EXPORT IsValidUtf8(std::string_view text);
 
 }

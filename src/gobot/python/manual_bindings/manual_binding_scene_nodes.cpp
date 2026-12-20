@@ -27,6 +27,19 @@ void RegisterManualNodeBindings(PyNodeClass& node_class, PyNode3DClass& node3d_c
             })
             .def_property_readonly("children", &GetNodeChildren)
             .def_property_readonly("parent", &NodeGetParent)
+            .def_property_readonly("groups", &NodeGetGroups)
+            .def_property_readonly("persistent_groups", &NodeGetPersistentGroups)
+            .def("add_to_group",
+                 &NodeAddToGroup,
+                 py::arg("group"),
+                 py::arg("persistent") = false)
+            .def("remove_from_group", &NodeRemoveFromGroup, py::arg("group"))
+            .def("is_in_group", &NodeIsInGroup, py::arg("group"))
+            .def("find_nodes_in_group", &NodeFindNodesInGroup, py::arg("group"))
+            .def("find_nodes_by_type",
+                 &NodeFindNodesByType,
+                 py::arg("type_name"),
+                 py::arg("include_derived") = true)
             .def("child", &GetNodeChild, py::arg("index"))
             .def("find", &FindNode, py::arg("path"))
             .def("add_child", &NodeAddChild, py::arg("child"), py::arg("force_readable_name") = false)

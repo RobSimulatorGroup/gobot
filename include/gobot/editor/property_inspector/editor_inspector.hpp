@@ -145,6 +145,29 @@ struct InspectorAttachmentReattachCandidate {
     RepairMatchReason match_reason{RepairMatchReason::CompatibleFallback};
 };
 
+struct InspectorGroupChip {
+    std::string name;
+    bool in_all_targets{true};
+    bool has_persistent{false};
+    bool persistent_in_all{false};
+    bool has_runtime{false};
+    bool runtime_only{false};
+};
+
+struct InspectorGroupsSummary {
+    bool visible{false};
+    bool read_only{false};
+    bool is_multi_target{false};
+    std::size_t target_count{0};
+    PropertyProvenance provenance{PropertyProvenance::ClassDefault};
+    bool is_scene_instance_property{false};
+    bool can_revert_to_source{false};
+    bool can_clear_all{false};
+    bool has_explicit_empty_override{false};
+    std::vector<InspectorGroupChip> chips;
+    std::vector<std::string> autocomplete_suggestions;
+};
+
 class GOBOT_EXPORT EditorInspector : public ImGuiNode {
     GOBCLASS(EditorInspector, ImGuiNode)
 public:
@@ -289,10 +312,31 @@ public:
         return apply_safe_modal_open_;
     }
 
+    [[nodiscard]] InspectorGroupsSummary InspectGroups(const Node* scope_root = nullptr) const;
+
+    bool AddPersistentGroupToTargets(std::string_view group, EngineContext* context = nullptr);
+
+    bool RemovePersistentGroupFromTargets(std::string_view group, EngineContext* context = nullptr);
+
+    bool ClearPersistentGroupsOnTargets(EngineContext* context = nullptr);
+
+    bool RevertGroupsToSource(EngineContext* context = nullptr);
+
+    [[nodiscard]] const std::string& GetGroupsErrorNotice() const noexcept {
+        return groups_error_notice_;
+    }
+
 private:
     void BuildCommonPropertiesAndEditors();
 
     void DrawOverrideWarningsSection();
+
+    void DrawGroupsSection();
+
+    [[nodiscard]] std::vector<Node*> CollectGroupTargetNodes() const;
+
+    [[nodiscard]] bool AreGroupTargetsReadOnly(const std::vector<Node*>& nodes,
+                                               EngineContext* context = nullptr) const;
 
     enum {
         MAX_PLUGINS = 1024
@@ -366,6 +410,9 @@ private:
     OverrideRepairPlan modal_repair_plan_;
     std::string modal_stale_notice_;
     std::string modal_error_notice_;
+
+    std::string groups_add_input_;
+    std::string groups_error_notice_;
 };
 
 

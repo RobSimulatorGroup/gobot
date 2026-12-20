@@ -1185,10 +1185,14 @@ bool SetObjectPropertyCommand::MergeWith(const SceneCommand& next) {
 
 SetNodePropertyCommand::SetNodePropertyCommand(ObjectID node_id,
                                                std::string property_name,
-                                               Variant new_value)
+                                               Variant new_value,
+                                               bool allow_merge,
+                                               std::string display_name)
     : node_id_(node_id),
       property_name_(std::move(property_name)),
-      new_value_(std::move(new_value)) {
+      new_value_(std::move(new_value)),
+      allow_merge_(allow_merge),
+      display_name_(std::move(display_name)) {
 }
 
 SetNodePropertyCommand::~SetNodePropertyCommand() = default;
@@ -1364,12 +1368,16 @@ bool SetNodePropertyCommand::Undo() {
 }
 
 std::string SetNodePropertyCommand::GetName() const {
-    return "Set Node Property";
+    return display_name_.empty() ? "Set Node Property" : display_name_;
 }
 
-bool SetNodePropertyCommand::MergeWith(const SceneCommand& next) {
+bool SetNodePropertyCommand::CanMergeWith(const SceneCommand& next) const {
+    if (!allow_merge_) {
+        return false;
+    }
     const auto* set_property = dynamic_cast<const SetNodePropertyCommand*>(&next);
     if (set_property == nullptr ||
+        !set_property->allow_merge_ ||
         set_property->node_id_ != node_id_ ||
         set_property->property_name_ != property_name_ ||
         set_property->use_override_ != use_override_ ||
@@ -1377,10 +1385,179 @@ bool SetNodePropertyCommand::MergeWith(const SceneCommand& next) {
         set_property->override_target_path_ != override_target_path_) {
         return false;
     }
+    return true;
+}
+
+bool SetNodePropertyCommand::MergeWith(const SceneCommand& next) {
+    if (!CanMergeWith(next)) {
+        return false;
+    }
+    const auto* set_property = dynamic_cast<const SetNodePropertyCommand*>(&next);
     new_value_ = set_property->new_value_;
     after_undo_state_ = set_property->after_undo_state_;
     redo_name_ = set_property->redo_name_;
     return true;
+}
+
+ModifyNodeGroupCommand::ModifyNodeGroupCommand(ObjectID node_id,
+                                               Operation operation,
+                                               std::string group,
+                                               std::string display_name)
+    : node_id_(node_id),
+      operation_(operation),
+      group_(std::move(group)),
+      display_name_(std::move(display_name)) {
+}
+
+ModifyNodeGroupCommand::~ModifyNodeGroupCommand() = default;
+
+bool ModifyNodeGroupCommand::Do() {
+    if (executed_) {
+        if (is_noop_) {
+            return ResolveNode(node_id_, GetName(), "target") != nullptr;
+        }
+        return inner_command_ != nullptr && inner_command_->Do();
+    }
+
+    Node* node = ResolveNode(node_id_, GetName(), "target");
+    if (node == nullptr) {
+        return false;
+    }
+    if (!Node::IsValidGroupName(group_)) {
+        LOG_ERROR("{} failed: invalid group name '{}'.", GetName(), group_);
+        return false;
+    }
+    std::string edit_error;
+    if (!node->CanEditProperty("groups", &edit_error)) {
+        LOG_ERROR("{} failed: {}", GetName(), edit_error);
+        return false;
+    }
+
+    std::vector<std::string> target_groups = node->GetPersistentGroups();
+    if (operation_ == Operation::Add) {
+        if (node->IsInPersistentGroup(group_)) {
+            executed_ = true;
+            is_noop_ = true;
+            return true;
+        }
+        target_groups.push_back(group_);
+        std::vector<std::string> canonical;
+        if (!Node::CanonicalizeGroupNames(target_groups, &canonical, nullptr)) {
+            LOG_ERROR("{} failed: unable to canonicalize groups on node '{}'.",
+                      GetName(),
+                      node->GetName());
+            return false;
+        }
+        target_groups = std::move(canonical);
+    } else {
+        if (!node->IsInPersistentGroup(group_)) {
+            executed_ = true;
+            is_noop_ = true;
+            return true;
+        }
+        target_groups.erase(
+                std::remove(target_groups.begin(), target_groups.end(), group_),
+                target_groups.end());
+    }
+
+    auto delegate = std::make_unique<SetNodePropertyCommand>(
+            node_id_,
+            "groups",
+            Variant(std::move(target_groups)),
+            /*allow_merge=*/false,
+            GetName());
+    if (!delegate->Do()) {
+        return false;
+    }
+    inner_command_ = std::move(delegate);
+    executed_ = true;
+    is_noop_ = false;
+    return true;
+}
+
+bool ModifyNodeGroupCommand::Undo() {
+    if (!executed_) {
+        return false;
+    }
+    if (is_noop_) {
+        return ResolveNode(node_id_, GetName(), "target") != nullptr;
+    }
+    return inner_command_ != nullptr && inner_command_->Undo();
+}
+
+bool ModifyNodeGroupCommand::Rollback() {
+    if (!executed_) {
+        return false;
+    }
+    if (!Undo()) {
+        return false;
+    }
+    executed_ = false;
+    is_noop_ = false;
+    inner_command_.reset();
+    return true;
+}
+
+std::string ModifyNodeGroupCommand::GetName() const {
+    if (!display_name_.empty()) {
+        return display_name_;
+    }
+    return operation_ == Operation::Add
+                   ? fmt::format("Add Group '{}'", group_)
+                   : fmt::format("Remove Group '{}'", group_);
+}
+
+bool ModifyNodeGroupCommand::CanMergeWith(const SceneCommand& next) const {
+    (void)next;
+    return false;
+}
+
+bool ModifyNodeGroupCommand::MergeWith(const SceneCommand& next) {
+    (void)next;
+    return false;
+}
+
+bool ModifyNodeGroupCommand::AffectsSceneDirtyState() const {
+    return !is_noop_;
+}
+
+bool ModifyNodeGroupCommand::DidLastFailureMutateScene() const {
+    return inner_command_ != nullptr && inner_command_->DidLastFailureMutateScene();
+}
+
+void ModifyNodeGroupCommand::CollectReferencedPackedScenes(
+        std::vector<Ref<PackedScene>>* out_scenes) const {
+    if (inner_command_ != nullptr) {
+        inner_command_->CollectReferencedPackedScenes(out_scenes);
+    }
+}
+
+std::unique_ptr<SceneCommand> MakeAddNodeToGroupCommand(
+        const Node* node,
+        std::string_view group) {
+    if (node == nullptr || node->IsDeletedInUndo() || !Node::IsValidGroupName(group)) {
+        return nullptr;
+    }
+    if (node->IsInPersistentGroup(group)) {
+        return nullptr;
+    }
+    return std::make_unique<ModifyNodeGroupCommand>(
+            node->GetInstanceId(),
+            ModifyNodeGroupCommand::Operation::Add,
+            std::string(group));
+}
+
+std::unique_ptr<SceneCommand> MakeRemoveNodeFromGroupCommand(
+        const Node* node,
+        std::string_view group) {
+    if (node == nullptr || node->IsDeletedInUndo() || !Node::IsValidGroupName(group) ||
+        !node->IsInPersistentGroup(group)) {
+        return nullptr;
+    }
+    return std::make_unique<ModifyNodeGroupCommand>(
+            node->GetInstanceId(),
+            ModifyNodeGroupCommand::Operation::Remove,
+            std::string(group));
 }
 
 ClearPropertyOverrideCommand::ClearPropertyOverrideCommand(

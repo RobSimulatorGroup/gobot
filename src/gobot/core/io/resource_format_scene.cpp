@@ -754,7 +754,14 @@ bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json,
                 const PropertyInfo prop_info = GetScenePropertyInfo(reflected);
                 if (prop_info.depends_on.empty()) {
                     Variant accepted_value;
-                    if (node->ValidatePropertyValue(property_name, property_value, &accepted_value) &&
+                    const bool valid = node->ValidatePropertyValue(property_name, property_value, &accepted_value);
+                    if (!valid && property_name == "groups") {
+                        LOG_ERROR("Invalid 'groups' property value on scene node '{}' in '{}'.",
+                                  node_data.name,
+                                  local_path_);
+                        return false;
+                    }
+                    if (valid &&
                         accepted_value.is_valid() &&
                         (accepted_value.get_type() == property_type || accepted_value.convert(property_type))) {
                         property_value = std::move(accepted_value);
@@ -1046,12 +1053,13 @@ bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json,
                                 });
 
                         for (auto& entry : parsed_target_overrides) {
+                            Variant effective_value;
                             const bool accepted =
                                     validation_node != nullptr
                                             ? Node::ApplyValidatedOverrideValue(
-                                                      validation_node, entry.property, entry.value, nullptr)
+                                                      validation_node, entry.property, entry.value, &effective_value)
                                             : target_prototype->ValidatePropertyValue(
-                                                      entry.property, entry.value, nullptr);
+                                                      entry.property, entry.value, &effective_value);
                             const PropertyOverrideStatus status =
                                     accepted ? PropertyOverrideStatus::Applied : PropertyOverrideStatus::Rejected;
                             if (status == PropertyOverrideStatus::Rejected) {
@@ -1061,6 +1069,8 @@ bool ResourceFormatLoaderSceneInstance::LoadSceneNodes(const Json& nodes_json,
                                          target_type_name,
                                          node_data.name,
                                          local_path_);
+                            } else if (entry.property == "groups" && effective_value.is_valid()) {
+                                entry.value = std::move(effective_value);
                             }
                             node_data.overrides.push_back({
                                     normalized_target,

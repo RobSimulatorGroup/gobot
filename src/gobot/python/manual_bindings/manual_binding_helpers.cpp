@@ -955,6 +955,151 @@ py::list NodeGetPropertyNames(const PyNodeHandle& handle) {
     return names;
 }
 
+void NodeAddToGroup(PyNodeHandle& handle, const py::str& group_obj, bool persistent) {
+    Node* node = handle.Resolve();
+    const std::string group = py::cast<std::string>(group_obj);
+    if (!Node::IsValidGroupName(group)) {
+        throw py::value_error("invalid Gobot group name: '" + group + "'");
+    }
+
+    if (IsSceneScriptRuntimeMutation()) {
+        if (!IsNodeAccessibleInActivePlayScript(node)) {
+            throw std::runtime_error("cannot mutate a node outside the active play session runtime scene");
+        }
+        if (!node->AddToGroup(group, persistent)) {
+            throw std::runtime_error("failed to add runtime node to group '" + group + "'");
+        }
+        return;
+    }
+
+    EngineContext* owner_context = FindAppContextForSceneRoot(node);
+    if (owner_context != nullptr && owner_context->IsScenePlayActive()) {
+        throw std::runtime_error("cannot modify edited scene groups while a scene play session is active");
+    }
+
+    if (!persistent) {
+        if (!node->AddToGroup(group, false)) {
+            throw std::runtime_error("failed to add node to runtime group '" + group + "'");
+        }
+        return;
+    }
+
+    if (node->IsInPersistentGroup(group)) {
+        return;
+    }
+
+    if (owner_context != nullptr) {
+        ScopedActiveAppContext scoped_context(owner_context);
+        ExecuteSceneMutation("add_to_group", [&]() {
+            return MakeAddNodeToGroupCommand(node, group);
+        });
+        return;
+    }
+
+    auto command = MakeAddNodeToGroupCommand(node, group);
+    if (command != nullptr && !command->Do()) {
+        throw std::runtime_error("failed to add node to persistent group '" + group + "'");
+    }
+}
+
+bool NodeRemoveFromGroup(PyNodeHandle& handle, const py::str& group_obj) {
+    Node* node = handle.Resolve();
+    const std::string group = py::cast<std::string>(group_obj);
+
+    if (IsSceneScriptRuntimeMutation()) {
+        if (!IsNodeAccessibleInActivePlayScript(node)) {
+            throw std::runtime_error("cannot mutate a node outside the active play session runtime scene");
+        }
+        return node->RemoveFromGroup(group);
+    }
+
+    EngineContext* owner_context = FindAppContextForSceneRoot(node);
+    if (owner_context != nullptr && owner_context->IsScenePlayActive()) {
+        throw std::runtime_error("cannot modify edited scene groups while a scene play session is active");
+    }
+
+    const bool had_persistent = node->IsInPersistentGroup(group);
+    const bool had_runtime = node->IsInRuntimeGroup(group);
+    if (!had_persistent && !had_runtime) {
+        return false;
+    }
+
+    if (had_persistent) {
+        if (owner_context != nullptr) {
+            ScopedActiveAppContext scoped_context(owner_context);
+            ExecuteSceneMutation("remove_from_group", [&]() {
+                return MakeRemoveNodeFromGroupCommand(node, group);
+            });
+        } else {
+            auto command = MakeRemoveNodeFromGroupCommand(node, group);
+            if (command != nullptr && !command->Do()) {
+                throw std::runtime_error("failed to remove node from persistent group '" + group + "'");
+            }
+        }
+        if (had_runtime) {
+            node->RemoveFromGroup(group);
+        }
+        return true;
+    }
+
+    return node->RemoveFromGroup(group);
+}
+
+bool NodeIsInGroup(const PyNodeHandle& handle, const py::str& group_obj) {
+    const Node* node = handle.Resolve();
+    const std::string group = py::cast<std::string>(group_obj);
+    return node->IsInGroup(group);
+}
+
+std::vector<std::string> NodeGetGroups(const PyNodeHandle& handle) {
+    return handle.Resolve()->GetGroups();
+}
+
+std::vector<std::string> NodeGetPersistentGroups(const PyNodeHandle& handle) {
+    return handle.Resolve()->GetPersistentGroups();
+}
+
+py::list NodeFindNodesInGroup(const PyNodeHandle& handle, const py::str& group_obj) {
+    const Node* base = handle.Resolve();
+    const std::string group = py::cast<std::string>(group_obj);
+    py::list results;
+    if (IsSceneScriptRuntimeMutation() && !IsNodeAccessibleInActivePlayScript(base)) {
+        return results;
+    }
+    EngineContext* context = handle.state ? handle.state->context : nullptr;
+    const std::uint64_t epoch = handle.state ? handle.state->scene_epoch : 0;
+    for (Node* node : base->FindNodesInGroup(group)) {
+        if (IsSceneScriptRuntimeMutation() && !IsNodeAccessibleInActivePlayScript(node)) {
+            continue;
+        }
+        results.append(MakeTypedNodeObject(node, PyNodeOwnership::Borrowed, context, epoch));
+    }
+    return results;
+}
+
+py::list NodeFindNodesByType(
+        const PyNodeHandle& handle,
+        const py::str& type_name_obj,
+        bool include_derived) {
+    const Node* base = handle.Resolve();
+    const std::string type_name = py::cast<std::string>(type_name_obj);
+    py::list results;
+    if (IsSceneScriptRuntimeMutation() && !IsNodeAccessibleInActivePlayScript(base)) {
+        return results;
+    }
+    const NodeTypeMatchMode match_mode =
+            include_derived ? NodeTypeMatchMode::IncludeDerived : NodeTypeMatchMode::ExactOnly;
+    EngineContext* context = handle.state ? handle.state->context : nullptr;
+    const std::uint64_t epoch = handle.state ? handle.state->scene_epoch : 0;
+    for (Node* node : base->FindNodesByType(type_name, match_mode)) {
+        if (IsSceneScriptRuntimeMutation() && !IsNodeAccessibleInActivePlayScript(node)) {
+            continue;
+        }
+        results.append(MakeTypedNodeObject(node, PyNodeOwnership::Borrowed, context, epoch));
+    }
+    return results;
+}
+
 std::string NodeGetName(const PyNodeHandle& handle) {
     return handle.Resolve()->GetName();
 }

@@ -19,6 +19,7 @@
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/node_3d.hpp"
 #include "gobot/scene/scene_command.hpp"
+#include "gobot/scene/scene_tree.hpp"
 #include "gobot/type_categroy.hpp"
 #include "imgui_stdlib.h"
 #include "imgui_extension/icon_fonts/icons_material_design_icons.h"
@@ -74,6 +75,83 @@ bool ShouldHidePropertyInInspector(const Type& owner_type, const Property& prope
         return true;
     }
     return false;
+}
+
+void PushRawStringID(std::string_view key) {
+    ImGuiWindow* window = ImGui::GetCurrentWindow();
+    const ImGuiID seed = window->IDStack.back();
+    const char* data = key.empty() ? "" : key.data();
+    const ImGuiID id = ImHashData(data, key.size(), seed);
+    ImGui::PushOverrideID(id);
+}
+
+bool LiteralTextButtonEx(const char* widget_id,
+                         std::string_view label,
+                         ImGuiButtonFlags flags) {
+    ImGuiWindow* window = ImGui::GetCurrentWindow();
+    if (window->SkipItems) {
+        return false;
+    }
+
+    ImGuiContext& g = *GImGui;
+    const ImGuiStyle& style = g.Style;
+    const ImGuiID id = window->GetID(widget_id);
+    const char* text_begin = label.empty() ? "" : label.data();
+    const char* text_end = text_begin + label.size();
+    const ImVec2 label_size = ImGui::CalcTextSize(text_begin, text_end, false);
+
+    ImVec2 pos = window->DC.CursorPos;
+    if ((flags & ImGuiButtonFlags_AlignTextBaseLine) &&
+        style.FramePadding.y < window->DC.CurrLineTextBaseOffset) {
+        pos.y += window->DC.CurrLineTextBaseOffset - style.FramePadding.y;
+    }
+    const ImVec2 size = ImGui::CalcItemSize(
+            ImVec2(0.0f, 0.0f),
+            label_size.x + style.FramePadding.x * 2.0f,
+            label_size.y + style.FramePadding.y * 2.0f);
+
+    const ImRect bb(pos, ImVec2(pos.x + size.x, pos.y + size.y));
+    ImGui::ItemSize(size, style.FramePadding.y);
+    if (!ImGui::ItemAdd(bb, id)) {
+        return false;
+    }
+
+    bool hovered = false;
+    bool held = false;
+    const bool pressed = ImGui::ButtonBehavior(bb, id, &hovered, &held, flags);
+
+    const ImU32 col = ImGui::GetColorU32(
+            (held && hovered) ? ImGuiCol_ButtonActive
+                              : (hovered ? ImGuiCol_ButtonHovered : ImGuiCol_Button));
+    ImGui::RenderNavCursor(bb, id);
+    ImGui::RenderFrame(bb.Min, bb.Max, col, true, style.FrameRounding);
+
+    if (!label.empty()) {
+        const ImVec2 text_min(bb.Min.x + style.FramePadding.x, bb.Min.y + style.FramePadding.y);
+        const ImVec2 text_max(bb.Max.x - style.FramePadding.x, bb.Max.y - style.FramePadding.y);
+        if (g.LogEnabled) {
+            ImGui::LogSetNextTextDecoration("[", "]");
+            ImGui::LogRenderedText(&text_min, text_begin, text_end);
+        }
+        ImGui::RenderTextClippedEx(window->DrawList,
+                                   text_min,
+                                   text_max,
+                                   text_begin,
+                                   text_end,
+                                   &label_size,
+                                   style.ButtonTextAlign,
+                                   &bb);
+    }
+    return pressed;
+}
+
+bool SmallLiteralTextButton(const char* widget_id, std::string_view label) {
+    ImGuiContext& g = *GImGui;
+    const float backup_padding_y = g.Style.FramePadding.y;
+    g.Style.FramePadding.y = 0.0f;
+    const bool pressed = LiteralTextButtonEx(widget_id, label, ImGuiButtonFlags_AlignTextBaseLine);
+    g.Style.FramePadding.y = backup_padding_y;
+    return pressed;
 }
 
 void DrawInspectorTypeHeader(const Type& type, const ImVec2& min, const ImVec2& max) {
@@ -570,6 +648,7 @@ PropertyDataModel* EditorInspector::GetNameProperty() {
 
 void EditorInspector::OnImGuiContent() {
     DrawOverrideWarningsSection();
+    DrawGroupsSection();
 }
 
 std::vector<OverrideWarningEntry> EditorInspector::CollectOverrideWarnings(
@@ -1848,6 +1927,591 @@ void EditorInspector::DrawOverrideWarningsSection() {
         }
         ImGui::EndPopup();
     }
+}
+
+std::vector<Node*> EditorInspector::CollectGroupTargetNodes() const {
+    std::vector<Node*> nodes;
+    std::vector<ObjectID> seen_ids;
+    auto push_cache = [&](const VariantCache& target_cache) -> bool {
+        auto* node = target_cache.object != nullptr ? Object::PointerCastTo<Node>(target_cache.object) : nullptr;
+        if (node == nullptr || node->IsDeletedInUndo()) {
+            return false;
+        }
+        const ObjectID id = node->GetInstanceId();
+        if (std::find(seen_ids.begin(), seen_ids.end(), id) == seen_ids.end()) {
+            seen_ids.push_back(id);
+            nodes.push_back(node);
+        }
+        return true;
+    };
+
+    if (!target_caches_.empty()) {
+        nodes.reserve(target_caches_.size());
+        for (const auto& target_cache : target_caches_) {
+            if (!target_cache || !push_cache(*target_cache)) {
+                return {};
+            }
+        }
+    } else {
+        if (!push_cache(cache_)) {
+            return {};
+        }
+    }
+    return nodes;
+}
+
+bool EditorInspector::AreGroupTargetsReadOnly(
+        const std::vector<Node*>& nodes,
+        EngineContext* context) const {
+    if (nodes.empty()) {
+        return true;
+    }
+    Editor* editor = Editor::GetInstanceOrNull();
+    EngineContext* effective_context =
+            context != nullptr ? context : (editor != nullptr ? editor->GetEngineContext() : nullptr);
+    if ((editor != nullptr && editor->IsPlayActiveOrResetPending()) ||
+        (effective_context != nullptr && effective_context->IsScenePlayActive())) {
+        return true;
+    }
+    for (const Node* node : nodes) {
+        if (node == nullptr || node->IsDeletedInUndo()) {
+            return true;
+        }
+        if (editor != nullptr && editor->IsRuntimeNode(node)) {
+            return true;
+        }
+        std::string edit_error;
+        if (!node->CanEditProperty("groups", &edit_error)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+InspectorGroupsSummary EditorInspector::InspectGroups(const Node* scope_root) const {
+    InspectorGroupsSummary summary;
+    const std::vector<Node*> nodes = CollectGroupTargetNodes();
+    if (nodes.empty()) {
+        return summary;
+    }
+
+    summary.visible = true;
+    summary.target_count = nodes.size();
+    summary.is_multi_target = nodes.size() > 1;
+    summary.read_only = AreGroupTargetsReadOnly(nodes);
+
+    Editor* editor = Editor::GetInstanceOrNull();
+    const Node* edited_scene_root =
+            scope_root != nullptr
+                    ? scope_root
+                    : (editor != nullptr ? editor->GetEditedSceneRoot() : nullptr);
+
+    struct GroupCounts {
+        std::size_t total_count{0};
+        std::size_t persistent_count{0};
+        std::size_t runtime_count{0};
+    };
+    std::map<std::string, GroupCounts> group_counts;
+
+    bool any_rejected = false;
+    bool any_authored = false;
+    bool any_inherited = false;
+    bool any_modified = false;
+
+    for (Node* node : nodes) {
+        const std::vector<NodeGroupInfo> infos = node->GetGroupInfos();
+        for (const auto& info : infos) {
+            auto& counts = group_counts[info.name];
+            ++counts.total_count;
+            if (info.persistent) {
+                ++counts.persistent_count;
+            }
+            if (info.runtime) {
+                ++counts.runtime_count;
+            }
+        }
+
+        const bool has_persistent = !node->GetPersistentGroups().empty();
+        if (!summary.read_only && has_persistent) {
+            summary.can_clear_all = true;
+        }
+
+        const bool is_runtime_node = editor != nullptr && editor->IsRuntimeNode(node);
+        SceneInstanceOverrideTarget override_target;
+        if (!is_runtime_node) {
+            override_target = Node::ResolvePropertyOverrideTarget(node, edited_scene_root);
+        }
+
+        if (override_target.IsValid()) {
+            summary.is_scene_instance_property = true;
+            PropertyOverride record;
+            if (override_target.instance_root->TryGetPropertyOverrideRecord(
+                        override_target.target_path, "groups", &record)) {
+                if (record.status == PropertyOverrideStatus::Applied) {
+                    any_authored = true;
+                    if (!summary.read_only) {
+                        summary.can_revert_to_source = true;
+                    }
+                    if (!has_persistent) {
+                        summary.has_explicit_empty_override = true;
+                    }
+                } else if (record.status == PropertyOverrideStatus::Rejected) {
+                    any_rejected = true;
+                    if (!summary.read_only) {
+                        summary.can_revert_to_source = true;
+                    }
+                }
+            } else if (has_persistent) {
+                any_inherited = true;
+            }
+        } else if (has_persistent) {
+            any_modified = true;
+        }
+    }
+
+    if (any_rejected) {
+        summary.provenance = PropertyProvenance::RejectedOverride;
+    } else if (any_authored) {
+        summary.provenance = PropertyProvenance::AuthoredOverride;
+    } else if (any_inherited) {
+        summary.provenance = PropertyProvenance::InheritedValue;
+    } else if (any_modified) {
+        summary.provenance = PropertyProvenance::ModifiedFromDefault;
+    } else {
+        summary.provenance = PropertyProvenance::ClassDefault;
+    }
+
+    summary.chips.reserve(group_counts.size());
+    for (const auto& [name, counts] : group_counts) {
+        InspectorGroupChip chip;
+        chip.name = name;
+        chip.in_all_targets = counts.total_count == nodes.size();
+        chip.has_persistent = counts.persistent_count > 0;
+        chip.persistent_in_all = counts.persistent_count == nodes.size();
+        chip.has_runtime = counts.runtime_count > 0;
+        chip.runtime_only = counts.persistent_count == 0 && counts.runtime_count > 0;
+        summary.chips.push_back(std::move(chip));
+    }
+
+    const Node* suggestion_scope_root = scope_root;
+    if (suggestion_scope_root == nullptr && editor != nullptr) {
+        suggestion_scope_root = summary.read_only ? editor->GetActiveSceneRoot()
+                                                  : editor->GetEditedSceneRoot();
+    }
+    if (suggestion_scope_root != nullptr) {
+        if (const SceneTree* tree = suggestion_scope_root->GetTree(); tree != nullptr) {
+            const std::vector<std::string> scene_groups = tree->GetGroupNames(suggestion_scope_root);
+            summary.autocomplete_suggestions.reserve(scene_groups.size());
+            for (const std::string& candidate : scene_groups) {
+                const auto it = group_counts.find(candidate);
+                if (it != group_counts.end() && it->second.persistent_count == nodes.size()) {
+                    continue;
+                }
+                summary.autocomplete_suggestions.push_back(candidate);
+            }
+        }
+    }
+
+    return summary;
+}
+
+bool EditorInspector::AddPersistentGroupToTargets(
+        std::string_view group,
+        EngineContext* context) {
+    groups_error_notice_.clear();
+    const std::vector<Node*> nodes = CollectGroupTargetNodes();
+    if (nodes.empty() || AreGroupTargetsReadOnly(nodes, context)) {
+        groups_error_notice_ = "Groups are read-only in the current mode.";
+        return false;
+    }
+    if (!Node::IsValidGroupName(group)) {
+        groups_error_notice_ =
+                "Invalid group name (non-empty UTF-8, <= 256 bytes, no leading/trailing spaces or control characters).";
+        return false;
+    }
+
+    std::vector<std::unique_ptr<SceneCommand>> commands;
+    commands.reserve(nodes.size());
+    for (Node* node : nodes) {
+        if (auto cmd = MakeAddNodeToGroupCommand(node, group)) {
+            commands.push_back(std::move(cmd));
+        }
+    }
+    if (commands.empty()) {
+        return false;
+    }
+
+    Editor* editor = Editor::GetInstanceOrNull();
+    EngineContext* effective_context =
+            context != nullptr ? context : (editor != nullptr ? editor->GetEngineContext() : nullptr);
+
+    std::unique_ptr<SceneCommand> command =
+            commands.size() == 1
+                    ? std::move(commands.front())
+                    : std::make_unique<CompoundSceneCommand>(
+                              fmt::format("Add Group '{}' ({} nodes)", group, commands.size()),
+                              std::move(commands),
+                              /*allow_merge=*/false,
+                              /*merge_group_id=*/0);
+
+    const bool ok = effective_context != nullptr
+                            ? effective_context->ExecuteSceneCommand(std::move(command))
+                            : command->Do();
+    if (!ok) {
+        groups_error_notice_ = fmt::format("Failed to add group '{}'.", group);
+    }
+    return ok;
+}
+
+bool EditorInspector::RemovePersistentGroupFromTargets(
+        std::string_view group,
+        EngineContext* context) {
+    groups_error_notice_.clear();
+    const std::vector<Node*> nodes = CollectGroupTargetNodes();
+    if (nodes.empty() || AreGroupTargetsReadOnly(nodes, context)) {
+        groups_error_notice_ = "Groups are read-only in the current mode.";
+        return false;
+    }
+    if (!Node::IsValidGroupName(group)) {
+        return false;
+    }
+
+    std::vector<std::unique_ptr<SceneCommand>> commands;
+    commands.reserve(nodes.size());
+    for (Node* node : nodes) {
+        if (auto cmd = MakeRemoveNodeFromGroupCommand(node, group)) {
+            commands.push_back(std::move(cmd));
+        }
+    }
+    if (commands.empty()) {
+        return false;
+    }
+
+    Editor* editor = Editor::GetInstanceOrNull();
+    EngineContext* effective_context =
+            context != nullptr ? context : (editor != nullptr ? editor->GetEngineContext() : nullptr);
+
+    std::unique_ptr<SceneCommand> command =
+            commands.size() == 1
+                    ? std::move(commands.front())
+                    : std::make_unique<CompoundSceneCommand>(
+                              fmt::format("Remove Group '{}' ({} nodes)", group, commands.size()),
+                              std::move(commands),
+                              /*allow_merge=*/false,
+                              /*merge_group_id=*/0);
+
+    const bool ok = effective_context != nullptr
+                            ? effective_context->ExecuteSceneCommand(std::move(command))
+                            : command->Do();
+    if (!ok) {
+        groups_error_notice_ = fmt::format("Failed to remove group '{}'.", group);
+    }
+    return ok;
+}
+
+bool EditorInspector::ClearPersistentGroupsOnTargets(EngineContext* context) {
+    groups_error_notice_.clear();
+    const std::vector<Node*> nodes = CollectGroupTargetNodes();
+    if (nodes.empty() || AreGroupTargetsReadOnly(nodes, context)) {
+        groups_error_notice_ = "Groups are read-only in the current mode.";
+        return false;
+    }
+
+    std::vector<std::unique_ptr<SceneCommand>> commands;
+    commands.reserve(nodes.size());
+    for (Node* node : nodes) {
+        if (node->GetPersistentGroups().empty()) {
+            continue;
+        }
+        commands.push_back(std::make_unique<SetNodePropertyCommand>(
+                node->GetInstanceId(),
+                "groups",
+                Variant(std::vector<std::string>{}),
+                /*allow_merge=*/false,
+                "Clear Groups"));
+    }
+    if (commands.empty()) {
+        return false;
+    }
+
+    Editor* editor = Editor::GetInstanceOrNull();
+    EngineContext* effective_context =
+            context != nullptr ? context : (editor != nullptr ? editor->GetEngineContext() : nullptr);
+
+    std::unique_ptr<SceneCommand> command =
+            commands.size() == 1
+                    ? std::move(commands.front())
+                    : std::make_unique<CompoundSceneCommand>(
+                              fmt::format("Clear Groups ({} nodes)", commands.size()),
+                              std::move(commands),
+                              /*allow_merge=*/false,
+                              /*merge_group_id=*/0);
+
+    const bool ok = effective_context != nullptr
+                            ? effective_context->ExecuteSceneCommand(std::move(command))
+                            : command->Do();
+    if (!ok) {
+        groups_error_notice_ = "Failed to clear persistent groups.";
+    }
+    return ok;
+}
+
+bool EditorInspector::RevertGroupsToSource(EngineContext* context) {
+    groups_error_notice_.clear();
+    const std::vector<Node*> nodes = CollectGroupTargetNodes();
+    if (nodes.empty() || AreGroupTargetsReadOnly(nodes, context)) {
+        groups_error_notice_ = "Groups are read-only in the current mode.";
+        return false;
+    }
+
+    Editor* editor = Editor::GetInstanceOrNull();
+    const Node* edited_scene_root = editor != nullptr ? editor->GetEditedSceneRoot() : nullptr;
+
+    std::vector<std::unique_ptr<SceneCommand>> commands;
+    commands.reserve(nodes.size());
+    for (Node* node : nodes) {
+        const SceneInstanceOverrideTarget resolved =
+                Node::ResolvePropertyOverrideTarget(node, edited_scene_root);
+        if (!resolved.IsValid()) {
+            continue;
+        }
+        PropertyOverride record;
+        if (!resolved.instance_root->TryGetPropertyOverrideRecord(
+                    resolved.target_path, "groups", &record)) {
+            continue;
+        }
+        if (record.status != PropertyOverrideStatus::Applied &&
+            record.status != PropertyOverrideStatus::Rejected) {
+            continue;
+        }
+        commands.push_back(std::make_unique<ClearPropertyOverrideCommand>(
+                resolved.instance_root->GetInstanceId(),
+                resolved.target_path,
+                "groups"));
+    }
+    if (commands.empty()) {
+        return false;
+    }
+
+    EngineContext* effective_context =
+            context != nullptr ? context : (editor != nullptr ? editor->GetEngineContext() : nullptr);
+
+    std::unique_ptr<SceneCommand> command =
+            commands.size() == 1
+                    ? std::move(commands.front())
+                    : std::make_unique<CompoundSceneCommand>(
+                              fmt::format("Revert groups ({} nodes)", commands.size()),
+                              std::move(commands),
+                              /*allow_merge=*/false,
+                              /*merge_group_id=*/0);
+
+    const bool ok = effective_context != nullptr
+                            ? effective_context->ExecuteSceneCommand(std::move(command))
+                            : command->Do();
+    if (!ok) {
+        groups_error_notice_ = "Failed to revert groups override.";
+    }
+    return ok;
+}
+
+void EditorInspector::DrawGroupsSection() {
+    const InspectorGroupsSummary summary = InspectGroups();
+    if (!summary.visible) {
+        return;
+    }
+
+    if (!property_filter_.empty()) {
+        bool matches_filter = ContainsPropertyFilterCaseInsensitive("groups", property_filter_);
+        if (!matches_filter) {
+            for (const auto& chip : summary.chips) {
+                if (ContainsPropertyFilterCaseInsensitive(chip.name, property_filter_)) {
+                    matches_filter = true;
+                    break;
+                }
+            }
+        }
+        if (!matches_filter) {
+            return;
+        }
+    }
+
+    ImGui::PushID("InspectorGroupsSection");
+    if (!ImGui::CollapsingHeader("Groups", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::PopID();
+        return;
+    }
+
+    if (summary.read_only) {
+        ImGui::TextDisabled("Read-only in Play Mode");
+    } else if (summary.provenance == PropertyProvenance::AuthoredOverride) {
+        ImGui::TextColored(ImVec4(0.35f, 0.72f, 1.0f, 1.0f),
+                           "%s",
+                           summary.has_explicit_empty_override ? "Override (Cleared)" : "Override");
+    } else if (summary.provenance == PropertyProvenance::RejectedOverride) {
+        ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.25f, 1.0f), "Rejected Override");
+    } else if (summary.provenance == PropertyProvenance::InheritedValue) {
+        ImGui::TextDisabled("Inherited");
+    }
+
+    if (summary.can_revert_to_source) {
+        ImGui::SameLine();
+        if (SmallLiteralTextButton("GroupsRevert", "Revert")) {
+            RevertGroupsToSource();
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
+            ImGui::SetTooltip("Revert persistent groups override to source scene");
+        }
+    }
+    if (summary.can_clear_all) {
+        if (summary.read_only ||
+            summary.provenance == PropertyProvenance::AuthoredOverride ||
+            summary.provenance == PropertyProvenance::RejectedOverride ||
+            summary.provenance == PropertyProvenance::InheritedValue ||
+            summary.can_revert_to_source) {
+            ImGui::SameLine();
+        }
+        if (SmallLiteralTextButton("GroupsClear", "Clear")) {
+            ClearPersistentGroupsOnTargets();
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
+            ImGui::SetTooltip("Clear persistent groups (writes explicit [] override on scene instances)");
+        }
+    }
+
+    if (summary.chips.empty()) {
+        ImGui::TextDisabled("%s",
+                            summary.has_explicit_empty_override
+                                    ? "None (explicit empty override)"
+                                    : "No groups");
+    } else {
+        std::string pending_remove;
+        const float wrap_x = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const float remove_btn_width =
+                ImGui::CalcTextSize("x", nullptr, false).x + style.FramePadding.x * 2.0f + 2.0f;
+        ImGui::PushID("GroupChips");
+        for (std::size_t idx = 0; idx < summary.chips.size(); ++idx) {
+            const InspectorGroupChip& chip = summary.chips[idx];
+            PushRawStringID(chip.name);
+
+            std::string chip_label = chip.name;
+            if (chip.has_runtime) {
+                chip_label += " [Runtime]";
+            }
+            if (summary.is_multi_target && !chip.in_all_targets) {
+                chip_label += "*";
+            }
+
+            const bool removable = !summary.read_only && chip.has_persistent;
+            const float chip_width =
+                    ImGui::CalcTextSize(chip_label.data(), chip_label.data() + chip_label.size(), false).x +
+                    style.FramePadding.x * 2.0f +
+                    (removable ? remove_btn_width : 0.0f);
+            if (idx > 0 && ImGui::GetItemRectMax().x + style.ItemSpacing.x + chip_width < wrap_x) {
+                ImGui::SameLine(0.0f, style.ItemSpacing.x);
+            }
+
+            if (chip.runtime_only) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.28f, 0.34f, 0.42f, 0.65f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.34f, 0.42f, 0.65f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.28f, 0.34f, 0.42f, 0.65f));
+                SmallLiteralTextButton("GroupChip", chip_label);
+                ImGui::PopStyleColor(3);
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
+                    ImGui::SetTooltip("Runtime-only group (not saved to .jscn; read-only in Inspector)");
+                }
+            } else {
+                SmallLiteralTextButton("GroupChip", chip_label);
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
+                    if (chip.has_runtime) {
+                        ImGui::SetTooltip("Persistent + Runtime group. Removing here clears persistent membership and preserves runtime membership.");
+                    } else if (summary.is_multi_target && !chip.persistent_in_all) {
+                        ImGui::SetTooltip("Persistent group assigned to part of the current selection.");
+                    } else {
+                        ImGui::SetTooltip("Persistent group saved in .jscn.");
+                    }
+                }
+                if (removable) {
+                    ImGui::SameLine(0.0f, 2.0f);
+                    if (SmallLiteralTextButton("GroupRemove", "x")) {
+                        pending_remove = chip.name;
+                    }
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
+                        ImGui::SetTooltip("Remove persistent group '%s'", chip.name.c_str());
+                    }
+                }
+            }
+            ImGui::PopID();
+        }
+        ImGui::PopID();
+        if (!pending_remove.empty()) {
+            RemovePersistentGroupFromTargets(pending_remove);
+        }
+    }
+
+    if (!summary.read_only) {
+        const float add_button_width = ImGui::CalcTextSize("Add").x + ImGui::GetStyle().FramePadding.x * 2.0f;
+        const float input_width = std::max(
+                64.0f,
+                ImGui::GetContentRegionAvail().x - add_button_width - ImGui::GetStyle().ItemSpacing.x);
+        ImGui::SetNextItemWidth(input_width);
+        const bool submitted = ImGui::InputTextWithHint(
+                "##GroupAddInput",
+                "Add group...",
+                &groups_add_input_,
+                ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine();
+        const bool clicked_add = ImGui::Button("Add");
+        if ((submitted || clicked_add) && !groups_add_input_.empty()) {
+            if (AddPersistentGroupToTargets(groups_add_input_)) {
+                groups_add_input_.clear();
+            }
+        }
+
+        if (!summary.autocomplete_suggestions.empty()) {
+            std::vector<std::string> filtered_suggestions;
+            for (const std::string& suggestion : summary.autocomplete_suggestions) {
+                if (groups_add_input_.empty() ||
+                    ContainsPropertyFilterCaseInsensitive(suggestion, groups_add_input_)) {
+                    filtered_suggestions.push_back(suggestion);
+                    if (filtered_suggestions.size() >= 6) {
+                        break;
+                    }
+                }
+            }
+            if (!filtered_suggestions.empty()) {
+                std::string pending_add;
+                const float wrap_x = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+                const ImGuiStyle& style = ImGui::GetStyle();
+                ImGui::TextDisabled("Existing:");
+                ImGui::PushID("GroupSuggestions");
+                for (const std::string& suggestion : filtered_suggestions) {
+                    const float suggestion_width =
+                            ImGui::CalcTextSize(suggestion.data(), suggestion.data() + suggestion.size(), false).x +
+                            style.FramePadding.x * 2.0f;
+                    if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + suggestion_width < wrap_x) {
+                        ImGui::SameLine(0.0f, style.ItemSpacing.x);
+                    }
+                    PushRawStringID(suggestion);
+                    if (SmallLiteralTextButton("GroupSuggestion", suggestion)) {
+                        pending_add = suggestion;
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::PopID();
+                if (!pending_add.empty() && AddPersistentGroupToTargets(pending_add)) {
+                    groups_add_input_.clear();
+                }
+            }
+        }
+    }
+
+    if (!groups_error_notice_.empty()) {
+        ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "%s", groups_error_notice_.c_str());
+    }
+
+    ImGui::Separator();
+    ImGui::PopID();
 }
 
 

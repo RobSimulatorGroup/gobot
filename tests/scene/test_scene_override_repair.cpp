@@ -3235,6 +3235,128 @@ TEST(SceneOverrideRepairTest, p23_2c_redo_succeeds_after_clean_undo_cycles_and_m
     }
 }
 
+TEST(SceneOverrideRepairTest, p3_2b_dangling_groups_override_repair_canonicalizes_updates_tree_and_blocks_invalid) {
+    // Source prefab after reparenting:
+    //   Robot -> Base -> Mid -> Arm (originally Base/Arm)
+    //   Robot -> Base -> Mid -> BadLink (originally Base/BadLink)
+    //   Robot -> RejectedLink (existing target)
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("Robot");
+    auto* base = Object::New<Link3D>();
+    base->SetName("Base");
+    auto* mid = Object::New<Link3D>();
+    mid->SetName("Mid");
+    auto* arm = Object::New<Link3D>();
+    arm->SetName("Arm");
+    ASSERT_TRUE(arm->AddToGroup("inherited_arm", true));
+    auto* bad_link = Object::New<Link3D>();
+    bad_link->SetName("BadLink");
+    ASSERT_TRUE(bad_link->AddToGroup("inherited_bad", true));
+    auto* rejected_link = Object::New<Link3D>();
+    rejected_link->SetName("RejectedLink");
+    ASSERT_TRUE(rejected_link->AddToGroup("inherited_rejected", true));
+    mid->AddChild(arm);
+    mid->AddChild(bad_link);
+    base->AddChild(mid);
+    robot->AddChild(base);
+    robot->AddChild(rejected_link);
+    Ref<PackedScene> scene = PackAndDelete(robot);
+
+    // 1. Dangling valid uncanonicalized raw_json ["zeta", "alpha", "zeta"] on old path "Base/Arm"
+    //    must auto-repair to "Base/Mid/Arm" WITHOUT ValueWouldChange, canonicalizing to ["alpha", "zeta"].
+    PropertyOverride valid_dangling;
+    valid_dangling.target = NodePath("Base/Arm");
+    valid_dangling.property = "groups";
+    valid_dangling.raw_json = Json::array({"zeta", "alpha", "zeta"});
+    valid_dangling.status = PropertyOverrideStatus::Unresolved;
+
+    // 2. Dangling invalid group name raw_json ["ok", " bad"] on High-confidence path "Base/BadLink"
+    //    must stay blocked (invalid value rejected, not auto-applied).
+    PropertyOverride invalid_dangling;
+    invalid_dangling.target = NodePath("Base/BadLink");
+    invalid_dangling.property = "groups";
+    invalid_dangling.raw_json = Json::array({"ok", " bad"});
+    invalid_dangling.status = PropertyOverrideStatus::Unresolved;
+
+    // 3. Rejected non-string payload [123] on existing target "RejectedLink" must stay blocked as RejectedOverride.
+    PropertyOverride rejected_existing;
+    rejected_existing.target = NodePath("RejectedLink");
+    rejected_existing.property = "groups";
+    rejected_existing.raw_json = Json::array({123});
+    rejected_existing.status = PropertyOverrideStatus::Rejected;
+
+    auto [world, inst] = InstantiateHostWithUnresolved(
+            scene,
+            "Robot",
+            {valid_dangling, invalid_dangling, rejected_existing});
+
+    auto* tree = Object::New<SceneTree>();
+    tree->Initialize();
+    Node* raw_world = world.release();
+    tree->GetRoot()->AddChild(raw_world);
+
+    Node* live_arm = inst->GetNodeOrNull(NodePath("Base/Mid/Arm"));
+    Node* live_bad = inst->GetNodeOrNull(NodePath("Base/Mid/BadLink"));
+    Node* live_rejected = inst->GetNodeOrNull(NodePath("RejectedLink"));
+    ASSERT_NE(live_arm, nullptr);
+    ASSERT_NE(live_bad, nullptr);
+    ASSERT_NE(live_rejected, nullptr);
+    ASSERT_TRUE(live_arm->AddToGroup("keep_runtime", false));
+
+    const OverrideRepairPlan plan = BuildOverrideRepairPlan(inst);
+    ASSERT_EQ(plan.safe_overrides.size(), 1u);
+    EXPECT_EQ(plan.safe_overrides[0].source_record.target, NodePath("Base/Arm"));
+    EXPECT_EQ(plan.safe_overrides[0].new_target_path, NodePath("Base/Mid/Arm"));
+    EXPECT_EQ(plan.safe_overrides[0].new_property, "groups");
+    EXPECT_EQ(plan.safe_overrides[0].expected_effective_value.get_value<std::vector<std::string>>(),
+              (std::vector<std::string>{"alpha", "zeta"}));
+
+    ASSERT_EQ(plan.manual_overrides.size(), 2u);
+    bool saw_invalid_blocked = false;
+    bool saw_rejected_blocked = false;
+    for (const auto& manual : plan.manual_overrides) {
+        if (manual.source_record.target == NodePath("Base/BadLink")) {
+            saw_invalid_blocked = true;
+            EXPECT_EQ(manual.block_reason, RepairBlockReason::NoCompatibleCandidate);
+        } else if (manual.source_record.target == NodePath("RejectedLink")) {
+            saw_rejected_blocked = true;
+            EXPECT_EQ(manual.block_reason, RepairBlockReason::RejectedOverride);
+        }
+    }
+    EXPECT_TRUE(saw_invalid_blocked);
+    EXPECT_TRUE(saw_rejected_blocked);
+
+    SceneCommandStack stack;
+    const OverrideRepairApplyResult res = ApplySafeOverrideRepairs(inst, &stack);
+    ASSERT_EQ(res.status, OverrideRepairApplyStatus::Applied);
+    EXPECT_TRUE(res.changed);
+    EXPECT_EQ(live_arm->GetPersistentGroups(), (std::vector<std::string>{"alpha", "zeta"}));
+    EXPECT_TRUE(live_arm->IsInRuntimeGroup("keep_runtime"));
+    EXPECT_EQ(tree->GetNodesInGroup("alpha"), (std::vector<Node*>{live_arm}));
+    EXPECT_EQ(tree->GetNodesInGroup("zeta"), (std::vector<Node*>{live_arm}));
+    EXPECT_FALSE(tree->HasGroup("inherited_arm"));
+    EXPECT_EQ(live_bad->GetPersistentGroups(), (std::vector<std::string>{"inherited_bad"}));
+    EXPECT_EQ(live_rejected->GetPersistentGroups(), (std::vector<std::string>{"inherited_rejected"}));
+    EXPECT_TRUE(inst->HasPropertyOverride(NodePath("Base/Mid/Arm"), "groups"));
+
+    // Undo restores inherited groups, SceneTree index, runtime group, and unresolved record.
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(live_arm->GetPersistentGroups(), (std::vector<std::string>{"inherited_arm"}));
+    EXPECT_TRUE(live_arm->IsInRuntimeGroup("keep_runtime"));
+    EXPECT_FALSE(tree->HasGroup("alpha"));
+    EXPECT_FALSE(tree->HasGroup("zeta"));
+    EXPECT_EQ(tree->GetNodesInGroup("inherited_arm"), (std::vector<Node*>{live_arm}));
+
+    // Redo reapplies cleanly.
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_EQ(live_arm->GetPersistentGroups(), (std::vector<std::string>{"alpha", "zeta"}));
+    EXPECT_EQ(tree->GetNodesInGroup("alpha"), (std::vector<Node*>{live_arm}));
+    EXPECT_TRUE(live_arm->IsInRuntimeGroup("keep_runtime"));
+
+    tree->Finalize();
+    Object::Delete(tree);
+}
+
 } // namespace gobot
 
 GOBOT_REGISTRATION {

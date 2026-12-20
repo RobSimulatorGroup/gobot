@@ -2702,3 +2702,206 @@ class Script(gobot.NodeScript):
     session.Stop();
     EXPECT_EQ(ReadText("scripts/b3a_marker.txt"), "ready,proc,phys,exit");
 }
+
+TEST_F(TestScenePlaySession, p3_2b_play_mode_clones_persistent_groups_only_and_isolates_runtime_groups_on_reset_stop) {
+    using namespace gobot;
+
+    // 1. Build a scene instance prefab with persistent groups on Root & Arm.
+    auto* prefab_src = Object::New<Robot3D>();
+    prefab_src->SetName("Bot");
+    ASSERT_TRUE(prefab_src->AddToGroup("robots", true));
+    auto* prefab_arm = Object::New<Link3D>();
+    prefab_arm->SetName("Arm");
+    ASSERT_TRUE(prefab_arm->AddToGroup("manipulator", true));
+    prefab_src->AddChild(prefab_arm);
+    auto bot_prefab = MakeRef<PackedScene>();
+    ASSERT_TRUE(bot_prefab->Pack(prefab_src));
+    Object::Delete(prefab_src);
+
+    // 2. Populate edited scene inside `tree` with both persistent and editor-side runtime groups.
+    auto* actor = Object::New<Node3D>();
+    actor->SetName("Actor");
+    ASSERT_TRUE(actor->AddToGroup("actors", true));
+    ASSERT_TRUE(actor->AddToGroup("editor_only_runtime", false));
+    root->AddChild(actor);
+
+    Node* bot_inst = bot_prefab->Instantiate();
+    ASSERT_NE(bot_inst, nullptr);
+    bot_inst->SetName("BotInst");
+    bot_inst->SetSceneInstance(bot_prefab);
+    root->AddChild(bot_inst);
+    ASSERT_TRUE(bot_inst->AddToGroup("editor_bot_runtime", false));
+    // Explicit empty override clears inherited "manipulator" on Arm.
+    ASSERT_TRUE(bot_inst->SetPropertyOverride(NodePath("Arm"), "groups", Variant(std::vector<std::string>{})));
+
+    // Confirm edited tree state before Play.
+    ASSERT_EQ(tree->GetNodesInGroup("actors"), (std::vector<Node*>{actor}));
+    ASSERT_EQ(tree->GetNodesInGroup("editor_only_runtime"), (std::vector<Node*>{actor}));
+    ASSERT_EQ(tree->GetNodesInGroup("robots"), (std::vector<Node*>{bot_inst}));
+    ASSERT_FALSE(tree->HasGroup("manipulator"));
+
+    // 3. Start Play Mode: runtime clone inherits ONLY effective persistent groups; zero edited runtime leakage.
+    ScenePlayStartOptions options;
+    options.run_node_scripts = false;
+    ASSERT_TRUE(session.Start(root, context.get(), options)) << session.GetLastError();
+    SceneTree* runtime_tree = session.GetRuntimeTree();
+    Node* runtime_root = session.GetRuntimeRoot();
+    ASSERT_NE(runtime_tree, nullptr);
+    ASSERT_NE(runtime_root, nullptr);
+    ASSERT_NE(runtime_tree, tree);
+
+    Node* rt_actor = runtime_root->GetNodeOrNull(NodePath("Actor"));
+    Node* rt_bot = runtime_root->GetNodeOrNull(NodePath("BotInst"));
+    Node* rt_arm = runtime_root->GetNodeOrNull(NodePath("BotInst/Arm"));
+    ASSERT_NE(rt_actor, nullptr);
+    ASSERT_NE(rt_bot, nullptr);
+    ASSERT_NE(rt_arm, nullptr);
+
+    EXPECT_EQ(rt_actor->GetPersistentGroups(), (std::vector<std::string>{"actors"}));
+    EXPECT_EQ(rt_actor->GetGroups(), (std::vector<std::string>{"actors"}));
+    EXPECT_EQ(rt_bot->GetPersistentGroups(), (std::vector<std::string>{"robots"}));
+    EXPECT_EQ(rt_bot->GetGroups(), (std::vector<std::string>{"robots"}));
+    EXPECT_TRUE(rt_arm->GetGroups().empty());
+
+    EXPECT_EQ(runtime_tree->GetNodesInGroup("actors"), (std::vector<Node*>{rt_actor}));
+    EXPECT_EQ(runtime_tree->GetNodesInGroup("robots"), (std::vector<Node*>{rt_bot}));
+    EXPECT_FALSE(runtime_tree->HasGroup("manipulator"));
+    EXPECT_FALSE(runtime_tree->HasGroup("editor_only_runtime"));
+    EXPECT_FALSE(runtime_tree->HasGroup("editor_bot_runtime"));
+
+    // Edited tree remains isolated with only edited nodes.
+    EXPECT_EQ(tree->GetNodesInGroup("actors"), (std::vector<Node*>{actor}));
+    EXPECT_EQ(tree->GetNodesInGroup("editor_only_runtime"), (std::vector<Node*>{actor}));
+
+    // 4. Add runtime & persistent groups inside Play Mode: strictly isolated to runtime_tree.
+    ASSERT_TRUE(rt_actor->AddToGroup("play_runtime_only", false));
+    ASSERT_TRUE(rt_actor->AddToGroup("play_persistent", true));
+    ASSERT_TRUE(rt_bot->AddToGroup("play_bot_tag", false));
+    EXPECT_EQ(runtime_tree->GetNodesInGroup("play_runtime_only"), (std::vector<Node*>{rt_actor}));
+    EXPECT_EQ(runtime_tree->GetNodesInGroup("play_persistent"), (std::vector<Node*>{rt_actor}));
+    EXPECT_EQ(runtime_tree->GetNodesInGroup("play_bot_tag"), (std::vector<Node*>{rt_bot}));
+    EXPECT_FALSE(tree->HasGroup("play_runtime_only"));
+    EXPECT_FALSE(tree->HasGroup("play_persistent"));
+    EXPECT_FALSE(tree->HasGroup("play_bot_tag"));
+
+    // 5. Reset clears all Play-time runtime & persistent mutations and restores clean clone.
+    EXPECT_EQ(session.ResetWithStatus(root, context.get()), ScenePlayResetResult::Completed);
+    SceneTree* reset_tree = session.GetRuntimeTree();
+    Node* reset_root = session.GetRuntimeRoot();
+    ASSERT_NE(reset_tree, nullptr);
+    ASSERT_NE(reset_root, nullptr);
+
+    Node* reset_actor = reset_root->GetNodeOrNull(NodePath("Actor"));
+    Node* reset_bot = reset_root->GetNodeOrNull(NodePath("BotInst"));
+    Node* reset_arm = reset_root->GetNodeOrNull(NodePath("BotInst/Arm"));
+    ASSERT_NE(reset_actor, nullptr);
+    ASSERT_NE(reset_bot, nullptr);
+    ASSERT_NE(reset_arm, nullptr);
+
+    EXPECT_EQ(reset_tree->GetNodesInGroup("actors"), (std::vector<Node*>{reset_actor}));
+    EXPECT_EQ(reset_tree->GetNodesInGroup("robots"), (std::vector<Node*>{reset_bot}));
+    EXPECT_TRUE(reset_arm->GetGroups().empty());
+    EXPECT_FALSE(reset_tree->HasGroup("play_runtime_only"));
+    EXPECT_FALSE(reset_tree->HasGroup("play_persistent"));
+    EXPECT_FALSE(reset_tree->HasGroup("play_bot_tag"));
+    EXPECT_FALSE(reset_tree->HasGroup("editor_only_runtime"));
+    EXPECT_FALSE(reset_tree->HasGroup("editor_bot_runtime"));
+
+    // 6. Stop destroys runtime tree with zero edited-scene contamination.
+    session.Stop();
+    EXPECT_EQ(actor->GetPersistentGroups(), (std::vector<std::string>{"actors"}));
+    EXPECT_TRUE(actor->IsInRuntimeGroup("editor_only_runtime"));
+    EXPECT_EQ(bot_inst->GetPersistentGroups(), (std::vector<std::string>{"robots"}));
+    EXPECT_TRUE(bot_inst->IsInRuntimeGroup("editor_bot_runtime"));
+    EXPECT_TRUE(bot_inst->HasPropertyOverride(NodePath("Arm"), "groups"));
+    EXPECT_FALSE(tree->HasGroup("play_runtime_only"));
+    EXPECT_FALSE(tree->HasGroup("play_persistent"));
+    EXPECT_FALSE(tree->HasGroup("play_bot_tag"));
+    EXPECT_EQ(tree->GetNodesInGroup("actors"), (std::vector<Node*>{actor}));
+}
+
+TEST_F(TestScenePlaySession, p3_2c_play_script_groups_queries_and_invalid_set_rejection) {
+    using namespace gobot;
+
+    auto script = MakeScript("scripts/p3_2c_groups_play.py", R"PY(
+from pathlib import Path
+import gobot
+
+
+class Script(gobot.NodeScript):
+    def _ready(self):
+        ctx = self.context
+        root = self.root
+        node = self.node
+        assert ctx is not None and root is not None and node is not None
+
+        # 1. Runtime tree inherits ONLY persistent groups; edited-tree runtime groups do not leak.
+        assert node.groups == ["actors"]
+        assert node.persistent_groups == ["actors"]
+        assert ctx.has_group("actors") is True
+        assert ctx.has_group("editor_only_rt") is False
+        assert ctx.groups() == ["actors", "robots"]
+        assert [n.name for n in ctx.nodes_in_group("actors")] == ["Actor"]
+        assert [n.name for n in ctx.nodes_in_group("robots")] == ["Bot"]
+        assert [n.name for n in ctx.nodes_by_type("Node3D", include_derived=True)] == ["EditedRoot", "Actor", "Bot"]
+        assert [n.name for n in ctx.nodes_by_type("Node3D", include_derived=False)] == ["EditedRoot", "Actor"]
+        assert [n.name for n in root.find_nodes_in_group("robots")] == ["Bot"]
+        assert [n.name for n in root.find_nodes_by_type("Robot3D")] == ["Bot"]
+
+        # 2. Invalid group inputs & str/bytes sequence guards must fail cleanly in Play Mode.
+        for bad_val, exc_type in [
+            ("robots", ValueError),
+            (b"robots", ValueError),
+            (["ok", " bad"], RuntimeError),
+            ([""], RuntimeError),
+        ]:
+            raised = False
+            try:
+                node.set("groups", bad_val)
+            except exc_type:
+                raised = True
+            assert raised, f"expected {exc_type.__name__} for {bad_val!r}"
+        assert node.persistent_groups == ["actors"]
+
+        # 3. Runtime & persistent mutations stay inside the independent runtime tree.
+        node.add_to_group("play_rt", persistent=False)
+        assert node.is_in_group("play_rt") is True
+        assert "play_rt" in ctx.groups()
+        node.set("groups", ["zeta", "alpha", "alpha"])
+        assert node.persistent_groups == ["alpha", "zeta"]
+        assert node.groups == ["alpha", "play_rt", "zeta"]
+        assert node.remove_from_group("play_rt") is True
+        assert node.is_in_group("play_rt") is False
+        assert node.remove_from_group("missing") is False
+
+        out = Path(ctx.project_path) / "scripts" / "p3_2c_ok.txt"
+        out.write_text(",".join(ctx.groups()), encoding="utf-8")
+)PY");
+
+    auto* actor = Object::New<Node3D>();
+    actor->SetName("Actor");
+    ASSERT_TRUE(actor->AddToGroup("actors", true));
+    ASSERT_TRUE(actor->AddToGroup("editor_only_rt", false));
+    actor->SetScript(script);
+    root->AddChild(actor);
+
+    auto* bot = Object::New<Robot3D>();
+    bot->SetName("Bot");
+    ASSERT_TRUE(bot->AddToGroup("robots", true));
+    root->AddChild(bot);
+
+    ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+    EXPECT_EQ(session.GetActiveScriptCount(), 1u);
+    EXPECT_EQ(ReadText("scripts/p3_2c_ok.txt"), "alpha,robots,zeta");
+
+    // Edited scene and edited tree remain completely unaffected by Play script mutations.
+    EXPECT_EQ(actor->GetPersistentGroups(), (std::vector<std::string>{"actors"}));
+    EXPECT_TRUE(actor->IsInRuntimeGroup("editor_only_rt"));
+    EXPECT_FALSE(tree->HasGroup("alpha"));
+    EXPECT_FALSE(tree->HasGroup("zeta"));
+    EXPECT_FALSE(tree->HasGroup("play_rt"));
+
+    session.Stop();
+    EXPECT_EQ(actor->GetPersistentGroups(), (std::vector<std::string>{"actors"}));
+    EXPECT_TRUE(actor->IsInRuntimeGroup("editor_only_rt"));
+}

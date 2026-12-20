@@ -45,26 +45,34 @@ Object::~Object() {
 bool Object::Set(const std::string& name, Variant value) {
     auto type = GetType();
     auto property = type.get_property(name);
-    if (!property.is_valid()) {
+    if (!property.is_valid() || property.is_readonly() || !value.is_valid()) {
         return false;
-    }
-
-    Instance self(this);
-    if (property.set_value(self, value)) {
-        return true;
     }
 
     const Type property_type = property.get_type();
-    if (!property_type.is_valid() || !value.is_valid()) {
-        return false;
+    Variant candidate_value = std::move(value);
+    if (property_type.is_valid() && candidate_value.get_type() != property_type) {
+        Variant converted = candidate_value;
+        if (converted.convert(property_type)) {
+            candidate_value = std::move(converted);
+        }
     }
 
-    Variant converted_value = std::move(value);
-    if (converted_value.get_type() != property_type && !converted_value.convert(property_type)) {
+    Variant accepted_value = candidate_value;
+    if (!ValidatePropertyValue(name, candidate_value, &accepted_value)) {
         return false;
     }
+    if (!accepted_value.is_valid()) {
+        accepted_value = std::move(candidate_value);
+    } else if (property_type.is_valid() && accepted_value.get_type() != property_type) {
+        Variant converted = accepted_value;
+        if (converted.convert(property_type)) {
+            accepted_value = std::move(converted);
+        }
+    }
 
-    return property.set_value(self, converted_value);
+    Instance self(this);
+    return property.set_value(self, accepted_value);
 }
 
 
