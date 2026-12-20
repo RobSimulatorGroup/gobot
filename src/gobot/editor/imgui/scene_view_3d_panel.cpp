@@ -12,6 +12,7 @@
 #include "gobot/editor/editor_viewport_renderer.hpp"
 #include "gobot/editor/ik_ghost_session.hpp"
 #include "gobot/editor/motion_planning_session.hpp"
+#include "gobot/editor/trajectory_execution_session.hpp"
 #include "gobot/core/os/input.hpp"
 #include "gobot/main/engine_context.hpp"
 #include "gobot/simulation/simulation_server.hpp"
@@ -508,77 +509,17 @@ void SceneView3DPanel::OnImGuiContent()
         }
     }
     static const std::vector<DebugArrow> empty_debug_arrows;
-    static const std::vector<VisualMeshRenderItem> empty_overlay_meshes;
     auto* editor = Editor::GetInstance();
     const EngineContext* engine_context = editor->GetEngineContext();
     auto* ik_session = editor->GetIKGhostSession();
     auto* planning_session = editor->GetMotionPlanningSession();
+    auto* exec_session = editor->GetTrajectoryExecutionSession();
     const std::vector<DebugArrow>& debug_arrows = engine_context != nullptr
                                                           ? engine_context->GetDebugArrows()
                                                           : empty_debug_arrows;
-    const bool show_plan_preview = (planning_session != nullptr &&
-                                    !editor->IsPlayActiveOrResetPending() &&
-                                    planning_session->IsPreviewActive());
-    const std::vector<VisualMeshRenderItem>& overlay_meshes =
-            show_plan_preview
-                    ? planning_session->GetPreviewOverlayMeshes()
-                    : ((ik_session != nullptr && ik_session->IsEnabled())
-                               ? ik_session->GetOverlayMeshes()
-                               : empty_overlay_meshes);
-
+    std::vector<VisualMeshRenderItem> overlay_meshes;
     DebugPrimitivesData debug_primitives;
-    if (planning_session != nullptr && !editor->IsPlayActiveOrResetPending()) {
-        const MotionPlanningConfig& pcfg = planning_session->GetConfig();
-        const TrajectoryDebugOverlayData& dbg = planning_session->GetDebugOverlayData();
-        if (pcfg.show_ee_path && dbg.valid && dbg.ee_path_points.size() >= 2) {
-            const Color path_color = dbg.is_stale
-                    ? Color(0.98f, 0.56f, 0.10f, 0.92f)
-                    : Color(0.16f, 0.88f, 0.96f, 0.95f);
-            for (std::size_t i = 0; i + 1 < dbg.ee_path_points.size(); ++i) {
-                debug_primitives.lines.push_back(DebugLineSegment{
-                        dbg.ee_path_points[i], dbg.ee_path_points[i + 1], path_color, 3.0f});
-            }
-        }
-        auto append_witness_marker = [&](const Vector3& wa, const Vector3& wb, const Color& col) {
-            debug_primitives.lines.push_back(DebugLineSegment{wa, wb, col, 3.0f});
-            const RealType r = 0.015;
-            for (const Vector3& pt : {wa, wb}) {
-                debug_primitives.lines.push_back(DebugLineSegment{pt - Vector3::UnitX() * r, pt + Vector3::UnitX() * r, col, 2.0f});
-                debug_primitives.lines.push_back(DebugLineSegment{pt - Vector3::UnitY() * r, pt + Vector3::UnitY() * r, col, 2.0f});
-                debug_primitives.lines.push_back(DebugLineSegment{pt - Vector3::UnitZ() * r, pt + Vector3::UnitZ() * r, col, 2.0f});
-            }
-        };
-        if (pcfg.show_collision_witnesses) {
-            if (dbg.valid && dbg.has_witness_points) {
-                const Color wcol = (dbg.sampled_mesh_intersection || dbg.sampled_margin_violation)
-                        ? Color(0.98f, 0.24f, 0.20f, 0.98f)
-                        : Color(1.0f, 0.84f, 0.16f, 0.95f);
-                append_witness_marker(dbg.witness_a, dbg.witness_b, wcol);
-            }
-            if (planning_session->IsPreviewActive()) {
-                const CurrentTimeClearanceData& cur_clr = planning_session->GetCurrentTimeClearance();
-                if (cur_clr.valid && cur_clr.has_witness_points) {
-                    const Color ccol = (cur_clr.mesh_intersection || cur_clr.margin_violation)
-                            ? Color(1.0f, 0.18f, 0.42f, 0.98f)
-                            : Color(0.86f, 0.42f, 1.0f, 0.95f);
-                    append_witness_marker(cur_clr.witness_a, cur_clr.witness_b, ccol);
-                }
-            }
-            if (ik_session != nullptr && ik_session->IsEnabled()) {
-                const IKGhostDiagnostics ik_diag = ik_session->GetDiagnostics();
-                if (ik_diag.has_witness) {
-                    append_witness_marker(ik_diag.witness_a, ik_diag.witness_b, Color(1.0f, 0.32f, 0.14f, 0.98f));
-                }
-            }
-        }
-        if (pcfg.show_link_spheres) {
-            const Color scol(0.32f, 0.78f, 1.0f, 0.50f);
-            for (const LinkSphereOverlay& sp : planning_session->CollectCurrentLinkSpheres()) {
-                debug_primitives.spheres.push_back(DebugSphereWireframe{
-                        sp.center, static_cast<RealType>(sp.radius), scol, 1.25f});
-            }
-        }
-    }
+    CollectPlanningAndExecutionOverlays(editor, &overlay_meshes, &debug_primitives);
 
     const bool show_collision_debug = true;
     viewport_renderer_->Render(view_port_,
@@ -666,7 +607,7 @@ void SceneView3DPanel::OnImGuiContent()
                         scene_view_size,
                         ImGui::GetWindowDrawList(),
                         dragged_joint != nullptr);
-    if (ik_session != nullptr && ik_session->IsEnabled()) {
+    if (ik_session != nullptr && !play_session_active && ik_session->IsEnabled()) {
         const IKGhostDiagnostics diag = ik_session->GetDiagnostics();
         auto* draw_list = ImGui::GetWindowDrawList();
         if (diag.status == IKGhostStatus::PoseNotSolved && diag.displayed_seq == diag.target_seq &&
@@ -738,7 +679,22 @@ void SceneView3DPanel::OnImGuiContent()
                            IM_COL32(242, 245, 248, 255),
                            badge_text.c_str());
     }
-    if (planning_session != nullptr && !editor->IsPlayActiveOrResetPending()) {
+    if (exec_session != nullptr && exec_session->IsActive()) {
+        std::string etext;
+        ImU32 ecol = IM_COL32(60, 195, 245, 255);
+        if (BuildTrajectoryExecutionHudBadge(exec_session, &etext, &ecol)) {
+            auto* draw_list = ImGui::GetWindowDrawList();
+            const ImVec2 tsz = ImGui::CalcTextSize(etext.c_str());
+            const ImVec2 pad{10.0f, 5.0f};
+            const ImVec2 bmin{scene_view_position.x + 10.0f,
+                              scene_view_position.y + scene_view_size.y - tsz.y - pad.y * 2.0f - 10.0f};
+            const ImVec2 bmax{bmin.x + pad.x * 2.0f + tsz.x,
+                              bmin.y + tsz.y + pad.y * 2.0f};
+            draw_list->AddRectFilled(bmin, bmax, IM_COL32(22, 24, 28, 220), 5.0f);
+            draw_list->AddRect(bmin, bmax, ecol, 5.0f, 0, 1.5f);
+            draw_list->AddText({bmin.x + pad.x, bmin.y + pad.y}, IM_COL32(242, 245, 248, 255), etext.c_str());
+        }
+    } else if (planning_session != nullptr && !editor->IsPlayActiveOrResetPending()) {
         const MotionPlanningDiagnostics pdiag = planning_session->GetDiagnostics();
         const bool show_plan_hud = (pdiag.status == MotionPlanningStatus::Planning ||
                                     pdiag.status == MotionPlanningStatus::Stale ||
@@ -816,6 +772,200 @@ void SceneView3DPanel::OnImGuiContent()
     ImGui::SetCursorScreenPos({scene_view_position.x, scene_view_position.y + scene_view_size.y});
     ImGui::Dummy({1.0f, 1.0f});
 
+}
+
+void SceneView3DPanel::CollectPlanningAndExecutionOverlays(
+        const Editor* editor,
+        std::vector<VisualMeshRenderItem>* out_overlay_meshes,
+        DebugPrimitivesData* out_debug_primitives) {
+    if (out_overlay_meshes != nullptr) {
+        out_overlay_meshes->clear();
+    }
+    if (out_debug_primitives != nullptr) {
+        out_debug_primitives->lines.clear();
+        out_debug_primitives->spheres.clear();
+    }
+    if (editor == nullptr) {
+        return;
+    }
+
+    const auto* exec_session = editor->GetTrajectoryExecutionSession();
+    const auto* planning_session = editor->GetMotionPlanningSession();
+    const auto* ik_session = editor->GetIKGhostSession();
+    const bool play_active = editor->IsPlayActiveOrResetPending();
+
+    if (exec_session != nullptr && exec_session->IsActive()) {
+        const TrajectoryExecutionConfig& ecfg = exec_session->GetActiveConfig();
+        const TrajectoryExecutionState estate = exec_session->GetState();
+        const bool fault_or_abort = (estate == TrajectoryExecutionState::Aborted ||
+                                     estate == TrajectoryExecutionState::Faulted);
+
+        if (ecfg.show_reference_ghost && out_overlay_meshes != nullptr) {
+            const Color tint = fault_or_abort ? Color(0.98f, 0.58f, 0.16f, 0.32f)
+                                              : Color(0.18f, 0.84f, 0.98f, 0.30f);
+            const Color emissive = fault_or_abort ? Color(0.32f, 0.14f, 0.04f, 1.0f)
+                                                  : Color(0.05f, 0.28f, 0.38f, 1.0f);
+            *out_overlay_meshes = exec_session->BuildReferenceGhostOverlayMeshes(
+                    planning_session, tint, emissive);
+        }
+
+        if (out_debug_primitives != nullptr) {
+            if (ecfg.show_reference_ee_path) {
+                const auto& ref_pts = exec_session->GetReferenceEndEffectorPathPoints();
+                if (ref_pts.size() >= 2) {
+                    const Color ref_color(0.16f, 0.86f, 0.96f, 0.82f);
+                    for (std::size_t i = 0; i + 1 < ref_pts.size(); ++i) {
+                        out_debug_primitives->lines.push_back(DebugLineSegment{
+                                ref_pts[i], ref_pts[i + 1], ref_color, 2.5f});
+                    }
+                }
+            }
+            if (ecfg.show_actual_ee_trail) {
+                const auto& actual_pts = exec_session->GetActualEndEffectorPathPoints();
+                const Color actual_color = fault_or_abort
+                        ? Color(0.98f, 0.34f, 0.22f, 0.98f)
+                        : Color(0.22f, 0.96f, 0.46f, 0.98f);
+                if (actual_pts.size() >= 2) {
+                    for (std::size_t i = 0; i + 1 < actual_pts.size(); ++i) {
+                        out_debug_primitives->lines.push_back(DebugLineSegment{
+                                actual_pts[i], actual_pts[i + 1], actual_color, 3.5f});
+                    }
+                }
+                if (!actual_pts.empty()) {
+                    const Vector3& tip = actual_pts.back();
+                    const RealType r = 0.012;
+                    out_debug_primitives->lines.push_back(DebugLineSegment{
+                            tip - Vector3::UnitX() * r, tip + Vector3::UnitX() * r, actual_color, 2.5f});
+                    out_debug_primitives->lines.push_back(DebugLineSegment{
+                            tip - Vector3::UnitY() * r, tip + Vector3::UnitY() * r, actual_color, 2.5f});
+                    out_debug_primitives->lines.push_back(DebugLineSegment{
+                            tip - Vector3::UnitZ() * r, tip + Vector3::UnitZ() * r, actual_color, 2.5f});
+                }
+            }
+        }
+        return;
+    }
+
+    if (play_active) {
+        return;
+    }
+
+    const bool show_plan_preview = (planning_session != nullptr && planning_session->IsPreviewActive());
+    if (out_overlay_meshes != nullptr) {
+        if (show_plan_preview) {
+            *out_overlay_meshes = planning_session->GetPreviewOverlayMeshes();
+        } else if (ik_session != nullptr && ik_session->IsEnabled()) {
+            *out_overlay_meshes = ik_session->GetOverlayMeshes();
+        }
+    }
+
+    if (planning_session != nullptr && out_debug_primitives != nullptr) {
+        const MotionPlanningConfig& pcfg = planning_session->GetConfig();
+        const TrajectoryDebugOverlayData& dbg = planning_session->GetDebugOverlayData();
+        if (pcfg.show_ee_path && dbg.valid && dbg.ee_path_points.size() >= 2) {
+            const Color path_color = dbg.is_stale
+                    ? Color(0.98f, 0.56f, 0.10f, 0.92f)
+                    : Color(0.16f, 0.88f, 0.96f, 0.95f);
+            for (std::size_t i = 0; i + 1 < dbg.ee_path_points.size(); ++i) {
+                out_debug_primitives->lines.push_back(DebugLineSegment{
+                        dbg.ee_path_points[i], dbg.ee_path_points[i + 1], path_color, 3.0f});
+            }
+        }
+        auto append_witness_marker = [&](const Vector3& wa, const Vector3& wb, const Color& col) {
+            out_debug_primitives->lines.push_back(DebugLineSegment{wa, wb, col, 3.0f});
+            const RealType r = 0.015;
+            for (const Vector3& pt : {wa, wb}) {
+                out_debug_primitives->lines.push_back(DebugLineSegment{pt - Vector3::UnitX() * r, pt + Vector3::UnitX() * r, col, 2.0f});
+                out_debug_primitives->lines.push_back(DebugLineSegment{pt - Vector3::UnitY() * r, pt + Vector3::UnitY() * r, col, 2.0f});
+                out_debug_primitives->lines.push_back(DebugLineSegment{pt - Vector3::UnitZ() * r, pt + Vector3::UnitZ() * r, col, 2.0f});
+            }
+        };
+        if (pcfg.show_collision_witnesses) {
+            if (dbg.valid && dbg.has_witness_points) {
+                const Color wcol = (dbg.sampled_mesh_intersection || dbg.sampled_margin_violation)
+                        ? Color(0.98f, 0.24f, 0.20f, 0.98f)
+                        : Color(1.0f, 0.84f, 0.16f, 0.95f);
+                append_witness_marker(dbg.witness_a, dbg.witness_b, wcol);
+            }
+            if (planning_session->IsPreviewActive()) {
+                const CurrentTimeClearanceData& cur_clr = planning_session->GetCurrentTimeClearance();
+                if (cur_clr.valid && cur_clr.has_witness_points) {
+                    const Color ccol = (cur_clr.mesh_intersection || cur_clr.margin_violation)
+                            ? Color(1.0f, 0.18f, 0.42f, 0.98f)
+                            : Color(0.86f, 0.42f, 1.0f, 0.95f);
+                    append_witness_marker(cur_clr.witness_a, cur_clr.witness_b, ccol);
+                }
+            }
+            if (ik_session != nullptr && ik_session->IsEnabled()) {
+                const IKGhostDiagnostics ik_diag = ik_session->GetDiagnostics();
+                if (ik_diag.has_witness) {
+                    append_witness_marker(ik_diag.witness_a, ik_diag.witness_b, Color(1.0f, 0.32f, 0.14f, 0.98f));
+                }
+            }
+        }
+        if (pcfg.show_link_spheres) {
+            const Color scol(0.32f, 0.78f, 1.0f, 0.50f);
+            for (const LinkSphereOverlay& sp : planning_session->CollectCurrentLinkSpheres()) {
+                out_debug_primitives->spheres.push_back(DebugSphereWireframe{
+                        sp.center, static_cast<RealType>(sp.radius), scol, 1.25f});
+            }
+        }
+    }
+}
+
+bool SceneView3DPanel::BuildTrajectoryExecutionHudBadge(
+        const TrajectoryExecutionSession* exec_session,
+        std::string* out_text,
+        ImU32* out_color) {
+    if (exec_session == nullptr || !exec_session->IsActive()) {
+        return false;
+    }
+    const TrajectoryExecutionDiagnostics diag = exec_session->GetDiagnostics();
+    const TrajectoryExecutionStats& stats = diag.stats;
+    ImU32 col = IM_COL32(60, 195, 245, 255);
+    std::string text;
+    switch (diag.state) {
+        case TrajectoryExecutionState::Initializing:
+            col = IM_COL32(82, 184, 250, 255);
+            text = "MuJoCo Tracking: Initializing...";
+            break;
+        case TrajectoryExecutionState::Executing:
+            col = IM_COL32(52, 224, 112, 255);
+            text = fmt::format("MuJoCo Tracking: Executing  t={:.2f}/{:.2f}s  peak err {:.1f} mm",
+                               stats.current_time_s,
+                               stats.trajectory_duration_s,
+                               stats.peak_ee_error_m * 1000.0);
+            break;
+        case TrajectoryExecutionState::HoldingGoal:
+            col = IM_COL32(72, 235, 174, 255);
+            text = stats.settling_window_completed
+                           ? fmt::format("MuJoCo Tracking: Goal Settled  EE {:.1f} mm / joint {:.3f} rad",
+                                         stats.settling_ee_error_m * 1000.0,
+                                         stats.settling_joint_error_rad)
+                           : fmt::format("MuJoCo Tracking: Holding Goal  t={:.2f}s", stats.current_time_s);
+            break;
+        case TrajectoryExecutionState::Aborted:
+            col = IM_COL32(250, 148, 32, 255);
+            text = fmt::format("MuJoCo Tracking: ABORTED @ t={:.2f}s  {}",
+                               stats.abort_time_s,
+                               diag.status_message.empty() ? "Safety guard triggered" : diag.status_message);
+            break;
+        case TrajectoryExecutionState::Faulted:
+            col = IM_COL32(242, 68, 68, 255);
+            text = fmt::format("MuJoCo Tracking: FAULTED  {}",
+                               diag.status_message.empty() ? "Execution interrupted" : diag.status_message);
+            break;
+        case TrajectoryExecutionState::Idle:
+        default:
+            return false;
+    }
+    if (out_text != nullptr) {
+        *out_text = std::move(text);
+    }
+    if (out_color != nullptr) {
+        *out_color = col;
+    }
+    return true;
 }
 
 void SceneView3DPanel::ClearInteractionState() {

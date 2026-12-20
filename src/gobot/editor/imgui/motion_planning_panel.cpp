@@ -11,8 +11,11 @@
 #include "gobot/editor/ik_ghost_session.hpp"
 #include "gobot/editor/motion_planning_session.hpp"
 #include "gobot/editor/planning_scene_bridge.hpp"
+#include "gobot/editor/trajectory_execution_session.hpp"
+#include "gobot/physics/physics_server.hpp"
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/robot_3d.hpp"
+#include "gobot/simulation/simulation_server.hpp"
 
 #include <imgui.h>
 
@@ -495,6 +498,387 @@ void DrawTrajectoryCurvesPlot(MotionPlanningSession* session,
     }
 }
 
+const char* ExecutionStateLabel(TrajectoryExecutionState state) {
+    switch (state) {
+        case TrajectoryExecutionState::Idle: return "Idle";
+        case TrajectoryExecutionState::Initializing: return "Initializing";
+        case TrajectoryExecutionState::Executing: return "Executing";
+        case TrajectoryExecutionState::HoldingGoal: return "Holding Goal";
+        case TrajectoryExecutionState::Aborted: return "Aborted";
+        case TrajectoryExecutionState::Faulted: return "Faulted";
+    }
+    return "Unknown";
+}
+
+ImVec4 ExecutionStateColor(TrajectoryExecutionState state) {
+    switch (state) {
+        case TrajectoryExecutionState::Initializing: return ImVec4(0.32f, 0.72f, 0.98f, 1.0f);
+        case TrajectoryExecutionState::Executing: return ImVec4(0.22f, 0.88f, 0.44f, 1.0f);
+        case TrajectoryExecutionState::HoldingGoal: return ImVec4(0.28f, 0.92f, 0.68f, 1.0f);
+        case TrajectoryExecutionState::Aborted: return ImVec4(0.98f, 0.62f, 0.16f, 1.0f);
+        case TrajectoryExecutionState::Faulted: return ImVec4(0.95f, 0.30f, 0.30f, 1.0f);
+        case TrajectoryExecutionState::Idle:
+        default: return ImVec4(0.70f, 0.74f, 0.80f, 1.0f);
+    }
+}
+
+const char* ExecutionAbortReasonLabel(TrajectoryExecutionAbortReason reason) {
+    switch (reason) {
+        case TrajectoryExecutionAbortReason::None: return "None";
+        case TrajectoryExecutionAbortReason::UnexpectedContact: return "Unexpected Contact";
+        case TrajectoryExecutionAbortReason::JointTrackingErrorExceeded: return "Joint Error Exceeded";
+        case TrajectoryExecutionAbortReason::NonFiniteState: return "Non-Finite State";
+        case TrajectoryExecutionAbortReason::CommandRejected: return "Command Rejected";
+        case TrajectoryExecutionAbortReason::SimulationFaulted: return "Simulation Faulted";
+        case TrajectoryExecutionAbortReason::StartAlignmentFailed: return "Start Alignment Failed";
+        case TrajectoryExecutionAbortReason::ExternalSessionInterrupted: return "Session Interrupted";
+    }
+    return "Unknown";
+}
+
+const char* GainPresetLabel(TrajectoryGainPreset preset) {
+    switch (preset) {
+        case TrajectoryGainPreset::Default: return "Default";
+        case TrajectoryGainPreset::Soft: return "Soft";
+        case TrajectoryGainPreset::Stiff: return "Stiff";
+        case TrajectoryGainPreset::Custom: return "Custom";
+    }
+    return "Default";
+}
+
+void DrawExecutionStatsSummary(const TrajectoryExecutionStats& stats,
+                               const TrajectoryExecutionDiagnostics& diag) {
+    ImGui::Text("Progress: %.3f / %.3f s  (%llu steps)",
+                stats.current_time_s,
+                stats.trajectory_duration_s,
+                static_cast<unsigned long long>(stats.executed_steps));
+    ImGui::Text("Start Alignment Error: %.5f rad", stats.start_position_error_rad);
+    if (!stats.peak_joint_error_joint_name.empty()) {
+        ImGui::Text("Joint Error: peak %.4f rad (%s @ %.3fs) | RMS %.4f rad",
+                    stats.peak_joint_error_rad,
+                    stats.peak_joint_error_joint_name.c_str(),
+                    stats.peak_joint_error_time_s,
+                    stats.rms_joint_error_rad);
+    } else {
+        ImGui::Text("Joint Error: peak %.4f rad | RMS %.4f rad",
+                    stats.peak_joint_error_rad,
+                    stats.rms_joint_error_rad);
+    }
+    ImGui::Text("EE Error: peak %.2f mm (@ %.3fs) | RMS %.2f mm",
+                stats.peak_ee_error_m * 1000.0,
+                stats.peak_ee_error_time_s,
+                stats.rms_ee_error_m * 1000.0);
+    if (stats.goal_reached) {
+        if (stats.settling_window_completed) {
+            ImGui::TextColored(ImVec4(0.28f, 0.92f, 0.68f, 1.0f),
+                               "Goal Settled: EE %.2f mm (max %.2f mm) | Joint %.4f rad",
+                               stats.settling_ee_error_m * 1000.0,
+                               stats.max_settled_ee_error_m * 1000.0,
+                               stats.settling_joint_error_rad);
+        } else {
+            ImGui::TextColored(ImVec4(0.32f, 0.72f, 0.98f, 1.0f),
+                               "Goal Reached at %.3f s (settling window in progress...)",
+                               stats.goal_reached_time_s);
+        }
+    }
+    if (stats.effort_saturation_steps > 0) {
+        ImGui::TextColored(ImVec4(0.98f, 0.68f, 0.20f, 1.0f),
+                           "Effort Saturation: %llu steps (%llu joint events)",
+                           static_cast<unsigned long long>(stats.effort_saturation_steps),
+                           static_cast<unsigned long long>(stats.effort_saturation_joint_events));
+    } else {
+        ImGui::TextDisabled("Effort Saturation: 0 steps");
+    }
+    if (stats.unexpected_contact_count > 0) {
+        ImGui::TextColored(ImVec4(0.95f, 0.30f, 0.30f, 1.0f),
+                           "Unexpected Contacts: %llu (%llu steps, peak %.2f N%s%s)",
+                           static_cast<unsigned long long>(stats.unexpected_contact_count),
+                           static_cast<unsigned long long>(stats.unexpected_contact_steps),
+                           stats.peak_unexpected_contact_force_n,
+                           stats.last_unexpected_contact_pair.empty() ? "" : ", ",
+                           stats.last_unexpected_contact_pair.c_str());
+    } else {
+        ImGui::TextDisabled("Unexpected Contacts: 0");
+    }
+    if (diag.abort_reason != TrajectoryExecutionAbortReason::None) {
+        ImGui::TextColored(ExecutionStateColor(diag.state),
+                           "Abort Reason: %s (t = %.3f s)",
+                           ExecutionAbortReasonLabel(diag.abort_reason),
+                           stats.abort_time_s);
+    }
+}
+
+bool DrawExecutionTelemetryPlot(const TrajectoryExecutionSession* exec,
+                                int& channel,
+                                int& selected_joint_idx) {
+    if (exec == nullptr) {
+        return false;
+    }
+    const auto& samples = exec->GetTelemetrySamples();
+    const auto& joint_names = exec->GetJointNames();
+    const TrajectoryExecutionConfig& ecfg = exec->GetActiveConfig();
+
+    static constexpr const char* kExecChannels[] = {"Joint Err", "EE Err", "Joint Track", "Effort"};
+    for (int c = 0; c < 4; ++c) {
+        if (c > 0) ImGui::SameLine();
+        const bool sel = (channel == c);
+        if (sel) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.56f, 0.72f, 1.0f));
+        }
+        ImGui::PushID(c);
+        if (ImGui::SmallButton(kExecChannels[c])) {
+            channel = c;
+        }
+        ImGui::PopID();
+        if (sel) {
+            ImGui::PopStyleColor();
+        }
+    }
+
+    const int J = static_cast<int>(joint_names.size());
+    if (J > 0) {
+        selected_joint_idx = std::clamp(selected_joint_idx, 0, J - 1);
+    } else {
+        selected_joint_idx = 0;
+    }
+
+    if ((channel == 2 || channel == 3) && J > 0) {
+        ImGui::SetNextItemWidth(170.0f);
+        if (ImGui::BeginCombo("Telemetry Joint##exec_joint",
+                              joint_names[static_cast<std::size_t>(selected_joint_idx)].c_str())) {
+            for (int j = 0; j < J; ++j) {
+                ImGui::PushID(j);
+                if (ImGui::Selectable(joint_names[static_cast<std::size_t>(j)].c_str(),
+                                      selected_joint_idx == j)) {
+                    selected_joint_idx = j;
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+    }
+
+    if (samples.empty()) {
+        ImGui::TextDisabled("Waiting for closed-loop telemetry samples...");
+        return false;
+    }
+
+    const std::size_t S = samples.size();
+    const double t_start = samples.front().time_s;
+    const double t_end = std::max(samples.back().time_s, t_start + 1e-6);
+    const double t_span = std::max(1e-6, t_end - t_start);
+
+    auto sample_primary = [&](std::size_t idx) -> double {
+        const auto& s = samples[idx];
+        switch (channel) {
+            case 0: return s.max_joint_error_rad;
+            case 1: return s.ee_error_m * 1000.0;
+            case 2:
+                return (selected_joint_idx < s.q_meas.size())
+                               ? s.q_meas[selected_joint_idx]
+                               : 0.0;
+            case 3:
+            default:
+                return (selected_joint_idx < s.effort_meas.size())
+                               ? s.effort_meas[selected_joint_idx]
+                               : s.max_abs_effort;
+        }
+    };
+    auto sample_reference = [&](std::size_t idx) -> double {
+        const auto& s = samples[idx];
+        return (selected_joint_idx < s.q_ref.size()) ? s.q_ref[selected_joint_idx] : 0.0;
+    };
+
+    double y_min = std::numeric_limits<double>::infinity();
+    double y_max = -std::numeric_limits<double>::infinity();
+    for (std::size_t i = 0; i < S; ++i) {
+        const double v = sample_primary(i);
+        if (std::isfinite(v)) {
+            y_min = std::min(y_min, v);
+            y_max = std::max(y_max, v);
+        }
+        if (channel == 2) {
+            const double vr = sample_reference(i);
+            if (std::isfinite(vr)) {
+                y_min = std::min(y_min, vr);
+                y_max = std::max(y_max, vr);
+            }
+        }
+    }
+    if (channel == 0 || channel == 1) {
+        y_min = std::min(y_min, 0.0);
+    }
+    if (channel == 0 && ecfg.max_joint_error_abort_rad > 0.0) {
+        y_max = std::max(y_max, ecfg.max_joint_error_abort_rad * 1.05);
+    }
+    if (!std::isfinite(y_min) || !std::isfinite(y_max)) {
+        y_min = -1.0;
+        y_max = 1.0;
+    }
+    double y_range = y_max - y_min;
+    if (y_range < 1e-6) {
+        y_min -= 0.05;
+        y_max += 0.05;
+        y_range = 0.10;
+    } else {
+        y_min -= 0.08 * y_range;
+        y_max += 0.08 * y_range;
+        y_range = y_max - y_min;
+    }
+
+    const float avail_w = std::max(140.0f, ImGui::GetContentRegionAvail().x);
+    constexpr float kPlotH = 124.0f;
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const ImVec2 p1(p0.x + avail_w, p0.y + kPlotH);
+    ImGui::InvisibleButton("##mp_exec_telemetry_canvas", ImVec2(avail_w, kPlotH));
+    const bool hovered = ImGui::IsItemHovered();
+
+    const float plot_x0 = p0.x + 6.0f;
+    const float plot_x1 = std::max(plot_x0 + 1.0f, p1.x - 6.0f);
+    const float plot_y0 = p0.y + 14.0f;
+    const float plot_y1 = std::max(plot_y0 + 1.0f, p1.y - 14.0f);
+    const float plot_w = plot_x1 - plot_x0;
+    const float plot_h = plot_y1 - plot_y0;
+
+    auto to_x = [&](double t) -> float {
+        return plot_x0 + static_cast<float>(std::clamp((t - t_start) / t_span, 0.0, 1.0)) * plot_w;
+    };
+    auto to_y = [&](double v) -> float {
+        const double norm = std::clamp((v - y_min) / y_range, 0.0, 1.0);
+        return plot_y1 - static_cast<float>(norm) * plot_h;
+    };
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p0, p1, IM_COL32(20, 24, 30, 235), 4.0f);
+    dl->AddRect(p0, p1, IM_COL32(66, 76, 92, 220), 4.0f);
+
+    if (y_min <= 0.0 && y_max >= 0.0) {
+        DrawDashedHLine(dl, plot_x0, plot_x1, to_y(0.0), IM_COL32(120, 130, 145, 130), 1.0f);
+    }
+    if (channel == 0 && ecfg.max_joint_error_abort_rad > 0.0) {
+        DrawDashedHLine(dl,
+                        plot_x0,
+                        plot_x1,
+                        to_y(ecfg.max_joint_error_abort_rad),
+                        IM_COL32(245, 76, 68, 210),
+                        1.2f);
+    }
+
+    const std::size_t max_draw_pts = static_cast<std::size_t>(std::max(32.0f, plot_w));
+    const std::size_t stride = (S > max_draw_pts) ? std::max<std::size_t>(1, S / max_draw_pts) : 1;
+
+    auto draw_fn_series = [&](auto&& eval_fn, ImU32 col, float thickness) {
+        if (S == 1) {
+            const double v0 = eval_fn(0);
+            if (std::isfinite(v0)) {
+                dl->AddCircleFilled(ImVec2(to_x(samples[0].time_s), to_y(v0)), 3.0f, col);
+            }
+            return;
+        }
+        double prev_v = eval_fn(0);
+        ImVec2 prev(to_x(samples[0].time_s), to_y(prev_v));
+        bool prev_ok = std::isfinite(prev_v);
+        for (std::size_t i = stride; i < S; i += stride) {
+            const double cur_v = eval_fn(i);
+            const ImVec2 cur(to_x(samples[i].time_s), to_y(cur_v));
+            const bool cur_ok = std::isfinite(cur_v);
+            if (prev_ok && cur_ok) {
+                dl->AddLine(prev, cur, col, thickness);
+            }
+            prev = cur;
+            prev_ok = cur_ok;
+        }
+        if ((S - 1) % stride != 0) {
+            const double last_v = eval_fn(S - 1);
+            if (prev_ok && std::isfinite(last_v)) {
+                dl->AddLine(prev, ImVec2(to_x(samples[S - 1].time_s), to_y(last_v)), col, thickness);
+            }
+        }
+    };
+
+    if (channel == 2) {
+        draw_fn_series(sample_reference, IM_COL32(68, 206, 245, 225), 1.6f);
+        draw_fn_series(sample_primary, IM_COL32(62, 236, 128, 245), 2.0f);
+    } else {
+        const ImU32 line_col = (channel == 0)
+                                       ? IM_COL32(248, 178, 72, 240)
+                                       : ((channel == 1)
+                                                  ? IM_COL32(76, 224, 168, 240)
+                                                  : IM_COL32(199, 125, 255, 240));
+        draw_fn_series(sample_primary, line_col, 2.0f);
+    }
+
+    // Highlight unexpected contact / saturation events on the timeline.
+    for (std::size_t i = 0; i < S; i += stride) {
+        const auto& s = samples[i];
+        if (s.unexpected_contact) {
+            const double v = sample_primary(i);
+            if (std::isfinite(v)) {
+                dl->AddCircleFilled(ImVec2(to_x(s.time_s), to_y(v)), 3.2f, IM_COL32(250, 62, 62, 255));
+            }
+        } else if (channel == 3 && s.any_effort_saturated) {
+            const double v = sample_primary(i);
+            if (std::isfinite(v)) {
+                dl->AddCircleFilled(ImVec2(to_x(s.time_s), to_y(v)), 2.8f, IM_COL32(252, 168, 48, 255));
+            }
+        }
+    }
+
+    char max_buf[32];
+    char min_buf[32];
+    std::snprintf(max_buf, sizeof(max_buf), "%.3g", y_max);
+    std::snprintf(min_buf, sizeof(min_buf), "%.3g", y_min);
+    dl->AddText(ImVec2(p0.x + 4.0f, p0.y + 1.0f), IM_COL32(170, 180, 195, 200), max_buf);
+    dl->AddText(ImVec2(p0.x + 4.0f, p1.y - 13.0f), IM_COL32(170, 180, 195, 200), min_buf);
+
+    if (hovered) {
+        const double frac = std::clamp(
+                static_cast<double>((ImGui::GetIO().MousePos.x - plot_x0) / plot_w), 0.0, 1.0);
+        const double hover_t = t_start + frac * t_span;
+        std::size_t si = 0;
+        double best_dt = std::abs(samples[0].time_s - hover_t);
+        for (std::size_t i = 1; i < S; ++i) {
+            const double dt = std::abs(samples[i].time_s - hover_t);
+            if (dt < best_dt) {
+                best_dt = dt;
+                si = i;
+            }
+        }
+        const auto& s = samples[si];
+        ImGui::BeginTooltip();
+        ImGui::Text("t = %.3f s (sample %zu/%zu)", s.time_s, si + 1, S);
+        if (channel == 0) {
+            ImGui::Text("Max Joint Error: %.4f rad", s.max_joint_error_rad);
+        } else if (channel == 1) {
+            ImGui::Text("EE Error: %.2f mm", s.ee_error_m * 1000.0);
+        } else if (channel == 2 && selected_joint_idx < s.q_ref.size() && selected_joint_idx < s.q_meas.size()) {
+            const double q_r = s.q_ref[selected_joint_idx];
+            const double q_m = s.q_meas[selected_joint_idx];
+            ImGui::Text("q_ref: %.4f rad | q_meas: %.4f rad | err: %+.4f rad", q_r, q_m, q_m - q_r);
+        } else if (channel == 3) {
+            ImGui::Text("Effort: %.3f (max |tau| %.3f%s)",
+                        sample_primary(si),
+                        s.max_abs_effort,
+                        s.any_effort_saturated ? ", SATURATED" : "");
+        }
+        if (s.unexpected_contact) {
+            ImGui::TextColored(ImVec4(0.95f, 0.30f, 0.30f, 1.0f), "Unexpected contact active");
+        }
+        ImGui::EndTooltip();
+    }
+
+    if (channel == 2) {
+        ImGui::TextDisabled("Cyan = q_ref | Green = q_meas (%zu samples)", S);
+    } else if (channel == 0) {
+        ImGui::TextDisabled("Max joint error (rad); red dashed = abort threshold (%zu samples)", S);
+    } else if (channel == 1) {
+        ImGui::TextDisabled("End-effector tracking error (mm; %zu samples)", S);
+    } else {
+        ImGui::TextDisabled("Joint effort (Nm / N); amber dot = saturated (%zu samples)", S);
+    }
+    return true;
+}
+
 } // namespace
 
 MotionPlanningPanel::MotionPlanningPanel() {
@@ -503,6 +887,8 @@ MotionPlanningPanel::MotionPlanningPanel() {
 }
 
 void MotionPlanningPanel::OnImGuiContent() {
+    execution_ui_state_ = {};
+
     auto* editor = Editor::GetInstanceOrNull();
     if (editor == nullptr) {
         ImGui::TextDisabled("Editor unavailable.");
@@ -510,21 +896,33 @@ void MotionPlanningPanel::OnImGuiContent() {
     }
 
     if (!MotionPlanningSession::IsAvailable()) {
+        execution_ui_state_.available = false;
+        execution_ui_state_.disabled_execute_reason =
+                "Rebuild Gobot with GOB_BUILD_COAL=ON to enable C++ motion planning and trajectory execution.";
         ImGui::TextColored(ImVec4(0.95f, 0.65f, 0.25f, 1.0f), "Motion Planning Unavailable");
-        ImGui::TextWrapped("Rebuild Gobot with GOB_BUILD_COAL=ON to enable C++ motion planning.");
+        ImGui::TextWrapped("Rebuild Gobot with GOB_BUILD_COAL=ON to enable C++ motion planning and MuJoCo trajectory execution.");
         return;
     }
 
     auto* session = editor->GetMotionPlanningSession();
     auto* bridge = editor->GetPlanningSceneBridge();
     auto* ik_session = editor->GetIKGhostSession();
+    auto* exec_session = editor->GetTrajectoryExecutionSession();
     if (session == nullptr || bridge == nullptr) {
         ImGui::TextDisabled("Motion planning session unavailable.");
         return;
     }
 
+    execution_ui_state_.available = TrajectoryExecutionSession::IsAvailable();
     const bool is_play_mode = editor->IsPlayActiveOrResetPending();
     const MotionPlanningDiagnostics diag = session->GetDiagnostics();
+    SimulationServer* simulation = SimulationServer::HasInstance()
+                                           ? SimulationServer::GetInstance()
+                                           : nullptr;
+    const bool worker_retiring = (simulation != nullptr && simulation->IsWorkerRetiring());
+    if (exec_session != nullptr) {
+        execution_ui_state_.observed_state = exec_session->GetState();
+    }
 
     // Status Banner
     ImGui::TextColored(StatusColor(diag.status), "Status: %s", StatusLabel(diag.status));
@@ -533,9 +931,80 @@ void MotionPlanningPanel::OnImGuiContent() {
         ImGui::TextDisabled("- %s", diag.status_message.c_str());
     }
     if (is_play_mode) {
-        ImGui::TextColored(ImVec4(0.98f, 0.62f, 0.16f, 1.0f),
-                           "Planning is paused during Play Mode.");
-        ImGui::TextWrapped("Cached start/goal and planned trajectory are preserved and will restore when Play stops.");
+        if (exec_session != nullptr && exec_session->IsActive()) {
+            execution_ui_state_.showing_active_execution = true;
+            execution_ui_state_.can_stop = true;
+            execution_ui_state_.can_restart = !worker_retiring;
+            execution_ui_state_.disabled_execute_reason =
+                    "Trajectory execution is already active; stop or restart it below.";
+
+            const TrajectoryExecutionDiagnostics ediag = exec_session->GetDiagnostics();
+            ImGui::Separator();
+            ImGui::TextColored(ExecutionStateColor(ediag.state),
+                               "MuJoCo Execution: %s",
+                               ExecutionStateLabel(ediag.state));
+            ImGui::SameLine();
+            ImGui::TextDisabled("(%s%s)",
+                                ediag.is_asynchronous ? "Async" : "Sync",
+                                (simulation != nullptr && simulation->IsPaused()) ? ", Paused" : "");
+            if (!ediag.status_message.empty()) {
+                if (ediag.state == TrajectoryExecutionState::Aborted ||
+                    ediag.state == TrajectoryExecutionState::Faulted) {
+                    ImGui::PushTextWrapPos(0.0f);
+                    ImGui::TextColored(ExecutionStateColor(ediag.state), "%s", ediag.status_message.c_str());
+                    ImGui::PopTextWrapPos();
+                } else {
+                    ImGui::TextWrapped("%s", ediag.status_message.c_str());
+                }
+            }
+
+            if (ImGui::Button("Stop Execution##exec_stop")) {
+                exec_session->Stop();
+            }
+            ImGui::SameLine();
+            ImGui::BeginDisabled(worker_retiring);
+            if (ImGui::Button("Restart##exec_restart")) {
+                if (!exec_session->Restart(editor, session)) {
+                    last_action_note_ = exec_session->GetLastError();
+                } else {
+                    last_action_note_.clear();
+                }
+            }
+            ImGui::EndDisabled();
+            if (worker_retiring && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("Waiting for previous physics worker to stop.");
+            }
+
+            // Live 3D execution overlay toggles (safe to flip during active execution).
+            const TrajectoryExecutionConfig& active_cfg = exec_session->GetActiveConfig();
+            bool show_ref_ee = active_cfg.show_reference_ee_path;
+            bool show_act_ee = active_cfg.show_actual_ee_trail;
+            bool show_ref_ghost = active_cfg.show_reference_ghost;
+            bool vis_changed = false;
+            if (ImGui::Checkbox("Ref EE Path##exec_vis", &show_ref_ee)) vis_changed = true;
+            ImGui::SameLine();
+            if (ImGui::Checkbox("Actual EE Trail##exec_vis", &show_act_ee)) vis_changed = true;
+            ImGui::SameLine();
+            if (ImGui::Checkbox("Ref Ghost##exec_vis", &show_ref_ghost)) vis_changed = true;
+            if (vis_changed) {
+                exec_session->SetVisualOverlayOptions(show_ref_ee, show_act_ee, show_ref_ghost);
+            }
+
+            ImGui::Separator();
+            if (ImGui::CollapsingHeader("Closed-Loop Metrics", ImGuiTreeNodeFlags_DefaultOpen)) {
+                DrawExecutionStatsSummary(ediag.stats, ediag);
+            }
+            if (ImGui::CollapsingHeader("Real-Time Telemetry", ImGuiTreeNodeFlags_DefaultOpen)) {
+                execution_ui_state_.showing_telemetry_plot = DrawExecutionTelemetryPlot(
+                        exec_session, exec_telemetry_channel_, exec_telemetry_joint_idx_);
+            }
+        } else {
+            execution_ui_state_.disabled_execute_reason =
+                    "Stop Play Mode before executing a trajectory in MuJoCo.";
+            ImGui::TextColored(ImVec4(0.98f, 0.62f, 0.16f, 1.0f),
+                               "Planning is paused during Play Mode.");
+            ImGui::TextWrapped("Cached start/goal and planned trajectory are preserved and will restore when Play stops.");
+        }
         if (session->HasTrajectory()) {
             ImGui::Separator();
             ImGui::Text("Cached Trajectory: %.3f s  |  Waypoints: %d (order %d)",
@@ -793,6 +1262,181 @@ void MotionPlanningPanel::OnImGuiContent() {
                     elig.inactive_joints_locked ? "OK" : "FAIL",
                     elig.stationary_start ? "OK" : "FAIL",
                     elig.stationary_goal ? "OK" : "FAIL");
+        }
+    }
+
+    // MuJoCo Closed-Loop Execution Controls & Settings
+    if (exec_session != nullptr) {
+        const bool mujoco_available = PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu);
+        std::string block_reason;
+        if (!TrajectoryExecutionSession::IsAvailable()) {
+            block_reason = "Trajectory execution requires GOB_BUILD_COAL=ON.";
+        } else if (!mujoco_available) {
+            block_reason = "MuJoCo CPU physics backend is unavailable.";
+        } else if (worker_retiring) {
+            block_reason = "Previous physics worker is still stopping.";
+        } else if (is_planning) {
+            block_reason = "Wait for motion planning to finish before executing.";
+        } else if (!session->HasTrajectory()) {
+            block_reason = "Plan or import a trajectory first.";
+        } else if (diag.status == MotionPlanningStatus::Stale) {
+            block_reason = "Trajectory is stale after scene or config changes; re-plan before executing.";
+        } else if (diag.status != MotionPlanningStatus::Ready) {
+            block_reason = "Motion planning session must be Ready before executing in MuJoCo.";
+        } else if (!session->IsTrajectoryExecutable()) {
+            block_reason = diag.execution_eligibility.reason.empty()
+                                   ? "Trajectory failed 6-gate MuJoCo execution certification."
+                                   : diag.execution_eligibility.reason;
+        }
+        execution_ui_state_.can_execute = block_reason.empty();
+        execution_ui_state_.disabled_execute_reason = block_reason;
+
+        ImGui::Separator();
+        const ImGuiTreeNodeFlags exec_header_flags =
+                session->HasTrajectory() ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None;
+        if (ImGui::CollapsingHeader("MuJoCo Closed-Loop Execution", exec_header_flags)) {
+            if (execution_ui_state_.can_execute) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.56f, 0.28f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.68f, 0.36f, 1.0f));
+            }
+            ImGui::BeginDisabled(!execution_ui_state_.can_execute);
+            if (ImGui::Button("Execute in MuJoCo##exec_start")) {
+                if (!editor->StartTrajectoryExecution()) {
+                    last_action_note_ = exec_session->GetLastError();
+                } else {
+                    last_action_note_.clear();
+                }
+            }
+            ImGui::EndDisabled();
+            if (execution_ui_state_.can_execute) {
+                ImGui::PopStyleColor(2);
+            }
+            if (!execution_ui_state_.can_execute &&
+                ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("%s", execution_ui_state_.disabled_execute_reason.c_str());
+            }
+
+            if (!exec_session->GetLastError().empty()) {
+                ImGui::PushTextWrapPos(0.0f);
+                ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
+                                   "Last Execution Error: %s",
+                                   exec_session->GetLastError().c_str());
+                ImGui::PopTextWrapPos();
+            }
+
+            TrajectoryExecutionConfig ecfg = exec_session->GetConfig();
+            bool ecfg_changed = false;
+
+            float exec_dt_f = static_cast<float>(ecfg.fixed_time_step);
+            if (ImGui::DragFloat("Fixed dt (s)##exec_dt", &exec_dt_f, 0.0002f, 0.0005f, 0.01f, "%.4f")) {
+                ecfg.fixed_time_step = std::clamp(static_cast<double>(exec_dt_f), 0.0005, 0.01);
+                ecfg_changed = true;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("MuJoCo fixed timestep during closed-loop execution (recommended <= 0.002 s).");
+            }
+
+            if (ImGui::Checkbox("Reset Robot to Start##exec_reset", &ecfg.reset_robot_to_start)) {
+                ecfg_changed = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Checkbox("Start Paused##exec_paused", &ecfg.start_paused)) {
+                ecfg_changed = true;
+            }
+            if (!ecfg.reset_robot_to_start) {
+                float tol_f = static_cast<float>(ecfg.start_alignment_tolerance_rad);
+                if (ImGui::DragFloat("Start Align Tol (rad)##exec_align", &tol_f, 0.005f, 0.0f, 1.0f, "%.3f")) {
+                    ecfg.start_alignment_tolerance_rad = std::max(0.0, static_cast<double>(tol_f));
+                    ecfg_changed = true;
+                }
+            }
+
+            if (ImGui::BeginCombo("Gain Preset##exec_gain_preset", GainPresetLabel(ecfg.gain_preset))) {
+                static constexpr TrajectoryGainPreset kPresets[] = {
+                        TrajectoryGainPreset::Default,
+                        TrajectoryGainPreset::Soft,
+                        TrajectoryGainPreset::Stiff,
+                        TrajectoryGainPreset::Custom,
+                };
+                for (TrajectoryGainPreset preset : kPresets) {
+                    if (ImGui::Selectable(GainPresetLabel(preset), ecfg.gain_preset == preset)) {
+                        ecfg.gain_preset = preset;
+                        ecfg_changed = true;
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            if (ecfg.gain_preset == TrajectoryGainPreset::Custom) {
+                float kp_f = static_cast<float>(ecfg.custom_gains.position_stiffness);
+                float kd_f = static_cast<float>(ecfg.custom_gains.velocity_damping);
+                float ki_f = static_cast<float>(ecfg.custom_gains.integral_gain);
+                float ic_f = static_cast<float>(ecfg.custom_gains.integral_limit);
+                if (ImGui::DragFloat("Custom Kp##exec_kp", &kp_f, 5.0f, 0.0f, 5000.0f, "%.1f")) {
+                    ecfg.custom_gains.position_stiffness = std::max(0.0, static_cast<double>(kp_f));
+                    ecfg_changed = true;
+                }
+                if (ImGui::DragFloat("Custom Kd##exec_kd", &kd_f, 0.5f, 0.0f, 500.0f, "%.2f")) {
+                    ecfg.custom_gains.velocity_damping = std::max(0.0, static_cast<double>(kd_f));
+                    ecfg_changed = true;
+                }
+                if (ImGui::DragFloat("Custom Ki##exec_ki", &ki_f, 0.5f, 0.0f, 500.0f, "%.2f")) {
+                    ecfg.custom_gains.integral_gain = std::max(0.0, static_cast<double>(ki_f));
+                    ecfg_changed = true;
+                }
+                if (ImGui::DragFloat("Integral Clamp##exec_ic", &ic_f, 0.5f, 0.0f, 500.0f, "%.2f")) {
+                    ecfg.custom_gains.integral_limit = std::max(0.0, static_cast<double>(ic_f));
+                    ecfg_changed = true;
+                }
+            }
+
+            if (ImGui::Checkbox("Bias Compensation (mj_rne)##exec_bias", &ecfg.compensate_bias)) {
+                ecfg_changed = true;
+            }
+            if (ImGui::Checkbox("Abort on Unexpected Contact##exec_abort_contact",
+                                &ecfg.abort_on_unexpected_contact)) {
+                ecfg_changed = true;
+            }
+            if (ecfg.abort_on_unexpected_contact) {
+                float cf_f = static_cast<float>(ecfg.unexpected_contact_force_threshold_n);
+                if (ImGui::DragFloat("Contact Force Threshold (N)##exec_cf", &cf_f, 0.25f, 0.0f, 500.0f, "%.2f")) {
+                    ecfg.unexpected_contact_force_threshold_n = std::max(0.0, static_cast<double>(cf_f));
+                    ecfg_changed = true;
+                }
+            }
+            float max_err_f = static_cast<float>(ecfg.max_joint_error_abort_rad);
+            if (ImGui::DragFloat("Max Joint Error Abort (rad)##exec_max_err", &max_err_f, 0.01f, 0.0f, 3.14f, "%.3f")) {
+                ecfg.max_joint_error_abort_rad = std::max(0.0, static_cast<double>(max_err_f));
+                ecfg_changed = true;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Set to 0 to disable tracking error safety abort.");
+            }
+
+            if (ImGui::Checkbox("Ref EE Path##exec_cfg_vis", &ecfg.show_reference_ee_path)) {
+                ecfg_changed = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Checkbox("Actual EE Trail##exec_cfg_vis", &ecfg.show_actual_ee_trail)) {
+                ecfg_changed = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Checkbox("Ref Ghost##exec_cfg_vis", &ecfg.show_reference_ghost)) {
+                ecfg_changed = true;
+            }
+
+            if (ecfg_changed) {
+                exec_session->SetConfig(ecfg);
+            }
+
+            // Allow post-run inspection of the latest completed/aborted execution metrics & telemetry.
+            if (exec_session->GetStats().executed_steps > 0 &&
+                ImGui::TreeNode("Last Run Telemetry")) {
+                const TrajectoryExecutionDiagnostics last_diag = exec_session->GetDiagnostics();
+                DrawExecutionStatsSummary(last_diag.stats, last_diag);
+                execution_ui_state_.showing_telemetry_plot = DrawExecutionTelemetryPlot(
+                        exec_session, exec_telemetry_channel_, exec_telemetry_joint_idx_);
+                ImGui::TreePop();
+            }
         }
     }
 

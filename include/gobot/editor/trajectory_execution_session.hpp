@@ -88,6 +88,10 @@ struct TrajectoryExecutionConfig {
     std::size_t max_telemetry_samples = 2000;
     double ee_trail_min_step_m = 0.002;
     std::size_t max_ee_trail_points = 4000;
+
+    bool show_reference_ee_path = true;
+    bool show_actual_ee_trail = true;
+    bool show_reference_ghost = true;
 };
 
 struct TrajectoryExecutionTelemetrySample {
@@ -165,6 +169,12 @@ public:
 
     void SetConfig(const TrajectoryExecutionConfig& config);
     [[nodiscard]] const TrajectoryExecutionConfig& GetConfig() const noexcept { return config_; }
+    [[nodiscard]] const TrajectoryExecutionConfig& GetActiveConfig() const noexcept {
+        return IsActive() ? active_config_ : config_;
+    }
+    void SetVisualOverlayOptions(bool show_reference_ee_path,
+                                 bool show_actual_ee_trail,
+                                 bool show_reference_ghost);
 
     // Pre-execution 6-gate certification + zero-shock start alignment + MuJoCo closed-loop startup.
     // Launches Play Mode with run_node_scripts=false and override_backend=MuJoCoCpu without mutating
@@ -286,6 +296,7 @@ private:
     void RecordActualEePoint(const Vector3& pt, bool force);
 
     TrajectoryExecutionConfig config_;
+    TrajectoryExecutionConfig active_config_;
     Editor* editor_ = nullptr;
 
     TrajectoryExecutionState state_ = TrajectoryExecutionState::Idle;

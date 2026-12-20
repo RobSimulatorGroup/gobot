@@ -14,13 +14,19 @@
 #include "imgui.h"
 
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace gobot {
 
+class Editor;
 class EditorViewportRenderer;
 class Joint3D;
 class Link3D;
 class Node;
+class TrajectoryExecutionSession;
+struct DebugPrimitivesData;
+struct VisualMeshRenderItem;
 
 class GOBOT_EXPORT SceneView3DPanel : public ImGuiWindow {
     GOBCLASS(SceneView3DPanel, ImGuiWindow)
@@ -46,6 +52,19 @@ public:
                               bool viewport_input_blocked);
 
     void ClearInteractionState();
+
+    // Collect transient planning / closed-loop trajectory-execution visual overlays
+    // (never mutates edited or runtime SceneTree).
+    static void CollectPlanningAndExecutionOverlays(
+            const Editor* editor,
+            std::vector<VisualMeshRenderItem>* out_overlay_meshes,
+            DebugPrimitivesData* out_debug_primitives);
+
+    // Format viewport HUD badge for an active TrajectoryExecutionSession (returns false when Idle).
+    static bool BuildTrajectoryExecutionHudBadge(
+            const TrajectoryExecutionSession* exec_session,
+            std::string* out_text,
+            ImU32* out_color);
 
     [[nodiscard]] ObjectID GetHoveredNodeId() const { return hovered_node_id_; }
     [[nodiscard]] ObjectID GetMotionTargetJointId() const { return motion_target_joint_id_; }

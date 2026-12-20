@@ -12,13 +12,17 @@
 #include "gobot/core/os/input.hpp"
 #include "gobot/core/types.hpp"
 #include "gobot/editor/editor.hpp"
+#include "gobot/editor/imgui/motion_planning_panel.hpp"
 #include "gobot/editor/imgui/physics_panel.hpp"
+#include "gobot/editor/imgui/scene_view_3d_panel.hpp"
 #include "gobot/editor/motion_planning_session.hpp"
 #include "gobot/editor/planning_scene_bridge.hpp"
 #include "gobot/editor/trajectory_execution_session.hpp"
 #include "gobot/main/engine_context.hpp"
 #include "gobot/physics/physics_server.hpp"
 #include "gobot/rendering/render_server.hpp"
+#include "gobot/rendering/renderer_debug_draw.hpp"
+#include "gobot/rendering/scene_render_items.hpp"
 #include "gobot/scene/collision_shape_3d.hpp"
 #include "gobot/scene/joint_3d.hpp"
 #include "gobot/scene/link_3d.hpp"
@@ -261,6 +265,43 @@ TEST(TestTrajectoryExecutionSession, ReportsAvailabilityMatchingBuildConfig) {
     TrajectoryExecutionSession session;
     EXPECT_FALSE(session.Start(nullptr, nullptr));
     EXPECT_EQ(session.GetState(), TrajectoryExecutionState::Idle);
+    EXPECT_FALSE(session.GetLastError().empty());
+
+    // Headless UI & 3D overlay graceful degradation when built with GOB_BUILD_COAL=OFF.
+    HeadlessEditorHarness h(/*async_stepping=*/false);
+    auto& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(1024.0f, 768.0f);
+    unsigned char* pixels = nullptr;
+    int width = 0;
+    int height = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+
+    auto* panel = Object::New<MotionPlanningPanel>();
+    ImGui::NewFrame();
+    ImGui::Begin("MotionPlanningUnavailableTest");
+    panel->OnImGuiContent();
+    ImGui::End();
+    ImGui::EndFrame();
+
+    const MotionPlanningPanelExecutionUiState& ui = panel->GetExecutionUiState();
+    EXPECT_FALSE(ui.available);
+    EXPECT_FALSE(ui.can_execute);
+    EXPECT_FALSE(ui.can_stop);
+    EXPECT_FALSE(ui.showing_active_execution);
+    EXPECT_FALSE(ui.disabled_execute_reason.empty());
+
+    std::vector<VisualMeshRenderItem> meshes;
+    DebugPrimitivesData prims;
+    SceneView3DPanel::CollectPlanningAndExecutionOverlays(h.editor, &meshes, &prims);
+    EXPECT_TRUE(meshes.empty());
+    EXPECT_TRUE(prims.Empty());
+
+    std::string hud_text;
+    ImU32 hud_col = 0;
+    EXPECT_FALSE(SceneView3DPanel::BuildTrajectoryExecutionHudBadge(
+            h.editor->GetTrajectoryExecutionSession(), &hud_text, &hud_col));
+
+    Object::Delete(panel);
 #endif
 }
 
@@ -1458,6 +1499,322 @@ TEST(TestTrajectoryExecutionSession, RuntimePhysicsProcessMutationsCancelCurrent
         ASSERT_TRUE(exec->Stop());
         WaitForWorkerRetire(h.simulation);
         EXPECT_EQ(exec->GetState(), TrajectoryExecutionState::Idle);
+    }
+}
+
+TEST(TestTrajectoryExecutionSession, PanelUiStatesTelemetryPlotsAnd3DOverlaysAcrossLifecycle) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+    const std::filesystem::path panda_dir =
+            std::filesystem::path(GOBOT_ROOT_DIR) / "examples" / "panda_trajopt";
+    if (!std::filesystem::exists(panda_dir / "world.jscn")) {
+        GTEST_SKIP() << "Panda example scene missing";
+    }
+
+    // 1. Panda full lifecycle: Idle -> Ready + Edit Preview -> Stale -> Executing -> HoldingGoal -> Idle.
+    {
+        HeadlessEditorHarness h(/*async_stepping=*/false);
+        ASSERT_TRUE(h.LoadProjectScene(panda_dir, "res://world.jscn"));
+
+        auto& io = ImGui::GetIO();
+        io.DisplaySize = ImVec2(1024.0f, 768.0f);
+        unsigned char* pixels = nullptr;
+        int width = 0;
+        int height = 0;
+        io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+
+        auto* panel = Object::New<MotionPlanningPanel>();
+        auto draw_panel = [&]() {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowSize(ImVec2(420.0f, 700.0f), ImGuiCond_Always);
+            ImGui::Begin("MotionPlanningExecUiTest");
+            panel->OnImGuiContent();
+            ImGui::End();
+            ImGui::EndFrame();
+        };
+
+        MotionPlanningSession* planning = h.editor->GetMotionPlanningSession();
+        TrajectoryExecutionSession* exec = h.editor->GetTrajectoryExecutionSession();
+        ASSERT_NE(planning, nullptr);
+        ASSERT_NE(exec, nullptr);
+
+        h.editor->UpdatePlanningSessions(0.0);
+        ASSERT_TRUE(planning->GetBridge().IsReady());
+
+        // Phase A: Idle without a trajectory -> Execute button disabled with clear reason.
+        draw_panel();
+        EXPECT_TRUE(panel->GetExecutionUiState().available);
+        EXPECT_FALSE(panel->GetExecutionUiState().can_execute);
+        EXPECT_FALSE(panel->GetExecutionUiState().can_stop);
+        EXPECT_FALSE(panel->GetExecutionUiState().showing_active_execution);
+        EXPECT_FALSE(panel->GetExecutionUiState().disabled_execute_reason.empty());
+
+        std::string hud_text;
+        ImU32 hud_col = 0;
+        EXPECT_FALSE(SceneView3DPanel::BuildTrajectoryExecutionHudBadge(exec, &hud_text, &hud_col));
+
+        // Phase B: Plan Panda order=5 trajectory & enable edit-mode timeline preview.
+        Eigen::VectorXd q_start(7);
+        q_start << 0.0, -0.5, 0.0, -1.8, 0.0, 1.5, 0.785;
+        Eigen::VectorXd q_goal(7);
+        q_goal << 0.65, -0.35, -0.25, -1.6, 0.2, 1.75, 0.35;
+
+        MotionPlanningConfig plan_cfg = planning->GetConfig();
+        plan_cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+                                   ? MotionPlanningRetimer::Toppra
+                                   : MotionPlanningRetimer::Builtin;
+        plan_cfg.spline_order = 5;
+        plan_cfg.use_default_jerk_limit = true;
+        plan_cfg.default_jerk_limit = 80.0;
+        plan_cfg.waypoints = 14;
+        ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg))
+                << planning->GetDiagnostics().status_message;
+
+        planning->StartPreview();
+        planning->SeekPreviewTime(0.15);
+        draw_panel();
+        EXPECT_TRUE(panel->GetExecutionUiState().can_execute);
+        EXPECT_TRUE(panel->GetExecutionUiState().disabled_execute_reason.empty());
+        EXPECT_EQ(panel->GetExecutionUiState().observed_state, TrajectoryExecutionState::Idle);
+
+        // Edit-mode overlay assembly emits timeline preview ghost and planned EE path.
+        std::vector<VisualMeshRenderItem> edit_meshes;
+        DebugPrimitivesData edit_prims;
+        SceneView3DPanel::CollectPlanningAndExecutionOverlays(h.editor, &edit_meshes, &edit_prims);
+        EXPECT_FALSE(edit_meshes.empty());
+        EXPECT_FALSE(edit_prims.lines.empty());
+
+        // Phase C: Stale trajectory disables Execute button with stale reason.
+        MotionPlanningConfig stale_cfg = plan_cfg;
+        stale_cfg.velocity_scale = 0.45;
+        planning->SetConfig(stale_cfg);
+        h.editor->UpdatePlanningSessions(0.0);
+        ASSERT_EQ(planning->GetStatus(), MotionPlanningStatus::Stale);
+        draw_panel();
+        EXPECT_FALSE(panel->GetExecutionUiState().can_execute);
+        EXPECT_NE(panel->GetExecutionUiState().disabled_execute_reason.find("stale"), std::string::npos);
+
+        // Re-plan cleanly back to Ready.
+        ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg));
+        const std::uint64_t scene_ver_before = h.editor->GetSceneChangeVersion();
+
+        // Phase D: Start MuJoCo closed-loop execution; verify active config freeze & live visual toggles.
+        TrajectoryExecutionConfig exec_cfg;
+        exec_cfg.fixed_time_step = 0.002;
+        exec_cfg.reset_robot_to_start = true;
+        exec_cfg.compensate_bias = true;
+        exec_cfg.abort_on_unexpected_contact = true;
+        exec_cfg.show_reference_ee_path = true;
+        exec_cfg.show_actual_ee_trail = true;
+        exec_cfg.show_reference_ghost = true;
+        exec->SetConfig(exec_cfg);
+        ASSERT_TRUE(exec->Start(h.editor, planning)) << exec->GetLastError();
+
+        // Mutating non-visual fields via SetConfig() while active must NOT alter active_config_.
+        TrajectoryExecutionConfig tampered = exec_cfg;
+        tampered.fixed_time_step = 0.05;
+        tampered.abort_on_unexpected_contact = false;
+        tampered.compensate_bias = false;
+        tampered.show_reference_ghost = false;
+        exec->SetConfig(tampered);
+        EXPECT_DOUBLE_EQ(exec->GetActiveConfig().fixed_time_step, 0.002);
+        EXPECT_TRUE(exec->GetActiveConfig().abort_on_unexpected_contact);
+        EXPECT_TRUE(exec->GetActiveConfig().compensate_bias);
+        EXPECT_FALSE(exec->GetActiveConfig().show_reference_ghost);
+        // Restore clean config & visual options.
+        exec->SetConfig(exec_cfg);
+        EXPECT_TRUE(exec->GetActiveConfig().show_reference_ghost);
+
+        // Step mid-trajectory (Executing).
+        for (int f = 0; f < 10; ++f) {
+            h.editor->AdvancePlayPhysics(0.016);
+        }
+        ASSERT_EQ(exec->GetState(), TrajectoryExecutionState::Executing);
+        EXPECT_TRUE(planning->IsSuspendedForPlayMode());
+        // Timeline preview state stays cached for post-Play restore, yet SceneView3DPanel
+        // suppresses edit-mode preview Ghost while execution is active (verified below).
+
+        // Render MotionPlanningPanel across all 4 telemetry channels in Executing state.
+        for (int ch = 0; ch < 4; ++ch) {
+            panel->SetExecutionTelemetryChannel(ch);
+            panel->SetExecutionTelemetryJointIndex(std::min(ch, 6));
+            draw_panel();
+            const auto& ui = panel->GetExecutionUiState();
+            EXPECT_TRUE(ui.showing_active_execution);
+            EXPECT_TRUE(ui.can_stop);
+            EXPECT_TRUE(ui.can_restart);
+            EXPECT_FALSE(ui.can_execute);
+            EXPECT_TRUE(ui.showing_telemetry_plot);
+            EXPECT_EQ(ui.observed_state, TrajectoryExecutionState::Executing);
+        }
+
+        // Verify 3D overlays during Executing: translucent cyan Reference Ghost + dual distinct EE lines.
+        std::vector<VisualMeshRenderItem> exec_meshes;
+        DebugPrimitivesData exec_prims;
+        SceneView3DPanel::CollectPlanningAndExecutionOverlays(h.editor, &exec_meshes, &exec_prims);
+        ASSERT_FALSE(exec_meshes.empty());
+        for (const VisualMeshRenderItem& item : exec_meshes) {
+            EXPECT_EQ(item.material.alpha_mode, AlphaMode::Blend);
+            EXPECT_FALSE(item.cast_shadow);
+            EXPECT_EQ(item.instance_id, 0u);
+            EXPECT_GT(item.material.albedo.blue(), item.material.albedo.red());
+        }
+        bool saw_cyan_ref = false;
+        bool saw_green_actual = false;
+        for (const DebugLineSegment& seg : exec_prims.lines) {
+            if (seg.color.blue() > 0.8f && seg.color.red() < 0.3f) {
+                saw_cyan_ref = true;
+            }
+            if (seg.color.green() > 0.9f && seg.color.blue() < 0.6f && seg.color.red() < 0.4f) {
+                saw_green_actual = true;
+            }
+        }
+        EXPECT_TRUE(saw_cyan_ref);
+        EXPECT_TRUE(saw_green_actual);
+
+        // Live visual toggles suppress overlays cleanly without disturbing execution.
+        exec->SetVisualOverlayOptions(false, false, false);
+        SceneView3DPanel::CollectPlanningAndExecutionOverlays(h.editor, &exec_meshes, &exec_prims);
+        EXPECT_TRUE(exec_meshes.empty());
+        EXPECT_TRUE(exec_prims.Empty());
+        exec->SetVisualOverlayOptions(true, true, true);
+
+        ASSERT_TRUE(SceneView3DPanel::BuildTrajectoryExecutionHudBadge(exec, &hud_text, &hud_col));
+        EXPECT_NE(hud_text.find("Executing"), std::string::npos);
+        EXPECT_EQ(hud_text.find("###"), std::string::npos);
+
+        // Phase E: Advance through completion + 0.2 s settling window (HoldingGoal).
+        const double target_sim_s = planning->GetTrajectoryDuration() + 0.24;
+        const int max_frames = static_cast<int>(std::ceil(target_sim_s / 0.016)) + 5;
+        for (int f = 0; f < max_frames && !exec->GetStats().settling_window_completed; ++f) {
+            h.editor->AdvancePlayPhysics(0.016);
+        }
+        ASSERT_EQ(exec->GetState(), TrajectoryExecutionState::HoldingGoal);
+        ASSERT_TRUE(exec->GetStats().settling_window_completed);
+
+        draw_panel();
+        EXPECT_TRUE(panel->GetExecutionUiState().showing_active_execution);
+        EXPECT_TRUE(panel->GetExecutionUiState().showing_telemetry_plot);
+        EXPECT_EQ(panel->GetExecutionUiState().observed_state, TrajectoryExecutionState::HoldingGoal);
+
+        ASSERT_TRUE(SceneView3DPanel::BuildTrajectoryExecutionHudBadge(exec, &hud_text, &hud_col));
+        EXPECT_NE(hud_text.find("Goal Settled"), std::string::npos);
+        EXPECT_EQ(hud_text.find("###"), std::string::npos);
+
+        // Stop restores clean Edit Mode without dirtying edited scene.
+        ASSERT_TRUE(exec->Stop());
+        h.editor->UpdatePlanningSessions(0.0);
+        draw_panel();
+        EXPECT_FALSE(panel->GetExecutionUiState().showing_active_execution);
+        EXPECT_TRUE(panel->GetExecutionUiState().can_execute);
+        EXPECT_EQ(panel->GetExecutionUiState().observed_state, TrajectoryExecutionState::Idle);
+        EXPECT_FALSE(h.editor->IsSceneDirty());
+        EXPECT_EQ(h.editor->GetSceneChangeVersion(), scene_ver_before);
+
+        Object::Delete(panel);
+    }
+
+    // 2. Aborted and Faulted states render cleanly in MotionPlanningPanel + amber/red HUD & overlays.
+    {
+        HeadlessEditorHarness h(/*async_stepping=*/false);
+        auto& io = ImGui::GetIO();
+        io.DisplaySize = ImVec2(1024.0f, 768.0f);
+        unsigned char* pixels = nullptr;
+        int width = 0;
+        int height = 0;
+        io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+
+        Node3D* edited_root = h.editor->GetEditedSceneRoot();
+        Robot3D* arm = BuildTwoDofArm("UiAbortArm", JointDriveMode::Passive, /*effort_limit=*/2.0);
+        edited_root->AddChild(arm);
+        h.editor->ClearSceneDirty();
+
+        auto* panel = Object::New<MotionPlanningPanel>();
+        auto draw_panel = [&]() {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowSize(ImVec2(420.0f, 700.0f), ImGuiCond_Always);
+            ImGui::Begin("MotionPlanningAbortUiTest");
+            panel->OnImGuiContent();
+            ImGui::End();
+            ImGui::EndFrame();
+        };
+
+        MotionPlanningSession* planning = h.editor->GetMotionPlanningSession();
+        TrajectoryExecutionSession* exec = h.editor->GetTrajectoryExecutionSession();
+        MotionPlanningConfig plan_cfg = planning->GetConfig();
+        plan_cfg.retimer = MotionPlanningSession::IsToppraAvailable()
+                                   ? MotionPlanningRetimer::Toppra
+                                   : MotionPlanningRetimer::Builtin;
+        plan_cfg.spline_order = 3;
+        plan_cfg.waypoints = 10;
+        Eigen::VectorXd q_start(2);
+        q_start << 0.0, 0.0;
+        Eigen::VectorXd q_goal(2);
+        q_goal << 0.8, 0.5;
+        ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg));
+
+        // Aborted state via tight tracking error limit.
+        TrajectoryExecutionConfig exec_cfg;
+        exec_cfg.fixed_time_step = 0.002;
+        exec_cfg.compensate_bias = false;
+        exec_cfg.abort_on_unexpected_contact = false;
+        exec_cfg.max_joint_error_abort_rad = 0.045;
+        exec->SetConfig(exec_cfg);
+        ASSERT_TRUE(exec->Start(h.editor, planning)) << exec->GetLastError();
+
+        for (int f = 0; f < 40 && exec->GetState() == TrajectoryExecutionState::Executing; ++f) {
+            h.editor->AdvancePlayPhysics(0.016);
+        }
+        ASSERT_EQ(exec->GetState(), TrajectoryExecutionState::Aborted);
+
+        for (int ch = 0; ch < 4; ++ch) {
+            panel->SetExecutionTelemetryChannel(ch);
+            draw_panel();
+            EXPECT_TRUE(panel->GetExecutionUiState().showing_active_execution);
+            EXPECT_TRUE(panel->GetExecutionUiState().can_stop);
+            EXPECT_EQ(panel->GetExecutionUiState().observed_state, TrajectoryExecutionState::Aborted);
+        }
+
+        std::vector<VisualMeshRenderItem> abort_meshes;
+        DebugPrimitivesData abort_prims;
+        SceneView3DPanel::CollectPlanningAndExecutionOverlays(h.editor, &abort_meshes, &abort_prims);
+        bool saw_red_actual = false;
+        for (const DebugLineSegment& seg : abort_prims.lines) {
+            if (seg.color.red() > 0.9f && seg.color.green() < 0.5f) {
+                saw_red_actual = true;
+            }
+        }
+        EXPECT_TRUE(saw_red_actual);
+
+        std::string hud_text;
+        ImU32 hud_col = 0;
+        ASSERT_TRUE(SceneView3DPanel::BuildTrajectoryExecutionHudBadge(exec, &hud_text, &hud_col));
+        EXPECT_NE(hud_text.find("ABORTED"), std::string::npos);
+        EXPECT_EQ(hud_text.find("###"), std::string::npos);
+
+        ASSERT_TRUE(exec->Stop());
+
+        // Faulted state via external callback clear.
+        exec_cfg.compensate_bias = true;
+        exec_cfg.max_joint_error_abort_rad = 0.25;
+        exec->SetConfig(exec_cfg);
+        ASSERT_TRUE(exec->Start(h.editor, planning)) << exec->GetLastError();
+        h.simulation.ClearFixedStepCompletedCallback();
+        EXPECT_EQ(h.editor->AdvancePlayPhysics(0.016), 0);
+        ASSERT_EQ(exec->GetState(), TrajectoryExecutionState::Faulted);
+
+        draw_panel();
+        EXPECT_TRUE(panel->GetExecutionUiState().showing_active_execution);
+        EXPECT_TRUE(panel->GetExecutionUiState().can_stop);
+        EXPECT_EQ(panel->GetExecutionUiState().observed_state, TrajectoryExecutionState::Faulted);
+
+        ASSERT_TRUE(SceneView3DPanel::BuildTrajectoryExecutionHudBadge(exec, &hud_text, &hud_col));
+        EXPECT_NE(hud_text.find("FAULTED"), std::string::npos);
+        EXPECT_EQ(hud_text.find("###"), std::string::npos);
+
+        ASSERT_TRUE(exec->Stop());
+        Object::Delete(panel);
     }
 }
 

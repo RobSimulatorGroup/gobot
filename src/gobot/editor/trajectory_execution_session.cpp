@@ -307,6 +307,24 @@ bool TrajectoryExecutionSession::IsAvailable() noexcept {
 
 void TrajectoryExecutionSession::SetConfig(const TrajectoryExecutionConfig& config) {
     config_ = config;
+    if (IsActive()) {
+        // Keep physics, gain, and safety parameters immutable for the active run;
+        // only pure viewport visualization toggles take effect live.
+        active_config_.show_reference_ee_path = config.show_reference_ee_path;
+        active_config_.show_actual_ee_trail = config.show_actual_ee_trail;
+        active_config_.show_reference_ghost = config.show_reference_ghost;
+    }
+}
+
+void TrajectoryExecutionSession::SetVisualOverlayOptions(bool show_reference_ee_path,
+                                                         bool show_actual_ee_trail,
+                                                         bool show_reference_ghost) {
+    config_.show_reference_ee_path = show_reference_ee_path;
+    config_.show_actual_ee_trail = show_actual_ee_trail;
+    config_.show_reference_ghost = show_reference_ghost;
+    active_config_.show_reference_ee_path = show_reference_ee_path;
+    active_config_.show_actual_ee_trail = show_actual_ee_trail;
+    active_config_.show_reference_ghost = show_reference_ghost;
 }
 
 JointControllerGains TrajectoryExecutionSession::ResolveJointGainsForConfig(
@@ -650,6 +668,7 @@ bool TrajectoryExecutionSession::Start(Editor* editor, MotionPlanningSession* pl
 
     // Snapshot immutable execution data before entering Play Mode.
     ResetRunData();
+    active_config_ = config_;
     editor_ = editor;
     trajectory_ = *traj_ptr;
     planned_snapshot_ = live_snap;
@@ -1080,12 +1099,12 @@ bool TrajectoryExecutionSession::VerifyStartAlignmentAndCollectExtraJoints(
         max_err = std::max(max_err, err);
     }
 
-    if (max_err > config_.start_alignment_tolerance_rad) {
+    if (max_err > active_config_.start_alignment_tolerance_rad) {
         if (out_error != nullptr) {
             *out_error = fmt::format(
                     "Initial MuJoCo joint alignment error {:.5f} rad exceeds tolerance {:.5f} rad.",
                     max_err,
-                    config_.start_alignment_tolerance_rad);
+                    active_config_.start_alignment_tolerance_rad);
         }
         return false;
     }
@@ -1146,7 +1165,7 @@ bool TrajectoryExecutionSession::InstallInitialGainsAndHoldCommands(SimulationSe
     for (std::size_t j = 0; j < joint_names_.size(); ++j) {
         const double eff_inertia = j < joint_effective_inertias_.size() ? joint_effective_inertias_[j] : 0.0;
         const JointControllerGains gains =
-                ResolveJointGainsForConfig(config_, joint_names_[j], joint_effort_limits_[j], eff_inertia);
+                ResolveJointGainsForConfig(active_config_, joint_names_[j], joint_effort_limits_[j], eff_inertia);
         if (!runtime_scene->SetJointGains(robot_name_, joint_names_[j], gains)) {
             if (out_error != nullptr) {
                 *out_error = runtime_scene->GetLastError();
@@ -1158,7 +1177,7 @@ bool TrajectoryExecutionSession::InstallInitialGainsAndHoldCommands(SimulationSe
         cmd.target_position = static_cast<RealType>(q_init_[static_cast<Eigen::Index>(j)]);
         cmd.target_velocity = 0.0;
         cmd.target_effort = 0.0;
-        cmd.compensate_bias = config_.compensate_bias;
+        cmd.compensate_bias = active_config_.compensate_bias;
         if (!runtime_scene->SetJointCommand(robot_name_, joint_names_[j], cmd)) {
             if (out_error != nullptr) {
                 *out_error = runtime_scene->GetLastError();
@@ -1169,7 +1188,7 @@ bool TrajectoryExecutionSession::InstallInitialGainsAndHoldCommands(SimulationSe
 
     for (const ExtraLockedJoint& extra : extra_locked_joints_) {
         const JointControllerGains gains =
-                ResolveJointGainsForConfig(config_, extra.name, extra.effort_limit, extra.effective_inertia);
+                ResolveJointGainsForConfig(active_config_, extra.name, extra.effort_limit, extra.effective_inertia);
         if (!runtime_scene->SetJointGains(robot_name_, extra.name, gains)) {
             if (out_error != nullptr) {
                 *out_error = runtime_scene->GetLastError();
@@ -1181,7 +1200,7 @@ bool TrajectoryExecutionSession::InstallInitialGainsAndHoldCommands(SimulationSe
         cmd.target_position = static_cast<RealType>(extra.position);
         cmd.target_velocity = 0.0;
         cmd.target_effort = 0.0;
-        cmd.compensate_bias = config_.compensate_bias;
+        cmd.compensate_bias = active_config_.compensate_bias;
         if (!runtime_scene->SetJointCommand(robot_name_, extra.name, cmd)) {
             if (out_error != nullptr) {
                 *out_error = runtime_scene->GetLastError();
@@ -1213,7 +1232,7 @@ bool TrajectoryExecutionSession::SubmitTrackingCommands(SimulationServer* simula
         cmd.target_velocity = static_cast<RealType>(
                 is_active ? dq_d[static_cast<Eigen::Index>(j)] : 0.0);
         cmd.target_effort = 0.0;
-        cmd.compensate_bias = config_.compensate_bias;
+        cmd.compensate_bias = active_config_.compensate_bias;
         if (!runtime_scene->SetJointCommand(robot_name_, joint_names_[j], cmd)) {
             if (out_error != nullptr) {
                 *out_error = runtime_scene->GetLastError();
@@ -1228,7 +1247,7 @@ bool TrajectoryExecutionSession::SubmitTrackingCommands(SimulationServer* simula
         cmd.target_position = static_cast<RealType>(extra.position);
         cmd.target_velocity = 0.0;
         cmd.target_effort = 0.0;
-        cmd.compensate_bias = config_.compensate_bias;
+        cmd.compensate_bias = active_config_.compensate_bias;
         if (!runtime_scene->SetJointCommand(robot_name_, extra.name, cmd)) {
             if (out_error != nullptr) {
                 *out_error = runtime_scene->GetLastError();
@@ -1260,7 +1279,7 @@ bool TrajectoryExecutionSession::SubmitSafeHoldCommands(SimulationServer* simula
         cmd.target_position = static_cast<RealType>(q_target);
         cmd.target_velocity = static_cast<RealType>(zero_vel.size() > static_cast<Eigen::Index>(j) ? 0.0 : 0.0);
         cmd.target_effort = 0.0;
-        cmd.compensate_bias = config_.compensate_bias;
+        cmd.compensate_bias = active_config_.compensate_bias;
         if (!runtime_scene->SetJointCommand(robot_name_, joint_names_[j], cmd)) {
             if (out_error != nullptr) {
                 *out_error = runtime_scene->GetLastError();
@@ -1274,7 +1293,7 @@ bool TrajectoryExecutionSession::SubmitSafeHoldCommands(SimulationServer* simula
         cmd.target_position = static_cast<RealType>(extra.position);
         cmd.target_velocity = 0.0;
         cmd.target_effort = 0.0;
-        cmd.compensate_bias = config_.compensate_bias;
+        cmd.compensate_bias = active_config_.compensate_bias;
         if (!runtime_scene->SetJointCommand(robot_name_, extra.name, cmd)) {
             if (out_error != nullptr) {
                 *out_error = runtime_scene->GetLastError();
@@ -1561,8 +1580,8 @@ void TrajectoryExecutionSession::OnFixedStepCompleted(
                                            ? static_cast<double>(contact.force.norm())
                                            : 0.0;
             const double contact_force_n = std::max(normal_f, total_f);
-            const bool exceeds_threshold = (config_.unexpected_contact_force_threshold_n > 0.0)
-                                                   ? (contact_force_n > config_.unexpected_contact_force_threshold_n)
+            const bool exceeds_threshold = (active_config_.unexpected_contact_force_threshold_n > 0.0)
+                                                   ? (contact_force_n > active_config_.unexpected_contact_force_threshold_n)
                                                    : (contact_force_n > 0.0 || contact.distance < 0.0);
             if (!exceeds_threshold) {
                 continue;
@@ -1601,9 +1620,9 @@ void TrajectoryExecutionSession::OnFixedStepCompleted(
         just_reached_goal = true;
     }
 
-    // Settling error stats once 0.2 s (config_.settling_window_s) of goal-holding has elapsed.
+    // Settling error stats once 0.2 s (active_config_.settling_window_s) of goal-holding has elapsed.
     if (state_ == TrajectoryExecutionState::HoldingGoal &&
-        (sim_time - holding_goal_enter_time_s_) >= config_.settling_window_s - 1e-9) {
+        (sim_time - holding_goal_enter_time_s_) >= active_config_.settling_window_s - 1e-9) {
         if (!stats_.settling_window_completed) {
             stats_.settling_window_completed = true;
             stats_.max_settled_ee_error_m = step_ee_err_m;
@@ -1618,9 +1637,9 @@ void TrajectoryExecutionSession::OnFixedStepCompleted(
     }
 
     // Determine whether a safety abort triggers on this step.
-    const bool abort_contact = config_.abort_on_unexpected_contact && step_unexpected_contact;
-    const bool abort_error = (config_.max_joint_error_abort_rad > 0.0) &&
-                             (step_max_joint_err > config_.max_joint_error_abort_rad);
+    const bool abort_contact = active_config_.abort_on_unexpected_contact && step_unexpected_contact;
+    const bool abort_error = (active_config_.max_joint_error_abort_rad > 0.0) &&
+                             (step_max_joint_err > active_config_.max_joint_error_abort_rad);
     const bool force_sample = (stats_.executed_steps == 1) || peak_updated || just_reached_goal ||
                               abort_contact || abort_error;
 
@@ -1629,9 +1648,9 @@ void TrajectoryExecutionSession::OnFixedStepCompleted(
     }
 
     // Downsampled telemetry ring buffer.
-    if (config_.max_telemetry_samples > 0 &&
+    if (active_config_.max_telemetry_samples > 0 &&
         (force_sample ||
-         (sim_time - last_telemetry_sample_time_s_) >= config_.telemetry_sample_interval_s - 1e-9)) {
+         (sim_time - last_telemetry_sample_time_s_) >= active_config_.telemetry_sample_interval_s - 1e-9)) {
         TrajectoryExecutionTelemetrySample sample;
         sample.time_s = sim_time;
         sample.max_joint_error_rad = step_max_joint_err;
@@ -1642,7 +1661,7 @@ void TrajectoryExecutionSession::OnFixedStepCompleted(
         sample.q_ref = q_ref;
         sample.q_meas = q_meas;
         sample.effort_meas = effort_meas;
-        if (telemetry_samples_.size() >= config_.max_telemetry_samples) {
+        if (telemetry_samples_.size() >= active_config_.max_telemetry_samples) {
             telemetry_samples_.pop_front();
         }
         telemetry_samples_.push_back(std::move(sample));
@@ -1656,7 +1675,7 @@ void TrajectoryExecutionSession::OnFixedStepCompleted(
                 fmt::format("Safety abort: unexpected contact ({}, {:.2f} N > {:.2f} N) at t={:.3f} s.",
                             step_contact_pair.empty() ? "unknown" : step_contact_pair,
                             step_peak_contact_force,
-                            config_.unexpected_contact_force_threshold_n,
+                            active_config_.unexpected_contact_force_threshold_n,
                             sim_time),
                 q_meas,
                 sim_time);
@@ -1669,7 +1688,7 @@ void TrajectoryExecutionSession::OnFixedStepCompleted(
                 fmt::format("Safety abort: joint '{}' tracking error {:.4f} rad exceeded limit {:.4f} rad at t={:.3f} s.",
                             joint_names_[step_worst_joint],
                             step_max_joint_err,
-                            config_.max_joint_error_abort_rad,
+                            active_config_.max_joint_error_abort_rad,
                             sim_time),
                 q_meas,
                 sim_time);
@@ -1814,16 +1833,16 @@ bool TrajectoryExecutionSession::ExtractMeasuredEndEffectorPosition(const Physic
 }
 
 void TrajectoryExecutionSession::RecordActualEePoint(const Vector3& pt, bool force) {
-    if (!pt.allFinite() || config_.max_ee_trail_points == 0) {
+    if (!pt.allFinite() || active_config_.max_ee_trail_points == 0) {
         return;
     }
     if (!force && !actual_ee_path_points_.empty()) {
         const double dist = static_cast<double>((pt - actual_ee_path_points_.back()).norm());
-        if (dist < config_.ee_trail_min_step_m) {
+        if (dist < active_config_.ee_trail_min_step_m) {
             return;
         }
     }
-    if (actual_ee_path_points_.size() >= config_.max_ee_trail_points) {
+    if (actual_ee_path_points_.size() >= active_config_.max_ee_trail_points) {
         actual_ee_path_points_.erase(actual_ee_path_points_.begin());
     }
     actual_ee_path_points_.push_back(pt);
