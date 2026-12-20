@@ -8,10 +8,17 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <vector>
 
 #include "gobot/core/object.hpp"
 #include "gobot/core/io/python_script.hpp"
+#include "gobot/scene/scene_query_types.hpp"
 #include "gobot/scene/scene_tree.hpp"
 #include "gobot/scene/node_path.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
@@ -101,6 +108,58 @@ public:
     void SetSemanticLabel(const std::string& semantic_label);
 
     [[nodiscard]] const std::string& GetSemanticLabel() const;
+
+    static constexpr std::size_t kMaxGroupNameLength = 256;
+
+    [[nodiscard]] static bool IsValidGroupName(std::string_view group);
+
+    static bool CanonicalizeGroupNames(
+            const std::vector<std::string>& input,
+            std::vector<std::string>* out_canonical,
+            std::string* out_error = nullptr);
+
+    bool AddToGroup(std::string_view group, bool persistent = false);
+
+    bool RemoveFromGroup(std::string_view group);
+
+    [[nodiscard]] bool IsInGroup(std::string_view group) const;
+
+    [[nodiscard]] bool IsInPersistentGroup(std::string_view group) const;
+
+    [[nodiscard]] bool IsInRuntimeGroup(std::string_view group) const;
+
+    [[nodiscard]] std::vector<std::string> GetGroups() const;
+
+    [[nodiscard]] std::vector<std::string> GetPersistentGroups() const;
+
+    [[nodiscard]] std::vector<NodeGroupInfo> GetGroupInfos() const;
+
+    bool SetPersistentGroups(const std::vector<std::string>& groups);
+
+    [[nodiscard]] std::vector<Node*> FindNodesInGroup(std::string_view group) const;
+
+    [[nodiscard]] std::vector<Node*> FindNodesByType(
+            const Type& type,
+            NodeTypeMatchMode match_mode = NodeTypeMatchMode::IncludeDerived) const;
+
+    [[nodiscard]] std::vector<Node*> FindNodesByType(
+            std::string_view type_name,
+            NodeTypeMatchMode match_mode = NodeTypeMatchMode::IncludeDerived) const;
+
+    template <typename T>
+    [[nodiscard]] std::vector<T*> FindNodesByType(
+            NodeTypeMatchMode match_mode = NodeTypeMatchMode::IncludeDerived) const {
+        static_assert(std::is_base_of_v<Node, T>, "T must derive from Node");
+        const std::vector<Node*> raw = FindNodesByType(Type::get<T>(), match_mode);
+        std::vector<T*> typed;
+        typed.reserve(raw.size());
+        for (Node* node : raw) {
+            if (auto* casted = Object::PointerCastTo<T>(node)) {
+                typed.push_back(casted);
+            }
+        }
+        return typed;
+    }
 
     /**
      * @brief Adds a child node. Nodes can have any number of children, but every child
@@ -459,8 +518,15 @@ private:
     bool inside_tree_ = false;
     bool detached_owned_by_caller_ = false;
     bool deleted_in_undo_ = false;
+    bool indexed_in_tree_ = false;
+    mutable std::uint32_t tree_order_in_ = 0;
+    mutable std::uint32_t tree_order_out_ = 0;
     mutable NodePath path_cache_;
     std::uint32_t inherited_instance_depth_ = 0;
+    struct GroupStorage {
+        std::vector<NodeGroupInfo> entries;
+    };
+    std::unique_ptr<GroupStorage> groups_;
     Ref<PackedScene> scene_instance_;
     std::unique_ptr<std::vector<PropertyOverride>> scene_instance_overrides_;
     std::unique_ptr<std::vector<UnresolvedInstanceAttachment>> scene_instance_unresolved_attachments_;

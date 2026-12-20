@@ -336,14 +336,14 @@ void Node::NotificationCallBack(NotificationType notification) {
             // TODO: ERR_FAIL_COND(!ViewPort);
             ERR_FAIL_COND(!GetTree());
 
-            GetTree()->node_count_++;
+            GetTree()->RegisterNodeInTree(this);
         } break;
 
         case NotificationType::ExitTree: {
             // TODO: ERR_FAIL_COND(!ViewPort);
             ERR_FAIL_COND(!GetTree());
 
-            GetTree()->node_count_--;
+            GetTree()->UnregisterNodeFromTree(this);
 
             if (!path_cache_.IsEmpty()) {
                 path_cache_ = NodePath();
@@ -360,6 +360,8 @@ void Node::NotificationCallBack(NotificationType notification) {
             deleted_in_undo_ = false;
             if (parent_) {
                 parent_->RemoveChildInternal(this, true);
+            } else if (tree_ != nullptr) {
+                SetTree(nullptr);
             }
 
             // Kill children as cleanly as possible
@@ -1046,6 +1048,9 @@ void Node::MoveChild(Node *child, int index) {
         auto move_to = children_.rend() - index;
         // right rotate elements from index to old_index
         std::rotate(move_from, children_.rend() - old_index, move_to);
+        if (tree_ != nullptr) {
+            tree_->OnNodeTreeOrderChanged();
+        }
         for (auto i = move_from; i != move_to; ++ i) {
             (*i)->Notification(NotificationType::MovedInParent);
         }
@@ -1054,13 +1059,13 @@ void Node::MoveChild(Node *child, int index) {
         auto move_to = children_.begin() + index + 1;
         // left rotate elements from old_index to index
         std::rotate(move_from, children_.begin() + old_index + 1, move_to);
+        if (tree_ != nullptr) {
+            tree_->OnNodeTreeOrderChanged();
+        }
         for (auto i = move_from; i != move_to; ++ i) {
             (*i)->Notification(NotificationType::MovedInParent);
         }
     }
-
-    if (tree_)
-//        Q_EMIT tree_->treeChanged();
 
     MoveChildNotify(child);
 }
@@ -1081,6 +1086,320 @@ int Node::GetIndex() const {
 Node::~Node() {
     ERR_FAIL_COND(parent_);
     ERR_FAIL_COND(!children_.empty());
+    ERR_FAIL_COND(indexed_in_tree_);
+}
+
+bool Node::IsValidGroupName(std::string_view group) {
+    if (group.empty() || group.size() > kMaxGroupNameLength) {
+        return false;
+    }
+    const auto is_ascii_space = [](unsigned char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+    };
+    if (is_ascii_space(static_cast<unsigned char>(group.front())) ||
+        is_ascii_space(static_cast<unsigned char>(group.back()))) {
+        return false;
+    }
+    for (const char ch : group) {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte < 0x20 || byte == 0x7F) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Node::CanonicalizeGroupNames(
+        const std::vector<std::string>& input,
+        std::vector<std::string>* out_canonical,
+        std::string* out_error) {
+    std::vector<std::string> normalized;
+    normalized.reserve(input.size());
+    for (const std::string& name : input) {
+        if (!IsValidGroupName(name)) {
+            if (out_error != nullptr) {
+                *out_error = fmt::format("Invalid node group name '{}'.", name);
+            }
+            return false;
+        }
+        normalized.push_back(name);
+    }
+    std::sort(normalized.begin(), normalized.end());
+    normalized.erase(std::unique(normalized.begin(), normalized.end()), normalized.end());
+    if (out_canonical != nullptr) {
+        *out_canonical = std::move(normalized);
+    }
+    return true;
+}
+
+bool Node::AddToGroup(std::string_view group, bool persistent) {
+    if (!IsValidGroupName(group)) {
+        ERR_FAIL_V_MSG(false, fmt::format("Invalid node group name '{}'.", group));
+    }
+    if (groups_ == nullptr) {
+        groups_ = std::make_unique<GroupStorage>();
+    }
+    auto& entries = groups_->entries;
+    const auto it = std::lower_bound(
+            entries.begin(),
+            entries.end(),
+            group,
+            [](const NodeGroupInfo& entry, std::string_view target) {
+                return entry.name < target;
+            });
+    if (it != entries.end() && it->name == group) {
+        if (persistent) {
+            it->persistent = true;
+        } else {
+            it->runtime = true;
+        }
+        return true;
+    }
+
+    const auto inserted = entries.insert(
+            it,
+            NodeGroupInfo{std::string(group), persistent, !persistent});
+    if (indexed_in_tree_ && tree_ != nullptr) {
+        tree_->RegisterNodeInGroup(this, inserted->name);
+    }
+    return true;
+}
+
+bool Node::RemoveFromGroup(std::string_view group) {
+    if (groups_ == nullptr || group.empty()) {
+        return false;
+    }
+    auto& entries = groups_->entries;
+    const auto it = std::lower_bound(
+            entries.begin(),
+            entries.end(),
+            group,
+            [](const NodeGroupInfo& entry, std::string_view target) {
+                return entry.name < target;
+            });
+    if (it == entries.end() || it->name != group) {
+        return false;
+    }
+
+    const std::string removed_name = std::move(it->name);
+    entries.erase(it);
+    if (entries.empty()) {
+        groups_.reset();
+    }
+    if (indexed_in_tree_ && tree_ != nullptr) {
+        tree_->UnregisterNodeFromGroup(this, removed_name);
+    }
+    return true;
+}
+
+bool Node::IsInGroup(std::string_view group) const {
+    if (groups_ == nullptr || group.empty()) {
+        return false;
+    }
+    const auto& entries = groups_->entries;
+    const auto it = std::lower_bound(
+            entries.begin(),
+            entries.end(),
+            group,
+            [](const NodeGroupInfo& entry, std::string_view target) {
+                return entry.name < target;
+            });
+    return it != entries.end() && it->name == group;
+}
+
+bool Node::IsInPersistentGroup(std::string_view group) const {
+    if (groups_ == nullptr || group.empty()) {
+        return false;
+    }
+    const auto& entries = groups_->entries;
+    const auto it = std::lower_bound(
+            entries.begin(),
+            entries.end(),
+            group,
+            [](const NodeGroupInfo& entry, std::string_view target) {
+                return entry.name < target;
+            });
+    return it != entries.end() && it->name == group && it->persistent;
+}
+
+bool Node::IsInRuntimeGroup(std::string_view group) const {
+    if (groups_ == nullptr || group.empty()) {
+        return false;
+    }
+    const auto& entries = groups_->entries;
+    const auto it = std::lower_bound(
+            entries.begin(),
+            entries.end(),
+            group,
+            [](const NodeGroupInfo& entry, std::string_view target) {
+                return entry.name < target;
+            });
+    return it != entries.end() && it->name == group && it->runtime;
+}
+
+std::vector<std::string> Node::GetGroups() const {
+    if (groups_ == nullptr) {
+        return {};
+    }
+    std::vector<std::string> names;
+    names.reserve(groups_->entries.size());
+    for (const NodeGroupInfo& entry : groups_->entries) {
+        names.push_back(entry.name);
+    }
+    return names;
+}
+
+std::vector<std::string> Node::GetPersistentGroups() const {
+    if (groups_ == nullptr) {
+        return {};
+    }
+    std::vector<std::string> names;
+    names.reserve(groups_->entries.size());
+    for (const NodeGroupInfo& entry : groups_->entries) {
+        if (entry.persistent) {
+            names.push_back(entry.name);
+        }
+    }
+    return names;
+}
+
+std::vector<NodeGroupInfo> Node::GetGroupInfos() const {
+    if (groups_ == nullptr) {
+        return {};
+    }
+    return groups_->entries;
+}
+
+bool Node::SetPersistentGroups(const std::vector<std::string>& groups) {
+    std::vector<std::string> canonical;
+    std::string error;
+    if (!CanonicalizeGroupNames(groups, &canonical, &error)) {
+        ERR_FAIL_V_MSG(false, error);
+    }
+
+    std::vector<NodeGroupInfo> merged;
+    std::vector<std::string> added_to_tree;
+    std::vector<std::string> removed_from_tree;
+
+    const std::size_t old_count = groups_ != nullptr ? groups_->entries.size() : 0;
+    merged.reserve(old_count + canonical.size());
+
+    std::size_t old_idx = 0;
+    std::size_t new_idx = 0;
+    while (old_idx < old_count || new_idx < canonical.size()) {
+        if (old_idx < old_count &&
+            (new_idx == canonical.size() || groups_->entries[old_idx].name < canonical[new_idx])) {
+            const NodeGroupInfo& old_entry = groups_->entries[old_idx++];
+            if (old_entry.runtime) {
+                merged.push_back(NodeGroupInfo{old_entry.name, false, true});
+            } else {
+                removed_from_tree.push_back(old_entry.name);
+            }
+        } else if (new_idx < canonical.size() &&
+                   (old_idx == old_count || canonical[new_idx] < groups_->entries[old_idx].name)) {
+            const std::string& added_name = canonical[new_idx++];
+            merged.push_back(NodeGroupInfo{added_name, true, false});
+            added_to_tree.push_back(added_name);
+        } else {
+            const NodeGroupInfo& old_entry = groups_->entries[old_idx++];
+            ++new_idx;
+            merged.push_back(NodeGroupInfo{old_entry.name, true, old_entry.runtime});
+        }
+    }
+
+    if (merged.empty()) {
+        groups_.reset();
+    } else {
+        if (groups_ == nullptr) {
+            groups_ = std::make_unique<GroupStorage>();
+        }
+        groups_->entries = std::move(merged);
+    }
+
+    if (indexed_in_tree_ && tree_ != nullptr) {
+        for (const std::string& name : removed_from_tree) {
+            tree_->UnregisterNodeFromGroup(this, name);
+        }
+        for (const std::string& name : added_to_tree) {
+            tree_->RegisterNodeInGroup(this, name);
+        }
+    }
+    return true;
+}
+
+std::vector<Node*> Node::FindNodesInGroup(std::string_view group) const {
+    if (group.empty()) {
+        return {};
+    }
+    if (indexed_in_tree_ && tree_ != nullptr) {
+        return tree_->GetNodesInGroup(group, this);
+    }
+
+    std::vector<Node*> result;
+    std::vector<Node*> stack;
+    stack.reserve(32);
+    stack.push_back(const_cast<Node*>(this));
+    while (!stack.empty()) {
+        Node* current = stack.back();
+        stack.pop_back();
+        if (current->IsInGroup(group)) {
+            result.push_back(current);
+        }
+        for (std::size_t i = current->children_.size(); i > 0; --i) {
+            if (Node* child = current->children_[i - 1]) {
+                stack.push_back(child);
+            }
+        }
+    }
+    return result;
+}
+
+std::vector<Node*> Node::FindNodesByType(
+        const Type& type,
+        NodeTypeMatchMode match_mode) const {
+    if (!type.is_valid()) {
+        return {};
+    }
+    if (indexed_in_tree_ && tree_ != nullptr) {
+        return tree_->GetNodesByType(type, this, match_mode);
+    }
+
+    const Type node_base = Type::get<Node>();
+    if (type != node_base && !type.is_derived_from(node_base)) {
+        return {};
+    }
+
+    std::vector<Node*> result;
+    std::vector<Node*> stack;
+    stack.reserve(32);
+    stack.push_back(const_cast<Node*>(this));
+    while (!stack.empty()) {
+        Node* current = stack.back();
+        stack.pop_back();
+        const Type current_type = current->GetType();
+        const bool matched = (match_mode == NodeTypeMatchMode::ExactOnly)
+                                     ? (current_type == type)
+                                     : (current_type == type || current_type.is_derived_from(type));
+        if (matched) {
+            result.push_back(current);
+        }
+        for (std::size_t i = current->children_.size(); i > 0; --i) {
+            if (Node* child = current->children_[i - 1]) {
+                stack.push_back(child);
+            }
+        }
+    }
+    return result;
+}
+
+std::vector<Node*> Node::FindNodesByType(
+        std::string_view type_name,
+        NodeTypeMatchMode match_mode) const {
+    if (type_name.empty()) {
+        return {};
+    }
+    const Type resolved = Type::get_by_name(rttr::string_view(type_name.data(), type_name.size()));
+    return FindNodesByType(resolved, match_mode);
 }
 
 void Node::SetProcess(bool process) {

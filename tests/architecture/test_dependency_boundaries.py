@@ -311,6 +311,10 @@ def main() -> int:
             )
 
     separated_services = {
+        "include/gobot/scene/scene_query_types.hpp": (
+            "gobot/scene/window.hpp", "gobot/core/os/window.hpp", "gobot/core/events/",
+            "gobot/simulation/", "gobot/drivers/", "gobot/editor/",
+        ),
         "include/gobot/scene/scene_tree.hpp": (
             "gobot/scene/window.hpp", "gobot/core/os/window.hpp", "gobot/core/events/",
             "gobot/simulation/", "gobot/drivers/", "gobot/editor/",
@@ -352,6 +356,29 @@ def main() -> int:
                 violations.append(
                     f"{relative}: SceneTree must remain singleton-free (found {token!r})"
                 )
+
+    # P3-2a architecture guard: group and type query indices must be owned per SceneTree,
+    # never stored in global/static/thread_local registries.
+    for relative in (
+        "include/gobot/scene/scene_query_types.hpp",
+        "include/gobot/scene/scene_tree.hpp",
+        "src/gobot/scene/scene_tree.cpp",
+        "include/gobot/scene/node.hpp",
+        "src/gobot/scene/node.cpp",
+    ):
+        text = (ROOT / relative).read_text(encoding="utf-8")
+        if "thread_local" in text:
+            violations.append(
+                f"{relative}: SceneTree/Node query indices must not use thread_local registries"
+            )
+        if re.search(
+            r"\bstatic\s+[^;\n]*(unordered_map|map|unordered_set|set|vector)[^;\n]*(group|type|node)",
+            text,
+            re.IGNORECASE,
+        ):
+            violations.append(
+                f"{relative}: SceneTree/Node must not use static global group/type registries"
+            )
 
     for relative in (
         "include/gobot/rendering/render_server.hpp",
