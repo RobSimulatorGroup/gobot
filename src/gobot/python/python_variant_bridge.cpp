@@ -81,6 +81,11 @@ Variant NumericPythonToVariantForType(const py::handle& object, const Type& type
 }
 
 bool FillSequentialViewFromPython(VariantListView& view, const py::handle& object) {
+    if (py::isinstance<py::str>(object) || py::isinstance<py::bytes>(object) ||
+        py::isinstance<py::bytearray>(object) || py::isinstance<py::dict>(object) ||
+        !py::isinstance<py::sequence>(object)) {
+        return false;
+    }
     py::sequence sequence = py::reinterpret_borrow<py::sequence>(object);
     if (!view.set_size(sequence.size())) {
         return false;
@@ -268,6 +273,9 @@ Variant PythonToVariantForType(const py::handle& object, const Type& type) {
         }
     }
     if (type == Type::get<std::string>()) {
+        if (py::isinstance<py::bytes>(object) || py::isinstance<py::bytearray>(object)) {
+            throw py::type_error("expected str for Gobot string property, got bytes");
+        }
         return Variant(py::cast<std::string>(object));
     }
     if (type == Type::get<Vector2>()) {

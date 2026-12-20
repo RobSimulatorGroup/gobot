@@ -509,6 +509,17 @@ set_tests_properties(test_python_bindings_smoke
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
 )
 add_test(
+        NAME test_python_scene_groups_and_queries
+        COMMAND ${Python3_EXECUTABLE} -S
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_scene_groups_and_queries.py
+)
+set_tests_properties(test_python_scene_groups_and_queries
+        PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV}"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
+add_test(
         NAME test_python_render_product
         COMMAND ${Python3_EXECUTABLE} -S ${CMAKE_CURRENT_SOURCE_DIR}/python/test_render_product.py
 )

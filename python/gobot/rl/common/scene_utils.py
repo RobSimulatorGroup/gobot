@@ -19,6 +19,11 @@ def iter_nodes(node: Any) -> Iterator[Any]:
 
 def node_names_by_type(root: Any, type_name: str) -> list[str]:
     """Return names of all nodes in ``root`` whose ``type`` equals ``type_name``."""
+    if root is None:
+        return []
+    find_by_type = getattr(root, "find_nodes_by_type", None)
+    if callable(find_by_type):
+        return [node.name for node in find_by_type(type_name, include_derived=False)]
     return [
         node.name
         for node in iter_nodes(root)

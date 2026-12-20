@@ -64,6 +64,7 @@
 #include "gobot/scene/scene_command.hpp"
 #include "gobot/scene/scene_initializer.hpp"
 #include "gobot/scene/scene_override_repair.hpp"
+#include "gobot/scene/scene_tree.hpp"
 #include "gobot/scene/sensor_3d.hpp"
 #include "gobot/scene/tactile_sensor_3d.hpp"
 #include "gobot/scene/terrain_3d.hpp"
@@ -512,6 +513,13 @@ py::object NodeReattachUnresolvedAttachment(PyNodeHandle& handle,
                                             const std::string& name);
 py::object NodeGetParent(PyNodeHandle& handle);
 py::list NodeGetPropertyNames(const PyNodeHandle& handle);
+void NodeAddToGroup(PyNodeHandle& handle, const py::str& group, bool persistent);
+bool NodeRemoveFromGroup(PyNodeHandle& handle, const py::str& group);
+bool NodeIsInGroup(const PyNodeHandle& handle, const py::str& group);
+std::vector<std::string> NodeGetGroups(const PyNodeHandle& handle);
+std::vector<std::string> NodeGetPersistentGroups(const PyNodeHandle& handle);
+py::list NodeFindNodesInGroup(const PyNodeHandle& handle, const py::str& group);
+py::list NodeFindNodesByType(const PyNodeHandle& handle, const py::str& type_name, bool include_derived);
 std::string NodeGetName(const PyNodeHandle& handle);
 void NodeSetName(PyNodeHandle& handle, const std::string& name);
 std::string NodeGetPath(const PyNodeHandle& handle);

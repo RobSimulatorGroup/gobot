@@ -2819,3 +2819,89 @@ TEST_F(TestScenePlaySession, p3_2b_play_mode_clones_persistent_groups_only_and_i
     EXPECT_FALSE(tree->HasGroup("play_bot_tag"));
     EXPECT_EQ(tree->GetNodesInGroup("actors"), (std::vector<Node*>{actor}));
 }
+
+TEST_F(TestScenePlaySession, p3_2c_play_script_groups_queries_and_invalid_set_rejection) {
+    using namespace gobot;
+
+    auto script = MakeScript("scripts/p3_2c_groups_play.py", R"PY(
+from pathlib import Path
+import gobot
+
+
+class Script(gobot.NodeScript):
+    def _ready(self):
+        ctx = self.context
+        root = self.root
+        node = self.node
+        assert ctx is not None and root is not None and node is not None
+
+        # 1. Runtime tree inherits ONLY persistent groups; edited-tree runtime groups do not leak.
+        assert node.groups == ["actors"]
+        assert node.persistent_groups == ["actors"]
+        assert ctx.has_group("actors") is True
+        assert ctx.has_group("editor_only_rt") is False
+        assert ctx.groups() == ["actors", "robots"]
+        assert [n.name for n in ctx.nodes_in_group("actors")] == ["Actor"]
+        assert [n.name for n in ctx.nodes_in_group("robots")] == ["Bot"]
+        assert [n.name for n in ctx.nodes_by_type("Node3D", include_derived=True)] == ["EditedRoot", "Actor", "Bot"]
+        assert [n.name for n in ctx.nodes_by_type("Node3D", include_derived=False)] == ["EditedRoot", "Actor"]
+        assert [n.name for n in root.find_nodes_in_group("robots")] == ["Bot"]
+        assert [n.name for n in root.find_nodes_by_type("Robot3D")] == ["Bot"]
+
+        # 2. Invalid group inputs & str/bytes sequence guards must fail cleanly in Play Mode.
+        for bad_val, exc_type in [
+            ("robots", ValueError),
+            (b"robots", ValueError),
+            (["ok", " bad"], RuntimeError),
+            ([""], RuntimeError),
+        ]:
+            raised = False
+            try:
+                node.set("groups", bad_val)
+            except exc_type:
+                raised = True
+            assert raised, f"expected {exc_type.__name__} for {bad_val!r}"
+        assert node.persistent_groups == ["actors"]
+
+        # 3. Runtime & persistent mutations stay inside the independent runtime tree.
+        node.add_to_group("play_rt", persistent=False)
+        assert node.is_in_group("play_rt") is True
+        assert "play_rt" in ctx.groups()
+        node.set("groups", ["zeta", "alpha", "alpha"])
+        assert node.persistent_groups == ["alpha", "zeta"]
+        assert node.groups == ["alpha", "play_rt", "zeta"]
+        assert node.remove_from_group("play_rt") is True
+        assert node.is_in_group("play_rt") is False
+        assert node.remove_from_group("missing") is False
+
+        out = Path(ctx.project_path) / "scripts" / "p3_2c_ok.txt"
+        out.write_text(",".join(ctx.groups()), encoding="utf-8")
+)PY");
+
+    auto* actor = Object::New<Node3D>();
+    actor->SetName("Actor");
+    ASSERT_TRUE(actor->AddToGroup("actors", true));
+    ASSERT_TRUE(actor->AddToGroup("editor_only_rt", false));
+    actor->SetScript(script);
+    root->AddChild(actor);
+
+    auto* bot = Object::New<Robot3D>();
+    bot->SetName("Bot");
+    ASSERT_TRUE(bot->AddToGroup("robots", true));
+    root->AddChild(bot);
+
+    ASSERT_TRUE(session.Start(root, context.get())) << session.GetLastError();
+    EXPECT_EQ(session.GetActiveScriptCount(), 1u);
+    EXPECT_EQ(ReadText("scripts/p3_2c_ok.txt"), "alpha,robots,zeta");
+
+    // Edited scene and edited tree remain completely unaffected by Play script mutations.
+    EXPECT_EQ(actor->GetPersistentGroups(), (std::vector<std::string>{"actors"}));
+    EXPECT_TRUE(actor->IsInRuntimeGroup("editor_only_rt"));
+    EXPECT_FALSE(tree->HasGroup("alpha"));
+    EXPECT_FALSE(tree->HasGroup("zeta"));
+    EXPECT_FALSE(tree->HasGroup("play_rt"));
+
+    session.Stop();
+    EXPECT_EQ(actor->GetPersistentGroups(), (std::vector<std::string>{"actors"}));
+    EXPECT_TRUE(actor->IsInRuntimeGroup("editor_only_rt"));
+}
