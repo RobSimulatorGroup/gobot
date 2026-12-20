@@ -18,6 +18,7 @@
 #include <unordered_set>
 #include <utility>
 #include "gobot/core/io/resource.hpp"
+#include "gobot/core/io/scene_document_migration.hpp"
 #include "gobot/core/registration.hpp"
 #include "gobot/core/string_utils.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
@@ -25,77 +26,6 @@
 
 namespace gobot {
 namespace {
-
-bool IsValidUtf8(std::string_view text) {
-    const auto is_continuation = [](unsigned char c) {
-        return (c & 0xC0u) == 0x80u;
-    };
-    const std::size_t size = text.size();
-    std::size_t i = 0;
-    while (i < size) {
-        const auto b0 = static_cast<unsigned char>(text[i]);
-        if (b0 <= 0x7Fu) {
-            ++i;
-            continue;
-        }
-        if (b0 >= 0xC2u && b0 <= 0xDFu) {
-            if (i + 1 >= size || !is_continuation(static_cast<unsigned char>(text[i + 1]))) {
-                return false;
-            }
-            i += 2;
-            continue;
-        }
-        if (b0 >= 0xE0u && b0 <= 0xEFu) {
-            if (i + 2 >= size) {
-                return false;
-            }
-            const auto b1 = static_cast<unsigned char>(text[i + 1]);
-            const auto b2 = static_cast<unsigned char>(text[i + 2]);
-            if (!is_continuation(b2)) {
-                return false;
-            }
-            if (b0 == 0xE0u) {
-                if (b1 < 0xA0u || b1 > 0xBFu) {
-                    return false;
-                }
-            } else if (b0 == 0xEDu) {
-                if (b1 < 0x80u || b1 > 0x9Fu) {
-                    return false;
-                }
-            } else if (!is_continuation(b1)) {
-                return false;
-            }
-            i += 3;
-            continue;
-        }
-        if (b0 >= 0xF0u && b0 <= 0xF4u) {
-            if (i + 3 >= size) {
-                return false;
-            }
-            const auto b1 = static_cast<unsigned char>(text[i + 1]);
-            const auto b2 = static_cast<unsigned char>(text[i + 2]);
-            const auto b3 = static_cast<unsigned char>(text[i + 3]);
-            if (!is_continuation(b2) || !is_continuation(b3)) {
-                return false;
-            }
-            if (b0 == 0xF0u) {
-                if (b1 < 0x90u || b1 > 0xBFu) {
-                    return false;
-                }
-            } else if (b0 == 0xF4u) {
-                if (b1 < 0x80u || b1 > 0x8Fu) {
-                    return false;
-                }
-            } else if (!is_continuation(b1)) {
-                return false;
-            }
-            i += 4;
-            continue;
-        }
-        return false;
-    }
-    return true;
-}
 
 bool FloatingPointEquivalent(double lhs, double rhs, double tolerance) {
     if (std::isnan(lhs) || std::isnan(rhs)) {
@@ -1173,23 +1103,9 @@ Node::~Node() {
 }
 
 bool Node::IsValidGroupName(std::string_view group) {
-    if (group.empty() || group.size() > kMaxGroupNameLength) {
-        return false;
-    }
-    const auto is_ascii_space = [](unsigned char c) {
-        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
-    };
-    if (is_ascii_space(static_cast<unsigned char>(group.front())) ||
-        is_ascii_space(static_cast<unsigned char>(group.back()))) {
-        return false;
-    }
-    for (const char ch : group) {
-        const auto byte = static_cast<unsigned char>(ch);
-        if (byte < 0x20 || byte == 0x7F) {
-            return false;
-        }
-    }
-    return IsValidUtf8(group);
+    static_assert(kMaxGroupNameLength == kSceneDocumentMaxGroupNameLength,
+                  "Node::kMaxGroupNameLength must match kSceneDocumentMaxGroupNameLength");
+    return IsValidSceneDocumentGroupName(group);
 }
 
 bool Node::CanonicalizeGroupNames(
@@ -2766,6 +2682,9 @@ Ref<PythonScript> Node::GetScript() const {
 PropertySerializationAction Node::ResolveSerializedProperty(
         const std::string& property_name,
         Variant* out_value) const {
+    if (property_name == "groups" && GetPersistentGroups().empty()) {
+        return PropertySerializationAction::Skip;
+    }
     if (parent_ != nullptr) {
         return parent_->ResolveChildSerializedProperty(this, property_name, out_value);
     }
@@ -2786,6 +2705,19 @@ bool Node::ValidatePropertyValue(
         const std::string& property_name,
         const Variant& value,
         Variant* out_accepted_value) const {
+    if (property_name == "groups") {
+        if (!value.is_valid() || !value.is_type<std::vector<std::string>>()) {
+            return false;
+        }
+        std::vector<std::string> canonical;
+        if (!CanonicalizeGroupNames(value.get_value<std::vector<std::string>>(), &canonical, nullptr)) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(std::move(canonical));
+        }
+        return true;
+    }
     return Object::ValidatePropertyValue(property_name, value, out_accepted_value);
 }
 
@@ -2970,6 +2902,9 @@ GOBOT_REGISTRATION {
 
     USING_ENUM_BITWISE_OPERATORS;
 
+    Class_<std::vector<std::string>>("std::vector<std::string>")
+            .constructor()(CtorAsObject);
+
     Class_<Node>("Node")
             .constructor()(CtorAsRawPtr)
 
@@ -2983,6 +2918,12 @@ GOBOT_REGISTRATION {
                     AddMetaPropertyInfo(
                             PropertyInfo()
                                 .SetUsageFlags(PropertyUsageFlags::Storage)))
+            .property("groups", &Node::GetPersistentGroups, &Node::SetPersistentGroups)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetUsageFlags(PropertyUsageFlags::Storage)
+                                .SetRestorePriority(15)
+                                .SetToolTip("Persistent scene groups assigned to this node.")))
 
             .property("semantic_label", &Node::GetSemanticLabel, &Node::SetSemanticLabel)(
                     AddMetaPropertyInfo(

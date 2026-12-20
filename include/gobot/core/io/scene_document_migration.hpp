@@ -20,6 +20,7 @@ namespace gobot {
 
 inline constexpr int kSceneDocumentMinSupportedVersion = 1;
 inline constexpr int kSceneDocumentCurrentVersion = 1;
+inline constexpr std::size_t kSceneDocumentMaxGroupNameLength = 256;
 
 enum class SceneDocumentKind {
     Scene,
@@ -86,6 +87,8 @@ GOBOT_EXPORT bool ValidateSceneDocumentNodeHierarchy(const std::vector<int>& par
 GOBOT_EXPORT bool IsValidSceneDocumentLocalAttachmentParentSubpath(std::string_view raw_subpath);
 
 GOBOT_EXPORT bool IsValidSceneDocumentOverrideTargetPath(std::string_view raw_target);
+
+GOBOT_EXPORT bool IsValidSceneDocumentGroupName(std::string_view group);
 
 GOBOT_EXPORT bool IsSceneDocumentResourceTypeCompatible(
         const std::string& actual_type_name,

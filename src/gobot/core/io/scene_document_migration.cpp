@@ -665,6 +665,26 @@ bool IsValidSceneDocumentOverrideTargetPath(std::string_view raw_target) {
     return true;
 }
 
+bool IsValidSceneDocumentGroupName(std::string_view group) {
+    if (group.empty() || group.size() > kSceneDocumentMaxGroupNameLength) {
+        return false;
+    }
+    const auto is_ascii_space = [](unsigned char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+    };
+    if (is_ascii_space(static_cast<unsigned char>(group.front())) ||
+        is_ascii_space(static_cast<unsigned char>(group.back()))) {
+        return false;
+    }
+    for (const char ch : group) {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte < 0x20 || byte == 0x7F) {
+            return false;
+        }
+    }
+    return IsValidUtf8(group);
+}
+
 bool IsSceneDocumentResourceTypeCompatible(
         const std::string& actual_type_name,
         const std::string& expected_type_name) {
@@ -1353,6 +1373,22 @@ bool ValidateMigratedSceneDocument(
                         0,
                         validate_typed_value)) {
                 return false;
+            }
+            if (prop_name == "groups" && IsNodeClassType(owner_type)) {
+                if (!prop_val.is_array()) {
+                    return set_error(fmt::format(
+                            "Property 'groups' on {} must be an array of strings in '{}'.",
+                            context_label,
+                            owner_local_path));
+                }
+                for (const Json& item : prop_val) {
+                    if (!item.is_string() || !IsValidSceneDocumentGroupName(item.get<std::string>())) {
+                        return set_error(fmt::format(
+                                "Invalid group name in property 'groups' on {} in '{}'.",
+                                context_label,
+                                owner_local_path));
+                    }
+                }
             }
         }
         return true;

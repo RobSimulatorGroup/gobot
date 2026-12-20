@@ -5760,3 +5760,201 @@ TEST_F(TestSceneCommand, p22_flatten_local_nested_instance_and_reject_out_of_ban
     ASSERT_TRUE(flatten_robot.Do());
     EXPECT_FALSE(robot->GetSceneInstance().IsValid());
 }
+
+TEST_F(TestSceneCommand, p3_2b_group_commands_undo_redo_runtime_preservation_flatten_and_tombstone) {
+    using namespace gobot;
+
+    auto* tree = Object::New<SceneTree>();
+    tree->Initialize();
+
+    auto* world = Object::New<Node3D>();
+    world->SetName("World");
+    tree->GetRoot()->AddChild(world);
+
+    // 1. Plain node: P2-1 orthogonal runtime preservation, non-merging commands, and invalid rejection.
+    auto* unit = Object::New<Node3D>();
+    unit->SetName("Unit");
+    world->AddChild(unit);
+    ASSERT_TRUE(unit->AddToGroup("robots", false));
+    ASSERT_TRUE(unit->AddToGroup("temp_focus", false));
+
+    SceneCommandStack stack;
+    stack.MarkClean();
+
+    // Invalid group names & wrong types are rejected atomically with zero mutation / zero dirtying.
+    EXPECT_EQ(MakeAddNodeToGroupCommand(unit, ""), nullptr);
+    EXPECT_EQ(MakeAddNodeToGroupCommand(unit, " bad"), nullptr);
+    EXPECT_EQ(MakeAddNodeToGroupCommand(unit, "\xFF"), nullptr);
+    EXPECT_EQ(MakeRemoveNodeFromGroupCommand(unit, "robots"), nullptr); // runtime-only is untouched
+    LOG_OFF;
+    EXPECT_FALSE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            unit->GetInstanceId(), "groups", Variant(std::string("robots")))));
+    EXPECT_FALSE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            unit->GetInstanceId(), "groups", Variant(std::vector<std::string>{"ok", " bad"}))));
+    LOG_ON;
+    EXPECT_FALSE(stack.IsDirty());
+    EXPECT_TRUE(unit->GetPersistentGroups().empty());
+    EXPECT_TRUE(unit->IsInRuntimeGroup("robots"));
+    EXPECT_TRUE(unit->IsInRuntimeGroup("temp_focus"));
+
+    // Promote runtime "robots" -> persistent, then add "sensors": commands must NOT auto-merge.
+    auto add_robots = MakeAddNodeToGroupCommand(unit, "robots");
+    ASSERT_NE(add_robots, nullptr);
+    EXPECT_EQ(add_robots->GetName(), "Add Group 'robots'");
+    ASSERT_TRUE(stack.Execute(std::move(add_robots)));
+    EXPECT_EQ(MakeAddNodeToGroupCommand(unit, "robots"), nullptr); // already persistent -> no-op
+    EXPECT_TRUE(unit->IsInPersistentGroup("robots"));
+    EXPECT_TRUE(unit->IsInRuntimeGroup("robots"));
+
+    auto add_sensors = MakeAddNodeToGroupCommand(unit, "sensors");
+    ASSERT_NE(add_sensors, nullptr);
+    EXPECT_EQ(add_sensors->GetName(), "Add Group 'sensors'");
+    ASSERT_TRUE(stack.Execute(std::move(add_sensors)));
+    EXPECT_EQ(stack.GetUndoName(), "Add Group 'sensors'");
+    EXPECT_EQ(unit->GetPersistentGroups(), (std::vector<std::string>{"robots", "sensors"}));
+    EXPECT_EQ(tree->GetNodesInGroup("sensors"), (std::vector<Node*>{unit}));
+
+    // Undo #1 removes only "sensors".
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(stack.GetUndoName(), "Add Group 'robots'");
+    EXPECT_EQ(unit->GetPersistentGroups(), (std::vector<std::string>{"robots"}));
+    EXPECT_FALSE(tree->HasGroup("sensors"));
+    EXPECT_TRUE(unit->IsInPersistentGroup("robots"));
+    EXPECT_TRUE(unit->IsInRuntimeGroup("robots"));
+    EXPECT_TRUE(unit->IsInRuntimeGroup("temp_focus"));
+
+    // Undo #2 demotes "robots" back to runtime-only (preserving runtime membership & tree index!).
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_TRUE(unit->GetPersistentGroups().empty());
+    EXPECT_FALSE(unit->IsInPersistentGroup("robots"));
+    EXPECT_TRUE(unit->IsInRuntimeGroup("robots"));
+    EXPECT_TRUE(unit->IsInGroup("robots"));
+    EXPECT_TRUE(tree->HasGroup("robots"));
+    EXPECT_EQ(tree->GetNodesInGroup("robots"), (std::vector<Node*>{unit}));
+    EXPECT_TRUE(unit->IsInRuntimeGroup("temp_focus"));
+    EXPECT_FALSE(stack.IsDirty());
+
+    // Redo restores both persistent groups while keeping runtime flags intact.
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_TRUE(unit->IsInPersistentGroup("robots"));
+    EXPECT_TRUE(unit->IsInRuntimeGroup("robots"));
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_EQ(unit->GetPersistentGroups(), (std::vector<std::string>{"robots", "sensors"}));
+
+    // 2. Scene instance + Motion-mode Joint3D + explicit [] override + Revert to Source + runtime preservation.
+    auto* robot_src = Object::New<Robot3D>();
+    robot_src->SetName("Robot");
+    ASSERT_TRUE(robot_src->AddToGroup("robots", true));
+    auto* base_link = Object::New<Link3D>();
+    base_link->SetName("Base");
+    auto* arm_joint = Object::New<Joint3D>();
+    arm_joint->SetName("ArmJoint");
+    ASSERT_TRUE(arm_joint->AddToGroup("manipulator", true));
+    auto* wrist = Object::New<Link3D>();
+    wrist->SetName("Wrist");
+    ASSERT_TRUE(wrist->AddToGroup("end_links", true));
+    arm_joint->AddChild(wrist);
+    base_link->AddChild(arm_joint);
+    robot_src->AddChild(base_link);
+
+    auto robot_prefab = MakeRef<PackedScene>();
+    ASSERT_TRUE(robot_prefab->Pack(robot_src));
+    Object::Delete(robot_src);
+
+    auto* bot_inst = Object::PointerCastTo<Robot3D>(robot_prefab->Instantiate());
+    ASSERT_NE(bot_inst, nullptr);
+    bot_inst->SetName("BotInst");
+    bot_inst->SetSceneInstance(robot_prefab);
+    world->AddChild(bot_inst);
+
+    auto* live_joint = Object::PointerCastTo<Joint3D>(bot_inst->GetNodeOrNull(NodePath("Base/ArmJoint")));
+    Node* live_wrist = bot_inst->GetNodeOrNull(NodePath("Base/ArmJoint/Wrist"));
+    ASSERT_NE(live_joint, nullptr);
+    ASSERT_NE(live_wrist, nullptr);
+
+    // Add both overlapping ("manipulator") and unrelated ("live_debug") runtime groups on ArmJoint.
+    ASSERT_TRUE(live_joint->AddToGroup("manipulator", false));
+    ASSERT_TRUE(live_joint->AddToGroup("live_debug", false));
+
+    // Switch Robot3D to Motion mode: "groups" must still be editable!
+    bot_inst->SetMode(RobotMode::Motion);
+    ASSERT_TRUE(stack.Execute(MakeAddNodeToGroupCommand(live_joint, "active")));
+    EXPECT_TRUE(bot_inst->HasPropertyOverride(NodePath("Base/ArmJoint"), "groups"));
+    EXPECT_EQ(live_joint->GetPersistentGroups(), (std::vector<std::string>{"active", "manipulator"}));
+
+    // Remove both persistent groups -> authors explicit "groups": [] override while preserving runtime bits!
+    ASSERT_TRUE(stack.Execute(MakeRemoveNodeFromGroupCommand(live_joint, "active")));
+    ASSERT_TRUE(stack.Execute(MakeRemoveNodeFromGroupCommand(live_joint, "manipulator")));
+    EXPECT_TRUE(bot_inst->HasPropertyOverride(NodePath("Base/ArmJoint"), "groups"));
+    EXPECT_TRUE(live_joint->GetPersistentGroups().empty());
+    EXPECT_TRUE(live_joint->IsInRuntimeGroup("manipulator"));
+    EXPECT_TRUE(live_joint->IsInRuntimeGroup("live_debug"));
+    EXPECT_TRUE(tree->HasGroup("manipulator")); // still indexed via runtime bit!
+
+    // Revert to Source restores inherited ["manipulator"] and preserves BOTH runtime bits.
+    ASSERT_TRUE(stack.Execute(std::make_unique<ClearPropertyOverrideCommand>(
+            bot_inst->GetInstanceId(), NodePath("Base/ArmJoint"), "groups")));
+    EXPECT_FALSE(bot_inst->HasPropertyOverride(NodePath("Base/ArmJoint"), "groups"));
+    EXPECT_EQ(live_joint->GetPersistentGroups(), (std::vector<std::string>{"manipulator"}));
+    EXPECT_TRUE(live_joint->IsInRuntimeGroup("manipulator"));
+    EXPECT_TRUE(live_joint->IsInRuntimeGroup("live_debug"));
+
+    // Undo Revert restores explicit [] override and keeps runtime bits untouched.
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_TRUE(bot_inst->HasPropertyOverride(NodePath("Base/ArmJoint"), "groups"));
+    EXPECT_TRUE(live_joint->GetPersistentGroups().empty());
+    EXPECT_TRUE(live_joint->IsInRuntimeGroup("manipulator"));
+    EXPECT_TRUE(live_joint->IsInRuntimeGroup("live_debug"));
+
+    // 3. FlattenSceneInstanceCommand preserves effective groups & Undo restores overrides + tree indices.
+    ASSERT_TRUE(stack.Execute(MakeRemoveNodeFromGroupCommand(live_wrist, "end_links")));
+    EXPECT_TRUE(bot_inst->HasPropertyOverride(NodePath("Base/ArmJoint/Wrist"), "groups"));
+    EXPECT_FALSE(tree->HasGroup("end_links"));
+
+    ASSERT_TRUE(stack.Execute(std::make_unique<FlattenSceneInstanceCommand>(bot_inst->GetInstanceId())));
+    EXPECT_FALSE(bot_inst->GetSceneInstance().IsValid());
+    EXPECT_EQ(bot_inst->GetPersistentGroups(), (std::vector<std::string>{"robots"}));
+    EXPECT_TRUE(live_joint->GetPersistentGroups().empty());
+    EXPECT_TRUE(live_wrist->GetPersistentGroups().empty());
+    EXPECT_FALSE(tree->HasGroup("end_links"));
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_TRUE(bot_inst->GetSceneInstance().IsValid());
+    EXPECT_TRUE(bot_inst->HasPropertyOverride(NodePath("Base/ArmJoint"), "groups"));
+    EXPECT_TRUE(bot_inst->HasPropertyOverride(NodePath("Base/ArmJoint/Wrist"), "groups"));
+    EXPECT_TRUE(live_wrist->GetPersistentGroups().empty());
+    EXPECT_FALSE(tree->HasGroup("end_links"));
+
+    // 4. RemoveChildNodeCommand tombstones subtree out of SceneTree index; Undo resurrects groups & types.
+    auto* sub_parent = Object::New<Node3D>();
+    sub_parent->SetName("SubParent");
+    ASSERT_TRUE(sub_parent->AddToGroup("tombstone_p", true));
+    ASSERT_TRUE(sub_parent->AddToGroup("tombstone_rt", false));
+    auto* sub_child = Object::New<Camera3D>();
+    sub_child->SetName("SubCam");
+    ASSERT_TRUE(sub_child->AddToGroup("tombstone_p", true));
+    sub_parent->AddChild(sub_child);
+    world->AddChild(sub_parent);
+
+    EXPECT_EQ(tree->GetNodesInGroup("tombstone_p"), (std::vector<Node*>{sub_parent, sub_child}));
+    EXPECT_EQ(tree->GetNodesInGroup("tombstone_rt"), (std::vector<Node*>{sub_parent}));
+    EXPECT_EQ(tree->GetNodesByType<Camera3D>(world), (std::vector<Camera3D*>{sub_child}));
+
+    ASSERT_TRUE(stack.Execute(std::make_unique<RemoveChildNodeCommand>(
+            world->GetInstanceId(), sub_parent->GetInstanceId(), true)));
+    EXPECT_FALSE(tree->HasGroup("tombstone_p"));
+    EXPECT_FALSE(tree->HasGroup("tombstone_rt"));
+    EXPECT_TRUE(tree->GetNodesByType<Camera3D>(world).empty());
+
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(tree->GetNodesInGroup("tombstone_p"), (std::vector<Node*>{sub_parent, sub_child}));
+    EXPECT_EQ(tree->GetNodesInGroup("tombstone_rt"), (std::vector<Node*>{sub_parent}));
+    EXPECT_EQ(tree->GetNodesByType<Camera3D>(world), (std::vector<Camera3D*>{sub_child}));
+
+    ASSERT_TRUE(stack.Redo());
+    EXPECT_FALSE(tree->HasGroup("tombstone_p"));
+    EXPECT_FALSE(tree->HasGroup("tombstone_rt"));
+
+    tree->Finalize();
+    Object::Delete(tree);
+}

@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "gobot/core/object.hpp"
@@ -180,12 +181,17 @@ private:
 
 class GOBOT_EXPORT SetNodePropertyCommand : public SceneCommand {
 public:
-    SetNodePropertyCommand(ObjectID node_id, std::string property_name, Variant new_value);
+    SetNodePropertyCommand(ObjectID node_id,
+                           std::string property_name,
+                           Variant new_value,
+                           bool allow_merge = true,
+                           std::string display_name = {});
     ~SetNodePropertyCommand() override;
 
     bool Do() override;
     bool Undo() override;
     std::string GetName() const override;
+    [[nodiscard]] bool CanMergeWith(const SceneCommand& next) const override;
     bool MergeWith(const SceneCommand& next) override;
 
 private:
@@ -193,6 +199,8 @@ private:
     std::string property_name_;
     Variant old_value_;
     Variant new_value_;
+    bool allow_merge_{true};
+    std::string display_name_;
     bool captured_old_value_{false};
     bool use_override_{false};
     ObjectID override_instance_id_{};
@@ -468,5 +476,13 @@ private:
     bool captured_{false};
     std::vector<Node::FlattenNodeSnapshot> snapshots_;
 };
+
+GOBOT_EXPORT std::unique_ptr<SceneCommand> MakeAddNodeToGroupCommand(
+        const Node* node,
+        std::string_view group);
+
+GOBOT_EXPORT std::unique_ptr<SceneCommand> MakeRemoveNodeFromGroupCommand(
+        const Node* node,
+        std::string_view group);
 
 } // namespace gobot

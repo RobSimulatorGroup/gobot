@@ -1185,10 +1185,14 @@ bool SetObjectPropertyCommand::MergeWith(const SceneCommand& next) {
 
 SetNodePropertyCommand::SetNodePropertyCommand(ObjectID node_id,
                                                std::string property_name,
-                                               Variant new_value)
+                                               Variant new_value,
+                                               bool allow_merge,
+                                               std::string display_name)
     : node_id_(node_id),
       property_name_(std::move(property_name)),
-      new_value_(std::move(new_value)) {
+      new_value_(std::move(new_value)),
+      allow_merge_(allow_merge),
+      display_name_(std::move(display_name)) {
 }
 
 SetNodePropertyCommand::~SetNodePropertyCommand() = default;
@@ -1364,12 +1368,16 @@ bool SetNodePropertyCommand::Undo() {
 }
 
 std::string SetNodePropertyCommand::GetName() const {
-    return "Set Node Property";
+    return display_name_.empty() ? "Set Node Property" : display_name_;
 }
 
-bool SetNodePropertyCommand::MergeWith(const SceneCommand& next) {
+bool SetNodePropertyCommand::CanMergeWith(const SceneCommand& next) const {
+    if (!allow_merge_) {
+        return false;
+    }
     const auto* set_property = dynamic_cast<const SetNodePropertyCommand*>(&next);
     if (set_property == nullptr ||
+        !set_property->allow_merge_ ||
         set_property->node_id_ != node_id_ ||
         set_property->property_name_ != property_name_ ||
         set_property->use_override_ != use_override_ ||
@@ -1377,10 +1385,59 @@ bool SetNodePropertyCommand::MergeWith(const SceneCommand& next) {
         set_property->override_target_path_ != override_target_path_) {
         return false;
     }
+    return true;
+}
+
+bool SetNodePropertyCommand::MergeWith(const SceneCommand& next) {
+    if (!CanMergeWith(next)) {
+        return false;
+    }
+    const auto* set_property = dynamic_cast<const SetNodePropertyCommand*>(&next);
     new_value_ = set_property->new_value_;
     after_undo_state_ = set_property->after_undo_state_;
     redo_name_ = set_property->redo_name_;
     return true;
+}
+
+std::unique_ptr<SceneCommand> MakeAddNodeToGroupCommand(
+        const Node* node,
+        std::string_view group) {
+    if (node == nullptr || node->IsDeletedInUndo() || !Node::IsValidGroupName(group)) {
+        return nullptr;
+    }
+    if (node->IsInPersistentGroup(group)) {
+        return nullptr;
+    }
+    std::vector<std::string> next_groups = node->GetPersistentGroups();
+    next_groups.emplace_back(group);
+    std::vector<std::string> canonical;
+    if (!Node::CanonicalizeGroupNames(next_groups, &canonical, nullptr)) {
+        return nullptr;
+    }
+    return std::make_unique<SetNodePropertyCommand>(
+            node->GetInstanceId(),
+            "groups",
+            Variant(std::move(canonical)),
+            /*allow_merge=*/false,
+            fmt::format("Add Group '{}'", group));
+}
+
+std::unique_ptr<SceneCommand> MakeRemoveNodeFromGroupCommand(
+        const Node* node,
+        std::string_view group) {
+    if (node == nullptr || node->IsDeletedInUndo() || group.empty() || !node->IsInPersistentGroup(group)) {
+        return nullptr;
+    }
+    std::vector<std::string> next_groups = node->GetPersistentGroups();
+    next_groups.erase(
+            std::remove(next_groups.begin(), next_groups.end(), group),
+            next_groups.end());
+    return std::make_unique<SetNodePropertyCommand>(
+            node->GetInstanceId(),
+            "groups",
+            Variant(std::move(next_groups)),
+            /*allow_merge=*/false,
+            fmt::format("Remove Group '{}'", group));
 }
 
 ClearPropertyOverrideCommand::ClearPropertyOverrideCommand(

@@ -189,7 +189,21 @@ bool ApplyNodeProperties(
             continue;
         }
 
-        if (!node->Set(property.name, property.value)) {
+        Variant value_to_apply = property.value;
+        if (property.name == "groups") {
+            Variant accepted_groups;
+            if (!node->ValidatePropertyValue(property.name, property.value, &accepted_groups)) {
+                if (failed_property_name != nullptr) {
+                    *failed_property_name = property.name;
+                }
+                return false;
+            }
+            if (accepted_groups.is_valid()) {
+                value_to_apply = std::move(accepted_groups);
+            }
+        }
+
+        if (!node->Set(property.name, value_to_apply)) {
             if (failed_property_name != nullptr) {
                 *failed_property_name = property.name;
             }
@@ -795,6 +809,18 @@ void PackedScene::InheritedPropertyCache::Build(
             entry.type = node_data->type;
             entry.name = assigned_name;
             for (const auto& property : node_data->properties) {
+                if (property.name == "groups") {
+                    if (!property.value.is_valid() || !property.value.is_type<std::vector<std::string>>()) {
+                        continue;
+                    }
+                    std::vector<std::string> canonical;
+                    if (!Node::CanonicalizeGroupNames(
+                                property.value.get_value<std::vector<std::string>>(), &canonical, nullptr)) {
+                        continue;
+                    }
+                    entry.authored_properties[property.name] = Variant(std::move(canonical));
+                    continue;
+                }
                 entry.authored_properties[property.name] = property.value;
             }
             reserved_paths.insert(node_path);
@@ -1976,9 +2002,13 @@ bool PackedScene::ResolvePropertyOverrideValueForTarget(
                     property_name + "'.");
     }
 
-    if (!target_node->ValidatePropertyValue(property_name, candidate, nullptr)) {
+    Variant accepted_value;
+    if (!target_node->ValidatePropertyValue(property_name, candidate, &accepted_value)) {
         return fail("Target node '" + target_node->GetName() +
                     "' rejected the override value for property '" + property_name + "'.");
+    }
+    if (property_name == "groups" && accepted_value.is_valid()) {
+        candidate = std::move(accepted_value);
     }
 
     if (out_value != nullptr) {
