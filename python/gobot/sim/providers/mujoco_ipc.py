@@ -854,11 +854,36 @@ class SolverCoupledProxy:
                 ),
                 ("two_way_body_ids", self._two_way_body_ids),
                 ("two_way_aitken_factors", self._two_way_aitken_factors),
+                ("masked_targets_scratch", self._masked_targets_scratch),
+                ("masked_twists_scratch", self._masked_twists_scratch),
+                ("masked_wrenches_scratch", self._masked_wrenches_scratch),
             )
         )
         if self._uses_rollback:
-            values.append(
-                ("checkpoint_applied_wrenches", self._checkpoint_applied_wrenches)
+            values.extend(
+                (
+                    (
+                        "checkpoint_applied_wrenches",
+                        self._checkpoint_applied_wrenches,
+                    ),
+                    ("checkpoint_targets", self._checkpoint_targets),
+                    (
+                        "checkpoint_target_twists",
+                        self._checkpoint_target_twists,
+                    ),
+                    (
+                        "checkpoint_iteration_guess",
+                        self._checkpoint_iteration_guess,
+                    ),
+                    (
+                        "checkpoint_previous_residual",
+                        self._checkpoint_previous_residual,
+                    ),
+                    (
+                        "checkpoint_aitken_factors",
+                        self._checkpoint_aitken_factors,
+                    ),
+                )
             )
             values.extend(
                 (f"rigid_checkpoint:{name}", value)
@@ -966,8 +991,23 @@ class SolverCoupledProxy:
         )
         self._origin_minus_com = self._torch.empty_like(self._positions)
         self._angular_cross_offset = self._torch.empty_like(self._positions)
+        self._masked_targets_scratch = self._torch.empty_like(self._targets)
+        self._masked_twists_scratch = self._torch.empty_like(self._target_twists)
+        self._masked_wrenches_scratch = self._torch.empty_like(
+            self._applied_wrenches
+        )
         self._checkpoint_applied_wrenches = (
             self._torch.empty_like(self._applied_wrenches)
+            if self._uses_rollback
+            else None
+        )
+        self._checkpoint_targets = (
+            self._torch.empty_like(self._targets)
+            if self._uses_rollback
+            else None
+        )
+        self._checkpoint_target_twists = (
+            self._torch.empty_like(self._target_twists)
             if self._uses_rollback
             else None
         )
@@ -987,6 +1027,21 @@ class SolverCoupledProxy:
             self._relaxation_factor,
             dtype=self._applied_wrenches.dtype,
             device=self._applied_wrenches.device,
+        )
+        self._checkpoint_iteration_guess = (
+            self._torch.empty_like(self._iteration_guess)
+            if self._uses_rollback
+            else None
+        )
+        self._checkpoint_previous_residual = (
+            self._torch.empty_like(self._previous_residual)
+            if self._uses_rollback
+            else None
+        )
+        self._checkpoint_aitken_factors = (
+            self._torch.empty_like(self._aitken_factors)
+            if self._uses_rollback
+            else None
         )
         self._aitken_product = self._torch.empty_like(
             self._iteration_residual
@@ -1094,6 +1149,11 @@ class SolverCoupledProxy:
         for name, destination in self._rigid_checkpoint_arrays.items():
             destination.copy_(rigid_arrays[name])
         self._checkpoint_applied_wrenches.copy_(self._applied_wrenches)
+        self._checkpoint_targets.copy_(self._targets)
+        self._checkpoint_target_twists.copy_(self._target_twists)
+        self._checkpoint_iteration_guess.copy_(self._iteration_guess)
+        self._checkpoint_previous_residual.copy_(self._previous_residual)
+        self._checkpoint_aitken_factors.copy_(self._aitken_factors)
 
     def _rewind_rigid_checkpoint(self) -> None:
         self._replay_or_call("rewind", self._rewind_rigid_checkpoint_device)
@@ -1108,6 +1168,15 @@ class SolverCoupledProxy:
         for name, source in self._rigid_checkpoint_arrays.items():
             rigid_arrays[name].copy_(source)
         self._applied_wrenches.copy_(self._checkpoint_applied_wrenches)
+        self._targets.copy_(self._checkpoint_targets)
+        self._target_twists.copy_(self._checkpoint_target_twists)
+
+    def _restore_coupler_iteration_checkpoint(self) -> None:
+        if not self._uses_rollback:
+            return
+        self._iteration_guess.copy_(self._checkpoint_iteration_guess)
+        self._previous_residual.copy_(self._checkpoint_previous_residual)
+        self._aitken_factors.copy_(self._checkpoint_aitken_factors)
 
     def _gather_rigid_twist(self) -> None:
         self._torch.index_select(
@@ -1508,7 +1577,15 @@ class SolverCoupledProxy:
             "_target_twist_override_mask",
             "_origin_minus_com",
             "_angular_cross_offset",
+            "_masked_targets_scratch",
+            "_masked_twists_scratch",
+            "_masked_wrenches_scratch",
             "_checkpoint_applied_wrenches",
+            "_checkpoint_targets",
+            "_checkpoint_target_twists",
+            "_checkpoint_iteration_guess",
+            "_checkpoint_previous_residual",
+            "_checkpoint_aitken_factors",
             "_iteration_guess",
             "_iteration_feedback",
             "_iteration_residual",
@@ -1710,6 +1787,26 @@ class SolverCoupledProxy:
         values = getattr(self.ipc_solver, "diagnostics", {})
         return dict(values() if callable(values) else values)
 
+    def _capture_ipc_failure_diagnostics(self) -> dict[str, Any]:
+        values = self._ipc_diagnostics()
+        if not values.get("shards"):
+            fetch_shards = getattr(self.ipc_solver, "shard_diagnostics", None)
+            if callable(fetch_shards):
+                try:
+                    shards = tuple(dict(item) for item in fetch_shards())
+                except Exception:
+                    shards = ()
+                if shards:
+                    values["shards"] = shards
+                    if "failing_shard_indices" not in values:
+                        values["failing_shard_indices"] = tuple(
+                            int(item.get("shard_index", idx))
+                            for idx, item in enumerate(shards)
+                            if not bool(item.get("valid", True))
+                            or str(item.get("status", "healthy")) != "healthy"
+                        )
+        return values
+
     def _update_convergence_guard(self) -> None:
         if not self._convergence_policy.enabled:
             return
@@ -1774,6 +1871,7 @@ class SolverCoupledProxy:
             return
         try:
             self._rewind_transaction()
+            self._restore_coupler_iteration_checkpoint()
         except Exception as rewind_error:
             self._record_cleanup_error(f"rewind failed: {rewind_error}")
             self._phase = "Faulted"
@@ -1803,7 +1901,9 @@ class SolverCoupledProxy:
                 checkpoint_captured = True
             except Exception:
                 self._last_failure_stage = "CaptureCheckpoint"
-                self._last_failure_diagnostics = self._ipc_diagnostics()
+                self._last_failure_diagnostics = (
+                    self._capture_ipc_failure_diagnostics()
+                )
                 self._phase = "Faulted"
                 raise
 
@@ -1835,14 +1935,20 @@ class SolverCoupledProxy:
         except Exception as first_error:
             failure_phase = self._phase
             self._last_failure_stage = failure_phase
-            diagnostics = self._ipc_diagnostics()
+            diagnostics = self._capture_ipc_failure_diagnostics()
             failure_kind = int(diagnostics.get("solver_failure", 0))
+            failure_scope = str(diagnostics.get("failure_scope", ""))
+            checkpoint_still_active = bool(
+                diagnostics.get("checkpoint_active", checkpoint_captured)
+            )
             retryable = (
                 policy.enabled
                 and policy.max_retries == 1
                 and not guarded
                 and failure_phase == "StepIpc"
                 and failure_kind != 0
+                and failure_scope != "batch_global"
+                and checkpoint_still_active
             )
             if not retryable:
                 active_failure = True
@@ -1900,7 +2006,9 @@ class SolverCoupledProxy:
             except Exception:
                 active_failure = True
                 self._last_failure_stage = self._phase
-                self._last_failure_diagnostics = self._ipc_diagnostics()
+                self._last_failure_diagnostics = (
+                    self._capture_ipc_failure_diagnostics()
+                )
                 self._rollback_and_close_checkpoint_safely(
                     checkpoint_captured=checkpoint_captured
                 )
@@ -1919,7 +2027,9 @@ class SolverCoupledProxy:
                         )
                     else:
                         self._last_failure_stage = "SetRuntimeOptions"
-                        self._last_failure_diagnostics = self._ipc_diagnostics()
+                        self._last_failure_diagnostics = (
+                            self._capture_ipc_failure_diagnostics()
+                        )
                         self._last_rollback_succeeded = False
                         raise
 
@@ -1929,7 +2039,9 @@ class SolverCoupledProxy:
                 self._timed("ipc_checkpoint", self.ipc_solver.commit_checkpoint)
             except Exception:
                 self._last_failure_stage = "CommitCheckpoint"
-                self._last_failure_diagnostics = self._ipc_diagnostics()
+                self._last_failure_diagnostics = (
+                    self._capture_ipc_failure_diagnostics()
+                )
                 self._last_rollback_succeeded = False
                 self._phase = "Faulted"
                 raise
@@ -1944,10 +2056,93 @@ class SolverCoupledProxy:
                 f"MuJoCo+IPC phase violation: expected {expected}, got {self._phase}"
             )
 
-    def sync_rigid_pose(self) -> None:
+    def _coerce_env_mask(self, env_mask: Any, *, device: Any) -> Any:
+        mask = self._torch.as_tensor(
+            env_mask, dtype=self._torch.bool, device=device
+        )
+        if tuple(mask.shape) != (self._num_envs,):
+            raise ValueError(
+                f"environment mask must have shape ({self._num_envs},), "
+                f"got {tuple(mask.shape)}"
+            )
+        return mask
+
+    def sync_rigid_pose(self, env_mask: Any | None = None) -> None:
         """Synchronize targets outside a step, for construction/reset/forward."""
 
-        self._gather_rigid_kinematics()
+        if env_mask is None:
+            self._gather_rigid_kinematics()
+            return
+        mask = self._coerce_env_mask(env_mask, device=self._targets.device)
+        if not bool(mask.any().item()):
+            return
+        if bool(mask.all().item()):
+            self._gather_rigid_kinematics()
+            return
+
+        # Compute full rigid pose & twist into scratch buffers, then merge
+        # in-place ONLY for selected environments so unselected rows stay
+        # bitwise untouched and all storage pointers remain stable.
+        self._torch.index_select(
+            self._xpos, 1, self._body_ids, out=self._positions
+        )
+        self._torch.index_select(
+            self._xmat, 1, self._body_ids, out=self._rotations
+        )
+        self._origin_targets[..., :3, :3].copy_(
+            self._rotations.reshape(self._num_envs, self._body_count, 3, 3)
+        )
+        self._origin_targets[..., :3, 3].copy_(self._positions)
+        self._origin_targets[..., 3, :3].zero_()
+        self._origin_targets[..., 3, 3].fill_(1.0)
+        self._torch.where(
+            self._target_transform_override_mask,
+            self._target_transform_overrides,
+            self._origin_targets,
+            out=self._masked_targets_scratch,
+        )
+
+        self._torch.index_select(
+            self._subtree_com, 1, self._root_body_ids, out=self._com_positions
+        )
+        self._torch.index_select(
+            self._cvel, 1, self._body_ids, out=self._spatial_velocities
+        )
+        angular = self._spatial_velocities[..., :3]
+        linear_at_com = self._spatial_velocities[..., 3:]
+        self._origin_minus_com.copy_(self._positions).sub_(self._com_positions)
+        self._torch.cross(
+            angular,
+            self._origin_minus_com,
+            dim=-1,
+            out=self._angular_cross_offset,
+        )
+        self._origin_twists[..., :3].copy_(linear_at_com)
+        self._origin_twists[..., :3].add_(self._angular_cross_offset)
+        self._origin_twists[..., 3:].copy_(angular)
+        self._torch.where(
+            self._target_twist_override_mask,
+            self._target_twist_overrides,
+            self._origin_twists,
+            out=self._masked_twists_scratch,
+        )
+
+        mask_4d = mask.view(self._num_envs, 1, 1, 1)
+        self._torch.where(
+            mask_4d,
+            self._masked_targets_scratch,
+            self._targets,
+            out=self._origin_targets,
+        )
+        self._targets.copy_(self._origin_targets)
+        mask_3d = mask.view(self._num_envs, 1, 1)
+        self._torch.where(
+            mask_3d,
+            self._masked_twists_scratch,
+            self._target_twists,
+            out=self._origin_twists,
+        )
+        self._target_twists.copy_(self._origin_twists)
 
     def set_proxy_twist_override(self, proxy_index: int, twists: Any) -> None:
         """Override one proxy's world-space linear/angular target velocity.
@@ -2056,15 +2251,38 @@ class SolverCoupledProxy:
         self._target_twist_overrides[:, index].zero_()
         self._target_twist_override_mask[:, index].zero_()
 
-    def release_wrenches(self) -> None:
+    def release_wrenches(self, env_mask: Any | None = None) -> None:
         """Remove only forces previously contributed by this coupler."""
 
+        if env_mask is None:
+            self._torch.index_select(
+                self._xfrc, 1, self._body_ids, out=self._selected_wrenches
+            )
+            self._selected_wrenches.sub_(self._applied_wrenches)
+            self._xfrc.index_copy_(1, self._body_ids, self._selected_wrenches)
+            self._applied_wrenches.zero_()
+            return
+        mask = self._coerce_env_mask(env_mask, device=self._xfrc.device)
+        if not bool(mask.any().item()):
+            return
+        if bool(mask.all().item()):
+            self.release_wrenches()
+            return
+        mask_3d = mask.view(self._num_envs, 1, 1)
         self._torch.index_select(
             self._xfrc, 1, self._body_ids, out=self._selected_wrenches
         )
-        self._selected_wrenches.sub_(self._applied_wrenches)
+        self._masked_wrenches_scratch.copy_(self._selected_wrenches)
+        self._masked_wrenches_scratch.sub_(self._applied_wrenches)
+        self._selected_wrenches.copy_(
+            self._torch.where(
+                mask_3d,
+                self._masked_wrenches_scratch,
+                self._selected_wrenches,
+            )
+        )
         self._xfrc.index_copy_(1, self._body_ids, self._selected_wrenches)
-        self._applied_wrenches.zero_()
+        self._applied_wrenches.masked_fill_(mask_3d, 0.0)
 
     def abort(self) -> None:
         self.release_wrenches()
@@ -2072,6 +2290,12 @@ class SolverCoupledProxy:
 
     def recover(self) -> None:
         self.release_wrenches()
+        self._iteration_guess.zero_()
+        self._iteration_feedback.zero_()
+        self._iteration_residual.zero_()
+        self._previous_residual.zero_()
+        self._next_wrenches.zero_()
+        self._aitken_factors.fill_(self._relaxation_factor)
         self._last_coupling_iterations = 0
         self._last_rollback_succeeded = False
         self._last_failure_stage = ""
@@ -2083,6 +2307,77 @@ class SolverCoupledProxy:
             self._relaxation_factor
         )
         self._phase = "Idle"
+
+    def recover_envs(
+        self, env_mask: Any, *, all_faults_cleared: bool = True
+    ) -> None:
+        """Reset coupler state in-place for selected environments only."""
+
+        mask = self._coerce_env_mask(env_mask, device=self._xfrc.device)
+        if not bool(mask.any().item()):
+            return
+        if bool(mask.all().item()):
+            self.recover()
+            return
+        mask_3d = mask.view(self._num_envs, 1, 1)
+        self.release_wrenches(mask)
+        self._iteration_guess.masked_fill_(mask_3d, 0.0)
+        self._iteration_feedback.masked_fill_(mask_3d, 0.0)
+        self._iteration_residual.masked_fill_(mask_3d, 0.0)
+        self._previous_residual.masked_fill_(mask_3d, 0.0)
+        self._next_wrenches.masked_fill_(mask_3d, 0.0)
+        self._aitken_factors.masked_fill_(mask_3d, self._relaxation_factor)
+        if all_faults_cleared:
+            self._last_rollback_succeeded = False
+            self._last_failure_stage = ""
+            self._last_failure_diagnostics = {}
+            self._last_rollback_error = ""
+            self._phase = "Idle"
+
+    def finalize_healthy_envs_after_ipc_failure(
+        self, healthy_env_mask: Any
+    ) -> None:
+        """Commit x1 feedback for healthy shards after a ShardLocal StepIpc fault."""
+
+        if self._uses_rollback:
+            raise RuntimeError(
+                "S2 healthy-env finalization applies only when rollback is disabled"
+            )
+        healthy_mask = self._coerce_env_mask(
+            healthy_env_mask, device=self._xfrc.device
+        )
+        if not bool(healthy_mask.any().item()) or bool(healthy_mask.all().item()):
+            raise RuntimeError(
+                "S2 healthy-env finalization requires a proper non-empty subset"
+            )
+        failed_mask = ~healthy_mask
+        failed_3d = failed_mask.view(self._num_envs, 1, 1)
+
+        self._compute_scaled_feedback(self._iteration_feedback)
+        self._iteration_feedback.masked_fill_(failed_3d, 0.0)
+        if not bool(self._torch.isfinite(self._iteration_feedback).all().item()):
+            raise RuntimeError(
+                "healthy IPC shard exported non-finite contact feedback"
+            )
+
+        self._iteration_residual.copy_(self._iteration_feedback)
+        self._iteration_residual.sub_(self._iteration_guess)
+        self._iteration_residual.masked_fill_(failed_3d, 0.0)
+        self._aitken_factors.fill_(self._relaxation_factor)
+        self._next_wrenches.copy_(self._iteration_residual)
+        self._next_wrenches.mul_(self._aitken_factors)
+        self._next_wrenches.add_(self._iteration_guess)
+        self._next_wrenches.mul_(self._feedback_mask)
+        self._next_wrenches.masked_fill_(failed_3d, 0.0)
+        self._previous_residual.copy_(self._iteration_residual)
+        self._iteration_guess.copy_(self._next_wrenches)
+        # Replacing owned wrenches with _iteration_guess (0 on failed rows)
+        # applies the relaxed feedback to healthy envs and releases coupler
+        # wrenches on failed envs in one in-place operation.
+        self._replace_owned_wrenches_unchecked(self._iteration_guess)
+        self._replay_or_call("metrics", self._update_proxy_metrics)
+        self._last_coupling_iterations = 1
+        self._phase = "Faulted"
 
     @property
     def last_failure_diagnostics(self) -> Mapping[str, Any]:
@@ -2172,9 +2467,16 @@ class _MuJoCoIpcRobotViewAdapter:
         self.inner.set_controls(controls)
 
     def reset(self, reset_mask: Any, **state: Any) -> Mapping[str, Any]:
-        mask = self.provider._require_full_reset(reset_mask)
-        return self.provider._perform_full_reset(
-            mask, lambda: self.inner.reset(mask, **state)
+        mask, selected_shards, is_full_reset = (
+            self.provider._parse_and_validate_reset(reset_mask, **state)
+        )
+        if not selected_shards:
+            return self.provider.rigid_solver.arrays
+        return self.provider._perform_reset(
+            mask,
+            selected_shards,
+            is_full_reset,
+            lambda: self.inner.reset(mask, **state),
         )
 
 
@@ -2204,7 +2506,7 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
         self.artifact = validate_mujoco_ipc_artifact(artifact)
         self.config = config or MuJoCoIpcConfig()
         self._closed = False
-        self._faulted = False
+        self._faulted_shards: set[int] = set()
         self._fault_reason = ""
         self._generation = 1
         self._step_count = 0
@@ -2412,9 +2714,34 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
         )
 
     @property
+    def _faulted(self) -> bool:
+        return bool(self._faulted_shards)
+
+    @property
     def capabilities(self) -> BatchProviderCapabilities:
         rigid_capabilities = self.rigid_solver.capabilities
         ipc_capabilities = self.ipc_solver.capabilities
+        rigid_masked = bool(getattr(rigid_capabilities, "masked_reset", False))
+        ipc_reset_scope = str(
+            getattr(ipc_capabilities, "reset_scope", "full_batch_only")
+        )
+        if (
+            rigid_masked
+            and ipc_reset_scope == "masked"
+            and self.config.environments_per_shard == 1
+        ):
+            masked_reset = True
+            reset_scope = "masked"
+        elif (
+            rigid_masked
+            and ipc_reset_scope in ("masked", "shard_aligned")
+            and self.config.shard_count > 1
+        ):
+            masked_reset = False
+            reset_scope = "shard_aligned"
+        else:
+            masked_reset = False
+            reset_scope = "full_batch_only"
         return BatchProviderCapabilities(
             name="MuJoCo+libuipc",
             device=self.config.device,
@@ -2423,7 +2750,7 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
                 and bool(ipc_capabilities.device_native)
             ),
             graph_capture=False,
-            masked_reset=False,
+            masked_reset=masked_reset,
             fixed_capacity=True,
             runtime_checkpoint=False,
             exact_contact_wrench=(
@@ -2437,7 +2764,7 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
                 "affine-target and exact-contact-wrench exchange uses "
                 "device-to-device kernels around the libuipc advance boundary"
             ),
-            reset_scope="full_batch_only",
+            reset_scope=reset_scope,
         )
 
     @property
@@ -2549,11 +2876,20 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
                 "contact_pipeline": ipc_diagnostics.get(
                     "contact_constitution", "ipc"
                 ),
-                "faulted": self._faulted,
+                "faulted": bool(self._faulted_shards),
+                "faulted_shards": tuple(sorted(self._faulted_shards)),
+                "faulted_environments": tuple(
+                    env
+                    for shard in sorted(self._faulted_shards)
+                    for env in range(
+                        shard * self.config.environments_per_shard,
+                        (shard + 1) * self.config.environments_per_shard,
+                    )
+                ),
                 "fault_reason": self._fault_reason,
                 "coupler_phase": self.coupler.phase,
                 "stable_storage": True,
-                "reset_scope": "full_batch_only",
+                "reset_scope": self.capabilities.reset_scope,
                 "affine_target_staging": ipc_diagnostics.get(
                     "affine_target_staging", "unknown"
                 ),
@@ -2608,7 +2944,7 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
                 for _ in range(self.config.rigid_substeps):
                     self.coupler.step(step_actions)
         except Exception as error:
-            self._faulted = True
+            self._faulted_shards = set(range(self.config.shard_count))
             self._fault_reason = str(error)
             try:
                 self.coupler.abort()
@@ -2618,36 +2954,242 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
         self._step_count += count
         return self._arrays
 
+    def faulted_environments(self) -> tuple[int, ...]:
+        """Return currently latched faulted environment indices without FFI."""
+
+        eps = self.config.environments_per_shard
+        return tuple(
+            env
+            for shard in sorted(self._faulted_shards)
+            for env in range(shard * eps, (shard + 1) * eps)
+        )
+
+    def escalate_full_fault(self, reason: str) -> None:
+        """Conservatively latch all shards faulted and abort active wrenches."""
+
+        self._faulted_shards = set(range(self.config.shard_count))
+        if reason:
+            self._fault_reason = (
+                f"{self._fault_reason}; {reason}"
+                if self._fault_reason
+                else str(reason)
+            )
+        try:
+            self.coupler.abort()
+        except Exception:
+            self.coupler._phase = "Faulted"
+
+    def latch_environment_faults(
+        self, environments: Sequence[int], reason: str
+    ) -> None:
+        """Latch faulted shards covering ``environments`` without clearing prior faults."""
+
+        eps = self.config.environments_per_shard
+        shards = {
+            int(env) // eps
+            for env in environments
+            if 0 <= int(env) < self.num_envs
+        }
+        if not shards:
+            return
+        self._faulted_shards |= shards
+        if reason:
+            self._fault_reason = (
+                f"{self._fault_reason}; {reason}"
+                if self._fault_reason
+                else str(reason)
+            )
+        self.coupler._phase = "Faulted"
+
     @property
     def session_substeps(self) -> int:
         return self.config.rigid_substeps
 
-    def advance_microstep(self, dt: float, actions: Any | None = None):
-        """Session executor entry: a committed coupled microstep or a rollback.
+    def _classify_isolable_ipc_failure(
+        self, failure_diag: Mapping[str, Any]
+    ) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+        if (
+            self.config.shard_count <= 1
+            or self.capabilities.reset_scope == "full_batch_only"
+        ):
+            return None
+        if str(failure_diag.get("failure_scope", "")) != "shard_local":
+            return None
+        raw_shards = failure_diag.get("shards") or ()
+        if len(raw_shards) != self.config.shard_count:
+            return None
+        failing_shards: list[int] = []
+        healthy_shards: list[int] = []
+        for expected_idx, item in enumerate(raw_shards):
+            shard_idx = int(item.get("shard_index", -1))
+            if shard_idx != expected_idx:
+                return None
+            status = str(item.get("status", ""))
+            valid = bool(item.get("valid", False))
+            scope = str(item.get("failure_scope", ""))
+            if not valid or status != "healthy":
+                if scope != "shard_local":
+                    return None
+                failing_shards.append(shard_idx)
+            else:
+                if scope not in ("none", ""):
+                    return None
+                healthy_shards.append(shard_idx)
+        if not failing_shards or not healthy_shards:
+            return None
+        return tuple(failing_shards), tuple(healthy_shards)
 
-        Unlike the historical multi-step entry this preserves progress at each
-        microstep boundary, including failure after an earlier successful step.
+    def advance_microstep(self, dt: float, actions: Any | None = None):
+        """Session executor entry: a committed coupled microstep or isolated fault.
+
+        Implements the S1 (checkpointed isolation), S2 (checkpoint-free x1
+        isolation), S3 (unisolable global escalation), and S4 (non-StepIpc)
+        fault matrix.
         """
         from ..._core import SimulationMicrostepResult
 
         self._require_operational()
-        if not math.isclose(dt, self._rigid_fixed_time_step(), rel_tol=0., abs_tol=1e-12):
+        if not math.isclose(
+            dt, self._rigid_fixed_time_step(), rel_tol=0.0, abs_tol=1e-12
+        ):
             raise ValueError("session and MuJoCo+IPC microstep durations differ")
         values = [SimulationMicrostepResult() for _ in range(self.num_envs)]
         try:
             self.coupler.step(actions)
         except Exception as error:
-            self._faulted = True
-            self._fault_reason = str(error)
+            failure_stage = (
+                getattr(self.coupler, "_last_failure_stage", "")
+                or self.coupler.phase
+            )
+            rollback_succeeded = bool(
+                getattr(self.coupler, "_last_rollback_succeeded", False)
+            )
             rollback_error = getattr(self.coupler, "last_rollback_error", "")
-            for value in values:
-                value.state_valid = bool(getattr(self.coupler, "_last_rollback_succeeded", False))
-                value.error = (
-                    f"{error}; rollback error: {rollback_error}"
-                    if rollback_error
-                    else str(error)
+            failure_diag = dict(
+                getattr(self.coupler, "last_failure_diagnostics", {}) or {}
+            )
+            error_text = (
+                f"{error}; rollback error: {rollback_error}"
+                if rollback_error
+                else str(error)
+            )
+            eps = self.config.environments_per_shard
+            partition = (
+                self._classify_isolable_ipc_failure(failure_diag)
+                if failure_stage == "StepIpc" and not rollback_error
+                else None
+            )
+
+            # S1: Checkpointed ShardLocal isolation.
+            if (
+                partition is not None
+                and self.coupler.rollback_enabled
+                and rollback_succeeded
+                and self.coupler.phase == "Idle"
+            ):
+                live_ipc_diag = dict(getattr(self.ipc_solver, "diagnostics", {}))
+                if bool(live_ipc_diag.get("valid", False)) and not bool(
+                    live_ipc_diag.get("checkpoint_active", False)
+                ):
+                    failing_shards, healthy_shards = partition
+                    failing_set = set(failing_shards)
+                    self._faulted_shards = set(failing_shards)
+                    self._fault_reason = str(error)
+                    # Keep healthy rolled-back wrenches intact; block direct
+                    # stepping until all failing shards are reset.
+                    self.coupler._phase = "Faulted"
+                    for env_idx, value in enumerate(values):
+                        shard_idx = env_idx // eps
+                        value.completed = False
+                        value.advanced_time = 0.0
+                        value.state_valid = True
+                        value.error = error_text
+                        value.failure_stage = failure_stage
+                        if shard_idx in failing_set:
+                            value.requires_reset = True
+                            value.failing_shard = shard_idx
+                        else:
+                            value.requires_reset = False
+                    return values
+
+            # S2: Checkpoint-free (x1) ShardLocal isolation.
+            finalize_error: Exception | None = None
+            if (
+                partition is not None
+                and not self.coupler.rollback_enabled
+            ):
+                failing_shards, healthy_shards = partition
+                raw_shards = failure_diag.get("shards", ())
+                healthy_exported = all(
+                    bool(raw_shards[s].get("outputs_exported", False))
+                    for s in healthy_shards
                 )
-                value.failure_stage = getattr(self.coupler, "_last_failure_stage", "") or self.coupler.phase
+                coupling_outputs_ok = (
+                    True
+                    if self.coupler.feedback_source != "proxy_constraint"
+                    else bool(failure_diag.get("export_affine_state", True))
+                )
+                if healthy_exported and coupling_outputs_ok:
+                    torch = self.rigid_solver._torch
+                    device = self.rigid_solver.arrays["qpos"].device
+                    healthy_set = set(healthy_shards)
+                    healthy_env_mask = torch.tensor(
+                        [(env // eps) in healthy_set for env in range(self.num_envs)],
+                        dtype=torch.bool,
+                        device=device,
+                    )
+                    try:
+                        self.coupler.finalize_healthy_envs_after_ipc_failure(
+                            healthy_env_mask
+                        )
+                    except Exception as exc:
+                        finalize_error = exc
+                    else:
+                        failing_set = set(failing_shards)
+                        self._faulted_shards = set(failing_shards)
+                        self._fault_reason = str(error)
+                        for env_idx, value in enumerate(values):
+                            shard_idx = env_idx // eps
+                            if shard_idx in failing_set:
+                                value.completed = False
+                                value.advanced_time = 0.0
+                                value.state_valid = False
+                                value.requires_reset = True
+                                value.error = error_text
+                                value.failure_stage = failure_stage
+                                value.failing_shard = shard_idx
+                            else:
+                                value.completed = True
+                                value.advanced_time = dt
+                                value.state_valid = True
+                                value.requires_reset = False
+                        return values
+
+            # S3 / S4: Unisolable failure -> conservative full-batch escalation.
+            self._faulted_shards = set(range(self.config.shard_count))
+            self._fault_reason = str(error)
+            if finalize_error is not None:
+                error_text = (
+                    f"{error_text}; healthy-shard finalize failed: {finalize_error}"
+                )
+            global_scope = str(failure_diag.get("failure_scope", "")) == "batch_global"
+            batch_state_valid = (
+                rollback_succeeded
+                and not rollback_error
+                and finalize_error is None
+                and not global_scope
+                and failure_stage == "StepIpc"
+            )
+            failing_index = failure_diag.get("failing_shard_index")
+            for value in values:
+                value.completed = False
+                value.advanced_time = 0.0
+                value.state_valid = batch_state_valid
+                value.requires_reset = True
+                value.error = error_text
+                value.failure_stage = failure_stage
+                if failing_index is not None:
+                    value.failing_shard = int(failing_index)
             try:
                 self.coupler.abort()
             except Exception as abort_error:
@@ -2664,7 +3206,10 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
             value.advanced_time = dt
         return values
 
-    def _require_full_reset(self, reset_mask: Any) -> Any:
+    def _parse_and_validate_reset(
+        self, reset_mask: Any, **state: Any
+    ) -> tuple[Any, tuple[int, ...], bool]:
+        self._require_open()
         torch = getattr(self.rigid_solver, "_torch", None)
         if torch is None:
             raise TypeError("rigid solver must expose its Torch runtime")
@@ -2675,40 +3220,143 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
                 f"reset mask must have shape ({self.num_envs},), "
                 f"got {tuple(mask.shape)}"
             )
-        if not bool(mask.all().item()):
-            raise NotImplementedError(
-                "partial reset is unsupported because libuipc cannot restore "
-                "individual environments within a shard"
+        if not bool(mask.any().item()):
+            return mask, (), False
+        is_full_reset = bool(mask.all().item())
+        if is_full_reset:
+            selected_shards = tuple(range(self.config.shard_count))
+        else:
+            if self.capabilities.reset_scope == "full_batch_only":
+                raise NotImplementedError(
+                    "partial reset is unsupported because libuipc cannot "
+                    "restore individual environments within a shard"
+                )
+            grouped = mask.view(
+                self.config.shard_count, self.config.environments_per_shard
             )
+            shard_any = grouped.any(dim=1)
+            shard_all = grouped.all(dim=1)
+            if bool((shard_any != shard_all).any().item()):
+                raise NotImplementedError(
+                    "partial reset is unsupported because libuipc cannot "
+                    "restore individual environments within a shard"
+                )
+            selected_shards = tuple(
+                index for index, flag in enumerate(shard_all.tolist()) if flag
+            )
+        ipc_validate = getattr(self.ipc_solver, "validate_reset_mask", None)
+        if callable(ipc_validate):
+            ipc_validate(mask)
+        rigid_validate = getattr(self.rigid_solver, "validate_reset", None)
+        if callable(rigid_validate):
+            rigid_validate(mask, **state)
+        return mask, selected_shards, is_full_reset
+
+    def validate_reset(self, reset_mask: Any, **state: Any) -> Any:
+        """Validate a composite reset request with zero side effects."""
+
+        mask, _, _ = self._parse_and_validate_reset(reset_mask, **state)
         return mask
 
-    def _perform_full_reset(self, mask: Any, reset_rigid: Any) -> Mapping[str, Any]:
+    def _perform_reset(
+        self,
+        mask: Any,
+        selected_shards: tuple[int, ...],
+        is_full_reset: bool,
+        reset_rigid: Any,
+    ) -> Mapping[str, Any]:
         self._require_open()
+        if not selected_shards:
+            return self._arrays
+        prev_faulted = set(self._faulted_shards)
+        selected_set = set(selected_shards)
         try:
-            self.coupler.release_wrenches()
+            self.coupler.validate_storage()
+        except Exception as error:
+            self.escalate_full_fault(str(error))
+            raise
+        try:
+            self.coupler.release_wrenches(None if is_full_reset else mask)
+        except Exception as error:
+            self.escalate_full_fault(str(error))
+            raise
+        try:
             result = reset_rigid()
             self.ipc_solver.reset(mask)
-            self.coupler.recover()
-            self.coupler.sync_rigid_pose()
+            remaining_faults = prev_faulted - selected_set
+            if is_full_reset:
+                self.coupler.recover()
+                self.coupler.sync_rigid_pose()
+            else:
+                self.coupler.recover_envs(
+                    mask, all_faults_cleared=(not remaining_faults)
+                )
+                self.coupler.sync_rigid_pose(mask)
+            self.coupler.validate_storage()
         except Exception as error:
-            self._faulted = True
+            # P2-3: Once execution begins, any failure latches AT LEAST all
+            # selected shards + prior faulted shards; global/storage/unselected
+            # corruption conservatively escalates the full batch.
+            escalate_global = is_full_reset
+            if not escalate_global:
+                try:
+                    ipc_diag = dict(getattr(self.ipc_solver, "diagnostics", {}))
+                except Exception:
+                    escalate_global = True
+                else:
+                    if str(ipc_diag.get("failure_scope", "none")) == "batch_global":
+                        escalate_global = True
+                    else:
+                        shards = ipc_diag.get("shards") or ()
+                        for item in shards:
+                            idx = int(item.get("shard_index", -1))
+                            if idx not in selected_set and idx not in prev_faulted:
+                                if (
+                                    not bool(item.get("valid", True))
+                                    or str(item.get("status", "healthy"))
+                                    != "healthy"
+                                ):
+                                    escalate_global = True
+                                    break
+            if not escalate_global:
+                try:
+                    self.coupler.validate_storage()
+                except Exception:
+                    escalate_global = True
+            if escalate_global:
+                self._faulted_shards = set(range(self.config.shard_count))
+                try:
+                    self.coupler.abort()
+                except Exception:
+                    self.coupler._phase = "Faulted"
+            else:
+                self._faulted_shards = prev_faulted | selected_set
+                self.coupler._phase = "Faulted"
             self._fault_reason = str(error)
-            try:
-                self.coupler.abort()
-            except Exception:
-                pass
             raise
-        self._faulted = False
-        self._fault_reason = ""
-        self._step_count = 0
-        self._session_microstep_count = 0
+
+        if is_full_reset:
+            self._faulted_shards.clear()
+            self._fault_reason = ""
+            self._step_count = 0
+            self._session_microstep_count = 0
+        else:
+            self._faulted_shards -= selected_set
+            if not self._faulted_shards:
+                self._fault_reason = ""
         return result
 
     def reset(self, reset_mask: Any, **state: Any) -> Mapping[str, Any]:
-        self._require_open()
-        mask = self._require_full_reset(reset_mask)
-        self._perform_full_reset(
-            mask, lambda: self.rigid_solver.reset(mask, **state)
+        mask, selected_shards, is_full_reset = self._parse_and_validate_reset(
+            reset_mask, **state
+        )
+        if not selected_shards:
+            return self._arrays
+        self._perform_reset(
+            mask,
+            selected_shards,
+            is_full_reset,
+            lambda: self.rigid_solver.reset(mask, **state),
         )
         return self._arrays
 
@@ -2782,10 +3430,11 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
 
     def _require_operational(self) -> None:
         self._require_open()
-        if self._faulted:
+        if self._faulted_shards:
+            shards = sorted(self._faulted_shards)
             raise RuntimeError(
-                "MuJoCo+libuipc provider is faulted; perform a successful full "
-                "reset or close it"
+                f"MuJoCo+libuipc provider has faulted shards {shards}; "
+                "reset the faulted shards or close it"
             )
 
 

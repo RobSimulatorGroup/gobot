@@ -78,6 +78,19 @@ public:
         py::gil_scoped_acquire gil;
         return adapter_.attr("advance")(dt).cast<std::vector<SimulationMicrostepResult>>();
     }
+    void ValidateReset(const std::vector<std::size_t>& indices) const override {
+        py::gil_scoped_acquire gil;
+        if (py::hasattr(adapter_, "validate_reset")) {
+            adapter_.attr("validate_reset")(indices);
+        }
+    }
+    std::vector<std::size_t> FaultedEnvironments() const override {
+        py::gil_scoped_acquire gil;
+        if (py::hasattr(adapter_, "faulted_environments")) {
+            return adapter_.attr("faulted_environments")().cast<std::vector<std::size_t>>();
+        }
+        return {};
+    }
     void Reset(const std::vector<std::size_t>& indices) override {
         py::gil_scoped_acquire gil;
         adapter_.attr("reset")(indices);

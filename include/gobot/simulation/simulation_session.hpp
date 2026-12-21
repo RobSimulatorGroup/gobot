@@ -66,6 +66,13 @@ public:
     // Return one result per environment. A rolled-back microstep advances zero
     // time. Exceptions mean advancement is unknown and the state is invalid.
     virtual std::vector<SimulationMicrostepResult> Advance(double microstep_dt) = 0;
+    // Pre-flight validation before Reset mutates any state. Exceptions thrown
+    // here reject the request without modifying clocks or latching faults.
+    virtual void ValidateReset(const std::vector<std::size_t>& /*environments*/) const {}
+    // Optional post-failure query: when Reset() throws after escalating beyond
+    // the requested environments (e.g. a batch-global device fault), report all
+    // faulted environments so Session clocks stay synchronized with the backend.
+    virtual std::vector<std::size_t> FaultedEnvironments() const { return {}; }
     virtual void Reset(const std::vector<std::size_t>& environments) = 0;
     virtual void Close() = 0;
 };
@@ -166,10 +173,18 @@ public:
             std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) {
             throw std::invalid_argument("Reset environments must be unique valid indices");
         }
+        executor_->ValidateReset(environments);
         try {
             executor_->Reset(environments);
         } catch (...) {
             for (auto env : environments) clocks_[env].faulted = true;
+            try {
+                for (auto env : executor_->FaultedEnvironments()) {
+                    if (env < clocks_.size()) clocks_[env].faulted = true;
+                }
+            } catch (...) {
+                for (auto& clock : clocks_) clock.faulted = true;
+            }
             throw;
         }
         for (auto env : environments) clocks_[env] = {.episode = clocks_[env].episode + 1};

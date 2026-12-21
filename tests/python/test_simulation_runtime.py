@@ -7,7 +7,13 @@ import time
 import numpy as np
 import pytest
 
-from gobot.sim import AsyncSimulationSession, SimulationRuntimeSpec
+from gobot.sim import (
+    AsyncSimulationSession,
+    ProviderCapabilities,
+    RuntimeComponents,
+    SimulationRuntimeSpec,
+)
+from gobot._core import SimulationMicrostepResult
 
 
 class Probe:
@@ -77,6 +83,129 @@ def fail_factory():
 def binary_factory(payload):
     assert payload == {"blob": b"\x00\xffmesh", "tag": {"kind": "bytes", "value": "authored"}}
     return Provider()
+
+
+class _ShardAlignedAsyncProvider:
+    num_envs = 4
+    fixed_time_step = .002
+    capabilities = ProviderCapabilities(
+        "async-shard-aligned",
+        "cpu",
+        False,
+        False,
+        False,
+        True,
+        reset_scope="shard_aligned",
+    )
+
+    def __init__(self):
+        self.probe = _probe
+        self.arrays = {"positions": np.zeros((4, 3))}
+
+    def step(self, actions=None, *, nsteps=1):
+        self.probe.calls += 1
+        self.arrays["positions"] += 1
+
+    def validate_reset(self, mask):
+        if any(mask) and not all(mask):
+            if mask[0] != mask[1] or mask[2] != mask[3]:
+                raise NotImplementedError(
+                    "partial reset is unsupported within a shard"
+                )
+
+    def reset(self, mask):
+        self.probe.resets.append(list(mask))
+        self.arrays["positions"][mask] = 0
+
+    def close(self):
+        pass
+
+
+def make_shard_aligned_provider():
+    return _ShardAlignedAsyncProvider()
+
+
+class _AsyncS1Provider:
+    num_envs = 2
+    fixed_time_step = .002
+    session_substeps = 1
+
+    def __init__(self):
+        self.probe = _probe
+        self.calls = 0
+        self.arrays = {"positions": np.zeros((2, 3))}
+
+    def advance_microstep(self, dt, actions):
+        self.calls += 1
+        values = [SimulationMicrostepResult(), SimulationMicrostepResult()]
+        if self.calls == 2:
+            values[0].completed = False
+            values[0].advanced_time = 0.0
+            values[0].state_valid = True
+            values[0].requires_reset = False
+            values[0].error = "shard 1 Newton limit"
+            values[0].failure_stage = "StepIpc"
+
+            values[1].completed = False
+            values[1].advanced_time = 0.0
+            values[1].state_valid = True
+            values[1].requires_reset = True
+            values[1].error = "shard 1 Newton limit"
+            values[1].failure_stage = "StepIpc"
+            values[1].failing_shard = 1
+            return values
+        for env, value in enumerate(values):
+            value.completed = True
+            value.advanced_time = dt
+            value.state_valid = True
+            self.arrays["positions"][env] = actions[env]
+        return values
+
+    def escalate_full_fault(self, reason):
+        self.probe.events.append(("escalated", reason))
+
+    def reset(self, mask):
+        self.probe.resets.append(list(mask))
+        self.arrays["positions"][mask] = 0
+
+    def close(self):
+        pass
+
+
+class _AsyncPlainController:
+    def __init__(self):
+        self.steps = [0, 0]
+
+    def apply_commands(self, commands):
+        pass
+
+    def step(self, dt):
+        self.steps = [v + 1 for v in self.steps]
+        return list(self.steps)
+
+    def reset(self, environments):
+        for env in environments:
+            self.steps[env] = 0
+
+
+class _AsyncTransactionalController(_AsyncPlainController):
+    def capture_checkpoint(self):
+        return list(self.steps)
+
+    def rewind_checkpoint(self, snapshot):
+        self.steps = list(snapshot)
+
+    def commit_checkpoint(self, snapshot):
+        pass
+
+
+def make_async_s1_components(transactional: bool):
+    controller = (
+        _AsyncTransactionalController()
+        if transactional
+        else _AsyncPlainController()
+    )
+    return RuntimeComponents(provider=_AsyncS1Provider(), controller=controller)
 
 
 @pytest.fixture
@@ -296,6 +425,113 @@ def test_typed_contacts_share_snapshot_epoch_selection_and_reset(probe):
         assert reset.snapshot.epoch > stepped.snapshot.epoch
         assert reset.snapshot.contacts == []
         assert stepped.snapshot.contacts[0].force == contact.force
+    finally:
+        session.shutdown()
+
+
+def test_async_preflight_reset_rejection_preserves_healthy_clocks(probe):
+    session = AsyncSimulationSession(
+        SimulationRuntimeSpec(__name__ + ":make_shard_aligned_provider", {}),
+        fields=("positions",),
+        environments=(0, 1, 2, 3),
+        max_hz=1e9,
+    )
+    try:
+        assert await_result(session).error == ""
+        assert session.submit()
+        stepped = await_result(session)
+        assert stepped.step.completed
+        assert [c.tick for c in stepped.clocks] == [1, 1, 1, 1]
+
+        # Unaligned partial reset must reject cleanly with zero side effects.
+        assert session.reset([0])
+        rejected = await_result(session)
+        assert rejected.operation == "reset"
+        assert "within a shard" in rejected.error
+        assert probe.resets == []
+        assert all(not c.faulted for c in rejected.clocks)
+        assert [c.tick for c in rejected.clocks] == [1, 1, 1, 1]
+        assert [c.episode for c in rejected.clocks] == [0, 0, 0, 0]
+
+        # Session stays healthy and accepts subsequent steps and aligned resets.
+        assert session.submit()
+        stepped2 = await_result(session)
+        assert stepped2.step.completed
+        assert [c.tick for c in stepped2.clocks] == [2, 2, 2, 2]
+
+        assert session.reset([2, 3])
+        aligned = await_result(session)
+        assert aligned.error == ""
+        assert [c.tick for c in aligned.clocks] == [2, 2, 0, 0]
+        assert [c.episode for c in aligned.clocks] == [0, 0, 1, 1]
+        assert all(not c.faulted for c in aligned.clocks)
+    finally:
+        session.shutdown()
+
+
+def test_async_s1_controller_transaction_and_conservative_escalation(probe):
+    # 1. Non-transactional stateful controller on S1 escalates full batch.
+    session = AsyncSimulationSession(
+        SimulationRuntimeSpec(
+            __name__ + ":make_async_s1_components", {"transactional": False}
+        ),
+        fields=("positions",),
+        environments=(0, 1),
+        max_hz=1e9,
+    )
+    try:
+        assert await_result(session).error == ""
+        assert session.submit()
+        assert await_result(session).step.completed
+        assert session.submit()
+        failed = await_result(session)
+        assert not failed.step.completed
+        assert all(c.faulted for c in failed.clocks)
+        assert all(not e.state_valid and e.requires_reset for e in failed.step.environments)
+        assert any(tag == "escalated" for tag, _ in probe.events)
+    finally:
+        session.shutdown()
+
+    # 2. Transactional stateful controller on S1 rewinds and isolates shard 1.
+    probe.events.clear()
+    probe.resets.clear()
+    session = AsyncSimulationSession(
+        SimulationRuntimeSpec(
+            __name__ + ":make_async_s1_components", {"transactional": True}
+        ),
+        fields=("positions",),
+        environments=(0, 1),
+        max_hz=1e9,
+    )
+    try:
+        assert await_result(session).error == ""
+        assert session.submit()
+        step1 = await_result(session)
+        assert step1.step.completed
+        assert np.asarray(step1.snapshot.buffer("positions"))[:, 0].tolist() == [1.0, 1.0]
+
+        assert session.submit()
+        failed = await_result(session)
+        assert not failed.step.completed
+        assert not failed.clocks[0].faulted and failed.clocks[0].tick == 1
+        assert failed.clocks[1].faulted and failed.clocks[1].tick == 1
+        assert not probe.events
+
+        assert session.reset([1])
+        reset = await_result(session)
+        assert reset.error == ""
+        assert not reset.clocks[0].faulted and reset.clocks[0].tick == 1
+        assert not reset.clocks[1].faulted and reset.clocks[1].tick == 0
+        assert reset.clocks[1].episode == 1
+        # Release previous leased snapshots from the 3-slot pool before next step.
+        step1 = failed = reset = None
+
+        assert session.submit()
+        resumed = await_result(session)
+        assert resumed.step.completed
+        assert [c.tick for c in resumed.clocks] == [2, 1]
+        # Controller counter stayed in lockstep with clocks: env 0 -> 2, env 1 -> 1.
+        assert np.asarray(resumed.snapshot.buffer("positions"))[:, 0].tolist() == [2.0, 1.0]
     finally:
         session.shutdown()
 

@@ -11,6 +11,13 @@ public:
     Results Advance(double dt) override {
         PYBIND11_OVERRIDE_PURE_NAME(Results, SimulationExecutor, "advance", Advance, dt);
     }
+    void ValidateReset(const std::vector<std::size_t>& environments) const override {
+        PYBIND11_OVERRIDE_NAME(void, SimulationExecutor, "validate_reset", ValidateReset, environments);
+    }
+    std::vector<std::size_t> FaultedEnvironments() const override {
+        PYBIND11_OVERRIDE_NAME(std::vector<std::size_t>, SimulationExecutor,
+                               "faulted_environments", FaultedEnvironments);
+    }
     void Reset(const std::vector<std::size_t>& environments) override {
         PYBIND11_OVERRIDE_PURE_NAME(void, SimulationExecutor, "reset", Reset, environments);
     }

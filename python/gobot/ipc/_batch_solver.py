@@ -271,6 +271,9 @@ class LibuipcBatchSolver:
         self._native_buffers = MappingProxyType(native_buffers)
 
         self._session = _session if _session is not None else self._create_session()
+        self._supports_shard_reset = callable(
+            getattr(self._session, "reset_shards", None)
+        )
         try:
             self._set_execution_context()
             bind = getattr(self._session, "bind_device_buffers", None)
@@ -367,6 +370,8 @@ class LibuipcBatchSolver:
         )
 
     def _set_execution_context(self) -> None:
+        if self._device.type != "cuda":
+            return
         setter = getattr(self._session, "set_cuda_stream", None)
         if not callable(setter):
             return
@@ -464,12 +469,25 @@ class LibuipcBatchSolver:
 
     @property
     def capabilities(self) -> ProviderCapabilities:
+        if self._supports_shard_reset and self.config.environments_per_shard == 1:
+            masked_reset = True
+            reset_scope = "masked"
+        elif (
+            self._supports_shard_reset
+            and self.config.environments_per_shard > 1
+            and self.shard_count > 1
+        ):
+            masked_reset = False
+            reset_scope = "shard_aligned"
+        else:
+            masked_reset = False
+            reset_scope = "full_batch_only"
         return ProviderCapabilities(
             name="libuipc-batch",
             device=self._device_name,
             device_native=self._device.type == "cuda",
             graph_capture=False,
-            masked_reset=False,
+            masked_reset=masked_reset,
             fixed_capacity=True,
             runtime_checkpoint=True,
             exact_contact_wrench=self.config.contact_constitution == "ipc",
@@ -478,7 +496,7 @@ class LibuipcBatchSolver:
             graph_capture_reason=(
                 "libuipc World::advance remains an external CUDA graph boundary"
             ),
-            reset_scope="full_batch_only",
+            reset_scope=reset_scope,
         )
 
     @property
@@ -545,11 +563,41 @@ class LibuipcBatchSolver:
             }
         )
 
+    def shard_diagnostics(self) -> tuple[Mapping[str, Any], ...]:
+        """Fetch per-shard diagnostics on demand via a single native call."""
+
+        self._require_open()
+        fetch_all = getattr(self._session, "all_shard_diagnostics", None)
+        if callable(fetch_all):
+            return tuple(MappingProxyType(dict(item)) for item in fetch_all())
+        fetch_one = getattr(self._session, "shard_diagnostics", None)
+        if callable(fetch_one):
+            return tuple(
+                MappingProxyType(dict(fetch_one(index)))
+                for index in range(self.shard_count)
+            )
+        return ()
+
     @property
     def diagnostics(self) -> Mapping[str, Any]:
         self._require_open()
         native = getattr(self._session, "diagnostics", {})
         values = dict(native() if callable(native) else native)
+        shards = self.shard_diagnostics()
+        if shards:
+            shard_frames = tuple(int(item.get("frame", 0)) for item in shards)
+            faulted_shards = tuple(
+                int(item.get("shard_index", idx))
+                for idx, item in enumerate(shards)
+                if not bool(item.get("valid", True))
+                or str(item.get("status", "healthy")) != "healthy"
+            )
+        else:
+            shard_frames = ()
+            failing_index = values.get("failing_shard_index")
+            faulted_shards = (
+                (int(failing_index),) if failing_index is not None else ()
+            )
         device_native_coupling = bool(
             values.get("device_native_coupling", False)
         )
@@ -560,6 +608,11 @@ class LibuipcBatchSolver:
                 "num_envs": self._num_envs,
                 "shard_count": self.shard_count,
                 "frame": int(values.get("frame", self._frame)),
+                "shard_frames": shard_frames,
+                "failure_scope": str(values.get("failure_scope", "none")),
+                "faulted_shard_indices": faulted_shards,
+                "failing_shard_indices": faulted_shards,
+                "shards": shards,
                 "graph_captured": False,
                 "graph_capture_reason": self.capabilities.graph_capture_reason,
                 "affine_target_staging": (
@@ -599,7 +652,7 @@ class LibuipcBatchSolver:
                     not bool(collider["disabled"])
                     for collider in self.artifact.static_colliders
                 ),
-                "reset_scope": "full_batch_only",
+                "reset_scope": self.capabilities.reset_scope,
                 "stable_storage": True,
             }
         )
@@ -651,7 +704,9 @@ class LibuipcBatchSolver:
         self._session.step(count)
         self._frame += count
         if self.config.export_deformable_contact_forces:
-            self._deformable_contact_force_frame = self._frame
+            self._deformable_contact_force_frame = min(
+                self._frame, self._deformable_contact_force_frame + count
+            )
         return self._arrays
 
     def set_runtime_solver_options(
@@ -703,6 +758,7 @@ class LibuipcBatchSolver:
                 "native libuipc batch session has no lazy output refresh API"
             )
         self._deformable_contact_force_frame = self._frame
+        self._sync_checkpoint_state_from_native()
         return self._arrays["contact_forces"]
 
     def refresh_state(self) -> Mapping[str, Any]:
@@ -728,7 +784,7 @@ class LibuipcBatchSolver:
             }
         )
 
-    def _sync_checkpoint_state_from_native(self) -> None:
+    def _sync_checkpoint_state_from_native(self, *, sync_frame: bool = False) -> None:
         native = getattr(self._session, "diagnostics", None)
         if native is None:
             return
@@ -736,6 +792,8 @@ class LibuipcBatchSolver:
             values = dict(native() if callable(native) else native)
         except Exception:
             return
+        if sync_frame and "frame" in values:
+            self._frame = int(values["frame"])
         if "checkpoint_active" in values and not bool(
             values["checkpoint_active"]
         ):
@@ -792,35 +850,117 @@ class LibuipcBatchSolver:
             raise
         self._checkpoint_frame = None
 
-    def reset(self, reset_mask: Any | None = None) -> Mapping[str, Any]:
+    def _has_config_split(self, native_diag: Mapping[str, Any]) -> bool:
+        if bool(native_diag.get("valid", True)):
+            return False
+        for item in self.shard_diagnostics():
+            if str(item.get("status", "")) == "needs_config_repair":
+                return True
+        return False
+
+    def _parse_and_validate_reset_mask(
+        self, reset_mask: Any | None = None
+    ) -> tuple[Any | None, tuple[int, ...], bool]:
         self._require_open()
-        if reset_mask is not None:
-            mask = self._torch.as_tensor(
-                reset_mask, dtype=self._torch.bool, device=self._device
+        native = getattr(self._session, "diagnostics", None)
+        native_diag = dict(native() if callable(native) else (native or {}))
+        if reset_mask is None:
+            if self._has_config_split(native_diag):
+                raise RuntimeError(
+                    "cannot reset libuipc batch session while shard "
+                    "configuration is split; restore uniform configuration "
+                    "first or rebuild the session"
+                )
+            return None, tuple(range(self.shard_count)), True
+
+        mask = self._torch.as_tensor(
+            reset_mask, dtype=self._torch.bool, device=self._device
+        )
+        if tuple(mask.shape) != (self._num_envs,):
+            raise ValueError(
+                f"reset mask must have shape ({self._num_envs},), "
+                f"got {tuple(mask.shape)}"
             )
-            if tuple(mask.shape) != (self._num_envs,):
-                raise ValueError(
-                    f"reset mask must have shape ({self._num_envs},), "
-                    f"got {tuple(mask.shape)}"
+        if not bool(mask.any().item()):
+            return mask, (), False
+        if bool(mask.all().item()):
+            if self._has_config_split(native_diag):
+                raise RuntimeError(
+                    "cannot reset libuipc batch session while shard "
+                    "configuration is split; restore uniform configuration "
+                    "first or rebuild the session"
                 )
-            if not bool(mask.all().item()):
-                raise NotImplementedError(
-                    "partial reset is unsupported because libuipc cannot restore "
-                    "individual environments within a shard"
-                )
+            return mask, tuple(range(self.shard_count)), True
+
+        grouped = mask.view(self.shard_count, self.config.environments_per_shard)
+        shard_any = grouped.any(dim=1)
+        shard_all = grouped.all(dim=1)
+        if bool((shard_any != shard_all).any().item()) or not self._supports_shard_reset:
+            raise NotImplementedError(
+                "partial reset is unsupported because libuipc cannot restore "
+                "individual environments within a shard"
+            )
+        selected_shards = tuple(
+            index for index, flag in enumerate(shard_all.tolist()) if flag
+        )
+        checkpoint_active = self._checkpoint_frame is not None or bool(
+            native_diag.get("checkpoint_active", False)
+        )
+        if checkpoint_active:
+            raise RuntimeError(
+                "cannot partially reset shards while a libuipc batch "
+                "checkpoint is active; rewind or commit checkpoint first, or "
+                "perform a full reset"
+            )
+        if self._has_config_split(native_diag):
+            raise RuntimeError(
+                "cannot reset libuipc batch shards while shard configuration "
+                "is split; restore uniform configuration first or rebuild the "
+                "session"
+            )
+        return mask, selected_shards, False
+
+    def validate_reset_mask(
+        self, reset_mask: Any | None = None
+    ) -> tuple[int, ...]:
+        """Validate a reset mask with zero side effects and return target shards."""
+
+        _, selected_shards, _ = self._parse_and_validate_reset_mask(reset_mask)
+        return selected_shards
+
+    def reset(self, reset_mask: Any | None = None) -> Mapping[str, Any]:
+        mask, selected_shards, is_full_reset = (
+            self._parse_and_validate_reset_mask(reset_mask)
+        )
+        if not selected_shards:
+            return self._arrays
         self._set_execution_context()
+        if is_full_reset:
+            try:
+                self._session.reset()
+            except Exception:
+                self._sync_checkpoint_state_from_native(sync_frame=True)
+                raise
+            self._frame = 0
+            self._checkpoint_frame = None
+            self._deformable_contact_force_frame = 0
+            self._arrays["affine_target_twists"].zero_()
+            self._arrays["external_forces"].zero_()
+            self._arrays["contact_forces"].zero_()
+            self._arrays["affine_contact_wrenches"].zero_()
+            return self._arrays
+
         try:
-            self._session.reset()
+            self._session.reset_shards(list(selected_shards))
         except Exception:
-            self._sync_checkpoint_state_from_native()
+            self._sync_checkpoint_state_from_native(sync_frame=True)
             raise
-        self._frame = 0
-        self._checkpoint_frame = None
-        self._deformable_contact_force_frame = 0
-        self._arrays["affine_target_twists"].zero_()
-        self._arrays["external_forces"].zero_()
-        self._arrays["contact_forces"].zero_()
-        self._arrays["affine_contact_wrenches"].zero_()
+        env_mask_3d = mask.view(self._num_envs, 1, 1)
+        self._arrays["affine_target_twists"].masked_fill_(env_mask_3d, 0.0)
+        self._arrays["external_forces"].masked_fill_(env_mask_3d, 0.0)
+        self._arrays["contact_forces"].masked_fill_(env_mask_3d, 0.0)
+        self._arrays["affine_contact_wrenches"].masked_fill_(env_mask_3d, 0.0)
+        self._sync_checkpoint_state_from_native(sync_frame=True)
         return self._arrays
 
     def synchronize(self) -> None:

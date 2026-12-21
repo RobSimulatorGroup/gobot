@@ -8,8 +8,11 @@ public:
     int calls{0};
     int fail_at{0};
     int closed{0};
+    mutable int validate_reset_calls{0};
     bool poison{false};
+    bool validate_reset_fails{false};
     bool reset_fails{false};
+    bool reset_escalates_all{false};
     std::vector<std::size_t> reset_indices;
     std::vector<SimulationMicrostepResult> Advance(double dt) override {
         ++calls;
@@ -17,6 +20,16 @@ public:
         if (calls == fail_at) return {{.error = "rolled back", .requires_reset = false},
                                      {.error = "Newton limit", .failing_shard = 1}};
         return {{true, dt}, {true, dt}};
+    }
+    void ValidateReset(const std::vector<std::size_t>&) const override {
+        ++validate_reset_calls;
+        if (validate_reset_fails) {
+            throw std::runtime_error("partial reset unsupported within a shard");
+        }
+    }
+    std::vector<std::size_t> FaultedEnvironments() const override {
+        if (reset_escalates_all) return {0, 1};
+        return {};
     }
     void Reset(const std::vector<std::size_t>& indices) override {
         if (reset_fails) throw std::runtime_error("reset failure");
@@ -106,5 +119,43 @@ TEST(SimulationSessionContract, CloseIsIdempotentAndRequestsAreValidated) {
     }
     EXPECT_EQ(executor->closed, 1);
     EXPECT_EQ(executor->calls, 0);
+}
+
+TEST(SimulationSessionContract, PreFlightValidateResetFailureHasZeroSideEffects) {
+    auto executor = std::make_shared<FakeExecutor>();
+    SimulationSession session(executor, 2, .002);
+    ASSERT_TRUE(session.Step({3}).Completed());
+    ASSERT_EQ(session.GetClocks()[0].tick, 3u);
+    ASSERT_EQ(session.GetClocks()[1].tick, 3u);
+
+    executor->validate_reset_fails = true;
+    EXPECT_THROW(session.Reset({0}), std::runtime_error);
+    EXPECT_EQ(executor->validate_reset_calls, 1);
+    EXPECT_TRUE(executor->reset_indices.empty());
+    EXPECT_FALSE(session.GetClocks()[0].faulted);
+    EXPECT_FALSE(session.GetClocks()[1].faulted);
+    EXPECT_EQ(session.GetClocks()[0].tick, 3u);
+    EXPECT_EQ(session.GetClocks()[0].episode, 0u);
+    EXPECT_DOUBLE_EQ(session.GetClocks()[0].time, .006);
+
+    // Session stays completely healthy after pre-flight rejection.
+    executor->validate_reset_fails = false;
+    EXPECT_TRUE(session.Step({1}).Completed());
+    EXPECT_EQ(session.GetClocks()[0].tick, 4u);
+    EXPECT_EQ(session.GetClocks()[1].tick, 4u);
+
+    // Execution-phase Reset failure after ValidateReset passes DOES latch fault.
+    executor->reset_fails = true;
+    EXPECT_THROW(session.Reset({0}), std::runtime_error);
+    EXPECT_EQ(executor->validate_reset_calls, 2);
+    EXPECT_TRUE(session.GetClocks()[0].faulted);
+    EXPECT_FALSE(session.GetClocks()[1].faulted);
+
+    // If Reset escalates globally (e.g. BatchGlobal CUDA fault), all faulted
+    // environments reported by the executor are synchronized into clocks.
+    executor->reset_escalates_all = true;
+    EXPECT_THROW(session.Reset({0}), std::runtime_error);
+    EXPECT_TRUE(session.GetClocks()[0].faulted);
+    EXPECT_TRUE(session.GetClocks()[1].faulted);
 }
 } // namespace gobot

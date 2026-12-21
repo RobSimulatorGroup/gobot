@@ -26,33 +26,170 @@ class _ProviderExecutor(_SimulationExecutor):
         self.controller = controller
         self.actions = None
 
+    def _escalate_controller_fault(self, results, reason: str):
+        escalate = getattr(self.provider, "escalate_full_fault", None)
+        if callable(escalate):
+            try:
+                escalate(reason)
+            except Exception as escalate_error:
+                reason = f"{reason}; provider escalate failed: {escalate_error}"
+        for item in results:
+            item.completed = False
+            item.advanced_time = 0.0
+            item.state_valid = False
+            item.requires_reset = True
+            item.error = f"{item.error}; {reason}" if item.error else reason
+            if not item.failure_stage:
+                item.failure_stage = "controller"
+        return results
+
     def advance(self, dt: float):
         actions, self.actions = self.actions, None
-        if self.controller is not None:
-            actions = self.controller.step(dt)
+        ctrl = self.controller
+        ctrl_checkpoint = None
+        has_ctrl_tx = (
+            ctrl is not None
+            and callable(getattr(ctrl, "capture_checkpoint", None))
+            and callable(getattr(ctrl, "rewind_checkpoint", None))
+        )
+        ctrl_is_stateless = bool(
+            ctrl is not None and getattr(ctrl, "stateless", False) is True
+        )
+        if has_ctrl_tx:
+            ctrl_checkpoint = ctrl.capture_checkpoint()
+        if ctrl is not None:
+            try:
+                actions = ctrl.step(dt)
+            except Exception:
+                if has_ctrl_tx:
+                    commit = getattr(ctrl, "commit_checkpoint", None)
+                    if callable(commit):
+                        try:
+                            commit(ctrl_checkpoint)
+                        except Exception:
+                            pass
+                raise
+
         advance = getattr(self.provider, "advance_microstep", None)
-        if advance is not None:
-            return advance(dt, actions)
-        # Providers without substeps advance one full step. An exception is
-        # intentionally allowed through: C++ marks unknown advancement invalid.
-        if actions is None:
-            self.provider.step(nsteps=1)
+        try:
+            if advance is not None:
+                results = advance(dt, actions)
+            else:
+                # Providers without substeps advance one full step. An exception is
+                # intentionally allowed through: C++ marks unknown advancement invalid.
+                if actions is None:
+                    self.provider.step(nsteps=1)
+                else:
+                    self.provider.step(actions, nsteps=1)
+                results = []
+                for _ in range(self.provider.num_envs):
+                    value = SimulationMicrostepResult()
+                    value.completed = True
+                    value.advanced_time = dt
+                    results.append(value)
+        except Exception:
+            if has_ctrl_tx:
+                commit = getattr(ctrl, "commit_checkpoint", None)
+                if callable(commit):
+                    try:
+                        commit(ctrl_checkpoint)
+                    except Exception:
+                        pass
+            raise
+
+        has_s1_rolled_back_healthy = any(
+            (not item.completed and not item.requires_reset)
+            for item in results
+        )
+        if has_s1_rolled_back_healthy and ctrl is not None:
+            if ctrl_is_stateless:
+                if has_ctrl_tx:
+                    commit = getattr(ctrl, "commit_checkpoint", None)
+                    if callable(commit):
+                        try:
+                            commit(ctrl_checkpoint)
+                        except Exception as commit_error:
+                            return self._escalate_controller_fault(
+                                results,
+                                f"controller commit_checkpoint failed: {commit_error}",
+                            )
+            elif has_ctrl_tx:
+                try:
+                    ctrl.rewind_checkpoint(ctrl_checkpoint)
+                    commit = getattr(ctrl, "commit_checkpoint", None)
+                    if callable(commit):
+                        commit(ctrl_checkpoint)
+                except Exception as rewind_error:
+                    return self._escalate_controller_fault(
+                        results,
+                        f"controller rewind_checkpoint failed: {rewind_error}",
+                    )
+            else:
+                return self._escalate_controller_fault(
+                    results,
+                    "stateful controller does not support checkpoint rollback "
+                    "for S1 fault isolation",
+                )
+        elif has_ctrl_tx:
+            commit = getattr(ctrl, "commit_checkpoint", None)
+            if callable(commit):
+                try:
+                    commit(ctrl_checkpoint)
+                except Exception as commit_error:
+                    return self._escalate_controller_fault(
+                        results,
+                        f"controller commit_checkpoint failed: {commit_error}",
+                    )
+        return results
+
+    def validate_reset(self, environments):
+        selected = set(environments)
+        if not selected:
+            return
+        mask = [env in selected for env in range(self.provider.num_envs)]
+        validate = getattr(self.provider, "validate_reset", None)
+        if callable(validate):
+            validate(mask)
         else:
-            self.provider.step(actions, nsteps=1)
-        result = []
-        for _ in range(self.provider.num_envs):
-            value = SimulationMicrostepResult()
-            value.completed = True
-            value.advanced_time = dt
-            result.append(value)
-        return result
+            capabilities = getattr(self.provider, "capabilities", None)
+            reset_scope = getattr(capabilities, "reset_scope", None)
+            if (
+                reset_scope == "full_batch_only"
+                and len(selected) != self.provider.num_envs
+            ):
+                raise NotImplementedError(
+                    "partial reset is unsupported because this provider "
+                    "requires a full-batch reset"
+                )
+        if self.controller is not None:
+            ctrl_validate = getattr(self.controller, "validate_reset", None)
+            if callable(ctrl_validate):
+                ctrl_validate(tuple(environments))
+
+    def faulted_environments(self):
+        getter = getattr(self.provider, "faulted_environments", None)
+        if callable(getter):
+            return list(getter())
+        return []
 
     def reset(self, environments):
         selected = set(environments)
         self.provider.reset([env in selected for env in range(self.provider.num_envs)])
         self.actions = None
         if self.controller is not None:
-            self.controller.reset(tuple(environments))
+            try:
+                self.controller.reset(tuple(environments))
+            except Exception as error:
+                latch = getattr(self.provider, "latch_environment_faults", None)
+                if callable(latch):
+                    try:
+                        latch(
+                            tuple(environments),
+                            f"controller reset failed: {error}",
+                        )
+                    except Exception:
+                        pass
+                raise
 
     def close(self):
         self.actions = None
