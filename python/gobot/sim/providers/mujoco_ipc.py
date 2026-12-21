@@ -1663,6 +1663,11 @@ class SolverCoupledProxy:
 
             self._phase = "StepRigid"
             self._timed("rigid_advance", self.rigid_solver.step, actions, nsteps=1)
+            refresh_kinematics = getattr(
+                self.rigid_solver, "refresh_kinematics", None
+            )
+            if callable(refresh_kinematics):
+                self._timed("rigid_kinematics", refresh_kinematics)
             self._phase = "PushRigidKinematics"
             self._timed("target_exchange", self._gather_rigid_kinematics)
             self._phase = "StepIpc"

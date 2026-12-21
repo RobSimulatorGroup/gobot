@@ -14,7 +14,7 @@ target_include_directories(gobot_libuipc_solver PRIVATE
         ${PROJECT_SOURCE_DIR}/include)
 target_compile_definitions(gobot_libuipc_solver PRIVATE
         GOBOT_LIBUIPC_BACKEND_BUILD_DIR="${CMAKE_BINARY_DIR}/$<CONFIG>/bin"
-        GOBOT_LIBUIPC_REVISION="9155bbe61126d8d1a4f8f43b0fd5bebd6582b05a")
+        GOBOT_LIBUIPC_REVISION="ef0d43582fde9b58e758a24b20774d761198e3db")
 target_link_libraries(gobot_libuipc_solver PRIVATE
         uipc::uipc
         CUDA::cudart)
@@ -34,6 +34,16 @@ add_executable(gobot_ipc_timer_test EXCLUDE_FROM_ALL
         ${PROJECT_SOURCE_DIR}/tests/physics/ipc_timer_thread_test.cpp)
 target_compile_features(gobot_ipc_timer_test PRIVATE cxx_std_20)
 target_link_libraries(gobot_ipc_timer_test PRIVATE uipc::uipc)
+
+add_executable(gobot_ipc_contact_stiffness_test EXCLUDE_FROM_ALL
+        ${PROJECT_SOURCE_DIR}/tests/physics/ipc_contact_stiffness_test.cpp)
+target_compile_features(gobot_ipc_contact_stiffness_test PRIVATE cxx_std_20)
+target_compile_definitions(gobot_ipc_contact_stiffness_test PRIVATE
+        GOBOT_LIBUIPC_BACKEND_BUILD_DIR="${CMAKE_BINARY_DIR}/$<CONFIG>/bin")
+target_link_libraries(gobot_ipc_contact_stiffness_test PRIVATE uipc::uipc)
+add_dependencies(gobot_ipc_contact_stiffness_test uipc_backends)
+set_target_properties(gobot_ipc_contact_stiffness_test PROPERTIES
+        BUILD_RPATH "${CMAKE_BINARY_DIR}/$<CONFIG>/bin")
 
 # Explicitly built, non-installed coupling experiment. No public provider ABI.
 add_library(gobot_ipc_articulation_probe MODULE EXCLUDE_FROM_ALL

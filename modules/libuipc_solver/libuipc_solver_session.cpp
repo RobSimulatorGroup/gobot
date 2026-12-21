@@ -222,6 +222,10 @@ Session::Session(const IpcSolverArtifactView& artifact,
             al_ipc_alpha_lower_bound;
     scene_config["contact"]["al-ipc"]["decay_factor"] =
             al_ipc_decay_factor;
+    // Honor Gobot's explicit non-negative contact_resistance and disabled
+    // pairs verbatim instead of clamping them into libuipc's scene-wide
+    // heuristic kappa corridor.
+    scene_config["contact"]["adaptive"]["clamp_explicit_kappa"] = 0;
     // libuipc's strict offline defaults can spend hundreds of Newton
     // iterations resolving driven affine joints.  These are the same
     // tolerances used by its interactive affine-body examples.

@@ -1249,6 +1249,120 @@ def test_solver_coupled_proxy_rewinds_each_iteration_and_transfers_origin_twist(
     provider.close()
 
 
+def test_solver_coupled_proxy_refreshes_kinematics_after_rigid_step() -> None:
+    artifact = _artifact()
+
+    class _FakeDelayedKinematicsRigidSolver(_FakeNewtonRigidSolver):
+        """Mimics MuJoCo Warp step(): advances qpos/qvel without refreshing xpos/cvel."""
+
+        def __init__(self, compiled_artifact, num_envs: int) -> None:
+            super().__init__(compiled_artifact, num_envs)
+            self.refresh_kinematics_count = 0
+
+        def _update_derived_state(self) -> None:
+            position = self._arrays["qpos"][:, 0]
+            velocity = self._arrays["qvel"][:, 0]
+            self._arrays["xpos"][..., 0].copy_(position[:, None])
+            self._arrays["xipos"].copy_(self._arrays["xpos"])
+            self._arrays["subtree_com"].copy_(self._arrays["xpos"])
+            self._arrays["subtree_com"][..., 1].add_(1.0)
+            self._arrays["cvel"].zero_()
+            self._arrays["cvel"][..., 2] = 2.0
+            self._arrays["cvel"][..., 3].copy_(velocity[:, None])
+
+        def step(self, actions=None, *, nsteps=1):
+            _FakeRigidSolver.step(self, actions, nsteps=nsteps)
+            force = self._arrays["xfrc_applied"][:, 1, 0]
+            self._arrays["qpos"][:, 0].add_(
+                (1.0 + force) * self.fixed_time_step
+            )
+            self._arrays["qvel"][:, 0].copy_(1.0 + force)
+            # Intentionally do NOT call _update_derived_state() here; xpos/cvel
+            # remain at t_k until refresh_kinematics() is invoked.
+            return self._arrays
+
+        def refresh_kinematics(self):
+            self.refresh_kinematics_count += 1
+            self._update_derived_state()
+            return self._arrays
+
+    class _RecordingNewtonIpcSolver(_FakeNewtonIpcSolver):
+        def __init__(self, compiled_artifact, num_envs: int) -> None:
+            super().__init__(compiled_artifact, num_envs)
+            self.observed_target_x: list[float] = []
+            self.observed_twist_vx: list[float] = []
+
+        def step(self, *, nsteps=1):
+            self.observed_target_x.append(
+                float(self._arrays["affine_targets"][0, 1, 0, 3].item())
+            )
+            self.observed_twist_vx.append(
+                float(self._arrays["affine_target_twists"][0, 1, 0].item())
+            )
+            return super().step(nsteps=nsteps)
+
+    # 1) coupling_iterations=3: refresh_kinematics() is called after every rigid
+    #    advance so it=0 sees t_{k+1} and it=1 sees the reaction-shifted pose.
+    rigid = _FakeDelayedKinematicsRigidSolver(artifact, 2)
+    ipc = _RecordingNewtonIpcSolver(artifact, 2)
+    provider = MuJoCoIpcProvider(
+        artifact,
+        config=MuJoCoIpcConfig(
+            num_envs=2,
+            device="cpu",
+            environments_per_shard=2,
+            coupling_iterations=3,
+            relaxation_mode="aitken",
+            capture_mujoco_graphs=False,
+        ),
+        rigid_solver=rigid,
+        ipc_solver=ipc,
+    )
+    try:
+        provider.step()
+        assert rigid.refresh_kinematics_count == 3
+        assert "rigid_kinematics" in provider.diagnostics["phase_latency_ms"]
+        # it=0 receives t_{k+1} = 0.01 (not stale t_k = 0.0).
+        assert abs(ipc.observed_target_x[0] - 0.01) < 1.0e-6
+        # Reaction at it=0 is 1 - 50 * 0.01 = 0.5; default relaxation_factor=1.0
+        # applies xfrc = 0.5 on it=1 -> x = (1 + 0.5) * 0.01 = 0.015.
+        assert abs(ipc.observed_target_x[1] - 0.015) < 1.0e-6
+        assert ipc.observed_target_x[1] != ipc.observed_target_x[0]
+        assert ipc.observed_twist_vx[1] != ipc.observed_twist_vx[0]
+        # Exact fixed point: f = 1 - 50 * 0.01 * (1 + f) => f = 1/3.
+        assert torch.allclose(
+            rigid.arrays["xfrc_applied"][:, 1, 0],
+            torch.full((2,), 1.0 / 3.0),
+            atol=1.0e-5,
+            rtol=0.0,
+        )
+        assert provider.diagnostics["interface_residual"] < 1.0e-5
+    finally:
+        provider.close()
+
+    # 2) coupling_iterations=1: refresh_kinematics() still refreshes t_{k+1}.
+    rigid_x1 = _FakeDelayedKinematicsRigidSolver(artifact, 2)
+    ipc_x1 = _RecordingNewtonIpcSolver(artifact, 2)
+    provider_x1 = MuJoCoIpcProvider(
+        artifact,
+        config=MuJoCoIpcConfig(
+            num_envs=2,
+            device="cpu",
+            environments_per_shard=2,
+            coupling_iterations=1,
+            capture_mujoco_graphs=False,
+        ),
+        rigid_solver=rigid_x1,
+        ipc_solver=ipc_x1,
+    )
+    try:
+        provider_x1.step()
+        assert rigid_x1.refresh_kinematics_count == 1
+        assert abs(ipc_x1.observed_target_x[0] - 0.01) < 1.0e-6
+    finally:
+        provider_x1.close()
+
+
 def test_solver_coupled_proxy_residual_does_not_increase_with_more_iterations() -> None:
     artifact = _artifact()
     residuals = []
@@ -1941,6 +2055,7 @@ def main() -> int:
     test_mujoco_ipc_config_requires_matching_solver_substeps()
     test_solver_coupled_proxy_config_defaults()
     test_solver_coupled_proxy_rewinds_each_iteration_and_transfers_origin_twist()
+    test_solver_coupled_proxy_refreshes_kinematics_after_rigid_step()
     test_solver_coupled_proxy_residual_does_not_increase_with_more_iterations()
     test_solver_coupled_proxy_no_gravity_impulse_balance_is_below_one_percent()
     test_aitken_relaxation_is_per_body_bounded_and_masks_one_way()
