@@ -974,7 +974,7 @@ add_test(NAME test_python_newton_vbd_provider_cpu
         COMMAND ${Python3_EXECUTABLE} -S
                 ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
                 ${CMAKE_CURRENT_SOURCE_DIR}/python/test_newton_vbd_provider.py
-                -k "test_engine_snapshot or test_config_and_collision or test_authored_mailer")
+                -k "test_engine_snapshot or test_config_and_collision or test_authored_mailer or test_scoped_deterministic")
 set_tests_properties(test_python_newton_vbd_provider_cpu PROPERTIES
         ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")

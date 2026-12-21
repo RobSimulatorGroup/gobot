@@ -130,6 +130,202 @@ def test_config_and_collision_filter_contract():
         )
 
 
+def test_scoped_deterministic_thread_isolation_and_module_options():
+    """Concurrent determinism scopes must not interleave, leak globals, or lock captured graphs."""
+    import threading
+    from types import SimpleNamespace
+    from gobot.sim.providers.newton_vbd import _WARP_DETERMINISTIC_LOCK
+
+    def _lock_free_from_other_thread() -> bool:
+        result = []
+
+        def probe():
+            acquired = _WARP_DETERMINISTIC_LOCK.acquire(blocking=False)
+            if acquired:
+                _WARP_DETERMINISTIC_LOCK.release()
+            result.append(acquired)
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        return result[0]
+
+    def _make_stub(fake_wp, mode):
+        stub = NewtonVBDProvider.__new__(NewtonVBDProvider)
+        stub.wp = fake_wp
+        stub._solver_deterministic = mode
+        return stub
+
+    # 1. Two-thread controlled interleaving (exact cross-thread contamination scenario):
+    #    Thread A holds mode=1 while Thread B attempts to enter mode=0 (and mode=2 in a second pass).
+    #    Thread B must block until Thread A exits, Thread A must never see Thread B's mode, and
+    #    global (deterministic, deterministic_max_records) must be restored cleanly after both exit.
+    for initial_mode, initial_records, mode_a, mode_b in (
+        (0, 13, 1, 0),
+        (0, 17, 1, 2),
+        (2, 9, 0, 1),
+    ):
+        fake_wp = SimpleNamespace(
+            config=SimpleNamespace(deterministic=initial_mode, deterministic_max_records=initial_records)
+        )
+        prov_a = _make_stub(fake_wp, mode_a)
+        prov_b = _make_stub(fake_wp, mode_b)
+        a_entered = threading.Event()
+        release_a = threading.Event()
+        b_attempting = threading.Event()
+        b_entered = threading.Event()
+        observed = {}
+        errors = []
+
+        def run_a():
+            try:
+                with prov_a._scoped_deterministic():
+                    observed['a_start'] = (fake_wp.config.deterministic, fake_wp.config.deterministic_max_records)
+                    a_entered.set()
+                    assert release_a.wait(timeout=5.0)
+                    observed['a_end'] = (fake_wp.config.deterministic, fake_wp.config.deterministic_max_records)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        def run_b():
+            try:
+                b_attempting.set()
+                with prov_b._scoped_deterministic():
+                    observed['b'] = (fake_wp.config.deterministic, fake_wp.config.deterministic_max_records)
+                    b_entered.set()
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        ta = threading.Thread(target=run_a)
+        tb = threading.Thread(target=run_b)
+        ta.start()
+        assert a_entered.wait(timeout=5.0)
+        tb.start()
+        assert b_attempting.wait(timeout=5.0)
+        # Thread B must remain blocked while Thread A holds the determinism scope.
+        assert not b_entered.wait(timeout=0.08)
+        release_a.set()
+        ta.join(timeout=5.0)
+        tb.join(timeout=5.0)
+        assert not ta.is_alive() and not tb.is_alive()
+        assert not errors, errors
+        assert observed['a_start'] == (mode_a, 0)
+        assert observed['a_end'] == (mode_a, 0)
+        assert observed['b'] == (mode_b, 0)
+        assert fake_wp.config.deterministic == initial_mode
+        assert fake_wp.config.deterministic_max_records == initial_records
+
+    # 2. Same-thread reentrant nesting and exception-exit restoration.
+    fake_wp = SimpleNamespace(config=SimpleNamespace(deterministic=0, deterministic_max_records=11))
+    outer = _make_stub(fake_wp, 1)
+    inner = _make_stub(fake_wp, 2)
+    with pytest.raises(RuntimeError, match='outer'):
+        with outer._scoped_deterministic():
+            assert (fake_wp.config.deterministic, fake_wp.config.deterministic_max_records) == (1, 0)
+            with pytest.raises(RuntimeError, match='inner'):
+                with inner._scoped_deterministic():
+                    assert (fake_wp.config.deterministic, fake_wp.config.deterministic_max_records) == (2, 0)
+                    raise RuntimeError('inner')
+            # Outer scope state must remain intact after inner exception unwind.
+            assert (fake_wp.config.deterministic, fake_wp.config.deterministic_max_records) == (1, 0)
+            raise RuntimeError('outer')
+    assert (fake_wp.config.deterministic, fake_wp.config.deterministic_max_records) == (0, 11)
+    assert _lock_free_from_other_thread() is True
+
+    # 3. _simulate() and reset() must hold _WARP_DETERMINISTIC_LOCK across _apply_module_options().
+    class _Zeroable:
+        def zero_(self):
+            pass
+
+        def fill_(self, _v):
+            pass
+
+    for entry_point in ('_simulate', 'reset'):
+        fake_wp = SimpleNamespace(
+            config=SimpleNamespace(deterministic=0, deterministic_max_records=5),
+            copy=lambda *_a, **_kw: None,
+        )
+        lock_observed = []
+
+        class _ProbeSolver:
+            particle_enable_self_contact = False
+
+            def _apply_module_options(self):
+                lock_observed.append((
+                    _lock_free_from_other_thread(),
+                    fake_wp.config.deterministic,
+                    fake_wp.config.deterministic_max_records,
+                ))
+                if entry_point == '_simulate':
+                    raise RuntimeError('stop_after_apply')
+
+            def reset(self, _state):
+                pass
+
+        stub = _make_stub(fake_wp, 1)
+        stub.closed = False
+        stub.solver = _ProbeSolver()
+        stub.kernels = SimpleNamespace()
+        stub.model = SimpleNamespace(body_count=0, particle_count=0, tri_count=0, device='cpu')
+        stub.contacts = SimpleNamespace(soft_contact_count=_Zeroable(), rigid_contact_count=_Zeroable())
+        stub.pipeline = SimpleNamespace()
+        stub.compiler = SimpleNamespace(joints={})
+        stub.control = SimpleNamespace(joint_target_q=None)
+        stub._targets = np.empty(0, dtype=np.float32)
+        stub._initial_states = (object(), object())
+        stub.state, stub.next_state = stub._initial_states
+        for attr in ('limited_targets', 'nodal_force', 'soft_drive', 'particle_external', 'body_external',
+                     'body_drive', 'surface_velocity', 'surface_active', 'contact_force', 'contact_position',
+                     'peak_contact_counts', 'peak_self_contact_counts', 'self_contact_overflow',
+                     'minimum_tet_volume', 'maximum_soft_penetration'):
+            setattr(stub, attr, _Zeroable())
+        if entry_point == '_simulate':
+            with pytest.raises(RuntimeError, match='stop_after_apply'):
+                stub._simulate(0.0005)
+        else:
+            stub.reset()
+        assert lock_observed == [(False, 1, 0)]
+        assert (fake_wp.config.deterministic, fake_wp.config.deterministic_max_records) == (0, 5)
+        assert _lock_free_from_other_thread() is True
+
+    # 4. Already-captured CUDA graph replay hot path must NOT acquire _WARP_DETERMINISTIC_LOCK.
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+
+    def hold_lock():
+        with _WARP_DETERMINISTIC_LOCK:
+            lock_held.set()
+            assert release_lock.wait(timeout=5.0)
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    assert lock_held.wait(timeout=5.0)
+    try:
+        launched = []
+        g0, g1 = object(), object()
+        s0, s1 = object(), object()
+        graph_stub = _make_stub(
+            SimpleNamespace(capture_launch=lambda graph: launched.append(graph)),
+            0,
+        )
+        graph_stub.closed = False
+        graph_stub.fixed_time_step = 0.002
+        graph_stub.session_substeps = 4
+        graph_stub.microsteps = 0
+        graph_stub.tick = 0
+        graph_stub.graphs = [g0, g1]
+        graph_stub.graph_states = [(s1, s0), (s0, s1)]
+        res = graph_stub.advance_microstep(0.0005)
+        assert len(res) == 1 and res[0].completed is True
+        assert launched == [g0]
+        assert (graph_stub.state, graph_stub.next_state) == (s1, s0)
+    finally:
+        release_lock.set()
+        holder.join(timeout=5.0)
+        assert not holder.is_alive()
+
+
 def test_authored_mailer_seams_clear_self_contact_margin(monkeypatch):
     """A closed film must not start with its opposite sheet in self-contact."""
     monkeypatch.syspath_prepend(str(EXAMPLE))
@@ -1079,3 +1275,80 @@ def test_cuda_deterministic_modes_global_isolation_and_real_overflow_capture():
         assert usage_reset['soft_contacts']['overflowed'] is False
     finally:
         p_ovf.close()
+
+    # 6. Concurrent GPU providers with mixed determinism modes: init/step/reset serialize safely
+    #    without leaking wp.config.deterministic / deterministic_max_records, and captured graph
+    #    replays remain lock-free while _WARP_DETERMINISTIC_LOCK is held on another thread.
+    import threading
+    from gobot.sim.providers.newton_vbd import _WARP_DETERMINISTIC_LOCK
+
+    saved_mode = wp.config.deterministic
+    saved_max_records = wp.config.deterministic_max_records
+    try:
+        wp.config.deterministic = wp.DeterministicMode.NOT_GUARANTEED
+        wp.config.deterministic_max_records = 9
+        snap_det = _small_snapshot()
+        snap_fast = deepcopy(snap_det)
+        barrier = threading.Barrier(2)
+        errors = []
+        providers = {}
+
+        def worker(tag, snap_arg, cfg):
+            try:
+                barrier.wait(timeout=10.0)
+                p = NewtonVBDProvider(snap_arg, config=cfg)
+                providers[tag] = p
+                p.step(nsteps=10)
+                p.reset()
+                p.step(nsteps=10)
+                assert np.isfinite(p.read_state()['deformables']['soft']['positions']).all()
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append((tag, exc))
+
+        cfg_det = NewtonVBDConfig(
+            substeps=4, self_contact=False, capture_graph=False, deterministic='run_to_run',
+            rigid_soft_contact_stiffness=8000., rigid_soft_contact_damping=.5,
+            rigid_contact_capacity=128, soft_contact_capacity=4096, body_particle_contact_capacity=4096,
+        )
+        cfg_fast = NewtonVBDConfig(
+            substeps=4, self_contact=False, capture_graph=True, deterministic='none',
+            rigid_soft_contact_stiffness=8000., rigid_soft_contact_damping=.5,
+            rigid_contact_capacity=128, soft_contact_capacity=4096, body_particle_contact_capacity=4096,
+        )
+        t_det = threading.Thread(target=worker, args=('det', snap_det, cfg_det))
+        t_fast = threading.Thread(target=worker, args=('fast', snap_fast, cfg_fast))
+        t_det.start()
+        t_fast.start()
+        t_det.join(timeout=60.0)
+        t_fast.join(timeout=60.0)
+        try:
+            assert not t_det.is_alive() and not t_fast.is_alive()
+            assert not errors, errors
+            assert wp.config.deterministic == wp.DeterministicMode.NOT_GUARANTEED
+            assert wp.config.deterministic_max_records == 9
+            assert providers['fast'].graph_captured is True
+            # Verify real captured CUDA graph replay does not block on _WARP_DETERMINISTIC_LOCK.
+            lock_held = threading.Event()
+            release_lock = threading.Event()
+
+            def hold_lock():
+                with _WARP_DETERMINISTIC_LOCK:
+                    lock_held.set()
+                    assert release_lock.wait(timeout=5.0)
+
+            holder = threading.Thread(target=hold_lock)
+            holder.start()
+            assert lock_held.wait(timeout=5.0)
+            try:
+                res = providers['fast'].advance_microstep(cfg_fast.fixed_time_step / cfg_fast.substeps)
+                assert len(res) == 1 and res[0].completed is True
+            finally:
+                release_lock.set()
+                holder.join(timeout=5.0)
+                assert not holder.is_alive()
+        finally:
+            for p in providers.values():
+                p.close()
+    finally:
+        wp.config.deterministic = saved_mode
+        wp.config.deterministic_max_records = saved_max_records

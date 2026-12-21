@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 import inspect
 import math
+import threading
 from typing import Any
 
 import numpy as np
@@ -14,6 +15,14 @@ from .. import ProviderCapabilities, ProviderUnavailableError
 from ._newton_vbd_model import ModelCompiler
 
 _DETERMINISTIC_MODES = ("none", "contacts", "run_to_run", "gpu_to_gpu")
+# Serializes temporary mutations to process-global wp.config.deterministic /
+# deterministic_max_records and shared Warp module-option switches across
+# NewtonVBDProvider threads. This lock coordinates callers participating in
+# this provider protocol only; it cannot isolate arbitrary external Warp calls
+# that mutate wp.config or module options directly. Already-captured CUDA
+# graphs replayed via wp.capture_launch() retain their compiled ModuleExec
+# handles and do not acquire this lock on the microstep hot path.
+_WARP_DETERMINISTIC_LOCK = threading.RLock()
 
 
 @dataclass(frozen=True)
@@ -347,21 +356,37 @@ class NewtonVBDProvider:
 
     @contextmanager
     def _scoped_deterministic(self):
-        """Isolate module compilation from process-global wp.config.deterministic."""
+        """Serialize Warp global determinism config and shared module-option switches.
+
+        Explicit ``SolverVBD(deterministic=...)`` and ``_set_module_options()`` do not
+        cover Newton's lazy ``module="unique"`` kernels (which snapshot
+        ``wp.config.deterministic`` and ``deterministic_max_records`` on creation), and
+        ``SolverBase._apply_module_options()`` mutates process-shared Warp module
+        options without internal locking.
+
+        This reentrant module-level lock serializes save/modify/use/restore across
+        ``NewtonVBDProvider`` threads while leaving already-captured
+        ``wp.capture_launch()`` replays lock-free. It coordinates callers following
+        this lock protocol only and cannot isolate arbitrary external Warp calls.
+        """
         wp = self.wp
         mode = self._solver_deterministic
-        if mode is None or not hasattr(wp.config, "deterministic"):
-            yield
-            return
-        saved_mode = wp.config.deterministic
-        saved_max_records = wp.config.deterministic_max_records
-        wp.config.deterministic = mode
-        wp.config.deterministic_max_records = 0
-        try:
-            yield
-        finally:
-            wp.config.deterministic = saved_mode
-            wp.config.deterministic_max_records = saved_max_records
+        with _WARP_DETERMINISTIC_LOCK:
+            if mode is None or not hasattr(wp.config, "deterministic"):
+                yield
+                return
+            saved_mode = wp.config.deterministic
+            has_max_records = hasattr(wp.config, "deterministic_max_records")
+            saved_max_records = wp.config.deterministic_max_records if has_max_records else None
+            try:
+                wp.config.deterministic = mode
+                if has_max_records:
+                    wp.config.deterministic_max_records = 0
+                yield
+            finally:
+                wp.config.deterministic = saved_mode
+                if has_max_records:
+                    wp.config.deterministic_max_records = saved_max_records
 
     def _self_contact_detector(self):
         if not self.solver.particle_enable_self_contact:
@@ -523,47 +548,50 @@ class NewtonVBDProvider:
         # Restore graph-0 (state_in, state_out) parity before resetting both states so
         # subsequent microstep 0 always reads from self.state and writes to self.next_state.
         self.state, self.next_state = self._initial_states
-        self.solver.reset(self.state)
-        self.solver.reset(self.next_state)
-        if hasattr(self.pipeline, "reset_contact_matching"):
-            self.pipeline.reset_contact_matching()
-        if self.solver.particle_enable_self_contact and self.model.tri_count > 0:
-            self.solver.rebuild_bvh(self.state)
-        self.microsteps = self.tick = 0
-        self._targets.fill(0.)
-        if self.control.joint_target_q is not None:
-            self.requested_targets.assign(self._targets)
-            self.control.joint_target_q.zero_()
-            self.control.joint_target_qd.zero_()
-            self.control.joint_f.zero_()
-        self.limited_targets.zero_()
-        if self.compiler.joints:
-            wp.launch(self.kernels.restore_joint_drive_gains, len(self.compiler.joints),
-                      [self.joint_dofs, self.joint_gains, self.model.joint_target_ke, self.model.joint_target_kd],
-                      device=self.model.device)
-        for value in (self.nodal_force, self.soft_drive,
-                      self.particle_external, self.body_external, self.body_drive, self.surface_velocity, self.surface_active,
-                      self.contact_force, self.contact_position,
-                      self.peak_contact_counts, self.peak_self_contact_counts, self.self_contact_overflow):
-            value.zero_()
-        for attr in ("body_body_contact_counts", "body_body_contact_overflow_max",
-                     "body_particle_contact_counts", "body_particle_contact_overflow_max"):
-            arr = getattr(self.solver, attr, None)
-            if arr is not None:
-                arr.zero_()
-        if self.solver.particle_enable_self_contact:
-            info = self._self_contact_info()
-            for kind in ("vertex_colliding_triangles", "triangle_colliding_vertices", "edge_colliding_edges"):
-                counts = getattr(info, kind + "_count", None)
-                if counts is not None:
-                    counts.zero_()
-        self.contacts.soft_contact_count.zero_()
-        self.contacts.rigid_contact_count.zero_()
-        self.minimum_tet_volume.fill_(1.)
-        self.maximum_soft_penetration.zero_()
-        if self.model.body_count:
-            wp.copy(self.body_previous, self.model.body_q)
-        self.rigid_contact_output = None
+        with self._scoped_deterministic():
+            if hasattr(self.solver, "_apply_module_options"):
+                self.solver._apply_module_options()
+            self.solver.reset(self.state)
+            self.solver.reset(self.next_state)
+            if hasattr(self.pipeline, "reset_contact_matching"):
+                self.pipeline.reset_contact_matching()
+            if self.solver.particle_enable_self_contact and self.model.tri_count > 0:
+                self.solver.rebuild_bvh(self.state)
+            self.microsteps = self.tick = 0
+            self._targets.fill(0.)
+            if self.control.joint_target_q is not None:
+                self.requested_targets.assign(self._targets)
+                self.control.joint_target_q.zero_()
+                self.control.joint_target_qd.zero_()
+                self.control.joint_f.zero_()
+            self.limited_targets.zero_()
+            if self.compiler.joints:
+                wp.launch(self.kernels.restore_joint_drive_gains, len(self.compiler.joints),
+                          [self.joint_dofs, self.joint_gains, self.model.joint_target_ke, self.model.joint_target_kd],
+                          device=self.model.device)
+            for value in (self.nodal_force, self.soft_drive,
+                          self.particle_external, self.body_external, self.body_drive, self.surface_velocity, self.surface_active,
+                          self.contact_force, self.contact_position,
+                          self.peak_contact_counts, self.peak_self_contact_counts, self.self_contact_overflow):
+                value.zero_()
+            for attr in ("body_body_contact_counts", "body_body_contact_overflow_max",
+                         "body_particle_contact_counts", "body_particle_contact_overflow_max"):
+                arr = getattr(self.solver, attr, None)
+                if arr is not None:
+                    arr.zero_()
+            if self.solver.particle_enable_self_contact:
+                info = self._self_contact_info()
+                for kind in ("vertex_colliding_triangles", "triangle_colliding_vertices", "edge_colliding_edges"):
+                    counts = getattr(info, kind + "_count", None)
+                    if counts is not None:
+                        counts.zero_()
+            self.contacts.soft_contact_count.zero_()
+            self.contacts.rigid_contact_count.zero_()
+            self.minimum_tet_volume.fill_(1.)
+            self.maximum_soft_penetration.zero_()
+            if self.model.body_count:
+                wp.copy(self.body_previous, self.model.body_q)
+            self.rigid_contact_output = None
 
     def snapshot_arrays(self, fields, environments):
         self._require_open()
