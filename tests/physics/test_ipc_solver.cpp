@@ -401,6 +401,19 @@ public:
         ShardLocalWithThrowingDiagnostics,
     };
 
+    enum class ResetFaultMode {
+        None,
+        ShardLocal,
+        BatchGlobal,
+        UnclassifiedStdException,
+        ConsumedCudaStdException,
+        UnknownNonStdException,
+        SilentInvalidation,
+        ShardLocalWithGlobalMarker,
+        ShardLocalWithThrowingDiagnostics,
+        ThrowingDiagnosticsAfterReturn,
+    };
+
     void StepDevice(std::uint32_t steps) override {
         ++step_calls;
         if (fail_step || step_fault_mode != StepFaultMode::None) {
@@ -470,6 +483,54 @@ public:
 
     void ResetDevice() override {
         ++reset_calls;
+        if (reset_fault_mode != ResetFaultMode::None) {
+            const ResetFaultMode mode = reset_fault_mode;
+            reset_fault_mode = ResetFaultMode::None;
+            const std::string message =
+                    injected_reset_message.empty()
+                            ? ("injected reset failure on shard " +
+                               std::to_string(id_))
+                            : injected_reset_message;
+            switch (mode) {
+                case ResetFaultMode::None:
+                    break;
+                case ResetFaultMode::ShardLocal:
+                    throw gobot::IpcBatchShardStepException(
+                            gobot::IpcBatchFailureScope::ShardLocal, message);
+                case ResetFaultMode::BatchGlobal:
+                    valid = false;
+                    throw gobot::IpcBatchShardStepException(
+                            gobot::IpcBatchFailureScope::BatchGlobal, message);
+                case ResetFaultMode::UnclassifiedStdException:
+                    throw std::runtime_error(message);
+                case ResetFaultMode::ConsumedCudaStdException:
+                    // Simulates a lower-level CUDA wrapper that already read
+                    // and cleared cudaGetLastError() before rethrowing a plain
+                    // std::runtime_error without a "cuda" token in its message.
+                    simulated_pending_cuda_error = 0;
+                    throw std::runtime_error(
+                            "backend recovery aborted after device copy error");
+                case ResetFaultMode::UnknownNonStdException:
+                    throw 42;
+                case ResetFaultMode::SilentInvalidation:
+                    valid = false;
+                    return;
+                case ResetFaultMode::ShardLocalWithGlobalMarker:
+                    diagnostics_.failure_message = message;
+                    throw gobot::IpcBatchShardStepException(
+                            gobot::IpcBatchFailureScope::ShardLocal, message);
+                case ResetFaultMode::ShardLocalWithThrowingDiagnostics:
+                    throw_on_diagnostics = true;
+                    throw gobot::IpcBatchShardStepException(
+                            gobot::IpcBatchFailureScope::ShardLocal, message);
+                case ResetFaultMode::ThrowingDiagnosticsAfterReturn:
+                    frame = 0;
+                    checkpoint_frame.reset();
+                    valid = true;
+                    throw_on_diagnostics = true;
+                    return;
+            }
+        }
         if (fail_reset_global) {
             fail_reset_global = false;
             valid = false;
@@ -480,8 +541,10 @@ public:
         }
         if (fail_reset) {
             fail_reset = false;
-            throw std::runtime_error(
-                    "injected reset failure on shard " + std::to_string(id_));
+            throw gobot::IpcBatchShardStepException(
+                    gobot::IpcBatchFailureScope::ShardLocal,
+                    "injected local reset failure on shard " +
+                            std::to_string(id_));
         }
         frame = 0;
         checkpoint_frame.reset();
@@ -599,6 +662,9 @@ public:
     bool throw_on_diagnostics{false};
     bool fail_reset{false};
     bool fail_reset_global{false};
+    ResetFaultMode reset_fault_mode{ResetFaultMode::None};
+    std::string injected_reset_message;
+    int simulated_pending_cuda_error{0};
     bool fail_capture{false};
     bool invalidate_on_capture_failure{false};
     bool fail_rewind{false};
@@ -1362,7 +1428,8 @@ TEST(TestIpcBatchShardCoordinator,
     // unvisited shards NeedsReset so no dangling checkpoint slot survives.
     coordinator.Step(2);
     coordinator.CaptureCheckpoint();
-    shards[1].fail_reset = true;
+    shards[1].reset_fault_mode =
+            FaultInjectingShardEndpoint::ResetFaultMode::ShardLocal;
     EXPECT_THROW(coordinator.Reset(), std::runtime_error);
     EXPECT_FALSE(coordinator.CheckpointActive());
     EXPECT_FALSE(coordinator.IsValid());
@@ -1375,4 +1442,169 @@ TEST(TestIpcBatchShardCoordinator,
     EXPECT_THROW(coordinator.CaptureCheckpoint(), std::runtime_error);
     coordinator.Reset();
     EXPECT_TRUE(coordinator.IsValid());
+}
+
+TEST(TestIpcBatchShardCoordinator,
+     unclassified_and_consumed_cuda_reset_failures_escalate_batch_global) {
+    auto verify_global_reset_escalation =
+            [](auto configure_shard, bool full_reset, bool with_checkpoint) {
+                std::vector<FaultInjectingShardEndpoint> shards;
+                shards.emplace_back(0);
+                shards.emplace_back(1);
+                shards.emplace_back(2);
+                auto coordinator = MakeCoordinator(shards);
+
+                coordinator.Step(3);
+                if (with_checkpoint) {
+                    coordinator.CaptureCheckpoint();
+                }
+                const std::size_t target_shard = full_reset ? 1u : 2u;
+                configure_shard(shards[target_shard]);
+
+                if (full_reset) {
+                    EXPECT_ANY_THROW(coordinator.Reset());
+                } else {
+                    const std::vector<std::size_t> subset{1u, 2u};
+                    EXPECT_ANY_THROW(coordinator.ResetShards(subset));
+                }
+
+                EXPECT_FALSE(coordinator.IsValid());
+                EXPECT_FALSE(coordinator.CheckpointActive());
+                EXPECT_EQ(coordinator.TransactionState(),
+                          gobot::IpcBatchTransactionState::NeedsReset);
+                EXPECT_EQ(coordinator.FailureScope(),
+                          gobot::IpcBatchFailureScope::BatchGlobal);
+                EXPECT_EQ(coordinator.FailingShardIndex(), target_shard);
+                EXPECT_EQ(coordinator.FailingShardIndices(),
+                          (std::vector<std::size_t>{0u, 1u, 2u}));
+                for (std::size_t i = 0; i < 3; ++i) {
+                    EXPECT_EQ(coordinator.ShardState(i).status,
+                              gobot::IpcBatchShardStatus::NeedsReset);
+                    EXPECT_EQ(coordinator.ShardState(i).failure_scope,
+                              gobot::IpcBatchFailureScope::BatchGlobal);
+                    EXPECT_FALSE(coordinator.ShardState(i).outputs_exported);
+                    EXPECT_FALSE(coordinator.IsShardValid(i));
+                }
+
+                // Resetting only the failing shard must NOT unlock the batch.
+                const std::vector<std::size_t> only_target{target_shard};
+                coordinator.ResetShards(only_target);
+                EXPECT_FALSE(coordinator.IsValid());
+                EXPECT_THROW(coordinator.Step(1), std::runtime_error);
+
+                // Full reset restores healthy operation across all shards.
+                coordinator.Reset();
+                EXPECT_TRUE(coordinator.IsValid());
+                EXPECT_EQ(coordinator.FailureScope(),
+                          gobot::IpcBatchFailureScope::None);
+                coordinator.Step(1);
+                EXPECT_EQ(coordinator.Frame(), 1u);
+            };
+
+    const std::vector<std::pair<bool, bool>> paths{
+            {false, false},  // ResetShards (no checkpoint)
+            {true, false},   // full Reset (no checkpoint)
+            {true, true},    // full Reset (active checkpoint)
+    };
+    for (const auto [full_reset, with_checkpoint] : paths) {
+        // 1. Plain unclassified std::runtime_error.
+        verify_global_reset_escalation(
+                [](FaultInjectingShardEndpoint& s) {
+                    s.reset_fault_mode = FaultInjectingShardEndpoint::
+                            ResetFaultMode::UnclassifiedStdException;
+                    s.injected_reset_message = "unclassified reset error";
+                },
+                full_reset, with_checkpoint);
+
+        // 2. Consumed CUDA error state rethrown as plain std::runtime_error
+        //    (cudaGetLastError() already cleared, no "cuda" token in message).
+        verify_global_reset_escalation(
+                [](FaultInjectingShardEndpoint& s) {
+                    s.simulated_pending_cuda_error = 700;
+                    s.reset_fault_mode = FaultInjectingShardEndpoint::
+                            ResetFaultMode::ConsumedCudaStdException;
+                },
+                full_reset, with_checkpoint);
+
+        // 3. Unknown non-std::exception.
+        verify_global_reset_escalation(
+                [](FaultInjectingShardEndpoint& s) {
+                    s.reset_fault_mode = FaultInjectingShardEndpoint::
+                            ResetFaultMode::UnknownNonStdException;
+                },
+                full_reset, with_checkpoint);
+
+        // 4. Explicit BatchGlobal failure.
+        verify_global_reset_escalation(
+                [](FaultInjectingShardEndpoint& s) {
+                    s.reset_fault_mode = FaultInjectingShardEndpoint::
+                            ResetFaultMode::BatchGlobal;
+                    s.injected_reset_message =
+                            "CUDA sync failure during shard reset";
+                },
+                full_reset, with_checkpoint);
+
+        // 5. Silent invalidation (returns normally while invalid).
+        verify_global_reset_escalation(
+                [](FaultInjectingShardEndpoint& s) {
+                    s.reset_fault_mode = FaultInjectingShardEndpoint::
+                            ResetFaultMode::SilentInvalidation;
+                },
+                full_reset, with_checkpoint);
+
+        // 6. ShardLocal exception carrying a global device error marker.
+        verify_global_reset_escalation(
+                [](FaultInjectingShardEndpoint& s) {
+                    s.reset_fault_mode = FaultInjectingShardEndpoint::
+                            ResetFaultMode::ShardLocalWithGlobalMarker;
+                    s.injected_reset_message =
+                            "recover failed: CUDA out of memory";
+                },
+                full_reset, with_checkpoint);
+
+        // 7. ShardLocal exception when endpoint diagnostics cannot be read.
+        verify_global_reset_escalation(
+                [](FaultInjectingShardEndpoint& s) {
+                    s.reset_fault_mode = FaultInjectingShardEndpoint::
+                            ResetFaultMode::ShardLocalWithThrowingDiagnostics;
+                },
+                full_reset, with_checkpoint);
+
+        // 8. Normal return followed by unreadable diagnostics.
+        verify_global_reset_escalation(
+                [](FaultInjectingShardEndpoint& s) {
+                    s.reset_fault_mode = FaultInjectingShardEndpoint::
+                            ResetFaultMode::ThrowingDiagnosticsAfterReturn;
+                },
+                full_reset, with_checkpoint);
+    }
+
+    // Verified single-World ShardLocal failure during full Reset without
+    // active checkpoint stays isolated to the failing shard.
+    {
+        std::vector<FaultInjectingShardEndpoint> shards;
+        shards.emplace_back(0);
+        shards.emplace_back(1);
+        shards.emplace_back(2);
+        auto coordinator = MakeCoordinator(shards);
+        coordinator.Step(3);
+        shards[1].reset_fault_mode =
+                FaultInjectingShardEndpoint::ResetFaultMode::ShardLocal;
+        shards[1].injected_reset_message =
+                "shard 1 initial checkpoint dump missing";
+        EXPECT_THROW(coordinator.Reset(), std::runtime_error);
+        EXPECT_FALSE(coordinator.IsValid());
+        EXPECT_EQ(coordinator.FailureScope(),
+                  gobot::IpcBatchFailureScope::ShardLocal);
+        EXPECT_EQ(coordinator.FailingShardIndices(),
+                  (std::vector<std::size_t>{1u}));
+        EXPECT_EQ(coordinator.ShardState(0).frame, 0u);
+        EXPECT_EQ(coordinator.ShardState(0).status,
+                  gobot::IpcBatchShardStatus::Healthy);
+        EXPECT_EQ(coordinator.ShardState(1).status,
+                  gobot::IpcBatchShardStatus::NeedsReset);
+        EXPECT_EQ(coordinator.ShardState(2).frame, 3u);
+        EXPECT_EQ(coordinator.ShardState(2).status,
+                  gobot::IpcBatchShardStatus::Healthy);
+    }
 }

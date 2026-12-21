@@ -437,29 +437,25 @@ public:
             try {
                 record.endpoint->ResetDevice();
             } catch (const IpcBatchShardStepException& error) {
-                if (error.Scope() == IpcBatchFailureScope::BatchGlobal) {
-                    LatchGlobalResetRequired(index, error.what());
-                } else {
+                if (IsVerifiedLocalResetFailure(record, error)) {
                     HandleFullResetShardFailure(
                             index, error.what(), had_active_checkpoint);
+                } else {
+                    LatchGlobalResetRequired(index, error.what());
                 }
                 throw;
             } catch (const std::exception& error) {
-                HandleFullResetShardFailure(
-                        index, error.what(), had_active_checkpoint);
+                LatchGlobalResetRequired(index, error.what());
                 throw;
             } catch (...) {
-                HandleFullResetShardFailure(
-                        index,
-                        "unknown libuipc batch shard reset failure",
-                        had_active_checkpoint);
+                LatchGlobalResetRequired(
+                        index, "unknown libuipc batch shard reset failure");
                 throw;
             }
             if (!record.endpoint->IsValid()) {
                 const std::string message =
                         "libuipc batch shard remained invalid after reset";
-                HandleFullResetShardFailure(
-                        index, message, had_active_checkpoint);
+                LatchGlobalResetRequired(index, message);
                 throw std::runtime_error(message);
             }
             IpcBatchShardDiagnostics diag{};
@@ -467,8 +463,7 @@ public:
                 const std::string message =
                         "libuipc batch shard failed to report diagnostics "
                         "after reset";
-                HandleFullResetShardFailure(
-                        index, message, had_active_checkpoint);
+                LatchGlobalResetRequired(index, message);
                 throw std::runtime_error(message);
             }
             record.frame = 0;
@@ -524,17 +519,17 @@ public:
             try {
                 record.endpoint->ResetDevice();
             } catch (const IpcBatchShardStepException& error) {
-                if (error.Scope() == IpcBatchFailureScope::BatchGlobal) {
-                    LatchGlobalResetRequired(shard_index, error.what());
-                } else {
+                if (IsVerifiedLocalResetFailure(record, error)) {
                     LatchLocalShardResetFailure(shard_index, error.what());
+                } else {
+                    LatchGlobalResetRequired(shard_index, error.what());
                 }
                 throw;
             } catch (const std::exception& error) {
-                LatchLocalShardResetFailure(shard_index, error.what());
+                LatchGlobalResetRequired(shard_index, error.what());
                 throw;
             } catch (...) {
-                LatchLocalShardResetFailure(
+                LatchGlobalResetRequired(
                         shard_index,
                         "unknown libuipc batch shard reset failure");
                 throw;
@@ -542,7 +537,7 @@ public:
             if (!record.endpoint->IsValid()) {
                 const std::string message =
                         "libuipc batch shard remained invalid after reset";
-                LatchLocalShardResetFailure(shard_index, message);
+                LatchGlobalResetRequired(shard_index, message);
                 throw std::runtime_error(message);
             }
             IpcBatchShardDiagnostics diag{};
@@ -550,7 +545,7 @@ public:
                 const std::string message =
                         "libuipc batch shard failed to report diagnostics "
                         "after reset";
-                LatchLocalShardResetFailure(shard_index, message);
+                LatchGlobalResetRequired(shard_index, message);
                 throw std::runtime_error(message);
             }
             record.frame = 0;
@@ -742,6 +737,23 @@ private:
         } catch (...) {
             return false;
         }
+    }
+
+    static bool IsVerifiedLocalResetFailure(
+            const ShardRecord& record,
+            const IpcBatchShardStepException& error) {
+        if (error.Scope() != IpcBatchFailureScope::ShardLocal ||
+            ContainsGlobalDeviceErrorMarker(error.what())) {
+            return false;
+        }
+        IpcBatchShardDiagnostics diag{};
+        if (!TryReadEndpointDiagnostics(record.endpoint, &diag)) {
+            return false;
+        }
+        if (ContainsGlobalDeviceErrorMarker(diag.failure_message)) {
+            return false;
+        }
+        return true;
     }
 
     static bool RefreshShardDiagnostics(ShardRecord& record) {

@@ -1289,6 +1289,256 @@ def test_real_mujoco_libuipc_coupling_iteration_sees_refreshed_kinematics() -> N
             del context
 
 
+@pytest.mark.parametrize("export_deformable_contact_forces", [True, False])
+def test_real_libuipc_nonzero_contact_checkpoint_rewind_and_refresh(
+    export_deformable_contact_forces: bool,
+) -> None:
+    with tempfile.TemporaryDirectory(
+        prefix="gobot-libuipc-contact-checkpoint-"
+    ) as temporary_directory:
+        project_root = Path(temporary_directory)
+        scene_path = build_libuipc_test_scene(
+            project_root, "soft_cube_press.jscn"
+        )
+        context = gobot.app.create_context()
+        context.set_project_path(str(project_root))
+        context.load_scene("res://" + scene_path.name)
+        artifact = CompiledMuJoCoIpcArtifact.from_context(context).ipc
+        solver = LibuipcBatchSolver(
+            artifact,
+            num_envs=2,
+            device="cuda:0",
+            config=LibuipcBatchConfig(
+                solver=LibuipcConfig(
+                    fixed_time_step=0.01,
+                    module_path=MODULE_PATH,
+                    workspace=str(project_root / "workspace"),
+                ),
+                environments_per_shard=1,
+                export_deformable_contact_forces=export_deformable_contact_forces,
+                newton_max_iterations=48,
+                line_search_max_iterations=16,
+                strict_convergence=True,
+            ),
+        )
+        try:
+            arrays = solver.arrays
+            targets = arrays["affine_targets"]
+            transforms = arrays["affine_transforms"]
+            positions = arrays["positions"]
+            velocities = arrays["velocities"]
+            contact_forces = arrays["contact_forces"]
+            affine_wrenches = arrays["affine_contact_wrenches"]
+            press_index = next(
+                index
+                for index, body in enumerate(solver.affine_bodies)
+                if str(body["path"]).endswith("/press_head")
+            )
+            contact_ptr = contact_forces.data_ptr()
+            wrench_ptr = affine_wrenches.data_ptr()
+
+            # Drive shard 0 into substantial non-zero contact by frame 5 while
+            # shard 1 stays lightly loaded.
+            targets.copy_(transforms)
+            solver.step()
+            for _ in range(4):
+                targets[0, press_index, 2, 3] -= 0.005
+                solver.step()
+            assert solver.diagnostics["frame"] == 5
+            assert affine_wrenches[0].abs().max().item() > 10.0
+
+            if export_deformable_contact_forces:
+                assert (
+                    solver._session.shard_diagnostics(0)[
+                        "deformable_contact_force_frame"
+                    ]
+                    == 5
+                )
+                assert contact_forces[0].abs().max().item() > 1.0
+            else:
+                assert (
+                    solver._session.shard_diagnostics(0)[
+                        "deformable_contact_force_frame"
+                    ]
+                    == 0
+                )
+
+            # 1. Normal rewind at non-zero contact frame 5.
+            solver.capture_checkpoint()
+            cp_positions = positions.clone()
+            cp_velocities = velocities.clone()
+            cp_transforms = transforms.clone()
+            cp_wrenches = affine_wrenches.clone()
+            cp_forces = (
+                contact_forces.clone() if export_deformable_contact_forces else None
+            )
+
+            targets[0, press_index, 2, 3] -= 0.005
+            solver.step()
+            assert solver.diagnostics["frame"] == 6
+            assert not torch.allclose(positions[0], cp_positions[0])
+
+            solver.rewind_checkpoint()
+            assert contact_forces.data_ptr() == contact_ptr
+            assert affine_wrenches.data_ptr() == wrench_ptr
+            s0_normal = solver._session.shard_diagnostics(0)
+            assert s0_normal["frame"] == 5
+            assert s0_normal["deformable_contact_force_frame"] == 5
+            assert s0_normal["outputs_exported"] is True
+            assert s0_normal["valid"] is True
+            torch.testing.assert_close(positions, cp_positions, rtol=0.0, atol=0.0)
+            torch.testing.assert_close(
+                velocities, cp_velocities, rtol=0.0, atol=0.0
+            )
+            torch.testing.assert_close(
+                transforms, cp_transforms, rtol=0.0, atol=0.0
+            )
+            torch.testing.assert_close(
+                affine_wrenches, cp_wrenches, rtol=0.0, atol=0.0
+            )
+            if cp_forces is not None:
+                torch.testing.assert_close(
+                    contact_forces, cp_forces, rtol=0.0, atol=0.0
+                )
+            else:
+                # Lazy mode must still recover exact non-zero frame-5 contact
+                # forces on rewind rather than leaving zeros.
+                assert contact_forces[0].abs().max().item() > 1.0
+                cp_forces = contact_forces.clone()
+
+            # Refreshing after rewind must NOT overwrite restored forces with 0.
+            solver.refresh_deformable_contact_forces()
+            torch.testing.assert_close(
+                contact_forces, cp_forces, rtol=0.0, atol=0.0
+            )
+            torch.testing.assert_close(
+                affine_wrenches, cp_wrenches, rtol=0.0, atol=0.0
+            )
+
+            # 2. Local failure on shard 1 -> rewind -> commit -> selective
+            #    reset_shards([1]) -> refresh_deformable_contact_forces().
+            targets.copy_(cp_transforms)
+            targets[1, press_index, 2, 3] -= 0.06
+            solver.set_runtime_solver_options(
+                newton_max_iterations=2,
+                line_search_max_iterations=1,
+                linear_system_tolerance_rate=1.0e-3,
+                strict_convergence=True,
+            )
+            with pytest.raises(
+                RuntimeError, match="libuipc batch world became invalid"
+            ):
+                solver.step()
+            assert solver._session.diagnostics["failure_scope"] == "shard_local"
+            assert solver._session.diagnostics["failing_shard_index"] == 1
+            assert solver._session.shard_diagnostics(0)["outputs_exported"] is True
+            assert solver._session.shard_diagnostics(1)["outputs_exported"] is False
+
+            solver.rewind_checkpoint()
+            s0_rewound = solver._session.shard_diagnostics(0)
+            assert s0_rewound["frame"] == 5
+            assert s0_rewound["deformable_contact_force_frame"] == 5
+            assert s0_rewound["outputs_exported"] is True
+            torch.testing.assert_close(
+                positions[0], cp_positions[0], rtol=0.0, atol=0.0
+            )
+            torch.testing.assert_close(
+                contact_forces[0], cp_forces[0], rtol=0.0, atol=0.0
+            )
+            torch.testing.assert_close(
+                affine_wrenches[0], cp_wrenches[0], rtol=0.0, atol=0.0
+            )
+
+            solver.commit_checkpoint()
+            assert solver.diagnostics["checkpoint_active"] is False
+
+            solver._session.reset_shards([1])
+            s0_after_reset = solver._session.shard_diagnostics(0)
+            s1_after_reset = solver._session.shard_diagnostics(1)
+            assert s0_after_reset["frame"] == 5
+            assert s0_after_reset["deformable_contact_force_frame"] == 5
+            assert s1_after_reset["frame"] == 0
+            assert s1_after_reset["deformable_contact_force_frame"] == 0
+            torch.testing.assert_close(
+                positions[0], cp_positions[0], rtol=0.0, atol=0.0
+            )
+            torch.testing.assert_close(
+                contact_forces[0], cp_forces[0], rtol=0.0, atol=0.0
+            )
+            torch.testing.assert_close(
+                affine_wrenches[0], cp_wrenches[0], rtol=0.0, atol=0.0
+            )
+            assert contact_forces[1].abs().max().item() == 0.0
+            assert affine_wrenches[1].abs().max().item() == 0.0
+
+            # Subsequent lazy refresh after commit + selective reset must still
+            # preserve shard 0's restored frame-5 contact forces.
+            solver.refresh_deformable_contact_forces()
+            assert contact_forces.data_ptr() == contact_ptr
+            assert affine_wrenches.data_ptr() == wrench_ptr
+            assert (
+                solver._session.shard_diagnostics(0)[
+                    "deformable_contact_force_frame"
+                ]
+                == 5
+            )
+            assert (
+                solver._session.shard_diagnostics(1)[
+                    "deformable_contact_force_frame"
+                ]
+                == 0
+            )
+            torch.testing.assert_close(
+                contact_forces[0], cp_forces[0], rtol=0.0, atol=0.0
+            )
+            torch.testing.assert_close(
+                affine_wrenches[0], cp_wrenches[0], rtol=0.0, atol=0.0
+            )
+            assert contact_forces[1].abs().max().item() == 0.0
+
+            # 3. Re-capture at the same post-rewind frame 5, advance to frame 6,
+            #    rewind back to frame 5, commit, and verify stepping to frame 6
+            #    invalidates the cached frame-5 reactions and exports live
+            #    frame-6 reactions.
+            solver.set_runtime_solver_options(
+                newton_max_iterations=48,
+                line_search_max_iterations=16,
+                linear_system_tolerance_rate=1.0e-3,
+                strict_convergence=True,
+            )
+            solver.capture_checkpoint()
+            targets.copy_(transforms)
+            targets[0, press_index, 2, 3] -= 0.005
+            solver.step()
+            assert solver._session.shard_diagnostics(0)["frame"] == 6
+            assert solver._session.shard_diagnostics(1)["frame"] == 1
+            solver.rewind_checkpoint()
+            torch.testing.assert_close(
+                contact_forces[0], cp_forces[0], rtol=0.0, atol=0.0
+            )
+            torch.testing.assert_close(
+                affine_wrenches[0], cp_wrenches[0], rtol=0.0, atol=0.0
+            )
+            solver.commit_checkpoint()
+
+            targets.copy_(transforms)
+            targets[0, press_index, 2, 3] -= 0.005
+            solver.step()
+            assert solver._session.shard_diagnostics(0)["frame"] == 6
+            solver.refresh_deformable_contact_forces()
+            assert (
+                solver._session.shard_diagnostics(0)[
+                    "deformable_contact_force_frame"
+                ]
+                == 6
+            )
+            assert contact_forces[0].abs().max().item() > 1.0
+            assert not torch.allclose(contact_forces[0], cp_forces[0])
+        finally:
+            solver.close()
+            del context
+
+
 def main() -> int:
     availability = LibuipcBatchSolver.availability(
         LibuipcBatchConfig(
@@ -1307,6 +1557,8 @@ def main() -> int:
     test_real_mujoco_libuipc_multi_shard_rollback_and_failure_snapshot()
     test_real_libuipc_explicit_contact_resistance_is_not_clamped_by_fixture()
     test_real_mujoco_libuipc_coupling_iteration_sees_refreshed_kinematics()
+    test_real_libuipc_nonzero_contact_checkpoint_rewind_and_refresh(True)
+    test_real_libuipc_nonzero_contact_checkpoint_rewind_and_refresh(False)
     test_mujoco_libuipc_editor_play_session()
     return 0
 
