@@ -164,3 +164,121 @@ Do not increase iteration limits or relax strict convergence solely to convert
 this capture into a passing benchmark. Next investigate contact transitions,
 nonlinear residuals/step lengths and repeated collision/assembly work under
 the same authored scene before scaling environment count.
+
+## Phase C: Contact stiffness contract, cross-shard rollback, and multi-env verification (2026-12-21)
+
+Phase C resolves the strict Newton convergence failure above without modifying
+authored scene assets, solver tolerances, `newton_max_iterations=48`,
+`line_search_max_iterations=16`, `strict_convergence=True`, or Batch Module ABI
+v7.
+
+### Root-cause changes
+
+1. **Cross-shard transactional rollback and fault latching** (`IpcBatchShardCoordinator`,
+   `SimEngine::do_apply_recover`, `MuJoCoIpcProvider`):
+   - `BatchSession` maintains a private transaction state across shards so
+     partial `Capture`, `Step`, `Commit`, `Rewind`, `SetRuntimeOptions`, or
+     `SetOutputFlags` failures latch the session (`Faulted`, `state_valid=False`)
+     and reject further stepping until an explicit `Reset` (or valid `Rewind`
+     when a complete cross-shard checkpoint exists), even if individual shards
+     still report `IsValid()`.
+   - `SimEngine::do_apply_recover()` clears stale solver failure state upon
+     successful recovery.
+   - `MuJoCoIpcProvider` preserves primary solver exceptions when rollback,
+     checkpoint teardown, or retry-setup fails (recording secondary failures in
+     `last_rollback_error`) and splits live `libuipc` diagnostics from
+     pre-rollback `last_failure_libuipc`.
+   - No implicit checkpoints are added to the checkpoint-free fast path
+     (`coupling_iterations=1`, `convergence_policy.enabled=False`).
+2. **Explicit contact stiffness contract** (`contact/adaptive/clamp_explicit_kappa`):
+   - `3rdparty/libuipc` adds `contact/adaptive/clamp_explicit_kappa` (default `1`
+     preserving upstream corridor clamping). Gobot's `Session` explicitly sets
+     `0` so authored non-negative `contact_resistance` and disabled contact pairs
+     are honored verbatim instead of being clamped upward by scene-wide static
+     fixture masses (which previously inflated `1e9 Pa` to `~1.05e12 Pa` on the
+     LEAP scene). Unset `default_model` fallback and negative adaptive `kappa < 0`
+     paths remain intact.
+3. **Post-step rigid kinematics refresh** (`SolverCoupledProxy`):
+   - `SolverCoupledProxy._run_coupling_attempt()` invokes
+     `rigid_solver.refresh_kinematics()` immediately after `rigid_solver.step()`
+     so subsequent coupling iterations observe updated rigid transforms and
+     velocities rather than pre-step state.
+4. **Benchmark CLI and regression fixes**:
+   - `benchmark/conveyor_ipc_batch.py` keeps its original defaults
+     (`coupling_iterations=2`, `relaxation_mode=None -> aitken`,
+     `relaxation_factor=1.0`, single shard) as the historical baseline and adds
+     `--coupling-iterations`, `--relaxation-mode`, `--relaxation-factor`, and
+     `--environments-per-shard`, recording active `coupling_config`, per-env
+     proxy error, and separate warmup/measured convergence summaries.
+   - `tests/python/test_conveyor_mujoco_ipc.py` builds a fresh LEAP scene into
+     `tmp_path` for its real GPU smoke test (matching its CPU compilation test),
+     and `examples/dual_arm_rope_twist/rope_twist_batch.py` restores the `"dist"`
+     grip contact sensor field required by `rope_twist_metrics.py`.
+
+### RTX 4070 unmodified LEAP contact-stage matrix (2026-12-21)
+
+Fresh authored LEAP scene (`examples/conveyor_packages/build_scene.py --hand-model leap`,
+SHA-256 `b66bbdc1b1caaa6f1f3f6c4c1bbf7790d94b13601e2bc10e94461743eeee0b1e`),
+exact `contact_resistance = 1e9 Pa`, `newton_max_iterations = 48`,
+`line_search_max_iterations = 16`, `strict_convergence = True`, `800` warmup +
+`200` measured steps in isolated sequential processes.
+
+Every configuration below completed all `1,000` steps with **0 solver failures,
+0 retries, 0 linear/Newton non-converged steps, 0 non-finite states, and 100%
+measured contact coverage**.
+
+| Config | Envs (Shards × EPS) | Valid (`≤1.0 mm`) | Warmup Nt/PCG max | Measured Nt med/max | Measured PCG med/max | Max force (N) | Max res (N) | Max proxy (mm) | Pinch frac (per env) | E2E env-steps/s | Peak VRAM (MB) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| `x2 Aitken 1.0` (baseline) | 1 (1×1) | `false` | 16 / 5,140 | 13 / 31 | 1,243 / 3,520 | 42.65 | 64.89 | 2.248 | `0.00` | 13.09 | 544 |
+| `x2 Fixed 0.5` | 1 (1×1) | `true` | 14 / 5,555 | 1 / 15 | 5 / 5,990 | 20.36 | 6.92 | 0.643 | `0.47` | 42.03 | 544 |
+| `x2 Fixed 0.5` | 2 (1×2) | `true` | 13 / 5,010 | 1 / 8 | 5 / 2,065 | 20.23 | 6.11 | 0.697 | `0.59, 0.58` | 83.31 | 626 |
+| `x2 Fixed 0.5` | 2 (2×1) | `true` | 15 / 4,770 | 2 / 10 | 123 / 4,210 | 20.21 | 8.87 | 0.916 | `0.50, 0.52` | 54.14 | 636 |
+| `x2 Fixed 0.5` | 4 (1×4) | `true` | 19 / 9,080 | 1 / 17 | 5 / 6,885 | 18.52 | 5.49 | 0.672 | `0.60, 0.55, 0.59, 0.60` | 99.06 | 786 |
+| `x2 Fixed 0.5` | 4 (2×2) | `false` | 15 / 5,820 | 3 / 12 | 705 / 3,800 | 27.81 | 10.04 | 1.276 | `0.00, 0.00, 0.63, 0.67` | 59.84 | 798 |
+| `x2 Fixed 0.5` | 8 (1×8) | `false` | 16 / 5,200 | 3 / 14 | 563 / 8,540 | 20.60 | 10.64 | 1.063 | `0.53–0.62` (all 8) | 65.62 | 1,104 |
+| `x2 Fixed 0.5` | 8 (2×4) | `true` | 15 / 4,720 | 3 / 16 | 923 / 6,885 | 20.75 | 6.75 | 0.777 | `0.55–0.63` (s0), `0.26–0.34` (s1) | 67.67 | 1,114 |
+
+Diagnostic relaxation follow-up (`x2 Fixed 0.35`, same scene/bounds, 0 failures / 0 retries / 100% contact):
+
+| Config | Envs (Shards × EPS) | Valid (`≤1.0 mm`) | Warmup Nt/PCG max | Measured Nt med/max | Measured PCG med/max | Max force (N) | Max res (N) | Max proxy (mm) | Pinch frac (per env) | E2E env-steps/s | Peak VRAM (MB) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| `x2 Fixed 0.35` | 4 (2×2) | `true` | 17 / 5,595 | 1 / 16 | 5 / 6,285 | 21.52 | 4.31 | 0.659 | `0.49, 0.52, 0.43, 0.59` | 73.10 | 798 |
+| `x2 Fixed 0.35` | 8 (1×8) | `true` | 18 / 5,260 | 1 / 17 | 5 / 4,810 | 19.34 | 3.96 | 0.625 | `0.71–0.72` (all 8) | 106.10 | 1,082 |
+| `x2 Fixed 0.35` | 8 (2×4) | `true` | 19 / 5,230 | 3 / 16 | 785 / 6,635 | 20.49 | 7.05 | 0.754 | `0.50–0.62` (all 8) | 77.26 | 1,110 |
+
+Observations and scope boundaries:
+
+- **Numerical convergence vs. contact-tracking tail**: Strict Newton convergence
+  is restored across all tested `1/2/4/8`-env single-shard and dual-shard
+  topologies at exact `1e9 Pa`. Under `x2 Aitken 1.0`, the benchmark fails the
+  `1.0 mm` proxy-error gate (`2.248 mm`, `0%` bilateral pinch). Under
+  `x2 Fixed 0.5`, 5 of 7 topologies pass (`0.643–0.916 mm`), while run-to-run
+  thin-shell crest variance produces occasional `>1.0 mm` tails in multi-env runs
+  (`2×2` shard 0 reached `1.276 mm` with `0%` pinch; `1×8` env 2 reached
+  `1.063 mm` with `55%` pinch; an earlier `1×4` run also reached `1.152 mm`
+  while `2×2` passed at `0.819 mm`). Stronger fixed damping (`x2 Fixed 0.35`)
+  tightened all tested `4`-env and `8`-env runs to `0.625–0.754 mm` with
+  `43–72%` bilateral pinch and up to `106.10 env-steps/s` (`109.49` provider
+  env-steps/s). Relaxation policy clearly governs coupling stability (note that
+  the relaxed wrench guess also persists across steps via `_iteration_guess`),
+  though the exact oscillation mechanism is not claimed as fully proven.
+- **Frozen defaults and C-4 boundary**: Generic `MuJoCoIpcConfig`, benchmark,
+  and example defaults remain unchanged pending explicit follow-up approval.
+  `MuJoCoIpcProvider` continues to advertise `reset_scope = "full_batch_only"`.
+  Independent per-`env_ids` composite partial reset / fault isolation
+  (**Phase C-4**) and full-task bag-flip acceptance remain separate future work.
+
+### Phase C regression validation
+
+- C++ native: `test_ipc_solver` (10/10), `gobot_ipc_contact_stiffness_test`
+  (explicit stiffness, upstream clamping, unset default, per-pair override,
+  disabled/zero-kappa, and mixed adaptive contracts), `gobot_ipc_timer_test`.
+- Python CPU & guards: `test_mujoco_ipc_provider.py` (32/32 + standalone
+  `main()`), `test_conveyor_ipc_batch_benchmark.py` (8/8),
+  `test_libuipc_async_play.py` (4/4), `test_dual_arm_rope_twist_example.py`
+  (15/15), `test_python_test_registry.py` (2/2),
+  `tests/architecture/test_dependency_boundaries.py`.
+- Real CUDA GPU (RTX 4070): `test_libuipc_batch_gpu.py` (16/16),
+  `test_libuipc_gpu.py` (3/3), `test_dual_arm_rope_twist_gpu.py` (2/2),
+  `test_rope_async_runtime.py` (1/1), `test_conveyor_mujoco_ipc.py` (47/47,
+  including repaired real GPU LEAP smoke).
