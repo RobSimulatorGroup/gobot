@@ -78,7 +78,8 @@ bool ValidateApi(const IpcBatchSolverModuleApi* api, std::string* error) {
         api->deformable_body_count == nullptr ||
         api->deformable_body_info == nullptr ||
         api->affine_body_count == nullptr ||
-        api->affine_body_info == nullptr || api->diagnostics == nullptr) {
+        api->affine_body_info == nullptr || api->diagnostics == nullptr ||
+        api->reset_shards == nullptr || api->shard_diagnostics == nullptr) {
         return SetError(error,
                         "IPC batch solver module API table is incomplete");
     }
@@ -416,6 +417,110 @@ public:
         return RefreshDiagnostics();
     }
 
+    bool ResetShards(const std::vector<std::size_t>& shard_indices) {
+        if (!buffers_bound_) {
+            return RejectCall(
+                    "IPC batch solver device buffers are not bound");
+        }
+        const std::size_t shard_count = diagnostics_.shard_count;
+        std::vector<bool> seen(shard_count, false);
+        for (const std::size_t shard_index : shard_indices) {
+            if (shard_index >= shard_count) {
+                return RejectCall(
+                        "IPC batch reset shard index is out of range");
+            }
+            if (seen[shard_index]) {
+                return RejectCall(
+                        "IPC batch reset shard indices must be unique");
+            }
+            seen[shard_index] = true;
+        }
+        if (shard_indices.empty()) {
+            return true;
+        }
+        std::array<char, kErrorCapacity> error{};
+        if (!api_->reset_shards(session_, shard_indices.data(),
+                                shard_indices.size(), error.data(),
+                                error.size())) {
+            return FailModuleCall(error.data(),
+                                  "IPC batch solver partial shard reset failed");
+        }
+        return RefreshDiagnostics();
+    }
+
+    bool GetShardDiagnostics(std::size_t shard_index,
+                             IpcBatchSolverShardDiagnosticsInfo* out,
+                             std::string* error_out) const {
+        if (out == nullptr) {
+            return SetError(error_out,
+                            "IPC batch shard diagnostics output is null");
+        }
+        if (shard_index >= diagnostics_.shard_count) {
+            return SetError(error_out,
+                            "IPC batch shard index is out of range");
+        }
+        IpcBatchSolverShardDiagnostics raw{};
+        std::array<char, kErrorCapacity> error{};
+        if (!api_->shard_diagnostics(session_, shard_index, &raw, error.data(),
+                                     error.size())) {
+            return SetError(
+                    error_out,
+                    error[0] != '\0'
+                            ? std::string(error.data())
+                            : "IPC batch solver could not retrieve shard "
+                              "diagnostics");
+        }
+        IpcBatchSolverShardDiagnosticsInfo result;
+        result.shard_index = raw.shard_index;
+        result.frame = raw.frame;
+        result.deformable_contact_force_frame =
+                raw.deformable_contact_force_frame;
+        result.status = raw.status;
+        result.failure_scope = raw.failure_scope;
+        result.solver_stage = raw.solver_stage;
+        result.solver_failure = raw.solver_failure;
+        result.newton_iterations = raw.newton_iterations;
+        result.line_search_iterations_total = raw.line_search_iterations_total;
+        result.line_search_iterations_max = raw.line_search_iterations_max;
+        result.pcg_iterations_total = raw.pcg_iterations_total;
+        result.pcg_iterations_max = raw.pcg_iterations_max;
+        result.pcg_iterations_last = raw.pcg_iterations_last;
+        result.pcg_relative_residual = raw.pcg_relative_residual;
+        result.minimum_step_length = raw.minimum_step_length;
+        result.solver_failure_message =
+                raw.solver_failure_message != nullptr
+                        ? raw.solver_failure_message
+                        : "";
+        result.newton_converged = raw.newton_converged;
+        result.linear_system_converged = raw.linear_system_converged;
+        result.strict_convergence = raw.strict_convergence;
+        result.recovered = raw.recovered;
+        result.outputs_exported = raw.outputs_exported;
+        result.valid = raw.valid;
+        *out = std::move(result);
+        return true;
+    }
+
+    bool GetAllShardDiagnostics(
+            std::vector<IpcBatchSolverShardDiagnosticsInfo>* out,
+            std::string* error_out) const {
+        if (out == nullptr) {
+            return SetError(error_out,
+                            "IPC batch shard diagnostics vector is null");
+        }
+        std::vector<IpcBatchSolverShardDiagnosticsInfo> result;
+        result.reserve(diagnostics_.shard_count);
+        for (std::size_t index = 0; index < diagnostics_.shard_count; ++index) {
+            IpcBatchSolverShardDiagnosticsInfo item;
+            if (!GetShardDiagnostics(index, &item, error_out)) {
+                return false;
+            }
+            result.push_back(std::move(item));
+        }
+        *out = std::move(result);
+        return true;
+    }
+
     bool CaptureCheckpoint() {
         return CheckpointOperation(api_->capture_checkpoint,
                                    "IPC batch checkpoint capture failed");
@@ -569,6 +674,7 @@ public:
         diagnostics_.strict_convergence = diagnostics.strict_convergence;
         diagnostics_.recovered = diagnostics.recovered;
         diagnostics_.valid = diagnostics.valid;
+        diagnostics_.failure_scope = diagnostics.failure_scope;
         if (clear_error) {
             last_error_.clear();
         }
@@ -691,6 +797,11 @@ bool IpcBatchSolverSession::ResetFull() {
     return impl_->ResetFull();
 }
 
+bool IpcBatchSolverSession::ResetShards(
+        const std::vector<std::size_t>& shard_indices) {
+    return impl_->ResetShards(shard_indices);
+}
+
 bool IpcBatchSolverSession::CaptureCheckpoint() {
     return impl_->CaptureCheckpoint();
 }
@@ -733,6 +844,19 @@ IpcBatchSolverSession::GetAffineBodies() const {
 const IpcBatchSolverDiagnostics&
 IpcBatchSolverSession::GetDiagnostics() const {
     return impl_->diagnostics_;
+}
+
+bool IpcBatchSolverSession::GetShardDiagnostics(
+        std::size_t shard_index,
+        IpcBatchSolverShardDiagnosticsInfo* out,
+        std::string* error) const {
+    return impl_->GetShardDiagnostics(shard_index, out, error);
+}
+
+bool IpcBatchSolverSession::GetAllShardDiagnostics(
+        std::vector<IpcBatchSolverShardDiagnosticsInfo>* out,
+        std::string* error) const {
+    return impl_->GetAllShardDiagnostics(out, error);
 }
 
 const std::string& IpcBatchSolverSession::GetLastError() const {

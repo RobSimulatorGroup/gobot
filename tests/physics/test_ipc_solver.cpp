@@ -313,6 +313,71 @@ TEST(TestIpcBatchSolver, validates_extension_abi_and_owns_device_buffer_contract
     EXPECT_FALSE(session->BindDeviceBuffers(invalid));
     EXPECT_NE(session->GetLastError().find("contiguous"), std::string::npos);
     EXPECT_TRUE(session->GetDiagnostics().valid);
+
+    // ABI v8: partial shard reset, heterogeneous frames, and per-shard diagnostics.
+    ASSERT_TRUE(session->Step(3)) << session->GetLastError();
+    EXPECT_EQ(session->GetDiagnostics().frame, 3u);
+    EXPECT_EQ(session->GetDiagnostics().failure_scope,
+              gobot::IpcBatchFailureScope::None);
+    const std::vector<double> shard0_positions_before(
+            positions.begin(), positions.begin() + 2 * 2 * 3);
+    ASSERT_TRUE(session->ResetShards({1})) << session->GetLastError();
+    // Shard 0 rows stay untouched at frame 3; shard 1 rows return to frame 0.
+    EXPECT_EQ(std::vector<double>(positions.begin(),
+                                  positions.begin() + 2 * 2 * 3),
+              shard0_positions_before);
+    EXPECT_DOUBLE_EQ(positions[2 * 2 * 3], 0.0);
+    EXPECT_DOUBLE_EQ(positions[2 * 2 * 3 + 2], 1.0);
+    EXPECT_DOUBLE_EQ(wrenches[2 * 6 + 2], 0.0);
+    EXPECT_EQ(session->GetDiagnostics().frame, 3u);
+    EXPECT_EQ(session->GetDiagnostics().deformable_contact_force_frame, 0u);
+
+    std::vector<gobot::IpcBatchSolverShardDiagnosticsInfo> shard_diags;
+    std::string diag_error;
+    ASSERT_TRUE(session->GetAllShardDiagnostics(&shard_diags, &diag_error))
+            << diag_error;
+    ASSERT_EQ(shard_diags.size(), 2u);
+    EXPECT_EQ(shard_diags[0].frame, 3u);
+    EXPECT_EQ(shard_diags[0].status, gobot::IpcBatchShardStatus::Healthy);
+    EXPECT_TRUE(shard_diags[0].outputs_exported);
+    EXPECT_TRUE(shard_diags[0].valid);
+    EXPECT_EQ(shard_diags[1].frame, 0u);
+    EXPECT_EQ(shard_diags[1].status, gobot::IpcBatchShardStatus::Healthy);
+    EXPECT_TRUE(shard_diags[1].outputs_exported);
+    EXPECT_TRUE(shard_diags[1].valid);
+
+    // Heterogeneous checkpoint/rewind preserves [3, 0].
+    ASSERT_TRUE(session->CaptureCheckpoint()) << session->GetLastError();
+    EXPECT_FALSE(session->ResetShards({0}));
+    EXPECT_NE(session->GetLastError().find("checkpoint"), std::string::npos);
+    EXPECT_TRUE(session->GetDiagnostics().checkpoint_active);
+    ASSERT_TRUE(session->Step(1)) << session->GetLastError();
+    gobot::IpcBatchSolverShardDiagnosticsInfo s0_diag{};
+    gobot::IpcBatchSolverShardDiagnosticsInfo s1_diag{};
+    ASSERT_TRUE(session->GetShardDiagnostics(0, &s0_diag, &diag_error));
+    ASSERT_TRUE(session->GetShardDiagnostics(1, &s1_diag, &diag_error));
+    EXPECT_EQ(s0_diag.frame, 4u);
+    EXPECT_EQ(s1_diag.frame, 1u);
+    ASSERT_TRUE(session->RewindCheckpoint()) << session->GetLastError();
+    ASSERT_TRUE(session->GetShardDiagnostics(0, &s0_diag, &diag_error));
+    ASSERT_TRUE(session->GetShardDiagnostics(1, &s1_diag, &diag_error));
+    EXPECT_EQ(s0_diag.frame, 3u);
+    EXPECT_EQ(s1_diag.frame, 0u);
+    ASSERT_TRUE(session->CommitCheckpoint()) << session->GetLastError();
+
+    // Advance [3, 0] -> [4, 1], then reset shard 0 -> aggregate frame drops 4 -> 1.
+    ASSERT_TRUE(session->Step(1)) << session->GetLastError();
+    EXPECT_EQ(session->GetDiagnostics().frame, 4u);
+    ASSERT_TRUE(session->ResetShards({0})) << session->GetLastError();
+    EXPECT_EQ(session->GetDiagnostics().frame, 1u);
+
+    // Invalid shard indices reject cleanly without invalidating session.
+    EXPECT_FALSE(session->ResetShards({2}));
+    EXPECT_TRUE(session->GetDiagnostics().valid);
+    EXPECT_FALSE(session->ResetShards({0, 0}));
+    EXPECT_TRUE(session->GetDiagnostics().valid);
+    EXPECT_TRUE(session->ResetShards({}));
+    EXPECT_EQ(session->GetDiagnostics().frame, 1u);
 }
 
 namespace {
@@ -325,19 +390,72 @@ public:
         diagnostics_.strict_mode = true;
     }
 
+    enum class StepFaultMode {
+        None,
+        ShardLocal,
+        BatchGlobal,
+        UnclassifiedStdException,
+        UnknownNonStdException,
+        SilentInvalidation,
+        ShardLocalWithValidEndpoint,
+        ShardLocalWithThrowingDiagnostics,
+    };
+
     void StepDevice(std::uint32_t steps) override {
         ++step_calls;
-        if (fail_step) {
+        if (fail_step || step_fault_mode != StepFaultMode::None) {
+            const StepFaultMode mode =
+                    step_fault_mode != StepFaultMode::None
+                            ? step_fault_mode
+                            : StepFaultMode::ShardLocal;
             fail_step = false;
-            valid = false;
-            diagnostics_.stage = gobot::IpcSolverPipelineStage::LineSearch;
-            diagnostics_.failure_kind = gobot::IpcSolverFailureKind::NewtonLimit;
+            step_fault_mode = StepFaultMode::None;
+            diagnostics_.stage = injected_failure_stage;
+            diagnostics_.failure_kind = injected_failure_kind;
             diagnostics_.newton_iterations = 48;
-            diagnostics_.newton_converged = false;
+            diagnostics_.newton_converged = injected_newton_converged;
+            diagnostics_.linear_system_converged =
+                    injected_linear_system_converged;
             diagnostics_.recovered = false;
             diagnostics_.failure_message =
-                    "injected NewtonLimit on shard " + std::to_string(id_);
-            throw std::runtime_error(diagnostics_.failure_message);
+                    injected_failure_message.empty()
+                            ? ("injected step failure on shard " +
+                               std::to_string(id_))
+                            : injected_failure_message;
+            switch (mode) {
+                case StepFaultMode::None:
+                    break;
+                case StepFaultMode::ShardLocal:
+                    valid = false;
+                    throw gobot::IpcBatchShardStepException(
+                            gobot::IpcBatchFailureScope::ShardLocal,
+                            diagnostics_.failure_message);
+                case StepFaultMode::BatchGlobal:
+                    valid = false;
+                    throw gobot::IpcBatchShardStepException(
+                            gobot::IpcBatchFailureScope::BatchGlobal,
+                            diagnostics_.failure_message);
+                case StepFaultMode::UnclassifiedStdException:
+                    valid = false;
+                    throw std::runtime_error(diagnostics_.failure_message);
+                case StepFaultMode::UnknownNonStdException:
+                    valid = false;
+                    throw 42;
+                case StepFaultMode::SilentInvalidation:
+                    valid = false;
+                    return;
+                case StepFaultMode::ShardLocalWithValidEndpoint:
+                    valid = true;
+                    throw gobot::IpcBatchShardStepException(
+                            gobot::IpcBatchFailureScope::ShardLocal,
+                            diagnostics_.failure_message);
+                case StepFaultMode::ShardLocalWithThrowingDiagnostics:
+                    valid = false;
+                    throw_on_diagnostics = true;
+                    throw gobot::IpcBatchShardStepException(
+                            gobot::IpcBatchFailureScope::ShardLocal,
+                            diagnostics_.failure_message);
+            }
         }
         frame += steps;
         diagnostics_.frame = frame;
@@ -352,6 +470,14 @@ public:
 
     void ResetDevice() override {
         ++reset_calls;
+        if (fail_reset_global) {
+            fail_reset_global = false;
+            valid = false;
+            throw gobot::IpcBatchShardStepException(
+                    gobot::IpcBatchFailureScope::BatchGlobal,
+                    "injected global CUDA reset failure on shard " +
+                            std::to_string(id_));
+        }
         if (fail_reset) {
             fail_reset = false;
             throw std::runtime_error(
@@ -360,6 +486,7 @@ public:
         frame = 0;
         checkpoint_frame.reset();
         valid = true;
+        throw_on_diagnostics = false;
         diagnostics_ = {};
         diagnostics_.frame = 0;
         diagnostics_.newton_converged = true;
@@ -446,6 +573,9 @@ public:
     bool IsValid() const override { return valid; }
 
     gobot::IpcBatchShardDiagnostics GetSolverDiagnostics() const override {
+        if (throw_on_diagnostics) {
+            throw std::runtime_error("injected diagnostics read failure");
+        }
         return diagnostics_;
     }
 
@@ -458,7 +588,17 @@ public:
     gobot::IpcBatchShardDiagnostics diagnostics_{};
 
     bool fail_step{false};
+    StepFaultMode step_fault_mode{StepFaultMode::None};
+    gobot::IpcSolverPipelineStage injected_failure_stage{
+            gobot::IpcSolverPipelineStage::LineSearch};
+    gobot::IpcSolverFailureKind injected_failure_kind{
+            gobot::IpcSolverFailureKind::NewtonLimit};
+    bool injected_newton_converged{false};
+    bool injected_linear_system_converged{true};
+    std::string injected_failure_message;
+    bool throw_on_diagnostics{false};
     bool fail_reset{false};
+    bool fail_reset_global{false};
     bool fail_capture{false};
     bool invalidate_on_capture_failure{false};
     bool fail_rewind{false};
@@ -515,9 +655,14 @@ TEST(TestIpcBatchShardCoordinator,
     EXPECT_EQ(coordinator.Frame(), 2u);
     EXPECT_EQ(coordinator.LastSolverDiagnostics().failure_kind,
               gobot::IpcSolverFailureKind::NewtonLimit);
+    EXPECT_EQ(coordinator.FailureScope(),
+              gobot::IpcBatchFailureScope::ShardLocal);
     EXPECT_EQ(shards[0].frame, 3u);
     EXPECT_EQ(shards[1].frame, 2u);
-    EXPECT_EQ(shards[2].frame, 2u);
+    EXPECT_EQ(shards[2].frame, 3u);
+    EXPECT_TRUE(coordinator.ShardState(0).outputs_exported);
+    EXPECT_FALSE(coordinator.ShardState(1).outputs_exported);
+    EXPECT_TRUE(coordinator.ShardState(2).outputs_exported);
 
     const int shard0_steps_before = shards[0].step_calls;
     EXPECT_THROW(coordinator.Step(1), std::runtime_error);
@@ -830,4 +975,404 @@ TEST(TestIpcBatchShardCoordinator,
               gobot::IpcBatchTransactionState::NeedsReset);
     flag_coord.Reset();
     EXPECT_TRUE(flag_coord.IsValid());
+}
+
+TEST(TestIpcBatchShardCoordinator,
+     local_step_failure_without_checkpoint_isolates_and_selectively_recovers) {
+    std::vector<FaultInjectingShardEndpoint> shards;
+    shards.emplace_back(0);
+    shards.emplace_back(1);
+    shards.emplace_back(2);
+    auto coordinator = MakeCoordinator(shards);
+
+    coordinator.Step(2);
+    shards[1].fail_step = true;
+    EXPECT_THROW(coordinator.Step(1), std::runtime_error);
+    EXPECT_FALSE(coordinator.IsValid());
+    EXPECT_EQ(coordinator.TransactionState(),
+              gobot::IpcBatchTransactionState::StepFailedResetOnly);
+    EXPECT_EQ(coordinator.FailureScope(),
+              gobot::IpcBatchFailureScope::ShardLocal);
+    EXPECT_EQ(coordinator.FailingShardIndex(), 1u);
+    EXPECT_EQ(coordinator.FailingShardIndices(),
+              (std::vector<std::size_t>{1u}));
+
+    // Healthy shards 0 and 2 completed stepping and exported outputs.
+    EXPECT_EQ(coordinator.ShardState(0).frame, 3u);
+    EXPECT_EQ(coordinator.ShardState(0).status,
+              gobot::IpcBatchShardStatus::Healthy);
+    EXPECT_TRUE(coordinator.ShardState(0).outputs_exported);
+    EXPECT_TRUE(coordinator.IsShardValid(0));
+
+    EXPECT_EQ(coordinator.ShardState(1).frame, 2u);
+    EXPECT_EQ(coordinator.ShardState(1).status,
+              gobot::IpcBatchShardStatus::StepFailedResetOnly);
+    EXPECT_EQ(coordinator.ShardState(1).failure_scope,
+              gobot::IpcBatchFailureScope::ShardLocal);
+    EXPECT_FALSE(coordinator.ShardState(1).outputs_exported);
+    EXPECT_FALSE(coordinator.IsShardValid(1));
+
+    EXPECT_EQ(coordinator.ShardState(2).frame, 3u);
+    EXPECT_EQ(coordinator.ShardState(2).status,
+              gobot::IpcBatchShardStatus::Healthy);
+    EXPECT_TRUE(coordinator.ShardState(2).outputs_exported);
+    EXPECT_TRUE(coordinator.IsShardValid(2));
+
+    // Empty reset and resetting only a healthy shard must NOT clear shard 1's fault.
+    const std::vector<std::size_t> empty_indices{};
+    coordinator.ResetShards(empty_indices);
+    EXPECT_FALSE(coordinator.IsValid());
+    EXPECT_EQ(coordinator.FailingShardIndex(), 1u);
+
+    const std::vector<std::size_t> shard0_only{0u};
+    coordinator.ResetShards(shard0_only);
+    EXPECT_EQ(coordinator.ShardState(0).frame, 0u);
+    EXPECT_FALSE(coordinator.IsValid());
+    EXPECT_EQ(coordinator.FailingShardIndex(), 1u);
+    EXPECT_EQ(coordinator.FailingShardIndices(),
+              (std::vector<std::size_t>{1u}));
+    const int shard2_steps_before = shards[2].step_calls;
+    EXPECT_THROW(coordinator.Step(1), std::runtime_error);
+    EXPECT_EQ(shards[2].step_calls, shard2_steps_before);
+
+    // Resetting the faulted shard clears the batch fault latch while preserving
+    // heterogeneous frames [0, 0, 3].
+    const std::vector<std::size_t> shard1_only{1u};
+    coordinator.ResetShards(shard1_only);
+    EXPECT_TRUE(coordinator.IsValid());
+    EXPECT_EQ(coordinator.TransactionState(),
+              gobot::IpcBatchTransactionState::Healthy);
+    EXPECT_EQ(coordinator.FailureScope(), gobot::IpcBatchFailureScope::None);
+    EXPECT_EQ(coordinator.FailingShardIndex(),
+              gobot::IpcBatchShardCoordinator::kNoFailingShard);
+    EXPECT_EQ(coordinator.ShardState(0).frame, 0u);
+    EXPECT_EQ(coordinator.ShardState(1).frame, 0u);
+    EXPECT_EQ(coordinator.ShardState(2).frame, 3u);
+    EXPECT_EQ(coordinator.Frame(), 3u);
+
+    coordinator.Step(1);
+    EXPECT_EQ(coordinator.ShardState(0).frame, 1u);
+    EXPECT_EQ(coordinator.ShardState(1).frame, 1u);
+    EXPECT_EQ(coordinator.ShardState(2).frame, 4u);
+    EXPECT_EQ(coordinator.Frame(), 4u);
+}
+
+TEST(TestIpcBatchShardCoordinator,
+     multi_shard_local_failures_report_all_and_rewind_heterogeneous_frames) {
+    std::vector<FaultInjectingShardEndpoint> shards;
+    shards.emplace_back(0);
+    shards.emplace_back(1);
+    shards.emplace_back(2);
+    auto coordinator = MakeCoordinator(shards);
+
+    // Produce heterogeneous shard frames [5, 0, 2].
+    coordinator.Step(3);
+    const std::vector<std::size_t> reset_2{2u};
+    coordinator.ResetShards(reset_2);
+    coordinator.Step(2);
+    const std::vector<std::size_t> reset_1{1u};
+    coordinator.ResetShards(reset_1);
+    ASSERT_EQ(coordinator.ShardState(0).frame, 5u);
+    ASSERT_EQ(coordinator.ShardState(1).frame, 0u);
+    ASSERT_EQ(coordinator.ShardState(2).frame, 2u);
+    ASSERT_EQ(coordinator.Frame(), 5u);
+
+    coordinator.CaptureCheckpoint();
+    shards[0].fail_step = true;
+    shards[0].injected_failure_kind =
+            gobot::IpcSolverFailureKind::LineSearchLimit;
+    shards[2].fail_step = true;
+    shards[2].injected_failure_kind =
+            gobot::IpcSolverFailureKind::LinearSystemLimit;
+    shards[2].injected_linear_system_converged = false;
+
+    EXPECT_THROW(coordinator.Step(1), std::runtime_error);
+    EXPECT_FALSE(coordinator.IsValid());
+    EXPECT_EQ(coordinator.TransactionState(),
+              gobot::IpcBatchTransactionState::StepFailedRewindable);
+    EXPECT_EQ(coordinator.FailureScope(),
+              gobot::IpcBatchFailureScope::ShardLocal);
+    EXPECT_EQ(coordinator.FailingShardIndex(), 0u);
+    EXPECT_EQ(coordinator.FailingShardIndices(),
+              (std::vector<std::size_t>{0u, 2u}));
+    EXPECT_EQ(coordinator.Frame(), 5u);
+    EXPECT_FALSE(coordinator.ShardState(0).outputs_exported);
+    EXPECT_TRUE(coordinator.ShardState(1).outputs_exported);
+    EXPECT_EQ(coordinator.ShardState(1).frame, 1u);
+    EXPECT_FALSE(coordinator.ShardState(2).outputs_exported);
+
+    coordinator.RewindCheckpoint();
+    EXPECT_TRUE(coordinator.IsValid());
+    EXPECT_EQ(coordinator.FailureScope(), gobot::IpcBatchFailureScope::None);
+    EXPECT_EQ(coordinator.ShardState(0).frame, 5u);
+    EXPECT_EQ(coordinator.ShardState(1).frame, 0u);
+    EXPECT_EQ(coordinator.ShardState(2).frame, 2u);
+    EXPECT_TRUE(coordinator.ShardState(0).outputs_exported);
+    EXPECT_TRUE(coordinator.ShardState(1).outputs_exported);
+    EXPECT_TRUE(coordinator.ShardState(2).outputs_exported);
+    coordinator.CommitCheckpoint();
+
+    // Non-monotonic aggregate frame after resetting highest-frame shard.
+    const std::vector<std::size_t> reset_0{0u};
+    coordinator.ResetShards(reset_0);
+    EXPECT_EQ(coordinator.ShardState(0).frame, 0u);
+    EXPECT_EQ(coordinator.ShardState(2).frame, 2u);
+    EXPECT_EQ(coordinator.Frame(), 2u);
+}
+
+TEST(TestIpcBatchShardCoordinator,
+     global_and_unclassified_step_failures_stop_immediately_and_escalate_all) {
+    auto verify_escalation = [](auto configure_shard1, bool with_checkpoint) {
+        std::vector<FaultInjectingShardEndpoint> shards;
+        shards.emplace_back(0);
+        shards.emplace_back(1);
+        shards.emplace_back(2);
+        auto coordinator = MakeCoordinator(shards);
+        coordinator.Step(1);
+        if (with_checkpoint) {
+            coordinator.CaptureCheckpoint();
+        }
+        const int shard2_steps_before = shards[2].step_calls;
+        configure_shard1(shards[1]);
+
+        EXPECT_ANY_THROW(coordinator.Step(1));
+        // Must stop immediately after shard 1 without touching shard 2.
+        EXPECT_EQ(shards[2].step_calls, shard2_steps_before);
+        EXPECT_FALSE(coordinator.IsValid());
+        EXPECT_FALSE(coordinator.CheckpointActive());
+        EXPECT_EQ(coordinator.TransactionState(),
+                  gobot::IpcBatchTransactionState::NeedsReset);
+        EXPECT_EQ(coordinator.FailureScope(),
+                  gobot::IpcBatchFailureScope::BatchGlobal);
+        EXPECT_EQ(coordinator.FailingShardIndex(), 1u);
+        EXPECT_EQ(coordinator.FailingShardIndices(),
+                  (std::vector<std::size_t>{0u, 1u, 2u}));
+        for (std::size_t i = 0; i < 3; ++i) {
+            EXPECT_EQ(coordinator.ShardState(i).status,
+                      gobot::IpcBatchShardStatus::NeedsReset);
+            EXPECT_EQ(coordinator.ShardState(i).failure_scope,
+                      gobot::IpcBatchFailureScope::BatchGlobal);
+            EXPECT_FALSE(coordinator.ShardState(i).outputs_exported);
+            EXPECT_FALSE(coordinator.IsShardValid(i));
+        }
+
+        // Resetting only shard 1 must NOT unlock the batch after global escalation.
+        const std::vector<std::size_t> reset_1{1u};
+        coordinator.ResetShards(reset_1);
+        EXPECT_FALSE(coordinator.IsValid());
+        EXPECT_EQ(coordinator.FailingShardIndices(),
+                  (std::vector<std::size_t>{0u, 2u}));
+        EXPECT_THROW(coordinator.Step(1), std::runtime_error);
+
+        // Full reset (or resetting remaining shards) restores healthy operation.
+        coordinator.Reset();
+        EXPECT_TRUE(coordinator.IsValid());
+        EXPECT_EQ(coordinator.FailureScope(),
+                  gobot::IpcBatchFailureScope::None);
+        coordinator.Step(1);
+        EXPECT_EQ(coordinator.Frame(), 1u);
+    };
+
+    // 1. Explicit BatchGlobal (CUDA/device/sync/buffer error), with and without checkpoint.
+    for (bool with_cp : {false, true}) {
+        verify_escalation(
+                [](FaultInjectingShardEndpoint& s) {
+                    s.step_fault_mode =
+                            FaultInjectingShardEndpoint::StepFaultMode::BatchGlobal;
+                    s.injected_failure_message = "CUDA illegal memory access";
+                },
+                with_cp);
+    }
+
+    // 2. Plain std::runtime_error (unclassified), even with NewtonLimit diagnostics.
+    verify_escalation(
+            [](FaultInjectingShardEndpoint& s) {
+                s.step_fault_mode = FaultInjectingShardEndpoint::StepFaultMode::
+                        UnclassifiedStdException;
+                s.injected_failure_kind =
+                        gobot::IpcSolverFailureKind::NewtonLimit;
+            },
+            false);
+
+    // 3. Unknown non-std::exception.
+    verify_escalation(
+            [](FaultInjectingShardEndpoint& s) {
+                s.step_fault_mode = FaultInjectingShardEndpoint::StepFaultMode::
+                        UnknownNonStdException;
+            },
+            false);
+
+    // 4. Silent invalidation without exception.
+    verify_escalation(
+            [](FaultInjectingShardEndpoint& s) {
+                s.step_fault_mode = FaultInjectingShardEndpoint::StepFaultMode::
+                        SilentInvalidation;
+            },
+            false);
+
+    // 5. Untrusted diagnostics: NonFinite / Unexpected / None / CUDA message marker /
+    // contradictory valid endpoint / contradictory converged flags / throwing diagnostics.
+    for (gobot::IpcSolverFailureKind non_isolable :
+         {gobot::IpcSolverFailureKind::None,
+          gobot::IpcSolverFailureKind::NonFinite,
+          gobot::IpcSolverFailureKind::Unexpected}) {
+        verify_escalation(
+                [non_isolable](FaultInjectingShardEndpoint& s) {
+                    s.step_fault_mode = FaultInjectingShardEndpoint::
+                            StepFaultMode::ShardLocal;
+                    s.injected_failure_kind = non_isolable;
+                },
+                false);
+    }
+    verify_escalation(
+            [](FaultInjectingShardEndpoint& s) {
+                s.step_fault_mode =
+                        FaultInjectingShardEndpoint::StepFaultMode::ShardLocal;
+                s.injected_failure_kind =
+                        gobot::IpcSolverFailureKind::LinearSystemBreakdown;
+                s.injected_linear_system_converged = false;
+                s.injected_failure_message = "CUDA out of memory during PCG";
+            },
+            false);
+    verify_escalation(
+            [](FaultInjectingShardEndpoint& s) {
+                s.step_fault_mode = FaultInjectingShardEndpoint::StepFaultMode::
+                        ShardLocalWithValidEndpoint;
+            },
+            false);
+    verify_escalation(
+            [](FaultInjectingShardEndpoint& s) {
+                s.step_fault_mode =
+                        FaultInjectingShardEndpoint::StepFaultMode::ShardLocal;
+                s.injected_newton_converged = true;
+                s.injected_linear_system_converged = true;
+            },
+            false);
+    verify_escalation(
+            [](FaultInjectingShardEndpoint& s) {
+                s.step_fault_mode = FaultInjectingShardEndpoint::StepFaultMode::
+                        ShardLocalWithThrowingDiagnostics;
+            },
+            false);
+
+    // 6. Mixed step: shard 0 fails ShardLocal, shard 1 fails BatchGlobal ->
+    // stops before shard 2 and escalates ALL shards.
+    {
+        std::vector<FaultInjectingShardEndpoint> shards;
+        shards.emplace_back(0);
+        shards.emplace_back(1);
+        shards.emplace_back(2);
+        auto coordinator = MakeCoordinator(shards);
+        shards[0].fail_step = true;
+        shards[1].step_fault_mode =
+                FaultInjectingShardEndpoint::StepFaultMode::BatchGlobal;
+        shards[1].injected_failure_message = "CUDA sync error on shard 1";
+        EXPECT_THROW(coordinator.Step(1), std::runtime_error);
+        EXPECT_EQ(shards[2].step_calls, 0);
+        EXPECT_EQ(coordinator.FailureScope(),
+                  gobot::IpcBatchFailureScope::BatchGlobal);
+        EXPECT_EQ(coordinator.FailingShardIndices(),
+                  (std::vector<std::size_t>{0u, 1u, 2u}));
+        for (std::size_t i = 0; i < 3; ++i) {
+            EXPECT_FALSE(coordinator.ShardState(i).outputs_exported);
+        }
+    }
+}
+
+TEST(TestIpcBatchShardCoordinator,
+     partial_reset_guards_and_mid_reset_failure_semantics) {
+    std::vector<FaultInjectingShardEndpoint> shards;
+    shards.emplace_back(0);
+    shards.emplace_back(1);
+    shards.emplace_back(2);
+    auto coordinator = MakeCoordinator(shards);
+
+    coordinator.Step(3);
+    // Out-of-range and duplicate indices fail atomically with zero side effects.
+    const std::vector<std::size_t> out_of_range{3u};
+    const std::vector<std::size_t> duplicate{1u, 1u};
+    EXPECT_THROW(coordinator.ResetShards(out_of_range), std::invalid_argument);
+    EXPECT_THROW(coordinator.ResetShards(duplicate), std::invalid_argument);
+    EXPECT_TRUE(coordinator.IsValid());
+    EXPECT_EQ(shards[0].reset_calls, 0);
+    EXPECT_EQ(shards[1].reset_calls, 0);
+    EXPECT_EQ(shards[2].reset_calls, 0);
+
+    // Active checkpoint rejects proper subset reset, allows full reset.
+    coordinator.CaptureCheckpoint();
+    const std::vector<std::size_t> subset{1u};
+    EXPECT_THROW(coordinator.ResetShards(subset), std::runtime_error);
+    EXPECT_TRUE(coordinator.CheckpointActive());
+    EXPECT_TRUE(coordinator.IsValid());
+    const std::vector<std::size_t> all_shards{0u, 1u, 2u};
+    coordinator.ResetShards(all_shards);
+    EXPECT_FALSE(coordinator.CheckpointActive());
+    EXPECT_EQ(coordinator.Frame(), 0u);
+
+    // Mid-reset local failure on {1, 2}: shard 0 untouched, shard 1 truthfully
+    // reset to frame 0, shard 2 latched NeedsReset and blocks Step().
+    coordinator.Step(4);
+    shards[2].fail_reset = true;
+    const std::vector<std::size_t> reset_1_2{1u, 2u};
+    EXPECT_THROW(coordinator.ResetShards(reset_1_2), std::runtime_error);
+    EXPECT_FALSE(coordinator.IsValid());
+    EXPECT_EQ(coordinator.TransactionState(),
+              gobot::IpcBatchTransactionState::NeedsReset);
+    EXPECT_EQ(coordinator.FailureScope(),
+              gobot::IpcBatchFailureScope::ShardLocal);
+    EXPECT_EQ(coordinator.FailingShardIndex(), 2u);
+    EXPECT_EQ(coordinator.FailingShardIndices(),
+              (std::vector<std::size_t>{2u}));
+    EXPECT_EQ(coordinator.ShardState(0).frame, 4u);
+    EXPECT_EQ(coordinator.ShardState(0).status,
+              gobot::IpcBatchShardStatus::Healthy);
+    EXPECT_EQ(coordinator.ShardState(1).frame, 0u);
+    EXPECT_EQ(coordinator.ShardState(1).status,
+              gobot::IpcBatchShardStatus::Healthy);
+    EXPECT_EQ(coordinator.ShardState(2).frame, 4u);
+    EXPECT_EQ(coordinator.ShardState(2).status,
+              gobot::IpcBatchShardStatus::NeedsReset);
+    EXPECT_FALSE(coordinator.ShardState(2).outputs_exported);
+    EXPECT_THROW(coordinator.Step(1), std::runtime_error);
+
+    const std::vector<std::size_t> reset_2{2u};
+    coordinator.ResetShards(reset_2);
+    EXPECT_TRUE(coordinator.IsValid());
+    EXPECT_EQ(coordinator.ShardState(0).frame, 4u);
+    EXPECT_EQ(coordinator.ShardState(1).frame, 0u);
+    EXPECT_EQ(coordinator.ShardState(2).frame, 0u);
+
+    // Mid-reset BatchGlobal failure escalates ALL shards.
+    shards[2].fail_reset_global = true;
+    EXPECT_THROW(coordinator.ResetShards(reset_1_2), std::runtime_error);
+    EXPECT_FALSE(coordinator.IsValid());
+    EXPECT_EQ(coordinator.FailureScope(),
+              gobot::IpcBatchFailureScope::BatchGlobal);
+    EXPECT_EQ(coordinator.FailingShardIndices(),
+              (std::vector<std::size_t>{0u, 1u, 2u}));
+    for (std::size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(coordinator.ShardState(i).status,
+                  gobot::IpcBatchShardStatus::NeedsReset);
+        EXPECT_FALSE(coordinator.ShardState(i).outputs_exported);
+    }
+    coordinator.Reset();
+    EXPECT_TRUE(coordinator.IsValid());
+
+    // Full reset failing mid-way while checkpoint active marks remaining
+    // unvisited shards NeedsReset so no dangling checkpoint slot survives.
+    coordinator.Step(2);
+    coordinator.CaptureCheckpoint();
+    shards[1].fail_reset = true;
+    EXPECT_THROW(coordinator.Reset(), std::runtime_error);
+    EXPECT_FALSE(coordinator.CheckpointActive());
+    EXPECT_FALSE(coordinator.IsValid());
+    EXPECT_EQ(coordinator.ShardState(0).status,
+              gobot::IpcBatchShardStatus::Healthy);
+    EXPECT_EQ(coordinator.ShardState(1).status,
+              gobot::IpcBatchShardStatus::NeedsReset);
+    EXPECT_EQ(coordinator.ShardState(2).status,
+              gobot::IpcBatchShardStatus::NeedsReset);
+    EXPECT_THROW(coordinator.CaptureCheckpoint(), std::runtime_error);
+    coordinator.Reset();
+    EXPECT_TRUE(coordinator.IsValid());
 }

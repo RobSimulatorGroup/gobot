@@ -137,6 +137,89 @@ py::dict DiagnosticsToPython(const IpcSolverDiagnostics& diagnostics) {
     return result;
 }
 
+const char* ShardStatusToString(IpcBatchShardStatus status) {
+    switch (status) {
+        case IpcBatchShardStatus::Healthy:
+            return "healthy";
+        case IpcBatchShardStatus::StepFailedRewindable:
+            return "step_failed_rewindable";
+        case IpcBatchShardStatus::StepFailedResetOnly:
+            return "step_failed_reset_only";
+        case IpcBatchShardStatus::NeedsReset:
+            return "needs_reset";
+        case IpcBatchShardStatus::NeedsConfigRepair:
+            return "needs_config_repair";
+    }
+    return "unknown";
+}
+
+const char* FailureScopeToString(IpcBatchFailureScope scope) {
+    switch (scope) {
+        case IpcBatchFailureScope::None:
+            return "none";
+        case IpcBatchFailureScope::ShardLocal:
+            return "shard_local";
+        case IpcBatchFailureScope::BatchGlobal:
+            return "batch_global";
+    }
+    return "batch_global";
+}
+
+py::dict ShardDiagnosticsToPython(
+        const IpcBatchSolverShardDiagnosticsInfo& diagnostics) {
+    py::dict result;
+    result["shard_index"] = diagnostics.shard_index;
+    result["frame"] = diagnostics.frame;
+    result["deformable_contact_force_frame"] =
+            diagnostics.deformable_contact_force_frame;
+    result["status"] = ShardStatusToString(diagnostics.status);
+    result["failure_scope"] = FailureScopeToString(diagnostics.failure_scope);
+    result["solver_stage"] =
+            static_cast<std::uint32_t>(diagnostics.solver_stage);
+    result["solver_failure"] =
+            static_cast<std::uint32_t>(diagnostics.solver_failure);
+    result["newton_iterations"] = diagnostics.newton_iterations;
+    result["line_search_iterations_total"] =
+            diagnostics.line_search_iterations_total;
+    result["line_search_iterations_max"] =
+            diagnostics.line_search_iterations_max;
+    result["pcg_iterations_total"] = diagnostics.pcg_iterations_total;
+    result["pcg_iterations_max"] = diagnostics.pcg_iterations_max;
+    result["pcg_iterations_last"] = diagnostics.pcg_iterations_last;
+    result["pcg_relative_residual"] = diagnostics.pcg_relative_residual;
+    result["minimum_step_length"] = diagnostics.minimum_step_length;
+    result["solver_failure_message"] = diagnostics.solver_failure_message;
+    result["newton_converged"] = diagnostics.newton_converged;
+    result["linear_system_converged"] = diagnostics.linear_system_converged;
+    result["strict_convergence"] = diagnostics.strict_convergence;
+    result["recovered"] = diagnostics.recovered;
+    result["outputs_exported"] = diagnostics.outputs_exported;
+    result["valid"] = diagnostics.valid;
+    return result;
+}
+
+std::size_t ParseNonNegativeIndex(const py::handle& item,
+                                  const char* description) {
+    if (py::isinstance<py::bool_>(item)) {
+        throw py::value_error(
+                std::string(description) + " must be a non-negative integer");
+    }
+    PyObject* index_obj = PyNumber_Index(item.ptr());
+    if (index_obj == nullptr) {
+        PyErr_Clear();
+        throw py::type_error(
+                std::string(description) + " must be an integer");
+    }
+    py::object owned = py::reinterpret_steal<py::object>(index_obj);
+    const unsigned long long value = PyLong_AsUnsignedLongLong(owned.ptr());
+    if (PyErr_Occurred() != nullptr) {
+        PyErr_Clear();
+        throw py::value_error(
+                std::string(description) + " must be a non-negative integer");
+    }
+    return static_cast<std::size_t>(value);
+}
+
 py::dict DiagnosticsToPython(const IpcBatchSolverDiagnostics& diagnostics) {
     py::dict result;
     result["provider_name"] = diagnostics.provider_name;
@@ -198,6 +281,7 @@ py::dict DiagnosticsToPython(const IpcBatchSolverDiagnostics& diagnostics) {
     result["strict_convergence"] = diagnostics.strict_convergence;
     result["recovered"] = diagnostics.recovered;
     result["valid"] = diagnostics.valid;
+    result["failure_scope"] = FailureScopeToString(diagnostics.failure_scope);
     return result;
 }
 
@@ -465,6 +549,82 @@ public:
         }
     }
 
+    void ResetShards(const py::object& shard_indices_obj) {
+        if (py::isinstance<py::str>(shard_indices_obj) ||
+            py::isinstance<py::bytes>(shard_indices_obj) ||
+            py::isinstance<py::bytearray>(shard_indices_obj) ||
+            PySequence_Check(shard_indices_obj.ptr()) == 0) {
+            throw py::type_error(
+                    "IPC batch shard_indices must be a sequence of integers");
+        }
+        const py::sequence seq =
+                py::reinterpret_borrow<py::sequence>(shard_indices_obj);
+        auto& session = RequireSession();
+        const std::size_t shard_count = session.GetDiagnostics().shard_count;
+        std::vector<std::size_t> indices;
+        indices.reserve(py::len(seq));
+        std::vector<bool> seen(shard_count, false);
+        for (const py::handle item : seq) {
+            const std::size_t index =
+                    ParseNonNegativeIndex(item, "IPC batch shard index");
+            if (index >= shard_count) {
+                throw py::value_error(
+                        "IPC batch reset shard index is out of range");
+            }
+            if (seen[index]) {
+                throw py::value_error(
+                        "IPC batch reset shard indices must be unique");
+            }
+            seen[index] = true;
+            indices.push_back(index);
+        }
+        bool success = false;
+        {
+            py::gil_scoped_release release;
+            success = session.ResetShards(indices);
+        }
+        if (!success) {
+            throw std::runtime_error(session.GetLastError());
+        }
+    }
+
+    py::dict ShardDiagnostics(const py::object& shard_index_obj) const {
+        const std::size_t shard_index =
+                ParseNonNegativeIndex(shard_index_obj, "IPC batch shard index");
+        const auto& session = RequireSession();
+        if (shard_index >= session.GetDiagnostics().shard_count) {
+            throw py::value_error("IPC batch shard index is out of range");
+        }
+        IpcBatchSolverShardDiagnosticsInfo info;
+        std::string error;
+        if (!session.GetShardDiagnostics(shard_index, &info, &error)) {
+            throw std::runtime_error(
+                    error.empty()
+                            ? "IPC batch solver could not retrieve shard "
+                              "diagnostics"
+                            : error);
+        }
+        return ShardDiagnosticsToPython(info);
+    }
+
+    py::tuple AllShardDiagnostics() const {
+        const auto& session = RequireSession();
+        std::vector<IpcBatchSolverShardDiagnosticsInfo> items;
+        std::string error;
+        if (!session.GetAllShardDiagnostics(&items, &error)) {
+            throw std::runtime_error(
+                    error.empty()
+                            ? "IPC batch solver could not retrieve shard "
+                              "diagnostics"
+                            : error);
+        }
+        py::tuple result(items.size());
+        for (std::size_t index = 0; index < items.size(); ++index) {
+            result[index] = ShardDiagnosticsToPython(items[index]);
+        }
+        return result;
+    }
+
     void CaptureCheckpoint() {
         bool success = false;
         {
@@ -632,6 +792,13 @@ void RegisterManualIpcSolverBindings(py::module_& module) {
             .def("step", &PyIpcBatchSolverSession::Step,
                  py::arg("steps") = 1)
             .def("reset", &PyIpcBatchSolverSession::Reset)
+            .def("reset_shards", &PyIpcBatchSolverSession::ResetShards,
+                 py::arg("shard_indices"))
+            .def("shard_diagnostics",
+                 &PyIpcBatchSolverSession::ShardDiagnostics,
+                 py::arg("shard_index"))
+            .def("all_shard_diagnostics",
+                 &PyIpcBatchSolverSession::AllShardDiagnostics)
             .def("capture_checkpoint",
                  &PyIpcBatchSolverSession::CaptureCheckpoint)
             .def("rewind_checkpoint",

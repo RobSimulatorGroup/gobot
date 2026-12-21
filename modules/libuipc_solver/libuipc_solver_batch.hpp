@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,7 @@ public:
     void BindDeviceBuffers(const IpcBatchSolverModuleBuffers& buffers);
     void Step(std::uint32_t steps);
     void Reset();
+    void ResetShards(std::span<const std::size_t> shard_indices);
     void CaptureCheckpoint();
     void RewindCheckpoint();
     void CommitCheckpoint();
@@ -44,6 +46,12 @@ public:
     std::size_t FailingShardIndex() const {
         return coordinator_.FailingShardIndex();
     }
+    IpcBatchFailureScope FailureScope() const {
+        return coordinator_.FailureScope();
+    }
+    void FillShardDiagnostics(
+            std::size_t shard_index,
+            IpcBatchSolverShardDiagnostics* diagnostics) const;
 
     const std::vector<BodyRecord>& DeformableBodies() const {
         return deformable_bodies_;

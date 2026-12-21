@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <exception>
 #include <ranges>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -300,6 +301,21 @@ bool BatchResetFull(void* session, char* error, std::size_t error_size) {
                  [&] { CastBatch(session)->Reset(); });
 }
 
+bool BatchResetShards(void* session,
+                      const std::size_t* shard_indices,
+                      std::size_t shard_index_count,
+                      char* error,
+                      std::size_t error_size) {
+    return Guard(error, error_size, [&] {
+        if (shard_index_count != 0 && shard_indices == nullptr) {
+            throw std::runtime_error(
+                    "libuipc batch reset shard indices pointer is null");
+        }
+        CastBatch(session)->ResetShards(
+                std::span<const std::size_t>{shard_indices, shard_index_count});
+    });
+}
+
 bool BatchCaptureCheckpoint(void* session,
                             char* error,
                             std::size_t error_size) {
@@ -463,7 +479,18 @@ bool BatchDiagnostics(void* session,
         result.strict_convergence = solver.strict_mode;
         result.recovered = solver.recovered;
         result.valid = value->IsValid();
+        result.failure_scope = value->FailureScope();
         *diagnostics = result;
+    });
+}
+
+bool BatchShardDiagnostics(void* session,
+                           std::size_t shard_index,
+                           IpcBatchSolverShardDiagnostics* diagnostics,
+                           char* error,
+                           std::size_t error_size) {
+    return Guard(error, error_size, [&] {
+        CastBatch(session)->FillShardDiagnostics(shard_index, diagnostics);
     });
 }
 
@@ -506,7 +533,9 @@ const IpcBatchSolverModuleApi kBatchApi{
         &BatchDeformableBodyInfo,
         &BatchAffineBodyCount,
         &BatchAffineBodyInfo,
-        &BatchDiagnostics};
+        &BatchDiagnostics,
+        &BatchResetShards,
+        &BatchShardDiagnostics};
 
 }  // namespace
 

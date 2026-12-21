@@ -6,6 +6,7 @@
 #include "libuipc_solver_session.hpp"
 
 #include "device_coupling_workspace.hpp"
+#include "gobot/physics/ipc_batch_shard_coordinator.hpp"
 
 #include <uipc/backend/buffer_view.h>
 #include <uipc/builtin/attribute_name.h>
@@ -64,9 +65,10 @@ uipc::backend::BufferView DeviceView(
 void RequireCudaStatus(int result, std::string_view operation) {
     const auto status = static_cast<cudaError_t>(result);
     if (status != cudaSuccess) {
-        throw std::runtime_error(
+        throw IpcBatchShardStepException(
+                IpcBatchFailureScope::BatchGlobal,
                 std::string(operation) + ": " +
-                cudaGetErrorString(status));
+                        cudaGetErrorString(status));
     }
 }
 
@@ -158,64 +160,135 @@ void Session::BindDeviceBuffers(const IpcBatchSolverModuleBuffers& buffers) {
 
 void Session::StepDevice(std::uint32_t steps) {
     if (!device_buffers_bound_) {
-        throw std::runtime_error(
+        throw IpcBatchShardStepException(
+                IpcBatchFailureScope::BatchGlobal,
                 "libuipc batch device buffers are not bound");
     }
     if (steps == 0) {
-        throw std::runtime_error("libuipc step count must be positive");
+        throw IpcBatchShardStepException(
+                IpcBatchFailureScope::BatchGlobal,
+                "libuipc step count must be positive");
     }
     if (!world_->is_valid()) {
-        throw std::runtime_error(
+        throw IpcBatchShardStepException(
+                IpcBatchFailureScope::BatchGlobal,
                 "libuipc batch world is invalid; rewind checkpoint or reset "
                 "before stepping");
     }
-    ActivateDevice();
-    const auto start = SteadyClock::now();
-    last_target_staging_latency_ms_ = 0.0;
-    last_ipc_advance_latency_ms_ = 0.0;
-    last_reaction_export_latency_ms_ = 0.0;
-    last_state_sync_latency_ms_ = 0.0;
-    for (std::uint32_t index = 0; index < steps; ++index) {
-        const auto staging_start = SteadyClock::now();
-        device_workspace_->StageDeformableExternalForces(
-                static_cast<const double*>(
-                        device_buffers_.deformable_external_forces.data));
-        UploadAffineTargetsAndTwists();
-        last_target_staging_latency_ms_ +=
-                ElapsedMilliseconds(staging_start);
-        const auto advance_start = SteadyClock::now();
-        world_->advance();
-        last_ipc_advance_latency_ms_ +=
-                ElapsedMilliseconds(advance_start);
-        if (!world_->is_valid()) {
-            throw std::runtime_error(
-                    "libuipc batch world became invalid while stepping");
+    try {
+        ActivateDevice();
+        const auto start = SteadyClock::now();
+        last_target_staging_latency_ms_ = 0.0;
+        last_ipc_advance_latency_ms_ = 0.0;
+        last_reaction_export_latency_ms_ = 0.0;
+        last_state_sync_latency_ms_ = 0.0;
+        for (std::uint32_t index = 0; index < steps; ++index) {
+            const auto staging_start = SteadyClock::now();
+            device_workspace_->StageDeformableExternalForces(
+                    static_cast<const double*>(
+                            device_buffers_.deformable_external_forces.data));
+            UploadAffineTargetsAndTwists();
+            last_target_staging_latency_ms_ +=
+                    ElapsedMilliseconds(staging_start);
+            const auto advance_start = SteadyClock::now();
+            world_->advance();
+            last_ipc_advance_latency_ms_ +=
+                    ElapsedMilliseconds(advance_start);
+            if (!world_->is_valid()) {
+                // Only on the failure path: verify CUDA context/device status
+                // before classifying solver diagnostics as shard-local.
+                const cudaError_t sync_error = cudaDeviceSynchronize();
+                const cudaError_t last_error = cudaGetLastError();
+                if (sync_error != cudaSuccess || last_error != cudaSuccess) {
+                    const cudaError_t reported =
+                            sync_error != cudaSuccess ? sync_error : last_error;
+                    throw IpcBatchShardStepException(
+                            IpcBatchFailureScope::BatchGlobal,
+                            std::string("libuipc batch CUDA device failure "
+                                        "while stepping: ") +
+                                    cudaGetErrorString(reported));
+                }
+                const uipc::core::SolverDiagnostics diag =
+                        GetSolverDiagnostics();
+                const auto kind =
+                        static_cast<IpcSolverFailureKind>(diag.failure_kind);
+                const bool local_solver_failure =
+                        IsIsolableSolverFailure(kind, diag.failure_message) &&
+                        (!diag.newton_converged ||
+                         !diag.linear_system_converged);
+                throw IpcBatchShardStepException(
+                        local_solver_failure
+                                ? IpcBatchFailureScope::ShardLocal
+                                : IpcBatchFailureScope::BatchGlobal,
+                        "libuipc batch world became invalid while stepping");
+            }
         }
+        frame_ = world_->frame();
+        WriteDeviceState(output_flags_);
+        RequireCudaStatus(
+                cudaGetLastError(),
+                "verifying libuipc CUDA state after device state export");
+        if (!world_->is_valid()) {
+            throw IpcBatchShardStepException(
+                    IpcBatchFailureScope::BatchGlobal,
+                    "libuipc batch world became invalid during state export");
+        }
+        last_step_latency_ms_ = ElapsedMilliseconds(start);
+    } catch (const IpcBatchShardStepException&) {
+        throw;
+    } catch (const std::exception& error) {
+        throw IpcBatchShardStepException(
+                IpcBatchFailureScope::BatchGlobal, error.what());
     }
-    frame_ = world_->frame();
-    WriteDeviceState(output_flags_);
-    last_step_latency_ms_ = ElapsedMilliseconds(start);
 }
 
 void Session::ResetDevice() {
     if (!device_buffers_bound_) {
-        throw std::runtime_error(
+        throw IpcBatchShardStepException(
+                IpcBatchFailureScope::BatchGlobal,
                 "libuipc batch device buffers are not bound");
     }
-    ActivateDevice();
-    checkpoint_frame_.reset();
-    checkpoint_affine_targets_.clear();
-    checkpoint_attachment_targets_.clear();
-    if (!initial_state_dumped_ || !world_->recover(0)) {
-        throw std::runtime_error(
-                "libuipc batch solver could not recover its initial state");
+    try {
+        ActivateDevice();
+        checkpoint_frame_.reset();
+        checkpoint_affine_targets_.clear();
+        checkpoint_attachment_targets_.clear();
+        if (!initial_state_dumped_ || !world_->recover(0)) {
+            throw std::runtime_error(
+                    "libuipc batch solver could not recover its initial state");
+        }
+        if (!world_->is_valid()) {
+            throw std::runtime_error(
+                    "libuipc batch solver remained invalid after recovering "
+                    "its initial state");
+        }
+        for (const auto& target : external_affine_targets_) {
+            target->value = target->initial;
+        }
+        attachment_target_transforms_ = initial_affine_transforms_;
+        contact_forces_current_ = false;
+        frame_ = world_->frame();
+        if (frame_ != 0) {
+            throw std::runtime_error(
+                    "libuipc batch solver recovered an invalid frame");
+        }
+        WriteDeviceState(IpcBatchSolverOutputAll);
+        RequireCudaStatus(
+                cudaGetLastError(),
+                "verifying libuipc CUDA state after shard reset");
+    } catch (const IpcBatchShardStepException&) {
+        throw;
+    } catch (const std::exception&) {
+        const cudaError_t cuda_error = cudaGetLastError();
+        if (cuda_error != cudaSuccess) {
+            throw IpcBatchShardStepException(
+                    IpcBatchFailureScope::BatchGlobal,
+                    std::string("libuipc batch CUDA failure during shard "
+                                "reset: ") +
+                            cudaGetErrorString(cuda_error));
+        }
+        throw;
     }
-    frame_ = world_->frame();
-    if (frame_ != 0) {
-        throw std::runtime_error(
-                "libuipc batch solver recovered an invalid frame");
-    }
-    WriteDeviceState(IpcBatchSolverOutputAll);
 }
 
 void Session::CaptureDeviceCheckpoint() {
