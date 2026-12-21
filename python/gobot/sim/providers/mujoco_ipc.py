@@ -1746,6 +1746,21 @@ class SolverCoupledProxy:
         else:
             self._last_rollback_error = detail
 
+    def _close_checkpoint_safely(
+        self, *, checkpoint_captured: bool
+    ) -> bool:
+        if not checkpoint_captured:
+            return False
+        try:
+            self.ipc_solver.commit_checkpoint()
+        except Exception as commit_error:
+            self._record_cleanup_error(
+                f"commit_checkpoint failed: {commit_error}"
+            )
+            self._phase = "Faulted"
+            return False
+        return True
+
     def _rollback_and_close_checkpoint_safely(
         self, *, checkpoint_captured: bool
     ) -> None:
@@ -1758,13 +1773,9 @@ class SolverCoupledProxy:
             self._record_cleanup_error(f"rewind failed: {rewind_error}")
             self._phase = "Faulted"
             return
-        try:
-            self.ipc_solver.commit_checkpoint()
-        except Exception as commit_error:
-            self._record_cleanup_error(
-                f"commit_checkpoint failed: {commit_error}"
-            )
-            self._phase = "Faulted"
+        if not self._close_checkpoint_safely(
+            checkpoint_captured=checkpoint_captured
+        ):
             return
         self._phase = "Idle"
 
@@ -1840,23 +1851,41 @@ class SolverCoupledProxy:
             if failure_kind == 5:
                 self._nonfinite_failure_count += 1
             self._last_retry_reason = str(first_error)
-            retry_rewind_failed = False
+            retry_setup_failed = False
             try:
                 self._rewind_transaction()
             except Exception as rewind_error:
-                retry_rewind_failed = True
+                retry_setup_failed = True
                 active_failure = True
-                self._last_failure_stage = "RewindCheckpoint"
+                self._last_failure_stage = failure_phase
                 self._last_failure_diagnostics = dict(diagnostics)
                 self._record_cleanup_error(
                     f"retry rewind failed: {rewind_error}"
                 )
                 self._phase = "Faulted"
+            if retry_setup_failed:
                 raise
+
             try:
                 self._phase = "SetRuntimeOptions"
                 self._set_runtime_solver_options(self._fallback_solver_options)
                 changed_runtime_options = True
+            except Exception as options_error:
+                retry_setup_failed = True
+                active_failure = True
+                self._last_failure_stage = failure_phase
+                self._last_failure_diagnostics = dict(diagnostics)
+                self._record_cleanup_error(
+                    f"retry fallback options failed: {options_error}"
+                )
+                self._close_checkpoint_safely(
+                    checkpoint_captured=checkpoint_captured
+                )
+                self._phase = "Faulted"
+            if retry_setup_failed:
+                raise
+
+            try:
                 self._solver_retry_count += 1
                 self._run_coupling_attempt(
                     actions,
@@ -1867,10 +1896,9 @@ class SolverCoupledProxy:
                 active_failure = True
                 self._last_failure_stage = self._phase
                 self._last_failure_diagnostics = self._ipc_diagnostics()
-                if not retry_rewind_failed:
-                    self._rollback_and_close_checkpoint_safely(
-                        checkpoint_captured=checkpoint_captured
-                    )
+                self._rollback_and_close_checkpoint_safely(
+                    checkpoint_captured=checkpoint_captured
+                )
                 raise
             self._guarded = True
             self._guard_clean_steps = 0
@@ -1879,11 +1907,15 @@ class SolverCoupledProxy:
                 try:
                     self._set_runtime_solver_options(self._base_solver_options)
                 except Exception as restore_error:
-                    self._record_cleanup_error(
-                        f"restore runtime options failed: {restore_error}"
-                    )
                     self._phase = "Faulted"
-                    if not active_failure:
+                    if active_failure:
+                        self._record_cleanup_error(
+                            f"restore runtime options failed: {restore_error}"
+                        )
+                    else:
+                        self._last_failure_stage = "SetRuntimeOptions"
+                        self._last_failure_diagnostics = self._ipc_diagnostics()
+                        self._last_rollback_succeeded = False
                         raise
 
         if checkpoint_captured:

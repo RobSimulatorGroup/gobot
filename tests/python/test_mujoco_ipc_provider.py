@@ -1655,6 +1655,189 @@ def test_solver_coupled_proxy_does_not_mask_primary_error_when_cleanup_fails() -
         provider.close()
 
 
+def test_solver_coupled_proxy_retry_setup_failures_preserve_primary_error() -> None:
+    artifact = _artifact()
+
+    for setup_mode in (
+        "retry_rewind",
+        "fallback_options_clean_commit",
+        "fallback_options_split_commit_fail",
+    ):
+        rigid = _FakeNewtonRigidSolver(artifact, 4)
+
+        class _RetrySetupFailIpc(_FakeAdaptiveIpcSolver):
+            def __init__(self, mode: str) -> None:
+                super().__init__(artifact, 4)
+                self._mode = mode
+                self.failures_remaining = 1
+                self._options_calls = 0
+                self._solver_diagnostics.update(
+                    {
+                        "valid": True,
+                        "recovered": False,
+                        "failing_shard_index": None,
+                        "solver_failure_message": "",
+                    }
+                )
+
+            def step(self, *, nsteps=1):
+                if self.failures_remaining:
+                    self.failures_remaining -= 1
+                    self._solver_diagnostics.update(
+                        {
+                            "valid": False,
+                            "recovered": False,
+                            "solver_failure": 2,
+                            "failing_shard_index": 1,
+                            "solver_failure_message": "primary solver failure",
+                            "newton_iterations": 48,
+                        }
+                    )
+                    raise RuntimeError("primary solver failure")
+                return super().step(nsteps=nsteps)
+
+            def rewind_checkpoint(self):
+                if self._mode == "retry_rewind":
+                    raise RuntimeError("secondary rewind failure")
+                result = super().rewind_checkpoint()
+                # Mirror libuipc do_apply_recover() cleaning live diagnostics.
+                self._solver_diagnostics.update(
+                    {
+                        "valid": True,
+                        "recovered": True,
+                        "solver_failure": 0,
+                        "failing_shard_index": None,
+                        "solver_failure_message": "",
+                        "newton_iterations": 0,
+                    }
+                )
+                return result
+
+            def set_runtime_solver_options(self, **kwargs):
+                self._options_calls += 1
+                # Call 1 is __init__ base options, call 2 is retry fallback options.
+                if (
+                    self._mode
+                    in (
+                        "fallback_options_clean_commit",
+                        "fallback_options_split_commit_fail",
+                    )
+                    and self._options_calls == 2
+                ):
+                    if self._mode == "fallback_options_split_commit_fail":
+                        self._solver_diagnostics["valid"] = False
+                    raise RuntimeError("fallback options failure")
+                return super().set_runtime_solver_options(**kwargs)
+
+            def commit_checkpoint(self):
+                if self._mode == "fallback_options_split_commit_fail":
+                    raise RuntimeError("commit blocked by split options")
+                return super().commit_checkpoint()
+
+        ipc = _RetrySetupFailIpc(setup_mode)
+        provider = MuJoCoIpcProvider(
+            artifact,
+            config=MuJoCoIpcConfig(
+                num_envs=4,
+                device="cpu",
+                environments_per_shard=2,
+                coupling_iterations=2,
+                convergence_policy=MuJoCoIpcConvergencePolicy(
+                    enabled=True, max_retries=1
+                ),
+                capture_mujoco_graphs=False,
+                capture_coupler_graphs=False,
+            ),
+            rigid_solver=rigid,
+            ipc_solver=ipc,
+        )
+
+        results = provider.advance_microstep(provider.fixed_time_step)
+        assert all(not item.completed and not item.state_valid for item in results)
+        assert all(item.failure_stage == "StepIpc" for item in results)
+        assert all("primary solver failure" in item.error for item in results)
+        assert all("rollback error:" in item.error for item in results)
+
+        diagnostics = provider.diagnostics
+        assert diagnostics["faulted"] is True
+        assert diagnostics["fault_reason"] == "primary solver failure"
+        assert diagnostics["coupler_phase"] == "Faulted"
+        assert provider.coupler.phase == "Faulted"
+        assert diagnostics["last_failure_libuipc"]["valid"] is False
+        assert diagnostics["last_failure_libuipc"]["solver_failure"] == 2
+        assert diagnostics["last_failure_libuipc"]["failing_shard_index"] == 1
+        assert (
+            diagnostics["last_failure_libuipc"]["solver_failure_message"]
+            == "primary solver failure"
+        )
+        guard = diagnostics["convergence_guard"]
+        assert guard["strict_failure_count"] == 1
+        assert guard["solver_retry_count"] == 0
+
+        if setup_mode == "retry_rewind":
+            assert (
+                diagnostics["last_rollback_error"]
+                == "retry rewind failed: secondary rewind failure"
+            )
+            assert ipc.rewind_count == 0
+            assert ipc.commit_count == 0
+            assert guard["solver_restore_count"] == 0
+        elif setup_mode == "fallback_options_clean_commit":
+            assert (
+                diagnostics["last_rollback_error"]
+                == "retry fallback options failed: fallback options failure"
+            )
+            assert diagnostics["libuipc"]["valid"] is True
+            assert diagnostics["libuipc"]["recovered"] is True
+            assert diagnostics["libuipc"]["solver_failure"] == 0
+            assert ipc.rewind_count == 1
+            assert ipc.commit_count == 1
+            assert guard["solver_restore_count"] == 1
+        else:
+            assert (
+                "retry fallback options failed: fallback options failure"
+                in diagnostics["last_rollback_error"]
+            )
+            assert (
+                "commit_checkpoint failed: commit blocked by split options"
+                in diagnostics["last_rollback_error"]
+            )
+            assert ipc.rewind_count == 1
+            assert ipc.commit_count == 0
+            assert guard["solver_restore_count"] == 1
+
+        provider.close()
+
+    # Also verify direct coupler.step() raises the primary StepIpc exception
+    # directly (not the secondary rewind error).
+    rigid = _FakeNewtonRigidSolver(artifact, 4)
+    ipc = _FakeAdaptiveIpcSolver(artifact, 4)
+    ipc.failures_remaining = 1
+
+    def _fail_rewind() -> None:
+        raise RuntimeError("secondary rewind failure")
+
+    ipc.rewind_checkpoint = _fail_rewind  # type: ignore[method-assign]
+    coupler = SolverCoupledProxy(
+        rigid,
+        ipc,
+        artifact.coupled_bodies,
+        coupling_iterations=2,
+        relaxation_mode="aitken",
+        capture_graphs=False,
+        convergence_policy=MuJoCoIpcConvergencePolicy(
+            enabled=True, max_retries=1
+        ),
+    )
+    error = _raises(RuntimeError, coupler.step)
+    assert "strict Newton failure" in str(error)
+    assert coupler.phase == "Faulted"
+    assert coupler._last_failure_stage == "StepIpc"
+    assert coupler._last_rollback_succeeded is False
+    assert coupler.last_rollback_error == "retry rewind failed: secondary rewind failure"
+    assert coupler.last_failure_diagnostics["solver_failure"] == 2
+
+
 def test_libuipc_batch_solver_syncs_contact_frame_and_checkpoint_on_rewind() -> None:
     artifact = _artifact().ipc
 
@@ -1766,6 +1949,7 @@ def main() -> int:
     test_composite_rejects_time_step_and_layout_mismatch()
     test_solver_coupled_proxy_preserves_last_failure_libuipc_across_fatal_rollback()
     test_solver_coupled_proxy_does_not_mask_primary_error_when_cleanup_fails()
+    test_solver_coupled_proxy_retry_setup_failures_preserve_primary_error()
     test_libuipc_batch_solver_syncs_contact_frame_and_checkpoint_on_rewind()
     return 0
 
