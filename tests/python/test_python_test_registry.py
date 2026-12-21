@@ -57,27 +57,12 @@ def _gpu_ci_enabled_gates(gpu_ci_text: str) -> set[tuple[str, str]]:
     for step in re.split(r"\n      - name:", gpu_ci_text):
         settings, _, commands = step.partition("        run:")
         gates = set(re.findall(r'(GOBOT_RUN_\w+):\s*["\']?1["\']?\s*$', settings, re.M))
-        included_filters: dict[str, set[str]] = {}
-        excluded_filters: dict[str, set[str]] = {}
         for line in commands.splitlines():
             if not line.strip().startswith("uv run --no-sync python tests/python/"):
                 continue
             args = shlex.split(line)[4:]
             if args[:2] == ["tests/python/run_required_pytest.py", "-q"]:
-                rest = args[2:]
-                if (
-                    len(rest) == 3
-                    and re.fullmatch(r"tests/python/test_\w+\.py", rest[0])
-                    and rest[1] == "-k"
-                ):
-                    suite_name = Path(rest[0]).name
-                    expr = rest[2].strip()
-                    if expr.startswith("not ") and re.fullmatch(r"not\s+\w+", expr):
-                        excluded_filters.setdefault(suite_name, set()).add(expr.split()[1])
-                    elif re.fullmatch(r"\w+", expr):
-                        included_filters.setdefault(suite_name, set()).add(expr)
-                    continue
-                suites = rest
+                suites = args[2:]
             elif len(args) == 1 and Path(args[0]).name in {
                 "test_newton_provider.py", "test_newton_g1_gpu.py", "test_render_product_cuda.py",
             }:
@@ -87,10 +72,6 @@ def _gpu_ci_enabled_gates(gpu_ci_text: str) -> set[tuple[str, str]]:
             # A partial selection cannot account for every gated case in a module.
             if suites and all(re.fullmatch(r"tests/python/test_\w+\.py", arg) for arg in suites):
                 enabled.update((Path(suite).name, gate) for suite in suites for gate in gates)
-        # Complementary (-k "not X" and -k X) invocations in the same step cover the whole suite.
-        for suite_name, excluded in excluded_filters.items():
-            if excluded & included_filters.get(suite_name, set()):
-                enabled.update((suite_name, gate) for gate in gates)
     return enabled
 
 
@@ -103,14 +84,18 @@ def test_filtered_gpu_command_does_not_cover_a_whole_suite():
     assert pair in _gpu_ci_enabled_gates(workflow)
     assert pair not in _gpu_ci_enabled_gates(filtered)
 
-    # Complementary split in Newton VBD covers the whole suite, but dropping one half does not.
-    newton_pair = ("test_newton_vbd_provider.py", "GOBOT_RUN_NEWTON_GPU_TEST")
+    # Newton VBD must run as a single unfiltered in-process suite rather than a -k process split.
+    newton_suite = "test_newton_vbd_provider.py"
+    newton_pair = (newton_suite, "GOBOT_RUN_NEWTON_GPU_TEST")
+    newton_lines = [line.strip() for line in workflow.splitlines() if newton_suite in line]
+    assert newton_lines == [f"uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/{newton_suite}"]
     assert newton_pair in _gpu_ci_enabled_gates(workflow)
-    half_only = "\n".join(
-        line for line in workflow.splitlines()
-        if "-k test_cuda_unattended_yellow_mailer_stays_quiet_after_initial_settling" not in line
+    split_newton = workflow.replace(
+        f"-q tests/python/{newton_suite}",
+        f'-q tests/python/{newton_suite} -k "not test_cuda_unattended_yellow_mailer_stays_quiet_after_initial_settling"\n'
+        f"          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/{newton_suite} -k test_cuda_unattended_yellow_mailer_stays_quiet_after_initial_settling",
     )
-    assert newton_pair not in _gpu_ci_enabled_gates(half_only)
+    assert newton_pair not in _gpu_ci_enabled_gates(split_newton)
 
 
 def test_all_python_tests_are_registered_or_explicitly_classified():

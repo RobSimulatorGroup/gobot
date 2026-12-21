@@ -6,10 +6,68 @@ _HAS_LOG_BARRIER = "use_log_barrier" in _eval_soft_ef_contact.input_types
 
 
 @wp.kernel
-def set_rigid_soft_damping(count: wp.array[int], damping: wp.array[float], value: float):
+def set_rigid_soft_material(
+    count: wp.array[int],
+    penalty_k: wp.array[float],
+    material_ke: wp.array[float],
+    material_kd: wp.array[float],
+    override_ke: int,
+    ke_value: float,
+    override_kd: int,
+    kd_value: float,
+):
     i = wp.tid()
     if i < count[0]:
-        damping[i] = value
+        if override_ke != 0:
+            penalty_k[i] = ke_value
+            material_ke[i] = ke_value
+        if override_kd != 0:
+            material_kd[i] = kd_value
+
+
+@wp.kernel
+def restore_joint_drive_gains(
+    dofs: wp.array[int],
+    gains: wp.array[wp.vec3],
+    stiffness: wp.array[float],
+    damping: wp.array[float],
+):
+    i = wp.tid()
+    dof = dofs[i]
+    stiffness[dof] = gains[i][0]
+    damping[dof] = gains[i][1]
+
+
+@wp.kernel
+def track_scalar_peak(current: wp.array[int], peaks: wp.array[int], slot: int):
+    value = current[0]
+    if value > 0:
+        wp.atomic_max(peaks, slot, value)
+
+
+@wp.kernel
+def track_array_peak(values: wp.array[int], peaks: wp.array[int], slot: int):
+    i = wp.tid()
+    value = values[i]
+    if value > 0:
+        wp.atomic_max(peaks, slot, value)
+
+
+@wp.kernel
+def track_self_contact_peaks(
+    counts: wp.array[int],
+    capacities: wp.array[int],
+    peaks: wp.array[int],
+    overflow_excess: wp.array[int],
+    slot: int,
+):
+    i = wp.tid()
+    count = counts[i]
+    if count > 0:
+        wp.atomic_max(peaks, slot, count)
+        cap = capacities[i]
+        if count > cap:
+            wp.atomic_max(overflow_excess, slot, count - cap)
 
 
 @wp.kernel

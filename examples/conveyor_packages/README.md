@@ -84,7 +84,12 @@ feedforward computed from the URDF masses and centers of mass. Arm/finger
 position gains are tuned for this Newton example, not copied from the upstream
 MuJoCo actuators. Effort limits are approximate (`exact_effort_limits=false`).
 The fixed mounting bracket's inertia is an explicit fixture assumption; the
-source arm inertias remain unchanged.
+source arm inertias remain unchanged. When loading the Sharpa hands under
+Newton 1.7, Newton logs an `Inertia validation corrected` warning for 22
+upstream Sharpa virtual links (`*_MCP_VL`, `*_CMC_VL`, `*_fingertip`, authored
+with `mass=1e-6 kg` and positive-definite diagonal inertia `2e-12 kg·m²`,
+which Newton floors to `1e-6 kg·m²`); this warning has been audited and is
+intentionally left unsilenced without modifying the upstream assets.
 
 Film remains deformable; the fill uses Poisson ratio 0.49 to resist collapse
 under finger contacts. Belt friction is load-limited at measured contacts;

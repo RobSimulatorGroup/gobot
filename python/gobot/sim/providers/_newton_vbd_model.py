@@ -215,11 +215,17 @@ class ModelCompiler:
                     vertices=world.tolist(), particle_radius=self.config.particle_radius)
         if body["model"] == 1:
             thickness = body["thickness"]
+            membrane_tau = (self.config.strain_relaxation_time
+                            if self.config.membrane_strain_relaxation_time is None
+                            else self.config.membrane_strain_relaxation_time)
+            bending_tau = (self.config.strain_relaxation_time
+                           if self.config.bending_relaxation_time is None
+                           else self.config.bending_relaxation_time)
             b.add_cloth_mesh(**args, indices=body["triangles"], density=body["density"] * thickness,
                             tri_ke=mu * thickness, tri_ka=lam * thickness,
-                            tri_kd=mu * thickness * self.config.strain_relaxation_time,
+                            tri_kd=mu * thickness * membrane_tau,
                             edge_ke=body["bending_stiffness"],
-                            edge_kd=body["bending_stiffness"] * self.config.strain_relaxation_time)
+                            edge_kd=body["bending_stiffness"] * bending_tau)
         elif body["model"] == 0:
             b.add_soft_mesh(**args, indices=body["tetrahedra"], density=body["density"],
                            k_mu=mu, k_lambda=lam, k_damp=mu * self.config.strain_relaxation_time)
@@ -287,8 +293,12 @@ class ModelCompiler:
         authored exclusion and excluding the reverse pair as well. Vertex-face
         contacts already apply all four reactions in one evaluation.
         """
-        if detector is None or detector.edge_filtering_list is None:
+        if detector is None:
+            raise RuntimeError("Newton VBD self-contact filter finalization requires a collision detector")
+        if self.model.tri_count == 0 or self.model.edge_count == 0:
             return
+        if detector.edge_filtering_list is None or detector.edge_filtering_list_offsets is None:
+            raise RuntimeError("Newton VBD self-contact detector is missing edge_filtering_list")
         from scipy.sparse import csr_matrix
         indices = detector.edge_filtering_list.numpy()
         offsets = detector.edge_filtering_list_offsets.numpy()
