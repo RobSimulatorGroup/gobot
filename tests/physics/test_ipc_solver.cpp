@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include <gobot/physics/ipc_batch_shard_coordinator.hpp>
 #include <gobot/physics/ipc_batch_solver.hpp>
 #include <gobot/physics/ipc_solver.hpp>
 
@@ -257,6 +258,11 @@ TEST(TestIpcBatchSolver, validates_extension_abi_and_owns_device_buffer_contract
     EXPECT_TRUE(session->GetDiagnostics().strict_convergence);
     EXPECT_FALSE(session->SetRuntimeSolverOptions(
             gobot::IpcBatchSolverRuntimeOptions{0, 16, 2.5e-4, true}));
+    EXPECT_TRUE(session->GetDiagnostics().valid);
+    EXPECT_FALSE(session->Step(0));
+    EXPECT_TRUE(session->GetDiagnostics().valid);
+    EXPECT_FALSE(session->CommitCheckpoint());
+    EXPECT_TRUE(session->GetDiagnostics().valid);
 
     const double previous_contact_force = contact_forces[2];
     const std::uint32_t lazy_outputs =
@@ -306,4 +312,522 @@ TEST(TestIpcBatchSolver, validates_extension_abi_and_owns_device_buffer_contract
     invalid.affine_contact_wrenches.stride[1] = 7;
     EXPECT_FALSE(session->BindDeviceBuffers(invalid));
     EXPECT_NE(session->GetLastError().find("contiguous"), std::string::npos);
+    EXPECT_TRUE(session->GetDiagnostics().valid);
+}
+
+namespace {
+
+class FaultInjectingShardEndpoint final : public gobot::IpcBatchShardEndpoint {
+public:
+    explicit FaultInjectingShardEndpoint(std::size_t id) : id_(id) {
+        diagnostics_.newton_converged = true;
+        diagnostics_.linear_system_converged = true;
+        diagnostics_.strict_mode = true;
+    }
+
+    void StepDevice(std::uint32_t steps) override {
+        ++step_calls;
+        if (fail_step) {
+            fail_step = false;
+            valid = false;
+            diagnostics_.stage = gobot::IpcSolverPipelineStage::LineSearch;
+            diagnostics_.failure_kind = gobot::IpcSolverFailureKind::NewtonLimit;
+            diagnostics_.newton_iterations = 48;
+            diagnostics_.newton_converged = false;
+            diagnostics_.recovered = false;
+            diagnostics_.failure_message =
+                    "injected NewtonLimit on shard " + std::to_string(id_);
+            throw std::runtime_error(diagnostics_.failure_message);
+        }
+        frame += steps;
+        diagnostics_.frame = frame;
+        diagnostics_.stage = gobot::IpcSolverPipelineStage::None;
+        diagnostics_.failure_kind = gobot::IpcSolverFailureKind::None;
+        diagnostics_.failure_message.clear();
+        diagnostics_.newton_iterations = 3;
+        diagnostics_.newton_converged = true;
+        diagnostics_.linear_system_converged = true;
+        diagnostics_.recovered = false;
+    }
+
+    void ResetDevice() override {
+        ++reset_calls;
+        if (fail_reset) {
+            fail_reset = false;
+            throw std::runtime_error(
+                    "injected reset failure on shard " + std::to_string(id_));
+        }
+        frame = 0;
+        checkpoint_frame.reset();
+        valid = true;
+        diagnostics_ = {};
+        diagnostics_.frame = 0;
+        diagnostics_.newton_converged = true;
+        diagnostics_.linear_system_converged = true;
+        diagnostics_.strict_mode = runtime_options.strict_convergence;
+        diagnostics_.recovered = true;
+    }
+
+    void CaptureDeviceCheckpoint() override {
+        ++capture_calls;
+        if (fail_capture) {
+            fail_capture = false;
+            if (invalidate_on_capture_failure) {
+                valid = false;
+            }
+            throw std::runtime_error(
+                    "injected capture failure on shard " + std::to_string(id_));
+        }
+        if (checkpoint_frame.has_value()) {
+            throw std::runtime_error("shard checkpoint already active");
+        }
+        checkpoint_frame = frame;
+    }
+
+    void RewindDeviceCheckpoint() override {
+        ++rewind_calls;
+        if (fail_rewind) {
+            fail_rewind = false;
+            throw std::runtime_error(
+                    "injected rewind failure on shard " + std::to_string(id_));
+        }
+        if (!checkpoint_frame.has_value()) {
+            throw std::runtime_error("shard checkpoint not active");
+        }
+        frame = *checkpoint_frame;
+        valid = true;
+        diagnostics_ = {};
+        diagnostics_.frame = frame;
+        diagnostics_.newton_converged = true;
+        diagnostics_.linear_system_converged = true;
+        diagnostics_.strict_mode = runtime_options.strict_convergence;
+        diagnostics_.recovered = true;
+    }
+
+    void CommitDeviceCheckpoint() override {
+        ++commit_calls;
+        if (fail_commit) {
+            fail_commit = false;
+            throw std::runtime_error(
+                    "injected commit failure on shard " + std::to_string(id_));
+        }
+        if (!checkpoint_frame.has_value()) {
+            throw std::runtime_error("shard checkpoint not active");
+        }
+        checkpoint_frame.reset();
+    }
+
+    void SetOutputFlags(std::uint32_t flags) override {
+        ++set_output_flags_calls;
+        if (fail_output_flags_remaining > 0) {
+            --fail_output_flags_remaining;
+            throw std::runtime_error(
+                    "injected output_flags failure on shard " +
+                    std::to_string(id_));
+        }
+        output_flags = flags;
+    }
+
+    void RefreshOutputs(std::uint32_t) override { ++refresh_calls; }
+
+    void SetRuntimeOptions(
+            const gobot::IpcBatchSolverRuntimeOptions& options) override {
+        ++set_runtime_options_calls;
+        if (fail_runtime_options_remaining > 0) {
+            --fail_runtime_options_remaining;
+            throw std::runtime_error(
+                    "injected runtime_options failure on shard " +
+                    std::to_string(id_));
+        }
+        runtime_options = options;
+        diagnostics_.strict_mode = options.strict_convergence;
+    }
+
+    bool IsValid() const override { return valid; }
+
+    gobot::IpcBatchShardDiagnostics GetSolverDiagnostics() const override {
+        return diagnostics_;
+    }
+
+    std::size_t id_{0};
+    std::uint64_t frame{0};
+    std::optional<std::uint64_t> checkpoint_frame;
+    bool valid{true};
+    gobot::IpcBatchSolverRuntimeOptions runtime_options{16, 8, 1.0e-3, true};
+    std::uint32_t output_flags{gobot::IpcBatchSolverOutputAll};
+    gobot::IpcBatchShardDiagnostics diagnostics_{};
+
+    bool fail_step{false};
+    bool fail_reset{false};
+    bool fail_capture{false};
+    bool invalidate_on_capture_failure{false};
+    bool fail_rewind{false};
+    bool fail_commit{false};
+    int fail_runtime_options_remaining{0};
+    int fail_output_flags_remaining{0};
+
+    int step_calls{0};
+    int reset_calls{0};
+    int capture_calls{0};
+    int rewind_calls{0};
+    int commit_calls{0};
+    int set_runtime_options_calls{0};
+    int set_output_flags_calls{0};
+    int refresh_calls{0};
+};
+
+gobot::IpcBatchShardCoordinator MakeCoordinator(
+        std::vector<FaultInjectingShardEndpoint>& shards) {
+    std::vector<gobot::IpcBatchShardEndpoint*> ptrs;
+    ptrs.reserve(shards.size());
+    for (auto& shard : shards) {
+        ptrs.push_back(&shard);
+    }
+    gobot::IpcBatchShardCoordinator coordinator;
+    coordinator.Initialize(
+            std::move(ptrs),
+            gobot::IpcBatchSolverRuntimeOptions{16, 8, 1.0e-3, true},
+            gobot::IpcBatchSolverOutputAll);
+    return coordinator;
+}
+
+}  // namespace
+
+TEST(TestIpcBatchShardCoordinator,
+     step_failure_with_checkpoint_blocks_further_step_until_rewind) {
+    std::vector<FaultInjectingShardEndpoint> shards;
+    shards.emplace_back(0);
+    shards.emplace_back(1);
+    shards.emplace_back(2);
+    auto coordinator = MakeCoordinator(shards);
+
+    coordinator.Step(2);
+    EXPECT_EQ(coordinator.Frame(), 2);
+    coordinator.CaptureCheckpoint();
+    EXPECT_TRUE(coordinator.CheckpointActive());
+
+    shards[1].fail_step = true;
+    EXPECT_THROW(coordinator.Step(1), std::runtime_error);
+    EXPECT_FALSE(coordinator.IsValid());
+    EXPECT_EQ(coordinator.TransactionState(),
+              gobot::IpcBatchTransactionState::StepFailedRewindable);
+    EXPECT_EQ(coordinator.FailingShardIndex(), 1u);
+    EXPECT_EQ(coordinator.Frame(), 2u);
+    EXPECT_EQ(coordinator.LastSolverDiagnostics().failure_kind,
+              gobot::IpcSolverFailureKind::NewtonLimit);
+    EXPECT_EQ(shards[0].frame, 3u);
+    EXPECT_EQ(shards[1].frame, 2u);
+    EXPECT_EQ(shards[2].frame, 2u);
+
+    const int shard0_steps_before = shards[0].step_calls;
+    EXPECT_THROW(coordinator.Step(1), std::runtime_error);
+    EXPECT_THROW(coordinator.CaptureCheckpoint(), std::runtime_error);
+    EXPECT_THROW(coordinator.CommitCheckpoint(), std::runtime_error);
+    EXPECT_THROW(coordinator.RefreshOutputs(gobot::IpcBatchSolverOutputAll),
+                 std::runtime_error);
+    EXPECT_EQ(shards[0].step_calls, shard0_steps_before);
+    EXPECT_EQ(coordinator.FailingShardIndex(), 1u);
+
+    coordinator.RewindCheckpoint();
+    EXPECT_TRUE(coordinator.IsValid());
+    EXPECT_EQ(coordinator.TransactionState(),
+              gobot::IpcBatchTransactionState::Healthy);
+    EXPECT_EQ(coordinator.FailingShardIndex(),
+              gobot::IpcBatchShardCoordinator::kNoFailingShard);
+    EXPECT_EQ(coordinator.Frame(), 2u);
+    EXPECT_TRUE(coordinator.LastSolverDiagnostics().recovered);
+    EXPECT_EQ(coordinator.LastSolverDiagnostics().failure_kind,
+              gobot::IpcSolverFailureKind::None);
+    EXPECT_EQ(shards[0].frame, 2u);
+    EXPECT_EQ(shards[1].frame, 2u);
+    EXPECT_EQ(shards[2].frame, 2u);
+
+    coordinator.Step(1);
+    coordinator.CommitCheckpoint();
+    EXPECT_EQ(coordinator.Frame(), 3u);
+    EXPECT_FALSE(coordinator.CheckpointActive());
+    EXPECT_TRUE(coordinator.IsValid());
+}
+
+TEST(TestIpcBatchShardCoordinator,
+     step_failure_without_checkpoint_latches_reset_only) {
+    std::vector<FaultInjectingShardEndpoint> shards;
+    shards.emplace_back(0);
+    shards.emplace_back(1);
+    auto coordinator = MakeCoordinator(shards);
+
+    shards[1].fail_step = true;
+    EXPECT_THROW(coordinator.Step(1), std::runtime_error);
+    EXPECT_FALSE(coordinator.IsValid());
+    EXPECT_EQ(coordinator.TransactionState(),
+              gobot::IpcBatchTransactionState::StepFailedResetOnly);
+    EXPECT_EQ(coordinator.FailingShardIndex(), 1u);
+
+    const int shard0_steps = shards[0].step_calls;
+    EXPECT_THROW(coordinator.Step(1), std::runtime_error);
+    EXPECT_THROW(coordinator.CaptureCheckpoint(), std::runtime_error);
+    EXPECT_THROW(coordinator.RewindCheckpoint(), std::runtime_error);
+    EXPECT_EQ(shards[0].step_calls, shard0_steps);
+
+    coordinator.Reset();
+    EXPECT_TRUE(coordinator.IsValid());
+    EXPECT_EQ(coordinator.TransactionState(),
+              gobot::IpcBatchTransactionState::Healthy);
+    EXPECT_EQ(coordinator.FailingShardIndex(),
+              gobot::IpcBatchShardCoordinator::kNoFailingShard);
+    EXPECT_EQ(coordinator.Frame(), 0u);
+    coordinator.Step(1);
+    EXPECT_EQ(coordinator.Frame(), 1u);
+}
+
+TEST(TestIpcBatchShardCoordinator,
+     capture_failure_clean_unwind_allows_retry_and_secondary_failure_latches) {
+    std::vector<FaultInjectingShardEndpoint> shards;
+    shards.emplace_back(0);
+    shards.emplace_back(1);
+    shards.emplace_back(2);
+    auto coordinator = MakeCoordinator(shards);
+
+    // Clean unwind: shard 2 fails capture, shards 1 & 0 release cleanly.
+    shards[2].fail_capture = true;
+    EXPECT_THROW(coordinator.CaptureCheckpoint(), std::runtime_error);
+    EXPECT_TRUE(coordinator.IsValid());
+    EXPECT_EQ(coordinator.TransactionState(),
+              gobot::IpcBatchTransactionState::Healthy);
+    EXPECT_FALSE(coordinator.CheckpointActive());
+    EXPECT_FALSE(shards[0].checkpoint_frame.has_value());
+    EXPECT_FALSE(shards[1].checkpoint_frame.has_value());
+    EXPECT_FALSE(shards[2].checkpoint_frame.has_value());
+
+    // Retry capture succeeds immediately.
+    coordinator.CaptureCheckpoint();
+    EXPECT_TRUE(coordinator.CheckpointActive());
+    coordinator.CommitCheckpoint();
+    EXPECT_FALSE(coordinator.CheckpointActive());
+
+    // Secondary cleanup failure: shard 2 fails capture AND shard 0 fails unwind
+    // commit, while ALL underlying shards still report IsValid() == true!
+    shards[2].fail_capture = true;
+    shards[0].fail_commit = true;
+    try {
+        coordinator.CaptureCheckpoint();
+        FAIL() << "Expected CaptureCheckpoint to throw";
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        EXPECT_NE(message.find("injected capture failure on shard 2"),
+                  std::string::npos);
+        EXPECT_NE(message.find("cleanup also failed"), std::string::npos);
+        EXPECT_NE(message.find("injected commit failure on shard 0"),
+                  std::string::npos);
+    }
+    EXPECT_TRUE(shards[0].IsValid());
+    EXPECT_TRUE(shards[1].IsValid());
+    EXPECT_TRUE(shards[2].IsValid());
+    EXPECT_FALSE(coordinator.IsValid());
+    EXPECT_EQ(coordinator.TransactionState(),
+              gobot::IpcBatchTransactionState::NeedsReset);
+    EXPECT_THROW(coordinator.Step(1), std::runtime_error);
+    EXPECT_THROW(coordinator.CaptureCheckpoint(), std::runtime_error);
+
+    coordinator.Reset();
+    EXPECT_TRUE(coordinator.IsValid());
+    EXPECT_EQ(coordinator.TransactionState(),
+              gobot::IpcBatchTransactionState::Healthy);
+    coordinator.Step(1);
+    EXPECT_EQ(coordinator.Frame(), 1u);
+}
+
+TEST(TestIpcBatchShardCoordinator,
+     commit_and_rewind_partial_failures_latch_needs_reset_even_when_shards_valid) {
+    std::vector<FaultInjectingShardEndpoint> shards;
+    shards.emplace_back(0);
+    shards.emplace_back(1);
+    auto coordinator = MakeCoordinator(shards);
+
+    coordinator.CaptureCheckpoint();
+    coordinator.Step(1);
+    shards[1].fail_commit = true;
+    EXPECT_THROW(coordinator.CommitCheckpoint(), std::runtime_error);
+    // Both underlying shards still report IsValid() == true, but checkpoint
+    // state is split -> coordinator must reject further stepping until Reset.
+    EXPECT_TRUE(shards[0].IsValid());
+    EXPECT_TRUE(shards[1].IsValid());
+    EXPECT_FALSE(coordinator.IsValid());
+    EXPECT_EQ(coordinator.TransactionState(),
+              gobot::IpcBatchTransactionState::NeedsReset);
+    EXPECT_EQ(coordinator.FailingShardIndex(), 1u);
+    EXPECT_EQ(coordinator.LastSolverDiagnostics().failure_kind,
+              gobot::IpcSolverFailureKind::Unexpected);
+    EXPECT_FALSE(coordinator.LastSolverDiagnostics().recovered);
+    const int shard0_steps = shards[0].step_calls;
+    EXPECT_THROW(coordinator.Step(1), std::runtime_error);
+    EXPECT_THROW(coordinator.CaptureCheckpoint(), std::runtime_error);
+    EXPECT_THROW(coordinator.RewindCheckpoint(), std::runtime_error);
+    EXPECT_THROW(coordinator.CommitCheckpoint(), std::runtime_error);
+    EXPECT_EQ(shards[0].step_calls, shard0_steps);
+
+    coordinator.Reset();
+    EXPECT_TRUE(coordinator.IsValid());
+
+    // Partial Rewind failure: shard 0 rewinds, shard 1 fails -> NeedsReset.
+    coordinator.CaptureCheckpoint();
+    shards[1].fail_step = true;
+    EXPECT_THROW(coordinator.Step(1), std::runtime_error);
+    shards[1].fail_rewind = true;
+    EXPECT_THROW(coordinator.RewindCheckpoint(), std::runtime_error);
+    EXPECT_FALSE(coordinator.IsValid());
+    EXPECT_EQ(coordinator.TransactionState(),
+              gobot::IpcBatchTransactionState::NeedsReset);
+    EXPECT_FALSE(coordinator.CheckpointActive());
+    EXPECT_THROW(coordinator.Step(1), std::runtime_error);
+    EXPECT_THROW(coordinator.RewindCheckpoint(), std::runtime_error);
+
+    coordinator.Reset();
+    EXPECT_TRUE(coordinator.IsValid());
+    coordinator.Step(1);
+    EXPECT_EQ(coordinator.Frame(), 1u);
+}
+
+TEST(TestIpcBatchShardCoordinator,
+     runtime_options_and_output_flags_secondary_rollback_failure_requires_repair_then_reset) {
+    std::vector<FaultInjectingShardEndpoint> shards;
+    shards.emplace_back(0);
+    shards.emplace_back(1);
+    shards.emplace_back(2);
+    auto coordinator = MakeCoordinator(shards);
+
+    // Clean rollback on SetRuntimeOptions failure: stays Healthy.
+    const gobot::IpcBatchSolverRuntimeOptions updated{32, 12, 5.0e-4, true};
+    shards[2].fail_runtime_options_remaining = 1;
+    EXPECT_THROW(coordinator.SetRuntimeOptions(updated), std::runtime_error);
+    EXPECT_TRUE(coordinator.IsValid());
+    EXPECT_EQ(coordinator.TransactionState(),
+              gobot::IpcBatchTransactionState::Healthy);
+    EXPECT_EQ(shards[0].runtime_options.newton_max_iterations, 16u);
+    EXPECT_EQ(shards[1].runtime_options.newton_max_iterations, 16u);
+    EXPECT_EQ(shards[2].runtime_options.newton_max_iterations, 16u);
+
+    struct RollbackFailShard final : public gobot::IpcBatchShardEndpoint {
+        bool valid{true};
+        bool fail_next_options{false};
+        bool fail_second_options{false};
+        bool fail_second_flags{false};
+        int opt_calls{0};
+        int flag_calls{0};
+        gobot::IpcBatchSolverRuntimeOptions options{16, 8, 1.0e-3, true};
+        std::uint32_t flags{gobot::IpcBatchSolverOutputAll};
+        void StepDevice(std::uint32_t) override {}
+        void ResetDevice() override {}
+        void CaptureDeviceCheckpoint() override {}
+        void RewindDeviceCheckpoint() override {}
+        void CommitDeviceCheckpoint() override {}
+        void SetOutputFlags(std::uint32_t value) override {
+            ++flag_calls;
+            if (fail_second_flags && flag_calls == 2) {
+                throw std::runtime_error("secondary output_flags rollback error");
+            }
+            flags = value;
+        }
+        void RefreshOutputs(std::uint32_t) override {}
+        void SetRuntimeOptions(
+                const gobot::IpcBatchSolverRuntimeOptions& value) override {
+            ++opt_calls;
+            if (fail_next_options) {
+                fail_next_options = false;
+                throw std::runtime_error("primary runtime_options error");
+            }
+            if (fail_second_options && opt_calls == 2) {
+                throw std::runtime_error(
+                        "secondary runtime_options rollback error");
+            }
+            options = value;
+        }
+        bool IsValid() const override { return valid; }
+        gobot::IpcBatchShardDiagnostics GetSolverDiagnostics() const override {
+            gobot::IpcBatchShardDiagnostics d;
+            d.newton_converged = true;
+            d.linear_system_converged = true;
+            return d;
+        }
+    };
+
+    RollbackFailShard s0;
+    RollbackFailShard s1;
+    s0.fail_second_options = true;
+    s1.fail_next_options = true;
+    gobot::IpcBatchShardCoordinator split_coord;
+    split_coord.Initialize(
+            {&s0, &s1},
+            gobot::IpcBatchSolverRuntimeOptions{16, 8, 1.0e-3, true},
+            gobot::IpcBatchSolverOutputAll);
+    try {
+        split_coord.SetRuntimeOptions(updated);
+        FAIL() << "Expected SetRuntimeOptions to throw";
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        EXPECT_NE(message.find("primary runtime_options error"),
+                  std::string::npos);
+        EXPECT_NE(message.find("secondary runtime_options rollback error"),
+                  std::string::npos);
+    }
+    EXPECT_TRUE(s0.IsValid());
+    EXPECT_TRUE(s1.IsValid());
+    EXPECT_FALSE(split_coord.IsValid());
+    EXPECT_TRUE(split_coord.RuntimeOptionsSplit());
+    EXPECT_EQ(split_coord.TransactionState(),
+              gobot::IpcBatchTransactionState::NeedsConfigRepair);
+    EXPECT_THROW(split_coord.Step(1), std::runtime_error);
+    EXPECT_THROW(split_coord.CaptureCheckpoint(), std::runtime_error);
+    EXPECT_THROW(split_coord.Reset(), std::runtime_error);
+
+    // Failed repair attempt leaves state in NeedsConfigRepair.
+    s1.fail_next_options = true;
+    EXPECT_THROW(split_coord.SetRuntimeOptions(updated), std::runtime_error);
+    EXPECT_EQ(split_coord.TransactionState(),
+              gobot::IpcBatchTransactionState::NeedsConfigRepair);
+    EXPECT_THROW(split_coord.Reset(), std::runtime_error);
+
+    // Successful uniform repair transitions NeedsConfigRepair -> NeedsReset.
+    split_coord.SetRuntimeOptions(updated);
+    EXPECT_FALSE(split_coord.RuntimeOptionsSplit());
+    EXPECT_EQ(split_coord.TransactionState(),
+              gobot::IpcBatchTransactionState::NeedsReset);
+    EXPECT_FALSE(split_coord.IsValid());
+    EXPECT_THROW(split_coord.Step(1), std::runtime_error);
+
+    // Reset after uniform repair restores Healthy.
+    split_coord.Reset();
+    EXPECT_TRUE(split_coord.IsValid());
+    EXPECT_EQ(split_coord.TransactionState(),
+              gobot::IpcBatchTransactionState::Healthy);
+    split_coord.Step(1);
+    EXPECT_EQ(split_coord.Frame(), 1u);
+
+    // OutputFlags secondary rollback failure follows the same contract.
+    RollbackFailShard f0;
+    FaultInjectingShardEndpoint f1(1);
+    f0.fail_second_flags = true;
+    f1.fail_output_flags_remaining = 1;
+    gobot::IpcBatchShardCoordinator flag_coord;
+    flag_coord.Initialize(
+            {&f0, &f1},
+            gobot::IpcBatchSolverRuntimeOptions{16, 8, 1.0e-3, true},
+            gobot::IpcBatchSolverOutputAll);
+    const std::uint32_t reduced =
+            gobot::IpcBatchSolverOutputAll &
+            ~gobot::IpcBatchSolverOutputDeformableContactForces;
+    EXPECT_THROW(flag_coord.SetOutputFlags(reduced), std::runtime_error);
+    EXPECT_TRUE(f0.IsValid());
+    EXPECT_TRUE(f1.IsValid());
+    EXPECT_FALSE(flag_coord.IsValid());
+    EXPECT_TRUE(flag_coord.OutputFlagsSplit());
+    EXPECT_EQ(flag_coord.TransactionState(),
+              gobot::IpcBatchTransactionState::NeedsConfigRepair);
+    EXPECT_THROW(flag_coord.Step(1), std::runtime_error);
+    EXPECT_THROW(flag_coord.Reset(), std::runtime_error);
+    flag_coord.SetOutputFlags(gobot::IpcBatchSolverOutputAll);
+    EXPECT_EQ(flag_coord.TransactionState(),
+              gobot::IpcBatchTransactionState::NeedsReset);
+    flag_coord.Reset();
+    EXPECT_TRUE(flag_coord.IsValid());
 }

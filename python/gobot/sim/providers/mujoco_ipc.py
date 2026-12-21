@@ -684,6 +684,10 @@ class SolverCoupledProxy:
         self._strict_failure_count = 0
         self._nonfinite_failure_count = 0
         self._last_retry_reason = ""
+        self._last_rollback_succeeded = False
+        self._last_failure_stage = ""
+        self._last_failure_diagnostics: dict[str, Any] = {}
+        self._last_rollback_error = ""
         ipc_config = getattr(ipc_solver, "config", None)
         self._profile_stages = bool(getattr(ipc_config, "enable_stage_profiling", False))
         self._stage_profiles = []
@@ -1735,18 +1739,57 @@ class SolverCoupledProxy:
             self._guarded = False
             self._guard_clean_steps = 0
 
+    def _record_cleanup_error(self, detail: str) -> None:
+        self._last_rollback_succeeded = False
+        if self._last_rollback_error:
+            self._last_rollback_error = f"{self._last_rollback_error}; {detail}"
+        else:
+            self._last_rollback_error = detail
+
+    def _rollback_and_close_checkpoint_safely(
+        self, *, checkpoint_captured: bool
+    ) -> None:
+        if not checkpoint_captured:
+            self._phase = "Faulted"
+            return
+        try:
+            self._rewind_transaction()
+        except Exception as rewind_error:
+            self._record_cleanup_error(f"rewind failed: {rewind_error}")
+            self._phase = "Faulted"
+            return
+        try:
+            self.ipc_solver.commit_checkpoint()
+        except Exception as commit_error:
+            self._record_cleanup_error(
+                f"commit_checkpoint failed: {commit_error}"
+            )
+            self._phase = "Faulted"
+            return
+        self._phase = "Idle"
+
     def step(self, actions: Any | None = None) -> None:
         """Advance one atomic MuJoCo/libuipc proxy-coupled microstep."""
 
         self._require_phase("Idle")
         self._last_rollback_succeeded = False
         self._last_failure_stage = ""
+        self._last_failure_diagnostics = {}
+        self._last_rollback_error = ""
         self._phase_latency_ms = {}
         self._stage_profiles = []
+        checkpoint_captured = False
         if self._uses_rollback:
             self._phase = "CaptureCheckpoint"
-            self._timed("rigid_checkpoint", self._capture_rigid_checkpoint)
-            self._timed("ipc_checkpoint", self.ipc_solver.capture_checkpoint)
+            try:
+                self._timed("rigid_checkpoint", self._capture_rigid_checkpoint)
+                self._timed("ipc_checkpoint", self.ipc_solver.capture_checkpoint)
+                checkpoint_captured = True
+            except Exception:
+                self._last_failure_stage = "CaptureCheckpoint"
+                self._last_failure_diagnostics = self._ipc_diagnostics()
+                self._phase = "Faulted"
+                raise
 
         policy = self._convergence_policy
         guarded = policy.enabled and self._guarded
@@ -1760,8 +1803,10 @@ class SolverCoupledProxy:
             self._guarded_step_count += 1
 
         changed_runtime_options = False
+        active_failure = False
         try:
             if guarded:
+                self._phase = "SetRuntimeOptions"
                 self._set_runtime_solver_options(
                     self._fallback_solver_options
                 )
@@ -1784,44 +1829,73 @@ class SolverCoupledProxy:
                 and failure_kind != 0
             )
             if not retryable:
-                if self._uses_rollback:
-                    try:
-                        self._rewind_transaction()
-                        self.ipc_solver.commit_checkpoint()
-                    finally:
-                        self._phase = "Idle"
+                active_failure = True
+                self._last_failure_diagnostics = dict(diagnostics)
+                self._rollback_and_close_checkpoint_safely(
+                    checkpoint_captured=checkpoint_captured
+                )
                 raise
 
             self._strict_failure_count += 1
             if failure_kind == 5:
                 self._nonfinite_failure_count += 1
             self._last_retry_reason = str(first_error)
-            self._rewind_transaction()
-            self._set_runtime_solver_options(self._fallback_solver_options)
-            changed_runtime_options = True
-            self._solver_retry_count += 1
+            retry_rewind_failed = False
             try:
+                self._rewind_transaction()
+            except Exception as rewind_error:
+                retry_rewind_failed = True
+                active_failure = True
+                self._last_failure_stage = "RewindCheckpoint"
+                self._last_failure_diagnostics = dict(diagnostics)
+                self._record_cleanup_error(
+                    f"retry rewind failed: {rewind_error}"
+                )
+                self._phase = "Faulted"
+                raise
+            try:
+                self._phase = "SetRuntimeOptions"
+                self._set_runtime_solver_options(self._fallback_solver_options)
+                changed_runtime_options = True
+                self._solver_retry_count += 1
                 self._run_coupling_attempt(
                     actions,
                     coupling_iterations=max(2, self._coupling_iterations),
                     relaxation_mode="aitken",
                 )
             except Exception:
-                self._rewind_transaction()
-                self._set_runtime_solver_options(self._base_solver_options)
-                changed_runtime_options = False
-                self.ipc_solver.commit_checkpoint()
-                self._phase = "Idle"
+                active_failure = True
+                self._last_failure_stage = self._phase
+                self._last_failure_diagnostics = self._ipc_diagnostics()
+                if not retry_rewind_failed:
+                    self._rollback_and_close_checkpoint_safely(
+                        checkpoint_captured=checkpoint_captured
+                    )
                 raise
             self._guarded = True
             self._guard_clean_steps = 0
         finally:
             if changed_runtime_options:
-                self._set_runtime_solver_options(self._base_solver_options)
+                try:
+                    self._set_runtime_solver_options(self._base_solver_options)
+                except Exception as restore_error:
+                    self._record_cleanup_error(
+                        f"restore runtime options failed: {restore_error}"
+                    )
+                    self._phase = "Faulted"
+                    if not active_failure:
+                        raise
 
-        if self._uses_rollback:
+        if checkpoint_captured:
             self._phase = "CommitCheckpoint"
-            self._timed("ipc_checkpoint", self.ipc_solver.commit_checkpoint)
+            try:
+                self._timed("ipc_checkpoint", self.ipc_solver.commit_checkpoint)
+            except Exception:
+                self._last_failure_stage = "CommitCheckpoint"
+                self._last_failure_diagnostics = self._ipc_diagnostics()
+                self._last_rollback_succeeded = False
+                self._phase = "Faulted"
+                raise
         self._replay_or_call("metrics", self._update_proxy_metrics)
         self._completed_steps += 1
         self._update_convergence_guard()
@@ -1962,12 +2036,24 @@ class SolverCoupledProxy:
     def recover(self) -> None:
         self.release_wrenches()
         self._last_coupling_iterations = 0
+        self._last_rollback_succeeded = False
+        self._last_failure_stage = ""
+        self._last_failure_diagnostics = {}
+        self._last_rollback_error = ""
         self._last_interface_residual_device.zero_()
         self._last_interface_residual_l2_device.zero_()
         self._last_relaxation_coefficient_device.fill_(
             self._relaxation_factor
         )
         self._phase = "Idle"
+
+    @property
+    def last_failure_diagnostics(self) -> Mapping[str, Any]:
+        return MappingProxyType(dict(self._last_failure_diagnostics))
+
+    @property
+    def last_rollback_error(self) -> str:
+        return self._last_rollback_error
 
     @property
     def phase(self) -> str:
@@ -2408,6 +2494,10 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
                 "collision_ownership": dict(self.artifact.collision_ownership),
                 "mujoco": mujoco_diagnostics,
                 "libuipc": ipc_diagnostics,
+                "last_failure_libuipc": dict(
+                    self.coupler.last_failure_diagnostics
+                ),
+                "last_rollback_error": self.coupler.last_rollback_error,
                 "graph_captured": False,
                 "graph_capture_reason": (
                     self.capabilities.graph_capture_reason
@@ -2512,9 +2602,14 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
         except Exception as error:
             self._faulted = True
             self._fault_reason = str(error)
+            rollback_error = getattr(self.coupler, "last_rollback_error", "")
             for value in values:
                 value.state_valid = bool(getattr(self.coupler, "_last_rollback_succeeded", False))
-                value.error = str(error)
+                value.error = (
+                    f"{error}; rollback error: {rollback_error}"
+                    if rollback_error
+                    else str(error)
+                )
                 value.failure_stage = getattr(self.coupler, "_last_failure_stage", "") or self.coupler.phase
             try:
                 self.coupler.abort()

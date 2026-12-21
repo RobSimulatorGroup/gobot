@@ -14,7 +14,7 @@ target_include_directories(gobot_libuipc_solver PRIVATE
         ${PROJECT_SOURCE_DIR}/include)
 target_compile_definitions(gobot_libuipc_solver PRIVATE
         GOBOT_LIBUIPC_BACKEND_BUILD_DIR="${CMAKE_BINARY_DIR}/$<CONFIG>/bin"
-        GOBOT_LIBUIPC_REVISION="d05abb04cf0c4c7cd1c563d1a797129deb218d79")
+        GOBOT_LIBUIPC_REVISION="9155bbe61126d8d1a4f8f43b0fd5bebd6582b05a")
 target_link_libraries(gobot_libuipc_solver PRIVATE
         uipc::uipc
         CUDA::cudart)

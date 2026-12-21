@@ -187,7 +187,11 @@ py::dict DiagnosticsToPython(const IpcBatchSolverDiagnostics& diagnostics) {
     result["pcg_relative_residual"] = diagnostics.pcg_relative_residual;
     result["minimum_step_length"] = diagnostics.minimum_step_length;
     result["solver_failure_message"] = diagnostics.solver_failure_message;
-    result["failing_shard_index"] = diagnostics.failing_shard_index;
+    if (diagnostics.failing_shard_index < diagnostics.shard_count) {
+        result["failing_shard_index"] = diagnostics.failing_shard_index;
+    } else {
+        result["failing_shard_index"] = py::none();
+    }
     result["newton_converged"] = diagnostics.newton_converged;
     result["linear_system_converged"] =
             diagnostics.linear_system_converged;
