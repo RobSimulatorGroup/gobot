@@ -59,8 +59,11 @@ def default_config(snapshot=None):
     from conveyor_sharpa_runtime import is_sharpa
     arms = snapshot is not None and is_sharpa(snapshot)
     return NewtonVBDConfig(substeps=8, contact_damping=1000.,
-                           rigid_soft_contact_damping=2., soft_contact_damping=.3,
-                           strain_relaxation_time=.02,
+                           rigid_soft_contact_stiffness=8000.,
+                           rigid_soft_contact_damping=.5, soft_contact_damping=.3,
+                           strain_relaxation_time=.002,
+                           membrane_strain_relaxation_time=0.,
+                           bending_relaxation_time=.04,
                            joint_linear_damping=500. if arms else 50.,
                            joint_angular_damping=2. if arms else .2,
                            soft_contact_capacity=32768,

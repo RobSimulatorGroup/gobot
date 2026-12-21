@@ -215,11 +215,17 @@ class ModelCompiler:
                     vertices=world.tolist(), particle_radius=self.config.particle_radius)
         if body["model"] == 1:
             thickness = body["thickness"]
+            membrane_tau = (self.config.strain_relaxation_time
+                            if self.config.membrane_strain_relaxation_time is None
+                            else self.config.membrane_strain_relaxation_time)
+            bending_tau = (self.config.strain_relaxation_time
+                           if self.config.bending_relaxation_time is None
+                           else self.config.bending_relaxation_time)
             b.add_cloth_mesh(**args, indices=body["triangles"], density=body["density"] * thickness,
                             tri_ke=mu * thickness, tri_ka=lam * thickness,
-                            tri_kd=mu * thickness * self.config.strain_relaxation_time,
+                            tri_kd=mu * thickness * membrane_tau,
                             edge_ke=body["bending_stiffness"],
-                            edge_kd=body["bending_stiffness"] * self.config.strain_relaxation_time)
+                            edge_kd=body["bending_stiffness"] * bending_tau)
         elif body["model"] == 0:
             b.add_soft_mesh(**args, indices=body["tetrahedra"], density=body["density"],
                            k_mu=mu, k_lambda=lam, k_damp=mu * self.config.strain_relaxation_time)

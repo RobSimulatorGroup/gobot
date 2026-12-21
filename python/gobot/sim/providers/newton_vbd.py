@@ -1,8 +1,10 @@
 """Unified Newton VBD simulation of Gobot rigid and deformable scene data."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
+import inspect
 import math
 from typing import Any
 
@@ -10,6 +12,8 @@ import numpy as np
 
 from .. import ProviderCapabilities, ProviderUnavailableError
 from ._newton_vbd_model import ModelCompiler
+
+_DETERMINISTIC_MODES = ("none", "contacts", "run_to_run", "gpu_to_gpu")
 
 
 @dataclass(frozen=True)
@@ -48,6 +52,21 @@ class NewtonVBDConfig:
     # Optional separate stiffness for gram-scale film contacting rigid shapes.
     # None retains Newton's arithmetic mean of particle and shape stiffness.
     rigid_soft_contact_stiffness: float | None = None
+    # Explicit determinism policy (never inherits global wp.config.deterministic):
+    # - "none": fast default path (CollisionPipeline deterministic=False, SolverVBD NOT_GUARANTEED).
+    # - "contacts": deterministic rigid contact sorting only; safe with CUDA graphs + self-contact.
+    # - "run_to_run": deterministic contact pipeline + SolverVBD / provider kernels RUN_TO_RUN.
+    # - "gpu_to_gpu": deterministic contact pipeline + SolverVBD / provider kernels GPU_TO_GPU.
+    # Scope boundary (Newton 1.7 / Warp 1.17): rigid contacts, moving-belt rigid traction, and
+    # thin-shell self-contact are repeatable under run_to_run/gpu_to_gpu; Newton's soft_contacts_sdf
+    # does not sort emitted body-particle contact slots, so multi-contact rigid-soft stick-slip
+    # can still exhibit floating-point summation-order drift across runs.
+    deterministic: str = "none"
+    # Optional separate Kelvin relaxation times (seconds) for cloth in-plane membrane
+    # stretch/shear (tri_kd) and out-of-plane dihedral bending (edge_kd).
+    # None inherits strain_relaxation_time for backward compatibility.
+    membrane_strain_relaxation_time: float | None = None
+    bending_relaxation_time: float | None = None
 
     def __post_init__(self):
         for name in ("fixed_time_step", "particle_radius", "contact_gap", "contact_stiffness", "soft_contact_stiffness", "joint_limit_stiffness"):
@@ -69,10 +88,22 @@ class NewtonVBDConfig:
                 or not math.isfinite(self.rigid_soft_contact_stiffness)
                 or self.rigid_soft_contact_stiffness <= 0):
             raise ValueError("rigid_soft_contact_stiffness must be finite and positive")
+        for name in ("membrane_strain_relaxation_time", "bending_relaxation_time"):
+            value = getattr(self, name)
+            if value is not None and (isinstance(value, bool) or not math.isfinite(value) or value < 0):
+                raise ValueError(f"{name} must be finite and nonnegative")
         for name in ("substeps", "iterations", "rigid_contact_capacity", "soft_contact_capacity", "body_particle_contact_capacity"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
+        if not isinstance(self.deterministic, str) or self.deterministic not in _DETERMINISTIC_MODES:
+            raise ValueError(f"deterministic must be one of {_DETERMINISTIC_MODES}")
+        if self.deterministic in ("run_to_run", "gpu_to_gpu") and self.self_contact and self.capture_graph:
+            raise ValueError(
+                "deterministic='run_to_run' or 'gpu_to_gpu' with self_contact=True and capture_graph=True "
+                "is unsupported due to Warp CUDA graph deterministic self-contact workspace growth; "
+                "set capture_graph=False or deterministic='contacts'"
+            )
 
 
 class NewtonVBDProvider:
@@ -105,14 +136,35 @@ class NewtonVBDProvider:
         self.wp, self.newton, self.kernels = wp, newton, kernels
         from .warp_cache import prepare_warp_kernel_cache
         prepare_warp_kernel_cache(wp)
-        with wp.ScopedDevice(self.config.device):
+        pipeline_deterministic = self.config.deterministic != "none"
+        has_det_enum = hasattr(wp, "DeterministicMode")
+        if self.config.deterministic in ("run_to_run", "gpu_to_gpu"):
+            if not has_det_enum:
+                raise ProviderUnavailableError("deterministic solver modes require Warp with wp.DeterministicMode")
+            self._solver_deterministic = (
+                wp.DeterministicMode.RUN_TO_RUN
+                if self.config.deterministic == "run_to_run"
+                else wp.DeterministicMode.GPU_TO_GPU
+            )
+        else:
+            self._solver_deterministic = wp.DeterministicMode.NOT_GUARANTEED if has_det_enum else None
+        solver_params = inspect.signature(newton.solvers.SolverVBD).parameters
+        if self.config.deterministic in ("run_to_run", "gpu_to_gpu") and "deterministic" not in solver_params:
+            raise ProviderUnavailableError("deterministic solver modes require Newton 1.7 or newer")
+        with self._scoped_deterministic(), wp.ScopedDevice(self.config.device):
             self.compiler = ModelCompiler(self.snapshot, self.config, newton, wp)
             self.model = self.compiler.compile()
+            pipeline_options = {}
+            if "deterministic" in inspect.signature(newton.CollisionPipeline).parameters:
+                pipeline_options["deterministic"] = pipeline_deterministic
+            elif pipeline_deterministic:
+                raise ProviderUnavailableError("deterministic contact sorting requires Newton 1.7 or newer")
             self.pipeline = newton.CollisionPipeline(self.model, broad_phase="sap",
                     rigid_contact_max=self.config.rigid_contact_capacity,
                     soft_contact_max=self.config.soft_contact_capacity,
                     soft_contact_gap=self.config.contact_gap,
-                    enable_rigid_soft_full_surface_contact=True)
+                    enable_rigid_soft_full_surface_contact=True,
+                    **pipeline_options)
             self.compiler.filter_contacts(self.pipeline)
             self.contacts = None if self.config.rigid_soft_dat else self.pipeline.contacts()
             # Device-side peak and overflow accumulators updated on every refresh/microstep
@@ -123,13 +175,14 @@ class NewtonVBDProvider:
             self.peak_self_contact_counts = wp.zeros(3, dtype=int)
             self.self_contact_overflow = wp.zeros(3, dtype=int)
             vf, ee = self.compiler.self_contact_filters() if self.config.self_contact else ({}, {})
-            dat_options = {}
+            solver_options = {}
             if self.config.rigid_soft_dat:
-                import inspect
-                if "rigid_soft_enable_dat" not in inspect.signature(newton.solvers.SolverVBD).parameters:
+                if "rigid_soft_enable_dat" not in solver_params:
                     raise ProviderUnavailableError("rigid_soft_dat requires Newton 1.7 or newer")
-                dat_options = dict(collision_pipeline=self.pipeline, rigid_soft_enable_dat=True,
-                                   rigid_soft_contact_use_log_barrier=True)
+                solver_options.update(collision_pipeline=self.pipeline, rigid_soft_enable_dat=True,
+                                      rigid_soft_contact_use_log_barrier=True)
+            if self._solver_deterministic is not None and "deterministic" in solver_params:
+                solver_options["deterministic"] = self._solver_deterministic
             solver_type = newton.solvers.SolverVBD
             owner = self
             override_ke = 1 if self.config.rigid_soft_contact_stiffness is not None else 0
@@ -211,7 +264,12 @@ class NewtonVBDProvider:
                     rigid_body_contact_buffer_size=512,
                     rigid_body_particle_contact_buffer_size=self.config.body_particle_contact_capacity,
                     particle_vertex_contact_buffer_size=64, particle_edge_contact_buffer_size=128,
-                    **dat_options)
+                    **solver_options)
+            if self._solver_deterministic is not None and hasattr(self.solver, "_set_module_options"):
+                self.solver._set_module_options(
+                    {"deterministic": self._solver_deterministic, "deterministic_max_records": 0},
+                    module=kernels,
+                )
             if self.config.rigid_soft_dat:
                 self.contacts = self.solver.contacts
             if self.solver.particle_enable_self_contact:
@@ -239,8 +297,10 @@ class NewtonVBDProvider:
             damping = [body["damping"] for body in self.compiler.soft_bodies
                        for _ in range(body["element_count"])]
             self.damping = wp.array(damping, dtype=float)
-            self._targets = self.control.joint_target_q.numpy()
-            self.requested_targets = wp.clone(self.control.joint_target_q)
+            self._targets = (self.control.joint_target_q.numpy() if self.control.joint_target_q is not None
+                             else np.empty(0, dtype=np.float32))
+            self.requested_targets = (wp.clone(self.control.joint_target_q) if self.control.joint_target_q is not None
+                                      else wp.empty(0, dtype=float))
             joints = list(self.compiler.joints.values())
             self.joint_q_indices = wp.array([j["q"] for j in joints], dtype=int)
             self.joint_dofs = wp.array([j["dof"] for j in joints], dtype=int)
@@ -284,6 +344,24 @@ class NewtonVBDProvider:
     def _require_open(self):
         if self.closed:
             raise RuntimeError("Newton VBD provider is closed")
+
+    @contextmanager
+    def _scoped_deterministic(self):
+        """Isolate module compilation from process-global wp.config.deterministic."""
+        wp = self.wp
+        mode = self._solver_deterministic
+        if mode is None or not hasattr(wp.config, "deterministic"):
+            yield
+            return
+        saved_mode = wp.config.deterministic
+        saved_max_records = wp.config.deterministic_max_records
+        wp.config.deterministic = mode
+        wp.config.deterministic_max_records = 0
+        try:
+            yield
+        finally:
+            wp.config.deterministic = saved_mode
+            wp.config.deterministic_max_records = saved_max_records
 
     def _self_contact_detector(self):
         if not self.solver.particle_enable_self_contact:
@@ -353,57 +431,60 @@ class NewtonVBDProvider:
 
     def _simulate(self, dt):
         wp, k, m, c, s = self.wp, self.kernels, self.model, self.contacts, self.solver
-        self.state.clear_forces()
-        if self.compiler.joints:
-            self.newton.eval_ik(m, self.state, self.state.joint_q, self.state.joint_qd)
-            wp.launch(k.joint_drive_targets, len(self.compiler.joints),
-                    [dt, self.joint_q_indices, self.joint_dofs, self.joint_kinds, self.joint_gains, self.joint_limits,
-                     self.state.joint_q, self.state.joint_qd, self.requested_targets,
-                     self.limited_targets, self.control.joint_target_q, m.joint_target_ke, m.joint_target_kd], device=m.device)
-        if m.body_count:
-            wp.launch(k.copy_body_forces, m.body_count,
-                      [self.body_drive, self.body_external, self.state.body_f], device=m.device)
-            wp.copy(self.body_previous, self.state.body_q)
-        if m.particle_count:
-            wp.launch(k.soft_external_forces, m.particle_count,
-                    [self.state.particle_qd, m.particle_mass, self.damping,
-                     self.particle_external, self.state.particle_f], device=m.device)
-        if not self.config.rigid_soft_dat:
-            self.pipeline.collide(self.state, c)
-        s.step(self.state, self.next_state, self.control, None if self.config.rigid_soft_dat else c, dt)
-        self.state, self.next_state = self.next_state, self.state
-        if m.tet_count:
-            wp.launch(k.track_tet_volume, m.tet_count,
-                      [self.state.particle_q, m.tet_indices, m.tet_poses, self.minimum_tet_volume], device=m.device)
-        self.nodal_force.zero_()
-        self.soft_drive.zero_()
-        self.body_drive.zero_()
-        if m.particle_count and m.shape_count:
-            wp.launch(k.soft_contact_forces, self.config.soft_contact_capacity,
-                    [dt, c.soft_contact_count, c.soft_contact_indices, c.soft_contact_barycentric,
-                     c.soft_contact_shape, c.soft_contact_body_pos, c.soft_contact_body_vel, c.soft_contact_normal,
-                     self.state.particle_q, s.particle_q_prev, m.particle_radius,
-                     self.state.body_q, self.body_previous, self.state.body_qd, m.body_com, m.shape_body,
-                     m.shape_margin, s.body_particle_contact_penalty_k, s.body_particle_contact_material_kd,
-                     s.body_particle_contact_material_mu, float(s.friction_epsilon), self.config.rigid_soft_dat,
-                     self.contact_force, self.nodal_force, self.contact_position,
-                     self.maximum_soft_penetration], device=m.device)
-            wp.launch(k.soft_belt_traction, self.config.soft_contact_capacity,
-                    [c.soft_contact_count, c.soft_contact_indices, c.soft_contact_barycentric, c.soft_contact_shape,
-                     c.soft_contact_normal, self.contact_force, self.surface_active, self.soft_drive], device=m.device)
-        if m.body_count:
-            self.rigid_contact_output = s.collect_rigid_contact_forces(self.state.body_q, self.body_previous, c, dt)
-            b0, b1, p0, p1, force, count = self.rigid_contact_output
-            wp.launch(k.rigid_belt_load, self.config.rigid_contact_capacity,
-                    [dt, count, c.rigid_contact_shape0, c.rigid_contact_shape1, b0, b1, p0, p1,
-                     c.rigid_contact_normal, force, self.surface_velocity, self.surface_active, self.state.body_q,
-                     self.state.body_qd, m.body_com, m.body_mass, self.config.belt_friction,
-                     self.body_drive], device=m.device)
-        if self.peak_contact_counts is not None:
-            wp.launch(k.track_scalar_peak, 1, [c.rigid_contact_count, self.peak_contact_counts, 0], device=m.device)
-            wp.launch(k.track_scalar_peak, 1, [c.soft_contact_count, self.peak_contact_counts, 1], device=m.device)
-        if s.particle_enable_self_contact:
-            self._record_self_contact_peaks()
+        with self._scoped_deterministic():
+            if hasattr(s, "_apply_module_options"):
+                s._apply_module_options()
+            self.state.clear_forces()
+            if self.compiler.joints:
+                self.newton.eval_ik(m, self.state, self.state.joint_q, self.state.joint_qd)
+                wp.launch(k.joint_drive_targets, len(self.compiler.joints),
+                        [dt, self.joint_q_indices, self.joint_dofs, self.joint_kinds, self.joint_gains, self.joint_limits,
+                         self.state.joint_q, self.state.joint_qd, self.requested_targets,
+                         self.limited_targets, self.control.joint_target_q, m.joint_target_ke, m.joint_target_kd], device=m.device)
+            if m.body_count:
+                wp.launch(k.copy_body_forces, m.body_count,
+                          [self.body_drive, self.body_external, self.state.body_f], device=m.device)
+                wp.copy(self.body_previous, self.state.body_q)
+            if m.particle_count:
+                wp.launch(k.soft_external_forces, m.particle_count,
+                        [self.state.particle_qd, m.particle_mass, self.damping,
+                         self.particle_external, self.state.particle_f], device=m.device)
+            if not self.config.rigid_soft_dat:
+                self.pipeline.collide(self.state, c)
+            s.step(self.state, self.next_state, self.control, None if self.config.rigid_soft_dat else c, dt)
+            self.state, self.next_state = self.next_state, self.state
+            if m.tet_count:
+                wp.launch(k.track_tet_volume, m.tet_count,
+                          [self.state.particle_q, m.tet_indices, m.tet_poses, self.minimum_tet_volume], device=m.device)
+            self.nodal_force.zero_()
+            self.soft_drive.zero_()
+            self.body_drive.zero_()
+            if m.particle_count and m.shape_count:
+                wp.launch(k.soft_contact_forces, self.config.soft_contact_capacity,
+                        [dt, c.soft_contact_count, c.soft_contact_indices, c.soft_contact_barycentric,
+                         c.soft_contact_shape, c.soft_contact_body_pos, c.soft_contact_body_vel, c.soft_contact_normal,
+                         self.state.particle_q, s.particle_q_prev, m.particle_radius,
+                         self.state.body_q, self.body_previous, self.state.body_qd, m.body_com, m.shape_body,
+                         m.shape_margin, s.body_particle_contact_penalty_k, s.body_particle_contact_material_kd,
+                         s.body_particle_contact_material_mu, float(s.friction_epsilon), self.config.rigid_soft_dat,
+                         self.contact_force, self.nodal_force, self.contact_position,
+                         self.maximum_soft_penetration], device=m.device)
+                wp.launch(k.soft_belt_traction, self.config.soft_contact_capacity,
+                        [c.soft_contact_count, c.soft_contact_indices, c.soft_contact_barycentric, c.soft_contact_shape,
+                         c.soft_contact_normal, self.contact_force, self.surface_active, self.soft_drive], device=m.device)
+            if m.body_count:
+                self.rigid_contact_output = s.collect_rigid_contact_forces(self.state.body_q, self.body_previous, c, dt)
+                b0, b1, p0, p1, force, count = self.rigid_contact_output
+                wp.launch(k.rigid_belt_load, self.config.rigid_contact_capacity,
+                        [dt, count, c.rigid_contact_shape0, c.rigid_contact_shape1, b0, b1, p0, p1,
+                         c.rigid_contact_normal, force, self.surface_velocity, self.surface_active, self.state.body_q,
+                         self.state.body_qd, m.body_com, m.body_mass, self.config.belt_friction,
+                         self.body_drive], device=m.device)
+            if self.peak_contact_counts is not None:
+                wp.launch(k.track_scalar_peak, 1, [c.rigid_contact_count, self.peak_contact_counts, 0], device=m.device)
+                wp.launch(k.track_scalar_peak, 1, [c.soft_contact_count, self.peak_contact_counts, 1], device=m.device)
+            if s.particle_enable_self_contact:
+                self._record_self_contact_peaks()
 
     def advance_microstep(self, dt, actions=None):
         from ..._core import SimulationMicrostepResult
@@ -450,10 +531,11 @@ class NewtonVBDProvider:
             self.solver.rebuild_bvh(self.state)
         self.microsteps = self.tick = 0
         self._targets.fill(0.)
-        self.requested_targets.assign(self._targets)
-        self.control.joint_target_q.zero_()
-        self.control.joint_target_qd.zero_()
-        self.control.joint_f.zero_()
+        if self.control.joint_target_q is not None:
+            self.requested_targets.assign(self._targets)
+            self.control.joint_target_q.zero_()
+            self.control.joint_target_qd.zero_()
+            self.control.joint_f.zero_()
         self.limited_targets.zero_()
         if self.compiler.joints:
             wp.launch(self.kernels.restore_joint_drive_gains, len(self.compiler.joints),

@@ -78,9 +78,22 @@ def test_config_and_collision_filter_contract():
                    {'rigid_soft_contact_stiffness': float('nan')},
                    {'rigid_soft_contact_stiffness': float('inf')},
                    {'rigid_soft_contact_stiffness': True},
+                   {'deterministic': 'invalid'}, {'deterministic': True}, {'deterministic': 1},
+                   {'deterministic': 'run_to_run', 'self_contact': True, 'capture_graph': True},
+                   {'deterministic': 'gpu_to_gpu', 'self_contact': True, 'capture_graph': True},
+                   {'membrane_strain_relaxation_time': -0.01},
+                   {'membrane_strain_relaxation_time': float('nan')},
+                   {'membrane_strain_relaxation_time': True},
+                   {'bending_relaxation_time': -0.01},
+                   {'bending_relaxation_time': float('inf')},
+                   {'bending_relaxation_time': True},
                    {'joint_linear_damping': -1.}):
         with pytest.raises(ValueError):
             NewtonVBDConfig(**values)
+    # Valid deterministic combinations (non-graphed, non-self-contact, or contacts-only with graph).
+    assert NewtonVBDConfig(deterministic='contacts', self_contact=True, capture_graph=True).deterministic == 'contacts'
+    assert NewtonVBDConfig(deterministic='run_to_run', self_contact=True, capture_graph=False).deterministic == 'run_to_run'
+    assert NewtonVBDConfig(deterministic='gpu_to_gpu', self_contact=False, capture_graph=True).deterministic == 'gpu_to_gpu'
     # Legacy positional arguments up through rigid_soft_dat must retain exact field binding.
     positional = NewtonVBDConfig(
         'cpu', .004, 6, 12, .0015, .003, 1.5e5, 20., 800., .2, 1.5, .01, .75, .88,
@@ -96,7 +109,13 @@ def test_config_and_collision_filter_contract():
     assert positional.capture_graph is False
     assert positional.rigid_soft_dat is True
     assert positional.rigid_soft_contact_stiffness is None
+    assert positional.deterministic == 'none'
+    assert positional.membrane_strain_relaxation_time is None
+    assert positional.bending_relaxation_time is None
     assert NewtonVBDConfig(rigid_soft_contact_stiffness=2500.).rigid_soft_contact_stiffness == pytest.approx(2500.)
+    split_cfg = NewtonVBDConfig(strain_relaxation_time=.002, membrane_strain_relaxation_time=0., bending_relaxation_time=.04)
+    assert split_cfg.membrane_strain_relaxation_time == 0.0
+    assert split_cfg.bending_relaxation_time == pytest.approx(.04)
     assert interacts(dict(collision_layer=1, collision_mask=2), dict(collision_layer=2, collision_mask=0))
     assert not interacts(dict(collision_layer=1, collision_mask=0), dict(collision_layer=2, collision_mask=0))
     # Dependency-free check: finalize_self_contact_filters must never silently skip missing detectors.
@@ -887,3 +906,176 @@ def test_cuda_reset_graph_parity_joint_gains_capacity_peaks_and_close_cleanup():
     # After warm-up on cycle 0, Warp's live mempool usage and device usage must stay flat.
     assert max(pool_after_cycles[1:]) - min(pool_after_cycles[1:]) < 8 * 1024 * 1024
     assert max(used_after_cycles[1:]) - min(used_after_cycles[1:]) < 64 * 1024 * 1024
+
+
+@pytest.mark.skipif(os.environ.get('GOBOT_RUN_NEWTON_GPU_TEST') != '1', reason='explicit CUDA opt-in')
+def test_cuda_deterministic_modes_global_isolation_and_real_overflow_capture():
+    import warp as wp
+    from gobot.sim.providers import _newton_vbd_kernels as kernels
+
+    wp.init()
+    snap_film = _small_snapshot()
+    nx, ny = 6, 5
+    verts = [[.01 * x - .025, .01 * y - .02, .015 + .001 * ((x + y) % 2)]
+             for y in range(ny) for x in range(nx)]
+    tris = []
+    for y in range(ny - 1):
+        for x in range(nx - 1):
+            a = y * nx + x
+            tris.extend((a, a + 1, a + nx, a + 1, a + nx + 1, a + nx))
+    snap_film['deformables'][0].update(
+        model=1, vertices=verts, triangles=tris, tetrahedra=[],
+        thickness=.0002, bending_stiffness=.0005, self_collision_enabled=True,
+    )
+
+    # 1. Global wp.config.deterministic must never leak into deterministic='none' (neither graphed
+    #    nor non-graphed), must not trigger graph-capture OOM, and must be restored unchanged.
+    saved_mode = wp.config.deterministic
+    saved_max_records = wp.config.deterministic_max_records
+    try:
+        wp.config.deterministic = wp.DeterministicMode.RUN_TO_RUN
+        wp.config.deterministic_max_records = 7
+        for capture_graph in (True, False):
+            p = NewtonVBDProvider(
+                snap_film,
+                config=NewtonVBDConfig(
+                    substeps=4, self_contact=True, capture_graph=capture_graph, deterministic='none',
+                    rigid_soft_contact_stiffness=8000., rigid_soft_contact_damping=.5,
+                    strain_relaxation_time=.002, membrane_strain_relaxation_time=0., bending_relaxation_time=.04,
+                    rigid_contact_capacity=128, soft_contact_capacity=4096, body_particle_contact_capacity=4096,
+                ),
+            )
+            try:
+                assert wp.config.deterministic == wp.DeterministicMode.RUN_TO_RUN
+                assert wp.config.deterministic_max_records == 7
+                assert p.graph_captured is capture_graph
+                assert p.pipeline.deterministic is False
+                assert p.solver._particle_contact_use_gather is False
+                assert wp.get_module_options(kernels)['deterministic'] == wp.DeterministicMode.NOT_GUARANTEED
+                # Verify membrane vs bending damping split on compiled cloth arrays.
+                np.testing.assert_array_equal(p.model.tri_materials.numpy()[:, 2], 0.0)
+                eb = p.model.edge_bending_properties.numpy()
+                np.testing.assert_allclose(eb[:, 1], eb[:, 0] * 0.04, rtol=1.e-6)
+                p.step(nsteps=15)
+                assert wp.config.deterministic == wp.DeterministicMode.RUN_TO_RUN
+                assert wp.config.deterministic_max_records == 7
+            finally:
+                p.close()
+    finally:
+        wp.config.deterministic = saved_mode
+        wp.config.deterministic_max_records = saved_max_records
+
+    # 2. Explicit 'contacts' mapping enables CollisionPipeline sorting while keeping fast non-gather VBD + graph.
+    p_contacts = NewtonVBDProvider(
+        snap_film,
+        config=NewtonVBDConfig(
+            substeps=4, self_contact=True, capture_graph=True, deterministic='contacts',
+            rigid_soft_contact_stiffness=8000., rigid_soft_contact_damping=.5,
+            rigid_contact_capacity=128, soft_contact_capacity=4096, body_particle_contact_capacity=4096,
+        ),
+    )
+    try:
+        assert p_contacts.graph_captured is True
+        assert p_contacts.pipeline.deterministic is True
+        assert p_contacts.solver._particle_contact_use_gather is False
+        p_contacts.step(nsteps=20)
+    finally:
+        p_contacts.close()
+
+    # 3. Resting cloth with self-contact achieves bitwise repeatability under both run_to_run and gpu_to_gpu.
+    for mode, expected_wp in (('run_to_run', wp.DeterministicMode.RUN_TO_RUN),
+                              ('gpu_to_gpu', wp.DeterministicMode.GPU_TO_GPU)):
+        runs = []
+        for _ in range(2):
+            p = NewtonVBDProvider(
+                snap_film,
+                config=NewtonVBDConfig(
+                    substeps=4, self_contact=True, capture_graph=False, deterministic=mode,
+                    rigid_soft_contact_stiffness=8000., rigid_soft_contact_damping=.5,
+                    rigid_contact_capacity=128, soft_contact_capacity=4096, body_particle_contact_capacity=4096,
+                ),
+            )
+            try:
+                assert p.pipeline.deterministic is True
+                assert p.solver._particle_contact_use_gather is True
+                assert wp.get_module_options(kernels)['deterministic'] == expected_wp
+                p.step(nsteps=40)
+                st = p.read_state()
+                runs.append((
+                    st['deformables']['soft']['positions'],
+                    st['deformables']['soft']['velocities'],
+                    st['deformables']['soft']['contact_forces'],
+                ))
+            finally:
+                p.close()
+        for a, b in zip(runs[0], runs[1], strict=True):
+            np.testing.assert_array_equal(a, b)
+
+    # 4. Moving belt with dynamic rigid carton + soft block under run_to_run + graph (self_contact=False):
+    #    rigid contact sorting + deterministic rigid_belt_load give bitwise-exact rigid body motion;
+    #    soft body stays tightly bounded (Newton 1.7 soft_contacts_sdf does not sort soft contact slots).
+    snap_belt = _small_snapshot()
+    mat = deepcopy(snap_belt['robots'][0]['links'][0]['shapes'][0]['material'])
+    snap_belt['robots'].append({
+        'name': 'carton', 'standalone_rigid_body': True,
+        'links': [{
+            'name': 'body',
+            'global_transform': {'matrix': [[1., 0., 0., 0.14], [0., 1., 0., 0.], [0., 0., 1., 0.045], [0., 0., 0., 1.]]},
+            'mass': 0.5, 'center_of_mass': [0., 0., 0.],
+            'inertia_diagonal': [0.0005, 0.0005, 0.0005],
+            'inertia_off_diagonal': [0., 0., 0.], 'inertia_orientation': [1., 0., 0., 0.],
+            'shapes': [{
+                'name': 'box', 'path': '/root/VBDRegression/carton/body/box', 'type': 1, 'size': [0.08, 0.08, 0.08],
+                'transform': {'matrix': [[1., 0., 0., 0.14], [0., 1., 0., 0.], [0., 0., 1., 0.045], [0., 0., 0., 1.]]},
+                'collision_layer': 1, 'collision_mask': 1, 'rest_offset': 0., 'contact_offset': 0.002,
+                'disabled': False, 'material': mat,
+            }],
+        }], 'joints': [],
+    })
+    belt_runs = []
+    for _ in range(2):
+        p = NewtonVBDProvider(
+            snap_belt,
+            config=NewtonVBDConfig(
+                substeps=4, self_contact=False, capture_graph=True, deterministic='run_to_run',
+                rigid_soft_contact_stiffness=8000., rigid_soft_contact_damping=.5,
+                rigid_contact_capacity=256, soft_contact_capacity=4096, body_particle_contact_capacity=4096,
+            ),
+        )
+        try:
+            assert p.graph_captured is True
+            p.set_surface_velocity('ground', 'support', (0.15, 0., 0.))
+            p.step(nsteps=100)
+            st = p.read_state()
+            belt_runs.append((st['links']['carton/body'], st['deformables']['soft']['positions']))
+        finally:
+            p.close()
+    np.testing.assert_array_equal(belt_runs[0][0], belt_runs[1][0])
+    np.testing.assert_allclose(belt_runs[0][1], belt_runs[1][1], atol=1.e-4)
+
+    # 5. End-to-end real GPU overflow capture through the peak-tracking kernel: intentionally undersize
+    #    soft_contact_capacity so actual impact overflows on GPU, then zero current count before read_state().
+    p_ovf = NewtonVBDProvider(
+        _small_snapshot(),
+        config=NewtonVBDConfig(
+            substeps=4, self_contact=False, capture_graph=True,
+            rigid_soft_contact_stiffness=8000., rigid_soft_contact_damping=.5,
+            rigid_contact_capacity=128, soft_contact_capacity=8, body_particle_contact_capacity=4096,
+        ),
+    )
+    try:
+        p_ovf.step(nsteps=60)
+        # Clear current contact count to prove historical overflow latched by the GPU peak kernel still trips.
+        p_ovf.contacts.soft_contact_count.zero_()
+        usage = p_ovf.capacity_usage()
+        assert usage['soft_contacts']['current'] == 0
+        assert usage['soft_contacts']['peak'] >= 8
+        assert usage['soft_contacts']['overflowed'] is True
+        with pytest.raises(RuntimeError, match='soft contact capacity exhausted'):
+            p_ovf.read_state()
+        p_ovf.reset()
+        usage_reset = p_ovf.capacity_usage()
+        assert usage_reset['soft_contacts']['peak'] == 0
+        assert usage_reset['soft_contacts']['overflowed'] is False
+    finally:
+        p_ovf.close()
