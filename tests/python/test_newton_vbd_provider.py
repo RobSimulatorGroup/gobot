@@ -1352,3 +1352,117 @@ def test_cuda_deterministic_modes_global_isolation_and_real_overflow_capture():
     finally:
         wp.config.deterministic = saved_mode
         wp.config.deterministic_max_records = saved_max_records
+
+
+@pytest.mark.skipif(os.environ.get('GOBOT_RUN_NEWTON_GPU_TEST') != '1', reason='explicit CUDA opt-in')
+def test_cuda_in_process_cross_scene_carton_blue_yellow_stability(monkeypatch, legacy_conveyor_snapshot):
+    """In-process Carton -> Blue -> Yellow scene transitions with dirty VRAM must keep Yellow quiet."""
+    from dataclasses import replace
+    import gc
+    import warp as wp
+
+    monkeypatch.syspath_prepend(str(EXAMPLE))
+    from conveyor_newton_batch import TrialMetrics
+    from conveyor_newton_runtime import default_config, prepare_snapshot
+
+    # 1. Rigid carton drop + moving belt in the same process.
+    carton_snap = deepcopy(legacy_conveyor_snapshot)
+    carton_snap['robots'] = [
+        r for r in carton_snap['robots']
+        if r['name'] in ('warehouse_frame', 'conveyor', 'carton_wide', 'carton_tall')
+    ]
+    carton_snap['deformables'] = []
+    p_carton = NewtonVBDProvider(
+        carton_snap,
+        config=replace(
+            default_config(),
+            rigid_contact_capacity=2048, soft_contact_capacity=64, body_particle_contact_capacity=64,
+        ),
+    )
+    try:
+        p_carton.set_surface_velocity('conveyor', 'belt_surface', (0.15, 0., 0.))
+        p_carton.step(nsteps=250)
+        st_carton = p_carton.read_state()
+        assert np.isfinite(p_carton.state.body_q.numpy()).all()
+        assert np.isfinite(p_carton.state.body_qd.numpy()).all()
+        assert not any(v['overflowed'] for v in p_carton.capacity_usage().values())
+        assert st_carton['time'] == pytest.approx(0.5)
+    finally:
+        p_carton.close()
+
+    # 2. Blue film/contents soft parcel in the same process.
+    blue_snap = deepcopy(legacy_conveyor_snapshot)
+    blue_snap['robots'] = [r for r in blue_snap['robots'] if r['name'] in ('warehouse_frame', 'conveyor')]
+    blue_snap['deformables'] = [b for b in blue_snap['deformables'] if b['name'].startswith('soft_mailer_blue')]
+    p_blue = NewtonVBDProvider(
+        blue_snap,
+        config=replace(
+            default_config(),
+            rigid_contact_capacity=2048, soft_contact_capacity=32768, body_particle_contact_capacity=16384,
+        ),
+    )
+    try:
+        p_blue.set_surface_velocity('conveyor', 'belt_surface', (0.12, 0., 0.))
+        p_blue.step(nsteps=250)
+        st_blue = p_blue.read_state()
+        assert np.isfinite(p_blue.state.particle_q.numpy()).all()
+        assert st_blue['minimum_tet_volume_ratio'] > .5
+        assert st_blue['max_soft_penetration'] < .001
+        assert not any(v['overflowed'] for v in p_blue.capacity_usage().values())
+    finally:
+        p_blue.close()
+
+    # 3. Churn non-zero GPU arrays in Warp's mempool before building the yellow mailer.
+    wp.init()
+    rng = np.random.default_rng(2026)
+    dirty_bufs = [
+        wp.array(rng.standard_normal((8_000_000,), dtype=np.float32), dtype=float, device='cuda:0')
+        for _ in range(4)
+    ]
+    wp.synchronize_device('cuda:0')
+    del dirty_bufs
+    gc.collect()
+
+    # 4. Unattended yellow mailer with frozen production config, unchanged sampling period (20 ticks),
+    #    unchanged quiet window start (t >= 1.0 s), and unchanged TrialMetrics hard thresholds (duration >= 2.0 s).
+    context = gobot.app.create_context()
+    try:
+        context.set_project_path(str(EXAMPLE))
+        context.load_scene('res://conveyor_packages.jscn')
+        yellow_snap = prepare_snapshot(context.compile_physics_scene_snapshot())
+    finally:
+        context.clear_scene()
+    yellow_snap['robots'] = [r for r in yellow_snap['robots'] if r['name'] in ('warehouse_frame', 'conveyor')]
+    yellow_snap['deformables'] = [b for b in yellow_snap['deformables'] if b['name'].startswith('soft_pouch_yellow')]
+    p_yellow = NewtonVBDProvider(
+        yellow_snap,
+        config=replace(
+            default_config(),
+            rigid_contact_capacity=2048, soft_contact_capacity=32768, body_particle_contact_capacity=16384,
+        ),
+    )
+    metrics = TrialMetrics(yellow_snap)
+    try:
+        mass = p_yellow.model.particle_mass.numpy().astype(np.float64)
+        kinetic_samples = []
+        # 76 * 20 ticks = 3.04 s total -> 2.04 s (>= 2.0 s) quiet window starting at t = 1.0 s.
+        for _ in range(76):
+            p_yellow.step(nsteps=20)
+            st_yellow = p_yellow.read_state()
+            metrics.update(st_yellow, 'settle_after_release')
+            velocity = p_yellow.state.particle_qd.numpy().astype(np.float64)
+            kinetic_samples.append((st_yellow['time'], float(np.sum(mass[:, None] * velocity ** 2) / 2)))
+        assert max(energy for t, energy in kinetic_samples if t >= 1.) < 1.e-6
+        report = metrics.report()
+        assert report['acceptance']['unattended_parcel_stability'], report['unattended_parcel']
+        assert report['minimum_tet_volume_ratio'] > .5
+        assert report['maximum_soft_penetration_m'] < .001
+        assert not any(v['overflowed'] for v in p_yellow.capacity_usage().values())
+        p_yellow.reset()
+        p_yellow.step(nsteps=20)
+        st_post_reset = p_yellow.read_state()
+        assert np.isfinite(p_yellow.state.particle_q.numpy()).all()
+        assert st_post_reset['minimum_tet_volume_ratio'] > .5
+        assert not any(v['overflowed'] for v in p_yellow.capacity_usage().values())
+    finally:
+        p_yellow.close()

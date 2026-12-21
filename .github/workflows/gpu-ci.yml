@@ -140,8 +140,7 @@ jobs:
           GOBOT_RUN_NEWTON_GPU_TEST: "1"
         run: |
           uv run --no-sync python tests/python/test_newton_provider.py
-          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_newton_vbd_provider.py -k "not test_cuda_unattended_yellow_mailer_stays_quiet_after_initial_settling"
-          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_newton_vbd_provider.py -k test_cuda_unattended_yellow_mailer_stays_quiet_after_initial_settling
+          uv run --no-sync python tests/python/run_required_pytest.py -q tests/python/test_newton_vbd_provider.py
 
       - name: Test GPU articulation, tracking, and EPA regressions
         env:

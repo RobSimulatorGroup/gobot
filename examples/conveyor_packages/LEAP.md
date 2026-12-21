@@ -161,11 +161,18 @@ an error; its partial measurements are retained. Drop-only runs check contact,
 volume, completion and reset without claiming a successful grasp.
 
 Rigid shape contacts, particle contacts, and rigid/film contacts use separate
-damping. The stronger carton impact damping must not be averaged into the
-gram-scale film contacts; a provider-local Newton adapter enforces that split.
-The workcell also enables 20 ms of strain relaxation for the film and contents;
-this damps changes of shape without resisting rigid translation. Joint
-constraint damping reduces oscillation of the floating wrist stages. Static
+stiffness and damping (`contact_damping=1000`, `rigid_soft_contact_stiffness=8000 N/m`,
+`rigid_soft_contact_damping=0.5`, `soft_contact_damping=0.3`). The stronger
+rigid contact stiffness (`2.0e5 N/m`) and carton impact damping must not be
+averaged into the gram-scale film contacts; a provider-local Newton adapter
+enforces that split by updating both `body_particle_contact_penalty_k` and
+`body_particle_contact_material_ke/kd` (`rigid_soft_contact_stiffness=None`
+retains Newton's native averaging for generic callers). Strain relaxation is
+split across tetrahedral fill (`strain_relaxation_time=0.002 s`), cloth
+membrane (`membrane_strain_relaxation_time=0.0 s`), and cloth bending
+(`bending_relaxation_time=0.04 s`), damping shape/fold oscillations without
+resisting rigid translation or introducing excessive in-plane membrane Kelvin
+stiffness. Joint constraint damping reduces oscillation of the floating wrist stages. Static
 table boxes retain vertex, edge and face contacts, including when a bag crosses
 an edge. Opposing fingertip pads also collide with one another, preventing
 the jaws from crossing through a closed film fold. The pinching poses were
@@ -182,14 +189,16 @@ Density is adjusted to retain the 14 g film mass; the visible face geometry
 and the material's fine crease maps are retained.
 
 The Newton adapter also makes edge-edge exclusion lists reciprocal before
-capturing CUDA graphs. Newton 1.6's topological filter can treat the same pair
+capturing CUDA graphs. Newton 1.7's topological filter can treat the same pair
 differently in the two query directions because bending adjacency contains
 opposite hinge vertices as well as edge endpoints. Its edge-contact solver
 evaluates each side separately, so an asymmetric filter can leave a force
 without its reaction. Folded film could then start moving even with the belt
-and hands stopped. The adapter preserves each exclusion in both directions;
-non-neighbor self-contact and shell/contents contacts remain enabled. Bending
-hinges also participate in particle coloring, including both opposite vertices.
+and hands stopped. The adapter preserves each exclusion in both directions
+(including when `rigid_soft_dat=True` uses the solver-owned self-contact
+detector, failing explicitly if a required detector or edge-filtering list is
+missing); non-neighbor self-contact and shell/contents contacts remain enabled.
+Bending hinges also participate in particle coloring, including both opposite vertices.
 The folded-film regression evaluates loaded internal contacts at a common pose
 and checks both reciprocal pairs and zero resultant force. Before the repair,
 that fixture produced a spurious resultant of about 3.7 N.
@@ -198,8 +207,33 @@ CUDA regression tests exercise flat and tilted carton drops, require their
 post-impact rebound to stay below 1 cm and 2.5 cm respectively, and check that
 a resting lightweight shell/contents pair loses motion energy. A moving/stopped
 belt test checks transport distance, height and residual speed. An eight-second
-yellow-mailer regression samples the full delayed-instability window. Full motion
-recordings still need visual review for grasp slip and oscillation.
+yellow-mailer regression samples the full delayed-instability window, and an
+in-process `Carton -> Blue -> Yellow` cross-scene regression checks stability
+after preceding rigid/soft worlds and Warp mempool churn. GPU CI runs
+`tests/python/test_newton_vbd_provider.py` in a single unfiltered process. Full
+motion recordings still need visual review for grasp slip and oscillation.
+
+Validation status (RTX 4070, Newton 1.7.0 / Warp 1.17.0, frozen production
+config with `deterministic="none"` and `capture_graph=True`; isolated 8 s and
+full 21.0 s LEAP metrics are reported separately):
+
+- **Isolated 8 s unattended yellow mailer (`10 × 8 s` stress matrix across
+  isolated processes, same-process rebuilds, 1.2 GiB dirty-VRAM churn, and
+  preceding `Carton+Blue` / `Sharpa+Blue` scenes)**: 10/10 passed all hard
+  thresholds (worst `peak_ke = 8.68e-9 J` vs `1e-6 J` limit [115× margin],
+  worst `sample_max_displacement = 0.3388 mm` vs `1.00 mm` limit [2.95× margin],
+  worst `rms_speed = 9.07e-4 m/s` vs `0.01 m/s`, worst `center_drift = 0.0640 mm`
+  vs `3.0 mm`, worst `height_variation = 0.0093 mm` vs `2.0 mm`, worst
+  `rest_rms = 0.1496 mm` vs `2.0 mm`, worst `max_soft_penetration = 0.0212 mm`
+  vs `1.0 mm`, worst `min_tet_volume_ratio = 0.9959 > 0.5`). Two of the ten runs
+  (`0.2334 mm` at `t = 1.04 s` and `0.3388 mm` at `t = 1.16 s`) exceeded the
+  stricter internal `0.20 mm` (5×) calibration target within the first 160 ms
+  after the `t >= 1.0 s` window opened; all original hard thresholds, assets,
+  sampling period, and 8 s observation window remain unchanged.
+- **Full 21.0 s LEAP headless acceptance**: 13/13 checks passed
+  (`accepted=true`), with `conveyor_stability.maximum_sample_vertex_rise =
+  3.281 mm <= 5.0 mm`, `maximum_soft_penetration = 0.646 mm <= 1.0 mm`, and
+  yellow `maximum_sample_vertex_displacement = 0.2174 mm <= 1.0 mm`.
 
 These checks establish motion stability, not exact energy conservation. VBD
 solves an implicit-Euler variational objective, which is not the physical sum
@@ -210,10 +244,30 @@ eight seconds; after the first second it must stay below 1 microjoule. It does
 not account for elastic/contact potential or motor work, so this is a delayed
 motion-growth check rather than a complete energy budget.
 
+`NewtonVBDConfig.deterministic` exposes four modes: `"none"` (default
+high-speed path with CUDA Graph capture), `"contacts"` (`CollisionPipeline(deterministic=True)`),
+`"run_to_run"` (`wp.DeterministicMode.RUN_TO_RUN`), and `"gpu_to_gpu"`
+(`wp.DeterministicMode.GPU_TO_GPU`). Exact Newton 1.7 / Warp 1.17 scope limits:
+`run_to_run` and `gpu_to_gpu` reject `self_contact=True` combined with
+`capture_graph=True` up front to avoid Warp deterministic workspace OOM inside
+graph capture; `CollisionPipeline(deterministic=True)` orders rigid contacts
+only, while `soft_contacts_sdf` (rigid-soft contacts) and diagnostic peak
+kernels remain unsorted GPU atomic reductions. Process-wide Warp deterministic
+options (`wp.config.deterministic`, `wp.config.deterministic_max_records`) are
+scoped under a module-level `threading.RLock` during provider init, non-graphed
+stepping, and reset while keeping captured CUDA Graph replays lock-free;
+external callers mutating `wp.config.deterministic` directly outside
+`NewtonVBDProvider` are outside that lock boundary. Seven device-side contact
+and collision channels accumulate per-episode peaks across solver refreshes
+(`capacity_usage()`) so transient overflows cannot hide before `read_state()`.
+`reset()` restores both the captured graph's ping-pong initial state pair and
+baseline joint drive gains; `close()` releases CUDA graphs and device buffers
+idempotently.
+
 Current provider scope is one environment with primitive/mesh rigid shapes,
 fixed/prismatic/revolute joints, shells and tetrahedral solids. Unsupported
 heightfields, couplings, sensors and kinematic deformables fail explicitly.
-Newton 1.6 VBD does not impose exact actuator effort limits: this adapter
+Newton 1.7 VBD does not impose exact actuator effort limits: this adapter
 limits target slew and the requested PD drive impedance, but the implicit
 constraint reaction can exceed that request. `exact_effort_limits` is therefore
 false; reported drive efforts are estimates, not force-sensor measurements.
