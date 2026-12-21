@@ -663,6 +663,11 @@ def test_play_builds_bounded_soft_and_grip_contact_force_arrows() -> None:
         == ("found", "force", "pos", "normal", "tangent")
         for spec in specs
     )
+    batch_specs = play._grip_sensor_specs(fields=("found", "force", "dist"))
+    assert all(
+        spec.fields == ("found", "force", "dist")
+        for spec in batch_specs
+    )
 
     local_forces = torch.tensor(
         [[10.0, 2.0, 3.0], [10.0, 2.0, -3.0]]

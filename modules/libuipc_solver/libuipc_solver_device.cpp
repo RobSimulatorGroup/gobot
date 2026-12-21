@@ -164,6 +164,11 @@ void Session::StepDevice(std::uint32_t steps) {
     if (steps == 0) {
         throw std::runtime_error("libuipc step count must be positive");
     }
+    if (!world_->is_valid()) {
+        throw std::runtime_error(
+                "libuipc batch world is invalid; rewind checkpoint or reset "
+                "before stepping");
+    }
     ActivateDevice();
     const auto start = SteadyClock::now();
     last_target_staging_latency_ms_ = 0.0;
@@ -217,6 +222,10 @@ void Session::CaptureDeviceCheckpoint() {
     if (!device_buffers_bound_) {
         throw std::runtime_error(
                 "libuipc batch device buffers are not bound");
+    }
+    if (!world_->is_valid()) {
+        throw std::runtime_error(
+                "libuipc batch world is invalid; cannot capture checkpoint");
     }
     if (checkpoint_frame_.has_value()) {
         throw std::runtime_error(

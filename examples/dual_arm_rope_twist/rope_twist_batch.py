@@ -248,7 +248,9 @@ def _create_provider(args, artifact, solver_config):
             "nconmax": 512,
             "njmax": 2048,
             "contact_sensor_maxmatch": 32,
-            "contact_sensors": _grip_sensor_specs(),
+            "contact_sensors": _grip_sensor_specs(
+                fields=("found", "force", "dist")
+            ),
             "overflow_check_interval": 0,
         },
     )

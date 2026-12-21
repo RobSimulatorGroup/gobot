@@ -26,6 +26,68 @@ namespace {
 
 using uipc::core::SolverDiagnostics;
 
+IpcBatchShardDiagnostics ToShardDiagnostics(const SolverDiagnostics& value) {
+    IpcBatchShardDiagnostics out;
+    out.frame = static_cast<std::uint64_t>(value.frame);
+    out.stage = static_cast<IpcSolverPipelineStage>(value.stage);
+    out.failure_kind = static_cast<IpcSolverFailureKind>(value.failure_kind);
+    out.newton_iterations = static_cast<std::uint32_t>(value.newton_iterations);
+    out.line_search_iterations_total =
+            static_cast<std::uint32_t>(value.line_search_iterations_total);
+    out.line_search_iterations_max =
+            static_cast<std::uint32_t>(value.line_search_iterations_max);
+    out.pcg_iterations_total =
+            static_cast<std::uint32_t>(value.pcg_iterations_total);
+    out.pcg_iterations_max =
+            static_cast<std::uint32_t>(value.pcg_iterations_max);
+    out.pcg_iterations_last =
+            static_cast<std::uint32_t>(value.pcg_iterations_last);
+    out.pcg_relative_residual = value.pcg_relative_residual;
+    out.minimum_step_length = value.minimum_step_length;
+    out.newton_converged = value.newton_converged;
+    out.linear_system_converged = value.linear_system_converged;
+    out.strict_mode = value.strict_mode;
+    out.recovered = value.recovered;
+    out.failure_message = value.failure_message;
+    return out;
+}
+
+class SessionShardEndpoint final : public IpcBatchShardEndpoint {
+public:
+    explicit SessionShardEndpoint(Session* session) : session_(session) {}
+
+    void StepDevice(std::uint32_t steps) override {
+        session_->StepDevice(steps);
+    }
+    void ResetDevice() override { session_->ResetDevice(); }
+    void CaptureDeviceCheckpoint() override {
+        session_->CaptureDeviceCheckpoint();
+    }
+    void RewindDeviceCheckpoint() override {
+        session_->RewindDeviceCheckpoint();
+    }
+    void CommitDeviceCheckpoint() override {
+        session_->CommitDeviceCheckpoint();
+    }
+    void SetOutputFlags(std::uint32_t output_flags) override {
+        session_->SetOutputFlags(output_flags);
+    }
+    void RefreshOutputs(std::uint32_t output_flags) override {
+        session_->RefreshOutputs(output_flags);
+    }
+    void SetRuntimeOptions(
+            const IpcBatchSolverRuntimeOptions& options) override {
+        session_->SetRuntimeOptions(options);
+    }
+    bool IsValid() const override { return session_->IsValid(); }
+    IpcBatchShardDiagnostics GetSolverDiagnostics() const override {
+        return ToShardDiagnostics(session_->GetSolverDiagnostics());
+    }
+
+private:
+    Session* session_{nullptr};
+};
+
 IpcSolverDeviceBufferView OffsetDeviceBuffer(
         IpcSolverDeviceBufferView buffer,
         std::size_t scalar_offset,
@@ -78,7 +140,6 @@ BatchSession::BatchSession(const IpcSolverArtifactView& artifact,
               config.contact_constitution != nullptr
                       ? config.contact_constitution
                       : ""),
-      output_flags_(config.output_flags),
       enable_stage_profiling_(config.enable_stage_profiling),
       workspace_suffix_(MakeBatchWorkspaceSuffix()) {
     if (environment_count_ == 0 || environments_per_shard_ == 0 ||
@@ -91,7 +152,7 @@ BatchSession::BatchSession(const IpcSolverArtifactView& artifact,
         throw std::runtime_error(
                 "libuipc batch v5 requires external affine proxies");
     }
-    ValidateOutputFlags(output_flags_);
+    ValidateOutputFlags(config.output_flags);
     const std::filesystem::path workspace_root =
             config.solver.workspace != nullptr &&
                             config.solver.workspace[0] != '\0'
@@ -134,7 +195,7 @@ BatchSession::BatchSession(const IpcSolverArtifactView& artifact,
                 config.line_search_max_iterations,
                 config.linear_system_tolerance_rate,
                 config.strict_convergence,
-                output_flags_));
+                config.output_flags));
     }
     const auto& first_deformables = shards_.front()->DeformableBodies();
     const auto& first_affines = shards_.front()->AffineBodies();
@@ -155,7 +216,22 @@ BatchSession::BatchSession(const IpcSolverArtifactView& artifact,
     for (const BodyRecord& body : deformable_bodies_) {
         deformable_vertex_count_per_environment_ += body.count;
     }
-    UpdateSolverDiagnostics();
+    shard_endpoints_.reserve(shards_.size());
+    std::vector<IpcBatchShardEndpoint*> raw_endpoints;
+    raw_endpoints.reserve(shards_.size());
+    for (const auto& shard : shards_) {
+        shard_endpoints_.push_back(
+                std::make_unique<SessionShardEndpoint>(shard.get()));
+        raw_endpoints.push_back(shard_endpoints_.back().get());
+    }
+    coordinator_.Initialize(
+            std::move(raw_endpoints),
+            IpcBatchSolverRuntimeOptions{
+                    config.newton_max_iterations,
+                    config.line_search_max_iterations,
+                    config.linear_system_tolerance_rate,
+                    config.strict_convergence},
+            config.output_flags);
 }
 
 BatchSession::~BatchSession() {
@@ -242,16 +318,8 @@ void BatchSession::Step(std::uint32_t steps) {
     last_ipc_advance_latency_ms_ = 0.0;
     last_reaction_export_latency_ms_ = 0.0;
     last_state_sync_latency_ms_ = 0.0;
-    failing_shard_index_ = static_cast<std::size_t>(-1);
-    for (std::size_t index = 0; index < shards_.size(); ++index) {
-        const auto& shard = shards_[index];
-        try {
-            shard->StepDevice(steps);
-        } catch (...) {
-            failing_shard_index_ = index;
-            UpdateSolverDiagnostics();
-            throw;
-        }
+    coordinator_.Step(steps);
+    for (const auto& shard : shards_) {
         last_target_staging_latency_ms_ +=
                 shard->LastTargetStagingLatencyMs();
         last_ipc_advance_latency_ms_ +=
@@ -261,9 +329,7 @@ void BatchSession::Step(std::uint32_t steps) {
         last_state_sync_latency_ms_ +=
                 shard->LastStateSyncLatencyMs();
     }
-    frame_ += steps;
     last_step_latency_ms_ = ElapsedMilliseconds(start);
-    UpdateSolverDiagnostics();
 }
 
 void BatchSession::Reset() {
@@ -271,13 +337,7 @@ void BatchSession::Reset() {
         throw std::runtime_error(
                 "libuipc batch device buffers are not bound");
     }
-    for (const auto& shard : shards_) {
-        shard->ResetDevice();
-    }
-    frame_ = 0;
-    checkpoint_frame_.reset();
-    failing_shard_index_ = static_cast<std::size_t>(-1);
-    UpdateSolverDiagnostics();
+    coordinator_.Reset();
 }
 
 void BatchSession::CaptureCheckpoint() {
@@ -285,42 +345,28 @@ void BatchSession::CaptureCheckpoint() {
         throw std::runtime_error(
                 "libuipc batch device buffers are not bound");
     }
-    if (checkpoint_frame_.has_value()) {
-        throw std::runtime_error(
-                "libuipc batch checkpoint slot is already active");
-    }
     const auto start = SteadyClock::now();
-    for (const auto& shard : shards_) {
-        shard->CaptureDeviceCheckpoint();
-    }
-    checkpoint_frame_ = frame_;
+    coordinator_.CaptureCheckpoint();
     last_checkpoint_latency_ms_ = ElapsedMilliseconds(start);
 }
 
 void BatchSession::RewindCheckpoint() {
-    if (!checkpoint_frame_.has_value()) {
+    if (!buffers_bound_) {
         throw std::runtime_error(
-                "libuipc batch checkpoint slot is not active");
+                "libuipc batch device buffers are not bound");
     }
     const auto start = SteadyClock::now();
-    for (const auto& shard : shards_) {
-        shard->RewindDeviceCheckpoint();
-    }
-    frame_ = *checkpoint_frame_;
+    coordinator_.RewindCheckpoint();
     last_checkpoint_latency_ms_ = ElapsedMilliseconds(start);
-    UpdateSolverDiagnostics();
 }
 
 void BatchSession::CommitCheckpoint() {
-    if (!checkpoint_frame_.has_value()) {
+    if (!buffers_bound_) {
         throw std::runtime_error(
-                "libuipc batch checkpoint slot is not active");
+                "libuipc batch device buffers are not bound");
     }
     const auto start = SteadyClock::now();
-    for (const auto& shard : shards_) {
-        shard->CommitDeviceCheckpoint();
-    }
-    checkpoint_frame_.reset();
+    coordinator_.CommitCheckpoint();
     last_checkpoint_latency_ms_ = ElapsedMilliseconds(start);
 }
 
@@ -333,23 +379,18 @@ void BatchSession::Synchronize() {
 }
 
 void BatchSession::SetOutputFlags(std::uint32_t output_flags) {
-    ValidateOutputFlags(output_flags);
-    for (const auto& shard : shards_) {
-        shard->SetOutputFlags(output_flags);
-    }
-    output_flags_ = output_flags;
+    coordinator_.SetOutputFlags(output_flags);
 }
 
 void BatchSession::RefreshOutputs(std::uint32_t output_flags) {
-    ValidateOutputFlags(output_flags);
-    if (output_flags == IpcBatchSolverOutputNone) {
+    if (!buffers_bound_) {
         throw std::runtime_error(
-                "libuipc batch refresh output flags are empty");
+                "libuipc batch device buffers are not bound");
     }
     last_reaction_export_latency_ms_ = 0.0;
     last_state_sync_latency_ms_ = 0.0;
+    coordinator_.RefreshOutputs(output_flags);
     for (const auto& shard : shards_) {
-        shard->RefreshOutputs(output_flags);
         last_reaction_export_latency_ms_ +=
                 shard->LastReactionExportLatencyMs();
         last_state_sync_latency_ms_ +=
@@ -359,17 +400,7 @@ void BatchSession::RefreshOutputs(std::uint32_t output_flags) {
 
 void BatchSession::SetRuntimeOptions(
         const IpcBatchSolverRuntimeOptions& options) {
-    if (options.newton_max_iterations == 0 ||
-        options.line_search_max_iterations == 0 ||
-        !std::isfinite(options.linear_system_tolerance_rate) ||
-        options.linear_system_tolerance_rate <= 0.0) {
-        throw std::runtime_error(
-                "libuipc runtime solver options are invalid");
-    }
-    for (const auto& shard : shards_) {
-        shard->SetRuntimeOptions(options);
-    }
-    UpdateSolverDiagnostics();
+    coordinator_.SetRuntimeOptions(options);
 }
 
 std::uint64_t BatchSession::DeformableContactForceFrame() const {
@@ -401,69 +432,7 @@ bool BatchSession::ExactContactWrench() const {
 }
 
 bool BatchSession::IsValid() const {
-    return std::ranges::all_of(
-            shards_, [](const auto& shard) { return shard->IsValid(); });
-}
-
-void BatchSession::UpdateSolverDiagnostics() {
-    if (shards_.empty()) {
-        solver_diagnostics_ = {};
-        return;
-    }
-    const std::size_t selected =
-            failing_shard_index_ < shards_.size()
-                    ? failing_shard_index_
-                    : 0;
-    solver_diagnostics_ = shards_[selected]->GetSolverDiagnostics();
-    if (failing_shard_index_ < shards_.size()) {
-        return;
-    }
-    for (std::size_t index = 1; index < shards_.size(); ++index) {
-        const SolverDiagnostics current =
-                shards_[index]->GetSolverDiagnostics();
-        if (solver_diagnostics_.failure_kind ==
-                    uipc::core::SolverFailureKind::None &&
-            current.failure_kind !=
-                    uipc::core::SolverFailureKind::None) {
-            solver_diagnostics_.stage = current.stage;
-            solver_diagnostics_.failure_kind = current.failure_kind;
-            solver_diagnostics_.failure_message = current.failure_message;
-        }
-        solver_diagnostics_.newton_iterations = std::max(
-                solver_diagnostics_.newton_iterations,
-                current.newton_iterations);
-        solver_diagnostics_.line_search_iterations_total = std::max(
-                solver_diagnostics_.line_search_iterations_total,
-                current.line_search_iterations_total);
-        solver_diagnostics_.line_search_iterations_max = std::max(
-                solver_diagnostics_.line_search_iterations_max,
-                current.line_search_iterations_max);
-        solver_diagnostics_.pcg_iterations_total = std::max(
-                solver_diagnostics_.pcg_iterations_total,
-                current.pcg_iterations_total);
-        solver_diagnostics_.pcg_iterations_max = std::max(
-                solver_diagnostics_.pcg_iterations_max,
-                current.pcg_iterations_max);
-        solver_diagnostics_.pcg_iterations_last = std::max(
-                solver_diagnostics_.pcg_iterations_last,
-                current.pcg_iterations_last);
-        solver_diagnostics_.pcg_relative_residual = std::max(
-                solver_diagnostics_.pcg_relative_residual,
-                current.pcg_relative_residual);
-        solver_diagnostics_.minimum_step_length = std::min(
-                solver_diagnostics_.minimum_step_length,
-                current.minimum_step_length);
-        solver_diagnostics_.newton_converged =
-                solver_diagnostics_.newton_converged &&
-                current.newton_converged;
-        solver_diagnostics_.linear_system_converged =
-                solver_diagnostics_.linear_system_converged &&
-                current.linear_system_converged;
-        solver_diagnostics_.strict_mode =
-                solver_diagnostics_.strict_mode && current.strict_mode;
-        solver_diagnostics_.recovered =
-                solver_diagnostics_.recovered && current.recovered;
-    }
+    return coordinator_.IsValid();
 }
 
 }  // namespace gobot::libuipc_solver

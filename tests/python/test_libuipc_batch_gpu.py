@@ -350,6 +350,9 @@ def test_real_libuipc_strict_failure_rewinds_memory_checkpoint() -> None:
             assert recovered["valid"]
             assert recovered["recovered"]
             assert recovered["frame"] == 0
+            assert recovered["solver_failure"] == 0
+            assert recovered["solver_failure_message"] == ""
+            assert recovered["failing_shard_index"] is None
             torch.testing.assert_close(
                 solver.arrays["positions"], initial_positions
             )
@@ -758,6 +761,534 @@ def test_mujoco_libuipc_editor_play_session() -> None:
             os.environ["GOBOT_LIBUIPC_SOLVER_MODULE"] = previous_module
 
 
+@pytest.mark.parametrize(
+    ("num_envs", "environments_per_shard"),
+    [(2, 1), (4, 2)],
+)
+def test_real_libuipc_multi_shard_rollback_and_fault_latch(
+    num_envs: int, environments_per_shard: int
+) -> None:
+    with tempfile.TemporaryDirectory(
+        prefix="gobot-libuipc-multishard-rollback-"
+    ) as temporary_directory:
+        project_root = Path(temporary_directory)
+        scene_path = build_libuipc_test_scene(
+            project_root, "soft_cube_press.jscn"
+        )
+        context = gobot.app.create_context()
+        context.set_project_path(str(project_root))
+        context.load_scene("res://" + scene_path.name)
+        artifact = CompiledMuJoCoIpcArtifact.from_context(context).ipc
+        solver = LibuipcBatchSolver(
+            artifact,
+            num_envs=num_envs,
+            device="cuda:0",
+            config=LibuipcBatchConfig(
+                solver=LibuipcConfig(
+                    fixed_time_step=0.01,
+                    module_path=MODULE_PATH,
+                    workspace=str(project_root / "workspace"),
+                ),
+                environments_per_shard=environments_per_shard,
+                newton_max_iterations=32,
+                line_search_max_iterations=16,
+                strict_convergence=True,
+                export_deformable_contact_forces=False,
+            ),
+        )
+        try:
+            assert solver.shard_count == 2
+            transforms = solver.arrays["affine_transforms"]
+            targets = solver.arrays["affine_targets"]
+            press_index = next(
+                index
+                for index, body in enumerate(solver.affine_bodies)
+                if str(body["path"]).endswith("/press_head")
+            )
+            targets.copy_(transforms)
+            # Advance to frame 1 first so rewind is exercised at a non-zero frame.
+            solver.step()
+            assert solver.diagnostics["frame"] == 1
+            assert solver.diagnostics["valid"]
+            assert solver.diagnostics["failing_shard_index"] is None
+
+            solver.capture_checkpoint()
+            checkpoint_positions = solver.arrays["positions"].clone()
+            checkpoint_velocities = solver.arrays["velocities"].clone()
+            checkpoint_transforms = transforms.clone()
+
+            # Keep shard 0 moving gently (converges within 2 Newton iters), while
+            # shard 1 receives a steep press jump that fails strict 2-iter Newton.
+            targets.copy_(transforms)
+            targets[:environments_per_shard, press_index, 2, 3] -= 0.0005
+            targets[environments_per_shard:, press_index, 2, 3] -= 0.06
+            solver.set_runtime_solver_options(
+                newton_max_iterations=2,
+                line_search_max_iterations=1,
+                linear_system_tolerance_rate=1.0e-3,
+                strict_convergence=True,
+            )
+
+            with pytest.raises(
+                RuntimeError, match="libuipc batch world became invalid"
+            ):
+                solver.step()
+            failed = solver.diagnostics
+            assert not failed["valid"]
+            assert failed["frame"] == 1
+            assert failed["failing_shard_index"] == 1
+            assert failed["solver_failure"] != 0
+            assert failed["solver_failure_message"]
+            assert failed["checkpoint_active"] is True
+
+            # Verify shard 0 really advanced in device outputs before shard 1 failed,
+            # and that the fault latch blocks further stepping without mutating shard 0.
+            shard0_pos_after_failure = solver.arrays["positions"][
+                :environments_per_shard
+            ].clone()
+            assert not torch.allclose(
+                shard0_pos_after_failure,
+                checkpoint_positions[:environments_per_shard],
+            )
+            with pytest.raises(RuntimeError, match="rewind checkpoint or reset"):
+                solver.step()
+            with pytest.raises(RuntimeError, match="rewind checkpoint or reset"):
+                solver.commit_checkpoint()
+            torch.testing.assert_close(
+                solver.arrays["positions"][:environments_per_shard],
+                shard0_pos_after_failure,
+                rtol=0.0,
+                atol=0.0,
+            )
+            assert solver.diagnostics["failing_shard_index"] == 1
+            assert solver.diagnostics["solver_failure"] != 0
+
+            # Rewind restores BOTH shards bitwise to frame 1 and clears stale failure state.
+            solver.rewind_checkpoint()
+            recovered = solver.diagnostics
+            assert recovered["valid"] is True
+            assert recovered["recovered"] is True
+            assert recovered["frame"] == 1
+            assert recovered["solver_failure"] == 0
+            assert recovered["solver_failure_message"] == ""
+            assert recovered["failing_shard_index"] is None
+            assert recovered["deformable_contact_force_frame"] == 1
+            torch.testing.assert_close(
+                solver.arrays["positions"],
+                checkpoint_positions,
+                rtol=0.0,
+                atol=0.0,
+            )
+            torch.testing.assert_close(
+                solver.arrays["velocities"],
+                checkpoint_velocities,
+                rtol=0.0,
+                atol=0.0,
+            )
+            torch.testing.assert_close(
+                transforms, checkpoint_transforms, rtol=0.0, atol=0.0
+            )
+
+            # Retry with sufficient Newton budget advances both shards cleanly.
+            solver.set_runtime_solver_options(
+                newton_max_iterations=32,
+                line_search_max_iterations=16,
+                linear_system_tolerance_rate=2.5e-4,
+                strict_convergence=True,
+            )
+            solver.step()
+            assert solver.diagnostics["valid"] is True
+            assert solver.diagnostics["frame"] == 2
+            assert solver.diagnostics["solver_failure"] == 0
+            assert solver.diagnostics["failing_shard_index"] is None
+            solver.commit_checkpoint()
+            assert solver.diagnostics["checkpoint_active"] is False
+
+            # Without a checkpoint, shard-1 failure latches Reset-only until reset().
+            targets.copy_(transforms)
+            targets[:environments_per_shard, press_index, 2, 3] -= 0.0005
+            targets[environments_per_shard:, press_index, 2, 3] -= 0.06
+            solver.set_runtime_solver_options(
+                newton_max_iterations=2,
+                line_search_max_iterations=1,
+                linear_system_tolerance_rate=1.0e-3,
+                strict_convergence=True,
+            )
+            with pytest.raises(
+                RuntimeError, match="libuipc batch world became invalid"
+            ):
+                solver.step()
+            assert not solver.diagnostics["valid"]
+            assert solver.diagnostics["failing_shard_index"] == 1
+            with pytest.raises(RuntimeError, match="reset"):
+                solver.step()
+            with pytest.raises(RuntimeError, match="reset"):
+                solver.capture_checkpoint()
+
+            solver.set_runtime_solver_options(
+                newton_max_iterations=32,
+                line_search_max_iterations=16,
+                linear_system_tolerance_rate=1.0e-3,
+                strict_convergence=True,
+            )
+            solver.reset()
+            after_reset = solver.diagnostics
+            assert after_reset["valid"] is True
+            assert after_reset["recovered"] is True
+            assert after_reset["frame"] == 0
+            assert after_reset["solver_failure"] == 0
+            assert after_reset["failing_shard_index"] is None
+            targets.copy_(transforms)
+            solver.step()
+            assert solver.diagnostics["valid"] is True
+            assert solver.diagnostics["frame"] == 1
+        finally:
+            solver.close()
+            del context
+
+
+def test_real_mujoco_libuipc_multi_shard_rollback_and_failure_snapshot() -> None:
+    with tempfile.TemporaryDirectory(
+        prefix="gobot-mujoco-libuipc-multishard-gpu-"
+    ) as temporary_directory:
+        project_root = Path(temporary_directory)
+        scene_path = build_libuipc_test_scene(
+            project_root, "soft_cube_press.jscn"
+        )
+        context = gobot.app.create_context()
+        context.set_project_path(str(project_root))
+        context.load_scene("res://" + scene_path.name)
+        artifact = CompiledMuJoCoIpcArtifact.from_context(context)
+        provider = MuJoCoIpcProvider(
+            artifact,
+            config=MuJoCoIpcConfig(
+                num_envs=2,
+                device="cuda:0",
+                environments_per_shard=1,
+                coupling_iterations=2,
+                capture_mujoco_graphs=False,
+                capture_coupler_graphs=False,
+            ),
+            libuipc_config=LibuipcBatchConfig(
+                solver=LibuipcConfig(
+                    fixed_time_step=0.002,
+                    module_path=MODULE_PATH,
+                    workspace=str(project_root / "workspace"),
+                ),
+                environments_per_shard=1,
+                newton_max_iterations=32,
+                line_search_max_iterations=16,
+                strict_convergence=True,
+            ),
+        )
+        try:
+            assert provider.diagnostics["shard_count"] == 2
+            provider.step(nsteps=2)
+            provider.synchronize()
+            pre_qpos = provider.arrays["qpos"].clone()
+            pre_qvel = provider.arrays["qvel"].clone()
+            pre_positions = provider.arrays["ipc_positions"].clone()
+            pre_transforms = provider.arrays["ipc_affine_transforms"].clone()
+
+            # Force shard 1 (env 1) to experience a steep jump that fails strict
+            # 1-iter Newton while shard 0 (env 0) remains quiescent.
+            provider.ipc_solver.set_runtime_solver_options(
+                newton_max_iterations=1,
+                line_search_max_iterations=1,
+                linear_system_tolerance_rate=1.0e-3,
+                strict_convergence=True,
+            )
+            press_proxy_index = next(
+                mapping.ipc_body_index
+                for mapping in artifact.coupled_bodies
+                if mapping.ipc_path.endswith("/press_head")
+            )
+            override_targets = provider.arrays["ipc_affine_transforms"][
+                :, press_proxy_index
+            ].clone()
+            override_targets[1, 2, 3] -= 0.03
+            provider.coupler.set_proxy_transform_override(
+                press_proxy_index, override_targets
+            )
+
+            results = provider.advance_microstep(provider.fixed_time_step)
+            assert all(not item.completed and item.state_valid for item in results)
+            assert all(item.failure_stage == "StepIpc" for item in results)
+
+            diagnostics = provider.diagnostics
+            assert diagnostics["faulted"] is True
+            assert diagnostics["libuipc"]["valid"] is True
+            assert diagnostics["libuipc"]["recovered"] is True
+            assert diagnostics["libuipc"]["solver_failure"] == 0
+            assert diagnostics["libuipc"]["failing_shard_index"] is None
+            assert diagnostics["libuipc"]["checkpoint_active"] is False
+            assert diagnostics["last_failure_libuipc"]["valid"] is False
+            assert diagnostics["last_failure_libuipc"]["solver_failure"] != 0
+            assert diagnostics["last_failure_libuipc"]["failing_shard_index"] == 1
+            assert diagnostics["last_rollback_error"] == ""
+
+            torch.testing.assert_close(
+                provider.arrays["qpos"], pre_qpos, rtol=0.0, atol=0.0
+            )
+            torch.testing.assert_close(
+                provider.arrays["qvel"], pre_qvel, rtol=0.0, atol=0.0
+            )
+            torch.testing.assert_close(
+                provider.arrays["ipc_positions"],
+                pre_positions,
+                rtol=0.0,
+                atol=0.0,
+            )
+            torch.testing.assert_close(
+                provider.arrays["ipc_affine_transforms"],
+                pre_transforms,
+                rtol=0.0,
+                atol=0.0,
+            )
+
+            # Full reset clears faulted state and restores normal stepping.
+            provider.ipc_solver.set_runtime_solver_options(
+                newton_max_iterations=32,
+                line_search_max_iterations=16,
+                linear_system_tolerance_rate=1.0e-3,
+                strict_convergence=True,
+            )
+            provider.reset(torch.ones(2, dtype=torch.bool, device="cuda:0"))
+            provider.coupler.clear_proxy_transform_override(press_proxy_index)
+            assert provider.diagnostics["faulted"] is False
+            assert provider.diagnostics["last_failure_libuipc"] == {}
+            provider.step(nsteps=2)
+            assert provider.diagnostics["frame"] == 2
+            assert provider.diagnostics["libuipc"]["valid"] is True
+        finally:
+            provider.close()
+            del context
+
+
+def test_real_libuipc_explicit_contact_resistance_is_not_clamped_by_fixture() -> None:
+    def run_press(
+        *,
+        include_heavy_fixture: bool,
+        contact_resistance: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with tempfile.TemporaryDirectory(
+            prefix="gobot-libuipc-stiffness-gpu-"
+        ) as temporary_directory:
+            project_root = Path(temporary_directory)
+            scene_path = build_libuipc_test_scene(
+                project_root, "soft_cube_press.jscn"
+            )
+            context = gobot.app.create_context()
+            context.set_project_path(str(project_root))
+            context.load_scene("res://" + scene_path.name)
+            if include_heavy_fixture:
+                # Replicate workstation mass/bounding-box inflation (300 kg,
+                # 6 m x 4 m distant static fixture) that drives Stiff-GIPC's
+                # heuristic corridor above 1e12 Pa.
+                root = context.root
+                colliders = root.find("kinematic_colliders")
+                fixture = gobot.create_node("Link3D", "heavy_floor_fixture")
+                fixture.position = (0.0, 0.0, -3.0)
+                fixture.has_inertial = True
+                fixture.mass = 300.0
+                fixture.inertia_diagonal = (400.25, 900.25, 1300.0)
+                fixture.add_child(
+                    gobot.create_box_collision(
+                        "heavy_floor_collision", (6.0, 4.0, 0.1)
+                    )
+                )
+                colliders.add_child(fixture)
+                coupling = gobot.create_node(
+                    "PhysicsCoupling", "heavy_floor_coupling"
+                )
+                coupling.rigid_link_path = (
+                    "../kinematic_colliders/heavy_floor_fixture"
+                )
+                coupling.mode = gobot.PhysicsCouplingMode.OneWay
+                root.add_child(coupling)
+            artifact = context.compile_ipc_scene_artifact()
+            solver = LibuipcBatchSolver(
+                artifact,
+                num_envs=1,
+                device="cuda:0",
+                config=LibuipcBatchConfig(
+                    solver=LibuipcConfig(
+                        fixed_time_step=0.002,
+                        contact_activation_distance=0.005,
+                        contact_resistance=contact_resistance,
+                        friction_coefficient=0.0,
+                        module_path=MODULE_PATH,
+                        workspace=str(project_root / "workspace"),
+                    ),
+                    environments_per_shard=1,
+                    newton_max_iterations=48,
+                    line_search_max_iterations=16,
+                    strict_convergence=True,
+                ),
+            )
+            try:
+                press_index = next(
+                    index
+                    for index, body in enumerate(solver.affine_bodies)
+                    if str(body["path"]).endswith("/press_head")
+                )
+                targets = solver.arrays["affine_targets"]
+                targets.copy_(solver.arrays["affine_transforms"])
+                # Lower press_head 0.20 m (bottom from z=0.31 to z=0.11) to
+                # solidly compress compression_block (settled top ~0.16 m).
+                for _ in range(40):
+                    targets[0, press_index, 2, 3] -= 0.005
+                    solver.step()
+                solver.synchronize()
+                return (
+                    solver.arrays["positions"].clone(),
+                    solver.arrays["affine_contact_wrenches"][
+                        :, press_index
+                    ].clone(),
+                )
+            finally:
+                solver.close()
+                del context
+
+    pos_1e9_clean, wrench_1e9_clean = run_press(
+        include_heavy_fixture=False, contact_resistance=1.0e9
+    )
+    pos_1e9_heavy, wrench_1e9_heavy = run_press(
+        include_heavy_fixture=True, contact_resistance=1.0e9
+    )
+    pos_1e6_heavy, wrench_1e6_heavy = run_press(
+        include_heavy_fixture=True, contact_resistance=1.0e6
+    )
+
+    assert float(wrench_1e9_clean[0, 2].abs().item()) > 1.0
+    # Adding the distant 300 kg / 6 m x 4 m static fixture must NOT clamp
+    # explicit contact_resistance=1e9 Pa upward.
+    torch.testing.assert_close(
+        pos_1e9_heavy, pos_1e9_clean, rtol=1.0e-4, atol=1.0e-5
+    )
+    torch.testing.assert_close(
+        wrench_1e9_heavy, wrench_1e9_clean, rtol=1.0e-3, atol=1.0e-2
+    )
+    # With the heavy fixture present, 1e9 Pa and 1e6 Pa must produce distinct
+    # effective contact responses rather than both collapsing to the corridor.
+    force_diff = float(
+        (wrench_1e9_heavy - wrench_1e6_heavy).abs().max().item()
+    )
+    pos_diff = float((pos_1e9_heavy - pos_1e6_heavy).abs().max().item())
+    assert force_diff > 0.1 or pos_diff > 1.0e-4, (
+        f"expected distinct 1e9 vs 1e6 response under heavy fixture, got "
+        f"force_diff={force_diff}, pos_diff={pos_diff}"
+    )
+
+
+def test_real_mujoco_libuipc_coupling_iteration_sees_refreshed_kinematics() -> None:
+    with tempfile.TemporaryDirectory(
+        prefix="gobot-mujoco-libuipc-kinematics-gpu-"
+    ) as temporary_directory:
+        project_root = Path(temporary_directory)
+        context = gobot.app.create_context()
+        context.set_project_path(str(MUJOCO_LIBUIPC_EXAMPLE))
+        context.load_scene("res://soft_press_batch.jscn")
+        artifact = CompiledMuJoCoIpcArtifact.from_context(context)
+        provider = MuJoCoIpcProvider(
+            artifact,
+            config=MuJoCoIpcConfig(
+                num_envs=1,
+                device="cuda:0",
+                environments_per_shard=1,
+                coupling_iterations=2,
+                relaxation_mode="fixed",
+                relaxation_factor=0.5,
+                capture_mujoco_graphs=True,
+                capture_coupler_graphs=True,
+            ),
+            libuipc_config=LibuipcBatchConfig(
+                solver=LibuipcConfig(
+                    fixed_time_step=0.002,
+                    friction_coefficient=0.8,
+                    module_path=MODULE_PATH,
+                    workspace=str(project_root / "workspace"),
+                ),
+                environments_per_shard=1,
+                newton_max_iterations=48,
+                line_search_max_iterations=16,
+                strict_convergence=True,
+            ),
+        )
+        try:
+            press_proxy_index = next(
+                mapping.ipc_body_index
+                for mapping in artifact.coupled_bodies
+                if mapping.ipc_path.endswith("/press_head")
+            )
+            view = provider.create_robot_view(
+                robot_name="press",
+                base_link="press_head",
+                joint_names=("press_slide",),
+                link_names=("press_head",),
+            )
+            command = torch.zeros(
+                (1, 1),
+                dtype=provider.arrays["ctrl"].dtype,
+                device=provider.arrays["ctrl"].device,
+            )
+
+            recorded_step_targets: list[tuple[float, float]] = []
+            current_step_targets: list[float] = []
+            original_ipc_step = provider.ipc_solver.step
+
+            def wrapped_ipc_step(*, nsteps: int = 1):
+                provider.synchronize()
+                current_step_targets.append(
+                    float(
+                        provider.ipc_solver.arrays["affine_targets"][
+                            0, press_proxy_index, 2, 3
+                        ].item()
+                    )
+                )
+                return original_ipc_step(nsteps=nsteps)
+
+            provider.ipc_solver.step = wrapped_ipc_step
+
+            contact_steps_with_shift = 0
+            max_contact_fz = 0.0
+            max_iter_delta_z = 0.0
+            for tick in range(120):
+                progress = min(1.0, (tick + 1) / 80.0)
+                command.fill_(-0.17 * progress)
+                view.set_position_targets(command)
+                current_step_targets.clear()
+                provider.step()
+                assert len(current_step_targets) == 2
+                recorded_step_targets.append(
+                    (current_step_targets[0], current_step_targets[1])
+                )
+                fz = float(
+                    provider.arrays["ipc_affine_contact_wrenches"][
+                        0, press_proxy_index, 2
+                    ].item()
+                )
+                max_contact_fz = max(max_contact_fz, abs(fz))
+                delta_z = abs(current_step_targets[1] - current_step_targets[0])
+                max_iter_delta_z = max(max_iter_delta_z, delta_z)
+                if abs(fz) > 1.0 and delta_z > 1.0e-7:
+                    contact_steps_with_shift += 1
+
+            diagnostics = provider.diagnostics
+            assert diagnostics["phase_latency_ms"].get("rigid_kinematics", 0.0) > 0.0
+            assert max_contact_fz > 1.0, (
+                f"expected real press contact, got max |Fz|={max_contact_fz}"
+            )
+            assert contact_steps_with_shift > 0, (
+                "expected it=1 target pose to shift under real contact wrench "
+                f"(max_iter_delta_z={max_iter_delta_z}, max_contact_fz={max_contact_fz})"
+            )
+            assert diagnostics["interface_residual"] > 0.0
+        finally:
+            provider.close()
+            del context
+
+
 def main() -> int:
     availability = LibuipcBatchSolver.availability(
         LibuipcBatchConfig(
@@ -771,6 +1302,11 @@ def main() -> int:
     test_real_libuipc_affine_output_excludes_static_colliders()
     test_real_mujoco_libuipc_composite_step()
     test_real_mujoco_libuipc_solver_coupled_proxy_step()
+    test_real_libuipc_multi_shard_rollback_and_fault_latch(2, 1)
+    test_real_libuipc_multi_shard_rollback_and_fault_latch(4, 2)
+    test_real_mujoco_libuipc_multi_shard_rollback_and_failure_snapshot()
+    test_real_libuipc_explicit_contact_resistance_is_not_clamped_by_fixture()
+    test_real_mujoco_libuipc_coupling_iteration_sees_refreshed_kinematics()
     test_mujoco_libuipc_editor_play_session()
     return 0
 

@@ -64,3 +64,85 @@ def test_stage_profiles_sum_coupling_attempts_without_flattening_nested_scopes(b
     for profiles in ([], [{"error": "missing timer"}], [{"name": "step", "duration": float("nan")}]):
         with pytest.raises(ValueError):
             benchmark.stage_durations(profiles)
+
+
+def test_cli_defaults_preserve_historical_baseline_and_forward_relaxation_and_shard_flags(benchmark, tmp_path):
+    report = tmp_path / "bench.json"
+    default_args = benchmark.build_parser().parse_args(["--report", str(report)])
+    assert default_args.coupling_iterations == 2
+    assert default_args.relaxation_mode is None
+    assert default_args.relaxation_factor == 1.0
+    assert default_args.environments_per_shard is None
+    default_cmd = benchmark.build_worker_command(default_args, 4, tmp_path / "worker.json")
+    assert "--coupling-iterations" in default_cmd and default_cmd[default_cmd.index("--coupling-iterations") + 1] == "2"
+    assert "--relaxation-factor" in default_cmd and default_cmd[default_cmd.index("--relaxation-factor") + 1] == "1.0"
+    assert "--relaxation-mode" not in default_cmd
+    assert "--environments-per-shard" not in default_cmd
+
+    explicit_args = benchmark.build_parser().parse_args([
+        "--report", str(report),
+        "--coupling-iterations", "2",
+        "--relaxation-mode", "fixed",
+        "--relaxation-factor", "0.5",
+        "--environments-per-shard", "2",
+        "--profile-stages",
+    ])
+    explicit_cmd = benchmark.build_worker_command(explicit_args, 4, tmp_path / "worker.json")
+    assert explicit_cmd[explicit_cmd.index("--relaxation-mode") + 1] == "fixed"
+    assert explicit_cmd[explicit_cmd.index("--relaxation-factor") + 1] == "0.5"
+    assert explicit_cmd[explicit_cmd.index("--environments-per-shard") + 1] == "2"
+    assert "--profile-stages" in explicit_cmd
+
+
+def test_run_worker_rejects_non_divisible_environments_per_shard(benchmark, tmp_path):
+    args = benchmark.build_parser().parse_args([
+        "--num-envs", "3",
+        "--environments-per-shard", "2",
+        "--report", str(tmp_path / "bench.json"),
+    ])
+    with pytest.raises(ValueError, match="multiple of environments_per_shard"):
+        benchmark.run_worker(args)
+
+
+def test_summarize_convergence_window_tracks_tails_and_failures(benchmark):
+    assert benchmark.summarize_convergence_window([]) == {"steps": 0}
+    summary = benchmark.summarize_convergence_window([
+        {
+            "newton_iterations": 2,
+            "pcg_iterations_total": 20,
+            "pcg_iterations_max": 12,
+            "line_search_iterations_total": 1,
+            "line_search_iterations_max": 1,
+            "minimum_step_length": 1.0,
+            "linear_system_converged": True,
+            "newton_converged": True,
+            "max_contact_force_newtons": 5.0,
+            "max_proxy_error_meters": 0.0002,
+            "interface_residual": 1.0,
+        },
+        {
+            "newton_iterations": 10,
+            "pcg_iterations_total": 200,
+            "pcg_iterations_max": 85,
+            "line_search_iterations_total": 4,
+            "line_search_iterations_max": 3,
+            "minimum_step_length": 0.125,
+            "linear_system_converged": False,
+            "newton_converged": True,
+            "max_contact_force_newtons": 19.5,
+            "max_proxy_error_meters": 0.0006,
+            "interface_residual": 5.5,
+        },
+    ])
+    assert summary["steps"] == 2
+    assert summary["newton_iterations"]["max"] == 10.0
+    assert summary["pcg_iterations_total"]["max"] == 200.0
+    assert summary["pcg_iterations_max"]["max"] == 85.0
+    assert summary["line_search_iterations_total"]["max"] == 4.0
+    assert summary["line_search_iterations_max"]["max"] == 3.0
+    assert summary["minimum_step_length"] == pytest.approx(0.125)
+    assert summary["linear_nonconverged_steps"] == 1
+    assert summary["newton_nonconverged_steps"] == 0
+    assert summary["maximum_contact_force_newtons"] == pytest.approx(19.5)
+    assert summary["maximum_proxy_error_meters"] == pytest.approx(0.0006)
+    assert summary["interface_residual"]["max"] == pytest.approx(5.5)

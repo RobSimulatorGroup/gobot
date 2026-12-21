@@ -362,14 +362,13 @@ public:
 
     bool BindDeviceBuffers(const IpcBatchSolverModuleBuffers& buffers) {
         if (!ValidateBuffers(buffers)) {
-            diagnostics_.valid = false;
             return false;
         }
         std::array<char, kErrorCapacity> error{};
         if (!api_->bind_device_buffers(session_, &buffers, error.data(),
                                        error.size())) {
-            return Fail(error.data(),
-                        "IPC batch solver rejected device buffers");
+            return FailModuleCall(error.data(),
+                                  "IPC batch solver rejected device buffers");
         }
         buffers_bound_ = true;
         return RefreshDiagnostics();
@@ -380,8 +379,9 @@ public:
         std::array<char, kErrorCapacity> error{};
         if (!api_->set_execution_context(session_, &context, error.data(),
                                          error.size())) {
-            return Fail(error.data(),
-                        "IPC batch solver rejected its execution context");
+            return FailModuleCall(
+                    error.data(),
+                    "IPC batch solver rejected its execution context");
         }
         last_error_.clear();
         return true;
@@ -389,32 +389,29 @@ public:
 
     bool Step(std::uint32_t steps) {
         if (!buffers_bound_) {
-            return Fail(nullptr,
-                        "IPC batch solver device buffers are not bound");
+            return RejectCall(
+                    "IPC batch solver device buffers are not bound");
         }
         if (steps == 0) {
-            return Fail(nullptr,
-                        "IPC batch solver step count must be positive");
+            return RejectCall(
+                    "IPC batch solver step count must be positive");
         }
         std::array<char, kErrorCapacity> error{};
         if (!api_->step(session_, steps, error.data(), error.size())) {
-            Fail(error.data(), "IPC batch solver step failed");
-            const std::string step_error = last_error_;
-            RefreshDiagnostics(false);
-            last_error_ = step_error;
-            return false;
+            return FailModuleCall(error.data(), "IPC batch solver step failed");
         }
         return RefreshDiagnostics();
     }
 
     bool ResetFull() {
         if (!buffers_bound_) {
-            return Fail(nullptr,
-                        "IPC batch solver device buffers are not bound");
+            return RejectCall(
+                    "IPC batch solver device buffers are not bound");
         }
         std::array<char, kErrorCapacity> error{};
         if (!api_->reset_full(session_, error.data(), error.size())) {
-            return Fail(error.data(), "IPC batch solver full reset failed");
+            return FailModuleCall(error.data(),
+                                  "IPC batch solver full reset failed");
         }
         return RefreshDiagnostics();
     }
@@ -436,13 +433,13 @@ public:
 
     bool Synchronize() {
         if (!buffers_bound_) {
-            return Fail(nullptr,
-                        "IPC batch solver device buffers are not bound");
+            return RejectCall(
+                    "IPC batch solver device buffers are not bound");
         }
         std::array<char, kErrorCapacity> error{};
         if (!api_->synchronize(session_, error.data(), error.size())) {
-            return Fail(error.data(),
-                        "IPC batch solver synchronization failed");
+            return FailModuleCall(error.data(),
+                                  "IPC batch solver synchronization failed");
         }
         last_error_.clear();
         return true;
@@ -450,36 +447,37 @@ public:
 
     bool SetOutputFlags(std::uint32_t output_flags) {
         if (!buffers_bound_) {
-            return Fail(nullptr,
-                        "IPC batch solver device buffers are not bound");
+            return RejectCall(
+                    "IPC batch solver device buffers are not bound");
         }
         if (!ValidOutputFlags(output_flags)) {
-            return Fail(nullptr,
-                        "IPC batch output flags contain unknown bits");
+            return RejectCall("IPC batch output flags contain unknown bits");
         }
         std::array<char, kErrorCapacity> error{};
         if (!api_->set_output_flags(session_, output_flags, error.data(),
                                     error.size())) {
-            return Fail(error.data(),
-                        "IPC batch solver could not set output flags");
+            return FailModuleCall(
+                    error.data(),
+                    "IPC batch solver could not set output flags");
         }
         return RefreshDiagnostics();
     }
 
     bool RefreshOutputs(std::uint32_t output_flags) {
         if (!buffers_bound_) {
-            return Fail(nullptr,
-                        "IPC batch solver device buffers are not bound");
+            return RejectCall(
+                    "IPC batch solver device buffers are not bound");
         }
         if (!ValidOutputFlags(output_flags) || output_flags == 0) {
-            return Fail(nullptr,
-                        "IPC batch refresh flags must contain known output bits");
+            return RejectCall(
+                    "IPC batch refresh flags must contain known output bits");
         }
         std::array<char, kErrorCapacity> error{};
         if (!api_->refresh_outputs(session_, output_flags, error.data(),
                                    error.size())) {
-            return Fail(error.data(),
-                        "IPC batch solver could not refresh outputs");
+            return FailModuleCall(
+                    error.data(),
+                    "IPC batch solver could not refresh outputs");
         }
         return RefreshDiagnostics();
     }
@@ -490,14 +488,14 @@ public:
             options.line_search_max_iterations == 0 ||
             !std::isfinite(options.linear_system_tolerance_rate) ||
             options.linear_system_tolerance_rate <= 0.0) {
-            return Fail(nullptr,
-                        "IPC batch runtime solver options are invalid");
+            return RejectCall("IPC batch runtime solver options are invalid");
         }
         std::array<char, kErrorCapacity> error{};
         if (!api_->set_runtime_options(session_, &options, error.data(),
                                        error.size())) {
-            return Fail(error.data(),
-                        "IPC batch solver rejected runtime options");
+            return FailModuleCall(
+                    error.data(),
+                    "IPC batch solver rejected runtime options");
         }
         return RefreshDiagnostics();
     }
@@ -577,6 +575,11 @@ public:
         return true;
     }
 
+    bool RejectCall(const char* message) {
+        last_error_ = message != nullptr ? message : "IPC batch solver call rejected";
+        return false;
+    }
+
     bool Fail(const char* module_error, const char* fallback) {
         last_error_ = module_error != nullptr && module_error[0] != '\0'
                               ? module_error
@@ -585,17 +588,29 @@ public:
         return false;
     }
 
+    bool FailModuleCall(const char* module_error, const char* fallback) {
+        const std::string call_error =
+                module_error != nullptr && module_error[0] != '\0'
+                        ? module_error
+                        : fallback;
+        if (!RefreshDiagnostics(false)) {
+            diagnostics_.valid = false;
+        }
+        last_error_ = call_error;
+        return false;
+    }
+
     using CheckpointFunction = bool (*)(void*, char*, std::size_t);
 
     bool CheckpointOperation(CheckpointFunction operation,
                              const char* fallback) {
         if (!buffers_bound_) {
-            return Fail(nullptr,
-                        "IPC batch solver device buffers are not bound");
+            return RejectCall(
+                    "IPC batch solver device buffers are not bound");
         }
         std::array<char, kErrorCapacity> error{};
         if (!operation(session_, error.data(), error.size())) {
-            return Fail(error.data(), fallback);
+            return FailModuleCall(error.data(), fallback);
         }
         return RefreshDiagnostics();
     }

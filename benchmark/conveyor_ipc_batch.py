@@ -91,6 +91,42 @@ def timing(values):
             "p95": float(np.percentile(values, 95))}
 
 
+def _distribution(values):
+    return {
+        "median": float(np.median(values)),
+        "p95": float(np.percentile(values, 95)),
+        "max": float(np.max(values)),
+    }
+
+
+def summarize_convergence_window(samples):
+    if not samples:
+        return {"steps": 0}
+    newton = [float(row["newton_iterations"]) for row in samples]
+    pcg_total = [float(row["pcg_iterations_total"]) for row in samples]
+    pcg_max = [float(row["pcg_iterations_max"]) for row in samples]
+    ls_total = [float(row["line_search_iterations_total"]) for row in samples]
+    ls_max = [float(row["line_search_iterations_max"]) for row in samples]
+    alphas = [float(row["minimum_step_length"]) for row in samples if row.get("minimum_step_length") is not None]
+    residuals = [float(row["interface_residual"]) for row in samples]
+    forces = [float(row["max_contact_force_newtons"]) for row in samples]
+    proxy_errors = [float(row["max_proxy_error_meters"]) for row in samples]
+    return {
+        "steps": len(samples),
+        "newton_iterations": _distribution(newton),
+        "pcg_iterations_total": _distribution(pcg_total),
+        "pcg_iterations_max": _distribution(pcg_max),
+        "line_search_iterations_total": _distribution(ls_total),
+        "line_search_iterations_max": _distribution(ls_max),
+        "minimum_step_length": float(min(alphas)) if alphas else None,
+        "linear_nonconverged_steps": int(sum(not row["linear_system_converged"] for row in samples)),
+        "newton_nonconverged_steps": int(sum(not row["newton_converged"] for row in samples)),
+        "maximum_contact_force_newtons": float(max(forces)),
+        "maximum_proxy_error_meters": float(max(proxy_errors)),
+        "interface_residual": _distribution(residuals),
+    }
+
+
 def stage_durations(profiles):
     """Inclusive SDK seconds -> per-step ms, keyed by full path.
 
@@ -127,7 +163,32 @@ def run_worker(args):
             or not np.isfinite(args.max_wall_seconds) or args.max_wall_seconds <= 0.):
         raise ValueError("invalid batch, sample count, warmup, or wall-time limit")
     count = args.num_envs
-    report = {"schema_version": 1, "num_envs": count, "error": None, "benchmark_completed": False,
+    environments_per_shard = (
+        count if args.environments_per_shard is None else args.environments_per_shard
+    )
+    if environments_per_shard < 1 or count % environments_per_shard != 0:
+        raise ValueError(
+            f"num_envs ({count}) must be a positive multiple of "
+            f"environments_per_shard ({environments_per_shard})"
+        )
+    coupling_config = trial.MuJoCoIpcConfig(
+        num_envs=count,
+        environments_per_shard=environments_per_shard,
+        coupling_iterations=args.coupling_iterations,
+        relaxation_mode=args.relaxation_mode,
+        relaxation_factor=args.relaxation_factor,
+    )
+    report = {"schema_version": 1, "num_envs": count,
+              "environments_per_shard": environments_per_shard,
+              "shard_count": count // environments_per_shard,
+              "requested_coupling_config": {
+                  "coupling_iterations": args.coupling_iterations,
+                  "relaxation_mode": args.relaxation_mode,
+                  "relaxation_factor": args.relaxation_factor,
+                  "environments_per_shard": environments_per_shard,
+              },
+              "coupling_config": asdict(coupling_config),
+              "error": None, "benchmark_completed": False,
               "measurement_mode": "synchronized_stage_profile" if args.profile_stages else "throughput",
               "versions": {name: importlib.metadata.version(name) for name in ("mujoco", "mujoco-warp", "warp-lang", "torch")},
               "workload": "two_LEAP_blue_mailer_contact_acquisition", "grasp_acceptance_passed": False,
@@ -149,6 +210,8 @@ def run_worker(args):
     provider_ms, total_ms = [], []
     stage_samples = []
     warmup_stage_tail = deque(maxlen=16)
+    warmup_convergence = []
+    measured_convergence = []
     completed_steps = 0
     with tempfile.TemporaryDirectory(prefix="gobot-conveyor-batch-") as workspace:
         try:
@@ -163,17 +226,17 @@ def run_worker(args):
             sampler = ProcessMemorySampler(os.getpid(), uuid)
             with sampler:
                 build_start = time.perf_counter()
-                provider = trial.MuJoCoIpcProvider(artifact, config=trial.MuJoCoIpcConfig(
-                    num_envs=count, environments_per_shard=count, coupling_iterations=2),
+                provider = trial.MuJoCoIpcProvider(artifact, config=coupling_config,
                     libuipc_config=trial.LibuipcBatchConfig(solver=trial.LibuipcConfig(
                         fixed_time_step=trial.FIXED_DT, workspace=workspace, module_path=args.module_path,
                         contact_activation_distance=.0008, friction_coefficient=1., kinematic_strength=100.),
-                        environments_per_shard=count, newton_max_iterations=48,
+                        environments_per_shard=environments_per_shard, newton_max_iterations=48,
                         line_search_max_iterations=16, strict_convergence=True,
                         enable_stage_profiling=args.profile_stages),
                     mujoco_options={"nconmax": 512, "njmax": 2048, "overflow_check_interval": 1})
                 provider.synchronize()
                 report["build_seconds"] = time.perf_counter() - build_start
+                report["coupling_config"] = asdict(provider.config)
                 report["solver_config"] = asdict(provider.ipc_solver.config)
                 report["capabilities"] = asdict(provider.capabilities)
                 arrays = provider.arrays
@@ -198,6 +261,7 @@ def run_worker(args):
                 command = torch.empty((count, 2, 22), device="cuda:0", dtype=arrays["ctrl"].dtype)
                 contact_steps = np.zeros(count, dtype=int)
                 pinch_steps = np.zeros(count, dtype=int)
+                maximum_proxy_error_per_environment = np.zeros(count, dtype=float)
                 maximum_proxy_error = 0.
                 started = time.perf_counter()
                 for tick in range(args.warmup_steps + args.steps):
@@ -219,19 +283,42 @@ def run_worker(args):
                     proxies = arrays["ipc_affine_transforms"].cpu().numpy()
                     if not all(bool(torch.isfinite(arrays[key]).all()) for key in ("qpos", "qvel", "ipc_positions", "ipc_velocities")):
                         raise RuntimeError("non-finite batch state")
+                    step_max_proxy_error = 0.
+                    step_max_contact_force = 0.
                     for environment, controller in enumerate(controllers):
                         error = trial.proxy_surface_error(targets[environment, hand_ids],
                                                          proxies[environment, hand_ids], radii)
+                        step_max_proxy_error = max(step_max_proxy_error, float(error))
+                        env_max_force = float(np.linalg.norm(forces[environment, hand_ids, :3], axis=1).max())
+                        step_max_contact_force = max(step_max_contact_force, env_max_force)
                         controller.observe(forces[environment, tip_ids, :3], error)
                         if controller.failure:
                             raise RuntimeError(f"environment {environment}: {controller.failure}")
                         if tick >= args.warmup_steps:
                             maximum_proxy_error = max(maximum_proxy_error, error)
-                            contact_steps[environment] += np.linalg.norm(forces[environment, hand_ids, :3], axis=1).max() > .01
+                            maximum_proxy_error_per_environment[environment] = max(
+                                maximum_proxy_error_per_environment[environment], float(error)
+                            )
+                            contact_steps[environment] += env_max_force > .01
                             pinch_steps[environment] += all(controller.last_pinches)
                     if tick >= args.warmup_steps:
                         provider_ms.append(solve_ms)
                         total_ms.append(1000. * (time.perf_counter() - start))
+                    ipc_diag = provider.ipc_solver.diagnostics
+                    convergence_row = {
+                        "newton_iterations": int(ipc_diag["newton_iterations"]),
+                        "pcg_iterations_total": int(ipc_diag["pcg_iterations_total"]),
+                        "pcg_iterations_max": int(ipc_diag["pcg_iterations_max"]),
+                        "line_search_iterations_total": int(ipc_diag["line_search_iterations_total"]),
+                        "line_search_iterations_max": int(ipc_diag["line_search_iterations_max"]),
+                        "minimum_step_length": ipc_diag.get("minimum_step_length"),
+                        "linear_system_converged": bool(ipc_diag["linear_system_converged"]),
+                        "newton_converged": bool(ipc_diag["newton_converged"]),
+                        "max_contact_force_newtons": step_max_contact_force,
+                        "max_proxy_error_meters": step_max_proxy_error,
+                        "interface_residual": float(provider.coupler.last_interface_residual),
+                    }
+                    (measured_convergence if tick >= args.warmup_steps else warmup_convergence).append(convergence_row)
                     if args.profile_stages:
                         profiles = provider.diagnostics["ipc_stage_profiles"]
                         sample = {"tick": tick + 1, "profiles": profiles,
@@ -246,6 +333,7 @@ def run_worker(args):
                               contact_step_fraction_per_environment=(contact_steps / args.steps).tolist(),
                               bilateral_pinch_fraction_per_environment=(pinch_steps / args.steps).tolist(),
                               maximum_proxy_error_meters=maximum_proxy_error,
+                              maximum_proxy_error_meters_per_environment=maximum_proxy_error_per_environment.tolist(),
                               all_environments_have_contact=bool(np.all(contact_steps > 0)),
                               controllers=[controller.diagnostics() for controller in controllers],
                               final_diagnostics=trial._jsonable(provider.diagnostics))
@@ -259,6 +347,10 @@ def run_worker(args):
         finally:
             report["completed_physical_steps"] = completed_steps
             report["completed_sample_steps"] = len(provider_ms)
+            report["convergence_summary"] = {
+                "warmup": summarize_convergence_window(warmup_convergence),
+                "measured": summarize_convergence_window(measured_convergence),
+            }
             if args.profile_stages:
                 report["stage_samples"] = stage_samples
                 report["warmup_tail_stage_samples"] = list(warmup_stage_tail)
@@ -283,11 +375,19 @@ def run_worker(args):
     return trial._jsonable(report)
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--num-envs", type=int)
     parser.add_argument("--counts", type=int, nargs="+", default=[1, 2, 4, 8])
     parser.add_argument("--repeats", type=int, default=1, help="Fresh processes per environment count")
+    parser.add_argument("--environments-per-shard", type=int, default=None,
+                        help="Environments per libuipc shard (defaults to num_envs)")
+    parser.add_argument("--coupling-iterations", type=int, default=2,
+                        help="Coupling iterations per physics step")
+    parser.add_argument("--relaxation-mode", choices=("fixed", "aitken"), default=None,
+                        help="Coupling wrench relaxation mode (defaults to MuJoCoIpcConfig default)")
+    parser.add_argument("--relaxation-factor", type=float, default=1.0,
+                        help="Coupling wrench relaxation factor")
     parser.add_argument("--scene", type=Path, default=trial.HERE / trial.SCENE_NAME)
     parser.add_argument("--warmup-steps", type=int, default=800)
     parser.add_argument("--steps", type=int, default=100)
@@ -295,24 +395,66 @@ def main():
     parser.add_argument("--module-path", default="")
     parser.add_argument("--profile-stages", action="store_true", help="Synchronized SDK stages; separate from throughput")
     parser.add_argument("--report", type=Path, required=True)
+    return parser
+
+
+def build_worker_command(args, count, report_path):
+    command = [
+        sys.executable, str(Path(__file__)),
+        "--num-envs", str(count),
+        "--coupling-iterations", str(args.coupling_iterations),
+        "--relaxation-factor", str(args.relaxation_factor),
+        "--warmup-steps", str(args.warmup_steps),
+        "--steps", str(args.steps),
+        "--max-wall-seconds", str(args.max_wall_seconds),
+        "--scene", str(args.scene),
+        "--report", str(report_path),
+        "--module-path", args.module_path,
+    ]
+    if args.environments_per_shard is not None:
+        command.extend(["--environments-per-shard", str(args.environments_per_shard)])
+    if args.relaxation_mode is not None:
+        command.extend(["--relaxation-mode", args.relaxation_mode])
+    if args.profile_stages:
+        command.append("--profile-stages")
+    return command
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
+    if args.environments_per_shard is not None and args.environments_per_shard < 1:
+        parser.error("--environments-per-shard must be positive")
+    if args.coupling_iterations < 1:
+        parser.error("--coupling-iterations must be positive")
     args.report.parent.mkdir(parents=True, exist_ok=True)
     if args.num_envs is not None:
         report = run_worker(args)
         okay = report.get("benchmark_valid", False)
     else:
-        report = {"schema_version": 1, "runs": [], "scope": "Contact-stage scaling, not completed grasp throughput."}
+        report = {
+            "schema_version": 1,
+            "benchmark_config": {
+                "counts": list(args.counts),
+                "repeats": args.repeats,
+                "environments_per_shard": args.environments_per_shard,
+                "coupling_iterations": args.coupling_iterations,
+                "relaxation_mode": args.relaxation_mode,
+                "relaxation_factor": args.relaxation_factor,
+                "warmup_steps": args.warmup_steps,
+                "steps": args.steps,
+                "profile_stages": args.profile_stages,
+                "scene": str(args.scene),
+            },
+            "runs": [],
+            "scope": "Contact-stage scaling, not completed grasp throughput.",
+        }
         for repetition, count in ((repeat, count) for repeat in range(1, args.repeats + 1) for count in args.counts):
             suffix = f"-{count}" + (f"-r{repetition}" if args.repeats > 1 else "")
             path = args.report.with_name(args.report.stem + suffix + ".json")
-            command = [sys.executable, str(Path(__file__)), "--num-envs", str(count),
-                       "--warmup-steps", str(args.warmup_steps), "--steps", str(args.steps),
-                       "--max-wall-seconds", str(args.max_wall_seconds), "--scene", str(args.scene),
-                       "--report", str(path), "--module-path", args.module_path]
-            if args.profile_stages:
-                command.append("--profile-stages")
+            command = build_worker_command(args, count, path)
             with path.with_suffix(".log").open("w") as log:
                 result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
             row = json.loads(path.read_text()) if path.exists() else {"num_envs": count, "error": "worker produced no report"}

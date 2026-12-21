@@ -579,7 +579,11 @@ class LibuipcBatchSolver:
                     else "native_contact_wrench"
                 ),
                 "exact_contact_wrench": self.capabilities.exact_contact_wrench,
-                "checkpoint_active": self._checkpoint_frame is not None,
+                "checkpoint_active": bool(
+                    values.get(
+                        "checkpoint_active", self._checkpoint_frame is not None
+                    )
+                ),
                 "export_deformable_state": self.config.export_deformable_state,
                 "export_affine_state": self.config.export_affine_state,
                 "export_deformable_contact_forces": (
@@ -675,12 +679,16 @@ class LibuipcBatchSolver:
             raise RuntimeError(
                 "native libuipc batch session has no runtime solver API"
             )
-        setter(
-            values.newton_max_iterations,
-            values.line_search_max_iterations,
-            values.linear_system_tolerance_rate,
-            values.strict_convergence,
-        )
+        try:
+            setter(
+                values.newton_max_iterations,
+                values.line_search_max_iterations,
+                values.linear_system_tolerance_rate,
+                values.strict_convergence,
+            )
+        except Exception:
+            self._sync_checkpoint_state_from_native()
+            raise
 
     def refresh_deformable_contact_forces(self) -> Any:
         """Refresh the per-vertex force buffer without advancing physics."""
@@ -720,6 +728,23 @@ class LibuipcBatchSolver:
             }
         )
 
+    def _sync_checkpoint_state_from_native(self) -> None:
+        native = getattr(self._session, "diagnostics", None)
+        if native is None:
+            return
+        try:
+            values = dict(native() if callable(native) else native)
+        except Exception:
+            return
+        if "checkpoint_active" in values and not bool(
+            values["checkpoint_active"]
+        ):
+            self._checkpoint_frame = None
+        if "deformable_contact_force_frame" in values:
+            self._deformable_contact_force_frame = int(
+                values["deformable_contact_force_frame"]
+            )
+
     def capture_checkpoint(self) -> None:
         self._require_open()
         if self._checkpoint_frame is not None:
@@ -728,7 +753,11 @@ class LibuipcBatchSolver:
         if not callable(capture):
             raise RuntimeError("native libuipc batch session has no checkpoint API")
         self._set_execution_context()
-        capture()
+        try:
+            capture()
+        except Exception:
+            self._sync_checkpoint_state_from_native()
+            raise
         self._checkpoint_frame = self._frame
 
     def rewind_checkpoint(self) -> Mapping[str, Any]:
@@ -739,8 +768,13 @@ class LibuipcBatchSolver:
         if not callable(rewind):
             raise RuntimeError("native libuipc batch session has no checkpoint API")
         self._set_execution_context()
-        rewind()
+        try:
+            rewind()
+        except Exception:
+            self._sync_checkpoint_state_from_native()
+            raise
         self._frame = self._checkpoint_frame
+        self._sync_checkpoint_state_from_native()
         return self._arrays
 
     def commit_checkpoint(self) -> None:
@@ -751,7 +785,11 @@ class LibuipcBatchSolver:
         if not callable(commit):
             raise RuntimeError("native libuipc batch session has no checkpoint API")
         self._set_execution_context()
-        commit()
+        try:
+            commit()
+        except Exception:
+            self._sync_checkpoint_state_from_native()
+            raise
         self._checkpoint_frame = None
 
     def reset(self, reset_mask: Any | None = None) -> Mapping[str, Any]:
@@ -771,7 +809,11 @@ class LibuipcBatchSolver:
                     "individual environments within a shard"
                 )
         self._set_execution_context()
-        self._session.reset()
+        try:
+            self._session.reset()
+        except Exception:
+            self._sync_checkpoint_state_from_native()
+            raise
         self._frame = 0
         self._checkpoint_frame = None
         self._deformable_contact_force_frame = 0

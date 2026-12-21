@@ -1249,6 +1249,120 @@ def test_solver_coupled_proxy_rewinds_each_iteration_and_transfers_origin_twist(
     provider.close()
 
 
+def test_solver_coupled_proxy_refreshes_kinematics_after_rigid_step() -> None:
+    artifact = _artifact()
+
+    class _FakeDelayedKinematicsRigidSolver(_FakeNewtonRigidSolver):
+        """Mimics MuJoCo Warp step(): advances qpos/qvel without refreshing xpos/cvel."""
+
+        def __init__(self, compiled_artifact, num_envs: int) -> None:
+            super().__init__(compiled_artifact, num_envs)
+            self.refresh_kinematics_count = 0
+
+        def _update_derived_state(self) -> None:
+            position = self._arrays["qpos"][:, 0]
+            velocity = self._arrays["qvel"][:, 0]
+            self._arrays["xpos"][..., 0].copy_(position[:, None])
+            self._arrays["xipos"].copy_(self._arrays["xpos"])
+            self._arrays["subtree_com"].copy_(self._arrays["xpos"])
+            self._arrays["subtree_com"][..., 1].add_(1.0)
+            self._arrays["cvel"].zero_()
+            self._arrays["cvel"][..., 2] = 2.0
+            self._arrays["cvel"][..., 3].copy_(velocity[:, None])
+
+        def step(self, actions=None, *, nsteps=1):
+            _FakeRigidSolver.step(self, actions, nsteps=nsteps)
+            force = self._arrays["xfrc_applied"][:, 1, 0]
+            self._arrays["qpos"][:, 0].add_(
+                (1.0 + force) * self.fixed_time_step
+            )
+            self._arrays["qvel"][:, 0].copy_(1.0 + force)
+            # Intentionally do NOT call _update_derived_state() here; xpos/cvel
+            # remain at t_k until refresh_kinematics() is invoked.
+            return self._arrays
+
+        def refresh_kinematics(self):
+            self.refresh_kinematics_count += 1
+            self._update_derived_state()
+            return self._arrays
+
+    class _RecordingNewtonIpcSolver(_FakeNewtonIpcSolver):
+        def __init__(self, compiled_artifact, num_envs: int) -> None:
+            super().__init__(compiled_artifact, num_envs)
+            self.observed_target_x: list[float] = []
+            self.observed_twist_vx: list[float] = []
+
+        def step(self, *, nsteps=1):
+            self.observed_target_x.append(
+                float(self._arrays["affine_targets"][0, 1, 0, 3].item())
+            )
+            self.observed_twist_vx.append(
+                float(self._arrays["affine_target_twists"][0, 1, 0].item())
+            )
+            return super().step(nsteps=nsteps)
+
+    # 1) coupling_iterations=3: refresh_kinematics() is called after every rigid
+    #    advance so it=0 sees t_{k+1} and it=1 sees the reaction-shifted pose.
+    rigid = _FakeDelayedKinematicsRigidSolver(artifact, 2)
+    ipc = _RecordingNewtonIpcSolver(artifact, 2)
+    provider = MuJoCoIpcProvider(
+        artifact,
+        config=MuJoCoIpcConfig(
+            num_envs=2,
+            device="cpu",
+            environments_per_shard=2,
+            coupling_iterations=3,
+            relaxation_mode="aitken",
+            capture_mujoco_graphs=False,
+        ),
+        rigid_solver=rigid,
+        ipc_solver=ipc,
+    )
+    try:
+        provider.step()
+        assert rigid.refresh_kinematics_count == 3
+        assert "rigid_kinematics" in provider.diagnostics["phase_latency_ms"]
+        # it=0 receives t_{k+1} = 0.01 (not stale t_k = 0.0).
+        assert abs(ipc.observed_target_x[0] - 0.01) < 1.0e-6
+        # Reaction at it=0 is 1 - 50 * 0.01 = 0.5; default relaxation_factor=1.0
+        # applies xfrc = 0.5 on it=1 -> x = (1 + 0.5) * 0.01 = 0.015.
+        assert abs(ipc.observed_target_x[1] - 0.015) < 1.0e-6
+        assert ipc.observed_target_x[1] != ipc.observed_target_x[0]
+        assert ipc.observed_twist_vx[1] != ipc.observed_twist_vx[0]
+        # Exact fixed point: f = 1 - 50 * 0.01 * (1 + f) => f = 1/3.
+        assert torch.allclose(
+            rigid.arrays["xfrc_applied"][:, 1, 0],
+            torch.full((2,), 1.0 / 3.0),
+            atol=1.0e-5,
+            rtol=0.0,
+        )
+        assert provider.diagnostics["interface_residual"] < 1.0e-5
+    finally:
+        provider.close()
+
+    # 2) coupling_iterations=1: refresh_kinematics() still refreshes t_{k+1}.
+    rigid_x1 = _FakeDelayedKinematicsRigidSolver(artifact, 2)
+    ipc_x1 = _RecordingNewtonIpcSolver(artifact, 2)
+    provider_x1 = MuJoCoIpcProvider(
+        artifact,
+        config=MuJoCoIpcConfig(
+            num_envs=2,
+            device="cpu",
+            environments_per_shard=2,
+            coupling_iterations=1,
+            capture_mujoco_graphs=False,
+        ),
+        rigid_solver=rigid_x1,
+        ipc_solver=ipc_x1,
+    )
+    try:
+        provider_x1.step()
+        assert rigid_x1.refresh_kinematics_count == 1
+        assert abs(ipc_x1.observed_target_x[0] - 0.01) < 1.0e-6
+    finally:
+        provider_x1.close()
+
+
 def test_solver_coupled_proxy_residual_does_not_increase_with_more_iterations() -> None:
     artifact = _artifact()
     residuals = []
@@ -1489,6 +1603,438 @@ def test_stage_profiling_off_does_not_read_native_diagnostics():
     assert coupler._stage_profiles == []
 
 
+def test_solver_coupled_proxy_preserves_last_failure_libuipc_across_fatal_rollback() -> None:
+    artifact = _artifact()
+    rigid = _FakeNewtonRigidSolver(artifact, 4)
+
+    class _ShardFailIpc(_FakeAdaptiveIpcSolver):
+        def __init__(self) -> None:
+            super().__init__(artifact, 4)
+            self._solver_diagnostics.update(
+                {
+                    "valid": True,
+                    "recovered": False,
+                    "failing_shard_index": None,
+                    "solver_failure_message": "",
+                }
+            )
+
+        def step(self, *, nsteps=1):
+            if self.failures_remaining:
+                self.failures_remaining -= 1
+                self._solver_diagnostics.update(
+                    {
+                        "valid": False,
+                        "recovered": False,
+                        "solver_failure": 2,
+                        "failing_shard_index": 1,
+                        "solver_failure_message": "NewtonLimit on shard 1",
+                        "newton_iterations": 48,
+                        "line_search_iterations_max": 4,
+                        "minimum_step_length": 1.0e-4,
+                    }
+                )
+                raise RuntimeError("libuipc batch world became invalid while stepping")
+            return super().step(nsteps=nsteps)
+
+        def rewind_checkpoint(self):
+            result = super().rewind_checkpoint()
+            self._solver_diagnostics.update(
+                {
+                    "valid": True,
+                    "recovered": True,
+                    "solver_failure": 0,
+                    "failing_shard_index": None,
+                    "solver_failure_message": "",
+                    "newton_iterations": 0,
+                    "line_search_iterations_max": 0,
+                    "minimum_step_length": 1.0,
+                }
+            )
+            return result
+
+    ipc = _ShardFailIpc()
+    provider = MuJoCoIpcProvider(
+        artifact,
+        config=MuJoCoIpcConfig(
+            num_envs=4,
+            device="cpu",
+            environments_per_shard=2,
+            coupling_iterations=2,
+            capture_mujoco_graphs=False,
+            capture_coupler_graphs=False,
+        ),
+        rigid_solver=rigid,
+        ipc_solver=ipc,
+    )
+    provider.step()
+    ipc.failures_remaining = 1
+
+    results = provider.advance_microstep(provider.fixed_time_step)
+    assert all(not item.completed and item.state_valid for item in results)
+    assert all(item.failure_stage == "StepIpc" for item in results)
+
+    diagnostics = provider.diagnostics
+    assert diagnostics["faulted"] is True
+    assert diagnostics["libuipc"]["valid"] is True
+    assert diagnostics["libuipc"]["recovered"] is True
+    assert diagnostics["libuipc"]["solver_failure"] == 0
+    assert diagnostics["libuipc"]["failing_shard_index"] is None
+    assert diagnostics["last_failure_libuipc"]["valid"] is False
+    assert diagnostics["last_failure_libuipc"]["solver_failure"] == 2
+    assert diagnostics["last_failure_libuipc"]["failing_shard_index"] == 1
+    assert diagnostics["last_failure_libuipc"]["solver_failure_message"] == "NewtonLimit on shard 1"
+    assert diagnostics["last_rollback_error"] == ""
+
+    provider.reset(torch.ones(4, dtype=torch.bool))
+    assert provider.diagnostics["faulted"] is False
+    assert provider.diagnostics["last_failure_libuipc"] == {}
+    assert provider.diagnostics["last_rollback_error"] == ""
+    provider.close()
+
+
+def test_solver_coupled_proxy_does_not_mask_primary_error_when_cleanup_fails() -> None:
+    artifact = _artifact()
+
+    for cleanup_mode in ("rewind", "commit", "restore_options"):
+        rigid = _FakeNewtonRigidSolver(artifact, 4)
+
+        class _CleanupFailIpc(_FakeAdaptiveIpcSolver):
+            def __init__(self, mode: str) -> None:
+                super().__init__(artifact, 4)
+                self._mode = mode
+                self.failures_remaining = 2 if mode == "restore_options" else 1
+                self._options_calls = 0
+
+            def step(self, *, nsteps=1):
+                if self.failures_remaining:
+                    self.failures_remaining -= 1
+                    self._solver_diagnostics.update(
+                        {
+                            "valid": False,
+                            "solver_failure": 2,
+                            "failing_shard_index": 1,
+                            "solver_failure_message": "primary solver failure",
+                        }
+                    )
+                    raise RuntimeError("primary solver failure")
+                return super().step(nsteps=nsteps)
+
+            def rewind_checkpoint(self):
+                if self._mode == "rewind":
+                    raise RuntimeError("secondary rewind failure")
+                return super().rewind_checkpoint()
+
+            def commit_checkpoint(self):
+                if self._mode == "commit":
+                    raise RuntimeError("secondary commit failure")
+                return super().commit_checkpoint()
+
+            def set_runtime_solver_options(self, **kwargs):
+                self._options_calls += 1
+                # Call 1 is __init__ base options, call 2 is fallback, call 3 is finally restore.
+                if self._mode == "restore_options" and self._options_calls == 3:
+                    raise RuntimeError("secondary options restore failure")
+                return super().set_runtime_solver_options(**kwargs)
+
+        ipc = _CleanupFailIpc(cleanup_mode)
+        policy = (
+            MuJoCoIpcConvergencePolicy(enabled=True, max_retries=1)
+            if cleanup_mode == "restore_options"
+            else MuJoCoIpcConvergencePolicy(enabled=False)
+        )
+        provider = MuJoCoIpcProvider(
+            artifact,
+            config=MuJoCoIpcConfig(
+                num_envs=4,
+                device="cpu",
+                environments_per_shard=2,
+                coupling_iterations=2,
+                convergence_policy=policy,
+                capture_mujoco_graphs=False,
+                capture_coupler_graphs=False,
+            ),
+            rigid_solver=rigid,
+            ipc_solver=ipc,
+        )
+        results = provider.advance_microstep(provider.fixed_time_step)
+        assert all(not item.completed and not item.state_valid for item in results)
+        assert all("primary solver failure" in item.error for item in results)
+        assert all("rollback error" in item.error for item in results)
+        diagnostics = provider.diagnostics
+        assert diagnostics["last_failure_libuipc"]["failing_shard_index"] == 1
+        assert diagnostics["last_failure_libuipc"]["solver_failure"] == 2
+        assert diagnostics["last_rollback_error"]
+        assert provider.coupler.phase == "Faulted"
+        provider.close()
+
+
+def test_solver_coupled_proxy_retry_setup_failures_preserve_primary_error() -> None:
+    artifact = _artifact()
+
+    for setup_mode in (
+        "retry_rewind",
+        "fallback_options_clean_commit",
+        "fallback_options_split_commit_fail",
+    ):
+        rigid = _FakeNewtonRigidSolver(artifact, 4)
+
+        class _RetrySetupFailIpc(_FakeAdaptiveIpcSolver):
+            def __init__(self, mode: str) -> None:
+                super().__init__(artifact, 4)
+                self._mode = mode
+                self.failures_remaining = 1
+                self._options_calls = 0
+                self._solver_diagnostics.update(
+                    {
+                        "valid": True,
+                        "recovered": False,
+                        "failing_shard_index": None,
+                        "solver_failure_message": "",
+                    }
+                )
+
+            def step(self, *, nsteps=1):
+                if self.failures_remaining:
+                    self.failures_remaining -= 1
+                    self._solver_diagnostics.update(
+                        {
+                            "valid": False,
+                            "recovered": False,
+                            "solver_failure": 2,
+                            "failing_shard_index": 1,
+                            "solver_failure_message": "primary solver failure",
+                            "newton_iterations": 48,
+                        }
+                    )
+                    raise RuntimeError("primary solver failure")
+                return super().step(nsteps=nsteps)
+
+            def rewind_checkpoint(self):
+                if self._mode == "retry_rewind":
+                    raise RuntimeError("secondary rewind failure")
+                result = super().rewind_checkpoint()
+                # Mirror libuipc do_apply_recover() cleaning live diagnostics.
+                self._solver_diagnostics.update(
+                    {
+                        "valid": True,
+                        "recovered": True,
+                        "solver_failure": 0,
+                        "failing_shard_index": None,
+                        "solver_failure_message": "",
+                        "newton_iterations": 0,
+                    }
+                )
+                return result
+
+            def set_runtime_solver_options(self, **kwargs):
+                self._options_calls += 1
+                # Call 1 is __init__ base options, call 2 is retry fallback options.
+                if (
+                    self._mode
+                    in (
+                        "fallback_options_clean_commit",
+                        "fallback_options_split_commit_fail",
+                    )
+                    and self._options_calls == 2
+                ):
+                    if self._mode == "fallback_options_split_commit_fail":
+                        self._solver_diagnostics["valid"] = False
+                    raise RuntimeError("fallback options failure")
+                return super().set_runtime_solver_options(**kwargs)
+
+            def commit_checkpoint(self):
+                if self._mode == "fallback_options_split_commit_fail":
+                    raise RuntimeError("commit blocked by split options")
+                return super().commit_checkpoint()
+
+        ipc = _RetrySetupFailIpc(setup_mode)
+        provider = MuJoCoIpcProvider(
+            artifact,
+            config=MuJoCoIpcConfig(
+                num_envs=4,
+                device="cpu",
+                environments_per_shard=2,
+                coupling_iterations=2,
+                convergence_policy=MuJoCoIpcConvergencePolicy(
+                    enabled=True, max_retries=1
+                ),
+                capture_mujoco_graphs=False,
+                capture_coupler_graphs=False,
+            ),
+            rigid_solver=rigid,
+            ipc_solver=ipc,
+        )
+
+        results = provider.advance_microstep(provider.fixed_time_step)
+        assert all(not item.completed and not item.state_valid for item in results)
+        assert all(item.failure_stage == "StepIpc" for item in results)
+        assert all("primary solver failure" in item.error for item in results)
+        assert all("rollback error:" in item.error for item in results)
+
+        diagnostics = provider.diagnostics
+        assert diagnostics["faulted"] is True
+        assert diagnostics["fault_reason"] == "primary solver failure"
+        assert diagnostics["coupler_phase"] == "Faulted"
+        assert provider.coupler.phase == "Faulted"
+        assert diagnostics["last_failure_libuipc"]["valid"] is False
+        assert diagnostics["last_failure_libuipc"]["solver_failure"] == 2
+        assert diagnostics["last_failure_libuipc"]["failing_shard_index"] == 1
+        assert (
+            diagnostics["last_failure_libuipc"]["solver_failure_message"]
+            == "primary solver failure"
+        )
+        guard = diagnostics["convergence_guard"]
+        assert guard["strict_failure_count"] == 1
+        assert guard["solver_retry_count"] == 0
+
+        if setup_mode == "retry_rewind":
+            assert (
+                diagnostics["last_rollback_error"]
+                == "retry rewind failed: secondary rewind failure"
+            )
+            assert ipc.rewind_count == 0
+            assert ipc.commit_count == 0
+            assert guard["solver_restore_count"] == 0
+        elif setup_mode == "fallback_options_clean_commit":
+            assert (
+                diagnostics["last_rollback_error"]
+                == "retry fallback options failed: fallback options failure"
+            )
+            assert diagnostics["libuipc"]["valid"] is True
+            assert diagnostics["libuipc"]["recovered"] is True
+            assert diagnostics["libuipc"]["solver_failure"] == 0
+            assert ipc.rewind_count == 1
+            assert ipc.commit_count == 1
+            assert guard["solver_restore_count"] == 1
+        else:
+            assert (
+                "retry fallback options failed: fallback options failure"
+                in diagnostics["last_rollback_error"]
+            )
+            assert (
+                "commit_checkpoint failed: commit blocked by split options"
+                in diagnostics["last_rollback_error"]
+            )
+            assert ipc.rewind_count == 1
+            assert ipc.commit_count == 0
+            assert guard["solver_restore_count"] == 1
+
+        provider.close()
+
+    # Also verify direct coupler.step() raises the primary StepIpc exception
+    # directly (not the secondary rewind error).
+    rigid = _FakeNewtonRigidSolver(artifact, 4)
+    ipc = _FakeAdaptiveIpcSolver(artifact, 4)
+    ipc.failures_remaining = 1
+
+    def _fail_rewind() -> None:
+        raise RuntimeError("secondary rewind failure")
+
+    ipc.rewind_checkpoint = _fail_rewind  # type: ignore[method-assign]
+    coupler = SolverCoupledProxy(
+        rigid,
+        ipc,
+        artifact.coupled_bodies,
+        coupling_iterations=2,
+        relaxation_mode="aitken",
+        capture_graphs=False,
+        convergence_policy=MuJoCoIpcConvergencePolicy(
+            enabled=True, max_retries=1
+        ),
+    )
+    error = _raises(RuntimeError, coupler.step)
+    assert "strict Newton failure" in str(error)
+    assert coupler.phase == "Faulted"
+    assert coupler._last_failure_stage == "StepIpc"
+    assert coupler._last_rollback_succeeded is False
+    assert coupler.last_rollback_error == "retry rewind failed: secondary rewind failure"
+    assert coupler.last_failure_diagnostics["solver_failure"] == 2
+
+
+def test_libuipc_batch_solver_syncs_contact_frame_and_checkpoint_on_rewind() -> None:
+    artifact = _artifact().ipc
+
+    class _FakeNativeSession:
+        def __init__(self) -> None:
+            self.frame = 0
+            self.checkpoint_frame = None
+            self.contact_frame = 0
+            self.fail_rewind = False
+
+        def bind_device_buffers(self, _buffers):
+            return None
+
+        def set_execution_context(self, _stream):
+            return None
+
+        def step(self, nsteps):
+            self.frame += nsteps
+
+        def capture_checkpoint(self):
+            self.checkpoint_frame = self.frame
+
+        def rewind_checkpoint(self):
+            if self.fail_rewind:
+                self.checkpoint_frame = None
+                raise RuntimeError("partial shard rewind failure")
+            self.frame = self.checkpoint_frame
+            self.contact_frame = self.frame
+
+        def commit_checkpoint(self):
+            self.checkpoint_frame = None
+
+        def set_output_flags(self, _flags):
+            return None
+
+        def close(self):
+            return None
+
+        @property
+        def diagnostics(self):
+            return {
+                "frame": self.frame,
+                "shard_count": 2,
+                "environment_count": 4,
+                "deformable_body_count_per_environment": len(artifact.deformable_bodies),
+                "deformable_vertex_count_per_environment": sum(
+                    int(body["vertex_count"]) for body in artifact.deformable_bodies
+                ),
+                "affine_body_count_per_environment": len(artifact.couplings),
+                "checkpoint_active": self.checkpoint_frame is not None,
+                "deformable_contact_force_frame": self.contact_frame,
+                "valid": not self.fail_rewind,
+            }
+
+    native = _FakeNativeSession()
+    solver = LibuipcBatchSolver(
+        artifact,
+        num_envs=4,
+        device="cpu",
+        config=LibuipcBatchConfig(
+            environments_per_shard=2,
+            export_deformable_contact_forces=False,
+        ),
+        _session=native,
+    )
+    solver.step()
+    solver.step()
+    assert solver.frame == 2
+    assert solver._deformable_contact_force_frame == 0
+    solver.capture_checkpoint()
+    solver.step()
+    solver.rewind_checkpoint()
+    assert solver.frame == 2
+    assert solver._deformable_contact_force_frame == 2
+    assert solver.diagnostics["deformable_contact_force_frame"] == 2
+
+    native.fail_rewind = True
+    _raises(RuntimeError, solver.rewind_checkpoint)
+    assert solver._checkpoint_frame is None
+    assert solver.diagnostics["checkpoint_active"] is False
+    solver.close()
+
+
 def main() -> int:
     if torch is None:
         print("MuJoCo+IPC provider test skipped: Torch is not installed")
@@ -1509,12 +2055,17 @@ def main() -> int:
     test_mujoco_ipc_config_requires_matching_solver_substeps()
     test_solver_coupled_proxy_config_defaults()
     test_solver_coupled_proxy_rewinds_each_iteration_and_transfers_origin_twist()
+    test_solver_coupled_proxy_refreshes_kinematics_after_rigid_step()
     test_solver_coupled_proxy_residual_does_not_increase_with_more_iterations()
     test_solver_coupled_proxy_no_gravity_impulse_balance_is_below_one_percent()
     test_aitken_relaxation_is_per_body_bounded_and_masks_one_way()
     test_newton_checkpoint_failure_faults_until_full_reset()
     test_composite_supports_explicit_solver_subcycling()
     test_composite_rejects_time_step_and_layout_mismatch()
+    test_solver_coupled_proxy_preserves_last_failure_libuipc_across_fatal_rollback()
+    test_solver_coupled_proxy_does_not_mask_primary_error_when_cleanup_fails()
+    test_solver_coupled_proxy_retry_setup_failures_preserve_primary_error()
+    test_libuipc_batch_solver_syncs_contact_frame_and_checkpoint_on_rewind()
     return 0
 
 

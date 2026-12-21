@@ -202,7 +202,9 @@ def _fixture_geom_name(fixture_name: str) -> str:
     return f"{fixture_name}_fixture_body_collision"
 
 
-def _grip_sensor_specs() -> tuple[MuJoCoWarpContactSensorSpec, ...]:
+def _grip_sensor_specs(
+    fields: tuple[str, ...] = ("found", "force", "pos", "normal", "tangent"),
+) -> tuple[MuJoCoWarpContactSensorSpec, ...]:
     return tuple(
         MuJoCoWarpContactSensorSpec(
             name=f"{side}_fixture_grip",
@@ -210,7 +212,7 @@ def _grip_sensor_specs() -> tuple[MuJoCoWarpContactSensorSpec, ...]:
             primary_names=_pad_geom_names(robot_name),
             secondary_type="geom",
             secondary_name=_fixture_geom_name(fixture_name),
-            fields=("found", "force", "pos", "normal", "tangent"),
+            fields=fields,
             reduce="maxforce",
             num_slots=1,
         )

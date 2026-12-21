@@ -412,7 +412,7 @@ bool BatchDiagnostics(void* session,
                     "libuipc batch diagnostics output is null");
         }
         BatchSession* value = CastBatch(session);
-        const SolverDiagnostics& solver = value->LastSolverDiagnostics();
+        const IpcBatchShardDiagnostics& solver = value->LastSolverDiagnostics();
         IpcBatchSolverModuleDiagnostics result;
         result.frame = value->Frame();
         result.environment_count = value->EnvironmentCount();
@@ -445,21 +445,15 @@ bool BatchDiagnostics(void* session,
         result.cuda_stream_interop = value->CudaStreamInterop();
         result.device_workspace_allocation_count =
                 value->DeviceWorkspaceAllocationCount();
-        result.solver_stage = static_cast<IpcSolverPipelineStage>(solver.stage);
-        result.solver_failure =
-                static_cast<IpcSolverFailureKind>(solver.failure_kind);
-        result.newton_iterations = static_cast<std::uint32_t>(
-                solver.newton_iterations);
-        result.line_search_iterations_total = static_cast<std::uint32_t>(
-                solver.line_search_iterations_total);
-        result.line_search_iterations_max = static_cast<std::uint32_t>(
-                solver.line_search_iterations_max);
-        result.pcg_iterations_total = static_cast<std::uint32_t>(
-                solver.pcg_iterations_total);
-        result.pcg_iterations_max = static_cast<std::uint32_t>(
-                solver.pcg_iterations_max);
-        result.pcg_iterations_last = static_cast<std::uint32_t>(
-                solver.pcg_iterations_last);
+        result.solver_stage = solver.stage;
+        result.solver_failure = solver.failure_kind;
+        result.newton_iterations = solver.newton_iterations;
+        result.line_search_iterations_total =
+                solver.line_search_iterations_total;
+        result.line_search_iterations_max = solver.line_search_iterations_max;
+        result.pcg_iterations_total = solver.pcg_iterations_total;
+        result.pcg_iterations_max = solver.pcg_iterations_max;
+        result.pcg_iterations_last = solver.pcg_iterations_last;
         result.pcg_relative_residual = solver.pcg_relative_residual;
         result.minimum_step_length = solver.minimum_step_length;
         result.solver_failure_message = solver.failure_message.c_str();

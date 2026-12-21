@@ -434,17 +434,21 @@ def test_commands_are_joint_targets_without_wrist_rotation(runner):
         np.testing.assert_allclose(trajectory[tick, side, :3], expected)
 
 
-def test_compile_trial_preserves_authored_assets_and_explicit_two_way_contract(runner, tmp_path):
-    # This controller uses the LEAP variant. The checked-in default scene now
-    # contains OpenArm/Sharpa, so build the required authored variant explicitly.
-    checked_in = EXAMPLE / "conveyor_packages.jscn"
-    checked_in_before = hashlib.sha256(checked_in.read_bytes()).hexdigest()
+def _build_leap_scene(output_dir: Path) -> Path:
+    # The checked-in default conveyor scene contains OpenArm/Sharpa; build the
+    # authored LEAP variant explicitly into a temporary directory.
     subprocess.run(
         [sys.executable, "-S", str(EXAMPLE / "build_scene.py"),
-         "--hand-model", "leap", "--output-dir", str(tmp_path)],
+         "--hand-model", "leap", "--output-dir", str(output_dir)],
         check=True, capture_output=True, text=True,
     )
-    scene = tmp_path / "conveyor_packages.jscn"
+    return output_dir / "conveyor_packages.jscn"
+
+
+def test_compile_trial_preserves_authored_assets_and_explicit_two_way_contract(runner, tmp_path):
+    checked_in = EXAMPLE / "conveyor_packages.jscn"
+    checked_in_before = hashlib.sha256(checked_in.read_bytes()).hexdigest()
+    scene = _build_leap_scene(tmp_path)
     before = hashlib.sha256(scene.read_bytes()).hexdigest()
     context, artifact, face_triangles = runner.load_trial(scene)
     try:
@@ -494,7 +498,12 @@ def test_compile_trial_preserves_authored_assets_and_explicit_two_way_contract(r
 @pytest.mark.skipif(os.environ.get("GOBOT_RUN_CONVEYOR_IPC_GPU_TEST") != "1",
                     reason="requires MuJoCo Warp and native libuipc CUDA")
 def test_real_gpu_smoke_is_finite_but_does_not_pass_acceptance(runner, tmp_path):
-    args = runner._parser().parse_args(["--steps", "2", "--report", str(tmp_path / "report.json")])
+    scene = _build_leap_scene(tmp_path)
+    cli_args = ["--scene", str(scene), "--steps", "2", "--report", str(tmp_path / "report.json")]
+    module_path = os.environ.get("GOBOT_LIBUIPC_TEST_MODULE_PATH", "")
+    if module_path:
+        cli_args.extend(["--module-path", module_path])
+    args = runner._parser().parse_args(cli_args)
     result = runner.run(args)
     assert result["error"] is None, result
     assert result["completed_steps"] == 2
