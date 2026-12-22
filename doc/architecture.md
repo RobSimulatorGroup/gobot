@@ -187,8 +187,9 @@ New code must not add more dependencies in those directions.
 Gobot provides an early-short-circuit CMake build profile
 (`-DGOB_BUILD_PROFILE=control`, defaulting to `desktop`) implemented in
 `cmake/GobotControlProfile.cmake` so precision control algorithms can be built,
-installed, and consumed on both Linux and macOS without Engine, Editor, Python,
-MuJoCo, CUDA, rendering, or initialized engine submodules:
+installed, and consumed cleanly on Linux (with macOS CI support deferred)
+without Engine, Editor, Python, MuJoCo, CUDA, rendering, or initialized engine
+submodules:
 
 - **Pinned Eigen 3.4.0**: compiles privately against curated MPL-2.0/BSD-only
   headers under `3rdparty/eigen/` (`EIGEN_MPL2_ONLY`, zero LGPL-2.1 headers,
@@ -201,6 +202,7 @@ MuJoCo, CUDA, rendering, or initialized engine submodules:
 - **Unified installable SDK**: internal `gobot_core` objects remain testable
   without the Engine, while external C and C++ consumers link the installed
   relocatable CMake target `Gobot::gobot` (`libgobot.a` by default, or
-  `libgobot.so` / `libgobot.dylib` when `GOB_CONTROL_BUILD_SHARED=ON`) via
+  `libgobot.so` on Linux when `GOB_CONTROL_BUILD_SHARED=ON`; macOS
+  `libgobot.dylib` verification is deferred) via
   `find_package(Gobot CONFIG REQUIRED)` without depending on Gobot's source
   tree or internal Eigen headers.

@@ -16,7 +16,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macos-latest is deferred until macOS runner support is enabled.
+        os: [ubuntu-latest]
 
     runs-on: ${{ matrix.os }}
 
