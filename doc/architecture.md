@@ -191,38 +191,53 @@ installed, and consumed cleanly on Linux (with macOS CI support deferred)
 without Engine, Editor, Python, MuJoCo, CUDA, rendering, or initialized engine
 submodules:
 
-- **Pinned Eigen 3.4.0**: compiles privately against curated MPL-2.0/BSD-only
-  headers under `3rdparty/eigen/` (`EIGEN_MPL2_ONLY`, zero LGPL-2.1 headers,
-  zero ambient system Eigen fallback).
+- **Pinned Eigen 3.4.0 & ProxSuite 0.8.4**: compiles privately against curated
+  MPL-2.0/BSD-only Eigen headers under `3rdparty/eigen/` (`EIGEN_MPL2_ONLY`,
+  zero LGPL-2.1 headers, zero ambient system Eigen fallback) and BSD-2-Clause
+  ProxSuite headers under `3rdparty/proxsuite/` (private to `gobot_core`, never
+  installed publicly).
 - **Strict IEEE-754 `f64` & symbol isolation**: precision control units under
   `src/gobot/control/` are permanently fixed at `double` (never parameterized
   by `GOB_REAL_T_IS_DOUBLE`), compiled with `-ffp-contract=off -fno-fast-math`
-  while preserving explicit `std::fma()`, and built with hidden default symbol
-  visibility so only explicit C ABI symbols (`GOBOT_CONTROL_API`) are exported.
+  while preserving explicit `std::fma()`, and linked with hidden default symbol
+  visibility plus an anonymous symbol version script (`cmake/gobot_control.version`)
+  so only explicit `gobot_*` C ABI symbols (`GOBOT_CONTROL_API`) are exported.
+  `control_sdk.cpp` and `qp_certifier.cpp` compile with `-fno-exceptions`;
+  `qp_proxqp.cpp` enables `-fexceptions` internally for ProxSuite constructors
+  with `try/catch(...)` barriers at every `extern "C"` boundary so zero C++
+  exceptions cross the C ABI.
 - **Unified installable SDK**: internal `gobot_core` objects remain testable
   without the Engine, while external C and C++ consumers link the installed
   relocatable CMake target `Gobot::gobot` (`libgobot.a` by default, or
   `libgobot.so` on Linux when `GOB_CONTROL_BUILD_SHARED=ON`; macOS
   `libgobot.dylib` verification is deferred) via
   `find_package(Gobot CONFIG REQUIRED)` without depending on Gobot's source
-  tree or internal Eigen headers.
-- **Stable C ABI v1.0 & caller-owned workspaces (`M1.2`)**: `include/gobot/control/c_api.h`
+  tree or internal Eigen/ProxSuite headers.
+- **Stable C ABI v1.1 (`M1.2` + `M1.3`)**: `include/gobot/control/c_api.h`
   defines fixed-width `int32_t` status codes (`gobot_status_t`, including
   `GOBOT_STATUS_FP_ENV_ERROR`), zero-padding `struct_size`-versioned POD
   descriptors, mandatory startup ABI/feature handshake (`gobot_verify_handshake`),
-  explicit FP-environment verification (`gobot_verify_fp_environment`), and
+  explicit FP-environment verification (`gobot_verify_fp_environment`),
   caller-owned 64-byte-aligned POD workspaces (`gobot_spd_workspace_*` /
-  `gobot_spd_solve`) executing in-place with zero hot-loop heap allocations and
-  `-fno-exceptions`. Every numerical solver and workspace-init entry point
-  verifies the active executing thread's IEEE-754 FP control state
-  (`FE_TONEAREST`, zero FTZ/DAZ) on every call, protecting cross-thread SDK /
-  workspace handoff (e.g., Host 500 Hz -> Worker 250 Hz) and mid-flight FP
+  `gobot_spd_solve`), and row-major pre-allocated dense ProxQP solving with
+  independent unscaled KKT evaluation and exact Shewchuk floating-point
+  expansion Farkas certification (`gobot_qp_*`). Every numerical, validation,
+  and certification entry point verifies the active executing thread's IEEE-754
+  FP control state (`FE_TONEAREST`, zero FTZ/DAZ) on every call, protecting
+  cross-thread handoff (e.g., Host 500 Hz -> Worker 250 Hz) and mid-flight FP
   mutations.
+- **Opt-in single-owner `GOB_CONTROL_ALLOC_CHECK=ON`**: disabled by default
+  (zero global `operator new`/`delete` overrides, `GOBOT_FEATURE_ALLOC_CHECK = 0`,
+  `gobot_alloc_check_*` return `GOBOT_STATUS_UNSUPPORTED`). When enabled,
+  `alloc_check.cpp` acts as the single global allocator owner across Gobot's
+  control modules (covering scalar, array, aligned, and `nothrow` `new`/`delete`
+  plus `EIGEN_NO_MALLOC` with `-UNDEBUG` while preserving `std::abort()` on
+  non-allocation Eigen assertions) and sets `GOBOT_FEATURE_ALLOC_CHECK`.
 - **Single Rust SDK crate (`bindings/rust/`, `gobot`)**: wraps a private
   `ffi.rs` module and authoritative CMake / prebuilt (`GOBOT_LIB_DIR`)
   `build.rs` with zero external crates.io dependencies. Defaults to statically
   linking `libgobot.a`; opt-in dynamic linking (`--features shared` or
-  `GOBOT_LINK_SHARED=1`) enforces all three layered guards (isolated `DT_RPATH`
-  via `DEP_GOBOT_LIB_DIR`, pre-link `readelf -d`/`readelf -sW` forbidden-library
-  and `crtfastmath` audits, and mandatory runtime `ControlSdk::connect()`
-  ABI/feature/FMA/subnormal handshakes).
+  `GOBOT_LINK_SHARED=1`) and allocation instrumentation (`--features alloc-check`
+  or `GOBOT_ALLOC_CHECK=1`) enforce all layered guards (isolated `DT_RPATH` via
+  `DEP_GOBOT_LIB_DIR`, pre-link `readelf -d`/`readelf -sW`/`nm -D` audits, and
+  mandatory runtime `ControlSdk::connect()` ABI/feature/FMA/subnormal handshakes).

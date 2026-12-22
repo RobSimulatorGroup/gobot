@@ -84,7 +84,7 @@ fn main() -> ExitCode {
         return ExitCode::from(15);
     }
     if info.features.contains(Features::ALLOC_CHECK) {
-        eprintln!("FAIL: M1.2 must not advertise ALLOC_CHECK");
+        eprintln!("FAIL: default control build must not advertise ALLOC_CHECK");
         return ExitCode::from(16);
     }
 

@@ -108,6 +108,67 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
 endif()
 add_test(NAME ControlSdk.ZeroAllocCore COMMAND test_control_zero_alloc)
 
+add_executable(test_control_qp
+    test_control_qp.cpp
+)
+target_link_libraries(test_control_qp PRIVATE Gobot::gobot Threads::Threads)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_control_qp PRIVATE m)
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    target_compile_options(test_control_qp PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME ControlSdk.QpAndCertifier COMMAND test_control_qp)
+
+add_library(gobot_companion_alloc_test_lib STATIC
+    companion_alloc_lib.cpp
+)
+target_compile_features(gobot_companion_alloc_test_lib PRIVATE cxx_std_20)
+set_target_properties(gobot_companion_alloc_test_lib
+    PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    target_compile_options(gobot_companion_alloc_test_lib PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_executable(test_control_alloc_check
+    test_control_alloc_check.cpp
+)
+target_link_libraries(test_control_alloc_check
+    PRIVATE
+        Gobot::gobot
+        gobot_companion_alloc_test_lib
+        Threads::Threads
+)
+if(GOB_CONTROL_ALLOC_CHECK)
+    target_include_directories(test_control_alloc_check
+        BEFORE PRIVATE
+            "${PROJECT_SOURCE_DIR}/src"
+            "${GOBOT_VENDORED_EIGEN_DIR}"
+    )
+    target_link_libraries(test_control_alloc_check PRIVATE gobot_vendored_eigen)
+    target_compile_definitions(test_control_alloc_check
+        PRIVATE
+            GOBOT_CONTROL_ALLOC_CHECK=1
+            EIGEN_NO_MALLOC
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+        target_compile_options(test_control_alloc_check PRIVATE -UNDEBUG)
+    elseif(MSVC)
+        target_compile_options(test_control_alloc_check PRIVATE /UNDEBUG)
+    endif()
+endif()
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_control_alloc_check PRIVATE m)
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    target_compile_options(test_control_alloc_check PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME ControlSdk.AllocCheckAndMultiLib COMMAND test_control_alloc_check)
+
 add_executable(test_control_fp_env_bits
     test_control_fp_env_bits.cpp
 )

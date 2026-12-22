@@ -4,7 +4,7 @@ version = "0.1.20"
 edition = "2021"
 rust-version = "1.80"
 license = "Apache-2.0"
-description = "Safe Rust SDK for Gobot standalone precision control algorithms (C ABI v1.0)"
+description = "Safe Rust SDK for Gobot standalone precision control algorithms (C ABI v1.1)"
 links = "gobot"
 publish = false
 
@@ -13,3 +13,7 @@ default = []
 # Link dynamically against libgobot.so / libgobot.dylib instead of static libgobot.a.
 # Build-time DT_NEEDED/symbol audits and runtime ABI/feature handshakes remain enforced.
 shared = []
+# Enable opt-in C++ operator new/delete and Eigen EIGEN_NO_MALLOC allocation
+# instrumentation (`-DGOB_CONTROL_ALLOC_CHECK=ON`) and require `Features::ALLOC_CHECK`
+# in `HandshakeRequirements::control_profile()`.
+alloc-check = []

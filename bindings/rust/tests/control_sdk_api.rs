@@ -48,8 +48,12 @@ fn handshake_and_build_info_contract() {
             | Features::PYTHON
             | Features::CUDA
             | Features::EDITOR
-            | Features::ALLOC_CHECK
     ));
+    assert_eq!(
+        mask.contains(Features::ALLOC_CHECK),
+        gobot::ALLOC_CHECK_ENABLED
+    );
+    assert_eq!(gobot::alloc_check_is_enabled(), gobot::ALLOC_CHECK_ENABLED);
     match LINK_MODE {
         LinkMode::Shared => assert!(mask.contains(Features::SHARED_LIB)),
         LinkMode::Static => assert!(!mask.contains(Features::SHARED_LIB)),

@@ -1,14 +1,18 @@
 /*
- * Gobot standalone control SDK pure-C ABI (v1.0 — M1.2 foundation).
+ * Gobot standalone control SDK pure-C ABI (v1.1 — M1.2 + M1.3).
  *
  * Guarantees:
  * - Strictly IEEE-754 double (`f64`) precision for all numerical arguments.
  * - Fixed-width `int32_t` status codes and zero-padding `struct_size`-versioned
  *   POD descriptors for ABI forward/backward compatibility.
- * - Caller-owned pre-allocated aligned workspaces with zero hot-loop heap
- *   allocations and zero hidden solver threads or global solver singletons.
+ * - Caller-owned pre-allocated workspaces (SPD) and pre-allocated opaque solver
+ *   handles (dense ProxQP) with zero hot-loop heap allocations and zero hidden
+ *   solver threads or global solver singletons.
+ * - Explicit matrix storage layout: SPD kernels use column-major storage; dense
+ *   QP descriptors use row-major storage (`h_row_major`, `a_eq_row_major`,
+ *   `a_ineq_row_major`) matching robotics WBC conventions without transposition.
  * - Zero C++ exceptions crossing the C ABI boundary.
- * - Zero Eigen or Engine headers exposed publicly.
+ * - Zero Eigen or ProxSuite headers exposed publicly.
  *
  * Copyright (c) 2021-2026, RobSimulatorGroup.
  * SPDX-License-Identifier: Apache-2.0
@@ -27,11 +31,16 @@ extern "C" {
 #endif
 
 #define GOBOT_CONTROL_ABI_MAJOR 1U
-#define GOBOT_CONTROL_ABI_MINOR 0U
+#define GOBOT_CONTROL_ABI_MINOR 1U
 #define GOBOT_CONTROL_ABI_VERSION GOBOT_CONTROL_ABI_MAJOR
 
 /* Hard upper bound for the M1.2 caller-owned dense SPD smoke workspace. */
 #define GOBOT_CONTROL_MAX_SPD_DIM 64U
+
+/* Hard upper bounds for M1.3 dense robotics QP problems (zero hot-loop allocs). */
+#define GOBOT_QP_MAX_VARS 24U
+#define GOBOT_QP_MAX_EQ   12U
+#define GOBOT_QP_MAX_INEQ 96U
 
 /* Build-feature bitmask returned by `gobot_build_features_mask()`. */
 #define GOBOT_FEATURE_CONTROL_F64 (1ULL << 0)
@@ -60,6 +69,31 @@ enum {
     GOBOT_STATUS_DIMENSION_MISMATCH = 10,
     GOBOT_STATUS_INTERNAL_ERROR = 11,
     GOBOT_STATUS_FP_ENV_ERROR = 12
+};
+
+/* Certified mathematical QP solve outcome (distinct from C ABI `gobot_status_t`).
+ * Downstream controllers MUST treat every non-OPTIMAL outcome as a hold/stop
+ * condition and must never relax hard constraints. */
+typedef int32_t gobot_qp_status_t;
+
+enum {
+    GOBOT_QP_STATUS_OPTIMAL = 0,
+    GOBOT_QP_STATUS_INFEASIBLE = 1,
+    GOBOT_QP_STATUS_MAX_ITER = 2,
+    GOBOT_QP_STATUS_NUMERICAL_ERROR = 3
+};
+
+/* Raw ProxQP backend termination status recorded for diagnostics. */
+typedef int32_t gobot_qp_backend_status_t;
+
+enum {
+    GOBOT_QP_BACKEND_UNKNOWN = -1,
+    GOBOT_QP_BACKEND_SOLVED = 0,
+    GOBOT_QP_BACKEND_MAX_ITER_REACHED = 1,
+    GOBOT_QP_BACKEND_PRIMAL_INFEASIBLE = 2,
+    GOBOT_QP_BACKEND_SOLVED_CLOSEST_PRIMAL_FEASIBLE = 3,
+    GOBOT_QP_BACKEND_DUAL_INFEASIBLE = 4,
+    GOBOT_QP_BACKEND_NOT_RUN = 5
 };
 
 /* Zero-padding sized build-info descriptor (48 bytes). */
@@ -151,12 +185,175 @@ typedef struct gobot_spd_solve_metrics_t {
 #define GOBOT_SPD_SOLVE_METRICS_INIT \
     { (uint32_t)sizeof(gobot_spd_solve_metrics_t), 0U, 0.0, 0.0 }
 
+/* Dense QP solver configuration and independent unscaled KKT tolerances (72 bytes).
+ * `check_duality_gap` must be 0 (disabled) or 1 (enabled); `reserved0` must be 0. */
+typedef struct gobot_qp_settings_t {
+    uint32_t struct_size;
+    uint32_t max_iter;
+    uint32_t check_duality_gap;
+    uint32_t reserved0;
+    double eps_abs;
+    double eps_rel;
+    double eq_tol;
+    double ineq_tol;
+    double dual_tol;
+    double sym_tol;
+    double spd_tol;
+} gobot_qp_settings_t;
+
+#define GOBOT_QP_SETTINGS_INIT                                               \
+    {                                                                        \
+        (uint32_t)sizeof(gobot_qp_settings_t), 100U, 1U, 0U,                 \
+            1e-9, 0.0, 1e-6, 1e-6, 1e-5, 1e-10, 1e-14                        \
+    }
+
+/* Row-major dense quadratic program descriptor (144 bytes on 64-bit):
+ *
+ *   min_x  0.5 * x^T H x + g^T x
+ *   s.t.   A_eq   x =  b_eq
+ *          A_ineq x <= u_ineq
+ *          lb <= x <= ub
+ *
+ * Buffer & unboundedness contract:
+ * - `1 <= n <= GOBOT_QP_MAX_VARS`, `m_eq <= GOBOT_QP_MAX_EQ`, `m_ineq <= GOBOT_QP_MAX_INEQ`.
+ * - `h_row_major` (non-NULL, `h_len == n * n`) and `g` (non-NULL, `g_len == n`).
+ * - When `m_eq == 0`: `a_eq_len == 0` and `b_eq_len == 0`; pointers may be NULL or non-NULL
+ *   and are never dereferenced. When `m_eq > 0`: pointers must be non-NULL with
+ *   `a_eq_len == m_eq * n` and `b_eq_len == m_eq`.
+ * - When `m_ineq == 0`: `a_ineq_len == 0` and `u_ineq_len == 0`; pointers may be NULL or
+ *   non-NULL and are never dereferenced. When `m_ineq > 0`: pointers must be non-NULL with
+ *   `a_ineq_len == m_ineq * n` and `u_ineq_len == m_ineq`.
+ * - Box lower bounds `lb`: `lb == NULL` with `lb_len == 0` means unbounded below for all
+ *   coordinates. `lb != NULL` requires `lb_len == n`; individual entries may be `-INFINITY`
+ *   (unbounded below), whereas `NaN` or `+INFINITY` are rejected as `NUMERICAL_ERROR`.
+ * - Box upper bounds `ub`: `ub == NULL` with `ub_len == 0` means unbounded above for all
+ *   coordinates. `ub != NULL` requires `ub_len == n`; individual entries may be `+INFINITY`
+ *   (unbounded above), whereas `NaN` or `-INFINITY` are rejected as `NUMERICAL_ERROR`. */
+typedef struct gobot_qp_problem_t {
+    uint32_t struct_size;
+    uint32_t n;
+    uint32_t m_eq;
+    uint32_t m_ineq;
+    const double* h_row_major;
+    uint64_t h_len;
+    const double* g;
+    uint64_t g_len;
+    const double* a_eq_row_major;
+    uint64_t a_eq_len;
+    const double* b_eq;
+    uint64_t b_eq_len;
+    const double* a_ineq_row_major;
+    uint64_t a_ineq_len;
+    const double* u_ineq;
+    uint64_t u_ineq_len;
+    const double* lb;
+    uint64_t lb_len;
+    const double* ub;
+    uint64_t ub_len;
+} gobot_qp_problem_t;
+
+#define GOBOT_QP_PROBLEM_INIT                                                \
+    {                                                                        \
+        (uint32_t)sizeof(gobot_qp_problem_t), 0U, 0U, 0U,                    \
+            NULL, 0ULL, NULL, 0ULL, NULL, 0ULL, NULL, 0ULL,                  \
+            NULL, 0ULL, NULL, 0ULL, NULL, 0ULL, NULL, 0ULL                   \
+    }
+
+/* Non-owning view of unscaled QP dual multipliers for KKT / Farkas checks (72 bytes on 64-bit).
+ * `dual_eq` (len == m_eq; pointer ignored when m_eq == 0),
+ * `dual_ineq` (len == m_ineq; pointer ignored when m_ineq == 0),
+ * `dual_lb` (non-NULL, len == n), `dual_ub` (non-NULL, len == n). */
+typedef struct gobot_qp_dual_view_t {
+    uint32_t struct_size;
+    uint32_t reserved0;
+    const double* dual_eq;
+    uint64_t dual_eq_len;
+    const double* dual_ineq;
+    uint64_t dual_ineq_len;
+    const double* dual_lb;
+    uint64_t dual_lb_len;
+    const double* dual_ub;
+    uint64_t dual_ub_len;
+} gobot_qp_dual_view_t;
+
+#define GOBOT_QP_DUAL_VIEW_INIT                                              \
+    {                                                                        \
+        (uint32_t)sizeof(gobot_qp_dual_view_t), 0U,                          \
+            NULL, 0ULL, NULL, 0ULL, NULL, 0ULL, NULL, 0ULL                   \
+    }
+
+/* Independently evaluated unscaled KKT residual metrics (56 bytes). */
+typedef struct gobot_qp_kkt_metrics_t {
+    uint32_t struct_size;
+    uint32_t reserved0;
+    double primal_eq_residual;
+    double primal_ineq_violation;
+    double dual_stationarity_residual;
+    double dual_sign_violation;
+    double complementarity_residual;
+    double objective_value;
+} gobot_qp_kkt_metrics_t;
+
+#define GOBOT_QP_KKT_METRICS_INIT                                            \
+    {                                                                        \
+        (uint32_t)sizeof(gobot_qp_kkt_metrics_t), 0U,                        \
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0                                     \
+    }
+
+/* Fixed-capacity primal-dual dense QP solution (1528 bytes, zero heap allocs). */
+typedef struct gobot_qp_solution_t {
+    uint32_t struct_size;
+    gobot_qp_status_t qp_status;
+    gobot_qp_backend_status_t raw_backend_status;
+    uint32_t n;
+    uint32_t m_eq;
+    uint32_t m_ineq;
+    uint64_t iterations;
+    gobot_qp_kkt_metrics_t kkt;
+    double x[GOBOT_QP_MAX_VARS];
+    double dual_eq[GOBOT_QP_MAX_EQ];
+    double dual_ineq[GOBOT_QP_MAX_INEQ];
+    double dual_lb[GOBOT_QP_MAX_VARS];
+    double dual_ub[GOBOT_QP_MAX_VARS];
+} gobot_qp_solution_t;
+
+#define GOBOT_QP_SOLUTION_INIT                                               \
+    {                                                                        \
+        (uint32_t)sizeof(gobot_qp_solution_t),                               \
+            GOBOT_QP_STATUS_NUMERICAL_ERROR, GOBOT_QP_BACKEND_NOT_RUN,       \
+            0U, 0U, 0U, 0ULL, GOBOT_QP_KKT_METRICS_INIT,                     \
+            {0.0}, {0.0}, {0.0}, {0.0}, {0.0}                                \
+    }
+
+/* Opaque pre-allocated dense ProxQP solver handle.
+ *
+ * Thread ownership contract:
+ * - Supports ownership transfer across threads (e.g., created on a 500 Hz host
+ *   thread and moved to a 250 Hz worker thread).
+ * - Must NOT be invoked concurrently on the same handle without external
+ *   synchronization. Distinct handles share no mutable solver state. */
+typedef struct gobot_qp_solver_t gobot_qp_solver_t;
+
+/* Opt-in C++ / Eigen allocation counter snapshot (32 bytes). */
+typedef struct gobot_alloc_counts_t {
+    uint32_t struct_size;
+    uint32_t reserved0;
+    uint64_t cpp_new_count;
+    uint64_t cpp_delete_count;
+    uint64_t eigen_malloc_count;
+} gobot_alloc_counts_t;
+
+#define GOBOT_ALLOC_COUNTS_INIT \
+    { (uint32_t)sizeof(gobot_alloc_counts_t), 0U, 0ULL, 0ULL, 0ULL }
+
 /* Mandatory ABI & build-feature handshake entry points (ADR 0062 §2). */
 GOBOT_CONTROL_API uint32_t gobot_abi_version(void);
 GOBOT_CONTROL_API uint32_t gobot_abi_minor_version(void);
 GOBOT_CONTROL_API uint64_t gobot_build_features_mask(void);
 GOBOT_CONTROL_API const char* gobot_version_string(void);
 GOBOT_CONTROL_API const char* gobot_status_string(gobot_status_t status);
+GOBOT_CONTROL_API const char* gobot_qp_status_string(gobot_qp_status_t status);
+GOBOT_CONTROL_API const char* gobot_qp_backend_status_string(gobot_qp_backend_status_t status);
 GOBOT_CONTROL_API gobot_status_t gobot_get_build_info(gobot_build_info_t* out_info);
 GOBOT_CONTROL_API gobot_status_t gobot_verify_handshake(
     const gobot_handshake_requirements_t* req,
@@ -189,19 +386,7 @@ GOBOT_CONTROL_API gobot_status_t gobot_control_fma_probe(
     double* fma_out,
     double* separated_out);
 
-/* Caller-owned pre-allocated workspace smoke kernel (1 <= dim <= max_dim <= 64).
- *
- * Ownership contract:
- * 1. Call `gobot_spd_workspace_layout(max_dim, &layout)` to obtain required
- *    byte size and alignment (64-byte aligned, pure POD storage).
- * 2. Caller allocates and owns the buffer (stack, arena, or heap); Gobot never
- *    allocates, retains, or frees it. No C++ destructor call is required.
- * 3. Call `gobot_spd_workspace_init(max_dim, ws)` once before calling
- *    `gobot_spd_solve(&ws, &desc, &metrics)` in the hot loop (0 heap allocs).
- * 4. Both `gobot_spd_workspace_init` and `gobot_spd_solve` verify the calling
- *    thread's IEEE-754 FP control state (FE_TONEAREST, no FTZ/DAZ) on every
- *    call, returning GOBOT_STATUS_FP_ENV_ERROR if violated (protecting
- *    cross-thread workspace handoff and mid-flight FP-env corruption). */
+/* Caller-owned pre-allocated workspace smoke kernel (1 <= dim <= max_dim <= 64). */
 GOBOT_CONTROL_API gobot_status_t gobot_spd_workspace_layout(
     uint32_t max_dim,
     gobot_workspace_layout_t* out_layout);
@@ -218,6 +403,99 @@ GOBOT_CONTROL_API gobot_status_t gobot_spd_solve(
     gobot_workspace_t* workspace,
     const gobot_spd_solve_desc_t* desc,
     gobot_spd_solve_metrics_t* out_metrics);
+
+/* Dense QP validation, independent unscaled KKT evaluation, and exact Shewchuk
+ * expansion Farkas primal-infeasibility certification (v1.1 / M1.3).
+ *
+ * Every entry point validates the active calling thread's IEEE-754 FP control
+ * state (`FE_TONEAREST`, zero FTZ/DAZ), performs zero heap allocations, and
+ * leaves output structs untouched when returning any non-OK `gobot_status_t`. */
+GOBOT_CONTROL_API gobot_status_t gobot_qp_validate(
+    const gobot_qp_problem_t* problem,
+    const gobot_qp_settings_t* settings,
+    uint32_t* out_is_valid,
+    gobot_qp_status_t* out_reject_status);
+
+GOBOT_CONTROL_API gobot_status_t gobot_qp_evaluate_kkt(
+    const gobot_qp_problem_t* problem,
+    const double* x,
+    uint64_t x_len,
+    const gobot_qp_dual_view_t* duals,
+    gobot_qp_kkt_metrics_t* out_kkt);
+
+GOBOT_CONTROL_API gobot_status_t gobot_qp_kkt_satisfies_optimal(
+    const gobot_qp_kkt_metrics_t* kkt,
+    const gobot_qp_problem_t* problem,
+    const double* x,
+    uint64_t x_len,
+    const gobot_qp_settings_t* settings,
+    uint32_t* out_satisfies);
+
+GOBOT_CONTROL_API gobot_status_t gobot_qp_verify_farkas(
+    const gobot_qp_problem_t* problem,
+    const gobot_qp_dual_view_t* duals,
+    uint32_t* out_certified);
+
+/* Pre-allocated dense ProxQP solver (v1.1 / M1.3).
+ *
+ * Lifecycle & failure contract:
+ * 1. `gobot_qp_solver_create` pre-allocates all internal solver and staging
+ *    buffers once for fixed variable dimension `cap_n` (`1..=24`) and maximum
+ *    constraint capacities `cap_eq` (`0..=12`), `cap_ineq` (`0..=96`).
+ *    `warm_start` must be 0 or 1.
+ * 2. `gobot_qp_solver_solve` performs zero heap allocations. On ABI, pointer,
+ *    dimension, capacity, or FP-environment errors, it returns a non-OK
+ *    `gobot_status_t` without modifying `out_solution`.
+ * 3. On valid ABI calls, `gobot_qp_solver_solve` initializes `out_solution`
+ *    freshly before solving (so a previous optimal solution can never leak
+ *    across a failed call), runs independent validation + ProxQP + unscaled KKT
+ *    or exact Shewchuk Farkas certification, and automatically scrubs internal
+ *    warm-start state on every non-`GOBOT_QP_STATUS_OPTIMAL` outcome. */
+GOBOT_CONTROL_API gobot_status_t gobot_qp_solver_create(
+    uint32_t cap_n,
+    uint32_t cap_eq,
+    uint32_t cap_ineq,
+    uint32_t warm_start,
+    gobot_qp_solver_t** out_solver);
+
+GOBOT_CONTROL_API void gobot_qp_solver_destroy(gobot_qp_solver_t* solver);
+
+GOBOT_CONTROL_API gobot_status_t gobot_qp_solver_reset(gobot_qp_solver_t* solver);
+
+GOBOT_CONTROL_API gobot_status_t gobot_qp_solver_capacity(
+    const gobot_qp_solver_t* solver,
+    uint32_t* out_cap_n,
+    uint32_t* out_cap_eq,
+    uint32_t* out_cap_ineq,
+    uint32_t* out_warm_start);
+
+GOBOT_CONTROL_API gobot_status_t gobot_qp_solver_solve(
+    gobot_qp_solver_t* solver,
+    const gobot_qp_problem_t* problem,
+    const gobot_qp_settings_t* settings,
+    gobot_qp_solution_t* out_solution);
+
+/* Opt-in C++ `operator new`/`delete` and Eigen `EIGEN_NO_MALLOC` allocation
+ * instrumentation (v1.1 / M1.3).
+ *
+ * Always exported for uniform ABI symbol tables; when built with default
+ * `GOB_CONTROL_ALLOC_CHECK=OFF`, `gobot_alloc_check_is_enabled()` returns 0
+ * and all counter/probe functions fail closed with `GOBOT_STATUS_UNSUPPORTED`. */
+GOBOT_CONTROL_API uint32_t gobot_alloc_check_is_enabled(void);
+GOBOT_CONTROL_API gobot_status_t gobot_alloc_check_set_thread_enabled(uint32_t enabled);
+GOBOT_CONTROL_API gobot_status_t gobot_alloc_check_reset_thread(void);
+GOBOT_CONTROL_API gobot_status_t gobot_alloc_check_get_thread(
+    gobot_alloc_counts_t* out_counts);
+GOBOT_CONTROL_API gobot_status_t gobot_alloc_check_set_global_enabled(uint32_t enabled);
+GOBOT_CONTROL_API gobot_status_t gobot_alloc_check_reset_global(void);
+GOBOT_CONTROL_API gobot_status_t gobot_alloc_check_get_global(
+    gobot_alloc_counts_t* out_counts);
+GOBOT_CONTROL_API gobot_status_t gobot_alloc_check_probe_eigen(double* out_sum);
+GOBOT_CONTROL_API gobot_status_t gobot_alloc_check_probe_cpp_new(double* out_val);
+GOBOT_CONTROL_API gobot_status_t gobot_alloc_check_probe_cpp_new_aligned(
+    uint64_t align_bytes,
+    double* out_val);
+GOBOT_CONTROL_API gobot_status_t gobot_alloc_check_probe_cpp_new_nothrow(double* out_val);
 
 #ifdef __cplusplus
 }

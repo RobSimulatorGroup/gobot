@@ -23,6 +23,24 @@ const FORBIDDEN_LIBS: &[&str] = &[
     "libimgui",
 ];
 
+const REQUIRED_ABI_SYMBOLS: &[&str] = &[
+    "gobot_abi_version",
+    "gobot_abi_minor_version",
+    "gobot_build_features_mask",
+    "gobot_verify_handshake",
+    "gobot_verify_fp_environment",
+    "gobot_qp_validate",
+    "gobot_qp_evaluate_kkt",
+    "gobot_qp_kkt_satisfies_optimal",
+    "gobot_qp_verify_farkas",
+    "gobot_qp_solver_create",
+    "gobot_qp_solver_destroy",
+    "gobot_qp_solver_reset",
+    "gobot_qp_solver_capacity",
+    "gobot_qp_solver_solve",
+    "gobot_alloc_check_is_enabled",
+];
+
 fn emit_rerun_tree(path: &Path) {
     println!("cargo:rerun-if-changed={}", path.display());
     if path.is_dir() {
@@ -71,6 +89,27 @@ fn resolve_link_shared() -> bool {
         );
     }
     feature_shared || env_shared.unwrap_or(false)
+}
+
+fn resolve_alloc_check() -> bool {
+    let feature_ac = env::var_os("CARGO_FEATURE_ALLOC_CHECK").is_some();
+    let env_ac = match env::var("GOBOT_ALLOC_CHECK") {
+        Ok(raw) => match raw.trim() {
+            "1" => Some(true),
+            "0" => Some(false),
+            other => panic!("GOBOT_ALLOC_CHECK must be '0' or '1', got {other:?}"),
+        },
+        Err(env::VarError::NotPresent) => None,
+        Err(e) => panic!("invalid UTF-8 in GOBOT_ALLOC_CHECK: {e}"),
+    };
+
+    if feature_ac && env_ac == Some(false) {
+        panic!(
+            "Conflicting alloc-check configuration: Cargo feature `alloc-check` is enabled while \
+             GOBOT_ALLOC_CHECK=0."
+        );
+    }
+    feature_ac || env_ac.unwrap_or(false)
 }
 
 fn find_lib_dir_under_install(install_dir: &Path) -> PathBuf {
@@ -145,7 +184,7 @@ fn audit_shared_library(shared_lib: &Path, target_os: &str) {
             );
         }
 
-        // Verify required C ABI symbols exist and no Eigen internals leaked.
+        // Verify required C ABI symbols exist and no Eigen/ProxSuite internals leaked.
         let exported = run_checked(
             Command::new("nm").args(["-D", "--defined-only", &shared_lib.to_string_lossy()]),
             "nm -D exported symbol audit",
@@ -157,13 +196,8 @@ fn audit_shared_library(shared_lib: &Path, target_os: &str) {
                 names.push(parts[2]);
             }
         }
-        for required in [
-            "gobot_abi_version",
-            "gobot_build_features_mask",
-            "gobot_verify_handshake",
-            "gobot_verify_fp_environment",
-        ] {
-            if !names.contains(&required) {
+        for required in REQUIRED_ABI_SYMBOLS {
+            if !names.contains(required) {
                 panic!(
                     "Gobot control SDK pre-link audit REJECTED {}: missing required C ABI symbol '{required}'.",
                     shared_lib.display()
@@ -171,9 +205,13 @@ fn audit_shared_library(shared_lib: &Path, target_os: &str) {
             }
         }
         for name in &names {
-            if name.contains("Eigen") || name.contains("eigen") {
+            if *name == "gobot_alloc_check_probe_eigen" {
+                continue;
+            }
+            let low = name.to_ascii_lowercase();
+            if low.contains("eigen") || low.contains("proxsuite") || low.contains("proxqp") {
                 panic!(
-                    "Gobot control SDK pre-link audit REJECTED {}: leaked internal Eigen symbol '{name}'.",
+                    "Gobot control SDK pre-link audit REJECTED {}: leaked internal Eigen/ProxSuite symbol '{name}'.",
                     shared_lib.display()
                 );
             }
@@ -220,19 +258,23 @@ fn audit_static_library(static_lib: &Path, target_os: &str) {
                 static_lib.display()
             );
         }
-        if !nm_out.contains("gobot_abi_version")
-            || !nm_out.contains("gobot_verify_handshake")
-            || !nm_out.contains("gobot_verify_fp_environment")
-        {
-            panic!(
-                "Gobot control SDK pre-link audit REJECTED {}: missing required gobot_* C ABI symbols.",
-                static_lib.display()
-            );
+        for required in REQUIRED_ABI_SYMBOLS {
+            if !nm_out.contains(required) {
+                panic!(
+                    "Gobot control SDK pre-link audit REJECTED {}: missing required C ABI symbol '{required}'.",
+                    static_lib.display()
+                );
+            }
         }
     }
 }
 
-fn build_from_source(manifest_dir: &Path, out_dir: &Path, is_shared: bool) -> PathBuf {
+fn build_from_source(
+    manifest_dir: &Path,
+    out_dir: &Path,
+    is_shared: bool,
+    alloc_check: bool,
+) -> PathBuf {
     let repo_root = manifest_dir
         .parent()
         .and_then(Path::parent)
@@ -256,6 +298,7 @@ fn build_from_source(manifest_dir: &Path, out_dir: &Path, is_shared: bool) -> Pa
     emit_rerun_tree(&cmakelists);
     emit_rerun_tree(&control_cmake);
     emit_rerun_tree(&repo_root.join("cmake").join("GobotConfig.cmake.in"));
+    emit_rerun_tree(&repo_root.join("cmake").join("gobot_control.version"));
     emit_rerun_tree(&repo_root.join("include").join("gobot").join("control"));
     emit_rerun_tree(&repo_root.join("src").join("gobot").join("control"));
     emit_rerun_tree(
@@ -264,6 +307,13 @@ fn build_from_source(manifest_dir: &Path, out_dir: &Path, is_shared: bool) -> Pa
             .join("eigen")
             .join("PROVENANCE.md"),
     );
+    emit_rerun_tree(
+        &repo_root
+            .join("3rdparty")
+            .join("proxsuite")
+            .join("PROVENANCE.md"),
+    );
+    emit_rerun_tree(&repo_root.join("3rdparty").join("proxsuite").join("include"));
     emit_rerun_tree(&repo_root.join("LICENSE"));
 
     let cmake_bin = env::var("GOBOT_CMAKE").unwrap_or_else(|_| "cmake".to_string());
@@ -275,7 +325,12 @@ fn build_from_source(manifest_dir: &Path, out_dir: &Path, is_shared: bool) -> Pa
         }
     });
 
-    let mode_tag = if is_shared { "shared" } else { "static" };
+    let mode_tag = match (is_shared, alloc_check) {
+        (false, false) => "static",
+        (true, false) => "shared",
+        (false, true) => "static-alloc-check",
+        (true, true) => "shared-alloc-check",
+    };
     let build_dir = out_dir.join(format!("gobot-cmake-build-{mode_tag}"));
     let install_dir = out_dir.join(format!("gobot-cmake-install-{mode_tag}"));
 
@@ -290,6 +345,10 @@ fn build_from_source(manifest_dir: &Path, out_dir: &Path, is_shared: bool) -> Pa
         .arg(format!(
             "-DGOB_CONTROL_BUILD_SHARED={}",
             if is_shared { "ON" } else { "OFF" }
+        ))
+        .arg(format!(
+            "-DGOB_CONTROL_ALLOC_CHECK={}",
+            if alloc_check { "ON" } else { "OFF" }
         ));
 
     if let Ok(generator) = env::var("GOBOT_CMAKE_GENERATOR") {
@@ -330,10 +389,12 @@ fn build_from_source(manifest_dir: &Path, out_dir: &Path, is_shared: bool) -> Pa
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(gobot_link_static)");
     println!("cargo:rustc-check-cfg=cfg(gobot_link_shared)");
+    println!("cargo:rustc-check-cfg=cfg(gobot_alloc_check)");
 
     for var in [
         "GOBOT_LIB_DIR",
         "GOBOT_LINK_SHARED",
+        "GOBOT_ALLOC_CHECK",
         "GOBOT_CMAKE",
         "GOBOT_CMAKE_GENERATOR",
         "GOBOT_CMAKE_BUILD_TYPE",
@@ -351,6 +412,14 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let is_shared = resolve_link_shared();
+    let alloc_check = resolve_alloc_check();
+
+    if alloc_check {
+        println!("cargo:rustc-cfg=gobot_alloc_check");
+        println!("cargo:alloc_check=1");
+    } else {
+        println!("cargo:alloc_check=0");
+    }
 
     let lib_dir = if let Some(raw_dir) = env::var_os("GOBOT_LIB_DIR") {
         let dir = PathBuf::from(raw_dir);
@@ -362,7 +431,7 @@ fn main() {
         }
         dir
     } else {
-        build_from_source(&manifest_dir, &out_dir, is_shared)
+        build_from_source(&manifest_dir, &out_dir, is_shared, alloc_check)
     };
 
     let canonical_lib_dir = fs::canonicalize(&lib_dir)

@@ -16,6 +16,8 @@
 #include "gobot/control/c_api.h"
 
 _Static_assert(sizeof(gobot_status_t) == 4, "gobot_status_t must be 4 bytes");
+_Static_assert(sizeof(gobot_qp_status_t) == 4, "gobot_qp_status_t must be 4 bytes");
+_Static_assert(sizeof(gobot_qp_backend_status_t) == 4, "gobot_qp_backend_status_t must be 4 bytes");
 _Static_assert(sizeof(gobot_build_info_t) == 48, "gobot_build_info_t must be 48 bytes");
 _Static_assert(offsetof(gobot_build_info_t, features_mask) == 40, "features_mask offset");
 _Static_assert(sizeof(gobot_handshake_requirements_t) == 32,
@@ -23,6 +25,14 @@ _Static_assert(sizeof(gobot_handshake_requirements_t) == 32,
 _Static_assert(sizeof(gobot_workspace_layout_t) == 24, "gobot_workspace_layout_t must be 24 bytes");
 _Static_assert(sizeof(gobot_spd_solve_metrics_t) == 24,
                "gobot_spd_solve_metrics_t must be 24 bytes");
+_Static_assert(sizeof(gobot_qp_settings_t) == 72, "gobot_qp_settings_t must be 72 bytes");
+_Static_assert(sizeof(gobot_qp_kkt_metrics_t) == 56, "gobot_qp_kkt_metrics_t must be 56 bytes");
+_Static_assert(sizeof(gobot_qp_solution_t) == 1528, "gobot_qp_solution_t must be 1528 bytes");
+_Static_assert(sizeof(gobot_alloc_counts_t) == 32, "gobot_alloc_counts_t must be 32 bytes");
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(gobot_qp_problem_t) == 144, "gobot_qp_problem_t must be 144 bytes on 64-bit");
+_Static_assert(sizeof(gobot_qp_dual_view_t) == 72, "gobot_qp_dual_view_t must be 72 bytes on 64-bit");
+#endif
 
 #define CHECK(cond, msg)                                                      \
     do {                                                                      \
@@ -69,8 +79,26 @@ int main(void) {
           "static build must not set GOBOT_FEATURE_SHARED_LIB");
 #endif
 
-    CHECK((mask & GOBOT_FEATURE_ALLOC_CHECK) == 0ULL,
-          "M1.2 must not advertise GOBOT_FEATURE_ALLOC_CHECK before real instrumentation lands in M1.3");
+    const uint32_t alloc_check_on = gobot_alloc_check_is_enabled();
+    if (alloc_check_on != 0U) {
+        CHECK((mask & GOBOT_FEATURE_ALLOC_CHECK) != 0ULL,
+              "ALLOC_CHECK=ON must advertise GOBOT_FEATURE_ALLOC_CHECK");
+    } else {
+        CHECK((mask & GOBOT_FEATURE_ALLOC_CHECK) == 0ULL,
+              "ALLOC_CHECK=OFF must clear GOBOT_FEATURE_ALLOC_CHECK");
+        gobot_alloc_counts_t counts = GOBOT_ALLOC_COUNTS_INIT;
+        CHECK(gobot_alloc_check_get_thread(&counts) == GOBOT_STATUS_UNSUPPORTED,
+              "ALLOC_CHECK=OFF get_thread must return UNSUPPORTED");
+        double probe_v = 0.0;
+        CHECK(gobot_alloc_check_probe_eigen(&probe_v) == GOBOT_STATUS_UNSUPPORTED,
+              "ALLOC_CHECK=OFF probe_eigen must return UNSUPPORTED");
+        CHECK(gobot_alloc_check_probe_cpp_new(&probe_v) == GOBOT_STATUS_UNSUPPORTED,
+              "ALLOC_CHECK=OFF probe_cpp_new must return UNSUPPORTED");
+    }
+    CHECK(strcmp(gobot_qp_status_string(GOBOT_QP_STATUS_OPTIMAL), "OPTIMAL") == 0,
+          "qp status string OPTIMAL");
+    CHECK(strcmp(gobot_qp_backend_status_string(GOBOT_QP_BACKEND_SOLVED), "SOLVED") == 0,
+          "qp backend status string SOLVED");
 
     const char* version = gobot_version_string();
     CHECK(version != NULL && strlen(version) > 0, "version string must be non-empty");
@@ -101,6 +129,11 @@ int main(void) {
 #else
     req.forbidden_features |= GOBOT_FEATURE_SHARED_LIB;
 #endif
+    if (alloc_check_on != 0U) {
+        req.required_features |= GOBOT_FEATURE_ALLOC_CHECK;
+    } else {
+        req.forbidden_features |= GOBOT_FEATURE_ALLOC_CHECK;
+    }
     gobot_build_info_t hs_info = GOBOT_BUILD_INFO_INIT;
     CHECK(gobot_verify_handshake(&req, &hs_info) == GOBOT_STATUS_OK,
           "control profile handshake must succeed");
@@ -346,6 +379,56 @@ int main(void) {
         CHECK(gobot_spd_solve(&ws, &desc, &metrics) == GOBOT_STATUS_OK,
               "gobot_spd_solve must succeed after restore");
     }
+
+    /* Pure C11 dense row-major QP smoke solve (rectangular A_eq 1x3, A_ineq 2x3). */
+    const double qh[9] = {
+        2.0, 0.0, 0.0,
+        0.0, 2.0, 0.0,
+        0.0, 0.0, 2.0
+    };
+    const double qg[3] = {-2.0, -4.0, -6.0};
+    const double qa_eq[3] = {1.0, 1.0, 1.0};
+    const double qb_eq[1] = {3.0};
+    const double qa_in[6] = {
+        0.0, 0.0, 1.0,
+        1.0, 0.0, 0.0
+    };
+    const double qu_in[2] = {1.5, 2.0};
+    const double qlb[3] = {0.0, 0.0, 0.0};
+    const double qub[3] = {5.0, 5.0, 5.0};
+
+    gobot_qp_problem_t qprob = GOBOT_QP_PROBLEM_INIT;
+    qprob.n = 3U;
+    qprob.m_eq = 1U;
+    qprob.m_ineq = 2U;
+    qprob.h_row_major = qh;
+    qprob.h_len = 9ULL;
+    qprob.g = qg;
+    qprob.g_len = 3ULL;
+    qprob.a_eq_row_major = qa_eq;
+    qprob.a_eq_len = 3ULL;
+    qprob.b_eq = qb_eq;
+    qprob.b_eq_len = 1ULL;
+    qprob.a_ineq_row_major = qa_in;
+    qprob.a_ineq_len = 6ULL;
+    qprob.u_ineq = qu_in;
+    qprob.u_ineq_len = 2ULL;
+    qprob.lb = qlb;
+    qprob.lb_len = 3ULL;
+    qprob.ub = qub;
+    qprob.ub_len = 3ULL;
+
+    gobot_qp_settings_t qset = GOBOT_QP_SETTINGS_INIT;
+    gobot_qp_solver_t* qsolver = NULL;
+    CHECK(gobot_qp_solver_create(3U, 2U, 4U, 1U, &qsolver) == GOBOT_STATUS_OK && qsolver != NULL,
+          "C11 gobot_qp_solver_create must succeed");
+    gobot_qp_solution_t qsol = GOBOT_QP_SOLUTION_INIT;
+    CHECK(gobot_qp_solver_solve(qsolver, &qprob, &qset, &qsol) == GOBOT_STATUS_OK,
+          "C11 gobot_qp_solver_solve must succeed");
+    CHECK(qsol.qp_status == GOBOT_QP_STATUS_OPTIMAL, "C11 QP smoke solve must be OPTIMAL");
+    CHECK(fabs((qsol.x[0] + qsol.x[1] + qsol.x[2]) - 3.0) < 1e-6, "C11 QP equality residual");
+    CHECK(qsol.x[2] <= 1.5 + 1e-6, "C11 QP inequality bound");
+    gobot_qp_solver_destroy(qsolver);
 
     return 0;
 }

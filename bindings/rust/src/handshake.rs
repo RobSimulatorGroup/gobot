@@ -27,6 +27,16 @@ pub const LINK_MODE: LinkMode = LinkMode::Shared;
 #[cfg(not(gobot_link_shared))]
 pub const LINK_MODE: LinkMode = LinkMode::Static;
 
+/// Whether the opt-in C++/Eigen allocation instrumentation (`alloc-check`) is
+/// enabled in this build of the `gobot` crate.
+#[cfg(gobot_alloc_check)]
+pub const ALLOC_CHECK_ENABLED: bool = true;
+
+/// Whether the opt-in C++/Eigen allocation instrumentation (`alloc-check`) is
+/// enabled in this build of the `gobot` crate.
+#[cfg(not(gobot_alloc_check))]
+pub const ALLOC_CHECK_ENABLED: bool = false;
+
 /// Bitmask of native build features reported by `gobot_build_features_mask()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Features(u64);
@@ -138,9 +148,10 @@ pub struct HandshakeRequirements {
 }
 
 impl HandshakeRequirements {
-    /// Strict `control`-profile handshake matching the crate's compiled `LINK_MODE`:
-    /// requires `CONTROL_F64`, forbids `MUJOCO | RENDERING | PYTHON | CUDA | EDITOR`,
-    /// and enforces `SHARED_LIB` matches static vs. shared linkage.
+    /// Strict `control`-profile handshake matching the crate's compiled `LINK_MODE`
+    /// and `ALLOC_CHECK_ENABLED`: requires `CONTROL_F64`, forbids
+    /// `MUJOCO | RENDERING | PYTHON | CUDA | EDITOR`, enforces `SHARED_LIB` matches
+    /// static vs. shared linkage, and enforces `ALLOC_CHECK` matches instrumentation.
     #[inline]
     pub const fn control_profile() -> Self {
         let base_forbidden = Features::MUJOCO
@@ -149,7 +160,7 @@ impl HandshakeRequirements {
             .union(Features::CUDA)
             .union(Features::EDITOR);
 
-        let (required_features, forbidden_features) = match LINK_MODE {
+        let (mut required_features, mut forbidden_features) = match LINK_MODE {
             LinkMode::Shared => (
                 Features::CONTROL_F64.union(Features::SHARED_LIB),
                 base_forbidden,
@@ -159,6 +170,12 @@ impl HandshakeRequirements {
                 base_forbidden.union(Features::SHARED_LIB),
             ),
         };
+
+        if ALLOC_CHECK_ENABLED {
+            required_features = required_features.union(Features::ALLOC_CHECK);
+        } else {
+            forbidden_features = forbidden_features.union(Features::ALLOC_CHECK);
+        }
 
         Self {
             expected_abi_major: ABI_MAJOR,

@@ -68,11 +68,18 @@ int main() {
     constexpr bool kExpectShared = false;
     CHECK((mask & kFeatureSharedLib) == 0ULL, "static build must clear kFeatureSharedLib");
 #endif
-    CHECK((mask & kFeatureAllocCheck) == 0ULL,
-          "M1.2 must not advertise kFeatureAllocCheck before M1.3 instrumentation");
+    const bool alloc_check_on = AllocCheckIsEnabled();
+    if (alloc_check_on) {
+        CHECK((mask & kFeatureAllocCheck) != 0ULL,
+              "ALLOC_CHECK=ON build must set kFeatureAllocCheck");
+    } else {
+        CHECK((mask & kFeatureAllocCheck) == 0ULL,
+              "ALLOC_CHECK=OFF build must clear kFeatureAllocCheck");
+    }
 
     BuildInfo info{};
-    CHECK(VerifyHandshake(ControlProfileRequirements(kExpectShared), &info) == GOBOT_STATUS_OK,
+    CHECK(VerifyHandshake(ControlProfileRequirements(kExpectShared, alloc_check_on), &info) ==
+              GOBOT_STATUS_OK,
           "VerifyHandshake must succeed");
     CHECK(info.abi_major == kAbiMajor && info.abi_minor == kAbiMinor,
           "BuildInfo ABI version mismatch");

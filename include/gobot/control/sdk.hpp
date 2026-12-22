@@ -1,8 +1,8 @@
 /*
- * Gobot standalone control SDK C++20 facade (header-only over pure C ABI v1.0).
+ * Gobot standalone control SDK C++20 facade (header-only over pure C ABI v1.1).
  *
  * Keeps external C++ consumers completely insulated from Gobot's internal
- * vendored Eigen headers and hidden symbols.
+ * vendored Eigen and ProxSuite headers and hidden symbols.
  *
  * Copyright (c) 2021-2026, RobSimulatorGroup.
  * SPDX-License-Identifier: Apache-2.0
@@ -21,17 +21,28 @@
 namespace gobot::control {
 
 using Status = gobot_status_t;
+using QpStatus = gobot_qp_status_t;
+using QpBackendStatus = gobot_qp_backend_status_t;
 using BuildInfo = gobot_build_info_t;
 using HandshakeRequirements = gobot_handshake_requirements_t;
 using WorkspaceLayout = gobot_workspace_layout_t;
 using WorkspaceView = gobot_workspace_t;
 using SpdSolveDesc = gobot_spd_solve_desc_t;
 using SpdSolveMetrics = gobot_spd_solve_metrics_t;
+using QpSettings = gobot_qp_settings_t;
+using QpProblem = gobot_qp_problem_t;
+using QpDualView = gobot_qp_dual_view_t;
+using QpKktMetrics = gobot_qp_kkt_metrics_t;
+using QpSolution = gobot_qp_solution_t;
+using AllocCounts = gobot_alloc_counts_t;
 
 inline constexpr std::uint32_t kAbiMajor = GOBOT_CONTROL_ABI_MAJOR;
 inline constexpr std::uint32_t kAbiMinor = GOBOT_CONTROL_ABI_MINOR;
 inline constexpr std::uint32_t kAbiVersion = GOBOT_CONTROL_ABI_VERSION;
 inline constexpr std::uint32_t kMaxSpdDim = GOBOT_CONTROL_MAX_SPD_DIM;
+inline constexpr std::uint32_t kQpMaxVars = GOBOT_QP_MAX_VARS;
+inline constexpr std::uint32_t kQpMaxEq = GOBOT_QP_MAX_EQ;
+inline constexpr std::uint32_t kQpMaxIneq = GOBOT_QP_MAX_INEQ;
 
 inline constexpr std::uint64_t kFeatureControlF64 = GOBOT_FEATURE_CONTROL_F64;
 inline constexpr std::uint64_t kFeatureMujoco = GOBOT_FEATURE_MUJOCO;
@@ -64,17 +75,34 @@ inline constexpr std::uint64_t kFeatureSharedLib = GOBOT_FEATURE_SHARED_LIB;
     return name != nullptr ? std::string_view{name} : std::string_view{"UNKNOWN"};
 }
 
+[[nodiscard]] inline std::string_view QpStatusString(QpStatus status) noexcept {
+    const char* name = gobot_qp_status_string(status);
+    return name != nullptr ? std::string_view{name} : std::string_view{"UNKNOWN"};
+}
+
+[[nodiscard]] inline std::string_view QpBackendStatusString(QpBackendStatus status) noexcept {
+    const char* name = gobot_qp_backend_status_string(status);
+    return name != nullptr ? std::string_view{name} : std::string_view{"UNKNOWN"};
+}
+
 [[nodiscard]] inline BuildInfo MakeBuildInfo() noexcept {
     BuildInfo info = GOBOT_BUILD_INFO_INIT;
     return info;
 }
 
-[[nodiscard]] inline HandshakeRequirements ControlProfileRequirements(bool expect_shared) noexcept {
+[[nodiscard]] inline HandshakeRequirements ControlProfileRequirements(
+    bool expect_shared,
+    bool expect_alloc_check = false) noexcept {
     HandshakeRequirements req = GOBOT_HANDSHAKE_REQUIREMENTS_INIT;
     if (expect_shared) {
         req.required_features |= kFeatureSharedLib;
     } else {
         req.forbidden_features |= kFeatureSharedLib;
+    }
+    if (expect_alloc_check) {
+        req.required_features |= kFeatureAllocCheck;
+    } else {
+        req.forbidden_features |= kFeatureAllocCheck;
     }
     return req;
 }
@@ -160,6 +188,141 @@ inline constexpr std::uint64_t kFeatureSharedLib = GOBOT_FEATURE_SHARED_LIB;
         *out_metrics = GOBOT_SPD_SOLVE_METRICS_INIT;
     }
     return gobot_spd_solve(&workspace, &desc, out_metrics);
+}
+
+[[nodiscard]] inline QpSettings DefaultQpSettings() noexcept {
+    QpSettings s = GOBOT_QP_SETTINGS_INIT;
+    return s;
+}
+
+[[nodiscard]] inline Status QpValidate(
+    const QpProblem& problem,
+    const QpSettings& settings,
+    bool& out_is_valid,
+    QpStatus& out_reject_status) noexcept {
+    std::uint32_t valid_u32 = 0U;
+    QpStatus reject = GOBOT_QP_STATUS_NUMERICAL_ERROR;
+    const Status st = gobot_qp_validate(&problem, &settings, &valid_u32, &reject);
+    if (st == GOBOT_STATUS_OK) {
+        out_is_valid = (valid_u32 != 0U);
+        out_reject_status = reject;
+    }
+    return st;
+}
+
+[[nodiscard]] inline Status QpEvaluateKkt(
+    const QpProblem& problem,
+    std::span<const double> x,
+    const QpDualView& duals,
+    QpKktMetrics& out_kkt) noexcept {
+    out_kkt = GOBOT_QP_KKT_METRICS_INIT;
+    return gobot_qp_evaluate_kkt(
+        &problem, x.data(), static_cast<std::uint64_t>(x.size()), &duals, &out_kkt);
+}
+
+[[nodiscard]] inline Status QpKktSatisfiesOptimal(
+    const QpKktMetrics& kkt,
+    const QpProblem& problem,
+    std::span<const double> x,
+    const QpSettings& settings,
+    bool& out_satisfies) noexcept {
+    std::uint32_t ok_u32 = 0U;
+    const Status st = gobot_qp_kkt_satisfies_optimal(
+        &kkt, &problem, x.data(), static_cast<std::uint64_t>(x.size()), &settings, &ok_u32);
+    if (st == GOBOT_STATUS_OK) {
+        out_satisfies = (ok_u32 != 0U);
+    }
+    return st;
+}
+
+[[nodiscard]] inline Status QpVerifyFarkas(
+    const QpProblem& problem,
+    const QpDualView& duals,
+    bool& out_certified) noexcept {
+    std::uint32_t cert_u32 = 0U;
+    const Status st = gobot_qp_verify_farkas(&problem, &duals, &cert_u32);
+    if (st == GOBOT_STATUS_OK) {
+        out_certified = (cert_u32 != 0U);
+    }
+    return st;
+}
+
+/* RAII move-only owner for `gobot_qp_solver_t*` (no copy, no hidden threads). */
+class ProxQpSolver final {
+  public:
+    ProxQpSolver() noexcept = default;
+    ~ProxQpSolver() noexcept { Destroy(); }
+
+    ProxQpSolver(const ProxQpSolver&) = delete;
+    ProxQpSolver& operator=(const ProxQpSolver&) = delete;
+
+    ProxQpSolver(ProxQpSolver&& other) noexcept : handle_(other.handle_) {
+        other.handle_ = nullptr;
+    }
+    ProxQpSolver& operator=(ProxQpSolver&& other) noexcept {
+        if (this != &other) {
+            Destroy();
+            handle_ = other.handle_;
+            other.handle_ = nullptr;
+        }
+        return *this;
+    }
+
+    [[nodiscard]] static Status Create(
+        std::uint32_t cap_n,
+        std::uint32_t cap_eq,
+        std::uint32_t cap_ineq,
+        bool warm_start,
+        ProxQpSolver& out_solver) noexcept {
+        gobot_qp_solver_t* raw = nullptr;
+        const Status st = gobot_qp_solver_create(
+            cap_n, cap_eq, cap_ineq, warm_start ? 1U : 0U, &raw);
+        if (st == GOBOT_STATUS_OK) {
+            out_solver.Destroy();
+            out_solver.handle_ = raw;
+        }
+        return st;
+    }
+
+    [[nodiscard]] bool IsValid() const noexcept { return handle_ != nullptr; }
+
+    [[nodiscard]] Status Reset() noexcept { return gobot_qp_solver_reset(handle_); }
+
+    [[nodiscard]] Status Capacity(
+        std::uint32_t& out_cap_n,
+        std::uint32_t& out_cap_eq,
+        std::uint32_t& out_cap_ineq,
+        bool& out_warm_start) const noexcept {
+        std::uint32_t ws = 0U;
+        const Status st = gobot_qp_solver_capacity(
+            handle_, &out_cap_n, &out_cap_eq, &out_cap_ineq, &ws);
+        if (st == GOBOT_STATUS_OK) {
+            out_warm_start = (ws != 0U);
+        }
+        return st;
+    }
+
+    [[nodiscard]] Status Solve(
+        const QpProblem& problem,
+        const QpSettings& settings,
+        QpSolution& out_solution) noexcept {
+        out_solution.struct_size = static_cast<std::uint32_t>(sizeof(QpSolution));
+        return gobot_qp_solver_solve(handle_, &problem, &settings, &out_solution);
+    }
+
+  private:
+    void Destroy() noexcept {
+        if (handle_ != nullptr) {
+            gobot_qp_solver_destroy(handle_);
+            handle_ = nullptr;
+        }
+    }
+
+    gobot_qp_solver_t* handle_ = nullptr;
+};
+
+[[nodiscard]] inline bool AllocCheckIsEnabled() noexcept {
+    return gobot_alloc_check_is_enabled() != 0U;
 }
 
 }  // namespace gobot::control

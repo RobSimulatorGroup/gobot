@@ -17,6 +17,7 @@
 
 typedef uint32_t (*abi_version_fn)(void);
 typedef uint64_t (*features_mask_fn)(void);
+typedef uint32_t (*alloc_check_enabled_fn)(void);
 typedef gobot_status_t (*fma_probe_fn)(double, double, double, double*, double*);
 typedef gobot_status_t (*solve_spd_fn)(const double[9], const double[3], double[3]);
 
@@ -57,13 +58,15 @@ int main(int argc, char** argv) {
 
     abi_version_fn p_abi = NULL;
     features_mask_fn p_mask = NULL;
+    alloc_check_enabled_fn p_ac_enabled = NULL;
     fma_probe_fn p_fma = NULL;
     solve_spd_fn p_solve = NULL;
     *(void**)(&p_abi) = dlsym(handle, "gobot_abi_version");
     *(void**)(&p_mask) = dlsym(handle, "gobot_build_features_mask");
+    *(void**)(&p_ac_enabled) = dlsym(handle, "gobot_alloc_check_is_enabled");
     *(void**)(&p_fma) = dlsym(handle, "gobot_control_fma_probe");
     *(void**)(&p_solve) = dlsym(handle, "gobot_control_solve_spd_3x3");
-    if (!p_abi || !p_mask || !p_fma || !p_solve) {
+    if (!p_abi || !p_mask || !p_ac_enabled || !p_fma || !p_solve) {
         fprintf(stderr, "dlsym failed for required gobot_* C ABI symbols\n");
         dlclose(handle);
         return 6;
@@ -75,11 +78,14 @@ int main(int argc, char** argv) {
         return 7;
     }
     const uint64_t mask = p_mask();
+    const uint32_t ac_on = p_ac_enabled();
+    const int mask_has_ac = ((mask & GOBOT_FEATURE_ALLOC_CHECK) != 0ULL) ? 1 : 0;
     if ((mask & GOBOT_FEATURE_CONTROL_F64) == 0ULL ||
         (mask & GOBOT_FEATURE_SHARED_LIB) == 0ULL ||
-        (mask & GOBOT_FEATURE_ALLOC_CHECK) != 0ULL) {
-        fprintf(stderr, "Unexpected feature mask from dlopen: 0x%llx\n",
-                (unsigned long long)mask);
+        mask_has_ac != (ac_on != 0U ? 1 : 0)) {
+        fprintf(stderr, "Unexpected feature mask from dlopen: 0x%llx (alloc_check=%u)\n",
+                (unsigned long long)mask,
+                ac_on);
         dlclose(handle);
         return 8;
     }
