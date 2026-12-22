@@ -663,7 +663,11 @@ impl ProxQpSolver {
     /// - Returns `Ok(QpSolution)` for all mathematically evaluated outcomes with
     ///   strict failure output hygiene:
     ///   - `Optimal`: certified `primal()` and `dual_*()` plus diagnostics.
-    ///   - `Infeasible`: `primal()` zeroed; certified Farkas `dual_*()` and diagnostics retained.
+    ///   - `Infeasible`: `primal()` zeroed; certified Farkas `dual_*()` are retained when
+    ///     proven by the backend (`backend_status == QpBackendStatus::PrimalInfeasible`),
+    ///     whereas trivial box or strictly-zero-row contradictions rejected during
+    ///     pre-validation (`backend_status == QpBackendStatus::NotRun`) leave `dual_*()`
+    ///     zeroed because no backend Farkas vector is produced.
     ///   - `MaxIter` / `NumericalError`: both `primal()` and `dual_*()` zeroed (never leaks
     ///     prior warm-start iterates or uncertified duals); diagnostics retained.
     pub fn solve(
