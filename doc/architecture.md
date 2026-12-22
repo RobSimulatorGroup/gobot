@@ -181,3 +181,28 @@ New code must not add more dependencies in those directions.
 
 1. Split CMake targets so invalid dependency directions fail at link time.
 2. Remove global active-context/singleton requirements from headless workflows.
+
+## Standalone Control SDK Profile (`GOB_BUILD_PROFILE=control`)
+
+Gobot provides an early-short-circuit CMake build profile
+(`-DGOB_BUILD_PROFILE=control`, defaulting to `desktop`) implemented in
+`cmake/GobotControlProfile.cmake` so precision control algorithms can be built,
+installed, and consumed cleanly on Linux (with macOS CI support deferred)
+without Engine, Editor, Python, MuJoCo, CUDA, rendering, or initialized engine
+submodules:
+
+- **Pinned Eigen 3.4.0**: compiles privately against curated MPL-2.0/BSD-only
+  headers under `3rdparty/eigen/` (`EIGEN_MPL2_ONLY`, zero LGPL-2.1 headers,
+  zero ambient system Eigen fallback).
+- **Strict IEEE-754 `f64` & symbol isolation**: precision control units under
+  `src/gobot/control/` are permanently fixed at `double` (never parameterized
+  by `GOB_REAL_T_IS_DOUBLE`), compiled with `-ffp-contract=off -fno-fast-math`
+  while preserving explicit `std::fma()`, and built with hidden default symbol
+  visibility so only explicit C ABI symbols (`GOBOT_CONTROL_API`) are exported.
+- **Unified installable SDK**: internal `gobot_core` objects remain testable
+  without the Engine, while external C and C++ consumers link the installed
+  relocatable CMake target `Gobot::gobot` (`libgobot.a` by default, or
+  `libgobot.so` on Linux when `GOB_CONTROL_BUILD_SHARED=ON`; macOS
+  `libgobot.dylib` verification is deferred) via
+  `find_package(Gobot CONFIG REQUIRED)` without depending on Gobot's source
+  tree or internal Eigen headers.
