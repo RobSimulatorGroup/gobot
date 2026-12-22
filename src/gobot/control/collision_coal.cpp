@@ -542,15 +542,12 @@ inline bool ComputeTransformedAabbUnchecked(const gobot_collision_shape_t& shape
         case GOBOT_COLLISION_SHAPE_CYLINDER: {
             const double radius = shape.param[0];
             const double half_len = shape.param[1];
-            const double ux = r[2];
-            const double uy = r[5];
-            const double uz = r[8];
-            half[0] = std::fabs(ux) * half_len +
-                      radius * std::sqrt(std::max(0.0, 1.0 - ux * ux)) + kEps;
-            half[1] = std::fabs(uy) * half_len +
-                      radius * std::sqrt(std::max(0.0, 1.0 - uy * uy)) + kEps;
-            half[2] = std::fabs(uz) * half_len +
-                      radius * std::sqrt(std::max(0.0, 1.0 - uz * uz)) + kEps;
+            /* Use the transverse row components via `hypot` rather than
+             * `sqrt(1 - u_z^2)` to avoid catastrophic cancellation near
+             * axis alignment (e.g., 1e-8 rad tilt where cos(theta) == 1.0 in f64). */
+            half[0] = std::fabs(r[2]) * half_len + radius * std::hypot(r[0], r[1]) + kEps;
+            half[1] = std::fabs(r[5]) * half_len + radius * std::hypot(r[3], r[4]) + kEps;
+            half[2] = std::fabs(r[8]) * half_len + radius * std::hypot(r[6], r[7]) + kEps;
             break;
         }
         case GOBOT_COLLISION_SHAPE_ELLIPSOID: {

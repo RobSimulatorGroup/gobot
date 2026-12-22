@@ -412,3 +412,111 @@ fn cross_thread_send_sync_and_executing_thread_fp_guard() {
     });
     handle.join().expect("worker joined");
 }
+
+#[test]
+fn cylinder_rotated_aabb_near_axis_and_random_enclosure() {
+    let sdk = ControlSdk::connect().expect("connect");
+    let cyl = sdk.create_cylinder(0.1, 0.2).unwrap();
+
+    let assert_encloses = |tf: &Transform3, rad: f64, hlen: f64| {
+        let aabb = cyl.transformed_aabb(tf).unwrap().expect("bounded cylinder");
+        let r = tf.rot_row_major();
+        let p = tf.position();
+        for axis in 0..3 {
+            let r0 = r[axis * 3];
+            let r1 = r[axis * 3 + 1];
+            let theta = if r0 == 0.0 && r1 == 0.0 {
+                0.0
+            } else {
+                r1.atan2(r0)
+            };
+            let (s, c) = theta.sin_cos();
+            let mut max_w = f64::NEG_INFINITY;
+            let mut min_w = f64::INFINITY;
+            for sign_r in [1.0, -1.0] {
+                for sign_z in [1.0, -1.0] {
+                    let lx = sign_r * rad * c;
+                    let ly = sign_r * rad * s;
+                    let lz = sign_z * hlen;
+                    let w =
+                        p[axis] + r[axis * 3] * lx + r[axis * 3 + 1] * ly + r[axis * 3 + 2] * lz;
+                    max_w = max_w.max(w);
+                    min_w = min_w.min(w);
+                }
+            }
+            assert!(
+                aabb.max[axis] >= max_w && aabb.max[axis] - max_w < 1e-11,
+                "axis {axis} max underestimate or loose: aabb={} exact={max_w}",
+                aabb.max[axis]
+            );
+            assert!(
+                aabb.min[axis] <= min_w && min_w - aabb.min[axis] < 1e-11,
+                "axis {axis} min underestimate or loose: aabb={} exact={min_w}",
+                aabb.min[axis]
+            );
+        }
+    };
+
+    // Exact P1 reproducer: r=0.1, half_len=0.2, rotY=1e-8 rad.
+    let tf_repro = Transform3::from_pos_rot_row_major([0.0; 3], rot_xyz(0.0, 1e-8, 0.0));
+    assert_encloses(&tf_repro, 0.1, 0.2);
+
+    // Near-axis rotations around X, Y, Z including pi/2 and pi offsets.
+    let angles = [
+        0.0,
+        1e-12,
+        -1e-10,
+        1e-8,
+        -1e-8,
+        1e-6,
+        1e-4,
+        core::f64::consts::FRAC_PI_2,
+        core::f64::consts::FRAC_PI_2 + 1e-8,
+        core::f64::consts::PI - 1e-8,
+    ];
+    for &ang in &angles {
+        assert_encloses(
+            &Transform3::from_pos_rot_row_major([0.1, -0.2, 0.3], rot_xyz(ang, 0.0, 0.0)),
+            0.1,
+            0.2,
+        );
+        assert_encloses(
+            &Transform3::from_pos_rot_row_major([0.1, -0.2, 0.3], rot_xyz(0.0, ang, 0.0)),
+            0.1,
+            0.2,
+        );
+        assert_encloses(
+            &Transform3::from_pos_rot_row_major([0.1, -0.2, 0.3], rot_xyz(0.0, 0.0, ang)),
+            0.1,
+            0.2,
+        );
+    }
+
+    // Batch parity & 64 deterministic pseudo-random SO(3) poses.
+    let mut state: u64 = 0xC11D_E900_A5A5_1234;
+    let mut next_u = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((state >> 11) as f64) * (1.0 / 9007199254740992.0) * 2.0 - 1.0
+    };
+    let mut tfs = Vec::with_capacity(64);
+    for _ in 0..64 {
+        let tf = Transform3::from_pos_rot_row_major(
+            [2.0 * next_u(), 2.0 * next_u(), 2.0 * next_u()],
+            rot_xyz(
+                core::f64::consts::PI * next_u(),
+                core::f64::consts::PI * next_u(),
+                core::f64::consts::PI * next_u(),
+            ),
+        );
+        assert_encloses(&tf, 0.1, 0.2);
+        tfs.push(tf);
+    }
+    let refs = vec![cyl.as_shape_ref(); tfs.len()];
+    let mut batch_slots = vec![AabbSlot::default(); tfs.len()];
+    transform_aabbs(&refs, &tfs, &mut batch_slots).unwrap();
+    for (tf, slot) in tfs.iter().zip(batch_slots.iter()) {
+        assert_eq!(slot.get(), cyl.transformed_aabb(tf).unwrap());
+    }
+}

@@ -829,6 +829,179 @@ int TestCrossThreadFpGuardAndZeroAllocFirstPenetrationEpa() {
     return 0;
 }
 
+int TestCylinderConservativeAabbEnclosure() {
+    auto verify_pose = [](const CollisionShape& cyl,
+                          double radius,
+                          double half_len,
+                          const Transform3& tf,
+                          const char* label) -> int {
+        Aabb3 aabb = GOBOT_AABB_INIT;
+        CHECK(cyl.TransformAabb(tf, aabb) == GOBOT_STATUS_OK && aabb.valid == 1U, label);
+        const double* r = tf.rot_row_major;
+        const double* p = tf.position;
+
+        auto check_local_pt = [&](double lx, double ly, double lz) -> int {
+            const double wx = p[0] + r[0] * lx + r[1] * ly + r[2] * lz;
+            const double wy = p[1] + r[3] * lx + r[4] * ly + r[5] * lz;
+            const double wz = p[2] + r[6] * lx + r[7] * ly + r[8] * lz;
+            if (wx < aabb.min_xyz[0] || wx > aabb.max_xyz[0] ||
+                wy < aabb.min_xyz[1] || wy > aabb.max_xyz[1] ||
+                wz < aabb.min_xyz[2] || wz > aabb.max_xyz[2]) {
+                std::fprintf(stderr,
+                             "FAIL [%s]: surface pt (%.17g, %.17g, %.17g) outside AABB "
+                             "min=(%.17g, %.17g, %.17g) max=(%.17g, %.17g, %.17g)\n",
+                             label, wx, wy, wz,
+                             aabb.min_xyz[0], aabb.min_xyz[1], aabb.min_xyz[2],
+                             aabb.max_xyz[0], aabb.max_xyz[1], aabb.max_xyz[2]);
+                return 1;
+            }
+            return 0;
+        };
+
+        /* 1. Exact analytical extremal rim points along every world axis. */
+        constexpr double kPi = 3.14159265358979323846;
+        for (int axis = 0; axis < 3; ++axis) {
+            const double r0 = r[axis * 3 + 0];
+            const double r1 = r[axis * 3 + 1];
+            const double theta = (r0 == 0.0 && r1 == 0.0) ? 0.0 : std::atan2(r1, r0);
+            const double c = std::cos(theta);
+            const double s = std::sin(theta);
+            double axis_max = -std::numeric_limits<double>::infinity();
+            double axis_min = std::numeric_limits<double>::infinity();
+            for (double sign_r : {1.0, -1.0}) {
+                for (double sign_z : {1.0, -1.0}) {
+                    const double lx = sign_r * radius * c;
+                    const double ly = sign_r * radius * s;
+                    const double lz = sign_z * half_len;
+                    if (check_local_pt(lx, ly, lz) != 0) {
+                        return 1;
+                    }
+                    const double w = p[axis] + r[axis * 3 + 0] * lx + r[axis * 3 + 1] * ly +
+                                     r[axis * 3 + 2] * lz;
+                    axis_max = std::max(axis_max, w);
+                    axis_min = std::min(axis_min, w);
+                }
+            }
+            /* Conservative AND tight (within ~5e-12 m of exact surface extremum). */
+            CHECK(aabb.max_xyz[axis] >= axis_max && aabb.max_xyz[axis] - axis_max < 1e-11,
+                  "cylinder AABB max conservative & tight");
+            CHECK(aabb.min_xyz[axis] <= axis_min && axis_min - aabb.min_xyz[axis] < 1e-11,
+                  "cylinder AABB min conservative & tight");
+        }
+
+        /* 2. Dense rim sampling on both endcaps. */
+        constexpr int kSamples = 64;
+        for (int k = 0; k < kSamples; ++k) {
+            const double th = (2.0 * kPi * static_cast<double>(k)) / static_cast<double>(kSamples);
+            const double lx = radius * std::cos(th);
+            const double ly = radius * std::sin(th);
+            if (check_local_pt(lx, ly, half_len) != 0 || check_local_pt(lx, ly, -half_len) != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    };
+
+    /* Exact P1 reproducer: r=0.1 m, half_len=0.2 m, rotY = 1e-8 rad. */
+    CollisionShape cyl_repro;
+    CHECK(CollisionShape::CreateCylinder(0.1, 0.2, cyl_repro) == GOBOT_STATUS_OK, "cyl_repro");
+    {
+        const double theta = 1e-8;
+        const Transform3 tf_repro = MakeTransform({0.0, 0.0, 0.0}, 0.0, theta, 0.0);
+        Aabb3 aabb = GOBOT_AABB_INIT;
+        CHECK(cyl_repro.TransformAabb(tf_repro, aabb) == GOBOT_STATUS_OK, "repro TransformAabb");
+        const double exact_z = 0.2 * std::cos(theta) + 0.1 * std::sin(theta);
+        CHECK(aabb.max_xyz[2] >= exact_z, "repro max_z encloses actual surface z");
+        CHECK(aabb.min_xyz[2] <= -exact_z, "repro min_z encloses actual surface -z");
+        if (verify_pose(cyl_repro, 0.1, 0.2, tf_repro, "repro_rotY_1e-8") != 0) {
+            return 1;
+        }
+    }
+
+    /* Near-axis-aligned and pure rotations around all 3 world axes. */
+    constexpr double kPi = 3.14159265358979323846;
+    const std::array<double, 15> small_angles = {
+        0.0,    1e-12,  -1e-12, 1e-10,  -1e-10, 1e-8,   -1e-8,
+        1e-6,   -1e-6,  1e-4,   -1e-4,  1e-2,   -1e-2,  0.5 * kPi, -0.5 * kPi,
+    };
+    const std::array<double, 5> base_angles = {0.0, 0.5 * kPi, -0.5 * kPi, kPi, -kPi};
+    const std::array<double, 4> offsets = {0.0, 1e-10, 1e-8, -1e-8};
+    for (double a : small_angles) {
+        if (verify_pose(cyl_repro, 0.1, 0.2, MakeTransform({0.1, -0.2, 0.3}, a, 0.0, 0.0),
+                        "near_x") != 0 ||
+            verify_pose(cyl_repro, 0.1, 0.2, MakeTransform({0.1, -0.2, 0.3}, 0.0, a, 0.0),
+                        "near_y") != 0 ||
+            verify_pose(cyl_repro, 0.1, 0.2, MakeTransform({0.1, -0.2, 0.3}, 0.0, 0.0, a),
+                        "near_z") != 0) {
+            return 1;
+        }
+    }
+    for (double base : base_angles) {
+        for (double off : offsets) {
+            const double ang = base + off;
+            if (verify_pose(cyl_repro, 0.1, 0.2, MakeTransform({0.0, 0.0, 0.0}, ang, 0.0, 0.0),
+                            "axis_x_offset") != 0 ||
+                verify_pose(cyl_repro, 0.1, 0.2, MakeTransform({0.0, 0.0, 0.0}, 0.0, ang, 0.0),
+                            "axis_y_offset") != 0 ||
+                verify_pose(cyl_repro, 0.1, 0.2, MakeTransform({0.0, 0.0, 0.0}, 0.0, 0.0, ang),
+                            "axis_z_offset") != 0) {
+                return 1;
+            }
+        }
+    }
+
+    /* Deterministic pseudo-random SO(3) poses across 3 cylinder aspect ratios. */
+    const std::array<std::pair<double, double>, 3> aspect_ratios = {{
+        {0.10, 0.20},
+        {0.50, 0.01},
+        {0.01, 0.80},
+    }};
+    std::uint64_t rng = 0x51A7C011D3B9E201ULL;
+    auto next_unit = [&]() -> double {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        const std::uint64_t hi = rng >> 11U;
+        return static_cast<double>(hi) * (1.0 / 9007199254740992.0) * 2.0 - 1.0;
+    };
+
+    for (const auto& [rad, hlen] : aspect_ratios) {
+        CollisionShape cyl;
+        CHECK(CollisionShape::CreateCylinder(rad, hlen, cyl) == GOBOT_STATUS_OK, "aspect cyl");
+        for (int trial = 0; trial < 80; ++trial) {
+            double qx = next_unit();
+            double qy = next_unit();
+            double qz = next_unit();
+            double qw = next_unit();
+            const double qn = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+            if (qn < 1e-9) {
+                qw = 1.0;
+                qx = qy = qz = 0.0;
+            } else {
+                qx /= qn;
+                qy /= qn;
+                qz /= qn;
+                qw /= qn;
+            }
+            Transform3 tf = MakeIdentityTransform();
+            tf.position[0] = 3.0 * next_unit();
+            tf.position[1] = 3.0 * next_unit();
+            tf.position[2] = 3.0 * next_unit();
+            tf.rot_row_major[0] = 1.0 - 2.0 * (qy * qy + qz * qz);
+            tf.rot_row_major[1] = 2.0 * (qx * qy - qz * qw);
+            tf.rot_row_major[2] = 2.0 * (qx * qz + qy * qw);
+            tf.rot_row_major[3] = 2.0 * (qx * qy + qz * qw);
+            tf.rot_row_major[4] = 1.0 - 2.0 * (qx * qx + qz * qz);
+            tf.rot_row_major[5] = 2.0 * (qy * qz - qx * qw);
+            tf.rot_row_major[6] = 2.0 * (qx * qz - qy * qw);
+            tf.rot_row_major[7] = 2.0 * (qy * qz + qx * qw);
+            tf.rot_row_major[8] = 1.0 - 2.0 * (qx * qx + qy * qy);
+            if (verify_pose(cyl, rad, hlen, tf, "random_so3_cyl") != 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -849,6 +1022,9 @@ int main() {
     }
     if (TestCrossThreadFpGuardAndZeroAllocFirstPenetrationEpa() != 0) {
         return 6;
+    }
+    if (TestCylinderConservativeAabbEnclosure() != 0) {
+        return 7;
     }
     std::printf("ControlSdk.CollisionCoal PASS (ALLOC_CHECK=%d)\n",
                 AllocCheckIsEnabled() ? 1 : 0);
