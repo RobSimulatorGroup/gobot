@@ -26,6 +26,7 @@
 #endif
 
 #include "gobot/control/c_api.h"
+#include "fp_env_bits.hpp"
 
 #include <cfenv>
 #include <cmath>
@@ -187,22 +188,15 @@ inline bool CheckThreadFpEnvFast() noexcept {
     std::uint16_t x87_cw = 0U;
     __asm__ __volatile__("stmxcsr %0" : "=m"(mxcsr));
     __asm__ __volatile__("fnstcw %0" : "=m"(x87_cw));
-    /* MXCSR: bit 6 = DAZ (0x0040), bits 14:13 = RC (0x6000), bit 15 = FTZ (0x8000).
-     * x87 CW: bits 11:10 = RC (0x0C00). All must be 0 for strict FE_TONEAREST. */
-    constexpr std::uint32_t kMxcsrForbiddenMask = 0xE040U;
-    constexpr std::uint16_t kX87RcMask = 0x0C00U;
-    return ((mxcsr & kMxcsrForbiddenMask) == 0U) && ((x87_cw & kX87RcMask) == 0U);
+    return gobot::control::detail::IsX86FpControlStrict(mxcsr, x87_cw);
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
     const unsigned int mxcsr = _mm_getcsr();
-    constexpr unsigned int kMxcsrForbiddenMask = 0xE040U;
-    return ((mxcsr & kMxcsrForbiddenMask) == 0U) && (std::fegetround() == FE_TONEAREST);
+    return ((mxcsr & gobot::control::detail::kX86MxcsrForbiddenMask) == 0U) &&
+           (std::fegetround() == FE_TONEAREST);
 #elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__))
     std::uint64_t fpcr = 0ULL;
     __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
-    /* FPCR: bits 23:22 = RMode, bit 24 = FZ, bit 2 = FIZ (FEAT_AFP), bit 1 = AH (FEAT_AFP). */
-    constexpr std::uint64_t kFpcrForbiddenMask =
-        (3ULL << 22) | (1ULL << 24) | (1ULL << 2) | (1ULL << 1);
-    return (fpcr & kFpcrForbiddenMask) == 0ULL;
+    return gobot::control::detail::IsAArch64FpcrStrict(fpcr);
 #else
     return CheckThreadFpEnvBehavioral();
 #endif

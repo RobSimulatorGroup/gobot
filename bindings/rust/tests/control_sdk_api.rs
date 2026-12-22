@@ -413,17 +413,37 @@ fn cross_thread_ftz_daz_and_rounding_mode_guards() {
 
         #[cfg(target_arch = "aarch64")]
         unsafe {
+            const FPCR_FIZ: u64 = 1_u64 << 0;
+            const FPCR_AH: u64 = 1_u64 << 1;
+            const FPCR_RMODE_MASK: u64 = 3_u64 << 22;
+            const FPCR_FZ: u64 = 1_u64 << 24;
+            const FPCR_FORBIDDEN_MASK: u64 = FPCR_RMODE_MASK | FPCR_FZ | FPCR_AH | FPCR_FIZ;
+
             let orig_fpcr = get_fpcr();
             for (name, bits) in [
-                ("FPCR_FZ", 1_u64 << 24),
+                ("FPCR_FZ", FPCR_FZ),
                 ("FPCR_RMODE_UP", 1_u64 << 22),
                 ("FPCR_RMODE_DOWN", 2_u64 << 22),
                 ("FPCR_RMODE_ZERO", 3_u64 << 22),
             ] {
-                set_fpcr((orig_fpcr & !((3_u64 << 22) | (1_u64 << 24))) | bits);
+                set_fpcr((orig_fpcr & !FPCR_FORBIDDEN_MASK) | bits);
                 assert_all_fp_entries_rejected(&sdk, &mut host_ws, name);
                 set_fpcr(orig_fpcr);
                 assert_clean_fp_recovery(&sdk, &mut host_ws, name);
+            }
+
+            // FEAT_AFP bits (FIZ = bit 0, AH = bit 1) are RES0 on pre-v8.7 cores;
+            // verify independent rejection whenever hardware latches the bit.
+            for (name, bit) in [("FPCR_FIZ", FPCR_FIZ), ("FPCR_AH", FPCR_AH)] {
+                set_fpcr((orig_fpcr & !FPCR_FORBIDDEN_MASK) | bit);
+                let latched = (get_fpcr() & bit) != 0;
+                if latched {
+                    assert_all_fp_entries_rejected(&sdk, &mut host_ws, name);
+                }
+                set_fpcr(orig_fpcr);
+                if latched {
+                    assert_clean_fp_recovery(&sdk, &mut host_ws, name);
+                }
             }
         }
     });

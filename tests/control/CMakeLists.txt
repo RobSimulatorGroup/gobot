@@ -108,6 +108,24 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
 endif()
 add_test(NAME ControlSdk.ZeroAllocCore COMMAND test_control_zero_alloc)
 
+add_executable(test_control_fp_env_bits
+    test_control_fp_env_bits.cpp
+)
+set_target_properties(test_control_fp_env_bits
+    PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+)
+target_include_directories(test_control_fp_env_bits
+    PRIVATE
+        "${PROJECT_SOURCE_DIR}/src"
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    target_compile_options(test_control_fp_env_bits PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME ControlSdk.FpEnvBits COMMAND test_control_fp_env_bits)
+
 if(GOBOT_CONTROL_IS_SHARED AND UNIX)
     add_executable(test_control_dlopen_fp_env
         test_control_dlopen_fp_env.c

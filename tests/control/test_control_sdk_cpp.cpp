@@ -264,15 +264,39 @@ int main() {
             return;
         }
 #elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__))
+        constexpr std::uint64_t kFpcrFiz = 1ULL << 0;
+        constexpr std::uint64_t kFpcrAh = 1ULL << 1;
+        constexpr std::uint64_t kFpcrRModeMask = 3ULL << 22;
+        constexpr std::uint64_t kFpcrFz = 1ULL << 24;
+        constexpr std::uint64_t kFpcrForbidden = kFpcrRModeMask | kFpcrFz | kFpcrAh | kFpcrFiz;
+
         std::uint64_t orig_fpcr = 0ULL;
         __asm__ __volatile__("mrs %0, fpcr" : "=r"(orig_fpcr));
-        const std::uint64_t poisoned_fz = orig_fpcr | (1ULL << 24);
-        __asm__ __volatile__("msr fpcr, %0" : : "r"(poisoned_fz));
-        const bool fz_rejected = expect_fp_rejected();
-        __asm__ __volatile__("msr fpcr, %0" : : "r"(orig_fpcr));
-        if (!fz_rejected || !expect_clean_solve()) {
-            worker_rc.store(15);
-            return;
+        for (const std::uint64_t bad_bits : {kFpcrFz, 1ULL << 22, 2ULL << 22, 3ULL << 22}) {
+            const std::uint64_t poisoned = (orig_fpcr & ~kFpcrForbidden) | bad_bits;
+            __asm__ __volatile__("msr fpcr, %0" : : "r"(poisoned));
+            const bool rejected = expect_fp_rejected();
+            __asm__ __volatile__("msr fpcr, %0" : : "r"(orig_fpcr));
+            if (!rejected || !expect_clean_solve()) {
+                worker_rc.store(15);
+                return;
+            }
+        }
+
+        // FEAT_AFP bits (FIZ = bit 0, AH = bit 1) are RES0 on pre-v8.7 cores;
+        // verify independent rejection whenever hardware latches the bit.
+        for (const std::uint64_t afp_bit : {kFpcrFiz, kFpcrAh}) {
+            const std::uint64_t poisoned = (orig_fpcr & ~kFpcrForbidden) | afp_bit;
+            __asm__ __volatile__("msr fpcr, %0" : : "r"(poisoned));
+            std::uint64_t readback = 0ULL;
+            __asm__ __volatile__("mrs %0, fpcr" : "=r"(readback));
+            const bool latched = (readback & afp_bit) != 0ULL;
+            const bool rejected = !latched || expect_fp_rejected();
+            __asm__ __volatile__("msr fpcr, %0" : : "r"(orig_fpcr));
+            if (!rejected || (latched && !expect_clean_solve())) {
+                worker_rc.store(16);
+                return;
+            }
         }
 #endif
     });
