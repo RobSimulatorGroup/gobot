@@ -9,6 +9,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#if defined(__FAST_MATH__)
+#error "Gobot control SDK must not be compiled with -ffast-math or -Ofast"
+#endif
+#if defined(__FINITE_MATH_ONLY__) && (__FINITE_MATH_ONLY__ != 0)
+#error "Gobot control SDK requires strict IEEE-754 NaN/Inf semantics (-fno-finite-math-only)"
+#endif
+
 #if defined(__clang__)
 #pragma STDC FP_CONTRACT OFF
 #endif
@@ -18,8 +25,15 @@
 #include <cmath>
 #include <cstddef>
 
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-anon-enum-enum-conversion"
+#endif
 #include <Eigen/Cholesky>
 #include <Eigen/Core>
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
 static_assert(sizeof(double) == 8, "Gobot control SDK requires IEEE-754 64-bit double");
 static_assert(EIGEN_WORLD_VERSION == 3 && EIGEN_MAJOR_VERSION == 4 && EIGEN_MINOR_VERSION == 0,
@@ -54,9 +68,8 @@ uint32_t gobot_abi_version(void) {
 
 uint64_t gobot_build_features_mask(void) {
     uint64_t mask = GOBOT_FEATURE_CONTROL_F64;
-#if defined(GOBOT_CONTROL_ALLOC_CHECK)
-    mask |= GOBOT_FEATURE_ALLOC_CHECK;
-#endif
+    /* GOBOT_FEATURE_ALLOC_CHECK intentionally remains 0 in M1.1 until real
+     * C++/Eigen allocation instrumentation and positive-control probes land in M1.3. */
 #if defined(GOBOT_CONTROL_SHARED)
     mask |= GOBOT_FEATURE_SHARED_LIB;
 #endif

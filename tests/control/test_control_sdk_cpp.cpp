@@ -40,6 +40,8 @@ int main() {
 #else
     CHECK((mask & kFeatureSharedLib) == 0ULL, "static build must clear kFeatureSharedLib");
 #endif
+    CHECK((mask & kFeatureAllocCheck) == 0ULL,
+          "M1.1 must not advertise kFeatureAllocCheck before M1.3 instrumentation");
 
     BuildInfo info{};
     CHECK(GetBuildInfo(info) == GOBOT_STATUS_OK, "GetBuildInfo must succeed");
@@ -92,6 +94,13 @@ int main() {
           "FmaProbe must succeed");
     CHECK(fma_out == expected_fma, "explicit std::fma must return exact -2^-54");
     CHECK(sep_out == 0.0, "uncontracted (a*b)+c must round to 0.0");
+
+    // Verify subnormals are preserved (no FTZ/DAZ contamination).
+    volatile double dmin = std::numeric_limits<double>::min();
+    volatile double half = 0.5;
+    const double sub = dmin * half;
+    CHECK(sub > 0.0 && std::fpclassify(sub) == FP_SUBNORMAL,
+          "subnormal arithmetic must not flush to zero");
 
     return 0;
 }

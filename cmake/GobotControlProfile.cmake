@@ -19,10 +19,70 @@ option(GOB_CONTROL_BUILD_SHARED
        "Build libgobot as a shared library under GOB_BUILD_PROFILE=control (default OFF -> static libgobot.a)"
        OFF)
 option(GOB_CONTROL_ALLOC_CHECK
-       "Enable opt-in allocation-check build flag for control targets (never overrides global operator new by default)"
+       "Reserved for M1.3 opt-in allocation instrumentation (unsupported in M1.1; fails closed if ON)"
        OFF)
 set(GOB_VERSION_COMMIT "" CACHE STRING
     "Git commit or build identifier embedded in Gobot version output")
+
+if(GOB_CONTROL_ALLOC_CHECK)
+    message(FATAL_ERROR
+        "GOB_CONTROL_ALLOC_CHECK=ON is not yet implemented in M1.1. "
+        "Real C++/Eigen allocation instrumentation and positive-control probes land in M1.3; "
+        "do not advertise GOBOT_FEATURE_ALLOC_CHECK without an active detector.")
+endif()
+
+# Reject global fast-math / FP-contraction flags before compiling or linking.
+# On GCC/Clang, passing `-ffast-math` or `-Ofast` to the shared-library link
+# step pulls in `crtfastmath.o`, whose global constructor sets FTZ/DAZ across
+# the caller's process and silently corrupts subnormal arithmetic.
+function(gobot_control_check_flag_string SOURCE_NAME RAW_FLAGS)
+    if(NOT RAW_FLAGS)
+        return()
+    endif()
+    set(FLAG_TOKENS "")
+    separate_arguments(FLAG_TOKENS UNIX_COMMAND "${RAW_FLAGS}")
+    foreach(TOKEN IN LISTS FLAG_TOKENS)
+        if(TOKEN MATCHES "^(-ffast-math|-Ofast|-funsafe-math-optimizations|-ffinite-math-only|-fassociative-math|-freciprocal-math|-fno-signed-zeros|-fno-trapping-math|-fno-honor-infinities|-fno-honor-nans|-fapprox-func|-ffp-contract=fast|-ffp-contract=on|-ffp-contract=fast-honor-pragmas|-menable-unsafe-fp-math|-menable-no-infs|-menable-no-nans|/fp:fast)$")
+            message(FATAL_ERROR
+                "GOB_BUILD_PROFILE=control forbids unsafe floating-point flag '${TOKEN}' "
+                "(found in ${SOURCE_NAME}). Strict IEEE-754 f64 rounding without fast-math "
+                "or crtfastmath.o FTZ/DAZ contamination is required (ADR 0062 §3).")
+        endif()
+    endforeach()
+endfunction()
+
+foreach(GOBOT_FLAG_VAR IN ITEMS
+        CMAKE_CXX_FLAGS
+        CMAKE_CXX_FLAGS_DEBUG
+        CMAKE_CXX_FLAGS_RELEASE
+        CMAKE_CXX_FLAGS_RELWITHDEBINFO
+        CMAKE_CXX_FLAGS_MINSIZEREL
+        CMAKE_C_FLAGS
+        CMAKE_C_FLAGS_DEBUG
+        CMAKE_C_FLAGS_RELEASE
+        CMAKE_C_FLAGS_RELWITHDEBINFO
+        CMAKE_C_FLAGS_MINSIZEREL
+        CMAKE_SHARED_LINKER_FLAGS
+        CMAKE_SHARED_LINKER_FLAGS_DEBUG
+        CMAKE_SHARED_LINKER_FLAGS_RELEASE
+        CMAKE_SHARED_LINKER_FLAGS_RELWITHDEBINFO
+        CMAKE_SHARED_LINKER_FLAGS_MINSIZEREL
+        CMAKE_EXE_LINKER_FLAGS
+        CMAKE_MODULE_LINKER_FLAGS)
+    gobot_control_check_flag_string("${GOBOT_FLAG_VAR}" "${${GOBOT_FLAG_VAR}}")
+endforeach()
+if(CMAKE_BUILD_TYPE)
+    string(TOUPPER "${CMAKE_BUILD_TYPE}" GOBOT_UPPER_BUILD_TYPE)
+    gobot_control_check_flag_string("CMAKE_CXX_FLAGS_${GOBOT_UPPER_BUILD_TYPE}"
+                                    "${CMAKE_CXX_FLAGS_${GOBOT_UPPER_BUILD_TYPE}}")
+    gobot_control_check_flag_string("CMAKE_C_FLAGS_${GOBOT_UPPER_BUILD_TYPE}"
+                                    "${CMAKE_C_FLAGS_${GOBOT_UPPER_BUILD_TYPE}}")
+    gobot_control_check_flag_string("CMAKE_SHARED_LINKER_FLAGS_${GOBOT_UPPER_BUILD_TYPE}"
+                                    "${CMAKE_SHARED_LINKER_FLAGS_${GOBOT_UPPER_BUILD_TYPE}}")
+endif()
+foreach(GOBOT_ENV_FLAG_VAR IN ITEMS CXXFLAGS CFLAGS LDFLAGS)
+    gobot_control_check_flag_string("ENV{${GOBOT_ENV_FLAG_VAR}}" "$ENV{${GOBOT_ENV_FLAG_VAR}}")
+endforeach()
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -45,8 +105,11 @@ foreach(GOBOT_FORBIDDEN_LGPL_FILE IN ITEMS
     endif()
 endforeach()
 
+# Use regular (non-SYSTEM) `BEFORE` include directory so `-I<repo>/3rdparty/eigen`
+# always precedes ambient `-I/usr/include/eigen3` in CXXFLAGS/CMAKE_CXX_FLAGS
+# and cannot be shadowed by a same-version system Eigen install.
 add_library(gobot_vendored_eigen INTERFACE)
-target_include_directories(gobot_vendored_eigen SYSTEM INTERFACE "${GOBOT_VENDORED_EIGEN_DIR}")
+target_include_directories(gobot_vendored_eigen BEFORE INTERFACE "${GOBOT_VENDORED_EIGEN_DIR}")
 target_compile_definitions(gobot_vendored_eigen INTERFACE EIGEN_MPL2_ONLY)
 
 if(GOB_CONTROL_BUILD_SHARED OR BUILD_SHARED_LIBS)
@@ -77,8 +140,9 @@ set_target_properties(gobot_core
 )
 
 target_include_directories(gobot_core
-    PRIVATE
+    BEFORE PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${GOBOT_VENDORED_EIGEN_DIR}"
 )
 
 target_link_libraries(gobot_core
@@ -104,10 +168,6 @@ if(GOBOT_CONTROL_IS_SHARED)
     )
 endif()
 
-if(GOB_CONTROL_ALLOC_CHECK)
-    target_compile_definitions(gobot_core PRIVATE GOBOT_CONTROL_ALLOC_CHECK=1)
-endif()
-
 # Precision IEEE-754 f64 discipline (ADR 0062 §3):
 # - Forbid implicit FMA contraction (-ffp-contract=off) and fast-math reassociation.
 # - Preserve explicit std::fma() calls inside precision numerical algorithms.
@@ -116,6 +176,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
         PRIVATE
             -ffp-contract=off
             -fno-fast-math
+            -fno-unsafe-math-optimizations
             -Wall
             -Wextra
             -Wpedantic
@@ -144,6 +205,12 @@ set_target_properties(gobot
         VISIBILITY_INLINES_HIDDEN ON
 )
 
+# Propagate C++20 requirement to C++ consumers while leaving pure-C11 targets unaffected.
+target_compile_features(gobot
+    INTERFACE
+        cxx_std_20
+)
+
 target_include_directories(gobot
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -157,6 +224,10 @@ if(GOBOT_CONTROL_IS_SHARED)
             VERSION "${PROJECT_VERSION}"
             SOVERSION "${PROJECT_VERSION_MAJOR}"
     )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+        # Belt-and-suspenders: never pull in crtfastmath.o when linking libgobot.
+        target_link_options(gobot PRIVATE -fno-fast-math)
+    endif()
     if(APPLE)
         set_target_properties(gobot
             PROPERTIES

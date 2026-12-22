@@ -8,15 +8,15 @@ if(NOT DEFINED GOBOT_BUILD_PROFILE OR NOT GOBOT_BUILD_PROFILE STREQUAL "control"
         "Expected GOBOT_BUILD_PROFILE=control from GobotConfig.cmake, got '${GOBOT_BUILD_PROFILE}'")
 endif()
 
+# Intentionally do NOT set CXX_STANDARD on `my_robot`: this verifies that the
+# installed `Gobot::gobot` target propagates its C++20 requirement automatically
+# (even when the consumer configures with `-DCMAKE_CXX_STANDARD=14`).
 add_executable(my_robot
     main.cpp
     c_abi_check.c
 )
 set_target_properties(my_robot
     PROPERTIES
-        CXX_STANDARD 20
-        CXX_STANDARD_REQUIRED ON
-        CXX_EXTENSIONS OFF
         C_STANDARD 11
         C_STANDARD_REQUIRED ON
         C_EXTENSIONS OFF

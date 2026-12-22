@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -44,13 +45,8 @@ int main(void) {
           "static build must not set GOBOT_FEATURE_SHARED_LIB");
 #endif
 
-#if defined(GOBOT_EXPECT_ALLOC_CHECK)
-    CHECK((mask & GOBOT_FEATURE_ALLOC_CHECK) != 0ULL,
-          "alloc-check build must set GOBOT_FEATURE_ALLOC_CHECK");
-#else
     CHECK((mask & GOBOT_FEATURE_ALLOC_CHECK) == 0ULL,
-          "default build must not set GOBOT_FEATURE_ALLOC_CHECK");
-#endif
+          "M1.1 must not advertise GOBOT_FEATURE_ALLOC_CHECK before real instrumentation lands in M1.3");
 
     const char* version = gobot_version_string();
     CHECK(version != NULL && strlen(version) > 0, "version string must be non-empty");
@@ -122,6 +118,21 @@ int main(void) {
           "fma probe must succeed");
     CHECK(fma_out == expected_fma, "explicit std::fma must preserve exact -2^-54 residual");
     CHECK(sep_out == 0.0, "uncontracted (a*b)+c must round intermediate product (-ffp-contract=off)");
+
+    /* Subnormal arithmetic must remain intact (no FTZ/DAZ contamination). */
+    volatile double min_normal = DBL_MIN;
+    volatile double half = 0.5;
+    const double sub = min_normal * half;
+    CHECK(sub > 0.0 && fpclassify(sub) == FP_SUBNORMAL,
+          "subnormal arithmetic must not flush to zero");
+    double sub_fma = 0.0;
+    double sub_sep = 0.0;
+    CHECK(gobot_control_fma_probe(DBL_MIN, 0.5, 0.0, &sub_fma, &sub_sep) == GOBOT_STATUS_OK,
+          "subnormal fma probe must succeed");
+    CHECK(sub_fma > 0.0 && fpclassify(sub_fma) == FP_SUBNORMAL,
+          "subnormal fma output must stay subnormal");
+    CHECK(sub_sep > 0.0 && fpclassify(sub_sep) == FP_SUBNORMAL,
+          "subnormal separated output must stay subnormal");
 
     CHECK(gobot_control_fma_probe(INFINITY, 1.0, 0.0, &fma_out, &sep_out) ==
               GOBOT_STATUS_NON_FINITE,
