@@ -1,0 +1,15 @@
+[package]
+name = "gobot"
+version = "0.1.20"
+edition = "2021"
+rust-version = "1.80"
+license = "Apache-2.0"
+description = "Safe Rust SDK for Gobot standalone precision control algorithms (C ABI v1.0)"
+links = "gobot"
+publish = false
+
+[features]
+default = []
+# Link dynamically against libgobot.so / libgobot.dylib instead of static libgobot.a.
+# Build-time DT_NEEDED/symbol audits and runtime ABI/feature handshakes remain enforced.
+shared = []

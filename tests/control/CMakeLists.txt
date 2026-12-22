@@ -1,5 +1,7 @@
 # Standalone unit tests for `GOB_BUILD_PROFILE=control` (zero external submodules required).
 
+find_package(Threads REQUIRED)
+
 add_executable(test_control_c_abi
     test_control_c_abi.c
 )
@@ -10,6 +12,9 @@ set_target_properties(test_control_c_abi
         C_EXTENSIONS OFF
 )
 target_link_libraries(test_control_c_abi PRIVATE Gobot::gobot)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_control_c_abi PRIVATE m)
+endif()
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(test_control_c_abi PRIVATE -Wall -Wextra -Wpedantic)
 endif()
@@ -19,7 +24,10 @@ add_executable(test_control_sdk_cpp
     test_control_sdk_cpp.cpp
 )
 # Intentionally omit CXX_STANDARD here so we verify Gobot::gobot propagates cxx_std_20.
-target_link_libraries(test_control_sdk_cpp PRIVATE Gobot::gobot)
+target_link_libraries(test_control_sdk_cpp PRIVATE Gobot::gobot Threads::Threads)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_control_sdk_cpp PRIVATE m)
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(test_control_sdk_cpp PRIVATE -Wall -Wextra -Wpedantic)
 endif()
@@ -41,6 +49,7 @@ target_include_directories(test_control_core_objects
     PRIVATE
         "${PROJECT_SOURCE_DIR}/include"
 )
+target_link_libraries(test_control_core_objects PRIVATE Threads::Threads)
 if(GOBOT_CONTROL_IS_SHARED)
     target_compile_definitions(test_control_core_objects PRIVATE GOBOT_CONTROL_SHARED=1)
 endif()
@@ -51,6 +60,71 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(test_control_core_objects PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 add_test(NAME ControlSdk.CoreObjectsDirect COMMAND test_control_core_objects)
+
+# Zero-allocation + EIGEN_NO_MALLOC test compiled directly against control_sdk.cpp
+# with -UNDEBUG so Eigen's compile-time EIGEN_NO_MALLOC assertion stays active even
+# under Release builds.
+add_executable(test_control_zero_alloc
+    test_control_zero_alloc.cpp
+    "${PROJECT_SOURCE_DIR}/src/gobot/control/control_sdk.cpp"
+)
+target_compile_features(test_control_zero_alloc PRIVATE cxx_std_20)
+set_target_properties(test_control_zero_alloc
+    PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+)
+target_include_directories(test_control_zero_alloc
+    BEFORE PRIVATE
+        "${PROJECT_SOURCE_DIR}/include"
+        "${GOBOT_VENDORED_EIGEN_DIR}"
+)
+target_link_libraries(test_control_zero_alloc PRIVATE gobot_vendored_eigen)
+target_compile_definitions(test_control_zero_alloc
+    PRIVATE
+        EIGEN_NO_MALLOC
+        GOBOT_CONTROL_PROFILE_CONTROL=1
+        GOBOT_CONTROL_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+        GOBOT_CONTROL_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+        GOBOT_CONTROL_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+        GOBOT_CONTROL_VERSION_STRING="${PROJECT_VERSION}"
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_control_zero_alloc PRIVATE m)
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    target_compile_options(test_control_zero_alloc
+        PRIVATE
+            -UNDEBUG
+            -ffp-contract=off
+            -fno-fast-math
+            -fno-unsafe-math-optimizations
+            -fno-exceptions
+            -Wall
+            -Wextra
+            -Wpedantic
+    )
+endif()
+add_test(NAME ControlSdk.ZeroAllocCore COMMAND test_control_zero_alloc)
+
+add_executable(test_control_fp_env_bits
+    test_control_fp_env_bits.cpp
+)
+set_target_properties(test_control_fp_env_bits
+    PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+)
+target_include_directories(test_control_fp_env_bits
+    PRIVATE
+        "${PROJECT_SOURCE_DIR}/src"
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    target_compile_options(test_control_fp_env_bits PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME ControlSdk.FpEnvBits COMMAND test_control_fp_env_bits)
 
 if(GOBOT_CONTROL_IS_SHARED AND UNIX)
     add_executable(test_control_dlopen_fp_env

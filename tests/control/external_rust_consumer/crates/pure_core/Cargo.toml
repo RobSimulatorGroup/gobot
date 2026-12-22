@@ -1,0 +1,9 @@
+[package]
+name = "pure_core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Intentionally zero native or `gobot` dependencies: verifies downstream
+# workspace isolation (mirroring ABLE's `able-control-core` invariant).
+[dependencies]

@@ -26,16 +26,18 @@ int main(int argc, char** argv) {
     if (gobot_abi_version() != GOBOT_CONTROL_ABI_VERSION) {
         return 10;
     }
-    const uint64_t mask = gobot_build_features_mask();
-    if ((mask & GOBOT_FEATURE_CONTROL_F64) == 0ULL) {
+    gobot_handshake_requirements_t req = GOBOT_HANDSHAKE_REQUIREMENTS_INIT;
+    if (expect_shared) {
+        req.required_features |= GOBOT_FEATURE_SHARED_LIB;
+    } else {
+        req.forbidden_features |= GOBOT_FEATURE_SHARED_LIB;
+    }
+    gobot_build_info_t info = GOBOT_BUILD_INFO_INIT;
+    if (gobot_verify_handshake(&req, &info) != GOBOT_STATUS_OK) {
         return 11;
     }
-    if ((mask & (GOBOT_FEATURE_MUJOCO | GOBOT_FEATURE_RENDERING | GOBOT_FEATURE_PYTHON |
-                 GOBOT_FEATURE_CUDA | GOBOT_FEATURE_EDITOR | GOBOT_FEATURE_ALLOC_CHECK)) != 0ULL) {
+    if ((info.features_mask & GOBOT_FEATURE_ALLOC_CHECK) != 0ULL) {
         return 12;
-    }
-    if (((mask & GOBOT_FEATURE_SHARED_LIB) != 0ULL ? 1 : 0) != expect_shared) {
-        return 13;
     }
 
     volatile double dmin = DBL_MIN;

@@ -109,3 +109,9 @@ tests/fixtures/newton_g1/assets/*
 
 # Local SuperMimic meshes and audited scene assets.
 /examples/g1_supermimic/assets/
+
+# Rust SDK Cargo build outputs (keep library/fixture trees clean for submodule consumers).
+/bindings/rust/target/
+/bindings/rust/Cargo.lock
+/tests/control/external_rust_consumer/target/
+/tests/control/external_rust_consumer/Cargo.lock
