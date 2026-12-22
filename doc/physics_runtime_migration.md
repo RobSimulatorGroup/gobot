@@ -123,7 +123,13 @@ its controller and SDK objects stay on that worker, including reset and teardown
 See `physics_runtime_followup.md` for validation and profiling details.
 M2 still includes migration of Newton policy Play and its GPU validation.
 M3 common compilation/contact ownership, M4 production articulation coupling,
-and M5 independent shard reset and batch admission remain outstanding. The M0
+and M5 independent-environment benchmark admission remain outstanding; M5
+shard-level independent composite reset and S1–S5 fault isolation (ABI v8,
+`masked` at `environments_per_shard == 1` and `shard_aligned` at
+`environments_per_shard > 1`, plus sync/async pre-flight validation and
+controller transaction checkpoints) are now implemented and verified on GPU
+(see `physics_runtime_followup.md` Phase C-4). Shared-world subscene partial
+reset and persistent composite checkpoints remain outside scope. The M0
 repeated GPU comparisons must use the frozen assets/settings above.
 
 Run the CPU contract and example-factory checks without opening the editor:

@@ -77,6 +77,32 @@ struct IpcBatchSolverDiagnostics {
     bool strict_convergence{false};
     bool recovered{false};
     bool valid{false};
+    IpcBatchFailureScope failure_scope{IpcBatchFailureScope::None};
+};
+
+struct IpcBatchSolverShardDiagnosticsInfo {
+    std::size_t shard_index{0};
+    std::uint64_t frame{0};
+    std::uint64_t deformable_contact_force_frame{0};
+    IpcBatchShardStatus status{IpcBatchShardStatus::Healthy};
+    IpcBatchFailureScope failure_scope{IpcBatchFailureScope::None};
+    IpcSolverPipelineStage solver_stage{IpcSolverPipelineStage::None};
+    IpcSolverFailureKind solver_failure{IpcSolverFailureKind::None};
+    std::uint32_t newton_iterations{0};
+    std::uint32_t line_search_iterations_total{0};
+    std::uint32_t line_search_iterations_max{0};
+    std::uint32_t pcg_iterations_total{0};
+    std::uint32_t pcg_iterations_max{0};
+    std::uint32_t pcg_iterations_last{0};
+    double pcg_relative_residual{0.0};
+    double minimum_step_length{1.0};
+    std::string solver_failure_message;
+    bool newton_converged{false};
+    bool linear_system_converged{true};
+    bool strict_convergence{false};
+    bool recovered{false};
+    bool outputs_exported{false};
+    bool valid{false};
 };
 
 class GOBOT_EXPORT IpcBatchSolverSession final {
@@ -99,6 +125,7 @@ public:
     bool SetExecutionContext(std::uintptr_t cuda_stream);
     bool Step(std::uint32_t steps = 1);
     bool ResetFull();
+    bool ResetShards(const std::vector<std::size_t>& shard_indices);
     bool CaptureCheckpoint();
     bool RewindCheckpoint();
     bool CommitCheckpoint();
@@ -111,6 +138,12 @@ public:
     const std::vector<IpcSolverBodyInfo>& GetDeformableBodies() const;
     const std::vector<IpcSolverBodyInfo>& GetAffineBodies() const;
     const IpcBatchSolverDiagnostics& GetDiagnostics() const;
+    bool GetShardDiagnostics(std::size_t shard_index,
+                             IpcBatchSolverShardDiagnosticsInfo* out,
+                             std::string* error = nullptr) const;
+    bool GetAllShardDiagnostics(
+            std::vector<IpcBatchSolverShardDiagnosticsInfo>* out,
+            std::string* error = nullptr) const;
     const std::string& GetLastError() const;
 
 private:

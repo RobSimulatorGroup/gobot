@@ -100,6 +100,26 @@ private:
     std::size_t size_{0};
 };
 
+class DeviceDoubleBuffer final {
+public:
+    DeviceDoubleBuffer() = default;
+    ~DeviceDoubleBuffer();
+
+    DeviceDoubleBuffer(const DeviceDoubleBuffer&) = delete;
+    DeviceDoubleBuffer& operator=(const DeviceDoubleBuffer&) = delete;
+
+    void resize(std::uint32_t device_index, std::size_t size);
+
+    double* data() { return data_; }
+    const double* data() const { return data_; }
+    std::size_t size() const { return size_; }
+
+private:
+    double* data_{nullptr};
+    std::size_t size_{0};
+    std::uint32_t device_index_{0};
+};
+
 struct BodyRecord {
     std::string path;
     std::size_t offset{0};
@@ -273,6 +293,13 @@ private:
     void ActivateDevice() const;
     void UploadAffineTargetsAndTwists();
     void UploadAffineTargetsAndTwistsHost();
+    void ExportDeviceReactions(double* deformable_contact_forces_out,
+                               double* affine_contact_wrenches_out,
+                               bool export_deformable_contact,
+                               bool export_affine_wrench);
+    void CaptureCheckpointReactions();
+    void RestoreCachedReactions(bool export_deformable_contact,
+                                bool export_affine_wrench);
     void WriteDeviceState(std::uint32_t output_flags);
     void InitializeDeviceCouplingWorkspace();
 
@@ -381,11 +408,17 @@ private:
     std::optional<std::uint64_t> checkpoint_frame_;
     std::vector<uipc::Matrix4x4> checkpoint_affine_targets_;
     std::vector<uipc::Matrix4x4> checkpoint_attachment_targets_;
+    DeviceDoubleBuffer checkpoint_deformable_contact_forces_;
+    DeviceDoubleBuffer checkpoint_affine_contact_wrenches_;
+    std::vector<double> checkpoint_contact_forces_host_;
+    std::vector<double> checkpoint_affine_contact_wrenches_host_;
+    std::optional<std::uint64_t> restored_reactions_frame_;
     IpcBatchSolverModuleBuffers device_buffers_{};
     double inverse_time_step_squared_{0.0};
     std::uint64_t frame_{0};
     std::uint64_t contact_force_host_frame_{0};
     std::uint64_t deformable_contact_force_frame_{0};
+    std::uint64_t affine_contact_wrench_frame_{0};
     double last_step_latency_ms_{0.0};
     double last_target_staging_latency_ms_{0.0};
     double last_ipc_advance_latency_ms_{0.0};
@@ -400,6 +433,7 @@ private:
     bool device_native_coupling_enabled_{true};
     std::uint32_t output_flags_{IpcBatchSolverOutputAll};
     bool contact_forces_current_{true};
+    bool checkpoint_reactions_captured_{false};
     bool device_buffers_bound_{false};
     bool initial_state_dumped_{false};
     bool has_tactile_{false};

@@ -100,6 +100,7 @@ struct SimulationDataRuntime {
         const auto started = std::chrono::steady_clock::now();
         Completion result{request.operation, request.epoch};
         bool publish = false;
+        bool step_precondition_rejected = false;
         try {
             if (IsInstall(request)) {
                 auto installation = request.factory();
@@ -122,66 +123,103 @@ struct SimulationDataRuntime {
                 subscription_ = request.subscription;
                 publish = true;
             } else {
+                if (session_->HasFaultedEnvironment()) {
+                    step_precondition_rejected = true;
+                    throw std::logic_error("Reset faulted simulation environments before stepping");
+                }
                 executor_->ApplyCommands(request.commands);
                 result.step = session_->Step({request.ticks});
-                const bool valid = std::all_of(result.step.environments.begin(), result.step.environments.end(),
-                        [](const auto& env) { return env.state_valid; });
-                publish = valid && std::chrono::duration<double>(started - last_publication_).count() >=
+                publish = std::chrono::duration<double>(started - last_publication_).count() >=
                         subscription_.interval_seconds;
             }
         } catch (const std::exception& error) {
             result.error = error.what();
             if (IsInstall(request)) Retire();
-            else if (request.operation == Operation::Step) FaultSession();
+            else if (request.operation == Operation::Step && !step_precondition_rejected) FaultSession();
         } catch (...) {
             result.error = "Unknown simulation runtime failure";
             if (IsInstall(request)) Retire();
-            else if (request.operation == Operation::Step) FaultSession();
+            else if (request.operation == Operation::Step && !step_precondition_rejected) FaultSession();
         }
         if (session_) {
             result.clocks = session_->GetClocks();
             result.info = info_;
         }
         if (publish && result.error.empty()) {
-            // A retained buffer view keeps its whole frame leased. Skip only
-            // presentation when all three slots are held; simulation continues.
-            auto slot = std::find_if(snapshots_.begin(), snapshots_.end(),
-                    [](const auto& frame) { return !frame || frame.use_count() == 1; });
-            if (slot == snapshots_.end()) {
-                result.snapshot_skipped = true;
-            } else {
-                if (!*slot) *slot = std::make_shared<SimulationSnapshot>();
-                auto& frame = **slot;
-                try {
-                    frame.buffers.clear();
-                    frame.contacts.clear();
-                    executor_->CaptureSnapshot(subscription_, frame.buffers);
-                    ValidateSnapshot(frame.buffers);
-                    executor_->CaptureContacts(subscription_, frame.contacts);
-                    for (const auto& contact : frame.contacts) {
-                        if (std::find(subscription_.environments.begin(), subscription_.environments.end(),
-                                      contact.environment) == subscription_.environments.end() ||
-                            !IsFiniteContact(contact))
-                            throw std::invalid_argument("Contact snapshot has an invalid environment or state");
-                    }
-                    frame.epoch = request.epoch;
-                    frame.environments = subscription_.environments;
-                    frame.clocks.clear();
-                    for (auto env : subscription_.environments) frame.clocks.push_back(result.clocks.at(env));
-                    result.snapshot = *slot;
-                    last_publication_ = std::chrono::steady_clock::now();
-                } catch (const std::exception& error) {
-                    result.presentation_error = error.what();
-                } catch (...) {
-                    result.presentation_error = "Unknown simulation snapshot failure";
-                }
-            }
+            TryPublishSnapshot(request.epoch, result);
         }
         result.elapsed_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         return result;
     }
 
 private:
+    std::vector<std::size_t> InvalidSubscribedEnvironments() const {
+        std::vector<std::size_t> invalid;
+        if (!session_) return invalid;
+        for (auto env : subscription_.environments) {
+            if (!session_->IsEnvironmentStateValid(env)) invalid.push_back(env);
+        }
+        return invalid;
+    }
+
+    static std::string FormatInvalidSnapshotError(const std::vector<std::size_t>& invalid) {
+        std::string message = "Snapshot skipped: subscribed environments have invalid state [";
+        for (std::size_t i = 0; i < invalid.size(); ++i) {
+            if (i > 0) message += ", ";
+            message += std::to_string(invalid[i]);
+        }
+        message += "]";
+        return message;
+    }
+
+    // Unified snapshot & contact publication gate shared by Install, Step, Reset,
+    // and Subscribe. Environments with state_valid == false (S2/S3/S4/S5) must
+    // never cross the presentation boundary; S1 rolled-back environments retain
+    // state_valid == true (even while clock.faulted == true) and remain readable.
+    void TryPublishSnapshot(std::uint64_t epoch, Completion& result) {
+        if (!session_) return;
+        const auto invalid = InvalidSubscribedEnvironments();
+        if (!invalid.empty()) {
+            result.snapshot.reset();
+            result.snapshot_skipped = true;
+            result.presentation_error = FormatInvalidSnapshotError(invalid);
+            return;
+        }
+        // A retained buffer view keeps its whole frame leased. Skip only
+        // presentation when all three slots are held; simulation continues.
+        auto slot = std::find_if(snapshots_.begin(), snapshots_.end(),
+                [](const auto& frame) { return !frame || frame.use_count() == 1; });
+        if (slot == snapshots_.end()) {
+            result.snapshot_skipped = true;
+            return;
+        }
+        if (!*slot) *slot = std::make_shared<SimulationSnapshot>();
+        auto& frame = **slot;
+        try {
+            frame.buffers.clear();
+            frame.contacts.clear();
+            executor_->CaptureSnapshot(subscription_, frame.buffers);
+            ValidateSnapshot(frame.buffers);
+            executor_->CaptureContacts(subscription_, frame.contacts);
+            for (const auto& contact : frame.contacts) {
+                if (std::find(subscription_.environments.begin(), subscription_.environments.end(),
+                              contact.environment) == subscription_.environments.end() ||
+                    !session_->IsEnvironmentStateValid(contact.environment) ||
+                    !IsFiniteContact(contact))
+                    throw std::invalid_argument("Contact snapshot has an invalid environment or state");
+            }
+            frame.epoch = epoch;
+            frame.environments = subscription_.environments;
+            frame.clocks.clear();
+            for (auto env : subscription_.environments) frame.clocks.push_back(result.clocks.at(env));
+            result.snapshot = *slot;
+            last_publication_ = std::chrono::steady_clock::now();
+        } catch (const std::exception& error) {
+            result.presentation_error = error.what();
+        } catch (...) {
+            result.presentation_error = "Unknown simulation snapshot failure";
+        }
+    }
     void ValidateSnapshot(const std::vector<SimulationBuffer>& buffers) const {
         std::set<std::string> remaining(subscription_.fields.begin(), subscription_.fields.end());
         for (const auto& buffer : buffers) {
@@ -204,9 +242,7 @@ private:
 
     void FaultSession() {
         if (!session_) return;
-        auto clocks = session_->GetClocks();
-        for (auto& clock : clocks) clock.faulted = true;
-        session_->SetRestoredClocks(std::move(clocks));
+        session_->FaultAllEnvironments(false);
     }
     void ValidateSubscription(const SimulationSubscription& subscription) const {
         if (!std::isfinite(subscription.interval_seconds) || subscription.interval_seconds < 0)

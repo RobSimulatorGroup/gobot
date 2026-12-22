@@ -13,7 +13,7 @@
 
 namespace gobot {
 
-inline constexpr std::uint32_t GOBOT_IPC_BATCH_SOLVER_MODULE_ABI_VERSION = 7;
+inline constexpr std::uint32_t GOBOT_IPC_BATCH_SOLVER_MODULE_ABI_VERSION = 8;
 
 enum IpcBatchSolverOutputFlag : std::uint32_t {
     IpcBatchSolverOutputNone = 0,
@@ -77,6 +77,45 @@ enum class IpcSolverFailureKind : std::uint32_t {
     LinearSystemBreakdown,
     NonFinite,
     Unexpected,
+};
+
+enum class IpcBatchShardStatus : std::uint32_t {
+    Healthy = 0,
+    StepFailedRewindable = 1,
+    StepFailedResetOnly = 2,
+    NeedsReset = 3,
+    NeedsConfigRepair = 4,
+};
+
+enum class IpcBatchFailureScope : std::uint32_t {
+    None = 0,
+    ShardLocal = 1,
+    BatchGlobal = 2,
+};
+
+struct IpcBatchSolverShardDiagnostics {
+    std::size_t shard_index{0};
+    std::uint64_t frame{0};
+    std::uint64_t deformable_contact_force_frame{0};
+    IpcBatchShardStatus status{IpcBatchShardStatus::Healthy};
+    IpcBatchFailureScope failure_scope{IpcBatchFailureScope::None};
+    IpcSolverPipelineStage solver_stage{IpcSolverPipelineStage::None};
+    IpcSolverFailureKind solver_failure{IpcSolverFailureKind::None};
+    std::uint32_t newton_iterations{0};
+    std::uint32_t line_search_iterations_total{0};
+    std::uint32_t line_search_iterations_max{0};
+    std::uint32_t pcg_iterations_total{0};
+    std::uint32_t pcg_iterations_max{0};
+    std::uint32_t pcg_iterations_last{0};
+    double pcg_relative_residual{0.0};
+    double minimum_step_length{1.0};
+    const char* solver_failure_message{nullptr};
+    bool newton_converged{false};
+    bool linear_system_converged{true};
+    bool strict_convergence{false};
+    bool recovered{false};
+    bool outputs_exported{false};
+    bool valid{false};
 };
 
 struct IpcBatchSolverRuntimeOptions {
@@ -146,6 +185,7 @@ struct IpcBatchSolverModuleDiagnostics {
     bool strict_convergence{false};
     bool recovered{false};
     bool valid{false};
+    IpcBatchFailureScope failure_scope{IpcBatchFailureScope::None};
 };
 
 struct IpcBatchSolverModuleApi {
@@ -214,6 +254,16 @@ struct IpcBatchSolverModuleApi {
                         IpcBatchSolverModuleDiagnostics* diagnostics,
                         char* error,
                         std::size_t error_size){nullptr};
+    bool (*reset_shards)(void* session,
+                         const std::size_t* shard_indices,
+                         std::size_t shard_index_count,
+                         char* error,
+                         std::size_t error_size){nullptr};
+    bool (*shard_diagnostics)(void* session,
+                              std::size_t shard_index,
+                              IpcBatchSolverShardDiagnostics* diagnostics,
+                              char* error,
+                              std::size_t error_size){nullptr};
 };
 
 using GetIpcBatchSolverModuleApi = const IpcBatchSolverModuleApi* (*)();

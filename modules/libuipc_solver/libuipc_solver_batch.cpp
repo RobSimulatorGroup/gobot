@@ -340,6 +340,53 @@ void BatchSession::Reset() {
     coordinator_.Reset();
 }
 
+void BatchSession::ResetShards(std::span<const std::size_t> shard_indices) {
+    if (!buffers_bound_) {
+        throw std::runtime_error(
+                "libuipc batch device buffers are not bound");
+    }
+    coordinator_.ResetShards(shard_indices);
+}
+
+void BatchSession::FillShardDiagnostics(
+        std::size_t shard_index,
+        IpcBatchSolverShardDiagnostics* diagnostics) const {
+    if (diagnostics == nullptr) {
+        throw std::runtime_error(
+                "libuipc batch shard diagnostics output is null");
+    }
+    if (shard_index >= shards_.size()) {
+        throw std::out_of_range("libuipc batch shard index is out of range");
+    }
+    const auto& record = coordinator_.ShardState(shard_index);
+    const IpcBatchShardDiagnostics& solver = record.diagnostics;
+    IpcBatchSolverShardDiagnostics result;
+    result.shard_index = shard_index;
+    result.frame = record.frame;
+    result.deformable_contact_force_frame =
+            shards_[shard_index]->DeformableContactForceFrame();
+    result.status = record.status;
+    result.failure_scope = record.failure_scope;
+    result.solver_stage = solver.stage;
+    result.solver_failure = solver.failure_kind;
+    result.newton_iterations = solver.newton_iterations;
+    result.line_search_iterations_total = solver.line_search_iterations_total;
+    result.line_search_iterations_max = solver.line_search_iterations_max;
+    result.pcg_iterations_total = solver.pcg_iterations_total;
+    result.pcg_iterations_max = solver.pcg_iterations_max;
+    result.pcg_iterations_last = solver.pcg_iterations_last;
+    result.pcg_relative_residual = solver.pcg_relative_residual;
+    result.minimum_step_length = solver.minimum_step_length;
+    result.solver_failure_message = solver.failure_message.c_str();
+    result.newton_converged = solver.newton_converged;
+    result.linear_system_converged = solver.linear_system_converged;
+    result.strict_convergence = solver.strict_mode;
+    result.recovered = solver.recovered;
+    result.outputs_exported = record.outputs_exported;
+    result.valid = coordinator_.IsShardValid(shard_index);
+    *diagnostics = result;
+}
+
 void BatchSession::CaptureCheckpoint() {
     if (!buffers_bound_) {
         throw std::runtime_error(

@@ -316,3 +316,122 @@ Observations and scope boundaries:
   `test_libuipc_gpu.py` (3/3), `test_dual_arm_rope_twist_gpu.py` (2/2),
   `test_rope_async_runtime.py` (1/1), `test_conveyor_mujoco_ipc.py` (47/47,
   including repaired real GPU LEAP smoke).
+
+## Phase C-4: Independent shard-level composite reset, fault isolation, and controller transactions (2026-12-22)
+
+Phase C-4 enables independent shard-level reset and fault isolation across
+`LibuipcBatchSolver`, `SolverCoupledProxy`, `MuJoCoIpcProvider`,
+`SimulationSession`, and `AsyncSimulationSession` without modifying
+`3rdparty/libuipc` (`ef0d4358`) or changing frozen defaults, assets, or physical
+acceptance thresholds:
+
+- **Native ABI v8 & per-shard coordinator (C-4a)**:
+  - Upgraded the private batch module ABI from v7 to **v8** (rejecting older
+    modules) with `reset_shards()`, indexed `shard_diagnostics()` / bulk
+    `all_shard_diagnostics()`, `IpcBatchFailureScope` (`None` / `ShardLocal` /
+    `BatchGlobal`), and per-shard `outputs_exported` tracking. Healthy `Step()`
+    performs **0 per-shard diagnostic FFI calls**.
+  - Conservative fault classification: only proven single-`World` solver or
+    recovery failures with clean `cudaDeviceSynchronize()` / `cudaGetLastError()`
+    and readable non-global diagnostics remain `ShardLocal`; CUDA/sync/export,
+    unclassified/already-consumed-CUDA, `catch (...)`, silent `!IsValid()`, and
+    unreadable-diagnostic errors unconditionally escalate to `BatchGlobal`
+    (`NeedsReset` across all shards).
+  - Native checkpoint capture preserves both `deformable_contact_forces` and
+    `affine_contact_wrenches` (via RAII `DeviceDoubleBuffer` + frame metadata)
+    so `RewindCheckpoint()` restores non-zero contact reactions bitwise (`0.0`
+    max error) and subsequent lazy `refresh_deformable_contact_forces()` (even
+    after `commit_checkpoint()` + `reset_shards()`) does not overwrite restored
+    reactions with zeros until the next `StepDevice()` / `ResetDevice()`.
+- **Composite reset, S1–S5 fault matrix, pre-flight validation & controller
+  transactions (C-4b)**:
+  - Three-tier `capabilities.reset_scope`: `masked` (`eps == 1`,
+    `masked_reset=True`), `shard_aligned` (`eps > 1 && shard_count > 1`,
+    `masked_reset=False`), and `full_batch_only` (`shard_count == 1`).
+    Sub-shard masks inside `eps > 1` remain an explicit non-goal and are
+    rejected pre-flight with zero side effects (`NotImplementedError` containing
+    `"within a shard"`).
+  - Added `SimulationExecutor::ValidateReset()` and `FaultedEnvironments()` to
+    C++ `SimulationSession` and both sync/async Python bindings so pre-flight
+    rejections never dirty clocks or `faulted`, while execution-phase reset
+    failures (S5) synchronize all latched/escalated environments across Provider
+    and Session. `SimulationSession` also tracks authoritative per-environment
+    `state_valid` (`IsEnvironmentStateValid()`), and `SimulationDataRuntime`
+    enforces one unified snapshot & contact publication gate across `Install`,
+    `Step`, `Reset`, and `Subscribe`: subscribed environments with
+    `state_valid == false` (S2/S3/S4/S5) block buffer/contact capture and report
+    `snapshot_skipped = true` + `presentation_error`, subsets of proven-valid
+    healthy or reset environments remain subscribable, and S1 rolled-back
+    environments (`state_valid == true, requires_reset == true`) remain readable
+    until reset or invalidated by S5.
+  - Added in-place masked coupler operations (`sync_rigid_pose`,
+    `release_wrenches`, `recover_envs`, `finalize_healthy_envs_after_ipc_failure`)
+    and preallocated checkpoint restoration of public `ipc_affine_targets`,
+    `ipc_affine_target_twists`, and coupler iteration caches, keeping tensor
+    `data_ptr()` and CUDA Graph storage signatures invariant.
+  - Implemented S1 (checkpointed `ShardLocal` isolation), S2 (checkpoint-free x1
+    healthy-shard feedback commit), S3 (unisolable / `BatchGlobal` / unreadable
+    diagnostics escalation — never masking primary solver exceptions and always
+    closing active checkpoints), S4 (non-`StepIpc` escalation), and S5 (mid-reset
+    execution failure latching `prev_faulted_shards | selected_shards`).
+  - Enforced the stateful controller transaction contract in
+    `_ProviderExecutor.advance()` (shared by sync `SimulationSession` and async
+    `AsyncSimulationSession`): S1 isolation requires either `controller is None`,
+    `controller.stateless is True`, or a successful `capture_checkpoint()` /
+    `rewind_checkpoint()` pair; otherwise S1 conservatively escalates to a
+    full-batch fault.
+- **Unselected-environment continuity & `MuJoCoWarpProvider.reset(mask)` audit
+  (C-4c, RTX 4070)**:
+  - Inspected `mujoco_warp._src.forward` and probed both active rigid contacts
+    (`nefc = [8, 8]`) and `examples/mujoco_libuipc/soft_press_batch.jscn`
+    (`nq=1, nv=1, nu=1`, ~450 N two-way contact, `x1` & `x2`, MuJoCo + Coupler
+    CUDA Graphs captured, repeated partial resets of env 1 at ticks 85 and 95).
+  - Confirmed `mjw.forward()` does **not** write `qacc_warmstart` (only
+    `mjw.step()` writes it). Immediately after `session.reset([1])` and after
+    +20 subsequent steps vs an uninterrupted reference session, unselected env 0
+    remains **bitwise identical (`0.0` diff)** in `qpos`, `qvel`, `ctrl`, `time`,
+    `xfrc_applied`, `qacc_warmstart`, `ipc_affine_targets`, and
+    `ipc_affine_target_twists` (with float64 `ipc_positions <= 9.3e-16` and
+    `ipc_affine_contact_wrenches <= 1.1e-11` from CUDA reduction ULP), while
+    both MuJoCo and Coupler CUDA Graphs remain captured without recapture.
+  - Transparency note: because `MuJoCoWarpProvider.reset(mask)` invokes
+    full-batch `mjw.forward()`, derived post-reset diagnostic arrays (`qacc`,
+    `actuator_force`, `qfrc_actuator`) on unselected environments are refreshed
+    to their current `(qpos, qvel, ctrl, xfrc_applied)` state without altering
+    `qacc_warmstart` or multi-step trajectory evolution.
+- **RTX 4070 measured performance & VRAM stability (`4×1`, `eps=1`)**:
+
+| Workload (`4×1`, RTX 4070) | Healthy Step Median (p95) | 1/4 Partial Reset Median (p95) | 4/4 Full Reset Median (p95) | 1/4 vs 4/4 Speedup | Repeated Reset VRAM / Torch Delta |
+|---|---:|---:|---:|---:|---|
+| `LibuipcBatchSolver` (`soft_cube_press`, `dt=0.01`) | 3.45 ms (5.61 ms, 0 shard FFI calls) | 0.78 ms (0.79 ms) | 2.26 ms (2.27 ms) | **2.89×** | `0 B` alloc / `0 B` reserved / `0.000 MiB` driver |
+| `MuJoCoIpcProvider` `x1` (`soft_press_batch`, CUDA Graphs ON) | 5.56 ms (5.99 ms) | 1.87 ms (1.91 ms) | 2.81 ms (2.85 ms) | **1.50×** | `0 B` alloc / `0 B` reserved / `0.000 MiB` driver |
+| `MuJoCoIpcProvider` `x2` (`soft_press_batch`, CUDA Graphs ON) | 12.51 ms (13.19 ms) | 1.89 ms (1.97 ms) | 2.87 ms (3.07 ms) | **1.52×** | `0 B` alloc / `0 B` reserved / `0.000 MiB` driver |
+
+  Note: `LibuipcBatchSolver` `2/4` partial reset measured `1.31 ms` median
+  (`p95 1.33 ms`), confirming linear scaling with selected shard count; the
+  composite `1.50×–1.52×` speedup reflects the fixed full-batch MuJoCo
+  `reset_data` + `forward` cost (~1.0 ms across 4 envs) plus in-place masked
+  coupler sync alongside linear libuipc shard recovery.
+- **Frozen boundaries & remaining follow-ups**:
+  - `3rdparty/libuipc` remains pinned at `ef0d4358`, ABI v8 is frozen, generic
+    `MuJoCoIpcConfig` (`environments_per_shard=64`, `runtime_checkpoint=False`,
+    `graph_capture=False`), benchmark/example defaults, and `1.0 mm` hard
+    thresholds are unchanged.
+  - Subscene-level partial reset within `environments_per_shard > 1` remains an
+    explicit non-goal; the Phase C-3b `1×8 r2 env[5]` (`1.020 mm`) single-env
+    tail investigation and full-task bag-flip acceptance remain separate future
+    items.
+
+### Phase C-4 regression validation
+
+- C++ native: `test_ipc_solver` (15/15), `test_simulation_session` (12/12),
+  `test_python_simulation_runtime` (4/4), `test_simulation_server` (67/67).
+- Python CPU & guards: `test_mujoco_ipc_provider.py` (40/40 + standalone
+  `main()`), `test_simulation_session.py` (10/10), `test_simulation_runtime.py`
+  (17/17), `test_python_test_registry.py` (4/4), `test_libuipc_async_play.py`
+  (2/2), `tests/architecture/test_dependency_boundaries.py`.
+- Real CUDA GPU (RTX 4070, **81/81 passed**): `test_libuipc_batch_gpu.py`
+  (23/23 + standalone `main()`), `test_libuipc_gpu.py` (3/3),
+  `test_dual_arm_rope_twist_gpu.py` (2/2), `test_rope_async_runtime.py` (1/1),
+  `test_conveyor_mujoco_ipc.py` (47/47), `test_simulation_runtime_torch.py`
+  (5/5).
