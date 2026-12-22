@@ -98,6 +98,36 @@ fn handshake_and_build_info_contract() {
         .with_forbidden_features(Features::CONTROL_F64);
     let err = verify_handshake(&overlap).expect_err("overlapping features must fail");
     assert_eq!(err.status(), Status::InvalidArgument);
+
+    // ControlSdk::connect_with enforces tighter custom requirements while preserving
+    // the compile-time floor.
+    let tighter_ok = ControlSdk::connect_with(&HandshakeRequirements::control_profile())
+        .expect("connect_with matching control profile must succeed");
+    assert_eq!(tighter_ok.build_info(), info);
+    assert_eq!(
+        ControlSdk::connect_with(&bad_major)
+            .expect_err("connect_with must enforce tighter ABI major")
+            .status(),
+        Status::AbiMismatch
+    );
+    assert_eq!(
+        ControlSdk::connect_with(&bad_minor)
+            .expect_err("connect_with must enforce tighter ABI minor")
+            .status(),
+        Status::AbiMismatch
+    );
+    assert_eq!(
+        ControlSdk::connect_with(&forbid_control)
+            .expect_err("connect_with must enforce tighter forbidden features")
+            .status(),
+        Status::FeatureMismatch
+    );
+    assert_eq!(
+        ControlSdk::connect_with(&overlap)
+            .expect_err("connect_with must reject overlapping requirements")
+            .status(),
+        Status::InvalidArgument
+    );
 }
 
 #[test]

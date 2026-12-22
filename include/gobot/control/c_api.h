@@ -447,10 +447,18 @@ GOBOT_CONTROL_API gobot_status_t gobot_qp_verify_farkas(
  *    dimension, capacity, or FP-environment errors, it returns a non-OK
  *    `gobot_status_t` without modifying `out_solution`.
  * 3. On valid ABI calls, `gobot_qp_solver_solve` initializes `out_solution`
- *    freshly before solving (so a previous optimal solution can never leak
- *    across a failed call), runs independent validation + ProxQP + unscaled KKT
- *    or exact Shewchuk Farkas certification, and automatically scrubs internal
- *    warm-start state on every non-`GOBOT_QP_STATUS_OPTIMAL` outcome. */
+ *    freshly before solving, runs independent validation + ProxQP + unscaled
+ *    KKT or exact Shewchuk Farkas certification, automatically scrubs internal
+ *    warm-start state on every non-`GOBOT_QP_STATUS_OPTIMAL` outcome, and
+ *    enforces the following output hygiene contract so a prior warm-start
+ *    iterate or uncertified dual can never leak to the caller:
+ *    - `OPTIMAL`: certified primal `x`, certified `dual_*`, and diagnostics
+ *      (`iterations`, `raw_backend_status`, `kkt`) are populated.
+ *    - `INFEASIBLE`: `x` is zeroed; certified Farkas `dual_*` (if proven by
+ *      the backend) and diagnostics are retained.
+ *    - `MAX_ITER`: both `x` and `dual_*` are zeroed; diagnostics are retained.
+ *    - `NUMERICAL_ERROR`: both `x` and `dual_*` are zeroed (uncertified duals
+ *      are never returned as certificates); diagnostics are retained. */
 GOBOT_CONTROL_API gobot_status_t gobot_qp_solver_create(
     uint32_t cap_n,
     uint32_t cap_eq,

@@ -3,8 +3,197 @@ use std::hint::black_box;
 use std::process::ExitCode;
 use std::thread;
 
-use gobot::{ControlSdk, Features, LinkMode, Status, ABI_MAJOR, ABI_MINOR};
+use gobot::{
+    abi_version, build_features, build_info, evaluate_kkt, fma_probe, global_alloc_counts,
+    probe_trigger_cpp_new_aligned_alloc, probe_trigger_cpp_new_alloc,
+    probe_trigger_cpp_new_nothrow_alloc, probe_trigger_eigen_alloc, reset_global_alloc_counts,
+    reset_thread_alloc_counts, set_global_alloc_counting, set_thread_alloc_counting,
+    thread_alloc_counts, validate_qp, verify_primal_infeasibility_certificate, version_string,
+    ControlSdk, Features, HandshakeRequirements, LinkMode, ProxQpSolver, QpKktMetrics,
+    QpProblemView, QpSettings, SpdWorkspace, Status, ABI_MAJOR, ABI_MINOR, ALLOC_CHECK_ENABLED,
+};
 use pure_core::build_diagonal_dominant_spd;
+
+fn expect_err_status<T>(
+    label: &str,
+    res: gobot::Result<T>,
+    expected: Status,
+) -> Result<(), ExitCode> {
+    match res {
+        Ok(_) => {
+            eprintln!("FAIL: {label} bypassed mandatory guard (expected {expected})");
+            Err(ExitCode::from(10))
+        }
+        Err(err) if err.status() == expected => Ok(()),
+        Err(err) => {
+            eprintln!("FAIL: {label} expected {expected}, got {err}");
+            Err(ExitCode::from(11))
+        }
+    }
+}
+
+fn verify_all_entry_points_blocked(expected_err: Status) -> ExitCode {
+    // Low-level diagnostic getters remain usable on mismatched libraries.
+    let _ = abi_version();
+    let _ = build_features();
+    let _ = version_string();
+    let _ = build_info();
+
+    // Maximally relaxed custom requirements MUST NOT bypass ControlSdk::connect_with().
+    let relaxed = HandshakeRequirements::control_profile()
+        .with_abi_version(abi_version().0, 0)
+        .with_required_features(Features::empty())
+        .with_forbidden_features(Features::empty());
+
+    let prob = QpProblemView {
+        n: 1,
+        h: &[1.0],
+        g: &[-1.0],
+        a_eq: &[],
+        b_eq: &[],
+        a_ineq: &[1.0],
+        u_ineq: &[1.0],
+        lb: None,
+        ub: None,
+    };
+    let settings = QpSettings::default();
+    let x = [0.0_f64];
+    let z = [0.0_f64];
+
+    if let Err(code) = expect_err_status("ControlSdk::connect", ControlSdk::connect(), expected_err)
+    {
+        return code;
+    }
+    if let Err(code) = expect_err_status(
+        "ControlSdk::connect_with(relaxed)",
+        ControlSdk::connect_with(&relaxed),
+        expected_err,
+    ) {
+        return code;
+    }
+    if let Err(code) = expect_err_status("SpdWorkspace::new", SpdWorkspace::new(3), expected_err) {
+        return code;
+    }
+    if let Err(code) = expect_err_status(
+        "ProxQpSolver::new",
+        ProxQpSolver::new(1, 0, 1),
+        expected_err,
+    ) {
+        return code;
+    }
+    if let Err(code) = expect_err_status("validate_qp", validate_qp(&prob, &settings), expected_err)
+    {
+        return code;
+    }
+    if let Err(code) = expect_err_status(
+        "evaluate_kkt",
+        evaluate_kkt(&prob, &x, &[], &z, &z, &z),
+        expected_err,
+    ) {
+        return code;
+    }
+    if let Err(code) = expect_err_status(
+        "QpKktMetrics::satisfies_optimal",
+        QpKktMetrics::default().satisfies_optimal(&prob, &x, &settings),
+        expected_err,
+    ) {
+        return code;
+    }
+    if let Err(code) = expect_err_status(
+        "verify_primal_infeasibility_certificate",
+        verify_primal_infeasibility_certificate(&prob, &[], &z, &z, &z),
+        expected_err,
+    ) {
+        return code;
+    }
+    if let Err(code) = expect_err_status("fma_probe", fma_probe(1.0, 2.0, 3.0), expected_err) {
+        return code;
+    }
+
+    // Alloc-check counter and probe entry points:
+    // - When `alloc-check` feature is OFF: MUST fail closed with `Status::Unsupported`.
+    // - When `alloc-check` feature is ON: MUST fail closed with `expected_err` (handshake floor).
+    let expected_alloc_err = if ALLOC_CHECK_ENABLED {
+        expected_err
+    } else {
+        Status::Unsupported
+    };
+    if let Err(code) = expect_err_status(
+        "set_thread_alloc_counting",
+        set_thread_alloc_counting(true),
+        expected_alloc_err,
+    ) {
+        return code;
+    }
+    if let Err(code) = expect_err_status(
+        "reset_thread_alloc_counts",
+        reset_thread_alloc_counts(),
+        expected_alloc_err,
+    ) {
+        return code;
+    }
+    if let Err(code) = expect_err_status(
+        "thread_alloc_counts",
+        thread_alloc_counts(),
+        expected_alloc_err,
+    ) {
+        return code;
+    }
+    if let Err(code) = expect_err_status(
+        "set_global_alloc_counting",
+        set_global_alloc_counting(true),
+        expected_alloc_err,
+    ) {
+        return code;
+    }
+    if let Err(code) = expect_err_status(
+        "reset_global_alloc_counts",
+        reset_global_alloc_counts(),
+        expected_alloc_err,
+    ) {
+        return code;
+    }
+    if let Err(code) = expect_err_status(
+        "global_alloc_counts",
+        global_alloc_counts(),
+        expected_alloc_err,
+    ) {
+        return code;
+    }
+    if let Err(code) = expect_err_status(
+        "probe_trigger_eigen_alloc",
+        probe_trigger_eigen_alloc(),
+        expected_alloc_err,
+    ) {
+        return code;
+    }
+    if let Err(code) = expect_err_status(
+        "probe_trigger_cpp_new_alloc",
+        probe_trigger_cpp_new_alloc(),
+        expected_alloc_err,
+    ) {
+        return code;
+    }
+    if let Err(code) = expect_err_status(
+        "probe_trigger_cpp_new_aligned_alloc",
+        probe_trigger_cpp_new_aligned_alloc(64),
+        expected_alloc_err,
+    ) {
+        return code;
+    }
+    if let Err(code) = expect_err_status(
+        "probe_trigger_cpp_new_nothrow_alloc",
+        probe_trigger_cpp_new_nothrow_alloc(),
+        expected_alloc_err,
+    ) {
+        return code;
+    }
+
+    println!(
+        "gobot external Rust consumer negative handshake OK: all entry points blocked (compute={expected_err}, alloc_check={expected_alloc_err})"
+    );
+    ExitCode::SUCCESS
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
@@ -37,23 +226,7 @@ fn main() -> ExitCode {
     }
 
     if let Some(expected_err) = expect_handshake_fail {
-        match ControlSdk::connect() {
-            Ok(sdk) => {
-                eprintln!(
-                    "FAIL: expected handshake failure {expected_err}, but connected: {:?}",
-                    sdk.build_info()
-                );
-                return ExitCode::from(10);
-            }
-            Err(err) if err.status() == expected_err => {
-                println!("gobot external Rust consumer negative handshake OK: {err}");
-                return ExitCode::SUCCESS;
-            }
-            Err(err) => {
-                eprintln!("FAIL: expected handshake failure {expected_err}, got {err}");
-                return ExitCode::from(11);
-            }
-        }
+        return verify_all_entry_points_blocked(expected_err);
     }
 
     let sdk = match ControlSdk::connect() {

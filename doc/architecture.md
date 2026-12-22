@@ -220,12 +220,15 @@ submodules:
   explicit FP-environment verification (`gobot_verify_fp_environment`),
   caller-owned 64-byte-aligned POD workspaces (`gobot_spd_workspace_*` /
   `gobot_spd_solve`), and row-major pre-allocated dense ProxQP solving with
-  independent unscaled KKT evaluation and exact Shewchuk floating-point
-  expansion Farkas certification (`gobot_qp_*`). Every numerical, validation,
-  and certification entry point verifies the active executing thread's IEEE-754
-  FP control state (`FE_TONEAREST`, zero FTZ/DAZ) on every call, protecting
-  cross-thread handoff (e.g., Host 500 Hz -> Worker 250 Hz) and mid-flight FP
-  mutations.
+  independent unscaled KKT evaluation, exact Shewchuk floating-point expansion
+  Farkas certification (`gobot_qp_*`), and strict non-`OPTIMAL` output hygiene
+  (`INFEASIBLE` zeroes primal `x` while preserving certified Farkas duals;
+  `MAX_ITER` and `NUMERICAL_ERROR` zero both primal and dual outputs while
+  preserving diagnostics and scrubbing warm-start state). Every numerical,
+  validation, and certification entry point verifies the active executing
+  thread's IEEE-754 FP control state (`FE_TONEAREST`, zero FTZ/DAZ) on every
+  call, protecting cross-thread handoff (e.g., Host 500 Hz -> Worker 250 Hz)
+  and mid-flight FP mutations.
 - **Opt-in single-owner `GOB_CONTROL_ALLOC_CHECK=ON`**: disabled by default
   (zero global `operator new`/`delete` overrides, `GOBOT_FEATURE_ALLOC_CHECK = 0`,
   `gobot_alloc_check_*` return `GOBOT_STATUS_UNSUPPORTED`). When enabled,
@@ -240,4 +243,9 @@ submodules:
   `GOBOT_LINK_SHARED=1`) and allocation instrumentation (`--features alloc-check`
   or `GOBOT_ALLOC_CHECK=1`) enforce all layered guards (isolated `DT_RPATH` via
   `DEP_GOBOT_LIB_DIR`, pre-link `readelf -d`/`readelf -sW`/`nm -D` audits, and
-  mandatory runtime `ControlSdk::connect()` ABI/feature/FMA/subnormal handshakes).
+  mandatory compile-time handshake floors enforced across `ControlSdk::connect`,
+  `ControlSdk::connect_with` (tighten-only), standalone QP compute APIs, and
+  fail-closed `alloc_check` probes). Independent Clarabel `0.11.1` QP
+  cross-validation lives in the isolated test crate
+  `tests/control/clarabel_cross_check/` and runs as a Linux CI correctness gate
+  with observational latency reporting.

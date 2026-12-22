@@ -37,6 +37,7 @@ pub use crate::qp::{
 pub use crate::workspace::{SpdSolveMetrics, SpdWorkspace, MAX_SPD_DIM};
 
 use crate::error::check_status;
+use crate::handshake::ensure_control_profile_handshake;
 
 /// Verified handle to the linked Gobot standalone control SDK.
 ///
@@ -62,9 +63,14 @@ impl ControlSdk {
         Self::connect_with(&HandshakeRequirements::control_profile())
     }
 
-    /// Connects to `libgobot` using explicit handshake requirements plus the IEEE-754
-    /// FP environment probe.
+    /// Connects to `libgobot` using the mandatory compile-time `control`-profile floor
+    /// tightened by `req`, plus the calling-thread IEEE-754 FP environment probe.
+    ///
+    /// Custom requirements in `req` can only **tighten** the compile-time constraints
+    /// (`ABI_MAJOR`, `ABI_MINOR`, `LINK_MODE`, `ALLOC_CHECK_ENABLED`, and forbidden
+    /// non-control features); they can never weaken or bypass them.
     pub fn connect_with(req: &HandshakeRequirements) -> Result<Self> {
+        ensure_control_profile_handshake()?;
         let info = verify_handshake(req)?;
         verify_fp_environment()?;
         Ok(Self { info })
@@ -138,5 +144,42 @@ impl ControlSdk {
         warm_start: bool,
     ) -> Result<ProxQpSolver> {
         ProxQpSolver::new_unchecked_handshake(cap_n, cap_eq, cap_ineq, warm_start)
+    }
+
+    /// Validates a row-major dense QP problem through this verified SDK handle.
+    #[inline]
+    pub fn validate_qp(
+        &self,
+        problem: &QpProblemView<'_>,
+        settings: &QpSettings,
+    ) -> Result<core::result::Result<(), QpStatus>> {
+        validate_qp(problem, settings)
+    }
+
+    /// Independently evaluates unscaled KKT metrics through this verified SDK handle.
+    #[inline]
+    pub fn evaluate_kkt(
+        &self,
+        problem: &QpProblemView<'_>,
+        x: &[f64],
+        dual_eq: &[f64],
+        dual_ineq: &[f64],
+        dual_lb: &[f64],
+        dual_ub: &[f64],
+    ) -> Result<QpKktMetrics> {
+        evaluate_kkt(problem, x, dual_eq, dual_ineq, dual_lb, dual_ub)
+    }
+
+    /// Verifies a Farkas primal-infeasibility certificate through this verified SDK handle.
+    #[inline]
+    pub fn verify_primal_infeasibility_certificate(
+        &self,
+        problem: &QpProblemView<'_>,
+        dual_eq: &[f64],
+        dual_ineq: &[f64],
+        dual_lb: &[f64],
+        dual_ub: &[f64],
+    ) -> Result<bool> {
+        verify_primal_infeasibility_certificate(problem, dual_eq, dual_ineq, dual_lb, dual_ub)
     }
 }

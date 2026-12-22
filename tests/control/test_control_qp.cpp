@@ -493,6 +493,25 @@ int TestSynthetic15Dof64IneqUncertifiedFarkasEdge() {
           "create 15-DOF solver");
     const QpSettings settings = DefaultQpSettings();
     QpSolution sol = GOBOT_QP_SOLUTION_INIT;
+
+    /* Warm-start the 15-DOF solver with an OPTIMAL solve first so internal
+     * `qp.results` holds non-zero primal/duals before the uncertified Farkas edge. */
+    QpProblem warmup_prob = edge_prob;
+    warmup_prob.m_eq = 0U;
+    warmup_prob.a_eq_row_major = nullptr;
+    warmup_prob.a_eq_len = 0U;
+    warmup_prob.b_eq = nullptr;
+    warmup_prob.b_eq_len = 0U;
+    std::array<double, kN> lb_warm{};
+    std::array<double, kN> ub_warm{};
+    lb_warm.fill(-1.0);
+    ub_warm.fill(1.0);
+    warmup_prob.lb = lb_warm.data();
+    warmup_prob.ub = ub_warm.data();
+    CHECK(solver.Solve(warmup_prob, settings, sol) == GOBOT_STATUS_OK &&
+              sol.qp_status == GOBOT_QP_STATUS_OPTIMAL,
+          "15-DOF warmup OPTIMAL before uncertified Farkas edge");
+
     CHECK(solver.Solve(edge_prob, settings, sol) == GOBOT_STATUS_OK, "solve synthetic 15x64 edge");
     CHECK(sol.qp_status != GOBOT_QP_STATUS_INFEASIBLE,
           "strict Shewchuk must never falsely certify feasible 2^-52 15x64 edge as INFEASIBLE");
@@ -500,6 +519,16 @@ int TestSynthetic15Dof64IneqUncertifiedFarkasEdge() {
           "synthetic 15x64 edge must fail closed as NUMERICAL_ERROR");
     CHECK(sol.raw_backend_status == GOBOT_QP_BACKEND_PRIMAL_INFEASIBLE,
           "synthetic 15x64 edge reproduces ProxQP PRIMAL_INFEASIBLE downgraded by Shewchuk");
+    for (std::size_t i = 0; i < kN; ++i) {
+        CHECK(sol.x[i] == 0.0 && sol.dual_lb[i] == 0.0 && sol.dual_ub[i] == 0.0,
+              "uncertified Farkas NUMERICAL_ERROR must zero primal and box duals");
+    }
+    for (std::size_t i = 0; i < kEq; ++i) {
+        CHECK(sol.dual_eq[i] == 0.0, "uncertified Farkas NUMERICAL_ERROR must zero dual_eq");
+    }
+    for (std::size_t i = 0; i < kM; ++i) {
+        CHECK(sol.dual_ineq[i] == 0.0, "uncertified Farkas NUMERICAL_ERROR must zero dual_ineq");
+    }
 
     /* Bounding x0, x1 to [-1, 1] makes the exact same system provably infeasible
      * (requires x1 = 2^52 > 1) -> certified INFEASIBLE! */
@@ -510,6 +539,23 @@ int TestSynthetic15Dof64IneqUncertifiedFarkasEdge() {
     CHECK(solver.Solve(edge_prob, settings, sol) == GOBOT_STATUS_OK, "bounded 15x64 solve");
     CHECK(sol.qp_status == GOBOT_QP_STATUS_INFEASIBLE,
           "bounded 15x64 sibling must be certified INFEASIBLE");
+    for (std::size_t i = 0; i < kN; ++i) {
+        CHECK(sol.x[i] == 0.0, "certified INFEASIBLE must zero primal x");
+    }
+    {
+        QpDualView dv = GOBOT_QP_DUAL_VIEW_INIT;
+        dv.dual_eq = sol.dual_eq;
+        dv.dual_eq_len = kEq;
+        dv.dual_ineq = sol.dual_ineq;
+        dv.dual_ineq_len = kM;
+        dv.dual_lb = sol.dual_lb;
+        dv.dual_lb_len = kN;
+        dv.dual_ub = sol.dual_ub;
+        dv.dual_ub_len = kN;
+        bool cert = false;
+        CHECK(QpVerifyFarkas(edge_prob, dv, cert) == GOBOT_STATUS_OK && cert,
+              "certified INFEASIBLE must retain verifiable Farkas duals");
+    }
 
     /* Subsequent healthy 15-DOF solve must recover cleanly with OPTIMAL. */
     edge_prob.m_eq = 0U;
@@ -519,6 +565,125 @@ int TestSynthetic15Dof64IneqUncertifiedFarkasEdge() {
     edge_prob.b_eq_len = 0U;
     CHECK(solver.Solve(edge_prob, settings, sol) == GOBOT_STATUS_OK, "recovery 15x64 solve");
     CHECK(sol.qp_status == GOBOT_QP_STATUS_OPTIMAL, "recovery 15x64 must be OPTIMAL");
+    return 0;
+}
+
+int TestWarmStartFailureOutputHygiene() {
+    using namespace gobot::control;
+
+    /* 1) Direct consecutive Optimal -> MaxIter(0) -> Optimal on warm-started 1D QP.
+     *    Call 1: min 0.5*x^2 - 2*x, s.t. x <= 1 -> OPTIMAL (x = 1, dual_ineq = 1).
+     *    Call 2: min 0.5*x^2 + 3*x, s.t. x <= 1, max_iter = 0 -> MAX_ITER; MUST zero
+     *            both primal x AND dual_ineq (never leak Call 1 warm-start iterate!).
+     *    Call 3: min 0.5*x^2 + 3*x, s.t. x <= 1, max_iter = 100 -> OPTIMAL (x = -3, dual = 0). */
+    const std::array<double, 1> h = {1.0};
+    const std::array<double, 1> g1 = {-2.0};
+    const std::array<double, 1> g2 = {3.0};
+    const std::array<double, 1> a_in = {1.0};
+    const std::array<double, 1> u_in = {1.0};
+
+    QpProblem p1 = GOBOT_QP_PROBLEM_INIT;
+    p1.n = 1U;
+    p1.m_ineq = 1U;
+    p1.h_row_major = h.data();
+    p1.h_len = 1U;
+    p1.g = g1.data();
+    p1.g_len = 1U;
+    p1.a_ineq_row_major = a_in.data();
+    p1.a_ineq_len = 1U;
+    p1.u_ineq = u_in.data();
+    p1.u_ineq_len = 1U;
+
+    QpProblem p2 = p1;
+    p2.g = g2.data();
+
+    ProxQpSolver solver;
+    CHECK(ProxQpSolver::Create(1U, 0U, 2U, true, solver) == GOBOT_STATUS_OK, "create 1D solver");
+    const QpSettings s_normal = DefaultQpSettings();
+    QpSettings s_zero_iter = s_normal;
+    s_zero_iter.max_iter = 0U;
+
+    QpSolution sol = GOBOT_QP_SOLUTION_INIT;
+    CHECK(solver.Solve(p1, s_normal, sol) == GOBOT_STATUS_OK, "1D call 1 ABI OK");
+    CHECK(sol.qp_status == GOBOT_QP_STATUS_OPTIMAL, "1D call 1 OPTIMAL");
+    CHECK(std::abs(sol.x[0] - 1.0) < 1e-7 && std::abs(sol.dual_ineq[0] - 1.0) < 1e-6,
+          "1D call 1 reaches active optimum x=1, dual=1");
+
+    CHECK(solver.Solve(p2, s_zero_iter, sol) == GOBOT_STATUS_OK, "1D call 2 ABI OK");
+    CHECK(sol.qp_status == GOBOT_QP_STATUS_MAX_ITER, "1D call 2 MAX_ITER");
+    CHECK(sol.raw_backend_status == GOBOT_QP_BACKEND_MAX_ITER_REACHED,
+          "1D call 2 preserves backend status diagnostic");
+    CHECK(sol.x[0] == 0.0 && sol.dual_ineq[0] == 0.0 && sol.dual_lb[0] == 0.0 &&
+              sol.dual_ub[0] == 0.0,
+          "warm-start MAX_ITER(0) must zero primal and dual outputs (no Call 1 leak)");
+
+    CHECK(solver.Solve(p2, s_normal, sol) == GOBOT_STATUS_OK, "1D call 3 ABI OK");
+    CHECK(sol.qp_status == GOBOT_QP_STATUS_OPTIMAL, "1D call 3 OPTIMAL");
+    CHECK(std::abs(sol.x[0] - (-3.0)) < 1e-7 && std::abs(sol.dual_ineq[0]) < 1e-6,
+          "1D call 3 recovers cold-started optimum x=-3");
+
+    /* 2) Direct consecutive Optimal -> KKT-rejected NumericalError -> Optimal on warm start:
+     *    tighten tolerances to 0.0 while keeping eps_abs coarse so ProxQP reports SOLVED
+     *    but our independent KKT certifier rejects it -> NUMERICAL_ERROR with zeroed x/duals. */
+    CHECK(solver.Solve(p1, s_normal, sol) == GOBOT_STATUS_OK &&
+              sol.qp_status == GOBOT_QP_STATUS_OPTIMAL,
+          "re-warm solver to x=1");
+    QpSettings s_impossible_kkt = s_normal;
+    s_impossible_kkt.eps_abs = 1e-1;
+    s_impossible_kkt.dual_tol = 1e-15;
+    s_impossible_kkt.ineq_tol = 1e-15;
+    CHECK(solver.Solve(p2, s_impossible_kkt, sol) == GOBOT_STATUS_OK,
+          "KKT-rejected solve ABI OK");
+    CHECK(sol.qp_status == GOBOT_QP_STATUS_NUMERICAL_ERROR,
+          "coarse ProxQP solution failing strict KKT must return NUMERICAL_ERROR");
+    CHECK(sol.x[0] == 0.0 && sol.dual_ineq[0] == 0.0 && sol.dual_lb[0] == 0.0 &&
+              sol.dual_ub[0] == 0.0,
+          "KKT-rejected NUMERICAL_ERROR must zero primal and dual outputs");
+    CHECK(std::isfinite(sol.kkt.dual_stationarity_residual),
+          "KKT-rejected NUMERICAL_ERROR preserves diagnostic KKT metrics");
+
+    CHECK(solver.Solve(p2, s_normal, sol) == GOBOT_STATUS_OK &&
+              sol.qp_status == GOBOT_QP_STATUS_OPTIMAL && std::abs(sol.x[0] - (-3.0)) < 1e-7,
+          "recovery after KKT-rejected NUMERICAL_ERROR succeeds");
+
+    /* 3) Direct consecutive Optimal -> certified Infeasible -> Optimal on warm start:
+     *    primal x MUST be zeroed while certified Farkas duals remain verifiable. */
+    CHECK(solver.Solve(p1, s_normal, sol) == GOBOT_STATUS_OK &&
+              sol.qp_status == GOBOT_QP_STATUS_OPTIMAL,
+          "re-warm solver before Infeasible");
+    const std::array<double, 2> a_contra = {1.0, -1.0};
+    const std::array<double, 2> u_contra = {-1.0, -1.0};
+    const std::array<double, 1> lb_box = {-10.0};
+    const std::array<double, 1> ub_box = {10.0};
+    QpProblem p_infeas = p1;
+    p_infeas.m_ineq = 2U;
+    p_infeas.a_ineq_row_major = a_contra.data();
+    p_infeas.a_ineq_len = 2U;
+    p_infeas.u_ineq = u_contra.data();
+    p_infeas.u_ineq_len = 2U;
+    p_infeas.lb = lb_box.data();
+    p_infeas.lb_len = 1U;
+    p_infeas.ub = ub_box.data();
+    p_infeas.ub_len = 1U;
+    CHECK(solver.Solve(p_infeas, s_normal, sol) == GOBOT_STATUS_OK &&
+              sol.qp_status == GOBOT_QP_STATUS_INFEASIBLE,
+          "contradictory 1D QP -> certified INFEASIBLE");
+    CHECK(sol.x[0] == 0.0, "warm-start INFEASIBLE must zero primal x");
+    {
+        QpDualView dv = GOBOT_QP_DUAL_VIEW_INIT;
+        dv.dual_ineq = sol.dual_ineq;
+        dv.dual_ineq_len = 2U;
+        dv.dual_lb = sol.dual_lb;
+        dv.dual_lb_len = 1U;
+        dv.dual_ub = sol.dual_ub;
+        dv.dual_ub_len = 1U;
+        bool cert = false;
+        CHECK(QpVerifyFarkas(p_infeas, dv, cert) == GOBOT_STATUS_OK && cert,
+              "warm-start INFEASIBLE preserves certified Farkas duals");
+    }
+    CHECK(solver.Solve(p2, s_normal, sol) == GOBOT_STATUS_OK &&
+              sol.qp_status == GOBOT_QP_STATUS_OPTIMAL && std::abs(sol.x[0] - (-3.0)) < 1e-7,
+          "recovery after warm-start INFEASIBLE succeeds");
     return 0;
 }
 
@@ -628,7 +793,8 @@ int main() {
     if (TestZeroRowUnboundedAndFailureHygiene() != 0) return 2;
     if (TestKktAndExactShewchukFarkas() != 0) return 3;
     if (TestSynthetic15Dof64IneqUncertifiedFarkasEdge() != 0) return 4;
-    if (TestCrossThreadOwnershipAndFpEnvGuard() != 0) return 5;
+    if (TestWarmStartFailureOutputHygiene() != 0) return 5;
+    if (TestCrossThreadOwnershipAndFpEnvGuard() != 0) return 6;
     std::printf("ControlSdk.QpAndCertifier PASS\n");
     return 0;
 }

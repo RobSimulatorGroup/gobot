@@ -432,6 +432,24 @@ fn gobot_proxqp_matches_clarabel_on_15dof_19dof_and_adversarial_suites() {
     {
         assert!((a - b).abs() < 1e-6, "warm vs cold mismatch: {a} vs {b}");
     }
+
+    // 6) Direct consecutive Optimal -> MaxIter(0) -> Optimal on warm-started solver:
+    //    MaxIter(0) must zero primal/duals (never leaking the prior Optimal iterate),
+    //    and recovery must still match Clarabel.
+    let s_zero = QpSettings {
+        max_iter: 0,
+        ..settings
+    };
+    let g_mi = s4.solve(&p_adv, &s_zero).expect("max_iter ABI ok");
+    assert_eq!(g_mi.status, QpStatus::MaxIter);
+    assert!(g_mi.primal().iter().all(|&v| v == 0.0));
+    assert!(g_mi.dual_eq().iter().all(|&v| v == 0.0));
+    assert!(g_mi.dual_ineq().iter().all(|&v| v == 0.0));
+    assert!(g_mi.dual_lb().iter().all(|&v| v == 0.0));
+    assert!(g_mi.dual_ub().iter().all(|&v| v == 0.0));
+
+    let g_after_mi = s4.solve(&p_adv, &settings).expect("post_max_iter");
+    assert_matches_clarabel("post_max_iter", &p_adv, &g_after_mi, &c_adv, &settings);
 }
 
 #[test]

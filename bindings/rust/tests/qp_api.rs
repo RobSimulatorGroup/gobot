@@ -463,7 +463,7 @@ fn adversarial_rank_deficient_degenerate_tiny_rows_and_zero_contamination() {
     assert_eq!(reused.status, QpStatus::Optimal);
     assert_eq!(reused.x, saved_x);
 
-    // Contradictory inequalities -> Infeasible, wipes previous optimal `x`.
+    // Contradictory inequalities -> Infeasible, wipes previous optimal `x`, retains certified Farkas duals.
     let p_infeas = QpProblemView {
         n: 3,
         h: &h3,
@@ -478,6 +478,11 @@ fn adversarial_rank_deficient_degenerate_tiny_rows_and_zero_contamination() {
     s3.solve_into(&p_infeas, &settings, &mut reused)
         .expect("infeas ABI ok");
     assert_eq!(reused.status, QpStatus::Infeasible);
+    assert_eq!(
+        reused.primal(),
+        &[0.0, 0.0, 0.0],
+        "certified Infeasible must zero primal x"
+    );
     assert!(verify_primal_infeasibility_certificate(
         &p_infeas,
         reused.dual_eq(),
@@ -494,6 +499,11 @@ fn adversarial_rank_deficient_degenerate_tiny_rows_and_zero_contamination() {
     };
     let sol_mi = s3.solve(&p_dup, &s_zero).expect("max_iter ABI ok");
     assert_eq!(sol_mi.status, QpStatus::MaxIter);
+    assert_eq!(sol_mi.primal(), &[0.0, 0.0, 0.0]);
+    assert!(sol_mi.dual_eq().iter().all(|&v| v == 0.0));
+    assert!(sol_mi.dual_ineq().iter().all(|&v| v == 0.0));
+    assert!(sol_mi.dual_lb().iter().all(|&v| v == 0.0));
+    assert!(sol_mi.dual_ub().iter().all(|&v| v == 0.0));
 
     // Non-SPD NumericalError wipes `reused`.
     let h_bad = [1.0, 2.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 1.0];
@@ -568,13 +578,39 @@ fn synthetic_15dof_64ineq_uncertified_farkas_fails_closed_and_recovers() {
     };
     let settings = QpSettings::default();
     let mut solver = ProxQpSolver::new(N, MAX_QP_EQ, MAX_QP_INEQ).expect("create 15-DOF");
+
+    // Warm-start the 15-DOF solver with an Optimal solve first so prior iterates live
+    // inside `qp.results` immediately before hitting the uncertified Farkas edge.
+    let lb_bnd = [-1.0_f64; N];
+    let ub_bnd = [1.0_f64; N];
+    let healthy = QpProblemView {
+        a_eq: &[],
+        b_eq: &[],
+        lb: Some(&lb_bnd),
+        ub: Some(&ub_bnd),
+        ..edge
+    };
+    let warm = solver.solve(&healthy, &settings).expect("warmup 15-DOF");
+    assert_eq!(warm.status, QpStatus::Optimal);
+    assert!(warm.primal().iter().any(|&v| v.abs() > 1e-2));
+
     let sol = solver.solve(&edge, &settings).expect("edge ABI ok");
     assert_eq!(sol.status, QpStatus::NumericalError);
     assert_eq!(sol.backend_status, QpBackendStatus::PrimalInfeasible);
+    assert!(
+        sol.primal().iter().all(|&v| v == 0.0),
+        "uncertified Farkas NumericalError must zero primal x: {:?}",
+        sol.primal()
+    );
+    assert!(
+        sol.dual_eq().iter().all(|&v| v == 0.0)
+            && sol.dual_ineq().iter().all(|&v| v == 0.0)
+            && sol.dual_lb().iter().all(|&v| v == 0.0)
+            && sol.dual_ub().iter().all(|&v| v == 0.0),
+        "uncertified Farkas NumericalError must zero all duals"
+    );
 
     // Bounding x0, x1 to [-1, 1] makes the exact same system provably infeasible.
-    let lb_bnd = [-1.0_f64; N];
-    let ub_bnd = [1.0_f64; N];
     let bounded = QpProblemView {
         lb: Some(&lb_bnd),
         ub: Some(&ub_bnd),
@@ -582,15 +618,133 @@ fn synthetic_15dof_64ineq_uncertified_farkas_fails_closed_and_recovers() {
     };
     let bnd_sol = solver.solve(&bounded, &settings).expect("bounded");
     assert_eq!(bnd_sol.status, QpStatus::Infeasible);
+    assert!(
+        bnd_sol.primal().iter().all(|&v| v == 0.0),
+        "certified Infeasible must zero primal x"
+    );
+    assert!(verify_primal_infeasibility_certificate(
+        &bounded,
+        bnd_sol.dual_eq(),
+        bnd_sol.dual_ineq(),
+        bnd_sol.dual_lb(),
+        bnd_sol.dual_ub(),
+    )
+    .expect("farkas cert retained"));
 
     // Subsequent healthy 15-DOF solve must recover cleanly.
-    let healthy = QpProblemView {
-        a_eq: &[],
-        b_eq: &[],
-        ..bounded
-    };
     let rec = solver.solve(&healthy, &settings).expect("recovery");
     assert_eq!(rec.status, QpStatus::Optimal);
+}
+
+#[test]
+fn warm_start_consecutive_failures_scrub_primal_and_dual_outputs() {
+    let sdk = ControlSdk::connect().expect("connect");
+    let mut solver = sdk.create_proxqp_solver(1, 0, 2).expect("1D warm solver");
+    let settings = QpSettings::default();
+
+    // 1) Direct consecutive Optimal -> MaxIter(0) -> Optimal on warm-started 1D QP.
+    //    Call 1: min 0.5 x^2 - 2x s.t. x <= 1  -> Optimal (x = 1, dual_ineq = 1).
+    //    Call 2: min 0.5 x^2 + 3x s.t. x <= 1, max_iter = 0 -> MaxIter, MUST zero x & duals.
+    //    Call 3: min 0.5 x^2 + 3x s.t. x <= 1, max_iter = 100 -> Optimal (x = -3, dual = 0).
+    let p1 = QpProblemView {
+        n: 1,
+        h: &[1.0],
+        g: &[-2.0],
+        a_eq: &[],
+        b_eq: &[],
+        a_ineq: &[1.0],
+        u_ineq: &[1.0],
+        lb: None,
+        ub: None,
+    };
+    let p2 = QpProblemView { g: &[3.0], ..p1 };
+
+    let mut sol = QpSolution::default();
+    solver.solve_into(&p1, &settings, &mut sol).expect("call 1");
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert!((sol.primal()[0] - 1.0).abs() < 1e-7);
+    assert!((sol.dual_ineq()[0] - 1.0).abs() < 1e-6);
+
+    let s_zero = QpSettings {
+        max_iter: 0,
+        ..settings
+    };
+    solver
+        .solve_into(&p2, &s_zero, &mut sol)
+        .expect("call 2 ABI ok");
+    assert_eq!(sol.status, QpStatus::MaxIter);
+    assert_eq!(sol.backend_status, QpBackendStatus::MaxIterReached);
+    assert_eq!(sol.primal(), &[0.0], "MaxIter(0) must not leak Call 1 x");
+    assert_eq!(
+        sol.dual_ineq(),
+        &[0.0],
+        "MaxIter(0) must not leak Call 1 dual_ineq"
+    );
+    assert_eq!(sol.dual_lb(), &[0.0]);
+    assert_eq!(sol.dual_ub(), &[0.0]);
+
+    solver.solve_into(&p2, &settings, &mut sol).expect("call 3");
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert!((sol.primal()[0] - (-3.0)).abs() < 1e-7);
+    assert!(sol.dual_ineq()[0].abs() < 1e-6);
+
+    // 2) Direct consecutive Optimal -> KKT-rejected NumericalError -> Optimal on warm start.
+    solver.solve_into(&p1, &settings, &mut sol).expect("rewarm");
+    assert_eq!(sol.status, QpStatus::Optimal);
+    let s_kkt_reject = QpSettings {
+        eps_abs: 1e-1,
+        dual_tol: 1e-15,
+        ineq_tol: 1e-15,
+        ..settings
+    };
+    solver
+        .solve_into(&p2, &s_kkt_reject, &mut sol)
+        .expect("kkt reject ABI ok");
+    assert_eq!(sol.status, QpStatus::NumericalError);
+    assert_eq!(sol.primal(), &[0.0]);
+    assert_eq!(sol.dual_ineq(), &[0.0]);
+    assert_eq!(sol.dual_lb(), &[0.0]);
+    assert_eq!(sol.dual_ub(), &[0.0]);
+    assert!(sol.kkt.dual_stationarity_residual.is_finite());
+
+    solver
+        .solve_into(&p2, &settings, &mut sol)
+        .expect("recover after KKT reject");
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert!((sol.primal()[0] - (-3.0)).abs() < 1e-7);
+
+    // 3) Direct consecutive Optimal -> certified Infeasible -> Optimal on warm start.
+    solver
+        .solve_into(&p1, &settings, &mut sol)
+        .expect("rewarm before infeas");
+    assert_eq!(sol.status, QpStatus::Optimal);
+    let p_infeas = QpProblemView {
+        a_ineq: &[1.0, -1.0],
+        u_ineq: &[-1.0, -1.0],
+        lb: Some(&[-10.0]),
+        ub: Some(&[10.0]),
+        ..p1
+    };
+    solver
+        .solve_into(&p_infeas, &settings, &mut sol)
+        .expect("infeas ABI ok");
+    assert_eq!(sol.status, QpStatus::Infeasible);
+    assert_eq!(sol.primal(), &[0.0], "Infeasible must zero primal x");
+    assert!(sdk
+        .verify_primal_infeasibility_certificate(
+            &p_infeas,
+            sol.dual_eq(),
+            sol.dual_ineq(),
+            sol.dual_lb(),
+            sol.dual_ub(),
+        )
+        .expect("farkas cert"));
+
+    solver
+        .solve_into(&p2, &settings, &mut sol)
+        .expect("recover after infeas");
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert!((sol.primal()[0] - (-3.0)).abs() < 1e-7);
 }
 
 #[test]

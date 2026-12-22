@@ -5,8 +5,17 @@
 //! [`alloc_check_is_enabled`] returns `false` and all counter/probe calls fail
 //! closed with [`crate::Status::Unsupported`].
 
-use crate::error::{check_status, Result};
+use crate::error::{check_status, Error, Result, Status};
 use crate::ffi;
+use crate::handshake::{ensure_control_profile_handshake, ALLOC_CHECK_ENABLED};
+
+#[inline]
+fn ensure_alloc_check_enabled(context: &'static str) -> Result<()> {
+    if !ALLOC_CHECK_ENABLED {
+        return Err(Error::new(Status::Unsupported, context));
+    }
+    ensure_control_profile_handshake()
+}
 
 /// Snapshot of C++ `operator new` / `operator delete` and Eigen `EIGEN_NO_MALLOC`
 /// instrumentation counters.
@@ -49,6 +58,7 @@ pub fn alloc_check_is_enabled() -> bool {
 /// `SolveAllocScope` kernels (useful when counting companion C++ libraries linked
 /// against Gobot's single global allocator owner).
 pub fn set_thread_alloc_counting(enabled: bool) -> Result<()> {
+    ensure_alloc_check_enabled("gobot_alloc_check_set_thread_enabled")?;
     // SAFETY: pure C setter with boolean 0/1 argument.
     let status = unsafe { ffi::gobot_alloc_check_set_thread_enabled(u32::from(enabled)) };
     check_status(status, "gobot_alloc_check_set_thread_enabled")
@@ -56,6 +66,7 @@ pub fn set_thread_alloc_counting(enabled: bool) -> Result<()> {
 
 /// Resets the calling thread's C++ `operator new`/`delete` and Eigen counters.
 pub fn reset_thread_alloc_counts() -> Result<()> {
+    ensure_alloc_check_enabled("gobot_alloc_check_reset_thread")?;
     // SAFETY: pure C reset call with no pointers.
     let status = unsafe { ffi::gobot_alloc_check_reset_thread() };
     check_status(status, "gobot_alloc_check_reset_thread")
@@ -63,6 +74,7 @@ pub fn reset_thread_alloc_counts() -> Result<()> {
 
 /// Reads the calling thread's C++ `operator new`/`delete` and Eigen counters.
 pub fn thread_alloc_counts() -> Result<AllocCounts> {
+    ensure_alloc_check_enabled("gobot_alloc_check_get_thread")?;
     let mut raw = ffi::GobotAllocCounts::default();
     // SAFETY: `raw` is initialized with matching `struct_size`.
     let status = unsafe { ffi::gobot_alloc_check_get_thread(&mut raw) };
@@ -72,6 +84,7 @@ pub fn thread_alloc_counts() -> Result<AllocCounts> {
 
 /// Enables or disables process-wide atomic C++ `operator new`/`delete` and Eigen counting.
 pub fn set_global_alloc_counting(enabled: bool) -> Result<()> {
+    ensure_alloc_check_enabled("gobot_alloc_check_set_global_enabled")?;
     // SAFETY: pure C atomic setter with 0/1 argument.
     let status = unsafe { ffi::gobot_alloc_check_set_global_enabled(u32::from(enabled)) };
     check_status(status, "gobot_alloc_check_set_global_enabled")
@@ -79,6 +92,7 @@ pub fn set_global_alloc_counting(enabled: bool) -> Result<()> {
 
 /// Resets process-wide atomic C++ `operator new`/`delete` and Eigen counters.
 pub fn reset_global_alloc_counts() -> Result<()> {
+    ensure_alloc_check_enabled("gobot_alloc_check_reset_global")?;
     // SAFETY: pure C atomic reset call.
     let status = unsafe { ffi::gobot_alloc_check_reset_global() };
     check_status(status, "gobot_alloc_check_reset_global")
@@ -86,6 +100,7 @@ pub fn reset_global_alloc_counts() -> Result<()> {
 
 /// Reads process-wide atomic C++ `operator new`/`delete` and Eigen counters.
 pub fn global_alloc_counts() -> Result<AllocCounts> {
+    ensure_alloc_check_enabled("gobot_alloc_check_get_global")?;
     let mut raw = ffi::GobotAllocCounts::default();
     // SAFETY: `raw` is initialized with matching `struct_size`.
     let status = unsafe { ffi::gobot_alloc_check_get_global(&mut raw) };
@@ -95,6 +110,7 @@ pub fn global_alloc_counts() -> Result<AllocCounts> {
 
 /// Positive-control probe: intentionally allocates an `Eigen::VectorXd` inside `SolveAllocScope`.
 pub fn probe_trigger_eigen_alloc() -> Result<f64> {
+    ensure_alloc_check_enabled("gobot_alloc_check_probe_eigen")?;
     let mut out = 0.0_f64;
     // SAFETY: valid non-null stack output pointer.
     let status = unsafe { ffi::gobot_alloc_check_probe_eigen(&mut out) };
@@ -104,6 +120,7 @@ pub fn probe_trigger_eigen_alloc() -> Result<f64> {
 
 /// Positive-control probe: intentionally allocates/frees scalar and array via C++ `new`/`delete`.
 pub fn probe_trigger_cpp_new_alloc() -> Result<f64> {
+    ensure_alloc_check_enabled("gobot_alloc_check_probe_cpp_new")?;
     let mut out = 0.0_f64;
     // SAFETY: valid non-null stack output pointer.
     let status = unsafe { ffi::gobot_alloc_check_probe_cpp_new(&mut out) };
@@ -113,6 +130,7 @@ pub fn probe_trigger_cpp_new_alloc() -> Result<f64> {
 
 /// Positive-control probe: intentionally allocates/frees aligned storage via `std::align_val_t`.
 pub fn probe_trigger_cpp_new_aligned_alloc(align_bytes: usize) -> Result<f64> {
+    ensure_alloc_check_enabled("gobot_alloc_check_probe_cpp_new_aligned")?;
     let mut out = 0.0_f64;
     // SAFETY: valid non-null stack output pointer.
     let status =
@@ -123,6 +141,7 @@ pub fn probe_trigger_cpp_new_aligned_alloc(align_bytes: usize) -> Result<f64> {
 
 /// Positive-control probe: intentionally allocates/frees via `new (std::nothrow)`.
 pub fn probe_trigger_cpp_new_nothrow_alloc() -> Result<f64> {
+    ensure_alloc_check_enabled("gobot_alloc_check_probe_cpp_new_nothrow")?;
     let mut out = 0.0_f64;
     // SAFETY: valid non-null stack output pointer.
     let status = unsafe { ffi::gobot_alloc_check_probe_cpp_new_nothrow(&mut out) };

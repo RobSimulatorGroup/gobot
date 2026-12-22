@@ -7,6 +7,7 @@ publish = false
 [features]
 default = []
 shared = ["gobot/shared"]
+alloc-check = ["gobot/alloc-check"]
 
 [dependencies]
 pure_core = { path = "../pure_core" }

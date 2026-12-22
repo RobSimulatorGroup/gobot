@@ -598,6 +598,7 @@ const char* gobot_status_string(gobot_status_t s) {{
         case GOBOT_STATUS_ABI_MISMATCH: return "ABI_MISMATCH";
         case GOBOT_STATUS_FEATURE_MISMATCH: return "FEATURE_MISMATCH";
         case GOBOT_STATUS_FP_ENV_ERROR: return "FP_ENV_ERROR";
+        case GOBOT_STATUS_UNSUPPORTED: return "UNSUPPORTED";
         default: return "OTHER";
     }}
 }}
@@ -743,9 +744,12 @@ def verify_rust_sdk_and_external_consumer(
     build_type: str,
     static_lib_dir: Path,
     shared_lib_dir: Path,
+    static_alloc_lib_dir: Path,
     shared_alloc_lib_dir: Path,
     tmp_root: Path,
     require_rust: bool,
+    with_clarabel: bool = False,
+    clarabel_offline: bool = False,
 ) -> None:
     cargo_bin = shutil.which("cargo")
     if not cargo_bin:
@@ -922,6 +926,59 @@ def verify_rust_sdk_and_external_consumer(
     if not any("libgobot" in lib.lower() for lib in needed_c):
         raise AssertionError(f"Shared Rust consumer must link dynamic libgobot: {needed_c}")
 
+    # 7b. Bidirectional prebuilt STATIC ALLOC_CHECK mismatch guards (all public entry points).
+    #     - default crate (alloc-check OFF) + prebuilt static ALLOC_CHECK=ON -> FeatureMismatch / Unsupported probes.
+    #     - alloc-check crate (alloc-check ON) + prebuilt static ALLOC_CHECK=OFF -> FeatureMismatch on all APIs.
+    env_st_ac_off_on = base_env.copy()
+    env_st_ac_off_on["CARGO_TARGET_DIR"] = str(tmp_root / "ext-target-neg-static-ac-off-on")
+    env_st_ac_off_on["GOBOT_LIB_DIR"] = str(static_alloc_lib_dir)
+    run(
+        [
+            cargo_bin,
+            "build",
+            "--manifest-path",
+            str(ext_manifest),
+            "-p",
+            "robot_adapter",
+            "--release",
+        ],
+        env=env_st_ac_off_on,
+    )
+    bin_st_ac_off_on = (
+        Path(env_st_ac_off_on["CARGO_TARGET_DIR"]) / "release" / "robot_adapter"
+    )
+    out_st_ac_off_on = run(
+        [str(bin_st_ac_off_on), "--expect-handshake-fail", "feature"],
+        env=base_env,
+    )
+    print(f"  [guard-3c-static-off-vs-on] {out_st_ac_off_on.strip()}")
+
+    env_st_ac_on_off = base_env.copy()
+    env_st_ac_on_off["CARGO_TARGET_DIR"] = str(tmp_root / "ext-target-neg-static-ac-on-off")
+    env_st_ac_on_off["GOBOT_LIB_DIR"] = str(static_lib_dir)
+    run(
+        [
+            cargo_bin,
+            "build",
+            "--manifest-path",
+            str(ext_manifest),
+            "-p",
+            "robot_adapter",
+            "--release",
+            "--features",
+            "alloc-check",
+        ],
+        env=env_st_ac_on_off,
+    )
+    bin_st_ac_on_off = (
+        Path(env_st_ac_on_off["CARGO_TARGET_DIR"]) / "release" / "robot_adapter"
+    )
+    out_st_ac_on_off = run(
+        [str(bin_st_ac_on_off), "--expect-handshake-fail", "feature"],
+        env=base_env,
+    )
+    print(f"  [guard-3d-static-on-vs-off] {out_st_ac_on_off.strip()}")
+
     # 8. Linux 3-layer negative guard proofs (ADR 0062 §2).
     if system_name == "Linux":
         print("\n=== Verifying 3-layer Rust shared-library guards (negative controls) ===", flush=True)
@@ -1047,7 +1104,8 @@ def verify_rust_sdk_and_external_consumer(
         out_abi = run([str(bin_abi_mm), "--expect-handshake-fail", "abi"], env=base_env)
         print(f"  [guard-3b-abi-mismatch] {out_abi.strip()}")
 
-        # Guard #3c proof: default Rust consumer rejects prebuilt ALLOC_CHECK=ON shared lib.
+        # Guard #3c-shared proof: default Rust consumer rejects prebuilt ALLOC_CHECK=ON shared lib
+        # across every public compute and alloc-check entry point.
         env_ac_mm = base_env.copy()
         env_ac_mm["CARGO_TARGET_DIR"] = str(tmp_root / "ext-target-neg-alloc-check")
         env_ac_mm["GOBOT_LIB_DIR"] = str(shared_alloc_lib_dir)
@@ -1067,9 +1125,58 @@ def verify_rust_sdk_and_external_consumer(
         )
         bin_ac_mm = Path(env_ac_mm["CARGO_TARGET_DIR"]) / "release" / "robot_adapter"
         out_ac = run([str(bin_ac_mm), "--expect-handshake-fail", "feature"], env=base_env)
-        print(f"  [guard-3c-alloc-check-mismatch] {out_ac.strip()}")
+        print(f"  [guard-3c-shared-off-vs-on] {out_ac.strip()}")
 
-    print("[OK] Rust SDK crate + external Cargo consumer + all 3 dynamic guards passed.")
+        # Guard #3d-shared proof: alloc-check Rust consumer rejects prebuilt ALLOC_CHECK=OFF shared lib
+        # across every public compute and alloc-check entry point.
+        env_ac_on_off = base_env.copy()
+        env_ac_on_off["CARGO_TARGET_DIR"] = str(tmp_root / "ext-target-neg-shared-ac-on-off")
+        env_ac_on_off["GOBOT_LIB_DIR"] = str(shared_lib_dir)
+        run(
+            [
+                cargo_bin,
+                "build",
+                "--manifest-path",
+                str(ext_manifest),
+                "-p",
+                "robot_adapter",
+                "--release",
+                "--features",
+                "shared,alloc-check",
+            ],
+            env=env_ac_on_off,
+        )
+        bin_ac_on_off = Path(env_ac_on_off["CARGO_TARGET_DIR"]) / "release" / "robot_adapter"
+        out_ac_on_off = run(
+            [str(bin_ac_on_off), "--expect-handshake-fail", "feature"],
+            env=base_env,
+        )
+        print(f"  [guard-3d-shared-on-vs-off] {out_ac_on_off.strip()}")
+
+    if with_clarabel:
+        print("\n=== Verifying isolated Clarabel 0.11.1 QP cross-validation ===", flush=True)
+        clarabel_manifest = repo_root / "tests" / "control" / "clarabel_cross_check" / "Cargo.toml"
+        env_cl = base_env.copy()
+        env_cl["CARGO_TARGET_DIR"] = str(tmp_root / "clarabel-target")
+        env_cl["GOBOT_LIB_DIR"] = str(static_lib_dir)
+        cl_cmd = [
+            cargo_bin,
+            "test",
+            "--manifest-path",
+            str(clarabel_manifest),
+            "--release",
+            "--locked",
+        ]
+        if clarabel_offline:
+            cl_cmd.append("--offline")
+        cl_cmd.extend(["--", "--nocapture"])
+        cl_out = run(cl_cmd, env=env_cl)
+        for line in cl_out.splitlines():
+            if line.startswith("[") or line.startswith("test result:"):
+                print(f"  {line}")
+        print("[OK] Isolated Clarabel 0.11.1 QP cross-validation passed.")
+
+    print("[OK] Rust SDK crate + external Cargo consumer + all bidirectional static/shared guards passed.")
 
 
 def main() -> int:
@@ -1080,6 +1187,16 @@ def main() -> int:
     parser.add_argument("--build-type", default="Release", help="CMake build type")
     parser.add_argument("--require-rust", action="store_true", help="Fail if `cargo` is unavailable")
     parser.add_argument("--skip-rust", action="store_true", help="Skip Rust SDK verification")
+    parser.add_argument(
+        "--with-clarabel",
+        action="store_true",
+        help="Also run the isolated Clarabel 0.11.1 QP cross-validation crate",
+    )
+    parser.add_argument(
+        "--clarabel-offline",
+        action="store_true",
+        help="Pass --offline to Cargo when running --with-clarabel",
+    )
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parents[1]
@@ -1119,7 +1236,7 @@ def main() -> int:
             shared=True,
             tmp_root=tmp_root,
         )
-        verify_alloc_check_mode(
+        static_alloc_lib_dir = verify_alloc_check_mode(
             repo_root=repo_root,
             cmake_bin=args.cmake,
             ctest_bin=args.ctest,
@@ -1145,9 +1262,12 @@ def main() -> int:
                 build_type=args.build_type,
                 static_lib_dir=static_lib_dir,
                 shared_lib_dir=shared_lib_dir,
+                static_alloc_lib_dir=static_alloc_lib_dir,
                 shared_alloc_lib_dir=shared_alloc_lib_dir,
                 tmp_root=tmp_root,
                 require_rust=args.require_rust,
+                with_clarabel=args.with_clarabel,
+                clarabel_offline=args.clarabel_offline,
             )
 
     print("\nALL GOBOT CONTROL SDK M1.1–M1.3 CHECKS PASSED.")

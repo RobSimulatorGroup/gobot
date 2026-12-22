@@ -11,6 +11,7 @@ use core::ptr::{null, null_mut, NonNull};
 
 use crate::error::{check_status, Error, Result, Status};
 use crate::ffi;
+use crate::handshake::ensure_control_profile_handshake;
 use crate::ControlSdk;
 
 /// Maximum decision variables (`1 <= n <= MAX_QP_VARS`).
@@ -316,13 +317,15 @@ impl QpKktMetrics {
     }
 
     /// Checks whether all KKT metrics are finite and satisfy `settings` tolerances
-    /// using Gobot's C++ certifier (with active-thread IEEE-754 FP guard).
+    /// using Gobot's C++ certifier (enforcing the mandatory compile-time handshake
+    /// and active-thread IEEE-754 FP guard).
     pub fn satisfies_optimal(
         &self,
         problem: &QpProblemView<'_>,
         x: &[f64],
         settings: &QpSettings,
     ) -> Result<bool> {
+        ensure_control_profile_handshake()?;
         let raw_kkt = self.to_raw();
         let raw_prob = problem.to_raw("gobot_qp_kkt_satisfies_optimal")?;
         let raw_set = settings.to_raw("gobot_qp_kkt_satisfies_optimal")?;
@@ -434,6 +437,7 @@ pub fn validate_qp(
     problem: &QpProblemView<'_>,
     settings: &QpSettings,
 ) -> Result<core::result::Result<(), QpStatus>> {
+    ensure_control_profile_handshake()?;
     let raw_prob = problem.to_raw("gobot_qp_validate")?;
     let raw_set = settings.to_raw("gobot_qp_validate")?;
     let mut is_valid = 0u32;
@@ -458,6 +462,7 @@ pub fn evaluate_kkt(
     dual_lb: &[f64],
     dual_ub: &[f64],
 ) -> Result<QpKktMetrics> {
+    ensure_control_profile_handshake()?;
     let raw_prob = problem.to_raw("gobot_qp_evaluate_kkt")?;
     let raw_duals = ffi::GobotQpDualView {
         struct_size: size_of::<ffi::GobotQpDualView>() as u32,
@@ -497,6 +502,7 @@ pub fn verify_primal_infeasibility_certificate(
     dual_lb: &[f64],
     dual_ub: &[f64],
 ) -> Result<bool> {
+    ensure_control_profile_handshake()?;
     let raw_prob = problem.to_raw("gobot_qp_verify_farkas")?;
     let raw_duals = ffi::GobotQpDualView {
         struct_size: size_of::<ffi::GobotQpDualView>() as u32,
@@ -654,8 +660,12 @@ impl ProxQpSolver {
     ///
     /// - Returns `Err(Error)` on ABI, dimension, capacity, or executing-thread
     ///   IEEE-754 FP environment errors (`Status::FpEnvError`).
-    /// - Returns `Ok(QpSolution)` for all mathematically evaluated outcomes
-    ///   (`Optimal`, `Infeasible`, `MaxIter`, `NumericalError`).
+    /// - Returns `Ok(QpSolution)` for all mathematically evaluated outcomes with
+    ///   strict failure output hygiene:
+    ///   - `Optimal`: certified `primal()` and `dual_*()` plus diagnostics.
+    ///   - `Infeasible`: `primal()` zeroed; certified Farkas `dual_*()` and diagnostics retained.
+    ///   - `MaxIter` / `NumericalError`: both `primal()` and `dual_*()` zeroed (never leaks
+    ///     prior warm-start iterates or uncertified duals); diagnostics retained.
     pub fn solve(
         &mut self,
         problem: &QpProblemView<'_>,

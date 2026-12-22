@@ -199,6 +199,17 @@ using proxsuite::proxqp::dense::VecRef;
     }
 }
 
+void ScrubPrimal(gobot_qp_solution_t* out_solution) noexcept {
+    std::memset(out_solution->x, 0, sizeof(out_solution->x));
+}
+
+void ScrubDuals(gobot_qp_solution_t* out_solution) noexcept {
+    std::memset(out_solution->dual_eq, 0, sizeof(out_solution->dual_eq));
+    std::memset(out_solution->dual_ineq, 0, sizeof(out_solution->dual_ineq));
+    std::memset(out_solution->dual_lb, 0, sizeof(out_solution->dual_lb));
+    std::memset(out_solution->dual_ub, 0, sizeof(out_solution->dual_ub));
+}
+
 void ScrubSolutionFresh(gobot_qp_solution_t* out_solution,
                         std::uint32_t n,
                         std::uint32_t m_eq,
@@ -627,6 +638,8 @@ gobot_status_t gobot_qp_solver_solve(gobot_qp_solver_t* solver,
                 solver->last_m_ineq = m_ineq;
             } else {
                 solver->reset_state();
+                ScrubPrimal(out_solution);
+                ScrubDuals(out_solution);
                 out_solution->qp_status = GOBOT_QP_STATUS_NUMERICAL_ERROR;
             }
         } else if (raw_mapped == GOBOT_QP_STATUS_INFEASIBLE) {
@@ -636,15 +649,22 @@ gobot_status_t gobot_qp_solver_solve(gobot_qp_solver_t* solver,
                                                                  out_solution->dual_ineq,
                                                                  out_solution->dual_lb,
                                                                  out_solution->dual_ub)) {
+                ScrubPrimal(out_solution);
                 out_solution->qp_status = GOBOT_QP_STATUS_INFEASIBLE;
             } else {
+                ScrubPrimal(out_solution);
+                ScrubDuals(out_solution);
                 out_solution->qp_status = GOBOT_QP_STATUS_NUMERICAL_ERROR;
             }
         } else if (raw_mapped == GOBOT_QP_STATUS_MAX_ITER) {
             solver->reset_state();
+            ScrubPrimal(out_solution);
+            ScrubDuals(out_solution);
             out_solution->qp_status = GOBOT_QP_STATUS_MAX_ITER;
         } else {
             solver->reset_state();
+            ScrubPrimal(out_solution);
+            ScrubDuals(out_solution);
             out_solution->qp_status = GOBOT_QP_STATUS_NUMERICAL_ERROR;
         }
 
