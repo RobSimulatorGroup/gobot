@@ -1,10 +1,10 @@
-# Standalone Gobot `control` SDK profile (M1.1).
+# Standalone Gobot `control` SDK profile (M1.1–M1.3).
 #
 # Short-circuits the root CMakeLists.txt before Linux-only checks, system Eigen3
 # discovery, Python, MuJoCo, Assimp, OpenUSD, EGL, SDL2, ImGui, and GPU blocks so
-# both Linux and macOS build a clean, self-contained IEEE-754 f64 control SDK
-# (`libgobot.a` by default, or `libgobot.so` / `libgobot.dylib`) with zero
-# initialized submodules and zero ambient system Eigen fallbacks.
+# Linux (and future macOS) builds a clean, self-contained IEEE-754 f64 control
+# SDK (`libgobot.a` by default, or `libgobot.so` / `libgobot.dylib`) with zero
+# initialized submodules and zero ambient system Eigen/ProxSuite fallbacks.
 
 if(PROJECT_SOURCE_DIR STREQUAL PROJECT_BINARY_DIR)
     message(FATAL_ERROR
@@ -19,17 +19,10 @@ option(GOB_CONTROL_BUILD_SHARED
        "Build libgobot as a shared library under GOB_BUILD_PROFILE=control (default OFF -> static libgobot.a)"
        OFF)
 option(GOB_CONTROL_ALLOC_CHECK
-       "Reserved for M1.3 opt-in allocation instrumentation (unsupported in M1.1; fails closed if ON)"
+       "Enable opt-in C++ operator new/delete and Eigen EIGEN_NO_MALLOC instrumentation (default OFF)"
        OFF)
 set(GOB_VERSION_COMMIT "" CACHE STRING
     "Git commit or build identifier embedded in Gobot version output")
-
-if(GOB_CONTROL_ALLOC_CHECK)
-    message(FATAL_ERROR
-        "GOB_CONTROL_ALLOC_CHECK=ON is not yet implemented in M1.1. "
-        "Real C++/Eigen allocation instrumentation and positive-control probes land in M1.3; "
-        "do not advertise GOBOT_FEATURE_ALLOC_CHECK without an active detector.")
-endif()
 
 # Reject global fast-math / FP-contraction flags before compiling or linking.
 # On GCC/Clang, passing `-ffast-math` or `-Ofast` to the shared-library link
@@ -112,6 +105,47 @@ add_library(gobot_vendored_eigen INTERFACE)
 target_include_directories(gobot_vendored_eigen BEFORE INTERFACE "${GOBOT_VENDORED_EIGEN_DIR}")
 target_compile_definitions(gobot_vendored_eigen INTERFACE EIGEN_MPL2_ONLY)
 
+# Pinned vendored ProxSuite v0.8.4 headers (BSD-2-Clause, private to gobot_core).
+set(GOBOT_VENDORED_PROXSUITE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/proxsuite")
+if(NOT EXISTS "${GOBOT_VENDORED_PROXSUITE_DIR}/include/proxsuite/proxqp/dense/dense.hpp")
+    message(FATAL_ERROR
+        "Missing pinned vendored ProxSuite v0.8.4 headers under '${GOBOT_VENDORED_PROXSUITE_DIR}'.")
+endif()
+foreach(GOBOT_PROXSUITE_META IN ITEMS
+        "${GOBOT_VENDORED_PROXSUITE_DIR}/LICENSE"
+        "${GOBOT_VENDORED_PROXSUITE_DIR}/PROVENANCE.md")
+    if(NOT EXISTS "${GOBOT_PROXSUITE_META}")
+        message(FATAL_ERROR
+            "Missing ProxSuite provenance/license file: '${GOBOT_PROXSUITE_META}'.")
+    endif()
+endforeach()
+
+set(GOBOT_GENERATED_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/include")
+file(MAKE_DIRECTORY "${GOBOT_GENERATED_INCLUDE_DIR}/proxsuite")
+file(WRITE "${GOBOT_GENERATED_INCLUDE_DIR}/proxsuite/config.hpp"
+"#ifndef PROXSUITE_CONFIG_HH
+#define PROXSUITE_CONFIG_HH
+#define PROXSUITE_VERSION \"0.8.4\"
+#define PROXSUITE_MAJOR_VERSION 0
+#define PROXSUITE_MINOR_VERSION 8
+#define PROXSUITE_PATCH_VERSION 4
+#define PROXSUITE_VERSION_AT_LEAST(major, minor, patch) \\
+  (PROXSUITE_MAJOR_VERSION > (major) || \\
+   (PROXSUITE_MAJOR_VERSION == (major) && \\
+    (PROXSUITE_MINOR_VERSION > (minor) || \\
+     (PROXSUITE_MINOR_VERSION == (minor) && PROXSUITE_PATCH_VERSION >= (patch)))))
+#define PROXSUITE_DLLAPI
+#define PROXSUITE_LOCAL
+#endif
+")
+
+add_library(gobot_vendored_proxsuite INTERFACE)
+target_include_directories(gobot_vendored_proxsuite
+    BEFORE INTERFACE
+        "${GOBOT_GENERATED_INCLUDE_DIR}"
+        "${GOBOT_VENDORED_PROXSUITE_DIR}/include"
+)
+
 if(GOB_CONTROL_BUILD_SHARED OR BUILD_SHARED_LIBS)
     set(GOBOT_CONTROL_IS_SHARED ON)
     set(GOBOT_CONTROL_IS_SHARED_BOOL "TRUE")
@@ -123,9 +157,13 @@ else()
 endif()
 
 # Internal pure-C++ control core target (testable without linking the full Engine).
-add_library(gobot_core OBJECT
+set(GOBOT_CORE_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/control/alloc_check.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/control/control_sdk.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/control/qp_certifier.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/control/qp_proxqp.cpp"
 )
+add_library(gobot_core OBJECT ${GOBOT_CORE_SOURCES})
 
 target_compile_features(gobot_core PRIVATE cxx_std_20)
 set_target_properties(gobot_core
@@ -143,11 +181,14 @@ target_include_directories(gobot_core
     BEFORE PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${GOBOT_VENDORED_EIGEN_DIR}"
+        "${GOBOT_GENERATED_INCLUDE_DIR}"
+        "${GOBOT_VENDORED_PROXSUITE_DIR}/include"
 )
 
 target_link_libraries(gobot_core
     PRIVATE
         gobot_vendored_eigen
+        gobot_vendored_proxsuite
 )
 
 target_compile_definitions(gobot_core
@@ -160,6 +201,19 @@ target_compile_definitions(gobot_core
         GOBOT_CONTROL_VERSION_COMMIT="${GOB_VERSION_COMMIT}"
 )
 
+if(GOB_CONTROL_ALLOC_CHECK)
+    target_compile_definitions(gobot_core
+        PRIVATE
+            GOBOT_CONTROL_ALLOC_CHECK=1
+            EIGEN_NO_MALLOC
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+        target_compile_options(gobot_core PRIVATE -UNDEBUG)
+    elseif(MSVC)
+        target_compile_options(gobot_core PRIVATE /UNDEBUG)
+    endif()
+endif()
+
 if(GOBOT_CONTROL_IS_SHARED)
     target_compile_definitions(gobot_core
         PRIVATE
@@ -171,21 +225,46 @@ endif()
 # Precision IEEE-754 f64 discipline (ADR 0062 §3):
 # - Forbid implicit FMA contraction (-ffp-contract=off) and fast-math reassociation.
 # - Preserve explicit std::fma() calls inside precision numerical algorithms.
+# - Keep control_sdk.cpp and qp_certifier.cpp strictly `-fno-exceptions`; enable
+#   exceptions ONLY on `qp_proxqp.cpp` (ProxSuite v0.8.4 internal constructors)
+#   and on `alloc_check.cpp` when `GOB_CONTROL_ALLOC_CHECK=ON` (`std::bad_alloc`),
+#   with `try/catch(...)` barriers at every `extern "C"` boundary so zero
+#   exceptions ever cross the C ABI.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(gobot_core
         PRIVATE
             -ffp-contract=off
             -fno-fast-math
             -fno-unsafe-math-optimizations
-            -fno-exceptions
             -Wall
             -Wextra
             -Wpedantic
     )
+    set_source_files_properties(
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/control/control_sdk.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/control/qp_certifier.cpp"
+        PROPERTIES COMPILE_OPTIONS "-fno-exceptions"
+    )
+    set_source_files_properties(
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/control/qp_proxqp.cpp"
+        PROPERTIES COMPILE_OPTIONS "-fexceptions;-Wno-maybe-uninitialized"
+    )
+    if(GOB_CONTROL_ALLOC_CHECK)
+        set_source_files_properties(
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/control/alloc_check.cpp"
+            PROPERTIES COMPILE_OPTIONS "-fexceptions"
+        )
+    else()
+        set_source_files_properties(
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/control/alloc_check.cpp"
+            PROPERTIES COMPILE_OPTIONS "-fno-exceptions"
+        )
+    endif()
 elseif(MSVC)
     target_compile_options(gobot_core
         PRIVATE
             /fp:precise
+            /EHsc
             /W4
     )
 endif()
@@ -235,13 +314,19 @@ if(GOBOT_CONTROL_IS_SHARED)
                 MACOSX_RPATH ON
                 INSTALL_NAME_DIR "@rpath"
         )
+        target_link_options(gobot PRIVATE -Wl,-exported_symbol,_gobot_*)
     elseif(UNIX)
         set_target_properties(gobot
             PROPERTIES
                 INSTALL_RPATH "$ORIGIN"
+                LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/gobot_control.version"
         )
         if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-            target_link_options(gobot PRIVATE -Wl,--no-undefined)
+            target_link_options(gobot
+                PRIVATE
+                    -Wl,--no-undefined
+                    "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/gobot_control.version"
+            )
         endif()
     endif()
 else()
@@ -306,8 +391,14 @@ install(FILES
     DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/gobot/eigen"
 )
 
+install(FILES
+    "${GOBOT_VENDORED_PROXSUITE_DIR}/LICENSE"
+    "${GOBOT_VENDORED_PROXSUITE_DIR}/PROVENANCE.md"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/gobot/proxsuite"
+)
+
 message(STATUS
-    "Configured Gobot standalone control SDK (${GOBOT_CONTROL_LIB_TYPE}, pinned Eigen 3.4.0, f64 + -ffp-contract=off)")
+    "Configured Gobot standalone control SDK (${GOBOT_CONTROL_LIB_TYPE}, pinned Eigen 3.4.0 + ProxSuite 0.8.4, f64 + -ffp-contract=off, ALLOC_CHECK=${GOB_CONTROL_ALLOC_CHECK})")
 
 if(GOB_BUILD_TESTS)
     enable_testing()

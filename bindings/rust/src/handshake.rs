@@ -3,9 +3,12 @@ use core::fmt;
 use core::hint::black_box;
 use core::mem::size_of;
 use core::ops::{BitAnd, BitOr};
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::error::{check_status, Error, Result, Status};
 use crate::ffi;
+
+static CONTROL_HANDSHAKE_VERIFIED: AtomicU8 = AtomicU8::new(0);
 
 /// Compiled C ABI major version expected by this crate.
 pub const ABI_MAJOR: u32 = ffi::GOBOT_CONTROL_ABI_MAJOR;
@@ -26,6 +29,16 @@ pub const LINK_MODE: LinkMode = LinkMode::Shared;
 /// Compile-time link mode active in this build of the `gobot` crate.
 #[cfg(not(gobot_link_shared))]
 pub const LINK_MODE: LinkMode = LinkMode::Static;
+
+/// Whether the opt-in C++/Eigen allocation instrumentation (`alloc-check`) is
+/// enabled in this build of the `gobot` crate.
+#[cfg(gobot_alloc_check)]
+pub const ALLOC_CHECK_ENABLED: bool = true;
+
+/// Whether the opt-in C++/Eigen allocation instrumentation (`alloc-check`) is
+/// enabled in this build of the `gobot` crate.
+#[cfg(not(gobot_alloc_check))]
+pub const ALLOC_CHECK_ENABLED: bool = false;
 
 /// Bitmask of native build features reported by `gobot_build_features_mask()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -138,9 +151,10 @@ pub struct HandshakeRequirements {
 }
 
 impl HandshakeRequirements {
-    /// Strict `control`-profile handshake matching the crate's compiled `LINK_MODE`:
-    /// requires `CONTROL_F64`, forbids `MUJOCO | RENDERING | PYTHON | CUDA | EDITOR`,
-    /// and enforces `SHARED_LIB` matches static vs. shared linkage.
+    /// Strict `control`-profile handshake matching the crate's compiled `LINK_MODE`
+    /// and `ALLOC_CHECK_ENABLED`: requires `CONTROL_F64`, forbids
+    /// `MUJOCO | RENDERING | PYTHON | CUDA | EDITOR`, enforces `SHARED_LIB` matches
+    /// static vs. shared linkage, and enforces `ALLOC_CHECK` matches instrumentation.
     #[inline]
     pub const fn control_profile() -> Self {
         let base_forbidden = Features::MUJOCO
@@ -149,7 +163,7 @@ impl HandshakeRequirements {
             .union(Features::CUDA)
             .union(Features::EDITOR);
 
-        let (required_features, forbidden_features) = match LINK_MODE {
+        let (mut required_features, mut forbidden_features) = match LINK_MODE {
             LinkMode::Shared => (
                 Features::CONTROL_F64.union(Features::SHARED_LIB),
                 base_forbidden,
@@ -159,6 +173,12 @@ impl HandshakeRequirements {
                 base_forbidden.union(Features::SHARED_LIB),
             ),
         };
+
+        if ALLOC_CHECK_ENABLED {
+            required_features = required_features.union(Features::ALLOC_CHECK);
+        } else {
+            forbidden_features = forbidden_features.union(Features::ALLOC_CHECK);
+        }
 
         Self {
             expected_abi_major: ABI_MAJOR,
@@ -230,6 +250,10 @@ pub fn build_info() -> Result<BuildInfo> {
 }
 
 /// Executes the mandatory ABI and build-feature handshake against `libgobot`.
+///
+/// This is a low-level diagnostic verifier that checks the exact requirements passed in
+/// `req` without applying any implicit floor; application code should use
+/// [`crate::ControlSdk::connect`] or [`crate::ControlSdk::connect_with`].
 pub fn verify_handshake(req: &HandshakeRequirements) -> Result<BuildInfo> {
     let raw_req = ffi::GobotHandshakeRequirements {
         struct_size: size_of::<ffi::GobotHandshakeRequirements>() as u32,
@@ -246,9 +270,26 @@ pub fn verify_handshake(req: &HandshakeRequirements) -> Result<BuildInfo> {
     Ok(BuildInfo::from(raw_info))
 }
 
-/// Evaluates explicit `std::fma(a, b, c)` and uncontracted `(a * b) + c` inside
-/// Gobot's `-ffp-contract=off` translation unit.
-pub fn fma_probe(a: f64, b: f64, c: f64) -> Result<FmaProbeResult> {
+/// Enforces the mandatory compile-time `control`-profile ABI and build-feature handshake
+/// (`HandshakeRequirements::control_profile()`), caching a verified pass for the lifetime
+/// of the process (native ABI version and build features are immutable binary constants).
+///
+/// - Zero heap allocations on both cold and fast paths.
+/// - Failures are never cached.
+/// - Does **not** cache executing-thread IEEE-754 FP environment checks, which remain
+///   per-call in native code and [`verify_fp_environment`].
+#[inline]
+pub(crate) fn ensure_control_profile_handshake() -> Result<()> {
+    if CONTROL_HANDSHAKE_VERIFIED.load(Ordering::Acquire) == 1 {
+        return Ok(());
+    }
+    verify_handshake(&HandshakeRequirements::control_profile())?;
+    CONTROL_HANDSHAKE_VERIFIED.store(1, Ordering::Release);
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn fma_probe_raw(a: f64, b: f64, c: f64) -> Result<FmaProbeResult> {
     let mut fma_out = 0.0_f64;
     let mut sep_out = 0.0_f64;
     // SAFETY: valid non-null stack output pointers.
@@ -258,6 +299,14 @@ pub fn fma_probe(a: f64, b: f64, c: f64) -> Result<FmaProbeResult> {
         fma: fma_out,
         separated: sep_out,
     })
+}
+
+/// Evaluates explicit `std::fma(a, b, c)` and uncontracted `(a * b) + c` inside
+/// Gobot's `-ffp-contract=off` translation unit after verifying the mandatory
+/// compile-time `control`-profile handshake.
+pub fn fma_probe(a: f64, b: f64, c: f64) -> Result<FmaProbeResult> {
+    ensure_control_profile_handshake()?;
+    fma_probe_raw(a, b, c)
 }
 
 const SUBNORMAL_HALF_MIN_BITS: u64 = 0x0008_0000_0000_0000; // 2^-1023
@@ -330,7 +379,7 @@ pub fn verify_fp_environment() -> Result<()> {
 
     let eps = f64::from_bits(0x3E40_0000_0000_0000); // 2^-27
     let expected_fma = -f64::from_bits(0x3C90_0000_0000_0000); // -2^-54
-    let probe = fma_probe(1.0 + eps, 1.0 - eps, -1.0)?;
+    let probe = fma_probe_raw(1.0 + eps, 1.0 - eps, -1.0)?;
     if probe.fma.to_bits() != expected_fma.to_bits() || probe.separated.to_bits() != 0u64 {
         return Err(Error::new(
             Status::FpEnvError,
@@ -338,7 +387,7 @@ pub fn verify_fp_environment() -> Result<()> {
         ));
     }
 
-    let sub_probe = fma_probe(f64::MIN_POSITIVE, 0.5, 0.0)?;
+    let sub_probe = fma_probe_raw(f64::MIN_POSITIVE, 0.5, 0.0)?;
     if sub_probe.fma.to_bits() != SUBNORMAL_HALF_MIN_BITS
         || sub_probe.separated.to_bits() != SUBNORMAL_HALF_MIN_BITS
     {

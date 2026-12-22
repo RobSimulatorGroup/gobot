@@ -35,6 +35,14 @@ jobs:
         cargo --version
         python3 scripts/verify_control_sdk.py --generator Ninja --build-type Release --require-rust
 
+    - name: Run isolated Clarabel 0.11.1 QP cross-validation (math gate + latency report)
+      env:
+        GOBOT_CMAKE_GENERATOR: Ninja
+      run: |
+        cargo test --release --locked \
+          --manifest-path tests/control/clarabel_cross_check/Cargo.toml \
+          -- --nocapture
+
   build-and-test:
     name: Build and Test
     strategy:

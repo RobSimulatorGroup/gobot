@@ -1,27 +1,43 @@
-//! Safe Rust SDK for Gobot standalone precision control algorithms (C ABI v1.0).
+//! Safe Rust SDK for Gobot standalone precision control algorithms (C ABI v1.1).
 //!
 //! # Guarantees
-//! - Single Rust dependency hiding private C ABI bindings (`ffi.rs` is private).
+//! - Single Rust dependency hiding private C ABI bindings (`ffi.rs` is private) with
+//!   zero external crates.io dependencies.
 //! - Built via Gobot's authoritative CMake `GOB_BUILD_PROFILE=control` (or linked against a
 //!   prebuilt control SDK via `GOBOT_LIB_DIR`), defaulting to static `libgobot.a`.
-//! - Enforces build-time dynamic-dependency/fast-math audits (in shared mode) and mandatory
-//!   startup ABI, build-feature, FMA-contraction, and subnormal handshakes.
-//! - Zero hot-loop heap allocations via caller-owned pre-allocated aligned workspaces.
+//! - Enforces build-time dynamic-dependency/fast-math/symbol audits (in shared mode) and
+//!   mandatory startup ABI, build-feature, FMA-contraction, and subnormal handshakes.
+//! - Zero hot-loop heap allocations via caller-owned SPD workspaces and pre-allocated
+//!   dense ProxQP solver handles, backed by opt-in `alloc-check` instrumentation.
 
+mod alloc_check;
 mod error;
 mod ffi;
 mod handshake;
+mod qp;
 mod workspace;
 
+pub use crate::alloc_check::{
+    alloc_check_is_enabled, global_alloc_counts, probe_trigger_cpp_new_aligned_alloc,
+    probe_trigger_cpp_new_alloc, probe_trigger_cpp_new_nothrow_alloc, probe_trigger_eigen_alloc,
+    reset_global_alloc_counts, reset_thread_alloc_counts, set_global_alloc_counting,
+    set_thread_alloc_counting, thread_alloc_counts, AllocCounts,
+};
 pub use crate::error::{Error, Result, Status};
 pub use crate::handshake::{
     abi_version, build_features, build_info, fma_probe, verify_fp_environment, verify_handshake,
     version_string, BuildInfo, Features, FmaProbeResult, HandshakeRequirements, LinkMode,
-    ABI_MAJOR, ABI_MINOR, LINK_MODE,
+    ABI_MAJOR, ABI_MINOR, ALLOC_CHECK_ENABLED, LINK_MODE,
+};
+pub use crate::qp::{
+    evaluate_kkt, validate_qp, verify_primal_infeasibility_certificate, ProxQpSolver,
+    QpBackendStatus, QpKktMetrics, QpProblemView, QpSettings, QpSolution, QpStatus, MAX_QP_EQ,
+    MAX_QP_INEQ, MAX_QP_VARS,
 };
 pub use crate::workspace::{SpdSolveMetrics, SpdWorkspace, MAX_SPD_DIM};
 
 use crate::error::check_status;
+use crate::handshake::ensure_control_profile_handshake;
 
 /// Verified handle to the linked Gobot standalone control SDK.
 ///
@@ -30,7 +46,7 @@ use crate::error::check_status;
 /// IEEE-754 FP environment probe (ADR 0062 §2–§3).
 ///
 /// `ControlSdk` may be shared or moved across threads (e.g., initialized on a
-/// 500 Hz host thread and used on a 250 Hz worker thread); every workspace
+/// 500 Hz host thread and used on a 250 Hz worker thread); every workspace/solver
 /// creation and numerical solve entry point independently verifies the active
 /// executing thread's IEEE-754 FP control state (`FE_TONEAREST`, zero FTZ/DAZ)
 /// before computing.
@@ -41,14 +57,20 @@ pub struct ControlSdk {
 
 impl ControlSdk {
     /// Connects to `libgobot` using the strict `control`-profile handshake matching
-    /// [`LINK_MODE`] (`Static` or `Shared`) and validates the IEEE-754 FP environment.
+    /// [`LINK_MODE`] (`Static` or `Shared`) and [`ALLOC_CHECK_ENABLED`], and validates
+    /// the calling thread's IEEE-754 FP environment.
     pub fn connect() -> Result<Self> {
         Self::connect_with(&HandshakeRequirements::control_profile())
     }
 
-    /// Connects to `libgobot` using explicit handshake requirements plus the IEEE-754
-    /// FP environment probe.
+    /// Connects to `libgobot` using the mandatory compile-time `control`-profile floor
+    /// tightened by `req`, plus the calling-thread IEEE-754 FP environment probe.
+    ///
+    /// Custom requirements in `req` can only **tighten** the compile-time constraints
+    /// (`ABI_MAJOR`, `ABI_MINOR`, `LINK_MODE`, `ALLOC_CHECK_ENABLED`, and forbidden
+    /// non-control features); they can never weaken or bypass them.
     pub fn connect_with(req: &HandshakeRequirements) -> Result<Self> {
+        ensure_control_profile_handshake()?;
         let info = verify_handshake(req)?;
         verify_fp_environment()?;
         Ok(Self { info })
@@ -81,10 +103,6 @@ impl ControlSdk {
 
     /// Solves a fixed 3x3 column-major symmetric positive-definite system `A * x = b`
     /// in strict IEEE-754 `f64` with zero heap allocations.
-    ///
-    /// Verifies the calling thread's IEEE-754 FP control state (`FE_TONEAREST`,
-    /// zero FTZ/DAZ) on every call before solving; returns [`Status::FpEnvError`]
-    /// if violated.
     pub fn solve_spd_3x3(&self, a_col_major: &[f64; 9], b: &[f64; 3]) -> Result<[f64; 3]> {
         let mut x_out = [0.0_f64; 3];
         // SAFETY: fixed-size arrays match `const double[9]`, `const double[3]`, `double[3]`.
@@ -102,11 +120,66 @@ impl ControlSdk {
     }
 
     /// Allocates and initializes a caller-owned aligned SPD workspace (capacity `1..=64`).
-    ///
-    /// Verifies the calling thread's IEEE-754 FP environment before allocating
-    /// or initializing workspace memory; fails closed with [`Status::FpEnvError`]
-    /// if the executing thread has FTZ/DAZ or a non-`FE_TONEAREST` rounding mode.
     pub fn create_spd_workspace(&self, max_dim: usize) -> Result<SpdWorkspace> {
         SpdWorkspace::new_unchecked_handshake(max_dim)
+    }
+
+    /// Creates a pre-allocated warm-starting dense ProxQP solver (fixed variable
+    /// dimension `cap_n` in `1..=24`, `cap_eq <= 12`, `cap_ineq <= 96`).
+    pub fn create_proxqp_solver(
+        &self,
+        cap_n: usize,
+        cap_eq: usize,
+        cap_ineq: usize,
+    ) -> Result<ProxQpSolver> {
+        ProxQpSolver::new_unchecked_handshake(cap_n, cap_eq, cap_ineq, true)
+    }
+
+    /// Creates a pre-allocated dense ProxQP solver with configurable warm-starting.
+    pub fn create_proxqp_solver_with_warm_start(
+        &self,
+        cap_n: usize,
+        cap_eq: usize,
+        cap_ineq: usize,
+        warm_start: bool,
+    ) -> Result<ProxQpSolver> {
+        ProxQpSolver::new_unchecked_handshake(cap_n, cap_eq, cap_ineq, warm_start)
+    }
+
+    /// Validates a row-major dense QP problem through this verified SDK handle.
+    #[inline]
+    pub fn validate_qp(
+        &self,
+        problem: &QpProblemView<'_>,
+        settings: &QpSettings,
+    ) -> Result<core::result::Result<(), QpStatus>> {
+        validate_qp(problem, settings)
+    }
+
+    /// Independently evaluates unscaled KKT metrics through this verified SDK handle.
+    #[inline]
+    pub fn evaluate_kkt(
+        &self,
+        problem: &QpProblemView<'_>,
+        x: &[f64],
+        dual_eq: &[f64],
+        dual_ineq: &[f64],
+        dual_lb: &[f64],
+        dual_ub: &[f64],
+    ) -> Result<QpKktMetrics> {
+        evaluate_kkt(problem, x, dual_eq, dual_ineq, dual_lb, dual_ub)
+    }
+
+    /// Verifies a Farkas primal-infeasibility certificate through this verified SDK handle.
+    #[inline]
+    pub fn verify_primal_infeasibility_certificate(
+        &self,
+        problem: &QpProblemView<'_>,
+        dual_eq: &[f64],
+        dual_ineq: &[f64],
+        dual_lb: &[f64],
+        dual_ub: &[f64],
+    ) -> Result<bool> {
+        verify_primal_infeasibility_certificate(problem, dual_eq, dual_ineq, dual_lb, dual_ub)
     }
 }

@@ -5,7 +5,7 @@ use std::alloc::{alloc_zeroed, dealloc, Layout};
 
 use crate::error::{check_status, Error, Result, Status};
 use crate::ffi;
-use crate::handshake::{verify_fp_environment, verify_handshake, HandshakeRequirements};
+use crate::handshake::{ensure_control_profile_handshake, verify_fp_environment};
 
 /// Maximum dimension supported by `SpdWorkspace` in C ABI v1.0.
 pub const MAX_SPD_DIM: usize = ffi::GOBOT_CONTROL_MAX_SPD_DIM as usize;
@@ -90,7 +90,7 @@ impl SpdWorkspace {
     /// Enforces the `control`-profile ABI/feature handshake and calling-thread
     /// IEEE-754 FP environment check before allocating or initializing memory.
     pub fn new(max_dim: usize) -> Result<Self> {
-        verify_handshake(&HandshakeRequirements::control_profile())?;
+        ensure_control_profile_handshake()?;
         Self::new_unchecked_handshake(max_dim)
     }
 
