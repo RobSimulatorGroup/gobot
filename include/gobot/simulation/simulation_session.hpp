@@ -83,6 +83,7 @@ public:
                       std::size_t environment_count, double microstep_dt,
                       std::uint32_t substeps = 1)
         : executor_(std::move(executor)), clocks_(environment_count),
+          state_valid_(environment_count, 1),
           microstep_dt_(microstep_dt), substeps_(substeps) {
         if (!executor_ || environment_count == 0 || !std::isfinite(microstep_dt_) ||
             microstep_dt_ <= 0 || substeps_ == 0 ||
@@ -149,11 +150,14 @@ public:
                 if (!output.completed || !output.state_valid) {
                     failed = true;
                     clock.faulted = output.requires_reset;
+                    state_valid_[env] = output.state_valid ? 1 : 0;
                     progress.requires_reset = output.requires_reset;
                     progress.state_valid = output.state_valid;
                     progress.error = output.error.empty() ? "Simulation microstep did not complete" : output.error;
                     progress.failure_stage = output.failure_stage;
                     progress.failing_shard = output.failing_shard;
+                } else {
+                    state_valid_[env] = 1;
                 }
             }
             if (failed) return result;
@@ -177,17 +181,29 @@ public:
         try {
             executor_->Reset(environments);
         } catch (...) {
-            for (auto env : environments) clocks_[env].faulted = true;
+            for (auto env : environments) {
+                clocks_[env].faulted = true;
+                state_valid_[env] = 0;
+            }
             try {
                 for (auto env : executor_->FaultedEnvironments()) {
-                    if (env < clocks_.size()) clocks_[env].faulted = true;
+                    if (env < clocks_.size()) {
+                        clocks_[env].faulted = true;
+                        state_valid_[env] = 0;
+                    }
                 }
             } catch (...) {
-                for (auto& clock : clocks_) clock.faulted = true;
+                for (std::size_t i = 0; i < clocks_.size(); ++i) {
+                    clocks_[i].faulted = true;
+                    state_valid_[i] = 0;
+                }
             }
             throw;
         }
-        for (auto env : environments) clocks_[env] = {.episode = clocks_[env].episode + 1};
+        for (auto env : environments) {
+            clocks_[env] = {.episode = clocks_[env].episode + 1};
+            state_valid_[env] = 1;
+        }
     }
 
     void Close() {
@@ -197,6 +213,25 @@ public:
     }
 
     const std::vector<SimulationEnvironmentClock>& GetClocks() const { return clocks_; }
+    bool HasFaultedEnvironment() const {
+        return std::any_of(clocks_.begin(), clocks_.end(),
+                [](const auto& clock) { return clock.faulted; });
+    }
+    // Authoritative per-environment state validity:
+    // - S1 rolled-back failures retain state_valid == true (while clock.faulted == true
+    //   until reset), so presentation may still read the valid rolled-back checkpoint.
+    // - S2/S3/S4/S5 failures with invalid/unknown state clear state_valid == false
+    //   until the affected environment succeeds in Reset().
+    bool IsEnvironmentStateValid(std::size_t environment) const {
+        return environment < state_valid_.size() && state_valid_[environment] != 0;
+    }
+    void FaultAllEnvironments(bool state_valid = false) {
+        RequireOpen();
+        for (std::size_t i = 0; i < clocks_.size(); ++i) {
+            clocks_[i].faulted = true;
+            state_valid_[i] = state_valid ? 1 : 0;
+        }
+    }
     // Executor adapters call this only after successfully restoring the matching
     // backend checkpoint. It is not a public state-editing operation.
     void SetRestoredClocks(std::vector<SimulationEnvironmentClock> clocks) {
@@ -206,6 +241,9 @@ public:
             throw std::invalid_argument("Invalid restored simulation clocks");
         }
         clocks_ = std::move(clocks);
+        for (std::size_t i = 0; i < clocks_.size(); ++i) {
+            state_valid_[i] = clocks_[i].faulted ? 0 : 1;
+        }
     }
     double GetFixedTimeStep() const { return microstep_dt_ * substeps_; }
     bool IsClosed() const { return closed_; }
@@ -216,6 +254,7 @@ private:
     }
     std::shared_ptr<SimulationExecutor> executor_;
     std::vector<SimulationEnvironmentClock> clocks_;
+    std::vector<std::uint8_t> state_valid_;
     double microstep_dt_;
     std::uint32_t substeps_;
     bool closed_{false};

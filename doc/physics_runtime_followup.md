@@ -355,7 +355,15 @@ acceptance thresholds:
     C++ `SimulationSession` and both sync/async Python bindings so pre-flight
     rejections never dirty clocks or `faulted`, while execution-phase reset
     failures (S5) synchronize all latched/escalated environments across Provider
-    and Session.
+    and Session. `SimulationSession` also tracks authoritative per-environment
+    `state_valid` (`IsEnvironmentStateValid()`), and `SimulationDataRuntime`
+    enforces one unified snapshot & contact publication gate across `Install`,
+    `Step`, `Reset`, and `Subscribe`: subscribed environments with
+    `state_valid == false` (S2/S3/S4/S5) block buffer/contact capture and report
+    `snapshot_skipped = true` + `presentation_error`, subsets of proven-valid
+    healthy or reset environments remain subscribable, and S1 rolled-back
+    environments (`state_valid == true, requires_reset == true`) remain readable
+    until reset or invalidated by S5.
   - Added in-place masked coupler operations (`sync_rigid_pose`,
     `release_wrenches`, `recover_envs`, `finalize_healthy_envs_after_ipc_failure`)
     and preallocated checkpoint restoration of public `ipc_affine_targets`,
@@ -416,11 +424,12 @@ acceptance thresholds:
 
 ### Phase C-4 regression validation
 
-- C++ native: `test_ipc_solver` (15/15), `test_simulation_session` (11/11).
+- C++ native: `test_ipc_solver` (15/15), `test_simulation_session` (12/12),
+  `test_python_simulation_runtime` (4/4), `test_simulation_server` (67/67).
 - Python CPU & guards: `test_mujoco_ipc_provider.py` (40/40 + standalone
   `main()`), `test_simulation_session.py` (10/10), `test_simulation_runtime.py`
-  (16/16), `test_python_test_registry.py` (4/4),
-  `tests/architecture/test_dependency_boundaries.py`.
+  (17/17), `test_python_test_registry.py` (4/4), `test_libuipc_async_play.py`
+  (2/2), `tests/architecture/test_dependency_boundaries.py`.
 - Real CUDA GPU (RTX 4070, **81/81 passed**): `test_libuipc_batch_gpu.py`
   (23/23 + standalone `main()`), `test_libuipc_gpu.py` (3/3),
   `test_dual_arm_rope_twist_gpu.py` (2/2), `test_rope_async_runtime.py` (1/1),

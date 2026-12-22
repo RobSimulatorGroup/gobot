@@ -756,6 +756,9 @@ def test_async_mujoco_ipc_diagnostics_failures_escalate_and_close_checkpoint(
         assert not failed.step.completed
         assert [c.faulted for c in failed.clocks] == [True, True]
         assert [c.tick for c in failed.clocks] == [1, 1]
+        assert failed.snapshot is None
+        assert failed.snapshot_skipped is True
+        assert "[0, 1]" in failed.presentation_error
         assert all(
             not e.completed
             and not e.state_valid
@@ -776,11 +779,48 @@ def test_async_mujoco_ipc_diagnostics_failures_escalate_and_close_checkpoint(
         assert state["solver_checkpoint_active"] is False
         assert state["wrenches_zero"] is True
 
-        # Release leased snapshots before reset + resume step.
+        # Release leased snapshots before subscribe/reset checks.
         step1 = failed = None
+
+        # Re-subscribing to faulted/invalid environments must NOT publish a snapshot.
+        assert session.subscribe(["positions"], environments=[0, 1], max_hz=1e9)
+        sub = await_result(session)
+        assert sub.error == ""
+        assert [c.faulted for c in sub.clocks] == [True, True]
+        assert sub.snapshot is None
+        assert sub.snapshot_skipped is True
+        assert "[0, 1]" in sub.presentation_error
+        sub = None
+
+        # Partial reset of env 1 only: [0, 1] subscription must remain blocked (env 0 invalid),
+        # while subscribing strictly to recovered env 1 must succeed.
+        assert session.reset([1])
+        partial = await_result(session)
+        assert partial.error == ""
+        assert [c.faulted for c in partial.clocks] == [True, False]
+        assert partial.snapshot is None
+        assert partial.snapshot_skipped is True
+        assert "[0]" in partial.presentation_error
+        partial = None
+
+        assert session.subscribe(["positions"], environments=[1], max_hz=1e9)
+        sub1 = await_result(session)
+        assert sub1.error == ""
+        assert sub1.presentation_error == ""
+        assert sub1.snapshot_skipped is False
+        assert sub1.snapshot is not None
+        assert sub1.snapshot.environments == [1]
+        sub1 = None
+
+        # Full reset + subscribing back to [0, 1] restores complete snapshot publication & stepping.
+        assert session.subscribe(["positions"], environments=[0, 1], max_hz=1e9)
+        assert await_result(session).snapshot is None
         assert session.reset()
         reset = await_result(session)
         assert reset.error == ""
+        assert reset.presentation_error == ""
+        assert reset.snapshot_skipped is False
+        assert reset.snapshot is not None
         assert [c.faulted for c in reset.clocks] == [False, False]
         assert [c.tick for c in reset.clocks] == [0, 0]
         reset = None
@@ -788,6 +828,222 @@ def test_async_mujoco_ipc_diagnostics_failures_escalate_and_close_checkpoint(
         assert session.submit()
         resumed = await_result(session)
         assert resumed.step.completed
+        assert resumed.presentation_error == ""
+        assert resumed.snapshot is not None
         assert [c.tick for c in resumed.clocks] == [1, 1]
+    finally:
+        session.shutdown()
+
+
+class _AsyncSnapshotValidityProvider:
+    """3-env async provider exercising S1 vs S2/S3 snapshot and contact publication rules."""
+
+    num_envs = 3
+    fixed_time_step = .002
+    session_substeps = 1
+
+    def __init__(self, mode: str):
+        self.probe = _probe
+        self.mode = mode
+        self.calls = 0
+        self.arrays = {"positions": np.zeros((3, 3), dtype=np.float64)}
+
+    def advance_microstep(self, dt, actions):
+        self.calls += 1
+        values = [SimulationMicrostepResult() for _ in range(3)]
+        if self.calls == 2 and self.mode == "s1":
+            for env, v in enumerate(values):
+                v.completed = False
+                v.advanced_time = 0.0
+                v.state_valid = True
+                v.requires_reset = (env == 1)
+                v.error = "shard 1 rolled back"
+                v.failure_stage = "StepIpc"
+                if env == 1:
+                    v.failing_shard = 1
+            return values
+        if self.calls == 2 and self.mode == "s2_multi":
+            self.arrays["positions"][0] += 1.0
+            values[0].completed = True
+            values[0].advanced_time = dt
+            values[0].state_valid = True
+            values[0].requires_reset = False
+            for env in (1, 2):
+                values[env].completed = False
+                values[env].advanced_time = 0.0
+                values[env].state_valid = False
+                values[env].requires_reset = True
+                values[env].error = f"shard {env} Newton limit"
+                values[env].failure_stage = "StepIpc"
+                values[env].failing_shard = env
+            return values
+        for env, v in enumerate(values):
+            self.arrays["positions"][env] += 1.0
+            v.completed = True
+            v.advanced_time = dt
+            v.state_valid = True
+            v.requires_reset = False
+        return values
+
+    def contact_snapshot(self, environments):
+        self.probe.events.append(("contact_snapshot", tuple(environments)))
+        pairs = [
+            [env, 0, 1, 1, 2, 0, 0, 0, 1, 3, 4, 50.0 + env, 0, 0, 0, -0.001]
+            for env in environments
+        ]
+        return {
+            "geometries": [("", "ground", "floor"), ("robot", "foot", "sole")],
+            "pairs": np.asarray(pairs, dtype=np.float64).reshape(-1, 16),
+            "sample_dt": .002,
+        }
+
+    def reset(self, mask):
+        self.probe.resets.append(list(mask))
+        self.arrays["positions"][mask] = 0.0
+
+    def close(self):
+        pass
+
+
+def make_async_snapshot_validity_provider(mode: str):
+    return _AsyncSnapshotValidityProvider(mode)
+
+
+def test_async_snapshot_validity_contract_s1_vs_s2_and_contacts(probe):
+    # 1. S1 (state_valid=True, requires_reset=True on shard 1): snapshot & contacts stay readable.
+    session = AsyncSimulationSession(
+        SimulationRuntimeSpec(
+            __name__ + ":make_async_snapshot_validity_provider", {"mode": "s1"}
+        ),
+        fields=("positions",),
+        environments=(0, 1, 2),
+        max_hz=1e9,
+    )
+    try:
+        assert await_result(session).snapshot is not None
+        assert session.submit()
+        step1 = await_result(session)
+        assert step1.step.completed
+        step1 = None
+
+        assert session.submit()
+        s1 = await_result(session)
+        assert not s1.step.completed
+        assert [c.faulted for c in s1.clocks] == [False, True, False]
+        assert s1.presentation_error == ""
+        assert s1.snapshot_skipped is False
+        assert s1.snapshot is not None
+        assert len(s1.snapshot.contacts) == 3
+        s1 = None
+
+        assert session.subscribe(["positions"], environments=[0, 1, 2], max_hz=1e9)
+        sub_s1 = await_result(session)
+        assert sub_s1.presentation_error == ""
+        assert sub_s1.snapshot is not None
+        assert len(sub_s1.snapshot.contacts) == 3
+        sub_s1 = None
+
+        assert session.reset([1])
+        recovered = await_result(session)
+        assert recovered.error == "" and recovered.presentation_error == ""
+        assert recovered.snapshot is not None
+        assert [c.faulted for c in recovered.clocks] == [False, False, False]
+    finally:
+        session.shutdown()
+
+    # 2. S2 multi-shard failure (env 0 valid, envs 1 & 2 invalid): invalid envs never publish
+    #    buffers or contacts, healthy env 0 stays subscribable, partial reset [1] enables [0, 1]
+    #    while keeping [0, 1, 2] blocked until env 2 is also reset.
+    probe.events.clear()
+    probe.resets.clear()
+    session = AsyncSimulationSession(
+        SimulationRuntimeSpec(
+            __name__ + ":make_async_snapshot_validity_provider", {"mode": "s2_multi"}
+        ),
+        fields=("positions",),
+        environments=(0, 1, 2),
+        max_hz=1e9,
+    )
+    try:
+        assert await_result(session).snapshot is not None
+        assert session.submit()
+        step1 = await_result(session)
+        assert step1.step.completed
+        step1 = None
+
+        contact_calls_before = len(probe.events)
+        assert session.submit()
+        s2 = await_result(session)
+        assert not s2.step.completed
+        assert [c.faulted for c in s2.clocks] == [False, True, True]
+        assert [c.tick for c in s2.clocks] == [2, 1, 1]
+        assert s2.snapshot is None
+        assert s2.snapshot_skipped is True
+        assert "[1, 2]" in s2.presentation_error
+        assert len(probe.events) == contact_calls_before
+        s2 = None
+
+        # Subscribing strictly to healthy env 0 publishes env 0 buffer & contact cleanly.
+        assert session.subscribe(["positions"], environments=[0], max_hz=1e9)
+        sub0 = await_result(session)
+        assert sub0.error == "" and sub0.presentation_error == ""
+        assert sub0.snapshot_skipped is False
+        assert sub0.snapshot is not None
+        assert sub0.snapshot.environments == [0]
+        assert np.asarray(sub0.snapshot.buffer("positions")).tolist() == [[2.0, 2.0, 2.0]]
+        assert [c.environment for c in sub0.snapshot.contacts] == [0]
+        sub0 = None
+
+        # Re-subscribing to [0, 1, 2] blocks publication without touching contact_snapshot.
+        contact_calls_before = len(probe.events)
+        assert session.subscribe(["positions"], environments=[0, 1, 2], max_hz=1e9)
+        sub_all_blocked = await_result(session)
+        assert sub_all_blocked.snapshot is None
+        assert sub_all_blocked.snapshot_skipped is True
+        assert "[1, 2]" in sub_all_blocked.presentation_error
+        assert len(probe.events) == contact_calls_before
+        sub_all_blocked = None
+
+        # Partial reset [1] while subscribed to [0, 1, 2] still blocks (env 2 invalid).
+        assert session.reset([1])
+        partial = await_result(session)
+        assert partial.error == ""
+        assert [c.faulted for c in partial.clocks] == [False, False, True]
+        assert partial.snapshot is None
+        assert partial.snapshot_skipped is True
+        assert "[2]" in partial.presentation_error
+        assert len(probe.events) == contact_calls_before
+        partial = None
+
+        # Subscribing to valid [0, 1] succeeds after partial recovery of env 1.
+        assert session.subscribe(["positions"], environments=[0, 1], max_hz=1e9)
+        sub01 = await_result(session)
+        assert sub01.error == "" and sub01.presentation_error == ""
+        assert sub01.snapshot is not None
+        assert sub01.snapshot.environments == [0, 1]
+        assert [c.environment for c in sub01.snapshot.contacts] == [0, 1]
+        sub01 = None
+
+        # Resetting remaining env 2 + re-subscribing [0, 1, 2] restores full publication & stepping.
+        assert session.reset([2])
+        done_reset = await_result(session)
+        assert done_reset.error == "" and done_reset.presentation_error == ""
+        assert done_reset.snapshot is not None
+        done_reset = None
+
+        assert session.subscribe(["positions"], environments=[0, 1, 2], max_hz=1e9)
+        sub_all = await_result(session)
+        assert sub_all.presentation_error == ""
+        assert sub_all.snapshot is not None
+        assert sub_all.snapshot.environments == [0, 1, 2]
+        assert [c.environment for c in sub_all.snapshot.contacts] == [0, 1, 2]
+        sub_all = None
+
+        assert session.submit()
+        resumed = await_result(session)
+        assert resumed.step.completed
+        assert resumed.presentation_error == ""
+        assert resumed.snapshot is not None
+        assert [c.tick for c in resumed.clocks] == [3, 1, 1]
     finally:
         session.shutdown()
