@@ -1,8 +1,8 @@
 /*
- * Gobot standalone control SDK C++20 facade (header-only over pure C ABI v1.1).
+ * Gobot standalone control SDK C++20 facade (header-only over pure C ABI v1.2).
  *
  * Keeps external C++ consumers completely insulated from Gobot's internal
- * vendored Eigen and ProxSuite headers and hidden symbols.
+ * vendored Eigen, ProxSuite, and private `gobot_coal_rt` headers and symbols.
  *
  * Copyright (c) 2021-2026, RobSimulatorGroup.
  * SPDX-License-Identifier: Apache-2.0
@@ -35,6 +35,20 @@ using QpDualView = gobot_qp_dual_view_t;
 using QpKktMetrics = gobot_qp_kkt_metrics_t;
 using QpSolution = gobot_qp_solution_t;
 using AllocCounts = gobot_alloc_counts_t;
+using CollisionShapeKind = gobot_collision_shape_kind_t;
+using CollisionQueryStatus = gobot_collision_query_status_t;
+using CollisionStopReason = gobot_collision_stop_reason_t;
+using Transform3 = gobot_transform_t;
+using Aabb3 = gobot_aabb_t;
+using CollisionLocalBounds = gobot_collision_local_bounds_t;
+using CollisionHalfspaceWorld = gobot_collision_halfspace_world_t;
+using CollisionSolverConfig = gobot_collision_solver_config_t;
+using CollisionQueryOptions = gobot_collision_query_options_t;
+using CollisionDistanceResult = gobot_collision_distance_result_t;
+using CollisionPairIndex = gobot_collision_pair_index_t;
+using CollisionBroadPhaseResult = gobot_collision_broad_phase_result_t;
+using CollisionBatchQuery = gobot_collision_batch_query_t;
+using CollisionWitnessContext = gobot_collision_witness_context_t;
 
 inline constexpr std::uint32_t kAbiMajor = GOBOT_CONTROL_ABI_MAJOR;
 inline constexpr std::uint32_t kAbiMinor = GOBOT_CONTROL_ABI_MINOR;
@@ -323,6 +337,401 @@ class ProxQpSolver final {
 
 [[nodiscard]] inline bool AllocCheckIsEnabled() noexcept {
     return gobot_alloc_check_is_enabled() != 0U;
+}
+
+[[nodiscard]] inline std::string_view CollisionShapeKindString(CollisionShapeKind kind) noexcept {
+    const char* name = gobot_collision_shape_kind_string(kind);
+    return name != nullptr ? std::string_view{name} : std::string_view{"UNKNOWN"};
+}
+
+[[nodiscard]] inline std::string_view CollisionQueryStatusString(
+    CollisionQueryStatus status) noexcept {
+    const char* name = gobot_collision_query_status_string(status);
+    return name != nullptr ? std::string_view{name} : std::string_view{"UNKNOWN"};
+}
+
+[[nodiscard]] inline std::string_view CollisionStopReasonString(
+    CollisionStopReason reason) noexcept {
+    const char* name = gobot_collision_stop_reason_string(reason);
+    return name != nullptr ? std::string_view{name} : std::string_view{"UNKNOWN"};
+}
+
+[[nodiscard]] inline Transform3 MakeIdentityTransform() noexcept {
+    Transform3 tf = GOBOT_TRANSFORM_IDENTITY_INIT;
+    return tf;
+}
+
+[[nodiscard]] inline CollisionSolverConfig DefaultCollisionSolverConfig() noexcept {
+    CollisionSolverConfig cfg = GOBOT_COLLISION_SOLVER_CONFIG_INIT;
+    return cfg;
+}
+
+[[nodiscard]] inline CollisionQueryOptions DefaultCollisionQueryOptions() noexcept {
+    CollisionQueryOptions opt = GOBOT_COLLISION_QUERY_OPTIONS_INIT;
+    return opt;
+}
+
+/* RAII move-only owner for immutable `gobot_collision_shape_t*`. */
+class CollisionShape final {
+  public:
+    CollisionShape() noexcept = default;
+    ~CollisionShape() noexcept { Destroy(); }
+
+    CollisionShape(const CollisionShape&) = delete;
+    CollisionShape& operator=(const CollisionShape&) = delete;
+
+    CollisionShape(CollisionShape&& other) noexcept : handle_(other.handle_) {
+        other.handle_ = nullptr;
+    }
+    CollisionShape& operator=(CollisionShape&& other) noexcept {
+        if (this != &other) {
+            Destroy();
+            handle_ = other.handle_;
+            other.handle_ = nullptr;
+        }
+        return *this;
+    }
+
+    [[nodiscard]] static Status CreateSphere(double radius, CollisionShape& out) noexcept {
+        gobot_collision_shape_t* raw = nullptr;
+        const Status st = gobot_collision_shape_create_sphere(radius, &raw);
+        if (st == GOBOT_STATUS_OK) {
+            out.Adopt(raw);
+        }
+        return st;
+    }
+
+    [[nodiscard]] static Status CreateCapsule(
+        double radius,
+        double half_length,
+        CollisionShape& out) noexcept {
+        gobot_collision_shape_t* raw = nullptr;
+        const Status st = gobot_collision_shape_create_capsule(radius, half_length, &raw);
+        if (st == GOBOT_STATUS_OK) {
+            out.Adopt(raw);
+        }
+        return st;
+    }
+
+    [[nodiscard]] static Status CreateBox(
+        double hx,
+        double hy,
+        double hz,
+        CollisionShape& out) noexcept {
+        gobot_collision_shape_t* raw = nullptr;
+        const Status st = gobot_collision_shape_create_box(hx, hy, hz, &raw);
+        if (st == GOBOT_STATUS_OK) {
+            out.Adopt(raw);
+        }
+        return st;
+    }
+
+    [[nodiscard]] static Status CreateCylinder(
+        double radius,
+        double half_length,
+        CollisionShape& out) noexcept {
+        gobot_collision_shape_t* raw = nullptr;
+        const Status st = gobot_collision_shape_create_cylinder(radius, half_length, &raw);
+        if (st == GOBOT_STATUS_OK) {
+            out.Adopt(raw);
+        }
+        return st;
+    }
+
+    [[nodiscard]] static Status CreateEllipsoid(
+        double rx,
+        double ry,
+        double rz,
+        CollisionShape& out) noexcept {
+        gobot_collision_shape_t* raw = nullptr;
+        const Status st = gobot_collision_shape_create_ellipsoid(rx, ry, rz, &raw);
+        if (st == GOBOT_STATUS_OK) {
+            out.Adopt(raw);
+        }
+        return st;
+    }
+
+    [[nodiscard]] static Status CreateHalfspace(
+        const std::array<double, 3>& normal,
+        double offset,
+        CollisionShape& out) noexcept {
+        gobot_collision_shape_t* raw = nullptr;
+        const Status st = gobot_collision_shape_create_halfspace(normal.data(), offset, &raw);
+        if (st == GOBOT_STATUS_OK) {
+            out.Adopt(raw);
+        }
+        return st;
+    }
+
+    [[nodiscard]] static Status CreateConvex(
+        std::span<const double> points_xyz,
+        double swept_sphere_radius,
+        CollisionShape& out) noexcept {
+        if ((points_xyz.size() % 3U) != 0U) {
+            return GOBOT_STATUS_DIMENSION_MISMATCH;
+        }
+        gobot_collision_shape_t* raw = nullptr;
+        const Status st = gobot_collision_shape_create_convex(
+            points_xyz.data(),
+            static_cast<std::uint64_t>(points_xyz.size() / 3U),
+            swept_sphere_radius,
+            &raw);
+        if (st == GOBOT_STATUS_OK) {
+            out.Adopt(raw);
+        }
+        return st;
+    }
+
+    [[nodiscard]] bool IsValid() const noexcept { return handle_ != nullptr; }
+    [[nodiscard]] const gobot_collision_shape_t* Raw() const noexcept { return handle_; }
+
+    [[nodiscard]] Status Kind(CollisionShapeKind& out_kind) const noexcept {
+        return gobot_collision_shape_kind(handle_, &out_kind);
+    }
+
+    [[nodiscard]] Status ConvexVertexCount(std::uint64_t& out_count) const noexcept {
+        return gobot_collision_shape_convex_vertex_count(handle_, &out_count);
+    }
+
+    [[nodiscard]] Status LocalBounds(CollisionLocalBounds& out_bounds) const noexcept {
+        CollisionLocalBounds tmp = GOBOT_COLLISION_LOCAL_BOUNDS_INIT;
+        const Status st = gobot_collision_shape_local_bounds(handle_, &tmp);
+        if (st == GOBOT_STATUS_OK) {
+            out_bounds = tmp;
+        }
+        return st;
+    }
+
+    [[nodiscard]] Status TransformAabb(const Transform3& tf, Aabb3& out_aabb) const noexcept {
+        Aabb3 tmp = GOBOT_AABB_INIT;
+        const Status st = gobot_collision_transform_aabb(handle_, &tf, &tmp);
+        if (st == GOBOT_STATUS_OK) {
+            out_aabb = tmp;
+        }
+        return st;
+    }
+
+    [[nodiscard]] Status TransformHalfspace(
+        const Transform3& tf,
+        CollisionHalfspaceWorld& out_halfspace) const noexcept {
+        CollisionHalfspaceWorld tmp = GOBOT_COLLISION_HALFSPACE_WORLD_INIT;
+        const Status st = gobot_collision_transform_halfspace(handle_, &tf, &tmp);
+        if (st == GOBOT_STATUS_OK) {
+            out_halfspace = tmp;
+        }
+        return st;
+    }
+
+    [[nodiscard]] Status PrepareWitnessContext(
+        const Transform3& tf,
+        const std::array<double, 3>& outward_normal_base,
+        const std::array<double, 3>& witness_base,
+        CollisionWitnessContext& out_ctx) const noexcept {
+        CollisionWitnessContext tmp = GOBOT_COLLISION_WITNESS_CONTEXT_INIT;
+        const Status st = gobot_collision_prepare_witness_context(
+            handle_, &tf, outward_normal_base.data(), witness_base.data(), &tmp);
+        if (st == GOBOT_STATUS_OK) {
+            out_ctx = tmp;
+        }
+        return st;
+    }
+
+    [[nodiscard]] Status WitnessOverhangSlopes(
+        const CollisionWitnessContext& ctx,
+        const Transform3& tf,
+        const std::array<double, 3>& tangent_dir_base,
+        double cap_angle_rad,
+        double& out_slope_pos,
+        double& out_slope_neg) const noexcept {
+        return gobot_collision_witness_overhang_slopes(
+            handle_, &ctx, &tf, tangent_dir_base.data(), cap_angle_rad,
+            &out_slope_pos, &out_slope_neg);
+    }
+
+    [[nodiscard]] Status WitnessSlopesBatch(
+        const CollisionWitnessContext& ctx,
+        const Transform3& tf,
+        std::span<const double> tangent_dirs_base_xyz,
+        std::span<const double> cap_angles_rad,
+        std::span<double> out_slopes_pos,
+        std::span<double> out_slopes_neg) const noexcept {
+        const std::size_t n = cap_angles_rad.size();
+        if (tangent_dirs_base_xyz.size() != n * 3U ||
+            out_slopes_pos.size() != n ||
+            out_slopes_neg.size() != n) {
+            return GOBOT_STATUS_DIMENSION_MISMATCH;
+        }
+        return gobot_collision_witness_slopes_batch(
+            handle_, &ctx, &tf, tangent_dirs_base_xyz.data(), cap_angles_rad.data(),
+            static_cast<std::uint64_t>(n), out_slopes_pos.data(), out_slopes_neg.data());
+    }
+
+  private:
+    void Adopt(gobot_collision_shape_t* raw) noexcept {
+        Destroy();
+        handle_ = raw;
+    }
+
+    void Destroy() noexcept {
+        if (handle_ != nullptr) {
+            gobot_collision_shape_destroy(handle_);
+            handle_ = nullptr;
+        }
+    }
+
+    gobot_collision_shape_t* handle_ = nullptr;
+};
+
+/* RAII move-only owner for pre-allocated `gobot_collision_solver_t*`. */
+class CollisionSolver final {
+  public:
+    CollisionSolver() noexcept = default;
+    ~CollisionSolver() noexcept { Destroy(); }
+
+    CollisionSolver(const CollisionSolver&) = delete;
+    CollisionSolver& operator=(const CollisionSolver&) = delete;
+
+    CollisionSolver(CollisionSolver&& other) noexcept : handle_(other.handle_) {
+        other.handle_ = nullptr;
+    }
+    CollisionSolver& operator=(CollisionSolver&& other) noexcept {
+        if (this != &other) {
+            Destroy();
+            handle_ = other.handle_;
+            other.handle_ = nullptr;
+        }
+        return *this;
+    }
+
+    [[nodiscard]] static Status Create(CollisionSolver& out) noexcept {
+        gobot_collision_solver_t* raw = nullptr;
+        const Status st = gobot_collision_solver_create(nullptr, &raw);
+        if (st == GOBOT_STATUS_OK) {
+            out.Destroy();
+            out.handle_ = raw;
+        }
+        return st;
+    }
+
+    [[nodiscard]] static Status Create(
+        const CollisionSolverConfig& config,
+        CollisionSolver& out) noexcept {
+        gobot_collision_solver_t* raw = nullptr;
+        const Status st = gobot_collision_solver_create(&config, &raw);
+        if (st == GOBOT_STATUS_OK) {
+            out.Destroy();
+            out.handle_ = raw;
+        }
+        return st;
+    }
+
+    [[nodiscard]] bool IsValid() const noexcept { return handle_ != nullptr; }
+
+    [[nodiscard]] Status Config(CollisionSolverConfig& out_cfg) const noexcept {
+        CollisionSolverConfig tmp = GOBOT_COLLISION_SOLVER_CONFIG_INIT;
+        const Status st = gobot_collision_solver_config(handle_, &tmp);
+        if (st == GOBOT_STATUS_OK) {
+            out_cfg = tmp;
+        }
+        return st;
+    }
+
+    [[nodiscard]] Status Distance(
+        const CollisionShape& shape_a,
+        const Transform3& tf_a,
+        const CollisionShape& shape_b,
+        const Transform3& tf_b,
+        CollisionDistanceResult& out_result,
+        const CollisionQueryOptions* options = nullptr) noexcept {
+        CollisionDistanceResult tmp = GOBOT_COLLISION_DISTANCE_RESULT_INIT;
+        const Status st = gobot_collision_distance(
+            handle_, shape_a.Raw(), &tf_a, shape_b.Raw(), &tf_b, options, &tmp);
+        if (st == GOBOT_STATUS_OK) {
+            out_result = tmp;
+        }
+        return st;
+    }
+
+    [[nodiscard]] Status DistanceBatch(
+        std::span<const gobot_collision_shape_t* const> shapes,
+        std::span<const Transform3> transforms,
+        std::span<const CollisionBatchQuery> queries,
+        std::span<CollisionDistanceResult> out_results) noexcept {
+        if (shapes.size() != transforms.size() || queries.size() != out_results.size()) {
+            return GOBOT_STATUS_DIMENSION_MISMATCH;
+        }
+        for (auto& res : out_results) {
+            res.struct_size = static_cast<std::uint32_t>(sizeof(CollisionDistanceResult));
+        }
+        return gobot_collision_distance_batch(
+            handle_,
+            shapes.data(),
+            transforms.data(),
+            static_cast<std::uint64_t>(shapes.size()),
+            queries.data(),
+            static_cast<std::uint64_t>(queries.size()),
+            out_results.data());
+    }
+
+  private:
+    void Destroy() noexcept {
+        if (handle_ != nullptr) {
+            gobot_collision_solver_destroy(handle_);
+            handle_ = nullptr;
+        }
+    }
+
+    gobot_collision_solver_t* handle_ = nullptr;
+};
+
+[[nodiscard]] inline Status CollisionBroadPhaseLowerBound(
+    const CollisionShape& shape_a,
+    const Transform3& tf_a,
+    const CollisionShape& shape_b,
+    const Transform3& tf_b,
+    CollisionBroadPhaseResult& out_result) noexcept {
+    CollisionBroadPhaseResult tmp = GOBOT_COLLISION_BROAD_PHASE_RESULT_INIT;
+    const Status st = gobot_collision_broad_phase_lower_bound(
+        shape_a.Raw(), &tf_a, shape_b.Raw(), &tf_b, &tmp);
+    if (st == GOBOT_STATUS_OK) {
+        out_result = tmp;
+    }
+    return st;
+}
+
+[[nodiscard]] inline Status CollisionTransformAabbs(
+    std::span<const gobot_collision_shape_t* const> shapes,
+    std::span<const Transform3> transforms,
+    std::span<Aabb3> out_aabbs) noexcept {
+    if (shapes.size() != transforms.size() || shapes.size() != out_aabbs.size()) {
+        return GOBOT_STATUS_DIMENSION_MISMATCH;
+    }
+    for (auto& box : out_aabbs) {
+        box.struct_size = static_cast<std::uint32_t>(sizeof(Aabb3));
+    }
+    return gobot_collision_transform_aabbs(
+        shapes.data(), transforms.data(), static_cast<std::uint64_t>(shapes.size()),
+        out_aabbs.data());
+}
+
+[[nodiscard]] inline Status CollisionBroadPhaseBatch(
+    std::span<const gobot_collision_shape_t* const> shapes,
+    std::span<const Transform3> transforms,
+    std::span<const CollisionPairIndex> pairs,
+    std::span<CollisionBroadPhaseResult> out_results) noexcept {
+    if (shapes.size() != transforms.size() || pairs.size() != out_results.size()) {
+        return GOBOT_STATUS_DIMENSION_MISMATCH;
+    }
+    for (auto& res : out_results) {
+        res.struct_size = static_cast<std::uint32_t>(sizeof(CollisionBroadPhaseResult));
+    }
+    return gobot_collision_broad_phase_batch(
+        shapes.data(),
+        transforms.data(),
+        static_cast<std::uint64_t>(shapes.size()),
+        pairs.data(),
+        static_cast<std::uint64_t>(pairs.size()),
+        out_results.data());
 }
 
 }  // namespace gobot::control

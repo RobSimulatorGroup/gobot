@@ -39,6 +39,7 @@ Verifies on Linux (with portable macOS hooks where available, zero external Pyth
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import platform
 import re
@@ -110,6 +111,33 @@ EXPECTED_C_ABI_SYMBOLS = {
     "gobot_alloc_check_probe_cpp_new",
     "gobot_alloc_check_probe_cpp_new_aligned",
     "gobot_alloc_check_probe_cpp_new_nothrow",
+    "gobot_collision_shape_kind_string",
+    "gobot_collision_query_status_string",
+    "gobot_collision_stop_reason_string",
+    "gobot_collision_shape_create_sphere",
+    "gobot_collision_shape_create_capsule",
+    "gobot_collision_shape_create_box",
+    "gobot_collision_shape_create_cylinder",
+    "gobot_collision_shape_create_ellipsoid",
+    "gobot_collision_shape_create_halfspace",
+    "gobot_collision_shape_create_convex",
+    "gobot_collision_shape_destroy",
+    "gobot_collision_shape_kind",
+    "gobot_collision_shape_convex_vertex_count",
+    "gobot_collision_shape_local_bounds",
+    "gobot_collision_solver_create",
+    "gobot_collision_solver_destroy",
+    "gobot_collision_solver_config",
+    "gobot_collision_transform_aabb",
+    "gobot_collision_transform_aabbs",
+    "gobot_collision_transform_halfspace",
+    "gobot_collision_broad_phase_lower_bound",
+    "gobot_collision_broad_phase_batch",
+    "gobot_collision_distance",
+    "gobot_collision_distance_batch",
+    "gobot_collision_prepare_witness_context",
+    "gobot_collision_witness_overhang_slopes",
+    "gobot_collision_witness_slopes_batch",
 }
 
 
@@ -156,10 +184,13 @@ def audit_curated_eigen(repo_root: Path) -> None:
         "3rdparty/proxsuite/include/proxsuite/proxqp/dense/dense.hpp",
         "3rdparty/proxsuite/LICENSE",
         "3rdparty/proxsuite/PROVENANCE.md",
+        "3rdparty/coal_rt/include/coal/narrowphase/gjk.h",
+        "3rdparty/coal_rt/LICENSE",
+        "3rdparty/coal_rt/PROVENANCE.md",
     ):
         if not (repo_root / required).is_file():
             raise AssertionError(f"Missing required vendored provenance/license/header file: {required}")
-    print("[OK] Curated Eigen 3.4.0 (MPL-2.0/BSD-only) + ProxSuite 0.8.4 (BSD-2-Clause) manifests verified.")
+    print("[OK] Curated Eigen 3.4.0 (MPL-2.0/BSD) + ProxSuite 0.8.4 (BSD-2) + Coal-RT 3.0.4 (BSD-3) manifests verified.")
 
 
 def verify_negative_configure_guards(
@@ -328,7 +359,7 @@ def check_shared_symbols(shared_lib: Path, system_name: str) -> None:
     leaked_internal = [
         s for s in exported
         if s not in EXPECTED_C_ABI_SYMBOLS
-        and any(tok in s.lower() for tok in ("eigen", "proxsuite", "proxqp"))
+        and any(tok in s.lower() for tok in ("eigen", "proxsuite", "proxqp", "coal", "fcl"))
     ]
     unexpected = [
         s for s in exported
@@ -341,9 +372,37 @@ def check_shared_symbols(shared_lib: Path, system_name: str) -> None:
     if missing:
         raise AssertionError(f"Missing expected C ABI symbols in {shared_lib}: {sorted(missing)}")
     if leaked_internal:
-        raise AssertionError(f"Internal Eigen/ProxSuite symbols leaked in {shared_lib}: {leaked_internal[:10]}")
+        raise AssertionError(f"Internal Eigen/ProxSuite/Coal symbols leaked in {shared_lib}: {leaked_internal[:10]}")
     if unexpected:
         raise AssertionError(f"Unexpected public symbols exported by {shared_lib}: {unexpected[:10]}")
+
+
+def check_static_archive_isolation(static_lib: Path, system_name: str) -> None:
+    if system_name not in {"Linux", "Darwin"}:
+        return
+    nm_out = run(["nm", "-A", str(static_lib)])
+    leaked = []
+    rt_count = 0
+    for line in nm_out.splitlines():
+        if "13gobot_coal_rt" in line:
+            rt_count += 1
+        if "3hpp3fcl" in line:
+            leaked.append(line)
+        elif "4coal" in line and "13gobot_coal_rt" not in line:
+            if any(
+                prefix in line
+                for prefix in ("_ZN4coal", "_ZNK4coal", "_ZTVN4coal", "_ZTIN4coal", "_ZTSN4coal")
+            ):
+                leaked.append(line)
+    if leaked:
+        raise AssertionError(
+            f"Un-isolated `namespace coal` or `hpp::fcl` symbols found in static {static_lib}: {leaked[:5]}"
+        )
+    if rt_count == 0:
+        raise AssertionError(
+            f"Expected private `gobot_coal_rt` symbols in static {static_lib}, found 0"
+        )
+    print(f"  Static archive isolation OK ({static_lib.name}): 0 ::coal::/hpp::fcl leaks, {rt_count} gobot_coal_rt symbols.")
 
 
 def check_installed_cmake_relocatable(install_dir: Path, repo_root: Path, build_dir: Path) -> None:
@@ -373,6 +432,8 @@ def check_installed_cmake_relocatable(install_dir: Path, repo_root: Path, build_
         "share/licenses/gobot/eigen/PROVENANCE.md",
         "share/licenses/gobot/proxsuite/LICENSE",
         "share/licenses/gobot/proxsuite/PROVENANCE.md",
+        "share/licenses/gobot/coal/LICENSE",
+        "share/licenses/gobot/coal/PROVENANCE.md",
     ):
         if not (install_dir / lic).is_file():
             raise AssertionError(f"Missing installed license file: {install_dir / lic}")
@@ -441,6 +502,7 @@ def verify_mode(
         static_lib = lib_dir / "libgobot.a"
         if not static_lib.is_file():
             raise AssertionError(f"Missing installed static library: {static_lib}")
+        check_static_archive_isolation(static_lib, system_name)
 
     clean_env = os.environ.copy()
     clean_env.pop("LD_LIBRARY_PATH", None)
@@ -546,8 +608,210 @@ def verify_alloc_check_mode(
         shared_lib = real_libs[0] if real_libs else lib_candidates[0]
         check_dynamic_deps(shared_lib, system_name, expect_rpath_install_name=(system_name == "Darwin"))
         check_shared_symbols(shared_lib, system_name)
+    else:
+        static_lib = lib_dir / "libgobot.a"
+        if not static_lib.is_file():
+            raise AssertionError(f"Missing installed static alloc-check library: {static_lib}")
+        check_static_archive_isolation(static_lib, system_name)
     print(f"[OK] {mode_name} CTest + multi-lib single-owner + symbol isolation passed.")
     return lib_dir
+
+
+def verify_dual_coal_coexistence(
+    repo_root: Path,
+    static_lib_dir: Path,
+    static_alloc_lib_dir: Path,
+    tmp_root: Path,
+    planning_coal_dir: Path | None = None,
+) -> None:
+    if platform.system() != "Linux":
+        return
+    cxx = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
+    if not cxx:
+        raise RuntimeError("No C++ compiler found on PATH for dual-Coal coexistence test")
+
+    print("\n=== Verifying dual-Coal in-process coexistence (static libgobot.a + dynamic libcoal.so) ===", flush=True)
+
+    # 1. Build a zero-submodule dynamic `libcoal.so` fixture with upstream `namespace coal`
+    #    and default visibility so this check runs identically in CI and locally.
+    coal_fixture_dir = tmp_root / "planning-coal-fixture"
+    coal_gen_inc = coal_fixture_dir / "include" / "coal"
+    coal_gen_inc.mkdir(parents=True)
+    (coal_gen_inc / "config.hh").write_text(
+        """#ifndef COAL_CONFIG_HH
+#define COAL_CONFIG_HH
+#define COAL_VERSION "3.0.4"
+#define COAL_MAJOR_VERSION 3
+#define COAL_MINOR_VERSION 0
+#define COAL_PATCH_VERSION 4
+#define COAL_DLLIMPORT __attribute__((visibility("default")))
+#define COAL_DLLEXPORT __attribute__((visibility("default")))
+#define COAL_DLLLOCAL  __attribute__((visibility("hidden")))
+#define COAL_DLLAPI    COAL_DLLEXPORT
+#define COAL_LOCAL     COAL_DLLLOCAL
+#define COAL_UNUSED_VARIABLE(var) (void)(var)
+#endif
+""",
+        encoding="utf-8",
+    )
+    (coal_gen_inc / "deprecated.hh").write_text(
+        "#ifndef COAL_DEPRECATED_HH\n#define COAL_DEPRECATED_HH\n#define COAL_DEPRECATED\n#define COAL_DEPRECATED_MESSAGE(m)\n#endif\n",
+        encoding="utf-8",
+    )
+    (coal_gen_inc / "warning.hh").write_text(
+        "#ifndef COAL_WARNING_HH\n#define COAL_WARNING_HH\n#define COAL_WARN(m)\n#endif\n",
+        encoding="utf-8",
+    )
+
+    coal_rt_src = repo_root / "3rdparty" / "coal_rt"
+    coal_cpp_files = sorted((coal_rt_src / "src").rglob("*.cpp"))
+    obj_dir = coal_fixture_dir / "obj"
+    obj_dir.mkdir(parents=True)
+
+    def _compile_coal_obj(idx_src: tuple[int, Path]) -> str:
+        idx, src_path = idx_src
+        obj_path = obj_dir / f"coal_{idx:02d}_{src_path.stem}.o"
+        proc = subprocess.run(
+            [
+                cxx,
+                "-std=c++20",
+                "-O2",
+                "-c",
+                "-fPIC",
+                "-w",
+                "-DEIGEN_MPL2_ONLY",
+                f"-I{coal_fixture_dir / 'include'}",
+                f"-I{coal_rt_src / 'include'}",
+                f"-I{repo_root / '3rdparty' / 'eigen'}",
+                str(src_path),
+                "-o",
+                str(obj_path),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"Failed compiling {src_path.name} for fixture libcoal.so:\n{proc.stdout}")
+        return str(obj_path)
+
+    max_workers = max(1, min(len(coal_cpp_files), os.cpu_count() or 4))
+    print(f"+ compiling {len(coal_cpp_files)} Coal fixture objects in parallel ({max_workers} workers)...", flush=True)
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        coal_objs = list(pool.map(_compile_coal_obj, enumerate(coal_cpp_files)))
+
+    fixture_so = coal_fixture_dir / "libcoal.so"
+    run(
+        [
+            cxx,
+            "-shared",
+            "-Wl,-soname,libcoal.so",
+            *coal_objs,
+            "-o",
+            str(fixture_so),
+        ]
+    )
+
+    targets: list[tuple[str, Path, list[Path], list[str]]] = [
+        (
+            "fixture-libcoal",
+            coal_fixture_dir,
+            [coal_fixture_dir / "include", coal_rt_src / "include"],
+            [],
+        )
+    ]
+    if planning_coal_dir is not None:
+        p_lib = planning_coal_dir / "lib"
+        p_gen_inc = planning_coal_dir / "include"
+        p_src_inc = repo_root / "3rdparty" / "coal" / "include"
+        if (p_lib / "libcoal.so").exists() and p_src_inc.is_dir():
+            targets.append(
+                (
+                    "desktop-libcoal",
+                    p_lib,
+                    [p_gen_inc, p_src_inc],
+                    ["-DGOBOT_COEXIST_USE_HIGHLEVEL_DISTANCE=1"],
+                )
+            )
+
+    coexist_src = repo_root / "tests" / "control" / "test_control_coal_coexist.cpp"
+    for target_label, coal_lib_dir, coal_inc_dirs, extra_defs in targets:
+        for ac_label, gobot_lib_dir in (
+            ("static-off", static_lib_dir),
+            ("static-alloc-check", static_alloc_lib_dir),
+        ):
+            gobot_a = gobot_lib_dir / "libgobot.a"
+            for order in ("gobot-first", "coal-first"):
+                out_bin = tmp_root / f"coexist-{target_label}-{ac_label}-{order}"
+                coal_link = [
+                    "-Wl,--no-as-needed",
+                    f"-L{coal_lib_dir}",
+                    "-lcoal",
+                    f"-Wl,-rpath,{coal_lib_dir}",
+                ]
+                link_seq = (
+                    [str(gobot_a), *coal_link]
+                    if order == "gobot-first"
+                    else [*coal_link, str(gobot_a)]
+                )
+                inc_flags = [
+                    f"-I{repo_root / 'include'}",
+                    *[f"-I{d}" for d in coal_inc_dirs],
+                    f"-I{repo_root / '3rdparty' / 'eigen'}",
+                ]
+                run(
+                    [
+                        cxx,
+                        "-std=c++20",
+                        "-O2",
+                        "-Wall",
+                        "-Wextra",
+                        "-Wpedantic",
+                        *extra_defs,
+                        *inc_flags,
+                        str(coexist_src),
+                        *link_seq,
+                        "-ldl",
+                        "-lpthread",
+                        "-lm",
+                        "-o",
+                        str(out_bin),
+                    ]
+                )
+                out = run([str(out_bin)])
+                print(f"  [{target_label}/{ac_label}/{order}] {out.strip()}")
+
+                dyn = run(["readelf", "-d", str(out_bin)])
+                if "libcoal.so" not in dyn:
+                    raise AssertionError(f"{out_bin} did not dynamically link libcoal.so:\n{dyn}")
+                nm_demangled = run(["nm", "-C", str(out_bin)])
+                strong_coal = [
+                    line
+                    for line in nm_demangled.splitlines()
+                    if len(line.split()) >= 3
+                    and line.split()[1] in {"T", "D", "R", "B"}
+                    and line.split()[2].startswith("coal::")
+                ]
+                und_coal = [
+                    line
+                    for line in nm_demangled.splitlines()
+                    if len(line.split()) >= 2
+                    and line.split()[0] == "U"
+                    and line.split()[1].startswith("coal::")
+                ]
+                nm_raw = run(["nm", str(out_bin)])
+                rt_syms = sum(1 for line in nm_raw.splitlines() if "13gobot_coal_rt" in line)
+                if strong_coal:
+                    raise AssertionError(
+                        f"{out_bin} defined strong local coal:: symbols (ODR leak): {strong_coal[:5]}"
+                    )
+                if not und_coal:
+                    raise AssertionError(
+                        f"{out_bin} did not resolve coal:: symbols dynamically from libcoal.so"
+                    )
+                if rt_syms == 0:
+                    raise AssertionError(f"{out_bin} missing private gobot_coal_rt symbols")
+    print("[OK] Dual-Coal coexistence verified across both link orders, symbol tables, results & zero-alloc.")
 
 
 def _build_synthetic_shared_lib(
@@ -589,7 +853,7 @@ def _build_synthetic_shared_lib(
 {extra_stub_code}
 
 uint32_t gobot_abi_version(void) {{ return {abi_major}U; }}
-uint32_t gobot_abi_minor_version(void) {{ return 1U; }}
+uint32_t gobot_abi_minor_version(void) {{ return 2U; }}
 uint64_t gobot_build_features_mask(void) {{ return {features_expr}; }}
 const char* gobot_version_string(void) {{ return "0.0.0-fake"; }}
 const char* gobot_status_string(gobot_status_t s) {{
@@ -696,6 +960,33 @@ gobot_status_t gobot_alloc_check_probe_eigen(double* o) {{ (void)o; return GOBOT
 gobot_status_t gobot_alloc_check_probe_cpp_new(double* o) {{ (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
 gobot_status_t gobot_alloc_check_probe_cpp_new_aligned(uint64_t a, double* o) {{ (void)a; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
 gobot_status_t gobot_alloc_check_probe_cpp_new_nothrow(double* o) {{ (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+const char* gobot_collision_shape_kind_string(gobot_collision_shape_kind_t k) {{ (void)k; return "FAKE"; }}
+const char* gobot_collision_query_status_string(gobot_collision_query_status_t s) {{ (void)s; return "FAKE"; }}
+const char* gobot_collision_stop_reason_string(gobot_collision_stop_reason_t r) {{ (void)r; return "FAKE"; }}
+gobot_status_t gobot_collision_shape_create_sphere(double r, gobot_collision_shape_t** o) {{ (void)r; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_shape_create_capsule(double r, double h, gobot_collision_shape_t** o) {{ (void)r; (void)h; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_shape_create_box(double x, double y, double z, gobot_collision_shape_t** o) {{ (void)x; (void)y; (void)z; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_shape_create_cylinder(double r, double h, gobot_collision_shape_t** o) {{ (void)r; (void)h; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_shape_create_ellipsoid(double x, double y, double z, gobot_collision_shape_t** o) {{ (void)x; (void)y; (void)z; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_shape_create_halfspace(const double n[3], double off, gobot_collision_shape_t** o) {{ (void)n; (void)off; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_shape_create_convex(const double* p, uint64_t n, double s, gobot_collision_shape_t** o) {{ (void)p; (void)n; (void)s; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+void gobot_collision_shape_destroy(gobot_collision_shape_t* s) {{ (void)s; }}
+gobot_status_t gobot_collision_shape_kind(const gobot_collision_shape_t* s, gobot_collision_shape_kind_t* o) {{ (void)s; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_shape_convex_vertex_count(const gobot_collision_shape_t* s, uint64_t* o) {{ (void)s; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_shape_local_bounds(const gobot_collision_shape_t* s, gobot_collision_local_bounds_t* o) {{ (void)s; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_solver_create(const gobot_collision_solver_config_t* c, gobot_collision_solver_t** o) {{ (void)c; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+void gobot_collision_solver_destroy(gobot_collision_solver_t* s) {{ (void)s; }}
+gobot_status_t gobot_collision_solver_config(const gobot_collision_solver_t* s, gobot_collision_solver_config_t* o) {{ (void)s; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_transform_aabb(const gobot_collision_shape_t* s, const gobot_transform_t* t, gobot_aabb_t* o) {{ (void)s; (void)t; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_transform_aabbs(const gobot_collision_shape_t* const* s, const gobot_transform_t* t, uint64_t n, gobot_aabb_t* o) {{ (void)s; (void)t; (void)n; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_transform_halfspace(const gobot_collision_shape_t* s, const gobot_transform_t* t, gobot_collision_halfspace_world_t* o) {{ (void)s; (void)t; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_broad_phase_lower_bound(const gobot_collision_shape_t* a, const gobot_transform_t* ta, const gobot_collision_shape_t* b, const gobot_transform_t* tb, gobot_collision_broad_phase_result_t* o) {{ (void)a; (void)ta; (void)b; (void)tb; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_broad_phase_batch(const gobot_collision_shape_t* const* s, const gobot_transform_t* t, uint64_t ns, const gobot_collision_pair_index_t* p, uint64_t np, gobot_collision_broad_phase_result_t* o) {{ (void)s; (void)t; (void)ns; (void)p; (void)np; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_distance(gobot_collision_solver_t* sv, const gobot_collision_shape_t* a, const gobot_transform_t* ta, const gobot_collision_shape_t* b, const gobot_transform_t* tb, const gobot_collision_query_options_t* opt, gobot_collision_distance_result_t* o) {{ (void)sv; (void)a; (void)ta; (void)b; (void)tb; (void)opt; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_distance_batch(gobot_collision_solver_t* sv, const gobot_collision_shape_t* const* s, const gobot_transform_t* t, uint64_t ns, const gobot_collision_batch_query_t* q, uint64_t nq, gobot_collision_distance_result_t* o) {{ (void)sv; (void)s; (void)t; (void)ns; (void)q; (void)nq; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_prepare_witness_context(const gobot_collision_shape_t* s, const gobot_transform_t* t, const double n[3], const double w[3], gobot_collision_witness_context_t* o) {{ (void)s; (void)t; (void)n; (void)w; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_witness_overhang_slopes(const gobot_collision_shape_t* s, const gobot_collision_witness_context_t* c, const gobot_transform_t* t, const double d[3], double a, double* sp, double* sn) {{ (void)s; (void)c; (void)t; (void)d; (void)a; (void)sp; (void)sn; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_witness_slopes_batch(const gobot_collision_shape_t* s, const gobot_collision_witness_context_t* c, const gobot_transform_t* t, const double* d, const double* a, uint64_t n, double* sp, double* sn) {{ (void)s; (void)c; (void)t; (void)d; (void)a; (void)n; (void)sp; (void)sn; return GOBOT_STATUS_UNSUPPORTED; }}
 """,
         encoding="utf-8",
     )
@@ -1197,6 +1488,12 @@ def main() -> int:
         action="store_true",
         help="Pass --offline to Cargo when running --with-clarabel",
     )
+    parser.add_argument(
+        "--planning-coal-dir",
+        type=Path,
+        default=None,
+        help="Optional prebuilt desktop planning coal directory (containing lib/libcoal.so) for extra coexistence proof",
+    )
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parents[1]
@@ -1254,6 +1551,13 @@ def main() -> int:
             shared=True,
             tmp_root=tmp_root,
         )
+        verify_dual_coal_coexistence(
+            repo_root=repo_root,
+            static_lib_dir=static_lib_dir,
+            static_alloc_lib_dir=static_alloc_lib_dir,
+            tmp_root=tmp_root,
+            planning_coal_dir=args.planning_coal_dir,
+        )
         if not args.skip_rust:
             verify_rust_sdk_and_external_consumer(
                 repo_root=repo_root,
@@ -1270,7 +1574,7 @@ def main() -> int:
                 clarabel_offline=args.clarabel_offline,
             )
 
-    print("\nALL GOBOT CONTROL SDK M1.1–M1.3 CHECKS PASSED.")
+    print("\nALL GOBOT CONTROL SDK M1.1–M1.4 CHECKS PASSED.")
     return 0
 
 

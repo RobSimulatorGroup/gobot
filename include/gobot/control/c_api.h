@@ -1,18 +1,18 @@
 /*
- * Gobot standalone control SDK pure-C ABI (v1.1 — M1.2 + M1.3).
+ * Gobot standalone control SDK pure-C ABI (v1.2 — M1.2 + M1.3 + M1.4).
  *
  * Guarantees:
  * - Strictly IEEE-754 double (`f64`) precision for all numerical arguments.
  * - Fixed-width `int32_t` status codes and zero-padding `struct_size`-versioned
  *   POD descriptors for ABI forward/backward compatibility.
  * - Caller-owned pre-allocated workspaces (SPD) and pre-allocated opaque solver
- *   handles (dense ProxQP) with zero hot-loop heap allocations and zero hidden
- *   solver threads or global solver singletons.
+ *   handles (dense ProxQP, real-time Coal GJK/EPA) with zero hot-loop heap
+ *   allocations and zero hidden solver threads or global solver singletons.
  * - Explicit matrix storage layout: SPD kernels use column-major storage; dense
- *   QP descriptors use row-major storage (`h_row_major`, `a_eq_row_major`,
- *   `a_ineq_row_major`) matching robotics WBC conventions without transposition.
+ *   QP descriptors and 3D rotation matrices (`rot_row_major`) use row-major
+ *   storage matching robotics WBC / MuJoCo conventions without transposition.
  * - Zero C++ exceptions crossing the C ABI boundary.
- * - Zero Eigen or ProxSuite headers exposed publicly.
+ * - Zero Eigen, ProxSuite, or Coal headers or namespaces exposed publicly.
  *
  * Copyright (c) 2021-2026, RobSimulatorGroup.
  * SPDX-License-Identifier: Apache-2.0
@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 #define GOBOT_CONTROL_ABI_MAJOR 1U
-#define GOBOT_CONTROL_ABI_MINOR 1U
+#define GOBOT_CONTROL_ABI_MINOR 2U
 #define GOBOT_CONTROL_ABI_VERSION GOBOT_CONTROL_ABI_MAJOR
 
 /* Hard upper bound for the M1.2 caller-owned dense SPD smoke workspace. */
@@ -41,6 +41,19 @@ extern "C" {
 #define GOBOT_QP_MAX_VARS 24U
 #define GOBOT_QP_MAX_EQ   12U
 #define GOBOT_QP_MAX_INEQ 96U
+
+/* Rotation matrix SO(3) validation tolerances for M1.4 3D rigid transforms:
+ *   max_{i,j} |(R^T R - I)_{ij}| <= GOBOT_ROTATION_ORTHO_TOL
+ *   |det(R) - 1.0|               <= GOBOT_ROTATION_DET_TOL
+ * Strictly rejects scaling, shear, reflections (det = -1), and singular matrices. */
+#define GOBOT_ROTATION_ORTHO_TOL 1e-6
+#define GOBOT_ROTATION_DET_TOL   1e-5
+
+/* Hard upper bounds for M1.4 collision solver configuration. */
+#define GOBOT_COLLISION_DEFAULT_GJK_MAX_ITER 128U
+#define GOBOT_COLLISION_DEFAULT_EPA_MAX_ITER 64U
+#define GOBOT_COLLISION_MAX_GJK_ITER         4096U
+#define GOBOT_COLLISION_MAX_EPA_ITER         1024U
 
 /* Build-feature bitmask returned by `gobot_build_features_mask()`. */
 #define GOBOT_FEATURE_CONTROL_F64 (1ULL << 0)
@@ -346,6 +359,241 @@ typedef struct gobot_alloc_counts_t {
 #define GOBOT_ALLOC_COUNTS_INIT \
     { (uint32_t)sizeof(gobot_alloc_counts_t), 0U, 0ULL, 0ULL, 0ULL }
 
+/* ==========================================================================
+ * Real-time collision & geometric query types (v1.2 / M1.4)
+ * ========================================================================== */
+
+typedef int32_t gobot_collision_shape_kind_t;
+
+enum {
+    GOBOT_COLLISION_SHAPE_SPHERE = 0,
+    GOBOT_COLLISION_SHAPE_CAPSULE = 1,
+    GOBOT_COLLISION_SHAPE_BOX = 2,
+    GOBOT_COLLISION_SHAPE_CYLINDER = 3,
+    GOBOT_COLLISION_SHAPE_ELLIPSOID = 4,
+    GOBOT_COLLISION_SHAPE_HALFSPACE = 5,
+    GOBOT_COLLISION_SHAPE_CONVEX = 6
+};
+
+/* Certified mathematical outcome of a valid collision distance query.
+ *
+ * Three-way safety distinction:
+ * 1. Invalid inputs (NULL, bad struct_size, NaN/Inf, non-SO(3) rotation,
+ *    Halfspace-Halfspace, bad FP env) fail closed via non-OK `gobot_status_t`
+ *    and leave output buffers completely untouched.
+ * 2. `CERTIFIED`: exact distance, finite witness points, and unit normal
+ *    (`A -> B`, `normal_valid == 1`) safe for avoidance constraints.
+ *    `BEYOND_BOUND`: exact GJK separating-hyperplane certificate proving
+ *    `true_distance >= lower_bound_m` strictly beyond `distance_upper_bound`;
+ *    `normal_valid == 0` and `normal_a_to_b == [0, 0, 0]`.
+ * 3. `CONSERVATIVE_STOP`: solver retries did not converge or produced a
+ *    degenerate normal. `distance_m == 0.0`, `penetrating == 1`,
+ *    `normal_valid == 0`, and `normal_a_to_b` is strictly ZEROED `[0, 0, 0]`
+ *    (NEVER a fake `[0, 0, 1]` placeholder vector!). Downstream controllers
+ *    MUST treat this as a conservative stop/hold and MUST NOT use
+ *    `normal_a_to_b` as an avoidance direction. */
+typedef int32_t gobot_collision_query_status_t;
+
+enum {
+    GOBOT_COLLISION_QUERY_CERTIFIED = 0,
+    GOBOT_COLLISION_QUERY_BEYOND_BOUND = 1,
+    GOBOT_COLLISION_QUERY_CONSERVATIVE_STOP = 2
+};
+
+/* Diagnostic reason when `query_status == GOBOT_COLLISION_QUERY_CONSERVATIVE_STOP`. */
+typedef int32_t gobot_collision_stop_reason_t;
+
+enum {
+    GOBOT_COLLISION_STOP_NONE = 0,
+    GOBOT_COLLISION_STOP_SOLVER_UNCONVERGED = 1,
+    GOBOT_COLLISION_STOP_DEGENERATE_NORMAL = 2
+};
+
+/* Rigid 3D transform (`position` + row-major 3x3 SO(3) rotation matrix, 104 bytes).
+ * Matches MuJoCo `xpos` / `xmat` directly. `reserved0` must be 0. */
+typedef struct gobot_transform_t {
+    uint32_t struct_size;
+    uint32_t reserved0;
+    double position[3];
+    double rot_row_major[9];
+} gobot_transform_t;
+
+#define GOBOT_TRANSFORM_IDENTITY_INIT                                        \
+    {                                                                        \
+        (uint32_t)sizeof(gobot_transform_t), 0U,                             \
+            {0.0, 0.0, 0.0},                                                 \
+            {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}                    \
+    }
+
+/* World/target-frame axis-aligned bounding box (56 bytes).
+ * `valid == 1` for bounded shapes; `valid == 0` for unbounded `Halfspace`. */
+typedef struct gobot_aabb_t {
+    uint32_t struct_size;
+    uint32_t valid;
+    double min_xyz[3];
+    double max_xyz[3];
+} gobot_aabb_t;
+
+#define GOBOT_AABB_INIT \
+    { (uint32_t)sizeof(gobot_aabb_t), 0U, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0} }
+
+/* Local-frame conservative AABB and bounding sphere of a shape (88 bytes).
+ * `is_bounded == 1` for bounded shapes (including `swept_sphere_radius`);
+ * `is_bounded == 0` for unbounded `Halfspace`. */
+typedef struct gobot_collision_local_bounds_t {
+    uint32_t struct_size;
+    uint32_t is_bounded;
+    double aabb_min[3];
+    double aabb_max[3];
+    double sphere_center[3];
+    double sphere_radius;
+} gobot_collision_local_bounds_t;
+
+#define GOBOT_COLLISION_LOCAL_BOUNDS_INIT                                    \
+    {                                                                        \
+        (uint32_t)sizeof(gobot_collision_local_bounds_t), 0U,                \
+            {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, 0.0           \
+    }
+
+/* World/target-frame transformed halfspace `{ x : dot(unit_normal, x) <= offset }` (40 bytes).
+ * `valid == 1` for `Halfspace`; `valid == 0` for bounded shapes. */
+typedef struct gobot_collision_halfspace_world_t {
+    uint32_t struct_size;
+    uint32_t valid;
+    double unit_normal[3];
+    double offset;
+} gobot_collision_halfspace_world_t;
+
+#define GOBOT_COLLISION_HALFSPACE_WORLD_INIT \
+    { (uint32_t)sizeof(gobot_collision_halfspace_world_t), 0U, {0.0, 0.0, 0.0}, 0.0 }
+
+/* Pre-allocated collision solver configuration (32 bytes). */
+typedef struct gobot_collision_solver_config_t {
+    uint32_t struct_size;
+    uint32_t gjk_max_iterations;
+    uint32_t epa_max_iterations;
+    uint32_t reserved0;
+    double gjk_tolerance;
+    double epa_tolerance;
+} gobot_collision_solver_config_t;
+
+#define GOBOT_COLLISION_SOLVER_CONFIG_INIT                                   \
+    {                                                                        \
+        (uint32_t)sizeof(gobot_collision_solver_config_t),                   \
+            GOBOT_COLLISION_DEFAULT_GJK_MAX_ITER,                            \
+            GOBOT_COLLISION_DEFAULT_EPA_MAX_ITER, 0U, 1e-12, 1e-6            \
+    }
+
+/* Optional per-query controls for early-break upper bound and warm-start ray (48 bytes). */
+typedef struct gobot_collision_query_options_t {
+    uint32_t struct_size;
+    uint32_t use_upper_bound;
+    uint32_t use_hint_ray;
+    uint32_t reserved0;
+    double distance_upper_bound;
+    double hint_ray_a[3];
+} gobot_collision_query_options_t;
+
+#define GOBOT_COLLISION_QUERY_OPTIONS_INIT                                   \
+    {                                                                        \
+        (uint32_t)sizeof(gobot_collision_query_options_t),                   \
+            0U, 0U, 0U, 0.0, {0.0, 0.0, 0.0}                                 \
+    }
+
+/* Collision distance query output (136 bytes, zero implicit padding). */
+typedef struct gobot_collision_distance_result_t {
+    uint32_t struct_size;
+    gobot_collision_query_status_t query_status;
+    gobot_collision_stop_reason_t stop_reason;
+    uint32_t penetrating;
+    uint32_t normal_valid;
+    uint32_t hint_updated;
+    double distance_m;
+    double lower_bound_m;
+    double normal_a_to_b[3];
+    double point_a[3];
+    double point_b[3];
+    double updated_hint_ray_a[3];
+} gobot_collision_distance_result_t;
+
+#define GOBOT_COLLISION_DISTANCE_RESULT_INIT                                 \
+    {                                                                        \
+        (uint32_t)sizeof(gobot_collision_distance_result_t),                 \
+            GOBOT_COLLISION_QUERY_CONSERVATIVE_STOP,                         \
+            GOBOT_COLLISION_STOP_SOLVER_UNCONVERGED,                         \
+            1U, 0U, 0U, 0.0, 0.0,                                            \
+            {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0},               \
+            {0.0, 0.0, 0.0}                                                  \
+    }
+
+/* Index pair referencing caller-supplied shape and transform arrays (8 bytes). */
+typedef struct gobot_collision_pair_index_t {
+    uint32_t index_a;
+    uint32_t index_b;
+} gobot_collision_pair_index_t;
+
+/* Broad-phase clearance lower-bound output (16 bytes).
+ * `is_valid_pair == 1` for bounded-bounded and bounded-halfspace pairs;
+ * `is_valid_pair == 0` for halfspace-halfspace (`lower_bound_m = -INFINITY`). */
+typedef struct gobot_collision_broad_phase_result_t {
+    uint32_t struct_size;
+    uint32_t is_valid_pair;
+    double lower_bound_m;
+} gobot_collision_broad_phase_result_t;
+
+#define GOBOT_COLLISION_BROAD_PHASE_RESULT_INIT \
+    { (uint32_t)sizeof(gobot_collision_broad_phase_result_t), 0U, 0.0 }
+
+/* Batch distance query descriptor indexing shared shape/transform arrays (56 bytes). */
+typedef struct gobot_collision_batch_query_t {
+    uint32_t struct_size;
+    uint32_t index_a;
+    uint32_t index_b;
+    uint32_t use_upper_bound;
+    uint32_t use_hint_ray;
+    uint32_t reserved0;
+    double distance_upper_bound;
+    double hint_ray_a[3];
+} gobot_collision_batch_query_t;
+
+#define GOBOT_COLLISION_BATCH_QUERY_INIT                                     \
+    {                                                                        \
+        (uint32_t)sizeof(gobot_collision_batch_query_t),                     \
+            0U, 0U, 0U, 0U, 0U, 0.0, {0.0, 0.0, 0.0}                         \
+    }
+
+/* Precomputed per-contact-side context for zero-allocation rotational witness-
+ * switching overhang slope queries (88 bytes, stack-allocatable POD). */
+typedef struct gobot_collision_witness_context_t {
+    uint32_t struct_size;
+    gobot_collision_shape_kind_t shape_kind;
+    uint32_t is_isotropic_sphere;
+    uint32_t valid;
+    uint64_t shape_id;
+    double n_loc[3];
+    double core_witness_loc[3];
+    double h_n;
+    double witness_support_slack_m;
+} gobot_collision_witness_context_t;
+
+#define GOBOT_COLLISION_WITNESS_CONTEXT_INIT                                 \
+    {                                                                        \
+        (uint32_t)sizeof(gobot_collision_witness_context_t),                 \
+            GOBOT_COLLISION_SHAPE_SPHERE, 0U, 0U, 0ULL,                      \
+            {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, 0.0, 0.0                       \
+    }
+
+/* Immutable opaque collision shape handle (thread-safe: Send + Sync). */
+typedef struct gobot_collision_shape_t gobot_collision_shape_t;
+
+/* Pre-allocated opaque GJK/EPA collision solver handle.
+ * Thread ownership contract:
+ * - Supports ownership transfer across threads (`Send`).
+ * - Must NOT be invoked concurrently on the same handle (`!Sync`).
+ * - Pre-allocates EPA vertex/face storage once at creation so even the first
+ *   penetrating query performs zero hot-loop heap allocations. */
+typedef struct gobot_collision_solver_t gobot_collision_solver_t;
+
 /* Mandatory ABI & build-feature handshake entry points (ADR 0062 §2). */
 GOBOT_CONTROL_API uint32_t gobot_abi_version(void);
 GOBOT_CONTROL_API uint32_t gobot_abi_minor_version(void);
@@ -504,6 +752,149 @@ GOBOT_CONTROL_API gobot_status_t gobot_alloc_check_probe_cpp_new_aligned(
     uint64_t align_bytes,
     double* out_val);
 GOBOT_CONTROL_API gobot_status_t gobot_alloc_check_probe_cpp_new_nothrow(double* out_val);
+
+/* ==========================================================================
+ * Real-time Coal collision & geometric query C ABI (v1.2 / M1.4)
+ *
+ * Every entry point validates the calling thread's IEEE-754 FP environment
+ * (`FE_TONEAREST`, zero FTZ/DAZ), validates transform finiteness and SO(3)
+ * orthogonality/det=+1, performs zero hot-loop heap allocations during queries
+ * and geometric helpers, and leaves output buffers untouched on non-OK status.
+ * ========================================================================== */
+GOBOT_CONTROL_API const char* gobot_collision_shape_kind_string(
+    gobot_collision_shape_kind_t kind);
+GOBOT_CONTROL_API const char* gobot_collision_query_status_string(
+    gobot_collision_query_status_t query_status);
+GOBOT_CONTROL_API const char* gobot_collision_stop_reason_string(
+    gobot_collision_stop_reason_t stop_reason);
+
+/* Shape construction & introspection (heap-allocates immutable shape once). */
+GOBOT_CONTROL_API gobot_status_t gobot_collision_shape_create_sphere(
+    double radius,
+    gobot_collision_shape_t** out_shape);
+GOBOT_CONTROL_API gobot_status_t gobot_collision_shape_create_capsule(
+    double radius,
+    double half_length,
+    gobot_collision_shape_t** out_shape);
+GOBOT_CONTROL_API gobot_status_t gobot_collision_shape_create_box(
+    double hx,
+    double hy,
+    double hz,
+    gobot_collision_shape_t** out_shape);
+GOBOT_CONTROL_API gobot_status_t gobot_collision_shape_create_cylinder(
+    double radius,
+    double half_length,
+    gobot_collision_shape_t** out_shape);
+GOBOT_CONTROL_API gobot_status_t gobot_collision_shape_create_ellipsoid(
+    double rx,
+    double ry,
+    double rz,
+    gobot_collision_shape_t** out_shape);
+GOBOT_CONTROL_API gobot_status_t gobot_collision_shape_create_halfspace(
+    const double normal[3],
+    double offset,
+    gobot_collision_shape_t** out_shape);
+GOBOT_CONTROL_API gobot_status_t gobot_collision_shape_create_convex(
+    const double* points_xyz,
+    uint64_t num_points,
+    double swept_sphere_radius,
+    gobot_collision_shape_t** out_shape);
+GOBOT_CONTROL_API void gobot_collision_shape_destroy(gobot_collision_shape_t* shape);
+
+GOBOT_CONTROL_API gobot_status_t gobot_collision_shape_kind(
+    const gobot_collision_shape_t* shape,
+    gobot_collision_shape_kind_t* out_kind);
+GOBOT_CONTROL_API gobot_status_t gobot_collision_shape_convex_vertex_count(
+    const gobot_collision_shape_t* shape,
+    uint64_t* out_num_vertices);
+GOBOT_CONTROL_API gobot_status_t gobot_collision_shape_local_bounds(
+    const gobot_collision_shape_t* shape,
+    gobot_collision_local_bounds_t* out_bounds);
+
+/* Pre-allocated GJK/EPA solver lifecycle (`config == NULL` uses default tolerances). */
+GOBOT_CONTROL_API gobot_status_t gobot_collision_solver_create(
+    const gobot_collision_solver_config_t* config,
+    gobot_collision_solver_t** out_solver);
+GOBOT_CONTROL_API void gobot_collision_solver_destroy(gobot_collision_solver_t* solver);
+GOBOT_CONTROL_API gobot_status_t gobot_collision_solver_config(
+    const gobot_collision_solver_t* solver,
+    gobot_collision_solver_config_t* out_config);
+
+/* Single & batch world-frame AABB / halfspace transforms (zero allocations). */
+GOBOT_CONTROL_API gobot_status_t gobot_collision_transform_aabb(
+    const gobot_collision_shape_t* shape,
+    const gobot_transform_t* transform,
+    gobot_aabb_t* out_aabb);
+GOBOT_CONTROL_API gobot_status_t gobot_collision_transform_aabbs(
+    const gobot_collision_shape_t* const* shapes,
+    const gobot_transform_t* transforms,
+    uint64_t count,
+    gobot_aabb_t* out_aabbs);
+GOBOT_CONTROL_API gobot_status_t gobot_collision_transform_halfspace(
+    const gobot_collision_shape_t* shape,
+    const gobot_transform_t* transform,
+    gobot_collision_halfspace_world_t* out_halfspace);
+
+/* Single & batch broad-phase clearance lower bounds (zero allocations). */
+GOBOT_CONTROL_API gobot_status_t gobot_collision_broad_phase_lower_bound(
+    const gobot_collision_shape_t* shape_a,
+    const gobot_transform_t* tf_a,
+    const gobot_collision_shape_t* shape_b,
+    const gobot_transform_t* tf_b,
+    gobot_collision_broad_phase_result_t* out_result);
+GOBOT_CONTROL_API gobot_status_t gobot_collision_broad_phase_batch(
+    const gobot_collision_shape_t* const* shapes,
+    const gobot_transform_t* transforms,
+    uint64_t num_shapes,
+    const gobot_collision_pair_index_t* pairs,
+    uint64_t num_pairs,
+    gobot_collision_broad_phase_result_t* out_results);
+
+/* Single & batch exact signed-distance GJK/EPA queries (zero allocations).
+ * `options == NULL` runs an unbounded query without a hint ray. */
+GOBOT_CONTROL_API gobot_status_t gobot_collision_distance(
+    gobot_collision_solver_t* solver,
+    const gobot_collision_shape_t* shape_a,
+    const gobot_transform_t* tf_a,
+    const gobot_collision_shape_t* shape_b,
+    const gobot_transform_t* tf_b,
+    const gobot_collision_query_options_t* options,
+    gobot_collision_distance_result_t* out_result);
+GOBOT_CONTROL_API gobot_status_t gobot_collision_distance_batch(
+    gobot_collision_solver_t* solver,
+    const gobot_collision_shape_t* const* shapes,
+    const gobot_transform_t* transforms,
+    uint64_t num_shapes,
+    const gobot_collision_batch_query_t* queries,
+    uint64_t num_queries,
+    gobot_collision_distance_result_t* out_results);
+
+/* Rotational witness-switching overhang context & single/batch slopes (zero allocations).
+ * `outward_normal_base` MUST be a finite unit vector pointing strictly OUT of `shape`.
+ * Returns `GOBOT_STATUS_UNSUPPORTED` for unbounded `Halfspace`. */
+GOBOT_CONTROL_API gobot_status_t gobot_collision_prepare_witness_context(
+    const gobot_collision_shape_t* shape,
+    const gobot_transform_t* transform,
+    const double outward_normal_base[3],
+    const double witness_base[3],
+    gobot_collision_witness_context_t* out_ctx);
+GOBOT_CONTROL_API gobot_status_t gobot_collision_witness_overhang_slopes(
+    const gobot_collision_shape_t* shape,
+    const gobot_collision_witness_context_t* ctx,
+    const gobot_transform_t* transform,
+    const double tangent_dir_base[3],
+    double cap_angle_rad,
+    double* out_slope_pos,
+    double* out_slope_neg);
+GOBOT_CONTROL_API gobot_status_t gobot_collision_witness_slopes_batch(
+    const gobot_collision_shape_t* shape,
+    const gobot_collision_witness_context_t* ctx,
+    const gobot_transform_t* transform,
+    const double* tangent_dirs_base_xyz,
+    const double* cap_angles_rad,
+    uint64_t count,
+    double* out_slopes_pos,
+    double* out_slopes_neg);
 
 #ifdef __cplusplus
 }

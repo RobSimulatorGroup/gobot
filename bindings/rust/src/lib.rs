@@ -1,16 +1,18 @@
-//! Safe Rust SDK for Gobot standalone precision control algorithms (C ABI v1.1).
+//! Safe Rust SDK for Gobot standalone precision control algorithms (C ABI v1.2).
 //!
 //! # Guarantees
 //! - Single Rust dependency hiding private C ABI bindings (`ffi.rs` is private) with
 //!   zero external crates.io dependencies.
 //! - Built via Gobot's authoritative CMake `GOB_BUILD_PROFILE=control` (or linked against a
 //!   prebuilt control SDK via `GOBOT_LIB_DIR`), defaulting to static `libgobot.a`.
-//! - Enforces build-time dynamic-dependency/fast-math/symbol audits (in shared mode) and
+//! - Enforces build-time dynamic-dependency/fast-math/symbol/namespace audits and
 //!   mandatory startup ABI, build-feature, FMA-contraction, and subnormal handshakes.
-//! - Zero hot-loop heap allocations via caller-owned SPD workspaces and pre-allocated
-//!   dense ProxQP solver handles, backed by opt-in `alloc-check` instrumentation.
+//! - Zero hot-loop heap allocations via caller-owned SPD workspaces, pre-allocated
+//!   dense ProxQP solver handles, and pre-allocated real-time Coal GJK/EPA handles
+//!   (single and batch C ABI v1.2), backed by opt-in `alloc-check` instrumentation.
 
 mod alloc_check;
+mod collision;
 mod error;
 mod ffi;
 mod handshake;
@@ -22,6 +24,13 @@ pub use crate::alloc_check::{
     probe_trigger_cpp_new_alloc, probe_trigger_cpp_new_nothrow_alloc, probe_trigger_eigen_alloc,
     reset_global_alloc_counts, reset_thread_alloc_counts, set_global_alloc_counting,
     set_thread_alloc_counting, thread_alloc_counts, AllocCounts,
+};
+pub use crate::collision::{
+    broad_phase_batch, broad_phase_lower_bound, transform_aabbs, Aabb3, AabbSlot, BroadPhaseResult,
+    CertifiedContact, CollisionBatchQuery, CollisionDistanceOutcome, CollisionDistanceSlot,
+    CollisionPairIndex, CollisionQueryOptions, CollisionShape, CollisionShapeKind,
+    CollisionShapeRef, CollisionSolver, CollisionSolverConfig, CollisionStopReason,
+    ConservativeStop, HalfspaceWorld, LocalBounds, Transform3, WitnessContext,
 };
 pub use crate::error::{Error, Result, Status};
 pub use crate::handshake::{
@@ -181,5 +190,59 @@ impl ControlSdk {
         dual_ub: &[f64],
     ) -> Result<bool> {
         verify_primal_infeasibility_certificate(problem, dual_eq, dual_ineq, dual_lb, dual_ub)
+    }
+
+    /// Creates a pre-allocated real-time Coal GJK/EPA solver with default tolerances.
+    #[inline]
+    pub fn create_collision_solver(&self) -> Result<CollisionSolver> {
+        CollisionSolver::new_unchecked_handshake(None)
+    }
+
+    /// Creates a pre-allocated real-time Coal GJK/EPA solver with custom tolerances.
+    #[inline]
+    pub fn create_collision_solver_with_config(
+        &self,
+        config: &CollisionSolverConfig,
+    ) -> Result<CollisionSolver> {
+        CollisionSolver::new_unchecked_handshake(Some(config))
+    }
+
+    #[inline]
+    pub fn create_sphere(&self, radius: f64) -> Result<CollisionShape> {
+        CollisionShape::sphere_unchecked(radius)
+    }
+
+    #[inline]
+    pub fn create_capsule(&self, radius: f64, half_length: f64) -> Result<CollisionShape> {
+        CollisionShape::capsule_unchecked(radius, half_length)
+    }
+
+    #[inline]
+    pub fn create_box(&self, half_extents: [f64; 3]) -> Result<CollisionShape> {
+        CollisionShape::box_half_extents_unchecked(half_extents)
+    }
+
+    #[inline]
+    pub fn create_cylinder(&self, radius: f64, half_length: f64) -> Result<CollisionShape> {
+        CollisionShape::cylinder_unchecked(radius, half_length)
+    }
+
+    #[inline]
+    pub fn create_ellipsoid(&self, radii: [f64; 3]) -> Result<CollisionShape> {
+        CollisionShape::ellipsoid_unchecked(radii)
+    }
+
+    #[inline]
+    pub fn create_halfspace(&self, normal: [f64; 3], offset: f64) -> Result<CollisionShape> {
+        CollisionShape::halfspace_unchecked(normal, offset)
+    }
+
+    #[inline]
+    pub fn create_convex_points(
+        &self,
+        points: &[[f64; 3]],
+        swept_sphere_radius: f64,
+    ) -> Result<CollisionShape> {
+        CollisionShape::convex_points_unchecked(points, swept_sphere_radius)
     }
 }

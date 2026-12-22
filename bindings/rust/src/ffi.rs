@@ -1,4 +1,4 @@
-//! Private raw C ABI bindings matching `include/gobot/control/c_api.h` (v1.1).
+//! Private raw C ABI bindings matching `include/gobot/control/c_api.h` (v1.2).
 //!
 //! This module is intentionally private to the `gobot` crate so external Rust
 //! consumers interact solely through the safe Rust API surface.
@@ -7,7 +7,7 @@ use core::ffi::{c_char, c_void};
 use core::mem::{align_of, offset_of, size_of};
 
 pub(crate) const GOBOT_CONTROL_ABI_MAJOR: u32 = 1;
-pub(crate) const GOBOT_CONTROL_ABI_MINOR: u32 = 1;
+pub(crate) const GOBOT_CONTROL_ABI_MINOR: u32 = 2;
 pub(crate) const GOBOT_CONTROL_MAX_SPD_DIM: u32 = 64;
 
 pub(crate) const GOBOT_QP_MAX_VARS: usize = 24;
@@ -55,6 +55,27 @@ pub(crate) const GOBOT_QP_BACKEND_PRIMAL_INFEASIBLE: GobotQpBackendStatus = 2;
 pub(crate) const GOBOT_QP_BACKEND_SOLVED_CLOSEST_PRIMAL_FEASIBLE: GobotQpBackendStatus = 3;
 pub(crate) const GOBOT_QP_BACKEND_DUAL_INFEASIBLE: GobotQpBackendStatus = 4;
 pub(crate) const GOBOT_QP_BACKEND_NOT_RUN: GobotQpBackendStatus = 5;
+
+pub(crate) const GOBOT_COLLISION_DEFAULT_GJK_MAX_ITER: u32 = 128;
+pub(crate) const GOBOT_COLLISION_DEFAULT_EPA_MAX_ITER: u32 = 64;
+
+pub(crate) type GobotCollisionShapeKind = i32;
+pub(crate) const GOBOT_COLLISION_SHAPE_SPHERE: GobotCollisionShapeKind = 0;
+pub(crate) const GOBOT_COLLISION_SHAPE_CAPSULE: GobotCollisionShapeKind = 1;
+pub(crate) const GOBOT_COLLISION_SHAPE_BOX: GobotCollisionShapeKind = 2;
+pub(crate) const GOBOT_COLLISION_SHAPE_CYLINDER: GobotCollisionShapeKind = 3;
+pub(crate) const GOBOT_COLLISION_SHAPE_ELLIPSOID: GobotCollisionShapeKind = 4;
+pub(crate) const GOBOT_COLLISION_SHAPE_HALFSPACE: GobotCollisionShapeKind = 5;
+pub(crate) const GOBOT_COLLISION_SHAPE_CONVEX: GobotCollisionShapeKind = 6;
+
+pub(crate) type GobotCollisionQueryStatus = i32;
+pub(crate) const GOBOT_COLLISION_QUERY_CERTIFIED: GobotCollisionQueryStatus = 0;
+pub(crate) const GOBOT_COLLISION_QUERY_BEYOND_BOUND: GobotCollisionQueryStatus = 1;
+pub(crate) const GOBOT_COLLISION_QUERY_CONSERVATIVE_STOP: GobotCollisionQueryStatus = 2;
+
+pub(crate) type GobotCollisionStopReason = i32;
+pub(crate) const GOBOT_COLLISION_STOP_SOLVER_UNCONVERGED: GobotCollisionStopReason = 1;
+pub(crate) const GOBOT_COLLISION_STOP_DEGENERATE_NORMAL: GobotCollisionStopReason = 2;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -312,6 +333,241 @@ impl Default for GobotAllocCounts {
     }
 }
 
+#[repr(C)]
+pub(crate) struct GobotCollisionShape {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub(crate) struct GobotCollisionSolver {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GobotTransform {
+    pub struct_size: u32,
+    pub reserved0: u32,
+    pub position: [f64; 3],
+    pub rot_row_major: [f64; 9],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GobotAabb {
+    pub struct_size: u32,
+    pub valid: u32,
+    pub min_xyz: [f64; 3],
+    pub max_xyz: [f64; 3],
+}
+
+impl Default for GobotAabb {
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            valid: 0,
+            min_xyz: [0.0; 3],
+            max_xyz: [0.0; 3],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GobotCollisionLocalBounds {
+    pub struct_size: u32,
+    pub is_bounded: u32,
+    pub aabb_min: [f64; 3],
+    pub aabb_max: [f64; 3],
+    pub sphere_center: [f64; 3],
+    pub sphere_radius: f64,
+}
+
+impl Default for GobotCollisionLocalBounds {
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            is_bounded: 0,
+            aabb_min: [0.0; 3],
+            aabb_max: [0.0; 3],
+            sphere_center: [0.0; 3],
+            sphere_radius: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GobotCollisionHalfspaceWorld {
+    pub struct_size: u32,
+    pub valid: u32,
+    pub unit_normal: [f64; 3],
+    pub offset: f64,
+}
+
+impl Default for GobotCollisionHalfspaceWorld {
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            valid: 0,
+            unit_normal: [0.0; 3],
+            offset: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GobotCollisionSolverConfig {
+    pub struct_size: u32,
+    pub gjk_max_iterations: u32,
+    pub epa_max_iterations: u32,
+    pub reserved0: u32,
+    pub gjk_tolerance: f64,
+    pub epa_tolerance: f64,
+}
+
+impl Default for GobotCollisionSolverConfig {
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            gjk_max_iterations: GOBOT_COLLISION_DEFAULT_GJK_MAX_ITER,
+            epa_max_iterations: GOBOT_COLLISION_DEFAULT_EPA_MAX_ITER,
+            reserved0: 0,
+            gjk_tolerance: 1e-12,
+            epa_tolerance: 1e-6,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GobotCollisionQueryOptions {
+    pub struct_size: u32,
+    pub use_upper_bound: u32,
+    pub use_hint_ray: u32,
+    pub reserved0: u32,
+    pub distance_upper_bound: f64,
+    pub hint_ray_a: [f64; 3],
+}
+
+impl Default for GobotCollisionQueryOptions {
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            use_upper_bound: 0,
+            use_hint_ray: 0,
+            reserved0: 0,
+            distance_upper_bound: 0.0,
+            hint_ray_a: [0.0; 3],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GobotCollisionDistanceResult {
+    pub struct_size: u32,
+    pub query_status: GobotCollisionQueryStatus,
+    pub stop_reason: GobotCollisionStopReason,
+    pub penetrating: u32,
+    pub normal_valid: u32,
+    pub hint_updated: u32,
+    pub distance_m: f64,
+    pub lower_bound_m: f64,
+    pub normal_a_to_b: [f64; 3],
+    pub point_a: [f64; 3],
+    pub point_b: [f64; 3],
+    pub updated_hint_ray_a: [f64; 3],
+}
+
+impl Default for GobotCollisionDistanceResult {
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            query_status: GOBOT_COLLISION_QUERY_CONSERVATIVE_STOP,
+            stop_reason: GOBOT_COLLISION_STOP_SOLVER_UNCONVERGED,
+            penetrating: 1,
+            normal_valid: 0,
+            hint_updated: 0,
+            distance_m: 0.0,
+            lower_bound_m: 0.0,
+            normal_a_to_b: [0.0; 3],
+            point_a: [0.0; 3],
+            point_b: [0.0; 3],
+            updated_hint_ray_a: [0.0; 3],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct GobotCollisionPairIndex {
+    pub index_a: u32,
+    pub index_b: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GobotCollisionBroadPhaseResult {
+    pub struct_size: u32,
+    pub is_valid_pair: u32,
+    pub lower_bound_m: f64,
+}
+
+impl Default for GobotCollisionBroadPhaseResult {
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            is_valid_pair: 0,
+            lower_bound_m: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GobotCollisionBatchQuery {
+    pub struct_size: u32,
+    pub index_a: u32,
+    pub index_b: u32,
+    pub use_upper_bound: u32,
+    pub use_hint_ray: u32,
+    pub reserved0: u32,
+    pub distance_upper_bound: f64,
+    pub hint_ray_a: [f64; 3],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GobotCollisionWitnessContext {
+    pub struct_size: u32,
+    pub shape_kind: GobotCollisionShapeKind,
+    pub is_isotropic_sphere: u32,
+    pub valid: u32,
+    pub shape_id: u64,
+    pub n_loc: [f64; 3],
+    pub core_witness_loc: [f64; 3],
+    pub h_n: f64,
+    pub witness_support_slack_m: f64,
+}
+
+impl Default for GobotCollisionWitnessContext {
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            shape_kind: GOBOT_COLLISION_SHAPE_SPHERE,
+            is_isotropic_sphere: 0,
+            valid: 0,
+            shape_id: 0,
+            n_loc: [0.0; 3],
+            core_witness_loc: [0.0; 3],
+            h_n: 0.0,
+            witness_support_slack_m: 0.0,
+        }
+    }
+}
+
 // Compile-time ABI layout verification matching static_asserts in control_sdk.cpp & qp_certifier.cpp.
 const _: () = {
     assert!(size_of::<GobotStatus>() == 4);
@@ -354,6 +610,25 @@ const _: () = {
     assert!(size_of::<GobotAllocCounts>() == 32);
     assert!(align_of::<GobotAllocCounts>() == 8);
     assert!(offset_of!(GobotAllocCounts, cpp_new_count) == 8);
+
+    assert!(size_of::<GobotCollisionShapeKind>() == 4);
+    assert!(size_of::<GobotCollisionQueryStatus>() == 4);
+    assert!(size_of::<GobotCollisionStopReason>() == 4);
+    assert!(size_of::<GobotTransform>() == 104);
+    assert!(offset_of!(GobotTransform, position) == 8);
+    assert!(offset_of!(GobotTransform, rot_row_major) == 32);
+    assert!(size_of::<GobotAabb>() == 56);
+    assert!(size_of::<GobotCollisionLocalBounds>() == 88);
+    assert!(size_of::<GobotCollisionHalfspaceWorld>() == 40);
+    assert!(size_of::<GobotCollisionSolverConfig>() == 32);
+    assert!(size_of::<GobotCollisionQueryOptions>() == 48);
+    assert!(size_of::<GobotCollisionDistanceResult>() == 136);
+    assert!(offset_of!(GobotCollisionDistanceResult, distance_m) == 24);
+    assert!(offset_of!(GobotCollisionDistanceResult, normal_a_to_b) == 40);
+    assert!(size_of::<GobotCollisionPairIndex>() == 8);
+    assert!(size_of::<GobotCollisionBroadPhaseResult>() == 16);
+    assert!(size_of::<GobotCollisionBatchQuery>() == 56);
+    assert!(size_of::<GobotCollisionWitnessContext>() == 88);
 
     #[cfg(target_pointer_width = "64")]
     {
@@ -486,4 +761,145 @@ extern "C" {
         out_val: *mut f64,
     ) -> GobotStatus;
     pub(crate) fn gobot_alloc_check_probe_cpp_new_nothrow(out_val: *mut f64) -> GobotStatus;
+
+    // Real-time Coal collision & geometric helpers (v1.2 / M1.4).
+    pub(crate) fn gobot_collision_shape_kind_string(kind: GobotCollisionShapeKind)
+        -> *const c_char;
+    pub(crate) fn gobot_collision_stop_reason_string(
+        stop_reason: GobotCollisionStopReason,
+    ) -> *const c_char;
+    pub(crate) fn gobot_collision_shape_create_sphere(
+        radius: f64,
+        out_shape: *mut *mut GobotCollisionShape,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_shape_create_capsule(
+        radius: f64,
+        half_length: f64,
+        out_shape: *mut *mut GobotCollisionShape,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_shape_create_box(
+        hx: f64,
+        hy: f64,
+        hz: f64,
+        out_shape: *mut *mut GobotCollisionShape,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_shape_create_cylinder(
+        radius: f64,
+        half_length: f64,
+        out_shape: *mut *mut GobotCollisionShape,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_shape_create_ellipsoid(
+        rx: f64,
+        ry: f64,
+        rz: f64,
+        out_shape: *mut *mut GobotCollisionShape,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_shape_create_halfspace(
+        normal: *const f64,
+        offset: f64,
+        out_shape: *mut *mut GobotCollisionShape,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_shape_create_convex(
+        points_xyz: *const f64,
+        num_points: u64,
+        swept_sphere_radius: f64,
+        out_shape: *mut *mut GobotCollisionShape,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_shape_destroy(shape: *mut GobotCollisionShape);
+    pub(crate) fn gobot_collision_shape_kind(
+        shape: *const GobotCollisionShape,
+        out_kind: *mut GobotCollisionShapeKind,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_shape_convex_vertex_count(
+        shape: *const GobotCollisionShape,
+        out_num_vertices: *mut u64,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_shape_local_bounds(
+        shape: *const GobotCollisionShape,
+        out_bounds: *mut GobotCollisionLocalBounds,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_solver_create(
+        config: *const GobotCollisionSolverConfig,
+        out_solver: *mut *mut GobotCollisionSolver,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_solver_destroy(solver: *mut GobotCollisionSolver);
+    pub(crate) fn gobot_collision_solver_config(
+        solver: *const GobotCollisionSolver,
+        out_config: *mut GobotCollisionSolverConfig,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_transform_aabb(
+        shape: *const GobotCollisionShape,
+        transform: *const GobotTransform,
+        out_aabb: *mut GobotAabb,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_transform_aabbs(
+        shapes: *const *const GobotCollisionShape,
+        transforms: *const GobotTransform,
+        count: u64,
+        out_aabbs: *mut GobotAabb,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_transform_halfspace(
+        shape: *const GobotCollisionShape,
+        transform: *const GobotTransform,
+        out_halfspace: *mut GobotCollisionHalfspaceWorld,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_broad_phase_lower_bound(
+        shape_a: *const GobotCollisionShape,
+        tf_a: *const GobotTransform,
+        shape_b: *const GobotCollisionShape,
+        tf_b: *const GobotTransform,
+        out_result: *mut GobotCollisionBroadPhaseResult,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_broad_phase_batch(
+        shapes: *const *const GobotCollisionShape,
+        transforms: *const GobotTransform,
+        num_shapes: u64,
+        pairs: *const GobotCollisionPairIndex,
+        num_pairs: u64,
+        out_results: *mut GobotCollisionBroadPhaseResult,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_distance(
+        solver: *mut GobotCollisionSolver,
+        shape_a: *const GobotCollisionShape,
+        tf_a: *const GobotTransform,
+        shape_b: *const GobotCollisionShape,
+        tf_b: *const GobotTransform,
+        options: *const GobotCollisionQueryOptions,
+        out_result: *mut GobotCollisionDistanceResult,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_distance_batch(
+        solver: *mut GobotCollisionSolver,
+        shapes: *const *const GobotCollisionShape,
+        transforms: *const GobotTransform,
+        num_shapes: u64,
+        queries: *const GobotCollisionBatchQuery,
+        num_queries: u64,
+        out_results: *mut GobotCollisionDistanceResult,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_prepare_witness_context(
+        shape: *const GobotCollisionShape,
+        transform: *const GobotTransform,
+        outward_normal_base: *const f64,
+        witness_base: *const f64,
+        out_ctx: *mut GobotCollisionWitnessContext,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_witness_overhang_slopes(
+        shape: *const GobotCollisionShape,
+        ctx: *const GobotCollisionWitnessContext,
+        transform: *const GobotTransform,
+        tangent_dir_base: *const f64,
+        cap_angle_rad: f64,
+        out_slope_pos: *mut f64,
+        out_slope_neg: *mut f64,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_witness_slopes_batch(
+        shape: *const GobotCollisionShape,
+        ctx: *const GobotCollisionWitnessContext,
+        transform: *const GobotTransform,
+        tangent_dirs_base_xyz: *const f64,
+        cap_angles_rad: *const f64,
+        count: u64,
+        out_slopes_pos: *mut f64,
+        out_slopes_neg: *mut f64,
+    ) -> GobotStatus;
 }
