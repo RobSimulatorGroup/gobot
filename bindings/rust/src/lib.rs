@@ -26,8 +26,14 @@ use crate::error::check_status;
 /// Verified handle to the linked Gobot standalone control SDK.
 ///
 /// Constructing `ControlSdk` via [`ControlSdk::connect`] executes the mandatory
-/// ABI major/minor check, control-profile build-feature check, and IEEE-754
-/// FMA/subnormal environment probe (ADR 0062 §2–§3).
+/// ABI major/minor check, control-profile build-feature check, and calling-thread
+/// IEEE-754 FP environment probe (ADR 0062 §2–§3).
+///
+/// `ControlSdk` may be shared or moved across threads (e.g., initialized on a
+/// 500 Hz host thread and used on a 250 Hz worker thread); every workspace
+/// creation and numerical solve entry point independently verifies the active
+/// executing thread's IEEE-754 FP control state (`FE_TONEAREST`, zero FTZ/DAZ)
+/// before computing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControlSdk {
     info: BuildInfo,
@@ -66,8 +72,19 @@ impl ControlSdk {
         LINK_MODE
     }
 
+    /// Explicitly verifies the calling thread's IEEE-754 FP environment
+    /// (`FE_TONEAREST`, zero FTZ/DAZ, `-ffp-contract=off` + explicit `std::fma`).
+    #[inline]
+    pub fn verify_fp_environment(&self) -> Result<()> {
+        verify_fp_environment()
+    }
+
     /// Solves a fixed 3x3 column-major symmetric positive-definite system `A * x = b`
     /// in strict IEEE-754 `f64` with zero heap allocations.
+    ///
+    /// Verifies the calling thread's IEEE-754 FP control state (`FE_TONEAREST`,
+    /// zero FTZ/DAZ) on every call before solving; returns [`Status::FpEnvError`]
+    /// if violated.
     pub fn solve_spd_3x3(&self, a_col_major: &[f64; 9], b: &[f64; 3]) -> Result<[f64; 3]> {
         let mut x_out = [0.0_f64; 3];
         // SAFETY: fixed-size arrays match `const double[9]`, `const double[3]`, `double[3]`.
@@ -85,6 +102,10 @@ impl ControlSdk {
     }
 
     /// Allocates and initializes a caller-owned aligned SPD workspace (capacity `1..=64`).
+    ///
+    /// Verifies the calling thread's IEEE-754 FP environment before allocating
+    /// or initializing workspace memory; fails closed with [`Status::FpEnvError`]
+    /// if the executing thread has FTZ/DAZ or a non-`FE_TONEAREST` rounding mode.
     pub fn create_spd_workspace(&self, max_dim: usize) -> Result<SpdWorkspace> {
         SpdWorkspace::new_unchecked_handshake(max_dim)
     }

@@ -93,6 +93,10 @@ inline constexpr std::uint64_t kFeatureSharedLib = GOBOT_FEATURE_SHARED_LIB;
     return gobot_verify_handshake(&req, out_info);
 }
 
+[[nodiscard]] inline Status VerifyFpEnvironment() noexcept {
+    return gobot_verify_fp_environment();
+}
+
 [[nodiscard]] inline Status SolveSpd3x3(
     const std::array<double, 9>& a_col_major,
     const std::array<double, 3>& b,

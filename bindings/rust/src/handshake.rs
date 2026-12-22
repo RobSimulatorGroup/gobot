@@ -260,41 +260,180 @@ pub fn fma_probe(a: f64, b: f64, c: f64) -> Result<FmaProbeResult> {
     })
 }
 
-/// Verifies at runtime that:
-/// 1. Explicit `std::fma` preserves exact `-2^-54` residual while uncontracted `(a*b)+c`
-///    rounds intermediate products (`-ffp-contract=off` active).
-/// 2. Subnormal arithmetic (`f64::MIN_POSITIVE * 0.5`) is preserved in both Rust and
-///    `libgobot` (no `crtfastmath.o` FTZ/DAZ contamination).
+const SUBNORMAL_HALF_MIN_BITS: u64 = 0x0008_0000_0000_0000; // 2^-1023
+
+/// Pure behavioral Rust-side IEEE-754 `f64` FP-environment check on the calling
+/// thread: verifies `FE_TONEAREST` rounding, ties-to-even, subnormal output
+/// preservation (no FTZ), and subnormal input preservation (no DAZ).
+pub(crate) fn verify_host_fp_environment() -> Result<()> {
+    let one = black_box(1.0_f64);
+    let neg_one = black_box(-1.0_f64);
+    let tiny = black_box(f64::from_bits(0x3C30_0000_0000_0000)); // 2^-60
+    if (one + tiny).to_bits() != 1.0_f64.to_bits()
+        || (one - tiny).to_bits() != 1.0_f64.to_bits()
+        || (neg_one - tiny).to_bits() != (-1.0_f64).to_bits()
+        || (neg_one + tiny).to_bits() != (-1.0_f64).to_bits()
+    {
+        return Err(Error::new(
+            Status::FpEnvError,
+            "verify_fp_environment(host_rounding_mode)",
+        ));
+    }
+
+    let half_ulp = black_box(f64::from_bits(0x3CA0_0000_0000_0000)); // 2^-53
+    let one_plus_ulp = black_box(f64::from_bits(0x3FF0_0000_0000_0001)); // 1 + 2^-52
+    let one_plus_two_ulp = f64::from_bits(0x3FF0_0000_0000_0002); // 1 + 2^-51
+    if (one + half_ulp).to_bits() != 1.0_f64.to_bits()
+        || (one_plus_ulp + half_ulp).to_bits() != one_plus_two_ulp.to_bits()
+    {
+        return Err(Error::new(
+            Status::FpEnvError,
+            "verify_fp_environment(host_ties_to_even)",
+        ));
+    }
+
+    // FTZ check: normal * normal -> exact subnormal 2^-1023.
+    let sub = black_box(f64::MIN_POSITIVE) * black_box(0.5_f64);
+    if sub.to_bits() != SUBNORMAL_HALF_MIN_BITS || !sub.is_subnormal() {
+        return Err(Error::new(
+            Status::FpEnvError,
+            "verify_fp_environment(host_subnormal_ftz)",
+        ));
+    }
+
+    // DAZ check: subnormal input * 2.0 -> MIN_POSITIVE (catches DAZ even when FTZ == 0).
+    let sub_in = black_box(f64::from_bits(SUBNORMAL_HALF_MIN_BITS));
+    let restored = sub_in * black_box(2.0_f64);
+    if restored.to_bits() != f64::MIN_POSITIVE.to_bits() {
+        return Err(Error::new(
+            Status::FpEnvError,
+            "verify_fp_environment(host_subnormal_daz)",
+        ));
+    }
+
+    Ok(())
+}
+
+/// Verifies on the calling thread at runtime that:
+/// 1. Native `libgobot` hardware FP control registers and behavioral checks
+///    confirm strict `FE_TONEAREST` rounding and zero FTZ/DAZ contamination.
+/// 2. Rust host-side arithmetic enforces `FE_TONEAREST`, ties-to-even, and
+///    preserves subnormal inputs and outputs (no FTZ/DAZ).
+/// 3. Explicit `std::fma` preserves exact `-2^-54` residual while uncontracted
+///    `(a * b) + c` rounds intermediate products (`-ffp-contract=off` active).
 pub fn verify_fp_environment() -> Result<()> {
+    // SAFETY: pure C probe taking no pointer arguments.
+    let native_status = unsafe { ffi::gobot_verify_fp_environment() };
+    check_status(native_status, "gobot_verify_fp_environment")?;
+
+    verify_host_fp_environment()?;
+
     let eps = f64::from_bits(0x3E40_0000_0000_0000); // 2^-27
     let expected_fma = -f64::from_bits(0x3C90_0000_0000_0000); // -2^-54
     let probe = fma_probe(1.0 + eps, 1.0 - eps, -1.0)?;
-    if probe.fma != expected_fma || probe.separated != 0.0 {
+    if probe.fma.to_bits() != expected_fma.to_bits() || probe.separated.to_bits() != 0u64 {
         return Err(Error::new(
-            Status::NumericalError,
+            Status::FpEnvError,
             "verify_fp_environment(fma_contraction)",
         ));
     }
 
-    let sub = black_box(f64::MIN_POSITIVE) * black_box(0.5_f64);
-    if !sub.is_subnormal() || sub.is_sign_negative() {
-        return Err(Error::new(
-            Status::NumericalError,
-            "verify_fp_environment(host_subnormal_flushed)",
-        ));
-    }
-
     let sub_probe = fma_probe(f64::MIN_POSITIVE, 0.5, 0.0)?;
-    if sub_probe.fma != sub
-        || sub_probe.separated != sub
-        || !sub_probe.fma.is_subnormal()
-        || !sub_probe.separated.is_subnormal()
+    if sub_probe.fma.to_bits() != SUBNORMAL_HALF_MIN_BITS
+        || sub_probe.separated.to_bits() != SUBNORMAL_HALF_MIN_BITS
     {
         return Err(Error::new(
-            Status::NumericalError,
+            Status::FpEnvError,
             "verify_fp_environment(native_subnormal_flushed)",
         ));
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::ffi::c_int;
+    use std::thread;
+
+    extern "C" {
+        fn fesetround(round: c_int) -> c_int;
+        fn fegetround() -> c_int;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    const FE_TONEAREST: c_int = 0x0000;
+    #[cfg(target_arch = "x86_64")]
+    const FE_DOWNWARD: c_int = 0x0400;
+    #[cfg(target_arch = "x86_64")]
+    const FE_UPWARD: c_int = 0x0800;
+    #[cfg(target_arch = "x86_64")]
+    const FE_TOWARDZERO: c_int = 0x0C00;
+
+    #[cfg(target_arch = "aarch64")]
+    const FE_TONEAREST: c_int = 0x0000_0000;
+    #[cfg(target_arch = "aarch64")]
+    const FE_UPWARD: c_int = 0x0040_0000;
+    #[cfg(target_arch = "aarch64")]
+    const FE_DOWNWARD: c_int = 0x0080_0000;
+    #[cfg(target_arch = "aarch64")]
+    const FE_TOWARDZERO: c_int = 0x00C0_0000;
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn get_mxcsr() -> u32 {
+        let mut val: u32 = 0;
+        core::arch::asm!("stmxcsr [{}]", in(reg) &mut val, options(nostack, preserves_flags));
+        val
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn set_mxcsr(val: u32) {
+        core::arch::asm!("ldmxcsr [{}]", in(reg) &val, options(nostack, preserves_flags));
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn host_behavioral_probe_catches_all_rounding_and_subnormal_corruptions() {
+        // Isolate all FP-environment mutations on a dedicated worker thread.
+        thread::spawn(|| {
+            assert!(verify_host_fp_environment().is_ok());
+
+            // 1. Non-default rounding modes via standard fesetround.
+            // SAFETY: executed on isolated worker thread and restored immediately.
+            let orig_round = unsafe { fegetround() };
+            assert_eq!(orig_round, FE_TONEAREST);
+            for mode in [FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO] {
+                assert_eq!(unsafe { fesetround(mode) }, 0);
+                let err = verify_host_fp_environment()
+                    .expect_err("behavioral check must reject non-FE_TONEAREST rounding");
+                assert_eq!(err.status(), Status::FpEnvError);
+                assert_eq!(unsafe { fesetround(orig_round) }, 0);
+                assert!(verify_host_fp_environment().is_ok());
+            }
+
+            // 2. Architecture-specific FTZ-only, DAZ-only, FTZ+DAZ, and direct MXCSR RC.
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                let orig_mxcsr = get_mxcsr();
+                for bad_bits in [
+                    0x8000_u32, // FTZ only
+                    0x0040_u32, // DAZ only
+                    0x8040_u32, // FTZ + DAZ
+                    0x2000_u32, // MXCSR RC downward (without touching x87 CW)
+                    0x4000_u32, // MXCSR RC upward (without touching x87 CW)
+                    0x6000_u32, // MXCSR RC toward-zero (without touching x87 CW)
+                ] {
+                    set_mxcsr((orig_mxcsr & !0xE040_u32) | bad_bits);
+                    let err = verify_host_fp_environment()
+                        .expect_err("behavioral check must reject MXCSR FTZ/DAZ/RC corruption");
+                    assert_eq!(err.status(), Status::FpEnvError);
+                    set_mxcsr(orig_mxcsr);
+                    assert!(verify_host_fp_environment().is_ok());
+                }
+            }
+        })
+        .join()
+        .expect("isolated FP worker thread must not panic");
+    }
 }

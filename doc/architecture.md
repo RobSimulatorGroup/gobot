@@ -207,11 +207,17 @@ submodules:
   `find_package(Gobot CONFIG REQUIRED)` without depending on Gobot's source
   tree or internal Eigen headers.
 - **Stable C ABI v1.0 & caller-owned workspaces (`M1.2`)**: `include/gobot/control/c_api.h`
-  defines fixed-width `int32_t` status codes (`gobot_status_t`), zero-padding
-  `struct_size`-versioned POD descriptors, mandatory startup ABI/feature
-  handshake (`gobot_verify_handshake`), and caller-owned 64-byte-aligned POD
-  workspaces (`gobot_spd_workspace_*` / `gobot_spd_solve`) executing in-place
-  with zero hot-loop heap allocations and `-fno-exceptions`.
+  defines fixed-width `int32_t` status codes (`gobot_status_t`, including
+  `GOBOT_STATUS_FP_ENV_ERROR`), zero-padding `struct_size`-versioned POD
+  descriptors, mandatory startup ABI/feature handshake (`gobot_verify_handshake`),
+  explicit FP-environment verification (`gobot_verify_fp_environment`), and
+  caller-owned 64-byte-aligned POD workspaces (`gobot_spd_workspace_*` /
+  `gobot_spd_solve`) executing in-place with zero hot-loop heap allocations and
+  `-fno-exceptions`. Every numerical solver and workspace-init entry point
+  verifies the active executing thread's IEEE-754 FP control state
+  (`FE_TONEAREST`, zero FTZ/DAZ) on every call, protecting cross-thread SDK /
+  workspace handoff (e.g., Host 500 Hz -> Worker 250 Hz) and mid-flight FP
+  mutations.
 - **Single Rust SDK crate (`bindings/rust/`, `gobot`)**: wraps a private
   `ffi.rs` module and authoritative CMake / prebuilt (`GOBOT_LIB_DIR`)
   `build.rs` with zero external crates.io dependencies. Defaults to statically

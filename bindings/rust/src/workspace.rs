@@ -87,15 +87,15 @@ pub struct SpdWorkspace {
 impl SpdWorkspace {
     /// Allocates and initializes a workspace sized for systems up to `max_dim`.
     ///
-    /// Enforces the `control`-profile ABI/feature handshake and FP environment check
-    /// before initializing the native workspace.
+    /// Enforces the `control`-profile ABI/feature handshake and calling-thread
+    /// IEEE-754 FP environment check before allocating or initializing memory.
     pub fn new(max_dim: usize) -> Result<Self> {
         verify_handshake(&HandshakeRequirements::control_profile())?;
-        verify_fp_environment()?;
         Self::new_unchecked_handshake(max_dim)
     }
 
     pub(crate) fn new_unchecked_handshake(max_dim: usize) -> Result<Self> {
+        verify_fp_environment()?;
         let max_dim_u32 = u32::try_from(max_dim)
             .map_err(|_| Error::new(Status::CapacityExceeded, "SpdWorkspace::new"))?;
 
@@ -159,6 +159,10 @@ impl SpdWorkspace {
     /// Solves a symmetric positive-definite system `A * x = b` in strict IEEE-754 `f64`
     /// using this pre-allocated workspace with **zero heap allocations**.
     ///
+    /// - Verifies the executing thread's IEEE-754 FP control state (`FE_TONEAREST`,
+    ///   no FTZ/DAZ) on every call before solving; returns [`Status::FpEnvError`]
+    ///   without modifying `x_out` if violated (safe across thread moves and
+    ///   mid-flight FP-environment mutations).
     /// - `a_col_major` must have length `dim * dim` (column-major storage).
     /// - `b` and `x_out` must each have length `dim`.
     /// - On any error, `x_out` is left unmodified.

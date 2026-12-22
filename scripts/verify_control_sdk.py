@@ -77,6 +77,7 @@ EXPECTED_C_ABI_SYMBOLS = {
     "gobot_status_string",
     "gobot_get_build_info",
     "gobot_verify_handshake",
+    "gobot_verify_fp_environment",
     "gobot_control_solve_spd_3x3",
     "gobot_control_fma_probe",
     "gobot_spd_workspace_layout",
@@ -493,6 +494,7 @@ const char* gobot_status_string(gobot_status_t s) {{
         case GOBOT_STATUS_OK: return "OK";
         case GOBOT_STATUS_ABI_MISMATCH: return "ABI_MISMATCH";
         case GOBOT_STATUS_FEATURE_MISMATCH: return "FEATURE_MISMATCH";
+        case GOBOT_STATUS_FP_ENV_ERROR: return "FP_ENV_ERROR";
         default: return "OTHER";
     }}
 }}
@@ -521,6 +523,9 @@ gobot_status_t gobot_verify_handshake(const gobot_handshake_requirements_t* req,
         (m & req->forbidden_features) != 0ULL) {{
         return GOBOT_STATUS_FEATURE_MISMATCH;
     }}
+    return GOBOT_STATUS_OK;
+}}
+gobot_status_t gobot_verify_fp_environment(void) {{
     return GOBOT_STATUS_OK;
 }}
 gobot_status_t gobot_control_solve_spd_3x3(const double a[9], const double b[3], double x[3]) {{

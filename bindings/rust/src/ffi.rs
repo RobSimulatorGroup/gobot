@@ -33,6 +33,7 @@ pub(crate) const GOBOT_STATUS_MISALIGNED_BUFFER: GobotStatus = 8;
 pub(crate) const GOBOT_STATUS_CAPACITY_EXCEEDED: GobotStatus = 9;
 pub(crate) const GOBOT_STATUS_DIMENSION_MISMATCH: GobotStatus = 10;
 pub(crate) const GOBOT_STATUS_INTERNAL_ERROR: GobotStatus = 11;
+pub(crate) const GOBOT_STATUS_FP_ENV_ERROR: GobotStatus = 12;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -190,6 +191,7 @@ extern "C" {
         req: *const GobotHandshakeRequirements,
         out_info: *mut GobotBuildInfo,
     ) -> GobotStatus;
+    pub(crate) fn gobot_verify_fp_environment() -> GobotStatus;
     pub(crate) fn gobot_control_solve_spd_3x3(
         a_col_major: *const f64,
         b: *const f64,

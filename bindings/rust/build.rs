@@ -161,6 +161,7 @@ fn audit_shared_library(shared_lib: &Path, target_os: &str) {
             "gobot_abi_version",
             "gobot_build_features_mask",
             "gobot_verify_handshake",
+            "gobot_verify_fp_environment",
         ] {
             if !names.contains(&required) {
                 panic!(
@@ -219,7 +220,10 @@ fn audit_static_library(static_lib: &Path, target_os: &str) {
                 static_lib.display()
             );
         }
-        if !nm_out.contains("gobot_abi_version") || !nm_out.contains("gobot_verify_handshake") {
+        if !nm_out.contains("gobot_abi_version")
+            || !nm_out.contains("gobot_verify_handshake")
+            || !nm_out.contains("gobot_verify_fp_environment")
+        {
             panic!(
                 "Gobot control SDK pre-link audit REJECTED {}: missing required gobot_* C ABI symbols.",
                 static_lib.display()

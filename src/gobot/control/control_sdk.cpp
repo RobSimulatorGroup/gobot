@@ -27,11 +27,15 @@
 
 #include "gobot/control/c_api.h"
 
+#include <cfenv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <xmmintrin.h>
+#endif
 
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -116,6 +120,92 @@ inline bool AllFinite(const double* values, std::size_t count) noexcept {
         }
     }
     return true;
+}
+
+inline double DoubleFromBits(std::uint64_t bits) noexcept {
+    double value = 0.0;
+    std::memcpy(&value, &bits, sizeof(double));
+    return value;
+}
+
+inline std::uint64_t DoubleToBits(double value) noexcept {
+    std::uint64_t bits = 0ULL;
+    std::memcpy(&bits, &value, sizeof(std::uint64_t));
+    return bits;
+}
+
+/* Behavioral IEEE-754 f64 FP-environment check (zero heap allocations):
+ * verifies round-to-nearest-even (FE_TONEAREST), ties-to-even, subnormal
+ * output preservation (no FTZ), and subnormal input preservation (no DAZ). */
+inline bool CheckThreadFpEnvBehavioral() noexcept {
+    if (std::fegetround() != FE_TONEAREST) {
+        return false;
+    }
+
+    const volatile double one = 1.0;
+    const volatile double neg_one = -1.0;
+    const volatile double tiny = DoubleFromBits(0x3C30000000000000ULL); /* 2^-60 */
+    if ((one + tiny) != 1.0 || (one - tiny) != 1.0 ||
+        (neg_one - tiny) != -1.0 || (neg_one + tiny) != -1.0) {
+        return false;
+    }
+
+    const volatile double half_ulp = DoubleFromBits(0x3CA0000000000000ULL); /* 2^-53 */
+    const volatile double one_plus_ulp = DoubleFromBits(0x3FF0000000000001ULL); /* 1 + 2^-52 */
+    const double one_plus_two_ulp = DoubleFromBits(0x3FF0000000000002ULL); /* 1 + 2^-51 */
+    if ((one + half_ulp) != 1.0 || (one_plus_ulp + half_ulp) != one_plus_two_ulp) {
+        return false;
+    }
+
+    /* FTZ check: normal * normal -> exact subnormal 2^-1023. */
+    constexpr std::uint64_t kSubnormalHalfMinBits = 0x0008000000000000ULL; /* 2^-1023 */
+    const volatile double min_norm = std::numeric_limits<double>::min();
+    const volatile double half = 0.5;
+    const double sub_out = min_norm * half;
+    if (DoubleToBits(sub_out) != kSubnormalHalfMinBits ||
+        std::fpclassify(sub_out) != FP_SUBNORMAL) {
+        return false;
+    }
+
+    /* DAZ check: subnormal input * 2.0 -> DBL_MIN (catches DAZ even when FTZ == 0). */
+    const volatile double sub_in = DoubleFromBits(kSubnormalHalfMinBits);
+    const volatile double two = 2.0;
+    const double restored = sub_in * two;
+    if (DoubleToBits(restored) != DoubleToBits(std::numeric_limits<double>::min())) {
+        return false;
+    }
+
+    return true;
+}
+
+/* Ultra-fast per-call calling-thread FP control-register check (zero allocs,
+ * zero FP status-flag mutation, no stale thread-local cache).
+ * Rejects any non-FE_TONEAREST rounding mode, FTZ, or DAZ on the active thread. */
+inline bool CheckThreadFpEnvFast() noexcept {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    std::uint32_t mxcsr = 0U;
+    std::uint16_t x87_cw = 0U;
+    __asm__ __volatile__("stmxcsr %0" : "=m"(mxcsr));
+    __asm__ __volatile__("fnstcw %0" : "=m"(x87_cw));
+    /* MXCSR: bit 6 = DAZ (0x0040), bits 14:13 = RC (0x6000), bit 15 = FTZ (0x8000).
+     * x87 CW: bits 11:10 = RC (0x0C00). All must be 0 for strict FE_TONEAREST. */
+    constexpr std::uint32_t kMxcsrForbiddenMask = 0xE040U;
+    constexpr std::uint16_t kX87RcMask = 0x0C00U;
+    return ((mxcsr & kMxcsrForbiddenMask) == 0U) && ((x87_cw & kX87RcMask) == 0U);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    const unsigned int mxcsr = _mm_getcsr();
+    constexpr unsigned int kMxcsrForbiddenMask = 0xE040U;
+    return ((mxcsr & kMxcsrForbiddenMask) == 0U) && (std::fegetround() == FE_TONEAREST);
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__))
+    std::uint64_t fpcr = 0ULL;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
+    /* FPCR: bits 23:22 = RMode, bit 24 = FZ, bit 2 = FIZ (FEAT_AFP), bit 1 = AH (FEAT_AFP). */
+    constexpr std::uint64_t kFpcrForbiddenMask =
+        (3ULL << 22) | (1ULL << 24) | (1ULL << 2) | (1ULL << 1);
+    return (fpcr & kFpcrForbiddenMask) == 0ULL;
+#else
+    return CheckThreadFpEnvBehavioral();
+#endif
 }
 
 inline bool IsAligned(const void* ptr, std::uint64_t align) noexcept {
@@ -208,6 +298,9 @@ gobot_status_t SolveSpd3x3Impl(
     const double a_col_major[9],
     const double b[3],
     double x_out[3]) noexcept {
+    if (!CheckThreadFpEnvFast()) {
+        return GOBOT_STATUS_FP_ENV_ERROR;
+    }
     if (a_col_major == nullptr || b == nullptr || x_out == nullptr) {
         return GOBOT_STATUS_INVALID_ARGUMENT;
     }
@@ -249,6 +342,9 @@ gobot_status_t SolveSpdWorkspaceImpl(
     gobot_workspace_t* workspace,
     const gobot_spd_solve_desc_t* desc,
     gobot_spd_solve_metrics_t* out_metrics) noexcept {
+    if (!CheckThreadFpEnvFast()) {
+        return GOBOT_STATUS_FP_ENV_ERROR;
+    }
     SpdWorkspaceHeader header{};
     const gobot_status_t ws_status = ValidateSpdWorkspace(workspace, header);
     if (ws_status != GOBOT_STATUS_OK) {
@@ -475,6 +571,8 @@ const char* gobot_status_string(gobot_status_t status) {
             return "DIMENSION_MISMATCH";
         case GOBOT_STATUS_INTERNAL_ERROR:
             return "INTERNAL_ERROR";
+        case GOBOT_STATUS_FP_ENV_ERROR:
+            return "FP_ENV_ERROR";
         default:
             return "UNKNOWN";
     }
@@ -518,6 +616,43 @@ gobot_status_t gobot_verify_handshake(
     if ((actual_features & req->required_features) != req->required_features ||
         (actual_features & req->forbidden_features) != 0ULL) {
         return GOBOT_STATUS_FEATURE_MISMATCH;
+    }
+
+    return GOBOT_STATUS_OK;
+}
+
+gobot_status_t gobot_verify_fp_environment(void) {
+    if (!CheckThreadFpEnvFast()) {
+        return GOBOT_STATUS_FP_ENV_ERROR;
+    }
+    if (!CheckThreadFpEnvBehavioral()) {
+        return GOBOT_STATUS_FP_ENV_ERROR;
+    }
+
+    /* Verify explicit std::fma() preserves exact -2^-54 while uncontracted (a*b)+c
+     * rounds the intermediate product (-ffp-contract=off active). */
+    const volatile double eps = DoubleFromBits(0x3E40000000000000ULL); /* 2^-27 */
+    const volatile double a = 1.0 + eps;
+    const volatile double b = 1.0 - eps;
+    const volatile double c = -1.0;
+    const std::uint64_t expected_fma_bits = 0xBC90000000000000ULL; /* -2^-54 */
+    double fma_out = 0.0;
+    double sep_out = 0.0;
+    if (gobot_control_fma_probe(a, b, c, &fma_out, &sep_out) != GOBOT_STATUS_OK ||
+        DoubleToBits(fma_out) != expected_fma_bits ||
+        DoubleToBits(sep_out) != 0ULL) {
+        return GOBOT_STATUS_FP_ENV_ERROR;
+    }
+
+    /* Verify native std::fma and uncontracted multiply-add preserve subnormals. */
+    constexpr std::uint64_t kSubnormalHalfMinBits = 0x0008000000000000ULL; /* 2^-1023 */
+    const double min_norm = std::numeric_limits<double>::min();
+    double sub_fma = 0.0;
+    double sub_sep = 0.0;
+    if (gobot_control_fma_probe(min_norm, 0.5, 0.0, &sub_fma, &sub_sep) != GOBOT_STATUS_OK ||
+        DoubleToBits(sub_fma) != kSubnormalHalfMinBits ||
+        DoubleToBits(sub_sep) != kSubnormalHalfMinBits) {
+        return GOBOT_STATUS_FP_ENV_ERROR;
     }
 
     return GOBOT_STATUS_OK;
@@ -588,6 +723,9 @@ gobot_status_t gobot_spd_workspace_layout(
 gobot_status_t gobot_spd_workspace_init(
     uint32_t max_dim,
     gobot_workspace_t workspace) {
+    if (!CheckThreadFpEnvFast()) {
+        return GOBOT_STATUS_FP_ENV_ERROR;
+    }
     if (workspace.struct_size != static_cast<std::uint32_t>(sizeof(gobot_workspace_t))) {
         return GOBOT_STATUS_ABI_MISMATCH;
     }

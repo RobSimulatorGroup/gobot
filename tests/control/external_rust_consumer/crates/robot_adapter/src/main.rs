@@ -1,6 +1,7 @@
 use std::env;
 use std::hint::black_box;
 use std::process::ExitCode;
+use std::thread;
 
 use gobot::{ControlSdk, Features, LinkMode, Status, ABI_MAJOR, ABI_MINOR};
 use pure_core::build_diagonal_dominant_spd;
@@ -94,7 +95,8 @@ fn main() -> ExitCode {
         return ExitCode::from(17);
     }
 
-    // Exercise caller-owned SpdWorkspace with 15-DOF problem (Bot dimension).
+    // Exercise caller-owned SpdWorkspace with 15-DOF problem (Bot dimension)
+    // handed off from the host thread to a dedicated worker thread.
     let mut ws = match sdk.create_spd_workspace(15) {
         Ok(ws) => ws,
         Err(err) => {
@@ -103,11 +105,21 @@ fn main() -> ExitCode {
         }
     };
     let (a, b, x_true) = build_diagonal_dominant_spd(15);
-    let mut x_out = [0.0_f64; 15];
-    let metrics = match ws.solve(15, &a, &b, &mut x_out) {
-        Ok(m) => m,
-        Err(err) => {
-            eprintln!("FAIL: SpdWorkspace::solve failed: {err}");
+    let worker_res = thread::spawn(move || {
+        sdk.verify_fp_environment()?;
+        let mut x_out = [0.0_f64; 15];
+        let metrics = ws.solve(15, &a, &b, &mut x_out)?;
+        Ok::<_, gobot::Error>((x_out, metrics))
+    })
+    .join();
+    let (x_out, metrics) = match worker_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
+            eprintln!("FAIL: worker SpdWorkspace::solve failed: {err}");
+            return ExitCode::from(19);
+        }
+        Err(_) => {
+            eprintln!("FAIL: worker thread panicked");
             return ExitCode::from(19);
         }
     };

@@ -18,6 +18,7 @@ pub enum Status {
     CapacityExceeded,
     DimensionMismatch,
     InternalError,
+    FpEnvError,
     Unknown(i32),
 }
 
@@ -37,6 +38,7 @@ impl Status {
             ffi::GOBOT_STATUS_CAPACITY_EXCEEDED => Self::CapacityExceeded,
             ffi::GOBOT_STATUS_DIMENSION_MISMATCH => Self::DimensionMismatch,
             ffi::GOBOT_STATUS_INTERNAL_ERROR => Self::InternalError,
+            ffi::GOBOT_STATUS_FP_ENV_ERROR => Self::FpEnvError,
             other => Self::Unknown(other),
         }
     }
@@ -56,6 +58,7 @@ impl Status {
             Self::CapacityExceeded => ffi::GOBOT_STATUS_CAPACITY_EXCEEDED,
             Self::DimensionMismatch => ffi::GOBOT_STATUS_DIMENSION_MISMATCH,
             Self::InternalError => ffi::GOBOT_STATUS_INTERNAL_ERROR,
+            Self::FpEnvError => ffi::GOBOT_STATUS_FP_ENV_ERROR,
             Self::Unknown(raw) => raw,
         }
     }

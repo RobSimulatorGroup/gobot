@@ -7,6 +7,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
 
 use gobot::{ControlSdk, HandshakeRequirements, SpdWorkspace, MAX_SPD_DIM};
 
@@ -94,6 +95,7 @@ fn hot_loop_zero_rust_allocations_with_positive_control() {
     COUNT_ACTIVE.store(true, Ordering::SeqCst);
 
     let _info = gobot::verify_handshake(&req).expect("handshake");
+    gobot::verify_fp_environment().expect("fp_env");
     let _fma = sdk
         .fma_probe(1.0 + 2f64.powi(-27), 1.0 - 2f64.powi(-27), -1.0)
         .expect("fma");
@@ -114,4 +116,35 @@ fn hot_loop_zero_rust_allocations_with_positive_control() {
     for (got, expected) in x_out.iter().zip(x_true.iter()) {
         assert!((got - expected).abs() < 1e-12);
     }
+
+    // 4. Cross-thread worker hot-loop zero-allocation gate (Host-created SDK & workspace).
+    let worker_observed = thread::spawn(move || {
+        let mut x_worker = [0.0_f64; 15];
+        ALLOC_COUNT.store(0, Ordering::SeqCst);
+        COUNT_ACTIVE.store(true, Ordering::SeqCst);
+
+        sdk.verify_fp_environment().expect("worker fp_env");
+        for _ in 0..500 {
+            let x3 = sdk.solve_spd_3x3(&a3, &b3).expect("worker 3x3");
+            black_box(x3);
+            let metrics = ws
+                .solve(dim, &a15, &b15, &mut x_worker)
+                .expect("worker 15x15 solve");
+            black_box(metrics);
+        }
+
+        COUNT_ACTIVE.store(false, Ordering::SeqCst);
+        let count = ALLOC_COUNT.load(Ordering::SeqCst);
+        for (got, expected) in x_worker.iter().zip(x_true.iter()) {
+            assert!((got - expected).abs() < 1e-12);
+        }
+        count
+    })
+    .join()
+    .expect("zero-alloc worker thread must not panic");
+
+    assert_eq!(
+        worker_observed, 0,
+        "expected 0 Rust heap allocations in cross-thread worker hot loop, observed {worker_observed}"
+    );
 }

@@ -1,5 +1,7 @@
 # Standalone unit tests for `GOB_BUILD_PROFILE=control` (zero external submodules required).
 
+find_package(Threads REQUIRED)
+
 add_executable(test_control_c_abi
     test_control_c_abi.c
 )
@@ -10,6 +12,9 @@ set_target_properties(test_control_c_abi
         C_EXTENSIONS OFF
 )
 target_link_libraries(test_control_c_abi PRIVATE Gobot::gobot)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_control_c_abi PRIVATE m)
+endif()
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(test_control_c_abi PRIVATE -Wall -Wextra -Wpedantic)
 endif()
@@ -19,7 +24,10 @@ add_executable(test_control_sdk_cpp
     test_control_sdk_cpp.cpp
 )
 # Intentionally omit CXX_STANDARD here so we verify Gobot::gobot propagates cxx_std_20.
-target_link_libraries(test_control_sdk_cpp PRIVATE Gobot::gobot)
+target_link_libraries(test_control_sdk_cpp PRIVATE Gobot::gobot Threads::Threads)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_control_sdk_cpp PRIVATE m)
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(test_control_sdk_cpp PRIVATE -Wall -Wextra -Wpedantic)
 endif()
@@ -41,6 +49,7 @@ target_include_directories(test_control_core_objects
     PRIVATE
         "${PROJECT_SOURCE_DIR}/include"
 )
+target_link_libraries(test_control_core_objects PRIVATE Threads::Threads)
 if(GOBOT_CONTROL_IS_SHARED)
     target_compile_definitions(test_control_core_objects PRIVATE GOBOT_CONTROL_SHARED=1)
 endif()

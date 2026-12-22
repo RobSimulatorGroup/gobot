@@ -128,6 +128,15 @@ int main() {
     CHECK(gobot_verify_handshake(&req, &info) == GOBOT_STATUS_OK,
           "handshake must succeed with 0 allocs");
 
+    CHECK(gobot_verify_fp_environment() == GOBOT_STATUS_OK,
+          "gobot_verify_fp_environment must succeed with 0 allocs");
+
+    const double a3[9] = {4.0, 1.0, 0.0, 1.0, 3.0, 1.0, 0.0, 1.0, 2.0};
+    const double b3[3] = {4.0, -3.75, -0.5};
+    double x3[3] = {0.0, 0.0, 0.0};
+    CHECK(gobot_control_solve_spd_3x3(a3, b3, x3) == GOBOT_STATUS_OK,
+          "gobot_control_solve_spd_3x3 must succeed with 0 allocs");
+
     double fma_out = 0.0;
     double sep_out = 0.0;
     CHECK(gobot_control_fma_probe(1.0 + std::ldexp(1.0, -27),

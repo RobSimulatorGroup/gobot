@@ -5,15 +5,31 @@
  */
 
 #include <array>
+#include <atomic>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
+#include <thread>
 #include <vector>
 
 #include "gobot/control/sdk.hpp"
 
 namespace {
+
+inline double DoubleFromBits(std::uint64_t bits) noexcept {
+    double v = 0.0;
+    std::memcpy(&v, &bits, sizeof(double));
+    return v;
+}
+
+inline std::uint64_t DoubleToBits(double v) noexcept {
+    std::uint64_t bits = 0ULL;
+    std::memcpy(&bits, &v, sizeof(std::uint64_t));
+    return bits;
+}
 
 #define CHECK(cond, msg)                                                            \
     do {                                                                            \
@@ -34,6 +50,10 @@ int main() {
     CHECK(StatusString(GOBOT_STATUS_OK) == "OK", "StatusString OK");
     CHECK(StatusString(GOBOT_STATUS_FEATURE_MISMATCH) == "FEATURE_MISMATCH",
           "StatusString FEATURE_MISMATCH");
+    CHECK(StatusString(GOBOT_STATUS_FP_ENV_ERROR) == "FP_ENV_ERROR",
+          "StatusString FP_ENV_ERROR");
+    CHECK(VerifyFpEnvironment() == GOBOT_STATUS_OK,
+          "VerifyFpEnvironment must succeed on clean main thread");
 
     const std::uint64_t mask = BuildFeaturesMask();
     CHECK((mask & kFeatureControlF64) != 0ULL, "CONTROL_F64 must be enabled");
@@ -150,6 +170,114 @@ int main() {
     const double sub = dmin * half;
     CHECK(sub > 0.0 && std::fpclassify(sub) == FP_SUBNORMAL,
           "subnormal arithmetic must not flush to zero");
+
+    // Cross-thread FP-environment guard regression:
+    // Main thread initializes `ws`; worker thread corrupts rounding / FTZ / DAZ
+    // and attempts to solve 4 * x = 2^-1023 and 3x3 SPD. Every call must fail
+    // closed with GOBOT_STATUS_FP_ENV_ERROR, then succeed once restored.
+    std::atomic<int> worker_rc{0};
+    std::thread worker([&]() {
+        const std::array<double, 1> a1 = {4.0};
+        const std::array<double, 1> b1 = {DoubleFromBits(0x0008000000000000ULL)};  // 2^-1023
+        const std::uint64_t expected_x1_bits = 0x0002000000000000ULL;              // 2^-1025
+        alignas(64) std::array<std::uint8_t, 8192> worker_ws_buf{};
+        WorkspaceView worker_ws{};
+
+        auto expect_fp_rejected = [&]() -> bool {
+            if (VerifyFpEnvironment() != GOBOT_STATUS_FP_ENV_ERROR) {
+                return false;
+            }
+            std::array<double, 3> x3_guard = {1.0, 2.0, 3.0};
+            if (SolveSpd3x3(a_col_major, b, x3_guard) != GOBOT_STATUS_FP_ENV_ERROR ||
+                x3_guard[0] != 1.0 || x3_guard[2] != 3.0) {
+                return false;
+            }
+            if (SpdWorkspaceInit(15U, worker_ws_buf.data(), layout.size_bytes, worker_ws) !=
+                GOBOT_STATUS_FP_ENV_ERROR) {
+                return false;
+            }
+            std::array<double, 1> x1_guard = {-99.0};
+            SpdSolveMetrics m{};
+            if (SpdSolve(ws, 1U, a1, b1, x1_guard, &m) != GOBOT_STATUS_FP_ENV_ERROR ||
+                x1_guard[0] != -99.0) {
+                return false;
+            }
+            return true;
+        };
+
+        auto expect_clean_solve = [&]() -> bool {
+            if (VerifyFpEnvironment() != GOBOT_STATUS_OK) {
+                return false;
+            }
+            std::array<double, 1> x1_out = {0.0};
+            SpdSolveMetrics m{};
+            if (SpdSolve(ws, 1U, a1, b1, x1_out, &m) != GOBOT_STATUS_OK) {
+                return false;
+            }
+            return DoubleToBits(x1_out[0]) == expected_x1_bits && m.max_abs_residual == 0.0;
+        };
+
+        if (!expect_clean_solve()) {
+            worker_rc.store(10);
+            return;
+        }
+
+        // 1. Non-default rounding modes via std::fesetround.
+        const int orig_round = std::fegetround();
+        for (const int mode : {FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO}) {
+            if (std::fesetround(mode) != 0) {
+                worker_rc.store(11);
+                return;
+            }
+            const bool rejected = expect_fp_rejected();
+            std::fesetround(orig_round);
+            if (!rejected || !expect_clean_solve()) {
+                worker_rc.store(12);
+                return;
+            }
+        }
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+        // 2. x86_64 MXCSR FTZ-only, DAZ-only, FTZ+DAZ, and direct MXCSR RC corruption.
+        std::uint32_t orig_mxcsr = 0U;
+        __asm__ __volatile__("stmxcsr %0" : "=m"(orig_mxcsr));
+        for (const std::uint32_t bad_bits : {0x8000U, 0x0040U, 0x8040U, 0x2000U, 0x4000U, 0x6000U}) {
+            const std::uint32_t poisoned = (orig_mxcsr & ~0xE040U) | bad_bits;
+            __asm__ __volatile__("ldmxcsr %0" : : "m"(poisoned));
+            const bool rejected = expect_fp_rejected();
+            __asm__ __volatile__("ldmxcsr %0" : : "m"(orig_mxcsr));
+            if (!rejected || !expect_clean_solve()) {
+                worker_rc.store(13);
+                return;
+            }
+        }
+
+        // 3. x87-only rounding control mutation without touching MXCSR.
+        std::uint16_t orig_x87 = 0U;
+        __asm__ __volatile__("fnstcw %0" : "=m"(orig_x87));
+        const std::uint16_t poisoned_x87 = static_cast<std::uint16_t>((orig_x87 & ~0x0C00U) | 0x0800U);
+        __asm__ __volatile__("fldcw %0" : : "m"(poisoned_x87));
+        const bool x87_rejected = expect_fp_rejected();
+        __asm__ __volatile__("fldcw %0" : : "m"(orig_x87));
+        if (!x87_rejected || !expect_clean_solve()) {
+            worker_rc.store(14);
+            return;
+        }
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__))
+        std::uint64_t orig_fpcr = 0ULL;
+        __asm__ __volatile__("mrs %0, fpcr" : "=r"(orig_fpcr));
+        const std::uint64_t poisoned_fz = orig_fpcr | (1ULL << 24);
+        __asm__ __volatile__("msr fpcr, %0" : : "r"(poisoned_fz));
+        const bool fz_rejected = expect_fp_rejected();
+        __asm__ __volatile__("msr fpcr, %0" : : "r"(orig_fpcr));
+        if (!fz_rejected || !expect_clean_solve()) {
+            worker_rc.store(15);
+            return;
+        }
+#endif
+    });
+    worker.join();
+    CHECK(worker_rc.load() == 0, "cross-thread FP-environment worker regression failed");
 
     return 0;
 }

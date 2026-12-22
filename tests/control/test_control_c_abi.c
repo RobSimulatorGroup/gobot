@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <fenv.h>
 #include <float.h>
 #include <math.h>
 #include <stdalign.h>
@@ -40,8 +41,12 @@ int main(void) {
           "status string for OK");
     CHECK(strcmp(gobot_status_string(GOBOT_STATUS_ABI_MISMATCH), "ABI_MISMATCH") == 0,
           "status string for ABI_MISMATCH");
+    CHECK(strcmp(gobot_status_string(GOBOT_STATUS_FP_ENV_ERROR), "FP_ENV_ERROR") == 0,
+          "status string for FP_ENV_ERROR");
     CHECK(strcmp(gobot_status_string(9999), "UNKNOWN") == 0,
           "unknown status string must return UNKNOWN");
+    CHECK(gobot_verify_fp_environment() == GOBOT_STATUS_OK,
+          "gobot_verify_fp_environment must succeed on clean thread");
 
     const uint64_t mask = gobot_build_features_mask();
     CHECK((mask & GOBOT_FEATURE_CONTROL_F64) != 0ULL,
@@ -312,6 +317,35 @@ int main(void) {
     CHECK(gobot_control_fma_probe(1.0, 1.0, 1.0, NULL, &sep_out) ==
               GOBOT_STATUS_INVALID_ARGUMENT,
           "null fma probe output must return INVALID_ARGUMENT");
+
+    /* Non-default IEEE-754 rounding modes must fail closed on all numerical entry points. */
+    const int orig_round = fegetround();
+    CHECK(orig_round == FE_TONEAREST, "initial rounding mode must be FE_TONEAREST");
+    const int bad_rounds[3] = {FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
+    for (int i = 0; i < 3; ++i) {
+        CHECK(fesetround(bad_rounds[i]) == 0, "fesetround to non-default mode must succeed");
+        CHECK(gobot_verify_fp_environment() == GOBOT_STATUS_FP_ENV_ERROR,
+              "gobot_verify_fp_environment must reject non-FE_TONEAREST");
+        double x3_guard[3] = {7.0, 8.0, 9.0};
+        CHECK(gobot_control_solve_spd_3x3(a_col_major, b, x3_guard) == GOBOT_STATUS_FP_ENV_ERROR,
+              "solve_spd_3x3 must reject non-FE_TONEAREST");
+        CHECK(x3_guard[0] == 7.0 && x3_guard[2] == 9.0,
+              "failed solve_spd_3x3 must leave x_out untouched");
+        CHECK(gobot_spd_workspace_init(6U, ws) == GOBOT_STATUS_FP_ENV_ERROR,
+              "workspace_init must reject non-FE_TONEAREST");
+        double x4_fp_guard[4] = {11.0, 22.0, 33.0, 44.0};
+        gobot_spd_solve_desc_t fp_desc = desc;
+        fp_desc.x_out = x4_fp_guard;
+        CHECK(gobot_spd_solve(&ws, &fp_desc, NULL) == GOBOT_STATUS_FP_ENV_ERROR,
+              "gobot_spd_solve must reject non-FE_TONEAREST");
+        CHECK(x4_fp_guard[0] == 11.0 && x4_fp_guard[3] == 44.0,
+              "failed gobot_spd_solve must leave x_out untouched");
+        CHECK(fesetround(orig_round) == 0, "restore FE_TONEAREST");
+        CHECK(gobot_verify_fp_environment() == GOBOT_STATUS_OK,
+              "gobot_verify_fp_environment must succeed after restore");
+        CHECK(gobot_spd_solve(&ws, &desc, &metrics) == GOBOT_STATUS_OK,
+              "gobot_spd_solve must succeed after restore");
+    }
 
     return 0;
 }

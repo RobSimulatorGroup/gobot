@@ -58,7 +58,8 @@ enum {
     GOBOT_STATUS_MISALIGNED_BUFFER = 8,
     GOBOT_STATUS_CAPACITY_EXCEEDED = 9,
     GOBOT_STATUS_DIMENSION_MISMATCH = 10,
-    GOBOT_STATUS_INTERNAL_ERROR = 11
+    GOBOT_STATUS_INTERNAL_ERROR = 11,
+    GOBOT_STATUS_FP_ENV_ERROR = 12
 };
 
 /* Zero-padding sized build-info descriptor (48 bytes). */
@@ -161,8 +162,17 @@ GOBOT_CONTROL_API gobot_status_t gobot_verify_handshake(
     const gobot_handshake_requirements_t* req,
     gobot_build_info_t* out_info);
 
+/* Verifies that the calling thread's IEEE-754 f64 floating-point environment
+ * enforces strict round-to-nearest-even (FE_TONEAREST), preserves subnormal
+ * inputs and outputs (no FTZ/DAZ), disables implicit FMA contraction, and
+ * preserves explicit std::fma(). Zero heap allocations. */
+GOBOT_CONTROL_API gobot_status_t gobot_verify_fp_environment(void);
+
 /* Minimal fixed-size f64 Eigen 3.4.0 smoke solver: solves SPD A * x = b
- * where `a_col_major` is a 3x3 column-major matrix (symmetric check enforced). */
+ * where `a_col_major` is a 3x3 column-major matrix (symmetric check enforced).
+ * Verifies the calling thread's IEEE-754 FP control state (FE_TONEAREST,
+ * no FTZ/DAZ) on every call before solving; returns GOBOT_STATUS_FP_ENV_ERROR
+ * without modifying `x_out` if violated. */
 GOBOT_CONTROL_API gobot_status_t gobot_control_solve_spd_3x3(
     const double a_col_major[9],
     const double b[3],
@@ -187,7 +197,11 @@ GOBOT_CONTROL_API gobot_status_t gobot_control_fma_probe(
  * 2. Caller allocates and owns the buffer (stack, arena, or heap); Gobot never
  *    allocates, retains, or frees it. No C++ destructor call is required.
  * 3. Call `gobot_spd_workspace_init(max_dim, ws)` once before calling
- *    `gobot_spd_solve(&ws, &desc, &metrics)` in the hot loop (0 heap allocs). */
+ *    `gobot_spd_solve(&ws, &desc, &metrics)` in the hot loop (0 heap allocs).
+ * 4. Both `gobot_spd_workspace_init` and `gobot_spd_solve` verify the calling
+ *    thread's IEEE-754 FP control state (FE_TONEAREST, no FTZ/DAZ) on every
+ *    call, returning GOBOT_STATUS_FP_ENV_ERROR if violated (protecting
+ *    cross-thread workspace handoff and mid-flight FP-env corruption). */
 GOBOT_CONTROL_API gobot_status_t gobot_spd_workspace_layout(
     uint32_t max_dim,
     gobot_workspace_layout_t* out_layout);
