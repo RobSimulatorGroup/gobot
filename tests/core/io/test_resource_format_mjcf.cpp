@@ -28,6 +28,10 @@
 #include <gobot/scene/robot_3d.hpp>
 #include <gobot/scene/sensor_3d.hpp>
 
+#ifdef GOBOT_HAS_MUJOCO
+#include <mujoco/mujoco.h>
+#endif
+
 namespace {
 
 gobot::Node* FindNodeByName(gobot::Node* node, const std::string& name) {
@@ -950,7 +954,7 @@ TEST(TestResourceFormatMJCF, roundtrips_multi_joint_body_gravcomp_mimic_and_name
     </body>
   </worldbody>
   <equality>
-    <joint name="jaw_linkage" joint1="counter_jaw_joint" joint2="moving_jaw_joint" polycoef="0.005 1 0 0 0"/>
+    <joint name="jaw_linkage" joint1="counter_jaw_joint" joint2="moving_jaw_joint" polycoef="0.005 1 0 0 0" solref="0.006 1" solimp="0.95 0.99 0.001 0.5 2"/>
   </equality>
   <actuator>
     <position name="moving_jaw_act" joint="moving_jaw_joint" kp="200"/>
@@ -996,6 +1000,15 @@ TEST(TestResourceFormatMJCF, roundtrips_multi_joint_body_gravcomp_mimic_and_name
     EXPECT_EQ(counter_joint->GetMimicJoint(), "moving_jaw_joint");
     EXPECT_NEAR(counter_joint->GetMimicMultiplier(), 1.0, 1e-6);
     EXPECT_NEAR(counter_joint->GetMimicOffset(), 0.005, 1e-6);
+    EXPECT_NEAR(counter_joint->GetMimicStiffness(), 0.0, 1e-6);
+    EXPECT_NEAR(counter_joint->GetMimicDamping(), 0.0, 1e-6);
+    EXPECT_NEAR(counter_joint->GetMimicCompliance(), 0.006 * 0.006, 1e-9);
+    EXPECT_NEAR(counter_joint->GetMimicDampingRatio(), 1.0, 1e-6);
+    const std::vector<gobot::RealType> expected_mimic_imp{0.95f, 0.99f, 0.001f, 0.5f, 2.0f};
+    ASSERT_EQ(counter_joint->GetMimicImpedance().size(), 5u);
+    for (std::size_t i = 0; i < 5; ++i) {
+        EXPECT_NEAR(counter_joint->GetMimicImpedance()[i], expected_mimic_imp[i], 1e-6);
+    }
 
     std::string error;
     gobot::CompiledPhysicsScene compiled;
@@ -1016,6 +1029,8 @@ TEST(TestResourceFormatMJCF, roundtrips_multi_joint_body_gravcomp_mimic_and_name
     EXPECT_NE(artifact.content.find("<equality>"), std::string::npos) << artifact.content;
     EXPECT_NE(artifact.content.find("joint1=\"mobile_gripper_counter_jaw_joint\""), std::string::npos);
     EXPECT_NE(artifact.content.find("joint2=\"mobile_gripper_moving_jaw_joint\""), std::string::npos);
+    EXPECT_NE(artifact.content.find("solref=\"0.006\""), std::string::npos) << artifact.content;
+    EXPECT_NE(artifact.content.find("solimp=\"0.95 0.99 0.001\""), std::string::npos) << artifact.content;
 
     gobot::ResourceLoader::RemoveResourceFormatLoader(scene_loader);
     gobot::ResourceSaver::RemoveResourceFormatSaver(scene_saver);
@@ -1023,3 +1038,664 @@ TEST(TestResourceFormatMJCF, roundtrips_multi_joint_body_gravcomp_mimic_and_name
     gobot::Object::Delete(imported_root);
     std::filesystem::remove_all(fixture_dir);
 }
+
+#ifdef GOBOT_HAS_MUJOCO
+namespace {
+
+struct MuJoCoModelDeleter {
+    void operator()(mjModel* model) const {
+        if (model != nullptr) {
+            mj_deleteModel(model);
+        }
+    }
+};
+
+struct MuJoCoDataDeleter {
+    void operator()(mjData* data) const {
+        if (data != nullptr) {
+            mj_deleteData(data);
+        }
+    }
+};
+
+using UniqueMjModel = std::unique_ptr<mjModel, MuJoCoModelDeleter>;
+using UniqueMjData = std::unique_ptr<mjData, MuJoCoDataDeleter>;
+
+UniqueMjModel CompileMuJoCoXmlString(const std::string& xml, std::string* error_out = nullptr) {
+    char parse_error[1024] = {};
+    std::unique_ptr<mjSpec, decltype(&mj_deleteSpec)> spec(
+            mj_parseXMLString(xml.c_str(), nullptr, parse_error, sizeof(parse_error)),
+            mj_deleteSpec);
+    if (!spec) {
+        if (error_out != nullptr) {
+            *error_out = parse_error;
+        }
+        return {};
+    }
+    UniqueMjModel model(mj_compile(spec.get(), nullptr));
+    if (!model && error_out != nullptr) {
+        const char* compile_error = mjs_getError(spec.get());
+        *error_out = compile_error != nullptr ? compile_error : "unknown MuJoCo compile error";
+    }
+    return model;
+}
+
+void ExpectQuatEquivalent(const mjtNum* q1, const mjtNum* q2, double tol) {
+    const double dot = q1[0] * q2[0] + q1[1] * q2[1] + q1[2] * q2[2] + q1[3] * q2[3];
+    const double sign = dot < 0.0 ? -1.0 : 1.0;
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_NEAR(q1[i], sign * q2[i], tol);
+    }
+}
+
+} // namespace
+
+TEST(TestResourceFormatMJCF, preserves_mimic_solref_solimp_and_dynamic_tracking_through_jscn) {
+    const std::filesystem::path fixture_dir =
+            std::filesystem::temp_directory_path() / "gobot_mjcf_s1_1_solref_solimp_test";
+    std::filesystem::remove_all(fixture_dir);
+    std::filesystem::create_directories(fixture_dir);
+
+    const auto make_gripper_xml = [](const std::string& solref_attr, const std::string& solimp_attr) {
+        return std::string(R"(<mujoco model="hybrid_jaw">
+  <option timestep="0.002" gravity="0 0 0"/>
+  <compiler angle="radian"/>
+  <worldbody>
+    <body name="palm" pos="0 0 0.5">
+      <inertial pos="0 0 0" mass="5" diaginertia="0.1 0.1 0.1"/>
+      <body name="moving_jaw" pos="0.05 0 0">
+        <inertial pos="0 0 0" mass="0.2" diaginertia="0.001 0.001 0.001"/>
+        <joint name="moving_jaw_joint" type="slide" axis="0 1 0" range="-0.05 0.05" limited="true" damping="0.5"/>
+        <geom name="moving_pad" type="box" size="0.02 0.01 0.02"/>
+      </body>
+      <body name="follower_jaw" pos="0.05 0.1 0">
+        <inertial pos="0 0 0" mass="0.2" diaginertia="0.001 0.001 0.001"/>
+        <joint name="follower_jaw_joint" type="slide" axis="0 -1 0" range="-0.05 0.05" limited="true" damping="0.5"/>
+        <geom name="follower_pad" type="box" size="0.02 0.01 0.02"/>
+      </body>
+      <body name="spring_master" pos="-0.05 0 0">
+        <inertial pos="0 0 0" mass="0.2" diaginertia="0.001 0.001 0.001"/>
+        <joint name="spring_master_joint" type="hinge" axis="0 0 1" range="-1 1" limited="true" damping="0.2"/>
+        <geom name="spring_master_geom" type="box" size="0.02 0.02 0.02"/>
+      </body>
+      <body name="spring_follower" pos="-0.05 0.1 0">
+        <inertial pos="0 0 0" mass="0.2" diaginertia="0.001 0.001 0.001"/>
+        <joint name="spring_follower_joint" type="hinge" axis="0 0 1" range="-1 1" limited="true" damping="0.2"/>
+        <geom name="spring_follower_geom" type="box" size="0.02 0.02 0.02"/>
+      </body>
+    </body>
+  </worldbody>
+  <equality>
+    <joint name="left_hybrid_linkage" joint1="follower_jaw_joint" joint2="moving_jaw_joint"
+           polycoef="0 1 0 0 0" )") + solref_attr + " " + solimp_attr + R"(/>
+    <joint name="direct_spring_linkage" joint1="spring_follower_joint" joint2="spring_master_joint"
+           polycoef="0 1 0 0 0" solref="-2500 -100" solimp="0.88 0.97 0.002 0.4 3"/>
+  </equality>
+  <actuator>
+    <position name="moving_jaw_act" joint="moving_jaw_joint" kp="400" kv="20"/>
+    <position name="spring_master_act" joint="spring_master_joint" kp="50" kv="5"/>
+  </actuator>
+</mujoco>)";
+    };
+
+    const std::string tight_xml = make_gripper_xml(
+            R"(solref="0.006 1")", R"(solimp="0.95 0.99 0.001 0.5 2")");
+    const std::string default_xml = make_gripper_xml(
+            R"(solref="0.02 1")", R"(solimp="0.9 0.95 0.001 0.5 2")");
+
+    const std::filesystem::path mjcf_path = fixture_dir / "hybrid_jaw.xml";
+    {
+        std::ofstream file(mjcf_path);
+        file << tight_xml;
+    }
+
+    gobot::ProjectSettings project_settings;
+    ASSERT_TRUE(project_settings.SetProjectPath(fixture_dir.string()));
+    auto scene_loader = gobot::MakeRef<gobot::ResourceFormatLoaderScene>();
+    auto scene_saver = gobot::MakeRef<gobot::ResourceFormatSaverScene>();
+    gobot::ResourceLoader::AddResourceFormatLoader(scene_loader, true);
+    gobot::ResourceSaver::AddResourceFormatSaver(scene_saver, true);
+
+    auto mjcf_loader = gobot::MakeRef<gobot::ResourceFormatLoaderMJCF>();
+    auto imported = gobot::dynamic_pointer_cast<gobot::PackedScene>(
+            mjcf_loader->Load(mjcf_path.string(), {}, gobot::ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(imported.IsValid()) << mjcf_loader->GetLastError();
+
+    gobot::Node* imported_root = imported->Instantiate();
+    ASSERT_NE(imported_root, nullptr);
+    auto packed = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(packed->Pack(imported_root));
+    ASSERT_TRUE(gobot::ResourceSaver::Save(packed, "res://hybrid_jaw.jscn"));
+
+    auto reloaded = gobot::dynamic_pointer_cast<gobot::PackedScene>(
+            gobot::ResourceLoader::Load(
+                    "res://hybrid_jaw.jscn",
+                    "PackedScene",
+                    gobot::ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(reloaded.IsValid());
+    gobot::Node* reloaded_root = reloaded->Instantiate();
+    ASSERT_NE(reloaded_root, nullptr);
+
+    auto* spring_follower = gobot::Object::PointerCastTo<gobot::Joint3D>(
+            FindNodeByName(reloaded_root, "spring_follower_joint"));
+    ASSERT_NE(spring_follower, nullptr);
+    EXPECT_NEAR(spring_follower->GetMimicStiffness(), 2500.0, 1e-5);
+    EXPECT_NEAR(spring_follower->GetMimicDamping(), 100.0, 1e-5);
+
+    std::string error;
+    gobot::CompiledPhysicsScene compiled;
+    ASSERT_TRUE(gobot::PhysicsSceneCompiler::Compile(reloaded_root, &compiled, &error)) << error;
+    gobot::PhysicsWorldSettings settings;
+    settings.gravity = {0.0, 0.0, 0.0};
+    settings.fixed_time_step = 0.002;
+    gobot::PhysicsSceneArtifact artifact;
+    ASSERT_TRUE(gobot::PhysicsServer::CompileSceneArtifact(
+            gobot::PhysicsBackendType::MuJoCoCpu, compiled.snapshot, settings, &artifact, &error))
+            << error;
+
+    std::string mj_err;
+    UniqueMjModel orig_model = CompileMuJoCoXmlString(tight_xml, &mj_err);
+    ASSERT_NE(orig_model, nullptr) << mj_err;
+    UniqueMjModel recomp_model = CompileMuJoCoXmlString(artifact.content, &mj_err);
+    ASSERT_NE(recomp_model, nullptr) << mj_err;
+    UniqueMjModel default_model = CompileMuJoCoXmlString(default_xml, &mj_err);
+    ASSERT_NE(default_model, nullptr) << mj_err;
+
+    ASSERT_EQ(orig_model->neq, 2);
+    ASSERT_EQ(recomp_model->neq, 2);
+
+    const auto find_eq_by_follower = [](const mjModel* m, const std::string& follower_name) -> int {
+        const int jid = mj_name2id(m, mjOBJ_JOINT, follower_name.c_str());
+        for (int i = 0; i < m->neq; ++i) {
+            if (m->eq_type[i] == mjEQ_JOINT && m->eq_obj1id[i] == jid) {
+                return i;
+            }
+        }
+        return -1;
+    };
+
+    const int orig_jaw_eq = find_eq_by_follower(orig_model.get(), "follower_jaw_joint");
+    const int recomp_jaw_eq = find_eq_by_follower(recomp_model.get(), "hybrid_jaw_follower_jaw_joint");
+    ASSERT_GE(orig_jaw_eq, 0);
+    ASSERT_GE(recomp_jaw_eq, 0);
+    EXPECT_NEAR(recomp_model->eq_solref[2 * recomp_jaw_eq + 0], 0.006, 1e-6);
+    EXPECT_NEAR(recomp_model->eq_solref[2 * recomp_jaw_eq + 1], 1.0, 1e-6);
+    for (int i = 0; i < mjNIMP; ++i) {
+        EXPECT_NEAR(recomp_model->eq_solimp[mjNIMP * recomp_jaw_eq + i],
+                    orig_model->eq_solimp[mjNIMP * orig_jaw_eq + i], 1e-6);
+    }
+
+    const int orig_spring_eq = find_eq_by_follower(orig_model.get(), "spring_follower_joint");
+    const int recomp_spring_eq = find_eq_by_follower(recomp_model.get(), "hybrid_jaw_spring_follower_joint");
+    ASSERT_GE(orig_spring_eq, 0);
+    ASSERT_GE(recomp_spring_eq, 0);
+    EXPECT_NEAR(recomp_model->eq_solref[2 * recomp_spring_eq + 0], -2500.0, 1e-4);
+    EXPECT_NEAR(recomp_model->eq_solref[2 * recomp_spring_eq + 1], -100.0, 1e-4);
+    for (int i = 0; i < mjNIMP; ++i) {
+        EXPECT_NEAR(recomp_model->eq_solimp[mjNIMP * recomp_spring_eq + i],
+                    orig_model->eq_solimp[mjNIMP * orig_spring_eq + i], 1e-6);
+    }
+
+    // Dynamic tracking comparison under identical master command + disturbing load on follower jaw.
+    const auto run_tracking = [](const mjModel* m, const std::string& prefix) {
+        UniqueMjData d(mj_makeData(m));
+        const int m_jid = mj_name2id(m, mjOBJ_JOINT, (prefix + "moving_jaw_joint").c_str());
+        const int f_jid = mj_name2id(m, mjOBJ_JOINT, (prefix + "follower_jaw_joint").c_str());
+        const int act_id = mj_name2id(m, mjOBJ_ACTUATOR, (prefix + "moving_jaw_act").c_str());
+        const int fallback_act = mj_name2id(m, mjOBJ_ACTUATOR, (prefix + "moving_jaw_joint_position").c_str());
+        const int ctrl_id = act_id >= 0 ? act_id : fallback_act;
+        EXPECT_GE(m_jid, 0);
+        EXPECT_GE(f_jid, 0);
+        EXPECT_GE(ctrl_id, 0);
+        const int m_qadr = m->jnt_qposadr[m_jid];
+        const int f_qadr = m->jnt_qposadr[f_jid];
+        const int f_dof = m->jnt_dofadr[f_jid];
+        double max_abs_err = 0.0;
+        for (int step = 0; step < 150; ++step) {
+            d->ctrl[ctrl_id] = 0.03;
+            d->qfrc_applied[f_dof] = -15.0; // Resistive grasping force on follower jaw.
+            mj_step(m, d.get());
+            max_abs_err = std::max(max_abs_err, std::abs(d->qpos[f_qadr] - d->qpos[m_qadr]));
+        }
+        return std::array<double, 3>{d->qpos[m_qadr], d->qpos[f_qadr], max_abs_err};
+    };
+
+    const auto orig_res = run_tracking(orig_model.get(), "");
+    const auto recomp_res = run_tracking(recomp_model.get(), "hybrid_jaw_");
+    const auto default_res = run_tracking(default_model.get(), "");
+
+    // Recompiled model matches original tight solref="0.006 1" trajectory and peak residual.
+    EXPECT_NEAR(recomp_res[0], orig_res[0], 1e-5);
+    EXPECT_NEAR(recomp_res[1], orig_res[1], 1e-5);
+    EXPECT_NEAR(recomp_res[2], orig_res[2], 1e-5);
+    // Tight solref="0.006 1" yields a strictly tighter tracking error than default solref="0.02 1".
+    EXPECT_GT(default_res[2], orig_res[2] * 3.0)
+            << "orig_err=" << orig_res[2] << " default_err=" << default_res[2];
+
+    gobot::ResourceLoader::RemoveResourceFormatLoader(scene_loader);
+    gobot::ResourceSaver::RemoveResourceFormatSaver(scene_saver);
+    gobot::Object::Delete(reloaded_root);
+    gobot::Object::Delete(imported_root);
+    std::filesystem::remove_all(fixture_dir);
+}
+
+TEST(TestResourceFormatMJCF, rejects_unsupported_mjcf_joint_equalities_with_diagnostics) {
+    const std::filesystem::path fixture_dir =
+            std::filesystem::temp_directory_path() / "gobot_mjcf_s1_1_reject_eq_test";
+    std::filesystem::remove_all(fixture_dir);
+    std::filesystem::create_directories(fixture_dir);
+
+    auto mjcf_loader = gobot::MakeRef<gobot::ResourceFormatLoaderMJCF>();
+    const auto load_with_equality = [&](const std::string& filename, const std::string& equality_xml) {
+        const std::filesystem::path path = fixture_dir / filename;
+        std::ofstream file(path);
+        file << R"(<mujoco model="eq_reject_bot">
+  <compiler angle="radian"/>
+  <worldbody>
+    <body name="base" pos="0 0 0.5">
+      <inertial pos="0 0 0" mass="2" diaginertia="0.1 0.1 0.1"/>
+      <body name="link1" pos="0.1 0 0">
+        <inertial pos="0 0 0" mass="0.2" diaginertia="0.01 0.01 0.01"/>
+        <joint name="j1" type="hinge" axis="0 0 1"/>
+      </body>
+      <body name="link2" pos="0.2 0 0">
+        <inertial pos="0 0 0" mass="0.2" diaginertia="0.01 0.01 0.01"/>
+        <joint name="j2" type="hinge" axis="0 0 1"/>
+      </body>
+      <body name="link3" pos="0.3 0 0">
+        <inertial pos="0 0 0" mass="0.2" diaginertia="0.01 0.01 0.01"/>
+        <joint name="j3" type="hinge" axis="0 0 1"/>
+      </body>
+    </body>
+  </worldbody>
+  <equality>
+)" << equality_xml << R"(
+  </equality>
+</mujoco>)";
+        file.close();
+        return mjcf_loader->Load(path.string(), {}, gobot::ResourceFormatLoader::CacheMode::Ignore);
+    };
+
+    // 1. Nonlinear quadratic polycoef must be rejected (no silent truncation).
+    {
+        auto res = load_with_equality(
+                "nonlinear_quad.xml",
+                R"(    <joint name="bad_quad" joint1="j2" joint2="j1" polycoef="0 1 0.5 0 0"/>)");
+        EXPECT_FALSE(res.IsValid());
+        EXPECT_NE(mjcf_loader->GetLastError().find("nonlinear"), std::string::npos)
+                << mjcf_loader->GetLastError();
+        EXPECT_NE(mjcf_loader->GetLastError().find("bad_quad"), std::string::npos)
+                << mjcf_loader->GetLastError();
+    }
+
+    // 2. Nonlinear cubic and quartic terms must also be rejected.
+    {
+        auto res = load_with_equality(
+                "nonlinear_cubic.xml",
+                R"(    <joint name="bad_cubic" joint1="j2" joint2="j1" polycoef="0 1 0 0.25 0"/>)");
+        EXPECT_FALSE(res.IsValid());
+        EXPECT_NE(mjcf_loader->GetLastError().find("nonlinear"), std::string::npos)
+                << mjcf_loader->GetLastError();
+    }
+    {
+        auto res = load_with_equality(
+                "nonlinear_quartic.xml",
+                R"(    <joint name="bad_quartic" joint1="j2" joint2="j1" polycoef="0 1 0 0 -0.1"/>)");
+        EXPECT_FALSE(res.IsValid());
+        EXPECT_NE(mjcf_loader->GetLastError().find("nonlinear"), std::string::npos)
+                << mjcf_loader->GetLastError();
+    }
+
+    // 3. Multiple active joint equalities targeting the same follower joint must be rejected.
+    {
+        auto res = load_with_equality(
+                "duplicate_follower.xml",
+                R"(    <joint name="eq_a" joint1="j2" joint2="j1" polycoef="0 1 0 0 0"/>
+    <joint name="eq_b" joint1="j2" joint2="j3" polycoef="0 1 0 0 0"/>)");
+        EXPECT_FALSE(res.IsValid());
+        EXPECT_NE(mjcf_loader->GetLastError().find("multiple active joint equalities"), std::string::npos)
+                << mjcf_loader->GetLastError();
+        EXPECT_NE(mjcf_loader->GetLastError().find("j2"), std::string::npos)
+                << mjcf_loader->GetLastError();
+    }
+
+    // 4. Active single-joint constant lock (without joint2) must be rejected.
+    {
+        auto res = load_with_equality(
+                "single_joint_lock.xml",
+                R"(    <joint name="lock_j1" joint1="j1" polycoef="0.2 0 0 0 0"/>)");
+        EXPECT_FALSE(res.IsValid());
+        EXPECT_NE(mjcf_loader->GetLastError().find("single-joint lock"), std::string::npos)
+                << mjcf_loader->GetLastError();
+    }
+
+    // 5. Mixed-sign or zero solref and invalid solimp (dmin > dmax) must be rejected.
+    {
+        auto res = load_with_equality(
+                "mixed_solref.xml",
+                R"(    <joint name="bad_solref" joint1="j2" joint2="j1" polycoef="0 1 0 0 0" solref="-100 1"/>)");
+        EXPECT_FALSE(res.IsValid());
+        EXPECT_NE(mjcf_loader->GetLastError().find("solref"), std::string::npos)
+                << mjcf_loader->GetLastError();
+    }
+    {
+        auto res = load_with_equality(
+                "invalid_solimp.xml",
+                R"(    <joint name="bad_solimp" joint1="j2" joint2="j1" polycoef="0 1 0 0 0" solimp="0.98 0.90 0.001 0.5 2"/>)");
+        EXPECT_FALSE(res.IsValid());
+        EXPECT_NE(mjcf_loader->GetLastError().find("solimp"), std::string::npos)
+                << mjcf_loader->GetLastError();
+    }
+
+    // 6. Cyclic active joint equalities (j1 -> j2 -> j1) must be rejected.
+    {
+        auto res = load_with_equality(
+                "cyclic_eq.xml",
+                R"(    <joint name="c1" joint1="j1" joint2="j2" polycoef="0 1 0 0 0"/>
+    <joint name="c2" joint1="j2" joint2="j1" polycoef="0 1 0 0 0"/>)");
+        EXPECT_FALSE(res.IsValid());
+        EXPECT_NE(mjcf_loader->GetLastError().find("cyclic"), std::string::npos)
+                << mjcf_loader->GetLastError();
+    }
+
+    // 7. Inactive nonlinear equality (active="false") is ignored rather than falsely rejected.
+    {
+        auto res = load_with_equality(
+                "inactive_nonlinear.xml",
+                R"(    <joint name="disabled_nl" active="false" joint1="j2" joint2="j1" polycoef="0 1 0.5 0 0"/>)");
+        EXPECT_TRUE(res.IsValid()) << mjcf_loader->GetLastError();
+    }
+
+    std::filesystem::remove_all(fixture_dir);
+}
+
+TEST(TestResourceFormatMJCF, roundtrips_nonzero_joint_ref_negative_multiplier_and_offset_equivalently) {
+    const std::filesystem::path fixture_dir =
+            std::filesystem::temp_directory_path() / "gobot_mjcf_s1_1_nonzero_ref_test";
+    std::filesystem::remove_all(fixture_dir);
+    std::filesystem::create_directories(fixture_dir);
+
+    const std::string orig_xml = R"(<mujoco model="ref_mimic_bot">
+  <option timestep="0.002" gravity="0 0 0"/>
+  <compiler angle="radian"/>
+  <worldbody>
+    <body name="base" pos="0 0 0.5">
+      <inertial pos="0 0 0" mass="10" diaginertia="1 1 1"/>
+      <body name="master_hinge_link" pos="0.2 0 0">
+        <inertial pos="0.15 0 0" mass="0.5" diaginertia="0.01 0.01 0.01"/>
+        <joint name="master_hinge" type="hinge" pos="0.05 -0.02 0" axis="0 0 1"
+               ref="0.3" range="-0.5 1.2" limited="true" damping="0.3"/>
+        <geom name="master_hinge_box" type="box" pos="0.15 0.02 0" size="0.12 0.02 0.02"/>
+      </body>
+      <body name="follower_hinge_link" pos="0.2 0.35 0">
+        <inertial pos="0.15 0 0" mass="0.5" diaginertia="0.01 0.01 0.01"/>
+        <joint name="follower_hinge" type="hinge" pos="-0.03 0.04 0" axis="0 0 1"
+               ref="-0.4" range="-1.5 0.6" limited="true" damping="0.3"/>
+        <geom name="follower_hinge_box" type="box" pos="0.15 -0.01 0" size="0.12 0.02 0.02"/>
+      </body>
+      <body name="master_slide_link" pos="-0.2 0 0">
+        <inertial pos="0 0 0" mass="0.4" diaginertia="0.005 0.005 0.005"/>
+        <joint name="master_slide" type="slide" axis="1 0 0"
+               ref="0.02" range="-0.03 0.08" limited="true" damping="0.5"/>
+        <geom name="master_slide_box" type="box" pos="0 0 0.04" size="0.03 0.03 0.03"/>
+      </body>
+      <body name="follower_slide_link" pos="-0.2 0.25 0">
+        <inertial pos="0 0 0" mass="0.4" diaginertia="0.005 0.005 0.005"/>
+        <joint name="follower_slide" type="slide" axis="1 0 0"
+               ref="-0.015" range="-0.10 0.06" limited="true" damping="0.5"/>
+        <geom name="follower_slide_box" type="box" pos="0 0 0.04" size="0.03 0.03 0.03"/>
+      </body>
+      <body name="offset_range_link" pos="0 -0.3 0">
+        <inertial pos="0.1 0 0" mass="0.3" diaginertia="0.005 0.005 0.005"/>
+        <joint name="offset_range_hinge" type="hinge" axis="0 1 0"
+               ref="0.25" range="0.5 1.2" limited="true" damping="0.2"/>
+        <geom name="offset_range_box" type="box" pos="0.1 0 0" size="0.08 0.02 0.02"/>
+      </body>
+    </body>
+  </worldbody>
+  <equality>
+    <joint name="hinge_linkage" joint1="follower_hinge" joint2="master_hinge"
+           polycoef="0.15 -0.8 0 0 0" solref="0.006 1" solimp="0.95 0.99 0.001 0.5 2"/>
+    <joint name="slide_linkage" joint1="follower_slide" joint2="master_slide"
+           polycoef="-0.01 -1.25 0 0 0" solref="-2500 -100" solimp="0.9 0.98 0.001 0.5 2"/>
+  </equality>
+  <actuator>
+    <position name="master_hinge_act" joint="master_hinge" kp="200" kv="10"/>
+    <position name="master_slide_act" joint="master_slide" kp="400" kv="15"/>
+  </actuator>
+</mujoco>)";
+
+    const std::filesystem::path mjcf_path = fixture_dir / "ref_mimic_bot.xml";
+    {
+        std::ofstream file(mjcf_path);
+        file << orig_xml;
+    }
+
+    gobot::ProjectSettings project_settings;
+    ASSERT_TRUE(project_settings.SetProjectPath(fixture_dir.string()));
+    auto scene_loader = gobot::MakeRef<gobot::ResourceFormatLoaderScene>();
+    auto scene_saver = gobot::MakeRef<gobot::ResourceFormatSaverScene>();
+    gobot::ResourceLoader::AddResourceFormatLoader(scene_loader, true);
+    gobot::ResourceSaver::AddResourceFormatSaver(scene_saver, true);
+
+    auto mjcf_loader = gobot::MakeRef<gobot::ResourceFormatLoaderMJCF>();
+    auto imported = gobot::dynamic_pointer_cast<gobot::PackedScene>(
+            mjcf_loader->Load(mjcf_path.string(), {}, gobot::ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(imported.IsValid()) << mjcf_loader->GetLastError();
+
+    gobot::Node* imported_root = imported->Instantiate();
+    ASSERT_NE(imported_root, nullptr);
+    auto packed = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(packed->Pack(imported_root));
+    ASSERT_TRUE(gobot::ResourceSaver::Save(packed, "res://ref_mimic_bot.jscn"));
+
+    auto reloaded = gobot::dynamic_pointer_cast<gobot::PackedScene>(
+            gobot::ResourceLoader::Load(
+                    "res://ref_mimic_bot.jscn",
+                    "PackedScene",
+                    gobot::ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(reloaded.IsValid());
+    gobot::Node* reloaded_root = reloaded->Instantiate();
+    ASSERT_NE(reloaded_root, nullptr);
+
+    // Verify joint_reference_position survived .jscn round-trip (including out-of-range ref).
+    auto* offset_range_joint = gobot::Object::PointerCastTo<gobot::Joint3D>(
+            FindNodeByName(reloaded_root, "offset_range_hinge"));
+    ASSERT_NE(offset_range_joint, nullptr);
+    EXPECT_NEAR(offset_range_joint->GetJointReferencePosition(), 0.25, 1e-6);
+    EXPECT_NEAR(offset_range_joint->GetLowerLimit(), 0.5, 1e-6);
+    EXPECT_NEAR(offset_range_joint->GetUpperLimit(), 1.2, 1e-6);
+
+    std::string error;
+    gobot::CompiledPhysicsScene compiled;
+    ASSERT_TRUE(gobot::PhysicsSceneCompiler::Compile(reloaded_root, &compiled, &error)) << error;
+    gobot::PhysicsWorldSettings settings;
+    settings.gravity = {0.0, 0.0, 0.0};
+    settings.fixed_time_step = 0.002;
+    gobot::PhysicsSceneArtifact artifact;
+    ASSERT_TRUE(gobot::PhysicsServer::CompileSceneArtifact(
+            gobot::PhysicsBackendType::MuJoCoCpu, compiled.snapshot, settings, &artifact, &error))
+            << error;
+
+    std::string mj_err;
+    UniqueMjModel orig_model = CompileMuJoCoXmlString(orig_xml, &mj_err);
+    ASSERT_NE(orig_model, nullptr) << mj_err;
+    UniqueMjModel recomp_model = CompileMuJoCoXmlString(artifact.content, &mj_err);
+    ASSERT_NE(recomp_model, nullptr) << mj_err;
+
+    const std::string prefix = "ref_mimic_bot_";
+    const std::vector<std::string> joint_names{
+            "master_hinge", "follower_hinge", "master_slide", "follower_slide", "offset_range_hinge"};
+    const std::vector<std::string> body_names{
+            "base", "master_hinge_link", "follower_hinge_link",
+            "master_slide_link", "follower_slide_link", "offset_range_link"};
+    const std::vector<std::string> geom_names{
+            "master_hinge_box", "follower_hinge_box",
+            "master_slide_box", "follower_slide_box", "offset_range_box"};
+
+    // 1. Compare qpos0 (ref) and joint limits on every joint.
+    for (const std::string& jname : joint_names) {
+        const int orig_jid = mj_name2id(orig_model.get(), mjOBJ_JOINT, jname.c_str());
+        const int recomp_jid = mj_name2id(recomp_model.get(), mjOBJ_JOINT, (prefix + jname).c_str());
+        ASSERT_GE(orig_jid, 0) << jname;
+        ASSERT_GE(recomp_jid, 0) << jname;
+        EXPECT_EQ(recomp_model->jnt_limited[recomp_jid], orig_model->jnt_limited[orig_jid]) << jname;
+        EXPECT_NEAR(recomp_model->jnt_range[2 * recomp_jid + 0],
+                    orig_model->jnt_range[2 * orig_jid + 0], 1e-6) << jname;
+        EXPECT_NEAR(recomp_model->jnt_range[2 * recomp_jid + 1],
+                    orig_model->jnt_range[2 * orig_jid + 1], 1e-6) << jname;
+        EXPECT_NEAR(recomp_model->qpos0[recomp_model->jnt_qposadr[recomp_jid]],
+                    orig_model->qpos0[orig_model->jnt_qposadr[orig_jid]], 1e-6) << jname;
+    }
+
+    // 2. Compare initial world poses at qpos0 AND at arbitrary non-zero test configurations
+    //    (including joint limits and equality residuals).
+    UniqueMjData orig_data(mj_makeData(orig_model.get()));
+    UniqueMjData recomp_data(mj_makeData(recomp_model.get()));
+
+    const auto compare_kinematics_and_residuals = [&](const std::string& label) {
+        mj_forward(orig_model.get(), orig_data.get());
+        mj_forward(recomp_model.get(), recomp_data.get());
+        for (const std::string& bname : body_names) {
+            const int orig_bid = mj_name2id(orig_model.get(), mjOBJ_BODY, bname.c_str());
+            const int recomp_bid = mj_name2id(recomp_model.get(), mjOBJ_BODY, (prefix + bname).c_str());
+            ASSERT_GE(orig_bid, 0) << label << " " << bname;
+            ASSERT_GE(recomp_bid, 0) << label << " " << bname;
+            for (int c = 0; c < 3; ++c) {
+                EXPECT_NEAR(recomp_data->xpos[3 * recomp_bid + c],
+                            orig_data->xpos[3 * orig_bid + c], 2e-5) << label << " " << bname;
+            }
+            ExpectQuatEquivalent(recomp_data->xquat + 4 * recomp_bid,
+                                 orig_data->xquat + 4 * orig_bid, 2e-5);
+        }
+        for (const std::string& gname : geom_names) {
+            const int orig_gid = mj_name2id(orig_model.get(), mjOBJ_GEOM, gname.c_str());
+            const int recomp_gid = mj_name2id(recomp_model.get(), mjOBJ_GEOM, (prefix + gname).c_str());
+            ASSERT_GE(orig_gid, 0) << label << " " << gname;
+            ASSERT_GE(recomp_gid, 0) << label << " " << gname;
+            for (int c = 0; c < 3; ++c) {
+                EXPECT_NEAR(recomp_data->geom_xpos[3 * recomp_gid + c],
+                            orig_data->geom_xpos[3 * orig_gid + c], 2e-5) << label << " " << gname;
+            }
+            for (int c = 0; c < 9; ++c) {
+                EXPECT_NEAR(recomp_data->geom_xmat[9 * recomp_gid + c],
+                            orig_data->geom_xmat[9 * orig_gid + c], 2e-5) << label << " " << gname;
+            }
+        }
+        // Equality constraint position residuals (efc_pos for mjCNSTR_EQUALITY rows) must match.
+        auto get_eq_residual = [](const mjModel* m, const mjData* d, const std::string& follower_jname) {
+            const int jid = mj_name2id(m, mjOBJ_JOINT, follower_jname.c_str());
+            for (int row = 0; row < d->nefc; ++row) {
+                if (d->efc_type[row] == mjCNSTR_EQUALITY) {
+                    const int eq_id = d->efc_id[row];
+                    if (m->eq_type[eq_id] == mjEQ_JOINT && m->eq_obj1id[eq_id] == jid) {
+                        return d->efc_pos[row];
+                    }
+                }
+            }
+            return std::numeric_limits<double>::quiet_NaN();
+        };
+        EXPECT_NEAR(get_eq_residual(recomp_model.get(), recomp_data.get(), prefix + "follower_hinge"),
+                    get_eq_residual(orig_model.get(), orig_data.get(), "follower_hinge"), 2e-5) << label;
+        EXPECT_NEAR(get_eq_residual(recomp_model.get(), recomp_data.get(), prefix + "follower_slide"),
+                    get_eq_residual(orig_model.get(), orig_data.get(), "follower_slide"), 2e-5) << label;
+    };
+
+    // Initial qpos0 pose comparison.
+    compare_kinematics_and_residuals("initial_qpos0");
+
+    // Arbitrary kinematic poses (including limits and out-of-range joint inside its limits).
+    const std::vector<std::array<double, 5>> test_qpos{
+            {0.8, -0.65, 0.05, -0.0625, 0.9},
+            {-0.5, 0.39, -0.03, 0.0375, 0.5},
+            {1.2, -0.97, 0.08, -0.10, 1.2}};
+    for (std::size_t idx = 0; idx < test_qpos.size(); ++idx) {
+        for (std::size_t j = 0; j < joint_names.size(); ++j) {
+            const int ojid = mj_name2id(orig_model.get(), mjOBJ_JOINT, joint_names[j].c_str());
+            const int rjid = mj_name2id(recomp_model.get(), mjOBJ_JOINT, (prefix + joint_names[j]).c_str());
+            orig_data->qpos[orig_model->jnt_qposadr[ojid]] = test_qpos[idx][j];
+            recomp_data->qpos[recomp_model->jnt_qposadr[rjid]] = test_qpos[idx][j];
+        }
+        compare_kinematics_and_residuals("config_" + std::to_string(idx));
+    }
+
+    // 3. Dynamic simulation across two setpoints comparing trajectories, linkage residuals, and geom poses.
+    mj_resetData(orig_model.get(), orig_data.get());
+    mj_resetData(recomp_model.get(), recomp_data.get());
+    // Initialize offset_range_hinge identically inside its limits.
+    {
+        const int ojid = mj_name2id(orig_model.get(), mjOBJ_JOINT, "offset_range_hinge");
+        const int rjid = mj_name2id(recomp_model.get(), mjOBJ_JOINT, (prefix + "offset_range_hinge").c_str());
+        orig_data->qpos[orig_model->jnt_qposadr[ojid]] = 0.7;
+        recomp_data->qpos[recomp_model->jnt_qposadr[rjid]] = 0.7;
+    }
+    const int orig_h_act = mj_name2id(orig_model.get(), mjOBJ_ACTUATOR, "master_hinge_act");
+    const int orig_s_act = mj_name2id(orig_model.get(), mjOBJ_ACTUATOR, "master_slide_act");
+    const int recomp_h_act = mj_name2id(recomp_model.get(), mjOBJ_ACTUATOR, (prefix + "master_hinge_position").c_str());
+    const int recomp_s_act = mj_name2id(recomp_model.get(), mjOBJ_ACTUATOR, (prefix + "master_slide_position").c_str());
+    ASSERT_GE(orig_h_act, 0);
+    ASSERT_GE(orig_s_act, 0);
+    ASSERT_GE(recomp_h_act, 0);
+    ASSERT_GE(recomp_s_act, 0);
+
+    const std::array<std::pair<double, double>, 2> targets{{{0.85, 0.06}, {-0.25, -0.02}}};
+    for (std::size_t phase = 0; phase < targets.size(); ++phase) {
+        orig_data->ctrl[orig_h_act] = targets[phase].first;
+        recomp_data->ctrl[recomp_h_act] = targets[phase].first;
+        orig_data->ctrl[orig_s_act] = targets[phase].second;
+        recomp_data->ctrl[recomp_s_act] = targets[phase].second;
+        for (int step = 0; step < 250; ++step) {
+            mj_step(orig_model.get(), orig_data.get());
+            mj_step(recomp_model.get(), recomp_data.get());
+        }
+        for (const std::string& jname : joint_names) {
+            const int ojid = mj_name2id(orig_model.get(), mjOBJ_JOINT, jname.c_str());
+            const int rjid = mj_name2id(recomp_model.get(), mjOBJ_JOINT, (prefix + jname).c_str());
+            EXPECT_NEAR(recomp_data->qpos[recomp_model->jnt_qposadr[rjid]],
+                        orig_data->qpos[orig_model->jnt_qposadr[ojid]], 2e-5)
+                    << "phase=" << phase << " joint=" << jname;
+        }
+        // Verify expected negative-multiplier + non-zero-offset equilibrium relation:
+        // (q_f - (-0.4)) == 0.15 + (-0.8) * (q_m - 0.3)
+        const int r_mh = mj_name2id(recomp_model.get(), mjOBJ_JOINT, (prefix + "master_hinge").c_str());
+        const int r_fh = mj_name2id(recomp_model.get(), mjOBJ_JOINT, (prefix + "follower_hinge").c_str());
+        const double q_mh = recomp_data->qpos[recomp_model->jnt_qposadr[r_mh]];
+        const double q_fh = recomp_data->qpos[recomp_model->jnt_qposadr[r_fh]];
+        EXPECT_NEAR((q_fh - (-0.4)) - (0.15 + (-0.8) * (q_mh - 0.3)), 0.0, 2e-3);
+        compare_kinematics_and_residuals("dynamic_phase_" + std::to_string(phase));
+    }
+
+    // 4. Verify Gobot MuJoCoPhysicsWorld runtime initial poses also match M_orig without double displacement.
+    gobot::PhysicsServer physics_server;
+    gobot::Ref<gobot::PhysicsWorld> world =
+            physics_server.CreateWorld(gobot::PhysicsBackendType::MuJoCoCpu, settings);
+    ASSERT_TRUE(world->Build(compiled.snapshot)) << world->GetLastError();
+
+    mj_resetData(orig_model.get(), orig_data.get());
+    // Joint3D clamps initial joint_position of offset_range_hinge to lower_limit (0.5).
+    {
+        const int ojid = mj_name2id(orig_model.get(), mjOBJ_JOINT, "offset_range_hinge");
+        orig_data->qpos[orig_model->jnt_qposadr[ojid]] = 0.5;
+    }
+    mj_forward(orig_model.get(), orig_data.get());
+    const gobot::PhysicsSceneState& runtime_state = world->GetSceneState();
+    ASSERT_EQ(runtime_state.robots.size(), 1u);
+    for (const gobot::PhysicsLinkState& link : runtime_state.robots.front().links) {
+        const int orig_bid = mj_name2id(orig_model.get(), mjOBJ_BODY, link.link_name.c_str());
+        ASSERT_GE(orig_bid, 0) << link.link_name;
+        const gobot::Vector3 expected_pos(
+                static_cast<gobot::RealType>(orig_data->xpos[3 * orig_bid + 0]),
+                static_cast<gobot::RealType>(orig_data->xpos[3 * orig_bid + 1]),
+                static_cast<gobot::RealType>(orig_data->xpos[3 * orig_bid + 2]));
+        EXPECT_TRUE(link.global_transform.translation().isApprox(expected_pos, 2e-5))
+                << link.link_name << " got=" << link.global_transform.translation().transpose()
+                << " expected=" << expected_pos.transpose();
+    }
+
+    gobot::ResourceLoader::RemoveResourceFormatLoader(scene_loader);
+    gobot::ResourceSaver::RemoveResourceFormatSaver(scene_saver);
+    gobot::Object::Delete(reloaded_root);
+    gobot::Object::Delete(imported_root);
+    std::filesystem::remove_all(fixture_dir);
+}
+#endif

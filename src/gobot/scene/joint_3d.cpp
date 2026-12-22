@@ -275,6 +275,56 @@ RealType Joint3D::GetMimicOffset() const {
     return mimic_offset_;
 }
 
+void Joint3D::SetMimicStiffness(RealType value) {
+    if (!std::isfinite(value) || value < 0) {
+        LOG_ERROR("Joint3D mimic_stiffness must be finite and non-negative.");
+        return;
+    }
+    mimic_stiffness_ = value;
+}
+
+RealType Joint3D::GetMimicStiffness() const { return mimic_stiffness_; }
+
+void Joint3D::SetMimicDamping(RealType value) {
+    if (!std::isfinite(value) || value < 0) {
+        LOG_ERROR("Joint3D mimic_damping must be finite and non-negative.");
+        return;
+    }
+    mimic_damping_ = value;
+}
+
+RealType Joint3D::GetMimicDamping() const { return mimic_damping_; }
+
+void Joint3D::SetMimicCompliance(RealType value) {
+    if (!std::isfinite(value) || value < 0) {
+        LOG_ERROR("Joint3D mimic_compliance must be finite and non-negative.");
+        return;
+    }
+    mimic_compliance_ = value;
+}
+
+RealType Joint3D::GetMimicCompliance() const { return mimic_compliance_; }
+
+void Joint3D::SetMimicDampingRatio(RealType value) {
+    if (!std::isfinite(value) || value < 0) {
+        LOG_ERROR("Joint3D mimic_damping_ratio must be finite and non-negative.");
+        return;
+    }
+    mimic_damping_ratio_ = value;
+}
+
+RealType Joint3D::GetMimicDampingRatio() const { return mimic_damping_ratio_; }
+
+void Joint3D::SetMimicImpedance(const std::vector<RealType>& value) {
+    if (!IsValidConstraintImpedance(value)) {
+        LOG_ERROR("Invalid joint mimic impedance curve.");
+        return;
+    }
+    mimic_impedance_ = value;
+}
+
+const std::vector<RealType>& Joint3D::GetMimicImpedance() const { return mimic_impedance_; }
+
 RealType Joint3D::ClampJointPosition(RealType joint_position) const {
     if (HasJointPositionLimits()) {
         return std::clamp(joint_position, lower_limit_, upper_limit_);
@@ -349,6 +399,18 @@ void Joint3D::SetJointPosition(RealType joint_position) {
 
 RealType Joint3D::GetJointPosition() const {
     return joint_position_;
+}
+
+void Joint3D::SetJointReferencePosition(RealType reference_position) {
+    if (!std::isfinite(reference_position)) {
+        LOG_ERROR("Joint3D joint_reference_position must be finite.");
+        return;
+    }
+    joint_reference_position_ = reference_position;
+}
+
+RealType Joint3D::GetJointReferencePosition() const {
+    return joint_reference_position_;
 }
 
 void Joint3D::SetMotionReferencePosition(RealType reference_position) {
@@ -722,6 +784,10 @@ bool Joint3D::ValidatePropertyValue(
         property_name == "limit_damping" ||
         property_name == "limit_compliance" ||
         property_name == "limit_damping_ratio" ||
+        property_name == "mimic_stiffness" ||
+        property_name == "mimic_damping" ||
+        property_name == "mimic_compliance" ||
+        property_name == "mimic_damping_ratio" ||
         property_name == "drive_stiffness" ||
         property_name == "drive_damping") {
         bool ok = false;
@@ -735,7 +801,8 @@ bool Joint3D::ValidatePropertyValue(
         return true;
     }
 
-    if (property_name == "limit_impedance") {
+    if (property_name == "limit_impedance" ||
+        property_name == "mimic_impedance") {
         bool ok = false;
         const auto impedance = value.convert<std::vector<RealType>>(&ok);
         if (!ok || !IsValidConstraintImpedance(impedance)) {
@@ -749,6 +816,7 @@ bool Joint3D::ValidatePropertyValue(
 
     if (property_name == "lower_limit" ||
         property_name == "upper_limit" ||
+        property_name == "joint_reference_position" ||
         property_name == "motion_reference_position" ||
         property_name == "mimic_multiplier" ||
         property_name == "mimic_offset") {
@@ -973,6 +1041,16 @@ GOBOT_REGISTRATION {
                             PropertyInfo()
                                 .SetGroup("Kinematics")
                                 .AddVisibleWhen(axis_joint)))
+            .property("joint_reference_position",
+                      &Joint3D::GetJointReferencePosition,
+                      &Joint3D::SetJointReferencePosition)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Kinematics")
+                                .SetRestorePriority(35)
+                                .AddVisibleWhen(single_dof_joint)
+                                .AddUnitRule(angular_pos_unit)
+                                .AddUnitRule(prismatic_pos_unit)))
             .property("joint_position", &Joint3D::GetJointPosition, &Joint3D::SetJointPosition)(
                     AddMetaPropertyInfo(
                             PropertyInfo()
@@ -1179,6 +1257,36 @@ GOBOT_REGISTRATION {
                     AddMetaPropertyInfo(
                             PropertyInfo()
                                 .SetGroup("Mimic", false)
-                                .AddVisibleWhen(single_dof_joint)));
+                                .AddVisibleWhen(single_dof_joint)))
+            .property("mimic_stiffness", &Joint3D::GetMimicStiffness, &Joint3D::SetMimicStiffness)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Mimic", false)
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)
+                                .AddVisibleWhen(single_dof_joint)))
+            .property("mimic_damping", &Joint3D::GetMimicDamping, &Joint3D::SetMimicDamping)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Mimic", false)
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)
+                                .AddVisibleWhen(single_dof_joint)))
+            .property("mimic_compliance", &Joint3D::GetMimicCompliance, &Joint3D::SetMimicCompliance)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Mimic", false)
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)
+                                .AddVisibleWhen(single_dof_joint)))
+            .property("mimic_damping_ratio", &Joint3D::GetMimicDampingRatio, &Joint3D::SetMimicDampingRatio)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Mimic", false)
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)
+                                .AddVisibleWhen(single_dof_joint)))
+            .property("mimic_impedance", &Joint3D::GetMimicImpedance, &Joint3D::SetMimicImpedance)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Mimic", false)
+                                .AddVisibleWhen(single_dof_joint)
+                                .SetFixedContainerSize(5, {"min", "max", "width", "midpoint", "power"})));
 
 };

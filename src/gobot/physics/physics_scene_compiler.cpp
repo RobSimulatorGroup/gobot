@@ -679,6 +679,7 @@ void CollectRobotNodes(const Node* node,
             snapshot.actuator_model.motor_stall_effort = config->GetMotorStallEffort();
         }
         snapshot.joint_position = joint->GetJointPosition();
+        snapshot.joint_reference_position = joint->GetJointReferencePosition();
         snapshot.initial_position = joint->GetInitialPosition();
         snapshot.drive_mode = static_cast<int>(joint->GetDriveMode());
         snapshot.drive_stiffness = joint->GetDriveStiffness();
@@ -697,6 +698,11 @@ void CollectRobotNodes(const Node* node,
         snapshot.mimic_joint = joint->GetMimicJoint();
         snapshot.mimic_multiplier = joint->GetMimicMultiplier();
         snapshot.mimic_offset = joint->GetMimicOffset();
+        snapshot.mimic_stiffness = joint->GetMimicStiffness();
+        snapshot.mimic_damping = joint->GetMimicDamping();
+        snapshot.mimic_compliance = joint->GetMimicCompliance();
+        snapshot.mimic_damping_ratio = joint->GetMimicDampingRatio();
+        snapshot.mimic_impedance = joint->GetMimicImpedance();
         snapshot.joint_type = static_cast<int>(joint->GetJointType());
         robot_snapshot->joints.push_back(std::move(snapshot));
         scene_binding->joint_ids.push_back(joint->GetInstanceId());
@@ -1089,6 +1095,31 @@ bool ValidateCompiledScene(CompiledPhysicsScene* compiled_scene) {
                               PhysicsSceneCompileSeverity::Error,
                               joint.scene_path,
                               "JointActuatorConfig values must be finite and non-negative.");
+                valid = false;
+            }
+            if (!std::isfinite(joint.joint_reference_position)) {
+                AddDiagnostic(compiled_scene,
+                              PhysicsSceneCompileSeverity::Error,
+                              joint.scene_path,
+                              "Joint3D joint_reference_position must be finite.");
+                valid = false;
+            }
+            const std::array<RealType, 4> mimic_response{
+                    joint.mimic_stiffness,
+                    joint.mimic_damping,
+                    joint.mimic_compliance,
+                    joint.mimic_damping_ratio};
+            if (!IsValidConstraintImpedance(joint.mimic_impedance) ||
+                !std::ranges::all_of(mimic_response, [](RealType value) {
+                    return std::isfinite(value) && value >= 0.0;
+                }) ||
+                (!joint.mimic_joint.empty() &&
+                 joint.mimic_stiffness == 0.0 && joint.mimic_damping == 0.0 &&
+                 joint.mimic_damping_ratio <= 0.0)) {
+                AddDiagnostic(compiled_scene,
+                              PhysicsSceneCompileSeverity::Error,
+                              joint.scene_path,
+                              "Joint3D mimic constraint response and impedance curve must be valid.");
                 valid = false;
             }
             if (!joint.parent_link.empty() && !link_names.contains(joint.parent_link)) {

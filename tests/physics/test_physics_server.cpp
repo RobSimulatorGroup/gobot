@@ -4989,6 +4989,9 @@ TEST(TestPhysicsServer, mujoco_mimic_joint_equality_tracks_master_and_validates)
     follower->SetMimicJoint("moving_jaw_joint");
     follower->SetMimicMultiplier(-1.5);
     follower->SetMimicOffset(0.02);
+    follower->SetMimicCompliance(RealType(0.006 * 0.006));
+    follower->SetMimicDampingRatio(RealType(0.95));
+    follower->SetMimicImpedance({RealType(0.95), RealType(0.99), RealType(0.001), RealType(0.5), RealType(2.0)});
     palm->AddChild(follower);
 
     auto* jaw2 = Object::New<Link3D>();
@@ -5011,6 +5014,8 @@ TEST(TestPhysicsServer, mujoco_mimic_joint_equality_tracks_master_and_validates)
     EXPECT_NE(artifact->content.find("<equality>"), std::string::npos);
     EXPECT_NE(artifact->content.find("joint1=\"gripper_bot_counter_jaw_joint\""), std::string::npos);
     EXPECT_NE(artifact->content.find("joint2=\"gripper_bot_moving_jaw_joint\""), std::string::npos);
+    EXPECT_NE(artifact->content.find("solref=\"0.006 0.95\""), std::string::npos) << artifact->content;
+    EXPECT_NE(artifact->content.find("solimp=\"0.95 0.99 0.001\""), std::string::npos) << artifact->content;
 
     ASSERT_TRUE(world->SetJointControl("gripper_bot", "moving_jaw_joint", PhysicsJointControlMode::Position, RealType(0.04)));
     for (int step = 0; step < 250; ++step) {
@@ -5063,6 +5068,32 @@ TEST(TestPhysicsServer, mujoco_mimic_joint_equality_tracks_master_and_validates)
         std::string err;
         EXPECT_FALSE(PhysicsSceneCompiler::Compile(root, &compiled, &err));
         EXPECT_NE(err.find("1-DoF"), std::string::npos) << err;
+        master->SetJointType(JointType::Prismatic);
+    }
+    {
+        // Invalid mimic_impedance and zero damping ratio in compliance mode rejected by MuJoCo compiler.
+        CompiledPhysicsScene compiled;
+        std::string err;
+        ASSERT_TRUE(PhysicsSceneCompiler::Compile(root, &compiled, &err)) << err;
+        PhysicsSceneSnapshot bad_imp = compiled.snapshot;
+        bad_imp.robots.front().joints[1].mimic_impedance = {0.99f, 0.5f, 0.001f, 0.5f, 2.0f};
+        PhysicsSceneArtifact dummy;
+        EXPECT_FALSE(PhysicsServer::CompileSceneArtifact(
+                PhysicsBackendType::MuJoCoCpu, bad_imp, settings, &dummy, &err));
+        EXPECT_NE(err.find("Invalid constraint"), std::string::npos) << err;
+
+        PhysicsSceneSnapshot bad_ratio = compiled.snapshot;
+        bad_ratio.robots.front().joints[1].mimic_damping_ratio = 0.0;
+        EXPECT_FALSE(PhysicsServer::CompileSceneArtifact(
+                PhysicsBackendType::MuJoCoCpu, bad_ratio, settings, &dummy, &err));
+        EXPECT_NE(err.find("Invalid constraint"), std::string::npos) << err;
+
+        PhysicsSceneSnapshot bad_ref = compiled.snapshot;
+        bad_ref.robots.front().joints[0].joint_reference_position =
+                std::numeric_limits<RealType>::quiet_NaN();
+        EXPECT_FALSE(PhysicsServer::CompileSceneArtifact(
+                PhysicsBackendType::MuJoCoCpu, bad_ref, settings, &dummy, &err));
+        EXPECT_NE(err.find("joint_reference_position"), std::string::npos) << err;
     }
 
     Object::Delete(root);

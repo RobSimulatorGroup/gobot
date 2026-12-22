@@ -292,6 +292,7 @@ struct PhysicsJointSnapshot {
     std::vector<RealType> limit_impedance{0.9, 0.95, 0.001, 0.5, 2.0};
     JointActuatorModel actuator_model;
     RealType joint_position{0.0};
+    RealType joint_reference_position{0.0};
     RealType initial_position{0.0};
     int drive_mode{0};
     RealType drive_stiffness{0.0};
@@ -310,6 +311,11 @@ struct PhysicsJointSnapshot {
     std::string mimic_joint;
     RealType mimic_multiplier{1.0};
     RealType mimic_offset{0.0};
+    RealType mimic_stiffness{0.0};
+    RealType mimic_damping{0.0};
+    RealType mimic_compliance{0.0};
+    RealType mimic_damping_ratio{1.0};
+    std::vector<RealType> mimic_impedance{0.9, 0.95, 0.001, 0.5, 2.0};
     int joint_type{0};
 };
 

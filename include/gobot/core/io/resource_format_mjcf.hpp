@@ -28,7 +28,12 @@ public:
 
     [[nodiscard]] bool HandlesType(const std::string& type) const override;
 
+    [[nodiscard]] const std::string& GetLastError() const { return last_error_; }
+
     [[nodiscard]] static bool IsMuJoCoAvailable();
+
+private:
+    std::string last_error_;
 };
 
 }

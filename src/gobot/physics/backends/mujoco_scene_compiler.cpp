@@ -632,7 +632,7 @@ void AddJointToBody(mjsBody* body,
     if (type != JointType::Ball) {
         const Vector3 world_axis = joint.global_transform.linear() * joint.axis;
         SetMuJoCoVector3(mujoco_joint->axis, child_link_global_transform.linear().transpose() * world_axis);
-        mujoco_joint->ref = 0.0;
+        mujoco_joint->ref = static_cast<double>(joint.joint_reference_position);
     }
     if (type == JointType::Revolute || type == JointType::Prismatic) {
         mujoco_joint->limited = joint.upper_limit > joint.lower_limit ? mjLIMITED_TRUE : mjLIMITED_FALSE;
@@ -816,12 +816,28 @@ bool ModelBuilder::Compile() {
         }
         for (const auto& joint : robot.joints) {
             joints_by_name.emplace(joint.name, &joint);
+            if (!std::isfinite(joint.joint_reference_position)) {
+                SetLastError(fmt::format(
+                        "Joint '{}::{}' has non-finite joint_reference_position.",
+                        robot.name, joint.name));
+                return false;
+            }
             const std::array<RealType, 4> response{joint.limit_stiffness, joint.limit_damping,
                                                  joint.limit_compliance, joint.limit_damping_ratio};
-            valid_constraints = valid_constraints && IsValidConstraintImpedance(joint.limit_impedance) &&
+            const std::array<RealType, 4> mimic_response{joint.mimic_stiffness, joint.mimic_damping,
+                                                         joint.mimic_compliance, joint.mimic_damping_ratio};
+            valid_constraints = valid_constraints &&
+                    IsValidConstraintImpedance(joint.limit_impedance) &&
+                    IsValidConstraintImpedance(joint.mimic_impedance) &&
                     std::all_of(response.begin(), response.end(), [](RealType value) {
                         return std::isfinite(value) && value >= 0;
-                    });
+                    }) &&
+                    std::all_of(mimic_response.begin(), mimic_response.end(), [](RealType value) {
+                        return std::isfinite(value) && value >= 0;
+                    }) &&
+                    (joint.mimic_joint.empty() ||
+                     joint.mimic_stiffness > 0 || joint.mimic_damping > 0 ||
+                     joint.mimic_damping_ratio > 0);
         }
         for (const auto& joint : robot.joints) {
             if (joint.mimic_joint.empty()) {
@@ -1073,7 +1089,7 @@ bool ModelBuilder::AddAuthoredRobotToSpec(void* parent_spec_ptr,
     std::unordered_map<std::string, mjsBody*> bodies;
     std::unordered_map<std::string, Affine3> body_global_transforms;
     std::set<std::string> world_welded_links;
-    std::set<std::string> emitted_joints;
+    std::unordered_map<std::string, const PhysicsJointSnapshot*> emitted_joints;
     for (const PhysicsLinkSnapshot& link : robot.links) {
         if (link.name.empty() || link.role == PhysicsLinkRole::VirtualRoot) {
             continue;
@@ -1167,7 +1183,7 @@ bool ModelBuilder::AddAuthoredRobotToSpec(void* parent_spec_ptr,
         } else {
             for (const PhysicsJointSnapshot* joint : movable_joints) {
                 AddJointToBody(body, *joint, link.global_transform, prefix + joint->name);
-                emitted_joints.insert(joint->name);
+                emitted_joints.emplace(joint->name, joint);
             }
         }
 
@@ -1214,9 +1230,24 @@ bool ModelBuilder::AddAuthoredRobotToSpec(void* parent_spec_ptr,
         if (joint.mimic_joint.empty()) {
             continue;
         }
-        if (!emitted_joints.contains(joint.name) || !emitted_joints.contains(joint.mimic_joint)) {
+        const auto follower_emitted = emitted_joints.find(joint.name);
+        const auto master_emitted = emitted_joints.find(joint.mimic_joint);
+        if (follower_emitted == emitted_joints.end() || master_emitted == emitted_joints.end()) {
             SetLastError(fmt::format(
                     "Mimic joint equality '{}::{}' -> '{}' requires both joints to be emitted on physical links.",
+                    robot.name,
+                    joint.name,
+                    joint.mimic_joint));
+            return false;
+        }
+        const double follower_ref = static_cast<double>(joint.joint_reference_position);
+        const double master_ref = static_cast<double>(master_emitted->second->joint_reference_position);
+        const double multiplier = static_cast<double>(joint.mimic_multiplier);
+        const double offset = static_cast<double>(joint.mimic_offset);
+        const double poly0 = offset - follower_ref + multiplier * master_ref;
+        if (!std::isfinite(poly0)) {
+            SetLastError(fmt::format(
+                    "Mimic joint equality '{}::{}' -> '{}' produced a non-finite polynomial offset.",
                     robot.name,
                     joint.name,
                     joint.mimic_joint));
@@ -1236,11 +1267,23 @@ bool ModelBuilder::AddAuthoredRobotToSpec(void* parent_spec_ptr,
         mjs_setName(eq->element, (prefix + joint.name + "_mimic").c_str());
         mjs_setString(eq->name1, (prefix + joint.name).c_str());
         mjs_setString(eq->name2, (prefix + joint.mimic_joint).c_str());
-        eq->data[0] = static_cast<double>(joint.mimic_offset);
-        eq->data[1] = static_cast<double>(joint.mimic_multiplier);
+        eq->data[0] = poly0;
+        eq->data[1] = multiplier;
         eq->data[2] = 0.0;
         eq->data[3] = 0.0;
         eq->data[4] = 0.0;
+        for (int idx = 0; idx < mjNIMP; ++idx) {
+            eq->solimp[idx] = static_cast<double>(joint.mimic_impedance[static_cast<std::size_t>(idx)]);
+        }
+        if (joint.mimic_stiffness > 0 || joint.mimic_damping > 0) {
+            eq->solref[0] = -static_cast<double>(joint.mimic_stiffness);
+            eq->solref[1] = -static_cast<double>(joint.mimic_damping);
+        } else {
+            eq->solref[0] = joint.mimic_compliance > 0
+                                    ? std::sqrt(static_cast<double>(joint.mimic_compliance))
+                                    : 0.02;
+            eq->solref[1] = static_cast<double>(joint.mimic_damping_ratio);
+        }
     }
 
     std::set<std::pair<std::string, std::string>> excluded_pairs;
