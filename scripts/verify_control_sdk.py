@@ -472,11 +472,27 @@ def _build_synthetic_shared_lib(
     features_expr: str = "(GOBOT_FEATURE_CONTROL_F64 | GOBOT_FEATURE_SHARED_LIB)",
     extra_cc_flags: list[str] | None = None,
     link_forbidden_mujoco: bool = False,
+    inject_crtfastmath: bool = False,
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
     if not cc:
         raise RuntimeError("No C compiler found on PATH to build synthetic negative-control DSO")
+
+    link_args: list[str] = []
+    extra_stub_code = ""
+    if inject_crtfastmath:
+        # GCC 13+ stopped auto-linking `crtfastmath.o` for `-shared -ffast-math`
+        # (GCC PR55522). Link `crtfastmath.o` explicitly WITHOUT `-ffast-math` so
+        # GCC <=12 does not double-link it while GCC 13+ still embeds the real
+        # `set_fast_math` constructor in the negative-control DSO.
+        crtfastmath_path = run([cc, "-print-file-name=crtfastmath.o"]).strip()
+        if crtfastmath_path and Path(crtfastmath_path).is_file():
+            link_args.append(crtfastmath_path)
+        else:
+            extra_stub_code = (
+                "\n__attribute__((constructor)) static void set_fast_math(void) {}\n"
+            )
 
     stub_c = out_dir / "fake_gobot.c"
     stub_c.write_text(
@@ -484,6 +500,7 @@ def _build_synthetic_shared_lib(
 #include <stddef.h>
 #include <stdint.h>
 #include "gobot/control/c_api.h"
+{extra_stub_code}
 
 uint32_t gobot_abi_version(void) {{ return {abi_major}U; }}
 uint32_t gobot_abi_minor_version(void) {{ return 0U; }}
@@ -551,7 +568,6 @@ gobot_status_t gobot_spd_solve(gobot_workspace_t* w, const gobot_spd_solve_desc_
         encoding="utf-8",
     )
 
-    link_args: list[str] = []
     if link_forbidden_mujoco:
         mj_c = out_dir / "fake_mujoco.c"
         mj_c.write_text("int gobot_fake_mujoco_symbol(void) { return 42; }\n", encoding="utf-8")
@@ -576,6 +592,13 @@ gobot_status_t gobot_spd_solve(gobot_workspace_t* w, const gobot_spd_solve_desc_
         str(so_real),
     ]
     run(cmd)
+    if inject_crtfastmath:
+        sym_out = run(["readelf", "-sW", str(so_real)])
+        if "set_fast_math" not in sym_out and "crtfastmath" not in sym_out:
+            raise AssertionError(
+                f"Synthetic Guard #2b fixture {so_real} does not contain expected "
+                "crtfastmath / set_fast_math symbol; refusing vacuous negative test."
+            )
     if so_link.exists() or so_link.is_symlink():
         so_link.unlink()
     so_link.symlink_to(so_real.name)
@@ -773,7 +796,7 @@ def verify_rust_sdk_and_external_consumer(
         fake_fastmath_dir = _build_synthetic_shared_lib(
             tmp_root / "fake-lib-fastmath",
             repo_root,
-            extra_cc_flags=["-ffast-math"],
+            inject_crtfastmath=True,
         )
 
         # Guard #1 proof: hostile ambient LD_LIBRARY_PATH must NOT hijack pinned DT_RPATH binary.
@@ -824,8 +847,11 @@ def verify_rust_sdk_and_external_consumer(
             env=env_bad_fm,
             expect_fail=True,
         )
-        if "crtfastmath / set_fast_math" not in bad_fm_out:
-            raise AssertionError(f"build.rs did not reject crtfastmath DSO:\n{bad_fm_out}")
+        if (
+            "Gobot control SDK pre-link audit REJECTED" not in bad_fm_out
+            or "crtfastmath / set_fast_math" not in bad_fm_out
+        ):
+            raise AssertionError(f"build.rs did not reject crtfastmath DSO via Guard #2b:\n{bad_fm_out}")
         print("  [guard-2b-crtfastmath] Rejected set_fast_math DSO pre-link.")
 
         # Guard #3a proof: runtime ControlSdk::connect() rejects MUJOCO feature mismatch.
