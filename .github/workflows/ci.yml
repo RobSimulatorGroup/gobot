@@ -11,6 +11,26 @@ env:
   BUILD_TYPE: Release
 
 jobs:
+  control-sdk:
+    name: Control SDK (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: false
+
+    - name: Get Ninja
+      uses: seanmiddleditch/gha-setup-ninja@v3
+
+    - name: Verify standalone control SDK (static + shared + external consumer)
+      run: python3 scripts/verify_control_sdk.py --generator Ninja --build-type Release
+
   build-and-test:
     name: Build and Test
     strategy:

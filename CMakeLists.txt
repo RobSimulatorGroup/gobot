@@ -1,14 +1,32 @@
 cmake_minimum_required (VERSION 3.16)
 
+set(GOB_BUILD_PROFILE "desktop" CACHE STRING
+    "Gobot build profile: desktop (full engine/editor/python) or control (standalone f64 robotics control SDK)")
+set_property(CACHE GOB_BUILD_PROFILE PROPERTY STRINGS desktop control)
+if(NOT GOB_BUILD_PROFILE STREQUAL "desktop" AND NOT GOB_BUILD_PROFILE STREQUAL "control")
+    message(FATAL_ERROR
+        "Unsupported GOB_BUILD_PROFILE='${GOB_BUILD_PROFILE}'. Expected 'desktop' or 'control'.")
+endif()
+
 option(GOB_BUILD_DEPENDENCIES_ONLY
        "configure only the isolated Gobot dependency SDK build"
        OFF)
 if(GOB_BUILD_DEPENDENCIES_ONLY)
+    if(GOB_BUILD_PROFILE STREQUAL "control")
+        message(FATAL_ERROR
+            "GOB_BUILD_DEPENDENCIES_ONLY cannot be combined with GOB_BUILD_PROFILE=control.")
+    endif()
     if(CMAKE_VERSION VERSION_LESS 3.27)
         message(FATAL_ERROR "The Gobot dependency build requires CMake 3.27 or newer.")
     endif()
     project(gobot_dependencies NONE)
     include(cmake/GobotDependencies.cmake)
+    return()
+endif()
+
+if(GOB_BUILD_PROFILE STREQUAL "control")
+    project(gobot VERSION 0.1.20 LANGUAGES C CXX)
+    include(cmake/GobotControlProfile.cmake)
     return()
 endif()
 
