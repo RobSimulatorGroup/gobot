@@ -197,8 +197,9 @@ Rigid `cvel` is converted from subtree-COM velocity to a body-origin,
 world-frame `[linear_xyz, angular_xyz]` twist before upload. Fixed relaxation
 and bounded Aitken relaxation are available; x1 defaults to fixed and x2+
 defaults to Aitken. `OneWay` proxies receive both pose and twist but their feedback is always zero.
-A failed capture, rewind, solve, or commit faults the composite provider until
-a successful full reset.
+A failed capture, rewind, solve, or commit faults the affected shard(s) — or
+the entire composite provider on unisolable / global / non-`StepIpc` failures —
+until a successful reset of the faulted shard(s) or a full reset.
 
 The default capacity is 256 environments split into four fixed shards of 64.
 Each shard owns one libuipc world and one subscene per environment. Cross-env
@@ -226,22 +227,47 @@ provider.step(actions)
 provider.reset(full_batch_mask)
 ```
 
-The native batch C ABI is v5. In addition to target twists and single-slot
-capture/rewind/commit operations, it exposes runtime output flags, explicit
-output refresh, libuipc Newton/line-search/linear-tolerance settings, and
-checkpoint/target/advance/reaction/state-sync phase timings. ABI v5 also
-accepts the caller CUDA stream and reports device-native coupling/workspace
-diagnostics plus strict convergence and staged solver telemetry. A v4 module is
-rejected with an explicit version mismatch. The composite provider
-intentionally supports full-batch reset only. Each
-shard restores its frame-zero libuipc snapshot, including solver history and
-contact caches, and each batch session uses an exclusive workspace that is
-removed when the session closes. A partial mask raises an explicit unsupported
-shard-recovery error. Solver microstep counts are explicit, positive integers;
-`rigid_substeps` must equal `ipc_substeps`, and the two solvers must use the
-same microstep `dt`. `SolverCoupledProxy` is the sole integration path: x1
-advances without checkpoint storage, while x2 and above rewind both solvers
-before each additional interface iteration.
+The native batch C ABI is v8 (single-world sessions remain on ABI v5). In
+addition to target twists, single-slot capture/rewind/commit operations, runtime
+output flags, explicit output refresh, libuipc Newton/line-search/linear-tolerance
+settings, and checkpoint/target/advance/reaction/state-sync phase timings, ABI v8
+adds selective `reset_shards()`, per-shard `shard_diagnostics()` /
+`all_shard_diagnostics()`, conservative `IpcBatchFailureScope` (`none` /
+`shard_local` / `batch_global`), and per-shard `outputs_exported` tracking. Older
+batch modules (including v7 and earlier) are rejected with an explicit version
+mismatch.
+
+Both `LibuipcBatchSolver` and `MuJoCoIpcProvider` expose three-tier reset
+capabilities based on shard topology:
+
+- `masked` (`environments_per_shard == 1`, `masked_reset = True`): any subset of
+  environments can be reset independently in-place while unselected shards stay
+  bitwise untouched and tensor `data_ptr()` / CUDA Graph storage signatures
+  remain stable.
+- `shard_aligned` (`environments_per_shard > 1` and `shard_count > 1`,
+  `masked_reset = False`): masks covering whole shards reset those shards
+  independently; sub-shard masks are rejected pre-flight with zero side effects
+  (`NotImplementedError` containing `"within a shard"`).
+- `full_batch_only` (`environments_per_shard > 1` and `shard_count == 1`,
+  `masked_reset = False`): only full-batch reset is supported; partial masks are
+  rejected pre-flight with zero side effects.
+
+Shared-world subscene-level partial reset inside `environments_per_shard > 1` is
+intentionally unsupported because a libuipc shard shares one `World` solver
+history and contact cache. Each selected shard restores its frame-zero libuipc
+snapshot, and each batch session uses an exclusive workspace that is removed when
+the session closes. Solver microstep counts are explicit, positive integers;
+`rigid_substeps` must equal `ipc_substeps`, and the two solvers must use the same
+microstep `dt`. `SolverCoupledProxy` is the sole integration path: x1 advances
+without checkpoint storage, while x2 and above rewind both solvers (plus public
+target/twist and coupler iteration caches, preserving checkpoint contact
+reactions on rewind) before each additional interface iteration. Under
+`SimulationSession` / `AsyncSimulationSession`, `StepIpc` `shard_local` failures
+isolate faulted shards (S1 checkpointed rollback with transactional/stateless
+controller verification; S2 checkpoint-free x1 healthy-shard feedback commit),
+while `batch_global`, unreadable diagnostics, non-`StepIpc`, or non-transactional
+stateful controller S1 failures conservatively escalate to full-batch fault
+(S3–S5).
 
 `LibuipcBatchConfig(contact_constitution="al-ipc")` selects the experimental
 AL-IPC contact pipeline and exposes its five native tuning parameters. The
@@ -354,9 +380,10 @@ It checks stable storage, graph capture, residual, grasp/attachment drift,
 OneWay box/static-table rope-vertex penetration, exact wrench transfer, and a
 five-second single-step runaway guard.
 
-Shard-masked reset, full composite CUDA Graph capture, and coupled
-sensor/randomization pipelines remain future work. None of those
-extensions require changing `.jscn` as the authored source of truth.
+Shared-world subscene partial reset (`environments_per_shard > 1`), full composite
+CUDA Graph capture, and coupled sensor/randomization pipelines remain outside
+current scope / future work. None of those extensions require changing `.jscn`
+as the authored source of truth.
 
 ## Examples
 
