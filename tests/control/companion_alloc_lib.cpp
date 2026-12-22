@@ -10,11 +10,24 @@
 #include <cstdint>
 #include <new>
 
+namespace {
+
+/* Prevent C++14 N3664 allocation elision under GCC 13+ / Clang -O3. */
+thread_local void* volatile g_companion_escape = nullptr;
+
+template <typename T>
+T* EscapeCompanionPtr(T* ptr) noexcept {
+    g_companion_escape = const_cast<void*>(static_cast<const volatile void*>(ptr));
+    return static_cast<T*>(const_cast<void*>(g_companion_escape));
+}
+
+}  // namespace
+
 extern "C" double gobot_test_companion_lib_allocate_all_forms(void) {
-    volatile double* scalar = new double(1.5);
-    volatile double* arr = new double[8];
+    volatile double* scalar = EscapeCompanionPtr(new double(1.5));
+    volatile double* arr = EscapeCompanionPtr(new double[8]);
     arr[0] = 2.5;
-    volatile double* nt = new (std::nothrow) double[4];
+    volatile double* nt = EscapeCompanionPtr(new (std::nothrow) double[4]);
     if (nt == nullptr) {
         delete scalar;
         delete[] arr;
@@ -23,7 +36,7 @@ extern "C" double gobot_test_companion_lib_allocate_all_forms(void) {
     nt[0] = 3.5;
 
     constexpr std::align_val_t kAlign64{64U};
-    void* raw64 = ::operator new(128U, kAlign64);
+    void* raw64 = EscapeCompanionPtr(::operator new(128U, kAlign64));
     auto* aligned = static_cast<volatile double*>(raw64);
     aligned[0] = 4.5;
 

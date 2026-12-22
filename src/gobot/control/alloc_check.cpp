@@ -265,6 +265,21 @@ void operator delete[](void* ptr, std::align_val_t, const std::nothrow_t&) noexc
     gobot::control::alloc_detail::FreeAligned(ptr);
 }
 
+namespace {
+
+/* Prevent C++14 N3664 allocation elision (e.g., GCC 13+ -O3) on deliberate
+ * positive-control allocation probes by round-tripping pointers through a
+ * thread-local volatile sink. */
+thread_local void* volatile g_probe_escape = nullptr;
+
+template <typename T>
+T* EscapeProbePtr(T* ptr) noexcept {
+    g_probe_escape = const_cast<void*>(static_cast<const volatile void*>(ptr));
+    return static_cast<T*>(const_cast<void*>(g_probe_escape));
+}
+
+}  // namespace
+
 #endif  // GOBOT_CONTROL_ALLOC_CHECK
 
 extern "C" {
@@ -373,6 +388,7 @@ gobot_status_t gobot_alloc_check_probe_eigen(double* out_sum) {
     try {
         gobot::control::alloc_detail::SolveAllocScope scope;
         Eigen::VectorXd tmp(64);
+        (void)EscapeProbePtr(tmp.data());
         tmp.setConstant(1.25);
         *out_sum = tmp.sum();
         return GOBOT_STATUS_OK;
@@ -391,12 +407,15 @@ gobot_status_t gobot_alloc_check_probe_cpp_new(double* out_val) {
 #if defined(GOBOT_CONTROL_ALLOC_CHECK)
     try {
         gobot::control::alloc_detail::SolveAllocScope scope;
-        volatile double* scalar = new double(1.25);
-        volatile double* arr = new double[16];
+        void* raw_scalar = EscapeProbePtr(::operator new(sizeof(double)));
+        void* raw_arr = EscapeProbePtr(::operator new[](16U * sizeof(double)));
+        auto* scalar = static_cast<volatile double*>(raw_scalar);
+        auto* arr = static_cast<volatile double*>(raw_arr);
+        *scalar = 1.25;
         arr[0] = 2.25;
         const double total = (*scalar) + arr[0];
-        delete scalar;
-        delete[] arr;
+        ::operator delete(raw_scalar);
+        ::operator delete[](raw_arr);
         *out_val = total;
         return GOBOT_STATUS_OK;
     } catch (...) {
@@ -416,7 +435,7 @@ gobot_status_t gobot_alloc_check_probe_cpp_new_aligned(uint64_t align_bytes, dou
     try {
         gobot::control::alloc_detail::SolveAllocScope scope;
         const auto align = static_cast<std::align_val_t>(align_bytes);
-        void* raw = ::operator new(128U, align);
+        void* raw = EscapeProbePtr(::operator new(128U, align));
         if ((reinterpret_cast<std::uintptr_t>(raw) % static_cast<std::uintptr_t>(align_bytes)) !=
             0U) {
             ::operator delete(raw, align);
@@ -442,13 +461,14 @@ gobot_status_t gobot_alloc_check_probe_cpp_new_nothrow(double* out_val) {
     }
 #if defined(GOBOT_CONTROL_ALLOC_CHECK)
     gobot::control::alloc_detail::SolveAllocScope scope;
-    volatile double* arr = new (std::nothrow) double[16];
-    if (arr == nullptr) {
+    void* raw_arr = EscapeProbePtr(::operator new[](16U * sizeof(double), std::nothrow));
+    if (raw_arr == nullptr) {
         return GOBOT_STATUS_INTERNAL_ERROR;
     }
+    auto* arr = static_cast<volatile double*>(raw_arr);
     arr[0] = 5.25;
     const double val = arr[0];
-    delete[] arr;
+    ::operator delete[](raw_arr);
     *out_val = val;
     return GOBOT_STATUS_OK;
 #else
