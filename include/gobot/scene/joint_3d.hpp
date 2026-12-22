@@ -179,6 +179,18 @@ public:
 
     RealType GetAffineActuatorInheritRange() const;
 
+    void SetMimicJoint(std::string mimic_joint);
+
+    const std::string& GetMimicJoint() const;
+
+    void SetMimicMultiplier(RealType multiplier);
+
+    RealType GetMimicMultiplier() const;
+
+    void SetMimicOffset(RealType offset);
+
+    RealType GetMimicOffset() const;
+
     bool HasDrive() const;
 
     PropertySerializationAction ResolveSerializedProperty(
@@ -286,6 +298,9 @@ private:
     RealType affine_actuator_position_gain_{0.0};
     RealType affine_actuator_velocity_gain_{0.0};
     RealType affine_actuator_inherit_range_{0.0};
+    std::string mimic_joint_;
+    RealType mimic_multiplier_{1.0};
+    RealType mimic_offset_{0.0};
 };
 
 }

@@ -46,6 +46,10 @@ public:
 
     bool HasInertial() const;
 
+    void SetGravityCompensation(RealType gravity_compensation);
+
+    RealType GetGravityCompensation() const;
+
     void SetRole(LinkRole role);
 
     LinkRole GetRole() const;
@@ -62,6 +66,7 @@ private:
     Quaternion inertia_orientation_{Quaternion::Identity()};
     Vector3 inertia_diagonal_{Vector3::Zero()};
     Vector3 inertia_off_diagonal_{Vector3::Zero()};
+    RealType gravity_compensation_{0.0};
     LinkRole role_{LinkRole::Physical};
 };
 

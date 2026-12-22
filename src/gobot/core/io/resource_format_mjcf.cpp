@@ -777,8 +777,70 @@ SceneState::NodeData MakeBodyLinkNode(const mjModel* model,
     AddProperty(node_data, "inertia_orientation", ToQuaternionWxyz(model->body_iquat + 4 * body_id));
     AddProperty(node_data, "inertia_diagonal", ToVector3(model->body_inertia + 3 * body_id));
     AddProperty(node_data, "inertia_off_diagonal", Vector3{0.0, 0.0, 0.0});
+    if (model->body_gravcomp != nullptr && model->body_gravcomp[body_id] > 0.0) {
+        AddProperty(node_data, "gravity_compensation", static_cast<RealType>(model->body_gravcomp[body_id]));
+    }
     AddProperty(node_data, "role", LinkRole::Physical);
     return node_data;
+}
+
+struct JointMimicImport {
+    std::string master_joint;
+    RealType multiplier{1.0};
+    RealType offset{0.0};
+};
+
+std::unordered_map<int, JointMimicImport> ExtractJointMimicEqualities(const mjModel* model) {
+    std::unordered_map<int, JointMimicImport> result;
+    if (model == nullptr) {
+        return result;
+    }
+    for (int eq_id = 0; eq_id < model->neq; ++eq_id) {
+        if (model->eq_type[eq_id] != mjEQ_JOINT) {
+            continue;
+        }
+        if (model->eq_active0 != nullptr && model->eq_active0[eq_id] == 0) {
+            continue;
+        }
+        const int follower_id = model->eq_obj1id[eq_id];
+        const int master_id = model->eq_obj2id[eq_id];
+        if (follower_id < 0 || follower_id >= model->njnt ||
+            master_id < 0 || master_id >= model->njnt ||
+            follower_id == master_id) {
+            continue;
+        }
+        const int t1 = model->jnt_type[follower_id];
+        const int t2 = model->jnt_type[master_id];
+        if ((t1 != mjJNT_HINGE && t1 != mjJNT_SLIDE) ||
+            (t2 != mjJNT_HINGE && t2 != mjJNT_SLIDE)) {
+            continue;
+        }
+        if (result.contains(follower_id)) {
+            LOG_WARN("MJCF contains multiple active joint equalities targeting joint id {}; keeping first.",
+                     follower_id);
+            continue;
+        }
+        const mjtNum* poly = model->eq_data + mjNEQDATA * eq_id;
+        if (std::abs(poly[2]) > 1e-12 || std::abs(poly[3]) > 1e-12 || std::abs(poly[4]) > 1e-12) {
+            LOG_WARN("MJCF joint equality {} has nonlinear polycoef terms; importing linear terms only.",
+                     eq_id);
+        }
+        const int master_body_id = model->jnt_bodyid[master_id];
+        const std::string master_child_link = GetMuJoCoName(
+                model, mjOBJ_BODY, master_body_id, fmt::format("body_{}", master_body_id));
+        const std::string master_name = GetMuJoCoName(
+                model, mjOBJ_JOINT, master_id, fmt::format("{}_joint", master_child_link));
+        const int qadr1 = model->jnt_qposadr[follower_id];
+        const int qadr2 = model->jnt_qposadr[master_id];
+        const double ref1 = (qadr1 >= 0 && qadr1 < model->nq) ? model->qpos0[qadr1] : 0.0;
+        const double ref2 = (qadr2 >= 0 && qadr2 < model->nq) ? model->qpos0[qadr2] : 0.0;
+        JointMimicImport mimic;
+        mimic.master_joint = master_name;
+        mimic.multiplier = static_cast<RealType>(poly[1]);
+        mimic.offset = static_cast<RealType>(poly[0] + ref1 - poly[1] * ref2);
+        result.emplace(follower_id, std::move(mimic));
+    }
+    return result;
 }
 
 JointType ToGobotJointType(int mujoco_joint_type) {
@@ -1162,6 +1224,7 @@ Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
 
     std::unordered_map<int, int> body_to_link_node;
     std::unordered_map<int, SceneState::NodeData> joint_nodes;
+    const std::unordered_map<int, JointMimicImport> joint_mimics = ExtractJointMimicEqualities(model.get());
     for (int body_id = 1; body_id < model->nbody; ++body_id) {
         const int parent_body_id = model->body_parentid[body_id];
         const int parent_link_index = parent_body_id > 0 && body_to_link_node.contains(parent_body_id)
@@ -1204,10 +1267,18 @@ Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
             const int joint_id = model->body_jntadr[body_id] + joint_offset;
             const Affine3 joint_world_transform = GetJointWorldTransform(model.get(), data.get(), joint_id, body_id);
             const Affine3 joint_local_transform = joint_parent_world_transform.inverse() * joint_world_transform;
-            joint_nodes.emplace(joint_id,
-                                MakeBodyJointNode(model.get(), joint_id, parent_link_index, parent_link, child_link,
-                                                  joint_local_transform,
-                                                  data.get()));
+            auto [it, inserted] = joint_nodes.emplace(
+                    joint_id,
+                    MakeBodyJointNode(model.get(), joint_id, parent_link_index, parent_link, child_link,
+                                      joint_local_transform,
+                                      data.get()));
+            if (inserted) {
+                if (const auto mimic_it = joint_mimics.find(joint_id); mimic_it != joint_mimics.end()) {
+                    AddProperty(it->second, "mimic_joint", mimic_it->second.master_joint);
+                    AddProperty(it->second, "mimic_multiplier", mimic_it->second.multiplier);
+                    AddProperty(it->second, "mimic_offset", mimic_it->second.offset);
+                }
+            }
             joint_parent_world_transform = joint_world_transform;
         }
 

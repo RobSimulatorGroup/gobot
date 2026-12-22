@@ -243,6 +243,38 @@ const Ref<JointActuatorConfig>& Joint3D::GetActuatorConfig() const {
     return actuator_config_;
 }
 
+void Joint3D::SetMimicJoint(std::string mimic_joint) {
+    mimic_joint_ = std::move(mimic_joint);
+}
+
+const std::string& Joint3D::GetMimicJoint() const {
+    return mimic_joint_;
+}
+
+void Joint3D::SetMimicMultiplier(RealType multiplier) {
+    if (!std::isfinite(multiplier)) {
+        LOG_ERROR("Joint3D mimic_multiplier must be finite.");
+        return;
+    }
+    mimic_multiplier_ = multiplier;
+}
+
+RealType Joint3D::GetMimicMultiplier() const {
+    return mimic_multiplier_;
+}
+
+void Joint3D::SetMimicOffset(RealType offset) {
+    if (!std::isfinite(offset)) {
+        LOG_ERROR("Joint3D mimic_offset must be finite.");
+        return;
+    }
+    mimic_offset_ = offset;
+}
+
+RealType Joint3D::GetMimicOffset() const {
+    return mimic_offset_;
+}
+
 RealType Joint3D::ClampJointPosition(RealType joint_position) const {
     if (HasJointPositionLimits()) {
         return std::clamp(joint_position, lower_limit_, upper_limit_);
@@ -717,7 +749,9 @@ bool Joint3D::ValidatePropertyValue(
 
     if (property_name == "lower_limit" ||
         property_name == "upper_limit" ||
-        property_name == "motion_reference_position") {
+        property_name == "motion_reference_position" ||
+        property_name == "mimic_multiplier" ||
+        property_name == "mimic_offset") {
         bool ok = false;
         const RealType number = value.convert<RealType>(&ok);
         if (!ok || !std::isfinite(number)) {
@@ -1130,6 +1164,21 @@ GOBOT_REGISTRATION {
                     AddMetaPropertyInfo(
                             PropertyInfo()
                                 .SetGroup("Affine Actuator", false)
-                                .SetVisibleWhen({non_fixed_joint, affine_enabled})));
+                                .SetVisibleWhen({non_fixed_joint, affine_enabled})))
+            .property("mimic_joint", &Joint3D::GetMimicJoint, &Joint3D::SetMimicJoint)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Mimic", false)
+                                .AddVisibleWhen(single_dof_joint)))
+            .property("mimic_multiplier", &Joint3D::GetMimicMultiplier, &Joint3D::SetMimicMultiplier)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Mimic", false)
+                                .AddVisibleWhen(single_dof_joint)))
+            .property("mimic_offset", &Joint3D::GetMimicOffset, &Joint3D::SetMimicOffset)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Mimic", false)
+                                .AddVisibleWhen(single_dof_joint)));
 
 };

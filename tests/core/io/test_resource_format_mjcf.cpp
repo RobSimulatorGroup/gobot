@@ -918,3 +918,108 @@ TEST(TestResourceFormatMJCF, round_trips_ball_joint_through_jscn_and_mujoco_comp
     gobot::Object::Delete(imported_root);
     std::filesystem::remove_all(fixture_dir);
 }
+
+TEST(TestResourceFormatMJCF, roundtrips_multi_joint_body_gravcomp_mimic_and_named_world_geom) {
+    if (!gobot::ResourceFormatLoaderMJCF::IsMuJoCoAvailable()) {
+        GTEST_SKIP() << "MuJoCo support is disabled in this build.";
+    }
+
+    const std::filesystem::path fixture_dir =
+            std::filesystem::temp_directory_path() / "gobot_mjcf_s1_1_roundtrip_test";
+    std::filesystem::remove_all(fixture_dir);
+    std::filesystem::create_directories(fixture_dir);
+    const std::filesystem::path mjcf_path = fixture_dir / "mobile_gripper.xml";
+    {
+        std::ofstream file(mjcf_path);
+        file << R"(<mujoco model="mobile_gripper">
+  <worldbody>
+    <geom name="pickup_table_top" type="box" pos="0 0 -0.05" size="0.5 0.5 0.05"/>
+    <body name="base_link" pos="0 0 0.2" gravcomp="1">
+      <inertial pos="0 0 0" mass="10" diaginertia="0.5 0.5 0.5"/>
+      <joint name="base_x_joint" type="slide" axis="1 0 0"/>
+      <joint name="base_y_joint" type="slide" axis="0 1 0"/>
+      <joint name="base_yaw_joint" type="hinge" axis="0 0 1"/>
+      <body name="moving_jaw_link" pos="0.1 0 0" gravcomp="1">
+        <inertial pos="0 0 0" mass="0.2" diaginertia="0.001 0.001 0.001"/>
+        <joint name="moving_jaw_joint" type="slide" axis="0 1 0" range="0 0.05"/>
+      </body>
+      <body name="counter_jaw_link" pos="0.1 0 0" gravcomp="1">
+        <inertial pos="0 0 0" mass="0.2" diaginertia="0.001 0.001 0.001"/>
+        <joint name="counter_jaw_joint" type="slide" axis="0 -1 0" range="0 0.05"/>
+      </body>
+    </body>
+  </worldbody>
+  <equality>
+    <joint name="jaw_linkage" joint1="counter_jaw_joint" joint2="moving_jaw_joint" polycoef="0.005 1 0 0 0"/>
+  </equality>
+  <actuator>
+    <position name="moving_jaw_act" joint="moving_jaw_joint" kp="200"/>
+  </actuator>
+</mujoco>)";
+    }
+
+    gobot::ProjectSettings project_settings;
+    ASSERT_TRUE(project_settings.SetProjectPath(fixture_dir.string()));
+    auto scene_loader = gobot::MakeRef<gobot::ResourceFormatLoaderScene>();
+    auto scene_saver = gobot::MakeRef<gobot::ResourceFormatSaverScene>();
+    gobot::ResourceLoader::AddResourceFormatLoader(scene_loader, true);
+    gobot::ResourceSaver::AddResourceFormatSaver(scene_saver, true);
+
+    auto mjcf_loader = gobot::MakeRef<gobot::ResourceFormatLoaderMJCF>();
+    auto imported = gobot::dynamic_pointer_cast<gobot::PackedScene>(
+            mjcf_loader->Load(mjcf_path.string(), {}, gobot::ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(imported.IsValid());
+
+    gobot::Node* imported_root = imported->Instantiate();
+    ASSERT_NE(imported_root, nullptr);
+
+    auto packed = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(packed->Pack(imported_root));
+    ASSERT_TRUE(gobot::ResourceSaver::Save(packed, "res://mobile_gripper.jscn"));
+
+    auto reloaded = gobot::dynamic_pointer_cast<gobot::PackedScene>(
+            gobot::ResourceLoader::Load(
+                    "res://mobile_gripper.jscn",
+                    "PackedScene",
+                    gobot::ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(reloaded.IsValid());
+    gobot::Node* reloaded_root = reloaded->Instantiate();
+    ASSERT_NE(reloaded_root, nullptr);
+
+    auto* base_link = gobot::Object::PointerCastTo<gobot::Link3D>(FindNodeByName(reloaded_root, "base_link"));
+    ASSERT_NE(base_link, nullptr);
+    EXPECT_DOUBLE_EQ(base_link->GetGravityCompensation(), 1.0);
+
+    auto* counter_joint = gobot::Object::PointerCastTo<gobot::Joint3D>(
+            FindNodeByName(reloaded_root, "counter_jaw_joint"));
+    ASSERT_NE(counter_joint, nullptr);
+    EXPECT_EQ(counter_joint->GetMimicJoint(), "moving_jaw_joint");
+    EXPECT_NEAR(counter_joint->GetMimicMultiplier(), 1.0, 1e-6);
+    EXPECT_NEAR(counter_joint->GetMimicOffset(), 0.005, 1e-6);
+
+    std::string error;
+    gobot::CompiledPhysicsScene compiled;
+    ASSERT_TRUE(gobot::PhysicsSceneCompiler::Compile(reloaded_root, &compiled, &error)) << error;
+    gobot::PhysicsSceneArtifact artifact;
+    ASSERT_TRUE(gobot::PhysicsServer::CompileSceneArtifact(
+            gobot::PhysicsBackendType::MuJoCoCpu, compiled.snapshot, {}, &artifact, &error))
+            << error;
+
+    EXPECT_EQ(artifact.nq, 5);
+    EXPECT_EQ(artifact.nv, 5);
+    EXPECT_EQ(artifact.njoint, 5);
+    EXPECT_NE(artifact.content.find("name=\"pickup_table_top\""), std::string::npos) << artifact.content;
+    EXPECT_NE(artifact.content.find("gravcomp=\"1\""), std::string::npos) << artifact.content;
+    EXPECT_NE(artifact.content.find("name=\"mobile_gripper_base_x_joint\""), std::string::npos);
+    EXPECT_NE(artifact.content.find("name=\"mobile_gripper_base_y_joint\""), std::string::npos);
+    EXPECT_NE(artifact.content.find("name=\"mobile_gripper_base_yaw_joint\""), std::string::npos);
+    EXPECT_NE(artifact.content.find("<equality>"), std::string::npos) << artifact.content;
+    EXPECT_NE(artifact.content.find("joint1=\"mobile_gripper_counter_jaw_joint\""), std::string::npos);
+    EXPECT_NE(artifact.content.find("joint2=\"mobile_gripper_moving_jaw_joint\""), std::string::npos);
+
+    gobot::ResourceLoader::RemoveResourceFormatLoader(scene_loader);
+    gobot::ResourceSaver::RemoveResourceFormatSaver(scene_saver);
+    gobot::Object::Delete(reloaded_root);
+    gobot::Object::Delete(imported_root);
+    std::filesystem::remove_all(fixture_dir);
+}

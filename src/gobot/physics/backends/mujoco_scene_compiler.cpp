@@ -58,13 +58,16 @@ bool SerializeMuJoCoSpec(const mjSpec* spec, std::string* xml, std::string* erro
     return true;
 }
 
-const PhysicsJointSnapshot* FindParentJointForLink(const PhysicsRobotSnapshot& robot, const std::string& link_name) {
+std::vector<const PhysicsJointSnapshot*> FindParentJointsForLink(
+        const PhysicsRobotSnapshot& robot,
+        const std::string& link_name) {
+    std::vector<const PhysicsJointSnapshot*> result;
     for (const PhysicsJointSnapshot& joint : robot.joints) {
         if (joint.child_link == link_name) {
-            return &joint;
+            result.push_back(&joint);
         }
     }
-    return nullptr;
+    return result;
 }
 
 void SetMuJoCoArray(double* target, const std::vector<RealType>& value, int max_count) {
@@ -800,17 +803,73 @@ bool ModelBuilder::Compile() {
                                          scene_snapshot_.loose_collision_shapes.end(), material_valid) &&
                              std::all_of(scene_snapshot_.terrains.begin(), scene_snapshot_.terrains.end(), material_valid);
     for (const auto& robot : scene_snapshot_.robots) {
+        std::unordered_map<std::string, const PhysicsJointSnapshot*> joints_by_name;
         for (const auto& link : robot.links) {
+            if (!std::isfinite(link.gravity_compensation) || link.gravity_compensation < 0.0) {
+                SetLastError(fmt::format(
+                        "Invalid gravity_compensation on link '{}::{}': must be finite and non-negative.",
+                        robot.name, link.name));
+                return false;
+            }
             valid_constraints = valid_constraints && std::all_of(
                     link.collision_shapes.begin(), link.collision_shapes.end(), material_valid);
         }
         for (const auto& joint : robot.joints) {
+            joints_by_name.emplace(joint.name, &joint);
             const std::array<RealType, 4> response{joint.limit_stiffness, joint.limit_damping,
                                                  joint.limit_compliance, joint.limit_damping_ratio};
             valid_constraints = valid_constraints && IsValidConstraintImpedance(joint.limit_impedance) &&
                     std::all_of(response.begin(), response.end(), [](RealType value) {
                         return std::isfinite(value) && value >= 0;
                     });
+        }
+        for (const auto& joint : robot.joints) {
+            if (joint.mimic_joint.empty()) {
+                continue;
+            }
+            if (!std::isfinite(joint.mimic_multiplier) || !std::isfinite(joint.mimic_offset)) {
+                SetLastError(fmt::format(
+                        "Joint '{}::{}' has non-finite mimic_multiplier or mimic_offset.",
+                        robot.name, joint.name));
+                return false;
+            }
+            if (!IsControllableMuJoCoJoint(joint)) {
+                SetLastError(fmt::format(
+                        "Joint '{}::{}' cannot mimic another joint because it is not a 1-DoF scalar joint.",
+                        robot.name, joint.name));
+                return false;
+            }
+            if (joint.mimic_joint == joint.name) {
+                SetLastError(fmt::format(
+                        "Joint '{}::{}' cannot mimic itself.",
+                        robot.name, joint.name));
+                return false;
+            }
+            const auto master_it = joints_by_name.find(joint.mimic_joint);
+            if (master_it == joints_by_name.end()) {
+                SetLastError(fmt::format(
+                        "Mimic target joint '{}' referenced by '{}::{}' was not found.",
+                        joint.mimic_joint, robot.name, joint.name));
+                return false;
+            }
+            if (!IsControllableMuJoCoJoint(*master_it->second)) {
+                SetLastError(fmt::format(
+                        "Mimic target joint '{}::{}' must be a 1-DoF scalar joint.",
+                        robot.name, joint.mimic_joint));
+                return false;
+            }
+            std::set<std::string> visited{joint.name};
+            const PhysicsJointSnapshot* cursor = master_it->second;
+            while (cursor != nullptr && !cursor->mimic_joint.empty()) {
+                if (!visited.insert(cursor->name).second) {
+                    SetLastError(fmt::format(
+                            "Cyclic mimic_joint chain detected involving '{}::{}'.",
+                            robot.name, joint.name));
+                    return false;
+                }
+                const auto next_it = joints_by_name.find(cursor->mimic_joint);
+                cursor = next_it != joints_by_name.end() ? next_it->second : nullptr;
+            }
         }
     }
     if (!valid_constraints) {
@@ -846,17 +905,11 @@ bool ModelBuilder::Compile() {
     AddLooseSceneGeomsToSpec(parent_spec);
     AddTerrainGeomsToSpec(parent_spec);
 
-    std::set<std::string> used_prefixes;
+    const std::vector<std::string> robot_prefixes = ResolveRobotPrefixes(scene_snapshot_);
     robot_bindings_.clear();
     for (const std::size_t robot_index : robot_indices) {
         const PhysicsRobotSnapshot& robot = scene_snapshot_.robots[robot_index];
-        std::string base_prefix = SanitizeMuJoCoName(robot.name);
-        std::string prefix = base_prefix + "_";
-        int duplicate_index = 2;
-        while (used_prefixes.contains(prefix)) {
-            prefix = fmt::format("{}{}_", base_prefix, duplicate_index++);
-        }
-        used_prefixes.insert(prefix);
+        const std::string& prefix = robot_prefixes[robot_index];
 
         if (!HasUsableAuthoredModel(robot)) {
             SetLastError(fmt::format(
@@ -1020,19 +1073,71 @@ bool ModelBuilder::AddAuthoredRobotToSpec(void* parent_spec_ptr,
     std::unordered_map<std::string, mjsBody*> bodies;
     std::unordered_map<std::string, Affine3> body_global_transforms;
     std::set<std::string> world_welded_links;
+    std::set<std::string> emitted_joints;
     for (const PhysicsLinkSnapshot& link : robot.links) {
         if (link.name.empty() || link.role == PhysicsLinkRole::VirtualRoot) {
             continue;
         }
 
-        const PhysicsJointSnapshot* parent_joint = FindParentJointForLink(robot, link.name);
+        const std::vector<const PhysicsJointSnapshot*> parent_joints =
+                FindParentJointsForLink(robot, link.name);
+        std::string resolved_parent_link;
+        if (!parent_joints.empty()) {
+            resolved_parent_link = parent_joints.front()->parent_link;
+            for (std::size_t idx = 1; idx < parent_joints.size(); ++idx) {
+                if (parent_joints[idx]->parent_link != resolved_parent_link) {
+                    SetLastError(fmt::format(
+                            "MuJoCo link '{}::{}' has multiple parent joints with conflicting parent_link ('{}' vs '{}').",
+                            robot.name,
+                            link.name,
+                            resolved_parent_link,
+                            parent_joints[idx]->parent_link));
+                    return false;
+                }
+            }
+        }
+
+        std::vector<const PhysicsJointSnapshot*> movable_joints;
+        bool has_floating_joint = false;
+        for (const PhysicsJointSnapshot* joint : parent_joints) {
+            const auto type = static_cast<JointType>(joint->joint_type);
+            if (type == JointType::Planar) {
+                SetLastError(fmt::format(
+                        "MuJoCo compiler does not support monolithic JointType::Planar on '{}::{}'; "
+                        "author planar motion as multi-joint Prismatic/Prismatic/Revolute joints on the body.",
+                        robot.name,
+                        joint->name));
+                return false;
+            }
+            if (!IsFixedMuJoCoJoint(*joint)) {
+                movable_joints.push_back(joint);
+                if (type == JointType::Floating) {
+                    has_floating_joint = true;
+                }
+            }
+        }
+        if (!movable_joints.empty() && movable_joints.size() != parent_joints.size()) {
+            SetLastError(fmt::format(
+                    "MuJoCo link '{}::{}' cannot mix Fixed and movable parent joints on the same body.",
+                    robot.name,
+                    link.name));
+            return false;
+        }
+        if (has_floating_joint && movable_joints.size() > 1) {
+            SetLastError(fmt::format(
+                    "MuJoCo link '{}::{}' cannot combine a Floating joint with additional joints on the same body.",
+                    robot.name,
+                    link.name));
+            return false;
+        }
+
         mjsBody* parent_body = world;
         Affine3 parent_global_transform = Affine3::Identity();
-        if (parent_joint != nullptr && !parent_joint->parent_link.empty()) {
-            const auto parent_iter = bodies.find(parent_joint->parent_link);
+        if (!resolved_parent_link.empty()) {
+            const auto parent_iter = bodies.find(resolved_parent_link);
             if (parent_iter != bodies.end()) {
                 parent_body = parent_iter->second;
-                parent_global_transform = body_global_transforms[parent_joint->parent_link];
+                parent_global_transform = body_global_transforms[resolved_parent_link];
             }
         }
 
@@ -1047,8 +1152,8 @@ bool ModelBuilder::AddAuthoredRobotToSpec(void* parent_spec_ptr,
         const std::string body_name = prefix + link.name;
         mjs_setName(body->element, body_name.c_str());
         SetMuJoCoPose(body, RelativeTransform(parent_global_transform, link.global_transform));
-        ConfigureBodyInertial(body, link, !robot.standalone_rigid_body &&
-                (parent_joint == nullptr || IsFixedMuJoCoJoint(*parent_joint)));
+        ConfigureBodyInertial(body, link, !robot.standalone_rigid_body && movable_joints.empty());
+        body->gravcomp = static_cast<double>(link.gravity_compensation);
 
         if (robot.standalone_rigid_body) {
             mjsJoint* free_joint = mjs_addFreeJoint(body);
@@ -1059,15 +1164,18 @@ bool ModelBuilder::AddAuthoredRobotToSpec(void* parent_spec_ptr,
                 return false;
             }
             mjs_setName(free_joint->element, (prefix + "free_joint").c_str());
-        } else if (parent_joint != nullptr) {
-            AddJointToBody(body, *parent_joint, link.global_transform, prefix + parent_joint->name);
+        } else {
+            for (const PhysicsJointSnapshot* joint : movable_joints) {
+                AddJointToBody(body, *joint, link.global_transform, prefix + joint->name);
+                emitted_joints.insert(joint->name);
+            }
         }
 
         const bool welded_to_world =
                 !robot.standalone_rigid_body &&
-                (parent_joint == nullptr ||
-                 (IsFixedMuJoCoJoint(*parent_joint) &&
-                  (parent_body == world || world_welded_links.contains(parent_joint->parent_link))));
+                movable_joints.empty() &&
+                (parent_body == world ||
+                 (!resolved_parent_link.empty() && world_welded_links.contains(resolved_parent_link)));
         if (welded_to_world) {
             world_welded_links.insert(link.name);
         }
@@ -1100,6 +1208,39 @@ bool ModelBuilder::AddAuthoredRobotToSpec(void* parent_spec_ptr,
 
     for (const PhysicsJointSnapshot& joint : robot.joints) {
         AddJointActuators(parent_spec, joint, prefix + joint.name);
+    }
+
+    for (const PhysicsJointSnapshot& joint : robot.joints) {
+        if (joint.mimic_joint.empty()) {
+            continue;
+        }
+        if (!emitted_joints.contains(joint.name) || !emitted_joints.contains(joint.mimic_joint)) {
+            SetLastError(fmt::format(
+                    "Mimic joint equality '{}::{}' -> '{}' requires both joints to be emitted on physical links.",
+                    robot.name,
+                    joint.name,
+                    joint.mimic_joint));
+            return false;
+        }
+        mjsEquality* eq = mjs_addEquality(parent_spec, nullptr);
+        if (!eq) {
+            SetLastError(fmt::format(
+                    "MuJoCo failed to allocate mimic joint equality for '{}::{}'.",
+                    robot.name,
+                    joint.name));
+            return false;
+        }
+        eq->type = mjEQ_JOINT;
+        eq->objtype = mjOBJ_JOINT;
+        eq->active = 1;
+        mjs_setName(eq->element, (prefix + joint.name + "_mimic").c_str());
+        mjs_setString(eq->name1, (prefix + joint.name).c_str());
+        mjs_setString(eq->name2, (prefix + joint.mimic_joint).c_str());
+        eq->data[0] = static_cast<double>(joint.mimic_offset);
+        eq->data[1] = static_cast<double>(joint.mimic_multiplier);
+        eq->data[2] = 0.0;
+        eq->data[3] = 0.0;
+        eq->data[4] = 0.0;
     }
 
     std::set<std::pair<std::string, std::string>> excluded_pairs;
@@ -1169,6 +1310,7 @@ void ModelBuilder::AddLooseSceneGeomsToSpec(void* spec_ptr) {
         return;
     }
 
+    const std::vector<std::string> geom_names = ResolveLooseSceneGeomNames(scene_snapshot_);
     int added_count = 0;
     for (std::size_t shape_index = 0; shape_index < scene_snapshot_.loose_collision_shapes.size(); ++shape_index) {
         const PhysicsShapeSnapshot& shape = scene_snapshot_.loose_collision_shapes[shape_index];
@@ -1180,7 +1322,10 @@ void ModelBuilder::AddLooseSceneGeomsToSpec(void* spec_ptr) {
             continue;
         }
 
-        const std::string name = fmt::format("gobot_loose_box_{}", shape_index);
+        const std::string& name = geom_names[shape_index];
+        if (name.empty()) {
+            continue;
+        }
         std::string mesh_name;
         if (!AddShapeMeshAsset(spec, shape, name, &mesh_name)) {
             continue;

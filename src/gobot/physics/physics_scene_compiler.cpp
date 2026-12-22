@@ -12,6 +12,7 @@
 #include <cmath>
 #include <optional>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -636,6 +637,7 @@ void CollectRobotNodes(const Node* node,
         snapshot.inertia_orientation = link->GetInertiaOrientation();
         snapshot.inertia_diagonal = link->GetInertiaDiagonal();
         snapshot.inertia_off_diagonal = link->GetInertiaOffDiagonal();
+        snapshot.gravity_compensation = link->GetGravityCompensation();
         link_index = robot_snapshot->links.size();
         robot_snapshot->links.push_back(std::move(snapshot));
         scene_binding->link_ids.push_back(link->GetInstanceId());
@@ -692,6 +694,9 @@ void CollectRobotNodes(const Node* node,
         snapshot.affine_actuator_position_gain = joint->GetAffineActuatorPositionGain();
         snapshot.affine_actuator_velocity_gain = joint->GetAffineActuatorVelocityGain();
         snapshot.affine_actuator_inherit_range = joint->GetAffineActuatorInheritRange();
+        snapshot.mimic_joint = joint->GetMimicJoint();
+        snapshot.mimic_multiplier = joint->GetMimicMultiplier();
+        snapshot.mimic_offset = joint->GetMimicOffset();
         snapshot.joint_type = static_cast<int>(joint->GetJointType());
         robot_snapshot->joints.push_back(std::move(snapshot));
         scene_binding->joint_ids.push_back(joint->GetInstanceId());
@@ -1038,6 +1043,13 @@ bool ValidateCompiledScene(CompiledPhysicsScene* compiled_scene) {
                                  fmt::format("{}/links/{}", robot_path, link.name),
                                  &link_names,
                                  compiled_scene) && valid;
+            if (!std::isfinite(link.gravity_compensation) || link.gravity_compensation < 0.0) {
+                AddDiagnostic(compiled_scene,
+                              PhysicsSceneCompileSeverity::Error,
+                              link.scene_path,
+                              "Link3D gravity_compensation must be finite and non-negative.");
+                valid = false;
+            }
             for (const PhysicsShapeSnapshot& shape : link.collision_shapes) {
                 valid = ValidateContactParameters(shape.material,
                                                   shape.contact_offset,
@@ -1059,9 +1071,11 @@ bool ValidateCompiledScene(CompiledPhysicsScene* compiled_scene) {
         }
 
         std::unordered_set<std::string> joint_names;
+        std::unordered_map<std::string, const PhysicsJointSnapshot*> joints_by_name;
         for (const PhysicsJointSnapshot& joint : robot.joints) {
             const std::string joint_path = fmt::format("{}/joints/{}", robot_path, joint.name);
             valid = InsertUnique(joint.name, "joint", joint_path, &joint_names, compiled_scene) && valid;
+            joints_by_name.emplace(joint.name, &joint);
             const std::array<RealType, 5> actuator_values{
                     joint.actuator_model.command_deadband,
                     joint.actuator_model.command_slew_rate,
@@ -1088,6 +1102,77 @@ bool ValidateCompiledScene(CompiledPhysicsScene* compiled_scene) {
                               PhysicsSceneCompileSeverity::Warning,
                               joint_path,
                               fmt::format("Child link '{}' is not authored in this robot.", joint.child_link));
+            }
+        }
+
+        const auto is_single_dof = [](int raw_type) {
+            const auto type = static_cast<JointType>(raw_type);
+            return type == JointType::Revolute ||
+                   type == JointType::Continuous ||
+                   type == JointType::Prismatic;
+        };
+        for (const PhysicsJointSnapshot& joint : robot.joints) {
+            if (joint.mimic_joint.empty()) {
+                continue;
+            }
+            if (!std::isfinite(joint.mimic_multiplier) || !std::isfinite(joint.mimic_offset)) {
+                AddDiagnostic(compiled_scene,
+                              PhysicsSceneCompileSeverity::Error,
+                              joint.scene_path,
+                              "Joint3D mimic_multiplier and mimic_offset must be finite.");
+                valid = false;
+                continue;
+            }
+            if (!is_single_dof(joint.joint_type)) {
+                AddDiagnostic(compiled_scene,
+                              PhysicsSceneCompileSeverity::Error,
+                              joint.scene_path,
+                              fmt::format("Joint '{}' cannot use mimic_joint because it is not a 1-DoF Revolute/Continuous/Prismatic joint.",
+                                          joint.name));
+                valid = false;
+                continue;
+            }
+            if (joint.mimic_joint == joint.name) {
+                AddDiagnostic(compiled_scene,
+                              PhysicsSceneCompileSeverity::Error,
+                              joint.scene_path,
+                              fmt::format("Joint '{}' cannot mimic itself.", joint.name));
+                valid = false;
+                continue;
+            }
+            const auto master_it = joints_by_name.find(joint.mimic_joint);
+            if (master_it == joints_by_name.end()) {
+                AddDiagnostic(compiled_scene,
+                              PhysicsSceneCompileSeverity::Error,
+                              joint.scene_path,
+                              fmt::format("Mimic target joint '{}' is not authored in robot '{}'.",
+                                          joint.mimic_joint, robot.name));
+                valid = false;
+                continue;
+            }
+            if (!is_single_dof(master_it->second->joint_type)) {
+                AddDiagnostic(compiled_scene,
+                              PhysicsSceneCompileSeverity::Error,
+                              joint.scene_path,
+                              fmt::format("Mimic target joint '{}' must be a 1-DoF Revolute/Continuous/Prismatic joint.",
+                                          joint.mimic_joint));
+                valid = false;
+                continue;
+            }
+            // Detect mimic cycles (A -> B -> ... -> A).
+            std::unordered_set<std::string> visited{joint.name};
+            const PhysicsJointSnapshot* cursor = master_it->second;
+            while (cursor != nullptr && !cursor->mimic_joint.empty()) {
+                if (!visited.insert(cursor->name).second) {
+                    AddDiagnostic(compiled_scene,
+                                  PhysicsSceneCompileSeverity::Error,
+                                  joint.scene_path,
+                                  fmt::format("Cyclic mimic_joint chain involving '{}'.", joint.name));
+                    valid = false;
+                    break;
+                }
+                const auto next_it = joints_by_name.find(cursor->mimic_joint);
+                cursor = next_it != joints_by_name.end() ? next_it->second : nullptr;
             }
         }
 

@@ -211,6 +211,7 @@ struct PhysicsLinkSnapshot {
     Quaternion inertia_orientation{Quaternion::Identity()};
     Vector3 inertia_diagonal{Vector3::Zero()};
     Vector3 inertia_off_diagonal{Vector3::Zero()};
+    RealType gravity_compensation{0.0};
     std::vector<PhysicsShapeSnapshot> collision_shapes;
 };
 
@@ -306,6 +307,9 @@ struct PhysicsJointSnapshot {
     RealType affine_actuator_position_gain{0.0};
     RealType affine_actuator_velocity_gain{0.0};
     RealType affine_actuator_inherit_range{0.0};
+    std::string mimic_joint;
+    RealType mimic_multiplier{1.0};
+    RealType mimic_offset{0.0};
     int joint_type{0};
 };
 
