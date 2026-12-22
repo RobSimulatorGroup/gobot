@@ -1783,18 +1783,33 @@ class SolverCoupledProxy:
     def _set_runtime_solver_options(self, values: Mapping[str, Any]) -> None:
         self.ipc_solver.set_runtime_solver_options(**values)
 
+    @staticmethod
+    def _diagnostics_unreadable(diagnostics: Mapping[str, Any]) -> bool:
+        return bool(
+            diagnostics.get("diagnostics_error")
+            or diagnostics.get("shard_diagnostics_error")
+        )
+
     def _ipc_diagnostics(self) -> dict[str, Any]:
         values = getattr(self.ipc_solver, "diagnostics", {})
         return dict(values() if callable(values) else values)
 
     def _capture_ipc_failure_diagnostics(self) -> dict[str, Any]:
-        values = self._ipc_diagnostics()
+        try:
+            values = self._ipc_diagnostics()
+        except Exception as diag_error:
+            return {
+                "diagnostics_error": str(diag_error),
+                "failure_scope": "batch_global",
+            }
         if not values.get("shards"):
             fetch_shards = getattr(self.ipc_solver, "shard_diagnostics", None)
             if callable(fetch_shards):
                 try:
                     shards = tuple(dict(item) for item in fetch_shards())
-                except Exception:
+                except Exception as shard_diag_error:
+                    values["shard_diagnostics_error"] = str(shard_diag_error)
+                    values["failure_scope"] = "batch_global"
                     shards = ()
                 if shards:
                     values["shards"] = shards
@@ -1936,6 +1951,7 @@ class SolverCoupledProxy:
             failure_phase = self._phase
             self._last_failure_stage = failure_phase
             diagnostics = self._capture_ipc_failure_diagnostics()
+            diag_unreadable = self._diagnostics_unreadable(diagnostics)
             failure_kind = int(diagnostics.get("solver_failure", 0))
             failure_scope = str(diagnostics.get("failure_scope", ""))
             checkpoint_still_active = bool(
@@ -1946,6 +1962,7 @@ class SolverCoupledProxy:
                 and policy.max_retries == 1
                 and not guarded
                 and failure_phase == "StepIpc"
+                and not diag_unreadable
                 and failure_kind != 0
                 and failure_scope != "batch_global"
                 and checkpoint_still_active
@@ -1956,6 +1973,8 @@ class SolverCoupledProxy:
                 self._rollback_and_close_checkpoint_safely(
                     checkpoint_captured=checkpoint_captured
                 )
+                if diag_unreadable or failure_scope == "batch_global":
+                    self._phase = "Faulted"
                 raise
 
             self._strict_failure_count += 1
@@ -2006,12 +2025,17 @@ class SolverCoupledProxy:
             except Exception:
                 active_failure = True
                 self._last_failure_stage = self._phase
-                self._last_failure_diagnostics = (
-                    self._capture_ipc_failure_diagnostics()
-                )
+                retry_diagnostics = self._capture_ipc_failure_diagnostics()
+                self._last_failure_diagnostics = dict(retry_diagnostics)
                 self._rollback_and_close_checkpoint_safely(
                     checkpoint_captured=checkpoint_captured
                 )
+                if (
+                    self._diagnostics_unreadable(retry_diagnostics)
+                    or str(retry_diagnostics.get("failure_scope", ""))
+                    == "batch_global"
+                ):
+                    self._phase = "Faulted"
                 raise
             self._guarded = True
             self._guard_clean_steps = 0
@@ -2031,6 +2055,10 @@ class SolverCoupledProxy:
                             self._capture_ipc_failure_diagnostics()
                         )
                         self._last_rollback_succeeded = False
+                        self._close_checkpoint_safely(
+                            checkpoint_captured=checkpoint_captured
+                        )
+                        self._phase = "Faulted"
                         raise
 
         if checkpoint_captured:
@@ -2046,8 +2074,8 @@ class SolverCoupledProxy:
                 self._phase = "Faulted"
                 raise
         self._replay_or_call("metrics", self._update_proxy_metrics)
-        self._completed_steps += 1
         self._update_convergence_guard()
+        self._completed_steps += 1
         self._phase = "Idle"
 
     def _require_phase(self, expected: str) -> None:
@@ -2825,13 +2853,17 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
         )
         return MappingProxyType(values)
 
+    def _read_ipc_diagnostics(self) -> dict[str, Any]:
+        values = getattr(self.ipc_solver, "diagnostics", {})
+        return dict(values() if callable(values) else values)
+
     @property
     def diagnostics(self) -> Mapping[str, Any]:
         self._require_open()
         mujoco_diagnostics = dict(
             getattr(self.rigid_solver, "diagnostics", {})
         )
-        ipc_diagnostics = dict(getattr(self.ipc_solver, "diagnostics", {}))
+        ipc_diagnostics = self._read_ipc_diagnostics()
         phase_latency_ms = dict(self.coupler.phase_latency_ms)
         for source, target in (
             ("last_checkpoint_latency_ms", "ipc_checkpoint_native"),
@@ -2949,7 +2981,7 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
             try:
                 self.coupler.abort()
             except Exception:
-                pass
+                self.coupler._phase = "Faulted"
             raise
         self._step_count += count
         return self._arrays
@@ -3011,6 +3043,11 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
         if (
             self.config.shard_count <= 1
             or self.capabilities.reset_scope == "full_batch_only"
+        ):
+            return None
+        if (
+            failure_diag.get("diagnostics_error")
+            or failure_diag.get("shard_diagnostics_error")
         ):
             return None
         if str(failure_diag.get("failure_scope", "")) != "shard_local":
@@ -3080,6 +3117,8 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
                 else None
             )
 
+            live_diag_error: Exception | None = None
+            live_ipc_valid: bool | None = None
             # S1: Checkpointed ShardLocal isolation.
             if (
                 partition is not None
@@ -3087,10 +3126,18 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
                 and rollback_succeeded
                 and self.coupler.phase == "Idle"
             ):
-                live_ipc_diag = dict(getattr(self.ipc_solver, "diagnostics", {}))
-                if bool(live_ipc_diag.get("valid", False)) and not bool(
-                    live_ipc_diag.get("checkpoint_active", False)
-                ):
+                try:
+                    live_ipc_diag = self._read_ipc_diagnostics()
+                except Exception as exc:
+                    live_diag_error = exc
+                    live_ipc_valid = False
+                else:
+                    live_ipc_valid = bool(
+                        live_ipc_diag.get("valid", False)
+                    ) and not bool(
+                        live_ipc_diag.get("checkpoint_active", False)
+                    )
+                if live_ipc_valid:
                     failing_shards, healthy_shards = partition
                     failing_set = set(failing_shards)
                     self._faulted_shards = set(failing_shards)
@@ -3130,15 +3177,18 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
                     else bool(failure_diag.get("export_affine_state", True))
                 )
                 if healthy_exported and coupling_outputs_ok:
-                    torch = self.rigid_solver._torch
-                    device = self.rigid_solver.arrays["qpos"].device
-                    healthy_set = set(healthy_shards)
-                    healthy_env_mask = torch.tensor(
-                        [(env // eps) in healthy_set for env in range(self.num_envs)],
-                        dtype=torch.bool,
-                        device=device,
-                    )
                     try:
+                        torch = self.rigid_solver._torch
+                        device = self.rigid_solver.arrays["qpos"].device
+                        healthy_set = set(healthy_shards)
+                        healthy_env_mask = torch.tensor(
+                            [
+                                (env // eps) in healthy_set
+                                for env in range(self.num_envs)
+                            ],
+                            dtype=torch.bool,
+                            device=device,
+                        )
                         self.coupler.finalize_healthy_envs_after_ipc_failure(
                             healthy_env_mask
                         )
@@ -3168,6 +3218,26 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
             # S3 / S4: Unisolable failure -> conservative full-batch escalation.
             self._faulted_shards = set(range(self.config.shard_count))
             self._fault_reason = str(error)
+            failure_diag_error = str(
+                failure_diag.get("diagnostics_error")
+                or failure_diag.get("shard_diagnostics_error")
+                or ""
+            )
+            if failure_diag_error:
+                error_text = (
+                    f"{error_text}; failure diagnostics failed: "
+                    f"{failure_diag_error}"
+                )
+            if live_diag_error is not None:
+                error_text = (
+                    f"{error_text}; post-rollback diagnostics failed: "
+                    f"{live_diag_error}"
+                )
+            elif live_ipc_valid is False:
+                error_text = (
+                    f"{error_text}; post-rollback IPC state invalid or "
+                    "checkpoint still active"
+                )
             if finalize_error is not None:
                 error_text = (
                     f"{error_text}; healthy-shard finalize failed: {finalize_error}"
@@ -3176,7 +3246,10 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
             batch_state_valid = (
                 rollback_succeeded
                 and not rollback_error
+                and not failure_diag_error
                 and finalize_error is None
+                and live_diag_error is None
+                and (live_ipc_valid is not False)
                 and not global_scope
                 and failure_stage == "StepIpc"
             )
@@ -3193,6 +3266,7 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
             try:
                 self.coupler.abort()
             except Exception as abort_error:
+                self.coupler._phase = "Faulted"
                 for value in values:
                     value.state_valid = False
                     value.error += f"; abort failed: {abort_error}"
@@ -3300,7 +3374,7 @@ class MuJoCoIpcProvider(BatchPhysicsProvider):
             escalate_global = is_full_reset
             if not escalate_global:
                 try:
-                    ipc_diag = dict(getattr(self.ipc_solver, "diagnostics", {}))
+                    ipc_diag = self._read_ipc_diagnostics()
                 except Exception:
                     escalate_global = True
                 else:

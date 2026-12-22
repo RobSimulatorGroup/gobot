@@ -2069,6 +2069,9 @@ class _FakeV8NativeSession:
         self.inject_step_fail: dict[int, tuple[str, int, str]] = {}
         self.inject_healthy_unexported: set[int] = set()
         self.inject_reset_fail: dict[int, tuple[str, str]] = {}
+        self.fail_diagnostics_errors: list[str | None] = []
+        self.fail_all_shard_diagnostics_errors: list[str | None] = []
+        self.post_rewind_diagnostics_override: dict[str, Any] | None = None
         self.config_split = False
 
     def bind_device_buffers(self, buffers):
@@ -2247,6 +2250,10 @@ class _FakeV8NativeSession:
 
     def all_shard_diagnostics(self):
         self.all_shard_diag_calls += 1
+        if self.fail_all_shard_diagnostics_errors:
+            err = self.fail_all_shard_diagnostics_errors.pop(0)
+            if err is not None:
+                raise RuntimeError(err)
         return tuple(self._shard_dict(s) for s in range(self.shard_count))
 
     def shard_diagnostics(self, index: int):
@@ -2255,6 +2262,10 @@ class _FakeV8NativeSession:
 
     @property
     def diagnostics(self):
+        if self.fail_diagnostics_errors:
+            err = self.fail_diagnostics_errors.pop(0)
+            if err is not None:
+                raise RuntimeError(err)
         all_valid = (not self.config_split) and all(
             v and st == "healthy" for v, st in zip(self.shard_valid, self.shard_status)
         )
@@ -2275,7 +2286,7 @@ class _FakeV8NativeSession:
             else max(self.shard_frames)
         )
         first_fail = failing[0] if failing else None
-        return {
+        payload = {
             "frame": frame,
             "deformable_contact_force_frame": min(self.shard_contact_frames),
             "shard_count": self.shard_count,
@@ -2288,6 +2299,9 @@ class _FakeV8NativeSession:
             "solver_failure_message": self.shard_failure_msg[first_fail] if first_fail is not None else "",
             "recovered": False,
         }
+        if self.post_rewind_diagnostics_override is not None and all_valid:
+            payload.update(self.post_rewind_diagnostics_override)
+        return payload
 
     def close(self):
         return None
@@ -2839,6 +2853,306 @@ def test_mujoco_ipc_session_end_to_end_s1_s2_preflight_and_partial_reset_failure
         assert session.step().completed
 
 
+def test_mujoco_ipc_post_rollback_diagnostics_failure_escalates_s3_without_escape() -> None:
+    from gobot.sim import SimulationSession, SimulationStepError
+
+    artifact = _artifact()
+
+    def make_provider():
+        rigid = _FakeMaskedRigidSolver(artifact, 2)
+        native = _FakeV8NativeSession(artifact.ipc, num_envs=2, environments_per_shard=1)
+        ipc = LibuipcBatchSolver(
+            artifact.ipc,
+            num_envs=2,
+            device="cpu",
+            config=LibuipcBatchConfig(environments_per_shard=1),
+            _session=native,
+        )
+        provider = MuJoCoIpcProvider(
+            artifact,
+            config=MuJoCoIpcConfig(
+                num_envs=2,
+                device="cpu",
+                environments_per_shard=1,
+                coupling_iterations=2,
+                capture_mujoco_graphs=False,
+                capture_coupler_graphs=False,
+            ),
+            rigid_solver=rigid,
+            ipc_solver=ipc,
+        )
+        return provider, rigid, ipc, native
+
+    # P1-a: native.diagnostics / all_shard_diagnostics raises or reports invalid
+    # live state on the post-rollback S1 verification read.
+    for fail_source in ("native_diagnostics", "all_shard_diagnostics", "invalid_live_state"):
+        provider, _, ipc, native = make_provider()
+        assert all(r.completed for r in provider.advance_microstep(provider.fixed_time_step))
+        native.inject_step_fail[1] = ("shard_local", 2, "strict Newton limit on shard 1")
+        if fail_source == "native_diagnostics":
+            # Call 1: _capture_ipc_failure_diagnostics(); Call 2: rewind sync; Call 3: S1 live check.
+            native.fail_diagnostics_errors = [None, None, "post-rollback diag boom"]
+        elif fail_source == "all_shard_diagnostics":
+            # Call 1: _capture_ipc_failure_diagnostics(); Call 2: S1 live check.
+            native.fail_all_shard_diagnostics_errors = [None, "post-rollback shard diag boom"]
+        else:
+            native.post_rewind_diagnostics_override = {"valid": False}
+
+        # Must NEVER raise out of advance_microstep(); must escalate conservatively to S3.
+        res = provider.advance_microstep(provider.fixed_time_step)
+        assert all(
+            not r.completed
+            and r.advanced_time == 0.0
+            and not r.state_valid
+            and r.requires_reset
+            and r.failure_stage == "StepIpc"
+            and r.failing_shard == 1
+            for r in res
+        )
+        assert all("strict Newton limit on shard 1" in r.error for r in res)
+        if fail_source == "native_diagnostics":
+            assert all("post-rollback diagnostics failed: post-rollback diag boom" in r.error for r in res)
+        elif fail_source == "all_shard_diagnostics":
+            assert all("post-rollback diagnostics failed: post-rollback shard diag boom" in r.error for r in res)
+        else:
+            assert all("post-rollback IPC state invalid" in r.error for r in res)
+        assert provider.faulted_environments() == (0, 1)
+        assert provider.coupler.phase == "Faulted"
+        assert native.checkpoint_frames is None
+        assert ipc._checkpoint_frame is None
+        assert torch.all(provider.coupler._applied_wrenches == 0.0).item()
+        _raises(RuntimeError, provider.step)
+
+        native.post_rewind_diagnostics_override = None
+        provider.reset([True, True])
+        assert provider.faulted_environments() == ()
+        assert provider.coupler.phase == "Idle"
+        assert all(r.completed for r in provider.advance_microstep(provider.fixed_time_step))
+        provider.close()
+
+    # P1-b: Sync SimulationSession with a transactional stateful controller must
+    # synchronize full-batch faults and block stepping until full reset.
+    class _TxController:
+        def __init__(self, num_envs: int) -> None:
+            self.steps = [0] * num_envs
+
+        def capture_checkpoint(self):
+            return list(self.steps)
+
+        def rewind_checkpoint(self, snap):
+            self.steps = list(snap)
+
+        def commit_checkpoint(self, snap):
+            pass
+
+        def step(self, dt):
+            self.steps = [v + 1 for v in self.steps]
+            return torch.tensor([[float(v)] for v in self.steps], dtype=torch.float32)
+
+        def reset(self, environments):
+            for env in environments:
+                self.steps[env] = 0
+
+    provider, _, ipc, native = make_provider()
+    ctrl = _TxController(2)
+    with SimulationSession(provider, controller=ctrl) as session:
+        assert session.step().completed
+        assert [c.tick for c in session.clocks] == [1, 1]
+        assert ctrl.steps == [1, 1]
+
+        native.inject_step_fail[1] = ("shard_local", 2, "strict Newton limit on shard 1")
+        native.fail_diagnostics_errors = [None, None, "post-rollback diag boom"]
+        err = _raises(SimulationStepError, session.step)
+        assert "strict Newton limit on shard 1" in str(err)
+        assert "post-rollback diagnostics failed: post-rollback diag boom" in str(err)
+        assert [c.faulted for c in session.clocks] == [True, True]
+        assert [c.tick for c in session.clocks] == [1, 1]
+        assert all(not e.state_valid and e.requires_reset for e in session.last_result.environments)
+        assert provider.faulted_environments() == (0, 1)
+        assert provider.coupler.phase == "Faulted"
+        assert native.checkpoint_frames is None and ipc._checkpoint_frame is None
+
+        # Partial reset of env 1 must NOT unblock step() because env 0 is also faulted.
+        session.reset([1])
+        assert [c.faulted for c in session.clocks] == [True, False]
+        assert provider.faulted_environments() == (0,)
+        _raises(RuntimeError, session.step)
+
+        # Full reset recovers cleanly and resumes stepping.
+        session.reset()
+        assert [c.faulted for c in session.clocks] == [False, False]
+        assert provider.faulted_environments() == ()
+        assert provider.coupler.phase == "Idle"
+        assert ctrl.steps == [0, 0]
+        assert session.step().completed
+        assert [c.tick for c in session.clocks] == [1, 1]
+
+
+def test_mujoco_ipc_first_failure_diagnostics_error_preserves_primary_and_closes_checkpoint() -> None:
+    from gobot.sim import SimulationSession, SimulationStepError
+
+    artifact = _artifact()
+
+    class _ShardDiagFailWrapper:
+        """Wraps LibuipcBatchSolver so diagnostics succeeds without shards, then shard_diagnostics raises."""
+
+        def __init__(self, inner: LibuipcBatchSolver) -> None:
+            self._inner = inner
+            self.fail_shard_diag = False
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+        @property
+        def diagnostics(self):
+            values = dict(self._inner.diagnostics)
+            if self.fail_shard_diag:
+                values.pop("shards", None)
+            return values
+
+        def shard_diagnostics(self):
+            if self.fail_shard_diag:
+                self.fail_shard_diag = False
+                raise RuntimeError("shard_diagnostics wrapper boom")
+            return self._inner.shard_diagnostics()
+
+    def make_stack(*, retry_enabled: bool, wrap_shard_diag: bool = False):
+        rigid = _FakeMaskedRigidSolver(artifact, 2)
+        native = _FakeV8NativeSession(artifact.ipc, num_envs=2, environments_per_shard=1)
+        raw_ipc = LibuipcBatchSolver(
+            artifact.ipc,
+            num_envs=2,
+            device="cpu",
+            config=LibuipcBatchConfig(environments_per_shard=1),
+            _session=native,
+        )
+        ipc = _ShardDiagFailWrapper(raw_ipc) if wrap_shard_diag else raw_ipc
+        policy = (
+            MuJoCoIpcConvergencePolicy(enabled=True, max_retries=1)
+            if retry_enabled
+            else MuJoCoIpcConvergencePolicy(enabled=False)
+        )
+        provider = MuJoCoIpcProvider(
+            artifact,
+            config=MuJoCoIpcConfig(
+                num_envs=2,
+                device="cpu",
+                environments_per_shard=1,
+                coupling_iterations=2,
+                convergence_policy=policy,
+                capture_mujoco_graphs=False,
+                capture_coupler_graphs=False,
+            ),
+            rigid_solver=rigid,
+            ipc_solver=ipc,
+        )
+        return provider, rigid, raw_ipc, ipc, native
+
+    # P2-a: Direct coupler.step() + Sync SimulationSession across all diagnostic failure modes.
+    cases = (
+        ("native_diagnostics", False),
+        ("native_diagnostics", True),
+        ("all_shard_diagnostics", True),
+        ("wrapper_shard_diagnostics", True),
+    )
+    for mode, retry_enabled in cases:
+        # 1) Direct coupler.step(): must re-raise original Newton error and close checkpoint.
+        provider, _, raw_ipc, ipc, native = make_stack(
+            retry_enabled=retry_enabled,
+            wrap_shard_diag=(mode == "wrapper_shard_diagnostics"),
+        )
+        provider.coupler.step()
+        native.inject_step_fail[1] = ("shard_local", 2, "strict Newton limit on shard 1")
+        if mode == "native_diagnostics":
+            native.fail_diagnostics_errors = ["first failure diag boom"]
+        elif mode == "all_shard_diagnostics":
+            native.fail_all_shard_diagnostics_errors = ["first failure shard diag boom"]
+        else:
+            ipc.fail_shard_diag = True
+
+        err = _raises(RuntimeError, provider.coupler.step)
+        assert str(err) == "strict Newton limit on shard 1"
+        assert native.checkpoint_frames is None
+        assert raw_ipc._checkpoint_frame is None
+        assert raw_ipc.diagnostics["checkpoint_active"] is False
+        assert provider.coupler.phase == "Faulted"
+        assert provider.coupler._last_failure_stage == "StepIpc"
+        assert provider.coupler.last_failure_diagnostics["failure_scope"] == "batch_global"
+        if mode == "wrapper_shard_diagnostics":
+            assert "shard_diagnostics wrapper boom" in provider.coupler.last_failure_diagnostics["shard_diagnostics_error"]
+        else:
+            assert "diagnostics_error" in provider.coupler.last_failure_diagnostics
+        assert provider.coupler.convergence_guard_diagnostics["solver_retry_count"] == 0
+        provider.close()
+
+        # 2) Sync SimulationSession: must preserve original Newton error, close checkpoint,
+        #    escalate full-batch fault, and recover cleanly on full reset.
+        provider, _, raw_ipc, ipc, native = make_stack(
+            retry_enabled=retry_enabled,
+            wrap_shard_diag=(mode == "wrapper_shard_diagnostics"),
+        )
+        with SimulationSession(provider) as session:
+            assert session.step().completed
+            assert [c.tick for c in session.clocks] == [1, 1]
+
+            native.inject_step_fail[1] = ("shard_local", 2, "strict Newton limit on shard 1")
+            if mode == "native_diagnostics":
+                native.fail_diagnostics_errors = ["first failure diag boom"]
+            elif mode == "all_shard_diagnostics":
+                native.fail_all_shard_diagnostics_errors = ["first failure shard diag boom"]
+            else:
+                ipc.fail_shard_diag = True
+
+            err = _raises(SimulationStepError, session.step)
+            assert "strict Newton limit on shard 1" in str(err)
+            assert "failure diagnostics failed:" in str(err)
+            assert native.checkpoint_frames is None
+            assert raw_ipc._checkpoint_frame is None
+            assert raw_ipc.diagnostics["checkpoint_active"] is False
+            assert [c.faulted for c in session.clocks] == [True, True]
+            assert [c.tick for c in session.clocks] == [1, 1]
+            assert all(not e.state_valid and e.requires_reset for e in session.last_result.environments)
+            assert provider.faulted_environments() == (0, 1)
+            assert provider.coupler.phase == "Faulted"
+            assert provider._fault_reason == "strict Newton limit on shard 1"
+
+            session.reset()
+            assert [c.faulted for c in session.clocks] == [False, False]
+            assert provider.faulted_environments() == ()
+            assert provider.coupler.phase == "Idle"
+            assert session.step().completed
+            assert [c.tick for c in session.clocks] == [1, 1]
+
+    # P2-b: Retry-attempt failure where diagnostics read fails on the second failure.
+    provider, _, raw_ipc, _, native = make_stack(retry_enabled=True)
+    with SimulationSession(provider) as session:
+        assert session.step().completed
+        step_calls = {"n": 0}
+        orig_step = native.step
+
+        def _fail_twice(nsteps: int):
+            step_calls["n"] += 1
+            if step_calls["n"] == 1:
+                native.inject_step_fail[1] = ("shard_local", 2, "first strict Newton failure")
+            elif step_calls["n"] == 2:
+                native.inject_step_fail[1] = ("shard_local", 2, "retry strict Newton failure")
+                native.fail_diagnostics_errors = ["retry failure diag boom"]
+            return orig_step(nsteps)
+
+        native.step = _fail_twice  # type: ignore[method-assign]
+        err = _raises(SimulationStepError, session.step)
+        assert "retry strict Newton failure" in str(err)
+        assert "failure diagnostics failed: retry failure diag boom" in str(err)
+        assert native.checkpoint_frames is None
+        assert raw_ipc._checkpoint_frame is None
+        assert raw_ipc.diagnostics["checkpoint_active"] is False
+        assert provider.coupler.phase == "Faulted"
+        assert provider.faulted_environments() == (0, 1)
+        assert provider.coupler.convergence_guard_diagnostics["solver_retry_count"] == 1
+        session.reset()
+        assert session.step().completed
+
+
 def main() -> int:
     if torch is None:
         print("MuJoCo+IPC provider test skipped: Torch is not installed")
@@ -2876,6 +3190,8 @@ def main() -> int:
     test_mujoco_ipc_fault_isolation_matrix_s1_s2_s3_s4()
     test_mujoco_ipc_partial_reset_failure_latches_all_selected_shards_and_preserves_prior_faults()
     test_mujoco_ipc_session_end_to_end_s1_s2_preflight_and_partial_reset_failure()
+    test_mujoco_ipc_post_rollback_diagnostics_failure_escalates_s3_without_escape()
+    test_mujoco_ipc_first_failure_diagnostics_error_preserves_primary_and_closes_checkpoint()
     return 0
 
 

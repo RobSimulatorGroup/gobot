@@ -208,6 +208,175 @@ def make_async_s1_components(transactional: bool):
     return RuntimeComponents(provider=_AsyncS1Provider(), controller=controller)
 
 
+class _AsyncObservedMuJoCoIpcProvider:
+    """Thin delegating wrapper to record real MuJoCoIpcProvider state on the worker thread."""
+
+    def __init__(self, inner, native, raw_ipc, probe, *, mode: str):
+        self._inner = inner
+        self._native = native
+        self._raw_ipc = raw_ipc
+        self._probe = probe
+        self._mode = mode
+        self._step_calls = 0
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+    @property
+    def arrays(self):
+        return {
+            "positions": np.asarray(
+                self._inner.arrays["qpos"].detach().cpu(), dtype=np.float32
+            )
+        }
+
+    def advance_microstep(self, dt: float, actions=None):
+        self._step_calls += 1
+        if self._step_calls == 2:
+            self._native.inject_step_fail[1] = (
+                "shard_local",
+                2,
+                "strict Newton limit on shard 1",
+            )
+            if self._mode == "post_rollback_diag_fail":
+                self._native.fail_diagnostics_errors = [
+                    None,
+                    None,
+                    "async post-rollback diag boom",
+                ]
+            elif self._mode == "first_failure_diag_fail":
+                self._native.fail_diagnostics_errors = [
+                    "async first failure diag boom"
+                ]
+            elif self._mode == "first_failure_all_shard_diag_fail":
+                self._native.fail_all_shard_diagnostics_errors = [
+                    "async first failure shard diag boom"
+                ]
+        escaped = False
+        try:
+            return self._inner.advance_microstep(dt, actions)
+        except Exception:
+            escaped = True
+            raise
+        finally:
+            if self._step_calls == 2:
+                self._probe.events.append(
+                    (
+                        "after_fail_step",
+                        {
+                            "escaped": escaped,
+                            "faulted_environments": self._inner.faulted_environments(),
+                            "phase": self._inner.coupler.phase,
+                            "native_checkpoint_active": (
+                                self._native.checkpoint_frames is not None
+                            ),
+                            "solver_checkpoint_active": (
+                                self._raw_ipc._checkpoint_frame is not None
+                            ),
+                            "wrenches_zero": bool(
+                                (self._inner.coupler._applied_wrenches == 0.0)
+                                .all()
+                                .item()
+                            ),
+                            "last_failure_diag": dict(
+                                self._inner.coupler.last_failure_diagnostics
+                            ),
+                        },
+                    )
+                )
+
+    def validate_reset(self, mask):
+        return self._inner.validate_reset(mask)
+
+    def faulted_environments(self):
+        return self._inner.faulted_environments()
+
+    def escalate_full_fault(self, reason: str):
+        return self._inner.escalate_full_fault(reason)
+
+    def latch_environment_faults(self, environments, reason: str):
+        return self._inner.latch_environment_faults(environments, reason)
+
+    def reset(self, mask):
+        return self._inner.reset(mask)
+
+    def close(self):
+        return self._inner.close()
+
+
+def make_async_mujoco_ipc_diag_fail_components(
+    mode: str, retry_enabled: bool = False
+):
+    import torch
+    from gobot.ipc import LibuipcBatchConfig, LibuipcBatchSolver
+    from gobot.sim.providers.mujoco_ipc import (
+        MuJoCoIpcConfig,
+        MuJoCoIpcConvergencePolicy,
+        MuJoCoIpcProvider,
+    )
+    from test_mujoco_ipc_provider import (
+        _FakeMaskedRigidSolver,
+        _FakeV8NativeSession,
+        _artifact,
+    )
+
+    artifact = _artifact()
+    rigid = _FakeMaskedRigidSolver(artifact, 2)
+    native = _FakeV8NativeSession(artifact.ipc, num_envs=2, environments_per_shard=1)
+    ipc = LibuipcBatchSolver(
+        artifact.ipc,
+        num_envs=2,
+        device="cpu",
+        config=LibuipcBatchConfig(environments_per_shard=1),
+        _session=native,
+    )
+    policy = (
+        MuJoCoIpcConvergencePolicy(enabled=True, max_retries=1)
+        if retry_enabled
+        else MuJoCoIpcConvergencePolicy(enabled=False)
+    )
+    provider = MuJoCoIpcProvider(
+        artifact,
+        config=MuJoCoIpcConfig(
+            num_envs=2,
+            device="cpu",
+            environments_per_shard=1,
+            coupling_iterations=2,
+            convergence_policy=policy,
+            capture_mujoco_graphs=False,
+            capture_coupler_graphs=False,
+        ),
+        rigid_solver=rigid,
+        ipc_solver=ipc,
+    )
+    wrapped = _AsyncObservedMuJoCoIpcProvider(
+        provider, native, ipc, _probe, mode=mode
+    )
+
+    class _TxTorchController:
+        def __init__(self) -> None:
+            self.steps = [0, 0]
+
+        def capture_checkpoint(self):
+            return list(self.steps)
+
+        def rewind_checkpoint(self, snap):
+            self.steps = list(snap)
+
+        def commit_checkpoint(self, snap):
+            pass
+
+        def step(self, dt):
+            self.steps = [v + 1 for v in self.steps]
+            return torch.tensor([[float(v)] for v in self.steps], dtype=torch.float32)
+
+        def reset(self, environments):
+            for env in environments:
+                self.steps[env] = 0
+
+    return RuntimeComponents(provider=wrapped, controller=_TxTorchController())
+
+
 @pytest.fixture
 def probe():
     global _probe
@@ -549,5 +718,76 @@ def test_bad_contact_is_presentation_failure_without_losing_physics_tick(probe):
         assert not result.clocks[0].faulted
         assert result.snapshot is None
         assert "geometry index" in result.presentation_error
+    finally:
+        session.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("mode", "retry_enabled", "expected_diag_substring"),
+    [
+        ("post_rollback_diag_fail", False, "post-rollback diagnostics failed: async post-rollback diag boom"),
+        ("first_failure_diag_fail", False, "failure diagnostics failed: async first failure diag boom"),
+        ("first_failure_diag_fail", True, "failure diagnostics failed: async first failure diag boom"),
+        ("first_failure_all_shard_diag_fail", True, "failure diagnostics failed: async first failure shard diag boom"),
+    ],
+)
+def test_async_mujoco_ipc_diagnostics_failures_escalate_and_close_checkpoint(
+    probe, mode, retry_enabled, expected_diag_substring
+):
+    pytest.importorskip("torch")
+    session = AsyncSimulationSession(
+        SimulationRuntimeSpec(
+            __name__ + ":make_async_mujoco_ipc_diag_fail_components",
+            {"mode": mode, "retry_enabled": retry_enabled},
+        ),
+        fields=("positions",),
+        environments=(0, 1),
+        max_hz=1e9,
+    )
+    try:
+        assert await_result(session).error == ""
+        assert session.submit()
+        step1 = await_result(session)
+        assert step1.step.completed
+        assert [c.tick for c in step1.clocks] == [1, 1]
+
+        assert session.submit()
+        failed = await_result(session)
+        assert not failed.step.completed
+        assert [c.faulted for c in failed.clocks] == [True, True]
+        assert [c.tick for c in failed.clocks] == [1, 1]
+        assert all(
+            not e.completed
+            and not e.state_valid
+            and e.requires_reset
+            and e.failure_stage == "StepIpc"
+            and "strict Newton limit on shard 1" in e.error
+            and expected_diag_substring in e.error
+            for e in failed.step.environments
+        )
+
+        observed = [payload for tag, payload in probe.events if tag == "after_fail_step"]
+        assert len(observed) == 1
+        state = observed[0]
+        assert state["escaped"] is False
+        assert state["faulted_environments"] == (0, 1)
+        assert state["phase"] == "Faulted"
+        assert state["native_checkpoint_active"] is False
+        assert state["solver_checkpoint_active"] is False
+        assert state["wrenches_zero"] is True
+
+        # Release leased snapshots before reset + resume step.
+        step1 = failed = None
+        assert session.reset()
+        reset = await_result(session)
+        assert reset.error == ""
+        assert [c.faulted for c in reset.clocks] == [False, False]
+        assert [c.tick for c in reset.clocks] == [0, 0]
+        reset = None
+
+        assert session.submit()
+        resumed = await_result(session)
+        assert resumed.step.completed
+        assert [c.tick for c in resumed.clocks] == [1, 1]
     finally:
         session.shutdown()
