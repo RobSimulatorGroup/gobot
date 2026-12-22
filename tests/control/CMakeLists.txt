@@ -52,6 +52,53 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
 endif()
 add_test(NAME ControlSdk.CoreObjectsDirect COMMAND test_control_core_objects)
 
+# Zero-allocation + EIGEN_NO_MALLOC test compiled directly against control_sdk.cpp
+# with -UNDEBUG so Eigen's compile-time EIGEN_NO_MALLOC assertion stays active even
+# under Release builds.
+add_executable(test_control_zero_alloc
+    test_control_zero_alloc.cpp
+    "${PROJECT_SOURCE_DIR}/src/gobot/control/control_sdk.cpp"
+)
+target_compile_features(test_control_zero_alloc PRIVATE cxx_std_20)
+set_target_properties(test_control_zero_alloc
+    PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+)
+target_include_directories(test_control_zero_alloc
+    BEFORE PRIVATE
+        "${PROJECT_SOURCE_DIR}/include"
+        "${GOBOT_VENDORED_EIGEN_DIR}"
+)
+target_link_libraries(test_control_zero_alloc PRIVATE gobot_vendored_eigen)
+target_compile_definitions(test_control_zero_alloc
+    PRIVATE
+        EIGEN_NO_MALLOC
+        GOBOT_CONTROL_PROFILE_CONTROL=1
+        GOBOT_CONTROL_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+        GOBOT_CONTROL_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+        GOBOT_CONTROL_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+        GOBOT_CONTROL_VERSION_STRING="${PROJECT_VERSION}"
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_control_zero_alloc PRIVATE m)
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    target_compile_options(test_control_zero_alloc
+        PRIVATE
+            -UNDEBUG
+            -ffp-contract=off
+            -fno-fast-math
+            -fno-unsafe-math-optimizations
+            -fno-exceptions
+            -Wall
+            -Wextra
+            -Wpedantic
+    )
+endif()
+add_test(NAME ControlSdk.ZeroAllocCore COMMAND test_control_zero_alloc)
+
 if(GOBOT_CONTROL_IS_SHARED AND UNIX)
     add_executable(test_control_dlopen_fp_env
         test_control_dlopen_fp_env.c

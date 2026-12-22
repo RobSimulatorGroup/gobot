@@ -31,8 +31,10 @@ int main(int argc, char** argv) {
     }
 
     gobot::control::BuildInfo info{};
-    if (gobot::control::GetBuildInfo(info) != GOBOT_STATUS_OK) {
-        std::fprintf(stderr, "GetBuildInfo failed\n");
+    if (gobot::control::VerifyHandshake(
+            gobot::control::ControlProfileRequirements(expect_shared != 0),
+            &info) != GOBOT_STATUS_OK) {
+        std::fprintf(stderr, "VerifyHandshake failed\n");
         return 20;
     }
     if (info.eigen_world_version != 3U || info.eigen_major_version != 4U ||
@@ -63,10 +65,11 @@ int main(int argc, char** argv) {
     }
 
     std::printf(
-        "gobot external consumer OK: version=%.*s abi=%u eigen=%u.%u.%u shared=%d\n",
+        "gobot external consumer OK: version=%.*s abi=%u.%u eigen=%u.%u.%u shared=%d\n",
         static_cast<int>(gobot::control::VersionString().size()),
         gobot::control::VersionString().data(),
-        info.abi_version,
+        info.abi_major,
+        info.abi_minor,
         info.eigen_world_version,
         info.eigen_major_version,
         info.eigen_minor_version,

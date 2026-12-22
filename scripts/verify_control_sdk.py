@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""End-to-end verification script for Gobot standalone `control` SDK (M1.1).
+"""End-to-end verification script for Gobot standalone `control` SDK (M1.1 + M1.2).
 
-Verifies on Linux and macOS (zero external Python dependencies):
+Verifies on Linux (with portable macOS hooks where available, zero external Python deps):
 1. Curated Eigen 3.4.0 manifest contains zero excluded LGPL-2.1 files.
 2. Fast-math / FP-contraction flags (`-ffast-math`, `-Ofast`, etc.) and
    unimplemented `GOB_CONTROL_ALLOC_CHECK=ON` fail closed at configure time.
@@ -9,19 +9,27 @@ Verifies on Linux and macOS (zero external Python dependencies):
    (verified with a synthetic poisoned `Eigen/` tree and, on Linux, system
    `/usr/include/eigen3` plus Ninja `.d` dependency inspection).
 4. Static (`libgobot.a`) and shared (`libgobot.so` / `libgobot.dylib`) builds
-   of `GOB_BUILD_PROFILE=control` pass CTest unit tests (including `dlopen`
-   before/after subnormal FP-environment preservation in shared mode).
+   of `GOB_BUILD_PROFILE=control` pass CTest unit tests (including C ABI v1.0
+   workspace ownership, `EIGEN_NO_MALLOC` + `operator new` zero-alloc gate,
+   and `dlopen` before/after subnormal FP-environment preservation).
 5. Installed CMake package (`GobotConfig.cmake`, `GobotTargets*.cmake`) is
    relocatable (zero references to Gobot source/build paths) and ships licenses.
-6. External C++ consumer copied outside Gobot's source tree builds and runs via
-   `find_package(Gobot CONFIG REQUIRED)` + `Gobot::gobot` WITHOUT setting
-   `CXX_STANDARD` (and even with `-DCMAKE_CXX_STANDARD=14`), proving `Gobot::gobot`
-   propagates `cxx_std_20`, AND a pure C11 (`LANGUAGES C`) external consumer
-   builds and runs cleanly.
-7. Dynamic dependency audit (`readelf -d` on Linux, `otool -L` on macOS) and
-   symbol audits (`nm` / `readelf -sW`) confirm zero forbidden libraries, zero
-   `set_fast_math` / `crtfastmath` constructor contamination, and zero leaked
-   internal Eigen symbols.
+6. External C++14/C++20 and pure C11 consumers copied outside Gobot's source tree
+   build and run via `find_package(Gobot CONFIG REQUIRED)` + `Gobot::gobot`.
+7. Dynamic dependency audit (`readelf -d` / `otool -L`) and symbol audits
+   (`nm` / `readelf -sW`) confirm zero forbidden libraries, zero `set_fast_math`
+   / `crtfastmath` constructor contamination, and zero leaked Eigen symbols.
+8. Single `gobot` Rust crate (`bindings/rust/`) and an independent external
+   Cargo workspace consumer (`tests/control/external_rust_consumer/`) verify:
+   - Static source-build, prebuilt static (`GOBOT_LIB_DIR`), and prebuilt shared
+     (`--features shared`) modes with zero crates.io dependencies.
+   - Pure-Rust core crate workspace isolation (`cargo tree -p pure_core -e normal`).
+   - Rust-side hot-loop zero-allocation gate with positive control.
+   - All three layered dynamic-library guards (ADR 0062 §2):
+     (1) `DT_RPATH` immunity to hostile ambient `LD_LIBRARY_PATH`,
+     (2) pre-link build-time rejection of forbidden `DT_NEEDED` and `crtfastmath`,
+     (3) mandatory runtime `ControlSdk::connect()` rejection of `FeatureMismatch`
+         and `AbiMismatch`.
 """
 
 from __future__ import annotations
@@ -60,6 +68,22 @@ FORBIDDEN_EIGEN_FILES = (
     "3rdparty/eigen/unsupported/Eigen/src/IterativeSolvers/ConstrainedConjGrad.h",
     "3rdparty/eigen/unsupported/Eigen/src/IterativeSolvers/IterationController.h",
 )
+
+EXPECTED_C_ABI_SYMBOLS = {
+    "gobot_abi_version",
+    "gobot_abi_minor_version",
+    "gobot_build_features_mask",
+    "gobot_version_string",
+    "gobot_status_string",
+    "gobot_get_build_info",
+    "gobot_verify_handshake",
+    "gobot_control_solve_spd_3x3",
+    "gobot_control_fma_probe",
+    "gobot_spd_workspace_layout",
+    "gobot_spd_workspace_init",
+    "gobot_spd_workspace_capacity",
+    "gobot_spd_solve",
+}
 
 
 def run(
@@ -190,7 +214,6 @@ def verify_eigen_priority(
     run([cmake_bin, "--build", str(build_dir), "--parallel"], env=env)
     run([ctest_bin, "--test-dir", str(build_dir), "--output-on-failure"], env=env)
 
-    # Verify recorded compiler header dependencies when Ninja is available.
     if generator == "Ninja" and shutil.which("ninja"):
         deps_out = run(["ninja", "-C", str(build_dir), "-t", "deps"])
         eigen_deps: list[str] = []
@@ -210,7 +233,12 @@ def verify_eigen_priority(
     print("[OK] Vendored Eigen 3.4.0 strictly shadows ambient -I directories.")
 
 
-def check_dynamic_deps(binary: Path, system_name: str, *, expect_rpath_install_name: bool = False) -> None:
+def check_dynamic_deps(
+    binary: Path,
+    system_name: str,
+    *,
+    expect_rpath_install_name: bool = False,
+) -> list[str]:
     if system_name == "Linux":
         out = run(["readelf", "-d", str(binary)])
         needed = re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", out)
@@ -220,7 +248,8 @@ def check_dynamic_deps(binary: Path, system_name: str, *, expect_rpath_install_n
             for bad in FORBIDDEN_LIBS:
                 if bad in low:
                     raise AssertionError(f"Forbidden DT_NEEDED library '{lib}' in {binary}")
-    elif system_name == "Darwin":
+        return needed
+    if system_name == "Darwin":
         out = run(["otool", "-L", str(binary)])
         lines = [line.strip().split()[0] for line in out.splitlines()[1:] if line.strip()]
         print(f"  otool -L({binary.name}): {lines}")
@@ -235,8 +264,8 @@ def check_dynamic_deps(binary: Path, system_name: str, *, expect_rpath_install_n
             for bad in FORBIDDEN_LIBS:
                 if bad in low:
                     raise AssertionError(f"Forbidden dylib dependency '{lib}' in {binary}")
-    else:
-        raise AssertionError(f"Unsupported platform for dynamic dependency audit: {system_name}")
+        return deps
+    raise AssertionError(f"Unsupported platform for dynamic dependency audit: {system_name}")
 
 
 def check_shared_symbols(shared_lib: Path, system_name: str) -> None:
@@ -247,7 +276,6 @@ def check_shared_symbols(shared_lib: Path, system_name: str) -> None:
             parts = line.split()
             if len(parts) >= 3 and parts[1] in {"T", "W", "D", "R", "B"}:
                 exported.append(parts[2])
-        # Also inspect full symbol table to prove crtfastmath.o (`set_fast_math`) is absent.
         sym_out = run(["readelf", "-sW", str(shared_lib)])
         if "set_fast_math" in sym_out or "crtfastmath" in sym_out:
             raise AssertionError(f"Detected crtfastmath / set_fast_math contamination in {shared_lib}")
@@ -267,7 +295,7 @@ def check_shared_symbols(shared_lib: Path, system_name: str) -> None:
     else:
         raise AssertionError(f"Unsupported platform for symbol audit: {system_name}")
 
-    gobot_syms = [s for s in exported if s.startswith("gobot_")]
+    gobot_syms = {s for s in exported if s.startswith("gobot_")}
     leaked_eigen = [s for s in exported if "Eigen" in s or "eigen" in s]
     unexpected = [
         s for s in exported
@@ -276,8 +304,9 @@ def check_shared_symbols(shared_lib: Path, system_name: str) -> None:
         and s not in {"__bss_start", "_edata", "_end", "_fini", "_init"}
     ]
     print(f"  Exported gobot_* symbols ({len(gobot_syms)}): {sorted(gobot_syms)}")
-    if len(gobot_syms) < 6:
-        raise AssertionError(f"Expected >= 6 exported gobot_* C ABI symbols, got {gobot_syms}")
+    missing = EXPECTED_C_ABI_SYMBOLS - gobot_syms
+    if missing:
+        raise AssertionError(f"Missing expected C ABI symbols in {shared_lib}: {sorted(missing)}")
     if leaked_eigen:
         raise AssertionError(f"Internal Eigen symbols leaked in {shared_lib}: {leaked_eigen[:10]}")
     if unexpected:
@@ -322,7 +351,7 @@ def verify_mode(
     build_type: str,
     shared: bool,
     tmp_root: Path,
-) -> None:
+) -> Path:
     mode_name = "shared" if shared else "static"
     system_name = platform.system()
     print(f"\n=== Verifying GOB_BUILD_PROFILE=control ({mode_name}, {system_name}) ===", flush=True)
@@ -365,7 +394,6 @@ def verify_mode(
         check_dynamic_deps(shared_lib, system_name, expect_rpath_install_name=(system_name == "Darwin"))
         check_shared_symbols(shared_lib, system_name)
 
-        # Also run the dlopen subnormal preservation test directly against the INSTALLED DSO.
         dlopen_bin = build_dir / "tests" / "control" / "test_control_dlopen_fp_env"
         if not dlopen_bin.is_file():
             raise AssertionError(f"Missing dlopen FP-env test binary: {dlopen_bin}")
@@ -384,8 +412,6 @@ def verify_mode(
     clean_env.pop("DYLD_LIBRARY_PATH", None)
     flag = "--expect-shared" if shared else "--expect-static"
 
-    # 1. External C++ consumer with default C++ standard AND with explicit -DCMAKE_CXX_STANDARD=14
-    #    (verifying Gobot::gobot propagates cxx_std_20 automatically — P3-1).
     for variant, extra_cmake_args in (
         ("default-std", []),
         ("cpp14-upgrade", ["-DCMAKE_CXX_STANDARD=14"]),
@@ -412,7 +438,6 @@ def verify_mode(
         print(f"  [{variant}] {out.strip()}")
         check_dynamic_deps(consumer_bin, system_name)
 
-    # 2. Pure C11 external consumer (`project(... LANGUAGES C)`) linking Gobot::gobot.
     c_src = tmp_root / f"c-consumer-src-{mode_name}"
     c_build = tmp_root / f"c-consumer-build-{mode_name}"
     shutil.copytree(repo_root / "tests/control/external_c_consumer", c_src)
@@ -435,20 +460,430 @@ def verify_mode(
     check_dynamic_deps(c_bin, system_name)
 
     print(f"[OK] {mode_name} install + C++/C++14/C11 external consumers + dynamic/FP audit passed.")
+    return lib_dir
+
+
+def _build_synthetic_shared_lib(
+    out_dir: Path,
+    repo_root: Path,
+    *,
+    abi_major: int = 1,
+    features_expr: str = "(GOBOT_FEATURE_CONTROL_F64 | GOBOT_FEATURE_SHARED_LIB)",
+    extra_cc_flags: list[str] | None = None,
+    link_forbidden_mujoco: bool = False,
+) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if not cc:
+        raise RuntimeError("No C compiler found on PATH to build synthetic negative-control DSO")
+
+    stub_c = out_dir / "fake_gobot.c"
+    stub_c.write_text(
+        f"""
+#include <stddef.h>
+#include <stdint.h>
+#include "gobot/control/c_api.h"
+
+uint32_t gobot_abi_version(void) {{ return {abi_major}U; }}
+uint32_t gobot_abi_minor_version(void) {{ return 0U; }}
+uint64_t gobot_build_features_mask(void) {{ return {features_expr}; }}
+const char* gobot_version_string(void) {{ return "0.0.0-fake"; }}
+const char* gobot_status_string(gobot_status_t s) {{
+    switch (s) {{
+        case GOBOT_STATUS_OK: return "OK";
+        case GOBOT_STATUS_ABI_MISMATCH: return "ABI_MISMATCH";
+        case GOBOT_STATUS_FEATURE_MISMATCH: return "FEATURE_MISMATCH";
+        default: return "OTHER";
+    }}
+}}
+gobot_status_t gobot_get_build_info(gobot_build_info_t* info) {{
+    if (!info) return GOBOT_STATUS_INVALID_ARGUMENT;
+    if (info->struct_size != sizeof(gobot_build_info_t)) return GOBOT_STATUS_ABI_MISMATCH;
+    info->abi_major = gobot_abi_version();
+    info->abi_minor = gobot_abi_minor_version();
+    info->version_major = 0; info->version_minor = 0; info->version_patch = 0;
+    info->eigen_world_version = 3; info->eigen_major_version = 4; info->eigen_minor_version = 0;
+    info->reserved0 = 0;
+    info->features_mask = gobot_build_features_mask();
+    return GOBOT_STATUS_OK;
+}}
+gobot_status_t gobot_verify_handshake(const gobot_handshake_requirements_t* req,
+                                      gobot_build_info_t* out_info) {{
+    if (!req) return GOBOT_STATUS_INVALID_ARGUMENT;
+    if (req->struct_size != sizeof(gobot_handshake_requirements_t)) return GOBOT_STATUS_ABI_MISMATCH;
+    if (out_info) gobot_get_build_info(out_info);
+    if (gobot_abi_version() != req->expected_abi_major ||
+        gobot_abi_minor_version() < req->min_abi_minor) {{
+        return GOBOT_STATUS_ABI_MISMATCH;
+    }}
+    uint64_t m = gobot_build_features_mask();
+    if ((m & req->required_features) != req->required_features ||
+        (m & req->forbidden_features) != 0ULL) {{
+        return GOBOT_STATUS_FEATURE_MISMATCH;
+    }}
+    return GOBOT_STATUS_OK;
+}}
+gobot_status_t gobot_control_solve_spd_3x3(const double a[9], const double b[3], double x[3]) {{
+    (void)a; (void)b; (void)x; return GOBOT_STATUS_UNSUPPORTED;
+}}
+gobot_status_t gobot_control_fma_probe(double a, double b, double c, double* f, double* s) {{
+    (void)a; (void)b; (void)c; (void)f; (void)s; return GOBOT_STATUS_UNSUPPORTED;
+}}
+gobot_status_t gobot_spd_workspace_layout(uint32_t m, gobot_workspace_layout_t* l) {{
+    (void)m; (void)l; return GOBOT_STATUS_UNSUPPORTED;
+}}
+gobot_status_t gobot_spd_workspace_init(uint32_t m, gobot_workspace_t w) {{
+    (void)m; (void)w; return GOBOT_STATUS_UNSUPPORTED;
+}}
+gobot_status_t gobot_spd_workspace_capacity(const gobot_workspace_t* w, uint32_t* m) {{
+    (void)w; (void)m; return GOBOT_STATUS_UNSUPPORTED;
+}}
+gobot_status_t gobot_spd_solve(gobot_workspace_t* w, const gobot_spd_solve_desc_t* d,
+                               gobot_spd_solve_metrics_t* m) {{
+    (void)w; (void)d; (void)m; return GOBOT_STATUS_UNSUPPORTED;
+}}
+""",
+        encoding="utf-8",
+    )
+
+    link_args: list[str] = []
+    if link_forbidden_mujoco:
+        mj_c = out_dir / "fake_mujoco.c"
+        mj_c.write_text("int gobot_fake_mujoco_symbol(void) { return 42; }\n", encoding="utf-8")
+        mj_so = out_dir / "libmujoco.so.99"
+        run([cc, "-shared", "-fPIC", "-Wl,-soname,libmujoco.so.99", str(mj_c), "-o", str(mj_so)])
+        link_args.extend(["-Wl,--no-as-needed", f"-L{out_dir}", "-l:libmujoco.so.99", f"-Wl,-rpath,{out_dir}"])
+
+    so_real = out_dir / "libgobot.so.0"
+    so_link = out_dir / "libgobot.so"
+    cmd = [
+        cc,
+        "-shared",
+        "-fPIC",
+        f"-I{repo_root / 'include'}",
+        "-DGOBOT_CONTROL_SHARED=1",
+        "-DGOBOT_CONTROL_BUILDING=1",
+        "-Wl,-soname,libgobot.so.0",
+        *(extra_cc_flags or []),
+        str(stub_c),
+        *link_args,
+        "-o",
+        str(so_real),
+    ]
+    run(cmd)
+    if so_link.exists() or so_link.is_symlink():
+        so_link.unlink()
+    so_link.symlink_to(so_real.name)
+    return out_dir
+
+
+def verify_rust_sdk_and_external_consumer(
+    repo_root: Path,
+    cmake_bin: str,
+    generator: str | None,
+    build_type: str,
+    static_lib_dir: Path,
+    shared_lib_dir: Path,
+    tmp_root: Path,
+    require_rust: bool,
+) -> None:
+    cargo_bin = shutil.which("cargo")
+    if not cargo_bin:
+        if require_rust:
+            raise RuntimeError("--require-rust was specified, but `cargo` was not found on PATH")
+        print("\n[SKIP] `cargo` not found on PATH; skipping Rust SDK (M1.2) verification.")
+        return
+
+    system_name = platform.system()
+    print(f"\n=== Verifying Gobot single Rust crate `bindings/rust` & external Cargo consumer ({system_name}) ===", flush=True)
+
+    base_env = os.environ.copy()
+    for k in (
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "GOBOT_LIB_DIR",
+        "GOBOT_LINK_SHARED",
+        "CXXFLAGS",
+        "CFLAGS",
+        "LDFLAGS",
+    ):
+        base_env.pop(k, None)
+    base_env["GOBOT_CMAKE"] = cmake_bin
+    base_env["GOBOT_CMAKE_BUILD_TYPE"] = build_type
+    if generator:
+        base_env["GOBOT_CMAKE_GENERATOR"] = generator
+
+    rust_manifest = repo_root / "bindings" / "rust" / "Cargo.toml"
+    crate_target = tmp_root / "rust-crate-target"
+
+    # 1. Crate unit/integration/zero-alloc tests: static default + shared feature.
+    for label, extra_args in (("static", []), ("shared", ["--features", "shared"])):
+        env = base_env.copy()
+        env["CARGO_TARGET_DIR"] = str(crate_target / label)
+        run(
+            [cargo_bin, "test", "--manifest-path", str(rust_manifest), "--release", *extra_args],
+            env=env,
+        )
+    print("[OK] `bindings/rust` crate tests + zero-alloc gate passed (static + shared).")
+
+    # 2. Negative Cargo build guards on `bindings/rust`.
+    neg_fm_env = base_env.copy()
+    neg_fm_env["CARGO_TARGET_DIR"] = str(tmp_root / "rust-neg-fast-math")
+    neg_fm_env["CXXFLAGS"] = "-ffast-math -mfma"
+    fm_out = run(
+        [cargo_bin, "check", "--manifest-path", str(rust_manifest)],
+        env=neg_fm_env,
+        expect_fail=True,
+    )
+    if "forbids unsafe floating-point flag '-ffast-math'" not in " ".join(fm_out.split()):
+        raise AssertionError(f"Cargo source build did not reject -ffast-math:\n{fm_out}")
+
+    neg_conflict_env = base_env.copy()
+    neg_conflict_env["CARGO_TARGET_DIR"] = str(tmp_root / "rust-neg-conflict")
+    neg_conflict_env["GOBOT_LINK_SHARED"] = "0"
+    conflict_out = run(
+        [cargo_bin, "check", "--manifest-path", str(rust_manifest), "--features", "shared"],
+        env=neg_conflict_env,
+        expect_fail=True,
+    )
+    if "Conflicting link-mode configuration" not in conflict_out:
+        raise AssertionError(f"build.rs did not reject conflicting shared feature + GOBOT_LINK_SHARED=0:\n{conflict_out}")
+    print("[OK] Cargo negative guards (-ffast-math and conflicting link mode) failed closed.")
+
+    # 3. Copy independent downstream Rust workspace consumer outside Gobot's tree.
+    ext_root = tmp_root / "external-rust-consumer"
+    shutil.copytree(repo_root / "tests/control/external_rust_consumer", ext_root)
+    adapter_toml = ext_root / "crates" / "robot_adapter" / "Cargo.toml"
+    gobot_crate_abs = (repo_root / "bindings" / "rust").resolve()
+    adapter_toml.write_text(
+        adapter_toml.read_text(encoding="utf-8").replace(
+            'path = "../../../../../bindings/rust"',
+            f'path = "{gobot_crate_abs.as_posix()}"',
+        ),
+        encoding="utf-8",
+    )
+    ext_manifest = ext_root / "Cargo.toml"
+
+    # 4. Workspace isolation check (`pure_core` must have zero `gobot` dependency).
+    tree_out = run(
+        [
+            cargo_bin,
+            "tree",
+            "--manifest-path",
+            str(ext_manifest),
+            "-p",
+            "pure_core",
+            "-e",
+            "normal",
+            "--prefix",
+            "none",
+        ],
+        env=base_env,
+    )
+    dep_pkgs = [
+        line.split()[0]
+        for line in tree_out.splitlines()
+        if line.strip() and not line.lstrip().startswith("Locking ")
+    ]
+    if dep_pkgs != ["pure_core"]:
+        raise AssertionError(
+            f"pure_core must have zero dependencies (got {dep_pkgs}):\n{tree_out}"
+        )
+    print("[OK] External Cargo workspace isolation verified (`pure_core` has zero `gobot` dep).")
+
+    # 5. Case A: Default source-build static linking.
+    env_src_static = base_env.copy()
+    env_src_static["CARGO_TARGET_DIR"] = str(tmp_root / "ext-target-src-static")
+    run(
+        [cargo_bin, "build", "--manifest-path", str(ext_manifest), "-p", "robot_adapter", "--release"],
+        env=env_src_static,
+    )
+    bin_src_static = Path(env_src_static["CARGO_TARGET_DIR"]) / "release" / "robot_adapter"
+    out_a = run([str(bin_src_static), "--expect-static"], env=base_env)
+    print(f"  [rust-source-static] {out_a.strip()}")
+    needed_a = check_dynamic_deps(bin_src_static, system_name)
+    if any("libgobot" in lib.lower() for lib in needed_a):
+        raise AssertionError(f"Static Rust consumer must not depend on shared libgobot: {needed_a}")
+
+    # 6. Case B: Prebuilt static linking (`GOBOT_LIB_DIR=<static_lib_dir>`).
+    env_pre_static = base_env.copy()
+    env_pre_static["CARGO_TARGET_DIR"] = str(tmp_root / "ext-target-pre-static")
+    env_pre_static["GOBOT_LIB_DIR"] = str(static_lib_dir)
+    run(
+        [cargo_bin, "build", "--manifest-path", str(ext_manifest), "-p", "robot_adapter", "--release"],
+        env=env_pre_static,
+    )
+    bin_pre_static = Path(env_pre_static["CARGO_TARGET_DIR"]) / "release" / "robot_adapter"
+    out_b = run([str(bin_pre_static), "--expect-static"], env=base_env)
+    print(f"  [rust-prebuilt-static] {out_b.strip()}")
+    needed_b = check_dynamic_deps(bin_pre_static, system_name)
+    if any("libgobot" in lib.lower() for lib in needed_b):
+        raise AssertionError(f"Prebuilt static Rust consumer must not depend on shared libgobot: {needed_b}")
+
+    # 7. Case C: Prebuilt shared linking (`GOBOT_LIB_DIR=<shared_lib_dir>`, `--features shared`).
+    env_pre_shared = base_env.copy()
+    env_pre_shared["CARGO_TARGET_DIR"] = str(tmp_root / "ext-target-pre-shared")
+    env_pre_shared["GOBOT_LIB_DIR"] = str(shared_lib_dir)
+    run(
+        [
+            cargo_bin,
+            "build",
+            "--manifest-path",
+            str(ext_manifest),
+            "-p",
+            "robot_adapter",
+            "--release",
+            "--features",
+            "shared",
+        ],
+        env=env_pre_shared,
+    )
+    bin_pre_shared = Path(env_pre_shared["CARGO_TARGET_DIR"]) / "release" / "robot_adapter"
+    out_c = run([str(bin_pre_shared), "--expect-shared"], env=base_env)
+    print(f"  [rust-prebuilt-shared] {out_c.strip()}")
+    needed_c = check_dynamic_deps(bin_pre_shared, system_name)
+    if not any("libgobot" in lib.lower() for lib in needed_c):
+        raise AssertionError(f"Shared Rust consumer must link dynamic libgobot: {needed_c}")
+
+    # 8. Linux 3-layer negative guard proofs (ADR 0062 §2).
+    if system_name == "Linux":
+        print("\n=== Verifying 3-layer Rust shared-library guards (negative controls) ===", flush=True)
+        fake_mujoco_dir = _build_synthetic_shared_lib(
+            tmp_root / "fake-lib-mujoco-feature",
+            repo_root,
+            abi_major=1,
+            features_expr="(GOBOT_FEATURE_CONTROL_F64 | GOBOT_FEATURE_SHARED_LIB | GOBOT_FEATURE_MUJOCO)",
+        )
+        fake_abi_dir = _build_synthetic_shared_lib(
+            tmp_root / "fake-lib-abi-mismatch",
+            repo_root,
+            abi_major=99,
+            features_expr="(GOBOT_FEATURE_CONTROL_F64 | GOBOT_FEATURE_SHARED_LIB)",
+        )
+        fake_forbidden_dt_dir = _build_synthetic_shared_lib(
+            tmp_root / "fake-lib-forbidden-dt",
+            repo_root,
+            link_forbidden_mujoco=True,
+        )
+        fake_fastmath_dir = _build_synthetic_shared_lib(
+            tmp_root / "fake-lib-fastmath",
+            repo_root,
+            extra_cc_flags=["-ffast-math"],
+        )
+
+        # Guard #1 proof: hostile ambient LD_LIBRARY_PATH must NOT hijack pinned DT_RPATH binary.
+        hostile_env = base_env.copy()
+        hostile_env["LD_LIBRARY_PATH"] = str(fake_mujoco_dir)
+        out_rpath = run([str(bin_pre_shared), "--expect-shared"], env=hostile_env)
+        print(f"  [guard-1-rpath-immune] {out_rpath.strip()}")
+
+        # Guard #2a proof: build.rs rejects forbidden DT_NEEDED (`libmujoco.so.99`) pre-link.
+        env_bad_dt = base_env.copy()
+        env_bad_dt["CARGO_TARGET_DIR"] = str(tmp_root / "ext-target-neg-dt")
+        env_bad_dt["GOBOT_LIB_DIR"] = str(fake_forbidden_dt_dir)
+        bad_dt_out = run(
+            [
+                cargo_bin,
+                "build",
+                "--manifest-path",
+                str(ext_manifest),
+                "-p",
+                "robot_adapter",
+                "--release",
+                "--features",
+                "shared",
+            ],
+            env=env_bad_dt,
+            expect_fail=True,
+        )
+        if "forbidden DT_NEEDED library" not in bad_dt_out:
+            raise AssertionError(f"build.rs did not reject forbidden DT_NEEDED:\n{bad_dt_out}")
+        print("  [guard-2a-forbidden-dt] Rejected libmujoco DT_NEEDED pre-link.")
+
+        # Guard #2b proof: build.rs rejects crtfastmath / set_fast_math pre-link.
+        env_bad_fm = base_env.copy()
+        env_bad_fm["CARGO_TARGET_DIR"] = str(tmp_root / "ext-target-neg-fm")
+        env_bad_fm["GOBOT_LIB_DIR"] = str(fake_fastmath_dir)
+        bad_fm_out = run(
+            [
+                cargo_bin,
+                "build",
+                "--manifest-path",
+                str(ext_manifest),
+                "-p",
+                "robot_adapter",
+                "--release",
+                "--features",
+                "shared",
+            ],
+            env=env_bad_fm,
+            expect_fail=True,
+        )
+        if "crtfastmath / set_fast_math" not in bad_fm_out:
+            raise AssertionError(f"build.rs did not reject crtfastmath DSO:\n{bad_fm_out}")
+        print("  [guard-2b-crtfastmath] Rejected set_fast_math DSO pre-link.")
+
+        # Guard #3a proof: runtime ControlSdk::connect() rejects MUJOCO feature mismatch.
+        env_feat_mm = base_env.copy()
+        env_feat_mm["CARGO_TARGET_DIR"] = str(tmp_root / "ext-target-neg-feat")
+        env_feat_mm["GOBOT_LIB_DIR"] = str(fake_mujoco_dir)
+        run(
+            [
+                cargo_bin,
+                "build",
+                "--manifest-path",
+                str(ext_manifest),
+                "-p",
+                "robot_adapter",
+                "--release",
+                "--features",
+                "shared",
+            ],
+            env=env_feat_mm,
+        )
+        bin_feat_mm = Path(env_feat_mm["CARGO_TARGET_DIR"]) / "release" / "robot_adapter"
+        out_f = run([str(bin_feat_mm), "--expect-handshake-fail", "feature"], env=base_env)
+        print(f"  [guard-3a-feature-mismatch] {out_f.strip()}")
+
+        # Guard #3b proof: runtime ControlSdk::connect() rejects ABI major mismatch.
+        env_abi_mm = base_env.copy()
+        env_abi_mm["CARGO_TARGET_DIR"] = str(tmp_root / "ext-target-neg-abi")
+        env_abi_mm["GOBOT_LIB_DIR"] = str(fake_abi_dir)
+        run(
+            [
+                cargo_bin,
+                "build",
+                "--manifest-path",
+                str(ext_manifest),
+                "-p",
+                "robot_adapter",
+                "--release",
+                "--features",
+                "shared",
+            ],
+            env=env_abi_mm,
+        )
+        bin_abi_mm = Path(env_abi_mm["CARGO_TARGET_DIR"]) / "release" / "robot_adapter"
+        out_abi = run([str(bin_abi_mm), "--expect-handshake-fail", "abi"], env=base_env)
+        print(f"  [guard-3b-abi-mismatch] {out_abi.strip()}")
+
+    print("[OK] Rust SDK crate + external Cargo consumer + all 3 dynamic guards passed.")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify Gobot standalone control SDK (M1.1)")
+    parser = argparse.ArgumentParser(description="Verify Gobot standalone control SDK (M1.1 + M1.2)")
     parser.add_argument("--cmake", default="cmake", help="CMake executable path")
     parser.add_argument("--ctest", default="ctest", help="CTest executable path")
     parser.add_argument("--generator", default=None, help="Optional CMake generator (e.g. Ninja)")
     parser.add_argument("--build-type", default="Release", help="CMake build type")
+    parser.add_argument("--require-rust", action="store_true", help="Fail if `cargo` is unavailable")
+    parser.add_argument("--skip-rust", action="store_true", help="Skip Rust SDK verification")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parents[1]
     audit_curated_eigen(repo_root)
 
-    with tempfile.TemporaryDirectory(prefix="gobot-control-m11-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="gobot-control-sdk-") as tmp:
         tmp_root = Path(tmp)
         verify_negative_configure_guards(
             repo_root=repo_root,
@@ -464,18 +899,37 @@ def main() -> int:
             build_type=args.build_type,
             tmp_root=tmp_root,
         )
-        for shared in (False, True):
-            verify_mode(
+        static_lib_dir = verify_mode(
+            repo_root=repo_root,
+            cmake_bin=args.cmake,
+            ctest_bin=args.ctest,
+            generator=args.generator,
+            build_type=args.build_type,
+            shared=False,
+            tmp_root=tmp_root,
+        )
+        shared_lib_dir = verify_mode(
+            repo_root=repo_root,
+            cmake_bin=args.cmake,
+            ctest_bin=args.ctest,
+            generator=args.generator,
+            build_type=args.build_type,
+            shared=True,
+            tmp_root=tmp_root,
+        )
+        if not args.skip_rust:
+            verify_rust_sdk_and_external_consumer(
                 repo_root=repo_root,
                 cmake_bin=args.cmake,
-                ctest_bin=args.ctest,
                 generator=args.generator,
                 build_type=args.build_type,
-                shared=shared,
+                static_lib_dir=static_lib_dir,
+                shared_lib_dir=shared_lib_dir,
                 tmp_root=tmp_root,
+                require_rust=args.require_rust,
             )
 
-    print("\nALL GOBOT CONTROL SDK M1.1 CHECKS PASSED.")
+    print("\nALL GOBOT CONTROL SDK M1.1 + M1.2 CHECKS PASSED.")
     return 0
 
 

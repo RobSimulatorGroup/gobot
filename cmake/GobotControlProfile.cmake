@@ -177,6 +177,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
             -ffp-contract=off
             -fno-fast-math
             -fno-unsafe-math-optimizations
+            -fno-exceptions
             -Wall
             -Wextra
             -Wpedantic
@@ -244,8 +245,10 @@ if(GOBOT_CONTROL_IS_SHARED)
         endif()
     endif()
 else()
-    if(UNIX AND NOT APPLE)
-        target_link_libraries(gobot PRIVATE m)
+    if(APPLE)
+        target_link_libraries(gobot PRIVATE c++)
+    elseif(UNIX)
+        target_link_libraries(gobot PRIVATE stdc++ m)
     endif()
 endif()
 

@@ -1,0 +1,13 @@
+# Independent downstream Cargo workspace consumer (M1.2 verification fixture).
+#
+# During verification (`scripts/verify_control_sdk.py`), this directory is copied
+# outside Gobot's repository tree and pointed at `<gobot-repo>/bindings/rust`
+# via path dependency, simulating ABLE Studio's future `3rdparty/gobot/bindings/rust`
+# submodule layout (including pure-Rust core crate isolation).
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/pure_core",
+    "crates/robot_adapter",
+]

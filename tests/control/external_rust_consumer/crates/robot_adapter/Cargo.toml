@@ -1,0 +1,14 @@
+[package]
+name = "robot_adapter"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+shared = ["gobot/shared"]
+
+[dependencies]
+pure_core = { path = "../pure_core" }
+# Rewritten to the absolute `<gobot-repo>/bindings/rust` path when copied outside Gobot.
+gobot = { path = "../../../../../bindings/rust" }

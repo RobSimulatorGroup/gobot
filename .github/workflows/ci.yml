@@ -29,8 +29,11 @@ jobs:
     - name: Get Ninja
       uses: seanmiddleditch/gha-setup-ninja@v3
 
-    - name: Verify standalone control SDK (static + shared + external consumer)
-      run: python3 scripts/verify_control_sdk.py --generator Ninja --build-type Release
+    - name: Verify standalone control SDK (static + shared + C/C++/Rust external consumers)
+      run: |
+        rustc --version
+        cargo --version
+        python3 scripts/verify_control_sdk.py --generator Ninja --build-type Release --require-rust
 
   build-and-test:
     name: Build and Test
