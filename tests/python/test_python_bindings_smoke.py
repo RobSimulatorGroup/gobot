@@ -828,6 +828,76 @@ def main():
         assert instantiated_robot.source_path == "res://robot.xml"
         context.clear_scene()
 
+    # S1.2: importing an external MJCF stages meshes into res://assets/, clears external source_path,
+    # and the resulting .jscn loads and compiles after the external MJCF directory is deleted.
+    with TemporaryDirectory() as ext_src_dir, TemporaryDirectory() as standalone_proj:
+        ext_mesh_dir = os.path.join(ext_src_dir, "meshes")
+        os.makedirs(ext_mesh_dir, exist_ok=True)
+        with open(os.path.join(ext_mesh_dir, "link.obj"), "w", encoding="utf-8") as mf:
+            mf.write("v 0 0 0\nv 0.1 0 0\nv 0 0.1 0\nv 0 0 0.1\nf 1 3 2\nf 1 2 4\nf 2 3 4\nf 3 1 4\n")
+        ext_xml = os.path.join(ext_src_dir, "ext_robot.xml")
+        with open(ext_xml, "w", encoding="utf-8") as xf:
+            xf.write(
+                """
+                <mujoco model="ext_robot">
+                  <compiler angle="radian" meshdir="meshes"/>
+                  <asset><mesh name="link_mesh" file="link.obj"/></asset>
+                  <worldbody>
+                    <body name="base_link" pos="0 0 0.4" gravcomp="1">
+                      <inertial pos="0 0 0" mass="1.5" diaginertia="0.01 0.01 0.01"/>
+                      <geom name="base_vis" type="mesh" mesh="link_mesh" contype="0" conaffinity="0" group="2" rgba="0.3 0.4 0.5 1"/>
+                      <geom name="base_pad" type="cylinder" size="0.03 0.04" group="2" rgba="0.2 0.2 0.2 1"/>
+                      <site name="tcp_site" pos="0 0 -0.05"/>
+                    </body>
+                  </worldbody>
+                </mujoco>
+                """.strip()
+            )
+        context.set_project_path(standalone_proj)
+        gobot.import_mjcf_scene(ext_xml, "res://ext_robot.jscn", name="ext_robot")
+        assert os.path.isfile(os.path.join(standalone_proj, "assets", "ext_robot", "link.obj"))
+        # Delete the original external XML and mesh directory completely.
+        import shutil
+        shutil.rmtree(ext_src_dir)
+        assert not os.path.exists(ext_xml)
+        with open(os.path.join(standalone_proj, "ext_robot.jscn"), encoding="utf-8") as sf:
+            ext_scene_text = sf.read()
+        assert "res://assets/ext_robot/link.obj" in ext_scene_text
+        assert "ext_robot.xml" not in ext_scene_text
+
+        context.load_scene("res://ext_robot.jscn")
+        assert context.root.source_path == ""
+        base_link = context.root.find("base_link")
+        assert base_link is not None and abs(base_link.gravity_compensation - 1.0) < 1e-6
+        assert context.root.find("base_link/base_pad__visual") is not None
+        assert context.root.find("base_link/tcp_site") is not None
+        artifact = context.compile_scene_artifact(gobot.PhysicsBackendType.MuJoCoCpu)
+        assert artifact["dimensions"]["nbody"] >= 2
+        context.clear_scene()
+
+        # Verify generic cylinder/sphere/plane visual + collision helpers and Joint3D mimic properties.
+        cyl_vis = gobot.create_cylinder_visual("cyl_v", 0.02, 0.1, (0.0, 0.0, 0.0))
+        cyl_col = gobot.create_cylinder_collision("cyl_c", 0.02, 0.1, (0.0, 0.0, 0.0))
+        sph_vis = gobot.create_sphere_visual("sph_v", 0.03)
+        sph_col = gobot.create_sphere_collision("sph_c", 0.03)
+        pln_vis = gobot.create_plane_visual("pln_v", (4.0, 4.0))
+        pln_col = gobot.create_plane_collision("pln_c")
+        assert abs(float(cyl_vis.rotation_degrees[0]) - 90.0) < 1e-4
+        assert cyl_col.type_name == "CollisionShape3D"
+        assert sph_vis.type_name == "MeshInstance3D" and sph_col.type_name == "CollisionShape3D"
+        assert pln_vis.type_name == "MeshInstance3D" and pln_col.type_name == "CollisionShape3D"
+        test_joint = gobot.create_node("Joint3D", "follower")
+        test_joint.joint_reference_position = 0.25
+        test_joint.mimic_joint = "master"
+        test_joint.mimic_multiplier = -1.0
+        test_joint.mimic_offset = 0.1
+        test_joint.mimic_compliance = 1.6e-5
+        test_joint.mimic_damping_ratio = 1.0
+        test_joint.mimic_impedance = [0.95, 0.99, 0.001, 0.5, 2.0]
+        assert abs(test_joint.joint_reference_position - 0.25) < 1e-6
+        assert test_joint.mimic_joint == "master"
+        assert abs(test_joint.mimic_compliance - 1.6e-5) < 1e-8
+
     # P1.2f: Python set_transform / set_global_transform must author instance overrides,
     # support undo/redo, and survive disk save/reload; dangling literal strings colliding
     # with real ExtResource IDs must not be renumbered on re-save.

@@ -101,6 +101,22 @@ void RegisterManualRobotBindings(PyRobot3DClass& robot3d_class,
                               Link3D* link = handle.ResolveAs<Link3D>();
                               ExecuteSetNodeProperty(link, "inertia_diagonal", Variant(PythonToVector3(value)));
                           })
+            .def_property("inertia_off_diagonal",
+                          [](const PyLink3DHandle& handle) {
+                              return Vector3ToPython(handle.ResolveAs<Link3D>()->GetInertiaOffDiagonal());
+                          },
+                          [](PyLink3DHandle& handle, const py::handle& value) {
+                              Link3D* link = handle.ResolveAs<Link3D>();
+                              ExecuteSetNodeProperty(link, "inertia_off_diagonal", Variant(PythonToVector3(value)));
+                          })
+            .def_property("gravity_compensation",
+                          [](const PyLink3DHandle& handle) {
+                              return handle.ResolveAs<Link3D>()->GetGravityCompensation();
+                          },
+                          [](PyLink3DHandle& handle, RealType gravity_compensation) {
+                              Link3D* link = handle.ResolveAs<Link3D>();
+                              ExecuteSetNodeProperty(link, "gravity_compensation", Variant(gravity_compensation));
+                          })
             .def_property("role",
                           [](const PyLink3DHandle& handle) {
                               return handle.ResolveAs<Link3D>()->GetRole();
@@ -333,6 +349,79 @@ void RegisterManualRobotBindings(PyRobot3DClass& robot3d_class,
                           [](PyJoint3DHandle& handle, RealType initial_position) {
                               Joint3D* joint = handle.ResolveAs<Joint3D>();
                               ExecuteSetNodeProperty(joint, "initial_position", Variant(initial_position));
+                          })
+            .def_property("joint_reference_position",
+                          [](const PyJoint3DHandle& handle) {
+                              return handle.ResolveAs<Joint3D>()->GetJointReferencePosition();
+                          },
+                          [](PyJoint3DHandle& handle, RealType joint_reference_position) {
+                              Joint3D* joint = handle.ResolveAs<Joint3D>();
+                              ExecuteSetNodeProperty(
+                                      joint, "joint_reference_position", Variant(joint_reference_position));
+                          })
+            .def_property("mimic_joint",
+                          [](const PyJoint3DHandle& handle) {
+                              return handle.ResolveAs<Joint3D>()->GetMimicJoint();
+                          },
+                          [](PyJoint3DHandle& handle, const std::string& mimic_joint) {
+                              Joint3D* joint = handle.ResolveAs<Joint3D>();
+                              ExecuteSetNodeProperty(joint, "mimic_joint", Variant(mimic_joint));
+                          })
+            .def_property("mimic_multiplier",
+                          [](const PyJoint3DHandle& handle) {
+                              return handle.ResolveAs<Joint3D>()->GetMimicMultiplier();
+                          },
+                          [](PyJoint3DHandle& handle, RealType mimic_multiplier) {
+                              Joint3D* joint = handle.ResolveAs<Joint3D>();
+                              ExecuteSetNodeProperty(joint, "mimic_multiplier", Variant(mimic_multiplier));
+                          })
+            .def_property("mimic_offset",
+                          [](const PyJoint3DHandle& handle) {
+                              return handle.ResolveAs<Joint3D>()->GetMimicOffset();
+                          },
+                          [](PyJoint3DHandle& handle, RealType mimic_offset) {
+                              Joint3D* joint = handle.ResolveAs<Joint3D>();
+                              ExecuteSetNodeProperty(joint, "mimic_offset", Variant(mimic_offset));
+                          })
+            .def_property("mimic_stiffness",
+                          [](const PyJoint3DHandle& handle) {
+                              return handle.ResolveAs<Joint3D>()->GetMimicStiffness();
+                          },
+                          [](PyJoint3DHandle& handle, RealType mimic_stiffness) {
+                              Joint3D* joint = handle.ResolveAs<Joint3D>();
+                              ExecuteSetNodeProperty(joint, "mimic_stiffness", Variant(mimic_stiffness));
+                          })
+            .def_property("mimic_damping",
+                          [](const PyJoint3DHandle& handle) {
+                              return handle.ResolveAs<Joint3D>()->GetMimicDamping();
+                          },
+                          [](PyJoint3DHandle& handle, RealType mimic_damping) {
+                              Joint3D* joint = handle.ResolveAs<Joint3D>();
+                              ExecuteSetNodeProperty(joint, "mimic_damping", Variant(mimic_damping));
+                          })
+            .def_property("mimic_compliance",
+                          [](const PyJoint3DHandle& handle) {
+                              return handle.ResolveAs<Joint3D>()->GetMimicCompliance();
+                          },
+                          [](PyJoint3DHandle& handle, RealType mimic_compliance) {
+                              Joint3D* joint = handle.ResolveAs<Joint3D>();
+                              ExecuteSetNodeProperty(joint, "mimic_compliance", Variant(mimic_compliance));
+                          })
+            .def_property("mimic_damping_ratio",
+                          [](const PyJoint3DHandle& handle) {
+                              return handle.ResolveAs<Joint3D>()->GetMimicDampingRatio();
+                          },
+                          [](PyJoint3DHandle& handle, RealType mimic_damping_ratio) {
+                              Joint3D* joint = handle.ResolveAs<Joint3D>();
+                              ExecuteSetNodeProperty(joint, "mimic_damping_ratio", Variant(mimic_damping_ratio));
+                          })
+            .def_property("mimic_impedance",
+                          [](const PyJoint3DHandle& handle) {
+                              return handle.ResolveAs<Joint3D>()->GetMimicImpedance();
+                          },
+                          [](PyJoint3DHandle& handle, const std::vector<RealType>& mimic_impedance) {
+                              Joint3D* joint = handle.ResolveAs<Joint3D>();
+                              ExecuteSetNodeProperty(joint, "mimic_impedance", Variant(mimic_impedance));
                           })
             .def_property("drive_mode",
                           [](const PyJoint3DHandle& handle) {
