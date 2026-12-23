@@ -841,6 +841,51 @@ void RegisterManualAppContextBindings(py::module_& module) {
             py::arg("pad_name"),
             py::arg("reference_point_world") = py::none(),
             py::arg("environment_index") = 0)
+            .def("set_attachment_pad_observation_fault", [](EngineContext& context,
+                                                            const std::string& robot_name,
+                                                            const std::string& pad_name,
+                                                            bool faulted,
+                                                            const std::string& reason,
+                                                            std::size_t environment_index) {
+                SimulationServer* simulation = context.GetSimulationServer();
+                Ref<PhysicsWorld> world =
+                        simulation != nullptr ? simulation->GetWorld() : Ref<PhysicsWorld>{};
+                if (!world.IsValid()) {
+                    throw std::runtime_error("simulation world has not been built from a scene");
+                }
+                AttachmentWrenchInvalidReason parsed_reason =
+                        AttachmentWrenchInvalidReason::MissingEqualityRows;
+                if (reason == "none" || reason.empty()) {
+                    parsed_reason = AttachmentWrenchInvalidReason::None;
+                } else if (reason == "missing_equality_rows") {
+                    parsed_reason = AttachmentWrenchInvalidReason::MissingEqualityRows;
+                } else if (reason == "unexpected_row_count") {
+                    parsed_reason = AttachmentWrenchInvalidReason::UnexpectedRowCount;
+                } else if (reason == "non_finite_force") {
+                    parsed_reason = AttachmentWrenchInvalidReason::NonFiniteForce;
+                } else if (reason == "invalid_body_frame") {
+                    parsed_reason = AttachmentWrenchInvalidReason::InvalidBodyFrame;
+                } else if (reason == "invalid_body_id") {
+                    parsed_reason = AttachmentWrenchInvalidReason::InvalidBodyId;
+                } else {
+                    throw std::invalid_argument(
+                            "unknown observation fault reason: " + reason);
+                }
+                std::string error;
+                if (!world->SetAttachmentPadObservationFault(
+                            {robot_name, pad_name},
+                            faulted,
+                            parsed_reason,
+                            environment_index,
+                            &error)) {
+                    throw std::runtime_error(error.empty() ? world->GetLastError() : error);
+                }
+            },
+            py::arg("robot_name"),
+            py::arg("pad_name"),
+            py::arg("faulted"),
+            py::arg("reason") = "missing_equality_rows",
+            py::arg("environment_index") = 0)
             .def("get_physics_debug_settings", [](EngineContext& context) {
                 SimulationServer* simulation = context.GetSimulationServer();
                 if (simulation == nullptr) {

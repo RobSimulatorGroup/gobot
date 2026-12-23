@@ -192,6 +192,12 @@ public:
             const std::optional<Vector3d>& reference_point_world = std::nullopt,
             std::size_t environment_index = 0) const;
 
+    bool SetAttachmentPadObservationFault(
+            const AttachmentPadRef& pad,
+            bool faulted,
+            AttachmentWrenchInvalidReason reason = AttachmentWrenchInvalidReason::MissingEqualityRows,
+            std::size_t environment_index = 0);
+
     bool SetRobotJointPositionTargetsFromNormalizedAction(const std::string& robot_name,
                                                           const std::vector<RealType>& action);
 

@@ -332,3 +332,79 @@ def test_attachment_pad_connect_unobservable_moments_python():
         assert w["twist_moment_nm"] == 0.0
         assert w["total_torque_at_ref_world"] == [0.0, 0.0, 0.0]
         assert abs(w["lever_arm_torque_world"][1]) > 0.1
+
+
+def test_attachment_pad_overload_and_invalid_observation_python():
+    infos = gobot.backend_infos()
+    if not any(info["name"] == "MuJoCo CPU" and info["available"] for info in infos):
+        pytest.skip("MuJoCo CPU backend unavailable")
+
+    with TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        root = gobot.create_node("Node3D", "world")
+
+        gantry = gobot.create_node("Robot3D", "gantry")
+        gantry.position = (0.0, 0.0, 1.0)
+        tool = gobot.create_node("Link3D", "tool_link")
+        tool.has_inertial = True
+        tool.mass = 2.0
+        tool.inertia_diagonal = (0.02, 0.02, 0.02)
+
+        pad = gobot.create_node("AttachmentPad3D", "vac_pad")
+        pad.mechanism = gobot.AttachmentPadMechanism.Vacuum
+        pad.constraint_type = gobot.AttachmentPadConstraintType.Weld
+        pad.pad_normal = (0.0, 0.0, -1.0)
+        pad.contact_point_offsets = [(0.0, 0.0, 0.0)]
+        pad.engagement_distance = 0.02
+        pad.max_normal_tension_n = 12.0
+        pad.overload_break_time_s = 0.04
+        tool.add_child(pad)
+
+        gantry.add_child(tool)
+        root.add_child(gantry)
+
+        box = gobot.create_node("RigidBody3D", "payload")
+        box.position = (0.0, 0.0, 0.935)
+        box.mass = 2.0  # ~19.62 N > 12.0 N limit
+        box.inertia_diagonal = (0.015, 0.015, 0.015)
+        box.add_child(gobot.create_box_collision("box_shape", (0.20, 0.20, 0.12)))
+        root.add_child(box)
+
+        scene_path = tmpdir / "pad_overload.jscn"
+        gobot.save_scene(root, str(scene_path))
+
+        ctx = gobot.app.create_context()
+        ctx.set_project_path(str(tmpdir))
+        ctx.load_scene("res://pad_overload.jscn")
+        ctx.fixed_time_step = 0.002
+        ctx.build_world(gobot.PhysicsBackendType.MuJoCoCpu)
+
+        # Faulted unattached pad blocks new attachment with invalid_observation.
+        ctx.set_attachment_pad_observation_fault("gantry", "vac_pad", True, "non_finite_force")
+        q_fault = ctx.query_attachment_pad_engagement("gantry", "vac_pad")
+        assert not q_fault["eligible"]
+        assert q_fault["reject_reason"] == "invalid_observation"
+        with pytest.raises(RuntimeError):
+            ctx.attach_attachment_pad("gantry", "vac_pad")
+
+        # Clear fault -> attach -> inject fault mid-carry -> payload stays suspended (no auto-release)!
+        ctx.set_attachment_pad_observation_fault("gantry", "vac_pad", False)
+        ctx.attach_attachment_pad("gantry", "vac_pad")
+        ctx.step(5)
+        ctx.set_attachment_pad_observation_fault("gantry", "vac_pad", True, "missing_equality_rows")
+        ctx.step(60)  # 0.12 s = 3x break_time
+
+        pad_faulted = ctx.get_attachment_pads()[0]
+        assert pad_faulted["attached"] is True
+        assert pad_faulted["overload"]["status"] == "invalid_observation"
+        assert pad_faulted["overload"]["overload_break_count"] == 0
+        assert pad_faulted["wrench"]["wrench_validity"] == "invalid"
+
+        # Clear fault -> sustained valid overload physically releases payload at 0.04 s!
+        ctx.set_attachment_pad_observation_fault("gantry", "vac_pad", False)
+        ctx.step(25)
+        pad_broken = ctx.get_attachment_pads()[0]
+        assert pad_broken["attached"] is False
+        assert pad_broken["overload"]["status"] == "broken_overload"
+        assert pad_broken["overload"]["normal_tension_exceeded"] is True
+        assert pad_broken["overload"]["overload_break_count"] == 1

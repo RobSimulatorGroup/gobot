@@ -775,6 +775,23 @@ py::dict AttachmentPadWrenchToPythonDict(const AttachmentPadWrench& wrench) {
     return out;
 }
 
+py::dict AttachmentPadOverloadStateToPythonDict(const AttachmentPadOverloadState& overload) {
+    py::dict out;
+    out["status"] = AttachmentPadLoadStatusToString(overload.status);
+    out["overload_elapsed_s"] = overload.overload_elapsed_s;
+    out["overload_break_time_s"] = overload.overload_break_time_s;
+    out["normal_tension_exceeded"] = overload.normal_tension_exceeded;
+    out["tangential_shear_exceeded"] = overload.tangential_shear_exceeded;
+    out["peel_moment_exceeded"] = overload.peel_moment_exceeded;
+    out["twist_moment_exceeded"] = overload.twist_moment_exceeded;
+    out["overload_break_count"] = overload.overload_break_count;
+    out["last_overload_break_time_s"] = overload.last_overload_break_time_s;
+    out["observation_fault_active"] = overload.observation_fault_active;
+    out["observation_fault_reason"] =
+            AttachmentWrenchInvalidReasonToString(overload.observation_fault_reason);
+    return out;
+}
+
 py::dict AttachmentPadStateToPythonDict(const AttachmentPadState& state) {
     py::dict out;
     out["robot_name"] = state.pad.robot_name;
@@ -793,6 +810,7 @@ py::dict AttachmentPadStateToPythonDict(const AttachmentPadState& state) {
     out["attached_body"] = state.attached ? py::object(std::move(attached_body)) : py::none();
     out["attached_at_time_s"] = state.attached_at_time_s;
     out["wrench"] = AttachmentPadWrenchToPythonDict(state.wrench);
+    out["overload"] = AttachmentPadOverloadStateToPythonDict(state.overload);
     return out;
 }
 

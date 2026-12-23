@@ -306,6 +306,7 @@ enum class AttachmentPadRejectReason : std::uint8_t {
     TargetFilterMismatch = 12,
     SlotPoolExhausted = 13,
     AttachmentCreateFailed = 14,
+    InvalidObservation = 15,
 };
 
 inline constexpr const char* AttachmentPadRejectReasonToString(
@@ -341,6 +342,8 @@ inline constexpr const char* AttachmentPadRejectReasonToString(
             return "slot_pool_exhausted";
         case AttachmentPadRejectReason::AttachmentCreateFailed:
             return "attachment_create_failed";
+        case AttachmentPadRejectReason::InvalidObservation:
+            return "invalid_observation";
     }
     return "unknown";
 }
@@ -641,6 +644,177 @@ inline AttachmentPadWrench DecomposeAttachmentPadWrench(
     return out;
 }
 
+enum class AttachmentPadLoadStatus : std::uint8_t {
+    Unattached = 0,
+    PendingFirstStep = 1,
+    Normal = 2,
+    OverloadedPendingBreak = 3,
+    BrokenOverload = 4,
+    InvalidObservation = 5,
+};
+
+inline constexpr const char* AttachmentPadLoadStatusToString(
+        AttachmentPadLoadStatus status) noexcept {
+    switch (status) {
+        case AttachmentPadLoadStatus::Unattached:
+            return "unattached";
+        case AttachmentPadLoadStatus::PendingFirstStep:
+            return "pending_first_step";
+        case AttachmentPadLoadStatus::Normal:
+            return "normal";
+        case AttachmentPadLoadStatus::OverloadedPendingBreak:
+            return "overloaded_pending_break";
+        case AttachmentPadLoadStatus::BrokenOverload:
+            return "broken_overload";
+        case AttachmentPadLoadStatus::InvalidObservation:
+            return "invalid_observation";
+    }
+    return "unknown";
+}
+
+struct AttachmentPadOverloadLimits {
+    double max_normal_tension_n{80.0};
+    double max_tangential_shear_n{40.0};
+    double max_peel_moment_nm{4.0};
+    double max_twist_moment_nm{4.0};
+    double overload_break_time_s{0.05};
+};
+
+struct AttachmentPadOverloadState {
+    AttachmentPadLoadStatus status{AttachmentPadLoadStatus::Unattached};
+    double overload_elapsed_s{0.0};
+    double overload_break_time_s{0.05};
+    bool normal_tension_exceeded{false};
+    bool tangential_shear_exceeded{false};
+    bool peel_moment_exceeded{false};
+    bool twist_moment_exceeded{false};
+    std::uint64_t overload_break_count{0};
+    double last_overload_break_time_s{0.0};
+    bool observation_fault_active{false};
+    AttachmentWrenchInvalidReason observation_fault_reason{AttachmentWrenchInvalidReason::None};
+};
+
+// Evaluates one physics simulation step of duration sim_dt_s (strictly simulation time, never
+// wall-clock / render frame time) for an AttachmentPad3D.
+// Returns true iff sustained valid overload reached overload_break_time_s on this step and the
+// underlying dynamic attachment MUST be physically released.
+//
+// Fail-closed invariants:
+//   - Invalid observation (wrench_validity != Valid, NaN/Inf/negative sim_dt_s, invalid limits,
+//     or observation_fault_active) transitions status to InvalidObservation, resets
+//     overload_elapsed_s & component flags, and ALWAYS returns false (never auto-releases an
+//     already-attached/suspended payload).
+//   - Connect constraints (rotational_moments_observable == false) evaluate observable linear
+//     limits only and never trigger peel or twist overload.
+//   - Paused simulation (sim_dt_s == 0.0) never advances overload_elapsed_s and never breaks.
+inline bool EvaluateAttachmentPadOverloadStep(
+        bool attached,
+        const AttachmentPadWrench& wrench,
+        const AttachmentPadOverloadLimits& limits,
+        double sim_dt_s,
+        double current_sim_time_s,
+        AttachmentPadOverloadState& state) noexcept {
+    const auto clear_exceeded = [&]() noexcept {
+        state.normal_tension_exceeded = false;
+        state.tangential_shear_exceeded = false;
+        state.peel_moment_exceeded = false;
+        state.twist_moment_exceeded = false;
+    };
+
+    const bool break_time_valid =
+            std::isfinite(limits.overload_break_time_s) && limits.overload_break_time_s >= 0.0;
+    state.overload_break_time_s = break_time_valid ? limits.overload_break_time_s : 0.0;
+
+    if (!attached) {
+        if (state.observation_fault_active ||
+            wrench.wrench_validity == AttachmentWrenchValidity::Invalid) {
+            state.status = AttachmentPadLoadStatus::InvalidObservation;
+            state.overload_elapsed_s = 0.0;
+            clear_exceeded();
+        } else if (state.status != AttachmentPadLoadStatus::BrokenOverload) {
+            state.status = AttachmentPadLoadStatus::Unattached;
+            state.overload_elapsed_s = 0.0;
+            clear_exceeded();
+        }
+        return false;
+    }
+
+    if (state.observation_fault_active) {
+        state.status = AttachmentPadLoadStatus::InvalidObservation;
+        state.overload_elapsed_s = 0.0;
+        clear_exceeded();
+        return false;
+    }
+
+    if (wrench.wrench_validity == AttachmentWrenchValidity::PendingFirstStep) {
+        state.status = AttachmentPadLoadStatus::PendingFirstStep;
+        state.overload_elapsed_s = 0.0;
+        clear_exceeded();
+        return false;
+    }
+
+    const bool limits_valid =
+            break_time_valid &&
+            std::isfinite(limits.max_normal_tension_n) && limits.max_normal_tension_n > 0.0 &&
+            std::isfinite(limits.max_tangential_shear_n) && limits.max_tangential_shear_n > 0.0 &&
+            std::isfinite(limits.max_peel_moment_nm) && limits.max_peel_moment_nm > 0.0 &&
+            std::isfinite(limits.max_twist_moment_nm) && limits.max_twist_moment_nm > 0.0;
+    const bool wrench_valid =
+            wrench.wrench_validity == AttachmentWrenchValidity::Valid &&
+            wrench.linear_forces_observable &&
+            std::isfinite(wrench.normal_tension_n) &&
+            std::isfinite(wrench.tangential_shear_n) &&
+            (!wrench.rotational_moments_observable ||
+             (std::isfinite(wrench.peel_moment_nm) && std::isfinite(wrench.twist_moment_nm)));
+    const bool dt_valid = std::isfinite(sim_dt_s) && sim_dt_s >= 0.0;
+
+    if (!limits_valid || !wrench_valid || !dt_valid) {
+        state.status = AttachmentPadLoadStatus::InvalidObservation;
+        state.overload_elapsed_s = 0.0;
+        clear_exceeded();
+        return false;
+    }
+
+    state.normal_tension_exceeded = wrench.normal_tension_n > limits.max_normal_tension_n;
+    state.tangential_shear_exceeded = wrench.tangential_shear_n > limits.max_tangential_shear_n;
+    state.peel_moment_exceeded =
+            wrench.rotational_moments_observable &&
+            (wrench.peel_moment_nm > limits.max_peel_moment_nm);
+    state.twist_moment_exceeded =
+            wrench.rotational_moments_observable &&
+            (wrench.twist_moment_nm > limits.max_twist_moment_nm);
+
+    const bool any_exceeded =
+            state.normal_tension_exceeded ||
+            state.tangential_shear_exceeded ||
+            state.peel_moment_exceeded ||
+            state.twist_moment_exceeded;
+
+    if (!any_exceeded) {
+        state.overload_elapsed_s = 0.0;
+        state.status = AttachmentPadLoadStatus::Normal;
+        return false;
+    }
+
+    if (sim_dt_s == 0.0) {
+        state.status = AttachmentPadLoadStatus::OverloadedPendingBreak;
+        return false;
+    }
+
+    state.overload_elapsed_s += sim_dt_s;
+    const double sim_time_eps = std::max(1.0e-12, 1.0e-6 * limits.overload_break_time_s);
+    if (state.overload_elapsed_s + sim_time_eps >= limits.overload_break_time_s) {
+        state.status = AttachmentPadLoadStatus::BrokenOverload;
+        state.overload_break_count += 1;
+        state.last_overload_break_time_s =
+                std::isfinite(current_sim_time_s) ? current_sim_time_s : 0.0;
+        return true;
+    }
+
+    state.status = AttachmentPadLoadStatus::OverloadedPendingBreak;
+    return false;
+}
+
 struct AttachmentPadState {
     AttachmentPadRef pad;
     std::string host_link_name;
@@ -652,6 +826,7 @@ struct AttachmentPadState {
     DynamicAttachmentBodyRef attached_body;
     double attached_at_time_s{0.0};
     AttachmentPadWrench wrench;
+    AttachmentPadOverloadState overload;
 };
 
 struct MuJoCoSolverSettings {
@@ -1432,6 +1607,7 @@ struct PhysicsAttachmentPadCheckpointEntry {
     Vector3d last_pad_origin_world{Vector3d::Zero()};
     Eigen::Matrix3d last_pad_rotation_world{Eigen::Matrix3d::Identity()};
     AttachmentPadWrench wrench;
+    AttachmentPadOverloadState overload;
 };
 
 class GOBOT_EXPORT PhysicsRuntimeCheckpoint : public RefCounted {

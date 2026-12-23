@@ -2251,6 +2251,10 @@ void MuJoCoPhysicsWorld::InitializeAttachmentPadStatesForEnvironment(std::size_t
         for (std::size_t p = 0; p < attachment_pad_bindings_.size(); ++p) {
             pad_slots[p].wrench.constraint_type = attachment_pad_bindings_[p].constraint_type;
             pad_slots[p].wrench.wrench_validity = AttachmentWrenchValidity::Unattached;
+            pad_slots[p].overload = {};
+            pad_slots[p].overload.status = AttachmentPadLoadStatus::Unattached;
+            pad_slots[p].overload.overload_break_time_s =
+                    attachment_pad_bindings_[p].overload_limits.overload_break_time_s;
         }
     }
     PhysicsSceneState& state = EnvironmentState(environment_index);
@@ -2272,10 +2276,14 @@ void MuJoCoPhysicsWorld::InitializeAttachmentPadStatesForEnvironment(std::size_t
         pub.wrench = {};
         pub.wrench.constraint_type = binding.constraint_type;
         pub.wrench.wrench_validity = AttachmentWrenchValidity::Unattached;
+        pub.overload = {};
+        pub.overload.status = AttachmentPadLoadStatus::Unattached;
+        pub.overload.overload_break_time_s = binding.overload_limits.overload_break_time_s;
     }
 }
 
-void MuJoCoPhysicsWorld::UpdateAttachmentPadWrenchesAfterStep(std::size_t environment_index) {
+void MuJoCoPhysicsWorld::EvaluateAttachmentPadsAfterStep(std::size_t environment_index,
+                                                         double sim_dt_s) {
     if (attachment_pad_bindings_.empty() ||
         !batch_runtime_ ||
         environment_index >= env_attachment_pads_.size() ||
@@ -2288,7 +2296,7 @@ void MuJoCoPhysicsWorld::UpdateAttachmentPadWrenchesAfterStep(std::size_t enviro
         return;
     }
     auto& pad_slots = env_attachment_pads_[environment_index];
-    const auto& dyn_slots = env_dynamic_attachments_[environment_index];
+    auto& dyn_slots = env_dynamic_attachments_[environment_index];
     const auto& cached = batch_runtime_->DynamicEqualityWrenches(static_cast<int>(environment_index));
     const double current_time_s = static_cast<double>(data->time);
 
@@ -2328,7 +2336,19 @@ void MuJoCoPhysicsWorld::UpdateAttachmentPadWrenchesAfterStep(std::size_t enviro
 
         if (!runtime_pad.attached) {
             runtime_pad.has_measured_pad_frame = false;
-            if (frame_ok) {
+            if (runtime_pad.overload.observation_fault_active) {
+                runtime_pad.wrench = DecomposeAttachmentPadWrench(
+                        binding.constraint_type,
+                        AttachmentWrenchValidity::Invalid,
+                        runtime_pad.overload.observation_fault_reason,
+                        current_time_s,
+                        frame_ok ? pad_origin_world : Vector3d::Zero(),
+                        frame_ok ? pad_rot_world : Eigen::Matrix3d::Identity(),
+                        binding.pad_normal_local,
+                        Vector3d::Zero(),
+                        Vector3d::Zero(),
+                        Vector3d::Zero());
+            } else if (frame_ok) {
                 runtime_pad.wrench = DecomposeAttachmentPadWrench(
                         binding.constraint_type,
                         AttachmentWrenchValidity::Unattached,
@@ -2347,11 +2367,18 @@ void MuJoCoPhysicsWorld::UpdateAttachmentPadWrenchesAfterStep(std::size_t enviro
                 runtime_pad.wrench.invalid_reason = AttachmentWrenchInvalidReason::InvalidBodyFrame;
                 runtime_pad.wrench.measured_time_s = current_time_s;
             }
+            EvaluateAttachmentPadOverloadStep(
+                    false,
+                    runtime_pad.wrench,
+                    binding.overload_limits,
+                    sim_dt_s,
+                    current_time_s,
+                    runtime_pad.overload);
             continue;
         }
 
         const std::uint32_t slot = runtime_pad.active_handle.slot;
-        const MuJoCoDynamicAttachmentSlot& dyn_slot = dyn_slots[slot];
+        MuJoCoDynamicAttachmentSlot& dyn_slot = dyn_slots[slot];
         if (slot >= cached.size()) {
             runtime_pad.has_measured_pad_frame = false;
             runtime_pad.wrench = {};
@@ -2359,8 +2386,16 @@ void MuJoCoPhysicsWorld::UpdateAttachmentPadWrenchesAfterStep(std::size_t enviro
             runtime_pad.wrench.wrench_validity = AttachmentWrenchValidity::Invalid;
             runtime_pad.wrench.invalid_reason = AttachmentWrenchInvalidReason::MissingEqualityRows;
             runtime_pad.wrench.measured_time_s = current_time_s;
+            EvaluateAttachmentPadOverloadStep(
+                    true,
+                    runtime_pad.wrench,
+                    binding.overload_limits,
+                    sim_dt_s,
+                    current_time_s,
+                    runtime_pad.overload);
             continue;
         }
+
         const auto& w = cached[slot];
         if (!frame_ok) {
             runtime_pad.has_measured_pad_frame = false;
@@ -2369,15 +2404,32 @@ void MuJoCoPhysicsWorld::UpdateAttachmentPadWrenchesAfterStep(std::size_t enviro
             runtime_pad.wrench.wrench_validity = AttachmentWrenchValidity::Invalid;
             runtime_pad.wrench.invalid_reason = AttachmentWrenchInvalidReason::InvalidBodyFrame;
             runtime_pad.wrench.measured_time_s = w.measured_time_s;
+            EvaluateAttachmentPadOverloadStep(
+                    true,
+                    runtime_pad.wrench,
+                    binding.overload_limits,
+                    sim_dt_s,
+                    current_time_s,
+                    runtime_pad.overload);
             continue;
         }
 
         runtime_pad.has_measured_pad_frame = true;
         runtime_pad.last_pad_origin_world = pad_origin_world;
         runtime_pad.last_pad_rotation_world = pad_rot_world;
-        const AttachmentWrenchValidity source_validity =
+
+        AttachmentWrenchValidity source_validity =
                 w.valid ? AttachmentWrenchValidity::Valid : AttachmentWrenchValidity::Invalid;
-        const auto source_reason = static_cast<AttachmentWrenchInvalidReason>(w.invalid_reason);
+        AttachmentWrenchInvalidReason source_reason =
+                static_cast<AttachmentWrenchInvalidReason>(w.invalid_reason);
+        if (runtime_pad.overload.observation_fault_active) {
+            source_validity = AttachmentWrenchValidity::Invalid;
+            source_reason = runtime_pad.overload.observation_fault_reason !=
+                                            AttachmentWrenchInvalidReason::None
+                                    ? runtime_pad.overload.observation_fault_reason
+                                    : AttachmentWrenchInvalidReason::MissingEqualityRows;
+        }
+
         runtime_pad.wrench = DecomposeAttachmentPadWrench(
                 dyn_slot.type,
                 source_validity,
@@ -2389,6 +2441,48 @@ void MuJoCoPhysicsWorld::UpdateAttachmentPadWrenchesAfterStep(std::size_t enviro
                 Vector3d(w.anchor_a_world[0], w.anchor_a_world[1], w.anchor_a_world[2]),
                 Vector3d(w.force_world[0], w.force_world[1], w.force_world[2]),
                 Vector3d(w.torque_world[0], w.torque_world[1], w.torque_world[2]));
+
+        const bool should_break = EvaluateAttachmentPadOverloadStep(
+                true,
+                runtime_pad.wrench,
+                binding.overload_limits,
+                sim_dt_s,
+                current_time_s,
+                runtime_pad.overload);
+
+        if (should_break) {
+            // Physically release the underlying MuJoCo equality constraint in-place (zero alloc).
+            ResetDynamicAttachmentSlotInMuJoCo(environment_index, slot);
+            dyn_slot.active = false;
+            dyn_slot.pending_first_step = false;
+            dyn_slot.handle = {};
+            dyn_slot.body_a_id = -1;
+            dyn_slot.body_b_id = -1;
+            dyn_slot.attachment_id.clear();
+            dyn_slot.body_a.robot_name.clear();
+            dyn_slot.body_a.link_name.clear();
+            dyn_slot.body_b.robot_name.clear();
+            dyn_slot.body_b.link_name.clear();
+            dyn_slot.attached_at_time_s = 0.0;
+
+            runtime_pad.attached = false;
+            runtime_pad.active_handle = {};
+            runtime_pad.attached_body.robot_name.clear();
+            runtime_pad.attached_body.link_name.clear();
+            runtime_pad.attached_at_time_s = 0.0;
+            runtime_pad.has_measured_pad_frame = false;
+            runtime_pad.wrench = DecomposeAttachmentPadWrench(
+                    binding.constraint_type,
+                    AttachmentWrenchValidity::Unattached,
+                    AttachmentWrenchInvalidReason::None,
+                    current_time_s,
+                    pad_origin_world,
+                    pad_rot_world,
+                    binding.pad_normal_local,
+                    Vector3d::Zero(),
+                    Vector3d::Zero(),
+                    Vector3d::Zero());
+        }
     }
 }
 
@@ -2441,15 +2535,29 @@ void MuJoCoPhysicsWorld::SyncAttachmentPadStatesFromMuJoCo(std::size_t environme
             runtime_pad.has_measured_pad_frame = false;
             Vector3d pad_origin_world = Vector3d::Zero();
             Eigen::Matrix3d pad_rot_world = Eigen::Matrix3d::Identity();
-            if (ReadMuJoCoPadWorldFrame(model,
-                                        data,
-                                        binding.host_body_id,
-                                        binding.pad_in_link_position,
-                                        binding.pad_in_link_rotation,
-                                        binding.pad_normal_local,
-                                        &pad_origin_world,
-                                        &pad_rot_world,
-                                        nullptr)) {
+            const bool frame_ok = ReadMuJoCoPadWorldFrame(
+                    model,
+                    data,
+                    binding.host_body_id,
+                    binding.pad_in_link_position,
+                    binding.pad_in_link_rotation,
+                    binding.pad_normal_local,
+                    &pad_origin_world,
+                    &pad_rot_world,
+                    nullptr);
+            if (runtime_pad.overload.observation_fault_active) {
+                runtime_pad.wrench = DecomposeAttachmentPadWrench(
+                        binding.constraint_type,
+                        AttachmentWrenchValidity::Invalid,
+                        runtime_pad.overload.observation_fault_reason,
+                        current_time_s,
+                        frame_ok ? pad_origin_world : Vector3d::Zero(),
+                        frame_ok ? pad_rot_world : Eigen::Matrix3d::Identity(),
+                        binding.pad_normal_local,
+                        Vector3d::Zero(),
+                        Vector3d::Zero(),
+                        Vector3d::Zero());
+            } else if (frame_ok) {
                 runtime_pad.wrench = DecomposeAttachmentPadWrench(
                         binding.constraint_type,
                         AttachmentWrenchValidity::Unattached,
@@ -2468,7 +2576,18 @@ void MuJoCoPhysicsWorld::SyncAttachmentPadStatesFromMuJoCo(std::size_t environme
                 runtime_pad.wrench.invalid_reason = AttachmentWrenchInvalidReason::InvalidBodyFrame;
                 runtime_pad.wrench.measured_time_s = current_time_s;
             }
+            if (runtime_pad.overload.observation_fault_active || !frame_ok) {
+                runtime_pad.overload.status = AttachmentPadLoadStatus::InvalidObservation;
+                runtime_pad.overload.overload_elapsed_s = 0.0;
+                runtime_pad.overload.normal_tension_exceeded = false;
+                runtime_pad.overload.tangential_shear_exceeded = false;
+                runtime_pad.overload.peel_moment_exceeded = false;
+                runtime_pad.overload.twist_moment_exceeded = false;
+            } else if (runtime_pad.overload.status != AttachmentPadLoadStatus::BrokenOverload) {
+                runtime_pad.overload.status = AttachmentPadLoadStatus::Unattached;
+            }
             pub.wrench = runtime_pad.wrench;
+            pub.overload = runtime_pad.overload;
             continue;
         }
 
@@ -2482,15 +2601,30 @@ void MuJoCoPhysicsWorld::SyncAttachmentPadStatesFromMuJoCo(std::size_t environme
                     slot < state.dynamic_attachments.size()
                             ? state.dynamic_attachments[slot].anchor_a_world
                             : Vector3d::Zero();
-            if (ReadMuJoCoPadWorldFrame(model,
-                                        data,
-                                        binding.host_body_id,
-                                        binding.pad_in_link_position,
-                                        binding.pad_in_link_rotation,
-                                        binding.pad_normal_local,
-                                        &pad_origin_world,
-                                        &pad_rot_world,
-                                        nullptr)) {
+            const bool frame_ok = ReadMuJoCoPadWorldFrame(
+                    model,
+                    data,
+                    binding.host_body_id,
+                    binding.pad_in_link_position,
+                    binding.pad_in_link_rotation,
+                    binding.pad_normal_local,
+                    &pad_origin_world,
+                    &pad_rot_world,
+                    nullptr);
+            if (runtime_pad.overload.observation_fault_active) {
+                runtime_pad.wrench = DecomposeAttachmentPadWrench(
+                        dyn_slot.type,
+                        AttachmentWrenchValidity::Invalid,
+                        runtime_pad.overload.observation_fault_reason,
+                        current_time_s,
+                        frame_ok ? pad_origin_world : Vector3d::Zero(),
+                        frame_ok ? pad_rot_world : Eigen::Matrix3d::Identity(),
+                        binding.pad_normal_local,
+                        anchor_a_world,
+                        Vector3d::Zero(),
+                        Vector3d::Zero());
+                runtime_pad.overload.status = AttachmentPadLoadStatus::InvalidObservation;
+            } else if (frame_ok) {
                 runtime_pad.wrench = DecomposeAttachmentPadWrench(
                         dyn_slot.type,
                         AttachmentWrenchValidity::PendingFirstStep,
@@ -2502,12 +2636,14 @@ void MuJoCoPhysicsWorld::SyncAttachmentPadStatesFromMuJoCo(std::size_t environme
                         anchor_a_world,
                         Vector3d::Zero(),
                         Vector3d::Zero());
+                runtime_pad.overload.status = AttachmentPadLoadStatus::PendingFirstStep;
             } else {
                 runtime_pad.wrench = {};
                 runtime_pad.wrench.constraint_type = dyn_slot.type;
                 runtime_pad.wrench.wrench_validity = AttachmentWrenchValidity::Invalid;
                 runtime_pad.wrench.invalid_reason = AttachmentWrenchInvalidReason::InvalidBodyFrame;
                 runtime_pad.wrench.measured_time_s = current_time_s;
+                runtime_pad.overload.status = AttachmentPadLoadStatus::InvalidObservation;
             }
         } else if (!runtime_pad.has_measured_pad_frame &&
                    slot < state.dynamic_attachments.size()) {
@@ -2526,10 +2662,18 @@ void MuJoCoPhysicsWorld::SyncAttachmentPadStatesFromMuJoCo(std::size_t environme
                 runtime_pad.has_measured_pad_frame = true;
                 runtime_pad.last_pad_origin_world = pad_origin_world;
                 runtime_pad.last_pad_rotation_world = pad_rot_world;
+                const AttachmentWrenchValidity eff_validity =
+                        runtime_pad.overload.observation_fault_active
+                                ? AttachmentWrenchValidity::Invalid
+                                : dyn_pub.wrench_validity;
+                const AttachmentWrenchInvalidReason eff_reason =
+                        runtime_pad.overload.observation_fault_active
+                                ? runtime_pad.overload.observation_fault_reason
+                                : dyn_pub.invalid_reason;
                 runtime_pad.wrench = DecomposeAttachmentPadWrench(
                         dyn_slot.type,
-                        dyn_pub.wrench_validity,
-                        dyn_pub.invalid_reason,
+                        eff_validity,
+                        eff_reason,
                         dyn_pub.measured_time_s,
                         pad_origin_world,
                         pad_rot_world,
@@ -2537,15 +2681,24 @@ void MuJoCoPhysicsWorld::SyncAttachmentPadStatesFromMuJoCo(std::size_t environme
                         dyn_pub.anchor_a_world,
                         dyn_pub.force_world,
                         dyn_pub.torque_world);
+                EvaluateAttachmentPadOverloadStep(
+                        true,
+                        runtime_pad.wrench,
+                        binding.overload_limits,
+                        0.0,
+                        current_time_s,
+                        runtime_pad.overload);
             } else {
                 runtime_pad.wrench = {};
                 runtime_pad.wrench.constraint_type = dyn_slot.type;
                 runtime_pad.wrench.wrench_validity = AttachmentWrenchValidity::Invalid;
                 runtime_pad.wrench.invalid_reason = AttachmentWrenchInvalidReason::InvalidBodyFrame;
                 runtime_pad.wrench.measured_time_s = dyn_pub.measured_time_s;
+                runtime_pad.overload.status = AttachmentPadLoadStatus::InvalidObservation;
             }
         }
         pub.wrench = runtime_pad.wrench;
+        pub.overload = runtime_pad.overload;
     }
 }
 
@@ -2572,7 +2725,23 @@ void MuJoCoPhysicsWorld::NotifyDynamicAttachmentReleasedOrCleared(
             runtime_pad.has_measured_pad_frame = false;
             runtime_pad.wrench = {};
             runtime_pad.wrench.constraint_type = binding.constraint_type;
-            runtime_pad.wrench.wrench_validity = AttachmentWrenchValidity::Unattached;
+            runtime_pad.wrench.wrench_validity =
+                    runtime_pad.overload.observation_fault_active
+                            ? AttachmentWrenchValidity::Invalid
+                            : AttachmentWrenchValidity::Unattached;
+            runtime_pad.wrench.invalid_reason =
+                    runtime_pad.overload.observation_fault_active
+                            ? runtime_pad.overload.observation_fault_reason
+                            : AttachmentWrenchInvalidReason::None;
+            runtime_pad.overload.status =
+                    runtime_pad.overload.observation_fault_active
+                            ? AttachmentPadLoadStatus::InvalidObservation
+                            : AttachmentPadLoadStatus::Unattached;
+            runtime_pad.overload.overload_elapsed_s = 0.0;
+            runtime_pad.overload.normal_tension_exceeded = false;
+            runtime_pad.overload.tangential_shear_exceeded = false;
+            runtime_pad.overload.peel_moment_exceeded = false;
+            runtime_pad.overload.twist_moment_exceeded = false;
             if (p < state.attachment_pads.size()) {
                 auto& pub = state.attachment_pads[p];
                 pub.attached = false;
@@ -2581,6 +2750,7 @@ void MuJoCoPhysicsWorld::NotifyDynamicAttachmentReleasedOrCleared(
                 pub.attached_body.link_name.clear();
                 pub.attached_at_time_s = 0.0;
                 pub.wrench = runtime_pad.wrench;
+                pub.overload = runtime_pad.overload;
             }
         }
     }
@@ -2613,8 +2783,24 @@ void MuJoCoPhysicsWorld::NotifyDynamicAttachmentRebound(
             runtime_pad.has_measured_pad_frame = false;
             runtime_pad.wrench = {};
             runtime_pad.wrench.constraint_type = spec.type;
-            runtime_pad.wrench.wrench_validity = AttachmentWrenchValidity::PendingFirstStep;
+            runtime_pad.wrench.wrench_validity =
+                    runtime_pad.overload.observation_fault_active
+                            ? AttachmentWrenchValidity::Invalid
+                            : AttachmentWrenchValidity::PendingFirstStep;
+            runtime_pad.wrench.invalid_reason =
+                    runtime_pad.overload.observation_fault_active
+                            ? runtime_pad.overload.observation_fault_reason
+                            : AttachmentWrenchInvalidReason::None;
             runtime_pad.wrench.measured_time_s = attached_at_time_s;
+            runtime_pad.overload.status =
+                    runtime_pad.overload.observation_fault_active
+                            ? AttachmentPadLoadStatus::InvalidObservation
+                            : AttachmentPadLoadStatus::PendingFirstStep;
+            runtime_pad.overload.overload_elapsed_s = 0.0;
+            runtime_pad.overload.normal_tension_exceeded = false;
+            runtime_pad.overload.tangential_shear_exceeded = false;
+            runtime_pad.overload.peel_moment_exceeded = false;
+            runtime_pad.overload.twist_moment_exceeded = false;
         } else {
             runtime_pad.attached = false;
             runtime_pad.active_handle = {};
@@ -2624,7 +2810,23 @@ void MuJoCoPhysicsWorld::NotifyDynamicAttachmentRebound(
             runtime_pad.has_measured_pad_frame = false;
             runtime_pad.wrench = {};
             runtime_pad.wrench.constraint_type = binding.constraint_type;
-            runtime_pad.wrench.wrench_validity = AttachmentWrenchValidity::Unattached;
+            runtime_pad.wrench.wrench_validity =
+                    runtime_pad.overload.observation_fault_active
+                            ? AttachmentWrenchValidity::Invalid
+                            : AttachmentWrenchValidity::Unattached;
+            runtime_pad.wrench.invalid_reason =
+                    runtime_pad.overload.observation_fault_active
+                            ? runtime_pad.overload.observation_fault_reason
+                            : AttachmentWrenchInvalidReason::None;
+            runtime_pad.overload.status =
+                    runtime_pad.overload.observation_fault_active
+                            ? AttachmentPadLoadStatus::InvalidObservation
+                            : AttachmentPadLoadStatus::Unattached;
+            runtime_pad.overload.overload_elapsed_s = 0.0;
+            runtime_pad.overload.normal_tension_exceeded = false;
+            runtime_pad.overload.tangential_shear_exceeded = false;
+            runtime_pad.overload.peel_moment_exceeded = false;
+            runtime_pad.overload.twist_moment_exceeded = false;
         }
         if (p < state.attachment_pads.size()) {
             auto& pub = state.attachment_pads[p];
@@ -2633,6 +2835,7 @@ void MuJoCoPhysicsWorld::NotifyDynamicAttachmentRebound(
             pub.attached_body = runtime_pad.attached_body;
             pub.attached_at_time_s = runtime_pad.attached_at_time_s;
             pub.wrench = runtime_pad.wrench;
+            pub.overload = runtime_pad.overload;
         }
     }
 }
@@ -2775,6 +2978,15 @@ AttachmentPadEngagementResult MuJoCoPhysicsWorld::QueryAttachmentPadEngagement(
                 binding.pad_name,
                 runtime_pad.active_handle.slot,
                 runtime_pad.active_handle.generation);
+        return result;
+    }
+    if (runtime_pad.overload.observation_fault_active) {
+        result.reject_reason = AttachmentPadRejectReason::InvalidObservation;
+        result.message = fmt::format(
+                "AttachmentPad3D '{}::{}' observation channel is faulted ({}); new attachment is blocked.",
+                binding.robot_name,
+                binding.pad_name,
+                AttachmentWrenchInvalidReasonToString(runtime_pad.overload.observation_fault_reason));
         return result;
     }
     if (binding.contact_point_offsets.empty() ||
@@ -3200,6 +3412,14 @@ DynamicAttachmentHandle MuJoCoPhysicsWorld::AttachAttachmentPad(
         }
     }
 
+    runtime_pad.overload.status = AttachmentPadLoadStatus::PendingFirstStep;
+    runtime_pad.overload.overload_elapsed_s = 0.0;
+    runtime_pad.overload.overload_break_time_s = binding.overload_limits.overload_break_time_s;
+    runtime_pad.overload.normal_tension_exceeded = false;
+    runtime_pad.overload.tangential_shear_exceeded = false;
+    runtime_pad.overload.peel_moment_exceeded = false;
+    runtime_pad.overload.twist_moment_exceeded = false;
+
     PhysicsSceneState& state = EnvironmentState(environment_index);
     if (pad_idx < state.attachment_pads.size()) {
         AttachmentPadState& pub = state.attachment_pads[pad_idx];
@@ -3208,6 +3428,7 @@ DynamicAttachmentHandle MuJoCoPhysicsWorld::AttachAttachmentPad(
         pub.attached_body = spec.body_b;
         pub.attached_at_time_s = attached_at_time_s;
         pub.wrench = runtime_pad.wrench;
+        pub.overload = runtime_pad.overload;
     }
 
     engagement.active_handle = handle;
@@ -3257,9 +3478,18 @@ bool MuJoCoPhysicsWorld::ReleaseAttachmentPad(
             dyn_slots[runtime_pad.active_handle.slot].handle == runtime_pad.active_handle;
     if (!is_attached) {
         const MuJoCoAttachmentPadBinding& binding = attachment_pad_bindings_[pad_idx];
+        const AttachmentPadOverloadState preserved_overload = runtime_pad.overload;
         runtime_pad = {};
+        runtime_pad.overload = preserved_overload;
         runtime_pad.wrench.constraint_type = binding.constraint_type;
-        runtime_pad.wrench.wrench_validity = AttachmentWrenchValidity::Unattached;
+        runtime_pad.wrench.wrench_validity =
+                runtime_pad.overload.observation_fault_active
+                        ? AttachmentWrenchValidity::Invalid
+                        : AttachmentWrenchValidity::Unattached;
+        runtime_pad.wrench.invalid_reason =
+                runtime_pad.overload.observation_fault_active
+                        ? runtime_pad.overload.observation_fault_reason
+                        : AttachmentWrenchInvalidReason::None;
         PhysicsSceneState& state = EnvironmentState(environment_index);
         if (pad_idx < state.attachment_pads.size()) {
             state.attachment_pads[pad_idx].attached = false;
@@ -3267,6 +3497,7 @@ bool MuJoCoPhysicsWorld::ReleaseAttachmentPad(
             state.attachment_pads[pad_idx].attached_body = {};
             state.attachment_pads[pad_idx].attached_at_time_s = 0.0;
             state.attachment_pads[pad_idx].wrench = runtime_pad.wrench;
+            state.attachment_pads[pad_idx].overload = runtime_pad.overload;
         }
         const std::string error = fmt::format(
                 "AttachmentPad3D '{}::{}' is not currently attached in environment {}.",
@@ -3335,6 +3566,26 @@ AttachmentPadWrench MuJoCoPhysicsWorld::QueryAttachmentPadWrench(
             runtime_pad.active_handle.slot < dyn_slots.size() &&
             dyn_slots[runtime_pad.active_handle.slot].active &&
             dyn_slots[runtime_pad.active_handle.slot].handle == runtime_pad.active_handle;
+
+    if (runtime_pad.overload.observation_fault_active) {
+        const AttachmentWrenchInvalidReason fault_reason =
+                runtime_pad.overload.observation_fault_reason !=
+                                AttachmentWrenchInvalidReason::None
+                        ? runtime_pad.overload.observation_fault_reason
+                        : AttachmentWrenchInvalidReason::MissingEqualityRows;
+        AttachmentPadWrench invalid;
+        invalid.constraint_type =
+                is_attached ? dyn_slots[runtime_pad.active_handle.slot].type
+                            : binding.constraint_type;
+        invalid.wrench_validity = AttachmentWrenchValidity::Invalid;
+        invalid.invalid_reason = fault_reason;
+        invalid.measured_time_s = runtime_pad.wrench.measured_time_s;
+        invalid.pad_origin_world = runtime_pad.wrench.pad_origin_world;
+        invalid.pad_normal_world = runtime_pad.wrench.pad_normal_world;
+        invalid.reference_point_world =
+                reference_point_world.value_or(runtime_pad.wrench.pad_origin_world);
+        return invalid;
+    }
 
     if (!is_attached) {
         mujoco_detail::MuJoCoBatch::Lease runtime_access(
@@ -3481,6 +3732,87 @@ AttachmentPadWrench MuJoCoPhysicsWorld::QueryAttachmentPadWrench(
             Vector3d(w.torque_world[0], w.torque_world[1], w.torque_world[2]),
             reference_point_world);
 }
+
+bool MuJoCoPhysicsWorld::SetAttachmentPadObservationFault(
+        const AttachmentPadRef& pad,
+        bool faulted,
+        AttachmentWrenchInvalidReason reason,
+        std::size_t environment_index,
+        std::string* out_error) {
+    if (!available_ || model_ == nullptr || !batch_runtime_) {
+        const std::string error = "MuJoCo world has not been built.";
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    if (!IsEnvironmentIndexValid(environment_index) ||
+        environment_index >= env_attachment_pads_.size()) {
+        const std::string error = fmt::format("Environment index {} is out of range.", environment_index);
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    const std::optional<std::size_t> pad_idx_opt = FindAttachmentPadBindingIndex(pad);
+    if (!pad_idx_opt.has_value() || *pad_idx_opt >= attachment_pad_bindings_.size()) {
+        const std::string error = fmt::format(
+                "AttachmentPad3D '{}::{}' was not found in compiled physics scene.",
+                pad.robot_name,
+                pad.pad_name);
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    const std::size_t pad_idx = *pad_idx_opt;
+    MuJoCoAttachmentPadRuntimeSlot& runtime_pad = env_attachment_pads_[environment_index][pad_idx];
+    if (faulted) {
+        const AttachmentWrenchInvalidReason effective_reason =
+                reason != AttachmentWrenchInvalidReason::None
+                        ? reason
+                        : AttachmentWrenchInvalidReason::MissingEqualityRows;
+        runtime_pad.overload.observation_fault_active = true;
+        runtime_pad.overload.observation_fault_reason = effective_reason;
+        runtime_pad.overload.status = AttachmentPadLoadStatus::InvalidObservation;
+        runtime_pad.overload.overload_elapsed_s = 0.0;
+        runtime_pad.overload.normal_tension_exceeded = false;
+        runtime_pad.overload.tangential_shear_exceeded = false;
+        runtime_pad.overload.peel_moment_exceeded = false;
+        runtime_pad.overload.twist_moment_exceeded = false;
+
+        AttachmentPadWrench invalid;
+        invalid.constraint_type = runtime_pad.wrench.constraint_type;
+        invalid.wrench_validity = AttachmentWrenchValidity::Invalid;
+        invalid.invalid_reason = effective_reason;
+        invalid.measured_time_s = runtime_pad.wrench.measured_time_s;
+        invalid.pad_origin_world = runtime_pad.wrench.pad_origin_world;
+        invalid.pad_normal_world = runtime_pad.wrench.pad_normal_world;
+        invalid.reference_point_world = runtime_pad.wrench.pad_origin_world;
+        runtime_pad.wrench = invalid;
+    } else {
+        runtime_pad.overload.observation_fault_active = false;
+        runtime_pad.overload.observation_fault_reason = AttachmentWrenchInvalidReason::None;
+        runtime_pad.has_measured_pad_frame = false;
+        if (!runtime_pad.attached) {
+            runtime_pad.overload.status = AttachmentPadLoadStatus::Unattached;
+            runtime_pad.overload.overload_elapsed_s = 0.0;
+            runtime_pad.overload.normal_tension_exceeded = false;
+            runtime_pad.overload.tangential_shear_exceeded = false;
+            runtime_pad.overload.peel_moment_exceeded = false;
+            runtime_pad.overload.twist_moment_exceeded = false;
+        }
+        mujoco_detail::MuJoCoBatch::Lease runtime_access(
+                batch_runtime_.get(), static_cast<int>(environment_index));
+        SyncAttachmentPadStatesFromMuJoCo(environment_index);
+    }
+
+    PhysicsSceneState& state = EnvironmentState(environment_index);
+    if (pad_idx < state.attachment_pads.size()) {
+        state.attachment_pads[pad_idx].wrench = runtime_pad.wrench;
+        state.attachment_pads[pad_idx].overload = runtime_pad.overload;
+    }
+    last_error_.clear();
+    if (out_error != nullptr) out_error->clear();
+    return true;
+}
 #else
 DynamicAttachmentPoolCapacity MuJoCoPhysicsWorld::GetDynamicAttachmentPoolCapacity() const {
     return {};
@@ -3553,6 +3885,15 @@ AttachmentPadWrench MuJoCoPhysicsWorld::QueryAttachmentPadWrench(
         const std::optional<Vector3d>& reference_point_world,
         std::size_t environment_index) const {
     return PhysicsWorld::QueryAttachmentPadWrench(pad, reference_point_world, environment_index);
+}
+bool MuJoCoPhysicsWorld::SetAttachmentPadObservationFault(
+        const AttachmentPadRef& pad,
+        bool faulted,
+        AttachmentWrenchInvalidReason reason,
+        std::size_t environment_index,
+        std::string* out_error) {
+    return PhysicsWorld::SetAttachmentPadObservationFault(
+            pad, faulted, reason, environment_index, out_error);
 }
 bool MuJoCoPhysicsWorld::ApplyDynamicAttachmentCreateWithHandle(
         DynamicAttachmentHandle handle,

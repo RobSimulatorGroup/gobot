@@ -1101,6 +1101,23 @@ AttachmentPadWrench PhysicsWorld::QueryAttachmentPadWrench(
     return result;
 }
 
+bool PhysicsWorld::SetAttachmentPadObservationFault(
+        const AttachmentPadRef& pad,
+        bool faulted,
+        AttachmentWrenchInvalidReason reason,
+        std::size_t environment_index,
+        std::string* out_error) {
+    GOB_UNUSED(pad);
+    GOB_UNUSED(faulted);
+    GOB_UNUSED(reason);
+    GOB_UNUSED(environment_index);
+    SetLastError("Attachment pad observation fault control is not supported by this physics backend.");
+    if (out_error != nullptr) {
+        *out_error = last_error_;
+    }
+    return false;
+}
+
 bool PhysicsWorld::ApplyDynamicAttachmentCreateWithHandle(
         DynamicAttachmentHandle handle,
         const DynamicAttachmentSpec& spec,
@@ -1446,6 +1463,8 @@ PhysicsSceneState PhysicsWorld::MakeSceneStateFromSnapshot() const {
             pad_state.enabled = pad_snapshot.enabled;
             pad_state.wrench.constraint_type = pad_snapshot.constraint_type;
             pad_state.wrench.wrench_validity = AttachmentWrenchValidity::Unattached;
+            pad_state.overload.status = AttachmentPadLoadStatus::Unattached;
+            pad_state.overload.overload_break_time_s = pad_snapshot.overload_break_time_s;
             scene_state.attachment_pads.emplace_back(std::move(pad_state));
         }
 

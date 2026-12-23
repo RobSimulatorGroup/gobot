@@ -610,6 +610,7 @@ DynamicAttachmentSpec DynamicAttachmentSpecFromPython(const py::handle& value);
 AttachmentPadContactOptions AttachmentPadContactOptionsFromPython(const py::handle& value);
 py::dict AttachmentPadEngagementResultToPythonDict(const AttachmentPadEngagementResult& result);
 py::dict AttachmentPadWrenchToPythonDict(const AttachmentPadWrench& wrench);
+py::dict AttachmentPadOverloadStateToPythonDict(const AttachmentPadOverloadState& overload);
 py::dict AttachmentPadStateToPythonDict(const AttachmentPadState& state);
 py::dict BatchRobotStateToPythonDict(SimulationServer& simulation,
                                      const std::string& robot_name,
