@@ -805,6 +805,44 @@ SceneTreeRowLayout SceneEditorPanel::ComputeNodeRowLayout(const SceneTreeRowLayo
     return layout;
 }
 
+bool SceneEditorPanel::ComputeRevealScrollTargetX(float arrow_content_x,
+                                                  float reveal_right_x,
+                                                  float current_scroll_x,
+                                                  float visible_width,
+                                                  float left_margin,
+                                                  float* out_target_scroll_x) {
+    if (visible_width <= 1.0f) {
+        return false;
+    }
+    const float scroll_x = std::max(0.0f, current_scroll_x);
+    const float margin = std::max(0.0f, left_margin);
+    const float visible_right = scroll_x + visible_width;
+
+    if (arrow_content_x >= scroll_x && reveal_right_x <= visible_right) {
+        return false;
+    }
+
+    float target = scroll_x;
+    if (reveal_right_x <= visible_width) {
+        target = 0.0f;
+    } else if (arrow_content_x < scroll_x) {
+        target = std::max(0.0f, arrow_content_x - margin);
+    } else {
+        // Bring reveal_right_x into view, but never scroll past the row's own arrow.
+        const float scroll_to_show_right = std::max(0.0f, reveal_right_x - visible_width + margin);
+        const float max_scroll_keeping_arrow = std::max(0.0f, arrow_content_x - margin);
+        target = std::min(scroll_to_show_right, max_scroll_keeping_arrow);
+    }
+
+    if (std::abs(target - scroll_x) <= 0.5f) {
+        return false;
+    }
+    if (out_target_scroll_x != nullptr) {
+        *out_target_scroll_x = target;
+    }
+    return true;
+}
+
 bool SceneEditorPanel::CanRenameNode(const Node* node,
                                      const Node* scene_root,
                                      bool scene_tree_read_only) {
@@ -1765,12 +1803,43 @@ bool SceneEditorPanel::DrawNode(Node* node)
                 ImGui::CalcTextSize(ICON_MDI_EYE_OUTLINE).x + style.FramePadding.x * 2.0f,
                 ImGui::CalcTextSize(ICON_MDI_OPEN_IN_NEW).x + style.FramePadding.x * 2.0f,
                 ImGui::CalcTextSize(ICON_MDI_LANGUAGE_PYTHON).x + style.FramePadding.x * 2.0f});
-        const float row_end_x = ImGui::GetWindowContentRegionMax().x;
+        ::ImGuiWindow* tree_window = ImGui::GetCurrentWindow();
         const float name_start_x = ImGui::GetCursorPosX();
         const char* name_begin = name.c_str();
         const char* name_end = name_begin + name.size();
         const ImVec2 name_size = ImGui::CalcTextSize(name_begin, name_end, false, 0.0f);
         const std::vector<SceneTreeBadgeSpec> row_badges = BuildNodeBadges(display_info, read_only);
+
+        const int right_button_count =
+                (has_visibility_toggle ? 1 : 0) + (is_scene_instance ? 1 : 0) + (has_script ? 1 : 0);
+        const float right_actions_reserve = right_button_count > 0
+                ? right_button_count * icon_button_width +
+                  (right_button_count - 1) * button_spacing + style.ItemSpacing.x
+                : 0.0f;
+        float total_badges_width = 0.0f;
+        for (std::size_t i = 0; i < row_badges.size(); ++i) {
+            if (i > 0) {
+                total_badges_width += style.ItemInnerSpacing.x;
+            }
+            total_badges_width += CalcStatusBadgeWidth(row_badges[i]);
+        }
+        const float badges_reserve = total_badges_width > 0.0f
+                ? (total_badges_width + style.ItemSpacing.x)
+                : 0.0f;
+        const float full_row_extent_x =
+                name_start_x + name_size.x + badges_reserve + right_actions_reserve;
+        frame_max_content_right_x_ = std::max(frame_max_content_right_x_, full_row_extent_x);
+
+        const float max_valid_scroll_x = std::max(
+                0.0f,
+                std::max(last_tree_content_right_x_, frame_max_content_right_x_) - tree_viewport_right_content_x_);
+        const float effective_scroll_x = tree_window != nullptr
+                ? std::min(std::max(0.0f, tree_window->Scroll.x), max_valid_scroll_x)
+                : 0.0f;
+        const float row_end_x = tree_viewport_right_content_x_ + effective_scroll_x;
+        node_row_rect.Max.x = tree_window != nullptr
+                ? (tree_window->Pos.x - tree_window->Scroll.x + row_end_x)
+                : (ImGui::GetWindowPos().x + row_end_x);
 
         SceneTreeRowLayoutInput layout_input;
         layout_input.name_start_x = name_start_x;
@@ -2065,6 +2134,31 @@ bool SceneEditorPanel::DrawNode(Node* node)
                 node_row_rect.Min.y,
                 node_row_rect.Max.x,
                 node_row_rect.Max.y};
+
+        if (pending_reveal_node_ == node && tree_window != nullptr) {
+            if (node_row_rect.Min.y < tree_window->InnerRect.Min.y ||
+                node_row_rect.Max.y > tree_window->InnerRect.Max.y) {
+                ImGui::SetScrollHereY(0.5f);
+            }
+            const float arrow_content_x =
+                    (node_row_rect.Min.x - tree_window->Pos.x) + tree_window->Scroll.x;
+            const float visible_width = std::max(
+                    1.0f,
+                    tree_window->InnerRect.GetWidth() - style.WindowPadding.x * 2.0f);
+            const float reveal_right_x = full_row_extent_x;
+            float target_scroll_x = 0.0f;
+            if (ComputeRevealScrollTargetX(arrow_content_x,
+                                           reveal_right_x,
+                                           tree_window->Scroll.x,
+                                           visible_width,
+                                           style.WindowPadding.x + style.IndentSpacing * 0.5f,
+                                           &target_scroll_x)) {
+                const float local_target_x =
+                        (target_scroll_x - tree_window->Scroll.x) +
+                        tree_window->DecoOuterSizeX1 + tree_window->DecoInnerSizeX1;
+                ImGui::SetScrollFromPosX(local_target_x, 0.0f);
+            }
+        }
 
         const bool node_row_hovered =
                 ImGui::IsMouseHoveringRect(node_row_rect.Min, node_row_rect.Max, false) &&
@@ -2362,6 +2456,7 @@ void SceneEditorPanel::ClearTransientNodeReferences() {
     last_revealed_selected_id_ = ObjectID{};
     pending_reveal_node_ = nullptr;
     selection_anchor_id_ = ObjectID{};
+    last_tree_content_right_x_ = 0.0f;
     pending_plain_release_id_ = ObjectID{};
     prev_visible_row_ids_.clear();
     visible_row_ids_.clear();
@@ -2594,12 +2689,6 @@ void SceneEditorPanel::OnImGuiContent()
         ImGui::EndDisabled();
     }
 
-    if (read_only) {
-        ImGui::SameLine();
-        ImGui::TextDisabled("Runtime Scene");
-        DrawHoverTooltip("Showing the active Play Mode clone. Selection and Inspector are read-only.");
-    }
-
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(ICON_MDI_MAGNIFY);
@@ -2623,14 +2712,30 @@ void SceneEditorPanel::OnImGuiContent()
         ImGui::TextDisabled("Search...");
     }
 
+    if (read_only) {
+        ImGui::TextDisabled(ICON_MDI_PLAY_CIRCLE_OUTLINE " Runtime Scene (Read-Only)");
+        DrawHoverTooltip("Showing the active Play Mode clone. Scene hierarchy edits are disabled while Play Mode is active.");
+    }
+
     ImGui::PopStyleColor();
     ImGui::Unindent();
 
     ImGui::Separator();
 
-    ImGui::BeginChild("Nodes");
+    ImGui::BeginChild("Nodes",
+                      ImVec2(0.0f, 0.0f),
+                      ImGuiChildFlags_None,
+                      ImGuiWindowFlags_HorizontalScrollbar);
 
     {
+        ImGuiUtilities::ScopedStyle compact_tree_indent(
+                ImGuiStyleVar_IndentSpacing,
+                std::min(ImGui::GetStyle().IndentSpacing, 14.0f));
+        ::ImGuiWindow* nodes_window = ImGui::GetCurrentWindow();
+        tree_viewport_right_content_x_ = nodes_window != nullptr
+                ? ((nodes_window->ContentRegionRect.Max.x - nodes_window->Pos.x) + nodes_window->Scroll.x)
+                : ImGui::GetWindowContentRegionMax().x;
+        frame_max_content_right_x_ = tree_viewport_right_content_x_;
         Node* current_selected = editor->GetSelected();
         const ObjectID current_selected_id = current_selected != nullptr ? current_selected->GetInstanceId() : ObjectID{};
         if (current_selected_id != last_revealed_selected_id_) {
@@ -2671,6 +2776,11 @@ void SceneEditorPanel::OnImGuiContent()
             }
         }
         DrawNode(scene_root);
+        last_tree_content_right_x_ = frame_max_content_right_x_;
+        if (nodes_window != nullptr) {
+            nodes_window->DC.CursorMaxPos.x =
+                    (nodes_window->Pos.x - nodes_window->Scroll.x) + frame_max_content_right_x_;
+        }
         active_filter_plan_ = {};
         active_filter_direct_match_ids_.clear();
         active_filter_visible_ids_.clear();

@@ -7,6 +7,7 @@
 
 #include "gobot/editor/imgui/inspector_panel.hpp"
 #include "gobot/editor/editor.hpp"
+#include "gobot/editor/imgui/imgui_utilities.hpp"
 #include "gobot/editor/imgui/scene_editor_panel.hpp"
 #include "gobot/editor/property_inspector/editor_inspector.hpp"
 #include "gobot/editor/imgui/type_icons.hpp"
@@ -14,9 +15,11 @@
 #include "imgui_extension/icon_fonts/icons_material_design_icons.h"
 
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "imgui_stdlib.h"
 
 #include <algorithm>
+#include <string>
 
 namespace gobot {
 namespace {
@@ -24,6 +27,97 @@ namespace {
 void DrawHoverTooltip(const char* text) {
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
         ImGui::SetTooltip("%s", text);
+    }
+}
+
+std::string ExtractPathFilename(const std::string& path) {
+    const std::size_t slash = path.find_last_of("/\\");
+    if (slash == std::string::npos || slash + 1 >= path.size()) {
+        return path;
+    }
+    return path.substr(slash + 1);
+}
+
+void DrawElidedProvenanceRow(const std::string& summary_text,
+                             const std::string& tooltip_text,
+                             const std::string& open_source_scene_path,
+                             std::string* out_pending_open_path) {
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float row_start_x = ImGui::GetCursorPosX();
+    const float avail_x = ImGui::GetContentRegionAvail().x;
+    const bool has_open_button = !open_source_scene_path.empty() && out_pending_open_path != nullptr;
+    const float open_button_width = has_open_button
+            ? (ImGui::CalcTextSize(ICON_MDI_OPEN_IN_NEW).x + style.FramePadding.x * 2.0f)
+            : 0.0f;
+
+    const char* text_begin = summary_text.c_str();
+    const char* text_end = text_begin + summary_text.size();
+    const ImVec2 text_size = ImGui::CalcTextSize(text_begin, text_end, false, 0.0f);
+    const ImGuiUtilities::PropertyLabelLayout layout = ImGuiUtilities::ComputePropertyLabelLayout(
+            avail_x, text_size.x, open_button_width, style.ItemInnerSpacing.x, has_open_button);
+
+    bool text_hovered = false;
+    ::ImGuiWindow* window = ImGui::GetCurrentWindow();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    if (!window->SkipItems) {
+        const ImVec2 text_pos(window->DC.CursorPos.x,
+                              window->DC.CursorPos.y + window->DC.CurrLineTextBaseOffset);
+        const ImRect bb(text_pos, ImVec2(text_pos.x + layout.label_width, text_pos.y + text_size.y));
+        ImGui::ItemSize(ImVec2(layout.label_width, text_size.y), 0.0f);
+        if (ImGui::ItemAdd(bb, 0) && layout.label_width > 0.0f && !summary_text.empty()) {
+            if (layout.label_truncated) {
+                ImGui::RenderTextEllipsis(window->DrawList,
+                                          bb.Min,
+                                          bb.Max,
+                                          bb.Max.x,
+                                          text_begin,
+                                          text_end,
+                                          &text_size);
+            } else {
+                ImGui::RenderTextClippedEx(window->DrawList,
+                                           bb.Min,
+                                           ImVec2(bb.Max.x + 1.0f, bb.Max.y),
+                                           text_begin,
+                                           text_end,
+                                           &text_size,
+                                           ImVec2(0.0f, 0.0f));
+            }
+            const ImGuiHoveredFlags hover_flags =
+                    (layout.label_truncated ? ImGuiHoveredFlags_DelayShort
+                                            : ImGuiHoveredFlags_DelayNormal) |
+                    ImGuiHoveredFlags_NoSharedDelay;
+            text_hovered = ImGui::IsItemHovered(hover_flags);
+        }
+    }
+    ImGui::PopStyleColor();
+
+    if (text_hovered && (!tooltip_text.empty() || layout.label_truncated)) {
+        ImGui::BeginTooltip();
+        if (!tooltip_text.empty()) {
+            ImGui::TextUnformatted(tooltip_text.c_str());
+        } else {
+            ImGui::TextUnformatted(summary_text.c_str());
+        }
+        ImGui::EndTooltip();
+    }
+
+    if (layout.show_action) {
+        ImGui::SameLine(0.0f, 0.0f);
+        ImGui::SetCursorPosX(row_start_x + layout.action_x);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
+        if (ImGui::SmallButton(ICON_MDI_OPEN_IN_NEW "##InspectorOpenSourceScene")) {
+            *out_pending_open_path = open_source_scene_path;
+        }
+        ImGui::PopStyleColor(3);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay)) {
+            ImGui::BeginTooltip();
+            ImGui::TextUnformatted("Open source scene");
+            ImGui::Separator();
+            ImGui::TextUnformatted(open_source_scene_path.c_str());
+            ImGui::EndTooltip();
+        }
     }
 }
 
@@ -187,34 +281,49 @@ void InspectorPanel::OnImGuiContent() {
             const SceneTreeNodeDisplayInfo display_info = SceneEditorPanel::DescribeNode(
                     inspected_node, Editor::GetInstance()->GetEditedSceneRoot());
             if (display_info.is_local_child && display_info.is_outermost_instance_root) {
+                const std::string summary = !display_info.source_scene_path.empty()
+                        ? ("Local Scene Instance: " + ExtractPathFilename(display_info.source_scene_path))
+                        : std::string("Local Scene Instance");
+                std::string tooltip;
                 if (!display_info.source_scene_path.empty()) {
-                    ImGui::TextDisabled("Local Scene Instance: %s", display_info.source_scene_path.c_str());
-                } else {
-                    ImGui::TextDisabled("Local Scene Instance");
+                    tooltip = "Source Scene: " + display_info.source_scene_path + "\n";
                 }
-                DrawHoverTooltip("Local nested scene instance authored inside an enclosing scene instance. Owns its own property overrides.");
+                tooltip += "Local nested scene instance authored inside an enclosing scene instance. Owns its own property overrides.";
+                DrawElidedProvenanceRow(summary, tooltip, display_info.source_scene_path, &pending_open_source_scene_path_);
             } else if (display_info.is_outermost_instance_root) {
+                const std::string summary = !display_info.source_scene_path.empty()
+                        ? ("Scene Instance: " + ExtractPathFilename(display_info.source_scene_path))
+                        : std::string("Scene Instance");
+                std::string tooltip;
                 if (!display_info.source_scene_path.empty()) {
-                    ImGui::TextDisabled("Scene Instance: %s", display_info.source_scene_path.c_str());
-                } else {
-                    ImGui::TextDisabled("Scene Instance");
+                    tooltip = "Source Scene: " + display_info.source_scene_path + "\n";
                 }
+                tooltip += "Scene instance root. Property edits on descendants are stored as overrides on this instance.";
+                DrawElidedProvenanceRow(summary, tooltip, display_info.source_scene_path, &pending_open_source_scene_path_);
             } else if (display_info.is_local_child) {
-                if (!display_info.enclosing_instance_name.empty()) {
-                    ImGui::TextDisabled("Local Child (inside %s)", display_info.enclosing_instance_name.c_str());
-                } else {
-                    ImGui::TextDisabled("Local Child");
-                }
-                DrawHoverTooltip("Local child authored in this scene. Property edits apply directly to this node.");
+                const std::string summary = !display_info.enclosing_instance_name.empty()
+                        ? ("Local Child (inside " + display_info.enclosing_instance_name + ")")
+                        : std::string("Local Child");
+                const std::string tooltip =
+                        summary + "\nLocal child authored in this scene. Property edits apply directly to this node.";
+                DrawElidedProvenanceRow(summary, tooltip, {}, nullptr);
             } else if (display_info.is_inherited) {
+                std::string summary;
                 if (!display_info.source_scene_path.empty()) {
-                    ImGui::TextDisabled("Inherited (%s)  [%s]",
-                                        display_info.relative_override_path.c_str(),
-                                        display_info.source_scene_path.c_str());
+                    summary = "Inherited [" + ExtractPathFilename(display_info.source_scene_path) + "] " +
+                              display_info.relative_override_path;
                 } else {
-                    ImGui::TextDisabled("Inherited (%s)", display_info.relative_override_path.c_str());
+                    summary = "Inherited (" + display_info.relative_override_path + ")";
                 }
-                DrawHoverTooltip("Structure is read-only. Property edits are stored as overrides on the owning scene instance.");
+                std::string tooltip;
+                if (!display_info.source_scene_path.empty()) {
+                    tooltip += "Source Scene: " + display_info.source_scene_path + "\n";
+                }
+                if (!display_info.relative_override_path.empty()) {
+                    tooltip += "Override Path: " + display_info.relative_override_path + "\n";
+                }
+                tooltip += "Structure is read-only. Property edits are stored as overrides on the owning scene instance.";
+                DrawElidedProvenanceRow(summary, tooltip, display_info.source_scene_path, &pending_open_source_scene_path_);
             }
         }
     }
@@ -232,6 +341,17 @@ void InspectorPanel::OnImGuiContent() {
         ImGui::TextUnformatted(ICON_MDI_MAGNIFY);
     }
 
+}
+
+void InspectorPanel::End() {
+    ImGuiWindow::End();
+    if (!pending_open_source_scene_path_.empty()) {
+        std::string path = std::move(pending_open_source_scene_path_);
+        pending_open_source_scene_path_.clear();
+        if (auto* editor = Editor::GetInstanceOrNull(); editor != nullptr) {
+            editor->RequestOpenSceneFromPath(path);
+        }
+    }
 }
 
 }

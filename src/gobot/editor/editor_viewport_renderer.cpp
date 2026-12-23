@@ -7,6 +7,8 @@
 #include "gobot/scene/joint_3d.hpp"
 #include "gobot/scene/mesh_instance_3d.hpp"
 #include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/rigid_body_3d.hpp"
+#include "gobot/scene/robot_3d.hpp"
 #include "gobot/scene/resources/array_mesh.hpp"
 #include "gobot/scene/resources/primitive_mesh.hpp"
 #include "gobot/scene/velocity_command_debug_3d.hpp"
@@ -692,7 +694,7 @@ void DrawEditorOverlay(Node* node,
                        const Node* motion_target_node,
                        const Node* primary_selected_node,
                        const std::unordered_set<const Node*>& selected_nodes,
-                       bool show_joint_handles) {
+                       JointHandleDisplayMode joint_handle_mode) {
     auto* mesh_instance = Object::PointerCastTo<MeshInstance3D>(node);
     if (mesh_instance && mesh_instance->IsInsideTree() && mesh_instance->IsVisibleInTree()) {
         const bool is_primary = primary_selected_node == mesh_instance;
@@ -708,8 +710,16 @@ void DrawEditorOverlay(Node* node,
         }
     }
 
-    auto* joint = show_joint_handles ? Object::PointerCastTo<Joint3D>(node) : nullptr;
-    if (joint && joint->IsInsideTree() && joint->IsVisibleInTree()) {
+    auto* joint = joint_handle_mode != JointHandleDisplayMode::Hidden
+            ? Object::PointerCastTo<Joint3D>(node)
+            : nullptr;
+    if (joint && joint->IsInsideTree() && joint->IsVisibleInTree() &&
+        EditorViewportRenderer::ShouldShowJointHandle(joint,
+                                                      joint_handle_mode,
+                                                      primary_selected_node,
+                                                      selected_nodes,
+                                                      hovered_node,
+                                                      motion_target_node)) {
         ImVec2 joint_screen;
         const Vector3 interaction_position = GetJointInteractionPosition(joint);
         if (ProjectPoint(camera, interaction_position, viewport_position, viewport_size, joint_screen)) {
@@ -741,7 +751,7 @@ void DrawEditorOverlay(Node* node,
     for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
         DrawEditorOverlay(node->GetChild(static_cast<int>(i)), camera, viewport_position, viewport_size,
                           draw_list, hovered_node, motion_target_node, primary_selected_node,
-                          selected_nodes, show_joint_handles);
+                          selected_nodes, joint_handle_mode);
     }
 }
 
@@ -757,7 +767,11 @@ void PickNodeRecursive(Node* node,
                        Node*& best_mesh,
                        float& best_mesh_distance,
                        Vector3& best_mesh_hit,
-                       bool surface_only) {
+                       bool surface_only,
+                       JointHandleDisplayMode joint_handle_mode,
+                       const Node* primary_selected_node,
+                       const std::unordered_set<const Node*>& selected_nodes,
+                       const Node* motion_target_node) {
     auto* mesh_instance = Object::PointerCastTo<MeshInstance3D>(node);
     if (mesh_instance && mesh_instance->IsInsideTree() && mesh_instance->IsVisibleInTree()) {
         const HitResult hit = IntersectMesh(ray, mesh_instance, surface_only);
@@ -768,8 +782,16 @@ void PickNodeRecursive(Node* node,
         }
     }
 
-    auto* joint = surface_only ? nullptr : Object::PointerCastTo<Joint3D>(node);
-    if (joint && joint->IsInsideTree() && joint->IsVisibleInTree()) {
+    auto* joint = (surface_only || joint_handle_mode == JointHandleDisplayMode::Hidden)
+            ? nullptr
+            : Object::PointerCastTo<Joint3D>(node);
+    if (joint && joint->IsInsideTree() && joint->IsVisibleInTree() &&
+        EditorViewportRenderer::ShouldShowJointHandle(joint,
+                                                      joint_handle_mode,
+                                                      primary_selected_node,
+                                                      selected_nodes,
+                                                      nullptr,
+                                                      motion_target_node)) {
         ImVec2 screen;
         const Vector3 interaction_position = GetJointInteractionPosition(joint);
         if (ProjectPoint(camera, interaction_position, viewport_position, viewport_size, screen)) {
@@ -790,7 +812,8 @@ void PickNodeRecursive(Node* node,
         PickNodeRecursive(node->GetChild(static_cast<int>(i)), camera, ray,
                           viewport_position, viewport_size, mouse_position,
                           best_joint, best_joint_distance, best_joint_hit,
-                          best_mesh, best_mesh_distance, best_mesh_hit, surface_only);
+                          best_mesh, best_mesh_distance, best_mesh_hit, surface_only,
+                          joint_handle_mode, primary_selected_node, selected_nodes, motion_target_node);
     }
 }
 
@@ -934,6 +957,69 @@ bool EditorViewportRenderer::ComputeNodeWorldBounds(const Node* node,
     return true;
 }
 
+bool EditorViewportRenderer::ShouldShowJointHandle(
+        const Joint3D* joint,
+        JointHandleDisplayMode mode,
+        const Node* primary_selected_node,
+        const std::unordered_set<const Node*>& selected_nodes,
+        const Node* hovered_node,
+        const Node* motion_target_node) {
+    if (joint == nullptr || mode == JointHandleDisplayMode::Hidden) {
+        return false;
+    }
+    if (mode == JointHandleDisplayMode::All) {
+        return true;
+    }
+    if (joint == hovered_node || joint == motion_target_node) {
+        return true;
+    }
+
+    const bool is_movable_chain_joint =
+            joint->GetJointType() != JointType::Fixed &&
+            joint->GetJointType() != JointType::Floating;
+
+    auto matches_selection = [&](const Node* selected) -> bool {
+        if (selected == nullptr) {
+            return false;
+        }
+        if (selected == joint) {
+            return true;
+        }
+        // Selecting a specific Joint3D focuses on that joint directly instead of cluttering
+        // the viewport with ancestor joints (e.g., planar mobile-base joints above a waist joint).
+        // Selecting a Link3D or descendant visual/sensor reveals its driving kinematic chain.
+        if (Object::PointerCastTo<const Joint3D>(selected) != nullptr) {
+            return false;
+        }
+        if (!is_movable_chain_joint) {
+            return false;
+        }
+        for (const Node* cursor = selected->GetParent(); cursor != nullptr; cursor = cursor->GetParent()) {
+            if (cursor == joint) {
+                return true;
+            }
+            if (Object::PointerCastTo<const RigidBody3D>(cursor) != nullptr) {
+                break;
+            }
+            if (Object::PointerCastTo<const Robot3D>(cursor) != nullptr &&
+                Object::PointerCastTo<const Joint3D>(cursor->GetParent()) == nullptr) {
+                break;
+            }
+        }
+        return false;
+    };
+
+    if (matches_selection(primary_selected_node)) {
+        return true;
+    }
+    for (const Node* selected : selected_nodes) {
+        if (matches_selection(selected)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 Node* EditorViewportRenderer::PickNode(Node* scene_root,
                                        const Camera3D* camera,
                                        const ImVec2& viewport_position,
@@ -941,7 +1027,9 @@ Node* EditorViewportRenderer::PickNode(Node* scene_root,
                                        const ImVec2& mouse_position,
                                        Vector3* hit_point,
                                        bool prefer_mesh,
-                                       bool surface_only) const {
+                                       bool surface_only,
+                                       JointHandleDisplayMode joint_handle_mode,
+                                       const Node* motion_target_node) const {
     GOBOT_PROFILE_ZONE("EditorViewportRenderer::PickNode");
     if (!scene_root || !camera) {
         return nullptr;
@@ -952,6 +1040,17 @@ Node* EditorViewportRenderer::PickNode(Node* scene_root,
         return nullptr;
     }
 
+    std::unordered_set<const Node*> selected_nodes;
+    const Node* primary_selected = nullptr;
+    if (!surface_only && joint_handle_mode == JointHandleDisplayMode::SelectedChain) {
+        if (Editor* editor = Editor::GetInstanceOrNull(); editor != nullptr) {
+            primary_selected = editor->GetSelected();
+            for (Node* n : editor->GetSelectedNodes()) {
+                selected_nodes.insert(n);
+            }
+        }
+    }
+
     Node* best_joint = nullptr;
     Node* best_mesh = nullptr;
     float best_joint_distance = std::numeric_limits<float>::max();
@@ -960,7 +1059,8 @@ Node* EditorViewportRenderer::PickNode(Node* scene_root,
     Vector3 best_mesh_hit = Vector3::Zero();
     PickNodeRecursive(scene_root, camera, ray, viewport_position, viewport_size, mouse_position,
                       best_joint, best_joint_distance, best_joint_hit,
-                      best_mesh, best_mesh_distance, best_mesh_hit, surface_only);
+                      best_mesh, best_mesh_distance, best_mesh_hit, surface_only,
+                      joint_handle_mode, primary_selected, selected_nodes, motion_target_node);
     if (prefer_mesh && best_mesh != nullptr) {
         if (hit_point != nullptr) {
             *hit_point = best_mesh_hit;
@@ -992,11 +1092,15 @@ void EditorViewportRenderer::RenderOverlay(const Node* scene_root,
                                            ImDrawList* draw_list,
                                            const Node* hovered_node,
                                            const Node* motion_target_node,
-                                           bool show_joint_handles) {
+                                           bool show_joint_handles,
+                                           JointHandleDisplayMode joint_handle_mode) {
     GOBOT_PROFILE_ZONE("EditorViewportRenderer::RenderOverlay");
     if (!scene_root || !camera || !draw_list) {
         return;
     }
+
+    const JointHandleDisplayMode effective_mode =
+            show_joint_handles ? joint_handle_mode : JointHandleDisplayMode::Hidden;
 
     std::unordered_set<const Node*> selected_nodes;
     const Node* primary_selected = nullptr;
@@ -1007,8 +1111,9 @@ void EditorViewportRenderer::RenderOverlay(const Node* scene_root,
         }
     }
     DrawEditorOverlay(const_cast<Node*>(scene_root), camera, viewport_position, viewport_size, draw_list,
-                      hovered_node, show_joint_handles ? motion_target_node : nullptr,
-                      primary_selected, selected_nodes, show_joint_handles);
+                      hovered_node,
+                      effective_mode != JointHandleDisplayMode::Hidden ? motion_target_node : nullptr,
+                      primary_selected, selected_nodes, effective_mode);
 }
 
 }

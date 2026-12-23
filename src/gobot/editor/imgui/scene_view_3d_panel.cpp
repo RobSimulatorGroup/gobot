@@ -600,13 +600,18 @@ void SceneView3DPanel::OnImGuiContent()
                              : (motion_target_joint ? motion_target_joint : selected_motion_joint));
     viewport_renderer_->RenderOverlay(scene_root, camera_3d, scene_view_position, scene_view_size,
                                       ImGui::GetWindowDrawList(), ResolveHoveredNode(scene_root, hovered_node_id_), active_motion_joint,
-                                      !play_session_active);
-    DrawJointMotionHint(active_motion_joint,
-                        camera_3d,
-                        scene_view_position,
-                        scene_view_size,
-                        ImGui::GetWindowDrawList(),
-                        dragged_joint != nullptr);
+                                      !play_session_active, joint_handle_display_mode_);
+    const bool show_motion_hint = !play_session_active &&
+                                  (joint_handle_display_mode_ != JointHandleDisplayMode::Hidden ||
+                                   dragged_joint != nullptr);
+    if (show_motion_hint) {
+        DrawJointMotionHint(active_motion_joint,
+                            camera_3d,
+                            scene_view_position,
+                            scene_view_size,
+                            ImGui::GetWindowDrawList(),
+                            dragged_joint != nullptr);
+    }
     if (ik_session != nullptr && !play_session_active && ik_session->IsEnabled()) {
         const IKGhostDiagnostics diag = ik_session->GetDiagnostics();
         auto* draw_list = ImGui::GetWindowDrawList();
@@ -1043,9 +1048,15 @@ void SceneView3DPanel::ProcessViewportInput(Node* scene_root,
         node3d_editor->SetViewportZoomPivot(Vector3::Zero(), false);
     } else if (should_pick) {
         Vector3 hit_point = Vector3::Zero();
+        Joint3D* prev_motion_joint = play_session_active
+                ? nullptr
+                : ResolveLiveSceneNode<Joint3D>(scene_root, motion_target_joint_id_);
+        const JointHandleDisplayMode effective_joint_mode =
+                play_session_active ? JointHandleDisplayMode::Hidden : joint_handle_display_mode_;
         hovered = viewport_renderer_->PickNode(scene_root, node3d_editor->GetCamera3D(),
                                                      viewport_position, viewport_size, ImGui::GetMousePos(),
-                                                     &hit_point, runtime_playing, runtime_playing);
+                                                     &hit_point, runtime_playing, runtime_playing,
+                                                     effective_joint_mode, prev_motion_joint);
         hovered_node_id_ = hovered ? hovered->GetInstanceId() : ObjectID{};
         node3d_editor->SetViewportZoomPivot(hit_point, hovered != nullptr);
         if (hovered != nullptr && !drag_force_point_locked_) {
@@ -1491,7 +1502,7 @@ ImVec2 SceneView3DPanel::GetToolBarSize(const ImVec2& screen_position) const {
     const float separator_width = 9.0f;
     const float right_limit = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x - 8.0f;
 
-    constexpr int button_count = 11;
+    constexpr int button_count = 13;
     constexpr int separator_count = 6;
     const float toolbar_width = button_count * button_extent +
                                 separator_count * separator_width +
@@ -1517,23 +1528,25 @@ ImVec2 SceneView3DPanel::GetToolBarSize(const ImVec2& screen_position) const {
         row_width += item_width;
     };
 
-    add_item(button_extent);
+    add_item(button_extent); // select
     add_item(separator_width);
-    add_item(button_extent);
-    add_item(button_extent);
-    add_item(button_extent);
+    add_item(button_extent); // translate
+    add_item(button_extent); // rotate
+    add_item(button_extent); // scale
     add_item(separator_width);
-    add_item(button_extent);
+    add_item(button_extent); // universal
     add_item(separator_width);
-    add_item(button_extent);
+    add_item(button_extent); // bounds
     add_item(separator_width);
-    add_item(button_extent);
+    add_item(button_extent); // snap
+    add_item(button_extent); // gizmo_space
     add_item(separator_width);
-    add_item(button_extent);
-    add_item(button_extent);
-    add_item(button_extent);
+    add_item(button_extent); // assembly_mode
+    add_item(button_extent); // motion_mode
+    add_item(button_extent); // ik_goal_mode
+    add_item(button_extent); // joint_handles_mode
     add_item(separator_width);
-    add_item(button_extent);
+    add_item(button_extent); // renderer_mode
     max_row_width = std::max(max_row_width, row_width);
 
     return {std::min(max_row_width, available_width), row_count * button_extent + (row_count - 1) * spacing};
@@ -1695,6 +1708,43 @@ void SceneView3DPanel::ToolBar(const ImVec2& screen_position)
         draw_toolbar_button("ik_goal_mode", ICON_MDI_TARGET, ik_tooltip, ik_selected, ik_available, [&]() {
             ik_session->SetEnabled(!ik_selected);
         });
+
+        bool open_joint_handles_popup = false;
+        const char* joint_handles_icon = ICON_MDI_VECTOR_POLYLINE;
+        const char* joint_handles_tooltip = "Joint handles: Selected Joint / Chain (click to change)";
+        if (joint_handle_display_mode_ == JointHandleDisplayMode::All) {
+            joint_handles_icon = ICON_MDI_BULLSEYE;
+            joint_handles_tooltip = "Joint handles: All Joints (click to change)";
+        } else if (joint_handle_display_mode_ == JointHandleDisplayMode::Hidden) {
+            joint_handles_icon = ICON_MDI_EYE_OFF_OUTLINE;
+            joint_handles_tooltip = "Joint handles: Hidden (click to change)";
+        }
+        draw_toolbar_button("joint_handles_mode",
+                            joint_handles_icon,
+                            joint_handles_tooltip,
+                            joint_handle_display_mode_ == JointHandleDisplayMode::All,
+                            !Editor::GetInstance()->IsPlayActiveOrResetPending(),
+                            [&]() { open_joint_handles_popup = true; });
+        if (open_joint_handles_popup) {
+            ImGui::OpenPopup("joint_handles_mode_popup");
+        }
+        if (ImGui::BeginPopup("joint_handles_mode_popup")) {
+            ImGui::TextDisabled("Joint Handles");
+            ImGui::Separator();
+            if (ImGui::MenuItem("Selected Joint / Chain", nullptr,
+                                joint_handle_display_mode_ == JointHandleDisplayMode::SelectedChain)) {
+                joint_handle_display_mode_ = JointHandleDisplayMode::SelectedChain;
+            }
+            if (ImGui::MenuItem("All Joints", nullptr,
+                                joint_handle_display_mode_ == JointHandleDisplayMode::All)) {
+                joint_handle_display_mode_ = JointHandleDisplayMode::All;
+            }
+            if (ImGui::MenuItem("Hidden", nullptr,
+                                joint_handle_display_mode_ == JointHandleDisplayMode::Hidden)) {
+                joint_handle_display_mode_ = JointHandleDisplayMode::Hidden;
+            }
+            ImGui::EndPopup();
+        }
     }
 
     draw_separator();

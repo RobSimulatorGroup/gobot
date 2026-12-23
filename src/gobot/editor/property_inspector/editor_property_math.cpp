@@ -335,7 +335,7 @@ void EditorPropertyQuaternion::OnImGuiContent() {
         std::visit([this](auto&& arg) {
             using T = std::decay_t<decltype(arg)>;
             if constexpr (std::is_same_v<T, Quaternionf>) {
-                if(ImGui::DragFloat("##QY", &arg.y(), 0.1f, -1.0f, 1.0f, "%.4f", ImGuiSliderFlags_AlwaysClamp)) {
+                if(ImGui::DragFloat("##QY", &arg.y(), 0.1f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
                     if (!free_edit_mode_) {
                         arg.normalize();
                     }
@@ -343,7 +343,7 @@ void EditorPropertyQuaternion::OnImGuiContent() {
                 }
             } else if constexpr (std::is_same_v<T, Quaterniond>) {
                 float y = arg.y();
-                if(ImGui::DragFloat("##QY", &y, 0.1f, -1.0f, 1.0f, "%.4f", ImGuiSliderFlags_AlwaysClamp)) {
+                if(ImGui::DragFloat("##QY", &y, 0.1f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
                     arg.y() = y;
                     if (!free_edit_mode_) {
                         arg.normalize();
@@ -371,7 +371,7 @@ void EditorPropertyQuaternion::OnImGuiContent() {
         std::visit([this](auto&& arg) {
             using T = std::decay_t<decltype(arg)>;
             if constexpr (std::is_same_v<T, Quaternionf>) {
-                if(ImGui::DragFloat("##QZ", &arg.z(), 0.1f, -1.0f, 1.0f, "%.4f", ImGuiSliderFlags_AlwaysClamp)) {
+                if(ImGui::DragFloat("##QZ", &arg.z(), 0.1f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
                     if (!free_edit_mode_) {
                         arg.normalize();
                     }
@@ -379,7 +379,7 @@ void EditorPropertyQuaternion::OnImGuiContent() {
                 }
             } else if constexpr (std::is_same_v<T, Quaterniond>) {
                 float z = arg.z();
-                if(ImGui::DragFloat("##QZ", &z, 0.1f, -1.0f, 1.0f, "%.4f", ImGuiSliderFlags_AlwaysClamp)) {
+                if(ImGui::DragFloat("##QZ", &z, 0.1f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
                     arg.z() = z;
                     if (!free_edit_mode_) {
                         arg.normalize();
@@ -407,7 +407,7 @@ void EditorPropertyQuaternion::OnImGuiContent() {
         std::visit([this](auto&& arg) {
             using T = std::decay_t<decltype(arg)>;
             if constexpr (std::is_same_v<T, Quaternionf>) {
-                if(ImGui::DragFloat("##QW", &arg.w(), -1.0f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+                if(ImGui::DragFloat("##QW", &arg.w(), 0.1f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
                     if (!free_edit_mode_) {
                         arg.normalize();
                     }

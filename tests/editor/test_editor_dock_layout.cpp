@@ -56,4 +56,32 @@ TEST_F(EditorDockLayoutTest, ResetRestoresTheDefaultSimulationDock) {
     EXPECT_EQ(Dock("###physics")->SelectedTabId, ImHashStr("###physics"));
 }
 
+TEST_F(EditorDockLayoutTest, BottomDockTabsConsoleAndPythonAndWidensSceneTree) {
+    gobot::BuildDefaultEditorDockLayout(dockspace_, ImVec2(1600, 900));
+    auto* console = Dock("###console");
+    auto* python = Dock("###python");
+    auto* scene_editor = Dock("###scene_editor");
+    auto* viewport = Dock("###scene_view3d");
+    auto* inspector = Dock("###inspector");
+    ASSERT_NE(console, nullptr);
+    ASSERT_NE(python, nullptr);
+    ASSERT_NE(scene_editor, nullptr);
+    ASSERT_NE(viewport, nullptr);
+    ASSERT_NE(inspector, nullptr);
+
+    // Console and Python share a single compact tabbed bottom dock with Console selected by default.
+    EXPECT_EQ(console, python);
+    EXPECT_EQ(console->SelectedTabId, ImHashStr("###console"));
+    EXPECT_EQ(ImGui::FindWindowSettingsByID(ImHashStr("###console"))->DockOrder, 0);
+    EXPECT_EQ(ImGui::FindWindowSettingsByID(ImHashStr("###python"))->DockOrder, 1);
+
+    // Wider SceneTree (19% of 1600 = 304px), generous Right Dock (>= 440px so Physics/Inspector never clip),
+    // and taller 3D viewport (78% of 900 = 702px).
+    EXPECT_GE(scene_editor->Size.x, 300.0f);
+    EXPECT_GE(inspector->Size.x, 440.0f);
+    EXPECT_GE(viewport->Size.y, 680.0f);
+    EXPECT_LT(console->Size.y, 240.0f);
+    EXPECT_GT(console->Pos.y, viewport->Pos.y);
+}
+
 } // namespace
