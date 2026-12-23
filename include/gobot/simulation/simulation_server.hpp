@@ -35,6 +35,7 @@ struct GOBOT_EXPORT SimulationPoseSnapshot {
     double simulation_time{0.0};
     std::uint64_t simulation_tick{0};
     std::uint64_t simulation_epoch{0};
+    std::uint64_t environment_epoch{0};
     std::uint32_t environment_id{0};
     bool has_simulation_state{false};
 };
@@ -177,6 +178,7 @@ public:
     bool ClearFixedStepCompletedCallback(FixedStepCompletedCallbackId callback_id);
     void ClearFixedStepCompletedCallback();
     [[nodiscard]] std::uint64_t GetSessionClockEpoch() const { return session_clock_epoch_; }
+    [[nodiscard]] std::uint64_t GetEnvironmentEpoch(std::size_t environment_index = 0) const;
 
     // Editor scheduling. All calls and callbacks stay on the owner thread.
     bool SetAsyncSteppingEnabled(bool enabled);
@@ -268,6 +270,9 @@ private:
 
     void ResetClock();
 
+    std::uint64_t AllocateNextEnvironmentEpoch(std::size_t environment_index);
+    void EnsureEnvironmentClocks(std::size_t environment_count);
+
     void LatchFailure(const char* operation);
 
     void SetLastError(std::string error);
@@ -308,8 +313,10 @@ private:
     struct EnvironmentClock {
         double simulation_time{0.0};
         std::uint64_t tick{0};
+        std::uint64_t epoch{1};
     };
     std::vector<EnvironmentClock> environment_clocks_;
+    std::vector<std::uint64_t> environment_epoch_watermarks_;
     std::string last_error_;
     PhysicsStepResult last_physics_step_result_;
     bool async_stepping_enabled_{false};

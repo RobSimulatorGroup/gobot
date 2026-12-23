@@ -139,6 +139,7 @@ const CameraObservationMetadata& RenderFrame::GetMetadata() const { return metad
 double RenderFrame::GetSimulationTime() const { return metadata_.simulation_time; }
 std::uint64_t RenderFrame::GetSimulationTick() const { return metadata_.simulation_tick; }
 std::uint64_t RenderFrame::GetSimulationEpoch() const { return metadata_.simulation_epoch; }
+std::uint64_t RenderFrame::GetEnvironmentEpoch() const { return metadata_.environment_epoch; }
 std::uint32_t RenderFrame::GetEnvironmentId() const { return metadata_.environment_id; }
 bool RenderFrame::HasSimulationState() const { return metadata_.has_simulation_state; }
 const std::string& RenderFrame::GetFrameId() const { return metadata_.frame_id; }
@@ -374,11 +375,10 @@ CapturedCameraPose ResolveCameraPoseForSnapshot(const ObservationSceneSnapshot& 
     if (const CapturedCameraPose* captured = snapshot.FindCameraById(camera_id)) {
         return *captured;
     }
-    auto* camera = Object::PointerCastTo<Camera3D>(ObjectDB::GetInstance(camera_id));
-    if (camera == nullptr || camera->IsDeletedInUndo()) {
-        throw std::runtime_error(std::string(role_label) + " camera is no longer valid");
-    }
-    return BuildLiveCameraPose(*camera);
+    throw std::runtime_error(
+            std::string(role_label) +
+            " camera (id=" + std::to_string(static_cast<std::uint64_t>(camera_id)) +
+            ") is missing from the provided ObservationSceneSnapshot");
 }
 
 CameraObservationMetadata BuildMetadataFromSnapshot(const ObservationSceneSnapshot& snapshot,
@@ -396,6 +396,7 @@ CameraObservationMetadata BuildMetadataFromSnapshot(const ObservationSceneSnapsh
     meta.simulation_time = snapshot.simulation_time;
     meta.simulation_tick = snapshot.simulation_tick;
     meta.simulation_epoch = snapshot.simulation_epoch;
+    meta.environment_epoch = snapshot.environment_epoch;
     meta.environment_id = snapshot.environment_id;
     meta.has_simulation_state = snapshot.has_simulation_state;
     meta.intrinsics = pose.ComputeIntrinsicsForResolution(width, height);
@@ -425,7 +426,10 @@ std::shared_ptr<RenderFrame> CameraSensor::Capture() {
         throw std::runtime_error("camera sensor camera or scene root is no longer valid");
     }
 
-    const ObservationSceneSnapshot snapshot = CaptureObservationSnapshot(root);
+    ObservationSceneSnapshot snapshot = CaptureObservationSnapshot(root);
+    if (snapshot.FindCameraById(camera_id_) == nullptr) {
+        snapshot.cameras.push_back(BuildLiveCameraPose(*camera));
+    }
     return Capture(snapshot);
 }
 
@@ -493,10 +497,22 @@ StereoCameraSensor::StereoCameraSensor(Camera3D* left_camera,
 
 StereoCameraFrame StereoCameraSensor::Capture() {
     auto* root = Object::PointerCastTo<Node>(ObjectDB::GetInstance(root_id_));
-    if (root == nullptr || root->IsDeletedInUndo()) {
-        throw std::runtime_error("stereo camera sensor scene root is no longer valid");
+    auto* left_camera = Object::PointerCastTo<Camera3D>(ObjectDB::GetInstance(left_camera_id_));
+    Camera3D* right_camera = symmetric_single_camera_
+                                     ? left_camera
+                                     : Object::PointerCastTo<Camera3D>(ObjectDB::GetInstance(right_camera_id_));
+    if (root == nullptr || root->IsDeletedInUndo() ||
+        left_camera == nullptr || left_camera->IsDeletedInUndo() ||
+        right_camera == nullptr || right_camera->IsDeletedInUndo()) {
+        throw std::runtime_error("stereo camera sensor camera or scene root is no longer valid");
     }
-    const ObservationSceneSnapshot snapshot = CaptureObservationSnapshot(root);
+    ObservationSceneSnapshot snapshot = CaptureObservationSnapshot(root);
+    if (snapshot.FindCameraById(left_camera_id_) == nullptr) {
+        snapshot.cameras.push_back(BuildLiveCameraPose(*left_camera));
+    }
+    if (!symmetric_single_camera_ && snapshot.FindCameraById(right_camera_id_) == nullptr) {
+        snapshot.cameras.push_back(BuildLiveCameraPose(*right_camera));
+    }
     return Capture(snapshot);
 }
 
@@ -510,6 +526,7 @@ StereoCameraFrame StereoCameraSensor::Capture(const ObservationSceneSnapshot& sn
     result.simulation_time = snapshot.simulation_time;
     result.simulation_tick = snapshot.simulation_tick;
     result.simulation_epoch = snapshot.simulation_epoch;
+    result.environment_epoch = snapshot.environment_epoch;
     result.environment_id = snapshot.environment_id;
     result.has_simulation_state = snapshot.has_simulation_state;
 

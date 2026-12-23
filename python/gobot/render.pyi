@@ -88,6 +88,7 @@ def capture_observation_snapshot(
     simulation_epoch: int = 0,
     environment_id: int = 0,
     has_simulation_state: bool = False,
+    environment_epoch: int = 0,
 ) -> ObservationSnapshot: ...
 
 def capture_rgb(

@@ -2014,4 +2014,110 @@ TEST(TestResourceFormatMJCF, s3_3_imports_cameras_with_poses_intrinsics_ortho_an
     gobot::Object::Delete(root);
     std::filesystem::remove_all(fixture_dir);
 }
+
+TEST(TestResourceFormatMJCF, s3_3_diagnoses_and_skips_unsupported_tracking_cameras_without_downgrading_to_fixed) {
+    const std::filesystem::path fixture_dir =
+            std::filesystem::temp_directory_path() / "gobot_mjcf_s3_3_tracking_cameras_test";
+    std::filesystem::remove_all(fixture_dir);
+    std::filesystem::create_directories(fixture_dir);
+
+    gobot::ProjectSettings project_settings;
+    const std::filesystem::path mjcf_path = fixture_dir / "tracking_cameras.xml";
+    {
+        std::ofstream file(mjcf_path);
+        file << R"(<mujoco model="tracking_cameras_bot">
+  <worldbody>
+    <camera name="world_fixed" pos="1.0 -2.0 1.2" fovy="50"/>
+    <camera name="cam_targetbody" pos="0.0 -2.0 1.0" mode="targetbody" target="target_box"/>
+    <camera name="cam_targetbodycom" pos="0.0 -2.0 1.2" mode="targetbodycom" target="target_box"/>
+    <body name="base_link" pos="0 0 0.5">
+      <inertial pos="0 0 0" mass="2" diaginertia="0.05 0.05 0.05"/>
+      <camera name="cam_track" pos="0.5 -1.0 0.5" mode="track"/>
+      <camera name="cam_trackcom" pos="0.5 -1.0 0.7" mode="trackcom"/>
+      <camera name="link_fixed" pos="0.05 0 0.1" mode="fixed" fovy="62"/>
+    </body>
+    <body name="target_box" pos="0.6 0 0.4">
+      <inertial pos="0 0 0" mass="1" diaginertia="0.02 0.02 0.02"/>
+      <geom type="box" size="0.1 0.1 0.1"/>
+    </body>
+  </worldbody>
+</mujoco>)";
+    }
+
+    auto mjcf_loader = gobot::MakeRef<gobot::ResourceFormatLoaderMJCF>();
+    auto resource = mjcf_loader->Load(mjcf_path.string(), {}, gobot::ResourceFormatLoader::CacheMode::Ignore);
+    ASSERT_TRUE(resource.IsValid()) << mjcf_loader->GetLastError();
+    auto packed = gobot::dynamic_pointer_cast<gobot::PackedScene>(resource);
+    ASSERT_TRUE(packed.IsValid());
+
+    // All 4 unsupported tracking modes must produce explicit diagnostics.
+    const auto& warnings = mjcf_loader->GetLastWarnings();
+    ASSERT_EQ(warnings.size(), 4u);
+    auto has_warning = [&](const std::string& a, const std::string& b, const std::string& c = "") {
+        for (const std::string& w : warnings) {
+            if (w.find(a) != std::string::npos &&
+                w.find(b) != std::string::npos &&
+                (c.empty() || w.find(c) != std::string::npos)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    EXPECT_TRUE(has_warning("cam_track", "'track'"));
+    EXPECT_TRUE(has_warning("cam_trackcom", "'trackcom'"));
+    EXPECT_TRUE(has_warning("cam_targetbody", "'targetbody'", "target_box"));
+    EXPECT_TRUE(has_warning("cam_targetbodycom", "'targetbodycom'", "target_box"));
+
+    gobot::Node* root = packed->Instantiate();
+    ASSERT_NE(root, nullptr);
+
+    // Fixed cameras import normally.
+    EXPECT_NE(gobot::Object::PointerCastTo<gobot::Camera3D>(
+                      root->GetNodeOrNull(gobot::NodePath("world_fixed"))),
+              nullptr);
+    EXPECT_NE(gobot::Object::PointerCastTo<gobot::Camera3D>(
+                      root->GetNodeOrNull(gobot::NodePath("base_link/link_fixed"))),
+              nullptr);
+
+    // Tracking cameras MUST NOT be silently imported as fixed Camera3D nodes.
+    EXPECT_EQ(root->GetNodeOrNull(gobot::NodePath("cam_targetbody")), nullptr);
+    EXPECT_EQ(root->GetNodeOrNull(gobot::NodePath("cam_targetbodycom")), nullptr);
+    EXPECT_EQ(root->GetNodeOrNull(gobot::NodePath("base_link/cam_track")), nullptr);
+    EXPECT_EQ(root->GetNodeOrNull(gobot::NodePath("base_link/cam_trackcom")), nullptr);
+
+    std::size_t camera_count = 0;
+    auto count_cameras = [&](auto&& self, const gobot::Node* node) -> void {
+        if (node == nullptr) {
+            return;
+        }
+        if (gobot::Object::PointerCastTo<gobot::Camera3D>(node) != nullptr) {
+            ++camera_count;
+        }
+        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+            self(self, node->GetChild(i));
+        }
+    };
+    count_cameras(count_cameras, root);
+    EXPECT_EQ(camera_count, 2u);
+
+    // Loading a clean fixed-only MJCF clears previous warnings.
+    const std::filesystem::path clean_path = fixture_dir / "fixed_only.xml";
+    {
+        std::ofstream file(clean_path);
+        file << R"(<mujoco model="fixed_only_bot">
+  <worldbody>
+    <camera name="overview" pos="1 0 1" mode="fixed" fovy="55"/>
+    <body name="base" pos="0 0 0.2">
+      <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
+    </body>
+  </worldbody>
+</mujoco>)";
+    }
+    auto clean_res = mjcf_loader->Load(clean_path.string(), {}, gobot::ResourceFormatLoader::CacheMode::Ignore);
+    ASSERT_TRUE(clean_res.IsValid()) << mjcf_loader->GetLastError();
+    EXPECT_TRUE(mjcf_loader->GetLastWarnings().empty());
+
+    gobot::Object::Delete(root);
+    std::filesystem::remove_all(fixture_dir);
+}
 #endif

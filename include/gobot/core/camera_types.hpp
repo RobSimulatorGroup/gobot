@@ -111,6 +111,7 @@ struct GOBOT_EXPORT CameraObservationMetadata {
     double simulation_time = 0.0;
     std::uint64_t simulation_tick = 0;
     std::uint64_t simulation_epoch = 0;
+    std::uint64_t environment_epoch = 0;
     std::uint32_t environment_id = 0;
     bool has_simulation_state = false;
     CameraIntrinsics intrinsics;

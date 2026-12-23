@@ -123,6 +123,7 @@ public:
     [[nodiscard]] double GetSimulationTime() const;
     [[nodiscard]] std::uint64_t GetSimulationTick() const;
     [[nodiscard]] std::uint64_t GetSimulationEpoch() const;
+    [[nodiscard]] std::uint64_t GetEnvironmentEpoch() const;
     [[nodiscard]] std::uint32_t GetEnvironmentId() const;
     [[nodiscard]] bool HasSimulationState() const;
     [[nodiscard]] const std::string& GetFrameId() const;
@@ -197,6 +198,7 @@ struct GOBOT_EXPORT StereoCameraFrame {
     double simulation_time = 0.0;
     std::uint64_t simulation_tick = 0;
     std::uint64_t simulation_epoch = 0;
+    std::uint64_t environment_epoch = 0;
     std::uint32_t environment_id = 0;
     bool has_simulation_state = false;
     std::string pair_id;

@@ -1005,6 +1005,7 @@ bool SimulationServer::CaptureSimulationPoseSnapshot(
                                               : static_cast<double>(simulation_time_);
         out_snapshot->simulation_tick = frame ? frame->tick : frame_count_;
         out_snapshot->simulation_epoch = frame ? frame->epoch : session_clock_epoch_;
+        out_snapshot->environment_epoch = GetEnvironmentEpoch(0);
         out_snapshot->environment_id = 0;
         out_snapshot->has_simulation_state = true;
         return true;
@@ -1130,9 +1131,21 @@ bool SimulationServer::CaptureSimulationPoseSnapshot(
     out_snapshot->simulation_time = sim_time;
     out_snapshot->simulation_tick = sim_tick;
     out_snapshot->simulation_epoch = sim_epoch;
+    out_snapshot->environment_epoch = GetEnvironmentEpoch(environment_index);
     out_snapshot->environment_id = static_cast<std::uint32_t>(environment_index);
     out_snapshot->has_simulation_state = true;
     return true;
+}
+
+std::uint64_t SimulationServer::GetEnvironmentEpoch(std::size_t environment_index) const {
+    if (environment_index < environment_clocks_.size()) {
+        return environment_clocks_[environment_index].epoch;
+    }
+    if (environment_index < environment_epoch_watermarks_.size() &&
+        environment_epoch_watermarks_[environment_index] > 0) {
+        return environment_epoch_watermarks_[environment_index];
+    }
+    return 1;
 }
 
 SimulationScene* SimulationServer::GetRuntimeScene() {
@@ -1353,9 +1366,12 @@ bool SimulationServer::ConfigureEnvironmentBatch(std::size_t environment_count) 
     }
 
     const std::size_t actual_count = std::max<std::size_t>(world_->GetEnvironmentCount(), 1u);
-    environment_clocks_.assign(actual_count, EnvironmentClock{});
-    environment_clocks_[0].simulation_time = static_cast<double>(simulation_time_);
-    environment_clocks_[0].tick = frame_count_;
+    environment_clocks_.resize(actual_count);
+    for (std::size_t i = 0; i < actual_count; ++i) {
+        environment_clocks_[i] = EnvironmentClock{0.0, 0, AllocateNextEnvironmentEpoch(i)};
+    }
+    simulation_time_ = 0.0;
+    frame_count_ = 0;
 
     last_error_.clear();
     return true;
@@ -1434,6 +1450,10 @@ int SimulationServer::PollWorker() {
     last_physics_step_result_ = frame->step;
     simulation_time_ = frame->simulation_time;
     frame_count_ = frame->tick;
+    if (!environment_clocks_.empty()) {
+        environment_clocks_[0].simulation_time = static_cast<double>(simulation_time_);
+        environment_clocks_[0].tick = frame_count_;
+    }
     const int advanced = completion->operation == SimulationWorker::Operation::Step &&
             frame->step.completed && frame->step.state_valid ? 1 : 0;
     const bool backend_initialized = frame->step.completed && frame->step.state_valid &&
@@ -1689,7 +1709,15 @@ bool SimulationServer::RequestCheckpoint() {
     if (faulted_ || !EnsureWorldReady()) return false;
     auto queued = dynamic_pointer_cast<QueuedPhysicsWorld>(world_);
     if (!queued) {
-        completed_checkpoint_ = {world_->CaptureCheckpoint(), frame_count_, simulation_time_};
+        completed_checkpoint_ = {world_->CaptureCheckpoint(), frame_count_, simulation_time_, {}, {}};
+        if (!environment_clocks_.empty()) {
+            completed_checkpoint_.environment_ticks.reserve(environment_clocks_.size());
+            completed_checkpoint_.environment_times.reserve(environment_clocks_.size());
+            for (const EnvironmentClock& clock : environment_clocks_) {
+                completed_checkpoint_.environment_ticks.push_back(clock.tick);
+                completed_checkpoint_.environment_times.push_back(clock.simulation_time);
+            }
+        }
         return completed_checkpoint_.physics.IsValid();
     }
     if (!worker_->CanSubmit()) return false;
@@ -1721,6 +1749,19 @@ bool SimulationServer::RequestRestoreCheckpoint(const SimulationCheckpoint& chec
         ResetClock();
         frame_count_ = checkpoint.tick;
         simulation_time_ = checkpoint.simulation_time;
+        const std::size_t env_count = std::max<std::size_t>(world_->GetEnvironmentCount(), 1u);
+        EnsureEnvironmentClocks(env_count);
+        if (!checkpoint.environment_ticks.empty() &&
+            checkpoint.environment_ticks.size() == checkpoint.environment_times.size()) {
+            const std::size_t count = std::min(env_count, checkpoint.environment_ticks.size());
+            for (std::size_t i = 0; i < count; ++i) {
+                environment_clocks_[i].tick = checkpoint.environment_ticks[i];
+                environment_clocks_[i].simulation_time = checkpoint.environment_times[i];
+            }
+        } else if (!environment_clocks_.empty()) {
+            environment_clocks_[0].tick = checkpoint.tick;
+            environment_clocks_[0].simulation_time = static_cast<double>(checkpoint.simulation_time);
+        }
         return ApplyWorldStateToScene();
     }
     SimulationWorker::Request request;
@@ -1760,9 +1801,12 @@ bool SimulationServer::ResetEnvironment(std::size_t environment_index) {
         SetLastError(runtime_scene_.GetLastError());
         return false;
     }
-    if (environment_index < environment_clocks_.size()) {
-        environment_clocks_[environment_index] = EnvironmentClock{};
-    }
+    const std::size_t env_count =
+            std::max<std::size_t>(world_->GetEnvironmentCount(), environment_index + 1);
+    EnsureEnvironmentClocks(env_count);
+    environment_clocks_[environment_index].simulation_time = 0.0;
+    environment_clocks_[environment_index].tick = 0;
+    environment_clocks_[environment_index].epoch = AllocateNextEnvironmentEpoch(environment_index);
     if (environment_index == 0) {
         simulation_time_ = 0.0;
         frame_count_ = 0;
@@ -1784,9 +1828,7 @@ bool SimulationServer::StepEnvironment(std::size_t environment_index, std::uint6
         }
     }
     const std::size_t env_count = std::max<std::size_t>(world_->GetEnvironmentCount(), 1u);
-    if (environment_clocks_.size() < env_count) {
-        environment_clocks_.resize(env_count);
-    }
+    EnsureEnvironmentClocks(env_count);
     if (environment_index < environment_clocks_.size()) {
         environment_clocks_[environment_index].simulation_time +=
                 static_cast<double>(ticks) * static_cast<double>(physics_world_settings_.fixed_time_step);
@@ -1811,9 +1853,7 @@ bool SimulationServer::StepEnvironmentBatch(std::uint64_t ticks, std::size_t wor
         return false;
     }
     const std::size_t env_count = std::max<std::size_t>(world_->GetEnvironmentCount(), 1u);
-    if (environment_clocks_.size() < env_count) {
-        environment_clocks_.resize(env_count);
-    }
+    EnsureEnvironmentClocks(env_count);
     const double dt_total =
             static_cast<double>(ticks) * static_cast<double>(physics_world_settings_.fixed_time_step);
     for (std::size_t i = 0; i < env_count; ++i) {
@@ -2261,8 +2301,36 @@ void SimulationServer::ResetClock() {
     faulted_ = false;
     deferred_scene_sync_pending_ = false;
     last_physics_step_result_ = {};
-    for (EnvironmentClock& clock : environment_clocks_) {
-        clock = EnvironmentClock{};
+    const std::size_t env_count = world_.IsValid()
+                                          ? std::max<std::size_t>(world_->GetEnvironmentCount(), 1u)
+                                          : std::max<std::size_t>(environment_clocks_.size(), 1u);
+    environment_clocks_.resize(env_count);
+    for (std::size_t i = 0; i < env_count; ++i) {
+        environment_clocks_[i] = EnvironmentClock{0.0, 0, AllocateNextEnvironmentEpoch(i)};
+    }
+}
+
+std::uint64_t SimulationServer::AllocateNextEnvironmentEpoch(std::size_t environment_index) {
+    if (environment_index >= environment_epoch_watermarks_.size()) {
+        environment_epoch_watermarks_.resize(environment_index + 1, 0);
+    }
+    std::uint64_t& watermark = environment_epoch_watermarks_[environment_index];
+    ++watermark;
+    if (watermark == 0) {
+        ++watermark;
+    }
+    return watermark;
+}
+
+void SimulationServer::EnsureEnvironmentClocks(std::size_t environment_count) {
+    const std::size_t target = std::max<std::size_t>(environment_count, 1u);
+    const std::size_t previous = environment_clocks_.size();
+    if (previous >= target) {
+        return;
+    }
+    environment_clocks_.resize(target);
+    for (std::size_t i = previous; i < target; ++i) {
+        environment_clocks_[i] = EnvironmentClock{0.0, 0, AllocateNextEnvironmentEpoch(i)};
     }
 }
 

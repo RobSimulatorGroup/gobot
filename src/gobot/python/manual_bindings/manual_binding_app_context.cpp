@@ -443,7 +443,8 @@ void RegisterManualAppContextBindings(py::module_& module) {
                                 pose.simulation_tick,
                                 pose.simulation_epoch,
                                 pose.environment_id,
-                                pose.has_simulation_state));
+                                pose.has_simulation_state,
+                                pose.environment_epoch));
             },
             py::arg("environment_index") = 0,
             "Capture a non-mutating, physics-decoupled ObservationSnapshot for the requested environment.")

@@ -241,7 +241,8 @@ ObservationSceneSnapshot CaptureObsFromServer(const SimulationServer& server, st
             pose.simulation_tick,
             pose.simulation_epoch,
             pose.environment_id,
-            pose.has_simulation_state);
+            pose.has_simulation_state,
+            pose.environment_epoch);
 }
 
 } // namespace
@@ -731,6 +732,265 @@ TEST(TestCameraObservations, HeadlessEglPixelAccurateOffCenterPinholeStereoDispa
         tree->Finalize();
         Object::Delete(tree);
     }
+}
+
+TEST(TestCameraObservations, SnapshotMissingCameraFailsClosedAndFrozenSnapshotIgnoresLiveMutations) {
+    auto render_server = std::make_unique<RenderServer>();
+
+    auto* world_root = Object::New<Node3D>();
+    world_root->SetName("World");
+
+    auto* in_snapshot_cam = Object::New<Camera3D>();
+    in_snapshot_cam->SetName("in_snapshot_cam");
+    in_snapshot_cam->SetPosition({0.2, -0.3, 1.1});
+    in_snapshot_cam->SetOpticalFrame(CameraOpticalFrame::OpenCV);
+    in_snapshot_cam->SetPinholeIntrinsics(64, 48, 80.0, 82.0, 32.0, 24.0);
+    in_snapshot_cam->SetStereoBaseline(0.10);
+    in_snapshot_cam->SetFrameId("orig_cam_frame");
+    world_root->AddChild(in_snapshot_cam);
+
+    auto* stereo_left = Object::New<Camera3D>();
+    stereo_left->SetName("stereo_left");
+    stereo_left->SetPosition({-0.05, 0.0, 1.0});
+    stereo_left->SetOpticalFrame(CameraOpticalFrame::OpenCV);
+    stereo_left->SetPinholeIntrinsics(64, 48, 80.0, 80.0, 32.0, 24.0);
+    stereo_left->SetFrameId("orig_left");
+    world_root->AddChild(stereo_left);
+
+    auto* stereo_right = Object::New<Camera3D>();
+    stereo_right->SetName("stereo_right");
+    stereo_right->SetPosition({0.05, 0.0, 1.0});
+    stereo_right->SetOpticalFrame(CameraOpticalFrame::OpenCV);
+    stereo_right->SetPinholeIntrinsics(64, 48, 80.0, 80.0, 32.0, 24.0);
+    stereo_right->SetFrameId("orig_right");
+    world_root->AddChild(stereo_right);
+
+    // Standalone cameras NOT parented under world_root (absent from snapshot).
+    auto* detached_cam = Object::New<Camera3D>();
+    detached_cam->SetName("detached_cam");
+    detached_cam->SetOpticalFrame(CameraOpticalFrame::OpenCV);
+    detached_cam->SetPinholeIntrinsics(64, 48, 80.0, 80.0, 32.0, 24.0);
+    detached_cam->SetStereoBaseline(0.12);
+
+    auto* detached_right = Object::New<Camera3D>();
+    detached_right->SetName("detached_right");
+    detached_right->SetOpticalFrame(CameraOpticalFrame::OpenCV);
+    detached_right->SetPinholeIntrinsics(64, 48, 80.0, 80.0, 32.0, 24.0);
+
+    const ObservationSceneSnapshot snap =
+            CaptureObservationSnapshot(world_root, 0.5, 42, 3, 1, true, 7);
+
+    RenderProductDesc desc;
+    desc.width = 64;
+    desc.height = 48;
+    desc.outputs = {RenderOutputType::Rgb};
+    desc.device = RenderDevice::Cpu;
+
+    // 1. Explicit snapshot MUST fail closed when camera is missing (monocular, single stereo, dual stereo).
+    CameraSensor detached_mono(detached_cam, world_root, desc);
+    EXPECT_THROW((void)detached_mono.Capture(snap), std::runtime_error);
+    // Live zero-arg Capture() still supports detached standalone cameras for legacy callers.
+    ASSERT_NE(detached_mono.Capture(), nullptr);
+
+    StereoCameraSensor detached_single_stereo(detached_cam, world_root, desc);
+    EXPECT_THROW((void)detached_single_stereo.Capture(snap), std::runtime_error);
+
+    StereoCameraSensor missing_right_stereo(stereo_left, detached_right, world_root, desc);
+    EXPECT_THROW((void)missing_right_stereo.Capture(snap), std::runtime_error);
+
+    StereoCameraSensor missing_left_stereo(detached_cam, stereo_right, world_root, desc);
+    EXPECT_THROW((void)missing_left_stereo.Capture(snap), std::runtime_error);
+
+    // 2. Repeated renders from the same snapshot ignore subsequent live camera mutations.
+    CameraSensor mono_sensor(in_snapshot_cam, world_root, desc);
+    StereoCameraSensor single_stereo_sensor(in_snapshot_cam, world_root, desc);
+    StereoCameraSensor dual_stereo_sensor(stereo_left, stereo_right, world_root, desc);
+
+    const auto mono_before = mono_sensor.Capture(snap);
+    const StereoCameraFrame single_before = single_stereo_sensor.Capture(snap);
+    const StereoCameraFrame dual_before = dual_stereo_sensor.Capture(snap);
+
+    // Mutate live pose, intrinsics, stereo baseline, and frame_id AFTER capturing snap.
+    in_snapshot_cam->SetPosition({5.0, -3.0, 2.0});
+    in_snapshot_cam->SetPinholeIntrinsics(64, 48, 150.0, 160.0, 12.0, 36.0);
+    in_snapshot_cam->SetStereoBaseline(0.45);
+    in_snapshot_cam->SetFrameId("mutated_cam_frame");
+    stereo_left->SetPosition({-2.0, 4.0, 0.0});
+    stereo_left->SetPinholeIntrinsics(64, 48, 200.0, 200.0, 10.0, 10.0);
+    stereo_right->SetPosition({2.0, 4.0, 0.0});
+    stereo_right->SetPinholeIntrinsics(64, 48, 200.0, 200.0, 50.0, 10.0);
+
+    const auto mono_after = mono_sensor.Capture(snap);
+    const StereoCameraFrame single_after = single_stereo_sensor.Capture(snap);
+    const StereoCameraFrame dual_after = dual_stereo_sensor.Capture(snap);
+
+    EXPECT_DOUBLE_EQ(mono_after->GetIntrinsics().fx, 80.0);
+    EXPECT_DOUBLE_EQ(mono_after->GetIntrinsics().fy, 82.0);
+    EXPECT_DOUBLE_EQ(mono_after->GetIntrinsics().cx, 32.0);
+    EXPECT_DOUBLE_EQ(mono_after->GetIntrinsics().cy, 24.0);
+    EXPECT_NEAR(mono_after->GetStereoBaseline(), 0.10, 1.0e-6);
+    EXPECT_DOUBLE_EQ(mono_after->GetStereoBaseline(), mono_before->GetStereoBaseline());
+    EXPECT_EQ(mono_after->GetFrameId(), "orig_cam_frame");
+    EXPECT_EQ(mono_after->GetEnvironmentEpoch(), 7u);
+    EXPECT_EQ(mono_after->GetSimulationEpoch(), 3u);
+    EXPECT_TRUE(mono_after->GetExtrinsics().world_from_camera_gl.isApprox(
+            mono_before->GetExtrinsics().world_from_camera_gl, 1.0e-12));
+
+    EXPECT_NEAR(single_after.baseline_m, 0.10, 1.0e-6);
+    EXPECT_DOUBLE_EQ(single_after.baseline_m, single_before.baseline_m);
+    EXPECT_EQ(single_after.environment_epoch, 7u);
+    EXPECT_DOUBLE_EQ(single_after.left->GetIntrinsics().fx, 80.0);
+    EXPECT_DOUBLE_EQ(single_after.right->GetIntrinsics().fx, 80.0);
+    EXPECT_EQ(single_after.left->GetFrameId(), "orig_cam_frame/left");
+    EXPECT_TRUE(single_after.left->GetExtrinsics().world_from_camera_gl.isApprox(
+            single_before.left->GetExtrinsics().world_from_camera_gl, 1.0e-12));
+    EXPECT_TRUE(single_after.right->GetExtrinsics().world_from_camera_gl.isApprox(
+            single_before.right->GetExtrinsics().world_from_camera_gl, 1.0e-12));
+
+    EXPECT_NEAR(dual_after.baseline_m, dual_before.baseline_m, 1.0e-12);
+    EXPECT_EQ(dual_after.environment_epoch, 7u);
+    EXPECT_DOUBLE_EQ(dual_after.left->GetIntrinsics().fx, 80.0);
+    EXPECT_DOUBLE_EQ(dual_after.right->GetIntrinsics().fx, 80.0);
+    EXPECT_TRUE(dual_after.left->GetExtrinsics().world_from_camera_gl.isApprox(
+            dual_before.left->GetExtrinsics().world_from_camera_gl, 1.0e-12));
+    EXPECT_TRUE(dual_after.right->GetExtrinsics().world_from_camera_gl.isApprox(
+            dual_before.right->GetExtrinsics().world_from_camera_gl, 1.0e-12));
+
+    Object::Delete(detached_cam);
+    Object::Delete(detached_right);
+    Object::Delete(world_root);
+}
+
+TEST(TestCameraObservations, EnvironmentEpochMonotonicAcrossPerEnvResetCheckpointRestoreAndBatchStep) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    auto render_server = std::make_unique<RenderServer>();
+    DualArmCameraRig rig = BuildDualArmCameraRig();
+
+    SimulationServer sim(PhysicsBackendType::MuJoCoCpu, false);
+    PhysicsWorldSettings settings;
+    settings.fixed_time_step = 0.002;
+    sim.SetPhysicsWorldSettings(settings);
+    ASSERT_TRUE(sim.BuildWorldFromScene(rig.world_root)) << sim.GetLastError();
+    ASSERT_TRUE(sim.ConfigureEnvironmentBatch(2)) << sim.GetLastError();
+
+    Ref<PhysicsWorld> world = sim.GetWorld();
+    ASSERT_TRUE(world.IsValid());
+
+    const std::uint64_t initial_sim_epoch = sim.GetSessionClockEpoch();
+    const std::uint64_t initial_env0_epoch = sim.GetEnvironmentEpoch(0);
+    const std::uint64_t initial_env1_epoch = sim.GetEnvironmentEpoch(1);
+    EXPECT_GE(initial_env0_epoch, 1u);
+    EXPECT_GE(initial_env1_epoch, 1u);
+
+    // 1. Batch step advances ticks/times without altering environment_epoch or simulation_epoch.
+    ASSERT_TRUE(world->SetEnvironmentJointControl(0, "DualRig", "left_shoulder", PhysicsJointControlMode::Position, 0.4));
+    ASSERT_TRUE(world->SetEnvironmentJointControl(1, "DualRig", "left_shoulder", PhysicsJointControlMode::Position, 0.8));
+    ASSERT_TRUE(sim.StepEnvironmentBatch(20)) << sim.GetLastError();
+
+    const ObservationSceneSnapshot batch_env0 = CaptureObsFromServer(sim, 0);
+    const ObservationSceneSnapshot batch_env1 = CaptureObsFromServer(sim, 1);
+    EXPECT_EQ(batch_env0.simulation_tick, 20u);
+    EXPECT_EQ(batch_env1.simulation_tick, 20u);
+    EXPECT_EQ(batch_env0.simulation_epoch, initial_sim_epoch);
+    EXPECT_EQ(batch_env1.simulation_epoch, initial_sim_epoch);
+    EXPECT_EQ(batch_env0.environment_epoch, initial_env0_epoch);
+    EXPECT_EQ(batch_env1.environment_epoch, initial_env1_epoch);
+
+    // 2. Per-environment ResetEnvironment(1): opposite trajectories reaching the exact same
+    //    (environment_id=1, simulation_epoch, tick=90, simulation_time=0.18s) MUST have distinct environment_epoch,
+    //    while env 0's epoch and global simulation_epoch remain unchanged.
+    ASSERT_TRUE(sim.StepEnvironment(1, 70)) << sim.GetLastError();
+    const ObservationSceneSnapshot env1_round1 = CaptureObsFromServer(sim, 1);
+    EXPECT_EQ(env1_round1.environment_id, 1u);
+    EXPECT_EQ(env1_round1.simulation_tick, 90u);
+    EXPECT_NEAR(env1_round1.simulation_time, 0.18, 1.0e-5);
+    EXPECT_EQ(env1_round1.simulation_epoch, initial_sim_epoch);
+    EXPECT_EQ(env1_round1.environment_epoch, initial_env1_epoch);
+    const Vector3d cam1_round1 =
+            env1_round1.FindCameraById(rig.left_wrist_cam->GetInstanceId())->extrinsics.world_position;
+
+    ASSERT_TRUE(sim.ResetEnvironment(1)) << sim.GetLastError();
+    EXPECT_EQ(sim.GetSessionClockEpoch(), initial_sim_epoch);
+    EXPECT_EQ(sim.GetEnvironmentEpoch(0), initial_env0_epoch);
+    EXPECT_GT(sim.GetEnvironmentEpoch(1), initial_env1_epoch);
+
+    ASSERT_TRUE(world->SetEnvironmentJointControl(1, "DualRig", "left_shoulder", PhysicsJointControlMode::Position, -0.8));
+    ASSERT_TRUE(sim.StepEnvironment(1, 90)) << sim.GetLastError();
+    const ObservationSceneSnapshot env1_round2 = CaptureObsFromServer(sim, 1);
+    const ObservationSceneSnapshot env0_still = CaptureObsFromServer(sim, 0);
+    EXPECT_EQ(env1_round2.environment_id, 1u);
+    EXPECT_EQ(env1_round2.simulation_tick, 90u);
+    EXPECT_NEAR(env1_round2.simulation_time, 0.18, 1.0e-5);
+    EXPECT_DOUBLE_EQ(env1_round2.simulation_time, env1_round1.simulation_time);
+    EXPECT_EQ(env1_round2.simulation_epoch, initial_sim_epoch);
+    EXPECT_GT(env1_round2.environment_epoch, env1_round1.environment_epoch);
+    EXPECT_EQ(env0_still.simulation_tick, 20u);
+    EXPECT_EQ(env0_still.environment_epoch, initial_env0_epoch);
+    const Vector3d cam1_round2 =
+            env1_round2.FindCameraById(rig.left_wrist_cam->GetInstanceId())->extrinsics.world_position;
+    EXPECT_GT((cam1_round1 - cam1_round2).norm(), 0.05);
+
+    // Confirm RenderFrame and StereoCameraFrame propagate environment_epoch faithfully.
+    RenderProductDesc desc;
+    desc.width = 16;
+    desc.height = 12;
+    desc.outputs = {RenderOutputType::Rgb};
+    desc.device = RenderDevice::Cpu;
+    CameraSensor wrist_sensor(rig.left_wrist_cam, rig.world_root, desc);
+    StereoCameraSensor head_stereo(rig.head_stereo, rig.world_root, desc);
+    const auto f_r1 = wrist_sensor.Capture(env1_round1);
+    const auto f_r2 = wrist_sensor.Capture(env1_round2);
+    const StereoCameraFrame s_r2 = head_stereo.Capture(env1_round2);
+    EXPECT_EQ(f_r1->GetEnvironmentEpoch(), env1_round1.environment_epoch);
+    EXPECT_EQ(f_r2->GetEnvironmentEpoch(), env1_round2.environment_epoch);
+    EXPECT_GT(f_r2->GetEnvironmentEpoch(), f_r1->GetEnvironmentEpoch());
+    EXPECT_EQ(s_r2.environment_epoch, env1_round2.environment_epoch);
+    EXPECT_EQ(s_r2.left->GetEnvironmentEpoch(), env1_round2.environment_epoch);
+    EXPECT_EQ(s_r2.right->GetEnvironmentEpoch(), env1_round2.environment_epoch);
+
+    // 3. Checkpoint save -> step (+target) -> checkpoint restore -> step (-target):
+    //    restores per-env ticks/times while monotonically advancing simulation_epoch AND every environment_epoch.
+    ASSERT_TRUE(sim.RequestCheckpoint()) << sim.GetLastError();
+    const SimulationCheckpoint checkpoint = sim.GetCompletedCheckpoint();
+    ASSERT_TRUE(checkpoint.physics.IsValid());
+
+    const std::uint64_t env0_epoch_pre_restore = sim.GetEnvironmentEpoch(0);
+    const std::uint64_t env1_epoch_pre_restore = sim.GetEnvironmentEpoch(1);
+
+    ASSERT_TRUE(world->SetEnvironmentJointControl(1, "DualRig", "left_shoulder", PhysicsJointControlMode::Position, 0.9));
+    ASSERT_TRUE(sim.StepEnvironmentBatch(30)) << sim.GetLastError();
+    const ObservationSceneSnapshot pre_restore_env1 = CaptureObsFromServer(sim, 1);
+    EXPECT_EQ(pre_restore_env1.simulation_tick, 120u);
+    EXPECT_EQ(pre_restore_env1.environment_epoch, env1_epoch_pre_restore);
+    const Vector3d cam1_pre_restore =
+            pre_restore_env1.FindCameraById(rig.left_wrist_cam->GetInstanceId())->extrinsics.world_position;
+
+    ASSERT_TRUE(sim.RequestRestoreCheckpoint(checkpoint)) << sim.GetLastError();
+    EXPECT_GT(sim.GetSessionClockEpoch(), initial_sim_epoch);
+    EXPECT_GT(sim.GetEnvironmentEpoch(0), env0_epoch_pre_restore);
+    EXPECT_GT(sim.GetEnvironmentEpoch(1), env1_epoch_pre_restore);
+
+    const ObservationSceneSnapshot restored_env0 = CaptureObsFromServer(sim, 0);
+    const ObservationSceneSnapshot restored_env1 = CaptureObsFromServer(sim, 1);
+    EXPECT_EQ(restored_env0.simulation_tick, 20u);
+    EXPECT_EQ(restored_env1.simulation_tick, 90u);
+    EXPECT_GT(restored_env0.environment_epoch, env0_epoch_pre_restore);
+    EXPECT_GT(restored_env1.environment_epoch, env1_epoch_pre_restore);
+
+    ASSERT_TRUE(world->SetEnvironmentJointControl(1, "DualRig", "left_shoulder", PhysicsJointControlMode::Position, -0.9));
+    ASSERT_TRUE(sim.StepEnvironmentBatch(30)) << sim.GetLastError();
+    const ObservationSceneSnapshot post_restore_env1 = CaptureObsFromServer(sim, 1);
+    EXPECT_EQ(post_restore_env1.simulation_tick, 120u);
+    EXPECT_GT(post_restore_env1.simulation_epoch, pre_restore_env1.simulation_epoch);
+    EXPECT_GT(post_restore_env1.environment_epoch, pre_restore_env1.environment_epoch);
+    const Vector3d cam1_post_restore =
+            post_restore_env1.FindCameraById(rig.left_wrist_cam->GetInstanceId())->extrinsics.world_position;
+    EXPECT_GT((cam1_pre_restore - cam1_post_restore).norm(), 0.02);
+
+    rig.Destroy();
 }
 
 } // namespace gobot

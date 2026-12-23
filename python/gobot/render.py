@@ -197,6 +197,7 @@ def capture_observation_snapshot(
     simulation_epoch: int = 0,
     environment_id: int = 0,
     has_simulation_state: bool = False,
+    environment_epoch: int = 0,
 ) -> ObservationSnapshot:
     """Capture a single immutable ObservationSnapshot shared across cameras."""
     return _core._capture_observation_snapshot(
@@ -206,6 +207,7 @@ def capture_observation_snapshot(
         int(simulation_epoch),
         int(environment_id),
         bool(has_simulation_state),
+        int(environment_epoch),
     )
 
 

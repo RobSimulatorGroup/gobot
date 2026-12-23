@@ -480,10 +480,28 @@ SceneState::NodeData MakeAngularMomentumSensorNode(const mjModel* model,
     return MakeCommonSensorNode("AngularMomentumSensor3D", name, parent, sensor_ids, model);
 }
 
+const char* MJCFCameraModeName(int mode) {
+    switch (mode) {
+        case mjCAMLIGHT_FIXED:
+            return "fixed";
+        case mjCAMLIGHT_TRACK:
+            return "track";
+        case mjCAMLIGHT_TRACKCOM:
+            return "trackcom";
+        case mjCAMLIGHT_TARGETBODY:
+            return "targetbody";
+        case mjCAMLIGHT_TARGETBODYCOM:
+            return "targetbodycom";
+        default:
+            return "unknown";
+    }
+}
+
 void AddSensorsAndSitesToSceneState(const Ref<SceneState>& state,
                                     const mjModel* model,
                                     const std::unordered_map<int, int>& body_to_link_node,
-                                    int robot_index) {
+                                    int robot_index,
+                                    std::vector<std::string>* out_warnings) {
     if (!state.IsValid() || model == nullptr) {
         return;
     }
@@ -612,7 +630,35 @@ void AddSensorsAndSitesToSceneState(const Ref<SceneState>& state,
 
     // Import compiled MJCF <camera> elements as Camera3D nodes attached to their parent body
     // (or to the robot root when attached to worldbody, body_id == 0).
+    // Only fixed-mode cameras are imported in S3.3; tracking/targeting modes emit an explicit
+    // diagnostic and are skipped rather than silently downgraded to fixed cameras.
     for (int cam_id = 0; cam_id < model->ncam; ++cam_id) {
+        const std::string raw_name =
+                GetMuJoCoName(model, mjOBJ_CAMERA, cam_id, fmt::format("camera_{}", cam_id));
+        const int cam_mode = model->cam_mode[cam_id];
+        const int target_body_id = model->cam_targetbodyid[cam_id];
+        if (cam_mode != mjCAMLIGHT_FIXED || target_body_id >= 0) {
+            std::string warning;
+            if (target_body_id >= 0 && target_body_id < model->nbody) {
+                const std::string target_name = GetMuJoCoName(
+                        model, mjOBJ_BODY, target_body_id, fmt::format("body_{}", target_body_id));
+                warning = fmt::format(
+                        "MJCF camera '{}' uses unsupported mode '{}' (target='{}'); "
+                        "only 'fixed' cameras are currently supported, so this camera was not imported.",
+                        raw_name, MJCFCameraModeName(cam_mode), target_name);
+            } else {
+                warning = fmt::format(
+                        "MJCF camera '{}' uses unsupported mode '{}'; "
+                        "only 'fixed' cameras are currently supported, so this camera was not imported.",
+                        raw_name, MJCFCameraModeName(cam_mode));
+            }
+            LOG_WARN("{}", warning);
+            if (out_warnings != nullptr) {
+                out_warnings->push_back(std::move(warning));
+            }
+            continue;
+        }
+
         const int body_id = model->cam_bodyid[cam_id];
         int parent_node_index = -1;
         if (body_id == 0) {
@@ -624,8 +670,6 @@ void AddSensorsAndSitesToSceneState(const Ref<SceneState>& state,
             continue;
         }
 
-        const std::string raw_name =
-                GetMuJoCoName(model, mjOBJ_CAMERA, cam_id, fmt::format("camera_{}", cam_id));
         auto& siblings = sibling_names_by_parent[parent_node_index];
         std::string node_name = raw_name;
         if (siblings.contains(node_name)) {
@@ -1687,9 +1731,13 @@ Ref<Resource> ReadMJCFPackedScene(const std::string& path,
                                   const std::string& original_path,
                                   RobotImportMeshes& meshes,
                                   ResourceImportFiles* import_files,
-                                  std::string* out_error) {
+                                  std::string* out_error,
+                                  std::vector<std::string>* out_warnings) {
     if (out_error != nullptr) {
         out_error->clear();
+    }
+    if (out_warnings != nullptr) {
+        out_warnings->clear();
     }
     auto set_error = [&](std::string message) -> Ref<Resource> {
         if (out_error != nullptr) {
@@ -1899,7 +1947,7 @@ Ref<Resource> ReadMJCFPackedScene(const std::string& path,
             }
         }
     }
-    AddSensorsAndSitesToSceneState(state, model.get(), body_to_link_node, robot_index);
+    AddSensorsAndSitesToSceneState(state, model.get(), body_to_link_node, robot_index, out_warnings);
 
     LOG_INFO("MJCF '{}' generated PackedScene with {} nodes.", path, state->GetNodeCount());
     return packed_scene;
@@ -1922,7 +1970,8 @@ Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
     ResourceImportFiles files;
     auto* pending = cache_mode == CacheMode::Ignore ? nullptr : &files;
     RobotImportMeshes meshes(cache_mode, pending);
-    Ref<Resource> resource = ReadMJCFPackedScene(path, original_path, meshes, pending, &last_error_);
+    Ref<Resource> resource = ReadMJCFPackedScene(
+            path, original_path, meshes, pending, &last_error_, &last_warnings_);
     if (!resource.IsValid() || !files.Commit()) {
         return {};
     }
@@ -1932,7 +1981,7 @@ Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
 
 Ref<Resource> ResourceFormatLoaderMJCF::LoadForImport(const std::string& path, ResourceImportFiles& files) {
     RobotImportMeshes meshes(CacheMode::Ignore, &files);
-    return ReadMJCFPackedScene(path, path, meshes, &files, &last_error_);
+    return ReadMJCFPackedScene(path, path, meshes, &files, &last_error_, &last_warnings_);
 }
 
 bool ResourceFormatLoaderMJCF::RecognizePath(const std::string& path, const std::string& type_hint) const {
@@ -1972,6 +2021,7 @@ GOBOT_REGISTRATION {
     Class_<ResourceFormatLoaderMJCF>("ResourceFormatLoaderMJCF")
             .constructor()(CtorAsRawPtr)
             .method("get_last_error", &ResourceFormatLoaderMJCF::GetLastError)
+            .method("get_last_warnings", &ResourceFormatLoaderMJCF::GetLastWarnings)
             .method("is_mujoco_available", &ResourceFormatLoaderMJCF::IsMuJoCoAvailable);
 
 };

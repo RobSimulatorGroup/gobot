@@ -114,17 +114,45 @@ def test_mjcf_cameras_multienv_observation_and_stereo_sync() -> None:
         assert snap0.simulation_tick == 60
         assert snap1.simulation_tick == 90
         assert snap1.simulation_time > snap0.simulation_time
+        assert snap0.environment_epoch >= 1
+        assert snap1.environment_epoch >= 1
         assert len(snap0.cameras) == 3
+
+        # P1-2: resetting env 1 bumps ONLY env 1's environment_epoch while keeping
+        # global simulation_epoch and env 0's environment_epoch unchanged.
+        env0_epoch_before = snap0.environment_epoch
+        env1_epoch_before = snap1.environment_epoch
+        sim_epoch_before = snap1.simulation_epoch
+        ctx.reset_batch_env(1)
+        ctx.set_batch_joint_position_target(1, "py_camera_bot", "arm_pan", 0.55)
+        ctx.step_batch_env(1, 90)
+        snap1_round2 = ctx.capture_observation_snapshot(environment_index=1)
+        snap0_after = ctx.capture_observation_snapshot(environment_index=0)
+        assert snap1_round2.simulation_tick == 90
+        assert math.isclose(snap1_round2.simulation_time, snap1.simulation_time, rel_tol=1e-9)
+        assert snap1_round2.simulation_epoch == sim_epoch_before
+        assert snap1_round2.environment_epoch > env1_epoch_before
+        assert snap0_after.environment_epoch == env0_epoch_before
 
         cam0 = snap0.find_camera("wrist_rgb")
         cam1 = snap1.find_camera("wrist_rgb")
-        assert cam0 is not None and cam1 is not None
+        cam1_r2 = snap1_round2.find_camera("wrist_rgb")
+        assert cam0 is not None and cam1 is not None and cam1_r2 is not None
         p0 = np.asarray(cam0["extrinsics"]["world_position"])
         p1 = np.asarray(cam1["extrinsics"]["world_position"])
+        p1_r2 = np.asarray(cam1_r2["extrinsics"]["world_position"])
         r0 = np.asarray(cam0["extrinsics"]["world_from_opencv"])[:3, :3]
         r1 = np.asarray(cam1["extrinsics"]["world_from_opencv"])[:3, :3]
         assert float(np.linalg.norm(p0 - p1)) > 0.02
+        assert float(np.linalg.norm(p1 - p1_r2)) > 0.02
         assert float(np.linalg.norm(r0 - r1)) > 0.3
+
+        # P1-1: detached camera missing from explicit snapshot MUST fail closed (never fall back to live camera).
+        detached_cam = gobot.create_node("Camera3D", "detached_cam")
+        detached_cam.set_pinhole_intrinsics(128, 96, 80.0, 80.0, 64.0, 48.0)
+        detached_cam.stereo_baseline = 0.15
+        detached_mono = gobot.render.CameraSensor(detached_cam, root=root, device="cpu")
+        detached_stereo = gobot.render.StereoCameraSensor(detached_cam, root=root, device="cpu")
 
         # Real pixel rendering + synchronized stereo disparity when EGL is available.
         wrist_sensor = gobot.render.CameraSensor(
@@ -141,10 +169,27 @@ def test_mjcf_cameras_multienv_observation_and_stereo_sync() -> None:
                 return
             raise
 
+        for fn in (lambda: detached_mono.capture(snap0), lambda: detached_stereo.capture(snap0)):
+            try:
+                fn()
+                raise AssertionError("explicit snapshot with missing camera must raise RuntimeError")
+            except RuntimeError as error:
+                assert "missing from the provided ObservationSceneSnapshot" in str(error), str(error)
+
+        # Mutating live camera intrinsics after snap0 MUST NOT change repeated renders from snap0.
+        orig_fx = wrist_frame.intrinsics["fx"]
+        wrist_cam.set_pinhole_intrinsics(128, 96, 150.0, 150.0, 20.0, 20.0)
+        wrist_frame_again = wrist_sensor.capture(snap0)
+        assert math.isclose(wrist_frame_again.intrinsics["fx"], orig_fx, rel_tol=1e-9)
+
         assert wrist_frame.environment_id == 0
+        assert wrist_frame.environment_epoch == snap0.environment_epoch
         assert wrist_frame.simulation_tick == 60
         assert math.isclose(wrist_frame.simulation_time, snap0.simulation_time, rel_tol=1e-9)
         assert stereo_frame.environment_id == 0
+        assert stereo_frame.environment_epoch == snap0.environment_epoch
+        assert stereo_frame.left.environment_epoch == snap0.environment_epoch
+        assert stereo_frame.right.environment_epoch == snap0.environment_epoch
         assert stereo_frame.simulation_tick == 60
         assert stereo_frame.left.simulation_time == stereo_frame.right.simulation_time
         assert stereo_frame.left.simulation_tick == stereo_frame.right.simulation_tick
@@ -159,6 +204,7 @@ def test_mjcf_cameras_multienv_observation_and_stereo_sync() -> None:
         # Also test headless stereo disparity on a centered box scene at rest (snap at env 0 after reset).
         ctx.reset_batch_env(0)
         snap_rest = ctx.capture_observation_snapshot(environment_index=0)
+        assert snap_rest.environment_epoch > env0_epoch_before
         stereo_rest = stereo_sensor.capture(snap_rest)
         id_l = stereo_rest.left["instance_id"].numpy()
         id_r = stereo_rest.right["instance_id"].numpy()

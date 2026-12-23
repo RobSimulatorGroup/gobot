@@ -249,6 +249,7 @@ struct GOBOT_EXPORT ObservationSceneSnapshot {
     double simulation_time = 0.0;
     std::uint64_t simulation_tick = 0;
     std::uint64_t simulation_epoch = 0;
+    std::uint64_t environment_epoch = 0;
     std::uint32_t environment_id = 0;
     bool has_simulation_state = false;
 
@@ -265,7 +266,8 @@ GOBOT_EXPORT ObservationSceneSnapshot CaptureObservationSnapshot(
         std::uint64_t simulation_tick = 0,
         std::uint64_t simulation_epoch = 0,
         std::uint32_t environment_id = 0,
-        bool has_simulation_state = false);
+        bool has_simulation_state = false,
+        std::uint64_t environment_epoch = 0);
 GOBOT_EXPORT ObservationSceneSnapshot CaptureObservationSnapshotWithOverrides(
         const Node* scene_root,
         const std::unordered_map<const Node3D*, Affine3>& world_transform_overrides,
@@ -273,7 +275,8 @@ GOBOT_EXPORT ObservationSceneSnapshot CaptureObservationSnapshotWithOverrides(
         std::uint64_t simulation_tick = 0,
         std::uint64_t simulation_epoch = 0,
         std::uint32_t environment_id = 0,
-        bool has_simulation_state = false);
+        bool has_simulation_state = false,
+        std::uint64_t environment_epoch = 0);
 GOBOT_EXPORT RenderViewSnapshot CaptureRenderViewSnapshot(const Camera3D& camera,
                                                           RenderViewMode mode = RenderViewMode::Viewport);
 GOBOT_EXPORT RenderViewSnapshot CaptureRenderViewSnapshot(const Camera3D& camera,

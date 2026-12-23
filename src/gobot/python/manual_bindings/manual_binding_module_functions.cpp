@@ -447,6 +447,9 @@ void RegisterManualModuleFunctions(py::module_& module) {
             .def_property_readonly("simulation_epoch", [](const ObservationSceneSnapshot& s) {
                 return s.simulation_epoch;
             })
+            .def_property_readonly("environment_epoch", [](const ObservationSceneSnapshot& s) {
+                return s.environment_epoch;
+            })
             .def_property_readonly("environment_id", [](const ObservationSceneSnapshot& s) {
                 return s.environment_id;
             })
@@ -475,6 +478,7 @@ void RegisterManualModuleFunctions(py::module_& module) {
             .def_property_readonly("simulation_time", &RenderFrame::GetSimulationTime)
             .def_property_readonly("simulation_tick", &RenderFrame::GetSimulationTick)
             .def_property_readonly("simulation_epoch", &RenderFrame::GetSimulationEpoch)
+            .def_property_readonly("environment_epoch", &RenderFrame::GetEnvironmentEpoch)
             .def_property_readonly("environment_id", &RenderFrame::GetEnvironmentId)
             .def_property_readonly("has_simulation_state", &RenderFrame::HasSimulationState)
             .def_property_readonly("frame_id", &RenderFrame::GetFrameId)
@@ -581,6 +585,7 @@ void RegisterManualModuleFunctions(py::module_& module) {
             .def_readonly("simulation_time", &StereoCameraFrame::simulation_time)
             .def_readonly("simulation_tick", &StereoCameraFrame::simulation_tick)
             .def_readonly("simulation_epoch", &StereoCameraFrame::simulation_epoch)
+            .def_readonly("environment_epoch", &StereoCameraFrame::environment_epoch)
             .def_readonly("environment_id", &StereoCameraFrame::environment_id)
             .def_readonly("has_simulation_state", &StereoCameraFrame::has_simulation_state)
             .def_readonly("pair_id", &StereoCameraFrame::pair_id)
@@ -658,7 +663,8 @@ void RegisterManualModuleFunctions(py::module_& module) {
                   std::uint64_t simulation_tick,
                   std::uint64_t simulation_epoch,
                   std::uint32_t environment_id,
-                  bool has_simulation_state) {
+                  bool has_simulation_state,
+                  std::uint64_t environment_epoch) {
                    EnsureRuntimeContext();
                    Node* root = root_object.is_none()
                                         ? ActiveSceneRoot()
@@ -672,14 +678,16 @@ void RegisterManualModuleFunctions(py::module_& module) {
                                                       simulation_tick,
                                                       simulation_epoch,
                                                       environment_id,
-                                                      has_simulation_state));
+                                                      has_simulation_state,
+                                                      environment_epoch));
                },
                py::arg("root") = py::none(),
                py::arg("simulation_time") = 0.0,
                py::arg("simulation_tick") = 0,
                py::arg("simulation_epoch") = 0,
                py::arg("environment_id") = 0,
-               py::arg("has_simulation_state") = false);
+               py::arg("has_simulation_state") = false,
+               py::arg("environment_epoch") = 0);
 
     module.def("_get_raster_settings", []() {
         EnsureRenderContext();

@@ -791,11 +791,13 @@ ObservationSceneSnapshot CaptureObservationSnapshot(const Node* scene_root,
                                                     std::uint64_t simulation_tick,
                                                     std::uint64_t simulation_epoch,
                                                     std::uint32_t environment_id,
-                                                    bool has_simulation_state) {
+                                                    bool has_simulation_state,
+                                                    std::uint64_t environment_epoch) {
     ObservationSceneSnapshot obs;
     obs.simulation_time = simulation_time;
     obs.simulation_tick = simulation_tick;
     obs.simulation_epoch = simulation_epoch;
+    obs.environment_epoch = environment_epoch;
     obs.environment_id = environment_id;
     obs.has_simulation_state = has_simulation_state;
     obs.render_scene = BuildRenderSceneSnapshotInternal(scene_root, nullptr, &obs.cameras);
@@ -809,11 +811,13 @@ ObservationSceneSnapshot CaptureObservationSnapshotWithOverrides(
         std::uint64_t simulation_tick,
         std::uint64_t simulation_epoch,
         std::uint32_t environment_id,
-        bool has_simulation_state) {
+        bool has_simulation_state,
+        std::uint64_t environment_epoch) {
     ObservationSceneSnapshot obs;
     obs.simulation_time = simulation_time;
     obs.simulation_tick = simulation_tick;
     obs.simulation_epoch = simulation_epoch;
+    obs.environment_epoch = environment_epoch;
     obs.environment_id = environment_id;
     obs.has_simulation_state = has_simulation_state;
     const auto* overrides_ptr = world_transform_overrides.empty() ? nullptr : &world_transform_overrides;
