@@ -897,6 +897,15 @@ def main():
         assert abs(test_joint.joint_reference_position - 0.25) < 1e-6
         assert test_joint.mimic_joint == "master"
         assert abs(test_joint.mimic_compliance - 1.6e-5) < 1e-8
+        assert len(test_joint.mimic_impedance) == 5
+        assert abs(test_joint.mimic_impedance[0] - 0.95) < 1e-5
+        assert abs(test_joint.mimic_impedance[1] - 0.99) < 1e-5
+        try:
+            test_joint.mimic_impedance = [0.99, 0.5, 0.001, 0.5, 2.0]
+            raise AssertionError("expected invalid mimic_impedance to be rejected")
+        except RuntimeError:
+            pass
+        assert abs(test_joint.mimic_impedance[0] - 0.95) < 1e-5
 
     # P1.2f: Python set_transform / set_global_transform must author instance overrides,
     # support undo/redo, and survive disk save/reload; dangling literal strings colliding

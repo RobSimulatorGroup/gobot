@@ -29,6 +29,19 @@ const PhysicsJointState& RequiredJointStateForHandle(const PyJoint3DHandle& hand
     return *joint_state;
 }
 
+Variant MakeRealVectorPropertyVariant(const Joint3D* joint,
+                                      const std::string& property_name,
+                                      const std::vector<RealType>& values) {
+    // Obtain the reflected std::vector<RealType> Variant from libgobot.so so its RTTR
+    // type identity and policy stay in libgobot's visibility domain across _core.so.
+    Variant container = joint->Get(property_name);
+    if (container.is_valid() && container.get_type().is_sequential_container()) {
+        container.get_value<std::vector<RealType>>() = values;
+        return container;
+    }
+    return Variant(values);
+}
+
 } // namespace
 
 void RegisterManualRobotBindings(PyRobot3DClass& robot3d_class,
@@ -421,7 +434,10 @@ void RegisterManualRobotBindings(PyRobot3DClass& robot3d_class,
                           },
                           [](PyJoint3DHandle& handle, const std::vector<RealType>& mimic_impedance) {
                               Joint3D* joint = handle.ResolveAs<Joint3D>();
-                              ExecuteSetNodeProperty(joint, "mimic_impedance", Variant(mimic_impedance));
+                              ExecuteSetNodeProperty(
+                                      joint,
+                                      "mimic_impedance",
+                                      MakeRealVectorPropertyVariant(joint, "mimic_impedance", mimic_impedance));
                           })
             .def_property("drive_mode",
                           [](const PyJoint3DHandle& handle) {
@@ -485,7 +501,8 @@ void RegisterManualRobotBindings(PyRobot3DClass& robot3d_class,
                           },
                           [](PyJoint3DHandle& handle, const std::vector<RealType>& gear) {
                               Joint3D* joint = handle.ResolveAs<Joint3D>();
-                              ExecuteSetNodeProperty(joint, "gear", Variant(gear));
+                              ExecuteSetNodeProperty(
+                                      joint, "gear", MakeRealVectorPropertyVariant(joint, "gear", gear));
                           })
             .def("set_position_target",
                  [](PyJoint3DHandle& handle, RealType target_position) {
