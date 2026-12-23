@@ -1202,9 +1202,8 @@ bool ModelBuilder::AddAuthoredRobotToSpec(void* parent_spec_ptr,
                 SetLastError("MuJoCo does not preserve non-convex TriangleMeshShape3D contacts: " + shape.scene_path);
                 return false;
             }
-            const std::string shape_name = shape.name.empty()
-                                                   ? fmt::format("{}{}_geom_{}", prefix, link.name, shape_index)
-                                                   : prefix + SanitizeMuJoCoName(shape.name);
+            const std::string shape_name =
+                    ResolveRobotShapeMuJoCoName(prefix, link, shape, shape_index);
             AddShapeGeomToBody(parent_spec,
                                body,
                                shape,

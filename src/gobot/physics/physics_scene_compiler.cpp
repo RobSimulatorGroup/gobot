@@ -166,7 +166,10 @@ bool HasCollisionShapeDescendant(const Node* node, const Node* root_node) {
     return false;
 }
 
-bool IsImplicitVirtualRootLink(const Link3D* link, const PhysicsRobotSnapshot& robot_snapshot) {
+bool IsImplicitVirtualRootLink(const Link3D* link,
+                               std::string_view scoped_link_name,
+                               const std::vector<PhysicsJointSnapshot>& joints,
+                               std::size_t joint_begin = 0) {
     if (link == nullptr || link->GetRole() == LinkRole::VirtualRoot) {
         return link != nullptr;
     }
@@ -178,8 +181,8 @@ bool IsImplicitVirtualRootLink(const Link3D* link, const PhysicsRobotSnapshot& r
     if (has_inertial) {
         return false;
     }
-    for (const PhysicsJointSnapshot& joint : robot_snapshot.joints) {
-        if (joint.child_link == link->GetName()) {
+    for (std::size_t idx = joint_begin; idx < joints.size(); ++idx) {
+        if (joints[idx].child_link == scoped_link_name) {
             return false;
         }
     }
@@ -187,6 +190,13 @@ bool IsImplicitVirtualRootLink(const Link3D* link, const PhysicsRobotSnapshot& r
         return false;
     }
     return !HasVisualMeshDescendant(link, link);
+}
+
+std::string ScopeIdentifier(const std::string& scope_prefix, const std::string& name) {
+    if (name.empty() || scope_prefix.empty()) {
+        return name;
+    }
+    return scope_prefix + name;
 }
 
 void ExpandXYBounds(const Vector3& point, Vector2* xy_min, Vector2* xy_max, bool* initialized) {
@@ -611,19 +621,293 @@ void CollectRobotNodes(const Node* node,
                        PhysicsSceneSnapshot* scene_snapshot,
                        PhysicsSceneBindings* scene_bindings,
                        const Affine3& parent_global_transform,
-                       std::optional<std::size_t> parent_link_index = std::nullopt) {
+                       std::optional<std::size_t> parent_link_index = std::nullopt,
+                       std::optional<std::size_t> parent_joint_index = std::nullopt,
+                       const std::string& scope_prefix = {}) {
     if (node->GetInstanceId() != scene_binding->robot_id &&
-        (Object::PointerCastTo<Robot3D>(node) || Object::PointerCastTo<RigidBody3D>(node))) {
+        Object::PointerCastTo<RigidBody3D>(node) != nullptr) {
         CollectSceneNodes(node, scene_snapshot, scene_bindings, parent_global_transform);
         return;
     }
+
     const Node3D* node_3d = Object::PointerCastTo<Node3D>(node);
     const Affine3 global_transform = ResolveNodeGlobalTransform(node_3d, parent_global_transform);
+
+    if (const auto* sub_robot = Object::PointerCastTo<Robot3D>(node);
+        sub_robot != nullptr && node->GetInstanceId() != scene_binding->robot_id) {
+        if (!sub_robot->IsMountedSubRobot() || !parent_joint_index.has_value()) {
+            CollectSceneNodes(node, scene_snapshot, scene_bindings, parent_global_transform);
+            return;
+        }
+
+        const std::size_t mount_joint_idx = *parent_joint_index;
+        const std::string sub_robot_path = CanonicalScenePath(sub_robot);
+        const auto* mount_joint_node = Object::PointerCastTo<Joint3D>(sub_robot->GetParent());
+        if (mount_joint_node == nullptr) {
+            throw CaptureError(sub_robot_path, "Mounted Robot3D parent must be a Joint3D.");
+        }
+
+        // Reject mounting multiple Robot3D children or mixing a direct Link3D child
+        // with a mounted Robot3D under the same mount Joint3D.
+        std::size_t mounted_sub_robot_siblings = 0;
+        bool has_direct_link_sibling = false;
+        for (std::size_t idx = 0; idx < mount_joint_node->GetChildCount(); ++idx) {
+            const Node* sibling = mount_joint_node->GetChild(static_cast<int>(idx));
+            if (Object::PointerCastTo<Robot3D>(sibling) != nullptr) {
+                ++mounted_sub_robot_siblings;
+            } else if (Object::PointerCastTo<Link3D>(sibling) != nullptr) {
+                has_direct_link_sibling = true;
+            }
+        }
+        if (mounted_sub_robot_siblings > 1 || has_direct_link_sibling) {
+            throw CaptureError(
+                    CanonicalScenePath(mount_joint_node),
+                    fmt::format("Mount Joint3D '{}' must have at most one mounted Robot3D child "
+                                "and cannot mix a mounted Robot3D with a direct Link3D child.",
+                                mount_joint_node->GetName()));
+        }
+
+        if (robot_snapshot->joints[mount_joint_idx].parent_link.empty()) {
+            if (!parent_link_index.has_value()) {
+                throw CaptureError(
+                        CanonicalScenePath(mount_joint_node),
+                        fmt::format("Mount Joint3D '{}' mounting Robot3D '{}' requires an authored "
+                                    "or enclosing parent Link3D.",
+                                    mount_joint_node->GetName(),
+                                    sub_robot->GetName()));
+            }
+            robot_snapshot->joints[mount_joint_idx].parent_link =
+                    robot_snapshot->links[*parent_link_index].name;
+        }
+
+        if (robot_snapshot->joints[mount_joint_idx].name.empty()) {
+            throw CaptureError(
+                    CanonicalScenePath(mount_joint_node),
+                    fmt::format("Mount Joint3D mounting Robot3D '{}' must have a non-empty name.",
+                                sub_robot->GetName()));
+        }
+
+        const std::string sub_scope = robot_snapshot->joints[mount_joint_idx].name + "/";
+        const std::size_t link_begin = robot_snapshot->links.size();
+        const std::size_t joint_begin = robot_snapshot->joints.size();
+
+        for (std::size_t index = 0; index < sub_robot->GetChildCount(); ++index) {
+            CollectRobotNodes(sub_robot->GetChild(static_cast<int>(index)),
+                              robot_snapshot,
+                              scene_binding,
+                              scene_snapshot,
+                              scene_bindings,
+                              global_transform,
+                              std::nullopt,
+                              std::nullopt,
+                              sub_scope);
+        }
+
+        const std::size_t link_end = robot_snapshot->links.size();
+        const std::size_t joint_end = robot_snapshot->joints.size();
+        if (link_begin == link_end) {
+            throw CaptureError(
+                    sub_robot_path,
+                    fmt::format("Mounted Robot3D '{}' contains no Link3D nodes.",
+                                sub_robot->GetName()));
+        }
+
+        // Classify implicit VirtualRoot links within the mounted sub-robot's immediate scope.
+        // Links belonging to deeper nested mounted sub-robots (containing a further '/') were
+        // already resolved when those inner mounts finished.
+        const auto is_direct_sub_scope = [&](const std::string& name) {
+            return name.size() > sub_scope.size() &&
+                   name.compare(0, sub_scope.size(), sub_scope) == 0 &&
+                   name.find('/', sub_scope.size()) == std::string::npos;
+        };
+        for (std::size_t idx = link_begin; idx < link_end; ++idx) {
+            if (!is_direct_sub_scope(robot_snapshot->links[idx].name)) {
+                continue;
+            }
+            const auto* link_node = Object::PointerCastTo<Link3D>(
+                    ObjectDB::GetInstance(scene_binding->link_ids[idx]));
+            if (IsImplicitVirtualRootLink(link_node,
+                                          robot_snapshot->links[idx].name,
+                                          robot_snapshot->joints,
+                                          joint_begin)) {
+                robot_snapshot->links[idx].role = PhysicsLinkRole::VirtualRoot;
+            }
+        }
+
+        std::unordered_set<std::string> sub_virtual_root_names;
+        std::unordered_set<std::string> sub_child_link_names;
+        for (std::size_t idx = link_begin; idx < link_end; ++idx) {
+            if (!is_direct_sub_scope(robot_snapshot->links[idx].name)) {
+                continue;
+            }
+            if (robot_snapshot->links[idx].role == PhysicsLinkRole::VirtualRoot) {
+                sub_virtual_root_names.insert(robot_snapshot->links[idx].name);
+            }
+        }
+        for (std::size_t idx = joint_begin; idx < joint_end; ++idx) {
+            const PhysicsJointSnapshot& sub_joint = robot_snapshot->joints[idx];
+            if (!sub_joint.child_link.empty()) {
+                sub_child_link_names.insert(sub_joint.child_link);
+            }
+            if (is_direct_sub_scope(sub_joint.name) &&
+                static_cast<JointType>(sub_joint.joint_type) == JointType::Floating &&
+                (sub_joint.parent_link.empty() ||
+                 sub_virtual_root_names.contains(sub_joint.parent_link))) {
+                throw CaptureError(
+                        sub_joint.scene_path,
+                        fmt::format("Cannot mount Robot3D '{}' because it has root Floating joint '{}'; "
+                                    "remove or replace the Floating joint before mounting onto a Joint3D.",
+                                    sub_robot->GetName(),
+                                    sub_joint.name));
+            }
+        }
+
+        std::vector<std::size_t> physical_root_indices;
+        std::vector<std::size_t> virtual_root_indices;
+        for (std::size_t idx = link_begin; idx < link_end; ++idx) {
+            if (!is_direct_sub_scope(robot_snapshot->links[idx].name)) {
+                continue;
+            }
+            if (sub_child_link_names.contains(robot_snapshot->links[idx].name)) {
+                continue;
+            }
+            if (robot_snapshot->links[idx].role == PhysicsLinkRole::VirtualRoot) {
+                virtual_root_indices.push_back(idx);
+            } else {
+                physical_root_indices.push_back(idx);
+            }
+        }
+
+        const std::string outer_parent_link = robot_snapshot->joints[mount_joint_idx].parent_link;
+        const bool mount_is_fixed =
+                static_cast<JointType>(robot_snapshot->joints[mount_joint_idx].joint_type) ==
+                JointType::Fixed;
+        const std::string authored_child_link = mount_joint_node->GetChildLink();
+
+        if (!virtual_root_indices.empty() && physical_root_indices.empty()) {
+            // Sub-robot starts from a VirtualRoot (e.g. URDF/MJCF world dummy link).
+            if (virtual_root_indices.size() > 1) {
+                throw CaptureError(
+                        sub_robot_path,
+                        fmt::format("Mounted Robot3D '{}' has {} unattached VirtualRoot links; "
+                                    "expected a single root link.",
+                                    sub_robot->GetName(),
+                                    virtual_root_indices.size()));
+            }
+            const std::string& vr_name = robot_snapshot->links[virtual_root_indices.front()].name;
+            std::vector<std::size_t> vr_child_joints;
+            for (std::size_t idx = joint_begin; idx < joint_end; ++idx) {
+                if (robot_snapshot->joints[idx].parent_link == vr_name) {
+                    vr_child_joints.push_back(idx);
+                }
+            }
+            if (vr_child_joints.empty()) {
+                throw CaptureError(
+                        sub_robot_path,
+                        fmt::format("Mounted Robot3D '{}' contains only VirtualRoot '{}' with no physical links.",
+                                    sub_robot->GetName(),
+                                    vr_name));
+            }
+            if (mount_is_fixed) {
+                for (std::size_t j_idx : vr_child_joints) {
+                    robot_snapshot->joints[j_idx].parent_link = outer_parent_link;
+                }
+                robot_snapshot->joints[mount_joint_idx].child_link = vr_name;
+                robot_snapshot->joints[mount_joint_idx].structural_child_link_paths = {
+                        robot_snapshot->links[virtual_root_indices.front()].scene_path};
+            } else {
+                if (vr_child_joints.size() != 1 ||
+                    static_cast<JointType>(robot_snapshot->joints[vr_child_joints.front()].joint_type) !=
+                            JointType::Fixed) {
+                    throw CaptureError(
+                            CanonicalScenePath(mount_joint_node),
+                            fmt::format("Movable mount Joint3D '{}' cannot mount Robot3D '{}' whose "
+                                        "VirtualRoot '{}' has movable or multiple outgoing joints.",
+                                        mount_joint_node->GetName(),
+                                        sub_robot->GetName(),
+                                        vr_name));
+                }
+                const std::size_t dummy_idx = vr_child_joints.front();
+                const std::string target_link = robot_snapshot->joints[dummy_idx].child_link;
+                robot_snapshot->joints[mount_joint_idx].child_link = target_link;
+                for (std::size_t idx = link_begin; idx < link_end; ++idx) {
+                    if (robot_snapshot->links[idx].name == target_link) {
+                        robot_snapshot->joints[mount_joint_idx].structural_child_link_paths = {
+                                robot_snapshot->links[idx].scene_path};
+                        break;
+                    }
+                }
+                robot_snapshot->joints.erase(
+                        robot_snapshot->joints.begin() + static_cast<std::ptrdiff_t>(dummy_idx));
+                scene_binding->joint_ids.erase(
+                        scene_binding->joint_ids.begin() + static_cast<std::ptrdiff_t>(dummy_idx));
+            }
+        } else {
+            if (!virtual_root_indices.empty()) {
+                throw CaptureError(
+                        sub_robot_path,
+                        fmt::format("Mounted Robot3D '{}' mixes unattached VirtualRoot and physical root links.",
+                                    sub_robot->GetName()));
+            }
+            std::optional<std::size_t> resolved_root_idx;
+            if (!authored_child_link.empty()) {
+                const std::string scoped_authored = ScopeIdentifier(sub_scope, authored_child_link);
+                for (std::size_t idx : physical_root_indices) {
+                    if (robot_snapshot->links[idx].name == scoped_authored ||
+                        robot_snapshot->links[idx].name == authored_child_link) {
+                        resolved_root_idx = idx;
+                        break;
+                    }
+                }
+                if (!resolved_root_idx.has_value()) {
+                    throw CaptureError(
+                            CanonicalScenePath(mount_joint_node),
+                            fmt::format("Mount Joint3D '{}' specifies child_link '{}', which is not a "
+                                        "root physical Link3D of mounted Robot3D '{}'.",
+                                        mount_joint_node->GetName(),
+                                        authored_child_link,
+                                        sub_robot->GetName()));
+                }
+                if (physical_root_indices.size() > 1) {
+                    throw CaptureError(
+                            sub_robot_path,
+                            fmt::format("Mounted Robot3D '{}' has {} unattached root Link3D nodes; "
+                                        "a mounted articulation must have a single root Link3D.",
+                                        sub_robot->GetName(),
+                                        physical_root_indices.size()));
+                }
+            } else {
+                if (physical_root_indices.size() != 1) {
+                    throw CaptureError(
+                            sub_robot_path,
+                            fmt::format("Mounted Robot3D '{}' has {} unattached root Link3D nodes; "
+                                        "a mounted articulation must have a single root Link3D.",
+                                        sub_robot->GetName(),
+                                        physical_root_indices.size()));
+                }
+                resolved_root_idx = physical_root_indices.front();
+            }
+
+            robot_snapshot->joints[mount_joint_idx].child_link =
+                    robot_snapshot->links[*resolved_root_idx].name;
+            robot_snapshot->joints[mount_joint_idx].structural_child_link_paths = {
+                    robot_snapshot->links[*resolved_root_idx].scene_path};
+        }
+
+        // Scope and merge collision_exclusions declared on the mounted sub-robot.
+        for (const auto& pair : sub_robot->GetCollisionExclusions()) {
+            robot_snapshot->collision_exclusions.push_back(
+                    {ScopeIdentifier(sub_scope, pair[0]), ScopeIdentifier(sub_scope, pair[1])});
+        }
+        return;
+    }
+
     std::optional<std::size_t> link_index = parent_link_index;
+    std::optional<std::size_t> joint_index = std::nullopt;
 
     if (const auto* link = Object::PointerCastTo<Link3D>(node)) {
         PhysicsLinkSnapshot snapshot;
-        snapshot.name = link->GetName();
+        snapshot.name = ScopeIdentifier(scope_prefix, link->GetName());
         snapshot.scene_path = CanonicalScenePath(link);
         snapshot.role = link->GetRole() == LinkRole::VirtualRoot
                                 ? PhysicsLinkRole::VirtualRoot
@@ -643,10 +927,10 @@ void CollectRobotNodes(const Node* node,
         scene_binding->link_ids.push_back(link->GetInstanceId());
     } else if (const auto* joint = Object::PointerCastTo<Joint3D>(node)) {
         PhysicsJointSnapshot snapshot;
-        snapshot.name = joint->GetName();
+        snapshot.name = ScopeIdentifier(scope_prefix, joint->GetName());
         snapshot.scene_path = CanonicalScenePath(joint);
-        snapshot.parent_link = joint->GetParentLink();
-        snapshot.child_link = joint->GetChildLink();
+        snapshot.parent_link = ScopeIdentifier(scope_prefix, joint->GetParentLink());
+        snapshot.child_link = ScopeIdentifier(scope_prefix, joint->GetChildLink());
         snapshot.local_transform = joint->GetTransform();
         if (const auto* parent = Object::PointerCastTo<Link3D>(joint->GetParent())) {
             snapshot.structural_parent_link_path = CanonicalScenePath(parent);
@@ -695,7 +979,7 @@ void CollectRobotNodes(const Node* node,
         snapshot.affine_actuator_position_gain = joint->GetAffineActuatorPositionGain();
         snapshot.affine_actuator_velocity_gain = joint->GetAffineActuatorVelocityGain();
         snapshot.affine_actuator_inherit_range = joint->GetAffineActuatorInheritRange();
-        snapshot.mimic_joint = joint->GetMimicJoint();
+        snapshot.mimic_joint = ScopeIdentifier(scope_prefix, joint->GetMimicJoint());
         snapshot.mimic_multiplier = joint->GetMimicMultiplier();
         snapshot.mimic_offset = joint->GetMimicOffset();
         snapshot.mimic_stiffness = joint->GetMimicStiffness();
@@ -704,11 +988,13 @@ void CollectRobotNodes(const Node* node,
         snapshot.mimic_damping_ratio = joint->GetMimicDampingRatio();
         snapshot.mimic_impedance = joint->GetMimicImpedance();
         snapshot.joint_type = static_cast<int>(joint->GetJointType());
+        joint_index = robot_snapshot->joints.size();
         robot_snapshot->joints.push_back(std::move(snapshot));
         scene_binding->joint_ids.push_back(joint->GetInstanceId());
     } else if (const auto* collision_shape = Object::PointerCastTo<CollisionShape3D>(node)) {
         PhysicsShapeSnapshot snapshot = CaptureShapeSnapshot(collision_shape, global_transform);
         if (link_index.has_value()) {
+            snapshot.name = ScopeIdentifier(scope_prefix, snapshot.name);
             robot_snapshot->links[*link_index].collision_shapes.push_back(std::move(snapshot));
         } else {
             scene_snapshot->loose_collision_shapes.push_back(std::move(snapshot));
@@ -719,6 +1005,7 @@ void CollectRobotNodes(const Node* node,
                                               ? robot_snapshot->links[*link_index].name
                                               : std::string{};
         auto value = CaptureSensorSnapshot(sensor, link_name, global_transform);
+        value.name = ScopeIdentifier(scope_prefix, value.name);
         value.scene_order = scene_snapshot->total_sensor_count++;
         robot_snapshot->sensors.push_back(std::move(value));
     }
@@ -732,7 +1019,9 @@ void CollectRobotNodes(const Node* node,
                           scene_snapshot,
                           scene_bindings,
                           global_transform,
-                          link_index);
+                          link_index,
+                          joint_index,
+                          scope_prefix);
     }
 }
 
@@ -790,7 +1079,9 @@ void CollectSceneNodes(const Node* node,
         for (std::size_t index = 0; index < robot_snapshot.links.size(); ++index) {
             const auto* link = Object::PointerCastTo<Link3D>(
                     ObjectDB::GetInstance(scene_binding.link_ids[index]));
-            if (IsImplicitVirtualRootLink(link, robot_snapshot)) {
+            if (IsImplicitVirtualRootLink(link,
+                                          robot_snapshot.links[index].name,
+                                          robot_snapshot.joints)) {
                 robot_snapshot.links[index].role = PhysicsLinkRole::VirtualRoot;
             }
         }

@@ -58,7 +58,8 @@ void CollectRobotJointsRecursive(Node* node, const Robot3D* owning_robot, std::v
     if (node == nullptr || out_joints == nullptr) {
         return;
     }
-    if (node != owning_robot && Object::PointerCastTo<Robot3D>(node) != nullptr) {
+    if (node != owning_robot && Object::PointerCastTo<Robot3D>(node) != nullptr &&
+        !Robot3D::IsMountedSubRobot(node)) {
         return;
     }
     if (auto* joint = Object::PointerCastTo<Joint3D>(node)) {
@@ -71,20 +72,29 @@ void CollectRobotJointsRecursive(Node* node, const Robot3D* owning_robot, std::v
 
 void CollectRobotLinksRecursive(Node* node,
                                 const Robot3D* owning_robot,
-                                std::unordered_map<std::string, Link3D*>* out_links) {
+                                std::unordered_map<std::string, Link3D*>* out_links,
+                                const std::string& scope_prefix = {}) {
     if (node == nullptr || out_links == nullptr) {
         return;
     }
-    if (node != owning_robot && Object::PointerCastTo<Robot3D>(node) != nullptr) {
-        return;
+    std::string child_scope = scope_prefix;
+    if (const auto* sub_robot = Object::PointerCastTo<Robot3D>(node);
+        sub_robot != nullptr && node != owning_robot) {
+        if (!sub_robot->IsMountedSubRobot()) {
+            return;
+        }
+        if (const auto* mount_joint = Object::PointerCastTo<Joint3D>(sub_robot->GetParent());
+            mount_joint != nullptr && !mount_joint->GetName().empty()) {
+            child_scope = scope_prefix + mount_joint->GetName() + "/";
+        }
     }
     if (auto* link = Object::PointerCastTo<Link3D>(node)) {
         if (!link->GetName().empty()) {
-            out_links->emplace(link->GetName(), link);
+            out_links->emplace(scope_prefix + link->GetName(), link);
         }
     }
     for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
-        CollectRobotLinksRecursive(node->GetChild(static_cast<int>(i)), owning_robot, out_links);
+        CollectRobotLinksRecursive(node->GetChild(static_cast<int>(i)), owning_robot, out_links, child_scope);
     }
 }
 
@@ -109,10 +119,49 @@ std::unordered_map<std::string, double> EstimateRuntimeJointEffectiveInertias(
     std::unordered_map<std::string, Link3D*> links_by_name;
     CollectRobotLinksRecursive(robot, robot, &links_by_name);
 
-    std::unordered_map<std::string, std::vector<Joint3D*>> outgoing_joints;
+    std::unordered_map<std::string, std::vector<std::pair<Joint3D*, std::string>>> outgoing_joints;
+    const auto scoped_joint_name = [&](const Joint3D* j) {
+        return Robot3D::GetMountedScopePrefix(j, robot) + j->GetName();
+    };
+    const auto resolve_joint_parent_link = [&](const Joint3D* j) -> std::string {
+        const std::string scope = Robot3D::GetMountedScopePrefix(j, robot);
+        if (!j->GetParentLink().empty()) {
+            return scope + j->GetParentLink();
+        }
+        if (const auto* parent_link = Object::PointerCastTo<Link3D>(j->GetParent())) {
+            return scope + parent_link->GetName();
+        }
+        return {};
+    };
+    const auto resolve_joint_child_link = [&](const Joint3D* j) -> std::string {
+        const std::string scope = Robot3D::GetMountedScopePrefix(j, robot);
+        for (std::size_t i = 0; i < j->GetChildCount(); ++i) {
+            if (const auto* mounted = Object::PointerCastTo<Robot3D>(j->GetChild(static_cast<int>(i)));
+                mounted != nullptr && mounted->IsMountedSubRobot()) {
+                const std::string sub_scope = scope + j->GetName() + "/";
+                if (!j->GetChildLink().empty()) {
+                    return sub_scope + j->GetChildLink();
+                }
+                for (std::size_t k = 0; k < mounted->GetChildCount(); ++k) {
+                    if (const auto* root_link = Object::PointerCastTo<Link3D>(mounted->GetChild(static_cast<int>(k)))) {
+                        return sub_scope + root_link->GetName();
+                    }
+                }
+            }
+        }
+        if (!j->GetChildLink().empty()) {
+            return scope + j->GetChildLink();
+        }
+        return {};
+    };
     for (Joint3D* joint : joints) {
-        if (joint != nullptr && !joint->GetParentLink().empty() && !joint->GetChildLink().empty()) {
-            outgoing_joints[joint->GetParentLink()].push_back(joint);
+        if (joint == nullptr) {
+            continue;
+        }
+        const std::string p_link = resolve_joint_parent_link(joint);
+        const std::string c_link = resolve_joint_child_link(joint);
+        if (!p_link.empty() && !c_link.empty()) {
+            outgoing_joints[p_link].push_back({joint, c_link});
         }
     }
 
@@ -137,9 +186,10 @@ std::unordered_map<std::string, double> EstimateRuntimeJointEffectiveInertias(
         // wrist roll joints (e.g. M10iA J4/J6, Panda J7) naturally reflect their low axial inertia.
         std::unordered_set<std::string> visited_links;
         std::queue<std::string> q;
-        if (!joint->GetChildLink().empty()) {
-            visited_links.insert(joint->GetChildLink());
-            q.push(joint->GetChildLink());
+        const std::string start_child_link = resolve_joint_child_link(joint);
+        if (!start_child_link.empty()) {
+            visited_links.insert(start_child_link);
+            q.push(start_child_link);
         }
         while (!q.empty()) {
             const std::string cur_link = q.front();
@@ -175,15 +225,15 @@ std::unordered_map<std::string, double> EstimateRuntimeJointEffectiveInertias(
             }
 
             if (const auto oit = outgoing_joints.find(cur_link); oit != outgoing_joints.end()) {
-                for (Joint3D* child_joint : oit->second) {
-                    if (child_joint != nullptr && visited_links.insert(child_joint->GetChildLink()).second) {
-                        q.push(child_joint->GetChildLink());
+                for (const auto& [child_joint, child_link_name] : oit->second) {
+                    if (child_joint != nullptr && visited_links.insert(child_link_name).second) {
+                        q.push(child_link_name);
                     }
                 }
             }
         }
 
-        result[joint->GetName()] = std::max(inertia_est, 1e-4);
+        result[scoped_joint_name(joint)] = std::max(inertia_est, 1e-4);
     }
     return result;
 }

@@ -49,14 +49,7 @@ namespace gobot {
 namespace {
 
 Robot3D* FindRobotAncestor(Node* node) {
-    Node* current = node;
-    while (current) {
-        if (auto* robot = Object::PointerCastTo<Robot3D>(current)) {
-            return robot;
-        }
-        current = current->GetParent();
-    }
-    return nullptr;
+    return Robot3D::FindOwningRobot(node);
 }
 
 Robot3D* FindFirstRobot(Node* node) {
@@ -64,7 +57,8 @@ Robot3D* FindFirstRobot(Node* node) {
         return nullptr;
     }
 
-    if (auto* robot = Object::PointerCastTo<Robot3D>(node)) {
+    if (auto* robot = Object::PointerCastTo<Robot3D>(node);
+        robot != nullptr && !robot->IsMountedSubRobot()) {
         return robot;
     }
 

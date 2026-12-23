@@ -35,7 +35,8 @@ void CollectRobotsRecursive(Node* node, std::vector<Robot3D*>& out) {
     if (node == nullptr) {
         return;
     }
-    if (auto* robot = Object::PointerCastTo<Robot3D>(node)) {
+    if (auto* robot = Object::PointerCastTo<Robot3D>(node);
+        robot != nullptr && !robot->IsMountedSubRobot()) {
         out.push_back(robot);
     }
     for (std::size_t i = 0; i < node->GetChildCount(); ++i) {

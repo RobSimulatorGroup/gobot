@@ -59,6 +59,28 @@ inline std::string SanitizeMuJoCoName(std::string name) {
     return name;
 }
 
+inline std::string ResolveRobotShapeMuJoCoName(const std::string& robot_prefix,
+                                               const PhysicsLinkSnapshot& link,
+                                               const PhysicsShapeSnapshot& shape,
+                                               std::size_t shape_index) {
+    if (shape.name.empty()) {
+        return fmt::format("{}{}_geom_{}", robot_prefix, link.name, shape_index);
+    }
+    // Preserve '/' scope separators from mounted articulated sub-robots so scoped
+    // shapes (`mount/col`) never collide with flat shapes (`mount_col`).
+    std::string sanitized = shape.name;
+    for (char& c : sanitized) {
+        const bool valid = std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '/';
+        if (!valid) {
+            c = '_';
+        }
+    }
+    if (sanitized.empty()) {
+        sanitized = "robot";
+    }
+    return robot_prefix + sanitized;
+}
+
 inline void SetMuJoCoVector3(double* target, const Vector3& value) {
     target[0] = value.x();
     target[1] = value.y();
@@ -122,9 +144,7 @@ inline std::vector<std::string> ResolveLooseSceneGeomNames(const PhysicsSceneSna
                     continue;
                 }
                 const std::string geom_name =
-                        shape.name.empty()
-                                ? fmt::format("{}{}_geom_{}", prefix, link.name, shape_index)
-                                : prefix + SanitizeMuJoCoName(shape.name);
+                        ResolveRobotShapeMuJoCoName(prefix, link, shape, shape_index);
                 used_geom_names.insert(geom_name);
                 if (shape.type == PhysicsShapeType::Mesh) {
                     used_mesh_names.insert(geom_name + "_mesh");
