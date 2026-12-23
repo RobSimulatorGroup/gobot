@@ -38,6 +38,7 @@ add_test(NAME ControlSdk.CppFacade COMMAND test_control_sdk_cpp)
 add_executable(test_control_core_objects
     test_control_sdk_cpp.cpp
     $<TARGET_OBJECTS:gobot_core>
+    $<TARGET_OBJECTS:gobot_vendored_coal>
 )
 set_target_properties(test_control_core_objects
     PROPERTIES
@@ -119,6 +120,22 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(test_control_qp PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 add_test(NAME ControlSdk.QpAndCertifier COMMAND test_control_qp)
+
+add_executable(test_control_collision
+    test_control_collision.cpp
+)
+target_include_directories(test_control_collision
+    PRIVATE
+        "${PROJECT_SOURCE_DIR}/src"
+)
+target_link_libraries(test_control_collision PRIVATE Gobot::gobot Threads::Threads)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_control_collision PRIVATE m)
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    target_compile_options(test_control_collision PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME ControlSdk.CollisionCoal COMMAND test_control_collision)
 
 add_library(gobot_companion_alloc_test_lib STATIC
     companion_alloc_lib.cpp

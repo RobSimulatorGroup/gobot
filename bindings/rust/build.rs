@@ -39,6 +39,17 @@ const REQUIRED_ABI_SYMBOLS: &[&str] = &[
     "gobot_qp_solver_capacity",
     "gobot_qp_solver_solve",
     "gobot_alloc_check_is_enabled",
+    "gobot_collision_shape_create_sphere",
+    "gobot_collision_shape_create_convex",
+    "gobot_collision_shape_destroy",
+    "gobot_collision_solver_create",
+    "gobot_collision_solver_destroy",
+    "gobot_collision_transform_aabbs",
+    "gobot_collision_broad_phase_batch",
+    "gobot_collision_distance",
+    "gobot_collision_distance_batch",
+    "gobot_collision_prepare_witness_context",
+    "gobot_collision_witness_slopes_batch",
 ];
 
 fn emit_rerun_tree(path: &Path) {
@@ -209,9 +220,14 @@ fn audit_shared_library(shared_lib: &Path, target_os: &str) {
                 continue;
             }
             let low = name.to_ascii_lowercase();
-            if low.contains("eigen") || low.contains("proxsuite") || low.contains("proxqp") {
+            if low.contains("eigen")
+                || low.contains("proxsuite")
+                || low.contains("proxqp")
+                || low.contains("coal")
+                || low.contains("fcl")
+            {
                 panic!(
-                    "Gobot control SDK pre-link audit REJECTED {}: leaked internal Eigen/ProxSuite symbol '{name}'.",
+                    "Gobot control SDK pre-link audit REJECTED {}: leaked internal Eigen/ProxSuite/Coal symbol '{name}'.",
                     shared_lib.display()
                 );
             }
@@ -257,6 +273,30 @@ fn audit_static_library(static_lib: &Path, target_os: &str) {
                 "Gobot control SDK pre-link audit REJECTED {}: detected crtfastmath / set_fast_math.",
                 static_lib.display()
             );
+        }
+        // Static archive ODR guard (M1.4 Option B): vendored real-time Coal MUST
+        // live strictly in `gobot_coal_rt` and never define `namespace coal` or
+        // `hpp::fcl` symbols that could collide with planning `libcoal.so`.
+        for line in nm_out.lines() {
+            if line.contains("4coal")
+                && !line.contains("13gobot_coal_rt")
+                && (line.contains("_ZN4coal")
+                    || line.contains("_ZNK4coal")
+                    || line.contains("_ZTVN4coal")
+                    || line.contains("_ZTIN4coal")
+                    || line.contains("_ZTSN4coal"))
+            {
+                panic!(
+                    "Gobot control SDK pre-link audit REJECTED {}: leaked un-isolated `namespace coal` symbol in static archive: {line}",
+                    static_lib.display()
+                );
+            }
+            if line.contains("3hpp3fcl") {
+                panic!(
+                    "Gobot control SDK pre-link audit REJECTED {}: leaked `hpp::fcl` symbol in static archive: {line}",
+                    static_lib.display()
+                );
+            }
         }
         for required in REQUIRED_ABI_SYMBOLS {
             if !nm_out.contains(required) {
@@ -314,6 +354,14 @@ fn build_from_source(
             .join("PROVENANCE.md"),
     );
     emit_rerun_tree(&repo_root.join("3rdparty").join("proxsuite").join("include"));
+    emit_rerun_tree(
+        &repo_root
+            .join("3rdparty")
+            .join("coal_rt")
+            .join("PROVENANCE.md"),
+    );
+    emit_rerun_tree(&repo_root.join("3rdparty").join("coal_rt").join("include"));
+    emit_rerun_tree(&repo_root.join("3rdparty").join("coal_rt").join("src"));
     emit_rerun_tree(&repo_root.join("LICENSE"));
 
     let cmake_bin = env::var("GOBOT_CMAKE").unwrap_or_else(|_| "cmake".to_string());

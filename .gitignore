@@ -115,3 +115,4 @@ tests/fixtures/newton_g1/assets/*
 /bindings/rust/Cargo.lock
 /tests/control/external_rust_consumer/target/
 /tests/control/external_rust_consumer/Cargo.lock
+/tests/control/clarabel_cross_check/target/

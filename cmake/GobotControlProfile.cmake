@@ -1,10 +1,10 @@
-# Standalone Gobot `control` SDK profile (M1.1–M1.3).
+# Standalone Gobot `control` SDK profile (M1.1–M1.4).
 #
 # Short-circuits the root CMakeLists.txt before Linux-only checks, system Eigen3
 # discovery, Python, MuJoCo, Assimp, OpenUSD, EGL, SDL2, ImGui, and GPU blocks so
 # Linux (and future macOS) builds a clean, self-contained IEEE-754 f64 control
 # SDK (`libgobot.a` by default, or `libgobot.so` / `libgobot.dylib`) with zero
-# initialized submodules and zero ambient system Eigen/ProxSuite fallbacks.
+# initialized submodules and zero ambient system Eigen/ProxSuite/Coal fallbacks.
 
 if(PROJECT_SOURCE_DIR STREQUAL PROJECT_BINARY_DIR)
     message(FATAL_ERROR
@@ -146,6 +146,159 @@ target_include_directories(gobot_vendored_proxsuite
         "${GOBOT_VENDORED_PROXSUITE_DIR}/include"
 )
 
+# Pinned curated real-time Coal v3.0.4 subset (BSD-3-Clause, zero Boost/Assimp/
+# OctoMap/Qhull, compiled privately under `namespace gobot_coal_rt` so static
+# `libgobot.a` and dynamic `libgobot.so` never collide with planning `libcoal.so`).
+set(GOBOT_VENDORED_COAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/coal_rt")
+if(NOT EXISTS "${GOBOT_VENDORED_COAL_DIR}/include/coal/narrowphase/gjk.h")
+    message(FATAL_ERROR
+        "Missing pinned curated real-time Coal subset under '${GOBOT_VENDORED_COAL_DIR}'.")
+endif()
+foreach(GOBOT_COAL_META IN ITEMS
+        "${GOBOT_VENDORED_COAL_DIR}/LICENSE"
+        "${GOBOT_VENDORED_COAL_DIR}/PROVENANCE.md")
+    if(NOT EXISTS "${GOBOT_COAL_META}")
+        message(FATAL_ERROR
+            "Missing Coal provenance/license file: '${GOBOT_COAL_META}'.")
+    endif()
+endforeach()
+
+file(MAKE_DIRECTORY "${GOBOT_GENERATED_INCLUDE_DIR}/coal")
+file(WRITE "${GOBOT_GENERATED_INCLUDE_DIR}/coal/config.hh"
+"#ifndef COAL_CONFIG_HH
+#define COAL_CONFIG_HH
+#define COAL_VERSION \"3.0.4\"
+#define COAL_MAJOR_VERSION 3
+#define COAL_MINOR_VERSION 0
+#define COAL_PATCH_VERSION 4
+#define COAL_VERSION_AT_LEAST(major, minor, patch) \\
+  (COAL_MAJOR_VERSION > (major) || \\
+   (COAL_MAJOR_VERSION == (major) && \\
+    (COAL_MINOR_VERSION > (minor) || \\
+     (COAL_MINOR_VERSION == (minor) && COAL_PATCH_VERSION >= (patch)))))
+/* All export macros intentionally empty so private Coal objects strictly obey
+ * `-fvisibility=hidden` and never export symbols out of libgobot.so. */
+#define COAL_DLLIMPORT
+#define COAL_DLLEXPORT
+#define COAL_DLLLOCAL
+#define COAL_DLLAPI
+#define COAL_LOCAL
+#define COAL_UNUSED_VARIABLE(var) (void)(var)
+#endif
+")
+file(WRITE "${GOBOT_GENERATED_INCLUDE_DIR}/coal/deprecated.hh"
+"#ifndef COAL_DEPRECATED_HH
+#define COAL_DEPRECATED_HH
+#define COAL_DEPRECATED
+#define COAL_DEPRECATED_MESSAGE(msg)
+#endif
+")
+file(WRITE "${GOBOT_GENERATED_INCLUDE_DIR}/coal/warning.hh"
+"#ifndef COAL_WARNING_HH
+#define COAL_WARNING_HH
+#define COAL_WARN(msg)
+#endif
+")
+
+set(GOBOT_VENDORED_COAL_SOURCES
+    "${GOBOT_VENDORED_COAL_DIR}/src/narrowphase/gjk.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/narrowphase/minkowski_difference.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/narrowphase/support_functions.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/shape/geometric_shapes.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/shape/geometric_shapes_utility.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/shape/convex.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/distance/box_halfspace.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/distance/box_sphere.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/distance/capsule_capsule.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/distance/capsule_halfspace.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/distance/convex_halfspace.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/distance/cylinder_halfspace.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/distance/ellipsoid_halfspace.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/distance/halfspace_halfspace.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/distance/sphere_capsule.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/distance/sphere_cylinder.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/distance/sphere_halfspace.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/distance/sphere_sphere.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/intersect.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/collision_object.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/collision_data.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/math/transform.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/BV/AABB.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/BV/OBB.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/BV/RSS.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/BV/OBBRSS.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/BV/kIOS.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/BV/kDOP.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/BVH/BV_fitter.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/BVH/BV_splitter.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/BVH/BVH_model.cpp"
+    "${GOBOT_VENDORED_COAL_DIR}/src/BVH/BVH_utility.cpp"
+)
+
+add_library(gobot_vendored_coal OBJECT ${GOBOT_VENDORED_COAL_SOURCES})
+target_compile_features(gobot_vendored_coal PRIVATE cxx_std_20)
+set_target_properties(gobot_vendored_coal
+    PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        CXX_VISIBILITY_PRESET hidden
+        C_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+)
+target_include_directories(gobot_vendored_coal
+    BEFORE PRIVATE
+        "${GOBOT_GENERATED_INCLUDE_DIR}"
+        "${GOBOT_VENDORED_COAL_DIR}/include"
+        "${GOBOT_VENDORED_EIGEN_DIR}"
+)
+target_link_libraries(gobot_vendored_coal PRIVATE gobot_vendored_eigen)
+# Private namespace isolation (`coal` -> `gobot_coal_rt`): scoped strictly to
+# `gobot_vendored_coal` and `collision_coal.cpp`, never exposed to public headers.
+target_compile_definitions(gobot_vendored_coal
+    PRIVATE
+        coal=gobot_coal_rt
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    target_compile_options(gobot_vendored_coal
+        PRIVATE
+            -ffp-contract=off
+            -fno-fast-math
+            -fno-unsafe-math-optimizations
+            -fexceptions
+            -w
+    )
+elseif(MSVC)
+    target_compile_options(gobot_vendored_coal
+        PRIVATE
+            /fp:precise
+            /EHsc
+            /w
+    )
+endif()
+if(GOB_CONTROL_ALLOC_CHECK)
+    target_compile_definitions(gobot_vendored_coal
+        PRIVATE
+            GOBOT_CONTROL_ALLOC_CHECK=1
+            EIGEN_NO_MALLOC
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+        target_compile_options(gobot_vendored_coal
+            PRIVATE
+                -UNDEBUG
+                -include
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/control/alloc_check.hpp"
+        )
+    elseif(MSVC)
+        target_compile_options(gobot_vendored_coal
+            PRIVATE
+                /UNDEBUG
+                /FI"${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/control/alloc_check.hpp"
+        )
+    endif()
+endif()
+
 if(GOB_CONTROL_BUILD_SHARED OR BUILD_SHARED_LIBS)
     set(GOBOT_CONTROL_IS_SHARED ON)
     set(GOBOT_CONTROL_IS_SHARED_BOOL "TRUE")
@@ -159,6 +312,7 @@ endif()
 # Internal pure-C++ control core target (testable without linking the full Engine).
 set(GOBOT_CORE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/control/alloc_check.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/control/collision_coal.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/control/control_sdk.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/control/qp_certifier.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/control/qp_proxqp.cpp"
@@ -183,6 +337,7 @@ target_include_directories(gobot_core
         "${GOBOT_VENDORED_EIGEN_DIR}"
         "${GOBOT_GENERATED_INCLUDE_DIR}"
         "${GOBOT_VENDORED_PROXSUITE_DIR}/include"
+        "${GOBOT_VENDORED_COAL_DIR}/include"
 )
 
 target_link_libraries(gobot_core
@@ -247,6 +402,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     )
     set_source_files_properties(
         "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/control/qp_proxqp.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gobot/control/collision_coal.cpp"
         PROPERTIES COMPILE_OPTIONS "-fexceptions;-Wno-maybe-uninitialized"
     )
     if(GOB_CONTROL_ALLOC_CHECK)
@@ -272,6 +428,7 @@ endif()
 # Unified installable library output (`libgobot.a` / `libgobot.so` / `libgobot.dylib`).
 add_library(gobot ${GOBOT_CONTROL_LIB_TYPE}
     $<TARGET_OBJECTS:gobot_core>
+    $<TARGET_OBJECTS:gobot_vendored_coal>
 )
 add_library(Gobot::gobot ALIAS gobot)
 
@@ -397,8 +554,14 @@ install(FILES
     DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/gobot/proxsuite"
 )
 
+install(FILES
+    "${GOBOT_VENDORED_COAL_DIR}/LICENSE"
+    "${GOBOT_VENDORED_COAL_DIR}/PROVENANCE.md"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/gobot/coal"
+)
+
 message(STATUS
-    "Configured Gobot standalone control SDK (${GOBOT_CONTROL_LIB_TYPE}, pinned Eigen 3.4.0 + ProxSuite 0.8.4, f64 + -ffp-contract=off, ALLOC_CHECK=${GOB_CONTROL_ALLOC_CHECK})")
+    "Configured Gobot standalone control SDK (${GOBOT_CONTROL_LIB_TYPE}, pinned Eigen 3.4.0 + ProxSuite 0.8.4 + Coal-RT 3.0.4 [gobot_coal_rt], f64 + -ffp-contract=off, ALLOC_CHECK=${GOB_CONTROL_ALLOC_CHECK})")
 
 if(GOB_BUILD_TESTS)
     enable_testing()

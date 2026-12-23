@@ -29,6 +29,20 @@ _Static_assert(sizeof(gobot_qp_settings_t) == 72, "gobot_qp_settings_t must be 7
 _Static_assert(sizeof(gobot_qp_kkt_metrics_t) == 56, "gobot_qp_kkt_metrics_t must be 56 bytes");
 _Static_assert(sizeof(gobot_qp_solution_t) == 1528, "gobot_qp_solution_t must be 1528 bytes");
 _Static_assert(sizeof(gobot_alloc_counts_t) == 32, "gobot_alloc_counts_t must be 32 bytes");
+_Static_assert(sizeof(gobot_collision_shape_kind_t) == 4, "shape_kind must be 4 bytes");
+_Static_assert(sizeof(gobot_collision_query_status_t) == 4, "query_status must be 4 bytes");
+_Static_assert(sizeof(gobot_collision_stop_reason_t) == 4, "stop_reason must be 4 bytes");
+_Static_assert(sizeof(gobot_transform_t) == 104, "gobot_transform_t must be 104 bytes");
+_Static_assert(sizeof(gobot_aabb_t) == 56, "gobot_aabb_t must be 56 bytes");
+_Static_assert(sizeof(gobot_collision_local_bounds_t) == 88, "local_bounds must be 88 bytes");
+_Static_assert(sizeof(gobot_collision_halfspace_world_t) == 40, "halfspace_world must be 40 bytes");
+_Static_assert(sizeof(gobot_collision_solver_config_t) == 32, "solver_config must be 32 bytes");
+_Static_assert(sizeof(gobot_collision_query_options_t) == 48, "query_options must be 48 bytes");
+_Static_assert(sizeof(gobot_collision_distance_result_t) == 136, "distance_result must be 136 bytes");
+_Static_assert(sizeof(gobot_collision_pair_index_t) == 8, "pair_index must be 8 bytes");
+_Static_assert(sizeof(gobot_collision_broad_phase_result_t) == 16, "broad_phase_result must be 16 bytes");
+_Static_assert(sizeof(gobot_collision_batch_query_t) == 56, "batch_query must be 56 bytes");
+_Static_assert(sizeof(gobot_collision_witness_context_t) == 88, "witness_context must be 88 bytes");
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(gobot_qp_problem_t) == 144, "gobot_qp_problem_t must be 144 bytes on 64-bit");
 _Static_assert(sizeof(gobot_qp_dual_view_t) == 72, "gobot_qp_dual_view_t must be 72 bytes on 64-bit");
@@ -429,6 +443,37 @@ int main(void) {
     CHECK(fabs((qsol.x[0] + qsol.x[1] + qsol.x[2]) - 3.0) < 1e-6, "C11 QP equality residual");
     CHECK(qsol.x[2] <= 1.5 + 1e-6, "C11 QP inequality bound");
     gobot_qp_solver_destroy(qsolver);
+
+    /* Pure C11 real-time collision smoke query (Sphere vs Box + SO(3) guard). */
+    gobot_collision_shape_t* c_sph = NULL;
+    gobot_collision_shape_t* c_box = NULL;
+    gobot_collision_solver_t* c_solver = NULL;
+    CHECK(gobot_collision_shape_create_sphere(0.05, &c_sph) == GOBOT_STATUS_OK && c_sph != NULL,
+          "C11 sphere create");
+    CHECK(gobot_collision_shape_create_box(0.10, 0.10, 0.10, &c_box) == GOBOT_STATUS_OK &&
+              c_box != NULL,
+          "C11 box create");
+    CHECK(gobot_collision_solver_create(NULL, &c_solver) == GOBOT_STATUS_OK && c_solver != NULL,
+          "C11 collision solver create");
+    gobot_transform_t tf_a = GOBOT_TRANSFORM_IDENTITY_INIT;
+    gobot_transform_t tf_b = GOBOT_TRANSFORM_IDENTITY_INIT;
+    tf_b.position[0] = 0.25;
+    gobot_collision_distance_result_t dres = GOBOT_COLLISION_DISTANCE_RESULT_INIT;
+    CHECK(gobot_collision_distance(c_solver, c_sph, &tf_a, c_box, &tf_b, NULL, &dres) ==
+              GOBOT_STATUS_OK,
+          "C11 collision distance");
+    CHECK(dres.query_status == GOBOT_COLLISION_QUERY_CERTIFIED && dres.normal_valid == 1U &&
+              dres.penetrating == 0U && fabs(dres.distance_m - 0.10) < 1e-12 &&
+              fabs(dres.normal_a_to_b[0] - 1.0) < 1e-12,
+          "C11 sphere-box exact distance 0.10 m");
+    gobot_transform_t tf_reflect = GOBOT_TRANSFORM_IDENTITY_INIT;
+    tf_reflect.rot_row_major[0] = -1.0;
+    CHECK(gobot_collision_distance(c_solver, c_sph, &tf_reflect, c_box, &tf_b, NULL, &dres) ==
+              GOBOT_STATUS_INVALID_ARGUMENT,
+          "C11 reflection transform must be rejected");
+    gobot_collision_solver_destroy(c_solver);
+    gobot_collision_shape_destroy(c_box);
+    gobot_collision_shape_destroy(c_sph);
 
     return 0;
 }

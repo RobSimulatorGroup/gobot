@@ -4,13 +4,14 @@ use std::process::ExitCode;
 use std::thread;
 
 use gobot::{
-    abi_version, build_features, build_info, evaluate_kkt, fma_probe, global_alloc_counts,
-    probe_trigger_cpp_new_aligned_alloc, probe_trigger_cpp_new_alloc,
+    abi_version, broad_phase_batch, build_features, build_info, evaluate_kkt, fma_probe,
+    global_alloc_counts, probe_trigger_cpp_new_aligned_alloc, probe_trigger_cpp_new_alloc,
     probe_trigger_cpp_new_nothrow_alloc, probe_trigger_eigen_alloc, reset_global_alloc_counts,
     reset_thread_alloc_counts, set_global_alloc_counting, set_thread_alloc_counting,
-    thread_alloc_counts, validate_qp, verify_primal_infeasibility_certificate, version_string,
-    ControlSdk, Features, HandshakeRequirements, LinkMode, ProxQpSolver, QpKktMetrics,
-    QpProblemView, QpSettings, SpdWorkspace, Status, ABI_MAJOR, ABI_MINOR, ALLOC_CHECK_ENABLED,
+    thread_alloc_counts, transform_aabbs, validate_qp, verify_primal_infeasibility_certificate,
+    version_string, CollisionDistanceOutcome, CollisionShape, CollisionSolver, ControlSdk,
+    Features, HandshakeRequirements, LinkMode, ProxQpSolver, QpKktMetrics, QpProblemView,
+    QpSettings, SpdWorkspace, Status, Transform3, ABI_MAJOR, ABI_MINOR, ALLOC_CHECK_ENABLED,
 };
 use pure_core::build_diagonal_dominant_spd;
 
@@ -107,6 +108,32 @@ fn verify_all_entry_points_blocked(expected_err: Status) -> ExitCode {
         return code;
     }
     if let Err(code) = expect_err_status("fma_probe", fma_probe(1.0, 2.0, 3.0), expected_err) {
+        return code;
+    }
+    if let Err(code) = expect_err_status(
+        "CollisionShape::sphere",
+        CollisionShape::sphere(0.1),
+        expected_err,
+    ) {
+        return code;
+    }
+    if let Err(code) =
+        expect_err_status("CollisionSolver::new", CollisionSolver::new(), expected_err)
+    {
+        return code;
+    }
+    if let Err(code) = expect_err_status(
+        "transform_aabbs(empty)",
+        transform_aabbs(&[], &[], &mut []),
+        expected_err,
+    ) {
+        return code;
+    }
+    if let Err(code) = expect_err_status(
+        "broad_phase_batch(empty)",
+        broad_phase_batch(&[], &[], &[], &mut []),
+        expected_err,
+    ) {
         return code;
     }
 
@@ -309,6 +336,40 @@ fn main() -> ExitCode {
     {
         eprintln!("FAIL: unexpected solve metrics: {metrics:?}");
         return ExitCode::from(21);
+    }
+
+    // Smoke-test M1.4 real-time Coal collision through the external Rust consumer.
+    let sph = match sdk.create_sphere(0.05) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("FAIL: create_sphere failed: {err}");
+            return ExitCode::from(22);
+        }
+    };
+    let box_s = match sdk.create_box([0.1, 0.1, 0.1]) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("FAIL: create_box failed: {err}");
+            return ExitCode::from(23);
+        }
+    };
+    let mut csolver = match sdk.create_collision_solver() {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("FAIL: create_collision_solver failed: {err}");
+            return ExitCode::from(24);
+        }
+    };
+    let tf_b = Transform3::from_pos_rot_row_major(
+        [0.25, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+    );
+    match csolver.distance(&sph, &Transform3::IDENTITY, &box_s, &tf_b) {
+        Ok(CollisionDistanceOutcome::Certified(c)) if (c.distance_m - 0.10).abs() < 1e-12 => {}
+        other => {
+            eprintln!("FAIL: unexpected external collision distance outcome: {other:?}");
+            return ExitCode::from(25);
+        }
     }
 
     println!(
