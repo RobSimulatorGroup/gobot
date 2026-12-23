@@ -105,7 +105,10 @@ struct PhysicsUpdateDynamicAttachmentComplianceCommand {
     DynamicAttachmentCompliance compliance;
 };
 
-struct PhysicsClearDynamicAttachmentsCommand {};
+struct PhysicsClearDynamicAttachmentsCommand {
+    // Optional generation barrier minted at enqueue time (0 => allocate barrier on apply).
+    std::uint64_t generation_barrier = 0;
+};
 
 using PhysicsCommand = std::variant<PhysicsJointCommand, PhysicsJointCompositeCommand,
         PhysicsJointGainsCommand, PhysicsJointResetCommand,

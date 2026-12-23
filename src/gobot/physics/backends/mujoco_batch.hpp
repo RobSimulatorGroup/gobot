@@ -130,6 +130,8 @@ public:
         data_.reset(mj_makeData(model));
         if (!model_ || !data_) throw std::bad_alloc();
         batch_ = MakeBatch(model, count, 1);
+        dispatch_ids_.resize(static_cast<std::size_t>(count));
+        for (int i = 0; i < count; ++i) dispatch_ids_[static_cast<std::size_t>(i)] = i;
         contacts_.resize(count);
         equality_wrenches_.assign(static_cast<std::size_t>(count),
                                   std::vector<DynamicEqualityWrench>(dynamic_equality_ids_.size()));
@@ -696,11 +698,9 @@ private:
         if (!count) return;
         ConfigureWorkers(std::clamp(threads, 1, count));
         for (auto& error : errors_) error.clear();
-        std::vector<int> ids(count);
-        for (int i = 0; i < count; ++i) ids[i] = i;
         Call call{this, ticks, &before, &after, &finish, Operation::Step, false};
-        const int failed = mjb_apply(batch_.get(), ids.data(), count, Apply, &call, 1);
-        CheckNativeErrors(failed, ids);
+        const int failed = mjb_apply(batch_.get(), dispatch_ids_.data(), count, Apply, &call, 1);
+        CheckNativeErrors(failed, std::span<const int>(dispatch_ids_.data(), static_cast<std::size_t>(count)));
         CheckCallbackErrors();
     }
     void ConfigureWorkers(int threads) {
@@ -783,6 +783,7 @@ private:
     std::unique_ptr<mjData, DataDelete> data_;
     std::vector<int> dynamic_equality_ids_;
     std::vector<int> eq_id_to_slot_;
+    std::vector<int> dispatch_ids_;
     std::vector<Parameter> parameters_;
     std::vector<IntParameter> int_parameters_;
     std::vector<Option> options_;

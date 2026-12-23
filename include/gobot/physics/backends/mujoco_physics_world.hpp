@@ -239,6 +239,10 @@ protected:
             std::size_t environment_index,
             std::string* out_error) override;
 
+    void ApplyDynamicAttachmentClearWithBarrier(
+            std::size_t environment_index,
+            std::uint64_t generation_barrier) override;
+
     PhysicsRaycastHit RaycastTerrainForSensor(const PhysicsRaycastQuery& query,
                                               std::size_t environment_index) const override;
 
@@ -308,6 +312,12 @@ private:
     void RestoreBaselineDynamicEqualities(std::size_t environment_index);
 
     void InitializeDynamicAttachmentStatesForEnvironment(std::size_t environment_index);
+
+    std::uint64_t AllocateNextDynamicAttachmentGeneration(std::size_t environment_index,
+                                                          std::uint32_t slot) const;
+
+    void AdvanceDynamicAttachmentGenerationBarrier(std::size_t environment_index,
+                                                   std::uint64_t min_barrier = 0);
 
     void MarkDynamicAttachmentsStepped(std::size_t environment_index);
 
@@ -424,6 +434,7 @@ private:
     DynamicAttachmentPoolCapacity dynamic_attachment_capacity_{};
     std::vector<int> dynamic_attachment_eq_ids_;
     std::vector<std::vector<MuJoCoDynamicAttachmentSlot>> env_dynamic_attachments_;
+    std::vector<std::vector<std::uint64_t>> env_dynamic_attachment_generation_watermarks_;
     std::unique_ptr<RobotBatchLayout> robot_batch_layout_;
 
 #endif

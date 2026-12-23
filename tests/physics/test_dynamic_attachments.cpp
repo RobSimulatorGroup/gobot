@@ -1047,4 +1047,354 @@ TEST(TestDynamicAttachments, S31_QueuedPhysicsWorldAsyncCommandParityAndZeroAllo
     EXPECT_EQ(real_world->GetDynamicAttachmentState(h), nullptr);
 }
 
+TEST(TestDynamicAttachments, S31_StaleGenerationReplayAndLateCommandInvalidation) {
+    if (!MuJoCoPhysicsWorld::IsBackendAvailable()) GTEST_SKIP();
+
+    PhysicsWorldSettings settings;
+    settings.fixed_time_step = 0.002;
+    settings.dynamic_attachment_pool = DynamicAttachmentPoolSettings::Explicit(2, 1);
+    auto real_world = BuildMuJoCoWorld(MakeTwoBoxGantryScene(), settings);
+    ASSERT_TRUE(real_world.IsValid());
+
+    auto make_synced_queued = [&]() {
+        auto frame = std::make_shared<SimulationStateFrame>();
+        frame->state = real_world->GetSceneState();
+        return QueuedPhysicsWorld(PhysicsBackendType::MuJoCoCpu, *real_world.Get(), frame);
+    };
+
+    DynamicAttachmentSpec spec_a;
+    spec_a.attachment_id = "slot0_alpha";
+    spec_a.body_a = {"gantry", "tool"};
+    spec_a.body_b = {"box_a", "box_a"};
+
+    DynamicAttachmentSpec spec_b;
+    spec_b.attachment_id = "slot0_beta";
+    spec_b.body_a = {"gantry", "tool"};
+    spec_b.body_b = {"box_b", "box_b"};
+
+    std::string err;
+
+    // -------------------------------------------------------------------------
+    // Group 1: Old Create replay (direct after Release, and after Release -> Create(B) -> Release(B))
+    // -------------------------------------------------------------------------
+    {
+        QueuedPhysicsWorld queued = make_synced_queued();
+        const auto h_a = queued.CreateDynamicAttachment(spec_a);
+        ASSERT_TRUE(h_a.IsValid());
+        EXPECT_EQ(h_a.slot, 0u);
+        PhysicsCommands create_a_cmds;
+        ASSERT_TRUE(queued.TakeCommands(&create_a_cmds));
+        ASSERT_TRUE(ApplyPhysicsCommands(*real_world.Get(), create_a_cmds, &err)) << err;
+        ASSERT_NE(real_world->GetDynamicAttachmentState(h_a), nullptr);
+
+        ASSERT_TRUE(real_world->ReleaseDynamicAttachment(h_a, 0, &err)) << err;
+        EXPECT_EQ(real_world->GetDynamicAttachmentState(h_a), nullptr);
+
+        // Immediate replay of consumed Create(A) on now-free slot 0 MUST fail.
+        EXPECT_FALSE(ApplyPhysicsCommands(*real_world.Get(), create_a_cmds, &err));
+        EXPECT_FALSE(err.empty());
+        EXPECT_EQ(real_world->GetDynamicAttachmentState(h_a), nullptr);
+        EXPECT_FALSE(real_world->GetSceneState().dynamic_attachments[0].active);
+
+        // Create(B) -> Release(B) on slot 0 -> replay Create(A) and Create(B) MUST both fail.
+        QueuedPhysicsWorld queued2 = make_synced_queued();
+        const auto h_b = queued2.CreateDynamicAttachment(spec_b);
+        ASSERT_TRUE(h_b.IsValid());
+        EXPECT_EQ(h_b.slot, 0u);
+        EXPECT_GT(h_b.generation, h_a.generation);
+        PhysicsCommands create_b_cmds;
+        ASSERT_TRUE(queued2.TakeCommands(&create_b_cmds));
+        ASSERT_TRUE(ApplyPhysicsCommands(*real_world.Get(), create_b_cmds, &err)) << err;
+        ASSERT_NE(real_world->GetDynamicAttachmentState(h_b), nullptr);
+        ASSERT_TRUE(real_world->ReleaseDynamicAttachment(h_b, 0, &err)) << err;
+
+        EXPECT_FALSE(ApplyPhysicsCommands(*real_world.Get(), create_a_cmds, &err));
+        EXPECT_FALSE(real_world->GetSceneState().dynamic_attachments[0].active);
+        EXPECT_FALSE(ApplyPhysicsCommands(*real_world.Get(), create_b_cmds, &err));
+        EXPECT_FALSE(real_world->GetSceneState().dynamic_attachments[0].active);
+
+        // Same-batch QueuedPhysicsWorld Create(C) -> Clear() -> Create(D) must succeed cleanly,
+        // while a stale pre-Clear Create command arriving after Clear() must be rejected.
+        QueuedPhysicsWorld queued_late = make_synced_queued();
+        const auto h_late_pre_clear = queued_late.CreateDynamicAttachment(spec_a);
+        ASSERT_TRUE(h_late_pre_clear.IsValid());
+        PhysicsCommands late_pre_clear_cmds;
+        ASSERT_TRUE(queued_late.TakeCommands(&late_pre_clear_cmds));
+
+        QueuedPhysicsWorld queued_batch = make_synced_queued();
+        const auto h_c = queued_batch.CreateDynamicAttachment(spec_a);
+        ASSERT_TRUE(h_c.IsValid());
+        queued_batch.ClearDynamicAttachments(0);
+        const auto h_d = queued_batch.CreateDynamicAttachment(spec_b);
+        ASSERT_TRUE(h_d.IsValid());
+        EXPECT_GT(h_d.generation, h_c.generation);
+        PhysicsCommands batch_cmds;
+        ASSERT_TRUE(queued_batch.TakeCommands(&batch_cmds));
+        ASSERT_TRUE(ApplyPhysicsCommands(*real_world.Get(), batch_cmds, &err)) << err;
+        EXPECT_EQ(real_world->GetDynamicAttachmentState(h_c), nullptr);
+        ASSERT_NE(real_world->GetDynamicAttachmentState(h_d), nullptr);
+        EXPECT_EQ(real_world->GetDynamicAttachmentState(h_d)->attachment_id, "slot0_beta");
+
+        ASSERT_TRUE(real_world->ReleaseDynamicAttachment(h_d, 0, &err)) << err;
+        // Pre-Clear unconsumed Create must be rejected even though slot 0 is free!
+        EXPECT_FALSE(ApplyPhysicsCommands(*real_world.Get(), late_pre_clear_cmds, &err));
+        EXPECT_FALSE(real_world->GetSceneState().dynamic_attachments[0].active);
+    }
+
+    // -------------------------------------------------------------------------
+    // Group 2: Old Rebind replay & non-monotonic replacement generation rejection
+    // -------------------------------------------------------------------------
+    {
+        QueuedPhysicsWorld queued = make_synced_queued();
+        const auto h1 = queued.CreateDynamicAttachment(spec_a);
+        ASSERT_TRUE(h1.IsValid());
+        PhysicsCommands create1_cmds;
+        ASSERT_TRUE(queued.TakeCommands(&create1_cmds));
+        ASSERT_TRUE(ApplyPhysicsCommands(*real_world.Get(), create1_cmds, &err)) << err;
+
+        DynamicAttachmentHandle h2;
+        ASSERT_TRUE(queued.RebindDynamicAttachment(h1, spec_b, 0, &h2, &err)) << err;
+        ASSERT_TRUE(h2.IsValid());
+        EXPECT_EQ(h2.slot, h1.slot);
+        EXPECT_GT(h2.generation, h1.generation);
+        PhysicsCommands rebind_1_to_2_cmds;
+        ASSERT_TRUE(queued.TakeCommands(&rebind_1_to_2_cmds));
+        ASSERT_TRUE(ApplyPhysicsCommands(*real_world.Get(), rebind_1_to_2_cmds, &err)) << err;
+        ASSERT_NE(real_world->GetDynamicAttachmentState(h2), nullptr);
+
+        // Replaying old Rebind(h1 -> h2) MUST fail.
+        EXPECT_FALSE(ApplyPhysicsCommands(*real_world.Get(), rebind_1_to_2_cmds, &err));
+        ASSERT_NE(real_world->GetDynamicAttachmentState(h2), nullptr);
+
+        // Forging Rebind(h2 -> h1) with an older consumed generation MUST fail.
+        PhysicsRebindDynamicAttachmentCommand forged_backwards =
+                std::get<PhysicsRebindDynamicAttachmentCommand>(rebind_1_to_2_cmds.front());
+        forged_backwards.old_handle = h2;
+        forged_backwards.new_handle = h1;
+        EXPECT_FALSE(ValidatePhysicsCommands(real_world->GetSceneSnapshot(), {forged_backwards}, &err));
+        EXPECT_FALSE(ApplyPhysicsCommands(*real_world.Get(), {forged_backwards}, &err));
+        ASSERT_NE(real_world->GetDynamicAttachmentState(h2), nullptr);
+
+        // Forging Rebind(h2 -> h2) with identical generation MUST fail.
+        PhysicsRebindDynamicAttachmentCommand forged_same = forged_backwards;
+        forged_same.old_handle = h2;
+        forged_same.new_handle = h2;
+        EXPECT_FALSE(ValidatePhysicsCommands(real_world->GetSceneSnapshot(), {forged_same}, &err));
+        EXPECT_FALSE(ApplyPhysicsCommands(*real_world.Get(), {forged_same}, &err));
+
+        // Clean release before next group.
+        ASSERT_TRUE(real_world->ReleaseDynamicAttachment(h2, 0, &err)) << err;
+    }
+
+    // -------------------------------------------------------------------------
+    // Group 3: Late Create / Rebind after Reset, RestoreCompatibleState,
+    //          ResetEnvironment, and ResetEnvironmentRobotStates
+    // -------------------------------------------------------------------------
+    {
+        // (3a) World Reset() invalidates previously queued unconsumed Create.
+        QueuedPhysicsWorld queued = make_synced_queued();
+        const auto h_pre_reset = queued.CreateDynamicAttachment(spec_a);
+        ASSERT_TRUE(h_pre_reset.IsValid());
+        PhysicsCommands late_create_reset;
+        ASSERT_TRUE(queued.TakeCommands(&late_create_reset));
+
+        real_world->Reset();
+        EXPECT_FALSE(ApplyPhysicsCommands(*real_world.Get(), late_create_reset, &err));
+        EXPECT_FALSE(real_world->GetSceneState().dynamic_attachments[0].active);
+
+        // Fresh Create after Reset() succeeds.
+        QueuedPhysicsWorld queued_after = make_synced_queued();
+        const auto h_post_reset = queued_after.CreateDynamicAttachment(spec_a);
+        ASSERT_TRUE(h_post_reset.IsValid());
+        EXPECT_GT(h_post_reset.generation, h_pre_reset.generation);
+        PhysicsCommands post_reset_cmds;
+        ASSERT_TRUE(queued_after.TakeCommands(&post_reset_cmds));
+        ASSERT_TRUE(ApplyPhysicsCommands(*real_world.Get(), post_reset_cmds, &err)) << err;
+        ASSERT_NE(real_world->GetDynamicAttachmentState(h_post_reset), nullptr);
+
+        // (3b) RestoreCompatibleState() invalidates queued unconsumed Create & Rebind.
+        const PhysicsSceneState saved_state = real_world->GetSceneState();
+        QueuedPhysicsWorld queued_rcs = make_synced_queued();
+        DynamicAttachmentHandle h_late_rebind;
+        ASSERT_TRUE(queued_rcs.RebindDynamicAttachment(h_post_reset, spec_b, 0, &h_late_rebind, &err)) << err;
+        const auto h_late_slot1 = queued_rcs.CreateDynamicAttachment(spec_a);
+        ASSERT_TRUE(h_late_slot1.IsValid());
+        PhysicsCommands late_rcs_cmds;
+        ASSERT_TRUE(queued_rcs.TakeCommands(&late_rcs_cmds));
+
+        ASSERT_TRUE(real_world->RestoreCompatibleState(saved_state));
+        EXPECT_FALSE(ApplyPhysicsCommands(*real_world.Get(), {late_rcs_cmds[0]}, &err));
+        EXPECT_FALSE(ApplyPhysicsCommands(*real_world.Get(), {late_rcs_cmds[1]}, &err));
+        EXPECT_FALSE(real_world->GetSceneState().dynamic_attachments[0].active);
+        EXPECT_FALSE(real_world->GetSceneState().dynamic_attachments[1].active);
+
+        // (3c) Multi-env isolation: ResetEnvironment(1) must NOT invalidate env 0's pending command,
+        // while ResetEnvironment(0) and ResetEnvironmentRobotStates({0}) MUST invalidate env 0's.
+        ASSERT_TRUE(real_world->ConfigureEnvironmentBatch(2));
+
+        QueuedPhysicsWorld queued_env0_ok = make_synced_queued();
+        const auto h_env0_ok = queued_env0_ok.CreateDynamicAttachment(spec_a);
+        ASSERT_TRUE(h_env0_ok.IsValid());
+        PhysicsCommands env0_ok_cmds;
+        ASSERT_TRUE(queued_env0_ok.TakeCommands(&env0_ok_cmds));
+        ASSERT_TRUE(real_world->ResetEnvironment(1));
+        ASSERT_TRUE(ApplyPhysicsCommands(*real_world.Get(), env0_ok_cmds, &err)) << err;
+        ASSERT_NE(real_world->GetDynamicAttachmentState(h_env0_ok, 0), nullptr);
+        ASSERT_TRUE(real_world->ReleaseDynamicAttachment(h_env0_ok, 0, &err)) << err;
+
+        QueuedPhysicsWorld queued_env0_reset = make_synced_queued();
+        const auto h_env0_late_reset = queued_env0_reset.CreateDynamicAttachment(spec_a);
+        ASSERT_TRUE(h_env0_late_reset.IsValid());
+        PhysicsCommands env0_late_reset_cmds;
+        ASSERT_TRUE(queued_env0_reset.TakeCommands(&env0_late_reset_cmds));
+        ASSERT_TRUE(real_world->ResetEnvironment(0));
+        EXPECT_FALSE(ApplyPhysicsCommands(*real_world.Get(), env0_late_reset_cmds, &err));
+        EXPECT_FALSE(real_world->GetSceneState().dynamic_attachments[0].active);
+
+        QueuedPhysicsWorld queued_env0_robot_reset = make_synced_queued();
+        const auto h_env0_late_robot = queued_env0_robot_reset.CreateDynamicAttachment(spec_a);
+        ASSERT_TRUE(h_env0_late_robot.IsValid());
+        PhysicsCommands env0_late_robot_cmds;
+        ASSERT_TRUE(queued_env0_robot_reset.TakeCommands(&env0_late_robot_cmds));
+        PhysicsEnvironmentRobotResetState robot_reset;
+        robot_reset.environment_index = 0;
+        robot_reset.robot_name = "box_a";
+        robot_reset.base_link_name = "box_a";
+        robot_reset.base_position = Vector3(0.0, 0.0, 0.5);
+        ASSERT_TRUE(real_world->ResetEnvironmentRobotStates({robot_reset}));
+        EXPECT_FALSE(ApplyPhysicsCommands(*real_world.Get(), env0_late_robot_cmds, &err));
+        EXPECT_FALSE(real_world->GetSceneState().dynamic_attachments[0].active);
+    }
+
+    // -------------------------------------------------------------------------
+    // Group 4: Late Create / Rebind / Release / Compliance commands after RestoreCheckpoint
+    // -------------------------------------------------------------------------
+    {
+        ASSERT_TRUE(real_world->ConfigureEnvironmentBatch(1));
+        const auto h0_ckpt = real_world->CreateDynamicAttachment(spec_a, 0, &err);
+        ASSERT_TRUE(h0_ckpt.IsValid()) << err;
+        for (int i = 0; i < 10; ++i) ASSERT_TRUE(real_world->Step(settings.fixed_time_step).completed);
+        const auto checkpoint = real_world->CaptureCheckpoint();
+        ASSERT_TRUE(checkpoint.IsValid());
+
+        // Mint unconsumed late commands against the checkpoint-era state BEFORE rollback:
+        //   - late Create targeting currently-inactive slot 1
+        //   - late Rebind targeting active slot 0 (h0_ckpt)
+        //   - late Release targeting active slot 0 (h0_ckpt)
+        //   - late UpdateCompliance targeting active slot 0 (h0_ckpt)
+        QueuedPhysicsWorld q_create = make_synced_queued();
+        const auto h1_late_create = q_create.CreateDynamicAttachment(spec_b);
+        ASSERT_TRUE(h1_late_create.IsValid());
+        EXPECT_EQ(h1_late_create.slot, 1u);
+        PhysicsCommands late_create_slot1_cmds;
+        ASSERT_TRUE(q_create.TakeCommands(&late_create_slot1_cmds));
+
+        QueuedPhysicsWorld q_rebind = make_synced_queued();
+        DynamicAttachmentHandle h0_late_rebind;
+        ASSERT_TRUE(q_rebind.RebindDynamicAttachment(h0_ckpt, spec_b, 0, &h0_late_rebind, &err)) << err;
+        PhysicsCommands late_rebind_slot0_cmds;
+        ASSERT_TRUE(q_rebind.TakeCommands(&late_rebind_slot0_cmds));
+
+        QueuedPhysicsWorld q_release = make_synced_queued();
+        ASSERT_TRUE(q_release.ReleaseDynamicAttachment(h0_ckpt, 0, &err)) << err;
+        PhysicsCommands late_release_slot0_cmds;
+        ASSERT_TRUE(q_release.TakeCommands(&late_release_slot0_cmds));
+
+        QueuedPhysicsWorld q_comp = make_synced_queued();
+        DynamicAttachmentCompliance comp_override;
+        comp_override.solref = {0.015, 1.0};
+        ASSERT_TRUE(q_comp.UpdateDynamicAttachmentCompliance(h0_ckpt, comp_override, 0, &err)) << err;
+        PhysicsCommands late_comp_slot0_cmds;
+        ASSERT_TRUE(q_comp.TakeCommands(&late_comp_slot0_cmds));
+
+        // Diverge on the discarded branch (mutating both slot 0 and slot 1).
+        const auto h1_branch = real_world->CreateDynamicAttachment(spec_b, 0, &err);
+        ASSERT_TRUE(h1_branch.IsValid()) << err;
+        DynamicAttachmentHandle h0_branch;
+        DynamicAttachmentSpec spec_a_rebound = spec_a;
+        spec_a_rebound.attachment_id = "slot0_branch";
+        ASSERT_TRUE(real_world->RebindDynamicAttachment(h0_ckpt, spec_a_rebound, 0, &h0_branch, &err)) << err;
+        for (int i = 0; i < 10; ++i) ASSERT_TRUE(real_world->Step(settings.fixed_time_step).completed);
+
+        // Roll back to checkpoint.
+        ASSERT_TRUE(real_world->RestoreCheckpoint(checkpoint, {0}));
+        ASSERT_EQ(real_world->GetSceneState().dynamic_attachments.size(), 3u);
+        ASSERT_TRUE(real_world->GetSceneState().dynamic_attachments[0].active);
+        EXPECT_FALSE(real_world->GetSceneState().dynamic_attachments[1].active);
+        const DynamicAttachmentHandle h0_restored =
+                real_world->GetSceneState().dynamic_attachments[0].handle;
+        ASSERT_TRUE(h0_restored.IsValid());
+        EXPECT_GT(h0_restored.generation, h0_branch.generation);
+        EXPECT_GT(h0_restored.generation, h1_branch.generation);
+        EXPECT_GT(h0_restored.generation, h1_late_create.generation);
+
+        // Every pre-rollback / discarded-branch late command MUST be rejected.
+        EXPECT_FALSE(ApplyPhysicsCommands(*real_world.Get(), late_create_slot1_cmds, &err));
+        EXPECT_FALSE(real_world->GetSceneState().dynamic_attachments[1].active);
+        EXPECT_FALSE(ApplyPhysicsCommands(*real_world.Get(), late_rebind_slot0_cmds, &err));
+        EXPECT_FALSE(ApplyPhysicsCommands(*real_world.Get(), late_release_slot0_cmds, &err));
+        EXPECT_FALSE(ApplyPhysicsCommands(*real_world.Get(), late_comp_slot0_cmds, &err));
+        EXPECT_FALSE(real_world->ReleaseDynamicAttachment(h0_ckpt, 0, &err));
+        EXPECT_FALSE(real_world->ReleaseDynamicAttachment(h0_branch, 0, &err));
+        EXPECT_FALSE(real_world->ReleaseDynamicAttachment(h1_branch, 0, &err));
+        ASSERT_NE(real_world->GetDynamicAttachmentState(h0_restored), nullptr);
+
+        // Second restore of the same checkpoint must keep advancing watermarks monotonically.
+        ASSERT_TRUE(real_world->RestoreCheckpoint(checkpoint, {0}));
+        const DynamicAttachmentHandle h0_restored_2 =
+                real_world->GetSceneState().dynamic_attachments[0].handle;
+        ASSERT_TRUE(h0_restored_2.IsValid());
+        EXPECT_GT(h0_restored_2.generation, h0_restored.generation);
+        EXPECT_FALSE(real_world->ReleaseDynamicAttachment(h0_restored, 0, &err));
+
+        // Fresh post-rollback commands on both slots succeed cleanly.
+        QueuedPhysicsWorld q_post = make_synced_queued();
+        const auto h1_fresh = q_post.CreateDynamicAttachment(spec_b);
+        ASSERT_TRUE(h1_fresh.IsValid());
+        EXPECT_EQ(h1_fresh.slot, 1u);
+        DynamicAttachmentHandle h0_fresh;
+        DynamicAttachmentSpec spec_a_fresh = spec_a;
+        spec_a_fresh.attachment_id = "slot0_fresh";
+        ASSERT_TRUE(q_post.RebindDynamicAttachment(h0_restored_2, spec_a_fresh, 0, &h0_fresh, &err)) << err;
+        PhysicsCommands fresh_cmds;
+        ASSERT_TRUE(q_post.TakeCommands(&fresh_cmds));
+        ASSERT_TRUE(ApplyPhysicsCommands(*real_world.Get(), fresh_cmds, &err)) << err;
+        ASSERT_NE(real_world->GetDynamicAttachmentState(h0_fresh), nullptr);
+        ASSERT_NE(real_world->GetDynamicAttachmentState(h1_fresh), nullptr);
+    }
+}
+
+TEST(TestDynamicAttachments, S31_UnsupportedBackendFallbackAndValidationContract) {
+    // Runs on ALL build variants including GOB_BUILD_MUJOCO=OFF.
+    auto null_world = PhysicsServer::CreateWorld(PhysicsBackendType::Null);
+    ASSERT_TRUE(null_world.IsValid());
+    EXPECT_FALSE(null_world->GetCapabilities().dynamic_attachments);
+    EXPECT_EQ(null_world->GetDynamicAttachmentPoolCapacity(), (DynamicAttachmentPoolCapacity{0, 0}));
+
+    DynamicAttachmentSpec spec;
+    spec.attachment_id = "unsupported_test";
+    spec.body_a = DynamicAttachmentBodyRef::World();
+    spec.body_b = {"payload", "body"};
+    std::string err;
+    const auto h = null_world->CreateDynamicAttachment(spec, 0, &err);
+    EXPECT_FALSE(h.IsValid());
+    EXPECT_FALSE(err.empty());
+    EXPECT_FALSE(null_world->ReleaseDynamicAttachment({0, 1}, 0, &err));
+    EXPECT_FALSE(null_world->UpdateDynamicAttachmentCompliance({0, 1}, {}, 0, &err));
+    EXPECT_EQ(null_world->GetDynamicAttachmentState({0, 1}, 0), nullptr);
+
+    PhysicsSceneSnapshot snap;
+    snap.required_dynamic_weld_slots = 3;
+    snap.required_dynamic_connect_slots = 1;
+    DynamicAttachmentPoolCapacity cap;
+    EXPECT_TRUE(ResolveDynamicAttachmentPoolCapacity(
+            snap, PhysicsWorldSettings{}, &cap, &err));
+    EXPECT_EQ(cap, (DynamicAttachmentPoolCapacity{3, 1}));
+
+    PhysicsWorldSettings disabled_settings;
+    disabled_settings.dynamic_attachment_pool = DynamicAttachmentPoolSettings::Disabled();
+    EXPECT_FALSE(ResolveDynamicAttachmentPoolCapacity(snap, disabled_settings, &cap, &err));
+    EXPECT_FALSE(err.empty());
+}
+
 } // namespace

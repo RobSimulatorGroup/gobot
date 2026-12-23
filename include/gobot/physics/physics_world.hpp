@@ -230,6 +230,10 @@ protected:
             std::size_t environment_index,
             std::string* out_error);
 
+    virtual void ApplyDynamicAttachmentClearWithBarrier(
+            std::size_t environment_index,
+            std::uint64_t generation_barrier);
+
     PhysicsRaycastHit RaycastTerrainFallback(const PhysicsRaycastQuery& query,
                                              bool include_terrain_name = true) const;
 

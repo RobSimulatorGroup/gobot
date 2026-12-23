@@ -25,6 +25,12 @@ struct PhysicsCommandDispatch {
                                  std::string* error) {
         return world.ApplyDynamicAttachmentRebindWithHandle(old_handle, new_handle, spec, env, error);
     }
+
+    static void ClearWithBarrier(PhysicsWorld& world,
+                                 std::size_t env,
+                                 std::uint64_t generation_barrier) {
+        world.ApplyDynamicAttachmentClearWithBarrier(env, generation_barrier);
+    }
 };
 } // namespace detail
 
@@ -166,7 +172,7 @@ bool ValidatePhysicsCommands(const PhysicsSceneSnapshot& snapshot,
             } else if constexpr (std::is_same_v<T, PhysicsRebindDynamicAttachmentCommand>) {
                 return value.old_handle.IsValid() && value.new_handle.IsValid() &&
                        value.old_handle.slot == value.new_handle.slot &&
-                       value.old_handle.generation != value.new_handle.generation &&
+                       value.new_handle.generation > value.old_handle.generation &&
                        ValidateAttachmentCommandPayload(snapshot, value, error);
             } else if constexpr (std::is_same_v<T, PhysicsReleaseDynamicAttachmentCommand>) {
                 return value.handle.IsValid();
@@ -230,7 +236,11 @@ bool ApplyPhysicsCommands(PhysicsWorld& world, const PhysicsCommands& commands, 
                 else world.ClearExternalForces();
                 return true;
             } else if constexpr (std::is_same_v<T, PhysicsClearDynamicAttachmentsCommand>) {
-                world.ClearDynamicAttachments(0);
+                if (value.generation_barrier > 0) {
+                    detail::PhysicsCommandDispatch::ClearWithBarrier(world, 0, value.generation_barrier);
+                } else {
+                    world.ClearDynamicAttachments(0);
+                }
                 return true;
             } else if constexpr (std::is_same_v<T, PhysicsCreateDynamicAttachmentCommand>) {
                 const DynamicAttachmentSpec spec = MakeSpecFromCommand(world.GetSceneSnapshot(), value);

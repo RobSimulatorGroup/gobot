@@ -378,6 +378,7 @@ gtest_discover_tests(test_modular_robot_assembly
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 set_target_properties(test_modular_robot_assembly PROPERTIES FOLDER tests)
 package_add_test(test_dynamic_attachments physics/test_dynamic_attachments.cpp)
+package_add_test(test_dynamic_attachments_zero_alloc physics/test_dynamic_attachments_zero_alloc.cpp)
 package_add_test(test_joint_controller physics/test_joint_controller.cpp)
 package_add_test(test_ipc_scene_compiler physics/test_ipc_scene_compiler.cpp)
 

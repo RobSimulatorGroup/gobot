@@ -1047,6 +1047,13 @@ bool PhysicsWorld::ApplyDynamicAttachmentRebindWithHandle(
     return false;
 }
 
+void PhysicsWorld::ApplyDynamicAttachmentClearWithBarrier(
+        std::size_t environment_index,
+        std::uint64_t generation_barrier) {
+    GOB_UNUSED(generation_barrier);
+    ClearDynamicAttachments(environment_index);
+}
+
 const PhysicsSceneSnapshot& PhysicsWorld::GetSceneSnapshot() const {
     return scene_snapshot_;
 }

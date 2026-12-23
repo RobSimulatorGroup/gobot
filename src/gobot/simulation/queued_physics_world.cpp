@@ -455,7 +455,7 @@ void QueuedPhysicsWorld::ClearDynamicAttachments(std::size_t environment_index) 
         RejectSynchronousOperation();
         return;
     }
-    if (QueueCommands({PhysicsClearDynamicAttachmentsCommand{}})) {
+    if (QueueCommands({PhysicsClearDynamicAttachmentsCommand{AllocateDynamicAttachmentGeneration()}})) {
         for (auto& slot : attachment_slots_) {
             slot.active = false;
             slot.handle = {};

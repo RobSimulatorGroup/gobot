@@ -410,9 +410,7 @@ void MuJoCoPhysicsWorld::Reset() {
             }
         }
         InitializeDynamicAttachmentStatesForEnvironment(0);
-        if (!environment_states_.empty()) {
-            environment_states_[0] = scene_state_;
-        }
+        AdvanceDynamicAttachmentGenerationBarrier(0);
         mujoco_detail::MuJoCoBatch::Reset(model, data);
         SyncStateToMuJoCo(0);
         SyncStateFromMuJoCo(0);
@@ -563,9 +561,7 @@ bool MuJoCoPhysicsWorld::RestoreCompatibleState(const PhysicsSceneState& previou
     if (ModelForEnvironment(0) && DataForEnvironment(0)) {
         RestoreBaselineDynamicEqualities(0);
         InitializeDynamicAttachmentStatesForEnvironment(0);
-        if (!environment_states_.empty()) {
-            environment_states_[0] = scene_state_;
-        }
+        AdvanceDynamicAttachmentGenerationBarrier(0);
         SyncStateToMuJoCo(0);
         SyncStateFromMuJoCo(0);
     }
@@ -652,6 +648,19 @@ bool MuJoCoPhysicsWorld::ConfigureEnvironmentBatch(std::size_t environment_count
     env_dynamic_attachments_.assign(
             environment_count,
             std::vector<MuJoCoDynamicAttachmentSlot>(dynamic_attachment_eq_ids_.size()));
+    {
+        const std::size_t slot_count = dynamic_attachment_eq_ids_.size();
+        std::vector<std::vector<std::uint64_t>> next_watermarks(
+                environment_count, std::vector<std::uint64_t>(slot_count, 0));
+        const std::size_t preserved_envs =
+                std::min(environment_count, env_dynamic_attachment_generation_watermarks_.size());
+        for (std::size_t i = 0; i < preserved_envs; ++i) {
+            if (env_dynamic_attachment_generation_watermarks_[i].size() == slot_count) {
+                next_watermarks[i] = env_dynamic_attachment_generation_watermarks_[i];
+            }
+        }
+        env_dynamic_attachment_generation_watermarks_ = std::move(next_watermarks);
+    }
     for (MuJoCoJointBinding& binding : joint_bindings_) {
         binding.controllers.assign(environment_count, JointController(settings_.default_joint_gains));
         if (binding.robot_index < scene_snapshot_.robots.size() &&
@@ -669,6 +678,7 @@ bool MuJoCoPhysicsWorld::ConfigureEnvironmentBatch(std::size_t environment_count
         auto* environment_data = static_cast<mjData*>(DataForEnvironment(i));
         RestoreBaselineDynamicEqualities(i);
         InitializeDynamicAttachmentStatesForEnvironment(i);
+        AdvanceDynamicAttachmentGenerationBarrier(i);
         mujoco_detail::MuJoCoBatch::Reset(environment_model, environment_data);
         SyncStateToMuJoCo(i);
         SyncStateFromMuJoCo(i);
@@ -769,6 +779,9 @@ bool MuJoCoPhysicsWorld::RestoreCheckpoint(
         PhysicsSceneState& restored_state = EnvironmentState(environment_index);
         restored_state = checkpoint->scene_states_[environment_index];
         if (environment_index < env_dynamic_attachments_.size()) {
+            // Raise per-slot generation watermarks unconditionally before restoring slots so
+            // watermarks never regress and every pre-rollback unconsumed command is invalidated.
+            AdvanceDynamicAttachmentGenerationBarrier(environment_index);
             auto& slots = env_dynamic_attachments_[environment_index];
             const auto& saved_slots = checkpoint->dynamic_attachment_slots_[environment_index];
             restored_state.dynamic_attachments.resize(slots.size());
@@ -787,11 +800,17 @@ bool MuJoCoPhysicsWorld::RestoreCheckpoint(
                 dst.compliance = src.compliance;
                 // Re-mint strictly monotonic generations on checkpoint restore so all
                 // stale pre-rollback and discarded-branch handles are deterministically rejected.
-                dst.handle = src.active
-                                     ? DynamicAttachmentHandle{
-                                               static_cast<std::uint32_t>(s),
-                                               AllocateDynamicAttachmentGeneration()}
-                                     : DynamicAttachmentHandle{};
+                if (src.active) {
+                    const std::uint64_t next_gen = AllocateNextDynamicAttachmentGeneration(
+                            environment_index, static_cast<std::uint32_t>(s));
+                    dst.handle = DynamicAttachmentHandle{static_cast<std::uint32_t>(s), next_gen};
+                    if (environment_index < env_dynamic_attachment_generation_watermarks_.size() &&
+                        s < env_dynamic_attachment_generation_watermarks_[environment_index].size()) {
+                        env_dynamic_attachment_generation_watermarks_[environment_index][s] = next_gen;
+                    }
+                } else {
+                    dst.handle = DynamicAttachmentHandle{};
+                }
                 auto& pub = restored_state.dynamic_attachments[s];
                 pub.handle = dst.handle;
                 pub.attachment_id = dst.attachment_id;
@@ -824,11 +843,6 @@ bool MuJoCoPhysicsWorld::RestoreCheckpoint(
     }
     if (resolved_indices.size() == environment_count) {
         external_forces_ = checkpoint->external_forces_;
-    }
-    if (!environment_states_.empty() &&
-        std::find(resolved_indices.begin(), resolved_indices.end(), std::size_t{0}) !=
-                resolved_indices.end()) {
-        scene_state_ = environment_states_.front();
     }
     last_error_.clear();
     return true;
@@ -879,6 +893,7 @@ bool MuJoCoPhysicsWorld::ResetEnvironment(std::size_t environment_index) {
     RestoreBaselineDynamicEqualities(environment_index);
     EnvironmentState(environment_index) = MakeSceneStateFromSnapshot();
     InitializeDynamicAttachmentStatesForEnvironment(environment_index);
+    AdvanceDynamicAttachmentGenerationBarrier(environment_index);
     for (MuJoCoJointBinding& binding : joint_bindings_) {
         if (environment_index < binding.controllers.size()) {
             binding.controllers[environment_index].Reset();
@@ -1697,6 +1712,7 @@ void MuJoCoPhysicsWorld::FreeModel() {
     dynamic_attachment_capacity_ = {};
     dynamic_attachment_eq_ids_.clear();
     env_dynamic_attachments_.clear();
+    env_dynamic_attachment_generation_watermarks_.clear();
 
     batch_runtime_.reset();
     environment_states_.clear();
