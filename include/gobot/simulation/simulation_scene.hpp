@@ -145,6 +145,29 @@ public:
 
     void ClearExternalForces();
 
+    DynamicAttachmentPoolCapacity GetDynamicAttachmentPoolCapacity() const;
+
+    DynamicAttachmentHandle CreateDynamicAttachment(
+            const DynamicAttachmentSpec& spec,
+            std::size_t environment_index = 0);
+
+    bool RebindDynamicAttachment(
+            DynamicAttachmentHandle handle,
+            const DynamicAttachmentSpec& spec,
+            std::size_t environment_index = 0,
+            DynamicAttachmentHandle* out_new_handle = nullptr);
+
+    bool ReleaseDynamicAttachment(
+            DynamicAttachmentHandle handle,
+            std::size_t environment_index = 0);
+
+    bool UpdateDynamicAttachmentCompliance(
+            DynamicAttachmentHandle handle,
+            const DynamicAttachmentCompliance& compliance,
+            std::size_t environment_index = 0);
+
+    void ClearDynamicAttachments(std::size_t environment_index = 0);
+
     bool SetRobotJointPositionTargetsFromNormalizedAction(const std::string& robot_name,
                                                           const std::vector<RealType>& action);
 

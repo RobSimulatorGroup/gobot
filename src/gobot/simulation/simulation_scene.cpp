@@ -477,6 +477,85 @@ void SimulationScene::ClearExternalForces() {
     }
 }
 
+DynamicAttachmentPoolCapacity SimulationScene::GetDynamicAttachmentPoolCapacity() const {
+    return world_.IsValid() ? world_->GetDynamicAttachmentPoolCapacity()
+                            : DynamicAttachmentPoolCapacity{};
+}
+
+DynamicAttachmentHandle SimulationScene::CreateDynamicAttachment(
+        const DynamicAttachmentSpec& spec,
+        std::size_t environment_index) {
+    if (!EnsureReady()) {
+        return {};
+    }
+    std::string error;
+    const DynamicAttachmentHandle handle =
+            world_->CreateDynamicAttachment(spec, environment_index, &error);
+    if (!handle.IsValid()) {
+        SetLastError(error.empty() ? world_->GetLastError() : std::move(error));
+        return {};
+    }
+    last_error_.clear();
+    return handle;
+}
+
+bool SimulationScene::RebindDynamicAttachment(
+        DynamicAttachmentHandle handle,
+        const DynamicAttachmentSpec& spec,
+        std::size_t environment_index,
+        DynamicAttachmentHandle* out_new_handle) {
+    if (!EnsureReady()) {
+        if (out_new_handle != nullptr) *out_new_handle = {};
+        return false;
+    }
+    std::string error;
+    if (!world_->RebindDynamicAttachment(
+                handle, spec, environment_index, out_new_handle, &error)) {
+        SetLastError(error.empty() ? world_->GetLastError() : std::move(error));
+        return false;
+    }
+    last_error_.clear();
+    return true;
+}
+
+bool SimulationScene::ReleaseDynamicAttachment(
+        DynamicAttachmentHandle handle,
+        std::size_t environment_index) {
+    if (!EnsureReady()) {
+        return false;
+    }
+    std::string error;
+    if (!world_->ReleaseDynamicAttachment(handle, environment_index, &error)) {
+        SetLastError(error.empty() ? world_->GetLastError() : std::move(error));
+        return false;
+    }
+    last_error_.clear();
+    return true;
+}
+
+bool SimulationScene::UpdateDynamicAttachmentCompliance(
+        DynamicAttachmentHandle handle,
+        const DynamicAttachmentCompliance& compliance,
+        std::size_t environment_index) {
+    if (!EnsureReady()) {
+        return false;
+    }
+    std::string error;
+    if (!world_->UpdateDynamicAttachmentCompliance(
+                handle, compliance, environment_index, &error)) {
+        SetLastError(error.empty() ? world_->GetLastError() : std::move(error));
+        return false;
+    }
+    last_error_.clear();
+    return true;
+}
+
+void SimulationScene::ClearDynamicAttachments(std::size_t environment_index) {
+    if (world_.IsValid()) {
+        world_->ClearDynamicAttachments(environment_index);
+    }
+}
+
 bool SimulationScene::SetRobotJointPositionTargetsFromNormalizedAction(const std::string& robot_name,
                                                                        const std::vector<RealType>& action) {
     RobotController controller = GetRequiredRobotController(robot_name);

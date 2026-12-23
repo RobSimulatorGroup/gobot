@@ -1,0 +1,350 @@
+/*
+ * The gobot is a robot simulation platform.
+ * Copyright(c) 2021-2026, RobSimulatorGroup, Qiqi Wu<1258552199@qq.com>.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <new>
+#include <string>
+#include <vector>
+
+#include "gobot/physics/backends/mujoco_physics_world.hpp"
+#include "gobot/physics/physics_server.hpp"
+#include "gobot/physics/physics_types.hpp"
+
+namespace {
+
+std::atomic<bool> g_count_allocs{false};
+std::atomic<std::uint64_t> g_alloc_count{0};
+std::atomic<std::uint64_t> g_alloc_bytes{0};
+void* volatile g_escape_sink = nullptr;
+
+inline void RecordAlloc(std::size_t size) noexcept {
+    if (g_count_allocs.load(std::memory_order_relaxed)) {
+        g_alloc_count.fetch_add(1, std::memory_order_relaxed);
+        g_alloc_bytes.fetch_add(static_cast<std::uint64_t>(size), std::memory_order_relaxed);
+    }
+}
+
+void* AllocUnaligned(std::size_t size) noexcept {
+    RecordAlloc(size);
+    return std::malloc(size == 0 ? 1 : size);
+}
+
+void* AllocAligned(std::size_t size, std::size_t alignment) noexcept {
+    RecordAlloc(size);
+    const std::size_t effective_align = alignment < sizeof(void*) ? sizeof(void*) : alignment;
+    void* ptr = nullptr;
+    if (posix_memalign(&ptr, effective_align, size == 0 ? 1 : size) != 0) {
+        return nullptr;
+    }
+    return ptr;
+}
+
+struct ScopedAllocCounter {
+    ScopedAllocCounter() {
+        g_alloc_count.store(0, std::memory_order_seq_cst);
+        g_alloc_bytes.store(0, std::memory_order_seq_cst);
+        g_count_allocs.store(true, std::memory_order_seq_cst);
+    }
+    ~ScopedAllocCounter() {
+        g_count_allocs.store(false, std::memory_order_seq_cst);
+    }
+    std::uint64_t Count() const { return g_alloc_count.load(std::memory_order_seq_cst); }
+    std::uint64_t Bytes() const { return g_alloc_bytes.load(std::memory_order_seq_cst); }
+};
+
+} // namespace
+
+// Global C++ operator new/delete interposition so heap allocations from BOTH this test binary
+// and libgobot / libstdc++ across all MuJoCoBatch worker threads are counted.
+void* operator new(std::size_t size) {
+    if (void* ptr = AllocUnaligned(size)) return ptr;
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size) {
+    if (void* ptr = AllocUnaligned(size)) return ptr;
+    throw std::bad_alloc();
+}
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    return AllocUnaligned(size);
+}
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
+    return AllocUnaligned(size);
+}
+void* operator new(std::size_t size, std::align_val_t align) {
+    if (void* ptr = AllocAligned(size, static_cast<std::size_t>(align))) return ptr;
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size, std::align_val_t align) {
+    if (void* ptr = AllocAligned(size, static_cast<std::size_t>(align))) return ptr;
+    throw std::bad_alloc();
+}
+void* operator new(std::size_t size, std::align_val_t align, const std::nothrow_t&) noexcept {
+    return AllocAligned(size, static_cast<std::size_t>(align));
+}
+void* operator new[](std::size_t size, std::align_val_t align, const std::nothrow_t&) noexcept {
+    return AllocAligned(size, static_cast<std::size_t>(align));
+}
+
+void operator delete(void* ptr) noexcept { std::free(ptr); }
+void operator delete[](void* ptr) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::size_t) noexcept { std::free(ptr); }
+void operator delete(void* ptr, const std::nothrow_t&) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, const std::nothrow_t&) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::size_t, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::size_t, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::align_val_t, const std::nothrow_t&) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::align_val_t, const std::nothrow_t&) noexcept { std::free(ptr); }
+
+namespace {
+
+using namespace gobot;
+
+PhysicsRobotSnapshot MakeSuspendedPayload(const std::string& name,
+                                          const Vector3& pos,
+                                          RealType mass) {
+    PhysicsRobotSnapshot robot;
+    robot.name = name;
+    robot.scene_path = "/" + name;
+    robot.standalone_rigid_body = true;
+    robot.global_transform = Affine3::Identity();
+    robot.global_transform.translation() = pos;
+
+    PhysicsLinkSnapshot link;
+    link.name = name;
+    link.scene_path = "/" + name;
+    link.role = PhysicsLinkRole::Physical;
+    link.has_inertial = true;
+    link.global_transform = robot.global_transform;
+    link.mass = mass;
+    link.inertia_diagonal = Vector3(0.01, 0.01, 0.01);
+
+    PhysicsShapeSnapshot shape;
+    shape.name = name + "_collision_geometry_shape";
+    shape.scene_path = "/" + name + "/shape";
+    shape.type = PhysicsShapeType::Box;
+    shape.box_size = Vector3(0.16, 0.16, 0.16);
+    shape.global_transform = link.global_transform;
+    link.collision_shapes.push_back(std::move(shape));
+    robot.links.push_back(std::move(link));
+    return robot;
+}
+
+PhysicsSceneSnapshot MakeSuspendedMultiPayloadScene() {
+    // Use long names (> 32 chars, guaranteed beyond SSO) so any unintended string copy
+    // inside the stepping hot path immediately triggers global ::operator new.
+    PhysicsSceneSnapshot snap;
+    snap.scene_name = "dynamic_attachment_zero_alloc_scene";
+    snap.robots.push_back(MakeSuspendedPayload(
+            "suspended_payload_alpha_long_identifier_01", Vector3(-0.6, 0.0, 1.5), 1.25));
+    snap.robots.push_back(MakeSuspendedPayload(
+            "suspended_payload_beta_long_identifier_02", Vector3(0.0, 0.0, 1.5), 1.50));
+    snap.robots.push_back(MakeSuspendedPayload(
+            "suspended_payload_gamma_long_identifier_03", Vector3(0.6, 0.0, 1.5), 0.90));
+    return snap;
+}
+
+TEST(TestDynamicAttachmentsZeroAlloc, S31_SteppingHotPathZeroAllocDistinguishedFromCommandPhase) {
+    if (!MuJoCoPhysicsWorld::IsBackendAvailable()) GTEST_SKIP();
+
+    // 1. Self-check: verify global ::operator new hook intercepts direct allocations
+    //    (cannot be optimized away due to volatile escape sink).
+    {
+        ScopedAllocCounter counter;
+        void* p = ::operator new(256);
+        g_escape_sink = p;
+        ::operator delete(p);
+        EXPECT_GE(counter.Count(), 1u);
+        EXPECT_GE(counter.Bytes(), 256u);
+    }
+
+    constexpr double dt = 0.002;
+    PhysicsWorldSettings settings;
+    settings.fixed_time_step = dt;
+    settings.gravity = Vector3(0.0, 0.0, -9.81);
+    settings.dynamic_attachment_pool = DynamicAttachmentPoolSettings::Explicit(2, 1);
+
+    auto world = PhysicsServer::CreateWorld(PhysicsBackendType::MuJoCoCpu, settings);
+    ASSERT_TRUE(world.IsValid());
+    ASSERT_TRUE(world->Build(MakeSuspendedMultiPayloadScene()));
+    ASSERT_TRUE(world->ConfigureEnvironmentBatch(4));
+
+    // 2. Verify ELF interposition also intercepts allocations occurring INSIDE libgobot
+    //    during non-realtime command / checkpoint submission phase.
+    {
+        ScopedAllocCounter counter;
+        const auto ckpt = world->CaptureCheckpoint();
+        ASSERT_TRUE(ckpt.IsValid());
+        EXPECT_GT(counter.Count(), 0u)
+                << "Global ::operator new hook must intercept allocations inside libgobot.";
+    }
+
+    auto make_spec = [](DynamicAttachmentType type,
+                        const std::string& id,
+                        const std::string& payload_name,
+                        double x_anchor) {
+        DynamicAttachmentSpec spec;
+        spec.attachment_id = id;
+        spec.type = type;
+        spec.body_a = DynamicAttachmentBodyRef::World();
+        spec.body_b = {payload_name, payload_name};
+        spec.capture_current_relative_pose = false;
+        spec.anchor_a_local = Vector3d(x_anchor, 0.0, 1.5);
+        spec.anchor_b_local = Vector3d::Zero();
+        spec.compliance.solref = {0.005, 1.0};
+        return spec;
+    };
+
+    const std::string kAlpha = "suspended_payload_alpha_long_identifier_01";
+    const std::string kBeta = "suspended_payload_beta_long_identifier_02";
+    const std::string kGamma = "suspended_payload_gamma_long_identifier_03";
+
+    // 3. Command submission phase: explicitly separate from stepping phase.
+    //    Long attachment_id (> 32 chars) and body lookup key may allocate here.
+    std::string err;
+    std::uint64_t command_phase_allocs = 0;
+    DynamicAttachmentHandle h_env0_weld;
+    DynamicAttachmentHandle h_env0_conn;
+    DynamicAttachmentHandle h_env1_weld0;
+    DynamicAttachmentHandle h_env1_weld1;
+    DynamicAttachmentHandle h_env2_conn;
+    {
+        ScopedAllocCounter counter;
+        h_env0_weld = world->CreateDynamicAttachment(
+                make_spec(DynamicAttachmentType::Weld,
+                          "env0_long_weld_attachment_identifier_beyond_sso", kAlpha, -0.6),
+                0, &err);
+        ASSERT_TRUE(h_env0_weld.IsValid()) << err;
+        h_env0_conn = world->CreateDynamicAttachment(
+                make_spec(DynamicAttachmentType::Connect,
+                          "env0_long_connect_attachment_identifier_beyond_sso", kGamma, 0.6),
+                0, &err);
+        ASSERT_TRUE(h_env0_conn.IsValid()) << err;
+
+        h_env1_weld0 = world->CreateDynamicAttachment(
+                make_spec(DynamicAttachmentType::Weld,
+                          "env1_long_weld_attachment_identifier_slot0_sso", kAlpha, -0.6),
+                1, &err);
+        ASSERT_TRUE(h_env1_weld0.IsValid()) << err;
+        h_env1_weld1 = world->CreateDynamicAttachment(
+                make_spec(DynamicAttachmentType::Weld,
+                          "env1_long_weld_attachment_identifier_slot1_sso", kBeta, 0.0),
+                1, &err);
+        ASSERT_TRUE(h_env1_weld1.IsValid()) << err;
+
+        h_env2_conn = world->CreateDynamicAttachment(
+                make_spec(DynamicAttachmentType::Connect,
+                          "env2_long_connect_attachment_identifier_beyond_sso", kGamma, 0.6),
+                2, &err);
+        ASSERT_TRUE(h_env2_conn.IsValid()) << err;
+        // Environment 3 stays deliberately unattached (idle pool).
+        command_phase_allocs = counter.Count();
+    }
+    EXPECT_GT(command_phase_allocs, 0u)
+            << "Command submission with long IDs should visibly register in the allocation hook.";
+
+    // 4. Warm up single-env Step(dt) and multi-env parallel StepEnvironmentBatch(dt, ticks, 2)
+    //    so worker threads and steady-state capacities are initialized before measuring hot loop.
+    for (int i = 0; i < 5; ++i) {
+        ASSERT_TRUE(world->Step(dt).completed);
+    }
+    ASSERT_TRUE(world->StepEnvironmentBatch(dt, 4, 2));
+
+    // 5. Hot-path single-environment Step(dt): MUST perform ZERO heap allocations.
+    {
+        ScopedAllocCounter counter;
+        for (int i = 0; i < 150; ++i) {
+            const PhysicsStepResult step_res = world->Step(dt);
+            ASSERT_TRUE(step_res.completed);
+            const auto* st_w = world->GetDynamicAttachmentState(h_env0_weld, 0);
+            const auto* st_c = world->GetDynamicAttachmentState(h_env0_conn, 0);
+            ASSERT_NE(st_w, nullptr);
+            ASSERT_NE(st_c, nullptr);
+            ASSERT_EQ(st_w->wrench_validity, AttachmentWrenchValidity::Valid);
+            ASSERT_EQ(st_c->wrench_validity, AttachmentWrenchValidity::Valid);
+            ASSERT_TRUE(st_w->force_world.allFinite());
+            ASSERT_TRUE(st_w->torque_world.allFinite());
+            ASSERT_TRUE(st_c->force_world.allFinite());
+        }
+        EXPECT_EQ(counter.Count(), 0u)
+                << "Single-env Step() with active Weld+Connect attachments allocated "
+                << counter.Count() << " time(s) (" << counter.Bytes() << " bytes).";
+    }
+
+    // 6. Hot-path multi-environment parallel StepEnvironmentBatch(dt, ticks, workers=2):
+    //    4 environments (mixed Weld, Connect, dual-Weld, idle) across 2 threads -> ZERO allocs!
+    {
+        ScopedAllocCounter counter;
+        for (int iter = 0; iter < 40; ++iter) {
+            ASSERT_TRUE(world->StepEnvironmentBatch(dt, 4, 2));
+            const auto* s0w = world->GetDynamicAttachmentState(h_env0_weld, 0);
+            const auto* s0c = world->GetDynamicAttachmentState(h_env0_conn, 0);
+            const auto* s1w0 = world->GetDynamicAttachmentState(h_env1_weld0, 1);
+            const auto* s1w1 = world->GetDynamicAttachmentState(h_env1_weld1, 1);
+            const auto* s2c = world->GetDynamicAttachmentState(h_env2_conn, 2);
+            ASSERT_NE(s0w, nullptr);
+            ASSERT_NE(s0c, nullptr);
+            ASSERT_NE(s1w0, nullptr);
+            ASSERT_NE(s1w1, nullptr);
+            ASSERT_NE(s2c, nullptr);
+            ASSERT_EQ(s0w->wrench_validity, AttachmentWrenchValidity::Valid);
+            ASSERT_EQ(s0c->wrench_validity, AttachmentWrenchValidity::Valid);
+            ASSERT_EQ(s1w0->wrench_validity, AttachmentWrenchValidity::Valid);
+            ASSERT_EQ(s1w1->wrench_validity, AttachmentWrenchValidity::Valid);
+            ASSERT_EQ(s2c->wrench_validity, AttachmentWrenchValidity::Valid);
+            ASSERT_LT(s0w->force_world.z(), -5.0);
+            ASSERT_LT(s1w1->force_world.z(), -5.0);
+            ASSERT_LT(s2c->force_world.z(), -4.0);
+            ASSERT_EQ(s2c->torque_world.norm(), 0.0);
+        }
+        EXPECT_EQ(counter.Count(), 0u)
+                << "Parallel multi-env StepEnvironmentBatch() allocated "
+                << counter.Count() << " time(s) (" << counter.Bytes() << " bytes).";
+    }
+
+    // 7. Slot reuse cycle (command phase Release + Create + Rebind), then hot-path stepping again -> ZERO allocs!
+    ASSERT_TRUE(world->ReleaseDynamicAttachment(h_env0_weld, 0, &err)) << err;
+    const auto h_env0_reused = world->CreateDynamicAttachment(
+            make_spec(DynamicAttachmentType::Weld,
+                      "env0_reused_slot_long_attachment_identifier_02", kBeta, 0.0),
+            0, &err);
+    ASSERT_TRUE(h_env0_reused.IsValid()) << err;
+    EXPECT_EQ(h_env0_reused.slot, h_env0_weld.slot);
+    EXPECT_GT(h_env0_reused.generation, h_env0_weld.generation);
+
+    DynamicAttachmentHandle h_env1_rebound;
+    ASSERT_TRUE(world->RebindDynamicAttachment(
+            h_env1_weld0,
+            make_spec(DynamicAttachmentType::Weld,
+                      "env1_rebound_slot0_long_attachment_identifier", kGamma, 0.6),
+            1, &h_env1_rebound, &err)) << err;
+    ASSERT_TRUE(world->StepEnvironmentBatch(dt, 2, 2));
+
+    {
+        ScopedAllocCounter counter;
+        for (int iter = 0; iter < 40; ++iter) {
+            ASSERT_TRUE(world->StepEnvironmentBatch(dt, 2, 2));
+            const auto* s0_reused = world->GetDynamicAttachmentState(h_env0_reused, 0);
+            const auto* s1_rebound = world->GetDynamicAttachmentState(h_env1_rebound, 1);
+            ASSERT_NE(s0_reused, nullptr);
+            ASSERT_NE(s1_rebound, nullptr);
+            ASSERT_EQ(s0_reused->wrench_validity, AttachmentWrenchValidity::Valid);
+            ASSERT_EQ(s1_rebound->wrench_validity, AttachmentWrenchValidity::Valid);
+        }
+        EXPECT_EQ(counter.Count(), 0u)
+                << "Parallel stepping after slot reuse/rebind allocated "
+                << counter.Count() << " time(s) (" << counter.Bytes() << " bytes).";
+    }
+}
+
+} // namespace

@@ -74,6 +74,28 @@ public:
     void ClearExternalForces() override;
     void ClearDeformableExternalForces() override;
 
+    DynamicAttachmentPoolCapacity GetDynamicAttachmentPoolCapacity() const override;
+    DynamicAttachmentHandle CreateDynamicAttachment(
+            const DynamicAttachmentSpec& spec,
+            std::size_t environment_index = 0,
+            std::string* out_error = nullptr) override;
+    bool RebindDynamicAttachment(
+            DynamicAttachmentHandle handle,
+            const DynamicAttachmentSpec& spec,
+            std::size_t environment_index = 0,
+            DynamicAttachmentHandle* out_new_handle = nullptr,
+            std::string* out_error = nullptr) override;
+    bool ReleaseDynamicAttachment(
+            DynamicAttachmentHandle handle,
+            std::size_t environment_index = 0,
+            std::string* out_error = nullptr) override;
+    bool UpdateDynamicAttachmentCompliance(
+            DynamicAttachmentHandle handle,
+            const DynamicAttachmentCompliance& compliance,
+            std::size_t environment_index = 0,
+            std::string* out_error = nullptr) override;
+    void ClearDynamicAttachments(std::size_t environment_index = 0) override;
+
     bool Build(PhysicsSceneSnapshot) override;
     bool RestoreCompatibleState(const PhysicsSceneState&) override;
     void Reset() override;
@@ -85,13 +107,26 @@ public:
     bool RestoreCheckpoint(const Ref<PhysicsRuntimeCheckpoint>&, const std::vector<std::size_t>&) override;
 
 private:
+    struct QueuedAttachmentSlot {
+        DynamicAttachmentType type = DynamicAttachmentType::Weld;
+        bool active = false;
+        DynamicAttachmentHandle handle;
+        std::string attachment_id;
+    };
+
     bool Resolve(const std::string& robot, const std::string& member, bool joint,
             std::size_t* robot_index, std::size_t* member_index);
+    bool ResolveBodyTarget(const DynamicAttachmentBodyRef& ref,
+            PhysicsDynamicAttachmentBodyTarget* out_target, std::string* out_error);
+    void SyncAttachmentMirrorFromFrame();
     bool RejectSynchronousOperation();
     PhysicsBackendType backend_;
     PhysicsBackendCapabilities capabilities_;
     std::optional<PhysicsSceneArtifact> artifact_;
     std::shared_ptr<const SimulationStateFrame> frame_;
+    DynamicAttachmentPoolCapacity dynamic_attachment_capacity_{};
+    std::vector<QueuedAttachmentSlot> attachment_slots_;
+    bool has_pending_attachment_commands_ = false;
     PhysicsCommands commands_;
     std::size_t command_bytes_ = 0;
     std::string command_error_;

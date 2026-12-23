@@ -59,6 +59,8 @@ py::dict SceneArtifactToPython(const PhysicsSceneArtifact& artifact) {
     result["robot_names"] = artifact.robot_names;
     result["robot_prefixes"] = artifact.robot_prefixes;
     result["terrain_geom_groups"] = artifact.terrain_geom_groups;
+    result["dynamic_weld_slot_count"] = artifact.dynamic_weld_slot_count;
+    result["dynamic_connect_slot_count"] = artifact.dynamic_connect_slot_count;
     return result;
 }
 
@@ -553,6 +555,172 @@ void RegisterManualAppContextBindings(py::module_& module) {
                 }
                 return ReflectedToPythonDict(simulation->GetPhysicsWorldSettings().mujoco_solver);
             })
+            .def("set_dynamic_attachment_pool", [](EngineContext& context,
+                                                   const std::string& mode,
+                                                   std::size_t weld_slot_capacity,
+                                                   std::size_t connect_slot_capacity) {
+                SimulationServer* simulation = context.GetSimulationServer();
+                if (simulation == nullptr) {
+                    throw std::runtime_error("active Gobot app context has no SimulationServer");
+                }
+                PhysicsWorldSettings world_settings = simulation->GetPhysicsWorldSettings();
+                if (mode == "auto" || mode == "Auto") {
+                    world_settings.dynamic_attachment_pool = DynamicAttachmentPoolSettings::Auto();
+                } else if (mode == "disabled" || mode == "Disabled") {
+                    world_settings.dynamic_attachment_pool = DynamicAttachmentPoolSettings::Disabled();
+                } else if (mode == "explicit" || mode == "Explicit") {
+                    world_settings.dynamic_attachment_pool = DynamicAttachmentPoolSettings::Explicit(
+                            weld_slot_capacity, connect_slot_capacity);
+                } else {
+                    throw std::invalid_argument(
+                            "dynamic attachment pool mode must be 'auto', 'disabled', or 'explicit'");
+                }
+                simulation->SetPhysicsWorldSettings(world_settings);
+            },
+            py::arg("mode") = "auto",
+            py::arg("weld_slot_capacity") = 0,
+            py::arg("connect_slot_capacity") = 0)
+            .def("get_dynamic_attachment_pool", [](EngineContext& context) {
+                SimulationServer* simulation = context.GetSimulationServer();
+                if (simulation == nullptr) {
+                    throw std::runtime_error("active Gobot app context has no SimulationServer");
+                }
+                const auto& pool = simulation->GetPhysicsWorldSettings().dynamic_attachment_pool;
+                py::dict out;
+                switch (pool.mode) {
+                    case DynamicAttachmentPoolMode::Auto:
+                        out["mode"] = "auto";
+                        break;
+                    case DynamicAttachmentPoolMode::Disabled:
+                        out["mode"] = "disabled";
+                        break;
+                    case DynamicAttachmentPoolMode::Explicit:
+                        out["mode"] = "explicit";
+                        break;
+                }
+                out["weld_slot_capacity"] = pool.weld_slot_capacity;
+                out["connect_slot_capacity"] = pool.connect_slot_capacity;
+                Ref<PhysicsWorld> world = simulation->GetWorld();
+                if (world.IsValid()) {
+                    const auto cap = world->GetDynamicAttachmentPoolCapacity();
+                    out["allocated_weld_slots"] = cap.weld_slots;
+                    out["allocated_connect_slots"] = cap.connect_slots;
+                }
+                return out;
+            })
+            .def("create_dynamic_attachment", [](EngineContext& context,
+                                                 const py::handle& spec,
+                                                 std::size_t environment_index) {
+                SimulationServer* simulation = context.GetSimulationServer();
+                Ref<PhysicsWorld> world =
+                        simulation != nullptr ? simulation->GetWorld() : Ref<PhysicsWorld>{};
+                if (!world.IsValid()) {
+                    throw std::runtime_error("simulation world has not been built from a scene");
+                }
+                std::string error;
+                const DynamicAttachmentHandle handle = world->CreateDynamicAttachment(
+                        DynamicAttachmentSpecFromPython(spec), environment_index, &error);
+                if (!handle.IsValid()) {
+                    throw std::runtime_error(error.empty() ? world->GetLastError() : error);
+                }
+                return DynamicAttachmentHandleToPythonDict(handle);
+            },
+            py::arg("spec"),
+            py::arg("environment_index") = 0)
+            .def("rebind_dynamic_attachment", [](EngineContext& context,
+                                                 const py::handle& handle,
+                                                 const py::handle& spec,
+                                                 std::size_t environment_index) {
+                SimulationServer* simulation = context.GetSimulationServer();
+                Ref<PhysicsWorld> world =
+                        simulation != nullptr ? simulation->GetWorld() : Ref<PhysicsWorld>{};
+                if (!world.IsValid()) {
+                    throw std::runtime_error("simulation world has not been built from a scene");
+                }
+                DynamicAttachmentHandle new_handle;
+                std::string error;
+                if (!world->RebindDynamicAttachment(
+                            DynamicAttachmentHandleFromPython(handle),
+                            DynamicAttachmentSpecFromPython(spec),
+                            environment_index,
+                            &new_handle,
+                            &error)) {
+                    throw std::runtime_error(error.empty() ? world->GetLastError() : error);
+                }
+                return DynamicAttachmentHandleToPythonDict(new_handle);
+            },
+            py::arg("handle"),
+            py::arg("spec"),
+            py::arg("environment_index") = 0)
+            .def("release_dynamic_attachment", [](EngineContext& context,
+                                                  const py::handle& handle,
+                                                  std::size_t environment_index) {
+                SimulationServer* simulation = context.GetSimulationServer();
+                Ref<PhysicsWorld> world =
+                        simulation != nullptr ? simulation->GetWorld() : Ref<PhysicsWorld>{};
+                if (!world.IsValid()) {
+                    throw std::runtime_error("simulation world has not been built from a scene");
+                }
+                std::string error;
+                if (!world->ReleaseDynamicAttachment(
+                            DynamicAttachmentHandleFromPython(handle), environment_index, &error)) {
+                    throw std::runtime_error(error.empty() ? world->GetLastError() : error);
+                }
+            },
+            py::arg("handle"),
+            py::arg("environment_index") = 0)
+            .def("update_dynamic_attachment_compliance", [](EngineContext& context,
+                                                            const py::handle& handle,
+                                                            const py::handle& compliance,
+                                                            std::size_t environment_index) {
+                SimulationServer* simulation = context.GetSimulationServer();
+                Ref<PhysicsWorld> world =
+                        simulation != nullptr ? simulation->GetWorld() : Ref<PhysicsWorld>{};
+                if (!world.IsValid()) {
+                    throw std::runtime_error("simulation world has not been built from a scene");
+                }
+                std::string error;
+                if (!world->UpdateDynamicAttachmentCompliance(
+                            DynamicAttachmentHandleFromPython(handle),
+                            DynamicAttachmentComplianceFromPython(compliance),
+                            environment_index,
+                            &error)) {
+                    throw std::runtime_error(error.empty() ? world->GetLastError() : error);
+                }
+            },
+            py::arg("handle"),
+            py::arg("compliance"),
+            py::arg("environment_index") = 0)
+            .def("clear_dynamic_attachments", [](EngineContext& context,
+                                                 std::size_t environment_index) {
+                SimulationServer* simulation = context.GetSimulationServer();
+                Ref<PhysicsWorld> world =
+                        simulation != nullptr ? simulation->GetWorld() : Ref<PhysicsWorld>{};
+                if (!world.IsValid()) {
+                    throw std::runtime_error("simulation world has not been built from a scene");
+                }
+                world->ClearDynamicAttachments(environment_index);
+            },
+            py::arg("environment_index") = 0)
+            .def("get_dynamic_attachments", [](EngineContext& context,
+                                               std::size_t environment_index) {
+                SimulationServer* simulation = context.GetSimulationServer();
+                Ref<PhysicsWorld> world =
+                        simulation != nullptr ? simulation->GetWorld() : Ref<PhysicsWorld>{};
+                if (!world.IsValid()) {
+                    throw std::runtime_error("simulation world has not been built from a scene");
+                }
+                const PhysicsSceneState* state = world->GetEnvironmentState(environment_index);
+                if (state == nullptr) {
+                    throw std::out_of_range("environment_index out of range");
+                }
+                py::list out;
+                for (const DynamicAttachmentState& attachment : state->dynamic_attachments) {
+                    out.append(DynamicAttachmentStateToPythonDict(attachment));
+                }
+                return out;
+            },
+            py::arg("environment_index") = 0)
             .def("get_physics_debug_settings", [](EngineContext& context) {
                 SimulationServer* simulation = context.GetSimulationServer();
                 if (simulation == nullptr) {

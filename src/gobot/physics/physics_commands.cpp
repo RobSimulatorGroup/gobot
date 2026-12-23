@@ -6,7 +6,104 @@
 #include "gobot/physics/physics_world.hpp"
 
 namespace gobot {
+
+namespace detail {
+struct PhysicsCommandDispatch {
+    static bool CreateWithHandle(PhysicsWorld& world,
+                                 DynamicAttachmentHandle handle,
+                                 const DynamicAttachmentSpec& spec,
+                                 std::size_t env,
+                                 std::string* error) {
+        return world.ApplyDynamicAttachmentCreateWithHandle(handle, spec, env, error);
+    }
+
+    static bool RebindWithHandle(PhysicsWorld& world,
+                                 DynamicAttachmentHandle old_handle,
+                                 DynamicAttachmentHandle new_handle,
+                                 const DynamicAttachmentSpec& spec,
+                                 std::size_t env,
+                                 std::string* error) {
+        return world.ApplyDynamicAttachmentRebindWithHandle(old_handle, new_handle, spec, env, error);
+    }
+
+    static void ClearWithBarrier(PhysicsWorld& world,
+                                 std::size_t env,
+                                 std::uint64_t generation_barrier) {
+        world.ApplyDynamicAttachmentClearWithBarrier(env, generation_barrier);
+    }
+};
+} // namespace detail
+
 namespace {
+
+bool ValidateDynamicAttachmentBodyTarget(const PhysicsSceneSnapshot& snapshot,
+                                         const PhysicsDynamicAttachmentBodyTarget& target) {
+    if (target.is_world) {
+        return true;
+    }
+    if (target.robot >= snapshot.robots.size()) {
+        return false;
+    }
+    const auto& robot = snapshot.robots[target.robot];
+    return target.link < robot.links.size() &&
+           robot.links[target.link].role != PhysicsLinkRole::VirtualRoot;
+}
+
+DynamicAttachmentBodyRef ResolveBodyRefFromTarget(const PhysicsSceneSnapshot& snapshot,
+                                                  const PhysicsDynamicAttachmentBodyTarget& target) {
+    if (target.is_world) {
+        return DynamicAttachmentBodyRef::World();
+    }
+    const auto& robot = snapshot.robots[target.robot];
+    return {robot.name, robot.links[target.link].name};
+}
+
+template <typename AttachmentCmd>
+bool ValidateAttachmentCommandPayload(const PhysicsSceneSnapshot& snapshot,
+                                      const AttachmentCmd& value,
+                                      std::string* error) {
+    if (!ValidateDynamicAttachmentBodyTarget(snapshot, value.body_a) ||
+        !ValidateDynamicAttachmentBodyTarget(snapshot, value.body_b)) {
+        if (error) *error = "Dynamic attachment command references an invalid or virtual body target.";
+        return false;
+    }
+    if (value.body_a == value.body_b) {
+        if (error) *error = "Dynamic attachment cannot bind a body to itself or world to world.";
+        return false;
+    }
+    if (value.type != DynamicAttachmentType::Weld && value.type != DynamicAttachmentType::Connect) {
+        if (error) *error = "Dynamic attachment command has an unknown constraint type.";
+        return false;
+    }
+    if (!value.anchor_a_local.allFinite() || !value.anchor_b_local.allFinite()) {
+        if (error) *error = "Dynamic attachment local anchors must be finite.";
+        return false;
+    }
+    if (!value.capture_current_relative_pose && value.type == DynamicAttachmentType::Weld) {
+        if (!value.rel_quat_a_to_b.coeffs().allFinite() ||
+            value.rel_quat_a_to_b.norm() <= 1.0e-12) {
+            if (error) *error = "Dynamic attachment relative quaternion must be finite and non-zero.";
+            return false;
+        }
+    }
+    return ValidateDynamicAttachmentCompliance(value.compliance, value.type, error);
+}
+
+template <typename AttachmentCmd>
+DynamicAttachmentSpec MakeSpecFromCommand(const PhysicsSceneSnapshot& snapshot,
+                                          const AttachmentCmd& value) {
+    DynamicAttachmentSpec spec;
+    spec.attachment_id = value.attachment_id;
+    spec.type = value.type;
+    spec.body_a = ResolveBodyRefFromTarget(snapshot, value.body_a);
+    spec.body_b = ResolveBodyRefFromTarget(snapshot, value.body_b);
+    spec.capture_current_relative_pose = value.capture_current_relative_pose;
+    spec.anchor_a_local = value.anchor_a_local;
+    spec.anchor_b_local = value.anchor_b_local;
+    spec.rel_quat_a_to_b = value.rel_quat_a_to_b;
+    spec.compliance = value.compliance;
+    return spec;
+}
 
 bool LinkHasMotionDofs(const PhysicsRobotSnapshot& robot, const PhysicsLinkSnapshot& link) {
     if (robot.standalone_rigid_body) return std::isfinite(link.mass) && link.mass > 0;
@@ -68,6 +165,21 @@ bool ValidatePhysicsCommands(const PhysicsSceneSnapshot& snapshot,
             using T = std::decay_t<decltype(value)>;
             if constexpr (std::is_same_v<T, PhysicsClearForcesCommand>) {
                 return true;
+            } else if constexpr (std::is_same_v<T, PhysicsClearDynamicAttachmentsCommand>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, PhysicsCreateDynamicAttachmentCommand>) {
+                return value.handle.IsValid() && ValidateAttachmentCommandPayload(snapshot, value, error);
+            } else if constexpr (std::is_same_v<T, PhysicsRebindDynamicAttachmentCommand>) {
+                return value.old_handle.IsValid() && value.new_handle.IsValid() &&
+                       value.old_handle.slot == value.new_handle.slot &&
+                       value.new_handle.generation > value.old_handle.generation &&
+                       ValidateAttachmentCommandPayload(snapshot, value, error);
+            } else if constexpr (std::is_same_v<T, PhysicsReleaseDynamicAttachmentCommand>) {
+                return value.handle.IsValid();
+            } else if constexpr (std::is_same_v<T, PhysicsUpdateDynamicAttachmentComplianceCommand>) {
+                return value.handle.IsValid() &&
+                       (ValidateDynamicAttachmentCompliance(value.compliance, DynamicAttachmentType::Weld, error) ||
+                        ValidateDynamicAttachmentCompliance(value.compliance, DynamicAttachmentType::Connect, error));
             } else if constexpr (std::is_same_v<T, PhysicsDeformableForceCommand>) {
                 const auto body = std::find_if(snapshot.deformables.begin(), snapshot.deformables.end(),
                         [&](const auto& candidate) { return candidate.stable_id == value.stable_id; });
@@ -123,6 +235,24 @@ bool ApplyPhysicsCommands(PhysicsWorld& world, const PhysicsCommands& commands, 
                 if (value.deformables_only) world.ClearDeformableExternalForces();
                 else world.ClearExternalForces();
                 return true;
+            } else if constexpr (std::is_same_v<T, PhysicsClearDynamicAttachmentsCommand>) {
+                if (value.generation_barrier > 0) {
+                    detail::PhysicsCommandDispatch::ClearWithBarrier(world, 0, value.generation_barrier);
+                } else {
+                    world.ClearDynamicAttachments(0);
+                }
+                return true;
+            } else if constexpr (std::is_same_v<T, PhysicsCreateDynamicAttachmentCommand>) {
+                const DynamicAttachmentSpec spec = MakeSpecFromCommand(world.GetSceneSnapshot(), value);
+                return detail::PhysicsCommandDispatch::CreateWithHandle(world, value.handle, spec, 0, error);
+            } else if constexpr (std::is_same_v<T, PhysicsRebindDynamicAttachmentCommand>) {
+                const DynamicAttachmentSpec spec = MakeSpecFromCommand(world.GetSceneSnapshot(), value);
+                return detail::PhysicsCommandDispatch::RebindWithHandle(
+                        world, value.old_handle, value.new_handle, spec, 0, error);
+            } else if constexpr (std::is_same_v<T, PhysicsReleaseDynamicAttachmentCommand>) {
+                return world.ReleaseDynamicAttachment(value.handle, 0, error);
+            } else if constexpr (std::is_same_v<T, PhysicsUpdateDynamicAttachmentComplianceCommand>) {
+                return world.UpdateDynamicAttachmentCompliance(value.handle, value.compliance, 0, error);
             } else if constexpr (std::is_same_v<T, PhysicsDeformableForceCommand>) {
                 return world.SetDeformableExternalForces(value.stable_id, value.forces);
             } else {
@@ -163,6 +293,10 @@ std::size_t PhysicsCommandsBytes(const PhysicsCommands& commands) {
     for (const auto& command : commands) {
         if (const auto* forces = std::get_if<PhysicsDeformableForceCommand>(&command)) {
             bytes += forces->forces.size() * sizeof(Vector3);
+        } else if (const auto* create = std::get_if<PhysicsCreateDynamicAttachmentCommand>(&command)) {
+            bytes += create->attachment_id.size();
+        } else if (const auto* rebind = std::get_if<PhysicsRebindDynamicAttachmentCommand>(&command)) {
+            bytes += rebind->attachment_id.size();
         }
     }
     return bytes;

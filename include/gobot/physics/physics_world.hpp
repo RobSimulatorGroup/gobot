@@ -10,6 +10,10 @@
 
 namespace gobot {
 
+namespace detail {
+struct PhysicsCommandDispatch;
+}
+
 class GOBOT_EXPORT PhysicsWorld : public RefCounted {
     GOBCLASS(PhysicsWorld, RefCounted)
 
@@ -166,6 +170,37 @@ public:
 
     virtual void ClearExternalForces();
 
+    virtual DynamicAttachmentPoolCapacity GetDynamicAttachmentPoolCapacity() const;
+
+    virtual DynamicAttachmentHandle CreateDynamicAttachment(
+            const DynamicAttachmentSpec& spec,
+            std::size_t environment_index = 0,
+            std::string* out_error = nullptr);
+
+    virtual bool RebindDynamicAttachment(
+            DynamicAttachmentHandle handle,
+            const DynamicAttachmentSpec& spec,
+            std::size_t environment_index = 0,
+            DynamicAttachmentHandle* out_new_handle = nullptr,
+            std::string* out_error = nullptr);
+
+    virtual bool ReleaseDynamicAttachment(
+            DynamicAttachmentHandle handle,
+            std::size_t environment_index = 0,
+            std::string* out_error = nullptr);
+
+    virtual bool UpdateDynamicAttachmentCompliance(
+            DynamicAttachmentHandle handle,
+            const DynamicAttachmentCompliance& compliance,
+            std::size_t environment_index = 0,
+            std::string* out_error = nullptr);
+
+    virtual void ClearDynamicAttachments(std::size_t environment_index = 0);
+
+    virtual const DynamicAttachmentState* GetDynamicAttachmentState(
+            DynamicAttachmentHandle handle,
+            std::size_t environment_index = 0) const;
+
     const PhysicsSceneSnapshot& GetSceneSnapshot() const;
 
     const PhysicsSceneTopology& GetSceneTopology() const;
@@ -180,6 +215,25 @@ public:
                                                 std::size_t environment_index) const;
 
 protected:
+    friend struct detail::PhysicsCommandDispatch;
+
+    virtual bool ApplyDynamicAttachmentCreateWithHandle(
+            DynamicAttachmentHandle handle,
+            const DynamicAttachmentSpec& spec,
+            std::size_t environment_index,
+            std::string* out_error);
+
+    virtual bool ApplyDynamicAttachmentRebindWithHandle(
+            DynamicAttachmentHandle old_handle,
+            DynamicAttachmentHandle new_handle,
+            const DynamicAttachmentSpec& spec,
+            std::size_t environment_index,
+            std::string* out_error);
+
+    virtual void ApplyDynamicAttachmentClearWithBarrier(
+            std::size_t environment_index,
+            std::uint64_t generation_barrier);
+
     PhysicsRaycastHit RaycastTerrainFallback(const PhysicsRaycastQuery& query,
                                              bool include_terrain_name = true) const;
 

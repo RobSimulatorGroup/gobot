@@ -306,7 +306,10 @@ bool MuJoCoPhysicsWorld::ResetEnvironmentRobotStates(const std::vector<PhysicsEn
             return false;
         }
         RestoreBaselineActuatorGains(static_cast<const mjModel*>(model_), model);
+        RestoreBaselineDynamicEqualities(environment_index);
         EnvironmentState(environment_index) = MakeSceneStateFromSnapshot();
+        InitializeDynamicAttachmentStatesForEnvironment(environment_index);
+        AdvanceDynamicAttachmentGenerationBarrier(environment_index);
         PhysicsSceneState& state = EnvironmentState(environment_index);
         for (MuJoCoJointBinding& binding : joint_bindings_) {
             if (environment_index < binding.controllers.size()) {
@@ -1075,16 +1078,16 @@ void MuJoCoPhysicsWorld::SyncStateFromMuJoCo(std::size_t environment_index) {
         SyncContactsFromMuJoCo(environment_index);
     }
     {
+        GOBOT_PROFILE_ZONE("MuJoCoPhysicsWorld::SyncDynamicAttachmentsFromMuJoCo");
+        SyncDynamicAttachmentsFromMuJoCo(environment_index);
+    }
+    {
         GOBOT_PROFILE_ZONE("MuJoCoPhysicsWorld::SyncSensorsFromMuJoCo");
         SyncSensorsFromMuJoCo(environment_index);
     }
     {
         GOBOT_PROFILE_ZONE("MuJoCoPhysicsWorld::UpdateSensorGlobalTransformsAndRaycasts");
         UpdateSensorGlobalTransformsAndRaycastSensors(state, static_cast<RealType>(data->time), environment_index);
-    }
-    if (environment_index == 0 && !environment_states_.empty()) {
-        GOBOT_PROFILE_ZONE("MuJoCoPhysicsWorld::ExportRuntimeState");
-        environment_states_[0] = scene_state_;
     }
 }
 
@@ -1400,6 +1403,858 @@ void MuJoCoPhysicsWorld::SyncSensorsFromMuJoCo(std::size_t environment_index) {
         ApplySensorNoise(sensor_state, sensor_snapshot, timestamp, environment_index);
         sensor_state.timestamp = timestamp;
     }
+}
+
+DynamicAttachmentPoolCapacity MuJoCoPhysicsWorld::GetDynamicAttachmentPoolCapacity() const {
+    return dynamic_attachment_capacity_;
+}
+
+bool MuJoCoPhysicsWorld::ResolveDynamicAttachmentBodyId(const DynamicAttachmentBodyRef& ref,
+                                                        int* out_body_id,
+                                                        std::string* out_error) const {
+    if (ref.IsWorld()) {
+        *out_body_id = 0;
+        return true;
+    }
+    std::string key;
+    key.reserve(ref.robot_name.size() + 1 + ref.link_name.size());
+    key.append(ref.robot_name);
+    key.push_back('\0');
+    key.append(ref.link_name);
+    const auto it = link_body_id_lookup_.find(key);
+    if (it == link_body_id_lookup_.end()) {
+        if (out_error != nullptr) {
+            *out_error = fmt::format(
+                    "Dynamic attachment target link '{}::{}' was not found in compiled MuJoCo model.",
+                    ref.robot_name,
+                    ref.link_name);
+        }
+        return false;
+    }
+    *out_body_id = it->second;
+    return true;
+}
+
+bool MuJoCoPhysicsWorld::ValidateDynamicAttachmentSpec(
+        const DynamicAttachmentSpec& spec,
+        std::size_t environment_index,
+        std::optional<std::uint32_t> ignore_slot_for_duplicate_id,
+        int* out_body_a_id,
+        int* out_body_b_id,
+        std::string* out_error) const {
+    if (!available_ || model_ == nullptr || !batch_runtime_) {
+        if (out_error != nullptr) *out_error = "MuJoCo world has not been built.";
+        return false;
+    }
+    if (!IsEnvironmentIndexValid(environment_index) ||
+        environment_index >= env_dynamic_attachments_.size()) {
+        if (out_error != nullptr) {
+            *out_error = fmt::format("Environment index {} is out of range.", environment_index);
+        }
+        return false;
+    }
+    if (spec.type != DynamicAttachmentType::Weld && spec.type != DynamicAttachmentType::Connect) {
+        if (out_error != nullptr) *out_error = "Unsupported dynamic attachment type.";
+        return false;
+    }
+    if (!ValidateDynamicAttachmentCompliance(spec.compliance, spec.type, out_error)) {
+        return false;
+    }
+    if (!spec.anchor_a_local.allFinite() || !spec.anchor_b_local.allFinite()) {
+        if (out_error != nullptr) *out_error = "Dynamic attachment local anchors must be finite.";
+        return false;
+    }
+    if (!spec.capture_current_relative_pose && spec.type == DynamicAttachmentType::Weld) {
+        if (!spec.rel_quat_a_to_b.coeffs().allFinite() ||
+            spec.rel_quat_a_to_b.norm() <= 1.0e-12) {
+            if (out_error != nullptr) {
+                *out_error = "Dynamic attachment relative quaternion must be finite and non-zero.";
+            }
+            return false;
+        }
+    }
+    int body_a_id = -1;
+    int body_b_id = -1;
+    if (!ResolveDynamicAttachmentBodyId(spec.body_a, &body_a_id, out_error) ||
+        !ResolveDynamicAttachmentBodyId(spec.body_b, &body_b_id, out_error)) {
+        return false;
+    }
+    if (body_a_id == body_b_id) {
+        if (out_error != nullptr) {
+            *out_error = "Dynamic attachment cannot bind a body to itself or world to world.";
+        }
+        return false;
+    }
+    if (!spec.attachment_id.empty()) {
+        const auto& slots = env_dynamic_attachments_[environment_index];
+        for (std::size_t s = 0; s < slots.size(); ++s) {
+            if (ignore_slot_for_duplicate_id.has_value() &&
+                s == static_cast<std::size_t>(*ignore_slot_for_duplicate_id)) {
+                continue;
+            }
+            if (slots[s].active && slots[s].attachment_id == spec.attachment_id) {
+                if (out_error != nullptr) {
+                    *out_error = fmt::format(
+                            "Duplicate active dynamic attachment_id '{}' in environment {}.",
+                            spec.attachment_id,
+                            environment_index);
+                }
+                return false;
+            }
+        }
+    }
+    *out_body_a_id = body_a_id;
+    *out_body_b_id = body_b_id;
+    return true;
+}
+
+bool MuJoCoPhysicsWorld::WriteDynamicAttachmentSlot(
+        std::size_t environment_index,
+        std::uint32_t slot,
+        DynamicAttachmentHandle handle,
+        const DynamicAttachmentSpec& spec,
+        int body_a_id,
+        int body_b_id,
+        std::string* out_error) {
+    mujoco_detail::MuJoCoBatch::Lease runtime_access(
+            batch_runtime_.get(), static_cast<int>(environment_index));
+    auto* model = static_cast<mjModel*>(ModelForEnvironment(environment_index));
+    auto* data = static_cast<mjData*>(DataForEnvironment(environment_index));
+    if (model == nullptr || data == nullptr) {
+        if (out_error != nullptr) *out_error = "MuJoCo environment model or data is unavailable.";
+        return false;
+    }
+    const int eq_id = dynamic_attachment_eq_ids_[slot];
+    if (eq_id < 0 || eq_id >= model->neq) {
+        if (out_error != nullptr) *out_error = "Compiled dynamic equality slot index is out of range.";
+        return false;
+    }
+    const auto read_body_pos = [&](int body_id) {
+        return Vector3d(static_cast<double>(data->xpos[3 * body_id + 0]),
+                        static_cast<double>(data->xpos[3 * body_id + 1]),
+                        static_cast<double>(data->xpos[3 * body_id + 2]));
+    };
+    const auto read_body_rot = [&](int body_id) {
+        Eigen::Matrix3d rot;
+        const mjtNum* xm = data->xmat + 9 * body_id;
+        rot << static_cast<double>(xm[0]), static_cast<double>(xm[1]), static_cast<double>(xm[2]),
+               static_cast<double>(xm[3]), static_cast<double>(xm[4]), static_cast<double>(xm[5]),
+               static_cast<double>(xm[6]), static_cast<double>(xm[7]), static_cast<double>(xm[8]);
+        return rot;
+    };
+    const auto read_body_quat = [&](int body_id) {
+        const mjtNum* xq = data->xquat + 4 * body_id;
+        return Quaterniond(static_cast<double>(xq[0]),
+                           static_cast<double>(xq[1]),
+                           static_cast<double>(xq[2]),
+                           static_cast<double>(xq[3]));
+    };
+
+    const Vector3d pos_a = read_body_pos(body_a_id);
+    const Vector3d pos_b = read_body_pos(body_b_id);
+    const Eigen::Matrix3d rot_a = read_body_rot(body_a_id);
+    const Eigen::Matrix3d rot_b = read_body_rot(body_b_id);
+    const Quaterniond q_a = read_body_quat(body_a_id);
+    const Quaterniond q_b = read_body_quat(body_b_id);
+    if (!pos_a.allFinite() || !pos_b.allFinite() || !rot_a.allFinite() || !rot_b.allFinite() ||
+        !q_a.coeffs().allFinite() || !q_b.coeffs().allFinite() ||
+        q_a.norm() <= 1.0e-12 || q_b.norm() <= 1.0e-12) {
+        if (out_error != nullptr) {
+            *out_error = "Cannot create dynamic attachment on bodies with non-finite or degenerate world pose.";
+        }
+        return false;
+    }
+
+    const Vector3d anchor_a_local = spec.anchor_a_local;
+    Vector3d anchor_b_local = spec.anchor_b_local;
+    Quaterniond q_rel = spec.rel_quat_a_to_b;
+    if (spec.capture_current_relative_pose) {
+        const Vector3d p_a_world = pos_a + rot_a * anchor_a_local;
+        anchor_b_local = rot_b.transpose() * (p_a_world - pos_b);
+        if (spec.type == DynamicAttachmentType::Weld) {
+            q_rel = q_a.normalized().conjugate() * q_b.normalized();
+            q_rel.normalize();
+        }
+    } else if (spec.type == DynamicAttachmentType::Weld) {
+        q_rel.normalize();
+    }
+    if (!anchor_b_local.allFinite() ||
+        (spec.type == DynamicAttachmentType::Weld && !q_rel.coeffs().allFinite())) {
+        if (out_error != nullptr) {
+            *out_error = "Computed dynamic attachment relative pose is non-finite.";
+        }
+        return false;
+    }
+
+    // Mutate strictly this environment's expanded parameter row; template model_ is never touched.
+    model->eq_obj1id[eq_id] = body_a_id;
+    model->eq_obj2id[eq_id] = body_b_id;
+    mjtNum* eq_data = model->eq_data + mjNEQDATA * eq_id;
+    if (spec.type == DynamicAttachmentType::Weld) {
+        // MuJoCo mjEQ_WELD layout: data[0..2]=anchor_b_local, data[3..5]=anchor_a_local,
+        // data[6..9]=relpose(w,x,y,z), data[10]=torquescale.
+        // In MuJoCo 3.17+ (mjNEQDATA == 12), data[11] == 0.0 marks relpose as explicit so
+        // mj_setConst() / mjb_setConst() (checkpoint restore, worker resize, domain rand)
+        // never overwrites runtime-bound eq_data[3..9] back to qpos0.
+        eq_data[0] = anchor_b_local.x();
+        eq_data[1] = anchor_b_local.y();
+        eq_data[2] = anchor_b_local.z();
+        eq_data[3] = anchor_a_local.x();
+        eq_data[4] = anchor_a_local.y();
+        eq_data[5] = anchor_a_local.z();
+        eq_data[6] = q_rel.w();
+        eq_data[7] = q_rel.x();
+        eq_data[8] = q_rel.y();
+        eq_data[9] = q_rel.z();
+        eq_data[10] = spec.compliance.torquescale;
+        if constexpr (mjNEQDATA > 11) {
+            eq_data[11] = 0.0;
+        }
+    } else {
+        // MuJoCo mjEQ_CONNECT layout: data[0..2]=anchor_a_local, data[3..5]=anchor_b_local.
+        // Preserve higher eq_data entries untouched!
+        eq_data[0] = anchor_a_local.x();
+        eq_data[1] = anchor_a_local.y();
+        eq_data[2] = anchor_a_local.z();
+        eq_data[3] = anchor_b_local.x();
+        eq_data[4] = anchor_b_local.y();
+        eq_data[5] = anchor_b_local.z();
+    }
+    model->eq_solref[mjNREF * eq_id + 0] = spec.compliance.solref[0];
+    model->eq_solref[mjNREF * eq_id + 1] = spec.compliance.solref[1];
+    for (int k = 0; k < mjNIMP; ++k) {
+        model->eq_solimp[mjNIMP * eq_id + k] = spec.compliance.solimp[static_cast<std::size_t>(k)];
+    }
+    data->eq_active[eq_id] = 1;
+    batch_runtime_->ClearDynamicEqualityWrench(static_cast<int>(environment_index), slot);
+
+    MuJoCoDynamicAttachmentSlot& runtime_slot = env_dynamic_attachments_[environment_index][slot];
+    runtime_slot.active = true;
+    runtime_slot.pending_first_step = true;
+    runtime_slot.type = spec.type;
+    runtime_slot.handle = handle;
+    runtime_slot.body_a_id = body_a_id;
+    runtime_slot.body_b_id = body_b_id;
+    runtime_slot.attachment_id = spec.attachment_id;
+    runtime_slot.body_a = spec.body_a;
+    runtime_slot.body_b = spec.body_b;
+    runtime_slot.attached_at_time_s = static_cast<double>(data->time);
+    runtime_slot.compliance = spec.compliance;
+    if (environment_index < env_dynamic_attachment_generation_watermarks_.size() &&
+        slot < env_dynamic_attachment_generation_watermarks_[environment_index].size() &&
+        handle.generation > env_dynamic_attachment_generation_watermarks_[environment_index][slot]) {
+        env_dynamic_attachment_generation_watermarks_[environment_index][slot] = handle.generation;
+    }
+
+    PhysicsSceneState& state = EnvironmentState(environment_index);
+    if (slot < state.dynamic_attachments.size()) {
+        DynamicAttachmentState& pub = state.dynamic_attachments[slot];
+        pub.handle = handle;
+        pub.attachment_id = spec.attachment_id;
+        pub.type = spec.type;
+        pub.active = true;
+        pub.body_a = spec.body_a;
+        pub.body_b = spec.body_b;
+        pub.attached_at_time_s = runtime_slot.attached_at_time_s;
+        pub.measured_time_s = runtime_slot.attached_at_time_s;
+        pub.wrench_validity = AttachmentWrenchValidity::PendingFirstStep;
+        pub.invalid_reason = AttachmentWrenchInvalidReason::None;
+        pub.anchor_a_world = pos_a + rot_a * anchor_a_local;
+        pub.anchor_b_world = pos_b + rot_b * anchor_b_local;
+        pub.force_world.setZero();
+        pub.torque_world.setZero();
+        pub.compliance = spec.compliance;
+    }
+    return true;
+}
+
+void MuJoCoPhysicsWorld::ResetDynamicAttachmentSlotInMuJoCo(std::size_t environment_index,
+                                                            std::uint32_t slot) {
+    if (!batch_runtime_ || model_ == nullptr || slot >= dynamic_attachment_eq_ids_.size()) {
+        return;
+    }
+    const auto* baseline = static_cast<const mjModel*>(model_);
+    const int eq_id = dynamic_attachment_eq_ids_[slot];
+    if (eq_id < 0 || eq_id >= baseline->neq) {
+        return;
+    }
+    mujoco_detail::MuJoCoBatch::Lease runtime_access(
+            batch_runtime_.get(), static_cast<int>(environment_index));
+    auto* env_model = static_cast<mjModel*>(ModelForEnvironment(environment_index));
+    auto* env_data = static_cast<mjData*>(DataForEnvironment(environment_index));
+    if (env_model == nullptr || env_data == nullptr) {
+        return;
+    }
+    env_data->eq_active[eq_id] = 0;
+    env_model->eq_obj1id[eq_id] = baseline->eq_obj1id[eq_id];
+    env_model->eq_obj2id[eq_id] = baseline->eq_obj2id[eq_id];
+    std::copy_n(baseline->eq_data + mjNEQDATA * eq_id,
+                mjNEQDATA,
+                env_model->eq_data + mjNEQDATA * eq_id);
+    std::copy_n(baseline->eq_solref + mjNREF * eq_id,
+                mjNREF,
+                env_model->eq_solref + mjNREF * eq_id);
+    std::copy_n(baseline->eq_solimp + mjNIMP * eq_id,
+                mjNIMP,
+                env_model->eq_solimp + mjNIMP * eq_id);
+    batch_runtime_->ClearDynamicEqualityWrench(static_cast<int>(environment_index), slot);
+}
+
+void MuJoCoPhysicsWorld::RestoreBaselineDynamicEqualities(std::size_t environment_index) {
+    if (dynamic_attachment_eq_ids_.empty()) {
+        return;
+    }
+    for (std::uint32_t slot = 0;
+         slot < static_cast<std::uint32_t>(dynamic_attachment_eq_ids_.size());
+         ++slot) {
+        ResetDynamicAttachmentSlotInMuJoCo(environment_index, slot);
+    }
+}
+
+void MuJoCoPhysicsWorld::InitializeDynamicAttachmentStatesForEnvironment(std::size_t environment_index) {
+    const std::size_t slot_count = dynamic_attachment_eq_ids_.size();
+    if (environment_index < env_dynamic_attachments_.size()) {
+        auto& slots = env_dynamic_attachments_[environment_index];
+        slots.resize(slot_count);
+        for (std::size_t s = 0; s < slot_count; ++s) {
+            slots[s] = {};
+            slots[s].type = s < dynamic_attachment_capacity_.weld_slots
+                                    ? DynamicAttachmentType::Weld
+                                    : DynamicAttachmentType::Connect;
+        }
+    }
+    PhysicsSceneState& state = EnvironmentState(environment_index);
+    state.dynamic_attachments.resize(slot_count);
+    for (std::size_t s = 0; s < slot_count; ++s) {
+        state.dynamic_attachments[s] = {};
+        state.dynamic_attachments[s].type = s < dynamic_attachment_capacity_.weld_slots
+                                                    ? DynamicAttachmentType::Weld
+                                                    : DynamicAttachmentType::Connect;
+    }
+}
+
+std::uint64_t MuJoCoPhysicsWorld::AllocateNextDynamicAttachmentGeneration(
+        std::size_t environment_index,
+        std::uint32_t slot) const {
+    std::uint64_t next = AllocateDynamicAttachmentGeneration();
+    if (environment_index < env_dynamic_attachment_generation_watermarks_.size() &&
+        slot < env_dynamic_attachment_generation_watermarks_[environment_index].size()) {
+        const std::uint64_t watermark =
+                env_dynamic_attachment_generation_watermarks_[environment_index][slot];
+        if (next <= watermark && watermark < std::numeric_limits<std::uint64_t>::max()) {
+            next = watermark + 1;
+        }
+    }
+    return next;
+}
+
+void MuJoCoPhysicsWorld::AdvanceDynamicAttachmentGenerationBarrier(
+        std::size_t environment_index,
+        std::uint64_t min_barrier) {
+    if (environment_index >= env_dynamic_attachment_generation_watermarks_.size()) {
+        return;
+    }
+    const std::uint64_t barrier =
+            min_barrier > 0 ? min_barrier : AllocateDynamicAttachmentGeneration();
+    for (std::uint64_t& watermark : env_dynamic_attachment_generation_watermarks_[environment_index]) {
+        if (barrier > watermark) {
+            watermark = barrier;
+        }
+    }
+}
+
+void MuJoCoPhysicsWorld::MarkDynamicAttachmentsStepped(std::size_t environment_index) {
+    if (environment_index >= env_dynamic_attachments_.size()) {
+        return;
+    }
+    for (MuJoCoDynamicAttachmentSlot& slot : env_dynamic_attachments_[environment_index]) {
+        if (slot.active) {
+            slot.pending_first_step = false;
+        }
+    }
+}
+
+void MuJoCoPhysicsWorld::SyncDynamicAttachmentsFromMuJoCo(std::size_t environment_index) {
+    if (dynamic_attachment_eq_ids_.empty() ||
+        !batch_runtime_ ||
+        environment_index >= env_dynamic_attachments_.size()) {
+        return;
+    }
+    auto* model = static_cast<mjModel*>(ModelForEnvironment(environment_index));
+    auto* data = static_cast<mjData*>(DataForEnvironment(environment_index));
+    if (model == nullptr || data == nullptr) {
+        return;
+    }
+    PhysicsSceneState& state = EnvironmentState(environment_index);
+    const auto& slots = env_dynamic_attachments_[environment_index];
+    const auto& cached = batch_runtime_->DynamicEqualityWrenches(static_cast<int>(environment_index));
+    const std::size_t slot_count = slots.size();
+    if (state.dynamic_attachments.size() != slot_count) {
+        state.dynamic_attachments.resize(slot_count);
+    }
+
+    // Hot path: strictly in-place numeric updates on pre-allocated state entries (zero heap allocs).
+    for (std::size_t s = 0; s < slot_count; ++s) {
+        const MuJoCoDynamicAttachmentSlot& runtime_slot = slots[s];
+        DynamicAttachmentState& pub = state.dynamic_attachments[s];
+        if (!runtime_slot.active) {
+            pub.active = false;
+            pub.handle = {};
+            pub.wrench_validity = AttachmentWrenchValidity::Unattached;
+            pub.invalid_reason = AttachmentWrenchInvalidReason::None;
+            pub.force_world.setZero();
+            pub.torque_world.setZero();
+            continue;
+        }
+        pub.active = true;
+        pub.handle = runtime_slot.handle;
+        pub.attached_at_time_s = runtime_slot.attached_at_time_s;
+        if (runtime_slot.pending_first_step) {
+            const int eq_id = dynamic_attachment_eq_ids_[s];
+            const int obj1 = model->eq_obj1id[eq_id];
+            const int obj2 = model->eq_obj2id[eq_id];
+            const mjtNum* eq_data = model->eq_data + mjNEQDATA * eq_id;
+            const bool is_weld = runtime_slot.type == DynamicAttachmentType::Weld;
+            if (obj1 >= 0 && obj1 < model->nbody && obj2 >= 0 && obj2 < model->nbody) {
+                const Vector3d a_loc(static_cast<double>(is_weld ? eq_data[3] : eq_data[0]),
+                                     static_cast<double>(is_weld ? eq_data[4] : eq_data[1]),
+                                     static_cast<double>(is_weld ? eq_data[5] : eq_data[2]));
+                const Vector3d b_loc(static_cast<double>(is_weld ? eq_data[0] : eq_data[3]),
+                                     static_cast<double>(is_weld ? eq_data[1] : eq_data[4]),
+                                     static_cast<double>(is_weld ? eq_data[2] : eq_data[5]));
+                Eigen::Matrix3d rot_a;
+                Eigen::Matrix3d rot_b;
+                const mjtNum* xm1 = data->xmat + 9 * obj1;
+                const mjtNum* xm2 = data->xmat + 9 * obj2;
+                rot_a << xm1[0], xm1[1], xm1[2], xm1[3], xm1[4], xm1[5], xm1[6], xm1[7], xm1[8];
+                rot_b << xm2[0], xm2[1], xm2[2], xm2[3], xm2[4], xm2[5], xm2[6], xm2[7], xm2[8];
+                pub.anchor_a_world = Vector3d(data->xpos[3 * obj1 + 0],
+                                              data->xpos[3 * obj1 + 1],
+                                              data->xpos[3 * obj1 + 2]) +
+                                     rot_a * a_loc;
+                pub.anchor_b_world = Vector3d(data->xpos[3 * obj2 + 0],
+                                              data->xpos[3 * obj2 + 1],
+                                              data->xpos[3 * obj2 + 2]) +
+                                     rot_b * b_loc;
+            }
+            pub.measured_time_s = static_cast<double>(data->time);
+            pub.wrench_validity = AttachmentWrenchValidity::PendingFirstStep;
+            pub.invalid_reason = AttachmentWrenchInvalidReason::None;
+            pub.force_world.setZero();
+            pub.torque_world.setZero();
+            continue;
+        }
+        const auto& w = cached[s];
+        pub.measured_time_s = w.measured_time_s;
+        if (w.valid) {
+            pub.wrench_validity = AttachmentWrenchValidity::Valid;
+            pub.invalid_reason = AttachmentWrenchInvalidReason::None;
+            pub.anchor_a_world = Vector3d(w.anchor_a_world[0], w.anchor_a_world[1], w.anchor_a_world[2]);
+            pub.anchor_b_world = Vector3d(w.anchor_b_world[0], w.anchor_b_world[1], w.anchor_b_world[2]);
+            pub.force_world = Vector3d(w.force_world[0], w.force_world[1], w.force_world[2]);
+            pub.torque_world = Vector3d(w.torque_world[0], w.torque_world[1], w.torque_world[2]);
+        } else {
+            pub.wrench_validity = AttachmentWrenchValidity::Invalid;
+            pub.invalid_reason = static_cast<AttachmentWrenchInvalidReason>(w.invalid_reason);
+            pub.force_world.setZero();
+            pub.torque_world.setZero();
+        }
+    }
+}
+
+DynamicAttachmentHandle MuJoCoPhysicsWorld::CreateDynamicAttachment(
+        const DynamicAttachmentSpec& spec,
+        std::size_t environment_index,
+        std::string* out_error) {
+    int body_a_id = -1;
+    int body_b_id = -1;
+    std::string error;
+    if (!ValidateDynamicAttachmentSpec(
+                spec, environment_index, std::nullopt, &body_a_id, &body_b_id, &error)) {
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return {};
+    }
+    const std::size_t begin = spec.type == DynamicAttachmentType::Weld
+                                      ? 0
+                                      : dynamic_attachment_capacity_.weld_slots;
+    const std::size_t end = spec.type == DynamicAttachmentType::Weld
+                                    ? dynamic_attachment_capacity_.weld_slots
+                                    : dynamic_attachment_capacity_.TotalSlots();
+    const auto& slots = env_dynamic_attachments_[environment_index];
+    std::size_t chosen = end;
+    for (std::size_t s = begin; s < end; ++s) {
+        if (!slots[s].active) {
+            chosen = s;
+            break;
+        }
+    }
+    if (chosen == end) {
+        error = spec.type == DynamicAttachmentType::Weld
+                        ? fmt::format(
+                                  "Dynamic Weld attachment pool ({} slot(s)) is full in environment {} "
+                                  "(runtime auto-expansion is disabled).",
+                                  dynamic_attachment_capacity_.weld_slots,
+                                  environment_index)
+                        : fmt::format(
+                                  "Dynamic Connect attachment pool ({} slot(s)) is full in environment {} "
+                                  "(runtime auto-expansion is disabled).",
+                                  dynamic_attachment_capacity_.connect_slots,
+                                  environment_index);
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return {};
+    }
+    const DynamicAttachmentHandle handle{
+            static_cast<std::uint32_t>(chosen),
+            AllocateNextDynamicAttachmentGeneration(
+                    environment_index, static_cast<std::uint32_t>(chosen))};
+    if (!WriteDynamicAttachmentSlot(
+                environment_index,
+                static_cast<std::uint32_t>(chosen),
+                handle,
+                spec,
+                body_a_id,
+                body_b_id,
+                &error)) {
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return {};
+    }
+    last_error_.clear();
+    if (out_error != nullptr) out_error->clear();
+    return handle;
+}
+
+bool MuJoCoPhysicsWorld::ApplyDynamicAttachmentCreateWithHandle(
+        DynamicAttachmentHandle handle,
+        const DynamicAttachmentSpec& spec,
+        std::size_t environment_index,
+        std::string* out_error) {
+    int body_a_id = -1;
+    int body_b_id = -1;
+    std::string error;
+    if (!ValidateDynamicAttachmentSpec(
+                spec, environment_index, std::nullopt, &body_a_id, &body_b_id, &error)) {
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    const auto& slots = env_dynamic_attachments_[environment_index];
+    if (!handle.IsValid() || handle.slot >= slots.size()) {
+        error = "Dynamic attachment handle slot is out of range.";
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    if (slots[handle.slot].type != spec.type) {
+        error = "Dynamic attachment handle slot type does not match requested constraint type.";
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    if (slots[handle.slot].active) {
+        error = "Dynamic attachment handle slot is already active.";
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    if (environment_index < env_dynamic_attachment_generation_watermarks_.size() &&
+        handle.slot < env_dynamic_attachment_generation_watermarks_[environment_index].size() &&
+        handle.generation <= env_dynamic_attachment_generation_watermarks_[environment_index][handle.slot]) {
+        error = fmt::format(
+                "Stale or previously consumed dynamic attachment generation {} rejected for slot {} in environment {} (watermark {}).",
+                handle.generation,
+                handle.slot,
+                environment_index,
+                env_dynamic_attachment_generation_watermarks_[environment_index][handle.slot]);
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    if (!WriteDynamicAttachmentSlot(
+                environment_index, handle.slot, handle, spec, body_a_id, body_b_id, &error)) {
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    last_error_.clear();
+    if (out_error != nullptr) out_error->clear();
+    return true;
+}
+
+bool MuJoCoPhysicsWorld::RebindDynamicAttachment(
+        DynamicAttachmentHandle handle,
+        const DynamicAttachmentSpec& spec,
+        std::size_t environment_index,
+        DynamicAttachmentHandle* out_new_handle,
+        std::string* out_error) {
+    if (out_new_handle != nullptr) *out_new_handle = {};
+    const DynamicAttachmentHandle new_handle{
+            handle.slot, AllocateNextDynamicAttachmentGeneration(environment_index, handle.slot)};
+    if (!ApplyDynamicAttachmentRebindWithHandle(
+                handle, new_handle, spec, environment_index, out_error)) {
+        return false;
+    }
+    if (out_new_handle != nullptr) *out_new_handle = new_handle;
+    return true;
+}
+
+bool MuJoCoPhysicsWorld::ApplyDynamicAttachmentRebindWithHandle(
+        DynamicAttachmentHandle old_handle,
+        DynamicAttachmentHandle new_handle,
+        const DynamicAttachmentSpec& spec,
+        std::size_t environment_index,
+        std::string* out_error) {
+    std::string error;
+    if (!IsEnvironmentIndexValid(environment_index) ||
+        environment_index >= env_dynamic_attachments_.size()) {
+        error = fmt::format("Environment index {} is out of range.", environment_index);
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    const auto& slots = env_dynamic_attachments_[environment_index];
+    if (!old_handle.IsValid() || old_handle.slot >= slots.size() ||
+        !slots[old_handle.slot].active || slots[old_handle.slot].handle != old_handle) {
+        error = "Stale or inactive dynamic attachment handle cannot be rebound.";
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    if (!new_handle.IsValid() || new_handle.slot != old_handle.slot ||
+        new_handle.generation == old_handle.generation) {
+        error = "Invalid replacement dynamic attachment handle.";
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    if (environment_index < env_dynamic_attachment_generation_watermarks_.size() &&
+        old_handle.slot < env_dynamic_attachment_generation_watermarks_[environment_index].size() &&
+        new_handle.generation <= env_dynamic_attachment_generation_watermarks_[environment_index][old_handle.slot]) {
+        error = fmt::format(
+                "Stale or non-monotonic replacement dynamic attachment generation {} rejected for slot {} in environment {} (watermark {}).",
+                new_handle.generation,
+                old_handle.slot,
+                environment_index,
+                env_dynamic_attachment_generation_watermarks_[environment_index][old_handle.slot]);
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    if (slots[old_handle.slot].type != spec.type) {
+        error = "Cannot rebind a dynamic attachment across separate Weld and Connect pools.";
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    int body_a_id = -1;
+    int body_b_id = -1;
+    if (!ValidateDynamicAttachmentSpec(
+                spec, environment_index, old_handle.slot, &body_a_id, &body_b_id, &error)) {
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    if (!WriteDynamicAttachmentSlot(
+                environment_index, old_handle.slot, new_handle, spec, body_a_id, body_b_id, &error)) {
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    last_error_.clear();
+    if (out_error != nullptr) out_error->clear();
+    return true;
+}
+
+bool MuJoCoPhysicsWorld::ReleaseDynamicAttachment(
+        DynamicAttachmentHandle handle,
+        std::size_t environment_index,
+        std::string* out_error) {
+    std::string error;
+    if (!IsEnvironmentIndexValid(environment_index) ||
+        environment_index >= env_dynamic_attachments_.size()) {
+        error = fmt::format("Environment index {} is out of range.", environment_index);
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    auto& slots = env_dynamic_attachments_[environment_index];
+    if (!handle.IsValid() || handle.slot >= slots.size() ||
+        !slots[handle.slot].active || slots[handle.slot].handle != handle) {
+        error = "Stale or inactive dynamic attachment handle rejected on release.";
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    const DynamicAttachmentType slot_type = slots[handle.slot].type;
+    ResetDynamicAttachmentSlotInMuJoCo(environment_index, handle.slot);
+    slots[handle.slot] = {};
+    slots[handle.slot].type = slot_type;
+
+    PhysicsSceneState& state = EnvironmentState(environment_index);
+    if (handle.slot < state.dynamic_attachments.size()) {
+        state.dynamic_attachments[handle.slot] = {};
+        state.dynamic_attachments[handle.slot].type = slot_type;
+    }
+    last_error_.clear();
+    if (out_error != nullptr) out_error->clear();
+    return true;
+}
+
+bool MuJoCoPhysicsWorld::UpdateDynamicAttachmentCompliance(
+        DynamicAttachmentHandle handle,
+        const DynamicAttachmentCompliance& compliance,
+        std::size_t environment_index,
+        std::string* out_error) {
+    std::string error;
+    if (!IsEnvironmentIndexValid(environment_index) ||
+        environment_index >= env_dynamic_attachments_.size()) {
+        error = fmt::format("Environment index {} is out of range.", environment_index);
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    auto& slots = env_dynamic_attachments_[environment_index];
+    if (!handle.IsValid() || handle.slot >= slots.size() ||
+        !slots[handle.slot].active || slots[handle.slot].handle != handle) {
+        error = "Stale or inactive dynamic attachment handle rejected on compliance update.";
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    auto& runtime_slot = slots[handle.slot];
+    if (!ValidateDynamicAttachmentCompliance(compliance, runtime_slot.type, &error)) {
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    const int eq_id = dynamic_attachment_eq_ids_[handle.slot];
+    {
+        mujoco_detail::MuJoCoBatch::Lease runtime_access(
+                batch_runtime_.get(), static_cast<int>(environment_index));
+        auto* model = static_cast<mjModel*>(ModelForEnvironment(environment_index));
+        if (model == nullptr || eq_id < 0 || eq_id >= model->neq) {
+            error = "MuJoCo environment model or equality slot is unavailable.";
+            SetLastError(error);
+            if (out_error != nullptr) *out_error = error;
+            return false;
+        }
+        model->eq_solref[mjNREF * eq_id + 0] = compliance.solref[0];
+        model->eq_solref[mjNREF * eq_id + 1] = compliance.solref[1];
+        for (int k = 0; k < mjNIMP; ++k) {
+            model->eq_solimp[mjNIMP * eq_id + k] = compliance.solimp[static_cast<std::size_t>(k)];
+        }
+        if (runtime_slot.type == DynamicAttachmentType::Weld) {
+            model->eq_data[mjNEQDATA * eq_id + 10] = compliance.torquescale;
+        }
+    }
+    runtime_slot.compliance = compliance;
+    PhysicsSceneState& state = EnvironmentState(environment_index);
+    if (handle.slot < state.dynamic_attachments.size()) {
+        state.dynamic_attachments[handle.slot].compliance = compliance;
+    }
+    last_error_.clear();
+    if (out_error != nullptr) out_error->clear();
+    return true;
+}
+
+void MuJoCoPhysicsWorld::ClearDynamicAttachments(std::size_t environment_index) {
+    ApplyDynamicAttachmentClearWithBarrier(environment_index, 0);
+}
+
+void MuJoCoPhysicsWorld::ApplyDynamicAttachmentClearWithBarrier(
+        std::size_t environment_index,
+        std::uint64_t generation_barrier) {
+    if (!IsEnvironmentIndexValid(environment_index) ||
+        environment_index >= env_dynamic_attachments_.size()) {
+        return;
+    }
+    RestoreBaselineDynamicEqualities(environment_index);
+    InitializeDynamicAttachmentStatesForEnvironment(environment_index);
+    AdvanceDynamicAttachmentGenerationBarrier(environment_index, generation_barrier);
+}
+
+const DynamicAttachmentState* MuJoCoPhysicsWorld::GetDynamicAttachmentState(
+        DynamicAttachmentHandle handle,
+        std::size_t environment_index) const {
+    if (!handle.IsValid() || !IsEnvironmentIndexValid(environment_index) ||
+        environment_index >= env_dynamic_attachments_.size()) {
+        return nullptr;
+    }
+    const auto& slots = env_dynamic_attachments_[environment_index];
+    if (handle.slot >= slots.size() || !slots[handle.slot].active ||
+        slots[handle.slot].handle != handle) {
+        return nullptr;
+    }
+    const PhysicsSceneState& state = EnvironmentState(environment_index);
+    if (handle.slot >= state.dynamic_attachments.size()) {
+        return nullptr;
+    }
+    return &state.dynamic_attachments[handle.slot];
+}
+#else
+DynamicAttachmentPoolCapacity MuJoCoPhysicsWorld::GetDynamicAttachmentPoolCapacity() const {
+    return {};
+}
+DynamicAttachmentHandle MuJoCoPhysicsWorld::CreateDynamicAttachment(
+        const DynamicAttachmentSpec& spec,
+        std::size_t environment_index,
+        std::string* out_error) {
+    return PhysicsWorld::CreateDynamicAttachment(spec, environment_index, out_error);
+}
+bool MuJoCoPhysicsWorld::RebindDynamicAttachment(
+        DynamicAttachmentHandle handle,
+        const DynamicAttachmentSpec& spec,
+        std::size_t environment_index,
+        DynamicAttachmentHandle* out_new_handle,
+        std::string* out_error) {
+    return PhysicsWorld::RebindDynamicAttachment(
+            handle, spec, environment_index, out_new_handle, out_error);
+}
+bool MuJoCoPhysicsWorld::ReleaseDynamicAttachment(
+        DynamicAttachmentHandle handle,
+        std::size_t environment_index,
+        std::string* out_error) {
+    return PhysicsWorld::ReleaseDynamicAttachment(handle, environment_index, out_error);
+}
+bool MuJoCoPhysicsWorld::UpdateDynamicAttachmentCompliance(
+        DynamicAttachmentHandle handle,
+        const DynamicAttachmentCompliance& compliance,
+        std::size_t environment_index,
+        std::string* out_error) {
+    return PhysicsWorld::UpdateDynamicAttachmentCompliance(
+            handle, compliance, environment_index, out_error);
+}
+void MuJoCoPhysicsWorld::ClearDynamicAttachments(std::size_t environment_index) {
+    PhysicsWorld::ClearDynamicAttachments(environment_index);
+}
+const DynamicAttachmentState* MuJoCoPhysicsWorld::GetDynamicAttachmentState(
+        DynamicAttachmentHandle handle,
+        std::size_t environment_index) const {
+    return PhysicsWorld::GetDynamicAttachmentState(handle, environment_index);
+}
+bool MuJoCoPhysicsWorld::ApplyDynamicAttachmentCreateWithHandle(
+        DynamicAttachmentHandle handle,
+        const DynamicAttachmentSpec& spec,
+        std::size_t environment_index,
+        std::string* out_error) {
+    return PhysicsWorld::ApplyDynamicAttachmentCreateWithHandle(
+            handle, spec, environment_index, out_error);
+}
+bool MuJoCoPhysicsWorld::ApplyDynamicAttachmentRebindWithHandle(
+        DynamicAttachmentHandle old_handle,
+        DynamicAttachmentHandle new_handle,
+        const DynamicAttachmentSpec& spec,
+        std::size_t environment_index,
+        std::string* out_error) {
+    return PhysicsWorld::ApplyDynamicAttachmentRebindWithHandle(
+            old_handle, new_handle, spec, environment_index, out_error);
+}
+void MuJoCoPhysicsWorld::ApplyDynamicAttachmentClearWithBarrier(
+        std::size_t environment_index,
+        std::uint64_t generation_barrier) {
+    PhysicsWorld::ApplyDynamicAttachmentClearWithBarrier(environment_index, generation_barrier);
 }
 #endif
 

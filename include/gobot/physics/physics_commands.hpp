@@ -61,10 +61,62 @@ struct PhysicsClearForcesCommand {
     bool deformables_only = false;
 };
 
+struct PhysicsDynamicAttachmentBodyTarget {
+    bool is_world = false;
+    std::size_t robot = 0;
+    std::size_t link = 0;
+
+    bool operator==(const PhysicsDynamicAttachmentBodyTarget& other) const noexcept = default;
+};
+
+struct PhysicsCreateDynamicAttachmentCommand {
+    DynamicAttachmentHandle handle;
+    std::string attachment_id;
+    DynamicAttachmentType type = DynamicAttachmentType::Weld;
+    PhysicsDynamicAttachmentBodyTarget body_a;
+    PhysicsDynamicAttachmentBodyTarget body_b;
+    bool capture_current_relative_pose = true;
+    Vector3d anchor_a_local = Vector3d::Zero();
+    Vector3d anchor_b_local = Vector3d::Zero();
+    Quaterniond rel_quat_a_to_b = Quaterniond::Identity();
+    DynamicAttachmentCompliance compliance;
+};
+
+struct PhysicsRebindDynamicAttachmentCommand {
+    DynamicAttachmentHandle old_handle;
+    DynamicAttachmentHandle new_handle;
+    std::string attachment_id;
+    DynamicAttachmentType type = DynamicAttachmentType::Weld;
+    PhysicsDynamicAttachmentBodyTarget body_a;
+    PhysicsDynamicAttachmentBodyTarget body_b;
+    bool capture_current_relative_pose = true;
+    Vector3d anchor_a_local = Vector3d::Zero();
+    Vector3d anchor_b_local = Vector3d::Zero();
+    Quaterniond rel_quat_a_to_b = Quaterniond::Identity();
+    DynamicAttachmentCompliance compliance;
+};
+
+struct PhysicsReleaseDynamicAttachmentCommand {
+    DynamicAttachmentHandle handle;
+};
+
+struct PhysicsUpdateDynamicAttachmentComplianceCommand {
+    DynamicAttachmentHandle handle;
+    DynamicAttachmentCompliance compliance;
+};
+
+struct PhysicsClearDynamicAttachmentsCommand {
+    // Optional generation barrier minted at enqueue time (0 => allocate barrier on apply).
+    std::uint64_t generation_barrier = 0;
+};
+
 using PhysicsCommand = std::variant<PhysicsJointCommand, PhysicsJointCompositeCommand,
         PhysicsJointGainsCommand, PhysicsJointResetCommand,
         PhysicsLinkResetCommand, PhysicsLinkForceCommand, PhysicsDeformableForceCommand,
-        PhysicsClearForcesCommand>;
+        PhysicsClearForcesCommand,
+        PhysicsCreateDynamicAttachmentCommand, PhysicsRebindDynamicAttachmentCommand,
+        PhysicsReleaseDynamicAttachmentCommand, PhysicsUpdateDynamicAttachmentComplianceCommand,
+        PhysicsClearDynamicAttachmentsCommand>;
 using PhysicsCommands = std::vector<PhysicsCommand>;
 
 // Indices address the immutable compiled topology, never SceneTree objects.

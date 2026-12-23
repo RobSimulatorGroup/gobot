@@ -790,10 +790,19 @@ private:
     std::string* error_;
     PhysicsSceneArtifact scene_artifact_;
     std::vector<MuJoCoRobotBinding> robot_bindings_;
+    std::string first_physical_body_name_;
 };
 
 bool ModelBuilder::Compile() {
     scene_artifact_ = {};
+    first_physical_body_name_.clear();
+    DynamicAttachmentPoolCapacity dynamic_pool_capacity{};
+    std::string dynamic_pool_error;
+    if (!ResolveDynamicAttachmentPoolCapacity(
+                scene_snapshot_, settings_, &dynamic_pool_capacity, &dynamic_pool_error)) {
+        SetLastError(std::move(dynamic_pool_error));
+        return false;
+    }
     // CompileSceneArtifact also accepts owned snapshots directly. Validate
     // curve sizes before copying them into the fixed-size backend arrays.
     const auto material_valid = [](const auto& value) {
@@ -940,6 +949,58 @@ bool ModelBuilder::Compile() {
         robot_bindings_.push_back({robot_index, prefix});
     }
 
+    if (dynamic_pool_capacity.TotalSlots() > 0) {
+        if (first_physical_body_name_.empty()) {
+            SetLastError("Cannot pre-allocate dynamic attachment pool without at least one physical body.");
+            return false;
+        }
+        const DynamicAttachmentCompliance default_compliance;
+        for (std::size_t i = 0; i < dynamic_pool_capacity.weld_slots; ++i) {
+            mjsEquality* eq = mjs_addEquality(parent_spec, nullptr);
+            if (!eq) {
+                SetLastError("MuJoCo failed to allocate dynamic Weld equality pool slot.");
+                return false;
+            }
+            eq->type = mjEQ_WELD;
+            eq->objtype = mjOBJ_BODY;
+            eq->active = 0;
+            mjs_setName(eq->element, fmt::format("gobot_dyn_weld_{}", i).c_str());
+            mjs_setString(eq->name1, first_physical_body_name_.c_str());
+            mjs_setString(eq->name2, "world");
+            for (int k = 0; k < 6; ++k) eq->data[k] = 0.0;
+            eq->data[6] = 1.0;
+            eq->data[7] = 0.0;
+            eq->data[8] = 0.0;
+            eq->data[9] = 0.0;
+            eq->data[10] = default_compliance.torquescale;
+            if constexpr (mjNEQDATA > 11) {
+                // MuJoCo 3.17+: eq_data[11] == 0 marks relpose as explicitly authored so
+                // mj_setConst() / mjb_setConst() never overwrites runtime eq_data[3..9] from qpos0.
+                eq->data[11] = 0.0;
+            }
+            eq->solref[0] = default_compliance.solref[0];
+            eq->solref[1] = default_compliance.solref[1];
+            for (int k = 0; k < mjNIMP; ++k) eq->solimp[k] = default_compliance.solimp[static_cast<std::size_t>(k)];
+        }
+        for (std::size_t i = 0; i < dynamic_pool_capacity.connect_slots; ++i) {
+            mjsEquality* eq = mjs_addEquality(parent_spec, nullptr);
+            if (!eq) {
+                SetLastError("MuJoCo failed to allocate dynamic Connect equality pool slot.");
+                return false;
+            }
+            eq->type = mjEQ_CONNECT;
+            eq->objtype = mjOBJ_BODY;
+            eq->active = 0;
+            mjs_setName(eq->element, fmt::format("gobot_dyn_connect_{}", i).c_str());
+            mjs_setString(eq->name1, first_physical_body_name_.c_str());
+            mjs_setString(eq->name2, "world");
+            for (int k = 0; k < 6; ++k) eq->data[k] = 0.0;
+            eq->solref[0] = default_compliance.solref[0];
+            eq->solref[1] = default_compliance.solref[1];
+            for (int k = 0; k < mjNIMP; ++k) eq->solimp[k] = default_compliance.solimp[static_cast<std::size_t>(k)];
+        }
+    }
+
     std::unique_ptr<mjModel, decltype(&mj_deleteModel)> compiled_model(
             mj_compile(parent_spec, nullptr),
             mj_deleteModel);
@@ -974,6 +1035,30 @@ bool ModelBuilder::Compile() {
     scene_artifact_.ngeom = static_cast<std::size_t>(model->ngeom);
     scene_artifact_.nsensor = static_cast<std::size_t>(model->nsensor);
     scene_artifact_.nhfield = static_cast<std::size_t>(model->nhfield);
+    scene_artifact_.dynamic_weld_slot_count = dynamic_pool_capacity.weld_slots;
+    scene_artifact_.dynamic_connect_slot_count = dynamic_pool_capacity.connect_slots;
+    result_.dynamic_weld_eq_ids.clear();
+    result_.dynamic_connect_eq_ids.clear();
+    result_.dynamic_weld_eq_ids.reserve(dynamic_pool_capacity.weld_slots);
+    result_.dynamic_connect_eq_ids.reserve(dynamic_pool_capacity.connect_slots);
+    for (std::size_t i = 0; i < dynamic_pool_capacity.weld_slots; ++i) {
+        const std::string eq_name = fmt::format("gobot_dyn_weld_{}", i);
+        const int eq_id = mj_name2id(model, mjOBJ_EQUALITY, eq_name.c_str());
+        if (eq_id < 0 || model->eq_type[eq_id] != mjEQ_WELD) {
+            SetLastError(fmt::format("Compiled MuJoCo model is missing dynamic Weld pool slot '{}'.", eq_name));
+            return false;
+        }
+        result_.dynamic_weld_eq_ids.push_back(eq_id);
+    }
+    for (std::size_t i = 0; i < dynamic_pool_capacity.connect_slots; ++i) {
+        const std::string eq_name = fmt::format("gobot_dyn_connect_{}", i);
+        const int eq_id = mj_name2id(model, mjOBJ_EQUALITY, eq_name.c_str());
+        if (eq_id < 0 || model->eq_type[eq_id] != mjEQ_CONNECT) {
+            SetLastError(fmt::format("Compiled MuJoCo model is missing dynamic Connect pool slot '{}'.", eq_name));
+            return false;
+        }
+        result_.dynamic_connect_eq_ids.push_back(eq_id);
+    }
     if (!scene_snapshot_.terrains.empty()) {
         scene_artifact_.terrain_geom_groups = {kGobotTerrainGeomGroup};
     }
@@ -1166,6 +1251,9 @@ bool ModelBuilder::AddAuthoredRobotToSpec(void* parent_spec_ptr,
         }
 
         const std::string body_name = prefix + link.name;
+        if (first_physical_body_name_.empty()) {
+            first_physical_body_name_ = body_name;
+        }
         mjs_setName(body->element, body_name.c_str());
         SetMuJoCoPose(body, RelativeTransform(parent_global_transform, link.global_transform));
         ConfigureBodyInertial(body, link, !robot.standalone_rigid_body && movable_joints.empty());
