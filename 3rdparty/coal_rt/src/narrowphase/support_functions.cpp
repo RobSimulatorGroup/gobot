@@ -138,7 +138,14 @@ inline void getShapeSupport(const Box* box, const Vec3s& dir, Vec3s& support,
                             int& /*unused*/, ShapeSupportData& /*unused*/) {
   // The inflate value is simply to make the specialized functions with box
   // have a preferred side for edge cases.
-  static const CoalScalar inflate = (dir.array() == 0).any() ? 1 + 1e-10 : 1.;
+  // Gobot RT patch: upstream Coal 3.0.4 wrote
+  // `static const CoalScalar inflate = (dir.array() == 0).any() ? 1 + 1e-10 : 1.;`
+  // which latched the very first Box query in the process forever (breaking
+  // process-order determinism and adding a `__cxa_guard_acquire` lock). Switching
+  // per-call inside GJK also breaks simplex convexity between axis-aligned guesses
+  // and tilted iterates. Use the constant `1 + 1e-10` matching `Cone` and `Cylinder`
+  // in this file for strict convexity, process-order determinism, and zero lock overhead.
+  constexpr CoalScalar inflate = 1.0 + 1e-10;
   static const CoalScalar dummy_precision =
       Eigen::NumTraits<CoalScalar>::dummy_precision();
   Vec3s support1 = (dir.array() > dummy_precision).select(box->halfSide, 0);

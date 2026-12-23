@@ -26,11 +26,12 @@ pub use crate::alloc_check::{
     set_thread_alloc_counting, thread_alloc_counts, AllocCounts,
 };
 pub use crate::collision::{
-    broad_phase_batch, broad_phase_lower_bound, transform_aabbs, Aabb3, AabbSlot, BroadPhaseResult,
-    CertifiedContact, CollisionBatchQuery, CollisionDistanceOutcome, CollisionDistanceSlot,
-    CollisionPairIndex, CollisionQueryOptions, CollisionShape, CollisionShapeKind,
-    CollisionShapeRef, CollisionSolver, CollisionSolverConfig, CollisionStopReason,
-    ConservativeStop, HalfspaceWorld, LocalBounds, Transform3, WitnessContext,
+    broad_phase_batch, broad_phase_lower_bound, transform_aabbs, Aabb3, AabbSlot,
+    BroadPhaseResult, BroadPhaseWorkspace, CertifiedContact, CollisionBatchQuery,
+    CollisionDistanceOutcome, CollisionDistanceSlot, CollisionPairIndex, CollisionQueryOptions,
+    CollisionShape, CollisionShapeKind, CollisionShapeRef, CollisionSolver, CollisionSolverConfig,
+    CollisionStopReason, ConservativeStop, HalfspaceWorld, LocalBounds, Transform3,
+    WitnessContext,
 };
 pub use crate::error::{Error, Result, Status};
 pub use crate::handshake::{
@@ -205,6 +206,13 @@ impl ControlSdk {
         config: &CollisionSolverConfig,
     ) -> Result<CollisionSolver> {
         CollisionSolver::new_unchecked_handshake(Some(config))
+    }
+
+    /// Creates a pre-allocated broad-phase workspace caching per-shape world
+    /// bounding spheres and halfspace planes (`max_shapes` in `1..=65536`).
+    #[inline]
+    pub fn create_broad_phase_workspace(&self, max_shapes: usize) -> Result<BroadPhaseWorkspace> {
+        BroadPhaseWorkspace::new_unchecked_handshake(max_shapes)
     }
 
     #[inline]

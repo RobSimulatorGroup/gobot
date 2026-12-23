@@ -7,7 +7,7 @@ use core::ffi::{c_char, c_void};
 use core::mem::{align_of, offset_of, size_of};
 
 pub(crate) const GOBOT_CONTROL_ABI_MAJOR: u32 = 1;
-pub(crate) const GOBOT_CONTROL_ABI_MINOR: u32 = 2;
+pub(crate) const GOBOT_CONTROL_ABI_MINOR: u32 = 3;
 pub(crate) const GOBOT_CONTROL_MAX_SPD_DIM: u32 = 64;
 
 pub(crate) const GOBOT_QP_MAX_VARS: usize = 24;
@@ -340,6 +340,11 @@ pub(crate) struct GobotCollisionShape {
 
 #[repr(C)]
 pub(crate) struct GobotCollisionSolver {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub(crate) struct GobotCollisionBroadPhaseWorkspace {
     _private: [u8; 0],
 }
 
@@ -851,6 +856,26 @@ extern "C" {
         out_result: *mut GobotCollisionBroadPhaseResult,
     ) -> GobotStatus;
     pub(crate) fn gobot_collision_broad_phase_batch(
+        shapes: *const *const GobotCollisionShape,
+        transforms: *const GobotTransform,
+        num_shapes: u64,
+        pairs: *const GobotCollisionPairIndex,
+        num_pairs: u64,
+        out_results: *mut GobotCollisionBroadPhaseResult,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_broad_phase_workspace_create(
+        max_shapes: u64,
+        out_workspace: *mut *mut GobotCollisionBroadPhaseWorkspace,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_broad_phase_workspace_destroy(
+        workspace: *mut GobotCollisionBroadPhaseWorkspace,
+    );
+    pub(crate) fn gobot_collision_broad_phase_workspace_capacity(
+        workspace: *const GobotCollisionBroadPhaseWorkspace,
+        out_max_shapes: *mut u64,
+    ) -> GobotStatus;
+    pub(crate) fn gobot_collision_broad_phase_batch_with_workspace(
+        workspace: *mut GobotCollisionBroadPhaseWorkspace,
         shapes: *const *const GobotCollisionShape,
         transforms: *const GobotTransform,
         num_shapes: u64,

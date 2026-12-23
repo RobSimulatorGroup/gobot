@@ -1027,6 +1027,121 @@ pub fn broad_phase_lower_bound(
     Ok(BroadPhaseResult { raw }.lower_bound_m())
 }
 
+/// Pre-allocated broad-phase workspace caching per-shape world bounding spheres
+/// and halfspace planes once per frame (zero hot-loop allocations, zero unbounded
+/// stack usage).
+///
+/// Supports ownership transfer across threads (`Send`) while remaining `!Sync`:
+///
+/// ```compile_fail
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<gobot::BroadPhaseWorkspace>();
+/// ```
+pub struct BroadPhaseWorkspace {
+    raw: NonNull<ffi::GobotCollisionBroadPhaseWorkspace>,
+    _not_sync: PhantomData<*mut ()>,
+}
+
+// SAFETY: `gobot_collision_broad_phase_workspace_t` owns private per-frame cache
+// storage with no shared global mutable state; every call checks active-thread FP env.
+unsafe impl Send for BroadPhaseWorkspace {}
+
+impl Drop for BroadPhaseWorkspace {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` was created by `gobot_collision_broad_phase_workspace_create`.
+        unsafe { ffi::gobot_collision_broad_phase_workspace_destroy(self.raw.as_ptr()) };
+    }
+}
+
+impl BroadPhaseWorkspace {
+    pub(crate) fn new_unchecked_handshake(max_shapes: usize) -> Result<Self> {
+        let mut ptr: *mut ffi::GobotCollisionBroadPhaseWorkspace = null_mut();
+        let st = unsafe {
+            ffi::gobot_collision_broad_phase_workspace_create(max_shapes as u64, &mut ptr)
+        };
+        check_status(st, "gobot_collision_broad_phase_workspace_create")?;
+        let raw = NonNull::new(ptr).ok_or_else(|| {
+            Error::new(
+                Status::InternalError,
+                "gobot_collision_broad_phase_workspace_create",
+            )
+        })?;
+        Ok(Self {
+            raw,
+            _not_sync: PhantomData,
+        })
+    }
+
+    pub fn new(max_shapes: usize) -> Result<Self> {
+        ensure_control_profile_handshake()?;
+        Self::new_unchecked_handshake(max_shapes)
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> Result<usize> {
+        let mut cap: u64 = 0;
+        let st = unsafe {
+            ffi::gobot_collision_broad_phase_workspace_capacity(self.raw.as_ptr(), &mut cap)
+        };
+        check_status(st, "gobot_collision_broad_phase_workspace_capacity")?;
+        Ok(cap as usize)
+    }
+
+    /// Evaluates broad-phase surface clearance lower bounds across `pairs` using
+    /// per-shape precomputed world bounding spheres and halfspaces in `self`.
+    /// Performs zero hot-loop heap allocations and leaves `out_results` untouched
+    /// on any error.
+    #[inline]
+    pub fn broad_phase_batch(
+        &mut self,
+        shapes: &[CollisionShapeRef<'_>],
+        transforms: &[Transform3],
+        pairs: &[CollisionPairIndex],
+        out_results: &mut [BroadPhaseResult],
+    ) -> Result<()> {
+        if shapes.len() != transforms.len() || pairs.len() != out_results.len() {
+            return Err(Error::new(
+                Status::DimensionMismatch,
+                "gobot_collision_broad_phase_batch_with_workspace",
+            ));
+        }
+        let shapes_ptr = if shapes.is_empty() {
+            null()
+        } else {
+            shapes.as_ptr().cast::<*const ffi::GobotCollisionShape>()
+        };
+        let tfs_ptr = if transforms.is_empty() {
+            null()
+        } else {
+            transforms.as_ptr().cast::<ffi::GobotTransform>()
+        };
+        let pairs_ptr = if pairs.is_empty() {
+            null()
+        } else {
+            pairs.as_ptr().cast::<ffi::GobotCollisionPairIndex>()
+        };
+        let out_ptr = if out_results.is_empty() {
+            null_mut()
+        } else {
+            out_results
+                .as_mut_ptr()
+                .cast::<ffi::GobotCollisionBroadPhaseResult>()
+        };
+        let st = unsafe {
+            ffi::gobot_collision_broad_phase_batch_with_workspace(
+                self.raw.as_ptr(),
+                shapes_ptr,
+                tfs_ptr,
+                shapes.len() as u64,
+                pairs_ptr,
+                pairs.len() as u64,
+                out_ptr,
+            )
+        };
+        check_status(st, "gobot_collision_broad_phase_batch_with_workspace")
+    }
+}
+
 /// Batch-evaluates broad-phase surface clearance lower bounds in a single FFI call
 /// (zero allocations, zero copies).
 pub fn broad_phase_batch(
