@@ -957,6 +957,40 @@ bool EditorViewportRenderer::ComputeNodeWorldBounds(const Node* node,
     return true;
 }
 
+bool EditorViewportRenderer::ScreenPointToWorldRay(const Camera3D* camera,
+                                                   const ImVec2& viewport_position,
+                                                   const ImVec2& viewport_size,
+                                                   const ImVec2& mouse_position,
+                                                   Vector3* out_origin,
+                                                   Vector3* out_direction) {
+    if (out_origin == nullptr || out_direction == nullptr) {
+        return false;
+    }
+    const Ray ray = MakeRay(camera, viewport_position, viewport_size, mouse_position);
+    if (!ray.valid) {
+        return false;
+    }
+    *out_origin = ray.origin;
+    *out_direction = ray.direction;
+    return true;
+}
+
+bool EditorViewportRenderer::ProjectWorldPoint(const Camera3D* camera,
+                                               const Vector3& world_point,
+                                               const ImVec2& viewport_position,
+                                               const ImVec2& viewport_size,
+                                               ImVec2* out_screen) {
+    if (camera == nullptr || out_screen == nullptr || viewport_size.x <= 0.0f || viewport_size.y <= 0.0f) {
+        return false;
+    }
+    ImVec2 screen{};
+    if (!ProjectPoint(camera, world_point, viewport_position, viewport_size, screen)) {
+        return false;
+    }
+    *out_screen = screen;
+    return true;
+}
+
 bool EditorViewportRenderer::ShouldShowJointHandle(
         const Joint3D* joint,
         JointHandleDisplayMode mode,

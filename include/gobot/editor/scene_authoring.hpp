@@ -1,0 +1,177 @@
+/*
+ * The gobot is a robot simulation platform.
+ * Copyright(c) 2021-2026, RobSimulatorGroup, Qiqi Wu<1258552199@qq.com>.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#pragma once
+
+#include <cstddef>
+#include <string>
+#include <vector>
+
+#include "gobot/core/math/geometry.hpp"
+#include "gobot/core/object_id.hpp"
+#include "gobot/rendering/renderer_debug_draw.hpp"
+#include "gobot/rendering/scene_render_items.hpp"
+#include "gobot_export.h"
+
+struct ImVec2;
+
+namespace gobot {
+
+class Camera3D;
+class EditorViewportRenderer;
+class Joint3D;
+class Node;
+class Robot3D;
+
+struct GOBOT_EXPORT SceneAssetSummary {
+    bool valid{false};
+    std::string normalized_path;
+    std::string file_name;
+    std::string root_name;
+    std::string root_type_name;
+    bool root_is_node3d{false};
+    bool root_is_robot3d{false};
+    bool has_articulated_joints{false};
+    std::size_t link_count{0};
+    std::size_t joint_count{0};
+    std::size_t root_physical_link_count{0};
+    std::string single_root_link_name;
+    Affine3 root_default_local_transform{Affine3::Identity()};
+    bool has_local_bounds{false};
+    Vector3 local_bounds_min{Vector3::Zero()};
+    Vector3 local_bounds_max{Vector3::Zero()};
+    std::vector<VisualMeshRenderItem> preview_meshes;
+    std::string error_message;
+};
+
+enum class SceneDropActionKind {
+    Invalid = 0,
+    InstantiateUnderNode = 1,
+    MountRobotOnJoint = 2,
+};
+
+struct GOBOT_EXPORT SceneDropValidation {
+    bool valid{false};
+    SceneDropActionKind action_kind{SceneDropActionKind::Invalid};
+    ObjectID target_parent_id{};
+    std::string target_parent_name;
+    std::string summary;
+    std::string reason;
+    std::string advisory_warning;
+    bool update_mount_child_link{false};
+    std::string resolved_mount_child_link;
+};
+
+struct GOBOT_EXPORT SceneMountCandidate {
+    ObjectID joint_id{};
+    std::string joint_name;
+    std::string owning_robot_name;
+    Vector3 world_position{Vector3::Zero()};
+    Affine3 world_transform{Affine3::Identity()};
+    bool occupied_by_mounted_robot{false};
+    std::string mounted_robot_name;
+    bool motion_locked{false};
+};
+
+struct GOBOT_EXPORT ViewportSceneDropResult {
+    SceneAssetSummary asset;
+    SceneDropValidation validation;
+    bool snapped_to_mount_joint{false};
+    bool hit_surface{false};
+    Vector3 placement_point{Vector3::Zero()};
+    Affine3 ghost_world_transform{Affine3::Identity()};
+    std::vector<SceneMountCandidate> mount_candidates;
+};
+
+struct GOBOT_EXPORT ReplaceSceneInstancePreview {
+    bool valid{false};
+    SceneAssetSummary replacement_asset;
+    std::string old_scene_path;
+    std::string new_scene_path;
+    std::string reason;
+    std::size_t compatible_override_count{0};
+    std::vector<std::string> incompatible_overrides;
+    std::size_t local_child_count{0};
+    std::vector<std::string> local_child_paths;
+    bool is_joint_mount_replacement{false};
+    bool update_mount_child_link{false};
+    std::string resolved_mount_child_link;
+
+    [[nodiscard]] bool HasPotentialDataLoss() const {
+        return !incompatible_overrides.empty() || local_child_count > 0;
+    }
+};
+
+struct GOBOT_EXPORT SceneAssemblyDiagnostic {
+    bool is_error{false};
+    std::string node_path;
+    std::string message;
+};
+
+struct GOBOT_EXPORT SceneAssemblyReport {
+    bool compile_ok{true};
+    std::size_t error_count{0};
+    std::size_t warning_count{0};
+    std::vector<SceneAssemblyDiagnostic> diagnostics;
+};
+
+class GOBOT_EXPORT SceneAuthoring {
+public:
+    static constexpr float kViewportMountSnapRadiusPx = 28.0f;
+
+    // Inspect a .jscn resource and cache lightweight asset metadata + local-space preview meshes.
+    static SceneAssetSummary InspectSceneAsset(const std::string& scene_path);
+
+    // Clear cached asset summaries (e.g. after saving/reloading scenes or project switch).
+    static void InvalidateAssetCache();
+
+    // Validate dropping a .jscn onto a specific target parent node in the edited scene.
+    static SceneDropValidation InspectSceneResourceDrop(
+            const std::string& scene_path,
+            const Node* target_parent,
+            const Node* edited_scene_root,
+            const std::string& owner_scene_path,
+            bool is_read_only);
+
+    // Collect terminal mount Joint3D candidates (no direct Link3D child) across all robots in scene_root.
+    static std::vector<SceneMountCandidate> CollectMountJointCandidates(const Node* scene_root);
+
+    // Resolve dropping a .jscn at a 2D cursor position inside the 3D Viewport:
+    // snaps to an eligible mount Joint3D when dragging a Robot3D near a flange socket,
+    // otherwise places cleanly on the picked surface or z = 0 ground plane with bottom alignment.
+    static ViewportSceneDropResult ResolveViewportSceneDrop(
+            const std::string& scene_path,
+            Node* scene_root,
+            const Camera3D* camera,
+            const ImVec2& viewport_position,
+            const ImVec2& viewport_size,
+            const ImVec2& mouse_position,
+            const EditorViewportRenderer* viewport_renderer,
+            const std::string& owner_scene_path,
+            bool is_read_only);
+
+    // Build non-mutating translucent 3D ghost meshes and world-space axes/reticle primitives for a viewport drop.
+    static void BuildDropPreviewOverlays(
+            const ViewportSceneDropResult& drop,
+            std::vector<VisualMeshRenderItem>* out_meshes,
+            DebugPrimitivesData* out_primitives);
+
+    // Inspect compatibility & constraints before replacing an editable scene instance root.
+    static ReplaceSceneInstancePreview InspectReplaceSceneInstance(
+            const Node* instance_root,
+            const std::string& new_scene_path,
+            const Node* edited_scene_root,
+            const std::string& owner_scene_path,
+            bool is_read_only);
+
+    // Run PhysicsSceneCompiler + unresolved override/attachment diagnostics on the edited scene.
+    static SceneAssemblyReport ValidateSceneAssembly(const Node* scene_root);
+
+    // Discover all res:// .jscn files in the active project, sorted alphabetically.
+    static std::vector<std::string> FindProjectSceneFiles();
+};
+
+} // namespace gobot

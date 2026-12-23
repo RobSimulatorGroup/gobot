@@ -32,6 +32,7 @@
 #include "gobot/editor/imgui/imgui_manager.hpp"
 #include "gobot/editor/imgui/scene_view_3d_panel.hpp"
 #include "gobot/editor/imgui/scene_editor_panel.hpp"
+#include "gobot/editor/scene_authoring.hpp"
 #include "gobot/editor/imgui/inspector_panel.hpp"
 #include "gobot/editor/imgui/physics_panel.hpp"
 #include "gobot/editor/imgui/tactile_panel.hpp"
@@ -560,6 +561,7 @@ bool Editor::SaveEditedScene(const std::string& path) const {
         return false;
     }
 
+    SceneAuthoring::InvalidateAssetCache();
     if (resource_panel_ != nullptr) {
         resource_panel_->Refresh();
     }
@@ -729,6 +731,8 @@ bool Editor::SaveCurrentScene() {
 bool Editor::LoadEditedScene(const std::string& path) {
     StopScenePlaySession();
     ClearPanelNodeReferences();
+    ClearAuthoringStatusNotice();
+    SceneAuthoring::InvalidateAssetCache();
     const std::string extension = ToLower(std::filesystem::path(path).extension().string());
     const bool default_robot_motion_mode = extension == ".urdf" || extension == ".xml";
     if (edited_scene_ == nullptr || !edited_scene_->LoadFromPath(path, default_robot_motion_mode)) {
@@ -764,6 +768,7 @@ void Editor::RequestOpenSceneFromPath(const std::string& path) {
 bool Editor::NewEditedScene() {
     StopScenePlaySession();
     ClearPanelNodeReferences();
+    ClearAuthoringStatusNotice();
     if (edited_scene_ == nullptr || !edited_scene_->NewScene()) {
         LOG_ERROR("Failed to create a new scene.");
         return false;
@@ -801,63 +806,322 @@ void Editor::RequestImportSceneFromPath(const std::string& path) {
     });
 }
 
-bool Editor::AddSceneToEditedScene(const std::string& path, Node* parent) {
-    if (IsPlayActiveOrResetPending()) {
-        LOG_WARN("Cannot add scene '{}' while Scene Play is active.", path);
+void Editor::SetAuthoringStatusNotice(bool is_error, std::string message) {
+    authoring_status_notice_.active = !message.empty();
+    authoring_status_notice_.is_error = is_error;
+    authoring_status_notice_.message = std::move(message);
+    authoring_status_notice_.timestamp = std::chrono::steady_clock::now();
+}
+
+void Editor::ClearAuthoringStatusNotice() {
+    authoring_status_notice_ = {};
+}
+
+bool Editor::AddSceneToEditedScene(const std::string& path,
+                                   Node* parent,
+                                   std::string* out_error) {
+    return AddSceneToEditedSceneAtTransform(
+            path, parent, Affine3::Identity(), /*apply_world_transform=*/false, out_error);
+}
+
+bool Editor::AddSceneToEditedSceneAtTransform(const std::string& path,
+                                              Node* parent,
+                                              const Affine3& world_transform,
+                                              bool apply_world_transform,
+                                              std::string* out_error) {
+    auto fail = [&](const std::string& msg) {
+        if (out_error != nullptr) {
+            *out_error = msg;
+        }
+        SetAuthoringStatusNotice(true, msg);
+        LOG_ERROR("Cannot add scene '{}': {}", path, msg);
         return false;
+    };
+
+    if (IsPlayActiveOrResetPending()) {
+        return fail("Cannot add scene while Scene Play is active.");
     }
 
     Node3D* root = GetEditedSceneRoot();
     if (root == nullptr || engine_context_ == nullptr) {
-        LOG_ERROR("Cannot add scene '{}': no edited scene.", path);
-        return false;
+        return fail("No active edited scene.");
     }
 
     Node* target_parent = parent != nullptr ? parent : static_cast<Node*>(root);
-    if (target_parent->IsDeletedInUndo() ||
-        (target_parent != root && !root->IsAncestorOf(target_parent))) {
-        LOG_ERROR("Cannot add scene '{}': target parent is not part of the edited scene.", path);
-        return false;
+    const std::string owner_scene_path =
+            !engine_context_->GetSceneSourcePath().empty()
+                    ? engine_context_->GetSceneSourcePath()
+                    : current_scene_path_;
+
+    const SceneDropValidation validation = SceneAuthoring::InspectSceneResourceDrop(
+            path, target_parent, root, owner_scene_path, IsSceneTreeReadOnly());
+    if (!validation.valid) {
+        return fail(validation.reason.empty() ? "Scene drop validation failed." : validation.reason);
     }
 
     Ref<Resource> resource = ResourceLoader::Load(path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse);
     Ref<PackedScene> packed_scene = dynamic_pointer_cast<PackedScene>(resource);
     if (!packed_scene.IsValid()) {
-        LOG_ERROR("Cannot add scene '{}': ResourceLoader did not return a PackedScene.", path);
-        return false;
+        return fail("ResourceLoader did not return a PackedScene.");
     }
     if (packed_scene->GetPath().empty()) {
         packed_scene->SetPath(NormalizeResourcePath(path), false);
+    }
+
+    const bool needs_transaction =
+            apply_world_transform || validation.update_mount_child_link;
+    const std::string tx_name = validation.action_kind == SceneDropActionKind::MountRobotOnJoint
+            ? "Mount Scene Instance"
+            : "Add Scene Instance";
+
+    if (needs_transaction && !engine_context_->BeginSceneTransaction(tx_name)) {
+        return fail("Failed to begin scene edit transaction.");
+    }
+
+    auto command_result = std::make_shared<SceneCommandNodeResult>();
+    auto add_command = std::make_unique<AddPackedSceneChildCommand>(
+            target_parent->GetInstanceId(),
+            packed_scene,
+            true,
+            true,
+            command_result);
+    if (!engine_context_->ExecuteSceneCommand(std::move(add_command))) {
+        if (needs_transaction) {
+            engine_context_->CancelSceneTransaction();
+        }
+        return fail("Failed to attach scene instance.");
+    }
+
+    auto* added = Object::PointerCastTo<Node>(ObjectDB::GetInstance(command_result->node_id));
+    if (apply_world_transform && added != nullptr &&
+        validation.action_kind != SceneDropActionKind::MountRobotOnJoint &&
+        Object::PointerCastTo<Node3D>(added) != nullptr) {
+        if (!engine_context_->ExecuteSceneCommand(std::make_unique<SetNode3DTransformCommand>(
+                    added->GetInstanceId(), world_transform, /*global=*/true))) {
+            engine_context_->CancelSceneTransaction();
+            return fail("Failed to place scene instance at drop position.");
+        }
+    }
+
+    if (validation.update_mount_child_link && !validation.resolved_mount_child_link.empty()) {
+        if (!engine_context_->ExecuteSceneCommand(std::make_unique<SetNodePropertyCommand>(
+                    target_parent->GetInstanceId(),
+                    "child_link",
+                    Variant(validation.resolved_mount_child_link),
+                    /*allow_merge=*/false,
+                    "Update Mount Joint Child Link"))) {
+            engine_context_->CancelSceneTransaction();
+            return fail("Failed to update mount Joint3D child_link.");
+        }
+    }
+
+    if (needs_transaction && !engine_context_->CommitSceneTransaction()) {
+        engine_context_->CancelSceneTransaction();
+        return fail("Failed to commit scene instance transaction.");
+    }
+
+    SetSelected(added);
+    if (!validation.advisory_warning.empty()) {
+        SetAuthoringStatusNotice(false, validation.summary + " (" + validation.advisory_warning + ")");
+    } else {
+        SetAuthoringStatusNotice(false, validation.summary);
+    }
+    return true;
+}
+
+bool Editor::ReplaceSceneInstance(Node* instance_root,
+                                  const std::string& new_scene_path,
+                                  ReplaceSceneInstanceReport* out_report,
+                                  std::string* out_error) {
+    auto fail = [&](const std::string& msg) {
+        if (out_error != nullptr) {
+            *out_error = msg;
+        }
+        SetAuthoringStatusNotice(true, msg);
+        LOG_ERROR("Cannot replace scene instance with '{}': {}", new_scene_path, msg);
+        return false;
+    };
+
+    if (IsPlayActiveOrResetPending()) {
+        return fail("Cannot replace scene instance while Scene Play is active.");
+    }
+    Node3D* root = GetEditedSceneRoot();
+    if (root == nullptr || engine_context_ == nullptr || instance_root == nullptr) {
+        return fail("No active scene instance selected.");
     }
 
     const std::string owner_scene_path =
             !engine_context_->GetSceneSourcePath().empty()
                     ? engine_context_->GetSceneSourcePath()
                     : current_scene_path_;
-    if (!owner_scene_path.empty()) {
-        std::string cycle_chain;
-        if (PackedScene::WouldCreateSceneDependencyCycle(owner_scene_path, packed_scene, &cycle_chain)) {
-            LOG_ERROR("Cannot add scene '{}': cyclic scene instance dependency detected ({}).",
-                      path,
-                      cycle_chain);
-            return false;
+
+    const ReplaceSceneInstancePreview preview = SceneAuthoring::InspectReplaceSceneInstance(
+            instance_root, new_scene_path, root, owner_scene_path, IsSceneTreeReadOnly());
+    if (!preview.valid) {
+        return fail(preview.reason.empty() ? "Replacement validation failed." : preview.reason);
+    }
+
+    Ref<Resource> resource = ResourceLoader::Load(
+            preview.new_scene_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse);
+    Ref<PackedScene> packed_scene = dynamic_pointer_cast<PackedScene>(resource);
+    if (!packed_scene.IsValid()) {
+        return fail("ResourceLoader did not return a PackedScene.");
+    }
+    if (packed_scene->GetPath().empty()) {
+        packed_scene->SetPath(preview.new_scene_path, false);
+    }
+
+    Node* parent = instance_root->GetParent();
+    const bool needs_transaction = preview.update_mount_child_link && parent != nullptr;
+    if (needs_transaction && !engine_context_->BeginSceneTransaction("Replace Scene Instance")) {
+        return fail("Failed to begin scene replacement transaction.");
+    }
+
+    auto cmd_report = std::make_shared<ReplaceSceneInstanceReport>();
+    auto cmd = std::make_unique<ReplaceSceneInstanceCommand>(
+            instance_root->GetInstanceId(),
+            packed_scene,
+            /*preserve_root_transform=*/true,
+            /*preserve_compatible_overrides=*/true,
+            cmd_report);
+    if (!engine_context_->ExecuteSceneCommand(std::move(cmd))) {
+        if (needs_transaction) {
+            engine_context_->CancelSceneTransaction();
+        }
+        return fail("Failed to execute ReplaceSceneInstanceCommand.");
+    }
+
+    if (preview.update_mount_child_link && parent != nullptr && !preview.resolved_mount_child_link.empty()) {
+        if (!engine_context_->ExecuteSceneCommand(std::make_unique<SetNodePropertyCommand>(
+                    parent->GetInstanceId(),
+                    "child_link",
+                    Variant(preview.resolved_mount_child_link),
+                    /*allow_merge=*/false,
+                    "Update Mount Joint Child Link"))) {
+            engine_context_->CancelSceneTransaction();
+            return fail("Failed to update mount Joint3D child_link.");
         }
     }
 
-    auto command_result = std::make_shared<SceneCommandNodeResult>();
-    auto command = std::make_unique<AddPackedSceneChildCommand>(
-            target_parent->GetInstanceId(),
-            packed_scene,
-            true,
-            true,
-            command_result);
-    if (!engine_context_->ExecuteSceneCommand(std::move(command))) {
+    if (needs_transaction && !engine_context_->CommitSceneTransaction()) {
+        engine_context_->CancelSceneTransaction();
+        return fail("Failed to commit scene replacement transaction.");
+    }
+
+    auto* replacement = Object::PointerCastTo<Node>(ObjectDB::GetInstance(cmd_report->new_node_id));
+    SetSelected(replacement);
+    if (out_report != nullptr) {
+        *out_report = *cmd_report;
+    }
+
+    std::string notice = "Replaced scene instance with '" + preview.replacement_asset.file_name + "'";
+    std::vector<std::string> details;
+    if (cmd_report->preserved_override_count > 0 || !cmd_report->dropped_incompatible_overrides.empty()) {
+        details.push_back(fmt::format("{} override(s) preserved, {} incompatible dropped",
+                                      cmd_report->preserved_override_count,
+                                      cmd_report->dropped_incompatible_overrides.size()));
+    }
+    if (cmd_report->detached_local_child_count > 0) {
+        details.push_back(fmt::format("{} local child(ren) detached",
+                                      cmd_report->detached_local_child_count));
+    }
+    if (!details.empty()) {
+        notice += " (";
+        for (std::size_t i = 0; i < details.size(); ++i) {
+            if (i > 0) {
+                notice += "; ";
+            }
+            notice += details[i];
+        }
+        notice += ")";
+    }
+    SetAuthoringStatusNotice(false, std::move(notice));
+    return true;
+}
+
+bool Editor::RequestReplaceSceneInstance(Node* instance_root,
+                                         const std::string& new_scene_path,
+                                         bool* out_awaiting_confirmation,
+                                         std::string* out_error) {
+    if (out_awaiting_confirmation != nullptr) {
+        *out_awaiting_confirmation = false;
+    }
+    auto fail = [&](const std::string& msg) {
+        if (out_error != nullptr) {
+            *out_error = msg;
+        }
+        SetAuthoringStatusNotice(true, msg);
+        return false;
+    };
+
+    if (IsPlayActiveOrResetPending()) {
+        return fail("Cannot replace scene instance while Scene Play is active.");
+    }
+    Node3D* root = GetEditedSceneRoot();
+    if (root == nullptr || engine_context_ == nullptr || instance_root == nullptr) {
+        return fail("No active scene instance selected.");
+    }
+
+    const std::string owner_scene_path =
+            !engine_context_->GetSceneSourcePath().empty()
+                    ? engine_context_->GetSceneSourcePath()
+                    : current_scene_path_;
+
+    const ReplaceSceneInstancePreview preview = SceneAuthoring::InspectReplaceSceneInstance(
+            instance_root, new_scene_path, root, owner_scene_path, IsSceneTreeReadOnly());
+    if (!preview.valid) {
+        return fail(preview.reason.empty() ? "Replacement validation failed." : preview.reason);
+    }
+    if (preview.old_scene_path == preview.new_scene_path) {
         return false;
     }
 
-    auto* added = Object::PointerCastTo<Node>(ObjectDB::GetInstance(command_result->node_id));
-    SetSelected(added);
+    if (!preview.HasPotentialDataLoss()) {
+        CancelPendingLossyReplace();
+        return ReplaceSceneInstance(instance_root, new_scene_path, nullptr, out_error);
+    }
+
+    pending_lossy_replace_node_id_ = instance_root->GetInstanceId();
+    pending_lossy_replace_path_ = preview.new_scene_path;
+    pending_lossy_replace_preview_ = preview;
+    request_lossy_replace_confirm_dialog_ = true;
+    if (out_awaiting_confirmation != nullptr) {
+        *out_awaiting_confirmation = true;
+    }
     return true;
+}
+
+bool Editor::ConfirmPendingLossyReplace(ReplaceSceneInstanceReport* out_report,
+                                        std::string* out_error) {
+    if (!HasPendingLossyReplaceConfirmation()) {
+        if (out_error != nullptr) {
+            *out_error = "No pending scene instance replacement confirmation.";
+        }
+        return false;
+    }
+    const ObjectID target_id = pending_lossy_replace_node_id_;
+    const std::string new_path = pending_lossy_replace_path_;
+    CancelPendingLossyReplace();
+
+    Node* edited_root = GetEditedSceneRoot();
+    auto* target = Object::PointerCastTo<Node>(ObjectDB::GetInstance(target_id));
+    if (target == nullptr || target->IsDeletedInUndo() || edited_root == nullptr ||
+        (target != edited_root && !edited_root->IsAncestorOf(target))) {
+        const std::string msg = "Pending replacement target is no longer valid.";
+        if (out_error != nullptr) {
+            *out_error = msg;
+        }
+        SetAuthoringStatusNotice(true, msg);
+        return false;
+    }
+    return ReplaceSceneInstance(target, new_path, out_report, out_error);
+}
+
+void Editor::CancelPendingLossyReplace() {
+    request_lossy_replace_confirm_dialog_ = false;
+    pending_lossy_replace_node_id_ = ObjectID{};
+    pending_lossy_replace_path_.clear();
+    pending_lossy_replace_preview_ = {};
 }
 
 bool Editor::AddGroundToEditedScene() {
@@ -1249,6 +1513,7 @@ bool Editor::SelectRuntimePoseControl() {
 }
 
 void Editor::ClearPanelNodeReferences() {
+    CancelPendingLossyReplace();
     if (inspector_panel_ != nullptr) {
         inspector_panel_->ClearInspectedNodes();
     }
@@ -1571,6 +1836,7 @@ bool Editor::StartScenePlaySession(ScenePlayStartOptions options) {
         RequestPlayError(scene_play_session_->GetLastError());
         return false;
     }
+    ClearAuthoringStatusNotice();
     active_play_start_options_ = options;
     if (!SelectRuntimePoseControl()) {
         std::vector<Node*> mapped_nodes;
@@ -2200,6 +2466,7 @@ void Editor::OnImGuiContent() {
     DrawPlayErrorDialog();
     DrawExportNoticeDialog();
     DrawProjectLoadDialog();
+    DrawLossyReplaceConfirmDialog();
 }
 
 void Editor::DrawMenuBar() {
@@ -2568,6 +2835,125 @@ void Editor::DrawExportNoticeDialog() {
     ImGui::PopTextWrapPos();
     ImGui::Separator();
     if (ImGui::Button("Close")) {
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+void Editor::DrawLossyReplaceConfirmDialog() {
+    if (request_lossy_replace_confirm_dialog_) {
+        ImGui::OpenPopup("Confirm Scene Instance Replacement");
+        request_lossy_replace_confirm_dialog_ = false;
+    }
+
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    if (viewport != nullptr) {
+        ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, {0.5f, 0.5f});
+    }
+    ImGui::SetNextWindowSizeConstraints({480.0f, 0.0f}, {660.0f, 520.0f});
+
+    if (!ImGui::BeginPopupModal("Confirm Scene Instance Replacement", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        return;
+    }
+
+    Node* edited_root = GetEditedSceneRoot();
+    auto* target = Object::PointerCastTo<Node>(ObjectDB::GetInstance(pending_lossy_replace_node_id_));
+    if (target == nullptr || target->IsDeletedInUndo() || edited_root == nullptr ||
+        (target != edited_root && !edited_root->IsAncestorOf(target)) ||
+        IsSceneTreeReadOnly() || pending_lossy_replace_path_.empty()) {
+        CancelPendingLossyReplace();
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+
+    const std::string owner_path =
+            (engine_context_ != nullptr && !engine_context_->GetSceneSourcePath().empty())
+                    ? engine_context_->GetSceneSourcePath()
+                    : current_scene_path_;
+    const ReplaceSceneInstancePreview preview = SceneAuthoring::InspectReplaceSceneInstance(
+            target, pending_lossy_replace_path_, edited_root, owner_path, IsSceneTreeReadOnly());
+    pending_lossy_replace_preview_ = preview;
+    if (!preview.valid) {
+        SetAuthoringStatusNotice(true, preview.reason);
+        CancelPendingLossyReplace();
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+
+    ImGui::TextColored({0.96f, 0.74f, 0.26f, 1.0f},
+                       "%s Potential data loss on scene instance replacement",
+                       ICON_MDI_ALERT);
+    ImGui::Separator();
+    ImGui::Text("Instance: %s", target->GetName().c_str());
+    if (!preview.old_scene_path.empty()) {
+        ImGui::TextDisabled("From: %s", preview.old_scene_path.c_str());
+    }
+    ImGui::Text("To:   %s", preview.new_scene_path.c_str());
+    ImGui::Spacing();
+
+    if (preview.compatible_override_count > 0) {
+        ImGui::TextColored({0.35f, 0.92f, 0.58f, 1.0f},
+                           "%s %zu compatible override(s) will be preserved.",
+                           ICON_MDI_CHECK_CIRCLE,
+                           preview.compatible_override_count);
+    }
+
+    constexpr std::size_t kMaxListedItems = 8;
+    if (!preview.incompatible_overrides.empty()) {
+        ImGui::TextColored({0.96f, 0.74f, 0.26f, 1.0f},
+                           "%s %zu incompatible override(s) will be dropped:",
+                           ICON_MDI_ALERT,
+                           preview.incompatible_overrides.size());
+        ImGui::Indent();
+        const std::size_t show_count = std::min(preview.incompatible_overrides.size(), kMaxListedItems);
+        for (std::size_t i = 0; i < show_count; ++i) {
+            ImGui::BulletText("%s", preview.incompatible_overrides[i].c_str());
+        }
+        if (preview.incompatible_overrides.size() > show_count) {
+            ImGui::TextDisabled("... and %zu more override(s)",
+                                preview.incompatible_overrides.size() - show_count);
+        }
+        ImGui::Unindent();
+    }
+
+    if (preview.local_child_count > 0) {
+        ImGui::TextColored({0.96f, 0.74f, 0.26f, 1.0f},
+                           "%s %zu local child node(s) attached inside '%s' will be detached:",
+                           ICON_MDI_ALERT,
+                           preview.local_child_count,
+                           target->GetName().c_str());
+        ImGui::Indent();
+        const std::size_t show_count = std::min(preview.local_child_paths.size(), kMaxListedItems);
+        for (std::size_t i = 0; i < show_count; ++i) {
+            ImGui::BulletText("%s", preview.local_child_paths[i].c_str());
+        }
+        if (preview.local_child_paths.size() > show_count) {
+            ImGui::TextDisabled("... and %zu more local child(ren)",
+                                preview.local_child_paths.size() - show_count);
+        }
+        ImGui::Unindent();
+    }
+
+    ImGui::Spacing();
+    ImGui::TextDisabled("A single Undo (Ctrl+Z) restores the original instance, its overrides, and all local children.");
+    ImGui::Separator();
+
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.44f, 0.10f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.80f, 0.54f, 0.14f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.58f, 0.36f, 0.08f, 1.0f));
+    if (ImGui::Button(ICON_MDI_SWAP_HORIZONTAL " Replace Anyway", {168.0f, 0.0f})) {
+        ConfirmPendingLossyReplace();
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::PopStyleColor(3);
+    ImGui::SameLine();
+    if (ImGui::IsWindowAppearing()) {
+        ImGui::SetItemDefaultFocus();
+    }
+    if (ImGui::Button("Cancel", {100.0f, 0.0f}) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        CancelPendingLossyReplace();
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();

@@ -111,6 +111,15 @@ struct OverrideWarningEntry {
     std::string full_value_text;
 };
 
+struct ActiveOverrideEntry {
+    ObjectID instance_root_id{};
+    NodePath target;
+    std::string property;
+    std::string value_preview;
+    std::string inherited_preview;
+    bool has_inherited_value{false};
+};
+
 struct InspectorOverrideRebindCandidate {
     NodePath target;
     std::string node_name;
@@ -216,6 +225,19 @@ public:
     static std::vector<OverrideWarningEntry> CollectOverrideWarnings(
             const Node* node,
             const Node* scene_root);
+
+    static std::vector<ActiveOverrideEntry> CollectActiveOverrides(
+            const Node* node,
+            const Node* scene_root);
+
+    static bool RevertNodeOverridesToSource(
+            Node* node,
+            const Node* scene_root,
+            EngineContext* context);
+
+    static bool RevertAllInstanceOverrides(
+            Node* instance_root,
+            EngineContext* context);
 
     static std::vector<InspectorOverrideRebindCandidate> CollectRebindCandidates(
             const Node* instance_root,
@@ -330,6 +352,8 @@ private:
     void BuildCommonPropertiesAndEditors();
 
     void DrawOverrideWarningsSection();
+
+    void DrawInstanceOverridesSection();
 
     void DrawGroupsSection();
 

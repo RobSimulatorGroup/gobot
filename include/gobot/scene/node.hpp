@@ -610,6 +610,7 @@ private:
     friend class AddChildNodeCommand;
     friend class RemoveChildNodeCommand;
     friend class AddPackedSceneChildCommand;
+    friend class ReplaceSceneInstanceCommand;
     friend class ReparentNodeCommand;
     friend class SetNode3DTransformCommand;
     friend class RenameResourceFileCommand;

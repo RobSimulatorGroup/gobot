@@ -376,6 +376,46 @@ private:
     std::shared_ptr<SceneCommandNodeResult> result_;
 };
 
+struct GOBOT_EXPORT ReplaceSceneInstanceReport {
+    ObjectID old_node_id{};
+    ObjectID new_node_id{};
+    std::string old_scene_path;
+    std::string new_scene_path;
+    std::size_t preserved_override_count{0};
+    std::vector<std::string> dropped_incompatible_overrides;
+    std::size_t detached_local_child_count{0};
+};
+
+class GOBOT_EXPORT ReplaceSceneInstanceCommand : public SceneCommand {
+public:
+    ReplaceSceneInstanceCommand(ObjectID old_instance_id,
+                                Ref<PackedScene> new_packed_scene,
+                                bool preserve_root_transform = true,
+                                bool preserve_compatible_overrides = true,
+                                std::shared_ptr<ReplaceSceneInstanceReport> report = nullptr);
+
+    bool Do() override;
+    bool Undo() override;
+    std::string GetName() const override;
+    [[nodiscard]] ObjectID GetNewNodeId() const { return new_node_id_; }
+    void CollectReferencedPackedScenes(std::vector<Ref<PackedScene>>* out_scenes) const override;
+
+private:
+    ObjectID old_instance_id_{};
+    ObjectID parent_id_{};
+    ObjectID new_node_id_{};
+    Ref<PackedScene> new_packed_scene_;
+    bool preserve_root_transform_{true};
+    bool preserve_compatible_overrides_{true};
+    bool captured_original_state_{false};
+    std::size_t original_index_{0};
+    std::string original_name_;
+    std::string new_attached_name_;
+    std::shared_ptr<DetachedNodeOwner> detached_old_owner_;
+    std::shared_ptr<DetachedNodeOwner> detached_new_owner_;
+    std::shared_ptr<ReplaceSceneInstanceReport> report_;
+};
+
 class GOBOT_EXPORT ReparentNodeCommand : public SceneCommand {
 public:
     ReparentNodeCommand(ObjectID node_id, ObjectID new_parent_id);

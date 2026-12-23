@@ -63,6 +63,19 @@ public:
                                        Vector3* out_min,
                                        Vector3* out_max);
 
+    static bool ScreenPointToWorldRay(const Camera3D* camera,
+                                      const ImVec2& viewport_position,
+                                      const ImVec2& viewport_size,
+                                      const ImVec2& mouse_position,
+                                      Vector3* out_origin,
+                                      Vector3* out_direction);
+
+    static bool ProjectWorldPoint(const Camera3D* camera,
+                                  const Vector3& world_point,
+                                  const ImVec2& viewport_position,
+                                  const ImVec2& viewport_size,
+                                  ImVec2* out_screen);
+
     void RenderOverlay(const Node* scene_root,
                        const Camera3D* camera,
                        const ImVec2& viewport_position,

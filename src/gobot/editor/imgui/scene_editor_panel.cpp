@@ -26,6 +26,8 @@
 #include "gobot/editor/imgui/type_icons.hpp"
 #include "gobot/editor/editor.hpp"
 #include "gobot/editor/node3d_editor.hpp"
+#include "gobot/editor/property_inspector/editor_inspector.hpp"
+#include "gobot/editor/scene_authoring.hpp"
 #include "gobot/editor/python_script_template.hpp"
 #include "gobot/main/engine_context.hpp"
 #include "gobot/scene/node_3d.hpp"
@@ -216,7 +218,8 @@ std::vector<std::string> FindProjectPythonScripts() {
 }
 
 bool AcceptSceneResourceDrop() {
-    if (auto* editor = Editor::GetInstanceOrNull(); editor != nullptr && editor->IsSceneTreeReadOnly()) {
+    auto* editor = Editor::GetInstanceOrNull();
+    if (editor == nullptr || editor->IsSceneTreeReadOnly()) {
         return false;
     }
     if (!ImGui::BeginDragDropTarget()) {
@@ -224,14 +227,34 @@ bool AcceptSceneResourceDrop() {
     }
 
     bool accepted = false;
-    const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("GobotSceneResource");
-    if (payload != nullptr && payload->Data != nullptr && payload->DataSize > 0) {
-        const std::string scene_path(static_cast<const char*>(payload->Data));
-        accepted = Editor::GetInstance()->AddSceneToEditedScene(scene_path);
-        if (accepted) {
-            LOG_INFO("Added scene from Resources drop: {}", scene_path);
+    const ImGuiPayload* peek = ImGui::AcceptDragDropPayload(
+            "GobotSceneResource", ImGuiDragDropFlags_AcceptPeekOnly);
+    if (peek != nullptr && peek->Data != nullptr && peek->DataSize > 0) {
+        const std::string scene_path(static_cast<const char*>(peek->Data));
+        const std::string owner_path =
+                (editor->GetEngineContext() != nullptr && !editor->GetEngineContext()->GetSceneSourcePath().empty())
+                        ? editor->GetEngineContext()->GetSceneSourcePath()
+                        : editor->GetCurrentScenePath();
+        const SceneDropValidation validation = SceneAuthoring::InspectSceneResourceDrop(
+                scene_path, editor->GetEditedSceneRoot(), editor->GetEditedSceneRoot(), owner_path, false);
+        ImGui::BeginTooltip();
+        if (validation.valid) {
+            ImGui::TextColored({0.35f, 0.92f, 0.58f, 1.0f}, "%s %s", ICON_MDI_CHECK_CIRCLE, validation.summary.c_str());
+            if (!validation.advisory_warning.empty()) {
+                ImGui::TextColored({0.96f, 0.76f, 0.28f, 1.0f}, "%s", validation.advisory_warning.c_str());
+            }
         } else {
-            LOG_ERROR("Failed to add scene from Resources drop: {}", scene_path);
+            ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f}, "%s %s", ICON_MDI_ALERT_CIRCLE, validation.reason.c_str());
+        }
+        ImGui::EndTooltip();
+
+        const ImGuiPayload* delivered = ImGui::AcceptDragDropPayload("GobotSceneResource");
+        if (delivered != nullptr && delivered->IsDelivery()) {
+            if (validation.valid) {
+                accepted = editor->AddSceneToEditedScene(scene_path);
+            } else if (!validation.reason.empty()) {
+                editor->SetAuthoringStatusNotice(true, validation.reason);
+            }
         }
     }
 
@@ -1155,15 +1178,58 @@ bool SceneEditorPanel::AcceptResourceDropOnNode(Node* node) {
         accepted = true;
     }
 
-    if (!accepted && CanAddChildToNode(node, edited_root, read_only)) {
-        const ImGuiPayload* scene_payload = ImGui::AcceptDragDropPayload("GobotSceneResource");
-        if (scene_payload != nullptr && scene_payload->Data != nullptr && scene_payload->DataSize > 0) {
-            pending_drop_action_ = PendingDropAction{
-                    PendingDropAction::Kind::AddSceneInstance,
-                    node->GetInstanceId(),
-                    ObjectID{},
-                    std::string(static_cast<const char*>(scene_payload->Data))};
-            accepted = true;
+    if (!accepted) {
+        const ImGuiPayload* peek_scene = ImGui::AcceptDragDropPayload(
+                "GobotSceneResource",
+                ImGuiDragDropFlags_AcceptPeekOnly | ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+        if (peek_scene != nullptr && peek_scene->Data != nullptr && peek_scene->DataSize > 0) {
+            const std::string scene_path(static_cast<const char*>(peek_scene->Data));
+            const std::string owner_path =
+                    (editor->GetEngineContext() != nullptr && !editor->GetEngineContext()->GetSceneSourcePath().empty())
+                            ? editor->GetEngineContext()->GetSceneSourcePath()
+                            : editor->GetCurrentScenePath();
+            const SceneDropValidation validation = SceneAuthoring::InspectSceneResourceDrop(
+                    scene_path, node, edited_root, owner_path, read_only);
+
+            const ImU32 border_col = validation.valid
+                    ? (validation.action_kind == SceneDropActionKind::MountRobotOnJoint
+                               ? IM_COL32(48, 224, 148, 240)
+                               : IM_COL32(72, 180, 248, 240))
+                    : IM_COL32(245, 76, 76, 240);
+            ImGui::GetWindowDrawList()->AddRect(
+                    ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), border_col, 2.0f, 0, 1.8f);
+
+            ImGui::BeginTooltip();
+            if (validation.valid) {
+                ImGui::TextColored({0.35f, 0.92f, 0.58f, 1.0f},
+                                   "%s %s",
+                                   ICON_MDI_CHECK_CIRCLE,
+                                   validation.summary.c_str());
+                if (!validation.advisory_warning.empty()) {
+                    ImGui::TextColored({0.96f, 0.76f, 0.28f, 1.0f}, "%s", validation.advisory_warning.c_str());
+                }
+            } else {
+                ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f},
+                                   "%s %s",
+                                   ICON_MDI_ALERT_CIRCLE,
+                                   validation.reason.c_str());
+            }
+            ImGui::EndTooltip();
+
+            const ImGuiPayload* delivered = ImGui::AcceptDragDropPayload(
+                    "GobotSceneResource", ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+            if (delivered != nullptr && delivered->IsDelivery()) {
+                if (validation.valid) {
+                    pending_drop_action_ = PendingDropAction{
+                            PendingDropAction::Kind::AddSceneInstance,
+                            node->GetInstanceId(),
+                            ObjectID{},
+                            scene_path};
+                    accepted = true;
+                } else if (!validation.reason.empty()) {
+                    editor->SetAuthoringStatusNotice(true, validation.reason);
+                }
+            }
         }
     }
 
@@ -2207,6 +2273,41 @@ bool SceneEditorPanel::DrawNode(Node* node)
             if (!can_open_scene_instance) {
                 ImGui::EndDisabled();
             }
+            const bool can_replace_scene_instance =
+                    !read_only &&
+                    display_info.is_outermost_instance_root &&
+                    node != edited_scene_root &&
+                    node->GetParent() != nullptr &&
+                    node->GetParent()->CanEditChildren(node);
+            if (!can_replace_scene_instance) {
+                ImGui::BeginDisabled();
+            }
+            if (ImGui::MenuItem(ICON_MDI_SWAP_HORIZONTAL " Replace Scene Instance...")) {
+                RequestOpenReplaceInstanceDialog(node);
+            }
+            if (!can_replace_scene_instance) {
+                ImGui::EndDisabled();
+            }
+            const std::size_t revertible_override_count =
+                    display_info.subtree_override_count + display_info.rejected_override_count;
+            const bool can_revert_all_overrides =
+                    !read_only &&
+                    display_info.is_outermost_instance_root &&
+                    revertible_override_count > 0;
+            if (!can_revert_all_overrides) {
+                ImGui::BeginDisabled();
+            }
+            const std::string revert_all_label = revertible_override_count > 0
+                    ? fmt::format("{} Revert All Overrides ({})",
+                                  ICON_MDI_BACKUP_RESTORE,
+                                  revertible_override_count)
+                    : std::string(ICON_MDI_BACKUP_RESTORE " Revert All Overrides");
+            if (ImGui::MenuItem(revert_all_label.c_str())) {
+                EditorInspector::RevertAllInstanceOverrides(node, editor->GetEngineContext());
+            }
+            if (!can_revert_all_overrides) {
+                ImGui::EndDisabled();
+            }
             const bool can_flatten_scene_instance =
                     CanFlattenSceneInstance(node, edited_scene_root, read_only);
             if (!can_flatten_scene_instance) {
@@ -2448,6 +2549,11 @@ void SceneEditorPanel::ClearTransientNodeReferences() {
     confirm_flatten_node_id_ = ObjectID{};
     confirm_flatten_preview_ = {};
     open_flatten_confirm_dialog_ = false;
+    replace_instance_node_id_ = ObjectID{};
+    open_replace_instance_dialog_ = false;
+    replace_instance_search_.clear();
+    replace_instance_candidates_.clear();
+    replace_instance_selected_path_.clear();
     current_ = nullptr;
     add_child_parent_id_ = ObjectID{};
     open_add_child_dialog_ = false;
@@ -2475,6 +2581,7 @@ bool SceneEditorPanel::HasTransientNodeReferences() const {
            pending_drop_action_.source_node_id.IsValid() ||
            pending_flatten_node_id_.IsValid() ||
            confirm_flatten_node_id_.IsValid() ||
+           replace_instance_node_id_.IsValid() ||
            current_ != nullptr ||
            add_child_parent_id_.IsValid() ||
            attach_script_node_id_.IsValid() ||
@@ -2646,6 +2753,138 @@ void SceneEditorPanel::DrawFlattenConfirmDialog() {
     ImGui::EndPopup();
 }
 
+void SceneEditorPanel::RequestOpenReplaceInstanceDialog(Node* node) {
+    if (node == nullptr || Editor::GetInstance()->IsSceneTreeReadOnly()) {
+        return;
+    }
+    replace_instance_node_id_ = node->GetInstanceId();
+    replace_instance_search_.clear();
+    replace_instance_candidates_ = SceneAuthoring::FindProjectSceneFiles();
+    replace_instance_selected_path_ =
+            node->GetSceneInstance().IsValid() ? node->GetSceneInstance()->GetPath() : std::string();
+    open_replace_instance_dialog_ = true;
+}
+
+void SceneEditorPanel::DrawReplaceInstanceDialog() {
+    if (open_replace_instance_dialog_) {
+        ImGui::OpenPopup("Replace Scene Instance");
+        open_replace_instance_dialog_ = false;
+    }
+
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, {0.5f, 0.5f});
+    ImGui::SetNextWindowSize({680.0f, 480.0f}, ImGuiCond_Appearing);
+
+    if (!ImGui::BeginPopupModal("Replace Scene Instance", nullptr, ImGuiWindowFlags_NoCollapse)) {
+        return;
+    }
+
+    auto* editor = Editor::GetInstanceOrNull();
+    Node* edited_root = editor != nullptr ? editor->GetEditedSceneRoot() : nullptr;
+    const bool read_only = editor == nullptr || editor->IsSceneTreeReadOnly();
+    Node* target = ResolveLiveEditedSceneNode(replace_instance_node_id_, edited_root);
+    if (target == nullptr || read_only || !target->GetSceneInstance().IsValid()) {
+        replace_instance_node_id_ = ObjectID{};
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+
+    const std::string current_path = target->GetSceneInstance()->GetPath();
+    ImGui::Text("Instance: %s", target->GetName().c_str());
+    if (!current_path.empty()) {
+        ImGui::TextDisabled("Current source: %s", current_path.c_str());
+    }
+    ImGui::Separator();
+
+    ImGui::SetNextItemWidth(-96.0f);
+    if (ImGui::IsWindowAppearing()) {
+        ImGui::SetKeyboardFocusHere();
+    }
+    ImGui::InputTextWithHint("##ReplaceSceneFilter", "Filter project .jscn assets...", &replace_instance_search_);
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_MDI_REFRESH " Refresh")) {
+        replace_instance_candidates_ = SceneAuthoring::FindProjectSceneFiles();
+    }
+
+    const float footer_height = 108.0f;
+    ImGui::BeginChild("ReplaceSceneList", {0.0f, -footer_height}, true);
+    bool showed_any = false;
+    for (const std::string& candidate : replace_instance_candidates_) {
+        if (!ContainsCaseInsensitive(candidate, replace_instance_search_)) {
+            continue;
+        }
+        showed_any = true;
+        const bool selected = (candidate == replace_instance_selected_path_);
+        const bool is_current = (candidate == current_path);
+        const std::string label = is_current
+                ? (std::string(ICON_MDI_CUBE_OUTLINE "  ") + candidate + "  (current)")
+                : (std::string(ICON_MDI_CUBE_OUTLINE "  ") + candidate);
+        if (ImGui::Selectable(label.c_str(), selected)) {
+            replace_instance_selected_path_ = candidate;
+        }
+    }
+    if (!showed_any) {
+        ImGui::TextDisabled("No .jscn scene assets found in this project.");
+    }
+    ImGui::EndChild();
+
+    const std::string owner_path =
+            (editor->GetEngineContext() != nullptr && !editor->GetEngineContext()->GetSceneSourcePath().empty())
+                    ? editor->GetEngineContext()->GetSceneSourcePath()
+                    : editor->GetCurrentScenePath();
+    ReplaceSceneInstancePreview preview;
+    const bool has_selection = !replace_instance_selected_path_.empty();
+    if (has_selection) {
+        preview = SceneAuthoring::InspectReplaceSceneInstance(
+                target, replace_instance_selected_path_, edited_root, owner_path, read_only);
+    }
+
+    ImGui::BeginChild("ReplaceScenePreview", {0.0f, 58.0f}, true);
+    if (!has_selection) {
+        ImGui::TextDisabled("Select a .jscn asset above to preview replacement compatibility.");
+    } else if (!preview.valid) {
+        ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f}, "%s %s", ICON_MDI_ALERT_CIRCLE, preview.reason.c_str());
+    } else {
+        ImGui::TextColored({0.35f, 0.92f, 0.58f, 1.0f},
+                           "%s Compatible (%s): %zu override(s) preserved, %zu dropped.",
+                           ICON_MDI_CHECK_CIRCLE,
+                           preview.replacement_asset.root_type_name.c_str(),
+                           preview.compatible_override_count,
+                           preview.incompatible_overrides.size());
+        if (preview.local_child_count > 0) {
+            ImGui::TextColored({0.96f, 0.74f, 0.26f, 1.0f},
+                               "%s %zu local child attachment(s) on the old instance will be detached (Undo restores all).",
+                               ICON_MDI_ALERT,
+                               preview.local_child_count);
+        }
+    }
+    ImGui::EndChild();
+
+    const bool can_apply = has_selection && preview.valid && replace_instance_selected_path_ != current_path;
+    const char* apply_label = (can_apply && preview.HasPotentialDataLoss())
+            ? (ICON_MDI_SWAP_HORIZONTAL " Replace...")
+            : (ICON_MDI_SWAP_HORIZONTAL " Replace");
+    if (!can_apply) {
+        ImGui::BeginDisabled();
+    }
+    if (ImGui::Button(apply_label, {140.0f, 0.0f})) {
+        if (editor->RequestReplaceSceneInstance(target, replace_instance_selected_path_)) {
+            replace_instance_node_id_ = ObjectID{};
+            ImGui::CloseCurrentPopup();
+        }
+    }
+    if (!can_apply) {
+        ImGui::EndDisabled();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", {100.0f, 0.0f})) {
+        replace_instance_node_id_ = ObjectID{};
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
 void SceneEditorPanel::OnImGuiContent()
 {
     FlushPendingScriptOpen();
@@ -2798,6 +3037,7 @@ void SceneEditorPanel::OnImGuiContent()
     DrawAddChildDialog();
     DrawAttachScriptDialog();
     DrawFlattenConfirmDialog();
+    DrawReplaceInstanceDialog();
 
     FlushPendingSceneInstanceOpen();
 }

@@ -508,17 +508,37 @@ bool ResourcePanel::RenderFile(int dirIndex, bool folder, int shownIndex, bool g
 {
     bool double_clicked = false;
 
+    auto emit_drag_source = [&](DirectoryInformation* child) {
+        if (child != nullptr && ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
+            DrawInlineResourceIcon(child);
+            ImGui::SameLine();
+            ImGui::TextUnformatted(child->local_path.c_str());
+            move_path_ = project_path_ + "/" + child->global_path;
+            const char* payload_type = DragDropPayloadType(child);
+            const std::string& payload_path = std::strcmp(payload_type, "AssetFile") == 0
+                                              ? move_path_
+                                              : child->local_path;
+            ImGui::SetDragDropPayload(payload_type,
+                                      payload_path.c_str(),
+                                      payload_path.size() + 1);
+            is_dragging_ = true;
+            ImGui::EndDragDropSource();
+        }
+    };
+
+    DirectoryInformation* child = current_dir_->children[dirIndex];
     if(gridView) {
         ImGui::BeginGroup();
 
-        if(DrawClickableResourceIcon(current_dir_->children[dirIndex])) {
+        if(DrawClickableResourceIcon(child)) {
         }
+        emit_drag_source(child);
 
-        if(ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+        if(ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
             double_clicked = true;
         }
 
-        auto newFname = SimplifyPath(current_dir_->children[dirIndex]->this_path.c_str());
+        auto newFname = SimplifyPath(child->this_path.c_str());
 
         ImGui::TextUnformatted(newFname.c_str());
         ImGui::EndGroup();
@@ -526,9 +546,9 @@ bool ResourcePanel::RenderFile(int dirIndex, bool folder, int shownIndex, bool g
         if((shownIndex + 1) % grid_items_per_row_ != 0)
             ImGui::SameLine();
     } else {
-        DrawInlineResourceIcon(current_dir_->children[dirIndex]);
+        DrawInlineResourceIcon(child);
         ImGui::SameLine();
-        if(ImGui::Selectable(current_dir_->children[dirIndex]->this_path.c_str(),
+        if(ImGui::Selectable(child->this_path.c_str(),
                              false, ImGuiSelectableFlags_AllowDoubleClick)) {
             if(ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                 double_clicked = true;
@@ -536,10 +556,9 @@ bool ResourcePanel::RenderFile(int dirIndex, bool folder, int shownIndex, bool g
         }
     }
 
-    ImGuiUtilities::Tooltip(current_dir_->children[dirIndex]->global_path.c_str());
+    ImGuiUtilities::Tooltip(child->global_path.c_str());
 
     if(double_clicked) {
-        DirectoryInformation* child = current_dir_->children[dirIndex];
         if(folder) {
             selected_resource_ = child;
             ChangeDirectory(child);
@@ -548,24 +567,7 @@ bool ResourcePanel::RenderFile(int dirIndex, bool folder, int shownIndex, bool g
         }
     }
 
-    if(ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID))
-    {
-        DirectoryInformation* child = current_dir_->children[dirIndex];
-        DrawInlineResourceIcon(child);
-
-        ImGui::SameLine();
-        ImGui::TextUnformatted(child->local_path.c_str());
-        move_path_ = project_path_ + "/" + child->global_path;
-        const char* payload_type = DragDropPayloadType(child);
-        const std::string& payload_path = std::strcmp(payload_type, "AssetFile") == 0
-                                          ? move_path_
-                                          : child->local_path;
-        ImGui::SetDragDropPayload(payload_type,
-                                  payload_path.c_str(),
-                                  payload_path.size() + 1);
-        is_dragging_ = true;
-        ImGui::EndDragDropSource();
-    }
+    emit_drag_source(child);
 
     return double_clicked;
 }
@@ -607,29 +609,12 @@ void ResourcePanel::DrawResourceTree(DirectoryInformation* dir_info, bool root)
     const bool tree_item_hovered = ImGui::IsItemHovered();
     const bool tree_item_double_clicked =
             tree_item_hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
-    ImRect row_rect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
-    ImGui::SameLine();
-    DrawInlineResourceIcon(dir_info);
-    row_rect.Add(ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
-    ImGui::SameLine();
-    ImGui::TextUnformatted(dir_info->this_path.c_str());
-    row_rect.Add(ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
-    if (dir_info == selected_resource_ && pending_scroll_resource_path_ == dir_info->global_path) {
-        ImGui::SetScrollHereY(0.5f);
-        pending_scroll_resource_path_.clear();
-    }
-    const bool row_hovered = ImGui::IsMouseHoveringRect(row_rect.Min, row_rect.Max, false) &&
-                             ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByPopup);
-    if ((row_hovered || tree_item_hovered) && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-        selected_resource_ = dir_info;
-        if (dir_info->is_directory) {
-            ChangeDirectory(dir_info);
-        }
-    }
-    if (row_hovered) {
-        ImGui::SetTooltip("%s", dir_info->local_path.c_str());
-    }
+    const ImRect tree_hit_rect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+    last_tree_item_rects_[dir_info->local_path] = {
+            tree_hit_rect.Min.x, tree_hit_rect.Min.y, tree_hit_rect.Max.x, tree_hit_rect.Max.y};
+    ImRect row_rect(tree_hit_rect);
 
+    // Attach drag-and-drop directly to the full-width TreeNodeEx item (which owns ActiveId on click).
     if (!root && ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
         DrawInlineResourceIcon(dir_info);
         ImGui::SameLine();
@@ -657,6 +642,28 @@ void ResourcePanel::DrawResourceTree(DirectoryInformation* dir_info, bool root)
             }
         }
         ImGui::EndDragDropTarget();
+    }
+
+    ImGui::SameLine();
+    DrawInlineResourceIcon(dir_info);
+    row_rect.Add(ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
+    ImGui::SameLine();
+    ImGui::TextUnformatted(dir_info->this_path.c_str());
+    row_rect.Add(ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
+    if (dir_info == selected_resource_ && pending_scroll_resource_path_ == dir_info->global_path) {
+        ImGui::SetScrollHereY(0.5f);
+        pending_scroll_resource_path_.clear();
+    }
+    const bool row_hovered = ImGui::IsMouseHoveringRect(row_rect.Min, row_rect.Max, false) &&
+                             ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByPopup);
+    if ((row_hovered || tree_item_hovered) && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        selected_resource_ = dir_info;
+        if (dir_info->is_directory) {
+            ChangeDirectory(dir_info);
+        }
+    }
+    if (row_hovered) {
+        ImGui::SetTooltip("%s", dir_info->local_path.c_str());
     }
 
     if (tree_item_double_clicked || (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && row_hovered)) {
@@ -1400,6 +1407,7 @@ void ResourcePanel::Refresh()
     if (project_path_.empty()) {
         update_navigation_path_ = true;
         directories_.clear();
+        last_tree_item_rects_.clear();
         previous_directory_ = nullptr;
         current_dir_ = nullptr;
         selected_resource_ = nullptr;
@@ -1413,6 +1421,7 @@ void ResourcePanel::Refresh()
     update_navigation_path_ = true;
 
     directories_.clear();
+    last_tree_item_rects_.clear();
 
     base_project_dir_ = ProcessDirectory("res://", nullptr);
     previous_directory_ = nullptr;
@@ -1424,6 +1433,30 @@ void ResourcePanel::Refresh()
     else
         ChangeDirectory(base_project_dir_);
 
+}
+
+bool ResourcePanel::TryGetLastRenderedTreeItemRect(const std::string& local_path,
+                                                   float* out_min_x,
+                                                   float* out_min_y,
+                                                   float* out_max_x,
+                                                   float* out_max_y) const {
+    const auto it = last_tree_item_rects_.find(local_path);
+    if (it == last_tree_item_rects_.end()) {
+        return false;
+    }
+    if (out_min_x != nullptr) {
+        *out_min_x = it->second.min_x;
+    }
+    if (out_min_y != nullptr) {
+        *out_min_y = it->second.min_y;
+    }
+    if (out_max_x != nullptr) {
+        *out_max_x = it->second.max_x;
+    }
+    if (out_max_y != nullptr) {
+        *out_max_y = it->second.max_y;
+    }
+    return true;
 }
 
 }
