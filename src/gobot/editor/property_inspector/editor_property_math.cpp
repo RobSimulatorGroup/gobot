@@ -32,6 +32,38 @@ constexpr std::array<AxisVisualStyle, 4> kAxisStyles = {{
         {"w", "##W", {0.54f, 0.17f, 0.89f, 1.0f}, {0.66f, 0.29f, 0.95f, 1.0f}, {0.54f, 0.17f, 0.89f, 1.0f}},
 }};
 
+constexpr std::array<AxisVisualStyle, 4> kQuaternionAxisStyles = {{
+        {"qx", "##QX", {0.8f, 0.1f, 0.15f, 1.0f}, {0.9f, 0.2f, 0.2f, 1.0f}, {0.8f, 0.1f, 0.15f, 1.0f}},
+        {"qy", "##QY", {0.2f, 0.7f, 0.2f, 1.0f}, {0.3f, 0.8f, 0.3f, 1.0f}, {0.2f, 0.7f, 0.2f, 1.0f}},
+        {"qz", "##QZ", {0.1f, 0.25f, 0.8f, 1.0f}, {0.2f, 0.35f, 0.9f, 1.0f}, {0.1f, 0.25f, 0.8f, 1.0f}},
+        {"qw", "##QW", {0.54f, 0.17f, 0.89f, 1.0f}, {0.66f, 0.29f, 0.95f, 1.0f}, {0.54f, 0.17f, 0.89f, 1.0f}},
+}};
+
+template <typename QuatT>
+auto* QuaternionComponentPtr(QuatT& q, int axis) {
+    switch (axis) {
+        case 0:
+            return &q.x();
+        case 1:
+            return &q.y();
+        case 2:
+            return &q.z();
+        default:
+            return &q.w();
+    }
+}
+
+template <typename QuatT>
+void NormalizeQuaternionSafely(QuatT& q) {
+    using Scalar = typename QuatT::Scalar;
+    const Scalar sq_norm = q.squaredNorm();
+    if (sq_norm > Scalar(0) && std::isfinite(sq_norm)) {
+        q.normalize();
+    } else {
+        q = QuatT::Identity();
+    }
+}
+
 template <typename Scalar>
 bool DrawVectorComponentScalar(const char* drag_id,
                                Scalar* value,
@@ -248,182 +280,146 @@ void EditorPropertyVector4::OnImGuiContent() {
 
 ///////////////////////////////////////////////////////////////////
 
+EditorPropertyQuaternion::QuaternionFieldLayout
+EditorPropertyQuaternion::ComputeFieldLayout(float available_width,
+                                             float button_width,
+                                             float min_value_width,
+                                             float column_spacing) {
+    QuaternionFieldLayout layout;
+    const float avail = std::max(1.0f, available_width);
+    const float btn_w = std::max(1.0f, button_width);
+    const float min_val_w = std::max(1.0f, min_value_width);
+    const float gap = std::max(0.0f, column_spacing);
+
+    const float single_row_slot = (avail - gap * 3.0f) / 4.0f;
+    if (single_row_slot - btn_w >= min_val_w) {
+        layout.columns = 4;
+        layout.button_width = btn_w;
+        layout.input_width = std::max(1.0f, single_row_slot - btn_w);
+        return layout;
+    }
+
+    const float two_col_slot = (avail - gap) / 2.0f;
+    if (two_col_slot - btn_w >= min_val_w) {
+        layout.columns = 2;
+        layout.button_width = btn_w;
+        layout.input_width = std::max(1.0f, two_col_slot - btn_w);
+        return layout;
+    }
+
+    layout.columns = 1;
+    layout.button_width = btn_w;
+    layout.input_width = std::max(1.0f, avail - btn_w);
+    return layout;
+}
+
 void EditorPropertyQuaternion::OnImGuiContent() {
+    const Variant baseline = property_data_model_->GetEditableBaselineValue();
     if (type_category_ == TypeCategory::Quaternionf) {
-        data_ = property_data_model_->GetValue().convert<Quaternionf>();
+        data_ = baseline.convert<Quaternionf>();
     } else if (type_category_ == TypeCategory::Quaterniond) {
-        data_ = property_data_model_->GetValue().convert<Quaterniond>();
+        data_ = baseline.convert<Quaterniond>();
     }
 
-    auto divided_width = ImGui::GetContentRegionAvail().x / 4.0f;
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float frame_height = ImGui::GetFrameHeight();
+    const float button_width = std::max(
+            frame_height + 3.0f,
+            ImGui::CalcTextSize("qw").x + style.FramePadding.x * 2.0f + 2.0f);
+    const ImVec2 button_size = {button_width, frame_height};
+    const float min_value_width =
+            ImGui::CalcTextSize("-0.0000").x + style.FramePadding.x * 2.0f + 4.0f;
+    const ImVec2 inner_item_spacing = style.ItemInnerSpacing;
+    const float avail_width = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    last_layout_ = ComputeFieldLayout(avail_width, button_width, min_value_width, inner_item_spacing.x);
 
-    float frame_height = ImGui::GetFrameHeight();
-    ImVec2 button_size = { frame_height + 3.0f, frame_height };
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, inner_item_spacing);
 
-    ImVec2 innerItemSpacing = ImGui::GetStyle().ItemInnerSpacing;
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, innerItemSpacing);
+    for (int axis = 0; axis < 4; ++axis) {
+        if (axis % last_layout_.columns > 0) {
+            ImGui::SameLine();
+        }
+        const auto& axis_style = kQuaternionAxisStyles[static_cast<std::size_t>(axis)];
+        const std::size_t idx = static_cast<std::size_t>(axis);
 
-    // [0]
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
+        // Keep horizontal button+input flush while preserving vertical row spacing for 2x2 / 1x4 grids.
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0.0f, inner_item_spacing.y});
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{1.0f, 1.0f, 1.0f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{0.9f, 0.2f, 0.2f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        if (ImGui::Button("qx", button_size)) {
-            ImGui::OpenPopup("Edit Mode");
-        }
-        if (ImGui::BeginPopup("Edit Mode")) {
-            bool last_edit_mode = free_edit_mode_;
-            if (ImGui::Checkbox("Edit Free ", &free_edit_mode_) && free_edit_mode_ == true) {
-                LOG_INFO("Starting quaternion free edit mode, you can edit quaternion without normalized. You can make quaternion normalize when you close Free Edit Mode");
+        ImGui::PushStyleColor(ImGuiCol_Button, axis_style.normal);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, axis_style.hovered);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, axis_style.active);
+        const bool button_clicked = ImGui::Button(axis_style.label, button_size);
+        ImGui::PopStyleColor(4);
+
+        if (axis == 0) {
+            if (button_clicked) {
+                ImGui::OpenPopup("Edit Mode");
             }
-            if (last_edit_mode == true && free_edit_mode_ == false) {
-                std::visit([this](auto&& arg) {
-                    using T = std::decay_t<decltype(arg)>;
-                    if constexpr (std::is_same_v<T, Quaternionf>) {
-                        arg.normalize();
+            if (ImGui::BeginPopup("Edit Mode")) {
+                const bool last_edit_mode = free_edit_mode_;
+                if (ImGui::Checkbox("Edit Free ", &free_edit_mode_) && free_edit_mode_) {
+                    LOG_INFO("Starting quaternion free edit mode, you can edit quaternion without normalized. You can make quaternion normalize when you close Free Edit Mode");
+                }
+                if (last_edit_mode && !free_edit_mode_) {
+                    std::visit([this](auto&& arg) {
+                        NormalizeQuaternionSafely(arg);
                         property_data_model_->SetValue(arg);
-                    } else if constexpr (std::is_same_v<T, Quaterniond>) {
-                        arg.normalize();
-                        property_data_model_->SetValue(arg);
-                    }
-                }, data_);
+                    }, data_);
+                }
+                ImGui::EndPopup();
             }
-            ImGui::EndPopup();
         }
 
-        ImGui::PopStyleColor(4);
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-        std::visit([this](auto&& arg) {
+        ImGui::SetNextItemWidth(last_layout_.input_width);
+
+        std::visit([this, axis, idx, &axis_style](auto&& arg) {
             using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Quaternionf>) {
-                if(ImGui::DragFloat("##QX", &arg.x(), 0.1f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    if (!free_edit_mode_) {
-                        arg.normalize();
-                    }
-                    property_data_model_->SetValue(arg);
+            using Scalar = typename T::Scalar;
+            Scalar* component_ptr = QuaternionComponentPtr(arg, axis);
+            constexpr ImGuiDataType kDataType =
+                    std::is_same_v<Scalar, double> ? ImGuiDataType_Double : ImGuiDataType_Float;
+            constexpr Scalar kMin = Scalar(-1);
+            constexpr Scalar kMax = Scalar(1);
+
+            const bool changed = ImGui::DragScalar(
+                    axis_style.drag_id,
+                    kDataType,
+                    component_ptr,
+                    kDefaultDragSpeed,
+                    &kMin,
+                    &kMax,
+                    kDefaultDisplayFormat,
+                    kDefaultDragFlags);
+
+            if (ImGui::IsItemActivated() || (changed && active_gesture_ids_[idx] == 0)) {
+                active_gesture_ids_[idx] = PropertyDataModel::AllocateEditGestureId();
+            }
+            const std::uint64_t gesture_id = active_gesture_ids_[idx];
+            if (!ImGui::IsItemActive()) {
+                active_gesture_ids_[idx] = 0;
+            }
+
+            if (changed && std::isfinite(*component_ptr)) {
+                if (!free_edit_mode_) {
+                    NormalizeQuaternionSafely(arg);
                 }
-            } else if constexpr (std::is_same_v<T, Quaterniond>) {
-                float x = arg.x();
-                if(ImGui::DragFloat("##QX", &x, 0.1f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg.x() = x;
-                    if (!free_edit_mode_) {
-                        arg.normalize();
-                    }
-                    property_data_model_->SetValue(arg);
-                }
+                property_data_model_->SetValue(arg, true, gesture_id);
+            }
+
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
+                ImGui::BeginTooltip();
+                ImGui::Text("%s = %.8g", axis_style.label, static_cast<double>(*component_ptr));
+                ImGui::TextDisabled("q = (%.7g, %.7g, %.7g, %.7g)",
+                                    static_cast<double>(arg.x()),
+                                    static_cast<double>(arg.y()),
+                                    static_cast<double>(arg.z()),
+                                    static_cast<double>(arg.w()));
+                ImGui::TextDisabled("Ctrl+Click or Double-Click for exact input");
+                ImGui::EndTooltip();
             }
         }, data_);
-        ImGui::PopStyleVar();
-    }
 
-    ImGui::SameLine();
-
-    // [1]
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{ 0.3f, 0.8f, 0.3f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::Button("qy", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Quaternionf>) {
-                if(ImGui::DragFloat("##QY", &arg.y(), 0.1f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    if (!free_edit_mode_) {
-                        arg.normalize();
-                    }
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Quaterniond>) {
-                float y = arg.y();
-                if(ImGui::DragFloat("##QY", &y, 0.1f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg.y() = y;
-                    if (!free_edit_mode_) {
-                        arg.normalize();
-                    }
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::SameLine();
-
-    // [2]
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{ 0.1f, 0.25f, 0.8f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{ 0.2f, 0.35f, 0.9f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 0.1f, 0.25f, 0.8f, 1.0f });
-        ImGui::Button("qz", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Quaternionf>) {
-                if(ImGui::DragFloat("##QZ", &arg.z(), 0.1f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    if (!free_edit_mode_) {
-                        arg.normalize();
-                    }
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Quaterniond>) {
-                float z = arg.z();
-                if(ImGui::DragFloat("##QZ", &z, 0.1f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg.z() = z;
-                    if (!free_edit_mode_) {
-                        arg.normalize();
-                    }
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::SameLine();
-
-    // [3]
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{ 0.54f, 0.17f, 0.89f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{ 0.9f, 0.9f, 0.9f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-        ImGui::Button("qw", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Quaternionf>) {
-                if(ImGui::DragFloat("##QW", &arg.w(), 0.1f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    if (!free_edit_mode_) {
-                        arg.normalize();
-                    }
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Quaterniond>) {
-                float w = arg.w();
-                if(ImGui::DragFloat("##QW", &w, 0.1f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg.w() = w;
-                    if (!free_edit_mode_) {
-                        arg.normalize();
-                    }
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
         ImGui::PopStyleVar();
     }
 

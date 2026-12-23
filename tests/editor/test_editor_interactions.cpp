@@ -7,6 +7,8 @@
 #include "editor_test_helpers.hpp"
 #include "gobot/core/io/scene_document_migration.hpp"
 #include "gobot/editor/imgui/imgui_utilities.hpp"
+#include "gobot/editor/property_inspector/editor_property_math.hpp"
+#include "gobot/scene/link_3d.hpp"
 #include "gobot/scene/rigid_body_3d.hpp"
 #include "imgui_internal.h"
 
@@ -5339,4 +5341,146 @@ TEST(TestEditorInteractions, SceneTreeRevealScrollsDeepSelectionAndSeparatesPlay
     Object::Delete(editor);
     tree->Finalize();
     Object::Delete(tree);
+}
+
+TEST(TestEditorInteractions, QuaternionEditorPrecisionAndAdaptiveLayout) {
+    using namespace gobot;
+
+    // 1. Verify robotics-grade default precision, drag speed, and no-round flags.
+    EXPECT_STREQ(EditorPropertyQuaternion::kDefaultDisplayFormat, "%.4f");
+    EXPECT_FLOAT_EQ(EditorPropertyQuaternion::kDefaultDragSpeed, 0.001f);
+    EXPECT_NE(EditorPropertyQuaternion::kDefaultDragFlags & ImGuiSliderFlags_AlwaysClamp, 0);
+    EXPECT_NE(EditorPropertyQuaternion::kDefaultDragFlags & ImGuiSliderFlags_NoRoundToFormat, 0);
+
+    // 2. Verify adaptive 4-col / 2x2 / 1x4 layout guarantees unclipped "%.4f" display width.
+    constexpr float kBtnW = 26.0f;
+    constexpr float kMinValW = 64.0f;
+    constexpr float kGap = 4.0f;
+    {
+        const auto wide = EditorPropertyQuaternion::ComputeFieldLayout(420.0f, kBtnW, kMinValW, kGap);
+        EXPECT_EQ(wide.columns, 4);
+        EXPECT_GE(wide.input_width, kMinValW);
+        EXPECT_LE(4.0f * (wide.button_width + wide.input_width) + 3.0f * kGap, 420.0f + 0.01f);
+
+        const auto standard = EditorPropertyQuaternion::ComputeFieldLayout(250.0f, kBtnW, kMinValW, kGap);
+        EXPECT_EQ(standard.columns, 2);
+        EXPECT_GE(standard.input_width, kMinValW);
+        EXPECT_LE(2.0f * (standard.button_width + standard.input_width) + kGap, 250.0f + 0.01f);
+
+        const auto narrow = EditorPropertyQuaternion::ComputeFieldLayout(140.0f, kBtnW, kMinValW, kGap);
+        EXPECT_EQ(narrow.columns, 1);
+        EXPECT_FLOAT_EQ(narrow.input_width, 140.0f - kBtnW);
+    }
+
+    // 3. Headless ImGui verification on Link3D::inertia_orientation (double-precision Quaternion):
+    //    - 2x2 layout at default Inspector width, 4x1 at wide width.
+    //    - Fine drag uses 0.001 step without rounding to display precision (ImGuiSliderFlags_NoRoundToFormat).
+    //    - Ctrl+Click exact typing preserves full >4-decimal precision without float truncation.
+    auto* link = Object::New<Link3D>();
+    link->SetName("precision_link");
+    // Choose a unit quaternion whose qx sits well away from any 1e-4 rounding grid point.
+    const Quaternion initial_q = Quaternion(0.98, 0.12345678, 0.05432109, -0.09876543).normalized();
+    link->SetInertiaOrientation(initial_q);
+
+    Variant link_variant(link);
+    VariantCache cache(link_variant);
+    const Property prop = cache.type.get_property("inertia_orientation");
+    ASSERT_TRUE(prop.is_valid());
+    auto model = std::make_unique<PropertyDataModel>(cache, prop);
+    const TypeCategory quat_category =
+            std::is_same_v<Quaternion::Scalar, double> ? TypeCategory::Quaterniond : TypeCategory::Quaternionf;
+    auto* quat_editor = Object::New<EditorPropertyQuaternion>(quat_category, std::move(model));
+
+    ImGuiContext* imgui_ctx = ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(800.0f, 600.0f);
+    unsigned char* pixels = nullptr;
+    int font_w = 0;
+    int font_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &font_w, &font_h);
+
+    auto draw_in_width = [&](float win_w, ImVec2* out_qx_center) {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+        ImGui::SetNextWindowSize(ImVec2(win_w, 240.0f));
+        ASSERT_TRUE(ImGui::Begin("QuaternionInspectorTest"));
+        const ImVec2 content_start = ImGui::GetCursorScreenPos();
+        const float frame_h = ImGui::GetFrameHeight();
+        quat_editor->OnImGuiContent();
+        if (out_qx_center != nullptr) {
+            const auto layout = quat_editor->GetLastFieldLayout();
+            *out_qx_center = ImVec2(
+                    content_start.x + layout.button_width + layout.input_width * 0.5f,
+                    content_start.y + frame_h * 0.5f);
+        }
+        ImGui::End();
+        ImGui::EndFrame();
+    };
+
+    // Default Inspector value-column width (~250px inside ~266px window) -> 2x2 grid with comfortable width.
+    ImVec2 qx_center{};
+    draw_in_width(266.0f, &qx_center);
+    EXPECT_EQ(quat_editor->GetLastFieldLayout().columns, 2);
+    EXPECT_GE(quat_editor->GetLastFieldLayout().input_width, 75.0f);
+
+    // Wide Inspector value-column width (~520px) -> 4-column single row.
+    draw_in_width(520.0f, nullptr);
+    EXPECT_EQ(quat_editor->GetLastFieldLayout().columns, 4);
+
+    // Switch back to default 266px width and perform a 5-pixel horizontal drag on qx
+    // (past ImGui's MouseDragThreshold * 0.5 = 3 px).
+    draw_in_width(266.0f, &qx_center);
+    io.MousePos = qx_center;
+    draw_in_width(266.0f, nullptr);
+    io.MouseDown[0] = true;
+    draw_in_width(266.0f, nullptr);
+
+    constexpr float kDragPixels = 5.0f;
+    io.MousePos = ImVec2(qx_center.x + kDragPixels, qx_center.y);
+    draw_in_width(266.0f, nullptr);
+    io.MouseDown[0] = false;
+    draw_in_width(266.0f, nullptr);
+
+    const Quaternion after_drag = link->GetInertiaOrientation();
+    const double expected_delta = static_cast<double>(kDragPixels * EditorPropertyQuaternion::kDefaultDragSpeed);
+    Quaternion expected_unrounded = initial_q;
+    expected_unrounded.x() += static_cast<Quaternion::Scalar>(expected_delta);
+    expected_unrounded.normalize();
+    Quaternion expected_rounded_4 = initial_q;
+    expected_rounded_4.x() = static_cast<Quaternion::Scalar>(
+            std::round((static_cast<double>(initial_q.x()) + expected_delta) * 10000.0) / 10000.0);
+    expected_rounded_4.normalize();
+
+    // 5 px drag at speed 0.001f produces an unrounded ~0.005 adjustment (not rounded to %.4f, not 0.5).
+    EXPECT_NEAR(after_drag.x(), expected_unrounded.x(), 1e-6);
+    EXPECT_GT(std::abs(after_drag.x() - expected_rounded_4.x()), 1e-5);
+    EXPECT_NEAR(after_drag.norm(), 1.0, 1e-12);
+
+    // Verify exact numeric input via Ctrl+Click + typing an 8-decimal value without float truncation.
+    const Quaternion before_input = link->GetInertiaOrientation();
+    io.MousePos = qx_center;
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.MouseDown[0] = true;
+    draw_in_width(266.0f, nullptr);
+    io.MouseDown[0] = false;
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    io.AddInputCharactersUTF8("0.12345678");
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    draw_in_width(266.0f, nullptr);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    draw_in_width(266.0f, nullptr);
+
+    Quaternion expected_after_input = before_input;
+    expected_after_input.x() = static_cast<Quaternion::Scalar>(0.12345678);
+    expected_after_input.normalize();
+    const Quaternion after_input = link->GetInertiaOrientation();
+    const double input_tol = std::is_same_v<Quaternion::Scalar, double> ? 1e-10 : 1e-6;
+    EXPECT_NEAR(after_input.x(), expected_after_input.x(), input_tol);
+    EXPECT_NEAR(after_input.y(), expected_after_input.y(), input_tol);
+    EXPECT_NEAR(after_input.z(), expected_after_input.z(), input_tol);
+    EXPECT_NEAR(after_input.w(), expected_after_input.w(), input_tol);
+
+    ImGui::DestroyContext(imgui_ctx);
+    Object::Delete(quat_editor);
+    Object::Delete(link);
 }

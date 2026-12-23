@@ -66,13 +66,36 @@ private:
 class EditorPropertyQuaternion : public EditorBuiltInProperty {
     GOBCLASS(EditorPropertyQuaternion, EditorBuiltInProperty)
 public:
+    struct QuaternionFieldLayout {
+        int columns{2};
+        float button_width{0.0f};
+        float input_width{0.0f};
+    };
+
+    static constexpr const char* kDefaultDisplayFormat = "%.4f";
+    static constexpr float kDefaultDragSpeed = 0.001f;
+    static constexpr ImGuiSliderFlags kDefaultDragFlags =
+            ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoRoundToFormat;
+
     using EditorBuiltInProperty::EditorBuiltInProperty;
 
+    static QuaternionFieldLayout ComputeFieldLayout(float available_width,
+                                                    float button_width,
+                                                    float min_value_width,
+                                                    float column_spacing);
+
     void OnImGuiContent() override;
+
+    [[nodiscard]] QuaternionFieldLayout GetLastFieldLayout() const { return last_layout_; }
+
+    void SetFreeEditMode(bool enabled) { free_edit_mode_ = enabled; }
+    [[nodiscard]] bool IsFreeEditMode() const { return free_edit_mode_; }
 
 private:
     bool free_edit_mode_{false};
     std::variant<Quaternionf, Quaterniond> data_;
+    std::array<std::uint64_t, 4> active_gesture_ids_{0, 0, 0, 0};
+    QuaternionFieldLayout last_layout_{};
 };
 
 //////////////////////////////////////////////////////////////////////
