@@ -40,6 +40,7 @@
 #include "gobot/rendering/headless_render_context.hpp"
 #include "gobot/rendering/render_product.hpp"
 #include "gobot/rendering/render_server.hpp"
+#include "gobot/scene/attachment_pad_3d.hpp"
 #include "gobot/scene/camera_3d.hpp"
 #include "gobot/scene/collision_shape_3d.hpp"
 #include "gobot/scene/deformable_attachment_3d.hpp"
@@ -199,6 +200,10 @@ struct PyPhysicsCouplingHandle : public PyNodeHandle {
 
 struct PyDeformableAttachment3DHandle : public PyNodeHandle {
     using PyNodeHandle::PyNodeHandle;
+};
+
+struct PyAttachmentPad3DHandle : public PyNode3DHandle {
+    using PyNode3DHandle::PyNode3DHandle;
 };
 
 struct PyRobot3DHandle : public PyNode3DHandle {
@@ -393,6 +398,7 @@ using PyNode3DClass = py::class_<PyNode3DHandle, PyNodeHandle>;
 using PyPhysicsCouplingClass = py::class_<PyPhysicsCouplingHandle, PyNodeHandle>;
 using PyDeformableAttachment3DClass =
         py::class_<PyDeformableAttachment3DHandle, PyNodeHandle>;
+using PyAttachmentPad3DClass = py::class_<PyAttachmentPad3DHandle, PyNode3DHandle>;
 using PyRobot3DClass = py::class_<PyRobot3DHandle, PyNode3DHandle>;
 using PyLink3DClass = py::class_<PyLink3DHandle, PyNode3DHandle>;
 using PyRigidBody3DClass = py::class_<PyRigidBody3DHandle, PyLink3DHandle>;
@@ -631,6 +637,7 @@ void RegisterManualTerrainSensorBindings(PyTerrain3DClass& terrain3d_class,
                                          PyTerrainHeightSensor3DClass& terrain_height_sensor3d_class,
                                          PyHeightScanner3DClass& height_scanner3d_class,
                                          PyMeshInstance3DClass& mesh_instance_class);
+void RegisterManualAttachmentPadBindings(PyAttachmentPad3DClass& attachment_pad3d_class);
 void RegisterManualIpcSceneBindings(
         PyTetrahedralMeshClass& tetrahedral_mesh_class,
         PySurfaceMeshClass& surface_mesh_class,

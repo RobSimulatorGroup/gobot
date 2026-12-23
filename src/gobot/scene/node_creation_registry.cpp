@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "gobot/scene/attachment_pad_3d.hpp"
 #include "gobot/scene/collision_shape_3d.hpp"
 #include "gobot/scene/camera_3d.hpp"
 #include "gobot/scene/deformable_attachment_3d.hpp"
@@ -133,6 +134,14 @@ void NodeCreationRegistry::EnsureBuiltInNodeTypesRegistered() {
         "Node",
         "Finite-element vertex attachment to a rigid Link3D.",
         []() -> Node* { return CreateNodeInstance<DeformableAttachment3D>(); }
+    });
+
+    RegisterNodeType({
+        "AttachmentPad3D",
+        "AttachmentPad3D",
+        "Node3D",
+        "Declarative rigid-body attachment pad (vacuum, magnetic) mounted on a Link3D.",
+        []() -> Node* { return CreateNodeInstance<AttachmentPad3D>(); }
     });
 
     RegisterNodeType({

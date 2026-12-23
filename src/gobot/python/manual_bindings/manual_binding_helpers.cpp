@@ -1413,6 +1413,17 @@ PyDeformableAttachment3DHandle MakeDeformableAttachment3DHandle(
             ResolveHandleEpoch(resolved_context, epoch), ownership);
 }
 
+PyAttachmentPad3DHandle MakeAttachmentPad3DHandle(
+        AttachmentPad3D* node,
+        PyNodeOwnership ownership,
+        EngineContext* context,
+        std::uint64_t epoch) {
+    EngineContext* resolved_context = ResolveHandleContext(context);
+    return PyAttachmentPad3DHandle(
+            node, "AttachmentPad3D", resolved_context,
+            ResolveHandleEpoch(resolved_context, epoch), ownership);
+}
+
 PyDeformableBody3DHandle MakeDeformableBody3DHandle(
         DeformableBody3D* node,
         PyNodeOwnership ownership,
@@ -1442,6 +1453,9 @@ PyNodeHandle MakeTypedNodeHandle(Node* node,
     if (auto* attachment = Object::PointerCastTo<DeformableAttachment3D>(node)) {
         return MakeDeformableAttachment3DHandle(
                 attachment, ownership, context, epoch);
+    }
+    if (auto* pad = Object::PointerCastTo<AttachmentPad3D>(node)) {
+        return MakeAttachmentPad3DHandle(pad, ownership, context, epoch);
     }
     if (auto* coupling = Object::PointerCastTo<PhysicsCoupling>(node)) {
         return MakePhysicsCouplingHandle(coupling, ownership, context, epoch);
@@ -1510,6 +1524,9 @@ py::object MakeTypedNodeObject(Node* node,
     if (auto* attachment = Object::PointerCastTo<DeformableAttachment3D>(node)) {
         return py::cast(MakeDeformableAttachment3DHandle(
                 attachment, ownership, context, epoch));
+    }
+    if (auto* pad = Object::PointerCastTo<AttachmentPad3D>(node)) {
+        return py::cast(MakeAttachmentPad3DHandle(pad, ownership, context, epoch));
     }
     if (auto* coupling = Object::PointerCastTo<PhysicsCoupling>(node)) {
         return py::cast(MakePhysicsCouplingHandle(coupling, ownership, context, epoch));

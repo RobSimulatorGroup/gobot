@@ -20,6 +20,7 @@
 
 #include "gobot/core/registration.hpp"
 #include "gobot/core/math/mesh_validation.hpp"
+#include "gobot/scene/attachment_pad_3d.hpp"
 #include "gobot/scene/collision_shape_3d.hpp"
 #include "gobot/scene/deformable_body_3d.hpp"
 #include "gobot/scene/deformable_attachment_3d.hpp"
@@ -475,6 +476,56 @@ PhysicsSensorSnapshot CaptureSensorSnapshot(const Sensor3D* sensor,
             snapshot.channel_names.push_back("height");
         }
     }
+    return snapshot;
+}
+
+PhysicsAttachmentPadSnapshot CaptureAttachmentPadSnapshot(
+        const AttachmentPad3D* pad,
+        const std::string& robot_name,
+        const std::string& link_name,
+        const Affine3& local_in_link_transform,
+        const Affine3& global_transform) {
+    PhysicsAttachmentPadSnapshot snapshot;
+    snapshot.name = pad->GetName();
+    snapshot.scene_path = CanonicalScenePath(pad);
+    snapshot.robot_name = robot_name;
+    snapshot.link_name = link_name;
+    snapshot.local_transform = local_in_link_transform;
+    snapshot.global_transform = global_transform;
+    snapshot.enabled = pad->IsEnabled();
+    snapshot.mechanism = pad->GetMechanism();
+    snapshot.constraint_type = pad->GetConstraintType() == AttachmentPadConstraintType::Connect
+                                       ? DynamicAttachmentType::Connect
+                                       : DynamicAttachmentType::Weld;
+    snapshot.pad_normal = pad->GetPadNormal().cast<double>();
+    if (snapshot.pad_normal.allFinite() && snapshot.pad_normal.squaredNorm() > 1.0e-18) {
+        snapshot.pad_normal.normalize();
+    }
+    snapshot.pad_radius = static_cast<double>(pad->GetPadRadius());
+    snapshot.contact_point_offsets.clear();
+    snapshot.contact_point_offsets.reserve(pad->GetContactPointOffsets().size());
+    for (const Vector3& offset : pad->GetContactPointOffsets()) {
+        snapshot.contact_point_offsets.push_back(offset.cast<double>());
+    }
+    snapshot.engagement_distance = static_cast<double>(pad->GetEngagementDistance());
+    snapshot.max_alignment_angle_deg = static_cast<double>(pad->GetMaxAlignmentAngleDeg());
+    snapshot.min_engaged_points = pad->GetMinEngagedPoints();
+    snapshot.max_normal_tension_n = static_cast<double>(pad->GetMaxNormalTensionN());
+    snapshot.max_tangential_shear_n = static_cast<double>(pad->GetMaxTangentialShearN());
+    snapshot.max_peel_moment_nm = static_cast<double>(pad->GetMaxPeelMomentNm());
+    snapshot.max_twist_moment_nm = static_cast<double>(pad->GetMaxTwistMomentNm());
+    snapshot.overload_break_time_s = static_cast<double>(pad->GetOverloadBreakTimeS());
+    snapshot.compliance.solref = {
+            static_cast<double>(pad->GetConstraintTimeConstant()),
+            static_cast<double>(pad->GetConstraintDampingRatio())};
+    const auto& imp = pad->GetConstraintImpedance();
+    if (imp.size() == 5) {
+        for (std::size_t k = 0; k < 5; ++k) {
+            snapshot.compliance.solimp[k] = static_cast<double>(imp[k]);
+        }
+    }
+    snapshot.compliance.torquescale = static_cast<double>(pad->GetConstraintTorqueScale());
+    snapshot.visualize_debug = pad->ShouldVisualizeDebug();
     return snapshot;
 }
 
@@ -1008,6 +1059,19 @@ void CollectRobotNodes(const Node* node,
         value.name = ScopeIdentifier(scope_prefix, value.name);
         value.scene_order = scene_snapshot->total_sensor_count++;
         robot_snapshot->sensors.push_back(std::move(value));
+    } else if (const auto* pad = Object::PointerCastTo<AttachmentPad3D>(node)) {
+        const std::string link_name = link_index.has_value()
+                                              ? robot_snapshot->links[*link_index].name
+                                              : std::string{};
+        const Affine3 pad_in_link = link_index.has_value()
+                                            ? robot_snapshot->links[*link_index].global_transform.inverse() *
+                                                      global_transform
+                                            : pad->GetTransform();
+        auto value = CaptureAttachmentPadSnapshot(
+                pad, robot_snapshot->name, link_name, pad_in_link, global_transform);
+        value.name = ScopeIdentifier(scope_prefix, value.name);
+        robot_snapshot->attachment_pads.push_back(std::move(value));
+        ++scene_snapshot->total_attachment_pad_count;
     }
 
     CaptureAuxiliaryNode(node, scene_snapshot, scene_bindings, global_transform);
@@ -1101,6 +1165,10 @@ void CollectSceneNodes(const Node* node,
     } else if (const auto* sensor = Object::PointerCastTo<Sensor3D>(node)) {
         snapshot->loose_sensors.push_back(CaptureSensorSnapshot(sensor, {}, global_transform));
         snapshot->loose_sensors.back().scene_order = snapshot->total_sensor_count++;
+    } else if (const auto* pad = Object::PointerCastTo<AttachmentPad3D>(node)) {
+        snapshot->loose_attachment_pads.push_back(
+                CaptureAttachmentPadSnapshot(pad, {}, {}, pad->GetTransform(), global_transform));
+        ++snapshot->total_attachment_pad_count;
     }
     CaptureAuxiliaryNode(node, snapshot, bindings, global_transform);
 
@@ -1131,12 +1199,18 @@ void AssignStableIds(PhysicsSceneSnapshot* snapshot) {
         for (PhysicsSensorSnapshot& sensor : robot.sensors) {
             entries.push_back({sensor.scene_path, &sensor.stable_id});
         }
+        for (PhysicsAttachmentPadSnapshot& pad : robot.attachment_pads) {
+            entries.push_back({pad.scene_path, &pad.stable_id});
+        }
     }
     for (PhysicsShapeSnapshot& shape : snapshot->loose_collision_shapes) {
         entries.push_back({shape.scene_path, &shape.stable_id});
     }
     for (PhysicsSensorSnapshot& sensor : snapshot->loose_sensors) {
         entries.push_back({sensor.scene_path, &sensor.stable_id});
+    }
+    for (PhysicsAttachmentPadSnapshot& pad : snapshot->loose_attachment_pads) {
+        entries.push_back({pad.scene_path, &pad.stable_id});
     }
     for (PhysicsTerrainSnapshot& terrain : snapshot->terrains) {
         entries.push_back({terrain.scene_path, &terrain.stable_id});
@@ -1525,6 +1599,108 @@ bool ValidateCompiledScene(CompiledPhysicsScene* compiled_scene) {
                                     robot.name));
             }
         }
+
+        std::unordered_map<std::string, const PhysicsLinkSnapshot*> links_by_name;
+        links_by_name.reserve(robot.links.size());
+        for (const PhysicsLinkSnapshot& link : robot.links) {
+            links_by_name.emplace(link.name, &link);
+        }
+
+        std::unordered_set<std::string> pad_names;
+        for (const PhysicsAttachmentPadSnapshot& pad : robot.attachment_pads) {
+            const std::string pad_path = pad.scene_path.empty()
+                                                 ? fmt::format("{}/attachment_pads/{}", robot_path, pad.name)
+                                                 : pad.scene_path;
+            valid = InsertUnique(pad.name, "attachment pad", pad_path, &pad_names, compiled_scene) && valid;
+            if (pad.link_name.empty()) {
+                AddDiagnostic(compiled_scene,
+                              PhysicsSceneCompileSeverity::Error,
+                              pad_path,
+                              fmt::format("AttachmentPad3D '{}' must be mounted under a physical Link3D.",
+                                          pad.name));
+                valid = false;
+            } else {
+                const auto link_it = links_by_name.find(pad.link_name);
+                if (link_it == links_by_name.end()) {
+                    AddDiagnostic(compiled_scene,
+                                  PhysicsSceneCompileSeverity::Error,
+                                  pad_path,
+                                  fmt::format("AttachmentPad3D '{}' parent link '{}' is not authored in robot '{}'.",
+                                              pad.name, pad.link_name, robot.name));
+                    valid = false;
+                } else if (link_it->second->role == PhysicsLinkRole::VirtualRoot) {
+                    AddDiagnostic(compiled_scene,
+                                  PhysicsSceneCompileSeverity::Error,
+                                  pad_path,
+                                  fmt::format("AttachmentPad3D '{}' cannot be mounted on VirtualRoot link '{}'.",
+                                              pad.name, pad.link_name));
+                    valid = false;
+                }
+            }
+            if (!pad.pad_normal.allFinite() || pad.pad_normal.squaredNorm() <= 1.0e-18) {
+                AddDiagnostic(compiled_scene,
+                              PhysicsSceneCompileSeverity::Error,
+                              pad_path,
+                              "AttachmentPad3D pad_normal must be finite and non-zero.");
+                valid = false;
+            }
+            if (!std::isfinite(pad.pad_radius) || pad.pad_radius <= 0.0 ||
+                !std::isfinite(pad.engagement_distance) || pad.engagement_distance <= 0.0 ||
+                !std::isfinite(pad.max_alignment_angle_deg) || pad.max_alignment_angle_deg <= 0.0 ||
+                pad.max_alignment_angle_deg > 90.0) {
+                AddDiagnostic(compiled_scene,
+                              PhysicsSceneCompileSeverity::Error,
+                              pad_path,
+                              "AttachmentPad3D geometry parameters (pad_radius, engagement_distance, max_alignment_angle_deg) must be finite and in valid range.");
+                valid = false;
+            }
+            if (pad.contact_point_offsets.empty() ||
+                !std::ranges::all_of(pad.contact_point_offsets,
+                                     [](const Vector3d& v) { return v.allFinite(); })) {
+                AddDiagnostic(compiled_scene,
+                              PhysicsSceneCompileSeverity::Error,
+                              pad_path,
+                              "AttachmentPad3D contact_point_offsets must be non-empty and finite.");
+                valid = false;
+            } else if (pad.min_engaged_points == 0 ||
+                       pad.min_engaged_points > pad.contact_point_offsets.size()) {
+                AddDiagnostic(compiled_scene,
+                              PhysicsSceneCompileSeverity::Error,
+                              pad_path,
+                              fmt::format("AttachmentPad3D '{}' min_engaged_points ({}) must be in [1, {}].",
+                                          pad.name, pad.min_engaged_points, pad.contact_point_offsets.size()));
+                valid = false;
+            }
+            if (!std::isfinite(pad.max_normal_tension_n) || pad.max_normal_tension_n <= 0.0 ||
+                !std::isfinite(pad.max_tangential_shear_n) || pad.max_tangential_shear_n <= 0.0 ||
+                !std::isfinite(pad.max_peel_moment_nm) || pad.max_peel_moment_nm <= 0.0 ||
+                !std::isfinite(pad.max_twist_moment_nm) || pad.max_twist_moment_nm <= 0.0 ||
+                !std::isfinite(pad.overload_break_time_s) || pad.overload_break_time_s < 0.0) {
+                AddDiagnostic(compiled_scene,
+                              PhysicsSceneCompileSeverity::Error,
+                              pad_path,
+                              "AttachmentPad3D holding limits must be positive and overload_break_time_s must be finite and non-negative.");
+                valid = false;
+            }
+            std::string comp_err;
+            if (!ValidateDynamicAttachmentCompliance(pad.compliance, pad.constraint_type, &comp_err)) {
+                AddDiagnostic(compiled_scene,
+                              PhysicsSceneCompileSeverity::Error,
+                              pad_path,
+                              comp_err.empty() ? "AttachmentPad3D constraint compliance parameters are invalid."
+                                               : comp_err);
+                valid = false;
+            }
+        }
+    }
+
+    for (const PhysicsAttachmentPadSnapshot& pad : compiled_scene->snapshot.loose_attachment_pads) {
+        AddDiagnostic(compiled_scene,
+                      PhysicsSceneCompileSeverity::Error,
+                      pad.scene_path,
+                      fmt::format("AttachmentPad3D '{}' must be mounted under a Link3D inside a Robot3D or RigidBody3D.",
+                                  pad.name));
+        valid = false;
     }
 
     for (const PhysicsShapeSnapshot& shape : compiled_scene->snapshot.loose_collision_shapes) {
@@ -1711,6 +1887,19 @@ bool PhysicsSceneCompiler::Compile(const Node* scene_root,
     for (auto& robot : compiled_scene->snapshot.robots)
         for (auto& sensor : robot.sensors) resolve_tactile(sensor);
     for (auto& sensor : compiled_scene->snapshot.loose_sensors) resolve_tactile(sensor);
+
+    compiled_scene->snapshot.required_dynamic_weld_slots = 0;
+    compiled_scene->snapshot.required_dynamic_connect_slots = 0;
+    for (const auto& robot : compiled_scene->snapshot.robots) {
+        for (const auto& pad : robot.attachment_pads) {
+            if (!pad.enabled) continue;
+            if (pad.constraint_type == DynamicAttachmentType::Connect) {
+                ++compiled_scene->snapshot.required_dynamic_connect_slots;
+            } else {
+                ++compiled_scene->snapshot.required_dynamic_weld_slots;
+            }
+        }
+    }
     AssignStableIds(&compiled_scene->snapshot);
     if (!ValidateCompiledScene(compiled_scene)) {
         if (error != nullptr) {

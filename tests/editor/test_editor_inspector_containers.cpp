@@ -5,6 +5,7 @@
  */
 
 #include "editor_test_helpers.hpp"
+#include "gobot/scene/attachment_pad_3d.hpp"
 
 using gobot::test_editor::ContainsName;
 using gobot::test_editor::FindInspectorPropertyEditor;
@@ -173,6 +174,72 @@ TEST(TestEditorInteractions, P14aInspectorMetadataGroupingConditionalVisibilityA
     Object::Delete(link);
     Object::Delete(ray_sensor);
     Object::Delete(spot);
+    tree->Finalize();
+    Object::Delete(tree);
+    EditorInspector::RemoveInspectorPlugin(default_plugin);
+}
+
+TEST(TestEditorInteractions, S32aAttachmentPadInspectorMetadataGroupingAndConditionalVisibility) {
+    using namespace gobot;
+
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    auto* pad = Object::New<AttachmentPad3D>();
+    pad->SetName("LeftToolPad");
+    pad->SetConstraintType(AttachmentPadConstraintType::Weld);
+
+    Variant pad_var(pad);
+    auto* inspector = Object::New<EditorInspector>(pad_var);
+
+    const auto groups = inspector->GetVisibleGroupNames();
+    EXPECT_TRUE(ContainsName(groups, "Attachment"));
+    EXPECT_TRUE(ContainsName(groups, "Geometry"));
+    EXPECT_TRUE(ContainsName(groups, "Holding Limits"));
+    EXPECT_TRUE(ContainsName(groups, "Compliance"));
+    EXPECT_TRUE(ContainsName(groups, "Debug"));
+
+    const auto weld_props = inspector->GetVisiblePropertyNames();
+    EXPECT_TRUE(ContainsName(weld_props, "mechanism"));
+    EXPECT_TRUE(ContainsName(weld_props, "constraint_type"));
+    EXPECT_TRUE(ContainsName(weld_props, "pad_normal"));
+    EXPECT_TRUE(ContainsName(weld_props, "contact_point_offsets"));
+    EXPECT_TRUE(ContainsName(weld_props, "max_normal_tension_n"));
+    EXPECT_TRUE(ContainsName(weld_props, "max_peel_moment_nm"));
+    EXPECT_TRUE(ContainsName(weld_props, "constraint_impedance"));
+    EXPECT_TRUE(ContainsName(weld_props, "constraint_torque_scale"));
+
+    // Switching to Connect hides constraint_torque_scale without mutating its value.
+    pad->SetConstraintTorqueScale(2.25);
+    pad->SetConstraintType(AttachmentPadConstraintType::Connect);
+    EXPECT_FALSE(ContainsName(inspector->GetVisiblePropertyNames(), "constraint_torque_scale"));
+    EXPECT_NEAR(pad->GetConstraintTorqueScale(), 2.25, 1e-6);
+
+    pad->SetConstraintType(AttachmentPadConstraintType::Weld);
+    EXPECT_TRUE(ContainsName(inspector->GetVisiblePropertyNames(), "constraint_torque_scale"));
+
+    // Exercise headless ImGui rendering of all AttachmentPad3D Inspector widgets.
+    auto* tree = Object::New<SceneTree>();
+    tree->Initialize();
+    tree->GetRoot()->AddChild(inspector);
+
+    ImGuiContext* imgui_ctx = ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(900.0f, 700.0f);
+    unsigned char* font_pixels = nullptr;
+    int font_w = 0;
+    int font_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_w, &font_h);
+    ImGui::NewFrame();
+    ImGui::Begin("S32aAttachmentPadInspectorTest");
+    inspector->OnImGui();
+    ImGui::End();
+    ImGui::EndFrame();
+    ImGui::DestroyContext(imgui_ctx);
+
+    tree->GetRoot()->RemoveChild(inspector);
+    Object::Delete(inspector);
+    Object::Delete(pad);
     tree->Finalize();
     Object::Delete(tree);
     EditorInspector::RemoveInspectorPlugin(default_plugin);

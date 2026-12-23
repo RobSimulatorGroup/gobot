@@ -112,3 +112,58 @@ def test_python_dynamic_attachment_lifecycle_f64_wrench_and_stale_handle():
         with pytest.raises(RuntimeError):
             ctx.release_dynamic_attachment(handle)
         ctx.release_dynamic_attachment(handle2)
+
+
+def test_python_attachment_pad_3d_roundtrip_and_auto_pool_allocation():
+    infos = gobot.backend_infos()
+    if not any(info["name"] == "MuJoCo CPU" and info["available"] for info in infos):
+        pytest.skip("MuJoCo CPU backend unavailable")
+
+    with TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        root = gobot.create_node("Node3D", "pad_scene")
+        robot = gobot.create_node("Robot3D", "arm")
+        link = gobot.create_node("Link3D", "flange")
+        link.has_inertial = True
+        link.mass = 1.0
+        link.inertia_diagonal = (0.01, 0.01, 0.01)
+        link.add_child(gobot.create_box_collision("flange_col", (0.1, 0.1, 0.1)))
+
+        pad = gobot.create_node("AttachmentPad3D", "main_pad")
+        assert isinstance(pad, gobot.AttachmentPad3D)
+        pad.mechanism = gobot.AttachmentPadMechanism.Vacuum
+        pad.constraint_type = gobot.AttachmentPadConstraintType.Weld
+        pad.pad_normal = (0.0, 0.0, -1.0)
+        pad.pad_radius = 0.03
+        pad.contact_point_offsets = [(-0.02, 0.0, 0.0), (0.02, 0.0, 0.0)]
+        pad.min_engaged_points = 2
+        pad.max_normal_tension_n = 95.0
+        pad.max_peel_moment_nm = 4.5
+        link.add_child(pad)
+        robot.add_child(link)
+        root.add_child(robot)
+
+        scene_path = tmpdir / "pad_scene.jscn"
+        gobot.save_scene(root, str(scene_path))
+
+        ctx = gobot.app.create_context()
+        ctx.set_project_path(str(tmpdir))
+        loaded_root = ctx.load_scene("res://pad_scene.jscn")
+        # Default pool mode is Auto: 1 enabled Weld AttachmentPad3D -> 1 Weld slot, 0 Connect slots.
+        ctx.build_world(gobot.PhysicsBackendType.MuJoCoCpu)
+        pool_info = ctx.get_dynamic_attachment_pool()
+        assert pool_info["mode"] == "auto"
+        assert pool_info["allocated_weld_slots"] == 1
+        assert pool_info["allocated_connect_slots"] == 0
+
+        loaded_pad = loaded_root.find("arm/flange/main_pad")
+        assert isinstance(loaded_pad, gobot.AttachmentPad3D)
+        assert loaded_pad.mechanism == gobot.AttachmentPadMechanism.Vacuum
+        assert loaded_pad.constraint_type == gobot.AttachmentPadConstraintType.Weld
+        assert loaded_pad.min_engaged_points == 2
+        assert math.isclose(loaded_pad.max_normal_tension_n, 95.0, abs_tol=1e-4)
+        assert math.isclose(loaded_pad.max_peel_moment_nm, 4.5, abs_tol=1e-4)
+        assert len(loaded_pad.contact_point_offsets) == 2
+        pads_by_type = ctx.nodes_by_type("AttachmentPad3D")
+        assert len(pads_by_type) == 1
+        assert isinstance(pads_by_type[0], gobot.AttachmentPad3D)

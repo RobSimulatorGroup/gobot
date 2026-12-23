@@ -558,6 +558,38 @@ class DeformableAttachment3D(Node):
     strength_rate: float
 
 
+class AttachmentPadMechanism(Enum):
+    Vacuum: ClassVar[AttachmentPadMechanism]
+    Magnetic: ClassVar[AttachmentPadMechanism]
+
+
+class AttachmentPadConstraintType(Enum):
+    Weld: ClassVar[AttachmentPadConstraintType]
+    Connect: ClassVar[AttachmentPadConstraintType]
+
+
+class AttachmentPad3D(Node3D):
+    enabled: bool
+    mechanism: AttachmentPadMechanism
+    constraint_type: AttachmentPadConstraintType
+    pad_normal: Vector3
+    pad_radius: float
+    contact_point_offsets: list[Vector3]
+    engagement_distance: float
+    max_alignment_angle_deg: float
+    min_engaged_points: int
+    max_normal_tension_n: float
+    max_tangential_shear_n: float
+    max_peel_moment_nm: float
+    max_twist_moment_nm: float
+    overload_break_time_s: float
+    constraint_time_constant: float
+    constraint_damping_ratio: float
+    constraint_impedance: list[float]
+    constraint_torque_scale: float
+    visualize_debug: bool
+
+
 class VelocityCommandDebug3D(Node3D):
     enabled: bool
     show_command_velocity: bool

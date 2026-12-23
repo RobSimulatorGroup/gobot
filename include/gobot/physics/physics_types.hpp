@@ -496,6 +496,32 @@ struct PhysicsJointSnapshot {
     int joint_type{0};
 };
 
+struct PhysicsAttachmentPadSnapshot {
+    std::string name;
+    std::string scene_path;
+    std::uint64_t stable_id{0};
+    std::string robot_name;
+    std::string link_name;
+    Affine3 local_transform{Affine3::Identity()};
+    Affine3 global_transform{Affine3::Identity()};
+    bool enabled{true};
+    AttachmentPadMechanism mechanism{AttachmentPadMechanism::Vacuum};
+    DynamicAttachmentType constraint_type{DynamicAttachmentType::Weld};
+    Vector3d pad_normal{0.0, 0.0, 1.0};
+    double pad_radius{0.025};
+    std::vector<Vector3d> contact_point_offsets{Vector3d::Zero()};
+    double engagement_distance{0.015};
+    double max_alignment_angle_deg{25.0};
+    std::uint32_t min_engaged_points{1};
+    double max_normal_tension_n{80.0};
+    double max_tangential_shear_n{40.0};
+    double max_peel_moment_nm{4.0};
+    double max_twist_moment_nm{4.0};
+    double overload_break_time_s{0.05};
+    DynamicAttachmentCompliance compliance;
+    bool visualize_debug{true};
+};
+
 struct PhysicsRobotSnapshot {
     std::string name;
     std::string scene_path;
@@ -505,6 +531,7 @@ struct PhysicsRobotSnapshot {
     std::vector<PhysicsLinkSnapshot> links;
     std::vector<PhysicsJointSnapshot> joints;
     std::vector<PhysicsSensorSnapshot> sensors;
+    std::vector<PhysicsAttachmentPadSnapshot> attachment_pads;
     std::vector<std::array<std::string, 2>> collision_exclusions;
 };
 
@@ -605,6 +632,7 @@ struct PhysicsSceneSnapshot {
     std::vector<PhysicsTerrainSnapshot> terrains;
     std::vector<PhysicsShapeSnapshot> loose_collision_shapes;
     std::vector<PhysicsSensorSnapshot> loose_sensors;
+    std::vector<PhysicsAttachmentPadSnapshot> loose_attachment_pads;
     std::vector<PhysicsDeformableSnapshot> deformables;
     std::vector<PhysicsCouplingSnapshot> couplings;
     std::vector<PhysicsDeformableAttachmentSnapshot> deformable_attachments;
@@ -612,6 +640,7 @@ struct PhysicsSceneSnapshot {
     std::size_t total_joint_count{0};
     std::size_t total_collision_shape_count{0};
     std::size_t total_sensor_count{0};
+    std::size_t total_attachment_pad_count{0};
     std::size_t total_terrain_count{0};
     std::size_t total_deformable_count{0};
     std::size_t total_coupling_count{0};
