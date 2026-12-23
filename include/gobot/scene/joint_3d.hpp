@@ -90,6 +90,12 @@ public:
 
     RealType GetJointPosition() const;
 
+    // Generalized coordinate value at which the authored child link transform
+    // represents zero joint displacement (MuJoCo joint ref / qpos0).
+    void SetJointReferencePosition(RealType reference_position);
+
+    RealType GetJointReferencePosition() const;
+
     void SetMotionReferencePosition(RealType reference_position);
 
     RealType GetMotionReferencePosition() const;
@@ -179,6 +185,31 @@ public:
 
     RealType GetAffineActuatorInheritRange() const;
 
+    void SetMimicJoint(std::string mimic_joint);
+
+    const std::string& GetMimicJoint() const;
+
+    void SetMimicMultiplier(RealType multiplier);
+
+    RealType GetMimicMultiplier() const;
+
+    void SetMimicOffset(RealType offset);
+
+    RealType GetMimicOffset() const;
+
+    // Nonzero stiffness/damping selects a direct spring response on the mimic equality.
+    // Otherwise compliance is the squared relaxation time (0 uses backend default 0.02 s).
+    void SetMimicStiffness(RealType value);
+    RealType GetMimicStiffness() const;
+    void SetMimicDamping(RealType value);
+    RealType GetMimicDamping() const;
+    void SetMimicCompliance(RealType value);
+    RealType GetMimicCompliance() const;
+    void SetMimicDampingRatio(RealType value);
+    RealType GetMimicDampingRatio() const;
+    void SetMimicImpedance(const std::vector<RealType>& value);
+    const std::vector<RealType>& GetMimicImpedance() const;
+
     bool HasDrive() const;
 
     PropertySerializationAction ResolveSerializedProperty(
@@ -264,6 +295,7 @@ private:
     std::vector<RealType> limit_impedance_{0.9, 0.95, 0.001, 0.5, 2.0};
     Ref<JointActuatorConfig> actuator_config_{nullptr};
     RealType joint_position_{0.0};
+    RealType joint_reference_position_{0.0};
     RealType initial_position_{0.0};
     RealType motion_reference_position_{0.0};
     bool has_authored_motion_reference_{false};
@@ -286,6 +318,14 @@ private:
     RealType affine_actuator_position_gain_{0.0};
     RealType affine_actuator_velocity_gain_{0.0};
     RealType affine_actuator_inherit_range_{0.0};
+    std::string mimic_joint_;
+    RealType mimic_multiplier_{1.0};
+    RealType mimic_offset_{0.0};
+    RealType mimic_stiffness_{0.0};
+    RealType mimic_damping_{0.0};
+    RealType mimic_compliance_{0.0};
+    RealType mimic_damping_ratio_{1.0};
+    std::vector<RealType> mimic_impedance_{0.9, 0.95, 0.001, 0.5, 2.0};
 };
 
 }

@@ -73,6 +73,18 @@ bool Link3D::HasInertial() const {
     return has_inertial_;
 }
 
+void Link3D::SetGravityCompensation(RealType gravity_compensation) {
+    if (!std::isfinite(gravity_compensation) || gravity_compensation < 0.0) {
+        LOG_ERROR("Link3D gravity_compensation must be finite and non-negative.");
+        return;
+    }
+    gravity_compensation_ = gravity_compensation;
+}
+
+RealType Link3D::GetGravityCompensation() const {
+    return gravity_compensation_;
+}
+
 void Link3D::SetRole(LinkRole role) {
     role_ = role;
 }
@@ -97,6 +109,18 @@ bool Link3D::ValidatePropertyValue(
         }
         if (out_accepted_value != nullptr) {
             *out_accepted_value = Variant(mass);
+        }
+        return true;
+    }
+
+    if (property_name == "gravity_compensation") {
+        bool ok = false;
+        const RealType gravcomp = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(gravcomp) || gravcomp < 0.0) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(gravcomp);
         }
         return true;
     }
@@ -129,6 +153,16 @@ bool Link3D::ValidatePropertyValue(
     }
 
     return Node3D::ValidatePropertyValue(property_name, value, out_accepted_value);
+}
+
+PropertySerializationAction Link3D::ResolveSerializedProperty(
+        const std::string& property_name,
+        Variant* out_value) const {
+    if (property_name == "gravity_compensation" &&
+        gravity_compensation_ == static_cast<RealType>(0.0)) {
+        return PropertySerializationAction::Skip;
+    }
+    return Node3D::ResolveSerializedProperty(property_name, out_value);
 }
 
 } // namespace gobot
@@ -169,6 +203,11 @@ GOBOT_REGISTRATION {
                             PropertyInfo()
                                 .SetGroup("Inertial")
                                 .AddVisibleWhen(PropertyCondition::Equals("has_inertial", true))))
+            .property("gravity_compensation", &Link3D::GetGravityCompensation, &Link3D::SetGravityCompensation)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Inertial")
+                                .SetRange(0.0, std::nullopt, 0.0, false, true)))
             .property("role", &Link3D::GetRole, &Link3D::SetRole)(
                     AddMetaPropertyInfo(PropertyInfo().SetGroup("Semantics")));
 

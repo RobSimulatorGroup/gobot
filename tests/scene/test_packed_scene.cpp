@@ -2655,3 +2655,122 @@ TEST(TestPackedScene, p13d_override_rejects_non_finite_and_overflow_numeric_valu
 
     Object::Delete(inst);
 }
+
+TEST(TestPackedScene, s1_1_optional_link_and_joint_properties_omit_defaults_and_roundtrip_nondefaults) {
+    using namespace gobot;
+
+    auto has_property = [](const SceneState::NodeData* data, const std::string& name) -> bool {
+        if (data == nullptr) {
+            return false;
+        }
+        for (const auto& entry : data->properties) {
+            if (entry.name == name) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // 1. Default Link3D and Joint3D omit S1.1 optional properties to keep .jscn v1 scenes unchanged.
+    {
+        auto* root = Object::New<Robot3D>();
+        root->SetName("DefaultBot");
+        auto* link = Object::New<Link3D>();
+        link->SetName("Base");
+        auto* joint = Object::New<Joint3D>();
+        joint->SetName("Hinge");
+        link->AddChild(joint);
+        root->AddChild(link);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        Object::Delete(root);
+
+        const Ref<SceneState> state = packed->GetState();
+        ASSERT_TRUE(state.IsValid());
+        const SceneState::NodeData* link_data = nullptr;
+        const SceneState::NodeData* joint_data = nullptr;
+        for (std::size_t i = 0; i < state->GetNodeCount(); ++i) {
+            const auto* nd = state->GetNodeData(i);
+            if (nd->name == "Base") {
+                link_data = nd;
+            } else if (nd->name == "Hinge") {
+                joint_data = nd;
+            }
+        }
+        ASSERT_NE(link_data, nullptr);
+        ASSERT_NE(joint_data, nullptr);
+
+        EXPECT_FALSE(has_property(link_data, "gravity_compensation"));
+        EXPECT_FALSE(has_property(joint_data, "joint_reference_position"));
+        EXPECT_FALSE(has_property(joint_data, "mimic_joint"));
+        EXPECT_FALSE(has_property(joint_data, "mimic_multiplier"));
+        EXPECT_FALSE(has_property(joint_data, "mimic_offset"));
+        EXPECT_FALSE(has_property(joint_data, "mimic_stiffness"));
+        EXPECT_FALSE(has_property(joint_data, "mimic_damping"));
+        EXPECT_FALSE(has_property(joint_data, "mimic_compliance"));
+        EXPECT_FALSE(has_property(joint_data, "mimic_damping_ratio"));
+        EXPECT_FALSE(has_property(joint_data, "mimic_impedance"));
+    }
+
+    // 2. Non-default S1.1 properties are serialized and survive Pack -> Instantiate.
+    {
+        auto* root = Object::New<Robot3D>();
+        root->SetName("MimicBot");
+        auto* link = Object::New<Link3D>();
+        link->SetName("CompLink");
+        link->SetGravityCompensation(0.75);
+        auto* joint = Object::New<Joint3D>();
+        joint->SetName("Follower");
+        joint->SetJointReferencePosition(0.25);
+        joint->SetMimicJoint("Master");
+        joint->SetMimicMultiplier(-1.5);
+        joint->SetMimicOffset(0.1);
+        joint->SetMimicStiffness(2500.0);
+        joint->SetMimicDamping(100.0);
+        joint->SetMimicCompliance(3.6e-5);
+        joint->SetMimicDampingRatio(0.85);
+        joint->SetMimicImpedance({0.95, 0.99, 0.001, 0.5, 2.0});
+        link->AddChild(joint);
+        root->AddChild(link);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        Object::Delete(root);
+
+        auto* inst = Object::PointerCastTo<Robot3D>(packed->Instantiate());
+        ASSERT_NE(inst, nullptr);
+        auto* inst_link = Object::PointerCastTo<Link3D>(inst->GetNodeOrNull(NodePath("CompLink")));
+        auto* inst_joint = Object::PointerCastTo<Joint3D>(inst->GetNodeOrNull(NodePath("CompLink/Follower")));
+        ASSERT_NE(inst_link, nullptr);
+        ASSERT_NE(inst_joint, nullptr);
+        EXPECT_NEAR(inst_link->GetGravityCompensation(), 0.75, 1.0e-6);
+        EXPECT_NEAR(inst_joint->GetJointReferencePosition(), 0.25, 1.0e-6);
+        EXPECT_EQ(inst_joint->GetMimicJoint(), "Master");
+        EXPECT_NEAR(inst_joint->GetMimicMultiplier(), -1.5, 1.0e-6);
+        EXPECT_NEAR(inst_joint->GetMimicOffset(), 0.1, 1.0e-6);
+        EXPECT_NEAR(inst_joint->GetMimicStiffness(), 2500.0, 1.0e-3);
+        EXPECT_NEAR(inst_joint->GetMimicDamping(), 100.0, 1.0e-4);
+        EXPECT_NEAR(inst_joint->GetMimicCompliance(), 3.6e-5, 1.0e-8);
+        EXPECT_NEAR(inst_joint->GetMimicDampingRatio(), 0.85, 1.0e-6);
+        ASSERT_EQ(inst_joint->GetMimicImpedance().size(), 5u);
+        EXPECT_NEAR(inst_joint->GetMimicImpedance()[0], 0.95, 1.0e-6);
+        EXPECT_NEAR(inst_joint->GetMimicImpedance()[1], 0.99, 1.0e-6);
+
+        // 3. Instance override resetting non-default prefab value back to default 0.0 survives both pack modes.
+        inst->SetSceneInstance(packed);
+        ASSERT_TRUE(inst->SetPropertyOverride(NodePath("CompLink"), "gravity_compensation", Variant(RealType(0.0))));
+        EXPECT_NEAR(inst_link->GetGravityCompensation(), 0.0, 1.0e-6);
+        for (const auto mode : {PackedScene::PackMode::Authoring, PackedScene::PackMode::ExpandInstances}) {
+            auto world = MakeRef<PackedScene>();
+            ASSERT_TRUE(world->Pack(inst, mode));
+            auto* copy = Object::PointerCastTo<Robot3D>(world->Instantiate());
+            ASSERT_NE(copy, nullptr);
+            auto* copy_link = Object::PointerCastTo<Link3D>(copy->GetNodeOrNull(NodePath("CompLink")));
+            ASSERT_NE(copy_link, nullptr);
+            EXPECT_NEAR(copy_link->GetGravityCompensation(), 0.0, 1.0e-6);
+            Object::Delete(copy);
+        }
+        Object::Delete(inst);
+    }
+}

@@ -1120,12 +1120,17 @@ void MuJoCoPhysicsWorld::BuildShapeBindings() {
         }
     }
 
+    const std::vector<std::string> loose_geom_names =
+            mujoco_detail::ResolveLooseSceneGeomNames(scene_snapshot_);
     for (std::size_t shape_index = 0;
          shape_index < scene_snapshot_.loose_collision_shapes.size();
          ++shape_index) {
         const PhysicsShapeSnapshot& shape =
                 scene_snapshot_.loose_collision_shapes[shape_index];
-        add_binding(fmt::format("gobot_loose_box_{}", shape_index),
+        if (loose_geom_names[shape_index].empty()) {
+            continue;
+        }
+        add_binding(loose_geom_names[shape_index],
                     shape.name,
                     shape.scene_path,
                     shape.stable_id);

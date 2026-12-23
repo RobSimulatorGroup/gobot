@@ -10,10 +10,13 @@
 
 #ifdef GOBOT_HAS_MUJOCO
 #include <mujoco/mujoco.h>
+#include <fmt/format.h>
 #include <memory>
 #include <algorithm>
 #include <cmath>
 #include <cctype>
+#include <set>
+#include <unordered_set>
 
 namespace gobot::mujoco_detail {
 
@@ -66,6 +69,109 @@ inline std::string SensorComponentName(const std::string& prefix,
                                 const PhysicsSensorSnapshot& sensor,
                                 std::string_view component) {
     return prefix + sensor.link_name + "_" + sensor.name + "_" + std::string(component);
+}
+
+inline bool IsSupportedMuJoCoShapeType(PhysicsShapeType type) {
+    return type == PhysicsShapeType::Box ||
+           type == PhysicsShapeType::Sphere ||
+           type == PhysicsShapeType::Cylinder ||
+           type == PhysicsShapeType::Capsule ||
+           type == PhysicsShapeType::Mesh ||
+           type == PhysicsShapeType::Plane;
+}
+
+inline std::vector<std::string> ResolveRobotPrefixes(const PhysicsSceneSnapshot& snapshot) {
+    std::vector<std::string> prefixes;
+    prefixes.reserve(snapshot.robots.size());
+    std::set<std::string> used_prefixes;
+    for (const PhysicsRobotSnapshot& robot : snapshot.robots) {
+        const std::string base_prefix = SanitizeMuJoCoName(robot.name);
+        std::string prefix = base_prefix + "_";
+        int duplicate_index = 2;
+        while (used_prefixes.contains(prefix)) {
+            prefix = fmt::format("{}{}_", base_prefix, duplicate_index++);
+        }
+        used_prefixes.insert(prefix);
+        prefixes.push_back(std::move(prefix));
+    }
+    return prefixes;
+}
+
+// Deterministically resolves MuJoCo runtime geom names for loose static
+// CollisionShape3D nodes while preserving authored names and avoiding
+// collisions with robot geoms, terrain geoms, earlier loose geoms, and mesh assets.
+inline std::vector<std::string> ResolveLooseSceneGeomNames(const PhysicsSceneSnapshot& snapshot) {
+    std::vector<std::string> names(snapshot.loose_collision_shapes.size());
+    if (snapshot.loose_collision_shapes.empty()) {
+        return names;
+    }
+
+    std::unordered_set<std::string> used_geom_names;
+    std::unordered_set<std::string> used_mesh_names;
+    const std::vector<std::string> prefixes = ResolveRobotPrefixes(snapshot);
+    for (std::size_t robot_index = 0; robot_index < snapshot.robots.size(); ++robot_index) {
+        const PhysicsRobotSnapshot& robot = snapshot.robots[robot_index];
+        const std::string& prefix = prefixes[robot_index];
+        for (const PhysicsLinkSnapshot& link : robot.links) {
+            if (link.name.empty() || link.role == PhysicsLinkRole::VirtualRoot) {
+                continue;
+            }
+            for (std::size_t shape_index = 0; shape_index < link.collision_shapes.size(); ++shape_index) {
+                const PhysicsShapeSnapshot& shape = link.collision_shapes[shape_index];
+                if (shape.disabled || !IsSupportedMuJoCoShapeType(shape.type)) {
+                    continue;
+                }
+                const std::string geom_name =
+                        shape.name.empty()
+                                ? fmt::format("{}{}_geom_{}", prefix, link.name, shape_index)
+                                : prefix + SanitizeMuJoCoName(shape.name);
+                used_geom_names.insert(geom_name);
+                if (shape.type == PhysicsShapeType::Mesh) {
+                    used_mesh_names.insert(geom_name + "_mesh");
+                }
+            }
+        }
+    }
+
+    for (std::size_t terrain_index = 0; terrain_index < snapshot.terrains.size(); ++terrain_index) {
+        const PhysicsTerrainSnapshot& terrain = snapshot.terrains[terrain_index];
+        const std::string terrain_name = SanitizeMuJoCoName(
+                terrain.name.empty() ? fmt::format("terrain_{}", terrain_index) : terrain.name);
+        for (std::size_t box_index = 0; box_index < terrain.boxes.size(); ++box_index) {
+            used_geom_names.insert(fmt::format("gobot_{}_box_{}", terrain_name, box_index));
+        }
+        for (std::size_t hfield_index = 0; hfield_index < terrain.heightfields.size(); ++hfield_index) {
+            used_geom_names.insert(fmt::format("gobot_{}_hfield_{}_geom", terrain_name, hfield_index));
+        }
+        for (std::size_t mesh_index = 0; mesh_index < terrain.mesh_patches.size(); ++mesh_index) {
+            const std::string mesh_name = fmt::format("gobot_{}_mesh_{}", terrain_name, mesh_index);
+            used_mesh_names.insert(mesh_name);
+            used_geom_names.insert(mesh_name + "_geom");
+        }
+    }
+
+    for (std::size_t shape_index = 0; shape_index < snapshot.loose_collision_shapes.size(); ++shape_index) {
+        const PhysicsShapeSnapshot& shape = snapshot.loose_collision_shapes[shape_index];
+        if (shape.disabled || !IsSupportedMuJoCoShapeType(shape.type)) {
+            continue;
+        }
+        const std::string base_name = shape.name.empty()
+                                              ? fmt::format("gobot_loose_box_{}", shape_index)
+                                              : SanitizeMuJoCoName(shape.name);
+        const bool needs_mesh = shape.type == PhysicsShapeType::Mesh;
+        std::string candidate = base_name;
+        int duplicate_index = 2;
+        while (used_geom_names.contains(candidate) ||
+               (needs_mesh && used_mesh_names.contains(candidate + "_mesh"))) {
+            candidate = fmt::format("{}_{}", base_name, duplicate_index++);
+        }
+        used_geom_names.insert(candidate);
+        if (needs_mesh) {
+            used_mesh_names.insert(candidate + "_mesh");
+        }
+        names[shape_index] = std::move(candidate);
+    }
+    return names;
 }
 
 inline void ApplyMuJoCoOptions(mjOption* option, const PhysicsWorldSettings& settings) {

@@ -789,3 +789,58 @@ TEST(TestResourceFormatURDF, ignores_xml_comments_and_respects_attribute_name_bo
     gobot::Object::Delete(root_node);
     std::filesystem::remove_all(fixture_dir);
 }
+
+TEST(TestResourceFormatURDF, imports_mimic_joint_tag) {
+    const std::filesystem::path fixture_path =
+            std::filesystem::temp_directory_path() / "gobot_urdf_mimic_joint.urdf";
+    {
+        std::ofstream file(fixture_path);
+        file << R"(<?xml version="1.0"?>
+<robot name="mimic_gripper">
+  <link name="palm">
+    <inertial><mass value="1.0"/><inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial>
+  </link>
+  <link name="left_finger">
+    <inertial><mass value="0.1"/><inertia ixx="0.001" iyy="0.001" izz="0.001" ixy="0" ixz="0" iyz="0"/></inertial>
+  </link>
+  <link name="right_finger">
+    <inertial><mass value="0.1"/><inertia ixx="0.001" iyy="0.001" izz="0.001" ixy="0" ixz="0" iyz="0"/></inertial>
+  </link>
+  <joint name="left_finger_joint" type="prismatic">
+    <parent link="palm"/>
+    <child link="left_finger"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="0.0" upper="0.05" effort="50" velocity="1.0"/>
+  </joint>
+  <joint name="right_finger_joint" type="prismatic">
+    <parent link="palm"/>
+    <child link="right_finger"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-0.05" upper="0.05" effort="50" velocity="1.0"/>
+    <mimic joint="left_finger_joint" multiplier="-1.0" offset="0.01"/>
+  </joint>
+</robot>)";
+    }
+
+    gobot::Ref<gobot::ResourceFormatLoaderURDF> loader = gobot::MakeRef<gobot::ResourceFormatLoaderURDF>();
+    auto packed = gobot::dynamic_pointer_cast<gobot::PackedScene>(
+            loader->Load(fixture_path.string(), {}, gobot::ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(packed.IsValid());
+
+    gobot::Node* root_node = packed->Instantiate();
+    ASSERT_NE(root_node, nullptr);
+
+    auto* left_joint = gobot::Object::PointerCastTo<gobot::Joint3D>(
+            FindNodeByName(root_node, "left_finger_joint"));
+    auto* right_joint = gobot::Object::PointerCastTo<gobot::Joint3D>(
+            FindNodeByName(root_node, "right_finger_joint"));
+    ASSERT_NE(left_joint, nullptr);
+    ASSERT_NE(right_joint, nullptr);
+    EXPECT_TRUE(left_joint->GetMimicJoint().empty());
+    EXPECT_EQ(right_joint->GetMimicJoint(), "left_finger_joint");
+    EXPECT_NEAR(right_joint->GetMimicMultiplier(), -1.0, 1e-6);
+    EXPECT_NEAR(right_joint->GetMimicOffset(), 0.01, 1e-6);
+
+    gobot::Object::Delete(root_node);
+    std::filesystem::remove(fixture_path);
+}

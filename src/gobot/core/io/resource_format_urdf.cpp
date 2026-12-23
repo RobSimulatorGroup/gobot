@@ -86,6 +86,9 @@ struct JointImportData {
     RealType upper_limit{0.0};
     RealType effort_limit{0.0};
     RealType velocity_limit{0.0};
+    std::string mimic_joint;
+    RealType mimic_multiplier{1.0};
+    RealType mimic_offset{0.0};
 };
 
 std::string ResolveInputPath(const std::string& path) {
@@ -518,6 +521,15 @@ std::vector<JointImportData> ParseJoints(const std::string& xml) {
         joint.effort_limit = ParseReal(GetAttribute(limit_attrs, "effort"));
         joint.velocity_limit = ParseReal(GetAttribute(limit_attrs, "velocity"));
 
+        const std::string mimic_attrs = FindTagAttributes(body, "mimic");
+        if (!mimic_attrs.empty()) {
+            joint.mimic_joint = GetAttribute(mimic_attrs, "joint");
+            const std::string mult_str = GetAttribute(mimic_attrs, "multiplier");
+            const std::string off_str = GetAttribute(mimic_attrs, "offset");
+            joint.mimic_multiplier = mult_str.empty() ? static_cast<RealType>(1.0) : ParseReal(mult_str);
+            joint.mimic_offset = off_str.empty() ? static_cast<RealType>(0.0) : ParseReal(off_str);
+        }
+
         if (!joint.name.empty() && !joint.parent_link.empty() && !joint.child_link.empty()) {
             joints.push_back(joint);
         }
@@ -640,6 +652,11 @@ SceneState::NodeData MakeJointNode(const JointImportData& joint, int parent) {
     AddProperty(node_data, "upper_limit", joint.upper_limit);
     AddProperty(node_data, "effort_limit", joint.effort_limit);
     AddProperty(node_data, "velocity_limit", joint.velocity_limit);
+    if (!joint.mimic_joint.empty()) {
+        AddProperty(node_data, "mimic_joint", joint.mimic_joint);
+        AddProperty(node_data, "mimic_multiplier", joint.mimic_multiplier);
+        AddProperty(node_data, "mimic_offset", joint.mimic_offset);
+    }
     if ((joint.type == JointType::Revolute || joint.type == JointType::Prismatic) &&
         joint.lower_limit < joint.upper_limit) {
         AddProperty(node_data, "joint_position", static_cast<RealType>((joint.lower_limit + joint.upper_limit) * 0.5));

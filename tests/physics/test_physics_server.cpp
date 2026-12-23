@@ -2138,9 +2138,9 @@ TEST(TestPhysicsServer, mujoco_compiles_robot_and_loose_convex_mesh_shapes) {
               std::string::npos);
     EXPECT_NE(artifact->content.find("mesh=\"mesh_robot_robot_convex_mesh\""),
               std::string::npos);
-    EXPECT_NE(artifact->content.find("name=\"gobot_loose_box_0_mesh\""),
+    EXPECT_NE(artifact->content.find("name=\"loose_convex_mesh\""),
               std::string::npos);
-    EXPECT_NE(artifact->content.find("mesh=\"gobot_loose_box_0_mesh\""),
+    EXPECT_NE(artifact->content.find("mesh=\"loose_convex_mesh\""),
               std::string::npos);
 
     gobot::Object::Delete(root);
@@ -4675,3 +4675,514 @@ TEST(TestPhysicsServer, mujoco_fixed_base_excludes_adjacent_parent_child_but_kee
 
     Object::Delete(scene_root);
 }
+
+#ifdef GOBOT_HAS_MUJOCO
+TEST(TestPhysicsServer, mujoco_multi_joint_body_planar_base_and_validation) {
+    using namespace gobot;
+
+    auto* root = Object::New<Node3D>();
+    root->SetName("SceneRoot");
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("mobile_bot");
+    root->AddChild(robot);
+
+    // Chained 3-DoF planar mobile base on one body: base_x -> base_y -> base_yaw -> base_link.
+    auto* jx = Object::New<Joint3D>();
+    jx->SetName("base_x_joint");
+    jx->SetJointType(JointType::Prismatic);
+    jx->SetChildLink("base_link");
+    jx->SetAxis({1.0, 0.0, 0.0});
+    jx->SetJointPosition(0.25);
+    jx->SetInitialPosition(0.25);
+    jx->SetDriveMode(JointDriveMode::Velocity);
+    jx->SetDriveDamping(500.0);
+    jx->SetForceLowerLimit(-5000.0);
+    jx->SetForceUpperLimit(5000.0);
+    robot->AddChild(jx);
+
+    auto* jy = Object::New<Joint3D>();
+    jy->SetName("base_y_joint");
+    jy->SetJointType(JointType::Prismatic);
+    jy->SetChildLink("base_link");
+    jy->SetAxis({0.0, 1.0, 0.0});
+    jy->SetJointPosition(-0.15);
+    jy->SetInitialPosition(-0.15);
+    jy->SetDriveMode(JointDriveMode::Velocity);
+    jy->SetDriveDamping(500.0);
+    jy->SetForceLowerLimit(-5000.0);
+    jy->SetForceUpperLimit(5000.0);
+    jx->AddChild(jy);
+
+    auto* jyaw = Object::New<Joint3D>();
+    jyaw->SetName("base_yaw_joint");
+    jyaw->SetJointType(JointType::Revolute);
+    jyaw->SetChildLink("base_link");
+    jyaw->SetAxis({0.0, 0.0, 1.0});
+    jyaw->SetJointPosition(0.35);
+    jyaw->SetInitialPosition(0.35);
+    jyaw->SetDriveMode(JointDriveMode::Velocity);
+    jyaw->SetDriveDamping(200.0);
+    jyaw->SetForceLowerLimit(-2000.0);
+    jyaw->SetForceUpperLimit(2000.0);
+    jy->AddChild(jyaw);
+
+    auto* base = Object::New<Link3D>();
+    base->SetName("base_link");
+    base->SetHasInertial(true);
+    base->SetMass(20.0);
+    base->SetInertiaDiagonal({1.0, 1.0, 1.5});
+    base->SetGravityCompensation(1.0);
+    jyaw->AddChild(base);
+
+    PhysicsServer physics_server;
+    PhysicsWorldSettings settings;
+    settings.gravity = {0.0, 0.0, -9.81};
+    settings.fixed_time_step = 0.002;
+    Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, settings);
+    ASSERT_TRUE(BuildWorldFromScene(world, root)) << world->GetLastError();
+
+    const PhysicsSceneArtifact* artifact = world->GetSceneArtifact();
+    ASSERT_NE(artifact, nullptr);
+    EXPECT_EQ(artifact->nq, 3);
+    EXPECT_EQ(artifact->nv, 3);
+    EXPECT_EQ(artifact->nu, 3);
+    EXPECT_EQ(artifact->njoint, 3);
+    EXPECT_NE(artifact->content.find("name=\"mobile_bot_base_x_joint\""), std::string::npos);
+    EXPECT_NE(artifact->content.find("name=\"mobile_bot_base_y_joint\""), std::string::npos);
+    EXPECT_NE(artifact->content.find("name=\"mobile_bot_base_yaw_joint\""), std::string::npos);
+
+    // Initial positions should be synchronized onto all 3 joints on the same body.
+    const auto find_joint = [](const PhysicsSceneState& s, const std::string& name) -> const PhysicsJointState* {
+        for (const auto& j : s.robots.front().joints) {
+            if (j.joint_name == name) return &j;
+        }
+        return nullptr;
+    };
+    const PhysicsSceneState& init_state = world->GetSceneState();
+    ASSERT_EQ(init_state.robots.size(), 1);
+    ASSERT_NE(find_joint(init_state, "base_x_joint"), nullptr);
+    EXPECT_NEAR(find_joint(init_state, "base_x_joint")->position, 0.25, 1e-6);
+    EXPECT_NEAR(find_joint(init_state, "base_y_joint")->position, -0.15, 1e-6);
+    EXPECT_NEAR(find_joint(init_state, "base_yaw_joint")->position, 0.35, 1e-6);
+
+    // Command velocity on all 3 planar DOFs simultaneously and verify motion.
+    ASSERT_TRUE(world->SetJointControl("mobile_bot", "base_x_joint", PhysicsJointControlMode::Velocity, RealType(0.5)));
+    ASSERT_TRUE(world->SetJointControl("mobile_bot", "base_y_joint", PhysicsJointControlMode::Velocity, RealType(-0.25)));
+    ASSERT_TRUE(world->SetJointControl("mobile_bot", "base_yaw_joint", PhysicsJointControlMode::Velocity, RealType(0.4)));
+    for (int step = 0; step < 100; ++step) {
+        ASSERT_TRUE(world->Step(0.002).completed);
+    }
+    const PhysicsSceneState& moved = world->GetSceneState();
+    EXPECT_GT(find_joint(moved, "base_x_joint")->position, 0.30);
+    EXPECT_LT(find_joint(moved, "base_y_joint")->position, -0.17);
+    EXPECT_GT(find_joint(moved, "base_yaw_joint")->position, 0.39);
+    Object::Delete(root);
+
+    // Negative validations on multi-joint bodies (direct MuJoCoSceneCompiler checks).
+    auto make_bad_snapshot = []() {
+        PhysicsSceneSnapshot snap;
+        PhysicsRobotSnapshot r;
+        r.name = "bad_bot";
+        PhysicsLinkSnapshot l0;
+        l0.name = "link0";
+        l0.mass = 1.0;
+        l0.inertia_diagonal = {0.1, 0.1, 0.1};
+        PhysicsLinkSnapshot l1;
+        l1.name = "link1";
+        l1.mass = 1.0;
+        l1.inertia_diagonal = {0.1, 0.1, 0.1};
+        PhysicsLinkSnapshot l2;
+        l2.name = "link2";
+        l2.mass = 1.0;
+        l2.inertia_diagonal = {0.1, 0.1, 0.1};
+        r.links = {l0, l1, l2};
+        snap.robots = {r};
+        return snap;
+    };
+
+    // 1. Conflicting parent_link across multi-joint body.
+    {
+        PhysicsSceneSnapshot snap = make_bad_snapshot();
+        PhysicsJointSnapshot j1;
+        j1.name = "j1";
+        j1.joint_type = static_cast<int>(JointType::Revolute);
+        j1.parent_link = "link0";
+        j1.child_link = "link2";
+        PhysicsJointSnapshot j2 = j1;
+        j2.name = "j2";
+        j2.parent_link = "link1";
+        snap.robots[0].joints = {j1, j2};
+        PhysicsSceneArtifact out;
+        std::string err;
+        EXPECT_FALSE(MuJoCoSceneCompiler::Compile(snap, {}, &out, &err));
+        EXPECT_NE(err.find("conflicting parent_link"), std::string::npos) << err;
+    }
+
+    // 2. Mixing Fixed and Revolute on same body.
+    {
+        PhysicsSceneSnapshot snap = make_bad_snapshot();
+        PhysicsJointSnapshot j1;
+        j1.name = "j1";
+        j1.joint_type = static_cast<int>(JointType::Fixed);
+        j1.parent_link = "link0";
+        j1.child_link = "link1";
+        PhysicsJointSnapshot j2 = j1;
+        j2.name = "j2";
+        j2.joint_type = static_cast<int>(JointType::Revolute);
+        snap.robots[0].joints = {j1, j2};
+        PhysicsSceneArtifact out;
+        std::string err;
+        EXPECT_FALSE(MuJoCoSceneCompiler::Compile(snap, {}, &out, &err));
+        EXPECT_NE(err.find("mix Fixed and movable"), std::string::npos) << err;
+    }
+
+    // 3. Combining Floating with another joint on same body.
+    {
+        PhysicsSceneSnapshot snap = make_bad_snapshot();
+        PhysicsJointSnapshot j1;
+        j1.name = "j1";
+        j1.joint_type = static_cast<int>(JointType::Floating);
+        j1.child_link = "link0";
+        PhysicsJointSnapshot j2 = j1;
+        j2.name = "j2";
+        j2.joint_type = static_cast<int>(JointType::Revolute);
+        snap.robots[0].joints = {j1, j2};
+        PhysicsSceneArtifact out;
+        std::string err;
+        EXPECT_FALSE(MuJoCoSceneCompiler::Compile(snap, {}, &out, &err));
+        EXPECT_NE(err.find("Floating"), std::string::npos) << err;
+    }
+
+    // 4. Monolithic JointType::Planar rejected explicitly instead of degrading to hinge.
+    {
+        PhysicsSceneSnapshot snap = make_bad_snapshot();
+        PhysicsJointSnapshot j1;
+        j1.name = "j_planar";
+        j1.joint_type = static_cast<int>(JointType::Planar);
+        j1.child_link = "link0";
+        snap.robots[0].joints = {j1};
+        PhysicsSceneArtifact out;
+        std::string err;
+        EXPECT_FALSE(MuJoCoSceneCompiler::Compile(snap, {}, &out, &err));
+        EXPECT_NE(err.find("Planar"), std::string::npos) << err;
+    }
+}
+
+TEST(TestPhysicsServer, mujoco_link_gravity_compensation_cancels_sag) {
+    using namespace gobot;
+
+    auto* root = Object::New<Node3D>();
+    root->SetName("GravCompScene");
+
+    auto build_pendulum = [&](const std::string& name, RealType gravcomp, RealType y_pos) {
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName(name);
+        robot->SetPosition({0.0, y_pos, 1.0});
+        root->AddChild(robot);
+
+        auto* mount = Object::New<Link3D>();
+        mount->SetName("mount");
+        robot->AddChild(mount);
+
+        auto* hinge = Object::New<Joint3D>();
+        hinge->SetName("shoulder");
+        hinge->SetJointType(JointType::Revolute);
+        hinge->SetParentLink("mount");
+        hinge->SetChildLink("arm");
+        hinge->SetAxis({0.0, 1.0, 0.0});
+        mount->AddChild(hinge);
+
+        auto* arm = Object::New<Link3D>();
+        arm->SetName("arm");
+        arm->SetHasInertial(true);
+        arm->SetMass(2.0);
+        arm->SetCenterOfMass({0.3, 0.0, 0.0});
+        arm->SetInertiaDiagonal({0.02, 0.05, 0.05});
+        arm->SetGravityCompensation(gravcomp);
+        hinge->AddChild(arm);
+        return arm;
+    };
+
+    auto* comp_arm = build_pendulum("comp_bot", 1.0, 0.0);
+    build_pendulum("uncomp_bot", 0.0, 1.0);
+
+    // Property validator rejects negative or NaN gravcomp.
+    EXPECT_FALSE(comp_arm->ValidatePropertyValue("gravity_compensation", Variant(RealType(-0.5))));
+    EXPECT_FALSE(comp_arm->ValidatePropertyValue(
+            "gravity_compensation", Variant(std::numeric_limits<RealType>::quiet_NaN())));
+    EXPECT_TRUE(comp_arm->ValidatePropertyValue("gravity_compensation", Variant(RealType(1.0))));
+
+    PhysicsServer physics_server;
+    PhysicsWorldSettings settings;
+    settings.gravity = {0.0, 0.0, -9.81};
+    settings.fixed_time_step = 0.002;
+    Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, settings);
+    ASSERT_TRUE(BuildWorldFromScene(world, root)) << world->GetLastError();
+
+    const PhysicsSceneArtifact* artifact = world->GetSceneArtifact();
+    ASSERT_NE(artifact, nullptr);
+    EXPECT_NE(artifact->content.find("name=\"comp_bot_arm\""), std::string::npos);
+    EXPECT_NE(artifact->content.find("gravcomp=\"1\""), std::string::npos);
+
+    for (int step = 0; step < 100; ++step) {
+        ASSERT_TRUE(world->Step(0.002).completed);
+    }
+
+    const PhysicsSceneState& state = world->GetSceneState();
+    ASSERT_EQ(state.robots.size(), 2);
+    const double q_comp = state.robots[0].joints[0].position;
+    const double q_uncomp = state.robots[1].joints[0].position;
+    EXPECT_NEAR(q_comp, 0.0, 1e-6);
+    EXPECT_GT(std::abs(q_uncomp), 0.15);
+
+    Object::Delete(root);
+}
+
+TEST(TestPhysicsServer, mujoco_mimic_joint_equality_tracks_master_and_validates) {
+    using namespace gobot;
+
+    auto* root = Object::New<Node3D>();
+    root->SetName("MimicScene");
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("gripper_bot");
+    root->AddChild(robot);
+
+    auto* palm = Object::New<Link3D>();
+    palm->SetName("palm");
+    robot->AddChild(palm);
+
+    auto* master = Object::New<Joint3D>();
+    master->SetName("moving_jaw_joint");
+    master->SetJointType(JointType::Prismatic);
+    master->SetParentLink("palm");
+    master->SetChildLink("moving_jaw");
+    master->SetAxis({1.0, 0.0, 0.0});
+    master->SetLowerLimit(-0.10);
+    master->SetUpperLimit(0.10);
+    master->SetDamping(2.0);
+    master->SetDriveMode(JointDriveMode::Position);
+    master->SetDriveStiffness(800.0);
+    master->SetDriveDamping(40.0);
+    master->SetForceLowerLimit(-200.0);
+    master->SetForceUpperLimit(200.0);
+    palm->AddChild(master);
+
+    auto* jaw1 = Object::New<Link3D>();
+    jaw1->SetName("moving_jaw");
+    jaw1->SetHasInertial(true);
+    jaw1->SetMass(0.2);
+    jaw1->SetInertiaDiagonal({0.001, 0.001, 0.001});
+    jaw1->SetGravityCompensation(1.0);
+    master->AddChild(jaw1);
+
+    auto* follower = Object::New<Joint3D>();
+    follower->SetName("counter_jaw_joint");
+    follower->SetJointType(JointType::Prismatic);
+    follower->SetParentLink("palm");
+    follower->SetChildLink("counter_jaw");
+    follower->SetAxis({1.0, 0.0, 0.0});
+    follower->SetLowerLimit(-0.20);
+    follower->SetUpperLimit(0.20);
+    follower->SetDamping(1.0);
+    follower->SetMimicJoint("moving_jaw_joint");
+    follower->SetMimicMultiplier(-1.5);
+    follower->SetMimicOffset(0.02);
+    follower->SetMimicCompliance(RealType(0.006 * 0.006));
+    follower->SetMimicDampingRatio(RealType(0.95));
+    follower->SetMimicImpedance({RealType(0.95), RealType(0.99), RealType(0.001), RealType(0.5), RealType(2.0)});
+    palm->AddChild(follower);
+
+    auto* jaw2 = Object::New<Link3D>();
+    jaw2->SetName("counter_jaw");
+    jaw2->SetHasInertial(true);
+    jaw2->SetMass(0.2);
+    jaw2->SetInertiaDiagonal({0.001, 0.001, 0.001});
+    jaw2->SetGravityCompensation(1.0);
+    follower->AddChild(jaw2);
+
+    PhysicsServer physics_server;
+    PhysicsWorldSettings settings;
+    settings.gravity = {0.0, 0.0, -9.81};
+    settings.fixed_time_step = 0.002;
+    Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, settings);
+    ASSERT_TRUE(BuildWorldFromScene(world, root)) << world->GetLastError();
+
+    const PhysicsSceneArtifact* artifact = world->GetSceneArtifact();
+    ASSERT_NE(artifact, nullptr);
+    EXPECT_NE(artifact->content.find("<equality>"), std::string::npos);
+    EXPECT_NE(artifact->content.find("joint1=\"gripper_bot_counter_jaw_joint\""), std::string::npos);
+    EXPECT_NE(artifact->content.find("joint2=\"gripper_bot_moving_jaw_joint\""), std::string::npos);
+    EXPECT_NE(artifact->content.find("solref=\"0.006 0.95\""), std::string::npos) << artifact->content;
+    EXPECT_NE(artifact->content.find("solimp=\"0.95 0.99 0.001\""), std::string::npos) << artifact->content;
+
+    ASSERT_TRUE(world->SetJointControl("gripper_bot", "moving_jaw_joint", PhysicsJointControlMode::Position, RealType(0.04)));
+    for (int step = 0; step < 250; ++step) {
+        ASSERT_TRUE(world->Step(0.002).completed);
+    }
+
+    const PhysicsSceneState& state = world->GetSceneState();
+    ASSERT_EQ(state.robots.size(), 1);
+    double q_master = 0.0;
+    double q_follower = 0.0;
+    for (const auto& j : state.robots[0].joints) {
+        if (j.joint_name == "moving_jaw_joint") q_master = j.position;
+        if (j.joint_name == "counter_jaw_joint") q_follower = j.position;
+    }
+    EXPECT_NEAR(q_master, 0.04, 2e-3);
+    EXPECT_NEAR(q_follower, 0.02 + (-1.5) * q_master, 2e-3);
+
+    // Negative validation checks in PhysicsSceneCompiler.
+    {
+        // Self-mimic.
+        follower->SetMimicJoint("counter_jaw_joint");
+        CompiledPhysicsScene compiled;
+        std::string err;
+        EXPECT_FALSE(PhysicsSceneCompiler::Compile(root, &compiled, &err));
+        EXPECT_NE(err.find("cannot mimic itself"), std::string::npos) << err;
+    }
+    {
+        // Missing target joint.
+        follower->SetMimicJoint("nonexistent_joint");
+        CompiledPhysicsScene compiled;
+        std::string err;
+        EXPECT_FALSE(PhysicsSceneCompiler::Compile(root, &compiled, &err));
+        EXPECT_NE(err.find("not authored"), std::string::npos) << err;
+    }
+    {
+        // Cyclic mimic (moving_jaw -> counter_jaw -> moving_jaw).
+        follower->SetMimicJoint("moving_jaw_joint");
+        master->SetMimicJoint("counter_jaw_joint");
+        CompiledPhysicsScene compiled;
+        std::string err;
+        EXPECT_FALSE(PhysicsSceneCompiler::Compile(root, &compiled, &err));
+        EXPECT_NE(err.find("Cyclic mimic_joint"), std::string::npos) << err;
+        master->SetMimicJoint("");
+    }
+    {
+        // Non-1-DoF mimic target rejected.
+        master->SetJointType(JointType::Ball);
+        follower->SetMimicJoint("moving_jaw_joint");
+        CompiledPhysicsScene compiled;
+        std::string err;
+        EXPECT_FALSE(PhysicsSceneCompiler::Compile(root, &compiled, &err));
+        EXPECT_NE(err.find("1-DoF"), std::string::npos) << err;
+        master->SetJointType(JointType::Prismatic);
+    }
+    {
+        // Invalid mimic_impedance and zero damping ratio in compliance mode rejected by MuJoCo compiler.
+        CompiledPhysicsScene compiled;
+        std::string err;
+        ASSERT_TRUE(PhysicsSceneCompiler::Compile(root, &compiled, &err)) << err;
+        PhysicsSceneSnapshot bad_imp = compiled.snapshot;
+        bad_imp.robots.front().joints[1].mimic_impedance = {0.99f, 0.5f, 0.001f, 0.5f, 2.0f};
+        PhysicsSceneArtifact dummy;
+        EXPECT_FALSE(PhysicsServer::CompileSceneArtifact(
+                PhysicsBackendType::MuJoCoCpu, bad_imp, settings, &dummy, &err));
+        EXPECT_NE(err.find("Invalid constraint"), std::string::npos) << err;
+
+        PhysicsSceneSnapshot bad_ratio = compiled.snapshot;
+        bad_ratio.robots.front().joints[1].mimic_damping_ratio = 0.0;
+        EXPECT_FALSE(PhysicsServer::CompileSceneArtifact(
+                PhysicsBackendType::MuJoCoCpu, bad_ratio, settings, &dummy, &err));
+        EXPECT_NE(err.find("Invalid constraint"), std::string::npos) << err;
+
+        PhysicsSceneSnapshot bad_ref = compiled.snapshot;
+        bad_ref.robots.front().joints[0].joint_reference_position =
+                std::numeric_limits<RealType>::quiet_NaN();
+        EXPECT_FALSE(PhysicsServer::CompileSceneArtifact(
+                PhysicsBackendType::MuJoCoCpu, bad_ref, settings, &dummy, &err));
+        EXPECT_NE(err.find("joint_reference_position"), std::string::npos) << err;
+    }
+
+    Object::Delete(root);
+}
+
+TEST(TestPhysicsServer, mujoco_loose_static_collision_preserves_stable_names_and_dedups) {
+    using namespace gobot;
+
+    auto* root = Object::New<Node3D>();
+    root->SetName("Workstation");
+
+    auto* box_body = Object::New<RigidBody3D>();
+    box_body->SetName("parcel_0");
+    box_body->SetPosition({0.0, 0.0, 0.11});
+    box_body->SetHasInertial(true);
+    box_body->SetMass(1.0);
+    box_body->SetInertiaDiagonal({0.01, 0.01, 0.01});
+    auto* box_col = Object::New<CollisionShape3D>();
+    box_col->SetName("parcel_geom");
+    auto parcel_box = MakeRef<BoxShape3D>();
+    parcel_box->SetSize({0.2, 0.2, 0.2});
+    box_col->SetShape(parcel_box);
+    box_body->AddChild(box_col);
+    root->AddChild(box_body);
+
+    auto add_loose = [&](const std::string& parent_name,
+                         const std::string& shape_name,
+                         const Vector3& pos) {
+        auto* parent = Object::New<Node3D>();
+        parent->SetName(parent_name);
+        parent->SetPosition(pos);
+        auto* col = Object::New<CollisionShape3D>();
+        col->SetName(shape_name);
+        auto shape = MakeRef<BoxShape3D>();
+        shape->SetSize({1.0, 1.0, 0.1});
+        col->SetShape(shape);
+        parent->AddChild(col);
+        root->AddChild(parent);
+        return col;
+    };
+
+    // 1. Named pickup table top right under parcel_0.
+    add_loose("PickupTable", "pickup_table_top", {0.0, 0.0, -0.05});
+    // 2. Name with special characters (sanitized).
+    add_loose("Pallet", "pallet-deck-0", {2.0, 0.0, -0.05});
+    // 3. Duplicate loose name under a different parent (deterministically deduped to _2).
+    add_loose("DropTable", "pickup_table_top", {4.0, 0.0, -0.05});
+    // 4. Loose name colliding with a robot geom name (`parcel_0_parcel_geom` -> deduped to _2).
+    add_loose("CollisionCheck", "parcel_0_parcel_geom", {6.0, 0.0, -0.05});
+
+    CompiledPhysicsScene compiled;
+    std::string compile_err;
+    ASSERT_TRUE(PhysicsSceneCompiler::Compile(root, &compiled, &compile_err)) << compile_err;
+    ASSERT_EQ(compiled.snapshot.loose_collision_shapes.size(), 4);
+    const std::uint64_t expected_table_stable_id =
+            compiled.snapshot.loose_collision_shapes[0].stable_id;
+
+    PhysicsServer physics_server;
+    PhysicsWorldSettings settings;
+    settings.gravity = {0.0, 0.0, -9.81};
+    settings.fixed_time_step = 0.002;
+    Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, settings);
+    ASSERT_TRUE(world->Build(compiled.snapshot)) << world->GetLastError();
+
+    const PhysicsSceneArtifact* artifact = world->GetSceneArtifact();
+    ASSERT_NE(artifact, nullptr);
+    EXPECT_NE(artifact->content.find("name=\"pickup_table_top\""), std::string::npos) << artifact->content;
+    EXPECT_NE(artifact->content.find("name=\"pallet_deck_0\""), std::string::npos) << artifact->content;
+    EXPECT_NE(artifact->content.find("name=\"pickup_table_top_2\""), std::string::npos) << artifact->content;
+    EXPECT_NE(artifact->content.find("name=\"parcel_0_parcel_geom_2\""), std::string::npos) << artifact->content;
+
+    // Step until parcel_0 contacts pickup_table_top and verify contact binding reports preserved name + stable_id.
+    bool saw_pickup_contact = false;
+    for (int step = 0; step < 50; ++step) {
+        ASSERT_TRUE(world->Step(0.002).completed);
+        for (const PhysicsContactState& c : world->GetSceneState().contacts) {
+            if (c.robot_name == "parcel_0" && c.other_robot_name.empty()) {
+                if (c.other_shape_name == "pickup_table_top" &&
+                    c.other_shape_stable_id == expected_table_stable_id) {
+                    saw_pickup_contact = true;
+                }
+            }
+        }
+        if (saw_pickup_contact) {
+            break;
+        }
+    }
+    EXPECT_TRUE(saw_pickup_contact);
+
+    Object::Delete(root);
+}
+#endif

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "gobot/core/config/project_setting.hpp"
+#include "gobot/core/constraint_impedance.hpp"
 #include "robot_import_meshes.hpp"
 #include "gobot/core/registration.hpp"
 #include "gobot/core/string_utils.hpp"
@@ -777,8 +778,204 @@ SceneState::NodeData MakeBodyLinkNode(const mjModel* model,
     AddProperty(node_data, "inertia_orientation", ToQuaternionWxyz(model->body_iquat + 4 * body_id));
     AddProperty(node_data, "inertia_diagonal", ToVector3(model->body_inertia + 3 * body_id));
     AddProperty(node_data, "inertia_off_diagonal", Vector3{0.0, 0.0, 0.0});
+    if (model->body_gravcomp != nullptr && model->body_gravcomp[body_id] > 0.0) {
+        AddProperty(node_data, "gravity_compensation", static_cast<RealType>(model->body_gravcomp[body_id]));
+    }
     AddProperty(node_data, "role", LinkRole::Physical);
     return node_data;
+}
+
+struct JointMimicImport {
+    int master_id{-1};
+    std::string master_joint;
+    RealType multiplier{1.0};
+    RealType offset{0.0};
+    RealType stiffness{0.0};
+    RealType damping{0.0};
+    RealType compliance{0.0};
+    RealType damping_ratio{1.0};
+    std::vector<RealType> impedance{0.9, 0.95, 0.001, 0.5, 2.0};
+};
+
+std::string ResolveMuJoCoJointName(const mjModel* model, int joint_id) {
+    if (model == nullptr || joint_id < 0 || joint_id >= model->njnt) {
+        return fmt::format("joint_{}", joint_id);
+    }
+    const int body_id = model->jnt_bodyid[joint_id];
+    const std::string child_link = GetMuJoCoName(
+            model, mjOBJ_BODY, body_id, fmt::format("body_{}", body_id));
+    return GetMuJoCoName(model, mjOBJ_JOINT, joint_id, fmt::format("{}_joint", child_link));
+}
+
+bool ExtractJointMimicEqualities(const mjModel* model,
+                                 std::unordered_map<int, JointMimicImport>* out_mimics,
+                                 std::string* error) {
+    if (out_mimics == nullptr) {
+        return false;
+    }
+    out_mimics->clear();
+    if (model == nullptr) {
+        return true;
+    }
+    for (int eq_id = 0; eq_id < model->neq; ++eq_id) {
+        if (model->eq_type[eq_id] != mjEQ_JOINT) {
+            continue;
+        }
+        if (model->eq_active0 != nullptr && model->eq_active0[eq_id] == 0) {
+            continue;
+        }
+        const std::string eq_name = GetMuJoCoName(
+                model, mjOBJ_EQUALITY, eq_id, fmt::format("equality_{}", eq_id));
+        const int follower_id = model->eq_obj1id[eq_id];
+        const int master_id = model->eq_obj2id[eq_id];
+        if (follower_id < 0 || follower_id >= model->njnt) {
+            if (error != nullptr) {
+                *error = fmt::format(
+                        "Unsupported MJCF joint equality '{}': invalid follower joint id {}.",
+                        eq_name, follower_id);
+            }
+            return false;
+        }
+        const std::string follower_name = ResolveMuJoCoJointName(model, follower_id);
+        if (master_id < 0) {
+            if (error != nullptr) {
+                *error = fmt::format(
+                        "Unsupported MJCF joint equality '{}' on joint '{}': single-joint lock equalities without joint2 cannot be converted to linear mimic_joint.",
+                        eq_name, follower_name);
+            }
+            return false;
+        }
+        if (master_id >= model->njnt || follower_id == master_id) {
+            if (error != nullptr) {
+                *error = fmt::format(
+                        "Unsupported MJCF joint equality '{}': invalid master joint id {} for follower '{}'.",
+                        eq_name, master_id, follower_name);
+            }
+            return false;
+        }
+        const std::string master_name = ResolveMuJoCoJointName(model, master_id);
+        const int t1 = model->jnt_type[follower_id];
+        const int t2 = model->jnt_type[master_id];
+        if ((t1 != mjJNT_HINGE && t1 != mjJNT_SLIDE) ||
+            (t2 != mjJNT_HINGE && t2 != mjJNT_SLIDE)) {
+            if (error != nullptr) {
+                *error = fmt::format(
+                        "Unsupported MJCF joint equality '{}' ({} -> {}): only 1-DoF hinge/slide joints are supported.",
+                        eq_name, follower_name, master_name);
+            }
+            return false;
+        }
+        if (out_mimics->contains(follower_id)) {
+            if (error != nullptr) {
+                *error = fmt::format(
+                        "Unsupported MJCF joint equality '{}': multiple active joint equalities target follower joint '{}'.",
+                        eq_name, follower_name);
+            }
+            return false;
+        }
+        const mjtNum* poly = model->eq_data + mjNEQDATA * eq_id;
+        for (int idx = 0; idx < 5; ++idx) {
+            if (!std::isfinite(poly[idx])) {
+                if (error != nullptr) {
+                    *error = fmt::format(
+                            "Unsupported MJCF joint equality '{}' ({} -> {}): non-finite polycoef term at index {}.",
+                            eq_name, follower_name, master_name, idx);
+                }
+                return false;
+            }
+        }
+        if (std::abs(poly[2]) > 1e-12 || std::abs(poly[3]) > 1e-12 || std::abs(poly[4]) > 1e-12) {
+            if (error != nullptr) {
+                *error = fmt::format(
+                        "Unsupported nonlinear MJCF joint equality '{}' ({} -> {}): polycoef=[{}, {}, {}, {}, {}] has non-zero quadratic/cubic/quartic terms; linear mimic_joint cannot preserve nonlinear couplings.",
+                        eq_name, follower_name, master_name,
+                        poly[0], poly[1], poly[2], poly[3], poly[4]);
+            }
+            return false;
+        }
+        const mjtNum* solref = model->eq_solref + mjNREF * eq_id;
+        if (!std::isfinite(solref[0]) || !std::isfinite(solref[1])) {
+            if (error != nullptr) {
+                *error = fmt::format(
+                        "Unsupported MJCF joint equality '{}' ({} -> {}): non-finite solref.",
+                        eq_name, follower_name, master_name);
+            }
+            return false;
+        }
+        JointMimicImport mimic;
+        if (solref[0] > 0.0 && solref[1] > 0.0) {
+            mimic.stiffness = static_cast<RealType>(0.0);
+            mimic.damping = static_cast<RealType>(0.0);
+            mimic.compliance = static_cast<RealType>(solref[0] * solref[0]);
+            mimic.damping_ratio = static_cast<RealType>(solref[1]);
+        } else if (solref[0] <= 0.0 && solref[1] <= 0.0 && (solref[0] < 0.0 || solref[1] < 0.0)) {
+            mimic.stiffness = static_cast<RealType>(-solref[0]);
+            mimic.damping = static_cast<RealType>(-solref[1]);
+            mimic.compliance = static_cast<RealType>(0.0);
+            mimic.damping_ratio = static_cast<RealType>(1.0);
+        } else {
+            if (error != nullptr) {
+                *error = fmt::format(
+                        "Unsupported MJCF joint equality '{}' ({} -> {}): solref=[{}, {}] must be either positive (timeconst, dampratio) or direct non-positive (-stiffness, -damping) with at least one negative term.",
+                        eq_name, follower_name, master_name, solref[0], solref[1]);
+            }
+            return false;
+        }
+        const mjtNum* solimp = model->eq_solimp + mjNIMP * eq_id;
+        mimic.impedance.assign(mjNIMP, static_cast<RealType>(0.0));
+        for (int idx = 0; idx < mjNIMP; ++idx) {
+            mimic.impedance[static_cast<std::size_t>(idx)] = static_cast<RealType>(solimp[idx]);
+        }
+        if (!IsValidConstraintImpedance(mimic.impedance)) {
+            if (error != nullptr) {
+                *error = fmt::format(
+                        "Unsupported MJCF joint equality '{}' ({} -> {}): solimp=[{}, {}, {}, {}, {}] violates constraint impedance bounds.",
+                        eq_name, follower_name, master_name,
+                        solimp[0], solimp[1], solimp[2], solimp[3], solimp[4]);
+            }
+            return false;
+        }
+        const int qadr1 = model->jnt_qposadr[follower_id];
+        const int qadr2 = model->jnt_qposadr[master_id];
+        const double ref1 = (qadr1 >= 0 && qadr1 < model->nq) ? model->qpos0[qadr1] : 0.0;
+        const double ref2 = (qadr2 >= 0 && qadr2 < model->nq) ? model->qpos0[qadr2] : 0.0;
+        const double abs_offset = poly[0] + ref1 - poly[1] * ref2;
+        if (!std::isfinite(abs_offset)) {
+            if (error != nullptr) {
+                *error = fmt::format(
+                        "Unsupported MJCF joint equality '{}' ({} -> {}): non-finite reference-compensated offset.",
+                        eq_name, follower_name, master_name);
+            }
+            return false;
+        }
+        mimic.master_id = master_id;
+        mimic.master_joint = master_name;
+        mimic.multiplier = static_cast<RealType>(poly[1]);
+        mimic.offset = static_cast<RealType>(abs_offset);
+        out_mimics->emplace(follower_id, std::move(mimic));
+    }
+
+    // Reject cyclic active joint equality chains (e.g. j1 -> j2 -> j1).
+    for (const auto& [follower_id, mimic] : *out_mimics) {
+        std::unordered_set<int> visited{follower_id};
+        int cursor = mimic.master_id;
+        while (true) {
+            if (!visited.insert(cursor).second) {
+                if (error != nullptr) {
+                    *error = fmt::format(
+                            "Unsupported cyclic MJCF joint equality chain involving '{}'.",
+                            ResolveMuJoCoJointName(model, follower_id));
+                }
+                return false;
+            }
+            const auto next_it = out_mimics->find(cursor);
+            if (next_it == out_mimics->end()) {
+                break;
+            }
+            cursor = next_it->second.master_id;
+        }
+    }
+    return true;
 }
 
 JointType ToGobotJointType(int mujoco_joint_type) {
@@ -852,14 +1049,20 @@ SceneState::NodeData MakeBodyJointNode(const mjModel* model,
     const mjtNum* limit_impedance = model->jnt_solimp + 5 * joint_id;
     AddProperty(node_data, "limit_impedance", std::vector<RealType>(limit_impedance, limit_impedance + 5));
     RealType initial_joint_position = 0.0;
+    RealType reference_joint_position = 0.0;
     if (model->jnt_type[joint_id] == mjJNT_HINGE || model->jnt_type[joint_id] == mjJNT_SLIDE) {
         const int qpos_address = model->jnt_qposadr[joint_id];
         if (qpos_address >= 0 && qpos_address < model->nq) {
             initial_joint_position = static_cast<RealType>(data->qpos[qpos_address]);
+            reference_joint_position = static_cast<RealType>(data->qpos[qpos_address]);
         }
     }
     AddProperty(node_data, "joint_position", initial_joint_position);
     AddProperty(node_data, "initial_position", initial_joint_position);
+    if (reference_joint_position != static_cast<RealType>(0.0)) {
+        AddProperty(node_data, "joint_reference_position", reference_joint_position);
+        AddProperty(node_data, "motion_reference_position", reference_joint_position);
+    }
     (void)dof_address;
     return node_data;
 }
@@ -1097,14 +1300,19 @@ bool ResourceFormatLoaderMJCF::IsMuJoCoAvailable() {
 Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
                                              const std::string& original_path,
                                              CacheMode cache_mode) {
+    last_error_.clear();
     const std::string input_path = ResolveInputPath(path);
     const std::string xml = ReadTextFile(input_path);
     if (xml.empty() || !LooksLikeMJCF(xml)) {
+        last_error_ = fmt::format("File '{}' is empty or is not a valid MJCF document.", path);
         return {};
     }
 
 #ifndef GOBOT_HAS_MUJOCO
-    LOG_ERROR("MuJoCo support is disabled. Reconfigure with -DGOB_BUILD_MUJOCO=ON to load MJCF file {}.", path);
+    last_error_ = fmt::format(
+            "MuJoCo support is disabled. Reconfigure with -DGOB_BUILD_MUJOCO=ON to load MJCF file {}.",
+            path);
+    LOG_ERROR("{}", last_error_);
     return {};
 #else
     char error[kMuJoCoErrorBufferSize] = {};
@@ -1112,7 +1320,8 @@ Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
             mj_parseXML(input_path.c_str(), nullptr, error, sizeof(error)),
             mj_deleteSpec);
     if (!spec) {
-        LOG_ERROR("MuJoCo failed to parse MJCF '{}': {}.", path, error);
+        last_error_ = fmt::format("MuJoCo failed to parse MJCF '{}': {}.", path, error);
+        LOG_ERROR("{}", last_error_);
         return {};
     }
 
@@ -1121,13 +1330,24 @@ Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
     std::unique_ptr<mjModel, decltype(&mj_deleteModel)> model(mj_compile(spec.get(), nullptr), mj_deleteModel);
     if (!model) {
         const char* compile_error = mjs_getError(spec.get());
-        LOG_ERROR("MuJoCo failed to compile MJCF '{}': {}.", path, compile_error != nullptr ? compile_error : "unknown error");
+        last_error_ = fmt::format("MuJoCo failed to compile MJCF '{}': {}.",
+                                  path, compile_error != nullptr ? compile_error : "unknown error");
+        LOG_ERROR("{}", last_error_);
+        return {};
+    }
+
+    std::unordered_map<int, JointMimicImport> joint_mimics;
+    std::string mimic_error;
+    if (!ExtractJointMimicEqualities(model.get(), &joint_mimics, &mimic_error)) {
+        last_error_ = fmt::format("MJCF '{}': {}", path, mimic_error);
+        LOG_ERROR("{}", last_error_);
         return {};
     }
 
     std::unique_ptr<mjData, decltype(&mj_deleteData)> data(mj_makeData(model.get()), mj_deleteData);
     if (!data) {
-        LOG_ERROR("MuJoCo failed to allocate data while importing MJCF '{}'.", path);
+        last_error_ = fmt::format("MuJoCo failed to allocate data while importing MJCF '{}'.", path);
+        LOG_ERROR("{}", last_error_);
         return {};
     }
     mj_forward(model.get(), data.get());
@@ -1204,10 +1424,23 @@ Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
             const int joint_id = model->body_jntadr[body_id] + joint_offset;
             const Affine3 joint_world_transform = GetJointWorldTransform(model.get(), data.get(), joint_id, body_id);
             const Affine3 joint_local_transform = joint_parent_world_transform.inverse() * joint_world_transform;
-            joint_nodes.emplace(joint_id,
-                                MakeBodyJointNode(model.get(), joint_id, parent_link_index, parent_link, child_link,
-                                                  joint_local_transform,
-                                                  data.get()));
+            auto [it, inserted] = joint_nodes.emplace(
+                    joint_id,
+                    MakeBodyJointNode(model.get(), joint_id, parent_link_index, parent_link, child_link,
+                                      joint_local_transform,
+                                      data.get()));
+            if (inserted) {
+                if (const auto mimic_it = joint_mimics.find(joint_id); mimic_it != joint_mimics.end()) {
+                    AddProperty(it->second, "mimic_joint", mimic_it->second.master_joint);
+                    AddProperty(it->second, "mimic_multiplier", mimic_it->second.multiplier);
+                    AddProperty(it->second, "mimic_offset", mimic_it->second.offset);
+                    AddProperty(it->second, "mimic_stiffness", mimic_it->second.stiffness);
+                    AddProperty(it->second, "mimic_damping", mimic_it->second.damping);
+                    AddProperty(it->second, "mimic_compliance", mimic_it->second.compliance);
+                    AddProperty(it->second, "mimic_damping_ratio", mimic_it->second.damping_ratio);
+                    AddProperty(it->second, "mimic_impedance", mimic_it->second.impedance);
+                }
+            }
             joint_parent_world_transform = joint_world_transform;
         }
 
@@ -1288,6 +1521,7 @@ GOBOT_REGISTRATION {
 
     Class_<ResourceFormatLoaderMJCF>("ResourceFormatLoaderMJCF")
             .constructor()(CtorAsRawPtr)
+            .method("get_last_error", &ResourceFormatLoaderMJCF::GetLastError)
             .method("is_mujoco_available", &ResourceFormatLoaderMJCF::IsMuJoCoAvailable);
 
 };
