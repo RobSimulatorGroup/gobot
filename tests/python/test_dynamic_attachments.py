@@ -45,6 +45,13 @@ def test_python_dynamic_attachment_lifecycle_f64_wrench_and_stale_handle():
         assert pool_info["mode"] == "explicit"
         assert pool_info["allocated_weld_slots"] == 1
         assert pool_info["allocated_connect_slots"] == 1
+        artifact = ctx.compiled_scene_artifact()
+        assert artifact is not None
+        assert set(artifact["dimensions"].keys()) == {
+            "nq", "nv", "nu", "nbody", "njoint", "ngeom", "nsensor", "nhfield"
+        }
+        assert artifact["dynamic_weld_slot_count"] == 1
+        assert artifact["dynamic_connect_slot_count"] == 1
 
         handle = ctx.create_dynamic_attachment(
             {

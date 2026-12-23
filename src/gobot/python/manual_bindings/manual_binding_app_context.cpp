@@ -21,8 +21,6 @@ py::dict SceneArtifactToPython(const PhysicsSceneArtifact& artifact) {
     dimensions["ngeom"] = artifact.ngeom;
     dimensions["nsensor"] = artifact.nsensor;
     dimensions["nhfield"] = artifact.nhfield;
-    dimensions["dynamic_weld_slot_count"] = artifact.dynamic_weld_slot_count;
-    dimensions["dynamic_connect_slot_count"] = artifact.dynamic_connect_slot_count;
 
     py::list robots;
     for (const PhysicsArtifactRobotTopology& robot : artifact.robots) {
@@ -61,6 +59,8 @@ py::dict SceneArtifactToPython(const PhysicsSceneArtifact& artifact) {
     result["robot_names"] = artifact.robot_names;
     result["robot_prefixes"] = artifact.robot_prefixes;
     result["terrain_geom_groups"] = artifact.terrain_geom_groups;
+    result["dynamic_weld_slot_count"] = artifact.dynamic_weld_slot_count;
+    result["dynamic_connect_slot_count"] = artifact.dynamic_connect_slot_count;
     return result;
 }
 
