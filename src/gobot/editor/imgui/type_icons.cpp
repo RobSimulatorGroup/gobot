@@ -73,6 +73,7 @@ const std::unordered_map<std::string_view, EditorIcon>& TypeIconMap() {
             {"Joint3D", JointIcon()},
             {"RigidBody3D", FontIcon(ICON_MDI_CUBE_SEND, kPhysicsColor)},
             {"PhysicsCoupling", FontIcon(ICON_MDI_TRANSIT_CONNECTION_VARIANT, kPhysicsColor)},
+            {"AttachmentPad3D", FontIcon(ICON_MDI_ANCHOR, kPhysicsColor)},
 
             {"Sensor3D", FontIcon(ICON_MDI_RADAR, kSensorColor)},
             {"IMUSensor3D", FontIcon(ICON_MDI_GAUGE, kSensorColor)},

@@ -17,6 +17,8 @@ void RegisterManualApis(py::module_& module) {
     auto deformable_attachment_class =
             py::class_<PyDeformableAttachment3DHandle, PyNodeHandle>(
                     module, "DeformableAttachment3D");
+    auto attachment_pad3d_class =
+            py::class_<PyAttachmentPad3DHandle, PyNode3DHandle>(module, "AttachmentPad3D");
     auto robot3d_class = py::class_<PyRobot3DHandle, PyNode3DHandle>(module, "Robot3D");
     auto link3d_class = py::class_<PyLink3DHandle, PyNode3DHandle>(module, "Link3D");
     auto rigid_body3d_class =
@@ -53,6 +55,7 @@ void RegisterManualApis(py::module_& module) {
     py::implicitly_convertible<PyRobot3DHandle, PyNodeHandle>();
     py::implicitly_convertible<PyPhysicsCouplingHandle, PyNodeHandle>();
     py::implicitly_convertible<PyDeformableAttachment3DHandle, PyNodeHandle>();
+    py::implicitly_convertible<PyAttachmentPad3DHandle, PyNodeHandle>();
     py::implicitly_convertible<PyLink3DHandle, PyNodeHandle>();
     py::implicitly_convertible<PyRigidBody3DHandle, PyNodeHandle>();
     py::implicitly_convertible<PyJoint3DHandle, PyNodeHandle>();
@@ -84,6 +87,7 @@ void RegisterManualApis(py::module_& module) {
                                         terrain_height_sensor3d_class,
                                         height_scanner3d_class,
                                         mesh_instance_class);
+    RegisterManualAttachmentPadBindings(attachment_pad3d_class);
     RegisterManualIpcSceneBindings(tetrahedral_mesh_class,
                                    surface_mesh_class,
                                    tactile_sensor_config_class,

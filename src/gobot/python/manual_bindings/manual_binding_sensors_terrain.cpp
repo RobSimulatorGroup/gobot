@@ -479,4 +479,160 @@ void RegisterManualTerrainSensorBindings(PyTerrain3DClass& terrain3d_class,
                           });
 }
 
+void RegisterManualAttachmentPadBindings(PyAttachmentPad3DClass& attachment_pad3d_class) {
+    attachment_pad3d_class
+            .def_property("enabled",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return handle.ResolveAs<AttachmentPad3D>()->IsEnabled();
+                          },
+                          [](PyAttachmentPad3DHandle& handle, bool value) {
+                              ExecuteSetNodeProperty(handle.ResolveAs<AttachmentPad3D>(), "enabled", Variant(value));
+                          })
+            .def_property("mechanism",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return handle.ResolveAs<AttachmentPad3D>()->GetMechanism();
+                          },
+                          [](PyAttachmentPad3DHandle& handle, AttachmentPadMechanism value) {
+                              ExecuteSetNodeProperty(handle.ResolveAs<AttachmentPad3D>(), "mechanism", Variant(value));
+                          })
+            .def_property("constraint_type",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return handle.ResolveAs<AttachmentPad3D>()->GetConstraintType();
+                          },
+                          [](PyAttachmentPad3DHandle& handle, AttachmentPadConstraintType value) {
+                              ExecuteSetNodeProperty(
+                                      handle.ResolveAs<AttachmentPad3D>(), "constraint_type", Variant(value));
+                          })
+            .def_property("pad_normal",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return Vector3ToPython(handle.ResolveAs<AttachmentPad3D>()->GetPadNormal());
+                          },
+                          [](PyAttachmentPad3DHandle& handle, const py::handle& value) {
+                              ExecuteSetNodeProperty(
+                                      handle.ResolveAs<AttachmentPad3D>(), "pad_normal", Variant(PythonToVector3(value)));
+                          })
+            .def_property("pad_radius",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return handle.ResolveAs<AttachmentPad3D>()->GetPadRadius();
+                          },
+                          [](PyAttachmentPad3DHandle& handle, RealType value) {
+                              ExecuteSetNodeProperty(handle.ResolveAs<AttachmentPad3D>(), "pad_radius", Variant(value));
+                          })
+            .def_property("contact_point_offsets",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return Vector3ListToPython(
+                                      handle.ResolveAs<AttachmentPad3D>()->GetContactPointOffsets());
+                          },
+                          [](PyAttachmentPad3DHandle& handle, const py::handle& value) {
+                              ExecuteSetNodeProperty(
+                                      handle.ResolveAs<AttachmentPad3D>(),
+                                      "contact_point_offsets",
+                                      Variant(PythonToVector3List(value)));
+                          })
+            .def_property("engagement_distance",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return handle.ResolveAs<AttachmentPad3D>()->GetEngagementDistance();
+                          },
+                          [](PyAttachmentPad3DHandle& handle, RealType value) {
+                              ExecuteSetNodeProperty(
+                                      handle.ResolveAs<AttachmentPad3D>(), "engagement_distance", Variant(value));
+                          })
+            .def_property("max_alignment_angle_deg",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return handle.ResolveAs<AttachmentPad3D>()->GetMaxAlignmentAngleDeg();
+                          },
+                          [](PyAttachmentPad3DHandle& handle, RealType value) {
+                              ExecuteSetNodeProperty(
+                                      handle.ResolveAs<AttachmentPad3D>(), "max_alignment_angle_deg", Variant(value));
+                          })
+            .def_property("min_engaged_points",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return handle.ResolveAs<AttachmentPad3D>()->GetMinEngagedPoints();
+                          },
+                          [](PyAttachmentPad3DHandle& handle, std::uint32_t value) {
+                              ExecuteSetNodeProperty(
+                                      handle.ResolveAs<AttachmentPad3D>(), "min_engaged_points", Variant(value));
+                          })
+            .def_property("max_normal_tension_n",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return handle.ResolveAs<AttachmentPad3D>()->GetMaxNormalTensionN();
+                          },
+                          [](PyAttachmentPad3DHandle& handle, RealType value) {
+                              ExecuteSetNodeProperty(
+                                      handle.ResolveAs<AttachmentPad3D>(), "max_normal_tension_n", Variant(value));
+                          })
+            .def_property("max_tangential_shear_n",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return handle.ResolveAs<AttachmentPad3D>()->GetMaxTangentialShearN();
+                          },
+                          [](PyAttachmentPad3DHandle& handle, RealType value) {
+                              ExecuteSetNodeProperty(
+                                      handle.ResolveAs<AttachmentPad3D>(), "max_tangential_shear_n", Variant(value));
+                          })
+            .def_property("max_peel_moment_nm",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return handle.ResolveAs<AttachmentPad3D>()->GetMaxPeelMomentNm();
+                          },
+                          [](PyAttachmentPad3DHandle& handle, RealType value) {
+                              ExecuteSetNodeProperty(
+                                      handle.ResolveAs<AttachmentPad3D>(), "max_peel_moment_nm", Variant(value));
+                          })
+            .def_property("max_twist_moment_nm",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return handle.ResolveAs<AttachmentPad3D>()->GetMaxTwistMomentNm();
+                          },
+                          [](PyAttachmentPad3DHandle& handle, RealType value) {
+                              ExecuteSetNodeProperty(
+                                      handle.ResolveAs<AttachmentPad3D>(), "max_twist_moment_nm", Variant(value));
+                          })
+            .def_property("overload_break_time_s",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return handle.ResolveAs<AttachmentPad3D>()->GetOverloadBreakTimeS();
+                          },
+                          [](PyAttachmentPad3DHandle& handle, RealType value) {
+                              ExecuteSetNodeProperty(
+                                      handle.ResolveAs<AttachmentPad3D>(), "overload_break_time_s", Variant(value));
+                          })
+            .def_property("constraint_time_constant",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return handle.ResolveAs<AttachmentPad3D>()->GetConstraintTimeConstant();
+                          },
+                          [](PyAttachmentPad3DHandle& handle, RealType value) {
+                              ExecuteSetNodeProperty(
+                                      handle.ResolveAs<AttachmentPad3D>(), "constraint_time_constant", Variant(value));
+                          })
+            .def_property("constraint_damping_ratio",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return handle.ResolveAs<AttachmentPad3D>()->GetConstraintDampingRatio();
+                          },
+                          [](PyAttachmentPad3DHandle& handle, RealType value) {
+                              ExecuteSetNodeProperty(
+                                      handle.ResolveAs<AttachmentPad3D>(), "constraint_damping_ratio", Variant(value));
+                          })
+            .def_property("constraint_impedance",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return handle.ResolveAs<AttachmentPad3D>()->GetConstraintImpedance();
+                          },
+                          [](PyAttachmentPad3DHandle& handle, const std::vector<RealType>& value) {
+                              ExecuteSetNodeProperty(
+                                      handle.ResolveAs<AttachmentPad3D>(), "constraint_impedance", Variant(value));
+                          })
+            .def_property("constraint_torque_scale",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return handle.ResolveAs<AttachmentPad3D>()->GetConstraintTorqueScale();
+                          },
+                          [](PyAttachmentPad3DHandle& handle, RealType value) {
+                              ExecuteSetNodeProperty(
+                                      handle.ResolveAs<AttachmentPad3D>(), "constraint_torque_scale", Variant(value));
+                          })
+            .def_property("visualize_debug",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return handle.ResolveAs<AttachmentPad3D>()->ShouldVisualizeDebug();
+                          },
+                          [](PyAttachmentPad3DHandle& handle, bool value) {
+                              ExecuteSetNodeProperty(
+                                      handle.ResolveAs<AttachmentPad3D>(), "visualize_debug", Variant(value));
+                          });
+}
+
 } // namespace gobot::python

@@ -4,6 +4,7 @@
 #include <memory>
 
 #include <gobot/rendering/render_server.hpp>
+#include <gobot/scene/attachment_pad_3d.hpp>
 #include <gobot/scene/deformable_attachment_3d.hpp>
 #include <gobot/scene/deformable_body_3d.hpp>
 #include <gobot/scene/joint_3d.hpp>
@@ -40,6 +41,7 @@ TEST(TestNodeCreationRegistry, built_in_entries_keep_node_inheritance_shape) {
     const auto* node_3d = FindEntry("Node3D");
     const auto* physics_coupling = FindEntry("PhysicsCoupling");
     const auto* deformable_attachment = FindEntry("DeformableAttachment3D");
+    const auto* attachment_pad = FindEntry("AttachmentPad3D");
     const auto* collision_shape = FindEntry("CollisionShape3D");
     const auto* terrain = FindEntry("Terrain3D");
     const auto* robot = FindEntry("Robot3D");
@@ -70,6 +72,7 @@ TEST(TestNodeCreationRegistry, built_in_entries_keep_node_inheritance_shape) {
     ASSERT_NE(node_3d, nullptr);
     ASSERT_NE(physics_coupling, nullptr);
     ASSERT_NE(deformable_attachment, nullptr);
+    ASSERT_NE(attachment_pad, nullptr);
     ASSERT_NE(collision_shape, nullptr);
     ASSERT_NE(terrain, nullptr);
     ASSERT_NE(robot, nullptr);
@@ -100,6 +103,7 @@ TEST(TestNodeCreationRegistry, built_in_entries_keep_node_inheritance_shape) {
     EXPECT_EQ(node_3d->parent_id, "Node");
     EXPECT_EQ(physics_coupling->parent_id, "Node");
     EXPECT_EQ(deformable_attachment->parent_id, "Node");
+    EXPECT_EQ(attachment_pad->parent_id, "Node3D");
     EXPECT_EQ(collision_shape->parent_id, "Node3D");
     EXPECT_EQ(terrain->parent_id, "Node3D");
     EXPECT_EQ(robot->parent_id, "Node3D");

@@ -2,6 +2,9 @@
 
 from ._core import (
     AngularMomentumSensor3D,
+    AttachmentPad3D,
+    AttachmentPadConstraintType,
+    AttachmentPadMechanism,
     CollisionShape3D,
     ContactSensor3D,
     DeformableBody3D,
@@ -45,6 +48,9 @@ from .scene_helpers import create_cartpole_scene, save_cartpole_scene
 
 __all__ = [
     "AngularMomentumSensor3D",
+    "AttachmentPad3D",
+    "AttachmentPadConstraintType",
+    "AttachmentPadMechanism",
     "CollisionShape3D",
     "ContactSensor3D",
     "DeformableBody3D",

@@ -1,6 +1,9 @@
 from ._core import (
     AngularMomentumSensor3D as AngularMomentumSensor3D,
     AppContext as AppContext,
+    AttachmentPad3D as AttachmentPad3D,
+    AttachmentPadConstraintType as AttachmentPadConstraintType,
+    AttachmentPadMechanism as AttachmentPadMechanism,
     CollisionShape3D as CollisionShape3D,
     ContactSensor3D as ContactSensor3D,
     DeformableAttachment3D as DeformableAttachment3D,

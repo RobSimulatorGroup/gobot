@@ -104,6 +104,16 @@ class NodeScript:
             .value("Yaw", RayAlignmentMode::Yaw)
             .export_values();
 
+    py::enum_<AttachmentPadMechanism>(module, "AttachmentPadMechanism")
+            .value("Vacuum", AttachmentPadMechanism::Vacuum)
+            .value("Magnetic", AttachmentPadMechanism::Magnetic)
+            .export_values();
+
+    py::enum_<AttachmentPadConstraintType>(module, "AttachmentPadConstraintType")
+            .value("Weld", AttachmentPadConstraintType::Weld)
+            .value("Connect", AttachmentPadConstraintType::Connect)
+            .export_values();
+
     py::class_<Input>(module, "Input")
             .def_property_readonly("has_control_focus", &Input::HasControlFocus)
             .def("is_key_pressed", &Input::IsKeyPressedByName, py::arg("key_name"))

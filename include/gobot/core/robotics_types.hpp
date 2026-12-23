@@ -54,4 +54,14 @@ enum class RayAlignmentMode {
     Yaw,
 };
 
+enum class AttachmentPadMechanism {
+    Vacuum,
+    Magnetic,
+};
+
+enum class AttachmentPadConstraintType {
+    Weld,
+    Connect,
+};
+
 } // namespace gobot
