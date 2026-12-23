@@ -471,6 +471,49 @@ int main(void) {
     CHECK(gobot_collision_distance(c_solver, c_sph, &tf_reflect, c_box, &tf_b, NULL, &dres) ==
               GOBOT_STATUS_INVALID_ARGUMENT,
           "C11 reflection transform must be rejected");
+
+    /* Pure C11 pre-allocated broad-phase workspace (v1.3 / M1.5). */
+    gobot_collision_broad_phase_workspace_t* bp_ws = NULL;
+    CHECK(gobot_collision_broad_phase_workspace_create(0ULL, &bp_ws) ==
+                  GOBOT_STATUS_INVALID_ARGUMENT &&
+              bp_ws == NULL,
+          "C11 broad-phase workspace max_shapes=0 must fail");
+    CHECK(gobot_collision_broad_phase_workspace_create(
+              (uint64_t)GOBOT_COLLISION_MAX_BROAD_PHASE_SHAPES + 1ULL, &bp_ws) ==
+                  GOBOT_STATUS_CAPACITY_EXCEEDED &&
+              bp_ws == NULL,
+          "C11 broad-phase workspace above hard max must fail");
+    CHECK(gobot_collision_broad_phase_workspace_create(4ULL, &bp_ws) == GOBOT_STATUS_OK &&
+              bp_ws != NULL,
+          "C11 broad-phase workspace create");
+    uint64_t bp_cap = 0ULL;
+    CHECK(gobot_collision_broad_phase_workspace_capacity(bp_ws, &bp_cap) == GOBOT_STATUS_OK &&
+              bp_cap == 4ULL,
+          "C11 broad-phase workspace capacity");
+    const gobot_collision_shape_t* bp_shapes[2] = {c_sph, c_box};
+    const gobot_transform_t bp_tfs[2] = {tf_a, tf_b};
+    const gobot_collision_pair_index_t bp_pairs[1] = {{0U, 1U}};
+    gobot_collision_broad_phase_result_t bp_out[1] = {GOBOT_COLLISION_BROAD_PHASE_RESULT_INIT};
+    gobot_collision_broad_phase_result_t bp_ref = GOBOT_COLLISION_BROAD_PHASE_RESULT_INIT;
+    CHECK(gobot_collision_broad_phase_lower_bound(c_sph, &tf_a, c_box, &tf_b, &bp_ref) ==
+              GOBOT_STATUS_OK,
+          "C11 broad-phase single ref");
+    CHECK(gobot_collision_broad_phase_batch_with_workspace(
+              bp_ws, bp_shapes, bp_tfs, 2ULL, bp_pairs, 1ULL, bp_out) == GOBOT_STATUS_OK,
+          "C11 broad-phase batch with workspace");
+    CHECK(bp_out[0].is_valid_pair == bp_ref.is_valid_pair &&
+              bp_out[0].lower_bound_m == bp_ref.lower_bound_m,
+          "C11 workspace broad-phase must bit-match single lower bound");
+    /* Untouched out_results on capacity error. */
+    bp_out[0].lower_bound_m = 42.25;
+    CHECK(gobot_collision_broad_phase_batch_with_workspace(
+              bp_ws, bp_shapes, bp_tfs, 5ULL, bp_pairs, 1ULL, bp_out) ==
+              GOBOT_STATUS_CAPACITY_EXCEEDED,
+          "C11 workspace broad-phase must reject num_shapes > capacity");
+    CHECK(bp_out[0].lower_bound_m == 42.25,
+          "C11 workspace broad-phase must leave out_results untouched on error");
+    gobot_collision_broad_phase_workspace_destroy(bp_ws);
+
     gobot_collision_solver_destroy(c_solver);
     gobot_collision_shape_destroy(c_box);
     gobot_collision_shape_destroy(c_sph);

@@ -49,6 +49,13 @@
 #include <memory>
 #include <vector>
 
+#if defined(__SSE2__) && !defined(GOBOT_CONTROL_DISABLE_SIMD)
+#define GOBOT_CONTROL_USE_SSE2 1
+#include <emmintrin.h>
+#else
+#define GOBOT_CONTROL_USE_SSE2 0
+#endif
+
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-anon-enum-enum-conversion"
@@ -261,6 +268,7 @@ struct gobot_collision_shape_t {
     double param[3] = {0.0, 0.0, 0.0};
     double halfspace_offset = 0.0;
     double swept_sphere_radius = 0.0;
+    double convex_max_abs_coord = 0.0;
     std::vector<double> convex_xs;
     std::vector<double> convex_ys;
     std::vector<double> convex_zs;
@@ -269,6 +277,26 @@ struct gobot_collision_shape_t {
 struct gobot_collision_solver_t {
     rt_coal::GJKSolver gjk;
     gobot_collision_solver_config_t config;
+};
+
+enum class BroadPhaseCachedKind : std::uint8_t {
+    Invalid = 0U,
+    Bounded = 1U,
+    Halfspace = 2U,
+};
+
+struct BroadPhaseCachedShape {
+    /* World bounding-sphere center (Bounded) or world unit normal (Halfspace). */
+    double vec[3] = {0.0, 0.0, 0.0};
+    /* Bounding-sphere radius (Bounded) or world plane offset (Halfspace). */
+    double scalar = 0.0;
+    BroadPhaseCachedKind kind = BroadPhaseCachedKind::Invalid;
+    std::uint8_t pad[7] = {0U, 0U, 0U, 0U, 0U, 0U, 0U};
+};
+
+struct gobot_collision_broad_phase_workspace_t {
+    std::uint64_t capacity = 0ULL;
+    std::vector<BroadPhaseCachedShape> shapes;
 };
 
 namespace {
@@ -294,6 +322,13 @@ gobot_collision_shape_t* WrapShape(gobot_collision_shape_kind_t kind,
     out->convex_xs = std::move(convex_xs);
     out->convex_ys = std::move(convex_ys);
     out->convex_zs = std::move(convex_zs);
+    double max_abs_coord = 0.0;
+    for (std::size_t k = 0; k < out->convex_xs.size(); ++k) {
+        max_abs_coord = std::max(max_abs_coord, std::fabs(out->convex_xs[k]));
+        max_abs_coord = std::max(max_abs_coord, std::fabs(out->convex_ys[k]));
+        max_abs_coord = std::max(max_abs_coord, std::fabs(out->convex_zs[k]));
+    }
+    out->convex_max_abs_coord = max_abs_coord;
 
     if (is_bounded) {
         geom->computeLocalAABB();
@@ -706,6 +741,339 @@ inline bool ComputeBroadPhaseUnchecked(const gobot_collision_shape_t& shape_a,
     return true;
 }
 
+/* Safe coordinate threshold below which `d2 = dx^2 + dy^2 + dz^2 <= 1.2e301 < DBL_MAX`
+ * and bounded-halfspace dot products are mathematically guaranteed finite without
+ * overflow, permitting a single transactional write pass into `out_results`. */
+constexpr double kBroadPhaseSafeSinglePassCoordLimit = 1e150;
+
+inline bool PrecomputeBroadPhaseShapes(
+    const gobot_collision_shape_t* const* shapes,
+    const gobot_transform_t* transforms,
+    std::size_t n_shapes,
+    BroadPhaseCachedShape* out_cache,
+    bool& out_safe_single_pass) noexcept {
+    bool safe_single_pass = true;
+    for (std::size_t i = 0; i < n_shapes; ++i) {
+        const gobot_collision_shape_t& sh = *shapes[i];
+        const gobot_transform_t& tf = transforms[i];
+        BroadPhaseCachedShape& dst = out_cache[i];
+        if (sh.is_bounded) {
+            double c[3];
+            TransformPoint(tf, sh.sphere_center, c);
+            const double r = sh.sphere_radius;
+            if (!Finite3(c) || !std::isfinite(r)) {
+                return false;
+            }
+            dst.vec[0] = c[0];
+            dst.vec[1] = c[1];
+            dst.vec[2] = c[2];
+            dst.scalar = r;
+            dst.kind = BroadPhaseCachedKind::Bounded;
+            if (std::fabs(c[0]) > kBroadPhaseSafeSinglePassCoordLimit ||
+                std::fabs(c[1]) > kBroadPhaseSafeSinglePassCoordLimit ||
+                std::fabs(c[2]) > kBroadPhaseSafeSinglePassCoordLimit ||
+                std::fabs(r) > kBroadPhaseSafeSinglePassCoordLimit) {
+                safe_single_pass = false;
+            }
+        } else if (sh.kind == GOBOT_COLLISION_SHAPE_HALFSPACE) {
+            double n[3];
+            double off = 0.0;
+            if (!ComputeTransformedHalfspaceUnchecked(sh, tf, n, off)) {
+                return false;
+            }
+            dst.vec[0] = n[0];
+            dst.vec[1] = n[1];
+            dst.vec[2] = n[2];
+            dst.scalar = off;
+            dst.kind = BroadPhaseCachedKind::Halfspace;
+            if (std::fabs(n[0]) > 2.0 || std::fabs(n[1]) > 2.0 || std::fabs(n[2]) > 2.0 ||
+                std::fabs(off) > kBroadPhaseSafeSinglePassCoordLimit) {
+                safe_single_pass = false;
+            }
+        } else {
+            dst.vec[0] = 0.0;
+            dst.vec[1] = 0.0;
+            dst.vec[2] = 0.0;
+            dst.scalar = 0.0;
+            dst.kind = BroadPhaseCachedKind::Invalid;
+        }
+    }
+    out_safe_single_pass = safe_single_pass;
+    return true;
+}
+
+inline bool ComputeBroadPhaseFromCache(const BroadPhaseCachedShape& a,
+                                       const BroadPhaseCachedShape& b,
+                                       gobot_collision_broad_phase_result_t* out) noexcept {
+    constexpr std::uint32_t kResSize =
+        static_cast<std::uint32_t>(sizeof(gobot_collision_broad_phase_result_t));
+    if (a.kind == BroadPhaseCachedKind::Bounded && b.kind == BroadPhaseCachedKind::Bounded) {
+        const double dx = b.vec[0] - a.vec[0];
+        const double dy = b.vec[1] - a.vec[1];
+        const double dz = b.vec[2] - a.vec[2];
+        const double d2 = dx * dx + dy * dy + dz * dz;
+        const double center_dist = std::isfinite(d2) ? std::sqrt(d2) : std::hypot(dx, dy, dz);
+        const double lb = center_dist - (a.scalar + b.scalar);
+        if (!std::isfinite(lb)) {
+            return false;
+        }
+        out->struct_size = kResSize;
+        out->is_valid_pair = 1U;
+        out->lower_bound_m = lb;
+        return true;
+    }
+    if (a.kind == BroadPhaseCachedKind::Bounded && b.kind == BroadPhaseCachedKind::Halfspace) {
+        const double lb =
+            b.vec[0] * a.vec[0] + b.vec[1] * a.vec[1] + b.vec[2] * a.vec[2] - b.scalar - a.scalar;
+        if (!std::isfinite(lb)) {
+            return false;
+        }
+        out->struct_size = kResSize;
+        out->is_valid_pair = 1U;
+        out->lower_bound_m = lb;
+        return true;
+    }
+    if (a.kind == BroadPhaseCachedKind::Halfspace && b.kind == BroadPhaseCachedKind::Bounded) {
+        const double lb =
+            a.vec[0] * b.vec[0] + a.vec[1] * b.vec[1] + a.vec[2] * b.vec[2] - a.scalar - b.scalar;
+        if (!std::isfinite(lb)) {
+            return false;
+        }
+        out->struct_size = kResSize;
+        out->is_valid_pair = 1U;
+        out->lower_bound_m = lb;
+        return true;
+    }
+    out->struct_size = kResSize;
+    out->is_valid_pair = 0U;
+    out->lower_bound_m = -std::numeric_limits<double>::infinity();
+    return true;
+}
+
+inline gobot_status_t RunBroadPhaseBatchWithCache(
+    const gobot_collision_shape_t* const* shapes,
+    const gobot_transform_t* transforms,
+    std::size_t n_shapes,
+    const gobot_collision_pair_index_t* pairs,
+    std::size_t n_pairs,
+    BroadPhaseCachedShape* cache,
+    gobot_collision_broad_phase_result_t* out_results) noexcept {
+    bool safe_single_pass = false;
+    if (!PrecomputeBroadPhaseShapes(shapes, transforms, n_shapes, cache, safe_single_pass)) {
+        return GOBOT_STATUS_NUMERICAL_ERROR;
+    }
+    if (safe_single_pass) {
+        for (std::size_t p = 0; p < n_pairs; ++p) {
+            const std::size_t ia = static_cast<std::size_t>(pairs[p].index_a);
+            const std::size_t ib = static_cast<std::size_t>(pairs[p].index_b);
+            (void)ComputeBroadPhaseFromCache(cache[ia], cache[ib], &out_results[p]);
+        }
+        return GOBOT_STATUS_OK;
+    }
+    /* Extreme-magnitude coordinates (> 1e150): two-pass transactional evaluation so
+     * `out_results` stays completely untouched if any pair overflows to Inf/NaN. */
+    gobot_collision_broad_phase_result_t tmp{};
+    for (std::size_t p = 0; p < n_pairs; ++p) {
+        const std::size_t ia = static_cast<std::size_t>(pairs[p].index_a);
+        const std::size_t ib = static_cast<std::size_t>(pairs[p].index_b);
+        if (!ComputeBroadPhaseFromCache(cache[ia], cache[ib], &tmp)) {
+            return GOBOT_STATUS_NUMERICAL_ERROR;
+        }
+    }
+    for (std::size_t p = 0; p < n_pairs; ++p) {
+        const std::size_t ia = static_cast<std::size_t>(pairs[p].index_a);
+        const std::size_t ib = static_cast<std::size_t>(pairs[p].index_b);
+        (void)ComputeBroadPhaseFromCache(cache[ia], cache[ib], &out_results[p]);
+    }
+    return GOBOT_STATUS_OK;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#define GOBOT_COLD_NOINLINE __attribute__((noinline, cold))
+#elif defined(_MSC_VER)
+#define GOBOT_COLD_NOINLINE __declspec(noinline)
+#else
+#define GOBOT_COLD_NOINLINE
+#endif
+
+constexpr double kSafeConvexDotCoordLimit = 1e150;
+
+GOBOT_COLD_NOINLINE bool ConvexSupportPairExtremeChecked(const gobot_collision_shape_t& shape,
+                                                         const double v_pos[3],
+                                                         const double v_neg[3],
+                                                         double& out_h_pos,
+                                                         double& out_h_neg) noexcept {
+    const std::size_t n = shape.convex_xs.size();
+    const double* xs = shape.convex_xs.data();
+    const double* ys = shape.convex_ys.data();
+    const double* zs = shape.convex_zs.data();
+    const double vpx = v_pos[0], vpy = v_pos[1], vpz = v_pos[2];
+    const double vnx = v_neg[0], vny = v_neg[1], vnz = v_neg[2];
+    double bp = -std::numeric_limits<double>::infinity();
+    double bn = -std::numeric_limits<double>::infinity();
+    for (std::size_t i = 0; i < n; ++i) {
+        const double x = xs[i];
+        const double y = ys[i];
+        const double z = zs[i];
+        const double px = x * vpx;
+        const double py = y * vpy;
+        const double pz = z * vpz;
+        const double pxy = px + py;
+        const double dp = pxy + pz;
+        const double nx = x * vnx;
+        const double ny = y * vny;
+        const double nz = z * vnz;
+        const double nxy = nx + ny;
+        const double dn = nxy + nz;
+        if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz) ||
+            !std::isfinite(pxy) || !std::isfinite(dp) ||
+            !std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz) ||
+            !std::isfinite(nxy) || !std::isfinite(dn)) {
+            return false;
+        }
+        if (dp > bp) {
+            bp = dp;
+        }
+        if (dn > bn) {
+            bn = dn;
+        }
+    }
+    out_h_pos = bp + 0.0;
+    out_h_neg = bn + 0.0;
+    return true;
+}
+
+GOBOT_COLD_NOINLINE bool ConvexSupportSingleExtremeChecked(const gobot_collision_shape_t& shape,
+                                                           const double dir_loc[3],
+                                                           double& out_h) noexcept {
+    const std::size_t n = shape.convex_xs.size();
+    const double* xs = shape.convex_xs.data();
+    const double* ys = shape.convex_ys.data();
+    const double* zs = shape.convex_zs.data();
+    const double dx = dir_loc[0];
+    const double dy = dir_loc[1];
+    const double dz = dir_loc[2];
+    double best = -std::numeric_limits<double>::infinity();
+    for (std::size_t i = 0; i < n; ++i) {
+        const double px = xs[i] * dx;
+        const double py = ys[i] * dy;
+        const double pz = zs[i] * dz;
+        const double pxy = px + py;
+        const double dot = pxy + pz;
+        if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz) ||
+            !std::isfinite(pxy) || !std::isfinite(dot)) {
+            return false;
+        }
+        if (dot > best) {
+            best = dot;
+        }
+    }
+    out_h = best + 0.0;
+    return true;
+}
+
+/* Leaf fast-path convex pair support: caller guarantees all vertex coords and
+ * direction components satisfy `<= kSafeConvexDotCoordLimit` so zero ±Inf/NaN
+ * intermediates can occur and the compiler keeps the hot batch loop 100% leaf. */
+inline bool ConvexSupportPairFastUnchecked(const gobot_collision_shape_t& shape,
+                                           const double v_pos[3],
+                                           const double v_neg[3],
+                                           double& out_h_pos,
+                                           double& out_h_neg) noexcept {
+    const std::size_t n = shape.convex_xs.size();
+    if (n == 0U) {
+        return false;
+    }
+    const double* xs = shape.convex_xs.data();
+    const double* ys = shape.convex_ys.data();
+    const double* zs = shape.convex_zs.data();
+    const double vpx = v_pos[0], vpy = v_pos[1], vpz = v_pos[2];
+    const double vnx = v_neg[0], vny = v_neg[1], vnz = v_neg[2];
+    double bp = -std::numeric_limits<double>::infinity();
+    double bn = -std::numeric_limits<double>::infinity();
+    std::size_t i = 0;
+#if GOBOT_CONTROL_USE_SSE2
+    if (n >= 2U) {
+        const __m128d vvpx = _mm_set1_pd(vpx);
+        const __m128d vvpy = _mm_set1_pd(vpy);
+        const __m128d vvpz = _mm_set1_pd(vpz);
+        const __m128d vvnx = _mm_set1_pd(vnx);
+        const __m128d vvny = _mm_set1_pd(vny);
+        const __m128d vvnz = _mm_set1_pd(vnz);
+        const __m128d neg_inf = _mm_set1_pd(-std::numeric_limits<double>::infinity());
+        __m128d vbp0 = neg_inf;
+        __m128d vbn0 = neg_inf;
+        __m128d vbp1 = neg_inf;
+        __m128d vbn1 = neg_inf;
+        for (; i + 4U <= n; i += 4U) {
+            __m128d t = _mm_loadu_pd(xs + i);
+            __m128d dp0 = _mm_mul_pd(t, vvpx);
+            __m128d dn0 = _mm_mul_pd(t, vvnx);
+            t = _mm_loadu_pd(ys + i);
+            dp0 = _mm_add_pd(dp0, _mm_mul_pd(t, vvpy));
+            dn0 = _mm_add_pd(dn0, _mm_mul_pd(t, vvny));
+            t = _mm_loadu_pd(zs + i);
+            dp0 = _mm_add_pd(dp0, _mm_mul_pd(t, vvpz));
+            dn0 = _mm_add_pd(dn0, _mm_mul_pd(t, vvnz));
+            vbp0 = _mm_max_pd(dp0, vbp0);
+            vbn0 = _mm_max_pd(dn0, vbn0);
+
+            t = _mm_loadu_pd(xs + i + 2U);
+            __m128d dp1 = _mm_mul_pd(t, vvpx);
+            __m128d dn1 = _mm_mul_pd(t, vvnx);
+            t = _mm_loadu_pd(ys + i + 2U);
+            dp1 = _mm_add_pd(dp1, _mm_mul_pd(t, vvpy));
+            dn1 = _mm_add_pd(dn1, _mm_mul_pd(t, vvny));
+            t = _mm_loadu_pd(zs + i + 2U);
+            dp1 = _mm_add_pd(dp1, _mm_mul_pd(t, vvpz));
+            dn1 = _mm_add_pd(dn1, _mm_mul_pd(t, vvnz));
+            vbp1 = _mm_max_pd(dp1, vbp1);
+            vbn1 = _mm_max_pd(dn1, vbn1);
+        }
+        for (; i + 2U <= n; i += 2U) {
+            __m128d t = _mm_loadu_pd(xs + i);
+            __m128d dp = _mm_mul_pd(t, vvpx);
+            __m128d dn = _mm_mul_pd(t, vvnx);
+            t = _mm_loadu_pd(ys + i);
+            dp = _mm_add_pd(dp, _mm_mul_pd(t, vvpy));
+            dn = _mm_add_pd(dn, _mm_mul_pd(t, vvny));
+            t = _mm_loadu_pd(zs + i);
+            dp = _mm_add_pd(dp, _mm_mul_pd(t, vvpz));
+            dn = _mm_add_pd(dn, _mm_mul_pd(t, vvnz));
+            vbp0 = _mm_max_pd(dp, vbp0);
+            vbn0 = _mm_max_pd(dn, vbn0);
+        }
+        vbp0 = _mm_max_pd(vbp1, vbp0);
+        vbn0 = _mm_max_pd(vbn1, vbn0);
+        const double bp_lo = _mm_cvtsd_f64(vbp0);
+        const double bp_hi = _mm_cvtsd_f64(_mm_unpackhi_pd(vbp0, vbp0));
+        bp = (bp_hi > bp_lo) ? bp_hi : bp_lo;
+        const double bn_lo = _mm_cvtsd_f64(vbn0);
+        const double bn_hi = _mm_cvtsd_f64(_mm_unpackhi_pd(vbn0, vbn0));
+        bn = (bn_hi > bn_lo) ? bn_hi : bn_lo;
+    }
+#endif
+    for (; i < n; ++i) {
+        const double x = xs[i];
+        const double y = ys[i];
+        const double z = zs[i];
+        const double dp = (x * vpx + y * vpy) + z * vpz;
+        if (dp > bp) {
+            bp = dp;
+        }
+        const double dn = (x * vnx + y * vny) + z * vnz;
+        if (dn > bn) {
+            bn = dn;
+        }
+    }
+    /* Under strict IEEE-754 FE_TONEAREST (signed zeros preserved), `+ 0.0`
+     * branchlessly canonicalizes `-0.0 -> +0.0` while leaving all non-zero
+     * values bit-identical so SSE2 and scalar match across signed-zero ties. */
+    out_h_pos = bp + 0.0;
+    out_h_neg = bn + 0.0;
+    return true;
+}
+
 inline bool SupportCoreLocal(const gobot_collision_shape_t& shape,
                              const double dir_loc[3],
                              double& out_h) noexcept {
@@ -734,23 +1102,60 @@ inline bool SupportCoreLocal(const gobot_collision_shape_t& shape,
         }
         case GOBOT_COLLISION_SHAPE_CONVEX: {
             const std::size_t n = shape.convex_xs.size();
-            if (n == 0U) {
+            if (n == 0U) [[unlikely]] {
                 return false;
+            }
+            const double dx = dir_loc[0];
+            const double dy = dir_loc[1];
+            const double dz = dir_loc[2];
+            const double sum_abs_dir = std::fabs(dx) + std::fabs(dy) + std::fabs(dz);
+            if (!(shape.convex_max_abs_coord <= kSafeConvexDotCoordLimit &&
+                  sum_abs_dir <= kSafeConvexDotCoordLimit)) [[unlikely]] {
+                return ConvexSupportSingleExtremeChecked(shape, dir_loc, out_h);
             }
             const double* xs = shape.convex_xs.data();
             const double* ys = shape.convex_ys.data();
             const double* zs = shape.convex_zs.data();
-            const double dx = dir_loc[0];
-            const double dy = dir_loc[1];
-            const double dz = dir_loc[2];
             double best = -std::numeric_limits<double>::infinity();
-            for (std::size_t i = 0; i < n; ++i) {
-                const double dot = xs[i] * dx + ys[i] * dy + zs[i] * dz;
+            std::size_t i = 0;
+#if GOBOT_CONTROL_USE_SSE2
+            if (n >= 2U) {
+                const __m128d vdx = _mm_set1_pd(dx);
+                const __m128d vdy = _mm_set1_pd(dy);
+                const __m128d vdz = _mm_set1_pd(dz);
+                const __m128d neg_inf = _mm_set1_pd(-std::numeric_limits<double>::infinity());
+                __m128d vb0 = neg_inf;
+                __m128d vb1 = neg_inf;
+                for (; i + 4U <= n; i += 4U) {
+                    __m128d d0 = _mm_mul_pd(_mm_loadu_pd(xs + i), vdx);
+                    d0 = _mm_add_pd(d0, _mm_mul_pd(_mm_loadu_pd(ys + i), vdy));
+                    d0 = _mm_add_pd(d0, _mm_mul_pd(_mm_loadu_pd(zs + i), vdz));
+                    vb0 = _mm_max_pd(d0, vb0);
+
+                    __m128d d1 = _mm_mul_pd(_mm_loadu_pd(xs + i + 2U), vdx);
+                    d1 = _mm_add_pd(d1, _mm_mul_pd(_mm_loadu_pd(ys + i + 2U), vdy));
+                    d1 = _mm_add_pd(d1, _mm_mul_pd(_mm_loadu_pd(zs + i + 2U), vdz));
+                    vb1 = _mm_max_pd(d1, vb1);
+                }
+                for (; i + 2U <= n; i += 2U) {
+                    __m128d d = _mm_mul_pd(_mm_loadu_pd(xs + i), vdx);
+                    d = _mm_add_pd(d, _mm_mul_pd(_mm_loadu_pd(ys + i), vdy));
+                    d = _mm_add_pd(d, _mm_mul_pd(_mm_loadu_pd(zs + i), vdz));
+                    vb0 = _mm_max_pd(d, vb0);
+                }
+                vb0 = _mm_max_pd(vb1, vb0);
+                const double b_lo = _mm_cvtsd_f64(vb0);
+                const double b_hi = _mm_cvtsd_f64(_mm_unpackhi_pd(vb0, vb0));
+                best = (b_hi > b_lo) ? b_hi : b_lo;
+            }
+#endif
+            for (; i < n; ++i) {
+                const double dot = (xs[i] * dx + ys[i] * dy) + zs[i] * dz;
                 if (dot > best) {
                     best = dot;
                 }
             }
-            out_h = best;
+            out_h = best + 0.0;
             return true;
         }
         case GOBOT_COLLISION_SHAPE_HALFSPACE:
@@ -759,13 +1164,29 @@ inline bool SupportCoreLocal(const gobot_collision_shape_t& shape,
     }
 }
 
-inline bool ComputeWitnessSlopesUnchecked(const gobot_collision_shape_t& shape,
-                                          const gobot_collision_witness_context_t& ctx,
-                                          const gobot_transform_t& tf,
-                                          const double tangent_dir_base[3],
-                                          double cap_angle_rad,
-                                          double& out_s_pos,
-                                          double& out_s_neg) noexcept {
+inline bool IsWitnessSlopesInputSafeForFastPath(const gobot_collision_shape_t& shape,
+                                                const gobot_collision_witness_context_t& ctx,
+                                                const double tangent_dir_base[3],
+                                                double cap_angle_rad) noexcept {
+    constexpr double kSafeInputScale = 1e70;
+    return shape.convex_max_abs_coord <= kSafeConvexDotCoordLimit &&
+           std::fabs(ctx.n_loc[0]) <= kSafeInputScale &&
+           std::fabs(ctx.n_loc[1]) <= kSafeInputScale &&
+           std::fabs(ctx.n_loc[2]) <= kSafeInputScale &&
+           std::fabs(tangent_dir_base[0]) <= kSafeInputScale &&
+           std::fabs(tangent_dir_base[1]) <= kSafeInputScale &&
+           std::fabs(tangent_dir_base[2]) <= kSafeInputScale &&
+           cap_angle_rad <= kSafeInputScale;
+}
+
+template <bool ExtremeChecked>
+inline bool ComputeWitnessSlopesImpl(const gobot_collision_shape_t& shape,
+                                     const gobot_collision_witness_context_t& ctx,
+                                     const gobot_transform_t& tf,
+                                     const double tangent_dir_base[3],
+                                     double cap_angle_rad,
+                                     double& out_s_pos,
+                                     double& out_s_neg) noexcept {
     if (ctx.is_isotropic_sphere != 0U) {
         out_s_pos = 0.0;
         out_s_neg = 0.0;
@@ -786,36 +1207,24 @@ inline bool ComputeWitnessSlopesUnchecked(const gobot_collision_shape_t& shape,
         ctx.n_loc[1] - cap_angle_rad * d_loc[1],
         ctx.n_loc[2] - cap_angle_rad * d_loc[2],
     };
+    if constexpr (ExtremeChecked) {
+        if (!Finite3(d_loc) || !std::isfinite(w_d) || !Finite3(v_pos) || !Finite3(v_neg)) {
+            return false;
+        }
+    }
 
     double h_pos = 0.0;
     double h_neg = 0.0;
     if (shape.kind == GOBOT_COLLISION_SHAPE_CONVEX) {
-        const std::size_t n = shape.convex_xs.size();
-        if (n == 0U) {
-            return false;
-        }
-        const double* xs = shape.convex_xs.data();
-        const double* ys = shape.convex_ys.data();
-        const double* zs = shape.convex_zs.data();
-        const double vpx = v_pos[0], vpy = v_pos[1], vpz = v_pos[2];
-        const double vnx = v_neg[0], vny = v_neg[1], vnz = v_neg[2];
-        double bp = -std::numeric_limits<double>::infinity();
-        double bn = -std::numeric_limits<double>::infinity();
-        for (std::size_t i = 0; i < n; ++i) {
-            const double x = xs[i];
-            const double y = ys[i];
-            const double z = zs[i];
-            const double dp = x * vpx + y * vpy + z * vpz;
-            if (dp > bp) {
-                bp = dp;
+        if constexpr (ExtremeChecked) {
+            if (!ConvexSupportPairExtremeChecked(shape, v_pos, v_neg, h_pos, h_neg)) {
+                return false;
             }
-            const double dn = x * vnx + y * vny + z * vnz;
-            if (dn > bn) {
-                bn = dn;
+        } else {
+            if (!ConvexSupportPairFastUnchecked(shape, v_pos, v_neg, h_pos, h_neg)) {
+                return false;
             }
         }
-        h_pos = bp;
-        h_neg = bn;
     } else {
         if (!SupportCoreLocal(shape, v_pos, h_pos) || !SupportCoreLocal(shape, v_neg, h_neg)) {
             return false;
@@ -837,6 +1246,34 @@ inline bool ComputeWitnessSlopesUnchecked(const gobot_collision_shape_t& shape,
     out_s_pos = s_pos;
     out_s_neg = s_neg;
     return true;
+}
+
+GOBOT_COLD_NOINLINE gobot_status_t RunWitnessSlopesBatchExtreme(
+    const gobot_collision_shape_t& shape,
+    const gobot_collision_witness_context_t& ctx,
+    const gobot_transform_t& tf,
+    const double* tangent_dirs_base_xyz,
+    const double* cap_angles_rad,
+    std::size_t n,
+    double* out_slopes_pos,
+    double* out_slopes_neg) noexcept {
+    for (std::size_t i = 0; i < n; ++i) {
+        double s_pos = 0.0;
+        double s_neg = 0.0;
+        if (!ComputeWitnessSlopesImpl<true>(
+                shape, ctx, tf, tangent_dirs_base_xyz + 3U * i, cap_angles_rad[i], s_pos, s_neg)) {
+            return GOBOT_STATUS_NUMERICAL_ERROR;
+        }
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        double s_pos = 0.0;
+        double s_neg = 0.0;
+        (void)ComputeWitnessSlopesImpl<true>(
+            shape, ctx, tf, tangent_dirs_base_xyz + 3U * i, cap_angles_rad[i], s_pos, s_neg);
+        out_slopes_pos[i] = s_pos;
+        out_slopes_neg[i] = s_neg;
+    }
+    return GOBOT_STATUS_OK;
 }
 
 inline gobot_status_t ValidateWitnessContext(const gobot_collision_shape_t* shape,
@@ -1596,6 +2033,16 @@ gobot_status_t gobot_collision_broad_phase_batch(
     }
 
     SolveAllocScope alloc_scope;
+    /* Strictly bounded compile-time stack cache (256 * 40 B = 10 KB max, never
+     * scaling with caller `num_shapes`). Larger shape arrays fall back to direct
+     * evaluation or callers may pass a pre-allocated `gobot_collision_broad_phase_workspace_t`. */
+    constexpr std::size_t kFixedStackShapeCache = 256U;
+    if (n_shapes <= kFixedStackShapeCache) {
+        BroadPhaseCachedShape stack_cache[kFixedStackShapeCache];
+        return RunBroadPhaseBatchWithCache(
+            shapes, transforms, n_shapes, pairs, n_pairs, stack_cache, out_results);
+    }
+
     constexpr std::size_t kStackBatch = 64U;
     if (n_pairs <= kStackBatch) {
         gobot_collision_broad_phase_result_t tmp[kStackBatch];
@@ -1626,6 +2073,117 @@ gobot_status_t gobot_collision_broad_phase_batch(
         }
     }
     return GOBOT_STATUS_OK;
+}
+
+gobot_status_t gobot_collision_broad_phase_workspace_create(
+    uint64_t max_shapes,
+    gobot_collision_broad_phase_workspace_t** out_workspace) {
+    if (!CheckThreadFpEnvFast()) {
+        return GOBOT_STATUS_FP_ENV_ERROR;
+    }
+    if (out_workspace == nullptr || max_shapes == 0ULL) {
+        return GOBOT_STATUS_INVALID_ARGUMENT;
+    }
+    if (max_shapes > static_cast<uint64_t>(GOBOT_COLLISION_MAX_BROAD_PHASE_SHAPES)) {
+        return GOBOT_STATUS_CAPACITY_EXCEEDED;
+    }
+    try {
+        auto ws = std::make_unique<gobot_collision_broad_phase_workspace_t>();
+        ws->capacity = max_shapes;
+        ws->shapes.resize(static_cast<std::size_t>(max_shapes));
+        *out_workspace = ws.release();
+        return GOBOT_STATUS_OK;
+    } catch (...) {
+        return GOBOT_STATUS_INTERNAL_ERROR;
+    }
+}
+
+void gobot_collision_broad_phase_workspace_destroy(
+    gobot_collision_broad_phase_workspace_t* workspace) {
+    delete workspace;
+}
+
+gobot_status_t gobot_collision_broad_phase_workspace_capacity(
+    const gobot_collision_broad_phase_workspace_t* workspace,
+    uint64_t* out_max_shapes) {
+    if (!CheckThreadFpEnvFast()) {
+        return GOBOT_STATUS_FP_ENV_ERROR;
+    }
+    if (workspace == nullptr || out_max_shapes == nullptr) {
+        return GOBOT_STATUS_INVALID_ARGUMENT;
+    }
+    SolveAllocScope alloc_scope;
+    *out_max_shapes = workspace->capacity;
+    return GOBOT_STATUS_OK;
+}
+
+gobot_status_t gobot_collision_broad_phase_batch_with_workspace(
+    gobot_collision_broad_phase_workspace_t* workspace,
+    const gobot_collision_shape_t* const* shapes,
+    const gobot_transform_t* transforms,
+    uint64_t num_shapes,
+    const gobot_collision_pair_index_t* pairs,
+    uint64_t num_pairs,
+    gobot_collision_broad_phase_result_t* out_results) {
+    if (!CheckThreadFpEnvFast()) {
+        return GOBOT_STATUS_FP_ENV_ERROR;
+    }
+    if (workspace == nullptr) {
+        return GOBOT_STATUS_INVALID_ARGUMENT;
+    }
+    if (num_shapes > workspace->capacity) {
+        return GOBOT_STATUS_CAPACITY_EXCEEDED;
+    }
+    if (num_pairs == 0ULL) {
+        if (num_shapes > 0ULL && (shapes == nullptr || transforms == nullptr)) {
+            return GOBOT_STATUS_INVALID_ARGUMENT;
+        }
+        return GOBOT_STATUS_OK;
+    }
+    if (num_shapes == 0ULL || shapes == nullptr || transforms == nullptr || pairs == nullptr ||
+        out_results == nullptr) {
+        return GOBOT_STATUS_INVALID_ARGUMENT;
+    }
+    const std::size_t n_shapes = static_cast<std::size_t>(num_shapes);
+    const std::size_t n_pairs = static_cast<std::size_t>(num_pairs);
+    if (n_shapes > std::numeric_limits<std::size_t>::max() / sizeof(gobot_transform_t) ||
+        n_pairs > std::numeric_limits<std::size_t>::max() /
+                      sizeof(gobot_collision_broad_phase_result_t)) {
+        return GOBOT_STATUS_CAPACITY_EXCEEDED;
+    }
+    const std::size_t out_bytes = n_pairs * sizeof(gobot_collision_broad_phase_result_t);
+    const std::size_t ws_buf_bytes = workspace->shapes.size() * sizeof(BroadPhaseCachedShape);
+    if (RangesOverlap(out_results, out_bytes, transforms, n_shapes * sizeof(gobot_transform_t)) ||
+        RangesOverlap(out_results, out_bytes, pairs, n_pairs * sizeof(gobot_collision_pair_index_t)) ||
+        RangesOverlap(out_results, out_bytes, shapes,
+                      n_shapes * sizeof(const gobot_collision_shape_t*)) ||
+        RangesOverlap(out_results, out_bytes, workspace, sizeof(*workspace)) ||
+        RangesOverlap(out_results, out_bytes, workspace->shapes.data(), ws_buf_bytes)) {
+        return GOBOT_STATUS_INVALID_ARGUMENT;
+    }
+
+    for (std::size_t i = 0; i < n_shapes; ++i) {
+        if (shapes[i] == nullptr) {
+            return GOBOT_STATUS_INVALID_ARGUMENT;
+        }
+        const gobot_status_t st = ValidateTransformSo3(&transforms[i]);
+        if (st != GOBOT_STATUS_OK) {
+            return st;
+        }
+    }
+    for (std::size_t p = 0; p < n_pairs; ++p) {
+        if (pairs[p].index_a >= num_shapes || pairs[p].index_b >= num_shapes) {
+            return GOBOT_STATUS_INVALID_ARGUMENT;
+        }
+        if (out_results[p].struct_size !=
+            static_cast<std::uint32_t>(sizeof(gobot_collision_broad_phase_result_t))) {
+            return GOBOT_STATUS_ABI_MISMATCH;
+        }
+    }
+
+    SolveAllocScope alloc_scope;
+    return RunBroadPhaseBatchWithCache(
+        shapes, transforms, n_shapes, pairs, n_pairs, workspace->shapes.data(), out_results);
 }
 
 gobot_status_t gobot_collision_distance(gobot_collision_solver_t* solver,
@@ -1877,7 +2435,7 @@ gobot_status_t gobot_collision_prepare_witness_context(
     };
     double h_n = 0.0;
     if (!SupportCoreLocal(*shape, n_loc, h_n)) {
-        return GOBOT_STATUS_UNSUPPORTED;
+        return GOBOT_STATUS_NUMERICAL_ERROR;
     }
     const double w_n = n_loc[0] * core_w[0] + n_loc[1] * core_w[1] + n_loc[2] * core_w[2];
     const double slack_raw = h_n - w_n;
@@ -1944,8 +2502,13 @@ gobot_status_t gobot_collision_witness_overhang_slopes(
     SolveAllocScope alloc_scope;
     double s_pos = 0.0;
     double s_neg = 0.0;
-    if (!ComputeWitnessSlopesUnchecked(
-            *shape, *ctx, *transform, tangent_dir_base, cap_angle_rad, s_pos, s_neg)) {
+    const bool ok =
+        IsWitnessSlopesInputSafeForFastPath(*shape, *ctx, tangent_dir_base, cap_angle_rad)
+            ? ComputeWitnessSlopesImpl<false>(
+                  *shape, *ctx, *transform, tangent_dir_base, cap_angle_rad, s_pos, s_neg)
+            : ComputeWitnessSlopesImpl<true>(
+                  *shape, *ctx, *transform, tangent_dir_base, cap_angle_rad, s_pos, s_neg);
+    if (!ok) {
         return GOBOT_STATUS_NUMERICAL_ERROR;
     }
     *out_slope_pos = s_pos;
@@ -1997,22 +2560,42 @@ gobot_status_t gobot_collision_witness_slopes_batch(
         return GOBOT_STATUS_INVALID_ARGUMENT;
     }
 
+    bool all_safe_fast_path =
+        (shape->convex_max_abs_coord <= kSafeConvexDotCoordLimit) &&
+        (std::fabs(ctx->n_loc[0]) <= 1e70) && (std::fabs(ctx->n_loc[1]) <= 1e70) &&
+        (std::fabs(ctx->n_loc[2]) <= 1e70);
     for (std::size_t i = 0; i < n; ++i) {
-        if (!Finite3(tangent_dirs_base_xyz + 3U * i) || !std::isfinite(cap_angles_rad[i])) {
+        const double* dir = tangent_dirs_base_xyz + 3U * i;
+        if (!Finite3(dir) || !std::isfinite(cap_angles_rad[i])) {
             return GOBOT_STATUS_NON_FINITE;
         }
         if (cap_angles_rad[i] <= 0.0) {
             return GOBOT_STATUS_INVALID_ARGUMENT;
         }
+        if (std::fabs(dir[0]) > 1e70 || std::fabs(dir[1]) > 1e70 ||
+            std::fabs(dir[2]) > 1e70 || cap_angles_rad[i] > 1e70) {
+            all_safe_fast_path = false;
+        }
     }
 
     SolveAllocScope alloc_scope;
+    if (ctx->is_isotropic_sphere != 0U) {
+        std::memset(out_slopes_pos, 0, out_bytes);
+        std::memset(out_slopes_neg, 0, out_bytes);
+        return GOBOT_STATUS_OK;
+    }
+    if (!all_safe_fast_path) [[unlikely]] {
+        return RunWitnessSlopesBatchExtreme(
+            *shape, *ctx, *transform, tangent_dirs_base_xyz, cap_angles_rad, n,
+            out_slopes_pos, out_slopes_neg);
+    }
+
     constexpr std::size_t kStackBatch = 64U;
     if (n <= kStackBatch) {
         double tmp_pos[kStackBatch];
         double tmp_neg[kStackBatch];
         for (std::size_t i = 0; i < n; ++i) {
-            if (!ComputeWitnessSlopesUnchecked(
+            if (!ComputeWitnessSlopesImpl<false>(
                     *shape, *ctx, *transform,
                     tangent_dirs_base_xyz + 3U * i, cap_angles_rad[i], tmp_pos[i], tmp_neg[i])) {
                 return GOBOT_STATUS_NUMERICAL_ERROR;
@@ -2024,7 +2607,7 @@ gobot_status_t gobot_collision_witness_slopes_batch(
         for (std::size_t i = 0; i < n; ++i) {
             double s_pos = 0.0;
             double s_neg = 0.0;
-            if (!ComputeWitnessSlopesUnchecked(
+            if (!ComputeWitnessSlopesImpl<false>(
                     *shape, *ctx, *transform,
                     tangent_dirs_base_xyz + 3U * i, cap_angles_rad[i], s_pos, s_neg)) {
                 return GOBOT_STATUS_NUMERICAL_ERROR;
@@ -2033,7 +2616,7 @@ gobot_status_t gobot_collision_witness_slopes_batch(
         for (std::size_t i = 0; i < n; ++i) {
             double s_pos = 0.0;
             double s_neg = 0.0;
-            (void)ComputeWitnessSlopesUnchecked(
+            (void)ComputeWitnessSlopesImpl<false>(
                 *shape, *ctx, *transform,
                 tangent_dirs_base_xyz + 3U * i, cap_angles_rad[i], s_pos, s_neg);
             out_slopes_pos[i] = s_pos;

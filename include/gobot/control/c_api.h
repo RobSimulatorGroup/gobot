@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 #define GOBOT_CONTROL_ABI_MAJOR 1U
-#define GOBOT_CONTROL_ABI_MINOR 2U
+#define GOBOT_CONTROL_ABI_MINOR 3U
 #define GOBOT_CONTROL_ABI_VERSION GOBOT_CONTROL_ABI_MAJOR
 
 /* Hard upper bound for the M1.2 caller-owned dense SPD smoke workspace. */
@@ -49,11 +49,12 @@ extern "C" {
 #define GOBOT_ROTATION_ORTHO_TOL 1e-6
 #define GOBOT_ROTATION_DET_TOL   1e-5
 
-/* Hard upper bounds for M1.4 collision solver configuration. */
-#define GOBOT_COLLISION_DEFAULT_GJK_MAX_ITER 128U
-#define GOBOT_COLLISION_DEFAULT_EPA_MAX_ITER 64U
-#define GOBOT_COLLISION_MAX_GJK_ITER         4096U
-#define GOBOT_COLLISION_MAX_EPA_ITER         1024U
+/* Hard upper bounds for M1.4/M1.5 collision solver & broad-phase workspaces. */
+#define GOBOT_COLLISION_DEFAULT_GJK_MAX_ITER    128U
+#define GOBOT_COLLISION_DEFAULT_EPA_MAX_ITER    64U
+#define GOBOT_COLLISION_MAX_GJK_ITER            4096U
+#define GOBOT_COLLISION_MAX_EPA_ITER            1024U
+#define GOBOT_COLLISION_MAX_BROAD_PHASE_SHAPES  65536U
 
 /* Build-feature bitmask returned by `gobot_build_features_mask()`. */
 #define GOBOT_FEATURE_CONTROL_F64 (1ULL << 0)
@@ -594,6 +595,12 @@ typedef struct gobot_collision_shape_t gobot_collision_shape_t;
  *   penetrating query performs zero hot-loop heap allocations. */
 typedef struct gobot_collision_solver_t gobot_collision_solver_t;
 
+/* Pre-allocated opaque broad-phase workspace handle (v1.3 / M1.5).
+ * Caches per-shape world bounding spheres and halfspace planes once per frame
+ * without unbounded stack allocation or hot-loop heap allocations.
+ * Thread ownership contract: `Send`, `!Sync`. */
+typedef struct gobot_collision_broad_phase_workspace_t gobot_collision_broad_phase_workspace_t;
+
 /* Mandatory ABI & build-feature handshake entry points (ADR 0062 §2). */
 GOBOT_CONTROL_API uint32_t gobot_abi_version(void);
 GOBOT_CONTROL_API uint32_t gobot_abi_minor_version(void);
@@ -843,6 +850,26 @@ GOBOT_CONTROL_API gobot_status_t gobot_collision_broad_phase_lower_bound(
     const gobot_transform_t* tf_b,
     gobot_collision_broad_phase_result_t* out_result);
 GOBOT_CONTROL_API gobot_status_t gobot_collision_broad_phase_batch(
+    const gobot_collision_shape_t* const* shapes,
+    const gobot_transform_t* transforms,
+    uint64_t num_shapes,
+    const gobot_collision_pair_index_t* pairs,
+    uint64_t num_pairs,
+    gobot_collision_broad_phase_result_t* out_results);
+
+/* Pre-allocated broad-phase workspace lifecycle & workspace-backed batch
+ * broad-phase evaluation (v1.3 / M1.5, zero hot-loop heap allocations, zero
+ * unbounded stack usage). */
+GOBOT_CONTROL_API gobot_status_t gobot_collision_broad_phase_workspace_create(
+    uint64_t max_shapes,
+    gobot_collision_broad_phase_workspace_t** out_workspace);
+GOBOT_CONTROL_API void gobot_collision_broad_phase_workspace_destroy(
+    gobot_collision_broad_phase_workspace_t* workspace);
+GOBOT_CONTROL_API gobot_status_t gobot_collision_broad_phase_workspace_capacity(
+    const gobot_collision_broad_phase_workspace_t* workspace,
+    uint64_t* out_max_shapes);
+GOBOT_CONTROL_API gobot_status_t gobot_collision_broad_phase_batch_with_workspace(
+    gobot_collision_broad_phase_workspace_t* workspace,
     const gobot_collision_shape_t* const* shapes,
     const gobot_transform_t* transforms,
     uint64_t num_shapes,

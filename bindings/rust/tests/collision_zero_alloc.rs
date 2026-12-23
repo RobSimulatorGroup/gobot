@@ -452,8 +452,10 @@ fn collision_hot_loop_including_first_penetration_epa_and_batches_is_zero_alloc(
         CollisionBatchQuery::new(2, 5),
         CollisionBatchQuery::new(6, 5),
     ];
+    let mut bp_ws = sdk.create_broad_phase_workspace(320).unwrap();
     let mut aabb_slots = [AabbSlot::default(); 7];
     let mut bp_slots = [BroadPhaseResult::default(); 5];
+    let mut bp_ws_slots = [BroadPhaseResult::default(); 5];
     let mut dist_slots = [CollisionDistanceSlot::default(); 5];
     let tangents: [[f64; 3]; 15] = core::array::from_fn(|j| {
         [
@@ -490,6 +492,9 @@ fn collision_hot_loop_including_first_penetration_epa_and_batches_is_zero_alloc(
     for _ in 0..80 {
         transform_aabbs(&shape_refs, &tfs, &mut aabb_slots).unwrap();
         broad_phase_batch(&shape_refs, &tfs, &pairs, &mut bp_slots).unwrap();
+        bp_ws
+            .broad_phase_batch(&shape_refs, &tfs, &pairs, &mut bp_ws_slots)
+            .unwrap();
         let _ = broad_phase_lower_bound(&shapes_owned[2], &tf_box_a, &shapes_owned[5], &tfs[5])
             .unwrap();
         fresh_solver

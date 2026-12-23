@@ -137,6 +137,102 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
 endif()
 add_test(NAME ControlSdk.CollisionCoal COMMAND test_control_collision)
 
+add_executable(test_control_box_determinism
+    test_control_box_determinism.cpp
+)
+target_link_libraries(test_control_box_determinism PRIVATE Gobot::gobot Threads::Threads)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_control_box_determinism PRIVATE m)
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    target_compile_options(test_control_box_determinism PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME ControlSdk.BoxDeterminism COMMAND test_control_box_determinism)
+
+# Forced-scalar vs default SSE2 differential parity test: builds a standalone
+# scalar copy of `collision_coal.cpp` with `GOBOT_CONTROL_DISABLE_SIMD=1` and
+# compares every case bit-for-bit against production `Gobot::gobot`.
+add_executable(test_control_collision_simd_default
+    test_control_collision_simd_parity.cpp
+)
+target_link_libraries(test_control_collision_simd_default PRIVATE Gobot::gobot Threads::Threads)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_control_collision_simd_default PRIVATE m)
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    target_compile_options(test_control_collision_simd_default PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_executable(test_control_collision_simd_scalar
+    test_control_collision_simd_parity.cpp
+    "${PROJECT_SOURCE_DIR}/src/gobot/control/alloc_check.cpp"
+    "${PROJECT_SOURCE_DIR}/src/gobot/control/collision_coal.cpp"
+    "${PROJECT_SOURCE_DIR}/src/gobot/control/control_sdk.cpp"
+    $<TARGET_OBJECTS:gobot_vendored_coal>
+)
+target_compile_features(test_control_collision_simd_scalar PRIVATE cxx_std_20)
+set_target_properties(test_control_collision_simd_scalar
+    PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+)
+target_include_directories(test_control_collision_simd_scalar
+    BEFORE PRIVATE
+        "${PROJECT_SOURCE_DIR}/include"
+        "${GOBOT_VENDORED_EIGEN_DIR}"
+        "${GOBOT_GENERATED_INCLUDE_DIR}"
+        "${GOBOT_VENDORED_COAL_DIR}/include"
+)
+target_link_libraries(test_control_collision_simd_scalar
+    PRIVATE
+        gobot_vendored_eigen
+        Threads::Threads
+)
+target_compile_definitions(test_control_collision_simd_scalar
+    PRIVATE
+        GOBOT_TEST_SCALAR_BUILD=1
+        GOBOT_CONTROL_DISABLE_SIMD=1
+        GOBOT_CONTROL_PROFILE_CONTROL=1
+        GOBOT_CONTROL_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+        GOBOT_CONTROL_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+        GOBOT_CONTROL_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+        GOBOT_CONTROL_VERSION_STRING="${PROJECT_VERSION}"
+        GOBOT_CONTROL_VERSION_COMMIT="${GOB_VERSION_COMMIT}"
+)
+if(GOB_CONTROL_ALLOC_CHECK)
+    target_compile_definitions(test_control_collision_simd_scalar
+        PRIVATE
+            GOBOT_CONTROL_ALLOC_CHECK=1
+            EIGEN_NO_MALLOC
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+        target_compile_options(test_control_collision_simd_scalar PRIVATE -UNDEBUG)
+    elseif(MSVC)
+        target_compile_options(test_control_collision_simd_scalar PRIVATE /UNDEBUG)
+    endif()
+endif()
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_control_collision_simd_scalar PRIVATE m)
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    target_compile_options(test_control_collision_simd_scalar
+        PRIVATE
+            -ffp-contract=off
+            -fno-fast-math
+            -fno-unsafe-math-optimizations
+            -fexceptions
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Wno-maybe-uninitialized
+    )
+endif()
+add_test(
+    NAME ControlSdk.CollisionSimdScalarParity
+    COMMAND test_control_collision_simd_default --compare "$<TARGET_FILE:test_control_collision_simd_scalar>"
+)
+
 add_library(gobot_companion_alloc_test_lib STATIC
     companion_alloc_lib.cpp
 )
