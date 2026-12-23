@@ -458,6 +458,73 @@ void RegisterManualModuleFunctions(py::module_& module) {
     }, py::arg("name"), py::arg("size"), py::arg("position") = py::make_tuple(0.0, 0.0, 0.0),
        py::return_value_policy::move);
 
+    module.def("create_cylinder_collision", [](const std::string& name,
+                                               RealType radius,
+                                               RealType height,
+                                               const py::handle& position) {
+        EnsureRuntimeContext();
+        return MakeCollisionShape3DHandle(
+                CreateCylinderCollision(name, radius, height, PythonToVector3(position)),
+                PyNodeOwnership::DetachedOwned);
+    }, py::arg("name"), py::arg("radius"), py::arg("height"),
+       py::arg("position") = py::make_tuple(0.0, 0.0, 0.0),
+       py::return_value_policy::move);
+
+    module.def("create_cylinder_visual", [](const std::string& name,
+                                            RealType radius,
+                                            RealType height,
+                                            const py::handle& position,
+                                            bool z_up) {
+        EnsureRuntimeContext();
+        return MakeMeshInstance3DHandle(
+                CreateCylinderVisual(name, radius, height, PythonToVector3(position), z_up),
+                PyNodeOwnership::DetachedOwned);
+    }, py::arg("name"), py::arg("radius"), py::arg("height"),
+       py::arg("position") = py::make_tuple(0.0, 0.0, 0.0), py::arg("z_up") = true,
+       py::return_value_policy::move);
+
+    module.def("create_sphere_collision", [](const std::string& name,
+                                             RealType radius,
+                                             const py::handle& position) {
+        EnsureRuntimeContext();
+        return MakeCollisionShape3DHandle(
+                CreateSphereCollision(name, radius, PythonToVector3(position)),
+                PyNodeOwnership::DetachedOwned);
+    }, py::arg("name"), py::arg("radius"),
+       py::arg("position") = py::make_tuple(0.0, 0.0, 0.0),
+       py::return_value_policy::move);
+
+    module.def("create_sphere_visual", [](const std::string& name,
+                                          RealType radius,
+                                          const py::handle& position) {
+        EnsureRuntimeContext();
+        return MakeMeshInstance3DHandle(
+                CreateSphereVisual(name, radius, PythonToVector3(position)),
+                PyNodeOwnership::DetachedOwned);
+    }, py::arg("name"), py::arg("radius"),
+       py::arg("position") = py::make_tuple(0.0, 0.0, 0.0),
+       py::return_value_policy::move);
+
+    module.def("create_plane_collision", [](const std::string& name,
+                                            const py::handle& position) {
+        EnsureRuntimeContext();
+        return MakeCollisionShape3DHandle(
+                CreatePlaneCollision(name, PythonToVector3(position)),
+                PyNodeOwnership::DetachedOwned);
+    }, py::arg("name"), py::arg("position") = py::make_tuple(0.0, 0.0, 0.0),
+       py::return_value_policy::move);
+
+    module.def("create_plane_visual", [](const std::string& name,
+                                         const py::handle& size,
+                                         const py::handle& position) {
+        EnsureRuntimeContext();
+        return MakeMeshInstance3DHandle(
+                CreatePlaneVisual(name, PythonToVector2(size), PythonToVector3(position)),
+                PyNodeOwnership::DetachedOwned);
+    }, py::arg("name"), py::arg("size"),
+       py::arg("position") = py::make_tuple(0.0, 0.0, 0.0),
+       py::return_value_policy::move);
+
     module.def("save_scene", [](PyNodeHandle& root, const std::string& path, bool flatten) {
         EnsureRuntimeContext();
         if (!SaveSceneRoot(root.Resolve(), path, flatten)) {

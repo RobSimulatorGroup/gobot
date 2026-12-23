@@ -51,6 +51,9 @@
 #include "gobot/scene/node_creation_registry.hpp"
 #include "gobot/scene/physics_coupling.hpp"
 #include "gobot/scene/resources/box_shape_3d.hpp"
+#include "gobot/scene/resources/cylinder_shape_3d.hpp"
+#include "gobot/scene/resources/plane_shape_3d.hpp"
+#include "gobot/scene/resources/sphere_shape_3d.hpp"
 #include "gobot/scene/resources/joint_actuator_config.hpp"
 #include "gobot/scene/resources/material.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
@@ -466,6 +469,26 @@ CollisionShape3D* CreateBoxCollision(const std::string& name,
 MeshInstance3D* CreateBoxVisual(const std::string& name,
                                 const Vector3& size,
                                 const Vector3& position = Vector3::Zero());
+CollisionShape3D* CreateCylinderCollision(const std::string& name,
+                                           RealType radius,
+                                           RealType height,
+                                           const Vector3& position = Vector3::Zero());
+MeshInstance3D* CreateCylinderVisual(const std::string& name,
+                                     RealType radius,
+                                     RealType height,
+                                     const Vector3& position = Vector3::Zero(),
+                                     bool z_up = true);
+CollisionShape3D* CreateSphereCollision(const std::string& name,
+                                         RealType radius,
+                                         const Vector3& position = Vector3::Zero());
+MeshInstance3D* CreateSphereVisual(const std::string& name,
+                                   RealType radius,
+                                   const Vector3& position = Vector3::Zero());
+CollisionShape3D* CreatePlaneCollision(const std::string& name,
+                                        const Vector3& position = Vector3::Zero());
+MeshInstance3D* CreatePlaneVisual(const std::string& name,
+                                  const Vector2& size,
+                                  const Vector3& position = Vector3::Zero());
 Node* LoadSceneRoot(const std::string& scene_path);
 bool SaveSceneRoot(Node* root, const std::string& path, bool flatten = false);
 Ref<PythonScript> LoadPythonScriptResource(const std::string& script_path);

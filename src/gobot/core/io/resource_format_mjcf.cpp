@@ -24,6 +24,7 @@
 
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/constraint_impedance.hpp"
+#include "gobot/core/io/resource_import_files.hpp"
 #include "robot_import_meshes.hpp"
 #include "gobot/core/registration.hpp"
 #include "gobot/core/string_utils.hpp"
@@ -41,6 +42,7 @@
 #include "gobot/scene/resources/mesh.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
 #include "gobot/scene/resources/physics_material_3d.hpp"
+#include "gobot/scene/resources/primitive_mesh.hpp"
 #include "gobot/scene/resources/sphere_shape_3d.hpp"
 #include "gobot/scene/resources/plane_shape_3d.hpp"
 #include "gobot/scene/robot_3d.hpp"
@@ -477,81 +479,134 @@ SceneState::NodeData MakeAngularMomentumSensorNode(const mjModel* model,
     return MakeCommonSensorNode("AngularMomentumSensor3D", name, parent, sensor_ids, model);
 }
 
-void AddSensorsToSceneState(const Ref<SceneState>& state,
-                            const mjModel* model,
-                            const std::unordered_map<int, int>& body_to_link_node) {
-    if (!state.IsValid() || model == nullptr || model->nsensor <= 0) {
+void AddSensorsAndSitesToSceneState(const Ref<SceneState>& state,
+                                    const mjModel* model,
+                                    const std::unordered_map<int, int>& body_to_link_node,
+                                    int robot_index) {
+    if (!state.IsValid() || model == nullptr) {
         return;
     }
 
-    std::vector<std::vector<int>> imu_sensor_ids_by_site(static_cast<std::size_t>(model->nsite));
-    std::vector<std::vector<int>> contact_sensor_ids_by_site(static_cast<std::size_t>(model->nsite));
-    std::vector<std::vector<int>> angular_momentum_sensor_ids_by_body(static_cast<std::size_t>(model->nbody));
-    std::unordered_set<int> warned_sensor_types;
-    for (int sensor_id = 0; sensor_id < model->nsensor; ++sensor_id) {
-        if (IsImportedAngularMomentumSensorType(model->sensor_type[sensor_id]) &&
-            model->sensor_objtype[sensor_id] == mjOBJ_BODY &&
-            model->sensor_objid[sensor_id] >= 0 &&
-            model->sensor_objid[sensor_id] < model->nbody) {
-            angular_momentum_sensor_ids_by_body[static_cast<std::size_t>(model->sensor_objid[sensor_id])].push_back(sensor_id);
-            continue;
-        }
+    std::unordered_set<int> sensor_site_ids;
+    if (model->nsensor > 0) {
+        std::vector<std::vector<int>> imu_sensor_ids_by_site(static_cast<std::size_t>(model->nsite));
+        std::vector<std::vector<int>> contact_sensor_ids_by_site(static_cast<std::size_t>(model->nsite));
+        std::vector<std::vector<int>> angular_momentum_sensor_ids_by_body(static_cast<std::size_t>(model->nbody));
+        std::unordered_set<int> warned_sensor_types;
+        for (int sensor_id = 0; sensor_id < model->nsensor; ++sensor_id) {
+            if (IsImportedAngularMomentumSensorType(model->sensor_type[sensor_id]) &&
+                model->sensor_objtype[sensor_id] == mjOBJ_BODY &&
+                model->sensor_objid[sensor_id] >= 0 &&
+                model->sensor_objid[sensor_id] < model->nbody) {
+                angular_momentum_sensor_ids_by_body[static_cast<std::size_t>(model->sensor_objid[sensor_id])].push_back(sensor_id);
+                continue;
+            }
 
-        if (model->sensor_objtype[sensor_id] != mjOBJ_SITE ||
-            model->sensor_objid[sensor_id] < 0 ||
-            model->sensor_objid[sensor_id] >= model->nsite) {
-            if (warned_sensor_types.insert(model->sensor_type[sensor_id]).second) {
-                LOG_WARN("MJCF sensor type {} is not imported because it is not attached to a site.",
+            if (model->sensor_objtype[sensor_id] != mjOBJ_SITE ||
+                model->sensor_objid[sensor_id] < 0 ||
+                model->sensor_objid[sensor_id] >= model->nsite) {
+                if (warned_sensor_types.insert(model->sensor_type[sensor_id]).second) {
+                    LOG_WARN("MJCF sensor type {} is not imported because it is not attached to a site.",
+                             model->sensor_type[sensor_id]);
+                }
+                continue;
+            }
+
+            const int site_id = model->sensor_objid[sensor_id];
+            if (IsImportedIMUSensorType(model->sensor_type[sensor_id])) {
+                imu_sensor_ids_by_site[static_cast<std::size_t>(site_id)].push_back(sensor_id);
+                sensor_site_ids.insert(site_id);
+            } else if (IsImportedContactSensorType(model->sensor_type[sensor_id])) {
+                contact_sensor_ids_by_site[static_cast<std::size_t>(site_id)].push_back(sensor_id);
+                sensor_site_ids.insert(site_id);
+            } else if (warned_sensor_types.insert(model->sensor_type[sensor_id]).second) {
+                LOG_WARN("MJCF sensor type {} is not imported as a Gobot sensor node.",
                          model->sensor_type[sensor_id]);
             }
-            continue;
         }
 
-        const int site_id = model->sensor_objid[sensor_id];
-        if (IsImportedIMUSensorType(model->sensor_type[sensor_id])) {
-            imu_sensor_ids_by_site[static_cast<std::size_t>(site_id)].push_back(sensor_id);
-        } else if (IsImportedContactSensorType(model->sensor_type[sensor_id])) {
-            contact_sensor_ids_by_site[static_cast<std::size_t>(site_id)].push_back(sensor_id);
-        } else if (warned_sensor_types.insert(model->sensor_type[sensor_id]).second) {
-            LOG_WARN("MJCF sensor type {} is not imported as a Gobot sensor node.",
-                     model->sensor_type[sensor_id]);
+        for (int body_id = 1; body_id < model->nbody; ++body_id) {
+            const std::vector<int>& sensor_ids =
+                    angular_momentum_sensor_ids_by_body[static_cast<std::size_t>(body_id)];
+            if (sensor_ids.empty()) {
+                continue;
+            }
+            const auto parent_iter = body_to_link_node.find(body_id);
+            if (parent_iter != body_to_link_node.end()) {
+                state->AddNode(MakeAngularMomentumSensorNode(model, body_id, parent_iter->second, sensor_ids));
+            }
+        }
+
+        for (int site_id = 0; site_id < model->nsite; ++site_id) {
+            const std::vector<int>& sensor_ids = imu_sensor_ids_by_site[static_cast<std::size_t>(site_id)];
+            if (sensor_ids.empty()) {
+                continue;
+            }
+            const int body_id = model->site_bodyid[site_id];
+            const auto parent_iter = body_to_link_node.find(body_id);
+            if (parent_iter != body_to_link_node.end()) {
+                state->AddNode(MakeIMUSensorNode(model, site_id, parent_iter->second, sensor_ids));
+            }
+        }
+
+        for (int site_id = 0; site_id < model->nsite; ++site_id) {
+            const std::vector<int>& sensor_ids = contact_sensor_ids_by_site[static_cast<std::size_t>(site_id)];
+            if (sensor_ids.empty()) {
+                continue;
+            }
+            const int body_id = model->site_bodyid[site_id];
+            const auto parent_iter = body_to_link_node.find(body_id);
+            if (parent_iter != body_to_link_node.end()) {
+                state->AddNode(MakeContactSensorNode(model, site_id, parent_iter->second, sensor_ids));
+            }
         }
     }
 
-    for (int body_id = 1; body_id < model->nbody; ++body_id) {
-        const std::vector<int>& sensor_ids =
-                angular_momentum_sensor_ids_by_body[static_cast<std::size_t>(body_id)];
-        if (sensor_ids.empty()) {
-            continue;
-        }
-        const auto parent_iter = body_to_link_node.find(body_id);
-        if (parent_iter != body_to_link_node.end()) {
-            state->AddNode(MakeAngularMomentumSensorNode(model, body_id, parent_iter->second, sensor_ids));
+    // Preserve named non-sensor MJCF <site> frames as lightweight Node3D markers.
+    std::unordered_map<int, std::unordered_set<std::string>> sibling_names_by_parent;
+    for (std::size_t i = 0; i < state->GetNodeCount(); ++i) {
+        if (const auto* nd = state->GetNodeData(i)) {
+            sibling_names_by_parent[nd->parent].insert(nd->name);
         }
     }
-
     for (int site_id = 0; site_id < model->nsite; ++site_id) {
-        const std::vector<int>& sensor_ids = imu_sensor_ids_by_site[static_cast<std::size_t>(site_id)];
-        if (sensor_ids.empty()) {
+        if (sensor_site_ids.contains(site_id)) {
+            continue;
+        }
+        const std::string raw_name = GetMuJoCoName(model, mjOBJ_SITE, site_id, "");
+        if (raw_name.empty()) {
             continue;
         }
         const int body_id = model->site_bodyid[site_id];
-        const auto parent_iter = body_to_link_node.find(body_id);
-        if (parent_iter != body_to_link_node.end()) {
-            state->AddNode(MakeIMUSensorNode(model, site_id, parent_iter->second, sensor_ids));
-        }
-    }
-
-    for (int site_id = 0; site_id < model->nsite; ++site_id) {
-        const std::vector<int>& sensor_ids = contact_sensor_ids_by_site[static_cast<std::size_t>(site_id)];
-        if (sensor_ids.empty()) {
+        int parent_node_index = -1;
+        if (body_id == 0) {
+            parent_node_index = robot_index;
+        } else if (const auto parent_iter = body_to_link_node.find(body_id);
+                   parent_iter != body_to_link_node.end()) {
+            parent_node_index = parent_iter->second;
+        } else {
             continue;
         }
-        const int body_id = model->site_bodyid[site_id];
-        const auto parent_iter = body_to_link_node.find(body_id);
-        if (parent_iter != body_to_link_node.end()) {
-            state->AddNode(MakeContactSensorNode(model, site_id, parent_iter->second, sensor_ids));
+        auto& siblings = sibling_names_by_parent[parent_node_index];
+        std::string node_name = raw_name;
+        if (siblings.contains(node_name)) {
+            node_name = raw_name + "_site";
+            int suffix = 2;
+            while (siblings.contains(node_name)) {
+                node_name = fmt::format("{}_site_{}", raw_name, suffix++);
+            }
         }
+        siblings.insert(node_name);
+
+        SceneState::NodeData site_node;
+        site_node.type = "Node3D";
+        site_node.name = std::move(node_name);
+        site_node.parent = parent_node_index;
+        AddTransformProperties(site_node,
+                               ToVector3(model->site_pos + 3 * site_id),
+                               ToMatrix3FromMuJoCoQuat(model->site_quat + 4 * site_id));
+        AddProperty(site_node, "groups", std::vector<std::string>{"mjcf_site"});
+        state->AddNode(std::move(site_node));
     }
 }
 
@@ -632,6 +687,73 @@ std::filesystem::path ResolveMJCFAssetPath(const std::filesystem::path& source_f
 std::string LocalizePath(const std::filesystem::path& path) {
     ProjectSettings* settings = ProjectSettings::s_singleton;
     return settings != nullptr ? settings->LocalizePath(path.string()) : path.string();
+}
+
+std::string SanitizeMJCFResourcePart(std::string value) {
+    for (char& c : value) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) {
+            c = '_';
+        }
+    }
+    return value.empty() ? "mjcf" : value;
+}
+
+bool IsInsideActiveProject(const std::filesystem::path& path, const ProjectSettings& settings) {
+    if (settings.GetProjectPath().empty()) {
+        return false;
+    }
+    return settings.LocalizePath(path.lexically_normal().string()).starts_with("res://");
+}
+
+std::string StageMJCFAssetIntoProject(const std::filesystem::path& resolved_path,
+                                      const std::filesystem::path& primary_root,
+                                      const std::filesystem::path& fallback_root,
+                                      const std::string& namespace_hint,
+                                      ResourceImportFiles* files) {
+    const std::filesystem::path normalized = resolved_path.lexically_normal();
+    ProjectSettings* settings = ProjectSettings::HasInstance() ? ProjectSettings::GetInstance() : nullptr;
+    if (settings == nullptr || settings->GetProjectPath().empty()) {
+        return normalized.string();
+    }
+    if (IsInsideActiveProject(normalized, *settings)) {
+        return settings->LocalizePath(normalized.string());
+    }
+    if (files == nullptr) {
+        return normalized.string();
+    }
+    if (!std::filesystem::exists(normalized)) {
+        LOG_ERROR("MJCF referenced asset does not exist: {}.", normalized.string());
+        return normalized.string();
+    }
+
+    auto try_relative = [&](const std::filesystem::path& root) -> std::filesystem::path {
+        if (root.empty() || !std::filesystem::exists(root)) {
+            return {};
+        }
+        std::error_code ec;
+        const std::filesystem::path rel = std::filesystem::relative(normalized, root.lexically_normal(), ec);
+        if (ec || rel.empty() || rel.native().starts_with("..")) {
+            return {};
+        }
+        return rel;
+    };
+
+    std::filesystem::path relative_asset = try_relative(primary_root);
+    if (relative_asset.empty()) {
+        relative_asset = try_relative(fallback_root);
+    }
+    if (relative_asset.empty()) {
+        relative_asset = normalized.filename();
+    }
+
+    const std::filesystem::path project_dest =
+            std::filesystem::path(settings->GetProjectPath()) / "assets" /
+            SanitizeMJCFResourcePart(namespace_hint) / relative_asset;
+    const std::string localized = settings->LocalizePath(project_dest.string());
+    files->Add(localized, normalized, project_dest);
+    return localized;
 }
 
 std::string MakeUniqueVisualName(const mjModel* model, int geom_id) {
@@ -721,18 +843,38 @@ void NormalizeMJCFAssetPaths(mjSpec* spec, const std::filesystem::path& source_f
     mjs_setString(spec->modelfiledir, "");
 }
 
-std::unordered_map<int, std::string> BuildMeshAssetPaths(const std::string& input_path) {
-    std::unordered_map<int, std::string> mesh_paths;
+struct MJCFMeshAssetTable {
+    std::filesystem::path primary_root;
+    std::filesystem::path fallback_root;
+    std::string namespace_hint;
+    std::unordered_map<int, std::filesystem::path> resolved_paths;
+};
+
+MJCFMeshAssetTable BuildMeshAssetTable(const std::string& input_path, const std::string& namespace_hint) {
+    MJCFMeshAssetTable table;
+    const std::filesystem::path source_file(input_path);
+    table.fallback_root = source_file.parent_path();
+    table.namespace_hint = namespace_hint.empty() ? source_file.stem().string() : namespace_hint;
+
     char error[kMuJoCoErrorBufferSize] = {};
     std::unique_ptr<mjSpec, decltype(&mj_deleteSpec)> spec(
             mj_parseXML(input_path.c_str(), nullptr, error, sizeof(error)),
             mj_deleteSpec);
     if (!spec) {
         LOG_ERROR("MuJoCo failed to parse MJCF '{}' while resolving mesh assets: {}.", input_path, error);
-        return mesh_paths;
+        return table;
     }
 
-    const std::filesystem::path source_file(input_path);
+    const std::string original_mesh_dir = ReadMuJoCoString(spec->compiler.meshdir);
+    if (!original_mesh_dir.empty()) {
+        const std::filesystem::path raw_mesh_dir(original_mesh_dir);
+        table.primary_root = raw_mesh_dir.is_absolute()
+                                     ? raw_mesh_dir.lexically_normal()
+                                     : (source_file.parent_path() / raw_mesh_dir).lexically_normal();
+    } else {
+        table.primary_root = table.fallback_root;
+    }
+
     NormalizeMJCFAssetPaths(spec.get(), source_file);
     const std::string mesh_dir = ReadMuJoCoString(spec->compiler.meshdir);
     for (mjsElement* element = mjs_firstElement(spec.get(), mjOBJ_MESH);
@@ -749,10 +891,10 @@ std::unordered_map<int, std::string> BuildMeshAssetPaths(const std::string& inpu
             continue;
         }
 
-        mesh_paths[mesh_id] = LocalizePath(ResolveMJCFAssetPath(source_file, mesh_dir, file));
+        table.resolved_paths[mesh_id] = ResolveMJCFAssetPath(source_file, mesh_dir, file);
     }
 
-    return mesh_paths;
+    return table;
 }
 
 SceneState::NodeData MakeRobotNode(const std::string& name, const std::string& source_path) {
@@ -1186,11 +1328,166 @@ SceneState::NodeData MakeGeomCollisionNode(const mjModel* model, int geom_id, in
     return node_data;
 }
 
+Ref<PBRMaterial3D> MakeGeomVisualMaterial(const mjModel* model, int geom_id, const Color& color) {
+    Ref<PBRMaterial3D> material = MakeRef<PBRMaterial3D>();
+    material->SetAlbedo(color);
+    if (const int material_id = model->geom_matid[geom_id]; material_id >= 0 && material_id < model->nmat) {
+        material->SetMetallic(static_cast<RealType>(model->mat_metallic[material_id]));
+        material->SetRoughness(static_cast<RealType>(model->mat_roughness[material_id]));
+        material->SetSpecular(static_cast<RealType>(model->mat_specular[material_id]));
+    }
+    return material;
+}
+
+Ref<ArrayMesh> MakeZAlignedCapsuleVisualMesh(RealType radius, RealType half_length) {
+    constexpr int kRadialSegments = 20;
+    constexpr int kHemisphereRings = 6;
+    const RealType safe_radius = std::max<RealType>(radius, static_cast<RealType>(1e-5));
+    const RealType safe_half = std::max<RealType>(half_length, static_cast<RealType>(0.0));
+
+    std::vector<Vector3> vertices;
+    std::vector<Vector3> normals;
+    std::vector<Vector2> uv0;
+    std::vector<std::uint32_t> indices;
+
+    const int total_rings = 2 * kHemisphereRings + 2;
+    const int stride = kRadialSegments + 1;
+    vertices.reserve(static_cast<std::size_t>(total_rings * stride));
+    normals.reserve(vertices.capacity());
+    uv0.reserve(vertices.capacity());
+
+    auto push_ring = [&](RealType z_center, RealType theta, RealType v) {
+        const RealType sin_t = std::sin(theta);
+        const RealType cos_t = std::cos(theta);
+        for (int seg = 0; seg <= kRadialSegments; ++seg) {
+            const RealType u = static_cast<RealType>(seg) / static_cast<RealType>(kRadialSegments);
+            const RealType phi = static_cast<RealType>(2.0 * Math_PI) * u;
+            const Vector3 normal{std::cos(phi) * sin_t, std::sin(phi) * sin_t, cos_t};
+            vertices.emplace_back(normal.x() * safe_radius,
+                                  normal.y() * safe_radius,
+                                  z_center + normal.z() * safe_radius);
+            normals.push_back(normal);
+            uv0.emplace_back(u, v);
+        }
+    };
+
+    // Top hemisphere: theta from 0 (+Z pole) to pi/2 (top equator)
+    for (int r = 0; r <= kHemisphereRings; ++r) {
+        const RealType frac = static_cast<RealType>(r) / static_cast<RealType>(kHemisphereRings);
+        push_ring(safe_half, static_cast<RealType>(0.5 * Math_PI) * frac, frac * static_cast<RealType>(0.35));
+    }
+    // Bottom hemisphere: theta from pi/2 (bottom equator) to pi (-Z pole)
+    for (int r = 0; r <= kHemisphereRings; ++r) {
+        const RealType frac = static_cast<RealType>(r) / static_cast<RealType>(kHemisphereRings);
+        push_ring(-safe_half,
+                  static_cast<RealType>(0.5 * Math_PI) * (static_cast<RealType>(1.0) + frac),
+                  static_cast<RealType>(0.65) + frac * static_cast<RealType>(0.35));
+    }
+
+    for (int r = 0; r < total_rings - 1; ++r) {
+        for (int seg = 0; seg < kRadialSegments; ++seg) {
+            const auto a = static_cast<std::uint32_t>(r * stride + seg);
+            const auto b = static_cast<std::uint32_t>((r + 1) * stride + seg);
+            const std::uint32_t c = a + 1;
+            const std::uint32_t d = b + 1;
+            indices.insert(indices.end(), {a, b, c, c, b, d});
+        }
+    }
+
+    Ref<ArrayMesh> mesh = MakeRef<ArrayMesh>();
+    mesh->SetSurface(vertices, indices, normals, {}, {}, uv0);
+    return mesh;
+}
+
+Ref<Mesh> MakePrimitiveVisualMesh(const mjModel* model, int geom_id, Matrix3* out_local_rot) {
+    if (out_local_rot != nullptr) {
+        *out_local_rot = Matrix3::Identity();
+    }
+    const mjtNum* size = model->geom_size + 3 * geom_id;
+    switch (model->geom_type[geom_id]) {
+        case mjGEOM_BOX: {
+            Ref<BoxMesh> mesh = MakeRef<BoxMesh>();
+            mesh->SetSize(Vector3{
+                    static_cast<RealType>(size[0] * 2.0),
+                    static_cast<RealType>(size[1] * 2.0),
+                    static_cast<RealType>(size[2] * 2.0)});
+            return dynamic_pointer_cast<Mesh>(mesh);
+        }
+        case mjGEOM_SPHERE: {
+            Ref<SphereMesh> mesh = MakeRef<SphereMesh>();
+            mesh->SetRadius(static_cast<RealType>(size[0]));
+            return dynamic_pointer_cast<Mesh>(mesh);
+        }
+        case mjGEOM_CYLINDER: {
+            Ref<CylinderMesh> mesh = MakeRef<CylinderMesh>();
+            mesh->SetRadius(static_cast<RealType>(size[0]));
+            mesh->SetHeight(static_cast<RealType>(size[1] * 2.0));
+            if (out_local_rot != nullptr) {
+                // CylinderMesh is Y-aligned; rotate +90 deg about X so local +Y maps to MuJoCo +Z.
+                *out_local_rot = Eigen::AngleAxis<RealType>(
+                        static_cast<RealType>(0.5 * Math_PI), Vector3::UnitX()).toRotationMatrix();
+            }
+            return dynamic_pointer_cast<Mesh>(mesh);
+        }
+        case mjGEOM_PLANE: {
+            Ref<PlaneMesh> mesh = MakeRef<PlaneMesh>();
+            const RealType width = size[0] > 0.0 ? static_cast<RealType>(size[0] * 2.0) : static_cast<RealType>(20.0);
+            const RealType depth = size[1] > 0.0 ? static_cast<RealType>(size[1] * 2.0) : static_cast<RealType>(20.0);
+            mesh->SetSize(Vector2{width, depth});
+            return dynamic_pointer_cast<Mesh>(mesh);
+        }
+        case mjGEOM_CAPSULE:
+            return dynamic_pointer_cast<Mesh>(MakeZAlignedCapsuleVisualMesh(
+                    static_cast<RealType>(size[0]), static_cast<RealType>(size[1])));
+        default:
+            return {};
+    }
+}
+
+bool ShouldEmitPrimitiveVisual(const mjModel* model, int geom_id, bool collides) {
+    const int group = model->geom_group[geom_id];
+    if (!collides) {
+        return group < 3;
+    }
+    return group == 1 || group == 2;
+}
+
+SceneState::NodeData MakeGeomPrimitiveVisualNode(const mjModel* model,
+                                                 int geom_id,
+                                                 int parent,
+                                                 bool collides) {
+    SceneState::NodeData node_data;
+    node_data.type = "MeshInstance3D";
+    const std::string base_name = GetMuJoCoName(model, mjOBJ_GEOM, geom_id, fmt::format("geom_{}", geom_id));
+    node_data.name = collides ? base_name + "__visual" : base_name;
+    node_data.parent = parent;
+
+    Matrix3 mesh_local_rot = Matrix3::Identity();
+    Ref<Mesh> mesh = MakePrimitiveVisualMesh(model, geom_id, &mesh_local_rot);
+    const Matrix3 geom_rot = ToMatrix3FromMuJoCoQuat(model->geom_quat + 4 * geom_id);
+    AddTransformProperties(node_data, ToVector3(model->geom_pos + 3 * geom_id), geom_rot * mesh_local_rot);
+
+    const Color color = GetGeomColor(model, geom_id);
+    Ref<PBRMaterial3D> material = MakeGeomVisualMaterial(model, geom_id, color);
+    if (mesh.IsValid()) {
+        if (auto prim = dynamic_pointer_cast<PrimitiveMesh>(mesh); prim.IsValid()) {
+            prim->SetMaterial(dynamic_pointer_cast<Material>(material));
+        } else if (auto arr = dynamic_pointer_cast<ArrayMesh>(mesh); arr.IsValid()) {
+            arr->SetMaterial(dynamic_pointer_cast<Material>(material));
+        }
+        AddProperty(node_data, "mesh", mesh);
+    }
+    AddProperty(node_data, "surface_color", color);
+    AddProperty(node_data, "material", dynamic_pointer_cast<Material>(material));
+    return node_data;
+}
+
 SceneState::NodeData MakeGeomVisualNode(const mjModel* model,
                                         int geom_id,
                                         int parent,
-                                        const std::unordered_map<int, std::string>& mesh_paths,
-                                        RobotImportMeshes& meshes) {
+                                        const MJCFMeshAssetTable& mesh_assets,
+                                        RobotImportMeshes& meshes,
+                                        ResourceImportFiles* import_files) {
     SceneState::NodeData node_data;
     node_data.type = "MeshInstance3D";
     node_data.name = MakeUniqueVisualName(model, geom_id);
@@ -1204,9 +1501,15 @@ SceneState::NodeData MakeGeomVisualNode(const mjModel* model,
     InvertFrameAccumulation(position, quaternion, model->mesh_pos + 3 * mesh_id, model->mesh_quat + 4 * mesh_id);
     AddTransformProperties(node_data, ToVector3(position), ToMatrix3FromMuJoCoQuat(quaternion));
 
-    auto mesh_path_iter = mesh_paths.find(mesh_id);
-    if (mesh_path_iter != mesh_paths.end()) {
-        auto mesh = meshes.Get(mesh_path_iter->second);
+    auto mesh_path_iter = mesh_assets.resolved_paths.find(mesh_id);
+    if (mesh_path_iter != mesh_assets.resolved_paths.end()) {
+        const std::string resource_path = StageMJCFAssetIntoProject(
+                mesh_path_iter->second,
+                mesh_assets.primary_root,
+                mesh_assets.fallback_root,
+                mesh_assets.namespace_hint,
+                import_files);
+        auto mesh = meshes.Get(resource_path);
         AddProperty(node_data, "mesh", mesh);
     }
 
@@ -1217,15 +1520,7 @@ SceneState::NodeData MakeGeomVisualNode(const mjModel* model,
             static_cast<RealType>(scale[2])});
     const Color color = GetGeomColor(model, geom_id);
     AddProperty(node_data, "surface_color", color);
-
-    Ref<PBRMaterial3D> material = MakeRef<PBRMaterial3D>();
-    material->SetAlbedo(color);
-    if (const int material_id = model->geom_matid[geom_id]; material_id >= 0 && material_id < model->nmat) {
-        material->SetMetallic(static_cast<RealType>(model->mat_metallic[material_id]));
-        material->SetRoughness(static_cast<RealType>(model->mat_roughness[material_id]));
-        material->SetSpecular(static_cast<RealType>(model->mat_specular[material_id]));
-    }
-    AddProperty(node_data, "material", dynamic_pointer_cast<Material>(material));
+    AddProperty(node_data, "material", dynamic_pointer_cast<Material>(MakeGeomVisualMaterial(model, geom_id, color)));
     return node_data;
 }
 
@@ -1287,42 +1582,41 @@ void ApplyActuatorsToJoints(const mjModel* model, std::unordered_map<int, SceneS
 }
 #endif
 
-} // namespace
-
-bool ResourceFormatLoaderMJCF::IsMuJoCoAvailable() {
-#ifdef GOBOT_HAS_MUJOCO
-    return true;
-#else
-    return false;
-#endif
-}
-
-Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
-                                             const std::string& original_path,
-                                             CacheMode cache_mode) {
-    last_error_.clear();
+Ref<Resource> ReadMJCFPackedScene(const std::string& path,
+                                  const std::string& original_path,
+                                  RobotImportMeshes& meshes,
+                                  ResourceImportFiles* import_files,
+                                  std::string* out_error) {
+    if (out_error != nullptr) {
+        out_error->clear();
+    }
+    auto set_error = [&](std::string message) -> Ref<Resource> {
+        if (out_error != nullptr) {
+            *out_error = std::move(message);
+        }
+        return {};
+    };
     const std::string input_path = ResolveInputPath(path);
     const std::string xml = ReadTextFile(input_path);
     if (xml.empty() || !LooksLikeMJCF(xml)) {
-        last_error_ = fmt::format("File '{}' is empty or is not a valid MJCF document.", path);
-        return {};
+        return set_error(fmt::format("File '{}' is empty or is not a valid MJCF document.", path));
     }
 
 #ifndef GOBOT_HAS_MUJOCO
-    last_error_ = fmt::format(
+    const std::string err = fmt::format(
             "MuJoCo support is disabled. Reconfigure with -DGOB_BUILD_MUJOCO=ON to load MJCF file {}.",
             path);
-    LOG_ERROR("{}", last_error_);
-    return {};
+    LOG_ERROR("{}", err);
+    return set_error(err);
 #else
     char error[kMuJoCoErrorBufferSize] = {};
     std::unique_ptr<mjSpec, decltype(&mj_deleteSpec)> spec(
             mj_parseXML(input_path.c_str(), nullptr, error, sizeof(error)),
             mj_deleteSpec);
     if (!spec) {
-        last_error_ = fmt::format("MuJoCo failed to parse MJCF '{}': {}.", path, error);
-        LOG_ERROR("{}", last_error_);
-        return {};
+        const std::string err = fmt::format("MuJoCo failed to parse MJCF '{}': {}.", path, error);
+        LOG_ERROR("{}", err);
+        return set_error(err);
     }
 
     NormalizeMJCFAssetPaths(spec.get(), std::filesystem::path(input_path));
@@ -1330,25 +1624,25 @@ Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
     std::unique_ptr<mjModel, decltype(&mj_deleteModel)> model(mj_compile(spec.get(), nullptr), mj_deleteModel);
     if (!model) {
         const char* compile_error = mjs_getError(spec.get());
-        last_error_ = fmt::format("MuJoCo failed to compile MJCF '{}': {}.",
-                                  path, compile_error != nullptr ? compile_error : "unknown error");
-        LOG_ERROR("{}", last_error_);
-        return {};
+        const std::string err = fmt::format("MuJoCo failed to compile MJCF '{}': {}.",
+                                            path, compile_error != nullptr ? compile_error : "unknown error");
+        LOG_ERROR("{}", err);
+        return set_error(err);
     }
 
     std::unordered_map<int, JointMimicImport> joint_mimics;
     std::string mimic_error;
     if (!ExtractJointMimicEqualities(model.get(), &joint_mimics, &mimic_error)) {
-        last_error_ = fmt::format("MJCF '{}': {}", path, mimic_error);
-        LOG_ERROR("{}", last_error_);
-        return {};
+        const std::string err = fmt::format("MJCF '{}': {}", path, mimic_error);
+        LOG_ERROR("{}", err);
+        return set_error(err);
     }
 
     std::unique_ptr<mjData, decltype(&mj_deleteData)> data(mj_makeData(model.get()), mj_deleteData);
     if (!data) {
-        last_error_ = fmt::format("MuJoCo failed to allocate data while importing MJCF '{}'.", path);
-        LOG_ERROR("{}", last_error_);
-        return {};
+        const std::string err = fmt::format("MuJoCo failed to allocate data while importing MJCF '{}'.", path);
+        LOG_ERROR("{}", err);
+        return set_error(err);
     }
     mj_forward(model.get(), data.get());
     ApplyStandKeyframeToData(model.get(), data.get());
@@ -1357,8 +1651,7 @@ Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
     Ref<SceneState> state = packed_scene->GetState();
 
     const std::string model_name = ReadMJCFModelName(xml);
-    const std::unordered_map<int, std::string> mesh_paths = BuildMeshAssetPaths(input_path);
-    RobotImportMeshes meshes(cache_mode);
+    const MJCFMeshAssetTable mesh_assets = BuildMeshAssetTable(input_path, model_name);
     auto robot_node = MakeRobotNode(model_name, original_path.empty() ? path : original_path);
     std::vector<std::array<std::string, 2>> exclusions;
     for (int i = 0; i < model->nexclude; ++i) {
@@ -1371,17 +1664,33 @@ Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
     AddProperty(robot_node, "collision_exclusions", exclusions);
     const int robot_index = state->AddNode(robot_node);
 
-    // World-attached collision geometry stays static, outside all Link3D nodes.
+    // World-attached geometry stays static, outside all Link3D nodes.
     for (int offset = 0; offset < model->body_geomnum[0]; ++offset) {
         const int geom_id = model->body_geomadr[0] + offset;
-        if ((model->geom_contype[geom_id] != 0 || model->geom_conaffinity[geom_id] != 0) &&
-            MakeGeomShape(model.get(), geom_id).IsValid()) {
+        const bool collides = model->geom_contype[geom_id] != 0 || model->geom_conaffinity[geom_id] != 0;
+        const int group = model->geom_group[geom_id];
+        if (model->geom_type[geom_id] == mjGEOM_MESH && model->geom_dataid[geom_id] >= 0) {
+            if (collides && MakeGeomShape(model.get(), geom_id).IsValid()) {
+                state->AddNode(MakeGeomCollisionNode(model.get(), geom_id, robot_index));
+            }
+            if (group < 3) {
+                auto visual = MakeGeomVisualNode(model.get(), geom_id, robot_index, mesh_assets, meshes, import_files);
+                if (collides) {
+                    visual.name += "__visual";
+                }
+                state->AddNode(std::move(visual));
+            }
+            continue;
+        }
+        if (collides && MakeGeomShape(model.get(), geom_id).IsValid()) {
             state->AddNode(MakeGeomCollisionNode(model.get(), geom_id, robot_index));
+        }
+        if (ShouldEmitPrimitiveVisual(model.get(), geom_id, collides)) {
+            state->AddNode(MakeGeomPrimitiveVisualNode(model.get(), geom_id, robot_index, collides));
         }
     }
 
     std::unordered_map<int, int> body_to_link_node;
-    std::unordered_map<int, SceneState::NodeData> joint_nodes;
     for (int body_id = 1; body_id < model->nbody; ++body_id) {
         const int parent_body_id = model->body_parentid[body_id];
         const int parent_link_index = parent_body_id > 0 && body_to_link_node.contains(parent_body_id)
@@ -1420,11 +1729,12 @@ Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
             link_parent_index = state->AddNode(fixed);
             link_parent_world_transform = body_world_transform;
         }
+        std::unordered_map<int, SceneState::NodeData> body_joint_nodes;
         for (int joint_offset = 0; joint_offset < model->body_jntnum[body_id]; ++joint_offset) {
             const int joint_id = model->body_jntadr[body_id] + joint_offset;
             const Affine3 joint_world_transform = GetJointWorldTransform(model.get(), data.get(), joint_id, body_id);
             const Affine3 joint_local_transform = joint_parent_world_transform.inverse() * joint_world_transform;
-            auto [it, inserted] = joint_nodes.emplace(
+            auto [it, inserted] = body_joint_nodes.emplace(
                     joint_id,
                     MakeBodyJointNode(model.get(), joint_id, parent_link_index, parent_link, child_link,
                                       joint_local_transform,
@@ -1444,15 +1754,17 @@ Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
             joint_parent_world_transform = joint_world_transform;
         }
 
-        ApplyActuatorsToJoints(model.get(), &joint_nodes);
-        for (int joint_offset = 0; joint_offset < model->body_jntnum[body_id]; ++joint_offset) {
-            const int joint_id = model->body_jntadr[body_id] + joint_offset;
-            auto joint_iter = joint_nodes.find(joint_id);
-            if (joint_iter != joint_nodes.end()) {
-                joint_iter->second.parent = link_parent_index;
-                link_parent_index = state->AddNode(joint_iter->second);
-                link_parent_world_transform =
-                        GetJointWorldTransform(model.get(), data.get(), joint_id, body_id);
+        if (!body_joint_nodes.empty()) {
+            ApplyActuatorsToJoints(model.get(), &body_joint_nodes);
+            for (int joint_offset = 0; joint_offset < model->body_jntnum[body_id]; ++joint_offset) {
+                const int joint_id = model->body_jntadr[body_id] + joint_offset;
+                auto joint_iter = body_joint_nodes.find(joint_id);
+                if (joint_iter != body_joint_nodes.end()) {
+                    joint_iter->second.parent = link_parent_index;
+                    link_parent_index = state->AddNode(joint_iter->second);
+                    link_parent_world_transform =
+                            GetJointWorldTransform(model.get(), data.get(), joint_id, body_id);
+                }
             }
         }
 
@@ -1463,26 +1775,63 @@ Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
 
         for (int geom_offset = 0; geom_offset < model->body_geomnum[body_id]; ++geom_offset) {
             const int geom_id = model->body_geomadr[body_id] + geom_offset;
+            const bool collides = model->geom_contype[geom_id] != 0 || model->geom_conaffinity[geom_id] != 0;
+            const int group = model->geom_group[geom_id];
             if (model->geom_type[geom_id] == mjGEOM_MESH && model->geom_dataid[geom_id] >= 0) {
-                auto visual = MakeGeomVisualNode(model.get(), geom_id, link_index, mesh_paths, meshes);
-                if (model->geom_contype[geom_id] != 0 || model->geom_conaffinity[geom_id] != 0) {
-                    visual.name += "__visual";
+                if (collides) {
                     state->AddNode(MakeGeomCollisionNode(model.get(), geom_id, link_index));
                 }
-                state->AddNode(visual);
+                if (group < 3) {
+                    auto visual = MakeGeomVisualNode(model.get(), geom_id, link_index, mesh_assets, meshes, import_files);
+                    if (collides) {
+                        visual.name += "__visual";
+                    }
+                    state->AddNode(std::move(visual));
+                }
                 continue;
             }
-            if (!MakeGeomShape(model.get(), geom_id).IsValid()) {
-                continue;
+            if (collides && MakeGeomShape(model.get(), geom_id).IsValid()) {
+                state->AddNode(MakeGeomCollisionNode(model.get(), geom_id, link_index));
             }
-            state->AddNode(MakeGeomCollisionNode(model.get(), geom_id, link_index));
+            if (ShouldEmitPrimitiveVisual(model.get(), geom_id, collides)) {
+                state->AddNode(MakeGeomPrimitiveVisualNode(model.get(), geom_id, link_index, collides));
+            }
         }
     }
-    AddSensorsToSceneState(state, model.get(), body_to_link_node);
+    AddSensorsAndSitesToSceneState(state, model.get(), body_to_link_node, robot_index);
 
     LOG_INFO("MJCF '{}' generated PackedScene with {} nodes.", path, state->GetNodeCount());
     return packed_scene;
 #endif
+}
+
+} // namespace
+
+bool ResourceFormatLoaderMJCF::IsMuJoCoAvailable() {
+#ifdef GOBOT_HAS_MUJOCO
+    return true;
+#else
+    return false;
+#endif
+}
+
+Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
+                                             const std::string& original_path,
+                                             CacheMode cache_mode) {
+    ResourceImportFiles files;
+    auto* pending = cache_mode == CacheMode::Ignore ? nullptr : &files;
+    RobotImportMeshes meshes(cache_mode, pending);
+    Ref<Resource> resource = ReadMJCFPackedScene(path, original_path, meshes, pending, &last_error_);
+    if (!resource.IsValid() || !files.Commit()) {
+        return {};
+    }
+    meshes.Publish();
+    return resource;
+}
+
+Ref<Resource> ResourceFormatLoaderMJCF::LoadForImport(const std::string& path, ResourceImportFiles& files) {
+    RobotImportMeshes meshes(CacheMode::Ignore, &files);
+    return ReadMJCFPackedScene(path, path, meshes, &files, &last_error_);
 }
 
 bool ResourceFormatLoaderMJCF::RecognizePath(const std::string& path, const std::string& type_hint) const {

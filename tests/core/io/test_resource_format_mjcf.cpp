@@ -6,8 +6,10 @@
 #include <fstream>
 
 #include <gobot/core/config/project_setting.hpp>
+#include <gobot/core/io/resource_format_mesh.hpp>
 #include <gobot/core/io/resource_format_mjcf.hpp>
 #include <gobot/core/io/resource_format_scene.hpp>
+#include <gobot/core/io/resource_import_files.hpp>
 #include <gobot/core/io/resource_loader.hpp>
 #include <gobot/core/io/resource_saver.hpp>
 #include <gobot/physics/physics_server.hpp>
@@ -23,6 +25,7 @@
 #include <gobot/scene/resources/convex_mesh_shape_3d.hpp>
 #include <gobot/scene/resources/plane_shape_3d.hpp>
 #include <gobot/scene/resources/physics_material_3d.hpp>
+#include <gobot/scene/resources/primitive_mesh.hpp>
 #include <gobot/scene/resources/material.hpp>
 #include <gobot/scene/resources/packed_scene.hpp>
 #include <gobot/scene/robot_3d.hpp>
@@ -1697,5 +1700,204 @@ TEST(TestResourceFormatMJCF, roundtrips_nonzero_joint_ref_negative_multiplier_an
     gobot::Object::Delete(reloaded_root);
     gobot::Object::Delete(imported_root);
     std::filesystem::remove_all(fixture_dir);
+}
+
+TEST(TestResourceFormatMJCF, imports_primitive_visuals_filters_collision_group_meshes_and_preserves_sites) {
+    const std::filesystem::path fixture_dir =
+            std::filesystem::temp_directory_path() / "gobot_mjcf_s12_visuals_and_sites";
+    std::filesystem::remove_all(fixture_dir);
+    std::filesystem::create_directories(fixture_dir);
+    const std::filesystem::path mesh_path = fixture_dir / "hull.obj";
+    {
+        std::ofstream mesh_out(mesh_path);
+        mesh_out << "v 0 0 0\nv 0.1 0 0\nv 0 0.1 0\nv 0 0 0.1\n"
+                 << "f 1 3 2\nf 1 2 4\nf 2 3 4\nf 3 1 4\n";
+    }
+    const std::filesystem::path xml_path = fixture_dir / "visuals_and_sites.xml";
+    {
+        std::ofstream xml_out(xml_path);
+        xml_out << R"(
+<mujoco model="visuals_and_sites">
+  <compiler angle="radian"/>
+  <asset>
+    <mesh name="hull_mesh" file="hull.obj"/>
+  </asset>
+  <worldbody>
+    <geom name="world_table" type="box" pos="1 0 0.5" size="0.4 0.5 0.04" group="2" rgba="0.2 0.3 0.4 1"/>
+    <body name="base_link" pos="0 0 0.5">
+      <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
+      <geom name="dual_box" type="box" size="0.05 0.04 0.03" group="2" rgba="0.5 0.6 0.7 1"/>
+      <geom name="dual_cyl" type="cylinder" size="0.02 0.06" pos="0.1 0 0" quat="0.70710678 0.70710678 0 0" group="2" rgba="0.1 0.2 0.3 1"/>
+      <geom name="dual_sphere" type="sphere" size="0.03" pos="0 0.1 0" group="2" rgba="0.8 0.2 0.2 1"/>
+      <geom name="dual_capsule" type="capsule" size="0.015 0.04" pos="0 -0.1 0" group="2" rgba="0.2 0.8 0.2 1"/>
+      <geom name="visual_lip" type="cylinder" size="0.015 0.002" pos="0 0 -0.05" contype="0" conaffinity="0" group="2" rgba="0.1 0.1 0.1 1"/>
+      <geom name="collision_only_hull" type="mesh" mesh="hull_mesh" group="3" contype="1" conaffinity="1" rgba="1 0.45 0.05 0.25"/>
+      <geom name="debug_preview" type="capsule" size="0.05 0.05" group="4" contype="0" conaffinity="0"/>
+      <site name="tool_tip" pos="0.01 -0.02 0.03" quat="0 1 0 0" size="0.002" group="4"/>
+    </body>
+  </worldbody>
+</mujoco>
+)";
+    }
+
+    gobot::ResourceFormatLoaderMJCF loader;
+    gobot::Ref<gobot::Resource> resource =
+            loader.Load(xml_path.string(), xml_path.string(), gobot::ResourceFormatLoader::CacheMode::Ignore);
+    ASSERT_TRUE(resource.IsValid()) << loader.GetLastError();
+    auto packed = gobot::dynamic_pointer_cast<gobot::PackedScene>(resource);
+    ASSERT_TRUE(packed.IsValid());
+
+    gobot::Node* root = packed->Instantiate();
+    ASSERT_NE(root, nullptr);
+
+    // Dual visual+collision primitives in group=2 emit both CollisionShape3D and MeshInstance3D (__visual).
+    EXPECT_NE(gobot::Object::PointerCastTo<gobot::CollisionShape3D>(FindNodeByName(root, "world_table")), nullptr);
+    EXPECT_NE(gobot::Object::PointerCastTo<gobot::MeshInstance3D>(FindNodeByName(root, "world_table__visual")), nullptr);
+    EXPECT_NE(gobot::Object::PointerCastTo<gobot::CollisionShape3D>(FindNodeByName(root, "dual_box")), nullptr);
+    auto* box_vis = gobot::Object::PointerCastTo<gobot::MeshInstance3D>(FindNodeByName(root, "dual_box__visual"));
+    ASSERT_NE(box_vis, nullptr);
+    auto box_mesh = gobot::dynamic_pointer_cast<gobot::BoxMesh>(box_vis->GetMesh());
+    ASSERT_TRUE(box_mesh.IsValid());
+    EXPECT_TRUE(box_mesh->GetSize().isApprox(gobot::Vector3(0.10, 0.08, 0.06), 1e-5));
+
+    // Tilted cylinder visual: geom_quat = Rx(+90 deg) maps MuJoCo +Z to -Y; visual CylinderMesh (local +Y)
+    // rotated by geom_quat * Rx(+90 deg) must also map local +Y to -Y.
+    EXPECT_NE(gobot::Object::PointerCastTo<gobot::CollisionShape3D>(FindNodeByName(root, "dual_cyl")), nullptr);
+    auto* cyl_vis = gobot::Object::PointerCastTo<gobot::MeshInstance3D>(FindNodeByName(root, "dual_cyl__visual"));
+    ASSERT_NE(cyl_vis, nullptr);
+    auto cyl_mesh = gobot::dynamic_pointer_cast<gobot::CylinderMesh>(cyl_vis->GetMesh());
+    ASSERT_TRUE(cyl_mesh.IsValid());
+    EXPECT_NEAR(cyl_mesh->GetRadius(), 0.02, 1e-5);
+    EXPECT_NEAR(cyl_mesh->GetHeight(), 0.12, 1e-5);
+    const gobot::Vector3 cyl_axis_in_body = cyl_vis->GetTransform().linear() * gobot::Vector3::UnitY();
+    EXPECT_TRUE(cyl_axis_in_body.isApprox(gobot::Vector3(0.0, -1.0, 0.0), 1e-4))
+            << cyl_axis_in_body.transpose();
+
+    EXPECT_NE(gobot::Object::PointerCastTo<gobot::CollisionShape3D>(FindNodeByName(root, "dual_sphere")), nullptr);
+    EXPECT_NE(gobot::Object::PointerCastTo<gobot::MeshInstance3D>(FindNodeByName(root, "dual_sphere__visual")), nullptr);
+    EXPECT_NE(gobot::Object::PointerCastTo<gobot::CollisionShape3D>(FindNodeByName(root, "dual_capsule")), nullptr);
+    EXPECT_NE(gobot::Object::PointerCastTo<gobot::MeshInstance3D>(FindNodeByName(root, "dual_capsule__visual")), nullptr);
+
+    // Visual-only primitive emits MeshInstance3D only (no CollisionShape3D).
+    EXPECT_EQ(gobot::Object::PointerCastTo<gobot::CollisionShape3D>(FindNodeByName(root, "visual_lip")), nullptr);
+    EXPECT_NE(gobot::Object::PointerCastTo<gobot::MeshInstance3D>(FindNodeByName(root, "visual_lip")), nullptr);
+
+    // Collision-only mesh in group=3 emits CollisionShape3D only (no visual hull clutter).
+    EXPECT_NE(gobot::Object::PointerCastTo<gobot::CollisionShape3D>(FindNodeByName(root, "collision_only_hull")), nullptr);
+    EXPECT_EQ(FindNodeByName(root, "collision_only_hull__visual"), nullptr);
+
+    // Debug/preview non-colliding geom in group=4 is skipped from both physics and visuals.
+    EXPECT_EQ(FindNodeByName(root, "debug_preview"), nullptr);
+    EXPECT_EQ(FindNodeByName(root, "debug_preview__visual"), nullptr);
+
+    // Non-sensor named <site> is preserved as Node3D with persistent group "mjcf_site".
+    auto* site_node = gobot::Object::PointerCastTo<gobot::Node3D>(FindNodeByName(root, "tool_tip"));
+    ASSERT_NE(site_node, nullptr);
+    EXPECT_TRUE(site_node->IsInGroup("mjcf_site"));
+    EXPECT_TRUE(site_node->GetPosition().isApprox(gobot::Vector3(0.01, -0.02, 0.03), 1e-5));
+
+    gobot::Object::Delete(root);
+    std::filesystem::remove_all(fixture_dir);
+}
+
+TEST(TestResourceFormatMJCF, stages_external_mjcf_meshes_into_project_independent_of_source_xml) {
+    const std::filesystem::path base_dir =
+            std::filesystem::temp_directory_path() / "gobot_mjcf_s12_standalone_stage";
+    const std::filesystem::path external_dir = base_dir / "external_source";
+    const std::filesystem::path external_meshes = external_dir / "meshes";
+    const std::filesystem::path project_dir = base_dir / "standalone_project";
+    std::filesystem::remove_all(base_dir);
+    std::filesystem::create_directories(external_meshes);
+    std::filesystem::create_directories(project_dir);
+
+    {
+        std::ofstream mesh_out(external_meshes / "part.obj");
+        mesh_out << "v 0 0 0\nv 0.2 0 0\nv 0 0.2 0\nv 0 0 0.2\n"
+                 << "f 1 3 2\nf 1 2 4\nf 2 3 4\nf 3 1 4\n";
+    }
+    const std::filesystem::path external_xml = external_dir / "ext_bot.xml";
+    {
+        std::ofstream xml_out(external_xml);
+        xml_out << R"(
+<mujoco model="ext_bot">
+  <compiler angle="radian" meshdir="meshes"/>
+  <asset>
+    <mesh name="part_mesh" file="part.obj"/>
+  </asset>
+  <worldbody>
+    <body name="base_link" pos="0 0 0.3">
+      <inertial pos="0 0 0" mass="2.0" diaginertia="0.02 0.02 0.02"/>
+      <geom name="part_visual" type="mesh" mesh="part_mesh" contype="0" conaffinity="0" group="2" rgba="0.4 0.5 0.6 1"/>
+      <geom name="part_box" type="box" size="0.1 0.1 0.1" group="3"/>
+    </body>
+  </worldbody>
+</mujoco>
+)";
+    }
+
+    gobot::ProjectSettings project_settings;
+    project_settings.SetProjectPath(project_dir.string());
+    gobot::ProjectSettings::Scope settings_scope(&project_settings);
+
+    auto scene_loader = gobot::MakeRef<gobot::ResourceFormatLoaderScene>();
+    auto mesh_loader = gobot::MakeRef<gobot::ResourceFormatLoaderMesh>();
+    auto scene_saver = gobot::MakeRef<gobot::ResourceFormatSaverScene>();
+    gobot::ResourceLoader::AddResourceFormatLoader(scene_loader);
+    gobot::ResourceLoader::AddResourceFormatLoader(mesh_loader);
+    gobot::ResourceSaver::AddResourceFormatSaver(scene_saver);
+
+    gobot::ResourceFormatLoaderMJCF loader;
+    gobot::ResourceImportFiles import_files;
+    gobot::Ref<gobot::Resource> resource = loader.LoadForImport(external_xml.string(), import_files);
+    ASSERT_TRUE(resource.IsValid()) << loader.GetLastError();
+    ASSERT_TRUE(import_files.Commit());
+
+    const std::filesystem::path staged_mesh = project_dir / "assets" / "ext_bot" / "part.obj";
+    EXPECT_TRUE(std::filesystem::exists(staged_mesh));
+
+    auto packed = gobot::dynamic_pointer_cast<gobot::PackedScene>(resource);
+    ASSERT_TRUE(packed.IsValid());
+    gobot::Node* imported_root = packed->Instantiate();
+    ASSERT_NE(imported_root, nullptr);
+    if (auto* robot = gobot::Object::PointerCastTo<gobot::Robot3D>(imported_root)) {
+        robot->SetSourcePath("");
+    }
+    auto repacked = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(repacked->Pack(imported_root));
+    const std::filesystem::path saved_scene = project_dir / "ext_bot.jscn";
+    ASSERT_TRUE(gobot::ResourceSaver::Save(repacked, saved_scene.string()));
+    gobot::Object::Delete(imported_root);
+
+    // Delete the entire original external MJCF + mesh source directory.
+    std::filesystem::remove_all(external_dir);
+    ASSERT_FALSE(std::filesystem::exists(external_xml));
+
+    // Verify saved .jscn references res://assets/ext_bot/part.obj and has zero references to external_source.
+    std::ifstream scene_in(saved_scene);
+    const std::string scene_text((std::istreambuf_iterator<char>(scene_in)), std::istreambuf_iterator<char>());
+    EXPECT_NE(scene_text.find("res://assets/ext_bot/part.obj"), std::string::npos);
+    EXPECT_EQ(scene_text.find("external_source"), std::string::npos);
+    EXPECT_EQ(scene_text.find("ext_bot.xml"), std::string::npos);
+
+    // Reload and compile to MuJoCo with zero external XML present.
+    auto reloaded_scene = gobot::dynamic_pointer_cast<gobot::PackedScene>(
+            gobot::ResourceLoader::Load(
+                    "res://ext_bot.jscn", "PackedScene", gobot::ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(reloaded_scene.IsValid());
+    gobot::Node* reloaded_root = reloaded_scene->Instantiate();
+    ASSERT_NE(reloaded_root, nullptr);
+    gobot::CompiledPhysicsScene compiled;
+    ASSERT_TRUE(gobot::PhysicsSceneCompiler::Compile(reloaded_root, &compiled));
+    gobot::PhysicsServer physics_server;
+    gobot::PhysicsWorldSettings world_settings;
+    world_settings.fixed_time_step = 0.002;
+    auto world = physics_server.CreateWorld(gobot::PhysicsBackendType::MuJoCoCpu, world_settings);
+    ASSERT_TRUE(world->Build(compiled.snapshot)) << world->GetLastError();
+
+    gobot::ResourceLoader::RemoveResourceFormatLoader(scene_loader);
+    gobot::ResourceLoader::RemoveResourceFormatLoader(mesh_loader);
+    gobot::ResourceSaver::RemoveResourceFormatSaver(scene_saver);
+    gobot::Object::Delete(reloaded_root);
+    std::filesystem::remove_all(base_dir);
 }
 #endif

@@ -1,4 +1,5 @@
 #include "manual_bindings_internal.hpp"
+#include "gobot/core/io/resource_import_files.hpp"
 #include "gobot/scene/resources/array_mesh.hpp"
 #include "gobot/scene/resources/convex_mesh_shape_3d.hpp"
 #include "gobot/scene/resources/triangle_mesh_shape_3d.hpp"
@@ -224,6 +225,84 @@ MeshInstance3D* CreateBoxVisual(const std::string& name,
     auto box = MakeRef<BoxMesh>();
     box->SetSize(size);
     mesh_instance->SetMesh(box);
+    return mesh_instance;
+}
+
+CollisionShape3D* CreateCylinderCollision(const std::string& name,
+                                           RealType radius,
+                                           RealType height,
+                                           const Vector3& position) {
+    auto* collision_shape = Object::New<CollisionShape3D>();
+    collision_shape->SetName(name);
+    collision_shape->SetPosition(position);
+    auto cylinder = MakeRef<CylinderShape3D>();
+    cylinder->SetRadius(static_cast<float>(radius));
+    cylinder->SetHeight(static_cast<float>(height));
+    collision_shape->SetShape(cylinder);
+    return collision_shape;
+}
+
+MeshInstance3D* CreateCylinderVisual(const std::string& name,
+                                     RealType radius,
+                                     RealType height,
+                                     const Vector3& position,
+                                     bool z_up) {
+    auto* mesh_instance = Object::New<MeshInstance3D>();
+    mesh_instance->SetName(name);
+    mesh_instance->SetPosition(position);
+    if (z_up) {
+        mesh_instance->SetEulerDegree(Vector3{static_cast<RealType>(90.0), 0.0, 0.0});
+    }
+    auto cylinder = MakeRef<CylinderMesh>();
+    cylinder->SetRadius(radius);
+    cylinder->SetHeight(height);
+    mesh_instance->SetMesh(cylinder);
+    return mesh_instance;
+}
+
+CollisionShape3D* CreateSphereCollision(const std::string& name,
+                                         RealType radius,
+                                         const Vector3& position) {
+    auto* collision_shape = Object::New<CollisionShape3D>();
+    collision_shape->SetName(name);
+    collision_shape->SetPosition(position);
+    auto sphere = MakeRef<SphereShape3D>();
+    sphere->SetRadius(static_cast<float>(radius));
+    collision_shape->SetShape(sphere);
+    return collision_shape;
+}
+
+MeshInstance3D* CreateSphereVisual(const std::string& name,
+                                   RealType radius,
+                                   const Vector3& position) {
+    auto* mesh_instance = Object::New<MeshInstance3D>();
+    mesh_instance->SetName(name);
+    mesh_instance->SetPosition(position);
+    auto sphere = MakeRef<SphereMesh>();
+    sphere->SetRadius(radius);
+    mesh_instance->SetMesh(sphere);
+    return mesh_instance;
+}
+
+CollisionShape3D* CreatePlaneCollision(const std::string& name,
+                                        const Vector3& position) {
+    auto* collision_shape = Object::New<CollisionShape3D>();
+    collision_shape->SetName(name);
+    collision_shape->SetPosition(position);
+    auto plane = MakeRef<PlaneShape3D>();
+    collision_shape->SetShape(plane);
+    return collision_shape;
+}
+
+MeshInstance3D* CreatePlaneVisual(const std::string& name,
+                                  const Vector2& size,
+                                  const Vector3& position) {
+    auto* mesh_instance = Object::New<MeshInstance3D>();
+    mesh_instance->SetName(name);
+    mesh_instance->SetPosition(position);
+    auto plane = MakeRef<PlaneMesh>();
+    plane->SetSize(size);
+    mesh_instance->SetMesh(plane);
     return mesh_instance;
 }
 
@@ -460,12 +539,35 @@ void CopyMJCFDynamicProperties(Node* target, const Node* source) {
         return;
     }
 
+    if (auto* target_link = Object::PointerCastTo<Link3D>(target)) {
+        const auto* source_link = Object::PointerCastTo<Link3D>(source);
+        if (source_link != nullptr) {
+            target_link->SetGravityCompensation(source_link->GetGravityCompensation());
+        }
+    }
+
     if (auto* target_joint = Object::PointerCastTo<Joint3D>(target)) {
         const auto* source_joint = Object::PointerCastTo<Joint3D>(source);
         if (source_joint != nullptr) {
             target_joint->SetJointPosition(source_joint->GetJointPosition());
             target_joint->SetInitialPosition(source_joint->GetInitialPosition());
+            target_joint->SetJointReferencePosition(source_joint->GetJointReferencePosition());
             target_joint->SetDamping(source_joint->GetDamping());
+            target_joint->SetArmature(source_joint->GetArmature());
+            target_joint->SetFrictionLoss(source_joint->GetFrictionLoss());
+            target_joint->SetLimitStiffness(source_joint->GetLimitStiffness());
+            target_joint->SetLimitDamping(source_joint->GetLimitDamping());
+            target_joint->SetLimitCompliance(source_joint->GetLimitCompliance());
+            target_joint->SetLimitDampingRatio(source_joint->GetLimitDampingRatio());
+            target_joint->SetLimitImpedance(source_joint->GetLimitImpedance());
+            target_joint->SetMimicJoint(source_joint->GetMimicJoint());
+            target_joint->SetMimicMultiplier(source_joint->GetMimicMultiplier());
+            target_joint->SetMimicOffset(source_joint->GetMimicOffset());
+            target_joint->SetMimicStiffness(source_joint->GetMimicStiffness());
+            target_joint->SetMimicDamping(source_joint->GetMimicDamping());
+            target_joint->SetMimicCompliance(source_joint->GetMimicCompliance());
+            target_joint->SetMimicDampingRatio(source_joint->GetMimicDampingRatio());
+            target_joint->SetMimicImpedance(source_joint->GetMimicImpedance());
             target_joint->SetDriveMode(source_joint->GetDriveMode());
             target_joint->SetDriveStiffness(source_joint->GetDriveStiffness());
             target_joint->SetDriveDamping(source_joint->GetDriveDamping());
@@ -505,11 +607,15 @@ void CopyMJCFDynamicProperties(Node* target, const Node* source) {
 
 Node* InstantiateMJCFRoot(const std::string& xml_path) {
     ProjectSettings::Scope project_scope(GetActiveAppContext().GetProjectSettings());
+    ResourceImportFiles import_files;
     Ref<Resource> resource =
-            ResourceLoader::Load(xml_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore);
+            ResourceLoader::LoadForImport(xml_path, "PackedScene", import_files);
     Ref<PackedScene> packed_scene = dynamic_pointer_cast<PackedScene>(resource);
     if (!packed_scene.IsValid()) {
         throw std::runtime_error("failed to import MJCF scene from '" + xml_path + "'");
+    }
+    if (!import_files.Commit()) {
+        throw std::runtime_error("failed to commit staged MJCF assets imported from '" + xml_path + "'");
     }
 
     Node* root = packed_scene->Instantiate();
@@ -518,7 +624,10 @@ Node* InstantiateMJCFRoot(const std::string& xml_path) {
     }
 
     if (auto* robot = Object::PointerCastTo<Robot3D>(root)) {
-        robot->SetSourcePath(LocalizeResourcePath(xml_path));
+        const std::string localized = LocalizeResourcePath(xml_path);
+        // Only retain source_path when the source lives inside the project; external MJCF imports
+        // produce standalone project scenes with no dependency on the external XML path.
+        robot->SetSourcePath(localized.starts_with("res://") ? localized : "");
     }
 
     return root;
