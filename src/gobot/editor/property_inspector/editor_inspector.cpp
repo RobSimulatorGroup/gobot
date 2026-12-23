@@ -648,7 +648,246 @@ PropertyDataModel* EditorInspector::GetNameProperty() {
 
 void EditorInspector::OnImGuiContent() {
     DrawOverrideWarningsSection();
+    DrawInstanceOverridesSection();
     DrawGroupsSection();
+}
+
+std::vector<ActiveOverrideEntry> EditorInspector::CollectActiveOverrides(
+        const Node* node,
+        const Node* scene_root) {
+    std::vector<ActiveOverrideEntry> entries;
+    if (node == nullptr) {
+        return entries;
+    }
+
+    const Node* owner = Node::FindOwningSceneInstance(node, scene_root);
+    if (owner == nullptr || !owner->GetSceneInstance().IsValid()) {
+        return entries;
+    }
+    const bool is_owner_root = (owner == node);
+    NodePath node_relative_path(".");
+    if (!is_owner_root) {
+        if (!PackedScene::NormalizeOverrideTarget(owner->GetPathTo(node), &node_relative_path)) {
+            return entries;
+        }
+    }
+
+    const Ref<PackedScene> source_scene = owner->GetSceneInstance();
+    for (const PropertyOverride& record : owner->GetPropertyOverrides()) {
+        if (record.status != PropertyOverrideStatus::Applied) {
+            continue;
+        }
+        if (!is_owner_root && record.target != node_relative_path) {
+            continue;
+        }
+        ActiveOverrideEntry item;
+        item.instance_root_id = owner->GetInstanceId();
+        item.target = record.target;
+        item.property = record.property;
+        if (record.value.is_valid()) {
+            item.value_preview = PropertyDataModel::FormatVariantPreview(record.value, 48);
+        } else if (record.raw_json.has_value()) {
+            item.value_preview = record.raw_json->dump();
+            if (item.value_preview.size() > 48) {
+                item.value_preview = item.value_preview.substr(0, 45) + "...";
+            }
+        }
+        if (source_scene.IsValid()) {
+            Variant inherited_val;
+            if (source_scene->TryGetInheritedProperty(record.target, record.property, &inherited_val) &&
+                inherited_val.is_valid()) {
+                item.has_inherited_value = true;
+                item.inherited_preview = PropertyDataModel::FormatVariantPreview(inherited_val, 48);
+            }
+        }
+        entries.push_back(std::move(item));
+    }
+    return entries;
+}
+
+bool EditorInspector::RevertNodeOverridesToSource(
+        Node* node,
+        const Node* scene_root,
+        EngineContext* context) {
+    if (node == nullptr) {
+        return false;
+    }
+    const SceneInstanceOverrideTarget resolved = Node::ResolvePropertyOverrideTarget(node, scene_root);
+    if (!resolved.IsValid()) {
+        return false;
+    }
+
+    std::vector<std::unique_ptr<SceneCommand>> commands;
+    for (const PropertyOverride& record : resolved.instance_root->GetPropertyOverrides()) {
+        if (record.target != resolved.target_path) {
+            continue;
+        }
+        if (record.status != PropertyOverrideStatus::Applied &&
+            record.status != PropertyOverrideStatus::Rejected) {
+            continue;
+        }
+        commands.push_back(std::make_unique<ClearPropertyOverrideCommand>(
+                resolved.instance_root->GetInstanceId(),
+                record.target,
+                record.property));
+    }
+    if (commands.empty()) {
+        return false;
+    }
+
+    std::unique_ptr<SceneCommand> command =
+            commands.size() == 1
+                    ? std::move(commands.front())
+                    : std::make_unique<CompoundSceneCommand>(
+                              fmt::format("Revert Node Overrides ({})", commands.size()),
+                              std::move(commands),
+                              /*allow_merge=*/false,
+                              /*merge_group_id=*/0);
+    return context != nullptr ? context->ExecuteSceneCommand(std::move(command)) : command->Do();
+}
+
+bool EditorInspector::RevertAllInstanceOverrides(
+        Node* instance_root,
+        EngineContext* context) {
+    if (instance_root == nullptr ||
+        !instance_root->GetSceneInstance().IsValid() ||
+        Node::IsInheritedSceneInstanceNode(instance_root)) {
+        return false;
+    }
+
+    std::vector<std::unique_ptr<SceneCommand>> commands;
+    for (const PropertyOverride& record : instance_root->GetPropertyOverrides()) {
+        if (record.status != PropertyOverrideStatus::Applied &&
+            record.status != PropertyOverrideStatus::Rejected) {
+            continue;
+        }
+        commands.push_back(std::make_unique<ClearPropertyOverrideCommand>(
+                instance_root->GetInstanceId(),
+                record.target,
+                record.property));
+    }
+    if (commands.empty()) {
+        return false;
+    }
+
+    std::unique_ptr<SceneCommand> command =
+            commands.size() == 1
+                    ? std::move(commands.front())
+                    : std::make_unique<CompoundSceneCommand>(
+                              fmt::format("Revert All Overrides ({})", commands.size()),
+                              std::move(commands),
+                              /*allow_merge=*/false,
+                              /*merge_group_id=*/0);
+    return context != nullptr ? context->ExecuteSceneCommand(std::move(command)) : command->Do();
+}
+
+void EditorInspector::DrawInstanceOverridesSection() {
+    if (IsMultiTarget()) {
+        return;
+    }
+    auto* node = cache_.object != nullptr ? Object::PointerCastTo<Node>(cache_.object) : nullptr;
+    if (node == nullptr) {
+        return;
+    }
+
+    Editor* editor = Editor::GetInstanceOrNull();
+    if (editor != nullptr && editor->IsRuntimeNode(node)) {
+        return;
+    }
+
+    const Node* scene_root = editor != nullptr ? editor->GetEditedSceneRoot() : nullptr;
+    const std::vector<ActiveOverrideEntry> overrides = CollectActiveOverrides(node, scene_root);
+    if (overrides.empty()) {
+        return;
+    }
+
+    const Node* owner = Node::FindOwningSceneInstance(node, scene_root);
+    const bool is_owner_root = (owner == node && owner != nullptr);
+    EngineContext* context = editor != nullptr ? editor->GetEngineContext() : nullptr;
+    const bool play_active =
+            (editor != nullptr && editor->IsPlayActiveOrResetPending()) ||
+            (context != nullptr && context->IsScenePlayActive());
+
+    ImGui::PushID("InspectorActiveOverridesSection");
+    const std::string header = is_owner_root
+            ? fmt::format("{} Instance Overrides ({})###ActiveOverridesHeader",
+                          ICON_MDI_PENCIL_OUTLINE,
+                          overrides.size())
+            : fmt::format("{} Node Overrides ({})###ActiveOverridesHeader",
+                          ICON_MDI_PENCIL_OUTLINE,
+                          overrides.size());
+    if (ImGui::CollapsingHeader(header.c_str())) {
+        if (play_active) {
+            ImGui::BeginDisabled();
+        }
+        const std::string revert_all_label = is_owner_root
+                ? fmt::format("{} Revert All Overrides ({})", ICON_MDI_BACKUP_RESTORE, overrides.size())
+                : fmt::format("{} Revert Node Overrides ({})", ICON_MDI_BACKUP_RESTORE, overrides.size());
+        if (ImGui::SmallButton(revert_all_label.c_str())) {
+            if (is_owner_root) {
+                RevertAllInstanceOverrides(node, context);
+            } else {
+                RevertNodeOverridesToSource(node, scene_root, context);
+            }
+        }
+        if (play_active) {
+            ImGui::EndDisabled();
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay)) {
+            ImGui::SetTooltip("Restore all listed overridden properties back to their source scene values (Ctrl+Z to undo).");
+        }
+
+        ImGui::Spacing();
+        for (std::size_t i = 0; i < overrides.size(); ++i) {
+            const ActiveOverrideEntry& entry = overrides[i];
+            ImGui::PushID(static_cast<int>(i));
+
+            const std::string target_str = static_cast<std::string>(entry.target);
+            const std::string label = (is_owner_root && target_str != ".")
+                    ? (target_str + " : " + entry.property)
+                    : entry.property;
+
+            if (play_active) {
+                ImGui::BeginDisabled();
+            }
+            if (ImGui::SmallButton(ICON_MDI_UNDO_VARIANT "##RevertOne")) {
+                if (auto* owner_mut = Object::PointerCastTo<Node>(ObjectDB::GetInstance(entry.instance_root_id))) {
+                    DeleteOverrideWarning(owner_mut, entry.target, entry.property, context);
+                }
+            }
+            if (play_active) {
+                ImGui::EndDisabled();
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay)) {
+                ImGui::BeginTooltip();
+                ImGui::Text("Revert '%s' to source", label.c_str());
+                if (entry.has_inherited_value) {
+                    ImGui::TextDisabled("Inherited: %s", entry.inherited_preview.c_str());
+                }
+                ImGui::EndTooltip();
+            }
+
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.58f, 0.84f, 1.0f, 1.0f), "%s", label.c_str());
+            if (!entry.value_preview.empty()) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("= %s", entry.value_preview.c_str());
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
+                ImGui::BeginTooltip();
+                ImGui::Text("Target: %s", target_str.c_str());
+                ImGui::Text("Property: %s", entry.property.c_str());
+                ImGui::Text("Override: %s", entry.value_preview.c_str());
+                if (entry.has_inherited_value) {
+                    ImGui::Text("Source: %s", entry.inherited_preview.c_str());
+                }
+                ImGui::EndTooltip();
+            }
+            ImGui::PopID();
+        }
+        ImGui::Separator();
+    }
+    ImGui::PopID();
 }
 
 std::vector<OverrideWarningEntry> EditorInspector::CollectOverrideWarnings(

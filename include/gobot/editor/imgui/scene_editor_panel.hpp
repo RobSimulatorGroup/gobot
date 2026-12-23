@@ -216,6 +216,10 @@ private:
 
     void DrawFlattenConfirmDialog();
 
+    void RequestOpenReplaceInstanceDialog(Node* node);
+
+    void DrawReplaceInstanceDialog();
+
     struct PendingDropAction {
         enum class Kind {
             None,
@@ -235,6 +239,11 @@ private:
     ObjectID confirm_flatten_node_id_{};
     FlattenSceneInstancePreview confirm_flatten_preview_{};
     bool open_flatten_confirm_dialog_{false};
+    ObjectID replace_instance_node_id_{};
+    bool open_replace_instance_dialog_{false};
+    std::string replace_instance_search_;
+    std::vector<std::string> replace_instance_candidates_;
+    std::string replace_instance_selected_path_;
     ObjectID double_clicked_id_{};
     std::string rename_buffer_;
     bool rename_focus_pending_{false};

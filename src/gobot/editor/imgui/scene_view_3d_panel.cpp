@@ -515,6 +515,42 @@ void SceneView3DPanel::OnImGuiContent()
     DebugPrimitivesData debug_primitives;
     CollectPlanningAndExecutionOverlays(editor, &overlay_meshes, &debug_primitives);
 
+    ImGui::SetCursorPos({0.0f, viewport_top_offset});
+    const ImVec2 scene_view_position = ImGui::GetCursorScreenPos();
+    ImVec2 min_bound = scene_view_position;
+    ImVec2 max_bound = { min_bound.x + scene_view_size.x, min_bound.y + scene_view_size.y };
+
+    const bool play_session_active_early = editor->IsPlayActiveOrResetPending();
+    bool has_viewport_drop_preview = false;
+    ViewportSceneDropResult viewport_drop_preview;
+    if (!play_session_active_early && scene_root != nullptr) {
+        const ImGuiPayload* active_payload = ImGui::GetDragDropPayload();
+        if (active_payload != nullptr &&
+            active_payload->IsDataType("GobotSceneResource") &&
+            active_payload->Data != nullptr &&
+            active_payload->DataSize > 0 &&
+            ImGui::IsMouseHoveringRect(min_bound, max_bound, false)) {
+            const std::string dragged_scene_path(static_cast<const char*>(active_payload->Data));
+            const std::string owner_scene_path =
+                    (engine_context != nullptr && !engine_context->GetSceneSourcePath().empty())
+                            ? engine_context->GetSceneSourcePath()
+                            : editor->GetCurrentScenePath();
+            viewport_drop_preview = SceneAuthoring::ResolveViewportSceneDrop(
+                    dragged_scene_path,
+                    scene_root,
+                    camera_3d,
+                    scene_view_position,
+                    scene_view_size,
+                    ImGui::GetMousePos(),
+                    viewport_renderer_.get(),
+                    owner_scene_path,
+                    editor->IsSceneTreeReadOnly());
+            has_viewport_drop_preview = true;
+            SceneAuthoring::BuildDropPreviewOverlays(
+                    viewport_drop_preview, &overlay_meshes, &debug_primitives);
+        }
+    }
+
     const bool show_collision_debug = true;
     viewport_renderer_->Render(view_port_,
                                scene_root,
@@ -526,8 +562,6 @@ void SceneView3DPanel::OnImGuiContent()
                                overlay_meshes,
                                debug_primitives.Empty() ? nullptr : &debug_primitives);
 
-    ImGui::SetCursorPos({0.0f, viewport_top_offset});
-    const ImVec2 scene_view_position = ImGui::GetCursorScreenPos();
     const auto render_texture = static_cast<ImTextureID>(
             reinterpret_cast<std::uintptr_t>(RS::GetInstance()->GetRenderTargetColorTextureNativeHandle(view_port_)));
     ImGuiUtilities::Image(render_texture,
@@ -535,8 +569,48 @@ void SceneView3DPanel::OnImGuiContent()
                           {0.0f, 1.0f},
                           {1.0f, 0.0f});
 
-    ImVec2 min_bound = scene_view_position;
-    ImVec2 max_bound = { min_bound.x + scene_view_size.x, min_bound.y + scene_view_size.y };
+    // Accept .jscn drops directly onto the 3D Viewport (world placement or Joint3D mount snap).
+    if (!play_session_active_early && scene_root != nullptr && ImGui::BeginDragDropTarget()) {
+        const ImGuiPayload* delivered = ImGui::AcceptDragDropPayload(
+                "GobotSceneResource", ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+        if (delivered != nullptr && delivered->IsDelivery() &&
+            delivered->Data != nullptr && delivered->DataSize > 0) {
+            const std::string dragged_scene_path(static_cast<const char*>(delivered->Data));
+            const std::string owner_scene_path =
+                    (engine_context != nullptr && !engine_context->GetSceneSourcePath().empty())
+                            ? engine_context->GetSceneSourcePath()
+                            : editor->GetCurrentScenePath();
+            const ViewportSceneDropResult drop = has_viewport_drop_preview
+                    ? viewport_drop_preview
+                    : SceneAuthoring::ResolveViewportSceneDrop(
+                              dragged_scene_path,
+                              scene_root,
+                              camera_3d,
+                              scene_view_position,
+                              scene_view_size,
+                              ImGui::GetMousePos(),
+                              viewport_renderer_.get(),
+                              owner_scene_path,
+                              editor->IsSceneTreeReadOnly());
+            if (drop.validation.valid) {
+                Node* drop_parent = Object::PointerCastTo<Node>(
+                        ObjectDB::GetInstance(drop.validation.target_parent_id));
+                if (drop_parent == nullptr) {
+                    drop_parent = scene_root;
+                }
+                const bool apply_world_tf =
+                        drop.validation.action_kind != SceneDropActionKind::MountRobotOnJoint;
+                editor->AddSceneToEditedSceneAtTransform(
+                        dragged_scene_path,
+                        drop_parent,
+                        drop.ghost_world_transform,
+                        apply_world_tf);
+            } else if (!drop.validation.reason.empty()) {
+                editor->SetAuthoringStatusNotice(true, drop.validation.reason);
+            }
+        }
+        ImGui::EndDragDropTarget();
+    }
 
     auto* node3d_editor = Node3DEditor::GetInstance();
     ImGuizmo::SetRect(scene_view_position.x, scene_view_position.y, scene_view_size.x, scene_view_size.y);
@@ -767,6 +841,111 @@ void SceneView3DPanel::OnImGuiContent()
         }
     }
 
+    // Render 2D mount socket indicators and drop placement HUD while dragging a .jscn over the viewport.
+    if (has_viewport_drop_preview) {
+        auto* draw_list = ImGui::GetWindowDrawList();
+        for (const SceneMountCandidate& cand : viewport_drop_preview.mount_candidates) {
+            ImVec2 screen{};
+            if (!ProjectWorldPoint(camera_3d, scene_view_position, scene_view_size, cand.world_position, screen)) {
+                continue;
+            }
+            const bool is_active = viewport_drop_preview.snapped_to_mount_joint &&
+                                   viewport_drop_preview.validation.target_parent_id == cand.joint_id;
+            ImU32 ring_col = IM_COL32(64, 215, 240, 210);
+            if (is_active) {
+                ring_col = viewport_drop_preview.validation.valid
+                        ? IM_COL32(48, 232, 138, 255)
+                        : IM_COL32(245, 72, 72, 255);
+            } else if (cand.occupied_by_mounted_robot || cand.motion_locked) {
+                ring_col = IM_COL32(245, 168, 52, 190);
+            }
+            const float radius = is_active ? 14.0f : 10.0f;
+            draw_list->AddCircle(screen, radius, ring_col, 24, is_active ? 2.5f : 1.5f);
+            draw_list->AddCircleFilled(screen, is_active ? 4.0f : 2.5f, ring_col, 12);
+        }
+
+        const ImU32 border_col = viewport_drop_preview.validation.valid
+                ? IM_COL32(48, 224, 148, 220)
+                : IM_COL32(245, 76, 76, 230);
+        draw_list->AddRect(min_bound, max_bound, border_col, 0.0f, 0, 2.0f);
+
+        std::string hud_text;
+        if (viewport_drop_preview.validation.valid) {
+            if (viewport_drop_preview.snapped_to_mount_joint) {
+                hud_text = viewport_drop_preview.validation.summary;
+            } else {
+                const Vector3& p = viewport_drop_preview.placement_point;
+                hud_text = fmt::format("Place '{}' at ({:.2f}, {:.2f}, {:.2f})",
+                                       viewport_drop_preview.asset.file_name,
+                                       static_cast<double>(p.x()),
+                                       static_cast<double>(p.y()),
+                                       static_cast<double>(p.z()));
+            }
+        } else {
+            hud_text = viewport_drop_preview.validation.reason.empty()
+                    ? "Invalid drop target"
+                    : viewport_drop_preview.validation.reason;
+        }
+        const ImVec2 mouse = ImGui::GetMousePos();
+        const ImVec2 tsz = ImGui::CalcTextSize(hud_text.c_str());
+        const ImVec2 pad{9.0f, 5.0f};
+        float pill_x = std::clamp(mouse.x + 16.0f,
+                                  min_bound.x + 8.0f,
+                                  std::max(min_bound.x + 8.0f, max_bound.x - tsz.x - pad.x * 2.0f - 8.0f));
+        float pill_y = std::clamp(mouse.y - tsz.y - pad.y * 2.0f - 12.0f,
+                                  min_bound.y + 8.0f,
+                                  std::max(min_bound.y + 8.0f, max_bound.y - tsz.y - pad.y * 2.0f - 8.0f));
+        const ImVec2 pmin{pill_x, pill_y};
+        const ImVec2 pmax{pill_x + tsz.x + pad.x * 2.0f, pill_y + tsz.y + pad.y * 2.0f};
+        draw_list->AddRectFilled(pmin, pmax, IM_COL32(20, 23, 28, 230), 5.0f);
+        draw_list->AddRect(pmin, pmax, border_col, 5.0f, 0, 1.5f);
+        draw_list->AddText({pmin.x + pad.x, pmin.y + pad.y}, IM_COL32(242, 246, 250, 255), hud_text.c_str());
+    }
+
+    // Draw transient non-blocking authoring status notice (auto-fades after 6 s),
+    // anchored cleanly below the viewport toolbar and clear of the top-right ViewCube,
+    // wrapping cleanly across lines when the message exceeds the available horizontal band.
+    if (const auto& notice = editor->GetAuthoringStatusNotice(); notice.active) {
+        const double elapsed_s = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - notice.timestamp).count();
+        if (elapsed_s > 6.0) {
+            editor->ClearAuthoringStatusNotice();
+        } else {
+            auto* draw_list = ImGui::GetWindowDrawList();
+            ImFont* font = ImGui::GetFont();
+            const float font_size = ImGui::GetFontSize();
+            const ImVec2 pad{10.0f, 6.0f};
+            const float view_cube_reserved_w = 136.0f;
+            float toast_x = toolbar_position.x;
+            float toast_y = toolbar_max.y + 8.0f;
+            float max_w = (max_bound.x - view_cube_reserved_w) - toast_x;
+            if (max_w < 180.0f) {
+                toast_y = std::max(toast_y, min_bound.y + 184.0f);
+                max_w = std::max(120.0f, (max_bound.x - 10.0f) - toast_x);
+            }
+            const float wrap_w = std::max(80.0f, max_w - pad.x * 2.0f);
+            const ImVec2 tsz = font->CalcTextSizeA(
+                    font_size, FLT_MAX, wrap_w, notice.message.c_str());
+            const float box_w = std::min(tsz.x + pad.x * 2.0f, max_w);
+            const float box_h = tsz.y + pad.y * 2.0f;
+            const ImVec2 bmin{toast_x, toast_y};
+            const ImVec2 bmax{toast_x + box_w, toast_y + box_h};
+            const ImU32 accent = notice.is_error ? IM_COL32(245, 76, 76, 240)
+                                                 : IM_COL32(56, 212, 146, 230);
+            draw_list->AddRectFilled(bmin, bmax, IM_COL32(22, 24, 29, 228), 5.0f);
+            draw_list->AddRect(bmin, bmax, accent, 5.0f, 0, 1.5f);
+            draw_list->AddText(font,
+                               font_size,
+                               {bmin.x + pad.x, bmin.y + pad.y},
+                               IM_COL32(242, 246, 250, 255),
+                               notice.message.c_str(),
+                               nullptr,
+                               wrap_w);
+        }
+    }
+
+    RefreshAssemblyReport(editor->GetEditedSceneRoot(), editor->GetSceneChangeVersion(), false);
+
     ToolBar(toolbar_position);
     ImGui::SetCursorScreenPos({scene_view_position.x, scene_view_position.y + scene_view_size.y});
     ImGui::Dummy({1.0f, 1.0f});
@@ -972,7 +1151,24 @@ bool SceneView3DPanel::BuildTrajectoryExecutionHudBadge(
     return true;
 }
 
+void SceneView3DPanel::RefreshAssemblyReport(const Node* scene_root,
+                                             std::uint64_t scene_change_version,
+                                             bool force) {
+    const ObjectID root_id = scene_root != nullptr ? scene_root->GetInstanceId() : ObjectID{};
+    if (!force &&
+        cached_assembly_report_root_id_ == root_id &&
+        cached_assembly_report_version_ == scene_change_version) {
+        return;
+    }
+    cached_assembly_report_root_id_ = root_id;
+    cached_assembly_report_version_ = scene_change_version;
+    cached_assembly_report_ = SceneAuthoring::ValidateSceneAssembly(scene_root);
+}
+
 void SceneView3DPanel::ClearInteractionState() {
+    cached_assembly_report_version_ = std::numeric_limits<std::uint64_t>::max();
+    cached_assembly_report_root_id_ = ObjectID{};
+    cached_assembly_report_ = {};
     hovered_node_id_ = ObjectID{};
     motion_target_joint_id_ = ObjectID{};
     pressed_joint_id_ = ObjectID{};
@@ -1496,7 +1692,7 @@ ImVec2 SceneView3DPanel::GetToolBarSize(const ImVec2& screen_position) const {
     const float separator_width = 9.0f;
     const float right_limit = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x - 8.0f;
 
-    constexpr int button_count = 13;
+    constexpr int button_count = 14;
     constexpr int separator_count = 6;
     const float toolbar_width = button_count * button_extent +
                                 separator_count * separator_width +
@@ -1541,6 +1737,7 @@ ImVec2 SceneView3DPanel::GetToolBarSize(const ImVec2& screen_position) const {
     add_item(button_extent); // joint_handles_mode
     add_item(separator_width);
     add_item(button_extent); // renderer_mode
+    add_item(button_extent); // assembly_diagnostics
     max_row_width = std::max(max_row_width, row_width);
 
     return {std::min(max_row_width, available_width), row_count * button_extent + (row_count - 1) * spacing};
@@ -1858,6 +2055,68 @@ void SceneView3DPanel::ToolBar(const ImVec2& screen_position)
         }
         if (settings_changed) {
             render_server->SetSceneRendererSettings(renderer_settings);
+        }
+        ImGui::EndPopup();
+    }
+
+    bool open_assembly_diag_popup = false;
+    const bool has_asm_errors = cached_assembly_report_.error_count > 0;
+    const bool has_asm_warnings = cached_assembly_report_.warning_count > 0;
+    const char* asm_icon = has_asm_errors
+            ? ICON_MDI_ALERT_CIRCLE
+            : (has_asm_warnings ? ICON_MDI_ALERT : ICON_MDI_CHECK_CIRCLE);
+    const std::string asm_tooltip = has_asm_errors
+            ? fmt::format("Assembly Diagnostics: {} error(s), {} warning(s) (click to inspect)",
+                          cached_assembly_report_.error_count,
+                          cached_assembly_report_.warning_count)
+            : (has_asm_warnings
+                       ? fmt::format("Assembly Diagnostics: {} warning(s) (click to inspect)",
+                                     cached_assembly_report_.warning_count)
+                       : std::string("Assembly Diagnostics: Scene valid for physics simulation"));
+    draw_toolbar_button("assembly_diagnostics",
+                        asm_icon,
+                        asm_tooltip.c_str(),
+                        has_asm_errors || has_asm_warnings,
+                        true,
+                        [&]() { open_assembly_diag_popup = true; });
+    if (open_assembly_diag_popup) {
+        RefreshAssemblyReport(Editor::GetInstance()->GetEditedSceneRoot(),
+                              Editor::GetInstance()->GetSceneChangeVersion(),
+                              /*force=*/true);
+        ImGui::OpenPopup("assembly_diagnostics_popup");
+    }
+    if (ImGui::BeginPopup("assembly_diagnostics_popup")) {
+        ImGui::Text("Scene Assembly Diagnostics (%zu error(s), %zu warning(s))",
+                    cached_assembly_report_.error_count,
+                    cached_assembly_report_.warning_count);
+        ImGui::Separator();
+        if (cached_assembly_report_.diagnostics.empty()) {
+            ImGui::TextColored({0.35f, 0.90f, 0.55f, 1.0f},
+                               "%s All robots, mounts, joints, and overrides are valid.",
+                               ICON_MDI_CHECK_CIRCLE);
+        } else {
+            Node* edited_root = Editor::GetInstance()->GetEditedSceneRoot();
+            for (std::size_t i = 0; i < cached_assembly_report_.diagnostics.size(); ++i) {
+                const auto& diag = cached_assembly_report_.diagnostics[i];
+                ImGui::PushID(static_cast<int>(i));
+                const ImVec4 col = diag.is_error
+                        ? ImVec4(0.96f, 0.36f, 0.36f, 1.0f)
+                        : ImVec4(0.96f, 0.72f, 0.24f, 1.0f);
+                const char* icon = diag.is_error ? ICON_MDI_ALERT_CIRCLE : ICON_MDI_ALERT;
+                ImGui::TextColored(col, "%s %s", icon, diag.is_error ? "Error" : "Warning");
+                if (!diag.node_path.empty()) {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton(diag.node_path.c_str()) && edited_root != nullptr) {
+                        if (Node* target = edited_root->GetNodeOrNull(NodePath(diag.node_path))) {
+                            Editor::GetInstance()->SetSelected(target);
+                        }
+                    }
+                }
+                ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 420.0f);
+                ImGui::TextUnformatted(diag.message.c_str());
+                ImGui::PopTextWrapPos();
+                ImGui::PopID();
+            }
         }
         ImGui::EndPopup();
     }

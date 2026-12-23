@@ -7,11 +7,15 @@
 
 #include "gobot/editor/imgui/inspector_panel.hpp"
 #include "gobot/editor/editor.hpp"
+#include "gobot/main/engine_context.hpp"
 #include "gobot/editor/imgui/imgui_utilities.hpp"
 #include "gobot/editor/imgui/scene_editor_panel.hpp"
 #include "gobot/editor/property_inspector/editor_inspector.hpp"
+#include "gobot/editor/scene_authoring.hpp"
 #include "gobot/editor/imgui/type_icons.hpp"
+#include "gobot/scene/joint_3d.hpp"
 #include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/robot_3d.hpp"
 #include "imgui_extension/icon_fonts/icons_material_design_icons.h"
 
 #include "imgui.h"
@@ -38,23 +42,52 @@ std::string ExtractPathFilename(const std::string& path) {
     return path.substr(slash + 1);
 }
 
+bool ContainsCaseInsensitiveInspector(const std::string& text, const std::string& query) {
+    if (query.empty()) {
+        return true;
+    }
+    auto lower = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        return s;
+    };
+    return lower(text).find(lower(query)) != std::string::npos;
+}
+
 void DrawElidedProvenanceRow(const std::string& summary_text,
                              const std::string& tooltip_text,
                              const std::string& open_source_scene_path,
-                             std::string* out_pending_open_path) {
+                             std::string* out_pending_open_path,
+                             bool show_replace_button,
+                             bool replace_enabled,
+                             const std::string& replace_disabled_reason,
+                             bool* out_replace_clicked,
+                             Node* drop_replace_target,
+                             ObjectID* out_drop_replace_node_id,
+                             std::string* out_drop_replace_path) {
     const ImGuiStyle& style = ImGui::GetStyle();
     const float row_start_x = ImGui::GetCursorPosX();
     const float avail_x = ImGui::GetContentRegionAvail().x;
     const bool has_open_button = !open_source_scene_path.empty() && out_pending_open_path != nullptr;
+    const bool has_replace_button = show_replace_button && out_replace_clicked != nullptr;
     const float open_button_width = has_open_button
             ? (ImGui::CalcTextSize(ICON_MDI_OPEN_IN_NEW).x + style.FramePadding.x * 2.0f)
             : 0.0f;
+    const float replace_button_width = has_replace_button
+            ? (ImGui::CalcTextSize(ICON_MDI_SWAP_HORIZONTAL).x + style.FramePadding.x * 2.0f)
+            : 0.0f;
+    const bool has_any_action = has_open_button || has_replace_button;
+    const float total_action_width =
+            replace_button_width +
+            open_button_width +
+            ((has_open_button && has_replace_button) ? style.ItemInnerSpacing.x : 0.0f);
 
     const char* text_begin = summary_text.c_str();
     const char* text_end = text_begin + summary_text.size();
     const ImVec2 text_size = ImGui::CalcTextSize(text_begin, text_end, false, 0.0f);
     const ImGuiUtilities::PropertyLabelLayout layout = ImGuiUtilities::ComputePropertyLabelLayout(
-            avail_x, text_size.x, open_button_width, style.ItemInnerSpacing.x, has_open_button);
+            avail_x, text_size.x, total_action_width, style.ItemInnerSpacing.x, has_any_action);
 
     bool text_hovered = false;
     ::ImGuiWindow* window = ImGui::GetCurrentWindow();
@@ -87,6 +120,53 @@ void DrawElidedProvenanceRow(const std::string& summary_text,
                                             : ImGuiHoveredFlags_DelayNormal) |
                     ImGuiHoveredFlags_NoSharedDelay;
             text_hovered = ImGui::IsItemHovered(hover_flags);
+
+            // Allow dropping a .jscn directly onto an editable instance's provenance row to replace it.
+            if (drop_replace_target != nullptr && out_drop_replace_node_id != nullptr &&
+                out_drop_replace_path != nullptr && ImGui::BeginDragDropTarget()) {
+                const ImGuiPayload* peek = ImGui::AcceptDragDropPayload(
+                        "GobotSceneResource", ImGuiDragDropFlags_AcceptPeekOnly);
+                if (peek != nullptr && peek->Data != nullptr && peek->DataSize > 0) {
+                    const std::string candidate_path(static_cast<const char*>(peek->Data));
+                    auto* editor = Editor::GetInstanceOrNull();
+                    const std::string owner_path =
+                            (editor != nullptr && editor->GetEngineContext() != nullptr &&
+                             !editor->GetEngineContext()->GetSceneSourcePath().empty())
+                                    ? editor->GetEngineContext()->GetSceneSourcePath()
+                                    : (editor != nullptr ? editor->GetCurrentScenePath() : std::string());
+                    const ReplaceSceneInstancePreview preview = SceneAuthoring::InspectReplaceSceneInstance(
+                            drop_replace_target,
+                            candidate_path,
+                            editor != nullptr ? editor->GetEditedSceneRoot() : nullptr,
+                            owner_path,
+                            editor == nullptr || editor->IsSceneTreeReadOnly());
+                    ImGui::BeginTooltip();
+                    if (preview.valid) {
+                        ImGui::TextColored({0.35f, 0.92f, 0.58f, 1.0f},
+                                           "%s Replace '%s' with '%s'",
+                                           ICON_MDI_SWAP_HORIZONTAL,
+                                           drop_replace_target->GetName().c_str(),
+                                           preview.replacement_asset.file_name.c_str());
+                    } else {
+                        ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f},
+                                           "%s %s",
+                                           ICON_MDI_ALERT_CIRCLE,
+                                           preview.reason.c_str());
+                    }
+                    ImGui::EndTooltip();
+
+                    const ImGuiPayload* delivered = ImGui::AcceptDragDropPayload("GobotSceneResource");
+                    if (delivered != nullptr && delivered->IsDelivery()) {
+                        if (preview.valid) {
+                            *out_drop_replace_node_id = drop_replace_target->GetInstanceId();
+                            *out_drop_replace_path = candidate_path;
+                        } else if (editor != nullptr && !preview.reason.empty()) {
+                            editor->SetAuthoringStatusNotice(true, preview.reason);
+                        }
+                    }
+                }
+                ImGui::EndDragDropTarget();
+            }
         }
     }
     ImGui::PopStyleColor();
@@ -107,17 +187,51 @@ void DrawElidedProvenanceRow(const std::string& summary_text,
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
-        if (ImGui::SmallButton(ICON_MDI_OPEN_IN_NEW "##InspectorOpenSourceScene")) {
-            *out_pending_open_path = open_source_scene_path;
+        if (has_replace_button) {
+            if (!replace_enabled) {
+                ImGui::BeginDisabled();
+            }
+            if (ImGui::SmallButton(ICON_MDI_SWAP_HORIZONTAL "##InspectorReplaceSceneInstance") && replace_enabled) {
+                *out_replace_clicked = true;
+            }
+            if (!replace_enabled) {
+                ImGui::EndDisabled();
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled |
+                                     ImGuiHoveredFlags_DelayShort |
+                                     ImGuiHoveredFlags_NoSharedDelay)) {
+                ImGui::BeginTooltip();
+                if (replace_enabled) {
+                    ImGui::TextUnformatted("Replace Scene Instance / Tool...");
+                    ImGui::TextDisabled("Tip: You can also drag a .jscn file directly onto this row.");
+                } else {
+                    ImGui::TextUnformatted("Replace Scene Instance / Tool (Locked)");
+                    if (!replace_disabled_reason.empty()) {
+                        ImGui::Separator();
+                        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 26.0f);
+                        ImGui::TextUnformatted(replace_disabled_reason.c_str());
+                        ImGui::PopTextWrapPos();
+                    }
+                }
+                ImGui::EndTooltip();
+            }
+            if (has_open_button) {
+                ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
+            }
+        }
+        if (has_open_button) {
+            if (ImGui::SmallButton(ICON_MDI_OPEN_IN_NEW "##InspectorOpenSourceScene")) {
+                *out_pending_open_path = open_source_scene_path;
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay)) {
+                ImGui::BeginTooltip();
+                ImGui::TextUnformatted("Open source scene");
+                ImGui::Separator();
+                ImGui::TextUnformatted(open_source_scene_path.c_str());
+                ImGui::EndTooltip();
+            }
         }
         ImGui::PopStyleColor(3);
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay)) {
-            ImGui::BeginTooltip();
-            ImGui::TextUnformatted("Open source scene");
-            ImGui::Separator();
-            ImGui::TextUnformatted(open_source_scene_path.c_str());
-            ImGui::EndTooltip();
-        }
     }
 }
 
@@ -278,8 +392,20 @@ void InspectorPanel::OnImGuiContent() {
             ImGui::TextDisabled("Runtime state");
             DrawHoverTooltip("Showing the active Play Mode clone. Inspector edits are temporary and are not saved to the edited scene.");
         } else if (inspected_node != nullptr) {
+            auto* editor = Editor::GetInstance();
+            const Node* edited_root = editor->GetEditedSceneRoot();
             const SceneTreeNodeDisplayInfo display_info = SceneEditorPanel::DescribeNode(
-                    inspected_node, Editor::GetInstance()->GetEditedSceneRoot());
+                    inspected_node, edited_root);
+            const bool show_replace_instance =
+                    !editor->IsSceneTreeReadOnly() &&
+                    display_info.is_outermost_instance_root &&
+                    inspected_node != edited_root &&
+                    inspected_node->GetParent() != nullptr;
+            std::string replace_lock_reason;
+            const bool can_replace_instance =
+                    show_replace_instance &&
+                    inspected_node->GetParent()->CanEditChildren(inspected_node, &replace_lock_reason);
+            bool replace_clicked = false;
             if (display_info.is_local_child && display_info.is_outermost_instance_root) {
                 const std::string summary = !display_info.source_scene_path.empty()
                         ? ("Local Scene Instance: " + ExtractPathFilename(display_info.source_scene_path))
@@ -289,7 +415,17 @@ void InspectorPanel::OnImGuiContent() {
                     tooltip = "Source Scene: " + display_info.source_scene_path + "\n";
                 }
                 tooltip += "Local nested scene instance authored inside an enclosing scene instance. Owns its own property overrides.";
-                DrawElidedProvenanceRow(summary, tooltip, display_info.source_scene_path, &pending_open_source_scene_path_);
+                DrawElidedProvenanceRow(summary,
+                                        tooltip,
+                                        display_info.source_scene_path,
+                                        &pending_open_source_scene_path_,
+                                        show_replace_instance,
+                                        can_replace_instance,
+                                        replace_lock_reason,
+                                        &replace_clicked,
+                                        can_replace_instance ? inspected_node : nullptr,
+                                        &pending_replace_instance_node_id_,
+                                        &pending_replace_scene_path_);
             } else if (display_info.is_outermost_instance_root) {
                 const std::string summary = !display_info.source_scene_path.empty()
                         ? ("Scene Instance: " + ExtractPathFilename(display_info.source_scene_path))
@@ -299,14 +435,24 @@ void InspectorPanel::OnImGuiContent() {
                     tooltip = "Source Scene: " + display_info.source_scene_path + "\n";
                 }
                 tooltip += "Scene instance root. Property edits on descendants are stored as overrides on this instance.";
-                DrawElidedProvenanceRow(summary, tooltip, display_info.source_scene_path, &pending_open_source_scene_path_);
+                DrawElidedProvenanceRow(summary,
+                                        tooltip,
+                                        display_info.source_scene_path,
+                                        &pending_open_source_scene_path_,
+                                        show_replace_instance,
+                                        can_replace_instance,
+                                        replace_lock_reason,
+                                        &replace_clicked,
+                                        can_replace_instance ? inspected_node : nullptr,
+                                        &pending_replace_instance_node_id_,
+                                        &pending_replace_scene_path_);
             } else if (display_info.is_local_child) {
                 const std::string summary = !display_info.enclosing_instance_name.empty()
                         ? ("Local Child (inside " + display_info.enclosing_instance_name + ")")
                         : std::string("Local Child");
                 const std::string tooltip =
                         summary + "\nLocal child authored in this scene. Property edits apply directly to this node.";
-                DrawElidedProvenanceRow(summary, tooltip, {}, nullptr);
+                DrawElidedProvenanceRow(summary, tooltip, {}, nullptr, false, false, {}, nullptr, nullptr, nullptr, nullptr);
             } else if (display_info.is_inherited) {
                 std::string summary;
                 if (!display_info.source_scene_path.empty()) {
@@ -323,7 +469,20 @@ void InspectorPanel::OnImGuiContent() {
                     tooltip += "Override Path: " + display_info.relative_override_path + "\n";
                 }
                 tooltip += "Structure is read-only. Property edits are stored as overrides on the owning scene instance.";
-                DrawElidedProvenanceRow(summary, tooltip, display_info.source_scene_path, &pending_open_source_scene_path_);
+                DrawElidedProvenanceRow(summary,
+                                        tooltip,
+                                        display_info.source_scene_path,
+                                        &pending_open_source_scene_path_,
+                                        false,
+                                        false,
+                                        {},
+                                        nullptr,
+                                        nullptr,
+                                        nullptr,
+                                        nullptr);
+            }
+            if (replace_clicked) {
+                RequestOpenReplaceInstanceDialog(inspected_node);
             }
         }
     }
@@ -343,8 +502,170 @@ void InspectorPanel::OnImGuiContent() {
 
 }
 
+void InspectorPanel::RequestOpenReplaceInstanceDialog(Node* node) {
+    if (node == nullptr) {
+        return;
+    }
+    auto* editor = Editor::GetInstanceOrNull();
+    if (editor == nullptr || editor->IsSceneTreeReadOnly()) {
+        return;
+    }
+    replace_dialog_node_id_ = node->GetInstanceId();
+    replace_dialog_search_.clear();
+    replace_dialog_candidates_ = SceneAuthoring::FindProjectSceneFiles();
+    // When replacing a mounted sub-robot on a Joint3D, prioritize Robot3D assets at the top of the list.
+    const bool mounted_on_joint = Object::PointerCastTo<Joint3D>(node->GetParent()) != nullptr &&
+                                  Object::PointerCastTo<Robot3D>(node) != nullptr;
+    if (mounted_on_joint) {
+        std::stable_sort(replace_dialog_candidates_.begin(),
+                         replace_dialog_candidates_.end(),
+                         [](const std::string& a, const std::string& b) {
+                             const auto sa = SceneAuthoring::InspectSceneAsset(a);
+                             const auto sb = SceneAuthoring::InspectSceneAsset(b);
+                             const bool a_tool = sa.valid && sa.root_is_robot3d && sa.root_physical_link_count == 1;
+                             const bool b_tool = sb.valid && sb.root_is_robot3d && sb.root_physical_link_count == 1;
+                             return a_tool && !b_tool;
+                         });
+    }
+    replace_dialog_selected_path_ =
+            node->GetSceneInstance().IsValid() ? node->GetSceneInstance()->GetPath() : std::string();
+    open_replace_dialog_ = true;
+}
+
+void InspectorPanel::DrawReplaceInstanceDialog() {
+    if (open_replace_dialog_) {
+        ImGui::OpenPopup("Replace Scene Instance##Inspector");
+        open_replace_dialog_ = false;
+    }
+
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, {0.5f, 0.5f});
+    ImGui::SetNextWindowSize({680.0f, 480.0f}, ImGuiCond_Appearing);
+
+    if (!ImGui::BeginPopupModal("Replace Scene Instance##Inspector", nullptr, ImGuiWindowFlags_NoCollapse)) {
+        return;
+    }
+
+    auto* editor = Editor::GetInstanceOrNull();
+    Node* edited_root = editor != nullptr ? editor->GetEditedSceneRoot() : nullptr;
+    const bool read_only = editor == nullptr || editor->IsSceneTreeReadOnly();
+    Node* target = Object::PointerCastTo<Node>(ObjectDB::GetInstance(replace_dialog_node_id_));
+    if (target == nullptr || target->IsDeletedInUndo() || edited_root == nullptr ||
+        (target != edited_root && !edited_root->IsAncestorOf(target)) ||
+        read_only || !target->GetSceneInstance().IsValid()) {
+        replace_dialog_node_id_ = ObjectID{};
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+
+    const std::string current_path = target->GetSceneInstance()->GetPath();
+    ImGui::Text("Instance: %s", target->GetName().c_str());
+    if (!current_path.empty()) {
+        ImGui::TextDisabled("Current source: %s", current_path.c_str());
+    }
+    ImGui::Separator();
+
+    ImGui::SetNextItemWidth(-96.0f);
+    if (ImGui::IsWindowAppearing()) {
+        ImGui::SetKeyboardFocusHere();
+    }
+    ImGui::InputTextWithHint("##InspectorReplaceFilter", "Filter project .jscn assets...", &replace_dialog_search_);
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_MDI_REFRESH " Refresh")) {
+        replace_dialog_candidates_ = SceneAuthoring::FindProjectSceneFiles();
+    }
+
+    const float footer_height = 108.0f;
+    ImGui::BeginChild("InspectorReplaceSceneList", {0.0f, -footer_height}, true);
+    bool showed_any = false;
+    for (const std::string& candidate : replace_dialog_candidates_) {
+        if (!ContainsCaseInsensitiveInspector(candidate, replace_dialog_search_)) {
+            continue;
+        }
+        showed_any = true;
+        const bool selected = (candidate == replace_dialog_selected_path_);
+        const bool is_current = (candidate == current_path);
+        const std::string label = is_current
+                ? (std::string(ICON_MDI_CUBE_OUTLINE "  ") + candidate + "  (current)")
+                : (std::string(ICON_MDI_CUBE_OUTLINE "  ") + candidate);
+        if (ImGui::Selectable(label.c_str(), selected)) {
+            replace_dialog_selected_path_ = candidate;
+        }
+    }
+    if (!showed_any) {
+        ImGui::TextDisabled("No .jscn scene assets found in this project.");
+    }
+    ImGui::EndChild();
+
+    const std::string owner_path =
+            (editor->GetEngineContext() != nullptr && !editor->GetEngineContext()->GetSceneSourcePath().empty())
+                    ? editor->GetEngineContext()->GetSceneSourcePath()
+                    : editor->GetCurrentScenePath();
+    ReplaceSceneInstancePreview preview;
+    const bool has_selection = !replace_dialog_selected_path_.empty();
+    if (has_selection) {
+        preview = SceneAuthoring::InspectReplaceSceneInstance(
+                target, replace_dialog_selected_path_, edited_root, owner_path, read_only);
+    }
+
+    ImGui::BeginChild("InspectorReplacePreview", {0.0f, 58.0f}, true);
+    if (!has_selection) {
+        ImGui::TextDisabled("Select a .jscn asset above to preview replacement compatibility.");
+    } else if (!preview.valid) {
+        ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f}, "%s %s", ICON_MDI_ALERT_CIRCLE, preview.reason.c_str());
+    } else {
+        ImGui::TextColored({0.35f, 0.92f, 0.58f, 1.0f},
+                           "%s Compatible (%s): %zu override(s) preserved, %zu dropped.",
+                           ICON_MDI_CHECK_CIRCLE,
+                           preview.replacement_asset.root_type_name.c_str(),
+                           preview.compatible_override_count,
+                           preview.incompatible_overrides.size());
+        if (preview.local_child_count > 0) {
+            ImGui::TextColored({0.96f, 0.74f, 0.26f, 1.0f},
+                               "%s %zu local child attachment(s) on the old instance will be detached (Undo restores all).",
+                               ICON_MDI_ALERT,
+                               preview.local_child_count);
+        }
+    }
+    ImGui::EndChild();
+
+    const bool can_apply = has_selection && preview.valid && replace_dialog_selected_path_ != current_path;
+    if (!can_apply) {
+        ImGui::BeginDisabled();
+    }
+    if (ImGui::Button(ICON_MDI_SWAP_HORIZONTAL " Replace", {140.0f, 0.0f})) {
+        pending_replace_instance_node_id_ = target->GetInstanceId();
+        pending_replace_scene_path_ = replace_dialog_selected_path_;
+        replace_dialog_node_id_ = ObjectID{};
+        ImGui::CloseCurrentPopup();
+    }
+    if (!can_apply) {
+        ImGui::EndDisabled();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", {100.0f, 0.0f})) {
+        replace_dialog_node_id_ = ObjectID{};
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
 void InspectorPanel::End() {
+    DrawReplaceInstanceDialog();
     ImGuiWindow::End();
+    if (pending_replace_instance_node_id_.IsValid() && !pending_replace_scene_path_.empty()) {
+        const ObjectID target_id = pending_replace_instance_node_id_;
+        std::string path = std::move(pending_replace_scene_path_);
+        pending_replace_instance_node_id_ = ObjectID{};
+        pending_replace_scene_path_.clear();
+        if (auto* editor = Editor::GetInstanceOrNull(); editor != nullptr) {
+            if (auto* target = Object::PointerCastTo<Node>(ObjectDB::GetInstance(target_id));
+                target != nullptr && !target->IsDeletedInUndo()) {
+                editor->ReplaceSceneInstance(target, path);
+            }
+        }
+    }
     if (!pending_open_source_scene_path_.empty()) {
         std::string path = std::move(pending_open_source_scene_path_);
         pending_open_source_scene_path_.clear();

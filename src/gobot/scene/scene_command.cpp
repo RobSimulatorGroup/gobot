@@ -2632,6 +2632,315 @@ void AddPackedSceneChildCommand::CollectReferencedPackedScenes(
     }
 }
 
+namespace {
+
+std::size_t CountLocalChildrenInSceneInstance(const Node* node, const Node* instance_root) {
+    if (node == nullptr || instance_root == nullptr) {
+        return 0;
+    }
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+        const Node* child = node->GetChild(static_cast<int>(i));
+        if (child == nullptr) {
+            continue;
+        }
+        if (!child->IsInheritedFromSceneInstance()) {
+            ++count;
+            continue;
+        }
+        count += CountLocalChildrenInSceneInstance(child, instance_root);
+    }
+    return count;
+}
+
+bool IsRootTransformOverrideProperty(const PropertyOverride& entry) {
+    if (static_cast<std::string>(entry.target) != ".") {
+        return false;
+    }
+    for (const char* prop : kTransformOverrideProperties) {
+        if (entry.property == prop) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+ReplaceSceneInstanceCommand::ReplaceSceneInstanceCommand(
+        ObjectID old_instance_id,
+        Ref<PackedScene> new_packed_scene,
+        bool preserve_root_transform,
+        bool preserve_compatible_overrides,
+        std::shared_ptr<ReplaceSceneInstanceReport> report)
+    : old_instance_id_(old_instance_id),
+      new_packed_scene_(std::move(new_packed_scene)),
+      preserve_root_transform_(preserve_root_transform),
+      preserve_compatible_overrides_(preserve_compatible_overrides),
+      report_(std::move(report)) {
+}
+
+bool ReplaceSceneInstanceCommand::Do() {
+    if (!new_packed_scene_.IsValid()) {
+        LOG_ERROR("{} failed: replacement PackedScene is invalid.", GetName());
+        return false;
+    }
+
+    Node* old_node = ResolveNode(old_instance_id_, GetName(), "old instance");
+    if (old_node == nullptr) {
+        return false;
+    }
+    Node* parent = captured_original_state_
+            ? ResolveNode(parent_id_, GetName(), "parent")
+            : old_node->GetParent();
+    if (parent == nullptr || old_node->GetParent() != parent) {
+        LOG_ERROR("{} failed: target instance '{}' has no valid parent.", GetName(), old_node->GetName());
+        return false;
+    }
+    if (!old_node->GetSceneInstance().IsValid() || Node::IsInheritedSceneInstanceNode(old_node)) {
+        LOG_ERROR("{} failed: '{}' is not an editable outermost scene instance root.",
+                  GetName(),
+                  old_node->GetName());
+        return false;
+    }
+    {
+        std::string edit_error;
+        if (!parent->CanEditChildren(old_node, &edit_error)) {
+            LOG_ERROR("{} failed: {}", GetName(), edit_error);
+            return false;
+        }
+    }
+
+    Node* new_node = nullptr;
+    bool instantiated_now = false;
+    std::vector<Node*> pending_instantiated;
+    if (new_node_id_.IsValid()) {
+        new_node = ResolveNode(new_node_id_, GetName(), "replacement instance", true);
+        if (new_node == nullptr || new_node->GetParent() != nullptr || !detached_new_owner_) {
+            LOG_ERROR("{} redo failed: replacement instance is no longer owned by undo history.", GetName());
+            return false;
+        }
+    } else {
+        new_node = new_packed_scene_->InstantiateDeferred(&pending_instantiated);
+        if (new_node == nullptr) {
+            LOG_ERROR("{} failed: cannot instantiate replacement packed scene.", GetName());
+            return false;
+        }
+        instantiated_now = true;
+        new_node->SetSceneInstance(new_packed_scene_);
+    }
+
+    auto cleanup_new_node = [&]() {
+        if (instantiated_now && new_node != nullptr) {
+            Object::Delete(new_node);
+            new_node = nullptr;
+        }
+    };
+
+    if (new_node == parent || new_node->IsAncestorOf(parent) || new_node->IsInheritedFromSceneInstance()) {
+        LOG_ERROR("{} failed: replacement instance cannot be attached to '{}'.", GetName(), parent->GetName());
+        cleanup_new_node();
+        return false;
+    }
+    {
+        std::string edit_error;
+        if (!parent->CanEditChildren(new_node, &edit_error)) {
+            LOG_ERROR("{} failed: {}", GetName(), edit_error);
+            cleanup_new_node();
+            return false;
+        }
+    }
+
+    if (!captured_original_state_) {
+        parent_id_ = parent->GetInstanceId();
+        original_index_ = static_cast<std::size_t>(old_node->GetIndex());
+        original_name_ = old_node->GetName();
+        captured_original_state_ = true;
+    }
+
+    ReplaceSceneInstanceReport local_report;
+    local_report.old_node_id = old_instance_id_;
+    local_report.old_scene_path = old_node->GetSceneInstance()->GetPath();
+    local_report.new_scene_path = new_packed_scene_->GetPath();
+    local_report.detached_local_child_count = CountLocalChildrenInSceneInstance(old_node, old_node);
+
+    if (instantiated_now) {
+        if (preserve_root_transform_) {
+            auto* old_3d = Object::PointerCastTo<Node3D>(old_node);
+            auto* new_3d = Object::PointerCastTo<Node3D>(new_node);
+            if (old_3d != nullptr && new_3d != nullptr) {
+                const std::array<Vector3, 3> old_components = ReadNode3DLocalTransformComponents(old_3d);
+                const std::array<Vector3, 3> new_components = ReadNode3DLocalTransformComponents(new_3d);
+                for (std::size_t i = 0; i < kTransformOverrideProperties.size(); ++i) {
+                    if ((old_components[i] - new_components[i]).norm() >
+                        TransformOverrideDeltaEpsilon(i, true)) {
+                        if (new_node->SetPropertyOverride(
+                                    NodePath("."),
+                                    kTransformOverrideProperties[i],
+                                    Variant(old_components[i]))) {
+                            ++local_report.preserved_override_count;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (preserve_compatible_overrides_) {
+            for (const PropertyOverride& entry : old_node->GetPropertyOverrides()) {
+                if (preserve_root_transform_ && IsRootTransformOverrideProperty(entry)) {
+                    continue;
+                }
+                if (entry.status != PropertyOverrideStatus::Applied) {
+                    local_report.dropped_incompatible_overrides.push_back(
+                            static_cast<std::string>(entry.target) + ":" + entry.property);
+                    continue;
+                }
+                Node* target_in_new = new_node->GetNodeOrNull(entry.target);
+                Variant resolved_value;
+                if (target_in_new != nullptr &&
+                    PackedScene::ResolvePropertyOverrideValueForTarget(
+                            target_in_new, entry.property, entry, &resolved_value, nullptr) &&
+                    new_node->SetPropertyOverride(entry.target, entry.property, resolved_value)) {
+                    ++local_report.preserved_override_count;
+                } else {
+                    local_report.dropped_incompatible_overrides.push_back(
+                            static_cast<std::string>(entry.target) + ":" + entry.property);
+                }
+            }
+        } else {
+            for (const PropertyOverride& entry : old_node->GetPropertyOverrides()) {
+                if (preserve_root_transform_ && IsRootTransformOverrideProperty(entry)) {
+                    continue;
+                }
+                local_report.dropped_incompatible_overrides.push_back(
+                        static_cast<std::string>(entry.target) + ":" + entry.property);
+            }
+        }
+    }
+
+    // Detach old instance first so the replacement can cleanly take its slot & readable name.
+    parent->RemoveChild(old_node);
+    detached_old_owner_ = old_node->RetainWhileDetached();
+    old_node->SetDeletedInUndo(true);
+
+    bool attached = false;
+    if (instantiated_now) {
+        attached = parent->AttachChild(new_node, /*force_readable_name=*/true, {}) &&
+                   new_node->GetParent() == parent;
+    } else {
+        new_node->SetDeletedInUndo(false);
+        attached = parent->AttachChild(new_node, false, new_attached_name_) &&
+                   new_node->GetParent() == parent;
+        if (!attached) {
+            new_node->SetDeletedInUndo(true);
+        }
+    }
+
+    if (!attached) {
+        old_node->SetDeletedInUndo(false);
+        if (parent->AttachChild(old_node, false, original_name_) && old_node->GetParent() == parent &&
+            parent->GetChildCount() > 0) {
+            const std::size_t clamped = std::min(original_index_, parent->GetChildCount() - 1);
+            parent->MoveChild(old_node, static_cast<int>(clamped));
+        }
+        detached_old_owner_.reset();
+        cleanup_new_node();
+        return false;
+    }
+
+    if (parent->GetChildCount() > 0) {
+        const std::size_t clamped_index = std::min(original_index_, parent->GetChildCount() - 1);
+        parent->MoveChild(new_node, static_cast<int>(clamped_index));
+    }
+
+    if (instantiated_now) {
+        new_node_id_ = new_node->GetInstanceId();
+        new_attached_name_ = new_node->GetName();
+        PackedScene::DispatchSceneInstantiated(pending_instantiated);
+    } else {
+        detached_new_owner_.reset();
+    }
+
+    local_report.new_node_id = new_node_id_;
+    if (report_ != nullptr) {
+        *report_ = std::move(local_report);
+    }
+    return true;
+}
+
+bool ReplaceSceneInstanceCommand::Undo() {
+    if (!captured_original_state_) {
+        return false;
+    }
+    Node* parent = ResolveNode(parent_id_, GetName(), "parent");
+    Node* new_node = ResolveNode(new_node_id_, GetName(), "replacement instance");
+    Node* old_node = ResolveNode(old_instance_id_, GetName(), "old instance", true);
+    if (parent == nullptr || new_node == nullptr || old_node == nullptr) {
+        return false;
+    }
+    if (new_node->GetParent() != parent || old_node->GetParent() != nullptr ||
+        !old_node->IsDeletedInUndo() || !detached_old_owner_) {
+        LOG_ERROR("{} undo failed: instance ownership state is inconsistent.", GetName());
+        return false;
+    }
+    {
+        std::string edit_error;
+        if (!parent->CanEditChildren(new_node, &edit_error) ||
+            !parent->CanEditChildren(old_node, &edit_error)) {
+            LOG_ERROR("{} undo failed: {}", GetName(), edit_error);
+            return false;
+        }
+    }
+
+    parent->RemoveChild(new_node);
+    detached_new_owner_ = new_node->RetainWhileDetached();
+    new_node->SetDeletedInUndo(true);
+
+    old_node->SetDeletedInUndo(false);
+    if (!parent->AttachChild(old_node, false, original_name_) || old_node->GetParent() != parent) {
+        old_node->SetDeletedInUndo(true);
+        new_node->SetDeletedInUndo(false);
+        if (parent->AttachChild(new_node, false, new_attached_name_) && new_node->GetParent() == parent &&
+            parent->GetChildCount() > 0) {
+            const std::size_t clamped = std::min(original_index_, parent->GetChildCount() - 1);
+            parent->MoveChild(new_node, static_cast<int>(clamped));
+        }
+        detached_new_owner_.reset();
+        return false;
+    }
+
+    if (parent->GetChildCount() > 0) {
+        const std::size_t clamped_index = std::min(original_index_, parent->GetChildCount() - 1);
+        parent->MoveChild(old_node, static_cast<int>(clamped_index));
+    }
+    detached_old_owner_.reset();
+    return true;
+}
+
+std::string ReplaceSceneInstanceCommand::GetName() const {
+    return "Replace Scene Instance";
+}
+
+void ReplaceSceneInstanceCommand::CollectReferencedPackedScenes(
+        std::vector<Ref<PackedScene>>* out_scenes) const {
+    if (out_scenes == nullptr) {
+        return;
+    }
+    if (new_packed_scene_.IsValid()) {
+        out_scenes->push_back(new_packed_scene_);
+    }
+    if (detached_old_owner_ != nullptr) {
+        if (auto* detached_old = Object::PointerCastTo<Node>(ObjectDB::GetInstance(old_instance_id_))) {
+            CollectPackedScenesInNodeTree(detached_old, out_scenes);
+        }
+    }
+    if (detached_new_owner_ != nullptr) {
+        if (auto* detached_new = Object::PointerCastTo<Node>(ObjectDB::GetInstance(new_node_id_))) {
+            CollectPackedScenesInNodeTree(detached_new, out_scenes);
+        }
+    }
+}
+
 ReparentNodeCommand::ReparentNodeCommand(ObjectID node_id, ObjectID new_parent_id)
     : node_id_(node_id),
       new_parent_id_(new_parent_id) {
