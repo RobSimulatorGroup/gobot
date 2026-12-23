@@ -15,6 +15,7 @@
 #include <gobot/physics/physics_server.hpp>
 #include <gobot/physics/physics_scene_compiler.hpp>
 #include <gobot/core/io/resource_format_urdf.hpp>
+#include <gobot/scene/camera_3d.hpp>
 #include <gobot/scene/collision_shape_3d.hpp>
 #include <gobot/scene/joint_3d.hpp>
 #include <gobot/scene/link_3d.hpp>
@@ -1899,5 +1900,118 @@ TEST(TestResourceFormatMJCF, stages_external_mjcf_meshes_into_project_independen
     gobot::ResourceSaver::RemoveResourceFormatSaver(scene_saver);
     gobot::Object::Delete(reloaded_root);
     std::filesystem::remove_all(base_dir);
+}
+
+TEST(TestResourceFormatMJCF, s3_3_imports_cameras_with_poses_intrinsics_ortho_and_stereo_roundtrip) {
+    const std::filesystem::path fixture_dir =
+            std::filesystem::temp_directory_path() / "gobot_mjcf_s3_3_cameras_test";
+    std::filesystem::remove_all(fixture_dir);
+    std::filesystem::create_directories(fixture_dir);
+
+    gobot::ProjectSettings project_settings;
+    const std::filesystem::path mjcf_path = fixture_dir / "camera_bot.xml";
+    {
+        std::ofstream file(mjcf_path);
+        file << R"(<mujoco model="camera_bot">
+  <compiler angle="radian"/>
+  <worldbody>
+    <camera name="world_overview" pos="1.5 -2.0 1.2" xyaxes="0.8 0.6 0 -0.3 0.4 0.866" fovy="52"/>
+    <body name="base_link" pos="0 0 0.5">
+      <inertial pos="0 0 0" mass="5" diaginertia="0.2 0.2 0.2"/>
+      <body name="head_link" pos="0 0 0.6">
+        <inertial pos="0 0 0" mass="1" diaginertia="0.02 0.02 0.02"/>
+        <joint name="head_yaw" type="hinge" axis="0 0 1"/>
+        <camera name="head_stereo" pos="0.06 0 0.04" quat="0.5 -0.5 -0.5 0.5"
+                fovy="64" resolution="1280 720" ipd="0.063"/>
+      </body>
+      <body name="wrist_link" pos="0.4 0.2 0.1">
+        <inertial pos="0 0 0" mass="0.5" diaginertia="0.01 0.01 0.01"/>
+        <joint name="wrist_pitch" type="hinge" axis="0 1 0"/>
+        <camera name="wrist_rgb" pos="0.05 0 -0.02" quat="1 0 0 0"
+                resolution="640 480" sensorsize="0.0064 0.0048"
+                focalpixel="500 510" principalpixel="12 -8"/>
+        <camera name="ortho_top" pos="0 0 1.0" mode="fixed" projection="orthographic" fovy="1.5"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>)";
+    }
+
+    auto mjcf_loader = gobot::MakeRef<gobot::ResourceFormatLoaderMJCF>();
+    auto scene_loader = gobot::MakeRef<gobot::ResourceFormatLoaderScene>();
+    auto scene_saver = gobot::MakeRef<gobot::ResourceFormatSaverScene>();
+    gobot::ResourceLoader::AddResourceFormatLoader(scene_loader);
+    gobot::ResourceSaver::AddResourceFormatSaver(scene_saver);
+
+    auto resource = mjcf_loader->Load(mjcf_path.string(), {}, gobot::ResourceFormatLoader::CacheMode::Ignore);
+    ASSERT_TRUE(resource.IsValid()) << mjcf_loader->GetLastError();
+    auto packed = gobot::dynamic_pointer_cast<gobot::PackedScene>(resource);
+    ASSERT_TRUE(packed.IsValid());
+
+    gobot::Node* root = packed->Instantiate();
+    ASSERT_NE(root, nullptr);
+
+    auto* world_cam = gobot::Object::PointerCastTo<gobot::Camera3D>(
+            root->GetNodeOrNull(gobot::NodePath("world_overview")));
+    ASSERT_NE(world_cam, nullptr);
+    EXPECT_NEAR(world_cam->GetFovy(), 52.0, 1.0e-4);
+    EXPECT_NEAR(world_cam->GetStereoBaseline(), 0.0, 1.0e-6); // Default MJCF ipd=0.068 stays monocular
+    EXPECT_TRUE(world_cam->GetCameraWorldPosition().cast<double>().isApprox(
+            gobot::Vector3d(1.5, -2.0, 1.2), 1.0e-4));
+
+    auto* head_cam = gobot::Object::PointerCastTo<gobot::Camera3D>(
+            root->GetNodeOrNull(gobot::NodePath("base_link/head_yaw/head_link/head_stereo")));
+    ASSERT_NE(head_cam, nullptr);
+    EXPECT_NEAR(head_cam->GetFovy(), 64.0, 1.0e-4);
+    EXPECT_EQ(head_cam->GetImageWidth(), 1280);
+    EXPECT_EQ(head_cam->GetImageHeight(), 720);
+    EXPECT_NEAR(head_cam->GetStereoBaseline(), 0.063, 1.0e-6);
+    EXPECT_TRUE(head_cam->GetCameraWorldPosition().cast<double>().isApprox(
+            gobot::Vector3d(0.06, 0.0, 1.14), 1.0e-4));
+
+    auto* wrist_cam = gobot::Object::PointerCastTo<gobot::Camera3D>(
+            root->GetNodeOrNull(gobot::NodePath("base_link/wrist_pitch/wrist_link/wrist_rgb")));
+    ASSERT_NE(wrist_cam, nullptr);
+    EXPECT_EQ(wrist_cam->GetIntrinsicsMode(), gobot::CameraIntrinsicsMode::Pinhole);
+    EXPECT_EQ(wrist_cam->GetImageWidth(), 640);
+    EXPECT_EQ(wrist_cam->GetImageHeight(), 480);
+    EXPECT_NEAR(wrist_cam->GetFx(), 500.0, 1.0e-3);
+    EXPECT_NEAR(wrist_cam->GetFy(), 510.0, 1.0e-3);
+    // cx = W/2 - principalpixel_x = 320 - 12 = 308; cy = H/2 - principalpixel_y = 240 - (-8) = 248.
+    EXPECT_NEAR(wrist_cam->GetCx(), 308.0, 1.0e-3);
+    EXPECT_NEAR(wrist_cam->GetCy(), 248.0, 1.0e-3);
+    EXPECT_NEAR(wrist_cam->GetStereoBaseline(), 0.0, 1.0e-6);
+
+    auto* ortho_cam = gobot::Object::PointerCastTo<gobot::Camera3D>(
+            root->GetNodeOrNull(gobot::NodePath("base_link/wrist_pitch/wrist_link/ortho_top")));
+    ASSERT_NE(ortho_cam, nullptr);
+    EXPECT_EQ(ortho_cam->GetProjectionType(), gobot::Camera3D::ProjectionType::Orthogonal);
+    EXPECT_NEAR(ortho_cam->GetOrthoSize(), 1.5, 1.0e-4);
+
+    // Save to .jscn and reload to confirm lossless persistence of all imported cameras.
+    const std::filesystem::path saved_path = fixture_dir / "camera_bot.jscn";
+    auto repacked = gobot::MakeRef<gobot::PackedScene>();
+    ASSERT_TRUE(repacked->Pack(root));
+    ASSERT_TRUE(gobot::ResourceSaver::Save(repacked, saved_path.string()));
+
+    auto reloaded_packed = gobot::dynamic_pointer_cast<gobot::PackedScene>(
+            gobot::ResourceLoader::Load(
+                    saved_path.string(), "PackedScene", gobot::ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(reloaded_packed.IsValid());
+    gobot::Node* reloaded_root = reloaded_packed->Instantiate();
+    ASSERT_NE(reloaded_root, nullptr);
+    auto* reloaded_wrist = gobot::Object::PointerCastTo<gobot::Camera3D>(
+            reloaded_root->GetNodeOrNull(gobot::NodePath("base_link/wrist_pitch/wrist_link/wrist_rgb")));
+    ASSERT_NE(reloaded_wrist, nullptr);
+    EXPECT_EQ(reloaded_wrist->GetIntrinsicsMode(), gobot::CameraIntrinsicsMode::Pinhole);
+    EXPECT_NEAR(reloaded_wrist->GetFx(), 500.0, 1.0e-3);
+    EXPECT_NEAR(reloaded_wrist->GetCx(), 308.0, 1.0e-3);
+    EXPECT_NEAR(reloaded_wrist->GetCy(), 248.0, 1.0e-3);
+
+    gobot::ResourceLoader::RemoveResourceFormatLoader(scene_loader);
+    gobot::ResourceSaver::RemoveResourceFormatSaver(scene_saver);
+    gobot::Object::Delete(reloaded_root);
+    gobot::Object::Delete(root);
+    std::filesystem::remove_all(fixture_dir);
 }
 #endif

@@ -640,12 +640,49 @@ RenderSceneSnapshot CaptureRenderSceneSnapshot(const Node* scene_root) {
 
 RenderViewSnapshot CaptureRenderViewSnapshot(const Camera3D& camera, RenderViewMode mode) {
     RenderViewSnapshot snapshot;
-    snapshot.camera.view = camera.GetViewMatrix();
+    const CameraExtrinsics extrinsics = camera.ComputeExtrinsics();
+    snapshot.camera.view = extrinsics.view_gl.cast<RealType>();
     snapshot.camera.projection = camera.GetProjectionMatrix();
     snapshot.camera.view_projection = snapshot.camera.projection * snapshot.camera.view;
-    snapshot.camera.world_position = camera.GetViewMatrixEye();
+    snapshot.camera.world_position = extrinsics.world_position.cast<RealType>();
     snapshot.camera.z_near = camera.GetNear();
     snapshot.camera.z_far = camera.GetFar();
+    snapshot.mode = mode;
+    constexpr std::uint64_t seed = 1469598103934665603ULL;
+    snapshot.fingerprint = HashMatrix(seed, snapshot.camera.view_projection);
+    snapshot.fingerprint = HashMatrix(snapshot.fingerprint, snapshot.camera.view);
+    return snapshot;
+}
+
+RenderViewSnapshot CaptureRenderViewSnapshot(const Camera3D& camera,
+                                             int width,
+                                             int height,
+                                             RenderViewMode mode) {
+    RenderViewSnapshot snapshot;
+    const CameraExtrinsics extrinsics = camera.ComputeExtrinsics();
+    snapshot.camera.view = extrinsics.view_gl.cast<RealType>();
+    snapshot.camera.projection = camera.GetProjectionMatrixForResolution(width, height);
+    snapshot.camera.view_projection = snapshot.camera.projection * snapshot.camera.view;
+    snapshot.camera.world_position = extrinsics.world_position.cast<RealType>();
+    snapshot.camera.z_near = camera.GetNear();
+    snapshot.camera.z_far = camera.GetFar();
+    snapshot.mode = mode;
+    constexpr std::uint64_t seed = 1469598103934665603ULL;
+    snapshot.fingerprint = HashMatrix(seed, snapshot.camera.view_projection);
+    snapshot.fingerprint = HashMatrix(snapshot.fingerprint, snapshot.camera.view);
+    return snapshot;
+}
+
+RenderViewSnapshot CaptureRenderViewSnapshot(const CameraIntrinsics& intrinsics,
+                                             const CameraExtrinsics& extrinsics,
+                                             RenderViewMode mode) {
+    RenderViewSnapshot snapshot;
+    snapshot.camera.view = extrinsics.view_gl.cast<RealType>();
+    snapshot.camera.projection = intrinsics.PerspectiveProjectionMatrix();
+    snapshot.camera.view_projection = snapshot.camera.projection * snapshot.camera.view;
+    snapshot.camera.world_position = extrinsics.world_position.cast<RealType>();
+    snapshot.camera.z_near = static_cast<RealType>(intrinsics.z_near);
+    snapshot.camera.z_far = static_cast<RealType>(intrinsics.z_far);
     snapshot.mode = mode;
     constexpr std::uint64_t seed = 1469598103934665603ULL;
     snapshot.fingerprint = HashMatrix(seed, snapshot.camera.view_projection);

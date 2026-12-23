@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "gobot/core/camera_types.hpp"
 #include "gobot/core/color.hpp"
 #include "gobot/core/io/image.hpp"
 #include "gobot/core/math/geometry.hpp"
@@ -222,6 +223,13 @@ struct SceneRenderSnapshot {
 GOBOT_EXPORT SceneRenderItems CollectSceneRenderItems(const Node* scene_root);
 GOBOT_EXPORT RenderSceneSnapshot CaptureRenderSceneSnapshot(const Node* scene_root);
 GOBOT_EXPORT RenderViewSnapshot CaptureRenderViewSnapshot(const Camera3D& camera,
+                                                          RenderViewMode mode = RenderViewMode::Viewport);
+GOBOT_EXPORT RenderViewSnapshot CaptureRenderViewSnapshot(const Camera3D& camera,
+                                                          int width,
+                                                          int height,
+                                                          RenderViewMode mode = RenderViewMode::Viewport);
+GOBOT_EXPORT RenderViewSnapshot CaptureRenderViewSnapshot(const CameraIntrinsics& intrinsics,
+                                                          const CameraExtrinsics& extrinsics,
                                                           RenderViewMode mode = RenderViewMode::Viewport);
 GOBOT_EXPORT SceneRenderSnapshot CaptureSceneRenderSnapshot(const Node* scene_root,
                                                              const Camera3D& camera);
