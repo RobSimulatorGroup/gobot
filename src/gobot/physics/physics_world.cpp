@@ -1015,6 +1015,66 @@ const DynamicAttachmentState* PhysicsWorld::GetDynamicAttachmentState(
     return &candidate;
 }
 
+AttachmentPadEngagementResult PhysicsWorld::QueryAttachmentPadEngagement(
+        const AttachmentPadRef& pad,
+        const AttachmentPadContactOptions& options,
+        std::size_t environment_index) const {
+    GOB_UNUSED(options);
+    GOB_UNUSED(environment_index);
+    AttachmentPadEngagementResult result;
+    result.pad = pad;
+    result.eligible = false;
+    result.reject_reason = AttachmentPadRejectReason::UnsupportedBackend;
+    result.message = "Attachment pad engagement queries are not supported by this physics backend.";
+    return result;
+}
+
+DynamicAttachmentHandle PhysicsWorld::AttachAttachmentPad(
+        const AttachmentPadRef& pad,
+        const AttachmentPadContactOptions& options,
+        std::size_t environment_index,
+        AttachmentPadEngagementResult* out_engagement,
+        std::string* out_error) {
+    AttachmentPadEngagementResult result =
+            QueryAttachmentPadEngagement(pad, options, environment_index);
+    SetLastError(result.message);
+    if (out_error != nullptr) {
+        *out_error = result.message;
+    }
+    if (out_engagement != nullptr) {
+        *out_engagement = std::move(result);
+    }
+    return {};
+}
+
+bool PhysicsWorld::ReleaseAttachmentPad(
+        const AttachmentPadRef& pad,
+        std::size_t environment_index,
+        std::string* out_error) {
+    GOB_UNUSED(pad);
+    GOB_UNUSED(environment_index);
+    SetLastError("Attachment pad release is not supported by this physics backend.");
+    if (out_error != nullptr) {
+        *out_error = last_error_;
+    }
+    return false;
+}
+
+const AttachmentPadState* PhysicsWorld::GetAttachmentPadState(
+        const AttachmentPadRef& pad,
+        std::size_t environment_index) const {
+    const PhysicsSceneState* state = GetEnvironmentState(environment_index);
+    if (state == nullptr) {
+        return nullptr;
+    }
+    for (const AttachmentPadState& candidate : state->attachment_pads) {
+        if (candidate.pad == pad) {
+            return &candidate;
+        }
+    }
+    return nullptr;
+}
+
 bool PhysicsWorld::ApplyDynamicAttachmentCreateWithHandle(
         DynamicAttachmentHandle handle,
         const DynamicAttachmentSpec& spec,
@@ -1349,6 +1409,16 @@ PhysicsSceneState PhysicsWorld::MakeSceneStateFromSnapshot() const {
         for (const PhysicsSensorSnapshot& sensor_snapshot : robot_snapshot.sensors) {
             robot_state.sensors.emplace_back(MakeSensorStateFromSnapshot(sensor_snapshot, robot_snapshot.name));
             ++scene_state.total_sensor_count;
+        }
+
+        for (const PhysicsAttachmentPadSnapshot& pad_snapshot : robot_snapshot.attachment_pads) {
+            AttachmentPadState pad_state;
+            pad_state.pad = {pad_snapshot.robot_name, pad_snapshot.name};
+            pad_state.host_link_name = pad_snapshot.link_name;
+            pad_state.mechanism = pad_snapshot.mechanism;
+            pad_state.constraint_type = pad_snapshot.constraint_type;
+            pad_state.enabled = pad_snapshot.enabled;
+            scene_state.attachment_pads.emplace_back(std::move(pad_state));
         }
 
         scene_state.robots.emplace_back(std::move(robot_state));

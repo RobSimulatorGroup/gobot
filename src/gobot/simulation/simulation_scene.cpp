@@ -556,6 +556,67 @@ void SimulationScene::ClearDynamicAttachments(std::size_t environment_index) {
     }
 }
 
+AttachmentPadEngagementResult SimulationScene::QueryAttachmentPadEngagement(
+        const AttachmentPadRef& pad,
+        const AttachmentPadContactOptions& options,
+        std::size_t environment_index) const {
+    if (!world_.IsValid()) {
+        AttachmentPadEngagementResult result;
+        result.pad = pad;
+        result.eligible = false;
+        result.reject_reason = AttachmentPadRejectReason::UnsupportedBackend;
+        result.message = "Simulation world has not been built.";
+        return result;
+    }
+    return world_->QueryAttachmentPadEngagement(pad, options, environment_index);
+}
+
+DynamicAttachmentHandle SimulationScene::AttachAttachmentPad(
+        const AttachmentPadRef& pad,
+        const AttachmentPadContactOptions& options,
+        std::size_t environment_index,
+        AttachmentPadEngagementResult* out_engagement) {
+    if (!EnsureReady()) {
+        if (out_engagement != nullptr) {
+            out_engagement->pad = pad;
+            out_engagement->eligible = false;
+            out_engagement->reject_reason = AttachmentPadRejectReason::UnsupportedBackend;
+            out_engagement->message = last_error_;
+        }
+        return {};
+    }
+    std::string error;
+    const DynamicAttachmentHandle handle = world_->AttachAttachmentPad(
+            pad, options, environment_index, out_engagement, &error);
+    if (!handle.IsValid()) {
+        SetLastError(error.empty() ? world_->GetLastError() : std::move(error));
+        return {};
+    }
+    last_error_.clear();
+    return handle;
+}
+
+bool SimulationScene::ReleaseAttachmentPad(
+        const AttachmentPadRef& pad,
+        std::size_t environment_index) {
+    if (!EnsureReady()) {
+        return false;
+    }
+    std::string error;
+    if (!world_->ReleaseAttachmentPad(pad, environment_index, &error)) {
+        SetLastError(error.empty() ? world_->GetLastError() : std::move(error));
+        return false;
+    }
+    last_error_.clear();
+    return true;
+}
+
+const AttachmentPadState* SimulationScene::GetAttachmentPadState(
+        const AttachmentPadRef& pad,
+        std::size_t environment_index) const {
+    return world_.IsValid() ? world_->GetAttachmentPadState(pad, environment_index) : nullptr;
+}
+
 bool SimulationScene::SetRobotJointPositionTargetsFromNormalizedAction(const std::string& robot_name,
                                                                        const std::vector<RealType>& action) {
     RobotController controller = GetRequiredRobotController(robot_name);

@@ -167,3 +167,92 @@ def test_python_attachment_pad_3d_roundtrip_and_auto_pool_allocation():
         pads_by_type = ctx.nodes_by_type("AttachmentPad3D")
         assert len(pads_by_type) == 1
         assert isinstance(pads_by_type[0], gobot.AttachmentPad3D)
+
+
+def test_attachment_pad_engagement_and_attach_release_python():
+    infos = gobot.backend_infos()
+    if not any(info["name"] == "MuJoCo CPU" and info["available"] for info in infos):
+        pytest.skip("MuJoCo CPU backend unavailable")
+
+    with TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        root = gobot.create_node("Node3D", "world")
+
+        gantry = gobot.create_node("Robot3D", "gantry")
+        gantry.position = (0.0, 0.0, 1.0)
+        tool = gobot.create_node("Link3D", "tool_link")
+        tool.has_inertial = True
+        tool.mass = 2.0
+        tool.inertia_diagonal = (0.02, 0.02, 0.02)
+
+        vac_pad = gobot.create_node("AttachmentPad3D", "vac_pad")
+        vac_pad.mechanism = gobot.AttachmentPadMechanism.Vacuum
+        vac_pad.constraint_type = gobot.AttachmentPadConstraintType.Weld
+        vac_pad.pad_normal = (0.0, 0.0, -1.0)
+        vac_pad.contact_point_offsets = [(-0.03, 0.0, 0.0), (0.03, 0.0, 0.0)]
+        vac_pad.engagement_distance = 0.015
+        vac_pad.max_alignment_angle_deg = 25.0
+        vac_pad.min_engaged_points = 2
+        tool.add_child(vac_pad)
+
+        mag_pad = gobot.create_node("AttachmentPad3D", "mag_pad")
+        mag_pad.mechanism = gobot.AttachmentPadMechanism.Magnetic
+        mag_pad.pad_normal = (0.0, 0.0, -1.0)
+        tool.add_child(mag_pad)
+
+        gantry.add_child(tool)
+        root.add_child(gantry)
+
+        box = gobot.create_node("RigidBody3D", "payload")
+        box.position = (0.0, 0.0, 0.935)
+        box.mass = 1.0
+        box.inertia_diagonal = (0.01, 0.01, 0.01)
+        box.add_child(gobot.create_box_collision("box_shape", (0.20, 0.20, 0.12)))
+        root.add_child(box)
+
+        scene_path = tmpdir / "pad_engage.jscn"
+        gobot.save_scene(root, str(scene_path))
+
+        ctx = gobot.app.create_context()
+        ctx.set_project_path(str(tmpdir))
+        ctx.load_scene("res://pad_engage.jscn")
+        ctx.fixed_time_step = 0.002
+        ctx.build_world(gobot.PhysicsBackendType.MuJoCoCpu)
+
+        # Magnetic mechanism is explicitly rejected as unsupported.
+        mag_res = ctx.query_attachment_pad_engagement("gantry", "mag_pad")
+        assert not mag_res["eligible"]
+        assert mag_res["reject_reason"] == "unsupported_mechanism"
+        with pytest.raises(RuntimeError, match="Magnetic"):
+            ctx.attach_attachment_pad("gantry", "mag_pad")
+
+        # Vacuum pad engages 2/2 points on payload box.
+        q = ctx.query_attachment_pad_engagement("gantry", "vac_pad")
+        assert q["eligible"]
+        assert q["candidate_engaged_points"] == 2
+        assert q["candidate_body"]["robot_name"] == "payload"
+        assert math.isclose(q["mean_candidate_distance_m"], 0.005, abs_tol=1e-4)
+
+        attached = ctx.attach_attachment_pad("gantry", "vac_pad")
+        assert attached["handle"]["valid"]
+        assert attached["engagement"]["eligible"]
+
+        pads = ctx.get_attachment_pads()
+        vac_state = next(p for p in pads if p["pad_name"] == "vac_pad")
+        assert vac_state["attached"]
+        assert vac_state["attached_body"]["robot_name"] == "payload"
+
+        ctx.step(40)
+        state = ctx.get_physics_state()
+        assert len(state["attachment_pads"]) == 2
+        assert any(p["pad_name"] == "vac_pad" and p["attached"] for p in state["attachment_pads"])
+        payload_z_held = next(r for r in state["robots"] if r["name"] == "payload")["links"][0]["global_transform"]["position"][2]
+        assert abs(payload_z_held - 0.935) < 0.01
+
+        ctx.release_attachment_pad("gantry", "vac_pad")
+        pads_after = ctx.get_attachment_pads()
+        assert not next(p for p in pads_after if p["pad_name"] == "vac_pad")["attached"]
+        ctx.step(40)
+        state_after = ctx.get_physics_state()
+        payload_z_dropped = next(r for r in state_after["robots"] if r["name"] == "payload")["links"][0]["global_transform"]["position"][2]
+        assert payload_z_dropped < payload_z_held - 0.02

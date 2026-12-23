@@ -383,6 +383,11 @@ py::dict RuntimeStateToPythonDict(const PhysicsSceneState& state,
         dynamic_attachments.append(DynamicAttachmentStateToPythonDict(attachment));
     }
 
+    py::list attachment_pads;
+    for (const AttachmentPadState& pad : state.attachment_pads) {
+        attachment_pads.append(AttachmentPadStateToPythonDict(pad));
+    }
+
     py::list deformables;
     for (const PhysicsDeformableState& deformable : state.deformables) {
         py::dict value;
@@ -432,6 +437,7 @@ py::dict RuntimeStateToPythonDict(const PhysicsSceneState& state,
     result["contacts"] = contacts;
     result["sensors"] = sensors;
     result["dynamic_attachments"] = dynamic_attachments;
+    result["attachment_pads"] = attachment_pads;
     result["total_link_count"] = state.total_link_count;
     result["total_joint_count"] = state.total_joint_count;
     result["total_sensor_count"] = state.total_sensor_count;
@@ -643,6 +649,106 @@ py::dict DynamicAttachmentStateToPythonDict(const DynamicAttachmentState& attach
     compliance["solimp"] = std::move(solimp);
     compliance["torquescale"] = attachment.compliance.torquescale;
     out["compliance"] = std::move(compliance);
+    return out;
+}
+
+AttachmentPadContactOptions AttachmentPadContactOptionsFromPython(const py::handle& value) {
+    AttachmentPadContactOptions options;
+    if (value.is_none()) {
+        return options;
+    }
+    if (!py::isinstance<py::dict>(value)) {
+        throw std::invalid_argument("attachment pad contact options must be None or a dict");
+    }
+    const py::dict dict = py::reinterpret_borrow<py::dict>(value);
+    if (dict.contains("target_filter") && !dict["target_filter"].is_none()) {
+        options.target_filter = DynamicAttachmentBodyRefFromPython(dict["target_filter"]);
+    }
+    if (dict.contains("allow_static_targets")) {
+        options.allow_static_targets = dict["allow_static_targets"].cast<bool>();
+    }
+    if (dict.contains("allow_self_robot_attachment")) {
+        options.allow_self_robot_attachment = dict["allow_self_robot_attachment"].cast<bool>();
+    }
+    if (dict.contains("attachment_id")) {
+        options.attachment_id = dict["attachment_id"].cast<std::string>();
+    }
+    return options;
+}
+
+py::dict AttachmentPadEngagementResultToPythonDict(const AttachmentPadEngagementResult& result) {
+    auto body_ref_to_dict = [](const DynamicAttachmentBodyRef& ref) {
+        py::dict body;
+        body["robot_name"] = ref.robot_name;
+        body["link_name"] = ref.link_name;
+        body["is_world"] = ref.IsWorld();
+        return body;
+    };
+
+    py::dict out;
+    out["robot_name"] = result.pad.robot_name;
+    out["pad_name"] = result.pad.pad_name;
+    out["mechanism"] = result.mechanism == AttachmentPadMechanism::Magnetic ? "magnetic" : "vacuum";
+    out["constraint_type"] =
+            result.constraint_type == DynamicAttachmentType::Connect ? "connect" : "weld";
+    out["enabled"] = result.enabled;
+    out["already_attached"] = result.already_attached;
+    out["eligible"] = result.eligible;
+    out["reject_reason"] = AttachmentPadRejectReasonToString(result.reject_reason);
+    out["pad_origin_world"] = Vector3dToPythonList(result.pad_origin_world);
+    out["pad_normal_world"] = Vector3dToPythonList(result.pad_normal_world);
+    out["min_engaged_points"] = result.min_engaged_points;
+    out["total_engaged_points"] = result.total_engaged_points;
+    out["candidate_engaged_points"] = result.candidate_engaged_points;
+    out["distinct_eligible_bodies"] = result.distinct_eligible_bodies;
+    out["mean_candidate_distance_m"] = result.mean_candidate_distance_m;
+    out["max_candidate_alignment_angle_deg"] = result.max_candidate_alignment_angle_deg;
+    out["has_candidate"] = result.has_candidate;
+    if (result.has_candidate) {
+        out["candidate_body"] = body_ref_to_dict(result.candidate_body);
+    } else {
+        out["candidate_body"] = py::none();
+    }
+    out["active_handle"] = DynamicAttachmentHandleToPythonDict(result.active_handle);
+    out["message"] = result.message;
+
+    py::list samples;
+    for (const AttachmentPadContactSample& sample : result.samples) {
+        py::dict s;
+        s["point_index"] = sample.point_index;
+        s["sample_origin_world"] = Vector3dToPythonList(sample.sample_origin_world);
+        s["hit"] = sample.hit;
+        s["engaged"] = sample.engaged;
+        s["reject_reason"] = AttachmentPadPointRejectReasonToString(sample.reject_reason);
+        s["signed_distance_m"] = sample.signed_distance_m;
+        s["alignment_angle_deg"] = sample.alignment_angle_deg;
+        s["hit_point_world"] = Vector3dToPythonList(sample.hit_point_world);
+        s["hit_normal_world"] = Vector3dToPythonList(sample.hit_normal_world);
+        s["hit_body"] = body_ref_to_dict(sample.hit_body);
+        s["hit_shape_name"] = sample.hit_shape_name;
+        samples.append(std::move(s));
+    }
+    out["samples"] = std::move(samples);
+    return out;
+}
+
+py::dict AttachmentPadStateToPythonDict(const AttachmentPadState& state) {
+    py::dict out;
+    out["robot_name"] = state.pad.robot_name;
+    out["pad_name"] = state.pad.pad_name;
+    out["host_link_name"] = state.host_link_name;
+    out["mechanism"] = state.mechanism == AttachmentPadMechanism::Magnetic ? "magnetic" : "vacuum";
+    out["constraint_type"] =
+            state.constraint_type == DynamicAttachmentType::Connect ? "connect" : "weld";
+    out["enabled"] = state.enabled;
+    out["attached"] = state.attached;
+    out["active_handle"] = DynamicAttachmentHandleToPythonDict(state.active_handle);
+    py::dict attached_body;
+    attached_body["robot_name"] = state.attached_body.robot_name;
+    attached_body["link_name"] = state.attached_body.link_name;
+    attached_body["is_world"] = state.attached_body.IsWorld();
+    out["attached_body"] = state.attached ? py::object(std::move(attached_body)) : py::none();
+    out["attached_at_time_s"] = state.attached_at_time_s;
     return out;
 }
 
